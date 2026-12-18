@@ -128,6 +128,10 @@ P-256 one (`roll-seal-v2-p256`, .NET's own ECDH), which a FIPS build of rolld ne
 X25519); `Open` opens either box, each only with a key of its curve (docs/secrets.md, "Sealed
 boxes"). A saved P-256 key comes back with `SealKey.FromP256(scalar, publicKey)`, as Java's does.
 
+Across regions, a client reads its own writes: it keeps the newest `X-Roll-Seq` an answer carried
+and sends it back as `X-Roll-Min-Seq`, so a read region never answers older than what this client
+wrote or read (docs/secrets/multi-region.md, 4.8).
+
 Tests: `dotnet test` here (CI's `dotnet` job), or without .NET installed, `./dotnet-in-docker.sh test`
 (the `mcr.microsoft.com/dotnet/sdk:8.0` image, NuGet's cache in `~/.cache/roll-secrets-nuget`;
 `ROLL_DOTNET_NAME` names the container).

@@ -7,9 +7,8 @@
  *   online computer, else a sandbox. What runs it: that provider's default model at medium effort.
  * - Who pays: the owner's default (`inherit`). Who sees it: everyone for an org's bot, its members
  *   for a member's own bot in an org.
- * - What it may touch: every repo of the owner's the maker can reach, at the maker's own level
- *   (write where they can write; a Reviewer reads). A bot never acts past its asker's rights and its
- *   changes wait for a person's approval, so this widens nothing the maker couldn't do.
+ * - Full access follows current and future repositories within each asker's permissions. When
+ *   the maker switches it off the bot starts with an empty selection.
  */
 
 import type { BotColor, BotCreate, BotOptions, HomeOption } from "./bots-api";
@@ -24,6 +23,7 @@ export interface Look {
   role: string;
   /** Its role (the engineer when none is picked). */
   template: BotTemplate["id"] | null;
+  fullAccess: boolean;
 }
 
 /** The home a new bot starts on: the Management role when a machine has it (docs/code/agents.md, "Roles"). */
@@ -31,9 +31,9 @@ export function defaultHome(homes: readonly HomeOption[]): HomeOption | null {
   return homes.find((h) => h.home.kind === "role" && h.home.role === "management") ?? homes.find((h) => h.online && h.home.kind === "machine" && h.providers.some((p) => p.auth === "ready")) ?? homes.find((h) => h.online && h.home.kind === "machine") ?? homes.find((h) => h.home.kind === "sandbox") ?? null;
 }
 
-export function newBotDraft(look: Look, options: BotOptions | null, personal: boolean): BotCreate {
+export function newBotDraft(look: Look, options: BotOptions, personal: boolean): BotCreate {
   const t = TEMPLATES.find((x) => x.id === (look.template ?? "engineer")) ?? null;
-  const home = defaultHome(options?.homes ?? []);
+  const home = defaultHome(options.homes);
   const p = home?.providers.find((x) => x.auth === "ready") ?? home?.providers[0] ?? null;
   const model = p?.models.find((m) => m.default) ?? p?.models[0] ?? null;
   const effort = model && model.efforts.length && !model.efforts.includes("medium") ? model.efforts[0] : "medium";
@@ -51,7 +51,7 @@ export function newBotDraft(look: Look, options: BotOptions | null, personal: bo
     credential: "inherit",
     home: home?.home ?? { kind: "sandbox" },
     instructions: t && (!role || t.role === role) ? t.instructions : roleInstructions(role),
-    access: (options?.repos ?? []).map((r) => ({ repo: r.repo, level: t?.level === "read" ? "read" : r.level })),
+    access: look.fullAccess ? { mode: "full" } : [],
   };
 }
 

@@ -510,6 +510,7 @@ Preview = {state: "creating" | "running" | "sleeping" | "failed", url: string | 
                           served_secrets?: [{key, path}] /* its secret values its pages serve: names and where, never values */,
                           skipped?: {pages, stories, first_stories} /* what its screenshot run left out: pages past a run's ten, stories it didn't take (ids are its code's) */,
                           browser_checks_rule?: "check" | "required" /* the project's rule: the roll/browser-checks status; required also a blocker */,
+                          sign_off?: {state: 'pending' | 'nobody' | 'waiting' | 'signed', required: boolean, head, signed?: string[], waiting?: string[]} /* the project's sign_off rule (roll previews' "A sign-off from the people you name"): the roll/sign-off status, who signed off on its preview at head and who is still asked, by roll handle */,
                           open_notes?: {required: boolean, open: number, outside: number} /* the project's notes rule: the roll/notes status, pending while open > 0; required also a blocker; outside: of them, from outside the team */,
                           earlier?: [{service, head, url, own_data}] /* earlier pushes still reachable, newest first; own_data: on its own copy of the data, as its head left it (else the preview's) */,
                           visual_change?: {since, percent, phone_percent?} /* how much the first service's page changed since the screenshot at an earlier head */,
@@ -555,6 +556,7 @@ Blocker   = {kind: "state" | "draft" | "untrusted" | "checks" | "settings" /* qu
                    | "unresolved_threads" | "review_pending" | "review_required"
                    | "base_branch" /* a host's merge request into another branch than the default one: roll lands on the default branch only, so its host merges it; no bypass lands over it */
                    | "visual" /* its preview's pages differ from main's, or a flow failed where main's didn't, and nobody accepted them (visual_review = "required") */
+                   | "sign_off" /* someone its preview asked hasn't signed off on it at its head, or nobody was asked there yet (roll previews' sign_off = "required"); its own author's never counts */
                    | "bot_authored" /* a bot wrote a changeset of it: a person with write access approves it at its current revision (Bots) */
                    | "secret_leak" /* it adds a roll secrets value; names keys, never values (docs/secrets.md) */
                    | "secret_missing" /* a notice, on a trusted change in a repo that isn't public: it reads an environment variable some roll secrets environment doesn't set (the key only) */
@@ -579,7 +581,7 @@ EntryState = "waiting" | "testing" | "bisecting" | "landing" | "ejected" | "land
 A change in the queue has state "queued". Ejected for a conflict: state "conflict" (with `conflict`);
 for failing checks or a blocker: back to "open", with `queue.state` "ejected" and `queue.error`.
 
-GET  /v1/code/repos/{owner}/{repo}/changes?state=&before=&q=&author=&label=&review_requested=&draft=&limit= → Change[]    newest first; state: one or several, comma-separated (`open,queued,conflict`: what's in flight); before: numbered below it (the next page after one ending there); q: the title holds it, any case (at most 200 bytes); author: by them, any case (roll's author or the account on its host); label: with it, any case; review_requested: waiting on that person's review at its head (unfinished request); `@me` in author or review_requested is the caller (a bot's token: its bot; 400 for one that's neither); draft: true only drafts, false none; author, label and review_requested at most 100 bytes; limit 1–200 (200); 400 for another state or limit
+GET  /v1/code/repos/{owner}/{repo}/changes?state=&before=&q=&author=&label=&review_requested=&draft=&limit= → Change[]    newest first; state: one or several, comma-separated (`open,queued,conflict`: what's in flight); before: numbered below it (the next page after one ending there); q: the title holds each of its words, any case (at most 200 bytes, the first 10 words); author: by them, any case (roll's author, the account on its host, or the person who opened it); label: with it, any case; review_requested: waiting on that person's review at its head (unfinished request); `@me` in author or review_requested is the caller (a bot's token: its bot; 400 for one that's neither); draft: true only drafts, false none; author, label and review_requested at most 100 bytes; limit 1–200 (200); 400 for another state or limit
 POST /v1/code/repos/{owner}/{repo}/changes {title, body?, changeset | (base + message + files), work_item?, author?, draft?} → Change
 GET  /v1/code/repos/{owner}/{repo}/changes/{number} → Change
 GET  /v1/code/changes/{id} → Change (404 when missing)
@@ -1008,6 +1010,28 @@ GET   /v1/code/me/work → WorkItem[]    the same for the open issues assigned t
 GET|PUT|DELETE /v1/code/changes/{id}/viewed → {[path]: print} | 204    a person's Viewed marks on a pull request's files (GitHub's), kept
       with roll so they follow them: PUT {path, print /* the fingerprint of the diff it was viewed at, 1-64 letters and digits */},
       DELETE ?path=; theirs alone, at most 5,000 a pull request (400 past it); a token with no person reads {} and gets 403 on a write
+POST  /v1/code/repos/{owner}/{repo}/attachments?name= <the picture's bytes> → 201 {id /* att_… */, name, content_type, size, url, markdown /* ![name](url) */}
+      a picture for a comment (GitHub's paste or drop into a comment box): whoever may comment (a person or a bot who reads
+      the repo; 401 for nobody, 403 `not_a_person` for the operator or a token with no person, 404 for a repo they don't read). PNG, JPEG, GIF or WebP, told by its bytes (415
+      `not_an_image` for anything else, SVG too); 413 `image_too_large` past 10 MiB, `attachments_quota` past 300 pictures
+      or 200 MiB a day (a person's, or a bot's own), `repo_attachments_full` past 2 GiB a repo. `url` is absolute (this
+      API's public address)
+GET   /v1/code/repos/{owner}/{repo}/attachments/{id} → the picture    for whoever reads the repo (404 otherwise): its own
+      type, `X-Content-Type-Options: nosniff`, `Content-Security-Policy: default-src 'none'; sandbox`, cached privately
+      for a year (never rewritten; ETag is its SHA-256, 304 for `If-None-Match`). A renamed or moved repo's answer 301
+      to the same picture under its new name. They go with the repo
+DELETE /v1/code/repos/{owner}/{repo}/attachments/{id} → 204    a picture taken down (it stops showing where comments link
+      it): whoever uploaded it or a writer of the repo (403 for anyone else who reads it, 404 otherwise)
+GET|PUT /v1/code/me/email → {level: "off" | "participating" | "all", available: bool}    a person's email for their inbox
+      (GitHub's notification emails): what writes their inbox's row mails them too, one mail a pull request, issue or
+      release per minute (what happens there meanwhile is that mail's), to their own account's address only, and only
+      while they read the repo. `participating` (until they choose): mentions, review requests, assignments, replies and
+      their own pull requests' outcomes; `all` adds what they subscribed to and releases they watch; `off`: nothing (what
+      waits goes too). `available`: whether mail goes out here at all. PUT {level} (400 for another word): the person's
+      own; 403 `not_a_person` for any other token. Anyone else reads `{level: "off"}`
+GET|POST /v1/code/email/unsubscribe?t= → a small page    every mail's one-click link (`List-Unsubscribe`, RFC 8058),
+      signed for its person: the GET says what it does and offers the button (it never acts), the POST turns their
+      email off; no session needed. 400 for a link roll didn't sign
 GET|PUT|DELETE /v1/code/{changes|work}/{id}/mute → {muted, subscribed} | 204    a person's own mute of a pull request or
       issue (GitHub's Unsubscribe): while muted only a mention of them writes their row there; their row stays as it was;
       muting unsubscribes. Readers of the repo; anyone else (an agent's token) gets `{muted: false, subscribed: false}`
@@ -1264,7 +1288,7 @@ WorkItem = {id, repo_id, repo, number /* shares the per-repo counter with change
             created_at, updated_at}
 WorkPerson = {kind: "person" | "bot", id /* own_… or bot_… */, name /* a person's name; a bot's handle, owner/handle from another owner */, display_name}
 
-GET   /v1/code/repos/{owner}/{repo}/work?state=&label=&author=&assignee=&before=&q=&limit= → WorkItem[]    state: one or several, comma-separated; label: with it, any case; author: opened by that person, assignee: assigned to them (names, any case; `@me` is the caller, 400 for one that's no person or bot; assignee `none`: to nobody); label, author and assignee at most 100 bytes; before: numbered below it (the next page); q: the title holds it, any case (at most 200 bytes); limit 1–500 (500); finished items only (done, closed) come newest first, anything else in the board's order (claimed, open, review; then priority, number); 400 for another state or limit
+GET   /v1/code/repos/{owner}/{repo}/work?state=&label=&author=&assignee=&before=&q=&limit= → WorkItem[]    state: one or several, comma-separated; label: with it, any case; author: opened by that person, assignee: assigned to them (names, any case; `@me` is the caller, 400 for one that's no person or bot; assignee `none`: to nobody); label, author and assignee at most 100 bytes; before: numbered below it (the next page); q: the title holds each of its words, any case (at most 200 bytes, the first 10 words); limit 1–500 (500); finished items only (done, closed) come newest first, anything else in the board's order (claimed, open, review; then priority, number); 400 for another state or limit
 POST  /v1/code/repos/{owner}/{repo}/work {title, body?, labels?, priority?, parent_id?, acceptance?} → WorkItem
       parent_id: the goal it's part of (its id or number, same repo); acceptance: Acceptance[] (Goals).
 POST  /v1/code/repos/{owner}/{repo}/work/claim {agent, labels?, lease_s?} → WorkItem | 204
@@ -1302,6 +1326,9 @@ HomeInput   = {kind: "machine", id /* one of the owner's machines */} | {kind: "
             A bot made with no home gets {kind: "role", role: "management"} when one of the owner's machines has that role;
             GET …/bots/options lists that home first.
 BotAccess   = {repo /* "owner/name" */, level: "read" | "write"}
+BotAccessInput = {mode: "full"} | BotAccess[] /* up to 200 selected repos. [] grants none. */
+BotAccessSettings = {mode: "full" | "selected", manage: boolean, repos: BotAccess[], selection_limit: number,
+                     available: BotAccess[] /* options for an admin editing a selection. Otherwise empty. */}
 BotBudget   = {monthly_usd: number | null /* on a key, null is $50 a month */, session_usd: number | null, turn_minutes /* 60: a turn past it is interrupted */,
                goal_children /* a lead's cap on one goal's issues (and a plan's), 1 to 200; 30 */}
 DisplayState = "thinking" | "working" | "needs_you" | "blocked" | "done" | "failed" | "stopped" /* its last turn was stopped */
@@ -1312,7 +1339,7 @@ Avatar      = {kind: "generated", seed: string | null /* which face: up to 64 of
                color: "blue" | "sky" | "teal" | "green" | "lime" | "yellow" | "red" | "pink" | "violet" | "slate" | null /* null: drawn from its name */}
 Bot = {id /* bot_… */, owner, handle, display_name, role, avatar: Avatar,
        visibility: "public" | "members", state: "active" | "paused" | "stopped", estop /* its own emergency stop */,
-       can_lead, personal, owner_user: string | null /* a personal bot's person */,
+       can_lead, personal, owner_user: string | null /* a personal bot's person */, access_mode: "full" | "selected",
        provider, model: string | null, effort: string | null, credential, endpoint_id: string | null,
        teammates, home: Home, home_online, allow: string[], fix_checks, budget: BotBudget,
        instructions_rev, busy /* open sessions with a turn not yet ended */, display: DisplayState /* its most urgent open session's */,
@@ -1334,7 +1361,7 @@ ChatSummary = {id /* bss_…: the chat */, active: boolean /* has an unfinished 
                unread /* the bot's finished replies (done, failed, refused) and the requests it raised since the person
                          last read the chat (`…/chat/read`, or writing to it) */}
 BotCreate = {handle, display_name? /* left out or empty: the handle in words, capitalised ("doc-writer" → "Doc writer") */, avatar?: Avatar /* null: a generated face with no seed */, role?, visibility? /* "public" */, can_lead?, provider, model?, effort?, credential?,
-             endpoint_id?, teammates?, home: HomeInput, instructions /* at most 64 KiB */, access: BotAccess[], budget?,
+             endpoint_id?, teammates?, home: HomeInput, instructions /* at most 64 KiB */, access?: BotAccessInput, budget?,
              reports_to?: string | null /* a lead of the owner; a lead's turn making a bot: that lead unless said */}
 BotPatch  = any of BotCreate's fields but instructions and access, plus allow?: string[] /* bots that may summon it: ids or "owner/handle" */, fix_checks?
             /* reports_to: 400 when it names no lead of the owner, 400 `cycle` when that lead reports (through its leads) to this
@@ -1373,8 +1400,9 @@ POST   /v1/code/agents/{owner}/bots/{handle}/pause → Bot        admin, a bot's
 POST   /v1/code/agents/{owner}/bots/{handle}/resume → Bot       admin, a bot's turn: `active`; its held turns look again at once
 POST   /v1/code/agents/{owner}/bots/{handle}/estop {on} → Bot   on: a member (403 a bot), off: an admin (403 a member). On stops every open session
        of the bot in one write (as `…/stop` does) and refuses its turns (`estop`) until it's off. 400 without `on`.
-GET    /v1/code/agents/{owner}/bots/{handle}/access → BotAccess[]                     member. A bot sees only the repos and levels its current turn can reach.
-PUT    /v1/code/agents/{owner}/bots/{handle}/access BotAccess[] → BotAccess[]         admin; 403 `beyond_your_rights`. A bot's turn → 202 {approval}
+GET    /v1/code/agents/{owner}/bots/{handle}/access → BotAccess[]                     member. An admin sees the configured selection. Other readers see only the intersection with their rights.
+       ?view=settings → BotAccessSettings                                            Same permissions. Includes the mode even when no repos are available.
+PUT    /v1/code/agents/{owner}/bots/{handle}/access BotAccessInput → BotAccess[]      admin. 403 `beyond_your_rights`. A bot's turn can propose a list only → 202 {approval}
 GET    /v1/code/agents/{owner}/bots/{handle}/instructions → Instructions              member
 GET    /v1/code/agents/{owner}/bots/{handle}/instructions/{rev} → InstructionsRevision member; 404 no such revision
 PUT    /v1/code/agents/{owner}/bots/{handle}/instructions {text, base_rev} → Instructions
@@ -1511,6 +1539,12 @@ GET    /v1/code/repos/{owner}/{repo}/mentionable?q= → Mentionable[]
 A bot's token is an owner token named `agent:<handle>` (Auth, below). Its rights on a repo are the
 least of the bot's own access, the rights now of whoever asked (a turn's principal) and, for a
 personal bot, its person's: worked out on every request, never cached.
+
+An admin creating a bot gets **Full access** by default. It includes the owner's current and
+future repositories. Personal bots also follow their person's organization memberships in
+organizations that allow personal bots. The highest level is write. A bot creating a teammate
+can grant at most its current effective selection and cannot enable Full access. Passing an
+array replaces the selection and disables Full access. Older bots retain their selections.
 
 ```
 Subject        = {kind: "change" | "work" | "chat", id /* a chat's: null */, repo: string | null, number: number | null,

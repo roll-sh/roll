@@ -29,6 +29,8 @@ pub mod inbox;
 pub mod mine;
 pub mod reactions;
 pub mod viewed;
+pub mod attachments;
+pub mod mail;
 pub(crate) mod auto_land;
 pub mod releases;
 mod secret_leaks;
@@ -52,7 +54,7 @@ pub mod streams;
 pub mod trackers;
 pub mod webhooks;
 
-pub use ext::{About, Asker, Billing, JobEnd, Warmth, Cause, CredentialValue, FlowPolicy, FoundLeak, GrantReach, PreviewBackend, ProfileSecrets, PushScan, Ran, RanOn, Refused, Reread, Revealed, RunOutcome, Runner, SecretEnv, SecretsAsker, Stage, StoreCredential, StoreTarget, StoredCredential, Timings, Tree};
+pub use ext::{About, Asker, Billing, JobEnd, Warmth, Cause, CredentialValue, FlowPolicy, FoundLeak, GrantReach, PreviewBackend, PreviewKeys, ProfileSecrets, PushScan, Ran, RanOn, Refused, Reread, Revealed, RunOutcome, Runner, SecretEnv, SecretsAsker, Stage, StoreCredential, StoreTarget, StoredCredential, Timings, Tree};
 pub use orgs::{OrgAccess, OrgPeople, OrgPerson, OrgReach, Orgs, PublicOrg, RepoPermission};
 pub use service::{FileWrite, LandOutcome, WriteFiles};
 
@@ -154,6 +156,9 @@ pub struct Config {
     /// The most of a branch's own commits a merge base walk reads ([`review::MergeBase::TooFar`]
     /// past it).
     pub merge_base_walk: usize,
+    /// How long a person's email about one pull request or issue waits for more to say before it
+    /// goes (`mail.rs`): what happens in that window is one mail.
+    pub mail_window_ms: i64,
 }
 
 /// What `Debug` shows for a key, a token or a secret.
@@ -196,6 +201,7 @@ impl std::fmt::Debug for Config {
             ci_runs,
             ci_runners,
             merge_base_walk,
+            mail_window_ms,
         } = self;
         f.debug_struct("Config")
             .field("home", home)
@@ -231,6 +237,7 @@ impl std::fmt::Debug for Config {
             .field("ci_runners", ci_runners)
             .field("ci_runs", ci_runs)
             .field("merge_base_walk", merge_base_walk)
+            .field("mail_window_ms", mail_window_ms)
             .finish()
     }
 }
@@ -335,6 +342,7 @@ impl Config {
             ci_runs: ci::RunsConfig::default(),
             ci_runners: ci_runners::RunnerConfig::default(),
             merge_base_walk: review::MAX_MERGE_BASE_WALK,
+            mail_window_ms: 60_000,
         }
     }
 }
@@ -609,6 +617,8 @@ pub struct Code {
     pub(crate) secret_env: std::sync::OnceLock<Arc<dyn SecretEnv>>,
     /// A person's profile secrets in roll secrets ([`Code::set_profile_secrets`]).
     pub(crate) profile_secrets: parking_lot::RwLock<Option<Arc<dyn ProfileSecrets>>>,
+    /// Email to people (roll-accounts' mailer), once rolld plugged it in ([`Code::set_mailbox`]).
+    pub(crate) mailbox: std::sync::OnceLock<Arc<dyn mail::Mailbox>>,
     /// roll-access's answer to "may this grant read that repo" ([`Code::set_grant_reach`]).
     pub(crate) grant_reach: std::sync::OnceLock<Arc<dyn GrantReach>>,
     /// roll-access's flow guard policy for `/v1/code/mcp` ([`Code::set_flow_policy`]).
@@ -788,6 +798,7 @@ impl Code {
             hosts: hosts::Hosts::default(),
             secret_env: std::sync::OnceLock::new(),
             profile_secrets: parking_lot::RwLock::new(None),
+            mailbox: std::sync::OnceLock::new(),
             grant_reach: std::sync::OnceLock::new(),
             flow_policy: std::sync::OnceLock::new(),
             org_reach: std::sync::OnceLock::new(),
@@ -831,6 +842,7 @@ impl Code {
         prepared::start(&code)?;
         clone_packs::start(&code);
         hosts::start(&code);
+        mail::start(&code);
         Ok(code)
     }
 
@@ -855,6 +867,11 @@ impl Code {
 
     pub(crate) fn profile_secrets(&self) -> Option<Arc<dyn ProfileSecrets>> {
         self.profile_secrets.read().clone()
+    }
+
+    /// Plug in email to people (their inbox's rows, as their settings choose: `mail.rs`).
+    pub fn set_mailbox(&self, m: Arc<dyn mail::Mailbox>) {
+        let _ = self.mailbox.set(m);
     }
 
     /// Plug in roll-access's per-repo answer for scoped grants (searches across repos).

@@ -1479,10 +1479,10 @@ layer, table read or background work.
   from a replica only once the replica has that `seq`. The node waits up to 1 s for it (one waiting
   read at a time reads the replica, every 50 ms; at most 256 wait), then sends the read to the
   home. A `seq` more than 2^20 past the newest this node has seen goes home at once, and a header
-  that isn't one number of 1 to 20 digits is 400 `bad_min_seq`. `roll` and `packages/secrets` send
-  it by themselves (`roll` remembers it per project for 2 minutes, across commands, so `roll
-  secrets set` then `roll run` reads the new value in any region); multi-region.md 4.8 has the
-  rest.
+  that isn't one number of 1 to 20 digits is 400 `bad_min_seq`. `roll` and the six runtime clients
+  send it by themselves (`roll` remembers it per project for 2 minutes, across commands, so `roll
+  secrets set` then `roll run` reads the new value in any region; a client, for its own life);
+  multi-region.md 4.8 has the rest.
 - **Reads of values** (phase 2; `Served::Values` in the same table): a reveal, a version's value,
   `…/values` and its exports, `…/values/delta`, `…/resolve` and TOTP codes are answered from the
   replica, each only once its audit row is stored in the region's spool (below). One that would
@@ -10338,7 +10338,11 @@ reads any key there alone.
      session or token it rides: an approval lets a person look, not their agent, so where the
      environment asks, an agent's reveal (or a lasting registration) is 403
      `reveal_approval_required` telling the agent to tell its person, who asks for it themselves, in the
-     dashboard or with `roll secrets reveal-requests open` from their own terminal.
+     dashboard or with `roll secrets reveal-requests open` from their own terminal. So is a product
+     asking roll secrets for such a call (roll code's runners, sandboxes, found credentials and
+     `roll://` keys; roll search's repositories and kept passwords; the MCP gateway's upstreams):
+     it marks its caller as one (`Caller::through_mcp`) from `roll_auth::mcp::through_mcp_server`,
+     which also reads the gate's `AgentCall` on the node a forward reaches.
   2. Who may approve the environment's changes is mailed (as for a change request: its approvers,
      or with none named its admins and owners; never the requester; names and the reason, never a
      value; the mail names who asked, through which token if one). One of them approves or denies

@@ -3,11 +3,12 @@
 //! stored on it:
 //!
 //! 1. a turn on a change or an issue: the subject's repo's owner;
-//! 2. a chat with a repo: that repo's owner;
-//! 3. a chat with none: where its person said this chat's things go (`bot_sessions.space`, set by
-//!    their answer to a "where" card); else a personal bot's chat is its person's own space, and an
-//!    org bot's unattended work is the org's; an org bot's attended chat with no repo is the one
-//!    case that's really two places, so nothing is guessed: the first thing it makes asks.
+//! 2. a chat: where its person said this chat's things go (`bot_sessions.space`, set by their
+//!    answer to a "where" card); else a personal bot's chat is its person's own space, whatever
+//!    checkout it picked; else an org bot's chat with a repo is that repo's owner (its org);
+//! 3. an org bot's unattended work with no repo is the org's; an org bot's attended chat with no
+//!    repo is the one case that's really two places, so nothing is guessed: the first thing it
+//!    makes asks.
 //!
 //! Something made in the turn's space goes ahead, within the person's rights. Anything made in the
 //! other space (the person named it, or the bot did) is a card to the person, done as them on their
@@ -64,12 +65,16 @@ pub(crate) fn of_turn(code: &Code, bot: &BotRow, turn: &str) -> Result<Place> {
     }
     choices.retain(|c| may_work_in(code, bot, c).is_ok());
     let at = |space: String, why| Place { space: Some(space), why, person: person.clone(), choices: choices.clone() };
-    Ok(match (kind.as_str(), repo.as_deref().and_then(repo_owner), chosen) {
+    let repo_owner = repo.as_deref().and_then(repo_owner);
+    // A subject decides first. In a chat the person's own choice does, then a personal bot's chat
+    // is its person's own space whatever checkout it picked (one it reaches through an org, with
+    // full access, is no choice of theirs), and only an org bot's chat follows its repo.
+    Ok(match (kind.as_str(), repo_owner, chosen) {
         ("change" | "work", Some(o), _) => at(o, "subject"),
-        (_, Some(o), _) => at(o, "repo"),
-        (_, None, Some(c)) => at(c, "chosen"),
+        (_, _, Some(c)) => at(c, "chosen"),
         _ if person == OPERATOR => at(bot.owner_id.clone(), "operator"),
         _ if bot.personal() => at(person.clone(), "personal_bot"),
+        (_, Some(o), _) => at(o, "repo"),
         _ if !attended => at(bot.owner_id.clone(), "unattended"),
         _ if choices.len() == 1 => at(choices[0].clone(), "only_place"),
         _ => Place { space: None, why: "ask", person: person.clone(), choices },

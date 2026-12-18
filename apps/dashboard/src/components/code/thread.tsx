@@ -16,6 +16,7 @@ import { HostIcon } from "./host-mark";
 import { GitHubMark } from "./shared";
 import { Markdown } from "./markdown";
 import { ReviewTextarea } from "./review-text";
+import { uploading } from "@/lib/comment-pictures";
 
 /** What a thread can do on the dashboard. Without it (public pages) threads are read-only. */
 export interface ThreadActions {
@@ -138,7 +139,7 @@ function CommentView({
   const may = actions?.may?.(comment) ?? { edit: false, remove: false };
   const [editing, setEditing] = useState<string | null>(null);
   const save = async () => {
-    if (!actions?.edit || editing === null || !editing.trim()) return;
+    if (!actions?.edit || editing === null || !editing.trim() || uploading(editing)) return;
     // `undefined` means it failed (the page shows why): what was written stays.
     if ((await actions.edit(thread.id, comment.id, editing)) !== undefined) setEditing(null);
   };
@@ -198,7 +199,7 @@ function CommentView({
               className={`${input} w-full resize-y font-sans`}
             />
             <div className="flex gap-2">
-              <button type="submit" disabled={!editing.trim() || actions?.busy !== null} className={primary}>
+              <button type="submit" disabled={!editing.trim() || actions?.busy !== null || uploading(editing)} className={primary}>
                 {actions?.busy === `edit-${comment.id}` ? <span className="shimmer">Saving…</span> : "Save"}
               </button>
               <button type="button" onClick={() => setEditing(null)} className={btn}>
@@ -301,7 +302,7 @@ export function ThreadCard({
   });
 
   const send = async () => {
-    if (!actions || !reply.trim()) return;
+    if (!actions || !reply.trim() || uploading(reply)) return;
     // `undefined` means it failed (the page shows why); keep what was written.
     if ((await actions.reply(thread.id, reply.trim())) === undefined) return;
     setReply("");
@@ -382,7 +383,7 @@ export function ThreadCard({
                     className={`${input} w-full resize-y font-sans`}
                   />
                   <div className="flex items-center gap-2">
-                    <button type="submit" disabled={!reply.trim() || actions.busy !== null} className={btn}>
+                    <button type="submit" disabled={!reply.trim() || actions.busy !== null || uploading(reply)} className={btn}>
                       {actions.busy === `reply-${thread.id}` ? <span className="shimmer">Sending…</span> : "Reply"}
                     </button>
                     {actions.writer && !/(^|\s)@roll\b/.test(reply) && (

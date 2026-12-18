@@ -63,6 +63,17 @@ export interface BotAccess {
   level: "read" | "write";
 }
 
+/** An explicit list, including [], always switches off automatic access to new repositories. */
+export type BotAccessInput = { mode: "full" } | BotAccess[];
+export interface BotAccessSettings {
+  mode: "full" | "selected";
+  manage: boolean;
+  repos: BotAccess[];
+  /** Choices for an admin editing a selection. With Full access the list above covers them. */
+  available: BotAccess[];
+  selection_limit: number;
+}
+
 export interface Bot {
   id: string;
   owner: string;
@@ -76,6 +87,7 @@ export interface Bot {
   can_lead: boolean;
   personal: boolean;
   owner_user: string | null;
+  access_mode: BotAccessSettings["mode"];
   provider: string;
   model: string | null;
   effort: string | null;
@@ -164,7 +176,7 @@ export interface BotCreate {
   teammates?: Teammates;
   home: HomeInput;
   instructions: string;
-  access: BotAccess[];
+  access?: BotAccessInput;
   budget?: Partial<BotBudget>;
   /** A lead of the owner it reports to. */
   reports_to?: string | null;
@@ -1128,8 +1140,8 @@ export function createBotsApi(base: string, token?: string | (() => string | und
     editMemory: (owner: string, handle: string, id: string, text: string) => send<MemoryEntry>("PATCH", `${botBase(owner, handle)}/memory/${e(id)}`, { text }),
     forget: (owner: string, handle: string, id: string) => send<null>("DELETE", `${botBase(owner, handle)}/memory/${e(id)}`),
     confirmMemory: (owner: string, handle: string, id: string, ownerWide: boolean) => send<MemoryEntry>("POST", `${botBase(owner, handle)}/memory/${e(id)}/confirm`, { owner_wide: ownerWide }),
-    access: (owner: string, handle: string) => get<BotAccess[]>(`${botBase(owner, handle)}/access`),
-    setAccess: (owner: string, handle: string, access: BotAccess[]) => send<BotAccess[]>("PUT", `${botBase(owner, handle)}/access`, access),
+    access: (owner: string, handle: string) => get<BotAccessSettings>(`${botBase(owner, handle)}/access?view=settings`),
+    setAccess: (owner: string, handle: string, access: BotAccessInput) => send<BotAccess[]>("PUT", `${botBase(owner, handle)}/access`, access),
     usage: (owner: string, handle: string, month?: string) => get<BotUsage>(`${botBase(owner, handle)}/usage${month ? `?month=${e(month)}` : ""}`),
     audit: (owner: string, handle: string, before?: number) => get<AuditEntry[]>(`${botBase(owner, handle)}/audit${before ? `?before=${before}` : ""}`),
     /** Its work: sessions on changes and issues, newest first (a chat is never here). */

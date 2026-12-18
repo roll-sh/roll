@@ -32,7 +32,7 @@ interface Qualifier {
 }
 
 // A qualifier's value is one word or a quoted phrase; `-is:draft` is GitHub's "not a draft".
-const TOKEN = /(-?)([a-z-]+):(?:"([^"]*)"|(\S+))|"([^"]*)"|(\S+)/gi;
+const TOKEN = /(-?)([a-z_-]+):(?:"([^"]*)"|(\S+))|"([^"]*)"|(\S+)/gi;
 
 /** Calls `take` with each qualifier, which answers whether it knew it; the rest are title words. */
 function read(text: string | undefined, take: (q: Qualifier) => boolean): string | undefined {
@@ -40,7 +40,8 @@ function read(text: string | undefined, take: (q: Qualifier) => boolean): string
   for (const m of (text ?? "").matchAll(TOKEN)) {
     const [whole, not, key, quoted, bare, phrase, word] = m;
     if (word !== undefined || phrase !== undefined) words.push(word ?? phrase);
-    else if (!take({ not: not === "-", key: key.toLowerCase(), value: (quoted ?? bare ?? "").trim(), whole })) words.push(whole);
+    // A negation the lists can't ask (`-label:bug`) stays words rather than meaning its opposite.
+    else if ((not && key.toLowerCase() !== "is") || !take({ not: not === "-", key: key.toLowerCase(), value: (quoted ?? bare ?? "").trim(), whole })) words.push(whole);
   }
   return words.join(" ").trim() || undefined;
 }

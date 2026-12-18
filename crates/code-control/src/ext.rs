@@ -269,11 +269,14 @@ pub struct Asker<'a> {
     pub operator: bool,
     pub user: Option<&'a roll_auth::SignedIn>,
     pub grant: Option<&'a roll_auth::Grant>,
+    /// The request came through roll's MCP server ([`roll_auth::mcp::through_mcp_server`]): roll
+    /// secrets never lets it use a person's approved reveal.
+    pub mcp: bool,
 }
 
 impl<'a> Asker<'a> {
     pub fn on(ext: &'a axum::http::Extensions) -> Asker<'a> {
-        Asker { operator: roll_auth::Operator::on(ext), user: ext.get::<roll_auth::SignedIn>(), grant: roll_auth::Grant::on(ext) }
+        Asker { operator: roll_auth::Operator::on(ext), user: ext.get::<roll_auth::SignedIn>(), grant: roll_auth::Grant::on(ext), mcp: roll_auth::mcp::through_mcp_server(ext) }
     }
 }
 
@@ -327,6 +330,21 @@ pub struct PushScan {
     pub principal: String,
     pub pusher: Option<String>,
     pub r#ref: String,
+}
+
+/// roll previews' way in for a check that runs on its change's preview (`preview = true` in
+/// `roll.toml`; docs/previews.md, "Your own tests on the preview"). Where the preview stands and
+/// answers is the change's own record ([`crate::model::PreviewEnvironment`], which roll previews
+/// reports); this is only its key, which the caller puts in the job's environment and nowhere
+/// else (no records, no logs, masked in its output).
+pub trait PreviewKeys: Send + Sync {
+    /// A key that opens preview `preview` (`pv_…`), and nothing else, to one run of a check: good
+    /// for `ttl` at most, or until [`PreviewKeys::end`]. `None`: the preview runs code from
+    /// outside the repo, which never gets one (whatever the caller says of its tree), or it's
+    /// gone.
+    fn mint(&self, preview: &str, ttl: std::time::Duration) -> anyhow::Result<Option<String>>;
+    /// The run is over, however it ended: its key opens nothing from now on.
+    fn end(&self, key: &str);
 }
 
 /// An environment's secrets from roll secrets (docs/secrets.md, "Consumption"). Values come back
@@ -475,11 +493,14 @@ pub struct SecretsAsker {
     pub operator: bool,
     pub user: Option<roll_auth::SignedIn>,
     pub grant: Option<roll_auth::Grant>,
+    /// The request came through roll's MCP server ([`roll_auth::mcp::through_mcp_server`]): roll
+    /// secrets never lets it use a person's approved reveal.
+    pub mcp: bool,
 }
 
 impl SecretsAsker {
     pub fn of(ext: &axum::http::Extensions) -> SecretsAsker {
-        SecretsAsker { operator: roll_auth::Operator::on(ext), user: ext.get::<roll_auth::SignedIn>().cloned(), grant: roll_auth::Grant::on(ext).cloned() }
+        SecretsAsker { operator: roll_auth::Operator::on(ext), user: ext.get::<roll_auth::SignedIn>().cloned(), grant: roll_auth::Grant::on(ext).cloned(), mcp: roll_auth::mcp::through_mcp_server(ext) }
     }
 }
 
