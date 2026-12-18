@@ -1479,11 +1479,12 @@ layer, table read or background work.
   request), and a read's answer the `seq` the beacon is at. A read that sends it back as
   `X-Roll-Min-Seq` is answered from a replica only once the replica has that `seq`. The node waits
   up to 1.5 s for it, a beat and the replica's lag (one waiting read at a time reads the replica,
-  every 50 ms; at most 256 wait, 8 of one client address), then sends the read to the home. A `seq` more than 2^20 past the newest this node has seen goes home at once, and a header
-  that isn't one number of 1 to 20 digits is 400 `bad_min_seq`. `roll` and `packages/secrets` send
-  it by themselves (`roll` remembers it per project for 2 minutes, across commands, so `roll
-  secrets set` then `roll run` reads the new value in any region); multi-region.md 4.8 has the
-  rest.
+  every 50 ms; at most 256 wait, 8 of one client address), then sends the read to the home. A
+  `seq` more than 2^20 past the newest this node has seen goes home at once, and a header that
+  isn't one number of 1 to 20 digits is 400 `bad_min_seq`. `roll` and the six runtime clients
+  send it by themselves (`roll` remembers it per project for 2 minutes, across commands, so `roll
+  secrets set` then `roll run` reads the new value in any region; a client, for its own life);
+  multi-region.md 4.8 has the rest.
 - **Reads of values** (phase 2; `Served::Values` in the same table): a reveal, a version's value,
   `…/values` and its exports, `…/values/delta`, `…/resolve` and TOTP codes are answered from the
   replica, each only once its audit row is stored in the region's spool (below). One that would
@@ -10881,10 +10882,11 @@ In several regions ("In several regions"), two headers give a client its own wri
 region:
 
 - `X-Roll-Seq`, on an answer: the home's beacon `seq` the answer reflects. It's on the home's
-  answer to every successful request that isn't a read (`roll_secrets::region::writes`: a login
-  too), and on a read region's local answers. Nothing sets it with one region.
+  successful answers (to a request that isn't a read, `roll_secrets::region::writes`, a login too:
+  the next beat's; to a read, the beacon's now), and on a read region's local answers. Nothing
+  sets it with one region.
 - `X-Roll-Min-Seq: <seq>`, on a request: the highest `X-Roll-Seq` the client has seen. A read
-  region answers from its replica only once the replica has reached it, waiting up to 1 s, and
+  region answers from its replica only once the replica has reached it, waiting up to 1.5 s, and
   otherwise sends the request to the home, which is always current. One header of 1 to 20 digits;
   anything else is 400 `bad_min_seq`.
 

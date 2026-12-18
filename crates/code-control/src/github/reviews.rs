@@ -176,7 +176,7 @@ pub(crate) async fn comment_event(code: &Code, hub: &Hub, r: &RepoRow, e: &PullR
     };
     // `@roll …` in an inline comment.
     if let (Some(link), Some(user)) = (link_of(r), cm.user.as_ref()) {
-        super::commands::thread_comment(code, hub, r, &link, &c.id, &th, &author, &user.login, &cm.body).await?;
+        super::commands::thread_comment(code, hub, r, &link, &c.id, &th, &author, &user.login, can_push(cm.author_association.as_deref()), &cm.body).await?;
     }
     Ok(())
 }

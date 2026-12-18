@@ -589,9 +589,12 @@ The spool is roll-region's, so roll-access spools its own grant-use rows the sam
     the process and in `~/.config/roll/seq.json` for 2 minutes (past a minute, any region that
     answers from its replica has them), so `roll secrets set` then `roll run` in CI reads the new
     value near any region.
-  - `packages/secrets` keeps the newest per client.
-  - The Go, Python, Java, .NET and Ruby clients don't send it yet (phase 4). Their surfaces don't
-    change: the token is the client's own bookkeeping.
+  - The runtime clients (`packages/secrets`, Go, Python, Java, .NET and Ruby) keep the newest per
+    client, in memory only. Their surfaces don't change: the token is the client's own bookkeeping.
+    A header that isn't 1 to 20 digits (at most 2^64 - 1) is ignored, and a smaller one never
+    replaces it.
+  - rolld's CORS exposes `X-Roll-Seq` and allows `X-Roll-Min-Seq`, so a browser client does the
+    same.
 - **Fallback file.** The fallback file is still the last resort, used after every region has
   failed.
 - **Shared test vectors.** The cases go in `sdk/testdata/region-failover.json`, checked by
@@ -712,8 +715,6 @@ picks exactly where the replica stops.
 
 - **Touches:**
   - `/v1/info`'s `regions`;
-  - `X-Roll-Min-Seq` in the Go, Python, Java, .NET and Ruby clients (rolld, `roll` and
-    `packages/secrets` have it already: 4.8);
   - `crates/roll-cli` (the login's list, failover, `roll run --fallback` after every region);
   - `packages/secrets`, `sdk/go/secrets`, `sdk/python/roll_secrets`, `sdk/java/secrets`,
     `sdk/dotnet/secrets` and `sdk/ruby/roll_secrets`;

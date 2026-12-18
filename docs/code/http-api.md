@@ -512,6 +512,7 @@ Preview = {state: "creating" | "running" | "sleeping" | "failed", url: string | 
                           browser_checks_rule?: "check" | "required" /* the project's rule: the roll/browser-checks status; required also a blocker */,
                           sign_off?: {state: 'pending' | 'nobody' | 'waiting' | 'signed', required: boolean, head, signed?: string[], waiting?: string[]} /* the project's sign_off rule (roll previews' "A sign-off from the people you name"): the roll/sign-off status, who signed off on its preview at head and who is still asked, by roll handle */,
                           open_notes?: {required: boolean, open: number, outside: number} /* the project's notes rule: the roll/notes status, pending while open > 0; required also a blocker; outside: of them, from outside the team */,
+                          with?: [{services: string[], change, head, url?}] /* the changes the project's other repos run at in it (`@roll preview with acme/api#481`): the services that run it, the change as it's called (`acme/api#481`), its head, where it's shown */,
                           earlier?: [{service, head, url, own_data}] /* earlier pushes still reachable, newest first; own_data: on its own copy of the data, as its head left it (else the preview's) */,
                           visual_change?: {since, percent, phone_percent?} /* how much the first service's page changed since the screenshot at an earlier head */,
                           page_speed?: {ttfb_ms, fcp_ms: number | null, load_ms, bytes, before_load_ms: number | null} /* how fast that page loaded, timed with its screenshot */,
@@ -1022,6 +1023,16 @@ GET   /v1/code/repos/{owner}/{repo}/attachments/{id} → the picture    for whoe
       to the same picture under its new name. They go with the repo
 DELETE /v1/code/repos/{owner}/{repo}/attachments/{id} → 204    a picture taken down (it stops showing where comments link
       it): whoever uploaded it or a writer of the repo (403 for anyone else who reads it, 404 otherwise)
+GET|PUT /v1/code/me/email → {level: "off" | "participating" | "all", available: bool}    a person's email for their inbox
+      (GitHub's notification emails): what writes their inbox's row mails them too, one mail a pull request, issue or
+      release per minute (what happens there meanwhile is that mail's), to their own account's address only, and only
+      while they read the repo. `participating` (until they choose): mentions, review requests, assignments, replies and
+      their own pull requests' outcomes; `all` adds what they subscribed to and releases they watch; `off`: nothing (what
+      waits goes too). `available`: whether mail goes out here at all. PUT {level} (400 for another word): the person's
+      own; 403 `not_a_person` for any other token. Anyone else reads `{level: "off"}`
+GET|POST /v1/code/email/unsubscribe?t= → a small page    every mail's one-click link (`List-Unsubscribe`, RFC 8058),
+      signed for its person: the GET says what it does and offers the button (it never acts), the POST turns their
+      email off; no session needed. 400 for a link roll didn't sign
 GET|PUT|DELETE /v1/code/{changes|work}/{id}/mute → {muted, subscribed} | 204    a person's own mute of a pull request or
       issue (GitHub's Unsubscribe): while muted only a mention of them writes their row there; their row stays as it was;
       muting unsubscribes. Readers of the repo; anyone else (an agent's token) gets `{muted: false, subscribed: false}`
