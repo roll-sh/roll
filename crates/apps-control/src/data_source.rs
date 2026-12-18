@@ -5,7 +5,7 @@
 //! never opens.
 //!
 //! A Postgres read runs through roll Postgres' own query route with `read_only` (a role made for
-//! the query that reads what the database's owners read: Postgres refuses a write, whatever the SQL does), in
+//! the query that reads the app's tables, as `roll_reader`: Postgres refuses a write, whatever the SQL does), in
 //! process and as whoever asked ([`crate::integrations::Resources::pg_read`]): its gate decides
 //! it as their own request, at `read` on the endpoint. A link's read runs as its maker, re-checked
 //! on every read ([`crate::integrations::Resources::pg_may_read`]). Nothing here parses the SQL.

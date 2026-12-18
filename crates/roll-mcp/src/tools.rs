@@ -742,18 +742,11 @@ fn advisors() -> Value {
 /// own SQL since), which a read-only grant would otherwise read back.
 const SHOWN_QUERY: &str = "CASE WHEN query ~* '\\mpassword\\M' THEN '[not shown: a statement that sets a password]' ELSE left(query, {n}) END";
 
-/// The slowest statements by mean time (`pg_stat_statements`, which every compute preloads; the
-/// database needs it made once: `postgres_create_extension`).
-fn slow_queries() -> Value {
-    json!({ "read_only": true, "sql": format!("SELECT {} AS query, calls, round(mean_exec_time::numeric, 2) AS mean_ms, round(total_exec_time::numeric, 2) AS total_ms, rows, round((100.0 * shared_blks_hit / nullif(shared_blks_hit + shared_blks_read, 0))::numeric, 1) AS cache_hit_pct \
-FROM pg_stat_statements WHERE dbid = (SELECT oid FROM pg_database WHERE datname = current_database()) AND query NOT LIKE '%pg_stat_statements%' \
-ORDER BY mean_exec_time DESC LIMIT 20", SHOWN_QUERY.replace("{n}", "500")) })
-}
-
 /// Every client session on the database now, blocked ones first (Neon's and PlanetScale's live
 /// connections): what it runs, waits on and is blocked by, and how long its transaction has been
-/// open. Read-only: as the database's owners see it (their own sessions' statements; another
-/// role's, the superuser's included, is `<insufficient privilege>`).
+/// open. Read-only: another session's statement is `<insufficient privilege>` (read-only SQL's
+/// role holds no predefined role and no owner's rights; `postgres_slow_queries` has the owners'
+/// statements' text).
 fn activity() -> Value {
     json!({ "read_only": true, "sql": format!(r#"SELECT pid, usename AS "user", application_name AS app, client_addr::text AS client, state,
   wait_event_type || coalesce(':' || wait_event, '') AS waiting_on, pg_blocking_pids(pid) AS blocked_by,
@@ -1067,13 +1060,13 @@ static TOOLS: &[Tool] = &[
     t("postgres_reset_branch", "Reset a branch", "Put a branch back to its parent's current state, in place: the same endpoint and connection string, its own changes gone (schema_only: then empty every table).", "postgres", "POST", "/v1/projects/{project}/branches/{branch}/reset", &[PROJECT, BRANCH, b("schema_only", Ty::Bool, "Keep only the structure")]),
     t("postgres_get_endpoint", "Get an endpoint", "An endpoint's compute: state (running, suspended), size limits and suspend timeout (connection strings need reveal).", "postgres", "GET", "/v1/endpoints/{endpoint}", &[ENDPOINT]),
     t("postgres_update_endpoint", "Resize an endpoint", "An endpoint's autoscaling limits and how long it idles before suspending.", "postgres", "PATCH", "/v1/endpoints/{endpoint}", &[ENDPOINT, b("min_cu", Ty::Num, "Smallest size (compute units)"), b("max_cu", Ty::Num, "Largest size"), b("suspend_timeout_s", Ty::Int, "Idle seconds before suspending")]),
-    t("postgres_query", "Query Postgres (read-only)", "Run read-only SQL on an endpoint, one statement a call: it runs in a read-only transaction that is always rolled back, so writes fail. Returns columns and rows. A suspended endpoint starts first, which takes a few seconds.", "postgres", "POST", "/v1/endpoints/{endpoint}/query", &[ENDPOINT, breq("sql", Ty::Str, "SQL to run")]).fixed(read_only),
+    t("postgres_query", "Query Postgres (read-only)", "Run read-only SQL on an endpoint, one statement a call: it runs in a read-only transaction that is always rolled back, so writes fail. It reads the app's tables, views and sequences as a reader, not their owner: row-level security filters rows, and a table made through the superuser's own connection isn't readable until a write takes it over. Returns columns and rows. A suspended endpoint starts first, which takes a few seconds.", "postgres", "POST", "/v1/endpoints/{endpoint}/query", &[ENDPOINT, breq("sql", Ty::Str, "SQL to run")]).fixed(read_only),
     t("postgres_execute", "Execute SQL", "Run SQL that may change data or schema (INSERT, UPDATE, DDL) on an endpoint. Without admin on the endpoint it runs as a role that owns the database's objects but isn't the superuser: making roles, untrusted extensions, COPY … PROGRAM and the server's files need admin (and on roll's hosted fleet aren't available at all: there admin's SQL runs as the branch's own role), and dropping a table, column or schema needs delete.", "postgres", "POST", "/v1/endpoints/{endpoint}/query", &[ENDPOINT, breq("sql", Ty::Str, "SQL to run")]).fixed(writes).destructive(),
     t("postgres_describe_schema", "Describe the schema", "Every table's columns and types on an endpoint (read-only).", "postgres", "POST", "/v1/endpoints/{endpoint}/query", &[ENDPOINT]).fixed(describe_schema),
     t("postgres_explain", "Explain a query", "A statement's plan as JSON (EXPLAIN, FORMAT JSON), without running it: which indexes it uses, its estimated cost and rows. For real timings, postgres_query with EXPLAIN ANALYZE.", "postgres", "POST", "/v1/endpoints/{endpoint}/query", &[ENDPOINT, breq("sql", Ty::Str, "The statement")]).fixed(read_only).wraps(explain),
     t("postgres_activity", "What's running and blocking queries", "Every client session on an endpoint now: user, application (`roll tok_…` or `roll usr_…`: SQL that token or person sent through roll), state, what it waits on, which sessions block it (blocked_by), how long its transaction and query have run, and its query (300 characters). Blocked sessions first. Start here when queries hang or time out.", "postgres", "POST", "/v1/endpoints/{endpoint}/query", &[ENDPOINT]).fixed(activity),
     t("postgres_health_checks", "Database health checks", "A database's health in one read, each check ok or warn with what it means: cache and index hit rates, tables bloated with dead rows, the oldest open transaction, sessions idle in a transaction, connections against the limit, transaction ID age, and size.", "postgres", "POST", "/v1/endpoints/{endpoint}/query", &[ENDPOINT]).fixed(health_checks),
-    t("postgres_slow_queries", "Slowest queries", "The 20 slowest statements by mean time, with calls, rows and cache hit rate (pg_stat_statements; if it's missing, postgres_create_extension makes it once).", "postgres", "POST", "/v1/endpoints/{endpoint}/query", &[ENDPOINT]).fixed(slow_queries),
+    t("postgres_slow_queries", "Slowest queries", "The 20 slowest statements by mean time that the database's own roles ran (the app's and roll's query roles), with calls, rows and cache hit rate (pg_stat_statements; if it's missing, postgres_create_extension makes it once). A statement that sets a password isn't shown.", "postgres", "GET", "/v1/endpoints/{endpoint}/slow-queries", &[ENDPOINT]),
     t("postgres_advisors", "Database advice", "What's worth fixing: unused indexes, foreign keys without an index, tables without a primary key, large tables read by sequential scans.", "postgres", "POST", "/v1/endpoints/{endpoint}/query", &[ENDPOINT]).fixed(advisors),
     t("postgres_create_extension", "Make an extension roll vets", "Make an extension only a superuser may make, from roll's short list (pg_stat_statements, which postgres_slow_queries reads). Trusted extensions (pgcrypto, citext, pg_trgm, …) are made with CREATE EXTENSION through postgres_execute.", "postgres", "POST", "/v1/endpoints/{endpoint}/extensions", &[ENDPOINT, breq("name", Ty::Str, "Extension name (pg_stat_statements)")]),
     t("postgres_list_extensions", "Extensions", "Extensions installed and available, with versions.", "postgres", "POST", "/v1/endpoints/{endpoint}/query", &[ENDPOINT]).fixed(extensions),

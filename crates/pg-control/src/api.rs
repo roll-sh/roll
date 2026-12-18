@@ -55,7 +55,8 @@ pub fn router(control: Arc<Control>) -> Router {
         .route("/v1/endpoints/{id}/start", post(start_endpoint))
         .route("/v1/endpoints/{id}/suspend", post(suspend_endpoint))
         .route("/v1/endpoints/{id}/query", post(query))
-        .route("/v1/endpoints/{id}/extensions", post(create_extension));
+        .route("/v1/endpoints/{id}/extensions", post(create_extension))
+        .route("/v1/endpoints/{id}/slow-queries", get(slow_queries));
     public.route("/internal/wal/{branch}/{file}", get(internal_wal)).with_state(control)
 }
 
@@ -534,6 +535,13 @@ struct ExtensionBody {
 async fn create_extension(State(c): State<AppState>, Path(id): Path<String>, Json(body): Json<ExtensionBody>) -> ApiResult<Value> {
     let created = c.create_extension(&id, &body.name).await?;
     Ok(Json(json!({ "extension": body.name, "created": created })))
+}
+
+/// The slowest statements the database's own roles ran (`Control::slow_queries`): `read`, with
+/// their text, which read-only SQL's role can't see in `pg_stat_statements`.
+async fn slow_queries(State(c): State<AppState>, Path(id): Path<String>) -> ApiResult<Value> {
+    let r = c.slow_queries(&id).await?;
+    Ok(Json(json!({ "columns": r.columns, "rows": r.rows })))
 }
 
 #[derive(Deserialize)]
