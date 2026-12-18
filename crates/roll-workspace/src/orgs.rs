@@ -1470,6 +1470,13 @@ impl Workspace {
             for m in &members {
                 record(c, now, "org.lost", &org, &actor, Some(m), json!({ "projects": [project] }))?;
                 crate::shortcuts::forget_project(c, m, project)?;
+                // Out of their reach unless they hold a role on it themselves: the live feed tells
+                // them (docs/workspace.md, "The live feed").
+                let keeps = c.query_row(&format!("SELECT 1 WHERE {}", crate::groups::REACHES), [project, m.as_str()], |r| r.get::<_, i64>(0)).optional()?.is_some();
+                if !keeps {
+                    let data = json!({ "user": m, "handle": m, "role": null, "environments": null, "reason": "org_transfer" });
+                    crate::events::emit(c, project, now, crate::events::Kind::MemberRemoved, m, &actor.id, data)?;
+                }
             }
             let mut p = load(c, project)?;
             p.role = crate::groups::effective_role(c, project, &user)?;
