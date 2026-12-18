@@ -509,6 +509,8 @@ export interface ConnectorLiveState {
   error: string | null;
   last_synced: number | null;
   every_ms: number | null;
+  /** Rows its newest sync left out for a NULL key. */
+  null_keys: number;
 }
 
 /** A connector fed from roll Postgres, as `…/connectors/roll-postgres` answers it. */
@@ -534,6 +536,7 @@ export interface PostgresLink {
   /** Only on one link's answer: what it's doing now, and its count so far while it reads. */
   state?: PostgresLinkState;
   indexed?: number | null;
+  null_keys?: number;
   /** Only on one link's answer: its newest job. */
   last_job?: {
     id: string;

@@ -1330,7 +1330,7 @@ impl Control {
                 }
                 c.wake_for_suggestions().await;
                 c.wake_for_streams().await;
-                c.sweep_postgres_lag();
+                c.sweep_postgres_lag().await;
             }
         });
     }
@@ -2724,6 +2724,8 @@ impl Control {
     async fn delete_run(&self, id: &str) -> Result<()> {
         let c = self.get(id).await?;
         let _op = self.operation(&c, true, "delete")?;
+        // What its roll Postgres links reported goes with it.
+        self.postgres.forget_cluster(&c.id);
         // Kept for restoring, its storage is copied: what it holds, a reset waiting included. One
         // whose reset can't be carried out is kept as it is, the reset given up.
         if !self.cfg.deleted_retention.is_zero()

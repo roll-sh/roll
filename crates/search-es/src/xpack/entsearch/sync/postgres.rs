@@ -60,7 +60,9 @@ use tokio_rustls::rustls::pki_types::pem::PemObject;
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
 /// What one statement may take on the server, and how long a transaction may sit idle (a sync
 /// that stalls can't hold a snapshot open).
-const SESSION: &str = "-c statement_timeout=300000 -c idle_in_transaction_session_timeout=600000 -c standard_conforming_strings=on";
+/// Only the catalog's names resolve unqualified (an owner's `public.to_json` never stands in for
+/// Postgres' own), and the session's transactions are read-only.
+const SESSION: &str = "-c statement_timeout=300000 -c idle_in_transaction_session_timeout=600000 -c standard_conforming_strings=on -c search_path=pg_catalog,pg_temp -c default_transaction_read_only=on";
 /// The client's own limit on a statement: the server's plus some slack.
 const QUERY_TIMEOUT: Duration = Duration::from_secs(330);
 /// The most a page's answer may take on the wire (rows, their keys again, framing, TLS).
@@ -516,8 +518,8 @@ async fn tables(conn: &Conn, sink: &Sink<'_>, schema: &str, wanted: &[String], i
             &conn.window,
             &format!("reading the primary key of [{schema}.{name}]"),
             c.query(
-                "SELECT a.attname::text, format_type(a.atttypid, a.atttypmod) FROM pg_catalog.pg_index i JOIN pg_catalog.pg_class c ON c.oid = i.indrelid JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace \
-                 CROSS JOIN LATERAL unnest(i.indkey::int2[]) WITH ORDINALITY AS k(attnum, ord) JOIN pg_catalog.pg_attribute a ON a.attrelid = c.oid AND a.attnum = k.attnum \
+                "SELECT a.attname::pg_catalog.text, pg_catalog.format_type(a.atttypid, a.atttypmod) FROM pg_catalog.pg_index i JOIN pg_catalog.pg_class c ON c.oid = i.indrelid JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace \
+                 CROSS JOIN LATERAL pg_catalog.unnest(i.indkey::pg_catalog.int2[]) WITH ORDINALITY AS k(attnum, ord) JOIN pg_catalog.pg_attribute a ON a.attrelid = c.oid AND a.attnum = k.attnum \
                  WHERE i.indisprimary AND n.nspname = $1 AND c.relname = $2 ORDER BY k.ord",
                 &[&schema, &name],
             ),
@@ -536,7 +538,7 @@ async fn tables(conn: &Conn, sink: &Sink<'_>, schema: &str, wanted: &[String], i
                 &conn.window,
                 &format!("reading [{schema}.{name}]"),
                 c.query_opt(
-                    "SELECT format_type(a.atttypid, a.atttypmod) FROM pg_catalog.pg_attribute a JOIN pg_catalog.pg_class c ON c.oid = a.attrelid JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace \
+                    "SELECT pg_catalog.format_type(a.atttypid, a.atttypmod) FROM pg_catalog.pg_attribute a JOIN pg_catalog.pg_class c ON c.oid = a.attrelid JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace \
                      WHERE n.nspname = $1 AND c.relname = $2 AND a.attname = $3 AND a.attnum > 0 AND NOT a.attisdropped",
                     &[&schema, &name, &col],
                 ),
@@ -585,6 +587,9 @@ pub async fn sync(v: &Values, sink: &mut Sink<'_>, full: bool, cursor: &Value, e
     Ok(crate::obj! { "tables" => Value::Obj(next) })
 }
 
+/// A job's `metadata` count of rows a NULL key kept out (never read).
+pub const NULL_KEYS: &str = "null_key_row_count";
+
 /// The most text a linked source's query may be.
 pub const QUERY_MAX: usize = 64 << 10;
 
@@ -622,6 +627,61 @@ pub fn check_query(q: &str) -> Result<String, String> {
         return Err("[query] is a SELECT (or WITH, VALUES, TABLE)".into());
     }
     Ok(q.to_string())
+}
+
+/// `fut` within [`QUERY_TIMEOUT`].
+async fn timed<T>(fut: impl std::future::Future<Output = T>) -> Result<T, String> {
+    tokio::time::timeout(QUERY_TIMEOUT, fut).await.map_err(|_| "the database didn't answer in time".to_string())
+}
+
+/// Fields a linked source's columns can't be: roll's own (`_timestamp`) and Elasticsearch's
+/// metadata fields, which a document's source can't hold.
+pub const RESERVED_COLUMNS: &[&str] = &[
+    "_timestamp", "_id", "_index", "_source", "_routing", "_ignored", "_seq_no", "_version", "_primary_term", "_tier", "_field_names", "_doc_count", "_data_stream_timestamp", "_feature", "_nested_path", "_meta", "_inference_fields",
+];
+
+/// What a linked source reads, checked as its reader before a connector is made: the table or the
+/// query is there and readable, its key and incremental columns are among its columns, and no
+/// column is named as a field roll or Elasticsearch writes. Reads no row: a table's columns from
+/// the catalog, a query's from preparing it (which runs nothing). Bounded and timed out as a
+/// sync's catalog queries are.
+pub async fn probe(target: &Target, src: &Source) -> Result<(), String> {
+    let conn = tokio::time::timeout(CONNECT_TIMEOUT * 2, connect(target)).await.map_err(|_| "connecting to the database timed out".to_string())??;
+    conn.window.open(CATALOG_WINDOW);
+    let (name, columns): (String, Vec<String>) = match (&src.table, &src.query) {
+        (Some(t), _) => {
+            let rows = timed(conn.client.query(
+                "SELECT a.attname::pg_catalog.text FROM pg_catalog.pg_attribute a JOIN pg_catalog.pg_class c ON c.oid = a.attrelid JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace \
+                 WHERE n.nspname OPERATOR(pg_catalog.=) $1 AND c.relname OPERATOR(pg_catalog.=) $2 AND a.attnum OPERATOR(pg_catalog.>) 0 AND NOT a.attisdropped ORDER BY a.attnum",
+                &[&src.schema, t],
+            ))
+            .await?
+            .map_err(|e| format!("reading the columns of [{}.{t}] failed: {}", src.schema, db_error(e)))?;
+            let cols: Vec<String> = rows.iter().map(|r| r.get(0)).collect();
+            if cols.is_empty() {
+                return Err(format!("[{}.{t}] doesn't exist, or the database's owner can't read it", src.schema));
+            }
+            // Readable as the reader (its owner's rights), not just listed.
+            let from = format!("{}.{}", ident(&src.schema), ident(t));
+            timed(conn.client.prepare(&format!("SELECT 1 FROM {from} t LIMIT 0"))).await?.map_err(|e| format!("[{}.{t}] can't be read: {}", src.schema, db_error(e)))?;
+            (format!("{}.{t}", src.schema), cols)
+        }
+        (None, Some(q)) => {
+            let q = check_query(q)?;
+            let stmt = timed(conn.client.prepare(&format!("SELECT * FROM ({q}) t LIMIT 0"))).await?.map_err(|e| format!("the query doesn't run: {}", db_error(e)))?;
+            ("the query".to_string(), stmt.columns().iter().map(|c| c.name().to_string()).collect())
+        }
+        (None, None) => return Err("name a [table] or a [query]".into()),
+    };
+    if let Some(c) = columns.iter().find(|c| RESERVED_COLUMNS.contains(&c.as_str())) {
+        return Err(format!("{name} has a column [{c}], a field roll or Elasticsearch writes itself: name it otherwise in a query (SELECT {c} AS source{c}, …)"));
+    }
+    for k in src.key.iter().chain(src.incremental.iter()) {
+        if !columns.contains(k) {
+            return Err(format!("{name} has no column [{k}]"));
+        }
+    }
+    Ok(())
 }
 
 /// A type's name as a cast takes it: its schema's when it isn't the catalog's.
@@ -666,8 +726,8 @@ pub async fn sync_linked(target: &Target, src: &Source, sink: &mut Sink<'_>, ful
             &conn.window,
             &format!("reading the primary key of [{name}]"),
             conn.client.query(
-                "SELECT a.attname::text, pg_catalog.format_type(a.atttypid, a.atttypmod) FROM pg_catalog.pg_index i JOIN pg_catalog.pg_class c ON c.oid = i.indrelid JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace \
-                 CROSS JOIN LATERAL pg_catalog.unnest(i.indkey::int2[]) WITH ORDINALITY AS k(attnum, ord) JOIN pg_catalog.pg_attribute a ON a.attrelid = c.oid AND a.attnum = k.attnum \
+                "SELECT a.attname::pg_catalog.text, pg_catalog.format_type(a.atttypid, a.atttypmod) FROM pg_catalog.pg_index i JOIN pg_catalog.pg_class c ON c.oid = i.indrelid JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace \
+                 CROSS JOIN LATERAL pg_catalog.unnest(i.indkey::pg_catalog.int2[]) WITH ORDINALITY AS k(attnum, ord) JOIN pg_catalog.pg_attribute a ON a.attrelid = c.oid AND a.attnum = k.attnum \
                  WHERE i.indisprimary AND n.nspname = $1 AND c.relname = $2 ORDER BY k.ord",
                 &[&src.schema, &table],
             ),
@@ -714,68 +774,101 @@ struct Read<'a> {
     progress: Option<&'a (dyn Fn(u64) + Sync)>,
 }
 
+/// `a OP b` with Postgres' own operator, whatever operators the database's owner made.
+fn op(o: &str) -> String {
+    format!(" OPERATOR(pg_catalog.{o}) ")
+}
+
+/// How far back an incremental sync reads from its cursor on a timestamp: a row whose transaction
+/// committed after the last sync's snapshot with an older value (`now()` taken early) is read
+/// again rather than missed. At least the session's statement and idle timeouts, the longest a
+/// transaction of a sync's own length can stay open.
+pub const LOOKBACK: &str = "15 minutes";
+
+/// Whether a type (as [`type_name`] or `format_type` names it) is a point in time, which
+/// [`LOOKBACK`] applies to.
+fn is_time(ty: &str) -> bool {
+    let t = ty.trim_matches('"').to_ascii_lowercase();
+    t.starts_with("timestamp") || t == "date"
+}
+
 /// A page's query: at most `n` rows after `after` (the last key's values as text), cut by the
 /// server once their documents' sizes pass [`PAGE_BYTES`] (always at least one row). It answers
 /// each row's document as JSON text (NULL when over [`DOC_BYTES_MAX`]): roll's fields, then the
-/// columns as `{schema}_{table}_{column}`, built by the server so the sync never parses it. Then
-/// the document's `_id` (`{database}_{schema}_{table}_{key values joined by _}`) and the key
-/// values as text.
+/// columns (as `{schema}_{table}_{column}` for [`Naming::Elastic`], as named for
+/// [`Naming::Plain`]), built by the server so the sync never parses it. Then the document's `_id`
+/// and the key values as text. A row with a NULL key is never read (it has no place in key
+/// order; [`read_table`] counts them).
+///
+/// Every function and operator is Postgres' own (`pg_catalog.`, `OPERATOR(pg_catalog.…)`): an
+/// owner's `public.to_json(integer)` fits an integer column better than the catalog's, and would
+/// run as the reader.
 fn page_sql(r: &Read, after: Option<&[String]>, n: usize) -> (String, Vec<String>) {
     let t = r.table;
     let mut params: Vec<String> = Vec::new();
     // A value as the next parameter: text, cast to `ty` by the server.
     let mut bind = |v: &str, ty: &str| {
         params.push(v.to_string());
-        if ty == "text" { format!("${}::text", params.len()) } else { format!("${}::text::{ty}", params.len()) }
+        if ty == "text" { format!("${}::pg_catalog.text", params.len()) } else { format!("${}::pg_catalog.text::{ty}", params.len()) }
     };
     let ts = bind(r.ts, "text");
+    let (cat, gt, ge, lt, minus, cut) = (op("||"), op(">"), op(">="), op("<"), op("-"), op("#>>"));
     // roll's fields before the columns, and what each column's name starts with.
     let (fields, prefix, id_head) = match r.naming {
         Naming::Elastic => {
             let (db, schema, table) = (bind(r.database, "text"), bind(r.schema, "text"), bind(&t.name, "text"));
             let prefix = bind(&format!("{}_{}_", r.schema, t.name), "text");
             let fields = format!(
-                "UNION ALL SELECT 0, 1, 'database', to_json({db}) \
-                 UNION ALL SELECT 0, 2, 'schema', to_json({schema}) \
-                 UNION ALL SELECT 0, 3, 'table', to_json({table}) "
+                "UNION ALL SELECT 0, 1, 'database', pg_catalog.to_json({db}) \
+                 UNION ALL SELECT 0, 2, 'schema', pg_catalog.to_json({schema}) \
+                 UNION ALL SELECT 0, 3, 'table', pg_catalog.to_json({table}) "
             );
-            (fields, format!("{prefix} || "), format!("{db}, {schema}, {table}, "))
+            (fields, format!("{prefix}{cat}"), format!("{db}, {schema}, {table}, "))
         }
         Naming::Plain => (String::new(), String::new(), String::new()),
     };
-    let mut conds = Vec::new();
+    let mut conds: Vec<String> = t.key.iter().map(|(k, _)| format!("t.{} IS NOT NULL", ident(k))).collect();
     if let Some(vals) = after {
         let cols = t.key.iter().map(|(k, _)| format!("t.{}", ident(k))).collect::<Vec<_>>().join(", ");
         let vals = t.key.iter().zip(vals).map(|((_, ty), v)| bind(v, ty)).collect::<Vec<_>>().join(", ");
-        conds.push(format!("({cols}) > ({vals})"));
+        conds.push(format!("ROW({cols}){gt}ROW({vals})"));
     }
     if let (Some(c), Some(ty), Some(s)) = (r.col, &t.incremental, r.since) {
-        conds.push(format!("t.{} >= {}", ident(c), bind(s, ty)));
+        let since = bind(s, ty);
+        let from = if r.naming == Naming::Plain && is_time(ty) { format!("({since}{minus}'{LOOKBACK}'::pg_catalog.interval)") } else { since };
+        conds.push(format!("t.{}{ge}{from}", ident(c)));
     }
     let filter = if conds.is_empty() { String::new() } else { format!(" WHERE {}", conds.join(" AND ")) };
     let order = t.key.iter().map(|(k, _)| format!("t.{}", ident(k))).collect::<Vec<_>>().join(", ");
     let ocols = (0..t.key.len()).map(|i| format!("o{i}")).collect::<Vec<_>>().join(", ");
     let kcols = (0..t.key.len()).map(|i| format!("k{i}")).collect::<Vec<_>>().join(", ");
-    let inner_keys = t.key.iter().enumerate().map(|(i, (k, _))| format!("t.{c} AS o{i}, t.{c}::text AS k{i}", c = ident(k))).collect::<Vec<_>>().join(", ");
-    let id_parts = t.key.iter().map(|(k, _)| format!("to_json(t.{}) #>> '{{}}'", ident(k))).collect::<Vec<_>>().join(", ");
-    let id = format!("concat_ws('_', {id_head}{id_parts})");
+    let inner_keys = t.key.iter().enumerate().map(|(i, (k, _))| format!("t.{c} AS o{i}, t.{c}::pg_catalog.text AS k{i}", c = ident(k))).collect::<Vec<_>>().join(", ");
+    let id = match (r.naming, t.key.len()) {
+        // A key of several columns: its values as a JSON array, so ("a_b", "c") and ("a", "b_c")
+        // are two documents.
+        (Naming::Plain, n) if n > 1 => format!("pg_catalog.json_build_array({})::pg_catalog.text", t.key.iter().map(|(k, _)| format!("t.{}", ident(k))).collect::<Vec<_>>().join(", ")),
+        _ => {
+            let parts = t.key.iter().map(|(k, _)| format!("(pg_catalog.to_json(t.{}){cut}'{{}}')", ident(k))).collect::<Vec<_>>().join(", ");
+            format!("pg_catalog.concat_ws('_', {id_head}{parts})")
+        }
+    };
     let doc = format!(
-        "(SELECT json_object_agg(f.k, f.v ORDER BY f.o, f.n)::text FROM (\
-           SELECT 0 AS o, 0::bigint AS n, '_timestamp'::text AS k, to_json({ts}) AS v \
+        "(SELECT pg_catalog.json_object_agg(f.k, f.v ORDER BY f.o, f.n)::pg_catalog.text FROM (\
+           SELECT 0 AS o, 0::pg_catalog.int8 AS n, '_timestamp'::pg_catalog.text AS k, pg_catalog.to_json({ts}) AS v \
            {fields}\
-           UNION ALL SELECT 1, e.n, {prefix}e.key, e.value FROM json_each(row_to_json(t)) WITH ORDINALITY AS e(key, value, n)\
+           UNION ALL SELECT 1, e.n, {prefix}e.key, e.value FROM pg_catalog.json_each(pg_catalog.row_to_json(t)) WITH ORDINALITY AS e(key, value, n)\
          ) f)"
     );
     let qualified = &t.from;
     let over = DOC_BYTES_MAX + 1;
     let sql = format!(
-        "SELECT CASE WHEN len > {DOC_BYTES_MAX} THEN NULL ELSE j END, id, {kcols} FROM (\
-           SELECT j, len, id, {kcols}, {ocols}, sum(least(len, {over})) OVER (ORDER BY {ocols} ROWS UNBOUNDED PRECEDING) - least(len, {over}) AS before FROM (\
-             SELECT j, octet_length(convert_to(j, 'UTF8')) AS len, id, {kcols}, {ocols} FROM (\
+        "SELECT CASE WHEN len{gt}{DOC_BYTES_MAX} THEN NULL ELSE j END, id, {kcols} FROM (\
+           SELECT j, len, id, {kcols}, {ocols}, pg_catalog.sum(LEAST(len, {over})) OVER (ORDER BY {ocols} ROWS UNBOUNDED PRECEDING){minus}LEAST(len, {over}) AS before FROM (\
+             SELECT j, pg_catalog.octet_length(pg_catalog.convert_to(j, 'UTF8')) AS len, id, {kcols}, {ocols} FROM (\
                SELECT {doc} AS j, {id} AS id, {inner_keys} FROM {qualified} t{filter} ORDER BY {order} LIMIT {n}\
              ) a\
            ) b\
-         ) c WHERE before < {PAGE_BYTES} ORDER BY {ocols}"
+         ) c WHERE before{lt}{PAGE_BYTES} ORDER BY {ocols}"
     );
     (sql, params)
 }
@@ -792,9 +885,16 @@ async fn read_table(conn: &mut Conn, sink: &mut Sink<'_>, r: &Read<'_>) -> Resul
     window.open(CATALOG_WINDOW);
     let tx = wait(sink, &window, &label, conn.client.build_transaction().isolation_level(tokio_postgres::IsolationLevel::RepeatableRead).read_only(true).start()).await?;
     let max: Option<String> = match (r.col, &t.incremental) {
-        (Some(c), Some(_)) => wait(sink, &window, &label, tx.query_one(&format!("SELECT max(t.{})::text FROM {qualified} t", ident(c)), &[])).await?.get(0),
+        (Some(c), Some(_)) => wait(sink, &window, &label, tx.query_one(&format!("SELECT pg_catalog.max(t.{})::pg_catalog.text FROM {qualified} t", ident(c)), &[])).await?.get(0),
         _ => None,
     };
+    // Rows a NULL key keeps out of key order: never read, counted.
+    let nulls = t.key.iter().map(|(k, _)| format!("t.{} IS NULL", ident(k))).collect::<Vec<_>>().join(" OR ");
+    let skipped: i64 = wait(sink, &window, &label, tx.query_one(&format!("SELECT pg_catalog.count(*) FROM {qualified} t WHERE {nulls}"), &[])).await?.get(0);
+    if skipped > 0 {
+        let before = sink.counters.metadata.get(NULL_KEYS).and_then(Value::as_i64).unwrap_or(0);
+        sink.counters.metadata.insert(NULL_KEYS.into(), (before + skipped).into());
+    }
     let mut after: Option<Vec<String>> = None;
     // Pages ask for as many rows as the largest document seen leaves room for.
     let mut largest = DOC_BYTES_MAX;

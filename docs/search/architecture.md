@@ -1662,18 +1662,33 @@ through its own context.
   so nothing has to remember it. Its SQL is search-control's (`roll_postgres::reader_sql`,
   `drop_reader_sql`), run as roll's own SQL (`SqlAs::Internal`: catalog names only, no trigger of
   the owner's fires, checked to be the superuser), never the console's `/query` (the operator's
-  `SqlAs::Owner`). It holds `pg_read_all_data` and
-  nothing else, its sessions' transactions are read-only (`ALTER ROLE … SET
-  default_transaction_read_only`), it opens at most two sessions, and it is marked
-  (`COMMENT ON ROLE … 'roll:search-reader'`): a role of that name that isn't marked, or has any attribute
-  or membership beyond reading, is refused, never changed or dropped, so a link can't take over an
-  app's role. It has no password between syncs.
+  `SqlAs::Owner`). It reads what the database's owners can and nothing more: it is a member
+  (their rights, never their name: `INHERIT TRUE, SET FALSE` from 16) of exactly the roles that own
+  the database's objects now (pg-control's `roles::OWNERS_SQL`, the set its writer role joins:
+  `roll_owner`, the branch's app role), re-granted at every login. Never `pg_read_all_data`: an
+  owner's view, row-security policy, type or function runs as the reader, and through
+  `pg_read_all_data` would read what only a superuser may (`pg_authid`'s verifiers,
+  `pg_subscription`'s connection strings, foreign servers' passwords) into the index; as a member
+  of the owners, the owner's code gains nothing by running as it. Its sessions' transactions are
+  read-only (`ALTER ROLE … SET default_transaction_read_only`, the connection's options, and every
+  sync transaction `READ ONLY`): with the owners' rights, that is what keeps it from writing, and
+  only a sync ever holds its login. Only the catalog's names resolve unqualified
+  (`search_path=pg_catalog,pg_temp` at connect and on the role), and every function and operator
+  the reader's own SQL names is `pg_catalog`'s (`OPERATOR(pg_catalog.…)`), so an owner's
+  `public.to_json(integer)` never stands in for Postgres' own; a linked query names its tables
+  with their schema. It opens at most two sessions and is marked (`COMMENT ON ROLE …
+  'roll:search-reader'`): a role of that name that isn't marked, has any attribute, or is a member
+  by any path of a superuser, `pg_read_all_data`, `pg_write_all_data` or the server's file and
+  program roles is refused, never changed or dropped, so a link can't take over an app's role.
 - **A sync's login.** Every sync asks rolld (`RollPostgres::open`): roll-access says whether the
   maker may still reveal the database (a revoked token or a person who left stops the next sync),
-  then the role gets a new random password valid for a sync's longest (6 h 10 min) and the login
-  goes to the sync in memory (its SCRAM verifier sent on a session whose statements aren't tracked
+  then the role gets a new random password that can start a session for two minutes (only the
+  handshake checks `VALID UNTIL`) and the login goes to the sync in memory (its SCRAM verifier sent on a session whose statements aren't tracked
   or logged: pg-control's `query_internal_after` with `roles::QUIET`). It's never stored, never in a job's error (scrubbed),
-  never shown; the next sync's password ends it. The sync connects through roll Postgres' proxy
+  never shown. However the sync ends (done, failed, canceled, its cluster unloaded mid-way) the
+  role is set back to `NOLOGIN` with no password (`RollPostgres::close`, `close_reader_sql`), so
+  between syncs nothing signs in as it. Linking checks the source the same way first, as the
+  reader and reading no row (`postgres::probe`), then ends that login too. The sync connects through roll Postgres' proxy
   (`options=endpoint=<id>`, or the endpoint's name under the fleet's domain over TLS), which wakes
   a sleeping compute, to the address rolld gave: no egress check is involved, and no tenant input
   picks it.
@@ -1683,8 +1698,12 @@ through its own context.
   checks, statement timeouts racing the job's cancel, and the node's rates. A table's key is its
   primary key unless `key_column` names one; a query (one `SELECT`, `WITH`, `VALUES` or `TABLE`,
   at most 64 KiB, read as a subquery, so a data-changing `WITH` is refused by Postgres) needs
-  `key_column`. A key must be unique and never NULL: a NULL key's row is never read. Each row is a
-  document of its columns as named (plus `_timestamp`), `_id` its key's values joined by `_`.
+  `key_column`. A key must be unique: a row with a NULL key is never read (`IS NOT NULL` on every
+  key column), and counted in the job's `metadata.null_key_row_count` and the link's `null_keys`.
+  Each row is a document of its columns as named (plus `_timestamp`), `_id` its key's value, or for
+  a key of several columns the JSON array of its values (`["a_b","c"]`, never joined, so two keys
+  can't make one id). A column named as a field roll or Elasticsearch writes (`_id`,
+  `_timestamp`, `_source`, …) is refused at link time: name it otherwise in a query.
 - **Incremental; logical replication later.** Incremental syncs read rows whose `incremental_column`
   is at or after the last sync's maximum in its snapshot (`sync_cursor.source`); full syncs read
   everything and delete documents of rows gone since. The default schedules are an incremental
@@ -1695,12 +1714,16 @@ through its own context.
   a week of WAL and keep the database from suspending cleanly; the connector would need
   `REPLICATION` (a role that reads the whole WAL stream, every table's, beyond what the link
   lends) and a `pgoutput` decoder in roll search; and a slot lost in a restore or a branch reset
-  forces a full copy anyway. A cursor needs none of that and reuses the bounded reader. Its
-  limits are a timestamp cursor's ([`postgresql`](#connectors): a row committed late with an
-  older value is caught by the next full sync) and that deletes wait for the full sync.
+  forces a full copy anyway. A cursor needs none of that and reuses the bounded reader. On a
+  timestamp, an incremental sync reads from 15 minutes before its cursor (`postgres::LOOKBACK`, at
+  least the session's statement and idle timeouts): a row whose transaction committed after the
+  last snapshot with an older value (`now()` taken early) is read again rather than missed, and
+  reading a row twice is harmless. A row committed later still, or under an ever-increasing number
+  given out out of commit order, waits for the daily full sync, which also deletes the documents
+  of rows gone since.
 - **Live state.** What each link is doing is on the cluster's status (`GET
   /v1/search/clusters/{id}`, `status.connectors: [{connector, state, indexed, error, last_synced,
-  every_ms}]`) and on the link's own answer (`state`, `indexed`). The states are `copying` (the
+  every_ms, null_keys}]`) and on the link's own answer (`state`, `indexed`, `null_keys`). The states are `copying` (the
   first sync is reading, with its count so far), `syncing`, `synced`, `lagging` (no sync completed in
   twice the incremental schedule's period and a minute), `paused`, `failed` (with why: the job's
   error, scrubbed) and `pending` (`roll_postgres::state_name`). While the cluster is loaded they
@@ -1712,12 +1735,17 @@ through its own context.
   last_synced, at}`, never a credential or a row) and a log line, for the workspace's live feed to
   carry. A link that falls behind its schedule turns `lagging` on the control plane's background
   pass, since no sync reports what doesn't happen. A takeover's new owner knows a sleeping
-  cluster's links only from their documents, once it loads it.
+  cluster's links only from their documents, once it loads it. What a node keeps of its links goes
+  with them: a link deleted through roll's API or its cluster deleted at once, and one deleted
+  through the cluster's own endpoint on the next background pass.
 - **Pause, resume, delete.** Pausing turns both schedules off and cancels a job waiting or
   running; resuming turns them on and starts an incremental sync. Deleting removes the connector
-  and its jobs, then drops the role and ends its sessions (`drop_reader`); the index stays. A
-  role left behind (its project unreachable then, or the connector deleted through the cluster's
-  own endpoint) has no password that works.
+  and its jobs, then drops the role and ends its sessions (`drop_reader_sql`) on the database roll's
+  own record of the link names (`connector.roll`), never the one the configuration shows: the
+  cluster's writers can change that (`PUT _connector/{id}/_configuration`), so a configuration that
+  no longer shows the link is a 409 and nothing is done. The index stays. Linking under an id the
+  cluster has a connector under already is a 409. A role left behind (its project unreachable
+  then, or the connector deleted through the cluster's own endpoint) can't sign in.
 - **On the fleet.** Syncs run on the cluster's owner like every connector's (lease
   `search:cluster:<id>`), their writes go through the cluster's WAL, and a takeover suspends a
   running sync, which the next owner runs again from the last completed sync's cursor (a new

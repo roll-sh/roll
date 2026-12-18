@@ -66,11 +66,14 @@ pub trait Databases: Send + Sync {
     /// Whether `maker` (`operator`, `usr_…`, `operator-token:<grant>`) may reveal project
     /// `project` (its id) now.
     async fn reaches(&self, maker: &str, project: &str) -> bool;
-    /// Makes `role` on the branch, again if it's there: it reads every table, can't write and
-    /// can't sign in.
+    /// Makes `role` on the branch, again if it's there ([`reader_sql`]: what the database's owners
+    /// can read, read-only), unable to sign in.
     async fn issue(&self, project: &str, branch: &str, role: &str) -> std::result::Result<(), String>;
-    /// A login of `role` for one sync: a new random password, valid for at most a sync's longest.
+    /// A login of `role` for one sync: a new random password that can start a session for a
+    /// couple of minutes (only the handshake checks it), ended by [`Self::close`] as the sync ends.
     async fn login(&self, project: &str, branch: &str, role: &str) -> std::result::Result<Login, String>;
+    /// Ends `role`'s login ([`close_reader_sql`]): it can't sign in again until the next login.
+    async fn close(&self, project: &str, branch: &str, role: &str) -> std::result::Result<(), String>;
     /// Drops `role` and ends its sessions; one that's gone (or whose project is) is dropped.
     async fn revoke(&self, project: &str, branch: &str, role: &str) -> std::result::Result<(), String>;
 }
@@ -104,6 +107,8 @@ struct Live {
     failed: Option<String>,
     paused: bool,
     indexed: Option<u64>,
+    /// Rows the last sync left out for a NULL key.
+    null_keys: i64,
     last_synced: Option<i64>,
     every_ms: Option<i64>,
     state: Option<&'static str>,
@@ -183,7 +188,7 @@ impl Hub {
             .filter(|((c, _), _)| c == cluster)
             .map(|((_, id), l)| {
                 let state = l.state(now);
-                json!({ "connector": id, "state": state, "indexed": l.indexed, "error": l.failed.clone().filter(|_| state == "failed"), "last_synced": l.last_synced, "every_ms": l.every_ms })
+                json!({ "connector": id, "state": state, "indexed": l.indexed, "error": l.failed.clone().filter(|_| state == "failed"), "last_synced": l.last_synced, "every_ms": l.every_ms, "null_keys": l.null_keys })
             })
             .collect();
         out.sort_by(|a, b| a["connector"].as_str().cmp(&b["connector"].as_str()));
@@ -192,6 +197,11 @@ impl Hub {
 
     fn forget(&self, cluster: &str, connector: &str) {
         self.live.lock().unwrap_or_else(|p| p.into_inner()).remove(&(cluster.to_string(), connector.to_string()));
+    }
+
+    /// Forgets every link of `cluster`.
+    pub(crate) fn forget_cluster(&self, cluster: &str) {
+        self.live.lock().unwrap_or_else(|p| p.into_inner()).retain(|(c, _), _| c != cluster);
     }
 }
 
@@ -214,12 +224,24 @@ impl RollPostgres for Hub {
         db.login(&link.project, &link.branch, &link.role).await
     }
 
+    async fn close(&self, link: &Link) {
+        let Some(db) = self.inner.get() else { return };
+        if valid_role(&link.role)
+            && let Err(e) = db.close(&link.project, &link.branch, &link.role).await
+        {
+            tracing::warn!(project = link.project, role = link.role, error = e, "ending a roll Postgres search link's login failed: its password stops working within minutes anyway");
+        }
+    }
+
     fn report(&self, r: Report) {
         let now = crate::meter::now_ms();
         self.update(&r.cluster, &r.connector, |l| {
             l.every_ms = r.every_ms;
             l.synced_before = l.synced_before || r.synced_before;
-            l.paused = false;
+            // Paused stays paused (a sync already running when it was paused reports on).
+            if !matches!(r.phase, Phase::Running { .. }) {
+                l.null_keys = r.null_keys;
+            }
             match r.phase {
                 Phase::Running { indexed, .. } => {
                     l.running = true;
@@ -251,43 +273,90 @@ pub fn valid_role(role: &str) -> bool {
 }
 
 /// What marks a role roll made for a connector ([`reader_sql`]): its comment. Only a role with it,
-/// and nothing past reading, is ever given a password or dropped on a link's word.
+/// and nothing past what [`reader_sql`] gives it, is ever given a password or dropped on a link's
+/// word.
 pub const READER_MARK: &str = "roll:search-reader";
 
-/// Raises unless the role in `r` is a reader roll made: marked, with no attribute and no
-/// membership but `pg_read_all_data`.
-const READER_CHECK: &str = "IF pg_catalog.shobj_description(r.oid, 'pg_authid') IS DISTINCT FROM 'roll:search-reader' \
-     OR r.rolsuper OR r.rolcreaterole OR r.rolcreatedb OR r.rolreplication OR r.rolbypassrls \
-     OR EXISTS (SELECT 1 FROM pg_catalog.pg_auth_members m JOIN pg_catalog.pg_roles g ON g.oid = m.roleid WHERE m.member = r.oid AND g.rolname <> 'pg_read_all_data') THEN \
-       RAISE EXCEPTION 'the role % is not a reader roll made', r.rolname USING ERRCODE = 'insufficient_privilege'; \
-     END IF;";
+/// The roles a reader's owners may never be members of (by any path), nor the reader itself: a
+/// superuser's powers, the server's files and programs, and every row of every table (an owner's
+/// code would read through the reader what the owner can't).
+const FORBIDDEN: &str = "'pg_read_all_data', 'pg_write_all_data', 'pg_execute_server_program', 'pg_read_server_files', 'pg_write_server_files'";
+
+/// Raises unless the role in `r` is a reader roll made: marked, with no attribute, and a member
+/// (by any path) of no superuser and none of [`FORBIDDEN`].
+fn reader_check() -> String {
+    format!(
+        "IF pg_catalog.shobj_description(r.oid, 'pg_authid') IS DISTINCT FROM '{READER_MARK}' \
+           OR r.rolsuper OR r.rolcreaterole OR r.rolcreatedb OR r.rolreplication OR r.rolbypassrls \
+           OR EXISTS (SELECT 1 FROM pg_catalog.pg_roles s WHERE (s.rolsuper OR s.rolname IN ({FORBIDDEN})) AND s.oid <> r.oid AND pg_catalog.pg_has_role(r.oid, s.oid, 'MEMBER')) THEN \
+           RAISE EXCEPTION 'the role % is not a reader roll made', r.rolname USING ERRCODE = 'insufficient_privilege'; \
+         END IF;"
+    )
+}
 
 /// The SQL that makes connector role `role` ([`valid_role`]), again if it's there, as roll's own
 /// SQL on the branch (rolld: pg-control's `SqlAs::Internal`, catalog names only, no trigger of the
-/// owner's fires): it reads every table (`pg_read_all_data`), can't write (no write grant, and its
-/// sessions' transactions are read-only), opens at most two sessions, and is marked
-/// [`READER_MARK`]. With `login` (a SCRAM verifier, and when it stops working) it may sign in until
-/// then; without, it can't. A role of that name that isn't such a reader is refused, never changed.
-/// Plain Postgres (14 and later): nothing of an engine's own.
-pub fn reader_sql(role: &str, login: Option<(&str, &str)>) -> String {
-    debug_assert!(valid_role(role));
+/// owner's fires).
+///
+/// It reads what the database's owners can, and no more: it's a member (their rights, never
+/// their name: `INHERIT TRUE, SET FALSE` from 16) of exactly the roles `owners` (a query answering
+/// `rolname`, rolld's pg-control `roles::OWNERS_SQL`, as its writer role is) names now, skipping
+/// any that is a superuser, has an attribute, or is a member of one of [`FORBIDDEN`]. Never
+/// `pg_read_all_data`: an owner's view, policy, type or function runs as the reader, and would
+/// read through it what only a superuser may (`pg_authid`, `pg_subscription`'s connection
+/// strings). Owners' code gains nothing by running as it.
+///
+/// Its sessions' transactions are read-only (`default_transaction_read_only`, which a sync's own
+/// transactions are too), only the catalog's names resolve unqualified, it opens at most two
+/// sessions, and it is marked [`READER_MARK`]. With `login` (a SCRAM verifier, and when it stops
+/// working) it may sign in until then; without, it can't. A role of that name that isn't such a
+/// reader is refused, never changed. Plain Postgres (14 and later): nothing of an engine's own.
+pub fn reader_sql(role: &str, owners: &str, login: Option<(&str, &str)>) -> String {
+    debug_assert!(valid_role(role) && !owners.contains("$roll_owners$"));
+    let check = reader_check();
     let login = match login {
         Some((verifier, until)) => format!("EXECUTE pg_catalog.format('ALTER ROLE {role} LOGIN PASSWORD %L VALID UNTIL %L', '{}', '{}');", verifier.replace('\'', "''"), until.replace('\'', "''")),
         None => format!("EXECUTE 'ALTER ROLE {role} NOLOGIN PASSWORD NULL';"),
     };
     format!(
-        "DO $roll_reader$ DECLARE r pg_catalog.pg_roles%ROWTYPE; BEGIN \
-           SELECT * INTO r FROM pg_catalog.pg_roles WHERE rolname = '{role}'; \
+        "DO $roll_reader$ DECLARE r pg_catalog.pg_roles%ROWTYPE; o record; \
+           v16 boolean := pg_catalog.current_setting('server_version_num')::pg_catalog.int4 OPERATOR(pg_catalog.>=) 160000; BEGIN \
+           SELECT * INTO r FROM pg_catalog.pg_roles WHERE rolname OPERATOR(pg_catalog.=) '{role}'; \
            IF NOT FOUND THEN \
              EXECUTE 'CREATE ROLE {role} NOLOGIN CONNECTION LIMIT 2'; \
              EXECUTE 'COMMENT ON ROLE {role} IS ''{READER_MARK}'''; \
-             SELECT * INTO r FROM pg_catalog.pg_roles WHERE rolname = '{role}'; \
+             SELECT * INTO r FROM pg_catalog.pg_roles WHERE rolname OPERATOR(pg_catalog.=) '{role}'; \
            END IF; \
-           {READER_CHECK} \
+           {check} \
            EXECUTE 'ALTER ROLE {role} INHERIT CONNECTION LIMIT 2'; \
-           EXECUTE 'GRANT pg_read_all_data TO {role}'; \
            EXECUTE 'ALTER ROLE {role} SET default_transaction_read_only = on'; \
+           EXECUTE 'ALTER ROLE {role} SET search_path = pg_catalog, pg_temp'; \
+           FOR o IN SELECT g.rolname FROM pg_catalog.pg_auth_members m JOIN pg_catalog.pg_roles g ON g.oid OPERATOR(pg_catalog.=) m.roleid WHERE m.member OPERATOR(pg_catalog.=) r.oid LOOP \
+             EXECUTE pg_catalog.format('REVOKE %I FROM {role}', o.rolname); \
+           END LOOP; \
+           FOR o IN EXECUTE $roll_owners$ {owners} $roll_owners$ LOOP \
+             CONTINUE WHEN o.rolname::pg_catalog.text LIKE 'pg\\_%' OR EXISTS (SELECT 1 FROM pg_catalog.pg_roles x WHERE x.rolname OPERATOR(pg_catalog.=) o.rolname \
+               AND (x.rolsuper OR x.rolcreaterole OR x.rolcreatedb OR x.rolreplication OR x.rolbypassrls \
+                    OR EXISTS (SELECT 1 FROM pg_catalog.pg_roles s WHERE (s.rolsuper OR s.rolname IN ({FORBIDDEN})) AND s.oid <> x.oid AND pg_catalog.pg_has_role(x.oid, s.oid, 'MEMBER')))); \
+             IF v16 THEN EXECUTE pg_catalog.format('GRANT %I TO {role} WITH INHERIT TRUE, SET FALSE', o.rolname); \
+             ELSE EXECUTE pg_catalog.format('GRANT %I TO {role}', o.rolname); END IF; \
+           END LOOP; \
            {login} \
+         END $roll_reader$;"
+    )
+}
+
+/// The SQL that ends connector role `role`'s login (`NOLOGIN`, no password) after a sync; a role
+/// that isn't there is done, one that isn't a reader roll made is refused.
+pub fn close_reader_sql(role: &str) -> String {
+    debug_assert!(valid_role(role));
+    let check = reader_check();
+    format!(
+        "DO $roll_reader$ DECLARE r pg_catalog.pg_roles%ROWTYPE; BEGIN \
+           SELECT * INTO r FROM pg_catalog.pg_roles WHERE rolname OPERATOR(pg_catalog.=) '{role}'; \
+           IF NOT FOUND THEN RETURN; END IF; \
+           {check} \
+           EXECUTE 'ALTER ROLE {role} NOLOGIN PASSWORD NULL'; \
          END $roll_reader$;"
     )
 }
@@ -296,12 +365,13 @@ pub fn reader_sql(role: &str, login: Option<(&str, &str)>) -> String {
 /// A role of that name that isn't a reader roll made is refused, never dropped.
 pub fn drop_reader_sql(role: &str) -> String {
     debug_assert!(valid_role(role));
+    let check = reader_check();
     format!(
         "DO $roll_reader$ DECLARE r pg_catalog.pg_roles%ROWTYPE; BEGIN \
-           SELECT * INTO r FROM pg_catalog.pg_roles WHERE rolname = '{role}'; \
+           SELECT * INTO r FROM pg_catalog.pg_roles WHERE rolname OPERATOR(pg_catalog.=) '{role}'; \
            IF NOT FOUND THEN RETURN; END IF; \
-           {READER_CHECK} \
-           PERFORM pg_catalog.pg_terminate_backend(pid) FROM pg_catalog.pg_stat_activity WHERE usename = '{role}'; \
+           {check} \
+           PERFORM pg_catalog.pg_terminate_backend(pid) FROM pg_catalog.pg_stat_activity WHERE usename OPERATOR(pg_catalog.=) '{role}'; \
            EXECUTE 'DROP OWNED BY {role}'; \
            EXECUTE 'DROP ROLE {role}'; \
          END $roll_reader$;"
@@ -468,11 +538,26 @@ impl Control {
         }
     }
 
-    /// Links whose syncs fell behind their schedule turn `lagging` (with an event): asked on the
-    /// background pass, since no sync reports what doesn't happen.
-    pub(crate) fn sweep_postgres_lag(&self) {
+    /// On the background pass: links whose syncs fell behind their schedule turn `lagging` (with an
+    /// event), since no sync reports what doesn't happen; and what's kept of links that are gone
+    /// (their cluster deleted, or the connector deleted through the cluster's own endpoint) goes.
+    pub(crate) async fn sweep_postgres_lag(&self) {
         let keys: Vec<(String, String)> = self.postgres.live.lock().unwrap_or_else(|p| p.into_inner()).keys().cloned().collect();
+        let mut clusters: HashMap<String, Option<Vec<String>>> = HashMap::new();
         for (cluster, connector) in keys {
+            // The cluster's links now: from its documents when loaded here; `None` keeps them.
+            if !clusters.contains_key(&cluster) {
+                let known = match self.get(&cluster).await {
+                    Err(ControlError::NotFound(_)) => Some(Vec::new()),
+                    Ok(c) => self.node.get_loaded(&c.name).map(|_| self.postgres_states(&c).iter().filter_map(|s| s["connector"].as_str().map(str::to_string)).collect()),
+                    Err(_) => None,
+                };
+                clusters.insert(cluster.clone(), known);
+            }
+            if clusters.get(&cluster).and_then(Option::as_ref).is_some_and(|known| !known.contains(&connector)) {
+                self.postgres.forget(&cluster, &connector);
+                continue;
+            }
             self.postgres.update(&cluster, &connector, |_| {});
         }
     }
@@ -539,8 +624,28 @@ impl Control {
         let role = role_for(&c.id, &cid);
         let link = Link { maker: who.maker, project: project.clone(), branch: branch.clone(), role: role.clone(), schema, table: table.clone(), query, key };
         let path = format!("/_connector/{cid}");
-        let existed = self.call_as_roll(&c, EsRequest::new("GET", &path), true).await.status < 300;
+        // Never over another connector (a link of its own, or one made through the cluster's
+        // endpoint): a link is a new connector.
+        if self.call_as_roll(&c, EsRequest::new("GET", &path), true).await.status < 300 {
+            return Err(ControlError::Conflict(format!("the cluster has a connector [{cid}] already: delete it first, or link under another [id]")));
+        }
         db.issue(&project, &branch, &role).await.map_err(ControlError::Unavailable)?;
+        // What it reads, checked as the reader before anything is made in the cluster: there,
+        // readable, its key and incremental columns among its columns, none named as a field roll
+        // or Elasticsearch writes. Its login ends either way.
+        let checked = match db.login(&project, &branch, &role).await {
+            Ok(login) => {
+                let src = search_es::xpack::entsearch::sync::roll_postgres::source_of(&link, incremental.clone(), 1);
+                let probed = search_es::xpack::entsearch::sync::postgres::probe(&search_es::xpack::entsearch::sync::roll_postgres::target_of(login), &src).await.map_err(invalid);
+                let _ = db.close(&project, &branch, &role).await;
+                probed
+            }
+            Err(e) => Err(ControlError::Unavailable(e)),
+        };
+        if let Err(e) = checked {
+            let _ = db.revoke(&project, &branch, &role).await;
+            return Err(e);
+        }
         let name = b.name.unwrap_or_else(|| format!("{} from {}", table.as_deref().unwrap_or("query"), b.project));
         let call = |method: &str, uri: String, body: Value, link: Option<&Link>| {
             let mut req = EsRequest::json(method, &uri, bytes::Bytes::from(body.to_string()));
@@ -563,12 +668,10 @@ impl Control {
                 continue;
             }
             // A connector this link made goes again rather than stay half made, and its role.
-            if !existed {
-                if i > 0 {
-                    let _ = self.call_as_roll(&c, EsRequest::new("DELETE", &format!("{path}?hard=true&delete_sync_jobs=true")), true).await;
-                }
-                let _ = db.revoke(&project, &branch, &role).await;
+            if i > 0 {
+                let _ = self.call_as_roll(&c, EsRequest::new("DELETE", &format!("{path}?hard=true&delete_sync_jobs=true")), true).await;
             }
+            let _ = db.revoke(&project, &branch, &role).await;
             return Err(refused(resp.status, &resp.body));
         }
         self.postgres_link(id, &cid).await
@@ -618,6 +721,7 @@ impl Control {
         if let Some(s) = self.postgres_states(&c).into_iter().find(|s| s["connector"] == cid) {
             out["state"] = s["state"].clone();
             out["indexed"] = s["indexed"].clone();
+            out["null_keys"] = s["null_keys"].clone();
         }
         Ok(out)
     }
@@ -663,24 +767,35 @@ impl Control {
     pub async fn delete_postgres_link(&self, id: &str, cid: &str) -> Result<Value> {
         let (c, v) = self.pg_connector(id, cid).await?;
         let db = self.postgres.get()?;
+        // Where its role is comes only from the link roll recorded, never from the configuration
+        // the cluster's writers can change: a configuration that no longer shows the link (re-aimed
+        // at another database through the cluster's endpoint) is refused, nothing done.
+        let link = self.node.get_loaded(&c.name).and_then(|l| search_es::xpack::entsearch::sync::roll_postgres::link_of(&l.cluster.state(), cid));
+        if let Some(l) = &link {
+            let shown = |k: &str| config_value(&v, k).as_str().unwrap_or_default().to_string();
+            if shown("project") != l.project || shown("branch") != l.branch {
+                return Err(ControlError::Conflict(format!(
+                    "connector [{cid}]'s configuration names another database than it was linked to (project [{}], branch [{}]): put those back with PUT _connector/{cid}/_configuration, then delete it",
+                    l.project, l.branch
+                )));
+            }
+        }
         let resp = self.call_as_roll(&c, EsRequest::new("DELETE", &format!("/_connector/{cid}?hard=true&delete_sync_jobs=true")), true).await;
         if resp.status >= 300 {
             return Err(refused(resp.status, &resp.body));
         }
         self.postgres.forget(&c.id, cid);
-        // The role is named by the cluster and the connector, on the database the connector
-        // shows; a role that isn't there (re-aimed, or its project gone) has nothing to drop.
-        let (project, branch) = (config_value(&v, "project"), config_value(&v, "branch"));
-        let mut revoked = false;
-        if let (Some(p), Some(b)) = (project.as_str().filter(|s| !s.is_empty()), branch.as_str().filter(|s| !s.is_empty())) {
-            revoked = match db.revoke(p, b, &role_for(&c.id, cid)).await {
+        // No link (a branch's copy, which never had a role of its own): nothing to drop.
+        let revoked = match link.filter(|l| valid_role(&l.role)) {
+            None => false,
+            Some(l) => match db.revoke(&l.project, &l.branch, &l.role).await {
                 Ok(()) => true,
                 Err(e) => {
-                    tracing::warn!(cluster = c.name, connector = cid, error = e, "dropping a roll Postgres connector's role failed: it can't sign in (no password outlives a sync)");
+                    tracing::warn!(cluster = c.name, connector = cid, error = e, "dropping a roll Postgres connector's role failed: it can't sign in (no login outlives a sync)");
                     false
                 }
-            };
-        }
+            },
+        };
         Ok(json!({ "deleted": true, "role_dropped": revoked }))
     }
 }

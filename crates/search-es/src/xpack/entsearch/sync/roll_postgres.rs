@@ -131,6 +131,8 @@ pub struct Report {
     pub synced_before: bool,
     /// The incremental schedule's period (ms), when it has one on.
     pub every_ms: Option<i64>,
+    /// Rows this sync left out for a NULL key.
+    pub null_keys: i64,
 }
 
 /// roll Postgres as the node reaches it (rolld's, in process): the connector's source side, which
@@ -140,8 +142,35 @@ pub trait RollPostgres: Send + Sync {
     /// A login of `link.role` for one sync, once `link.maker` may still reveal the project.
     /// Never stored; its error never holds a credential.
     async fn open(&self, link: &Link) -> Result<Login, String>;
+    /// Ends `link.role`'s login (it can't sign in again until the next [`Self::open`]): after every
+    /// sync, however it ends.
+    async fn close(&self, link: &Link);
     /// What a sync is doing now: at its start, after each page, and as it ends.
     fn report(&self, _report: Report) {}
+}
+
+/// Closes a sync's login however the sync ends: returned, failed, or dropped mid-way (its
+/// cluster unloaded, a panic).
+struct CloseOnDrop(Option<(Postgres, Link)>);
+
+impl Drop for CloseOnDrop {
+    fn drop(&mut self) {
+        if let Some((pg, link)) = self.0.take()
+            && let Ok(rt) = tokio::runtime::Handle::try_current()
+        {
+            rt.spawn(async move { pg.0.close(&link).await });
+        }
+    }
+}
+
+/// A login as a sync's connection target: to exactly the address roll gave, over TLS when it says.
+pub fn target_of(login: Login) -> Target {
+    Target { host: login.host, addr: login.addr, user: login.user, password: Some(login.password), database: login.database, options: login.options, tls: login.tls.then_some(None) }
+}
+
+/// What a link reads, as [`super::postgres::probe`] and a sync take it.
+pub fn source_of(link: &Link, incremental: Option<String>, fetch: usize) -> Source {
+    Source { schema: link.schema.clone(), table: link.table.clone(), query: link.query.clone(), key: link.key.clone(), incremental, fetch }
 }
 
 /// A link's state: `paused` (its schedules off), `copying` (its first sync is reading), `syncing`,
@@ -178,7 +207,8 @@ fn paused(c: &Value) -> bool {
 
 /// Every linked `roll_postgres` connector of a loaded cluster and what it's doing, from its
 /// documents (a running job's counts are as of its last heartbeat): `{connector, state, indexed,
-/// error, last_synced, every_ms}`.
+/// error, last_synced, every_ms, null_keys}` (`null_keys`: rows the newest sync left out for a NULL
+/// key).
 pub fn states(st: &crate::meta::ClusterState, now_ms: i64) -> Vec<Value> {
     use crate::xpack::entsearch::connectors::{CONNECTORS, SYNC_JOBS};
     let mut out = Vec::new();
@@ -196,6 +226,11 @@ pub fn states(st: &crate::meta::ClusterState, now_ms: i64) -> Vec<Value> {
             None => c.get("last_indexed_document_count").cloned().unwrap_or(Value::Null),
         };
         let error = if state == "failed" { c.get("last_sync_error").cloned().unwrap_or(Value::Null) } else { Value::Null };
+        // The running job's, else the newest finished one's.
+        let newest = running.map(|(_, j)| j).or_else(|| {
+            st.metadata.xpack.iter(SYNC_JOBS).filter(|(_, j)| super::connector_of(j) == id).max_by_key(|(_, j)| super::instant_ms(j.get("created_at")).unwrap_or(0)).map(|(_, j)| j)
+        });
+        let null_keys = newest.and_then(|j| j.pointer(&["metadata", super::postgres::NULL_KEYS])).and_then(Value::as_i64).unwrap_or(0);
         out.push(obj! {
             "connector" => id.clone(),
             "state" => state,
@@ -203,6 +238,7 @@ pub fn states(st: &crate::meta::ClusterState, now_ms: i64) -> Vec<Value> {
             "error" => error,
             "last_synced" => last_synced.map(Value::from).unwrap_or(Value::Null),
             "every_ms" => every.map(Value::from).unwrap_or(Value::Null),
+            "null_keys" => null_keys,
         });
     }
     out
@@ -263,6 +299,8 @@ pub async fn sync(cluster: &crate::cluster::Cluster, cid: &str, values: &super::
         return Err(Stop::Failed("the connector's database, table, query or key changed since it was linked: link it again through roll's API".into()));
     }
     let Some(pg) = cluster.config.roll_postgres.clone() else { return Err(Stop::Failed("roll Postgres isn't reachable from this node".into())) };
+    // Its login ends with the sync, whatever ends it.
+    let _close = CloseOnDrop(Some((pg.clone(), link.clone())));
     let login = tokio::select! {
         l = pg.0.open(&link) => l.map_err(Stop::Failed)?,
         s = sink.stopped() => return Err(s),
@@ -270,31 +308,28 @@ pub async fn sync(cluster: &crate::cluster::Cluster, cid: &str, values: &super::
     let (state, now) = (cluster.state(), crate::time::now_millis());
     let c = state.metadata.xpack.get(crate::xpack::entsearch::connectors::CONNECTORS, cid).cloned().unwrap_or(Value::Null);
     drop(state);
-    let report = |phase: Phase| {
-        pg.0.report(Report { cluster: crate::branch::cluster_id(cluster), connector: cid.to_string(), phase, synced_before: c.get("last_synced").is_some_and(|v| !v.is_null()), every_ms: every_ms(&c, now) })
+    let report = |phase: Phase, null_keys: i64| {
+        pg.0.report(Report { cluster: crate::branch::cluster_id(cluster), connector: cid.to_string(), phase, synced_before: c.get("last_synced").is_some_and(|v| !v.is_null()), every_ms: every_ms(&c, now), null_keys })
     };
-    report(Phase::Running { full, indexed: 0 });
+    report(Phase::Running { full, indexed: 0 }, 0);
     let secret = login.password.clone();
-    let target = Target { host: login.host, addr: login.addr, user: login.user, password: Some(login.password), database: login.database, options: login.options, tls: login.tls.then_some(None) };
-    let src = Source {
-        schema: link.schema.clone(),
-        table: link.table.clone(),
-        query: link.query.clone(),
-        key: link.key.clone(),
-        incremental: values.text("incremental_column"),
-        fetch: values.int("fetch_size", 100).map_err(Stop::Failed)?.max(1) as usize,
-    };
-    let progress = |indexed: u64| report(Phase::Running { full, indexed });
+    let target = target_of(login);
+    let src = source_of(&link, values.text("incremental_column"), values.int("fetch_size", 100).map_err(Stop::Failed)?.max(1) as usize);
+    let progress = |indexed: u64| report(Phase::Running { full, indexed }, 0);
     let result = sync_linked(&target, &src, sink, full, cursor, &progress).await.map_err(|s| match s {
         Stop::Failed(e) => Stop::Failed(e.replace(&secret, "[redacted]")),
         other => other,
     });
-    report(match &result {
-        Ok(_) => Phase::Synced { indexed: sink.counters.indexed },
-        Err(Stop::Failed(e)) => Phase::Failed(super::capped(e.clone())),
-        Err(Stop::Canceled) => Phase::Canceled,
-        Err(Stop::Suspended) => Phase::Suspended,
-    });
+    let null_keys = sink.counters.metadata.get(super::postgres::NULL_KEYS).and_then(Value::as_i64).unwrap_or(0);
+    report(
+        match &result {
+            Ok(_) => Phase::Synced { indexed: sink.counters.indexed },
+            Err(Stop::Failed(e)) => Phase::Failed(super::capped(e.clone())),
+            Err(Stop::Canceled) => Phase::Canceled,
+            Err(Stop::Suspended) => Phase::Suspended,
+        },
+        null_keys,
+    );
     result
 }
 
