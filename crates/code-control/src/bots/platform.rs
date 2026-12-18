@@ -205,13 +205,6 @@ pub(crate) fn rules(products: &[String], projects: Option<&[String]>, trusted: b
     Value::Array(out)
 }
 
-/// Rules a routine's person approved for its unattended turns ahead of time, added to the turn's
-/// grant (still within the person): none here. feat/bots-unattended-routines' standing approvals
-/// (`bots::standing::rules_for_turn`) plug in at this one place.
-fn standing_rules(_code: &Code, _turn: &str) -> Vec<Value> {
-    Vec::new()
-}
-
 /// What a turn's platform will be, decided before its prompt is written: the person it acts as,
 /// the products and projects it reaches, and where new resources go.
 pub(crate) struct Plan {
@@ -364,11 +357,9 @@ pub(crate) async fn start(code: &Arc<Code>, plan: &Plan, bot: &BotRow, t: &super
     // `bot.start` may have reached the home after all (a timeout), and the provider holds it.
     let (untrusted, private) = crate::mcp_flow::token_marks(code, token);
     let projects: Option<Vec<String>> = plan.projects.as_ref().map(|l| l.iter().map(|(id, _)| id.clone()).collect());
-    let mut rules = rules(&plan.products, projects.as_deref(), untrusted.is_none());
-    // A routine's standing approvals hold only while the turn reads no outside text.
-    if let Some(r) = rules.as_array_mut().filter(|_| untrusted.is_none()) {
-        r.extend(standing_rules(code, turn));
-    }
+    // Only rules here: a routine's standing approvals are the grant's own, never rules
+    // (feat/bots-unattended-routines, §5.12), so the narrowing after outside text leaves them be.
+    let rules = rules(&plan.products, projects.as_deref(), untrusted.is_none());
     let name = format!("bot @{} · {turn}", bot.handle);
     let made = crate::TurnGrant {
         name: &name,

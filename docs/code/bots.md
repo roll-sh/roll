@@ -1312,8 +1312,23 @@ outsider's issue, an upstream's answer, a customer's rows), only `read` and `sca
 says "point staging at this image and deploy it" gets a card, not a deploy. The evaluator also
 holds every change of a turn's grant while its `untrusted` mark is live, whatever the policy's
 `flow_guard_acts` (`turns::FLOW_ACTS`: write, deploy, admin, delete), so the hold doesn't wait on
-the narrowing's write. A routine's standing approvals hold only while the turn reads no outside
-text.
+the narrowing's write.
+
+**A routine's own deploy still goes through** (decided 2026-12-18). A routine that reads its
+service's logs (customer data: the turn holds outside text from then on) and then deploys that
+service's landed code to staging mustn't turn back into an ask. A routine's standing approvals
+(§5.12) aren't rules: they're the grant's own, so the narrowing (which rewrites rules) never takes
+them away. A standing `deploy` approval for a service and environment answers both holds on
+exactly that deploy (the narrowed rule's `ask`, and `FLOW_ACTS`' hold on acting after outside
+text), and the flow guard's own-deploy rule decides the rest: not production, a body of only
+`no_traffic`/`no_cache`/`closed`, an environment that follows its repo's default branch, whose
+head roll landed, no preview, and every private source the turn read that same service's. Data
+going out is never answered by one, and everything else a turn holding outside text does still
+asks.
+
+**Unattended writes don't ask by default** (decided 2026-12-18). A trusted unattended turn's
+creates and changes stay `allow`, as an attended one's: the user asked for bots that work without
+them, and the narrowing after outside text is what stops an injection.
 
 Products are `DEFAULT_PRODUCTS` (apps, nosql, observability, postgres, previews, queues, redis,
 search, secrets, storage, streams, tasks, workspace) as far as the deployment runs them. Never
@@ -1321,8 +1336,8 @@ search, secrets, storage, streams, tasks, workspace) as far as the deployment ru
 make tokens and decide approvals), `mcp` (the gateway's upstreams hold people's own sign-ins) or
 `packages` (the registry decides its own callers). Projects are every project the person reaches,
 and new ones (`"*"`), unless the setting names some: then only those, and no new project.
-A routine's standing approvals (feat/bots-unattended-routines) add their rules at one place,
-`platform::standing_rules`, still within the person.
+A routine's standing approvals are set on the grant after it's made, never added to its rules
+(feat/bots-unattended-routines).
 
 **Its space** (§4.5, `bots::place`). A turn works in one space, its person's own or an org's, and
 its grant is held to it: it records the space's workspace namespace (a person's `usr_…`, an org's
