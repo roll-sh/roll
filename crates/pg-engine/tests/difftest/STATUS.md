@@ -462,9 +462,23 @@ all of it (round 9's seeds too with `GUARD_SEEDS`).
 
 ## Verification train (agent 162, since 2026-11-07)
 
+**Since 2026-12-18 (agent 363, the user's decision): two tiers of the train itself.**
+`tools/train-tiers.sh` lists them. `tools/batch-train.sh` lands a batch on the GATE (verify build
+with the lib's unit tests, clippy, every crate test binary, regress), built incrementally with
+the caps line `incremental 1`. `tools/full-suite.sh` runs the rest (the verify-checked tests,
+crash, power, isolation, pg_dump_tap) on origin's head after each landing, from a clean build,
+and reverts a candidate that breaks it (red twice on the head, green twice without it, not a
+known flake; else it reports "needs a look"): `~/.cache/pg-engine-train/full/result`. So a
+landed change can be taken back out minutes later: read that file before building on one.
+Measurements go through `tools/lane.sh`, which waits for both tiers.
+
 **Since 2026-11-16 (agent 242): three tiers.** Agents don't run the full train any more.
 
 1. `tools/quick-check.sh`, by the agent before it offers a change (header: steps, environment).
+   Since agent 363 (2026-12-18): one cargo builds the reference harnesses, the tests and the
+   lib's tests; no step that runs tests starts while a batch train runs (`tools/train-wait.sh`);
+   keep `target/verify/incremental` between runs (a rebuild in a minute or two, not 10 to 14),
+   and use `tools/build-prune.sh` (`--stale` while working) where you would delete the target.
    On the agent's own incremental `--profile verify` build: clippy (`--all-targets`, so the
    examples too; a warning new in a changed file fails), the test binaries that cover the diff
    (a path map in the script) plus golden, wire and wire_waits (what the train's crate tests
@@ -487,7 +501,9 @@ all of it (round 9's seeds too with `GUARD_SEEDS`).
    which gives the job's slot back meanwhile (tools/heavy.sh's header). Red, it re-runs the failing stages (and only the failing tests: `lib::<path>` as
    `--lib`, `<target>::<name>` as `--test <target>`, each `--exact`; `TRAIN_PLAN=1` on
    verification-train.sh prints that mapping, agent 293) on the same combination
-   (passing then: a flake, everything lands), else on halving prefixes to name the candidate at
+   (passing then: a flake, everything lands), else, when the failing tests point at one candidate
+   (quick-check's path map), without that one (green: it is at fault, agent 363), else on halving
+   prefixes to name the candidate at
    fault, leaves it out, re-runs the failing stages on the rest and lands them. Result in
    `<run>/result`. Since 2026-11-18 (agent 252) the result says why each failing stage failed
    (the failing tests and their panics, the newly differing units, "engine did not start"),

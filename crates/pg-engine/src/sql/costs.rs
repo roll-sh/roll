@@ -813,6 +813,20 @@ fn constant(e: &Expr) -> Option<Option<Value>> {
     }
 }
 
+/// An expression over no column whose value isn't the statement's one value: it calls a
+/// VOLATILE function (a user's, not inlined, is a subquery).
+fn volatile_value(e: &Expr) -> bool {
+    let (mut vars, mut volatile) = (false, false);
+    e.walk(&mut |x| match x {
+        Expr::Col(..) | Expr::Agg(..) | Expr::Window(..) | Expr::Srf(..) | Expr::Grouping(..) => vars = true,
+        Expr::Call(d, ..) if d.volatility == 'v' => volatile = true,
+        Expr::Subquery(s) if s.func == Some('v') => volatile = true,
+        Expr::Subquery(s) if s.func.is_none() => vars = true,
+        _ => {}
+    });
+    volatile && !vars
+}
+
 impl Est<'_> {
     /// `constant`, a cast of a constant left to run (a custom plan's value through a stable
     /// input routine) evaluated as estimate_expression_value evaluates it; so is a call of a
@@ -831,10 +845,33 @@ impl Est<'_> {
             && def.oid < crate::catalog::FIRST_USER_OID
             && def.volatility != 'v'
             && def.srf.is_none()
-            && args.iter().all(|a| matches!(self.constant(a), Some(Some(_))))
-            && let Ok(v) = crate::sql::expr::eval(e, &[], u.ctx)
+            && let Some(vals) = args.iter().map(|a| self.constant(a).flatten()).collect::<Option<Vec<Value>>>()
         {
-            return Some(Some(v));
+            // (Over the arguments' values as estimated: one that is a user function's call
+            // was run for the estimate once, `estimate_call`, and isn't run again here.)
+            let plain = args.iter().all(|a| matches!(strip(a), Expr::Const(..)));
+            let over;
+            let e = if plain {
+                e
+            } else {
+                let Expr::Call(_, _, ty) = e else { unreachable!() };
+                over = Expr::Call(def.clone(), args.iter().zip(vals).map(|(a, v)| Expr::Const(v, a.ty())).collect(), ty.clone());
+                &over
+            };
+            if let Ok(v) = crate::sql::expr::eval(e, &[], u.ctx) {
+                return Some(Some(v));
+            }
+        }
+        // (A user's STABLE function called with constants and not inlined: run for the
+        // estimate, `ExecCtx::estimate_call`. One that returns no single value stays the
+        // pseudo-constant it was; one that fails fails the planning.)
+        if let (Some(u), Expr::Subquery(s)) = (self.user, strip(e))
+            && s.func == Some('s')
+            && s.kind == crate::sql::expr::SubqueryKind::Scalar
+            && s.call.as_ref().is_some_and(|c| !c.inline)
+            && s.params.iter().all(|a| matches!(a, Expr::Const(..)))
+        {
+            return Some(u.ctx.estimate_call(s));
         }
         constant(e)
     }
@@ -1514,9 +1551,12 @@ impl Est<'_> {
 
     fn binary_op(&self, op: &str, l: &Expr, r: &Expr) -> f64 {
         let mut varonleft = true;
-        let (var, c, op) = match (self.var(l), self.constant(r)) {
+        // (get_restriction_variable takes any other side that reads none of the relation's
+        // columns: a VOLATILE call too, a value not known, var_eq_non_const.)
+        let other = |x: &Expr| self.constant(x).or_else(|| volatile_value(x).then_some(None));
+        let (var, c, op) = match (self.var(l), other(r)) {
             (Some(v), Some(c)) => (v, c, op),
-            _ => match (self.constant(l), self.var(r)) {
+            _ => match (other(l), self.var(r)) {
                 (Some(c), Some(v)) => {
                     varonleft = false;
                     (v, c, commute(op))
@@ -2375,12 +2415,20 @@ fn strings(value: &[u8], lo: &[u8], hi: &[u8]) -> (f64, f64, f64) {
     (one(value), one(lo), one(hi))
 }
 
+/// `ROW(...)::composite`: the parser gives the row constructor the named type and converts
+/// each field to its column's (coerce_record_to_complex; the binder's field casts are in the
+/// constructor's items, costed where they are): no cast of the row itself runs.
+fn row_cast(x: &Expr, from: &DataType, to: &DataType) -> bool {
+    matches!((x, from, to), (Expr::Row(..), DataType::Row(_), DataType::Row(_)))
+}
+
 /// The operators and functions an expression runs per evaluation (cost_qual_eval: each is
 /// cpu_operator_cost times its procost, 1 for built-ins).
 pub fn ops(e: &Expr) -> usize {
     let mut n = 0;
     e.walk(&mut |x| match x {
         Expr::Call(..) => n += 1,
+        Expr::Cast(x, from, to, _) if row_cast(x, from, to) => {}
         Expr::Cast(_, from, to, _) => n += !relabels(from, to) as usize + length_coercion(from, to) as usize,
         Expr::InList(_, list, _) => n += list.len(),
         _ => {}
@@ -2460,12 +2508,15 @@ pub fn qual_cost(e: &Expr) -> f64 {
         Expr::Subquery(s) if s.call.as_ref().is_some_and(|c| !c.inline) => {
             n += s.call.as_ref().map_or(0.0, |c| c.cost)
         }
+        Expr::Cast(x, from, to, _) if row_cast(x, from, to) => {}
         // An I/O conversion (no pg_cast function) runs an output and an input function.
         Expr::Cast(_, from, to, _) if io_cast(from, to) => n += 2.0 + length_coercion(from, to) as u8 as f64,
         Expr::Cast(_, from, to, _) if !binary_coercible(from, to) => {
             n += !relabels(from, to) as u8 as f64 + length_coercion(from, to) as u8 as f64
         }
-        Expr::InList(_, list, _) => n += list.len() as f64,
+        // (A ScalarArrayOpExpr over an ArrayExpr of the values: half its operator a value,
+        // cost_qual_eval_walker's estimate_array_length * 0.5; one value alone is the operator.)
+        Expr::InList(_, list, _) => n += (list.len() as f64 * 0.5).max(1.0),
         // (A domain with constraints checked: cost_qual_eval_walker's one operator. One
         // without any is a RelabelType after eval_const_expressions.)
         Expr::CoerceToDomain(_, d)

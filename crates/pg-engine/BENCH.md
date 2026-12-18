@@ -2115,6 +2115,73 @@ dm seq again, six runs b n n b b n: b49 766.75 / 765.90 / 765.64, n98 766.67 / 7
 
 The 22 (tpch01, G): b49 11.1396 / 11.1394, n98 11.1400 / 11.1407, hashes equal: level.
 
+## Concurrent index validation reads only the changed rows (2026-12-18, agent 351)
+
+`bench/cicw.sh`: reindex.sh's table ri (300,000 rows) plus a row (id 0, k = -1). The index is on
+cw(k), a plpgsql IMMUTABLE function that takes a shared advisory lock only for -1. The build stops on
+its first row, after its snapshot, while a session holding the lock inserts 3,000 rows and commits.
+Three runs a cell. User instructions of the server's cgroup, from the statement until quiet, the
+writer's inserts included alike. n115 = cand/a351-60 (base), n116 = it + this. B/N/N/B, measured
+11:17:43–11:28:25 UTC with no train.
+
+| cell | n115 [range] | n116 [range] | n116 / n115 |
+|---|---:|---:|---:|
+| CIC on cw(k), 3,000 rows written during the build | 28,308.3 M [27,917, 28,711] | 14,581.9 M [14,099, 15,091] | 0.515 |
+| CIC on k, no writes | 1,890.2 M [1,882, 1,907] | 1,893.6 M [1,886, 1,909] | 1.002 |
+
+## A load's linked run written again with column blocks (2026-12-18, agent 351)
+
+b57 = origin `066ea0b2c9`, n115 = `3e8faece89` (the change on it; origin's later commits don't touch
+storage). B/N/N/B, user instructions of the server's cgroup, background work counted. The 22 measured
+05:25:31–05:32:37 UTC, the rest 06:12:52–06:27:26 UTC, no train in either window.
+
+| cell | b57 | n115 | n115 / b57 |
+|---|---:|---:|---:|
+| the 22 (tpch01), ROLL_COLBLOCKS=1 | 11.1847 / 11.1932 G | 10.0509 / 10.0634 G | 0.899 |
+| the 22, format 4 | 11.1507 / 11.1648 G | 11.1458 / 11.1458 G | 0.999 |
+| colscan fresh count/sum, column blocks | 385.6 M | 251.5 M | 0.652 |
+| colscan fresh LIKE, column blocks | 511.4 M | 457.1 M | 0.894 |
+| colscan fresh count/sum / LIKE, format 4 | 385.7 / 511.4 M | 385.6 / 511.4 M | 1.000 |
+| REINDEX INDEX CONCURRENTLY int / text, column blocks | 2,757.9 / 3,853.0 M | 2,753.9 / 3,859.3 M | 0.999 / 1.002 |
+| REINDEX TABLE CONCURRENTLY, column blocks | 10,635.3 M | 10,668.6 M | 1.003 |
+| REINDEX INDEX int, column blocks | 1,960.4 M | 1,967.9 M | 1.004 |
+
+`bench/colscan.sh`: 1M rows by \copy, five runs a query, right after the load (fresh) and after a
+restart (closed, the same both ways: 251.5 / 457.2 M with column blocks). With every table in column
+blocks before the 22 (a restart after the load), both are at 10.00 G. The form that waited for idleness
+and stopped for statements gave 13.52 / 14.00 G; writing index runs too gave REINDEX +17% to +38%.
+
+## REINDEX CONCURRENTLY in its transactions (2026-12-17, agent 351)
+
+HANDOFF "REINDEX CONCURRENTLY in its transactions" describes the change.
+
+Setup (`bench/ric.sh`, which is reindex2.sh's cells):
+- The table is reindex.sh's: 300,000 rows, a primary key and two indexes.
+- Each cell is REINDEX INDEX CONCURRENTLY of the int index, then of the text index, then REINDEX TABLE
+  CONCURRENTLY, with plain REINDEX INDEX of the int index as the control.
+- Three runs a cell. The count is the user instructions of the server's cgroup until it has been quiet
+  3 s, so each statement's flushes and compactions are counted.
+- B/N/N/B, means of six. b56 is origin `27b194979f`. n112 is `32130fcb8f`, the code handed in (on
+  cand/a351-58) except for one statement clippy rewrote and cand/a351-58's `mark_index`, neither on
+  these paths. Nothing else between them touches these files. pg is 18.6.
+- Measured 13:05:54 to 13:29:33 UTC 2026-12-17, after train 20261217-130914 ended (13:05:35 UTC); no
+  train ran meanwhile. Foreign load was 2.6 to 3.7, so times aren't given.
+
+| statement | 18.6 | b56 | n112 [range] | n112 / b56 | n112 / 18.6 |
+|---|---:|---:|---:|---:|---:|
+| REINDEX INDEX CONCURRENTLY, int | 1,146.9 M | 2,590.6 M | 1,835.4 M [1,800, 1,858] | 0.708 | 1.60x |
+| REINDEX INDEX CONCURRENTLY, text | 1,347.3 M | 3,672.4 M | 2,902.7 M [2,897, 2,915] | 0.790 | 2.15x |
+| REINDEX TABLE CONCURRENTLY | 3,227.7 M | 10,211.9 M | 7,052.9 M [7,034, 7,082] | 0.691 | 2.19x |
+| REINDEX INDEX, int | 964.1 M | 1,824.0 M [1,794, 1,854] | 1,835.2 M [1,829, 1,840] | 1.006 | 1.90x |
+
+Notes:
+- The plain REINDEX is level: the ranges overlap.
+- The concurrent statements now cost what CREATE INDEX CONCURRENTLY's build costs (1,824 / 2,903 M):
+  - one build per index;
+  - no check pass;
+  - no validation (no rows were written during the builds);
+  - the old index's range dropped.
+
 ## CREATE INDEX CONCURRENTLY in its transactions (2026-12-17, agent 351)
 
 HANDOFF "CREATE INDEX CONCURRENTLY in its transactions" has what it is. `bench/cic.sh`: reindex.sh's
@@ -4248,6 +4315,39 @@ within 0.2%.
 | `ScanNode::fetch_dense_ref` | 8.8% |
 | libc `__memmove_evex_unaligned_erms` (from the executor, a little from `fill_batch_rows`) | ~3% |
 
+## A UNION under a LIMIT in PostgreSQL's form (2026-12-18, agent 361)
+
+cand/a361-38: the statements whose executed form changed with the plan (HANDOFF "A set operation's plan as
+PostgreSQL makes it"), and one whose form didn't. Plain dist builds of origin 9ab33f5720's sources and of the
+candidate (704fbfa86d), made alike; 1,000,000-row inputs; work_mem 256MB unless said; no batch train active.
+M user instructions a statement (origin, the candidate, the candidate, origin):
+
+| statement | form before -> now (PostgreSQL 18.6's) | origin | the candidate | |
+|---|---|---|---|---|
+| UNION of ints ORDER BY 1 LIMIT 10 | Unique over Merge Append -> bounded Sort over HashAggregate | 5,804.3 5,804.8 | 5,461.5 5,397.4 | -6.5% |
+| the same, work_mem 4MB | the same | 7,609.3 7,609.5 | 7,153.3 7,101.6 | -6.3% |
+| UNION of an int of 40 values ... LIMIT 10 | the same | 4,641.4 4,641.0 | 4,641.4 4,641.4 | level |
+| UNION of text ... LIMIT 10 | the same | 7,697.3 7,701.1 | 5,959.0 6,020.5 | -22% |
+| UNION of numerics ... LIMIT 10 | the same | 8,088.8 8,096.3 | 7,043.4 7,057.2 | -13% |
+| UNION of varchar(40) ORDER BY 1 | Unique over Merge Append -> Unique over one Sort of the Append | 8,818.5 8,818.6 | 8,821.2 8,815.8 | level |
+| the same, enable_hashagg off | the same | 8,818.6 8,818.6 | 8,821.2 8,815.9 | level |
+| UNION of (id, k) ORDER BY 2, enable_hashagg off | Sort over Unique over one Sort -> Sort over Unique over Merge Append | 7,666.1 7,666.3 | 7,665.5 7,677.6 | level |
+| UNION of ints ORDER BY 1 (form unchanged) | Unique over Merge Append | 4,583.5 4,582.6 | 4,599.8 4,601.1 | +0.4% |
+
+Peak anonymous memory over the idle server's, MB, the same builds and statements, one pass:
+
+| statement | origin | the candidate |
+|---|---|---|
+| UNION of ints ORDER BY 1 LIMIT 10 | 175.5 | 164.1 |
+| the same, work_mem 4MB | 74.9 | 56.1 |
+| UNION of an int of 40 values ... LIMIT 10 | 72.4 | 72.4 |
+| UNION of text ... LIMIT 10 | 207.5 | 186.0 |
+| UNION of numerics ... LIMIT 10 | 385.8 | 251.4 |
+| UNION of varchar(40) ORDER BY 1 | 219.8 | 206.4 |
+| the same, enable_hashagg off | 207.7 | 208.3 |
+| UNION of (id, k) ORDER BY 2, enable_hashagg off | 250.8 | 251.4 |
+| UNION of ints ORDER BY 1 (form unchanged) | 74.2 | 74.3 |
+
 ## A set operation over composites: a row a group (2026-12-17, agent 361)
 
 cand/a361-37 (HANDOFF "A set operation over composites or a SQL function reads its inputs as they come").
@@ -6276,6 +6376,25 @@ HANDOFF "A bpchar column's planner end read from its index" has what changed. Pl
 - `crng`: 94 times fewer instructions. Its plans read the column's end from the primary key's end instead of decoding
   its 400,000 rows (a profile of such plans before: `Planner::endpoint` 91% inclusive, `l2prof.sh cplan`).
 - TPC-H SF1's 22 (lane C, hashes equal): 65.110 / 65.099 G → 65.091 / 65.149 G; peak anon+shmem 1,605-1,610 MB both.
+
+## An index-only run of one key's entries taken again: the plain dist pair (2026-12-18, agent 352)
+
+**b137** = origin `1b1278c5be`, **n137** = cand/a352-37's code on it (`5191f3c64c`). `ios.sh` (300,000 rows; M user
+instructions an execution, ten counted), lane A, B N N B, and 18.6:
+
+| cell | b137 | n137 | 18.6 |
+|---|---:|---:|---:|
+| gm idx (`SELECT m, count(*) … GROUP BY m`, GroupAggregate over IOS) | 413.1 / 412.1 | 196.4 / 196.4 | 202.3 |
+| gm seq | 304.3 / 304.3 | 304.3 / 304.3 | 341.5 |
+| gm, 2 workers (Parallel IOS) | 453.8 / 453.8 | 441.4 / 441.6 | 226.1 |
+| dm idx (`SELECT DISTINCT m`, Unique over IOS) | 375.5 / 375.5 | 191.0 / 191.0 | 165.9 |
+| gn idx (`SELECT m … GROUP BY m`) | 374.3 / 374.3 | 190.5 / 190.5 | 164.7 |
+| gn, 2 workers | 426.0 / 426.1 | 414.3 / 419.8 | 186.7 |
+| gi idx (`GROUP BY id`, a group a row) | 1,123.5 / 1,123.5 | 1,130.7 / 1,130.6 | 914.7 |
+| sm / si idx (sums: not taken again) | 329.9 / 1,427.0–1,431.2 | 329.9 / 1,431.1 | 348.3 / 1,078.2 |
+
+crng 99.88 / 99.94 -> 99.91 / 99.88 G; cpsel 37.27 / 37.23 -> 37.21 / 37.18 G; psel 6.68 / 6.66 -> 6.75 / 6.70 G (no code
+of the change on its path: layout); TPC-H SF1's 22 65.095 / 65.112 -> 65.119 / 65.123 G, hashes equal.
 
 ## A window's Sort holds PostgreSQL's tuple, stacked casts dropped: the plain dist pair (2026-12-06, agent 361)
 
@@ -9531,6 +9650,46 @@ read's path but its projection's open.
 
 `tools/crash-binary.py` on n11 (seed 1, 7 rounds): ok.
 
+## The sequential scan a row at a time, levers B, C and D (2026-12-18, agent 362)
+
+`cand/a362-42` (HANDOFF, the section of the same name). Dist builds on origin `8d1a2b790d`: b79 lever A (origin), n82 B+C, n83 B+C+D; M user instructions a statement, 1,000,000 rows, workers off, a fresh server an arm, B N N' N' N B; no measurement overlapped a batch train. 18.6's figures are lever A's section's.
+
+| statement | b79 | n82 (B+C) | | n83 (+D) | | 18.6 |
+|---|---|---|---|---|---|---|
+| `SELECT k FROM a361g_t UNION ALL SELECT k + 20 … OFFSET` (agent 361's control) | 2,976.4, 2,976.5 | 2,157.6, 2,157.6 | -27.51% | 2,157.6, 2,157.9 | -27.51% | 1,148.0 |
+| `SELECT k FROM a361g_t OFFSET 999999` | 1,294.5, 1,294.5 | 885.1, 885.1 | -31.63% | 152.5, 152.5 | -88.22% | 511.9 |
+| `SELECT k + 20 … OFFSET` | 1,596.6, 1,596.6 | 1,187.2, 1,187.2 | -25.64% | 1,189.1, 1,189.3 | -25.51% | 566.0 |
+| `SELECT * FROM a361g_t OFFSET 999999` | 1,969.5, 1,969.5 | 1,561.1, 1,561.1 | -20.74% | 152.5, 152.5 | -92.26% | 305.9 |
+| `SELECT k FROM s32 OFFSET 999999` | 1,392.7, 1,392.7 | 928.0, 928.0 | -33.37% | 154.7, 154.7 | -88.89% | 510.5 |
+| `SELECT * FROM s32 OFFSET 999999` | 1,776.9, 1,776.9 | 1,313.2, 1,319.1 | -25.93% | 154.7, 154.8 | -91.29% | 304.6 |
+| sent: `SELECT k FROM a361g_t` | 1,717.9, 1,717.9 | 1,308.4, 1,308.4 | -23.83% | 1,308.4, 1,308.5 | -23.83% | 1,282.2 |
+| sent: `SELECT * FROM a361g_t` | 3,641.8, 3,641.8 | 3,233.3, 3,233.3 | -11.21% | 3,233.4, 3,233.5 | -11.21% | 2,873.8 |
+| sent: `SELECT * FROM s32` | 2,585.1, 2,585.1 | 2,121.3, 2,129.1 | -17.79% | 2,129.2, 2,129.2 | -17.64% | 2,103.1 |
+| `SELECT id, k FROM a361g_t LIMIT 5 OFFSET 500000` | 695.6, 695.6 | 474.2, 474.2 | -31.83% | 450.2, 450.2 | -35.28% | |
+| `SELECT k … WHERE k >= 0 OFFSET 999999` | 2,209.1, 2,209.1 | 2,212.1, 2,212.1 | +0.14% | 2,214.1, 2,214.2 | +0.23% | 619.9 |
+| `UPDATE s32 SET r = r + 1 WHERE k = 7` (rolled back) | 1,940.2, 1,940.2 | 1,944.1, 1,944.6 | +0.21% | 1,944.5, 1,944.6 | +0.22% | |
+| `DELETE FROM s32 WHERE k = 7` (rolled back) | 550.1, 550.1 | 550.1, 550.1 | -0.00% | 550.1, 550.1 | -0.01% | |
+| `SELECT count(k) FROM a361g_t` | 298.5, 298.6 | 298.5, 298.6 | +0.00% | 298.5, 298.6 | +0.01% | 573.0 |
+
+**In a store that writes column blocks** (ROLL_COLBLOCKS):
+
+| statement | b79 | n82 | | n83 | |
+|---|---|---|---|---|---|
+| `SELECT k … OFFSET` | 1,297.5 | 888.1 | -31.55% | 155.6 | -88.01% |
+| `SELECT * … OFFSET` | 1,974.0 | 1,565.5 | -20.69% | 157.0 | -92.05% |
+| `SELECT * FROM s32 OFFSET` | 2,152.7 | 1,688.9 | -21.54% | 530.6 | -75.35% |
+| sent: `SELECT k`; `SELECT *` | 1,720.9; 3,646.2 | 1,311.5; 3,237.9 | -23.79%; -11.20% | 1,311.5; 3,237.9 | -23.79%; -11.20% |
+| the filtered scan; the UPDATE | 2,212.1; 2,692.7 | 2,215.1; 2,696.8 | +0.14%; +0.15% | 2,217.2; 2,697.1 | +0.23%; +0.16% |
+
+**Off this path, and the row by an exact count:**
+
+| | b79 | n83 | |
+|---|---|---|---|
+| two int keys sorted, `… ORDER BY r, id OFFSET 999999`, 4MB; 1GB | 2,412.4; 2,194.7 | 2,404.4; 2,183.2 | -0.33%; -0.52% |
+| two of twelve columns sorted, 4MB; 1GB | 3,094.2; 2,269.5 | 3,090.1; 2,261.5 | -0.13%; -0.35% |
+| TPC-H SF1, the 22 (G), B N N B | 65.084, 65.112 | 65.077, 65.090 | -0.02%; every hash equal; q05 -0.25%, none else past 0.08% |
+| `SELECT a FROM pb OFFSET 99999`, instructions a row (Intel PT; lever A's from its own section, this hold's trace of it incomplete; n82) | 1,568.6 | 1,120.8 (B+C) | `emit` 222, `note_fetch` 32, `lazy_scan` 20, one `stored_tid` 59, one `tracked` 18 gone |
+
 ## The sequential scan a row at a time, lever A: the scan makes its projection's rows (2026-12-17, agent 362)
 
 `cand/a362-41` (HANDOFF, the section of the same name). Dist builds, user instructions a statement of the server, workers off, a fresh server an arm, A B A B: b74 origin `27b194979f`, n74 the change on it; b77 / n77 the same on origin `01e8173135`; PostgreSQL 18.6 from the reference container. `a361g_t`: 1,000,000 rows `(id int, k int, t text, f float8)`; `s32`: three int columns of it. No measurement overlapped a batch train.
@@ -12392,6 +12551,136 @@ The steps before the DELETE (copy_in, the two index builds, copy_out, insert_sel
 ways within 0.25%. So are the 22 (format 5 57.627 / 57.628 G and 57.654 / 57.632 G) and, with the
 switch off, the TPC-H-data reads (range -0.07 / +0.10% and -0.22 / -0.00%; point +0.22% in pair 1,
 pair 2's -22% under 3.4 cores of foreign load).
+
+## The format 5 flip table on origin 93d3e06d1c, ft5 (2026-12-17, agent 356)
+
+HANDOFF "Storage format 5 against format 4: where the default flip stands" ("Now"). One plain dist binary,
+**r69** (`d1e52e9e44`: `93d3e06d1c`'s code), format 4 against format 5 on data each loaded by r69, two
+alternating runs a column, the mean of each arm's runs; user instructions unless named
+(`~/.cache/a356/fliptab3.sh ft5 r69`, `flipsum.py ft5 r69`). Lanes held 14:06-15:05, after the batch train of
+13:09-14:05, none since; foreign load 4 to 7 cores a lane.
+
+| | format 4 | format 5 | |
+|---|---|---|---|
+| TPC-H q01 (G) | 5.914 | 3.988 | -32.56% |
+| TPC-H q02 (G) | 1.527 | 1.425 | -6.70% |
+| TPC-H q03 (G) | 3.220 | 3.037 | -5.66% |
+| TPC-H q04 (G) | 0.918 | 0.884 | -3.71% |
+| TPC-H q05 (G) | 1.780 | 1.775 | -0.27% |
+| TPC-H q06 (G) | 2.694 | 2.420 | -10.17% |
+| TPC-H q07 (G) | 2.178 | 1.993 | -8.48% |
+| TPC-H q08 (G) | 1.013 | 0.960 | -5.27% |
+| TPC-H q09 (G) | 6.800 | 6.537 | -3.88% |
+| TPC-H q10 (G) | 4.231 | 3.266 | -22.82% |
+| TPC-H q11 (G) | 0.481 | 0.438 | -8.85% |
+| TPC-H q12 (G) | 5.703 | 3.613 | -36.64% |
+| TPC-H q13 (G) | 3.512 | 3.394 | -3.36% |
+| TPC-H q14 (G) | 0.966 | 0.972 | +0.57% |
+| TPC-H q15 (G) | 1.046 | 0.980 | -6.28% |
+| TPC-H q16 (G) | 1.964 | 1.971 | +0.36% |
+| TPC-H q17 (G) | 1.318 | 0.581 | -55.92% |
+| TPC-H q18 (G) | 13.858 | 13.659 | -1.44% |
+| TPC-H q19 (G) | 0.359 | 0.330 | -8.15% |
+| TPC-H q20 (G) | 0.535 | 0.515 | -3.81% |
+| TPC-H q21 (G) | 4.668 | 4.233 | -9.31% |
+| TPC-H q22 (G) | 0.445 | 0.427 | -4.07% |
+| TPC-H, the 22 (G) | 65.130 | 57.399 | -11.87% |
+| TPC-H SF1 load (user G) | 444.7 | 472.7 | +6.28% |
+| load VmHWM (MB) | 1,382 | 1,393 | +0.80% |
+| the loaded store (MB) | 584 | 553 | -5.31% |
+| bulk copy_in (G) | 6.2940 | 6.2939 | -0.00% |
+| bulk create_index (G) | 2.9266 | 2.9052 | -0.73% |
+| bulk create_unique_index (G) | 1.6294 | 1.6283 | -0.07% |
+| bulk copy_out (G) | 2.0527 | 2.0527 | -0.00% |
+| bulk insert_select (G) | 4.3054 | 4.3155 | +0.23% |
+| bulk update_half (G) | 9.8710 | 9.8694 | -0.02% |
+| bulk delete_quarter (G) | 3.8552 | 3.8606 | +0.14% |
+| bulk vacuum (G) | 1.2979 | 1.2986 | +0.06% |
+| bulk analyze (G) | 0.4045 | 0.4045 | -0.00% |
+| bulk count_after (G) | 0.2632 | 0.2633 | +0.00% |
+| bulk seq_count (G) | 0.0773 | 0.0773 | -0.02% |
+| bulk seq_sum (G) | 0.2404 | 0.2404 | +0.00% |
+| bulk count_star (G) | 0.0771 | 0.0771 | +0.01% |
+| bulk sum_a (G) | 0.2403 | 0.2403 | -0.00% |
+| bulk truncate (G) | 0.0037 | 0.0038 | +1.33% |
+| bulk drop_table (G) | 0.0038 | 0.0024 | -36.59% |
+| bulk, the whole script (G) | 33.542 | 33.533 | -0.03% |
+| bulk script peak RSS (MB) | 283 | 282 | -0.35% |
+| range read, 400 rows, TPC-H orders (instructions / read, 8 clients) | 490,202 | 391,358 | -20.16% |
+| range read, 4,000 rows, TPC-H orders (instructions / read, 8 clients) | 3,805,924 | 2,807,083 | -26.24% |
+| point select, TPC-H orders (instructions / read, 8 clients) | 41,724 | 40,992 | -1.76% |
+| OLTP select-only, 8 clients (user instructions / txn) | 39,779 | 37,578 | -5.53% |
+| OLTP select-only, 32 clients (user instructions / txn) | 36,466 | 37,905 | +3.94% |
+| pgbench_accounts 100-row primary-key range read (user instructions / read) | 277,198 | 285,442 | +2.97% |
+| pgbench_accounts 1,000-row primary-key range read (user instructions / read) | 1,748,498 | 1,683,704 | -3.71% |
+| idle, 1 session (MB anon+shmem) | 10.5 | 10.1 | -4.29% |
+| idle, 100 sessions (MB anon+shmem) | 37.6 | 37.6 | +0.00% |
+| idle, 1,000 sessions (MB anon+shmem) | 278.4 | 278.4 | +0.02% |
+| TPC-B-like, 8 clients (connection threads' user instructions / txn, exact) | 252,480 | 251,500 | -0.39% |
+| TPC-B-like, 8 clients (all threads' user instructions / txn) | 270,934 | 273,356 | +0.89% |
+| TPC-B-like, 32 clients (connection threads' user instructions / txn, exact) | 256,388 | 257,186 | +0.31% |
+| TPC-B-like, 32 clients (all threads' user instructions / txn) | 279,711 | 276,094 | -1.29% |
+| l0probe none point_cold (instructions / read) | 42,758 | 41,052 | -3.99% |
+| l0probe none point (instructions / read) | 32,660 | 32,138 | -1.60% |
+| l0probe none range100 (instructions / read) | 263,968 | 257,044 | -2.62% |
+| l0probe none range1k (instructions / read) | 1,669,542 | 1,581,894 | -5.25% |
+| l0probe l0_30 point (instructions / read) | 33,340 | 32,768 | -1.71% |
+| l0probe l0_30 range100 (instructions / read) | 270,560 | 273,748 | +1.18% |
+| l0probe l0_30 range1k (instructions / read) | 1,710,052 | 1,718,713 | +0.51% |
+| l0probe l0mem point (instructions / read) | 33,494 | 33,054 | -1.31% |
+| l0probe l0mem range100 (instructions / read) | 276,378 | 287,270 | +3.94% |
+| l0probe l0mem range1k (instructions / read) | 1,753,676 | 1,842,388 | +5.06% |
+
+**The loaded stores' L0 / L1 files** after the loads' clean close (`MANIFEST`: a file with a dictionary is
+L1's bottom form; one without, a linked run's form), database `16384` (TPC-H) and the three system ones:
+
+```
+f4 16384 format=4 colblocks=None l0: 0 files; dict (bottom form) 0 = 0.0 MB; no dict (run form) 0 = 0.0 MB
+f4 16384 format=4 colblocks=None l1: 59 files; dict (bottom form) 57 = 582.6 MB; no dict (run form) 2 = 0.8 MB
+f4 1 format=2 colblocks=None l0: 1 files; dict (bottom form) 0 = 0.0 MB; no dict (run form) 1 = 0.0 MB
+f4 1 format=2 colblocks=None l1: 0 files; dict (bottom form) 0 = 0.0 MB; no dict (run form) 0 = 0.0 MB
+f4 4 format=2 colblocks=None l0: 1 files; dict (bottom form) 0 = 0.0 MB; no dict (run form) 1 = 0.0 MB
+f4 4 format=2 colblocks=None l1: 0 files; dict (bottom form) 0 = 0.0 MB; no dict (run form) 0 = 0.0 MB
+f4 5 format=2 colblocks=None l0: 1 files; dict (bottom form) 0 = 0.0 MB; no dict (run form) 1 = 0.0 MB
+f4 5 format=2 colblocks=None l1: 0 files; dict (bottom form) 0 = 0.0 MB; no dict (run form) 0 = 0.0 MB
+f5 16384 format=5 colblocks=True l0: 0 files; dict (bottom form) 0 = 0.0 MB; no dict (run form) 0 = 0.0 MB
+f5 16384 format=5 colblocks=True l1: 59 files; dict (bottom form) 57 = 551.4 MB; no dict (run form) 2 = 0.8 MB
+f5 1 format=2 colblocks=True l0: 1 files; dict (bottom form) 0 = 0.0 MB; no dict (run form) 1 = 0.0 MB
+f5 1 format=2 colblocks=True l1: 0 files; dict (bottom form) 0 = 0.0 MB; no dict (run form) 0 = 0.0 MB
+f5 4 format=2 colblocks=True l0: 1 files; dict (bottom form) 0 = 0.0 MB; no dict (run form) 1 = 0.0 MB
+f5 4 format=2 colblocks=True l1: 0 files; dict (bottom form) 0 = 0.0 MB; no dict (run form) 0 = 0.0 MB
+f5 5 format=2 colblocks=True l0: 1 files; dict (bottom form) 0 = 0.0 MB; no dict (run form) 1 = 0.0 MB
+f5 5 format=2 colblocks=True l1: 0 files; dict (bottom form) 0 = 0.0 MB; no dict (run form) 0 = 0.0 MB
+```
+
+**Rows within their own spread:** OLTP select-only at 32 clients (format 4 36,673 / 36,260, format 5 36,857
+/ 38,953; the second format 5 run at 15,780 tps against 35,919); pgbench_accounts' 100-row range read
+(format 4 268,503 / 285,894, format 5 290,173 / 280,712); TPC-B-like, all threads (the connection threads'
+exact counts -0.39% / +0.31%).
+
+## q16's passed rows and the encoder's checks, cand/a356-28 (2026-12-18, agent 356)
+
+HANDOFF "Storage format 5: the encoder's round trip of every row in debug builds". Plain dist **b72** origin
+`64c8912a50` against **n72** the candidate on it (`ad042c8d0d`). One alternating pair a cell (B N N B), user
+instructions of the engine's cgroup, 6 to 7 foreign cores. Windows against the batch trains: q16 format 4's second
+half overlapped the 13:12:08 train's first 12 s, and the first b72 load its 13:57:08 train's first 56 s (that load
+the lower of b72's two); every other window clean, no full suite running.
+
+**q16** (`tpch/pair.sh`, `QS=q16`, 3 runs a window; result hashes equal; M):
+
+| | b72 | n72 | n72 | b72 | change |
+|---|---|---|---|---|---|
+| format 4 | 1,964.25 | 1,964.57 | 1,964.28 | 1,964.51 | +0.002% |
+| format 5 | 1,971.51 | 1,950.37 | 1,951.22 | 1,970.87 | **-1.03%** |
+
+**The TPC-H SF1 load, format 5** (`tpch/load.sh`, through the clean close; G):
+
+| b72 | n72 | n72 | b72 | change |
+|---|---|---|---|---|
+| 536.17 | 530.31 | 529.77 | 537.57 | **-1.27%** (-1.40% against the clean b72 alone) |
+
+VmHWM 1,202 / 1,222 / 1,208 / 1,207 MB; the store 578.8 / 578.8 / 579.0 / 579.0 MB. The load takes more instructions than
+on r69 (472.7 G there): origin's `cand/a351-60` rewrites linked L1 runs at the close.
 
 ## A bitmap recheck's rows made of some columns, cand/a356-27 (2026-12-17, agent 356)
 

@@ -333,8 +333,7 @@ impl Work {
 /// succeeded: the rows are gone either way, and the rewrite, given up, leaves no file).
 /// Returns the table's rows and their v's sum, as acknowledged.
 fn rewriting_deletes(disk: &mut Disk, dir: &Path) -> (u64, u64) {
-    use pg_engine::storage::rewrite::{DROPPED, INSTALLED, with_limits};
-    use std::sync::atomic::Ordering;
+    use pg_engine::storage::rewrite::with_limits;
     disk.leave(ROOM);
     let engine = pg_engine::storage::with_txn_spill_bytes(1 << 20, || open(dir));
     let go = |disk: &mut Disk| -> (u64, u64) {
@@ -352,7 +351,8 @@ fn rewriting_deletes(disk: &mut Disk, dir: &Path) -> (u64, u64) {
             s.query(sql).unwrap_or_else(|e| panic!("{sql}, with space on the disk: {e:?}"));
         };
         let mut rw = (0u64, 0u64);
-        let (installed, dropped) = (INSTALLED.load(Ordering::Relaxed), DROPPED.load(Ordering::Relaxed));
+        // (This engine's rewrites: `rewrite_counts_for_test`.)
+        let (installed, dropped) = engine.rewrite_counts_for_test();
         let mut failed = 0;
         for k in (0..=3 << 20).step_by(256 << 10).chain([ROOM]) {
             // (The table anew each time: the rows a DELETE takes lie among those it leaves,
@@ -381,7 +381,10 @@ fn rewriting_deletes(disk: &mut Disk, dir: &Path) -> (u64, u64) {
             let have = s.query("SELECT count(*), sum(v) FROM rw").unwrap_or_else(|e| panic!("the table after its DELETE with {k} bytes free: {e:?}"));
             assert_eq!(format!("{:?}", have.last().unwrap().rows), format!("[[Int8({}), Int8({})]]", rw.0, rw.1), "the table after its DELETE with {k} bytes free");
         }
-        let (installed, dropped) = (INSTALLED.load(Ordering::Relaxed) - installed, DROPPED.load(Ordering::Relaxed) - dropped);
+        let (installed, dropped) = {
+            let (i, d) = engine.rewrite_counts_for_test();
+            (i - installed, d - dropped)
+        };
         assert!(installed > 0, "no DELETE's rewrite went in, with space or without: {}", pg_engine::storage::rewrite::last_why());
         assert!(dropped > 0, "the full disk dropped no DELETE's rewrite");
         eprintln!("{TEST}: of 14 rewriting DELETEs the full disk failed {failed} and dropped the rewrites of {dropped}; {installed} went in");

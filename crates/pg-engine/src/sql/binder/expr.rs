@@ -1383,6 +1383,19 @@ impl Binder<'_, '_> {
                     if let Expr::Row(items, _) = base {
                         return Ok(items.into_iter().nth(i).unwrap());
                     }
+                    // (`(ROW(..)::composite).f`: the constructor has the type and its fields
+                    // are converted to the columns' already, a RowExpr all the same, so the
+                    // field is that item: eval_const_expressions' FieldSelect of a RowExpr.)
+                    // (Not in a stored definition, which keeps the parse tree; nor of a
+                    // whole row converted to another row type, a ConvertRowtypeExpr.)
+                    if !self.deparse
+                        && let Expr::Cast(inner, _, DataType::Row(_), _) = &base
+                        && let Expr::Row(items, _) = &**inner
+                        && !is_whole_row(inner)
+                        && items.get(i).is_some_and(|c| c.ty() == ty)
+                    {
+                        return Ok(items[i].clone());
+                    }
                     // (eval_const_expressions: a field of a whole-row Var is the column, an
                     // outer join's null-extended row's included.)
                     if let Some(Expr::Row(items, _)) = nullable_whole_row(&base)
@@ -2921,6 +2934,28 @@ impl Binder<'_, '_> {
         }
         if self.deparse {
             return self.in_list_parsed(l, items, not, loc);
+        }
+        // transformAExprIn: the values that read the level's columns are compared one by
+        // one (make_op, each with the left side as written), ORed after the array of the
+        // others when those are more than one, an array of their own common type
+        // (`(v = ANY ('{5,7}')) OR (v = id)`; NOT IN: `<> ALL`, the `<>`s ANDed); with one
+        // other value or none, every value is compared by itself, in the list's order.
+        // (An enclosing query's column isn't the level's: it stays in the array.)
+        let plain = |x: &Expr| x.columns().is_empty();
+        if items.len() > 1 && items.iter().any(|x| !plain(x)) {
+            let op = if not { "<>" } else { "=" };
+            let together = items.iter().filter(|x| plain(x)).count() > 1;
+            let mut parts = Vec::with_capacity(items.len());
+            if together {
+                let others: Vec<Expr> = items.iter().filter(|x| plain(x)).cloned().collect();
+                parts.push(self.in_list(l.clone(), others, not, loc)?);
+            }
+            for it in items {
+                if !(together && plain(&it)) {
+                    parts.push(self.binop(op, l.clone(), it, loc)?);
+                }
+            }
+            return Ok(if not { Expr::And(parts) } else { Expr::Or(parts) });
         }
         // Values of a type whose `=` is a user-defined operator (an extension's type):
         // constants of the common type probed as one array, others compared one by one.
@@ -8491,6 +8526,7 @@ impl Binder<'_, '_> {
             ty: ret.clone(),
             func: Some(fdef.volatility),
             call: Some(Arc::new(crate::sql::expr::FnShow {
+                est: Default::default(),
                 def: func::display_def(&fdef),
                 nargs,
                 cost: fdef.procost() as f64,

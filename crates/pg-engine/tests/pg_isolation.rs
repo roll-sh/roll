@@ -1759,12 +1759,14 @@ impl EngineProc {
             .stderr(logf)
             .spawn()
             .expect("start roll-engine");
+        // (Its guard before the wait: a start that times out stops the engine.)
+        let me = EngineProc { child };
         let deadline = Instant::now() + Duration::from_secs(180);
         while TcpStream::connect(("127.0.0.1", port)).is_err() {
             assert!(Instant::now() < deadline, "roll-engine did not start");
             std::thread::sleep(Duration::from_millis(100));
         }
-        EngineProc { child }
+        me
     }
 
     fn alive(&mut self) -> bool {
@@ -1868,7 +1870,10 @@ fn run_all(cfg: &Config, schedule: &[String]) {
     let bin = cfg.root.join("roll-engine.bin");
     let src = std::env::var("PGISOLATION_ENGINE_BIN")
         .unwrap_or_else(|_| env!("CARGO_BIN_EXE_roll-engine").to_string());
-    std::fs::copy(&src, &bin).expect("copy roll-engine");
+    // (Under another name, then renamed: a copy over a binary something still runs fails.)
+    let tmp = cfg.root.join("roll-engine.bin.new");
+    std::fs::copy(&src, &tmp).expect("copy roll-engine");
+    std::fs::rename(&tmp, &bin).expect("copy roll-engine");
     let mut engine = EngineProc::start(&bin, &data, &log, cfg.port);
     let engine_addr = format!("127.0.0.1:{}", cfg.port);
     let roles = spec_roles(cfg, schedule);

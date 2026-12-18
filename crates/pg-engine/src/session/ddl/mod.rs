@@ -47,6 +47,7 @@ pub use vacuum::apply_rewrite_views;
 mod vacreport;
 mod parbuild;
 mod idxprogress;
+mod reindexcc;
 
 pub(crate) use stored::mentions;
 pub(crate) use table::rowid_sequence;
@@ -245,6 +246,29 @@ pub fn ctas_rel_exists(ctx: &ExecCtx, s: &pb::CreateTableAsStmt) -> Result<bool>
         format!("relation \"{name}\" already exists, skipping"),
     );
     Ok(true)
+}
+
+/// PROC_IN_SAFE_IC for the transaction that took it (a concurrent build's on plain columns), or
+/// a plain VACUUM's PROC_IN_VACUUM: others' WaitForOlderSnapshots skip it until this drops,
+/// on an error's return too.
+pub(super) struct SafeIc(Arc<crate::txn::xids::Xids>, u64);
+
+impl SafeIc {
+    /// None when `on` is false.
+    pub(super) fn mark(d: &Ddl, on: bool) -> Option<SafeIc> {
+        on.then(|| {
+            let xids = d.ctx.sess.db.xids().clone();
+            let owner = d.ctx.txn.borrow().id;
+            xids.set_safe_ic(owner, true);
+            SafeIc(xids, owner)
+        })
+    }
+}
+
+impl Drop for SafeIc {
+    fn drop(&mut self) {
+        self.0.set_safe_ic(self.1, false);
+    }
 }
 
 /// Relations a statement's session holds beyond its transactions (`Ddl::session_locks`),

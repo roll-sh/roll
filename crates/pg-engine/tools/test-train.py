@@ -20,9 +20,14 @@ failure in every stage:
   the longest first, with the same runs, status lines and .fails;
 - every cargo builds with heavy.sh's jobs, and with TRAIN_JOBS's when that is set; the crash
   stages get CRASH_JOBS from TRAIN_CRASH_JOBS, and none without it;
+- regress, isolation and pg_dump_tap (stand-ins for tools/ref-suites.sh) side by side, one after
+  another with TRAIN_REF_POOL=1, and pg_dump_tap after regress when the PostgreSQL sources both
+  read are yet to be fetched; their status lines either way;
+- TRAIN_INCREMENTAL=1: the builds without CARGO_INCREMENTAL=0; TRAIN_MEASURE_YIELD=1: while a
+  measurement is marked as running no crash or power stage starts, and the tests do;
 - the builds: verify, verify-checked, clippy, and the power cut build in `--profile verify-power`,
   started before the verify build ends.
-Under a minute.
+A minute or two.
 """
 import json
 import os
@@ -32,6 +37,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import time
 
 TOOLS = Path(__file__).resolve().parent
 SEEDS = ','.join(str(i) for i in range(1, 31))
@@ -43,12 +49,18 @@ a = sys.argv[1:]
 power = '--features' in a
 def note(what):
     with open(os.path.join(os.environ['STUB_ROOT'], 'cargos'), 'a') as f:
-        f.write(json.dumps({'what': what, 'args': a[:3], 'power': power, 'jobs': os.environ.get('CARGO_BUILD_JOBS'), 'at': time.monotonic()}) + '\n')
+        f.write(json.dumps({'what': what, 'args': a[:3], 'power': power, 'jobs': os.environ.get('CARGO_BUILD_JOBS'), 'incremental': os.environ.get('CARGO_INCREMENTAL'), 'at': time.monotonic()}) + '\n')
 note('start')
 if a[0] == 'clippy':
     sys.exit(0)
-# (The verify build takes a while: the power cut build is to start beside it.)
-time.sleep(0 if power else 0.5)
+# (The verify build takes a while: until the power cut build, which is to start beside it, has
+# begun, or 5 s. A fixed half second lost to a loaded machine now and then.)
+cargos = os.path.join(os.environ['STUB_ROOT'], 'cargos')
+deadline = time.monotonic() + 5
+while not power and a[a.index('--profile') + 1] == 'verify' and time.monotonic() < deadline:
+    if any(json.loads(l)['power'] for l in open(cargos)):
+        break
+    time.sleep(0.05)
 # A run's build: its profile, verify-power as the verify it is, and the feature.
 build = a[a.index('--profile') + 1].replace('verify-power', 'verify') + ('+powerloss' if power else '')
 # (A target named twice is built once, as cargo does.)
@@ -58,7 +70,7 @@ os.makedirs(out, exist_ok=True)
 for n in names:
     exe = os.path.join(out, n)
     with open(exe, 'w') as f:
-        f.write('#!/bin/sh\nexec python3 -I "$STUB_ROOT/testbin.py" %s %s "$@"\n' % (build, n))
+        f.write('#!/bin/sh\necho "%s %s" >>"$STUB_ROOT/spawned"\nexec python3 -I "$STUB_ROOT/testbin.py" %s %s "$@"\n' % (build, n, build, n))
     os.chmod(exe, 0o755)
     print(json.dumps({'reason': 'compiler-artifact', 'executable': exe, 'profile': {'test': True},
                       'target': {'kind': ['lib' if n == 'lib' else 'test'], 'name': n}}))
@@ -104,7 +116,17 @@ FAILING = ' '.join([
 ])
 
 
-def train(script, fail, pool=None, jobs=None, crash=None):
+# Stand-ins for the reference suites: when each ran, a status detail, half a second.
+REF_SUITES = r'''ref_suite() {
+  echo "$1 start $(date +%s.%N)" >>"$STUB_ROOT/suites"
+  sleep 0.5; [ "$1" != regress ] || sleep 1
+  echo "$1 end $(date +%s.%N)" >>"$STUB_ROOT/suites"
+  REF_OK=1 REF_SECS=1 REF_RC=0 REF_DETAIL="stand-in $1"
+}
+'''
+
+
+def train(script, fail, pool=None, jobs=None, crash=None, refs=None):
     """Run `script` in a scratch checkout: its status lines (times out), .fails and runs."""
     with tempfile.TemporaryDirectory(prefix='train-check-') as d:
         root = Path(d)
@@ -128,8 +150,15 @@ def train(script, fail, pool=None, jobs=None, crash=None):
         (root / 'bin/docker').write_text('#!/bin/sh\n[ "$1" = info ]\n')
         (root / 'bin/docker').chmod(0o755)
         (root / 'testbin.py').write_text(TESTBIN)
+        # refs: 'at-once' (the sources regress and pg_dump_tap read are there), 'serial'
+        # (TRAIN_REF_POOL=1), 'no-sources'.
+        if refs:
+            (tools / 'ref-suites.sh').write_text(REF_SUITES)
+            (tools / 'ref-containers.sh').write_text('#!/bin/sh\n[ "$1" = up ]\n')
+            if refs != 'no-sources':
+                (root / 'train/pgr/src-repo').mkdir(parents=True)
         env = dict(os.environ, HOME=str(root / 'home'), PATH=f"{root / 'bin'}:{os.environ['PATH']}",
-                   STUB_ROOT=str(root), STUB_FAIL=fail, STUB_SLEEP='0.4', STUB_TESTS=json.dumps(TESTS),
+                   STUB_ROOT=str(root), STUB_FAIL=fail, STUB_SLEEP='0.8', STUB_TESTS=json.dumps(TESTS),
                    TRAIN_DIR=str(root / 'train'), TRAIN_PREFIX='stub', TRAIN_NO_CHECKOUT='1',
                    TRAIN_STAGES='build,clippy,tests,checked,crash,power')
         if pool:
@@ -141,6 +170,12 @@ def train(script, fail, pool=None, jobs=None, crash=None):
             env['TRAIN_CRASH_JOBS'] = crash
         else:
             env.pop('TRAIN_CRASH_JOBS', None)
+        env.pop('TRAIN_REF_POOL', None)
+        if refs:
+            # (Nothing else to outlast them: "done" is last only if the train waits for the suites.)
+            env['TRAIN_STAGES'] = 'build,regress,iso,dump'
+            if refs == 'serial':
+                env['TRAIN_REF_POOL'] = '1'
         for k in ('TRAIN_TESTS', 'TRAIN_THREADS', *(() if pool else ('TRAIN_POOL',)), *(() if jobs else ('TRAIN_JOBS',)), 'TRAIN_ENGINE_BIN', 'TRAIN_PGO_PROFDATA', 'TRAIN_PORTS', 'TRAIN_ISO_REF',
                   'TRAIN_PLAN', 'RUST_TEST_THREADS', 'CARGO_TARGET_DIR'):
             env.pop(k, None)
@@ -153,9 +188,13 @@ def train(script, fail, pool=None, jobs=None, crash=None):
             l = re.sub(r' \d\d:\d\d:\d\d$', '', l).rstrip()
             status.append(re.sub(r' \d+s\b', ' Ns', l) if l.split()[0] in ('build', 'tests', 'checked') else l)
         fails = {f.name: sorted(l.split('\t')[0] for l in f.read_text().splitlines()) for f in sorted(td.glob('*.fails'))}
-        trace = [json.loads(l) for l in (root / 'trace').read_text().splitlines()]
+        trace = [json.loads(l) for l in (root / 'trace').read_text().splitlines()] if (root / 'trace').exists() else []
         cargos = [json.loads(l) for l in (root / 'cargos').read_text().splitlines()]
-        return status, fails, trace, cargos
+        spawned = (root / 'spawned').read_text().splitlines() if (root / 'spawned').exists() else []
+        if refs:
+            status = [l for l in status if not l.startswith('no ')]
+            return status, fails, trace, {(l.split()[0], l.split()[1]): float(l.split()[2]) for l in (root / 'suites').read_text().splitlines()}
+        return status, fails, trace, (cargos, spawned)
 
 
 def runs(trace):
@@ -180,7 +219,7 @@ def at_once(trace, build):
 
 def check(script):
     for fail, pool, jobs, crash in (('', None, None, None), (FAILING, None, None, None), ('', '3', '7', '4'), (FAILING, '3', None, None)):
-        status, fails, trace, cargos = train(script, fail, pool, jobs, crash)
+        status, fails, trace, (cargos, spawned) = train(script, fail, pool, jobs, crash)
         began = {c['args'][0] + ' ' + c['args'][2] + (' powerloss' if c['power'] else ''): c['at'] for c in cargos if c['what'] == 'start'}
         expect(sorted(began), ['clippy pg-engine', 'test verify', 'test verify-checked', 'test verify-power powerloss'], 'the builds')
         expect({c['jobs'] for c in cargos}, {jobs or '2'}, f'cargo jobs (TRAIN_JOBS={jobs})')
@@ -193,7 +232,7 @@ def check(script):
                      for b in ('verify', 'verify-checked') for n in ('lib', 'alpha', 'beta', 'crash_random', 'golden')]
         want_runs += [
             dict(build='verify', bin='crash_random', args=[], env=seeds, threads=None),
-            dict(build='verify+powerloss', bin='crash_random', args=['power_cut'], env=cj, threads=None),
+            dict(build='verify+powerloss', bin='crash_random', args=['power_cut'], env={}, threads=None),
             dict(build='verify+powerloss', bin='crash_random', args=['--exact', 'random_crashes'],
                  env=dict(seeds, CRASH_POWER='1'), threads=None),
             dict(build='verify+powerloss', bin='crash_random', args=['--exact', 'random_crashes'],
@@ -220,13 +259,64 @@ def check(script):
         starts = [t for t in trace if t['what'] == 'start']
         last_test = max(t['at'] for t in starts if t['build'] == 'verify' and not t['env'])
         for t in starts:
-            if 'CRASH_SEEDS' in t['env']:
-                assert t['at'] < last_test, f"a crash lane started after the tests: {t['build']} {t['env']}"
+            if 'CRASH_SEEDS' in t['env'] or t['args'] == ['power_cut']:
+                assert t['at'] < last_test, f"a crash lane started after the tests: {t['build']} {t['args']} {t['env']}"
+        # power-cut in a lane of its own: it does not wait for the crash stage's seeds.
+        crash_end = [t['at'] for t in trace if t['what'] == 'end' and t['build'] == 'verify' and 'CRASH_SEEDS' in t['env']][0]
+        assert [t['at'] for t in starts if t['args'] == ['power_cut']][0] < crash_end, 'power-cut waited for crash'
         # One binary of a lane at a time; a pool: that many, golden (the longest) in its first.
         for build in ('verify', 'verify-checked'):
-            expect(at_once(trace, build), int(pool or 1), f'{build} binaries at once (TRAIN_POOL={pool})')
-            first = {t['bin']: t['at'] for t in starts if t['build'] == build and not t['env'] and not t['args']}
-            expect(first['golden'] < first['beta'], bool(pool), f'{build}: golden before beta (TRAIN_POOL={pool})')
+            # (A loaded machine may never have all of a pool's binaries inside their sleeps at once.)
+            most = at_once(trace, build)
+            assert most == 1 if not pool else 2 <= most <= int(pool), f'{build}: {most} binaries at once (TRAIN_POOL={pool})'
+            # (The order the binaries were started in, not when each got to run.)
+            order = [l.split()[1] for l in spawned if l.split()[0] == build]
+            expect(order.index('golden') < order.index('beta'), bool(pool), f'{build}: golden started before beta (TRAIN_POOL={pool})')
+
+
+def check_knobs(script):
+    """TRAIN_INCREMENTAL, and TRAIN_MEASURE_YIELD with a measurement marked as running."""
+    for inc in (None, '1'):
+        os.environ.pop('TRAIN_INCREMENTAL', None)
+        if inc:
+            os.environ['TRAIN_INCREMENTAL'] = inc
+        try:
+            _, _, _, (cargos, _) = train(script, '')
+        finally:
+            os.environ.pop('TRAIN_INCREMENTAL', None)
+        builds = {c['incremental'] for c in cargos if c['what'] == 'start' and c['args'][0] == 'test'}
+        expect(builds, {None} if inc else {'0'}, f"cargo's CARGO_INCREMENTAL in the builds (TRAIN_INCREMENTAL={inc})")
+    # A marked measurement: no crash or power stage starts until it has ended; the tests do.
+    with tempfile.TemporaryDirectory(prefix='train-measure-') as d:
+        holder = subprocess.Popen(['sleep', '3'])
+        stat = open(f'/proc/{holder.pid}/stat').read().rsplit(') ', 1)[1].split()
+        Path(d, f'running.{holder.pid}').write_text(f'{holder.pid} {stat[19]}\n')
+        os.environ.update(TRAIN_MEASURE_YIELD='1', PG_ENGINE_MEASURE_DIR=d, TRAIN_WAIT_SECONDS='0.2')
+        t0 = time.monotonic()
+        try:
+            status, _, trace, _ = train(script, '')
+        finally:
+            for k in ('TRAIN_MEASURE_YIELD', 'PG_ENGINE_MEASURE_DIR', 'TRAIN_WAIT_SECONDS'):
+                os.environ.pop(k, None)
+            holder.wait()
+        starts = [t for t in trace if t['what'] == 'start']
+        crash = min(t['at'] for t in starts if t['bin'] == 'crash_random' and (t['env'] or t['args']))
+        tests = min(t['at'] for t in starts if not t['env'] and not t['args'])
+        assert crash - t0 >= 2.9, f'a crash or power stage started {crash - t0:.1f} s in, while a measurement ran'
+        assert tests < crash, 'the tests waited for the measurement too'
+        expect(status[-1], 'done 0', 'the last status line with a measurement')
+
+
+def check_refs(script):
+    for refs in ('at-once', 'serial', 'no-sources'):
+        status, fails, _, at = train(script, '', refs=refs)
+        expect(sorted(l for l in status if l.split()[0] in ('regress', 'isolation', 'dump')),
+               ['dump 0 stand-in dump', 'isolation 0 stand-in iso', 'regress 0 stand-in regress'], f'the reference suites\' status lines ({refs})')
+        expect((status[-1], len(at)), ('done 0', 6), f'the last status line, the suites run ({refs})')
+        beside = lambda a, b: at[a, 'start'] < at[b, 'end'] and at[b, 'start'] < at[a, 'end']
+        expect((beside('iso', 'regress'), beside('dump', 'regress'), at['dump', 'start'] > at['regress', 'end']),
+               {'at-once': (True, True, False), 'serial': (False, False, True), 'no-sources': (True, False, True)}[refs],
+               f'isolation beside regress, pg_dump_tap beside regress, pg_dump_tap after regress ({refs})')
 
 
 def same(script, other):
@@ -235,6 +325,8 @@ def same(script, other):
         expect(sorted(a[0][1:]), sorted(b[0][1:]), f'status lines against {other}')
         expect(a[1], b[1], f'.fails against {other}')
         expect(runs(a[2]), runs(b[2]), f'the runs against {other}')
+    a, b = train(script, '', refs='at-once'), train(other, '', refs='at-once')
+    expect(sorted(a[0][1:]), sorted(b[0][1:]), f'status lines with the reference suites against {other}')
 
 
 if __name__ == '__main__':
@@ -246,6 +338,8 @@ if __name__ == '__main__':
         del args[i:i + 2]
     script = args[0] if args else TOOLS / 'verification-train.sh'
     check(script)
+    check_refs(script)
+    check_knobs(script)
     if other:
         same(script, other)
     print('ok' + (f': same runs, status lines and .fails as {other}' if other else ''))

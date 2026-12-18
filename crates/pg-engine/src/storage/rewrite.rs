@@ -44,6 +44,32 @@ use std::sync::atomic::AtomicU64;
 pub static INSTALLED: AtomicU64 = AtomicU64::new(0);
 pub static DROPPED: AtomicU64 = AtomicU64::new(0);
 
+/// A store's own `INSTALLED` and `DROPPED` (`Store::rewrite_counts`): a test of one engine
+/// reads its own, where the statics count every store of the process, the tests running
+/// beside it too.
+#[derive(Default)]
+pub struct Counts {
+    installed: AtomicU64,
+    dropped: AtomicU64,
+}
+
+impl Counts {
+    fn installed(&self) {
+        INSTALLED.fetch_add(1, Ordering::Relaxed);
+        self.installed.fetch_add(1, Ordering::Relaxed);
+    }
+
+    fn dropped(&self) {
+        DROPPED.fetch_add(1, Ordering::Relaxed);
+        self.dropped.fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// (Put in place, given up.)
+    pub fn get(&self) -> (u64, u64) {
+        (self.installed.load(Ordering::Relaxed), self.dropped.load(Ordering::Relaxed))
+    }
+}
+
 /// The rows read before it is decided whether to write (kept in memory until then), and
 /// between two looks at whether to go on.
 const WINDOW: u64 = 1 << 14;
@@ -95,6 +121,7 @@ enum State {
 
 /// The rows of [start, end) a statement keeps, written as it reads them.
 pub struct Rewrite {
+    counts: Arc<Counts>,
     start: Vec<u8>,
     end: Vec<u8>,
     /// The files holding the range's entries when it started: id and dead-entry set; and
@@ -633,6 +660,7 @@ impl Store {
             return no("a memtable's key or a range deletion in the range");
         }
         Ok(Some(Rewrite {
+            counts: self.rewrite_counts.clone(),
             start: start.to_vec(),
             end: end.to_vec(),
             base,
@@ -663,7 +691,7 @@ impl Rewrite {
     /// Given up (`why`): the rows it held are let go.
     pub fn stop(&mut self, why: &str) {
         if self.on() {
-            DROPPED.fetch_add(1, Ordering::Relaxed);
+            self.counts.dropped();
             why!("rewrite stopped after {} rows kept, {} deleted: {why}", self.kept, self.gone);
         }
         self.state = State::Off;
@@ -783,6 +811,7 @@ impl Rewrite {
             return None;
         }
         Some(Prepared {
+            counts: self.counts.clone(),
             start: std::mem::take(&mut self.start),
             end: std::mem::take(&mut self.end),
             version: self.version,
@@ -808,6 +837,7 @@ fn remove_outputs(store: &Store, outputs: &mut Vec<SstMeta>) {
 /// A statement's rewrite, held by the transaction until it commits (dropped with it): the
 /// rows its scan kept (None: taken, `Pending::new`).
 pub struct Prepared {
+    counts: Arc<Counts>,
     start: Vec<u8>,
     end: Vec<u8>,
     version: [u8; 8],
@@ -846,7 +876,7 @@ impl Prepared {
 impl Drop for Prepared {
     fn drop(&mut self) {
         if self.rows.is_some() {
-            DROPPED.fetch_add(1, Ordering::Relaxed);
+            self.counts.dropped();
             why!("rewrite dropped with its transaction");
         }
     }
@@ -963,7 +993,7 @@ impl Store {
 
     /// A waiting rewrite that can't go in: its rows let go, its files removed.
     fn give_up(&self, mut p: Pending) {
-        DROPPED.fetch_add(1, Ordering::Relaxed);
+        self.rewrite_counts.dropped();
         if let Some(mut files) = p.outputs.take() {
             remove_outputs(self, &mut files);
         }
@@ -1046,12 +1076,12 @@ impl Store {
                 Ready::Never => self.give_up(p),
                 Ready::Now => match self.install(&view, &mut p) {
                     Ok(()) => {
-                        INSTALLED.fetch_add(1, Ordering::Relaxed);
+                        self.rewrite_counts.installed();
                     }
                     // (A full disk: what it made is gone again, `install`, and the compaction
                     // merges the old files when there is space.)
                     Err(e) => {
-                        DROPPED.fetch_add(1, Ordering::Relaxed);
+                        self.rewrite_counts.dropped();
                         result = Err(e);
                     }
                 },

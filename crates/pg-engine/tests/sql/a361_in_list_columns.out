@@ -1,0 +1,115 @@
+> CREATE TABLE a361i_t (id int PRIMARY KEY, v int, e int2, b bigint, t text) WITH (autovacuum_enabled = off)
+-- CREATE TABLE
+
+> INSERT INTO a361i_t SELECT g, CASE WHEN g % 10 < 9 THEN 3 ELSE g END, g % 7, g * 2, 't' || g % 50 FROM generate_series(1, 2000) g
+-- INSERT 0 2000
+
+> CREATE INDEX a361i_v ON a361i_t (v)
+-- CREATE INDEX
+
+> ANALYZE a361i_t
+-- ANALYZE
+
+> CREATE FUNCTION a361i_w() RETURNS int LANGUAGE plpgsql VOLATILE AS $$ BEGIN RETURN 3; END $$
+-- CREATE FUNCTION
+
+> SET max_parallel_workers_per_gather = 0
+-- SET
+
+> EXPLAIN SELECT * FROM a361i_t WHERE v IN (id, 5)
+QUERY PLAN:text
+Seq Scan on a361i_t  (cost=0.00..45.00 rows=11 width=21)
+  Filter: ((v = id) OR (v = 5))
+-- EXPLAIN
+
+> EXPLAIN SELECT * FROM a361i_t WHERE v IN (id, 5, 7)
+QUERY PLAN:text
+Seq Scan on a361i_t  (cost=0.00..45.00 rows=12 width=21)
+  Filter: ((v = ANY ('{5,7}'::integer[])) OR (v = id))
+-- EXPLAIN
+
+> EXPLAIN SELECT * FROM a361i_t WHERE v IN (5, id, 7, e)
+QUERY PLAN:text
+Seq Scan on a361i_t  (cost=0.00..50.00 rows=22 width=21)
+  Filter: ((v = ANY ('{5,7}'::integer[])) OR (v = id) OR (v = e))
+-- EXPLAIN
+
+> EXPLAIN SELECT * FROM a361i_t WHERE v IN (id, e)
+QUERY PLAN:text
+Seq Scan on a361i_t  (cost=0.00..45.00 rows=20 width=21)
+  Filter: ((v = id) OR (v = e))
+-- EXPLAIN
+
+> EXPLAIN SELECT * FROM a361i_t WHERE v NOT IN (id, 5, 7)
+QUERY PLAN:text
+Seq Scan on a361i_t  (cost=0.00..45.00 rows=1988 width=21)
+  Filter: ((v <> ALL ('{5,7}'::integer[])) AND (v <> id))
+-- EXPLAIN
+
+> EXPLAIN SELECT * FROM a361i_t WHERE v NOT IN (id, 5)
+QUERY PLAN:text
+Seq Scan on a361i_t  (cost=0.00..45.00 rows=1989 width=21)
+  Filter: ((v <> id) AND (v <> 5))
+-- EXPLAIN
+
+> EXPLAIN SELECT * FROM a361i_t WHERE v IN (b, 5, 7)
+QUERY PLAN:text
+Seq Scan on a361i_t  (cost=0.00..45.00 rows=12 width=21)
+  Filter: ((v = ANY ('{5,7}'::integer[])) OR (v = b))
+-- EXPLAIN
+
+> EXPLAIN SELECT * FROM a361i_t WHERE t IN ('t1', 't2', t || 'x')
+QUERY PLAN:text
+Seq Scan on a361i_t  (cost=0.00..50.00 rows=90 width=21)
+  Filter: ((t = ANY ('{t1,t2}'::text[])) OR (t = (t || 'x'::text)))
+-- EXPLAIN
+
+> EXPLAIN SELECT * FROM a361i_t WHERE v IN (a361i_w(), 5)
+QUERY PLAN:text
+Seq Scan on a361i_t  (cost=0.00..540.00 rows=11 width=21)
+  Filter: (v = ANY (ARRAY[a361i_w(), 5]))
+-- EXPLAIN
+
+> EXPLAIN SELECT * FROM a361i_t WHERE v IN (a361i_w(), 5, id)
+QUERY PLAN:text
+Seq Scan on a361i_t  (cost=0.00..545.00 rows=21 width=21)
+  Filter: ((v = ANY (ARRAY[a361i_w(), 5])) OR (v = id))
+-- EXPLAIN
+
+> EXPLAIN SELECT * FROM a361i_t a JOIN a361i_t b ON a.id = b.id WHERE a.v IN (b.v, 5, 7)
+QUERY PLAN:text
+Seq Scan on a361i_t b  (cost=0.00..45.00 rows=12 width=42)
+  Filter: ((v = ANY ('{5,7}'::integer[])) OR (v = v))
+-- EXPLAIN
+
+> EXPLAIN SELECT * FROM a361i_t a WHERE EXISTS (SELECT 1 FROM a361i_t b WHERE b.v IN (a.e, 5, 7) AND b.id = a.id)
+QUERY PLAN:text
+Seq Scan on a361i_t b  (cost=0.00..47.50 rows=12 width=21)
+  Filter: (v = ANY (ARRAY[(e)::integer, 5, 7]))
+-- EXPLAIN
+
+> SELECT count(*) FROM a361i_t WHERE v IN (id, 5, 7)
+count:int8
+201
+-- SELECT 1
+
+> SELECT count(*) FROM a361i_t WHERE v NOT IN (id, 5, 7)
+count:int8
+1799
+-- SELECT 1
+
+> SELECT count(*) FROM a361i_t WHERE v IN (id, NULL, 7)
+count:int8
+201
+-- SELECT 1
+
+> SELECT count(*) FROM a361i_t WHERE v NOT IN (id, NULL, 7)
+count:int8
+0
+-- SELECT 1
+
+> SELECT count(*) FROM a361i_t WHERE NULLIF(v, 3) IN (id, 5, 7) IS NULL
+count:int8
+1800
+-- SELECT 1
+

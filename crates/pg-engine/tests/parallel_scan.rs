@@ -2317,13 +2317,14 @@ fn seq_projected_body() {
         ("k", " OFFSET 19990"),
         ("id, k", " LIMIT 7 OFFSET 12000"),
         ("t, n", " LIMIT 3"),
+        // (In another order than the table's, of fewer columns than its rows: the scan's rows
+        // of those two, the projection ordering them.)
+        ("k, id", " OFFSET 19995"),
     ] {
         check(&mut s, &format!("SELECT {cols} FROM sp{rest}"), &format!("SELECT {cols} FROM sp WHERE id > 0{rest}"), 1);
     }
-    // (Whole rows, and columns in another order than the table's: not this path.)
-    for q in ["SELECT * FROM sp OFFSET 19995", "SELECT k, id FROM sp OFFSET 19995"] {
-        check(&mut s, q, &q.replace(" FROM sp", " FROM sp WHERE id > 0"), 0);
-    }
+    // (Whole rows: not this path.)
+    check(&mut s, "SELECT * FROM sp OFFSET 19995", "SELECT * FROM sp WHERE id > 0 OFFSET 19995", 0);
     // (A reader of every row: the Sort's projection asks the scan's chunks, not rows one
     // at a time. And scans that check or lock their rows, or give more than their columns.)
     let before = SEQ_PROJECTED.load(Relaxed);
@@ -2341,6 +2342,63 @@ fn seq_projected_body() {
     }
     assert!(!out(&mut s, "EXPLAIN (ANALYZE, COSTS OFF, TIMING OFF, SUMMARY OFF) SELECT k FROM sp")[0].starts_with("ERROR"));
     assert_eq!(SEQ_PROJECTED.load(Relaxed), before, "scans that make whole rows");
+    // (`next` makes such a scan's rows itself, `ScanNode::plain_rows`: whole rows and system
+    // columns too, the same as `emit` makes them for the scan a filter keeps to it. A filter
+    // that turns rows away is still applied, and a locking scan still locks: another
+    // session's NOWAIT finds the row taken.)
+    for (cols, rest) in [("*", " OFFSET 19990"), ("ctid, k", " OFFSET 19990"), ("xmin = xmin, tableoid::regclass, t", " LIMIT 5 OFFSET 7000")] {
+        check(&mut s, &format!("SELECT {cols} FROM sp{rest}"), &format!("SELECT {cols} FROM sp WHERE id > 0{rest}"), 0);
+    }
+    assert_eq!(out(&mut s, "SELECT id FROM sp WHERE id % 4000 = 7"), ["[Int4(7)]", "[Int4(4007)]", "[Int4(8007)]", "[Int4(12007)]", "[Int4(16007)]"]);
+    let mut other = engine.connect(2, "postgres", "postgres", "t").unwrap();
+    s.query("BEGIN").unwrap();
+    assert_eq!(out(&mut s, "SELECT id FROM sp LIMIT 3 FOR UPDATE").len(), 3);
+    let taken = out(&mut other, "SELECT id FROM sp WHERE id = 2 FOR UPDATE NOWAIT");
+    assert!(taken[0].starts_with("ERROR: could not obtain lock on row"), "a locking scan's rows are locked: {taken:?}");
+    s.query("COMMIT").unwrap();
+    assert_eq!(out(&mut other, "SELECT id FROM sp WHERE id = 2 FOR UPDATE NOWAIT"), ["[Int4(2)]"]);
+    // (An OFFSET's skipped rows are passed over unmade by such a scan, `ScanNode::skip_rows`,
+    // counted by `SEQ_SKIPPED`: the rows after them are the ones the scan that makes every
+    // row gives. Not a filtered scan's, nor rows an expression is evaluated over: those are
+    // made, as PostgreSQL makes them (a division by zero in a skipped row is raised).)
+    use pg_engine::exec::scan::SEQ_SKIPPED;
+    for (q, unmade) in [
+        ("SELECT * FROM sp OFFSET 19990", 19989),
+        // (A LIMIT with the OFFSET is the scan's own bound, `ScanPlan::limit`: its rows are
+        // made, as before. Left for the next candidate.)
+        ("SELECT id, k FROM sp LIMIT 4 OFFSET 12345", 0),
+        // (A system column is a value the projection makes: its rows are made.)
+        ("SELECT ctid, t FROM sp OFFSET 19996", 0),
+        ("SELECT k FROM sp OFFSET 30000", 19999),
+        ("SELECT k + 1 FROM sp OFFSET 19990", 0),
+        ("SELECT * FROM sp WHERE id > 0 OFFSET 19990", 0),
+    ] {
+        let before = SEQ_SKIPPED.load(Relaxed);
+        let got = out(&mut s, q);
+        assert_eq!(SEQ_SKIPPED.load(Relaxed) - before, unmade, "{q}: rows passed over unmade");
+        let made = match q.contains("WHERE") {
+            true => q.replace("WHERE id > 0", "WHERE id > -1"),
+            false => q.replace(" FROM sp", " FROM sp WHERE id > 0"),
+        };
+        assert_eq!(got, out(&mut s, &made), "{q}");
+    }
+    assert!(out(&mut s, "SELECT 1 / (id - 5) FROM sp OFFSET 100")[0].starts_with("ERROR: division by zero"));
+    // (Under EXPLAIN ANALYZE the scan returns the skipped rows, each counted: none passed
+    // over unmade. And a locking statement's OFFSET: the rows it skips are locked with the
+    // ones it gives, as PostgreSQL's LockRows under its Limit locks them; the rows it never
+    // reached are not.)
+    let before = SEQ_SKIPPED.load(Relaxed);
+    let plan = out(&mut s, "EXPLAIN (ANALYZE, COSTS OFF, TIMING OFF, SUMMARY OFF, BUFFERS OFF) SELECT * FROM sp LIMIT 5 OFFSET 100");
+    assert!(plan.iter().any(|l| l.contains("Seq Scan on sp (actual rows=105.00 loops=1)")), "{plan:?}");
+    assert_eq!(SEQ_SKIPPED.load(Relaxed), before, "EXPLAIN ANALYZE counts the skipped rows one at a time");
+    let mut locker = engine.connect(3, "postgres", "postgres", "t").unwrap();
+    s.query("BEGIN").unwrap();
+    assert_eq!(out(&mut s, "SELECT id FROM sp LIMIT 2 OFFSET 3 FOR UPDATE"), ["[Int4(4)]", "[Int4(5)]"]);
+    for (id, locked) in [(1, true), (3, true), (4, true), (5, true), (7, false)] {
+        let got = out(&mut locker, &format!("SELECT id FROM sp WHERE id = {id} FOR UPDATE NOWAIT"));
+        assert_eq!(got[0].starts_with("ERROR: could not obtain lock on row"), locked, "row {id} under a locking OFFSET: {got:?}");
+    }
+    s.query("COMMIT").unwrap();
     // (A cursor read in parts; one a row is updated through, which reads its rows' keys.)
     let fetches = |s: &mut Session, q: &str| {
         s.query("BEGIN").unwrap();
@@ -2385,12 +2443,13 @@ fn seq_projected_body() {
     s.query("ALTER TABLE spx ALTER COLUMN big SET STORAGE EXTERNAL").unwrap();
     s.query("INSERT INTO spx SELECT i, CASE WHEN i % 5 = 0 THEN repeat(md5(i::text), 200) ELSE 'small' END, i % 9 FROM generate_series(1, 3000) i").unwrap();
     last_level_only(&s);
-    // (`id, length(big)` reads every column up to its last: the projection asks for nothing.)
     for (cols, rest, taken) in [
         ("k", " OFFSET 2990", 1),
         ("id, k", " LIMIT 6 OFFSET 1000", 1),
         ("length(big), k", " OFFSET 2990", 1),
-        ("id, length(big)", " OFFSET 2990", 0),
+        // (Whole rows of the tracked table, `next`'s own way against `emit`'s.)
+        ("*", " OFFSET 2994", 0),
+        ("id, length(big)", " OFFSET 2990", 1),
         ("big", " LIMIT 1 OFFSET 4", 1),
     ] {
         check(&mut s, &format!("SELECT {cols} FROM spx{rest}"), &format!("SELECT {cols} FROM spx WHERE id > 0{rest}"), taken);
@@ -2987,6 +3046,58 @@ fn bitmap_rechecks_over_column_blocks_inner() {
 }
 
 #[test]
+fn passed_rows_with_computed_values_match_serial() {
+    on_session_thread(passed_rows_with_computed_values_inner);
+}
+
+/// TPC-H q16's shape: a filtered scan of a table in its store's last level under a hash build, its
+/// rows carrying a value computed after their columns from the second run on. With the switch on,
+/// the rows the batch filter passed are decoded from their column blocks (`parscan::
+/// cols_passed_fit`, `PASSED_COL_ROWS`), not made whole first: every run the serial path's rows.
+fn passed_rows_with_computed_values_inner() {
+    use std::sync::atomic::Ordering::Relaxed;
+    let dir = tempfile::tempdir().unwrap();
+    let engine = open(dir.path());
+    let mut s = engine.connect(1, "postgres", "postgres", "t").unwrap();
+    s.query(
+        "CREATE TABLE pa (id int PRIMARY KEY, brand text, typ text, size int, pad text); \
+         INSERT INTO pa SELECT i, CASE WHEN i % 97 = 0 THEN NULL ELSE 'B' || (i % 25) END, 'T' || (i % 150) || ' X', i % 50, repeat('p', 200) FROM generate_series(1, 60000) i; \
+         CREATE TABLE ps (pk int, sk int, pad text); \
+         INSERT INTO ps SELECT (i % 60000) + 1, i % 1000, repeat('q', 30) FROM generate_series(1, 240000) i; \
+         ANALYZE pa; ANALYZE ps",
+    )
+    .unwrap();
+    last_level_only(&s);
+    // (pa over min_parallel_table_scan_size, about 14 MB, and parallel plans free: the join a
+    // Parallel Hash whose inner side is pa's parallel scan, the keys computed in its workers
+    // after each row's columns, as TPC-H q16's part under its hash build.)
+    s.query("SET parallel_setup_cost = 0; SET parallel_tuple_cost = 0").unwrap();
+    // (The value computed over pa's rows in the workers is the hash key, p.id; the filter is
+    // q16's on part, every term a batch kernel (`<>`, NOT LIKE, IN; a NULL brand dropped). The
+    // output's expressions, over a column only the filter reads besides (size) and a
+    // concatenation, are the executor's over the rows the hash join gives.)
+    let q = "SELECT p.brand, p.typ, p.size * 7 + 1 AS s7, p.brand || '/' || p.typ AS bt, count(DISTINCT ps.sk) \
+             FROM ps JOIN pa p ON p.id = ps.pk \
+             WHERE p.brand <> 'B5' AND p.typ NOT LIKE 'T1%' AND p.size IN (1, 3, 5, 7, 9) \
+             GROUP BY 1, 2, 3, 4 ORDER BY 5 DESC, 1, 2, 3, 4";
+    s.query("SET max_parallel_workers_per_gather = 0").unwrap();
+    let serial = out(&mut s, q);
+    // (A row's type fixes its brand and size: of the 15 types of sizes 1, 3, 5, 7 and 9, T1 and
+    // T101 to T109 are LIKE 'T1%' and T5 and T55 of brand B5.)
+    assert_eq!(serial.len(), 7);
+    s.query("SET max_parallel_workers_per_gather = 2").unwrap();
+    let mut passed = Vec::new();
+    for run in 0..3 {
+        let p0 = pg_engine::exec::parscan::PASSED_COL_ROWS.load(Relaxed);
+        assert_eq!(out(&mut s, q), serial, "run {run}");
+        passed.push(pg_engine::exec::parscan::PASSED_COL_ROWS.load(Relaxed) - p0);
+    }
+    if std::env::var("ROLL_COLBLOCKS").is_ok_and(|v| v == "1") {
+        assert!(passed[1] > 0 && passed[2] > 0, "rows the filter passed decoded from the columns on the later runs: {passed:?}");
+    }
+}
+
+#[test]
 fn reordered_heaps_through_batches() {
     on_session_thread(reordered_heaps_through_batches_inner);
 }
@@ -3440,4 +3551,62 @@ fn sorts_over_chunks() {
     ] {
         assert!(inline.iter().any(|q| q == must), "{must}: not read in chunks; those were {inline:#?}");
     }
+}
+
+#[test]
+fn an_index_runs_rows_are_taken_again() {
+    on_session_thread(an_index_runs_rows_are_taken_again_inner);
+}
+
+/// Counts by an index's key read index-only take each run of one key's entries after its
+/// first again, undecoded (`Partials::repeat_last`), and group as the sequential scan does
+/// (NULL keys, count of the key), serially and in parallel. (Only the serial scan is asked
+/// whether the path ran: with workers, the full suite under load has seen a run of it take
+/// none, unmutated, so that count isn't fixed.)
+fn an_index_runs_rows_are_taken_again_inner() {
+    use pg_engine::exec::partial::ROWS_REPEATED;
+    use std::sync::atomic::Ordering::Relaxed;
+    let dir = tempfile::tempdir().unwrap();
+    let engine = open(dir.path());
+    let mut s = engine.connect(1, "postgres", "postgres", "t").unwrap();
+    s.query(
+        "CREATE TABLE r (id int, m int); \
+         INSERT INTO r SELECT g, CASE WHEN g % 50 = 0 THEN NULL ELSE g % 997 END FROM generate_series(1, 100000) g; \
+         CREATE INDEX r_m ON r (m)",
+    )
+    .unwrap();
+    s.query("VACUUM (ANALYZE) r").unwrap();
+    let q = "SELECT m, count(*), count(m) FROM r GROUP BY m ORDER BY m";
+    s.query("SET enable_indexonlyscan = off; SET enable_indexscan = off; SET enable_bitmapscan = off").unwrap();
+    let want = out(&mut s, q);
+    s.query("RESET enable_indexonlyscan; RESET enable_indexscan; SET enable_seqscan = off").unwrap();
+    let pars = [
+        "SET max_parallel_workers_per_gather = 0",
+        "SET max_parallel_workers_per_gather = 2; SET parallel_setup_cost = 0; SET parallel_tuple_cost = 0; \
+         SET min_parallel_index_scan_size = 0",
+    ];
+    for par in pars {
+        s.query(par).unwrap();
+        let plan = out(&mut s, &format!("EXPLAIN {q}"));
+        assert!(plan.iter().any(|l| l.contains("Index Only Scan using r_m")), "{par}: {plan:?}");
+        let r0 = ROWS_REPEATED.load(Relaxed);
+        assert_eq!(out(&mut s, q), want, "{par}");
+        if !par.contains("= 2") {
+            assert!(ROWS_REPEATED.load(Relaxed) > r0, "{par}: no row taken again");
+        }
+    }
+    // (The golden a352_ios_runs's small tables: under min_parallel_index_scan_size = 0 their
+    // scans aggregate in parts too, so its rows reach the shortcut; else its rows test nothing.)
+    s.query(
+        "CREATE TABLE r2 (id int, m int); INSERT INTO r2 SELECT g, g % 7 FROM generate_series(1, 3000) g; \
+         CREATE INDEX r2_m ON r2 (m)",
+    )
+    .unwrap();
+    s.query("VACUUM (ANALYZE) r2").unwrap();
+    s.query("SET max_parallel_workers_per_gather = 0; SET min_parallel_index_scan_size = 0").unwrap();
+    let q = "SELECT m, count(*) FROM r2 GROUP BY m ORDER BY m";
+    assert!(out(&mut s, &format!("EXPLAIN {q}")).iter().any(|l| l.contains("Index Only Scan using r2_m")));
+    let r0 = ROWS_REPEATED.load(Relaxed);
+    assert_eq!(out(&mut s, q).len(), 7);
+    assert!(ROWS_REPEATED.load(Relaxed) > r0, "the golden's small scans don't reach the shortcut");
 }

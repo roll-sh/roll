@@ -1,0 +1,294 @@
+> CREATE TABLE a361f_t (id int PRIMARY KEY, v int) WITH (autovacuum_enabled = off)
+-- CREATE TABLE
+
+> INSERT INTO a361f_t SELECT g, CASE WHEN g % 10 < 9 THEN 3 ELSE g END FROM generate_series(1, 1000) g
+-- INSERT 0 1000
+
+> CREATE INDEX a361f_v ON a361f_t (v)
+-- CREATE INDEX
+
+> ANALYZE a361f_t
+-- ANALYZE
+
+> CREATE FUNCTION a361f_k() RETURNS int LANGUAGE plpgsql STABLE AS $$ BEGIN RAISE NOTICE 'a361f_k called'; RETURN 3; END $$
+-- CREATE FUNCTION
+
+> CREATE FUNCTION a361f_a(x int) RETURNS int LANGUAGE plpgsql STABLE AS $$ BEGIN RAISE NOTICE 'a361f_a(%) called', x; RETURN x + 1; END $$
+-- CREATE FUNCTION
+
+> CREATE FUNCTION a361f_s() RETURNS int LANGUAGE sql STABLE AS $$ SELECT max(v) FROM a361f_t WHERE id < 5 $$
+-- CREATE FUNCTION
+
+> CREATE FUNCTION a361f_w() RETURNS int LANGUAGE plpgsql VOLATILE AS $$ BEGIN RAISE NOTICE 'a361f_w called'; RETURN 3; END $$
+-- CREATE FUNCTION
+
+> SET max_parallel_workers_per_gather = 0
+-- SET
+
+> EXPLAIN SELECT * FROM a361f_t WHERE v = a361f_k()
+NOTICE 00000: a361f_k called
+CONTEXT: PL/pgSQL function a361f_k() line 1 at RAISE
+QUERY PLAN:text
+Index Scan using a361f_v on a361f_t  (cost=0.53..44.16 rows=900 width=8)
+  Index Cond: (v = a361f_k())
+-- EXPLAIN
+
+> EXPLAIN SELECT * FROM a361f_t WHERE id = a361f_k()
+NOTICE 00000: a361f_k called
+CONTEXT: PL/pgSQL function a361f_k() line 1 at RAISE
+QUERY PLAN:text
+Index Scan using a361f_t_pkey on a361f_t  (cost=0.53..8.54 rows=1 width=8)
+  Index Cond: (id = a361f_k())
+-- EXPLAIN
+
+> EXPLAIN SELECT * FROM a361f_t WHERE v < a361f_k()
+NOTICE 00000: a361f_k called
+CONTEXT: PL/pgSQL function a361f_k() line 1 at RAISE
+QUERY PLAN:text
+Index Scan using a361f_v on a361f_t  (cost=0.53..5.84 rows=1 width=8)
+  Index Cond: (v < a361f_k())
+-- EXPLAIN
+
+> EXPLAIN SELECT * FROM a361f_t WHERE v = a361f_a(2)
+NOTICE 00000: a361f_a(2) called
+CONTEXT: PL/pgSQL function a361f_a(integer) line 1 at RAISE
+QUERY PLAN:text
+Index Scan using a361f_v on a361f_t  (cost=0.53..44.16 rows=900 width=8)
+  Index Cond: (v = a361f_a(2))
+-- EXPLAIN
+
+> EXPLAIN SELECT * FROM a361f_t WHERE v = a361f_s()
+QUERY PLAN:text
+Index Scan using a361f_v on a361f_t  (cost=0.53..44.16 rows=900 width=8)
+  Index Cond: (v = a361f_s())
+-- EXPLAIN
+
+> EXPLAIN SELECT * FROM a361f_t WHERE v = a361f_k() AND id < a361f_k() * 100
+NOTICE 00000: a361f_k called
+CONTEXT: PL/pgSQL function a361f_k() line 1 at RAISE
+NOTICE 00000: a361f_k called
+CONTEXT: PL/pgSQL function a361f_k() line 1 at RAISE
+QUERY PLAN:text
+Index Scan using a361f_t_pkey on a361f_t  (cost=0.53..94.26 rows=269 width=8)
+  Index Cond: (id < (a361f_k() * 100))
+  Filter: (v = a361f_k())
+-- EXPLAIN
+
+> EXPLAIN (COSTS OFF) SELECT * FROM a361f_t WHERE v = a361f_w()
+QUERY PLAN:text
+Seq Scan on a361f_t
+  Filter: (v = a361f_w())
+-- EXPLAIN
+
+> EXPLAIN SELECT * FROM a361f_t WHERE v = a361f_a(id) AND id < 3
+QUERY PLAN:text
+Index Scan using a361f_t_pkey on a361f_t  (cost=0.28..8.82 rows=1 width=8)
+  Index Cond: (id < 3)
+  Filter: (v = a361f_a(id))
+-- EXPLAIN
+
+> SELECT count(*) FROM a361f_t WHERE id = a361f_k()
+NOTICE 00000: a361f_k called
+CONTEXT: PL/pgSQL function a361f_k() line 1 at RAISE
+NOTICE 00000: a361f_k called
+CONTEXT: PL/pgSQL function a361f_k() line 1 at RAISE
+count:int8
+1
+-- SELECT 1
+
+> PREPARE a361f_p AS SELECT count(*) FROM a361f_t WHERE id = a361f_k()
+-- PREPARE
+
+> EXECUTE a361f_p
+NOTICE 00000: a361f_k called
+CONTEXT: PL/pgSQL function a361f_k() line 1 at RAISE
+NOTICE 00000: a361f_k called
+CONTEXT: PL/pgSQL function a361f_k() line 1 at RAISE
+count:int8
+1
+-- SELECT 1
+
+> DEALLOCATE a361f_p
+-- DEALLOCATE
+
+> CREATE TABLE a361f_c (x int)
+-- CREATE TABLE
+
+> INSERT INTO a361f_c VALUES (10)
+-- INSERT 0 1
+
+> CREATE FUNCTION a361f_r() RETURNS int LANGUAGE plpgsql STABLE AS $$ DECLARE r int; BEGIN SELECT x INTO r FROM a361f_c; RAISE NOTICE 'a361f_r reads %', r; RETURN r; END $$
+-- CREATE FUNCTION
+
+> BEGIN
+-- BEGIN
+
+> UPDATE a361f_c SET x = 3
+-- UPDATE 1
+
+> EXPLAIN SELECT * FROM a361f_t WHERE v = a361f_r()
+NOTICE 00000: a361f_r reads 3
+CONTEXT: PL/pgSQL function a361f_r() line 1 at RAISE
+QUERY PLAN:text
+Index Scan using a361f_v on a361f_t  (cost=0.53..44.16 rows=900 width=8)
+  Index Cond: (v = a361f_r())
+-- EXPLAIN
+
+> SELECT count(*) FROM a361f_t WHERE id = a361f_r()
+NOTICE 00000: a361f_r reads 3
+CONTEXT: PL/pgSQL function a361f_r() line 1 at RAISE
+NOTICE 00000: a361f_r reads 3
+CONTEXT: PL/pgSQL function a361f_r() line 1 at RAISE
+count:int8
+1
+-- SELECT 1
+
+> ROLLBACK
+-- ROLLBACK
+
+> EXPLAIN SELECT * FROM a361f_t WHERE v = a361f_r()
+NOTICE 00000: a361f_r reads 10
+CONTEXT: PL/pgSQL function a361f_r() line 1 at RAISE
+QUERY PLAN:text
+Index Scan using a361f_v on a361f_t  (cost=0.53..8.54 rows=1 width=8)
+  Index Cond: (v = a361f_r())
+-- EXPLAIN
+
+> CREATE FUNCTION a361f_e() RETURNS int LANGUAGE plpgsql STABLE AS $$ BEGIN RAISE NOTICE 'a361f_e called'; RETURN 1 / 0; END $$
+-- CREATE FUNCTION
+
+> EXPLAIN SELECT * FROM a361f_t WHERE v = a361f_e()
+NOTICE 00000: a361f_e called
+CONTEXT: PL/pgSQL function a361f_e() line 1 at RAISE
+ERROR 22012: division by zero
+CONTEXT: PL/pgSQL expression "1 / 0"
+CONTEXT: PL/pgSQL function a361f_e() line 1 at RETURN
+
+> SELECT count(*) FROM a361f_t WHERE v = a361f_e()
+NOTICE 00000: a361f_e called
+CONTEXT: PL/pgSQL function a361f_e() line 1 at RAISE
+ERROR 22012: division by zero
+CONTEXT: PL/pgSQL expression "1 / 0"
+CONTEXT: PL/pgSQL function a361f_e() line 1 at RETURN
+
+> EXPLAIN SELECT * FROM a361f_t WHERE v = a361f_e() AND false
+QUERY PLAN:text
+Result  (cost=0.00..0.00 rows=0 width=0)
+  One-Time Filter: false
+-- EXPLAIN
+
+> EXPLAIN (COSTS OFF) SELECT a361f_e() FROM a361f_t WHERE id = 1
+QUERY PLAN:text
+Index Only Scan using a361f_t_pkey on a361f_t
+  Index Cond: (id = 1)
+-- EXPLAIN
+
+> EXPLAIN (COSTS OFF) SELECT * FROM a361f_t WHERE id = 1 ORDER BY a361f_e()
+QUERY PLAN:text
+Index Scan using a361f_t_pkey on a361f_t
+  Index Cond: (id = 1)
+-- EXPLAIN
+
+> PREPARE a361f_p2 AS SELECT count(*) FROM a361f_t WHERE id = a361f_k()
+-- PREPARE
+
+> EXECUTE a361f_p2
+NOTICE 00000: a361f_k called
+CONTEXT: PL/pgSQL function a361f_k() line 1 at RAISE
+NOTICE 00000: a361f_k called
+CONTEXT: PL/pgSQL function a361f_k() line 1 at RAISE
+count:int8
+1
+-- SELECT 1
+
+> EXECUTE a361f_p2
+NOTICE 00000: a361f_k called
+CONTEXT: PL/pgSQL function a361f_k() line 1 at RAISE
+count:int8
+1
+-- SELECT 1
+
+> EXECUTE a361f_p2
+NOTICE 00000: a361f_k called
+CONTEXT: PL/pgSQL function a361f_k() line 1 at RAISE
+count:int8
+1
+-- SELECT 1
+
+> DEALLOCATE a361f_p2
+-- DEALLOCATE
+
+> PREPARE a361f_q(int) AS SELECT count(*) FROM a361f_t WHERE id = a361f_k() AND v = $1
+-- PREPARE
+
+> EXECUTE a361f_q(3)
+NOTICE 00000: a361f_k called
+CONTEXT: PL/pgSQL function a361f_k() line 1 at RAISE
+NOTICE 00000: a361f_k called
+CONTEXT: PL/pgSQL function a361f_k() line 1 at RAISE
+count:int8
+1
+-- SELECT 1
+
+> EXECUTE a361f_q(3)
+NOTICE 00000: a361f_k called
+CONTEXT: PL/pgSQL function a361f_k() line 1 at RAISE
+NOTICE 00000: a361f_k called
+CONTEXT: PL/pgSQL function a361f_k() line 1 at RAISE
+count:int8
+1
+-- SELECT 1
+
+> EXECUTE a361f_q(3)
+NOTICE 00000: a361f_k called
+CONTEXT: PL/pgSQL function a361f_k() line 1 at RAISE
+NOTICE 00000: a361f_k called
+CONTEXT: PL/pgSQL function a361f_k() line 1 at RAISE
+count:int8
+1
+-- SELECT 1
+
+> EXECUTE a361f_q(3)
+NOTICE 00000: a361f_k called
+CONTEXT: PL/pgSQL function a361f_k() line 1 at RAISE
+NOTICE 00000: a361f_k called
+CONTEXT: PL/pgSQL function a361f_k() line 1 at RAISE
+count:int8
+1
+-- SELECT 1
+
+> EXECUTE a361f_q(3)
+NOTICE 00000: a361f_k called
+CONTEXT: PL/pgSQL function a361f_k() line 1 at RAISE
+NOTICE 00000: a361f_k called
+CONTEXT: PL/pgSQL function a361f_k() line 1 at RAISE
+count:int8
+1
+-- SELECT 1
+
+> EXECUTE a361f_q(3)
+NOTICE 00000: a361f_k called
+CONTEXT: PL/pgSQL function a361f_k() line 1 at RAISE
+NOTICE 00000: a361f_k called
+CONTEXT: PL/pgSQL function a361f_k() line 1 at RAISE
+count:int8
+1
+-- SELECT 1
+
+> EXECUTE a361f_q(3)
+NOTICE 00000: a361f_k called
+CONTEXT: PL/pgSQL function a361f_k() line 1 at RAISE
+count:int8
+1
+-- SELECT 1
+
+> EXECUTE a361f_q(3)
+NOTICE 00000: a361f_k called
+CONTEXT: PL/pgSQL function a361f_k() line 1 at RAISE
+count:int8
+1
+-- SELECT 1
+
+> DEALLOCATE a361f_q
+-- DEALLOCATE
+

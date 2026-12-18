@@ -143,12 +143,14 @@ impl Engine {
             .stderr(logf)
             .spawn()
             .expect("start roll-engine");
+        // (Its guard before the wait: a start that times out stops the engine.)
+        let me = Engine { child };
         let deadline = Instant::now() + Duration::from_secs(180);
         while std::net::TcpStream::connect(("127.0.0.1", port)).is_err() {
             assert!(Instant::now() < deadline, "roll-engine did not start");
             std::thread::sleep(Duration::from_millis(100));
         }
-        Engine { child }
+        me
     }
 }
 

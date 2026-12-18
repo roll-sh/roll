@@ -173,6 +173,18 @@ pub trait Rest {
 pub trait Node {
     fn next(&mut self, ctx: &ExecCtx) -> Result<Option<Row>>;
 
+    /// `next` up to `n` times, the rows thrown away (an OFFSET's): how many there were, fewer
+    /// than `n` at the node's end. A node whose rows nothing else reads may pass them over
+    /// unmade (a sequential scan: read and counted as `next` counts them, not decoded;
+    /// PostgreSQL's Limit fetches a skipped tuple and deforms nothing of it).
+    fn skip_rows(&mut self, n: u64, ctx: &ExecCtx) -> Result<u64> {
+        let mut k = 0;
+        while k < n && self.next(ctx)?.is_some() {
+            k += 1;
+        }
+        Ok(k)
+    }
+
     /// `next`'s row and, after it, the rows the node holds ready that the next calls of
     /// `next` would give (a parallel scan: the rest of the batch its workers sent), pushed to
     /// `out` in that order: what `next` alone gives, a run at a call. False: no row is left.
@@ -401,6 +413,12 @@ pub trait Node {
         false
     }
 
+    /// The columns of the rows `next` gives, where the node knows them (a table's scan, a
+    /// join of both sides' rows): what `project_columns` could leave out. None: not known.
+    fn row_width(&self) -> Option<usize> {
+        None
+    }
+
     /// Before its first row: every row of this node will be read, by a reader that stops for
     /// nothing but an error (a hash join's build): a node that can may read ahead of the rows
     /// it gives, where that shows in nothing (a nested loop its outer rows, a batch's inner
@@ -601,6 +619,12 @@ pub struct ExecCtx<'a> {
     outer: RefCell<Vec<Rc<Row>>>,
     case_vals: RefCell<Vec<Value>>,
     subq_cache: RefCell<HashMap<usize, Rc<Vec<Row>>>>,
+    /// A statement only being prepared (PostgreSQL analyzes it, plans nothing): the planner's
+    /// calls for its estimates aren't run (`defer_estimates`), and whether one was asked for.
+    est_defer: std::cell::Cell<(bool, bool)>,
+    /// The first error a user function's call raised while the planner ran it for an
+    /// estimate (`estimate_call`): the planning's error (`take_estimate_error`).
+    est_error: RefCell<Option<Error>>,
     /// Initplans reading the enclosing queries' rows: the rows of each with the outer rows
     /// they were made for (`outer`'s, kept alive so they are told apart by address).
     enclosing_cache: RefCell<HashMap<usize, (Vec<Rc<Row>>, Rc<Vec<Row>>)>>,
@@ -1232,6 +1256,8 @@ impl<'a> ExecCtx<'a> {
             outer: RefCell::new(Vec::new()),
             case_vals: RefCell::new(Vec::new()),
             subq_cache: RefCell::new(HashMap::default()),
+            est_error: RefCell::new(None),
+            est_defer: std::cell::Cell::new((false, false)),
             enclosing_cache: RefCell::new(HashMap::default()),
             subplans: SubplansBox(RefCell::new(None)),
             ctes: RefCell::new(HashMap::default()),
@@ -1368,6 +1394,8 @@ impl<'a> ExecCtx<'a> {
             outer: RefCell::new(Vec::new()),
             case_vals: RefCell::new(Vec::new()),
             subq_cache: RefCell::new(HashMap::default()),
+            est_error: RefCell::new(None),
+            est_defer: std::cell::Cell::new((false, false)),
             enclosing_cache: RefCell::new(HashMap::default()),
             subplans: SubplansBox(RefCell::new(None)),
             ctes: RefCell::new(HashMap::default()),
@@ -1742,6 +1770,13 @@ impl<'a> ExecCtx<'a> {
         row: &[Value],
         limit: Option<usize>,
     ) -> Result<Rc<Vec<Row>>> {
+        // A STABLE function's call with no argument from the row (a call the binder runs as a
+        // subquery, `Subquery::func`): run for every row it is evaluated for, as PostgreSQL's
+        // FuncExpr is, not once per statement like an uncorrelated sub-select's InitPlan. (A
+        // VOLATILE one has a parameter for it already; an IMMUTABLE one PostgreSQL folds once.)
+        if s.params.is_empty() && s.func == Some('s') {
+            return Ok(Rc::new(self.run_with_params(s, row, limit)?));
+        }
         // An initplan reading a CTE, inside a correlated subquery: the CTE may read the
         // outer row, so it is redone with it (its chgParam).
         fn reads_cte(p: &crate::sql::plan::Plan) -> bool {
@@ -1886,6 +1921,53 @@ impl<'a> ExecCtx<'a> {
     /// `subplans`, made now if no SubPlan made it yet.
     fn subplans(&self) -> std::cell::RefMut<'_, Subplans> {
         std::cell::RefMut::map(self.subplans.0.borrow_mut(), |s| &mut ***s.get_or_insert_with(|| std::mem::ManuallyDrop::new(Box::default())))
+    }
+
+    /// estimate_expression_value over a user function's call that isn't inlined (`s`, STABLE,
+    /// its arguments constants): the planner runs it to estimate the clause it is in, as
+    /// PostgreSQL 18.6 does (a NOTICE it raises shows under a plain EXPLAIN too). Once for
+    /// the planned statement: the value stays with the call (`FnShow::est`) for the
+    /// estimates made again as the plan is shown and run, in other contexts, and for a kept
+    /// plan's later runs (a generic plan isn't planned again). The statement's own run of
+    /// the call doesn't read this value, nor this one that run's (`subq_cache`): 18.6 calls
+    /// the function again as it executes.
+    /// None: the call didn't return one value, or it failed: its error is the planning's, as
+    /// in 18.6 (an EXPLAIN of the statement raises it), kept for `take_estimate_error`.
+    pub fn estimate_call(&self, s: &Subquery) -> Option<Value> {
+        let call = s.call.as_ref()?;
+        if let Some(v) = call.est.get() {
+            return v.clone();
+        }
+        if self.est_defer.get().0 {
+            self.est_defer.set((true, true));
+            return None;
+        }
+        let v = match self.run_with_params(s, &[], Some(2)) {
+            Ok(rows) => match rows.as_slice() {
+                [] => Some(Value::Null),
+                [r] if r.len() == 1 => Some(r[0].clone()),
+                _ => None,
+            },
+            Err(e) => {
+                self.est_error.borrow_mut().get_or_insert(e);
+                None
+            }
+        };
+        call.est.set(v.clone()).ok();
+        v
+    }
+
+    /// While a statement is only prepared, the planner's calls for its estimates wait
+    /// (`on`); turned off, whether one was asked for meanwhile: the binding is then one to
+    /// make again when the statement is planned for an execution (`Procs::deferred`).
+    pub fn defer_estimates(&self, on: bool) -> bool {
+        self.est_defer.replace((on, false)).1
+    }
+
+    /// The error a user function's call raised while the planner ran it for an estimate
+    /// (`estimate_call`), taken: the statement's planning fails with it.
+    pub fn take_estimate_error(&self) -> Option<Error> {
+        self.est_error.borrow_mut().take()
     }
 
     /// The rows of subquery `s` (its parameters, if any, evaluated over `row`).

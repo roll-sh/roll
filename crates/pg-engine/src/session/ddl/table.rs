@@ -3621,69 +3621,6 @@ impl Ddl<'_, '_> {
         Ok(())
     }
 
-    /// The error building index `ix` would stop at, found without writing entries.
-    /// Concurrent builds commit their INVALID catalog row when this preflight fails.
-    pub(super) fn index_build_error(&mut self, t: &Table, ix: &Index) -> Result<Option<Error>> {
-        let ta = Arc::new(t.clone());
-        let mut b = self.binder();
-        b.cat = Arc::new(self.cat.clone());
-        let Some(mut bix) = b
-            .bound_indexes_all(&ta)?
-            .into_iter()
-            .find(|b| b.index.oid == ix.oid)
-        else {
-            return Ok(None);
-        };
-        // A concurrent REINDEX copy has its own name before it is in the catalog.
-        bix.index = Arc::new(ix.clone());
-        let mut sizes = crate::exec::rowsize::BuildSizes::default();
-        let mut duplicate = None;
-        let blocks = crate::exec::sizing::heap_blocks_for_build(t, self.ctx)?;
-        let progress = super::idxprogress::IndexProgress::start(self, t, ix, blocks);
-        progress.scanning();
-        let mut scanned = 0;
-        // (Unique keys with the data key of the row that had each first: `build_index`.)
-        let mut seen = UniqueKeys::default();
-        // (Duplicates are keys equal under their collations, a nondeterministic one's too:
-        // the same entry prefix.)
-        let colls = dup_colls(&self.cat, t, &bix);
-        let unique_key = |vals: &[Value]| index_value_prefix(t, ix, vals, &colls);
-        let stored_values = |d: &[u8]| -> Result<Option<Vec<Value>>> {
-            let bytes = self.ctx.txn.borrow().get(d)?;
-            match bytes {
-                Some(b) => index_values(&bix, &crate::exec::scan::decode_table_row(t, &b)?, self),
-                None => Ok(None),
-            }
-        };
-        for r in self.scan_rows(t) {
-            self.ctx.check()?;
-            scanned += 1;
-            progress.scanned(scanned);
-            let (dkey, row) = r?;
-            let vals = match index_values(&bix, &row, self) {
-                Ok(Some(v)) => v,
-                Ok(None) => continue,
-                Err(e) => return Ok(Some(e)),
-            };
-            if let Err(e) = sizes.row(t, &bix, &vals, &row, &dkey, self.ctx) {
-                return Ok(Some(e));
-            }
-            if duplicate.is_none() && ix.unique && (ix.nulls_not_distinct || !vals.iter().any(Value::is_null)) {
-                let first = seen.insert(unique_key(&vals), &dkey, |d| {
-                    Ok(stored_values(d)?.map(|v| unique_key(&v)))
-                })?;
-                if let Some(first) = first {
-                    let first = stored_values(&first)?;
-                    duplicate = Some(self.duplicate_key(t, &bix, first.as_deref().unwrap_or(&vals), &ix.name));
-                }
-            }
-        }
-        if duplicate.is_some() {
-            return Ok(duplicate);
-        }
-        Ok(sizes.finish(t, &bix, self.ctx).err())
-    }
-
     /// Remove an index's entries (before it is built again).
     pub(super) fn clear_index_entries(&mut self, t: &Table, ix: &Index) -> Result<()> {
         self.delete_index_storage(t, ix, false)
@@ -3693,9 +3630,11 @@ impl Ddl<'_, '_> {
     /// snapshot sees gets its entry in index `ix` where it lacks one, a unique index checking
     /// its key as an insertion does (`dml::validate_entry`). Those are the rows the build's
     /// snapshot didn't see, written by transactions that began before the index was ready (so
-    /// didn't maintain it) and that `WaitForLockers` has seen end. Reads the table once
-    /// (table_index_validate_scan; pg_stat counts it as the build's scan).
-    pub(super) fn validate_index(&mut self, t: &Table, ix: &Index) -> Result<()> {
+    /// didn't maintain it) and that `WaitForLockers` has seen end: rows with a version
+    /// committed after the build's snapshot, `changed` (`Store::keys_changed_since`). Only
+    /// they are read, where 18.6's table_index_validate_scan reads the table and merges it
+    /// with the index's sorted TIDs (pg_stat counts one scan, of those rows).
+    pub(super) fn validate_index(&mut self, t: &Table, ix: &Index, changed: &[Vec<u8>]) -> Result<()> {
         let ta = Arc::new(t.clone());
         // (Bound INVALID as it is, from this command's catalog: `build_index`'s way.)
         let mut b = self.binder();
@@ -3708,12 +3647,14 @@ impl Ddl<'_, '_> {
         }
         crate::exec::pgstat::count_seqscan(self.ctx, t.oid);
         let scope = IndexScope::enter(&bix, self);
-        for r in self.scan_rows(t) {
+        for dkey in changed {
             self.ctx.check()?;
-            let (dkey, row) = r?;
+            // (As the transaction's snapshot sees it: a version newer than that, the one before.)
+            let Some(bytes) = self.ctx.txn.borrow().get(dkey)? else { continue };
+            let row = crate::exec::scan::decode_table_row(t, &bytes)?;
             crate::exec::pgstat::count_returned(self.ctx, t.oid, 1);
             if let Some(vals) = index_values(&bix, &row, self)? {
-                crate::exec::dml::validate_entry(t, &bix, &vals, &dkey, self.ctx)?;
+                crate::exec::dml::validate_entry(t, &bix, &vals, dkey, self.ctx)?;
             }
         }
         drop(scope);
@@ -9342,6 +9283,8 @@ impl Ddl<'_, '_> {
         };
         // (table, its indexes to rebuild, with its TOAST index).
         let mut work: Vec<(u32, Vec<u32>, bool)> = Vec::new();
+        // (ReindexMultipleTables / ReindexPartitions: each relation in a transaction of its own.)
+        let mut multi = false;
         let storage_indexes = |t: &Table| -> Vec<u32> {
             let mut v: Vec<u32> = t.indexes.iter().chain(&t.pkey_index).copied().collect();
             v.sort();
@@ -9435,6 +9378,7 @@ impl Ddl<'_, '_> {
                         ))
                     })?;
                 }
+                multi |= t.partkey.is_some();
                 for l in leaves(&self.cat, &t) {
                     let mine: Vec<u32> = storage_indexes(&l)
                         .into_iter()
@@ -9521,6 +9465,7 @@ impl Ddl<'_, '_> {
                         ))
                     })?;
                 }
+                multi |= t.partkey.is_some();
                 let ls = leaves(&self.cat, &t);
                 // ReindexRelationConcurrently skips the indexes a failed concurrent build
                 // left INVALID.
@@ -9592,6 +9537,7 @@ impl Ddl<'_, '_> {
                 }
             }
             K::ReindexObjectSchema | K::ReindexObjectDatabase => {
+                multi = true;
                 let database = K::try_from(s.kind) == Ok(K::ReindexObjectDatabase);
                 if database && !s.name.is_empty() && s.name != self.ctx.sess.database {
                     return Err(Error::new(
@@ -9662,12 +9608,15 @@ impl Ddl<'_, '_> {
             }
             _ => {}
         }
-        // (ReindexRelationConcurrently's transactions: seven phases, three per index.)
-        let mut ric_phases = true;
         // (The tables among them: a materialized view's storage is never in `tables`.)
         let heaps: std::collections::HashSet<u32> =
             work.iter().map(|w| w.0).filter(|o| self.cat.tables.contains_key(o)).collect();
         for (table, indexes, toast) in work {
+            // (ReindexMultipleInternal: the list's transaction commits, then each relation's,
+            // its locks with it.)
+            if multi {
+                self.next_phase(&[])?;
+            }
             // reindex_index / ReindexRelationConcurrently: SHARE on the table and ACCESS
             // EXCLUSIVE on its indexes (CONCURRENTLY: SHARE UPDATE EXCLUSIVE on both).
             let (heap_mode, index_mode) = if concurrently {
@@ -9699,29 +9648,17 @@ impl Ddl<'_, '_> {
             }
             // (What others committed while the locks were waited for: `lock_and_reread`.)
             self.refresh_after_locks(&[table])?;
-            // ReindexRelationConcurrently's phases: writers out before the build and again
-            // before the validation (ShareLock), the transactions with older snapshots
-            // (WaitForOlderSnapshots), then every transaction using the table before the
-            // swap and again before the old indexes go (AccessExclusiveLock): each wait is
-            // for the lockers there are when it begins.
+            // ReindexRelationConcurrently for a table that isn't temporary, in its own
+            // transactions (`reindex_concurrently`); a temporary one's indexes are rebuilt in
+            // place, as reindex_relation does.
             if concurrently {
-                use crate::txn::locks::LockMode as L;
-                let n = 3 * (indexes.len() + usize::from(toast_rel != 0)) + if std::mem::take(&mut ric_phases) { 6 } else { 0 };
-                for _ in 0..n {
-                    self.ctx.sess.proc.next_transaction();
-                }
-                let rels: Vec<u32> = std::iter::once(table).chain((toast_rel != 0).then_some(toast_rel)).collect();
-                let mut txn = self.ctx.txn.borrow_mut();
-                for _ in 0..2 {
-                    for &r in &rels {
-                        txn.wait_for_lockers(r, L::Share)?;
+                match self.cat.index_table(table).map(|t| t.temporary) {
+                    None => continue,
+                    Some(false) => {
+                        self.reindex_concurrently(table, &indexes, toast_rel, spc, verbose)?;
+                        continue;
                     }
-                }
-                txn.wait_for_older_snapshots()?;
-                for _ in 0..2 {
-                    for &r in &rels {
-                        txn.wait_for_lockers(r, L::AccessExclusive)?;
-                    }
+                    Some(true) => {}
                 }
             }
             if let Some(spc) = spc {
@@ -9730,10 +9667,8 @@ impl Ddl<'_, '_> {
             // Each index is built again from the table's rows (reindex_index's index_build),
             // a valid one too: its entries are what its expressions and collations say now
             // (a function redefined, a collation library changed, an entry lost or bloat).
-            // An INVALID one is made valid, or fails as it did. CONCURRENTLY, a valid index
-            // of a table that isn't temporary is built as its copy, under the copy's new oid
-            // below (`copies`).
-            let mut copies: Vec<u32> = Vec::new();
+            // An INVALID one is made valid, or fails as it did. (CONCURRENTLY: a temporary
+            // table's, in place.)
             if let Some(t) = self.cat.index_table(table).map(|t| (*t).clone())
                 && t.partkey.is_none()
             {
@@ -9742,42 +9677,12 @@ impl Ddl<'_, '_> {
                     .copied()
                     .filter(|i| self.cat.indexes.get(i).is_some_and(|x| x.valid))
                     .collect();
-                let in_place = !concurrently || t.temporary;
                 for &i in &indexes {
                     let Some(ix) = self.cat.indexes.get(&i).cloned() else {
                         continue;
                     };
                     let ix = (*ix).clone();
                     let was_valid = ix.valid;
-                    if concurrently && (!was_valid || !in_place) {
-                        // (The copy it builds is committed first: left INVALID when its
-                        // build fails. A valid index's too, built as its copy below.)
-                        let copy_name = self.cat.choose_name(t.schema, &Catalog::object_name(&ix.name, &[], "ccnew"));
-                        if let Some(e) = self.index_build_error(&t, &Index {
-                            name: copy_name.clone(),
-                            ..ix.clone()
-                        })? {
-                            let mut tt = t.clone();
-                            let oid = self.cat.alloc_oid();
-                            let copy = Index {
-                                oid,
-                                name: copy_name,
-                                id: tt.new_index_id(oid),
-                                valid: false,
-                                not_ready: true,
-                                ..ix.clone()
-                            };
-                            tt.indexes.push(oid);
-                            self.cat.put_storage(tt);
-                            self.cat.put_index(copy);
-                            self.save()?;
-                            self.ctx.sess.commit_on_error.set(true);
-                            return Err(e);
-                        }
-                    }
-                    if was_valid && !in_place {
-                        continue;
-                    }
                     // (One the index key format 4 upgrade left on the bpchar keys before is built
                     // on the new ones: it fails as the upgrade's rebuild did while the rows
                     // still hold keys equal without their trailing spaces. Saved first: the build
@@ -9795,87 +9700,37 @@ impl Ddl<'_, '_> {
                         self.check_xmin_after_build(&t, oid, (!concurrently).then_some(false).or(Some(true)))?;
                     }
                 }
-                if !in_place {
-                    copies = valid.clone();
-                }
-                // (reindex_index's indcheckxmin. A concurrent rebuild's new index has none.)
+                // (reindex_index's indcheckxmin.)
                 for &i in &valid {
-                    match concurrently {
-                        false => self.check_xmin_after_build(&t, i, Some(true))?,
-                        true => {
-                            if let Some(ix) = self.cat.index(i).filter(|ix| ix.check_xmin != 0).map(|i| (**i).clone()) {
-                                self.cat.put_index(Index { check_xmin: 0, ..ix });
-                            }
-                        }
-                    }
+                    self.check_xmin_after_build(&t, i, Some(true))?;
                 }
             }
-            // A temporary table's indexes are rebuilt in place even CONCURRENTLY.
-            let temp = self.cat.index_table(table).is_some_and(|t| t.temporary);
             let info = |d: &Self, msg: String| {
                 let mut e = crate::session::notice(msg);
                 e.severity = crate::error::Severity::Info;
                 d.ctx.notice(e);
             };
-            if concurrently && !temp {
-                let Some(mut t) = self.cat.index_table(table).map(|t| (*t).clone()) else {
-                    continue;
-                };
-                let mut built = Vec::new();
-                for ix in indexes {
-                    let new = self.renumber_index(&mut t, ix);
-                    if let Some(new) = new.filter(|_| copies.contains(&ix)) {
-                        built.push(new);
-                    }
-                    if verbose && let Some(x) = self.cat.indexes.get(&ix) {
-                        info(
-                            self,
-                            format!(
-                                "index \"{}.{}\" was reindexed",
-                                self.cat.schema_name(t.schema),
-                                x.name
-                            ),
-                        );
-                    }
+            // reindex_relation does the TOAST table's index first.
+            let toast_rel = self.cat.index_table(table).map_or(0, |t| t.toast);
+            if toast && toast_rel != 0 {
+                self.cat.new_filenode(toast_rel + 1);
+                if let Some(t) = self.cat.index_table(table).map(|t| (*t).clone()) {
+                    crate::exec::sizing::toast_index_rebuilt(&t, self.ctx);
                 }
-                self.cat.put_storage(t);
-                if toast {
-                    self.cat.alloc_oid();
-                    if let Some(t) = self.cat.index_table(table).map(|t| (*t).clone()) {
-                        crate::exec::sizing::toast_index_rebuilt(&t, self.ctx);
-                    }
-                }
-                // (The valid indexes' copies built from the rows, under their new oids: the
-                // entries are the index's id's, which the copy keeps. `build_index` lays each
-                // copy's size model out and takes its statistics.)
-                if !built.is_empty()
-                    && let Some(t) = self.cat.index_table(table).map(|t| (*t).clone())
-                {
-                    for new in built {
-                        let Some(ix) = self.cat.indexes.get(&new).map(|x| (**x).clone()) else { continue };
-                        self.clear_index_entries(&t, &ix)?;
-                        self.build_index(&t, &ix)?;
-                    }
-                }
-            } else {
-                // reindex_relation does the TOAST table's index first.
-                let toast_rel = self.cat.index_table(table).map_or(0, |t| t.toast);
-                if toast && toast_rel != 0 {
-                    self.cat.new_filenode(toast_rel + 1);
-                    if let Some(t) = self.cat.index_table(table).map(|t| (*t).clone()) {
-                        crate::exec::sizing::toast_index_rebuilt(&t, self.ctx);
-                    }
-                    if verbose {
-                        info(self, format!("index \"pg_toast_{table}_index\" was reindexed"));
-                    }
-                }
-                for ix in indexes {
-                    self.cat.new_filenode(ix);
-                    if verbose && let Some(x) = self.cat.indexes.get(&ix) {
-                        info(self, format!("index \"{}\" was reindexed", x.name));
-                    }
+                if verbose {
+                    info(self, format!("index \"pg_toast_{table}_index\" was reindexed"));
                 }
             }
+            for ix in indexes {
+                self.cat.new_filenode(ix);
+                if verbose && let Some(x) = self.cat.indexes.get(&ix) {
+                    info(self, format!("index \"{}\" was reindexed", x.name));
+                }
+            }
+        }
+        // (And the last one's: the statement ends in a transaction of its own.)
+        if multi {
+            self.next_phase(&[])?;
         }
         self.save()?;
         Ok("REINDEX".into())

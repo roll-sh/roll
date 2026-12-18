@@ -3350,8 +3350,8 @@ fn pg_column_size(a: &[Value], c: &FnCtx) -> Result<Value> {
         }
         if len == -1 {
             let w = crate::catalog::relsize::datum_width(&a[0], &ty, &text);
-            // (datum_width counts a short header when the value fits one.)
-            return Ok(Value::Int4(if w <= 127 { w + 3 } else { w } as i32));
+            // (datum_width counts a short header when the value fits one and its type packs.)
+            return Ok(Value::Int4(if w <= 127 && !crate::catalog::relsize::plain_storage(&ty) { w + 3 } else { w } as i32));
         }
     }
     let mut out = Vec::new();

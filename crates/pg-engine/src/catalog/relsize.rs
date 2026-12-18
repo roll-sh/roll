@@ -59,7 +59,9 @@ pub(crate) fn type_layout(ty: &DataType) -> (isize, usize) {
         T::Lseg | T::GBox => (32, 8),
         T::Line | T::Circle => (24, 8),
         T::Array(e) => (-1, if type_layout(e).1 == 8 { 8 } else { 4 }),
-        T::Path | T::Polygon => (-1, 8),
+        T::Path | T::Polygon | T::PgSnapshot | T::TxidSnapshot => (-1, 8),
+        // (A composite type's typalign is 'd', whatever its fields.)
+        T::Row(_) => (-1, 8),
         // A user-defined base type: its typlen and typalign.
         T::Base(b) if !b.is_shell() => {
             let al = match b.align {
@@ -510,12 +512,33 @@ fn varlena_payload(v: &Value, ty: &DataType, text: &dyn Fn(&Value, &DataType) ->
             }
         }
         Value::Bytea(b) => b.len(),
+        // A composite datum: a heap tuple (heap_form_tuple), its header with a null bitmap when a
+        // field is NULL and its fields laid out as a table row's; its t_len is the varlena's.
+        Value::Record(vals) if let DataType::Row(rt) = ty && rt.fields.len() == vals.len() => {
+            let mut off = tuple_header(vals.len(), vals.iter().any(Value::is_null));
+            for (v, (_, t)) in vals.iter().zip(&rt.fields) {
+                if !v.is_null() {
+                    off += datum_bytes(off, v, t, text);
+                }
+            }
+            off - 4
+        }
         Value::TsVector(t) => t.varsize() - 4,
         Value::TsQuery(q) => q.varsize() - 4,
         // Short numeric: a 2-byte header and the base-10000 digits.
         Value::Numeric(n) => 2 + 2 * small_numeric_digits(n).unwrap_or_else(|| numeric_digits(&text(v, ty))),
         Value::Bits(n, _) => 4 + (*n as usize).div_ceil(8),
-        Value::Inet(a, _) => 3 + a.len(),
+        // (inet_struct: family and bits, then the address.)
+        Value::Inet(a, _) => 2 + a.len(),
+        // (PATH: npts, closed and a pad word, then the points; POLYGON: npts and the bounding
+        // box, then the points.)
+        Value::Geo(g) => match &**g {
+            crate::types::geo::Geo::Path(p) => 12 + 16 * p.p.len(),
+            crate::types::geo::Geo::Polygon(p) => 36 + 16 * p.p.len(),
+            _ => text(v, ty).len(),
+        },
+        // (pg_snapshot / txid_snapshot: nxip, xmin and xmax, then the in-progress ids.)
+        Value::Snapshot(s) => 20 + 8 * s.xip.len(),
         Value::Ext(k, b) if let Some(n) = crate::ext::types::stored_payload(*k, b) => n,
         Value::Array(a) => {
             let elem = ty.elem().cloned().unwrap_or_else(|| a.elem.clone());
@@ -568,11 +591,22 @@ pub(crate) fn datum_bytes(
         return text(v, &DataType::Text).len() + 1;
     }
     let payload = varlena_payload(v, ty, text);
-    if payload < 127 {
+    if payload < 127 && !plain_storage(ty) {
         // A short (1-byte header) varlena isn't aligned.
         return payload + 1;
     }
     align(off, al) - off + payload + 4
+}
+
+/// A varlena type stored plain (typstorage 'p': tsquery, int2vector, oidvector, a base type
+/// declared so, as cube): its 4-byte header kept, aligned, however short the value
+/// (heap_fill_tuple packs only the others).
+pub fn plain_storage(ty: &DataType) -> bool {
+    match ty {
+        DataType::TsQuery | DataType::Int2Vector | DataType::OidVector => true,
+        DataType::Base(b) => b.storage == 'p',
+        _ => false,
+    }
 }
 
 /// The bytes a heap tuple of `row` takes on a page, line pointer included.
@@ -596,7 +630,7 @@ pub fn datum_len_at(off: usize, ty: &DataType, payload: Option<usize>) -> usize 
     let (len, al) = type_layout(ty);
     match payload {
         None => align(off, al) - off + len.max(0) as usize,
-        Some(p) if p < 127 => p + 1,
+        Some(p) if p < 127 && !plain_storage(ty) => p + 1,
         Some(p) => align(off, al) - off + p + 4,
     }
 }

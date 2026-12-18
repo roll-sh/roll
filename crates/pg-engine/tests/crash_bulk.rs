@@ -539,6 +539,114 @@ fn cic_child() {
     }
 }
 
+/// The REINDEX CONCURRENTLY child of `kill_at_each_phase_of_a_concurrent_reindex`: the
+/// statement held at phase CRASH_RIC_PHASE, then this waits to be killed.
+#[test]
+fn ric_child() {
+    let (Ok(dir), Ok(phase)) = (std::env::var("CRASH_RIC_DIR"), std::env::var("CRASH_RIC_PHASE")) else {
+        return;
+    };
+    let dir = Path::new(&dir);
+    let eng = open(&dir.join("data"));
+    let mut s = eng.connect(1, "postgres", "postgres", "t").unwrap();
+    s.query("CREATE TABLE c (id int, v int)").unwrap();
+    s.query("INSERT INTO c SELECT g, g FROM generate_series(1, 2000) g").unwrap();
+    s.query("CREATE INDEX c_v ON c (v)").unwrap();
+    let mut h = eng.connect(2, "postgres", "postgres", "t").unwrap();
+    // (The index the phase shows, and its indisready there.)
+    let (name, want) = match phase.as_str() {
+        "build" => {
+            h.query("BEGIN").unwrap();
+            h.query("INSERT INTO c VALUES (0, 0)").unwrap();
+            ("c_v_ccnew", "[[Bool(false)]]")
+        }
+        "valid" => {
+            h.query("BEGIN ISOLATION LEVEL REPEATABLE READ").unwrap();
+            h.query("SELECT count(*) FROM c").unwrap();
+            ("c_v_ccnew", "[[Bool(true)]]")
+        }
+        _ => {
+            h.query("BEGIN").unwrap();
+            h.query("SELECT count(*) FROM c WHERE id = 5").unwrap();
+            // (Idle, as the wire server leaves it before ReadyForQuery: its statement's
+            // snapshot gone, its lock kept.)
+            h.note_idle();
+            ("c_v_ccold", "[[Bool(true)]]")
+        }
+    };
+    let e2 = eng.clone();
+    let out = dir.to_path_buf();
+    std::thread::spawn(move || {
+        let mut a = e2.connect(3, "postgres", "postgres", "t").unwrap();
+        let r = a.query("REINDEX INDEX CONCURRENTLY c_v");
+        std::fs::write(out.join("ric_result"), format!("{:?}", r.map(|_| ()))).unwrap();
+    });
+    let mut seen = std::collections::BTreeSet::new();
+    loop {
+        let p = one(&mut s, &format!("SELECT i.indisready FROM pg_index i JOIN pg_class c ON c.oid = i.indexrelid WHERE c.relname = '{name}'"));
+        if p == want {
+            // (Committed: the next transaction is at its wait a moment later.)
+            std::thread::sleep(Duration::from_millis(300));
+            break;
+        }
+        if seen.insert(p.clone()) {
+            std::fs::write(dir.join("phases_seen"), format!("{seen:?}")).unwrap();
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    std::fs::write(dir.join("waiting"), b"").unwrap();
+    loop {
+        std::thread::sleep(Duration::from_secs(1));
+    }
+}
+
+/// kill -9 of a REINDEX CONCURRENTLY in its transactions: before the swap, the index is as it
+/// was and its copy `c_v_ccnew` INVALID (not ready while the statement waited for the writers
+/// before the build, ready while it waited for the older snapshots); after the swap, the new
+/// index is `c_v`, valid, and the old one `c_v_ccold`, INVALID (and ready, waited out before it
+/// was marked dead), as PostgreSQL 18 leaves them. The leftover's DROP INDEX removes it, and
+/// `c_v` answers with the rows.
+#[test]
+fn kill_at_each_phase_of_a_concurrent_reindex() {
+    let exe = std::env::current_exe().unwrap();
+    for (phase, left, ready) in [("build", "c_v_ccnew", false), ("valid", "c_v_ccnew", true), ("drop", "c_v_ccold", true)] {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut child = std::process::Command::new(&exe)
+            .args(["--exact", "ric_child", "--nocapture", "--test-threads=1"])
+            .env("CRASH_RIC_DIR", tmp.path())
+            .env("CRASH_RIC_PHASE", phase)
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .unwrap();
+        let start = std::time::Instant::now();
+        while !tmp.path().join("waiting").exists() {
+            assert!(
+                start.elapsed() < Duration::from_secs(120),
+                "{phase}: the reindex never waited there; it returned {:?}; the view showed {:?}",
+                std::fs::read_to_string(tmp.path().join("ric_result")).ok(),
+                std::fs::read_to_string(tmp.path().join("phases_seen")).ok()
+            );
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        child.kill().unwrap();
+        child.wait().unwrap();
+        let eng = open(&tmp.path().join("data"));
+        let mut s = eng.connect(1, "postgres", "postgres", "t").unwrap();
+        let state = |s: &mut Session, n: &str| one(s, &format!("SELECT i.indisvalid, i.indisready FROM pg_index i JOIN pg_class c ON c.oid = i.indexrelid WHERE c.relname = '{n}'"));
+        assert_eq!(state(&mut s, "c_v"), "[[Bool(true), Bool(true)]]", "{phase}");
+        assert_eq!(state(&mut s, left), format!("[[Bool(false), Bool({ready})]]"), "{phase}");
+        s.query(&format!("DROP INDEX {left}")).unwrap();
+        assert_eq!(one(&mut s, "SELECT count(*) FROM pg_index WHERE indrelid = 'c'::regclass"), "[[Int8(1)]]", "{phase}");
+        s.query("SET enable_seqscan = off").unwrap();
+        s.query("SET enable_bitmapscan = off").unwrap();
+        // (The writer's uncommitted row is gone with it.)
+        assert_eq!(one(&mut s, "SELECT count(*), sum(id) FROM c WHERE v >= 0"), "[[Int8(2000), Int8(2001000)]]", "{phase}");
+        drop(s);
+        eng.shutdown();
+    }
+}
+
 /// kill -9 of a concurrent index build in each of its transactions (commits are fsynced, so a
 /// power cut keeps what a kill keeps): the index the build's committed transactions left is
 /// INVALID, as PostgreSQL 18 leaves it there, not ready while it waited for the writers before

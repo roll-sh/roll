@@ -48,6 +48,16 @@
 #   QC_DIR     scratch (default ~/.cache/qc-$QC_PREFIX); QC_BASE (default origin's branch)
 #   QC_PROFILE cargo profile (default verify: release without LTO, as the train builds)
 #   QC_SKIP    steps to skip, comma-separated (regress,iso,dump without containers; clippy; crash)
+#   PG_ENGINE_SLOT_FD  (set by ~/.cache/pg-engine-slot.sh) the build slot this run holds: given
+#              back (`flock -u`) once the run's last build has ended. The tests and the
+#              reference suites, most of a run with a warm build, then hold no build slot
+#   QC_TRAIN_WAIT=0  don't wait for the batch train. Otherwise nothing here runs a test while a
+#              train does (its stages run the same tests on the same CPUs, and a test that fails
+#              under that load costs the train a pass): before the reference suites, the tests,
+#              the crash step and the checked step, and between the suites, it waits with
+#              tools/train-wait.sh, which gives this job's heavy slot back meanwhile. A wait of a
+#              minute or more is a line of its own ("qc train ok <seconds>s ..."). Its builds go
+#              on: compiling beside a train's test stages is allowed
 #   QC_TESTS   more test binaries (names under tests/, space-separated); QC_ALL=1 runs all of them
 #   QC_DRY=1   print the diff step's choice of tests and stop
 #   QC_PGO     a tools/dist-pgo.sh output dir: the shipped build's check (HANDOFF "The shipped
@@ -82,11 +92,21 @@ run() { b=$(bin "$1"); shift; [ -n "$b" ] || { echo "no binary built"; return 1;
 
 # The reference suites, in their own process group (re-run of this script with QC_REF_CHAIN=1):
 # one status line each to $D/ref.status.
+# Wait while a batch train runs (QC_TRAIN_WAIT above), one reading when none does.
+train_gap() {
+  [ "${QC_TRAIN_WAIT:-1}" = 0 ] && return 0
+  tw=$(now)
+  TRAIN_WAIT_READINGS=${TRAIN_WAIT_READINGS:-1} "$TOOLS/train-wait.sh"
+  [ $(( $(now) - tw )) -lt 60 ] || echo "qc train ok $(( $(now) - tw ))s waited for the batch train before $1"
+}
 if [ "${QC_REF_CHAIN:-}" = 1 ]; then
   . "$TOOLS/ref-suites.sh"
   set -- $(echo "$QC_PORTS" | tr , ' ')
+  # (The main run parks the job's slot; this one only waits.)
+  unset HEAVY_SLOT_FILE
   for suite in regress iso dump; do
     skip $suite && continue
+    train_gap "$suite" >>"$D/train-waits"
     case $suite in regress) port=$1 ;; iso) port=$2 ;; dump) port=$3 ;; esac
     if ref_suite $suite "$port" "$4"; then echo "$suite ok $REF_SECS $REF_DETAIL"
     elif [ $suite = regress ]; then
@@ -104,8 +124,27 @@ fi
 
 T0=$(now)
 line() { echo "qc $1 $2 $(( $(now) - $3 ))s ${4:-}"; }
-KILLGRPS=
-cleanup() { for g in $KILLGRPS; do kill -TERM "-$g" 2>/dev/null; done; KILLGRPS=; }
+KILLGRPS= KEEP=
+cleanup() { for g in $KILLGRPS; do kill -TERM "-$g" 2>/dev/null; done; KILLGRPS=; [ -z "$KEEP" ] || kill "$KEEP" 2>/dev/null; KEEP=; }
+# The machine's cleanup takes a target directory nothing has written for 10 minutes when the
+# disk is nearly full (cleanup-builds.timer), and a run's tests and reference suites write
+# nothing there for longer: a file touched every 110 s while this script lives.
+TARGET=${CARGO_TARGET_DIR:-$ROOT/target}
+keepalive() {
+  ( while kill -0 $$ 2>/dev/null; do touch "$TARGET/.keepalive" 2>/dev/null; sleep 110; done ) </dev/null >/dev/null 2>&1 &
+  KEEP=$!
+}
+# This run's builds in the background, and whether one still runs (not: has ended and is yet to
+# be waited for).
+COMPILES=
+alive() { if [ -r /proc/self/stat ]; then [ -r "/proc/$1/stat" ] && ! grep -q ') Z ' "/proc/$1/stat"; else kill -0 "$1" 2>/dev/null; fi; }
+# Give the build slot back once no build of this run is left (PG_ENGINE_SLOT_FD above).
+slot_back() {
+  [ -n "${PG_ENGINE_SLOT_FD:-}" ] || return 0
+  for p in $COMPILES; do alive "$p" && return 0; done
+  flock -u "$PG_ENGINE_SLOT_FD" 2>/dev/null && echo "qc slot ok $(( $(now) - T0 ))s build slot${PG_ENGINE_SLOT_N:+ $PG_ENGINE_SLOT_N} given back: no build left"
+  PG_ENGINE_SLOT_FD=
+}
 fail() { line "$1" FAIL "$2" "${3:-} (log: $D/$1.log)"; cleanup; exit 1; }
 trap 'cleanup; exit 130' INT TERM
 
@@ -118,6 +157,8 @@ BASE=$(git merge-base "${QC_BASE:-origin/docs/postgres-architecture-strategy}" H
 tests_for() {
   case $1 in
     crates/pg-engine/Cargo.toml|Cargo.toml|Cargo.lock) echo ALL CRASH ;;
+    # ICU4C's build and binding (collations): beside golden, the locale tests.
+    crates/pg-icu/*) echo locale ;;
     # The memtable's skiplist: the store's tests and the lib's (storage::tests).
     vendor/crossbeam-skiplist/*) echo crash_bulk storage_linked_gc crash_ctids storage_format storage_read_once lib ;;
     # A shared test module: the test files that include it by #[path], else every one.
@@ -158,12 +199,18 @@ tests_for() {
     crates/pg-engine/src/types/collation*|crates/pg-engine/src/types/text.rs) echo locale ;;
   esac
 }
+# QC_MAP=1 quick-check.sh <path>...: the test binaries (and CRASH, ALL) the paths map to, one a
+# line, and nothing else done: tools/batch-train.sh asks which candidate a failing test points at.
+if [ -n "${QC_MAP:-}" ]; then
+  for f in "$@"; do tests_for "$f"; done | tr ' ' '\n' | grep . | sort -u
+  exit 0
+fi
 SEL="golden wire wire_waits ${QC_TESTS:-}"
 [ -n "${QC_ALL:-}" ] && SEL="$SEL ALL"
 ENGINE=0
 while read -r f; do
   # (The vendored skiplist is the memtable's: an engine change. vendor/kafka-protocol isn't the engine's.)
-  case $f in crates/pg-engine/*|Cargo.toml|Cargo.lock|vendor/crossbeam-skiplist/*) ENGINE=1 ;; esac
+  case $f in crates/pg-engine/*|crates/pg-icu/*|crates/pg-snowball/*|Cargo.toml|Cargo.lock|vendor/crossbeam-skiplist/*) ENGINE=1 ;; esac
   SEL="$SEL $(tests_for "$f")"
   # The lib's unit tests cost a second build of the engine (cfg(test)): only for a changed file
   # that has some.
@@ -195,6 +242,7 @@ SEL=$(for s in $SEL; do case $s in lib) echo lib ;; *) [ -f "crates/pg-engine/te
 ARGS=$(for s in $SEL; do [ "$s" = lib ] && echo --lib || echo "--test $s"; done)
 line diff ok "$t" "$(wc -l <"$D/changed") files against ${BASE%"${BASE#?????????}"}; tests: $(echo $SEL)$([ $CRASH = 1 ] && echo ', crash')${QC_PGO:+; PGO: $QC_PGO/roll-engine ($(sha256sum "$QC_PGO/roll-engine" | cut -c1-16))}"
 [ -n "${QC_DRY:-}" ] && exit 0
+keepalive
 
 # --- containers, clippy and the build, side by side ----------------------------------------
 REF=1
@@ -218,8 +266,8 @@ if [ $REF = 1 ]; then
 fi
 if ! skip clippy; then
   tc=$(now)
-  setsid cargo clippy -p pg-engine --all-targets --message-format=short >"$D/clippy.log" 2>&1 &
-  CLIPPY=$!; KILLGRPS="$KILLGRPS $CLIPPY"
+  setsid sh -c 'cargo clippy -p pg-engine --all-targets --message-format=short >"$0/clippy.log" 2>&1; rc=$?; date +%s >"$0/clippy.end"; exit $rc' "$D" &
+  CLIPPY=$!; KILLGRPS="$KILLGRPS $CLIPPY"; COMPILES="$COMPILES $CLIPPY"
 fi
 t=$(now)
 artifacts() { python3 -I -c '
@@ -241,9 +289,13 @@ for l in sys.stdin:
 # suites start when their three harnesses are linked, while the rest builds.
 HARN=
 [ $REF = 1 ] && HARN="--test pg_regress --test pg_isolation --test pg_dump"
-setsid cargo test --profile "$PROF" -p pg-engine --no-run --message-format=json-render-diagnostics $HARN $ARGS \
-  >"$D/build.json" 2>>"$D/build.log" &
+: >"$D/build.json"
+setsid sh -c 'd=$1; shift; cargo test "$@" >"$d/build.json" 2>>"$d/build.log"; rc=$?; date +%s >"$d/build.end"; exit $rc' sh "$D" \
+  --profile "$PROF" -p pg-engine --no-run --message-format=json-render-diagnostics $HARN $ARGS &
 BUILD=$!; KILLGRPS="$KILLGRPS $BUILD"
+# A step's start as `line` wants it, for a step that ended at $1 (a file with the time) and not
+# now: a wait for the train may lie between.
+ended() { echo $(( $2 + $(now) - $(cat "$1" 2>/dev/null || now) )); }
 # The binaries built so far.
 built() { artifacts "" <"$D/build.json" >"$D/bins"; }
 if [ $REF = 1 ]; then
@@ -261,7 +313,8 @@ if [ $REF = 1 ]; then
       "$TOOLS/ref-containers.sh" up "$P" "$D" "$IR" >>"$D/containers.log" 2>&1; rc=$?
   fi
   [ $rc = 0 ] || fail containers "$T0" "$(tail -1 "$D/containers.log")"
-  : >"$D/ref.status"
+  train_gap "the reference suites"
+  : >"$D/ref.status"; : >"$D/train-waits"
   export QC_REF_CHAIN=1 QC_PREFIX QC_PORTS QC_DIR="$D" QC_PROFILE="$PROF" QC_SKIP="${QC_SKIP:-}"
   setsid "$TOOLS/quick-check.sh" </dev/null >"$D/ref-chain.log" 2>&1 &
   REFPID=$!; KILLGRPS="$KILLGRPS $REFPID"
@@ -284,14 +337,15 @@ if [ $CRASH = 1 ]; then
   # The power cut build compiles the engine again (a feature): alongside the tests.
   ( crash_build setsid cargo test -p pg-engine --no-run --message-format=json-render-diagnostics \
     --features powerloss --test crash_random >"$D/build-power.json" 2>"$D/build-power.log" ) &
-  POWERB=$!; KILLGRPS="$KILLGRPS $POWERB"
+  POWERB=$!; KILLGRPS="$KILLGRPS $POWERB"; COMPILES="$COMPILES $POWERB"
 fi
-line build ok "$t" "profile $PROF, $(wc -l <"$D/bins") test binaries"
+line build ok "$(ended "$D/build.end" "$t")" "profile $PROF, $(wc -l <"$D/bins") test binaries"
 if [ -n "${QC_CHECKED:-}" ]; then
   setsid cargo test --profile verify-checked -p pg-engine --no-run --message-format=json-render-diagnostics \
     $ARGS >"$D/build-checked.json" 2>"$D/build-checked.log" &
-  CHECKB=$!; KILLGRPS="$KILLGRPS $CHECKB"
+  CHECKB=$!; KILLGRPS="$KILLGRPS $CHECKB"; COMPILES="$COMPILES $CHECKB"
 fi
+slot_back
 
 if ! skip clippy; then
   wait "$CLIPPY"; rc=$?
@@ -327,8 +381,9 @@ else:
 PY
   NEW=$(wc -l <"$D/clippy-new.txt")
   [ "$NEW" = 0 ] || fail clippy "$tc" "$NEW new warning(s) in changed files ($D/clippy-new.txt): $(head -1 "$D/clippy-new.txt")"
-  line clippy ok "$tc" "$(grep -c ': warning: ' "$D/clippy.log") warnings, none new in changed files"
+  line clippy ok "$(ended "$D/clippy.end" "$tc")" "$(grep -c ': warning: ' "$D/clippy.log") warnings, none new in changed files"
 fi
+slot_back
 
 # --- crate tests and the crash stage -------------------------------------------------------
 # A reference suite that failed meanwhile stops the run at once.
@@ -339,19 +394,23 @@ ref_failed() {
   step=$1 secs=$3; shift 3
   echo "qc $step FAIL ${secs}s $* (log: $D/$step.log)"; cleanup; exit 1
 }
+train_gap "the tests"
 t=$(now); : >"$D/tests.log"
 for s in $SEL; do
   echo "=== $s" >>"$D/tests.log"
   run "$s" >>"$D/tests.log" 2>&1 ||
     fail tests "$t" "$s: $(sed -n "/^=== $s\$/,\$p" "$D/tests.log" | grep -E '^test .* FAILED$' | head -3 | tr '\n' ' ')"
   ref_failed
+  slot_back
 done
 line tests ok "$t" "$(grep -o '[0-9]* passed' "$D/tests.log" | awk '{s += $1} END {print s}') passed in $(echo $SEL | wc -w) binaries"
 if [ $CRASH = 1 ]; then
+  train_gap "the crash step"
   t=$(now)
   CRASH_SEEDS=1,2,3 CRASH_ROUNDS=2 run $CR >"$D/crash.log" 2>&1 ||
     fail crash "$t" "seeds 1-3 x 2: $(grep -m1 'panicked' "$D/crash.log")"
   wait "$POWERB"; artifacts @power <"$D/build-power.json" >>"$D/bins"
+  slot_back
   [ -n "$(bin crash_random@power)" ] || fail crash "$t" "powerloss build: $(grep -m1 -E '^error' "$D/build-power.log")"
   run crash_random@power --exact power_cut_at_every_point >>"$D/crash.log" 2>&1 ||
     fail crash "$t" "power_cut_at_every_point: $(grep 'panicked' "$D/crash.log" | tail -1)"
@@ -366,8 +425,10 @@ if [ $CRASH = 1 ]; then
   line crash ok "$t" "seeds 1-3 x 2 rounds, power_cut_at_every_point, power_cut_after_a_full_disk_at_every_point${CR#crash_random}$BIN${STALE:-}"
 fi
 if [ -n "${QC_CHECKED:-}" ]; then
+  train_gap "the checked step"
   t=$(now); : >"$D/checked.log"
   wait "$CHECKB"; artifacts @checked <"$D/build-checked.json" >>"$D/bins"
+  slot_back
   for s in $SEL; do
     [ -n "$(bin "$s@checked")" ] || fail checked "$t" "verify-checked build of $s: $(grep -m1 -E '^error' "$D/build-checked.log")"
     echo "=== $s" >>"$D/checked.log"
@@ -396,4 +457,6 @@ if [ $REF = 1 ]; then
   done
   KILLGRPS=
 fi
+[ -s "$D/train-waits" ] && cat "$D/train-waits"
+kill "$KEEP" 2>/dev/null
 line all ok "$T0" "$(git rev-parse --short=9 HEAD)$([ -n "$(git status --porcelain --untracked-files=no)" ] && echo ' + uncommitted changes')"
