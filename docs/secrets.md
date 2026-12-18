@@ -1479,10 +1479,10 @@ layer, table read or background work.
   from a replica only once the replica has that `seq`. The node waits up to 1 s for it (one waiting
   read at a time reads the replica, every 50 ms; at most 256 wait), then sends the read to the
   home. A `seq` more than 2^20 past the newest this node has seen goes home at once, and a header
-  that isn't one number of 1 to 20 digits is 400 `bad_min_seq`. `roll` and `packages/secrets` send
-  it by themselves (`roll` remembers it per project for 2 minutes, across commands, so `roll
-  secrets set` then `roll run` reads the new value in any region); multi-region.md 4.8 has the
-  rest.
+  that isn't one number of 1 to 20 digits is 400 `bad_min_seq`. `roll` and the six runtime clients
+  send it by themselves (`roll` remembers it per project for 2 minutes, across commands, so `roll
+  secrets set` then `roll run` reads the new value in any region; a client, for its own life);
+  multi-region.md 4.8 has the rest.
 - **Reads of values** (phase 2; `Served::Values` in the same table): a reveal, a version's value,
   `…/values` and its exports, `…/values/delta`, `…/resolve` and TOTP codes are answered from the
   replica, each only once its audit row is stored in the region's spool (below). One that would

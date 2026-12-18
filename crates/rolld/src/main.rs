@@ -745,6 +745,10 @@ async fn run_with(mut args: Args) -> anyhow::Result<()> {
     auth.sessions(sessions.clone(), &accounts.config().api_url);
     // Billing asks whether an account is an admin's (roll's own, billed nothing).
     billing_orgs.set_accounts(accounts.clone());
+    // roll code emails people what their inbox says (their settings choose), through their account.
+    if let Some(c) = &code {
+        c.code.set_mailbox(std::sync::Arc::new(code::AccountsMail(accounts.clone())));
+    }
     // roll apps emails a project's owner what needs them, through their account.
     if let Some(a) = &apps {
         a.apps.set_mailbox(std::sync::Arc::new(apps::AccountsMail(accounts.clone())));
@@ -1191,6 +1195,11 @@ async fn run_with(mut args: Args) -> anyhow::Result<()> {
         let hooks = e.clone();
         access.on_leaked("rlb_", move |secret, _why| hooks.revoke_leaked_hook(secret));
         access.on_leaked("rpb_", move |secret, _why| e.revoke_leaked_bypass(secret));
+    }
+    // What previews writes into roll code for a grant (a bot asked, a note's work item) is the
+    // gate's to decide, as that grant's own request to roll code would be.
+    if let Some(e) = &previews_engine {
+        let _ = e.gate.set(std::sync::Arc::new(access::PreviewsGate(access.clone())));
     }
     // The audit log streamed to SIEMs (it needs ROLL_SECRET_KEY to keep each sink's secret).
     access::sinks(&access, args.deployment_key(), cluster.clone());

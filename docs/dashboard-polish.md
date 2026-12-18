@@ -3030,6 +3030,26 @@ The twenty-second review (of #2723-#2724, and a pass over repo browsing) found, 
   `components/bots/app-ui.tsx`, which brought all 9 KiB of that module onto the pull request page.
   990 → 981 KiB of its 990.
 
+## Email for the inbox (#2981)
+
+- What writes a person's inbox row queues their mail in the same write (`mail.rs`), as their
+  setting chooses: participating until they choose (mentions, review requests, assignments,
+  replies, their pull requests' outcomes), all (subscriptions and releases too) or off. One mail a
+  pull request, issue or release a minute; one node sends, claiming each row first, and only while
+  the person still reads the repo; to their own account's address only (rolld's `AccountsMail`,
+  roll-accounts' `mail_user`). Every mail has a one-click unsubscribe link (RFC 8058) signed for
+  its person.
+- `GET|PUT /v1/code/me/email`; the inbox's bar has an Email menu beside the filter (hidden where no
+  mail goes out).
+
+## Closing keywords (#2986)
+
+- A pull request whose title or body says it closes, fixes or resolves an issue (`#12`, or
+  `owner/repo#12`; words in code don't count) is linked to it from its write on (`closes.rs`,
+  `change_closes`, in the same write as its words): the issue lists it. Landing it closes the
+  issue as done; another repo's only while whoever landed it (else who opened it) writes that repo
+  then.
+
 ## Next
 
 Ranked by what a person notices first. The top item is in progress.
@@ -3037,9 +3057,7 @@ Ranked by what a person notices first. The top item is in progress.
 1. **What a GitHub or GitLab user misses first** (the thirty-sixth review, ranked):
    - Pull request list: sort (recently updated, most commented); the filters are done.
    - Issue list: sort (newest, recently updated); the filters are done.
-   - Email for notifications, with preferences.
    - A merge method per pull request or repo (squash, rebase, merge commit): the lander.
-   - Closing keywords ("Fixes #12", across repos).
    - Assignees on pull requests; milestones; labels with colours from a repo catalogue.
    - Revert a landed pull request from its page; watch a repo; per-repo collaborators.
    - Resolve conflicts in the browser; a pull request's commits one by one; saved replies.

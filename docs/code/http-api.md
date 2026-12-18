@@ -223,7 +223,7 @@ Remote = {kind: "github" | "gitlab" | "bitbucket" | "bitbucket-dc" | "gitea" | "
           installation_id?: number /* GitHub only */}
 GET    /v1/code/repos?owner=&topic= → Repo[]    `topic`: only the repos filed under it (any case; a word that isn't a
        topic lists nothing), among the ones the caller reads
-POST   /v1/code/repos {owner, name, description?, visibility?, default_branch?, source} → Repo   409 name taken, or the old name of a renamed repo a project's required previews rules hold (the error names it); a GitHub source needs the admin token, or the owner's own GitHub authorization (see GitHub); a host or git source needs someone who manages the owner (see Hosts). A bot's turn (bots.md §4.5) makes only an empty repo: `owner` left out is the turn's own space (its subject's repo's owner, its chat's repo's or chosen place, its person's own space for a personal bot); naming the other space, an org bot's chat with no place yet, or a turn holding outside text (its row or its token's live flow-guard mark), answers 202 `{approval: BotRequest}` (`place: {what, ask, visibility}`, options `space:<owner>` and `decline`), made as the person on their answer, which the card keeps (`answer.place`: `{made}` or `{error, code}`); 403 `not_your_space` (an org other than the bot's own, or than one its person is in for a personal bot), `personal_bots_off`, `personal_work_off`, `beyond_your_rights`. Private unless `visibility` says otherwise. The bot keeps write access to what it made only where `PUT …/access` would allow it (an org's bot: its own org's repos).
+POST   /v1/code/repos {owner, name, description?, visibility?, default_branch?, source} → Repo   409 name taken, or the old name of a renamed repo a project's required previews rules hold (the error names it); a GitHub source needs the admin token, or the owner's own GitHub authorization (see GitHub); a host or git source needs someone who manages the owner (see Hosts). A bot's turn (bots.md §4.5) makes only an empty repo: `owner` left out is the turn's own space (its subject's repo's owner, its chat's repo's or chosen place, its person's own space for a personal bot); naming the other space, an org bot's chat with no place yet, or a turn holding outside text (its row or its token's live flow-guard mark), answers 202 `{approval: BotRequest}` (`place: {what, ask, visibility}`, options `space:<owner>` and `decline`), made as the person on their answer, which the card keeps (`answer.place`: `{made}` or `{error, code}`); 403 `not_your_space` (an org other than the bot's own, or than one its person is in for a personal bot), `personal_bots_off`, `personal_work_off`, `beyond_your_rights`. Private unless `visibility` is `"public"`; a `visibility` that isn't `"public"` or `"private"` is a 400 here and for anyone's call. The bot keeps write access to what it made only where `PUT …/access` would allow it (an org's bot: its own org's repos).
 GET    /v1/code/repos/{owner}/{repo} → Repo     an old name answers 301 with Location and {redirect: "owner/new"} (404 to callers who can't read the repo)
 PATCH  /v1/code/repos/{owner}/{repo} {name?, description?, visibility?, land_policy?, required_checks?, default_branch?,
                                       topics?: string[]} → Repo
@@ -512,6 +512,7 @@ Preview = {state: "creating" | "running" | "sleeping" | "failed", url: string | 
                           browser_checks_rule?: "check" | "required" /* the project's rule: the roll/browser-checks status; required also a blocker */,
                           sign_off?: {state: 'pending' | 'nobody' | 'waiting' | 'signed', required: boolean, head, signed?: string[], waiting?: string[]} /* the project's sign_off rule (roll previews' "A sign-off from the people you name"): the roll/sign-off status, who signed off on its preview at head and who is still asked, by roll handle */,
                           open_notes?: {required: boolean, open: number, outside: number} /* the project's notes rule: the roll/notes status, pending while open > 0; required also a blocker; outside: of them, from outside the team */,
+                          with?: [{services: string[], change, head, url?}] /* the changes the project's other repos run at in it (`@roll preview with acme/api#481`): the services that run it, the change as it's called (`acme/api#481`), its head, where it's shown */,
                           earlier?: [{service, head, url, own_data}] /* earlier pushes still reachable, newest first; own_data: on its own copy of the data, as its head left it (else the preview's) */,
                           visual_change?: {since, percent, phone_percent?} /* how much the first service's page changed since the screenshot at an earlier head */,
                           page_speed?: {ttfb_ms, fcp_ms: number | null, load_ms, bytes, before_load_ms: number | null} /* how fast that page loaded, timed with its screenshot */,
@@ -1022,6 +1023,16 @@ GET   /v1/code/repos/{owner}/{repo}/attachments/{id} → the picture    for whoe
       to the same picture under its new name. They go with the repo
 DELETE /v1/code/repos/{owner}/{repo}/attachments/{id} → 204    a picture taken down (it stops showing where comments link
       it): whoever uploaded it or a writer of the repo (403 for anyone else who reads it, 404 otherwise)
+GET|PUT /v1/code/me/email → {level: "off" | "participating" | "all", available: bool}    a person's email for their inbox
+      (GitHub's notification emails): what writes their inbox's row mails them too, one mail a pull request, issue or
+      release per minute (what happens there meanwhile is that mail's), to their own account's address only, and only
+      while they read the repo. `participating` (until they choose): mentions, review requests, assignments, replies and
+      their own pull requests' outcomes; `all` adds what they subscribed to and releases they watch; `off`: nothing (what
+      waits goes too). `available`: whether mail goes out here at all. PUT {level} (400 for another word): the person's
+      own; 403 `not_a_person` for any other token. Anyone else reads `{level: "off"}`
+GET|POST /v1/code/email/unsubscribe?t= → a small page    every mail's one-click link (`List-Unsubscribe`, RFC 8058),
+      signed for its person: the GET says what it does and offers the button (it never acts), the POST turns their
+      email off; no session needed. 400 for a link roll didn't sign
 GET|PUT|DELETE /v1/code/{changes|work}/{id}/mute → {muted, subscribed} | 204    a person's own mute of a pull request or
       issue (GitHub's Unsubscribe): while muted only a mention of them writes their row there; their row stays as it was;
       muting unsubscribes. Readers of the repo; anyone else (an agent's token) gets `{muted: false, subscribed: false}`
@@ -1273,7 +1284,11 @@ WorkItem = {id, repo_id, repo, number /* shares the per-repo counter with change
             author: WorkPerson | null /* the person who opened it through the API; null for an import, a bot's or a token's */,
             duplicate_of: number | null /* the issue of the repo it was closed as a duplicate of */,
             blocked: number /* how many issues it waits on (…/blockers) aren't done or closed */,
-            changes: string[], linked: {id, number, title, state}[] /* the same changes, named */,
+            changes: string[], linked: {id, number, title, state}[] /* the same changes, named: those that do it, and those
+            whose title or body says they close it (GitHub's closing keywords: close, closes, closed, fix, fixes, fixed,
+            resolve, resolves, resolved, then `#12` or `owner/repo#12`, outside code; 20 at most a change). Landing such a
+            change closes the issue as done: one in another repo only while whoever landed it (else who opened it) can
+            write that repo then */,
             parent_id: string | null /* the goal it's part of */, acceptance: Acceptance[] /* [] when none */,
             created_at, updated_at}
 WorkPerson = {kind: "person" | "bot", id /* own_… or bot_… */, name /* a person's name; a bot's handle, owner/handle from another owner */, display_name}
@@ -1486,8 +1501,9 @@ POST   /v1/code/agents/{owner}/bots/{handle}/profile {kind: "preference" | "note
        409 `not_saved` until the key is there. A body with `text` or `value`, or a name past 64, is a 400. Only in the person's
        own chat (403 `not_your_chat`), from a turn that holds nothing untrusted, by its row or its token's live flow-guard mark
        (403 `untrusted_turn`; the flow guard holds it too: `flow_guard`). 409 `no_secrets` (no roll secrets), `profile_project`
-       (their project has another member). 413 `too_large` (2 KiB), 429 `profile_full` (200 entries). A receipt with Undo,
-       and no row in the owner's audit log unless it was refused.
+       (their project has another member). 413 `too_large` (2 KiB), 429 `too_many_pending` (20 of a bot's waiting for the
+       person; their own entries keep their 200, `profile_full`), 429 `too_many_cards` (10 profile cards open). A receipt
+       with Undo, and no row in the owner's audit log unless it was refused.
 DELETE /v1/code/agents/{owner}/bots/{handle}/profile/{id} → {status: "forgotten", action}
        as POST: forgotten, undoable for 7 days. 404 not the person's.
 GET    /v1/code/me/profile → Profile                                  the person (any credential of theirs that isn't a bot's or an

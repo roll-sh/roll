@@ -323,7 +323,7 @@ const RANK: Record<RowKind, number> = { asks: 0, working: 1, held: 2, idle: 3, o
 export interface TeamRow {
   bot: BotRow;
   kind: RowKind;
-  /** The face's state (the ring or dot); none for an idle bot whose last work went well. */
+  /** The pose of the face. An idle bot whose last work went well has no state. */
   state: DisplayState | undefined;
   activity: Activity | null;
   asleep: boolean;

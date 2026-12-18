@@ -594,6 +594,11 @@ pub struct Preview {
     /// else main's (each comparison names the branch it was made with).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub base_branch: Option<String>,
+    /// The changes its project's other repos run at here, in place of their usual heads
+    /// (`@roll preview with acme/api#481`; docs/previews.md, "Another change's service in this
+    /// preview"), by repo: a service whose `repo` is one of these runs that change's head.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub with: Vec<With>,
     /// How much its page differs from the preview it's compared with: the project's preview of
     /// the default branch, or of the branch its change is into (`base_branch`) when the project
     /// has one (`GET …/screenshot?base=1` is that one's), when the project has one.
@@ -1587,6 +1592,39 @@ pub struct FlowsMissed {
 
 /// [`FlowsMissed`]'s name among a preview's runtime facts.
 pub const FLOWS_MISSED: &str = "flows_missed";
+
+/// Another change one of a preview's project's other repos runs at in it, in place of its usual
+/// head (`@roll preview with acme/api#481`), followed as it's pushed until it lands or closes.
+#[derive(Clone, Debug, PartialEq, Serialize, serde::Deserialize)]
+pub struct With {
+    /// The repo, as the project's canvas names it (the preview's services' `repo`).
+    pub repo: String,
+    /// The change (`chg_…`).
+    pub change: String,
+    /// The change's number in roll (its page there).
+    pub number: i64,
+    /// Its host's merge request's number, when it's one: what people call it by.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub merge_request: Option<i64>,
+    /// Its head as last followed: what that repo's services run.
+    pub head: String,
+    /// Where the change is shown (its merge request on its host, else its page in roll).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub url: Option<String>,
+    /// Who asked, and when (ms).
+    pub by: String,
+    pub at: i64,
+}
+
+impl With {
+    /// `acme/api#481`: the change as people call it (its merge request's number where it's one).
+    pub fn label(&self) -> String {
+        format!("{}#{}", self.repo, self.merge_request.unwrap_or(self.number))
+    }
+}
+
+/// [`With`]s' name among a preview's runtime facts: a list, one per repo.
+pub const WITH: &str = "with";
 
 /// The runtime fact a change's preview keeps of the branch its change is into, when that isn't
 /// its repo's default branch ([`ports::ChangeInfo::base_branch`], kept as discovery reads it): a

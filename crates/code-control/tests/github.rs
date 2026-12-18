@@ -585,8 +585,13 @@ impl code_control::PreviewBackend for Accepted {
         self.0.lock().push((change.id.clone(), by.to_string(), head.to_string()));
         Ok(())
     }
-    async fn act(&self, change: &code_control::model::Change, action: code_control::ext::PreviewAction, by: &str) -> anyhow::Result<String> {
-        self.0.lock().push((change.id.clone(), by.to_string(), format!("{action:?}")));
+    async fn act(&self, change: &code_control::model::Change, action: code_control::ext::PreviewAction, by: &str, asker: &dyn code_control::ext::Commenter) -> anyhow::Result<String> {
+        // A command that reaches another repo asks roll code about whoever wrote it there.
+        let said = match &action {
+            code_control::ext::PreviewAction::With { repo, .. } => format!("with {repo}: can_push={}", asker.can_push(repo).await),
+            _ => format!("{action:?}"),
+        };
+        self.0.lock().push((change.id.clone(), by.to_string(), said));
         Ok(format!("Done: {action:?}."))
     }
 }
@@ -831,6 +836,7 @@ async fn connect_import_webhooks_and_mirror() {
             rehearsal: None,
             screenshot_url: None,
             expires_at: None,
+            with: Vec::new(),
             earlier: Vec::new(),
             browser_checks: Vec::new(),
             browser_checks_rule: None,
@@ -1405,6 +1411,22 @@ async fn roll_commands_from_github_comments() {
     hook(&a, "issue_comment", "ic-p5", &convo("created", 924, "octo", "@roll preview open /Checkout?step=2", &issue), SECRET).await;
     until("the page's answer", || async { pr_comments(&g.mock).iter().any(|b| b.contains("Done: Open(\"/Checkout?step=2\").")) }).await;
     assert_eq!(backend.0.lock().len(), 2, "a reader's page isn't heard");
+    // A command that reaches another repo (`@roll preview with owner/repo#n`) hands the backend
+    // whether its writer can push there too: GitHub's word on that repo's GitHub repository,
+    // only for a comment GitHub's association says is from inside; a repo that isn't on GitHub
+    // (the login is nobody there) and one that doesn't exist are never vouched for.
+    a.ok("POST", "/v1/code/repos", Some(json!({ "owner": "acme", "name": "native" }))).await;
+    let from = |cid: u64, assoc: &str, body: &str| {
+        let mut c = convo("created", cid, "octo", body, &issue);
+        c["comment"]["author_association"] = json!(assoc);
+        c
+    };
+    for (n, (assoc, repo)) in [("MEMBER", "acme/app"), ("NONE", "acme/app"), ("MEMBER", "acme/native"), ("MEMBER", "acme/nowhere")].into_iter().enumerate() {
+        hook(&a, "issue_comment", &format!("ic-w{n}"), &from(930 + n as u64, assoc, &format!("@roll preview with {repo}#3")), SECRET).await;
+        until("the pairing reaching the backend", || async { backend.0.lock().len() == 3 + n }).await;
+    }
+    let vouched: Vec<String> = backend.0.lock()[2..].iter().map(|x| x.2.clone()).collect();
+    assert_eq!(vouched, ["with acme/app: can_push=true", "with acme/app: can_push=false", "with acme/native: can_push=false", "with acme/nowhere: can_push=false"]);
     // Learnings from the conversation.
     hook(&a, "issue_comment", "ic-9", &convo("created", 908, "octo", "@roll don't flag TODO comments", &issue), SECRET).await;
     until("the learning", || async { a.ok("GET", "/v1/code/repos/acme/app/learnings", None).await.as_array().unwrap().iter().any(|l| l["text"].as_str().unwrap_or("").contains("TODO")) }).await;

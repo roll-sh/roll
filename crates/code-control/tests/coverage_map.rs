@@ -73,6 +73,7 @@ const ROUTERS: [&str; 31] = [
     "crates/code-control/src/reactions.rs",
     "crates/code-control/src/viewed.rs",
     "crates/code-control/src/attachments.rs",
+    "crates/code-control/src/mail.rs",
     "crates/code-control/src/auto_land.rs",
     "crates/code-control/src/archive.rs",
     "crates/code-control/src/releases.rs",

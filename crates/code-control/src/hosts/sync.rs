@@ -469,7 +469,8 @@ async fn comment(code: &Arc<Code>, side: &HostSide, r: &RepoRow, cm: CommentDraf
     }
     let by = crate::review::Reviewer::user(author);
     let vouched = super::trust::inside(code, side, &r.id, Some(author), cm.author_id.as_deref(), cm.outside);
-    if let Some(reply) = super::commands::conversation(code, r, side.kind().as_str(), number, &by, &cm.body, vouched).await? {
+    let who = super::commands::Who::on_host(side, author, cm.author_id.as_deref());
+    if let Some(reply) = super::commands::conversation(code, r, side.kind().as_str(), number, &by, &who, &cm.body, vouched).await? {
         super::outbox::queue_answer(code, &r.id, number, &reply)?;
     }
     Ok(())

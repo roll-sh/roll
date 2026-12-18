@@ -363,6 +363,27 @@ class AWriteTest < Minitest::Test
   ensure
     server&.close
   end
+
+  # Read-your-writes across regions: a write's X-Roll-Seq goes back as X-Roll-Min-Seq on later
+  # reads; a malformed or smaller one never replaces the newest.
+  def test_a_writes_seq_is_sent_back_on_later_reads
+    answers = ["1#{"0" * 20}", "7", "5", nil]
+    sent = []
+    server = FakeServer.new do |method, _target, headers, _body|
+      seq = answers[sent.size]
+      sent << headers["x-roll-min-seq"]
+      out = seq ? { "X-Roll-Seq" => seq } : {}
+      next FakeServer.json(200, { "change" => nil, "secret" => { "key" => "A", "version" => 1 }, "warnings" => [] }, out) if method == "PUT"
+      FakeServer.json(200, { "values" => {}, "problems" => [], "leases" => [] }, out)
+    end
+    c = RollSecrets::Client.new(server.url, "rlt_test", project: "prj_1")
+    c.values("production")
+    c.set("production", "A", "fake-value")
+    2.times { c.values("production") }
+    assert_equal [nil, nil, "7", "7"], sent
+  ensure
+    server&.close
+  end
 end
 
 class ACacheTest < Minitest::Test
