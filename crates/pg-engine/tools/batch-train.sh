@@ -18,6 +18,12 @@
 #      (a failure that doesn't come back is a flake: everything lands); otherwise on prefixes of
 #      it, halving, to find the first candidate at fault; that one is left out, the rest run the
 #      failing stages again and land when green (repeated for a second culprit)
+#      Before the halving, when the failing tests point at ONE candidate (its changed paths map
+#      to a failing test binary by quick-check's path map, or to the crash step for a failing
+#      crash or power stage; QC_MAP=1), the failing stages run on the combination without that
+#      one: green, it is the one at fault and the rest lands, in one pass where the halving and
+#      the pass after it take log2(n) + 1; red, the halving goes on as if it had not been tried.
+#      "suspect <candidate> ..." in the result says which and how it went.
 # <run>/result: for each red pass "train <head> + <candidates> (pass N): failing <stages>" and the
 # failing stages' status lines and first failing tests with their messages (why: N newly
 # differing units and which, the tests' names and panics, "engine did not start"); "infra (pass
@@ -216,6 +222,24 @@ failing() {
   echo "$f"
 }
 fail_bins() { python3 -I "$(dirname "$SELF")/train-why.py" retry "$TD/status"; }
+# The one candidate of "$@" the failing stages $S and tests $B point at (header, 4), if one.
+suspect() {
+  want=$(echo "$B" | tr ' ' '\n' | sed 's/::.*//' | sort -u)
+  case ",$S," in *,crash,*|*,power,*) want="$want CRASH" ;; esac
+  [ -n "$(echo $want)" ] || return 0
+  hit=
+  for c in "$@"; do
+    ref=$c; git -C "$WT" rev-parse -q --verify "origin/$c^{commit}" >/dev/null 2>&1 && ref=origin/$c
+    files=$(git -C "$WT" diff --name-only "$(git -C "$WT" merge-base "$ref" "$ORIGIN")" "$ref")
+    map=$(QC_MAP=1 QC_DIR="$RUN/qc-map" "$(dirname "$SELF")/quick-check.sh" $files 2>/dev/null | tr '\n' ' ')
+    for w in $want; do
+      case " $map " in *" $w "*|*" ALL "*) hit="$hit $c"; break ;; esac
+    done
+  done
+  set -- $hit
+  [ $# = 1 ] && echo "$1"
+  return 0
+}
 green() { [ -z "$(failing)" ]; }
 
 CANDS=$(apply "$@")
@@ -238,6 +262,20 @@ if [ -n "$CANDS" ]; then
     else
       S=$(failing); B=$(fail_bins)
       REST=$CANDS
+      SUS=$(suspect $REST)
+      if [ -n "$SUS" ] && [ "$(echo $REST | wc -w)" -gt 1 ]; then
+        TRY=$(for c in $REST; do [ "$c" = "$SUS" ] || echo "$c"; done)
+        apply $TRY >/dev/null
+        train "build,$S" "$B"
+        if green; then
+          res "suspect $SUS: the failing tests point at it, and without it $S passes (pass $((PASS - 1)))"
+          res "candidate $SUS failed $S${B:+ ($B)}"
+          FINAL=$TRY
+        else
+          res "suspect $SUS: the failing tests point at it, but without it $(failing) still fails (pass $((PASS - 1))): halving"
+        fi
+      fi
+      [ -n "$FINAL" ] ||
       for round in 1 2; do
         set -- $REST
         lo=0 hi=$#

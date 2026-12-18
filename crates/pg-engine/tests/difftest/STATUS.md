@@ -491,7 +491,9 @@ all of it (round 9's seeds too with `GUARD_SEEDS`).
    which gives the job's slot back meanwhile (tools/heavy.sh's header). Red, it re-runs the failing stages (and only the failing tests: `lib::<path>` as
    `--lib`, `<target>::<name>` as `--test <target>`, each `--exact`; `TRAIN_PLAN=1` on
    verification-train.sh prints that mapping, agent 293) on the same combination
-   (passing then: a flake, everything lands), else on halving prefixes to name the candidate at
+   (passing then: a flake, everything lands), else, when the failing tests point at one candidate
+   (quick-check's path map), without that one (green: it is at fault, agent 363), else on halving
+   prefixes to name the candidate at
    fault, leaves it out, re-runs the failing stages on the rest and lands them. Result in
    `<run>/result`. Since 2026-11-18 (agent 252) the result says why each failing stage failed
    (the failing tests and their panics, the newly differing units, "engine did not start"),

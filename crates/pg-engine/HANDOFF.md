@@ -44806,6 +44806,15 @@ crash stage took 223 s on 1 thread, 120 s on 2, 110 s on 3 (they wait for fsyncs
 46-65). Trains 20261218-063403 and -075309: 33.2 and 44.5 minutes (four candidates in the second,
 ICU built anew for the changed build.rs).
 
+**A red batch, one pass** (cand/a363-10). A batch with a candidate at fault took the full pass,
+the flake check, log2(n) halving passes and one more on the rest, each a build of the engine.
+Before the halving batch-train.sh asks which candidate the failing tests point at (its changed
+paths through quick-check's path map, `QC_MAP=1 quick-check.sh <paths>`; the crash step for a
+failing crash or power stage): if it is one, the failing stages run without it, and green names
+it and lands the rest; red, the halving goes on. tools/test-batch.py is batch-train.sh's first
+test: a scratch origin, candidate branches and a stand-in train, for a green batch, a flake, a
+suspect that is right (3 passes where the halving takes 5), one that is wrong, none, two.
+
 **Left**: the engine's own compile time (its front end, until its metadata is written, is 254 s
 of a 461 s lib build at 8 jobs: no job count gets one engine build under 4 to 5 minutes, and a
 train makes five); the train's CPUs (it waits for one 43-46% of the time on 12 at nice 19: the

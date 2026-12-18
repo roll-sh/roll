@@ -199,6 +199,12 @@ tests_for() {
     crates/pg-engine/src/types/collation*|crates/pg-engine/src/types/text.rs) echo locale ;;
   esac
 }
+# QC_MAP=1 quick-check.sh <path>...: the test binaries (and CRASH, ALL) the paths map to, one a
+# line, and nothing else done: tools/batch-train.sh asks which candidate a failing test points at.
+if [ -n "${QC_MAP:-}" ]; then
+  for f in "$@"; do tests_for "$f"; done | tr ' ' '\n' | grep . | sort -u
+  exit 0
+fi
 SEL="golden wire wire_waits ${QC_TESTS:-}"
 [ -n "${QC_ALL:-}" ] && SEL="$SEL ALL"
 ENGINE=0
