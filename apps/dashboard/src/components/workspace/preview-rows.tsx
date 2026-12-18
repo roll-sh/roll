@@ -70,14 +70,19 @@ function OpenNotes({ preview: p }: { preview: Preview }) {
   );
 }
 
-/** Why it waits on the reader (`GET /v1/previews?for=me`'s rows): a review roll code asks of
- * them, notes assigned to them, notes that mention them. Quiet: the list they're in says they wait. */
+/** Why it waits on the reader (`GET /v1/previews?for=me`'s rows): its sign-off asked of them, a
+ * review roll code asks of them, notes assigned to them, notes that mention them. Quiet: the list they're in says they wait. */
 function WaitingOn({ preview: p }: { preview: Preview }) {
   const w = p.waiting;
   if (!w) return null;
   const tag = "shrink-0 rounded border border-line-2 px-1 text-[10.5px] text-soft";
   return (
     <>
+      {w.sign_off && (
+        <span className={tag} title="Its preview asks you to sign off on it at its latest push">
+          sign-off asked
+        </span>
+      )}
       {w.review && (
         <span className={tag} title="Its change asks you for a review of its latest push">
           review asked

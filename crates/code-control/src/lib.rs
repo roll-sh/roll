@@ -29,6 +29,7 @@ pub mod inbox;
 pub mod mine;
 pub mod reactions;
 pub mod viewed;
+pub mod attachments;
 pub(crate) mod auto_land;
 pub mod releases;
 mod secret_leaks;

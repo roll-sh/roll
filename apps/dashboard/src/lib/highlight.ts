@@ -33,6 +33,14 @@ export interface FileSymbol {
 export const HIGHLIGHT_MAX_BYTES = 400_000;
 /** An outline longer than this is cut: it's a way around a file, not a copy of it. */
 const OUTLINE_MAX = 500;
+/**
+ * A line longer than this is shown plain (a minified bundle's), as VS Code's
+ * `editor.maxTokenizationLineLength`. It's what bounds a line, never a clock: shiki's own
+ * `tokenizeTimeLimit` (500 ms a line) counts the grammar's first-use compile and time the process
+ * waited, so on a busy server a language's first line came back as one token in whatever class it
+ * stopped at, and the lines after it in the state it stopped in. The same file must read the same.
+ */
+const LINE_MAX = 20_000;
 
 // What each class paints: TextMate scopes, most general first. A rule with a parent (`a b`) only
 // paints `b` inside `a`, and wins over the bare `b`: that's how a call differs from a definition.
@@ -84,8 +92,18 @@ const theme: ThemeRegistration = {
 };
 
 let instance: Promise<Highlighter> | null = null;
-const highlighter = () =>
-  (instance ??= createHighlighter({ themes: [theme], langs: [], engine: createJavaScriptRegexEngine({ forgiving: true }) }));
+const highlighter = () => {
+  if (instance) return instance;
+  const made = createHighlighter({ themes: [theme], langs: [], engine: createJavaScriptRegexEngine({ forgiving: true }) });
+  // A failed start isn't kept: the next file tries again.
+  made.catch(() => {
+    if (instance === made) instance = null;
+  });
+  return (instance = made);
+};
+
+/** Languages whose highlighting failed, said once each: the file still shows, plain. */
+const failed = new Set<string>();
 
 const known = new Map<string, string>();
 const names = new Map<string, string>();
@@ -157,11 +175,11 @@ export interface Highlighted {
 
 /** Tokenized lines with the file's outline, or null when the language is unknown or the file too big. */
 export async function highlightFile(code: string, lang: string | null): Promise<Highlighted | null> {
-  if (!lang || code.length > HIGHLIGHT_MAX_BYTES) return null;
+  if (!lang || !names.has(lang) || code.length > HIGHLIGHT_MAX_BYTES) return null;
   try {
     const h = await highlighter();
     if (!h.getLoadedLanguages().includes(lang)) await h.loadLanguage(lang as BundledLanguage);
-    const { tokens } = h.codeToTokens(code, { lang: lang as BundledLanguage, theme: "roll" });
+    const { tokens } = h.codeToTokens(code, { lang: lang as BundledLanguage, theme: "roll", tokenizeTimeLimit: 0, tokenizeMaxLineLength: LINE_MAX });
     const found: (FileSymbol & { indent: number })[] = [];
     const lines = tokens.map((line, n) => {
       const out: Token[] = [];
@@ -185,7 +203,12 @@ export async function highlightFile(code: string, lang: string | null): Promise<
       return out;
     });
     return { tokens: lines, outline: outlineOf(found) };
-  } catch {
+  } catch (e) {
+    // A bug, not a file's fault: plain text for the reader, the reason in the log.
+    if (!failed.has(lang)) {
+      failed.add(lang);
+      console.error(`highlighting ${lang} failed, showing it plain:`, e);
+    }
     return null;
   }
 }
