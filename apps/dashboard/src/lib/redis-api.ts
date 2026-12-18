@@ -33,10 +33,12 @@ export interface RedisInfo {
   /** host:port of the HTTP data API. */
   http: string;
   tls: boolean;
-  storage: string;
+  /** Where data is kept: roll's admins only (a member isn't told the deployment's). */
+  storage?: string;
   defaults: RedisDefaults;
   pricing: RedisPricing;
-  loaded: number;
+  /** Databases loaded on the node, every tenant's: roll's admins only. */
+  loaded?: number;
 }
 
 export interface RedisConnection {

@@ -1424,8 +1424,21 @@ impl LinkProvider for Postgres {
     fn name(&self, r#ref: &str) -> Option<String> {
         self.0.call(Method::GET, &format!("/v1/projects/{}", enc(r#ref)), None).ok()?["name"].as_str().map(Into::into)
     }
+    /// `reveal` for a credential, and `write` too where the role it hands out can write: the
+    /// branch's own role (`url`, `user`, `password`, which owns the app's objects) and an issued
+    /// role with `permission: write` (the default). A member who may only read the database
+    /// never links a role that writes it (docs/members.md).
     fn link_asks(&self, link: &Link) -> Option<ResourceAsks> {
-        canvas_asks(self.kind(), self.fields(), link, &[])
+        let mut asks = canvas_asks(self.kind(), self.fields(), link, &[])?;
+        let writes = match link.field.as_str() {
+            "url" | "user" | "password" => true,
+            f if f.starts_with("role_") => pg_writes(link).unwrap_or(true),
+            _ => false,
+        };
+        if writes && !asks.actions.contains(&roll_auth::scope::Action::Write) {
+            asks.actions.push(roll_auth::scope::Action::Write);
+        }
+        Some(asks)
     }
     fn check(&self, link: &Link) -> roll_secrets::Result<()> {
         if link.options.get("branch").is_some_and(|b| !b.is_string()) {
@@ -3252,7 +3265,7 @@ impl apps_control::integrations::SecretSource for ForApps {
             let person = accounts.person(&user).map_err(|e| anyhow::anyhow!("{e}"))?.ok_or_else(|| anyhow::anyhow!("{user} can no longer sign in"))?;
             let deploys = person.admin || {
                 let grant = access.session_grant(&user, None).map_err(|e| anyhow::anyhow!("{e}"))?;
-                grant.allows(&apps_control::gate_resource(&project, Some(&service), &env, false), roll_auth::scope::Action::Deploy) == roll_auth::scope::Outcome::Allow
+                grant.allows(&apps_control::gate_resource(&project, Some(&service), &env, false, None), roll_auth::scope::Action::Deploy) == roll_auth::scope::Outcome::Allow
             };
             // As their request would be: a signed-in person, their session's grant built now. No
             // session is behind it (they set it before roll apps bound references), so step-up

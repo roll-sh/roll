@@ -854,10 +854,15 @@ pub type LifetimeCap = Box<dyn Fn(&roll_auth::scope::Scope) -> Option<(u32, Stri
 /// [`Access::step_up_reach`].
 pub type StepUpReach = Box<dyn Fn(&roll_auth::scope::Scope) -> bool + Send + Sync>;
 
+/// Member products whose resources reach a person's grant only through their home (docs/members.md,
+/// "The canvas rule"): an operator's project trusts its whole canvas, so a database placed there
+/// would otherwise be every member's.
+const DATABASES: &[&str] = &["redis"];
+
 /// What a user who isn't an admin reaches, and so what their tokens can (docs/accounts.md, "What a
 /// session can reach"): roll code and agents through their own owners, and every product whose
 /// routes rolld's gate lets a person's session call (rolld's `auth::tests` holds the two together).
-pub const USER_REACH: [&str; 10] = ["code", "agents", "workspace", "search", "secrets", "previews", "mcp", "postgres", "redis", "apps"];
+pub const USER_REACH: [&str; 9] = ["code", "agents", "workspace", "search", "secrets", "previews", "mcp", "redis", "apps"];
 
 impl Access {
     pub fn open(target: &code_sql::Target, pg: code_sql::PgOptions, config: Config, resolvers: Resolvers) -> Result<Arc<Access>> {
@@ -931,6 +936,13 @@ impl Access {
             let wk = catalog::workspace_kind(product);
             let mut on = wk.map(|wk| self.resolvers.projects_of(wk, &id)).unwrap_or_default();
             if let (true, Some(wk)) = (person && roll_auth::roles::MEMBER_PRODUCTS.contains(&product), wk) {
+                // A database is a person's only through its home (docs/members.md), as an MCP
+                // upstream is, canvas or not: an operator's project trusts its whole canvas, and
+                // every database the operator ever dropped there would otherwise be its members'.
+                // A home that can't be read is none.
+                if DATABASES.contains(&product) {
+                    on = self.home_of(wk, &id).into_iter().collect();
+                }
                 on.retain(|p| self.trusts(p, wk, &id, memo));
             }
             on
@@ -938,6 +950,12 @@ impl Access {
         let project = (!projects.is_empty()).then(|| projects.remove(0));
         let protected = self.resolvers.protected_whole.get(product).and_then(|f| f(&id));
         Resource { product: product.into(), id: Some(id), project, also_in: projects, environment: resolved.and_then(|r| r.environment), protected, ..Default::default() }
+    }
+
+    /// The workspace project `workspace_kind ref` is at home in, if it has one it can read.
+    fn home_of(&self, workspace_kind: &str, r#ref: &str) -> Option<String> {
+        let (ws, kind) = (self.workspace.get()?, roll_workspace::Kind::parse(workspace_kind).ok()?);
+        ws.home_of(kind, r#ref).ok().flatten()
     }
 
     /// Whether workspace project `project` stands for `kind ref` (`Workspace::trusts`), its basis

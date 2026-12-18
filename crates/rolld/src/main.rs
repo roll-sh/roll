@@ -642,6 +642,30 @@ async fn run_with(mut args: Args) -> anyhow::Result<()> {
 
     // Workspace projects: always on (docs/workspace.md); roll apps places its services there.
     let workspace = workspace::open(&args, &home)?;
+    // A Redis branch is at home in its parent's workspace project, as search's are: a copy of the
+    // project's data is the project's (docs/members.md, "The canvas rule"). One that can't be is
+    // undone.
+    if let Some(r) = &redis {
+        let ws = workspace.clone();
+        r.control.on_branch(Box::new(move |parent, branch| {
+            let kind = roll_workspace::Kind::Redis;
+            let home = || -> roll_workspace::Result<()> {
+                // Its home only, not the canvas: previews and environments with data of their own
+                // make branches all day, and the home is what people's rules read.
+                let Some(project) = ws.home_of(kind, &parent.id)? else { return Ok(()) };
+                ws.set_home(&roll_workspace::Actor::operator(), &project, kind, &branch.id, true)?;
+                match ws.home_of(kind, &branch.id)? {
+                    Some(p) if p == project => Ok(()),
+                    other => Err(roll_workspace::Error::Conflict(format!("its home is {other:?}, not {project}"))),
+                }
+            };
+            match tokio::runtime::Handle::try_current().map(|h| h.runtime_flavor()) {
+                Ok(tokio::runtime::RuntimeFlavor::MultiThread) => tokio::task::block_in_place(home),
+                _ => home(),
+            }
+            .map_err(|e| e.to_string())
+        }));
+    }
     // roll apps: services built and run on this host's Docker, each on its lease's holder.
     let apps_secrets = secrets::ForApps::default();
     // The products' routes in process (set once the router is built): roll secrets' links and

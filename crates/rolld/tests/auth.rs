@@ -1657,9 +1657,11 @@ async fn a_member_reaches_the_projects_databases_and_services_as_their_role_allo
     assert_eq!(command(cy, &["DBSIZE"]).await.0, 200);
     assert_eq!(command(cy, &["SET", "k", "v"]).await.0, 403);
     assert_eq!(command(bob, &["SET", "k", "v"]).await.0, 200);
-    // A developer never deletes one, nor makes one protected.
+    // A developer never deletes one, changes or asks for the mark, nor gives it a new password.
     assert_eq!(does(bob, M::DELETE, path.clone(), None, None).await.0, 403);
     assert_eq!(does(bob, M::POST, "/v1/redis/databases".into(), Some(serde_json::json!({ "name": "locked", "protected": true })), Some(&project)).await.0, 403);
+    assert_eq!(does(bob, M::PATCH, path.clone(), Some(serde_json::json!({ "protected": false })), None).await.0, 403);
+    assert_eq!(does(bob, M::POST, format!("{path}/password"), Some(serde_json::json!({})), None).await.0, 403);
     // Protected by an admin: the developer reads it, and nothing that writes to it.
     let (s, v) = does(ada, M::PATCH, path.clone(), Some(serde_json::json!({ "protected": true })), None).await;
     assert_eq!((s, v["protected"].as_bool()), (200, Some(true)), "{v}");
@@ -1683,7 +1685,26 @@ async fn a_member_reaches_the_projects_databases_and_services_as_their_role_allo
     assert_eq!(does(cy, M::PUT, format!("{svc}/environments/review"), Some(serde_json::json!({})), None).await.0, 403);
     assert_eq!(does(dee, M::GET, svc.clone(), None, None).await.0, 404);
     assert_eq!(does(bob, M::DELETE, svc.clone(), None, None).await.0, 403);
-    assert_eq!(does(ada, M::DELETE, path, None, None).await.0, 200, "deletes stay with admins");
+    let values = |who: usize, env: &str| does(who, M::GET, format!("{svc}/environments/{env}/variables/values"), None, None);
+    assert_eq!(values(bob, "production").await.0, 403, "production's values are its admins'");
+    // Once the service links a database, production's links reach every environment without data
+    // of its own: staging is production's to a developer then (its REDIS_URL is the protected
+    // database's), and only an environment with data of its own (a branch) is theirs.
+    let (s, v) = does(ada, M::PUT, format!("{svc}/links/redis/{id}"), Some(serde_json::json!({})), None).await;
+    assert!(s < 300, "{s} {v}");
+    let (s, v) = values(bob, "staging").await;
+    assert_eq!(s, 403, "staging without data of its own gets production's links: {v}");
+    assert_eq!(does(bob, M::POST, format!("{svc}/environments/staging/deploys"), Some(serde_json::json!({})), None).await.0, 403);
+    let (s, v) = does(ada, M::PUT, format!("{svc}/environments/qa"), Some(serde_json::json!({ "data": "branch" })), None).await;
+    assert!(s < 300, "an admin gives qa data of its own: {s} {v}");
+    let (s, v) = values(bob, "qa").await;
+    assert_eq!(s, 200, "a developer reads an environment with data of its own: {v}");
+    // Deletes stay with admins.
+    let (s, scratch) = does(bob, M::POST, "/v1/redis/databases".into(), Some(serde_json::json!({ "name": "scratch" })), Some(&project)).await;
+    assert_eq!(s, 200, "{scratch}");
+    let scratch = format!("/v1/redis/databases/{}", scratch["id"].as_str().unwrap());
+    assert_eq!(does(bob, M::DELETE, scratch.clone(), None, None).await.0, 403);
+    assert_eq!(does(ada, M::DELETE, scratch, None, None).await.0, 200, "deletes stay with admins");
 }
 
 /// An org through rolld (docs/orgs.md), its roles reaching roll code on each request: Ada's org

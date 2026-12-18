@@ -7890,6 +7890,26 @@ impl Store {
     }
 
     /// Whether the environment has data of its own (`data: "branch"`).
+    /// Whether `env` of `service` is protected (docs/members.md: what a developer's default rules
+    /// don't reach). Production is; a preview (an ephemeral environment) never is; any other is
+    /// while it has no data of its own and the service links a resource with data, because then
+    /// production's links reach it (`Apps::variables_for`: its `DATABASE_URL` is production's). An
+    /// environment not made yet is judged as one without data of its own. The one function the
+    /// gate's resolver and apps' own second checks ask ([`crate::Apps::env_protected`]).
+    pub fn env_protected(&self, service: &str, env: &str) -> Result<bool> {
+        if env == crate::model::PRODUCTION {
+            return Ok(true);
+        }
+        // Only a service's environment is judged: anything else is an error (unknown, protected).
+        self.service_any(service)?;
+        match self.environment(service, env) {
+            Ok(e) if e.ephemeral => return Ok(false),
+            Ok(_) | Err(Error::NotFound(_)) => {}
+            Err(e) => return Err(e),
+        }
+        Ok(!self.env_data(service, env)? && self.links(service)?.iter().any(|(k, _, _)| *k != crate::model::LinkKind::Service))
+    }
+
     pub fn env_data(&self, service: &str, env: &str) -> Result<bool> {
         Ok(self.db.query_row("SELECT 1 FROM env_data WHERE service = ? AND env = ?", [service, env], |_| Ok(())).optional()?.is_some())
     }

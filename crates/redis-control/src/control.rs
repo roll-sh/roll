@@ -125,7 +125,12 @@ pub struct Control {
     pub shipper: Arc<Shipper>,
     /// The fleet this node is part of ([`Control::join`]); none on a node of its own.
     pub(crate) cluster: std::sync::OnceLock<Arc<roll_cluster::Cluster>>,
+    /// Told of each branch made ([`Control::on_branch`]).
+    on_branch: std::sync::OnceLock<OnBranch>,
 }
+
+/// [`Control::on_branch`]'s hook: `(parent, branch)`; an error undoes the branch.
+pub type OnBranch = Box<dyn Fn(&RedisDb, &RedisDb) -> std::result::Result<(), String> + Send + Sync>;
 
 /// Database settings a client may change.
 #[derive(Clone, Debug, Default, serde::Deserialize)]
@@ -256,7 +261,7 @@ impl Control {
                 ..Default::default()
             },
         );
-        let control = Arc::new(Self { cfg, store, node, shipper, cluster: Default::default() });
+        let control = Arc::new(Self { cfg, store, node, shipper, cluster: Default::default(), on_branch: Default::default() });
         control.clone().start_metering();
         if let Some(every) = control.cfg.gc_interval {
             let weak = Arc::downgrade(&control);
@@ -479,6 +484,13 @@ impl Control {
         Ok(())
     }
 
+    /// Tell `f` of each branch made, after it's stored (rolld: it goes in its parent's workspace
+    /// project, docs/members.md). Its error undoes the branch, which answers 503-like as
+    /// `Internal`. Set once; later calls are ignored.
+    pub fn on_branch(&self, f: OnBranch) {
+        let _ = self.on_branch.set(f);
+    }
+
     /// A new database with `parent`'s data as of `at` (Unix seconds, default now). Instant: the
     /// branch records which part of the parent's history it starts from (no data is copied).
     pub async fn branch(&self, parent: &str, name: &str, at: Option<i64>) -> Result<RedisDb> {
@@ -504,6 +516,10 @@ impl Control {
         let until = at.map_or(Until::LATEST, |t| Until::time(t * 1000));
         self.node.branch(&p.id, &d.id, until).await?;
         self.store.insert_db(&d)?;
+        if let Some(Err(e)) = self.on_branch.get().map(|f| f(&p, &d)) {
+            let _ = self.delete(&d.id).await;
+            return Err(ControlError::Internal(anyhow::anyhow!("the branch couldn't go in its parent's project, so it wasn't made: {e}")));
+        }
         Ok(d)
     }
 

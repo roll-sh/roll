@@ -49,9 +49,7 @@ fn resolvers(p: Products<'_>, workspace: Arc<roll_workspace::Workspace>) -> Reso
     let slot = p.secrets.0;
     r.protected_fn("secrets", move |project, env| slot.get()?.environment(project, env, &roll_secrets::Caller::operator()).ok().map(|e| e.protected));
     if let Some(pg) = p.postgres {
-        // A project by its id; an endpoint is in its project. Postgres has no protection mark of
-        // its own yet, and so no resolver for one: only an admin or owner of a database's project
-        // changes it (docs/members.md).
+        // A project by its id; an endpoint is in its project.
         r.by_fn("endpoint", move |id: &str| pg.endpoint_or_404(id).ok().map(|e| e.project_id));
     }
     if let Some(redis) = p.redis {
@@ -125,21 +123,12 @@ fn resolvers(p: Products<'_>, workspace: Arc<roll_workspace::Workspace>) -> Reso
         // the write that moves it. A deleted one stays its project's, for its restore.
         let a = apps.clone();
         r.project_fn("apps", move |id: &str| a.store.service_any(id).ok().map(|(s, _)| s.project));
-        // Production is protected, and no other environment is (docs/members.md): a developer's
-        // default deploys, writes and reveals everywhere else. A service itself (its settings, its
-        // links: what production runs at its next deploy) is protected once it has a production;
-        // anything else apps keeps per project (its notifications, status page, limits) isn't
-        // known here, and so is its admins'.
-        r.protected_fn("apps", |_, env: &str| Some(env == roll_auth::scope::PRODUCTION));
+        // Whether an environment, or a service as a whole, is protected: roll apps' own answer
+        // (docs/members.md), the one its second checks use too.
         let a = apps.clone();
-        r.protected_whole("apps", move |id: &str| {
-            a.store.service_any(id).ok()?;
-            match a.store.environment(id, roll_auth::scope::PRODUCTION) {
-                Ok(_) => Some(true),
-                Err(apps_control::Error::NotFound(_)) => Some(false),
-                Err(_) => None,
-            }
-        });
+        r.protected_fn("apps", move |id: &str, env: &str| a.env_protected(id, env));
+        let a = apps.clone();
+        r.protected_whole("apps", move |id: &str| a.service_protected(id));
         // A transfer's accept is about the project it's offered to (admin there); its cancel
         // about the service, in the projects on both sides (either side's admin).
         let a = apps.clone();
