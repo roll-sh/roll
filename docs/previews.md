@@ -1855,7 +1855,13 @@ default) with the project's `env` overrides and the branched resources' URLs on 
   wake (never cached) whether each such rule still has its approval and its maker may still
   reveal there; if one hasn't (rules saved before this was asked, the record dropped, the
   saver's reveal gone), the preview resolves as untrusted, its environment made untrusted
-  too, and its activity says why once.
+  too, and its activity says why once. A preview's own variable never names the keys of an
+  environment that asks (other than the base): only the rules hold a lasting approval, so setting
+  one is 403, saying to put it in the rules, and one stored before resolves its preview as
+  untrusted the same way. A save that changes `secrets.base` or `allow_production` (an approver's
+  "Turn off" too, which moves a production-named base back to `development`) says what changed
+  and who saved it in each of the project's previews' activity, and roll secrets audits each rule
+  dropped or recorded in the environment it reads (`preview_rule.drop`, `preview_rule.record`).
   `allowing_production_where_reveals_wait_on_approval_needs_a_lasting_approval`.
 - rolld's adapter talks to roll secrets' API (`feature/roll-secrets`). A project with no secrets,
   or a node without roll secrets, gives its previews no environment: a service then gets the
@@ -6849,7 +6855,7 @@ every route rolld serves under `/v1/previews` with one.
 | `DELETE /v1/previews/{id}/shares/{share}` | | 204: the link stops at the visitor's next request |
 | `GET`/`POST /v1/previews/{id}/webhooks` | `{path, label?}` (`path` its first service's own: no query, `#`, `%`, `\`, `.` or `..` segment, nor `/__roll/`; `label` what it's for, 60 characters at most) | `GET`: `[{id, service, path, label, created_by, created_at, revoked, hits, last_at}]` (never the URL); `POST`: 201 with `url` (`<first service's URL><path>?roll_hook=<token>`), shown only here; 409 for a public preview, a fork's, or 20 already |
 | `DELETE /v1/previews/{id}/webhooks/{webhook}` | | 204: it lets nothing in from the next request |
-| `GET`/`PUT /v1/previews/{id}/env` | `{vars: {NAME: value \| null}}` (`null` removes; at most 100, 32 KiB each; a value may be `roll://ENV[/folder]/KEY`) | `{vars}`: the preview's own variables; its services redeploy with them. 403 for a reference to an environment other than the base without the caller's reveal on its folder; 400 for a malformed one or a look-alike |
+| `GET`/`PUT /v1/previews/{id}/env` | `{vars: {NAME: value \| null}}` (`null` removes; at most 100, 32 KiB each; a value may be `roll://ENV[/folder]/KEY`) | `{vars}`: the preview's own variables; its services redeploy with them. 403 for a reference to an environment other than the base without the caller's reveal on its folder, or into one that asks for approved reveals (put it in the project's rules, "Secrets"); 400 for a malformed one or a look-alike |
 | `POST /v1/previews/{id}/approve` | `{head}` (the head looked at) | `Preview`: that head of a fork's pull request on a Git URL service runs (`pull.approved_head`); the next push waits again. 409 when the preview moved on to another head or isn't a fork's pull request. Admin in the permissions catalogue, and no MCP tool: letting outside code run with the project's data is a person's call |
 | `POST /v1/previews/{id}/visit` | `{to}` (a URL at one of the preview's service hosts, under roll's preview domain or its project's own) | `{url}`: a one-use way into a team-access preview (`access: "team"`) at `to`'s host, good for a minute, for a person signed in to roll (a session; a token is a 403). 400 when the project's previews aren't `team` or `to` isn't the preview's; 403 for a person who may not open the project. Operator-only in the permissions catalogue: no grant ever gives one |
 | `POST /v1/previews/{id}/keep` | `{hours}` (0–720; 0 releases) | `Preview`: kept past its TTL until then (`kept_until`); a landed or closed change still ends it |
