@@ -265,6 +265,11 @@ ranked in the README's [Next](README.md#next), item 37.
   Script fields leave `_source` out unless asked for (search and `top_hits`, which now runs
   its `script_fields`). Pinned by `os_id_fielddata.json` (73 steps) and `es_id_fielddata.json`
   (65 steps, captured from a private Elasticsearch 9.5.5 since they change a cluster setting).
+- A JSON number as a date field's value in a `range`, `term`, `terms` or `match` query (and so
+  in a `_field_caps` `index_filter`): Elasticsearch 9.5.5 reads it as epoch milliseconds
+  whatever the field's format (`date_numeric_query_value.json`), OpenSearch 3.9.0 reads its
+  digits through the field's format, so `gte: 2019` on a default date field is the year 2019
+  and a `yyyy-MM-dd` field refuses `3` (`os_date_numeric_query_value.json`).
 - Index State Management (`_plugins/_ism/*` and `_opendistro/_ism/*`): policy CRUD with the
   plugin's normalized form, sequence-number concurrency and every validation message,
   `ism_template` conflicts and auto-management of new indices and backing indices, and
