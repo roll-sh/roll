@@ -1879,11 +1879,49 @@ fn column_end_by_index(t: &Table, col: usize, min: bool, count: bool, ctx: &Exec
         let Some(row) = row else { return Ok(None) };
         Ok(decode_table_row(t, &row)?.into_iter().nth(col).filter(|v| !v.is_null()))
     };
-    // (get_actual_variable_range's index scan as pg_stat counts it: a scan of the index, its
-    // entry returned, and a heap fetch where the row's page isn't all-visible, its visibility
-    // map test. With no entry but NULLs' the scan alone: `_bt_first` counts it as it begins.)
+    // The first entry in the direction of the end asked for that isn't a NULL's (18.6's
+    // probe has an IS NOT NULL key: NULLs' entries aren't read). [from, to): every entry
+    // that isn't a NULL's (they sort before or after every other).
+    let rev = min == first.desc;
+    let (from, to) = if null_byte == 0x00 {
+        ([&prefix[..], &[0x01]].concat(), end.clone())
+    } else {
+        (prefix.clone(), [&prefix[..], &[0xFF]].concat())
+    };
+    // (get_actual_variable_range's index scan as pg_stat counts it. Where the table is
+    // modelled, the walk 18.6's makes (`sizing::end_probe`): the index tuples it reads past
+    // dead ones not marked LP_DEAD, a heap fetch for the one it stops at where that page
+    // isn't all-visible, and its giving up after 100 heap pages of dead ones, the planner
+    // then keeping the histogram's end. Past the model: a scan, its entry, and a fetch where
+    // the row's page isn't all-visible. With no entry but NULLs' the scan alone: `_bt_first`
+    // counts it as it begins.)
+    let probe = crate::exec::sizing::end_probe(
+        t,
+        ix.oid,
+        (null_byte == 0x00).then_some(&[0x01u8][..]),
+        (null_byte != 0x00).then_some(&[0xFFu8][..]),
+        rev,
+        count,
+        ctx,
+    );
+    if let Some(p) = &probe
+        && count
+    {
+        // (The descent's blocks are read even when no tuple comes back: `_bt_first`.)
+        crate::exec::pgstat::count_index_scan(ctx, ix.oid);
+        crate::exec::pgstat::count_blocks(ctx, ix.oid, 1);
+        if p.read > 0 {
+            crate::exec::pgstat::count_returned(ctx, ix.oid, p.read as i64);
+        }
+        if p.fetched {
+            crate::exec::pgstat::count_fetched(ctx, ix.oid, 1);
+        }
+    }
+    if probe.as_ref().is_some_and(|p| p.gave_up) {
+        return Ok(Some(None));
+    }
     let counted = |dkey: &[u8]| {
-        if !count {
+        if probe.is_some() || !count {
             return;
         }
         crate::exec::pgstat::count_index_scan(ctx, ix.oid);
@@ -1897,19 +1935,13 @@ fn column_end_by_index(t: &Table, col: usize, min: bool, count: bool, ctx: &Exec
             crate::exec::pgstat::count_fetched(ctx, ix.oid, 1);
         }
     };
-    // The first entry in the direction of the end asked for that isn't a NULL's.
-    let rev = min == first.desc;
-    // (From a kept hot range: that one entry, of the entries that aren't a NULL's (they sort
-    // before or after every NULL's); a scan of the range would copy every entry of it.)
-    {
-        let mut from = prefix.clone();
-        let mut to = end.clone();
-        if null_byte == 0x00 {
-            from.push(0x01);
-        } else {
-            to = prefix.clone();
-            to.push(0xFF);
+    let none = || {
+        if probe.is_none() && count {
+            crate::exec::pgstat::count_index_scan(ctx, ix.oid);
         }
+    };
+    // (From a kept hot range: that one entry; a scan of the range would copy every entry of it.)
+    {
         let found = match snap.as_deref() {
             Some(s) => ctx.txn.borrow().end_snap(&from, &to, s, rev),
             None => ctx.txn.borrow().end_now(&from, &to, rev),
@@ -1920,9 +1952,7 @@ fn column_end_by_index(t: &Table, col: usize, min: bool, count: bool, ctx: &Exec
                 return Ok(value(&dkey)?.map(Some));
             }
             Some(None) => {
-                if count {
-                    crate::exec::pgstat::count_index_scan(ctx, ix.oid);
-                }
+                none();
                 return Ok(Some(None));
             }
             None => {}
@@ -1952,9 +1982,7 @@ fn column_end_by_index(t: &Table, col: usize, min: bool, count: bool, ctx: &Exec
             Ok(value(&dkey)?.map(Some))
         }
         None => {
-            if count {
-                crate::exec::pgstat::count_index_scan(ctx, ix.oid);
-            }
+            none();
             Ok(Some(None))
         }
     }

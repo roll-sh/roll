@@ -2450,6 +2450,7 @@ impl Binder<'_, '_> {
                     // the FROM / USING items: a foreign join names it `r1`.)
                     rtindex: crate::sql::plan::RtIndex(self.add_rte()),
                     est: Default::default(),
+                    probed: Default::default(),
                 };
                 let mut scan = scan;
                 if self.dml_inh {
@@ -2826,6 +2827,7 @@ impl Binder<'_, '_> {
                     fdw: None,
                     rtindex: Default::default(),
                     est: Default::default(),
+                    probed: Default::default(),
                 };
                 if inh {
                     // (Through a view: its relation's name in the view, not the MERGE's

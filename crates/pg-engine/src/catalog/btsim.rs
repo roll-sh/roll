@@ -1669,6 +1669,81 @@ impl Btree {
         marks
     }
 
+    /// get_actual_variable_endpoint's index scan of [lo, hi) (model keys; None: unbounded):
+    /// each heap TID of the entries not LP_DEAD, in scan order from the start (from the end
+    /// with `rev`: a backward scan, a posting list's TIDs last first), with its entry (leaf,
+    /// item, for `set_dead`) and whether it is the entry's last TID in that order, until
+    /// `each` says stop. Walks only the entries it passes: a backward scan steps to the leaf
+    /// on the left through the descent's path, as there are no left links here.
+    pub fn end_walk(&self, lo: Option<&[u8]>, hi: Option<&[u8]>, rev: bool, each: &mut dyn FnMut(u32, usize, Tid, bool) -> bool) {
+        if !rev {
+            self.kill_walk(lo, hi, &mut |blk, i, tids| {
+                let n = tids.len();
+                if tids.iter().enumerate().any(|(j, t)| each(blk, i, t, j + 1 == n)) { Pass::Mark } else { Pass::Go }
+            });
+            return;
+        }
+        let nkey = self.opts.nkey;
+        let lo = lo.filter(|l| !l.is_empty());
+        let page = |b: u32| self.pages.get(b as usize).and_then(|p| p.as_ref());
+        let Some(mut blk) = self.root else { return };
+        // (Inner pages passed, and the child taken in each.)
+        let mut path: Vec<(u32, usize)> = Vec::new();
+        loop {
+            let Some(p) = page(blk) else { return };
+            if p.leaf {
+                break;
+            }
+            if p.inner.is_empty() {
+                return;
+            }
+            let i = hi.map_or(p.inner.len() - 1, |h| child_for(&p.inner, h, nkey));
+            path.push((blk, i));
+            blk = p.inner[i].1;
+        }
+        loop {
+            let Some(p) = page(blk) else { return };
+            if !p.leaf {
+                return;
+            }
+            for i in (0..p.items.len()).rev() {
+                let k = p.items.key_bytes(i, nkey);
+                if hi.is_some_and(|h| above(k, h)) {
+                    continue;
+                }
+                if lo.is_some_and(|l| !above(k, l)) {
+                    return;
+                }
+                if p.items.is_dead(i) {
+                    continue;
+                }
+                let tids = p.items.tids(i);
+                if (0..tids.len()).rev().any(|j| each(blk, i, tids.get(j), j == 0)) {
+                    return;
+                }
+            }
+            // The leaf on the left: up to the nearest inner page with a child before the one
+            // taken, then down its last children.
+            loop {
+                let Some((b, i)) = path.pop() else { return };
+                if i > 0 {
+                    path.push((b, i - 1));
+                    blk = match page(b) { Some(p) => p.inner[i - 1].1, None => return };
+                    break;
+                }
+            }
+            loop {
+                let Some(p) = page(blk) else { return };
+                if p.leaf || p.inner.is_empty() {
+                    break;
+                }
+                let i = p.inner.len() - 1;
+                path.push((blk, i));
+                blk = p.inner[i].1;
+            }
+        }
+    }
+
     /// These entries (`dead_before`'s) marked LP_DEAD.
     pub fn set_dead(&mut self, marks: &[(u32, usize)]) {
         for &(blk, i) in marks {

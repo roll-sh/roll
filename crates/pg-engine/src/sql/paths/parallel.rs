@@ -420,7 +420,7 @@ pub fn partial_scans(
     {
         return None;
     }
-    let p = Planner::rederiving(ctx);
+    let p = Planner::rederiving(ctx, s);
     if let Some(f) = &s.filter
         && hazard(f, &p.cat) != 's'
     {

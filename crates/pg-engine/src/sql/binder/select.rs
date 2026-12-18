@@ -5009,6 +5009,7 @@ impl Binder<'_, '_> {
                     fdw: None,
                     rtindex: crate::sql::plan::RtIndex(self.cur_rtindex),
                     est: Default::default(),
+                    probed: Default::default(),
                 };
                 let mut scan = scan;
                 if !colnames.is_empty() {
@@ -5128,6 +5129,7 @@ impl Binder<'_, '_> {
                             fdw: None,
                             rtindex: Default::default(),
                             est: Default::default(),
+                            probed: Default::default(),
                         }))
                     }
                     None if self.view_stack.contains(&v.oid) => {

@@ -392,6 +392,8 @@ fn user_ops(cat: &crate::catalog::Catalog, fam_ops: &[Vec<(u32, char, u32)>]) ->
 /// A base relation as path generation sees it.
 struct Rel {
     table: Arc<Table>,
+    /// The ends the planner had read when it made this (`ScanPlan::probed`).
+    probed: crate::sql::plan::ProbedEnds,
     size: RelSize,
     allvisfrac: f64,
     /// Restriction clauses (conjuncts over the table row, gating ones left out).
@@ -2316,9 +2318,20 @@ impl<'c, 'a> Planner<'c, 'a> {
     /// get_actual_variable_range: the column's current min or max, when a btree index
     /// (default operator class, no predicate) has it as its first column. Only the end asked
     /// for is read.
-    /// `new` for re-deriving a planned scan's estimates (`rederived`).
-    fn rederiving(ctx: &'c ExecCtx<'a>) -> Self {
-        Planner { rederived: true, ..Planner::new(ctx) }
+    /// `new` for re-deriving a planned scan's estimates (`rederived`), with the ends its
+    /// planning read (`ScanPlan::probed`).
+    fn rederiving(ctx: &'c ExecCtx<'a>, s: &ScanPlan) -> Self {
+        let p = Planner { rederived: true, ..Planner::new(ctx) };
+        if let Some(e) = &s.probed.0 {
+            p.ends.borrow_mut().extend(e.iter().map(|(k, v)| (*k, v.clone())));
+        }
+        p
+    }
+
+    /// The ends read so far (`Rel::probed`).
+    fn probed(&self) -> crate::sql::plan::ProbedEnds {
+        let e = self.ends.borrow();
+        crate::sql::plan::ProbedEnds((!e.is_empty()).then(|| Arc::new(e.clone())))
     }
 
     fn endpoint(&self, v: &VarRef, min: bool) -> Option<Value> {
@@ -2350,6 +2363,8 @@ impl<'c, 'a> Planner<'c, 'a> {
                             && !matches!(c.opclass, 4217..=4219)
                     })
             });
+        // (A re-derivation's, of a key its planning's relation didn't read (a clause the scan
+        // took later, as a join's parameter): counted and marked by nothing, `column_end`.)
         let r = if indexed {
             crate::exec::scan::column_end(t, v.col, min, !self.rederived, self.ctx).ok().flatten()
         } else {
@@ -3323,6 +3338,7 @@ impl Rel {
     /// The same relation (cheap parts), for re-matching clauses.
     fn shallow(&self) -> Rel {
         Rel {
+            probed: self.probed.clone(),
             table: self.table.clone(),
             size: self.size,
             allvisfrac: self.allvisfrac,
@@ -4248,6 +4264,7 @@ impl Planner<'_, '_> {
             params: s.params.0.clone(),
             fdw: None,
             sels: SelMemo::default(),
+            probed: Default::default(),
         };
         {
             let mut pq = self.phv_quals.borrow_mut();
@@ -4267,6 +4284,7 @@ impl Planner<'_, '_> {
             let q = (rel.qual_startup, rel.qual_cost);
             rel.fdw = Some(crate::ext::postgres_fdw::join::base_path_cost(&o, rel.rows, size.tuples, size.pages, q, local_sel, self.g.seq_page_cost));
         }
+        rel.probed = self.probed();
         Some(rel)
     }
 }
@@ -4489,6 +4507,7 @@ fn to_bitmap(rel: &Rel, b: &BPath) -> BitmapQual {
 /// Record path `p` in the scan.
 fn apply(rel: &Rel, s: &mut ScanPlan, p: &Path) {
     s.params = crate::sql::plan::ScanParams(rel.params.clone());
+    s.probed = rel.probed.clone();
     s.est = crate::sql::plan::ScanEst(Some((p.startup, p.total)), p.rows);
     s.pred_implied = None;
     match &p.kind {
@@ -5019,7 +5038,7 @@ fn describe_need(ctx: &ExecCtx, s: &ScanPlan, par: Option<(usize, f64)>, needed:
     if matches!(s.access, Access::Unplanned) {
         return None;
     }
-    let p = Planner::rederiving(ctx);
+    let p = Planner::rederiving(ctx, s);
     let rel = p.rel(s, needed)?;
     let div = par.map_or(1.0, |(_, d)| d);
     let prows = |r: f64| if par.is_some() { costs::clamp_rows(r / div) } else { r };
@@ -7623,7 +7642,7 @@ impl ScanChoice {
         if !placed.phv_quals.is_empty() || placed.table.oid != self.rel.table.oid || FINAL_FRACTION.get().is_some() {
             return None;
         }
-        let p = if rederived { Planner::rederiving(ctx) } else { Planner::new(ctx) };
+        let p = if rederived { Planner::rederiving(ctx, kept) } else { Planner::new(ctx) };
         if p.g != self.gucs {
             return None;
         }
@@ -7690,6 +7709,7 @@ fn unchosen(kept: &ScanPlan, filter: Option<Expr>) -> ScanPlan {
         fdw,
         rtindex,
         est,
+        probed,
     } = kept;
     ScanPlan {
         table: table.clone(),
@@ -7721,6 +7741,7 @@ fn unchosen(kept: &ScanPlan, filter: Option<Expr>) -> ScanPlan {
         fdw: fdw.clone(),
         rtindex: *rtindex,
         est: *est,
+        probed: probed.clone(),
     }
 }
 
@@ -8291,6 +8312,7 @@ pub fn index_order_collated(ctx: &ExecCtx, s: &ScanPlan) -> Vec<(SortKey, Option
         conjuncts(f.clone(), &mut quals);
     }
     let rel = Rel {
+        probed: Default::default(),
         table: s.table.clone(),
         size: RelSize {
             pages: 0.0,
