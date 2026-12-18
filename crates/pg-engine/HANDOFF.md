@@ -44734,6 +44734,16 @@ removals in 27 hours, agents' among them, which is where most cold builds came f
 20261218-030425 and -042143, dependencies kept: the engine's builds began 10 s in; 46.3 min at
 box load 93-116 and 37.0 min at 60-70 (build 19.4, test phase 17.6).
 
+**The engine built twice after every cold build** (cand/a363-8). crates/pg-icu's build.rs told
+cargo to watch the `ok` file it writes when it builds ICU4C; cargo runs a script again when a
+watched file is newer than the start of its last run, so the next cargo ran it again and built
+pg-icu and everything on it: the engine, its unit tests, every test binary ("Compiling pg-icu"
+twice in each cold build log). `ok` gets a time in 2000. From an empty target and ICU cache:
+first cargo 20m20s (ICU, 200 dependencies, the lib, the locale tests), second and third 0.6 s
+with nothing compiled. quick-check also gives its build slot back once its builds have ended
+(`PG_ENGINE_SLOT_FD` of ~/.cache/pg-engine-slot.sh), touches a file in its target every 110 s
+(the cleanup timer above), and treats crates/pg-icu and crates/pg-snowball as the engine's.
+
 **Left**: the engine's own compile time (its front end, until its metadata is written, is 254 s
 of a 461 s lib build at 8 jobs: no job count gets one engine build under 4 to 5 minutes, and a
 train makes five); CRASH_JOBS (crash_random's seeds on n threads: written, not measured, kept in
