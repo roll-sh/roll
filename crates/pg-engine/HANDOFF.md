@@ -11212,6 +11212,34 @@ trimming; fastsort's encoding without it: each fails the golden.
 - `exec/window.rs`: the partition test's `None => x.cmp_total(y)` (2026-10-25, `f691ed4cfc`);
 - `types/text.rs`: `bpchar_trim`'s body (2026-10-20, `2a71a91a59`).
 
+## A load's linked run in L1 written again with column blocks in the background (agent 351)
+
+A load's linked run in L1 (`alone_at_bottom`) kept the run writer's plain row blocks until a compaction
+or a clean close. With column blocks (ROLL_COLBLOCKS=1) a fresh 1M-row COPY-loaded table scanned at
+385.6 M where its column blocks take 251.5 M, and the 22 after a COPY load took 11.19 G where 10.06 G
+will do (352's point 4). In format 4 the run's blocks scan as cheaply as the bottom form's.
+
+Now `Store::unsettled` covers a linked L1 run that begins with a table's rows, in a store with column
+blocks. The reclaim thread (SCHED_IDLE) writes it again in the bottom form at its next look
+(`reclaim_one`: dictionary, column blocks, clean blocks), to its end.
+- An index's run (a REINDEX's) isn't touched: it gains nothing, and writing it cost REINDEX +17% to +38%.
+- A first form waited for 1 s idle and stopped for statements; the thread's sampled idleness let it
+  start, stop and start again under the 22's queries (+25%).
+
+**Tests:** `storage::tests::a_linked_run_in_l1_gets_column_blocks_in_the_background`:
+- the rows' run is written again (column blocks, its versions, clean blocks);
+- the index's run and a format-4 store are left as they are;
+- reads are the same, and after a reopen.
+
+Mutants: never written again; index runs written too. Each fails the test. Crash suites pass.
+
+**What it gives** (BENCH "A load's linked run written again with column blocks"):
+- column blocks: the 22 −10.1%, a fresh table's aggregate −34.8% and LIKE −10.6%, REINDEX level;
+- format 4: all level.
+
+**Lines replaced:** `storage/mod.rs` `schedule_reclaim`'s start condition, next-file choice and end check
+(2026-11-17 `632ea46cf4`, 2026-11-18 `be67172f2b`).
+
 ## REINDEX CONCURRENTLY in its transactions: each index's copy built once, swapped in, the old one dropped (agent 351)
 
 Until now REINDEX CONCURRENTLY was one transaction. It waited for the writers, older snapshots and

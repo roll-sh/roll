@@ -2115,6 +2115,28 @@ dm seq again, six runs b n n b b n: b49 766.75 / 765.90 / 765.64, n98 766.67 / 7
 
 The 22 (tpch01, G): b49 11.1396 / 11.1394, n98 11.1400 / 11.1407, hashes equal: level.
 
+## A load's linked run written again with column blocks (2026-12-18, agent 351)
+
+b57 = origin `066ea0b2c9`, n115 = `3e8faece89` (the change on it; origin's later commits don't touch
+storage). B/N/N/B, user instructions of the server's cgroup, background work counted. The 22 measured
+05:25:31–05:32:37 UTC, the rest 06:12:52–06:27:26 UTC, no train in either window.
+
+| cell | b57 | n115 | n115 / b57 |
+|---|---:|---:|---:|
+| the 22 (tpch01), ROLL_COLBLOCKS=1 | 11.1847 / 11.1932 G | 10.0509 / 10.0634 G | 0.899 |
+| the 22, format 4 | 11.1507 / 11.1648 G | 11.1458 / 11.1458 G | 0.999 |
+| colscan fresh count/sum, column blocks | 385.6 M | 251.5 M | 0.652 |
+| colscan fresh LIKE, column blocks | 511.4 M | 457.1 M | 0.894 |
+| colscan fresh count/sum / LIKE, format 4 | 385.7 / 511.4 M | 385.6 / 511.4 M | 1.000 |
+| REINDEX INDEX CONCURRENTLY int / text, column blocks | 2,757.9 / 3,853.0 M | 2,753.9 / 3,859.3 M | 0.999 / 1.002 |
+| REINDEX TABLE CONCURRENTLY, column blocks | 10,635.3 M | 10,668.6 M | 1.003 |
+| REINDEX INDEX int, column blocks | 1,960.4 M | 1,967.9 M | 1.004 |
+
+`bench/colscan.sh`: 1M rows by \copy, five runs a query, right after the load (fresh) and after a
+restart (closed, the same both ways: 251.5 / 457.2 M with column blocks). With every table in column
+blocks before the 22 (a restart after the load), both are at 10.00 G. The form that waited for idleness
+and stopped for statements gave 13.52 / 14.00 G; writing index runs too gave REINDEX +17% to +38%.
+
 ## REINDEX CONCURRENTLY in its transactions (2026-12-17, agent 351)
 
 HANDOFF "REINDEX CONCURRENTLY in its transactions" describes the change.
