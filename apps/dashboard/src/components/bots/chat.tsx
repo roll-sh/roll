@@ -18,7 +18,7 @@ import { answerText, confirmedAnswer, DenialNote, RequestChoices, RequestWords, 
 import { Busy, PlanList, StepRow, TurnWhy } from "./session-parts";
 import { Clock } from "./clock";
 import { AskWords, isPlatformAsk, PlatformCard } from "./platform-card";
-import { PlaceCard, ProfileSecretCard } from "./space-cards";
+import { ConfirmCard, PlaceCard, ProfileSecretCard } from "./space-cards";
 import { GithubConnectCard, GithubImportCard, ImportOutcome } from "./github-cards";
 import { askLine, askOutcome } from "@/lib/bot-platform";
 
@@ -277,6 +277,7 @@ function ChatAsk({ request: r, ctx, reply }: { request: BotRequest; ctx: ChatCon
   }
   if (isPlatformAsk(r)) return <PlatformCard request={r} handle={handle} answering={x} />;
   if (r.github) return r.github.action === "import" ? <GithubImportCard request={{ ...r, github: r.github }} handle={handle} answering={x} /> : <GithubConnectCard request={{ ...r, github: r.github }} handle={handle} answering={x} />;
+  if (r.profile_confirm) return <ConfirmCard request={r} handle={handle} answering={x} />;
   if (r.place) return <PlaceCard request={r} handle={handle} answering={x} />;
   if (r.profile_secret) return <ProfileSecretCard request={{ ...r, profile_secret: r.profile_secret }} handle={handle} owner={owner} answering={x} onSaved={(saved) => (onAnswered ? onAnswered(saved) : onChanged?.())} />;
   return (

@@ -1,17 +1,21 @@
+import type { ProfileSecretRequest } from "./bots-api";
 import { secretsApi } from "./secrets-api";
-import { workspaceApi } from "./workspace-api";
 
 /**
  * A secret a bot asked to keep in its person's profile (docs/code/bots.md §7.9), written by the
- * person, in their own session, to the roll secrets project named `profile` in their own space
- * (made on the first save; docs/secrets.md). The value goes nowhere else: not to roll code, the
- * bot or the org. Its first environment holds it.
+ * person, in their own session, to the project and environment the card names (their own
+ * `profile` project). The value goes nowhere else: not to roll code, the bot or the org.
  */
-export async function saveProfileSecret(name: string, value: string): Promise<void> {
-  const projects = await workspaceApi.projects();
-  const own = projects.find((p) => p.name === "profile" && p.owner?.startsWith("usr_")) ?? (await workspaceApi.create("profile", { description: "Your own secrets: what your bots keep for you." }));
-  const s = secretsApi(own.id);
-  const env = (await s.environments())[0]?.slug;
-  if (!env) throw new Error("Your profile project has no environment to keep it in yet.");
-  await s.set(env, name, { value });
+export async function saveProfileSecret(at: ProfileSecretRequest, value: string): Promise<void> {
+  await secretsApi(at.project).set(at.environment, at.name, { value });
+}
+
+/** The names kept there, never their values. */
+export async function profileSecretNames(at: { project: string; environment: string }): Promise<string[]> {
+  return (await secretsApi(at.project).secrets(at.environment)).map((s) => s.key).sort();
+}
+
+/** Forget one: the person's own delete, in their own project. */
+export async function forgetProfileSecret(at: { project: string; environment: string }, name: string): Promise<void> {
+  await secretsApi(at.project).remove(at.environment, name);
 }

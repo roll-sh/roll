@@ -1,6 +1,6 @@
-import { FolderInput, KeyRound } from "lucide-react";
+import { FolderInput, KeyRound, UserRound } from "lucide-react";
 import { useState, type CSSProperties } from "react";
-import type { BotRequest } from "@/lib/bots-api";
+import type { BotRequest, ProfileSecretRequest } from "@/lib/bots-api";
 import { errorText } from "@/lib/error-text";
 import { Busy } from "./session-parts";
 import { submitAnswer, type Answering } from "./request-answer";
@@ -25,7 +25,10 @@ export function PlaceCard({ request: r, handle, answering: x }: { request: BotRe
       <div className="flex flex-wrap items-center gap-x-3 gap-y-2">
         <p className="flex min-w-0 flex-1 basis-60 items-baseline gap-2 text-[13.5px] text-fg/90">
           <FolderInput aria-hidden className="size-3.5 shrink-0 translate-y-[2px] text-subtle" />
-          <span className="min-w-0 text-pretty">{r.title}</span>
+          <span className="min-w-0 text-pretty">
+            {r.title}
+            {r.place?.visibility && <span className="ml-1.5 rounded border border-line px-1 py-px text-[11px] text-muted">{r.place.visibility === "private" ? "Private" : "Public"}</span>}
+          </span>
         </p>
         <div className="ml-auto flex shrink-0 flex-wrap items-center gap-1.5">
           {no && (
@@ -54,7 +57,7 @@ export function PlaceCard({ request: r, handle, answering: x }: { request: BotRe
  * The value of a secret for the person's profile, typed by them and written to their own roll
  * secrets; then the card is answered `saved`, and the bot learns only that it's there.
  */
-export function ProfileSecretForm({ request: r, owner, onSaved }: { request: BotRequest & { profile_secret: { name: string } }; owner: string; onSaved?: (saved: BotRequest) => void }) {
+export function ProfileSecretForm({ request: r, owner, onSaved }: { request: BotRequest & { profile_secret: ProfileSecretRequest }; owner: string; onSaved?: (saved: BotRequest) => void }) {
   const [value, setValue] = useState("");
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
@@ -65,7 +68,7 @@ export function ProfileSecretForm({ request: r, owner, onSaved }: { request: Bot
     setError(null);
     try {
       const { saveProfileSecret } = await import("@/lib/profile-secret");
-      await saveProfileSecret(name, value);
+      await saveProfileSecret(r.profile_secret, value);
       setValue("");
       onSaved?.(await submitAnswer(owner, r, { option: "saved", text: null }));
     } catch (e) {
@@ -99,7 +102,7 @@ export function ProfileSecretForm({ request: r, owner, onSaved }: { request: Bot
 }
 
 /** The chat's card for it: the line, the field, and "Don't save". */
-export function ProfileSecretCard({ request: r, handle, owner, answering: x, onSaved }: { request: BotRequest & { profile_secret: { name: string } }; handle: string; owner: string; answering: Answering; onSaved?: (saved: BotRequest) => void }) {
+export function ProfileSecretCard({ request: r, handle, owner, answering: x, onSaved }: { request: BotRequest & { profile_secret: ProfileSecretRequest }; handle: string; owner: string; answering: Answering; onSaved?: (saved: BotRequest) => void }) {
   return (
     <div role="group" aria-label={`@${handle} asks: ${r.title}`} style={rising} className={card}>
       <div className="flex items-baseline gap-2">
@@ -113,8 +116,53 @@ export function ProfileSecretCard({ request: r, handle, owner, answering: x, onS
       </div>
       <div className="pl-[22px]">
         <ProfileSecretForm request={r} owner={owner} onSaved={onSaved} />
-        <p className="mt-1.5 text-[12px] text-subtle">It goes straight into your own roll secrets. @{handle} never sees it.</p>
+        <p className="mt-1.5 text-[12px] text-subtle">
+          It goes straight into your own roll secrets; @{handle} never sees it. Or in a terminal:{" "}
+          <code className="font-mono text-[11.5px] text-muted select-all">{r.profile_secret.command}</code>
+        </p>
       </div>
+      {x.error && (
+        <p role="alert" className="mt-1.5 pl-[22px] text-[12px] text-danger">
+          {x.error}
+        </p>
+      )}
+    </div>
+  );
+}
+
+/** A bot's write to the person's profile, waiting on them: what it wrote, Keep or Don't. Nothing of it applies until they keep it. */
+export function ConfirmCard({ request: r, handle, answering: x }: { request: BotRequest; handle: string; answering: Answering }) {
+  const quoted = r.body
+    .split("\n")
+    .filter((l) => l.startsWith(">"))
+    .map((l) => l.replace(/^> ?/, ""))
+    .join("\n");
+  const keep = r.options.find((o) => o.id === "confirm");
+  const no = r.options.find((o) => o.id === "decline");
+  const kind = r.profile_confirm?.kind === "note" ? "a note" : "a preference";
+  return (
+    <div role="group" aria-label={`@${handle} asks: ${r.title}`} style={rising} className={card}>
+      <div className="flex flex-wrap items-center gap-x-3 gap-y-2">
+        <p className="flex min-w-0 flex-1 basis-60 items-baseline gap-2 text-[13.5px] text-fg/90">
+          <UserRound aria-hidden className="size-3.5 shrink-0 translate-y-[2px] text-subtle" />
+          <span className="min-w-0 text-pretty">
+            Keep {kind} from @{handle}: <span className="text-fg">“{quoted || r.title}”</span>
+          </span>
+        </p>
+        <div className="ml-auto flex shrink-0 items-center gap-1.5">
+          {no && (
+            <button type="button" disabled={x.busy !== null} onClick={() => void x.answer(no.id, "Discard")} className={`${button} border border-line text-fg/85 hover:border-line-2 hover:text-fg`}>
+              Discard
+            </button>
+          )}
+          {keep && (
+            <button type="button" disabled={x.busy !== null} onClick={() => void x.answer(keep.id, "Keep")} className={`${button} bg-fg text-bg hover:opacity-90`}>
+              {x.busy === keep.id ? <Busy on>Keep</Busy> : "Keep"}
+            </button>
+          )}
+        </div>
+      </div>
+      <p className="mt-1 pl-[22px] text-[12px] text-subtle">Nothing of it reaches your bots until you keep it.</p>
       {x.error && (
         <p role="alert" className="mt-1.5 pl-[22px] text-[12px] text-danger">
           {x.error}

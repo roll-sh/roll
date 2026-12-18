@@ -1,5 +1,4 @@
 import { useEffect, useState } from "react";
-import { Link } from "@/components/link";
 import { Switch } from "@/components/ui";
 import { viewerBots, type Profile, type ProfileEntry } from "@/lib/bots-api";
 import { onProfile } from "@/lib/bots-events";
@@ -54,6 +53,19 @@ export function BotsKeep({ handle }: { handle: string }) {
 function Kept({ profile: p, onChanged }: { profile: Profile; onChanged: (p: Profile) => void }) {
   const [error, setError] = useState<string | null>(null);
   const [busy, setBusy] = useState<string | null>(null);
+  const keep = async (e: ProfileEntry) => {
+    setBusy(e.id);
+    setError(null);
+    try {
+      const kept = await viewerBots.confirmProfileEntry(e.id);
+      const put = (l: ProfileEntry[]) => l.map((x) => (x.id === e.id ? kept : x));
+      onChanged({ ...p, preferences: put(p.preferences), notes: put(p.notes) });
+    } catch (err) {
+      setError(errorText(err));
+    } finally {
+      setBusy(null);
+    }
+  };
   const forget = async (e: ProfileEntry) => {
     setBusy(e.id);
     setError(null);
@@ -78,8 +90,9 @@ function Kept({ profile: p, onChanged }: { profile: Profile; onChanged: (p: Prof
   };
   return (
     <div className="space-y-5">
-      <Entries title="Preferences" hint="Every bot working for you reads these." empty="None yet. Tell a bot “remember I prefer pnpm”." list={p.preferences} busy={busy} onForget={forget} />
-      <Entries title="Notes" hint="A bot reads these only when you ask, in your own chat with it." empty="None yet." list={p.notes} busy={busy} onForget={forget} />
+      <Entries title="Preferences" hint="Every bot working for you reads these." empty="None yet. Tell a bot “remember I prefer pnpm”." list={p.preferences} busy={busy} onForget={forget} onKeep={keep} />
+      <Entries title="Notes" hint="A bot reads these only when you ask, in your own chat with it." empty="None yet." list={p.notes} busy={busy} onForget={forget} onKeep={keep} />
+      {p.secrets && <Secrets at={p.secrets} />}
       <div className="flex items-center gap-4">
         <div className="min-w-0 flex-1">
           <p className="text-[13px]">Your org&apos;s bots read your preferences</p>
@@ -87,13 +100,6 @@ function Kept({ profile: p, onChanged }: { profile: Profile; onChanged: (p: Prof
         </div>
         <Switch checked={p.other_bots} onChange={(on) => void share(on)} aria-label="Your org's bots read your preferences" />
       </div>
-      <p className="text-[12px] text-subtle">
-        Secrets you keep this way are in your own project named <span className="font-mono">profile</span>, under{" "}
-        <Link href="/dashboard/projects" className="text-accent underline-offset-2 hover:underline">
-          Projects
-        </Link>
-        .
-      </p>
       {error && (
         <p role="alert" className="text-[12px] text-danger">
           {error}
@@ -103,7 +109,7 @@ function Kept({ profile: p, onChanged }: { profile: Profile; onChanged: (p: Prof
   );
 }
 
-function Entries({ title, hint, empty, list, busy, onForget }: { title: string; hint: string; empty: string; list: ProfileEntry[]; busy: string | null; onForget: (e: ProfileEntry) => void }) {
+function Entries({ title, hint, empty, list, busy, onForget, onKeep }: { title: string; hint: string; empty: string; list: ProfileEntry[]; busy: string | null; onForget: (e: ProfileEntry) => void; onKeep: (e: ProfileEntry) => void }) {
   const now = Math.floor(Date.now() / 1000);
   return (
     <div>
@@ -118,9 +124,15 @@ function Entries({ title, hint, empty, list, busy, onForget }: { title: string; 
               <div className="min-w-0 flex-1">
                 <p className="text-[13px] leading-snug whitespace-pre-wrap wrap-anywhere">{e.text}</p>
                 <p className="mt-0.5 text-[11.5px] text-subtle">
+                  {e.pending ? "Waiting for you · " : ""}
                   {e.source.kind === "bot" ? (e.source.bot ? `Saved by @${e.source.bot.split("/").pop()}` : "Saved by a bot") : "You wrote it"} · {ago(e.updated_at, now)}
                 </p>
               </div>
+              {e.pending && (
+                <button type="button" disabled={busy === e.id} onClick={() => onKeep(e)} className="shrink-0 rounded px-1 text-[12px] text-fg/85 transition-colors hover:text-fg disabled:opacity-50">
+                  Keep
+                </button>
+              )}
               <button type="button" disabled={busy === e.id} onClick={() => onForget(e)} className="shrink-0 rounded px-1 text-[12px] text-muted transition-colors hover:text-fg disabled:opacity-50">
                 Forget
               </button>
@@ -129,6 +141,50 @@ function Entries({ title, hint, empty, list, busy, onForget }: { title: string; 
         </ul>
       ) : (
         <p className="text-[12.5px] text-subtle">{empty}</p>
+      )}
+    </div>
+  );
+}
+
+/** The secrets kept in their own `profile` project: names only, each with Forget. */
+function Secrets({ at }: { at: { project: string; environment: string } }) {
+  const names = useLoad(async () => (await import("@/lib/profile-secret")).profileSecretNames(at), [at.project, at.environment]);
+  const [error, setError] = useState<string | null>(null);
+  const forget = async (name: string) => {
+    setError(null);
+    try {
+      await (await import("@/lib/profile-secret")).forgetProfileSecret(at, name);
+      names.set((names.data ?? []).filter((n) => n !== name));
+    } catch (e) {
+      setError(errorText(e));
+    }
+  };
+  return (
+    <div>
+      <p className="mb-2 flex items-baseline gap-2 text-[12.5px]">
+        <span className="font-medium">Secrets</span>
+        <span className="text-[12px] text-subtle">In your own roll secrets. Only the names show here.</span>
+      </p>
+      {names.status === "loading" ? (
+        <Rows n={1} />
+      ) : names.data?.length ? (
+        <ul className="divide-y divide-line rounded-lg border border-line" aria-label="Secrets">
+          {names.data.map((n) => (
+            <li key={n} className="flex items-center gap-3 px-3 py-2">
+              <span className="min-w-0 flex-1 truncate font-mono text-[12.5px]">{n}</span>
+              <button type="button" onClick={() => void forget(n)} className="shrink-0 rounded px-1 text-[12px] text-muted transition-colors hover:text-fg">
+                Forget
+              </button>
+            </li>
+          ))}
+        </ul>
+      ) : (
+        <p className="text-[12.5px] text-subtle">None yet.</p>
+      )}
+      {(error ?? names.error) && (
+        <p role="alert" className="mt-1.5 text-[12px] text-danger">
+          {error ?? names.error}
+        </p>
       )}
     </div>
   );
