@@ -3409,6 +3409,15 @@ impl s3_server::TargetCredentials for ForStorage {
     }
 }
 
+/// A reference's refusal that waits on another person's approval, as another product answers it
+/// (`roll_secrets::Error::approval`).
+fn refused_approval(e: &roll_secrets::Refusal) -> Option<roll_auth::approval::Approval> {
+    match e {
+        roll_secrets::Refusal::Failed(e) => e.approval(),
+        _ => None,
+    }
+}
+
 /// roll secrets for roll's MCP gateway (`roll_mcp::gateway::SecretRefs`): a project upstream's
 /// `roll://` credential is bound by whoever registers it (`Secrets::bind_ref`, the caller as a
 /// request to secrets would be) and read as that maker at every request (`resolve_as`, their
@@ -3445,15 +3454,19 @@ impl roll_mcp::gateway::SecretRefs for ForMcp {
         use roll_access::Error as A;
         let resource = Self::resource(upstream);
         let caller = gateway_caller(&self.0, who).map_err(|e| A::Forbidden(e.to_string()))?;
-        let maker = self.in_home(&resource, reference, project).and_then(|()| self.0.bind_ref(&resource, reference, &caller)).map_err(|e| match e {
-            roll_secrets::Refusal::NotAllowed(_) | roll_secrets::Refusal::MakerUnreachable(_) | roll_secrets::Refusal::Protected(_) => A::Forbidden(e.to_string()),
-            // A stale session binding one where step-up is asked: confirm it's you, as roll-access asks.
-            roll_secrets::Refusal::Failed(e @ Error::StepUpRequired(_)) => A::ReauthRequired(e.to_string()),
+        let maker = self.in_home(&resource, reference, project).and_then(|()| self.0.bind_ref(&resource, reference, &caller)).map_err(|e| {
             // Lasting access where approved reveals are asked: another person approves it first,
             // asked for with what the refusal carries.
-            roll_secrets::Refusal::Failed(e) if let Some(a) = e.approval() => A::ApprovalRequired(Box::new(a)),
-            roll_secrets::Refusal::Failed(e) => A::Internal(e.to_string()),
-            e => A::BadRequest(e.to_string()),
+            if let Some(a) = refused_approval(&e) {
+                return A::ApprovalRequired(Box::new(a));
+            }
+            match e {
+                roll_secrets::Refusal::NotAllowed(_) | roll_secrets::Refusal::MakerUnreachable(_) | roll_secrets::Refusal::Protected(_) => A::Forbidden(e.to_string()),
+                // A stale session binding one where step-up is asked: confirm it's you, as roll-access asks.
+                roll_secrets::Refusal::Failed(e @ Error::StepUpRequired(_)) => A::ReauthRequired(e.to_string()),
+                roll_secrets::Refusal::Failed(e) => A::Internal(e.to_string()),
+                e => A::BadRequest(e.to_string()),
+            }
         })?;
         serde_json::to_value(&maker).ok().and_then(|v| v.as_str().map(str::to_string)).ok_or_else(|| A::Internal("a maker that isn't a string".into()))
     }
@@ -3515,10 +3528,14 @@ impl search_control::secret_refs::ResourceSecrets for ForSearch {
         let (secrets, reference, who) = (self.0.clone(), reference.to_string(), who.clone());
         tokio::task::spawn_blocking(move || {
             let caller = search_caller(&secrets, &who).map_err(|e| Refused::Forbidden(e.to_string()))?;
-            let maker = secrets.bind_ref(&resource, &reference, &caller).map_err(|e| match e {
-                roll_secrets::Refusal::Failed(e) if let Some(a) = e.approval() => Refused::ApprovalRequired(Box::new(a)),
-                roll_secrets::Refusal::NotAllowed(_) | roll_secrets::Refusal::MakerUnreachable(_) | roll_secrets::Refusal::NotTrusted(_) | roll_secrets::Refusal::Protected(_) | roll_secrets::Refusal::Failed(Error::StepUpRequired(_)) => Refused::Forbidden(e.to_string()),
-                e => Refused::Invalid(e.to_string()),
+            let maker = secrets.bind_ref(&resource, &reference, &caller).map_err(|e| {
+                if let Some(a) = refused_approval(&e) {
+                    return Refused::ApprovalRequired(Box::new(a));
+                }
+                match e {
+                    roll_secrets::Refusal::NotAllowed(_) | roll_secrets::Refusal::MakerUnreachable(_) | roll_secrets::Refusal::NotTrusted(_) | roll_secrets::Refusal::Protected(_) | roll_secrets::Refusal::Failed(Error::StepUpRequired(_)) => Refused::Forbidden(e.to_string()),
+                    e => Refused::Invalid(e.to_string()),
+                }
             })?;
             Ok(maker.to_string())
         })

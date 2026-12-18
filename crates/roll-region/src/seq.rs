@@ -17,7 +17,7 @@ use axum::response::{IntoResponse, Response};
 use std::sync::Arc;
 
 /// The home's beacon `seq` now (a blocking database read).
-pub type Beacon = Arc<dyn Fn() -> Result<u64, String> + Send + Sync>;
+pub type BeaconSeq = Arc<dyn Fn() -> Result<u64, String> + Send + Sync>;
 /// A product's say on whether a request (its method and path) is a write whose answer carries the
 /// `seq` after it.
 pub type Writes = fn(&Method, &str) -> bool;
@@ -54,11 +54,11 @@ pub(crate) fn bad_min_seq() -> Response {
 /// never reads older than the last beat before it; a malformed `X-Roll-Min-Seq` is a 400 here as
 /// in a read region. The home's own reads are always current, so a well-formed one is otherwise
 /// ignored here.
-pub fn stamp(router: Router, beacon: Beacon, writes: Writes) -> Router {
+pub fn stamp(router: Router, beacon: BeaconSeq, writes: Writes) -> Router {
     router.layer(axum::middleware::from_fn_with_state((beacon, writes), stamped))
 }
 
-async fn stamped(State((beacon, writes)): State<(Beacon, Writes)>, req: Request, next: Next) -> Response {
+async fn stamped(State((beacon, writes)): State<(BeaconSeq, Writes)>, req: Request, next: Next) -> Response {
     if min_seq(req.headers()).is_err() {
         return bad_min_seq();
     }
