@@ -4777,3 +4777,28 @@ async fn email_follows_the_inbox_as_each_person_chooses() {
     assert_eq!(w.a.code.send_mail().await.unwrap(), 0);
     assert!(take().is_empty());
 }
+
+/// A pull request's assignee (GitHub's): a writer gives it to someone who reads the repo, who hears
+/// of it in their inbox and finds it under `assignee=@me`; nobody who can't see the repo is one, a
+/// bot assigns nothing, and the timeline says who had it.
+#[tokio::test]
+async fn a_pull_request_is_assigned_to_a_person() {
+    let w = world().await;
+    let change = w.change("acme/web").await;
+    let at = format!("/v1/code/changes/{change}");
+    let (s, c) = w.as_person("ana", "PATCH", &at, Some(json!({ "assignee": "bo" }))).await;
+    assert_eq!((s, c["assignee"]["name"].as_str()), (StatusCode::OK, Some("bo")), "{c}");
+    let inbox = w.as_person("bo", "GET", "/v1/code/inbox", None).await.1;
+    assert_eq!((inbox[0]["reason"].as_str(), inbox[0]["subject"]["kind"].as_str()), (Some("assigned"), Some("change")), "{inbox}");
+    let mine = w.as_person("bo", "GET", "/v1/code/repos/acme/web/changes?assignee=@me", None).await.1;
+    assert_eq!(mine.as_array().map(|l| l.iter().map(|c| c["id"].clone()).collect::<Vec<_>>()), Some(vec![json!(change)]), "{mine}");
+    assert!(w.as_person("bo", "GET", "/v1/code/repos/acme/web/changes?assignee=none", None).await.1.as_array().unwrap().iter().all(|c| c["id"] != json!(change)));
+    // Someone who can't see the repo isn't one.
+    w.a.code.create_user_owner("cy", "Cy").unwrap().unwrap();
+    assert_eq!(w.as_person("ana", "PATCH", &at, Some(json!({ "assignee": "cy" }))).await.0, StatusCode::BAD_REQUEST);
+    let (s, c) = w.as_person("ana", "PATCH", &at, Some(json!({ "assignee": null }))).await;
+    assert_eq!((s, c.get("assignee")), (StatusCode::OK, None), "{c}");
+    let events = w.a.req("GET", &format!("{at}/events"), None, A).await.1;
+    let kinds: Vec<&str> = events.as_array().unwrap().iter().map(|e| e["kind"].as_str().unwrap()).filter(|k| k.contains("assigned")).collect();
+    assert_eq!(kinds, ["assigned", "unassigned"], "{events}");
+}

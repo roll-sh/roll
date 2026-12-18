@@ -878,8 +878,8 @@ fn every_tool() -> Vec<Value> {
         tool(
             "update_change",
             "Update a change",
-            "Change a change's title, description, labels or work item, or mark a draft ready for review (ready: true). Only what's given changes. Taking a change out of the queue is dequeue_change's.",
-            json!({ "change": change.clone(), "title": s("New title"), "body": s("New description (markdown)"), "ready": boolean("true: a draft becomes ready for review"), "labels": json!({ "type": "array", "items": { "type": "string" }, "description": "The labels it should have (replaces them; at most 20, 50 characters each)" }), "work_item": s("The work item it does: \"wi_…\" or \"owner/repo#N\" of the change's repo") }),
+            "Change a change's title, description, labels, work item or assignee, or mark a draft ready for review (ready: true). Only what's given changes. Taking a change out of the queue is dequeue_change's.",
+            json!({ "change": change.clone(), "title": s("New title"), "body": s("New description (markdown)"), "ready": boolean("true: a draft becomes ready for review"), "labels": json!({ "type": "array", "items": { "type": "string" }, "description": "The labels it should have (replaces them; at most 20, 50 characters each)" }), "work_item": s("The work item it does: \"wi_…\" or \"owner/repo#N\" of the change's repo"), "assignee": json!({ "type": ["string", "null"], "description": "The person who answers for it (their name, someone who reads the repo), or null for nobody" }) }),
             &["change"],
             false,
         ),
@@ -903,7 +903,7 @@ fn every_tool() -> Vec<Value> {
             "list_changes",
             "List pull requests (changes)",
             "A repository's pull requests (changes), newest first, 200 at most: page on with `before` (the last one's number).",
-            json!({ "repo": repo, "state": s("One state or several, comma-separated: open, queued, landed, conflict, closed (open,queued,conflict: in flight)"), "before": int("Only changes numbered below this: the next page"), "q": s("Only changes whose title holds this, any case"), "author": s("Only changes by this author (@me: you), any case"), "label": s("Only changes with this label, any case"), "review_requested": s("Only changes waiting on this person's review (@me: yours)"), "draft": json!({ "type": "boolean", "description": "true: only drafts; false: no drafts" }) }),
+            json!({ "repo": repo, "state": s("One state or several, comma-separated: open, queued, landed, conflict, closed (open,queued,conflict: in flight)"), "before": int("Only changes numbered below this: the next page"), "q": s("Only changes whose title holds this, any case"), "author": s("Only changes by this author (@me: you), any case"), "label": s("Only changes with this label, any case"), "review_requested": s("Only changes waiting on this person's review (@me: yours)"), "draft": json!({ "type": "boolean", "description": "true: only drafts; false: no drafts" }), "assignee": s("Only changes assigned to this person (@me: you; none: to nobody)") }),
             &["repo"],
             true,
         ),
@@ -2352,6 +2352,7 @@ async fn run(c: &Call<'_>, name: &str, args: &Value) -> std::result::Result<Outc
                 ("label", opt(args, "label")),
                 ("review_requested", opt(args, "review_requested")),
                 ("draft", opt(args, "draft")),
+                ("assignee", opt(args, "assignee")),
             ]))).await)
         }
         "claim_work" => {

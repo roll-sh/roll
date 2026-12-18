@@ -1,4 +1,4 @@
-import { CircleCheck, CircleDashed, CircleX, Eye, GitBranch, GitCommitHorizontal, GitMerge, GitPullRequest, GitPullRequestClosed, ListOrdered, MessageSquare, Pencil, Tag } from "lucide-react";
+import { CircleCheck, CircleDashed, CircleX, Eye, GitBranch, GitCommitHorizontal, GitMerge, GitPullRequest, GitPullRequestClosed, ListOrdered, MessageSquare, Pencil, Tag, UserRound } from "lucide-react";
 import type { ReactNode } from "react";
 import { Link } from "@/components/link";
 import { changesetHref } from "@/components/repo/paths";
@@ -83,6 +83,8 @@ function EventLine({ e, repo, now, onShow }: { e: ChangeEvent; repo: string; now
     const said: Record<ChangeHistoryEvent["kind"], [ReactNode, ReactNode]> = {
       labeled: [<Tag key="i" className={`${icon} text-subtle`} strokeWidth={1.5} />, <>added the label <span className="text-fg">{h.data.label}</span></>],
       unlabeled: [<Tag key="i" className={`${icon} text-subtle`} strokeWidth={1.5} />, <>removed the label <span className="text-fg">{h.data.label}</span></>],
+      assigned: [<UserRound key="i" className={`${icon} text-subtle`} strokeWidth={1.5} />, <>assigned this to <span className="text-fg">{h.data.to}</span></>],
+      unassigned: [<UserRound key="i" className={`${icon} text-subtle`} strokeWidth={1.5} />, <>unassigned {h.data.from ? <span className="text-fg">{h.data.from}</span> : "this"}</>],
       renamed: [<Pencil key="i" className={`${icon} text-subtle`} strokeWidth={1.5} />, <>changed the title from <span className="line-through">{h.data.from}</span> to <span className="text-fg">{h.data.to}</span></>],
       draft: [<CircleDashed key="i" className={`${icon} text-subtle`} strokeWidth={1.5} />, "marked this as a draft"],
       ready: [<Eye key="i" className={`${icon} text-subtle`} strokeWidth={1.5} />, "marked this as ready for review"],

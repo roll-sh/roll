@@ -346,6 +346,10 @@ pub struct ChangeFilter<'a> {
     pub label: Option<&'a str>,
     /// Waiting on this reviewer (kind, name) at its head.
     pub review_requested: Option<(&'a str, &'a str)>,
+    /// Assigned to this person (a name), any case.
+    pub assignee: Option<&'a str>,
+    /// Assigned to nobody.
+    pub unassigned: bool,
     pub draft: Option<bool>,
 }
 
@@ -353,7 +357,7 @@ const CHANGE_COLS: &str = "id, repo_id, number, title, body, author, state, base
                            github_url, preview, landed_as, conflict, created_at, updated_at, trusted, draft, \
                            (run_approved_head IS NOT NULL AND run_approved_head = head), labels, preview_hold, github_author, host, host_author, ended_at, \
                            (SELECT name FROM owners WHERE owners.id = changes.ended_by), auto_land_by, \
-                           (SELECT name FROM owners WHERE owners.id = changes.auto_land_by), base_branch, land_method";
+                           (SELECT name FROM owners WHERE owners.id = changes.auto_land_by), base_branch, land_method, assignee";
 
 fn change_row(r: &Row<'_>) -> code_sql::Result<Change> {
     Ok(Change {
@@ -394,6 +398,8 @@ fn change_row(r: &Row<'_>) -> code_sql::Result<Change> {
         ended_by: r.get(28)?,
         auto_land_by: r.get(29)?,
         land_method: r.get(32)?,
+        assignee_id: r.get(33)?,
+        assignee: None,
         auto_land: r.get::<_, Option<String>>(30)?.map(|by| crate::model::AutoLand { by }),
         queue: None,
         blockers: Vec::new(),
@@ -741,6 +747,8 @@ const COLUMNS: &[(&str, &str, &str)] = &[
     ("changes", "base_branch", "TEXT"),
     // How landing a change lands it (`squash`; none: its commits, rebased).
     ("changes", "land_method", "TEXT"),
+    // The person who answers for a change (an owner id; GitHub's assignee).
+    ("changes", "assignee", "TEXT"),
 ];
 
 /// An owner token as a request resolves it.
@@ -1441,6 +1449,13 @@ impl Db {
                  AND LOWER(rr.reviewer_name) = LOWER(?) AND rr.reviewer_app = '' AND rr.done_at IS NULL AND rr.head = changes.head)",
             );
             args.extend([text(kind), text(name)]);
+        }
+        if let Some(name) = f.assignee {
+            sql.push_str(" AND assignee IN (SELECT id FROM owners WHERE LOWER(name) = LOWER(?))");
+            args.push(text(name));
+        }
+        if f.unassigned {
+            sql.push_str(" AND assignee IS NULL");
         }
         if let Some(draft) = f.draft {
             sql.push_str(" AND draft = ?");
