@@ -920,6 +920,7 @@ type Environment = EnvironmentSummary & {
   attack_mode?: { per_minute: number; minutes: number }; // when attack mode goes on by itself
   challenge_until?: number;   // attack mode is on until then (unix ms): every request without a pass gets the challenge
   held?: true;                // a person holds its deploys (`PUT … {held: true}`): automation builds to ready, a person puts it live
+  held_why?: string;          // deploys held because a link made this environment protected after its maker (a project's developer, who may not deploy it now) deployed it: "needs an admin to redeploy after a link made this environment protected"; its running instances are kept, and nothing of that deployment starts with the environment's variables until an admin redeploys (one deployed while the environment was protected already is never held; docs/members.md)
   held_after?: string;        // deploys held after this rollback: pushes, CI waits, deploy hooks (409) and tag moves aren't put live until a person deploys, redeploys or promotes, or PUTs held: false; a secrets redeploy (the live image again) still runs
   pages?: { error?: string; maintenance?: string }; // its own pages (absent: roll's): error for the 502/503/504 while it can't answer or wake, maintenance while in maintenance
   allow_ips: { cidr: string; description?: string }[]; // only these networks get in through its public names ([]: anyone)

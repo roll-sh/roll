@@ -507,8 +507,14 @@ impl World {
     /// killed rolld's containers do) and a new one opens the same store and runtime, adopting
     /// what it finds.
     async fn restart(&mut self) {
+        self.restart_with(|_| {}).await;
+    }
+
+    /// [`World::restart`], with `before` done to the new `Apps` before it starts (what rolld sets
+    /// up once, such as who may still make what they made).
+    async fn restart_with(&mut self, before: impl FnOnce(&Arc<Apps>)) {
         self.apps.shutdown().await;
-        let apps = open_apps(self._dir.path(), self.cfg.clone(), self.objects, self.fake.clone(), self.code.clone(), self.dns.clone(), self.tls.clone(), self.ws.clone(), |_| {});
+        let apps = open_apps(self._dir.path(), self.cfg.clone(), self.objects, self.fake.clone(), self.code.clone(), self.dns.clone(), self.tls.clone(), self.ws.clone(), |_| {}, before);
         (self.api, self.public) = (apps_control::api::router(apps.clone()), apps_control::public::router(apps.clone()));
         self.apps = apps;
     }
@@ -576,13 +582,13 @@ async fn world_full(setup: impl FnOnce(&mut AppsConfig), objects: bool, deps_set
     cfg.otlp_base = Some("http://127.0.0.1:7070".into());
     cfg.allow_private = true;
     setup(&mut cfg);
-    let apps = open_apps(dir.path(), cfg.clone(), objects, fake.clone(), code.clone(), dns.clone(), tls.clone(), ws.clone(), deps_setup);
+    let apps = open_apps(dir.path(), cfg.clone(), objects, fake.clone(), code.clone(), dns.clone(), tls.clone(), ws.clone(), deps_setup, |_| {});
     World { api: apps_control::api::router(apps.clone()), public: apps_control::public::router(apps.clone()), apps, fake, code, dns, tls, project, ws, cfg, objects, _dir: dir }
 }
 
 /// An `Apps` on the store in `dir`, started.
 #[allow(clippy::too_many_arguments)]
-fn open_apps(dir: &std::path::Path, cfg: AppsConfig, objects: bool, fake: Arc<Fake>, code: Arc<FakeCode>, dns: Arc<StaticDns>, tls: Arc<FakeTls>, ws: Arc<roll_workspace::Workspace>, deps_setup: impl FnOnce(&mut Deps)) -> Arc<Apps> {
+fn open_apps(dir: &std::path::Path, cfg: AppsConfig, objects: bool, fake: Arc<Fake>, code: Arc<FakeCode>, dns: Arc<StaticDns>, tls: Arc<FakeTls>, ws: Arc<roll_workspace::Workspace>, deps_setup: impl FnOnce(&mut Deps), before: impl FnOnce(&Arc<Apps>)) -> Arc<Apps> {
     let db = code_sql::Db::open_sqlite(&dir.join("apps.db"), code_sql::SqliteOptions { readers: 2, cache_kib: 1024 }).unwrap();
     let store = Store::new(db, Sealer::new("0123456789abcdef0123456789abcdef").unwrap()).unwrap();
     let cluster = roll_cluster::Cluster::join(Box::new(roll_cluster::Memory::solo()), roll_cluster::ClusterConfig::new("n1", "http://127.0.0.1:1", b"0123456789abcdef".to_vec())).unwrap();
@@ -600,6 +606,7 @@ fn open_apps(dir: &std::path::Path, cfg: AppsConfig, objects: bool, fake: Arc<Fa
     };
     deps_setup(&mut deps);
     let apps = Apps::new(cfg, store, deps);
+    before(&apps);
     apps.start();
     apps
 }
@@ -15243,4 +15250,99 @@ async fn only_the_mcp_gateway_changes_the_mcp_environment() {
     assert_eq!(call(&w.api, "PATCH", &format!("/v1/apps/services/{web}"), Some(json!({ "name": "mcp-web" }))).await.0, StatusCode::FORBIDDEN);
     // Removing it stays open.
     assert_eq!(call(&w.api, "DELETE", &format!("/v1/apps/services/{id}"), None).await.0, StatusCode::NO_CONTENT);
+}
+
+/// Link makers for the held deployments' tests: every person may deploy but `cannot`.
+struct DeploysBut(&'static str);
+
+#[async_trait]
+impl apps_control::integrations::LinkMakers for DeploysBut {
+    async fn reaches(&self, _: &apps_control::integrations::Acting, _: &str, _: &str, _: &str) -> bool {
+        true
+    }
+    async fn deploys(&self, person: &str, _: &str, _: &str) -> bool {
+        person != self.0
+    }
+}
+
+/// `user` deploys `env` of `service` (rolld's gate put their session on the request), and the
+/// deployment settles.
+async fn person_deploys(w: &World, service: &str, env: &str, user: &str) -> String {
+    let mut req = Request::builder().method("POST").uri(format!("/v1/apps/services/{service}/environments/{env}/deploys")).header("content-type", "application/json").body(Body::from("{}")).unwrap();
+    req.extensions_mut().insert(roll_auth::SignedIn { user: user.into(), handle: user.into(), admin: false, code_owner: None, fresh_until: 0, session: format!("ses_{user}") });
+    let resp = w.api.clone().oneshot(req).await.unwrap();
+    let st = resp.status();
+    let d: Value = serde_json::from_slice(&resp.into_body().collect().await.unwrap().to_bytes()).unwrap();
+    assert_eq!(st, StatusCode::ACCEPTED, "{d}");
+    let id = d["id"].as_str().unwrap().to_string();
+    settled(w, service, env, &id).await;
+    id
+}
+
+/// After a restart: the environment's live state once the restarted node owns the service again.
+async fn loaded_again(w: &World, service: &str, env: &str) -> Arc<apps_control::live::EnvLive> {
+    let deadline = Instant::now() + Duration::from_secs(30);
+    loop {
+        match w.apps.load_live(service, env).await {
+            Ok(live) if live.template().is_some() => return live,
+            Ok(_) => assert!(Instant::now() < deadline, "{env} has no template"),
+            Err(e) => assert!(Instant::now() < deadline, "{e}"),
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+}
+
+/// What a person deployed gets an environment's variables only while they may deploy it now
+/// (docs/members.md): a developer's deployment in staging, once a link to production's Postgres
+/// makes staging protected (no data of its own: production's links reach it), is held after a
+/// restart. Its running instance is kept, the environment says why, and nothing it starts (made
+/// of none of the environment's variables) can get DATABASE_URL.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_developers_deployment_is_held_once_a_link_makes_its_environment_protected() {
+    let mut w = world().await;
+    w.apps.set_link_makers(Arc::new(DeploysBut("usr_dev")));
+    // A floor, so the restarted node's keeper takes the service at once.
+    let (svc, _) = image_service(&w, "api", json!({"port": 80, "min_instances": 1})).await;
+    let id = svc["id"].as_str().unwrap().to_string();
+    let staging = format!("/v1/apps/services/{id}/environments/staging");
+    assert_eq!(call(&w.api, "PUT", &staging, Some(json!({}))).await.0, StatusCode::OK);
+    let d = person_deploys(&w, &id, "staging", "usr_dev").await;
+    let fake = w.fake.clone();
+    let running = || fake.instances(&id).into_iter().filter(|(_, dep, st)| *dep == d && *st == FakeState::Running).map(|(n, _, _)| n).collect::<Vec<_>>();
+    let before = running();
+    assert!(!before.is_empty(), "staging runs");
+    // An admin links production's Postgres: staging has no data of its own, so it's protected now.
+    assert_eq!(call(&w.api, "PUT", &format!("/v1/apps/services/{id}/links/postgres/main"), Some(json!({}))).await.0, StatusCode::OK);
+    w.restart_with(|a| a.set_link_makers(Arc::new(DeploysBut("usr_dev")))).await;
+    let live = loaded_again(&w, &id, "staging").await;
+    let tpl = live.template().unwrap();
+    assert!(tpl.held && tpl.deployment == d && !tpl.spec.vars.iter().any(|(k, _)| k == "DATABASE_URL"), "held, with none of staging's variables");
+    assert_eq!(running(), before, "the running instance is kept");
+    let (_, env) = call(&w.api, "GET", &staging, None).await;
+    assert_eq!(env["held_why"], "needs an admin to redeploy after a link made this environment protected", "{env}");
+    for (name, dep, _) in w.fake.instances(&id) {
+        if dep == d {
+            assert!(!w.fake.spec(&name).unwrap().vars.iter().any(|(k, _)| k == "DATABASE_URL"), "{name} got production's DATABASE_URL");
+        }
+    }
+}
+
+/// Only an environment that became protected after its person deployed it is held: production,
+/// deployed by an admin who was demoted since, goes on as before after a restart.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_demoted_admins_production_deployment_goes_on_after_a_restart() {
+    let mut w = world().await;
+    let (svc, _) = image_service(&w, "api", json!({"port": 80, "min_instances": 1})).await;
+    let id = svc["id"].as_str().unwrap().to_string();
+    let d = person_deploys(&w, &id, "production", "usr_admin").await;
+    assert_eq!(call(&w.api, "PUT", &format!("/v1/apps/services/{id}/links/postgres/main"), Some(json!({}))).await.0, StatusCode::OK);
+    // The admin is a developer now: they may not deploy production.
+    w.restart_with(|a| a.set_link_makers(Arc::new(DeploysBut("usr_admin")))).await;
+    let live = loaded_again(&w, &id, "production").await;
+    let tpl = live.template().unwrap();
+    assert!(!tpl.held && tpl.deployment == d, "production's deployment isn't held");
+    assert!(tpl.spec.vars.iter().any(|(k, _)| k == "DATABASE_URL"), "and gets its variables");
+    let (_, env) = call(&w.api, "GET", &format!("/v1/apps/services/{id}/environments/production"), None).await;
+    assert!(env["held_why"].is_null() && env["held_after"].is_null(), "{env}");
+    assert!(w.fake.instances(&id).iter().any(|(_, dep, st)| *dep == d && *st == FakeState::Running), "production runs");
 }

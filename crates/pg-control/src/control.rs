@@ -71,7 +71,14 @@ pub struct Control {
     touched: Mutex<HashMap<String, std::time::Instant>>,
     /// Whether an image runs a pooler, for images pinned by digest (which can't move).
     image_pools: Mutex<HashMap<String, bool>>,
+    /// Whether a project is at home in a workspace project ([`Control::set_homed`]): there its
+    /// owner role is a member's to hold, so the operator's SQL never runs as the superuser.
+    homed: std::sync::OnceLock<HomedFn>,
 }
+
+/// [`Control::set_homed`]'s answer: whether project `id` is at home in a workspace project (an
+/// error counts as yes).
+pub type HomedFn = Box<dyn Fn(&str) -> bool + Send + Sync>;
 
 /// A compute image's answers as learned from `image_id`: `None` when the decoy can't match them.
 struct Known {
@@ -138,6 +145,7 @@ impl Control {
             pooler_ready: Mutex::default(),
             touched: Mutex::default(),
             image_pools: Mutex::default(),
+            homed: std::sync::OnceLock::new(),
             config,
             store,
             driver,
@@ -172,12 +180,32 @@ impl Control {
         self.connections.lock().unwrap().get(endpoint_id).copied().unwrap_or(0)
     }
 
+    /// Tell the control plane which projects are at home in a workspace project (rolld, once the
+    /// workspace is open). A project there has members (docs/members.md), and a project admin
+    /// holds its owner role, which can plant what the superuser would run (a database's
+    /// `search_path`, a view's function, an `ENABLE ALWAYS` trigger): so its SQL from the operator
+    /// or a roll admin runs as the branch's own role ([`SqlAs::AppOwner`]), as on roll's hosted
+    /// fleet, never as the superuser. Set once; later calls are ignored.
+    pub fn set_homed(&self, f: HomedFn) {
+        let _ = self.homed.set(f);
+    }
+
+    /// Whether project `id` is at home in a workspace project ([`Control::set_homed`]); none set
+    /// (a control plane alone, its tests) is no.
+    pub fn is_homed(&self, id: &str) -> bool {
+        self.homed.get().is_some_and(|f| f(id))
+    }
+
     /// The endpoint's connection string as the project's superuser; where tenants never hold it
     /// ([`crate::Config::tenant_superuser`] off), only where the endpoint is (no role, no
     /// password), since the proxy refuses the superuser's logins: a branch's own role signs in
     /// with its `app_connection_uri`.
-    pub fn connection_uri(&self, project: &Project, endpoint_id: &str) -> String {
-        let login = if self.config.tenant_superuser { format!("{SUPERUSER}:{}@", project.password) } else { String::new() };
+    ///
+    /// The superuser's login is there only when `superuser` too: the caller decides it for whoever
+    /// asked (a person who isn't roll's admin never holds it: `api::superuser`), so there's no way
+    /// to the string without that decision.
+    pub fn connection_uri_as(&self, project: &Project, endpoint_id: &str, superuser: bool) -> String {
+        let login = if superuser && self.config.tenant_superuser { format!("{SUPERUSER}:{}@", project.password) } else { String::new() };
         match &self.config.public_domain {
             Some(domain) => format!("postgres://{login}{endpoint_id}.{domain}:{}/main?sslmode=require", self.config.public_port),
             None => format!("postgres://{login}{}:{}/main?options=endpoint%3D{endpoint_id}&sslmode=disable", self.config.public_host, self.config.public_port),
