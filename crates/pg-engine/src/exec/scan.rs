@@ -592,6 +592,49 @@ fn bounds_run(b: &IndexBounds) -> bool {
         || b.skip.as_ref().is_some_and(|sk| bounds_run(&sk.bounds))
 }
 
+/// A scan's keys that run something (`key_runs`) evaluated once, as PostgreSQL evaluates a
+/// run-time key once as its scan begins (ExecIndexEvalRuntimeKeys): the bounds with their values
+/// in place, and each key with its value, for the conditions the scan checks on its rows (which
+/// would run the key again on each). (`any` and a skip scan's keys as they were.) A key's error
+/// is the scan's as it begins, as PostgreSQL's run-time keys' is.
+fn bind_running(b: &IndexBounds, ctx: &ExecCtx) -> Result<(IndexBounds, Vec<(Expr, Expr)>)> {
+    let mut out = b.clone();
+    let mut done: Vec<(Expr, Expr)> = Vec::new();
+    let mut fix = |e: &mut Expr| -> Result<()> {
+        if !key_runs(e) {
+            return Ok(());
+        }
+        let v = match done.iter().find(|(k, _)| k.same_as(e)) {
+            Some((_, v)) => v.clone(),
+            None => {
+                let v = Expr::Const(eval(e, &[], ctx)?, e.ty());
+                done.push((e.clone(), v.clone()));
+                v
+            }
+        };
+        *e = v;
+        Ok(())
+    };
+    for e in &mut out.eq {
+        fix(e)?;
+    }
+    if let Some((e, _)) = &mut out.lower {
+        fix(e)?;
+    }
+    if let Some((e, _)) = &mut out.upper {
+        fix(e)?;
+    }
+    Ok((out, done))
+}
+
+/// `e` with each of `keys` (`bind_running`'s) in place as its value.
+fn with_values(e: &Expr, keys: &[(Expr, Expr)]) -> Expr {
+    e.clone().rewrite(&mut |x| match keys.iter().find(|(k, _)| k.same_as(&x)) {
+        Some((_, v)) => v.clone(),
+        None => x,
+    })
+}
+
 /// Whether one of a bitmap's index scans has a key that runs something (`key_runs`).
 fn bitmap_runs(q: &BitmapQual) -> bool {
     match q {
@@ -1345,7 +1388,7 @@ fn conjuncts(f: &Expr) -> Vec<&Expr> {
 fn implied_conjuncts(s: &ScanPlan) -> Option<Vec<bool>> {
     use crate::catalog::IndexKey;
     use crate::types::DataType as T;
-    let (Some(f), Some((ix, b)), Access::Index { quals, only: false, .. }) = (&s.filter, &s.index, &s.access) else {
+    let (Some(f), Some((ix, b)), Access::Index { quals, .. }) = (&s.filter, &s.index, &s.access) else {
         return None;
     };
     if ix.method != "btree"
@@ -2109,6 +2152,20 @@ fn bitmap_keys(t: &Arc<Table>, q: &BitmapQual, cols: Option<&[bool]>, kept: &mut
             bounds,
             ..
         } => {
+            // (Keys that run something: run once as the index scan begins, the rows checked with
+            // their values, `bind_running`.)
+            let (bound, bound_quals);
+            let (bounds, quals) = if bounds_run(bounds) {
+                let (b, keys) = bind_running(bounds, ctx)?;
+                bound = b;
+                bound_quals = quals
+                    .iter()
+                    .map(|q| crate::sql::plan::IndexQual { expr: with_values(&q.expr, &keys), orig: with_values(&q.orig, &keys), ..q.clone() })
+                    .collect::<Vec<_>>();
+                (&bound, &bound_quals[..])
+            } else {
+                (&**bounds, &quals[..])
+            };
             let ranges = ranges(t, index, bounds, ctx)?;
             if index.id != 0 && !locked_at_init(index) && predicate_locked(t, ctx) {
                 ssi_bitmap_index(t, index, bounds, quals, &ranges, ctx)?;

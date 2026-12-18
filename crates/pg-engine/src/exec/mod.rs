@@ -1770,6 +1770,13 @@ impl<'a> ExecCtx<'a> {
         row: &[Value],
         limit: Option<usize>,
     ) -> Result<Rc<Vec<Row>>> {
+        // A STABLE function's call with no argument from the row (a call the binder runs as a
+        // subquery, `Subquery::func`): run for every row it is evaluated for, as PostgreSQL's
+        // FuncExpr is, not once per statement like an uncorrelated sub-select's InitPlan. (A
+        // VOLATILE one has a parameter for it already; an IMMUTABLE one PostgreSQL folds once.)
+        if s.params.is_empty() && s.func == Some('s') {
+            return Ok(Rc::new(self.run_with_params(s, row, limit)?));
+        }
         // An initplan reading a CTE, inside a correlated subquery: the CTE may read the
         // outer row, so it is redone with it (its chgParam).
         fn reads_cte(p: &crate::sql::plan::Plan) -> bool {
