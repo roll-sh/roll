@@ -228,7 +228,7 @@ mod tests {
         let s = b"0123456789abcdef0123456789abcdef";
         for off in [-61_000i64, 61_000] {
             let ts = code_sql::now_ms() + off;
-            let sig = mac(s, "n1", ts, &Method::GET, "/p", "", "", "", "", "").finalize().into_bytes();
+            let sig = mac(s, "n1", ts, &Method::GET, "/p", "", "", "", "", "", "").finalize().into_bytes();
             let mut h = HeaderMap::new();
             h.insert(NODE_HEADER, HeaderValue::from_static("n1"));
             h.insert(TS_HEADER, HeaderValue::from(ts));

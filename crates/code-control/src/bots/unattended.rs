@@ -381,7 +381,11 @@ pub(crate) fn parks_on(c: &Conn<'_>, code: &Code, promised: &mut Promises, bot: 
         let p: Value = serde_json::from_str(&payload).unwrap_or_default();
         let approval = p["data"]["approval"].as_str().unwrap_or_default();
         let by = by.as_deref().unwrap_or(&t.principal);
-        match states.get(approval).map(String::as_str).filter(|_| p["data"]["for"] == PLATFORM) {
+        // Read again here: a yes can land between the read before this write and the write itself
+        // (a plain read, safe in a write that may run again); what was read before is the fallback.
+        let fresh = code.platform.get().and_then(|p| p.approval(approval)).and_then(|a| a["state"].as_str().map(str::to_string));
+        let state = fresh.or_else(|| states.get(approval).cloned());
+        match state.as_deref().filter(|_| p["data"]["for"] == PLATFORM) {
             Some("approved") => kept.extend(resume(c, code, promised, bot, &t, &id, &p, by)?),
             Some("denied") => declined(c, code, &t.id, &p, by)?,
             _ => {}

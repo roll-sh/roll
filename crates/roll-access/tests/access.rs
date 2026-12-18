@@ -6882,3 +6882,19 @@ async fn a_routines_turn_deploys_staging_on_its_standing_approval_only() {
     let (s, v) = d.tool_call(&t2, "apps_deploy", true, Method::POST, staging, json!({})).await;
     assert_eq!((s, v["code"].as_str()), (StatusCode::FORBIDDEN, Some("approval_pending")), "no standing approval: {v}");
 }
+
+/// docs/mcp.md, "A service's own deploy", on a fleet: roll apps' owner node gets the pin the
+/// first node's gate checked only from that node's signed hop (`roll_cluster::Pin`), never from a
+/// client's header, and decides the forward without asking again.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_own_deploys_pin_reaches_the_owner_only_through_a_signed_hop() {
+    let d = Daemon::new(0);
+    let (token, grant) = d.token(json!([{ "product": "apps", "resources": [{ "id": "svc_web" }], "actions": { "write": "allow" } }]), json!({})).await;
+    let path = "/v1/apps/services/svc_web/environments/staging/deploys";
+    let hop = |pin: Option<&str>| Some(roll_cluster::Forwarded { node: "n1".into(), hops: 1, client: None, decided: Some(grant.clone()), acting: None, mark: None, pin: pin.map(String::from) });
+    let forged = [(roll_auth::OWN_DEPLOY_HEADER, "evil999 dep_x")];
+    let (s, v) = d.raw(&token, Method::POST, path, Body::from("{}"), &forged, hop(Some("abc123 dep_1"))).await;
+    assert_eq!((s, v["pin"].as_str()), (StatusCode::ACCEPTED, Some("abc123 dep_1")), "the signed hop's pin, not the header: {v}");
+    let (s, v) = d.raw(&token, Method::POST, path, Body::from("{}"), &forged, hop(None)).await;
+    assert_eq!((s, v["pin"].clone()), (StatusCode::ACCEPTED, Value::Null), "a client's pin never reaches roll apps: {v}");
+}

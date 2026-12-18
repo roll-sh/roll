@@ -4445,6 +4445,10 @@ struct Platform {
     pending: Mutex<BTreeMap<String, Vec<Value>>>,
     /// Approvals that need a second person's yes: one yes leaves them pending.
     two_people: Mutex<Vec<String>>,
+    /// Approvals whose second person says yes once roll code has read them pending (a yes
+    /// landing between a turn's end's read and its write).
+    yes_after_a_read: Mutex<Vec<String>>,
+    reads: Mutex<BTreeMap<String, usize>>,
 }
 
 #[async_trait::async_trait]
@@ -4508,6 +4512,17 @@ impl code_control::Platform for Platform {
         Ok(self.approval(id).unwrap())
     }
     fn approval(&self, id: &str) -> Option<Value> {
+        let read = {
+            let mut r = self.reads.lock().unwrap();
+            let n = r.entry(id.to_string()).or_insert(0);
+            *n += 1;
+            *n
+        };
+        // Read 1 and 2 are Ana's answer (the decision's own answer, then the card's), 3 the
+        // run's end before its write: the second yes lands just after it.
+        if read == 4 && self.yes_after_a_read.lock().unwrap().iter().any(|x| x == id) {
+            self.decided.lock().unwrap().push((id.into(), true, "usr_bo".into()));
+        }
         let d = self.decided.lock().unwrap();
         let yes = d.iter().filter(|(a, y, _)| a == id && *y).count();
         let state = if d.iter().any(|(a, y, _)| a == id && !*y) {
@@ -4840,6 +4855,24 @@ async fn parked_asks_follow_roll_access() {
     w.routine_until(&id, "declined", |r| r["note"].as_str().is_some_and(|n| n.starts_with("@ana declined"))).await;
     tokio::time::sleep(std::time::Duration::from_millis(300)).await;
     assert_eq!(home.sent("bot.start").len(), 3, "a no runs nothing");
+    // A two-person ask Ana said yes to while the run went on, whose second yes lands between the
+    // read before the run's end and the end's own write: the end reads it again, and carries on.
+    let (_, t) = w.as_person("ana", "POST", &format!("{path}/{id}/run"), Some(json!({ "key": "now-2" }))).await;
+    assert!(t["id"].is_string(), "{t}");
+    let (_, start) = home.nth("bot.start", 4).await;
+    let (_, _, _, _, token) = started(&(String::new(), start));
+    let grant4 = p.minted.lock().unwrap()[3].grant.clone();
+    p.two_people.lock().unwrap().push("apr_d".into());
+    p.yes_after_a_read.lock().unwrap().push("apr_d".into());
+    w.a.code.platform_asked(&ask("apr_d", &grant4, "deploy web to staging tonight"));
+    let v = w.chat_until("ana", "the fourth card", |v| v["requests"].as_array().unwrap().iter().any(|r| r["state"] == "open")).await;
+    let card4 = v["requests"].as_array().unwrap().iter().find(|r| r["state"] == "open").unwrap()["id"].as_str().unwrap().to_string();
+    let (s, _) = w.as_person("ana", "POST", &format!("/v1/code/agents/acme/bots/requests/{card4}/answer"), Some(json!({ "option": "approve" }))).await;
+    assert_eq!(s, StatusCode::OK);
+    assert_eq!(w.report(&chat, &token, json!({ "status": "done", "summary": "Stopping." })).await, StatusCode::NO_CONTENT);
+    let (_, start) = home.nth("bot.start", 5).await;
+    let Command::BotStart { prompt, .. } = &start else { panic!() };
+    assert!(prompt.contains("approval apr_d"), "{prompt}");
 }
 
 // ── where things go, and the person's own profile (docs/code/bots.md §4.5, §7.9) ──

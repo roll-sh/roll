@@ -1509,10 +1509,16 @@ async fn judge(mut ctx: Ctx, req: Request, next: Next, j: Judge) -> Response {
     // A service's own deploy (docs/mcp.md, "Flow guard"): checked once, and what was checked (the
     // head and the live deployment) pinned for roll apps, which refuses the deploy if either moved.
     // A pin from anywhere else never reaches the product.
+    // On the service's owner, a forward from the node that checked carries the pin signed
+    // (`roll_cluster::Pin`): roll apps gets it there too, and a client's header never.
     parts.headers.remove(roll_auth::OWN_DEPLOY_HEADER);
     let own_pin = if row.own_deploy && ctx.mcp.is_some() { own_deploy(&access, &params, json_body.as_ref()).await } else { None };
-    if let Some(pin) = own_pin.as_ref().and_then(|p| axum::http::HeaderValue::from_str(p).ok()) {
-        parts.headers.insert(roll_auth::OWN_DEPLOY_HEADER, pin);
+    let hop_pin = parts.extensions.get::<roll_cluster::Forwarded>().filter(|_| row.own_deploy).and_then(|f| f.pin.clone());
+    if let Some(pin) = own_pin.clone().or(hop_pin)
+        && let Ok(v) = axum::http::HeaderValue::from_str(&pin)
+    {
+        parts.headers.insert(roll_auth::OWN_DEPLOY_HEADER, v);
+        parts.extensions.insert(roll_cluster::Pin(pin));
     }
     let mut flow: Option<(String, String)> = None;
     let mut passed: Option<roll_auth::Approved> = None;
