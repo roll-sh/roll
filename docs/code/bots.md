@@ -1252,10 +1252,12 @@ Redis its work needs. Beside roll code's MCP server (`roll`), a turn gets roll's
   is off, when the deployment runs none of its products, or when the person has no roll account.
 - **Always a person's, never the operator's by default.** A signed-in admin acts as the operator
   in roll code (`Caller::Admin`), so a turn an admin asked for records the admin's own owner
-  (`bot_turn_people`, written by `mcp_flow::hand` from the request's `SignedIn`, carried on by
-  `hand_on` to routines' turns and carry-ons, and read for a failed check's turn from the session's
-  latest): its grant is theirs, re-checked on every request (an admin demoted is decided as a
-  member from then on). A turn whose principal is still the bare operator (`roll`) gets no platform,
+  (`bot_turn_people`, written by `mcp_flow::hand` from the request's `SignedIn`; carried in the
+  same write to a routine's turns (`ChatAsk::from`), a carry-on, a teammate's turn an exchange
+  starts and the replies that come back (`mcp_flow::copy_person`); read for a failed check's turn
+  from the session's latest). It comes first, before the turn's principal (an admin's ask records
+  the bot's maker or the operator there): its grant is theirs, re-checked on every request (an
+  admin demoted is decided as a member from then on). A turn whose principal is still the bare operator (`roll`) gets no platform,
   except when the operator's own token asked and waits on it.
 - **A workload grant**: out of the token list, the checkup and the tokens' caps (a turn's grant
   isn't a token anyone keeps), it makes no token, exchanges none, asks for no access of its own and
@@ -1370,9 +1372,10 @@ database. Each write is idempotent (a mark only moves later), so a mark written 
 nothing.
 
 **An `ask` is a card.** roll-access's `ask` is unchanged: the request waits up to its wait, then
-answers `approval_pending` with the approval. The card shows what the call is bound to as the
-approvals page does: its summary, why the flow guard asked (when it did), and the request's body
-with its secrets redacted by roll-access (`args`, fenced as the bot's words). roll-access tells roll code of every new approval
+answers `approval_pending` with the approval. The card shows what the call is bound to: its summary,
+why the flow guard asked (when it did), and the request's body as an approval leaves roll
+(`roll_access::outward`, as a chat card's: secrets redacted, and a field that can hold a value only
+as its length), fenced as the bot's words. roll-access tells roll code of every new approval
 (`GrantEvents::asked`, beside the mail and the chat post); the one whose grant is a turn's opens a
 request in the turn's session (`bot_requests`, kind `approval`, `data.for = "platform"`,
 `data.approval = "apr_…"`, for the turn's person, its deadline the approval's own, `decline` on
@@ -1405,7 +1408,7 @@ on the project's canvas (`/dashboard/projects/{project}?resource={kind}:{id}`). 
 only while it's safe (`platform::undoable`): within 24 hours of the create, where the product has a
 delete route for it (the create's path plus the id, which the catalogue calls a `delete`), and while
 nothing uses it (no service links it by its id or name, a project holds nothing on its canvas;
-`Platform::in_use`, in use when it can't be told). Products delete what's linked without asking, so
+`Platform::in_use`, in use when it can't be told, a product roll can't ask about included). Products delete what's linked without asking, so
 roll asks first. Undo is then the person's own delete as them (`Code::as_person`): their rights
 decide, and a gone one is undone. The dashboard asks before it sends.
 

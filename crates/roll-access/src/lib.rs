@@ -626,7 +626,7 @@ pub fn mail_name(name: &str) -> String {
 
 /// An approval as it leaves roll (a chat card): its route's body fields that can hold a value
 /// (`catalog::Row::redacts_body`) only as their length. The dashboard reads it whole.
-fn outward(mut a: store::Approval) -> store::Approval {
+pub fn outward(mut a: store::Approval) -> store::Approval {
     redact::outward(&a.method, &a.route, &a.path, &mut a.args);
     a
 }

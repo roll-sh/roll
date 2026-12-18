@@ -453,11 +453,12 @@ impl Code {
             message: &s.message,
             model: bot.model.clone(),
             key,
+            // What the token that made or changed it had read, while it lasts, and the person it was
+            // made for, in the turn's own write (crate::mcp_flow::hand_on).
+            from: Some(&s.id),
         };
         let sent = chat_send(self, &ask)?;
         if sent.new {
-            // What the token that made or changed it had read, while it lasts (crate::mcp_flow::hand).
-            self.db.sql().write(|c| crate::mcp_flow::hand_on(c, &s.id, &sent.turn))?;
             self.db.sql().execute("UPDATE bot_schedules SET last_at = ?, last_session = ?, note = NULL WHERE id = ?", params![now(), sent.session, s.id])?;
             // A one-off has run: it turns itself off, saying so (no second scheduler: its cron line
             // names its minute, and this is its only firing).

@@ -280,7 +280,7 @@ pub(crate) fn hand(c: &Conn<'_>, id: &str) -> code_sql::Result<()> {
 /// What `from` holds, handed on to `to`: a routine's marks to the turn it asks; a turn's, and its
 /// token's, to the turn that carries it on.
 pub(crate) fn hand_on(c: &Conn<'_>, from: &str, to: &str) -> code_sql::Result<()> {
-    c.execute("INSERT INTO bot_turn_people (id, person) SELECT ?, person FROM bot_turn_people WHERE id = ? ON CONFLICT (id) DO NOTHING", params![to, from])?;
+    copy_person(c, from, to)?;
     let mut m = Marks::read(c, Table::Handed, from)?;
     for hash in c.query("SELECT hash FROM owner_tokens WHERE turn_id = ?", [from], |r| r.get::<_, String>(0))? {
         m.merge(&Marks::read(c, Table::Token, &hash)?);
@@ -296,6 +296,13 @@ fn give(c: &Conn<'_>, id: &str, m: &Marks) -> code_sql::Result<()> {
     }
     // A running turn's grant on roll's platform gets them too, once this write is in.
     crate::bots::platform::handed(c, id)
+}
+
+/// Inside a write: the person `from` (a turn, a routine) was asked for is `to`'s too (§5.14): a
+/// teammate's turn, a routine's turn, a carry-on works for the same person on roll's platform.
+pub(crate) fn copy_person(c: &Conn<'_>, from: &str, to: &str) -> code_sql::Result<()> {
+    c.execute("INSERT INTO bot_turn_people (id, person) SELECT ?, person FROM bot_turn_people WHERE id = ? ON CONFLICT (id) DO NOTHING", params![to, from])?;
+    Ok(())
 }
 
 /// A token's live marks: each one's time and what set it (`untrusted`, `private`).

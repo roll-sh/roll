@@ -68,7 +68,8 @@ impl code_control::Platform for BotPlatform {
             "search" => "search",
             "tasks" => "tasks",
             "apps" => "service",
-            _ => return false,
+            // A product roll can't tell about: in use (no Undo).
+            _ => return true,
         };
         let Some(apps) = &self.apps else { return false };
         let Ok(kind) = apps_control::model::LinkKind::parse(link) else { return true };
@@ -174,7 +175,9 @@ pub struct BotGrantEvents(pub Weak<code_control::Code>);
 impl roll_access::turns::GrantEvents for BotGrantEvents {
     fn asked(&self, approval: &roll_access::store::Approval) {
         let Some(code) = self.0.upgrade() else { return };
-        let Ok(v) = serde_json::to_value(approval) else { return };
+        // As it leaves roll (a card in a chat, as a chat approval's): a body field that can hold a
+        // value only as its length.
+        let Ok(v) = serde_json::to_value(roll_access::outward(approval.clone())) else { return };
         tokio::task::spawn_blocking(move || code.platform_asked(&v));
     }
 

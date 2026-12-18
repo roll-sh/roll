@@ -233,11 +233,13 @@ pub(crate) struct Plan {
 /// latest one's). `Some(OPERATOR)` only for the operator's own token asking in an attended turn;
 /// `None`: no person to act as, and no platform.
 fn person_of(code: &Code, t: &super::turn::TurnRow) -> Option<String> {
-    if t.principal != super::OPERATOR {
+    let sql = code.db.sql();
+    // First the person it was asked for: a signed-in admin's ask records the bot's maker, or the
+    // operator, as its principal (`sessions::asker`), never the admin.
+    let mine: Option<String> = sql.query_row("SELECT person FROM bot_turn_people WHERE id = ?", [t.id.as_str()], |r| r.get(0)).optional().ok().flatten();
+    if mine.is_none() && t.principal != super::OPERATOR {
         return Some(t.principal.clone());
     }
-    let sql = code.db.sql();
-    let mine: Option<String> = sql.query_row("SELECT person FROM bot_turn_people WHERE id = ?", [t.id.as_str()], |r| r.get(0)).optional().ok().flatten();
     let found = mine.or_else(|| {
         (t.origin == "check")
             .then(|| {
@@ -386,15 +388,11 @@ pub(crate) async fn start(code: &Arc<Code>, plan: &Plan, bot: &BotRow, t: &super
     };
     p.mark(&grant, untrusted.as_ref().map(|(_, w)| w.as_str()), private.as_ref().map(|(_, w)| w.as_str()));
     // Earlier turns' grants of the same person in this conversation (never another person's).
-    let earlier: Vec<String> = code
-        .db
-        .sql()
-        .query(
-            "SELECT grant_id FROM bot_platform_grants WHERE session_id = ? AND turn_id <> ? AND account IS ?",
-            params![session, turn, plan.account],
-            |r| r.get(0),
-        )
-        .unwrap_or_default();
+    let earlier: Vec<String> = match &plan.account {
+        Some(a) => code.db.sql().query("SELECT grant_id FROM bot_platform_grants WHERE session_id = ? AND turn_id <> ? AND account = ?", params![session, turn, a], |r| r.get(0)),
+        None => code.db.sql().query("SELECT grant_id FROM bot_platform_grants WHERE session_id = ? AND turn_id <> ? AND account IS NULL", params![session, turn], |r| r.get(0)),
+    }
+    .unwrap_or_default();
     let recorded = code.db.sql().execute(
         "INSERT INTO bot_platform_grants (grant_id, turn_id, session_id, bot_id, account, products, projects, untrusted, project, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
         params![grant, turn, session, bot.id, plan.account, json!(plan.products).to_string(), projects.as_ref().map(|l| json!(l).to_string()), untrusted.is_some() as i64, plan.home.as_ref().map(|h| h.0.clone()), now()],
