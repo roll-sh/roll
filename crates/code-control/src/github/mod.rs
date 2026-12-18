@@ -298,6 +298,7 @@ pub fn enable(code: &Arc<Code>, config: AppConfig, opts: Options) -> anyhow::Res
     code.db.sql().ensure_schema(people::SCHEMA)?;
     // A trip a bot's card started (docs/code/bots.md §4.6): newer than the table.
     code.db.sql().add_column("github_oauth_states", "request_id", "TEXT")?;
+    code.db.sql().add_column("github_oauth_states", "started_by", "TEXT")?;
     let client = GitHub::with_options(config.clone(), opts.client.clone())?;
     let hub = Arc::new(Hub {
         client,
