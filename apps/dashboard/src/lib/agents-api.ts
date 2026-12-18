@@ -2045,7 +2045,9 @@ export type StreamEvent =
    * `bots-api.ts`, upserted by `id` (`{id, bot, deleted: true}` once removed). No cursor; the newest
    * `updated_at` wins.
    */
-  | { type: "bot_routine"; routine: Record<string, unknown> };
+  | { type: "bot_routine"; routine: Record<string, unknown> }
+  /** The signed-in person's own profile changed (bots.md §7.9): the whole `Profile` of `bots-api.ts`, only on their own owner's stream. No cursor. */
+  | { type: "profile"; profile: Record<string, unknown> };
 
 /** `GET`/`PUT /v1/code/agents/{owner}/canvas`: the canvas as the owner arranged it (opaque here). */
 export interface SavedCanvas {
@@ -3200,6 +3202,7 @@ export const streamEventD: Decoder<StreamEvent> = tagged("type", {
   bot: obj<{ bot: Record<string, unknown> }>({ bot: jsonObjectD }),
   bot_request: obj<{ item: Record<string, unknown> }>({ item: jsonObjectD }),
   bot_routine: obj<{ routine: Record<string, unknown> }>({ routine: jsonObjectD }),
+  profile: obj<{ profile: Record<string, unknown> }>({ profile: jsonObjectD }),
 } satisfies Record<StreamEvent["type"], Decoder<object>>);
 
 /** The canvas document: any JSON object (the canvas parses it), kept whole. */

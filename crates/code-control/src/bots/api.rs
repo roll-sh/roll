@@ -54,6 +54,7 @@ pub(crate) fn routes() -> Router<Arc<Code>> {
         .merge(super::goals::routes())
         .merge(super::memory::routes())
         .merge(super::pool::routes())
+        .merge(super::profile::routes())
         .merge(super::requests::routes())
         .merge(super::schedules::routes())
         .merge(super::settings::routes())
@@ -598,6 +599,9 @@ fn session_page_json(code: &Code, caller: &Caller, b: &BotRow, s: &SessionRow, p
         v["fresh"] = parse_json(&s.fresh, json!([]));
         v["read_at"] = json!(s.read_at);
         v["summary"] = chat_summary(code, s)?;
+        // Where its things go, once its person said (§4.5).
+        let space: Option<String> = code.db.sql().query_row("SELECT space FROM bot_sessions WHERE id = ?", [s.id.as_str()], |r| r.get(0)).optional()?.flatten();
+        v["space"] = super::place::session_space(code, space.as_deref());
     }
     Ok(Some(v))
 }
@@ -1024,7 +1028,10 @@ fn access_json(code: &Code, caller: &Caller, bot_id: &str) -> Result<Vec<Value>>
             let Some(cap) = me.repos.get(&id) else { continue };
             permission = permission.min(*cap);
         }
-        if let Some(r) = code.db.repo_by_id(&id)? {
+        // Only repos the caller can read: a private repo's name is its readers'.
+        if let Some(r) = code.db.repo_by_id(&id)?
+            && code.readable(caller, &r.owner, &r.name).is_ok()
+        {
             access.push(json!({ "repo": r.full_name(), "level": level_name(permission) }));
         }
     }

@@ -427,6 +427,10 @@ pub(crate) fn request_json(code: &Code, r: &RequestRow) -> Value {
         if sandbox.is_some() {
             v["sandbox"] = a["sandbox"].clone();
         }
+        // What a placement card's answer came to (§4.5): `{made}` or `{error}`.
+        if p["data"]["for"] == "place" && !a["place"].is_null() {
+            v["place"] = a["place"].clone();
+        }
         if r.kind == "question" && thread_request.is_none() {
             v["turn"] = json!(r.answer_turn);
         }
@@ -437,6 +441,8 @@ pub(crate) fn request_json(code: &Code, r: &RequestRow) -> Value {
     });
     json!({
         "id": r.id, "session": r.session, "turn": r.turn, "kind": r.kind, "thread_request": thread_request, "manage": super::manage::manage_json(code, &p["data"]),
+        "place": super::place::place_json(&p["data"]), "profile_secret": super::profile::secret_json(&p["data"]),
+        "profile_confirm": super::profile::confirm_json(&p["data"]),
         "sandbox": sandbox, "platform": platform, "for_user": r.for_user.as_deref().map(|u| code.owner_name_of(u)),
         "title": p["title"].as_str().unwrap_or_default(), "body": p["body"].as_str().unwrap_or_default(), "options": options,
         "state": r.shown_state(), "answer": answer, "parked": p["data"]["parked"] == true,
@@ -579,18 +585,26 @@ async fn answer(State(code): State<Arc<Code>>, caller: Caller, via: Via, Path((o
     let mut platform_state: Option<String> = None;
     if r.kind == "approval" && r.payload["data"]["for"] == "platform" {
         let Some(approval) = r.payload["data"]["approval"].as_str() else { return Err(not_found()) };
-        match option.as_deref() {
-            Some(o @ ("approve" | "decline")) => {
-                if r.shown_state() != "open" {
-                    return Err(Error::Coded(409, "answered", "This request was answered already.".into()));
-                }
-                super::platform::decide(&code, approval, o == "approve", &me)?;
-                // What roll-access says now (`approved`, or still `pending` for another person's
-                // yes): a turn that ended on it carries on only once it's approved (§5.12).
-                platform_state = code.platform.get().and_then(|p| p.approval(approval)).and_then(|a| a["state"].as_str().map(str::to_string));
-            }
-            _ => return Err(Error::Coded(400, "bad_option", "Approve it or decline it.".into())),
+        // A crossing's card (§4.5) is answered `space:<owner>` or `decline`, as a placement card is.
+        let yes = match option.as_deref() {
+            Some("decline") => false,
+            Some(o) if options.iter().any(|x| x == o) && (o == "approve" || o.starts_with("space:")) => true,
+            _ => return Err(Error::Coded(400, "bad_option", "Pick one of the card's answers.".into())),
+        };
+        if r.shown_state() != "open" {
+            return Err(Error::Coded(409, "answered", "This request was answered already.".into()));
         }
+        if yes {
+            super::platform::check_crossing(&code, &bot.id, &r.payload["data"])?;
+        }
+        super::platform::decide(&code, approval, yes, &me)?;
+        // What roll-access says now (`approved`, or still `pending` for another person's yes): a
+        // turn that ended on it carries on only once it's approved (§5.12).
+        platform_state = code.platform.get().and_then(|p| p.approval(approval)).and_then(|a| a["state"].as_str().map(str::to_string));
+    }
+    // A profile secret's card is `saved` only once the key is in the person's own project (§7.9).
+    if r.kind == "approval" && r.payload["data"]["for"] == "profile_secret" && option.as_deref() == Some("saved") {
+        super::profile::check_saved(&code, r.for_user.as_deref().unwrap_or(&me), &r.payload["data"]).await?;
     }
     // The provider's own question goes to the thread, not to a new turn.
     if r.payload["data"]["for"] == "thread" {
@@ -692,7 +706,9 @@ async fn answer(State(code): State<Arc<Code>>, caller: Caller, via: Via, Path((o
             // A platform card's answer was decided in roll-access above: the bot's call (waiting, or
             // sent again) runs or is refused there. A turn that ended is carried on by its own
             // owner (§5.12, "Parked asks": after this match, a parked turn's yes carries it on).
-            ("approval", "manage" | "sandbox" | "platform") => {}
+            // A bot's write to the person's profile (§7.9): kept or dropped in this same write.
+            ("approval", "profile_confirm") => super::profile::answer_confirm(c, cur.for_user.as_deref().unwrap_or(&me), &cur.payload["data"], option.as_deref())?,
+            ("approval", "manage" | "sandbox" | "place" | "profile_secret" | "platform") => {}
             // A question, or a bot that's stuck: the answer's words are the session's next turn.
             _ => {
                 let words = text.clone().or(option.clone()).unwrap_or_default();
@@ -708,7 +724,7 @@ async fn answer(State(code): State<Arc<Code>>, caller: Caller, via: Via, Path((o
                         return Err(not_found());
                     }
                     let ask =
-                        ChatAsk { bot: &bot, person: &subject, asked_by: Some(&author), principal: &author, attended: true, direct: true, origin: "chat", message: &words, model: bot.model.clone(), key: &key, routine: None };
+                        ChatAsk { bot: &bot, person: &subject, asked_by: Some(&author), principal: &author, attended: true, direct: true, origin: "chat", message: &words, model: bot.model.clone(), key: &key, from: None, routine: None };
                     let (_, event) = queue_chat_turn(c, &mut promised, &cur.session, false, &ask)?;
                     kept.extend(event);
                 } else {
@@ -749,6 +765,22 @@ async fn answer(State(code): State<Arc<Code>>, caller: Caller, via: Via, Path((o
     // A bot's change that waited for the person (§4.4): theirs to make now, through its route.
     if !expired && r.kind == "approval" && r.payload["data"]["for"] == "manage" && option.as_deref() == Some("approve") {
         super::manage::approved(&code, &caller, &r.payload["data"]).await?;
+    }
+    if !expired && r.kind == "approval" && r.payload["data"]["for"] == "profile_confirm" {
+        super::profile::push(&code, r.for_user.as_deref().unwrap_or(&me));
+    }
+    // A placement card (§4.5): made where the person chose, as them. The card keeps what it came to
+    // (`answer.place`: what was made, or why nothing was), and the chat's place is set only when
+    // something was made.
+    if !expired && r.kind == "approval" && r.payload["data"]["for"] == "place"
+        && let Some(opt) = option.as_deref().filter(|o| o.starts_with("space:"))
+    {
+        let outcome = match super::place::approved(&code, &caller, &r.session, &r.payload, opt).await {
+            Ok(made) => json!({ "made": made }),
+            Err(e) => json!({ "error": e.to_string(), "code": match &e { Error::Coded(_, c, _) => Some(*c), Error::Conflict(_) => Some("conflict"), _ => None } }),
+        };
+        let answer = json!({ "option": option, "text": text, "place": outcome });
+        code.db.sql().execute("UPDATE bot_requests SET answer = ? WHERE id = ? AND state = 'answered'", params![answer.to_string(), r.id])?;
     }
     if !expired && sandbox && option.as_deref() == Some("approve") {
         // A person can close the panel while the backend is responding. Keep the outcome

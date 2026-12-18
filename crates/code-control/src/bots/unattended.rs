@@ -442,6 +442,7 @@ fn resume(c: &Conn<'_>, code: &Code, promised: &mut Promises, bot: &BotRow, t: &
         model: t.model.clone(),
         key: &key,
         routine: routine.as_deref(),
+        from: None,
     };
     let (next, event) = queue_chat_turn(c, promised, &t.session, false, &ask)?;
     c.execute("UPDATE bot_turns SET chat_thread = (SELECT chat_thread FROM bot_turns WHERE id = ?) WHERE id = ?", params![t.id, next])?;

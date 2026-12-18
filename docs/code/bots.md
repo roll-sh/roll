@@ -209,7 +209,8 @@ CREATE TABLE bot_sessions (
   updated_at    INTEGER NOT NULL,
   fresh         TEXT NOT NULL DEFAULT '[]',  -- a chat's fresh starts: [{"at":…, "after": <seq>}], the latest 50
   read_at       INTEGER,                     -- when its person last read the chat
-  read_seq      INTEGER NOT NULL DEFAULT 0   -- the newest turn that had ended then (a reply in the same second)
+  read_seq      INTEGER NOT NULL DEFAULT 0,  -- the newest turn that had ended then (a reply in the same second)
+  space         TEXT                         -- a chat's: where its new things go, as its person answered (§4.5); own_…
 );
 CREATE UNIQUE INDEX bot_sessions_open ON bot_sessions (bot_id, subject_kind, subject_id) WHERE open = 1;
 
@@ -377,6 +378,26 @@ ALTER TABLE owner_tokens ADD COLUMN turn_id    TEXT;
 ALTER TABLE owner_tokens ADD COLUMN expires_at INTEGER;
 ```
 
+A person's own profile (§7.9) is keyed by the person, never by an owner:
+
+```sql
+CREATE TABLE person_profile (
+  id           TEXT PRIMARY KEY,             -- ppf_<ulid>
+  person       TEXT NOT NULL,                -- own_… (their roll code owner)
+  kind         TEXT NOT NULL,                -- preference | note
+  text         TEXT NOT NULL,                -- at most 2 KiB
+  source       TEXT NOT NULL,                -- {"kind":"person"} | {"kind":"turn","bot":"bot_…","turn":"btn_…"}
+  created_at   INTEGER NOT NULL,
+  updated_at   INTEGER NOT NULL,
+  forgotten_at INTEGER                       -- a bot's forget, undoable for 7 days, then gone
+);
+CREATE TABLE person_profile_settings (
+  person     TEXT PRIMARY KEY,
+  other_bots INTEGER NOT NULL DEFAULT 1,     -- bots that aren't theirs read their preferences in their turns
+  updated_at INTEGER NOT NULL
+);
+```
+
 The settings tables are in §3. The pool tables are in §6.3.
 
 ### 2.2 States and transitions
@@ -499,7 +520,8 @@ CREATE TABLE owner_bot_settings (
   unattended          TEXT NOT NULL DEFAULT 'auto',   -- auto | pool | gateway | endpoint
   unattended_endpoint TEXT,
   asker_fallback      TEXT,                           -- an endpoint offered (never used unasked) to an asker with no plan set up
-  personal_bots       INTEGER NOT NULL DEFAULT 1,     -- orgs: may members' personal bots act in this org's repos
+  personal_bots       INTEGER NOT NULL DEFAULT 1,     -- orgs: may members' personal bots act in this org's repos and space
+  personal_work       INTEGER NOT NULL DEFAULT 0,     -- orgs: may the org's bots make things in a member's own space (§4.5)
   second_person       INTEGER NOT NULL DEFAULT 0,     -- a bot's change needs a writer other than its asker
   estop               INTEGER NOT NULL DEFAULT 0,
   estop_by            TEXT,
@@ -523,6 +545,7 @@ CREATE TABLE owner_bot_settings (
 | When every account is limited | `bot_pools.when_limited`, `fallback_endpoint` | `hold` | org admins | Pool → "When every account is limited" |
 | Pool caps | `bot_pools.max_live`, `monthly_usd` | 2 live turns per account in good standing; no money cap (subscriptions cost nothing per turn) | org admins | Pool → "Limits" |
 | Members' personal bots in org repos | `personal_bots` | on | org admins | Settings → Bots → "Members' bots" |
+| The org's bots in members' own spaces | `personal_work` | off | org admins | Settings → Bots → "Members' bots" ("Let our bots do members' own work") |
 | A bot's change needs a second person | `second_person` | off | owner admins | Settings → Bots → "Approval" |
 | Emergency stop | `estop` | off | owner admins, and any writer can turn it **on** | Settings → Bots (a red switch) and the owner's bots settings (`/dashboard/bots/settings`) |
 
@@ -758,11 +781,84 @@ outside a turn manages nothing (403 `not_a_turn`).
   its handle from that name.
 - **Receipts.** Each change is a row on the turn (`Turn.actions`, `bot_actions`: `{id, kind, target,
   text, at, undone_at, undoable}`, kinds `bot.created`, `self.updated`, `bot.updated`,
-  `bot.paused`, `bot.resumed`, `routine.created`, `routine.updated`, `routine.removed`) and an audit
-  row naming the person and the bot. `POST …/bots/{handle}/actions/{id}/undo` is the person's or
+  `bot.paused`, `bot.resumed`, `routine.created`, `routine.updated`, `routine.removed`, `repo.created`
+  (§4.5), `profile.saved`, `profile.forgotten` (§7.9)) and an audit row naming the person and the bot
+  (none for the profile's: it's the person's, never the owner's record). `POST …/bots/{handle}/actions/{id}/undo` is the person's or
   the owner's admins' (never a bot's): a bot it made that never worked is deleted (409 `in_use`
   once it has), a field goes back to what it was, a pause or resume flips back, a routine goes or
   comes back as it was (409 `undone`, `not_undoable`).
+
+### 4.5 Where things go: a person's own space and an org's
+
+A person often works in an org (their job) and has their own space too. A bot puts what it makes
+in the right one without being told every time, and never moves anything across the line on its
+own. All of it is `crates/code-control/src/bots/place.rs`.
+
+**A turn's space**, worked out on every request from the turn (never stored on it):
+
+| The turn | Its space | `why` |
+| --- | --- | --- |
+| on a change or an issue | the subject's repo's owner (an org's change: the org; a person's repo: that person) | `subject` |
+| a chat with a repo | that repo's owner | `repo` |
+| a chat with none, whose person answered a "where" card | what they answered (`bot_sessions.space`; Start fresh clears it, and a "where" card from before a fresh start doesn't set it) | `chosen` |
+| a personal bot's chat with none | the person it works for: their own space | `personal_bot` |
+| an org bot's unattended work with none (a routine) | the org | `unattended` |
+| an org bot's chat with none, where only one place is allowed | that place (with `personal_work` off: the org) | `only_place` |
+| an org bot's chat with none, both allowed | nothing: the first thing it makes asks | `ask` |
+
+**Where a bot may make anything at all**: the person's own space, an org bot's own org, or for a
+personal bot an org its person is in now. Never another org (403 `not_your_space`), whoever says so.
+
+**Making something.** A make with no owner goes to the turn's space, within the person's rights now
+(made as them: `Code::owns` decides, as it would for them). A make that names the other space, a
+chat with no place yet, or **any make from a turn that holds outside text** (its row, or its
+token's live flow-guard mark) is a **card** to the person (`approval` with `place: {what, ask,
+visibility}`, options `space:<owner>` and `decline`), done as them through the same route on their
+answer. The card keeps what its answer came to (`answer.place`: what was made, or the refusal), and
+a "where" card's answer is the chat's place from then on only when something was made. A make
+answering a card is a result the bot reports ("waiting on you"), never an error and never retried.
+A repo a bot makes is private unless it asks otherwise, and the card says which.
+
+**Access to what it made.** A bot keeps write access to a repo it made only where `PUT …/access`
+would allow it: an org's bot only in its own org's repos, a personal bot wherever its person can
+write. Every request reads it again (`bot_caller_with`): an org's bot never reaches a repo outside
+its org whatever a row says, and a member's own bot reaches an org's repos only while that org's
+`personal_bots` is on. `GET …/access` lists only repos the caller can read.
+
+**Who pays across the line** is the org's, and is refused before any card (a card the person can't
+make work would only waste their yes):
+- a member's own bot in the org's space: only while the org takes members' bots (`personal_bots`,
+  the same switch that already decides its repos; 403 `personal_bots_off`);
+- the org's bot in a member's own space: only while the org lets its bots do members' own work
+  (`personal_work`, off by default; 403 `personal_work_off`).
+
+**Built now:** repos (`POST /v1/code/repos` from a bot's turn: an empty repo, the bot given write
+access to it, a `repo.created` receipt). Connecting or importing one stays the person's call (the
+GitHub import thread adds it through the same rule). Platform resources (projects, services,
+databases, secrets) follow the same rule through the per-turn grant (`feat/bots-platform-reach`):
+its rules are the person's rights in the turn's space only, and a create in the other space is the
+same card. `place::of_turn`, `place::decide` and `place::may_work_in` are the one place both ask.
+
+The prompt says where the turn is, where new things go, and that anything else is the person's
+yes ("## Where you are").
+
+Decisions (2026-12-17):
+- **The subject decides first.** A change or an issue already belongs to someone; what a bot makes
+  for it belongs with it. A person working an org's issue with their own bot still makes the org's
+  things.
+- **An org bot's chat with no repo asks, once.** The brief proposed that a person's direct chat
+  always defaults to their own space. For an org's bot that would make every chat an org-paid
+  personal workspace, and the other default would put a person's private things in the org. It's
+  the one case that's really two places, so it asks in one card, and the answer sticks to the chat.
+  A personal bot's chat is its person's own space, as the brief says.
+- **Crossing is always a card, even when the person said so.** Text in a turn is never authority
+  (§7.1): "put it in my personal space" could be a teammate's comment or an issue's body. The card
+  is one tap, and it's the person's yes in that turn.
+- **`personal_work` is off by default.** An org pays for its bots' work (its pool, gateway or keys)
+  and can't see a member's own space: doing members' own work on that is the org's choice to make.
+  The person's profile (§7.9) is exempt: it's the person's own data, not work.
+- **Unattended work never asks.** No one is waiting: a routine of an org bot makes things in the
+  org; anything else is a card in the person's inbox, like any request.
 
 ---
 
@@ -1248,10 +1344,12 @@ Redis its work needs. Beside roll code's MCP server (`roll`), a turn gets roll's
   is off, when the deployment runs none of its products, or when the person has no roll account.
 - **Always a person's, never the operator's by default.** A signed-in admin acts as the operator
   in roll code (`Caller::Admin`), so a turn an admin asked for records the admin's own owner
-  (`bot_turn_people`, written by `mcp_flow::hand` from the request's `SignedIn`, carried on by
-  `hand_on` to routines' turns and carry-ons, and read for a failed check's turn from the session's
-  latest): its grant is theirs, re-checked on every request (an admin demoted is decided as a
-  member from then on). A turn whose principal is still the bare operator (`roll`) gets no platform,
+  (`bot_turn_people`, written by `mcp_flow::hand` from the request's `SignedIn`; carried in the
+  same write to a routine's turns (`ChatAsk::from`), a carry-on, a teammate's turn an exchange
+  starts and the replies that come back (`mcp_flow::copy_person`); read for a failed check's turn
+  from the session's latest). It comes first, before the turn's principal (an admin's ask records
+  the bot's maker or the operator there): its grant is theirs, re-checked on every request (an
+  admin demoted is decided as a member from then on). A turn whose principal is still the bare operator (`roll`) gets no platform,
   except when the operator's own token asked and waits on it.
 - **A workload grant**: out of the token list, the checkup and the tokens' caps (a turn's grant
   isn't a token anyone keeps), it makes no token, exchanges none, asks for no access of its own and
@@ -1287,7 +1385,16 @@ Redis its work needs. Beside roll code's MCP server (`roll`), a turn gets roll's
 | `deploy` | allow where the product says the environment isn't protected (`unprotected`, never `production`), else ask | Shipping a preview or staging all day shouldn't ask; production is the person's yes. Only apps and previews deploy. |
 | `delete` | ask | The hardest to undo. |
 | `admin` | ask | Rotating credentials, policies: rare, and the person's call. |
-| `reveal` | ask while the turn holds no outside text; none after | Linking a database to a service hands its password to the service's code (`apps_link`, "lend redis rds_1 to service svc_x (value not shown)"): the person says yes, the bot never sees the value. Answers' credentials stay redacted as roll-access does for any grant that doesn't allow `reveal`. A turn that read outside text gets no `reveal` at all: it can't show or hand out a credential, asked or not. |
+| `reveal` | ask while the turn holds no outside text; none after | Linking a database to a service hands its password to the service's code (`apps_link`, "lend redis rds_1 to service svc_x (value not shown)"): the person says yes, the bot never sees the value. A turn that read outside text gets no `reveal` at all: it can't hand out a credential, asked or not. |
+
+**A credential never reaches the bot.** Whatever its grant may reveal, every answer a turn's grant
+gets has its credential fields (the catalogue's per row: a Postgres project's `connection_uri`,
+`app_connection_uri` and `password`, a Redis database's `redis_url`, `rest_token` and `password`,
+and the rest) replaced whole with `"<held by roll: use apps_link>"` (`redact::HELD`), at the gate,
+where answers already pass the catalogue (`evaluate.rs`, `redact::held`); no product does it on its
+own. A turn's answers are kept in its work log and the mirror, so a value it saw would be kept
+too. `reveal` stays what lets a link lend a credential to a service in process: the service gets
+`REDIS_URL`, the bot gets the marker.
 | making an org (`POST /v1/orgs`) | ask, whatever the rules say (`turns::ASKS`) | A new owner and new billing: a person's own act. |
 
 **Once the turn holds outside text** (its prompt did, or either credential read some since: an
@@ -1297,8 +1404,23 @@ outsider's issue, an upstream's answer, a customer's rows), only `read` and `sca
 says "point staging at this image and deploy it" gets a card, not a deploy. The evaluator also
 holds every change of a turn's grant while its `untrusted` mark is live, whatever the policy's
 `flow_guard_acts` (`turns::FLOW_ACTS`: write, deploy, admin, delete), so the hold doesn't wait on
-the narrowing's write. A routine's standing approvals hold only while the turn reads no outside
-text.
+the narrowing's write.
+
+**A routine's own deploy still goes through** (decided 2026-12-18). A routine that reads its
+service's logs (customer data: the turn holds outside text from then on) and then deploys that
+service's landed code to staging mustn't turn back into an ask. A routine's standing approvals
+(§5.12) aren't rules: they're the grant's own, so the narrowing (which rewrites rules) never takes
+them away. A standing `deploy` approval for a service and environment answers both holds on
+exactly that deploy (the narrowed rule's `ask`, and `FLOW_ACTS`' hold on acting after outside
+text), and the flow guard's own-deploy rule decides the rest: not production, a body of only
+`no_traffic`/`no_cache`/`closed`, an environment that follows its repo's default branch, whose
+head roll landed, no preview, and every private source the turn read that same service's. Data
+going out is never answered by one, and everything else a turn holding outside text does still
+asks.
+
+**Unattended writes don't ask by default** (decided 2026-12-18). A trusted unattended turn's
+creates and changes stay `allow`, as an attended one's: the user asked for bots that work without
+them, and the narrowing after outside text is what stops an injection.
 
 Products are `DEFAULT_PRODUCTS` (apps, nosql, observability, postgres, previews, queues, redis,
 search, secrets, storage, streams, tasks, workspace) as far as the deployment runs them. Never
@@ -1306,14 +1428,30 @@ search, secrets, storage, streams, tasks, workspace) as far as the deployment ru
 make tokens and decide approvals), `mcp` (the gateway's upstreams hold people's own sign-ins) or
 `packages` (the registry decides its own callers). Projects are every project the person reaches,
 and new ones (`"*"`), unless the setting names some: then only those, and no new project.
-A routine's turn adds its routine's standing approvals (§5.12, `unattended::rules_for_turn`,
-checked again as the grant is made), still within the person. They're kept on the grant's row
-(`bot_platform_grants.standing`), so a grant narrowed after reading outside text keeps exactly
-those. An unattended turn's grant parks (`Store::set_parks`, docs/permissions.md "Parked asks").
+A routine's turn gets its routine's standing approvals (§5.12, `unattended::standing_for_turn`,
+checked again as the grant is made, still within the person) on the grant itself
+(`Platform::set_standing`), never as rules, so the narrowing after outside text leaves them be. An
+unattended turn's grant parks (`Store::set_parks`, docs/permissions.md "Parked asks").
+
+**Its space** (§4.5, `bots::place`). A turn works in one space, its person's own or an org's, and
+its grant is held to it: it records the space's workspace namespace (a person's `usr_…`, an org's
+`org_…`; `grants.space`), and the evaluator turns a change (anything but `read` and `scan`) that
+lands outside it into an ask (`Access::turn_crossing`): a resource none of whose projects is the
+space's, a create in another space's project, or a new project (which is its person's own) from a
+turn in an org's space. Its approval's summary starts `other space (<namespace>): `, and roll code
+shows it as the placement card (`@rev wants to … in your own space`, options `space:<owner>` and
+`decline`), not a card of its own kind; the answer decides the approval as the person, and the org's
+rules are asked again first (`place::may_work_in`: a member's own bot in an org's space only while
+the org's `personal_bots` is on, an org's bot in a person's own space only while its
+`personal_work` is, 403 `personal_bots_off` / `personal_work_off` otherwise). A turn whose space
+the bot may not work in at all gets no platform. An org bot's chat with no place yet holds an empty
+namespace: everything it'd change asks where first. Reading isn't held by the space (the person's
+rights and the rules decide it). The operator's own turn has no space.
 
 **Where new things go.** The platform server's `X-Roll-Project` header is the turn's home project
 (`Platform::home_project`: a workspace project that holds the turn's repo and its person reaches;
-the setting's first project when it names some and that isn't one). roll's MCP server takes a
+the setting's first project when it names some and that isn't one), only when it's in the turn's
+space. roll's MCP server takes a
 connection's `X-Roll-Project` as the `workspace_project` of a tool that makes something when the
 call names none (docs/mcp.md, "Finding a resource"), so what the bot makes lands on that canvas.
 Personal vs org placement (feat/bots-personal-space) changes only `home_project`.
@@ -1343,9 +1481,10 @@ database. Each write is idempotent (a mark only moves later), so a mark written 
 nothing.
 
 **An `ask` is a card.** roll-access's `ask` is unchanged: the request waits up to its wait, then
-answers `approval_pending` with the approval. The card shows what the call is bound to as the
-approvals page does: its summary, why the flow guard asked (when it did), and the request's body
-with its secrets redacted by roll-access (`args`, fenced as the bot's words). roll-access tells roll code of every new approval
+answers `approval_pending` with the approval. The card shows what the call is bound to: its summary,
+why the flow guard asked (when it did), and the request's body as an approval leaves roll
+(`roll_access::outward`, as a chat card's: secrets redacted, and a field that can hold a value only
+as its length), fenced as the bot's words. roll-access tells roll code of every new approval
 (`GrantEvents::asked`, beside the mail and the chat post); the one whose grant is a turn's opens a
 request in the turn's session (`bot_requests`, kind `approval`, `data.for = "platform"`,
 `data.approval = "apr_…"`, for the turn's person, its deadline the approval's own, `decline` on
@@ -1378,7 +1517,7 @@ on the project's canvas (`/dashboard/projects/{project}?resource={kind}:{id}`). 
 only while it's safe (`platform::undoable`): within 24 hours of the create, where the product has a
 delete route for it (the create's path plus the id, which the catalogue calls a `delete`), and while
 nothing uses it (no service links it by its id or name, a project holds nothing on its canvas;
-`Platform::in_use`, in use when it can't be told). Products delete what's linked without asking, so
+`Platform::in_use`, in use when it can't be told, a product roll can't ask about included). Products delete what's linked without asking, so
 roll asks first. Undo is then the person's own delete as them (`Code::as_person`): their rights
 decide, and a gone one is undone. The dashboard asks before it sends.
 
@@ -2157,6 +2296,88 @@ opens.
 The total loaded is bounded at 64 KiB. Past that, the oldest memory entries are skipped and
 listed in `skipped`, never cut silently.
 
+### 7.9 The person's own profile
+
+A person can keep things of their own while they work inside an org: "remember I prefer pnpm and
+short PRs", "keep these notes for me", "save this key to my personal profile". The profile is the
+person's, not any owner's: it's keyed by their roll code owner (`person_profile.person`), so
+leaving an org leaves it as it is, deleting their account deletes it, and nothing of it is in an
+org's records. All of it is `crates/code-control/src/bots/profile.rs`.
+
+| Part | Where | Who writes | Who reads |
+| --- | --- | --- | --- |
+| Preferences | `person_profile` (`kind: preference`) | the person in their session; a bot's turn in their own chat, **pending** until they confirm | the person; their bots **only in their own chat** with them (their own bots always, an org's while `other_bots`), confirmed ones only |
+| Notes | `person_profile` (`kind: note`) | the same | the person; a bot only in their own chat, when it asks (`read_my_profile`), confirmed ones only |
+| Secrets | roll secrets: the person's own workspace project, kept by id (`person_profile_settings.secrets_project`), environment `profile` | the person themselves, set as any secret (the dashboard's field in their session, or `roll secrets set`) | as roll secrets decides: they're its only member |
+
+**What's private, and where preferences apply.** A bot's run is mirrored (its prompt is
+`Run.prompt`): a chat's run is its person's alone (`private_to`, §5.13), a mention's, a routine's or
+a goal's is the bot owner's to read. So preferences load only into the person's own chats with
+bots, never into a mention, a routine, a goal, any other person's turn or another person's personal
+bot (whose home is that person's machine). The turn records how many it loaded
+(`loaded.preferences`), never the text. The per-person parts of the prompt come last, after the
+repo's files.
+
+**Bot tools** (one route each, §9.3): `save_to_profile` (`POST …/bots/{handle}/profile`),
+`read_my_profile` (`GET`), `forget_from_profile` (`DELETE …/profile/{id}`). They act for the
+turn's principal only; anyone else (the bot's admins, another bot, the person's own token) is a
+403 `not_a_turn`.
+- **Reads**: in the person's own chat, their confirmed preferences (when this bot reads them) and
+  notes; elsewhere nothing (`in_chat: false`, `notes: null`).
+- **Writes** only in the person's own signed-in chat with the bot (`BotCaller.chat`; 403
+  `not_your_chat`), from a turn that holds nothing untrusted: neither its row (what its prompt
+  carried) nor its token's live flow-guard mark (what it read since, through roll's tools; 403
+  `untrusted_turn`). The flow guard also holds `POST …/profile` while that mark is live (`HELD`,
+  catalogue `flow_holds`), on `/v1/code/mcp` and `/v1/mcp` alike.
+- **A bot's preference or note is pending** (`ProfileEntry.pending`) until the person confirms it:
+  a card in their chat (`profile_confirm: {entry, kind, by}`, "@acme/rev wants to keep a preference
+  in your profile", quoting it; `confirm` or `decline`, decided in the answer's own write), or
+  `POST /v1/code/me/profile/{id}/confirm` from their session. A pending entry loads nowhere and no
+  bot reads it. This is what keeps an org's bot (whose instructions its admins write) from writing
+  a person-wide standing order without the person's yes.
+- Each write is a receipt on the turn (`profile.saved`, `profile.forgotten`) only the person undoes,
+  never an admin; a forget is undoable for 7 days. No `bot_audit` row for a successful write: the
+  receipt is in the person's own chat, which nobody else reads (§2.1). A refused profile call is in
+  the owner's audit log by the tool's name, never its arguments, as is `read_my_profile`.
+- **Secrets.** `kind: "secret"` takes only `name` (at most 64 characters; a body with a value is a
+  400). roll makes the person's profile project on first use, through roll secrets
+  (`ProfileSecrets::ensure_project`: a new project in their own namespace with the environment
+  `profile`), keeps it by id and never looks it up by name; one that has gained another member or
+  owner is never written into (409 `profile_project`). The card (`profile_secret: {name, project,
+  environment, command}`) says how to set the value: the dashboard's field (writing to roll secrets
+  in their session), or `roll secrets set NAME --project prj_… --env profile` in a terminal. Its
+  `saved` answer is refused (409 `not_saved`, with the command) until the key is there
+  (`ProfileSecrets::has_key`). The bot, its provider and the org never see the value.
+
+**Live.** Every change (the person's, a bot's save, a confirm or forget, an undo) sends the whole
+`Profile` as a `profile` event on the person's own owner's agents stream, and only to a reader who
+is the person in their own signed-in session: never a token that reads that stream for them (an
+agent's, their bot's turn). The cards and receipts ride their chat's `bot_session` and
+`bot_request`, like every receipt and request. Each is a whole record of rows already written, so
+a reconnect reads them again (`GET /v1/code/me/profile`, the chat). In a cluster a push reaches the
+person's stream only when their `agents:<id>` lease is on the node that made the change, exactly
+as a chat's push does (docs/code/cluster.md); otherwise their next reconnect reads it.
+
+Decisions (2026-12-17, review 2026-12-18):
+- **Secrets: the person's own project, not personal values.** roll secrets' personal values
+  (docs/secrets.md, "Secrets") are overrides of one project's key in one environment: an org's
+  project holds them, so they'd be reachable only while the person is in that org, and only as an
+  override of a key that exists there. A project in the person's own namespace is theirs wherever
+  they work, survives leaving every org, and no org admin is a member of it.
+- **A bot's write waits for the person's yes.** A preference loads into the person's chats with
+  every bot they use; words a turn wrote there are a standing order. The turn's own checks stop an
+  outsider's text, and the confirmation stops the rest: an org's bot steered by its admins, or a
+  model's own mistake.
+- **Preferences only in the person's own chats.** Anything a prompt holds is in the mirror for
+  whoever reads that run; only a chat's run is the person's alone.
+- **An org's bot reads them in the person's own chat by default (`other_bots` on).** The person
+  saved them to steer their bots, and an org's bot they chat with is one of theirs to steer. It's
+  their consent to share them with that chat's model and credential (the org's pool, gateway or
+  key), so it's one switch for them to turn off, and then only their own bots read them.
+- **Notes stay out of the prompt.** A note is something the person keeps, not an instruction.
+- **A bot's note about the org's work goes in `remember`, not the profile.** The prompt says so: the
+  profile is never a way to carry an org's code or knowledge out of it.
+
 ---
 
 ## 8. The HTTP contract
@@ -2220,6 +2441,9 @@ its own catalogue row: today the prefix row `/v1/code/agents/{owner}/` decides b
 | `GET`, `POST …/bots/{handle}/exchanges` | the bot's own turn | `{to, mode, message}` → `Exchange` (201, or 200 when already sent); → `Exchange[]` | 403 `not_a_turn`, `cannot_summon`; 409 `turn_ended`, `ancestor`, `too_deep`; 429 `too_many_messages`; 413 | W |
 | `POST …/bots/{handle}/actions/{id}/undo` | the turn's person, an admin; in their session (§4.2) | → `BotAction` | 403 for a bot, `needs_session` for any other token; 404; 409 `undone`, `in_use`, `not_undoable` | W, session only |
 | `POST …/bots/requests/{id}/answer` | the request's person, or any writer when it names none; in their session (§4.2) | `{option, text}` → `BotRequest` | 403 `needs_session` (a token); 409 `answered`, 410 `expired` | W, session only |
+| `GET …/bots/{handle}/profile` | bot (its turn, for its person only) | → `BotProfileRead` (notes only in the person's own chat) | 403 `not_a_turn` | R |
+| `POST …/bots/{handle}/profile` | bot, in its person's own chat, from a turn that holds nothing untrusted (row or live mark) | `{kind: "preference" \| "note", text}` → 201 `{status: "waiting_on_person", entry (pending), action, approval}`; `{kind: "secret", name}` → 202 `{status: "waiting_on_person", approval}` | 400 (a value sent, a name past 64), 403 `not_your_chat`, `untrusted_turn`, `not_a_turn`, `flow_guard`; 409 `no_secrets`, `profile_project`; 413; 429 `profile_full` | W, `flow_holds` |
+| `DELETE …/bots/{handle}/profile/{id}` | as above | → `{status: "forgotten", action}` | 403, 404 | W |
 | `GET …/bots/settings` | member | → `OwnerBotSettings` | | R |
 | `PUT …/bots/settings` | admin | `OwnerBotSettings` (without read-only fields) → `OwnerBotSettings` | 400 `no_endpoint`, 400 `no_pool` | ADMIN |
 | `GET …/bots/me` | member (an org) | → `MemberSetup` | | R |
@@ -2288,6 +2512,17 @@ included: rolld passes `/v1/code` to roll code (`Access::Product`), and the cata
 above decide a scoped token.
 | `GET /v1/code/bots/inbox` | a signed-in person | → `InboxItem[]`: their Needs-you across every owner | R |
 | `GET /v1/code/bots/digest?date=2026-12-06` | a signed-in person | → `Digest` for the owners they're in | R |
+| `GET /v1/code/me/profile` | the person (any credential of theirs that isn't a bot's or agent's; the operator 404, an org's token 403) | → `Profile` | R |
+| `POST /v1/code/me/profile` | the person, in their session | `{kind, text}` → 201 `ProfileEntry` | W, session only |
+| `PATCH /v1/code/me/profile/{id}` | the person, in their session | `{text}` → `ProfileEntry` | W, session only |
+| `DELETE /v1/code/me/profile/{id}` | the person | → 204 | W |
+| `PUT /v1/code/me/profile/settings` | the person, in their session | `{other_bots}` → `Profile` | W, session only |
+| `POST /v1/code/me/profile/{id}/confirm` | the person, in their session | → `ProfileEntry` (no longer pending; its card withdrawn) | W, session only |
+
+`POST /v1/code/repos` from a bot's turn follows §4.5: no `owner` is the turn's space; the other
+space, an org bot's chat with no place yet, or a turn holding outside text, answers 202
+`{approval}` (`place`), made as the person on their `space:<owner>` answer (`answer.place`). `OwnerBotSettings.personal_work` is §3.1's; a chat's
+`Chat.space` is where its things go once its person chose.
 
 ### 8.5 Idempotency
 
@@ -2753,7 +2988,8 @@ their own transaction (`webhooks::Promises`) and emitted with `Code::emit_kept`.
 ### 9.2 The agents stream (SSE)
 
 The owner's agents stream gains three record kinds, upserted by id with the newest `seq`
-winning, like every mirror record: `bot_session`, `bot_turn` and `bot_request`. The dashboard's
+winning, like every mirror record: `bot_session`, `bot_turn` and `bot_request`. A fourth,
+`profile` (§7.9), is the person's whole profile, sent only on their own owner's stream. The dashboard's
 `agents-api.ts` stream reader handles them in `bots-api.ts` (§10.6).
 
 A routine is a fourth, `bot_routine` (§5.12): the whole `ScheduledAsk`, upserted by `id`, and
@@ -2783,6 +3019,7 @@ each. A land or a refused turn is a result, not an error.
 | `set_work_blockers` | `PUT /v1/code/work/{id}/blockers` | leads |
 | `update_work_plan` | `PUT /v1/code/work/{id}/plan` | leads |
 | `remember` | `POST …/bots/{handle}/memory` | bots |
+| `save_to_profile`, `read_my_profile`, `forget_from_profile` | `POST`, `GET …/bots/{handle}/profile`, `DELETE …/profile/{id}` | bots, for the person they work for (§7.9) |
 | `bot_chat`, `chat_bot` | `GET`, `POST …/bots/{handle}/chat` | people's agents |
 | `message_teammate`, `teammate_replies` | `POST`, `GET …/bots/{handle}/exchanges` | bots (§5.10) |
 | `make_bot`, `change_bot`, `delete_bot` | `POST …/bots`, `PATCH`, `DELETE …/bots/{handle}` | bots within their person's rights (§4.4), admins' agents |
@@ -2799,7 +3036,7 @@ grant (§5.14): every product's tools, as any scoped token's connection lists th
 is roll code's.
 
 There's no tool for these routes, and each gets a line in `no-tool.txt` saying why:
-- **a person's call**: settings, `bots/me`, the emergency stops, answering a request, approving a
+- **a person's call**: settings, `bots/me`, their own profile (`/v1/code/me/profile…`), the emergency stops, answering a request, approving a
   plan, undoing what a bot did, editing, confirming and forgetting a memory;
 - **a credential's**: the pool's routes;
 - **an admin view**: seats, audit;
@@ -3584,6 +3821,24 @@ export interface Digest {
            needs: { user: string; count: number }[]; usd: number }[];
   sessions: SessionSummary[];
 }
+```
+
+Where things go and the person's profile (§4.5, §7.9), as `bots-api.ts` has them:
+
+```ts
+export interface Space { kind: "personal" | "org"; owner: string }
+export interface PlaceRequest { what: string; ask: boolean }           // BotRequest.place
+// BotRequest.profile_secret: { name, project, environment, command } | null; BotRequest.profile_confirm:
+// { entry, kind, by } | null; BotRequest.answer.place: { made } | { error, code }; PlaceRequest.visibility
+// Chat.space: Space | null; Loaded.preferences: number; ProfileEntry.pending; Profile.secrets: { project, environment } | null
+// OwnerBotSettings.personal_work: boolean; BotActionKind adds "repo.created", "profile.saved", "profile.forgotten"
+export interface Profile { preferences: ProfileEntry[]; notes: ProfileEntry[]; other_bots: boolean }
+export interface ProfileEntry {
+  id: string; kind: "preference" | "note"; text: string;
+  source: { kind: "person" } | { kind: "bot"; bot: string | null; turn: string };
+  created_at: number; updated_at: number;
+}
+export interface BotProfileRead { person: string; in_chat: boolean; preferences: ProfileEntry[]; preferences_off: boolean; notes: ProfileEntry[] | null }
 ```
 
 ---

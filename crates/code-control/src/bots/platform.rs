@@ -216,6 +216,9 @@ pub(crate) struct Plan {
     pub projects: Option<Vec<(String, String)>>,
     /// The project new resources go in when the bot names none: id and name.
     pub home: Option<(String, String)>,
+    /// The turn's space (`bots::place`, §4.5): its namespace (empty while it has no place) and how
+    /// the prompt names it. `None`: the operator's turn, held by nothing but its rules.
+    pub space: Option<(String, String)>,
 }
 
 /// Who a turn's platform grant acts as: its principal, or for the operator's (`roll`) the signed-in
@@ -223,11 +226,13 @@ pub(crate) struct Plan {
 /// latest one's). `Some(OPERATOR)` only for the operator's own token asking in an attended turn;
 /// `None`: no person to act as, and no platform.
 fn person_of(code: &Code, t: &super::turn::TurnRow) -> Option<String> {
-    if t.principal != super::OPERATOR {
+    let sql = code.db.sql();
+    // First the person it was asked for: a signed-in admin's ask records the bot's maker, or the
+    // operator, as its principal (`sessions::asker`), never the admin.
+    let mine: Option<String> = sql.query_row("SELECT person FROM bot_turn_people WHERE id = ?", [t.id.as_str()], |r| r.get(0)).optional().ok().flatten();
+    if mine.is_none() && t.principal != super::OPERATOR {
         return Some(t.principal.clone());
     }
-    let sql = code.db.sql();
-    let mine: Option<String> = sql.query_row("SELECT person FROM bot_turn_people WHERE id = ?", [t.id.as_str()], |r| r.get(0)).optional().ok().flatten();
     let found = mine.or_else(|| {
         (t.origin == "check")
             .then(|| {
@@ -276,6 +281,26 @@ pub(crate) fn plan(code: &Code, bot: &BotRow, t: &super::turn::TurnRow, planning
     if products.is_empty() {
         return Ok(None);
     }
+    // Its space (§4.5): what it changes elsewhere asks its person. A space the bot may not work in
+    // at all (an org that doesn't take members' bots, or doesn't use its bots for members' own work)
+    // gives it no platform.
+    let space = match account.as_ref() {
+        None => None,
+        Some(_) => {
+            let place = super::place::of_turn(code, bot, &t.id)?;
+            match place.space {
+                Some(owner) => {
+                    if super::place::may_work_in(code, bot, &owner).is_err() {
+                        return Ok(None);
+                    }
+                    let Some(ns) = p.namespace_of(&owner) else { return Ok(None) };
+                    let shown = if owner == principal { format!("{person}'s own space") } else { format!("{}'s space", code.owner_name_of(&owner)) };
+                    Some((ns, shown))
+                }
+                None => Some((String::new(), "no space yet".to_string())),
+            }
+        }
+    };
     let name = |id: &str| p.project_name(id).unwrap_or_else(|| id.to_string());
     let projects = s.projects.as_ref().map(|l| l.iter().map(|id| (id.clone(), name(id))).collect::<Vec<_>>());
     let home = p.home_project(repo.map(|r| (r.id.as_str(), r.full_name())).as_ref().map(|(i, f)| (*i, f.as_str())), account.as_deref());
@@ -285,19 +310,25 @@ pub(crate) fn plan(code: &Code, bot: &BotRow, t: &super::turn::TurnRow, planning
         (Some(l), _) => l.first().cloned(),
         (None, h) => h,
     };
-    Ok(Some(Plan { account, person, products, projects, home: home.map(|h| (h.clone(), name(&h))) }))
+    // The home project is the space's: one in another space would make every create ask.
+    let home = home.filter(|h| space.as_ref().is_none_or(|(ns, _)| p.project_owner(h).is_some_and(|o| o == *ns)));
+    Ok(Some(Plan { account, person, products, projects, home: home.map(|h| (h.clone(), name(&h))), space }))
 }
 
 /// The prompt's block about the platform: the same words for the same plan (it's part of the
 /// prompt's cached prefix for the session).
 pub(crate) fn prompt_block(plan: &Plan) -> String {
     let who = &plan.person;
-    let projects = match &plan.projects {
-        Some(l) => format!(
+    let projects = match (&plan.projects, &plan.space) {
+        (Some(l), _) => format!(
             "You may touch only these projects: {}. You make no new project.",
             l.iter().map(|(id, name)| format!("{name} ({id})")).collect::<Vec<_>>().join(", ")
         ),
-        None => format!("You may touch the projects {who} can, and make new ones."),
+        (None, Some((ns, shown))) if !ns.is_empty() => format!(
+            "You work in {shown}: changing anything outside its projects asks {who} with a card first, and nothing crosses without their yes."
+        ),
+        (None, Some(_)) => format!("This chat has no space yet: the first thing you change asks {who} where it goes."),
+        (None, None) => format!("You may touch the projects {who} can, and make new ones."),
     };
     let home = match &plan.home {
         Some((id, name)) => format!("What you make goes in {name} ({id}) unless you name another project with `workspace_project`."),
@@ -326,6 +357,8 @@ pub(crate) async fn start(code: &Arc<Code>, plan: &Plan, bot: &BotRow, t: &super
     // `bot.start` may have reached the home after all (a timeout), and the provider holds it.
     let (untrusted, private) = crate::mcp_flow::token_marks(code, token);
     let projects: Option<Vec<String>> = plan.projects.as_ref().map(|l| l.iter().map(|(id, _)| id.clone()).collect());
+    // Only rules here: a routine's standing approvals are the grant's own, never rules
+    // (feat/bots-unattended-routines, §5.12), so the narrowing after outside text leaves them be.
     let rules = rules(&plan.products, projects.as_deref(), untrusted.is_none());
     // A routine's standing approvals (§5.12): its maker's yes, given in advance, to the service's
     // own deploy only, still within them. Never rules: set on the grant once it's made.
@@ -334,7 +367,16 @@ pub(crate) async fn start(code: &Arc<Code>, plan: &Plan, bot: &BotRow, t: &super
         Vec::new()
     });
     let name = format!("bot @{} · {turn}", bot.handle);
-    let (grant, secret) = match p.mint(&name, &rules, until_s * 1000, plan.account.as_deref(), &bot.id, attended).await {
+    let made = crate::TurnGrant {
+        name: &name,
+        rules: &rules,
+        until: until_s * 1000,
+        user: plan.account.as_deref(),
+        bot: &bot.id,
+        attended,
+        space: plan.space.as_ref().map(|(ns, _)| ns.as_str()),
+    };
+    let (grant, secret) = match p.mint(made).await {
         Ok(g) => g,
         Err(e) => {
             tracing::warn!(error = %e, bot = %bot.id, turn, "a bot's turn's platform grant");
@@ -348,15 +390,11 @@ pub(crate) async fn start(code: &Arc<Code>, plan: &Plan, bot: &BotRow, t: &super
         tracing::warn!(error = %e, turn, "a routine's standing approvals on its grant");
     }
     // Earlier turns' grants of the same person in this conversation (never another person's).
-    let earlier: Vec<String> = code
-        .db
-        .sql()
-        .query(
-            "SELECT grant_id FROM bot_platform_grants WHERE session_id = ? AND turn_id <> ? AND account IS ?",
-            params![session, turn, plan.account],
-            |r| r.get(0),
-        )
-        .unwrap_or_default();
+    let earlier: Vec<String> = match &plan.account {
+        Some(a) => code.db.sql().query("SELECT grant_id FROM bot_platform_grants WHERE session_id = ? AND turn_id <> ? AND account = ?", params![session, turn, a], |r| r.get(0)),
+        None => code.db.sql().query("SELECT grant_id FROM bot_platform_grants WHERE session_id = ? AND turn_id <> ? AND account IS NULL", params![session, turn], |r| r.get(0)),
+    }
+    .unwrap_or_default();
     let recorded = code.db.sql().execute(
         "INSERT INTO bot_platform_grants (grant_id, turn_id, session_id, bot_id, account, products, projects, untrusted, project, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
         params![grant, turn, session, bot.id, plan.account, json!(plan.products).to_string(), projects.as_ref().map(|l| json!(l).to_string()), untrusted.is_some() as i64, plan.home.as_ref().map(|h| h.0.clone()), now()],
@@ -486,6 +524,23 @@ pub(crate) fn flush_marks(code: &Code) {
     }
 }
 
+/// A crossing's approval summary (`other space (<namespace>): …`, roll-access's `turns::CROSSING`):
+/// the space it goes to (its roll code owner, when roll knows it) and the summary without the prefix.
+fn crossing_of(code: &Code, summary: &str) -> Option<(Option<String>, String)> {
+    let rest = summary.strip_prefix("other space (")?;
+    let (ns, rest) = rest.split_once("): ")?;
+    let owner = code.platform.get().and_then(|p| p.owner_of_namespace(ns));
+    Some((owner, rest.to_string()))
+}
+
+/// Whether the bot may make what a crossing card asks for in its target space at all (§4.5: the
+/// org's `personal_bots`, `personal_work`): the answer is refused, with the reason, before deciding.
+pub(crate) fn check_crossing(code: &Code, bot_id: &str, data: &Value) -> Result<()> {
+    let Some(to) = data["place"]["to"].as_str() else { return Ok(()) };
+    let Some(bot) = super::bot_by_id(code.db.sql(), bot_id)? else { return Ok(()) };
+    super::place::may_work_in(code, &bot, to)
+}
+
 /// The card's answer: decide its approval in roll-access as the person who answered (`me`, their
 /// roll code owner, or the operator). 409 `answered` when it's no longer waiting there.
 pub(crate) fn decide(code: &Code, approval: &str, approve: bool, me: &str) -> Result<()> {
@@ -519,6 +574,9 @@ impl Code {
         let Ok(Some(t)) = super::turn::turn_by_id(self.db.sql(), &turn) else { return };
         let Ok(Some(bot)) = super::bot_by_id(self.db.sql(), &bot_id) else { return };
         let summary = approval["summary"].as_str().unwrap_or_default();
+        // A change in another space than the turn's (§4.5): the placement card, done on its yes.
+        let crossing = crossing_of(self, summary);
+        let summary = crossing.as_ref().map_or(summary, |(_, rest)| rest.as_str());
         let mut body = vec![summary.to_string()];
         if let Some(why) = approval["flow"].as_str() {
             body.push(format!("roll's flow guard asks because {why}."));
@@ -535,12 +593,22 @@ impl Code {
             body.push(format!("What it sends:\n\n{fence}json\n{text}\n{fence}"));
         }
         body.push("Approve: it runs once, as you. Decline: nothing changes.".to_string());
-        let payload = json!({
+        let mut payload = json!({
             "title": format!("@{} asks to: {}", bot.handle, super::turn::first_line(summary, 150)),
             "body": body.join("\n\n"),
             "options": [{ "id": "approve", "label": "Approve", "primary": true }, { "id": "decline", "label": "Decline" }],
             "data": { "for": "platform", "approval": id, "tool": approval["tool"], "product": approval["product"], "action": approval["action"], "resource": approval["resource"] },
         });
+        if let Some((to, _)) = &crossing {
+            let own = to.as_deref() == Some(t.principal.as_str());
+            let name = to.as_deref().map_or_else(|| "roll".to_string(), |o| self.owner_name_of(o));
+            let (label, there) = if own { ("In your own space".to_string(), "your own space".to_string()) } else { (format!("In {name}"), name.clone()) };
+            payload["title"] = json!(format!("@{} wants to {} in {there}", bot.handle, super::turn::first_line(summary, 120)));
+            body.insert(1, format!("This turn works in another space. Nothing goes into {there} unless you say so."));
+            payload["body"] = json!(body.join("\n\n"));
+            payload["options"] = json!([{ "id": format!("space:{name}"), "label": label, "primary": true }, { "id": "decline", "label": "Don't" }]);
+            payload["data"]["place"] = json!({ "to": to });
+        }
         let deadline = approval["expires_at"].as_i64().map(|ms| ms / 1000);
         if let Err(e) = super::requests::approval(self, &session, &t.id, &t.principal, &payload, deadline, &format!("platform:{id}")) {
             tracing::warn!(error = %e, approval = id, "a platform ask's card");

@@ -21,7 +21,9 @@ pub(crate) mod limits;
 pub(crate) mod manage;
 pub(crate) mod memory;
 pub(crate) mod platform;
+pub(crate) mod place;
 pub(crate) mod pool;
+pub(crate) mod profile;
 pub mod mentions;
 pub(crate) mod prompt;
 pub(crate) mod requests;
@@ -318,6 +320,14 @@ CREATE INDEX IF NOT EXISTS bot_schedules_bot ON bot_schedules (bot_id, created_a
 /// turn's token stops working; a turn's report, the messages that steered it, who stopped it and
 /// what its end said (`reason_text`); the bot a machine's git grant pushes for.
 pub(crate) const COLUMNS: &[(&str, &str, &str)] = &[
+    // Where a chat's things go, as its person answered a "where" card (§4.5): an owner id.
+    ("bot_sessions", "space", "TEXT"),
+    // Orgs: may the org's bots do members' own work, in their personal space (§4.5).
+    ("owner_bot_settings", "personal_work", "INTEGER NOT NULL DEFAULT 0"),
+    // A person's profile (§7.9): a bot's write pending their yes, and their secrets' project.
+    ("person_profile", "pending", "INTEGER NOT NULL DEFAULT 0"),
+    ("person_profile", "confirmed_at", "INTEGER"),
+    ("person_profile_settings", "secrets_project", "TEXT"),
     // Comments from before they kept whether their author could push (comments.rs, `outside`):
     // a list still marks one whose author can't push now.
     ("comments", "outside", "INTEGER NOT NULL DEFAULT 0"),
@@ -591,6 +601,18 @@ impl Code {
         let capped = principal.as_deref().is_some_and(|p| p != OPERATOR);
         let mut repos = BTreeMap::new();
         for (repo_id, lvl, repo_owner) in access {
+            // Read now, whatever a row says (docs/code/bots.md §4.5): an org's bot works only in its
+            // own org's repos (as `PUT …/access` allows), and a member's own bot in an org's repos
+            // only while that org takes members' bots (§3.1).
+            if repo_owner != bot.owner_id {
+                if !bot.personal() {
+                    continue;
+                }
+                let org = self.db.owner_by_id(&repo_owner)?.is_some_and(|o| o.kind == OwnerKind::Org);
+                if org && !credential::owner_settings(self.db.sql(), &repo_owner)?.personal_bots {
+                    continue;
+                }
+            }
             let mut p = level(&lvl);
             if capped {
                 p = p.min(principal_caller.as_ref().and_then(|c| Code::repo_permission(c, &repo_owner)));

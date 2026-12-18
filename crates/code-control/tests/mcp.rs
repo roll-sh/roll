@@ -12,7 +12,7 @@ use serde_json::{Value, json};
 const MCP: &str = "/v1/code/mcp";
 
 /// The tools docs/code/mcp.md lists.
-const TOOLS: [&str; 124] = [
+const TOOLS: [&str; 127] = [
     "list_repos", "search", "fetch", "search_code", "find_symbol", "file_owners", "read_file", "list_tree", "log", "blame", "get_changeset", "compare", "create_change", "revise_change", "land", "get_change",
     "list_changes", "claim_work", "heartbeat_work", "release_work", "complete_work", "list_work", "create_work", "comment", "review", "queue_status",
     "request_ai_review", "list_agent_machines", "list_agent_threads", "create_agent_thread", "send_agent_message", "respond_agent_request",
@@ -26,7 +26,7 @@ const TOOLS: [&str; 124] = [
     "test_agent_automation",
     "list_agent_sandboxes", "create_agent_sandbox", "start_agent_sandbox", "stop_agent_sandbox", "update_agent_sandbox", "delete_agent_sandbox", "get_agent_sandbox_usage",
     "comment_change", "comment_work", "list_bots", "bot_session", "ask_bot", "bot_chat", "chat_bot", "message_bot", "stop_bot_session", "report",
-    "remember", "delegate_work", "set_work_blockers", "update_work_plan", "mentionable", "message_teammate", "teammate_replies", "make_bot", "change_bot",
+    "remember", "delegate_work", "set_work_blockers", "update_work_plan", "mentionable", "message_teammate", "teammate_replies", "save_to_profile", "read_my_profile", "forget_from_profile", "make_bot", "change_bot",
     "delete_bot", "get_bot_access", "set_bot_access", "set_bot_instructions", "pause_bot", "resume_bot", "list_routines", "make_routine", "change_routine", "remove_routine",
     "get_change_runs", "list_ci_runs", "get_ci_run", "read_ci_log", "cancel_ci_run", "rerun_ci_check", "get_ci_usage", "list_ci_runners", "list_releases", "create_release", "update_release", "generate_release_notes",
     "list_comments", "my_work",
@@ -34,14 +34,14 @@ const TOOLS: [&str; 124] = [
 /// The agents tools (not repo-scoped: `agent_tools_drive_a_machine_like_their_routes`,
 /// `agent_tools_work_in_roll_code_like_their_routes`, `automation_tools_map_onto_their_routes` and
 /// `bot_tools_map_onto_their_routes`).
-const AGENT_TOOLS: usize = 52;
+const AGENT_TOOLS: usize = 55;
 /// The ones that only read (`readOnlyHint`).
-const READ_ONLY: [&str; 50] = [
+const READ_ONLY: [&str; 51] = [
     "list_repos", "search", "fetch", "search_code", "find_symbol", "file_owners", "read_file", "list_tree", "log", "blame", "get_changeset", "compare", "get_change", "list_changes", "list_work", "queue_status", "list_refs",
     "get_commit_statuses", "get_work", "get_ai_review_pricing", "get_review_usage", "list_ai_reviews", "get_reviewer", "get_review_rules",
     "list_review_learnings", "get_repo_audit", "get_agent_automation_catalog", "list_agent_sandboxes", "get_agent_sandbox_usage", "get_bot_access",
     "list_agent_machines", "list_agent_threads", "list_agent_automations", "list_agent_automation_runs", "get_agent_automation_run",
-    "list_bots", "bot_session", "bot_chat", "mentionable", "teammate_replies", "list_routines",
+    "list_bots", "bot_session", "bot_chat", "mentionable", "teammate_replies", "read_my_profile", "list_routines",
     "get_change_runs", "list_ci_runs", "get_ci_run", "read_ci_log", "get_ci_usage", "list_ci_runners", "list_releases", "list_comments", "my_work",
 ];
 
@@ -161,7 +161,7 @@ async fn transport_sessions_and_protocol() {
         // A read, or only PUTs and DELETEs: retrying it is safe (a plan's `base_rev` answers the
         // second one `stale_rev`, changing nothing).
         let idempotent = read_only
-            || ["delete_agent_sandbox", "dequeue_change", "stop_preview", "release_agent_work", "delete_agent_automation", "set_work_blockers", "update_work_plan", "delete_bot", "set_bot_access", "set_bot_instructions", "remove_routine"].contains(&t["name"].as_str().unwrap());
+            || ["delete_agent_sandbox", "dequeue_change", "stop_preview", "release_agent_work", "delete_agent_automation", "set_work_blockers", "update_work_plan", "delete_bot", "set_bot_access", "set_bot_instructions", "remove_routine", "forget_from_profile"].contains(&t["name"].as_str().unwrap());
         assert_eq!(t["annotations"]["idempotentHint"], idempotent, "{}", t["name"]);
         if open || ["read_file", "land", "comment"].contains(&t["name"].as_str().unwrap()) {
             assert_eq!(t["annotations"]["openWorldHint"], open, "{}", t["name"]);
@@ -1467,6 +1467,14 @@ async fn bot_tools_map_onto_their_routes() {
     // bot_session marked the token untrusted and private, so making a bot (public unless it says
     // members) and a delete are then the flow guard's to refuse (its own test): forgotten here.
     a.code.db.sql().execute("DELETE FROM mcp_flow_marks", ()).unwrap();
+    // A person's profile is reached by a bot's own turn for them (bots.rs), never by a token.
+    for (tool, args) in [("read_my_profile", json!({})), ("save_to_profile", json!({ "kind": "note", "text": "x" })), ("forget_from_profile", json!({ "id": "ppf_x" }))] {
+        let mut args = args;
+        args["owner"] = json!("ada");
+        args["bot"] = json!("rev");
+        let refused = person.tool_err(tool, args).await;
+        assert!(refused.contains("own turn reaches the profile"), "{tool}: {refused}");
+    }
     // Making and changing bots and routines are their routes.
     let made = person.tool("make_bot", json!({ "owner": "ada", "handle": "scribe", "role": "Writes the docs" })).await;
     assert_eq!((made["handle"].as_str(), made["role"].as_str()), (Some("scribe"), Some("Writes the docs")), "{made}");
@@ -2259,6 +2267,9 @@ fn every_tool_says_whether_it_holds_an_outsiders_words() {
         ("remember", "the note as kept, from the bot or its admins"),
         ("update_work_plan", "the plan as its goal's lead or a writer wrote it"),
         ("message_teammate", "the bot's own message, sent for its person"),
+        ("save_to_profile", "the person's own entry as kept, or the card asking them"),
+        ("read_my_profile", "the turn's own person's profile: their words, never anyone else's"),
+        ("forget_from_profile", "nothing: the receipt's id"),
         ("teammate_replies", "other bots' answers, to turns that started only from a writer's words (docs/code/bots.md §7.2)"),
         ("make_bot", "the bot as made, by its admins or for one"),
         ("change_bot", "the bot as its admins set it up"),

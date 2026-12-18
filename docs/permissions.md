@@ -1559,7 +1559,11 @@ asking for no access, changed only narrowed by roll code: `Store::narrow_turn`),
 policy as any grant, and its secret has the MCP audience: it works through `/v1/mcp` only, never on
 the API directly. While its `untrusted` mark is live, the flow guard holds every change it asks for
 (`turns::FLOW_ACTS`: write, deploy, admin, delete) whatever the policy's `flow_guard_acts`, and making
-an org always asks its person (`turns::ASKS`). Its secret goes when the turn ends
+an org always asks its person (`turns::ASKS`). Its answers never hold a credential, whatever it may reveal: the gate replaces every credential
+field the catalogue names with `"<held by roll: use apps_link>"` (`redact::HELD`), so a bot reaches
+a credential only by lending it to a service (`reveal` on a link). It also records its turn's space (a workspace
+namespace, `grants.space`): a change it'd make outside it asks, its summary starting `other space
+(<namespace>): ` (`Access::turn_crossing`). Its secret goes when the turn ends
 (`Store::retire_turn`); the grant itself stays, unusable, while a person's approval of it still
 waits, and the same person's next turn in that conversation takes those approvals over
 (`Store::rebind_turn`, never another person's grant's). roll code hears of grants through `turns::GrantEvents`: an approval made

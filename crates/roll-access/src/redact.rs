@@ -150,6 +150,28 @@ fn hide(x: &Value) -> Value {
     }
 }
 
+/// What a bot's turn's grant sees for a credential in an answer (crate::turns): the whole value,
+/// whatever it may reveal. `apps_link` lends it to a service in process.
+pub const HELD: &str = "<held by roll: use apps_link>";
+
+/// Replace the named fields wherever they are in an answer with [`HELD`], whole (a URL too: its
+/// host is no business of a bot's either).
+pub fn held(v: &mut Value, names: &[&str]) {
+    match v {
+        Value::Object(o) => {
+            for (k, x) in o.iter_mut() {
+                if names.contains(&k.as_str()) && !x.is_null() {
+                    *x = Value::String(HELD.into());
+                } else {
+                    held(x, names);
+                }
+            }
+        }
+        Value::Array(a) => a.iter_mut().for_each(|x| held(x, names)),
+        _ => {}
+    }
+}
+
 /// Replace the named fields wherever they are in an answer (credentials a grant may not see).
 pub fn fields(v: &mut Value, names: &[&str]) {
     match v {

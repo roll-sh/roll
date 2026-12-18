@@ -35,10 +35,11 @@ impl code_control::Platform for BotPlatform {
         self.accounts.code_owner_id(account).ok().flatten()
     }
 
-    async fn mint(&self, name: &str, rules: &Value, until: i64, user: Option<&str>, bot: &str, attended: bool) -> Result<(String, String), String> {
+    async fn mint(&self, g: code_control::TurnGrant<'_>) -> Result<(String, String), String> {
+        let code_control::TurnGrant { name, rules, until, user, bot, space, attended, .. } = g;
         let rules: roll_auth::scope::Scope = serde_json::from_value(rules.clone()).map_err(|e| e.to_string())?;
         let new = roll_access::store::NewGrant { name: name.chars().take(80).collect(), rules, ..Default::default() };
-        let (g, secret) = self.access.mint_turn(new, until, user, bot).await.map_err(|e| e.to_string())?;
+        let (g, secret) = self.access.mint_turn(new, until, user, bot, space).await.map_err(|e| e.to_string())?;
         // An unattended turn's asks are parked (docs/permissions.md, "Parked asks"): they wait a
         // day for its person, and a yes runs within the hour its carry-on needs.
         if !attended && let Err(e) = self.access.store.set_parks(&g.id) {
@@ -72,7 +73,8 @@ impl code_control::Platform for BotPlatform {
             "search" => "search",
             "tasks" => "tasks",
             "apps" => "service",
-            _ => return false,
+            // A product roll can't tell about: in use (no Undo).
+            _ => return true,
         };
         let Some(apps) = &self.apps else { return false };
         let Ok(kind) = apps_control::model::LinkKind::parse(link) else { return true };
@@ -162,6 +164,24 @@ impl code_control::Platform for BotPlatform {
     fn project_name(&self, id: &str) -> Option<String> {
         self.workspace.get(Scope::All, id).ok().map(|p| p.name)
     }
+
+    fn project_owner(&self, id: &str) -> Option<String> {
+        self.workspace.get(Scope::All, id).ok().map(|p| p.owner)
+    }
+
+    fn namespace_of(&self, owner_id: &str) -> Option<String> {
+        if let Some(user) = self.accounts.user_of_code_owner(owner_id).ok().flatten() {
+            return Some(user);
+        }
+        self.workspace.orgs(Scope::All).ok()?.into_iter().find(|o| o.code_owner.as_deref() == Some(owner_id)).map(|o| o.id)
+    }
+
+    fn owner_of_namespace(&self, namespace: &str) -> Option<String> {
+        match namespace.starts_with("org_") {
+            true => self.workspace.org(Scope::All, namespace).ok()?.code_owner,
+            false => self.accounts.code_owner_id(namespace).ok().flatten(),
+        }
+    }
 }
 
 /// roll-access's grant events, told to roll code (it ignores what isn't a bot's turn's grant).
@@ -170,7 +190,9 @@ pub struct BotGrantEvents(pub Weak<code_control::Code>);
 impl roll_access::turns::GrantEvents for BotGrantEvents {
     fn asked(&self, approval: &roll_access::store::Approval) {
         let Some(code) = self.0.upgrade() else { return };
-        let Ok(v) = serde_json::to_value(approval) else { return };
+        // As it leaves roll (a card in a chat, as a chat approval's): a body field that can hold a
+        // value only as its length.
+        let Ok(v) = serde_json::to_value(roll_access::outward(approval.clone())) else { return };
         tokio::task::spawn_blocking(move || code.platform_asked(&v));
     }
 

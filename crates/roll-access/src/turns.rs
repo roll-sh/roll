@@ -98,9 +98,11 @@ impl Access {
     }
 
     /// A bot's turn's grant: `new`'s rules until `until` (unix ms), its person's own (`user`, a
-    /// `usr_…`; `None`: the operator's turn), made for `bot` (its id). The person must be able to
-    /// sign in now. Its secret is returned this once.
-    pub async fn mint_turn(self: &Arc<Self>, new: NewGrant, until: i64, user: Option<&str>, bot: &str) -> Result<(store::Grant, String)> {
+    /// `usr_…`; `None`: the operator's turn), made for `bot` (its id), in the turn's space
+    /// (`space`: the workspace namespace its things go in, a person's `usr_…` or an org's `org_…`;
+    /// empty while the turn has no place yet; `None`: no limit). The person must be able to sign in
+    /// now. Its secret is returned this once.
+    pub async fn mint_turn(self: &Arc<Self>, new: NewGrant, until: i64, user: Option<&str>, bot: &str, space: Option<&str>) -> Result<(store::Grant, String)> {
         // Roll's token policy and products' caps hold for it as for any grant.
         self.meets_policy(&new.rules, Some(until), None)?;
         if let Some(u) = user {
@@ -109,14 +111,45 @@ impl Access {
                 return Err(Error::Forbidden("the turn's person can't sign in".into()));
             }
         }
-        let (a, by, user) = (self.clone(), format!("{CREATED_BY}{bot}"), user.map(str::to_string));
-        tokio::task::spawn_blocking(move || a.store.create_turn(&new, until, &by, user.as_deref())).await.map_err(|e| Error::Internal(e.to_string()))?
+        let (a, by, user, space) = (self.clone(), format!("{CREATED_BY}{bot}"), user.map(str::to_string), space.map(str::to_string));
+        tokio::task::spawn_blocking(move || a.store.create_turn(&new, until, &by, user.as_deref(), space.as_deref())).await.map_err(|e| Error::Internal(e.to_string()))?
+    }
+
+    /// The other space a turn's grant's change lands in, when it does (its namespace; `""` for the
+    /// operator's): a resource none of whose projects is the turn's space's, a create in another
+    /// space's project, or a new project (`own_create`: the person's own) from a turn in an org's
+    /// space. `None`: its space, or a grant with no space, or nothing a project says (an unplaced
+    /// resource, a project roll can't find: the rules and the product decide). Blocking.
+    pub(crate) fn turn_crossing(&self, grant: &str, target: &roll_auth::scope::Target, user: Option<&str>, own_create: bool) -> Option<String> {
+        use roll_auth::scope::Target;
+        let space = self.store.turn_space(grant).ok().flatten()?;
+        let projects: Vec<String> = match target {
+            Target::Create { project: Some(p), .. } => vec![p.clone()],
+            Target::One(r) => r.project.iter().chain(&r.also_in).cloned().collect(),
+            _ => Vec::new(),
+        };
+        if projects.is_empty() {
+            return match user.filter(|_| own_create) {
+                Some(u) if u != space => Some(u.to_string()),
+                _ => None,
+            };
+        }
+        let ws = self.workspace.get()?;
+        let owners: Vec<String> = projects.iter().filter_map(|p| ws.get(roll_workspace::Scope::All, p).ok().map(|p| p.owner)).collect();
+        if owners.is_empty() || owners.contains(&space) {
+            return None;
+        }
+        owners.into_iter().next()
     }
 }
 
+/// What a crossing's approval summary starts with: `other space (<namespace>): …` (roll code
+/// shows its card as the placement card).
+pub const CROSSING: &str = "other space";
+
 impl store::Store {
     /// [`Access::mint_turn`]'s write: a workload grant with the turn's own end.
-    pub fn create_turn(&self, new: &NewGrant, until: i64, created_by: &str, user: Option<&str>) -> Result<(store::Grant, String)> {
+    pub fn create_turn(&self, new: &NewGrant, until: i64, created_by: &str, user: Option<&str>, space: Option<&str>) -> Result<(store::Grant, String)> {
         store::check_name(&new.name)?;
         store::check_rules(&new.rules)?;
         let now = code_sql::now_ms();
@@ -128,8 +161,8 @@ impl store::Store {
         let rules = serde_json::to_string(&new.rules).map_err(|e| Error::Internal(e.to_string()))?;
         self.db.write(|c| {
             c.execute(
-                "INSERT INTO grants (id, name, kind, rules, expires_at, ip_allow, created_by, created_at, client_id, rate_per_minute, user_id, ask_otherwise) VALUES (?, ?, 'workload', ?, ?, '[]', ?, ?, NULL, NULL, ?, 0)",
-                params![id, new.name.trim(), rules, until, created_by, now, user],
+                "INSERT INTO grants (id, name, kind, rules, expires_at, ip_allow, created_by, created_at, client_id, rate_per_minute, user_id, ask_otherwise, space) VALUES (?, ?, 'workload', ?, ?, '[]', ?, ?, NULL, NULL, ?, 0, ?)",
+                params![id, new.name.trim(), rules, until, created_by, now, user, space],
             )?;
             store::name_rules(c, &id)?;
             // roll's MCP server's only (RFC 8707's audience): its secret on the API directly is a 401,
@@ -141,6 +174,12 @@ impl store::Store {
             Ok::<_, Error>(())
         })?;
         Ok((self.get(&id)?, token))
+    }
+
+    /// A turn's grant's space ([`Access::mint_turn`]): `None` for any other grant, or one with no
+    /// limit.
+    pub fn turn_space(&self, id: &str) -> Result<Option<String>> {
+        Ok(self.db.read(|c| c.query_row("SELECT space FROM grants WHERE id = ? AND created_by LIKE 'bot:%'", [id], |r| r.get::<_, Option<String>>(0)).optional())?.flatten())
     }
 
     /// A turn's grant as its turn ends: its secret goes at once (the token answers 401 from its
@@ -226,7 +265,7 @@ mod tests {
         let s = store::Store::new(code_sql::Db::open_sqlite(&dir.path().join("a.db"), code_sql::SqliteOptions { readers: 1, cache_kib: 2048 }).unwrap()).unwrap();
         let rules: roll_auth::scope::Scope = serde_json::from_value(serde_json::json!([{ "product": "redis", "resources": "*", "actions": { "write": "allow" } }])).unwrap();
         let new = NewGrant { name: "bot @rev · btn_1".into(), rules, ..Default::default() };
-        let (g, secret) = s.create_turn(&new, code_sql::now_ms() + 60_000, "bot:bot_1", Some("usr_ana")).unwrap();
+        let (g, secret) = s.create_turn(&new, code_sql::now_ms() + 60_000, "bot:bot_1", Some("usr_ana"), None).unwrap();
         assert_eq!(g.kind, "workload");
         assert!(s.by_secret(&secret).unwrap().is_some());
         assert!(s.retire_turn(&g.id).unwrap());
