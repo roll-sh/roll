@@ -28059,6 +28059,25 @@ expectation's relpartbound) and the three sqlbody goldens above; fixed as descri
 - New suites: Knex 3.3.0 (523, identical) and TypeORM 1.1.2 (3,078: 12 differ, all pgvector
   tests that fail on the reference image, which lacks the extension) are in `compat.sh`'s list.
 
+## An IN list's values that read columns are compared one by one (agent 361)
+
+cand/a361-42, `sql/binder/expr.rs` `in_list`, `sql/costs.rs`: PostgreSQL 18.6's transformAExprIn puts the
+values that read none of the level's columns into one array when they are more than one, and compares the
+others one by one, ORed after it; roll made one `= ANY (ARRAY[..])` of them all.
+- `v IN (id, 5, 7)` is `(v = ANY ('{5,7}')) OR (v = id)`; NOT IN `(v <> ALL ('{5,7}')) AND (v <> id)`; with
+  one other value or none every value is compared by itself in the list's order (`(v = id) OR (v = 5)`). The
+  array is of the other values' own common type; an enclosing query's column isn't the level's and stays in
+  the array. The split is made before any coercion, each comparison bound as written (`binop`).
+- `costs::qual_cost`: an IN list left as an array of values that aren't constants costs half its operator
+  a value (cost_qual_eval's ScalarArrayOpExpr), not a whole one: `v IN (volatile_f(), 5)` 540.00 for 545.00.
+Plans differing from 18.6 in text (`~/.cache/a361/in1.sql`, 10 plans): 8 -> 0. Golden
+`a361_in_list_columns` (18.6: twelve plans, and counts with NULLs in the list and on the left);
+no other golden
+moved; two mutants fail it. Not measured: an expression's binding; a filter of ORed comparisons runs the
+same comparisons the list ran.
+**Left.** Not probed: index paths for the ORed comparisons with columns (18.6 may take a BitmapOr where one
+side is an indexed column), and partition pruning over the split form.
+
 ## A VOLATILE value in a restriction, a field of ROW(..)::composite, a pulled-up group key's cost (agent 361)
 
 cand/a361-41: four small plan differences from PostgreSQL 18.6, Left items of the sections below.
