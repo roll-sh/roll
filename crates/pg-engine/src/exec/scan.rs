@@ -8520,7 +8520,9 @@ impl Node for ScanNode {
             // `plain_rows`: made here from the batch where it lies. `emit` has a row's every
             // other case to pass first, and its caller moves the batch out and back for it:
             // 400 instructions a row of the 1,569 `SELECT k FROM t` reads, an exact count.)
-            if self.plain_rows() && self.one.is_none() {
+            // (A scan decided not to be one passes on one byte's test: the DML and filtered
+            // scans' rows, which this must not cost.)
+            if self.plain != Some(false) && self.plain_rows() && self.one.is_none() {
                 let (key, bytes) = self.rb.peek().expect("a row handed out");
                 self.count_row(ctx);
                 let row = match &self.proj {
