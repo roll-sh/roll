@@ -1740,9 +1740,9 @@ pub fn column_ends_by_rows_for_test() -> usize {
 /// get_actual_variable_range for one end of column `col`: its least (`min`) or greatest
 /// non-NULL value among the rows the snapshot sees (None: none), read from the end of a
 /// btree index on it when one serves, as PostgreSQL reads only the end it was asked for.
-pub fn column_end(t: &Table, col: usize, min: bool, ctx: &ExecCtx) -> Result<Option<Value>> {
+pub fn column_end(t: &Table, col: usize, min: bool, count: bool, ctx: &ExecCtx) -> Result<Option<Value>> {
     crate::sql::literals::note_read(|| crate::sql::literals::SizeRead::Data);
-    if let Some(r) = column_end_by_index(t, col, min, ctx)? {
+    if let Some(r) = column_end_by_index(t, col, min, count, ctx)? {
         return Ok(r);
     }
     ENDS_BY_ROWS.with(|n| n.set(n.get() + 1));
@@ -1776,7 +1776,8 @@ pub fn column_end(t: &Table, col: usize, min: bool, ctx: &ExecCtx) -> Result<Opt
 /// PostgreSQL's, its key without trailing spaces (index key format 4: the indexes keyed
 /// before it, `Catalog::bpchar_legacy_keys`, are INVALID until rebuilt, and no INVALID index
 /// is read here). None (outer) when no index serves.
-fn column_end_by_index(t: &Table, col: usize, min: bool, ctx: &ExecCtx) -> Result<Option<Option<Value>>> {
+/// `count`: pg_stat counts the probe (not for a planner re-deriving a plan's estimates).
+fn column_end_by_index(t: &Table, col: usize, min: bool, count: bool, ctx: &ExecCtx) -> Result<Option<Option<Value>>> {
     use crate::types::DataType as T;
     let Some(c) = t.columns.get(col) else {
         return Ok(None);
@@ -1839,6 +1840,9 @@ fn column_end_by_index(t: &Table, col: usize, min: bool, ctx: &ExecCtx) -> Resul
     // entry returned, and a heap fetch where the row's page isn't all-visible, its visibility
     // map test. With no entry but NULLs' the scan alone: `_bt_first` counts it as it begins.)
     let counted = |dkey: &[u8]| {
+        if !count {
+            return;
+        }
         crate::exec::pgstat::count_index_scan(ctx, ix.oid);
         crate::exec::pgstat::count_returned(ctx, ix.oid, 1);
         crate::exec::pgstat::count_blocks(ctx, ix.oid, 1);
@@ -1873,7 +1877,9 @@ fn column_end_by_index(t: &Table, col: usize, min: bool, ctx: &ExecCtx) -> Resul
                 return Ok(value(&dkey)?.map(Some));
             }
             Some(None) => {
-                crate::exec::pgstat::count_index_scan(ctx, ix.oid);
+                if count {
+                    crate::exec::pgstat::count_index_scan(ctx, ix.oid);
+                }
                 return Ok(Some(None));
             }
             None => {}
@@ -1903,7 +1909,9 @@ fn column_end_by_index(t: &Table, col: usize, min: bool, ctx: &ExecCtx) -> Resul
             Ok(value(&dkey)?.map(Some))
         }
         None => {
-            crate::exec::pgstat::count_index_scan(ctx, ix.oid);
+            if count {
+                crate::exec::pgstat::count_index_scan(ctx, ix.oid);
+            }
             Ok(Some(None))
         }
     }

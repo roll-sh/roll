@@ -2181,6 +2181,10 @@ struct Planner<'c, 'a> {
     g: Gucs,
     /// Columns' actual (min, max), read once (get_actual_variable_range).
     ends: std::cell::RefCell<std::collections::HashMap<(u32, usize, bool), Option<Value>>>,
+    /// Re-deriving a planned scan's estimates for EXPLAIN's text (`describe_need`,
+    /// `parallel::partial_scans`): its end probes count nothing in pg_stat, as PostgreSQL's
+    /// planner probes once, planning.
+    rederived: bool,
     /// The next `paths` call's matches of the clauses to the indexes, kept from another
     /// call over clauses of the same shapes (`ScanChoice::rechoose`).
     skel: std::cell::RefCell<Option<Arc<Skel>>>,
@@ -2277,6 +2281,7 @@ impl<'c, 'a> Planner<'c, 'a> {
             cat: ctx.catalog(),
             g: Gucs::read(ctx),
             ends: Default::default(),
+            rederived: false,
             skel: Default::default(),
             removed: Default::default(),
             whole_rows: Default::default(),
@@ -2311,6 +2316,11 @@ impl<'c, 'a> Planner<'c, 'a> {
     /// get_actual_variable_range: the column's current min or max, when a btree index
     /// (default operator class, no predicate) has it as its first column. Only the end asked
     /// for is read.
+    /// `new` for re-deriving a planned scan's estimates (`rederived`).
+    fn rederiving(ctx: &'c ExecCtx<'a>) -> Self {
+        Planner { rederived: true, ..Planner::new(ctx) }
+    }
+
     fn endpoint(&self, v: &VarRef, min: bool) -> Option<Value> {
         if v.expr.is_some() {
             return None;
@@ -2341,7 +2351,7 @@ impl<'c, 'a> Planner<'c, 'a> {
                     })
             });
         let r = if indexed {
-            crate::exec::scan::column_end(t, v.col, min, self.ctx).ok().flatten()
+            crate::exec::scan::column_end(t, v.col, min, !self.rederived, self.ctx).ok().flatten()
         } else {
             None
         };
@@ -4985,7 +4995,7 @@ fn describe_need(ctx: &ExecCtx, s: &ScanPlan, par: Option<(usize, f64)>, needed:
     if matches!(s.access, Access::Unplanned) {
         return None;
     }
-    let p = Planner::new(ctx);
+    let p = Planner::rederiving(ctx);
     let rel = p.rel(s, needed)?;
     let div = par.map_or(1.0, |(_, d)| d);
     let prows = |r: f64| if par.is_some() { costs::clamp_rows(r / div) } else { r };
@@ -7583,11 +7593,13 @@ impl ScanChoice {
     /// are checked), and that the new plan still takes no Gather (`planned_total` of it).
     ///
     /// `placed`'s own access path isn't read (`optimize::add_filter_unindexed` places it).
-    pub fn rechoose(&self, kept: &ScanPlan, placed: Box<ScanPlan>, ctx: &ExecCtx) -> Option<Box<ScanPlan>> {
+    /// `rederived`: a replay checking the choice (`check_rechoose`), whose end probes count
+    /// nothing (`Planner::rederived`); a custom plan's choice is planning, counted.
+    pub fn rechoose(&self, kept: &ScanPlan, placed: Box<ScanPlan>, rederived: bool, ctx: &ExecCtx) -> Option<Box<ScanPlan>> {
         if !placed.phv_quals.is_empty() || placed.table.oid != self.rel.table.oid || FINAL_FRACTION.get().is_some() {
             return None;
         }
-        let p = Planner::new(ctx);
+        let p = if rederived { Planner::rederiving(ctx) } else { Planner::new(ctx) };
         if p.g != self.gucs {
             return None;
         }
@@ -7718,7 +7730,7 @@ pub fn check_rechoose(plan: &Plan, choice: Option<Arc<ScanChoice>>, ctx: &ExecCt
         p = input;
     }
     let Plan::Scan(s) = p else { return };
-    let Some(again) = choice.rechoose(s, s.clone(), ctx) else {
+    let Some(again) = choice.rechoose(s, s.clone(), true, ctx) else {
         assert!(!settled(), "no scan chosen again for its own values: {s:?}");
         return;
     };

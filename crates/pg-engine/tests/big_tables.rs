@@ -2073,9 +2073,12 @@ fn bitmap_scans_past_the_model_count_as_they_begin() {
         let plan = rows(&mut s, &format!("EXPLAIN (COSTS OFF) {never}")).join("\n");
         assert!(plan.contains("Bitmap Heap Scan on bd"), "{plan}");
         let dense = pg_engine::exec::scan::DENSE_BITMAPS.load(Ordering::Relaxed);
-        assert_eq!(scans(&mut s, never), r#"[Text("bd_t=0,bd_v=0")]"#, "never fetched");
+        // (`v < 100` falls in the histogram's first bucket: planning, get_actual_variable_range
+        // reads bd_v's actual minimum, one more scan of it, as 18.6 counts (1 never fetched, 2
+        // fetched).)
+        assert_eq!(scans(&mut s, never), r#"[Text("bd_t=0,bd_v=1")]"#, "never fetched");
         assert!(pg_engine::exec::scan::DENSE_BITMAPS.load(Ordering::Relaxed) > dense, "read as a dense scan");
-        assert_eq!(scans(&mut s, "SELECT count(*) FROM bd WHERE v < 100"), r#"[Text("bd_t=0,bd_v=1")]"#, "fetched");
+        assert_eq!(scans(&mut s, "SELECT count(*) FROM bd WHERE v < 100"), r#"[Text("bd_t=0,bd_v=2")]"#, "fetched");
         let spg = "SELECT count(*) FROM bd a JOIN be e ON e.k = a.k WHERE a.t = 'w7'";
         let plan = rows(&mut s, &format!("EXPLAIN (COSTS OFF) {spg}")).join("\n");
         assert!(plan.contains("Bitmap Index Scan on bd_t"), "{plan}");
