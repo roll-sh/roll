@@ -116,13 +116,39 @@ pub(crate) enum Decision {
     Ask,
 }
 
+/// Whether `target` is one of the places this turn's bot may make anything in, whoever says so: the
+/// person's own space, an org's bot's own org, or for a personal bot an org its person is in now.
+/// Never another org: 403 `not_your_space`.
+fn allowed(code: &Code, bot: &BotRow, person: &str, target: &str) -> Result<()> {
+    let members_org = || is_org(code, target) && code.person_caller(person).ok().flatten().is_some_and(|c| matches!(&c, Caller::Owner { orgs, .. } if orgs.get(target).is_some()));
+    let ok = target == person || target == bot.owner_id || (bot.personal() && members_org());
+    if ok {
+        return Ok(());
+    }
+    let mut places = vec![format!("@{}'s own space", code.owner_name_of(person))];
+    if !bot.personal() {
+        places.push(format!("{}'s", code.owner_name_of(&bot.owner_id)));
+    }
+    Err(Error::Coded(403, "not_your_space", format!("@{} makes things only in {}: never in another org's space.", bot.handle, places.join(" or "))))
+}
+
 /// Whether a make in `target` (none: "wherever the turn is") is the turn's own, or the person's
-/// to decide; and the target it comes to. 403 when the bot may not work there at all.
-pub(crate) fn decide(code: &Code, bot: &BotRow, place: &Place, target: Option<&str>) -> Result<(Decision, Option<String>)> {
+/// to decide; and the target it comes to. A turn that holds outside text (`untrusted`) asks for
+/// everything. 403 when the bot may not work there at all.
+pub(crate) fn decide(code: &Code, bot: &BotRow, place: &Place, target: Option<&str>, untrusted: bool) -> Result<(Decision, Option<String>)> {
     let target = target.map(str::to_string).or_else(|| place.space.clone());
     let Some(t) = target else { return Ok((Decision::Ask, None)) };
+    allowed(code, bot, &place.person, &t)?;
     may_work_in(code, bot, &t)?;
-    Ok((if place.space.as_deref() == Some(t.as_str()) { Decision::Here } else { Decision::Ask }, Some(t)))
+    let here = place.space.as_deref() == Some(t.as_str()) && !untrusted;
+    Ok((if here { Decision::Here } else { Decision::Ask }, Some(t)))
+}
+
+/// Whether a bot keeps standing access to a repo it made in `target`: an org's bot only in its own
+/// org's repos, as `PUT …/access` allows (`api::access_input`); a personal bot anywhere its person
+/// can write, each request still at the least of its rights (§4.1).
+fn keeps_access(bot: &BotRow, target: &str) -> bool {
+    bot.personal() || target == bot.owner_id
 }
 
 /// The card that asks where (`target` `None`) or asks to cross (`target` the other space), in the
@@ -135,11 +161,15 @@ pub(crate) fn card(code: &Code, me: &BotCaller, place: &Place, target: Option<&s
         true => "In your own space".to_string(),
         false => format!("In {}", code.owner_name_of(id)),
     };
+    let shown = |o: &str| match data["input"]["visibility"].as_str() {
+        Some("public") => format!("{o} Anyone can read it: it's public."),
+        _ => format!("{o} It's private."),
+    };
     let (title, body, options) = match target {
         None => {
             let mut options: Vec<Value> = place.choices.iter().filter(|c| may_work_in(code, &me.bot, c).is_ok()).map(|c| json!({ "id": format!("space:{}", code.owner_name_of(c)), "label": label(c) })).collect();
             options.push(json!({ "id": "decline", "label": "Don't make it" }));
-            (format!("Where should @{} make {what}?", me.bot.handle), "Your answer is where this chat's things go from now on.".to_string(), options)
+            (format!("Where should @{} make {what}?", me.bot.handle), shown("Your answer is where this chat's things go from now on."), options)
         }
         Some(t) => {
             let from = place.space.as_deref().map_or_else(|| "this chat".to_string(), |s| match s == place.person {
@@ -152,29 +182,38 @@ pub(crate) fn card(code: &Code, me: &BotCaller, place: &Place, target: Option<&s
             };
             (
                 format!("@{} wants to make {what} in {to}", me.bot.handle),
-                format!("This turn works in {from}. Nothing goes into {to} unless you say so."),
+                shown(&format!("This turn works in {from}. Nothing goes into {to} unless you say so.")),
                 vec![json!({ "id": format!("space:{}", code.owner_name_of(t)), "label": label(t), "primary": true }), json!({ "id": "decline", "label": "Don't" })],
             )
         }
     };
-    let payload = json!({ "title": title, "body": body, "options": options, "data": { "for": "place", "ask": target.is_none(), "data": data, "by": me.bot.id } });
+    // How many fresh starts the chat had: a "where" answered after another one doesn't set its place.
+    let fresh = fresh_count(code, &session);
+    let payload = json!({ "title": title, "body": body, "options": options, "data": { "for": "place", "ask": target.is_none(), "data": data, "by": me.bot.id, "fresh": fresh } });
     let key = format!("place:{turn}:{}", super::exchanges::hash_of(&payload.to_string()));
     super::requests::approval(code, &session, turn, &place.person, &payload, None, &key)
 }
 
-/// `BotRequest.place`: what a placement card asks (`{what, ask}`), for whoever reads it.
+/// `BotRequest.place`: what a placement card asks (`{what, ask, visibility}`), for whoever reads it.
 pub(crate) fn place_json(data: &Value) -> Value {
     if data["for"] != "place" {
         return Value::Null;
     }
-    json!({ "what": data["data"]["what"], "ask": data["ask"] })
+    json!({ "what": data["data"]["what"], "ask": data["ask"], "visibility": data["data"]["input"]["visibility"] })
 }
 
-/// A bot's turn makes a repo (`POST /v1/code/repos`; docs/code/bots.md §4.5): in the turn's space
-/// by default (`owner` left out), within its person's rights now, the bot given write access to
-/// it; anywhere else, or with no place yet, the person's card (202 `{approval}`). Only an empty
-/// repo: connecting or importing one is the person's call.
-pub(crate) async fn create_repo(code: &Arc<Code>, caller: &Caller, input: &Value) -> Result<(StatusCode, Json<Value>)> {
+/// How many fresh starts a chat had.
+fn fresh_count(code: &Code, session: &str) -> usize {
+    let fresh: Option<String> = code.db.sql().query_row("SELECT fresh FROM bot_sessions WHERE id = ?", [session], |r| r.get(0)).optional().ok().flatten();
+    fresh.and_then(|f| serde_json::from_str::<Vec<Value>>(&f).ok()).map_or(0, |l| l.len())
+}
+
+/// A bot's turn makes a repo (`POST /v1/code/repos`; docs/code/bots.md §4.5): private unless it
+/// says otherwise, in the turn's space by default (`owner` left out), within its person's rights
+/// now, and the bot keeps write access where `PUT …/access` would allow it; anywhere else, with no
+/// place yet, or from a turn holding outside text, the person's card (202 `{approval}`). Only an
+/// empty repo: connecting or importing one is the person's call.
+pub(crate) async fn create_repo(code: &Arc<Code>, caller: &Caller, headers: &axum::http::HeaderMap, input: &Value) -> Result<(StatusCode, Json<Value>)> {
     let me = caller.bot().ok_or(Error::Unauthorized)?;
     let turn = me.turn.as_deref().ok_or_else(|| Error::Coded(403, "not_a_turn", format!("@{} makes repos only from one of its turns.", me.bot.handle)))?;
     if input.get("source").is_some_and(|s| !s.is_null() && s != "native") {
@@ -188,16 +227,24 @@ pub(crate) async fn create_repo(code: &Arc<Code>, caller: &Caller, input: &Value
     };
     let name = input.get("name").and_then(Value::as_str).unwrap_or_default();
     crate::names::repo(name).map_err(Error::Unprocessable)?;
-    let (decision, target) = decide(code, &me.bot, &place, named.as_deref())?;
+    let mut input = input.clone();
+    if input.get("visibility").is_none_or(Value::is_null) {
+        input["visibility"] = json!("private");
+    }
+    let untrusted = super::profile::turn_untrusted(code, me, headers)?.is_some();
+    let (decision, target) = decide(code, &me.bot, &place, named.as_deref(), untrusted)?;
     match (decision, target) {
         (Decision::Here, Some(t)) => {
-            let repo = make_repo(code, &place.person, &t, input).await?;
+            let repo = make_repo(code, &place.person, &t, &input).await?;
             let acting = super::manage::turn_acting(code, &me.bot, turn)?;
+            let keeps = keeps_access(&me.bot, &t);
             code.db.sql().write(|c| -> Result<()> {
-                c.execute(
-                    "INSERT INTO bot_access (bot_id, repo_id, level, granted_by, created_at) VALUES (?, ?, 'write', ?, ?) ON CONFLICT DO NOTHING",
-                    params![me.bot.id, repo.id, place.person, crate::db::now()],
-                )?;
+                if keeps {
+                    c.execute(
+                        "INSERT INTO bot_access (bot_id, repo_id, level, granted_by, created_at) VALUES (?, ?, 'write', ?, ?) ON CONFLICT DO NOTHING",
+                        params![me.bot.id, repo.id, place.person, crate::db::now()],
+                    )?;
+                }
                 if let Some(a) = &acting {
                     super::manage::receipt(c, a, "repo.created", &repo.id, &format!("Made {} in {}", repo.full_name(), if t == place.person { "your own space" } else { &repo.owner }), &json!({}))?;
                 }
@@ -211,7 +258,7 @@ pub(crate) async fn create_repo(code: &Arc<Code>, caller: &Caller, input: &Value
         }
         (_, target) => {
             let what = format!("the repo {name}");
-            let mut body = input.clone();
+            let mut body = input;
             if let Some(o) = body.as_object_mut() {
                 o.remove("owner");
             }
@@ -235,32 +282,37 @@ async fn make_repo(code: &Arc<Code>, person: &str, target: &str, input: &Value) 
 }
 
 /// After a person answered a placement card with `space:<owner>`: the thing, made there as them
-/// (their rights now, through the same route a person uses), and for a "where" card in a chat,
-/// that place kept as the chat's.
-pub(crate) async fn approved(code: &Arc<Code>, caller: &Caller, session: &str, payload: &Value, option: &str) -> Result<()> {
-    let Some(owner) = option.strip_prefix("space:") else { return Ok(()) };
+/// (their rights now, through the same route a person uses), what was made in the answer; and,
+/// only when it was made, for a "where" card in a chat that hasn't started fresh since, that place
+/// kept as the chat's. Any refusal is the card's outcome (`requests::answer` keeps it on the card).
+pub(crate) async fn approved(code: &Arc<Code>, caller: &Caller, session: &str, payload: &Value, option: &str) -> Result<Value> {
+    let Some(owner) = option.strip_prefix("space:") else { return Ok(Value::Null) };
     let target = code.owner_or_404(owner)?;
     let data = &payload["data"];
     let by = data["by"].as_str().and_then(|b| super::bot_by_id(code.db.sql(), b).ok().flatten());
+    let person = code.bot_actor(caller);
     if let Some(bot) = &by {
+        allowed(code, bot, &person, &target.id)?;
         may_work_in(code, bot, &target.id)?;
     }
-    if data["ask"] == true {
-        code.db.sql().execute("UPDATE bot_sessions SET space = ? WHERE id = ? AND subject_kind = 'chat'", params![target.id, session])?;
-    }
+    let mut made = Value::Null;
     if data["data"]["make"] == "repo" {
         let mut body = data["data"]["input"].clone();
         body["owner"] = json!(target.name);
         let repo = code.create_repo(caller, &body).await?;
-        if let Some(bot) = &by {
-            let person = code.bot_actor(caller);
+        if let Some(bot) = by.as_ref().filter(|b| keeps_access(b, &target.id)) {
             code.db.sql().execute(
                 "INSERT INTO bot_access (bot_id, repo_id, level, granted_by, created_at) VALUES (?, ?, 'write', ?, ?) ON CONFLICT DO NOTHING",
                 params![bot.id, repo.id, person, crate::db::now()],
             )?;
         }
+        made = json!({ "repo": repo.full_name() });
     }
-    Ok(())
+    let fresh_then = data["fresh"].as_u64().unwrap_or(0) as usize;
+    if data["ask"] == true && fresh_count(code, session) == fresh_then {
+        code.db.sql().execute("UPDATE bot_sessions SET space = ? WHERE id = ? AND subject_kind = 'chat'", params![target.id, session])?;
+    }
+    Ok(made)
 }
 
 /// The prompt's part (§4.5): where this turn is, where new things go, and that anything else is

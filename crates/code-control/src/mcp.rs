@@ -2028,8 +2028,9 @@ fn audit_call(code: &Code, headers: &HeaderMap, name: &str, result: &Value) {
         _ => return,
     };
     // What a bot's turn writes to its person's own profile is theirs, never the owner's record
-    // (docs/code/bots.md §7.9): reading their preferences is all the owner's log says of it.
-    if bot.is_some() && crate::bots::profile::UNAUDITED_TOOLS.contains(&name) {
+    // (docs/code/bots.md §7.9): a refused write is logged (the tool, never its arguments), and
+    // reading their preferences, by name.
+    if bot.is_some() && crate::bots::profile::UNAUDITED_TOOLS.contains(&name) && result["isError"] != true {
         return;
     }
     let actor = if matches!(caller, Caller::App { .. }) { token.clone() } else { code.bot_actor(&caller) };

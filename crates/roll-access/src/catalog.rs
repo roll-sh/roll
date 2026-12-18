@@ -2940,6 +2940,7 @@ static ROWS: &[Row] = &[
     row("PUT", "/v1/code/me/profile/settings", "code", W, Tgt::Product).session_only("changing who reads your preferences", "/dashboard/settings/profile"),
     row("PATCH", "/v1/code/me/profile/{id}", "code", W, Tgt::Product).session_only("writing your profile", "/dashboard/settings/profile"),
     row("DELETE", "/v1/code/me/profile/{id}", "code", W, Tgt::Product),
+    row("POST", "/v1/code/me/profile/{id}/confirm", "code", W, Tgt::Product).session_only("confirming what a bot saved to your profile", "/dashboard/settings/profile"),
     row("GET", "/v1/code/inbox/count", "code", R, Tgt::Product),
     row("POST", "/v1/code/inbox/read", "code", W, Tgt::Product),
     row("POST", "/v1/code/inbox/done", "code", W, Tgt::Product),
@@ -3205,7 +3206,7 @@ static ROWS: &[Row] = &[
     // bot's own turn reaches it (a grant's caller is a person, refused by the route); writes are
     // write.
     row("GET", "/v1/code/agents/{owner}/bots/{handle}/profile", "agents", R, one(&["owner"], "owner")),
-    row("POST", "/v1/code/agents/{owner}/bots/{handle}/profile", "agents", W, one(&["owner"], "owner")),
+    row("POST", "/v1/code/agents/{owner}/bots/{handle}/profile", "agents", W, one(&["owner"], "owner")).flow_holds("changes what a person's bots follow"),
     row("DELETE", "/v1/code/agents/{owner}/bots/{handle}/profile/{id}", "agents", W, one(&["owner"], "owner")),
     // Undoing what a bot's turn changed (§4.4): the person it worked for, or the owner's admins,
     // as the route decides, in their signed-in session.

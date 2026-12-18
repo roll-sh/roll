@@ -977,6 +977,9 @@ impl Db {
                 c.execute(&format!("DELETE FROM {t} WHERE owner_id = ?"), [id])?;
             }
             c.execute("DELETE FROM follows WHERE follower = ?1 OR followee = ?1", [id])?;
+            // A person's own profile goes with them (docs/code/bots.md §7.9).
+            c.execute("DELETE FROM person_profile WHERE person = ?", [id])?;
+            c.execute("DELETE FROM person_profile_settings WHERE person = ?", [id])?;
             crate::ci_runners::store::forget_owner(c, id)?;
             c.execute("DELETE FROM owners WHERE id = ?", [id])?;
             Ok(true)

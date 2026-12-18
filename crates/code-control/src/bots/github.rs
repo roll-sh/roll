@@ -192,7 +192,7 @@ fn card(code: &Code, u: &Using, kind: &str, payload: &Value) -> Result<Value> {
 /// level?, visibility?}` → 202 `{status: "awaiting_approval", request}` (the person's card), 202
 /// `{status: "connect_github" | "install_app", reason, request}`, or 200 `{status:
 /// "already_imported", repo}`. Refusals: 403 `beyond_your_rights`, `personal_bots_off`, `personal_work_off` (§4.5), `no_push`.
-async fn import(State(code): State<Arc<Code>>, caller: Caller, Path((owner, handle)): Path<(String, String)>, Body(b): Body) -> Result<(StatusCode, Json<Value>)> {
+async fn import(State(code): State<Arc<Code>>, caller: Caller, headers: axum::http::HeaderMap, Path((owner, handle)): Path<(String, String)>, Body(b): Body) -> Result<(StatusCode, Json<Value>)> {
     let u = using(&code, &caller, &owner, &handle)?;
     let full = b.get("repo").and_then(Value::as_str).map(str::trim).unwrap_or_default();
     let Some((gh_owner, gh_repo)) = full.split_once('/').filter(|(o, r)| !o.is_empty() && !r.is_empty() && !r.contains('/')) else {
@@ -205,7 +205,8 @@ async fn import(State(code): State<Arc<Code>>, caller: Caller, Path((owner, hand
         None => None,
     };
     let place = super::place::of_turn(&code, &u.bot, &u.turn.id)?;
-    let (decision, target) = super::place::decide(&code, &u.bot, &place, named.as_deref())?;
+    let untrusted = caller.bot().map(|me| super::profile::turn_untrusted(&code, me, &headers)).transpose()?.flatten().is_some();
+    let (decision, target) = super::place::decide(&code, &u.bot, &place, named.as_deref(), untrusted)?;
     let into = match &target {
         Some(t) => {
             let o = code.db.owner_by_id(t)?.ok_or_else(|| Error::NotFound("owner".into()))?;
