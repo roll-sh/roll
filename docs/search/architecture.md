@@ -1732,8 +1732,11 @@ through its own context.
   sync's start, after each page, at its end). Every change, and a running sync's progress at most
   every 2 seconds, is a `search.connector.state` event on `Control::connector_events` (an
   in-process broadcast of `{kind, cluster, connector, service, state, previous, indexed, error,
-  last_synced, at}`, never a credential or a row) and a log line, for the workspace's live feed to
-  carry. A link that falls behind its schedule turns `lagging` on the control plane's background
+  last_synced, at}`, never a credential or a row) and a log line. rolld forwards each to the
+  workspace (`search::connector_states_to_workspace`): a `resource.changed` event (part
+  `connector`, its `state`, `count` while it reads, `reason` when it failed) on every canvas the
+  cluster is on (docs/workspace.md, "Parts of a resource"); one the broadcast drops under lag is
+  caught by the dashboard's next read of the cluster. A link that falls behind its schedule turns `lagging` on the control plane's background
   pass, since no sync reports what doesn't happen. A takeover's new owner knows a sleeping
   cluster's links only from their documents, once it loads it. What a node keeps of its links goes
   with them: a link deleted through roll's API or its cluster deleted at once, and one deleted
