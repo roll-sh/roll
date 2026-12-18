@@ -673,7 +673,7 @@ impl roll_access::ApprovalChat for ChatCards {
 pub struct CodeReach(pub Arc<Access>);
 
 impl code_control::GrantReach for CodeReach {
-    fn reader(&self, ext: &axum::http::Extensions) -> Option<Box<dyn Fn(&str) -> bool + Send + Sync>> {
+    fn reader(&self, ext: &axum::http::Extensions) -> Option<code_control::ext::RepoCheck> {
         use roll_auth::scope::{Action, Outcome, Target};
         let grant = roll_auth::Grant::on(ext)?.scope.clone();
         let policy = self.0.policy_now();
