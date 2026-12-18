@@ -272,11 +272,13 @@ pub struct Problem {
     algorithms: bool,
     /// An existing account's URL (409 on a key change to a key in use).
     pub(crate) location: Option<String>,
+    /// When to ask again, in seconds (`Retry-After`), where it's known: a device's renewal.
+    pub(crate) retry_after: Option<i64>,
 }
 
 impl Problem {
     pub(crate) fn new(kind: &'static str, status: u16, detail: impl Into<String>) -> Problem {
-        Problem { kind, status, detail: detail.into(), algorithms: false, location: None }
+        Problem { kind, status, detail: detail.into(), algorithms: false, location: None, retry_after: None }
     }
     pub(crate) fn malformed(detail: impl Into<String>) -> Problem {
         Problem::new("malformed", 400, detail)
@@ -290,6 +292,11 @@ impl Problem {
     pub(crate) fn algorithms(mut self) -> Problem {
         self.algorithms = true;
         self
+    }
+    /// 429 `rateLimited` for a device that isn't due another certificate ([`devices::due`]):
+    /// why, and `Retry-After` until it is.
+    fn not_due((why, at): (String, i64), now: i64) -> Problem {
+        Problem { retry_after: Some(((at - now).max(0) + 999) / 1000), ..Problem::new("rateLimited", 429, why) }
     }
     fn not_found(what: &str) -> Problem {
         Problem::new("malformed", 404, format!("no such {what}"))
@@ -901,6 +908,17 @@ impl Secrets {
             // identifier (at its challenge), so ordering can't tell which devices are on it.
             self.device_asked(req.ca, ip)?;
         }
+        // A device an account with a binding orders, not due another certificate: refused now,
+        // not after it attested. Never for one without a binding: that would tell anyone which
+        // devices have certificates here, as reading the inventory would.
+        if !live.device_only()
+            && let Some((_, value)) = ids.iter().find(|(k, _)| k == PERMANENT_IDENTIFIER)
+        {
+            let (d, now) = (devices::device_key(value).map_err(Problem::malformed)?, self.db.now_ms()?);
+            if let Some(not) = self.db.read(|c| devices::due(c, req.ca, &d, now))? {
+                return Err(Problem::not_due(not, now));
+            }
+        }
         if devices == 0 && !live.pre_authorize && self.acme.checks.get().is_none() {
             return Err(Problem::new("rejectedIdentifier", 400, "this server validates no challenges: an admin of the CA's project can pre-authorize its bindings' names"));
         }
@@ -1029,8 +1047,10 @@ impl Secrets {
         let device_key = inventoried.as_deref().map(devices::device_key).transpose().map_err(Problem::malformed)?;
         let now = self.db.now_ms()?;
         // A device renews only so often (and again as it's issued).
-        if let Some(d) = &device_key {
-            self.db.read(|c| devices::due(c, req.ca, d, now))?;
+        if let Some(d) = &device_key
+            && let Some(not) = self.db.read(|c| devices::due(c, req.ca, d, now))?
+        {
+            return Err(Problem::not_due(not, now));
         }
         // Claimed in one write: no two nodes sign one order.
         let claimed = self.db.write(|c| {
@@ -1090,8 +1110,10 @@ impl Secrets {
                 return Err(Error::Forbidden(format!("{identifier} was taken off {}'s device inventory, or its place there now ends before this certificate would", live.ca_name)));
             }
             let device = &device_key;
-            if let Some(d) = device {
-                devices::due(c, req.ca, d, at)?;
+            if let Some(d) = device
+                && let Some((why, _)) = devices::due(c, req.ca, d, at)?
+            {
+                return Err(Error::TooMany(why));
             }
             let chain = format!("{}{}", s.certificate, s.ca_chain);
             c.execute(

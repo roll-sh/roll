@@ -233,3 +233,17 @@ impl roll_accounts::scim_groups::Directory for Directory {
         self.0.forget_connection_groups(conn).map(|_| ()).map_err(dir_error)
     }
 }
+
+/// Whether a session still works, for the workspace's live feed streams: roll accounts, asked on
+/// every check, never remembered.
+pub struct FeedSessions(pub std::sync::Arc<roll_accounts::Accounts>);
+
+impl roll_workspace::Sessions for FeedSessions {
+    fn session_live(&self, user: &str, session: &str) -> Result<bool, String> {
+        self.0.session_live(user, session).map_err(|e| e.to_string())
+    }
+
+    fn is_admin(&self, user: &str) -> Result<bool, String> {
+        self.0.user(user).map(|u| u.admin && !u.disabled).map_err(|e| e.to_string())
+    }
+}
