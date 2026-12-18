@@ -6727,6 +6727,10 @@ async fn a_forks_build_is_never_shared() {
     assert_eq!((&from[0], &from[2]), (&forks, &forks), "the fork's starts run from its preview's own build");
     assert!(from[1] == from[3] && from[1].shared.is_some() && from[1].change == e.project, "the repo's own from the project's: {from:?}");
     assert!(iso.job_envs.lock()[0].iter().any(|(k, _)| k == "ROLL_PREVIEW") && !iso.job_envs.lock()[1].iter().any(|(k, _)| k == "ROLL_PREVIEW"), "the fork's build reads its own start's environment");
+    // Nor does it hold the project's build: that goes with the last preview of the repo's own
+    // code at the revision, whatever a fork's still runs.
+    rt.remove(&ours.id, "api").await.unwrap();
+    assert!(iso.images.lock().iter().all(|i| i.of.shared.is_none()), "{:?}", iso.images.lock());
 }
 
 /// Code from outside the repo never touches the repo's package cache: a fork's jobs get a cache of
