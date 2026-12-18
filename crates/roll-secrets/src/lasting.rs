@@ -109,7 +109,8 @@ pub struct LastingAccess {
     pub what: String,
     /// Who made it: `usr_…` or a token of theirs (`token:<id>`).
     pub maker: String,
-    /// The person it reads as (`usr_…`).
+    /// The person it reads as (`usr_…`); empty for a reference or an import a person didn't
+    /// write (the operator, a token with no person, an import set where nobody had to decide it).
     pub person: String,
     pub made_at: i64,
     /// The lasting approval (a reveal request's id) it was made under; absent: made before
@@ -193,13 +194,19 @@ impl Secrets {
         let mut out = vec![];
         for f in found {
             if !makers.contains_key(&f.by) {
-                let person = match self.maker(&f.by)? {
-                    Origin::Person(p) => Some(p),
-                    Origin::Operator | Origin::Gone => None,
+                let person = match f.by.as_str() {
+                    "" => None,
+                    by => match self.maker(by)? {
+                        Origin::Person(p) => Some(p),
+                        Origin::Operator | Origin::Gone => None,
+                    },
                 };
                 makers.insert(f.by.clone(), person);
             }
-            let Some(person) = makers[&f.by].clone() else { continue };
+            // A link from another environment is read by everyone who reads it, whoever wrote it:
+            // listed whatever its maker (`person` empty when it isn't a person's).
+            let link = [crate::gated_links::VALUE_REFERENCE, crate::gated_links::IMPORT].contains(&f.lasting.registration.as_str());
+            let Some(person) = makers[&f.by].clone().or_else(|| link.then(String::new)) else { continue };
             let approval = f.approval.clone().or_else(|| approvals.get(&(f.lasting.registration.clone(), f.id.clone())).cloned());
             out.push(LastingAccess { what: f.lasting.what(), id: f.id, lasting: f.lasting, maker: f.by, person, made_at: f.made_at, approval, active: f.active, problem: f.problem });
         }
