@@ -126,7 +126,7 @@ export function TableBrowser({ service, env, source, view, onView, estimate }: {
                         className={`flex w-full flex-col items-start px-3 py-2 transition-colors ${s ? "text-fg" : "text-muted hover:text-fg"}`}
                       >
                         <span className="inline-flex items-center gap-1">
-                          {f?.primary_key && <KeyRound className="size-3 text-subtle" strokeWidth={1.5} aria-label="primary key" />}
+                          {f?.primary_key && <KeyRound className="size-3.5 text-subtle" strokeWidth={1.5} aria-label="primary key" />}
                           {c}
                           {s && (s.desc ? <ArrowDown className="size-3.5" strokeWidth={1.5} /> : <ArrowUp className="size-3.5" strokeWidth={1.5} />)}
                           {s && view.sort.length > 1 && <span className="text-[10.5px] tabular-nums text-subtle">{at + 1}</span>}
