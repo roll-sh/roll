@@ -3030,7 +3030,7 @@ The twenty-second review (of #2723-#2724, and a pass over repo browsing) found, 
   `components/bots/app-ui.tsx`, which brought all 9 KiB of that module onto the pull request page.
   990 → 981 KiB of its 990.
 
-## Email for the inbox (#TAG)
+## Email for the inbox (#2981)
 
 - What writes a person's inbox row queues their mail in the same write (`mail.rs`), as their
   setting chooses: participating until they choose (mentions, review requests, assignments,
