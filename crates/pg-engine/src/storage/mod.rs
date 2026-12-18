@@ -3825,15 +3825,38 @@ impl Store {
     /// When L1 has marked files worth writing again (`reclaimable`), a thread (at the lowest
     /// CPU priority, `SCHED_IDLE`: it runs only on CPUs nothing else wants) writes them again
     /// on real pressure or once the store is idle (`opts.reclaim`), never while a client
-    /// statement runs: a rewrite a statement's start finds running is abandoned. It looks
+    /// statement runs: a rewrite a statement's start finds running is abandoned. It writes a
+    /// linked run left in L1 again too (`unsettled`), first, at once and to its end. It looks
     /// every `RECLAIM_TICK`, and ends when no such file is left or the store closes. VACUUM
     /// doesn't write them: its dead entries are unreadable already, and their space is taken
     /// back by the next compaction that meets the file (a write into its range) or by this
     /// thread, as PostgreSQL's VACUUM leaves its pages' freed space to later inserts.
+    /// A commit's linked run in L1 (`alone_at_bottom` put it there, at the commit or by
+    /// `place_linked`) in a store with column blocks (format 5). Its blocks are the run
+    /// writer's plain row blocks (`SstWriter::plain_blocks`), and a scan of them costs about
+    /// half again what the bottom level's column blocks do (BENCH "A linked run in L1 written
+    /// again in the bottom level's form"). The reclaim thread writes it again in that form
+    /// (`reclaim_one`: zstd with a dictionary, column blocks, its blocks clean for a later
+    /// compaction to copy), as a clean close does (`rewrite_linked_l1_for_close`), off every
+    /// statement's path: at its next look, at the lowest CPU priority, and to its end. It
+    /// doesn't wait for the store to be idle, nor stop for a statement: the queries that
+    /// follow a load or a REINDEX read the file, and a rewrite stopped and begun again is the
+    /// same work twice (the 22 after a COPY load cost 25% more that way). In format 4 a run's
+    /// blocks scan as cheaply as the bottom form's: they stay as they are.
+    ///
+    /// Only a run that begins with a table's rows (index id 0): column blocks hold rows, and an
+    /// index's entries scan as cheaply from the run's blocks, so writing a REINDEX's run again
+    /// would be its cost for nothing (REINDEX +17% to +38% with its background work counted).
+    fn unsettled(&self, s: &SstReader) -> bool {
+        let rows = s.meta.first_key.get(4..8).is_some_and(|id| id == [0u8; 4]);
+        self.opts.colblocks && s.meta.commit_ts.is_some() && rows
+    }
+
     fn schedule_reclaim(self: &Arc<Self>) {
         let r = &self.opts.reclaim;
         let never = r.dead_percent == 0 && r.idle == std::time::Duration::MAX;
-        if !self.opts.background || never || !self.view().l1.iter().any(|s| reclaimable(s)) || self.reclaim_running.swap(true, Ordering::AcqRel) {
+        let wanted = self.view().l1.iter().any(|s| (!never && reclaimable(s)) || self.unsettled(s));
+        if !self.opts.background || !wanted || self.reclaim_running.swap(true, Ordering::AcqRel) {
             return;
         }
         let weak = Arc::downgrade(self);
@@ -3857,15 +3880,21 @@ impl Store {
                     let (dead, entries) = v.l1.iter().fold((0u64, 0u64), |(d, e), s| (d + s.meta.dead, e + s.meta.entries));
                     let pressure = this.opts.reclaim.dead_percent > 0 && dead * 100 >= entries * this.opts.reclaim.dead_percent as u64;
                     let due = pressure || seen.1.elapsed() >= this.opts.reclaim.idle;
-                    let worst = v.l1.iter().filter(|s| reclaimable(s)).max_by_key(|s| s.meta.dead).cloned();
-                    worst.map(|f| (f, due))
+                    let worst = v.l1.iter().filter(|s| !never && reclaimable(s)).max_by_key(|s| s.meta.dead).cloned();
+                    let unsettled = v.l1.iter().find(|s| this.unsettled(s)).cloned();
+                    // (A file to write, whether now, and whether a statement stops it.)
+                    match (unsettled, worst) {
+                        (Some(f), _) => Some((f, true, false)),
+                        (None, Some(f)) => Some((f, due, true)),
+                        (None, None) => None,
+                    }
                 };
                 wait = true;
                 let done = match next {
                     _ if this.closed.load(Ordering::Acquire) => true,
                     None => true,
-                    Some((_, false)) => false,
-                    Some((f, true)) => match this.reclaim_one(&f, Some(&busy)) {
+                    Some((_, false, _)) => false,
+                    Some((f, true, stops)) => match this.reclaim_one(&f, stops.then_some(&busy as &dyn Fn() -> bool)) {
                         Ok(written) => {
                             // (The next at once, unless a statement stopped this one.)
                             wait = !written;
@@ -3880,7 +3909,10 @@ impl Store {
                 if done {
                     this.reclaim_running.store(false, Ordering::Release);
                     // (A file marked after the last look schedules it again.)
-                    if !this.closed.load(Ordering::Acquire) && this.view().l1.iter().any(|s| reclaimable(s)) && !this.reclaim_running.swap(true, Ordering::AcqRel) {
+                    if !this.closed.load(Ordering::Acquire)
+                        && this.view().l1.iter().any(|s| (!never && reclaimable(s)) || this.unsettled(s))
+                        && !this.reclaim_running.swap(true, Ordering::AcqRel)
+                    {
                         continue;
                     }
                     return;
@@ -5050,6 +5082,7 @@ const RECLAIM_DEAD: u64 = 16;
 /// How often the reclaim thread looks at the store's pressure and idleness
 /// (`Store::schedule_reclaim`).
 const RECLAIM_TICK: std::time::Duration = std::time::Duration::from_secs(1);
+
 
 fn reclaimable(s: &SstReader) -> bool {
     s.meta.dv.is_some() && s.meta.dead * RECLAIM_DEAD >= s.meta.entries
@@ -7669,6 +7702,78 @@ mod tests {
                 drop(r2);
                 assert_eq!(s.get_with(&mut r, &k, true).unwrap().and_then(|v| v.1), want, "get {i} again");
             }
+        }
+    }
+
+    /// A commit's linked run in L1 of a store with column blocks is written again in the
+    /// bottom level's form by the reclaim thread (`Store::unsettled`):
+    /// column blocks, versions at the commit's ts, blocks a compaction may copy; the rows read
+    /// the same, and after a reopen. A store without column blocks leaves the run as it is.
+    #[test]
+    fn a_linked_run_in_l1_gets_column_blocks_in_the_background() {
+        use crate::types::Value;
+        for cols in [true, false] {
+            let dir = tempfile::tempdir().unwrap();
+            let o = || StoreOptions { memtable_bytes: 1 << 20, sync: false, background: true, colblocks: cols, ..Default::default() };
+            let mut s = Store::open(dir.path(), o()).unwrap();
+            let spill = dir.path().join(SPILL_DIR);
+            std::fs::create_dir_all(&spill).unwrap();
+            // (A table's rows, as a load's run holds them: its prefix then a row id.)
+            let key = |i: u64| [&[0u8, 0, 0, 9, 0, 0, 0, 0][..], &i.to_be_bytes()[..]].concat();
+            let value = |i: u64| {
+                let mut b = vec![row::ROW_HEADER];
+                sst::put_varint(&mut b, 100 + i);
+                b.extend(row::encode_row(&[Value::Int8(i as i64), Value::Text(format!("row {i}").into()), Value::Int4(7)]));
+                b
+            };
+            let mut w = SstWriter::create_run(&spill, 1, true).unwrap();
+            for i in 0..5000 {
+                w.add(&mvcc_key(&key(i), 3), Some(&value(i))).unwrap();
+            }
+            let run = Arc::new(SstReader::open(&spill, w.finish().unwrap(), s.opts.cache.clone()).unwrap());
+            // (And an index's entries, as a REINDEX's run holds them: left as they are.)
+            let entry = |i: u64| [&[0u8, 0, 0, 9, 0, 0, 0, 1][..], &i.to_be_bytes()[..]].concat();
+            let mut w = SstWriter::create_run(&spill, 2, true).unwrap();
+            for i in 0..5000 {
+                w.add(&mvcc_key(&entry(i), 3), Some(&key(i))).unwrap();
+            }
+            let entries = Arc::new(SstReader::open(&spill, w.finish().unwrap(), s.opts.cache.clone()).unwrap());
+            let ts = s.commit_sorted(0, &mut std::iter::empty(), |_, _| Ok(()), &|_, _| Ok(()), |_| {}, vec![run, entries]).unwrap();
+            let in_l1 = |s: &Store| s.view().l1.iter().find(|f| f.meta.first_key.starts_with(&[0, 0, 0, 9, 0, 0, 0, 0])).cloned();
+            let index_file = |s: &Store| s.view().l1.iter().find(|f| f.meta.first_key.starts_with(&[0, 0, 0, 9, 0, 0, 0, 1])).cloned();
+            let file = |s: &Store| in_l1(s).unwrap();
+            // (In L1 at the commit, or by `place_linked` when the commit found `bg` busy.)
+            let start = std::time::Instant::now();
+            while in_l1(&s).is_none() && start.elapsed() < std::time::Duration::from_secs(10) {
+                std::thread::sleep(std::time::Duration::from_millis(20));
+            }
+            assert_eq!(file(&s).meta.commit_ts, Some(ts), "cols={cols}");
+            if cols {
+                // (The thread looks every second.)
+                let start = std::time::Instant::now();
+                while file(&s).meta.commit_ts.is_some() && start.elapsed() < std::time::Duration::from_secs(30) {
+                    std::thread::sleep(std::time::Duration::from_millis(50));
+                }
+                let f = file(&s);
+                assert_eq!((f.meta.commit_ts, f.meta.cols), (None, true), "not written again");
+                assert!(f.meta.clean.as_ref().is_some_and(|c| c.count() > 0), "no clean blocks");
+                // (The thread's next looks find nothing more to write.)
+                std::thread::sleep(std::time::Duration::from_millis(1500));
+                assert_eq!(index_file(&s).map(|f| f.meta.commit_ts), Some(Some(ts)), "the index's run written again");
+            } else {
+                assert!(!s.unsettled(&file(&s)));
+            }
+            let check = |s: &Store| {
+                for i in (0..5000).step_by(97) {
+                    assert_eq!(s.get_version(&key(i), ts).unwrap(), Some((ts, Some(Bytes::from(value(i))))), "cols={cols} row {i}");
+                }
+            };
+            check(&s);
+            s.close().unwrap();
+            drop(s);
+            s = Store::open(dir.path(), o()).unwrap();
+            check(&s);
+            assert!(file(&s).meta.commit_ts.is_none(), "cols={cols}: a clean close writes it again either way");
         }
     }
 
