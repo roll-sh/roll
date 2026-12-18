@@ -104,6 +104,7 @@ DELETE /v1/previews/{id}/shell/sessions/{sh}                                   i
 POST /v1/previews/{id}/shell/sessions/{sh}/keys                                answers or sets a credential
 POST /v1/previews/{id}/shell/sessions/{sh}/resize                              interactive (a shell, files, a forward): an admin's, live
 GET /v1/previews/{id}/shell/sessions/{sh}/screen                               interactive (a shell, files, a forward): an admin's, live
+POST /v1/previews/{id}/sign-off                                                a person's call (approving, accepting, cutting off)
 POST /v1/previews/{id}/visual/accept                                           a person's call (approving, accepting, cutting off)
 POST /v1/previews/{id}/visual/refuse                                           a person's call (approving, accepting, cutting off)
 POST /v1/previews/{id}/notes                                                   a person's call (a note or a reply roll's window posts as them on a preview of no change; a change's are roll code reviews)

@@ -54,9 +54,29 @@ import {
 import { RepoConversation } from "@/components/bots/comments";
 import { MentionTextarea } from "@/components/bots/mention-list";
 import { ReviewTextBox, type ReviewTextProps } from "./review-text";
+import { usePictures } from "./use-pictures";
+import { uploading } from "@/lib/comment-pictures";
 import { LinkedIssue } from "./linked-issue";
 import { useReactions } from "@/components/bots/reactions";
 import { EditableBody, EditableTitle, LabelsField } from "./edit-in-place";
+
+/** A review comment's box on this page: mentions (people only: a thread's mention tells a person
+ *  and summons no bot) and pictures pasted or dropped in, as the conversation's box takes them. */
+function ReviewBox({ repo, inputRef, ...p }: ReviewTextProps & { repo: string }) {
+  const own = useRef<HTMLTextAreaElement>(null);
+  const ref = inputRef ?? own;
+  const pictures = usePictures(repo, p.value, p.onValue, ref);
+  return (
+    <>
+      <MentionTextarea {...p} inputRef={ref} repo={repo} peopleOnly onPaste={pictures.onPaste} onDrop={pictures.onDrop} onDragOver={pictures.onDragOver} />
+      {(pictures.note || uploading(p.value)) && (
+        <p role={pictures.note ? "alert" : "status"} className={`mt-1 text-[12px] ${pictures.note ? "text-danger" : "text-subtle"}`}>
+          {pictures.note ?? "Uploading…"}
+        </p>
+      )}
+    </>
+  );
+}
 
 /** `o` without `k`. */
 const omit = (o: Record<string, string>, k: string) => Object.fromEntries(Object.entries(o).filter(([key]) => key !== k));
@@ -296,7 +316,7 @@ export function CodeChange({ fullName, id }: { fullName: string; id: string }) {
   const repoName = repo?.full_name;
   // Review comments mention people as the conversation's comments do (a thread's mention tells a
   // person and summons no bot: people only).
-  const mentionBox = useMemo(() => (repoName ? (p: ReviewTextProps) => <MentionTextarea {...p} repo={repoName} peopleOnly /> : null), [repoName]);
+  const mentionBox = useMemo(() => (repoName ? (p: ReviewTextProps) => <ReviewBox {...p} repo={repoName} /> : null), [repoName]);
   const reviewedHead = reviewed?.head;
   // Nothing newer to compare with (reviewed again, at this head): the whole diff, and so after the next push too.
   useEffect(() => {

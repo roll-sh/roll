@@ -6,7 +6,8 @@ import { ApiError } from "@/lib/code-call";
 import { diffLines, type Line } from "@/lib/diff";
 import { viewerBots, type Instructions, type InstructionsRevision } from "@/lib/bots-api";
 import { ago } from "@/lib/time";
-import { errorText, Failed, field, ghost, Rows, SavedNote, sheet, solid, Tag, useLoad } from "./app-ui";
+import { Failed, field, ghost, Rows, SavedNote, sheet, solid, Tag, useLoad } from "./app-ui";
+import { errorText } from "@/lib/error-text";
 import { useNow } from "./clock";
 
 /**

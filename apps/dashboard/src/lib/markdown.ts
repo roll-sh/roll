@@ -1,7 +1,7 @@
 /**
  * A small markdown parser for review comments: paragraphs, headings, lists, quotes, fenced code,
- * rules, pipe tables, `<details>` blocks, and inline code, bold, italics, strikethrough, links and
- * `<sub>`. It returns tokens, never HTML, so the page renders them as React nodes and other raw
+ * rules, pipe tables, `<details>` blocks, and inline code, bold, italics, strikethrough, links,
+ * images and `<sub>`. It returns tokens, never HTML, so the page renders them as React nodes and other raw
  * HTML in a comment (bots send plenty) stays text. READMEs are rendered by the server instead.
  */
 
@@ -12,6 +12,8 @@ export type Inline =
   | { t: "em"; c: Inline[] }
   | { t: "del"; c: Inline[] }
   | { t: "link"; href: string; c: Inline[] }
+  /** `![alt](src)`: shown only when it's one of roll's own pictures (the renderer decides). */
+  | { t: "img"; src: string; alt: string }
   | { t: "sub"; c: Inline[] }
   | { t: "br" };
 
@@ -224,6 +226,26 @@ export function parseInline(src: string): Inline[] {
         continue;
       }
     }
+    if (ch === "!" && rest[1] === "[") {
+      const m = /^!\[([^\]\n]*)\]\((https?:\/\/[^)\s]+)(?:\s+"[^"]*")?\)/.exec(rest);
+      if (m) {
+        flush();
+        out.push({ t: "img", src: m[2], alt: m[1] });
+        i += m[0].length;
+        continue;
+      }
+    }
+    if (ch === "[" && rest[1] === "!") {
+      // A linked picture (`[![CI](badge)](link)`): the picture inside the link.
+      const m = /^\[!\[([^\]\n]*)\]\((https?:\/\/[^)\s]+)\)\]\(([^)\s]+)\)/.exec(rest);
+      const href = m && safeHref(m[3]);
+      if (m && href) {
+        flush();
+        out.push({ t: "link", href, c: [{ t: "img", src: m[2], alt: m[1] }] });
+        i += m[0].length;
+        continue;
+      }
+    }
     if (ch === "[") {
       const m = /^\[([^\]\n]*)\]\(([^)\s]+)(?:\s+"[^"]*")?\)/.exec(rest);
       if (m) {
@@ -266,6 +288,6 @@ export function parseInline(src: string): Inline[] {
 /** The text of inline tokens, for titles and tests. */
 export function inlineText(c: Inline[]): string {
   return c
-    .map((n) => (n.t === "text" || n.t === "code" ? n.v : n.t === "br" ? "\n" : inlineText(n.c)))
+    .map((n) => (n.t === "text" || n.t === "code" ? n.v : n.t === "br" ? "\n" : n.t === "img" ? n.alt : inlineText(n.c)))
     .join("");
 }

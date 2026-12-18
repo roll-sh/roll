@@ -2,6 +2,7 @@ import { Fragment, type ReactNode } from "react";
 import { Link } from "@/components/link";
 import { parseMarkdown, type Block, type Inline } from "@/lib/markdown";
 import { REF } from "@/lib/message-links";
+import { CommentImage } from "./comment-image";
 
 /**
  * A review comment's markdown, as React nodes (raw HTML stays text). Uses the README styles at
@@ -109,6 +110,8 @@ function renderer(repo?: string) {
               {inline(n.c, true, inCell)}
             </a>
           );
+        case "img":
+          return <CommentImage key={i} src={n.src} alt={n.alt} inLink={inLink} />;
         case "sub":
           return (
             <sub key={i} className="text-[11px] text-subtle">

@@ -2758,6 +2758,8 @@ impl Engine {
         // Who speaks for a Git URL service's branch as of now: another project's preview of it
         // stays on its own sheet (`report_on_git`).
         let _ = self.refresh_voice(&row);
+        // Up at a head: the people named to sign off are asked there, before it's said.
+        self.ask_sign_off(&row, &s).await;
         if let Ok(mut p) = self.store.view(row) {
             // A review kept from where a browser ran (the deployment's runtime changed since) is
             // required of no change where none runs now: no new head could be compared.
