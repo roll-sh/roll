@@ -6,7 +6,7 @@ import { viewerBots, type BotRequest, type RequestAnswer } from "@/lib/bots-api"
 import { approvalOf, wordsAnswer, wordsPlaceholder } from "@/lib/bot-state";
 import { manageOf, manageTitle } from "@/lib/bot-together";
 import { TeammateHead } from "./chat-together";
-import { errorText } from "./app-ui";
+import { errorText } from "@/lib/error-text";
 import { Busy } from "./session-parts";
 import { dropInboxItem } from "@/lib/bots-inbox";
 import { afterManage, putTeamAnswer } from "@/lib/bots-team";

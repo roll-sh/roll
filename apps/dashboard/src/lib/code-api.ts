@@ -1470,6 +1470,16 @@ export interface Reaction {
   people: string[];
 }
 
+/** What of a person's inbox reaches their email (`GET /v1/code/me/email`): `participating` until
+ *  they choose (mentions, review requests, assignments, replies, their pull requests' outcomes),
+ *  `all` adds what they subscribed to and releases they watch. */
+export type EmailLevel = "off" | "participating" | "all";
+export interface EmailSetting {
+  level: EmailLevel;
+  /** Whether mail goes out on this roll at all. */
+  available: boolean;
+}
+
 /** One row of a person's inbox (`GET /v1/code/inbox`): a pull request or issue where something of
  *  theirs happened, with its newest cause. */
 export interface InboxItem {
@@ -2432,6 +2442,9 @@ export function createCodeApi(
     inboxUndone: (ids: string[]) => call<null>("POST", "/v1/code/inbox/undone", { ids }),
     /** Rows back to unread (GitHub's Mark as unread). */
     inboxUnread: (ids: string[]) => call<null>("POST", "/v1/code/inbox/unread", { ids }),
+    /** What of the inbox reaches the person's email, and whether mail goes out here at all. */
+    myEmail: () => call<EmailSetting>("GET", "/v1/code/me/email"),
+    setMyEmail: (level: EmailLevel) => call<EmailSetting>("PUT", "/v1/code/me/email", { level }),
     reviewRequests: (id: string) => call<ReviewRequest[]>("GET", `${ch(id)}/review-requests`),
     /** `@name`, `agent:name`, `app:name` or `roll`. */
     requestReview: (id: string, reviewer: string, required?: boolean) =>

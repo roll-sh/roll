@@ -678,6 +678,36 @@ public class ClientTests
         Assert.DoesNotContain("fake-value-2", e.ToString()); // the value is in no error
     }
 
+    /// <summary>
+    /// Read-your-writes across regions: a write's X-Roll-Seq goes back as X-Roll-Min-Seq on later
+    /// reads; a malformed or smaller one never replaces the newest.
+    /// </summary>
+    [Fact]
+    public async Task AWritesSeqIsSentBackOnLaterReads()
+    {
+        string?[] answers = { "1" + new string('0', 20), "7", "5", null };
+        var sent = new List<string?>();
+        using var rolld = new FakeRolld(r =>
+        {
+            int n;
+            lock (sent)
+            {
+                n = sent.Count;
+                sent.Add(r.Header("X-Roll-Min-Seq"));
+            }
+            var headers = n < answers.Length && answers[n] is { } seq ? new Dictionary<string, string> { ["X-Roll-Seq"] = seq } : null;
+            return r.Method == "PUT"
+                ? new(200, new Dictionary<string, object?> { ["change"] = null, ["secret"] = new Dictionary<string, object> { ["key"] = "A", ["version"] = 1 }, ["warnings"] = Array.Empty<string>() }, headers)
+                : new(200, FakeRolld.Values(new()), headers);
+        });
+        using var c = Client(rolld, o => { o.Api = FakeRolld.Url; o.Token = "rlt_fake"; o.Project = "prj_a"; });
+        await c.ValuesAsync("production");
+        await c.SetAsync("production", "/api", "A", "fake-value");
+        await c.ValuesAsync("production");
+        await c.ValuesAsync("production");
+        Assert.Equal(new string?[] { null, null, "7", "7" }, sent);
+    }
+
     [Fact]
     public async Task AnAnswerThatIsNotJsonNeverQuotesItself()
     {
