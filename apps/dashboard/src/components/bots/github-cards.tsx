@@ -1,8 +1,9 @@
-import { Check, CircleAlert, GitBranchPlus } from "lucide-react";
+import { GitBranchPlus } from "lucide-react";
 import { useState, type CSSProperties } from "react";
-import type { BotRequest, GithubCard, RepoImport } from "@/lib/bots-api";
+import type { BotRequest, GithubCard } from "@/lib/bots-api";
+import { ImportProgress } from "./import-progress";
 import { leaveFor } from "@/lib/github-trip";
-import { errorText } from "./app-ui";
+import { errorText } from "@/lib/error-text";
 import { Busy } from "./session-parts";
 import type { Answering } from "./request-answer";
 
@@ -124,25 +125,6 @@ export function GithubImportCard({ request: r, handle, answering: x }: { request
       )}
     </div>
   );
-}
-
-/** How an import is going, as the stream says it: importing (commits so far), imported, or why it failed. */
-export function ImportProgress({ imp }: { imp: RepoImport }) {
-  if (imp.state === "error")
-    return (
-      <span className="inline-flex min-w-0 items-center gap-1 text-danger">
-        <CircleAlert aria-hidden className="size-3 shrink-0" />
-        <span className="truncate">{imp.error ?? "The import failed"}</span>
-      </span>
-    );
-  if (imp.state === "done")
-    return (
-      <span className="inline-flex items-center gap-1 text-muted">
-        <Check aria-hidden className="size-3" />
-        Imported
-      </span>
-    );
-  return <span className="shimmer tabular-nums">{imp.total ? `Importing ${imp.commits.toLocaleString()} of ${imp.total.toLocaleString()} commits` : imp.commits ? `Importing · ${imp.commits.toLocaleString()} commits` : "Importing"}</span>;
 }
 
 /** An answered import card, kept where it was: what was imported and how it's going, or why it didn't. */

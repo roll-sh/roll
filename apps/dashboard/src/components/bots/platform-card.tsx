@@ -1,4 +1,4 @@
-import { Box, KeyRound, Plus, Rocket, Trash2 } from "lucide-react";
+import { Box, KeyRound } from "lucide-react";
 import type { CSSProperties } from "react";
 import type { BotRequest, PlatformAsk } from "@/lib/bots-api";
 import { askLine, askText, type AskLine } from "@/lib/bot-platform";
@@ -14,11 +14,10 @@ import type { Answering } from "./request-answer";
 type Asking = BotRequest & { platform: PlatformAsk };
 export const isPlatformAsk = (r: BotRequest): r is Asking => !!r.platform;
 
-const ICON: Record<string, typeof Box> = { Create: Plus, Delete: Trash2, Deploy: Rocket, Lend: KeyRound, "Show the credentials of": KeyRound };
 
 /** The line itself, names in mono and the project in the foreground. */
 export function AskWords({ line: a, className = "" }: { line: AskLine; className?: string }) {
-  const Icon = ICON[a.verb] ?? Box;
+  const Icon = a.verb === "Lend" || a.verb === "Show the credentials of" ? KeyRound : Box;
   return (
     <p className={`flex min-w-0 items-baseline gap-2 ${className}`} title={a.call ?? undefined}>
       <Icon aria-hidden className="size-3.5 shrink-0 translate-y-[2px] text-subtle" />

@@ -29,8 +29,8 @@ export const field =
 /** Money as the dashboard writes it: `$41.20`, `$0` for nothing. */
 export const usd = (n: number | null | undefined) => (n === null || n === undefined ? "—" : n === 0 ? "$0" : `$${n.toFixed(n >= 100 ? 0 : 2)}`);
 
-/** An error's words. */
-export const errorText = (e: unknown) => (e instanceof Error ? e.message : String(e));
+export { errorText } from "@/lib/error-text";
+import { errorText } from "@/lib/error-text";
 
 /** A section of a sheet: a title and its one-line lead, then what it holds. */
 export function Section({ title, lead, aside, id, children, className = "" }: { title: ReactNode; lead?: ReactNode; aside?: ReactNode; id?: string; children: ReactNode; className?: string }) {

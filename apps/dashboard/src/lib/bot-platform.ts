@@ -1,9 +1,9 @@
-import type { BotAction, BotPlatform, BotRequest, PlatformAsk } from "./bots-api";
+import type { BotAction, BotRequest, PlatformAsk } from "./bots-api";
 
 /**
  * A bot's work on roll's platform in plain words (docs/code/bots.md §5.14): the one line of a card
  * that asks ("Create Redis cache in project Shop"), a receipt's ("Made Redis rds_1 in Shop"), and
- * the setting's ("Everything you can reach"). No route, tool or rule name reaches the surface: the
+ * (the setting's are `lib/bot-reach.ts`). No route, tool or rule name reaches the surface: the
  * call's machinery stays in a tooltip.
  */
 
@@ -24,27 +24,9 @@ const THING: Record<string, string> = {
   observability: "logs",
 };
 
-/** What a product is called in a list of them ("Redis, Postgres and services"). */
-const PRODUCT: Record<string, string> = {
-  apps: "Services",
-  postgres: "Postgres",
-  redis: "Redis",
-  storage: "Storage",
-  streams: "Streams",
-  nosql: "NoSQL",
-  queues: "Queues",
-  tasks: "Tasks",
-  search: "Search",
-  secrets: "Secrets",
-  workspace: "Projects",
-  previews: "Previews",
-  observability: "Logs and metrics",
-};
-
 /** A workspace resource kind (a receipt's `<kind>:<id>` link) in a sentence. */
 const KIND: Record<string, string> = { service: "service", bucket: "bucket", stream: "stream", queue: "queue", tasks: "task queue", search: "search cluster", nosql: "NoSQL database", postgres: "Postgres", redis: "Redis", repo: "repo" };
 
-export const productWord = (p: string) => PRODUCT[p] ?? p;
 const thing = (product: string) => THING[product] ?? product;
 
 /** The parts of a platform card's line, for the card to set the names apart. */
@@ -127,20 +109,4 @@ export function madeLine(a: Pick<BotAction, "kind" | "text" | "link">): MadeLine
   if (!m) return null;
   const kind = /[?&]resource=([^:&]+):/.exec(a.link ?? "")?.[1] ?? m[1];
   return { thing: KIND[kind] ?? thing(m[1]), id: m[2], project: m[3] ?? null };
-}
-
-/** The settings group's line: what its turns reach, or why nothing. */
-export function platformLine(p: BotPlatform, projectName: (id: string) => string): string {
-  if (!p.available.length) return "Not on this roll";
-  if (!p.enabled) return "Only its repos";
-  const what = p.products === null ? "Everything you can reach" : p.products.length ? listWords(p.products.map(productWord)) : "Nothing";
-  if (p.projects === null) return what;
-  const where = p.projects.length === 1 ? projectName(p.projects[0]) : `${p.projects.length} projects`;
-  return `${what} · ${where}`;
-}
-
-function listWords(xs: string[]): string {
-  if (xs.length <= 2) return xs.join(" and ");
-  if (xs.length > 3) return `${xs.slice(0, 2).join(", ")} and ${xs.length - 2} more`;
-  return `${xs.slice(0, -1).join(", ")} and ${xs.at(-1)}`;
 }

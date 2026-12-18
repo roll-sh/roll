@@ -1,18 +1,21 @@
-import { ArrowUpRight, Bot as BotIcon, Box, CalendarCheck, CalendarClock, Check, ChevronDown, FolderGit2, GitBranchPlus, Palette, Pause, Pencil, Play, Square, Target, UserRound, Workflow, X } from "lucide-react";
+import { Bot as BotIcon, Box, CalendarCheck, CalendarClock, Check, ChevronDown, FolderGit2, GitBranchPlus, Palette, Pause, Pencil, Play, Square, Target, UserRound, Workflow, X } from "lucide-react";
 import { useState, type ReactNode } from "react";
 import { confirmAction } from "@/components/confirm-dialog";
 import { Link } from "@/components/link";
 import { madeLine, type MadeLine } from "@/lib/bot-platform";
-import { ImportProgress } from "./github-cards";
+import { ImportProgress } from "./import-progress";
 import { showAgents } from "@/lib/agents-surface";
 import { ApiError } from "@/lib/code-call";
 import { viewerBots, type BotAction, type Exchange, type LiveAgent } from "@/lib/bots-api";
 import { botAppHref, openTeammate, turnHref } from "@/lib/bots-panel";
-import { teamBot, useTeam } from "@/lib/bots-team";
+import { useTeam } from "@/lib/bots-team";
 import { exchangeEnd, exchangeGoing, exchangeVerb, issueRefs, progressOf } from "@/lib/bot-together";
-import { errorText } from "./app-ui";
+import { errorText } from "@/lib/error-text";
 import { BotAvatar } from "./bot-avatar";
 import { Busy } from "./session-parts";
+import { TeammateHead } from "./teammate-head";
+
+export { TeammateHead };
 
 /**
  * The lines of a conversation where bots work together (docs/code/bots.md §4.4, §5.10–§5.13): who
@@ -21,12 +24,6 @@ import { Busy } from "./session-parts";
  * (roll's own voice, small heads, hairlines); only what's still going moves.
  */
 
-/** Another bot of the owner, as small as a line needs it: its living head when the viewer works with it. */
-export function TeammateHead({ owner, handle, size = 18, going = false }: { owner: string; handle: string; size?: number; going?: boolean }) {
-  const team = useTeam();
-  const b = teamBot(team, owner, handle);
-  return <BotAvatar owner={owner} handle={handle} avatar={b?.avatar} size={size} state={going ? "thinking" : undefined} />;
-}
 
 /** A bot's name that opens the viewer's chat with it (at `turn`, when there is one). */
 function BotName({ owner, handle, turn, className = "" }: { owner: string; handle: string; turn?: string | null; className?: string }) {
@@ -208,7 +205,6 @@ function Receipt({ owner, handle, a, onChanged }: { owner: string; handle: strin
         {thing && a.link && !gone && (
           <Link href={a.link} className="inline-flex shrink-0 items-center gap-0.5 rounded px-1 text-[12px] text-muted underline-offset-2 transition-colors outline-none hover:text-fg hover:underline focus-visible:ring-2 focus-visible:ring-accent/60">
             Open
-            <ArrowUpRight aria-hidden className="size-3" />
           </Link>
         )}
         {gone ? (

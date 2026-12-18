@@ -1,7 +1,7 @@
 import { useState, type ReactNode } from "react";
 import { Switch } from "@/components/ui";
 import type { BotPatch, BotPlatformInput, BotRow } from "@/lib/bots-api";
-import { productWord } from "@/lib/bot-platform";
+import { productWord } from "@/lib/bot-reach";
 import { useWorkspace } from "@/lib/workspace-store";
 import { errorText } from "./app-ui";
 

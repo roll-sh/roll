@@ -1,7 +1,7 @@
 import { FolderInput, KeyRound } from "lucide-react";
 import { useState, type CSSProperties } from "react";
 import type { BotRequest } from "@/lib/bots-api";
-import { errorText } from "./app-ui";
+import { errorText } from "@/lib/error-text";
 import { Busy } from "./session-parts";
 import { submitAnswer, type Answering } from "./request-answer";
 

@@ -25,7 +25,7 @@ import { predict, type OwnerContext } from "./owner-context";
 import { useNow } from "./clock";
 import { Schedules } from "./schedules";
 import { PlatformForm } from "./platform-settings";
-import { platformLine } from "@/lib/bot-platform";
+import { platformLine } from "@/lib/bot-reach";
 import { useWorkspace } from "@/lib/workspace-store";
 
 /** The profile's groups a link may open (`?settings=model`); the bot page's route has the same list. */

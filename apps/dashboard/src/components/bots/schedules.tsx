@@ -447,7 +447,7 @@ function Standing({ value, names, onChange }: { value: StandingApprovalInput[]; 
             <li key={`${x.service}:${x.environment}`} className="inline-flex h-7 items-center gap-1 rounded-full border border-line-2 bg-fg/[0.05] pr-1 pl-2.5 text-[12.5px]">
               Deploy {name(x.service)} to {x.environment}
               <button type="button" aria-label={`Ask again before deploying ${name(x.service)} to ${x.environment}`} onClick={() => onChange(value.filter((y) => y !== x))} className="grid size-5 place-items-center rounded-full text-subtle transition-colors hover:bg-fg/[0.08] hover:text-fg">
-                <X className="size-3" />
+                <X className="size-3.5" />
               </button>
             </li>
           ))}
