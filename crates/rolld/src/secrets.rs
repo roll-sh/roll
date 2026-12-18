@@ -2614,7 +2614,7 @@ fn for_apps(e: Error) -> anyhow::Error {
         Error::StepUpRequired(why) => apps_control::integrations::StepUp(why).into(),
         // A person whose reveals wait on another person's approval: told to ask, as roll secrets says.
         Error::RevealApprovalRequired(why) => apps_control::integrations::Approval { code: "reveal_approval_required", why, lasting: None, link: None }.into(),
-        Error::LastingApprovalRequired(why, l) => apps_control::integrations::Approval { code: "lasting_approval_required", why, lasting: serde_json::to_value(&*l).ok(), link: None }.into(),
+        Error::LastingApprovalRequired(why, ask) => apps_control::integrations::Approval { code: "lasting_approval_required", why, lasting: serde_json::to_value(&ask.lasting).ok(), link: None }.into(),
         e => anyhow::anyhow!("{e}"),
     }
 }
@@ -3409,6 +3409,15 @@ impl s3_server::TargetCredentials for ForStorage {
     }
 }
 
+/// A reference's refusal that waits on another person's approval, as another product answers it
+/// (`roll_secrets::Error::approval`).
+fn refused_approval(e: &roll_secrets::Refusal) -> Option<roll_auth::approval::Approval> {
+    match e {
+        roll_secrets::Refusal::Failed(e) => e.approval(),
+        _ => None,
+    }
+}
+
 /// roll secrets for roll's MCP gateway (`roll_mcp::gateway::SecretRefs`): a project upstream's
 /// `roll://` credential is bound by whoever registers it (`Secrets::bind_ref`, the caller as a
 /// request to secrets would be) and read as that maker at every request (`resolve_as`, their
@@ -3445,14 +3454,19 @@ impl roll_mcp::gateway::SecretRefs for ForMcp {
         use roll_access::Error as A;
         let resource = Self::resource(upstream);
         let caller = gateway_caller(&self.0, who).map_err(|e| A::Forbidden(e.to_string()))?;
-        let maker = self.in_home(&resource, reference, project).and_then(|()| self.0.bind_ref(&resource, reference, &caller)).map_err(|e| match e {
-            roll_secrets::Refusal::NotAllowed(_) | roll_secrets::Refusal::MakerUnreachable(_) | roll_secrets::Refusal::Protected(_) => A::Forbidden(e.to_string()),
-            // A stale session binding one where step-up is asked: confirm it's you, as roll-access asks.
-            roll_secrets::Refusal::Failed(e @ Error::StepUpRequired(_)) => A::ReauthRequired(e.to_string()),
-            // Lasting access where approved reveals are asked: another person approves it first.
-            roll_secrets::Refusal::Failed(e @ (Error::LastingApprovalRequired(..) | Error::RevealApprovalRequired(_))) => A::Forbidden(e.to_string()),
-            roll_secrets::Refusal::Failed(e) => A::Internal(e.to_string()),
-            e => A::BadRequest(e.to_string()),
+        let maker = self.in_home(&resource, reference, project).and_then(|()| self.0.bind_ref(&resource, reference, &caller)).map_err(|e| {
+            // Lasting access where approved reveals are asked: another person approves it first,
+            // asked for with what the refusal carries.
+            if let Some(a) = refused_approval(&e) {
+                return A::ApprovalRequired(Box::new(a));
+            }
+            match e {
+                roll_secrets::Refusal::NotAllowed(_) | roll_secrets::Refusal::MakerUnreachable(_) | roll_secrets::Refusal::Protected(_) => A::Forbidden(e.to_string()),
+                // A stale session binding one where step-up is asked: confirm it's you, as roll-access asks.
+                roll_secrets::Refusal::Failed(e @ Error::StepUpRequired(_)) => A::ReauthRequired(e.to_string()),
+                roll_secrets::Refusal::Failed(e) => A::Internal(e.to_string()),
+                e => A::BadRequest(e.to_string()),
+            }
         })?;
         serde_json::to_value(&maker).ok().and_then(|v| v.as_str().map(str::to_string)).ok_or_else(|| A::Internal("a maker that isn't a string".into()))
     }
@@ -3514,9 +3528,14 @@ impl search_control::secret_refs::ResourceSecrets for ForSearch {
         let (secrets, reference, who) = (self.0.clone(), reference.to_string(), who.clone());
         tokio::task::spawn_blocking(move || {
             let caller = search_caller(&secrets, &who).map_err(|e| Refused::Forbidden(e.to_string()))?;
-            let maker = secrets.bind_ref(&resource, &reference, &caller).map_err(|e| match e {
-                roll_secrets::Refusal::NotAllowed(_) | roll_secrets::Refusal::MakerUnreachable(_) | roll_secrets::Refusal::NotTrusted(_) | roll_secrets::Refusal::Protected(_) | roll_secrets::Refusal::Failed(Error::StepUpRequired(_) | Error::LastingApprovalRequired(..) | Error::RevealApprovalRequired(_)) => Refused::Forbidden(e.to_string()),
-                e => Refused::Invalid(e.to_string()),
+            let maker = secrets.bind_ref(&resource, &reference, &caller).map_err(|e| {
+                if let Some(a) = refused_approval(&e) {
+                    return Refused::ApprovalRequired(Box::new(a));
+                }
+                match e {
+                    roll_secrets::Refusal::NotAllowed(_) | roll_secrets::Refusal::MakerUnreachable(_) | roll_secrets::Refusal::NotTrusted(_) | roll_secrets::Refusal::Protected(_) | roll_secrets::Refusal::Failed(Error::StepUpRequired(_)) => Refused::Forbidden(e.to_string()),
+                    e => Refused::Invalid(e.to_string()),
+                }
             })?;
             Ok(maker.to_string())
         })
@@ -3621,8 +3640,11 @@ fn store_batch(to: &search_control::secret_refs::StoreTo, tags: Option<Vec<Strin
 /// A refusal of roll secrets as search says it: what the caller may not do is 403, the rest 400.
 /// Never carries a value (roll secrets' errors don't).
 fn store_refusal(e: Error) -> search_control::secret_refs::Refused {
+    if let Some(a) = e.approval() {
+        return search_control::secret_refs::Refused::ApprovalRequired(Box::new(a));
+    }
     match e {
-        Error::Forbidden(m) | Error::Unauthorized(m) | Error::RevealApprovalRequired(m) | Error::LastingApprovalRequired(m, _) => search_control::secret_refs::Refused::Forbidden(m),
+        Error::Forbidden(m) | Error::Unauthorized(m) => search_control::secret_refs::Refused::Forbidden(m),
         Error::Conflict(_, m) => search_control::secret_refs::Refused::Conflict(m),
         e => search_control::secret_refs::Refused::Invalid(e.to_string()),
     }
@@ -4292,6 +4314,9 @@ fn machine_refusal(e: roll_secrets::Refusal) -> anyhow::Error {
 /// roll secrets' answer as roll code's API answers it (the same statuses).
 fn for_code(e: Error) -> code_control::Error {
     use code_control::Error as C;
+    if let Some(a) = e.approval() {
+        return C::ApprovalRequired(Box::new(a));
+    }
     match e {
         Error::BadRequest(m) => C::Invalid(m),
         Error::Unauthorized(_) => C::Unauthorized,
@@ -4302,6 +4327,75 @@ fn for_code(e: Error) -> code_control::Error {
         Error::Conflict(_, m) => C::Conflict(m),
         Error::Unavailable(m) => C::Unavailable(m),
         e => C::Internal(anyhow::anyhow!(e.to_string())),
+    }
+}
+
+/// A person's profile secrets for roll code (docs/code/bots.md §7.9): the person's own workspace
+/// project that holds them, made on first use in their namespace and kept by id, and whether a key
+/// is there. roll code never reads or writes a value through it.
+pub struct ProfileFor {
+    pub secrets: ForCode,
+    pub accounts: Arc<roll_accounts::Accounts>,
+}
+
+/// A project is the person's profile's only while it's in their namespace and they're its only
+/// member.
+fn profile_alone(ws: &roll_workspace::Workspace, project: &roll_workspace::Project, user: &str) -> anyhow::Result<bool> {
+    let members = ws.members(roll_workspace::Scope::All, &project.id, false)?;
+    Ok(project.owner == user && members.iter().all(|m| m.user == user))
+}
+
+#[async_trait::async_trait]
+impl code_control::ProfileSecrets for ProfileFor {
+    async fn ensure_project(&self, person: &str, known: Option<&str>, environment: &str) -> anyhow::Result<String> {
+        let (secrets, ws) = self.secrets.0.get().cloned().ok_or_else(|| anyhow::anyhow!("roll secrets is starting"))?;
+        let (accounts, person, known, environment) = (self.accounts.clone(), person.to_string(), known.map(str::to_string), environment.to_string());
+        tokio::task::spawn_blocking(move || -> anyhow::Result<String> {
+            let user = accounts.user_of_code_owner(&person)?.ok_or_else(|| code_control::Refused("this person has no account to keep a project in".into()))?;
+            let ensure_env = |id: &str| -> anyhow::Result<()> {
+                let e = roll_secrets::Ensure { name: Some("Profile".into()), ..Default::default() };
+                secrets.ensure_environment(id, &environment, e, &roll_secrets::Caller::operator())?;
+                Ok(())
+            };
+            if let Some(id) = known {
+                match ws.get(roll_workspace::Scope::All, &id) {
+                    Ok(p) if profile_alone(&ws, &p, &user)? => {
+                        ensure_env(&p.id)?;
+                        return Ok(p.id);
+                    }
+                    Ok(_) => return Err(code_control::Refused(format!("{id} isn't yours alone any more (another member or owner): nothing is written into it")).into()),
+                    Err(roll_workspace::Error::NotFound(_)) => {}
+                    Err(e) => return Err(e.into()),
+                }
+            }
+            for n in 1..=20 {
+                let name = if n == 1 { "profile".to_string() } else { format!("profile-{n}") };
+                match ws.create(&user, &name, "Your own profile's secrets: what you asked your bots to keep.", None) {
+                    Ok(p) => {
+                        ensure_env(&p.id)?;
+                        return Ok(p.id);
+                    }
+                    Err(roll_workspace::Error::Conflict(_)) => continue,
+                    Err(e) => return Err(e.into()),
+                }
+            }
+            anyhow::bail!("no free name for a profile project")
+        })
+        .await?
+    }
+
+    async fn has_key(&self, project: &str, environment: &str, key: &str) -> anyhow::Result<bool> {
+        let (secrets, _) = self.secrets.0.get().cloned().ok_or_else(|| anyhow::anyhow!("roll secrets is starting"))?;
+        let (project, environment, key) = (project.to_string(), environment.to_string(), key.to_string());
+        tokio::task::spawn_blocking(move || -> anyhow::Result<bool> {
+            let op = roll_secrets::Caller::operator();
+            if !secrets.environments(&project, &op)?.iter().any(|e| e.slug == environment) {
+                return Ok(false);
+            }
+            let missing = secrets.keys_missing(&project, std::slice::from_ref(&key))?;
+            Ok(!missing.iter().any(|(k, envs)| *k == key && envs.contains(&environment)))
+        })
+        .await?
     }
 }
 
@@ -5169,7 +5263,7 @@ mod tests {
             let asker = code_control::SecretsAsker::of(ext);
             assert!(asker.mcp);
             match code.enable_for_runner("acme/api", "production", &asker).await {
-                Err(code_control::Error::Forbidden(e)) => no_spend(&e),
+                Err(code_control::Error::ApprovalRequired(a)) => no_spend(&a.why),
                 other => panic!("an agent's call spent or skipped her approval: {:?}", other.map_err(|e| e.to_string())),
             }
             assert_eq!(state(&look), "approved", "unspent");
@@ -5185,13 +5279,20 @@ mod tests {
         let holder = search_control::secret_refs::Holder { id: "srch_logs".into(), copy: false, maker: String::new() };
         let reference = "roll://production/DB_URL";
         let lasting = match secrets.bind_ref(&roll_secrets::ResourceRef::new(roll_workspace::Kind::Search, "srch_logs"), reference, &caller(&ada)) {
-            Err(roll_secrets::Refusal::Failed(roll_secrets::Error::LastingApprovalRequired(_, l))) => serde_json::to_value(&*l).unwrap(),
+            Err(roll_secrets::Refusal::Failed(roll_secrets::Error::LastingApprovalRequired(_, ask))) => serde_json::to_value(&ask.lasting).unwrap(),
             other => panic!("binding production waits on a lasting approval: {:?}", other.map(|m| m.to_string())),
         };
+        // Refused to Ada herself, roll search answers what she asks with, as roll secrets would.
+        let refused = search.may_write(&search_control::secret_refs::Who::of(&hers), &holder, reference).await.unwrap_err();
+        let answer = axum::response::IntoResponse::into_response(search_control::control::ControlError::from(refused.about(reference)));
+        assert_eq!(answer.status(), 403);
+        let body: Json = serde_json::from_slice(&axum::body::to_bytes(answer.into_body(), 1 << 20).await.unwrap()).unwrap();
+        assert_eq!((&body["code"], &body["lasting"], &body["project"]), (&json!("lasting_approval_required"), &lasting, &json!(project)), "{body}");
+        assert!(body["error"].as_str().unwrap().starts_with(reference), "{body}");
         let kept = approved(json!({ "kind": "lasting", "lasting": lasting, "reason": "the logs cluster's snapshots" }));
         for ext in [&agents, &forwarded] {
             match search.may_write(&search_control::secret_refs::Who::of(ext), &holder, reference).await {
-                Err(search_control::secret_refs::Refused::Forbidden(e)) => no_spend(&e),
+                Err(search_control::secret_refs::Refused::ApprovalRequired(a)) => no_spend(&a.why),
                 other => panic!("an agent's call spent or skipped her approval: {other:?}"),
             }
             assert_eq!(state(&kept), "approved", "unspent");

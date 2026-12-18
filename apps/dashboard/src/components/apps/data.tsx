@@ -16,6 +16,9 @@ const MOST = 500;
 /** A table opened in the browser on its first page. */
 const opened = (t: TemplateTable, pg?: string): TableView => ({ ...(pg ? { pg } : {}), db: t.database, table: t.name, sort: [], filters: [], page: 1 });
 
+/** The open table's row estimate from its database's list (none for a view, or a table the list doesn't hold). */
+const estimateOf = (tables: TemplateTable[] | undefined, v: TableView) => tables?.find((t) => t.database === v.db && t.name === v.table)?.rows;
+
 /** Where a read runs: the template database (none) or a roll Postgres the service links (`pg:<ref>`). */
 export type QuerySource = `pg:${string}` | undefined;
 
@@ -164,7 +167,7 @@ function PgRow({ service, env, link, view, onView }: { service: string; env: str
               <QueryActions q={q} downloads={!view} hint="As a role that can only read: Postgres refuses a write. It wakes the branch's compute if it's asleep." />
             </form>
             {view ? (
-              <TableBrowser service={service} env={env} source={source} view={view} onView={onView} />
+              <TableBrowser service={service} env={env} source={source} view={view} onView={onView} estimate={estimateOf(tables?.list, view)} />
             ) : (
               <>
                 {q.error && <p className="whitespace-pre-wrap break-words font-mono text-[12.5px] text-danger">{q.error}</p>}
@@ -499,7 +502,7 @@ function TemplateData({ service, env, template, view, onView }: { service: strin
           <QueryActions q={q} downloads={!view} hint={`${template === "mysql" ? "One statement that reads" : "A find or an aggregate"}, run read-only in the instance (woken if it's asleep, as opening this tab wakes it); at most ${MOST} rows here, 50,000 in a download.`} />
         </form>
         {view ? (
-          <TableBrowser service={service} env={env} view={view} onView={onView} />
+          <TableBrowser service={service} env={env} view={view} onView={onView} estimate={estimateOf(tables?.list, view)} />
         ) : (
           <>
             {q.error && <p className="whitespace-pre-wrap break-words font-mono text-[12.5px] text-danger">{q.error}</p>}

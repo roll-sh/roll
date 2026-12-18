@@ -22,6 +22,7 @@ import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.ThreadLocalRandom;
+import java.util.concurrent.atomic.AtomicLong;
 import java.util.function.Function;
 import java.util.function.Supplier;
 
@@ -58,6 +59,12 @@ public final class RollSecrets {
     private final Map<String, Cached> cache = new ConcurrentHashMap<>();
     /** A rolld without {@code …/values/delta}: reads are full (conditional, with cacheTtl). */
     private volatile boolean noDelta;
+    /**
+     * Read-your-writes across regions (docs/secrets/multi-region.md, 4.8): the newest {@code X-Roll-Seq}
+     * an answer carried (an unsigned 64-bit number), sent back as {@code X-Roll-Min-Seq}, so a read
+     * region never answers older than what this client wrote or read.
+     */
+    private final AtomicLong seq = new AtomicLong();
 
     /** A Values answer kept by cacheTtl, with its digest and stamps, and when it was asked. */
     private record Cached(Held held, long at) { }
@@ -343,12 +350,33 @@ public final class RollSecrets {
         }
     }
 
+    /**
+     * Keeps an answer's {@code X-Roll-Seq} when it's newer: one decimal number of 1 to 20 digits (at
+     * most 2^64 - 1), as rolld takes it back; anything else is ignored.
+     */
+    private void saw(String h) {
+        if (!h.matches("[0-9]{1,20}")) {
+            return;
+        }
+        long n;
+        try {
+            n = Long.parseUnsignedLong(h);
+        } catch (NumberFormatException tooBig) {
+            return;
+        }
+        seq.accumulateAndGet(n, (a, b) -> Long.compareUnsigned(a, b) >= 0 ? a : b);
+    }
+
     private Answer sendOnce(String token, String method, String path, Map<String, Object> body, Map<String, String> headers, Duration wait) {
         HttpRequest.Builder r = HttpRequest.newBuilder(URI.create(api + path)).timeout(timeout.plus(wait));
         if (token != null && !token.isEmpty()) {
             r.header("Authorization", "Bearer " + token);
         }
         headers.forEach(r::header);
+        long newest = seq.get();
+        if (newest != 0) {
+            r.header("X-Roll-Min-Seq", Long.toUnsignedString(newest));
+        }
         if (body != null) {
             r.header("Content-Type", "application/json");
             r.method(method, HttpRequest.BodyPublishers.ofString(Json.write(body)));
@@ -377,6 +405,7 @@ public final class RollSecrets {
         } catch (CancellationException e) {
             throw new RollSecretsException(0, "interrupted", "interrupted");
         }
+        res.headers().firstValue("X-Roll-Seq").ifPresent(this::saw);
         if (REDIRECTS.contains(res.statusCode())) {
             try {
                 res.body().close();

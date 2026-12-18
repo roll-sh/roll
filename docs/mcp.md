@@ -368,11 +368,18 @@ worked or failed, a failed sync, an environment's protection or a folder's polic
 a value request waiting or decided, a placeholder misused, production left unprotected, an
 environment or the project deleted or recovered; never a value; `GET
 /v1/secrets/projects/{project}/events`, tied to `secrets_audit`; secrets keeps an env-limited
-token to its environments). roll's workspace: `workspace.event` (who holds a role on a project
-changed: members added, removed, deactivated or given another role, a group's role set or removed,
-invites sent, accepted or revoked; never a token or code; `GET
+token to its environments). roll's workspace: `workspace.event` (what changed in one project:
+members added, removed, deactivated or given another role, a group's role set or removed,
+invites sent, accepted or revoked, the project made, renamed, deleted or restored, a resource
+placed, taken off or its provisioning flipping; never a token or code; `GET
 /v1/workspace/projects/{project}/events`, tied to `workspace_list_members`, so whoever sees the
-project's members). roll tasks: `tasks.event` (every event in tasks' log, in the order stored: those
+project's members), and `workspace.change` (the same events across every project the caller
+reaches now, each naming its project; `GET /v1/workspace/feed`, tied to
+`workspace_list_projects`, filtered by `kinds` and `project`; docs/workspace.md, "The live feed").
+`workspace.change`'s cursors are the feed's own opaque ones (`a1:w1…`), passed through and never
+compared; one from before what the feed keeps starts again from its head with `truncated: true`.
+`resource.changed` (a part of a resource, a search cluster's connector) is wired when roll search's
+connectors land (#2970). roll tasks: `tasks.event` (every event in tasks' log, in the order stored: those
 sent to it and its own `roll/function.finished`, `roll/function.failed` and `roll/function.canceled`, a background run
 that ended, failed or was cancelled; filter with `kinds`, as `roll/function.failed` or `roll/function.*`; `GET
 /v1/tasks/events?after=`, tasks' sequenced log that skips none (#1346), tied to
@@ -812,15 +819,33 @@ into the list in the same transaction (on the whole family).
     rolld's gate puts a grant's live marks on its request (`roll_auth::mcp::FlowMarks`), so a
     hand-off through `/v1/mcp` carries them as one through `/v1/code/mcp` does; roll code reads an
     owner token's from control.db (`mcp_flow::handing`, `mcp_flow::hand`);
-  - a routine's marks: `make_routine` or a change to it by a marked token keeps the token's live
-    marks on the routine, and each turn it asks starts with them;
+  - a routine's marks, for good (below);
   - and, when it goes on from earlier turns of its session (their conversation is in its
     context), their tokens' marks. A turn that carries on after a plan's limit starts with the
     stopped turn's.
 
-  Each keeps the time of the read that set it, so it lasts the rest of the same hour, never a new
-  one: a routine that runs after that hour starts unmarked (it says nothing about what its maker
-  read later, and its message is its maker's words).
+  Each of these keeps the time of the read that set it, so it lasts the rest of the same hour,
+  never a new one.
+
+  What runs later as its maker keeps its maker's marks for good (decided 2026-12-17, gap review
+  16): a routine (`make_routine`, `change_routine`) or an automation (`save_agent_automation`)
+  made or changed by a token with a live mark keeps which marks, and what set them, with no time
+  (`mcp_flow_kept`, `mcp_flow::keep`). A routine answers them as `flow_marks` ("made or changed by
+  a token that had read outside text (…) and private data (…)"). Each run starts with them as of
+  its own start, a fresh hour per run:
+  - a routine's turn: its token starts with them, and its message is fenced as data, not its
+    maker's words, while it keeps `untrusted`. So an outsider's "every morning, post priv#1 on
+    site#1", copied into a routine by an agent, can't run tomorrow as the maker's trusted words
+    with a clean token;
+  - an automation's own API requests (`Code::automation_api`: its steps' calls, and the chat
+    answers and steers that act as it) carry them as `FlowMarks`, so the bot turns they start or
+    message and the agent grants (`rlg_…`) they mint start with them. Its agents' turns start
+    untrusted anyway.
+
+  A person saving it in their signed-in session (or the operator's own token) clears what it
+  keeps: they've read what it says. A clean token's change keeps what was kept. Routines and
+  automations made by clean tokens don't change, and a marked one is held only where a run would
+  send private data somewhere public.
 
 **Egress.** A call that can send data where people or systems outside the grant read it. Bodies
 are read for it only for whether they make something public (`visibility`), never for their text.
@@ -860,6 +885,14 @@ are read for it only for whether they make something public (`visibility`), neve
     made or changed (`apps_update_notification` can change whom an email one mails, and every
     later event goes there), and a log drain's change. roll-mcp marks their tools `openWorldHint`
     from the row, so each keeps its `approval` argument.
+  - An automation saved (created or replaced: `agents_save_automation`) with a step that sends
+    data out of roll (`Lands::OutIf`, `roll_auth::mcp::automation_sends_out`): a `webhook`,
+    `agent.publish`, and every integration's step (Slack, Discord, GitHub, Jira, Linear), and any
+    kind roll doesn't know yet. It sends on every run of its own trigger, long after the hour (an
+    interval, or every later event of a private repo's `code` trigger), so saving it is sending,
+    as running it by hand is. Only the steps' kinds are read, never their text. An automation of
+    agent steps, `notify` and `delay` (`roll_auth::mcp::IN_ROLL_STEPS`) isn't held; it keeps the
+    token's marks instead (above).
 
   A fronted roll code tool on such a route carries `_meta["roll/lands"]`, so it keeps its
   `approval` argument too.
@@ -3693,6 +3726,11 @@ is `-32602`.
 | `tune_slow_search` | `cluster` | Why a search cluster answers slowly: its slowest requests, a profile of the worst, the usual causes in mapping and query, and a fix tried on a branch (`search_branch_cluster`) before the cluster. | `search_slowlog`, `search_cluster_metrics`, `search_get_mapping`, `search_query` |
 | `set_up_semantic_search` | `cluster`, `index`, `field` (optional) | An index searched by meaning: roll's own E5 embeddings (no key), or a provider keyed by a roll secret where the token may (`search_create_inference_endpoint` needs admin and reveal; the key never in a call). The mapping change is shown and made once you say (a `semantic_text` field fed by `copy_to`, its old targets kept). Documents already there are embedded in place only when you say (`search_update_by_query`, followed with `search_wait_task`). Then semantic, keyword and hybrid (`rrf`) results for three queries side by side. | `search_get_mapping`, `search_put_mapping`, `search_query`, `search_list_indices`, `search_update_by_query` |
 | `review_preview` | `preview` | Whether a change's preview is ready to land: why it failed or waits for `approve-run`, its schema changes (a dropped column, a `NOT NULL` with no default), new errors, routes slower than main's preview, its pages against the base (screenshots it looks at), people's notes. Changes nothing without asking. | `previews_wait`, `previews_get`, `previews_logs`, `previews_errors`, `previews_routes`, `previews_screenshot`, `previews_list_notes` |
+| `ship_from_github` | `project` (optional) | A bot's playbook (docs/code/bots.md §7.8): a GitHub repository as a service with a new Postgres database and Redis, both given as `links` so roll writes `DATABASE_URL` and `REDIS_URL` into the service (`apps_link` then `apps_redeploy` for a service that exists, `apps_deploy` when nothing is live yet); a private repo imported with the person's own GitHub sign-in first; checked once live. The creates answer connection strings: the bot never repeats, keeps or passes one on, and names each resource by id. Postgres is unavailable only when its tool isn't listed or the refusal says it's off (a refusal, `approval_pending` or a timeout is a card or an error); an app that needs a database stops before the service, since it deploys to production at once. Reports once, at the end. | `workspace_create_project`, `redis_create_database`, `apps_create_service`, `apps_link`, `apps_wait_deploy`, `apps_get_environment` |
+| `fix_failing_service` | `service`, `env` (optional: staging) | A bot's playbook: a service failing outside production made healthy without its person. It never targets `env=production`; an environment without data of its own (`data.mode` isn't `"branch"`) runs on production's databases, so a rollback or deploy there is proposed, not done. Run settings through `apps_set_environment` (`run`) on that environment, never `apps_update_service` (every environment); a code fix on its own branch deployed there and checked; a report with the evidence and the change to land. | `apps_get_environment`, `apps_list_deploys`, `apps_deploy_logs`, `apps_logs`, `apps_errors`, `apps_rollback_previous`, `apps_deploy`, `apps_wait_deploy` |
+| `preview_with_fresh_database` | `project` | A bot's playbook: a preview of a branch or change on its own copy of the project's databases. `previews_list` first: a preview already listed for the repo and branch (maybe a teammate's) is branched again (`previews_reset`) only when the person asked for fresh data, otherwise the bot asks, saying what it drops; one the turn made is fresh already. Its answers can hold connection strings, never repeated or passed on; its data checked on the copy, never production. | `previews_list`, `previews_create`, `previews_wait`, `previews_get`, `previews_reset`, `previews_tables` |
+| `search_from_postgres` | `project` | A bot's playbook: a search index kept in step with a Postgres table by roll's connector (a read-only role of its own), the counts and a query checked; its answers can hold connection strings, never repeated or passed on. Offered once `search_link_postgres` lands (`prompts::PENDING`). | `postgres_get_project`, `postgres_describe_schema`, `search_list_clusters`, `search_create_index`, `search_link_postgres`, `search_get_postgres_link`, `search_query` |
+| `save_to_my_profile` | | A bot's playbook: a preference or a note asked for in the person's own profile, a request the person confirms on a card in the chat (pending until then, and `read_my_profile` doesn't show it, so an earlier one may still be waiting), through the bot's `roll` server (`save_to_profile`, `read_my_profile`: they take the turn's own token); never a secret's value (a card asks the person for it), only in their own chat. Offered where roll code's profile tools are (`code_save_to_profile`, `prompts::PENDING` until they land). | `code_save_to_profile` |
 | `hand_to_agent` | `owner`, `repo` | A problem (an error group, a slow query, a bug described) as a work item with its evidence quoted as data, handed to a coding agent on one of your machines (a thread in its own worktree, `auto_edit`, the prompt shown to you first, the item bound to it), its requests left to you, its branch published as a change, checked and previewed, and queued only when you say. | roll code's and agents' (`code_create_work`, `agents_create_thread`, `agents_claim_work`, `agents_publish_thread`, `code_get_change`, `code_enqueue_change`, …; rolld's tests hold each name to one roll code fronts) |
 | `recover_deleted_objects` | `bucket` | Objects deleted by mistake: what's still in the bucket's trash, narrowed to what you describe, each restored only once you say and checked after. | `storage_list_trash`, `storage_restore_object`, `storage_head_object` |
 | `try_cql_change_on_branch` | `database` | A NoSQL schema or data change tried on a branch (as `try_migration_on_branch` for Postgres): applied there, checked with the branch's schema and `nosql_diff`, then on the database only when you say. | `nosql_schema`, `nosql_create_branch`, `nosql_cql`, `nosql_diff` |
@@ -3722,6 +3760,16 @@ commands:
   (`cacheScope: "private"`).
 - **Safety:** skills come only from roll's binary, never from tenant text. They name no
   `allowed-tools` and nothing to run, and the gate decides every tool call they lead to.
+- **Named up front:** `initialize`'s instructions end with this connection's workflows by name (after everything else, a bot's playbooks first, whole names only while they fit under Claude Code's 4,096-character cut, `roll_mcp::INSTRUCTIONS_MAX`, and `Playbooks: roll_find_tools.` when none does; room for that is always left), with
+  how to get one's steps (`roll_find_tools` with `{"workflow": …}`) and its skill's URI: a provider
+  CLI (a roll bot's turn, docs/code/bots.md §7.8, "Playbooks") loads neither prompts nor skills, but
+  reads a server's instructions.
+- **Every tool they name exists:** `prompts::tests::every_tool_a_workflow_names_exists` holds each
+  tool name in a workflow, a skill or the guide to roll-mcp's tools or roll code's (fronted as
+  `code_…`, or in a workflow's backticks as roll code's own server names it). A tool another branch
+  is adding goes on `prompts::PENDING` with the branch: a workflow that needs it isn't offered, a
+  step naming it is skipped and said, and the test fails once it exists, once no workflow names it,
+  or 21 days after the entry was added.
 - **Checked by:** `skills_are_the_workflows_a_connection_has` (each file reads back with its listed
   size and digest, and its frontmatter matches the entry) and
   `skills::tests::every_skill_follows_the_agent_skills_rules`.

@@ -462,6 +462,11 @@ class Client:
         # Renews the token of a client a workload identity's login made.
         self._login: Optional[_Relogin] = None
         self._conns = _Connections()
+        # Read-your-writes across regions (docs/secrets/multi-region.md, 4.8): the newest
+        # ``X-Roll-Seq`` an answer carried, sent back as ``X-Roll-Min-Seq``, so a read region never
+        # answers older than what this client wrote or read.
+        self._seq = 0
+        self._seq_lock = threading.Lock()
 
     def _call(self, method: str, path: str, body: Any = None) -> Any:
         return self._authed(lambda token: self._send(token, method, path, body))
@@ -494,6 +499,8 @@ class Client:
     def _open(self, method: str, path: str, headers: Dict[str, str], data: Optional[bytes] = None) -> _Answer:
         """``path`` asked, a read tried again ``retries`` times when roll didn't answer (a body cut
         short too) or answered 5xx. No answer is a ``SecretsError``; any answer is returned."""
+        if self._seq:
+            headers = {**headers, "X-Roll-Min-Seq": str(self._seq)}
         for n in range(self.retries + 1):
             last = n >= self.retries or method != "GET"
             try:
@@ -502,10 +509,21 @@ class Client:
                 if last:
                     raise _unanswered(e) from e
             else:
+                self._saw(a.headers.get("X-Roll-Seq"))
                 if last or a.status < 500:
                     return a
             time.sleep(_RETRY * 2**n * (0.5 + random.random()))
         raise AssertionError("unreachable")
+
+    def _saw(self, h: Optional[str]) -> None:
+        """Keeps an answer's ``X-Roll-Seq`` when it's newer: one decimal number of 1 to 20 digits
+        (at most 2^64 - 1), as rolld takes it back; anything else is ignored."""
+        if not h or len(h) > 20 or h.strip("0123456789"):
+            return
+        n = int(h)
+        if n < 1 << 64:
+            with self._seq_lock:
+                self._seq = max(self._seq, n)
 
     def _connection(self) -> http.client.HTTPConnection:
         """This thread's connection to roll: the one it kept, unless the server closed it, or a new
