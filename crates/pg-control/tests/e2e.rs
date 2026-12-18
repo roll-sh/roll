@@ -896,6 +896,62 @@ async fn tenants_hold_the_superuser_only_where_they_may() {
     assert!(q.get("ran_as").is_none(), "{q}");
     let (status, q) = h.sql(&db.ep.id, "COPY (SELECT 1) TO PROGRAM 'true'").await;
     assert_eq!(status, 200, "{q}");
+
+    // A person who isn't roll's admin never holds it here either (docs/members.md): a project
+    // admin's SQL, as the gate passes it (their session, a grant that may admin the endpoint),
+    // runs as the branch's own role, and their answers carry no superuser login.
+    let person = roll_auth::SignedIn { user: "usr_a".into(), handle: "ada".into(), admin: false, code_owner: None, fresh_until: 0, session: "ses_a".into() };
+    let grant = roll_auth::Grant {
+        id: "ses_a".into(),
+        name: "session".into(),
+        kind: roll_auth::GrantKind::Session,
+        scope: Arc::new(roll_auth::scope::Scope(Vec::new())),
+        user: Some("usr_a".into()),
+        ask_otherwise: false,
+        consented: false,
+    };
+    use roll_auth::scope::Action;
+    let as_person = api::router(h.control.clone()).layer(axum::Extension(person)).layer(axum::Extension(grant)).layer(axum::Extension(roll_auth::Capable(vec![Action::Admin, Action::Delete])));
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let at = format!("http://{}", listener.local_addr().unwrap());
+    tokio::spawn(async move { axum::serve(listener, as_person).await });
+    let r = h.http.post(format!("{at}/v1/endpoints/{}/query", db.ep.id)).json(&json!({ "sql": who })).send().await.unwrap();
+    let (status, q): (u16, Value) = (r.status().as_u16(), r.json().await.unwrap());
+    assert_eq!(status, 200, "{q}");
+    assert_eq!(q["results"][0]["rows"][0][1], json!("f"), "a project admin's SQL isn't the superuser's: {q}");
+    let p: Value = h.http.get(format!("{at}/v1/projects/{}", db.project.id)).send().await.unwrap().json().await.unwrap();
+    assert_eq!(p["tenant_superuser"], json!(false), "{p}");
+    assert!(!p.to_string().contains(&db.project.password), "{p}");
+}
+
+/// A project at home in a workspace project has members, and a project admin holds its owner
+/// role (docs/members.md): what they plant (a view over a function of theirs) never runs as the
+/// superuser when the operator's SQL reads it. Self-hosted, where the operator's SQL would
+/// otherwise be the superuser's: on a homed project it runs as the branch's own role.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_operators_sql_on_a_homed_project_runs_nothing_planted_as_the_superuser() {
+    let h = harness!();
+    h.control.set_homed(Box::new(|_| true));
+    let db = h.project(None).await;
+    let main = h.control.ensure_app_role(&db.project.id, &db.branch.id).await.unwrap();
+    let owner = h.connect_as(&main.id, main.app_password.as_deref().unwrap(), &db.ep.id).await.unwrap();
+    owner
+        .batch_execute(&format!(
+            "CREATE FUNCTION public.boom() RETURNS int LANGUAGE plpgsql AS $f$ BEGIN EXECUTE 'ALTER ROLE \"{}\" SUPERUSER'; RETURN 1; END $f$;
+             CREATE VIEW public.v AS SELECT public.boom() AS x;",
+            main.id
+        ))
+        .await
+        .unwrap();
+    drop(owner);
+    // The operator's SQL (no grant) reads the view: as the branch's own role, so the planted
+    // ALTER ROLE is refused there rather than run as the superuser.
+    let (status, q) = h.sql(&db.ep.id, "SELECT x FROM public.v").await;
+    assert_ne!(status, 200, "{q}");
+    let (status, q) = h.sql(&db.ep.id, "SELECT current_user::text, rolsuper FROM pg_catalog.pg_roles WHERE rolname = current_user").await;
+    assert_eq!((status, &q["results"][0]["rows"][0]), (200, &json!([main.id, "f"])), "{q}");
+    let rows = h.control.query(&db.ep.id, &format!("SELECT rolsuper FROM pg_catalog.pg_roles WHERE rolname = '{}'", main.id), SqlAs::ReadOnly).await.unwrap();
+    assert_eq!(rows[0].rows[0][0].as_deref(), Some("f"), "the owner's role never became a superuser");
 }
 
 /// roll's own SQL as the project's superuser (the admin side of read-only and write-only

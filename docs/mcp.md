@@ -3886,7 +3886,7 @@ previews and packages are listed once those products are on.
 | `redis_command` | Run one command on a database, e.g. ["GET", "key"]. Read-only commands are reads; FLUSHDB and FLUSHALL delete. | `POST /v1/redis/databases/{database}/command` |
 | `redis_restore` | Rewind a database in place to a point in time. | `POST /v1/redis/databases/{id}/restore` |
 | `redis_usage` | A database's usage report. | `GET /v1/redis/databases/{database}/usage` |
-| `redis_update_database` | Change a database's name, memory limit, eviction policy, durability, idle timeout or history: what's left out stays. | `PATCH /v1/redis/databases/{database}` |
+| `redis_update_database` | Change a database's name, memory limit, eviction policy, durability, idle timeout, history or protection: what's left out stays. | `PATCH /v1/redis/databases/{database}` |
 | `redis_list_replicas` | A database's read replicas and their lag. | `GET /v1/redis/databases/{database}/replicas` |
 | `storage_list_buckets` | S3-compatible buckets. | `GET /v1/storage/buckets` |
 | `storage_get_bucket` | A bucket's settings. | `GET /v1/storage/buckets/{bucket}` |

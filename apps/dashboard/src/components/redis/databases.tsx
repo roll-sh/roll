@@ -10,6 +10,7 @@ import { AppShell } from "../app-shell";
 import { btn, Connecting, EmptyPanel, ErrorNote, input, Meter, Offline, panel, primary, StaleNote, Stats, AdminsOnly, adminsOnly } from "../ui";
 import { POLL_MS, RedisStateDot, SettingsFields, stateLabel, useAction } from "./shared";
 import { usePollLoop } from "@/lib/use-poll-loop";
+import { ProjectSelect, useProjectChoice } from "../workspace/project-select";
 
 /** Poll the control plane: Redis info and every database. */
 function useRedisList() {
@@ -57,7 +58,8 @@ export function RedisDatabases() {
         </div>
         {info && (
           <p className="font-mono text-[11px] text-subtle">
-            redis {info.redis_version} · {info.region} · {info.storage}
+            redis {info.redis_version} · {info.region}
+            {info.storage ? ` · ${info.storage}` : ""}
           </p>
         )}
       </div>
@@ -69,8 +71,8 @@ export function RedisDatabases() {
           info={info}
           busy={busy === "create"}
           onCancel={() => setCreating(false)}
-          onCreate={async (name, settings) => {
-            const db = await run("create", () => redisApi.create(name, settings));
+          onCreate={async (name, settings, project) => {
+            const db = await run("create", () => redisApi.create(name, settings, project || undefined));
             if (db) {
               setCreating(false);
               navigate({ href: `/dashboard/redis/${db.id}` });
@@ -229,10 +231,11 @@ function CreateRedis({
 }: {
   info: RedisInfo;
   busy: boolean;
-  onCreate: (name: string, settings: RedisSettings) => void;
+  onCreate: (name: string, settings: RedisSettings, project: string) => void;
   onCancel: () => void;
 }) {
   const [name, setName] = useState("");
+  const [project, setProject] = useProjectChoice();
   const [settings, setSettings] = useState<RedisSettings>({ ...info.defaults, durability: "async" });
   const valid = /^[A-Za-z0-9_-]{1,63}$/.test(name);
   return (
@@ -240,7 +243,7 @@ function CreateRedis({
       className={`${panel} rise mt-6 space-y-5 p-5`}
       onSubmit={(e) => {
         e.preventDefault();
-        if (valid) onCreate(name, settings);
+        if (valid) onCreate(name, settings, project);
       }}
     >
       <p className="text-[13px] font-medium text-fg">New database</p>
@@ -254,6 +257,7 @@ function CreateRedis({
           spellCheck={false}
           className={`${input} min-w-0 flex-1 font-mono text-[12px]`}
         />
+        <ProjectSelect value={project} onChange={setProject} />
         <button type="submit" disabled={busy || !valid} className={primary}>
           {busy ? <span className="shimmer">Creating…</span> : "Create"}
         </button>
