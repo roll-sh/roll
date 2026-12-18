@@ -3058,7 +3058,7 @@ The twenty-second review (of #2723-#2724, and a pass over repo browsing) found, 
   the message, made once a head (`change_squash`) so the queue lands what it tested; the lander
   rebases it like any change. The page has a Squash toggle beside Land ("Squash and land").
 
-## The thirty-eighth review's fixes: closing keywords, squash, email (#TAG)
+## The thirty-eighth review's fixes: closing keywords, squash, email (#3000)
 
 - An issue lists only its own repo's changes (a private repo's change that said `fixes pub/oss#3`
   showed its title there). Another repo's issue closes only while both whoever wrote the words
