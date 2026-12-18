@@ -100,6 +100,9 @@ fn respond(out: Result<Answer, Problem>, nonce: Option<String>, index: Option<St
             if let Some(l) = p.location.as_deref().and_then(|l| HeaderValue::from_str(l).ok()) {
                 r.headers_mut().insert(header::LOCATION, l);
             }
+            if let Some(s) = p.retry_after {
+                r.headers_mut().insert(header::RETRY_AFTER, HeaderValue::from(s));
+            }
             r
         }
     };

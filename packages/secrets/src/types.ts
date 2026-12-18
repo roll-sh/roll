@@ -396,6 +396,8 @@ export type LastingAccess = {
   approval?: string;
   /** It reads now: a paused sync or a disabled identity doesn't. */
   active: boolean;
+  /** Why it can't be shown in full: a sync whose sealed URLs don't open (its target by host only, and no `lasting.bound`). */
+  problem?: string;
 };
 /** Something that stops working when an environment goes: a value elsewhere in the project that references it (`key`), or a folder here or in another project (`project`) that imports from it. Names only. */
 /** What stops working when an environment goes: a key referencing it, a folder importing it, a roll apps service or agents sandbox reading it, a sync of it, or an identity or token whose scope names it.
