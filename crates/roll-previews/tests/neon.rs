@@ -88,26 +88,26 @@ async fn neon() -> (String, Arc<Neon>) {
     (format!("http://{addr}/api/v2"), n)
 }
 
-/// roll secrets as previews see it: `usr_b` may reveal the development environment, and the Neon
-/// key reads only as them. Every read is recorded (as which resource, whether untrusted).
+/// roll secrets as previews see it: the operator may reveal the development environment, and the
+/// Neon key reads only as them. Every read is recorded (as which resource, whether untrusted).
 #[derive(Default)]
 struct Secrets(Mutex<Vec<(roll_workspace::Kind, bool)>>);
 
 impl roll_previews::ports::Reveal for Secrets {
     fn may_reveal(&self, who: &roll_previews::ports::Asker<'_>, _: &str, env: &str, _: &str) -> bool {
-        who.user.is_some_and(|u| u.user == "usr_b") && env == "development"
+        who.operator && env == "development"
     }
     fn place(&self, reference: &str) -> Result<(String, String), String> {
         let rest = reference.strip_prefix("roll://").ok_or("not one")?;
         Ok((rest.split('/').next().unwrap_or_default().to_string(), "/".into()))
     }
     fn still(&self, _: &str, _: (roll_workspace::Kind, &str), _: bool, _: &str, maker: &str) -> Result<(), String> {
-        if maker == "usr_b" { Ok(()) } else { Err(format!("{maker} may not")) }
+        if maker == "operator" { Ok(()) } else { Err(format!("{maker} may not")) }
     }
     fn read(&self, _: &str, (kind, _): (roll_workspace::Kind, &str), untrusted: bool, reference: &str, maker: &str) -> Result<String, String> {
         self.0.lock().push((kind, untrusted));
         match (reference, maker) {
-            (REFERENCE, "usr_b") => Ok(KEY.into()),
+            (REFERENCE, "operator") => Ok(KEY.into()),
             _ => Err(format!("{maker} may not read {reference}")),
         }
     }
@@ -117,12 +117,12 @@ fn database() -> Value {
     json!({ "provider": "neon", "project": "wispy-pond-1", "parent": "br-main-1", "key": REFERENCE })
 }
 
-/// The project's rules changed through the API as `usr_b` (who may reveal the key): its status and
-/// answer.
+/// The project's rules changed through the API as the operator (who may reveal the key): its
+/// status and answer.
 async fn put_rules(e: &Env, patch: Value) -> (u16, String) {
     let router = roll_previews::api::router(e.engine.clone());
     let mut req = axum::http::Request::put(format!("/v1/previews/projects/{}/settings", e.project)).header("content-type", "application/json").body(axum::body::Body::from(patch.to_string())).unwrap();
-    req.extensions_mut().insert(roll_auth::SignedIn { user: "usr_b".into(), handle: "b".into(), admin: false, code_owner: None, fresh_until: 0, session: "ses_1".into() });
+    req.extensions_mut().insert(roll_auth::Operator);
     let resp = router.oneshot(req).await.unwrap();
     let status = resp.status().as_u16();
     let body = axum::body::to_bytes(resp.into_body(), 1 << 20).await.unwrap();
