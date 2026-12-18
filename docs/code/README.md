@@ -160,6 +160,11 @@ paths = ["crates/**", "/Cargo.lock"]  # roll CI: runs only when one of these cha
 needs = ["build"]      # runs after build; skipped when build didn't pass
 reuse = true           # a pass on the same inputs may stand for a run (default)
 
+[checks.e2e]           # your own tests on the change's preview (roll previews)
+image = "mcr.microsoft.com/playwright:v1.49.0-jammy"
+run = "npm ci && npx playwright test"
+preview = true         # runs once the preview is ready at this head, with ROLL_PREVIEW_URL and a key for the run
+
 [ci]
 select = "auto"        # leave checks history says won't fail to the merge queue or post-merge run (default "all")
 reuse_hours = 24       # how long a pass may stand for another run (1-168)

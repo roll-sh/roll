@@ -610,6 +610,8 @@ struct FakeIsolation {
     exit: std::sync::atomic::AtomicI32,
     /// Jobs started.
     attaches: std::sync::atomic::AtomicUsize,
+    /// What each job was given as its environment.
+    envs: Mutex<Vec<Vec<(String, String)>>>,
 }
 
 #[async_trait]
@@ -620,8 +622,9 @@ impl code_preview::Isolation for FakeIsolation {
     fn can(&self) -> code_preview::Can {
         code_preview::Can::NOTHING
     }
-    async fn prepare(&self, _job: &code_preview::Job, tree: &Path) -> anyhow::Result<()> {
+    async fn prepare(&self, job: &code_preview::Job, tree: &Path) -> anyhow::Result<()> {
         assert!(tree.join("roll.toml").exists(), "the tree is checked out to copy");
+        self.envs.lock().push(job.env.clone());
         match *self.fail.lock() {
             Some(e) => Err(e()),
             None => Ok(()),
@@ -704,6 +707,104 @@ fn couldnt(r: &Ran) -> (code_control::Cause, Option<code_control::About>) {
         }
         code_control::RunOutcome::Ran => panic!("it ran: {:?}", r.check.summary),
     }
+}
+
+// ── a check on the change's preview (docs/previews.md, "Your own tests on the preview") ──
+
+const E2E_TOML: &str = "[checks.test]\nimage = \"busybox\"\nrun = \"true\"\npreview = true\ntimeout = 30\n";
+const PREVIEW_KEY: &str = "rpb_c9_0123456789abcdef0123456789abcdef_feed";
+
+/// roll previews' keys: one for every preview asked for, and which were asked for and ended.
+#[derive(Default)]
+struct FakeKeys {
+    minted: Mutex<Vec<String>>,
+    ended: Mutex<Vec<String>>,
+}
+
+impl code_control::PreviewKeys for FakeKeys {
+    fn mint(&self, preview: &str, _ttl: Duration) -> anyhow::Result<Option<String>> {
+        self.minted.lock().push(preview.to_string());
+        Ok(Some(PREVIEW_KEY.to_string()))
+    }
+    fn end(&self, key: &str) {
+        self.ended.lock().push(key.to_string());
+    }
+}
+
+/// What roll previews reports on a change: its preview environment `state` at `head`.
+fn preview_at(a: &App, c: &Change, state: &str, head: &str, error: Option<&str>) {
+    let service = |name: &str| json!({ "name": name, "url": format!("https://{name}-pr1.preview.test"), "state": "running" });
+    let env = json!({ "id": "pv_1", "slug": "pr1", "state": state, "head": head.trim_start_matches("cs_"), "services": [service("web"), service("admin-api")], "resources": [], "sleeping_usd_month": 0.0, "active_usd_hour": 0.0 });
+    let p = Preview { state: PreviewState::Creating, url: None, postgres: None, redis: None, error: error.map(str::to_string), created_at: 1, environment: Some(serde_json::from_value(env).unwrap()) };
+    a.code.db.set_change_preview(&c.id, Some(&p)).unwrap();
+}
+
+/// Check `test` of `c`'s head through `runner`, its tree the repo's own or not (`trusted`).
+fn run_for(a: &App, runner: &Arc<code_preview::CheckRunner>, c: &Change, trusted: bool) -> tokio::task::JoinHandle<Ran> {
+    let (runner, code, repo, c) = (runner.clone(), a.code.clone(), a.repo.clone(), c.clone());
+    tokio::spawn(async move {
+        let cs = code.store.resolve(&repo.id, &c.head).unwrap().unwrap();
+        let tree = Tree { code: &code, repo: &repo.id, cs, stage: code_control::Stage::Change, trusted };
+        runner.run(&repo, Some(&c), &tree, &code_preview::runner::queued("test"), &code_control::ci::RunLog::discard()).await.unwrap()
+    })
+}
+
+/// A check that says `preview = true` starts nothing while its change's preview isn't ready at
+/// the change's head (ready at the head before isn't). Then it runs with the preview's address,
+/// each service's, and a key for that one run, which ends with it and never shows in its output.
+/// A preview that failed at the head fails the check, saying why.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_check_on_the_preview_waits_for_it_and_gets_its_url_and_key() {
+    use std::sync::atomic::Ordering::SeqCst;
+    let a = app(false, E2E_TOML).await;
+    let c = a.change(json!({ "x": { "content": "1" } })).await;
+    let iso = Arc::new(FakeIsolation::default());
+    *iso.before.lock() = vec![format!("GET / with {PREVIEW_KEY}\n").into_bytes()];
+    let keys = Arc::new(FakeKeys::default());
+    let runner = Arc::new(code_preview::CheckRunner::new(iso.clone(), 2).with_preview_keys(keys.clone()));
+    preview_at(&a, &c, "ready", "cs_an-earlier-head", None);
+    let run = run_for(&a, &runner, &c, true);
+    tokio::time::sleep(Duration::from_millis(1500)).await;
+    assert_eq!((iso.attaches.load(SeqCst), keys.minted.lock().len()), (0, 0), "it started, or took a key, before its preview was ready at this head");
+    preview_at(&a, &c, "ready", &c.head, None);
+    let ran = run.await.unwrap();
+    let summary = ran.check.summary.clone().unwrap_or_default();
+    assert_eq!(ran.check.status, CheckStatus::Success, "{summary}");
+    let env = iso.envs.lock().last().cloned().unwrap();
+    let var = |k: &str| env.iter().find(|(n, _)| n == k).map(|(_, v)| v.as_str());
+    assert_eq!(var("ROLL_PREVIEW_URL"), Some("https://web-pr1.preview.test"), "the first service's");
+    assert_eq!(var("ROLL_PREVIEW_URL_ADMIN_API"), Some("https://admin-api-pr1.preview.test"), "each service's by name");
+    assert_eq!(var("ROLL_PREVIEW_BYPASS"), Some(PREVIEW_KEY));
+    assert_eq!((keys.minted.lock().clone(), keys.ended.lock().clone()), (vec!["pv_1".to_string()], vec![PREVIEW_KEY.to_string()]), "one key, for its preview, ended with the run");
+    assert!(summary.contains("on its preview") && !summary.contains(PREVIEW_KEY), "the key is masked in what it printed: {summary}");
+
+    preview_at(&a, &c, "failed", &c.head, Some("web: the build exited 1\nmore"));
+    let ran = run_for(&a, &runner, &c, true).await.unwrap();
+    let summary = ran.check.summary.clone().unwrap_or_default();
+    assert_eq!(ran.check.status, CheckStatus::Failure);
+    assert!(summary.contains("its preview failed at this head: web: the build exited 1") && iso.attaches.load(SeqCst) == 1, "{summary}");
+}
+
+/// Code from outside the repo never gets the preview's key: a fork's head (approved to run) runs
+/// its check with the preview's address alone, and roll previews isn't asked for a key.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_forks_check_on_the_preview_gets_no_key() {
+    let a = app(false, E2E_TOML).await;
+    let input = json!({ "title": "from a fork", "message": "fork", "files": { "x": { "content": "1" } } });
+    let fork = a.code.create_change_as(&a.repo, &code_control::Caller::Admin, &input, None, false).await.unwrap();
+    assert!(!fork.trusted);
+    let iso = Arc::new(FakeIsolation::default());
+    let keys = Arc::new(FakeKeys::default());
+    let runner = Arc::new(code_preview::CheckRunner::new(iso.clone(), 2).with_preview_keys(keys.clone()));
+    preview_at(&a, &fork, "ready", &fork.head, None);
+    let ran = run_for(&a, &runner, &fork, false).await.unwrap();
+    let summary = ran.check.summary.clone().unwrap_or_default();
+    assert_eq!(ran.check.status, CheckStatus::Success, "{summary}");
+    let env = iso.envs.lock().last().cloned().unwrap();
+    assert!(env.iter().any(|(k, v)| k == "ROLL_PREVIEW_URL" && v == "https://web-pr1.preview.test"), "{env:?}");
+    assert!(env.iter().all(|(k, v)| k != "ROLL_PREVIEW_BYPASS" && v != PREVIEW_KEY), "a fork's job got the key: {env:?}");
+    assert!(keys.minted.lock().is_empty(), "a key was made for a fork's run");
+    assert!(summary.contains("without a key"), "{summary}");
 }
 
 const SECRETS_TOML: &str = "[checks.test]\nimage = \"busybox\"\nrun = \"true\"\nsecrets = \"staging\"\n";

@@ -325,9 +325,10 @@ pub(super) async fn preview(code: &Code, hub: &Hub, c: &Change) -> Result<()> {
     let regressions = env.and_then(regressions_status);
     let browser = env.and_then(browser_checks_status);
     let notes = env.and_then(|e| e.open_notes.as_ref()).map(notes_status);
+    let sign_off = env.and_then(|e| e.sign_off.as_ref()).map(sign_off_status);
     // Statuses go out when they change for this head, not on every wake and sleep.
     let state_key = format!("pv-state:{}", c.id);
-    let state_now = format!("{sha}:{status:?}:{deploy:?}:{description}:{visual:?}:{speed:?}:{regressions:?}:{browser:?}:{notes:?}");
+    let state_now = format!("{sha}:{status:?}:{deploy:?}:{description}:{visual:?}:{speed:?}:{regressions:?}:{browser:?}:{notes:?}{}", sign_off.as_ref().map(|s| format!(":{s:?}")).unwrap_or_default());
     if mark(code, &state_key)?.as_deref() == Some(state_now.as_str()) {
         return Ok(());
     }
@@ -433,6 +434,13 @@ pub(super) async fn preview(code: &Code, hub: &Hub, c: &Change) -> Result<()> {
         && let Some((state, why)) = &notes
     {
         hub.client.create_status(l.installation_id, &l.owner, &l.repo, &sha, state, "roll/notes", Some(why), log_url.as_deref()).await.map_err(gh)?;
+    }
+    // The people named sign off on its preview (Chromatic's UI Review, of the preview as a whole):
+    // pending until every one asked has, in roll.
+    if rules.status
+        && let Some((state, why)) = &sign_off
+    {
+        hub.client.create_status(l.installation_id, &l.owner, &l.repo, &sha, state, SIGN_OFF, Some(why), log_url.as_deref()).await.map_err(gh)?;
     }
     // The deployment: one per head, its status following the preview; the last one goes
     // inactive when the preview is removed.
@@ -688,6 +696,22 @@ fn notes_status(n: &crate::model::PreviewOpenNotes) -> (&'static str, String) {
     match n.open {
         0 => ("success", "Every note on the preview is resolved".into()),
         _ => ("pending", format!("{} on the preview: resolve them there", n.said())),
+    }
+}
+
+/// The status a sign-off posts.
+pub(crate) const SIGN_OFF: &str = "roll/sign-off";
+
+/// The `roll/sign-off` status, with the project's `sign_off` rule: pending until everyone asked
+/// has signed off on the preview at its head (counts only: a status is public, and its people are
+/// the project's).
+fn sign_off_status(s: &crate::model::PreviewSignOff) -> (&'static str, String) {
+    let (signed, asked) = (s.signed.len(), s.signed.len() + s.waiting.len());
+    match s.state.as_str() {
+        "signed" => ("success", format!("Signed off by everyone asked ({asked})")),
+        "waiting" => ("pending", format!("{signed} of {asked} signed off on the preview: the rest sign off in roll")),
+        "nobody" => ("pending", "Nobody named to sign off on the preview can: name someone other than its author".into()),
+        _ => ("pending", "They're asked to sign off once the preview is up at this head".into()),
     }
 }
 
@@ -1231,6 +1255,7 @@ pub(crate) fn preview_statuses(c: &Change) -> Vec<(&'static str, &'static str, S
         ("roll/regressions", regressions_status(e)),
         ("roll/browser-checks", browser_checks_status(e)),
         ("roll/notes", e.open_notes.as_ref().map(notes_status)),
+        (SIGN_OFF, e.sign_off.as_ref().map(sign_off_status)),
     ] {
         if let Some((state, why)) = found {
             out.push((context, state, why));
@@ -1644,6 +1669,7 @@ mod preview_tests {
             regressions_compared: false,
             base_branch: None,
             visual_review: None,
+            sign_off: None,
             notes: Vec::new(),
             issues: Vec::new(),
         };
@@ -1681,6 +1707,11 @@ mod preview_tests {
         assert_eq!(browser_checks_status(&ruled), Some(("failure", "1 of 2 production browser checks failed".to_string())));
         ruled.browser_checks[1].state = "passed".into();
         assert_eq!(browser_checks_status(&ruled).map(|x| x.0), Some("success"));
+        // A sign-off waits, in counts (a status is public), until everyone asked has.
+        let sign = |state: &str, signed: &[&str], waiting: &[&str]| sign_off_status(&crate::model::PreviewSignOff { state: state.into(), required: true, head: "cs_1".into(), signed: signed.iter().map(|s| s.to_string()).collect(), waiting: waiting.iter().map(|s| s.to_string()).collect() });
+        assert_eq!(sign("waiting", &["ada"], &["bob"]), ("pending", "1 of 2 signed off on the preview: the rest sign off in roll".into()));
+        assert_eq!(sign("signed", &["ada", "bob"], &[]), ("success", "Signed off by everyone asked (2)".into()));
+        assert_eq!(sign("pending", &[], &[]).0, "pending");
         // Open notes keep `roll/notes` pending, saying how many came from outside the team.
         let open = |open, outside| notes_status(&crate::model::PreviewOpenNotes { required: false, open, outside });
         assert_eq!(open(3, 1), ("pending", "3 open notes (1 from outside the team) on the preview: resolve them there".to_string()));

@@ -3,23 +3,16 @@ import userEvent from "@testing-library/user-event";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import type { BotRow, BotCreate } from "@/lib/bots-api";
 
-const bots = vi.hoisted(() => ({ handleFree: vi.fn(), create: vi.fn() }));
+const bots = vi.hoisted(() => ({ handleFree: vi.fn(), create: vi.fn(), options: vi.fn() }));
 vi.mock("@/lib/bots-api", async (orig) => ({ ...(await orig()), viewerBots: bots }));
 vi.mock("@/lib/org-scope", async (orig) => ({ ...(await orig()), useOrgs: () => ({ orgs: [], status: "ready", scope: "personal" }) }));
 vi.mock("@/lib/viewer", async (orig) => ({ ...(await orig()), useViewer: () => ({ status: "signed_in", handle: "ada" }) }));
-const ctx = {
-  owner: "ada",
-  org: false,
-  settings: null,
-  pool: null,
-  options: {
-    homes: [{ home: { kind: "sandbox", size: "small" }, label: "A private sandbox", online: true, providers: [{ id: "claude", name: "Claude", auth: "ready", models: [{ id: "opus", name: "Opus", default: true, efforts: ["low", "medium", "high"] }] }] }],
-    endpoints: [],
-    repos: [{ repo: "ada/web", level: "write" }],
-    manage: true,
-  },
+const options = {
+  homes: [{ home: { kind: "sandbox", size: "small" }, label: "A private sandbox", online: true, providers: [{ id: "claude", name: "Claude", auth: "ready", models: [{ id: "opus", name: "Opus", default: true, efforts: ["low", "medium", "high"] }] }] }],
+  endpoints: [],
+  repos: [{ repo: "ada/web", level: "write" }],
+  manage: true,
 };
-vi.mock("./owner-context", async (orig) => ({ ...(await orig()), readOwnerContext: () => Promise.resolve(ctx) }));
 
 const { NewBotDialog } = await import("./new-bot");
 const { setNewBotOpen } = await import("./new-bot-open");
@@ -34,6 +27,7 @@ function Team() {
 
 beforeEach(() => {
   for (const f of Object.values(bots)) f.mockReset();
+  bots.options.mockResolvedValue(options);
   bots.handleFree.mockImplementation((_o: string, h: string) => Promise.resolve(h !== "rev"));
   bots.create.mockImplementation((_o: string, b: BotCreate) => Promise.resolve(made(b)));
   resetTeam({ status: "ready", owners: ["ada"], bots: [], sessions: {} });
@@ -42,7 +36,21 @@ beforeEach(() => {
 });
 
 describe("making a bot", () => {
+  it("keeps the opt-out when a failed lookup is retried", async () => {
+    bots.options.mockRejectedValueOnce(new Error("Couldn’t load repositories"));
+    render(<NewBotDialog />);
+    const full = await screen.findByRole("switch", { name: "Full access" });
+    expect(full).toBeChecked();
+    await userEvent.click(full);
+    await userEvent.type(await screen.findByRole("textbox", { name: "Name" }), "Ivy{Enter}");
+    expect(await screen.findByRole("alert")).toHaveTextContent("Couldn’t load repositories");
+    expect(bots.create).not.toHaveBeenCalled();
+    await userEvent.click(screen.getByRole("button", { name: "Create" }));
+    await vi.waitFor(() => expect(bots.create).toHaveBeenCalledExactlyOnceWith("ada", expect.objectContaining({ handle: "ivy", access: [] })));
+  });
+
   it("makes one from only a name, everything else defaulted, and opens its panel", async () => {
+    bots.options.mockResolvedValue({ ...options, repos: [] });
     render(
       <>
         <NewBotDialog />
@@ -65,7 +73,7 @@ describe("making a bot", () => {
         home: { kind: "sandbox", size: "small" },
         visibility: "public",
         can_lead: false,
-        access: [{ repo: "ada/web", level: "write" }],
+        access: { mode: "full" },
       }),
     );
     await vi.waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
@@ -93,7 +101,7 @@ describe("making a bot", () => {
     expect(seed).toBeTruthy();
     expect(sent.avatar).toEqual({ kind: "generated", seed, color: "violet" });
     expect(sent.role).toMatch(/review/i);
-    expect(sent.access).toEqual([{ repo: "ada/web", level: "read" }]);
+    expect(sent.access).toEqual({ mode: "full" });
     expect(sent.can_lead).toBe(false);
   });
 
@@ -106,6 +114,6 @@ describe("making a bot", () => {
     await vi.waitFor(() => expect(bots.create).toHaveBeenCalled());
     const sent = bots.create.mock.calls[0][1] as BotCreate;
     expect(sent.can_lead).toBe(true);
-    expect(sent.access).toEqual([{ repo: "ada/web", level: "write" }]);
+    expect(sent.access).toEqual({ mode: "full" });
   });
 });
