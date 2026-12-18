@@ -112,11 +112,19 @@ struct ProjectView {
     tenant_superuser: bool,
 }
 
-fn endpoint_view(c: &Control, project: &Project, e: Endpoint) -> EndpointView {
-    EndpointView { connections: c.connections(&e.id), connection_uri: c.connection_uri(project, &e.id), endpoint: e }
+/// Whether this caller may hold the project's superuser (`Config::tenant_superuser`): never a
+/// person who isn't roll's admin (docs/members.md, "Postgres"), whatever their role or token
+/// allows; the operator, an admin, an open daemon and the operator's tokens as the config says.
+/// A person's request reaches here with their `SignedIn` and without `Operator`.
+fn superuser(c: &Control, ext: &axum::http::Extensions) -> bool {
+    c.config.tenant_superuser && !(ext.get::<roll_auth::SignedIn>().is_some() && !roll_auth::Operator::on(ext))
 }
 
-fn project_view(c: &Control, project: Project) -> Result<ProjectView, ControlError> {
+fn endpoint_view(c: &Control, project: &Project, e: Endpoint, su: bool) -> EndpointView {
+    EndpointView { connections: c.connections(&e.id), connection_uri: c.connection_uri_as(project, &e.id, su), endpoint: e }
+}
+
+fn project_view(c: &Control, project: Project, su: bool) -> Result<ProjectView, ControlError> {
     let mut endpoints: HashMap<String, Vec<Endpoint>> = HashMap::new();
     for e in c.store.endpoints(&project.id)? {
         endpoints.entry(e.branch_id.clone()).or_default().push(e);
@@ -131,17 +139,17 @@ fn project_view(c: &Control, project: Project) -> Result<ProjectView, ControlErr
             let (primary, replicas): (Vec<_>, Vec<_>) = eps.into_iter().partition(|e| e.is_primary());
             let primary = primary.into_iter().next();
             BranchView {
-                connection_uri: primary.as_ref().map(|e| c.connection_uri(&project, &e.id)),
+                connection_uri: primary.as_ref().map(|e| c.connection_uri_as(&project, &e.id, su)),
                 app_connection_uri: primary.as_ref().and_then(|e| c.app_connection_uri(&b, &e.id)),
-                endpoint: primary.map(|e| endpoint_view(c, &project, e)),
-                replicas: replicas.into_iter().map(|e| endpoint_view(c, &project, e)).collect(),
+                endpoint: primary.map(|e| endpoint_view(c, &project, e, su)),
+                replicas: replicas.into_iter().map(|e| endpoint_view(c, &project, e, su)).collect(),
                 storage_bytes: storage.get(&(b.id.clone(), "local".into())).copied(),
                 object_bytes: storage.get(&(b.id.clone(), "s3".into())).copied(),
                 branch: b,
             }
         })
         .collect();
-    Ok(ProjectView { project, branches, tenant_superuser: c.config.tenant_superuser })
+    Ok(ProjectView { project, branches, tenant_superuser: su })
 }
 
 fn latest_storage(c: &Control, project_id: &str) -> Result<HashMap<(String, String), i64>, ControlError> {
@@ -152,9 +160,10 @@ fn latest_storage(c: &Control, project_id: &str) -> Result<HashMap<(String, Stri
     Ok(out)
 }
 
-async fn list_projects(State(c): State<AppState>) -> ApiResult<Vec<ProjectView>> {
+async fn list_projects(State(c): State<AppState>, ext: axum::http::Extensions) -> ApiResult<Vec<ProjectView>> {
     let projects = c.store.projects()?;
-    Ok(Json(projects.into_iter().map(|p| project_view(&c, p)).collect::<Result<_, _>>()?))
+    let su = superuser(&c, &ext);
+    Ok(Json(projects.into_iter().map(|p| project_view(&c, p, su)).collect::<Result<_, _>>()?))
 }
 
 #[derive(Deserialize)]
@@ -163,21 +172,22 @@ struct CreateProject {
     pg_version: Option<u32>,
 }
 
-async fn create_project(State(c): State<AppState>, Json(body): Json<CreateProject>) -> Result<Response, ControlError> {
+async fn create_project(State(c): State<AppState>, ext: axum::http::Extensions, Json(body): Json<CreateProject>) -> Result<Response, ControlError> {
     let project = c.create_project(&body.name, body.pg_version).await?;
     let password = project.password.clone();
-    let mut view = serde_json::to_value(project_view(&c, project)?).map_err(anyhow::Error::from)?;
+    let su = superuser(&c, &ext);
+    let mut view = serde_json::to_value(project_view(&c, project, su)?).map_err(anyhow::Error::from)?;
     // Shown once on creation, like a managed database would; never where tenants don't hold the
-    // superuser.
-    if c.config.tenant_superuser {
+    // superuser, nor to a person who isn't roll's admin.
+    if su {
         view["password"] = json!(password);
     }
     Ok((StatusCode::CREATED, Json(view)).into_response())
 }
 
-async fn get_project(State(c): State<AppState>, Path(id): Path<String>) -> ApiResult<ProjectView> {
+async fn get_project(State(c): State<AppState>, Path(id): Path<String>, ext: axum::http::Extensions) -> ApiResult<ProjectView> {
     let project = c.store.project(&id)?.ok_or_else(|| ControlError::NotFound(format!("project {id}")))?;
-    Ok(Json(project_view(&c, project)?))
+    Ok(Json(project_view(&c, project, superuser(&c, &ext))?))
 }
 
 #[derive(Deserialize)]
@@ -188,12 +198,13 @@ struct UpdateProject {
 async fn update_project(
     State(c): State<AppState>,
     Path(id): Path<String>,
+    ext: axum::http::Extensions,
     Json(body): Json<UpdateProject>,
 ) -> ApiResult<ProjectView> {
     if let Some(s) = body.history_retention_s {
         c.set_history_retention(&id, s).await?;
     }
-    get_project(State(c), Path(id)).await
+    get_project(State(c), Path(id), ext).await
 }
 
 async fn delete_project(State(c): State<AppState>, Path(id): Path<String>) -> Result<StatusCode, ControlError> {
@@ -406,16 +417,17 @@ async fn evict_branch(State(c): State<AppState>, Path((id, branch)): Path<(Strin
 async fn create_replica(
     State(c): State<AppState>,
     Path((id, branch)): Path<(String, String)>,
+    ext: axum::http::Extensions,
 ) -> Result<Response, ControlError> {
     let ep = c.create_replica(&id, &branch).await?;
     let project = c.store.project(&id)?.ok_or_else(|| ControlError::NotFound(id.clone()))?;
-    Ok((StatusCode::CREATED, Json(endpoint_view(&c, &project, ep))).into_response())
+    Ok((StatusCode::CREATED, Json(endpoint_view(&c, &project, ep, superuser(&c, &ext)))).into_response())
 }
 
-async fn get_endpoint(State(c): State<AppState>, Path(id): Path<String>) -> ApiResult<EndpointView> {
+async fn get_endpoint(State(c): State<AppState>, Path(id): Path<String>, ext: axum::http::Extensions) -> ApiResult<EndpointView> {
     let endpoint = c.endpoint_or_404(&id)?;
     let project = c.store.project(&endpoint.project_id)?.ok_or_else(|| ControlError::NotFound(id.clone()))?;
-    Ok(Json(endpoint_view(&c, &project, endpoint)))
+    Ok(Json(endpoint_view(&c, &project, endpoint, superuser(&c, &ext))))
 }
 
 async fn delete_endpoint(State(c): State<AppState>, Path(id): Path<String>) -> Result<StatusCode, ControlError> {
@@ -472,13 +484,15 @@ async fn query(
     Path(id): Path<String>,
     grant: Option<axum::Extension<roll_auth::Grant>>,
     capable: Option<axum::Extension<roll_auth::Capable>>,
+    ext: axum::http::Extensions,
     Json(body): Json<QueryBody>,
 ) -> ApiResult<Value> {
     let started = std::time::Instant::now();
     // The superuser only for the operator (no grant) or a grant the gate found may `admin` the
     // endpoint, and only where tenants may hold it; any other grant's SQL runs as the writer role
     // (docs/mcp.md, decision 6). On roll's hosted fleet the operator's and an `admin` grant's
-    // run as the branch's own role instead.
+    // run as the branch's own role instead, and so does a person's who isn't roll's admin (a
+    // project admin's, docs/members.md) everywhere.
     use roll_auth::scope::Action;
     let may = |a: Action| grant.is_none() || capable.as_ref().is_some_and(|axum::Extension(c)| c.has(a));
     let as_ = if body.app_role {
@@ -493,7 +507,7 @@ async fn query(
     } else if body.read_only {
         crate::control::SqlAs::ReadOnly
     } else if may(Action::Admin) {
-        if c.config.tenant_superuser { crate::control::SqlAs::Owner } else { crate::control::SqlAs::AppOwner }
+        if superuser(&c, &ext) { crate::control::SqlAs::Owner } else { crate::control::SqlAs::AppOwner }
     } else {
         // Dropping objects needs `delete` on the endpoint (an event trigger refuses it otherwise).
         crate::control::SqlAs::Writer { may_drop: may(Action::Delete) }
