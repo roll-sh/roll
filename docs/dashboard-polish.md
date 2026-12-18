@@ -3050,7 +3050,7 @@ The twenty-second review (of #2723-#2724, and a pass over repo browsing) found, 
   issue as done; another repo's only while whoever landed it (else who opened it) writes that repo
   then.
 
-## Squash and land (#TAG)
+## Squash and land (#2994)
 
 - A pull request lands as one commit when asked (`method: "squash"` on Land, Add to queue or
   auto-land; the pull request keeps it as `land_method`): `Store::squash` makes one changeset on its
