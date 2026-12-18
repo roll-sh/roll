@@ -841,7 +841,7 @@ async fn a_followed_copy_streams_new_rows_and_its_cutover_and_cancel_leave_no_sl
         async move { pg_rows(&url, sql).await.ok().and_then(|r| r.first().and_then(|r| r.first()).cloned()).unwrap_or_default() }
     };
 
-    // From here a login with pg_read_all_stats (what any read-only grant has) watches every
+    // From here a login with pg_read_all_stats (what read-only grants held until 2026-12-18) watches every
     // session's statement on the target, as fast as it can, until the last follow is done.
     r.post(&format!("/v1/endpoints/{endpoint}/query"), json!({ "sql": "CREATE ROLE roll_stats_watch LOGIN PASSWORD 'watch-pw-1' IN ROLE pg_read_all_stats" })).await;
     let mut watch_url = url::Url::parse(&target_url).unwrap();
