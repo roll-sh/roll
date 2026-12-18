@@ -44666,7 +44666,25 @@ chains: returns after 3 readings 40 s apart with no train (`-q`: none queued eit
 through heavy.sh while there is one. tools/test-heavy.py reproduces the deadlock (origin's
 heavy.sh times out on it) and checks a parked chain holds no slot and has one again after.
 
-**Left** (ranked, with the coordinator): the numbers for the caps, from a train run with them;
-quick-check's second engine build (129 of 544 source
-files carry unit tests, so most runs build the lib's tests too); the engine's own compile time
-(its front end is 110 CPU-s of a lib's 20 minutes at one thread: the rest spreads over jobs).
+Train 20261218-014407 (power-cut in its lane, no slot wait): test phase 18.2 min, 42.5 in all,
+and its prune kept the dependencies for the first time (2,522 MB for four profiles).
+
+**An agent's builds** (cand/a363-7). A quick-check's build was 13 to 24 minutes because each of
+its engine builds started from nothing: the incremental cache was deleted after every run (the
+2026-12-09 disk rule). With the cache (2.45 GB the lib, 2.5 GB the lib's tests) a one-line edit
+in exec/scan.rs rebuilt, at heavy.sh's 2 jobs and box load 50-90, in 57-116 s (lib and the three
+harnesses) and 50-121 s (the lib's tests and five test binaries); agents keep it since
+2026-12-18. quick-check builds those in one cargo now, the two engine builds side by side: 65 s
+for both, against 107 and 237 s for the two cargos one after the other (two rounds). It also
+waits for a running batch train before each step that runs tests (`tools/train-wait.sh`, one
+reading; `QC_TRAIN_WAIT=0` not), its builds going on. `tools/build-prune.sh [<target>]` is the
+train's prune for any build directory (6,801 MB -> 681 MB on a copy of mine), `--stale [<hours>]`
+removes only incremental caches not written for 6 hours, and both refuse while a cargo holds
+the directory. Tests without a compiler: tools/test-quick-check.py, tools/test-train.py,
+tools/test-heavy.py.
+
+**Left**: the engine's own compile time (its front end, until its metadata is written, is 254 s
+of a 461 s lib build at 8 jobs: no job count gets one engine build under 4 to 5 minutes, and a
+train makes five); CRASH_JOBS (crash_random's seeds on n threads: written, not measured, kept in
+`~/.cache/a363/patches`; the lanes are level at 17-18 minutes, so it gains little alone); the
+65 test binaries as one (7 minutes of links at 2 jobs, 2.5 at 6; tests would share a process).

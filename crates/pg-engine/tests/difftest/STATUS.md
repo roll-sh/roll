@@ -465,6 +465,10 @@ all of it (round 9's seeds too with `GUARD_SEEDS`).
 **Since 2026-11-16 (agent 242): three tiers.** Agents don't run the full train any more.
 
 1. `tools/quick-check.sh`, by the agent before it offers a change (header: steps, environment).
+   Since agent 363 (2026-12-18): one cargo builds the reference harnesses, the tests and the
+   lib's tests; no step that runs tests starts while a batch train runs (`tools/train-wait.sh`);
+   keep `target/verify/incremental` between runs (a rebuild in a minute or two, not 10 to 14),
+   and use `tools/build-prune.sh` (`--stale` while working) where you would delete the target.
    On the agent's own incremental `--profile verify` build: clippy (`--all-targets`, so the
    examples too; a warning new in a changed file fails), the test binaries that cover the diff
    (a path map in the script) plus golden, wire and wire_waits (what the train's crate tests
