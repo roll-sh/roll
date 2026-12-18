@@ -108,6 +108,16 @@ impl code_control::Platform for BotPlatform {
         self.access.store.approval(id).ok().and_then(|a| serde_json::to_value(&a).ok())
     }
 
+    fn pending(&self, grant: &str) -> Vec<Value> {
+        let grants = [grant.to_string()];
+        self.access.store.approvals(Some("pending"), Some(&grants), 50).unwrap_or_default().iter().filter_map(|a| serde_json::to_value(a).ok()).collect()
+    }
+
+    fn set_standing(&self, grant: &str, standing: &Value) -> Result<(), String> {
+        let list: Vec<roll_access::flow::Standing> = serde_json::from_value(standing.clone()).map_err(|e| e.to_string())?;
+        self.access.store.set_standing(grant, &list).map_err(|e| e.to_string())
+    }
+
     fn home_project(&self, repo: Option<(&str, &str)>, person: Option<&str>) -> Option<String> {
         let (id, name) = repo?;
         let mut found: Vec<String> = Vec::new();

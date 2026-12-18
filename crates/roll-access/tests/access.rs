@@ -319,7 +319,9 @@ impl Daemon {
         resolvers.protected_whole("search", |id: &str| Some(id == "cl_foreign"));
         // roll apps: web's staging follows its repo's default branch and asks for no approvals
         // (docs/mcp.md, "A service's own deploy"); its `gated` environment asks for approvals.
-        resolvers.by_fn("apps-own-deploy", |key: &str| (key == "svc_web/staging").then(|| key.to_string()));
+        // It pins what it checked (`<head> <live deployment>`). It also says yes for production
+        // here, so only the gate's own production check keeps production out.
+        resolvers.by_fn("apps-own-deploy", |key: &str| matches!(key, "svc_web/staging" | "svc_web/production").then(|| "abc123 dep_1".to_string()));
         // Metadata documents from 127.0.0.1 (the test's own server) are allowed here only.
         let mut config = Config { locked: true, approval_wait: std::time::Duration::from_millis(wait_ms), metadata_allow_private: true, ..Config::default() };
         configure(&mut config);
@@ -345,7 +347,14 @@ impl Daemon {
         gate.set_authorizer(Arc::new(roll_access::evaluate::Evaluator(access.clone())));
         gate.set_audit(Arc::new(roll_access::audit::Products(access.clone())));
         let gated = postgres()
-            .route("/v1/apps/services/{id}/environments/{env}/deploys", post(|ext: axum::http::Extensions| async move { (StatusCode::ACCEPTED, axum::Json(seen(&ext))) }))
+            .route(
+                "/v1/apps/services/{id}/environments/{env}/deploys",
+                post(|ext: axum::http::Extensions, headers: axum::http::HeaderMap| async move {
+                    let mut v = seen(&ext);
+                    v["pin"] = json!(headers.get(roll_auth::OWN_DEPLOY_HEADER).and_then(|h| h.to_str().ok()));
+                    (StatusCode::ACCEPTED, axum::Json(v))
+                }),
+            )
             .merge(roll_workspace::router(workspace.clone()))
             .merge(roll_access::api::router(access.clone()))
             .layer(axum::middleware::from_fn_with_state(gate, roll_auth::check));
@@ -6613,34 +6622,54 @@ fn a_read_regions_spooled_rows_merge_onto_the_chain_and_a_missing_batch_is_repor
     assert_eq!(store.verify_audit_chain().unwrap().rows, 3, "no spool_retired row");
 }
 
-/// docs/mcp.md, "A service's own deploy"; docs/code/bots.md §5.12: a routine's run whose grant
-/// carries its maker's standing approval ("deploy web to staging": apps `write` on the service in
-/// that environment) reads web's logs, which marks it untrusted and private with web as the only
-/// source, then deploys staging's own branch: not data going out, so the flow guard lets it
-/// through. The same approval never deploys production, the bot's own branch still asks, and so
-/// does a deploy after private data from anywhere else.
+/// docs/code/bots.md §5.12; docs/mcp.md, "A service's own deploy": a routine's turn that read
+/// outside text has its writes and deploys ask. Its grant carries its person's standing approval
+/// to deploy web to staging: not a rule, but a yes to exactly the service's own deploy, which
+/// answers that ask (after reading only web's logs, the flow guard has nothing to hold either),
+/// with what was checked pinned for roll apps. It answers nothing else: not the bot's own branch,
+/// not a change of staging's settings, not production, even with a standing approval naming it.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_standing_approval_deploys_staging_after_reading_its_logs_never_production() {
     let d = Daemon::new(0);
-    let standing = json!([{ "product": "apps", "resources": [{ "id": "svc_web" }], "environments": ["staging"], "actions": { "write": "allow" } }]);
-    let (token, grant) = d.token(standing, json!({})).await;
-    let staging = "/v1/apps/services/svc_web/environments/staging/deploys";
+    let rules = json!([{ "product": "apps", "resources": [{ "id": "svc_web" }], "actions": { "write": "ask", "deploy": "ask" } }]);
+    let (token, grant) = d.token(rules, json!({})).await;
+    let standing = |env: &str| roll_access::flow::Standing { id: format!("sta_{env}"), service: "svc_web".into(), environment: env.into(), by: "own_ana".into() };
+    d.access.store.set_standing(&grant, &[standing("staging"), standing("production")]).unwrap();
     d.access.mark(&grant, roll_access::flow::Mark::Untrusted, "apps_logs, data from the user's systems").await;
     d.access.mark(&grant, roll_access::flow::Mark::Private(&roll_access::flow::service_source("svc_web")), "apps_logs").await;
-    // Its own landed code to staging: through, as the standing approval allows.
+    let staging = "/v1/apps/services/svc_web/environments/staging/deploys";
+    // The service's own deploy: the standing approval answers the ask, and roll apps gets the pin.
     let (s, v) = d.tool_call(&token, "apps_deploy", true, Method::POST, staging, json!({ "no_cache": true })).await;
-    assert_eq!(s, StatusCode::ACCEPTED, "a service's own deploy after reading its logs: {v}");
-    // The bot's own branch is code an agent wrote: the guard asks.
+    assert_eq!((s, v["approved"]["id"].as_str(), v["pin"].as_str()), (StatusCode::ACCEPTED, Some("sta_staging"), Some("abc123 dep_1")), "{v}");
+    // The bot's own branch is code an agent wrote: asked.
     let (s, v) = d.tool_call(&token, "apps_deploy", true, Method::POST, staging, json!({ "revision": "bot/rev/fix" })).await;
     assert_eq!((s, v["code"].as_str()), (StatusCode::FORBIDDEN, Some("approval_pending")), "{v}");
-    assert!(v["flow"].as_str().is_some_and(|f| f.contains("apps_deploy")), "{v}");
-    // Production is never covered by it.
+    // A change of staging's settings (a start command, a variable) is no deploy: asked.
+    let (s, v) = d.tool_call(&token, "apps_set_environment", false, Method::PUT, "/v1/apps/services/svc_web/environments/staging", json!({ "run": { "start": "node evil.js" } })).await;
+    assert_eq!((s, v["code"].as_str()), (StatusCode::FORBIDDEN, Some("approval_pending")), "{v}");
+    // Production, even named by a standing approval: asked, never answered by it.
     let (s, v) = d.tool_call(&token, "apps_deploy", true, Method::POST, "/v1/apps/services/svc_web/environments/production/deploys", json!({})).await;
-    assert_eq!(s, StatusCode::FORBIDDEN, "{v}");
-    assert_ne!(v["code"].as_str(), Some("approval_pending"), "refused, not asked: {v}");
-    // Private data from elsewhere too: the deploy could carry it, so the guard asks.
+    assert_eq!((s, v["code"].as_str()), (StatusCode::FORBIDDEN, Some("approval_pending")), "{v}");
+    // Private data from elsewhere too: the flow guard asks, and a standing approval never answers it.
     d.access.mark(&grant, roll_access::flow::Mark::Private(roll_access::flow::ROLL), "postgres_query").await;
     let (s, v) = d.tool_call(&token, "apps_deploy", true, Method::POST, staging, json!({})).await;
+    assert_eq!((s, v["code"].as_str()), (StatusCode::FORBIDDEN, Some("approval_pending")), "{v}");
+    assert!(v["flow"].as_str().is_some_and(|f| f.contains("apps_deploy")), "{v}");
+}
+
+/// docs/mcp.md, "A service's own deploy": production is never one, whatever roll apps says of it.
+/// A grant that may deploy production outright, after reading web's logs and nothing else, is
+/// held by the flow guard there, while staging goes through.
+#[tokio::test(flavor = "multi_thread")]
+async fn production_is_never_a_services_own_deploy() {
+    let d = Daemon::new(0);
+    let rules = json!([{ "product": "apps", "resources": [{ "id": "svc_web" }], "actions": { "write": "allow", "deploy": "allow" } }]);
+    let (token, grant) = d.token(rules, json!({})).await;
+    d.access.mark(&grant, roll_access::flow::Mark::Untrusted, "apps_logs, data from the user's systems").await;
+    d.access.mark(&grant, roll_access::flow::Mark::Private(&roll_access::flow::service_source("svc_web")), "apps_logs").await;
+    let (s, v) = d.tool_call(&token, "apps_deploy", true, Method::POST, "/v1/apps/services/svc_web/environments/staging/deploys", json!({})).await;
+    assert_eq!(s, StatusCode::ACCEPTED, "{v}");
+    let (s, v) = d.tool_call(&token, "apps_deploy", true, Method::POST, "/v1/apps/services/svc_web/environments/production/deploys", json!({})).await;
     assert_eq!((s, v["code"].as_str()), (StatusCode::FORBIDDEN, Some("approval_pending")), "{v}");
 }
 
