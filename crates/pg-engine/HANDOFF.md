@@ -28059,6 +28059,23 @@ expectation's relpartbound) and the three sqlbody goldens above; fixed as descri
 - New suites: Knex 3.3.0 (523, identical) and TypeORM 1.1.2 (3,078: 12 differ, all pgvector
   tests that fail on the reference image, which lacks the extension) are in `compat.sh`'s list.
 
+## A BitmapOr arm that reads no outer value is charged the relation's own rows (agent 361)
+
+cand/a361-43, `sql/paths.rs` (`bitmap_arm_rows`, used by `rebase` and `bpath`). Found probing the split IN
+list of the section below; it shows with plain ORs too. cost_bitmap_tree_node charges an index path 0.1
+operator a row of the path's own rows, and an IndexPath's rows are its parameterization's: in a scan a nested
+loop parameterizes, an arm whose clauses read no outer value isn't parameterized, and its rows are the
+relation's under its restriction clauses alone (baserel->rows). roll charged every arm the parameterized
+scan's few rows: `a JOIN b ON a.id = b.e OR a.id = 5` over 20,000 rows, the BitmapOr 8.59 for 18.6's 13.59
+(5.00 = 0.00025 x 20,000), and the nested loop's total with it, so the join's cost against other forms.
+Plans differing from 18.6 in text (`~/.cache/a361/{ip1,ip2}.sql`, 17 plans of index paths and partition
+pruning over ORs and split IN lists): 3 -> 0; their shapes were equal before. Golden `a361_bitmap_or_param`
+(18.6: five joins, one with a restriction of the relation's own, 18,000 rows' 4.50; a plain scan);
+no other golden moved; two mutants fail it. Not measured: a cost.
+**Left.** `x + 0` over a pulled-up group key and a STABLE call inside a join clause over columns or in a
+LIMIT stay as the sections below have them (18.6 evaluates per use; roll's one value a statement can't give
+its call counts).
+
 ## An IN list's values that read columns are compared one by one (agent 361)
 
 cand/a361-42, `sql/binder/expr.rs` `in_list`, `sql/costs.rs`: PostgreSQL 18.6's transformAExprIn puts the
