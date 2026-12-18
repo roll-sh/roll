@@ -28031,6 +28031,28 @@ expectation's relpartbound) and the three sqlbody goldens above; fixed as descri
 - New suites: Knex 3.3.0 (523, identical) and TypeORM 1.1.2 (3,078: 12 differ, all pgvector
   tests that fail on the reference image, which lacks the extension) are in `compat.sh`'s list.
 
+## A VOLATILE value in a restriction, a field of ROW(..)::composite, a pulled-up group key's cost (agent 361)
+
+cand/a361-41: four small plan differences from PostgreSQL 18.6, Left items of the sections below.
+- `costs::Est::binary_op`: the other side of `column op x` may be a VOLATILE value (`volatile_value`: a
+  call over no column): a value not known, var_eq_non_const, where roll took the default. `v =
+  volatile_f()` 10 rows for 5, a key's `id = volatile_f()` 1 for 5, `<>` 990 for 995.
+- `Binder::field_select`: `(ROW(..)::composite).f` is that item of the constructor
+  (eval_const_expressions' FieldSelect of a RowExpr): the other items aren't computed (a division by zero
+  in one doesn't raise), cost and width the item's (35.00 width 4 for 40.00 width 32). Not in a stored
+  definition (a view keeps `((c.*)::t).a`), nor of a whole row converted to another row type.
+- A GROUP BY key that a pulled-up subquery's select list computes is costed in the grouping's target list
+  too, once a group (`gexpr_out`): 46.09 for 46.07.
+- A set operation's converted arm ("*SELECT* n") names its relations in plan order with the other arms'
+  (`assign_refnames_skip`): `a` in the first arm, `a_1` in the next, where roll named the unconverted arm's
+  first.
+Golden `a361_small_estimates` (18.6; no other golden moved); two mutants fail it. Not measured: estimates,
+names, and one binder fold that computes less.
+**Left.** A field the constructor converts shows its conversion in VERBOSE (`(t)::numeric`, 18.6: `t`);
+`x + 0` over a pulled-up group key `x`: the scan's width 4 for 6 and one operator a group less; an IN list
+with column items is one `= ANY (ARRAY[..])` where 18.6 ORs the column items apart from the constants'
+array (`~/.cache/a361/in1.sql`, 8 of 10 plans; costs 48.00 for 43.00), a volatile item's cost too.
+
 ## A STABLE function's call is run by the planner for its estimate (agent 361)
 
 cand/a361-40. PostgreSQL 18.6's estimate_expression_value runs a call of constants that isn't VOLATILE to
