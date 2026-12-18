@@ -1389,29 +1389,27 @@ POST   /v1/code/agents/{owner}/bots/{handle}/estop {on} → Bot   on: a member (
 GET    /v1/code/agents/{owner}/bots/{handle}/access → BotAccess[]                     member. An admin sees the configured selection. Other readers see only the intersection with their rights.
        ?view=settings → BotAccessSettings                                            Same permissions. Includes the mode even when no repos are available.
 PUT    /v1/code/agents/{owner}/bots/{handle}/access BotAccessInput → BotAccess[]      admin. 403 `beyond_your_rights`. A bot's turn can propose a list only → 202 {approval}
-GET    /v1/code/agents/{owner}/bots/{handle}/github/repos?q= → {status: "ok", installations, repos, install_url, truncated}
-       | {status: "pick_in_chat", request: BotRequest} | {status: "ask_in_chat", reason: "not_in_chat" | "untrusted" | "not_reachable"}
-       | {status: "connect_github", reason: "not_connected" | "expired", request: BotRequest}
-       the bot's own turn only (docs/code/bots.md §4.6), read with the turn's person's own GitHub authorization on this call.
-       The whole list (`GET /v1/code/github/me/repos`' answer, only rows they can push to, a row's `connected_repo` only when
-       they read it) only in their own attended chat with their own bot, from a turn holding nothing untrusted; an org's bot
-       there gets a picker card (`pick_in_chat`). Anywhere else `q` must be one exact `owner/name` they can push to (that row
-       only), else `ask_in_chat`. No sign-in, or one GitHub refused with its refresh: a `github` card for them in the turn's
-       session (the same card when asked again in the turn), never an error. 403 `not_a_bot` (any other caller), `not_yours` (another bot's), `not_a_turn`, `github_off` (the bot's
-       `github_signin` is off), `no_person` (the operator's turn), `not_your_signin` (a personal bot for anyone but its
-       person); 404 without people's GitHub authorization on this server
-POST   /v1/code/agents/{owner}/bots/{handle}/github/import {repo: "owner/name", installation_id, into?, name?, level?: "write" | "read", visibility?: "private"}
-       → 202 {status: "awaiting_approval", request: BotRequest} | 202 {status: "connect_github" | "install_app", reason, request}
-       | 200 {status: "already_imported", repo: string | null}
-       the same callers. Checks the person's sign-in first (push access, through an installation they reach; nothing, not
-       even `already_imported`, is answered before it), that they manage `into` (default: the turn's space,
-       docs/code/bots.md §4.5; an org's bot only its own org, 403 `outside_its_org`), then opens one card showing the
-       visibility it gets (private when asked, else as on GitHub; `"public"` is 400 `bad_visibility`): into the turn's own
-       space an `approval` card ("Import acme/app as ada/app (private) and give @scribe write"); anywhere else, with no place
-       yet, or from a turn holding outside text, the placement card (`place`, options `space:<owner>`). Nothing is imported
-       before the person's yes, and everything is checked again at it. 403 `beyond_your_rights`, `not_your_space`,
-       `personal_bots_off`, `personal_work_off` (§4.5), `no_push` (they only read it on GitHub);
-       409 `name_taken`; 400 a bad `repo`, `level` or `visibility`, no `installation_id`
+GET    /v1/code/agents/{owner}/bots/{handle}/github/repos?q=&into= → {status: "ok", owner, installations, repos, install_url, truncated}
+       | {status: "install_app", reason: "not_installed", owner, text} | {status: "unavailable", reason}
+       the bot's own turn only, any turn (docs/code/bots.md §4.6), through the owner's one GitHub connection (`GET
+       /v1/code/owners/{owner}/github/repos`' answer, a row's `connected_repo` only when the turn's person reads it): an org
+       bot's org, a personal bot's turn space or its person's own (`into` names another the person is in). Nothing bound: a
+       status, and the owner's one ask for its admins (`GET …/owners/{owner}/github` `waiting`), never an error; binding an
+       installation wakes the bot. 403 `not_a_bot` (any other caller), `not_yours` (another bot's), `not_a_turn`,
+       `github_off` (the bot's `github_signin` is off), `no_person` (the operator's turn), `outside_its_org`,
+       `beyond_your_rights` (the person isn't in that owner); 404 without roll's GitHub App
+POST   /v1/code/agents/{owner}/bots/{handle}/github/import {repo: "owner/name", installation_id?, into?, name?, level?: "write" | "read", visibility?: "private"}
+       → 202 {status: "awaiting_approval", request: BotRequest}
+       | 200 {status: "install_app" | "not_in_connection" | "already_imported" | "unavailable", …}
+       the same callers. The owner it goes into is the one `installation_id` is bound to (else `into`, else the turn's
+       space); an installation bound to an owner the person isn't in, or nobody, and a repository its token doesn't reach,
+       are the same `not_in_connection` (nothing probes across tenants). Then the person's rights (write on that owner,
+       docs/code/bots.md §4.5's `place::decide`), then one card showing the visibility it gets (private when asked, else as
+       on GitHub; `"public"` is 400 `bad_visibility`): into the turn's own space an `approval` card ("Import acme/app as
+       acme/app (private) and give @rev write"); anywhere else, or from a turn holding outside text, the placement card
+       (`place`, options `space:<owner>`). Nothing is imported before the person's yes, and everything is checked again at
+       it. 403 `beyond_your_rights`, `outside_its_org`, `not_your_space`, `personal_bots_off`, `personal_work_off`; 409
+       `name_taken`
 GET    /v1/code/agents/{owner}/bots/{handle}/instructions → Instructions              member
 GET    /v1/code/agents/{owner}/bots/{handle}/instructions/{rev} → InstructionsRevision member; 404 no such revision
 PUT    /v1/code/agents/{owner}/bots/{handle}/instructions {text, base_rev} → Instructions
@@ -1723,10 +1721,9 @@ POST /v1/code/agents/{owner}/bots/requests/{id}/answer {option?, text?} → BotR
      `answered` once the daemon took it. 503 `home_offline` (nothing sent, it stays open), 503 `not_sent` (the home
      didn't answer in time: the same answer again is the same command, run once), 400 `bad_option` (an approval needs one
      of its options), 409 `answered` (it was answered on the thread already), 409 `home_gone`.
-     A card about a person's GitHub sign-in (`github` set; docs/code/bots.md §4.6) is answered only by that person (403
-     `not_your_signin`, an admin too). A `github` card's `done` or `decline` is the bot's next turn; a picker card's `pick`
-     takes `text: "owner/name"` (400 `bad_pick`) and the bot's next turn reads only that name. An import's `approve`
-     imports the repository with their own authorization (read again), gives the bot `bot_access` at the least of the asked
+     A bot's GitHub import card (`github` set; docs/code/bots.md §4.6) is answered only by the person the bot asked (403
+     `not_your_card`, an admin too). An import's `approve` imports the repository through the owner's GitHub connection
+     (everything read again), gives the bot `bot_access` at the least of the asked
      level and theirs, records `repo.imported` on the turn and in the audit, and queues the bot's next turn in the new repo;
      what happened is `answer.github` (`{repo, level}` or `{error}`); `decline` is the bot's next turn.
 GET  /v1/code/bots/inbox → InboxItem[]                                          signed in: the open requests the caller may answer, across owners, newest first (200)

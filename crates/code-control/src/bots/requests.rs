@@ -562,7 +562,7 @@ async fn answer(State(code): State<Arc<Code>>, caller: Caller, via: Via, Path((o
             _ => return Err(Error::Coded(400, "bad_option", "Choose the sandbox action or decline it.".into())),
         }
     }
-    // A card about a person's GitHub sign-in is theirs alone to answer (§4.6).
+    // A bot's GitHub import card is its person's alone to answer (§4.6).
     super::github::check_answer(&code, &caller, &r, option.as_deref(), text.as_deref())?;
     if text.as_ref().is_some_and(|t| t.len() > 16 << 10) {
         return Err(Error::Coded(413, "too_large", "An answer is at most 16 KiB.".into()));

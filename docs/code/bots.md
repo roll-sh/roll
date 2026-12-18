@@ -2234,7 +2234,7 @@ its own catalogue row: today the prefix row `/v1/code/agents/{owner}/` decides b
 | `POST …/bots/{handle}/schedules/{id}/run` | admin | `{key}` → `Session` (Run now) | 409 `schedule_off` | ADMIN |
 | `GET`, `POST …/bots/{handle}/exchanges` | the bot's own turn | `{to, mode, message}` → `Exchange` (201, or 200 when already sent); → `Exchange[]` | 403 `not_a_turn`, `cannot_summon`; 409 `turn_ended`, `ancestor`, `too_deep`; 429 `too_many_messages`; 413 | W |
 | `POST …/bots/{handle}/actions/{id}/undo` | the turn's person, an admin; in their session (§4.2) | → `BotAction` | 403 for a bot, `needs_session` for any other token; 404; 409 `undone`, `in_use`, `not_undoable` | W, session only |
-| `POST …/bots/requests/{id}/answer` | the request's person, or any writer when it names none; in their session (§4.2) | `{option, text}` → `BotRequest` | 403 `needs_session` (a token), `not_your_signin` (a GitHub card, §4.6, answered by anyone but its person); 409 `answered`, 410 `expired` | W, session only |
+| `POST …/bots/requests/{id}/answer` | the request's person, or any writer when it names none; in their session (§4.2) | `{option, text}` → `BotRequest` | 403 `needs_session` (a token), `not_your_card` (a GitHub import card, §4.6, answered by anyone but its person); 409 `answered`, 410 `expired` | W, session only |
 | `GET …/bots/{handle}/profile` | bot (its turn, for its person only) | → `BotProfileRead` (notes only in the person's own chat) | 403 `not_a_turn` | R |
 | `POST …/bots/{handle}/profile` | bot, in its person's own chat, from a turn that holds nothing untrusted (row or live mark) | `{kind: "preference" \| "note", text}` → 201 `{status: "waiting_on_person", entry (pending), action, approval}`; `{kind: "secret", name}` → 202 `{status: "waiting_on_person", approval}` | 400 (a value sent, a name past 64), 403 `not_your_chat`, `untrusted_turn`, `not_a_turn`, `flow_guard`; 409 `no_secrets`, `profile_project`; 413; 429 `profile_full` | W, `flow_holds` |
 | `DELETE …/bots/{handle}/profile/{id}` | as above | → `{status: "forgotten", action}` | 403, 404 | W |
@@ -3369,7 +3369,7 @@ export interface Bot {
   provider: string; model: string | null; effort: string | null;
   credential: BotCredential; endpoint_id: string | null; teammates: Teammates;
   home: Home; home_online: boolean; allow: string[]; fix_checks: boolean; budget: BotBudget;
-  github_signin: boolean;     // it may use its person's GitHub sign-in (§4.6): the person's or an admin's switch
+  github_signin: boolean;     // it may use its owner's GitHub connection (§4.6): the person's or an admin's switch
   instructions_rev: number; busy: number; display: DisplayState;
   created_by: string; created_at: number; updated_at: number;
   as_of: number;              // ms: when the server read it; of two records, the later read is the newer
@@ -3517,19 +3517,15 @@ export interface BotAction {
 export interface RepoImport { state: "importing" | "done" | "error"; commits: number; total: number | null; error: string | null }
 export interface WorkLog { turn: string; plan: PlanItem[]; steps: LiveStep[]; activity_at: number | null }
 export type RequestKind =
-  | "question" | "approval" | "plan" | "approve_run" | "access" | "credential" | "review_ready" | "budget" | "blocked"
-  | "github"; // connect GitHub, or install roll's GitHub app, for a bot (§4.6)
-/** What a card about the person's GitHub sign-in asks (§4.6). `connect`/`install` (kind `github`):
- *  its button is `POST /v1/code/github/me/authorize` (or `/install`) with `{owner, return_to: the
- *  bot's chat, request: <this card's id>}` from the person's browser; coming back answers the card
- *  and wakes the bot, and "Done, carry on" / "Not now" answer it from the chat. `import` (kind
- *  `approval`): Import / Decline, which imports and gives the bot access on one yes. */
+  | "question" | "approval" | "plan" | "approve_run" | "access" | "credential" | "review_ready" | "budget" | "blocked";
+/** A bot's GitHub import (§4.6), kind `approval`: Import / Decline, which imports through the
+ *  owner's GitHub connection and gives the bot access on one yes. */
 export interface GithubCard {
-  action: "connect" | "install" | "import" | "pick"; // pick: an org's bot; answered {option: "pick", text: "owner/name"} (§8.7)
-  reason: "not_connected" | "expired" | "install" | null;
-  owner: string;              // whose sign-in: the person's own owner (the authorize call's `owner`)
+  action: "import";
+  reason: null;
+  owner: string;              // the person the bot asked
   repo: string | null;        // the GitHub repository, "owner/name"
-  install_url?: string | null; into?: string | null; name?: string; level?: "read" | "write";
+  into?: string | null; name?: string; level?: "read" | "write";
   visibility?: "private" | "public"; // an import's, as its yes makes it
 }
 export interface BotRequest {
@@ -3541,7 +3537,7 @@ export interface BotRequest {
   state: "open" | "answered" | "expired" | "withdrawn";
   answer: { option: string | null; text: string | null; turn?: string | null;
     github?: { repo: string; level: "read" | "write"; import: RepoImport | null }
-      | { error: string; code: string | null; request?: string | null } } | null; // an import's outcome (§4.6); `request`: a new connect card
+      | { error: string; code: string | null } } | null; // an import's outcome (§4.6)
   answered_by: string | null;
   deadline: number | null; on_deadline: string | null; created_at: number; answered_at: number | null;
 }
