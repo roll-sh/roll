@@ -15222,8 +15222,8 @@ async fn call_with(r: &axum::Router, path: &str, body: Value, headers: &[(&str, 
 }
 
 /// docs/mcp.md, "A service's own deploy": a staging deploy qualifies only while staging runs with
-/// the settings and variables its live deployment went live with (a start command or a variable
-/// changed since is refused); never production. With the gate's pin, roll apps deploys exactly the
+/// the settings, variables and source its live deployment went live with (a source moved, a start
+/// command or a variable changed since is refused); never production. With the gate's pin, roll apps deploys exactly the
 /// commit checked, refuses one whose live deployment moved (409 `stale`), and fails a deploy whose
 /// settings changed after the check.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -15251,6 +15251,14 @@ async fn a_services_own_deploy_is_pinned_to_what_was_checked() {
     assert_eq!((st, d["revision"].as_str()), (StatusCode::ACCEPTED, Some("a1a1a1a1a1a1")), "{d}");
     let again = d["id"].as_str().unwrap().to_string();
     assert_eq!(settled(&w, &id, "staging", &again).await["status"], "active");
+    // Its source moved to another folder of the repo since: no longer what went live.
+    let (st, v) = call(&w.api, "PATCH", &format!("/v1/apps/services/{id}"), Some(json!({ "source": { "kind": "repo", "repo": "acme/site", "root": "web" } }))).await;
+    assert!(st.is_success(), "{v}");
+    let why = w.apps.own_deploy_state(&id, "staging").await.unwrap_err();
+    assert!(why.contains("source changed"), "{why}");
+    let (st, v) = call(&w.api, "PATCH", &format!("/v1/apps/services/{id}"), Some(json!({ "source": { "kind": "repo", "repo": "acme/site" } }))).await;
+    assert!(st.is_success(), "{v}");
+    assert!(w.apps.own_deploy_state(&id, "staging").await.is_ok(), "back as it went live");
     // A variable set since: it no longer qualifies.
     let (st, v) = call(&w.api, "PATCH", &format!("/v1/apps/services/{id}/environments/staging/variables"), Some(json!({ "set": { "NODE_OPTIONS": "--require /tmp/x.js" } }))).await;
     assert!(st.is_success(), "{v}");
@@ -15259,7 +15267,7 @@ async fn a_services_own_deploy_is_pinned_to_what_was_checked() {
     let (st, v) = call_with(&w.api, &base, json!({}), &[(roll_auth::OWN_DEPLOY_HEADER, &format!("a1a1a1a1a1a1 {again}"))]).await;
     assert_eq!((st, v["code"].as_str()), (StatusCode::CONFLICT, Some("stale")), "{v}");
     // A deploy told the settings it must go live with fails when they differ.
-    let (st, d) = call(&w.api, "POST", &base, Some(json!({ "expect_vars": "3:not-these" }))).await;
+    let (st, d) = call(&w.api, "POST", &base, Some(json!({ "expect_vars": "4:not-these" }))).await;
     assert_eq!(st, StatusCode::ACCEPTED, "{d}");
     let failed = settled(&w, &id, "staging", d["id"].as_str().unwrap()).await;
     assert_eq!(failed["status"], "failed", "{failed}");

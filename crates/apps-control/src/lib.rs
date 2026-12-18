@@ -946,7 +946,25 @@ pub struct OwnDeploy {
     pub vars_hash: String,
 }
 
+/// The `4:` form, every deployment's since a service's own deploy (docs/mcp.md): its variables,
+/// build and run settings, a closed egress, and where it's built from (`source`: its repo and root,
+/// an image, a Git URL), so a source moved to another repo is a change to deploy.
 fn fingerprint(vars: &[(String, String)], svc: &ServiceRow, egress: &crate::model::Egress) -> String {
+    let mut run = set_only(&svc.run, &Run::default());
+    if egress.closed()
+        && let Value::Object(o) = &mut run
+    {
+        o.insert("egress".into(), serde_json::to_value(egress).expect("JSON"));
+    }
+    if let Value::Object(o) = &mut run {
+        o.insert("source".into(), serde_json::to_value(&svc.source).expect("JSON"));
+    }
+    format!("4:{}", fingerprint_of(vars, &set_only(&svc.build, &Build::default()), &run))
+}
+
+/// The `3:` form: what deployments made before the source counted were hashed with, so they don't
+/// all read as needing a deploy (a source changed since is the next deploy's to carry).
+fn fingerprint_v3(vars: &[(String, String)], svc: &ServiceRow, egress: &crate::model::Egress) -> String {
     let mut run = set_only(&svc.run, &Run::default());
     if egress.closed()
         && let Value::Object(o) = &mut run
@@ -2791,7 +2809,8 @@ impl Apps {
         let a = active.to_string();
         let dep = self.db(move |s| s.deployment(&a)).await?;
         let v = match self.listed_vars(svc, r, &dep.id).await {
-            Ok(v) if dep.vars_hash.starts_with("3:") => fingerprint(&v.vars_for_hash(), svc, &r.egress) != dep.vars_hash,
+            Ok(v) if dep.vars_hash.starts_with("4:") => fingerprint(&v.vars_for_hash(), svc, &r.egress) != dep.vars_hash,
+            Ok(v) if dep.vars_hash.starts_with("3:") => fingerprint_v3(&v.vars_for_hash(), svc, &r.egress) != dep.vars_hash,
             Ok(v) if dep.vars_hash.starts_with("2:") => fingerprint_v2(&v.vars_for_hash(), svc) != dep.vars_hash,
             // From before settings counted by what they set: any setting added since moves its
             // hash, so what `/pending` names decides (variables, run settings, secrets).
@@ -2835,11 +2854,30 @@ impl Apps {
         let active = row.active.clone().ok_or_else(|| format!("nothing is live in {} yet", row.name))?;
         let a = active.clone();
         let dep = self.db(move |s| s.deployment(&a)).await.map_err(|e| e.to_string())?;
+        // A `roll://` reference nobody is bound to (one kept from before roll apps bound them),
+        // or one that doesn't resolve: its value isn't what the hash covers, so it could change
+        // behind it.
+        let (sid, e) = (svc.id.clone(), row.name.clone());
+        let unbound = self.db(move |s| s.unbound_references(&sid, &e)).await.map_err(|e| e.to_string())?;
+        if let Some((name, _)) = unbound.first() {
+            return Err(format!("{}'s {name} is a roll:// reference nobody is bound to", row.name));
+        }
         let svc_env = svc.for_env(&row).map_err(|e| e.to_string())?;
         let vars = self.listed_vars(&svc_env, &row, &dep.id).await.map_err(|e| e.to_string())?;
+        if let Some(r) = vars.refused.first() {
+            return Err(format!("{}'s {r}", row.name));
+        }
+        // The `4:` form only: an older deployment's hash doesn't say where it was built from.
         let now = fingerprint(&vars.vars_for_hash(), &svc_env, &row.egress);
-        if !dep.vars_hash.starts_with("3:") || now != dep.vars_hash {
-            return Err(format!("{}'s settings or variables changed since what's live went live", row.name));
+        if !dep.vars_hash.starts_with("4:") || now != dep.vars_hash {
+            return Err(format!("{}'s settings, variables or source changed since what's live went live (or it went live before roll kept its source in the hash: a person's deploy first)", row.name));
+        }
+        // What the project's secrets hold now (a reference's value) is what went live with it.
+        let a = dep.id.clone();
+        if let Some(then) = self.db(move |s| s.secrets_digest(&a)).await.map_err(|e| e.to_string())?
+            && self.secrets_digest_of(&svc_env, &row.name).await.as_ref() != Some(&then)
+        {
+            return Err(format!("{}'s secrets changed since what's live went live", row.name));
         }
         Ok(OwnDeploy { repo: repo.clone(), branch: row.branch.clone(), active, vars_hash: now })
     }
