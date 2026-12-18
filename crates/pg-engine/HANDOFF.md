@@ -33424,6 +33424,28 @@ The comparison is with `decode_row`, by Debug and by encoding again, into a vect
   a shared table. Repro: the join with `x.c > 100000`, 2 workers. Done: "An empty Parallel Hash under EXPLAIN ANALYZE: its outer side never executed, its memory 0kB" (agent 360).
 - Batch files' writes and the build's inserts are what's left of the spill cost.
 
+## Stored widths: composites as heap tuples, inet / path / polygon / snapshots, plain-storage headers (agent 360)
+
+Handed in as `cand/a360-33`, on `1b1278c5be`. `catalog/relsize.rs` (`varlena_payload`, `type_layout`, `plain_storage`), one line of
+`sql/func/system.rs`. Cost model and catalog figures only, no executor path: not measured.
+- **Composite**: its datum is a heap tuple (heap_form_tuple): the 24-byte header (null bitmap when a field is NULL),
+  the fields laid out as a row's; typalign 'd'. Was its text's length ("(1,6)": 6 bytes where 18.6's avg_width is 29;
+  361's 2,000-row table 13 pages for 19, `Seq Scan` 33.00 for 39.00). Unowned-gaps 12-17 item (1).
+- **inet** family and bits then the address (was a byte more); **path** 12 + 16 a point, **polygon** 36 + 16 a point;
+  **pg_snapshot / txid_snapshot** 20 + 8 an id, typalign 'd' (were text lengths).
+- **tsquery, int2vector, oidvector** (typstorage 'p') keep their 4-byte header (tsquery's avg_width was 3 short).
+- Arrays, ranges, multiranges, jsonb, json, tsvector, varbit, xml already matched 18.6 (probe of 15 kinds); left on
+  text: extension types other than pgvector's (hstore, …).
+- Goldens `a360_composite_width`, `a360_varlena_width`, `a360_plain_storage`, recorded from 18.6 (avg_width, relpages,
+  pg_column_size, costs). Mutants: m45-1 (composite by text), m45-2 (composite typalign 4: 49 pages for 50), m45-3
+  (inet's extra byte), m46-1 (plain storage packed) each fail theirs.
+- `Render::probed` (cand/a360-32) relies on `Render::stats` returning None for a node with no loop (agent 356's check).
+- big_tables `deferred_keys_bind_before_the_parallel_decision` (a train's flake under load) flushes and compacts first, at
+  128 kB: `range_at_least` counts a file's blocks whole (×4), a memtable's entries exact, so the 20-row range's count
+  is the layout's: one compacted file counts one block, under 8 kB (checked: the old test passes after a compaction);
+  two blocks or files, as a flush under load leaves, pass 8 kB. Not an EXPLAIN difference (Workers lines are the plan's)
+  and not at the default 512 kB (a compressed block a file, at most the L0 trigger's 4 and L1).
+
 ## An empty Parallel Hash under EXPLAIN ANALYZE: its outer side never executed, its memory 0kB (agent 360)
 
 Handed in as `cand/a360-32`, on `066ea0b2c9`. Files `exec/nodes.rs` (`HashJoinNode`) and `sql/explain.rs` (`Render`);
