@@ -521,7 +521,7 @@ impl Ddl<'_, '_> {
     ///    ShareLock), it is built from the rows (`build_index`: the build is the check, a
     ///    unique one's too) and made ready, and commits: writers from here on maintain it;
     /// 3. once the writers that began before it was ready have ended, the rows they wrote that
-    ///    the build's snapshot didn't see get their entries (`validate_index`, when any row
+    ///    the build's snapshot didn't see get their entries (`validate_index`, of the rows that
     ///    changed since that snapshot); then every
     ///    transaction whose snapshot is older than this one's has ended
     ///    (WaitForOlderSnapshots), so none can plan without the index's entries (they are
@@ -560,12 +560,13 @@ impl Ddl<'_, '_> {
         super::idxprogress::report_phase(self, 3);
         self.ctx.txn.borrow_mut().wait_for_lockers(table, LockMode::Share)?;
         super::idxprogress::report_phase(self, 6);
-        // (Only rows committed after the build's snapshot can lack an entry: none when no
-        // version of the table's rows is newer, `Store::changed_since`, which says so for
-        // every such commit, those of the writers just waited for among them.)
+        // (Only rows with a version committed after the build's snapshot can lack an entry:
+        // `Store::keys_changed_since` lists every such commit's, those of the writers just
+        // waited for among them.)
         let rows = crate::storage::keys::index_prefix(table, 0);
-        if self.ctx.sess.db.store.changed_since(&rows, &crate::storage::keys::prefix_end(&rows), build_ts) {
-            self.validate_index(&t, &ix)?;
+        let changed = self.ctx.sess.db.store.keys_changed_since(&rows, &crate::storage::keys::prefix_end(&rows), build_ts)?;
+        if !changed.is_empty() {
+            self.validate_index(&t, &ix, &changed)?;
         }
         super::idxprogress::report_phase(self, 7);
         self.ctx.txn.borrow_mut().wait_for_older_snapshots()?;

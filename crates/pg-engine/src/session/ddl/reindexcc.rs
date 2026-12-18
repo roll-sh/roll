@@ -17,8 +17,8 @@ impl Ddl<'_, '_> {
     ///    ShareLock), each copy is built from the rows (`build_index`) and made ready, in its
     ///    own transaction: writers from its commit on maintain it;
     /// 3. once the writers that began before the copies were ready have ended, each copy gets
-    ///    the entries of the rows its build's snapshot didn't see (`validate_index`, when any
-    ///    row changed since), and then every transaction whose snapshot is older has ended
+    ///    the entries of the rows its build's snapshot didn't see (`validate_index`, of the
+    ///    rows that changed since), and then every transaction whose snapshot is older has ended
     ///    (WaitForOlderSnapshots);
     /// 4. each copy takes its index's place (index_concurrently_swap): its name, constraint,
     ///    primary key, partition parent, CLUSTER and replica identity marks, comment and column
@@ -129,10 +129,11 @@ impl Ddl<'_, '_> {
             // (Only rows committed after the build's snapshot can lack an entry, and an index
             // whose entries are the rows lacks none.)
             let rows = crate::storage::keys::index_prefix(table, 0);
-            if ix.id != 0
-                && self.ctx.sess.db.store.changed_since(&rows, &crate::storage::keys::prefix_end(&rows), build_ts)
-            {
-                self.validate_index(&t, &ix)?;
+            if ix.id != 0 {
+                let changed = self.ctx.sess.db.store.keys_changed_since(&rows, &crate::storage::keys::prefix_end(&rows), build_ts)?;
+                if !changed.is_empty() {
+                    self.validate_index(&t, &ix, &changed)?;
+                }
             }
             self.ctx.txn.borrow().set_safe_index_build(false);
             self.next_phase(&relock)?;

@@ -983,6 +983,8 @@ pub struct Store {
     /// takes it first (after `closing`, which stops a rewrite at its next block), so no file
     /// of this store is written once a store opened after it may use the directory.
     reclaim: Mutex<()>,
+    /// Its statements' rewrites put in place and given up (`rewrite::Counts`).
+    rewrite_counts: Arc<rewrite::Counts>,
     closing: AtomicBool,
     /// A commit's run went to L1 as it was since `maybe_compact` last looked (`alone_at_bottom`).
     linked_bottom: AtomicBool,
@@ -1296,6 +1298,7 @@ impl Store {
             bg_running: AtomicBool::new(false),
             reclaim_running: AtomicBool::new(false),
             reclaim: Mutex::new(()),
+            rewrite_counts: Default::default(),
             closing: AtomicBool::new(false),
             linked_bottom: AtomicBool::new(false),
             copied_blocks: AtomicU64::new(0),
@@ -1678,6 +1681,50 @@ impl Store {
         }));
         ssts.filter(|s| s.meta.last_key.as_slice() >= start && s.meta.first_key.as_slice() < end)
             .any(|s| s.meta.commit_ts.unwrap_or(s.meta.max_ts) > ts)
+    }
+
+    /// The user keys in [start, end) with a version committed after `ts`, sorted, each once:
+    /// what `changed_since` looks for, listed. Only the sources holding a version newer than
+    /// `ts` are read (a memtable's newest, a file's `commit_ts` or `max_ts`), so its cost is
+    /// that of the changes since. Range deletions add no key: the rows they removed are gone.
+    pub fn keys_changed_since(&self, start: &[u8], end: &[u8], ts: u64) -> Result<Vec<Vec<u8>>> {
+        let v = self.view();
+        let mut keys: Vec<Vec<u8>> = Vec::new();
+        for m in v.memtables() {
+            if m.max_ts.load(Ordering::Acquire) > ts {
+                for e in m.map.range::<[u8], _>((Bound::Included(start), Bound::Excluded(end))) {
+                    if sst::key_ts(e.key()) > ts {
+                        keys.push(user_key(e.key()).to_vec());
+                    }
+                }
+            }
+        }
+        let ssts = v.l0.iter().chain(&v.l1).chain(v.imm.iter().filter_map(|f| match f {
+            Frozen::Sst(s) => Some(s),
+            Frozen::Mem(_) => None,
+        }));
+        for s in ssts.filter(|s| s.meta.last_key.as_slice() >= start && s.meta.first_key.as_slice() < end) {
+            if s.meta.commit_ts.unwrap_or(s.meta.max_ts) <= ts {
+                continue;
+            }
+            // (A linked run's entries are all versions of its commit, newer than `ts` here.)
+            let every = s.meta.commit_ts.is_some();
+            let mut c = Cursor::level(vec![s.clone()], start, end);
+            if let Cursor::Level { fill, .. } = &mut c {
+                *fill = false;
+            }
+            loop {
+                c.fill()?;
+                let Some((k, _)) = c.head() else { break };
+                if every || key_ts(k) > ts {
+                    keys.push(user_key(k).to_vec());
+                }
+                c.advance();
+            }
+        }
+        keys.sort_unstable();
+        keys.dedup();
+        Ok(keys)
     }
 
     /// The value of the newest version of `key` visible at `ts` (None if absent or deleted).
@@ -3999,6 +4046,11 @@ impl Store {
     /// Whether its background thread is at work (a flush, a compaction, a collection of
     /// deleted ranges), for tests that need the files to stay as they are.
     #[doc(hidden)]
+    /// Its statements' rewrites put in place and given up (`rewrite::Counts`).
+    pub fn rewrite_counts(&self) -> (u64, u64) {
+        self.rewrite_counts.get()
+    }
+
     pub fn background_running(&self) -> bool {
         self.bg_running.load(Ordering::Acquire)
     }
@@ -7775,6 +7827,47 @@ mod tests {
             check(&s);
             assert!(file(&s).meta.commit_ts.is_none(), "cols={cols}: a clean close writes it again either way");
         }
+    }
+
+    /// `keys_changed_since` lists each key of a range with a version newer than `ts` once:
+    /// from the memtable (a deletion too), an L0 file, an L1 file and a linked run, not the
+    /// versions at or before `ts` nor keys outside the range.
+    #[test]
+    fn keys_changed_since_lists_the_newer_versions_keys() {
+        let dir = tempfile::tempdir().unwrap();
+        let s = Store::open(dir.path(), StoreOptions { memtable_bytes: 1 << 20, sync: false, background: false, ..Default::default() }).unwrap();
+        let k = |i: u32| format!("k{i:03}");
+        for i in 0..60 {
+            put(&s, &k(i), Some("a"));
+        }
+        put(&s, "j000", Some("a"));
+        s.flush_memtables().unwrap();
+        s.compact().unwrap();
+        let ts = s.visible_ts();
+        // (Newer: in L1 after a compaction, in L0, in the memtable, and a linked run.)
+        for i in [3, 9] {
+            put(&s, &k(i), Some("b"));
+        }
+        s.flush_memtables().unwrap();
+        s.compact().unwrap();
+        for i in [14, 21] {
+            put(&s, &k(i), Some("c"));
+        }
+        s.flush_memtables().unwrap();
+        put(&s, &k(21), Some("d"));
+        put(&s, &k(30), None);
+        put(&s, "j001", Some("outside"));
+        let spill = dir.path().join(SPILL_DIR);
+        std::fs::create_dir_all(&spill).unwrap();
+        let mut w = SstWriter::create_run(&spill, 1, true).unwrap();
+        for i in 70..73 {
+            w.add(&mvcc_key(k(i).as_bytes(), 3), Some(b"run")).unwrap();
+        }
+        let run = Arc::new(SstReader::open(&spill, w.finish().unwrap(), s.opts.cache.clone()).unwrap());
+        s.commit_sorted(0, &mut std::iter::empty(), |_, _| Ok(()), &|_, _| Ok(()), |_| {}, vec![run]).unwrap();
+        let want: Vec<Vec<u8>> = [3, 9, 14, 21, 30, 70, 71, 72].into_iter().map(|i| k(i).into_bytes()).collect();
+        assert_eq!(s.keys_changed_since(b"k", b"l", ts).unwrap(), want);
+        assert!(s.keys_changed_since(b"k", b"l", s.visible_ts()).unwrap().is_empty());
     }
 
     /// A linked run whose keys no other source holds goes to L1 as it is (written once);

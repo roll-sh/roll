@@ -1883,9 +1883,13 @@ fn bulk_delete_batches() {
 /// after a restart.
 #[test]
 fn bulk_delete_rewrites_the_table() {
-    use pg_engine::storage::rewrite::{DROPPED, INSTALLED, with_limits};
+    use pg_engine::storage::rewrite::with_limits;
     let dir = tempfile::tempdir().unwrap();
     let eng = with_txn_spill_bytes(1 << 20, || open(dir.path()));
+    // (This engine's rewrites, put in place and given up: the process's counts take the
+    // tests running beside it too.)
+    let installed_now = || eng.rewrite_counts_for_test().0;
+    let dropped_now = || eng.rewrite_counts_for_test().1;
     const Q: &str = "SELECT count(*), sum(id), sum(c)::bigint FROM rw";
     // (The rows there should be: id and c.)
     let state = |m: &[(i64, i64)]| vec![format!("[Int8({}), Int8({}), Int8({})]", m.len(), m.iter().map(|r| r.0).sum::<i64>(), m.iter().map(|r| r.1).sum::<i64>())];
@@ -1918,7 +1922,7 @@ fn bulk_delete_rewrites_the_table() {
         let mut m: Vec<(i64, i64)> = (1..=20_000).map(|g| (g, g)).collect();
         // Its file goes in.
         update(&mut s, &mut m);
-        let installed = INSTALLED.load(Ordering::Relaxed);
+        let installed = installed_now();
         let batched = pg_engine::exec::dml::BULK_DELETE_ROWS.load(Ordering::Relaxed);
         let r = s.query("DELETE FROM rw WHERE id % 4 = 1").unwrap();
         assert!(format!("{:?}", r.last().map(|r| &r.tag)).contains("DELETE 5000"));
@@ -1926,32 +1930,32 @@ fn bulk_delete_rewrites_the_table() {
         m.retain(|r| r.0 % 4 != 1);
         assert_eq!(rows(&mut s, Q), state(&m));
         for _ in 0..800 {
-            if INSTALLED.load(Ordering::Relaxed) > installed {
+            if installed_now() > installed {
                 break;
             }
             std::thread::sleep(Duration::from_millis(25));
         }
-        assert_eq!(INSTALLED.load(Ordering::Relaxed), installed + 1, "{}", pg_engine::storage::rewrite::last_why());
+        assert_eq!(installed_now(), installed + 1, "{}", pg_engine::storage::rewrite::last_why());
         assert_eq!(rows(&mut s, Q), state(&m));
         by_index(&mut s, &m);
         run(&mut s, "SELECT pg_stat_force_next_flush()");
         assert_eq!(rows(&mut s, "SELECT n_tup_del FROM pg_stat_user_tables WHERE relname = 'rw'"), ["[Int8(5000)]"]);
         // The transaction writes the table again after its DELETE: no rewrite at its commit.
         update(&mut s, &mut m);
-        let (dropped, installed) = (DROPPED.load(Ordering::Relaxed), INSTALLED.load(Ordering::Relaxed));
+        let (dropped, installed) = (dropped_now(), installed_now());
         run(&mut s, "BEGIN;\nDELETE FROM rw WHERE id % 4 = 2;\nINSERT INTO rw VALUES (20002, 1, 'n', 5);\nCOMMIT");
         m.retain(|r| r.0 % 4 != 2);
         m.push((20_002, 5));
-        assert_eq!((DROPPED.load(Ordering::Relaxed), INSTALLED.load(Ordering::Relaxed)), (dropped + 1, installed));
+        assert_eq!((dropped_now(), installed_now()), (dropped + 1, installed));
         assert_eq!(rows(&mut s, Q), state(&m));
         by_index(&mut s, &m);
         // So does a second DELETE of its rows in the transaction (its file holds them).
         update(&mut s, &mut m);
-        let dropped = DROPPED.load(Ordering::Relaxed);
+        let dropped = dropped_now();
         run(&mut s, "BEGIN;\nDELETE FROM rw WHERE id % 8 = 4;\nDELETE FROM rw WHERE id % 8 = 0;\nCOMMIT");
         m.retain(|r| r.0 % 4 != 0);
-        assert!(DROPPED.load(Ordering::Relaxed) > dropped);
-        assert_eq!(INSTALLED.load(Ordering::Relaxed), installed);
+        assert!(dropped_now() > dropped);
+        assert_eq!(installed_now(), installed);
         assert_eq!(rows(&mut s, Q), state(&m));
         by_index(&mut s, &m);
         // A snapshot from before the DELETE is held: it reads every row, and no file goes in.
@@ -1967,7 +1971,7 @@ fn bulk_delete_rewrites_the_table() {
         // under way.)
         std::thread::sleep(Duration::from_millis(700));
         assert_eq!(rows(&mut old, Q), state(&before));
-        assert_eq!(INSTALLED.load(Ordering::Relaxed), installed);
+        assert_eq!(installed_now(), installed);
         run(&mut old, "COMMIT");
         assert_eq!(rows(&mut s, Q), state(&m));
         by_index(&mut s, &m);

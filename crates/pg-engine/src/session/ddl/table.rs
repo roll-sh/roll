@@ -3630,9 +3630,11 @@ impl Ddl<'_, '_> {
     /// snapshot sees gets its entry in index `ix` where it lacks one, a unique index checking
     /// its key as an insertion does (`dml::validate_entry`). Those are the rows the build's
     /// snapshot didn't see, written by transactions that began before the index was ready (so
-    /// didn't maintain it) and that `WaitForLockers` has seen end. Reads the table once
-    /// (table_index_validate_scan; pg_stat counts it as the build's scan).
-    pub(super) fn validate_index(&mut self, t: &Table, ix: &Index) -> Result<()> {
+    /// didn't maintain it) and that `WaitForLockers` has seen end: rows with a version
+    /// committed after the build's snapshot, `changed` (`Store::keys_changed_since`). Only
+    /// they are read, where 18.6's table_index_validate_scan reads the table and merges it
+    /// with the index's sorted TIDs (pg_stat counts one scan, of those rows).
+    pub(super) fn validate_index(&mut self, t: &Table, ix: &Index, changed: &[Vec<u8>]) -> Result<()> {
         let ta = Arc::new(t.clone());
         // (Bound INVALID as it is, from this command's catalog: `build_index`'s way.)
         let mut b = self.binder();
@@ -3645,12 +3647,14 @@ impl Ddl<'_, '_> {
         }
         crate::exec::pgstat::count_seqscan(self.ctx, t.oid);
         let scope = IndexScope::enter(&bix, self);
-        for r in self.scan_rows(t) {
+        for dkey in changed {
             self.ctx.check()?;
-            let (dkey, row) = r?;
+            // (As the transaction's snapshot sees it: a version newer than that, the one before.)
+            let Some(bytes) = self.ctx.txn.borrow().get(dkey)? else { continue };
+            let row = crate::exec::scan::decode_table_row(t, &bytes)?;
             crate::exec::pgstat::count_returned(self.ctx, t.oid, 1);
             if let Some(vals) = index_values(&bix, &row, self)? {
-                crate::exec::dml::validate_entry(t, &bix, &vals, &dkey, self.ctx)?;
+                crate::exec::dml::validate_entry(t, &bix, &vals, dkey, self.ctx)?;
             }
         }
         drop(scope);
