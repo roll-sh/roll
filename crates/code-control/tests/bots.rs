@@ -4380,6 +4380,15 @@ async fn a_bots_new_things_go_where_its_turn_works() {
     assert!(prompt.contains("You're working in @ana's own space") && prompt.contains("ana/notes") && !prompt.contains("acme/infra"), "{prompt}");
     let (failed, repo) = turn_tool(&w.a, &token, "create_repo", json!({ "name": "scratch" })).await;
     assert!(!failed && repo["full_name"] == "ana/scratch", "{repo}");
+    // A selection lists only what its reader can read now: once Ana is out of acme, her own bot's
+    // list no longer names acme's private repo, even to her.
+    let pick = json!([{ "repo": "acme/web", "level": "read" }, { "repo": "ana/notes", "level": "write" }]);
+    let (s, v) = w.as_person("ana", "PUT", "/v1/code/agents/ana/bots/helper/access", Some(pick)).await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    w.reach.by_user.lock().unwrap().remove("usr_ana");
+    let (_, v) = w.as_person("ana", "GET", "/v1/code/agents/ana/bots/helper/access", None).await;
+    let repos: Vec<&str> = v.as_array().unwrap().iter().map(|a| a["repo"].as_str().unwrap()).collect();
+    assert_eq!(repos, ["ana/notes"], "{v}");
 }
 
 /// §4.5: nothing crosses between a person's own space and an org's without the person's yes: the
