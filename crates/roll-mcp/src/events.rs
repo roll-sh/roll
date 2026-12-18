@@ -166,7 +166,7 @@ const FEEDS: &[Feed] = &[
         path: &[("project", "The project (prj_…)")],
         after: "/v1/workspace/projects/{project}/events?limit=100&after=",
         latest: "/v1/workspace/projects/{project}/events?latest=1",
-        filters: &[("kinds", "kind", "Only these kinds (member.added, member.removed, member.role_changed, member.deactivated, group.role_set, group.role_removed, invite.sent, invite.accepted, invite.revoked, project.created, project.updated, project.deleted, project.restored, resource.placed, resource.removed, resource.state, or member.* for a family); all when left out")],
+        filters: &[("kinds", "kind", "Only these kinds (member.added, member.removed, member.role_changed, member.deactivated, group.role_set, group.role_removed, invite.sent, invite.accepted, invite.revoked, project.created, project.updated, project.deleted, project.restored, resource.placed, resource.removed, resource.state, resource.changed, or member.* for a family); all when left out")],
         payload: || {
             json!({ "type": "object", "properties": {
                 "seq": { "type": "integer" },

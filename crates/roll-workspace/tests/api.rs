@@ -215,6 +215,16 @@ async fn provisioning_flips_to_ready_in_the_feed_and_on_the_canvas() {
     let (_, p) = api.call(Method::GET, &format!("/v1/workspace/projects/{id}"), None).await;
     let web = p["resources"].as_array().unwrap().iter().find(|r| r["ref"] == "svc_web").unwrap();
     assert_eq!((&web["provisioning"]["state"], &web["provisioning"]["error"]), (&json!("failed"), &json!("the build failed")));
+
+    // A part of a resource (a search cluster's connector) changing state is an event on its canvas,
+    // nothing kept; one on no canvas writes nothing.
+    let head = api.call(Method::GET, "/v1/workspace/feed?latest=1", None).await.1["next"].as_i64().unwrap();
+    api.call(Method::PUT, &format!("/v1/workspace/projects/{id}/resources/search/src_logs"), Some(json!({ "x": 600, "y": 0 }))).await;
+    api.ws.resource_changed(roll_workspace::Kind::Search, "src_logs", json!({ "part": "connector", "id": "orders", "state": "copying", "count": 1200 })).unwrap();
+    api.ws.resource_changed(roll_workspace::Kind::Search, "src_elsewhere", json!({ "part": "connector", "id": "x", "state": "failed", "reason": "gone" })).unwrap();
+    let (_, page) = api.call(Method::GET, &format!("/v1/workspace/feed?after={head}"), None).await;
+    let e = page["events"].as_array().unwrap().last().unwrap().clone();
+    assert_eq!((page["events"].as_array().unwrap().len(), &e["kind"], &e["data"]["ref"], &e["data"]["state"], &e["data"]["count"]), (2, &json!("resource.changed"), &json!("src_logs"), &json!("copying"), &json!(1200)), "{page}");
 }
 
 fn names(list: &Value) -> Vec<&str> {

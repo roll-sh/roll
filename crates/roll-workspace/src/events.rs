@@ -100,6 +100,9 @@ pub enum Kind {
     ResourceRemoved,
     /// A resource's provisioning flipped (`state`: `creating`, `ready`, `failed` with `error`).
     ResourceState,
+    /// Part of a resource changed state in its product (a search cluster's connector: `part`,
+    /// `id`, `state`, `count`, `reason`): the product's own status is the truth, this says read it.
+    ResourceChanged,
 }
 
 pub const KINDS: &[Kind] = &[
@@ -119,6 +122,7 @@ pub const KINDS: &[Kind] = &[
     Kind::ResourcePlaced,
     Kind::ResourceRemoved,
     Kind::ResourceState,
+    Kind::ResourceChanged,
 ];
 
 impl Kind {
@@ -140,6 +144,7 @@ impl Kind {
             Kind::ResourcePlaced => "resource.placed",
             Kind::ResourceRemoved => "resource.removed",
             Kind::ResourceState => "resource.state",
+            Kind::ResourceChanged => "resource.changed",
         }
     }
 }
@@ -428,6 +433,30 @@ impl Workspace {
                 events.push(LiveEvent { seq: gseq, project, at, kind, data });
             }
             Ok(LivePage { events, next })
+        })
+    }
+
+    /// Part of a resource changed state in its product (docs/workspace.md, "Parts of a resource"):
+    /// a `resource.changed` event in every project whose canvas it's on, `data` as the product says
+    /// it (`part` and `id` name the part; never a secret). Nothing is kept here: the product's own
+    /// status is the truth, and a follower reads it again on this event. A product calls it from a
+    /// change it saw (a broadcast is fine as the trigger: what it triggers is durable).
+    pub fn resource_changed(&self, kind: crate::Kind, r#ref: &str, data: Value) -> Result<()> {
+        let Value::Object(mut data) = data else { return Err(Error::Internal("a change's data is an object".into())) };
+        let k = kind.as_str();
+        let on = |c: &Conn<'_>| -> Result<Vec<String>> { Ok(c.query("SELECT DISTINCT project_id FROM resources WHERE kind = ? AND ref = ? ORDER BY project_id", [k, r#ref], |r| r.get(0))?) };
+        // Most resources are on no canvas: nothing to write.
+        if self.db.read(|c| on(c))?.is_empty() {
+            return Ok(());
+        }
+        data.insert("kind".into(), k.into());
+        data.insert("ref".into(), r#ref.into());
+        let now = self.db.now_ms()?;
+        self.db.write(|c| {
+            for p in on(c)? {
+                emit(c, &p, now, Kind::ResourceChanged, &format!("{k}:{ref}"), "roll", Value::Object(data.clone()))?;
+            }
+            Ok(())
         })
     }
 

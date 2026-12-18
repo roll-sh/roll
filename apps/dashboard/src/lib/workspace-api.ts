@@ -148,6 +148,7 @@ export const WORKSPACE_EVENT_KINDS = [
   "resource.placed",
   "resource.removed",
   "resource.state",
+  "resource.changed",
 ] as const;
 export type WorkspaceEventKind = (typeof WORKSPACE_EVENT_KINDS)[number];
 
@@ -173,7 +174,8 @@ export interface WorkspaceEventPage {
  * place in one sequence across every project the caller sees. `data` by kind:
  * `resource.placed` {kind, ref, x, y, added_at, from, provisioning}, `resource.removed` {kind, ref,
  * reason: removed | moved | deleted, to?}, `resource.state` {kind, ref, state: creating | ready |
- * failed, error}, `project.*` {name, …}; the members' kinds as in {@link WorkspaceEvent}.
+ * failed, error}, `resource.changed` {kind, ref, part, id, state, …: read its product again},
+ * `project.*` {name, …}; the members' kinds as in {@link WorkspaceEvent}.
  */
 export interface LiveEvent {
   seq: number;

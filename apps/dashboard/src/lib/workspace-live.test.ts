@@ -22,6 +22,11 @@ describe("provisioning on the live feed", () => {
     expect([card()?.state, card()?.attached]).toEqual(["failed", "the remote refused"]);
   });
 
+  it("reads a resource's product again when a part of it changes (a search connector's state)", () => {
+    const a = applyLive([project([{ kind: "search", ref: "src_logs", x: 0, y: 0, added_at: 1 }])], [ev(1, "resource.changed", { kind: "search", ref: "src_logs", part: "connector", id: "orders", state: "lagging" })], () => true);
+    expect([...a.kinds]).toEqual(["search"]);
+  });
+
   it("never moves a card back while this tab's own move of it is being written", () => {
     const at = project([{ kind: "redis", ref: "rdb_1", x: 300, y: 0, added_at: 1 }]);
     const a = applyLive([at], [ev(1, "resource.placed", { kind: "redis", ref: "rdb_1", x: 10, y: 0, added_at: 1 })], () => true, () => true);

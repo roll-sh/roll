@@ -377,6 +377,7 @@ answers `{events: [], next}` at the head, for a follower that starts from now (w
 | `resource.placed` | a resource was put on its canvas (a person, a bot through the API, a create placed with `X-Roll-Project`), moved on it, or moved here from another project | `kind`, `ref`, `x`, `y`, `added_at`, `from` (the project it left, or `null`), `provisioning` ([Provisioning](#provisioning), or `null`) |
 | `resource.removed` | a resource was taken off: `reason` is `removed`, `moved` (with `to`), or `deleted` (its product deleted it, `Workspace::forget_resource`) | `kind`, `ref`, `reason`, `to` |
 | `resource.state` | a resource's provisioning flipped ([Provisioning](#provisioning)) | `kind`, `ref`, `state` (`creating`, `ready`, `failed`), `error` |
+| `resource.changed` | a part of a resource changed state in its product ([Parts of a resource](#parts-of-a-resource)) | `kind`, `ref`, `part`, `id`, `state`, and the part's own fields (`count`, `reason`) |
 
 The members page's history reads only `member.*`, `group.*` and `invite.*`.
 
@@ -438,6 +439,18 @@ and `Resource.provisioning` in every project read). Each product tells it where 
 | `repo` (an import from GitHub or another host) | the repo is made with an import (`Code::on_provisioning`, rolld hands it on) | the import's `done` | the import's `error`, its words |
 | `service` (roll apps) | its first production deploy starts with nothing live | a deployment goes live in production | that first deploy failed or was canceled with nothing live (roll's words, never the build's output) |
 | `postgres`, `redis`, `nosql`, `search`, `stream`, `bucket`, `queue`, `tasks`, `mcp_upstream` | — | made in the create's own request: placed means ready | the create's own error |
+
+### Parts of a resource
+
+Some resources have parts that move on their own after they're made: a search cluster's
+connectors (`copying` with a `count`, `syncing`, `synced`, `lagging`, `paused`, `failed` with a
+`reason`, `pending`). `Workspace::resource_changed(kind, ref, data)` writes a `resource.changed`
+event in every project whose canvas the resource is on (nothing on no canvas) and keeps nothing:
+the product's own status is the truth (a search cluster's `status.connectors` on its GET), and a
+follower reads the product again on the event, as the dashboard does (it reads the kind's list).
+A product may call it from an in-process broadcast (search's `Control::connector_events()`): the
+broadcast only triggers a durable event, and one it drops under lag is caught by the follower's
+next read of the product (the dashboard's safety read), never by the feed depending on it.
 
 Postgres is through its public interface only: a project is made in its create, and an endpoint
 that sleeps and wakes is the card's state (`Running`, `Scaled to zero`), not its making. A

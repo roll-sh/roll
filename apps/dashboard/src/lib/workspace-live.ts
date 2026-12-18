@@ -104,6 +104,12 @@ export function applyLive(projects: WorkspaceProject[], events: LiveEvent[], kno
         out.kinds.add(d.kind);
         break;
       }
+      case "resource.changed": {
+        // A part of it moved (a search cluster's connector syncing, lagging, failed): its
+        // product's status is the truth, read again for the card.
+        if (isKind(e.data.kind)) out.kinds.add(e.data.kind);
+        break;
+      }
       case "member.removed":
       case "member.deactivated":
       case "member.added":
