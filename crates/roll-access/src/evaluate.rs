@@ -1590,11 +1590,20 @@ async fn judge(mut ctx: Ctx, req: Request, next: Next, j: Judge) -> Response {
     // service's own deploy, never what the flow guard, unusual behaviour or a quota asks about.
     // The flow guard looks only at what the rules allow, so for a rule's ask it's asked here too:
     // what it would hold, a standing approval never answers.
+    // The person asked hears why the guard holds it too.
     let standing = match (outcome, &own_pin, &ctx.mcp) {
         (Outcome::Ask, Some(_), Some(m)) if !decided_before && flow.is_none() && unusual.is_none() && over_quota.is_none() => {
-            let held = policy.flow_guard != crate::flow::FlowGuard::Off
-                && flow_held(&access, m, row, pin.as_ref(), &target, &params, action, &needs, json_body.as_ref(), true, &ctx.grant.taint, policy.flow_guard_acts).await.is_some();
-            if held { None } else { standing_approval(&access, &ctx.grant.id, &params).await }
+            let held = match policy.flow_guard {
+                crate::flow::FlowGuard::Off => None,
+                _ => flow_held(&access, m, row, pin.as_ref(), &target, &params, action, &needs, json_body.as_ref(), true, &ctx.grant.taint, policy.flow_guard_acts).await,
+            };
+            match held {
+                Some(why) => {
+                    flow = Some((why, format!("{} {}", m.tool, describe(&target).unwrap_or_default())));
+                    None
+                }
+                None => standing_approval(&access, &ctx.grant.id, &params).await,
+            }
         }
         _ => None,
     };

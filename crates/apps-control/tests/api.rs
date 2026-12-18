@@ -15232,6 +15232,8 @@ async fn a_services_own_deploy_is_pinned_to_what_was_checked() {
     let (st, svc) = call(&w.api, "POST", "/v1/apps/services", Some(json!({ "project": w.project, "name": "site", "source": {"kind": "repo", "repo": "acme/site"} }))).await;
     assert_eq!(st, StatusCode::CREATED, "{svc}");
     let id = svc["id"].as_str().unwrap().to_string();
+    let (st, e) = call(&w.api, "PUT", &format!("/v1/apps/services/{id}/environments/staging"), Some(json!({}))).await;
+    assert!(st.is_success(), "{e}");
     let base = format!("/v1/apps/services/{id}/environments/staging/deploys");
     let (st, d) = call(&w.api, "POST", &base, Some(json!({}))).await;
     assert_eq!(st, StatusCode::ACCEPTED, "{d}");
