@@ -581,6 +581,17 @@ impl ReadSecurity {
         self.filtered(index) && self.sets().any(|set| !self.granting(set, action, index).1.is_empty())
     }
 
+    /// Whether a restriction of roll's own hides documents of `index` from `action`: an
+    /// alias's filter that bounds the reader ([`ReadSecurity::alias_bounds`]), or a role query
+    /// on a browser key or a key derived from another (their narrowing is roll's). Where the
+    /// Elasticsearch dialect answers a role query's reader with what the shard holds, as
+    /// Elasticsearch does (term vectors' statistics, an `index_filter`), these readers keep
+    /// roll's own stricter answer: Elasticsearch has no such reader to answer as.
+    pub fn own_rule_hides(&self, action: &str, index: &str) -> bool {
+        let own_key = self.0.browser.is_some() || !self.0.eff.also.is_empty();
+        self.alias_bounds(action, index) || (own_key && self.role_queries(action, index))
+    }
+
     /// Whether `action` reads every document of `idx` (`TransportTermsEnumAction.canAccess`):
     /// in each set, an entry without a query, or one whose query rewrites to `match_all` on the
     /// index.

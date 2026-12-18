@@ -235,10 +235,18 @@ pub fn build(ctx: &QueryCtx, sorts: &[Sort]) -> EsResult<BuiltSort> {
                         out.formats.push(ValueFormat::Keyword);
                         continue;
                     }
-                    match unmapped_type {
-                        Some(t) => {
-                            out.keys.push(unmapped_key(ctx, Kind::of(t), reverse, missing.as_ref())?);
-                            out.formats.push(ValueFormat::Unmapped(Some(Kind::of(t))));
+                    // A field the reader may not see (field level security) is mapped and no
+                    // document has a value of it, as Elasticsearch's reader over the index
+                    // answers: every document sorts as missing, as under `unmapped_type` with
+                    // the field's own type.
+                    let hidden = ctx.table.hidden(field).map(|h| match h.kind {
+                        Kind::ScaledFloat(_) => Kind::Double,
+                        k => k,
+                    });
+                    match hidden.or_else(|| unmapped_type.as_deref().map(Kind::of)) {
+                        Some(k) => {
+                            out.keys.push(unmapped_key(ctx, k, reverse, missing.as_ref())?);
+                            out.formats.push(ValueFormat::Unmapped(Some(k)));
                             continue;
                         }
                         None => return Err(no_mapping(ctx, field)),

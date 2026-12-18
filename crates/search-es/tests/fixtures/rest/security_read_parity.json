@@ -1,0 +1,2319 @@
+{
+ "description": "the read side under document and field level security as Elasticsearch answers it: term vectors' statistics under a role query, a point in time searched by a reader who didn't open it, index_filter under a role query and field security (field caps, _terms_enum, a point in time), a sort, collapse or suggester on a hidden field, the suggest URL parameters, and Smile answers",
+ "steps": [
+  {
+   "req": "PUT /esm-rp-1",
+   "body": {
+    "settings": {
+     "index": {
+      "number_of_shards": 1
+     }
+    },
+    "mappings": {
+     "properties": {
+      "tenant": {
+       "type": "keyword"
+      },
+      "docid": {
+       "type": "keyword"
+      },
+      "title": {
+       "type": "text",
+       "term_vector": "with_positions_offsets"
+      },
+      "n": {
+       "type": "long"
+      },
+      "when": {
+       "type": "date"
+      },
+      "secret": {
+       "type": "keyword"
+      },
+      "secret_n": {
+       "type": "long"
+      },
+      "sugg": {
+       "type": "completion"
+      },
+      "empty_kw": {
+       "type": "keyword"
+      }
+     }
+    }
+   }
+  },
+  {
+   "req": "PUT /esm-rp-2",
+   "body": {
+    "settings": {
+     "index": {
+      "number_of_shards": 1
+     }
+    },
+    "mappings": {
+     "properties": {
+      "tenant": {
+       "type": "keyword"
+      },
+      "docid": {
+       "type": "keyword"
+      },
+      "title": {
+       "type": "text",
+       "term_vector": "with_positions_offsets"
+      },
+      "n": {
+       "type": "long"
+      },
+      "when": {
+       "type": "date"
+      },
+      "secret": {
+       "type": "keyword"
+      },
+      "secret_n": {
+       "type": "long"
+      },
+      "sugg": {
+       "type": "completion"
+      },
+      "empty_kw": {
+       "type": "keyword"
+      }
+     }
+    }
+   }
+  },
+  {
+   "req": "PUT /esm-rp-1/_doc/v1?refresh=true",
+   "body": {
+    "tenant": "a",
+    "docid": "v1",
+    "title": "apple banana",
+    "n": 1,
+    "when": "2026-01-01",
+    "secret": "s1",
+    "secret_n": 100,
+    "sugg": "apple"
+   }
+  },
+  {
+   "req": "PUT /esm-rp-1/_doc/v2?refresh=true",
+   "body": {
+    "tenant": "a",
+    "docid": "v2",
+    "title": "apple cherry",
+    "n": 2,
+    "when": "2026-01-02",
+    "secret": "s2",
+    "secret_n": 200,
+    "sugg": "apricot"
+   }
+  },
+  {
+   "req": "PUT /esm-rp-1/_doc/h1?refresh=true",
+   "body": {
+    "tenant": "b",
+    "docid": "h1",
+    "title": "apple zebra",
+    "n": 7,
+    "when": "2026-02-01",
+    "secret": "s3",
+    "secret_n": 900,
+    "sugg": "zebra"
+   }
+  },
+  {
+   "req": "PUT /esm-rp-1/_doc/h2?refresh=true",
+   "body": {
+    "tenant": "b",
+    "docid": "h2",
+    "title": "zebra zebra",
+    "n": 8,
+    "when": "2026-02-02",
+    "secret": "s3",
+    "secret_n": 800,
+    "sugg": "zulu"
+   }
+  },
+  {
+   "req": "PUT /esm-rp-2/_doc/w1?refresh=true",
+   "body": {
+    "tenant": "a",
+    "docid": "w1",
+    "title": "apple walnut",
+    "n": 50,
+    "when": "2027-01-01",
+    "secret": "s9",
+    "secret_n": 5000,
+    "sugg": "walnut"
+   }
+  },
+  {
+   "req": "PUT /esm-rp-2/_doc/w2?refresh=true",
+   "body": {
+    "tenant": "b",
+    "docid": "w2",
+    "title": "zebra walnut",
+    "n": 60,
+    "when": "2027-06-01",
+    "secret": "s9",
+    "secret_n": 6000,
+    "sugg": "wasabi"
+   }
+  },
+  {
+   "req": "PUT /_security/role/esm-rp-dr",
+   "body": {
+    "indices": [
+     {
+      "names": [
+       "esm-rp-*"
+      ],
+      "privileges": [
+       "read"
+      ],
+      "query": {
+       "term": {
+        "tenant": "a"
+       }
+      }
+     }
+    ]
+   }
+  },
+  {
+   "req": "PUT /_security/user/esm-rp-dr",
+   "body": {
+    "password": "esm-rp-password-1",
+    "roles": [
+     "esm-rp-dr"
+    ]
+   }
+  },
+  {
+   "req": "PUT /_security/role/esm-rp-fr",
+   "body": {
+    "indices": [
+     {
+      "names": [
+       "esm-rp-*"
+      ],
+      "privileges": [
+       "read"
+      ],
+      "field_security": {
+       "grant": [
+        "*"
+       ],
+       "except": [
+        "secret*",
+        "sugg"
+       ]
+      }
+     }
+    ]
+   }
+  },
+  {
+   "req": "PUT /_security/user/esm-rp-fr",
+   "body": {
+    "password": "esm-rp-password-1",
+    "roles": [
+     "esm-rp-fr"
+    ]
+   }
+  },
+  {
+   "req": "PUT /_security/role/esm-rp-fg",
+   "body": {
+    "indices": [
+     {
+      "names": [
+       "esm-rp-*"
+      ],
+      "privileges": [
+       "read"
+      ],
+      "field_security": {
+       "grant": [
+        "docid",
+        "tenant",
+        "n"
+       ]
+      }
+     }
+    ]
+   }
+  },
+  {
+   "req": "PUT /_security/user/esm-rp-fg",
+   "body": {
+    "password": "esm-rp-password-1",
+    "roles": [
+     "esm-rp-fg"
+    ]
+   }
+  },
+  {
+   "req": "PUT /_security/role/esm-rp-pl",
+   "body": {
+    "indices": [
+     {
+      "names": [
+       "esm-rp-*"
+      ],
+      "privileges": [
+       "read"
+      ]
+     }
+    ]
+   }
+  },
+  {
+   "req": "PUT /_security/user/esm-rp-pl",
+   "body": {
+    "password": "esm-rp-password-1",
+    "roles": [
+     "esm-rp-pl"
+    ]
+   }
+  },
+  {
+   "req": "PUT /_security/role/esm-rp-none",
+   "body": {
+    "indices": [
+     {
+      "names": [
+       "esm-other-*"
+      ],
+      "privileges": [
+       "read"
+      ]
+     }
+    ]
+   }
+  },
+  {
+   "req": "PUT /_security/user/esm-rp-none",
+   "body": {
+    "password": "esm-rp-password-1",
+    "roles": [
+     "esm-rp-none"
+    ]
+   }
+  },
+  {
+   "req": "GET /esm-rp-1/_termvectors/v1?fields=title&term_statistics=true&positions=false&offsets=false",
+   "headers": {
+    "Authorization": "Basic ZXNtLXJwLWRyOmVzbS1ycC1wYXNzd29yZC0x"
+   },
+   "note": "term vectors under a role query: term and field statistics are the shard's, hidden documents counted",
+   "mask": [
+    "took"
+   ]
+  },
+  {
+   "req": "GET /esm-rp-1/_termvectors/v1?fields=title&positions=false&offsets=false",
+   "headers": {
+    "Authorization": "Basic ZXNtLXJwLWRyOmVzbS1ycC1wYXNzd29yZC0x"
+   },
+   "note": "field_statistics is on by default under a role query too",
+   "mask": [
+    "took"
+   ]
+  },
+  {
+   "req": "POST /esm-rp-1/_termvectors",
+   "headers": {
+    "Authorization": "Basic ZXNtLXJwLWRyOmVzbS1ycC1wYXNzd29yZC0x"
+   },
+   "body": {
+    "doc": {
+     "title": "zebra apple"
+    },
+    "term_statistics": true,
+    "positions": false,
+    "offsets": false
+   },
+   "note": "an artificial document: [zebra] is only in hidden documents, and is counted",
+   "mask": [
+    "took"
+   ]
+  },
+  {
+   "req": "POST /esm-rp-1/_termvectors/v1",
+   "headers": {
+    "Authorization": "Basic ZXNtLXJwLWRyOmVzbS1ycC1wYXNzd29yZC0x"
+   },
+   "body": {
+    "fields": [
+     "title"
+    ],
+    "positions": false,
+    "offsets": false,
+    "filter": {
+     "max_num_terms": 1,
+     "min_doc_freq": 1
+    }
+   },
+   "note": "filter keeps and scores terms by the shard's numbers",
+   "mask": [
+    "took"
+   ]
+  },
+  {
+   "req": "GET /esm-rp-1/_termvectors/h1?term_statistics=true",
+   "headers": {
+    "Authorization": "Basic ZXNtLXJwLWRyOmVzbS1ycC1wYXNzd29yZC0x"
+   },
+   "note": "a hidden document is not found",
+   "mask": [
+    "took"
+   ]
+  },
+  {
+   "req": "POST /esm-rp-1/_mtermvectors",
+   "headers": {
+    "Authorization": "Basic ZXNtLXJwLWRyOmVzbS1ycC1wYXNzd29yZC0x"
+   },
+   "body": {
+    "docs": [
+     {
+      "_id": "v2",
+      "fields": [
+       "title"
+      ],
+      "term_statistics": true,
+      "positions": false,
+      "offsets": false
+     },
+     {
+      "_id": "h2",
+      "term_statistics": true
+     }
+    ]
+   },
+   "mask": [
+    "took"
+   ]
+  },
+  {
+   "req": "GET /esm-rp-1/_termvectors/v1?fields=title,secret&term_statistics=true&positions=false&offsets=false",
+   "headers": {
+    "Authorization": "Basic ZXNtLXJwLWZyOmVzbS1ycC1wYXNzd29yZC0x"
+   },
+   "note": "field security: a hidden field has no vector",
+   "mask": [
+    "took"
+   ]
+  },
+  {
+   "req": "POST /esm-rp-1/_pit?keep_alive=5m",
+   "headers": {
+    "Authorization": "Basic ZXNtLXJwLXBsOmVzbS1ycC1wYXNzd29yZC0x"
+   },
+   "keep": {
+    "pit": "id"
+   },
+   "note": "a point in time opened by a reader of every document"
+  },
+  {
+   "req": "POST /_search?filter_path=hits.total,hits.hits._id,hits.hits._source",
+   "headers": {
+    "Authorization": "Basic ZXNtLXJwLWRyOmVzbS1ycC1wYXNzd29yZC0x"
+   },
+   "body": {
+    "pit": {
+     "id": "${pit}"
+    },
+    "sort": [
+     {
+      "docid": "asc"
+     }
+    ],
+    "_source": [
+     "tenant",
+     "secret"
+    ]
+   },
+   "note": "searched by another reader under its own role query"
+  },
+  {
+   "req": "POST /_search?filter_path=hits.total,hits.hits._id,hits.hits._source",
+   "headers": {
+    "Authorization": "Basic ZXNtLXJwLWZyOmVzbS1ycC1wYXNzd29yZC0x"
+   },
+   "body": {
+    "pit": {
+     "id": "${pit}"
+    },
+    "sort": [
+     {
+      "docid": "asc"
+     }
+    ],
+    "_source": [
+     "tenant",
+     "secret"
+    ]
+   },
+   "note": "and by one under its own field security"
+  },
+  {
+   "req": "POST /_search?filter_path=hits.total,hits.hits._id,hits.hits._source",
+   "headers": {
+    "Authorization": "Basic ZXNtLXJwLW5vbmU6ZXNtLXJwLXBhc3N3b3JkLTE="
+   },
+   "body": {
+    "pit": {
+     "id": "${pit}"
+    }
+   },
+   "note": "a caller who may not read its index is refused"
+  },
+  {
+   "req": "POST /_msearch?filter_path=responses.hits.total,responses.hits.hits._id,responses.status",
+   "headers": {
+    "Authorization": "Basic ZXNtLXJwLWRyOmVzbS1ycC1wYXNzd29yZC0x",
+    "Content-Type": "application/x-ndjson"
+   },
+   "raw": "{}\n{\"pit\":{\"id\":\"${pit}\"},\"sort\":[{\"docid\":\"asc\"}]}\n"
+  },
+  {
+   "req": "DELETE /_pit",
+   "headers": {
+    "Authorization": "Basic ZXNtLXJwLXBsOmVzbS1ycC1wYXNzd29yZC0x"
+   },
+   "body": {
+    "id": "${pit}"
+   }
+  },
+  {
+   "req": "POST /esm-rp-1/_pit?keep_alive=5m",
+   "headers": {
+    "Authorization": "Basic ZXNtLXJwLWRyOmVzbS1ycC1wYXNzd29yZC0x"
+   },
+   "keep": {
+    "pit2": "id"
+   },
+   "note": "one opened under a role query"
+  },
+  {
+   "req": "POST /_search?filter_path=hits.total,hits.hits._id,hits.hits._source",
+   "headers": {
+    "Authorization": "Basic ZXNtLXJwLXBsOmVzbS1ycC1wYXNzd29yZC0x"
+   },
+   "body": {
+    "pit": {
+     "id": "${pit2}"
+    },
+    "sort": [
+     {
+      "docid": "asc"
+     }
+    ],
+    "_source": false
+   },
+   "note": "searched by a reader of every document: all four"
+  },
+  {
+   "req": "POST /_search?filter_path=hits.total,hits.hits._id,hits.hits._source",
+   "body": {
+    "pit": {
+     "id": "${pit2}"
+    },
+    "sort": [
+     {
+      "docid": "asc"
+     }
+    ],
+    "_source": false
+   },
+   "note": "and by the superuser"
+  },
+  {
+   "req": "DELETE /_pit",
+   "headers": {
+    "Authorization": "Basic ZXNtLXJwLWRyOmVzbS1ycC1wYXNzd29yZC0x"
+   },
+   "body": {
+    "id": "${pit2}"
+   }
+  },
+  {
+   "req": "POST /esm-rp-*/_field_caps?fields=n&filter_path=indices",
+   "headers": {
+    "Authorization": "Basic ZXNtLXJwLXBsOmVzbS1ycC1wYXNzd29yZC0x"
+   },
+   "body": {
+    "index_filter": {
+     "range": {
+      "when": {
+       "gte": "2026-02-01",
+       "lte": "2026-02-28"
+      }
+     }
+    }
+   },
+   "note": "index_filter, a date range, a reader of every document"
+  },
+  {
+   "req": "POST /esm-rp-*/_field_caps?fields=n&filter_path=indices",
+   "headers": {
+    "Authorization": "Basic ZXNtLXJwLXBsOmVzbS1ycC1wYXNzd29yZC0x"
+   },
+   "body": {
+    "index_filter": {
+     "range": {
+      "when": {
+       "gte": "2028-01-01"
+      }
+     }
+    }
+   }
+  },
+  {
+   "req": "POST /esm-rp-*/_field_caps?fields=n&filter_path=indices",
+   "headers": {
+    "Authorization": "Basic ZXNtLXJwLXBsOmVzbS1ycC1wYXNzd29yZC0x"
+   },
+   "body": {
+    "index_filter": {
+     "range": {
+      "when": {
+       "gte": "2027-01-01",
+       "lte": "2027-01-31"
+      }
+     }
+    }
+   }
+  },
+  {
+   "req": "POST /esm-rp-*/_field_caps?fields=n&filter_path=indices",
+   "headers": {
+    "Authorization": "Basic ZXNtLXJwLXBsOmVzbS1ycC1wYXNzd29yZC0x"
+   },
+   "body": {
+    "index_filter": {
+     "range": {
+      "n": {
+       "gte": 61
+      }
+     }
+    }
+   },
+   "note": "a numeric range is never decided on the shard"
+  },
+  {
+   "req": "POST /esm-rp-*/_field_caps?fields=n&filter_path=indices",
+   "headers": {
+    "Authorization": "Basic ZXNtLXJwLXBsOmVzbS1ycC1wYXNzd29yZC0x"
+   },
+   "body": {
+    "index_filter": {
+     "term": {
+      "docid": "zz"
+     }
+    }
+   },
+   "note": "nor a term"
+  },
+  {
+   "req": "POST /esm-rp-*/_field_caps?fields=n&filter_path=indices",
+   "headers": {
+    "Authorization": "Basic ZXNtLXJwLXBsOmVzbS1ycC1wYXNzd29yZC0x"
+   },
+   "body": {
+    "index_filter": {
+     "bool": {
+      "filter": [
+       {
+        "range": {
+         "when": {
+          "gte": "2026-02-01",
+          "lte": "2026-02-28"
+         }
+        }
+       },
+       {
+        "term": {
+         "tenant": "a"
+        }
+       }
+      ]
+     }
+    }
+   }
+  },
+  {
+   "req": "POST /esm-rp-*/_field_caps?fields=n&filter_path=indices",
+   "headers": {
+    "Authorization": "Basic ZXNtLXJwLWRyOmVzbS1ycC1wYXNzd29yZC0x"
+   },
+   "body": {
+    "index_filter": {
+     "range": {
+      "when": {
+       "gte": "2026-02-01",
+       "lte": "2026-02-28"
+      }
+     }
+    }
+   },
+   "note": "index_filter, a date range, under a role query: decided on the shard's bounds all the same (February is only in hidden documents)"
+  },
+  {
+   "req": "POST /esm-rp-*/_field_caps?fields=n&filter_path=indices",
+   "headers": {
+    "Authorization": "Basic ZXNtLXJwLWRyOmVzbS1ycC1wYXNzd29yZC0x"
+   },
+   "body": {
+    "index_filter": {
+     "range": {
+      "when": {
+       "gte": "2028-01-01"
+      }
+     }
+    }
+   }
+  },
+  {
+   "req": "POST /esm-rp-*/_field_caps?fields=n&filter_path=indices",
+   "headers": {
+    "Authorization": "Basic ZXNtLXJwLWRyOmVzbS1ycC1wYXNzd29yZC0x"
+   },
+   "body": {
+    "index_filter": {
+     "range": {
+      "when": {
+       "gte": "2027-01-01",
+       "lte": "2027-01-31"
+      }
+     }
+    }
+   }
+  },
+  {
+   "req": "POST /esm-rp-*/_field_caps?fields=n&filter_path=indices",
+   "headers": {
+    "Authorization": "Basic ZXNtLXJwLWRyOmVzbS1ycC1wYXNzd29yZC0x"
+   },
+   "body": {
+    "index_filter": {
+     "range": {
+      "n": {
+       "gte": 61
+      }
+     }
+    }
+   },
+   "note": "a numeric range is never decided on the shard"
+  },
+  {
+   "req": "POST /esm-rp-*/_field_caps?fields=n&filter_path=indices",
+   "headers": {
+    "Authorization": "Basic ZXNtLXJwLWRyOmVzbS1ycC1wYXNzd29yZC0x"
+   },
+   "body": {
+    "index_filter": {
+     "term": {
+      "docid": "zz"
+     }
+    }
+   },
+   "note": "nor a term"
+  },
+  {
+   "req": "POST /esm-rp-*/_field_caps?fields=n&filter_path=indices",
+   "headers": {
+    "Authorization": "Basic ZXNtLXJwLWRyOmVzbS1ycC1wYXNzd29yZC0x"
+   },
+   "body": {
+    "index_filter": {
+     "bool": {
+      "filter": [
+       {
+        "range": {
+         "when": {
+          "gte": "2026-02-01",
+          "lte": "2026-02-28"
+         }
+        }
+       },
+       {
+        "term": {
+         "tenant": "a"
+        }
+       }
+      ]
+     }
+    }
+   }
+  },
+  {
+   "req": "POST /esm-rp-*/_field_caps?fields=n&filter_path=indices",
+   "headers": {
+    "Authorization": "Basic ZXNtLXJwLXBsOmVzbS1ycC1wYXNzd29yZC0x"
+   },
+   "body": {
+    "index_filter": {
+     "bool": {
+      "should": [
+       {
+        "range": {
+         "when": {
+          "gte": "2028-01-01"
+         }
+        }
+       },
+       {
+        "range": {
+         "when": {
+          "gte": "2028-01-01"
+         }
+        }
+       }
+      ]
+     }
+    }
+   },
+   "note": "bool: only should clauses, none of which can match"
+  },
+  {
+   "req": "POST /esm-rp-*/_field_caps?fields=n&filter_path=indices",
+   "headers": {
+    "Authorization": "Basic ZXNtLXJwLXBsOmVzbS1ycC1wYXNzd29yZC0x"
+   },
+   "body": {
+    "index_filter": {
+     "bool": {
+      "should": [
+       {
+        "range": {
+         "when": {
+          "gte": "2026-02-01",
+          "lte": "2026-02-28"
+         }
+        }
+       },
+       {
+        "range": {
+         "when": {
+          "gte": "2028-01-01"
+         }
+        }
+       }
+      ]
+     }
+    }
+   }
+  },
+  {
+   "req": "POST /esm-rp-*/_field_caps?fields=n&filter_path=indices",
+   "headers": {
+    "Authorization": "Basic ZXNtLXJwLXBsOmVzbS1ycC1wYXNzd29yZC0x"
+   },
+   "body": {
+    "index_filter": {
+     "bool": {
+      "must": {
+       "match_all": {}
+      },
+      "should": [
+       {
+        "range": {
+         "when": {
+          "gte": "2028-01-01"
+         }
+        }
+       }
+      ]
+     }
+    }
+   }
+  },
+  {
+   "req": "POST /esm-rp-*/_field_caps?fields=n&filter_path=indices",
+   "headers": {
+    "Authorization": "Basic ZXNtLXJwLXBsOmVzbS1ycC1wYXNzd29yZC0x"
+   },
+   "body": {
+    "index_filter": {
+     "bool": {
+      "must_not": [
+       {
+        "range": {
+         "when": {
+          "gte": "2028-01-01"
+         }
+        }
+       }
+      ]
+     }
+    }
+   }
+  },
+  {
+   "req": "POST /esm-rp-*/_field_caps?fields=n&filter_path=indices",
+   "headers": {
+    "Authorization": "Basic ZXNtLXJwLXBsOmVzbS1ycC1wYXNzd29yZC0x"
+   },
+   "body": {
+    "index_filter": {
+     "bool": {
+      "filter": [
+       {
+        "bool": {
+         "filter": [
+          {
+           "range": {
+            "when": {
+             "gte": "2028-01-01"
+            }
+           }
+          }
+         ]
+        }
+       }
+      ]
+     }
+    }
+   }
+  },
+  {
+   "req": "POST /esm-rp-*/_field_caps?fields=n&filter_path=indices",
+   "headers": {
+    "Authorization": "Basic ZXNtLXJwLXBsOmVzbS1ycC1wYXNzd29yZC0x"
+   },
+   "body": {
+    "index_filter": {
+     "constant_score": {
+      "filter": {
+       "range": {
+        "when": {
+         "gte": "2028-01-01"
+        }
+       }
+      }
+     }
+    }
+   },
+   "note": "constant_score and boosting follow their query; dis_max leaves nothing out"
+  },
+  {
+   "req": "POST /esm-rp-*/_field_caps?fields=n&filter_path=indices",
+   "headers": {
+    "Authorization": "Basic ZXNtLXJwLXBsOmVzbS1ycC1wYXNzd29yZC0x"
+   },
+   "body": {
+    "index_filter": {
+     "boosting": {
+      "positive": {
+       "range": {
+        "when": {
+         "gte": "2028-01-01"
+        }
+       }
+      },
+      "negative": {
+       "match_all": {}
+      },
+      "negative_boost": 0.5
+     }
+    }
+   }
+  },
+  {
+   "req": "POST /esm-rp-*/_field_caps?fields=n&filter_path=indices",
+   "headers": {
+    "Authorization": "Basic ZXNtLXJwLXBsOmVzbS1ycC1wYXNzd29yZC0x"
+   },
+   "body": {
+    "index_filter": {
+     "dis_max": {
+      "queries": [
+       {
+        "range": {
+         "when": {
+          "gte": "2028-01-01"
+         }
+        }
+       }
+      ]
+     }
+    }
+   }
+  },
+  {
+   "req": "POST /esm-rp-*/_field_caps?fields=n&filter_path=indices",
+   "headers": {
+    "Authorization": "Basic ZXNtLXJwLXBsOmVzbS1ycC1wYXNzd29yZC0x"
+   },
+   "body": {
+    "index_filter": {
+     "term": {
+      "nosuch": "x"
+     }
+    }
+   },
+   "note": "a field no mapping has matches nothing"
+  },
+  {
+   "req": "POST /esm-rp-*/_field_caps?fields=n&filter_path=indices",
+   "headers": {
+    "Authorization": "Basic ZXNtLXJwLXBsOmVzbS1ycC1wYXNzd29yZC0x"
+   },
+   "body": {
+    "index_filter": {
+     "exists": {
+      "field": "nosuch"
+     }
+    }
+   }
+  },
+  {
+   "req": "POST /esm-rp-*/_field_caps?fields=n&filter_path=indices",
+   "headers": {
+    "Authorization": "Basic ZXNtLXJwLXBsOmVzbS1ycC1wYXNzd29yZC0x"
+   },
+   "body": {
+    "index_filter": {
+     "range": {
+      "nosuch": {
+       "gte": 1
+      }
+     }
+    }
+   }
+  },
+  {
+   "req": "POST /esm-rp-*/_field_caps?fields=n&filter_path=indices",
+   "headers": {
+    "Authorization": "Basic ZXNtLXJwLXBsOmVzbS1ycC1wYXNzd29yZC0x"
+   },
+   "body": {
+    "index_filter": {
+     "ids": {
+      "values": []
+     }
+    }
+   },
+   "note": "an empty ids or terms matches nothing"
+  },
+  {
+   "req": "POST /esm-rp-*/_field_caps?fields=n&filter_path=indices",
+   "headers": {
+    "Authorization": "Basic ZXNtLXJwLXBsOmVzbS1ycC1wYXNzd29yZC0x"
+   },
+   "body": {
+    "index_filter": {
+     "terms": {
+      "docid": []
+     }
+    }
+   }
+  },
+  {
+   "req": "POST /esm-rp-*/_field_caps?fields=n&filter_path=indices",
+   "headers": {
+    "Authorization": "Basic ZXNtLXJwLXBsOmVzbS1ycC1wYXNzd29yZC0x"
+   },
+   "body": {
+    "index_filter": {
+     "prefix": {
+      "docid": "zz"
+     }
+    }
+   },
+   "note": "a prefix or a keyword range no term matches leaves nothing out"
+  },
+  {
+   "req": "POST /esm-rp-*/_field_caps?fields=n&filter_path=indices",
+   "headers": {
+    "Authorization": "Basic ZXNtLXJwLXBsOmVzbS1ycC1wYXNzd29yZC0x"
+   },
+   "body": {
+    "index_filter": {
+     "range": {
+      "docid": {
+       "gte": "zz"
+      }
+     }
+    }
+   }
+  },
+  {
+   "req": "POST /esm-rp-*/_field_caps?fields=n&filter_path=indices",
+   "headers": {
+    "Authorization": "Basic ZXNtLXJwLXBsOmVzbS1ycC1wYXNzd29yZC0x"
+   },
+   "body": {
+    "index_filter": {
+     "exists": {
+      "field": "empty_kw"
+     }
+    }
+   },
+   "note": "what no document holds leaves nothing out: a mapped field without a value, a pattern, a number"
+  },
+  {
+   "req": "POST /esm-rp-*/_field_caps?fields=n&filter_path=indices",
+   "headers": {
+    "Authorization": "Basic ZXNtLXJwLXBsOmVzbS1ycC1wYXNzd29yZC0x"
+   },
+   "body": {
+    "index_filter": {
+     "wildcard": {
+      "docid": "zz*"
+     }
+    }
+   }
+  },
+  {
+   "req": "POST /esm-rp-*/_field_caps?fields=n&filter_path=indices",
+   "headers": {
+    "Authorization": "Basic ZXNtLXJwLXBsOmVzbS1ycC1wYXNzd29yZC0x"
+   },
+   "body": {
+    "index_filter": {
+     "regexp": {
+      "docid": "zz.*"
+     }
+    }
+   }
+  },
+  {
+   "req": "POST /esm-rp-*/_field_caps?fields=n&filter_path=indices",
+   "headers": {
+    "Authorization": "Basic ZXNtLXJwLXBsOmVzbS1ycC1wYXNzd29yZC0x"
+   },
+   "body": {
+    "index_filter": {
+     "fuzzy": {
+      "docid": "zzzzzz"
+     }
+    }
+   }
+  },
+  {
+   "req": "POST /esm-rp-*/_field_caps?fields=n&filter_path=indices",
+   "headers": {
+    "Authorization": "Basic ZXNtLXJwLXBsOmVzbS1ycC1wYXNzd29yZC0x"
+   },
+   "body": {
+    "index_filter": {
+     "term": {
+      "n": 999
+     }
+    }
+   }
+  },
+  {
+   "req": "POST /esm-rp-*/_field_caps?fields=n&filter_path=indices",
+   "headers": {
+    "Authorization": "Basic ZXNtLXJwLXBsOmVzbS1ycC1wYXNzd29yZC0x"
+   },
+   "body": {
+    "index_filter": {
+     "terms": {
+      "n": [
+       998,
+       999
+      ]
+     }
+    }
+   }
+  },
+  {
+   "req": "POST /esm-rp-*/_field_caps?fields=n&filter_path=indices",
+   "headers": {
+    "Authorization": "Basic ZXNtLXJwLXBsOmVzbS1ycC1wYXNzd29yZC0x"
+   },
+   "body": {
+    "index_filter": {
+     "terms": {
+      "docid": [
+       "zy",
+       "zz"
+      ]
+     }
+    }
+   }
+  },
+  {
+   "req": "POST /esm-rp-*/_field_caps?fields=n&filter_path=indices",
+   "headers": {
+    "Authorization": "Basic ZXNtLXJwLWRyOmVzbS1ycC1wYXNzd29yZC0x"
+   },
+   "body": {
+    "index_filter": {
+     "exists": {
+      "field": "empty_kw"
+     }
+    }
+   }
+  },
+  {
+   "req": "POST /esm-rp-*/_field_caps?fields=n&filter_path=indices",
+   "headers": {
+    "Authorization": "Basic ZXNtLXJwLWRyOmVzbS1ycC1wYXNzd29yZC0x"
+   },
+   "body": {
+    "index_filter": {
+     "wildcard": {
+      "docid": "zz*"
+     }
+    }
+   }
+  },
+  {
+   "req": "POST /esm-rp-*/_field_caps?fields=n&filter_path=indices",
+   "headers": {
+    "Authorization": "Basic ZXNtLXJwLWRyOmVzbS1ycC1wYXNzd29yZC0x"
+   },
+   "body": {
+    "index_filter": {
+     "regexp": {
+      "docid": "zz.*"
+     }
+    }
+   }
+  },
+  {
+   "req": "POST /esm-rp-*/_field_caps?fields=n&filter_path=indices",
+   "headers": {
+    "Authorization": "Basic ZXNtLXJwLWRyOmVzbS1ycC1wYXNzd29yZC0x"
+   },
+   "body": {
+    "index_filter": {
+     "fuzzy": {
+      "docid": "zzzzzz"
+     }
+    }
+   }
+  },
+  {
+   "req": "POST /esm-rp-*/_field_caps?fields=n&filter_path=indices",
+   "headers": {
+    "Authorization": "Basic ZXNtLXJwLWRyOmVzbS1ycC1wYXNzd29yZC0x"
+   },
+   "body": {
+    "index_filter": {
+     "term": {
+      "n": 999
+     }
+    }
+   }
+  },
+  {
+   "req": "POST /esm-rp-*/_field_caps?fields=n&filter_path=indices",
+   "headers": {
+    "Authorization": "Basic ZXNtLXJwLWRyOmVzbS1ycC1wYXNzd29yZC0x"
+   },
+   "body": {
+    "index_filter": {
+     "terms": {
+      "n": [
+       998,
+       999
+      ]
+     }
+    }
+   }
+  },
+  {
+   "req": "POST /esm-rp-*/_field_caps?fields=n&filter_path=indices",
+   "headers": {
+    "Authorization": "Basic ZXNtLXJwLWRyOmVzbS1ycC1wYXNzd29yZC0x"
+   },
+   "body": {
+    "index_filter": {
+     "terms": {
+      "docid": [
+       "zy",
+       "zz"
+      ]
+     }
+    }
+   }
+  },
+  {
+   "req": "POST /esm-rp-*/_field_caps?fields=n&filter_path=indices",
+   "headers": {
+    "Authorization": "Basic ZXNtLXJwLWRyOmVzbS1ycC1wYXNzd29yZC0x"
+   },
+   "body": {
+    "index_filter": {
+     "bool": {
+      "should": [
+       {
+        "range": {
+         "when": {
+          "gte": "2026-02-01",
+          "lte": "2026-02-28"
+         }
+        }
+       },
+       {
+        "range": {
+         "when": {
+          "gte": "2028-01-01"
+         }
+        }
+       }
+      ]
+     }
+    }
+   }
+  },
+  {
+   "req": "POST /esm-rp-*/_field_caps?fields=n&filter_path=indices",
+   "headers": {
+    "Authorization": "Basic ZXNtLXJwLWRyOmVzbS1ycC1wYXNzd29yZC0x"
+   },
+   "body": {
+    "index_filter": {
+     "constant_score": {
+      "filter": {
+       "range": {
+        "when": {
+         "gte": "2028-01-01"
+        }
+       }
+      }
+     }
+    }
+   }
+  },
+  {
+   "req": "POST /esm-rp-*/_field_caps?fields=n&filter_path=indices",
+   "headers": {
+    "Authorization": "Basic ZXNtLXJwLWRyOmVzbS1ycC1wYXNzd29yZC0x"
+   },
+   "body": {
+    "index_filter": {
+     "term": {
+      "nosuch": "x"
+     }
+    }
+   }
+  },
+  {
+   "req": "POST /esm-rp-*/_field_caps?fields=n&filter_path=indices",
+   "headers": {
+    "Authorization": "Basic ZXNtLXJwLWRyOmVzbS1ycC1wYXNzd29yZC0x"
+   },
+   "body": {
+    "index_filter": {
+     "prefix": {
+      "docid": "zz"
+     }
+    }
+   }
+  },
+  {
+   "req": "POST /esm-rp-*/_field_caps?fields=n&filter_path=indices",
+   "headers": {
+    "Authorization": "Basic ZXNtLXJwLWZnOmVzbS1ycC1wYXNzd29yZC0x"
+   },
+   "body": {
+    "index_filter": {
+     "range": {
+      "when": {
+       "gte": "2026-02-01",
+       "lte": "2026-02-28"
+      }
+     }
+    }
+   },
+   "note": "field security: a range on a hidden date field matches no index, whatever its bounds"
+  },
+  {
+   "req": "POST /esm-rp-*/_field_caps?fields=n&filter_path=indices",
+   "headers": {
+    "Authorization": "Basic ZXNtLXJwLWZnOmVzbS1ycC1wYXNzd29yZC0x"
+   },
+   "body": {
+    "index_filter": {
+     "range": {
+      "when": {
+       "gte": "1970-01-01"
+      }
+     }
+    }
+   }
+  },
+  {
+   "req": "POST /esm-rp-*/_field_caps?fields=n&filter_path=indices",
+   "headers": {
+    "Authorization": "Basic ZXNtLXJwLWZnOmVzbS1ycC1wYXNzd29yZC0x"
+   },
+   "body": {
+    "index_filter": {
+     "range": {
+      "secret_n": {
+       "gte": 100000
+      }
+     }
+    }
+   },
+   "note": "a range on a hidden number lists every index, whatever its bounds"
+  },
+  {
+   "req": "POST /esm-rp-*/_field_caps?fields=n&filter_path=indices",
+   "headers": {
+    "Authorization": "Basic ZXNtLXJwLWZyOmVzbS1ycC1wYXNzd29yZC0x"
+   },
+   "body": {
+    "index_filter": {
+     "range": {
+      "secret_n": {
+       "lte": 0
+      }
+     }
+    }
+   }
+  },
+  {
+   "req": "POST /esm-rp-*/_field_caps?fields=n&filter_path=indices",
+   "headers": {
+    "Authorization": "Basic ZXNtLXJwLWZyOmVzbS1ycC1wYXNzd29yZC0x"
+   },
+   "body": {
+    "index_filter": {
+     "term": {
+      "secret": "nope"
+     }
+    }
+   },
+   "note": "and so does a term on a hidden keyword"
+  },
+  {
+   "req": "POST /esm-rp-*/_field_caps?fields=n&filter_path=indices",
+   "headers": {
+    "Authorization": "Basic ZXNtLXJwLWZyOmVzbS1ycC1wYXNzd29yZC0x"
+   },
+   "body": {
+    "index_filter": {
+     "exists": {
+      "field": "secret"
+     }
+    }
+   }
+  },
+  {
+   "req": "POST /esm-rp-*/_field_caps?fields=n&filter_path=indices",
+   "headers": {
+    "Authorization": "Basic ZXNtLXJwLWZnOmVzbS1ycC1wYXNzd29yZC0x"
+   },
+   "body": {
+    "index_filter": {
+     "range": {
+      "n": {
+       "gte": 61
+      }
+     }
+    }
+   }
+  },
+  {
+   "req": "POST /esm-rp-*/_terms_enum",
+   "headers": {
+    "Authorization": "Basic ZXNtLXJwLXBsOmVzbS1ycC1wYXNzd29yZC0x"
+   },
+   "body": {
+    "field": "docid",
+    "index_filter": {
+     "range": {
+      "when": {
+       "gte": "2026-02-01",
+       "lte": "2026-02-28"
+      }
+     }
+    }
+   },
+   "note": "_terms_enum with an index_filter"
+  },
+  {
+   "req": "POST /esm-rp-*/_terms_enum",
+   "headers": {
+    "Authorization": "Basic ZXNtLXJwLWRyOmVzbS1ycC1wYXNzd29yZC0x"
+   },
+   "body": {
+    "field": "docid",
+    "index_filter": {
+     "range": {
+      "when": {
+       "gte": "2026-02-01",
+       "lte": "2026-02-28"
+      }
+     }
+    }
+   },
+   "note": "under a role query _terms_enum reads no shard"
+  },
+  {
+   "req": "POST /esm-rp-*/_terms_enum",
+   "headers": {
+    "Authorization": "Basic ZXNtLXJwLWRyOmVzbS1ycC1wYXNzd29yZC0x"
+   },
+   "body": {
+    "field": "docid"
+   }
+  },
+  {
+   "req": "POST /esm-rp-*/_terms_enum",
+   "headers": {
+    "Authorization": "Basic ZXNtLXJwLWZnOmVzbS1ycC1wYXNzd29yZC0x"
+   },
+   "body": {
+    "field": "docid",
+    "index_filter": {
+     "range": {
+      "when": {
+       "gte": "2026-02-01",
+       "lte": "2026-02-28"
+      }
+     }
+    }
+   },
+   "note": "field security: a hidden date field's range matches no index"
+  },
+  {
+   "req": "POST /esm-rp-*/_terms_enum",
+   "headers": {
+    "Authorization": "Basic ZXNtLXJwLWZnOmVzbS1ycC1wYXNzd29yZC0x"
+   },
+   "body": {
+    "field": "docid",
+    "index_filter": {
+     "range": {
+      "secret_n": {
+       "gte": 100000
+      }
+     }
+    }
+   }
+  },
+  {
+   "req": "POST /esm-rp-*/_pit?keep_alive=1m&filter_path=id,_shards",
+   "headers": {
+    "Authorization": "Basic ZXNtLXJwLWRyOmVzbS1ycC1wYXNzd29yZC0x"
+   },
+   "body": {
+    "index_filter": {
+     "range": {
+      "when": {
+       "gte": "2026-02-01",
+       "lte": "2026-02-28"
+      }
+     }
+    }
+   },
+   "keep": {
+    "pit3": "id"
+   },
+   "note": "a point in time opened with an index_filter under a role query holds the shard its hidden documents match"
+  },
+  {
+   "req": "POST /_search?filter_path=hits.total,hits.hits._id,hits.hits._source",
+   "headers": {
+    "Authorization": "Basic ZXNtLXJwLWRyOmVzbS1ycC1wYXNzd29yZC0x"
+   },
+   "body": {
+    "pit": {
+     "id": "${pit3}"
+    },
+    "sort": [
+     {
+      "docid": "asc"
+     }
+    ],
+    "_source": false
+   }
+  },
+  {
+   "req": "DELETE /_pit",
+   "headers": {
+    "Authorization": "Basic ZXNtLXJwLWRyOmVzbS1ycC1wYXNzd29yZC0x"
+   },
+   "body": {
+    "id": "${pit3}"
+   }
+  },
+  {
+   "req": "POST /esm-rp-*/_pit?keep_alive=1m&filter_path=_shards",
+   "headers": {
+    "Authorization": "Basic ZXNtLXJwLWZnOmVzbS1ycC1wYXNzd29yZC0x"
+   },
+   "body": {
+    "index_filter": {
+     "range": {
+      "when": {
+       "gte": "2026-02-01",
+       "lte": "2026-02-28"
+      }
+     }
+    }
+   },
+   "note": "and under field security hiding the field, none"
+  },
+  {
+   "req": "POST /esm-rp-1/_search?filter_path=hits.total,hits.hits._id,hits.hits.sort,hits.hits.fields",
+   "headers": {
+    "Authorization": "Basic ZXNtLXJwLWZyOmVzbS1ycC1wYXNzd29yZC0x"
+   },
+   "body": {
+    "sort": [
+     {
+      "secret_n": "desc"
+     }
+    ],
+    "_source": false
+   },
+   "note": "a sort on a field hidden by field security: every document sorts as missing"
+  },
+  {
+   "req": "POST /esm-rp-1/_search?filter_path=hits.total,hits.hits._id,hits.hits.sort,hits.hits.fields",
+   "headers": {
+    "Authorization": "Basic ZXNtLXJwLWZyOmVzbS1ycC1wYXNzd29yZC0x"
+   },
+   "body": {
+    "sort": [
+     {
+      "secret_n": {
+       "order": "asc",
+       "missing": 5
+      }
+     },
+     {
+      "docid": "desc"
+     }
+    ],
+    "_source": false
+   }
+  },
+  {
+   "req": "POST /esm-rp-1/_search?filter_path=hits.total,hits.hits._id,hits.hits.sort,hits.hits.fields",
+   "headers": {
+    "Authorization": "Basic ZXNtLXJwLWZyOmVzbS1ycC1wYXNzd29yZC0x"
+   },
+   "body": {
+    "sort": [
+     {
+      "secret": {
+       "order": "asc",
+       "missing": "_first"
+      }
+     },
+     {
+      "n": "desc"
+     }
+    ],
+    "_source": false
+   }
+  },
+  {
+   "req": "POST /esm-rp-1/_search?filter_path=hits.total,hits.hits._id,hits.hits.sort,hits.hits.fields",
+   "headers": {
+    "Authorization": "Basic ZXNtLXJwLWZyOmVzbS1ycC1wYXNzd29yZC0x"
+   },
+   "body": {
+    "collapse": {
+     "field": "secret"
+    },
+    "sort": [
+     {
+      "n": "asc"
+     }
+    ],
+    "_source": false
+   },
+   "note": "a collapse on one: one group, of no value"
+  },
+  {
+   "req": "POST /esm-rp-1/_search?filter_path=hits.total,hits.hits._id,hits.hits.sort,hits.hits.fields",
+   "headers": {
+    "Authorization": "Basic ZXNtLXJwLWZyOmVzbS1ycC1wYXNzd29yZC0x"
+   },
+   "body": {
+    "collapse": {
+     "field": "secret_n"
+    },
+    "sort": [
+     {
+      "n": "desc"
+     }
+    ],
+    "_source": false
+   }
+  },
+  {
+   "req": "POST /esm-rp-1/_search?filter_path=suggest",
+   "headers": {
+    "Authorization": "Basic ZXNtLXJwLWZyOmVzbS1ycC1wYXNzd29yZC0x"
+   },
+   "body": {
+    "size": 0,
+    "suggest": {
+     "c": {
+      "prefix": "ap",
+      "completion": {
+       "field": "sugg"
+      }
+     }
+    }
+   },
+   "note": "suggesters on one: no options"
+  },
+  {
+   "req": "POST /esm-rp-1/_search?filter_path=suggest",
+   "headers": {
+    "Authorization": "Basic ZXNtLXJwLWZyOmVzbS1ycC1wYXNzd29yZC0x"
+   },
+   "body": {
+    "size": 0,
+    "suggest": {
+     "t": {
+      "text": "s11",
+      "term": {
+       "field": "secret",
+       "suggest_mode": "always"
+      }
+     }
+    }
+   }
+  },
+  {
+   "req": "POST /esm-rp-1/_search?filter_path=suggest",
+   "headers": {
+    "Authorization": "Basic ZXNtLXJwLWZyOmVzbS1ycC1wYXNzd29yZC0x"
+   },
+   "body": {
+    "size": 0,
+    "suggest": {
+     "p": {
+      "text": "s11",
+      "phrase": {
+       "field": "secret"
+      }
+     }
+    }
+   }
+  },
+  {
+   "req": "POST /esm-rp-1/_search?filter_path=suggest",
+   "headers": {
+    "Authorization": "Basic ZXNtLXJwLXBsOmVzbS1ycC1wYXNzd29yZC0x"
+   },
+   "body": {
+    "size": 0,
+    "suggest": {
+     "c": {
+      "prefix": "ap",
+      "completion": {
+       "field": "sugg"
+      }
+     }
+    }
+   },
+   "note": "the same for a reader who sees the field"
+  },
+  {
+   "req": "POST /esm-rp-1/_search?filter_path=hits.total,hits.hits._id,hits.hits.sort,hits.hits.fields",
+   "headers": {
+    "Authorization": "Basic ZXNtLXJwLWZyOmVzbS1ycC1wYXNzd29yZC0x"
+   },
+   "body": {
+    "sort": [
+     {
+      "nosuch": "desc"
+     }
+    ]
+   },
+   "note": "a field no mapping has stays an error"
+  },
+  {
+   "req": "POST /esm-rp-1/_search?filter_path=hits.total,hits.hits._id,hits.hits.sort,hits.hits.fields",
+   "headers": {
+    "Authorization": "Basic ZXNtLXJwLWZyOmVzbS1ycC1wYXNzd29yZC0x"
+   },
+   "body": {
+    "collapse": {
+     "field": "nosuch"
+    }
+   }
+  },
+  {
+   "req": "POST /esm-rp-1/_search?filter_path=suggest",
+   "headers": {
+    "Authorization": "Basic ZXNtLXJwLWZyOmVzbS1ycC1wYXNzd29yZC0x"
+   },
+   "body": {
+    "size": 0,
+    "suggest": {
+     "t": {
+      "text": "s11",
+      "term": {
+       "field": "nosuch"
+      }
+     }
+    }
+   }
+  },
+  {
+   "req": "PUT /esm-rpk",
+   "body": {
+    "settings": {
+     "index": {
+      "number_of_shards": 1
+     }
+    },
+    "mappings": {
+     "properties": {
+      "id": {
+       "type": "keyword"
+      },
+      "hd": {
+       "type": "date"
+      },
+      "hdn": {
+       "type": "date_nanos"
+      },
+      "ht": {
+       "type": "text"
+      },
+      "hb": {
+       "type": "boolean"
+      },
+      "hf": {
+       "type": "double"
+      },
+      "hi": {
+       "type": "integer"
+      },
+      "hip": {
+       "type": "ip"
+      },
+      "hsf": {
+       "type": "scaled_float",
+       "scaling_factor": 100
+      },
+      "hul": {
+       "type": "unsigned_long"
+      },
+      "hal": {
+       "type": "alias",
+       "path": "hd"
+      }
+     }
+    }
+   }
+  },
+  {
+   "req": "PUT /esm-rpk/_doc/1?refresh=true",
+   "body": {
+    "id": "a",
+    "hd": "2026-01-01",
+    "hdn": "2026-01-01",
+    "ht": "x y",
+    "hb": true,
+    "hf": 1.5,
+    "hi": 3,
+    "hip": "10.0.0.1",
+    "hsf": 1.25,
+    "hul": 5
+   }
+  },
+  {
+   "req": "PUT /_security/role/esm-rp-kr",
+   "body": {
+    "indices": [
+     {
+      "names": [
+       "esm-rpk"
+      ],
+      "privileges": [
+       "read"
+      ],
+      "field_security": {
+       "grant": [
+        "id"
+       ]
+      }
+     }
+    ]
+   }
+  },
+  {
+   "req": "PUT /_security/user/esm-rp-kr",
+   "body": {
+    "password": "esm-rp-password-1",
+    "roles": [
+     "esm-rp-kr"
+    ]
+   }
+  },
+  {
+   "req": "POST /esm-rpk/_search?filter_path=hits.hits.sort,hits.hits._id,suggest,error.root_cause.type,error.root_cause.reason,status",
+   "headers": {
+    "Authorization": "Basic ZXNtLXJwLWtyOmVzbS1ycC1wYXNzd29yZC0x"
+   },
+   "body": {
+    "sort": [
+     {
+      "hd": "asc"
+     }
+    ]
+   },
+   "note": "a sort on a hidden field of each type: its missing value (a text field is still no field to sort on)"
+  },
+  {
+   "req": "POST /esm-rpk/_search?filter_path=hits.hits.sort,hits.hits._id,suggest,error.root_cause.type,error.root_cause.reason,status",
+   "headers": {
+    "Authorization": "Basic ZXNtLXJwLWtyOmVzbS1ycC1wYXNzd29yZC0x"
+   },
+   "body": {
+    "sort": [
+     {
+      "hd": "desc"
+     }
+    ]
+   }
+  },
+  {
+   "req": "POST /esm-rpk/_search?filter_path=hits.hits.sort,hits.hits._id,suggest,error.root_cause.type,error.root_cause.reason,status",
+   "headers": {
+    "Authorization": "Basic ZXNtLXJwLWtyOmVzbS1ycC1wYXNzd29yZC0x"
+   },
+   "body": {
+    "sort": [
+     {
+      "hdn": "asc"
+     }
+    ]
+   }
+  },
+  {
+   "req": "POST /esm-rpk/_search?filter_path=hits.hits.sort,hits.hits._id,suggest,error.root_cause.type,error.root_cause.reason,status",
+   "headers": {
+    "Authorization": "Basic ZXNtLXJwLWtyOmVzbS1ycC1wYXNzd29yZC0x"
+   },
+   "body": {
+    "sort": [
+     {
+      "hdn": "desc"
+     }
+    ]
+   }
+  },
+  {
+   "req": "POST /esm-rpk/_search?filter_path=hits.hits.sort,hits.hits._id,suggest,error.root_cause.type,error.root_cause.reason,status",
+   "headers": {
+    "Authorization": "Basic ZXNtLXJwLWtyOmVzbS1ycC1wYXNzd29yZC0x"
+   },
+   "body": {
+    "sort": [
+     {
+      "hb": "asc"
+     }
+    ]
+   }
+  },
+  {
+   "req": "POST /esm-rpk/_search?filter_path=hits.hits.sort,hits.hits._id,suggest,error.root_cause.type,error.root_cause.reason,status",
+   "headers": {
+    "Authorization": "Basic ZXNtLXJwLWtyOmVzbS1ycC1wYXNzd29yZC0x"
+   },
+   "body": {
+    "sort": [
+     {
+      "hb": "desc"
+     }
+    ]
+   }
+  },
+  {
+   "req": "POST /esm-rpk/_search?filter_path=hits.hits.sort,hits.hits._id,suggest,error.root_cause.type,error.root_cause.reason,status",
+   "headers": {
+    "Authorization": "Basic ZXNtLXJwLWtyOmVzbS1ycC1wYXNzd29yZC0x"
+   },
+   "body": {
+    "sort": [
+     {
+      "hf": "asc"
+     }
+    ]
+   }
+  },
+  {
+   "req": "POST /esm-rpk/_search?filter_path=hits.hits.sort,hits.hits._id,suggest,error.root_cause.type,error.root_cause.reason,status",
+   "headers": {
+    "Authorization": "Basic ZXNtLXJwLWtyOmVzbS1ycC1wYXNzd29yZC0x"
+   },
+   "body": {
+    "sort": [
+     {
+      "hf": "desc"
+     }
+    ]
+   }
+  },
+  {
+   "req": "POST /esm-rpk/_search?filter_path=hits.hits.sort,hits.hits._id,suggest,error.root_cause.type,error.root_cause.reason,status",
+   "headers": {
+    "Authorization": "Basic ZXNtLXJwLWtyOmVzbS1ycC1wYXNzd29yZC0x"
+   },
+   "body": {
+    "sort": [
+     {
+      "hi": "asc"
+     }
+    ]
+   }
+  },
+  {
+   "req": "POST /esm-rpk/_search?filter_path=hits.hits.sort,hits.hits._id,suggest,error.root_cause.type,error.root_cause.reason,status",
+   "headers": {
+    "Authorization": "Basic ZXNtLXJwLWtyOmVzbS1ycC1wYXNzd29yZC0x"
+   },
+   "body": {
+    "sort": [
+     {
+      "hi": "desc"
+     }
+    ]
+   }
+  },
+  {
+   "req": "POST /esm-rpk/_search?filter_path=hits.hits.sort,hits.hits._id,suggest,error.root_cause.type,error.root_cause.reason,status",
+   "headers": {
+    "Authorization": "Basic ZXNtLXJwLWtyOmVzbS1ycC1wYXNzd29yZC0x"
+   },
+   "body": {
+    "sort": [
+     {
+      "hip": "asc"
+     }
+    ]
+   }
+  },
+  {
+   "req": "POST /esm-rpk/_search?filter_path=hits.hits.sort,hits.hits._id,suggest,error.root_cause.type,error.root_cause.reason,status",
+   "headers": {
+    "Authorization": "Basic ZXNtLXJwLWtyOmVzbS1ycC1wYXNzd29yZC0x"
+   },
+   "body": {
+    "sort": [
+     {
+      "hip": "desc"
+     }
+    ]
+   }
+  },
+  {
+   "req": "POST /esm-rpk/_search?filter_path=hits.hits.sort,hits.hits._id,suggest,error.root_cause.type,error.root_cause.reason,status",
+   "headers": {
+    "Authorization": "Basic ZXNtLXJwLWtyOmVzbS1ycC1wYXNzd29yZC0x"
+   },
+   "body": {
+    "sort": [
+     {
+      "hsf": "asc"
+     }
+    ]
+   }
+  },
+  {
+   "req": "POST /esm-rpk/_search?filter_path=hits.hits.sort,hits.hits._id,suggest,error.root_cause.type,error.root_cause.reason,status",
+   "headers": {
+    "Authorization": "Basic ZXNtLXJwLWtyOmVzbS1ycC1wYXNzd29yZC0x"
+   },
+   "body": {
+    "sort": [
+     {
+      "hsf": "desc"
+     }
+    ]
+   }
+  },
+  {
+   "req": "POST /esm-rpk/_search?filter_path=hits.hits.sort,hits.hits._id,suggest,error.root_cause.type,error.root_cause.reason,status",
+   "headers": {
+    "Authorization": "Basic ZXNtLXJwLWtyOmVzbS1ycC1wYXNzd29yZC0x"
+   },
+   "body": {
+    "sort": [
+     {
+      "hul": "asc"
+     }
+    ]
+   }
+  },
+  {
+   "req": "POST /esm-rpk/_search?filter_path=hits.hits.sort,hits.hits._id,suggest,error.root_cause.type,error.root_cause.reason,status",
+   "headers": {
+    "Authorization": "Basic ZXNtLXJwLWtyOmVzbS1ycC1wYXNzd29yZC0x"
+   },
+   "body": {
+    "sort": [
+     {
+      "hul": "desc"
+     }
+    ]
+   }
+  },
+  {
+   "req": "POST /esm-rpk/_search?filter_path=hits.hits.sort,hits.hits._id,suggest,error.root_cause.type,error.root_cause.reason,status",
+   "headers": {
+    "Authorization": "Basic ZXNtLXJwLWtyOmVzbS1ycC1wYXNzd29yZC0x"
+   },
+   "body": {
+    "sort": [
+     {
+      "hal": "asc"
+     }
+    ]
+   }
+  },
+  {
+   "req": "POST /esm-rpk/_search?filter_path=hits.hits.sort,hits.hits._id,suggest,error.root_cause.type,error.root_cause.reason,status",
+   "headers": {
+    "Authorization": "Basic ZXNtLXJwLWtyOmVzbS1ycC1wYXNzd29yZC0x"
+   },
+   "body": {
+    "sort": [
+     {
+      "hal": "desc"
+     }
+    ]
+   }
+  },
+  {
+   "req": "POST /esm-rpk/_search?filter_path=hits.hits.sort,hits.hits._id,suggest,error.root_cause.type,error.root_cause.reason,status",
+   "headers": {
+    "Authorization": "Basic ZXNtLXJwLWtyOmVzbS1ycC1wYXNzd29yZC0x"
+   },
+   "body": {
+    "sort": [
+     {
+      "ht": "asc"
+     }
+    ]
+   }
+  },
+  {
+   "req": "POST /esm-rpk/_search?filter_path=hits.hits.sort,hits.hits._id,suggest,error.root_cause.type,error.root_cause.reason,status",
+   "headers": {
+    "Authorization": "Basic ZXNtLXJwLWtyOmVzbS1ycC1wYXNzd29yZC0x"
+   },
+   "body": {
+    "sort": [
+     {
+      "ht": "desc"
+     }
+    ]
+   }
+  },
+  {
+   "req": "POST /esm-rpk/_search?filter_path=hits.hits.sort,hits.hits._id,suggest,error.root_cause.type,error.root_cause.reason,status",
+   "headers": {
+    "Authorization": "Basic ZXNtLXJwLWtyOmVzbS1ycC1wYXNzd29yZC0x"
+   },
+   "body": {
+    "collapse": {
+     "field": "hi"
+    }
+   }
+  },
+  {
+   "req": "POST /esm-rpk/_search?filter_path=hits.hits.sort,hits.hits._id,suggest,error.root_cause.type,error.root_cause.reason,status",
+   "headers": {
+    "Authorization": "Basic ZXNtLXJwLWtyOmVzbS1ycC1wYXNzd29yZC0x"
+   },
+   "body": {
+    "collapse": {
+     "field": "hd"
+    }
+   },
+   "note": "what the field's type refuses stays refused"
+  },
+  {
+   "req": "POST /esm-rpk/_search?filter_path=hits.hits.sort,hits.hits._id,suggest,error.root_cause.type,error.root_cause.reason,status",
+   "headers": {
+    "Authorization": "Basic ZXNtLXJwLWtyOmVzbS1ycC1wYXNzd29yZC0x"
+   },
+   "body": {
+    "size": 0,
+    "suggest": {
+     "c": {
+      "prefix": "a",
+      "completion": {
+       "field": "ht"
+      }
+     }
+    }
+   }
+  },
+  {
+   "req": "POST /esm-rpk/_search?filter_path=hits.hits.sort,hits.hits._id,suggest,error.root_cause.type,error.root_cause.reason,status",
+   "headers": {
+    "Authorization": "Basic ZXNtLXJwLWtyOmVzbS1ycC1wYXNzd29yZC0x"
+   },
+   "body": {
+    "size": 0,
+    "suggest": {
+     "t": {
+      "text": "xx yy",
+      "term": {
+       "field": "ht"
+      }
+     }
+    }
+   },
+   "note": "a hidden text field: the text's tokens, without options"
+  },
+  {
+   "req": "DELETE /_security/user/esm-rp-kr"
+  },
+  {
+   "req": "DELETE /_security/role/esm-rp-kr"
+  },
+  {
+   "req": "DELETE /esm-rpk"
+  },
+  {
+   "req": "GET /esm-rp-1/_search?size=0&filter_path=suggest,error.type,error.reason,status&suggest_field=title&suggest_text=aple+zebr&suggest_mode=always",
+   "note": "suggest_field and suggest_text: a term suggestion named after the field"
+  },
+  {
+   "req": "GET /esm-rp-1/_search?size=0&filter_path=suggest,error.type,error.reason,status&suggest_field=title&suggest_text=aple&suggest_mode=POPULAR"
+  },
+  {
+   "req": "GET /esm-rp-1/_search?size=0&filter_path=suggest,error.type,error.reason,status&suggest_field=title&suggest_text=apple&suggest_mode=missing"
+  },
+  {
+   "req": "GET /esm-rp-1/_search?size=0&filter_path=suggest,error.type,error.reason,status&suggest_field=title&suggest_text=aple+zebr&suggest_mode=always&suggest_size=1"
+  },
+  {
+   "req": "GET /esm-rp-1/_search?size=0&filter_path=suggest,error.type,error.reason,status&q=title:aple&suggest_field=title&suggest_mode=always",
+   "note": "the text defaults to q"
+  },
+  {
+   "req": "GET /esm-rp-1/_search?size=0&filter_path=suggest,error.type,error.reason,status&suggest_field=title&suggest_mode=always",
+   "note": "no text and no q"
+  },
+  {
+   "req": "GET /esm-rp-1/_search?size=0&filter_path=suggest,error.type,error.reason,status&suggest_field=title&suggest_text=aple",
+   "note": "without suggest_mode Elasticsearch fails"
+  },
+  {
+   "req": "GET /esm-rp-1/_search?size=0&filter_path=suggest,error.type,error.reason,status&suggest_field=title&suggest_text=aple&suggest_mode=bogus"
+  },
+  {
+   "req": "GET /esm-rp-1/_search?size=0&filter_path=suggest,error.type,error.reason,status&suggest_field=title&suggest_text=aple&suggest_mode=always&suggest_size=x"
+  },
+  {
+   "req": "GET /esm-rp-1/_search?size=0&filter_path=suggest,error.type,error.reason,status&suggest_text=aple",
+   "note": "suggest_text, suggest_mode or suggest_size without suggest_field"
+  },
+  {
+   "req": "GET /esm-rp-1/_search?size=0&filter_path=suggest,error.type,error.reason,status&suggest_mode=always&suggest_size=2&suggest_text=aple"
+  },
+  {
+   "req": "POST /esm-rp-1/_search?size=0&filter_path=suggest&suggest_field=title&suggest_text=aple&suggest_mode=always",
+   "body": {
+    "suggest": {
+     "mine": {
+      "text": "zebr",
+      "term": {
+       "field": "title"
+      }
+     }
+    }
+   },
+   "note": "the parameters' suggestion replaces the body's"
+  },
+  {
+   "req": "GET /esm-rp-1/_search?size=0&filter_path=suggest,error.type,error.reason,status&suggest_field=title&suggest_text=aple&suggest_mode=always",
+   "headers": {
+    "Authorization": "Basic ZXNtLXJwLWRyOmVzbS1ycC1wYXNzd29yZC0x"
+   },
+   "note": "refused under a role query"
+  },
+  {
+   "req": "GET /esm-rp-1/_search?size=0&filter_path=suggest,error.type,error.reason,status&suggest_field=title&suggest_text=aple&suggest_mode=always",
+   "headers": {
+    "Authorization": "Basic ZXNtLXJwLWZyOmVzbS1ycC1wYXNzd29yZC0x"
+   },
+   "note": "field security: a visible field suggests"
+  },
+  {
+   "req": "GET /esm-rp-1/_search?size=0&filter_path=suggest,error.type,error.reason,status&suggest_field=secret&suggest_text=s11&suggest_mode=always",
+   "headers": {
+    "Authorization": "Basic ZXNtLXJwLWZyOmVzbS1ycC1wYXNzd29yZC0x"
+   },
+   "note": "a hidden one has no options"
+  },
+  {
+   "req": "GET /esm-rp-1/_count?suggest_field=title&suggest_text=aple&suggest_mode=always",
+   "note": "only _search takes them"
+  },
+  {
+   "req": "GET /esm-rp-1/_count?format=smile",
+   "note": "format=smile answers Smile"
+  },
+  {
+   "req": "GET /esm-rp-1/_count",
+   "headers": {
+    "Accept": "application/smile"
+   }
+  },
+  {
+   "req": "GET /esm-rp-nosuch/_count?format=smile",
+   "note": "an error too"
+  },
+  {
+   "req": "GET /esm-rp-nosuch/_count?format=yaml",
+   "note": "as in every content type format names"
+  },
+  {
+   "req": "DELETE /_security/user/esm-rp-dr"
+  },
+  {
+   "req": "DELETE /_security/role/esm-rp-dr"
+  },
+  {
+   "req": "DELETE /_security/user/esm-rp-fr"
+  },
+  {
+   "req": "DELETE /_security/role/esm-rp-fr"
+  },
+  {
+   "req": "DELETE /_security/user/esm-rp-fg"
+  },
+  {
+   "req": "DELETE /_security/role/esm-rp-fg"
+  },
+  {
+   "req": "DELETE /_security/user/esm-rp-pl"
+  },
+  {
+   "req": "DELETE /_security/role/esm-rp-pl"
+  },
+  {
+   "req": "DELETE /_security/user/esm-rp-none"
+  },
+  {
+   "req": "DELETE /_security/role/esm-rp-none"
+  },
+  {
+   "req": "DELETE /esm-rp-1"
+  },
+  {
+   "req": "DELETE /esm-rp-2"
+  }
+ ]
+}
