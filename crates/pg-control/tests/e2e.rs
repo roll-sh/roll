@@ -728,10 +728,12 @@ async fn read_only_and_write_sql_read_no_credentials() {
     assert_eq!(count(&c, "SELECT count(*) FROM pg_roles WHERE rolname LIKE 'roll\\_ro\\_%' OR rolname LIKE 'roll\\_wr\\_%'").await, 0);
 }
 
-/// `postgres_slow_queries` (`GET …/slow-queries`): the statements the database's own roles ran
-/// with their text, read as roll's own SQL; never the superuser's, never one setting a password.
+/// `postgres_slow_queries` (`GET …/slow-queries`) and `postgres_activity` (`GET …/activity`): read
+/// as roll's own SQL, every session there, a statement's text only the database's own roles',
+/// never the superuser's and never one holding a password; the health checks see every
+/// transaction.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn slow_queries_are_the_databases_own_roles() {
+async fn slow_queries_and_activity_are_the_databases_own_roles() {
     let h = harness!();
     let db = h.project(None).await;
     let c = h.connect(&db, &db.ep.id).await;
@@ -740,12 +742,39 @@ async fn slow_queries_are_the_databases_own_roles() {
     assert!(h.control.create_extension(&db.ep.id, "pg_stat_statements").await.unwrap());
     let main = h.control.ensure_app_role(&db.project.id, &db.branch.id).await.unwrap();
     let a = h.connect_as(&main.id, main.app_password.as_deref().unwrap(), &db.ep.id).await.unwrap();
-    a.batch_execute("SELECT 4242 AS app_marker; SELECT 'x' AS password").await.unwrap();
+    a.batch_execute(
+        "SELECT 4242 AS app_marker; SELECT 'x' AS password; SELECT 'postgres://u:uri-s3cret@h/db' AS dsn;
+         SELECT 'host=h sslpassword=ssl-s3cret' AS conninfo; SELECT 'PGPASSWORD=env-s3cret' AS env",
+    )
+    .await
+    .unwrap();
     c.batch_execute("SELECT 9191 AS operator_marker").await.unwrap();
     let out = format!("{:?}", h.control.slow_queries(&db.ep.id).await.unwrap().rows);
-    assert!(out.contains("app_marker"), "{out}");
-    assert!(out.contains("[not shown: a statement that sets a password]") && !out.contains("AS password"), "{out}");
-    assert!(!out.contains("operator_marker"), "{out}");
+    assert!(out.contains("app_marker") && out.contains("[not shown: a statement that holds a password]"), "{out}");
+    for hidden in ["AS password", "uri-s3cret", "ssl-s3cret", "env-s3cret", "operator_marker"] {
+        assert!(!out.contains(hidden), "{hidden}: {out}");
+    }
+
+    // The app's session idle in a transaction, the superuser's running a literal.
+    let app_pid: i32 = a.query_one("SELECT pg_backend_pid()", &[]).await.unwrap().get(0);
+    a.batch_execute("BEGIN; SELECT 'app-literal' AS seen").await.unwrap();
+    let op = h.connect(&db, &db.ep.id).await;
+    let op_pid: i32 = op.query_one("SELECT pg_backend_pid()", &[]).await.unwrap().get(0);
+    let running = tokio::spawn(async move { op.batch_execute("SELECT pg_sleep(30), 'op-literal-s3cret'").await });
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    let (sessions, checks) = h.control.activity(&db.ep.id).await.unwrap();
+    let col = |name: &str| sessions.columns.iter().position(|c| c == name).unwrap();
+    let of = |pid: i32| sessions.rows.iter().find(|r| r[col("pid")].as_deref() == Some(&pid.to_string())).cloned().unwrap_or_else(|| panic!("no session {pid}: {:?}", sessions.rows));
+    assert_eq!(of(app_pid)[col("query")].as_deref(), Some("BEGIN; SELECT 'app-literal' AS seen"));
+    assert_eq!(of(app_pid)[col("state")].as_deref(), Some("idle in transaction"));
+    assert_eq!(of(op_pid)[col("query")].as_deref(), Some("[not shown: another role's statement]"));
+    // Nor where it connects from, or its application's name.
+    assert_eq!((of(op_pid)[col("client")].as_deref(), of(op_pid)[col("app")].as_deref()), (None, None));
+    assert_eq!(of(op_pid)[col("state")].as_deref(), Some("active"));
+    let idle = checks.rows.iter().find(|r| r[0].as_deref() == Some("idle in transaction")).unwrap_or_else(|| panic!("{:?}", checks.rows));
+    assert_eq!((idle[1].as_deref(), idle[2].as_deref()), (Some("1"), Some("warn")), "{:?}", checks.rows);
+    running.abort();
+    a.batch_execute("COMMIT").await.unwrap();
 }
 
 /// The drop guard as databases made before the fix hold it: `pg_has_role` alone, which answers
@@ -867,6 +896,62 @@ async fn tenants_hold_the_superuser_only_where_they_may() {
     assert!(q.get("ran_as").is_none(), "{q}");
     let (status, q) = h.sql(&db.ep.id, "COPY (SELECT 1) TO PROGRAM 'true'").await;
     assert_eq!(status, 200, "{q}");
+
+    // A person who isn't roll's admin never holds it here either (docs/members.md): a project
+    // admin's SQL, as the gate passes it (their session, a grant that may admin the endpoint),
+    // runs as the branch's own role, and their answers carry no superuser login.
+    let person = roll_auth::SignedIn { user: "usr_a".into(), handle: "ada".into(), admin: false, code_owner: None, fresh_until: 0, session: "ses_a".into() };
+    let grant = roll_auth::Grant {
+        id: "ses_a".into(),
+        name: "session".into(),
+        kind: roll_auth::GrantKind::Session,
+        scope: Arc::new(roll_auth::scope::Scope(Vec::new())),
+        user: Some("usr_a".into()),
+        ask_otherwise: false,
+        consented: false,
+    };
+    use roll_auth::scope::Action;
+    let as_person = api::router(h.control.clone()).layer(axum::Extension(person)).layer(axum::Extension(grant)).layer(axum::Extension(roll_auth::Capable(vec![Action::Admin, Action::Delete])));
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let at = format!("http://{}", listener.local_addr().unwrap());
+    tokio::spawn(async move { axum::serve(listener, as_person).await });
+    let r = h.http.post(format!("{at}/v1/endpoints/{}/query", db.ep.id)).json(&json!({ "sql": who })).send().await.unwrap();
+    let (status, q): (u16, Value) = (r.status().as_u16(), r.json().await.unwrap());
+    assert_eq!(status, 200, "{q}");
+    assert_eq!(q["results"][0]["rows"][0][1], json!("f"), "a project admin's SQL isn't the superuser's: {q}");
+    let p: Value = h.http.get(format!("{at}/v1/projects/{}", db.project.id)).send().await.unwrap().json().await.unwrap();
+    assert_eq!(p["tenant_superuser"], json!(false), "{p}");
+    assert!(!p.to_string().contains(&db.project.password), "{p}");
+}
+
+/// A project at home in a workspace project has members, and a project admin holds its owner
+/// role (docs/members.md): what they plant (a view over a function of theirs) never runs as the
+/// superuser when the operator's SQL reads it. Self-hosted, where the operator's SQL would
+/// otherwise be the superuser's: on a homed project it runs as the branch's own role.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_operators_sql_on_a_homed_project_runs_nothing_planted_as_the_superuser() {
+    let h = harness!();
+    h.control.set_homed(Box::new(|_| true));
+    let db = h.project(None).await;
+    let main = h.control.ensure_app_role(&db.project.id, &db.branch.id).await.unwrap();
+    let owner = h.connect_as(&main.id, main.app_password.as_deref().unwrap(), &db.ep.id).await.unwrap();
+    owner
+        .batch_execute(&format!(
+            "CREATE FUNCTION public.boom() RETURNS int LANGUAGE plpgsql AS $f$ BEGIN EXECUTE 'ALTER ROLE \"{}\" SUPERUSER'; RETURN 1; END $f$;
+             CREATE VIEW public.v AS SELECT public.boom() AS x;",
+            main.id
+        ))
+        .await
+        .unwrap();
+    drop(owner);
+    // The operator's SQL (no grant) reads the view: as the branch's own role, so the planted
+    // ALTER ROLE is refused there rather than run as the superuser.
+    let (status, q) = h.sql(&db.ep.id, "SELECT x FROM public.v").await;
+    assert_ne!(status, 200, "{q}");
+    let (status, q) = h.sql(&db.ep.id, "SELECT current_user::text, rolsuper FROM pg_catalog.pg_roles WHERE rolname = current_user").await;
+    assert_eq!((status, &q["results"][0]["rows"][0]), (200, &json!([main.id, "f"])), "{q}");
+    let rows = h.control.query(&db.ep.id, &format!("SELECT rolsuper FROM pg_catalog.pg_roles WHERE rolname = '{}'", main.id), SqlAs::ReadOnly).await.unwrap();
+    assert_eq!(rows[0].rows[0][0].as_deref(), Some("f"), "the owner's role never became a superuser");
 }
 
 /// roll's own SQL as the project's superuser (the admin side of read-only and write-only

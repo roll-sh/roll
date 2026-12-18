@@ -117,7 +117,9 @@ function EventLine({ e, repo, now, onShow }: { e: ChangeEvent; repo: string; now
               ? "auto-land turned off: who turned it on can't write the repo now"
               : h.data.reason === "closed"
                 ? "auto-land turned off: it was closed"
-                : "turned off auto-land",
+                : h.data.reason === "squash_too_long" || h.data.reason === "nothing_to_squash"
+                  ? "auto-land turned off: it can't be squashed into one commit"
+                  : "turned off auto-land",
       ],
     };
     const [m, what] = said[h.kind] ?? [null, h.kind];

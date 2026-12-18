@@ -605,6 +605,37 @@ pub const OWNERS_SQL: &str = owners!();
 /// [`reader!`] on a session of roll's own, after [`no_triggers!`].
 pub const READER_SQL: &str = concat!(no_triggers!(), reader!());
 
+/// SQL (roll's own, as the superuser, after [`READER_SQL`]) that makes `roll_reader` read what
+/// `role` makes from now on, as an owner's default privileges do. `role` is a plain identifier.
+pub fn reader_reads_sql(role: &str) -> String {
+    ["SELECT ON TABLES", "SELECT ON SEQUENCES", "USAGE ON SCHEMAS"].iter().map(|what| format!("ALTER DEFAULT PRIVILEGES FOR ROLE {role} GRANT {what} TO roll_reader; ")).collect()
+}
+
+/// A `DO` block that fails unless `role` (a plain identifier) holds no superuser and no
+/// predefined role but `pg_database_owner`, by any path: what every role roll hands out on a
+/// database is checked against once its grants are made (`pg_read_all_data` reads the catalogs'
+/// credentials, `pg_read_all_stats` every session's statement, `pg_signal_backend` ends them).
+pub fn no_predefined_sql(role: &str) -> String {
+    no_predefined_but_sql(role, &[])
+}
+
+/// [`no_predefined_sql`], allowing exactly the predefined roles in `allowed` (plain names) too:
+/// a data copy's role holds `pg_write_all_data` and nothing else.
+pub fn no_predefined_but_sql(role: &str, allowed: &[&str]) -> String {
+    let allowed: String = allowed.iter().map(|r| format!(", '{r}'")).collect();
+    format!(
+        "DO $roll_np$ DECLARE held text; BEGIN \
+           SELECT pg_catalog.string_agg(r.rolname, ', ') INTO held FROM pg_catalog.pg_roles r \
+            WHERE (r.rolsuper OR (r.rolname LIKE 'pg\\_%' AND r.rolname NOT IN ('pg_database_owner'{allowed}))) AND r.rolname <> '{role}' \
+              AND pg_catalog.pg_has_role('{role}', r.oid, 'MEMBER'); \
+           IF held IS NOT NULL THEN \
+             RAISE EXCEPTION 'the role roll made would hold %, which reads or does more than the app''s own roles: a role it joins is a member of it', held \
+               USING ERRCODE = 'insufficient_privilege'; \
+           END IF; \
+         END $roll_np$; "
+    )
+}
+
 /// The pooler's login lookup (docs/postgres/pooled-url.md, "Phase 2b", "Auth"): PgBouncer's
 /// `auth_query` calls `roll_pooler.lookup($1)` in the `postgres` database as `roll_pooler`, on
 /// every login, and checks the client's SCRAM proof against what it returns. Made as roll's own

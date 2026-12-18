@@ -1532,6 +1532,7 @@ mod converge;
 mod discover;
 mod drains;
 mod env;
+pub(crate) use env::shared_build_env;
 mod kept;
 pub mod flows;
 mod lasting;

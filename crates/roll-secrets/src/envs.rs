@@ -604,9 +604,11 @@ impl Secrets {
     /// The caller a read of `slug` runs as: an ephemeral environment that isn't trusted never reads
     /// a protected one (its base, an import or a reference), nor a sensitive key, whoever reads it
     /// (roll apps running a fork's preview included), since the code running with it wasn't vetted.
+    /// A trusted preview's whose rules no longer hold a lasting approval for what it reads where
+    /// reveals wait on approval reads the same way ([`Secrets::preview_env_unheld`]).
     pub(crate) fn caller_for(&self, project: &str, slug: &str, caller: &Caller) -> Result<Caller> {
         let env = self.db.read(|c| by_slug(c, project, slug))?;
-        if env.kind == Kind::Ephemeral && !env.trusted { Ok(self.untrusted(project, caller)?.not_runtime()) } else { Ok(caller.clone()) }
+        if env.kind == Kind::Ephemeral && (!env.trusted || self.preview_env_unheld(&env)?) { Ok(self.untrusted(project, caller)?.not_runtime()) } else { Ok(caller.clone()) }
     }
 
     /// `caller` as a consumer running code nobody vetted (a check, a sandbox, a preview): kept out

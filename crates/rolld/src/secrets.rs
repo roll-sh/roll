@@ -710,7 +710,7 @@ pub fn store(args: &crate::Args, home: &Path) -> anyhow::Result<(code_sql::Targe
 }
 
 #[allow(clippy::too_many_arguments)]
-pub fn open(args: &crate::Args, home: &Path, workspace: Arc<roll_workspace::Workspace>, open: bool, api: Api, access: Arc<roll_access::Access>, people: People, gateways: Arc<gateway::Gateways>, cluster: Arc<roll_cluster::Cluster>, apps: AppsAt) -> anyhow::Result<Arc<Secrets>> {
+pub fn open(args: &crate::Args, home: &Path, workspace: Arc<roll_workspace::Workspace>, open: bool, api: Api, access: Arc<roll_access::Access>, people: People, gateways: Arc<gateway::Gateways>, cluster: Arc<roll_cluster::Cluster>, apps: AppsAt, pg_sql: Option<PgSql>) -> anyhow::Result<Arc<Secrets>> {
     let (target, pg) = store(args, home)?;
     let (keyring, key_source) = keyring(args, home, matches!(target, code_sql::Target::Postgres { .. }));
     if let Err(why) = &keyring {
@@ -721,7 +721,7 @@ pub fn open(args: &crate::Args, home: &Path, workspace: Arc<roll_workspace::Work
     // Syncs' webhooks go to private addresses only where roll code's may (local development).
     let allow_private = args.code_webhook_allow_private.unwrap_or(open);
     let guard = people.search.clone().map(|search| Arc::new(SearchGuard { workspace: workspace.clone(), search }));
-    let opts = roll_secrets::Options { keyring, key_source, links: links(api.clone(), guard, Some(apps)), syncs: syncs::kinds(api.clone(), allow_private), open, trust_forwarded_for: args.code_trust_forwarded_for, web_url, deliver: Some(Arc::new(syncs::AuditDeliver::new(allow_private, api))),
+    let opts = roll_secrets::Options { keyring, key_source, links: links(api.clone(), guard, Some(apps), pg_sql), syncs: syncs::kinds(api.clone(), allow_private), open, trust_forwarded_for: args.code_trust_forwarded_for, web_url, deliver: Some(Arc::new(syncs::AuditDeliver::new(allow_private, api))),
         // Grants are looked up when a sync made by one pushes; identities' logins mint workload tokens.
         grants: Some(access.clone() as Arc<dyn roll_auth::Grants>),
         workloads: Some(Arc::new(Workloads(access.clone()))),
@@ -1009,9 +1009,9 @@ pub enum AppsAt {
 }
 
 /// The link providers of every product rolld serves.
-fn links(api: Api, search: Option<Arc<SearchGuard>>, apps: Option<AppsAt>) -> Links {
+fn links(api: Api, search: Option<Arc<SearchGuard>>, apps: Option<AppsAt>, pg: Option<PgSql>) -> Links {
     let mut l = Links::default();
-    l.register(Arc::new(Postgres(api.clone(), apps)));
+    l.register(Arc::new(Postgres(api.clone(), apps, pg)));
     l.register(Arc::new(Redis(api.clone())));
     l.register(Arc::new(Stream(api.clone())));
     l.register(Arc::new(Bucket(api.clone())));
@@ -1110,10 +1110,37 @@ fn bucket_permission(link: &Link) -> roll_secrets::Result<&str> {
 /// none of the roles that run programs or read the server's files) or a role made for the link.
 /// Rotating a live link re-passwords the branch's role ([`LinkProvider::rotate_source`]), through
 /// roll apps when one of its services holds it. `.1`: where roll apps runs (`None`: a provider
-/// that never rotates, a data copy's).
-struct Postgres(Api, Option<AppsAt>);
+/// that never rotates, a data copy's). `.2`: roll Postgres' own SQL on this node
+/// (`SqlAs::Internal`, [`PgSql`]), which a role link's roles are made, renewed and dropped with;
+/// `None` where roll Postgres doesn't run here.
+struct Postgres(Api, Option<AppsAt>, Option<PgSql>);
+
+/// roll's own SQL on one endpoint as the project's superuser, through pg-control's
+/// `SqlAs::Internal` in process: its session resolves only the catalog's names and fires no
+/// trigger of the owner's. Never the console's query route: that's the operator's SQL, which on a
+/// project with members runs as the branch's own role (docs/members.md), and roll's would fail
+/// there. `None` when the endpoint is gone.
+pub type PgSql = Arc<dyn Fn(&str, &str) -> roll_secrets::Result<Option<Rows>> + Send + Sync>;
+
+/// [`PgSql`] on this node's roll Postgres. Made on the runtime, called from a blocking thread.
+pub fn pg_sql(c: Arc<pg_control::Control>) -> PgSql {
+    let rt = tokio::runtime::Handle::current();
+    Arc::new(move |endpoint: &str, sql: &str| match rt.block_on(c.query(endpoint, sql, pg_control::SqlAs::Internal)) {
+        Ok(results) => Ok(Some(results.into_iter().flat_map(|r| r.rows).collect())),
+        Err(pg_control::control::ControlError::NotFound(_)) => Ok(None),
+        Err(e) => Err(Error::Link(e.to_string())),
+    })
+}
 
 impl Postgres {
+    /// roll's own SQL on `endpoint` ([`PgSql`]).
+    fn sql(&self, endpoint: &str, sql: &str) -> roll_secrets::Result<Option<Rows>> {
+        match &self.2 {
+            Some(f) => f(endpoint, sql),
+            None => Err(Error::Link("roll Postgres doesn't run on this node: a role link's roles are made where it does".into())),
+        }
+    }
+
     fn branch(&self, project: &str, link: &Link) -> roll_secrets::Result<Json> {
         Self::branch_of(&self.0.call(Method::GET, &format!("/v1/projects/{}", enc(project)), None)?, project, link)
     }
@@ -1162,9 +1189,11 @@ impl Postgres {
 
     /// A data copy's role on the link's branch, by the name it was given before it exists
     /// ([`postgres_copy_handle`]), not made yet: the endpoint it goes on, the SQL that makes it,
-    /// and its connection string. As a `write` lease's role for rows (the predefined roles,
-    /// create in `public`), and it may create in the database too (schemas, trusted
-    /// extensions), as loading a dump needs. Never a member of the branch's own role: what it
+    /// and its connection string. It writes rows anywhere (`pg_write_all_data`, which reads
+    /// nothing), reads the app's tables as `roll_reader` does (never `pg_read_all_data`, which
+    /// reads the catalogs' credentials: a subscription's connection string, `pg_authid`), creates
+    /// in `public` and in the database (schemas, trusted extensions), as loading a dump needs,
+    /// and `roll_reader` reads what it makes. Never a member of the branch's own role: what it
     /// makes goes to `roll_owner` when it ends, and the tables already there aren't a copy's.
     fn copy_role_sql(&self, r#ref: &str, role: &str, ttl_minutes: u64) -> roll_secrets::Result<(String, String, String)> {
         let b = self.branch(r#ref, &copy_link(r#ref))?;
@@ -1177,9 +1206,12 @@ impl Postgres {
         let url = role_url(&b, role, &password)?;
         // The SCRAM verifier, not the password: a statement that fails is logged by the compute.
         let sql = format!(
-            "CREATE ROLE {role} LOGIN PASSWORD '{}' VALID UNTIL '{until}'; GRANT pg_read_all_data, pg_write_all_data TO {role}; GRANT ALL ON SCHEMA public TO {role}; GRANT CREATE ON DATABASE \"{}\" TO {role};",
+            "{} CREATE ROLE {role} LOGIN PASSWORD '{}' VALID UNTIL '{until}'; GRANT roll_reader, pg_write_all_data TO {role}; GRANT ALL ON SCHEMA public TO {role}; GRANT CREATE ON DATABASE \"{}\" TO {role}; {}{}",
+            pg_control::roles::READER_SQL,
             pg_control::roles::scram_verifier(&password),
             db.replace('"', "\"\""),
+            pg_control::roles::reader_reads_sql(role),
+            pg_control::roles::no_predefined_but_sql(role, &["pg_write_all_data"]),
         );
         Ok((endpoint, sql, url))
     }
@@ -1234,7 +1266,7 @@ const COPY_SESSION: &str = "SET search_path = pg_catalog, pg_temp; SET session_r
 /// signs in to this database as, which [`postgres_end_copy_role`] lets change what the copy
 /// made). Nothing is made here.
 pub fn postgres_copy_handle(api: &Api, r#ref: &str, app_roles: &[String]) -> roll_secrets::Result<Json> {
-    let b = Postgres(api.clone(), None).branch(r#ref, &copy_link(r#ref))?;
+    let b = Postgres(api.clone(), None, None).branch(r#ref, &copy_link(r#ref))?;
     let endpoint = b["endpoint"]["id"].as_str().ok_or_else(|| Error::Link(format!("postgres {ref}'s branch has no endpoint")))?;
     Ok(json!({ "role": format!("roll_{}", random(12)), "endpoint": endpoint, "app_roles": app_roles.iter().filter(|r| plain_role(r)).take(8).collect::<Vec<_>>() }))
 }
@@ -1245,7 +1277,7 @@ pub fn postgres_copy_handle(api: &Api, r#ref: &str, app_roles: &[String]) -> rol
 /// [`postgres_end_copy_role`]). Its connection string.
 pub fn postgres_copy_role(api: &Api, internal: Internal, r#ref: &str, handle: &Json, ttl_minutes: u64) -> roll_secrets::Result<Value> {
     let (role, endpoint) = copy_handle(handle)?;
-    let (made_on, sql, url) = Postgres(api.clone(), None).copy_role_sql(r#ref, role, ttl_minutes)?;
+    let (made_on, sql, url) = Postgres(api.clone(), None, None).copy_role_sql(r#ref, role, ttl_minutes)?;
     // Made only where the handle says, or its end would look for it somewhere else.
     if made_on != endpoint {
         return Err(Error::Link(format!("postgres {ref}'s endpoint changed before the copy's role was made")));
@@ -1424,8 +1456,21 @@ impl LinkProvider for Postgres {
     fn name(&self, r#ref: &str) -> Option<String> {
         self.0.call(Method::GET, &format!("/v1/projects/{}", enc(r#ref)), None).ok()?["name"].as_str().map(Into::into)
     }
+    /// `reveal` for a credential, and `write` too where the role it hands out can write: the
+    /// branch's own role (`url`, `user`, `password`, which owns the app's objects) and an issued
+    /// role with `permission: write` (the default). A member who may only read the database
+    /// never links a role that writes it (docs/members.md).
     fn link_asks(&self, link: &Link) -> Option<ResourceAsks> {
-        canvas_asks(self.kind(), self.fields(), link, &[])
+        let mut asks = canvas_asks(self.kind(), self.fields(), link, &[])?;
+        let writes = match link.field.as_str() {
+            "url" | "user" | "password" => true,
+            f if f.starts_with("role_") => pg_writes(link).unwrap_or(true),
+            _ => false,
+        };
+        if writes && !asks.actions.contains(&roll_auth::scope::Action::Write) {
+            asks.actions.push(roll_auth::scope::Action::Write);
+        }
+        Some(asks)
     }
     fn check(&self, link: &Link) -> roll_secrets::Result<()> {
         if link.options.get("branch").is_some_and(|b| !b.is_string()) {
@@ -1463,26 +1508,31 @@ impl LinkProvider for Postgres {
             Some(m) => format!("VALID UNTIL '{}'", chrono::Utc::now().checked_add_signed(chrono::Duration::minutes(m as i64 + 5)).unwrap_or_else(chrono::Utc::now).to_rfc3339()),
             None => String::new(),
         };
-        // Rows are the predefined roles', whoever owns the table (the branch's role, a role
-        // before this one, a writer query). Changing a table is its owner's: a role that may
-        // write has the branch's role's rights too (and through it `roll_owner`'s, which takes
-        // what revoked roles made), so a migration alters tables it didn't make. Its rights,
-        // not its name (`SET FALSE`): what this role makes is its own until it's revoked.
-        // A role that only reads needs no owner: the branch's own role isn't made (or asked to
-        // take the superuser's tables) for it.
+        // Never a predefined role (checked once the grants are made): `pg_read_all_data` reads
+        // the catalogs' credentials (a subscription's connection string, user mappings' options,
+        // `pg_authid`'s verifiers), and `pg_write_all_data` would make it a role no writer may
+        // join once a migration made it an owner.
+        // A role that may write has the branch's role's rights (and through it `roll_owner`'s,
+        // which takes what revoked roles made): it reads and writes the app's tables, and a
+        // migration alters tables it didn't make. Its rights, not its name (`SET FALSE`): what
+        // this role makes is its own until it's revoked, and `roll_reader` reads it.
+        // A role that only reads is `roll_reader`'s (`pg_control::roles::READER_SQL`): `SELECT`
+        // on what the app's roles own, row security as theirs, no owner's rights. The branch's
+        // own role isn't made (or asked to take the superuser's tables) for it, so a table the
+        // superuser still owns isn't readable until it is.
         let grants = match pg_writes(link)? {
-            false => "GRANT pg_read_all_data TO {r};".to_string(),
+            false => format!("{} GRANT roll_reader TO {{r}};", pg_control::roles::READER_SQL),
             true => {
                 let owner = url_part(&self.app_uri(r#ref, &b, true)?, "user")?;
                 let owner = format!("\"{}\"", owner.expose().replace('"', "\"\""));
-                format!("GRANT pg_read_all_data, pg_write_all_data TO {{r}}; GRANT ALL ON SCHEMA public TO {{r}}; GRANT {owner} TO {{r}} WITH INHERIT TRUE, SET FALSE;")
+                format!("{} GRANT ALL ON SCHEMA public TO {{r}}; GRANT {owner} TO {{r}} WITH INHERIT TRUE, SET FALSE; {}", pg_control::roles::READER_SQL, pg_control::roles::reader_reads_sql("{r}"))
             }
         }
         .replace("{r}", &role);
         let url = role_url(&b, &role, &password)?;
         // The SCRAM verifier, not the password: a statement that fails is logged by the compute.
-        let sql = format!("{CATALOG_ONLY} CREATE ROLE {role} LOGIN PASSWORD '{}' {until}; {grants}", pg_control::roles::scram_verifier(&password));
-        self.0.call(Method::POST, &format!("/v1/endpoints/{}/query", enc(&endpoint)), Some(json!({ "sql": sql })))?;
+        let sql = format!("{CATALOG_ONLY} CREATE ROLE {role} LOGIN PASSWORD '{}' {until}; {grants} {}", pg_control::roles::scram_verifier(&password), pg_control::roles::no_predefined_sql(&role));
+        self.sql(&endpoint, &sql)?.ok_or_else(|| Error::Link(format!("postgres {ref}'s endpoint is gone")))?;
         let parts = BTreeMap::from([
             ("role_url".to_string(), Value::new(url)),
             ("role_user".to_string(), Value::new(role.clone())),
@@ -1514,7 +1564,7 @@ impl LinkProvider for Postgres {
             Held::Role(role, endpoint) => (role, endpoint),
         };
         let at = chrono::DateTime::from_timestamp_millis(until + 5 * 60_000).ok_or_else(|| Error::BadRequest("a time out of range".into()))?.to_rfc3339();
-        self.0.call(Method::POST, &format!("/v1/endpoints/{}/query", enc(endpoint)), Some(json!({ "sql": format!("{CATALOG_ONLY} ALTER ROLE {role} VALID UNTIL '{at}'") }))).map(|_| ())
+        self.sql(endpoint, &format!("{CATALOG_ONLY} ALTER ROLE {role} VALID UNTIL '{at}'"))?.map(drop).ok_or_else(|| Error::Link(format!("postgres {ref}: the lease's endpoint is gone, and its role with it")))
     }
     /// Ends the role's sessions and drops it. What it made (tables from a migration) is given to
     /// the database's owner role first, so revoking a credential never drops data. Never to the
@@ -1538,7 +1588,8 @@ impl LinkProvider for Postgres {
              SELECT pg_terminate_backend(pid) FROM pg_stat_activity WHERE usename = '{role}'; \
              DO $$ BEGIN IF EXISTS (SELECT 1 FROM pg_roles WHERE rolname = '{role}') THEN {OWNER_ROLE} EXECUTE 'REASSIGN OWNED BY {role} TO roll_owner'; EXECUTE 'DROP OWNED BY {role}'; EXECUTE 'DROP ROLE {role}'; END IF; END $$;"
         );
-        self.0.call(Method::POST, &format!("/v1/endpoints/{}/query", enc(endpoint)), Some(json!({ "sql": sql }))).map(|_| false)
+        // An endpoint that's gone took the role with it.
+        self.sql(endpoint, &sql).map(|rows| rows.is_none())
     }
     /// A new password for the link's branch's own role, which `url`, `user` and `password` then
     /// read, asked as the caller (roll-access decides it on the product, as their own request).
@@ -3252,7 +3303,9 @@ impl apps_control::integrations::SecretSource for ForApps {
             let person = accounts.person(&user).map_err(|e| anyhow::anyhow!("{e}"))?.ok_or_else(|| anyhow::anyhow!("{user} can no longer sign in"))?;
             let deploys = person.admin || {
                 let grant = access.session_grant(&user, None).map_err(|e| anyhow::anyhow!("{e}"))?;
-                grant.allows(&apps_control::gate_resource(&project, Some(&service), &env, false), roll_auth::scope::Action::Deploy) == roll_auth::scope::Outcome::Allow
+                // Its protection as roll apps says it (rolld's resolver asks `Apps::env_protected`).
+                let protected = access.resolvers.protected("apps", &service, &env);
+                grant.allows(&apps_control::gate_resource(&project, Some(&service), &env, false, protected), roll_auth::scope::Action::Deploy) == roll_auth::scope::Outcome::Allow
             };
             // As their request would be: a signed-in person, their session's grant built now. No
             // session is behind it (they set it before roll apps bound references), so step-up
@@ -4477,7 +4530,7 @@ mod tests {
         let opts = roll_secrets::Options {
             keyring: Ok(roll_secrets::Keyring::new(&"k".repeat(32), None).unwrap()),
             key_source: roll_secrets::KeySource::Env,
-            links: super::links(super::Api::default(), None, None),
+            links: super::links(super::Api::default(), None, None, None),
             syncs: Default::default(),
             open: true,
             trust_forwarded_for: false,
@@ -4657,7 +4710,7 @@ mod tests {
         let opts = roll_secrets::Options {
             keyring: Ok(roll_secrets::Keyring::new(&"k".repeat(32), None).unwrap()),
             key_source: roll_secrets::KeySource::Env,
-            links: super::links(api, None, None),
+            links: super::links(api, None, None, None),
             syncs: Default::default(),
             open: true,
             trust_forwarded_for: false,
@@ -5475,74 +5528,5 @@ mod tests {
         assert!(roll_secrets::Keyring::new(&key, None).is_ok());
         let wrong = kms.unwrap(&b64(b"other"), roll_secrets_wrap::DEPLOYMENT_KEY).await.unwrap_err();
         assert_eq!(wrong, "KMS couldn't decrypt the deployment key: InvalidCiphertextException");
-    }
-}
-
-/// A person's profile secrets for roll code (docs/code/bots.md §7.9): the person's own workspace
-/// project that holds them, made on first use in their namespace and kept by id, and whether a key
-/// is there. roll code never reads or writes a value through it.
-pub struct ProfileFor {
-    pub secrets: ForCode,
-    pub accounts: Arc<roll_accounts::Accounts>,
-}
-
-/// A project is the person's profile's only while it's in their namespace and they're its only
-/// member.
-fn profile_alone(ws: &roll_workspace::Workspace, project: &roll_workspace::Project, user: &str) -> anyhow::Result<bool> {
-    let members = ws.members(roll_workspace::Scope::All, &project.id, false)?;
-    Ok(project.owner == user && members.iter().all(|m| m.user == user))
-}
-
-#[async_trait::async_trait]
-impl code_control::ProfileSecrets for ProfileFor {
-    async fn ensure_project(&self, person: &str, known: Option<&str>, environment: &str) -> anyhow::Result<String> {
-        let (secrets, ws) = self.secrets.0.get().cloned().ok_or_else(|| anyhow::anyhow!("roll secrets is starting"))?;
-        let (accounts, person, known, environment) = (self.accounts.clone(), person.to_string(), known.map(str::to_string), environment.to_string());
-        tokio::task::spawn_blocking(move || -> anyhow::Result<String> {
-            let user = accounts.user_of_code_owner(&person)?.ok_or_else(|| code_control::Refused("this person has no account to keep a project in".into()))?;
-            let ensure_env = |id: &str| -> anyhow::Result<()> {
-                let e = roll_secrets::Ensure { name: Some("Profile".into()), ..Default::default() };
-                secrets.ensure_environment(id, &environment, e, &roll_secrets::Caller::operator())?;
-                Ok(())
-            };
-            if let Some(id) = known {
-                match ws.get(roll_workspace::Scope::All, &id) {
-                    Ok(p) if profile_alone(&ws, &p, &user)? => {
-                        ensure_env(&p.id)?;
-                        return Ok(p.id);
-                    }
-                    Ok(_) => return Err(code_control::Refused(format!("{id} isn't yours alone any more (another member or owner): nothing is written into it")).into()),
-                    Err(roll_workspace::Error::NotFound(_)) => {}
-                    Err(e) => return Err(e.into()),
-                }
-            }
-            for n in 1..=20 {
-                let name = if n == 1 { "profile".to_string() } else { format!("profile-{n}") };
-                match ws.create(&user, &name, "Your own profile's secrets: what you asked your bots to keep.", None) {
-                    Ok(p) => {
-                        ensure_env(&p.id)?;
-                        return Ok(p.id);
-                    }
-                    Err(roll_workspace::Error::Conflict(_)) => continue,
-                    Err(e) => return Err(e.into()),
-                }
-            }
-            anyhow::bail!("no free name for a profile project")
-        })
-        .await?
-    }
-
-    async fn has_key(&self, project: &str, environment: &str, key: &str) -> anyhow::Result<bool> {
-        let (secrets, _) = self.secrets.0.get().cloned().ok_or_else(|| anyhow::anyhow!("roll secrets is starting"))?;
-        let (project, environment, key) = (project.to_string(), environment.to_string(), key.to_string());
-        tokio::task::spawn_blocking(move || -> anyhow::Result<bool> {
-            let op = roll_secrets::Caller::operator();
-            if !secrets.environments(&project, &op)?.iter().any(|e| e.slug == environment) {
-                return Ok(false);
-            }
-            let missing = secrets.keys_missing(&project, std::slice::from_ref(&key))?;
-            Ok(!missing.iter().any(|(k, envs)| *k == key && envs.contains(&environment)))
-        })
-        .await?
     }
 }

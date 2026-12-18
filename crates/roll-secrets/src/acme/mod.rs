@@ -909,14 +909,18 @@ impl Secrets {
             self.device_asked(req.ca, ip)?;
         }
         // A device an account with a binding orders, not due another certificate: refused now,
-        // not after it attested. Never for one without a binding: that would tell anyone which
-        // devices have certificates here, as reading the inventory would.
+        // not after it attested, but only as rate limited, and when to try again to the hour: why
+        // (its certificate's serial, when it was issued) is said only once the device's hardware
+        // attested it, since any account with a binding may order any serial. Never for one
+        // without a binding: that would tell anyone which devices have certificates here, as
+        // reading the inventory would.
         if !live.device_only()
             && let Some((_, value)) = ids.iter().find(|(k, _)| k == PERMANENT_IDENTIFIER)
         {
             let (d, now) = (devices::device_key(value).map_err(Problem::malformed)?, self.db.now_ms()?);
-            if let Some(not) = self.db.read(|c| devices::due(c, req.ca, &d, now))? {
-                return Err(Problem::not_due(not, now));
+            if let Some((_, at)) = self.db.read(|c| devices::due(c, req.ca, &d, now))? {
+                let hour = (at + HOUR_MS - 1) / HOUR_MS * HOUR_MS;
+                return Err(Problem::not_due(("this device isn't due another certificate yet: try again later".into(), hour), now));
             }
         }
         if devices == 0 && !live.pre_authorize && self.acme.checks.get().is_none() {
