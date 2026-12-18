@@ -23,7 +23,6 @@ import { useMarkActions } from "./mark-state";
 import { confirmAction } from "@/components/confirm-dialog";
 import { usePollLoop } from "@/lib/use-poll-loop";
 import { SqlConsole, type SqlExample } from "./sql-console";
-import { ProjectSelect, useProjectChoice } from "./workspace/project-select";
 import { PG_SNIPPET_LABEL, PG_SNIPPETS, pgSnippet, type PgSnippet } from "@/lib/pg-snippets";
 
 const POLL_MS = 2500;
@@ -139,9 +138,9 @@ export function Databases() {
           health={health}
           busy={busy === "create"}
           onCancel={() => setCreating(false)}
-          onCreate={(name, v, inProject) =>
+          onCreate={(name, v) =>
             run("create", async () => {
-              const p = await api.createProject(name, v, inProject || undefined);
+              const p = await api.createProject(name, v);
               setProjectId(p.id);
               setBranchId(null);
               setCreating(false);
@@ -251,18 +250,17 @@ function CreateDatabase({
 }: {
   health: Health;
   busy: boolean;
-  onCreate: (name: string, version: number, project: string) => void;
+  onCreate: (name: string, version: number) => void;
   onCancel: () => void;
 }) {
   const [name, setName] = useState("");
   const [version, setVersion] = useState(health.default_pg_version);
-  const [project, setProject] = useProjectChoice();
   return (
     <form
       className="rise mt-6 flex flex-wrap items-center gap-2 rounded-2xl border border-line bg-panel p-4"
       onSubmit={(e) => {
         e.preventDefault();
-        if (name.trim()) onCreate(name.trim(), version, project);
+        if (name.trim()) onCreate(name.trim(), version);
       }}
     >
       <input
@@ -272,7 +270,6 @@ function CreateDatabase({
         placeholder="Database name"
         className={`${input} min-w-0 flex-1`}
       />
-      <ProjectSelect value={project} onChange={setProject} />
       <select value={version} onChange={(e) => setVersion(Number(e.target.value))} aria-label="Postgres version" className={input}>
         {health.pg_versions.map((v) => (
           <option key={v} value={v}>

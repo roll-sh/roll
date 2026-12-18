@@ -1064,19 +1064,7 @@ async fn run_with(mut args: Args) -> anyhow::Result<()> {
     // Its tokens are roll-access's: grants for syncs a token made, workload tokens for identities.
     // Gateways into private networks: their links follow leases on the node's cluster.
     let gateways = secrets::gateway::Gateways::new(cluster.clone(), access.clone() as std::sync::Arc<dyn roll_auth::Grants>, args.code_webhook_allow_private.unwrap_or(!auth.enforcing()));
-    // A Postgres project in a workspace project (its home, a canvas, a service's link) has
-    // members, and a project admin holds its owner role: the operator's SQL there never runs as
-    // the superuser (docs/members.md). Links are roll apps' to say: on this node it says; on a
-    // fleet node without it nobody here can, which counts as linked; alone, nothing links one.
-    if let Some(pg) = &postgres {
-        let (here, alone) = (apps.as_ref().map(|a| a.apps.clone()), cluster.backend_name() == "memory");
-        pg.control.set_homed(workspace::postgres_homed(workspace.clone(), move |id| match &here {
-            Some(a) => a.store.linking(apps_control::model::LinkKind::Postgres, id).ok().map(|s| !s.is_empty()),
-            None if alone => Some(false),
-            None => None,
-        }));
-    }
-    let secrets = secrets::open(&args, &home, workspace.clone(), !auth.enforcing(), products_api.clone(), access.clone(), people, gateways.clone(), cluster.clone(), apps.as_ref().map_or_else(|| secrets::AppsAt::Not(cluster.clone()), |a| secrets::AppsAt::Here(a.apps.clone())), postgres.as_ref().map(|p| secrets::pg_sql(p.control.clone())))?;
+    let secrets = secrets::open(&args, &home, workspace.clone(), !auth.enforcing(), products_api.clone(), access.clone(), people, gateways.clone(), cluster.clone(), apps.as_ref().map_or_else(|| secrets::AppsAt::Not(cluster.clone()), |a| secrets::AppsAt::Here(a.apps.clone())))?;
     // What canvases, homes and roll secrets' links kept of search clusters from before is put
     // right (docs/search/architecture.md, "Who sees a cluster"): the canvases first, before the
     // API listens (below), so no request acts on a home from before; then the links, which look
