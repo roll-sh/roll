@@ -1917,7 +1917,8 @@ mod tests {
             true
         };
         for tid in [false, true] {
-            let hdr = |i: u8| if tid { vec![ROW_HEADER_TID, 5 + i, 1, 2] } else { vec![ROW_HEADER, 5 + i] };
+            // (A TID's block and offset as `stored` writes them from the xmin.)
+            let hdr = |i: u8| if tid { vec![ROW_HEADER_TID, 5 + i, (5 + i) / 3, 5 + i] } else { vec![ROW_HEADER, 5 + i] };
             let rows: Vec<Vec<u8>> = (0..8).map(|i| make(&hdr(i), &[3], &vals(i))).collect();
             let i = 3u8;
             assert_eq!(rows[i as usize], stored(&[Value::Int4(3), Value::Text("t3".into()), num("3.5")], tid, 8));
