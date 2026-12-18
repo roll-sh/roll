@@ -315,11 +315,28 @@ export function httpServices(
         .filter((p) => p.repos.length > 0);
     },
     createProject: api.createProject,
+    // The owner's one GitHub connection first (everyone in it imports through it); a person's own
+    // authorization only where the owner has none (docs/code/http-api.md, "GitHub").
     github: {
-      me: async (owner) => (await code()).githubMe(owner),
-      connect: async (owner, returnTo) => (await code()).githubAuthorize(owner, returnTo),
+      me: async (owner) => {
+        const c = await code();
+        const own = await c.ownerGithub(owner).catch(() => null);
+        if (own && own.connections.length > 0) return { connected: true, enabled: true, login: own.connections.map((x) => x.account).join(", "), id: 0, avatar_url: null, expires_at: null };
+        const me = await c.githubMe(owner).catch(() => null);
+        if (me?.connected) return me;
+        return { connected: false, enabled: !!own?.connect || !!me?.enabled };
+      },
+      connect: async (owner, returnTo) => {
+        const c = await code();
+        const own = await c.ownerGithub(owner).catch(() => null);
+        return own?.can_manage && own.connect ? c.ownerGithubConnect(owner, returnTo) : c.githubAuthorize(owner, returnTo);
+      },
       disconnect: async (owner) => (await code()).githubDisconnect(owner),
-      repos: async (owner, q) => (await code()).githubRepos(owner, q),
+      repos: async (owner, q) => {
+        const c = await code();
+        const own = await c.ownerGithub(owner).catch(() => null);
+        return own && own.connections.length > 0 ? c.ownerGithubRepos(owner, q) : c.githubRepos(owner, q);
+      },
       import: async (owner, r, progress) => {
         const codeApi = await code();
         const repo = await codeApi.createRepo({

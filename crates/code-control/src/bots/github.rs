@@ -64,6 +64,9 @@ struct Using {
 
 /// The caller's own turn, when it may use GitHub now (read on this request).
 fn using(code: &Code, caller: &Caller, owner: &str, handle: &str) -> Result<Using> {
+    if code.github_hub().is_none() {
+        return Err(Error::NotFound("GitHub (roll's App isn't configured)".into()));
+    }
     let Some(me) = caller.bot() else {
         return Err(refuse("not_a_bot", "These are a bot's: a person lists an owner's GitHub repositories with GET /v1/code/owners/{owner}/github/repos.".into()));
     };

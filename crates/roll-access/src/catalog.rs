@@ -3090,6 +3090,14 @@ static ROWS: &[Row] = &[
     row("POST", "/v1/code/github/me/authorize", "code", ADMIN, Tgt::Product),
     row("POST", "/v1/code/github/me/install", "code", ADMIN, Tgt::Product),
     row("GET", "/v1/code/github/me/repos", "code", R, Tgt::Product),
+    // An owner's one GitHub connection (an installation of roll's App bound to it; roll code checks
+    // who's in the owner): what it is and what it reaches are its members' reads; connecting,
+    // binding and disconnecting it are its admins', and the connect trip is OAuth: admin.
+    row("GET", "/v1/code/owners/{owner}/github", "code", R, Tgt::Product),
+    row("GET", "/v1/code/owners/{owner}/github/repos", "code", R, Tgt::Product),
+    row("POST", "/v1/code/owners/{owner}/github/connect", "code", ADMIN, Tgt::Product),
+    row("POST", "/v1/code/owners/{owner}/github/bind", "code", ADMIN, Tgt::Product),
+    row("DELETE", "/v1/code/owners/{owner}/github/{installation}", "code", ADMIN, Tgt::Product),
     // git smart HTTP with a scoped token (Basic: any user name, the token as password).
     row("GET", "/git/{owner}/{repo}/info/refs", "code", R, one(REPO, "git-repo")),
     row("POST", "/git/{owner}/{repo}/git-upload-pack", "code", R, one(REPO, "git-repo")),

@@ -96,6 +96,11 @@ GET /v1/code/hosts                                                              
 POST /v1/code/hosts/hooks/{repo}                                                a host's own deliveries, verified with the repo's secret
 POST /v1/code/owners/{owner}/ci/runners                                         a credential: the runner's token is answered once
 DELETE /v1/code/owners/{owner}/ci/runners/{runner}                              a person's: revoking a machine that runs the owner's code
+GET /v1/code/owners/{owner}/github                                              no tool yet: an owner's GitHub connection, shown in its settings (bots use list_github_repos)
+GET /v1/code/owners/{owner}/github/repos                                        no tool yet: the import picker for people (bots use list_github_repos)
+POST /v1/code/owners/{owner}/github/connect                                     a person's: binding GitHub is OAuth in a browser, as an admin of the GitHub account
+POST /v1/code/owners/{owner}/github/bind                                        a person's: which installation serves an owner is its admins' call
+DELETE /v1/code/owners/{owner}/github/{installation}                            a person's: disconnecting an owner's GitHub is its admins' call
 GET /v1/code/owners/{owner}/hosts                                               a person's: an owner's host connections (their tokens)
 POST /v1/code/owners/{owner}/hosts                                              a credential: a host token, a person's to give
 DELETE /v1/code/owners/{owner}/hosts/{id}                                       a person's: an owner's host connections (their tokens)

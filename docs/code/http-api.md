@@ -2960,24 +2960,58 @@ GET  /v1/code/github/setup?installation_id&setup_action&state   no caller: the A
                                  callback's): the one its state names, with this browser's cookie, else this browser's newest (an
                                  installation's own settings page drops the state); single-use. github=installed, or github=requested
                                  (setup_action=request: an organisation's owners approve it). No trip: {web}/dashboard/code?github=installed.
-                                 Nothing is kept: the person's own token says what the App reaches.
+                                 A bind trip (below) back with installation_id goes on to GitHub's authorize page (302, a new state for
+                                 the same browser's trip, now naming the installation), whose callback binds it. Nothing is kept here.
 
-# A person's own GitHub authorization, per roll owner: the owner's own sign-in or token, or the
-# admin (Code::manages); 401 anonymous, 403 agent tokens, review apps and other owners, 404 no
+# An owner's one GitHub connection: installations of roll's App bound to a roll owner (a person's own
+# or an org; github/bindings.rs). Once bound, everything in that owner uses the installation's own
+# token: its members list and import, its bots (docs/code/bots.md §4.6), mirrors, sync, webhooks and
+# checks. Nobody connects GitHub as themselves. An installation binds to at most one owner.
+# Reads: anyone in the owner (Code::repo_permission: its members, its managers, the operator), 404
+# to anyone else, 401 anonymous. Writes: who manages the owner (Code::manages), 403 otherwise.
+GitHubConnection = {installation_id, account /* the GitHub user or organisation */, account_type: "User" | "Organization" | null,
+                    repositories: number | null /* what it reaches now; null when GitHub didn't say */, suspended: boolean,
+                    manage_url: string /* GitHub's page for the installation */, bound_by: string /* a person's name, "admin" or "migration" */, bound_at}
+GET    /v1/code/owners/{owner}/github → {configured /* roll's App */, connect /* people can connect it from roll (the App's client id
+                                 and secret, and ROLL_SECRET_KEY) */, can_manage, can_import /* write on the owner's repos, not an agent's token */,
+                                 connections: GitHubConnection[], pending: [{installation_id, account, account_type}] /* the caller's own
+                                 verified picks (a manager), 10 minutes */, waiting: [{bot, bot_owner, since}] /* bots waiting for the owner's
+                                 admins to install roll's App: the owner's one ask */, install_url: string | null}
+GET    /v1/code/owners/{owner}/github/repos?q= → {installations: [{id, account, account_type}], repos: [{owner, name, full_name, private,
+                                 default_branch, pushed_at: number | null, installation_id, can_import, connected_repo: "owner/name" | null
+                                 /* only when the caller reads it */}], install_url, truncated /* over 1,000 rows */}
+                                 GitHub's /installation/repositories with each bound installation's own token, newest push first, q a
+                                 case-insensitive substring of full_name. Only the owner's own bindings are read: never another owner's
+                                 installations. A suspended or uninstalled one is left out; 503 GitHub's rate limit or GitHub down.
+POST   /v1/code/owners/{owner}/github/connect {return_to, installation_id?} → {url}   /* GitHub's authorize URL; the roll_github_oauth cookie
+                                 as for …/me/authorize */ who manages the owner; 404 without the App's client id and secret or ROLL_SECRET_KEY
+                                 (then the operator binds with …/bind). The callback uses the person's user token once, never keeps it, and
+                                 revokes it at GitHub; it binds an installation that's in their /user/installations, not suspended, and theirs:
+                                 a User account's whose id is theirs, or an Organization they're an active admin of
+                                 (/user/memberships/orgs/{org} role admin). Then 302 to return_to with github=connected (bound, or already
+                                 bound here), github=pick (several: they're `pending`, bind one), or github=error&reason=not_admin |
+                                 bound_elsewhere (bound to another owner they don't manage) | not_installed (the installation named isn't
+                                 theirs) | github | state. Installed nowhere they administer (none named): on to GitHub's install page, then
+                                 back through the setup URL and authorize again with the new installation.
+POST   /v1/code/owners/{owner}/github/bind {installation_id} → the owner's GET answer   the operator binds any installation
+                                 of the App (404 one GitHub doesn't know) and may move one; a manager binds one of their own `pending` (403
+                                 `not_verified` otherwise). 409 `bound_elsewhere`: bound to another owner, unless the caller manages that one
+                                 too (it moves). Audited in the owner's audit log (`github.bound`, `github.moved_away`).
+DELETE /v1/code/owners/{owner}/github/{installation_id} → 204   the binding goes (audited `github.unbound`); repos connected through it
+                                 stay connected, and it no longer lists or imports for the owner. 404 one not bound to this owner.
+
+# The fallback for installations no owner is bound to: a person's own GitHub authorization, per
+# roll owner (an owner with a binding needs none of it; bots never use it). The owner's own sign-in
+# or token, or the admin (Code::manages); 401 anonymous, 403 agent tokens, review apps and other owners, 404 no
 # such owner, 400 no `owner`. Without the App's client id and secret or ROLL_SECRET_KEY, `me`
 # answers {connected: false, enabled: false} and the rest are 404.
 GET    /v1/code/github/me?owner= → {connected: false, enabled: boolean}
                                  | {connected: true, enabled: true, login, id, avatar_url: string | null,
                                     expires_at: number | null /* unix s: the refresh token's expiry (it lapses unless used); null: never */}
-POST   /v1/code/github/me/authorize {owner, return_to, request?} → {url}   /* GitHub's authorize URL (client_id, state, redirect_uri={api}/v1/code/github/callback) */
-                                 `request`: a bot's `github` card the trip answers (docs/code/bots.md §4.6): an open one for `owner`'s own person
-                                 (404 otherwise), only from that person's own signed-in session (403 `not_your_signin` for the admin, the
-                                 operator or any token). Coming back with roll's state verified (a token kept, or an install through the
-                                 setup URL) answers it as them and queues the bot's next turn in one write; a way back without the state
-                                 answers nothing.
+POST   /v1/code/github/me/authorize {owner, return_to} → {url}   /* GitHub's authorize URL (client_id, state, redirect_uri={api}/v1/code/github/callback) */
                                  also sets the cookie roll_github_oauth (HttpOnly, SameSite=Lax, Secure on https, Path=/v1/code/github, 10 min);
                                  send it with credentials. 400 a return_to that isn't a dashboard path (/…, not //… or /\…)
-POST   /v1/code/github/me/install {owner, return_to, request?} → {url}   /* GitHub's install page ({web}/apps/{slug}/installations/new?state=…): install the
+POST   /v1/code/github/me/install {owner, return_to} → {url}   /* GitHub's install page ({web}/apps/{slug}/installations/new?state=…): install the
                                  App, or change what an installation reaches; back through the setup URL to return_to */
                                  the same cookie and trip as authorize; needs only the App (404 without it), not its client id and secret. Same callers.
 GET    /v1/code/github/callback?code=&state=   no caller: GitHub's redirect. The state is single-use, lives 10 minutes and must come with the
@@ -3000,8 +3034,16 @@ GET    /v1/code/github/me/repos?owner=&q= → {installations: [{id, account, acc
 DELETE /v1/code/github/me?owner= → 204   forgets the tokens at once and revokes them at GitHub (best effort, in the background)
 ```
 
-Importing with a person's authorization: `POST /v1/code/repos` with `source: {github:
-{installation_id, owner, repo}}` from someone who manages `owner` (not an agent's token) checks,
+Importing: `POST /v1/code/repos` with `source: {github: {installation_id, owner, repo}}`.
+- An installation bound to `owner`: anyone with write on the owner's repos (not an agent's or a
+  bot's own token: a bot asks its person, docs/code/bots.md §4.6). The installation's token decides
+  what's there: a repository it doesn't reach is 404. GitHub's privacy is kept unless `visibility`
+  says otherwise.
+- An installation bound to another owner: 403, whoever asks (the operator excepted).
+- One bound to nobody: the operator's token, or the fallback below.
+
+The fallback, from someone who manages `owner` (not an agent's token) for an unbound installation,
+checks,
 with the owner's stored token, that GitHub shows them the repository with push access (`GET
 /repos/{o}/{r}`) and that `installation_id` is one of their `/user/installations`; otherwise 403
 saying to connect GitHub. A 401 at GitHub renews the token once with its refresh token (one renewal
@@ -3019,10 +3061,16 @@ authorize answer.
 
 `Repo.github` also has `remote_head` (GitHub's default branch as last seen), `connected` (it's
 `false` once the App loses access) and `private` (whether the GitHub repository is private, as
-connecting and each delivery about it last said; absent on links from before it was kept). With `ROLL_CODE_TOKEN` set, listing installations and
-connecting a repository need the admin token: an installation isn't tied to a roll owner, so an
-owner token could otherwise import another account's repositories. People import through their
-own GitHub authorization instead (above).
+connecting and each delivery about it last said; absent on links from before it was kept). With `ROLL_CODE_TOKEN` set, listing every
+installation (`GET /v1/code/github/installations`) needs the admin token: installations span
+tenants. An owner's own are its bindings (above).
+
+Bindings are kept in control.db (`github_bindings`: installation_id → owner_id, account, bound_by,
+bound_at). An `installation` webhook with `deleted` drops the binding. When an installation is
+bound, the owner's repos of its account that lost their installation (uninstalled, then installed
+again under a new id) are connected through the new one. At start, an installation whose connected
+repos all belong to one owner is bound to it (`bound_by: "migration"`); one whose repos belong to
+several owners stays unbound until an admin binds it.
 
 ## CORS
 

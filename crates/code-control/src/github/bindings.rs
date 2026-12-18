@@ -87,13 +87,20 @@ fn binding_row(r: &code_sql::Row<'_>) -> code_sql::Result<Binding> {
 
 const COLS: &str = "installation_id, account, account_type, bound_by, bound_at";
 
-/// The owner `installation` is bound to, if any.
+/// The owner `installation` is bound to, if any (none without the App: its tables are made when
+/// it's enabled).
 pub(crate) fn bound_to(code: &Code, installation: u64) -> Result<Option<String>> {
+    if code.github_hub().is_none() {
+        return Ok(None);
+    }
     Ok(code.db.sql().query_row("SELECT owner_id FROM github_bindings WHERE installation_id = ?", [installation as i64], |r| r.get(0)).optional()?)
 }
 
 /// The owner's bindings, oldest first.
 pub(crate) fn of_owner(code: &Code, owner_id: &str) -> Result<Vec<Binding>> {
+    if code.github_hub().is_none() {
+        return Ok(Vec::new());
+    }
     Ok(code.db.sql().query(&format!("SELECT {COLS} FROM github_bindings WHERE owner_id = ? ORDER BY bound_at, installation_id"), [owner_id], binding_row)?)
 }
 
@@ -206,7 +213,7 @@ pub(crate) fn uninstalled(code: &Code, installation: u64) -> Result<()> {
 /// Bindings for what was connected before there were any: an installation whose connected repos
 /// all belong to one owner is bound to it (`bound_by` `migration`). One whose repos belong to
 /// several owners stays unbound: an admin of the right one binds it. Idempotent.
-pub(crate) fn migrate(code: &Code) -> Result<usize> {
+pub fn migrate(code: &Code) -> Result<usize> {
     use std::collections::{BTreeMap, BTreeSet};
     let mut owners: BTreeMap<u64, (BTreeSet<String>, String)> = BTreeMap::new();
     for r in super::linked_repos(code)? {
@@ -487,6 +494,9 @@ pub async fn bind_route(code: &Arc<Code>, caller: &Caller, owner: &str, body: &V
 /// repos connected through it stay connected, and members can no longer list or import through it.
 pub async fn unbind(code: &Code, caller: &Caller, owner: &str, installation: u64) -> Result<()> {
     let o = managed(code, caller, owner)?;
+    if code.github_hub().is_none() {
+        return Err(Error::NotFound("GitHub (roll's App isn't configured)".into()));
+    }
     let by = by_of(caller);
     let gone = code.db.write(|db| {
         let n = db.execute("DELETE FROM github_bindings WHERE installation_id = ? AND owner_id = ?", params![installation as i64, o.id])?;
