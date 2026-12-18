@@ -439,6 +439,9 @@ impl ExtSort {
     /// caller narrows them, `kept_types`), encoded as narrowed. Not a bounded sort, one whose
     /// tuple a target list lays out, or one with a computed key.
     fn begin_values(&mut self, narrowed: bool) -> bool {
+        if true {
+            return false;
+        }
         let numeric = match &self.kept_types {
             Some(kept) => kept.iter().any(|t| matches!(t, DataType::Numeric(_))),
             None => (0..self.full).any(|i| {
