@@ -74,6 +74,10 @@ type Client struct {
 	cache   map[string]cached
 	// noDelta: a rolld without `…/values/delta`; reads are full (conditional, with CacheTTL).
 	noDelta atomic.Bool
+	// seq is read-your-writes across regions (docs/secrets/multi-region.md, 4.8): the newest
+	// `X-Roll-Seq` an answer carried, sent back as `X-Roll-Min-Seq`, so a read region never answers
+	// older than what this client wrote or read.
+	seq atomic.Uint64
 }
 
 // cached is a Values answer kept by CacheTTL, with its digest and stamps, and when it was asked.
@@ -245,9 +249,15 @@ func (c *Client) do(req *http.Request) (*http.Response, error) {
 		tries = 2
 	}
 	read := req.Method == http.MethodGet
+	if s := c.seq.Load(); s != 0 {
+		req.Header.Set("X-Roll-Min-Seq", strconv.FormatUint(s, 10))
+	}
 	for n := 0; ; n++ {
 		last := !read || n >= tries
 		res, err := h.Do(req)
+		if err == nil {
+			c.saw(res.Header.Get("X-Roll-Seq"))
+		}
 		switch {
 		case err != nil && req.Context().Err() != nil:
 			return nil, err
@@ -277,6 +287,24 @@ func (c *Client) do(req *http.Request) (*http.Response, error) {
 		case <-time.After(wait):
 		case <-req.Context().Done():
 			return nil, req.Context().Err()
+		}
+	}
+}
+
+// saw keeps an answer's `X-Roll-Seq` when it's newer: one decimal number of 1 to 20 digits, as rolld
+// takes it back; anything else is ignored.
+func (c *Client) saw(h string) {
+	if len(h) == 0 || len(h) > 20 || strings.TrimLeft(h, "0123456789") != "" {
+		return
+	}
+	s, err := strconv.ParseUint(h, 10, 64)
+	if err != nil {
+		return
+	}
+	for {
+		old := c.seq.Load()
+		if s <= old || c.seq.CompareAndSwap(old, s) {
+			return
 		}
 	}
 }

@@ -50,11 +50,14 @@ CREATE TABLE IF NOT EXISTS person_profile (
     confirmed_at INTEGER
 );
 CREATE INDEX IF NOT EXISTS person_profile_person ON person_profile (person, kind, created_at);
--- `secrets_project`: the roll secrets project of their profile's secrets, by id (never by name).
+-- `secrets_project`: the roll secrets project of their profile's secrets, by id (never by name);
+-- `secrets_claim`, `secrets_claim_at`: who's making it now, so two first cards make one.
 CREATE TABLE IF NOT EXISTS person_profile_settings (
     person TEXT PRIMARY KEY,
     other_bots INTEGER NOT NULL DEFAULT 1,
     secrets_project TEXT,
+    secrets_claim TEXT,
+    secrets_claim_at INTEGER,
     updated_at INTEGER NOT NULL
 );
 "#;
@@ -65,6 +68,12 @@ pub(crate) const TEXT_MAX: usize = 2 << 10;
 pub(crate) const ENTRIES: i64 = 200;
 /// The most of a person's preferences a turn loads.
 pub(crate) const LOAD_MAX: usize = 8 << 10;
+/// The most bot-written entries a person has waiting for their yes (429 `too_many_pending`).
+pub(crate) const PENDING_MAX: i64 = 20;
+/// The most open profile cards (confirm and secret) a person has (429 `too_many_cards`).
+pub(crate) const CARDS_MAX: i64 = 10;
+/// How long a claim to make a person's profile project holds before another call may take it.
+const CLAIM_S: i64 = 60;
 /// The longest secret's name a bot may ask for.
 pub(crate) const SECRET_NAME_MAX: usize = 64;
 /// The environment of the person's profile project that holds their profile's secrets.
@@ -155,12 +164,16 @@ fn body_text(b: &Value) -> Result<String> {
 }
 
 /// Inside a write: a new entry, once forgotten ones past their week are gone and the person has
-/// room (429 `profile_full`).
+/// room: their own entries count toward [`ENTRIES`] (429 `profile_full`), a bot's pending ones
+/// toward [`PENDING_MAX`] apart (429 `too_many_pending`), so a bot never crowds out the person.
 fn insert(c: &code_sql::Conn<'_>, id: &str, person: &str, kind: &str, text: &str, source: &Value, pending: bool) -> Result<()> {
     let t = now();
     c.execute("DELETE FROM person_profile WHERE person = ? AND forgotten_at IS NOT NULL AND forgotten_at < ?", params![person, t - FORGOTTEN_KEPT_S])?;
-    let n: i64 = c.query_row("SELECT COUNT(*) FROM person_profile WHERE person = ?", [person], |r| r.get(0))?;
-    if n >= ENTRIES {
+    let n: i64 = c.query_row("SELECT COUNT(*) FROM person_profile WHERE person = ? AND pending = ?", params![person, pending as i64], |r| r.get(0))?;
+    if pending && n >= PENDING_MAX {
+        return Err(Error::Coded(429, "too_many_pending", format!("The profile has {PENDING_MAX} entries waiting for its person's yes: they answer those first ({PAGE}).")));
+    }
+    if !pending && n >= ENTRIES {
         return Err(Error::Coded(429, "profile_full", format!("A profile keeps at most {ENTRIES} entries: forget some first ({PAGE}).")));
     }
     c.execute(
@@ -173,6 +186,19 @@ fn insert(c: &code_sql::Conn<'_>, id: &str, person: &str, kind: &str, text: &str
 /// The key of an entry's confirmation card.
 fn confirm_key(id: &str) -> String {
     format!("profile_confirm:{id}")
+}
+
+/// 429 `too_many_cards` when the person already has [`CARDS_MAX`] profile cards open.
+fn room_for_card(code: &Code, person: &str) -> Result<()> {
+    let open: i64 = code.db.sql().query_row(
+        "SELECT COUNT(*) FROM bot_requests WHERE for_user = ? AND state = 'open' AND (key LIKE 'profile_confirm:%' OR key LIKE 'profile_secret:%')",
+        [person],
+        |r| r.get(0),
+    )?;
+    if open >= CARDS_MAX {
+        return Err(Error::Coded(429, "too_many_cards", format!("Your person has {CARDS_MAX} profile cards waiting: they answer those first.")));
+    }
+    Ok(())
 }
 
 /// An entry's open confirmation card withdrawn (it was confirmed elsewhere, deleted or undone).
@@ -398,6 +424,7 @@ async fn bot_save(State(code): S, caller: Caller, headers: HeaderMap, Path((owne
         return secret_card(&code, me, &p, &turn, &b).await;
     }
     let text = body_text(&b)?;
+    room_for_card(&code, &p)?;
     let id = new_id("ppf");
     let acting = super::manage::turn_acting(&code, &me.bot, &turn)?.ok_or_else(|| Error::Forbidden("This token's turn is gone.".into()))?;
     let action = code.db.sql().write(|c| -> Result<String> {
@@ -435,18 +462,9 @@ fn secret_name(b: &Value) -> Result<String> {
 /// they set the value themselves, and the card is `saved` only once it's there ([`check_saved`]).
 async fn secret_card(code: &Code, me: &BotCaller, person: &str, turn: &str, b: &Value) -> Result<(StatusCode, Json<Value>)> {
     let name = secret_name(b)?;
+    room_for_card(code, person)?;
     let backend = code.profile_secrets().ok_or_else(|| Error::Coded(409, "no_secrets", "roll secrets isn't on this server: a secret can't be kept in a profile here.".into()))?;
-    let known = secrets_project(code, person);
-    let project = backend.ensure_project(person, known.as_deref(), SECRETS_ENV).await.map_err(|e| match e.downcast_ref::<crate::Refused>() {
-        Some(r) => Error::Coded(409, "profile_project", format!("Your profile's secrets project can't be used: {}", r.0)),
-        None => Error::Unavailable(format!("roll secrets couldn't make your profile's project: {e}")),
-    })?;
-    if known.as_deref() != Some(project.as_str()) {
-        code.db.sql().execute(
-            "INSERT INTO person_profile_settings (person, secrets_project, updated_at) VALUES (?, ?, ?) ON CONFLICT (person) DO UPDATE SET secrets_project = excluded.secrets_project, updated_at = excluded.updated_at",
-            params![person, project, now()],
-        )?;
-    }
+    let project = profile_project(code, person, backend.as_ref()).await?;
     let session: String = code.db.sql().query_row("SELECT session_id FROM bot_turns WHERE id = ?", [turn], |r| r.get(0))?;
     let payload = json!({
         "title": format!("Keep {name} in your own secrets"),
@@ -462,6 +480,47 @@ async fn secret_card(code: &Code, me: &BotCaller, person: &str, turn: &str, b: &
     let (status, Json(mut v)) = super::requests::approval(code, &session, turn, person, &payload, None, &key)?;
     v["status"] = json!("waiting_on_person");
     Ok((status, Json(v)))
+}
+
+/// The person's profile project, made once: the call that claims the person's row (one write,
+/// keyed by them) makes it and keeps its id; another call meanwhile waits for that id rather than
+/// making a second. A kept one is used while it's still theirs alone (a new one if it's gone).
+async fn profile_project(code: &Code, person: &str, backend: &dyn crate::ProfileSecrets) -> Result<String> {
+    let refused = |e: anyhow::Error| match e.downcast_ref::<crate::Refused>() {
+        Some(r) => Error::Coded(409, "profile_project", format!("Your profile's secrets project can't be used: {}", r.0)),
+        None => Error::Unavailable(format!("roll secrets couldn't make your profile's project: {e}")),
+    };
+    for _ in 0..40 {
+        let claim = new_id("pcl");
+        let (known, mine) = code.db.sql().write(|c| -> code_sql::Result<(Option<String>, bool)> {
+            let t = now();
+            c.execute("INSERT INTO person_profile_settings (person, updated_at) VALUES (?, ?) ON CONFLICT (person) DO NOTHING", params![person, t])?;
+            let (project, by, at): (Option<String>, Option<String>, Option<i64>) =
+                c.query_row("SELECT secrets_project, secrets_claim, secrets_claim_at FROM person_profile_settings WHERE person = ?", [person], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?;
+            if project.is_some() || (by.is_some() && at.is_some_and(|a| a > t - CLAIM_S)) {
+                return Ok((project, false));
+            }
+            c.execute("UPDATE person_profile_settings SET secrets_claim = ?, secrets_claim_at = ? WHERE person = ?", params![claim, t, person])?;
+            Ok((None, true))
+        })?;
+        let made = match (known, mine) {
+            (Some(p), _) => backend.ensure_project(person, Some(&p), SECRETS_ENV).await.map_err(refused)?,
+            (None, true) => backend.ensure_project(person, None, SECRETS_ENV).await.map_err(|e| {
+                let _ = code.db.sql().execute("UPDATE person_profile_settings SET secrets_claim = NULL WHERE person = ? AND secrets_claim = ?", params![person, claim]);
+                refused(e)
+            })?,
+            (None, false) => {
+                tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+                continue;
+            }
+        };
+        code.db.sql().execute(
+            "UPDATE person_profile_settings SET secrets_project = ?, secrets_claim = NULL, updated_at = ? WHERE person = ?",
+            params![made, now(), person],
+        )?;
+        return Ok(made);
+    }
+    Err(Error::Unavailable("Your profile's secrets project is still being made: try again in a moment.".into()))
 }
 
 /// `BotRequest.profile_secret`: the key a profile-secret card asks for, where, and how to set it.

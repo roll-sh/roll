@@ -83,15 +83,14 @@ export function temperament(seed: string): Temperament {
     nod: 0.75 + next() * 0.55,
     sway: 0.7 + next() * 0.6,
     blinkEvery: 3.6 + next() * 2.8,
-    glanceEvery: 8 + next() * 7,
+    glanceEvery: 6 + next() * 5,
   };
 }
 
 /**
  * One moment of the head. Offsets are shares of the picture's size; angles in degrees.
  * `turn` (−1 left … 1 right) and `pitch` (−1 up … 1 down) are where the head faces; `eyeX`/`eyeY`
- * where the eyes look within it. `open` is the lids (1 open, 0 shut); `mouth` how much it's
- * talking and `talk` the talking's phase.
+ * where the eyes look within it. `open` is the lids (1 open, 0 shut).
  */
 export interface Pose {
   tilt: number;
@@ -103,14 +102,14 @@ export interface Pose {
   eyeX: number;
   eyeY: number;
   open: number;
-  mouth: number;
-  talk: number;
 }
 
-export const NEUTRAL: Readonly<Pose> = Object.freeze({ tilt: 0, x: 0, y: 0, lean: 0, turn: 0, pitch: 0, eyeX: 0, eyeY: 0, open: 1, mouth: 0, talk: 0 });
-export const CHANNELS = ["tilt", "x", "y", "lean", "turn", "pitch", "eyeX", "eyeY", "open", "mouth"] as const;
+export const NEUTRAL: Readonly<Pose> = Object.freeze({ tilt: 0, x: 0, y: 0, lean: 0, turn: 0, pitch: 0, eyeX: 0, eyeY: 0, open: 1 });
+export const CHANNELS = ["tilt", "x", "y", "lean", "turn", "pitch", "eyeX", "eyeY", "open"] as const;
 
 const TAU = Math.PI * 2;
+const EDIT_LINE = 1.6;
+const WRITING_NOD = 1.05;
 const clamp = (v: number, lo: number, hi: number) => (v < lo ? lo : v > hi ? hi : v);
 const smooth = (v: number) => {
   const t = clamp(v, 0, 1);
@@ -136,7 +135,7 @@ export function restPose(b: Behaviour, tm: Temperament): Pose {
     case "running":
       return { ...NEUTRAL, y: 0.006, lean: 0.035, pitch: 0.15, eyeY: 0.12 };
     case "writing":
-      return { ...NEUTRAL, y: -0.005, pitch: -0.2, eyeY: -0.15, mouth: 0.5, talk: 1.2 };
+      return { ...NEUTRAL, y: -0.005, pitch: -0.2, eyeY: -0.15 };
     case "busy":
       return { ...NEUTRAL, tilt: side * 3, pitch: 0.22, eyeX: side * 0.45, eyeY: 0.2 };
     case "asking":
@@ -192,9 +191,9 @@ export function loopPose(b: Behaviour, t: number, tm: Temperament, size: number)
       p.eyeY = -0.8 * lift;
       p.turn = 0.46 * look;
       p.pitch = -0.42 * lift;
-      p.tilt = 7 * tm.tilt * look;
-      p.x = 0.009 * look;
-      p.y = 0.009 - 0.025 * lift;
+      p.tilt = 8 * tm.tilt * look;
+      p.x = 0.014 * look;
+      p.y = 0.009 - 0.038 * lift;
       p.open = 0.72 + 0.28 * lift;
       return p;
     }
@@ -208,8 +207,8 @@ export function loopPose(b: Behaviour, t: number, tm: Temperament, size: number)
       p.eyeY = -0.25 + row * 0.18;
       p.turn = along * 0.75;
       p.pitch += row * 0.06;
-      p.x = along * 0.014;
-      p.y = 0.014 * within(u, 0.72, 1, 0.13);
+      p.x = along * 0.024;
+      p.y = 0.021 * within(u, 0.72, 1, 0.13);
       p.tilt = along * 5;
       p.open = 0.8;
       return p;
@@ -228,22 +227,23 @@ export function loopPose(b: Behaviour, t: number, tm: Temperament, size: number)
       return p;
     }
     case "editing": {
-      // Small steady nods over the keys; the eyes drift along the line it's typing.
-      const tap = wave(t, 0.62);
-      const line = wave(t, 1.86);
-      p.y = 0.016 * tm.nod * tap;
-      p.pitch = 0.28 + 0.28 * tap;
-      p.eyeY = 0.42 + 0.25 * tap;
-      p.eyeX = 0.7 * line;
-      p.turn = 0.35 * line;
+      // Two taps, a look at the result, then back to the start of the line.
+      const u = frac(t / EDIT_LINE);
+      const tap = within(u, 0, 0.29, 0.13) + 0.8 * within(u, 0.32, 0.61, 0.13);
+      const line = 2 * within(u, 0, 1, 0.22) * (0.4 + 0.6 * smooth((u - 0.26) / 0.36)) - 1;
+      p.y = (0.035 * tap - 0.01) * tm.nod;
+      p.pitch = 0.18 + 0.38 * tap;
+      p.eyeY = 0.24 + 0.4 * tap;
+      p.eyeX = 0.68 * line;
+      p.turn = 0.36 * line;
       p.tilt = line * 4;
-      p.open = 0.84 - 0.14 * tap;
+      p.open = 0.98 - 0.21 * tap;
       return p;
     }
     case "running": {
       // Lean in to watch the command, then look back up for the result.
       const watch = wave(t, 1.8);
-      p.y = 0.013 * tm.nod * watch;
+      p.y = 0.019 * tm.nod * watch;
       p.pitch = 0.35 * watch;
       p.lean = 0.014 - 0.01 * watch;
       p.eyeY = 0.55 * watch;
@@ -254,15 +254,11 @@ export function loopPose(b: Behaviour, t: number, tm: Temperament, size: number)
       return p;
     }
     case "writing": {
-      // Head up, talking quietly: the mouth's beat is uneven, like speech; a small nod with the phrase.
-      const say = 0.55 + 0.25 * wave(t, 0.53) + 0.2 * wave(t, 0.31, 0.3);
+      // A small nod with each phrase, then a pause.
       const pause = 1 - within(frac(t / 3.3), 0.78, 0.98, 0.06);
-      p.mouth = clamp(say, 0, 1) * pause;
-      p.talk = (TAU * t) / 0.42;
-      // A face without a mouth still speaks with its head and eyes.
       const phrase = side * wave(t, 2.1);
-      const nod = wave(t, 1.05) * pause;
-      p.y = 0.014 * tm.nod * nod;
+      const nod = wave(t, WRITING_NOD) * pause;
+      p.y = 0.021 * tm.nod * nod;
       p.pitch = 0.3 * nod;
       p.eyeY = 0.28 * nod;
       p.eyeX = 0.4 * phrase;
@@ -276,8 +272,8 @@ export function loopPose(b: Behaviour, t: number, tm: Temperament, size: number)
       const at = side * wave(t, 2);
       p.eyeX = 0.82 * at;
       p.turn = 0.5 * at;
-      p.x = 0.012 * at;
-      p.y = 0.012 * wave(t, 1, 0.25);
+      p.x = 0.02 * at;
+      p.y = 0.019 * wave(t, 1, 0.25);
       p.pitch = 0.24 * wave(t, 1);
       p.tilt = 5 * tm.sway * at;
       return p;
@@ -292,8 +288,8 @@ export function loopPose(b: Behaviour, t: number, tm: Temperament, size: number)
     case "idle":
     case "done": {
       if (!k.idleBreathe) return p;
-      p.y += 0.002 * wave(t, 4);
-      p.lean += 0.003 * wave(t, 4, 0.2);
+      p.y += 0.009 * wave(t, 4);
+      p.lean += 0.006 * wave(t, 4, 0.2);
       return p;
     }
     default:
@@ -306,7 +302,7 @@ export function loopPose(b: Behaviour, t: number, tm: Temperament, size: number)
  * cutting it (a nod, a line, a look): at most `cap` seconds, else 0 and the springs carry it.
  */
 export function beatLeft(b: Behaviour, t: number, cap = 0.45): number {
-  const beat: Partial<Record<Behaviour, number>> = { thinking: 1.2, reading: 1.7, searching: 0.6, editing: 0.62, running: 0.9, writing: 0.42, busy: 1 };
+  const beat: Partial<Record<Behaviour, number>> = { thinking: 1.2, reading: 1.7, searching: 0.6, editing: EDIT_LINE / 3, running: 0.9, writing: WRITING_NOD, busy: 1 };
   const n = beat[b];
   if (!n) return 0;
   const left = n - (t % n);
@@ -314,25 +310,28 @@ export function beatLeft(b: Behaviour, t: number, cap = 0.45): number {
 }
 
 /** A one-off movement on entering a state, seen only when the state changes while it's shown. */
-export type Gesture = "nod" | "ask" | "shake";
+export type Gesture = "perk" | "nod" | "ask" | "shake";
 
 export function gestureOf(from: Behaviour | null, to: Behaviour): Gesture | null {
   if (!from || from === to) return null;
   if (to === "failed") return "shake";
   if (to === "asking") return "ask";
+  if (!isBusy(from) && isBusy(to)) return "perk";
   if ((to === "done" || to === "idle") && isBusy(from)) return "nod";
   return null;
 }
 
-export const GESTURE_SECONDS: Record<Gesture, number> = { nod: 0.7, ask: 0.9, shake: 0.6 };
+export const GESTURE_SECONDS: Record<Gesture, number> = { perk: 0.55, nod: 0.72, ask: 0.9, shake: 0.6 };
 
 /** A gesture's offsets `s` seconds after it starts. */
 export function gesturePose(g: Gesture, s: number, tm: Temperament): Partial<Pose> {
   const u = clamp(s / GESTURE_SECONDS[g], 0, 1);
   const bump = Math.sin(Math.PI * u) ** 2;
   switch (g) {
+    case "perk":
+      return { y: -0.029 * bump, lean: 0.02 * bump, pitch: -0.2 * bump, eyeY: -0.28 * bump, open: 0.23 * bump };
     case "nod":
-      return { y: 0.02 * tm.nod * bump, pitch: 0.35 * bump };
+      return { y: 0.029 * tm.nod * bump, pitch: 0.4 * bump, tilt: tm.side * 3 * bump, open: -within(u, 0.24, 0.77, 0.16) };
     case "ask": {
       // It comes round first, then one small nod as it starts asking.
       const v = clamp((s - 0.25) / 0.55, 0, 1);
@@ -377,8 +376,8 @@ export function pullOf(dx: number, dy: number, size: number, mode: "near" | "pag
   const far = Math.hypot(dx, dy);
   const reach = mode === "page" ? Infinity : Math.max(size * 3.5, 110);
   const w = mode === "page" ? 1 : 1 - smooth((far - reach * 0.45) / (reach * 0.55));
-  // Full turn from a picture's width (or 160 px) away; nearer, in proportion.
-  const k = Math.min(1, far / Math.max(size, 160)) / (far || 1);
+  // A sidebar head follows the pointer within its row. A profile can look across the page.
+  const k = 1 / Math.max(far, size, mode === "page" ? 160 : 52);
   return { x: clamp(dx * k, -1, 1), y: clamp(dy * k, -1, 1), w };
 }
 
@@ -388,6 +387,8 @@ export function attend(p: Pose, pull: Pull, b: Behaviour): Pose {
   const face = b === "asking" ? 1 : 0.55;
   return {
     ...p,
+    tilt: p.tilt + 4 * pull.x * pull.w,
+    y: p.y - 0.012 * pull.w,
     turn: p.turn + pull.x * 0.4 * face * pull.w,
     pitch: p.pitch + pull.y * 0.3 * face * pull.w,
     eyeX: p.eyeX + (pull.x * 0.75 - p.eyeX) * pull.w,
@@ -409,37 +410,22 @@ export interface Rig {
   /** An eye's height scale when shut, and its width scale (shut eyes are a little wider). */
   shutY: number;
   shutX: number;
-  mouth: { kind: "dash" | "open" | "dots" | "levels"; at: { cx: number; cy: number }[] } | null;
 }
 
 export function rigOf(face: BotFace | null, size: number): Rig {
-  if (!face) return { size, eyes: [], pivotY: 0.56, faceScale: 1, gaze: 1, shutY: 1, shutX: 1, mouth: null };
+  if (!face) return { size, eyes: [], pivotY: 0.56, faceScale: 1, gaze: 1, shutY: 1, shutX: 1 };
   const e = face.eyes[0];
   const { body, eyeScale = 1, profile } = face.design;
   const faceScale = body ? Math.min(profile[0] / 48, (profile[4] - profile[1]) / 75) : 1;
   const shutH = (size < 28 ? 0.06 : 0.04) * eyeScale;
-  // A diagonal eye closes into the same thin line as an upright one.
-  const angle = Math.abs(e.angle ?? 0) * (Math.PI / 180);
-  const diameter = Math.min(e.w, e.h, 2 * e.r);
-  const eyeHeight = (e.w - diameter) * Math.sin(angle) + (e.h - diameter) * Math.cos(angle) + diameter;
-  const mouthDots = face.dots;
   return {
     size,
     pivotY: body ? (profile[1] + profile[4]) / 200 : 0.56,
     faceScale,
-    gaze: body ? faceScale * 0.5 : face.top === "ears" ? 0.7 : face.design.gaze ?? 1,
+    gaze: body ? faceScale * 0.5 : 0.88,
     eyes: face.eyes.map((r) => ({ cx: (r.x + r.w / 2) * size, cy: (r.y + r.h / 2) * size })),
-    shutY: Math.min(0.4, shutH / eyeHeight),
-    shutX: e.angle || face.eyeKind === "arc" ? 1 : (Math.max(e.w, 0.15 * eyeScale) * 1.04) / e.w,
-    mouth: face.mouth
-      ? { kind: face.mouthKind === "line" ? "dash" : "open", at: [{ cx: (face.mouth.x + face.mouth.w / 2) * size, cy: (face.mouth.y + face.mouth.h / 2) * size }] }
-      : face.smile
-        ? { kind: "open", at: [{ cx: 0.5 * size, cy: face.smile.y * size }] }
-        : mouthDots.length
-          ? { kind: "dots", at: mouthDots.map((d) => ({ cx: d.x * size, cy: d.y * size })) }
-          : face.bars.length
-            ? { kind: "levels", at: face.bars.map((b) => ({ cx: (b.x + b.w / 2) * size, cy: (b.y + b.h / 2) * size })) }
-            : null,
+    shutY: Math.min(0.4, shutH / e.h),
+    shutX: Math.max(1, (0.15 * eyeScale) / e.w),
   };
 }
 
@@ -450,7 +436,6 @@ export interface Frame {
   features: string;
   eyes: string;
   eye: string[];
-  mouth: string[];
 }
 
 const n = (v: number) => {
@@ -485,28 +470,10 @@ export function frameOf(p: Pose, rig: Rig): Frame {
   const eyes = k.head
     ? move((p.eyeX * 0.048 * amp + p.turn * 0.016) * travel, (p.eyeY * 0.035 * amp + p.pitch * 0.012) * travel)
     : move((p.eyeX * 0.05 + p.turn * 0.04) * travel, (p.eyeY * 0.04 + p.pitch * 0.03) * travel);
-  const mouth: string[] = [];
-  if (rig.mouth) {
-    const { at, kind } = rig.mouth;
-    const m = clamp(p.mouth, 0, 1);
-    at.forEach((d, i) => {
-      if (m < 0.01) return mouth.push("");
-      if (kind === "dash" || kind === "open") {
-        const o = 0.5 + 0.5 * Math.sin(p.talk);
-        const stretch = kind === "dash" ? 2 : 0.65;
-        return mouth.push(about(d.cx, d.cy, 1 - 0.32 * m * o, 1 + stretch * m * o));
-      }
-      if (kind === "dots") return mouth.push(move(0, -m * 0.02 * s * Math.max(0, Math.sin(p.talk + i * 1.25))));
-      const g = 1 + 0.55 * m * (0.5 + 0.5 * Math.sin(p.talk + i * 1.7));
-      // A grill's bars, each a little taller in turn.
-      return mouth.push(about(d.cx, d.cy, 1, g));
-    });
-  }
-  // The ring's gap stops growing at 3px. At 96px even a full nod (2.6%) fits inside it.
-  // Cap the outline's travel there and let the face take the rest of the tilt.
+  // Keep the movement of large profile pictures within a few pixels.
   const shellSize = Math.min(s, 96);
   const shellMotion = shellSize / s;
-  const shellTilt = clamp(p.tilt * 0.4, -2.5, 2.5) * shellMotion;
+  const shellTilt = clamp(p.tilt * 0.7, -5, 5) * shellMotion;
   const faceTilt = p.tilt - shellTilt;
   const lean = clamp(p.lean, -0.025, 0.025) * shellMotion;
   return {
@@ -523,6 +490,5 @@ export function frameOf(p: Pose, rig: Rig): Frame {
       : "",
     eyes,
     eye: rig.eyes.map((e) => about(e.cx, e.cy, sx, sy)),
-    mouth,
   };
 }

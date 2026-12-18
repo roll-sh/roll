@@ -1474,15 +1474,17 @@ layer, table read or background work.
   had reached), `X-Roll-Stale-Ms` (how long ago the home showed the oldest `seq` the replica still
   lacks; `0` when it has them all) and `X-Roll-Region`. A local read that would have to write (a
   project's first touch, a data key resealed during a rotation) goes to the home instead.
-- **Read-your-writes.** A write's answer at the home carries `X-Roll-Seq`: the beacon `seq` the
-  home bumped once the write committed. A read that sends it back as `X-Roll-Min-Seq` is answered
-  from a replica only once the replica has that `seq`. The node waits up to 1 s for it (one waiting
-  read at a time reads the replica, every 50 ms; at most 256 wait), then sends the read to the
-  home. A `seq` more than 2^20 past the newest this node has seen goes home at once, and a header
-  that isn't one number of 1 to 20 digits is 400 `bad_min_seq`. `roll` and `packages/secrets` send
-  it by themselves (`roll` remembers it per project for 2 minutes, across commands, so `roll
-  secrets set` then `roll run` reads the new value in any region); multi-region.md 4.8 has the
-  rest.
+- **Read-your-writes.** A write's answer at the home carries `X-Roll-Seq`: the `seq` of the
+  beacon's next beat after the write committed (read, never written: nothing more is written per
+  request), and a read's answer the `seq` the beacon is at. A read that sends it back as
+  `X-Roll-Min-Seq` is answered from a replica only once the replica has that `seq`. The node waits
+  up to 1.5 s for it, a beat and the replica's lag (one waiting read at a time reads the replica,
+  every 50 ms; at most 256 wait, 8 of one client address), then sends the read to the home. A
+  `seq` more than 2^20 past the newest this node has seen goes home at once, and a header that
+  isn't one number of 1 to 20 digits is 400 `bad_min_seq`. `roll` and the six runtime clients
+  send it by themselves (`roll` remembers it per project for 2 minutes, across commands, so `roll
+  secrets set` then `roll run` reads the new value in any region; a client, for its own life);
+  multi-region.md 4.8 has the rest.
 - **Reads of values** (phase 2; `Served::Values` in the same table): a reveal, a version's value,
   `…/values` and its exports, `…/values/delta`, `…/resolve` and TOTP codes are answered from the
   replica, each only once its audit row is stored in the region's spool (below). One that would
@@ -10252,7 +10254,12 @@ reads any key there alone.
   value sealed to a key its maker chose: `registration: "backup"`, the key by its fingerprint) (a
   gateway and a backup schedule in each environment that asks). It answers 403
   `lasting_approval_required`, carrying the registration as `lasting: {registration, name,
-  environment, paths, keys?, to, trust?, bound?}` (names and places, never a credential).
+  environment, paths, keys?, to, trust?, bound?}` (names and places, never a credential) and the
+  `project` it's in. Another product registering one (a `roll://` key bound into a search
+  cluster's snapshot repository, a roll code reviewer's or agent endpoint's key, an MCP gateway
+  upstream's credential) answers the same 403 with the same `code`, `lasting` and `project`, so
+  the person asks from whichever product refused (the dashboard offers it on the project's secrets
+  page); roll apps' carries a `link` to the environment's requests instead of `project`.
   `trust` is who may log in as an identity: its `kind`, `issuer`, `audience`, `subject`, sorted
   `claims`, `keys` (SHA-256 of the keys it pins) and `allowed_ips`, shown to the approver.
   `bound` is a digest of what the definition holds beyond what's shown: a sync's whole target
@@ -10338,7 +10345,11 @@ reads any key there alone.
      session or token it rides: an approval lets a person look, not their agent, so where the
      environment asks, an agent's reveal (or a lasting registration) is 403
      `reveal_approval_required` telling the agent to tell its person, who asks for it themselves, in the
-     dashboard or with `roll secrets reveal-requests open` from their own terminal.
+     dashboard or with `roll secrets reveal-requests open` from their own terminal. So is a product
+     asking roll secrets for such a call (roll code's runners, sandboxes, found credentials and
+     `roll://` keys; roll search's repositories and kept passwords; the MCP gateway's upstreams):
+     it marks its caller as one (`Caller::through_mcp`) from `roll_auth::mcp::through_mcp_server`,
+     which also reads the gate's `AgentCall` on the node a forward reaches.
   2. Who may approve the environment's changes is mailed (as for a change request: its approvers,
      or with none named its admins and owners; never the requester; names and the reason, never a
      value; the mail names who asked, through which token if one). One of them approves or denies
@@ -10884,10 +10895,11 @@ In several regions ("In several regions"), two headers give a client its own wri
 region:
 
 - `X-Roll-Seq`, on an answer: the home's beacon `seq` the answer reflects. It's on the home's
-  answer to every successful request that isn't a read (`roll_secrets::region::writes`: a login
-  too), and on a read region's local answers. Nothing sets it with one region.
+  successful answers (to a request that isn't a read, `roll_secrets::region::writes`, a login too:
+  the next beat's; to a read, the beacon's now), and on a read region's local answers. Nothing
+  sets it with one region.
 - `X-Roll-Min-Seq: <seq>`, on a request: the highest `X-Roll-Seq` the client has seen. A read
-  region answers from its replica only once the replica has reached it, waiting up to 1 s, and
+  region answers from its replica only once the replica has reached it, waiting up to 1.5 s, and
   otherwise sends the request to the home, which is always current. One header of 1 to 20 digits;
   anything else is 400 `bad_min_seq`.
 
@@ -11191,7 +11203,7 @@ type Environment = {
 };
 type Lasting = { registration: "sync" | "identity" | "reference" | "hosts" | "export" | "gateway" | "bootstrap" | "backup" | "promote"; name: string; environment: string; paths: string[]; keys?: string[]; to: string; trust?: LastingTrust; bound?: string /* SHA-256 of what isn't shown */ }; // what a lasting approval is for; never a credential
 type LastingTrust = { kind: "oidc" | "aws" | "machine"; issuer?: string; audience?: string; subject?: string; claims?: Record<string, string>; keys?: string /* SHA-256 of the pinned keys */; allowed_ips?: string[] }; // who may log in as an identity
-type LastingAccess = { id: string /* a sync's, an identity's or a gateway's id; the key's secret id (hosts); <project>:<folder> (export) */; lasting: Lasting; what: string; maker: string /* usr_… or token:<id> */; person: string /* usr_… */; made_at: number; approval?: string /* the lasting reveal request it was made under; absent: made before approved reveals were turned on, or while they were off */; active: boolean };
+type LastingAccess = { id: string /* a sync's, an identity's or a gateway's id; the key's secret id (hosts); <project>:<folder> (export) */; lasting: Lasting; what: string; maker: string /* usr_… or token:<id> */; person: string /* usr_… */; made_at: number; approval?: string /* the lasting reveal request it was made under; absent: made before approved reveals were turned on, or while they were off */; active: boolean; problem?: string /* why it can't be shown in full: a sync whose sealed URLs don't open (its target by host only, no lasting.bound) */ };
 type RevealRequest = { id: string; kind: "look" | "lasting"; environment: string; path: string; keys?: string[] /* absent: every key in the folder and under it */; lasting?: Lasting; what: string /* roll's words for what it lets happen */; reason: string; by: string /* usr_… (their sessions) or token:<id>: the only credential that uses it */; person: string /* usr_… whose reveals use it */; state: "open" | "approved" | "denied" | "used" | "expired"; created_at: number; expires_at: number /* open: until a decision; approved: until its one use */; decided_by?: string; decided_at?: number; note?: string; used_at?: number; yours: boolean; may_decide: boolean };
 type Branch = { kind: string; parent: string }; // a resource a preview branched: links to it aren't followed
 type Linked = { name: string; kind: string; ref: string }; // a linked key and what it links (Values.links)

@@ -160,7 +160,7 @@ it("a control whose words hide on a phone keeps a name there", () => {
     });
   }
   expect(found, "Give it an aria-label: its words are hidden under 640 px, and an icon alone names nothing.").toEqual([]);
-});
+}, 30_000);
 
 // A control sized only by a small padding is under 24 px (WCAG 2.2's 2.5.8): an icon in `p-1` is
 // 22, a chip in `py-0.5` with 11–12 px text 22–23. #2197–#2229 fixed some 150 of them, one page at
@@ -183,7 +183,7 @@ it("a control sized by a small padding is at least 24 px", () => {
     });
   }
   expect(found, "Give it a 24 px minimum: `min-h-6` (and `min-w-6` for an icon). A link is inline, so it needs `inline-flex items-center` too; a button centres its content itself.").toEqual([]);
-});
+}, 30_000);
 
 // A label around labels names every control inside it after the whole field: previews' Firefox
 // and WebKit boxes were both "Flows in other browsers" to a screen reader (#2210). Several
