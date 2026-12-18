@@ -7,8 +7,9 @@
 //! made for this one subset that is only a member of `roll_reader` (pg-control's
 //! `roles::READER_SQL`: `SELECT` on what the app's own roles own, never `pg_read_all_data`, which
 //! reads the catalogs' credentials) and holds `BYPASSRLS` (row security would hide rows a kept
-//! row references); no owner's rights, so a rule can't end the app's sessions either. A table
-//! the superuser still owns isn't the app's yet: the subset fails on it, saying so. A `WHERE` from the rules, and any function or operator
+//! row references); no owner's rights, so a rule can't end the app's sessions either. What a
+//! superuser still owns in the app's schemas it reads too, rows only (a table, a materialized
+//! view, a sequence; never a view, whose query would run as the superuser). A `WHERE` from the rules, and any function or operator
 //! it or a foreign key's comparison reaches, runs with that role's rights only: a function that
 //! does `RESET ROLE` stays that role, and it can write nothing. A foreign key is followed with
 //! its own equality operators (`conpfeqop`, named with their schema), so a key of an extension's
@@ -350,13 +351,30 @@ impl Login {
         // `roll_reader` is made, and given what the app's roles own, before a role joins it; a
         // role holding a predefined one (or a superuser) by any path is refused after.
         let reader = if rights.split(',').any(|r| r.trim() == READS) { pg_control::roles::READER_SQL } else { "" };
-        let checked = if rights == READS { pg_control::roles::no_predefined_sql(role) } else { String::new() };
+        let checked = if rights == READS { format!("{}{}", superusers_rows(role), pg_control::roles::no_predefined_sql(role)) } else { String::new() };
         format!(
             "{}{reader}CREATE ROLE {role} LOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE NOREPLICATION BYPASSRLS CONNECTION LIMIT 1 PASSWORD '{verifier}' VALID UNTIL '{until}' IN ROLE {rights}; \
              ALTER ROLE {role} SET idle_in_transaction_session_timeout = '5min'; ALTER ROLE {role} SET client_connection_check_interval = '{CONNECTION_CHECK}'; {statement}{grants}{checked}",
             drop_roles(role)
         )
     }
+}
+
+/// `SELECT`, for a subset's reading role `role`, on what a superuser still owns in the app's
+/// schemas that holds rows (a table, a materialized view, a sequence): a subset copies every
+/// table, and `roll_reader` reads only what the app's own roles own. Rows only: never a view or
+/// a foreign table, whose reading would run a superuser's query or login. Dropped with the role
+/// (`DROP OWNED BY`, [`drop_roles`]).
+fn superusers_rows(role: &str) -> String {
+    format!(
+        r"DO $roll_su$ DECLARE r record; BEGIN
+  FOR r IN SELECT c.oid::pg_catalog.regclass AS name FROM pg_catalog.pg_class c JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace
+             JOIN pg_catalog.pg_roles o ON o.oid = c.relowner
+            WHERE o.rolsuper AND c.relkind IN ('r', 'p', 'm', 'S') AND n.nspname NOT LIKE 'pg\_%' AND n.nspname NOT IN ('information_schema', 'roll_guard') LOOP
+    EXECUTE pg_catalog.format('GRANT SELECT ON %s TO %I', r.name, '{role}');
+  END LOOP;
+END $roll_su$; "
+    )
 }
 
 /// On a compute, as the superuser: drops `this` and every subset's role whose hour is over, each

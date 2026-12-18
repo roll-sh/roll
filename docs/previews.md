@@ -2712,8 +2712,8 @@ rotation"), `unopened` how many no key here opens.
     never `pg_read_all_data`, which reads the catalogs' credentials) and holds `BYPASSRLS` (row
     security would hide rows a kept row references), checked to hold no predefined role, valid
     for an hour and dropped after. It holds no owner's rights, so a rule can't end the app's
-    sessions; a table the superuser still owns on the parent isn't the app's yet, and the
-    subset fails on it. A `where` (the project's rules: the operator's or a maintainer's, never the
+    sessions. What a superuser still owns in the app's schemas it reads too, rows only (a table,
+    a materialized view, a sequence; never a view, whose query would run as the superuser). A `where` (the project's rules: the operator's or a maintainer's, never the
     change's) runs as that role: a function of the app's it calls, `RESET ROLE` or not, has
     that role's rights and writes nothing. Names other than the table's columns go in full
     (`public.f(id)`): only the catalog's resolve. The transaction holds the parent's oldest
