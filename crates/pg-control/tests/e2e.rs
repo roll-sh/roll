@@ -505,9 +505,6 @@ async fn read_only_sql_cannot_write() {
     seed(&c, 10).await;
     let rows = h.control.query(&db.ep.id, "SELECT count(*) FROM t", SqlAs::ReadOnly).await.unwrap();
     assert_eq!(rows[0].rows[0][0].as_deref(), Some("10"));
-    // It sees what other sessions run (slow-query and health tools read it), not "<insufficient privilege>".
-    let rows = h.control.query(&db.ep.id, "SELECT count(*) FROM pg_stat_activity WHERE query = '<insufficient privilege>'", SqlAs::ReadOnly).await.unwrap();
-    assert_eq!(rows[0].rows[0][0].as_deref(), Some("0"));
     // Its session names who sent it (an agent's queries in `postgres_activity`), whatever else
     // the tag held.
     let rows = h.control.query_tagged(&db.ep.id, "SELECT current_setting('application_name')", SqlAs::ReadOnly, "roll tok_a1' x=y").await.unwrap().results;
@@ -673,9 +670,19 @@ async fn read_only_and_write_sql_read_no_credentials() {
         let rows = h.control.query(&db.ep.id, "SELECT count(*) FROM pg_user_mappings WHERE umoptions IS NOT NULL", as_).await.unwrap();
         assert_eq!(rows[0].rows[0][0].as_deref(), Some("0"), "{as_:?}");
     }
-    // Other sessions' statements are still the reader's (slow-query and health tools).
-    let rows = h.control.query(&db.ep.id, "SELECT count(*) FROM pg_stat_activity WHERE query = '<insufficient privilege>'", SqlAs::ReadOnly).await.unwrap();
-    assert_eq!(rows[0].rows[0][0].as_deref(), Some("0"));
+    // Another role's statement in flight (the superuser's, a literal in it) is the owners' to
+    // see no more than to run: the reader sees that it's there, not what it says.
+    let op = h.connect(&db, &db.ep.id).await;
+    let pid: i32 = op.query_one("SELECT pg_backend_pid()", &[]).await.unwrap().get(0);
+    let running = tokio::spawn(async move { op.batch_execute("SELECT pg_sleep(20), 'op-literal-s3cret'").await });
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while count(&c, &format!("SELECT count(*) FROM pg_stat_activity WHERE pid = {pid} AND query LIKE '%op-literal%'")).await == 0 {
+        assert!(Instant::now() < deadline, "the operator's statement never showed");
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    let seen = h.control.query(&db.ep.id, &format!("SELECT query FROM pg_stat_activity WHERE pid = {pid}"), SqlAs::ReadOnly).await.unwrap();
+    assert_eq!(seen[0].rows, [[Some("<insufficient privilege>".to_string())]]);
+    running.abort();
     assert_eq!(count(&c, "SELECT count(*) FROM pg_roles WHERE rolname LIKE 'roll\\_ro\\_%' OR rolname LIKE 'roll\\_wr\\_%'").await, 0);
 }
 

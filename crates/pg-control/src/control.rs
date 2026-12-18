@@ -835,7 +835,7 @@ impl Control {
     /// Run SQL on an endpoint (dashboard SQL editor, MCP). Wakes the compute if needed.
     ///
     /// `read_only`: the SQL runs as a login role made for this one query, reading what the roles
-    /// owning the app's objects read and other sessions' statistics, nothing more
+    /// owning the app's objects read, nothing more
     /// ([`SqlAs::ReadOnly`]; `default_transaction_read_only` and a statement timeout), dropped
     /// with anything it made when the query ends, even if the caller goes away. The SQL is one
     /// statement, in a read-only transaction roll opened and rolls back ([`read_only`]): Postgres
@@ -1297,14 +1297,15 @@ fn decoy_name_ok(role: &str) -> bool {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SqlAs {
     /// A role made for the query that is a member of the roles owning the app's objects, as
-    /// [`SqlAs::Writer`] is, and of `pg_read_all_stats` (other sessions' queries and
-    /// `pg_stat_statements`' text, which slow-query and health tools read), running one statement
-    /// in a read-only transaction that's rolled back ([`read_only`]): Postgres refuses its writes.
-    /// It reads what those owners read, never `pg_read_all_data`'s every table: a subscription's
-    /// `subconninfo`, user mappings' options and `pg_authid`'s verifiers are credentials no owner
-    /// reads (docs/permissions.md). So a function an owner wrote that the SQL calls (by name, or
-    /// one that shadows the catalog's by a closer argument type, whatever the path) runs with no
-    /// more than that owner's rights, and other sessions' statistics.
+    /// [`SqlAs::Writer`] is, and of nothing else, running one statement in a read-only
+    /// transaction that's rolled back ([`read_only`]): Postgres refuses its writes. It reads what
+    /// those owners read, never `pg_read_all_data`'s every table (a subscription's `subconninfo`,
+    /// user mappings' options, `pg_authid`'s verifiers) or `pg_read_all_stats`' every session's
+    /// statement: no owner reads them (docs/permissions.md). It sees the owners' own sessions'
+    /// statements in `pg_stat_activity`; another role's, and `pg_stat_statements`' text of any
+    /// statement but its own, is `<insufficient privilege>`. So a function an owner wrote that the
+    /// SQL calls (by name, or one that shadows the catalog's by a closer argument type, whatever
+    /// the path) runs with no more than that owner's rights.
     ReadOnly,
     /// A role made for the query that is a member of the roles owning the app's objects (the
     /// database's `roll_owner`, which takes what the superuser owns there first, and a branch's
@@ -1572,19 +1573,18 @@ async fn run_sql(addr: SocketAddr, password: &str, pg_version: u32, run: Run<'_>
     let until = chrono_like_in(600);
     // The database's owner role takes what the superuser owns (roles.rs), then the query's role
     // joins the roles that own the app's objects: their rights, never more. Never
-    // `pg_read_all_data`: it reads every table, the catalogs' too, so a subscription's
-    // `subconninfo`, user mappings' options and `pg_authid`'s verifiers, which no owner reads.
+    // `pg_read_all_data` (every table, the catalogs' too: a subscription's `subconninfo`, user
+    // mappings' options, `pg_authid`'s verifiers) nor `pg_read_all_stats` (other roles' statements
+    // in flight, literals and all), which no owner reads.
     let ro = as_ == SqlAs::ReadOnly;
     let role = format!("roll_{}_{}", if ro { "ro" } else { "wr" }, crate::ids::random_string(16));
     let made = async {
         admin.batch_execute(crate::roles::OWNER_SQL).await?;
         let owners: Vec<String> = admin.query(crate::roles::OWNERS_SQL, &[]).await?.iter().map(|r| r.get(0)).collect();
         let v16 = admin.query_one("SELECT current_setting('server_version_num')::int >= 160000", &[]).await?.get::<_, bool>(0);
-        // A reader sees other sessions' statements too (slow-query and health tools read them).
-        let stats = if ro { " IN ROLE pg_read_all_stats" } else { "" };
         let mut sql = format!(
             "CREATE ROLE {role} LOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE NOREPLICATION NOBYPASSRLS CONNECTION LIMIT 1 \
-             PASSWORD '{verifier}' VALID UNTIL '{until}'{stats};"
+             PASSWORD '{verifier}' VALID UNTIL '{until}';"
         );
         for o in &owners {
             let quoted = format!("\"{}\"", o.replace('"', "\"\""));

@@ -81,8 +81,8 @@ macro_rules! no_triggers {
 pub const NO_TRIGGERS: &str = no_triggers!();
 
 /// Forgets the statements `pg_stat_statements` recorded that set a password, when the extension
-/// is in this database: anyone holding `pg_read_all_stats` (a read-only grant, the slow-query
-/// tool) reads their text, and before roll sent SCRAM verifiers a branch's role's `ALTER ROLE …
+/// is in this database: anyone holding `pg_read_all_stats` (roll's read-only query role did, until
+/// 2026-12-18) reads their text, and before roll sent SCRAM verifiers a branch's role's `ALTER ROLE …
 /// PASSWORD` carried the password itself. Only the extension's own reset is called, by its full
 /// signature (its schema may be the app's, where a looser overload could be made): 3 arguments
 /// before 1.11, 4 (`minmax_only`) since. A statement counts when it names a role (or user) and a
@@ -515,7 +515,7 @@ WHERE NOT (o.rolsuper OR o.rolcreaterole OR o.rolcreatedb OR o.rolreplication OR
 ///   `rolpassword` (never a login: the role is `NOLOGIN`), so the pooler runs the whole exchange
 ///   and every refusal is the same one. Who may read `pg_authid` (a superuser, `pg_read_all_data`'s
 ///   members: roll secrets' Postgres link's roles; never roll's read-only and writer query roles,
-///   which read only what the app's owners read) can tell that key, and so "no such role" from "refused", as they could read every verifier.
+///   which tenants' SQL runs as and which read only what the app's owners read) can tell that key, and so "no such role" from "refused", as they could read every verifier.
 ///   Its iterations are 4,096, Postgres' default: a role a tenant gave another `scram_iterations`
 ///   can be told from a missing one by the count the exchange offers.
 ///

@@ -752,7 +752,8 @@ ORDER BY mean_exec_time DESC LIMIT 20", SHOWN_QUERY.replace("{n}", "500")) })
 
 /// Every client session on the database now, blocked ones first (Neon's and PlanetScale's live
 /// connections): what it runs, waits on and is blocked by, and how long its transaction has been
-/// open. Read-only (the read-only role has `pg_read_all_stats`).
+/// open. Read-only: as the database's owners see it (their own sessions' statements; another
+/// role's, the superuser's included, is `<insufficient privilege>`).
 fn activity() -> Value {
     json!({ "read_only": true, "sql": format!(r#"SELECT pid, usename AS "user", application_name AS app, client_addr::text AS client, state,
   wait_event_type || coalesce(':' || wait_event, '') AS waiting_on, pg_blocking_pids(pid) AS blocked_by,

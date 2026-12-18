@@ -570,20 +570,24 @@ first, so they can't hide what runs, and anything that makes or changes credenti
     writer is, but read-only: roll's own SQL first gives `roll_owner` what the superuser owns in
     the app's schemas (`roles::OWNER_SQL`), then the role joins the roles that own the app's
     objects (`roles::OWNERS_SQL`: never a superuser, a member of one, or a role that runs programs
-    or reads the server's files; on 16 and later their rights, not their name, `SET FALSE`), plus
-    `pg_read_all_stats` alone for the reader (other sessions' statements, which
-    `postgres_activity`, `postgres_slow_queries` and the health checks read). `pg_read_all_data`
-    reads every table, the catalogs too, so a `read` grant read credentials it was never given:
+    or reads the server's files; on 16 and later their rights, not their name, `SET FALSE`), and
+    nothing else. `pg_read_all_data` reads every table, the catalogs too, so a `read` grant read
+    credentials it was never given:
     a subscription's `pg_subscription.subconninfo` (the upstream's password), user mappings'
     options in `pg_user_mapping` (a foreign server's password) and `pg_authid`'s verifiers, which
-    is a reveal without `reveal`. A database's owner reads none of them, and now neither do its
-    query roles. Taking the columns back from `pg_read_all_data` instead isn't possible:
+    is a reveal without `reveal`. The reader held `pg_read_all_stats` too, which reads every
+    session's statement in flight in `pg_stat_activity` (the operator's literals included) and
+    every role's in `pg_stat_statements`. A database's owner reads none of them, and now neither
+    do its query roles: `postgres_activity` shows the owners' own sessions' statements and
+    `<insufficient privilege>` for another role's, and `postgres_slow_queries` the statements'
+    timings with their text only for the reader's own (the operator's SQL console, as the
+    superuser or the branch's role, still sees them all). Taking the columns back from `pg_read_all_data` instead isn't possible:
     Postgres gives its members `SELECT` on every table, whatever a column's grants say, and a
     list of catalogs to keep from it would miss the next one. So a function the database's
     owner wrote that read-only SQL reaches (by name, through a view, or one shadowing the
     catalog's by a closer argument type, as `public.to_json(integer)` wins over
-    `pg_catalog.to_json(anyelement)` whatever the `search_path`) runs with the owner's rights and
-    other sessions' statistics, nothing more, so the session keeps the database's `search_path`
+    `pg_catalog.to_json(anyelement)` whatever the `search_path`) runs with the owner's rights,
+    nothing more, so the session keeps the database's `search_path`
     (the app's unqualified names resolve, as in the owner's own session). What changed for
     readers: a table only a role outside the owners can read (an extension's the superuser
     keeps, a role the operator made with `CREATEROLE`) needs a grant to the owner; row-level
@@ -592,7 +596,8 @@ first, so they can't hide what runs, and anything that makes or changes credenti
     (Postgres lets a member of a role signal its backends). A read runs `roles::OWNER_SQL` first,
     as a write does. `crates/pg-control/tests/e2e.rs`
     (`read_only_and_write_sql_read_no_credentials`) checks a subscription's and a user mapping's
-    passwords and `pg_authid`, directly and through an owner's shadowing function.
+    passwords, `pg_authid`'s verifiers and another role's statement in `pg_stat_activity`,
+    directly and through an owner's shadowing function.
   - **A grant that may only read is told how to read** (decided 2026-12-05, gap review 8): SQL sent
     without `read_only` from a grant that may `read` the endpoint but not `write` it is refused
     with what would pass instead: the message names `roll db sql --read-only`, the
