@@ -85,7 +85,7 @@ impl EnvSource for Engine {
         let mut env = spec.env.clone();
         // A protected base (production) reaches a preview only when the project allows it and
         // the change is trusted; a fork's code never gets it.
-        let untrusted = !(s.secrets.allow_production && r.trusted);
+        let untrusted = !self.secrets_trusted(&r, &s).await?;
         self.refs_still_allowed(&r, &s, !untrusted).await?;
         let (secrets, leases, plain) = self.resolve_secrets(&r, untrusted, true, service).await?;
         self.keep_leases(&r, service, &leases).await?;
@@ -249,7 +249,7 @@ impl Engine {
     /// `flows`).
     pub(super) async fn login_vars(&self, r: &Row, purpose: &str) -> anyhow::Result<std::collections::HashMap<String, String>> {
         let s = self.store.settings(&r.project_id)?;
-        let untrusted = !(s.secrets.allow_production && r.trusted);
+        let untrusted = !self.secrets_trusted(r, &s).await?;
         let (secrets, _, _) = self.resolve_secrets(r, untrusted, false, purpose).await?;
         let own = project_env(&s, r.branch.as_deref()).into_iter().chain(self.store.vars(&r.id)?).filter(|(_, v)| !crate::settings::is_reference(v));
         Ok(secrets.into_iter().chain(own).collect())
@@ -277,7 +277,7 @@ impl Engine {
         }
         let Some(reveal) = self.reveal.get().cloned() else { anyhow::bail!("roll:// references need roll secrets on this node") };
         let s = self.store.settings(&r.project_id)?;
-        let untrusted = !(s.secrets.allow_production && r.trusted);
+        let untrusted = !self.secrets_trusted(r, &s).await?;
         let writers = self.store.env_ref_writers(&r.project_id)?;
         let (project, repo) = (r.project_id.clone(), r.repo.clone());
         tokio::task::spawn_blocking(move || {
