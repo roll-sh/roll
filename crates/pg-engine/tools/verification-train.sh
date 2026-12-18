@@ -59,6 +59,11 @@
 #                  lanes on 12 CPUs)
 #   TRAIN_CRASH_JOBS  the threads each crash stage runs its 30 seeds on (crash_random's CRASH_JOBS;
 #                  default 1: one seed after another). The stages wait on fsyncs, not on CPUs
+#   TRAIN_INCREMENTAL=1  build as an agent's quick-check does (the verify profiles as Cargo.toml
+#                  has them: incremental, 256 codegen units) on what the target directory
+#                  holds: the batch train's gate, minutes instead of a build from nothing
+#   TRAIN_MEASURE_YIELD=1  (the full suite) no crash or power stage starts while a measurement
+#                  runs on a lane (tools/train-wait.sh --measuring; tools/lane.sh marks them)
 #   TRAIN_REF_POOL 1: regress, isolation and pg_dump_tap one after another (default: at once)
 #   TRAIN_POOL     the test binaries tests and checked each run at once (default 1: one after
 #                  another, as cargo test does). More: the longest first (golden, parallel_scan,
@@ -121,6 +126,7 @@ IREF=$(pick ${IRUN:+=$IRUN} ${TRAIN_ISO_REF:+${TRAIN_ISO_REF##*:}} $(cut -d, -f4
 echo "$RPORT,$IPORT,$DPORT,$IREF" >"$D/ports"
 export PATH="$HOME/.cargo/bin:$PATH"
 # A fresh build each train: incremental caches would only cost time and disk.
+[ -n "${TRAIN_INCREMENTAL:-}" ] ||
 export CARGO_INCREMENTAL=0 CARGO_PROFILE_VERIFY_CODEGEN_UNITS=16 CARGO_PROFILE_VERIFY_CHECKED_CODEGEN_UNITS=16 \
   CARGO_PROFILE_VERIFY_POWER_CODEGEN_UNITS=16
 [ -n "${TRAIN_JOBS:-}" ] && export CARGO_BUILD_JOBS="$TRAIN_JOBS"
@@ -263,14 +269,18 @@ lane3() {
 
 # --- lane 1: release tests; lanes 4 to 6: the crash stages -------------------------------------
 lane1() { want tests && crate_tests tests "$D/bins"; }
+# Before a crash or power stage: a measurement on a lane and such a stage never overlap.
+measured() { [ -z "${TRAIN_MEASURE_YIELD:-}" ] || "$TOOLS/train-wait.sh" --measuring >>"$D/measure-waits.log" 2>&1; }
 SEEDS=$(seq -s, 1 30)
 lane4() {
   [ -n "${TRAIN_CRASH_JOBS:-}" ] && export CRASH_JOBS="$TRAIN_CRASH_JOBS"
   if want crash; then
+    measured
     CRASH_SEEDS=$SEEDS CRASH_ROUNDS=4 run crash_random >"$D/crash.log" 2>&1; rc=$?
     st crash "$rc$([ $rc = 0 ] || echo " $(python3 -I "$TOOLS/train-why.py" panic "$D/crash.log" crash_random "$D/crash.fails")")"
   fi
   if want crash && [ -n "${TRAIN_ENGINE_BIN:-}" ]; then
+    measured
     rc=0; : >"$D/crash-binary.log"
     for seed in 1 2 3; do
       python3 -I "$TOOLS/crash-binary.py" "$TRAIN_ENGINE_BIN" --seed $seed >>"$D/crash-binary.log" 2>&1 || { rc=1; break; }
@@ -280,18 +290,21 @@ lane4() {
 }
 lane7() {
   [ $POWER = 1 ] || return 0
+  measured
   run crash_random@power power_cut >"$D/power-cut.log" 2>&1; rc=$?
   [ $rc = 0 ] || python3 -I "$TOOLS/train-why.py" libtest crash_random@power "$D/power-cut.log" "$D/power-cut.fails"
   st power-cut "$rc $(grep -o '[0-9]* passed' "$D/power-cut.log" | tail -1)$([ $rc = 0 ] || echo "; $(cut -f1 "$D/power-cut.fails" | paste -sd' ' -)")"
 }
 lane5() {
   [ $POWER = 1 ] || return 0
+  measured
   [ -n "${TRAIN_CRASH_JOBS:-}" ] && export CRASH_JOBS="$TRAIN_CRASH_JOBS"
   CRASH_POWER=1 CRASH_SEEDS=$SEEDS CRASH_ROUNDS=4 run crash_random@power --exact random_crashes >"$D/crash-power.log" 2>&1; rc=$?
   st crash-power "$rc$([ $rc = 0 ] || echo " $(python3 -I "$TOOLS/train-why.py" panic "$D/crash-power.log" crash-power "$D/crash-power.fails")")"
 }
 lane6() {
   [ $POWER = 1 ] || return 0
+  measured
   [ -n "${TRAIN_CRASH_JOBS:-}" ] && export CRASH_JOBS="$TRAIN_CRASH_JOBS"
   CRASH_POWER=1 CRASH_ASYNC=1 CRASH_SEEDS=$SEEDS CRASH_ROUNDS=4 run crash_random@power --exact random_crashes >"$D/crash-power-async.log" 2>&1; rc=$?
   st crash-power-async "$rc$([ $rc = 0 ] || echo " $(python3 -I "$TOOLS/train-why.py" panic "$D/crash-power-async.log" crash-power-async "$D/crash-power-async.fails")")"

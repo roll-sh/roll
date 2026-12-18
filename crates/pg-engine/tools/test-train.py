@@ -23,6 +23,8 @@ failure in every stage:
 - regress, isolation and pg_dump_tap (stand-ins for tools/ref-suites.sh) side by side, one after
   another with TRAIN_REF_POOL=1, and pg_dump_tap after regress when the PostgreSQL sources both
   read are yet to be fetched; their status lines either way;
+- TRAIN_INCREMENTAL=1: the builds without CARGO_INCREMENTAL=0; TRAIN_MEASURE_YIELD=1: while a
+  measurement is marked as running no crash or power stage starts, and the tests do;
 - the builds: verify, verify-checked, clippy, and the power cut build in `--profile verify-power`,
   started before the verify build ends.
 A minute or two.
@@ -35,6 +37,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import time
 
 TOOLS = Path(__file__).resolve().parent
 SEEDS = ','.join(str(i) for i in range(1, 31))
@@ -46,7 +49,7 @@ a = sys.argv[1:]
 power = '--features' in a
 def note(what):
     with open(os.path.join(os.environ['STUB_ROOT'], 'cargos'), 'a') as f:
-        f.write(json.dumps({'what': what, 'args': a[:3], 'power': power, 'jobs': os.environ.get('CARGO_BUILD_JOBS'), 'at': time.monotonic()}) + '\n')
+        f.write(json.dumps({'what': what, 'args': a[:3], 'power': power, 'jobs': os.environ.get('CARGO_BUILD_JOBS'), 'incremental': os.environ.get('CARGO_INCREMENTAL'), 'at': time.monotonic()}) + '\n')
 note('start')
 if a[0] == 'clippy':
     sys.exit(0)
@@ -271,6 +274,39 @@ def check(script):
             expect(order.index('golden') < order.index('beta'), bool(pool), f'{build}: golden started before beta (TRAIN_POOL={pool})')
 
 
+def check_knobs(script):
+    """TRAIN_INCREMENTAL, and TRAIN_MEASURE_YIELD with a measurement marked as running."""
+    for inc in (None, '1'):
+        os.environ.pop('TRAIN_INCREMENTAL', None)
+        if inc:
+            os.environ['TRAIN_INCREMENTAL'] = inc
+        try:
+            _, _, _, (cargos, _) = train(script, '')
+        finally:
+            os.environ.pop('TRAIN_INCREMENTAL', None)
+        builds = {c['incremental'] for c in cargos if c['what'] == 'start' and c['args'][0] == 'test'}
+        expect(builds, {None} if inc else {'0'}, f"cargo's CARGO_INCREMENTAL in the builds (TRAIN_INCREMENTAL={inc})")
+    # A marked measurement: no crash or power stage starts until it has ended; the tests do.
+    with tempfile.TemporaryDirectory(prefix='train-measure-') as d:
+        holder = subprocess.Popen(['sleep', '3'])
+        stat = open(f'/proc/{holder.pid}/stat').read().rsplit(') ', 1)[1].split()
+        Path(d, f'running.{holder.pid}').write_text(f'{holder.pid} {stat[19]}\n')
+        os.environ.update(TRAIN_MEASURE_YIELD='1', PG_ENGINE_MEASURE_DIR=d, TRAIN_WAIT_SECONDS='0.2')
+        t0 = time.monotonic()
+        try:
+            status, _, trace, _ = train(script, '')
+        finally:
+            for k in ('TRAIN_MEASURE_YIELD', 'PG_ENGINE_MEASURE_DIR', 'TRAIN_WAIT_SECONDS'):
+                os.environ.pop(k, None)
+            holder.wait()
+        starts = [t for t in trace if t['what'] == 'start']
+        crash = min(t['at'] for t in starts if t['bin'] == 'crash_random' and (t['env'] or t['args']))
+        tests = min(t['at'] for t in starts if not t['env'] and not t['args'])
+        assert crash - t0 >= 2.9, f'a crash or power stage started {crash - t0:.1f} s in, while a measurement ran'
+        assert tests < crash, 'the tests waited for the measurement too'
+        expect(status[-1], 'done 0', 'the last status line with a measurement')
+
+
 def check_refs(script):
     for refs in ('at-once', 'serial', 'no-sources'):
         status, fails, _, at = train(script, '', refs=refs)
@@ -303,6 +339,7 @@ if __name__ == '__main__':
     script = args[0] if args else TOOLS / 'verification-train.sh'
     check(script)
     check_refs(script)
+    check_knobs(script)
     if other:
         same(script, other)
     print('ok' + (f': same runs, status lines and .fails as {other}' if other else ''))

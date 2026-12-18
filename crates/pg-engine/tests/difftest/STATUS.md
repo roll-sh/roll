@@ -462,6 +462,16 @@ all of it (round 9's seeds too with `GUARD_SEEDS`).
 
 ## Verification train (agent 162, since 2026-11-07)
 
+**Since 2026-12-18 (agent 363, the user's decision): two tiers of the train itself.**
+`tools/train-tiers.sh` lists them. `tools/batch-train.sh` lands a batch on the GATE (verify build
+with the lib's unit tests, clippy, every crate test binary, regress), built incrementally with
+the caps line `incremental 1`. `tools/full-suite.sh` runs the rest (the verify-checked tests,
+crash, power, isolation, pg_dump_tap) on origin's head after each landing, from a clean build,
+and reverts a candidate that breaks it (red twice on the head, green twice without it, not a
+known flake; else it reports "needs a look"): `~/.cache/pg-engine-train/full/result`. So a
+landed change can be taken back out minutes later: read that file before building on one.
+Measurements go through `tools/lane.sh`, which waits for both tiers.
+
 **Since 2026-11-16 (agent 242): three tiers.** Agents don't run the full train any more.
 
 1. `tools/quick-check.sh`, by the agent before it offers a change (header: steps, environment).

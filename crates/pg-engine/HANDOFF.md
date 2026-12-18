@@ -44806,6 +44806,26 @@ crash stage took 223 s on 1 thread, 120 s on 2, 110 s on 3 (they wait for fsyncs
 46-65). Trains 20261218-063403 and -075309: 33.2 and 44.5 minutes (four candidates in the second,
 ICU built anew for the changed build.rs).
 
+**Two tiers** (cand/a363-11; the user, 2026-12-18; `tools/train-tiers.sh` has the stage lists).
+The GATE lands a batch: verify build with the lib's unit tests, clippy, every crate test binary,
+regress (batch-train.sh; `BT_STAGES` another list for one batch). The FULL suite is the rest
+(the verify-checked tests, crash, power, isolation, pg_dump_tap): `tools/full-suite.sh`, started
+by each landing, runs it on origin's head from a clean build in its own worktree and containers
+(`btf-`), one at a time, at nice 19, and again while origin moves. Red twice (a failing test
+that passes again is a flake), it finds the candidate at fault among those landed since the
+last green head (`$BT_HOME/landed/`: suspect first, else halving), reverts its commits in one
+commit, runs the failing stages twice on that tree and pushes it through push.sh with a review
+it writes (the guard refuses any revert): only when green twice and the flake ledger does not
+know the test; else "needs a look" and nothing pushed (`revert ask` in caps: a branch
+`revert/<candidate>-<head>`). Results: `~/.cache/pg-engine-train/full/result`, `reports/`.
+Caps lines `nice N` (the gate's priority) and `incremental 1`: the gate builds on its last
+build as a quick-check does (kept in the worktree's target, a keepalive unit on it): expected
+11-13 minutes a gate against 20-22 from nothing; the full suite proves the clean build.
+Measurements: `tools/lane.sh` waits for the train and for a head of the full suite before it
+takes its lane (`tools/train-wait.sh --measure`) and is marked until it ends; the full suite's
+crash and power stages wait for marked measurements, and a waiting one goes before its next
+head. Tests: tools/test-batch.py, tools/test-full.py (the real push.sh), tools/test-train.py.
+
 **A red batch, one pass** (cand/a363-10). A batch with a candidate at fault took the full pass,
 the flake check, log2(n) halving passes and one more on the rest, each a build of the engine.
 Before the halving batch-train.sh asks which candidate the failing tests point at (its changed

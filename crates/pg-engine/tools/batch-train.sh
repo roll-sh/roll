@@ -69,6 +69,23 @@
 # Two more lines: "crash N" (the threads each crash stage runs its 30 seeds on, TRAIN_CRASH_JOBS;
 # missing: one seed after another) and "refs 1" (regress, isolation and pg_dump_tap one after
 # another, TRAIN_REF_POOL; missing: side by side).
+#
+# Two tiers since 2026-12-18 (the user; tools/train-tiers.sh has the stage lists). The train a
+# batch passes to land is the GATE: one build of the engine with the lib's unit tests, clippy,
+# every crate test binary and the regression suite. The rest (the assertions build's tests, the
+# crash and power stages, isolation, pg_dump_tap) is tools/full-suite.sh's, which this script
+# starts after a landing: it runs on origin's head, off the landing path, and takes a candidate
+# that broke it back out with a revert. BT_STAGES=<stages> (say every stage) is the gate of one
+# batch instead; BT_FULL=0 starts no full suite. Each landing leaves $BT_HOME/landed/<head>:
+# "base <origin before>" and a line "<candidate> <its commits as landed>" each, which the full
+# suite reads to tell candidates apart.
+# More caps lines: "nice N" (the train's priority, tools/heavy.sh's HEAVY_NICE; 19 without) and
+# "incremental 1": the gate builds as an agent's quick-check does, on the build the last gate
+# left in $BT_HOME/wt/target (TRAIN_INCREMENTAL): 1 to 3 minutes where a build from nothing is
+# 11 to 12. That build then stays between batches (up to BT_GATE_MAX_MB, 25000; a unit,
+# pg-engine-gate-keepalive, touches it every 110 s so the machine's cleanup of idle targets
+# leaves it; BT_KEEPALIVE=0: no unit); a gate that finds none builds from nothing once. A build
+# from nothing is then proved by the full suite, minutes after the landing.
 set -u
 BRANCH=docs/postgres-architecture-strategy
 H=${BT_HOME:-$HOME/.cache/pg-engine-train}
@@ -78,6 +95,8 @@ CPUS=${BT_CPUS:-0-5,18-23}
 SELF=$(cd "$(dirname "$0")" && pwd)/batch-train.sh
 REPO=$(cd "$(dirname "$0")/../../.." && pwd)
 export PATH="$HOME/.cargo/bin:$HOME/.local/bin:/usr/local/bin:/usr/bin:/bin"
+. "$(dirname "$SELF")/train-tiers.sh"
+GATE=${BT_STAGES:-$TIER_GATE}
 [ $# -gt 0 ] || { echo "usage: batch-train.sh <candidate branch>..." >&2; exit 2; }
 
 # --- start: detach ---------------------------------------------------------------------------
@@ -93,6 +112,8 @@ if [ -z "${BT_RUN:-}" ]; then
     --setenv=BT_DRY="${BT_DRY:-}" --setenv=BT_KEEP_TARGET="${BT_KEEP_TARGET:-}" \
     --setenv=BT_KEEP_DEPS="${BT_KEEP_DEPS:-}" --setenv=BT_DEPS_MAX_MB="${BT_DEPS_MAX_MB:-}" \
     --setenv=BT_TRAIN_SCRIPT="${BT_TRAIN_SCRIPT:-}" ${HEAVY_LOCK:+--setenv=HEAVY_LOCK="$HEAVY_LOCK"} \
+    --setenv=BT_STAGES="${BT_STAGES:-}" --setenv=BT_FULL="${BT_FULL:-}" --setenv=BT_KEEPALIVE="${BT_KEEPALIVE:-}" \
+    --setenv=BT_GATE_MAX_MB="${BT_GATE_MAX_MB:-}" ${HEAVY_NICE:+--setenv=HEAVY_NICE="$HEAVY_NICE"} \
     /usr/bin/sg docker -c "exec $SELF $* >>$RUN/log 2>&1" || exit 1
   echo "batch train $UNIT: $RUN (result in $RUN/result; progress in $RUN/log)"
   exit 0
@@ -111,11 +132,25 @@ done
 echo $$ >"$LOCK/pid"; echo "$RUN" >"$LOCK/run"
 WT=$H/wt TD=$H/train
 # What stays of the build after a batch (header; tools/build-prune.sh).
+# A caps line's number (header), read when asked.
+capv() { awk -v k="$1" '$1 == k && $2 ~ /^[1-9][0-9]*$/ {print $2; exit}' "$H/caps" 2>/dev/null; }
+# The unit that keeps the gate's build from the machine's cleanup (header, "incremental 1").
+keepalive() {
+  [ "${BT_KEEPALIVE:-1}" != 0 ] || return 0
+  systemctl --user is-active -q pg-engine-gate-keepalive 2>/dev/null && return 0
+  systemd-run --user --unit=pg-engine-gate-keepalive --collect --quiet \
+    sh -c 'while [ -d "$0" ]; do touch "$0/.keepalive"; sleep 110; done' "$WT/target" 2>/dev/null || true
+}
 prune() {
   [ -n "${BT_KEEP_TARGET:-}" ] && return
   # (The newest ICU4C build stays.)
   ls -dt "$H"/icu4c/*/ 2>/dev/null | tail -n +2 | while read -r d; do rm -rf "$d"; done
   [ -d "$WT/target" ] || return 0
+  if [ "$(capv incremental)" = 1 ]; then
+    # The gate's build stays for the next gate, without the caches of builds no longer made.
+    "$(dirname "$SELF")/build-prune.sh" --stale 6 "$WT/target" >>"$RUN/log" 2>&1
+    if [ "$(du -sm "$WT/target" | cut -f1)" -le "${BT_GATE_MAX_MB:-25000}" ]; then keepalive; return; fi
+  fi
   if [ "${BT_KEEP_DEPS:-1}" != 0 ]; then
     BUILD_PRUNE_ROOT="$WT" BUILD_PRUNE_MAX_MB="${BT_DEPS_MAX_MB:-4096}" "$(dirname "$SELF")/build-prune.sh" "$WT/target" >>"$RUN/log" 2>&1
   else
@@ -158,21 +193,25 @@ apply() {
 # and the pass's logs kept in $RUN/pass.<N> ($PD).
 train() {
   PD=$RUN/pass.$PASS
-  log "train pass $PASS: stages ${1:-all}${2:+, tests $2}"
+  log "train pass $PASS: stages ${1:-$GATE}${2:+, tests $2}"
   echo "=== pass $PASS" >>"$RUN/train.log"
   cap() { awk -v k="$1" '$1 == k && $2 ~ /^[1-9][0-9]*$/ {print $2; exit}' "$H/caps" 2>/dev/null; }
   J=$(cap jobs) T=$(cap threads) PL=$(cap pool)
   [ -n "$J$T$PL" ] && log "caps: ${J:+jobs $J }${T:+threads $T }${PL:+pool $PL}"
   CJ=$(cap crash) RF=$(cap refs)
   [ -n "$CJ$RF" ] && log "caps: ${CJ:+crash $CJ }${RF:+refs $RF}"
+  NI=$(cap nice) INC=$(cap incremental)
+  [ -n "$NI$INC" ] && log "caps: ${NI:+nice $NI }${INC:+incremental $INC}"
+  [ -z "$NI" ] || export HEAVY_NICE="$NI"
+  [ "$INC" = 1 ] && keepalive
   ICU=$H/icu4c/$(sha256sum "$WT/crates/pg-icu/build.rs" | cut -c1-16)
   mkdir -p "$ICU"
   # (No heavy slot: agents' parked jobs hold them while a train runs, heavy.sh's header.)
   HEAVY_NO_SLOT=1 taskset -c "$CPUS" "$WT/crates/pg-engine/tools/heavy.sh" env TRAIN_DIR="$TD" TRAIN_PREFIX="$P" PG_ICU_CACHE="$ICU" \
     ${J:+TRAIN_JOBS="$J"} ${T:+TRAIN_THREADS="$T"} ${PL:+TRAIN_POOL="$PL"} \
-    ${CJ:+TRAIN_CRASH_JOBS="$CJ"} ${RF:+TRAIN_REF_POOL="$RF"} \
+    ${CJ:+TRAIN_CRASH_JOBS="$CJ"} ${RF:+TRAIN_REF_POOL="$RF"} ${INC:+TRAIN_INCREMENTAL="$INC"} \
     ${RP:+TRAIN_PORTS="$RP"} ${IREF:+TRAIN_ISO_REF="127.0.0.1:$IREF"} TRAIN_NO_CHECKOUT=1 CARGO_TARGET_DIR="$WT/target" \
-    TRAIN_STAGES="${1:-build,clippy,tests,checked,crash,power,regress,iso,dump}" TRAIN_TESTS="${2:-}" \
+    TRAIN_STAGES="${1:-$GATE}" TRAIN_TESTS="${2:-}" \
     "${BT_TRAIN_SCRIPT:-$WT/crates/pg-engine/tools/verification-train.sh}" >>"$RUN/train.log" 2>&1
   mkdir -p "$PD"
   (cd "$TD" && for f in status ports infra ./*.log ./*.fails tests pgr/report iso/report pgdump/report \
@@ -252,7 +291,7 @@ if [ -n "$CANDS" ]; then
   else
     S=$(failing); B=$(fail_bins)
     res "train $ORIGIN + all (pass 0): failing $S${B:+ ($B)}"; why
-    case ",$S," in *,build,*|*,unfinished,*) S=clippy,tests,checked,crash,power,regress,iso,dump B= ;; esac
+    case ",$S," in *,build,*|*,unfinished,*) S=$(echo ",$GATE," | sed 's/,build,/,/; s/^,//; s/,$//') B= ;; esac
     # A failure that doesn't come back is a flake.
     train "build,$S" "$B"
     flakes 0 1
@@ -295,7 +334,7 @@ if [ -n "$CANDS" ]; then
         if green; then FINAL=$REST; break; fi
         S=$(failing); B=$(fail_bins)
         res "train $ORIGIN + $(echo $REST) (pass $((PASS - 1))): failing $S${B:+ ($B)}"; why
-        case ",$S," in *,build,*|*,unfinished,*) S=clippy,tests,checked,crash,power,regress,iso,dump B= ;; esac
+        case ",$S," in *,build,*|*,unfinished,*) S=$(echo ",$GATE," | sed 's/,build,/,/; s/^,//; s/,$//') B= ;; esac
       done
     fi
   fi
@@ -322,6 +361,19 @@ if [ -n "$FINAL" ]; then
   fi
   cat "$RUN/push.log" >>"$RUN/log"
   for c in $FINAL; do res "candidate $c $([ -n "$PUSHED" ] && echo landed || echo green-not-pushed)"; done
+  # Which commits are whose (the full suite's, header): also for a head pushed by hand after
+  # the guard's refusal.
+  mkdir -p "$H/landed"
+  {
+    echo "base $ORIGIN"
+    rest=$(git -C "$WT" rev-list --reverse "$ORIGIN..$HEAD")
+    for c in $FINAL; do
+      n=$(commits "$c" | wc -l)
+      echo "$c $(echo "$rest" | head -n "$n" | paste -sd' ' -)"
+      rest=$(echo "$rest" | tail -n +"$((n + 1))")
+    done
+  } >"$H/landed/$HEAD"
+  [ -z "$PUSHED" ] || [ "${BT_FULL:-1}" = 0 ] || "$(dirname "$SELF")/full-suite.sh" --start >>"$RUN/log" 2>&1
 fi
 res "pushed ${PUSHED:-nothing}"
 rc=1

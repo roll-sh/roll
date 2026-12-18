@@ -16,7 +16,12 @@ with BT_DRY=1 (nothing is pushed) and BT_RUN set (in this process, not a systemd
   named after ONE pass without it, the rest lands;
 - the failing test points at an innocent candidate: one pass more, then the halving names the
   right one;
-- it points at nobody, or at two: the halving, as before.
+- it points at nobody, or at two: the halving, as before;
+- the first pass is the gate (tools/train-tiers.sh's TIER_GATE; BT_STAGES another list), every
+  stage of the train is in one of the two tiers, and a green batch leaves the landing's record
+  ($BT_HOME/landed/<head>: the base and each candidate's commits);
+- the caps lines "nice N" and "incremental 1" reach the train (HEAVY_NICE, TRAIN_INCREMENTAL),
+  and with "incremental 1" the worktree's build is still there after the batch.
 A few seconds.
 """
 import os
@@ -33,7 +38,9 @@ TRAIN = r'''#!/bin/sh
 # Stand-in for verification-train.sh: a status file from what the worktree holds.
 WT=$(dirname "$CARGO_TARGET_DIR"); D=$TRAIN_DIR
 mkdir -p "$D"; rm -f "$D"/*.fails; : >"$D/status"
-echo "$(ls "$WT/marks" 2>/dev/null | tr '\n' ' ')| ${TRAIN_STAGES:-} | ${TRAIN_TESTS:-}" >>"$STUB_ROOT/passes"
+echo "$(ls "$WT/marks" 2>/dev/null | tr '\n' ' ')| ${TRAIN_STAGES:-} | ${TRAIN_TESTS:-} | nice $(awk '{print $19}' /proc/self/stat) incremental ${TRAIN_INCREMENTAL:-0}" >>"$STUB_ROOT/passes"
+# (What an incremental build leaves: gone after a batch unless the gate keeps its build.)
+mkdir -p "$CARGO_TARGET_DIR/verify/incremental/pg_engine-1/s-1"; : >"$CARGO_TARGET_DIR/verify/incremental/pg_engine-1/s-1/dep-graph.bin"
 bad=
 [ -e "$WT/marks/bad" ] && bad=1
 if [ -e "$WT/marks/flaky" ] && [ ! -e "$STUB_ROOT/flaked" ]; then bad=1; : >"$STUB_ROOT/flaked"; fi
@@ -55,9 +62,10 @@ def sh(*args, cwd=None, env=None):
     return r.stdout
 
 
-def batch(script, cands):
+def batch(script, cands, caps='', stages=None):
     """Run `script` on candidates {name: [paths its commit adds]}: (result lines, the passes'
-    marks, the flake ledger)."""
+    marks, the flake ledger, more: each pass's stages and what else the train saw, the landing's
+    record, whether the worktree's build is still there)."""
     with tempfile.TemporaryDirectory(prefix='batch-check-') as d:
         root = Path(d)
         git = ['git', '-c', 'user.name=t', '-c', 'user.email=t@localhost', '-c', 'init.defaultBranch=main']
@@ -66,6 +74,8 @@ def batch(script, cands):
         tools = co / 'crates/pg-engine/tools'
         shutil.copytree(TOOLS, tools, ignore=shutil.ignore_patterns('bench', 'compat', 'refimage', 'powercut', 'fdwtraffic', '__pycache__'))
         shutil.copyfile(script, tools / 'batch-train.sh')
+        # (As the repository's: the worktree's build is not an untracked file to clean away.)
+        (co / '.gitignore').write_text('/target\n')
         (co / 'crates/pg-icu').mkdir()
         (co / 'crates/pg-icu/build.rs').write_text('fn main() {}\n')
         (co / 'crates/pg-engine/tests').mkdir()
@@ -97,19 +107,31 @@ def batch(script, cands):
         run.mkdir(parents=True)
         cpus = ','.join(str(c) for c in sorted(os.sched_getaffinity(0)))
         env = dict(os.environ, HOME=str(root / 'home'), STUB_ROOT=str(root), BT_RUN=str(run), BT_HOME=str(root / 'bt'),
-                   BT_DRY='1', BT_KEEP_TARGET='1', BT_CPUS=cpus, BT_TRAIN_SCRIPT=str(root / 'train.sh'), BT_PREFIX='stub',
+                   BT_DRY='1', BT_FULL='0', BT_KEEPALIVE='0', BT_CPUS=cpus, BT_TRAIN_SCRIPT=str(root / 'train.sh'), BT_PREFIX='stub',
                    HEAVY_LOCK=str(root / 'heavy-lock'), HEAVY_MIN_FREE_GB='0', GIT_CONFIG_GLOBAL='/dev/null',
                    GIT_AUTHOR_NAME='t', GIT_AUTHOR_EMAIL='t@localhost', GIT_COMMITTER_NAME='t', GIT_COMMITTER_EMAIL='t@localhost')
-        for k in ('BT_PORTS', 'BT_FLAKE_LIMIT', 'BT_KEEP_DEPS', 'HEAVY_NO_SLOT', 'CARGO_TARGET_DIR', 'QC_MAP', 'QC_DIR'):
+        for k in ('BT_PORTS', 'BT_FLAKE_LIMIT', 'BT_KEEP_DEPS', 'BT_KEEP_TARGET', 'BT_STAGES', 'BT_GATE_MAX_MB', 'HEAVY_NO_SLOT',
+                  'HEAVY_NICE', 'CARGO_TARGET_DIR', 'QC_MAP', 'QC_DIR'):
             env.pop(k, None)
-        (root / 'home').mkdir()
+        if stages:
+            env['BT_STAGES'] = stages
+        (root / 'bt').mkdir(exist_ok=True)
+        (root / 'bt/caps').write_text(caps)
+        # (build-prune.sh's cargo: nothing to clean in a stand-in build.)
+        (root / 'home/.cargo/bin').mkdir(parents=True)
+        (root / 'home/.cargo/bin/cargo').write_text('#!/bin/sh\nexit 0\n')
+        (root / 'home/.cargo/bin/cargo').chmod(0o755)
         r = subprocess.run(['sh', str(tools / 'batch-train.sh')] + [f'cand/{n}' for n in cands], env=env, cwd=co,
                            stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=120)
         assert (run / 'result').exists(), f'no result: {r.stdout}{r.stderr}\n{(run / "log").read_text() if (run / "log").exists() else ""}'
         result = [l.replace(base, 'BASE') for l in (run / 'result').read_text().splitlines()]
-        passes = [l.split('|')[0].split() for l in (root / 'passes').read_text().splitlines()]
+        lines = (root / 'passes').read_text().splitlines()
+        passes = [l.split('|')[0].split() for l in lines]
         ledger = (root / 'bt/flakes.tsv').read_text().splitlines() if (root / 'bt/flakes.tsv').exists() else []
-        return result, passes, ledger
+        landed = [f.read_text().replace(base, 'BASE').splitlines() for f in sorted((root / 'bt/landed').glob('*'))] if (root / 'bt/landed').exists() else []
+        more = dict(stages=[l.split('|')[1].strip() for l in lines], seen=[l.split('|')[3].strip() for l in lines], landed=landed,
+                    built=(root / 'bt/wt/target/verify/incremental/pg_engine-1/s-1/dep-graph.bin').exists())
+        return result, passes, ledger, more
 
 
 def verdicts(result):
@@ -153,7 +175,7 @@ SCENARIOS = {
 
 def check(script, other=None):
     for name, (cands, said, passes) in SCENARIOS.items():
-        result, ran, ledger = batch(script, cands)
+        result, ran, ledger, more = batch(script, cands)
         expect(verdicts(result), (said, True), f'{name}: the candidates, and a push\n' + '\n'.join(result))
         expect(ran, passes, f'{name}: the passes')
         expect(len(ledger), 1 if name == 'flake' else 0, f'{name}: flakes in the ledger')
@@ -161,6 +183,22 @@ def check(script, other=None):
                {'suspect': ['cand/c2:'], 'wrong suspect': ['cand/c1:']}.get(name, []), f'{name}: the suspect lines')
         if other:
             expect(verdicts(batch(other, cands)[0]), verdicts(result), f'{name}: the candidates against {other}')
+        # The gate: the first pass's stages, then the failing ones; the landing's record.
+        tiers = dict(l.split('=') for l in (TOOLS / 'train-tiers.sh').read_text().splitlines() if l.startswith('TIER_'))
+        expect(more['stages'][0], tiers['TIER_GATE'], f'{name}: the first pass\'s stages')
+        expect(set(more['stages'][1:]), set() if name == 'green' else {'build,tests'}, f'{name}: the later passes\' stages')
+        expect(more['seen'][0], 'nice 19 incremental 0', f'{name}: the train\'s priority and build without caps')
+        landed = [c.split()[1] for c in said if 'green' in c]
+        expect([[l.split()[0] for l in rec] for rec in more['landed']], [['base'] + landed], f'{name}: the landing\'s record')
+        assert all(len(l.split()) == 2 for l in more['landed'][0]), more['landed']
+    stages = set(tiers['TIER_GATE'].split(',')) | set(tiers['TIER_FULL'].split(','))
+    expect(stages, set('build,clippy,tests,checked,crash,power,regress,iso,dump'.split(',')), 'the stages of the two tiers together')
+    # Another gate for one batch; the caps.
+    cands = SCENARIOS['green'][0]
+    _, _, _, more = batch(script, cands, stages='build,tests')
+    expect((more['stages'], more['built']), (['build,tests'], False), 'BT_STAGES: the stages; no build left without "incremental 1"')
+    _, _, _, more = batch(script, cands, caps='nice 10\nincremental 1\n')
+    expect((more['seen'], more['built']), (['nice 10 incremental 1'], True), 'caps "nice 10" and "incremental 1": what the train saw; its build kept')
 
 
 if __name__ == '__main__':

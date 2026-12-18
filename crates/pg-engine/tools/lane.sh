@@ -129,6 +129,11 @@ cleanup() {
 }
 trap cleanup EXIT
 trap '[ -n "$CPID" ] && kill -TERM "-$CPID" 2>/dev/null; exit 130' INT TERM
+# No measurement under the batch train's or the full suite's load: wait for both before the
+# lane is taken (nobody waits behind a parked holder). From then until this script ends it is
+# marked as a measurement, and the full suite's crash and power stages wait for it
+# (tools/train-wait.sh --measure). LANE_NO_TRAIN_WAIT=1: neither.
+[ -n "${LANE_NO_TRAIN_WAIT:-}" ] || "$(dirname "$0")/train-wait.sh" --measure
 exec 8>>"$L.lock"
 if ! flock -n 8; then
   show

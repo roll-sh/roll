@@ -146,13 +146,22 @@ def quick_check(script, build_fails=False, train=False, slot=False, checked=Fals
         for fd in held:
             os.close(fd)
         # Nothing of the run is left (its keepalive, a build, a suite).
-        left = lambda: [p for p in os.listdir('/proc') if p.isdigit() and str(root).encode() in (open(f'/proc/{p}/cmdline', 'rb').read() if os.path.exists(f'/proc/{p}/cmdline') else b'')]
+        def cmdline(p):
+            # (A process that ends while it is read: gone.)
+            try:
+                return open(f'/proc/{p}/cmdline', 'rb').read()
+            except OSError:
+                return b''
+        left = lambda: [p for p in os.listdir('/proc') if p.isdigit() and str(root).encode() in cmdline(p)]
         deadline = time.monotonic() + 5
         while left() and time.monotonic() < deadline:
             time.sleep(0.1)
         stray = left()
         for p in stray:
-            os.kill(int(p), 15)
+            try:
+                os.kill(int(p), 15)
+            except ProcessLookupError:
+                pass
         more.update(stray=stray, keepalive=(root / 'co/target/.keepalive').exists())
         plain = lambda l: re.sub(r'\b[0-9a-f]{9}\b', 'HEAD', re.sub(r'\b\d{4,5}\b', 'PORT', l.replace(str(root), '')))
         lines = [re.sub(r' \d+s\b', ' Ns', plain(l)) for l in r.stdout.splitlines()]
