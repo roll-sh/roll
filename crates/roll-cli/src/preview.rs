@@ -1688,8 +1688,20 @@ pub async fn run(api: &Api, as_json: bool, cmd: Preview) -> anyhow::Result<()> {
             v
         }
         Preview::Settings { project, set } => {
-            let path = format!("/v1/previews/projects/{}/settings", project_id(api, &project).await?);
-            if set.is_empty() { api.get(&path).await? } else { api.call(reqwest::Method::PUT, &path, Some(patch(&set)?)).await? }
+            let id = project_id(api, &project).await?;
+            let path = format!("/v1/previews/projects/{id}/settings");
+            if set.is_empty() {
+                api.get(&path).await?
+            } else {
+                let v = api.call(reqwest::Method::PUT, &path, Some(patch(&set)?)).await?;
+                // Rules saved that still wait on a lasting approval in roll secrets: how to ask.
+                for l in v["lasting_needed"].as_array().into_iter().flatten() {
+                    if let Some(hint) = crate::lasting_hint(l, Some(&id)) {
+                        eprintln!("roll: {}{hint}", s(&l["name"]));
+                    }
+                }
+                v
+            }
         }
         Preview::Open { preview, service, browser } => {
             let p = api.get(&format!("/v1/previews/{preview}")).await?;

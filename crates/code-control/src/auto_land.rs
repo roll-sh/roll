@@ -161,7 +161,19 @@ impl Code {
     }
 
     async fn auto_land_now(&self, r: &RepoRow, c: &Change, by: &str) -> Result<()> {
-        let head = self.store.resolve_or_404(&r.id, &c.head)?;
+        // Its commits, or (squashing) its one commit, as Land would; one it can't make turns it off.
+        let committer = self.signature(&self.person_caller(by)?.unwrap_or(Caller::Admin), None);
+        let head = match self.land_tip(r, c, &committer).await {
+            Ok(tip) => tip,
+            Err(Error::Coded(409, why, _)) => {
+                self.db.set_auto_land(&c.id, None)?;
+                self.db.add_change_events(&c.id, &[("auto_land", json!({ "on": false, "reason": why }))], None)?;
+                self.db.write(|db| crate::inbox::auto_land(db, by, &c.id, &r.id))?;
+                self.emit_change(&self.change_or_404(&c.id)?);
+                return Ok(());
+            }
+            Err(e) => return Err(e),
+        };
         // Only the head it checked, while it's open and auto-land is on (a push, a close or Turn
         // off meanwhile wins): one write claims it.
         if !self.db.claim_auto_land(&c.id, &c.head)? {

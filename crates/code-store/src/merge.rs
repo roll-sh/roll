@@ -132,10 +132,12 @@ pub enum RebaseStop {
 
 impl Store {
     /// A branch squashed (GitHub's "Squash and merge"): one changeset on `base` holding, for every
-    /// path the first-parent chain from `head` down to `base` touched, what `head` has there (merges
-    /// in the line are fine: their files are relative to their first parent too), with `author`,
-    /// `committer` and `message`. Its tree is `head`'s. More than [`REBASE_MAX`] changesets, or
-    /// `base` not on the chain, is [`RebaseStop::TooLong`]; nothing changed is `Ok(base)`.
+    /// path the first-parent chain from `head` touched until it reaches `base`'s own first-parent
+    /// line (a branch that merged main has its merge base on a merge's other side), what `head` has
+    /// there (merges in the line are fine: their files are relative to their first parent too), with
+    /// `author`, `committer` and `message`; the line's other authors go in as `Co-authored-by`
+    /// trailers (GitHub's). Its tree is `head`'s. More than [`REBASE_MAX`] changesets, or no way
+    /// down to `base`'s line, is [`RebaseStop::TooLong`]; nothing changed is `Ok(base)`.
     pub async fn squash(
         &self,
         repo: &str,
@@ -146,11 +148,16 @@ impl Store {
         message: String,
     ) -> anyhow::Result<Result<ChangesetId, RebaseStop>> {
         let mut paths = std::collections::BTreeSet::new();
+        let mut others: Vec<(String, String)> = Vec::new();
         let mut cur = *head;
         let mut walked = 0;
-        while cur != *base {
+        while cur != *base && !self.is_fp_ancestor(repo, &cur, base)? {
             let m = self.meta_or_404(repo, &cur)?;
             paths.extend(m.cs.files.keys().cloned());
+            let who = (m.cs.author.name(), m.cs.author.email());
+            if who.1 != author.email() && !others.iter().any(|o| o.1 == who.1) {
+                others.push(who);
+            }
             walked += 1;
             let Some(p) = m.cs.parents.first().copied() else { return Ok(Err(RebaseStop::TooLong)) };
             if walked > REBASE_MAX {
@@ -176,6 +183,11 @@ impl Store {
         }
         if edits.is_empty() {
             return Ok(Ok(*base));
+        }
+        let mut message = message;
+        if !others.is_empty() {
+            // Oldest first, after a blank line: git's trailers.
+            message = format!("{}\n\n{}\n", message.trim_end(), others.iter().rev().map(|(n, e)| format!("Co-authored-by: {n} <{e}>")).collect::<Vec<_>>().join("\n"));
         }
         let id = self
             .create_changeset(repo, crate::NewChangeset { base: Some(*base), other_parents: Vec::new(), author, committer: Some(committer.clone()), message, edits })

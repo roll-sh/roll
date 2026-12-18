@@ -3461,14 +3461,28 @@ its network. Every credential of the link is one of two roles:
   roll apps' own rotation of the link changes the same role, so a resolve reads the new one
   either way.
 - **The issued fields** are a role made for the link (`roll_` and 12 letters and digits). It
-  holds `pg_read_all_data`, so it reads every table whoever owns it. With `permission: write`
-  (the default) it also holds `pg_write_all_data` and everything on the schema `public`, and
+  never holds a predefined role (checked when it's made): `pg_read_all_data` would read the
+  catalogs' credentials (a subscription's connection string, user mappings' options,
+  `pg_authid`'s verifiers). With `permission: read` it's a member of `roll_reader` (roll
+  Postgres' reader, [permissions.md](permissions.md), "Postgres SQL"): `SELECT` on the tables,
+  views and sequences the app's own roles own, under their row security, and no owner's
+  rights. With `permission: write` (the default) it has everything on the schema `public`, and
   it's a member of the branch's own role (its rights, not its name: `WITH INHERIT TRUE, SET
-  FALSE`), so a migration can alter and drop the tables the app's role owns, and through that
-  role's membership the ones `roll_owner` took over from a revoked role. Asking for a `write`
+  FALSE`), so it reads and writes the app's tables and a migration can alter and drop the
+  tables the app's role owns, and through that role's membership the ones `roll_owner` took
+  over from a revoked role; `roll_reader` reads what it makes. A link role issued before
+  2026-12-18 keeps the predefined roles it was given until it's issued again.
+- **A data copy's role** (roll apps' `data copy`) is made for one copy, for its TTL, and loads
+  only the dump roll supplies: it's a member of `roll_reader` and of `pg_write_all_data` and
+  of nothing else (checked once it's made), with everything on `public` and `CREATE` on the
+  database. `pg_write_all_data` reads no row, but what it still allows is this: writing to any
+  table on the compute, in every database there, the superuser's and an extension's included,
+  and telling whether a row exists by the unique violation an insert of it meets. That's why
+  it's the copy's alone, ended (its sessions too) when the copy is. Asking for a `write`
   role also asks roll Postgres for the branch's own role (made then, if the branch had none),
   which hands it whatever the superuser made in the app's schemas since. A `read` role asks for
-  nothing: a database linked only to be read keeps its owner.
+  nothing: a database linked only to be read keeps its owner, so a table the superuser still
+  owns there isn't readable until the branch's role, or SQL that writes, takes it over.
 
 **A link from before this change switches by itself.** Live fields are read on every resolve, so
 the next one answers with the branch's own role, and the app connects as the database's owner
@@ -10293,6 +10307,29 @@ reads any key there alone.
   exception is a backup schedule a person set up (or a token of theirs): turning approved reveals
   on pauses it in the same write (`paused_why` says so), until it's set up again with a lasting
   approval in each environment that asks.
+- **Links into it.** A value elsewhere in the project that references it (`${production.db.PASSWORD}`
+  written in `staging`) or a folder that imports one of its folders (`staging:/api` importing
+  `production:/db`) is read by everyone who reads that folder: roll apps' and previews' runtimes,
+  checks, tokens with no person, workload identities' logins, people. So it's lasting access too,
+  for as long as it's there: `lasting: {registration: "value-reference", name: <the key that
+  references it>, environment, paths: [its folder], keys: [its key], to: "<environment>:<folder>"}`
+  (its source), or `{registration: "import", name: "<environment>:<folder>", environment, paths:
+  [the folder imported], to: "<environment>:<folder>"}` (`what`: "DB_URL in staging:/ references
+  production:/db (PASSWORD): everyone who reads staging:/ reads it until the reference is
+  removed"). A person's write that makes one (a set, a move, a rollback, an applied change request,
+  a promote that copies one, a new environment's values) or the imports that add one wait on a
+  lasting approval for exactly it, used in the same write, which records it (no look approval
+  pays for it); the operator and tokens with no person record theirs without one. Writing the same
+  value again, or the same imports, asks nothing; a link the value or the imports no longer have
+  goes with its record. roll's own rotations and renames make none. Personal values aren't
+  links: their person is their only reader, and each of their reads is asked anyway. **The
+  resolver hands a value out through such a link only while it's recorded**, to every reader:
+  without a record it's a problem ("…reaches production, which asks for approved reveals, through
+  a reference with no lasting approval…"), never the value. When approved reveals are turned on,
+  every reference and import into the environment from the project's other environments is
+  recorded as made before it, in the same write, so running services keep reading (counted in the
+  audit row's "registrations made before it keep running", listed with no approval). Links into an
+  environment that already asked when roll began recording them were recorded the same way, once.
 - **Reviewing lasting access.** `GET …/environments/{env}/lasting-access` (`roll secrets envs
   lasting-access production`; the dashboard's environment settings, "Reads as people" under the
   "Approved reveals" switch) lists every registration that reads the environment later as a
@@ -10301,7 +10338,9 @@ reads any key there alone.
   `lasting.trust`), its keys
   bound to hosts, its folders shared with other projects, the project's gateways and its backup
   schedule (`id` the project's), roll previews' rules recorded here (`id` the rule; saved while it
-  asked, so with their approval, unless an admin's session saved them), and, as what happened, the promotes made out of it under a
+  asked, so with their approval, unless an admin's session saved them), the references and imports
+  into it from the project's other environments (`id` `lnk_…`; listed whoever wrote them, `person`
+  empty when no person did), and, as what happened, the promotes made out of it under a
   lasting approval. Each row is the registration as a lasting request names
   it (`lasting`: kind, name, folders and keys, and where values go: a sync's target with its URLs
   by host only, the hosts, the project; never a credential), `what` in roll's words, its maker and
@@ -10314,7 +10353,8 @@ reads any key there alone.
   anyone else. It changes nothing. Its approvers act on a row through the registration's own
   route, audited as always: pause a sync, disable an identity, unbind a key's hosts, unshare a
   folder, remove a gateway, stop the backups, turn previews' `secrets.allow_production` off
-  (previews' own rules route). References a product bound (`roll://`, read as its maker) are that
+  (previews' own rules route), remove an import (`PUT …/imports` of the folder in `lasting.to`), or
+  have the writer change the referencing key (`lasting.name` in `lasting.to`). References a product bound (`roll://`, read as its maker) are that
   product's to list, so they're not here: each read is audited as `secrets.resolve`, naming its
   maker.
 - **Copies out of it.** A person whose reveals wait there can't promote its values into an

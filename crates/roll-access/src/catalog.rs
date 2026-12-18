@@ -192,6 +192,11 @@ pub struct Row {
     /// is public (docs/mcp.md, "Flow guard"). roll code's own MCP server finds the same places
     /// (`code_control::mcp_flow`), and roll-mcp marks a tool on an [`Lands::Out`] row open-world.
     pub lands: Option<Lands>,
+    /// A create whose product makes the resource unprotected (a Redis database: its own
+    /// `protected` mark starts off, and a body asking for it is `admin`): a rule limited to
+    /// unprotected resources (a developer's default, docs/members.md) may make it
+    /// (`Target::Create`'s `unprotected`).
+    pub makes_unprotected: bool,
 }
 
 /// Where a request's text lands ([`Row::lands`]). Only targets and visibility are read, never the
@@ -498,7 +503,7 @@ impl Row {
 }
 
 const fn row(method: &'static str, route: &'static str, product: &'static str, act: Act, target: Tgt) -> Row {
-    Row { method, route, product, act, target, env: EnvFrom::None, path_query: None, reveals: &[], redacts_body: &[], copies_from: None, index: None, index_prefix: "", lends: None, filters_itself: false, filters_index: false, secret_key: false, filters_keys: false, admin_if: None, admin_if_field: None, capable: &[], project_in_body: None, path_body: None, array_body: false, needs_too: None, standing: false, session_only: None, writes_too: None, never_asks: false, reads_with: None, refuses_without_person: None, publishes: None, flow_holds: None, lands: None }
+    Row { method, route, product, act, target, env: EnvFrom::None, path_query: None, reveals: &[], redacts_body: &[], copies_from: None, index: None, index_prefix: "", lends: None, filters_itself: false, filters_index: false, secret_key: false, filters_keys: false, admin_if: None, admin_if_field: None, capable: &[], project_in_body: None, path_body: None, array_body: false, needs_too: None, standing: false, session_only: None, writes_too: None, never_asks: false, reads_with: None, refuses_without_person: None, publishes: None, flow_holds: None, lands: None, makes_unprotected: false }
 }
 
 const R: Act = Act::Is(Action::Read);
@@ -642,6 +647,11 @@ impl Row {
     }
     const fn standing(mut self) -> Row {
         self.standing = true;
+        self
+    }
+    /// See [`Row::makes_unprotected`].
+    const fn makes_unprotected(mut self) -> Row {
+        self.makes_unprotected = true;
         self
     }
     /// See [`Row::publishes`].
@@ -1126,6 +1136,13 @@ fn nosql_patch_action(b: &Value) -> Action {
     } else {
         Action::Write
     }
+}
+
+/// A Redis database made protected (`"protected": true`) is `admin`: a developer's default reaches
+/// only unprotected ones (docs/members.md), so they never make one they then can't change. The
+/// rest is `write`.
+fn made_protected_action(b: &Value) -> Action {
+    if b.get("protected") == Some(&Value::Bool(true)) { Action::Admin } else { Action::Write }
 }
 
 /// Redis: commands that only read are `read`, flushes `delete`, the rest `write`.
@@ -1761,12 +1778,20 @@ static ROWS: &[Row] = &[
     // Makes one of roll's short list of extensions that need a superuser (pg_stat_statements), as
     // roll's own SQL: a schema change, never the superuser in the caller's hands.
     row("POST", "/v1/endpoints/{id}/extensions", "postgres", W, one(PG, "endpoint")),
+    // The slowest statements the database's own roles ran, with their text, read as roll's own
+    // SQL (read-only SQL's role can't see others' text in pg_stat_statements).
+    row("GET", "/v1/endpoints/{id}/slow-queries", "postgres", R, one(PG, "endpoint")),
+    // Every session's state, waits and blockers and the health checks, read as roll's own SQL;
+    // statements' text only for the database's own roles, never one that holds a password.
+    row("GET", "/v1/endpoints/{id}/activity", "postgres", R, one(PG, "endpoint")),
     // ── Redis ──
     row("GET", "/v1/redis", "redis", R, Tgt::AnyGrant),
     row("GET", "/v1/redis/databases", "redis", R, list("id")).reveals(REDIS_SECRETS),
-    row("POST", "/v1/redis/databases", "redis", W, create("redis", "id")).reveals(REDIS_SECRETS),
+    // A database starts unprotected, so a developer in the project makes one (docs/members.md);
+    // asking for it protected, or changing the mark, is a project admin's.
+    row("POST", "/v1/redis/databases", "redis", Act::Body(made_protected_action), create("redis", "id")).reveals(REDIS_SECRETS).makes_unprotected(),
     row("GET", "/v1/redis/databases/{id}", "redis", R, one(PG, "database")).reveals(REDIS_SECRETS),
-    row("PATCH", "/v1/redis/databases/{id}", "redis", W, one(PG, "database")).reveals(REDIS_SECRETS),
+    row("PATCH", "/v1/redis/databases/{id}", "redis", W, one(PG, "database")).reveals(REDIS_SECRETS).admin_if_field(&["protected"]),
     row("DELETE", "/v1/redis/databases/{id}", "redis", D, one(PG, "database")),
     row("POST", "/v1/redis/databases/{id}/branches", "redis", W, one(PG, "database")).reveals(REDIS_SECRETS),
     row("POST", "/v1/redis/databases/{id}/restore", "redis", D, one(PG, "database")),
