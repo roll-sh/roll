@@ -3708,6 +3708,25 @@ impl Node for ProjectNode {
         self.whole = !self.tried;
     }
 
+    /// (Rows the input makes as projected, `passed`, read one at a time: no expression is
+    /// evaluated over them, so the input may pass them over. Any other projection's rows are
+    /// made and evaluated, as PostgreSQL's are: a volatile function is called, an error
+    /// raised.)
+    fn skip_rows(&mut self, n: u64, ctx: &ExecCtx) -> Result<u64> {
+        if !self.tried {
+            self.compute_below(ctx)?;
+            self.kernels = arith_kernels(self.exprs.iter());
+        }
+        if self.passed && self.run.is_none() && !self.piped {
+            return self.input.skip_rows(n, ctx);
+        }
+        let mut k = 0;
+        while k < n && self.next(ctx)?.is_some() {
+            k += 1;
+        }
+        Ok(k)
+    }
+
     fn next_item(&mut self, ctx: &ExecCtx) -> Result<Option<super::pipe::Item>> {
         if !self.piped {
             return Ok(self.next(ctx)?.map(|r| super::pipe::Item::Row(r, super::pipe::ALL)));
@@ -5402,11 +5421,13 @@ impl Node for LimitNode {
             self.state = Some((limit, offset));
         }
         let (limit, skip) = self.state.as_mut().unwrap();
-        while *skip > 0 {
-            if self.input.next(ctx)?.is_none() {
+        if *skip > 0 {
+            // (The input passes them over its own way, `Node::skip_rows`; at its end no row
+            // is left to give.)
+            let n = std::mem::take(skip);
+            if self.input.skip_rows(n, ctx)? < n {
                 return Ok(None);
             }
-            *skip -= 1;
         }
         match limit {
             Some(0) => {

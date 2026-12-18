@@ -173,6 +173,18 @@ pub trait Rest {
 pub trait Node {
     fn next(&mut self, ctx: &ExecCtx) -> Result<Option<Row>>;
 
+    /// `next` up to `n` times, the rows thrown away (an OFFSET's): how many there were, fewer
+    /// than `n` at the node's end. A node whose rows nothing else reads may pass them over
+    /// unmade (a sequential scan: read and counted as `next` counts them, not decoded;
+    /// PostgreSQL's Limit fetches a skipped tuple and deforms nothing of it).
+    fn skip_rows(&mut self, n: u64, ctx: &ExecCtx) -> Result<u64> {
+        let mut k = 0;
+        while k < n && self.next(ctx)?.is_some() {
+            k += 1;
+        }
+        Ok(k)
+    }
+
     /// `next`'s row and, after it, the rows the node holds ready that the next calls of
     /// `next` would give (a parallel scan: the rest of the batch its workers sent), pushed to
     /// `out` in that order: what `next` alone gives, a run at a call. False: no row is left.
