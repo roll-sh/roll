@@ -1,0 +1,561 @@
+//! A person's own profile (docs/code/bots.md §7.9): preferences their bots follow and notes kept
+//! for them, the person's and no owner's. It's keyed by the person (their roll code owner,
+//! `own_…`), so leaving an org leaves it as it is, and no org's admin, member, token or audit log
+//! reaches it: the person reads and changes it (`/v1/code/me/profile…`), and a bot's turn reads and
+//! writes it only for the person it acts for, only in that person's own chat with it:
+//!
+//! - **Preferences** load into the person's own chats with their bots, and with other bots (an
+//!   org's) while they let them (`other_bots`); never into a mention, a routine, a goal, any other
+//!   person's turn or another person's personal bot: those runs are mirrored where others read.
+//! - **Notes** reach a bot only there too, when it asks (`read_my_profile`).
+//! - **A bot's write is pending** until the person confirms it in their session (its card, or
+//!   `…/confirm`): a pending entry never loads. A bot writes only from a turn that read nothing
+//!   untrusted, by its row or its token's live flow-guard mark. Each write is a receipt on the turn
+//!   the person can undo, with no row in the bot owner's audit log.
+//! - **Secrets** never pass through here: `save_to_profile` with kind `secret` opens a card naming
+//!   the person's own roll secrets project ([`crate::ProfileSecrets`]: made on first use, kept by
+//!   id, never one with other members), and the card is `saved` only once the key is there.
+
+use super::api::{bot_or_404, member_owner};
+use super::{BotCaller, BotRow, OPERATOR, parse_json};
+use crate::api::{Body, Via};
+use crate::db::now;
+use crate::model::OwnerKind;
+use crate::{Caller, Code, Error, Result, new_id};
+use axum::extract::{Path, State};
+use axum::http::{HeaderMap, StatusCode};
+use axum::routing::{get, patch, post, put};
+use axum::{Json, Router};
+use code_sql::{OptionalExtension, params};
+use serde_json::{Value, json};
+use std::sync::Arc;
+
+type S = State<Arc<Code>>;
+
+pub(crate) const SCHEMA: &str = r#"
+-- A person's own profile (bots.md §7.9): what their bots follow and keep for them. `person` is
+-- their roll code owner; `source` `{"kind":"person"}` or `{"kind":"turn","bot":…,"turn":…}`;
+-- `pending` a bot's write the person hasn't confirmed (never loaded); `forgotten_at` a bot's
+-- forget, which its receipt undoes for a week.
+CREATE TABLE IF NOT EXISTS person_profile (
+    id TEXT PRIMARY KEY,
+    person TEXT NOT NULL,
+    kind TEXT NOT NULL,
+    text TEXT NOT NULL,
+    source TEXT NOT NULL,
+    created_at INTEGER NOT NULL,
+    updated_at INTEGER NOT NULL,
+    forgotten_at INTEGER,
+    pending INTEGER NOT NULL DEFAULT 0,
+    confirmed_at INTEGER
+);
+CREATE INDEX IF NOT EXISTS person_profile_person ON person_profile (person, kind, created_at);
+-- `secrets_project`: the roll secrets project of their profile's secrets, by id (never by name).
+CREATE TABLE IF NOT EXISTS person_profile_settings (
+    person TEXT PRIMARY KEY,
+    other_bots INTEGER NOT NULL DEFAULT 1,
+    secrets_project TEXT,
+    updated_at INTEGER NOT NULL
+);
+"#;
+
+/// The most one entry holds.
+pub(crate) const TEXT_MAX: usize = 2 << 10;
+/// The most entries a person keeps.
+pub(crate) const ENTRIES: i64 = 200;
+/// The most of a person's preferences a turn loads.
+pub(crate) const LOAD_MAX: usize = 8 << 10;
+/// The longest secret's name a bot may ask for.
+pub(crate) const SECRET_NAME_MAX: usize = 64;
+/// The environment of the person's profile project that holds their profile's secrets.
+pub(crate) const SECRETS_ENV: &str = "profile";
+/// How long a bot's forget can be undone.
+const FORGOTTEN_KEPT_S: i64 = 7 * 86_400;
+/// The tools whose successful calls by a bot's turn aren't in the bot owner's audit log
+/// (`mcp.call`): they write only the turn's own person's profile. A refused one is logged, by name;
+/// `read_my_profile` is logged too.
+pub(crate) const UNAUDITED_TOOLS: [&str; 2] = ["save_to_profile", "forget_from_profile"];
+/// Where the person reads and changes their profile.
+const PAGE: &str = "/dashboard/settings/profile";
+
+pub(crate) fn routes() -> Router<Arc<Code>> {
+    Router::new()
+        .route("/v1/code/me/profile", get(show).post(add))
+        .route("/v1/code/me/profile/settings", put(settings))
+        .route("/v1/code/me/profile/{id}", patch(edit).delete(remove))
+        .route("/v1/code/me/profile/{id}/confirm", post(confirm))
+        .route("/v1/code/agents/{owner}/bots/{handle}/profile", get(bot_read).post(bot_save))
+        .route("/v1/code/agents/{owner}/bots/{handle}/profile/{id}", axum::routing::delete(bot_forget))
+}
+
+// ── storage ──
+
+const COLS: &str = "id, kind, text, source, created_at, updated_at, pending";
+
+fn entry_json(code: &Code, r: &code_sql::Row<'_>) -> code_sql::Result<Value> {
+    let source = parse_json(&r.get::<_, String>(3)?, json!({}));
+    let source = match source["kind"].as_str() {
+        Some("turn") => {
+            let bot = source["bot"].as_str().and_then(|b| super::bot_by_id(code.db.sql(), b).ok().flatten()).map(|b| format!("{}/{}", code.owner_name_of(&b.owner_id), b.handle));
+            json!({ "kind": "bot", "bot": bot, "turn": source["turn"] })
+        }
+        _ => json!({ "kind": "person" }),
+    };
+    Ok(json!({
+        "id": r.get::<_, String>(0)?, "kind": r.get::<_, String>(1)?, "text": r.get::<_, String>(2)?, "source": source,
+        "created_at": r.get::<_, i64>(4)?, "updated_at": r.get::<_, i64>(5)?, "pending": r.get::<_, i64>(6)? != 0,
+    }))
+}
+
+/// A person's entries of `kind`, newest first, without forgotten ones; pending ones only for the
+/// person's own view.
+fn list(code: &Code, person: &str, kind: &str, pending: bool) -> Result<Vec<Value>> {
+    Ok(code.db.sql().query(
+        &format!("SELECT {COLS} FROM person_profile WHERE person = ? AND kind = ? AND forgotten_at IS NULL AND (? = 1 OR pending = 0) ORDER BY created_at DESC, id DESC LIMIT ?"),
+        params![person, kind, pending as i64, ENTRIES],
+        |r| entry_json(code, r),
+    )?)
+}
+
+fn entry(code: &Code, person: &str, id: &str) -> Result<Value> {
+    code.db
+        .sql()
+        .query_row(&format!("SELECT {COLS} FROM person_profile WHERE person = ? AND id = ? AND forgotten_at IS NULL"), params![person, id], |r| entry_json(code, r))
+        .optional()?
+        .ok_or_else(|| Error::NotFound(format!("profile entry {id}")))
+}
+
+/// Whether bots that aren't the person's own read their preferences in their chats (default on).
+pub(crate) fn other_bots(code: &Code, person: &str) -> bool {
+    code.db.sql().query_row("SELECT other_bots FROM person_profile_settings WHERE person = ?", [person], |r| r.get::<_, i64>(0)).optional().ok().flatten().is_none_or(|v| v != 0)
+}
+
+fn secrets_project(code: &Code, person: &str) -> Option<String> {
+    code.db.sql().query_row("SELECT secrets_project FROM person_profile_settings WHERE person = ?", [person], |r| r.get::<_, Option<String>>(0)).optional().ok().flatten().flatten()
+}
+
+/// Whether `bot`'s turn for `person` reads their preferences: only in their own chat with it
+/// (`in_chat`: its run is theirs alone in the agents mirror), from their own bot always, from an
+/// org's bot while they let it, and never from another person's personal bot.
+pub(crate) fn reads_preferences(code: &Code, bot: &BotRow, person: &str, in_chat: bool) -> bool {
+    let theirs = bot.owner_user.as_deref() == Some(person);
+    in_chat && person != OPERATOR && (theirs || (!bot.personal() && other_bots(code, person)))
+}
+
+fn body_kind(b: &Value, allowed: &[&str]) -> Result<String> {
+    b.get("kind").and_then(Value::as_str).filter(|k| allowed.contains(k)).map(str::to_string).ok_or_else(|| Error::Invalid(format!("kind is one of {}", allowed.join(", "))))
+}
+
+fn body_text(b: &Value) -> Result<String> {
+    let text = b.get("text").and_then(Value::as_str).map(str::trim).filter(|t| !t.is_empty()).ok_or_else(|| Error::Invalid("text is required".into()))?;
+    if text.len() > TEXT_MAX {
+        return Err(Error::Coded(413, "too_large", format!("A profile entry is at most {} KiB.", TEXT_MAX >> 10)));
+    }
+    Ok(text.to_string())
+}
+
+/// Inside a write: a new entry, once forgotten ones past their week are gone and the person has
+/// room (429 `profile_full`).
+fn insert(c: &code_sql::Conn<'_>, id: &str, person: &str, kind: &str, text: &str, source: &Value, pending: bool) -> Result<()> {
+    let t = now();
+    c.execute("DELETE FROM person_profile WHERE person = ? AND forgotten_at IS NOT NULL AND forgotten_at < ?", params![person, t - FORGOTTEN_KEPT_S])?;
+    let n: i64 = c.query_row("SELECT COUNT(*) FROM person_profile WHERE person = ?", [person], |r| r.get(0))?;
+    if n >= ENTRIES {
+        return Err(Error::Coded(429, "profile_full", format!("A profile keeps at most {ENTRIES} entries: forget some first ({PAGE}).")));
+    }
+    c.execute(
+        "INSERT INTO person_profile (id, person, kind, text, source, created_at, updated_at, pending, confirmed_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+        params![id, person, kind, text, source.to_string(), t, t, pending as i64, (!pending).then_some(t)],
+    )?;
+    Ok(())
+}
+
+/// The key of an entry's confirmation card.
+fn confirm_key(id: &str) -> String {
+    format!("profile_confirm:{id}")
+}
+
+/// An entry's open confirmation card withdrawn (it was confirmed elsewhere, deleted or undone).
+fn withdraw_card(code: &Code, id: &str) {
+    let session: Option<String> =
+        code.db.sql().query_row("SELECT session_id FROM bot_requests WHERE key = ? AND state = 'open'", [confirm_key(id)], |r| r.get(0)).optional().ok().flatten();
+    if let Some(s) = session {
+        let _ = code.db.sql().execute("UPDATE bot_requests SET state = 'withdrawn' WHERE key = ? AND state = 'open'", [confirm_key(id)]);
+        code.push_bot_session(&s);
+    }
+}
+
+// ── the person's own routes ──
+
+/// The person behind a caller: their own credential (session, or a token of theirs that isn't a
+/// bot's or an agent's). The operator has no profile; anyone else is refused.
+fn person(code: &Code, caller: &Caller) -> Result<String> {
+    match caller {
+        Caller::Anonymous => Err(Error::Unauthorized),
+        Caller::Owner { id, bot: None, .. } if caller.agent().is_none() && code.db.owner_by_id(id)?.is_some_and(|o| o.kind == OwnerKind::User) => Ok(id.clone()),
+        Caller::Admin => Err(Error::NotFound("the operator's profile: only a person has one".into())),
+        _ => Err(Error::Forbidden("A profile is a person's own: sign in as them.".into())),
+    }
+}
+
+fn profile_json(code: &Code, person: &str) -> Result<Value> {
+    Ok(json!({
+        "preferences": list(code, person, "preference", true)?, "notes": list(code, person, "note", true)?, "other_bots": other_bots(code, person),
+        "secrets": secrets_project(code, person).map(|p| json!({ "project": p, "environment": SECRETS_ENV })),
+    }))
+}
+
+/// The person's whole profile, live, after a change that's already written: on their own owner's
+/// agents stream, and only to a reader who is them in their own session (`agents::api`'s
+/// `Stream::wants`). Like a chat's push, it reaches them when their `agents:<id>` lease is on this
+/// node; otherwise their next reconnect, or `GET /v1/code/me/profile`, reads it.
+pub(crate) fn push(code: &Code, person: &str) {
+    if let Ok(p) = profile_json(code, person) {
+        let _ = code.agents.hub(person).events.send(Arc::new(agent_proto::StreamEvent::Profile { profile: Box::new(p) }));
+    }
+}
+
+/// `GET /v1/code/me/profile` (→ `Profile`).
+async fn show(State(code): S, caller: Caller) -> Result<Json<Value>> {
+    let p = person(&code, &caller)?;
+    Ok(Json(profile_json(&code, &p)?))
+}
+
+/// `POST /v1/code/me/profile` (`{kind, text}` → `ProfileEntry`): the person, in their session.
+async fn add(State(code): S, caller: Caller, via: Via, Body(b): Body) -> Result<(StatusCode, Json<Value>)> {
+    let p = person(&code, &caller)?;
+    code.person_decides(&caller, via, "Writing your profile", PAGE)?;
+    let kind = body_kind(&b, &["preference", "note"])?;
+    let text = body_text(&b)?;
+    let id = new_id("ppf");
+    code.db.sql().write(|c| insert(c, &id, &p, &kind, &text, &json!({ "kind": "person" }), false))?;
+    push(&code, &p);
+    Ok((StatusCode::CREATED, Json(entry(&code, &p, &id)?)))
+}
+
+/// `PATCH /v1/code/me/profile/{id}` (`{text}` → `ProfileEntry`): the person, in their session. The
+/// words are theirs now, so it's confirmed.
+async fn edit(State(code): S, caller: Caller, via: Via, Path(id): Path<String>, Body(b): Body) -> Result<Json<Value>> {
+    let p = person(&code, &caller)?;
+    code.person_decides(&caller, via, "Writing your profile", PAGE)?;
+    let text = body_text(&b)?;
+    let n = code.db.sql().execute(
+        "UPDATE person_profile SET text = ?, source = ?, updated_at = ?, pending = 0, confirmed_at = ? WHERE person = ? AND id = ? AND forgotten_at IS NULL",
+        params![text, json!({ "kind": "person" }).to_string(), now(), now(), p, id],
+    )?;
+    if n == 0 {
+        return Err(Error::NotFound(format!("profile entry {id}")));
+    }
+    withdraw_card(&code, &id);
+    push(&code, &p);
+    Ok(Json(entry(&code, &p, &id)?))
+}
+
+/// `POST /v1/code/me/profile/{id}/confirm` (→ `ProfileEntry`): the person, in their session, keeps
+/// what a bot wrote for them: from now on it loads. Its card, if still open, is withdrawn.
+async fn confirm(State(code): S, caller: Caller, via: Via, Path(id): Path<String>) -> Result<Json<Value>> {
+    let p = person(&code, &caller)?;
+    code.person_decides(&caller, via, "Confirming what a bot saved to your profile", PAGE)?;
+    let n = code.db.sql().execute(
+        "UPDATE person_profile SET pending = 0, confirmed_at = COALESCE(confirmed_at, ?) WHERE person = ? AND id = ? AND forgotten_at IS NULL",
+        params![now(), p, id],
+    )?;
+    if n == 0 {
+        return Err(Error::NotFound(format!("profile entry {id}")));
+    }
+    withdraw_card(&code, &id);
+    push(&code, &p);
+    Ok(Json(entry(&code, &p, &id)?))
+}
+
+/// `DELETE /v1/code/me/profile/{id}` (→ 204): the person, any credential of theirs (forgetting
+/// can't poison anything).
+async fn remove(State(code): S, caller: Caller, Path(id): Path<String>) -> Result<StatusCode> {
+    let p = person(&code, &caller)?;
+    let n = code.db.sql().execute("DELETE FROM person_profile WHERE person = ? AND id = ?", params![p, id])?;
+    if n == 0 {
+        return Err(Error::NotFound(format!("profile entry {id}")));
+    }
+    withdraw_card(&code, &id);
+    push(&code, &p);
+    Ok(StatusCode::NO_CONTENT)
+}
+
+/// `PUT /v1/code/me/profile/settings` (`{other_bots}` → `Profile`): the person, in their session.
+async fn settings(State(code): S, caller: Caller, via: Via, Body(b): Body) -> Result<Json<Value>> {
+    let p = person(&code, &caller)?;
+    code.person_decides(&caller, via, "Changing who reads your preferences", PAGE)?;
+    let on = b.get("other_bots").and_then(Value::as_bool).ok_or_else(|| Error::Invalid("other_bots is true or false".into()))?;
+    code.db.sql().execute(
+        "INSERT INTO person_profile_settings (person, other_bots, updated_at) VALUES (?, ?, ?) ON CONFLICT (person) DO UPDATE SET other_bots = excluded.other_bots, updated_at = excluded.updated_at",
+        params![p, on as i64, now()],
+    )?;
+    push(&code, &p);
+    Ok(Json(profile_json(&code, &p)?))
+}
+
+/// Inside the answer's write (`requests::answer`): a confirmation card's answer, by its person.
+/// `confirm` keeps the entry (it loads from now on); anything else drops it while it's pending.
+pub(crate) fn answer_confirm(c: &code_sql::Conn<'_>, person: &str, data: &Value, option: Option<&str>) -> code_sql::Result<()> {
+    let id = data["entry"].as_str().unwrap_or_default();
+    match option {
+        Some("confirm") => c.execute("UPDATE person_profile SET pending = 0, confirmed_at = COALESCE(confirmed_at, ?) WHERE person = ? AND id = ?", params![now(), person, id])?,
+        _ => c.execute("DELETE FROM person_profile WHERE person = ? AND id = ? AND pending = 1", params![person, id])?,
+    };
+    Ok(())
+}
+
+/// Before a secret card's `saved` answer is kept: the key must be in the person's own profile
+/// project now (409 `not_saved` otherwise, saying how to set it).
+pub(crate) async fn check_saved(code: &Code, person: &str, data: &Value) -> Result<()> {
+    let (name, project) = (data["name"].as_str().unwrap_or_default(), data["project"].as_str().unwrap_or_default());
+    let backend = code.profile_secrets().ok_or_else(|| Error::Coded(409, "not_saved", "roll secrets isn't on this server, so nothing can be saved here.".into()))?;
+    if secrets_project(code, person).as_deref() != Some(project) {
+        return Err(Error::Coded(409, "not_saved", "This card names a project that isn't your profile's any more.".into()));
+    }
+    match backend.has_key(project, SECRETS_ENV, name).await {
+        Ok(true) => Ok(()),
+        Ok(false) => Err(Error::Coded(409, "not_saved", format!("{name} isn't in your profile's secrets yet: {}", set_command(name, project)))),
+        Err(e) => Err(Error::Unavailable(format!("roll secrets couldn't say whether {name} is there: {e}"))),
+    }
+}
+
+fn set_command(name: &str, project: &str) -> String {
+    format!("run `roll secrets set {name} --project {project} --env {SECRETS_ENV}` (it asks for the value without showing it), then answer Saved.")
+}
+
+// ── a bot's turn, for its person ──
+
+/// The bot's own turn token, and the person it acts for. Anyone else (the bot's admins, another
+/// bot, the person's own token): 403 naming the person's own route.
+fn turn_person<'a>(code: &Code, caller: &'a Caller, owner: &str, handle: &str) -> Result<(&'a BotCaller, String)> {
+    let o = member_owner(code, caller, owner)?;
+    let bot = bot_or_404(code, &o, handle)?;
+    let me = caller.bot().filter(|me| me.bot.id == bot.id && me.turn.is_some()).ok_or_else(|| {
+        Error::Coded(403, "not_a_turn", format!("Only @{handle}'s own turn reaches the profile of the person it works for. Your own profile is /v1/code/me/profile."))
+    })?;
+    match me.principal.as_deref() {
+        Some(p) if p != OPERATOR => Ok((me, p.to_string())),
+        _ => Err(Error::NotFound("a profile: this turn works for no person".into())),
+    }
+}
+
+/// Whether a bot's turn holds outside text now: its row says so (what its prompt carried), or its
+/// token read some since (the flow guard's live `untrusted` mark). What it is, if so.
+pub(crate) fn turn_untrusted(code: &Code, me: &BotCaller, headers: &HeaderMap) -> Result<Option<String>> {
+    let turn = me.turn.as_deref().unwrap_or_default();
+    let row: Option<i64> = code.db.sql().query_row("SELECT untrusted FROM bot_turns WHERE id = ?", [turn], |r| r.get(0)).optional()?.flatten();
+    if row.is_none_or(|u| u != 0) {
+        return Ok(Some("its prompt".into()));
+    }
+    match crate::mcp::bearer(headers) {
+        Some(b) => crate::mcp_flow::untrusted_now(code, &b),
+        None => Ok(None),
+    }
+}
+
+/// Writes only in the person's own signed-in chat, from a turn that holds nothing untrusted.
+fn may_write(code: &Code, me: &BotCaller, person: &str, headers: &HeaderMap) -> Result<()> {
+    let name = code.owner_name_of(person);
+    if me.chat.is_none() {
+        return Err(Error::Coded(403, "not_your_chat", format!("@{} writes @{name}'s profile only in @{name}'s own chat with it: ask them to tell you there.", me.bot.handle)));
+    }
+    if let Some(what) = turn_untrusted(code, me, headers)? {
+        return Err(Error::Coded(
+            403,
+            "untrusted_turn",
+            format!("This turn read words from outside ({what}), so it doesn't write @{name}'s profile: they can add it themselves on {PAGE}."),
+        ));
+    }
+    Ok(())
+}
+
+/// `GET …/bots/{handle}/profile` (→ `BotProfileRead`): in the person's own chat, their confirmed
+/// preferences (when this bot reads them) and notes; elsewhere nothing of them.
+async fn bot_read(State(code): S, caller: Caller, Path((owner, handle)): Path<(String, String)>) -> Result<Json<Value>> {
+    let (me, p) = turn_person(&code, &caller, &owner, &handle)?;
+    let in_chat = me.chat.is_some();
+    let reads = reads_preferences(&code, &me.bot, &p, in_chat);
+    Ok(Json(json!({
+        "person": code.owner_name_of(&p),
+        "in_chat": in_chat,
+        "preferences": if reads { list(&code, &p, "preference", false)? } else { vec![] },
+        "preferences_off": !reads,
+        "notes": if in_chat { Value::from(list(&code, &p, "note", false)?) } else { Value::Null },
+    })))
+}
+
+/// `POST …/bots/{handle}/profile` (`{kind, text}` or `{kind: "secret", name}` → `ProfileSaved`): a
+/// preference or note kept pending for the person, with a card asking them to confirm it (201,
+/// `status: "waiting_on_person"`, a receipt with Undo); for a secret, a card asking them to set it
+/// (202, the same status).
+async fn bot_save(State(code): S, caller: Caller, headers: HeaderMap, Path((owner, handle)): Path<(String, String)>, Body(b): Body) -> Result<(StatusCode, Json<Value>)> {
+    let (me, p) = turn_person(&code, &caller, &owner, &handle)?;
+    may_write(&code, me, &p, &headers)?;
+    let kind = body_kind(&b, &["preference", "note", "secret"])?;
+    let turn = me.turn.clone().unwrap_or_default();
+    if kind == "secret" {
+        return secret_card(&code, me, &p, &turn, &b).await;
+    }
+    let text = body_text(&b)?;
+    let id = new_id("ppf");
+    let acting = super::manage::turn_acting(&code, &me.bot, &turn)?.ok_or_else(|| Error::Forbidden("This token's turn is gone.".into()))?;
+    let action = code.db.sql().write(|c| -> Result<String> {
+        insert(c, &id, &p, &kind, &text, &json!({ "kind": "turn", "bot": me.bot.id, "turn": turn }), true)?;
+        Ok(super::manage::private_receipt(c, &acting, "profile.saved", &id, &format!("Asked to keep a {kind} in your profile"), &json!({}))?)
+    })?;
+    let by = format!("{}/{}", code.owner_name_of(&me.bot.owner_id), me.bot.handle);
+    let whose = if me.bot.personal() { "your own bot".to_string() } else { format!("{}'s bot", code.owner_name_of(&me.bot.owner_id)) };
+    let payload = json!({
+        "title": format!("@{by} wants to keep a {kind} in your profile"),
+        "body": format!("Written by @{by} ({whose}) in your chat with it:\n\n> {}\n\nIt reaches your bots only once you confirm it.", text.replace('\n', "\n> ")),
+        "options": [{ "id": "confirm", "label": "Keep it", "primary": true }, { "id": "decline", "label": "Don't keep it" }],
+        "data": { "for": "profile_confirm", "entry": id, "kind": kind, "by": me.bot.id, "handles": { "by": by } },
+    });
+    let (_, Json(card)) = super::requests::approval(&code, &acting.turn.session, &turn, &p, &payload, None, &confirm_key(&id))?;
+    code.push_bot_session(&acting.turn.session);
+    push(&code, &p);
+    Ok((StatusCode::CREATED, Json(json!({ "status": "waiting_on_person", "entry": entry(&code, &p, &id)?, "action": action, "approval": card["approval"] }))))
+}
+
+/// A key's name: as roll secrets takes it, at most [`SECRET_NAME_MAX`], and never a value.
+fn secret_name(b: &Value) -> Result<String> {
+    let name = b.get("name").and_then(Value::as_str).unwrap_or_default();
+    let ok = (1..=SECRET_NAME_MAX).contains(&name.len()) && name.starts_with(|c: char| c.is_ascii_alphabetic() || c == '_') && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_');
+    if !ok {
+        return Err(Error::Invalid(format!("name is the secret's key: letters, digits and _, not starting with a digit, at most {SECRET_NAME_MAX} (and never its value)")));
+    }
+    if b.get("text").is_some() || b.get("value").is_some() {
+        return Err(Error::Invalid("A secret's value never goes through a bot: send only its name, and the person sets the value themselves.".into()));
+    }
+    Ok(name.to_string())
+}
+
+/// The card for a secret, naming the person's own profile project (made on first use, kept by id):
+/// they set the value themselves, and the card is `saved` only once it's there ([`check_saved`]).
+async fn secret_card(code: &Code, me: &BotCaller, person: &str, turn: &str, b: &Value) -> Result<(StatusCode, Json<Value>)> {
+    let name = secret_name(b)?;
+    let backend = code.profile_secrets().ok_or_else(|| Error::Coded(409, "no_secrets", "roll secrets isn't on this server: a secret can't be kept in a profile here.".into()))?;
+    let known = secrets_project(code, person);
+    let project = backend.ensure_project(person, known.as_deref(), SECRETS_ENV).await.map_err(|e| match e.downcast_ref::<crate::Refused>() {
+        Some(r) => Error::Coded(409, "profile_project", format!("Your profile's secrets project can't be used: {}", r.0)),
+        None => Error::Unavailable(format!("roll secrets couldn't make your profile's project: {e}")),
+    })?;
+    if known.as_deref() != Some(project.as_str()) {
+        code.db.sql().execute(
+            "INSERT INTO person_profile_settings (person, secrets_project, updated_at) VALUES (?, ?, ?) ON CONFLICT (person) DO UPDATE SET secrets_project = excluded.secrets_project, updated_at = excluded.updated_at",
+            params![person, project, now()],
+        )?;
+    }
+    let session: String = code.db.sql().query_row("SELECT session_id FROM bot_turns WHERE id = ?", [turn], |r| r.get(0))?;
+    let payload = json!({
+        "title": format!("Keep {name} in your own secrets"),
+        "body": format!(
+            "@{} asks to keep {name} in your profile's secrets: your own roll secrets project {project}, environment {SECRETS_ENV}, which nobody else is a member of. \
+             Set the value yourself: {} Its value never goes to @{} or {}.",
+            me.bot.handle, set_command(&name, &project), me.bot.handle, code.owner_name_of(&me.bot.owner_id)
+        ),
+        "options": [{ "id": "saved", "label": "Saved", "primary": true }, { "id": "decline", "label": "Don't keep it" }],
+        "data": { "for": "profile_secret", "name": name, "project": project, "environment": SECRETS_ENV, "by": me.bot.id },
+    });
+    let key = format!("profile_secret:{turn}:{name}");
+    let (status, Json(mut v)) = super::requests::approval(code, &session, turn, person, &payload, None, &key)?;
+    v["status"] = json!("waiting_on_person");
+    Ok((status, Json(v)))
+}
+
+/// `BotRequest.profile_secret`: the key a profile-secret card asks for, where, and how to set it.
+pub(crate) fn secret_json(data: &Value) -> Value {
+    if data["for"] != "profile_secret" {
+        return Value::Null;
+    }
+    let (name, project) = (data["name"].as_str().unwrap_or_default(), data["project"].as_str().unwrap_or_default());
+    json!({ "name": name, "project": project, "environment": data["environment"], "command": format!("roll secrets set {name} --project {project} --env {SECRETS_ENV}") })
+}
+
+/// `BotRequest.profile_confirm`: what a confirmation card keeps, and which bot wrote it.
+pub(crate) fn confirm_json(data: &Value) -> Value {
+    if data["for"] != "profile_confirm" {
+        return Value::Null;
+    }
+    json!({ "entry": data["entry"], "kind": data["kind"], "by": data["handles"]["by"] })
+}
+
+/// `DELETE …/bots/{handle}/profile/{id}` (→ `{status: "forgotten", action}`): in the person's own
+/// chat, an entry forgotten, a receipt they can undo for a week.
+async fn bot_forget(State(code): S, caller: Caller, headers: HeaderMap, Path((owner, handle, id)): Path<(String, String, String)>) -> Result<Json<Value>> {
+    let (me, p) = turn_person(&code, &caller, &owner, &handle)?;
+    may_write(&code, me, &p, &headers)?;
+    let turn = me.turn.clone().unwrap_or_default();
+    let kind: String = code
+        .db
+        .sql()
+        .query_row("SELECT kind FROM person_profile WHERE person = ? AND id = ? AND forgotten_at IS NULL", params![p, id], |r| r.get(0))
+        .optional()?
+        .ok_or_else(|| Error::NotFound(format!("profile entry {id}")))?;
+    let acting = super::manage::turn_acting(&code, &me.bot, &turn)?.ok_or_else(|| Error::Forbidden("This token's turn is gone.".into()))?;
+    let action = code.db.sql().write(|c| -> Result<String> {
+        c.execute("UPDATE person_profile SET forgotten_at = ? WHERE person = ? AND id = ?", params![now(), p, id])?;
+        Ok(super::manage::private_receipt(c, &acting, "profile.forgotten", &id, &format!("Forgot a {kind} from your profile"), &json!({}))?)
+    })?;
+    withdraw_card(&code, &id);
+    code.push_bot_session(&acting.turn.session);
+    push(&code, &p);
+    Ok(Json(json!({ "status": "forgotten", "action": action })))
+}
+
+/// Undoing a bot's receipt on the person's profile (`manage::undo`, the person only): a save goes
+/// (and its card with it), a forget comes back while it's kept.
+pub(crate) fn undo(code: &Code, person: &str, kind: &str, id: &str) -> Result<()> {
+    let n = match kind {
+        "profile.saved" => code.db.sql().execute("DELETE FROM person_profile WHERE person = ? AND id = ?", params![person, id])?,
+        _ => code.db.sql().execute("UPDATE person_profile SET forgotten_at = NULL WHERE person = ? AND id = ?", params![person, id])?,
+    };
+    if n == 0 {
+        return Err(Error::Coded(409, "undone", "That entry is gone from the profile already.".into()));
+    }
+    if kind == "profile.saved" {
+        withdraw_card(code, id);
+    }
+    push(code, person);
+    Ok(())
+}
+
+/// The prompt's per-person part (§7.9), for the end of the prompt: the person's confirmed
+/// preferences when this turn reads them (their own chat; newest first, at most [`LOAD_MAX`]),
+/// and how to reach their profile. The count loaded, for `loaded.preferences`.
+pub(crate) fn prompt_part(code: &Code, rights: &BotCaller, owner: &str) -> Result<(Vec<String>, usize)> {
+    let Some(p) = rights.principal.as_deref().filter(|p| *p != OPERATOR) else { return Ok((vec![], 0)) };
+    let name = format!("@{}", code.owner_name_of(p));
+    let mut parts = Vec::new();
+    let mut n = 0;
+    if reads_preferences(code, &rights.bot, p, rights.chat.is_some()) {
+        let mut left = LOAD_MAX;
+        let mut lines = Vec::new();
+        for e in list(code, p, "preference", false)? {
+            let text = e["text"].as_str().unwrap_or_default();
+            if text.len() > left {
+                break;
+            }
+            left -= text.len();
+            lines.push(format!("- {}", text.replace('\n', "\n  ")));
+        }
+        n = lines.len();
+        if !lines.is_empty() {
+            parts.push(format!("## {name}'s preferences (from their own profile: follow them wherever they fit the work)\n\n{}", lines.join("\n")));
+        }
+    }
+    let handle = &rights.bot.handle;
+    parts.push(match rights.chat.is_some() {
+        true => format!(
+            "## {name}'s profile\n\n{name} keeps a profile of their own, whatever org they work in: it's theirs, not {owner}'s. When they ask you to remember a \
+             preference (\"I prefer pnpm\") or keep a note for them, call `save_to_profile` on the `roll` MCP server with owner \"{owner}\", bot \"{handle}\", kind \
+             \"preference\" or \"note\" and the text: {name} confirms it in a card before it counts. `read_my_profile` reads it and `forget_from_profile` forgets \
+             an entry. For a key, a token or a password, call `save_to_profile` with kind \"secret\" and only its name: roll's card tells {name} how to set the \
+             value. Never put a secret's value in a tool call, a note, a comment or your report. A note about this repo or {owner}'s work belongs in `remember`, \
+             not in {name}'s profile."
+        ),
+        false => format!("## {name}'s profile\n\nTo keep something in {name}'s own profile, ask them to tell you in their own chat with you."),
+    });
+    Ok((parts, n))
+}

@@ -39,7 +39,7 @@ pub const OTHERS_FIELDS: [&str; 7] = ["display_name", "avatar", "role", "instruc
 /// The most bots one person's ask makes (its whole chain).
 pub const CREATES_PER_TURN: i64 = 5;
 /// The receipts' kinds that undo exactly.
-pub const UNDOABLE: [&str; 8] = ["bot.created", "self.updated", "bot.updated", "bot.paused", "bot.resumed", "routine.created", "routine.updated", "resource.created"];
+pub const UNDOABLE: [&str; 10] = ["bot.created", "self.updated", "bot.updated", "bot.paused", "bot.resumed", "routine.created", "routine.updated", "resource.created", "profile.saved", "profile.forgotten"];
 
 pub(crate) const SCHEMA: &str = r#"
 -- What a bot's turn changed (bots.md §4.4): a receipt on the turn, with what undoes it.
@@ -128,15 +128,30 @@ fn acting(code: &Code, bot: &BotRow, turn: Option<&str>, o: &Owner) -> Result<Ac
     Ok(Acting { bot: bot.clone(), turn: t, root })
 }
 
+/// A turn's receipts, whatever it did (a repo it made, §4.5; the person's profile, §7.9): no
+/// manage check, only the turn. `None` for a turn that's gone.
+pub(crate) fn turn_acting(code: &Code, bot: &BotRow, turn: &str) -> Result<Option<Acting>> {
+    let Some(t) = turn_by_id(code.db.sql(), turn)? else { return Ok(None) };
+    let root = code.db.sql().write(|c| super::exchanges::chain_of(c, &t.id))?.0;
+    Ok(Some(Acting { bot: bot.clone(), turn: t, root }))
+}
+
 /// Inside a write: a receipt on the acting turn, and the audit row (the person and the bot).
 pub(crate) fn receipt(c: &Conn<'_>, a: &Acting, kind: &str, target: &str, text: &str, undo: &Value) -> code_sql::Result<String> {
+    let id = private_receipt(c, a, kind, target, text, undo)?;
+    audit(c, &a.bot.owner_id, Some(target).filter(|t| t.starts_with("bot_")), &a.bot.id, kind, &json!({ "person": a.turn.principal, "turn": a.turn.id, "action": id }))?;
+    Ok(id)
+}
+
+/// Inside a write: a receipt on the acting turn with no row in the owner's audit log: what a bot did
+/// to its person's own profile (§7.9) is theirs, never the org's record.
+pub(crate) fn private_receipt(c: &Conn<'_>, a: &Acting, kind: &str, target: &str, text: &str, undo: &Value) -> code_sql::Result<String> {
     let id = new_id("bac");
     c.execute(
         "INSERT INTO bot_actions (id, owner_id, bot_id, turn_id, seq, root_turn, principal, kind, target, text, undo, at) \
          VALUES (?, ?, ?, ?, (SELECT COUNT(*) + 1 FROM bot_actions WHERE turn_id = ?), ?, ?, ?, ?, ?, ?, ?)",
         params![id, a.bot.owner_id, a.bot.id, a.turn.id, a.turn.id, a.root, a.turn.principal, kind, target, text, undo.to_string(), now()],
     )?;
-    audit(c, &a.bot.owner_id, Some(target).filter(|t| t.starts_with("bot_")), &a.bot.id, kind, &json!({ "person": a.turn.principal, "turn": a.turn.id, "action": id }))?;
     Ok(id)
 }
 
@@ -251,7 +266,9 @@ pub(crate) async fn undo(State(code): S, caller: Caller, via: crate::api::Via, P
         .ok_or_else(not_found)?;
     let (kind, target, undo, principal, undone_at, turn, made_at) = row;
     let me = code.bot_actor(&caller);
-    if me != principal && !Code::manages(&caller, &o.id) {
+    // The person's profile is theirs alone: no admin of the bot's owner undoes it (§7.9).
+    let theirs = kind.starts_with("profile.");
+    if me != principal && (theirs || !Code::manages(&caller, &o.id)) {
         return Err(not_found());
     }
     code.person_decides(&caller, via, "Undoing a bot's action", &format!("/dashboard/bots/{}/{}", o.name, bot.handle))?;
@@ -293,6 +310,7 @@ pub(crate) async fn undo(State(code): S, caller: Caller, via: crate::api::Via, P
         "routine.created" | "routine.updated" => super::schedules::undo(&code, &kind, &target, &undo)?,
         // What the bot made on roll's platform (§5.14): the person's own delete, as them.
         "resource.created" => super::platform::undo(&code, &me, made_at, &undo).await?,
+        "profile.saved" | "profile.forgotten" => super::profile::undo(&code, &principal, &kind, &target)?,
         _ => {}
     }
     code.db.sql().execute("UPDATE bot_actions SET undone_at = ?, undone_by = ? WHERE id = ? AND undone_at IS NULL", params![now(), me, id])?;
