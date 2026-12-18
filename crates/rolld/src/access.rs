@@ -732,17 +732,9 @@ impl code_control::FlowPolicy for CodeFlow {
 /// (`code_control::mcp::call`).
 pub struct CodeTools(pub std::sync::Arc<code_control::Code>);
 
-/// roll code's tool name → the roll-wide one.
+/// roll code's tool name → the roll-wide one (roll-mcp's, which its own checks use too).
 fn rename(name: &str) -> String {
-    if name.contains("_agent_") {
-        return format!("agents_{}", name.replacen("_agent_", "_", 1));
-    }
-    match name {
-        "search_code" => "code_search".into(),
-        // ChatGPT's deep research and company knowledge ask for these two names exactly.
-        "search" | "fetch" => name.into(),
-        n => format!("code_{n}"),
-    }
+    roll_mcp::fronted_name(name)
 }
 
 /// The catalogue's actions a roll code route can be (`roll_access::catalog`): its row's, or, when

@@ -907,7 +907,7 @@ impl Code {
         self.kick_auto_land(c);
     }
 
-    fn emit_work(&self, w: &WorkItem) {
+    pub(crate) fn emit_work(&self, w: &WorkItem) {
         self.emit(&w.repo_id, "work", serde_json::to_value(w).unwrap_or_default());
         if matches!(w.state, WorkState::Done | WorkState::Closed)
             && let Err(e) = self.blocker_finished(&w.id)
@@ -1390,7 +1390,7 @@ impl Code {
                 self.emit_work(&self.work_view(wi)?);
             }
         }
-        Ok(())
+        self.close_referenced(&c, by)
     }
 
     pub fn report_check(&self, c: &Change, input: &Value) -> Result<Change> {
