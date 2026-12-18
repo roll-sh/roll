@@ -326,6 +326,11 @@ impl Analyzed {
                 });
                 hidden_rtes += crate::sql::paths::plan_query_limited(ctx, plan, lim);
                 drop(_locks);
+                // (A STABLE function the planner ran for an estimate raised: the planning's
+                // error, estimate_expression_value's.)
+                if let Some(e) = ctx.take_estimate_error() {
+                    return Err(e);
+                }
                 if self.check_keys {
                     check_merge_keys(ctx, plan)?;
                 }

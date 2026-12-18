@@ -8491,6 +8491,7 @@ impl Binder<'_, '_> {
             ty: ret.clone(),
             func: Some(fdef.volatility),
             call: Some(Arc::new(crate::sql::expr::FnShow {
+                est: Default::default(),
                 def: func::display_def(&fdef),
                 nargs,
                 cost: fdef.procost() as f64,

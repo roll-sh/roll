@@ -831,10 +831,33 @@ impl Est<'_> {
             && def.oid < crate::catalog::FIRST_USER_OID
             && def.volatility != 'v'
             && def.srf.is_none()
-            && args.iter().all(|a| matches!(self.constant(a), Some(Some(_))))
-            && let Ok(v) = crate::sql::expr::eval(e, &[], u.ctx)
+            && let Some(vals) = args.iter().map(|a| self.constant(a).flatten()).collect::<Option<Vec<Value>>>()
         {
-            return Some(Some(v));
+            // (Over the arguments' values as estimated: one that is a user function's call
+            // was run for the estimate once, `estimate_call`, and isn't run again here.)
+            let plain = args.iter().all(|a| matches!(strip(a), Expr::Const(..)));
+            let over;
+            let e = if plain {
+                e
+            } else {
+                let Expr::Call(_, _, ty) = e else { unreachable!() };
+                over = Expr::Call(def.clone(), args.iter().zip(vals).map(|(a, v)| Expr::Const(v, a.ty())).collect(), ty.clone());
+                &over
+            };
+            if let Ok(v) = crate::sql::expr::eval(e, &[], u.ctx) {
+                return Some(Some(v));
+            }
+        }
+        // (A user's STABLE function called with constants and not inlined: run for the
+        // estimate, `ExecCtx::estimate_call`. One that returns no single value stays the
+        // pseudo-constant it was; one that fails fails the planning.)
+        if let (Some(u), Expr::Subquery(s)) = (self.user, strip(e))
+            && s.func == Some('s')
+            && s.kind == crate::sql::expr::SubqueryKind::Scalar
+            && s.call.as_ref().is_some_and(|c| !c.inline)
+            && s.params.iter().all(|a| matches!(a, Expr::Const(..)))
+        {
+            return Some(u.ctx.estimate_call(s));
         }
         constant(e)
     }
