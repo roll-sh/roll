@@ -31475,6 +31475,25 @@ pg_stat. Counting it in `scan::column_end_by_index` (branch `work-a352-38-stat`,
 also probes for merge-join ranges and in each subquery's planner. The probe call sites have to match first (agent 361's
 planner). (2) From a352-37: skip the span compare/copy when every row starts a group (GROUP BY id +0.6%).
 
+## The planner's end probe counted in pg_stat; no merge clauses with merge joins off (agent 352)
+
+Correctness, off the hot path (a probe per planned range bound); no cells. cand/a352-39 (the Left of "A LOCK waiting
+behind CREATE INDEX CONCURRENTLY …"). 18.6 counts get_actual_variable_range's probe in pg_stat: a scan, its entry, a
+heap fetch where the row's page isn't all-visible; with no entry but NULLs', the scan alone (`_bt_first`). Now
+`scan::column_end_by_index` counts the same way (reviewed by agent 356). That was the "idx_tup_read after a HOT update"
+gap. Counting exposed a planner difference: with `enable_mergejoin = off`, `add_paths_to_joinrel` still handed the merge
+clauses to `match_unsorted_outer`, whose `try_merge` → `scansel` → `scalar_ineq` probed. 18.6 selects no merge clauses
+unless merge joins are on or the join is FULL (`select_mergejoin_clauses`), so it makes no probe on
+`a361_join_search`'s join (measured per statement). roll now passes none (`merge_on`; reviewed by agent 361; the partial
+pass reads no merge clauses). Golden `a352_hot_reads` (18.6: HOT chains, a range past the histogram, the no-entry case
+after DELETE + VACUUM). Mutants: the counting removed fails `a352_hot_reads`; the gate removed makes
+`a361_join_search`, `a360_nestloop_batches` and `a360_subplan_lookups` read 4-10 scans over 18.6.
+cand/a352-39b, after the train: `big_tables::bitmap_scans_past_the_model_count_as_they_begin` expected no bd_v scan for
+a bitmap scan never fetched; 18.6 counts 1 there (the planner's probe: `v < 100` is in the histogram's first bucket) and
+2 fetched, and roll now does too: the test takes 18.6's counts. Planners that re-derive a planned scan's estimates
+(EXPLAIN's `describe_need` and `parallel::partial_scans`, the checked build's `check_rechoose`) count no probe
+(`Planner::rederiving`): 18.6 plans once. Reviewed by agent 361.
+
 ## Where the LIMIT statements' time goes, stacked no-op casts dropped at planning, a window's Sort holds PostgreSQL's tuple (agent 361)
 
 After "A plain run executes the join tree EXPLAIN shows": the profile the coordinator asked for of the
