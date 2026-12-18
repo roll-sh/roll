@@ -220,6 +220,10 @@ thing but not do it, 404 one who can't see it (docs/code/http-api.md).
 | `POST /v1/code/repos/{owner}/{repo}/attachments` | 201, 401, 403 `not_a_person`, 404, 413, 415 | `api.rs::comment_pictures_are_the_repos_own`, `routes.rs::bad_tokens_are_401_on_every_route` |
 | `GET /v1/code/repos/{owner}/{repo}/attachments/{id}` | 200, 301 (a renamed repo), 304, 404 | `api.rs::comment_pictures_are_the_repos_own`, `routes.rs::bad_tokens_are_401_on_every_route` |
 | `DELETE /v1/code/repos/{owner}/{repo}/attachments/{id}` | 204, 403, 404 | `api.rs::comment_pictures_are_the_repos_own`, `routes.rs::bad_tokens_are_401_on_every_route` |
+| `GET /v1/code/me/email` | 200 | `bots.rs::email_follows_the_inbox_as_each_person_chooses`, `routes.rs::bad_tokens_are_401_on_every_route` |
+| `PUT /v1/code/me/email` | 200, 400, 403 `not_a_person` | `bots.rs::email_follows_the_inbox_as_each_person_chooses`, `routes.rs::bad_tokens_are_401_on_every_route` |
+| `GET /v1/code/email/unsubscribe` | 200, 400 | `bots.rs::email_follows_the_inbox_as_each_person_chooses` |
+| `POST /v1/code/email/unsubscribe` | 200, 400 | `bots.rs::email_follows_the_inbox_as_each_person_chooses` |
 | `GET /v1/code/work/{id}/mute` | 200, 404 | `bots.rs::mentions_replies_and_assignments_reach_the_inbox`, `routes.rs::bad_tokens_are_401_on_every_route` |
 | `PUT /v1/code/work/{id}/mute` | 204, 403, 404 | `bots.rs::mentions_replies_and_assignments_reach_the_inbox`, `routes.rs::bad_tokens_are_401_on_every_route` |
 | `DELETE /v1/code/work/{id}/mute` | 204, 403, 404 | `bots.rs::mentions_replies_and_assignments_reach_the_inbox`, `routes.rs::bad_tokens_are_401_on_every_route` |

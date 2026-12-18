@@ -2934,6 +2934,9 @@ static ROWS: &[Row] = &[
     row("GET", "/v1/code/me/changes", "code", R, list("repo")),
     row("GET", "/v1/code/me/work", "code", R, list("repo")),
     row("GET", "/v1/code/inbox/count", "code", R, Tgt::Product),
+    // A person's email setting: theirs alone (`not_a_person` for a token with no person).
+    row("GET", "/v1/code/me/email", "code", R, Tgt::Product),
+    row("PUT", "/v1/code/me/email", "code", W, Tgt::Product).refuses_without_person(person_only::EMAIL),
     row("POST", "/v1/code/inbox/read", "code", W, Tgt::Product),
     row("POST", "/v1/code/inbox/done", "code", W, Tgt::Product),
     row("POST", "/v1/code/inbox/unread", "code", W, Tgt::Product),

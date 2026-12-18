@@ -1023,6 +1023,16 @@ GET   /v1/code/repos/{owner}/{repo}/attachments/{id} → the picture    for whoe
       to the same picture under its new name. They go with the repo
 DELETE /v1/code/repos/{owner}/{repo}/attachments/{id} → 204    a picture taken down (it stops showing where comments link
       it): whoever uploaded it or a writer of the repo (403 for anyone else who reads it, 404 otherwise)
+GET|PUT /v1/code/me/email → {level: "off" | "participating" | "all", available: bool}    a person's email for their inbox
+      (GitHub's notification emails): what writes their inbox's row mails them too, one mail a pull request, issue or
+      release per minute (what happens there meanwhile is that mail's), to their own account's address only, and only
+      while they read the repo. `participating` (until they choose): mentions, review requests, assignments, replies and
+      their own pull requests' outcomes; `all` adds what they subscribed to and releases they watch; `off`: nothing (what
+      waits goes too). `available`: whether mail goes out here at all. PUT {level} (400 for another word): the person's
+      own; 403 `not_a_person` for any other token. Anyone else reads `{level: "off"}`
+GET|POST /v1/code/email/unsubscribe?t= → a small page    every mail's one-click link (`List-Unsubscribe`, RFC 8058),
+      signed for its person: the GET says what it does and offers the button (it never acts), the POST turns their
+      email off; no session needed. 400 for a link roll didn't sign
 GET|PUT|DELETE /v1/code/{changes|work}/{id}/mute → {muted, subscribed} | 204    a person's own mute of a pull request or
       issue (GitHub's Unsubscribe): while muted only a mention of them writes their row there; their row stays as it was;
       muting unsubscribes. Readers of the repo; anyone else (an agent's token) gets `{muted: false, subscribed: false}`

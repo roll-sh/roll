@@ -791,6 +791,7 @@ impl Db {
             crate::reactions::SCHEMA,
             crate::viewed::SCHEMA,
             crate::attachments::SCHEMA,
+            crate::mail::SCHEMA,
             crate::releases::SCHEMA,
             crate::bots::SCHEMA,
             crate::bots::pool::SCHEMA,
