@@ -354,7 +354,7 @@ async fn a_roll_postgres_table_lands_and_follows_updates() {
     assert_eq!(code, 201, "{v}");
     let j = e.pg_job_done(&id, "pairs").await;
     assert_eq!((j["status"].as_str(), j["indexed_document_count"].as_i64(), j["metadata"]["null_key_row_count"].as_i64()), (Some("completed"), Some(2), Some(1)), "{j}");
-    let one = e.pg_console(&id, "GET", &format!("/content-pairs/_doc/{}", urlencoding::encode(r#"["a_b","c"]"#)), None).await;
+    let one = e.pg_console(&id, "GET", &format!("/content-pairs/_doc/{}", urlencoding::encode(r#"["a_b", "c"]"#)), None).await;
     assert_eq!(one["_source"]["note"], "one", "{one}");
     let pairs = e.get(&format!("{path}/pairs")).await;
     assert_eq!(pairs["null_keys"], 1, "{pairs}");

@@ -1701,8 +1701,8 @@ through its own context.
   `key_column`. A key must be unique: a row with a NULL key is never read (`IS NOT NULL` on every
   key column), and counted in the job's `metadata.null_key_row_count` and the link's `null_keys`.
   Each row is a document of its columns as named (plus `_timestamp`), `_id` its key's value, or for
-  a key of several columns the JSON array of its values (`["a_b","c"]`, never joined, so two keys
-  can't make one id). A column named as a field roll or Elasticsearch writes (`_id`,
+  a key of several columns the JSON array of its values as Postgres writes it (`["a_b", "c"]`,
+  never joined, so two keys can't make one id). A column named as a field roll or Elasticsearch writes (`_id`,
   `_timestamp`, `_source`, …) is refused at link time: name it otherwise in a query.
 - **Incremental; logical replication later.** Incremental syncs read rows whose `incremental_column`
   is at or after the last sync's maximum in its snapshot (`sync_cursor.source`); full syncs read
