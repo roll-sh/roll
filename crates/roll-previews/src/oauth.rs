@@ -14,6 +14,7 @@
 
 use crate::store::Store;
 use base64::Engine as _;
+use roll_crypto::hmac::Mac;
 
 /// Where the provider sends the browser back, on the project's callback host.
 pub const CALLBACK_PATH: &str = "/_roll/oauth/callback";
@@ -148,7 +149,6 @@ fn service_origin(store: &Store, preview: &str, service: &str) -> Option<String>
 
 /// roll's wrapper, opened: its MAC checked before anything in it is read.
 fn open(store: &Store, state: &str) -> Result<Wrapped, String> {
-    use roll_crypto::hmac::Mac;
     let bad = || "This sign-in's state isn't one roll signed (changed, or from somewhere else).".to_string();
     if state.len() > STATE_MAX {
         return Err(bad());
@@ -161,7 +161,6 @@ fn open(store: &Store, state: &str) -> Result<Wrapped, String> {
 }
 
 fn mac(store: &Store, payload: &str) -> Option<roll_crypto::hmac::Hmac<roll_crypto::sha2::Sha256>> {
-    use roll_crypto::hmac::Mac;
     let mut m = store.oauth_mac().ok()?;
     m.update(payload.as_bytes());
     Some(m)
@@ -230,7 +229,7 @@ pub(crate) fn sign(store: &Store, preview: &str, project: &str, service: &str, s
     let w = Wrapped { p: preview.into(), j: project.into(), v: service.into(), s: Some(state.into()), e, c: DEFAULT_APP_PATH.into() };
     let payload = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(serde_json::to_vec(&w).unwrap());
     let mac = mac(store, &payload).unwrap();
-    format!("{STATE_PREFIX}{payload}.{}", base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(roll_crypto::hmac::Mac::finalize(mac).into_bytes()))
+    format!("{STATE_PREFIX}{payload}.{}", base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(mac.finalize().into_bytes()))
 }
 
 #[cfg(test)]
