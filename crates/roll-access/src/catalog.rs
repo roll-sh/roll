@@ -2847,7 +2847,8 @@ static ROWS: &[Row] = &[
     row("POST", "/v1/previews/{id}/replay", "previews", W, one(PG, "preview")).env(EnvFrom::Fixed("preview")),
     // A person asks a bot about a note or a failed preview: their own comment on the preview's
     // change, posted through roll code's comment path as them (docs/previews.md, "Ask a bot").
-    // Write here, and write on the repo's code inside (`writes_code`), as a note's work item is.
+    // Write here, and write on the repo's code inside (`writes_code`: this evaluator again, asked
+    // about the grant's own comment on the change), as a note's work item is.
     // Nobody's to make but a person's, as a comment is: a grant with no person behind it is
     // refused first, with roll code's own answer. Who may be asked (`GET`) is read, by the prefix.
     row("POST", "/v1/previews/{id}/ask", "previews", W, one(PG, "preview")).env(EnvFrom::Fixed("preview")).refuses_without_person(person_only::COMMENTS),

@@ -6920,7 +6920,8 @@ impl Asking {
     }
 
     /// A request as `who`, as rolld's gate hands one on: signed in (their session's grant beside
-    /// them), behind a token of theirs that writes previews only (`token`), or the operator (none).
+    /// them), behind a token of theirs that writes previews only (`token`: no gate here says it
+    /// writes the repo's code, as rolld's says of one with no rule for it), or the operator (none).
     async fn send(&self, method: &str, who: Option<&roll_auth::SignedIn>, token: bool, body: Option<serde_json::Value>) -> (u16, serde_json::Value) {
         use tower::ServiceExt;
         let mut req = axum::http::Request::builder()
