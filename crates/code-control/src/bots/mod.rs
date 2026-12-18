@@ -377,9 +377,10 @@ pub(crate) const COLUMNS: &[(&str, &str, &str)] = &[
     ("bot_schedules", "repo_id", "TEXT"),
     ("bot_schedules", "standing", "TEXT NOT NULL DEFAULT '[]'"),
     ("bot_turns", "routine", "TEXT"),
-    // The standing approvals' rules a turn's platform grant was given as it started (§5.12): a
-    // grant narrowed later (it read outside text) keeps exactly these.
-    ("bot_platform_grants", "standing", "TEXT"),
+    // A routine an untrusted turn changed (§5.12): paused, its standing approvals off, until its
+    // person confirms it in their session; what made it so.
+    ("bot_schedules", "untrusted", "INTEGER NOT NULL DEFAULT 0"),
+    ("bot_schedules", "untrusted_what", "TEXT"),
 ];
 
 /// The longest instructions are (16 KiB).

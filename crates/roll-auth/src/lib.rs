@@ -263,6 +263,13 @@ pub struct InProject(pub String);
 /// The header naming the storage account a request acts in ([`account_named`]).
 pub const ACCOUNT_HEADER: &str = "x-roll-account";
 
+/// What the gate checked of a service's own deploy (docs/mcp.md, "A service's own deploy"),
+/// pinned for roll apps: `<head sha> <live deployment>`. Set only by the gate (it removes any a
+/// request brought); roll apps deploys that commit, refuses when the live deployment moved, and
+/// fails the deploy if the settings it goes live with aren't the ones checked. It only ever
+/// narrows what a request does.
+pub const OWN_DEPLOY_HEADER: &str = "x-roll-own-deploy";
+
 /// The storage account a request names: `X-Roll-Account`, else `?account=`, else none (the
 /// default account). The one reader of it: roll-access decides by what this returns and storage
 /// acts in it, so the two never read a request differently.

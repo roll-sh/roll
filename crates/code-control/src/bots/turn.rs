@@ -669,13 +669,10 @@ impl Code {
     /// closed after [`FAILS_CLOSE`] failures in a row. Nothing when it has ended already.
     pub(crate) fn end_turn(&self, turn: &str, end: End) -> Result<()> {
         let Some((t, s, bot)) = load(self, turn)? else { return Ok(()) };
-        // An unattended turn that leaves an ask open parks on it (§5.12, "Parked asks"): its yes
-        // carries the turn on, so it ends waiting, not failed.
-        let parked = super::unattended::parks(self, &t.id, t.attended, &t.principal, end.state)?;
-        let end = match &parked {
-            Some((_, text)) => End { state: "done", reason: Some(super::unattended::PARKED.into()), tracking: text.clone(), reason_text: Some(text.clone()), answer: end.answer, carry_on: None },
-            None => end,
-        };
+        // An unattended turn's platform asks (§5.12, "Parked asks"): each has its card, and what
+        // roll-access says of each, read before the write that decides whether it parks.
+        let unattended = !t.attended && matches!(end.state, "done" | "failed");
+        let asks = if unattended { super::unattended::asks_at_end(self, &t.id) } else { Default::default() };
         // A stopped turn says what it kept, as a report's `changed` (§5.9), unless it reported.
         let stopped = (end.state == "stopped").then(|| json!({ "status": "failed", "summary": end.tracking, "changed": kept_changed(self, &s, &bot.id), "left": [] }).to_string());
         // The agents it started outlive it in its record (§5.13), as private as the turn.
@@ -685,14 +682,24 @@ impl Code {
         let done = self.db.sql().write(|c| -> code_sql::Result<Ended> {
             let mut promised = Promises::default();
             let at = now();
-            let n = c.execute(
-                &format!("UPDATE bot_turns SET state = ?, reason = ?, reason_text = ?, resume_at = NULL, ended_at = ? WHERE id = ? AND state NOT IN ('{}')", ENDED.join("', '")),
-                params![end.state, end.reason, end.reason_text, at, t.id],
-            )?;
-            if n == 0 {
+            let state: String = c.query_row("SELECT state FROM bot_turns WHERE id = ?", [t.id.as_str()], |r| r.get(0))?;
+            if ENDED.contains(&state.as_str()) {
                 return Ok(None);
             }
+            // An unattended turn that leaves an ask open parks on it, decided in this write: its
+            // yes carries the turn on, so it ends waiting, not failed. A yes it got while it ran
+            // and never used carries it on now.
+            let (parked, resumed) = if unattended { super::unattended::parks_on(c, self, &mut promised, &bot, &t.id, &asks)? } else { (None, vec![]) };
+            let (state, reason, reason_text, tracking) = match &parked {
+                Some((_, text)) => ("done", Some(super::unattended::PARKED.to_string()), Some(text.clone()), text.clone()),
+                None => (end.state, end.reason.clone(), end.reason_text.clone(), end.tracking.clone()),
+            };
+            c.execute(
+                &format!("UPDATE bot_turns SET state = ?, reason = ?, reason_text = ?, resume_at = NULL, ended_at = ? WHERE id = ? AND state NOT IN ('{}')", ENDED.join("', '")),
+                params![state, reason, reason_text, at, t.id],
+            )?;
             let mut kept: Vec<Kept> = super::events::turn(c, &mut promised, &s.id, "turn.finished", Some(&t.id))?.into_iter().collect();
+            kept.extend(resumed);
             if let Some(r) = &stopped {
                 c.execute("UPDATE bot_turns SET report = ? WHERE id = ? AND report IS NULL", params![r, t.id])?;
             }
@@ -701,9 +708,6 @@ impl Code {
             }
             // The provider's own questions end with its run.
             kept.extend(super::requests::withdraw_thread(c, &mut promised, &t.id)?);
-            if let Some((card, _)) = &parked {
-                super::unattended::park_on(c, &t.id, &s.id, card)?;
-            }
             // Asked from chat: the report goes back to the thread.
             crate::chatops::bots::queue_report(c, &t.id)?;
             c.execute("UPDATE owner_tokens SET expires_at = ? WHERE turn_id = ? AND (expires_at IS NULL OR expires_at > ?)", params![at + TURN_TOKEN_GRACE_S, t.id, at + TURN_TOKEN_GRACE_S])?;
@@ -711,7 +715,7 @@ impl Code {
             super::limits::release(c, &t.id)?;
             c.execute("DELETE FROM owner_tokens WHERE turn_id IS NOT NULL AND expires_at < ?", [at - 86_400])?;
             if let Some(tc) = &s.tracking {
-                kept.extend(edit_tracking(self, c, &mut promised, tc, &end.tracking)?);
+                kept.extend(edit_tracking(self, c, &mut promised, tc, &tracking)?);
             }
             // A question (§2.1): the person who asked answers it, else whoever started the session.
             if end.reason.as_deref() == Some("needs_input") {

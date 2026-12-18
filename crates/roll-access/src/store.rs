@@ -1381,6 +1381,8 @@ impl Store {
         // An unattended agent's grant (a bot's routine turn): its asks are parked (docs/permissions.md,
         // "Parked asks"). Set only in process (`Store::set_parks`), never from a request.
         db.add_column("grants", "parks", "INTEGER NOT NULL DEFAULT 0")?;
+        // A bot turn's routine's standing approvals (`flow::Standing`, JSON). In process only.
+        db.add_column("grants", "standing", "TEXT")?;
         // An access token a machine client asked to be read-only (`scope=read-only`): its grant's
         // rules narrowed to reading wherever the secret is looked up.
         db.add_column("grant_secrets", "read_only", "INTEGER NOT NULL DEFAULT 0")?;
@@ -2260,6 +2262,20 @@ impl Store {
     pub fn set_parks(&self, grant: &str) -> Result<()> {
         self.db.write(|c| c.execute("UPDATE grants SET parks = 1 WHERE id = ?", [grant]).map(|_| ()))?;
         Ok(())
+    }
+
+    /// A bot turn's grant's standing approvals (in process only: roll code, as it mints the grant
+    /// of a routine's turn; docs/code/bots.md §5.12).
+    pub fn set_standing(&self, grant: &str, standing: &[crate::flow::Standing]) -> Result<()> {
+        let v = serde_json::to_string(standing).unwrap_or_else(|_| "[]".into());
+        self.db.write(|c| c.execute("UPDATE grants SET standing = ? WHERE id = ?", params![v, grant]).map(|_| ()))?;
+        Ok(())
+    }
+
+    /// A grant's standing approvals ([`Store::set_standing`]); none for any other grant.
+    pub fn standing_of(&self, grant: &str) -> Result<Vec<crate::flow::Standing>> {
+        let v: Option<Option<String>> = self.db.read(|c| c.query_row("SELECT standing FROM grants WHERE id = ? AND revoked_at IS NULL", [grant], |r| r.get(0)).optional())?;
+        Ok(v.flatten().and_then(|s| serde_json::from_str(&s).ok()).unwrap_or_default())
     }
 
     pub fn ask(&self, a: Ask<'_>) -> Result<Approval> {

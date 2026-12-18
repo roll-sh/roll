@@ -836,6 +836,35 @@ impl Code {
         self.find_repo(owner, name.trim_end_matches(".git")).ok().map(|r| r.default_branch)
     }
 
+    /// The git commit at the head of `full_name`'s default branch, when roll itself put it there
+    /// (docs/mcp.md, "A service's own deploy"): in a repo no host feeds, every move of its default
+    /// branch is roll's lander's, after its blockers (a bot's change waits for a person); in one a
+    /// host feeds, a push there counts as landed history (docs/code/hosts.md), so only a change
+    /// roll landed counts. `branch` is what the deploy follows (none: the default). `Err`: why not.
+    /// (Not the land log alone: a host's push is in it too, and it keeps a week.)
+    pub fn roll_landed_head(&self, full_name: &str, branch: Option<&str>) -> std::result::Result<String, String> {
+        let (owner, name) = full_name.split_once('/').ok_or_else(|| format!("{full_name} isn't owner/name"))?;
+        let r = self.find_repo(owner, name.trim_end_matches(".git")).map_err(|_| format!("{full_name} isn't a roll code repo"))?;
+        if branch.is_some_and(|b| b != r.default_branch) {
+            return Err(format!("it follows {}, not {full_name}'s default branch", branch.unwrap_or_default()));
+        }
+        let head = self.store.get_ref(&r.id, &code_store::full_ref(&r.default_branch)).map_err(|e| e.to_string())?.ok_or_else(|| format!("nothing has landed on {full_name} yet"))?;
+        if let Some(host) = crate::hosts::remote_view(self, &r) {
+            use code_sql::OptionalExtension;
+            let landed: Option<String> = self
+                .db
+                .sql()
+                .query_row("SELECT id FROM changes WHERE repo_id = ? AND landed_as = ? AND state = 'landed' LIMIT 1", code_sql::params![r.id, crate::cs_id(&head)], |x| x.get(0))
+                .optional()
+                .map_err(|e| e.to_string())?;
+            if landed.is_none() {
+                return Err(format!("{full_name}'s {} came from {} (a push there), not from a change roll landed", r.default_branch, host.kind.display()));
+            }
+        }
+        let (commit, _) = self.store.derive_git(&r.id, &head).map_err(|e| e.to_string())?;
+        Ok(commit.to_string())
+    }
+
     /// Whether a repo (`owner/name`) is public: what's written to it, anyone reads (roll-access's
     /// flow guard counts a write there as sending data out).
     pub fn repo_is_public(&self, full_name: &str) -> bool {

@@ -1490,6 +1490,14 @@ async fn judge(mut ctx: Ctx, req: Request, next: Next, j: Judge) -> Response {
     // read outside text asks before a call at the policy's `flow_guard_acts`. It only ever turns an
     // allow into an ask or a refusal, so a guardrail's refusal above always wins; a hop's owner was
     // decided for already.
+    // A service's own deploy (docs/mcp.md, "Flow guard"): checked once, and what was checked (the
+    // head and the live deployment) pinned for roll apps, which refuses the deploy if either moved.
+    // A pin from anywhere else never reaches the product.
+    parts.headers.remove(roll_auth::OWN_DEPLOY_HEADER);
+    let own_pin = if row.own_deploy && ctx.mcp.is_some() { own_deploy(&access, &params, json_body.as_ref()).await } else { None };
+    if let Some(pin) = own_pin.as_ref().and_then(|p| axum::http::HeaderValue::from_str(p).ok()) {
+        parts.headers.insert(roll_auth::OWN_DEPLOY_HEADER, pin);
+    }
     let mut flow: Option<(String, String)> = None;
     let mut passed: Option<roll_auth::Approved> = None;
     if outcome == Outcome::Allow
@@ -1497,7 +1505,7 @@ async fn judge(mut ctx: Ctx, req: Request, next: Next, j: Judge) -> Response {
         && !decided_before
         && policy.flow_guard != crate::flow::FlowGuard::Off
         && let Some(m) = &ctx.mcp
-        && let Some(why) = flow_held(&access, m, row, pin.as_ref(), &target, &params, action, &needs, json_body.as_ref(), &ctx.grant.taint, policy.flow_guard_acts).await
+        && let Some(why) = flow_held(&access, m, row, pin.as_ref(), &target, &params, action, &needs, json_body.as_ref(), own_pin.is_some(), &ctx.grant.taint, policy.flow_guard_acts).await
     {
         let key = format!("{} {}", m.tool, describe(&target).unwrap_or_default());
         let (a, g, k) = (access.clone(), ctx.grant.id.clone(), key.clone());
@@ -1578,7 +1586,14 @@ async fn judge(mut ctx: Ctx, req: Request, next: Next, j: Judge) -> Response {
     }
     let mut approved: Option<roll_auth::Approved> = None;
     let mut approved_rule: Option<roll_auth::scope::Rule> = None;
+    // A rule's ask that a routine's standing approval answers (docs/code/bots.md §5.12): only the
+    // service's own deploy, never what the flow guard, unusual behaviour or a quota asks about.
+    let standing = match (outcome, &own_pin) {
+        (Outcome::Ask, Some(_)) if !decided_before && flow.is_none() && unusual.is_none() && over_quota.is_none() => standing_approval(&access, &ctx.grant.id, &params).await,
+        _ => None,
+    };
     match outcome {
+        Outcome::Ask if standing.is_some() => approved = standing,
         Outcome::Deny => {
             ctx.audit_decided(Some(row), Some(action), resource.clone(), "deny", None, StatusCode::FORBIDDEN, crate::decided::with_unmet(None, &unmet));
             let what = resource.as_deref().map_or_else(|| about.to_string(), |r| format!("{about} {r}"));
@@ -2518,10 +2533,10 @@ async fn ask(ctx: &Ctx, row: &Row, action: Action, resource: Option<String>, req
 /// or it's at one of the policy's `flow_guard_acts` (or its row always holds: `flow_holds`) once the
 /// token read outside text.
 #[allow(clippy::too_many_arguments)]
-async fn flow_held(access: &Arc<Access>, m: &McpCall, row: &Row, pin: Option<&DecidedPin>, target: &Target, params: &[(String, String)], action: Action, needs: &[Action], body: Option<&Value>, taint: &crate::flow::Taint, acts: crate::flow::Acts) -> Option<String> {
+async fn flow_held(access: &Arc<Access>, m: &McpCall, row: &Row, pin: Option<&DecidedPin>, target: &Target, params: &[(String, String)], action: Action, needs: &[Action], body: Option<&Value>, own: bool, taint: &crate::flow::Taint, acts: crate::flow::Acts) -> Option<String> {
     let now = code_sql::now_ms();
     if let Some((untrusted, private)) = taint.both(now)
-        && let Some(call) = egress(access, m, row, pin, target, params, action, body, &taint.from).await
+        && let Some(call) = egress(access, m, row, pin, target, params, action, body, own, &taint.from).await
     {
         return Some(crate::flow::why(untrusted, private, &call));
     }
@@ -2543,7 +2558,7 @@ async fn flow_held(access: &Arc<Access>, m: &McpCall, row: &Row, pin: Option<&De
 /// the body's text is never read for it), or one whose text lands somewhere public
 /// ([`Row::lands`]: a bot session on a public repo, a public bot's profile, a status page).
 #[allow(clippy::too_many_arguments)]
-async fn egress(access: &Arc<Access>, m: &McpCall, row: &Row, pin: Option<&DecidedPin>, target: &Target, params: &[(String, String)], action: Action, body: Option<&Value>, from: &crate::flow::Sources) -> Option<String> {
+async fn egress(access: &Arc<Access>, m: &McpCall, row: &Row, pin: Option<&DecidedPin>, target: &Target, params: &[(String, String)], action: Action, body: Option<&Value>, own: bool, from: &crate::flow::Sources) -> Option<String> {
     let on = describe(target).map(|r| format!(" on {r}")).unwrap_or_default();
     if let Some(p) = pin {
         if p.action != Action::Read {
@@ -2561,7 +2576,8 @@ async fn egress(access: &Arc<Access>, m: &McpCall, row: &Row, pin: Option<&Decid
         return Some(roll_auth::mcp::lands_public_call(&m.tool, &place));
     }
     if m.egress {
-        if row.own_deploy && own_deploy(access, params, body, from).await {
+        let service = params.iter().find(|(n, _)| n == "id").map(|(_, v)| v.as_str()).unwrap_or_default();
+        if own && from.only(&crate::flow::service_source(service), code_sql::now_ms()) {
             return None;
         }
         return Some(format!("{}, a tool that reaches outside roll{on}", m.tool));
@@ -2583,27 +2599,38 @@ async fn egress(access: &Arc<Access>, m: &McpCall, row: &Row, pin: Option<&Decid
     None
 }
 
-/// Whether a roll apps deploy is the service's own ([`Row::own_deploy`]; docs/mcp.md, "Flow guard",
-/// "A service's own deploy"): it isn't production, its body carries nothing the agent wrote (only
-/// [`crate::flow::OWN_DEPLOY_FIELDS`], so it deploys the head of the branch the environment
-/// follows), every source of the grant's private mark in the hour is that service, and rolld's
-/// `apps-own-deploy` resolver says the environment isn't protected (no approvals) and follows its
-/// roll code repo's default branch, where only what a person landed is (a bot's change waits for a
-/// person's approval). The code that goes live is people's, so the deploy sends nothing the agent
+/// Whether a roll apps deploy (or redeploy) is the service's own ([`Row::own_deploy`]; docs/mcp.md,
+/// "Flow guard", "A service's own deploy"), and if so what was checked, to pin: it isn't production,
+/// its body carries nothing the agent wrote (only [`crate::flow::OWN_DEPLOY_FIELDS`]), and rolld's
+/// `apps-own-deploy` resolver says the environment isn't protected, follows its roll code repo's
+/// default branch, whose head roll itself landed (a host's push isn't), and runs with the settings
+/// and variables its live deployment was made with (nothing changed them since). The code that
+/// goes live is people's, with settings people deployed, so the deploy sends nothing the agent
 /// read anywhere. Fails closed: anything it can't check is a deploy like any other.
-async fn own_deploy(access: &Arc<Access>, params: &[(String, String)], body: Option<&Value>, from: &crate::flow::Sources) -> bool {
+async fn own_deploy(access: &Arc<Access>, params: &[(String, String)], body: Option<&Value>) -> Option<String> {
     let param = |k: &str| params.iter().find(|(n, _)| n == k).map(|(_, v)| v.clone()).unwrap_or_default();
     let (service, env) = (param("id"), param("env"));
-    if service.is_empty() || env.is_empty() || env == roll_auth::scope::PRODUCTION {
-        return false;
+    if service.is_empty() || env.is_empty() || env == roll_auth::scope::PRODUCTION || service.contains('/') || env.contains('/') {
+        return None;
     }
     let carries_nothing = body.and_then(Value::as_object).is_some_and(|o| o.keys().all(|k| crate::flow::OWN_DEPLOY_FIELDS.contains(&k.as_str())));
-    if !carries_nothing || !from.only(&crate::flow::service_source(&service), code_sql::now_ms()) {
-        return false;
+    if !carries_nothing {
+        return None;
     }
     let a = access.clone();
     let key = format!("{service}/{env}");
-    tokio::task::spawn_blocking(move || a.resolvers.resolve("apps-own-deploy", &key).is_some()).await.unwrap_or(false)
+    tokio::task::spawn_blocking(move || a.resolvers.resolve("apps-own-deploy", &key).map(|r| r.id)).await.ok().flatten()
+}
+
+/// A routine's standing approval that answers this ask (docs/code/bots.md §5.12): the grant's own,
+/// for this service and environment, on a deploy that is the service's own ([`own_deploy`]).
+async fn standing_approval(access: &Arc<Access>, grant: &str, params: &[(String, String)]) -> Option<roll_auth::Approved> {
+    let param = |k: &str| params.iter().find(|(n, _)| n == k).map(|(_, v)| v.clone()).unwrap_or_default();
+    let (service, env) = (param("id"), param("env"));
+    let (a, g) = (access.clone(), grant.to_string());
+    let list = blocking(move || a.store.standing_of(&g)).await.ok()?;
+    let s = list.into_iter().find(|s| s.service == service && s.environment == env && env != roll_auth::scope::PRODUCTION)?;
+    Some(roll_auth::Approved { id: s.id.into(), by: vec![s.by.into()], until: None })
 }
 
 /// Where a request's text lands, in words, when that's somewhere anyone reads ([`Row::lands`]),

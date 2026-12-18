@@ -936,6 +936,16 @@ fn label(s: &str, max: usize) -> String {
 /// deploy): one switched to `roll` needs one while what runs still has the open network. `3:`
 /// marks this form; `2:` is the one before egress counted ([`fingerprint_v2`]), and a hash with
 /// neither is older still ([`Apps::needs_deploy`]).
+/// [`Apps::own_deploy_state`]: the repo and branch a service's own deploy takes its head from,
+/// what's live, and the settings' hash it must go live with.
+#[derive(Clone, Debug)]
+pub struct OwnDeploy {
+    pub repo: String,
+    pub branch: Option<String>,
+    pub active: String,
+    pub vars_hash: String,
+}
+
 fn fingerprint(vars: &[(String, String)], svc: &ServiceRow, egress: &crate::model::Egress) -> String {
     let mut run = set_only(&svc.run, &Run::default());
     if egress.closed()
@@ -2796,6 +2806,42 @@ impl Apps {
             self.needs.lock().insert(key, (std::time::Instant::now(), seen, active.to_string(), digest, v));
         }
         Ok(v)
+    }
+
+    /// What a deploy of `env`'s own branch would put live, when only what people put there would
+    /// (docs/mcp.md, "A service's own deploy"): the service deploys a roll code repo; the
+    /// environment isn't a preview's, production, one that asks for approvals or one that follows
+    /// tags; something is live in it; and its settings and variables (its own run overrides
+    /// included) are what that live deployment went live with. The branch and whether its head is
+    /// a landing are roll code's to say (rolld's `apps-own-deploy`). `Err`: why not.
+    pub async fn own_deploy_state(self: &Arc<Self>, service: &str, env: &str) -> std::result::Result<OwnDeploy, String> {
+        let (sid, e) = (service.to_string(), env.to_string());
+        let (svc, deleted) = self.db(move |s| s.service_any(&sid)).await.map_err(|e| e.to_string())?;
+        if deleted.is_some() {
+            return Err("the service was deleted".into());
+        }
+        let Source::Repo { repo, .. } = &svc.source else { return Err("it doesn't deploy a roll code repo".into()) };
+        let sid = svc.id.clone();
+        let row = self.db(move |s| s.environment(&sid, &e)).await.map_err(|e| e.to_string())?;
+        if row.ephemeral || row.name == crate::model::PRODUCTION {
+            return Err(format!("{} is never deployed on its own", row.name));
+        }
+        if row.approvals > 0 {
+            return Err(format!("{} asks for approvals", row.name));
+        }
+        if row.follow_tag {
+            return Err(format!("{} follows tags", row.name));
+        }
+        let active = row.active.clone().ok_or_else(|| format!("nothing is live in {} yet", row.name))?;
+        let a = active.clone();
+        let dep = self.db(move |s| s.deployment(&a)).await.map_err(|e| e.to_string())?;
+        let svc_env = svc.for_env(&row).map_err(|e| e.to_string())?;
+        let vars = self.listed_vars(&svc_env, &row, &dep.id).await.map_err(|e| e.to_string())?;
+        let now = fingerprint(&vars.vars_for_hash(), &svc_env, &row.egress);
+        if !dep.vars_hash.starts_with("3:") || now != dep.vars_hash {
+            return Err(format!("{}'s settings or variables changed since what's live went live", row.name));
+        }
+        Ok(OwnDeploy { repo: repo.clone(), branch: row.branch.clone(), active, vars_hash: now })
     }
 
     /// `service` changed: whoever follows it reads it again.

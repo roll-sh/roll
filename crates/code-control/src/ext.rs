@@ -268,6 +268,16 @@ pub trait Platform: Send + Sync {
     fn decide(&self, id: &str, approve: bool, by: &str) -> Result<serde_json::Value, (u16, String, String)>;
     /// An approval as it is now.
     fn approval(&self, id: &str) -> Option<serde_json::Value>;
+    /// The approvals roll-access holds pending for a grant (docs/code/bots.md §5.12): a turn's
+    /// end gives each its card, whatever roll code was told.
+    fn pending(&self, _grant: &str) -> Vec<serde_json::Value> {
+        Vec::new()
+    }
+    /// A routine's standing approvals on a turn's grant (roll-access's `flow::Standing`, JSON):
+    /// its person's yes to the service's own deploy, never a rule (docs/code/bots.md §5.12).
+    fn set_standing(&self, _grant: &str, _standing: &serde_json::Value) -> Result<(), String> {
+        Ok(())
+    }
     /// The workspace project a turn's new resources go in when the bot names none (the
     /// `X-Roll-Project` of its platform MCP server): its repo's project (`repo`: id and full name),
     /// for `person` (`usr_…`). `None`: none.

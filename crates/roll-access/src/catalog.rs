@@ -2623,7 +2623,7 @@ static ROWS: &[Row] = &[
     // send the image it runs, so it's the deploy's action. The token is a credential shown in the
     // clear: redacted without reveal (the CLI then uploads the archive).
     row("POST", "/v1/apps/services/{id}/environments/{env}/registry-login", "apps", Act::ProductionIf("env"), one(PG, "service")).env(EnvFrom::Param("env")).reveals(&["password"]),
-    row("POST", "/v1/apps/services/{id}/environments/{env}/redeploy", "apps", Act::ProductionIf("env"), one(PG, "service")).env(EnvFrom::Param("env")).admin_if("x-roll-override").writes_too(WritesToo::ServiceFolder),
+    row("POST", "/v1/apps/services/{id}/environments/{env}/redeploy", "apps", Act::ProductionIf("env"), one(PG, "service")).env(EnvFrom::Param("env")).admin_if("x-roll-override").writes_too(WritesToo::ServiceFolder).own_deploy(),
     row("POST", "/v1/apps/services/{id}/environments/{env}/promote", "apps", Act::ProductionIf("env"), one(PG, "service")).env(EnvFrom::Param("env")).admin_if("x-roll-override"),
     // "Why did it fail?": reads a deploy's logs and keeps the repo owner's model's answer (metered
     // on their usage), in any environment: write, never production's deploy.

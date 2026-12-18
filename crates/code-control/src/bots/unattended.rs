@@ -159,9 +159,17 @@ pub struct Standing {
 }
 
 impl Standing {
-    /// The rule a run's grant carries for it: `write` on the service, in that environment only.
-    pub fn rule(&self) -> Value {
-        json!({ "product": "apps", "resources": [{ "id": self.service }], "environments": [self.environment], "actions": { "write": "allow" } })
+    /// The rule its maker's rights are checked against: a deploy of the service to that
+    /// environment, which isn't production (`write` there), nor a protected one.
+    fn rule(&self) -> Value {
+        json!({ "product": "apps", "resources": [{ "id": self.service }], "environments": [self.environment], "unprotected": true, "actions": { "write": "allow" } })
+    }
+
+    /// What a run's grant carries for it (roll-access's `flow::Standing`): not a rule, but its
+    /// maker's yes to a rule's ask about exactly the service's own deploy to that environment
+    /// (docs/mcp.md, "A service's own deploy"). Nothing else it might do there.
+    fn on_grant(&self) -> Value {
+        json!({ "id": self.id, "service": self.service, "environment": self.environment, "by": self.by })
     }
 
     fn deploy_path(&self) -> String {
@@ -170,7 +178,7 @@ impl Standing {
 
     /// The words of a receipt and a card.
     pub fn text(&self) -> String {
-        format!("Deploy and change {} in {}", self.service_name, self.environment)
+        format!("Deploy {}'s landed code to {}", self.service_name, self.environment)
     }
 
     pub(crate) fn json(&self, code: &Code) -> Value {
@@ -247,23 +255,28 @@ pub(crate) async fn standing_from(code: &Arc<Code>, person: &str, v: &Value, exi
     Ok(out)
 }
 
-/// The rules a turn's platform grant carries for its routine's standing approvals (docs/code/bots.md
-/// §5.12): each one checked again now, as its maker reads the environment and as roll-access
-/// decides it for them; one that's production or protected now, or that they may no longer give,
-/// is left out (the routine's note says so). None for a turn that runs for no routine.
-pub async fn rules_for_turn(code: &Arc<Code>, turn: &str) -> Result<Vec<roll_auth::scope::Rule>> {
+/// What a turn's platform grant carries for its routine's standing approvals (docs/code/bots.md
+/// §5.12; roll-access's `flow::Standing`, never rules): each one checked again now, as its maker
+/// reads the environment and as roll-access decides it for them; one that's production or
+/// protected now, or that they may no longer give, is left out (the routine's note says so). None
+/// for a turn that runs for no routine, for someone else's routine, or for a routine an untrusted
+/// turn changed that its person hasn't confirmed.
+pub async fn standing_for_turn(code: &Arc<Code>, turn: &str) -> Result<Vec<Value>> {
     let found: Option<(Option<String>, String)> = code.db.sql().query_row("SELECT routine, principal FROM bot_turns WHERE id = ?", [turn], |r| Ok((r.get(0)?, r.get(1)?))).optional()?;
     let Some((Some(routine), principal)) = found else { return Ok(vec![]) };
-    let Some((standing, made_by)) = code.db.sql().query_row("SELECT standing, made_by FROM bot_schedules WHERE id = ?", [routine.as_str()], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))).optional()? else {
-        return Ok(vec![]);
-    };
+    let row: Option<(String, String, i64)> = code
+        .db
+        .sql()
+        .query_row("SELECT standing, made_by, untrusted FROM bot_schedules WHERE id = ?", [routine.as_str()], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
+        .optional()?;
+    let Some((standing, made_by, untrusted)) = row else { return Ok(vec![]) };
     // A routine acts within its maker's rights: a turn on someone else's is none of its business.
-    if made_by != principal {
+    if made_by != principal || untrusted != 0 {
         return Ok(vec![]);
     }
-    let mut rules = Vec::new();
+    let mut out = Vec::new();
     let mut left_out = Vec::new();
-    for s in standing_of_column(&standing) {
+    for s in standing_of_column(&standing).into_iter().filter(|s| s.by == made_by) {
         let env = code.apps_environment(&principal, &s.service, &s.environment).await;
         let why = match &env {
             Err(e) => Some(e.clone()),
@@ -278,7 +291,7 @@ pub async fn rules_for_turn(code: &Arc<Code>, turn: &str) -> Result<Vec<roll_aut
             },
         };
         match why {
-            None => rules.push(serde_json::from_value(s.rule()).map_err(|e| Error::Internal(anyhow::anyhow!("a standing approval's rule: {e}")))?),
+            None => out.push(s.on_grant()),
             Some(w) => left_out.push(format!("{} ({w})", s.text())),
         }
     }
@@ -287,7 +300,7 @@ pub async fn rules_for_turn(code: &Arc<Code>, turn: &str) -> Result<Vec<roll_aut
         code.db.sql().execute("UPDATE bot_schedules SET note = ? WHERE id = ?", params![note, routine])?;
         code.push_routine(&routine);
     }
-    Ok(rules)
+    Ok(out)
 }
 
 // ── parked asks ──
@@ -309,28 +322,65 @@ pub(crate) fn open_card(c: &Conn<'_>, turn: &str) -> code_sql::Result<Option<(St
     }))
 }
 
-/// How an unattended turn that leaves an ask open ends (§5.12, "Parked asks"): `done`, parked,
-/// "Waiting on @ana: …", whatever its run did after. `None`: it ends as it was going to.
-pub(crate) fn parks(code: &Code, turn: &str, attended: bool, principal: &str, state: &str) -> Result<Option<(String, String)>> {
-    if attended || !matches!(state, "done" | "failed") {
-        return Ok(None);
+/// What a turn's platform asks are at its end (§5.12, "Parked asks"), read before the write that
+/// ends it: every approval roll-access holds for the turn's grants has its card (one roll-access
+/// told roll code of after the turn ended, or never, gets it now), and each card's approval's
+/// state (`pending`, `approved`, `used`, `denied`, `expired`).
+pub(crate) fn asks_at_end(code: &Code, turn: &str) -> std::collections::HashMap<String, String> {
+    let mut states = std::collections::HashMap::new();
+    let Some(p) = code.platform.get() else { return states };
+    let grants: Vec<String> = code.db.sql().query("SELECT grant_id FROM bot_platform_grants WHERE turn_id = ?", [turn], |r| r.get(0)).unwrap_or_default();
+    for g in &grants {
+        for a in p.pending(g) {
+            code.platform_asked(&a);
+        }
     }
-    let card = code.db.sql().read(|c| open_card(c, turn))?;
-    Ok(card.map(|(id, title)| (id, format!("Waiting on @{}: {}", code.owner_name_of(principal), super::turn::first_line(&title, 150)))))
+    let cards: Vec<String> = code.db.sql().query("SELECT payload FROM bot_requests WHERE turn_id = ? AND kind = 'approval'", [turn], |r| r.get(0)).unwrap_or_default();
+    for payload in cards {
+        let v: Value = serde_json::from_str(&payload).unwrap_or_default();
+        if v["data"]["for"] == PLATFORM
+            && let Some(id) = v["data"]["approval"].as_str()
+            && let Some(a) = p.approval(id)
+        {
+            states.insert(id.to_string(), a["state"].as_str().unwrap_or_default().to_string());
+        }
+    }
+    states
 }
 
-/// Inside the write that parks a turn: its card says it's parked (its yes carries the turn on), and
-/// a chat bound to a Slack or Discord thread hears of it there, as a chat-asked turn's report does.
-pub(crate) fn park_on(c: &Conn<'_>, turn: &str, session: &str, card: &str) -> code_sql::Result<()> {
-    let payload: String = c.query_row("SELECT payload FROM bot_requests WHERE id = ?", [card], |r| r.get(0))?;
-    let mut p: Value = serde_json::from_str(&payload).unwrap_or_else(|_| json!({}));
-    p["data"]["parked"] = json!(true);
-    c.execute("UPDATE bot_requests SET payload = ? WHERE id = ?", params![p.to_string(), card])?;
-    c.execute(
-        "UPDATE bot_turns SET chat_thread = (SELECT id FROM chat_bot_threads WHERE session_id = ? ORDER BY created_at DESC LIMIT 1) WHERE id = ? AND chat_thread IS NULL",
-        params![session, turn],
-    )?;
-    Ok(())
+/// Inside the write that ends an unattended turn (`done` or `failed`): with a platform ask still
+/// open, it parks on it, "Waiting on @ana: …" (`Some`: the card and the words); else each of its
+/// asks a person said yes to while it ran that it never used (roll-access says `approved`) carries
+/// it on now. Nothing for an attended turn, whose person was there.
+pub(crate) fn parks_on(c: &Conn<'_>, code: &Code, promised: &mut Promises, bot: &BotRow, turn: &str, states: &std::collections::HashMap<String, String>) -> code_sql::Result<(Option<(String, String)>, Vec<Kept>)> {
+    let Some(t) = super::turn::turn_on(c, turn)? else { return Ok((None, vec![])) };
+    if t.attended {
+        return Ok((None, vec![]));
+    }
+    if let Some((card, what)) = open_card(c, turn)? {
+        let payload: String = c.query_row("SELECT payload FROM bot_requests WHERE id = ?", [card.as_str()], |r| r.get(0))?;
+        let mut p: Value = serde_json::from_str(&payload).unwrap_or_else(|_| json!({}));
+        p["data"]["parked"] = json!(true);
+        c.execute("UPDATE bot_requests SET payload = ? WHERE id = ?", params![p.to_string(), card])?;
+        // A chat bound to a Slack or Discord thread hears of it there.
+        c.execute(
+            "UPDATE bot_turns SET chat_thread = (SELECT id FROM chat_bot_threads WHERE session_id = ? ORDER BY created_at DESC LIMIT 1) WHERE id = ? AND chat_thread IS NULL",
+            params![t.session, turn],
+        )?;
+        let text = format!("Waiting on @{}: {}", code.owner_name_of(&t.principal), super::turn::first_line(&what, 150));
+        return Ok((Some((card, text)), vec![]));
+    }
+    let mut kept = Vec::new();
+    let answered: Vec<(String, String, Option<String>)> =
+        c.query("SELECT id, payload, answered_by FROM bot_requests WHERE turn_id = ? AND kind = 'approval' AND state = 'answered'", [turn], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?;
+    for (id, payload, by) in answered {
+        let p: Value = serde_json::from_str(&payload).unwrap_or_default();
+        let approval = p["data"]["approval"].as_str().unwrap_or_default();
+        if p["data"]["for"] == PLATFORM && states.get(approval).map(String::as_str) == Some("approved") {
+            kept.extend(resume(c, code, promised, bot, &t, &id, &p, by.as_deref().unwrap_or(&t.principal))?);
+        }
+    }
+    Ok((None, kept))
 }
 
 /// The words a carry-on after a parked card's yes starts with: roll's, not the person's.
@@ -343,33 +393,25 @@ pub(crate) fn resume_text(who: &str, what: &str, approval: Option<&str>) -> Stri
     }
 }
 
-/// Inside the write that answers a platform card (`requests::answer`): a parked turn's card
-/// answered yes queues the carry-on in its chat, with its `bot_inbox` row (durable, never the
-/// broadcast channel), on the parked turn's rights, routine and thread; one answered no runs
-/// nothing and the routine's note says so. A card of a turn still running (attended) is the
-/// running agent's to retry: nothing here.
+/// Inside a write: the carry-on of `t`, which ended before its card's approval (`card`, `p` its
+/// payload) was approved, queued once (`resume:<card>`) in its chat with its `bot_inbox` row
+/// (durable, never the broadcast channel), on `t`'s rights, routine and thread, carrying what it
+/// read.
 #[allow(clippy::too_many_arguments)]
-pub(crate) fn answered(c: &Conn<'_>, code: &Code, promised: &mut Promises, bot: &BotRow, card: &super::requests::RequestRow, yes: bool, by: &str) -> code_sql::Result<Vec<Kept>> {
-    if card.payload["data"]["parked"] != true {
+fn resume(c: &Conn<'_>, code: &Code, promised: &mut Promises, bot: &BotRow, t: &super::turn::TurnRow, card: &str, p: &Value, by: &str) -> code_sql::Result<Vec<Kept>> {
+    let key = format!("resume:{card}");
+    if c.query_row("SELECT 1 FROM bot_turns WHERE key = ?", [key.as_str()], |_| Ok(())).optional()?.is_some() {
         return Ok(vec![]);
     }
-    let Some(t) = card.turn.as_deref().map(|t| super::turn::turn_on(c, t)).transpose()?.flatten() else { return Ok(vec![]) };
-    let routine: Option<String> = c.query_row("SELECT routine FROM bot_turns WHERE id = ?", [t.id.as_str()], |r| r.get(0))?;
-    let what = card_what(card.payload["title"].as_str().unwrap_or("its ask"));
-    if !yes {
-        if let Some(r) = &routine {
-            c.execute("UPDATE bot_schedules SET note = ? WHERE id = ?", params![format!("@{} declined: {}", code.owner_name_of(by), what), r])?;
-        }
-        return Ok(vec![]);
-    }
-    let Some((kind, person)) = c.query_row("SELECT subject_kind, subject_id FROM bot_sessions WHERE id = ? AND open = 1", [card.session.as_str()], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))).optional()? else {
+    let Some((kind, person)) = c.query_row("SELECT subject_kind, subject_id FROM bot_sessions WHERE id = ? AND open = 1", [t.session.as_str()], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))).optional()? else {
         return Ok(vec![]);
     };
     if kind != "chat" {
         return Ok(vec![]);
     }
-    let message = resume_text(&code.owner_name_of(by), &what, card.payload["data"]["approval"].as_str());
-    let key = format!("resume:{}", card.id);
+    let routine: Option<String> = c.query_row("SELECT routine FROM bot_turns WHERE id = ?", [t.id.as_str()], |r| r.get(0))?;
+    let what = card_what(p["title"].as_str().unwrap_or("its ask"));
+    let message = resume_text(&code.owner_name_of(by), &what, p["data"]["approval"].as_str());
     let ask = ChatAsk {
         bot,
         person: &person,
@@ -383,14 +425,36 @@ pub(crate) fn answered(c: &Conn<'_>, code: &Code, promised: &mut Promises, bot: 
         key: &key,
         routine: routine.as_deref(),
     };
-    if c.query_row("SELECT 1 FROM bot_turns WHERE key = ?", [key.as_str()], |_| Ok(())).optional()?.is_some() {
-        return Ok(vec![]);
-    }
-    let (next, event) = queue_chat_turn(c, promised, &card.session, false, &ask)?;
+    let (next, event) = queue_chat_turn(c, promised, &t.session, false, &ask)?;
     c.execute("UPDATE bot_turns SET chat_thread = (SELECT chat_thread FROM bot_turns WHERE id = ?) WHERE id = ?", params![t.id, next])?;
-    // It carries on what the parked turn read.
     crate::mcp_flow::hand_on(c, &t.id, &next)?;
     Ok(event.into_iter().collect())
+}
+
+/// Inside the write that answers a platform card, or follows a decision made elsewhere: a turn
+/// that ended on it (parked, or before a yes it never used) carries on once roll-access says the
+/// approval is `approved` (a policy that needs two people's yes isn't, after the first); a no
+/// runs nothing and the routine's note says so. A turn still running is the running agent's to
+/// retry: its end looks again ([`parks_on`]).
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn answered(c: &Conn<'_>, code: &Code, promised: &mut Promises, bot: &BotRow, card: &super::requests::RequestRow, state: &str, by: &str) -> code_sql::Result<Vec<Kept>> {
+    let Some(t) = card.turn.as_deref().map(|t| super::turn::turn_on(c, t)).transpose()?.flatten() else { return Ok(vec![]) };
+    let ended: bool = c.query_row("SELECT ended_at IS NOT NULL FROM bot_turns WHERE id = ?", [t.id.as_str()], |r| r.get(0))?;
+    if t.attended || !ended {
+        return Ok(vec![]);
+    }
+    match state {
+        "approved" => resume(c, code, promised, bot, &t, &card.id, &card.payload, by),
+        "denied" => {
+            let routine: Option<String> = c.query_row("SELECT routine FROM bot_turns WHERE id = ?", [t.id.as_str()], |r| r.get(0))?;
+            if let Some(r) = &routine {
+                let what = card_what(card.payload["title"].as_str().unwrap_or("its ask"));
+                c.execute("UPDATE bot_schedules SET note = ? WHERE id = ?", params![format!("@{} declined: {}", code.owner_name_of(by), what), r])?;
+            }
+            Ok(vec![])
+        }
+        _ => Ok(vec![]),
+    }
 }
 
 /// `ScheduledAsk.waiting`: the card its last run waits on, if it does (§5.12, "Parked asks"):

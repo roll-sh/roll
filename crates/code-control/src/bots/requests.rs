@@ -576,6 +576,7 @@ async fn answer(State(code): State<Arc<Code>>, caller: Caller, via: Via, Path((o
     // A call on roll's platform that asked (§5.14): the person decides its approval in roll-access,
     // as themselves, before the card says so. Approved, a call still waiting runs now; one the bot
     // sends again with the approval runs once (a later turn of the chat takes it over).
+    let mut platform_state: Option<String> = None;
     if r.kind == "approval" && r.payload["data"]["for"] == "platform" {
         let Some(approval) = r.payload["data"]["approval"].as_str() else { return Err(not_found()) };
         match option.as_deref() {
@@ -584,6 +585,9 @@ async fn answer(State(code): State<Arc<Code>>, caller: Caller, via: Via, Path((o
                     return Err(Error::Coded(409, "answered", "This request was answered already.".into()));
                 }
                 super::platform::decide(&code, approval, o == "approve", &me)?;
+                // What roll-access says now (`approved`, or still `pending` for another person's
+                // yes): a turn that ended on it carries on only once it's approved (§5.12).
+                platform_state = code.platform.get().and_then(|p| p.approval(approval)).and_then(|a| a["state"].as_str().map(str::to_string));
             }
             _ => return Err(Error::Coded(400, "bad_option", "Approve it or decline it.".into())),
         }
@@ -728,9 +732,11 @@ async fn answer(State(code): State<Arc<Code>>, caller: Caller, via: Via, Path((o
                 }
             }
         }
-        if cur.kind == "approval" && purpose == super::unattended::PLATFORM {
-            let yes = matches!(option.as_deref(), Some("approve" | "accept" | "allow"));
-            kept.extend(super::unattended::answered(c, &code, &mut promised, &bot, &cur, yes, &me)?);
+        if cur.kind == "approval"
+            && purpose == super::unattended::PLATFORM
+            && let Some(state) = &platform_state
+        {
+            kept.extend(super::unattended::answered(c, &code, &mut promised, &bot, &cur, state, &me)?);
         }
         // Its event first. A failed action rolls back the answer with it.
         let mut all: Vec<Kept> = super::events::request(c, &mut promised, &cur.session, "answered", &cur.id)?.into_iter().collect();

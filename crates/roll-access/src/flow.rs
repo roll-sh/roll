@@ -92,6 +92,20 @@ pub fn service_source(service: &str) -> String {
 /// makes it an ordinary deploy, which the guard weighs as before.
 pub const OWN_DEPLOY_FIELDS: [&str; 3] = ["no_traffic", "no_cache", "closed"];
 
+/// A routine's standing approval on a bot turn's grant (docs/code/bots.md §5.12): its person's
+/// yes, given in advance, to the service's own deploy (`own_deploy`) to one environment that
+/// isn't protected. Not a rule: it answers only a rule's ask about exactly that, and only while the
+/// deploy is the service's own; it never answers the flow guard. Set only in process
+/// (`Store::set_standing`).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Standing {
+    pub id: String,
+    pub service: String,
+    pub environment: String,
+    /// Who gave it (roll code's owner id): named as the approver of what it lets through.
+    pub by: String,
+}
+
 /// How long an unattended agent's ask waits for its person (docs/permissions.md, "Parked asks"):
 /// a day, so a nightly routine's ask is answered the next working day, and never past the
 /// routine's next nightly run, which asks again with what it reads then. An approval rule's own

@@ -94,7 +94,7 @@ impl Apps {
             let over = o.remove("override").is_some_and(|v| v == true);
             self.refuse_frozen(service, env, over, by.actor.clone()).await?;
         }
-        crate::only_fields(&o, &["revision", "image", "message", "no_traffic", "no_cache", "image_upload", "closed", "branch", "dirty"])?;
+        crate::only_fields(&o, &["revision", "image", "message", "no_traffic", "no_cache", "image_upload", "closed", "branch", "dirty", "expect_vars"])?;
         self.require_closed(service, env, &o).await?;
         let text = |k: &str| -> Result<Option<String>> {
             match o.get(k) {
@@ -104,6 +104,8 @@ impl Apps {
             }
         };
         let (revision, image, message) = (text("revision")?, text("image")?, text("message")?);
+        // A service's own deploy: the settings' hash it must go live with (or fail).
+        let expect_vars = text("expect_vars")?;
         // An upload from a Git checkout: its branch and local changes (`X-Roll-Branch`, `X-Roll-Dirty`).
         let git = match (upload.is_some(), text("branch")?, o.get("dirty") == Some(&Value::Bool(true))) {
             (true, branch, dirty) if branch.is_some() || dirty => Some(GitOf::Upload(UploadGit { branch, dirty })),
@@ -170,7 +172,7 @@ impl Apps {
         // `inactive`, saying so, so a preview comes up without the database.
         if let Some(off) = self.template_env_off(&svc, &row).await? {
             let why = off.why();
-            let d = NewDeployment { trigger: by.trigger, revision: None, message: format!("skipped: {why}"), image: None, plan: None, rollback_of: None, run: svc.for_env(&row)?.run, upload: None, status: DeployStatus::Inactive, actor: by.actor, no_traffic: false, no_cache: false, git: None };
+            let d = NewDeployment { trigger: by.trigger, revision: None, message: format!("skipped: {why}"), image: None, plan: None, rollback_of: None, run: svc.for_env(&row)?.run, upload: None, status: DeployStatus::Inactive, actor: by.actor, no_traffic: false, no_cache: false, git: None, expect_vars: None };
             let (sid, e, k) = (service.to_string(), env.to_string(), key.map(str::to_string));
             let dep = self.db(move |s| s.create_deployment(&sid, &e, d, "", k.as_deref())).await?;
             let line = match off {
@@ -246,7 +248,7 @@ impl Apps {
                 }
             }
         }
-        let d = NewDeployment { trigger, revision, message, image, plan: None, rollback_of: None, run: svc.for_env(&row)?.run, upload: upload_key, status: DeployStatus::Queued, actor: by.actor, no_traffic, no_cache, git };
+        let d = NewDeployment { trigger, revision, message, image, plan: None, rollback_of: None, run: svc.for_env(&row)?.run, upload: upload_key, status: DeployStatus::Queued, actor: by.actor, no_traffic, no_cache, git, expect_vars };
         if no_cache && d.image.is_some() {
             return Err(Error::BadRequest("no_cache is for a deploy that builds; an image is pulled as it is".into()));
         }
@@ -321,7 +323,7 @@ impl Apps {
             }
         }
         let o = body.as_object().cloned().unwrap_or_default();
-        crate::only_fields(&o, &["message", "closed"])?;
+        crate::only_fields(&o, &["message", "closed", "expect_vars"])?;
         self.require_closed(service, env, &o).await?;
         let message = match o.get("message") {
             None | Some(Value::Null) => None,
@@ -360,6 +362,7 @@ impl Apps {
             actor,
             no_traffic: waits,
             no_cache: false,
+            expect_vars: o.get("expect_vars").and_then(Value::as_str).map(str::to_string),
         };
         let (sid, e) = (service.to_string(), env.to_string());
         let k = key.map(str::to_string);
@@ -439,6 +442,7 @@ impl Apps {
             trigger: Trigger::Promote,
             revision: old.revision.clone(),
             git: Some(GitOf::From(old.id.clone())),
+            expect_vars: None,
             message: message.unwrap_or_else(|| format!("Promote {} from {from}", old.id)),
             image: Some(image),
             plan: old.plan.clone(),
@@ -554,6 +558,7 @@ impl Apps {
             trigger: Trigger::Rollback,
             revision: old.revision.clone(),
             git: Some(GitOf::From(old.id.clone())),
+            expect_vars: None,
             message: format!("Roll back to {}", old.id),
             image: Some(image),
             plan: old.plan.clone(),
@@ -638,6 +643,7 @@ impl Apps {
             actor,
             no_traffic: true,
             no_cache: false,
+            expect_vars: None,
         })
     }
 
@@ -1565,6 +1571,14 @@ impl Apps {
             r.check_refs()?;
             fingerprint(&r.vars_for_hash(), &svc, &env.egress)
         };
+        // A service's own deploy goes live only with the settings roll checked (docs/mcp.md, "A
+        // service's own deploy"): anything that changed them since fails it.
+        let did = d.id.clone();
+        if let Some(expect) = self.db(move |s| s.expect_vars(&did)).await?
+            && expect != vars_hash
+        {
+            anyhow::bail!("its settings or variables changed after roll checked them for this deploy; deploy again to put them live");
+        }
         let tpl = Arc::new(self.template(&svc, &env, &dep).await?);
         // Its private network up before its instances start (they may connect at boot).
         self.apply_peering(&svc.id, &env.name).await;
