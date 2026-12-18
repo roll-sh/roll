@@ -2610,6 +2610,84 @@ fn without_serial_inline_rows(s: &mut Session, q: &str) -> Vec<String> {
     pg_engine::exec::parscan::without_serial_inline(|| out(s, q))
 }
 
+/// `a IS [NOT] DISTINCT FROM b` is a term of a scan's filter kernel (`kernel::is_distinct`): a
+/// filter with one runs in the scan's workers (it ran on the statement's thread a row at a
+/// time, no kernel at all), and keeps the rows the same test spelled with `=`, `<>` and IS
+/// NULL keeps: a column against a constant, a NULL constant and another column, integers,
+/// numerics and strings, NULLs on either side. Where the operands aren't a column or a
+/// constant, or the `=` is a user's, the filter is left to the row path as before.
+#[test]
+fn is_distinct_from_is_a_kernel_term() {
+    on_session_thread(is_distinct_body);
+}
+
+fn is_distinct_body() {
+    let dir = tempfile::tempdir().unwrap();
+    let engine = open(dir.path());
+    let mut s = engine.connect(1, "postgres", "postgres", "t").unwrap();
+    s.query("CREATE TABLE dt (id int, a int, b int, n numeric, t text, big int8)").unwrap();
+    for part in 0..4 {
+        s.query(&format!(
+            "INSERT INTO dt SELECT i, CASE WHEN i % 7 = 0 THEN NULL ELSE i % 5 END, CASE WHEN i % 11 = 0 THEN NULL ELSE i % 3 END, \
+             CASE WHEN i % 13 = 0 THEN NULL ELSE (i % 4) + 0.50 END, CASE WHEN i % 17 = 0 THEN NULL ELSE 'B' || (i % 6) END, i % 5 \
+             FROM generate_series({}, {}) i",
+            1 + part * 20000,
+            (part + 1) * 20000
+        ))
+        .unwrap();
+        if part == 1 {
+            last_level_only(&s);
+        }
+    }
+    s.state.db.store.flush_memtables().unwrap();
+    s.query("SET max_parallel_workers_per_gather = 2").unwrap();
+    let started = pg_engine::exec::parscan::started;
+    for (test, same) in [
+        ("a IS DISTINCT FROM 3", "(a <> 3 OR a IS NULL)"),
+        ("a IS NOT DISTINCT FROM 3", "a = 3"),
+        ("a IS DISTINCT FROM NULL", "a IS NOT NULL"),
+        ("a IS NOT DISTINCT FROM NULL", "a IS NULL"),
+        ("a IS DISTINCT FROM b", "(a <> b OR (a IS NULL) <> (b IS NULL))"),
+        ("a IS NOT DISTINCT FROM b", "(a = b OR (a IS NULL AND b IS NULL))"),
+        ("a IS DISTINCT FROM big", "(a <> big OR a IS NULL)"),
+        ("n IS DISTINCT FROM 2.5", "(n <> 2.5 OR n IS NULL)"),
+        ("n IS NOT DISTINCT FROM 2.50", "n = 2.5"),
+        ("t IS DISTINCT FROM 'B5'", "(t <> 'B5' OR t IS NULL)"),
+        ("t IS NOT DISTINCT FROM 'B5'", "t = 'B5'"),
+        ("3 IS DISTINCT FROM b", "(b <> 3 OR b IS NULL)"),
+        ("a IS DISTINCT FROM 3 AND b IS NOT DISTINCT FROM 1", "(a <> 3 OR a IS NULL) AND b = 1"),
+    ] {
+        let q = |w: &str| format!("SELECT count(*), sum(id::int8), min(id), max(id) FROM (SELECT id FROM dt WHERE {w} OFFSET 0) x");
+        let before = started();
+        let got = out(&mut s, &q(test));
+        assert!(started() > before, "{test}: its filter is a kernel, run in the scan's workers");
+        assert_eq!(got, out(&mut s, &q(same)), "{test}");
+        assert!(!got[0].starts_with("ERROR") && !got[0].contains("Int8(0)"), "{test}: {got:?}");
+    }
+    // (An operand that is neither a column nor a constant: the row path, as before.)
+    let q = "SELECT id FROM dt WHERE a + 1 IS DISTINCT FROM 4";
+    let before = started();
+    let got = out(&mut s, q);
+    assert_eq!(started(), before, "{q}: no kernel");
+    let mut same = out(&mut s, "SELECT id FROM dt WHERE (a + 1 <> 4 OR a IS NULL)");
+    let mut got = got;
+    got.sort();
+    same.sort();
+    assert_eq!(got, same, "{q}");
+    // (A user's `=`, which IS DISTINCT FROM takes by its name: the row path, and its answer.)
+    s.query(
+        "CREATE TYPE dpt AS (x int, y int); \
+         CREATE FUNCTION dpt_same_x(dpt, dpt) RETURNS bool LANGUAGE sql IMMUTABLE AS 'SELECT ($1).x = ($2).x'; \
+         CREATE OPERATOR = (LEFTARG = dpt, RIGHTARG = dpt, FUNCTION = dpt_same_x); \
+         CREATE TABLE du (id int, p dpt); INSERT INTO du SELECT i, ROW(i % 4, i)::dpt FROM generate_series(1, 20000) i",
+    )
+    .unwrap();
+    let q = "SELECT count(*) FROM (SELECT id FROM du WHERE p IS DISTINCT FROM ROW(2, 0)::dpt OFFSET 0) x";
+    let before = started();
+    assert_eq!(out(&mut s, q), ["[Int8(15000)]"], "{q}: by the user's `=`");
+    assert_eq!(started(), before, "{q}: a user's `=` is no kernel");
+}
+
 /// A full sort over a sequential scan holds the scan's rows as they are stored
 /// (`SortNode::sort_stored`): the same rows in the same order as the sort of rows made one
 /// at a time, in memory and through runs, by one key and two, with NULLs, descending, with
