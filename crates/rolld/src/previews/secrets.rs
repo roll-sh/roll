@@ -99,7 +99,7 @@ fn previews_refusal(e: roll_secrets::Error) -> roll_previews::Error {
     use roll_secrets::Error as E;
     let approval = |code: &'static str, why: String, lasting: Option<Value>| roll_previews::Error::ApprovalRequired(Box::new(roll_previews::ports::Approval { code, why, lasting }));
     match e {
-        E::LastingApprovalRequired(why, l) => approval("lasting_approval_required", why, serde_json::to_value(&*l).ok()),
+        E::LastingApprovalRequired(why, ask) => approval("lasting_approval_required", why, serde_json::to_value(&ask.lasting).ok()),
         E::RevealApprovalRequired(why) => approval("reveal_approval_required", why, None),
         E::StepUpRequired(why) => approval("step_up_required", why, None),
         E::Forbidden(m) | E::Unauthorized(m) | E::NeedsSession(m) | E::MakerUnreachable(m) => roll_previews::Error::Forbidden(m),

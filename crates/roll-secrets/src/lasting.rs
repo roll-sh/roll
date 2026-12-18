@@ -267,7 +267,7 @@ impl Secrets {
             c.query("SELECT rule, lasting, made_by, made_at FROM preview_reads WHERE env_id = ? ORDER BY made_at DESC LIMIT ?", params![env.id, LIST_MAX], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))?;
         for (id, lasting, by, made_at) in previews {
             let Ok(lasting) = serde_json::from_str::<Lasting>(&lasting) else { continue };
-            out.push(Found { id, lasting, by, made_at, active: true, approval: None });
+            out.push(Found { id, lasting, by, made_at, active: true, approval: None, problem: None });
         }
         // Promotes out of it, each under its own approval, used once: what happened, not what reads.
         let promotes: Vec<(String, String, String, i64)> = c.query(
@@ -322,7 +322,7 @@ impl Secrets {
             }
             match caller.need_lasting(&r.scope(project), PREVIEW_WHAT, r.lasting()) {
                 Ok(l) => used.push((r, l)),
-                Err(Error::LastingApprovalRequired(_, l)) => waiting.push(*l),
+                Err(Error::LastingApprovalRequired(_, ask)) => waiting.push(ask.lasting),
                 Err(Error::RevealApprovalRequired(_) | Error::StepUpRequired(_) | Error::Forbidden(_) | Error::NeedsSession(_)) => waiting.push(r.lasting()),
                 Err(e) => return Err(e),
             }
