@@ -1191,8 +1191,8 @@ fn compile_node(e: &Expr) -> Option<K> {
 
 /// `a IS [NOT] DISTINCT FROM b` in the kernel's own terms: distinct when one of the two is
 /// NULL and the other isn't, or neither is and `a = b` isn't true; never NULL. Each operand a
-/// column or a constant (it is read more than once), the `=` the built-in one of its types
-/// and one the kernel compiles as it compiles a filter's own `a = b` (so a comparison it
+/// column or a constant (it is read more than once), the `=` the operator's own built-in
+/// `=`, and one the kernel compiles as it compiles a filter's own `a = b` (so a comparison it
 /// doesn't take there, a user-defined `=`, one under a collation that isn't bytewise, a row's
 /// or an array's, leaves the filter to the row path as before). A filter with one was no
 /// kernel at all: a scan of column blocks made every row to test it.
