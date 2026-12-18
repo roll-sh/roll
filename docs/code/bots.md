@@ -1916,19 +1916,21 @@ the bot makes live (no polling or re-listing to show progress). Their rules:
   into it. (Redacting those fields from a bot turn's answers at the gate is the platform grant's
   to do.)
 - **Production.** `fix_failing_service` never targets `env=production`. An environment without
-  data of its own (`data` isn't `"branch"`) runs on production's databases, so a rollback or deploy
+  data of its own (`data.mode` isn't `"branch"`) runs on production's databases, so a rollback or deploy
   there is a production change: proposed, not done. Per-environment settings go through
   `apps_set_environment` (`run`); `apps_update_service` changes every environment, so it's
   proposed too.
-- **Someone else's.** An existing preview may be a teammate's: it's branched again only when the
-  turn made it or the person asked for fresh data; otherwise the bot asks.
+- **Someone else's.** An existing preview may be a teammate's, and `previews_create` answers it
+  as it answers a new one, so the bot calls `previews_list` first: one already listed is branched
+  again only when the person asked for fresh data; otherwise the bot asks, saying what it drops.
 - **Postgres** is still being built. It's unavailable only when its tool isn't listed or the
   refusal says roll postgres is off on this node: then the bot says so and carries on. "Not
   allowed", `approval_pending` or a timeout is a card or an error, never "unavailable". An app that
   needs a database stops before its service is made, since a repo service deploys to production
   at once.
-- **The person's profile.** A save is a request the person confirms; the bot reports it as
-  waiting for them.
+- **The person's profile.** A save is a request the person confirms on a card in the chat; the
+  bot reports it as waiting for them. `read_my_profile` shows only what's confirmed, so an earlier
+  request may still be waiting.
 
 - **How they reach a turn.** Not through the turn's prompt: they're served by roll's platform MCP
   server (`/v1/mcp`), which a turn holds as its `platform` server (the platform grant). A provider
@@ -1937,7 +1939,8 @@ the bot makes live (no polling or re-listing to show progress). Their rules:
   `{"workflow": …}`), and each is also a resource the CLI can read (`resources/read` of its
   `skill://` URI; `skills/list` for hosts that load skills over MCP). The names come after
   everything else in the instructions, a bot's playbooks first, each whole name only while it fits
-  under Claude Code's 4,096-character cut. Claude Code puts a server's instructions in its system
+  under Claude Code's 4,096-character cut, and `Playbooks: roll_find_tools.` when none fits (room
+  for it is always left). Claude Code puts a server's instructions in its system
   prompt, so every CLI learns them the same way, from the server, and the bot's own prompt stays byte for byte what it was. The instructions vary only with the
   connection's tools, so they're the same text every turn of the same bot.
 - **What a turn is offered.** The workflows whose tools the turn's grant has, as for any
