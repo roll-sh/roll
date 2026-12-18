@@ -9,7 +9,7 @@ use super::engine;
 use super::registry::{NewEvent, OwnerRef};
 use super::{filter, store, template, triggers};
 use crate::agents::api::{manageable, readable, sender};
-use crate::api::{Body, Q};
+use crate::api::{Body, Q, Via};
 use crate::model::Owner;
 use crate::{Caller, Code, Error, Result};
 use agent_proto::automation::{
@@ -82,12 +82,12 @@ async fn list(State(code): S, caller: Caller, Path(owner): Path<String>) -> Resu
     Ok(Json(json!(v)))
 }
 
-async fn create(State(code): S, caller: Caller, Path(owner): Path<String>, Body(b): Body) -> Result<Response> {
+async fn create(State(code): S, caller: Caller, via: Via, Path(owner): Path<String>, Body(b): Body) -> Result<Response> {
     let o = manageable(&code, &caller, &owner)?;
     code.start_automations();
     let (spec, _) = spec_of(b)?;
     let checked = defs::check(&code, &owner_ref(&o), &spec)?;
-    let s = defs::create(&code, &owner_ref(&o), &sender(&caller), checked).await?;
+    let s = defs::create(&code, &owner_ref(&o), &sender(&caller), checked, Code::in_person(&caller, via)).await?;
     code.wake_automations(&o.id);
     saved(&code, s, StatusCode::CREATED)
 }
@@ -97,13 +97,13 @@ async fn one(State(code): S, caller: Caller, Path((owner, id)): Path<(String, St
     Ok(Json(json!(defs::view(&code, &found(&code, &o, &id)?))))
 }
 
-async fn update(State(code): S, caller: Caller, Path((owner, id)): Path<(String, String)>, Body(b): Body) -> Result<Response> {
+async fn update(State(code): S, caller: Caller, via: Via, Path((owner, id)): Path<(String, String)>, Body(b): Body) -> Result<Response> {
     let o = manageable(&code, &caller, &owner)?;
     code.start_automations();
     found(&code, &o, &id)?;
     let (spec, revision) = spec_of(b)?;
     let checked = defs::check(&code, &owner_ref(&o), &spec)?;
-    let s = defs::update(&code, &owner_ref(&o), &id, checked, revision).await?;
+    let s = defs::update(&code, &owner_ref(&o), &id, checked, revision, Code::in_person(&caller, via)).await?;
     code.wake_automations(&o.id);
     saved(&code, s, StatusCode::OK)
 }
