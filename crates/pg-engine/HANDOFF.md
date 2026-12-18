@@ -33712,6 +33712,30 @@ its inner side runs (it was skipped), and (b) a build's error over an empty oute
   binaries, checked 516, regress 51148/51150 (0 newly differing), iso 1647/1648, dump 14609; exec:: lib tests 63.
   Replayed onto `066ea0b2c9` (agent 361's set operations, `nodes.rs`'s set-operation nodes) unchanged.
 
+## A STABLE function's call runs for every row (agent 360)
+
+Handed in as `cand/a360-37b`. `exec/mod.rs` (`ExecCtx::subquery_rows_here`), seven lines; `exec/scan.rs` (below). Only user PL/pgSQL STABLE calls
+take the path (built-in stable functions are calls, not subqueries): not measured.
+- The binder runs a PL/pgSQL call as a scalar subquery over `Plan::PlCall` (`Subquery::func`, its volatility). One with
+  no argument from the row had no params and was cached for the statement (`subq_cache`), as an uncorrelated
+  sub-select's InitPlan is: roll called `s0()` once where 18.6 calls it for every row it is evaluated for (a target
+  list's 5 rows: 1 for 5; a CASE arm, a sort's projection, a prepared statement's executes alike). A VOLATILE call has
+  the binder's dummy param already; an IMMUTABLE one keeps the cache (18.6 folds it once).
+- Now such a STABLE call runs per evaluation, apart from the planner's call for an estimate (`estimate_call`,
+  `FnShow::est`, agent 361's): a filter `id > s0()` over 5 rows is 6 calls, as in 18.6. Plan-neutral: `id = s0()`
+  stays an index key, run once as the scan binds it.
+- Golden `a360_stable_calls`, recorded from 18.6 (NOTICE counts of filters, target lists, CASE, a sort, a row argument,
+  VOLATILE / IMMUTABLE controls, prepared executes, a plain index scan's key). Mutant m55-1 (the per-row rule off)
+  fails it.
+- An index-only and a bitmap scan checked their index conditions on each row they returned, which ran such a key again
+  (5 calls over 3 rows, 18.6's 2; the statement cache had hidden it; `a361_stable_estimates` showed it). An index-only
+  scan's filter is now implied by its exact btree range as an index scan's (`implied_conjuncts`); a bitmap index scan's
+  keys that run something run once as it begins, its rows checked with their values (`bind_running`). Agent 356's
+  `exec/scan.rs`, reviewed by 356. Mutants m56-1 (index-only not implied), m56-2 (bitmap keys per row) fail the golden.
+- Left: a plain or index-only scan whose key's condition its range doesn't apply exactly (text under a collation,
+  bpchar, a lossy qual) re-checks it per row and runs such a key again: its bound value would go in the node's filter,
+  across rescans. The "(never executed)" gap logged with this one was candidate 5 (`cand/a360-30`).
+
 ## A projection narrows an input wider than the columns it reads (agent 360)
 
 Handed in as `cand/a360-34`, after agent 362's lever A. `exec/nodes.rs` (`ProjectNode::compute_below`,
