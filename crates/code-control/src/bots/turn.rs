@@ -113,6 +113,7 @@ pub(crate) fn step_info(kind: &str, title: &str, description: &str, output: &[&s
 // ── the turn's records ──
 
 /// A turn's row, as the steps read it.
+#[derive(Clone)]
 pub(crate) struct TurnRow {
     pub id: String,
     pub session: String,
@@ -1053,7 +1054,17 @@ async fn prepare(code: &Arc<Code>, ctx: &mut StepContext) -> Step<StepOutcome> {
     // A chat works in the bot's best repo within its asker's rights now, or in none (§2.1).
     let chat = s.subject_kind == "chat";
     if chat {
-        let r = super::sessions::chat_repo(code, &bot, &t.principal).map_err(retry)?.map(|r| r.id);
+        // A turn roll queued for one repo (an import's next turn, §4.6) works there while the bot
+        // reaches it; else the best one.
+        let wanted: Option<String> = code.db.sql().query_row("SELECT repo_id FROM bot_turns WHERE id = ?", [t.id.as_str()], |r| r.get(0)).optional().map_err(retry)?.flatten();
+        let reaches = |id: &str| {
+            let repo = code.db.repo_by_id(id).ok().flatten();
+            repo.is_some_and(|r| code.bot_caller_with(bot.clone(), None, Some(t.principal.clone())).is_ok_and(|b| b.permission_on(&r).is_some()))
+        };
+        let r = match wanted.filter(|w| reaches(w)) {
+            Some(w) => Some(w),
+            None => super::sessions::chat_repo(code, &bot, &t.principal).map_err(retry)?.map(|r| r.id),
+        };
         if s.repo_id != r {
             code.db.sql().execute("UPDATE bot_sessions SET repo_id = ? WHERE id = ?", params![r, s.id]).map_err(retry)?;
             s.repo_id = r;

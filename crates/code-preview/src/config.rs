@@ -18,6 +18,7 @@
 //! image = "node:22"
 //! build = "npm ci && npm run build" # once per revision, kept and started from (optional)
 //! build_keeps = "tree"   # the build writes only inside the repo's tree (optional)
+//! build_env = "project"  # the build reads only the project's variables: shared by its previews (optional)
 //! run = "pnpm start --port $PORT"
 //! port = 3000
 //! health = "/healthz"    # ready only once this answers 2xx/3xx (optional)
@@ -176,6 +177,11 @@ pub struct PreviewSpec {
     /// it. A runtime that keeps only the tree (Fargate) keeps a build only then; one that keeps
     /// the whole filesystem (Docker) doesn't read it.
     pub build_in_tree: bool,
+    /// `build_env = "project"`: the repo says its `build` reads only the project's variables,
+    /// never a preview's own (its branches' URLs, its host, its secrets environment), so one
+    /// build of a revision can be every preview's of the project (docs/previews.md, "Builds
+    /// shared across previews"). Read by roll previews' runtime; nothing else keeps a build.
+    pub build_for_project: bool,
     pub run: String,
     /// Where its app listens. 0 for a [`PreviewSpec::worker`], which listens nowhere.
     pub port: u16,
@@ -421,6 +427,7 @@ struct RawPreview {
     dockerfile: Option<String>,
     build: Option<String>,
     build_keeps: Option<String>,
+    build_env: Option<String>,
     run: Option<String>,
     port: Option<u16>,
     worker: Option<bool>,
@@ -458,6 +465,7 @@ impl RawPreview {
             || self.dockerfile.is_some()
             || self.build.is_some()
             || self.build_keeps.is_some()
+            || self.build_env.is_some()
             || self.run.is_some()
             || self.port.is_some()
             || self.worker.is_some()
@@ -632,8 +640,8 @@ fn preview_spec(at: &str, p: RawPreview) -> Result<PreviewSpec, String> {
         (Some(_), Some(_), ..) => {
             return Err(format!("{FILE} {at}: dockerfile and image are one or the other (dockerfile builds the service's image from the repo's own Dockerfile; image names one to run build and run in)"));
         }
-        (Some(_), None, ..) if p.build.is_some() || p.build_keeps.is_some() => {
-            return Err(format!("{FILE} {at}: build and build_keeps go with image (a Dockerfile's own steps are its build)"));
+        (Some(_), None, ..) if p.build.is_some() || p.build_keeps.is_some() || p.build_env.is_some() => {
+            return Err(format!("{FILE} {at}: build, build_keeps and build_env go with image (a Dockerfile's own steps are its build)"));
         }
         (Some(_), None, _, None) => return Err(format!("{FILE} {at}: port is required (the port the Dockerfile's app listens on)")),
         (Some(d), None, cmd, Some(port)) => {
@@ -677,6 +685,12 @@ fn preview_spec(at: &str, p: RawPreview) -> Result<PreviewSpec, String> {
             (Some("tree"), true) => true,
             (Some("tree"), false) => return Err(format!("{FILE} {at}: build_keeps says what build leaves, and there's no build")),
             (Some(other), _) => return Err(format!("{FILE} {at}: build_keeps is \"tree\" (the build writes only inside the repo's tree), not {other:?}")),
+        },
+        build_for_project: match (p.build_env.as_deref(), p.build.is_some()) {
+            (None, _) => false,
+            (Some("project"), true) => true,
+            (Some("project"), false) => return Err(format!("{FILE} {at}: build_env says what build reads, and there's no build")),
+            (Some(other), _) => return Err(format!("{FILE} {at}: build_env is \"project\" (the build reads only the project's variables), not {other:?}")),
         },
         build: p.build.map(|b| command(at, "build", b)).transpose()?,
         run: cmd,
@@ -855,6 +869,13 @@ mod tests {
         assert_eq!(keeps("build = \"npm ci\"\nbuild_keeps = \"tree\"\n"), Ok(true));
         assert!(keeps("build = \"npm ci\"\nbuild_keeps = \"image\"\n").unwrap_err().contains("build_keeps is \"tree\""));
         assert!(keeps("build_keeps = \"tree\"\n").unwrap_err().contains("there's no build"));
+        // `build_env = "project"` is its word that the build reads only the project's variables:
+        // the same rules.
+        assert!(!p.build_for_project);
+        let reads = |keys: &str| RollToml::parse(&format!("[preview]\nimage = \"node:22\"\nrun = \"npm start\"\nport = 3000\n{keys}")).map(|t| t.preview.unwrap().build_for_project);
+        assert_eq!(reads("build = \"npm ci\"\nbuild_env = \"project\"\n"), Ok(true));
+        assert!(reads("build = \"npm ci\"\nbuild_env = \"preview\"\n").unwrap_err().contains("build_env is \"project\""));
+        assert!(reads("build_env = \"project\"\n").unwrap_err().contains("there's no build"));
         assert!(super::watch_pattern_ok("web/**") && !super::watch_pattern_ok("!web/**") && !super::watch_pattern_ok(""));
     }
 
@@ -885,7 +906,7 @@ mod tests {
     fn dockerfile_with_image_or_build_is_a_config_error() {
         let with = |keys: &str| RollToml::parse(&format!("[preview]\ndockerfile = \"Dockerfile\"\n{keys}")).map(|t| t.preview.unwrap());
         assert!(with("image = \"node:22\"\nport = 3000\n").unwrap_err().contains("dockerfile and image are one or the other"));
-        assert!(with("build = \"npm ci\"\nport = 3000\n").unwrap_err().contains("build and build_keeps go with image"));
+        assert!(with("build = \"npm ci\"\nport = 3000\n").unwrap_err().contains("build, build_keeps and build_env go with image"));
         // Another preview's kept build on the node is never an `image` either.
         let kept = RollToml::parse("[preview]\nimage = \"roll-previews-build-pv1-web:cs1\"\nrun = \"x\"\nport = 3000\n").unwrap_err();
         assert!(kept.contains("one of roll's own names"), "{kept}");

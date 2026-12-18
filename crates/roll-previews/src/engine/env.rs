@@ -322,6 +322,39 @@ impl Engine {
     }
 }
 
+/// What a build its project's previews share is given (`roll.toml` `build_env = "project"`;
+/// docs/previews.md, "Builds shared across previews"), in place of the environment of the start
+/// that needed it: only what every preview of the project's own code gets alike at this
+/// revision. Later entries win, as in a start's:
+///
+/// 1. its `roll.toml` `env`;
+/// 2. the project's preview `env` overrides whose value isn't a reference (a `roll://…` is roll
+///    secrets' to read, into a preview's own environment);
+/// 3. `PORT`, `ROLL_REPO`, `ROLL_CHANGESET` and `ROLL_DEPLOYMENT`.
+///
+/// Nothing of one preview: no secrets environment (`pv-<id>`, so no dynamic credential, followed
+/// key or placeholder), no per-branch variable (`env_for`), no variable of the preview's own, no
+/// branch's URL or credential, no mail catcher's, traces' or OIDC variable, and none of
+/// `ROLL_PREVIEW*` and `ROLL_CHANGE` (only a start sets them: `roll.toml` and the project's rules
+/// both refuse a `ROLL_*` name). A mail provider's API key never goes to it either: a start
+/// whose mail is caught gets none, and a build sends no mail.
+pub(crate) fn shared_build_env(spec: &ServiceSpec, s: &Settings, repo: &str, revision: &str) -> Vec<(String, String)> {
+    let mut env = spec.env.clone();
+    for (k, v) in s.env.iter().filter(|(_, v)| !crate::settings::is_reference(v)) {
+        set(&mut env, k, v.clone());
+    }
+    env.retain(|(k, _)| !MAIL_API_KEYS.contains(&k.as_str()));
+    if !spec.worker {
+        set(&mut env, "PORT", spec.port.to_string());
+    }
+    set(&mut env, "ROLL_REPO", repo.to_string());
+    set(&mut env, "ROLL_CHANGESET", revision.to_string());
+    if !revision.is_empty() {
+        set(&mut env, "ROLL_DEPLOYMENT", revision.to_string());
+    }
+    env
+}
+
 /// Mail providers' API keys a preview's code could send real mail with: removed while mail is
 /// caught (the services get roll's SMTP instead).
 const MAIL_API_KEYS: [&str; 14] = [

@@ -1655,6 +1655,10 @@ static ROWS: &[Row] = &[
     // The project's events feed (member, group role and invite changes), for whoever sees its
     // members; an invite's address only for its admins. roll MCP's `workspace.event`.
     row("GET", "/v1/workspace/projects/{id}/events", "workspace", R, one(&["id"], "project")),
+    // The live feed across every project the caller sees (docs/workspace.md, "The live feed"):
+    // the workspace asks of every event whether the caller reaches its project and the grant reads
+    // it (`Actor::allowed`), so it's any grant's; roll MCP's `workspace.change`.
+    row("GET", "/v1/workspace/feed", "workspace", R, Tgt::AnyGrant),
     row("PATCH", "/v1/workspace/projects/{id}/members/{user}", "workspace", ADMIN, one(&["id"], "project")),
     row("DELETE", "/v1/workspace/projects/{id}/members/{user}", "workspace", ADMIN, one(&["id"], "project")),
     // Leaving is the person's own, whatever their role, and only in their signed-in session: a
@@ -3161,6 +3165,10 @@ static ROWS: &[Row] = &[
     row("GET", "/v1/code/agents/{owner}/bots/{handle}/audit", "agents", ADMIN, one(&["owner"], "owner")),
     // What a bot used this month: its members read it (no message, no transcript).
     row("GET", "/v1/code/agents/{owner}/bots/{handle}/usage", "agents", R, one(&["owner"], "owner")),
+    // A bot's turn using its person's GitHub sign-in (docs/code/bots.md §4.6): roll code answers
+    // only the bot's own turn token. Importing opens the person's card (their yes imports).
+    row("GET", "/v1/code/agents/{owner}/bots/{handle}/github/repos", "agents", R, one(&["owner"], "owner")),
+    row("POST", "/v1/code/agents/{owner}/bots/{handle}/github/import", "agents", W, one(&["owner"], "owner")),
     // An owner's bot settings (§3): reading them is read; which credential its bots use is its
     // admins'. A member's own plan for bots is theirs to set, in their signed-in session. Seats and
     // the audit log are the admins'. Answering a request a bot made (a credential choice, a

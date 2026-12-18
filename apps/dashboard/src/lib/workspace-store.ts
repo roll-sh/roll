@@ -8,11 +8,17 @@
 import { useEffect, useSyncExternalStore } from "react";
 import type { LinkKind } from "./apps-api";
 import { servicesApi } from "./apps-services";
-import { workspaceApi, type ResourceKind, type WorkspaceIcon, type WorkspaceProject } from "./workspace-api";
+import { operatorHeaders } from "./code-token";
+import { ROLL_API } from "./roll-api";
+import { streamSse } from "./sse";
+import { LIVE_FEED, workspaceApi, type LiveEvent, type ResourceKind, type WorkspaceIcon, type WorkspaceProject } from "./workspace-api";
+import { setCards } from "./workspace-cards";
+import { applyLive } from "./workspace-live";
 import {
   createResource,
   freeSpot,
   loadInventory,
+  loadKinds,
   monthOf,
   resourceKey,
   spentThisMonth,
@@ -47,6 +53,10 @@ export interface WorkspaceState {
   /** USD this month per `kind:ref`; absent while loading, null when the product couldn't say. */
   spend: Map<string, number | null>;
   staged: Record<string, Staged[]>;
+  /** Projects and resources (`kind:ref`) the live feed just brought: shown arriving (`.rise`). */
+  fresh?: ReadonlySet<string>;
+  /** The live feed stopped for good (its credential refused, too many tabs): said, with a retry. */
+  live?: "paused";
 }
 
 // Staged additions live in this browser until Deploy makes them, so a reload keeps them.
@@ -80,20 +90,31 @@ let loading: Promise<void> | null = null;
  * overlaps one would put back what it's changing (a card just moved jumps back), so it's dropped. */
 let pending = 0;
 let writes = 0;
-async function writing<T>(f: () => Promise<T>): Promise<T> {
+/** This tab's writes in flight per resource (`kind:ref`): the live feed's older events about one
+ * don't move its card back meanwhile (the write's answer settles it). */
+const touching = new Map<string, number>();
+async function writing<T>(f: () => Promise<T>, key?: string): Promise<T> {
   pending++;
   writes++;
+  if (key) touching.set(key, (touching.get(key) ?? 0) + 1);
   try {
     return await f();
   } finally {
     pending--;
     writes++;
+    if (key) {
+      const n = (touching.get(key) ?? 1) - 1;
+      if (n) touching.set(key, n);
+      else touching.delete(key);
+    }
   }
 }
 
 function set(next: Partial<WorkspaceState>) {
   if (next.staged && next.staged !== state.staged) saveStaged(next.staged);
+  const moved = next.projects && next.projects !== state.projects;
   state = { ...state, ...next };
+  if (moved) setCards(state.projects);
   for (const l of listeners) l();
 }
 
@@ -145,11 +166,20 @@ export function loadWorkspace(): Promise<void> {
   loading ??= (async () => {
     try {
       lastRead = Date.now();
-      const [projects, inv] = await Promise.all([workspaceApi.projects(), loadInventory()]);
+      // The live feed's head before the projects are read: whatever's written after it is applied
+      // on top, so nothing between the read and the stream is missed.
+      const inventory = loadInventory();
+      const head = await workspaceApi.feed({ latest: true }).then(
+        (p) => p.next,
+        () => null,
+      );
+      const [projects, inv] = await Promise.all([workspaceApi.projects(), inventory]);
+      if (head !== null && cursor === null) cursor = head;
       const ids = new Set(projects.map((p) => p.id));
       const staged = Object.fromEntries(Object.entries(state.staged).filter(([id]) => ids.has(id)));
       set({ status: "ready", error: undefined, projects, inventory: inv.views, kinds: inv.kinds, refused: inv.refused ?? new Set(), unread: inv.unread ?? new Set(), staged });
       void loadSpend();
+      if (listeners.size) follow();
     } catch (e) {
       set({ status: "error", error: errorText(e) });
     } finally {
@@ -160,11 +190,16 @@ export function loadWorkspace(): Promise<void> {
 }
 
 // ── keeping up ──
-// What a teammate, the CLI or an agent makes, and every resource's state, change without this tab:
-// read again when the tab comes back and once a minute while it's visible (Vercel revalidates on
-// focus). A failed read keeps what's shown; the next one tries again.
+// What a teammate, the CLI or a bot makes arrives on the live feed (docs/workspace.md, "The live
+// feed") and is applied in place. A full read stays as the safety net: every few minutes while the
+// feed is open, once a minute while it isn't, when the tab comes back, never while it's hidden
+// (Vercel revalidates on focus). A failed read keeps what's shown; the next one tries again.
 
 const KEEP_UP_MS = 60_000;
+/** With the live feed open: only a safety net. */
+const RESYNC_MS = 5 * 60_000;
+/** A tab hidden this long lets its stream go (a person's streams are few); it resumes from its cursor when it's back. */
+const HIDDEN_MS = 60_000;
 /** Coming back to the tab sooner than this after the last read reads nothing. */
 const BACK_MS = 10_000;
 let lastRead = 0;
@@ -204,10 +239,137 @@ export async function keepUp(): Promise<void> {
 }
 
 const tick = () => {
-  if (document.visibilityState === "visible" && Date.now() - lastRead >= KEEP_UP_MS) void keepUp();
+  if (document.visibilityState === "visible" && Date.now() - lastRead >= (liveOpen ? RESYNC_MS : KEEP_UP_MS)) void keepUp();
 };
+let hiddenTimer: ReturnType<typeof setTimeout> | undefined;
 const back = () => {
-  if (document.visibilityState === "visible" && Date.now() - lastRead >= BACK_MS) void keepUp();
+  clearTimeout(hiddenTimer);
+  if (document.visibilityState !== "visible") {
+    hiddenTimer = setTimeout(unfollow, HIDDEN_MS);
+    return;
+  }
+  follow();
+  if (Date.now() - lastRead >= BACK_MS) void keepUp();
+};
+
+// ── the live feed ──
+
+/** Past the last event applied: where a reconnect resumes (opaque, the server's own). */
+let cursor: string | null = null;
+let stopLive: (() => void) | null = null;
+let liveOpen = false;
+let queued: LiveEvent[] = [];
+let flushing: ReturnType<typeof setTimeout> | null = null;
+/** Flushes run one after another, in the order the events came. */
+let flushed: Promise<void> = Promise.resolve();
+let freshTimer: ReturnType<typeof setTimeout> | undefined;
+
+function follow() {
+  if (stopLive || state.status !== "ready" || state.live === "paused") return;
+  stopLive = streamSse(() => `${ROLL_API}${LIVE_FEED}${cursor !== null ? `?after=${encodeURIComponent(cursor)}` : ""}`, {
+    headers: operatorHeaders,
+    onOpen: (open) => {
+      liveOpen = open;
+    },
+    // Signed out, a token revoked, or too many tabs: trying again won't help. The safety read
+    // keeps going; the person may retry.
+    stopOn: (status) => status === 401 || status === 403 || status === 429,
+    onStopped: () => {
+      stopLive = null;
+      set({ live: "paused" });
+    },
+    onEvent: (e) => {
+      if (e.event === "reset") {
+        // A cursor the feed can't follow (from before what it keeps): read everything again, and
+        // go on from the head. A credential that stopped working ends the stream; the reconnect says why.
+        if (e.id) cursor = e.id;
+        queued = [];
+        void keepUp();
+        return;
+      }
+      let ev: LiveEvent;
+      try {
+        ev = JSON.parse(e.data) as LiveEvent;
+      } catch {
+        return;
+      }
+      cursor = ev.cursor;
+      queued.push(ev);
+      // A burst (a reconnect's catch-up, a bot making five things) is one update.
+      flushing ??= setTimeout(() => void flushLive(), 16);
+    },
+  });
+}
+
+function unfollow() {
+  stopLive?.();
+  stopLive = null;
+  liveOpen = false;
+}
+
+/** The queued events applied in place, after every flush before them; what they name that this tab
+ * hasn't read is read first, so a card never shows as missing between its placement and its
+ * product's answer. */
+export function flushLive(): Promise<void> {
+  if (flushing) clearTimeout(flushing);
+  flushing = null;
+  const events = queued;
+  queued = [];
+  flushed = flushed.then(() => applyEvents(events)).catch(() => {});
+  return flushed;
+}
+
+async function applyEvents(events: LiveEvent[]): Promise<void> {
+  if (!events.length || state.status !== "ready") return;
+  const first = applyLive(state.projects, events, (k) => state.inventory.has(k), (k) => touching.has(k));
+  const [read, fetched] = await Promise.all([
+    first.kinds.size ? loadKinds(first.kinds).catch(() => null) : null,
+    Promise.all([...first.read].map((id) => workspaceApi.project(id).catch(() => null))),
+  ]);
+  // Applied again on the projects as they are now (a write may have landed meanwhile).
+  const a = applyLive(state.projects, events, (k) => state.inventory.has(k), (k) => touching.has(k));
+  let projects = a.projects;
+  for (const p of fetched) {
+    if (!p || a.gone.has(p.id)) continue;
+    projects = projects.some((q) => q.id === p.id) ? projects.map((q) => (q.id === p.id ? p : q)) : [...projects, p];
+    a.arrived.add(p.id);
+  }
+  const fresh = new Set(a.arrived);
+  for (const id of a.gone) fresh.delete(id);
+  let inventory = state.inventory;
+  if (read || a.forget.size) {
+    inventory = new Map(inventory);
+    for (const k of a.forget) inventory.delete(k);
+    if (read) {
+      for (const [k, v] of state.inventory) if (read.read.has(v.kind)) inventory.delete(k);
+      for (const v of read.views) inventory.set(resourceKey(v), { ...v, parent: v.parent ?? state.inventory.get(resourceKey(v))?.parent });
+    }
+  }
+  const staged = a.gone.size ? Object.fromEntries(Object.entries(state.staged).filter(([id]) => !a.gone.has(id))) : state.staged;
+  set({ projects, inventory, staged, ...(fresh.size ? { fresh } : {}) });
+  if (fresh.size) {
+    clearTimeout(freshTimer);
+    freshTimer = setTimeout(() => set({ fresh: undefined }), 1000);
+  }
+  if (a.list) void keepUp();
+  void loadSpend();
+}
+
+/** The live feed, outside React (a page's own following starts with its first `useWorkspace`);
+ * `retry` after it paused. */
+export const liveFeed = {
+  follow,
+  stop: unfollow,
+  retry() {
+    set({ live: undefined });
+    follow();
+    void keepUp();
+  },
+  /** For a test: its events as if they'd come on the stream. */
+  push(events: LiveEvent[]) {
+    queued.push(...events);
+    return flushLive();
+  },
 };
 let timer: ReturnType<typeof setInterval> | undefined;
 
@@ -262,7 +424,7 @@ export const workspace = {
       }),
     });
     try {
-      await writing(() => workspaceApi.place(projectId, kind, ref, x, y));
+      await writing(() => workspaceApi.place(projectId, kind, ref, x, y), k);
       if (!state.spend.has(k)) void loadSpend();
     } catch (e) {
       set({ projects: before });
@@ -274,7 +436,7 @@ export const workspace = {
     const before = state.projects;
     withProject(projectId, (p) => ({ ...p, resources: p.resources.filter((r) => resourceKey(r) !== k) }));
     try {
-      await writing(() => workspaceApi.unplace(projectId, kind, ref));
+      await writing(() => workspaceApi.unplace(projectId, kind, ref), k);
     } catch (e) {
       set({ projects: before });
       throw e;
@@ -325,12 +487,14 @@ export const workspace = {
   /** Creates a resource in its product (unless `made` names one already) and places it on the project's canvas at `at`; its ref. A failed placing throws a {@link PlaceError} with the ref. */
   async make(projectId: string, kind: ResourceKind, name: string, at: { x: number; y: number }, made?: string) {
     const ref = made ?? (await createResource(kind, name, projectId));
+    const k = resourceKey({ kind, ref });
     try {
-      await writing(() => workspaceApi.place(projectId, kind, ref, at.x, at.y));
+      await writing(() => workspaceApi.place(projectId, kind, ref, at.x, at.y), k);
     } catch (e) {
       throw new PlaceError(ref, e);
     }
-    withProject(projectId, (p) => ({ ...p, resources: [...p.resources, { kind, ref, x: at.x, y: at.y, added_at: Date.now() }] }));
+    // The live feed may have brought it already.
+    withProject(projectId, (p) => ({ ...p, resources: [...p.resources.filter((r) => resourceKey(r) !== k), { kind, ref, x: at.x, y: at.y, added_at: Date.now() }] }));
     return ref;
   },
 
@@ -368,12 +532,15 @@ const subscribe = (l: () => void) => {
   if (listeners.size === 1) {
     timer = setInterval(tick, KEEP_UP_MS);
     document.addEventListener("visibilitychange", back);
+    follow();
   }
   return () => {
     listeners.delete(l);
     if (!listeners.size) {
       clearInterval(timer);
+      clearTimeout(hiddenTimer);
       document.removeEventListener("visibilitychange", back);
+      unfollow();
     }
   };
 };

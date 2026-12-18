@@ -368,11 +368,18 @@ worked or failed, a failed sync, an environment's protection or a folder's polic
 a value request waiting or decided, a placeholder misused, production left unprotected, an
 environment or the project deleted or recovered; never a value; `GET
 /v1/secrets/projects/{project}/events`, tied to `secrets_audit`; secrets keeps an env-limited
-token to its environments). roll's workspace: `workspace.event` (who holds a role on a project
-changed: members added, removed, deactivated or given another role, a group's role set or removed,
-invites sent, accepted or revoked; never a token or code; `GET
+token to its environments). roll's workspace: `workspace.event` (what changed in one project:
+members added, removed, deactivated or given another role, a group's role set or removed,
+invites sent, accepted or revoked, the project made, renamed, deleted or restored, a resource
+placed, taken off or its provisioning flipping; never a token or code; `GET
 /v1/workspace/projects/{project}/events`, tied to `workspace_list_members`, so whoever sees the
-project's members). roll tasks: `tasks.event` (every event in tasks' log, in the order stored: those
+project's members), and `workspace.change` (the same events across every project the caller
+reaches now, each naming its project; `GET /v1/workspace/feed`, tied to
+`workspace_list_projects`, filtered by `kinds` and `project`; docs/workspace.md, "The live feed").
+`workspace.change`'s cursors are the feed's own opaque ones (`a1:w1…`), passed through and never
+compared; one from before what the feed keeps starts again from its head with `truncated: true`.
+`resource.changed` (a part of a resource, a search cluster's connector) is wired when roll search's
+connectors land (#2970). roll tasks: `tasks.event` (every event in tasks' log, in the order stored: those
 sent to it and its own `roll/function.finished`, `roll/function.failed` and `roll/function.canceled`, a background run
 that ended, failed or was cancelled; filter with `kinds`, as `roll/function.failed` or `roll/function.*`; `GET
 /v1/tasks/events?after=`, tasks' sequenced log that skips none (#1346), tied to
