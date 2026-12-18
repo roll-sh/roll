@@ -3042,7 +3042,7 @@ The twenty-second review (of #2723-#2724, and a pass over repo browsing) found, 
 - `GET|PUT /v1/code/me/email`; the inbox's bar has an Email menu beside the filter (hidden where no
   mail goes out).
 
-## Closing keywords (#TAG)
+## Closing keywords (#2986)
 
 - A pull request whose title or body says it closes, fixes or resolves an issue (`#12`, or
   `owner/repo#12`; words in code don't count) is linked to it from its write on (`closes.rs`,
