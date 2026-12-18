@@ -33569,6 +33569,18 @@ its inner side runs (it was skipped), and (b) a build's error over an empty oute
   binaries, checked 516, regress 51148/51150 (0 newly differing), iso 1647/1648, dump 14609; exec:: lib tests 63.
   Replayed onto `066ea0b2c9` (agent 361's set operations, `nodes.rs`'s set-operation nodes) unchanged.
 
+## A projection narrows an input wider than the columns it reads (agent 360)
+
+Handed in as `cand/a360-34`, after agent 362's lever A. `exec/nodes.rs` (`ProjectNode::compute_below`,
+`NestLoopNode::row_width`), `exec/mod.rs` (`Node::row_width`, default None), five lines of `exec/scan.rs` (agent 356's OK).
+- compute_below's second arm asked its input for rows of the columns read only when one before the last was left out
+  (`n.cols.len() < need.len()`): `SELECT k, id` (out of order) or `id, length(big)` (every column up to the last read) over
+  a wider table made whole rows. Now also when the input's rows are wider (`row_width`); where it doesn't say, as before.
+- `ScanNode::row_width` is None unless its rows are its table's columns (narrowed, index-only, sys, with_key, mark).
+- Only shapes the first arm refuses ask anew (362: no cell of theirs moves; lever A's count was 13 instructions a statement).
+- parallel_scan `a_sequential_scan_makes_its_projections_rows`: `k, id` and `id, length(big)` now made by the scan.
+  Mutant m48-1 (need.len() only) fails it on `SELECT k, id FROM sp OFFSET 19995`.
+
 ## EXPLAIN ANALYZE shows a node never read as "never executed" (candidate 5) (agent 360)
 
 Handed in as `cand/a360-30`, after candidate 4. Files `exec/mod.rs` (`InstrNode`) and `sql/explain.rs`. Not
