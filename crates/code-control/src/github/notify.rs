@@ -1217,6 +1217,31 @@ fn earlier_line(earlier: &[crate::model::PreviewEarlier]) -> Option<String> {
     (!links.is_empty()).then(|| format!("\nEarlier pushes: {}.\n", links.join(", ")))
 }
 
+/// The comment's lines on the other changes its services run (`@roll preview with …`): which
+/// services, which change (linked where it's shown) and its head. Every word is checked here,
+/// where it's written: names and a number, a plain `https://` link or none.
+fn with_lines(with: &[crate::model::PreviewWith]) -> Option<String> {
+    let name = |s: &str| s.chars().filter(|c| c.is_ascii_alphanumeric() || "-_./#".contains(*c)).take(210).collect::<String>();
+    let lines: Vec<String> = with
+        .iter()
+        .take(5)
+        .filter_map(|w| {
+            let change = name(&w.change);
+            let (repo, _) = change.split_once('#')?;
+            let head: String = w.head.strip_prefix("cs_").unwrap_or(&w.head).chars().filter(|c| c.is_ascii_alphanumeric()).take(10).collect();
+            let services: Vec<String> = w.services.iter().take(10).map(|s| format!("`{}`", name(s).replace(['/', '#'], ""))).collect();
+            let who = if services.is_empty() { format!("`{repo}`") } else { services.join(", ") };
+            let linked = match w.url.as_deref().filter(|u| u.starts_with("https://") && !u.contains([')', '(', ' ', '\n', '|', '<', '>'])) {
+                Some(url) => format!("[{change}]({url})"),
+                None => format!("`{change}`"),
+            };
+            let runs = if w.services.len() == 1 { "runs" } else { "run" };
+            Some(format!("{who} {runs} {linked} at `{head}`, until that change lands or closes (`@roll preview without {repo}` puts it back)."))
+        })
+        .collect();
+    (!lines.is_empty()).then(|| format!("\n{}\n", lines.join("\n")))
+}
+
 /// The comment's warning that the preview is about to go (its TTL, or a keep, running out).
 fn expiry_line(ms: i64) -> Option<String> {
     let at = chrono::DateTime::from_timestamp_millis(ms)?;
@@ -1388,6 +1413,9 @@ pub fn preview_comment_for(p: Option<&Preview>, marker: &str, teardown: Option<&
                 "Costs about ${:.2} a month asleep and ${:.3} an hour in use. It sleeps when nobody visits; the first request wakes it.\n",
                 e.sleeping_usd_month, e.active_usd_hour
             ));
+            if let Some(lines) = with_lines(&e.with) {
+                out.push_str(&lines);
+            }
             if let Some(line) = earlier_line(&e.earlier) {
                 out.push_str(&line);
             }
@@ -1646,6 +1674,7 @@ mod preview_tests {
             rehearsal: None,
             screenshot_url: None,
             expires_at: None,
+            with: Vec::new(),
             earlier: Vec::new(),
             browser_checks: Vec::new(),
             browser_checks_rule: None,
@@ -1691,6 +1720,12 @@ mod preview_tests {
         let earlier = |url: &str| crate::model::PreviewEarlier { service: "web".into(), head: "cs_1a2b3c4d5e6f".into(), url: url.into(), own_data: true };
         assert_eq!(earlier_line(&[earlier("https://web-1a2b3c4d5e-pr7-shop.preview.roll.site")]).as_deref(), Some("\nEarlier pushes: [web at `1a2b3c4d5e`](https://web-1a2b3c4d5e-pr7-shop.preview.roll.site) (on its own data).\n"));
         assert_eq!(earlier_line(&[earlier("javascript:alert(1)"), earlier("https://x/a)b")]), None, "only plain links");
+        let with = |url: &str| crate::model::PreviewWith { services: vec!["api".into()], change: "acme/api#481".into(), head: "cs_9c1d2e3f4a5b6c".into(), url: Some(url.into()) };
+        assert_eq!(
+            with_lines(&[with("https://github.com/acme/api/pull/481")]).as_deref(),
+            Some("\n`api` runs [acme/api#481](https://github.com/acme/api/pull/481) at `9c1d2e3f4a`, until that change lands or closes (`@roll preview without acme/api` puts it back).\n")
+        );
+        assert!(with_lines(&[with("javascript:alert(1)")]).unwrap().contains("`api` runs `acme/api#481` at"), "only a plain link");
         let bc = |name: &str, state: &str| crate::model::PreviewBrowserCheck { service: "web".into(), name: name.into(), state: state.into() };
         assert_eq!(
             browser_checks_line(&[bc("checkout`](x)", "failed"), bc("home", "passed"), bc("search", "pending")]).as_deref(),
