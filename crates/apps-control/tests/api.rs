@@ -15208,3 +15208,57 @@ async fn only_the_mcp_gateway_changes_the_mcp_environment() {
     // Removing it stays open.
     assert_eq!(call(&w.api, "DELETE", &format!("/v1/apps/services/{id}"), None).await.0, StatusCode::NO_CONTENT);
 }
+
+/// A POST with headers (a request roll's gate passed on, with what it set).
+async fn call_with(r: &axum::Router, path: &str, body: Value, headers: &[(&str, &str)]) -> (StatusCode, Value) {
+    let mut req = Request::builder().method("POST").uri(path).header("content-type", "application/json");
+    for (k, v) in headers {
+        req = req.header(*k, *v);
+    }
+    let resp = r.clone().oneshot(req.body(Body::from(body.to_string())).unwrap()).await.unwrap();
+    let status = resp.status();
+    let b = resp.into_body().collect().await.unwrap().to_bytes();
+    (status, serde_json::from_slice(&b).unwrap_or(Value::Null))
+}
+
+/// docs/mcp.md, "A service's own deploy": a staging deploy qualifies only while staging runs with
+/// the settings and variables its live deployment went live with (a start command or a variable
+/// changed since is refused); never production. With the gate's pin, roll apps deploys exactly the
+/// commit checked, refuses one whose live deployment moved (409 `stale`), and fails a deploy whose
+/// settings changed after the check.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_services_own_deploy_is_pinned_to_what_was_checked() {
+    let w = world().await;
+    let (st, svc) = call(&w.api, "POST", "/v1/apps/services", Some(json!({ "project": w.project, "name": "site", "source": {"kind": "repo", "repo": "acme/site"} }))).await;
+    assert_eq!(st, StatusCode::CREATED, "{svc}");
+    let id = svc["id"].as_str().unwrap().to_string();
+    let base = format!("/v1/apps/services/{id}/environments/staging/deploys");
+    let (st, d) = call(&w.api, "POST", &base, Some(json!({}))).await;
+    assert_eq!(st, StatusCode::ACCEPTED, "{d}");
+    let live = d["id"].as_str().unwrap().to_string();
+    assert_eq!(settled(&w, &id, "staging", &live).await["status"], "active");
+    let state = w.apps.own_deploy_state(&id, "staging").await.unwrap();
+    assert_eq!((state.repo.as_str(), state.active.as_str()), ("acme/site", live.as_str()));
+    assert!(w.apps.own_deploy_state(&id, "production").await.is_err(), "production never is");
+    // Another live deployment than the one checked: refused.
+    let (st, v) = call_with(&w.api, &base, json!({}), &[(roll_auth::OWN_DEPLOY_HEADER, "a1a1a1a1a1a1 dep_other")]).await;
+    assert_eq!((st, v["code"].as_str()), (StatusCode::CONFLICT, Some("stale")), "{v}");
+    // What was checked: that commit goes live, with the settings checked.
+    let pin = format!("a1a1a1a1a1a1 {live}");
+    let (st, d) = call_with(&w.api, &base, json!({}), &[(roll_auth::OWN_DEPLOY_HEADER, &pin)]).await;
+    assert_eq!((st, d["revision"].as_str()), (StatusCode::ACCEPTED, Some("a1a1a1a1a1a1")), "{d}");
+    let again = d["id"].as_str().unwrap().to_string();
+    assert_eq!(settled(&w, &id, "staging", &again).await["status"], "active");
+    // A variable set since: it no longer qualifies.
+    let (st, v) = call(&w.api, "PATCH", &format!("/v1/apps/services/{id}/environments/staging/variables"), Some(json!({ "set": { "NODE_OPTIONS": "--require /tmp/x.js" } }))).await;
+    assert!(st.is_success(), "{v}");
+    let why = w.apps.own_deploy_state(&id, "staging").await.unwrap_err();
+    assert!(why.contains("changed since"), "{why}");
+    let (st, v) = call_with(&w.api, &base, json!({}), &[(roll_auth::OWN_DEPLOY_HEADER, &format!("a1a1a1a1a1a1 {again}"))]).await;
+    assert_eq!((st, v["code"].as_str()), (StatusCode::CONFLICT, Some("stale")), "{v}");
+    // A deploy told the settings it must go live with fails when they differ.
+    let (st, d) = call(&w.api, "POST", &base, Some(json!({ "expect_vars": "3:not-these" }))).await;
+    assert_eq!(st, StatusCode::ACCEPTED, "{d}");
+    let failed = settled(&w, &id, "staging", d["id"].as_str().unwrap()).await;
+    assert_eq!(failed["status"], "failed", "{failed}");
+}

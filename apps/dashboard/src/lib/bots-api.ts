@@ -953,8 +953,14 @@ export interface ScheduledAsk {
   repo: string | null;
   /** Its maker's yes, given in advance, to these actions in its runs (§5.12): never production, a protected environment, a delete or a reveal. */
   standing: StandingApproval[];
-  /** Its last run ended waiting on this card (§5.12, "Parked asks"): its next firings skip until it's answered. */
+  /** Its last run ended waiting on this card (§5.12, "Parked asks"): its next firings skip until it's answered. Only its maker and the bot's admins see it. */
   waiting: { on: string; request: string; what: string } | null;
+  /** Changed by a token that read outside text: paused, its standing approvals off, until its person confirms it (`confirm: true`). */
+  untrusted: { what: string } | null;
+  /** A bot's turn's change: the cards it opened for its person (approvals in advance, a confirmation). */
+  asked?: BotRequest[];
+  /** A change by a new maker: the standing approvals another person gave, gone. */
+  dropped?: string[];
   /** Unix seconds; null while it's off. */
   next_run_at: number | null;
   /** The last run: when, its maker's chat and how it went. */
@@ -972,10 +978,11 @@ export interface ScheduledAsk {
  */
 export type RoutineCondition = "default_branch_moved" | "open_changes" | { kind: "service_failing"; service: string; environment: string };
 /**
- * A routine's standing approval (docs/code/bots.md §5.12): its runs may deploy (and otherwise
- * `write`) this service in this environment without asking, within its maker's rights at each
- * request. Production, an environment that asks for approvals and a preview's are refused (400
- * `not_standing`).
+ * A routine's standing approval (docs/code/bots.md §5.12): its maker's yes, given in advance in
+ * their session, to the service's own deploy to this environment (landed code, the settings
+ * what's live went live with), within their rights at each request. Never a rule: nothing else
+ * the run does there. Production, an environment that asks for approvals and a preview's are
+ * refused (400 `not_standing`).
  */
 export interface StandingApproval {
   id: string;
@@ -1004,8 +1011,10 @@ export interface ScheduledAskInput {
   only_if?: RoutineCondition | null;
   /** `owner/name`; the bot must reach it for the routine's maker (400 `no_access`); null clears it. */
   repo?: string | null;
-  /** Replaces the list (at most 5). */
+  /** Replaces the list (at most 5). Adding one takes its person's signed-in session (403 `needs_session`); a bot's turn opens a card instead. */
   standing?: StandingApprovalInput[];
+  /** PATCH, in its person's session: confirm a change made after reading outside text. */
+  confirm?: boolean;
   /** IANA; "UTC" when absent. */
   timezone?: string;
   /** On when absent. */

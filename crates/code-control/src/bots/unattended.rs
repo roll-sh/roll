@@ -377,11 +377,25 @@ pub(crate) fn parks_on(c: &Conn<'_>, code: &Code, promised: &mut Promises, bot: 
     for (id, payload, by) in answered {
         let p: Value = serde_json::from_str(&payload).unwrap_or_default();
         let approval = p["data"]["approval"].as_str().unwrap_or_default();
-        if p["data"]["for"] == PLATFORM && states.get(approval).map(String::as_str) == Some("approved") {
-            kept.extend(resume(c, code, promised, bot, &t, &id, &p, by.as_deref().unwrap_or(&t.principal))?);
+        let by = by.as_deref().unwrap_or(&t.principal);
+        match states.get(approval).map(String::as_str).filter(|_| p["data"]["for"] == PLATFORM) {
+            Some("approved") => kept.extend(resume(c, code, promised, bot, &t, &id, &p, by)?),
+            Some("denied") => declined(c, code, &t.id, &p, by)?,
+            _ => {}
         }
     }
     Ok((None, kept))
+}
+
+/// Inside a write: a no to `turn`'s ask (`p` its card's payload) runs nothing, and its routine's
+/// note says so.
+fn declined(c: &Conn<'_>, code: &Code, turn: &str, p: &Value, by: &str) -> code_sql::Result<()> {
+    let routine: Option<String> = c.query_row("SELECT routine FROM bot_turns WHERE id = ?", [turn], |r| r.get(0))?;
+    if let Some(r) = &routine {
+        let what = card_what(p["title"].as_str().unwrap_or("its ask"));
+        c.execute("UPDATE bot_schedules SET note = ? WHERE id = ?", params![format!("@{} declined: {}", code.owner_name_of(by), what), r])?;
+    }
+    Ok(())
 }
 
 /// The words a carry-on after a parked card's yes starts with: roll's, not the person's.
@@ -447,11 +461,7 @@ pub(crate) fn answered(c: &Conn<'_>, code: &Code, promised: &mut Promises, bot: 
     match state {
         "approved" => resume(c, code, promised, bot, &t, &card.id, &card.payload, by),
         "denied" => {
-            let routine: Option<String> = c.query_row("SELECT routine FROM bot_turns WHERE id = ?", [t.id.as_str()], |r| r.get(0))?;
-            if let Some(r) = &routine {
-                let what = card_what(card.payload["title"].as_str().unwrap_or("its ask"));
-                c.execute("UPDATE bot_schedules SET note = ? WHERE id = ?", params![format!("@{} declined: {}", code.owner_name_of(by), what), r])?;
-            }
+            declined(c, code, &t.id, &card.payload, by)?;
             Ok(vec![])
         }
         _ => Ok(vec![]),
