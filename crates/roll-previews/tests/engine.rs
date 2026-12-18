@@ -2881,8 +2881,7 @@ async fn allowing_production_where_reveals_wait_on_approval_needs_a_lasting_appr
     let _ = e.engine.reveal.set(reveal.clone());
     let put = |patch: serde_json::Value| {
         let router = roll_previews::api::router(e.engine.clone());
-        let mut req = axum::http::Request::put(format!("/v1/previews/projects/{}/settings", e.project)).header("content-type", "application/json").body(axum::body::Body::from(patch.to_string())).unwrap();
-        req.extensions_mut().insert(roll_auth::SignedIn { user: "usr_b".into(), handle: "b".into(), admin: false, code_owner: None, fresh_until: 0, session: "ses_1".into() });
+        let req = axum::http::Request::put(format!("/v1/previews/projects/{}/settings", e.project)).header("content-type", "application/json").body(axum::body::Body::from(patch.to_string())).unwrap();
         async move {
             let resp = router.oneshot(req).await.unwrap();
             let status = resp.status().as_u16();
