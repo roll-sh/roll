@@ -3318,8 +3318,10 @@ impl ProjectNode {
             let cols: Box<[u32]> = (0..need.len()).filter(|&i| need[i]).map(|i| i as u32).collect();
             let n = Narrow { cols, width: need.len() };
             let mapped = self.exprs.iter().map(|e| n.expr(e)).collect::<Option<Vec<_>>>();
-            // (Not when they read every column up to their last: nothing before it to leave out.)
-            if n.cols.len() < need.len()
+            // (Not when they read every column of the input's rows: nothing to leave out. Where
+            // the input doesn't say how many it has, every column up to their last. An input that
+            // says no goes on to the arms below, as one never asked.)
+            if (n.cols.len() < need.len() || self.input.row_width().is_some_and(|w| n.cols.len() < w))
                 && !by_chunks
                 && let Some(mapped) = &mapped
                 && self.input.project_columns(&n.cols, ctx)
@@ -8417,6 +8419,11 @@ impl Node for NestLoopNode {
             self.whole = plan_silent(&self.left_plan);
             self.left.read_whole(ctx);
         }
+    }
+
+    /// (An inner or left join's rows: both sides' columns.)
+    fn row_width(&self) -> Option<usize> {
+        matches!(self.kind, JoinKind::Inner | JoinKind::Left).then_some(self.nleft + self.nright)
     }
 
     /// (An inner or left join, before its first row, not under EXPLAIN ANALYZE: its rows
