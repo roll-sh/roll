@@ -2879,7 +2879,7 @@ async fn allowing_production_where_reveals_wait_on_approval_needs_a_lasting_appr
             Ok(reads.iter().filter(|r| r.env == "production" && !self.held.lock().contains(&r.rule)).map(|r| format!("{}: production asks for approved reveals", r.rule)).collect())
         }
         fn asks_approval(&self, _: &str, env: &str) -> Result<bool, String> {
-            Ok(env == "production")
+            Ok(matches!(env, "production" | "vault"))
         }
     }
     let e = env(json!({ "enabled": true }));
@@ -2924,16 +2924,17 @@ async fn allowing_production_where_reveals_wait_on_approval_needs_a_lasting_appr
     e.engine.pass().await.unwrap();
     assert_eq!(e.secrets.ensured.lock().last().map(|(_, trusted)| *trusted), Some(true), "approved: trusted");
 
-    // A preview's own variable never names such an environment's keys (only the rules hold a
-    // lasting approval), and one stored before resolves its preview as untrusted, said once.
+    // A preview's own variable never names the keys of another such environment (only the rules
+    // hold a lasting approval; the base's are its rule's), and one stored before resolves its
+    // preview as untrusted, said once.
     let operator = roll_previews::ports::Asker { operator: true, user: None, grant: None, mcp: false };
-    let own = std::collections::BTreeMap::from([("OWN".to_string(), Some("roll://production/KEY".to_string()))]);
+    let own = std::collections::BTreeMap::from([("OWN".to_string(), Some("roll://vault/KEY".to_string()))]);
     let refused = e.engine.set_vars_as(&p.id, own, &operator).await.err().map(|e| e.to_string()).unwrap_or_default();
-    assert!(refused.contains("production asks for approved reveals") && refused.contains("rules"), "{refused}");
+    assert!(refused.contains("vault asks for approved reveals") && refused.contains("rules"), "{refused}");
     e.engine
         .store
         .update_vars(&p.id, |v| {
-            v.insert("OWN".into(), "roll://production/KEY".into());
+            v.insert("OWN".into(), "roll://vault/KEY".into());
             Ok(())
         })
         .unwrap();
@@ -2941,8 +2942,8 @@ async fn allowing_production_where_reveals_wait_on_approval_needs_a_lasting_appr
         e.engine.store.update(&p.id, |row| row.next_at = 0).unwrap();
         e.engine.pass().await.unwrap();
     }
-    assert_eq!(e.secrets.ensured.lock().last().map(|(_, trusted)| *trusted), Some(false), "its own variable names production: untrusted");
-    let own_said = e.engine.store.activity(&p.id).unwrap().into_iter().filter(|a| a.message.contains("its own variable OWN names production's keys")).count();
+    assert_eq!(e.secrets.ensured.lock().last().map(|(_, trusted)| *trusted), Some(false), "its own variable names vault: untrusted");
+    let own_said = e.engine.store.activity(&p.id).unwrap().into_iter().filter(|a| a.message.contains("its own variable OWN names vault's keys")).count();
     assert_eq!(own_said, 1, "said once");
 }
 
