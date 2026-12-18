@@ -1,16 +1,19 @@
-import { GitBranchPlus } from "lucide-react";
-import { useState, type CSSProperties } from "react";
+import { GitBranchPlus, Lock, Search } from "lucide-react";
+import { useEffect, useRef, useState, type CSSProperties } from "react";
+import { useDismiss } from "@/components/menu-keys";
+import type { GithubRepoChoice } from "@/lib/code-api";
 import type { BotRequest, GithubCard } from "@/lib/bots-api";
 import { ImportProgress } from "./import-progress";
 import { leaveFor } from "@/lib/github-trip";
 import { errorText } from "@/lib/error-text";
 import { Busy } from "./session-parts";
-import type { Answering } from "./request-answer";
+import { submitAnswer, type Answering } from "./request-answer";
 
 /**
- * A bot's cards about its person's GitHub sign-in (docs/code/bots.md §4.5): Connect GitHub (the
- * person's own browser trip; coming back answers the card and wakes the bot), and Import, one yes
- * that imports the repository and gives the bot access, then follows the import live.
+ * A bot's cards about its person's GitHub sign-in (docs/code/bots.md §4.6, §8.7): Connect GitHub (the
+ * person's own browser trip; coming back answers the card and wakes the bot), Import, one yes that
+ * imports the repository and gives the bot access, then follows the import live, and Pick, where the
+ * person chooses one of their own repositories for an org's bot, which never sees the list.
  */
 
 type Carded = BotRequest & { github: GithubCard };
@@ -103,7 +106,10 @@ export function GithubImportCard({ request: r, handle, answering: x }: { request
       <div className="flex flex-wrap items-center gap-x-3 gap-y-2">
         <p className="flex min-w-0 flex-1 basis-60 items-baseline gap-2 text-[13.5px] text-fg/90">
           <GitBranchPlus aria-hidden className="size-3.5 shrink-0 translate-y-[2px] text-subtle" />
-          <span className="min-w-0 text-pretty wrap-anywhere">{r.title}</span>
+          <span className="min-w-0 text-pretty wrap-anywhere">
+            {r.title}
+            {r.github.visibility === "public" && <span className="ml-1.5 rounded border border-line px-1 py-px text-[11px] text-muted">Public: anyone can read it</span>}
+          </span>
         </p>
         <div className="ml-auto flex shrink-0 items-center gap-1.5">
           {no && (
@@ -122,6 +128,114 @@ export function GithubImportCard({ request: r, handle, answering: x }: { request
         <p role="alert" className="mt-1.5 pl-[22px] text-[12px] text-danger">
           {x.error}
         </p>
+      )}
+    </div>
+  );
+}
+
+/** Pick a repository for the bot: the line, Not now, and Choose, which opens the person's own list. */
+export function GithubPickCard({ request: r, handle, owner, answering: x, onPicked }: { request: Carded; handle: string; owner: string; answering: Answering; onPicked?: (saved: BotRequest) => void }) {
+  const no = r.options.find((o) => o.id === "decline");
+  return (
+    <div role="group" aria-label={`@${handle} asks: Pick a GitHub repository`} style={rising} className={card}>
+      <div className="flex flex-wrap items-center gap-x-3 gap-y-2">
+        <p className="flex min-w-0 flex-1 basis-60 items-baseline gap-2 text-[13.5px] text-fg/90">
+          <GitBranchPlus aria-hidden className="size-3.5 shrink-0 translate-y-[2px] text-subtle" />
+          <span className="min-w-0 text-pretty">Pick a GitHub repository for @{handle}</span>
+        </p>
+        <div className="ml-auto flex shrink-0 items-center gap-1.5">
+          {no && (
+            <button type="button" disabled={x.busy !== null} onClick={() => void x.answer(no.id, no.label)} className={quiet}>
+              {no.label}
+            </button>
+          )}
+          <RepoPicker request={r} owner={owner} onPicked={onPicked} />
+        </div>
+      </div>
+      <p className="mt-1 pl-[22px] text-[12px] text-subtle">Only you see your repositories. @{handle} gets the one you pick.</p>
+      {x.error && (
+        <p role="alert" className="mt-1.5 pl-[22px] text-[12px] text-danger">
+          {x.error}
+        </p>
+      )}
+    </div>
+  );
+}
+
+/**
+ * Choose…, and the person's own repositories they can push to, in a floating `pop` list with a
+ * search: read in their session, never shown to the bot. A pick answers the card with its name.
+ */
+export function RepoPicker({ request: r, owner, onPicked }: { request: Carded; owner: string; onPicked?: (saved: BotRequest) => void }) {
+  const [open, setOpen] = useState(false);
+  const [repos, setRepos] = useState<GithubRepoChoice[] | null>(null);
+  const [q, setQ] = useState("");
+  const [busy, setBusy] = useState<string | null>(null);
+  const [error, setError] = useState<string | null>(null);
+  const root = useRef<HTMLDivElement>(null);
+  const trigger = useRef<HTMLButtonElement>(null);
+  useDismiss(open, () => setOpen(false), root, trigger);
+  useEffect(() => {
+    if (!open || repos) return;
+    let gone = false;
+    void (async () => {
+      try {
+        const { codeApi } = await import("@/lib/code-api");
+        const list = await codeApi.githubRepos(r.github.owner);
+        if (!gone) setRepos(list.repos.filter((x) => x.can_import));
+      } catch (e) {
+        if (!gone) setError(errorText(e));
+      }
+    })();
+    return () => {
+      gone = true;
+    };
+  }, [open, repos, r.github.owner]);
+  const pick = async (full: string) => {
+    setBusy(full);
+    setError(null);
+    try {
+      const saved = await submitAnswer(owner, r, { option: "pick", text: full });
+      setOpen(false);
+      onPicked?.(saved);
+    } catch (e) {
+      setError(errorText(e));
+    } finally {
+      setBusy(null);
+    }
+  };
+  const words = q.trim().toLowerCase();
+  const shown = (repos ?? []).filter((x) => !words || x.full_name.toLowerCase().includes(words));
+  return (
+    <div ref={root} className="relative">
+      <button ref={trigger} type="button" aria-expanded={open} aria-haspopup="listbox" onClick={() => setOpen((o) => !o)} className={solid}>
+        Choose…
+      </button>
+      {open && (
+        <div className="pop pop-in absolute top-full right-0 z-30 mt-1.5 w-[min(22rem,80vw)] origin-top-right overflow-hidden rounded-xl">
+          <label className="flex items-center gap-2 border-b border-line px-3">
+            <Search aria-hidden className="size-3.5 shrink-0 text-subtle" />
+            <input autoFocus value={q} onChange={(e) => setQ(e.target.value)} placeholder="Find a repository" aria-label="Find a repository" className="h-9 min-w-0 flex-1 bg-transparent text-[13px] outline-none placeholder:text-subtle" />
+          </label>
+          <ul role="listbox" aria-label="Your GitHub repositories" className="max-h-64 overflow-y-auto p-1">
+            {repos === null && !error && <li className="px-2.5 py-2 text-[12.5px] text-subtle">Reading your repositories…</li>}
+            {repos && !shown.length && <li className="px-2.5 py-2 text-[12.5px] text-subtle">{words ? "None match." : "None you can push to."}</li>}
+            {shown.map((x) => (
+              <li key={x.full_name} role="option" aria-selected={false}>
+                <button type="button" disabled={busy !== null} onClick={() => void pick(x.full_name)} className="flex w-full min-w-0 items-center gap-2 rounded-lg px-2.5 py-1.5 text-left text-[13px] outline-none hover:bg-fg/[0.06] focus-visible:bg-fg/[0.06] disabled:opacity-50">
+                  <span className="min-w-0 flex-1 truncate font-mono text-[12.5px]">{x.full_name}</span>
+                  {x.private && <Lock aria-label="Private" className="size-3.5 shrink-0 text-subtle" />}
+                  {busy === x.full_name && <Busy on>Picking</Busy>}
+                </button>
+              </li>
+            ))}
+          </ul>
+          {error && (
+            <p role="alert" className="border-t border-line px-3 py-2 text-[12px] text-danger">
+              {error}
+            </p>
+          )}
+        </div>
       )}
     </div>
   );

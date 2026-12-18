@@ -18,7 +18,7 @@ import { BotsCrumb, ShrinkButton } from "./expanded";
 import { useNow } from "./clock";
 import { DenialNote, RequestChoices, RequestWords, RequestWordsBox, useAnswer } from "./request-answer";
 import { ProfileSecretForm } from "./space-cards";
-import { ConnectGithubButton } from "./github-cards";
+import { ConnectGithubButton, RepoPicker } from "./github-cards";
 
 const KIND: Record<RequestKind, string> = {
   question: "Question",
@@ -257,7 +257,7 @@ export function InboxCard({ item, now, onAnswered, here = false }: { item: Inbox
                     <ArrowUpRight className="size-3.5" />
                   </Link>
                 )}
-                {r.github && r.github.action !== "import" && <ConnectGithubButton request={{ ...r, github: r.github }} />}
+                {r.github && !r.place && (r.github.action === "pick" ? <RepoPicker request={{ ...r, github: r.github }} owner={item.owner} onPicked={() => onAnswered(item, "Picked a repository")} /> : r.github.action !== "import" && <ConnectGithubButton request={{ ...r, github: r.github }} />)}
                 {!here && (
                   <Link href={session} className="ml-auto inline-flex h-8 items-center gap-1 rounded-lg px-2 text-[12.5px] text-muted hover:text-fg max-sm:min-h-9">
                     {item.subject.kind === "chat" ? "Chat" : "Session"}

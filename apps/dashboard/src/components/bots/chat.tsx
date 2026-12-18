@@ -19,7 +19,7 @@ import { Busy, PlanList, StepRow, TurnWhy } from "./session-parts";
 import { Clock } from "./clock";
 import { AskWords, isPlatformAsk, PlatformCard } from "./platform-card";
 import { ConfirmCard, PlaceCard, ProfileSecretCard } from "./space-cards";
-import { GithubConnectCard, GithubImportCard, ImportOutcome } from "./github-cards";
+import { GithubConnectCard, GithubImportCard, GithubPickCard, ImportOutcome } from "./github-cards";
 import { askLine, askOutcome } from "@/lib/bot-platform";
 
 /**
@@ -276,9 +276,14 @@ function ChatAsk({ request: r, ctx, reply }: { request: BotRequest; ctx: ChatCon
     );
   }
   if (isPlatformAsk(r)) return <PlatformCard request={r} handle={handle} answering={x} />;
-  if (r.github) return r.github.action === "import" ? <GithubImportCard request={{ ...r, github: r.github }} handle={handle} answering={x} /> : <GithubConnectCard request={{ ...r, github: r.github }} handle={handle} answering={x} />;
   if (r.profile_confirm) return <ConfirmCard request={r} handle={handle} answering={x} />;
   if (r.place) return <PlaceCard request={r} handle={handle} answering={x} />;
+  if (r.github) {
+    const g = { ...r, github: r.github };
+    if (r.github.action === "import") return <GithubImportCard request={g} handle={handle} answering={x} />;
+    if (r.github.action === "pick") return <GithubPickCard request={g} handle={handle} owner={owner} answering={x} onPicked={(saved) => (onAnswered ? onAnswered(saved) : onChanged?.())} />;
+    return <GithubConnectCard request={g} handle={handle} answering={x} />;
+  }
   if (r.profile_secret) return <ProfileSecretCard request={{ ...r, profile_secret: r.profile_secret }} handle={handle} owner={owner} answering={x} onSaved={(saved) => (onAnswered ? onAnswered(saved) : onChanged?.())} />;
   return (
     <div role="group" aria-label={`@${handle} asks`} className="bot-arrive ml-9 rounded-xl border border-line bg-fg/[0.02] px-3.5 py-3">

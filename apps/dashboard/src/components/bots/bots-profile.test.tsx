@@ -54,7 +54,7 @@ it("keeps what a bot asked to remember only when the person says so", async () =
   await waitFor(() => expect(within(prefs).queryByText(/Waiting for you/)).toBeNull());
 });
 
-const code = vi.hoisted(() => ({ githubAuthorize: vi.fn(), githubInstall: vi.fn() }));
+const code = vi.hoisted(() => ({ githubAuthorize: vi.fn(), githubInstall: vi.fn(), githubRepos: vi.fn() }));
 vi.mock("@/lib/code-api", async (orig) => ({ ...(await orig()), codeApi: code }));
 const trip = vi.hoisted(() => ({ leaveFor: vi.fn() }));
 vi.mock("@/lib/github-trip", async (orig) => ({ ...(await orig()), leaveFor: trip.leaveFor }));
@@ -74,4 +74,27 @@ it("sends the person to GitHub with the card, so coming back to this chat wakes 
   expect(code.githubAuthorize).toHaveBeenCalledExactlyOnceWith("ada", "/dashboard/bots/acme/scribe", "brq_gh");
   expect(trip.leaveFor).toHaveBeenCalledWith("https://github.com/login/oauth/authorize?state=s");
   expect(answering.answer).not.toHaveBeenCalled();
+});
+
+it("lets the person pick one of their own repositories for an org's bot, and answers the card with it", async () => {
+  const { GithubPickCard } = await import("./github-cards");
+  const r = {
+    ...request({ id: "brq_pick", kind: "github", title: "Pick a GitHub repository for @rev", options: [{ id: "pick", label: "Pick a repository", primary: true }, { id: "decline", label: "Not now", primary: false }] }),
+    github: { action: "pick" as const, reason: null, owner: "ada", repo: null },
+  };
+  const repo = (full_name: string, can_import: boolean) => ({ owner: full_name.split("/")[0], name: full_name.split("/")[1], full_name, private: true, default_branch: "main", pushed_at: T0, installation_id: 1, can_import, connected_repo: null });
+  code.githubRepos.mockResolvedValue({ installations: [], repos: [repo("ada/shop", true), repo("ada/docs", true), repo("acme/readonly", false)], install_url: null, truncated: false });
+  bots.answer.mockResolvedValue({ ...r, state: "answered", answer: { option: "pick", text: "ada/shop" } });
+  const picked = vi.fn();
+  const answering = { request: r, text: "", setText: () => {}, busy: null, error: null, answer: vi.fn(), onKey: () => {} };
+  render(<GithubPickCard request={r} handle="rev" owner="acme" answering={answering} onPicked={picked} />);
+  await userEvent.click(screen.getByRole("button", { name: "Choose…" }));
+  const list = await screen.findByRole("listbox", { name: "Your GitHub repositories" });
+  await within(list).findByText("ada/shop");
+  expect(within(list).queryByText("acme/readonly")).toBeNull();
+  await userEvent.type(screen.getByRole("textbox", { name: "Find a repository" }), "sho");
+  expect(within(list).queryByText("ada/docs")).toBeNull();
+  await userEvent.click(within(list).getByText("ada/shop"));
+  expect(bots.answer).toHaveBeenCalledExactlyOnceWith("acme", "brq_pick", { option: "pick", text: "ada/shop" });
+  await waitFor(() => expect(picked).toHaveBeenCalled());
 });

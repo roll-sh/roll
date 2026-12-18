@@ -208,8 +208,8 @@ export function RequestChoices({ answering: x, keys = false, after, size = "card
       </button>
     );
   };
-  // A profile secret is saved from its own field, never by a bare "Save".
-  const go = r.options.map((o, i) => [o, i] as const).filter(([o]) => (!approval || !DENIALS.has(o.id)) && !(r.profile_secret && o.id === "saved"));
+  // A profile secret is saved from its own field, and a pick from the picker, never by a bare button.
+  const go = r.options.map((o, i) => [o, i] as const).filter(([o]) => (!approval || !DENIALS.has(o.id)) && !(r.profile_secret && o.id === "saved") && !(r.github?.action === "pick" && o.id === "pick"));
   const no = approval ? r.options.map((o, i) => [o, i] as const).filter(([o]) => DENIALS.has(o.id)) : [];
   return (
     <div className="flex flex-wrap items-center gap-2">

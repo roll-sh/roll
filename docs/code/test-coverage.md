@@ -2330,6 +2330,7 @@ jsdom (`vitest.config.mts` projects `node` and `dom`, setup in `src/test/`).
 | the person forgets what a bot kept for them with one press (`/dashboard/settings/profile`) | `src/components/bots/bots-profile.test.tsx` ("forgets what a bot kept") |
 | what a bot asked to remember waits for the person: Keep confirms it (`…/me/profile/{id}/confirm`) | `src/components/bots/bots-profile.test.tsx` ("keeps what a bot asked to remember") |
 | Connect GitHub on a bot's card sends the person to GitHub with the card's id and the chat as the way back | `src/components/bots/bots-profile.test.tsx` ("sends the person to GitHub with the card") |
+| an org bot's pick card: the person picks one of their own pushable GitHub repositories in the dashboard and the card is answered with it (`{option: "pick", text}`) | `src/components/bots/bots-profile.test.tsx` ("lets the person pick one of their own repositories") |
 | a bot's change that waits for the person (deleting a bot, its access, leading) is told from a provider's approval by roll's own words and says what will change | `src/lib/bot-together.test.ts` |
 | the teammate panel: a link to a bot opens it beside the page without leaving it, and it stays open on that bot across pages; Escape closes it | `src/components/bots/teammate-host.test.tsx` ("opens on a bot from a link") |
 | resizing the teammate panel by dragging or with the keyboard, restoring the chosen width on reopen and resetting it | `src/components/bots/teammate-host.test.tsx` ("remembers a drag across closing") |
