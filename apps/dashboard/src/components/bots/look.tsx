@@ -9,7 +9,7 @@ import { BotAvatar } from "./bot-avatar";
 const NAME: Record<BotColor, string> = { blue: "Blue", sky: "Sky", teal: "Teal", green: "Green", lime: "Lime", yellow: "Yellow", red: "Red", pink: "Pink", violet: "Violet", slate: "Slate" };
 export const colorName = (c: BotColor) => NAME[c];
 
-const LABEL: Partial<Record<BuildKind, string>> = { bare: "Classic", soft: "Rounded", split: "Two-tone" };
+const LABEL: Partial<Record<BuildKind, string>> = { bare: "Classic", soft: "Rounded", split: "Heart" };
 const buildName = (build: BuildKind) => LABEL[build] ?? build[0].toUpperCase() + build.slice(1);
 
 interface FaceChoices {
@@ -76,7 +76,7 @@ export function FaceRow({ owner, handle = "new-bot", choices, value, color, onPi
               aria-label={name}
               title={name}
               onClick={() => onPick(seed)}
-              className={`min-h-6 min-w-6 grid place-items-center rounded-xl p-1 outline-none transition-[background-color,box-shadow] duration-150 focus-visible:ring-2 focus-visible:ring-accent/60 ${on ? "bg-fg/[0.07] shadow-[inset_0_0_0_1px_var(--line-3)]" : "hover:bg-fg/[0.05]"}`}
+              className={`min-h-6 min-w-6 grid place-items-center rounded-xl p-1 outline-none transition-colors duration-150 focus-visible:ring-2 focus-visible:ring-accent/60 ${on ? "bg-fg/[0.12]" : "hover:bg-fg/[0.05]"}`}
             >
               <BotAvatar owner={owner} handle={handle} avatar={avatar} size={size} />
             </button>

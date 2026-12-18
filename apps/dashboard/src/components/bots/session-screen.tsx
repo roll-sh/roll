@@ -9,7 +9,8 @@ import { newKey, subjectHref, subjectTitle, viewerBots, type BotRow, type InboxI
 import { activeTurn, carriesOn, carryOnLine, foldLine, planOf, planProgress, sessionSteps, stateWord, stepsOf, turnGoing } from "@/lib/bot-state";
 import { changedFiles, foldSteps, keptLine, type LogEntry } from "@/lib/bot-worklog";
 import { ago, formatDateTime } from "@/lib/time";
-import { errorText, Failed, Rows, sheet, Tag, useLoad, useWho } from "./app-ui";
+import { Failed, Rows, sheet, Tag, useLoad, useWho } from "./app-ui";
+import { errorText } from "@/lib/error-text";
 import { newer, useBotStream } from "@/lib/bots-live";
 import { activityOf } from "@/lib/bot-activity";
 import { BotAvatar } from "./bot-avatar";
