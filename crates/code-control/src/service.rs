@@ -1161,7 +1161,7 @@ impl Code {
         {
             return Err(Error::Conflict(format!("change {} does another work item", c.number)));
         }
-        self.db.update_change_meta(&c.id, title.as_deref(), body.as_deref(), draft, labels.as_deref())?;
+        self.db.update_change_meta(&c.id, title.as_deref(), body.as_deref(), draft, labels.as_deref(), by)?;
         if let Some(to) = assignee.filter(|a| *a != c.assignee_id) {
             self.db.sql().write(|x| {
                 x.execute("UPDATE changes SET assignee = ?, updated_at = ? WHERE id = ?", code_sql::params![to, crate::db::now(), c.id])?;
@@ -1438,7 +1438,11 @@ impl Code {
                 self.emit_work(&self.work_view(wi)?);
             }
         }
-        self.close_referenced(&c, by)
+        // It landed: an issue it couldn't close says so in the log, never as the landing's error.
+        if let Err(e) = self.close_referenced(&c, by) {
+            tracing::warn!(change = %c.id, error = %e, "closing the issues a landed change names");
+        }
+        Ok(())
     }
 
     pub fn report_check(&self, c: &Change, input: &Value) -> Result<Change> {

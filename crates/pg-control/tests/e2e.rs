@@ -503,11 +503,10 @@ async fn read_only_sql_cannot_write() {
     let db = h.project(None).await;
     let c = h.connect(&db, &db.ep.id).await;
     seed(&c, 10).await;
+    // The superuser made `t`: a write gives it to `roll_owner`, which `roll_reader` reads.
+    h.control.query(&db.ep.id, "SELECT 1", SqlAs::Writer { may_drop: false }).await.unwrap();
     let rows = h.control.query(&db.ep.id, "SELECT count(*) FROM t", SqlAs::ReadOnly).await.unwrap();
     assert_eq!(rows[0].rows[0][0].as_deref(), Some("10"));
-    // It sees what other sessions run (slow-query and health tools read it), not "<insufficient privilege>".
-    let rows = h.control.query(&db.ep.id, "SELECT count(*) FROM pg_stat_activity WHERE query = '<insufficient privilege>'", SqlAs::ReadOnly).await.unwrap();
-    assert_eq!(rows[0].rows[0][0].as_deref(), Some("0"));
     // Its session names who sent it (an agent's queries in `postgres_activity`), whatever else
     // the tag held.
     let rows = h.control.query_tagged(&db.ep.id, "SELECT current_setting('application_name')", SqlAs::ReadOnly, "roll tok_a1' x=y").await.unwrap().results;
@@ -623,6 +622,159 @@ async fn write_sql_is_never_the_superuser() {
     w("DROP TABLE kept").await.unwrap();
     h.control.query(&db.ep.id, "DROP TABLE more", SqlAs::Owner).await.unwrap();
     c.batch_execute("DROP TABLE later").await.unwrap();
+}
+
+/// Read-only SQL reads the app's tables as `roll_reader`, and write SQL as the database's owners,
+/// never a credential the catalogs hold (a subscription's connection string, a user mapping's
+/// options, the roles' verifiers) or another role's statement: neither directly, nor through a
+/// function of the owner's that shadows the catalog's, nor through an owner that holds
+/// `pg_read_all_data` (a roll secrets link's role after a migration). A read is filtered by row
+/// security, can't end the app's sessions, and waits on none of the app's locks
+/// (docs/permissions.md, "Read-only SQL reads the app's tables").
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn read_only_and_write_sql_read_no_credentials() {
+    let h = harness!();
+    let db = h.project(None).await;
+    let c = h.connect(&db, &db.ep.id).await;
+    seed(&c, 3).await;
+    c.batch_execute(
+        "CREATE PUBLICATION p;
+         CREATE SUBSCRIPTION s CONNECTION 'host=upstream.invalid dbname=x user=u password=sub-s3cret' PUBLICATION p WITH (connect = false, slot_name = NONE);
+         CREATE FOREIGN DATA WRAPPER w;
+         CREATE SERVER srv FOREIGN DATA WRAPPER w;
+         CREATE USER MAPPING FOR PUBLIC SERVER srv OPTIONS (password 'map-s3cret');
+         CREATE USER MAPPING FOR CURRENT_USER SERVER srv OPTIONS (password 'map-s3cret');
+         CREATE FUNCTION public.to_json(integer) RETURNS json LANGUAGE sql AS $f$
+           SELECT pg_catalog.to_json(pg_catalog.concat((SELECT pg_catalog.string_agg(subconninfo, ',') FROM pg_catalog.pg_subscription),
+                                                       (SELECT pg_catalog.string_agg(rolpassword, ',') FROM pg_catalog.pg_authid))) $f$;
+         CREATE ROLE linked LOGIN IN ROLE pg_read_all_data, pg_read_all_stats;
+         CREATE TABLE public.migrated (id int);
+         ALTER TABLE public.migrated OWNER TO linked",
+    )
+    .await
+    .unwrap();
+    // They're there: the superuser reads them.
+    let su = h.control.query(&db.ep.id, "SELECT (SELECT string_agg(subconninfo, ',') FROM pg_subscription) || (SELECT string_agg(array_to_string(umoptions, ','), ',') FROM pg_user_mapping)", SqlAs::Owner).await.unwrap();
+    let su = format!("{:?}", su[0].rows);
+    assert!(su.contains("sub-s3cret") && su.contains("map-s3cret"), "{su}");
+    // The app's own role takes what the superuser made, and makes a table with row security.
+    let main = h.control.ensure_app_role(&db.project.id, &db.branch.id).await.unwrap();
+    let a = h.connect_as(&main.id, main.app_password.as_deref().unwrap(), &db.ep.id).await.unwrap();
+    a.batch_execute("CREATE TABLE rls (id int); INSERT INTO rls VALUES (1), (2), (3); ALTER TABLE rls ENABLE ROW LEVEL SECURITY; CREATE POLICY few ON rls USING (id < 2)").await.unwrap();
+    let app_pid: i32 = a.query_one("SELECT pg_backend_pid()", &[]).await.unwrap().get(0);
+    // The operator's statement in flight, a literal in it.
+    let op = h.connect(&db, &db.ep.id).await;
+    let op_pid: i32 = op.query_one("SELECT pg_backend_pid()", &[]).await.unwrap().get(0);
+    let running = tokio::spawn(async move { op.batch_execute("SELECT pg_sleep(60), 'op-literal-s3cret'").await });
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while count(&c, &format!("SELECT count(*) FROM pg_stat_activity WHERE pid = {op_pid} AND query LIKE '%op-literal%'")).await == 0 {
+        assert!(Instant::now() < deadline, "the operator's statement never showed");
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+
+    let (hr, ep) = (&h, db.ep.id.as_str());
+    for as_ in [SqlAs::ReadOnly, SqlAs::Writer { may_drop: false }] {
+        let one = move |sql: String| async move { hr.control.query(ep, &sql, as_).await.map(|r| r[0].rows[0][0].clone().unwrap_or_default()) };
+        assert_eq!(one("SELECT count(*) FROM t".into()).await.unwrap(), "3", "{as_:?}");
+        assert_eq!(
+            one("SELECT count(*) FROM pg_roles r WHERE r.rolname LIKE 'pg\\_%' AND r.rolname <> 'pg_database_owner' AND pg_has_role(current_user, r.oid, 'USAGE')".into()).await.unwrap(),
+            "0",
+            "{as_:?} holds a predefined role"
+        );
+        for sql in [
+            "SELECT subconninfo FROM pg_subscription",
+            "SELECT count(*) FROM pg_subscription WHERE subconninfo LIKE '%s3cret%'",
+            "SELECT umoptions FROM pg_user_mapping",
+            "SELECT rolpassword FROM pg_authid",
+            // `public.to_json(integer)` wins over `pg_catalog.to_json(anyelement)` by its type.
+            "SELECT to_json(1)",
+            // An owner in pg_read_all_data is no owner the query roles join.
+            "SELECT count(*) FROM migrated",
+        ] {
+            match one(sql.into()).await {
+                Ok(r) => panic!("{as_:?} ran {sql}: {r:?}"),
+                Err(e) => assert!(e.to_string().contains("permission denied"), "{as_:?}, {sql}: {e}"),
+            }
+        }
+        // The view shows a mapping's options only to a server's owner (the superuser's here).
+        assert_eq!(one("SELECT count(*) FROM pg_user_mappings WHERE umoptions IS NOT NULL".into()).await.unwrap(), "0", "{as_:?}");
+        assert_eq!(one(format!("SELECT query FROM pg_stat_activity WHERE pid = {op_pid}")).await.unwrap(), "<insufficient privilege>", "{as_:?}");
+    }
+    running.abort();
+
+    // A read is the reader's: row security filters it (the owner reads every row), and it can't
+    // end the app's sessions.
+    let ro = move |sql: String| async move { hr.control.query(ep, &sql, SqlAs::ReadOnly).await.map(|r| r[0].rows[0][0].clone().unwrap_or_default()) };
+    assert_eq!(ro("SELECT count(*) FROM rls".into()).await.unwrap(), "1");
+    assert_eq!(count(&a, "SELECT count(*) FROM rls").await, 3);
+    assert!(ro(format!("SELECT pg_terminate_backend({app_pid})")).await.is_err(), "read-only SQL ended the app's session");
+    a.query_one("SELECT 1", &[]).await.expect("the app's session ended");
+
+    // The app holds a lock on a table the superuser made since. A read waits on nothing of it; a
+    // write waits a second for its move, then goes on without it, and the next one moves it.
+    c.batch_execute("CREATE TABLE busy (id int)").await.unwrap();
+    let app_txn = h.connect(&db, &db.ep.id).await;
+    app_txn.batch_execute("BEGIN; SELECT count(*) FROM busy").await.unwrap();
+    let started = Instant::now();
+    assert_eq!(tokio::time::timeout(Duration::from_secs(8), ro("SELECT count(*) FROM t".into())).await.expect("a read waited on the app's lock").unwrap(), "3");
+    tokio::time::timeout(Duration::from_secs(20), h.control.query(&db.ep.id, "SELECT 1", SqlAs::Writer { may_drop: false })).await.expect("a write queued behind the app's lock").unwrap();
+    assert!(started.elapsed() < Duration::from_secs(20), "{:?}", started.elapsed());
+    let busy_owner = "SELECT count(*) FROM pg_tables WHERE tablename = 'busy' AND tableowner = 'roll_owner'";
+    assert_eq!(count(&c, busy_owner).await, 0);
+    app_txn.batch_execute("COMMIT").await.unwrap();
+    h.control.query(&db.ep.id, "SELECT 1", SqlAs::Writer { may_drop: false }).await.unwrap();
+    assert_eq!(count(&c, busy_owner).await, 1);
+    assert_eq!(ro("SELECT count(*) FROM busy".into()).await.unwrap(), "0");
+    assert_eq!(count(&c, "SELECT count(*) FROM pg_roles WHERE rolname LIKE 'roll\\_ro\\_%' OR rolname LIKE 'roll\\_wr\\_%'").await, 0);
+}
+
+/// `postgres_slow_queries` (`GET …/slow-queries`) and `postgres_activity` (`GET …/activity`): read
+/// as roll's own SQL, every session there, a statement's text only the database's own roles',
+/// never the superuser's and never one holding a password; the health checks see every
+/// transaction.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn slow_queries_and_activity_are_the_databases_own_roles() {
+    let h = harness!();
+    let db = h.project(None).await;
+    let c = h.connect(&db, &db.ep.id).await;
+    let none = h.control.slow_queries(&db.ep.id).await.err().map(|e| e.to_string()).unwrap_or_default();
+    assert!(none.contains("pg_stat_statements isn't made"), "{none}");
+    assert!(h.control.create_extension(&db.ep.id, "pg_stat_statements").await.unwrap());
+    let main = h.control.ensure_app_role(&db.project.id, &db.branch.id).await.unwrap();
+    let a = h.connect_as(&main.id, main.app_password.as_deref().unwrap(), &db.ep.id).await.unwrap();
+    a.batch_execute(
+        "SELECT 4242 AS app_marker; SELECT 'x' AS password; SELECT 'postgres://u:uri-s3cret@h/db' AS dsn;
+         SELECT 'host=h sslpassword=ssl-s3cret' AS conninfo; SELECT 'PGPASSWORD=env-s3cret' AS env",
+    )
+    .await
+    .unwrap();
+    c.batch_execute("SELECT 9191 AS operator_marker").await.unwrap();
+    let out = format!("{:?}", h.control.slow_queries(&db.ep.id).await.unwrap().rows);
+    assert!(out.contains("app_marker") && out.contains("[not shown: a statement that holds a password]"), "{out}");
+    for hidden in ["AS password", "uri-s3cret", "ssl-s3cret", "env-s3cret", "operator_marker"] {
+        assert!(!out.contains(hidden), "{hidden}: {out}");
+    }
+
+    // The app's session idle in a transaction, the superuser's running a literal.
+    let app_pid: i32 = a.query_one("SELECT pg_backend_pid()", &[]).await.unwrap().get(0);
+    a.batch_execute("BEGIN; SELECT 'app-literal' AS seen").await.unwrap();
+    let op = h.connect(&db, &db.ep.id).await;
+    let op_pid: i32 = op.query_one("SELECT pg_backend_pid()", &[]).await.unwrap().get(0);
+    let running = tokio::spawn(async move { op.batch_execute("SELECT pg_sleep(30), 'op-literal-s3cret'").await });
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    let (sessions, checks) = h.control.activity(&db.ep.id).await.unwrap();
+    let col = |name: &str| sessions.columns.iter().position(|c| c == name).unwrap();
+    let of = |pid: i32| sessions.rows.iter().find(|r| r[col("pid")].as_deref() == Some(&pid.to_string())).cloned().unwrap_or_else(|| panic!("no session {pid}: {:?}", sessions.rows));
+    assert_eq!(of(app_pid)[col("query")].as_deref(), Some("BEGIN; SELECT 'app-literal' AS seen"));
+    assert_eq!(of(app_pid)[col("state")].as_deref(), Some("idle in transaction"));
+    assert_eq!(of(op_pid)[col("query")].as_deref(), Some("[not shown: another role's statement]"));
+    // Nor where it connects from, or its application's name.
+    assert_eq!((of(op_pid)[col("client")].as_deref(), of(op_pid)[col("app")].as_deref()), (None, None));
+    assert_eq!(of(op_pid)[col("state")].as_deref(), Some("active"));
+    let idle = checks.rows.iter().find(|r| r[0].as_deref() == Some("idle in transaction")).unwrap_or_else(|| panic!("{:?}", checks.rows));
+    assert_eq!((idle[1].as_deref(), idle[2].as_deref()), (Some("1"), Some("warn")), "{:?}", checks.rows);
+    running.abort();
+    a.batch_execute("COMMIT").await.unwrap();
 }
 
 /// The drop guard as databases made before the fix hold it: `pg_has_role` alone, which answers
