@@ -3274,7 +3274,22 @@ async fn people_install_the_app_and_land_back_where_they_left() {
     assert_eq!(me().await, json!(true));
 }
 
-/// docs/code/bots.md §4.5: a bot's turn finds and imports its person's GitHub repositories with the
+/// Ada manages acme (and nothing else): what her orgs say on every request.
+struct AdaManagesAcme(String);
+
+impl code_control::OrgReach for AdaManagesAcme {
+    fn orgs(&self, _user: &str) -> Result<code_control::Orgs, String> {
+        Ok(code_control::Orgs(Arc::new(std::collections::BTreeMap::from([(
+            self.0.clone(),
+            code_control::OrgAccess { repos: Some(code_control::RepoPermission::Admin), manages: true },
+        )]))))
+    }
+    fn orgs_of_owner(&self, _code_owner: &str) -> Result<code_control::Orgs, String> {
+        self.orgs("")
+    }
+}
+
+/// docs/code/bots.md §4.6: a bot's turn finds and imports its person's GitHub repositories with the
 /// person's own sign-in, read on every call and never handed to the bot. No sign-in is a card in
 /// the chat whose browser trip answers it and wakes the bot; an import is the person's one yes,
 /// which imports, gives the bot access at most their own, and leaves a receipt and an audit row;
@@ -3293,11 +3308,12 @@ async fn bots_import_github_repos_with_their_persons_signin() {
     config.client_secret = Some("client-secret".into());
     let client = ClientOptions { max_retries: 1, timeout: Duration::from_secs(10), ..Default::default() };
     github::enable(&a.code, config, Options { mirror: quiet_mirror(), client, ..Default::default() }).unwrap();
-    for (owner, kind) in [("ada", "user"), ("acme", "org")] {
+    for (owner, kind) in [("ada", "user"), ("acme", "org"), ("beta", "org")] {
         let (s, v) = a.req("POST", "/v1/code/owners", Some(json!({ "name": owner, "kind": kind })), Some(ADMIN)).await;
         assert_eq!(s, StatusCode::CREATED, "{v}");
     }
     let ada_id = a.code.db.owner("ada").unwrap().unwrap().id;
+    a.code.set_org_reach(Arc::new(AdaManagesAcme(a.code.db.owner("acme").unwrap().unwrap().id)));
     let ada_token = a.req("POST", "/v1/code/owners/ada/tokens", Some(json!({ "name": "laptop" })), Some(ADMIN)).await.1["token"].as_str().unwrap().to_string();
     let ada = Some(ada_token.as_str());
     // Ada's own bot, and a turn of her chat with it: its token is the bot's for that turn.
@@ -3370,10 +3386,22 @@ async fn bots_import_github_repos_with_their_persons_signin() {
     assert_eq!(names, ["acme/app", "acme/old"]);
     assert!(!v.to_string().contains("ghu_") && !v.to_string().contains("ghr_"), "{v}");
 
-    // Beyond her rights: Ada doesn't manage acme, so her bot can't import there.
-    let ask = json!({ "repo": "acme/app", "installation_id": INSTALLATION, "into": "acme" });
+    // Beyond her rights: Ada doesn't manage beta, so her bot can't import there.
+    let ask = json!({ "repo": "acme/app", "installation_id": INSTALLATION, "into": "beta" });
     let (s, v) = a.req("POST", import, Some(ask), bot).await;
     assert_eq!((s, v["code"].as_str()), (StatusCode::FORBIDDEN, Some("beyond_your_rights")), "{v}");
+    // Into acme, the other side of the line from her bot's chat (her own space, §4.5): the
+    // placement card, not one of its own; declining it wakes the bot with that.
+    let ask = json!({ "repo": "acme/app", "installation_id": INSTALLATION, "into": "acme" });
+    let (s, v) = a.req("POST", import, Some(ask), bot).await;
+    assert_eq!((s, v["status"].as_str()), (StatusCode::ACCEPTED, Some("awaiting_approval")), "{v}");
+    let crossing = v["request"].clone();
+    assert_eq!((crossing["kind"].as_str(), crossing["github"]["action"].as_str(), crossing["options"][0]["id"].as_str()), (Some("approval"), Some("import"), Some("space:acme")), "{crossing}");
+    assert!(crossing["place"]["what"].as_str().unwrap().contains("imported from acme/app on GitHub"), "{crossing}");
+    let (s, v) = in_person("POST", format!("/v1/code/agents/ada/bots/requests/{}/answer", crossing["id"].as_str().unwrap()), json!({ "option": "decline" })).await;
+    assert_eq!((s, v["state"].as_str()), (StatusCode::OK, Some("answered")), "{v}");
+    assert!(next_turn(crossing["id"].as_str().unwrap()).expect("the bot's next turn").0.contains("declined importing acme/app"));
+    assert_eq!(a.req("GET", "/v1/code/repos/acme/app", None, Some(ADMIN)).await.0, StatusCode::NOT_FOUND, "nothing made");
     // A repository she can only read on GitHub can't be roll's to land.
     g.mock.read_only.store(true, Ordering::SeqCst);
     let ask = json!({ "repo": "acme/app", "installation_id": INSTALLATION });

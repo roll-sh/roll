@@ -223,7 +223,7 @@ Remote = {kind: "github" | "gitlab" | "bitbucket" | "bitbucket-dc" | "gitea" | "
           installation_id?: number /* GitHub only */}
 GET    /v1/code/repos?owner=&topic= → Repo[]    `topic`: only the repos filed under it (any case; a word that isn't a
        topic lists nothing), among the ones the caller reads
-POST   /v1/code/repos {owner, name, description?, visibility?, default_branch?, source} → Repo   409 name taken, or the old name of a renamed repo a project's required previews rules hold (the error names it); a GitHub source needs the admin token, or the owner's own GitHub authorization (see GitHub); a host or git source needs someone who manages the owner (see Hosts)
+POST   /v1/code/repos {owner, name, description?, visibility?, default_branch?, source} → Repo   409 name taken, or the old name of a renamed repo a project's required previews rules hold (the error names it); a GitHub source needs the admin token, or the owner's own GitHub authorization (see GitHub); a host or git source needs someone who manages the owner (see Hosts). A bot's turn (bots.md §4.5) makes only an empty repo: `owner` left out is the turn's own space (its subject's repo's owner, its chat's repo's or chosen place, its person's own space for a personal bot); naming the other space, or an org bot's chat with no place yet, answers 202 `{approval: BotRequest}` (`place: {what, ask}`, options `space:<owner>` and `decline`), made as the person on their answer; 403 `personal_bots_off`, `personal_work_off`, `beyond_your_rights`. The bot gets write access to what it made.
 GET    /v1/code/repos/{owner}/{repo} → Repo     an old name answers 301 with Location and {redirect: "owner/new"} (404 to callers who can't read the repo)
 PATCH  /v1/code/repos/{owner}/{repo} {name?, description?, visibility?, land_policy?, required_checks?, default_branch?,
                                       topics?: string[]} → Repo
@@ -1391,7 +1391,7 @@ GET    /v1/code/agents/{owner}/bots/{handle}/access → BotAccess[]             
 PUT    /v1/code/agents/{owner}/bots/{handle}/access BotAccessInput → BotAccess[]      admin. 403 `beyond_your_rights`. A bot's turn can propose a list only → 202 {approval}
 GET    /v1/code/agents/{owner}/bots/{handle}/github/repos?q= → {status: "ok", installations, repos, install_url, truncated}
        | {status: "connect_github", reason: "not_connected" | "expired", request: BotRequest}
-       the bot's own turn only (docs/code/bots.md §4.5): `GET /v1/code/github/me/repos`' answer for the turn's person, read with
+       the bot's own turn only (docs/code/bots.md §4.6): `GET /v1/code/github/me/repos`' answer for the turn's person, read with
        their own GitHub authorization on this call (a row's `connected_repo` only when they read it). No sign-in, or one GitHub
        refused with its refresh: a `github` card for them in the turn's session (the same open card when asked again), never
        an error. 403 `not_a_bot` (any other caller), `not_yours` (another bot's), `not_a_turn`, `github_off` (the bot's
@@ -1401,9 +1401,10 @@ POST   /v1/code/agents/{owner}/bots/{handle}/github/import {repo: "owner/name", 
        → 202 {status: "awaiting_approval", request: BotRequest} | 202 {status: "connect_github" | "install_app", reason, request}
        | 200 {status: "already_imported", repo: string | null}
        the same callers. Checks the person's sign-in now (push access, through an installation they reach) and that they
-       manage `into` (default: the bot's owner; an org bot only its org, a personal bot its person's own owner or an org that
-       takes personal bots), then opens one `approval` card ("Import acme/app as ada/app and give @scribe write"). Nothing is
-       imported before the person's yes. 403 `beyond_your_rights`, `not_this_owner`, `no_push` (they only read it on GitHub);
+       manage `into` (default: the turn's space, docs/code/bots.md §4.5), then opens one card: into the turn's own space an
+       `approval` card ("Import acme/app as ada/app and give @scribe write"); anywhere else, or with no place yet, the
+       placement card (`place`, options `space:<owner>`). Nothing is imported before the person's yes. 403
+       `beyond_your_rights`, `personal_bots_off`, `personal_work_off` (§4.5), `no_push` (they only read it on GitHub);
        409 `name_taken`; 400 a bad `repo`, `level` or `visibility`, no `installation_id`
 GET    /v1/code/agents/{owner}/bots/{handle}/instructions → Instructions              member
 GET    /v1/code/agents/{owner}/bots/{handle}/instructions/{rev} → InstructionsRevision member; 404 no such revision
@@ -1452,7 +1453,26 @@ POST   /v1/code/agents/{owner}/bots/{handle}/exchanges {to /* a handle, or owner
        answers read here aren't brought back.
 POST   /v1/code/agents/{owner}/bots/{handle}/actions/{id}/undo → BotAction
        the person the turn worked for, or an admin (404 others; 403 a bot): undoes it exactly. 409 `undone`, `in_use` (a
-       bot it made has worked since), `not_undoable`
+       bot it made has worked since), `not_undoable`. A receipt on the person's own profile (`profile.saved`,
+       `profile.forgotten`) is the person's alone: 404 for the owner's admins too.
+GET    /v1/code/agents/{owner}/bots/{handle}/profile → BotProfileRead
+       the bot's own turn only, for the person it works for (403 `not_a_turn` for anyone else: its admins, another bot, the
+       person's own token; 404 a turn for no person). Their `preferences` (empty, `preferences_off: true`, when they keep them
+       from bots that aren't theirs), and their `notes` in their own signed-in chat with it (null elsewhere). bots.md §7.9
+POST   /v1/code/agents/{owner}/bots/{handle}/profile {kind: "preference" | "note", text} → 201 {status: "saved", entry: ProfileEntry, action}
+       {kind: "secret", name} → 202 {status: "waiting_on_person", approval: BotRequest}: a card (`profile_secret.name`)
+       asking the person for the value, which goes into their own roll secrets; a body with `text` or `value` is a 400.
+       Only in the person's own chat (403 `not_your_chat`), from a turn that read nothing untrusted (403 `untrusted_turn`).
+       400 a bad kind or name, 413 `too_large` (2 KiB), 429 `profile_full` (200 entries). A receipt with Undo, and no row in
+       the owner's audit log.
+DELETE /v1/code/agents/{owner}/bots/{handle}/profile/{id} → {status: "forgotten", action}
+       as POST: forgotten, undoable for 7 days. 404 not the person's.
+GET    /v1/code/me/profile → Profile                                  the person (any credential of theirs that isn't a bot's or an
+       agent's; the operator: 404, it isn't a person; an org's token: 403)
+POST   /v1/code/me/profile {kind: "preference" | "note", text} → 201 ProfileEntry   the person, in their session (403 `needs_session`)
+PATCH  /v1/code/me/profile/{id} {text} → ProfileEntry                the person, in their session; the source becomes them
+DELETE /v1/code/me/profile/{id} → 204                                 the person (any credential of theirs)
+PUT    /v1/code/me/profile/settings {other_bots: boolean} → Profile   the person, in their session
 GET    /v1/code/agents/{owner}/bots/{handle}/audit?before= → AuditEntry[]             admin; newest first, 50 a page
 GET    /v1/code/agents/{owner}/bots/{handle}/usage?month=2026-12 → BotUsage            member; the month's turns that ran (this month by default; 400 a bad month)
 GET    /v1/code/agents/{owner}/bots/{handle}/chat?before=&limit= → Chat
@@ -1691,7 +1711,7 @@ POST /v1/code/agents/{owner}/bots/requests/{id}/answer {option?, text?} → BotR
      `answered` once the daemon took it. 503 `home_offline` (nothing sent, it stays open), 503 `not_sent` (the home
      didn't answer in time: the same answer again is the same command, run once), 400 `bad_option` (an approval needs one
      of its options), 409 `answered` (it was answered on the thread already), 409 `home_gone`.
-     A card about a person's GitHub sign-in (`github` set; docs/code/bots.md §4.5) is answered only by that person (403
+     A card about a person's GitHub sign-in (`github` set; docs/code/bots.md §4.6) is answered only by that person (403
      `not_your_signin`, an admin too). A `github` card's `done` or `decline` is the bot's next turn. An import's `approve`
      imports the repository with their own authorization (read again), gives the bot `bot_access` at the least of the asked
      level and theirs, records `repo.imported` on the turn and in the audit, and queues the bot's next turn in the new repo;
@@ -2125,6 +2145,10 @@ GET /v1/code/agents/{owner}/events?threads=…&after=<cursor> → SSE, events na
                                               own stream gets it with their `chat` too
        event: bot_request      (no id)        data: {type: "bot_request", item: InboxItem}   each request of that session, as Needs you shows it
                                               neither replays: `GET …/bots` and `GET /v1/code/bots/inbox` read them again after a reconnect
+       event: profile          (no id)        data: {type: "profile", profile: Profile}   the person's own profile, whole, after any change
+                                              (theirs, a bot's save or forget, an undo): only on their own stream; `GET /v1/code/me/profile`
+                                              reads it again after a reconnect. A bot's placement card and its receipts ride the chat's
+                                              `bot_session` and `bot_request` as any request and receipt do
        Load /state, then open /events?after=<state.cursor>: a snapshot plus everything with a newer
        cursor is complete. A reconnect with Last-Event-ID (EventSource sends it) first gets what
        changed since, from the mirror (each record once, at its newest), then goes on live; cursors
@@ -2932,7 +2956,7 @@ GET    /v1/code/github/me?owner= → {connected: false, enabled: boolean}
                                  | {connected: true, enabled: true, login, id, avatar_url: string | null,
                                     expires_at: number | null /* unix s: the refresh token's expiry (it lapses unless used); null: never */}
 POST   /v1/code/github/me/authorize {owner, return_to, request?} → {url}   /* GitHub's authorize URL (client_id, state, redirect_uri={api}/v1/code/github/callback) */
-                                 `request`: a bot's `github` card the trip answers (docs/code/bots.md §4.5): an open one for `owner`'s own person
+                                 `request`: a bot's `github` card the trip answers (docs/code/bots.md §4.6): an open one for `owner`'s own person
                                  (404 otherwise). Coming back (a token kept, or an install through the setup URL) answers it and queues the bot's
                                  next turn in one write.
                                  also sets the cookie roll_github_oauth (HttpOnly, SameSite=Lax, Secure on https, Path=/v1/code/github, 10 min);

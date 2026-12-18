@@ -184,7 +184,7 @@ Repos are `"owner/repo"`. Changes are `"chg_…"` or `"owner/repo#N"`, and work 
 | `list_comments` | an issue's (`work`) or a pull request's (`change`) conversation, oldest first, 100 a page (`next` is the `after` of the page that follows); each comment `outside` when its author couldn't push when they wrote it or can't now, which lockdown withholds | `GET /changes/{id}/comments`, `GET /work/{id}/comments` |
 | `make_bot` | An admin's new bot defaults to Full access. When a bot makes a teammate, it can pass along only its current permissions. If it has more than 200 repos it must select up to 200 or pass `[]`. | `POST /agents/{owner}/bots` |
 | `get_bot_access`, `set_bot_access` | An admin can set `access` to `{"mode":"full"}` for current and future repositories, or replace the selection with a list. A bot sees only the repos and levels available on this turn and can only propose an explicit list for a person to approve. | `GET`, `PUT /agents/{owner}/bots/{handle}/access` |
-| `list_github_repos`, `import_github_repo` | a bot's turn, with its person's own GitHub sign-in (docs/code/bots.md §4.5): the repositories it reaches; ask the person to import one into an owner they manage and give the bot access, on one yes. No sign-in, an expired one or a repository the App isn't on is a status with the person's card (`connect_github`, `install_app`), never an error | `GET`, `POST /agents/{owner}/bots/{handle}/github/repos`, `…/github/import` |
+| `list_github_repos`, `import_github_repo` | a bot's turn, with its person's own GitHub sign-in (docs/code/bots.md §4.6): the repositories it reaches; ask the person to import one into an owner they manage and give the bot access, on one yes. No sign-in, an expired one or a repository the App isn't on is a status with the person's card (`connect_github`, `install_app`), never an error | `GET`, `POST /agents/{owner}/bots/{handle}/github/repos`, `…/github/import` |
 | `list_bots`, `bot_session` | an owner's bots (its members'); one bot's session on a subject, with its turns | `GET /agents/{owner}/bots`, `GET …/bots/{handle}/sessions/{id}` |
 | `ask_bot`, `message_bot`, `stop_bot_session` | open a session with a bot (a chat, or on a change or an issue the caller may write), message it (a steer while the caller's own turn runs, else a new turn), stop it | `POST …/bots/{handle}/sessions`, `…/sessions/{id}/messages`, `…/sessions/{id}/stop` |
 | `report` | a bot's terminal call, with its turn's own token: the turn's answer (`done`, `failed`, `needs_input`); a turn that ends without it fails (docs/code/bots.md §7.6) | `POST …/sessions/{id}/report` |
@@ -284,6 +284,9 @@ one per request: the tool, the token's name and id (`tok_…`), the outcome (`ok
 `credential`, `invalid_arguments`, …) and `why`. A bot's turn's calls are the bot's rows. Never the
 arguments or the answer. The operator's token, an open daemon's callers and callers with no token
 have no owner and aren't logged here. Rows are kept 90 days (roll-access's audit log's default).
+The one exception: a bot's turn's `save_to_profile` and `forget_from_profile` aren't the owner's
+rows. They write only the turn's own person's profile (docs/code/bots.md §7.9), which is theirs and
+never the org's record; `read_my_profile` is logged, by name, as reading the person's preferences.
 - `claim_work` returns `{work: null}` when nothing matches.
 - Every `/v1/code` route the routers declare is a tool's or has a reason, method by method.
   `ROUTES` in `src/mcp.rs` lists the routes each tool calls; `src/no-tool.txt` lists every other

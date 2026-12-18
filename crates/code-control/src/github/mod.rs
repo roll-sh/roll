@@ -296,7 +296,7 @@ pub fn enable(code: &Arc<Code>, config: AppConfig, opts: Options) -> anyhow::Res
     code.db.sql().ensure_schema(SCHEMA)?;
     code.db.sql().ensure_schema(inbox::SCHEMA)?;
     code.db.sql().ensure_schema(people::SCHEMA)?;
-    // A trip a bot's card started (docs/code/bots.md §4.5): newer than the table.
+    // A trip a bot's card started (docs/code/bots.md §4.6): newer than the table.
     code.db.sql().add_column("github_oauth_states", "request_id", "TEXT")?;
     let client = GitHub::with_options(config.clone(), opts.client.clone())?;
     let hub = Arc::new(Hub {
@@ -426,7 +426,7 @@ pub(crate) fn set_import(code: &Code, repo_id: &str, state: &str, commits: usize
     if let Err(e) = code.db.set_import(repo_id, Some(&v)) {
         tracing::warn!(repo = repo_id, error = %e, "recording import progress");
     }
-    // A bot's import (docs/code/bots.md §4.5): its card and receipt follow the import live, on
+    // A bot's import (docs/code/bots.md §4.6): its card and receipt follow the import live, on
     // each start and end (not every progress tick).
     if state != "importing" || commits == 0 {
         crate::bots::github::import_moved(code, repo_id);

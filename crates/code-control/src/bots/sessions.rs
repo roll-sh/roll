@@ -516,7 +516,7 @@ pub(crate) async fn chat_fresh(State(code): S, caller: Caller, Path((owner, hand
             }
             list.push(json!({ "at": now(), "after": after }));
             let list = list.split_off(list.len().saturating_sub(FRESH_KEPT));
-            c.execute("UPDATE bot_sessions SET fresh = ?, updated_at = ? WHERE id = ?", params![Value::Array(list).to_string(), now(), s])?;
+            c.execute("UPDATE bot_sessions SET fresh = ?, space = NULL, updated_at = ? WHERE id = ?", params![Value::Array(list).to_string(), now(), s])?;
             Ok(true)
         })?;
         if marked {

@@ -1,4 +1,4 @@
-//! A bot uses its person's GitHub sign-in (docs/code/bots.md §4.5): it lists the repositories the
+//! A bot uses its person's GitHub sign-in (docs/code/bots.md §4.6): it lists the repositories the
 //! person's own authorization of roll's GitHub App reaches, and asks to import one into a roll
 //! code owner the person manages. The authorization is the person's (`github::people`, kept
 //! sealed under their own owner) and is opened only inside roll, on each call, exactly as for the
@@ -11,8 +11,10 @@
 //!   a `github` card in the turn's session ("Connect GitHub so @bot can import repos") that sends
 //!   the person through the browser flow (`POST /v1/code/github/me/authorize {request}`); coming
 //!   back answers the card and queues the bot's next turn ([`resume`]).
-//! - Importing is the person's yes: one `approval` card ("Import acme/shop as ana/shop and give
-//!   @bot write") that, approved in their signed-in session, imports the repository through
+//! - Where it goes is the turn's space (`place.rs`, §4.5): into the turn's own space, importing is
+//!   the person's yes on one `approval` card ("Import acme/shop as ana/shop and give @bot write");
+//!   into the other space, or with no place yet, it's the placement card itself, whose `space:` yes
+//!   imports there. Either yes, in their signed-in session, imports the repository through
 //!   [`Code::create_repo_with`] with their authorization (read again then), gives the bot access at
 //!   most their own level, records a receipt (`repo.imported`) and an audit row naming both, and
 //!   queues the bot's next turn in the new repo ([`approved`]).
@@ -27,7 +29,7 @@ use crate::api::Body;
 use crate::bots::comments::Kept;
 use crate::db::now;
 use crate::github::people::{self, Reach, Signin};
-use crate::model::{Owner, OwnerKind, RepoRow};
+use crate::model::{Owner, RepoRow};
 use crate::webhooks::Promises;
 use crate::{Caller, Code, Error, RepoPermission, Result, names};
 use axum::extract::{Path, Query, State};
@@ -189,7 +191,7 @@ fn card(code: &Code, u: &Using, kind: &str, payload: &Value) -> Result<Value> {
 /// `POST /v1/code/agents/{owner}/bots/{handle}/github/import {repo, installation_id, into?, name?,
 /// level?, visibility?}` → 202 `{status: "awaiting_approval", request}` (the person's card), 202
 /// `{status: "connect_github" | "install_app", reason, request}`, or 200 `{status:
-/// "already_imported", repo}`. Refusals: 403 `beyond_your_rights`, `not_this_owner`, `no_push`.
+/// "already_imported", repo}`. Refusals: 403 `beyond_your_rights`, `personal_bots_off`, `personal_work_off` (§4.5), `no_push`.
 async fn import(State(code): State<Arc<Code>>, caller: Caller, Path((owner, handle)): Path<(String, String)>, Body(b): Body) -> Result<(StatusCode, Json<Value>)> {
     let u = using(&code, &caller, &owner, &handle)?;
     let full = b.get("repo").and_then(Value::as_str).map(str::trim).unwrap_or_default();
@@ -197,11 +199,21 @@ async fn import(State(code): State<Arc<Code>>, caller: Caller, Path((owner, hand
         return Err(Error::Invalid("repo is the GitHub repository, \"owner/name\"".into()));
     };
     let installation_id = b.get("installation_id").and_then(Value::as_u64).ok_or_else(|| Error::Invalid("installation_id is required: the one list_github_repos gives the repository".into()))?;
-    let into = match b.get("into").and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty()) {
-        Some(n) => code.owner_or_404(n)?,
-        None => code.db.owner_by_id(&u.bot.owner_id)?.ok_or_else(|| Error::NotFound("owner".into()))?,
+    // Where it goes: the turn's space unless `into` names another (§4.5).
+    let named = match b.get("into").and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty()) {
+        Some(n) => Some(code.owner_or_404(n)?.id),
+        None => None,
     };
-    may_import_into(&code, &u, &into)?;
+    let place = super::place::of_turn(&code, &u.bot, &u.turn.id)?;
+    let (decision, target) = super::place::decide(&code, &u.bot, &place, named.as_deref())?;
+    let into = match &target {
+        Some(t) => {
+            let o = code.db.owner_by_id(t)?.ok_or_else(|| Error::NotFound("owner".into()))?;
+            may_import_into(&code, &u, &o)?;
+            Some(o)
+        }
+        None => None,
+    };
     let name = names::repo(b.get("name").and_then(Value::as_str).unwrap_or(gh_repo)).map_err(Error::Unprocessable)?;
     let asked = match b.get("level") {
         None | Some(Value::Null) => RepoPermission::Write,
@@ -219,7 +231,9 @@ async fn import(State(code): State<Arc<Code>>, caller: Caller, Path((owner, hand
         let shown = Code::can_read(&u.as_person, &r).then(|| r.full_name());
         return Ok((StatusCode::OK, Json(json!({ "status": "already_imported", "repo": shown }))));
     }
-    if code.db.repo(&into.id, &name)?.is_some() {
+    if let Some(into) = &into
+        && code.db.repo(&into.id, &name)?.is_some()
+    {
         return Err(Error::Coded(409, "name_taken", format!("{}/{name} exists already: pass another name.", into.name)));
     }
     let spec = crate::github::spec(&json!({ "installation_id": installation_id, "owner": gh_owner, "repo": gh_repo }))?;
@@ -234,6 +248,22 @@ async fn import(State(code): State<Arc<Code>>, caller: Caller, Path((owner, hand
         Signin::Ready(Reach::Pushable) => withdraw_connect(&code, &u)?,
     }
     let lvl = level_name(asked);
+    let data = json!({
+        "repo": gh_full, "installation_id": installation_id, "name": name, "level": lvl, "visibility": visibility, "bot": u.bot.id, "person": u.person,
+    });
+    // Into the other space, or with no place yet: the placement card is the person's one yes.
+    let into = match (decision, into) {
+        (super::place::Decision::Here, Some(into)) => into,
+        (_, into) => {
+            let what = format!("{name}, imported from {gh_full} on GitHub");
+            let mut made = data.clone();
+            made["make"] = json!("github_import");
+            made["what"] = json!(what);
+            let me = caller.bot().ok_or(Error::Unauthorized)?;
+            let (_, Json(v)) = super::place::card(&code, me, &place, into.as_ref().map(|o| o.id.as_str()), &what, made)?;
+            return Ok((StatusCode::ACCEPTED, Json(json!({ "status": "awaiting_approval", "request": v["approval"] }))));
+        }
+    };
     let target = format!("{}/{name}", into.name);
     // A bot with Full access reaches every repo of its owner within its person's rights already.
     let title = if u.bot.full_access {
@@ -241,32 +271,25 @@ async fn import(State(code): State<Arc<Code>>, caller: Caller, Path((owner, hand
     } else {
         format!("Import {gh_full} as {target} and give @{} {lvl}", u.bot.handle)
     };
+    let mut data = data;
+    data["for"] = json!(IMPORT);
+    data["into"] = json!(into.id);
     let payload = json!({
         "title": title,
         "body": format!("@{} asks to import it with your GitHub sign-in, then work in it. Nothing happens unless you approve.", u.bot.handle),
         "options": [{ "id": "approve", "label": "Import", "primary": true }, { "id": "decline", "label": "Decline" }],
-        "data": {
-            "for": IMPORT, "repo": gh_full, "installation_id": installation_id, "into": into.id, "name": name, "level": lvl, "visibility": visibility,
-            "bot": u.bot.id, "person": u.person,
-        },
+        "data": data,
     });
     let request = card(&code, &u, "approval", &payload)?;
     Ok((StatusCode::ACCEPTED, Json(json!({ "status": "awaiting_approval", "request": request }))))
 }
 
-/// Whether the turn may import into `into`: the person manages it now, and it's where the bot
-/// works (an org bot: its org; a personal bot: its person's own owner, or an org that takes
-/// personal bots).
+/// Whether the turn may import into `into`: the bot may work in that space at all (who pays across
+/// the line is the org's: `place::may_work_in`, §4.5), and the person manages it now.
 fn may_import_into(code: &Code, u: &Using, into: &Owner) -> Result<()> {
     let handle = &u.bot.handle;
     let person = code.owner_name_of(&u.person);
-    let bot_owner = code.owner_name_of(&u.bot.owner_id);
-    if !u.bot.personal() && into.id != u.bot.owner_id {
-        return Err(refuse("not_this_owner", format!("@{handle} works only in {bot_owner}'s repos: import into {bot_owner}.")));
-    }
-    if u.bot.personal() && into.id != u.bot.owner_id && (into.kind != OwnerKind::Org || !super::credential::owner_settings(code.db.sql(), &into.id)?.personal_bots) {
-        return Err(refuse("not_this_owner", format!("@{handle} is a personal bot, and {} doesn't take personal bots' work.", into.name)));
-    }
+    super::place::may_work_in(code, &u.bot, &into.id)?;
     if !Code::manages(&u.as_person, &into.id) {
         return Err(refuse("beyond_your_rights", format!("@{handle} acts within @{person}'s rights, and @{person} doesn't manage {}, so it can't import there.", into.name)));
     }
@@ -275,13 +298,21 @@ fn may_import_into(code: &Code, u: &Using, into: &Owner) -> Result<()> {
 
 // ── the person's answers ──
 
+/// The import a card asks for: an import card's data, or a placement card's (§4.5) whose make is a
+/// GitHub import. `None` for any other card.
+pub(crate) fn import_data(data: &Value) -> Option<&Value> {
+    match data["for"].as_str() {
+        Some(IMPORT) => Some(data),
+        Some("place") if data["data"]["make"] == "github_import" => Some(&data["data"]),
+        _ => None,
+    }
+}
+
 /// Before an answer to a card of this module is kept: only the person whose sign-in it is
 /// answers it (not an admin for them: their GitHub authorization is theirs to use).
 pub(crate) fn check_answer(code: &Code, caller: &Caller, r: &RequestRow) -> Result<()> {
     let data = &r.payload["data"];
-    if data["for"] != CARD && data["for"] != IMPORT {
-        return Ok(());
-    }
+    let Some(data) = import_data(data).or((data["for"] == CARD).then_some(data)) else { return Ok(()) };
     let person = data["person"].as_str().unwrap_or_default();
     match caller {
         Caller::Owner { id, bot: None, .. } if id == person => Ok(()),
@@ -292,14 +323,18 @@ pub(crate) fn check_answer(code: &Code, caller: &Caller, r: &RequestRow) -> Resu
 /// Inside the answer's write: a connect or install card's answer, or a declined import, is the
 /// bot's next turn (an approved import's is queued once it's done: [`approved`]).
 pub(crate) fn answered_on(code: &Code, c: &Conn<'_>, promised: &mut Promises, r: &RequestRow, repo: Option<&RepoRow>, option: Option<&str>) -> code_sql::Result<Vec<Kept>> {
-    let data = &r.payload["data"];
+    let (data, import) = match import_data(&r.payload["data"]) {
+        Some(d) => (d, true),
+        None => (&r.payload["data"], false),
+    };
     let person = data["person"].as_str().unwrap_or_default();
     let who = code.owner_name_of(person);
-    let message = match (data["for"].as_str(), option) {
-        (Some(IMPORT), Some("approve")) => return Ok(vec![]),
-        (Some(IMPORT), _) => format!("@{who} declined importing {}. Say so in your report, and carry on without it.", data["repo"].as_str().unwrap_or("the repository")),
-        (Some(CARD), Some("decline")) => format!("@{who} chose not to connect GitHub now. Report what you couldn't do without it."),
-        (Some(CARD), _) => format!("@{who} says GitHub is ready. Carry on: list or import what you needed."),
+    let yes = option.is_some_and(|o| o == "approve" || o.starts_with("space:"));
+    let message = match (import, data["for"].as_str(), option) {
+        (true, ..) if yes => return Ok(vec![]),
+        (true, ..) => format!("@{who} declined importing {}. Say so in your report, and carry on without it.", data["repo"].as_str().unwrap_or("the repository")),
+        (false, Some(CARD), Some("decline")) => format!("@{who} chose not to connect GitHub now. Report what you couldn't do without it."),
+        (false, Some(CARD), _) => format!("@{who} says GitHub is ready. Carry on: list or import what you needed."),
         _ => return Ok(vec![]),
     };
     let Some(bot) = data["bot"].as_str().and_then(|b| bot_by_id(code.db.sql(), b).ok().flatten()) else { return Ok(vec![]) };
@@ -403,9 +438,9 @@ fn carry_on(code: &Code, c: &Conn<'_>, promised: &mut Promises, r: &RequestRow, 
 /// most theirs), the receipt and audit row, and the bot's next turn in the new repo. What happened
 /// is the card's `answer.github`: `{repo, level}` or `{error}`. The turn is queued either way, so
 /// the bot reports.
-pub(crate) async fn approved(code: &Arc<Code>, caller: &Caller, r: &RequestRow) -> Value {
-    let data = r.payload["data"].clone();
-    let outcome = match import_now(code, caller, r, &data).await {
+pub(crate) async fn approved(code: &Arc<Code>, caller: &Caller, r: &RequestRow, into: Option<&str>) -> Value {
+    let Some(data) = import_data(&r.payload["data"]).cloned() else { return json!({ "error": "not an import" }) };
+    let outcome = match import_now(code, caller, r, &data, into).await {
         Ok((repo, lvl)) => json!({ "repo": repo.full_name(), "level": lvl }),
         Err(e) => json!({ "error": e.to_string() }),
     };
@@ -433,7 +468,7 @@ pub(crate) async fn approved(code: &Arc<Code>, caller: &Caller, r: &RequestRow) 
 }
 
 /// The import itself (see [`approved`]): the new repo and the level the bot was given.
-async fn import_now(code: &Arc<Code>, caller: &Caller, r: &RequestRow, data: &Value) -> Result<(RepoRow, &'static str)> {
+async fn import_now(code: &Arc<Code>, caller: &Caller, r: &RequestRow, data: &Value, into: Option<&str>) -> Result<(RepoRow, &'static str)> {
     let person = data["person"].as_str().unwrap_or_default();
     let bot = data["bot"].as_str().and_then(|b| bot_by_id(code.db.sql(), b).ok().flatten()).ok_or_else(|| Error::NotFound("the bot is gone".into()))?;
     // What the card's turn could ask is read again now: the switch, whose bot, where it imports.
@@ -443,7 +478,8 @@ async fn import_now(code: &Arc<Code>, caller: &Caller, r: &RequestRow, data: &Va
     if bot.owner_user.as_deref().is_some_and(|u| u != person) {
         return Err(refuse("not_your_signin", format!("@{} isn't @{}'s bot.", bot.handle, code.owner_name_of(person))));
     }
-    let into = code.db.owner_by_id(data["into"].as_str().unwrap_or_default())?.ok_or_else(|| Error::NotFound("the owner to import into is gone".into()))?;
+    let into = into.or(data["into"].as_str()).unwrap_or_default();
+    let into = code.db.owner_by_id(into)?.ok_or_else(|| Error::NotFound("the owner to import into is gone".into()))?;
     let turn = r.turn.as_deref().and_then(|t| turn_by_id(code.db.sql(), t).ok().flatten()).ok_or_else(|| Error::NotFound("the turn that asked is gone".into()))?;
     let as_person = code.person_caller(person)?.ok_or_else(|| Error::NotFound("the person is gone".into()))?;
     let u = Using { bot: bot.clone(), turn, person: person.to_string(), as_person };
@@ -503,6 +539,11 @@ pub(crate) fn import_moved(code: &Code, repo_id: &str) {
 /// dashboard's buttons; null for any other request.
 pub(crate) fn request_github(code: &Code, data: &Value) -> Value {
     let person = || data["person"].as_str().map(|p| code.owner_name_of(p));
+    if data["for"] == "place"
+        && let Some(d) = import_data(data)
+    {
+        return json!({ "action": "import", "reason": null, "owner": d["person"].as_str().map(|p| code.owner_name_of(p)), "repo": d["repo"], "into": null, "name": d["name"], "level": d["level"] });
+    }
     match data["for"].as_str() {
         Some(CARD) => json!({
             "action": data["action"], "reason": data["reason"], "owner": person(), "repo": data["repo"],

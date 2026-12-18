@@ -2548,7 +2548,7 @@ export function createCodeApi(
      * Where to send the browser to authorize the App; the answer also sets the cookie the
      * callback checks (sent with credentials). GitHub comes back to `returnTo` (a dashboard path)
      * with `github=connected`, or `github=error&reason=state|denied|github|sealing`. `request`: a
-     * bot's `github` card the trip answers (docs/code/bots.md §4.5): coming back wakes the bot.
+     * bot's `github` card the trip answers (docs/code/bots.md §4.6): coming back wakes the bot.
      */
     githubAuthorize: (owner: string, returnTo: string, request?: string) =>
       call<{ url: string }>("POST", "/v1/code/github/me/authorize", { owner, return_to: returnTo, ...(request ? { request } : {}) }),
@@ -2556,7 +2556,7 @@ export function createCodeApi(
      * Where to send the browser to install the App, or change what an installation reaches (the
      * same cookie as `githubAuthorize`). GitHub's setup redirect comes back to `returnTo` with
      * `github=installed`, or `github=requested` when an organisation's owners must approve it.
-     * `request`: a bot's card the trip answers (docs/code/bots.md §4.5), as for `githubAuthorize`.
+     * `request`: a bot's card the trip answers (docs/code/bots.md §4.6), as for `githubAuthorize`.
      */
     githubInstall: (owner: string, returnTo: string, request?: string) =>
       call<{ url: string }>("POST", "/v1/code/github/me/install", { owner, return_to: returnTo, ...(request ? { request } : {}) }),

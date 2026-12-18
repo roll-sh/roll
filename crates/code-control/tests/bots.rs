@@ -4263,3 +4263,219 @@ async fn auto_land_waits_for_the_checks_then_lands_as_its_person() {
     }
     assert_eq!(state, "landed");
 }
+
+// ── where things go, and the person's own profile (docs/code/bots.md §4.5, §7.9) ──
+
+/// The `n`th `bot.start` of `@handle` on `home`, whatever its checkout: its prompt and token.
+async fn turn_of(home: &Home, handle: &str, n: usize) -> (String, String) {
+    let deadline = tokio::time::Instant::now() + PATIENCE;
+    loop {
+        let all = home.sent("bot.start");
+        let mine: Vec<&(String, Command)> = all.iter().filter(|c| matches!(&c.1, Command::BotStart { title, .. } if title.starts_with(&format!("@{handle} ")))).collect();
+        if let Some((_, Command::BotStart { prompt, mcp, .. })) = mine.get(n - 1).copied() {
+            return (prompt.clone(), mcp.headers["Authorization"].strip_prefix("Bearer ").unwrap().to_string());
+        }
+        assert!(tokio::time::Instant::now() < deadline, "no bot.start #{n} for @{handle}: {all:?}");
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+}
+
+/// A tool of roll code's MCP server, called with a turn's token: (whether it failed, its answer or
+/// its error's text).
+async fn turn_tool(a: &App, token: &str, name: &str, args: Value) -> (bool, Value) {
+    let r = mcp_call(a, token, name, args).await;
+    match r["isError"] == true {
+        true => (true, r["content"][0]["text"].clone()),
+        false => (false, r["structuredContent"].clone()),
+    }
+}
+
+impl World {
+    /// Ana's own bot `helper`, on her own machine (connected here).
+    async fn helper(&self, url: &str) -> Home {
+        let ana = Home::connect(self, url, "ana").await;
+        let body = json!({ "handle": "helper", "provider": "claude", "home": { "kind": "machine", "id": ana.machine } });
+        let (s, v) = self.as_person("ana", "POST", "/v1/code/agents/ana/bots", Some(body)).await;
+        assert_eq!((s, v["personal"].as_bool()), (StatusCode::CREATED, Some(true)), "{v}");
+        ana
+    }
+
+    /// `who` answers a bot's request of `owner`'s bot with `option`.
+    async fn answer(&self, who: &str, owner: &str, id: &Value, option: &str) -> (StatusCode, Value) {
+        self.as_person(who, "POST", &format!("/v1/code/agents/{owner}/bots/requests/{}/answer", id.as_str().unwrap()), Some(json!({ "option": option }))).await
+    }
+
+    fn repo_exists(&self, full: &str) -> bool {
+        let (o, n) = full.split_once('/').unwrap();
+        self.a.code.find_repo(o, n).is_ok()
+    }
+}
+
+/// §4.5: a bot's new things go where its turn works, unasked: an org bot's turn on the org's change
+/// makes them in the org; a person's own bot in their chat, in their own space. The bot can then
+/// work in what it made, and the prompt says where it is.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_bots_new_things_go_where_its_turn_works() {
+    let w = world().await;
+    w.a.code.automations.set_tick(std::time::Duration::from_millis(50));
+    let url = w.a.serve().await;
+    let home = Home::start(&w, &url).await;
+    w.admin("ana", true);
+    w.mention("ana", "@rev set up a tools repo").await;
+    let (prompt, token) = turn_of(&home, "rev", 1).await;
+    assert!(prompt.contains("## Where you are") && prompt.contains("You're working in acme's space (an org)"), "{prompt}");
+    let (failed, repo) = turn_tool(&w.a, &token, "create_repo", json!({ "name": "tools", "visibility": "private" })).await;
+    assert!(!failed && repo["full_name"] == "acme/tools", "{repo}");
+    let (_, access) = w.a.req("GET", "/v1/code/agents/acme/bots/rev/access", None, A).await;
+    assert!(access.as_array().unwrap().iter().any(|a| a["repo"] == "acme/tools" && a["level"] == "write"), "the bot works in what it made: {access}");
+    // Ana's own bot, in her chat with it: her own space.
+    let ana = w.helper(&url).await;
+    w.as_person("ana", "POST", "/v1/code/agents/ana/bots/helper/chat", Some(json!({ "message": "make me a scratch repo", "key": "h1" }))).await;
+    let (prompt, token) = turn_of(&ana, "helper", 1).await;
+    assert!(prompt.contains("You're working in @ana's own space"), "{prompt}");
+    let (failed, repo) = turn_tool(&w.a, &token, "create_repo", json!({ "name": "scratch" })).await;
+    assert!(!failed && repo["full_name"] == "ana/scratch", "{repo}");
+}
+
+/// §4.5: nothing crosses between a person's own space and an org's without the person's yes: the
+/// bot naming the other side, or an org bot's chat with no place yet, is a card, made as the person
+/// only on their answer; and who pays across the line is the org's (`personal_bots`,
+/// `personal_work`), refused before any card.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn crossing_into_another_space_is_the_persons_yes() {
+    let w = world().await;
+    w.a.code.automations.set_tick(std::time::Duration::from_millis(50));
+    let url = w.a.serve().await;
+    let home = Home::start(&w, &url).await;
+    w.admin("ana", true);
+    let ana = w.helper(&url).await;
+    w.as_person("ana", "POST", "/v1/code/agents/ana/bots/helper/chat", Some(json!({ "message": "put a shared repo in acme", "key": "h1" }))).await;
+    let (_, token) = turn_of(&ana, "helper", 1).await;
+    let (failed, card) = turn_tool(&w.a, &token, "create_repo", json!({ "owner": "acme", "name": "shared" })).await;
+    let options: Vec<&str> = card["approval"]["options"].as_array().unwrap().iter().map(|o| o["id"].as_str().unwrap()).collect();
+    assert!(!failed && options == ["space:acme", "decline"] && card["approval"]["place"]["ask"] == false, "{card}");
+    assert!(!w.repo_exists("acme/shared"), "nothing until Ana says so");
+    let (_, other) = turn_tool(&w.a, &token, "create_repo", json!({ "owner": "acme", "name": "nope" })).await;
+    assert_eq!(w.answer("ana", "ana", &other["approval"]["id"], "decline").await.0, StatusCode::OK);
+    assert!(!w.repo_exists("acme/nope"), "declined");
+    let (s, v) = w.answer("ana", "ana", &card["approval"]["id"], "space:acme").await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    assert!(w.repo_exists("acme/shared"), "made as Ana, on her yes");
+    // An org that doesn't take members' bots: refused, never a card.
+    w.a.req("PUT", "/v1/code/agents/acme/bots/settings", Some(json!({ "personal_bots": false })), A).await;
+    let (failed, e) = turn_tool(&w.a, &token, "create_repo", json!({ "owner": "acme", "name": "later" })).await;
+    assert!(failed && e.as_str().unwrap().contains("doesn't let members' own bots"), "{e}");
+    // acme's bot in Ana's own space: refused while acme keeps its bots to its own work.
+    w.mention("ana", "@rev make me a notes repo").await;
+    let (_, token) = turn_of(&home, "rev", 1).await;
+    let (failed, e) = turn_tool(&w.a, &token, "create_repo", json!({ "owner": "ana", "name": "mine" })).await;
+    assert!(failed && e.as_str().unwrap().contains("doesn't use its bots for members' own work"), "{e}");
+    // Once acme allows it, an acme chat with no repo has two places: the first make asks where, and
+    // the answer is the chat's from then on.
+    let (s, v) = w.a.req("PUT", "/v1/code/agents/acme/bots/settings", Some(json!({ "personal_work": true })), A).await;
+    assert_eq!((s, v["personal_work"].as_bool()), (StatusCode::OK, Some(true)), "{v}");
+    w.a.req("PUT", "/v1/code/agents/acme/bots/rev/access", Some(json!([])), A).await;
+    w.say("ana", "start a reading list repo", "c1").await;
+    let (prompt, token) = turn_of(&home, "rev", 2).await;
+    assert!(prompt.contains("This chat has no place yet") && prompt.contains("@ana's own space or acme's space (an org)"), "{prompt}");
+    let (_, card) = turn_tool(&w.a, &token, "create_repo", json!({ "name": "reading" })).await;
+    let options: Vec<&str> = card["approval"]["options"].as_array().unwrap().iter().map(|o| o["id"].as_str().unwrap()).collect();
+    assert_eq!((options, card["approval"]["place"]["ask"].as_bool()), (vec!["space:ana", "space:acme", "decline"], Some(true)), "{card}");
+    assert_eq!(w.answer("ana", "acme", &card["approval"]["id"], "space:ana").await.0, StatusCode::OK);
+    assert!(w.repo_exists("ana/reading"));
+    let (_, chat) = w.as_person("ana", "GET", "/v1/code/agents/acme/bots/rev/chat", None).await;
+    assert_eq!(chat["space"], json!({ "kind": "personal", "owner": "ana" }), "{chat}");
+    let (failed, repo) = turn_tool(&w.a, &token, "create_repo", json!({ "name": "more" })).await;
+    assert!(!failed && repo["full_name"] == "ana/more", "the chat's place now: {repo}");
+}
+
+/// §7.9: a person's profile is theirs: their bot saves to it only in their own chat (a receipt they
+/// alone undo, nothing in the org's audit log), a secret is a card with no value in it, and no other
+/// member, org admin or the operator reads it; leaving the org leaves it as it is.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_persons_profile_is_theirs_alone() {
+    let w = world().await;
+    w.a.code.automations.set_tick(std::time::Duration::from_millis(50));
+    let url = w.a.serve().await;
+    let home = Home::start(&w, &url).await;
+    w.say("ana", "remember I prefer pnpm, and keep a note: release on Fridays", "p1").await;
+    let (prompt, token) = turn_of(&home, "rev", 1).await;
+    assert!(prompt.contains("## @ana's profile") && prompt.contains("save_to_profile"), "{prompt}");
+    let save = |args: Value| {
+        let (w, token) = (&w, token.clone());
+        async move {
+            let mut args = args;
+            args["owner"] = json!("acme");
+            args["bot"] = json!("rev");
+            turn_tool(&w.a, &token, "save_to_profile", args).await
+        }
+    };
+    let (failed, saved) = save(json!({ "kind": "preference", "text": "I prefer pnpm" })).await;
+    assert!(!failed && saved["status"] == "saved" && saved["entry"]["source"]["bot"] == "acme/rev", "{saved}");
+    save(json!({ "kind": "note", "text": "release on Fridays" })).await;
+    let (failed, secret) = save(json!({ "kind": "secret", "name": "OPENAI_API_KEY" })).await;
+    assert!(!failed && secret["status"] == "waiting_on_person" && secret["approval"]["profile_secret"]["name"] == "OPENAI_API_KEY", "{secret}");
+    let (failed, e) = save(json!({ "kind": "secret", "name": "K", "text": "sk-1" })).await;
+    assert!(failed && e.as_str().unwrap().contains("never goes through a bot"), "{e}");
+    let (_, mine) = w.as_person("ana", "GET", "/v1/code/me/profile", None).await;
+    assert_eq!((mine["preferences"][0]["text"].as_str(), mine["notes"][0]["text"].as_str(), mine["other_bots"].as_bool()), (Some("I prefer pnpm"), Some("release on Fridays"), Some(true)), "{mine}");
+    // Nobody else: another member, an org admin (as a person, and with the bot's route), the operator.
+    w.admin("bo", true);
+    assert_eq!(w.as_person("bo", "GET", "/v1/code/me/profile", None).await.1, json!({ "preferences": [], "notes": [], "other_bots": true }));
+    let (s, e) = w.as_person("bo", "GET", "/v1/code/agents/acme/bots/rev/profile", None).await;
+    assert_eq!((s, e["code"].as_str()), (StatusCode::FORBIDDEN, Some("not_a_turn")), "{e}");
+    assert_eq!(w.a.req("GET", "/v1/code/agents/acme/bots/rev/profile", None, A).await.0, StatusCode::FORBIDDEN);
+    assert_eq!(w.a.req("GET", "/v1/code/me/profile", None, A).await.0, StatusCode::NOT_FOUND);
+    let (_, audit) = w.a.req("GET", "/v1/code/agents/acme/bots/audit", None, A).await;
+    assert!(!audit.to_string().contains("profile") && !audit.to_string().contains("pnpm"), "the org's audit log knows nothing of what she saved: {audit}");
+    // The receipt is Ana's to undo, not an admin's.
+    let v = w.chat_with_until("ana", "rev", "two receipts", |v| v["turns"][0]["actions"].as_array().is_some_and(|a| a.len() == 2)).await;
+    let first = &v["turns"][0]["actions"][0];
+    assert_eq!((first["kind"].as_str(), first["text"].as_str()), (Some("profile.saved"), Some("Saved a preference to your profile")), "{first}");
+    let undo = format!("/v1/code/agents/acme/bots/rev/actions/{}/undo", first["id"].as_str().unwrap());
+    assert_eq!(w.as_person("bo", "POST", &undo, None).await.0, StatusCode::NOT_FOUND, "an admin doesn't undo Ana's profile");
+    assert_eq!(w.as_person("ana", "POST", &undo, None).await.0, StatusCode::OK);
+    assert_eq!(w.as_person("ana", "GET", "/v1/code/me/profile", None).await.1["preferences"], json!([]));
+    // Outside her own chat (a mention on a change), the bot writes nothing of hers.
+    w.mention("ana", "@rev and remember I like short PRs").await;
+    let (_, token) = turn_of(&home, "rev", 2).await;
+    let (failed, e) = turn_tool(&w.a, &token, "save_to_profile", json!({ "owner": "acme", "bot": "rev", "kind": "preference", "text": "short PRs" })).await;
+    assert!(failed && e.as_str().unwrap().contains("only in @ana's own chat"), "{e}");
+    // Leaving acme leaves her profile as it was.
+    w.reach.by_user.lock().unwrap().remove("usr_ana");
+    assert_eq!(w.as_person("ana", "GET", "/v1/code/me/profile", None).await.1["notes"][0]["text"].as_str(), Some("release on Fridays"));
+}
+
+/// §7.9: a person's preferences reach the turns they're the principal of, and nobody else's; with
+/// `other_bots` off, only their own bots read them.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn preferences_reach_their_persons_turns_and_nobody_elses() {
+    let w = world().await;
+    w.a.code.automations.set_tick(std::time::Duration::from_millis(50));
+    let url = w.a.serve().await;
+    let home = Home::start(&w, &url).await;
+    w.set("bo", RepoPermission::Write);
+    let (s, v) = w.as_person("ana", "POST", "/v1/code/me/profile", Some(json!({ "kind": "preference", "text": "Use pnpm, never npm." }))).await;
+    assert_eq!(s, StatusCode::CREATED, "{v}");
+    let (_, first) = w.mention("ana", "@rev add the lint step").await;
+    let (prompt, token) = turn_of(&home, "rev", 1).await;
+    assert!(prompt.contains("## @ana's preferences") && prompt.contains("Use pnpm, never npm."), "{prompt}");
+    let (_, second) = w.mention("bo", "@rev add the lint step").await;
+    let (prompt, token2) = turn_of(&home, "rev", 2).await;
+    assert!(!prompt.contains("pnpm") && !prompt.contains("@ana's preferences"), "Bo's turn: {prompt}");
+    // Both done, so the plan has room for the next.
+    for (n, (session, token)) in [(first, token), (second, token2)].into_iter().enumerate() {
+        assert_eq!(w.report(&session, &token, json!({ "status": "done", "summary": "ok" })).await, StatusCode::NO_CONTENT);
+        home.finish(&format!("thr_bot{}", n + 1), 1, "completed");
+    }
+    // Kept from bots that aren't hers: acme's bot no longer reads them, her own still does.
+    let (s, v) = w.as_person("ana", "PUT", "/v1/code/me/profile/settings", Some(json!({ "other_bots": false }))).await;
+    assert_eq!((s, v["other_bots"].as_bool()), (StatusCode::OK, Some(false)), "{v}");
+    w.mention("ana", "@rev and the format step").await;
+    let (prompt, _) = turn_of(&home, "rev", 3).await;
+    assert!(!prompt.contains("pnpm"), "{prompt}");
+    let ana = w.helper(&url).await;
+    w.as_person("ana", "POST", "/v1/code/agents/ana/bots/helper/chat", Some(json!({ "message": "which package manager?", "key": "h1" }))).await;
+    let (prompt, _) = turn_of(&ana, "helper", 1).await;
+    assert!(prompt.contains("Use pnpm, never npm."), "her own bot: {prompt}");
+}

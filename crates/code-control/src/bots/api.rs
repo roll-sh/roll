@@ -54,6 +54,7 @@ pub(crate) fn routes() -> Router<Arc<Code>> {
         .merge(super::goals::routes())
         .merge(super::memory::routes())
         .merge(super::pool::routes())
+        .merge(super::profile::routes())
         .merge(super::github::routes())
         .merge(super::requests::routes())
         .merge(super::schedules::routes())
@@ -598,6 +599,9 @@ fn session_page_json(code: &Code, caller: &Caller, b: &BotRow, s: &SessionRow, p
         v["fresh"] = parse_json(&s.fresh, json!([]));
         v["read_at"] = json!(s.read_at);
         v["summary"] = chat_summary(code, s)?;
+        // Where its things go, once its person said (§4.5).
+        let space: Option<String> = code.db.sql().query_row("SELECT space FROM bot_sessions WHERE id = ?", [s.id.as_str()], |r| r.get(0)).optional()?.flatten();
+        v["space"] = super::place::session_space(code, space.as_deref());
     }
     Ok(Some(v))
 }

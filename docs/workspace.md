@@ -66,6 +66,15 @@ roll code's secret lookups and roll previews all ask `trusts`.
 - With the system database (`ROLL_SYSTEM_DATABASE`), the data is Postgres, in the schema `workspace`.
   Nodes share it without leases, because every read-then-write is one `code_sql` write transaction.
 
+### A person's own space and their orgs
+
+A person's projects (namespace their `usr_…`) are their own space; an org's are the org's. A bot
+puts what it makes in the space its turn works in (the subject's, the chat's chosen place, or a
+personal bot's person's own) and asks its person, with a card, before making anything on the other
+side (docs/code/bots.md §4.5): a canvas or a grant proves nothing about which side a resource
+belongs to, so nothing moves across without the person's yes. A person's `profile` project holds
+the secrets of their own profile (docs/secrets.md, "Secrets"; docs/code/bots.md §7.9).
+
 ### Repositories
 
 A repository is part of its project, like a database: the dashboard has no page where one is made

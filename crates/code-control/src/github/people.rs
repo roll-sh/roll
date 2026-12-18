@@ -17,7 +17,7 @@
 //!   where to go back to. A token is only ever kept from a callback carrying roll's state.
 //! - None of these routes names a repo: any node answers (control.db is shared).
 //! - A bot's turn uses its person's authorization through [`list_for`] and [`reach`]
-//!   (docs/code/bots.md §4.5, `bots/github.rs`): read on that call, never handed to the bot. A
+//!   (docs/code/bots.md §4.6, `bots/github.rs`): read on that call, never handed to the bot. A
 //!   trip a bot's card started carries the card's id (`request`), and the callback resumes the bot.
 
 use crate::{Caller, Code, Error, Result, hash_token};
@@ -321,7 +321,7 @@ fn redirect_uri(code: &Code) -> String {
 
 /// A trip to GitHub for the owner the body names: a single-use state bound to the owner, the
 /// dashboard path to go back to, and the browser (whose cookie value is the second half).
-/// The trip's state and the browser's half. `request`: a bot's card the trip answers (§4.5 of
+/// The trip's state and the browser's half. `request`: a bot's card the trip answers (§4.6 of
 /// docs/code/bots.md), open and for this owner's own person, checked here.
 fn begin(code: &Code, caller: &Caller, body: &Value) -> Result<(String, String)> {
     let o = managed(code, caller, body.get("owner").and_then(Value::as_str))?;
@@ -658,7 +658,7 @@ impl<T> Signin<T> {
 }
 
 /// `GET …/me/repos`' answer for the authorization kept under `auth_owner` (a person's own owner,
-/// for a bot's turn: docs/code/bots.md §4.5), read with it on this call. 404 when people can't
+/// for a bot's turn: docs/code/bots.md §4.6), read with it on this call. 404 when people can't
 /// authorize here.
 pub(crate) async fn list_for(code: &Code, auth_owner: &str, q: Option<&str>) -> Result<Signin<Value>> {
     let hub = hub(code)?;
