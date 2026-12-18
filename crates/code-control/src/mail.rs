@@ -278,7 +278,7 @@ impl Code {
                 else {
                     return Ok(None);
                 };
-                let link = format!("{web}/{repo}/releases/tag/{}", tag.split('/').map(|s| urlencoding(s)).collect::<Vec<_>>().join("/"));
+                let link = format!("{web}/{repo}/releases/tag/{}", tag.split('/').map(urlencoding).collect::<Vec<_>>().join("/"));
                 ("release", tag.clone(), if name.is_empty() { tag } else { name }, link)
             }
             kind => {
