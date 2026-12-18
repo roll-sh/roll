@@ -901,5 +901,24 @@
         "kind": "chat"
       }
     }
+  },
+  {
+    "type": "profile",
+    "profile": {
+      "notes": [],
+      "other_bots": true,
+      "preferences": [
+        {
+          "created_at": 1700000000,
+          "id": "ppf_1",
+          "kind": "preference",
+          "source": {
+            "kind": "person"
+          },
+          "text": "I prefer pnpm",
+          "updated_at": 1700000000
+        }
+      ]
+    }
   }
 ]

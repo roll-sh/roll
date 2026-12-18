@@ -106,6 +106,7 @@ function Row({ env, row: r, onDone }: { env: Environment; row: LastingAccess; on
               <span title="Made before approved reveals were turned on here, or while they were off: no one approved it">no approval</span>
             )}
           </div>
+          {r.problem && <div className="text-[11.5px] text-danger">{r.problem}</div>}
         </div>
         {action && (
           <button type="button" className={ghost} disabled={busy} onClick={act}>
