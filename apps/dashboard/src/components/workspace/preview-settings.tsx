@@ -1,6 +1,7 @@
 import { AlertTriangle, KeyRound, Plus, X } from "lucide-react";
 import { useEffect, useId, useState, type ReactNode, type TextareaHTMLAttributes } from "react";
 import { GITHUB_ACTIONS_ISSUER, isProduction, issuerForm, issuerRules, parseRelations, parseRouteBudgets, parseSubset, PREVIEW_OIDC_AUDIENCE, previewsApi, relationLines, routeBudgetLines, subsetEstimateLine, subsetLines, unmaskedNote, type IssuerRow, type MaskSuggestion, type MaskSuggestions, type PageState, type PreviewBypass, type PreviewHook, type PreviewJob, type PreviewSettings, type Relation, type ResourceRule, type SettingsPatch, type SubsetEstimate, type SubsetRule } from "@/lib/previews-api";
+import { askOf, type RevealAsk } from "@/lib/reveal-ask";
 import { ApiError, ROLL_API } from "@/lib/roll-api";
 import { keepable } from "@/lib/secret-names";
 import { needsApproval, secretsApi } from "@/lib/secrets-api";
@@ -9,6 +10,7 @@ import { KIND_LABEL, resourceKey } from "@/lib/workspace-resources";
 import { Dialog } from "../agents/ui/dialog";
 import { errorText } from "./previews-common";
 import { Flows } from "./preview-flows";
+import { LastingAsks } from "./preview-lasting";
 import { SeedBase, type SeedBaseSaid } from "./preview-seed-base";
 import { SuggestPreview } from "./preview-suggest";
 import { Connecting, enterSubmits, Switch } from "../ui";
@@ -73,6 +75,8 @@ export function PreviewSettingsDialog({
   // What roll said about the saved seed.base: kept here, so the form a save leaves open starts
   // again on the rules as saved, with it beside the switch.
   const [seedBase, setSeedBase] = useState<SeedBaseSaid | null>(null);
+  // What the rules wait on in roll secrets, kept here too: a save can start the form again.
+  const [asks, setAsks] = useState<RevealAsk[]>([]);
   return (
     <Dialog
       open={open}
@@ -80,6 +84,7 @@ export function PreviewSettingsDialog({
       onExited={() => {
         setKey((k) => k + 1);
         setSeedBase(null);
+        setAsks([]);
       }}
       title="Preview rules"
       lead="Which pull requests get a preview, how their data is branched, and when they sleep and go."
@@ -95,6 +100,8 @@ export function PreviewSettingsDialog({
           onDone={onClose}
           onSaved={onSaved}
           seedBase={seedBase}
+          asks={asks}
+          onAsks={setAsks}
           onSeedBase={(said) => {
             setSeedBase(said);
             if (said.saved) setKey((k) => k + 1);
@@ -130,6 +137,8 @@ function Form({
   onSaved,
   seedBase,
   onSeedBase,
+  asks,
+  onAsks,
 }: {
   projectId: string;
   resources: PlacedResource[];
@@ -138,6 +147,9 @@ function Form({
   onDone: () => void;
   onSaved: (s: PreviewSettings) => void;
   seedBase: SeedBaseSaid | null;
+  /** The lasting approvals the rules wait on in roll secrets (`LastingAsks`). */
+  asks: RevealAsk[];
+  onAsks: (asks: RevealAsk[]) => void;
   onSeedBase: (said: SeedBaseSaid) => void;
 }) {
   const [s, setS] = useState(saved);
@@ -293,6 +305,9 @@ function Form({
     try {
       const rules = await previewsApi.putSettings(projectId, patch);
       onSaved(rules);
+      // Rules saved that still wait on a lasting approval: said with Ask, and the form stays open.
+      const needed = (rules.lasting_needed ?? []).map((lasting): RevealAsk => ({ project: projectId, env: lasting.environment, path: "/", lasting }));
+      onAsks(needed);
       // A save of the seed or of what its base depends on, with seed.base on: roll says what would
       // stop it, said beside the switch in the form left open on the rules as saved. Nothing to
       // say closes it, as any other save does (the rules say it again when they're opened).
@@ -304,8 +319,11 @@ function Form({
           )
         : null;
       if (said) onSeedBase(said);
-      else onDone();
+      else if (!needed.length) onDone();
     } catch (e) {
+      // A rule that waits on a lasting approval: what to ask for, beside roll's words.
+      const ask = e instanceof ApiError && e.status === 403 ? askOf(`/v1/previews/projects/${encodeURIComponent(projectId)}/settings`, e.body, projectId) : null;
+      onAsks(ask?.lasting ? [ask] : []);
       setError(errorText(e));
     } finally {
       setBusy(false);
@@ -916,6 +934,7 @@ function Form({
         )}
       </Section>
 
+      <LastingAsks page={projectId} asks={asks} />
       {error && !issuersError && <p className="rounded-lg border border-danger/40 bg-danger/10 px-3 py-2 text-[12px] text-danger">{error}</p>}
       <div className="flex justify-end gap-2">
         <button type="button" onClick={onDone} className="h-8 rounded-lg px-3 text-[12.5px] text-muted hover:bg-fg/[0.05] hover:text-fg">
