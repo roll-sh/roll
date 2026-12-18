@@ -420,7 +420,7 @@ pub(crate) fn request_json(code: &Code, r: &RequestRow) -> Value {
     let sandbox = (p["data"]["for"] == "sandbox").then(|| p["data"]["operation"]["action"].clone());
     let platform = (p["data"]["for"] == "platform").then(|| {
         let d = &p["data"];
-        json!({ "approval": d["approval"], "tool": d["tool"], "product": d["product"], "action": d["action"], "resource": d["resource"] })
+        json!({ "approval": d["approval"], "tool": d["tool"], "product": d["product"], "action": d["action"], "resource": d["resource"], "outside": d["outside"] == true })
     });
     let answer = r.answer.as_ref().map(|a| {
         let mut v = json!({ "option": a["option"], "text": a["text"] });

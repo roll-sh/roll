@@ -473,6 +473,8 @@ export interface PlatformAsk {
   product: string;
   action: string;
   resource: string | null;
+  /** The turn holds outside text (the flow guard asked, or it read an outsider's words): the card says so, since its words may be a stranger's. */
+  outside: boolean;
 }
 export type RequestKind = "question" | "approval" | "plan" | "approve_run" | "access" | "credential" | "review_ready" | "blocked";
 export interface BotRequest {

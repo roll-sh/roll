@@ -4356,7 +4356,7 @@ async fn a_turn_reaches_rolls_platform_within_its_person() {
     let card = v["requests"].as_array().unwrap().iter().find(|r| r["state"] == "open").unwrap().clone();
     assert!(card["title"].as_str().unwrap().starts_with("@rev asks to: delete redis rds_1"), "{card}");
     assert!(card["body"].as_str().unwrap().contains("What it sends") && card["body"].as_str().unwrap().contains("\"database\": \"rds_1\""), "{card}");
-    assert_eq!(card["platform"]["approval"], "apr_1", "{card}");
+    assert_eq!((&card["platform"]["approval"], &card["platform"]["outside"]), (&json!("apr_1"), &json!(false)), "{card}");
     let answer = format!("/v1/code/agents/acme/bots/requests/{}/answer", card["id"].as_str().unwrap());
     assert_eq!(w.a.req("POST", &answer, Some(json!({ "option": "approve" })), Some(&token)).await.0, StatusCode::FORBIDDEN, "a bot answers nothing");
     let (s, a) = w.as_person("ana", "POST", &answer, Some(json!({ "option": "approve" }))).await;
@@ -4398,6 +4398,11 @@ async fn a_turn_reaches_rolls_platform_within_its_person() {
     assert!(!now_rules.to_string().contains("unprotected"), "no deploy without asking: {now_rules}");
     let refused = mcp_call(&w.a, &token, "delete_bot", json!({ "owner": "acme", "bot": "rev" })).await;
     assert!(refused.to_string().contains("postgres_query, data from the user's systems"), "{refused}");
+    // Its next card says a stranger's words may be behind it.
+    w.a.code.platform_asked(&json!({ "id": "apr_3", "grant_id": grant, "summary": "write redis rds_1", "product": "redis", "action": "write", "expires_at": (code_control::db::now() + 600) * 1000 }));
+    let v = w.chat_until("ana", "the outside card", |v| v["requests"].as_array().is_some_and(|l| l.iter().any(|r| r["platform"]["approval"] == "apr_3"))).await;
+    let card = v["requests"].as_array().unwrap().iter().find(|r| r["platform"]["approval"] == "apr_3").unwrap().clone();
+    assert_eq!(card["platform"]["outside"], true, "{card}");
 
     // The grants end with the turn; one roll-access couldn't retire then, the sweep retires later.
     p.retire_fails.store(true, Ordering::SeqCst);

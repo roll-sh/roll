@@ -561,7 +561,11 @@ impl Code {
     /// else's approval is no bot's.
     pub fn platform_asked(self: &Arc<Self>, approval: &Value) {
         let (Some(id), Some(grant)) = (approval["id"].as_str(), approval["grant_id"].as_str()) else { return };
-        let Some((turn, session, bot_id, _)) = turn_of(self, grant) else { return };
+        let Some((turn, session, bot_id, distrusted)) = turn_of(self, grant) else { return };
+        // Whether the turn holds outside text (§5.14): the flow guard asked, or its grant was
+        // narrowed, or its untrusted mark is live. The card says so: the person weighs a yes to
+        // words a stranger may have put in the bot's mouth.
+        let outside = approval["flow"].is_string() || distrusted || self.platform.get().is_some_and(|p| p.marks(grant).0.is_some());
         let Ok(Some(t)) = super::turn::turn_by_id(self.db.sql(), &turn) else { return };
         let Ok(Some(bot)) = super::bot_by_id(self.db.sql(), &bot_id) else { return };
         let summary = approval["summary"].as_str().unwrap_or_default();
@@ -588,7 +592,7 @@ impl Code {
             "title": format!("@{} asks to: {}", bot.handle, super::turn::first_line(summary, 150)),
             "body": body.join("\n\n"),
             "options": [{ "id": "approve", "label": "Approve", "primary": true }, { "id": "decline", "label": "Decline" }],
-            "data": { "for": "platform", "approval": id, "tool": approval["tool"], "product": approval["product"], "action": approval["action"], "resource": approval["resource"] },
+            "data": { "for": "platform", "approval": id, "tool": approval["tool"], "product": approval["product"], "action": approval["action"], "resource": approval["resource"], "outside": outside },
         });
         if let Some((to, _)) = &crossing {
             let own = to.as_deref() == Some(t.principal.as_str());

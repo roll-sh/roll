@@ -1390,7 +1390,9 @@ nothing.
 answers `approval_pending` with the approval. The card shows what the call is bound to: its summary,
 why the flow guard asked (when it did), and the request's body as an approval leaves roll
 (`roll_access::outward`, as a chat card's: secrets redacted, and a field that can hold a value only
-as its length), fenced as the bot's words. roll-access tells roll code of every new approval
+as its length), fenced as the bot's words. `data.outside` (`BotRequest.platform.outside`) says
+the turn holds outside text (the approval's `flow`, a narrowed grant, or its live `untrusted`
+mark), so the card can say a stranger's words may be behind the ask. roll-access tells roll code of every new approval
 (`GrantEvents::asked`, beside the mail and the chat post); the one whose grant is a turn's opens a
 request in the turn's session (`bot_requests`, kind `approval`, `data.for = "platform"`,
 `data.approval = "apr_…"`, for the turn's person, its deadline the approval's own, `decline` on
