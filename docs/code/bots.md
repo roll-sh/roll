@@ -802,11 +802,19 @@ own. All of it is `crates/code-control/src/bots/place.rs`.
 | --- | --- | --- |
 | on a change or an issue | the subject's repo's owner (an org's change: the org; a person's repo: that person) | `subject` |
 | a chat whose person answered a "where" card | what they answered (`bot_sessions.space`; Start fresh clears it, and a "where" card from before a fresh start doesn't set it) | `chosen` |
-| a personal bot's chat | the person it works for: their own space, whatever checkout the chat picked (with full access it may be an org's repo, which is no choice of theirs) | `personal_bot` |
-| an org bot's chat with a repo | that repo's owner (its own org) | `repo` |
-| an org bot's unattended work with none (a routine) | the org | `unattended` |
-| an org bot's chat with none, where only one place is allowed | that place (with `personal_work` off: the org) | `only_place` |
-| an org bot's chat with none, both allowed | nothing: the first thing it makes asks | `ask` |
+| a personal bot's chat | the person it works for: their own space | `personal_bot` |
+| an org bot's unattended work (a routine) | the org | `unattended` |
+| an org bot's chat, where only one place is allowed | that place (with `personal_work` off: the org) | `only_place` |
+| an org bot's chat, both allowed | nothing: the first thing it makes asks | `ask` |
+
+**The space first, then the repo.** A chat's repo never decides its space. Its checkout is picked
+within its space (`sessions::chat_repo`: the chosen place, else a personal bot's person's own space,
+else the org bot's own org), and a chat whose space has no repo the bot reaches runs with none,
+never in a repo of another owner's. A bot with Full access (the default since #2961) reaches its
+person's orgs too, so without this a personal bot's chat would quietly move into an org's space. An
+org's repo comes into a person's chat only through a placement card or a subject (a change or an
+issue); a repo pinned on one turn (a carry-on after a GitHub import) is that turn's only and never
+moves the chat's space.
 
 **Where a bot may make anything at all**: the person's own space, an org bot's own org, or for a
 personal bot an org its person is in now. Never another org (403 `not_your_space`), whoever says so.

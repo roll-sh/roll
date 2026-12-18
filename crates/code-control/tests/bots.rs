@@ -4369,7 +4369,9 @@ async fn a_bots_new_things_go_where_its_turn_works() {
     let ana = w.helper(&url).await;
     w.as_person("ana", "POST", "/v1/code/agents/ana/bots/helper/chat", Some(json!({ "message": "make me a scratch repo", "key": "h1" }))).await;
     let (prompt, token) = turn_of(&ana, "helper", 1).await;
-    assert!(prompt.contains("You're working in @ana's own space"), "{prompt}");
+    // Full access (its default) reaches acme's repos through Ana, but her chat stays her own: its
+    // checkout is one of her repos.
+    assert!(prompt.contains("You're working in @ana's own space") && prompt.contains("ana/notes") && !prompt.contains("acme/infra"), "{prompt}");
     let (failed, repo) = turn_tool(&w.a, &token, "create_repo", json!({ "name": "scratch" })).await;
     assert!(!failed && repo["full_name"] == "ana/scratch", "{repo}");
 }
@@ -4417,7 +4419,6 @@ async fn crossing_into_another_space_is_the_persons_yes() {
     // answer is the chat's from then on, and acme's bot keeps no access to Ana's repos.
     let (s, v) = w.a.req("PUT", "/v1/code/agents/acme/bots/settings", Some(json!({ "personal_work": true })), A).await;
     assert_eq!((s, v["personal_work"].as_bool()), (StatusCode::OK, Some(true)), "{v}");
-    w.a.req("PUT", "/v1/code/agents/acme/bots/rev/access", Some(json!([])), A).await;
     w.say("ana", "start a reading list repo", "c1").await;
     let (prompt, token) = turn_of(&home, "rev", 2).await;
     assert!(prompt.contains("This chat has no place yet") && prompt.contains("@ana's own space or acme's space (an org)"), "{prompt}");

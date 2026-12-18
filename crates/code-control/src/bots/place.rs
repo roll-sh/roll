@@ -4,11 +4,11 @@
 //!
 //! 1. a turn on a change or an issue: the subject's repo's owner;
 //! 2. a chat: where its person said this chat's things go (`bot_sessions.space`, set by their
-//!    answer to a "where" card); else a personal bot's chat is its person's own space, whatever
-//!    checkout it picked; else an org bot's chat with a repo is that repo's owner (its org);
-//! 3. an org bot's unattended work with no repo is the org's; an org bot's attended chat with no
-//!    repo is the one case that's really two places, so nothing is guessed: the first thing it
-//!    makes asks.
+//!    answer to a "where" card); else a personal bot's chat is its person's own space; an org
+//!    bot's unattended work is the org's; an org bot's attended chat where both places are allowed
+//!    is the one case that's really two places, so nothing is guessed: the first thing it makes
+//!    asks. A chat's repo never decides its space: it's picked within the space
+//!    (`sessions::chat_repo`, none when the space has none), or pinned for one turn.
 //!
 //! Something made in the turn's space goes ahead, within the person's rights. Anything made in the
 //! other space (the person named it, or the bot did) is a card to the person, done as them on their
@@ -32,7 +32,7 @@ use std::sync::Arc;
 pub(crate) struct Place {
     /// The owner new things go to (`own_…`); `None`: the person is asked.
     pub space: Option<String>,
-    /// Why, in a word: `subject`, `repo`, `chosen`, `operator`, `personal_bot`, `unattended`,
+    /// Why, in a word: `subject`, `chosen`, `operator`, `personal_bot`, `unattended`,
     /// `only_place`, `ask`.
     pub why: &'static str,
     /// The person the turn acts for (`own_…`).
@@ -66,19 +66,25 @@ pub(crate) fn of_turn(code: &Code, bot: &BotRow, turn: &str) -> Result<Place> {
     choices.retain(|c| may_work_in(code, bot, c).is_ok());
     let at = |space: String, why| Place { space: Some(space), why, person: person.clone(), choices: choices.clone() };
     let repo_owner = repo.as_deref().and_then(repo_owner);
-    // A subject decides first. In a chat the person's own choice does, then a personal bot's chat
-    // is its person's own space whatever checkout it picked (one it reaches through an org, with
-    // full access, is no choice of theirs), and only an org bot's chat follows its repo.
+    // A subject decides first. A chat's space never comes from its repo (picked within its space,
+    // `sessions::chat_repo`, or pinned for one turn): the person's own choice, then a personal
+    // bot's chat is its person's own space, an org bot's work no one waits on is its org's.
     Ok(match (kind.as_str(), repo_owner, chosen) {
         ("change" | "work", Some(o), _) => at(o, "subject"),
         (_, _, Some(c)) => at(c, "chosen"),
         _ if person == OPERATOR => at(bot.owner_id.clone(), "operator"),
         _ if bot.personal() => at(person.clone(), "personal_bot"),
-        (_, Some(o), _) => at(o, "repo"),
         _ if !attended => at(bot.owner_id.clone(), "unattended"),
         _ if choices.len() == 1 => at(choices[0].clone(), "only_place"),
         _ => Place { space: None, why: "ask", person: person.clone(), choices },
     })
+}
+
+/// Where a chat's checkout is picked before its person chose a place: a personal bot's person's
+/// own space, an org's bot's own org (its home, whether or not the chat has a place yet: new
+/// things still go by [`of_turn`]).
+pub(crate) fn chat_home(bot: &BotRow, principal: &str) -> String {
+    if bot.personal() && principal != OPERATOR { principal.to_string() } else { bot.owner_id.clone() }
 }
 
 /// A space as a person reads it: `{kind: "personal" | "org", owner}` (the owner's name).
