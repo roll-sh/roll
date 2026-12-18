@@ -982,9 +982,12 @@ async fn a_read_with_its_writes_seq_never_reads_a_replica_without_the_write() {
     let after = [("x-roll-min-seq", seq.as_str())];
     let before = r.forwarded();
     // A read at the home says where the beacon is: no write, so no beat ahead.
-    let (_, at_home, _) = r.send("GET", "/environments/production/secrets/API_KEY/value", None, &[]).await;
-    assert_eq!(at_home["x-roll-seq"].to_str().unwrap(), r.home.beacon().unwrap().to_string(), "a home read's seq");
-    let before = before + 1;
+    let at_home = {
+        use tower::ServiceExt;
+        let req = axum::http::Request::get(format!("/v1/secrets/projects/{}{LIST}", r.project)).body(axum::body::Body::empty()).unwrap();
+        r.link.router.clone().oneshot(req).await.unwrap()
+    };
+    assert_eq!((at_home.status().as_u16(), at_home.headers()["x-roll-seq"].to_str().unwrap()), (200, r.home.beacon().unwrap().to_string().as_str()), "a home read's seq");
     if r.frozen {
         // Without it, the replica's older list is an answer; with it, the replica doesn't reach it
         // within the wait, so the home answers.
