@@ -1835,6 +1835,21 @@ fn column_end_by_index(t: &Table, col: usize, min: bool, ctx: &ExecCtx) -> Resul
         let Some(row) = row else { return Ok(None) };
         Ok(decode_table_row(t, &row)?.into_iter().nth(col).filter(|v| !v.is_null()))
     };
+    // (get_actual_variable_range's index scan as pg_stat counts it: a scan of the index, its
+    // entry returned, and a heap fetch where the row's page isn't all-visible, its visibility
+    // map test. With no entry but NULLs' the scan alone: `_bt_first` counts it as it begins.)
+    let counted = |dkey: &[u8]| {
+        crate::exec::pgstat::count_index_scan(ctx, ix.oid);
+        crate::exec::pgstat::count_returned(ctx, ix.oid, 1);
+        crate::exec::pgstat::count_blocks(ctx, ix.oid, 1);
+        let all_visible = match crate::exec::sizing::row_locations(t, &[dkey.to_vec()], ctx) {
+            Some(l) => l.into_iter().next().flatten().is_some_and(|(_, v)| v),
+            None => crate::exec::sizing::estimated_all_visible(t.oid, &ctx.sess.db),
+        };
+        if !all_visible {
+            crate::exec::pgstat::count_fetched(ctx, ix.oid, 1);
+        }
+    };
     // The first entry in the direction of the end asked for that isn't a NULL's.
     let rev = min == first.desc;
     // (From a kept hot range: that one entry, of the entries that aren't a NULL's (they sort
@@ -1853,26 +1868,45 @@ fn column_end_by_index(t: &Table, col: usize, min: bool, ctx: &ExecCtx) -> Resul
             None => ctx.txn.borrow().end_now(&from, &to, rev),
         };
         match found {
-            Some(Some((_, dkey))) => return Ok(value(&dkey)?.map(Some)),
-            Some(None) => return Ok(Some(None)),
+            Some(Some((_, dkey))) => {
+                counted(&dkey);
+                return Ok(value(&dkey)?.map(Some));
+            }
+            Some(None) => {
+                crate::exec::pgstat::count_index_scan(ctx, ix.oid);
+                return Ok(Some(None));
+            }
             None => {}
         }
     }
-    let txn = ctx.txn.borrow();
-    let entries: Box<dyn Iterator<Item = Result<(Vec<u8>, bytes::Bytes)>>> = match (rev, snap.as_deref()) {
-        (true, s) => Box::new(txn.scan_rev(&prefix, &end, s)),
-        (false, Some(s)) => Box::new(txn.scan_snap(&prefix, &end, s)),
-        (false, None) => Box::new(txn.scan(&prefix, &end)),
-    };
-    for e in entries {
-        let (k, dkey) = e?;
-        if k.get(prefix.len()) == Some(&null_byte) {
-            continue;
+    let dkey = {
+        let txn = ctx.txn.borrow();
+        let entries: Box<dyn Iterator<Item = Result<(Vec<u8>, bytes::Bytes)>>> = match (rev, snap.as_deref()) {
+            (true, s) => Box::new(txn.scan_rev(&prefix, &end, s)),
+            (false, Some(s)) => Box::new(txn.scan_snap(&prefix, &end, s)),
+            (false, None) => Box::new(txn.scan(&prefix, &end)),
+        };
+        let mut found = None;
+        for e in entries {
+            let (k, dkey) = e?;
+            if k.get(prefix.len()) != Some(&null_byte) {
+                found = Some(dkey);
+                break;
+            }
         }
-        // (None: not the entry's row as expected, every row is read instead.)
-        return Ok(value(&dkey)?.map(Some));
+        found
+    };
+    match dkey {
+        Some(dkey) => {
+            counted(&dkey);
+            // (None: not the entry's row as expected, every row is read instead.)
+            Ok(value(&dkey)?.map(Some))
+        }
+        None => {
+            crate::exec::pgstat::count_index_scan(ctx, ix.oid);
+            Ok(Some(None))
+        }
     }
-    Ok(Some(None))
 }
 
 /// Rows of an index scan in the order of the made operator classes of its columns.
