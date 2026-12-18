@@ -362,13 +362,6 @@ impl Code {
     /// (`github::bindings`) is imported by anyone with write on the owner's repos; otherwise
     /// creating one is the owner's to manage.
     pub async fn create_repo(self: &Arc<Self>, caller: &Caller, input: &Value) -> Result<RepoRow> {
-        self.create_repo_with(caller, input, None).await
-    }
-
-    /// [`Code::create_repo`]; a GitHub source is checked with the authorization kept under
-    /// `signin` (a person's own owner: a bot's import their card approved, docs/code/bots.md
-    /// §4.6) instead of the target owner's, and for the admin too.
-    pub(crate) async fn create_repo_with(self: &Arc<Self>, caller: &Caller, input: &Value, signin: Option<&str>) -> Result<RepoRow> {
         let s = |k: &str| input.get(k).and_then(Value::as_str);
         let owner_name = s("owner").ok_or_else(|| Error::Invalid("owner is required".into()))?;
         let owner = self.owner_or_404(owner_name)?;
