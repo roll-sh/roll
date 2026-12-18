@@ -616,11 +616,18 @@ pub fn reader_reads_sql(role: &str) -> String {
 /// database is checked against once its grants are made (`pg_read_all_data` reads the catalogs'
 /// credentials, `pg_read_all_stats` every session's statement, `pg_signal_backend` ends them).
 pub fn no_predefined_sql(role: &str) -> String {
+    no_predefined_but_sql(role, &[])
+}
+
+/// [`no_predefined_sql`], allowing exactly the predefined roles in `allowed` (plain names) too:
+/// a data copy's role holds `pg_write_all_data` and nothing else.
+pub fn no_predefined_but_sql(role: &str, allowed: &[&str]) -> String {
+    let allowed: String = allowed.iter().map(|r| format!(", '{r}'")).collect();
     format!(
         "DO $roll_np$ DECLARE held text; BEGIN \
            SELECT pg_catalog.string_agg(r.rolname, ', ') INTO held FROM pg_catalog.pg_roles r \
-            WHERE (r.rolsuper OR (r.rolname LIKE 'pg\\_%' AND r.rolname <> 'pg_database_owner')) AND r.rolname <> '{role}' \
-              AND pg_catalog.pg_has_role('{role}', r.oid, 'USAGE'); \
+            WHERE (r.rolsuper OR (r.rolname LIKE 'pg\\_%' AND r.rolname NOT IN ('pg_database_owner'{allowed}))) AND r.rolname <> '{role}' \
+              AND pg_catalog.pg_has_role('{role}', r.oid, 'MEMBER'); \
            IF held IS NOT NULL THEN \
              RAISE EXCEPTION 'the role roll made would hold %, which reads or does more than the app''s own roles: a role it joins is a member of it', held \
                USING ERRCODE = 'insufficient_privilege'; \

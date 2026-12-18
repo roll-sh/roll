@@ -363,14 +363,16 @@ impl Login {
 /// `SELECT`, for a subset's reading role `role`, on what a superuser still owns in the app's
 /// schemas that holds rows (a table, a materialized view, a sequence): a subset copies every
 /// table, and `roll_reader` reads only what the app's own roles own. Rows only: never a view or
-/// a foreign table, whose reading would run a superuser's query or login. Dropped with the role
+/// a foreign table, whose reading would run a superuser's query or login, and never an
+/// extension's member (the extension's to grant). Dropped with the role
 /// (`DROP OWNED BY`, [`drop_roles`]).
 fn superusers_rows(role: &str) -> String {
     format!(
         r"DO $roll_su$ DECLARE r record; BEGIN
   FOR r IN SELECT c.oid::pg_catalog.regclass AS name FROM pg_catalog.pg_class c JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace
              JOIN pg_catalog.pg_roles o ON o.oid = c.relowner
-            WHERE o.rolsuper AND c.relkind IN ('r', 'p', 'm', 'S') AND n.nspname NOT LIKE 'pg\_%' AND n.nspname NOT IN ('information_schema', 'roll_guard') LOOP
+            WHERE o.rolsuper AND c.relkind IN ('r', 'p', 'm', 'S') AND n.nspname NOT LIKE 'pg\_%' AND n.nspname NOT IN ('information_schema', 'roll_guard')
+              AND NOT EXISTS (SELECT 1 FROM pg_catalog.pg_depend d WHERE d.classid = 'pg_catalog.pg_class'::pg_catalog.regclass AND d.objid = c.oid AND d.deptype = 'e') LOOP
     EXECUTE pg_catalog.format('GRANT SELECT ON %s TO %I', r.name, '{role}');
   END LOOP;
 END $roll_su$; "

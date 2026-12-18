@@ -1179,11 +1179,12 @@ impl Postgres {
         let url = role_url(&b, role, &password)?;
         // The SCRAM verifier, not the password: a statement that fails is logged by the compute.
         let sql = format!(
-            "{} CREATE ROLE {role} LOGIN PASSWORD '{}' VALID UNTIL '{until}'; GRANT roll_reader, pg_write_all_data TO {role}; GRANT ALL ON SCHEMA public TO {role}; GRANT CREATE ON DATABASE \"{}\" TO {role}; {}",
+            "{} CREATE ROLE {role} LOGIN PASSWORD '{}' VALID UNTIL '{until}'; GRANT roll_reader, pg_write_all_data TO {role}; GRANT ALL ON SCHEMA public TO {role}; GRANT CREATE ON DATABASE \"{}\" TO {role}; {}{}",
             pg_control::roles::READER_SQL,
             pg_control::roles::scram_verifier(&password),
             db.replace('"', "\"\""),
             pg_control::roles::reader_reads_sql(role),
+            pg_control::roles::no_predefined_but_sql(role, &["pg_write_all_data"]),
         );
         Ok((endpoint, sql, url))
     }
