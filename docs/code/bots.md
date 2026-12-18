@@ -827,7 +827,10 @@ visibility}`, options `space:<owner>` and `decline`), done as them through the s
 answer. The card keeps what its answer came to (`answer.place`: what was made, or the refusal), and
 a "where" card's answer is the chat's place from then on only when something was made. A make
 answering a card is a result the bot reports ("waiting on you"), never an error and never retried.
-A repo a bot makes is private unless it asks otherwise, and the card says which.
+A repo a bot makes is private unless it asks for `"public"`, and the card says which: a
+`visibility` that isn't `"private"` or `"public"` is a 400, from a bot and from anyone's
+`POST /v1/code/repos` alike, so the card never shows one thing while another is made. A "where"
+card sets the chat's place only when it came from a turn after the chat's last fresh start.
 
 **Access to what it made.** A bot keeps write access to a repo it made only where `PUT …/access`
 would allow it: an org's bot only in its own org's repos, a personal bot wherever its person can
@@ -2044,6 +2047,10 @@ turn's principal only; anyone else (the bot's admins, another bot, the person's 
   `POST /v1/code/me/profile/{id}/confirm` from their session. A pending entry loads nowhere and no
   bot reads it. This is what keeps an org's bot (whose instructions its admins write) from writing
   a person-wide standing order without the person's yes.
+- **Bounded.** A bot's pending entries count apart from the person's own: at most 20 waiting
+  (`PENDING_MAX`, 429 `too_many_pending`), while the person's own still have their 200. At most 10
+  profile cards (confirm and secret) are open for a person at once (`CARDS_MAX`, 429
+  `too_many_cards`).
 - Each write is a receipt on the turn (`profile.saved`, `profile.forgotten`) only the person undoes,
   never an admin; a forget is undoable for 7 days. No `bot_audit` row for a successful write: the
   receipt is in the person's own chat, which nobody else reads (§2.1). A refused profile call is in
@@ -2052,7 +2059,9 @@ turn's principal only; anyone else (the bot's admins, another bot, the person's 
   400). roll makes the person's profile project on first use, through roll secrets
   (`ProfileSecrets::ensure_project`: a new project in their own namespace with the environment
   `profile`), keeps it by id and never looks it up by name; one that has gained another member or
-  owner is never written into (409 `profile_project`). The card (`profile_secret: {name, project,
+  owner is never written into (409 `profile_project`). It's made once: the call that claims the
+  person's row (`secrets_claim`, one write keyed by them) makes it, and another call meanwhile waits
+  for its id instead of making a second. The card (`profile_secret: {name, project,
   environment, command}`) says how to set the value: the dashboard's field (writing to roll secrets
   in their session), or `roll secrets set NAME --project prj_… --env profile` in a terminal. Its
   `saved` answer is refused (409 `not_saved`, with the command) until the key is there
@@ -2151,7 +2160,7 @@ its own catalogue row: today the prefix row `/v1/code/agents/{owner}/` decides b
 | `POST …/bots/{handle}/actions/{id}/undo` | the turn's person, an admin; in their session (§4.2) | → `BotAction` | 403 for a bot, `needs_session` for any other token; 404; 409 `undone`, `in_use`, `not_undoable` | W, session only |
 | `POST …/bots/requests/{id}/answer` | the request's person, or any writer when it names none; in their session (§4.2) | `{option, text}` → `BotRequest` | 403 `needs_session` (a token); 409 `answered`, 410 `expired` | W, session only |
 | `GET …/bots/{handle}/profile` | bot (its turn, for its person only) | → `BotProfileRead` (notes only in the person's own chat) | 403 `not_a_turn` | R |
-| `POST …/bots/{handle}/profile` | bot, in its person's own chat, from a turn that holds nothing untrusted (row or live mark) | `{kind: "preference" \| "note", text}` → 201 `{status: "waiting_on_person", entry (pending), action, approval}`; `{kind: "secret", name}` → 202 `{status: "waiting_on_person", approval}` | 400 (a value sent, a name past 64), 403 `not_your_chat`, `untrusted_turn`, `not_a_turn`, `flow_guard`; 409 `no_secrets`, `profile_project`; 413; 429 `profile_full` | W, `flow_holds` |
+| `POST …/bots/{handle}/profile` | bot, in its person's own chat, from a turn that holds nothing untrusted (row or live mark) | `{kind: "preference" \| "note", text}` → 201 `{status: "waiting_on_person", entry (pending), action, approval}`; `{kind: "secret", name}` → 202 `{status: "waiting_on_person", approval}` | 400 (a value sent, a name past 64), 403 `not_your_chat`, `untrusted_turn`, `not_a_turn`, `flow_guard`; 409 `no_secrets`, `profile_project`; 413; 429 `too_many_pending` (20 waiting), `too_many_cards` (10 open) | W, `flow_holds` |
 | `DELETE …/bots/{handle}/profile/{id}` | as above | → `{status: "forgotten", action}` | 403, 404 | W |
 | `GET …/bots/settings` | member | → `OwnerBotSettings` | | R |
 | `PUT …/bots/settings` | admin | `OwnerBotSettings` (without read-only fields) → `OwnerBotSettings` | 400 `no_endpoint`, 400 `no_pool` | ADMIN |

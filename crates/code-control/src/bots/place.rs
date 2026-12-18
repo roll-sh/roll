@@ -198,9 +198,9 @@ fn card(code: &Code, me: &BotCaller, place: &Place, target: Option<&str>, what: 
             )
         }
     };
-    // How many fresh starts the chat had: a "where" answered after another one doesn't set its place.
-    let fresh = fresh_count(code, &session);
-    let payload = json!({ "title": title, "body": body, "options": options, "data": { "for": "place", "ask": target.is_none(), "data": data, "by": me.bot.id, "fresh": fresh } });
+    // The card's turn: a "where" answered after a fresh start that came after it doesn't set a place.
+    let seq: i64 = code.db.sql().query_row("SELECT seq FROM bot_turns WHERE id = ?", [turn], |r| r.get(0))?;
+    let payload = json!({ "title": title, "body": body, "options": options, "data": { "for": "place", "ask": target.is_none(), "data": data, "by": me.bot.id, "seq": seq } });
     let key = format!("place:{turn}:{}", super::exchanges::hash_of(&payload.to_string()));
     super::requests::approval(code, &session, turn, &place.person, &payload, None, &key)
 }
@@ -213,10 +213,10 @@ pub(crate) fn place_json(data: &Value) -> Value {
     json!({ "what": data["data"]["what"], "ask": data["ask"], "visibility": data["data"]["input"]["visibility"] })
 }
 
-/// How many fresh starts a chat had.
-fn fresh_count(code: &Code, session: &str) -> usize {
+/// The turn the chat's last fresh start came after (its marker's `after`; 0 for none).
+fn fresh_after(code: &Code, session: &str) -> i64 {
     let fresh: Option<String> = code.db.sql().query_row("SELECT fresh FROM bot_sessions WHERE id = ?", [session], |r| r.get(0)).optional().ok().flatten();
-    fresh.and_then(|f| serde_json::from_str::<Vec<Value>>(&f).ok()).map_or(0, |l| l.len())
+    fresh.and_then(|f| serde_json::from_str::<Vec<Value>>(&f).ok()).and_then(|l| l.last().and_then(|m| m["after"].as_i64())).unwrap_or(0)
 }
 
 /// A bot's turn makes a repo (`POST /v1/code/repos`; docs/code/bots.md §4.5): private unless it
@@ -238,9 +238,13 @@ pub(crate) async fn create_repo(code: &Arc<Code>, caller: &Caller, headers: &axu
     };
     let name = input.get("name").and_then(Value::as_str).unwrap_or_default();
     crate::names::repo(name).map_err(Error::Unprocessable)?;
+    // Private unless it says public: anything that isn't one of the two is a 400, so what the card
+    // shows is what's made.
     let mut input = input.clone();
-    if input.get("visibility").is_none_or(Value::is_null) {
-        input["visibility"] = json!("private");
+    match input.get("visibility") {
+        None | Some(Value::Null) => input["visibility"] = json!("private"),
+        Some(Value::String(v)) if v == "private" || v == "public" => {}
+        Some(v) => return Err(Error::Invalid(format!("visibility is \"private\" (the default) or \"public\", not {v}"))),
     }
     let untrusted = super::profile::turn_untrusted(code, me, headers)?.is_some();
     let (decision, target) = decide(code, &me.bot, &place, named.as_deref(), untrusted)?;
@@ -319,8 +323,10 @@ pub(crate) async fn approved(code: &Arc<Code>, caller: &Caller, session: &str, p
         }
         made = json!({ "repo": repo.full_name() });
     }
-    let fresh_then = data["fresh"].as_u64().unwrap_or(0) as usize;
-    if data["ask"] == true && fresh_count(code, session) == fresh_then {
+    // Only a card from after the chat's last fresh start sets its place (a fresh start marks the
+    // newest turn that had started: the card's own, or a later one).
+    let seq = data["seq"].as_i64().unwrap_or(0);
+    if data["ask"] == true && fresh_after(code, session) < seq {
         code.db.sql().execute("UPDATE bot_sessions SET space = ? WHERE id = ? AND subject_kind = 'chat'", params![target.id, session])?;
     }
     Ok(made)

@@ -1413,7 +1413,7 @@ fn every_tool() -> Vec<Value> {
                 "owner": s("The owner it goes under (a bot's turn: leave it out for the turn's own space)"),
                 "name": s("Its name: letters, digits, - and _"),
                 "description": s("One line on it"),
-                "visibility": json!({ "type": "string", "enum": ["private", "public"], "description": "Default public: anyone can read it. private: only the owner can" }),
+                "visibility": json!({ "type": "string", "enum": ["private", "public"], "description": "public: anyone can read it; private: only the owner can. Default public for a person's own call; a bot's turn defaults to private" }),
                 "default_branch": s("Default \"main\""),
             }),
             &["name"],

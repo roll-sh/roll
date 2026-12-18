@@ -326,6 +326,8 @@ pub(crate) const COLUMNS: &[(&str, &str, &str)] = &[
     ("person_profile", "pending", "INTEGER NOT NULL DEFAULT 0"),
     ("person_profile", "confirmed_at", "INTEGER"),
     ("person_profile_settings", "secrets_project", "TEXT"),
+    ("person_profile_settings", "secrets_claim", "TEXT"),
+    ("person_profile_settings", "secrets_claim_at", "INTEGER"),
     // Comments from before they kept whether their author could push (comments.rs, `outside`):
     // a list still marks one whose author can't push now.
     ("comments", "outside", "INTEGER NOT NULL DEFAULT 0"),
