@@ -478,6 +478,37 @@ async fn links_resolve_to_working_credentials_and_follow_rotations_in_every_prod
     assert!(audit.to_string().contains(&format!("{lease} ended with postgres {pid}: what it was issued on is gone")), "{audit}");
 }
 
+/// A Postgres project at home in a workspace project (here, on its canvas) has members, so the
+/// operator's own SQL there runs as the branch's own role (docs/members.md): a role link's roles
+/// are still made, renewed and dropped, by roll's own SQL in process (`SqlAs::Internal`), never
+/// the console's route.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_homed_projects_role_link_is_issued_renewed_and_revoked() {
+    if !std::env::var("ROLL_SECRETS_DOCKER").is_ok_and(|v| v == "1") {
+        eprintln!("skipped: its computes run in Docker (ROLL_SECRETS_DOCKER=1)");
+        return;
+    }
+    // The harness reads roll search's listener, so search runs every time.
+    let r = Rolld::start("postgres,search", true).await;
+    let p = Project::new(&r).await;
+    let pg = r.post("/v1/projects", json!({ "name": "homed" })).await;
+    let pid = pg["id"].as_str().unwrap().to_string();
+    let endpoint = pg["branches"][0]["endpoint"]["id"].as_str().unwrap().to_string();
+    r.call(reqwest::Method::PUT, &format!("/v1/workspace/projects/{}/resources/postgres/{pid}", p.id), Some(json!({ "x": 0, "y": 0 }))).await;
+    // Homed: the operator's SQL isn't the superuser's there.
+    let who = r.post(&format!("/v1/endpoints/{endpoint}/query"), json!({ "sql": "SELECT rolsuper FROM pg_roles WHERE rolname = current_user" })).await;
+    assert_eq!(who["results"][0]["rows"][0][0], "f", "{who}");
+    let link = json!({ "kind": "postgres", "ref": pid, "field": "role_url", "mode": "dynamic" });
+    r.post(&format!("/v1/secrets/projects/{}/environments/production/changes", p.id), json!({ "ops": [{ "op": "set", "key": "ROLE_URL", "link": link }] })).await;
+    let resolved = r.post(&format!("/v1/secrets/projects/{}/environments/production/resolve", p.id), json!({ "consumer": "app:web" })).await;
+    let lease = resolved["leases"][0].as_str().unwrap_or_else(|| panic!("{resolved}")).to_string();
+    let url = resolved["values"]["ROLE_URL"].as_str().unwrap().to_string();
+    assert!(pg_connects(&url, Duration::from_secs(90)).await, "the issued role connects");
+    r.post(&format!("/v1/secrets/projects/{}/leases/{lease}/renew", p.id), json!({})).await;
+    r.call(reqwest::Method::DELETE, &format!("/v1/secrets/projects/{}/leases/{lease}", p.id), None).await;
+    assert!(!pg_connects(&url, Duration::ZERO).await, "the revoked role still connects");
+}
+
 /// The rows `sql` returns over `url`, as text.
 async fn pg_rows(url: &str, sql: &str) -> Result<Vec<Vec<String>>, tokio_postgres::Error> {
     let (client, conn) = tokio_postgres::connect(url, tokio_postgres::NoTls).await?;

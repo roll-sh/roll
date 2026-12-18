@@ -923,6 +923,31 @@ impl Apps {
     }
 
     /// Who started `dep`, as a person, kept for its approvals.
+    /// What a person deployed gets an environment's variables only while they may deploy it now
+    /// (docs/members.md: what a person made acts later at their rights now): an environment that
+    /// became protected under a developer's deployment (a link reaches it with production's
+    /// credentials) never hands them to it at a restart, a takeover or a later start. The
+    /// environment is held instead ([`PROTECTED_HOLD`]), saying so, until an admin redeploys.
+    /// An environment that isn't protected, a deployment no person made (a push, a hook, roll's
+    /// own) and the operator's go on.
+    pub(crate) async fn maker_deploys(self: &Arc<Self>, svc: &ServiceRow, env: &EnvRow, dep: &Deployment) -> Result<()> {
+        if self.env_protected(&svc.id, &env.name) == Some(false) {
+            return Ok(());
+        }
+        let d = dep.id.clone();
+        let Some(person) = self.db(move |s| s.deploy_person(&d)).await?.filter(|p| p.starts_with("usr_")) else { return Ok(()) };
+        let Some(makers) = self.link_makers() else { return Ok(()) };
+        if makers.deploys(&person, &svc.id, &env.name).await {
+            return Ok(());
+        }
+        let (sid, e) = (svc.id.clone(), env.name.clone());
+        if env.held_by.is_none() && self.db(move |s| s.set_hold(&sid, &e, Some(PROTECTED_HOLD))).await.unwrap_or(false) {
+            self.logs.sink(format!("env:{}/{}", svc.id, env.name), Stream::System).line(format!("{} is held: this environment {PROTECTED_HOLD_WHY}", dep.id));
+            self.changed(&svc.id);
+        }
+        Err(Error::Conflict(format!("{} isn't started: this environment {PROTECTED_HOLD_WHY}", dep.id)))
+    }
+
     pub async fn note_deploy_person(self: &Arc<Self>, dep: &str, person: Option<String>) {
         let Some(p) = person else { return };
         let d = dep.to_string();
@@ -2629,6 +2654,7 @@ impl Apps {
         }
         let mut probe = svc.clone();
         probe.run.port = run.port;
+        self.maker_deploys(svc, env, dep).await?;
         // When its variables are read: a link's credential current then is what it holds.
         let before = self.db(|s| s.now()).await?;
         let resolved = self.resolve_vars(&probe, env, &dep.id).await?;
@@ -4677,6 +4703,14 @@ pub(crate) type RolloutWait = (u8, RolloutGate);
 /// What a person's hold (`PUT … {held: true}`) is kept as, where a rollback keeps its own id.
 pub const MANUAL_HOLD: &str = "manual";
 
+/// What an environment is held for when it became protected (a link: production's reach it now)
+/// under a deployment a person made there who may not deploy it now ([`Apps::maker_deploys`]):
+/// that deployment never gets the environment's variables, and an admin's redeploy lifts it.
+pub const PROTECTED_HOLD: &str = "protected";
+
+/// Why ([`PROTECTED_HOLD`]), as the environment's status and a refused start say it.
+pub const PROTECTED_HOLD_WHY: &str = "needs an admin to redeploy after a link made this environment protected";
+
 /// An environment's deploys as automation finds them: going live, built to `ready` for a person
 /// to put live (held by a person, a web service without a volume, which runs beside the live
 /// one), or not made (held after a rollback, or held where nothing can wait beside the live one).
@@ -4705,6 +4739,7 @@ pub(crate) fn hold_of(svc: &crate::store::ServiceRow, e: &crate::store::EnvRow) 
         None => Held::No,
         Some(MANUAL_HOLD) if svc.run.kind == RunType::Web && !svc.run.one_writer() => Held::Ready,
         Some(MANUAL_HOLD) => Held::Skip(Code::Held, "deploys are held, and this service's can't wait beside the live one: deploy it by hand".into()),
+        Some(PROTECTED_HOLD) => Held::Skip(Code::Held, format!("deploys are held: this environment {PROTECTED_HOLD_WHY}")),
         Some(r) => Held::Skip(Code::Held, format!("deploys are held after the rollback {r}")),
     }
 }

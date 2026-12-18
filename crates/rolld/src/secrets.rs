@@ -3293,7 +3293,9 @@ impl apps_control::integrations::SecretSource for ForApps {
             let person = accounts.person(&user).map_err(|e| anyhow::anyhow!("{e}"))?.ok_or_else(|| anyhow::anyhow!("{user} can no longer sign in"))?;
             let deploys = person.admin || {
                 let grant = access.session_grant(&user, None).map_err(|e| anyhow::anyhow!("{e}"))?;
-                grant.allows(&apps_control::gate_resource(&project, Some(&service), &env, false, None), roll_auth::scope::Action::Deploy) == roll_auth::scope::Outcome::Allow
+                // Its protection as roll apps says it (rolld's resolver asks `Apps::env_protected`).
+                let protected = access.resolvers.protected("apps", &service, &env);
+                grant.allows(&apps_control::gate_resource(&project, Some(&service), &env, false, protected), roll_auth::scope::Action::Deploy) == roll_auth::scope::Outcome::Allow
             };
             // As their request would be: a signed-in person, their session's grant built now. No
             // session is behind it (they set it before roll apps bound references), so step-up

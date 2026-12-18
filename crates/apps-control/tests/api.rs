@@ -15208,3 +15208,48 @@ async fn only_the_mcp_gateway_changes_the_mcp_environment() {
     // Removing it stays open.
     assert_eq!(call(&w.api, "DELETE", &format!("/v1/apps/services/{id}"), None).await.0, StatusCode::NO_CONTENT);
 }
+
+/// What a person deployed gets an environment's variables only while they may deploy it now
+/// (docs/members.md): a developer's deployment in staging, once a link to production's Postgres
+/// makes staging protected (no data of its own: production's links reach it), isn't started
+/// again after a restart: the environment is held, saying why, and none of its instances gets
+/// DATABASE_URL.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_developers_deployment_is_held_once_a_link_makes_its_environment_protected() {
+    struct Makers;
+    #[async_trait]
+    impl apps_control::integrations::LinkMakers for Makers {
+        async fn reaches(&self, _: &apps_control::integrations::Acting, _: &str, _: &str, _: &str) -> bool {
+            true
+        }
+        async fn deploys(&self, person: &str, _: &str, _: &str) -> bool {
+            person != "usr_dev"
+        }
+    }
+    let mut w = world().await;
+    w.apps.set_link_makers(Arc::new(Makers));
+    let (svc, _) = image_service(&w, "api", json!({"port": 80})).await;
+    let id = svc["id"].as_str().unwrap().to_string();
+    let staging = format!("/v1/apps/services/{id}/environments/staging");
+    assert_eq!(call(&w.api, "PUT", &staging, Some(json!({}))).await.0, StatusCode::OK);
+    // A project's developer deploys staging (rolld's gate put their session on the request).
+    let mut req = Request::builder().method("POST").uri(format!("{staging}/deploys")).header("content-type", "application/json").body(Body::from("{}")).unwrap();
+    req.extensions_mut().insert(roll_auth::SignedIn { user: "usr_dev".into(), handle: "dev".into(), admin: false, code_owner: None, fresh_until: 0, session: "ses_dev".into() });
+    let resp = w.api.clone().oneshot(req).await.unwrap();
+    let st = resp.status();
+    let d: Value = serde_json::from_slice(&resp.into_body().collect().await.unwrap().to_bytes()).unwrap();
+    assert_eq!(st, StatusCode::ACCEPTED, "{d}");
+    settled(&w, &id, "staging", d["id"].as_str().unwrap()).await;
+    // An admin links production's Postgres: staging has no data of its own, so it's protected now.
+    assert_eq!(call(&w.api, "PUT", &format!("/v1/apps/services/{id}/links/postgres/main"), Some(json!({}))).await.0, StatusCode::OK);
+    w.restart().await;
+    w.apps.set_link_makers(Arc::new(Makers));
+    assert!(w.apps.load_live(&id, "staging").await.is_err(), "the developer's deployment started with production's links");
+    let (_, env) = call(&w.api, "GET", &staging, None).await;
+    assert_eq!(env["held_why"], "needs an admin to redeploy after a link made this environment protected", "{env}");
+    for (name, dep, _) in w.fake.instances(&id) {
+        if dep == d["id"] {
+            assert!(!w.fake.spec(&name).unwrap().vars.iter().any(|(k, _)| k == "DATABASE_URL"), "{name} got production's DATABASE_URL");
+        }
+    }
+}

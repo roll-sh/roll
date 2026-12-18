@@ -1668,6 +1668,13 @@ async fn a_member_reaches_the_projects_databases_and_services_as_their_role_allo
     assert_eq!(command(bob, &["SET", "k", "w"]).await.0, 403);
     let (s, v) = does(bob, M::GET, path.clone(), None, None).await;
     assert!(s == 200 && v["redis_url"] != db["redis_url"], "a developer's answer is redacted once it's protected: {v}");
+    // A branch of it is at home in its parent's project: the project's members reach it, nobody
+    // else does.
+    let (s, b) = does(ada, M::POST, format!("{path}/branches"), Some(serde_json::json!({ "name": "cache-copy" })), None).await;
+    assert_eq!(s, 200, "{b}");
+    let branch = format!("/v1/redis/databases/{}", b["id"].as_str().unwrap());
+    assert_eq!(does(bob, M::GET, branch.clone(), None, None).await.0, 200, "a branch is at home in its parent's project");
+    assert_eq!(does(dee, M::GET, branch, None, None).await.0, 404);
     // Outside the project it isn't there; and a database is a project's, never a person's own.
     assert_eq!(does(dee, M::GET, path.clone(), None, None).await.0, 404);
     let (s, listed) = does(dee, M::GET, "/v1/redis/databases".into(), None, None).await;
@@ -1699,6 +1706,9 @@ async fn a_member_reaches_the_projects_databases_and_services_as_their_role_allo
     assert!(s < 300, "an admin gives qa data of its own: {s} {v}");
     let (s, v) = values(bob, "qa").await;
     assert_eq!(s, 200, "a developer reads an environment with data of its own: {v}");
+    // Nor copies staging's values into one that's theirs: a copy is a reveal where it comes from.
+    let (s, v) = does(bob, M::PATCH, format!("{svc}/environments/qa/variables"), Some(serde_json::json!({ "copy_from": "staging", "copy": ["REDIS_URL"] })), None).await;
+    assert_eq!(s, 403, "a copy from staging, which gets production's links, into qa: {v}");
     // Deletes stay with admins.
     let (s, scratch) = does(bob, M::POST, "/v1/redis/databases".into(), Some(serde_json::json!({ "name": "scratch" })), Some(&project)).await;
     assert_eq!(s, 200, "{scratch}");

@@ -611,10 +611,12 @@ first, so they can't hide what runs, and anything that makes or changes credenti
   triggers of the app's own tables, because the operator and the app's owner are the same party
   there. Revised 2026-12-18 for members (docs/members.md): on a project at home in a workspace
   project they aren't, since a project admin holds the owner role and can plant a database
-  `search_path`, a view over a function of theirs or an `ENABLE ALWAYS` trigger. There the
-  operator's and roll admins' SQL runs as the branch's own role (`SqlAs::AppOwner`, rolld tells
-  pg-control which projects are homed: `Control::set_homed`), as on the hosted fleet, and no
-  opt-in to the superuser is kept (`pg-control/tests/e2e.rs`,
+  `search_path`, a view over a function of theirs or an `ENABLE ALWAYS` trigger. A project counts
+  when it has a home, sits on any project's canvas or a roll apps service links it, and whenever
+  that can't be told (rolld's `workspace::postgres_homed`, given to `Control::set_homed`). There
+  the operator's and roll admins' SQL runs as the branch's own role (`SqlAs::AppOwner`), as on
+  the hosted fleet, and no opt-in to the superuser is kept; roll's own SQL there (roll secrets'
+  role links: issue, renew, revoke) runs in process as `SqlAs::Internal` (`pg-control/tests/e2e.rs`,
   `the_operators_sql_on_a_homed_project_runs_nothing_planted_as_the_superuser`). Event triggers can't be planted: making one needs a superuser, and `roles::TAKE_BACK`
   disables any whose function isn't a superuser's before the editor's SQL runs. On the hosted
   fleet nothing a tenant plants runs as the superuser. Nothing grants a role handed to code

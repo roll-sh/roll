@@ -143,8 +143,10 @@ A person who isn't roll's admin never holds a project's superuser, whatever thei
 (`pg-control`'s `api::superuser`): an admin's write SQL runs as the branch's own role
 (`SqlAs::AppOwner`, as on roll's hosted fleet), and the answers they get carry no superuser login
 or password (`tenant_superuser: false` for them, and in a branch's answer), on a self-hosted rolld
-too. On a project at home in a workspace project the operator's and roll admins' SQL runs as the
-branch's own role as well: a project admin holds the owner role, which could plant what the
+too. On a project in a workspace project (its home, any canvas it's on, or a roll apps service's
+link; in doubt, yes: rolld's `workspace::postgres_homed`) the operator's and roll admins' SQL runs
+as the branch's own role as well, and roll's own SQL there (a roll secrets role link's roles) runs
+in process as `SqlAs::Internal`, never through the console's route: a project admin holds the owner role, which could plant what the
 superuser would run (docs/permissions.md, "Postgres SQL", revised 2026-12-18).
 
 For roll apps' services (product `apps`), an environment is the resource's environment.
@@ -154,7 +156,14 @@ then (its `DATABASE_URL` is production's). One function decides it (`Store::env_
 `Apps::env_protected`), asked by rolld's resolver and by apps' own second checks alike, so a
 developer works in previews and in environments with data of their own (`data: "branch"`, set by
 an admin). A service itself (its settings, its links, a deploy hook: what production runs at its
-next deploy) is protected once it has a production environment. What apps
+next deploy) is protected once it has a production environment. A copy of variables
+(`copy_from`, `variables_from`) is a reveal where they come from, judged by that environment's
+own protection (roll-access's `copy_outcome`, and apps' own second check of every grant). What a
+person deployed gets an environment's variables only while they may deploy it now: an
+environment that became protected under a developer's deployment (a link made production's
+credentials reach it) is held instead at its next start, a restart or a takeover (`held_why`:
+"needs an admin to redeploy after a link made this environment protected"), and an admin's
+redeploy lifts it (`Apps::maker_deploys`). What apps
 keeps per project (notifications, the status page, limits, signing, domains) is its admins'.
 
 | | viewer | developer | admin and owner |
