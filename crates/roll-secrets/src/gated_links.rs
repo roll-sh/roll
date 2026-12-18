@@ -308,10 +308,14 @@ pub(crate) fn count_into(c: &Conn<'_>, env_id: &str) -> Result<i64> {
     Ok(c.query_row("SELECT COUNT(*) FROM gated_links WHERE to_env_id = ?", [env_id], |r| r.get(0))?)
 }
 
+/// A link into an environment as listed: its id, the source's slug, folder and key, the target's
+/// folder and key, who made it and when.
+type IntoRow = (String, String, String, String, String, String, String, i64);
+
 /// The links recorded into `env` (newest first, at most `max`): each one's id, its definition,
 /// who made it and when.
 pub(crate) fn into(c: &Conn<'_>, env: &EnvRow, max: i64) -> Result<Vec<(String, Lasting, String, i64)>> {
-    let rows: Vec<(String, String, String, String, String, String, String, i64)> = c.query(
+    let rows: Vec<IntoRow> = c.query(
         "SELECT g.id, e.slug, g.from_path, g.from_key, g.to_path, g.to_key, g.made_by, g.made_at FROM gated_links g JOIN environments e ON e.id = g.from_env_id
          WHERE g.to_env_id = ? AND e.forgotten_at IS NULL ORDER BY g.made_at DESC LIMIT ?",
         params![env.id, max],
