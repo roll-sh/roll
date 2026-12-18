@@ -222,15 +222,38 @@ impl Table {
 tokio::task_local! {
     /// The live marks of the token whose write request this is ([`handing`]).
     static HANDED: Marks;
-    /// The signed-in admin whose write request this is: their own roll code owner (`own_…`). An
-    /// admin acts as the operator in roll code; a bot's turn they ask for works for them on roll's
-    /// platform ([`hand`], docs/code/bots.md §5.14), and a card they answer is decided as them.
-    static ADMIN: Option<String>;
+    /// Who this write request is, for a bot's turn it starts ([`hand`]).
+    static ASKING: Asking;
 }
 
-/// The signed-in admin whose request this is ([`ADMIN`]).
+/// Who a write request is, for a bot's turn it starts: the person that turn works for on roll's
+/// platform (docs/code/bots.md §5.14), written in the turn's own write ([`hand`]).
+struct Asking {
+    /// A signed-in admin: their own roll code owner (`own_…`), `None` for one with no owner. An
+    /// admin acts as the operator in roll code; a bot's turn they ask for works for them on roll's
+    /// platform, and a card they answer is decided as them.
+    admin: Option<Option<String>>,
+    /// Set once this request's caller turned out to be roll's operator's own token, no one signed
+    /// in ([`operator_asks`]).
+    operator: std::cell::Cell<bool>,
+}
+
+/// A turn's person for a signed-in admin with no roll code owner of their own: nobody to act as.
+pub(crate) const NOBODY: &str = "";
+
+/// The signed-in admin whose request this is ([`Asking::admin`]).
 pub(crate) fn admin_person() -> Option<String> {
-    ADMIN.try_with(Clone::clone).ok().flatten()
+    ASKING.try_with(|a| a.admin.clone().flatten()).ok().flatten()
+}
+
+/// This request's caller is roll's operator's own token (or an open daemon's anyone), no one signed
+/// in: a bot's turn it starts works for the operator on roll's platform. Never for a signed-in admin.
+pub(crate) fn operator_asks() {
+    let _ = ASKING.try_with(|a| {
+        if a.admin.is_none() {
+            a.operator.set(true);
+        }
+    });
 }
 
 /// Middleware on roll code's API: a write request by a token with live marks (an owner token's in
@@ -240,8 +263,8 @@ pub(crate) async fn handing(State(code): State<Arc<Code>>, req: Request, next: N
     if matches!(*req.method(), Method::GET | Method::HEAD | Method::OPTIONS) {
         return next.run(req).await;
     }
-    let admin = req.extensions().get::<roll_auth::SignedIn>().filter(|s| s.admin).and_then(|s| s.code_owner.clone());
-    let resp = ADMIN.scope(admin, handed(code.clone(), req, next)).await;
+    let admin = req.extensions().get::<roll_auth::SignedIn>().filter(|s| s.admin).map(|s| s.code_owner.clone());
+    let resp = ASKING.scope(Asking { admin, operator: Default::default() }, handed(code.clone(), req, next)).await;
     // What it handed a running turn's token reaches the turn's grant now its write is in (§5.14).
     crate::bots::platform::flush_marks(&code);
     resp
@@ -267,8 +290,17 @@ async fn handed(code: Arc<Code>, req: Request, next: Next) -> Response {
 /// added at once to a token the turn already has (a running turn a message steers). Called in the
 /// write that makes or messages it; a re-run adds the same marks again, which changes nothing.
 pub(crate) fn hand(c: &Conn<'_>, id: &str) -> code_sql::Result<()> {
-    // The signed-in admin it's for, whose own rights its platform grant has (§5.14).
-    if let Some(person) = admin_person() {
+    // Who it's for when the caller is roll's operator, recorded, never inferred (§5.14): a signed-in
+    // admin, whose own rights its platform grant has, nobody for an admin with no owner, or the
+    // operator's own token. Anyone else is the turn's principal.
+    let person = ASKING
+        .try_with(|a| match &a.admin {
+            Some(own) => Some(own.clone().unwrap_or_else(|| NOBODY.to_string())),
+            None => a.operator.get().then(|| crate::bots::OPERATOR.to_string()),
+        })
+        .ok()
+        .flatten();
+    if let Some(person) = person {
         c.execute("INSERT INTO bot_turn_people (id, person) VALUES (?, ?) ON CONFLICT (id) DO NOTHING", params![id, person])?;
     }
     match HANDED.try_with(Marks::clone) {

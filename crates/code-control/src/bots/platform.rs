@@ -221,20 +221,20 @@ pub(crate) struct Plan {
     pub space: Option<(String, String)>,
 }
 
-/// Who a turn's platform grant acts as: its principal, or for the operator's (`roll`) the signed-in
-/// admin it was asked for (`bot_turn_people`: theirs, or for a failed check's turn the session's
-/// latest one's). `Some(OPERATOR)` only for the operator's own token asking in an attended turn;
+/// Who a turn's platform grant acts as: the person recorded in the turn's own write
+/// (`bot_turn_people`, [`crate::mcp_flow::hand`]), whatever its principal, else its principal when
+/// that's a person. A signed-in admin's ask records them (their principal is the bot's maker, or the
+/// operator: `sessions::asker`); the operator's own token records the operator, which acts only in
+/// an attended turn; an admin with no owner of their own records nobody. A failed check's turn of
+/// the operator's takes the session's latest one. The absence of a row never means the operator.
 /// `None`: no person to act as, and no platform.
 fn person_of(code: &Code, t: &super::turn::TurnRow) -> Option<String> {
     let sql = code.db.sql();
-    // First the person it was asked for: a signed-in admin's ask records the bot's maker, or the
-    // operator, as its principal (`sessions::asker`), never the admin.
     let mine: Option<String> = sql.query_row("SELECT person FROM bot_turn_people WHERE id = ?", [t.id.as_str()], |r| r.get(0)).optional().ok().flatten();
-    if mine.is_none() && t.principal != super::OPERATOR {
-        return Some(t.principal.clone());
-    }
-    let found = mine.or_else(|| {
-        (t.origin == "check")
+    let found = match mine {
+        Some(p) => Some(p),
+        None if t.principal != super::OPERATOR => return Some(t.principal.clone()),
+        None => (t.origin == "check")
             .then(|| {
                 sql.query_row(
                     "SELECT p.person FROM bot_turn_people p JOIN bot_turns e ON e.id = p.id WHERE e.session_id = ? ORDER BY e.seq DESC LIMIT 1",
@@ -245,13 +245,13 @@ fn person_of(code: &Code, t: &super::turn::TurnRow) -> Option<String> {
                 .ok()
                 .flatten()
             })
-            .flatten()
-    });
+            .flatten(),
+    };
     match found {
-        Some(p) => Some(p),
+        Some(p) if p == crate::mcp_flow::NOBODY => None,
         // The operator's own token, waiting on it: the operator's grant, narrowed by the rules.
-        None if t.attended && t.asked_by.as_deref() == Some(super::OPERATOR) && !matches!(t.origin.as_str(), "schedule" | "check") => Some(super::OPERATOR.into()),
-        None => None,
+        Some(p) if p == super::OPERATOR => (t.attended && !matches!(t.origin.as_str(), "schedule" | "check")).then_some(p),
+        found => found,
     }
 }
 

@@ -995,10 +995,12 @@ impl Code {
             {
                 return Ok(c);
             }
+            mcp_flow::operator_asks();
             return Ok(Caller::Admin);
         }
         let Some(token) = token else { return Ok(Caller::Anonymous) };
         if self.config.admin_token.as_ref().is_some_and(|admin| constant_eq(token.as_bytes(), admin.as_bytes())) || self.config.operator_token.as_ref().is_some_and(|op| op.matches(token)) {
+            mcp_flow::operator_asks();
             return Ok(Caller::Admin);
         }
         self.owner_token_caller(token, false)?.ok_or(Error::Unauthorized)

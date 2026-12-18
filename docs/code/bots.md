@@ -1270,8 +1270,11 @@ Redis its work needs. Beside roll code's MCP server (`roll`), a turn gets roll's
   starts and the replies that come back (`mcp_flow::copy_person`); read for a failed check's turn
   from the session's latest). It comes first, before the turn's principal (an admin's ask records
   the bot's maker or the operator there): its grant is theirs, re-checked on every request (an
-  admin demoted is decided as a member from then on). A turn whose principal is still the bare operator (`roll`) gets no platform,
-  except when the operator's own token asked and waits on it.
+  admin demoted is decided as a member from then on). The operator is recorded the same way, never
+  inferred: only when the caller resolved to the operator's own token with no one signed in
+  (`mcp_flow::operator_asks`), and its grant only while it waits on its turn. An admin with no roll
+  code owner records nobody. A turn with no row whose principal is the bare operator (`roll`) gets
+  no platform: the absence of a row never means the operator.
 - **A workload grant**: out of the token list, the checkup and the tokens' caps (a turn's grant
   isn't a token anyone keeps), it makes no token, exchanges none, asks for no access of its own and
   can't be changed except narrowed by roll code (`Store::narrow_turn`, only ever within what it
