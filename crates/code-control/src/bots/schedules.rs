@@ -87,9 +87,11 @@ struct Row {
     untrusted: Option<String>,
     /// Bumped by every change: a change compares it and swaps.
     rev: i64,
+    /// What a declined card asked, while `note` is still that decline's (`{note, what}`).
+    declined: Option<Value>,
 }
 
-const SELECT: &str = "SELECT s.id, s.bot_id, s.message, s.made_by, s.note, s.last_at, s.last_session, s.created_at, s.updated_at, a.spec, a.enabled, a.next_at, s.once, s.only_if, s.repo_id, s.standing, s.untrusted, s.untrusted_what, s.rev \
+const SELECT: &str = "SELECT s.id, s.bot_id, s.message, s.made_by, s.note, s.last_at, s.last_session, s.created_at, s.updated_at, a.spec, a.enabled, a.next_at, s.once, s.only_if, s.repo_id, s.standing, s.untrusted, s.untrusted_what, s.rev, s.declined \
      FROM bot_schedules s JOIN automations a ON a.id = 'aut_' || s.id";
 
 fn row(r: &code_sql::Row<'_>) -> code_sql::Result<Row> {
@@ -114,6 +116,7 @@ fn row(r: &code_sql::Row<'_>) -> code_sql::Result<Row> {
         standing: standing_of_column(&r.get::<_, String>(15)?),
         untrusted: (r.get::<_, i64>(16)? != 0).then(|| r.get::<_, Option<String>>(17).ok().flatten().unwrap_or_default()),
         rev: r.get(18)?,
+        declined: r.get::<_, Option<String>>(19)?.and_then(|d| serde_json::from_str(&d).ok()),
     })
 }
 
@@ -121,8 +124,17 @@ fn one(db: &code_sql::Db, id: &str) -> code_sql::Result<Option<Row>> {
     db.query_row(&format!("{SELECT} WHERE s.id = ?"), [id], row).optional()
 }
 
+/// A routine's note: a declined card's title (its person's) only for whom `sees_waiting`.
+fn note_for(s: &Row, sees_waiting: bool) -> Option<String> {
+    let note = s.note.clone()?;
+    match s.declined.as_ref().filter(|d| sees_waiting && d["note"] == note.as_str()).and_then(|d| d["what"].as_str()) {
+        Some(what) => Some(format!("{}: {what}", note.trim_end_matches(" what it was waiting for."))),
+        None => Some(note),
+    }
+}
+
 /// `ScheduledAsk`. `waiting` (a card's title is its person's) only for whom `sees_waiting`: its
-/// maker and the bot's admins.
+/// maker and the bot's admins; so is what a declined card asked, in `note`.
 fn schedule_json(code: &Code, s: &Row, sees_waiting: bool) -> Result<Value> {
     let last = match (&s.last_at, &s.last_session) {
         (Some(at), Some(session)) => json!({ "at": at, "session": session, "display": session_display(code, session)? }),
@@ -130,7 +142,7 @@ fn schedule_json(code: &Code, s: &Row, sees_waiting: bool) -> Result<Value> {
     };
     Ok(json!({
         "id": s.id, "bot": s.bot_id, "message": s.message, "cron": s.cron, "timezone": s.timezone, "enabled": s.enabled,
-        "next_run_at": s.next_at.filter(|_| s.enabled).map(|ms| ms.div_euclid(1000)), "last": last, "note": s.note,
+        "next_run_at": s.next_at.filter(|_| s.enabled).map(|ms| ms.div_euclid(1000)), "last": last, "note": note_for(s, sees_waiting),
         "created_by": code.owner_name_of(&s.made_by), "created_at": s.created_at, "updated_at": s.updated_at, "once": s.once,
         "only_if": Condition::from_column(s.only_if.as_deref()).map(|c| c.json()),
         "repo": s.repo_id.as_deref().and_then(|r| code.db.repo_by_id(r).ok().flatten()).map(|r| r.full_name()),
@@ -492,7 +504,7 @@ async fn edit(State(code): S, caller: Caller, via: crate::api::Via, Path((owner,
     };
     let next = when(&cron, &timezone)?;
     let actor = code.bot_actor(&caller);
-    let undo = json!({ "message": s.message, "cron": s.cron, "timezone": s.timezone, "enabled": s.enabled, "only_if": s.only_if, "once": s.once, "repo_id": s.repo_id, "standing": s.standing });
+    let undo = json!({ "message": s.message, "cron": s.cron, "timezone": s.timezone, "enabled": s.enabled, "only_if": s.only_if, "once": s.once, "repo_id": s.repo_id, "standing": s.standing, "rev": s.rev + 1 });
     code.db.sql().write(|c| -> Result<()> {
         let t = now();
         let n = c.execute(
@@ -821,9 +833,11 @@ pub(crate) fn undo(code: &Code, kind: &str, id: &str, undo: &Value) -> Result<()
     let timezone = undo["timezone"].as_str().unwrap_or(&s.timezone).to_string();
     let enabled = undo["enabled"].as_bool().unwrap_or(s.enabled);
     let next = when(&cron, &timezone).ok();
-    code.db.sql().write(|c| -> code_sql::Result<()> {
-        c.execute(
-            "UPDATE bot_schedules SET message = ?, once = ?, only_if = ?, repo_id = ?, standing = ?, updated_at = ?, rev = rev + 1 WHERE id = ?",
+    // Only the routine as the change left it is put back: one changed since (by anyone) stays.
+    let rev = undo["rev"].as_i64().unwrap_or(s.rev);
+    code.db.sql().write(|c| -> Result<()> {
+        let n = c.execute(
+            "UPDATE bot_schedules SET message = ?, once = ?, only_if = ?, repo_id = ?, standing = ?, updated_at = ?, rev = rev + 1 WHERE id = ? AND rev = ?",
             params![
                 undo["message"].as_str().unwrap_or(&s.message),
                 undo["once"].as_bool().unwrap_or(s.once) as i64,
@@ -831,9 +845,13 @@ pub(crate) fn undo(code: &Code, kind: &str, id: &str, undo: &Value) -> Result<()
                 undo["repo_id"].as_str(),
                 undo.get("standing").map_or_else(|| serde_json::to_string(&s.standing).unwrap_or_default(), Value::to_string),
                 now(),
-                s.id
+                s.id,
+                rev
             ],
         )?;
+        if n != 1 {
+            return Err(Error::Coded(409, "stale", "The routine changed since: undo only puts back what that change left.".into()));
+        }
         crate::mcp_flow::hand(c, &s.id)?;
         c.wake("roll_automations");
         c.execute(

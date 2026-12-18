@@ -4852,7 +4852,11 @@ async fn parked_asks_follow_roll_access() {
     let card3 = v["requests"].as_array().unwrap().iter().find(|r| r["state"] == "open").unwrap()["id"].as_str().unwrap().to_string();
     let (s, _) = w.as_person("ana", "POST", &format!("/v1/code/agents/acme/bots/requests/{card3}/answer"), Some(json!({ "option": "decline" }))).await;
     assert_eq!(s, StatusCode::OK);
-    w.routine_until(&id, "declined", |r| r["note"].as_str().is_some_and(|n| n.starts_with("@ana declined"))).await;
+    let r = w.routine_until(&id, "declined", |r| r["note"].as_str().is_some_and(|n| n.starts_with("@ana declined"))).await;
+    assert!(r["note"].as_str().unwrap().contains("fix branch"), "Ana sees what she declined: {r}");
+    // Bo sees that it was declined, never what the card asked.
+    let (_, list) = w.as_person("bo", "GET", path, None).await;
+    assert_eq!(list[0]["note"], "@ana declined what it was waiting for.", "{list}");
     tokio::time::sleep(std::time::Duration::from_millis(300)).await;
     assert_eq!(home.sent("bot.start").len(), 3, "a no runs nothing");
     // A two-person ask Ana said yes to while the run went on, whose second yes lands between the

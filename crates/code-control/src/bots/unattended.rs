@@ -399,8 +399,12 @@ pub(crate) fn parks_on(c: &Conn<'_>, code: &Code, promised: &mut Promises, bot: 
 fn declined(c: &Conn<'_>, code: &Code, turn: &str, p: &Value, by: &str) -> code_sql::Result<()> {
     let routine: Option<String> = c.query_row("SELECT routine FROM bot_turns WHERE id = ?", [turn], |r| r.get(0))?;
     if let Some(r) = &routine {
+        // The note is everyone's who sees the routine; what was asked only its maker's and
+        // admins' (like `waiting`): `declined` holds it, tied to this note.
         let what = card_what(p["title"].as_str().unwrap_or("its ask"));
-        c.execute("UPDATE bot_schedules SET note = ? WHERE id = ?", params![format!("@{} declined: {}", code.owner_name_of(by), what), r])?;
+        let note = format!("@{} declined what it was waiting for.", code.owner_name_of(by));
+        let declined = json!({ "note": note, "what": what }).to_string();
+        c.execute("UPDATE bot_schedules SET note = ?, declined = ? WHERE id = ?", params![note, declined, r])?;
     }
     Ok(())
 }

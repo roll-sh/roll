@@ -393,6 +393,9 @@ pub(crate) const COLUMNS: &[(&str, &str, &str)] = &[
     ("bot_schedules", "untrusted_what", "TEXT"),
     // A routine's revision: every change compares it and swaps.
     ("bot_schedules", "rev", "INTEGER NOT NULL DEFAULT 0"),
+    // What a declined card asked (its title is its person's): `{note, what}`, shown only while
+    // the note is still that decline's, and only to whom `waiting` is.
+    ("bot_schedules", "declined", "TEXT"),
 ];
 
 /// The longest instructions are (16 KiB).

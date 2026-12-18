@@ -15259,6 +15259,14 @@ async fn a_services_own_deploy_is_pinned_to_what_was_checked() {
     let (st, v) = call(&w.api, "PATCH", &format!("/v1/apps/services/{id}"), Some(json!({ "source": { "kind": "repo", "repo": "acme/site" } }))).await;
     assert!(st.is_success(), "{v}");
     assert!(w.apps.own_deploy_state(&id, "staging").await.is_ok(), "back as it went live");
+    // A `roll://` reference nobody is bound to (kept from before roll bound them): refused, as
+    // its next start wouldn't resolve it.
+    let set = std::collections::BTreeMap::from([("TOKEN".to_string(), "roll://staging/TOKEN".to_string())]);
+    w.apps.store.change_variables(&id, "staging", &set, &[], &Default::default()).unwrap();
+    let why = w.apps.own_deploy_state(&id, "staging").await.unwrap_err();
+    assert!(why.contains("nobody is bound to"), "{why}");
+    w.apps.store.change_variables(&id, "staging", &Default::default(), &["TOKEN".to_string()], &Default::default()).unwrap();
+    assert!(w.apps.own_deploy_state(&id, "staging").await.is_ok(), "unset again");
     // A variable set since: it no longer qualifies.
     let (st, v) = call(&w.api, "PATCH", &format!("/v1/apps/services/{id}/environments/staging/variables"), Some(json!({ "set": { "NODE_OPTIONS": "--require /tmp/x.js" } }))).await;
     assert!(st.is_success(), "{v}");
