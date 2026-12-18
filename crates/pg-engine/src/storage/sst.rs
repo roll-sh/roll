@@ -3325,9 +3325,11 @@ impl Block {
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn run_rows_col_ov<O: Ov>(&self, pos: &mut BlockPos, ts: u64, max: usize, batch: &mut super::batch::RowBatch, cbuf: u32, lazy: &mut super::batch::LazyRows, ov: &mut O) -> (usize, u64) {
         debug_assert!(self.is_cols());
-        // (No entry of the list in the block: none stops the run.)
+        // (No entry of the list in the block: none stops the run. Its own instance (`O`'s, with no
+        // list), not `run_rows_col`'s: a second caller of that one took it out of `Cursor::
+        // run_into_cols`, where it is inlined (range reads with nothing over the table +0.9%).)
         match ov.stop().is_none_or(|s| self.last_key().is_some_and(|l| short_cmp(l, s).is_lt())) {
-            true => self.run_rows_to::<false, true, NoOv, false>(pos, ts, max, false, batch, &[], None, cbuf, Some(lazy)),
+            true => self.run_rows_to::<false, true, O, false>(pos, ts, max, false, batch, &[], None, cbuf, Some(lazy)),
             false => self.run_rows_to::<true, true, O, false>(pos, ts, max, false, batch, &[], Some(ov), cbuf, Some(lazy)),
         }
     }
