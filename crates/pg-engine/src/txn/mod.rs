@@ -4100,12 +4100,6 @@ impl TxnState {
         r
     }
 
-    /// Whether this transaction builds an index on plain columns concurrently
-    /// (PROC_IN_SAFE_IC: others' WaitForOlderSnapshots skip it).
-    pub fn set_safe_index_build(&self, on: bool) {
-        self.db.xids().set_safe_ic(self.id, on);
-    }
-
     /// Where the heavyweight locks taken so far end (`release_locks_since`).
     pub fn lock_mark(&self) -> usize {
         self.lock_journal.len()

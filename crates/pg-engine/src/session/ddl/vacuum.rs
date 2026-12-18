@@ -443,7 +443,8 @@ impl Ddl<'_, '_> {
                 // relation's end: others' WaitForOlderSnapshots don't wait for it, as for a safe
                 // concurrent index build, the set `Xids::set_safe_ic` keeps. A VACUUM queued
                 // behind a concurrent build's session lock would deadlock with it otherwise.)
-                let _in_vacuum = (vacuum && !full).then(|| VacuumProc::mark(self));
+                // (PROC_IN_VACUUM: others' WaitForOlderSnapshots skip it.)
+                let _in_vacuum = super::SafeIc::mark(self, vacuum && !full);
                 if skip_locked {
                     if !self.try_lock(r.oid, mode)? {
                         if named {
@@ -2647,21 +2648,3 @@ fn block_xmin(blk: &crate::storage::sst::Block, r: u32) -> u64 {
     blk.col_dir().expect("a column block").xmin_of(&blk.data()[..], r as usize)
 }
 
-/// A plain VACUUM's PROC_IN_VACUUM for its transaction (`Ddl::vacuum`'s relation loop), left
-/// as this drops.
-struct VacuumProc(Arc<crate::txn::xids::Xids>, u64);
-
-impl VacuumProc {
-    fn mark(d: &Ddl) -> VacuumProc {
-        let xids = d.ctx.sess.db.xids().clone();
-        let owner = d.ctx.txn.borrow().id;
-        xids.set_safe_ic(owner, true);
-        VacuumProc(xids, owner)
-    }
-}
-
-impl Drop for VacuumProc {
-    fn drop(&mut self) {
-        self.0.set_safe_ic(self.1, false);
-    }
-}

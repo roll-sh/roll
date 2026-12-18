@@ -9283,6 +9283,8 @@ impl Ddl<'_, '_> {
         };
         // (table, its indexes to rebuild, with its TOAST index).
         let mut work: Vec<(u32, Vec<u32>, bool)> = Vec::new();
+        // (ReindexMultipleTables / ReindexPartitions: each relation in a transaction of its own.)
+        let mut multi = false;
         let storage_indexes = |t: &Table| -> Vec<u32> {
             let mut v: Vec<u32> = t.indexes.iter().chain(&t.pkey_index).copied().collect();
             v.sort();
@@ -9376,6 +9378,7 @@ impl Ddl<'_, '_> {
                         ))
                     })?;
                 }
+                multi |= t.partkey.is_some();
                 for l in leaves(&self.cat, &t) {
                     let mine: Vec<u32> = storage_indexes(&l)
                         .into_iter()
@@ -9462,6 +9465,7 @@ impl Ddl<'_, '_> {
                         ))
                     })?;
                 }
+                multi |= t.partkey.is_some();
                 let ls = leaves(&self.cat, &t);
                 // ReindexRelationConcurrently skips the indexes a failed concurrent build
                 // left INVALID.
@@ -9533,6 +9537,7 @@ impl Ddl<'_, '_> {
                 }
             }
             K::ReindexObjectSchema | K::ReindexObjectDatabase => {
+                multi = true;
                 let database = K::try_from(s.kind) == Ok(K::ReindexObjectDatabase);
                 if database && !s.name.is_empty() && s.name != self.ctx.sess.database {
                     return Err(Error::new(
@@ -9607,6 +9612,11 @@ impl Ddl<'_, '_> {
         let heaps: std::collections::HashSet<u32> =
             work.iter().map(|w| w.0).filter(|o| self.cat.tables.contains_key(o)).collect();
         for (table, indexes, toast) in work {
+            // (ReindexMultipleInternal: the list's transaction commits, then each relation's,
+            // its locks with it.)
+            if multi {
+                self.next_phase(&[])?;
+            }
             // reindex_index / ReindexRelationConcurrently: SHARE on the table and ACCESS
             // EXCLUSIVE on its indexes (CONCURRENTLY: SHARE UPDATE EXCLUSIVE on both).
             let (heap_mode, index_mode) = if concurrently {
@@ -9717,6 +9727,10 @@ impl Ddl<'_, '_> {
                     info(self, format!("index \"{}\" was reindexed", x.name));
                 }
             }
+        }
+        // (And the last one's: the statement ends in a transaction of its own.)
+        if multi {
+            self.next_phase(&[])?;
         }
         self.save()?;
         Ok("REINDEX".into())

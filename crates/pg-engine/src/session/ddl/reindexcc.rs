@@ -107,14 +107,13 @@ impl Ddl<'_, '_> {
         let mut built: Vec<(u32, u64)> = Vec::new();
         for &copy in &copies {
             let (t, ix) = self.reindex_objects(table, copy)?;
-            let safe = safe_build(&ix);
-            self.ctx.txn.borrow().set_safe_index_build(safe);
+            let ic = super::SafeIc::mark(self, safe_build(&ix));
             self.fold_index_predicate(&t, &ix)?;
             // (No newer than the snapshot the build reads the rows at.)
             built.push((copy, self.ctx.txn.borrow().snapshot_ts()));
             self.build_index(&t, &ix)?;
             self.cat.put_index(Index { not_ready: false, ..(*self.cat.indexes[&copy]).clone() });
-            self.ctx.txn.borrow().set_safe_index_build(false);
+            drop(ic);
             self.next_phase(&relock)?;
         }
         // (3) Validation, then the older snapshots, for each.
@@ -123,8 +122,7 @@ impl Ddl<'_, '_> {
         self.next_phase(&relock)?;
         for &(copy, build_ts) in &built {
             let (t, ix) = self.reindex_objects(table, copy)?;
-            let safe = safe_build(&ix);
-            self.ctx.txn.borrow().set_safe_index_build(safe);
+            let ic = super::SafeIc::mark(self, safe_build(&ix));
             report_phase(self, 6);
             // (Only rows committed after the build's snapshot can lack an entry, and an index
             // whose entries are the rows lacks none.)
@@ -135,7 +133,7 @@ impl Ddl<'_, '_> {
                     self.validate_index(&t, &ix, &changed)?;
                 }
             }
-            self.ctx.txn.borrow().set_safe_index_build(false);
+            drop(ic);
             self.next_phase(&relock)?;
             report_phase(self, 7);
             self.ctx.txn.borrow_mut().wait_for_older_snapshots()?;
@@ -191,6 +189,7 @@ impl Ddl<'_, '_> {
                 }
             }
             self.cat.move_comments(old, copy);
+            crate::exec::pgstat::copy_relation_stats(self.ctx, copy, old);
             if let Some(s) = self.cat.colstats.remove(&old) {
                 self.cat.colstats.insert(copy, s);
             }

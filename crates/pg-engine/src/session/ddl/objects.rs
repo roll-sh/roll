@@ -544,7 +544,7 @@ impl Ddl<'_, '_> {
         self.next_phase(&relock)?;
         // (2) The build.
         let (t, ix) = self.phase_objects(table, oid)?;
-        self.ctx.txn.borrow().set_safe_index_build(safe);
+        let ic = super::SafeIc::mark(self, safe);
         super::idxprogress::report_phase(self, 1);
         self.ctx.txn.borrow_mut().wait_for_lockers(table, LockMode::Share)?;
         self.fold_index_predicate(&t, &ix)?;
@@ -552,11 +552,11 @@ impl Ddl<'_, '_> {
         let build_ts = self.ctx.txn.borrow().snapshot_ts();
         self.build_index(&t, &ix)?;
         self.cat.put_index(Index { not_ready: false, ..(*self.cat.indexes[&oid]).clone() });
-        self.ctx.txn.borrow().set_safe_index_build(false);
+        drop(ic);
         self.next_phase(&relock)?;
         // (3) Validation, the older snapshots, valid.
         let (t, ix) = self.phase_objects(table, oid)?;
-        self.ctx.txn.borrow().set_safe_index_build(safe);
+        let ic = super::SafeIc::mark(self, safe);
         super::idxprogress::report_phase(self, 3);
         self.ctx.txn.borrow_mut().wait_for_lockers(table, LockMode::Share)?;
         super::idxprogress::report_phase(self, 6);
@@ -570,7 +570,7 @@ impl Ddl<'_, '_> {
         }
         super::idxprogress::report_phase(self, 7);
         self.ctx.txn.borrow_mut().wait_for_older_snapshots()?;
-        self.ctx.txn.borrow().set_safe_index_build(false);
+        drop(ic);
         self.cat.put_index(Index { valid: true, ..ix });
         Ok(())
     }
