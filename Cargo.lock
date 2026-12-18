@@ -10049,6 +10049,7 @@ dependencies = [
  "hyper-util",
  "opentelemetry-proto",
  "parking_lot",
+ "pg-control",
  "prost",
  "rand 0.8.8",
  "reqwest",

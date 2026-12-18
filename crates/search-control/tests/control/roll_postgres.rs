@@ -56,7 +56,7 @@ impl Databases for Fake {
         self.issued.lock().unwrap().push(role.to_string());
         if let Some(addr) = &self.pg {
             // rolld's own SQL for it, as the superuser.
-            superuser(addr).await.batch_execute(&search_control::roll_postgres::reader_sql(role, None)).await.map_err(|e| e.to_string())?;
+            superuser(addr).await.batch_execute(&format!("{}{}", pg_control::roles::READER_SQL, search_control::roll_postgres::reader_sql(role, None))).await.map_err(|e| e.to_string())?;
         }
         Ok(())
     }
@@ -64,7 +64,7 @@ impl Databases for Fake {
         let addr = self.pg.clone().ok_or("no Postgres here")?;
         let password = format!("pw{}", std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos());
         let until = (chrono::Utc::now() + chrono::Duration::seconds(120)).to_rfc3339();
-        superuser(&addr).await.batch_execute(&search_control::roll_postgres::reader_sql(role, Some((&password, &until)))).await.map_err(|e| e.to_string())?;
+        superuser(&addr).await.batch_execute(&format!("{}{}", pg_control::roles::READER_SQL, search_control::roll_postgres::reader_sql(role, Some((&password, &until))))).await.map_err(|e| e.to_string())?;
         *self.last.lock().unwrap() = Some((role.to_string(), password.clone()));
         Ok(Login { host: "127.0.0.1".into(), addr: addr.parse().unwrap(), user: role.into(), password, database: SUPERUSER.2.into(), options: String::new(), tls: false })
     }
@@ -204,15 +204,12 @@ async fn a_roll_postgres_table_lands_and_follows_updates() {
     let su = superuser(&addr).await;
     let schema = format!("rp{}", std::process::id());
     // The app's objects are its owner role's, as in roll Postgres; the owner may make functions in
-    // `public` too. `roll_reader` as roll Postgres keeps it (docs/permissions.md): `USAGE` on the
-    // app's schemas and `SELECT` on what's in them, by default privileges, and no owner's role.
+    // `public` too. `roll_reader` is roll Postgres' own (`pg_control::roles::READER_SQL`, which the
+    // fake runs first at every issue and login, as rolld does).
     su.batch_execute(&format!(
-        "DO $$ BEGIN IF NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = '{OWNER}') THEN CREATE ROLE {OWNER} NOLOGIN; END IF; \
-                     IF NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'roll_reader') THEN CREATE ROLE roll_reader NOLOGIN; END IF; END $$; \
+        "DO $$ BEGIN IF NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = '{OWNER}') THEN CREATE ROLE {OWNER} NOLOGIN; END IF; END $$; \
          GRANT CREATE ON SCHEMA public TO {OWNER}; \
          DROP SCHEMA IF EXISTS {schema} CASCADE; CREATE SCHEMA {schema} AUTHORIZATION {OWNER}; \
-         GRANT USAGE ON SCHEMA {schema} TO roll_reader; \
-         ALTER DEFAULT PRIVILEGES FOR ROLE {OWNER} IN SCHEMA {schema} GRANT SELECT ON TABLES TO roll_reader; \
          SET ROLE {OWNER}; \
          CREATE TABLE {schema}.products (id int PRIMARY KEY, name text NOT NULL, price numeric NOT NULL, updated_at timestamptz NOT NULL DEFAULT now()); \
          INSERT INTO {schema}.products (id, name, price, updated_at) VALUES (1, 'tea', 4.5, now() - interval '2 hours'), (2, 'cake', 7, now() - interval '30 minutes'), (3, 'jam', 3.25, now() - interval '1 hour'); \

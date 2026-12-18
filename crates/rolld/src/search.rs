@@ -978,10 +978,11 @@ async fn login_at(uri: &str, role: &str, password: String) -> Result<search_cont
 }
 
 /// What a login runs, as roll's own SQL: [`pg_control::roles::QUIET`] first (its statements
-/// neither tracked nor logged, a failed one's text included), then the reader given `verifier`
-/// until `until`.
+/// neither tracked nor logged, a failed one's text included), then roll Postgres' `roll_reader`
+/// kept current ([`pg_control::roles::READER_SQL`]: made if missing, what the owners made since
+/// granted to it), then the reader given `verifier` until `until`.
 fn login_sql(role: &str, verifier: &str, until: &str) -> (&'static str, String) {
-    (pg_control::roles::QUIET, search_control::roll_postgres::reader_sql(role, Some((verifier, until))))
+    (pg_control::roles::QUIET, format!("{}{}", pg_control::roles::READER_SQL, search_control::roll_postgres::reader_sql(role, Some((verifier, until)))))
 }
 
 impl PostgresForSearch {
@@ -1023,7 +1024,7 @@ impl search_control::roll_postgres::Databases for PostgresForSearch {
 
     async fn issue(&self, project: &str, branch: &str, role: &str) -> Result<(), String> {
         let (_, ep) = self.endpoint(project, branch, role)?.ok_or("the database's branch is gone")?;
-        let sql = search_control::roll_postgres::reader_sql(role, None);
+        let sql = format!("{}{}", pg_control::roles::READER_SQL, search_control::roll_postgres::reader_sql(role, None));
         self.control.query(&ep.id, &sql, pg_control::SqlAs::Internal).await.map(drop).map_err(|e| format!("making the connector's role failed: {e}"))
     }
 
@@ -1091,7 +1092,7 @@ mod postgres_for_search_tests {
         let (first, sql) = login_sql("roll_srch_0123456789abcdef", &verifier, "2026-12-18T00:02:00Z");
         assert_eq!(first, pg_control::roles::QUIET);
         assert!(sql.contains(&verifier) && !sql.contains("the-password"));
-        assert!(sql.contains("GRANT roll_reader TO roll_srch_0123456789abcdef"), "{sql}");
+        assert!(sql.starts_with(pg_control::roles::READER_SQL) && sql.contains("GRANT roll_reader TO roll_srch_0123456789abcdef"), "roll_reader isn't kept first: {sql}");
         assert!(!sql.contains("GRANT pg_read_all_data") && !sql.contains("OWNERS"), "{sql}");
     }
 }

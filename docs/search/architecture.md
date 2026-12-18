@@ -1665,13 +1665,14 @@ through its own context.
   `SqlAs::Owner`). It is a member of roll Postgres' fixed `roll_reader` role and of nothing else
   (`INHERIT TRUE, SET FALSE` from 16; re-checked and re-granted at every login): `SELECT` on the
   app schemas' tables, views and sequences and `USAGE` on those schemas, kept current by default
-  privileges (docs/permissions.md, "roll_reader"), so it reads the app's tables under their
-  row-security policies and nothing more. Never an owner's role: an owner may hold
+  privileges (docs/permissions.md; rolld runs pg-control's `roles::READER_SQL` before every issue
+  and login, which makes the role if it's missing and grants it what the owners made since), so it
+  reads the app's tables under their row-security policies and nothing more. Never an owner's role: an owner may hold
   `pg_read_all_data` itself (a roll secrets write link's role that came to own a table in a
   migration), and owners write and signal. Never `pg_read_all_data`: an owner's view,
   row-security policy, type or function runs as the reader, and a reader that could read what only
   a superuser may (`pg_authid`'s verifiers, `pg_subscription`'s connection strings, foreign
-  servers' passwords) would hand it to them, into the index. A `roll_reader` that isn't there, can
+  servers' passwords) would hand it to them, into the index. A `roll_reader` that can
   sign in, has an attribute or is a member by any path of a superuser or of a role that reads
   everything, reads other sessions or signals them is refused, and nothing is changed. Its sessions'
   transactions are read-only (`ALTER ROLE … SET default_transaction_read_only`, the connection's

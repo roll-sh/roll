@@ -278,9 +278,9 @@ pub fn valid_role(role: &str) -> bool {
 pub const READER_MARK: &str = "roll:search-reader";
 
 /// The role a connector's reader is a member of, and of nothing else: roll Postgres' fixed reader
-/// role (docs/permissions.md, "roll_reader"), which holds `SELECT` on the app schemas' tables, views
-/// and sequences and `USAGE` on those schemas, kept current by default privileges, and is a member
-/// of no owner.
+/// role (pg-control `roles::READER_SQL`, docs/permissions.md), which holds `SELECT` on the app
+/// schemas' tables, views and sequences and `USAGE` on those schemas, kept current by the owners'
+/// default privileges, and is a member of no owner and of no predefined role.
 pub const READER_GROUP: &str = "roll_reader";
 
 /// What neither a reader nor [`READER_GROUP`] may ever be a member of, by any path: a superuser's
@@ -311,8 +311,9 @@ fn reader_check() -> String {
 /// (an owner may hold `pg_read_all_data` itself, as a roll secrets write link's role that came to
 /// own a table does, and it writes and signals), and never `pg_read_all_data`: an owner's view,
 /// policy, type or function runs as the reader, so a reader that could read what only a superuser
-/// may would hand it to them. [`READER_GROUP`] must be there and hold none of [`FORBIDDEN`] (roll
-/// Postgres makes it); otherwise nothing is changed and the statement fails.
+/// may would hand it to them. [`READER_GROUP`] is roll Postgres' (rolld runs its
+/// `roles::READER_SQL` first, which makes it and grants what's missing); one that holds any of
+/// [`FORBIDDEN`] or an attribute is refused, nothing changed.
 ///
 /// Its sessions' transactions are read-only (`default_transaction_read_only`, which a sync's own
 /// transactions are too; with only `SELECT` it can't write anyway, but a `SECURITY DEFINER`
@@ -331,9 +332,6 @@ pub fn reader_sql(role: &str, login: Option<(&str, &str)>) -> String {
         "DO $roll_reader$ DECLARE r pg_catalog.pg_roles%ROWTYPE; g pg_catalog.pg_roles%ROWTYPE; o record; \
            v16 boolean := pg_catalog.current_setting('server_version_num')::pg_catalog.int4 OPERATOR(pg_catalog.>=) 160000; BEGIN \
            SELECT * INTO g FROM pg_catalog.pg_roles WHERE rolname OPERATOR(pg_catalog.=) '{READER_GROUP}'; \
-           IF NOT FOUND THEN \
-             RAISE EXCEPTION 'this database has no {READER_GROUP} role yet' USING ERRCODE = 'undefined_object'; \
-           END IF; \
            IF g.rolsuper OR g.rolcreaterole OR g.rolcreatedb OR g.rolreplication OR g.rolbypassrls OR g.rolcanlogin \
               OR EXISTS (SELECT 1 FROM pg_catalog.pg_roles s WHERE (s.rolsuper OR s.rolname IN ({FORBIDDEN})) AND s.oid <> g.oid AND pg_catalog.pg_has_role(g.oid, s.oid, 'MEMBER')) THEN \
              RAISE EXCEPTION '{READER_GROUP} reads more than the app''s tables: a connector won''t sign in through it' USING ERRCODE = 'insufficient_privilege'; \
