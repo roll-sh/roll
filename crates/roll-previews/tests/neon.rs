@@ -111,6 +111,15 @@ impl roll_previews::ports::Reveal for Secrets {
             _ => Err(format!("{maker} may not read {reference}")),
         }
     }
+    fn keep_lasting(&self, _: &roll_previews::ports::Asker<'_>, _: &str, _: &[roll_previews::ports::Reads], _: &[roll_previews::ports::Reads]) -> roll_previews::Result<Vec<Value>> {
+        Ok(Vec::new())
+    }
+    fn unheld(&self, _: &str, _: &[roll_previews::ports::Reads]) -> Result<Vec<String>, String> {
+        Ok(Vec::new())
+    }
+    fn asks_approval(&self, _: &str, _: &str) -> Result<bool, String> {
+        Ok(false)
+    }
 }
 
 fn database() -> Value {
