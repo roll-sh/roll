@@ -131,6 +131,9 @@ group_roles(project_id, group_id, role, environments, added_by, added_at, PRIMAR
 deleted_group_roles(...the same columns..., PRIMARY KEY (project_id, group_id))
 group_fanout(event_id, user_id, PRIMARY KEY (event_id, user_id))  -- who a group event may have cut off
 shortcuts(user_id, kind, ref, added_at, PRIMARY KEY (user_id, kind, ref))  -- kind: project or a resource kind
+project_event_heads(project_id PRIMARY KEY, seq)  -- each project's head; the row named '*' is the live feed's
+project_events(project_id, seq, at, kind, subject, data, gseq, PRIMARY KEY (project_id, seq))  -- gseq: the live feed's cursor
+provisioning(kind, ref, state, error, at, PRIMARY KEY (kind, ref))  -- only while not ready
 ```
 
 Projects from before owners become the operator's: a one-time migration moves the old tables
@@ -186,6 +189,7 @@ Bodies are JSON. Every error is `{"error": string}`, plus a `code` when a produc
 | `DELETE /v1/workspace/projects/{id}/resources/{kind}/{ref}` | | 204 |
 | `GET /v1/workspace/projects/{id}/members` | | `Member[]` (emails only for its admins) |
 | `GET /v1/workspace/projects/{id}/events?after=&limit=&kinds=&latest=1` | | `{events: [{seq, at, kind, data}], next}` ([Events](#events)) |
+| `GET /v1/workspace/feed?after=&limit=&latest=1` | | `{events: [{seq, project, at, kind, data}], next}`; with `Accept: text/event-stream`, the same events as they're written ([The live feed](#the-live-feed)) |
 | `PATCH /v1/workspace/projects/{id}/members/{user}` | `{role?, environments?}` | `Member` |
 | `DELETE /v1/workspace/projects/{id}/members/{user}` | | 204 |
 | `DELETE /v1/workspace/projects/{id}/members/me` | | 204: leave |
@@ -329,8 +333,8 @@ its phase 2 policy (below).
 
 ### Events
 
-`GET …/projects/{id}/events?after=<seq>&limit=&kinds=` is what changed in who holds a role on a
-project, in order after a cursor: a follower asks with its last `next` instead of polling the
+`GET …/projects/{id}/events?after=<seq>&limit=&kinds=` is what changed in a project (who holds a
+role on it, the project itself, what's on its canvas), in order after a cursor: a follower asks with its last `next` instead of polling the
 members list. It's what roll MCP's `workspace.event` reads (mapped by roll MCP's feed table), as
 `secrets.event` reads roll secrets' feed (docs/secrets.md, "Events"). It answers
 `{events: [{seq, at, kind, data}], next}`. `limit` is 1–500 (default 100). `kinds` is
@@ -366,9 +370,92 @@ answers `{events: [], next}` at the head, for a follower that starts from now (w
 | `invite.sent` | an invite was made | `invite`, `email` (admins only), `role`, `environments`, `expires_at` |
 | `invite.accepted` | an invite was accepted | `invite`, `user`, `handle`, `role`, `environments` |
 | `invite.revoked` | an invite stopped working unused: `reason` is `revoked`, `replaced` (a new invite to the same address), `declined` (with `user`, `handle`), `inviter_role` (its inviter's role no longer gives it), `inviter_offboarded` or `leaked` | `invite`, `role`, `environments`, `reason` |
+| `project.created` | the project was made (the first event of every project) | `name`, `owner` |
+| `project.updated` | its name, description or icon changed, or it moved into or out of an org | `name`, `description` (each `null` when unchanged), `icon` (whether it changed: never the picture); a move: `owner` |
+| `project.deleted` | it was deleted (kept to be restored) | `name` |
+| `project.restored` | it came back | `name` |
+| `resource.placed` | a resource was put on its canvas (a person, a bot through the API, a create placed with `X-Roll-Project`), moved on it, or moved here from another project | `kind`, `ref`, `x`, `y`, `added_at`, `from` (the project it left, or `null`), `provisioning` ([Provisioning](#provisioning), or `null`) |
+| `resource.removed` | a resource was taken off: `reason` is `removed`, `moved` (with `to`), or `deleted` (its product deleted it, `Workspace::forget_resource`) | `kind`, `ref`, `reason`, `to` |
+| `resource.state` | a resource's provisioning flipped ([Provisioning](#provisioning)) | `kind`, `ref`, `state` (`creating`, `ready`, `failed`), `error` |
+| `resource.changed` | a part of a resource changed state in its product ([Parts of a resource](#parts-of-a-resource)) | `kind`, `ref`, `part`, `id`, `state`, and the part's own fields (`count`, `reason`) |
+
+The members page's history reads only `member.*`, `group.*` and `invite.*`.
 
 A group's members coming and going changes what its people hold here too, but those are the
 group's records (roll's audit log), not the project's: they aren't events here.
+
+### The live feed
+
+`GET /v1/workspace/feed` is every project's events in one sequence, for whoever follows all the
+projects they see at once: the dashboard (sidebar, Home, the canvas, a bot's receipts) and roll
+MCP's `workspace.change`. "Everything is realtime": what a bot or a teammate makes shows up as it's
+written, never at the next poll.
+
+- **One cursor.** Each event takes the next `gseq` from the head row `*` of `project_event_heads`
+  in the change's own write, taken before the project's head (so two writes never take them in
+  opposite orders), the same way the project's `seq` is taken: rows commit in `gseq` order, and a
+  follower past 7 has already been able to see 6. An event is `{seq, project, at, kind, data}`
+  with `seq` the `gseq`. `?after=`, `?limit=` (1–500) and `?latest=1` are the project feed's.
+- **A stream.** With `Accept: text/event-stream` the route answers SSE: each event as `data:`
+  with its cursor as `id:`. It starts at `Last-Event-ID` (or `?after=`, the newer of the two), and
+  without either at the head (`?latest=1` is a 400 here). A committed event wakes the stream's
+  reader through the database's worker channel (`roll_workspace_feed`: Postgres `NOTIFY` at the
+  commit, reaching every node; SQLite in process), and what it sends is read from the table, so a
+  stream on any node gets every event, a reconnect from its cursor misses none, and the channel is
+  only ever a hint (a 45 s timer reads anyway). Each stream ends after 5 minutes and the client
+  reconnects from its cursor: the gate looks the session or token up again then, so a revoked
+  token or a signed-out session stops within that. A caller holds at most 8 streams (429 `limit`).
+- **Who sees what, now.** Every event is asked, as it's read, whether the caller reaches its
+  project (a member, through a group, or through its org: as `GET …/projects/{id}`) and whether
+  their grant reads it (`R` on the project, `Actor::allowed`): never remembered from an earlier
+  event or stream. Someone taken out of a project gets the `member.removed` (or
+  `member.deactivated`) about themselves and nothing of the project after it; a direct member gets
+  its `project.deleted`. An invite's `email` only for whoever manages the project. Everything
+  else of a project the caller doesn't reach is skipped, and the cursor passes it.
+- The route is any grant's in the catalogue (`R`, `AnyGrant`): the workspace filters each event.
+
+The dashboard (`lib/workspace-store.ts`, `lib/workspace-live.ts`; `lib/workspace-cards.ts` for a receipt's link, with nothing else imported) reads the feed's head before it
+reads the projects, follows the stream from there and applies each event in place: a card placed,
+moved, taken off or flipping state; a project made, renamed, restored or deleted. A resource it has
+no view of yet has its product's list read first, so a card never shows as missing between its
+placement and its product's answer. It arrives with `.rise`. A full read stays the safety net:
+every 5 minutes while the stream is open, every minute while it isn't, never while the tab is
+hidden (a tab hidden a minute lets its stream go, and resumes from its cursor when it's back). A
+canvas opens a card from `?card=<kind>:<ref>`, which is where a bot's receipt for something it made
+links.
+
+### Provisioning
+
+A resource a person or a bot makes is on its canvas at once; while its product is still making it,
+its card says `creating`, then `ready` (the card shows what its product says), or `failed` with
+why. `Workspace::provisioning(kind, ref, state, error)` keeps it (the `provisioning` table, keyed
+by the resource whatever canvases it's on; `ready` deletes the row) and writes a `resource.state`
+event in every project whose canvas it's on, in one write; telling the same state again writes
+nothing. A placement made while it's being made carries it (`resource.placed`'s `provisioning`,
+and `Resource.provisioning` in every project read). Each product tells it where it already knows:
+
+| Kind | Creating | Ready | Failed |
+| --- | --- | --- | --- |
+| `repo` (an import from GitHub or another host) | the repo is made with an import (`Code::on_provisioning`, rolld hands it on) | the import's `done` | the import's `error`, its words |
+| `service` (roll apps) | its first production deploy starts with nothing live | a deployment goes live in production | that first deploy failed or was canceled with nothing live (roll's words, never the build's output) |
+| `postgres`, `redis`, `nosql`, `search`, `stream`, `bucket`, `queue`, `tasks`, `mcp_upstream` | — | made in the create's own request: placed means ready | the create's own error |
+
+### Parts of a resource
+
+Some resources have parts that move on their own after they're made: a search cluster's
+connectors (`copying` with a `count`, `syncing`, `synced`, `lagging`, `paused`, `failed` with a
+`reason`, `pending`). `Workspace::resource_changed(kind, ref, data)` writes a `resource.changed`
+event in every project whose canvas the resource is on (nothing on no canvas) and keeps nothing:
+the product's own status is the truth (a search cluster's `status.connectors` on its GET), and a
+follower reads the product again on the event, as the dashboard does (it reads the kind's list).
+A product may call it from an in-process broadcast (search's `Control::connector_events()`): the
+broadcast only triggers a durable event, and one it drops under lag is caught by the follower's
+next read of the product (the dashboard's safety read), never by the feed depending on it.
+
+Postgres is through its public interface only: a project is made in its create, and an endpoint
+that sleeps and wakes is the card's state (`Running`, `Scaled to zero`), not its making. A
+product's tell is written after its own commit (another database), so a crash in between loses
+it: the dashboard's safety read and the product's own state on the card still say the truth.
 
 ## Shapes
 
@@ -380,7 +467,7 @@ type Icon = { color?: Color } & (
   | { kind: "image"; url: string } // data:image/png|jpeg|webp;base64,…, at most 200 KiB; never SVG
 );
 type Color = "slate" | "violet" | "purple" | "pink" | "rose" | "teal" | "cyan" | "green";
-type Resource = { kind: Kind; ref: string; x: number; y: number; added_at: number };
+type Resource = { kind: Kind; ref: string; x: number; y: number; added_at: number; provisioning?: { state: "creating" | "failed"; error?: string; at: number } };
 type Shortcut = { kind: "project" | Kind; ref: string; project: string; org: { id: string; name: string; display_name: string }; added_at: number };
 ```
 

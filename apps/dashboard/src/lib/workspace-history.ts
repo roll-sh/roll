@@ -78,5 +78,8 @@ export function eventLine(e: WorkspaceEvent, names: Map<string, string>): string
       if (d.reason === "declined") return `${who} declined an invite`;
       if (d.reason === "revoked") return `${by} revoked an invite`;
       return `An invite ${REVOKED[text(d.reason)] ?? "stopped working"}`;
+    default:
+      // The project's and its canvas's (the live feed's): not who's here.
+      return null;
   }
 }

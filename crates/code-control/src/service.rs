@@ -429,7 +429,12 @@ impl Code {
         };
         self.store.create_repo(&row.id)?;
         match self.db.insert_repo(&row)? {
-            crate::db::NameClaim::Claimed => {}
+            crate::db::NameClaim::Claimed => {
+                // An import starts with it: its card shows it being made until it's done.
+                if row.import.is_some() {
+                    self.import_state(&row.id, "importing", None);
+                }
+            }
             claim => {
                 self.store.delete_repo(&row.id).await?;
                 return Err(Error::Conflict(match claim {
@@ -521,6 +526,10 @@ impl Code {
         // Its releases' files: every object under the repo's own prefix (no other repo's are there).
         if let Err(e) = self.objects.delete_prefix(&crate::releases::assets_prefix(&r.id)).await {
             tracing::warn!(repo = %r.id, error = %e, "removing a deleted repo's release files");
+        }
+        // Its comments' pictures, the same way.
+        if let Err(e) = self.objects.delete_prefix(&crate::attachments::prefix(&r.id)).await {
+            tracing::warn!(repo = %r.id, error = %e, "removing a deleted repo's pictures");
         }
         // Its queue worker notices the repo is gone and stops.
         self.unsettle(&r.id);

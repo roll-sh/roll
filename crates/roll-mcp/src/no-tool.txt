@@ -104,6 +104,7 @@ DELETE /v1/previews/{id}/shell/sessions/{sh}                                   i
 POST /v1/previews/{id}/shell/sessions/{sh}/keys                                answers or sets a credential
 POST /v1/previews/{id}/shell/sessions/{sh}/resize                              interactive (a shell, files, a forward): an admin's, live
 GET /v1/previews/{id}/shell/sessions/{sh}/screen                               interactive (a shell, files, a forward): an admin's, live
+POST /v1/previews/{id}/sign-off                                                a person's call (approving, accepting, cutting off)
 POST /v1/previews/{id}/visual/accept                                           a person's call (approving, accepting, cutting off)
 POST /v1/previews/{id}/visual/refuse                                           a person's call (approving, accepting, cutting off)
 POST /v1/previews/{id}/notes                                                   a person's call (a note or a reply roll's window posts as them on a preview of no change; a change's are roll code reviews)
@@ -310,6 +311,7 @@ POST /v1/access/approvals/{id}/approve                                         a
 GET /v1/access/elevations/{id}                                                 one elevation: access_elevations lists them, with the same fields
 GET /v1/workspace/projects/{id}/elevation-policy                               the dashboard's (a project's elevation policy, in its settings)
 PUT /v1/workspace/projects/{id}/elevation-policy                               a person's call: who may elevate in a project, and who approves, is its admins' (members v1.1)
+GET /v1/workspace/feed                                                         an MCP Events feed (workspace.change), mapped by roll MCP's feed table; the dashboard streams it
 GET /v1/workspace/projects/{id}/events                                         an MCP Events feed (workspace.event), mapped by roll MCP's feed table
 PUT /v1/workspace/projects/{id}/homes/{product}/{ref}                          an admin's: where a product's resource lives for the project (#501)
 GET /v1/workspace/projects/{id}/invites                                        a person's call: invites are a signed-in person's (#501)

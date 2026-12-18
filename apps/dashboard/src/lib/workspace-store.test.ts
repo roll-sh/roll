@@ -2,6 +2,15 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 
 /** rolld as far as the workspace needs it: Redis, buckets and the workspace API. */
 function fakeRolld() {
+  // The live feed: a stream the test writes events into, and the URLs it was opened at.
+  const feed = {
+    urls: [] as string[],
+    controller: null as ReadableStreamDefaultController<Uint8Array> | null,
+    send(seq: number, ev: { project: string; kind: string; data: Record<string, unknown> }) {
+      const line = JSON.stringify({ seq, at: 5, ...ev, data: { actor: "usr_bot", ...ev.data } });
+      feed.controller?.enqueue(new TextEncoder().encode(`id: ${seq}\ndata: ${line}\n\n`));
+    },
+  };
   const placed: { kind: string; ref: string; x: number; y: number }[] = [];
   const redis: { id: string; name: string }[] = [];
   // A read of the projects can be held, to overlap a write.
@@ -14,6 +23,13 @@ function fakeRolld() {
     const method = init?.method ?? "GET";
     const body = init?.body ? JSON.parse(String(init.body)) : undefined;
     if (path === "/v1/info") return json({ version: "t", node: "n", products: ["redis", "storage"] });
+    if (path === "/v1/workspace/feed") {
+      const accept = new Headers(init?.headers).get("accept") ?? "";
+      if (!accept.includes("text/event-stream")) return json({ events: [], next: 7 });
+      feed.urls.push(input);
+      const stream = new ReadableStream<Uint8Array>({ start: (c) => void (feed.controller = c) });
+      return new Response(stream, { headers: { "content-type": "text/event-stream" } });
+    }
     if (path === "/v1/workspace/projects") {
       const now = placed.map((r) => ({ ...r, added_at: 1 }));
       await gate;
@@ -45,7 +61,7 @@ function fakeRolld() {
       release();
     };
   };
-  return { fetch, placed, redis, hold, answer: (s: 200 | 403 | 500) => (redisAnswer = s) };
+  return { fetch, placed, redis, hold, answer: (s: 200 | 403 | 500) => (redisAnswer = s), feed };
 }
 
 const redisDb = (d: { id: string; name: string }) => ({
@@ -112,6 +128,36 @@ describe("keeping up", () => {
     release();
     await read;
     expect(workspaceState().projects[0].resources.map((r) => r.x)).toEqual([300]);
+  });
+});
+
+describe("the live feed", () => {
+  it("puts a resource made through the API on its canvas as it's written, without a poll", async () => {
+    const rolld = fakeRolld();
+    vi.stubGlobal("fetch", rolld.fetch);
+    const { liveFeed, loadWorkspace, workspaceState, flushLive } = await import("./workspace-store");
+    await loadWorkspace();
+    liveFeed.follow();
+    await vi.waitFor(() => expect(rolld.feed.controller).not.toBeNull());
+    // Opened after the head read before the projects: nothing written in between is missed.
+    expect(rolld.feed.urls).toEqual(["http://127.0.0.1:7070/v1/workspace/feed?after=7"]);
+    const reads = () => rolld.fetch.mock.calls.filter(([u]) => new URL(u).pathname === "/v1/workspace/projects").length;
+    const before = reads();
+
+    // A bot makes a cache through the API: rolld places it, and the feed says so.
+    rolld.redis.push({ id: "rdb_9", name: "sessions" });
+    rolld.feed.send(8, { project: "prj_a", kind: "resource.placed", data: { kind: "redis", ref: "rdb_9", x: 40, y: 0, added_at: 5, from: null, provisioning: null } });
+    await vi.waitFor(() => expect(workspaceState().projects[0].resources.map((r) => r.ref)).toEqual(["rdb_9"]));
+    await flushLive();
+    // With its product's view (read for it, so the card never shows as missing), arriving.
+    expect(workspaceState().inventory.get("redis:rdb_9")?.name).toBe("sessions");
+    expect(workspaceState().fresh?.has("redis:rdb_9")).toBe(true);
+    expect(reads()).toBe(before);
+
+    // Taken off elsewhere: gone here too.
+    rolld.feed.send(9, { project: "prj_a", kind: "resource.removed", data: { kind: "redis", ref: "rdb_9", reason: "removed" } });
+    await vi.waitFor(() => expect(workspaceState().projects[0].resources).toEqual([]));
+    liveFeed.stop();
   });
 });
 

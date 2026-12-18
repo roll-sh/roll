@@ -1404,6 +1404,8 @@ impl Workspace {
                 c.execute("UPDATE resources SET owner = ? WHERE project_id = ?", [org.as_str(), project])?;
                 c.execute("UPDATE projects SET owner = ? WHERE id = ?", [org.as_str(), project])?;
                 record(c, now, "project.transfer", project, &actor, None, json!({ "from": from, "to": org }))?;
+                // The org's people reach it now: the live feed tells them.
+                crate::events::emit(c, project, now, crate::events::Kind::ProjectUpdated, project, &actor.id, json!({ "owner": org }))?;
             }
             let mut p = load(c, project)?;
             if let Some(u) = &user {
@@ -1464,6 +1466,7 @@ impl Workspace {
                 params![project, user, user, now],
             )?;
             record(c, now, "project.transfer", project, &actor, None, json!({ "from": org, "to": user }))?;
+            crate::events::emit(c, project, now, crate::events::Kind::ProjectUpdated, project, &actor.id, json!({ "owner": user }))?;
             for m in &members {
                 record(c, now, "org.lost", &org, &actor, Some(m), json!({ "projects": [project] }))?;
                 crate::shortcuts::forget_project(c, m, project)?;

@@ -11,6 +11,8 @@
 //! @roll preview redeploy|reset|wake|sleep|keep [hours]
 //!                                    act on the change's preview (a pull request's conversation)
 //! @roll preview open /path           the page the change is about (`/`: none)
+//! @roll preview sign-off [@a @b|none] who else signs off on its preview (none: the change's own
+//!                                    additions taken back; alone: who is asked and who has)
 //! @roll <anything else>              a question, answered in the thread
 //! ```
 
@@ -50,13 +52,19 @@ pub enum PreviewAction {
     /// at [`PreviewAction::OPEN_MAX`] characters, `""` when there's none). Whether it's a page of
     /// the preview is the preview backend's to say.
     Open(String),
+    /// Who else signs off on the change's preview: the words after `sign-off` as written (at most
+    /// [`PreviewAction::SIGN_OFF_MAX`], each cut at 64 characters; none: say who is asked). Who
+    /// they name, and whether they may be asked, is the preview backend's to say.
+    SignOff(Vec<String>),
 }
 
 impl PreviewAction {
     /// What each does, for the answer to one it doesn't know.
     /// The most of `open`'s word that's carried (a page is shorter: the backend refuses the rest).
     pub const OPEN_MAX: usize = 256;
-    pub const HELP: &'static str = "`@roll preview redeploy` (build and deploy it again), `@roll preview reset` (its data branched again from the parents), `@roll preview wake`, `@roll preview sleep`, `@roll preview keep [hours]` (past its TTL, 24 hours unless said), `@roll preview open /path` (the page this change is about: where its link lands and the page taken first; `/` for none), `@roll preview approve` (a fork's head runs, from someone who can push)";
+    /// The most words of `sign-off` that are carried.
+    pub const SIGN_OFF_MAX: usize = 12;
+    pub const HELP: &'static str = "`@roll preview redeploy` (build and deploy it again), `@roll preview reset` (its data branched again from the parents), `@roll preview wake`, `@roll preview sleep`, `@roll preview keep [hours]` (past its TTL, 24 hours unless said), `@roll preview open /path` (the page this change is about: where its link lands and the page taken first; `/` for none), `@roll preview sign-off @handle …` (who else signs off on its preview, where the project asks for a sign-off; `none` takes this change's own back; alone, who is asked), `@roll preview approve` (a fork's head runs, from someone who can push)";
 }
 
 /// The command in a comment, if it mentions `@roll` (not `@rollbar`, not inside code: a code
@@ -137,6 +145,7 @@ fn command(rest: &str) -> Command {
             ["keep", n, ..] => n.trim_end_matches(['h', '.']).parse().ok().map(PreviewAction::Keep),
             // A path's case is its own: the word as written, not lowered.
             ["open", ..] => Some(PreviewAction::Open(rest.split_whitespace().nth(2).unwrap_or("").chars().take(PreviewAction::OPEN_MAX).collect())),
+            ["sign-off" | "signoff", ..] => Some(PreviewAction::SignOff(rest.split_whitespace().skip(2).take(PreviewAction::SIGN_OFF_MAX).map(|w| w.trim_end_matches([',', '.']).chars().take(64).collect()).collect())),
             _ => None,
         }),
         _ => {
@@ -169,6 +178,8 @@ mod tests {
         assert_eq!(p("@roll preview"), Some(Command::Preview(None)));
         assert_eq!(p("@roll preview open /Checkout?step=2 please"), Some(Command::Preview(Some(PreviewAction::Open("/Checkout?step=2".into())))));
         assert_eq!(p("@roll preview open"), Some(Command::Preview(Some(PreviewAction::Open(String::new())))));
+        assert_eq!(p("@roll preview sign-off @Ada, @bob."), Some(Command::Preview(Some(PreviewAction::SignOff(vec!["@Ada".into(), "@bob".into()])))));
+        assert_eq!(p("@roll preview sign-off"), Some(Command::Preview(Some(PreviewAction::SignOff(Vec::new())))));
     }
     use super::*;
 

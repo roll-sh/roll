@@ -587,10 +587,12 @@ async fn run_with(mut args: Args) -> anyhow::Result<()> {
     // roll code: same object storage; previews branch roll Postgres and Redis; checks and
     // sandboxes read roll secrets once it's open (below).
     let code_secrets = secrets::ForCode::default();
+    // …and get their key for a change's preview from roll previews once it's open (below).
+    let check_keys = previews::CheckKeys::default();
     let code = match on.on(Product::Code) {
         true => {
             let data = code_preview::RollData { postgres: postgres.as_ref().map(|p| p.control.clone()), redis: redis.as_ref().map(|r| r.control.clone()) };
-            Some(start_code(&args, &auth, &home, &storage, std::sync::Arc::new(data), code_secrets.clone()).await?)
+            Some(start_code(&args, &auth, &home, &storage, std::sync::Arc::new(data), code_secrets.clone(), check_keys.clone()).await?)
         }
         false => None,
     };
@@ -727,6 +729,7 @@ async fn run_with(mut args: Args) -> anyhow::Result<()> {
             let p = previews::start(&args, &home, c, workspace.clone(), cluster.clone(), on_products, apps.as_ref().map(|a| a.apps.clone()))?;
             router = router.merge(roll_previews::api::router(p.engine.clone()));
             previews_engine = Some(p.engine.clone());
+            check_keys.set(p.engine.store.clone());
             if let Some(internal) = p.internal {
                 router = router.merge(internal);
             }
@@ -946,6 +949,26 @@ async fn run_with(mut args: Args) -> anyhow::Result<()> {
     workspace.set_org_owners(std::sync::Arc::new(workspace::OrgOwners { code: code.as_ref().map(|c| c.code.clone()), accounts: people.accounts.clone(), packages: packages_slot.clone() }));
     if let Some(c) = &code {
         c.code.set_org_reach(std::sync::Arc::new(workspace::OrgReach { workspace: workspace.clone(), accounts: people.accounts.clone() }));
+        // A repo's import shows on every canvas it's on as it goes (docs/workspace.md,
+        // "Provisioning"): the workspace keeps it and tells the live feed.
+        let ws = workspace.clone();
+        c.code.on_provisioning(std::sync::Arc::new(move |repo, state, error| {
+            let state = match state {
+                "creating" => roll_workspace::Provisioning::Creating,
+                "ready" => roll_workspace::Provisioning::Ready,
+                _ => roll_workspace::Provisioning::Failed,
+            };
+            let go = || {
+                if let Err(e) = ws.provisioning(roll_workspace::Kind::Repo, repo, state, error) {
+                    tracing::warn!(repo, error = %e, "telling the workspace a repo's import");
+                }
+            };
+            // The workspace's database is blocking: off the runtime's worker where there is one.
+            match tokio::runtime::Handle::try_current() {
+                Ok(h) if h.runtime_flavor() == tokio::runtime::RuntimeFlavor::MultiThread => tokio::task::block_in_place(go),
+                _ => go(),
+            }
+        }));
         // Sandboxes on roll's machines bill their project's namespace, else their owner's
         // (docs/billing.md), held to its plan by roll billing when it's on; a project that moved
         // into an org moves its sandboxes' machines to the org's account at once.
@@ -1699,6 +1722,7 @@ async fn start_code(
     storage: &StorageConfig,
     data: std::sync::Arc<dyn code_preview::DataBranches>,
     secrets: secrets::ForCode,
+    check_keys: previews::CheckKeys,
 ) -> anyhow::Result<CodeNode> {
     // Blobs are fsynced before a write returns (a local directory; S3 always is durable).
     let objects = pg_storage::Objects::new_durable(storage)?;
@@ -1817,7 +1841,8 @@ async fn start_code(
         }
         _ => code_preview::CheckRunner::new(isolation.clone(), args.code_runner_concurrency),
     }
-    .with_secrets(std::sync::Arc::new(secrets.clone()));
+    .with_secrets(std::sync::Arc::new(secrets.clone()))
+    .with_preview_keys(std::sync::Arc::new(check_keys));
     // What a run costs where it runs: AWS's rates on Fargate, the operator's on their own node.
     let runner = match code_preview::RunnerRates::from_lookup(isolation.name(), |k| std::env::var(k).ok())? {
         Some(r) => {

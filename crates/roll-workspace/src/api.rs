@@ -86,6 +86,7 @@ pub fn router(ws: Arc<Workspace>) -> Router {
         .route("/v1/workspace/projects/{id}/resources/{kind}/{ref}", put(place).delete(remove))
         .route("/v1/workspace/projects/{id}/members", get(members))
         .route("/v1/workspace/projects/{id}/events", get(events))
+        .route("/v1/workspace/feed", get(feed))
         .route("/v1/workspace/projects/{id}/members/me", delete(leave))
         .route("/v1/workspace/projects/{id}/members/{user}", patch(set_role).delete(remove_member))
         .route("/v1/workspace/projects/{id}/invites", get(invites).post(invite))
@@ -282,6 +283,109 @@ async fn members(State(ws): S, me: Caller, Path(id): Path<String>) -> crate::Res
 async fn events(State(ws): S, me: Caller, Path(id): Path<String>, Query(q): Query<crate::EventsQuery>) -> crate::Result<Response> {
     let emails = me.actor().manages(&id);
     Ok(Json(blocking(ws, move |ws| ws.events(me.scope(), &id, q, emails)).await?).into_response())
+}
+
+/// How many live feed streams one caller holds open at once (a tab each, a few devices).
+pub(crate) const FEED_STREAMS: usize = 8;
+/// How long one live feed stream lasts: the client reconnects from its cursor, and the gate looks
+/// its credential up again then (a revoked token or a signed-out session stops within this).
+const FEED_STREAM_FOR: std::time::Duration = std::time::Duration::from_secs(300);
+
+/// A caller's place among the open streams, given back when the stream ends.
+struct StreamPermit {
+    streams: Arc<std::sync::Mutex<std::collections::HashMap<String, usize>>>,
+    key: String,
+}
+
+impl Drop for StreamPermit {
+    fn drop(&mut self) {
+        let mut m = self.streams.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(n) = m.get_mut(&self.key) {
+            *n -= 1;
+            if *n == 0 {
+                m.remove(&self.key);
+            }
+        }
+    }
+}
+
+/// The live feed (docs/workspace.md, "The live feed"): a page after `?after=` as JSON, or with
+/// `Accept: text/event-stream` every event from `Last-Event-ID` (or `?after=`, else now) as it's
+/// written, on whichever node the stream is: an event's commit wakes readers on every node, and
+/// what they send is read from the table. Each event is filtered by who sees its project now.
+async fn feed(State(ws): S, me: Caller, headers: axum::http::HeaderMap, Query(q): Query<crate::FeedQuery>) -> crate::Result<Response> {
+    let actor = me.actor();
+    let streaming = headers.get(axum::http::header::ACCEPT).and_then(|v| v.to_str().ok()).is_some_and(|v| v.contains("text/event-stream"));
+    if !streaming {
+        return Ok(Json(blocking(ws, move |ws| ws.feed(&actor, &q)).await?).into_response());
+    }
+    if q.latest.is_some() {
+        return Err(Error::BadRequest("a stream starts from now unless it names a cursor: leave out latest".into()));
+    }
+    // A Last-Event-ID that isn't a cursor is ignored: browsers may send an empty one.
+    let last = headers.get("last-event-id").and_then(|v| v.to_str().ok()).and_then(|v| v.trim().parse::<i64>().ok());
+    let key = actor.id.clone();
+    let permit = {
+        let mut m = ws.streams.lock().unwrap_or_else(|e| e.into_inner());
+        let n = m.entry(key.clone()).or_insert(0);
+        if *n >= FEED_STREAMS {
+            return Ok((StatusCode::TOO_MANY_REQUESTS, Json(json!({ "error": format!("at most {FEED_STREAMS} live feeds open at once"), "code": "limit" }))).into_response());
+        }
+        *n += 1;
+        StreamPermit { streams: ws.streams.clone(), key }
+    };
+    // Subscribed before the first read, so an event committed in between still wakes it.
+    let worker = ws.db.worker(crate::events::FEED_CHANNEL);
+    let after = match last.max(q.after) {
+        Some(a) => a.max(0),
+        None => {
+            let a = actor.clone();
+            blocking(ws.clone(), move |ws| ws.feed(&a, &crate::FeedQuery { latest: Some(1), ..Default::default() })).await?.next
+        }
+    };
+    struct Live {
+        ws: Arc<Workspace>,
+        actor: crate::Actor,
+        after: i64,
+        worker: code_sql::Worker,
+        backlog: std::collections::VecDeque<crate::LiveEvent>,
+        until: tokio::time::Instant,
+        _permit: StreamPermit,
+    }
+    let live = Live { ws, actor, after, worker, backlog: Default::default(), until: tokio::time::Instant::now() + FEED_STREAM_FOR, _permit: permit };
+    let stream = futures::stream::unfold(live, |mut s| async move {
+        loop {
+            if let Some(ev) = s.backlog.pop_front() {
+                let sse = axum::response::sse::Event::default().id(ev.seq.to_string()).data(serde_json::to_string(&ev).unwrap_or_default());
+                return Some((Ok::<_, std::convert::Infallible>(sse), s));
+            }
+            let left = s.until.saturating_duration_since(tokio::time::Instant::now());
+            if left.is_zero() {
+                return None;
+            }
+            let (a, after) = (s.actor.clone(), s.after);
+            let page = match blocking(s.ws.clone(), move |ws| ws.feed(&a, &crate::FeedQuery { after: Some(after), limit: Some(crate::events::LIMIT_MAX), latest: None })).await {
+                Ok(p) => p,
+                Err(e) => {
+                    // The client reconnects from its cursor.
+                    tracing::warn!(error = %e, "workspace live feed: reading");
+                    return None;
+                }
+            };
+            let moved = page.next > s.after;
+            s.after = s.after.max(page.next);
+            s.backlog.extend(page.events);
+            // More may be waiting past a page (or past events this caller doesn't see): read again
+            // until the cursor stops moving, then wait for the next commit.
+            if s.backlog.is_empty() && !moved {
+                s.worker.wait(left).await;
+            }
+        }
+    });
+    // Something at once: an engine that resolves `fetch` only on the first body bytes (WebKit).
+    let opened = futures::stream::once(async { Ok::<_, std::convert::Infallible>(axum::response::sse::Event::default().comment("open")) });
+    let sse = axum::response::sse::Sse::new(futures::StreamExt::chain(opened, stream)).keep_alive(axum::response::sse::KeepAlive::new().interval(std::time::Duration::from_secs(15)));
+    Ok(sse.into_response())
 }
 
 /// `{role?, environments?}`: a missing role keeps the current one, and `"environments": null`

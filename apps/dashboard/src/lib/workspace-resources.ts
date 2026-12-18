@@ -456,6 +456,66 @@ export interface Inventory {
   unread?: Set<ResourceKind>;
 }
 
+/** One kind's resources, from its product's own list. */
+function listOf(k: ResourceKind): Promise<ResourceView[]> {
+  switch (k) {
+    case "postgres":
+      return api.projects().then((l) => l.map(pg));
+    case "redis":
+      return redisDatabasesApi.list().then((l) => l.map(redis));
+    case "stream":
+      return streams.list().then((l) => l.map(stream));
+    case "bucket":
+      return bucketsApi.buckets().then((l) => l.map(bucket));
+    case "nosql":
+      return nosqlDatabasesApi.list().then((l) => l.map(nosql));
+    case "search":
+      return clustersApi.list().then((l) => l.map(search));
+    case "queue":
+      return qapi.vhosts().then((l) => l.map(vhost));
+    case "tasks":
+      return callQuiet<{ tenants: string[] }>("/_roll/tenants").then((t) => t.tenants.map(tenant));
+    case "repo":
+      return codeShell.repos().then((l) => l.map(repo));
+    case "service":
+      return servicesApi.services().then((l) => l.map(service));
+    case "mcp_upstream":
+      // Only a project's upstreams are its resources: the deployment's stay the operator's registry.
+      return upstreamsApi.upstreams().then((l) => l.filter((u) => u.project).map(mcpUpstream));
+  }
+}
+
+/** Kinds whose list failing says nothing: only the operator (or an admin's session) lists tasks'
+ * tenants, and the MCP gateway's upstreams are on wherever roll's access is. */
+const QUIET = new Set<ResourceKind>(["tasks", "mcp_upstream"]);
+
+/** Some kinds' resources read again (the live feed named one this tab hasn't seen, or one whose
+ * state flipped): `views` only of the kinds that were read. */
+export async function loadKinds(kinds: Iterable<ResourceKind>): Promise<{ read: Set<ResourceKind>; views: ResourceView[] }> {
+  const read = new Set<ResourceKind>();
+  const lists = await Promise.all(
+    [...new Set(kinds)].map((k) =>
+      listOf(k).then(
+        (l) => (read.add(k), l),
+        () => [],
+      ),
+    ),
+  );
+  return { read, views: lists.flat() };
+}
+
+/**
+ * A placed resource's card while its product is still making it, or after it gave up
+ * (docs/workspace.md, "Provisioning"): "Creating" (the canvas's busy sweep) or "Failed" with why,
+ * over what the product says. A product that doesn't list it yet gets a card from the placement.
+ */
+export function withProvisioning(view: ResourceView | undefined, r: PlacedResource): ResourceView | undefined {
+  const p = r.provisioning;
+  if (!p) return view;
+  const base: ResourceView = view ?? { kind: r.kind, ref: r.ref, name: r.ref.split("/").pop() ?? r.ref, sub: KIND_LABEL[r.kind], state: "starting", stateLabel: "", meta: "", stats: [], facts: [] };
+  return p.state === "creating" ? { ...base, state: "starting", stateLabel: "Creating" } : { ...base, state: "failed", stateLabel: "Failed", attached: p.error ?? base.attached };
+}
+
 /** Every resource of every product this rolld runs. Off products are skipped. */
 export async function loadInventory(): Promise<Inventory> {
   const products = await api.info().then(
@@ -475,21 +535,7 @@ export async function loadInventory(): Promise<Inventory> {
     else unread.add(k);
     return [];
   };
-  const lists = await Promise.all([
-    on("postgres") ? api.projects().then((l) => l.map(pg), failed("postgres")) : [],
-    on("redis") ? redisDatabasesApi.list().then((l) => l.map(redis), failed("redis")) : [],
-    on("stream") ? streams.list().then((l) => l.map(stream), failed("stream")) : [],
-    on("bucket") ? bucketsApi.buckets().then((l) => l.map(bucket), failed("bucket")) : [],
-    on("nosql") ? nosqlDatabasesApi.list().then((l) => l.map(nosql), failed("nosql")) : [],
-    on("search") ? clustersApi.list().then((l) => l.map(search), failed("search")) : [],
-    on("queue") ? qapi.vhosts().then((l) => l.map(vhost), failed("queue")) : [],
-    // Only the operator (or an admin's session) lists tenants: a refusal is "none for you", quietly.
-    on("tasks") ? callQuiet<{ tenants: string[] }>("/_roll/tenants").then((t) => t.tenants.map(tenant), () => []) : [],
-    on("repo") ? codeShell.repos().then((l) => l.map(repo), failed("repo")) : [],
-    on("service") ? servicesApi.services().then((l) => l.map(service), failed("service")) : [],
-    // Only a project's upstreams are its resources: the deployment's stay the operator's registry.
-    upstreamsApi.upstreams().then((l) => l.filter((u) => u.project).map(mcpUpstream), () => []),
-  ]);
+  const lists = await Promise.all(RESOURCE_KINDS.map((k) => (k === "mcp_upstream" || on(k) ? listOf(k).catch(QUIET.has(k) ? () => [] : failed(k)) : [])));
   const views = lists.flat();
   // Previews' own copies of a project's resources, of every kind: a preview lists its copies with
   // their parents, and an earlier push's copy carries the preview's name (`pv-<id>-<revision>`).

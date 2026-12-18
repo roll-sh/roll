@@ -4,6 +4,25 @@ The ranked work list and the log of roll secrets' review rounds. It's internal: 
 
 ## Next
 
+**State, 2026-12-17 23:20 CET.** The eighty-seventh review is done (#2931 to #2944, read together, with approved reveals traced end to end again), and every finding from it is fixed on main. It found no high. Since #2941:
+- #2944: a promote checks values it copies through imports or a base against their own environments' approvals; a sync's or backup's whole-target digest is keyed (HKDF from the deployment key); inventory device certificates count per device (two at most), not against `CSR_MAX`.
+- #2950, the 87th's fixes:
+  - Medium: an inventory device gets at most five certificates a day, none while its newest has over half its life left (each renewal had added a CRL entry without limit). The dashboard offers "Ask" for lasting access on every route (syncs, identities, gateways, backup schedules), not only environment routes.
+  - Low: new-order no longer tells an account without a binding whether a device is inventoried (checked after the attestation); shortening a device's inventory end revokes what outlives it; a gated promote uses its approvals in its own write; the lasting-access list's `bound` matches the request's; gateway identities ask for lasting access.
+- roll MCP's #2933 (the 87th's M2): a call through roll MCP never uses an approval, look or lasting.
+- #2959: read-your-writes across read regions. Writes answer `X-Roll-Seq`; a read sending `X-Roll-Min-Seq` is served in a region only once it has that write, else waits up to 1 s and goes home. The CLI keeps the seq across processes for two minutes.
+- #2974 (SECURITY) with roll apps' #2952: roll code, roll search, roll MCP's gateway and roll apps mark their calls into secrets through MCP (`roll_auth::mcp::through_mcp_server`: `McpCall` or `AgentCall`), so an agent can't spend a person's approval through another product.
+- #2976: a sandbox copy refuses a protected environment before an approval can be used up.
+- In progress, roll MCP's: `fix/mcp-mark-fleet-hop` carries the MCP mark across a fleet hop for a person's session too (a signed cluster attribute). Until it lands, a session used through MCP and forwarded to another node arrives unmarked.
+
+Ranked next:
+1. Multi-region phase 3 (the deny ledger) and a second region on roll.sh: **waiting on the operator's answers to multi-region.md §7.**
+2. Read-your-writes in the Go, Python, Java, .NET and Ruby clients (internal bookkeeping, no surface change), and `x-roll-seq` in CORS's exposed headers (S).
+3. Bound `roll://` references on the lasting-access list: the products that bind them report their bindings' makers (M).
+4. EST through a trusted TLS-terminating proxy, then SCEP and CMP for Intune and Jamf fleets (L).
+5. Serving reads through a home outage (L, after phase 3).
+6. The eighty-eighth review (cold, read only): #2950 onward, the MCP mark across every product, and read-your-writes.
+
 **State, 2026-12-17 08:45 CET.** The eighty-sixth review is done (#2892 to #2929, read together), and every finding from it is fixed on main. It found two highs: an attestation chain that took a device's own attested certificate as an issuer, and a workload identity's lasting approval that didn't cover who logs in as it. Since #2900:
 - #2911: ACME `device-attest-01` (draft-10) for Apple's Managed Device Attestation and Android Key Attestation. The vendor roots are pinned in the code, compared with the vendors' published copies; a `*.pem` ignore rule had hidden them, and the PR un-ignores their folder.
 - #2917: a change's blockers and notices read its credentials' validity answers once (a roll code flake the watchdog relayed).

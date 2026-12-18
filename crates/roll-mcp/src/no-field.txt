@@ -74,6 +74,8 @@ PUT /v1/previews/projects/{project}/settings masking        how production's dat
 PUT /v1/previews/projects/{project}/settings visual_review  a gate on landing: a person's
 PUT /v1/previews/projects/{project}/settings regressions    a gate on landing: a person's
 PUT /v1/previews/projects/{project}/settings notes          a gate on landing: a person's
+PUT /v1/previews/projects/{project}/settings sign_off       a gate on landing: a person's
+PUT /v1/previews/projects/{project}/settings sign_off_people  who decides a gate on landing: a person's
 PUT /v1/previews/projects/{project}/settings mail           deliver sends previews' mail to real people: a person's
 PUT /v1/previews/projects/{project}/settings github         what's posted to GitHub: a person's
 PUT /v1/previews/projects/{project}/settings checks         what previews screenshot, time and compare, and the app's sign-ins for it (a typed password): a person's

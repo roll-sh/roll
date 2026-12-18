@@ -1323,3 +1323,79 @@ async fn an_orgs_page_names_only_the_members_who_chose_to_be_named() {
     assert!(p.get("people").is_none(), "{p}");
     assert_eq!(page(Some(("cat", cat.clone())), "zed").await["orgs"], json!([]), "a private membership isn't on its member's page, even to a fellow member");
 }
+
+// ── pictures in comments ──
+
+/// Pictures in comments: anyone signed in who reads the repo uploads one (told by its bytes,
+/// never an SVG), anyone who reads it gets it back as only an image; a private repo's stay its
+/// readers', and they go with the repo.
+#[tokio::test]
+async fn comment_pictures_are_the_repos_own() {
+    let (a, t) = people().await;
+    let (ada, bob) = (t["ada"].as_str(), t["bob"].as_str());
+    let (s, v) = a.req("POST", "/v1/code/repos", Some(json!({ "owner": "ada", "name": "pics" })), Some(ada)).await;
+    assert_eq!(s, StatusCode::CREATED, "{v}");
+    let upload = async |repo: &str, token: Option<&str>, bytes: Vec<u8>| {
+        let mut b = axum::http::Request::builder().method("POST").uri(format!("/v1/code/repos/{repo}/attachments?name=shot%20%5B1%5D.png"));
+        if let Some(t) = token {
+            b = b.header("authorization", format!("Bearer {t}"));
+        }
+        let res = a.send(b.body(axum::body::Body::from(bytes)).unwrap()).await;
+        let status = res.status();
+        let body = axum::body::to_bytes(res.into_body(), 1 << 20).await.unwrap();
+        (status, serde_json::from_slice::<serde_json::Value>(&body).unwrap_or_default())
+    };
+    let png = b"\x89PNG\r\n\x1a\n-a-picture".to_vec();
+    // Bob doesn't write the repo but reads it: he may comment, so he may upload.
+    let (s, pic) = upload("ada/pics", Some(bob), png.clone()).await;
+    assert_eq!(s, StatusCode::CREATED, "{pic}");
+    assert_eq!((pic["content_type"].as_str(), pic["size"].as_i64(), pic["name"].as_str()), (Some("image/png"), Some(png.len() as i64), Some("shot [1].png")));
+    let url = pic["url"].as_str().unwrap();
+    assert!(pic["markdown"].as_str().unwrap() == format!("![shot 1.png]({url})"), "{pic}");
+    let path = &url[url.find("/v1/").unwrap()..];
+    // Anyone reads a public repo's, as an image and nothing else.
+    let res = a.send(axum::http::Request::builder().uri(path).body(axum::body::Body::empty()).unwrap()).await;
+    assert_eq!(res.status(), StatusCode::OK);
+    let h = res.headers().clone();
+    assert_eq!((h["content-type"].to_str().unwrap(), h["x-content-type-options"].to_str().unwrap()), ("image/png", "nosniff"));
+    assert!(h["content-security-policy"].to_str().unwrap().contains("sandbox"));
+    assert_eq!(axum::body::to_bytes(res.into_body(), 1 << 20).await.unwrap().to_vec(), png);
+    // Nobody signed in uploads, nor the operator (nobody to post it as); an SVG (or anything
+    // else) isn't a picture; 10 MiB is the most.
+    assert_eq!(upload("ada/pics", None, png.clone()).await.0, StatusCode::UNAUTHORIZED);
+    let (s, v) = upload("ada/pics", Some(PROFILE_ADMIN), png.clone()).await;
+    assert_eq!((s, v["code"].as_str()), (StatusCode::FORBIDDEN, Some("not_a_person")), "{v}");
+    let (s, v) = upload("ada/pics", Some(bob), b"<svg xmlns=\"http://www.w3.org/2000/svg\"><script>alert(1)</script></svg>".to_vec()).await;
+    assert_eq!((s, v["code"].as_str()), (StatusCode::UNSUPPORTED_MEDIA_TYPE, Some("not_an_image")), "{v}");
+    let mut big = png.clone();
+    big.resize(code_control::attachments::MAX_IMAGE + 1, 0);
+    assert_eq!(upload("ada/pics", Some(bob), big).await.0, StatusCode::PAYLOAD_TOO_LARGE);
+    // Taken down by whoever uploaded it or a writer of the repo; nobody else who reads it.
+    let (_, hers) = upload("ada/pics", Some(ada), png.clone()).await;
+    let (_, his) = upload("ada/pics", Some(bob), png.clone()).await;
+    let at = |v: &serde_json::Value| format!("/v1/code/repos/ada/pics/attachments/{}", v["id"].as_str().unwrap());
+    assert_eq!(a.req("DELETE", &at(&hers), None, Some(bob)).await.0, StatusCode::FORBIDDEN);
+    assert_eq!(a.req("DELETE", &at(&his), None, Some(bob)).await.0, StatusCode::NO_CONTENT);
+    assert_eq!(a.req("DELETE", &at(&hers), None, Some(ada)).await.0, StatusCode::NO_CONTENT);
+    assert_eq!(a.req("GET", &at(&hers), None, None).await.0, StatusCode::NOT_FOUND);
+    // Renamed, the repo's pictures still answer where comments link them, and a browser's copy
+    // is still good.
+    a.req("PATCH", "/v1/code/repos/ada/pics", Some(json!({ "name": "photos" })), Some(ada)).await;
+    let res = a.send(axum::http::Request::builder().uri(path).body(axum::body::Body::empty()).unwrap()).await;
+    let moved = path.replace("/ada/pics/", "/ada/photos/");
+    assert_eq!((res.status(), res.headers()["location"].to_str().unwrap()), (StatusCode::MOVED_PERMANENTLY, moved.as_str()));
+    let path = moved.as_str();
+    let res = a.send(axum::http::Request::builder().uri(path).header("if-none-match", h["etag"].clone()).body(axum::body::Body::empty()).unwrap()).await;
+    assert_eq!(res.status(), StatusCode::NOT_MODIFIED);
+    // Private: its readers' alone (a 404 for anyone else, as the repo is).
+    a.req("PATCH", "/v1/code/repos/ada/photos", Some(json!({ "visibility": "private" })), Some(ada)).await;
+    assert_eq!(a.req("GET", path, None, Some(bob)).await.0, StatusCode::NOT_FOUND);
+    assert_eq!(a.req("GET", path, None, None).await.0, StatusCode::NOT_FOUND);
+    assert_eq!(a.raw("GET", path, None, Some(ada)).await, (StatusCode::OK, png));
+    assert_eq!(upload("ada/photos", Some(bob), b"GIF89a..".to_vec()).await.0, StatusCode::NOT_FOUND);
+    // With the repo, its pictures go.
+    let (s, _) = a.req("DELETE", "/v1/code/repos/ada/photos", None, Some(ada)).await;
+    assert!(s.is_success(), "{s}");
+    let left: i64 = a.code.db.sql().query_row("SELECT COUNT(*) FROM attachments WHERE id = ?", [pic["id"].as_str().unwrap()], |r| r.get(0)).unwrap();
+    assert_eq!(left, 0);
+}
