@@ -1,6 +1,7 @@
 -- An index's counts after HOT updates: the index scans read each chain's root entry once (18.6), and a range whose bound
 -- lies past the histogram has the planner read the column's actual end from the index (get_actual_variable_range),
 -- which pg_stat counts: a scan, its entry, and a heap fetch where the row's page isn't all-visible.
+-- An end probe that finds no entry counts the scan alone.
 SET enable_seqscan = off;
 SET enable_bitmapscan = off;
 CREATE TABLE a352h_t (id int PRIMARY KEY, k int, v int) WITH (fillfactor = 50, autovacuum_enabled = off);
@@ -22,6 +23,15 @@ SELECT pg_stat_force_next_flush();
 SELECT indexrelname, idx_scan, idx_tup_read, idx_tup_fetch FROM pg_stat_user_indexes WHERE relname = 'a352h_t' ORDER BY 1;
 UPDATE a352h_t SET v = v + 1 WHERE id <= 20;
 SELECT id, v FROM a352h_t WHERE id = 5;
+SELECT pg_stat_force_next_flush();
+SELECT indexrelname, idx_scan, idx_tup_read, idx_tup_fetch FROM pg_stat_user_indexes WHERE relname = 'a352h_t' ORDER BY 1;
+-- Every row deleted and vacuumed away, the statistics kept: the planner's end probe past the histogram finds no entry,
+-- a scan of the index that returns none (18.6 counts the scan as it begins).
+DELETE FROM a352h_t;
+VACUUM a352h_t;
+SELECT pg_stat_force_next_flush();
+SELECT indexrelname, idx_scan, idx_tup_read, idx_tup_fetch FROM pg_stat_user_indexes WHERE relname = 'a352h_t' ORDER BY 1;
+SELECT count(*) FROM a352h_t WHERE id > 250;
 SELECT pg_stat_force_next_flush();
 SELECT indexrelname, idx_scan, idx_tup_read, idx_tup_fetch FROM pg_stat_user_indexes WHERE relname = 'a352h_t' ORDER BY 1;
 DROP TABLE a352h_t;

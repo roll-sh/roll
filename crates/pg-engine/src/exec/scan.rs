@@ -1833,7 +1833,7 @@ fn column_end_by_index(t: &Table, col: usize, min: bool, ctx: &ExecCtx) -> Resul
     };
     // (get_actual_variable_range's index scan as pg_stat counts it: a scan of the index, its
     // entry returned, and a heap fetch where the row's page isn't all-visible, its visibility
-    // map test.)
+    // map test. With no entry but NULLs' the scan alone: `_bt_first` counts it as it begins.)
     let counted = |dkey: &[u8]| {
         crate::exec::pgstat::count_index_scan(ctx, ix.oid);
         crate::exec::pgstat::count_returned(ctx, ix.oid, 1);
@@ -1868,7 +1868,10 @@ fn column_end_by_index(t: &Table, col: usize, min: bool, ctx: &ExecCtx) -> Resul
                 counted(&dkey);
                 return Ok(value(&dkey)?.map(Some));
             }
-            Some(None) => return Ok(Some(None)),
+            Some(None) => {
+                crate::exec::pgstat::count_index_scan(ctx, ix.oid);
+                return Ok(Some(None));
+            }
             None => {}
         }
     }
@@ -1895,7 +1898,10 @@ fn column_end_by_index(t: &Table, col: usize, min: bool, ctx: &ExecCtx) -> Resul
             // (None: not the entry's row as expected, every row is read instead.)
             Ok(value(&dkey)?.map(Some))
         }
-        None => Ok(Some(None)),
+        None => {
+            crate::exec::pgstat::count_index_scan(ctx, ix.oid);
+            Ok(Some(None))
+        }
     }
 }
 
