@@ -237,16 +237,19 @@ pub fn build(ctx: &QueryCtx, sorts: &[Sort]) -> EsResult<BuiltSort> {
                     }
                     // A field the reader may not see (field level security) is mapped and no
                     // document has a value of it, as Elasticsearch's reader over the index
-                    // answers: every document sorts as missing, as under `unmapped_type` with
-                    // the field's own type.
-                    let hidden = ctx.table.hidden(field).map(|h| match h.kind {
-                        Kind::ScaledFloat(_) => Kind::Double,
-                        k => k,
-                    });
-                    match hidden.or_else(|| unmapped_type.as_deref().map(Kind::of)) {
-                        Some(k) => {
-                            out.keys.push(unmapped_key(ctx, k, reverse, missing.as_ref())?);
-                            out.formats.push(ValueFormat::Unmapped(Some(k)));
+                    // answers: the field's own sort over no values, so every document sorts
+                    // as missing, in the field's type (and a text field is still no field to
+                    // sort on).
+                    if let Some(hidden) = ctx.table.hidden(field).map(|h| without_values(h)).filter(|h| h.kind.is_text() || sort_type(h).is_some()) {
+                        let key = field_key(ctx, &hidden, reverse, missing.as_ref(), mode.as_deref(), numeric_type.as_deref(), nested.as_ref())?;
+                        out.formats.push(field_format(&hidden, format.as_deref(), numeric_type.as_deref())?);
+                        out.keys.push(key);
+                        continue;
+                    }
+                    match unmapped_type {
+                        Some(t) => {
+                            out.keys.push(unmapped_key(ctx, Kind::of(t), reverse, missing.as_ref())?);
+                            out.formats.push(ValueFormat::Unmapped(Some(Kind::of(t))));
                             continue;
                         }
                         None => return Err(no_mapping(ctx, field)),
@@ -325,6 +328,13 @@ pub fn build_is_score_only(sorts: &[Sort]) -> bool {
         [Sort::Score { order }] => *order != SortOrder::Asc,
         _ => false,
     }
+}
+
+/// `f` as a field no segment has a value of: its type and settings, under a field number
+/// nothing is written under (what [`unmapped_key`] sorts on too), and none of the fields kept
+/// beside it.
+fn without_values(f: &FieldInfo) -> FieldInfo {
+    FieldInfo { number: u32::MAX, subfields: Vec::new(), prefix_field: None, phrase_field: None, shingle_fields: Vec::new(), keyed_field: None, ..f.clone() }
 }
 
 fn sort_type(f: &FieldInfo) -> Option<SortType> {
