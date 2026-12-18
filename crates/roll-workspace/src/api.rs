@@ -86,6 +86,7 @@ pub fn router(ws: Arc<Workspace>) -> Router {
         .route("/v1/workspace/projects/{id}/resources/{kind}/{ref}", put(place).delete(remove))
         .route("/v1/workspace/projects/{id}/members", get(members))
         .route("/v1/workspace/projects/{id}/events", get(events))
+        .route("/v1/workspace/feed", get(feed))
         .route("/v1/workspace/projects/{id}/members/me", delete(leave))
         .route("/v1/workspace/projects/{id}/members/{user}", patch(set_role).delete(remove_member))
         .route("/v1/workspace/projects/{id}/invites", get(invites).post(invite))
@@ -141,6 +142,10 @@ impl IntoResponse for Error {
                 let location = format!("/v1/orgs/{name}");
                 let body = Json(json!({ "error": self.to_string(), "redirect": name }));
                 return (StatusCode::MOVED_PERMANENTLY, [(axum::http::header::LOCATION, location)], body).into_response();
+            }
+            Error::Resync(next) => {
+                let body = Json(json!({ "error": self.to_string(), "code": "resync", "next": next }));
+                return (StatusCode::GONE, body).into_response();
             }
             Error::Db(_) | Error::Internal(_) => (StatusCode::INTERNAL_SERVER_ERROR, None),
         };
@@ -282,6 +287,85 @@ async fn members(State(ws): S, me: Caller, Path(id): Path<String>) -> crate::Res
 async fn events(State(ws): S, me: Caller, Path(id): Path<String>, Query(q): Query<crate::EventsQuery>) -> crate::Result<Response> {
     let emails = me.actor().manages(&id);
     Ok(Json(blocking(ws, move |ws| ws.events(me.scope(), &id, q, emails)).await?).into_response())
+}
+
+/// How many live feed streams one credential holds open on one node (a tab each, a few devices):
+/// counted per session or token, so a leaked token never holds the person's own tabs out.
+pub(crate) const FEED_STREAMS: usize = 8;
+
+/// A credential's place among the node's open streams, given back when the stream ends.
+struct StreamPermit {
+    streams: Arc<std::sync::Mutex<std::collections::HashMap<String, usize>>>,
+    key: String,
+}
+
+impl Drop for StreamPermit {
+    fn drop(&mut self) {
+        let mut m = self.streams.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(n) = m.get_mut(&self.key) {
+            *n -= 1;
+            if *n == 0 {
+                m.remove(&self.key);
+            }
+        }
+    }
+}
+
+impl Caller {
+    /// The live feed's reader: who's asking, and the credential it asks about again as it reads.
+    fn viewer(&self) -> crate::Viewer {
+        let credential = match (&self.person, &self.grant) {
+            (_, Some(g)) if g.kind != roll_auth::GrantKind::Session => crate::Credential::Token { grant: g.id.to_string() },
+            (Some(p), _) => crate::Credential::Session { user: p.user.clone(), session: p.session.clone(), admin: p.admin },
+            (None, _) => crate::Credential::Operator,
+        };
+        crate::Viewer::new(self.actor(), credential)
+    }
+}
+
+/// The live feed (docs/workspace.md, "The live feed"): a page after `?after=` as JSON, or with
+/// `Accept: text/event-stream` every event from `Last-Event-ID` (or `?after=`, else now) as it's
+/// stamped, from this node's reader. A cursor it can't follow is a 410 `resync` (a page) or an
+/// `event: reset` (a stream), with the head to start again from.
+async fn feed(State(ws): S, me: Caller, headers: axum::http::HeaderMap, Query(q): Query<crate::FeedQuery>) -> crate::Result<Response> {
+    let mut viewer = me.viewer();
+    let streaming = headers.get(axum::http::header::ACCEPT).and_then(|v| v.to_str().ok()).is_some_and(|v| v.contains("text/event-stream"));
+    if !streaming {
+        return Ok(Json(blocking(ws, move |ws| ws.feed_page(&mut viewer, &q)).await?).into_response());
+    }
+    if q.latest.is_some() {
+        return Err(Error::BadRequest("a stream starts from now unless it names a cursor: leave out latest".into()));
+    }
+    // A reconnecting EventSource sends Last-Event-ID; an empty one is no cursor.
+    let last = headers.get("last-event-id").and_then(|v| v.to_str().ok()).map(str::trim).filter(|v| !v.is_empty()).map(str::to_string);
+    let after = last.or(q.after);
+    let key = viewer.credential().key();
+    let permit = {
+        let mut m = ws.streams.lock().unwrap_or_else(|e| e.into_inner());
+        let n = m.entry(key.clone()).or_insert(0);
+        if *n >= FEED_STREAMS {
+            return Ok((StatusCode::TOO_MANY_REQUESTS, Json(json!({ "error": format!("at most {FEED_STREAMS} live feeds open at once with one session or token"), "code": "limit" }))).into_response());
+        }
+        *n += 1;
+        StreamPermit { streams: ws.streams.clone(), key }
+    };
+    let w = ws.clone();
+    let live = tokio::task::spawn_blocking(move || w.stream(viewer, after)).await.map_err(|e| Error::Internal(e.to_string()))??;
+    let stream = futures::stream::unfold((live, permit), |(mut live, permit)| async move {
+        use axum::response::sse::Event;
+        let ev = match live.next().await? {
+            crate::Out::Event(e) => Event::default().id(e.cursor.clone()).data(serde_json::to_string(&e).unwrap_or_default()),
+            crate::Out::Reset { code, next } => Event::default().event("reset").id(next.clone()).data(json!({ "code": code, "next": next }).to_string()),
+        };
+        Some((Ok::<_, std::convert::Infallible>(ev), (live, permit)))
+    });
+    // Something at once: an engine that resolves `fetch` only on the first body bytes (WebKit).
+    let opened = futures::stream::once(async { Ok::<_, std::convert::Infallible>(axum::response::sse::Event::default().comment("open")) });
+    let sse = axum::response::sse::Sse::new(futures::StreamExt::chain(opened, stream)).keep_alive(axum::response::sse::KeepAlive::new().interval(std::time::Duration::from_secs(15)));
+    // Never a shared cache's: it's this caller's.
+    let mut resp = sse.into_response();
+    resp.headers_mut().insert(axum::http::header::CACHE_CONTROL, axum::http::HeaderValue::from_static("private, no-cache"));
+    Ok(resp)
 }
 
 /// `{role?, environments?}`: a missing role keeps the current one, and `"environments": null`

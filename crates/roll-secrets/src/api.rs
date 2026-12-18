@@ -273,8 +273,10 @@ impl IntoResponse for Error {
             body["code"] = json!(c);
         }
         // What to open a lasting request with: names and places, never a credential.
-        if let Error::LastingApprovalRequired(_, l) = &self {
-            body["lasting"] = json!(l);
+        if let Error::LastingApprovalRequired(_, ask) = &self {
+            for (k, v) in ask.fields() {
+                body[k] = v;
+            }
         }
         let mut r = (status, Json(body)).into_response();
         if let Error::Db(code_sql::Error::ReadOnly(_)) = self {

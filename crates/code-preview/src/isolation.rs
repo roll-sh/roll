@@ -255,13 +255,29 @@ impl std::fmt::Display for Unkeepable {
 
 impl std::error::Error for Unkeepable {}
 
-/// Which build: one per preview, service and revision.
+/// Which build: one per preview, service and revision, or one a project's previews share
+/// ([`BuildRef::shared`]).
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct BuildRef {
-    /// The preview (what a job's [`Job::change`] is).
+    /// The preview (what a job's [`Job::change`] is). Of a shared build, the project: it's no
+    /// one preview's.
     pub change: String,
     pub service: String,
     pub revision: String,
+    /// A build every preview of the project `change` may start from (`roll.toml` `build_env =
+    /// "project"`): what it's keyed by beyond its service and revision, as its caller made it
+    /// (lowercase hex: a keyed digest of its repo, its folder, whose code built it and the
+    /// variables it was given, never a value). An isolation keeps it apart from every preview's
+    /// own builds, under names and labels of its own, and lists it only among all builds
+    /// ([`Isolation::builds`] with no preview). None: the preview's own.
+    pub shared: Option<String>,
+}
+
+impl BuildRef {
+    /// The build of `revision` of `service` that is `preview`'s own.
+    pub fn own(preview: &str, service: &str, revision: &str) -> BuildRef {
+        BuildRef { change: preview.to_string(), service: service.to_string(), revision: revision.to_string(), shared: None }
+    }
 }
 
 /// A build an isolation keeps ([`Isolation::builds`]).
@@ -451,7 +467,8 @@ pub trait Isolation: Send + Sync {
     async fn create(&self, _job: &Job, _from: &BuildRef) -> anyhow::Result<()> {
         anyhow::bail!("{} keeps no build", self.name())
     }
-    /// The builds it keeps, all of them or one preview's: none when it can't tell which are its.
+    /// The builds it keeps, all of them or one preview's own (never one its project's previews
+    /// share: [`BuildRef::shared`]): none when it can't tell which are its.
     async fn builds(&self, _change: Option<&str>) -> Vec<KeptBuild> {
         Vec::new()
     }

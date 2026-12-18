@@ -62,6 +62,8 @@ pub struct FakeCode {
     pub build: Mutex<Option<String>>,
     /// Whether the repo says its build stays in its tree (`build_keeps = "tree"`).
     pub build_in_tree: Mutex<bool>,
+    /// Whether the repo says its build reads only the project's variables (`build_env = "project"`).
+    pub build_for_project: Mutex<bool>,
     /// The `dockerfile` every service says it has (in place of an image and commands).
     pub dockerfile: Mutex<Option<String>>,
     /// The page states every service's `roll.toml` names (`[[preview.states]]`).
@@ -106,6 +108,14 @@ impl Source for FakeCode {
     }
     async fn change(&self, id: &str) -> anyhow::Result<Option<ChangeInfo>> {
         Ok(self.changes.lock().get(id).cloned())
+    }
+    async fn change_called(&self, repo: &str, number: i64) -> anyhow::Result<Option<ChangeInfo>> {
+        let all = self.changes.lock();
+        let of = |f: &dyn Fn(&ChangeInfo) -> bool| all.values().find(|c| c.repo == repo && f(c)).cloned();
+        Ok(of(&|c| c.github_pr == Some(number)).or_else(|| of(&|c| c.github_pr.is_none() && c.number == number)))
+    }
+    async fn change_url(&self, id: &str) -> Option<String> {
+        self.changes.lock().get(id).map(|c| format!("https://github.test/{}/pull/{}", c.repo, c.github_pr.unwrap_or(c.number)))
     }
     async fn head(&self, repo: &str, branch: Option<&str>) -> anyhow::Result<Option<String>> {
         Ok(self.heads.lock().get(&format!("{repo}@{}", branch.unwrap_or("main"))).cloned())
@@ -175,7 +185,7 @@ impl Source for FakeCode {
         let name = repo.rsplit('/').next().unwrap().to_string();
         let dockerfile = self.dockerfile.lock().clone();
         let (image, run) = if dockerfile.is_some() { (String::new(), String::new()) } else { ("node:22".to_string(), "node app.js".to_string()) };
-        let web = ServiceSpec { name, dir: None, image, dockerfile, build: self.build.lock().clone(), build_in_tree: *self.build_in_tree.lock(), run, port: 3000, worker: false, memory_mb: 512, cpus: 0.5, env: vec![], health: self.health.lock().clone(), skew_protection: false, states: self.repo_states.lock().clone(), pages: vec![], hide: vec![], watch: self.watch.lock().clone() };
+        let web = ServiceSpec { name, dir: None, image, dockerfile, build: self.build.lock().clone(), build_in_tree: *self.build_in_tree.lock(), build_for_project: *self.build_for_project.lock(), run, port: 3000, worker: false, memory_mb: 512, cpus: 0.5, env: vec![], health: self.health.lock().clone(), skew_protection: false, states: self.repo_states.lock().clone(), pages: vec![], hide: vec![], watch: self.watch.lock().clone() };
         let jobs = ServiceSpec { name: "jobs".into(), run: "node jobs.js".into(), port: 0, worker: true, memory_mb: 256, health: None, ..web.clone() };
         Ok(std::iter::once(web).chain((repo == "acme/web" && *self.worker.lock()).then_some(jobs)).collect())
     }
@@ -1201,6 +1211,17 @@ impl Env {
             Ok::<_, code_sql::Error>(rows.join("\n"))
         })
         .unwrap()
+    }
+}
+
+/// Whoever wrote an `@roll preview …` command, as roll code vouches for them: someone who can
+/// push to these repos (beyond the change's own).
+pub struct Pushes(pub &'static [&'static str]);
+
+#[async_trait]
+impl code_control::ext::Commenter for Pushes {
+    async fn can_push(&self, repo: &str) -> bool {
+        self.0.contains(&repo)
     }
 }
 

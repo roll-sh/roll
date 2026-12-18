@@ -250,8 +250,9 @@ pub(crate) enum Saved {
     TooMany,
 }
 
-/// Create an automation.
-pub(crate) async fn create(code: &Code, owner: &OwnerRef, by: &str, checked: Checked) -> Result<Saved> {
+/// Create an automation. `person`: a person saved it in their session (or the operator's own
+/// token did); otherwise a marked request's marks are kept on it (`mcp_flow::keep`).
+pub(crate) async fn create(code: &Code, owner: &OwnerRef, by: &str, checked: Checked, person: bool) -> Result<Saved> {
     let id = AutomationId(crate::new_id("aut"));
     let hook = match checked.spec.trigger {
         Trigger::Webhook => Some(sealed_hook_secret(code, id.as_str())?),
@@ -290,6 +291,7 @@ pub(crate) async fn create(code: &Code, owner: &OwnerRef, by: &str, checked: Che
         if checked.spec.enabled {
             replace_listens(c, id.as_str(), &owner.id, &checked.listens)?;
         }
+        crate::mcp_flow::keep(c, id.as_str(), person)?;
         Ok(match get_on(c, id.as_str())? {
             Some(row) => Saved::Done { row: Box::new(row), webhook_secret: hook.as_ref().map(|h| h.0.clone()) },
             None => Saved::NotFound,
@@ -302,7 +304,8 @@ pub(crate) async fn create(code: &Code, owner: &OwnerRef, by: &str, checked: Che
 }
 
 /// Replace an automation's definition (over `expect`, when given).
-pub(crate) async fn update(code: &Code, owner: &OwnerRef, id: &str, checked: Checked, expect: Option<u64>) -> Result<Saved> {
+/// Replace an automation's definition (`person` as [`create`]'s).
+pub(crate) async fn update(code: &Code, owner: &OwnerRef, id: &str, checked: Checked, expect: Option<u64>, person: bool) -> Result<Saved> {
     let now = code_sql::now_ms();
     let hook = match checked.spec.trigger {
         Trigger::Webhook => Some(sealed_hook_secret(code, id)?),
@@ -336,6 +339,7 @@ pub(crate) async fn update(code: &Code, owner: &OwnerRef, id: &str, checked: Che
             params![spec_json, checked.spec.enabled as i64, checked.spec.trigger.source(), cursor as i64, now, sealed, h, next_at, id],
         )?;
         replace_listens(c, id, &owner.id, if checked.spec.enabled { &checked.listens } else { &[] })?;
+        crate::mcp_flow::keep(c, id, person)?;
         Ok(match get_on(c, id)? {
             Some(row) => Saved::Done { row: Box::new(row), webhook_secret: secret },
             None => Saved::NotFound,
@@ -353,7 +357,7 @@ pub(crate) async fn set_enabled(code: &Code, owner: &OwnerRef, id: &str, enabled
     let mut spec = cur.spec.clone();
     spec.enabled = enabled;
     let checked = check(code, owner, &spec)?;
-    match update(code, owner, id, checked, None).await? {
+    match update(code, owner, id, checked, None, false).await? {
         Saved::Done { row, .. } => Ok(Some(*row)),
         _ => Ok(None),
     }

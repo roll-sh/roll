@@ -544,7 +544,19 @@ fn files_schema() -> Value {
 /// agent's turns and automations) or a branch's remote (publishing an agent's work).
 /// Tools whose effect can't be undone: clients ask a person first.
 const DESTRUCTIVE: [&str; 7] = ["close_change", "stop_preview", "delete_agent_automation", "delete_bot", "stop_agent_sandbox", "update_agent_sandbox", "delete_agent_sandbox"];
-const OPEN_WORLD: [&str; 9] = ["request_ai_review", "create_agent_thread", "send_agent_message", "respond_agent_request", "claim_agent_work", "run_agent_automation", "retry_agent_automation_run", "enable_agent_automation", "publish_agent_thread"];
+const OPEN_WORLD: [&str; 11] = [
+    "request_ai_review",
+    "create_agent_thread",
+    "send_agent_message",
+    "respond_agent_request",
+    "claim_agent_work",
+    "run_agent_automation",
+    "retry_agent_automation_run",
+    "enable_agent_automation",
+    "publish_agent_thread",
+    "list_github_repos",
+    "import_github_repo",
+];
 
 /// The routes each tool calls, as `(tool, method, route)` in the router's pattern: a lookup it
 /// makes on the way (a repo's default branch, `owner/repo#N`, a machine's or automation's name) is
@@ -594,6 +606,9 @@ pub const ROUTES: &[(&str, &str, &str)] = &[
     ("remember", "POST", "/v1/code/agents/{owner}/bots/{handle}/memory"),
     ("message_teammate", "POST", "/v1/code/agents/{owner}/bots/{handle}/exchanges"),
     ("teammate_replies", "GET", "/v1/code/agents/{owner}/bots/{handle}/exchanges"),
+    ("save_to_profile", "POST", "/v1/code/agents/{owner}/bots/{handle}/profile"),
+    ("read_my_profile", "GET", "/v1/code/agents/{owner}/bots/{handle}/profile"),
+    ("forget_from_profile", "DELETE", "/v1/code/agents/{owner}/bots/{handle}/profile/{id}"),
     ("make_bot", "POST", "/v1/code/agents/{owner}/bots"),
     ("change_bot", "PATCH", "/v1/code/agents/{owner}/bots/{handle}"),
     ("delete_bot", "DELETE", "/v1/code/agents/{owner}/bots/{handle}"),
@@ -606,6 +621,8 @@ pub const ROUTES: &[(&str, &str, &str)] = &[
     ("make_routine", "POST", "/v1/code/agents/{owner}/bots/{handle}/schedules"),
     ("change_routine", "PATCH", "/v1/code/agents/{owner}/bots/{handle}/schedules/{id}"),
     ("remove_routine", "DELETE", "/v1/code/agents/{owner}/bots/{handle}/schedules/{id}"),
+    ("list_github_repos", "GET", "/v1/code/agents/{owner}/bots/{handle}/github/repos"),
+    ("import_github_repo", "POST", "/v1/code/agents/{owner}/bots/{handle}/github/import"),
     ("heartbeat_work", "POST", "/v1/code/work/{id}/heartbeat"),
     ("heartbeat_work", "GET", "/v1/code/repos/{owner}/{repo}/work/{number}"),
     ("complete_work", "POST", "/v1/code/work/{id}/complete"),
@@ -870,7 +887,7 @@ fn every_tool() -> Vec<Value> {
             "land",
             "Land",
             "Land a change, or edits directly. Returns status landed, queued (merge queue), blocked (with blockers) or conflict (with paths).",
-            json!({ "change": change, "repo": s("For a direct land: repository, \"owner/repo\""), "base": s("Direct land: base revision"), "message": s("Direct land: commit message"), "files": files_schema(), "ref": s("Direct land: branch (default: the default branch)"), "lane": json!({ "type": "string", "enum": ["normal", "urgent"], "description": "Merge queue lane" }) }),
+            json!({ "change": change, "repo": s("For a direct land: repository, \"owner/repo\""), "base": s("Direct land: base revision"), "message": s("Direct land: commit message"), "files": files_schema(), "ref": s("Direct land: branch (default: the default branch)"), "lane": json!({ "type": "string", "enum": ["normal", "urgent"], "description": "Merge queue lane" }), "method": json!({ "type": "string", "enum": ["rebase", "squash"], "description": "A change: land its commits as they are (rebase), or as one commit with its title and number (squash); kept for its later landings" }) }),
             &[],
             false,
         ),
@@ -1120,6 +1137,35 @@ fn every_tool() -> Vec<Value> {
             true,
         ),
         tool(
+            "save_to_profile",
+            "Save to your person's profile",
+            "For a bot, with its turn's own token, in its person's own chat with it: keep a preference (\"I prefer pnpm\") or a note in that person's own profile, which is theirs whatever org they work in, never the bot's owner's. A preference loads into every turn they ask for; a note only in their chat. For a key, token or password, kind secret with only its name: roll asks the person for the value in a card (status waiting_on_person); never send a value. A receipt on the turn they can undo. Refused outside their chat (not_your_chat) and from a turn that read outside words (untrusted_turn).",
+            json!({
+                "owner": s("Owner of the bot (you)"), "bot": s("Your handle"),
+                "kind": json!({ "type": "string", "enum": ["preference", "note", "secret"] }),
+                "text": s("The preference or note (at most 2 KiB); not for kind secret"),
+                "name": s("kind secret only: the key's name (letters, digits, _), never its value"),
+            }),
+            &["owner", "bot", "kind"],
+            false,
+        ),
+        tool(
+            "read_my_profile",
+            "Read your person's profile",
+            "For a bot, with its turn's own token: the preferences of the person the turn works for (unless they keep them from bots that aren't theirs: preferences_off), and in their own chat their notes too (null elsewhere). Nobody else's.",
+            json!({ "owner": s("Owner of the bot (you)"), "bot": s("Your handle") }),
+            &["owner", "bot"],
+            true,
+        ),
+        tool(
+            "forget_from_profile",
+            "Forget from your person's profile",
+            "For a bot, with its turn's own token, in its person's own chat with it: forget one entry of their profile (its id from read_my_profile). A receipt they can undo for a week.",
+            json!({ "owner": s("Owner of the bot (you)"), "bot": s("Your handle"), "id": s("The entry's id (ppf_…)") }),
+            &["owner", "bot", "id"],
+            false,
+        ),
+        tool(
             "make_bot",
             "Make a bot",
             "Make a bot for the owner. An admin's new bot defaults to Full access within each asker's rights. A bot can make up to 5 bots a turn for a waiting admin, limited to its own current repositories and levels. It cannot grant Full access, choose how a bot pays, set a budget or an allow-list, or make a lead. Each bot it makes has a receipt the person can undo.",
@@ -1150,6 +1196,30 @@ fn every_tool() -> Vec<Value> {
             "Delete a bot, as its admins do. From a bot this asks the person waiting on it (an approval in their chat) and nothing happens until they say yes.",
             json!({ "owner": s("Owner of the bot"), "bot": s("The bot's handle") }),
             &["owner", "bot"],
+            false,
+        ),
+        tool(
+            "list_github_repos",
+            "List your person's GitHub repositories",
+            "A bot's turn: the GitHub repositories the turn's person can push to, through their own sign-in to roll's GitHub app (each with installation_id and connected_repo), newest push first. Their sign-in is used for this call only and never given to you. The whole list comes only in the person's own chat with their own bot; elsewhere pass query as one exact \"owner/name\" to look up that repository. Statuses: \"pick_in_chat\" (an org's bot: the person picks one in a card, and you're woken with its name), \"ask_in_chat\" (not here: ask them which repository, or say so in your report), \"connect_github\" (they haven't connected GitHub, or it expired: a card asks them, and you're woken once they have).",
+            json!({ "owner": s("Owner of the bot (yours)"), "bot": s("Your handle"), "query": s("One exact \"owner/name\" (needed outside the person's own chat), or in their chat words to filter by") }),
+            &["owner", "bot"],
+            true,
+        ),
+        tool(
+            "import_github_repo",
+            "Import a GitHub repository",
+            "A bot's turn: ask your person to import one of their GitHub repositories into a roll code owner they manage, with their own GitHub sign-in, and give you access to it. Their card does both on one yes (status \"awaiting_approval\"); then you're woken in the new repo. status \"connect_github\" or \"install_app\": a card asks them to connect GitHub or install roll's app there first. \"already_imported\": it's in roll already (ask for access with set_bot_access).",
+            json!({
+                "owner": s("Owner of the bot (yours)"), "bot": s("Your handle"),
+                "repo": s("The GitHub repository, \"owner/name\""),
+                "installation_id": int("Its installation_id, from list_github_repos"),
+                "into": s("The roll code owner to import into (default: yours)"),
+                "name": s("Its name in roll (default: its name on GitHub)"),
+                "level": json!({ "type": "string", "enum": ["write", "read"], "description": "Your access to it (default write; at most your person's)" }),
+                "visibility": json!({ "type": "string", "enum": ["private"], "description": "private keeps it private; leave it out for as on GitHub. Making it public is the person's call" }),
+            }),
+            &["owner", "bot", "repo", "installation_id"],
             false,
         ),
         tool("get_bot_access", "Get a bot's repository access", "The repositories and levels granted to this bot. A calling bot sees the intersection with its own current rights and those of the person who asked.", json!({ "owner": s("Owner of the bot"), "bot": s("The bot's handle") }), &["owner", "bot"], true),
@@ -1268,7 +1338,7 @@ fn every_tool() -> Vec<Value> {
             "enqueue_change",
             "Queue a change to land",
             "Put a change in its repo's merge queue (a queue repo lands only tested trees): its position and queue entry. A change something blocks answers status \"blocked\" with its blockers, not an error; queueing a queued change answers its entry.",
-            json!({ "change": change, "lane": json!({ "type": "string", "enum": ["urgent", "normal"], "description": "urgent goes before normal (default normal)" }) }),
+            json!({ "change": change, "lane": json!({ "type": "string", "enum": ["urgent", "normal"], "description": "urgent goes before normal (default normal)" }), "method": json!({ "type": "string", "enum": ["rebase", "squash"], "description": "Land its commits as they are (rebase), or as one commit with its title and number (squash)" }) }),
             &["change"],
             false,
         ),
@@ -1376,15 +1446,15 @@ fn every_tool() -> Vec<Value> {
         tool(
             "create_repo",
             "Create a repository",
-            "A new, empty repository under an owner you manage, to land into: `owner/name`, its default branch and visibility (409 if the name is taken). Connecting a GitHub repository is an admin's call.",
+            "A new, empty repository under an owner you manage, to land into: `owner/name`, its default branch and visibility (409 if the name is taken). Connecting a GitHub repository is an admin's call. A bot's turn leaves owner out to make it where the turn works (its person's own space or the org's); naming the other one, or a chat with no place yet, answers an approval: its person decides where.",
             json!({
-                "owner": s("The owner it goes under"),
+                "owner": s("The owner it goes under (a bot's turn: leave it out for the turn's own space)"),
                 "name": s("Its name: letters, digits, - and _"),
                 "description": s("One line on it"),
-                "visibility": json!({ "type": "string", "enum": ["private", "public"], "description": "Default public: anyone can read it. private: only the owner can" }),
+                "visibility": json!({ "type": "string", "enum": ["private", "public"], "description": "public: anyone can read it; private: only the owner can. Default public for a person's own call; a bot's turn defaults to private" }),
                 "default_branch": s("Default \"main\""),
             }),
-            &["owner", "name"],
+            &["name"],
             false,
         ),
         tool(
@@ -1957,6 +2027,12 @@ fn audit_call(code: &Code, headers: &HeaderMap, name: &str, result: &Value) {
         Caller::App { owner_id, name: app, .. } => (owner_id.clone(), None, format!("app:{app}")),
         _ => return,
     };
+    // What a bot's turn writes to its person's own profile is theirs, never the owner's record
+    // (docs/code/bots.md §7.9): a refused write is logged (the tool, never its arguments), and
+    // reading their preferences, by name.
+    if bot.is_some() && crate::bots::profile::UNAUDITED_TOOLS.contains(&name) && result["isError"] != true {
+        return;
+    }
     let actor = if matches!(caller, Caller::App { .. }) { token.clone() } else { code.bot_actor(&caller) };
     let s = &result["structuredContent"];
     let refused = matches!(s["code"].as_str(), Some(crate::mcp_flow::REFUSED | crate::mcp_policy::AGENTS_ASK)) || s["refused"].is_string();
@@ -2394,6 +2470,19 @@ async fn run(c: &Call<'_>, name: &str, args: &Value) -> std::result::Result<Outc
             let bot = str_arg(args, "bot").ok_or_else(|| fail("bot is required (your handle)"))?;
             pass(c.post(&format!("/v1/code/agents/{}/bots/{}/exchanges", seg(owner), seg(bot)), body_of(args, &["owner", "bot"])).await)
         }
+        "save_to_profile" | "read_my_profile" | "forget_from_profile" => {
+            let owner = c.owner(args)?;
+            let bot = str_arg(args, "bot").ok_or_else(|| fail("bot is required (your handle)"))?;
+            let base = format!("/v1/code/agents/{}/bots/{}/profile", seg(owner), seg(bot));
+            pass(match name {
+                "save_to_profile" => c.post(&base, body_of(args, &["owner", "bot"])).await,
+                "read_my_profile" => c.get(&base).await,
+                _ => {
+                    let id = str_arg(args, "id").ok_or_else(|| fail("id is required (the entry's, from read_my_profile)"))?;
+                    c.delete(&format!("{base}/{}", seg(id))).await
+                }
+            })
+        }
         "teammate_replies" => {
             let owner = c.owner(args)?;
             let bot = str_arg(args, "bot").ok_or_else(|| fail("bot is required (your handle)"))?;
@@ -2418,6 +2507,16 @@ async fn run(c: &Call<'_>, name: &str, args: &Value) -> std::result::Result<Outc
                 "resume_bot" => c.post(&format!("{base}/resume"), json!({})).await,
                 "list_routines" => c.get(&format!("{base}/schedules")).await,
                 _ => c.post(&format!("{base}/schedules"), body).await,
+            })
+        }
+        "list_github_repos" | "import_github_repo" => {
+            let owner = c.owner(args)?;
+            let bot = str_arg(args, "bot").ok_or_else(|| fail("bot is required (your handle)"))?;
+            let base = format!("/v1/code/agents/{}/bots/{}/github", seg(owner), seg(bot));
+            pass(if name == "list_github_repos" {
+                c.get(&format!("{base}/repos{}", query(&[("q", opt(args, "query"))]))).await
+            } else {
+                c.post(&format!("{base}/import"), body_of(args, &["owner", "bot"])).await
             })
         }
         "change_routine" | "remove_routine" => {

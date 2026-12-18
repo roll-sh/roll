@@ -691,6 +691,20 @@ impl code_control::GrantReach for CodeReach {
     }
 }
 
+/// roll-access's answer for what roll previews writes into roll code for a grant (a bot asked on a
+/// preview's change, a note's work item, a note resolved): whether the gate would let that grant
+/// make roll code's own request for it now (`Access::acting_may`: the grant as it's stored, the
+/// catalogue's row, the repo resolved as the gate resolves it, a person's token held within their
+/// session only where the gate holds it). Never cached.
+pub struct PreviewsGate(pub Arc<Access>);
+
+#[async_trait::async_trait]
+impl roll_previews::ports::Gate for PreviewsGate {
+    async fn may(&self, grant: &str, agent: bool, method: &str, path: &str) -> bool {
+        self.0.acting_may(grant, agent, method, path, None).await
+    }
+}
+
 /// The MCP policy of roll code's own MCP server (`/v1/code/mcp`, code_control::mcp_flow and
 /// mcp_policy): the policy's `flow_guard` and `flow_guard_acts`, `mcp_lockdown`, `mcp_read_only`,
 /// `mcp_require_grant` and `agents_ask`, read as `/v1/mcp` reads them (`Access::policy_now`), and
@@ -733,17 +747,9 @@ impl code_control::FlowPolicy for CodeFlow {
 /// (`code_control::mcp::call`).
 pub struct CodeTools(pub std::sync::Arc<code_control::Code>);
 
-/// roll code's tool name → the roll-wide one.
+/// roll code's tool name → the roll-wide one (roll-mcp's, which its own checks use too).
 fn rename(name: &str) -> String {
-    if name.contains("_agent_") {
-        return format!("agents_{}", name.replacen("_agent_", "_", 1));
-    }
-    match name {
-        "search_code" => "code_search".into(),
-        // ChatGPT's deep research and company knowledge ask for these two names exactly.
-        "search" | "fetch" => name.into(),
-        n => format!("code_{n}"),
-    }
+    roll_mcp::fronted_name(name)
 }
 
 /// The catalogue's actions a roll code route can be (`roll_access::catalog`): its row's, or, when

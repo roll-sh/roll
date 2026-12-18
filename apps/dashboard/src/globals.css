@@ -284,9 +284,8 @@
 /*
  * A bot's colour (lib/bot-color.ts, docs/code/bots.md §10.1): the head's fill and the ink of its
  * face, one family like the languages' (one lightness and chroma, yellow a step lighter and red a
- * step darker so each reads as itself; red sits at hue 20, well off orange). The ink keeps 6:1 or
- * more on its fill in both modes. A bot's colour is its identity. Only blocked and failed heads
- * have an outline, muted or danger with a gap around the head.
+ * step darker so each reads as itself, red sits at hue 20, well off orange). The ink stays dark
+ * in both themes. A bot's colour is its identity. Only blocked and failed heads get a status dot.
  */
 :root {
   --bot-blue: oklch(0.76 0.12 255);

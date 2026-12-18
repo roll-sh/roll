@@ -780,14 +780,14 @@ impl Code {
             tracing::debug!(change = %c.id, "ignoring @roll from someone without write access");
             return;
         }
-        if let Err(e) = self.command_in_thread(r, c, th, &cm.author, cmd) {
+        if let Err(e) = self.command_in_thread(r, c, th, &cm.author, &crate::hosts::commands::Who::Roll(caller.clone()), cmd) {
             tracing::warn!(change = %c.id, error = %e, "@roll command");
         }
     }
 
     /// Run a command written in a thread and answer in it.
-    pub(crate) fn command_in_thread(&self, r: &RepoRow, c: &Change, th: &Thread, by: &Reviewer, cmd: commands::Command) -> Result<()> {
-        if let Some(reply) = self.run_command_now(r, c, Some(th), by, cmd)? {
+    pub(crate) fn command_in_thread(&self, r: &RepoRow, c: &Change, th: &Thread, by: &Reviewer, who: &crate::hosts::commands::Who, cmd: commands::Command) -> Result<()> {
+        if let Some(reply) = self.run_command_now(r, c, Some(th), by, who, cmd)? {
             self.roll_reply(r, c, th, &reply)?;
         }
         Ok(())
@@ -799,8 +799,9 @@ impl Code {
 
     /// Commands that need no model run right away and return roll's answer; the rest become
     /// jobs (which answer in their thread). `th` is `None` for a comment on a pull request's
-    /// conversation (GitHub), where commands about particular lines can't run.
-    pub(crate) fn run_command_now(&self, r: &RepoRow, c: &Change, th: Option<&Thread>, by: &Reviewer, cmd: commands::Command) -> Result<Option<String>> {
+    /// conversation (GitHub), where commands about particular lines can't run. `who` is whoever
+    /// wrote it, for a command that reaches another repo.
+    pub(crate) fn run_command_now(&self, r: &RepoRow, c: &Change, th: Option<&Thread>, by: &Reviewer, who: &crate::hosts::commands::Who, cmd: commands::Command) -> Result<Option<String>> {
         use commands::Command::*;
         let reply = match cmd {
             Review { mode, full } => {
@@ -841,9 +842,9 @@ impl Code {
             // thread when it's done. A pull request's conversation runs it where it's read.
             Preview(action) => {
                 let (Some(th), Some(me)) = (th, self.me.upgrade()) else { return Ok(Some("`@roll preview …` works in a thread or the pull request's conversation.".into())) };
-                let (r, c, th, by) = (r.clone(), c.clone(), th.clone(), by.display());
+                let (r, c, th, by, who) = (r.clone(), c.clone(), th.clone(), by.display(), who.clone());
                 tokio::spawn(async move {
-                    let reply = crate::hosts::commands::preview(&me, &c, action, &by).await;
+                    let reply = crate::hosts::commands::preview(&me, &c, action, &by, &who).await;
                     if let Err(e) = me.roll_reply(&r, &c, &th, &reply) {
                         tracing::warn!(change = %c.id, error = %e, "@roll preview's answer");
                     }
