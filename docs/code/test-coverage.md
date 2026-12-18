@@ -1316,7 +1316,7 @@ every request.
 | command `@roll review` | "On it"; skipped when nothing changed; resumes a paused change | `reviewer.rs::roll_commands_from_writers_act_and_from_readers_are_ignored` |
 | command `@roll review [mode]` | forced mode | `reviewer.rs::roll_commands_in_threads` |
 | command `@roll full review [mode]` | everything reviewed | `reviewer.rs::roll_commands_from_writers_act_and_from_readers_are_ignored` |
-| command `@roll preview …` (a writer acts on the change's preview from the pull request, `open /path` and `sign-off @handle …` handed over as written; a reader can't; `with owner/repo#n` hands the backend whether its writer can push to that repo too: GitHub's word on it, only for a comment its association says is from inside, never for a repo that isn't on GitHub) | | `github.rs::roll_commands_from_github_comments`, `code-review` `commands::tests::preview_commands_name_what_they_do` |
+| command `@roll preview …` (a writer acts on the change's preview from the pull request, `open /path` and `sign-off @handle …` handed over as written; a reader can't; `with owner/repo#n` hands the backend whether its writer can push to that repo too: GitHub's word on that repo, never the comment's, only for a comment its association says is from inside, never for a repo that isn't on GitHub) | | `github.rs::roll_commands_from_github_comments`, `code-review` `commands::tests::preview_commands_name_what_they_do` |
 | command `@roll pause` / `@roll resume` | | `reviewer.rs::roll_commands_in_threads`, `reviewer.rs::roll_commands_from_writers_act_and_from_readers_are_ignored` |
 | command `@roll resolve` | | `reviewer.rs::roll_commands_in_threads` |
 | command `@roll explain` | metered as a chat | `reviewer.rs::roll_commands_in_threads` |
