@@ -6062,8 +6062,12 @@ mod tests {
         let tampered = String::from_utf8(tampered).unwrap();
         let expired = crate::oauth::sign(&rt.store, &row.id, "prj_1", "web", "s", now - 1);
         let theirs = crate::oauth::sign(&rt.store, &row.id, "prj_2", "web", "s", now + 60_000);
+        // A state that reads well (this project, this preview, in time) under another state's MAC.
+        let good = crate::oauth::sign(&rt.store, &row.id, "prj_1", "web", "s", now + 60_000);
+        let forged = format!("{}.{}", good.rsplit_once('.').unwrap().0, expired.rsplit_once('.').unwrap().1);
         for (host, state, why) in [
             ("oauth--prj-1.preview.test", tampered.as_str(), "isn't one roll signed"),
+            ("oauth--prj-1.preview.test", forged.as_str(), "isn't one roll signed"),
             ("oauth--prj-1.preview.test", expired.as_str(), "longer than 10 minutes"),
             ("oauth--prj-2.preview.test", state.as_str(), "another project"),
             ("oauth--prj-2.preview.test", theirs.as_str(), "names a preview of another project"),
