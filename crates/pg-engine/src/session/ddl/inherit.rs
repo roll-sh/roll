@@ -782,6 +782,26 @@ impl Ddl<'_, '_> {
         Ok(())
     }
 
+    /// Whether partition `oid` is pending detach (find_inheritance_children leaves it out).
+    fn pending_detach(&self, oid: u32) -> bool {
+        self.cat.tables.get(&oid).is_some_and(|t| t.detach_pending && t.partbound.is_some())
+    }
+
+    /// Whether `oid`, or one of its ancestors below `top`, is a partition pending detach.
+    fn below_pending_detach(&self, oid: u32, top: u32) -> bool {
+        let mut cur = oid;
+        while cur != top {
+            if self.pending_detach(cur) {
+                return true;
+            }
+            match self.cat.tables.get(&cur).and_then(|t| t.inherits.first().copied()) {
+                Some(p) => cur = p,
+                None => return false,
+            }
+        }
+        false
+    }
+
     /// After a subcommand ran on the named table (`before` → `t`): carry it to the children.
     pub(super) fn inh_recurse(
         &mut self,
@@ -808,11 +828,12 @@ impl Ddl<'_, '_> {
             | A::AtDropExpression
                 if recurse =>
             {
+                // (find_all_inheritors leaves out a partition pending detach, and what is below it.)
                 for oid in self.cat.inheritors(t.oid).into_iter().skip(1) {
                     let Some(child) = self.cat.table(oid).map(|c| (**c).clone()) else {
                         continue;
                     };
-                    if child.column_index(&cmd.name).is_none() {
+                    if child.column_index(&cmd.name).is_none() || self.below_pending_detach(oid, t.oid) {
                         continue;
                     }
                     let child = self.alter_cmd(child, cmd)?;
@@ -962,7 +983,9 @@ impl Ddl<'_, '_> {
         ccmd.def = Some(Box::new(pb::Node {
             node: Some(pg_query::NodeEnum::ColumnDef(Box::new(ccd))),
         }));
-        let child_oids: Vec<u32> = self.cat.children(parent.oid).to_vec();
+        // (find_inheritance_children leaves out a partition pending detach: the column is the
+        // parent's alone, and the detach's last step fails, `partition::detach_attr_map`.)
+        let child_oids: Vec<u32> = self.cat.children(parent.oid).iter().copied().filter(|c| !self.pending_detach(*c)).collect();
         for coid in child_oids {
             // (As it is now: a diamond's child may have got the column on the way.)
             let Some(mut child) = self.cat.table(coid).map(|t| Table::clone(t)) else {
