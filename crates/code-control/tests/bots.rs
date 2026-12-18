@@ -4222,7 +4222,8 @@ impl code_control::Platform for Platform {
     fn owner_of(&self, account: &str) -> Option<String> {
         account.strip_prefix("usr_").map(String::from)
     }
-    async fn mint(&self, _name: &str, rules: &Value, _until: i64, user: Option<&str>, _bot: &str, attended: bool, space: Option<&str>) -> Result<(String, String), String> {
+    async fn mint(&self, g: code_control::TurnGrant<'_>) -> Result<(String, String), String> {
+        let code_control::TurnGrant { rules, user, attended, space, .. } = g;
         self.spaces.lock().unwrap().push(space.map(String::from));
         let mut m = self.minted.lock().unwrap();
         let n = m.len() + 1;

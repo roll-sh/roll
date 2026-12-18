@@ -136,7 +136,7 @@ impl Access {
         }
         let ws = self.workspace.get()?;
         let owners: Vec<String> = projects.iter().filter_map(|p| ws.get(roll_workspace::Scope::All, p).ok().map(|p| p.owner)).collect();
-        if owners.is_empty() || owners.iter().any(|o| *o == space) {
+        if owners.is_empty() || owners.contains(&space) {
             return None;
         }
         owners.into_iter().next()

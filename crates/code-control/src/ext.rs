@@ -237,6 +237,23 @@ pub trait GrantReach: Send + Sync {
 /// A flow guard mark: when it was set (unix ms) and by what; `None`: not live.
 pub type Marked = Option<(i64, String)>;
 
+/// What a turn's grant is made of ([`Platform::mint`]).
+pub struct TurnGrant<'a> {
+    pub name: &'a str,
+    /// Its rules: a scope's JSON.
+    pub rules: &'a serde_json::Value,
+    /// When it ends (unix ms).
+    pub until: i64,
+    /// The person's own (`usr_…`); `None`: the operator's.
+    pub user: Option<&'a str>,
+    pub bot: &'a str,
+    /// Someone waits on the turn (an unattended one's asks can wait longer).
+    pub attended: bool,
+    /// The workspace namespace of the turn's space (its changes elsewhere ask), empty while it has
+    /// no place, `None` for no limit.
+    pub space: Option<&'a str>,
+}
+
 /// roll's platform for a bot's turn (docs/code/bots.md §5.14): roll-access's grants, the
 /// deployment's products and the workspace, as rolld plugs them in ([`crate::Code::set_platform`]).
 /// Without it, a bot's turn has roll code's MCP server alone.
@@ -249,12 +266,8 @@ pub trait Platform: Send + Sync {
     fn account_of(&self, owner_id: &str) -> Option<String>;
     /// The roll code owner (`own_…`) of a roll account (`usr_…`); `None`: none.
     fn owner_of(&self, account: &str) -> Option<String>;
-    /// A turn's grant (roll-access's `Access::mint_turn`): `rules` (a scope's JSON) until
-    /// `until` (unix ms), the person's own (`user`; `None`: the operator's), for `bot`. Its id and
-    /// secret. `attended`: someone waits on the turn (an unattended one's asks can wait longer).
-    /// `space`: the workspace namespace of the turn's space (its changes elsewhere ask), empty while
-    /// it has no place, `None` for no limit.
-    async fn mint(&self, name: &str, rules: &serde_json::Value, until: i64, user: Option<&str>, bot: &str, attended: bool, space: Option<&str>) -> Result<(String, String), String>;
+    /// A turn's grant (roll-access's `Access::mint_turn`): its id and secret.
+    async fn mint(&self, grant: TurnGrant<'_>) -> Result<(String, String), String>;
     /// The workspace namespace of a roll code owner: a person's `usr_…`, an org's `org_…`.
     fn namespace_of(&self, owner_id: &str) -> Option<String>;
     /// The roll code owner of a workspace namespace.

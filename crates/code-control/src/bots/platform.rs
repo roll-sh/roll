@@ -368,7 +368,16 @@ pub(crate) async fn start(code: &Arc<Code>, plan: &Plan, bot: &BotRow, t: &super
         r.extend(standing_rules(code, turn));
     }
     let name = format!("bot @{} · {turn}", bot.handle);
-    let (grant, secret) = match p.mint(&name, &rules, until_s * 1000, plan.account.as_deref(), &bot.id, attended, plan.space.as_ref().map(|(ns, _)| ns.as_str())).await {
+    let made = crate::TurnGrant {
+        name: &name,
+        rules: &rules,
+        until: until_s * 1000,
+        user: plan.account.as_deref(),
+        bot: &bot.id,
+        attended,
+        space: plan.space.as_ref().map(|(ns, _)| ns.as_str()),
+    };
+    let (grant, secret) = match p.mint(made).await {
         Ok(g) => g,
         Err(e) => {
             tracing::warn!(error = %e, bot = %bot.id, turn, "a bot's turn's platform grant");
