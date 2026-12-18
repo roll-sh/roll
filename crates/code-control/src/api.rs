@@ -1640,12 +1640,12 @@ async fn github_me(State(code): S, caller: Caller, Q(q): Q<GitHubMeQuery>) -> Re
     Ok(Json(crate::github::people::me(&code, &caller, q.owner.as_deref()).await?))
 }
 
-async fn github_authorize(State(code): S, caller: Caller, Body(b): Body) -> Result<Response> {
-    crate::github::people::authorize(&code, &caller, &b).await
+async fn github_authorize(State(code): S, caller: Caller, via: Via, Body(b): Body) -> Result<Response> {
+    crate::github::people::authorize(&code, &caller, via, &b).await
 }
 
-async fn github_install(State(code): S, caller: Caller, Body(b): Body) -> Result<Response> {
-    crate::github::people::install(&code, &caller, &b).await
+async fn github_install(State(code): S, caller: Caller, via: Via, Body(b): Body) -> Result<Response> {
+    crate::github::people::install(&code, &caller, via, &b).await
 }
 
 async fn github_disconnect(State(code): S, caller: Caller, Q(q): Q<GitHubMeQuery>) -> Result<StatusCode> {
