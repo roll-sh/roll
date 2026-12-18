@@ -11212,6 +11212,40 @@ trimming; fastsort's encoding without it: each fails the golden.
 - `exec/window.rs`: the partition test's `None => x.cmp_total(y)` (2026-10-25, `f691ed4cfc`);
 - `types/text.rs`: `bpchar_trim`'s body (2026-10-20, `2a71a91a59`).
 
+## REINDEX CONCURRENTLY keeps the index's stats; REINDEX SCHEMA / DATABASE a transaction per table (agent 351)
+
+Three follow-ups of cand/a351-59 (352's review) and the coordinator's list:
+- **Cumulative stats** (pgstat_copy_relation_stats in index_concurrently_swap). The swap now copies
+  the old index's idx_scan / idx_tup_read / idx_tup_fetch / last_idx_scan to the new oid
+  (`pgstat::copy_relation_stats`). Before, the reindexed index started at zero.
+- **PROC_IN_SAFE_IC** is a guard (`ddl::SafeIc`, VACUUM's PROC_IN_VACUUM too). Before, an error between
+  marking and the reset left the transaction id in `Xids::safe_ic`. Same in CREATE INDEX CONCURRENTLY.
+  `Txn::set_safe_index_build` is gone.
+- **REINDEX SCHEMA / DATABASE, and REINDEX TABLE / INDEX of a partitioned one**
+  (ReindexMultipleTables, ReindexPartitions):
+  - the list's transaction commits, then each relation runs in its own transaction, and the statement
+    ends in one more;
+  - a table's locks go with its commit.
+  - Roll held every table's locks to the end.
+
+The copy's attstattarget was already kept (it clones the old index's columns); the golden shows it.
+
+**Tests:**
+- Golden `a351_reindex_cc_stats` (18.6): pg_stat_user_indexes before and after REINDEX INDEX / TABLE
+  CONCURRENTLY, and an expression column's attstattarget.
+- Spec `roll-reindex-multiple`: REINDEX SCHEMA held on its second table by a writer, while an insert
+  into its first goes in.
+- Both match 18.6, as do roll-reindex-cc-phases, roll-cic-phases, reindex-concurrently(-toast),
+  multiple-cic and vacuum-concurrent-drop.
+- Mutants: no stats copy (the golden fails); no per-relation commit (the spec).
+
+cand/a351-64, agent 352 reviewing.
+
+**Left:** REINDEX SYSTEM still renumbers the catalogs' files in one transaction.
+
+**Lines replaced:** `session/ddl/vacuum.rs` `VacuumProc` (mine, cand/a351-58); `txn/mod.rs`
+`set_safe_index_build` (mine); the safe-build calls in `objects.rs` / `reindexcc.rs` (mine).
+
 ## DETACH CONCURRENTLY: a column the parent got meanwhile fails the detach, as 18.6's (agent 351)
 
 An ALTER TABLE of the parent that runs between DETACH PARTITION CONCURRENTLY's transactions:
