@@ -15,4 +15,13 @@ describe("askOf", () => {
     expect(ask).toEqual({ project: "p1", env: "prod", path: "/", lasting });
     expect(askOf("/v1/secrets/projects/p1/syncs", { code: "lasting_approval_required" })).toBeNull();
   });
+
+  it("asks for lasting access from another product's route, in the project the refusal or the page names", () => {
+    const refused = { error: "roll://prod/S3_KEY: …", code: "lasting_approval_required", lasting, project: "p2" };
+    expect(askOf("/v1/search/clusters/srch_logs/es/_snapshot/backups", refused)).toEqual({ project: "p2", env: "prod", path: "/", lasting });
+    const unnamed = { code: "lasting_approval_required", lasting };
+    expect(askOf("/v1/code/owners/acme/reviewer", unnamed, "p3")).toEqual({ project: "p3", env: "prod", path: "/", lasting });
+    expect(askOf("/v1/code/owners/acme/reviewer", unnamed)).toBeNull();
+    expect(askOf("/v1/mcp/upstreams", { code: "reveal_approval_required" }, "p3")).toBeNull();
+  });
 });

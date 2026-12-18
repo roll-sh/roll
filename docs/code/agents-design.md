@@ -413,9 +413,10 @@ state, or draw a project's logo inline (only in an `<img>`).
   The sheet floats over narrower pages and fills a phone. Chat tables wrap whole words and
   scroll separately when necessary. The 56px header has a 6% wash of the bot's colour. The 32px
   face follows the pointer at rest. Its eyes and head show the current activity while it works.
-  Only a blocked or failed face has an outline. Next to the name and state are the model when
-  it fits, More, Open full view and Close. Profile and Work slide over the chat. The … menu is
-  `pop`. At `/dashboard/bots/…` the chat fills the window and Shrink returns to the saved width.
+  Faces are borderless. Only a blocked or failed bot has a status dot. Next to the name and
+  state are the model when it fits, More, Open full view and Close. Profile and Work slide
+  over the chat. The … menu is `pop`. At `/dashboard/bots/…` the chat fills the window and
+  Shrink returns to the saved width.
 - **New bot** (`components/bots/new-bot.tsx`): a `pop` dialog (440px, radius 16, grows from its
   trigger), the face at 112px looking at the pointer, the name as a 22px/600 centred input with
   `@handle` in 12px mono under it, then Face (seven 30px faces in 12px-radius tiles, a shuffle), Colour

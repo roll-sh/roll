@@ -1455,3 +1455,115 @@ async fn roll_connect_sets_up_the_tools_it_finds_and_undoes_it() {
     }
     assert!(String::from_utf8_lossy(&roll(&["connect", "--undo"]).stdout).contains("changed nothing"));
 }
+
+/// A bot follows a playbook end to end (docs/code/bots.md §7.8, "Playbooks"): asked to deploy a
+/// repo with Postgres and Redis, its turn reads `ship_from_github` from its `platform` server and
+/// makes the project, the databases, the service linked to both (roll writes the connection
+/// strings into it from the links), links again and redeploys, each step done or a card waiting on
+/// the person, and reports. It needs a rolld with every product on (`pnpm dev:rolld`), named by
+/// `ROLL_JOURNEY_API` with its operator token in `ROLL_JOURNEY_TOKEN`: this file's relay is roll
+/// code's alone. Postgres is still being built: `ROLL_JOURNEY_POSTGRES=1` adds its step where that
+/// rolld has it working.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "a bot's turn gets its platform server with feat/bots-platform-reach; then run it against a rolld with every product on (ROLL_JOURNEY_API, ROLL_JOURNEY_TOKEN)"]
+async fn a_bot_ships_a_repo_with_postgres_and_redis_by_its_playbook() {
+    let api = std::env::var("ROLL_JOURNEY_API").expect("ROLL_JOURNEY_API: a rolld with every product on");
+    let token = std::env::var("ROLL_JOURNEY_TOKEN").expect("ROLL_JOURNEY_TOKEN: its operator token");
+    let http = reqwest::Client::new();
+    let req = |method: &str, path: &str, body: Option<Value>| {
+        let mut b = http.request(method.parse().unwrap(), format!("{api}{path}")).bearer_auth(&token);
+        if let Some(v) = body {
+            b = b.json(&v);
+        }
+        async move {
+            let r = b.send().await.unwrap();
+            let s = r.status();
+            (s, r.json::<Value>().await.unwrap_or(Value::Null))
+        }
+    };
+    let dir = tempfile::tempdir().unwrap();
+    let data = dir.path().join("agent");
+    std::fs::create_dir_all(&data).unwrap();
+    std::fs::write(data.join("config.toml"), "[providers.codex]\nbinary = \"/nonexistent/codex\"\n\n[providers.claude]\nbinary = \"/nonexistent/claude\"\n").unwrap();
+    let owner = format!("journey{}", std::process::id());
+    let (s, v) = req("POST", "/v1/code/owners", Some(json!({ "name": owner, "kind": "org" }))).await;
+    assert!(s.is_success(), "{v}");
+    let cmd = |args: &[&str]| {
+        let mut c = Command::new(env!("CARGO_BIN_EXE_roll"));
+        c.args(args)
+            .current_dir(dir.path())
+            .env("ROLL_API_URL", &api)
+            .env("ROLL_AGENT_CONFIG", dir.path().join("agent.json"))
+            .env("ROLL_AGENT_HOME", &data)
+            .env("NO_COLOR", "1")
+            .env_remove("ROLL_AGENT_TOKEN")
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        c
+    };
+    // The daemon logs in with a code the test approves as the operator.
+    let mut login = cmd(&["agent", "login", "--name", "journey"]).spawn().unwrap();
+    let printed = lines(&mut login);
+    let code = loop {
+        let line = printed.recv_timeout(Duration::from_secs(20)).expect("login prints a code");
+        if let Some(c) = line.split("confirm the code ").nth(1) {
+            break c.trim().to_string();
+        }
+    };
+    let (s, v) = req("POST", &format!("/v1/code/agents/{owner}/login/approve"), Some(json!({ "user_code": code }))).await;
+    assert_eq!(s, 204, "{v}");
+    assert!(wait_for(&mut login, Duration::from_secs(20)).is_some_and(|s| s.success()));
+    let saved: Value = serde_json::from_str(&std::fs::read_to_string(dir.path().join("agent.json")).unwrap()).unwrap();
+    let machine = saved["machine"].as_str().unwrap().to_string();
+    let mut up = cmd(&["agent", "up"]);
+    up.env("ROLL_AGENT_FAKE", "1");
+    let mut daemon = up.spawn().unwrap();
+    let log = lines(&mut daemon);
+    let bot = json!({ "handle": "shipper", "provider": "echo", "home": { "kind": "machine", "id": machine }, "instructions": "", "credential": "owner_plan" });
+    let deadline = Instant::now() + Duration::from_secs(30);
+    loop {
+        let (s, v) = req("POST", &format!("/v1/code/agents/{owner}/bots"), Some(bot.clone())).await;
+        if s == 201 {
+            break;
+        }
+        assert!(Instant::now() < deadline, "no bot: {v}");
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    }
+    // Postgres is still being built: its step runs only where that rolld has it working.
+    let postgres = std::env::var("ROLL_JOURNEY_POSTGRES").is_ok_and(|v| v == "1");
+    let mut links = vec![json!({ "kind": "redis", "ref": "$r.id" })];
+    let mut steps = vec![json!({ "tool": "workspace_create_project", "args": { "name": "shop" }, "as": "p" })];
+    if postgres {
+        steps.push(json!({ "tool": "postgres_create_project", "args": { "name": "shop", "workspace_project": "$p.id" }, "as": "pg" }));
+        links.push(json!({ "kind": "postgres", "ref": "$pg.id" }));
+    }
+    steps.extend([
+        json!({ "tool": "redis_create_database", "args": { "name": "shop", "workspace_project": "$p.id" }, "as": "r" }),
+        json!({ "tool": "apps_create_service", "args": { "project": "$p.id", "name": "shop", "source": { "kind": "image", "image": "nginx:alpine" }, "links": links }, "as": "s" }),
+        json!({ "tool": "apps_link", "args": { "service": "$s.id", "kind": "redis", "ref": "$r.id" } }),
+        json!({ "tool": "apps_redeploy", "args": { "service": "$s.id", "env": "production", "message": "linked" } }),
+    ]);
+    let steps = Value::Array(steps);
+    let chat = format!("/v1/code/agents/{owner}/bots/shipper/chat");
+    let (s, v) = req("POST", &chat, Some(json!({ "message": format!("roll:journey ship_from_github {steps}"), "key": "j1" }))).await;
+    assert_eq!(s, 201, "{v}");
+    let deadline = Instant::now() + Duration::from_secs(180);
+    let turn = loop {
+        let (_, v) = req("GET", &chat, None).await;
+        if matches!(v["turns"][0]["state"].as_str(), Some("done" | "failed")) {
+            break v["turns"][0].clone();
+        }
+        assert!(Instant::now() < deadline, "the turn never ended: {v}\n{}", log.try_iter().collect::<Vec<_>>().join("\n"));
+        tokio::time::sleep(Duration::from_millis(250)).await;
+    };
+    let summary = turn["report"]["summary"].as_str().unwrap_or_default().to_string();
+    assert!(summary.contains("Journey ship_from_github: read its playbook"), "{turn}");
+    let tools = ["workspace_create_project", "postgres_create_project", "redis_create_database", "apps_create_service", "apps_link", "apps_redeploy"];
+    for tool in tools.into_iter().filter(|t| postgres || !t.starts_with("postgres_")) {
+        // Done, or a card the person answers: never refused, never skipped as outside the playbook.
+        assert!(summary.lines().any(|l| l.starts_with(&format!("{tool}: done")) || l.starts_with(&format!("{tool}: waiting on you"))), "{tool} in {summary}");
+    }
+    daemon.kill().unwrap();
+    let _ = daemon.wait();
+}

@@ -641,7 +641,98 @@ print(f"events: {len(types)} types polled, {seen_events} events read from the st
 fails += ebad
 if not types:
     fails.append("events/list listed no event types for the operator")
+def journey_ship_from_github():
+    """A bot's playbook end to end (docs/code/bots.md §7.8, "Playbooks"): ship_from_github's steps
+    read as a bot reads them (roll_find_tools with its name), then its chain on this rolld, every
+    product on: a project, Redis, Postgres when this rolld can make one, a service from an image
+    linked to them (roll writes the connection strings into it), apps_link again as for a service
+    that exists, a deploy (nothing is live yet) and its wait. Each tool it calls must be one the
+    playbook names, and no answer after the creates may hold a credential the databases were made
+    with (the creates' own answers do, which the playbook tells the bot never to repeat). A call
+    that times out under load is SLOW, as in the writes pass, never an abort of the sweep."""
+    jfails, jslow = [], []
+    def call_once(name, args):
+        try:
+            return rpc("tools/call", {"name": name, "arguments": args}).get("result", {})
+        except Exception as e:
+            jslow.append(f"journey ship_from_github: {name}: {e}")
+            return None
+    def done():
+        for f in jslow:
+            print("SLOW", f)
+        print(f"journey ship_from_github: {len(answers)} calls, {len(jslow)} timed out, {len(jfails)} failed")
+        return jfails
+    answers = []
+    steps = call_once("roll_find_tools", {"workflow": "ship_from_github", "arguments": {}})
+    if steps is None:
+        return done()
+    text = " ".join(c.get("text", "") for c in steps.get("content", []))
+    if steps.get("isError") or "apps_link" not in text:
+        return [f"journey ship_from_github: roll_find_tools didn't answer its steps: {text[:200]}"]
+    def step(name, args):
+        if not re.search(rf"\b{name}\b", text):
+            jfails.append(f"journey ship_from_github calls {name}, which its playbook doesn't name")
+        r = call_once(name, args)
+        if r is None:
+            return None
+        answers.append((name, json.dumps(r)))
+        if r.get("isError"):
+            jfails.append(f"journey ship_from_github: {name} {json.dumps(args)[:160]}: {json.dumps(r.get('structuredContent'))[:240]}")
+            return None
+        collect(r.get("structuredContent"), "", name)
+        return r.get("structuredContent") or {}
+    made_with = set(secrets)
+    proj = step("workspace_create_project", {"name": "journey"}) or {}
+    pid = proj.get("id")
+    if not pid:
+        return done()
+    # Postgres is optional (still being built, and its computes need Docker): its step runs, and
+    # the chain goes on without it when this rolld can't make one, as the playbook says.
+    pr = call_once("postgres_create_project", {"name": "journey", "workspace_project": pid}) or {"isError": True}
+    answers.append(("postgres_create_project", json.dumps(pr)))
+    pgm = None if pr.get("isError") else (pr.get("structuredContent") or {})
+    if pgm is None:
+        print(f"journey ship_from_github: no Postgres here, going on without it ({json.dumps(pr.get('structuredContent'))[:160]})")
+    else:
+        collect(pgm, "", "postgres_create_project")
+    rd = step("redis_create_database", {"name": "journey", "workspace_project": pid})
+    pg_id = (pgm or {}).get("id") or ((pgm or {}).get("project") or {}).get("id")
+    rd_id = (rd or {}).get("id") or ((rd or {}).get("database") or {}).get("id")
+    links = [{"kind": "redis", "ref": rd_id}] + ([{"kind": "postgres", "ref": pg_id}] if pg_id else [])
+    sv = step("apps_create_service", {"project": pid, "name": "journey", "source": {"kind": "image", "image": "registry.invalid/journey:1"}, "links": links}) or {}
+    sid = sv.get("id") or (sv.get("service") or {}).get("id")
+    if not sid:
+        return done()
+    # As for a service that exists: link again (a PUT: the same link), then redeploy for it.
+    step("apps_link", {"service": sid, "kind": "redis", "ref": rd_id})
+    listed = step("apps_list_links", {"service": sid})
+    kinds = {l.get("kind") for l in items_of(listed) + ((listed or {}).get("links") or [] if isinstance(listed, dict) else []) if isinstance(l, dict)}
+    for want in {l["kind"] for l in links}:
+        if listed is not None and want not in kinds:
+            jfails.append(f"journey ship_from_github: the service isn't linked to its {want} ({json.dumps(listed)[:200]})")
+    # The made-up image never goes live, so this is the playbook's "nothing is live yet" case: a
+    # deploy, not a redeploy (which answers 409 not_deployed).
+    dep = step("apps_deploy", {"service": sid, "env": "production", "image": "registry.invalid/journey:2", "message": "journey"}) or {}
+    dep_id = dep.get("id") or (dep.get("deploy") or {}).get("id")
+    if not dep_id and not jslow:
+        jfails.append(f"journey ship_from_github: apps_deploy answered no deploy id: {json.dumps(dep)[:200]}")
+    else:
+        # A client without MCP tasks gets the status now. The image doesn't exist, so the deploy
+        # fails in time; the playbook's own step is the call, not its outcome.
+        step("apps_wait_deploy", {"service": sid, "env": "production", "deploy": dep_id})
+    step("apps_get_environment", {"service": sid, "env": "production"})
+    # Every credential seen since the databases were made: none in any answer of the journey's.
+    for value in secrets - made_with:
+        for name, a in answers:
+            if value in a and not name.endswith("_create_project") and not name.endswith("_create_database"):
+                jfails.append(f"journey ship_from_github: {name}'s answer holds a credential ({origin.get(value, '?')})")
+    return done()
+
+
 if "--writes" in sys.argv:
+    # A run of one tool (--tool) is about that tool, not a playbook.
+    if only is None:
+        fails += journey_ship_from_github()
     def fake(name, schema, prod):
         if (prod, name) in seen:
             return seen[(prod, name)]

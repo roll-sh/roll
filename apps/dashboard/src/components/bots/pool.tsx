@@ -13,7 +13,8 @@ import { formatHourly, sandboxesApi, type NewSandbox, type SandboxOffer } from "
 import { copyPlain } from "@/lib/clipboard";
 import { ApiError } from "@/lib/code-call";
 import { duration, providerName } from "@/lib/bot-state";
-import { ChoiceList, errorText, field, ghost, Section, sheet, solid, Tag } from "./app-ui";
+import { ChoiceList, field, ghost, Section, sheet, solid, Tag } from "./app-ui";
+import { errorText } from "@/lib/error-text";
 import { useNow } from "./clock";
 import { EndpointSelect } from "./credential-picker";
 

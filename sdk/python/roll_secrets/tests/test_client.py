@@ -6,6 +6,7 @@ import time
 import unittest
 import urllib.parse
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from typing import List, Optional
 from unittest import mock
 
 from cryptography.hazmat.primitives.asymmetric.x25519 import X25519PrivateKey
@@ -542,6 +543,47 @@ class OneKeyWrites(unittest.TestCase):
             c.set("production", "C", "fake-value-2", path="/api")
         self.assertEqual((e.exception.code, e.exception.status), ("approval_required", 409))
         self.assertNotIn("fake-value-2", repr(e.exception) + str(e.exception) + repr(e.exception.__cause__) + repr(e.exception.__context__))
+
+
+class Seqs(BaseHTTPRequestHandler):
+    """Answers each request with the next ``X-Roll-Seq`` (a 21-digit one, a write's 7, a smaller
+    5, none) and notes the ``X-Roll-Min-Seq`` it was sent."""
+
+    answers = ["1" + "0" * 20, "7", "5", None]
+    sent: List[Optional[str]] = []
+
+    def log_message(self, *_):
+        pass
+
+    def answer(self, body):
+        n = len(Seqs.sent)
+        Seqs.sent.append(self.headers.get("X-Roll-Min-Seq"))
+        self.send_response(200)
+        if n < len(Seqs.answers) and Seqs.answers[n]:
+            self.send_header("X-Roll-Seq", Seqs.answers[n])
+        self.send_header("Content-Type", "application/json")
+        self.end_headers()
+        self.wfile.write(json.dumps(body).encode())
+
+    def do_GET(self):
+        self.answer({"values": {}, "problems": [], "leases": []})
+
+    def do_PUT(self):
+        self.rfile.read(int(self.headers["Content-Length"]))
+        self.answer({"change": None, "secret": {"key": "A", "version": 1}, "warnings": []})
+
+
+class ReadYourWrites(unittest.TestCase):
+    def test_a_writes_seq_is_sent_back_on_later_reads(self):
+        server = ThreadingHTTPServer(("127.0.0.1", 0), Seqs)
+        threading.Thread(target=server.serve_forever, args=(0.01,), daemon=True).start()
+        self.addCleanup(server.shutdown)
+        c = roll_secrets.Client(f"http://127.0.0.1:{server.server_address[1]}", "rlt_x", project="prj_1")
+        c.values("production")
+        c.set("production", "A", "fake-value")
+        c.values("production")
+        c.values("production")
+        self.assertEqual(Seqs.sent, [None, None, "7", "7"], "a malformed or smaller seq never replaces the newest")
 
 
 class Reads(BaseHTTPRequestHandler):

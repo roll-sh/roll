@@ -1054,6 +1054,8 @@ export interface PreviewEnvironment {
   screenshot_url?: string;
   /** When it goes (ms: its TTL, or a keep, running out), once that's a day away. */
   expires_at?: number;
+  /** The changes the project's other repos run at in it (`@roll preview with acme/api#481`): the services, the change as it's called, its head. */
+  with?: { services: string[]; change: string; head: string; url?: string }[];
   /** Earlier pushes still reachable (newest first). */
   earlier?: { service: string; head: string; url: string; own_data?: boolean }[];
   /** Production's browser checks on the preview's head. */
@@ -1468,6 +1470,16 @@ export interface Reaction {
   count: number;
   mine: boolean;
   people: string[];
+}
+
+/** What of a person's inbox reaches their email (`GET /v1/code/me/email`): `participating` until
+ *  they choose (mentions, review requests, assignments, replies, their pull requests' outcomes),
+ *  `all` adds what they subscribed to and releases they watch. */
+export type EmailLevel = "off" | "participating" | "all";
+export interface EmailSetting {
+  level: EmailLevel;
+  /** Whether mail goes out on this roll at all. */
+  available: boolean;
 }
 
 /** One row of a person's inbox (`GET /v1/code/inbox`): a pull request or issue where something of
@@ -2464,6 +2476,9 @@ export function createCodeApi(
     inboxUndone: (ids: string[]) => call<null>("POST", "/v1/code/inbox/undone", { ids }),
     /** Rows back to unread (GitHub's Mark as unread). */
     inboxUnread: (ids: string[]) => call<null>("POST", "/v1/code/inbox/unread", { ids }),
+    /** What of the inbox reaches the person's email, and whether mail goes out here at all. */
+    myEmail: () => call<EmailSetting>("GET", "/v1/code/me/email"),
+    setMyEmail: (level: EmailLevel) => call<EmailSetting>("PUT", "/v1/code/me/email", { level }),
     reviewRequests: (id: string) => call<ReviewRequest[]>("GET", `${ch(id)}/review-requests`),
     /** `@name`, `agent:name`, `app:name` or `roll`. */
     requestReview: (id: string, reviewer: string, required?: boolean) =>
