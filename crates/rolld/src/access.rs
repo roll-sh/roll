@@ -676,6 +676,20 @@ impl code_control::GrantReach for CodeReach {
     }
 }
 
+/// roll-access's answer for what roll previews writes into roll code for a grant (a bot asked on a
+/// preview's change, a note's work item, a note resolved): whether the gate would let that grant
+/// make roll code's own request for it now (`Access::acting_may`: the grant as it's stored, the
+/// catalogue's row, the repo resolved as the gate resolves it, a person's token held within their
+/// session only where the gate holds it). Never cached.
+pub struct PreviewsGate(pub Arc<Access>);
+
+#[async_trait::async_trait]
+impl roll_previews::ports::Gate for PreviewsGate {
+    async fn may(&self, grant: &str, agent: bool, method: &str, path: &str) -> bool {
+        self.0.acting_may(grant, agent, method, path, None).await
+    }
+}
+
 /// The MCP policy of roll code's own MCP server (`/v1/code/mcp`, code_control::mcp_flow and
 /// mcp_policy): the policy's `flow_guard` and `flow_guard_acts`, `mcp_lockdown`, `mcp_read_only`,
 /// `mcp_require_grant` and `agents_ask`, read as `/v1/mcp` reads them (`Access::policy_now`), and

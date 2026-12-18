@@ -627,6 +627,19 @@ pub trait GitReport: Send + Sync {
     async fn comment(&self, service: &str, repo: &str, number: u64, body: &str, existing: Option<u64>) -> anyhow::Result<Option<u64>>;
 }
 
+/// rolld's gate, asked what it would decide for a request to another product (rolld:
+/// roll-access's `Access::acting_may`, the one evaluator). What a previews route that writes into
+/// roll code asks before it does, so previews keeps no rule of its own about who writes a repo:
+/// the catalogue's row for roll code's route says the action, the gate resolves the repo, and a
+/// person's token is held within their session exactly where the gate holds it.
+#[async_trait]
+pub trait Gate: Send + Sync {
+    /// Whether grant `grant` (its id), as it's stored now, may make `method path` itself: allowed
+    /// outright (an `ask` is a no). `agent`: the request it's asked for was an agent's
+    /// (`roll_auth::AgentCall`), so the policy's agent rules hold this too.
+    async fn may(&self, grant: &str, agent: bool, method: &str, path: &str) -> bool;
+}
+
 /// A pull request of a Git URL service's repository, as roll apps hands it on.
 #[derive(Clone, Debug, PartialEq)]
 pub struct GitPull {
