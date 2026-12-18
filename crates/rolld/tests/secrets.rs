@@ -979,7 +979,8 @@ async fn a_followed_copy_streams_new_rows_and_its_cutover_and_cancel_leave_no_sl
         r.call(reqwest::Method::PUT, &format!("/v1/workspace/projects/{project}/resources/postgres/{old}"), Some(json!({ "x": x, "y": 0 }))).await;
         let old_url = r.get(&format!("/v1/projects/{old}")).await["branches"].as_array().unwrap().iter().find(|b| b["name"] == "main").unwrap()["connection_uri"].as_str().unwrap().to_string();
         assert!(pg_connects(&old_url, Duration::from_secs(90)).await, "the {v} compute starts");
-        r.call(reqwest::Method::PUT, &format!("/v1/apps/services/{id}/links/postgres/{old}"), Some(json!({}))).await;
+        // A prefix of its own: one name, one link (review 33, finding 5), and the copy names it.
+        r.call(reqwest::Method::PUT, &format!("/v1/apps/services/{id}/links/postgres/{old}"), Some(json!({ "prefix": format!("OLD{v}") }))).await;
         olds.push((v, old, old_url));
     }
     let src16 = format!("roll-copyfollow-src16-{}", std::process::id());
@@ -2042,8 +2043,11 @@ async fn shared_key_waits_for_its_instances<F: std::future::Future<Output = bool
         }
     };
     live(svc["environments"][0]["latest"]["id"].as_str().unwrap().to_string()).await;
+    // Linking where production is asks reveal on production too (review 33, finding 5); still no
+    // roll secrets rule, so the link stays roll apps'.
     let rules = json!([
         { "product": "apps", "resources": "*", "actions": { "read": "allow", "write": "allow", "deploy": "allow" } },
+        { "product": "apps", "resources": "*", "environments": ["production"], "actions": { "reveal": "allow" } },
         { "product": "storage", "resources": "*", "actions": { "read": "allow", "reveal": "allow" } },
     ]);
     let apps_only = r.post("/v1/access/tokens", json!({ "name": "apps-only", "rules": rules })).await["token"].as_str().unwrap().to_string();
