@@ -5273,6 +5273,7 @@ impl Store {
     /// `seen`: the service's other links (kind, ref, prefix) the caller checked this one's names
     /// against; a link added or changed since is a 409 to try again, so two links giving one
     /// name at once can't both pass that check (review 34, nit 1; refused as stale).
+    #[allow(clippy::too_many_arguments)]
     pub fn put_link(&self, service: &str, kind: LinkKind, r#ref: &str, prefix: &str, minted: Option<&crate::integrations::Minted>, options: &str, seen: &[(LinkKind, String, String)]) -> Result<bool> {
         let sealed = minted.map(|m| self.sealer.seal(&format!("link:{service}:{}:{ref}", kind.as_str()), &serde_json::to_string(m).expect("JSON")));
         self.write(|c| {
