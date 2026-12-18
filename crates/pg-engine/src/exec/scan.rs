@@ -8520,7 +8520,7 @@ impl Node for ScanNode {
             // `plain_rows`: made here from the batch where it lies. `emit` has a row's every
             // other case to pass first, and its caller moves the batch out and back for it:
             // 400 instructions a row of the 1,569 `SELECT k FROM t` reads, an exact count.)
-            if self.one.is_none() && self.plain_rows() {
+            if self.plain_rows() && self.one.is_none() {
                 let (key, bytes) = self.rb.peek().expect("a row handed out");
                 self.count_row(ctx);
                 let row = match &self.proj {
@@ -8697,10 +8697,20 @@ impl ScanNode {
     /// UPDATE's or DELETE's target, whose rows `emit` notes for the change), no sample, no
     /// one row asked for. `note_fetch` does nothing without an index or keys, and a
     /// predicate lock is the relation's, taken as the scan begins. Decided once an execution.
+    /// (Always inline, its deciding out of line: `next` asks it for every row of every scan,
+    /// one byte's test. As a function of its own, which a second caller made it, it cost
+    /// every scan's row five instructions.)
+    #[inline(always)]
     fn plain_rows(&mut self) -> bool {
-        if let Some(p) = self.plain {
-            return p;
+        match self.plain {
+            Some(p) => p,
+            None => self.plain_decided(),
         }
+    }
+
+    /// `plain_rows`, decided.
+    #[inline(never)]
+    fn plain_decided(&mut self) -> bool {
         let p = &self.plan;
         let plain = self.seq_plan()
             && !self.secondary
