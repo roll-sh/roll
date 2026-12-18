@@ -935,6 +935,7 @@ fails saying so).
 | `queue` | A vhost with the parent vhost's definitions (exchanges, queues, bindings, policies), no messages | Delete and branch again | Nothing (a vhost suspends after 5 minutes) | A branch never holds production messages. |
 | `tasks` | A new tenant with no messages and no schedules | Delete and create again | Its own SQLite file | Copied schedules would call production endpoints, so they never are. Its services get the tenant's own URL, token and webhook signing keys (`ROLL_TASKS_SIGNING_KEY`, `ROLL_TASKS_NEXT_SIGNING_KEY`, read at each start), so its deliveries verify; roll apps' `tasks` link (#792) names them. |
 | `search` | `search_control::Control::branch` (zero copy) | Delete and branch again | Segments it wrote | Field masks rewrite the branch's documents, then expunge what they replaced; mapping changes are schema changes. |
+| `neon` | Neon's `POST /projects/{id}/branches` from the rules' parent branch, named `roll-pv-<preview id>`, with a read-write endpoint (not on a canvas: the rules name it, "A database that isn't roll's") | Delete and branch again | Nothing roll counts: Neon bills the project's own account | Copy-on-write on Neon's side. Never masked, never structure-only. |
 
 Safety rules every adapter follows:
 
@@ -948,6 +949,58 @@ Safety rules every adapter follows:
   password reaches the next start. Streams, queues, tasks and bucket keys show their secret only
   once: the adapter keeps it with the branch (`resources.kept`), never returns it from the API,
   and mints a new one if a crash lost it.
+
+### A database that isn't roll's
+
+Where roll's Postgres doesn't run (roll.sh's fleet, until it does), a preview can get its
+database from an outside provider's branch API instead, as Vercel's previews do through Neon's
+integration. Neon is the one provider so far. The project's rules say so:
+
+```json
+"database": { "provider": "neon", "project": "wispy-pond-12345678", "parent": "br-main-123456", "key": "roll://development/NEON_API_KEY" }
+```
+
+- **The branch.** Each preview gets a branch of that Neon project from `parent` (a branch id;
+  left out, the project's default branch), named `roll-pv-<preview id>`, with a read-write compute
+  endpoint (Neon's `POST /api/v2/projects/{project}/branches`). Its connection string from Neon's
+  answer is kept with the preview's resources (sealed at rest) and goes to its services as
+  `DATABASE_URL` and the `PG*` names, as a roll branch's does. Beside roll's own Postgres
+  resources it takes `DATABASE_URL`, and theirs add their suffix. It's a resource of kind `neon`
+  (`neon:<project>/<parent>`) on the preview, never on a canvas.
+- **One lifecycle.** It's another `Brancher` (`roll_previews::neon`), so the converge and teardown
+  that make, reset and delete roll's branches do Neon's too: made with the preview, made again on a
+  reset (deleted, then branched again: a new id and connection string), deleted when the preview
+  goes (landed, closed, its TTL, the sweep) and when the rules stop naming it. Asleep it stays (Neon
+  suspends its compute itself). `data_at` branches as of then (Neon's `parent_timestamp`). Before a
+  delete roll reads the branch back and deletes it only if it's named for that preview and is a
+  child of the recorded parent; a branch a crash left under the name is found by its name and
+  deleted before a new one is made. roll never deletes a branch it didn't make.
+- **The key** lives in roll secrets, never in the rules: `key` is a `roll://ENV/KEY` reference
+  (a value that isn't one is refused). Saving it needs its writer's reveal there, even on the
+  environment the previews follow, and who wrote it is kept (`env_refs`, scope `database`). At
+  every call roll secrets reads it as them, may now (`Reveal::read`: `resolve_as`, audited there),
+  for the preview's repo, untrusted unless the project trusts its changes with production
+  (`secrets.allow_production`), as a sign-in's references are. A writer who lost the project or
+  its reveal fails the branching, saying so. A branch the rules no longer name is deleted with the
+  reference and writer it was made with (kept beside its connection string).
+- **Only roll calls Neon.** The key goes in no service's environment, log, activity line, error
+  or `Debug`, and isn't stored by previews. The client is roll's guarded one
+  (`roll_net::PublicOnly`, no redirects, IP literals checked, an answer read up to 1 MiB, 30 s a
+  call); its base is Neon's own unless the operator sets `ROLL_PREVIEWS_NEON_URL` (tests and local
+  development, a mock on a private address allowed then), never a tenant's. Neon's project and
+  branch ids are checked as ids (lowercase letters, digits, `-`) before they go in a path.
+- **Masks can't run on it.** roll masks only its own branches: a Neon branch holds its parent's
+  rows as they are. So a `masking` rule for it (`neon:…`) is refused, and so is a Postgres mask
+  rule while `database` names Neon (the preview's database is then the Neon branch, and a mask
+  beside it would read as if it were masked): "masks can't run on a Neon branch". Nor can it be
+  structure-only or a subset, so a fork's preview gets none under the default `data_forks:
+  "schema"` (its key isn't read for it), and one under `same`, as the project's own do.
+- **Not yet:** restore points, flows' and replays' copies (a Neon branch isn't copied: they say
+  so), seeded bases, and its cost (Neon bills the project's own account).
+
+Tests: `neon.rs::a_preview_gets_a_neon_branch_that_goes_with_it`,
+`a_neon_branch_is_deleted_with_its_own_key_when_the_rules_move_on`,
+`a_mask_rule_with_a_neon_database_is_refused`, `a_forks_preview_follows_the_fork_rule_for_neon`.
 
 ## Services
 
@@ -1994,7 +2047,7 @@ previews' code may reach:
 - `data_forks`: what a fork's preview's data is. It's `"schema"` by default: its branches hold the
   structure without the rows (Postgres' schema, NoSQL's tables, streams' topics, queues' and
   tasks' definitions), whatever the project's own previews get, and a kind that can't be
-  structure-only (Redis, buckets, search) is left out, its variables blank. A fork's code is
+  structure-only (Redis, buckets, search, a Neon branch) is left out, its variables blank. A fork's code is
   approved to run, not read for what it does with the rows it can see, and masks only hide the
   columns someone named. `"same"` gives it what the project's own previews get, masked the same.
   A fork's seed still fills its structure. Changing it reaches a fork's existing previews at their
@@ -7127,6 +7180,7 @@ type Settings = {
   teardown: Job | null;               // once when the preview goes, before its services and branches
   subset: Record<string, { percent?: number; tables?: Record<string, string>; children?: Record<string, string[]> }>; // "postgres:<ref>" → which rows a subset keeps: percent (10) for a table without a rule; tables "schema.table" → "all" | "none" | "<n>%" | "where <condition>"; children "schema.table" → the tables whose kept rows bring its rows that reference them ("A subset holds every foreign key")
   relations: Record<string, { from: string; to: string }[]>; // "postgres:<ref>" → keys the database doesn't declare, at most 100: from "schema.table(col[, col…])" (the referencing columns) → to "schema.table(col[, col…])" (the key); followed by subsets and carried by masks as foreign keys ("A subset holds every foreign key", "Keys carry their rule")
+  database: { provider: "neon"; project: string; parent?: string; key: string } | null; // a preview's database from Neon instead of roll's Postgres: a branch of Neon project `project` from branch `parent` (a `br-…` id; none: its default branch), made with the API key `key` names in roll secrets (roll://ENV/KEY, read as whoever wrote it); a patch replaces it whole; refused beside a Postgres mask (null: roll's own; "A database that isn't roll's")
   masking: Record<string, Record<string, string>>; // "postgres:<ref>" → {"schema.table.column": "null" | "redact" | "hash" | "email" | "fixed:<value>" | "name" | "first_name" | "last_name" | "phone" | "address" | "street" | "city" | "postcode" | "format" | "keep", "schema.table.column.profile.email": a rule for that path inside a json or jsonb column (keys only, 8 deep at most; arrays on the way are walked); a key's rule is carried to the columns of the foreign keys that reference it, over their own}, "nosql:<ref>" → {"ks.table.column": "mask_default()"}, "search:<ref>" → {"index.field": "redact" | "remove" | "email"} (redact and email only on a text-like field of the parent's: a number, a date or a vector is refused when set, use remove; an index whose name has dots, `logs.2024.user.email`, is split off at the longest name the cluster has)
 };
 ```
@@ -8636,6 +8690,11 @@ who can push to both repos, runs the project's other repo at that change's head 
 it as it's pushed, until it lands or closes or `@roll preview without acme/api` is said; only a
 repo the project stands for, and never a fork's head, approved or not; the comment and the sheet
 say which head of which change each service runs ("Another change's service in this preview").
+Then a database that isn't roll's: a project's rules can take its previews' database from Neon
+(`database`), each preview a branch of the project's Neon project made with its own key in roll
+secrets, read as whoever wrote it and never handed to a service, its connection string as
+`DATABASE_URL`, deleted with the preview; masks refused beside it, and a fork's following
+`data_forks` ("A database that isn't roll's").
 
 1. **A wake on the fleet in seconds**: Fargate has no pause, so every visit after `sleep_after` is a
    cold task start. Measured first, then a change's services kept up through a working window after
@@ -8648,19 +8707,16 @@ say which head of which change each service runs ("Another change's service in t
    visitor's (after "Roll-only egress on the fleet"); `try` needs a browser that's up before it's
    asked (a task kept for a working window, or an answer that's fetched later); Firefox, WebKit
    and Storybook's stories need their image where a task can pull it.
-4. **A database that isn't roll's**: until roll's Postgres runs on the fleet, a preview there gets a
-   branch from an outside provider's branch API (Neon's, by the project's own key in roll secrets),
-   as Vercel's previews do through its integration; masks refused there, said so.
-5. **A Dockerfile on the fleet**: a `dockerfile` service built on an isolated builder off the node,
+4. **A Dockerfile on the fleet**: a `dockerfile` service built on an isolated builder off the node,
    under the same `dockerfile_ok` rules, into a registry of the project's own, then run as its task
    (Render and Railway build a repo's Dockerfile for every pull request).
-6. **Sign in with Google in a preview**: one stable callback host per project, registered once with
+5. **Sign in with Google in a preview**: one stable callback host per project, registered once with
     the provider, hands an OAuth callback to the preview a signed `state` names; trusted previews
     only, never a fork's.
-7. **Builds shared across previews**: with `build_env = "project"`, an image keyed by repo, service,
+6. **Builds shared across previews**: with `build_env = "project"`, an image keyed by repo, service,
     revision and the project's variables, so a new preview doesn't build again what main's baseline
     built.
-8. **What coverage can't yet pick by** ("Flows picked by what a change's code reaches"). Each is
+7. **What coverage can't yet pick by** ("Flows picked by what a change's code reaches"). Each is
    left out because roll can't do it soundly today, so those pushes replay:
     - the server's code. Node's own `NODE_V8_COVERAGE` on main's flows' copies would say what the
       server ran per run, but three things are missing: the copy's process must write it at the
@@ -8682,7 +8738,8 @@ Blocked on other threads or unowned:
 
 1. **Postgres and roll apps on roll.sh**: the fleet's `ROLL_PRODUCTS` has neither, so a preview
    there has no copy-on-write Postgres and nothing routed through a `pv-` environment (Compose
-   import, template data); items 4 and 5 above are the previews side's way around it meanwhile.
+   import, template data); a database from Neon ("A database that isn't roll's") and item 4 above
+   are the previews side's way around it meanwhile.
 2. **The event feed waiting for your own events in roll MCP's follower too**: its feeds follow
    `GET /v1/previews/events`.
 3. **Restore points for buckets**: buckets need a put-back on roll storage's side (roll storage

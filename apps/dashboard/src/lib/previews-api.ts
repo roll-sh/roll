@@ -19,7 +19,19 @@ import { myMail, setMyMail } from "./previews-mail";
 export const PREVIEW_STATES = ["queued", "awaiting_approval", "creating", "ready", "sleeping", "updating", "failed", "deleting"] as const;
 export type PreviewState = (typeof PREVIEW_STATES)[number];
 
-export type PreviewKind = "postgres" | "redis" | "bucket" | "nosql" | "stream" | "queue" | "tasks" | "search";
+export type PreviewKind = "postgres" | "redis" | "bucket" | "nosql" | "stream" | "queue" | "tasks" | "search" | "neon";
+
+/**
+ * A preview's database from an outside provider's branch API instead of roll's Postgres (docs/previews.md, "A database
+ * that isn't roll's"): a branch of Neon project `project` from branch `parent` (a `br-…` id; none: its default branch), made
+ * with the API key `key` names in roll secrets (`roll://ENV/KEY`, read as whoever saved it). Refused beside a Postgres mask.
+ */
+export interface PreviewDatabase {
+  provider: "neon";
+  project: string;
+  parent?: string;
+  key: string;
+}
 
 export interface PreviewService {
   name: string;
@@ -955,6 +967,8 @@ export interface PreviewSettings {
    * `"search:<ref>"` → `{"index.field": "redact" | "remove" | "email"}`.
    */
   masking: Record<string, Record<string, string>>;
+  /** Where its database comes from when it isn't roll's Postgres (null: roll's own). A patch replaces it whole. */
+  database?: PreviewDatabase | null;
   /** Which rows a `subset` resource keeps: `"postgres:<ref>"` → its rules. A patch replaces the whole map. */
   subset?: Record<string, SubsetRule>;
   /** Keys the database doesn't declare (an ORM's): `"postgres:<ref>"` → its relations, at most 100. Subsets follow them

@@ -35,6 +35,7 @@ pub mod recording;
 pub mod mail;
 pub mod mask;
 pub mod names;
+pub mod neon;
 pub mod notes;
 pub mod openapi;
 pub mod page;
@@ -97,10 +98,13 @@ pub enum Kind {
     Queue,
     Tasks,
     Search,
+    /// A Postgres branch from an outside provider's branch API (Neon's, `settings::Database`),
+    /// never on a canvas: the project names it in its rules.
+    Neon,
 }
 
 impl Kind {
-    pub const ALL: [Kind; 8] = [Kind::Postgres, Kind::Redis, Kind::Bucket, Kind::Nosql, Kind::Stream, Kind::Queue, Kind::Tasks, Kind::Search];
+    pub const ALL: [Kind; 9] = [Kind::Postgres, Kind::Redis, Kind::Bucket, Kind::Nosql, Kind::Stream, Kind::Queue, Kind::Tasks, Kind::Search, Kind::Neon];
 
     pub fn as_str(self) -> &'static str {
         match self {
@@ -112,6 +116,7 @@ impl Kind {
             Kind::Queue => "queue",
             Kind::Tasks => "tasks",
             Kind::Search => "search",
+            Kind::Neon => "neon",
         }
     }
 
@@ -137,7 +142,13 @@ impl Kind {
 
     /// The data kind of a workspace resource (`None` for a repo).
     pub fn of_workspace(k: roll_workspace::Kind) -> Option<Kind> {
-        Kind::parse(k.as_str()).ok()
+        Kind::parse(k.as_str()).ok().filter(|k| *k != Kind::Neon)
+    }
+
+    /// Whether its branches are Postgres databases (roll's own, or an outside provider's): they
+    /// go by Postgres's variables (`DATABASE_URL`, `PG*`), counted together for the names.
+    pub fn is_postgres(self) -> bool {
+        matches!(self, Kind::Postgres | Kind::Neon)
     }
 }
 
