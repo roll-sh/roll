@@ -349,11 +349,14 @@ pub(crate) fn asks_at_end(code: &Code, turn: &str) -> std::collections::HashMap<
     states
 }
 
+/// [`parks_on`]: the card it parks on and its words, if it does, and the carry-ons it queued.
+pub(crate) type Parked = (Option<(String, String)>, Vec<Kept>);
+
 /// Inside the write that ends an unattended turn (`done` or `failed`): with a platform ask still
 /// open, it parks on it, "Waiting on @ana: …" (`Some`: the card and the words); else each of its
 /// asks a person said yes to while it ran that it never used (roll-access says `approved`) carries
 /// it on now. Nothing for an attended turn, whose person was there.
-pub(crate) fn parks_on(c: &Conn<'_>, code: &Code, promised: &mut Promises, bot: &BotRow, turn: &str, states: &std::collections::HashMap<String, String>) -> code_sql::Result<(Option<(String, String)>, Vec<Kept>)> {
+pub(crate) fn parks_on(c: &Conn<'_>, code: &Code, promised: &mut Promises, bot: &BotRow, turn: &str, states: &std::collections::HashMap<String, String>) -> code_sql::Result<Parked> {
     let Some(t) = super::turn::turn_on(c, turn)? else { return Ok((None, vec![])) };
     if t.attended {
         return Ok((None, vec![]));

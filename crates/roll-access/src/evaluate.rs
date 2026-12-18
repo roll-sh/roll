@@ -2563,10 +2563,9 @@ async fn ask(ctx: &Ctx, row: &Row, action: Action, resource: Option<String>, req
 /// Why the flow guard holds an agent's call, when it does (docs/mcp.md, "Flow guard"): the call
 /// sends data out once the token read outside text and private data in the last hour (`egress`),
 /// or it's at one of the policy's `flow_guard_acts` (or its row always holds: `flow_holds`) once the
-/// token read outside text.
-#[allow(clippy::too_many_arguments)]
-/// The second half says which hold it is: `true` the trifecta's (data going out), which nothing
-/// answers but a person's yes to the call itself; `false` acting on outside text.
+/// token read outside text. The second half says which hold it is: `true` the trifecta's (data
+/// going out) or a row that always holds, which nothing answers but a person's yes to the call
+/// itself; `false` acting on outside text.
 #[allow(clippy::too_many_arguments)]
 async fn flow_held(access: &Arc<Access>, m: &McpCall, row: &Row, pin: Option<&DecidedPin>, target: &Target, params: &[(String, String)], action: Action, needs: &[Action], body: Option<&Value>, own: bool, taint: &crate::flow::Taint, acts: crate::flow::Acts) -> Option<(String, bool)> {
     let now = code_sql::now_ms();

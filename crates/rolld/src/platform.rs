@@ -42,7 +42,7 @@ impl code_control::Platform for BotPlatform {
         // An unattended turn's asks are parked (docs/permissions.md, "Parked asks"): they wait a
         // day for its person, and a yes runs within the hour its carry-on needs.
         if !attended && let Err(e) = self.access.store.set_parks(&g.id) {
-            self.retire(&g.id);
+            let _ = self.retire(&g.id);
             return Err(e.to_string());
         }
         Ok((g.id, secret))
