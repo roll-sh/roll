@@ -223,6 +223,8 @@ pub fn router(code: Arc<Code>) -> Router {
         .merge(crate::mine::routes())
         .merge(crate::reactions::routes())
         .merge(crate::viewed::routes())
+        .merge(crate::attachments::routes())
+        .merge(crate::mail::routes())
         .merge(crate::auto_land::routes())
         .merge(crate::releases::routes())
         .merge(crate::archive::routes())
@@ -503,9 +505,13 @@ async fn list_repos(State(code): S, caller: Caller, Q(q): Q<OwnerQuery>) -> Resu
     Ok(Json(code.repo_views(&caller, &rows).await?))
 }
 
-async fn create_repo(State(code): S, caller: Caller, Body(b): Body) -> Result<(StatusCode, Json<Repo>)> {
+async fn create_repo(State(code): S, caller: Caller, headers: axum::http::HeaderMap, Body(b): Body) -> Result<(StatusCode, Json<Value>)> {
+    // A bot's turn makes it where the turn works, or asks its person (docs/code/bots.md §4.5).
+    if caller.bot().is_some() {
+        return crate::bots::place::create_repo(&code, &caller, &headers, &b).await;
+    }
     let r = code.create_repo(&caller, &b).await?;
-    Ok((StatusCode::CREATED, Json(code.repo_view(&caller, &r).await?)))
+    Ok((StatusCode::CREATED, Json(serde_json::to_value(code.repo_view(&caller, &r).await?).map_err(|e| Error::Internal(e.into()))?)))
 }
 
 async fn get_repo(State(code): S, caller: Caller, Path((owner, repo)): Path<(String, String)>) -> Result<Json<Repo>> {
@@ -1234,9 +1240,18 @@ async fn approve_run(State(code): S, caller: Caller, Path(id): Path<String>) -> 
     Ok(Json(code.approve_run(&r, &caller, &c)?))
 }
 
+/// A land or enqueue request's `method`: how the change lands from now on (`squash`, or `rebase`:
+/// its commits as they are). The change as it reads after.
+fn land_method(code: &Code, c: Change, b: &Value) -> Result<Change> {
+    let Some(m) = b.get("method") else { return Ok(c) };
+    code.set_land_method(&c, m.as_str().ok_or_else(|| Error::Invalid("method is rebase or squash".into()))?)?;
+    code.change_or_404(&c.id)
+}
+
 async fn enqueue(State(code): S, caller: Caller, Path(id): Path<String>, Body(b): Body) -> Result<(StatusCode, Json<Value>)> {
     let (r, c) = code.writable_change(&caller, &id)?;
     Code::refuse_bot_land(&caller)?;
+    let c = land_method(&code, c, &b)?;
     let lane = lane(&b)?;
     let v = code.enqueue(&r, &c, lane, &caller).await?;
     Ok(landed_or_queued(v))
@@ -1267,6 +1282,7 @@ async fn revise(State(code): S, caller: Caller, Path(id): Path<String>, Body(b):
 async fn land_change(State(code): S, caller: Caller, Path(id): Path<String>, Body(b): Body) -> Result<(StatusCode, Json<Value>)> {
     let (r, c) = code.writable_change(&caller, &id)?;
     Code::refuse_bot_land(&caller)?;
+    let c = land_method(&code, c, &b)?;
     Ok(landed_or_queued(code.land_change(&r, &caller, &c, bypass(&b)?, lane(&b)?).await?))
 }
 
@@ -1624,12 +1640,12 @@ async fn github_me(State(code): S, caller: Caller, Q(q): Q<GitHubMeQuery>) -> Re
     Ok(Json(crate::github::people::me(&code, &caller, q.owner.as_deref()).await?))
 }
 
-async fn github_authorize(State(code): S, caller: Caller, Body(b): Body) -> Result<Response> {
-    crate::github::people::authorize(&code, &caller, &b).await
+async fn github_authorize(State(code): S, caller: Caller, via: Via, Body(b): Body) -> Result<Response> {
+    crate::github::people::authorize(&code, &caller, via, &b).await
 }
 
-async fn github_install(State(code): S, caller: Caller, Body(b): Body) -> Result<Response> {
-    crate::github::people::install(&code, &caller, &b).await
+async fn github_install(State(code): S, caller: Caller, via: Via, Body(b): Body) -> Result<Response> {
+    crate::github::people::install(&code, &caller, via, &b).await
 }
 
 async fn github_disconnect(State(code): S, caller: Caller, Q(q): Q<GitHubMeQuery>) -> Result<StatusCode> {

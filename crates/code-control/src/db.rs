@@ -302,6 +302,16 @@ const ENDED: &str = "ended_at = CASE WHEN ? IN ('landed', 'closed') THEN CASE WH
 /// `ended_by` beside it (three parameters: the new state twice, who): kept with `ended_at`.
 const ENDED_BY: &str = "ended_by = CASE WHEN ? IN ('landed', 'closed') THEN CASE WHEN state = ? AND ended_at IS NOT NULL THEN ended_by ELSE ? END ELSE NULL END";
 
+/// A list's title search: the title holds every word of `q` (any case, in any order, at most
+/// 10 words; `%` and `_` match themselves), as GitHub's search box does once its qualifiers are out.
+fn title_words(sql: &mut String, args: &mut Vec<code_sql::Value>, q: Option<&str>) {
+    for word in q.unwrap_or("").split_whitespace().take(10) {
+        let escaped = word.to_lowercase().replace('\\', "\\\\").replace('%', "\\%").replace('_', "\\_");
+        sql.push_str(" AND LOWER(title) LIKE ? ESCAPE '\\'");
+        args.push(code_sql::Value::Text(format!("%{escaped}%")));
+    }
+}
+
 /// What a repo's work list narrows to (`GET …/work`); unset fields don't narrow.
 #[derive(Default)]
 pub struct WorkFilter<'a> {
@@ -343,7 +353,7 @@ const CHANGE_COLS: &str = "id, repo_id, number, title, body, author, state, base
                            github_url, preview, landed_as, conflict, created_at, updated_at, trusted, draft, \
                            (run_approved_head IS NOT NULL AND run_approved_head = head), labels, preview_hold, github_author, host, host_author, ended_at, \
                            (SELECT name FROM owners WHERE owners.id = changes.ended_by), auto_land_by, \
-                           (SELECT name FROM owners WHERE owners.id = changes.auto_land_by), base_branch";
+                           (SELECT name FROM owners WHERE owners.id = changes.auto_land_by), base_branch, land_method";
 
 fn change_row(r: &Row<'_>) -> code_sql::Result<Change> {
     Ok(Change {
@@ -383,6 +393,7 @@ fn change_row(r: &Row<'_>) -> code_sql::Result<Change> {
         ended_at: r.get(27)?,
         ended_by: r.get(28)?,
         auto_land_by: r.get(29)?,
+        land_method: r.get(32)?,
         auto_land: r.get::<_, Option<String>>(30)?.map(|by| crate::model::AutoLand { by }),
         queue: None,
         blockers: Vec::new(),
@@ -728,6 +739,8 @@ const COLUMNS: &[(&str, &str, &str)] = &[
     // The branch a host's merge request is into when it isn't the default branch (NULL: the
     // default branch, as every change from before roll kept these is).
     ("changes", "base_branch", "TEXT"),
+    // How landing a change lands it (`squash`; none: its commits, rebased).
+    ("changes", "land_method", "TEXT"),
 ];
 
 /// An owner token as a request resolves it.
@@ -780,6 +793,10 @@ impl Db {
             crate::inbox::SCHEMA,
             crate::reactions::SCHEMA,
             crate::viewed::SCHEMA,
+            crate::attachments::SCHEMA,
+            crate::mail::SCHEMA,
+            crate::closes::SCHEMA,
+            crate::squash::SCHEMA,
             crate::releases::SCHEMA,
             crate::bots::SCHEMA,
             crate::bots::pool::SCHEMA,
@@ -787,6 +804,7 @@ impl Db {
             crate::bots::goals::SCHEMA,
             crate::bots::exchanges::SCHEMA,
             crate::bots::manage::SCHEMA,
+            crate::bots::profile::SCHEMA,
         ] {
             sql.ensure_schema(schema)?;
         }
@@ -975,6 +993,9 @@ impl Db {
                 c.execute(&format!("DELETE FROM {t} WHERE owner_id = ?"), [id])?;
             }
             c.execute("DELETE FROM follows WHERE follower = ?1 OR followee = ?1", [id])?;
+            // A person's own profile goes with them (docs/code/bots.md §7.9).
+            c.execute("DELETE FROM person_profile WHERE person = ?", [id])?;
+            c.execute("DELETE FROM person_profile_settings WHERE person = ?", [id])?;
             crate::ci_runners::store::forget_owner(c, id)?;
             c.execute("DELETE FROM owners WHERE id = ?", [id])?;
             Ok(true)
@@ -1273,12 +1294,15 @@ impl Db {
             // Its releases and their files' rows (the files' objects go after, `Code::delete_repo`).
             c.execute("DELETE FROM release_assets WHERE repo_id = ?", [id])?;
             c.execute("DELETE FROM release_watches WHERE repo_id = ?", [id])?;
+            c.execute("DELETE FROM attachments WHERE repo_id = ?", [id])?;
             c.execute("DELETE FROM releases WHERE repo_id = ?", [id])?;
             c.execute("DELETE FROM checks WHERE change_id IN (SELECT id FROM changes WHERE repo_id = ?)", [id])?;
             c.execute("DELETE FROM check_reports WHERE change_id IN (SELECT id FROM changes WHERE repo_id = ?)", [id])?;
             c.execute("DELETE FROM change_revisions WHERE change_id IN (SELECT id FROM changes WHERE repo_id = ?)", [id])?;
             c.execute("DELETE FROM change_events WHERE change_id IN (SELECT id FROM changes WHERE repo_id = ?)", [id])?;
             c.execute("DELETE FROM viewed_files WHERE change_id IN (SELECT id FROM changes WHERE repo_id = ?)", [id])?;
+            c.execute("DELETE FROM change_closes WHERE change_id IN (SELECT id FROM changes WHERE repo_id = ?)", [id])?;
+            c.execute("DELETE FROM change_squash WHERE change_id IN (SELECT id FROM changes WHERE repo_id = ?)", [id])?;
             c.execute("DELETE FROM review_requests WHERE change_id IN (SELECT id FROM changes WHERE repo_id = ?)", [id])?;
             c.execute("DELETE FROM changes WHERE repo_id = ?", [id])?;
             c.execute("DELETE FROM ci_results WHERE repo_id = ?", [id])?;
@@ -1327,6 +1351,7 @@ impl Db {
                 params![id, repo_id, number, n.title, n.body, n.author, n.base, n.head, n.work_item, n.branch, n.base_branch, n.trusted, n.draft, n.opened_by, t, t],
             )?;
             c.execute("INSERT INTO change_revisions (change_id, revision, base, head, created_at) VALUES (?, 1, ?, ?, ?)", params![id, n.base, n.head, t])?;
+            crate::closes::sync(c, id, repo_id, n.title, n.body)?;
             let mut p = crate::webhooks::Promises::default();
             p.promise(c, repo_id, "change", id, None)?;
             Ok(p)
@@ -1392,16 +1417,15 @@ impl Db {
             sql.push_str(" AND number < ?");
             args.push(code_sql::Value::Int(before));
         }
-        if let Some(q) = f.q.map(str::trim).filter(|q| !q.is_empty()) {
-            // The words as typed: `%` and `_` match themselves.
-            let escaped = q.to_lowercase().replace('\\', "\\\\").replace('%', "\\%").replace('_', "\\_");
-            sql.push_str(" AND LOWER(title) LIKE ? ESCAPE '\\'");
-            args.push(code_sql::Value::Text(format!("%{escaped}%")));
-        }
+        title_words(&mut sql, &mut args, f.q);
         if let Some(author) = f.author {
-            // Whoever the list shows: the author roll recorded, or the account on its host.
-            sql.push_str(" AND (LOWER(author) = LOWER(?) OR LOWER(COALESCE(host_author, '')) = LOWER(?) OR LOWER(COALESCE(github_author, '')) = LOWER(?))");
-            args.extend([text(author), text(author), text(author)]);
+            // Whoever the list shows (the author roll recorded, or the account on its host), or the
+            // person who opened it (a push's commits can carry another name than theirs).
+            sql.push_str(
+                " AND (LOWER(author) = LOWER(?) OR LOWER(COALESCE(host_author, '')) = LOWER(?) OR LOWER(COALESCE(github_author, '')) = LOWER(?) \
+                 OR opened_by IN (SELECT id FROM owners WHERE LOWER(name) = LOWER(?)))",
+            );
+            args.extend([text(author), text(author), text(author), text(author)]);
         }
         if let Some(label) = f.label {
             sql.push_str(match self.sql.backend() {
@@ -1962,7 +1986,8 @@ impl Db {
     }
 
     fn with_changes(&self, mut w: WorkItem) -> Result<WorkItem> {
-        w.linked = self.sql.query("SELECT id, number, title, state FROM changes WHERE work_item = ? ORDER BY number", [w.id.as_str()], |r| {
+        // The changes that do it, and those that say they close it ("Fixes #12").
+        w.linked = self.sql.query("SELECT id, number, title, state FROM changes WHERE work_item = ?1 OR id IN (SELECT change_id FROM change_closes WHERE work_id = ?1) ORDER BY number", [w.id.as_str()], |r| {
             Ok(crate::model::LinkedChange { id: r.get(0)?, number: r.get::<_, i64>(1)? as u64, title: r.get(2)?, state: r.get(3)? })
         })?;
         w.changes = w.linked.iter().map(|c| c.id.clone()).collect();
@@ -2052,11 +2077,7 @@ impl Db {
             sql.push_str(" AND number < ?");
             args.push(code_sql::Value::Int(before));
         }
-        if let Some(q) = f.q.map(str::trim).filter(|q| !q.is_empty()) {
-            let escaped = q.to_lowercase().replace('\\', "\\\\").replace('%', "\\%").replace('_', "\\_");
-            sql.push_str(" AND LOWER(title) LIKE ? ESCAPE '\\'");
-            args.push(code_sql::Value::Text(format!("%{escaped}%")));
-        }
+        title_words(&mut sql, &mut args, f.q);
         let finished = !f.states.is_empty() && f.states.iter().all(|s| matches!(s, WorkState::Done | WorkState::Closed));
         sql.push_str(if finished {
             " ORDER BY number DESC"
@@ -2148,11 +2169,20 @@ impl Db {
 
     pub fn update_change_meta(&self, id: &str, title: Option<&str>, body: Option<&str>, draft: Option<bool>, labels: Option<&[String]>) -> Result<()> {
         let labels = labels.map(|l| serde_json::to_string(l).unwrap_or_else(|_| "[]".into()));
-        self.sql.execute(
-            "UPDATE changes SET title = COALESCE(?, title), body = COALESCE(?, body), draft = COALESCE(?, draft), labels = COALESCE(?, labels), updated_at = ? WHERE id = ?",
-            params![title, body, draft, labels, now(), id],
-        )?;
-        Ok(())
+        let t = now();
+        self.write(|c| {
+            c.execute(
+                "UPDATE changes SET title = COALESCE(?, title), body = COALESCE(?, body), draft = COALESCE(?, draft), labels = COALESCE(?, labels), updated_at = ? WHERE id = ?",
+                params![title, body, draft, labels, t, id],
+            )?;
+            // What it says it closes, as its words read now.
+            if title.is_some() || body.is_some() {
+                for (repo, title, body) in c.query("SELECT repo_id, title, body FROM changes WHERE id = ?", [id], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, String>(2)?)))? {
+                    crate::closes::sync(c, id, &repo, &title, &body)?;
+                }
+            }
+            Ok(())
+        })
     }
 
     /// The change does work item `work_id` (as if it had been opened with it): it links the

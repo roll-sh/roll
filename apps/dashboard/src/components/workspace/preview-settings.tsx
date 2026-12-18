@@ -148,6 +148,7 @@ function Form({
   const [skipAuthors, setSkipAuthors] = useState((saved.skip_authors ?? []).join(", "));
   const [egressHosts, setEgressHosts] = useState((saved.egress_hosts ?? []).join(", "));
   const [pages, setPages] = useState((saved.checks.pages ?? []).join(", "));
+  const [signers, setSigners] = useState((saved.sign_off_people ?? []).map((h) => `@${h}`).join(", "));
   const [widths, setWidths] = useState((saved.checks.widths ?? []).join(", "));
   const [openapi, setOpenapi] = useState(saved.checks.openapi ?? "");
   const [storybook, setStorybook] = useState(saved.checks.storybook ?? "");
@@ -230,7 +231,7 @@ function Form({
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
-  useEffect(() => setError(null), [s, branches, paths, ignorePaths, skipAuthors, pages, widths, openapi, storybook, endpoints, routeBudgets, states, logins, hide, env, perBranch, ownRepos, issuerRows]);
+  useEffect(() => setError(null), [s, branches, paths, ignorePaths, skipAuthors, signers, pages, widths, openapi, storybook, endpoints, routeBudgets, states, logins, hide, env, perBranch, ownRepos, issuerRows]);
 
   const next: PreviewSettings = {
     ...s,
@@ -239,6 +240,7 @@ function Form({
     ignore_paths: words(ignorePaths),
     skip_authors: words(skipAuthors),
     egress_hosts: s.egress === "roll" || (s.egress_forks ?? "roll") === "roll" ? words(egressHosts) : [],
+    sign_off_people: words(signers).map((h) => h.replace(/^@/, "").toLowerCase()),
     checks: {
       ...s.checks,
       pages: words(pages),
@@ -792,6 +794,18 @@ function Form({
         >
           <Choice value={s.notes ?? "off"} options={["off", "check", "required"]} onChange={(v) => set("notes", v)} labels={{ off: "Off", check: "A check", required: "Required to land" }} />
         </Field>
+        <Field
+          group
+          label="Sign-off"
+          note="The people you name sign off on a pull request's preview as a whole, at each push: each is mailed once it's up and signs off in roll, never its author. A check posts the roll/sign-off status, pending until every one asked has; required also keeps the pull request from landing in roll until then. A pull request adds people with @roll preview sign-off @handle."
+        >
+          <Choice value={s.sign_off ?? "off"} options={["off", "check", "required"]} onChange={(v) => set("sign_off", v)} labels={{ off: "Off", check: "A check", required: "Required to land" }} />
+        </Field>
+        {(s.sign_off ?? "off") !== "off" && (
+          <Field label="Who signs off" note="Members of this project who can open its previews, by handle (up to 10).">
+            <input value={signers} onChange={(e) => setSigners(e.target.value)} placeholder="@ada, @bob" aria-label="Who signs off" className={`${field} h-8 w-full font-mono text-[12px]`} spellCheck={false} />
+          </Field>
+        )}
         {s.checks.screenshot && (
           <Field label="Other pages" note="Taken with / at each push and compared the same way (up to 10: /pricing, or another service's, admin:/users).">
             <input value={pages} onChange={(e) => setPages(e.target.value)} placeholder="/ only" className={`${field} h-8 w-full font-mono text-[12px]`} spellCheck={false} />

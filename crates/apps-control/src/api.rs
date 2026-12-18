@@ -2038,7 +2038,7 @@ async fn env_logs(State(apps): S, Path((id, env)): Path<(String, String)>, Query
 /// id, else the operator.
 /// Who asks, for another product's rule (roll secrets' reveal): what rolld's gate put on it.
 fn asker(ext: &Extensions) -> crate::integrations::Asker<'_> {
-    crate::integrations::Asker { operator: roll_auth::Operator::on(ext), user: ext.get::<roll_auth::SignedIn>(), grant: roll_auth::Grant::on(ext), mcp: ext.get::<roll_access::evaluate::McpCall>().is_some() }
+    crate::integrations::Asker { operator: roll_auth::Operator::on(ext), user: ext.get::<roll_auth::SignedIn>(), grant: roll_auth::Grant::on(ext), mcp: roll_auth::mcp::through_mcp_server(ext) }
 }
 
 /// Whether the request may `action` on `on` as well, as rolld's gate decides it: no grant is the

@@ -957,9 +957,10 @@ pub struct Asker<'a> {
     pub operator: bool,
     pub user: Option<&'a roll_auth::SignedIn>,
     pub grant: Option<&'a roll_auth::Grant>,
-    /// A tool call through roll's MCP server (`roll_access::evaluate::McpCall` on the request):
-    /// roll secrets answers it as its own routes answer one (an approved reveal is a person's to
-    /// spend, never their agent's).
+    /// A tool call through roll's MCP server (`roll_auth::mcp::through_mcp_server`: `McpCall` on
+    /// the request, or `AgentCall` where a fleet forwarded it to the service's owner): roll secrets
+    /// answers it as its own routes answer one (an approved reveal is a person's to spend, never
+    /// their agent's).
     pub mcp: bool,
 }
 

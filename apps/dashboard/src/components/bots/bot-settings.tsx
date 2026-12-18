@@ -14,7 +14,8 @@ import { cronText } from "@/lib/automations-ui";
 import { routineWhen } from "@/lib/bot-together";
 import { dropTeamBot, putTeamBot, teamBot, useTeam, useTeamFace } from "@/lib/bots-team";
 import { ago, formatDateTime } from "@/lib/time";
-import { BudgetAlert, errorText, Failed, field, ghost, Rows, SavedNote, sheet, useLoad } from "./app-ui";
+import { BudgetAlert, Failed, field, ghost, Rows, SavedNote, sheet, useLoad } from "./app-ui";
+import { errorText } from "@/lib/error-text";
 import { BotAvatar } from "./bot-avatar";
 import { BotChip } from "./bot-chip";
 import { BotCredentialPicker } from "./credential-picker";
@@ -884,6 +885,7 @@ const BOT_FIELD: Record<string, string> = {
   home: "where it runs",
   allow: "what it may do",
   fix_checks: "whether failed checks wake it",
+  github_signin: "whether it uses its person's GitHub sign-in",
   budget: "its budget",
 };
 

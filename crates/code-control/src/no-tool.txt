@@ -273,6 +273,13 @@ DELETE /v1/code/changes/{id}/mute                                               
 GET /v1/code/changes/{id}/viewed                                                a person's own Viewed marks, read by the dashboard
 PUT /v1/code/changes/{id}/viewed                                                a person marking a file Viewed, in the dashboard
 DELETE /v1/code/changes/{id}/viewed                                             a person unmarking a file, in the dashboard
+POST /v1/code/repos/{owner}/{repo}/attachments                                  a picture for a comment (a body of bytes), pasted or dropped in the dashboard
+GET /v1/code/repos/{owner}/{repo}/attachments/{id}                              a comment's picture (its bytes), shown by the dashboard
+DELETE /v1/code/repos/{owner}/{repo}/attachments/{id}                           a comment's picture taken down by whoever uploaded it or a writer, in the dashboard or with curl
+GET /v1/code/me/email                                                           a person's own email setting, read by the dashboard's inbox
+PUT /v1/code/me/email                                                           a person choosing what reaches their email, in the dashboard
+GET /v1/code/email/unsubscribe                                                  a mail's one-click unsubscribe page (a signed link, no session)
+POST /v1/code/email/unsubscribe                                                 a mail program's one-click unsubscribe (RFC 8058; a signed link, no session)
 GET /v1/code/work/{id}/mute                                                     whether a person muted it, read by the dashboard
 PUT /v1/code/work/{id}/mute                                                     a person muting a thread of their own inbox, in the dashboard
 DELETE /v1/code/work/{id}/mute                                                  a person unmuting a thread of their own inbox, in the dashboard
@@ -280,3 +287,9 @@ PUT /v1/code/changes/{id}/subscription                                          
 DELETE /v1/code/changes/{id}/subscription                                       a person unsubscribing from a thread of their own inbox, in the dashboard
 PUT /v1/code/work/{id}/subscription                                             a person subscribing to a thread of their own inbox, in the dashboard
 DELETE /v1/code/work/{id}/subscription                                          a person unsubscribing from a thread of their own inbox, in the dashboard
+GET /v1/code/me/profile                                                         a person's own profile, read in the dashboard: a bot reads its person's with read_my_profile
+POST /v1/code/me/profile                                                        a person's, in their signed-in session: a bot saves for its person with save_to_profile, in their chat
+PUT /v1/code/me/profile/settings                                                a person's, in their signed-in session: who reads their preferences is never a token's call
+PATCH /v1/code/me/profile/{id}                                                  a person's, in their signed-in session: a token's edit would make its words the person's
+DELETE /v1/code/me/profile/{id}                                                 a person's own profile: a bot forgets for its person with forget_from_profile
+POST /v1/code/me/profile/{id}/confirm                                           a person's, in their signed-in session: a bot never confirms what it wrote for them

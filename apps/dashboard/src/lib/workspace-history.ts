@@ -61,6 +61,7 @@ export function eventLine(e: WorkspaceEvent, names: Map<string, string>): string
     case "member.removed":
       if (d.reason === "left") return `${who} left`;
       if (d.reason === "offboarded") return `${who}'s account was deleted`;
+      if (d.reason === "org_transfer") return `${who} lost it when it moved out of the org`;
       return `${by} removed ${who}`;
     case "member.role_changed":
       return `${by} made ${who} ${role(d.to)} (was ${role(d.from)})`;
@@ -78,5 +79,8 @@ export function eventLine(e: WorkspaceEvent, names: Map<string, string>): string
       if (d.reason === "declined") return `${who} declined an invite`;
       if (d.reason === "revoked") return `${by} revoked an invite`;
       return `An invite ${REVOKED[text(d.reason)] ?? "stopped working"}`;
+    default:
+      // The project's and its canvas's (the live feed's): not who's here.
+      return null;
   }
 }

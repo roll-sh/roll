@@ -234,6 +234,20 @@ impl roll_accounts::scim_groups::Directory for Directory {
     }
 }
 
+/// Whether a session still works, for the workspace's live feed streams: roll accounts, asked on
+/// every check, never remembered.
+pub struct FeedSessions(pub std::sync::Arc<roll_accounts::Accounts>);
+
+impl roll_workspace::Sessions for FeedSessions {
+    fn session_live(&self, user: &str, session: &str) -> Result<bool, String> {
+        self.0.session_live(user, session).map_err(|e| e.to_string())
+    }
+
+    fn is_admin(&self, user: &str) -> Result<bool, String> {
+        self.0.user(user).map(|u| u.admin && !u.disabled).map_err(|e| e.to_string())
+    }
+}
+
 /// Whether a roll Postgres project counts as homed for pg-control's SQL as the branch's own role
 /// (`pg_control::Control::set_homed`, docs/members.md): it has a home in a workspace project, sits
 /// on any project's canvas, or a roll apps service links it (`linked`: `Some` when this node can

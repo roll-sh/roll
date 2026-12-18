@@ -167,3 +167,22 @@ it("reads the list again when something new comes in", async () => {
   expect(await screen.findByText("Speed up the build")).toBeInTheDocument();
   latestNow = 0;
 });
+
+/** What reaches email is chosen beside the filter (GitHub's notification emails): said at once
+ *  and to the server, and not offered where mail doesn't go out. */
+it("chooses what of the inbox reaches email", async () => {
+  api.inbox.mockResolvedValue([row("ibx_1", {})]);
+  api.myEmail.mockResolvedValue({ level: "participating", available: true });
+  api.setMyEmail.mockResolvedValue({ level: "off", available: true });
+  const view = render(<CodeInbox />);
+  await userEvent.click(await screen.findByRole("button", { name: "Email" }));
+  expect(await screen.findByRole("menuitemradio", { name: /What I take part in/ })).toHaveAttribute("aria-checked", "true");
+  await userEvent.click(screen.getByRole("menuitemradio", { name: /Nothing/ }));
+  expect(api.setMyEmail).toHaveBeenCalledWith("off");
+  view.unmount();
+
+  api.myEmail.mockResolvedValue({ level: "off", available: false });
+  render(<CodeInbox />);
+  await screen.findByText("Ana mentioned you");
+  expect(screen.queryByRole("button", { name: "Email" })).toBeNull();
+});

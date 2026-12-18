@@ -6,6 +6,7 @@ import { startEarly, viaEarly } from "./prefetch";
 import { withReauth } from "./reauth";
 import { reaching } from "./reach";
 import { noteRefusal } from "./elevation-offer";
+import { noteRevealAsk } from "./reveal-ask";
 
 /** The API as browsers reach it (`VITE_ROLL_API`, built in), and the server's default. */
 export const ROLL_API = import.meta.env?.VITE_ROLL_API ?? "http://127.0.0.1:7070";
@@ -222,7 +223,11 @@ async function answerOnce<T>(method: string, path: string, body?: unknown, heade
     if (res.ok) throw new Error(`${method} ${path}: the response isn't JSON`);
   }
   if (!res.ok) {
-    if (!background) noteRefusal(res.status, data);
+    if (!background) {
+      noteRefusal(res.status, data);
+      // Another product's registration that waits on a lasting approval in roll secrets.
+      noteRevealAsk(res.status, path, data);
+    }
     throw new ApiError(data?.error ?? `${res.status} ${res.statusText}`.trim(), res.status, typeof data?.code === "string" ? data.code : undefined, data);
   }
   return { data: data as T, res };

@@ -82,6 +82,17 @@ pub struct Settings {
     /// one is resolved; `required` also keeps the change from landing in roll until then. Every
     /// open note counts, the team's and guests' (a share link's, a fork's preview's) alike.
     pub notes: NotesRule,
+    /// A sign-off from the people named (Chromatic's UI Review, of the preview as a whole;
+    /// docs/previews.md, "A sign-off from the people you name"): `check` asks each of
+    /// `sign_off_people` to sign off on a change's preview at its head and posts `roll/sign-off`,
+    /// pending until every one asked has; `required` also keeps the change from landing in roll
+    /// until then. A new head asks again.
+    pub sign_off: SignOffRule,
+    /// Who signs off: roll handles of the project's members whose own role opens its previews
+    /// (checked when they're named), at most [`MAX_SIGN_OFF_PEOPLE`]. A change can add to them
+    /// (`@roll preview sign-off @handle`), never take one away.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub sign_off_people: Vec<String>,
     /// `catch` (the default): services send mail to roll's catcher (`SMTP_*` are roll's, mail
     /// providers' API keys are removed), listed on the preview, never delivered; `deliver`: the
     /// project's own mail settings reach previews.
@@ -492,6 +503,25 @@ pub enum NotesRule {
     Off,
     Check,
     Required,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum SignOffRule {
+    #[default]
+    Off,
+    Check,
+    Required,
+}
+
+/// The most people a project, or a change on top of it, names to sign off.
+pub const MAX_SIGN_OFF_PEOPLE: usize = 10;
+
+/// A roll handle as a sign-off names it: without its `@`, in lower case. `None`: not a handle
+/// (1 to 39 of `a-z`, `0-9`, `-` and `_`).
+pub fn sign_off_handle(raw: &str) -> Option<String> {
+    let h = raw.trim().trim_start_matches('@').to_ascii_lowercase();
+    ((1..=39).contains(&h.len()) && h.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-' || b == b'_')).then_some(h)
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -1356,6 +1386,8 @@ impl Default for Settings {
             access: Access::Link,
             visual_review: VisualReviewRule::Off,
             regressions: RegressionsRule::Off,
+            sign_off: SignOffRule::Off,
+            sign_off_people: Vec::new(),
             browser_checks: BrowserChecksRule::Report,
             notes: NotesRule::Off,
             mail: MailRule::Catch,
@@ -1448,6 +1480,25 @@ pub fn references(s: &Settings) -> Vec<(String, String, String)> {
         .collect()
 }
 
+/// What the project's trusted previews read of roll secrets by these rules while
+/// `secrets.allow_production` is on (nothing while it's off: they resolve as untrusted then): the
+/// base they follow, then each reference into another environment (one into the base is the
+/// base's). `place`: a reference's environment and folder as roll secrets reads it (one it can't
+/// place was refused when saved, and isn't read).
+pub fn trusted_reads(s: &Settings, place: impl Fn(&str) -> Option<(String, String)>) -> Vec<crate::ports::Reads> {
+    if !s.secrets.allow_production {
+        return Vec::new();
+    }
+    let base = &s.secrets.base;
+    let mut out = vec![crate::ports::Reads { rule: "secrets.base".into(), env: base.clone(), folder: "/".into(), key: None }];
+    for (scope, name, reference) in references(s) {
+        let Some((env, folder)) = place(&reference).filter(|(env, _)| env != base) else { continue };
+        let key = reference.rsplit('/').next().map(str::to_string);
+        out.push(crate::ports::Reads { rule: format!("{scope}: {name}"), env, folder, key });
+    }
+    out
+}
+
 pub fn is_production(env: &str) -> bool {
     let e = env.to_ascii_lowercase();
     e.contains("prod") || e.split(['-', '_']).any(|w| matches!(w, "prd" | "live" | "main" | "master"))
@@ -1516,6 +1567,7 @@ impl Settings {
             ("release", self.release_checks == ReleaseChecksRule::Required && self.release.is_some()),
             ("browser", self.browser_checks == BrowserChecksRule::Required),
             ("regressions", self.regressions == RegressionsRule::Required),
+            ("sign_off", self.sign_off == SignOffRule::Required),
         ]
         .into_iter()
         .filter(|(_, on)| *on)
@@ -1625,6 +1677,16 @@ impl Settings {
                 new.steps.keep(&old.steps);
             }
         }
+        // Sign-off people as they're kept: handles without their `@`, in lower case, once each
+        // (one that isn't a handle stays as written, for `check` to refuse by name).
+        let mut people: Vec<String> = Vec::new();
+        for raw in std::mem::take(&mut s.sign_off_people) {
+            let h = sign_off_handle(&raw).unwrap_or(raw);
+            if !people.contains(&h) {
+                people.push(h);
+            }
+        }
+        s.sign_off_people = people;
         s.check()?;
         Ok(s)
     }
@@ -1633,6 +1695,15 @@ impl Settings {
         let bad = |m: String| Err(Error::BadRequest(m));
         if self.release_checks != ReleaseChecksRule::Off && self.release.is_none() {
             return bad("release_checks: checks a release; set `release` first".into());
+        }
+        if self.sign_off_people.len() > MAX_SIGN_OFF_PEOPLE {
+            return bad(format!("sign_off_people: at most {MAX_SIGN_OFF_PEOPLE} people"));
+        }
+        if let Some(h) = self.sign_off_people.iter().find(|h| sign_off_handle(h).as_ref() != Some(*h)) {
+            return bad(format!("sign_off_people: {h:?} isn't a roll handle"));
+        }
+        if self.sign_off != SignOffRule::Off && self.sign_off_people.is_empty() {
+            return bad("sign_off: asks the people the project names; name them first (`sign_off_people`)".into());
         }
         if self.branches.is_empty() || self.branches.len() > MAX_BRANCH_GLOBS || self.branches.iter().any(|b| b.is_empty() || b.len() > 200) {
             return bad(format!("branches: 1–{MAX_BRANCH_GLOBS} globs of 1–200 characters"));
