@@ -981,7 +981,8 @@ impl Control {
 
     /// The 20 slowest statements by mean time that the database's own roles ran ([`ours`]: its
     /// owners, roles that are members of one or of `roll_reader`, roll's query roles) and roles
-    /// dropped since (roll's query roles are, after each query: "roll's query"). Read from
+    /// dropped since ("a dropped role's query": roll drops its query roles after each query, but
+    /// a dropped role's name isn't known any more). Read from
     /// `pg_stat_statements` as roll's own SQL, since its text is shown only to the role that ran a
     /// statement or to `pg_read_all_stats`, which no query role holds; never the superuser's or
     /// any other role's, and never one that holds a password ([`shown`]). The extension's own
@@ -1001,7 +1002,7 @@ impl Control {
         };
         let schema = format!("\"{}\"", schema.replace('"', "\"\""));
         let sql = format!(
-            "{}SELECT {} AS query, coalesce(u.rolname::text, 'roll''s query') AS role, \
+            "{}SELECT {} AS query, coalesce(u.rolname::text, 'a dropped role''s query') AS role, \
              s.calls, pg_catalog.round(s.mean_exec_time::numeric, 2) AS mean_ms, pg_catalog.round(s.total_exec_time::numeric, 2) AS total_ms, s.rows, \
              pg_catalog.round((100.0 * s.shared_blks_hit / nullif(s.shared_blks_hit + s.shared_blks_read, 0))::numeric, 1) AS cache_hit_pct \
              FROM {schema}.pg_stat_statements s LEFT JOIN pg_catalog.pg_roles u ON u.oid = s.userid \
@@ -1019,24 +1020,24 @@ impl Control {
     /// The database's client sessions now, blocked ones first (`sessions`), and its health
     /// checks (`checks`), read as roll's own SQL: `pg_stat_activity` shows another role's
     /// session to no query role (none holds `pg_read_all_stats`), so read-only SQL would see
-    /// every transaction but its own as none. Every session is there, with who, where, its
-    /// state, waits, blockers and times; its statement's text only for the database's own roles
-    /// ([`ours`]), never one that holds a password ([`shown`]): another role's (the superuser's)
-    /// says so.
+    /// every transaction but its own as none. Every session is there, with who, its state,
+    /// waits, blockers and times; where it connects from, its application name and its
+    /// statement's text only for the database's own roles ([`ours`]), never a statement that
+    /// could hold a password ([`shown`]): another role's (the superuser's) says so.
     pub async fn activity(self: &Arc<Self>, endpoint_id: &str) -> Result<(QueryResult, QueryResult)> {
         let ep = self.endpoint_or_404(endpoint_id)?;
         let sql = format!(
-            r#"{}SELECT a.pid, a.usename AS "user", a.application_name AS app, a.client_addr::text AS client, a.state,
+            r#"{}SELECT a.pid, a.usename AS "user", CASE WHEN o.ours THEN a.application_name END AS app, CASE WHEN o.ours THEN a.client_addr::text END AS client, a.state,
   a.wait_event_type || coalesce(':' || a.wait_event, '') AS waiting_on, pg_catalog.pg_blocking_pids(a.pid) AS blocked_by,
   pg_catalog.round(EXTRACT(epoch FROM pg_catalog.now() - a.xact_start)::numeric, 1) AS transaction_s,
   pg_catalog.round(EXTRACT(epoch FROM pg_catalog.now() - a.query_start)::numeric, 1) AS query_s,
-  CASE WHEN {} THEN {} ELSE '[not shown: another role''s statement]' END AS query
-FROM pg_catalog.pg_stat_activity a LEFT JOIN pg_catalog.pg_roles u ON u.oid = a.usesysid
+  CASE WHEN o.ours THEN {} ELSE '[not shown: another role''s statement]' END AS query
+FROM pg_catalog.pg_stat_activity a LEFT JOIN pg_catalog.pg_roles u ON u.oid = a.usesysid CROSS JOIN LATERAL (SELECT {} AS ours) o
 WHERE a.datname = pg_catalog.current_database() AND a.pid <> pg_catalog.pg_backend_pid() AND a.backend_type = 'client backend'
 ORDER BY pg_catalog.cardinality(pg_catalog.pg_blocking_pids(a.pid)) DESC, a.xact_start NULLS LAST; {HEALTH_SQL}"#,
             crate::roles::NO_TRIGGERS,
-            ours("u"),
             shown("a.query", 300),
+            ours("u"),
         );
         let mut out = self.query(&ep.id, &sql, SqlAs::Internal).await?;
         let checks = out.pop().unwrap_or_default();
@@ -1659,8 +1660,9 @@ async fn run_sql(addr: SocketAddr, password: &str, pg_version: u32, run: Run<'_>
             admin.batch_execute(crate::roles::OWNER_SETUP_SQL).await?;
             // An `ALTER … OWNER` waits on the app's open transactions, and the app's queries would
             // queue behind it: a second for each lock, ten for all of them, then the write goes on
-            // without the moves (the next write tries again).
-            // `roll_reader`'s catch-up grants take no table's lock, but go under the same bounds.
+            // without the moves (the next write tries again). `roll_reader`'s catch-up grants take
+            // no table's lock, but go under the same bounds. Each step has its own ten seconds, so
+            // a write waits about 21 s at most before its SQL runs.
             admin.batch_execute("SET lock_timeout = '1s'; SET statement_timeout = '10s'").await?;
             for (step, what) in [(crate::roles::OWNER_MOVE_SQL, "taking the superuser's objects"), (crate::roles::READER_SQL, "granting roll_reader what's new")] {
                 match admin.batch_execute(step).await {
@@ -1767,10 +1769,12 @@ fn chrono_like_in(secs: u64) -> String {
 }
 
 /// A statement's text (`col`, its first `n` characters) as roll shows another session's: never
-/// one that holds a password, as a word (`ALTER ROLE … PASSWORD`) or in a URI (`scheme://user:pw@host`).
+/// one that could hold a password, fail-closed: `password` anywhere in it, any case (`ALTER ROLE
+/// … PASSWORD`, `sslpassword=`, `PGPASSWORD=`, `DB_PASSWORD`, a `password_hash` column), or a URI's
+/// `user:pw@host`.
 fn shown(col: &str, n: usize) -> String {
     format!(
-        "CASE WHEN {col} ~* '\\mpassword\\M' OR {col} ~ '[[:alpha:]][[:alnum:]+.-]*://[^[:space:]/@]*:[^[:space:]/@]*@' \
+        "CASE WHEN {col} ~* 'password' OR {col} ~ '[[:alpha:]][[:alnum:]+.-]*://[^[:space:]/@]*:[^[:space:]/@]*@' \
          THEN '[not shown: a statement that holds a password]' ELSE pg_catalog.left({col}, {n}) END"
     )
 }
