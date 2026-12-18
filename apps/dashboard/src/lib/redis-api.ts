@@ -33,10 +33,12 @@ export interface RedisInfo {
   /** host:port of the HTTP data API. */
   http: string;
   tls: boolean;
-  storage: string;
+  /** Where data is kept: roll's admins only (a member isn't told the deployment's). */
+  storage?: string;
   defaults: RedisDefaults;
   pricing: RedisPricing;
-  loaded: number;
+  /** Databases loaded on the node, every tenant's: roll's admins only. */
+  loaded?: number;
 }
 
 export interface RedisConnection {
@@ -92,6 +94,8 @@ export interface RedisDb extends RedisConnection, RedisSettings {
   parent_id: string | null;
   parent_at: number | null;
   created_at: number;
+  /** Changed, and its password read, only by its workspace project's admins (docs/members.md); a developer reaches it while it's false. A branch never is. */
+  protected: boolean;
   status: RedisStatus;
   replicas: RedisReplica[];
 }

@@ -1432,6 +1432,8 @@ async fn closing_keywords_close_issues_when_the_pull_request_lands() {
     // Linked as soon as it says so (the issue lists it).
     assert_eq!(work(&app).await["linked"][0]["id"].as_str(), Some(cid));
     assert!(work(&code_only).await["linked"].as_array().unwrap().is_empty());
+    // Another repo's issue never lists it: its readers aren't this repo's (a private one's title).
+    assert!(work(&lib).await["linked"].as_array().unwrap().is_empty());
     let (s, v) = a.req("POST", &format!("/v1/code/changes/{cid}/land"), None, ada).await;
     assert!(s.is_success(), "{s} {v}");
     let state = async |id: &str| a.req("GET", &format!("/v1/code/work/{id}"), None, Some(PROFILE_ADMIN)).await.1["state"].clone();
@@ -1477,6 +1479,29 @@ async fn a_pull_request_squashes_into_one_commit_when_it_lands() {
     let cs = a.code.store.changeset(repo_id, &tip).unwrap().unwrap();
     assert_eq!(cs.parents, vec![before], "one commit on main");
     let number = landed["number"].as_i64().unwrap();
-    assert_eq!(String::from_utf8_lossy(&cs.message), format!("Add a and b (#{number})\n\nTwo steps.\n"));
+    // The last commit's author; the other's a co-author (GitHub's trailer).
+    assert_eq!(cs.author.name(), "ana");
+    let first = a.code.store.changeset(repo_id, &head).unwrap().unwrap().author;
+    assert_eq!(String::from_utf8_lossy(&cs.message), format!("Add a and b (#{number})\n\nTwo steps.\n\nCo-authored-by: {} <{}>\n", first.name(), first.email()));
     assert_eq!(cs.files.keys().map(|p| p.to_string()).collect::<Vec<_>>(), ["a", "b"]);
+
+    // A branch that merged main (its merge base on the merge's other side) squashes to its own files.
+    let c2 = a.ok("POST", &format!("{p}/changes"), Some(json!({ "title": "Add c", "message": "c", "files": { "c": { "content": "c\n" } } }))).await;
+    let c2id = c2["id"].as_str().unwrap();
+    a.ok("POST", &format!("{p}/land"), Some(json!({ "message": "y", "files": { "y": { "content": "y\n" } } }))).await;
+    let main = a.code.store.get_ref(repo_id, "main").unwrap().unwrap();
+    let c2head = a.code.store.resolve(repo_id, c2["head"].as_str().unwrap()).unwrap().unwrap();
+    let y = (code_store::RepoPath::new("y").unwrap(), code_store::Edit::Write { content: "y\n".into(), mode: code_store::Mode::Regular });
+    let merged = a
+        .code
+        .store
+        .create_changeset(repo_id, code_store::NewChangeset { base: Some(c2head), other_parents: vec![main], author: code_store::Signature::now("ana", "ana@x.dev"), committer: None, message: "merge main".into(), edits: vec![y] })
+        .await
+        .unwrap();
+    a.ok("POST", &format!("/v1/code/changes/{c2id}/revise"), Some(json!({ "changeset": code_control::cs_id(&merged) }))).await;
+    let (s, v) = a.req("POST", &format!("/v1/code/changes/{c2id}/land"), Some(json!({ "method": "squash" })), None).await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    let tip = a.code.store.get_ref(repo_id, "main").unwrap().unwrap();
+    let cs = a.code.store.changeset(repo_id, &tip).unwrap().unwrap();
+    assert_eq!((cs.parents.clone(), cs.files.keys().map(|p| p.to_string()).collect::<Vec<_>>()), (vec![main], vec!["c".to_string()]));
 }

@@ -3058,6 +3058,21 @@ The twenty-second review (of #2723-#2724, and a pass over repo browsing) found, 
   the message, made once a head (`change_squash`) so the queue lands what it tested; the lander
   rebases it like any change. The page has a Squash toggle beside Land ("Squash and land").
 
+## The thirty-eighth review's fixes: closing keywords, squash, email (#3000)
+
+- An issue lists only its own repo's changes (a private repo's change that said `fixes pub/oss#3`
+  showed its title there). Another repo's issue closes only while both whoever wrote the words
+  (`change_closes.by_id`) and whoever landed it write that repo; words in an HTML comment don't
+  count; only the description counts (GitHub's); `préfixes` isn't `fixes`. A landing whose issues
+  can't be closed still answers that it landed.
+- Auto-land squashes when asked (it landed the commits as they were), and goes off saying why when
+  it can't. A branch that merged main squashes (its merge base is on the merge's other side: the
+  walk stops at the base's line); a squash is made again when its title or description changes;
+  one that changes nothing is a 409; the other commits' authors are `Co-authored-by` trailers.
+- The unsubscribe page's button works signed in (a Public rule at rolld's gate, as apps' and
+  previews'). One mail that can't be read no longer holds the rest; a setting lowered since a mail
+  was queued holds it back.
+
 ## Next
 
 Ranked by what a person notices first. The top item is in progress.

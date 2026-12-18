@@ -221,10 +221,13 @@ impl Code {
         })?;
         let mut sent = 0;
         for q in claimed {
-            let went = match self.mail_for(&q)? {
-                Some(m) => mailbox.send(&q.owner, &m.subject, &m.text, &m.unsubscribe).await.map(|()| true),
-                // Nothing to tell any more (the repo or the subject gone, or no longer theirs to read).
-                None => Ok(false),
+            // One row that can't be read (a database hiccup) is tried again; the rest go on.
+            let went = match self.mail_for(&q) {
+                Ok(Some(m)) => mailbox.send(&q.owner, &m.subject, &m.text, &m.unsubscribe).await.map(|()| true),
+                // Nothing to tell any more (the repo or the subject gone, no longer theirs to read,
+                // or their setting doesn't want it now).
+                Ok(None) => Ok(false),
+                Err(e) => Err(anyhow::anyhow!("{e}")),
             };
             match went {
                 Ok(went) => {
@@ -262,6 +265,10 @@ impl Code {
     /// the repo or the subject gone, or the repo no longer theirs to read).
     fn mail_for(&self, q: &Queued) -> Result<Option<Mail>> {
         let Some(person) = self.person_caller(&q.owner)? else { return Ok(None) };
+        // Their setting as it is now (lowered since it was queued: not sent).
+        if !self.level_of(&q.owner)?.wants(&q.reason) {
+            return Ok(None);
+        }
         let Some(r) = self.db.repo_by_id(&q.repo)? else { return Ok(None) };
         if !Code::can_read(&person, &r) {
             return Ok(None);

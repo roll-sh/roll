@@ -62,6 +62,12 @@ const ROW_COLUMNS: &str = "id, env_id, path, key, owner, version, value, fp, com
 /// link moves the digest, `Secrets::live_mark`). The rest are blank.
 const DIGEST_COLUMNS: &str = "id, env_id, path, key, owner, version, CASE WHEN refs IS NULL THEN value END, '', '', tags, link, updated_at, '', refs, project_id, expires_at, NULL, CASE WHEN link IS NULL THEN '' ELSE COALESCE(linked_by, updated_by) END";
 
+/// An environment's own shared keys as a digest reads them: their references, never a value but a
+/// row's from before those were kept ([`Row::references`]).
+pub(crate) fn own_references(c: &Conn<'_>, env_id: &str) -> code_sql::Result<Vec<Row>> {
+    c.query(&format!("SELECT {DIGEST_COLUMNS} FROM secrets WHERE env_id = ? AND owner = ''"), [env_id], row)
+}
+
 fn row(r: &code_sql::Row<'_>) -> code_sql::Result<Row> {
     Ok(Row {
         id: r.get(0)?,

@@ -3,7 +3,9 @@
 //! trusted, reading the base and the rules' references in protected environments too. Where one of
 //! those asks for approved reveals, that's lasting access: the rule needs a lasting approval for
 //! exactly it, recorded in roll secrets when the rules are saved, and a preview reads by it only
-//! while roll secrets still has it, asked at every start and wake.
+//! while roll secrets still has it: asked here at every start and converge, and by roll secrets
+//! itself at every read of the preview's environment (a wake from roll apps' kept template
+//! converges nothing first).
 
 use super::*;
 use crate::ports::{Asker, Reads};

@@ -422,7 +422,7 @@ pub(super) fn may_use_apps(ext: &axum::http::Extensions, project: &str, there: r
     use roll_auth::scope::{Action, Outcome, Target};
     let Some(token) = roll_auth::Grant::on(ext).filter(|g| g.kind != roll_auth::GrantKind::Session) else { return Ok(()) };
     if token.user.is_some() {
-        let admin_there = Target::Create { product: "mcp".into(), project: Some(project.to_string()), environment: None };
+        let admin_there = Target::Create { product: "mcp".into(), project: Some(project.to_string()), environment: None, unprotected: false };
         let session = roll_auth::SessionGrant::on(ext);
         if session.is_some_and(|s| [token, s].iter().all(|g| g.scope.outcome(&admin_there, Action::Admin) == Outcome::Allow)) {
             return Ok(());

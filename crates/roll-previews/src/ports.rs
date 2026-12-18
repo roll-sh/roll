@@ -1330,13 +1330,14 @@ pub struct Reads {
 
 /// roll secrets' refusal that a person can act on (docs/secrets.md, "Approved reveals",
 /// "Step-up"): its `code` (`lasting_approval_required`, `reveal_approval_required`,
-/// `step_up_required`) and, for a lasting one, the registration to ask with (`lasting`), kept in
-/// previews' answer. Names and places only, never a value.
+/// `step_up_required`) and, for a lasting one, the registration to ask with and its project
+/// (`lasting`, `project`), kept in previews' answer. Names and places only, never a value.
 #[derive(Debug, Clone)]
 pub struct Approval {
     pub code: &'static str,
     pub why: String,
-    pub lasting: Option<serde_json::Value>,
+    /// The refusal's own fields beside `error` and `code` (a lasting one's `lasting` and `project`).
+    pub fields: serde_json::Map<String, serde_json::Value>,
 }
 
 /// Whether someone may reveal a folder of a project's environment in roll secrets (rolld: roll

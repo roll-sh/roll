@@ -3461,14 +3461,28 @@ its network. Every credential of the link is one of two roles:
   roll apps' own rotation of the link changes the same role, so a resolve reads the new one
   either way.
 - **The issued fields** are a role made for the link (`roll_` and 12 letters and digits). It
-  holds `pg_read_all_data`, so it reads every table whoever owns it. With `permission: write`
-  (the default) it also holds `pg_write_all_data` and everything on the schema `public`, and
+  never holds a predefined role (checked when it's made): `pg_read_all_data` would read the
+  catalogs' credentials (a subscription's connection string, user mappings' options,
+  `pg_authid`'s verifiers). With `permission: read` it's a member of `roll_reader` (roll
+  Postgres' reader, [permissions.md](permissions.md), "Postgres SQL"): `SELECT` on the tables,
+  views and sequences the app's own roles own, under their row security, and no owner's
+  rights. With `permission: write` (the default) it has everything on the schema `public`, and
   it's a member of the branch's own role (its rights, not its name: `WITH INHERIT TRUE, SET
-  FALSE`), so a migration can alter and drop the tables the app's role owns, and through that
-  role's membership the ones `roll_owner` took over from a revoked role. Asking for a `write`
+  FALSE`), so it reads and writes the app's tables and a migration can alter and drop the
+  tables the app's role owns, and through that role's membership the ones `roll_owner` took
+  over from a revoked role; `roll_reader` reads what it makes. A link role issued before
+  2026-12-18 keeps the predefined roles it was given until it's issued again.
+- **A data copy's role** (roll apps' `data copy`) is made for one copy, for its TTL, and loads
+  only the dump roll supplies: it's a member of `roll_reader` and of `pg_write_all_data` and
+  of nothing else (checked once it's made), with everything on `public` and `CREATE` on the
+  database. `pg_write_all_data` reads no row, but what it still allows is this: writing to any
+  table on the compute, in every database there, the superuser's and an extension's included,
+  and telling whether a row exists by the unique violation an insert of it meets. That's why
+  it's the copy's alone, ended (its sessions too) when the copy is. Asking for a `write`
   role also asks roll Postgres for the branch's own role (made then, if the branch had none),
   which hands it whatever the superuser made in the app's schemas since. A `read` role asks for
-  nothing: a database linked only to be read keeps its owner.
+  nothing: a database linked only to be read keeps its owner, so a table the superuser still
+  owns there isn't readable until the branch's role, or SQL that writes, takes it over.
 
 **A link from before this change switches by itself.** Live fields are read on every resolve, so
 the next one answers with the branch's own role, and the app connects as the database's owner

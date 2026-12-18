@@ -2062,18 +2062,25 @@ default) with the project's `env` overrides and the branched resources' URLs on 
   reference, while it's on) needs the saver's reveal there and a lasting approval for exactly it
   (none for whoever waits on no one there: the operator, an admin's session).
   Without one the save answers 403 with roll secrets' code (`lasting_approval_required`, with the
-  `lasting` to ask with; `step_up_required`; `reveal_approval_required` through roll's MCP server,
+  `lasting` and `project` to ask with, which the rules form offers as Ask and `roll preview
+  settings` prints as the `roll secrets reveal-requests open --lasting` line; `step_up_required`; `reveal_approval_required` through roll's MCP server,
   which never uses a person's approval). A save that leaves those rules as they were asks nothing
   (the form sends every rule back), but uses an approval that's waiting for one with none kept;
-  those still without one come back in `lasting_needed`, with a warning. What the save passed is recorded
-  in roll secrets (previews' rules are in a database of its own, so it's recorded first and the
-  rules saved after: a save that then fails leaves a record no rule reads by, which opens nothing
-  and is dropped by the next save), and listed in the environment's "Reads as people", whose
-  "Turn off" turns `allow_production` off. A trusted preview asks roll secrets at every start and
-  wake (never cached) whether each such rule still has its approval and its maker may still
-  reveal there; if one hasn't (rules saved before this was asked, the record dropped, the
-  saver's reveal gone), the preview resolves as untrusted, its environment made untrusted
-  too, and its activity says why once. A preview's own variable never names the keys of an
+  those still without one (or whose saver may not reveal there) come back in `lasting_needed`,
+  with a warning and, in the form, Ask. What the save passed is recorded in roll secrets, its
+  approvals used in that same write, just before the rules are saved and after previews checked
+  that nobody changed them meanwhile, so a refused save spends none (previews' rules are in a
+  database of its own: a save that then fails leaves a record no rule reads by, which opens
+  nothing and is dropped by the next save), and listed in the environment's "Reads as people",
+  whose "Turn off" turns `allow_production` off. Whether each such rule still has its approval
+  and its maker may still reveal there (rules saved before this was asked, the record dropped,
+  the saver's reveal gone) is asked twice, never cached. previews asks at every start and at each
+  converge (a wake from roll apps' kept template doesn't converge first); if one hasn't, the
+  preview resolves as untrusted, its environment made untrusted too, and its activity says why
+  once. roll secrets asks at every read of the preview's environment (one it ensured, labelled
+  `preview`, made trusted): a base or a rule's reference into an environment that asks, with no
+  record that still holds for that folder and key, reads as an untrusted environment would, at
+  once, whatever previews last decided. A preview's own variable never names the keys of an
   environment that asks (other than the base): only the rules hold a lasting approval, so setting
   one is 403, saying to put it in the rules, and one stored before resolves its preview as
   untrusted the same way. A save that changes `secrets.base` or `allow_production` (an approver's
@@ -2954,9 +2961,13 @@ rotation"), `unopened` how many no key here opens.
     brings nothing down. A child naming a table it has no foreign key to fails the branch.
   - The rows are chosen on the parent (the branch the structure came from, never another) in one
     `REPEATABLE READ READ ONLY` transaction, so a row and what it references are read as of one
-    moment, by a login role made for this subset alone that holds only `pg_read_all_data` and
-    `BYPASSRLS` (row security would hide rows a kept row references), valid for an hour and
-    dropped after. A `where` (the project's rules: the operator's or a maintainer's, never the
+    moment, by a login role made for this subset alone that is only a member of `roll_reader`
+    (`SELECT` on what the app's own roles own: [permissions.md](permissions.md), "Postgres SQL";
+    never `pg_read_all_data`, which reads the catalogs' credentials) and holds `BYPASSRLS` (row
+    security would hide rows a kept row references), checked to hold no predefined role, valid
+    for an hour and dropped after. It holds no owner's rights, so a rule can't end the app's
+    sessions. What a superuser still owns in the app's schemas it reads too, rows only (a table,
+    a materialized view, a sequence; never a view, whose query would run as the superuser). A `where` (the project's rules: the operator's or a maintainer's, never the
     change's) runs as that role: a function of the app's it calls, `RESET ROLE` or not, has
     that role's rights and writes nothing. Names other than the table's columns go in full
     (`public.f(id)`): only the catalog's resolve. The transaction holds the parent's oldest
@@ -3053,7 +3064,7 @@ rotation"), `unopened` how many no key here opens.
     roll's own superuser SQL (`pg_class.reltuples`, or the activity statistics' live rows for a
     table never analyzed; a key's first column's `n_distinct` and `null_frac`; whether an index
     leads with a key's columns). A `where` is only planned (`EXPLAIN`, its plan's rows), as a
-    reading role made for the estimate as a subset's is (only `pg_read_all_data`, its statements
+    reading role made for the estimate as a subset's is (only `roll_reader`, its statements
     5 s at most, dropped after); one that can't be planned in time is counted whole and named,
     with its SQLSTATE. The saved `relations` are keys to it as to the subset, read from the same
     catalog the same way (whether an index leads with the referencing columns, their first one's

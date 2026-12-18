@@ -2258,6 +2258,19 @@ feature/roll-mcp), and every route is classifiable from its pattern alone:
 The product name is `apps`; the actions are `read`, `write`, `deploy`, `delete`, `reveal` and
 `admin`. The route table with each route's action is in http-api.md, "Routes and actions".
 
+roll apps is a member product (docs/members.md, "Built-in roles"): `/v1/apps` is a person's route
+at rolld's gate, and a project's members reach its services as their role there allows, decided by
+roll-access's rows like any token (a viewer reads; a developer deploys, writes and reveals in an
+environment that isn't protected, and changes a service's settings and links only while it has no
+production; an admin or owner does the rest, production's `deploy` included). Production is
+protected, a preview never is, and any other environment is while it has no data of its own on a
+service that links a resource with data (production's links reach it then). `/v1/apps` itself and
+its event feed (every service on the deployment), the deployment's `health`, roll previews'
+`views`, the GitHub App's installations, plans, imports and SSH stay the operator's. One function
+decides it (`Apps::env_protected`), asked by rolld's resolver and by apps' own second checks
+(`gate_resource` takes its answer), and a second check asks every grant a request carries (a
+person's token and the session it acts within: `api::may`), the environment diff's too.
+
 **Step-up** is roll secrets' (docs/secrets.md, "Step-up"): a signed-in person's session, an
 admin's too, must have signed in or confirmed it's them in the last two hours (roll accounts' sudo
 mode, `roll_auth::SignedIn::fresh_until`, resolved by rolld's gate on every request and never
@@ -7955,8 +7968,8 @@ within `max_age` running nothing, an edit dropping it, and a run within the floo
   the same components. Every route above takes a `source`: `template` (the default, so nothing
   before changes) or `pg:<ref>`, a roll Postgres the service links. `POST …/template/query
   {query | saved, source: "pg:<ref>"}` runs the SQL through roll Postgres' own `POST
-  /v1/endpoints/{id}/query` with `read_only` (a role made for it holding only `pg_read_all_data`:
-  Postgres refuses a write, whatever the SQL does; one statement a call, a 400 saying so
+  /v1/endpoints/{id}/query` with `read_only` (a role made for it that reads the app's tables, as
+  `roll_reader`: row-level security filters it, and Postgres refuses a write, whatever the SQL does; one statement a call, a 400 saying so
   otherwise), in process and as the caller
   (`Resources::pg_read`: rolld calls the route through its gate as them, so roll-access decides it
   as their own request, `read` on the endpoint). It's never roll's superuser and never a second SQL
