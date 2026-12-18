@@ -2577,15 +2577,13 @@ hexagon** with a tip at the top and bottom and vertical sides. `BotAvatar` draws
 chosen `avatar.seed` or, by default, the owner and handle. When a review or comment supplies only
 a handle, the dashboard uses the team's saved face and colour if it knows the bot.
 
-- The 12 classic heads vary the proportions and corners of the hexagon, the plates around
-  the eyes and the areas of ink. The other 24 have their own silhouettes (`lib/bot-shapes.ts`).
-  The hexagon can be the head between a moth's wings, for example, or the dark faceplate
-  inside a star. The outline and eyes still distinguish them at 16px.
+- Each face is one solid shape with two upright, rounded eyes. The 12 classic heads
+  vary the proportions of the hexagon. The other 24 build a silhouette around it,
+  like Glider's soft triangle or Sprout's single leaf (`lib/bot-shapes.ts`).
 - Saved choices carry the build name in `avatar.seed` (`shape_<build>_<suffix>`). A plain seed
   still draws from the classic set. A bot with no seed draws from the whole collection.
-  `lib/bot-face.ts` takes the same draws at every size and fits the eyes to the face. From
-  20px heads with room for them can show an antenna, notch, seam, bar or ears, and a line,
-  smile, "o", grill or dots for a mouth.
+  `lib/bot-face.ts` keeps the same traits at every size. The original top and mouth traits
+  now set the spacing and height of the eyes. Below 28px the eyes grow slightly for clarity.
 - `faceKey` combines build, eyes, top and mouth independently of colour. Both pickers mix
   silhouettes with classic heads, favour builds the owner hasn't used and vary the eyes.
   Shuffle favours builds that haven't appeared yet. **All 36** shows the collection in a
@@ -2596,33 +2594,28 @@ a handle, the dashboard uses the team's saved face and colour if it knows the bo
 **Colour.** A bot's head has a colour (`avatar.color`, one of `blue`, `sky`, `teal`, `green`,
 `lime`, `yellow`, `red`, `pink`, `violet`, `slate`; never orange), so two bots side by side never
 look alike:
-- The colours are one family: tokens `--bot-<name>` (the fill) and `--bot-<name>-ink` (the
-  features) in `globals.css`, one lightness for all of them (as the languages'), redefined for
-  light mode. The features use ink on colour and colour on ink. Plates that reach an edge
-  let a little of the fill through so the silhouette stays visible on a dark sidebar.
+- `globals.css` pairs each fill (`--bot-<name>`) with dark ink for the eyes
+  (`--bot-<name>-ink`). The fills share a lightness level in each theme.
 - `null` leaves it to the dashboard (`lib/bot-color.ts`): a bot gets the first colour its owner's
   bots don't already have, in the order they were made, starting from its seed's, so neighbours
   in a list differ; anyone else's bot gets its seed's colour.
 - It says which bot, nothing else. Outward it's used sparingly: the head itself, a faint tint
   behind its sidebar row on hover and while its panel is open, and a hint in the panel's header.
-  Never text, a button or a state. Only a blocked or failed head gets an outline, muted or danger,
-  with a gap so it reads on a blue or red head; a failed head also shuts its eyes and dims, so a
-  red bot is never read as failed.
+  Never text, a button or a state. Every avatar is borderless, including uploaded pictures.
+  A blocked or failed bot has a stationary dot at the lower right, muted or danger respectively.
+  It measures 6px across, or 4px on heads smaller than 24px.
+  A failed head also shuts its eyes and dims, so a red bot is never read as failed.
 
 **The living head.** A bot looks like a teammate at the next desk who is visibly doing
-something, readable from the corner of an eye at sidebar size. The head, including any wings or ears,
-moves as one body. As it turns, the outline moves a little and
-narrows, the features move further, the eyes further still. It tilts (a few degrees: the outline
-at most 2.5°, inside the ring's gap, and the face the rest), turns, nods, bobs and leans (a
-percent or two of the size). The outline's travel stops growing at 96px to stay within the
-ring. The eyes move less inside narrow masks. A faceplate turns about its own centre and the
-lids travel with the eyes.
+something, readable from the corner of an eye at sidebar size. The whole silhouette moves
+together. It tilts up to 5° and narrows a little as it turns. The eyes lead each turn and
+move less on narrow faces. The head's travel stops growing at 96px.
 
 | State | What the head does |
 | --- | --- |
-| Idle, Done | almost still: a blink every few seconds, a rare glance, the slightest breathing from 64px; a pointer that comes near turns the head a little toward it (`look`, on from 96px: wherever it is). Done arriving from busy: one nod |
+| Idle, Done | blinks occasionally, glances around and turns toward a nearby pointer. From 64px it breathes gently. From 96px it follows the pointer across the page by default (`look`). When work finishes it closes its eyes for one nod. |
 | Thinking | the eyes look up to one side and then the other, followed by a head tilt, over 2.4 seconds |
-| Working | `activityOf(live.step)` makes the face scan a line while reading, search both sides, nod over edits, lean in to follow a command or nod and move its mouth while writing. The eyes leave the pointer as soon as work begins. |
+| Working | perks up and looks away from the pointer as work starts. With `activityOf(live.step)` it scans a line while reading, searches both sides, taps twice and checks the result while editing, leans in to follow a command or nods with each phrase while writing. |
 | Needs you | turns to face the pointer (else straight out), tilts its head, one small nod as it starts asking; then waits, looking at you |
 | On hold | head a little down, eyes half shut, slow breathing (3.6 s, from 40px) |
 | Failed | one small shake when it happens, then eyes shut, head down |
@@ -2631,13 +2624,12 @@ lids travel with the eyes.
 
 - Entering a state is a movement: critically damped springs (no overshoot), the head round in
   about 300ms. Leaving a loop finishes the gesture it's in (a line, a nod) when that ends within
-  0.45 s. One-off gestures (nod, shake) and blinks play only when the state changes on screen.
+  0.45 s. One-off gestures play only when the state changes on screen.
 - Each bot's seed gives it a temperament (`temperament`): its tempo, its place in every loop,
   the side it tilts to, how much it tilts, nods and sways, so a list never moves in unison.
-- Sizes: below 20px only the eyes move (travel and lids) and the state is the dot; from 20px
-  the head moves and blinks; glances from 24px; the slow breathing of a still state from 40px;
-  at rest from 64px. Under 32px the head moves twice as far, the features and eyes half again as
-  far, and the blink is longer, so a working bot reads as busy at 28px (still no overshoot).
+- Below 20px only the eyes move. The head moves and blinks from 20px, glances from 24px
+  and breathes while asleep or on hold from 40px. Under 32px the head moves twice as far
+  and the eyes travel further, so a working bot reads as busy at 28px.
 - Reduced motion: nothing moves, and the pose still says the state (tilted and looking up for
   Thinking, eyes down for editing, facing out and tilted for Needs you, head down and lids half
   shut for On hold, shut for Failed and asleep). The server draws the same rest pose, so the
@@ -2648,13 +2640,7 @@ lids travel with the eyes.
   blink. Offscreen (one shared IntersectionObserver) and in a hidden tab, nothing runs. Measured
   in headless Chrome: 20 avatars at 24px in a sidebar, 0.1–0.27ms of script and 0.15–0.42ms of
   style and layout a frame; 100, at most 0.33ms and 0.92ms.
-- The ring and the dot are the frame: they never move with the head.
 - The pose model is `lib/bot-motion.ts` (pure); the ticker and springs are `lib/bot-head.ts`.
-
-- From 24px up, a 1.5px ring follows the classic head's outline or frames the whole
-  silhouette, including detached pieces such as the halo (`lib/bot-hex.ts`). It stays still,
-  muted while blocked and danger when failed. All other states have a bare face.
-- Below 24px it's a 6px dot at the lower right.
 - The word "bot" always appears next to its name as a hairline chip (`BotChip`), so the shape is
   never the only signal.
 
