@@ -16,6 +16,7 @@ pub(crate) mod credential;
 pub mod events;
 pub(crate) mod exchanges;
 pub(crate) mod gateway;
+pub(crate) mod github;
 pub(crate) mod goals;
 pub(crate) mod inbox;
 pub(crate) mod limits;
@@ -385,6 +386,10 @@ pub(crate) const COLUMNS: &[(&str, &str, &str)] = &[
     ("bot_memory", "untrusted", "INTEGER NOT NULL DEFAULT 0"),
     ("bot_memory", "confirmed_by", "TEXT"),
     ("bot_turns", "untrusted", "INTEGER"),
+    // Whether it may use its person's GitHub sign-in to find and import repositories (§4.6).
+    ("bots", "github_signin", "INTEGER NOT NULL DEFAULT 1"),
+    // The repo a chat turn works in, when roll queued it for one (an import's next turn, §4.6).
+    ("bot_turns", "repo_id", "TEXT"),
 ];
 
 /// The longest instructions are (16 KiB).
@@ -429,10 +434,12 @@ pub struct BotRow {
     pub reports_to: Option<String>,
     /// Full access follows current rights, including on repositories added later.
     pub full_access: bool,
+    /// It may use its person's GitHub sign-in (§4.6): list what it reaches, import from it.
+    pub github_signin: bool,
 }
 
 pub(crate) const BOT_COLS: &str = "id, owner_id, handle, display_name, role, avatar, visibility, state, can_lead, provider, model, effort, credential, \
-     endpoint_id, teammates, home, owner_user, allow, fix_checks, budget, created_by, created_at, updated_at, estop, reports_to, full_access";
+     endpoint_id, teammates, home, owner_user, allow, fix_checks, budget, created_by, created_at, updated_at, estop, reports_to, full_access, github_signin";
 
 pub(crate) fn bot_row(r: &Row<'_>) -> code_sql::Result<BotRow> {
     Ok(BotRow {
@@ -462,6 +469,7 @@ pub(crate) fn bot_row(r: &Row<'_>) -> code_sql::Result<BotRow> {
         estop: r.get::<_, i64>(23)? != 0,
         reports_to: r.get(24)?,
         full_access: r.get::<_, i64>(25)? == 1,
+        github_signin: r.get::<_, i64>(26)? != 0,
     })
 }
 

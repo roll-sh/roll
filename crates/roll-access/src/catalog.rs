@@ -196,7 +196,7 @@ pub struct Row {
 
 /// Where a request's text lands ([`Row::lands`]). Only targets and visibility are read, never the
 /// body's text.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug)]
 pub enum Lands {
     /// A bot session on the change or issue the body's `subject` (`{kind, id}`) names: public when
     /// its repo is (resolvers `change`/`work`, then `public-repo`).
@@ -209,6 +209,10 @@ pub enum Lands {
     BotProfile,
     /// Always somewhere anyone reads, or people outside roll: in words.
     Out(&'static str),
+    /// Out of roll when the body says so: where, in words (an automation with a step that sends
+    /// data out of roll, `roll_auth::mcp::automation_sends_out`). Only the body's targets and kinds
+    /// are read, never its text.
+    OutIf(fn(&Value) -> Option<String>),
 }
 
 /// Whether a request's JSON body makes something public ([`Row::publishes`]).
@@ -455,7 +459,7 @@ pub type Sources = Vec<(String, Option<String>)>;
 
 impl Row {
     pub fn needs_body(&self) -> bool {
-        self.publishes.is_some() || matches!(self.lands, Some(Lands::Subject | Lands::BotProfile)) || self.admin_if_field.is_some() || self.project_in_body.is_some() || self.path_body.is_some() || matches!(self.env, EnvFrom::Body(_)) || matches!(self.act, Act::Body(_) | Act::Raw(_) | Act::Pinned(_)) || matches!(self.copies_from, Some(CopyFrom::Body(_) | CopyFrom::Each(_))) || matches!(self.lends, Some(Lend::Each(_)))
+        self.publishes.is_some() || matches!(self.lands, Some(Lands::Subject | Lands::BotProfile | Lands::OutIf(_))) || self.admin_if_field.is_some() || self.project_in_body.is_some() || self.path_body.is_some() || matches!(self.env, EnvFrom::Body(_)) || matches!(self.act, Act::Body(_) | Act::Raw(_) | Act::Pinned(_)) || matches!(self.copies_from, Some(CopyFrom::Body(_) | CopyFrom::Each(_))) || matches!(self.lends, Some(Lend::Each(_)))
     }
 
     /// Whether a JSON body has the shape this row decides from: an object (an array where the row
@@ -1651,6 +1655,10 @@ static ROWS: &[Row] = &[
     // The project's events feed (member, group role and invite changes), for whoever sees its
     // members; an invite's address only for its admins. roll MCP's `workspace.event`.
     row("GET", "/v1/workspace/projects/{id}/events", "workspace", R, one(&["id"], "project")),
+    // The live feed across every project the caller sees (docs/workspace.md, "The live feed"):
+    // the workspace asks of every event whether the caller reaches its project and the grant reads
+    // it (`Actor::allowed`), so it's any grant's; roll MCP's `workspace.change`.
+    row("GET", "/v1/workspace/feed", "workspace", R, Tgt::AnyGrant),
     row("PATCH", "/v1/workspace/projects/{id}/members/{user}", "workspace", ADMIN, one(&["id"], "project")),
     row("DELETE", "/v1/workspace/projects/{id}/members/{user}", "workspace", ADMIN, one(&["id"], "project")),
     // Leaving is the person's own, whatever their role, and only in their signed-in session: a
@@ -3157,6 +3165,10 @@ static ROWS: &[Row] = &[
     row("GET", "/v1/code/agents/{owner}/bots/{handle}/audit", "agents", ADMIN, one(&["owner"], "owner")),
     // What a bot used this month: its members read it (no message, no transcript).
     row("GET", "/v1/code/agents/{owner}/bots/{handle}/usage", "agents", R, one(&["owner"], "owner")),
+    // A bot's turn using its person's GitHub sign-in (docs/code/bots.md §4.6): roll code answers
+    // only the bot's own turn token. Importing opens the person's card (their yes imports).
+    row("GET", "/v1/code/agents/{owner}/bots/{handle}/github/repos", "agents", R, one(&["owner"], "owner")),
+    row("POST", "/v1/code/agents/{owner}/bots/{handle}/github/import", "agents", W, one(&["owner"], "owner")),
     // An owner's bot settings (§3): reading them is read; which credential its bots use is its
     // admins'. A member's own plan for bots is theirs to set, in their signed-in session. Seats and
     // the audit log are the admins'. Answering a request a bot made (a credential choice, a
@@ -3226,9 +3238,11 @@ static ROWS: &[Row] = &[
     row("*", "/v1/code/agents/{owner}/automations/{id}/secrets/{name}", "agents", ADMIN, one(&["owner"], "owner")),
     row("POST", "/v1/code/agents/{owner}/automations/{id}/webhook/secret", "agents", REVEAL, one(&["owner"], "owner")),
     // Saving an automation with a webhook trigger answers its secret (`rlh_…`) once, as rotating
-    // it above does: redacted unless the grant may reveal.
-    row("POST", "/v1/code/agents/{owner}/automations", "agents", W, one(&["owner"], "owner")).reveals(&["webhook_secret"]),
-    row("PUT", "/v1/code/agents/{owner}/automations/{id}", "agents", W, one(&["owner"], "owner")).reveals(&["webhook_secret"]),
+    // it above does: redacted unless the grant may reveal. One with a step that sends data out of
+    // roll (a webhook, Slack, GitHub…) sends on every run of its own trigger: the flow guard counts
+    // saving it as sending.
+    row("POST", "/v1/code/agents/{owner}/automations", "agents", W, one(&["owner"], "owner")).reveals(&["webhook_secret"]).lands(Lands::OutIf(roll_auth::mcp::automation_sends_out)),
+    row("PUT", "/v1/code/agents/{owner}/automations/{id}", "agents", W, one(&["owner"], "owner")).reveals(&["webhook_secret"]).lands(Lands::OutIf(roll_auth::mcp::automation_sends_out)),
     // roll packages (docs/packages/http-api.md, "Access catalogue"): a package by its full name,
     // `{owner}` and the decoded `{name}` joined (`acme/shop/web`). The registry's token exchange
     // answers only what the presented credential could already do; the registry itself asks

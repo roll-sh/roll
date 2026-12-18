@@ -6,6 +6,7 @@
 import type { Avatar } from "./bots-api";
 import { withSession } from "./code-token";
 import type { NoteRecording, ReplayData } from "./preview-recording";
+import type { Lasting } from "@roll/secrets/types";
 
 /** The image types a served picture may be (roll's `PICTURE_TYPES`): what a replay lets in as `data:`.
  * Here, not in preview-recording.ts: that module is the player, which the canvas doesn't load. */
@@ -1590,7 +1591,8 @@ export const previewsApi = {
   setMyMail,
   settings: (projectId: string) => call<PreviewSettings>("GET", `${project(projectId)}/settings`),
   /** The rules as saved; `warnings` when the patch named a check rule both under `checks` and by its old name under `github` (`checks`'s kept). */
-  putSettings: (projectId: string, patch: SettingsPatch) => call<PreviewSettings & { warnings?: string[] }>("PUT", `${project(projectId)}/settings`, patch),
+  /** 403 `lasting_approval_required` (with `lasting`, to ask roll secrets with) when the rules let trusted previews read an environment whose reveals wait on approval and no approval for that is waiting; `lasting_needed`: rules saved before that still wait on one (docs/previews.md, "Secrets"). */
+  putSettings: (projectId: string, patch: SettingsPatch) => call<PreviewSettings & { warnings?: string[]; lasting_needed?: Lasting[] }>("PUT", `${project(projectId)}/settings`, patch),
   usage: (projectId: string) => call<PreviewUsage>("GET", `${project(projectId)}/usage`),
   /** Columns of the project's branched data that look like people's data and aren't masked. */
   maskSuggestions: (projectId: string) => call<MaskSuggestions>("GET", `${project(projectId)}/mask-suggestions`),

@@ -16,6 +16,9 @@
 //!   setup URL also finds the browser's own trip by its cookie: that keeps nothing, it only says
 //!   where to go back to. A token is only ever kept from a callback carrying roll's state.
 //! - None of these routes names a repo: any node answers (control.db is shared).
+//! - A bot's turn uses its person's authorization through [`list_for`] and [`reach`]
+//!   (docs/code/bots.md §4.6, `bots/github.rs`): read on that call, never handed to the bot. A
+//!   trip a bot's card started carries the card's id (`request`), and the callback resumes the bot.
 
 use crate::{Caller, Code, Error, Result, hash_token};
 use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
@@ -50,7 +53,11 @@ CREATE TABLE IF NOT EXISTS github_oauth_states (
     browser TEXT NOT NULL,
     -- A dashboard path to go back to.
     return_to TEXT NOT NULL,
-    expires_at INTEGER NOT NULL
+    expires_at INTEGER NOT NULL,
+    -- The bot's card (`bot_requests.id`) the trip answers, when a card started it, and the person
+    -- whose own signed-in session started it (`own_…`): only they answer that card.
+    request_id TEXT,
+    started_by TEXT
 );
 "#;
 
@@ -316,21 +323,38 @@ fn redirect_uri(code: &Code) -> String {
 
 /// A trip to GitHub for the owner the body names: a single-use state bound to the owner, the
 /// dashboard path to go back to, and the browser (whose cookie value is the second half).
-fn begin(code: &Code, caller: &Caller, body: &Value) -> Result<(String, String)> {
+/// The trip's state and the browser's half. `request`: a bot's card the trip answers (§4.6 of
+/// docs/code/bots.md), open and for this owner's own person, checked here; and only from that
+/// person's own signed-in session (never the admin's or the operator's, nor any token): whoever
+/// finishes the trip is whose GitHub the bot then uses.
+fn begin(code: &Code, caller: &Caller, via: crate::api::Via, body: &Value) -> Result<(String, String)> {
     let o = managed(code, caller, body.get("owner").and_then(Value::as_str))?;
     let return_to = return_path(body.get("return_to"))?;
+    let request = match body.get("request") {
+        None | Some(Value::Null) => None,
+        Some(Value::String(id)) => {
+            let theirs = matches!(caller, Caller::Owner { id, bot: None, .. } if *id == o.id) && Code::in_person(caller, via);
+            if !theirs {
+                return Err(Error::Coded(403, "not_your_signin", format!("Only @{} answers a bot's GitHub card, in their own signed-in session: it's their GitHub sign-in.", o.name)));
+            }
+            Some(crate::bots::github::trip_request(code, &o.id, id)?)
+        }
+        Some(_) => return Err(Error::Invalid("request is a bot's card id (brq_…)".into())),
+    };
+    let started_by = request.as_ref().map(|_| o.id.clone());
     let (state, browser) = (random_b64(24), random_b64(24));
-    keep_trip(code, &o.id, &browser, &return_to, &state)?;
+    keep_trip(code, &o.id, &browser, &return_to, &state, request.as_deref(), started_by.as_deref())?;
     Ok((state, browser))
 }
 
-fn keep_trip(code: &Code, owner_id: &str, browser: &str, return_to: &str, state: &str) -> Result<()> {
+#[allow(clippy::too_many_arguments)]
+fn keep_trip(code: &Code, owner_id: &str, browser: &str, return_to: &str, state: &str, request: Option<&str>, started_by: Option<&str>) -> Result<()> {
     let now = crate::db::now();
     code.db.write(|c| {
         c.execute("DELETE FROM github_oauth_states WHERE expires_at < ?", [now])?;
         c.execute(
-            "INSERT INTO github_oauth_states (hash, owner_id, browser, return_to, expires_at) VALUES (?, ?, ?, ?, ?)",
-            params![hash_token(state), owner_id, hash_token(browser), return_to, now + STATE_TTL_S],
+            "INSERT INTO github_oauth_states (hash, owner_id, browser, return_to, expires_at, request_id, started_by) VALUES (?, ?, ?, ?, ?, ?, ?)",
+            params![hash_token(state), owner_id, hash_token(browser), return_to, now + STATE_TTL_S, request, started_by],
         )?;
         Ok(())
     })?;
@@ -351,9 +375,9 @@ fn trip_answer(code: &Code, url: String, browser: &str) -> Result<Response> {
 }
 
 /// `POST /v1/code/github/me/authorize {owner, return_to}` → `{url}`, and the browser's cookie.
-pub async fn authorize(code: &Code, caller: &Caller, body: &Value) -> Result<Response> {
+pub async fn authorize(code: &Code, caller: &Caller, via: crate::api::Via, body: &Value) -> Result<Response> {
     let hub = hub(code)?;
-    let (state, browser) = begin(code, caller, body)?;
+    let (state, browser) = begin(code, caller, via, body)?;
     let url = hub.config.authorize_url(&state, &redirect_uri(code)).ok_or_else(|| Error::NotFound("GitHub authorization".into()))?;
     trip_answer(code, url, &browser)
 }
@@ -361,9 +385,9 @@ pub async fn authorize(code: &Code, caller: &Caller, body: &Value) -> Result<Res
 /// `POST /v1/code/github/me/install {owner, return_to}` → `{url}`, and the browser's cookie:
 /// GitHub's page to install the App or change what an installation reaches, coming back to
 /// `return_to` through the setup URL. Needs only the App, not people's authorization.
-pub async fn install(code: &Code, caller: &Caller, body: &Value) -> Result<Response> {
+pub async fn install(code: &Code, caller: &Caller, via: crate::api::Via, body: &Value) -> Result<Response> {
     let hub = code.github_hub().ok_or_else(|| Error::NotFound("GitHub (roll's App isn't configured)".into()))?;
-    let (state, browser) = begin(code, caller, body)?;
+    let (state, browser) = begin(code, caller, via, body)?;
     trip_answer(code, hub.config.install_url(Some(&state)), &browser)
 }
 
@@ -393,6 +417,9 @@ struct State {
     owner_id: String,
     browser: String,
     return_to: String,
+    /// A bot's card the trip answers, and the person whose session started it.
+    request: Option<String>,
+    started_by: Option<String>,
 }
 
 /// Every value of the cookie the browser sent (an older one under another path can come too).
@@ -422,9 +449,9 @@ fn take_state(code: &Code, state: &str) -> Result<Option<State>> {
     Ok(code.db.write(|c| {
         let s = c
             .query_row(
-                "SELECT owner_id, browser, return_to FROM github_oauth_states WHERE hash = ? AND expires_at > ?",
+                "SELECT owner_id, browser, return_to, request_id, started_by FROM github_oauth_states WHERE hash = ? AND expires_at > ?",
                 params![hash, now],
-                |r| Ok(State { owner_id: r.get(0)?, browser: r.get(1)?, return_to: r.get(2)? }),
+                |r| Ok(State { owner_id: r.get(0)?, browser: r.get(1)?, return_to: r.get(2)?, request: r.get(3)?, started_by: r.get(4)? }),
             )
             .optional()?;
         c.execute("DELETE FROM github_oauth_states WHERE hash = ?", [&hash])?;
@@ -444,9 +471,9 @@ fn take_browsers(code: &Code, headers: &HeaderMap) -> Result<Option<State>> {
         for b in &browsers {
             let row = c
                 .query_row(
-                    "SELECT hash, expires_at, owner_id, browser, return_to FROM github_oauth_states WHERE browser = ? AND expires_at > ? ORDER BY expires_at DESC LIMIT 1",
+                    "SELECT hash, expires_at, owner_id, browser, return_to, request_id, started_by FROM github_oauth_states WHERE browser = ? AND expires_at > ? ORDER BY expires_at DESC LIMIT 1",
                     params![b, now],
-                    |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?, State { owner_id: r.get(2)?, browser: r.get(3)?, return_to: r.get(4)? })),
+                    |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?, State { owner_id: r.get(2)?, browser: r.get(3)?, return_to: r.get(4)?, request: r.get(5)?, started_by: r.get(6)? })),
                 )
                 .optional()?;
             if let Some((hash, exp, st)) = row
@@ -484,7 +511,7 @@ fn back(code: &Code, path: &str, outcome: &str, reason: Option<&str>) -> Respons
 /// On to GitHub's install page, the same browser's trip going on (a new state, the cookie kept).
 fn on_to_install(code: &Code, hub: &super::Hub, browser: &str, st: &State) -> Result<Response> {
     let state = random_b64(24);
-    keep_trip(code, &st.owner_id, browser, &st.return_to, &state)?;
+    keep_trip(code, &st.owner_id, browser, &st.return_to, &state, st.request.as_deref(), st.started_by.as_deref())?;
     let to = HeaderValue::from_str(&hub.config.install_url(Some(&state))).map_err(|e| Error::Internal(e.into()))?;
     let headers = [(header::LOCATION, to), (header::SET_COOKIE, cookie(code, browser, STATE_TTL_S)?), (header::CACHE_CONTROL, HeaderValue::from_static("no-store"))];
     Ok((StatusCode::FOUND, headers).into_response())
@@ -507,6 +534,11 @@ pub async fn setup(code: &Code, q: Setup, headers: &HeaderMap) -> Result<Respons
         Some(state) => take_state(code, state)?.filter(|st| browser_of(headers, st).is_some()),
         None => None,
     };
+    // Only a trip whose state came back, with this browser's cookie, answers a bot's card: the
+    // browser's newest trip (GitHub's page dropped the state) only says where to go back to.
+    if let Some(st) = &named {
+        resume(code, st, outcome);
+    }
     let st = match named {
         Some(st) => Some(st),
         None => take_browsers(code, headers)?,
@@ -529,6 +561,7 @@ pub async fn callback(code: &Code, q: Callback, headers: &HeaderMap) -> Result<R
         // Without roll's state the code is kept by nobody (it could be anyone's, sent in a link),
         // but the browser's own trip still says where to go back to.
         if let Some(outcome) = installing {
+            // Without roll's state nothing is answered either: the trip only says where to go back to.
             let st = take_browsers(code, headers)?;
             return Ok(back(code, st.as_ref().map_or(NO_TRIP, |s| s.return_to.as_str()), outcome, None));
         }
@@ -566,6 +599,7 @@ pub async fn callback(code: &Code, q: Callback, headers: &HeaderMap) -> Result<R
         return Ok(back(code, &st.return_to, "error", Some("sealing")));
     }
     if let Some(outcome) = installing {
+        resume(code, &st, outcome);
         return Ok(back(code, &st.return_to, outcome, None));
     }
     // Installed nowhere this person reaches: the only next step is installing it, so the trip
@@ -574,7 +608,18 @@ pub async fn callback(code: &Code, q: Callback, headers: &HeaderMap) -> Result<R
     if nowhere {
         return on_to_install(code, hub, &browser, &st);
     }
+    resume(code, &st, "connected");
     Ok(back(code, &st.return_to, "connected", None))
+}
+
+/// A trip a bot's card started came back (`connected`, `installed` or `requested`): the card is
+/// answered and the bot's next turn queued, in one write. A failure is logged: the person still
+/// lands back in the chat, where the card stays open to press again.
+fn resume(code: &Code, st: &State, outcome: &str) {
+    let (Some(request), Some(person)) = (&st.request, &st.started_by) else { return };
+    if let Err(e) = crate::bots::github::resume(code, request, person, outcome) {
+        tracing::warn!(request = %request, error = %e, "GitHub authorization: resuming a bot's card");
+    }
 }
 
 /// `DELETE /v1/code/github/me?owner=` → 204: the tokens are forgotten here at once, and revoked at
@@ -597,11 +642,42 @@ pub async fn disconnect(code: &Code, caller: &Caller, owner: Option<&str>) -> Re
 /// `GET /v1/code/github/me/repos?owner=&q=`: the repositories the App is installed on that the
 /// person can reach, newest push first.
 pub async fn repos(code: &Code, caller: &Caller, owner: Option<&str>, q: Option<&str>) -> Result<Value> {
-    let hub = hub(code)?;
+    hub(code)?;
     let o = managed(code, caller, owner)?;
+    match list_for(code, &o.id, q).await? {
+        Signin::Ready(v) => Ok(v),
+        Signin::Missing => Err(Error::LandConflict(json!({ "error": "connect GitHub first: roll lists the repositories your own GitHub authorization reaches", "connected": false, "reconnect": false }))),
+        Signin::Expired => Err(reconnect()),
+    }
+}
+
+/// What a kept authorization gave, when it was used: its answer, nothing kept (never connected,
+/// or disconnected), or kept and dead (GitHub refused it and its refresh: forgotten now).
+pub(crate) enum Signin<T> {
+    Ready(T),
+    Missing,
+    Expired,
+}
+
+impl<T> Signin<T> {
+    fn from(r: Result<Option<T>>) -> Result<Signin<T>> {
+        match r {
+            Ok(Some(v)) => Ok(Signin::Ready(v)),
+            Ok(None) => Ok(Signin::Missing),
+            Err(Error::LandConflict(v)) if v["reconnect"] == true => Ok(Signin::Expired),
+            Err(e) => Err(e),
+        }
+    }
+}
+
+/// `GET …/me/repos`' answer for the authorization kept under `auth_owner` (a person's own owner,
+/// for a bot's turn: docs/code/bots.md §4.6), read with it on this call. 404 when people can't
+/// authorize here.
+pub(crate) async fn list_for(code: &Code, auth_owner: &str, q: Option<&str>) -> Result<Signin<Value>> {
+    let hub = hub(code)?;
     let q = q.map(|s| s.trim().to_ascii_lowercase()).filter(|s| !s.is_empty());
     let client = &hub.client;
-    let read = as_person(code, hub, &o.id, |token| async move {
+    let read = as_person(code, hub, auth_owner, |token| async move {
         let page = client.user_installations(&token).await?;
         let mut truncated = page.next.is_some();
         let live: Vec<Installation> = page.items.into_iter().filter(|i| i.suspended_at.is_none()).collect();
@@ -625,9 +701,11 @@ pub async fn repos(code: &Code, caller: &Caller, owner: Option<&str>, q: Option<
         }
         Ok((out, truncated))
     })
-    .await?;
-    let Some((found, truncated)) = read else {
-        return Err(Error::LandConflict(json!({ "error": "connect GitHub first: roll lists the repositories your own GitHub authorization reaches", "connected": false, "reconnect": false })));
+    .await;
+    let (found, truncated) = match Signin::from(read)? {
+        Signin::Ready(v) => v,
+        Signin::Missing => return Ok(Signin::Missing),
+        Signin::Expired => return Ok(Signin::Expired),
     };
     let connected: Vec<(super::Link, String)> =
         super::linked_repos(code)?.iter().filter_map(|r| super::link_of(r).filter(|l| l.connected).map(|l| (l, r.full_name()))).collect();
@@ -664,12 +742,12 @@ pub async fn repos(code: &Code, caller: &Caller, owner: Option<&str>, q: Option<
     }
     // Newest push first; never pushed last.
     rows.sort_by_key(|r| std::cmp::Reverse(r.0));
-    Ok(json!({
+    Ok(Signin::Ready(json!({
         "installations": installations,
         "repos": rows.into_iter().map(|(_, v)| v).collect::<Vec<_>>(),
         "install_url": hub.config.install_url(None),
         "truncated": truncated,
-    }))
+    })))
 }
 
 fn not_connected() -> Error {
@@ -683,12 +761,46 @@ pub(crate) async fn check_import(code: &Code, caller: &Caller, owner_id: &str, s
     if !Code::manages(caller, owner_id) {
         return Err(Error::Forbidden("connecting a GitHub repository needs the owner's own sign-in (not an agent's token)".into()));
     }
-    let Some(hub) = code.github_hub().filter(|_| enabled(code)) else {
+    check_reach(code, owner_id, spec).await
+}
+
+/// [`reach`] as `POST /v1/code/repos`' refusals, for the authorization kept under `auth_owner`.
+pub(crate) async fn check_reach(code: &Code, auth_owner: &str, spec: &super::Spec) -> Result<()> {
+    if code.github_hub().filter(|_| enabled(code)).is_none() {
         return Err(Error::Forbidden("connecting a GitHub repository needs the admin token: people's own GitHub authorization isn't configured on this server".into()));
-    };
+    }
+    let (o, r, inst) = (spec.owner.as_str(), spec.repo.as_str(), spec.installation_id);
+    match reach(code, auth_owner, spec).await? {
+        Signin::Missing => Err(not_connected()),
+        Signin::Expired => Err(reconnect()),
+        Signin::Ready(Reach::Pushable { .. }) => Ok(()),
+        Signin::Ready(Reach::Unseen) => Err(Error::Forbidden(format!("your GitHub authorization can't reach {o}/{r}: connect GitHub as someone who can, or install the App on it"))),
+        Signin::Ready(Reach::NotInstalled) => Err(Error::Forbidden(format!("installation {inst} isn't one your GitHub authorization reaches: connect GitHub again, or install the App on {o}"))),
+        Signin::Ready(Reach::ReadOnly) => Err(Error::Forbidden(format!("you can't push to {o}/{r} on GitHub: importing it makes roll its landing authority, so it needs write access"))),
+    }
+}
+
+/// What a person's authorization says of a repository to import.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Reach {
+    /// They can push to it, through an installation they reach; whether GitHub says it's private.
+    Pushable { private: bool },
+    /// GitHub doesn't show it to them (no such repository, or the App isn't on it).
+    Unseen,
+    /// The installation named isn't one they reach.
+    NotInstalled,
+    /// They read it but can't push.
+    ReadOnly,
+}
+
+/// What the authorization kept under `auth_owner` reaches of `spec`, read with it on this call
+/// (`GET /repos/{o}/{r}` and `/user/installations`, the person's token). 404 when people can't
+/// authorize here.
+pub(crate) async fn reach(code: &Code, auth_owner: &str, spec: &super::Spec) -> Result<Signin<Reach>> {
+    let hub = hub(code)?;
     let client = &hub.client;
     let (o, r, inst) = (spec.owner.as_str(), spec.repo.as_str(), spec.installation_id);
-    let read = as_person(code, hub, owner_id, |token| async move {
+    let read = as_person(code, hub, auth_owner, |token| async move {
         let repo = match client.user_repository(&token, o, r).await {
             Ok(repo) => Some(repo),
             Err(e) if matches!(e.status(), Some(403 | 404)) => None,
@@ -697,16 +809,17 @@ pub(crate) async fn check_import(code: &Code, caller: &Caller, owner_id: &str, s
         let installs = client.user_installations(&token).await?;
         Ok((repo, installs.items.iter().any(|i| i.id == inst && i.suspended_at.is_none())))
     })
-    .await?;
-    let Some((repo, installed)) = read else { return Err(not_connected()) };
-    let Some(repo) = repo else {
-        return Err(Error::Forbidden(format!("your GitHub authorization can't reach {o}/{r}: connect GitHub as someone who can, or install the App on it")));
-    };
-    if !installed {
-        return Err(Error::Forbidden(format!("installation {inst} isn't one your GitHub authorization reaches: connect GitHub again, or install the App on {o}")));
-    }
-    if !repo.can_push() {
-        return Err(Error::Forbidden(format!("you can't push to {o}/{r} on GitHub: importing it makes roll its landing authority, so it needs write access")));
-    }
-    Ok(())
+    .await;
+    Ok(match Signin::from(read)? {
+        Signin::Ready((None, _)) => Signin::Ready(Reach::Unseen),
+        Signin::Ready((Some(_), false)) => Signin::Ready(Reach::NotInstalled),
+        Signin::Ready((Some(repo), true)) => Signin::Ready(if repo.can_push() { Reach::Pushable { private: repo.private } } else { Reach::ReadOnly }),
+        Signin::Missing => Signin::Missing,
+        Signin::Expired => Signin::Expired,
+    })
+}
+
+/// The login kept for `auth_owner`'s authorization, when one is kept (its tokens aren't opened).
+pub(crate) fn login_of(code: &Code, auth_owner: &str) -> Result<Option<String>> {
+    Ok(stored(code, auth_owner)?.map(|s| s.login))
 }
