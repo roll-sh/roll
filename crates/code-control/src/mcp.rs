@@ -1268,7 +1268,7 @@ fn every_tool() -> Vec<Value> {
             "enqueue_change",
             "Queue a change to land",
             "Put a change in its repo's merge queue (a queue repo lands only tested trees): its position and queue entry. A change something blocks answers status \"blocked\" with its blockers, not an error; queueing a queued change answers its entry.",
-            json!({ "change": change, "lane": json!({ "type": "string", "enum": ["urgent", "normal"], "description": "urgent goes before normal (default normal)" }) }),
+            json!({ "change": change, "lane": json!({ "type": "string", "enum": ["urgent", "normal"], "description": "urgent goes before normal (default normal)" }), "method": json!({ "type": "string", "enum": ["rebase", "squash"], "description": "Land its commits as they are (rebase), or as one commit with its title and number (squash)" }) }),
             &["change"],
             false,
         ),
