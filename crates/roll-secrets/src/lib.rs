@@ -343,6 +343,19 @@ pub const PRODUCTION: &str = roll_auth::scope::PRODUCTION;
 
 pub type Result<T, E = Error> = std::result::Result<T, E>;
 
+impl Error {
+    /// A refusal that waits on another person's approval, as another product answers it (roll
+    /// search, roll code, roll's MCP gateway): its code and, a lasting one's, what to ask with.
+    pub fn approval(&self) -> Option<roll_auth::approval::Approval> {
+        let (code, why, fields) = match self {
+            Error::RevealApprovalRequired(why) => ("reveal_approval_required", why, serde_json::Map::new()),
+            Error::LastingApprovalRequired(why, ask) => ("lasting_approval_required", why, ask.fields()),
+            _ => return None,
+        };
+        Some(roll_auth::approval::Approval { code, why: why.clone(), fields })
+    }
+}
+
 /// Errors name keys, environments and paths, never values.
 #[derive(Debug, thiserror::Error)]
 pub enum Error {
@@ -379,9 +392,9 @@ pub enum Error {
     /// whose protection asks for approved reveals as them later (a sync, a bound reference, an
     /// identity's rule, a key's hosts, a share, a gateway): it needs a `lasting` reveal request
     /// for exactly that registration, approved (docs/secrets.md, "Approved reveals"). The answer
-    /// carries the registration (`lasting`) to open one with.
+    /// carries the registration (`lasting`) and its project to open one with.
     #[error("{0}")]
-    LastingApprovalRequired(String, Box<reveal_requests::Lasting>),
+    LastingApprovalRequired(String, Box<reveal_requests::LastingAsk>),
     #[error("{0}")]
     NotFound(String),
     /// 409 with a code: `conflict`, `approval_required`, `stale`, `last_environment`.

@@ -59,6 +59,7 @@ export const request = (over: Partial<BotRequest> = {}): BotRequest => ({
   for_user: "ada",
   thread_request: null,
   manage: null,
+  github: null,
   title: "Keep the old retry helper?",
   body: "Two tests still import it.",
   options: [

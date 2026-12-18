@@ -106,6 +106,11 @@ impl Access {
         }
     }
 
+    /// Only `owner`'s repos: a chat picks its checkout within its space (docs/code/bots.md §4.5).
+    pub fn within(&mut self, owner: &str) {
+        self.limit(|o| (o == owner).then_some(RepoPermission::Admin));
+    }
+
     pub fn limit_to(&mut self, person: Option<&Caller>) {
         self.limit(|owner| person.and_then(|c| Code::repo_permission(c, owner)));
     }

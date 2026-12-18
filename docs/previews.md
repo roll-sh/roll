@@ -1208,6 +1208,7 @@ name = "web"                 # the service's name (the repo's by default)
 image = "node:22-slim"
 build = "npm ci && npm run build"   # once per revision (optional)
 build_keeps = "tree"         # the build writes only inside the repo's folder (optional)
+# build_env = "project"      # the build reads only the project's variables: one build for its previews (optional)
 run = "npm start -- --port $PORT"   # every start
 port = 3000
 health = "/healthz"          # ready once this answers 2xx/3xx (optional)
@@ -1251,7 +1252,7 @@ port = 8000
 health = "/healthz"
 ```
 
-- **The keys.** Each service takes `[preview]`'s keys (`image`, `dockerfile`, `build`, `build_keeps`, `run`, `port`,
+- **The keys.** Each service takes `[preview]`'s keys (`image`, `dockerfile`, `build`, `build_keeps`, `build_env`, `run`, `port`,
   `worker`, `health`, `watch`, `memory`, `cpus`, `env`, `skew_protection`, `pages`, `hide`,
   `[[preview.services.states]]`) plus `name` and `dir`. `postgres`, `redis` and `auto` stay
   `[preview]`'s: they're roll code's own single-container previews', which run one `[preview]`
@@ -1312,7 +1313,7 @@ memory = 256
   and no URL"), and `skew_protection`, `pages`, `hide` and `states` (no page is loaded from it or
   screenshot). `host` is never a key of any service: roll names hosts. Everything else is as for
   a web service: `image` and `run` (or `dockerfile`, with `run` optional), `build`, `build_keeps`,
-  `dir`, `watch`, `memory`, `cpus` and `env`.
+  `build_env`, `dir`, `watch`, `memory`, `cpus` and `env`.
 - **A repo with only workers** is allowed. A project's preview joins its repos' services, so the
   web service may be another repo's (a `jobs` repo beside `web`): `roll.toml` is one repo's and
   can't know. roll code's own single-container previews run no worker: `[preview] worker = true`
@@ -1389,7 +1390,8 @@ runtime runs it once per preview, service and revision, and keeps the result:
 - **The build** runs in a container of its own, made as a start's would be: the same image, the
   tree copied in (never bind-mounted), the repo's package cache mounted, the same network and
   egress, and exactly the start's environment, so it holds no secret a start wouldn't (a fork's
-  build gets what a fork's start gets). Its output is the preview's `build:<service>` job at the
+  build gets what a fork's start gets; a build its project's previews share gets less: "Builds
+  shared across previews" below). Its output is the preview's `build:<service>` job at the
   head the start was at (followed while it runs, then kept: "Kept output"), and its time counts as
   a job's (`runs_usd`), at the service's `memory`. It has an hour (`build_timeout`).
 - **The image.** A build that exits 0 is kept as a Docker image (`docker commit`):
@@ -1573,6 +1575,109 @@ runtime runs it once per preview, service and revision, and keeps the result:
   where no image can be built (Fargate), it doesn't start and says so ("A repo's own
   Dockerfile", "On the fleet").
 
+**Builds shared across previews.** A build is a preview's own because it reads that preview's
+environment: its branches' URLs, its host, its secrets. A service whose build reads none of that
+says so, and its project builds each revision of it once:
+
+```toml
+[[preview.services]]
+name = "api"
+image = "node:22-slim"
+build = "npm ci && npm run build"
+build_env = "project"        # the build reads only the project's variables
+run = "node dist/server.js"
+port = 8080
+```
+
+- **The key.** `build_env = "project"` on `[preview]` or on one of `[[preview.services]]`. It's
+  the only value, and an error without `build` or beside `dockerfile`. It's the repo's word, as
+  `build_keeps` is: roll can't check what a build reads, so it gives such a build nothing else.
+- **What the build is given**, later entries winning:
+  1. its `roll.toml` `env`;
+  2. the project's preview `env` overrides whose value isn't a reference;
+  3. `PORT`, `ROLL_REPO`, `ROLL_CHANGESET` and `ROLL_DEPLOYMENT`.
+
+  And what the runtime adds alike to every job: the package cache's variables, and the egress
+  proxy's (`HTTPS_PROXY`, `NO_PROXY`, …) where the project's previews reach listed hosts only.
+- **What it isn't given**, of what a start gets ("Services") and so a preview's own build:
+  - the secrets environment (`pv-<preview id>` and the base it inherits), every key of it: no
+    dynamic credential, no followed key, no key held as a placeholder, and no `roll://`
+    reference among the project's `env` (roll secrets reads a reference into one preview's
+    environment, as whoever wrote it);
+  - the project's per-branch variables (`env_for`);
+  - the preview's own variables;
+  - the branched resources' URLs and credentials (`DATABASE_URL`, `REDIS_URL`, the table under
+    "Services");
+  - `ROLL_PREVIEW`, `ROLL_PREVIEW_URL`, every `ROLL_PREVIEW_URL_<SERVICE>`, `ROLL_PREVIEW_KEY` and
+    `ROLL_CHANGE`. Neither `roll.toml` nor the project's `env` can set a `ROLL_*` name, so a
+    build can tell it's shared by `ROLL_PREVIEW` being unset;
+  - the mail catcher's settings (`SMTP_*`, `MAIL_*`, `EMAIL_*`), traces' (`OTEL_*`), a cloud's
+    OIDC variables (`ROLL_OIDC_URL`, `ROLL_OIDC_AUDIENCE`) and the interception's
+    `ROLL_INTERCEPT_CA`;
+  - a mail provider's API key (`RESEND_API_KEY` and the other names a preview whose mail is
+    caught loses), always: a start may not have it, and a build sends no mail.
+
+  A build that needs one of these (a private registry's token kept in roll secrets, a page
+  prerendered from the preview's own database) isn't one to share: without the key it builds per
+  preview, as before. Starts don't change: each runs from the build with its own whole
+  environment.
+- **Its key.** The build is kept by its project, service and revision and a digest: 40 hex
+  digits of an HMAC-SHA-256 (`roll_crypto`) over the project, the repo, the service, its `dir`,
+  whose code built it and each of those variables' names and values (sorted by name, every
+  field with its length). It's keyed with the deployment's signing key (the one screenshot links
+  are signed with, sealed with `ROLL_SECRET_KEY` and the same on every node), so a digest
+  doesn't even confirm a guessed value. Only the digest is kept or logged, in an image's name
+  and labels or an object's key: never a value. A node without `ROLL_SECRET_KEY` has a signing
+  key of its process's own, so a restart there builds again.
+- **Who starts from it.** Every preview of the project's own code that runs that revision of
+  the service: main's baseline, a change whose head is at it, main's code on a copy
+  (`api@main`), and above all every change's preview for the services of the project's other
+  repos, which run at their default branch's head. A revision is one tree, and `dir` is read
+  from that tree's `roll.toml`, so the same build is the right one for each. Concurrent starts
+  wait for one build, across previews; on the fleet two nodes may each build once, and the
+  newer is what starts use. The build's output is the `build:<service>` job of the preview
+  whose start needed it. A preview that starts from one it didn't build says so once in its
+  activity ("api runs from the build of 4f2a91c0d3 its project's previews share").
+- **A variable changed** is another digest: the next start of any preview builds again, and the
+  build for the old values goes once the new one is in use (only the newest of a project's
+  service and revision is kept). A service that's running keeps running from what it started
+  from.
+- **Trust.** Only the repo's own code shares. A fork's preview (`trusted: false`) ignores the
+  key: it builds its preview's own, with its own start's environment and its own package
+  cache, as without the key, even at a revision the project shares a build of. So a build made
+  by code from outside the repo, or with a cache such code wrote, is never what the repo's own
+  previews start from, and a build made with the repo's cache is never what a fork starts
+  from. Whose code made a shared build is part of its digest and written on it (the image's
+  `sh.roll.code.trust=repo`; an object's place under `shared.builds/`), and nothing lists it
+  as a preview's own.
+- **Kept as builds are**, on both runtimes ("Build once, start fast"):
+  - **Docker**: an image `roll-previews-build-shared-<digest>-<service>:<revision>`, labelled
+    `sh.roll.code=preview-image` with its project (`.project`), its digest (`.shared`), `.trust`,
+    its service, revision, bytes and when it was made, and no preview (`.change`). The
+    environment it was given is reset in it as any kept build's is.
+  - **The fleet**: an object under
+    `code/builds/shared.builds/<project>/<digest>/<service>/<revision>/<when>-<random>.tgz`, for a
+    service that also says `build_keeps = "tree"` (without it nothing is kept there, shared or
+    not). `shared.builds` is a name no preview's key starts with, as `repo.caches` is.
+  - **Eviction.** It stays while a preview of the project's own code runs its revision of the
+    service or keeps it as an earlier push, whichever preview built it. A preview's service
+    that goes takes it only when no other preview still does (asked then); the sweep takes any
+    that nothing runs any more, and any but the newest of its service and revision. A store
+    that can't be read keeps it. A preview that moves to another node leaves it where it is:
+    it's the project's, and goes with its revision.
+  - **The cap** counts it once, to its project, with the project's other builds. Past the cap
+    it goes as the project's oldest would, and the next start builds again.
+- **Not yet**: a `dockerfile` service's image (it's given no variable, so its revision alone
+  could key it); the base secrets environment's keys in a shared build (roll secrets would
+  have to read a base for no one preview). roll code's own single-container previews and roll
+  apps' services keep no build here, so the key changes nothing for them.
+- **Not suggested.** The detected section ("A repo without `[preview]`") never writes it: roll
+  can't know that a build reads nothing of its preview.
+  `previews_of_one_revision_share_one_build_under_build_env_project`,
+  `a_changed_project_variable_builds_the_shared_build_again`,
+  `a_forks_build_is_never_shared`,
+  `a_build_a_projects_previews_share_is_kept_apart_from_each_previews_own`.
+
 **A repo's own Dockerfile** (Render and Railway build a repo's Dockerfile as its service). A
 service that builds from one names it instead of an image and commands, and gets a preview without
 roll apps:
@@ -1589,7 +1694,7 @@ health = "/healthz"
   root for `[preview]` and for a service without one), written as `dir` is (`Dockerfile`,
   `docker/web.Dockerfile`: never absolute, no `.` or `..`, each part of `A-Za-z0-9._-`). It takes
   the place of `image`, `build` and `build_keeps`. `dockerfile` with `image` ("dockerfile and image
-  are one or the other…"), with `build` or `build_keeps` ("build and build_keeps go with image…")
+  are one or the other…"), with `build`, `build_keeps` or `build_env` ("build, build_keeps and build_env go with image…")
   or without `port` is a `roll.toml` error, said as any is. `run` is optional: without it the
   image's own `ENTRYPOINT` and `CMD` start the service; with it, `sh -c <run>` does, in the image's
   own working directory (the image needs a shell then). Every other key is as for any service,
@@ -1894,6 +1999,35 @@ default) with the project's `env` overrides and the branched resources' URLs on 
 - **Production secrets are never inherited unless the project allows it.** A base named
   `production` or `prod` is refused unless `secrets.allow_production` is true, and a fork's
   preview never gets them, whatever the setting says.
+- **Where reveals wait on approval, a trusted preview's reads do too.** `secrets.allow_production`
+  opens every protected environment the rules name, not only production: the base, and each
+  rule's reference into another environment (`env`, `env_for`, `replay_login`). Where one of those
+  environments asks for approved reveals (docs/secrets.md, "Approved reveals"), the rule is
+  lasting access (`registration: "preview"`, `name` the rule: `secrets.base`, `env: KEY`,
+  `env_for main: KEY`, `replay_login: /password`; `to` every trusted preview of the project), so
+  a save that makes trusted previews read it (turning `allow_production` on, a new base, a new
+  reference, while it's on) needs the saver's reveal there and a lasting approval for exactly it
+  (none for whoever waits on no one there: the operator, an admin's session).
+  Without one the save answers 403 with roll secrets' code (`lasting_approval_required`, with the
+  `lasting` to ask with; `step_up_required`; `reveal_approval_required` through roll's MCP server,
+  which never uses a person's approval). A save that leaves those rules as they were asks nothing
+  (the form sends every rule back), but uses an approval that's waiting for one with none kept;
+  those still without one come back in `lasting_needed`, with a warning. What the save passed is recorded
+  in roll secrets (previews' rules are in a database of its own, so it's recorded first and the
+  rules saved after: a save that then fails leaves a record no rule reads by, which opens nothing
+  and is dropped by the next save), and listed in the environment's "Reads as people", whose
+  "Turn off" turns `allow_production` off. A trusted preview asks roll secrets at every start and
+  wake (never cached) whether each such rule still has its approval and its maker may still
+  reveal there; if one hasn't (rules saved before this was asked, the record dropped, the
+  saver's reveal gone), the preview resolves as untrusted, its environment made untrusted
+  too, and its activity says why once. A preview's own variable never names the keys of an
+  environment that asks (other than the base): only the rules hold a lasting approval, so setting
+  one is 403, saying to put it in the rules, and one stored before resolves its preview as
+  untrusted the same way. A save that changes `secrets.base` or `allow_production` (an approver's
+  "Turn off" too, which moves a production-named base back to `development`) says what changed
+  and who saved it in each of the project's previews' activity, and roll secrets audits each rule
+  dropped or recorded in the environment it reads (`preview_rule.drop`, `preview_rule.record`).
+  `allowing_production_where_reveals_wait_on_approval_needs_a_lasting_approval`.
 - rolld's adapter talks to roll secrets' API (`feature/roll-secrets`). A project with no secrets,
   or a node without roll secrets, gives its previews no environment: a service then gets the
   overrides and resource URLs only.
@@ -6689,7 +6823,11 @@ service's: "Notes on every preview", below).
     refuses the token first). An agent's token (`agent:<name>`) never asks on someone's behalf:
     it's roll code's own credential, which rolld's gate doesn't take on previews' routes at all,
     and a bot's turn has roll code's MCP only. A token must write the repo's code as well as the
-    preview (`writes_code`, as a note's work item).
+    preview (`writes_code`, as a note's work item): rolld's gate decides that as it would the
+    token's own comment on the change (`POST /v1/code/changes/{id}/comments`, through
+    `Access::acting_may`), so previews and roll code never disagree about it. A person's own
+    token is held within their session on the preview, as on every project product; roll code
+    isn't one, so there the token's rules decide and roll code asks the person.
   - **What the bot is given.** A bot reads its asker's comment as its asker's words, not as
     data (docs/code/bots.md §7.1), and its turn's credential opens no route of previews'. So the
     comment is all of its context, and roll chooses what goes in it:
@@ -6886,7 +7024,7 @@ every route rolld serves under `/v1/previews` with one.
 | `DELETE /v1/previews/{id}/shares/{share}` | | 204: the link stops at the visitor's next request |
 | `GET`/`POST /v1/previews/{id}/webhooks` | `{path, label?}` (`path` its first service's own: no query, `#`, `%`, `\`, `.` or `..` segment, nor `/__roll/`; `label` what it's for, 60 characters at most) | `GET`: `[{id, service, path, label, created_by, created_at, revoked, hits, last_at}]` (never the URL); `POST`: 201 with `url` (`<first service's URL><path>?roll_hook=<token>`), shown only here; 409 for a public preview, a fork's, or 20 already |
 | `DELETE /v1/previews/{id}/webhooks/{webhook}` | | 204: it lets nothing in from the next request |
-| `GET`/`PUT /v1/previews/{id}/env` | `{vars: {NAME: value \| null}}` (`null` removes; at most 100, 32 KiB each; a value may be `roll://ENV[/folder]/KEY`) | `{vars}`: the preview's own variables; its services redeploy with them. 403 for a reference to an environment other than the base without the caller's reveal on its folder; 400 for a malformed one or a look-alike |
+| `GET`/`PUT /v1/previews/{id}/env` | `{vars: {NAME: value \| null}}` (`null` removes; at most 100, 32 KiB each; a value may be `roll://ENV[/folder]/KEY`) | `{vars}`: the preview's own variables; its services redeploy with them. 403 for a reference to an environment other than the base without the caller's reveal on its folder, or into one that asks for approved reveals (put it in the project's rules, "Secrets"); 400 for a malformed one or a look-alike |
 | `POST /v1/previews/{id}/approve` | `{head}` (the head looked at) | `Preview`: that head of a fork's pull request on a Git URL service runs (`pull.approved_head`); the next push waits again. 409 when the preview moved on to another head or isn't a fork's pull request. Admin in the permissions catalogue, and no MCP tool: letting outside code run with the project's data is a person's call |
 | `POST /v1/previews/{id}/visit` | `{to}` (a URL at one of the preview's service hosts, under roll's preview domain or its project's own) | `{url}`: a one-use way into a team-access preview (`access: "team"`) at `to`'s host, good for a minute, for a person signed in to roll (a session; a token is a 403). 400 when the project's previews aren't `team` or `to` isn't the preview's; 403 for a person who may not open the project. Operator-only in the permissions catalogue: no grant ever gives one |
 | `POST /v1/previews/{id}/keep` | `{hours}` (0–720; 0 releases) | `Preview`: kept past its TTL until then (`kept_until`); a landed or closed change still ends it |
@@ -6945,7 +7083,7 @@ every route rolld serves under `/v1/previews` with one.
 | `GET /v1/previews/{id}/activity` | | `Activity[]`, newest first |
 | `GET /v1/previews/{id}/visitors` | | `[{who, last_at}]`: the last 8 people signed in to roll who opened it (`access: "team"`), by their handle, latest first; `last_at` is as of their session's last 5-minute recheck. Share links and the CI bypass aren't people and aren't listed |
 | `GET /v1/previews/projects/{project}/settings` | | `Settings`; `replay_login.body` with every value that isn't a `$NAME` or a `roll://` reference as `"***"`, and `checks.login.steps` with every typed text that isn't a `$NAME` as `"***"`, for every caller |
-| `PUT /v1/previews/projects/{project}/settings` | `Settings` (partial; a check rule's old name `github.<key>` is read as `checks.<key>`, "Checks") | `Settings`, always in today's shape (the check rules under `checks`), `replay_login.body` and `checks.login.steps` masked as the GET's, plus `warnings: string[]` when the patch named a check rule both ways (`checks`'s is kept). A `"***"` typed by a step of `checks.login.steps` keeps what that selector's step typed before. 400 for a value that only looks like a reference (` roll://…`, `ROLL://…`) in `env`, `env_for` or `replay_login.body`, for a `"***"` in `replay_login.body`, for a `"***"` in `checks.login.steps` on a selector that typed no value before, for a pasted value with no `ROLL_SECRET_KEY`, and for a rule the runtime can't keep, naming it and why (`egress: "roll"` where no network can be closed, `visual_review: "required"` where no browser runs: "What a runtime can keep"; `egress_forks: "roll"` there is a `warnings` line instead: an approved fork's preview doesn't start); 403 for a new or changed reference to an environment without the caller's reveal on its folder (`replay_login.body`'s: the base's too) |
+| `PUT /v1/previews/projects/{project}/settings` | `Settings` (partial; a check rule's old name `github.<key>` is read as `checks.<key>`, "Checks") | `Settings`, always in today's shape (the check rules under `checks`), `replay_login.body` and `checks.login.steps` masked as the GET's, plus `warnings: string[]` when the patch named a check rule both ways (`checks`'s is kept). A `"***"` typed by a step of `checks.login.steps` keeps what that selector's step typed before. 400 for a value that only looks like a reference (` roll://…`, `ROLL://…`) in `env`, `env_for` or `replay_login.body`, for a `"***"` in `replay_login.body`, for a `"***"` in `checks.login.steps` on a selector that typed no value before, for a pasted value with no `ROLL_SECRET_KEY`, and for a rule the runtime can't keep, naming it and why (`egress: "roll"` where no network can be closed, `visual_review: "required"` where no browser runs: "What a runtime can keep"; `egress_forks: "roll"` there is a `warnings` line instead: an approved fork's preview doesn't start); 403 for a new or changed reference to an environment without the caller's reveal on its folder (`replay_login.body`'s: the base's too); 403 with roll secrets' `code` (`lasting_approval_required` with its `lasting`, `step_up_required`, `reveal_approval_required`) for a rule trusted previews now read in an environment whose reveals wait on approval, without its lasting approval ("Secrets"); `lasting_needed: Lasting[]` (with a `warnings` line) for such rules saved before that still wait on one |
 | `GET /v1/previews/projects/{project}/mask-suggestions` | | `{suggestions: [{resource, path, rule, why, carries}], unread: [{resource, why}]}`: columns of the project's Postgres, NoSQL and search resources (whatever their rule) that look like people's data and have no mask yet, with a rule their type and constraints take ("Masked columns", Suggestions), and the columns the rule is carried to (`carries`: the foreign keys that reference a key); `resource` is `masking`'s key (`postgres:<ref>`). At most 2,000 columns read per resource, each for at most 10 s; one asleep (not woken), not read in time, unreadable or with more columns is in `unread`. As the settings are: the operator and whoever sees the project; a scoped token only sees resources its grant lets it read |
 | `GET /v1/previews/projects/{project}/suggest` | | `{repos: [{repo, toml, why, base?}], why}`: for each repo the project stands for, the `[preview]` roll suggests from its default branch's files (roll apps' detector; nothing is run), `toml` `null` with `why` when nothing was detected, its `roll.toml` has a `[preview]` already, doesn't parse, or it builds from its own Dockerfile; `base` the head it read, where the change that adds it goes ("A repo without `[preview]`"). Top-level `why` when there's none at all: the project's previews run its roll apps services (`repos` empty), or it has no repo. Never a repo's own file. Read, as the settings are (roll MCP's `previews_suggest`) |
 | `GET /v1/previews/projects/{project}/seed-base` | | `SeedBaseCheck`: whether the saved rules' `seed.base` is on, and what would keep the project's previews from branching from a seeded base as the rules, the canvas and its repos' default branches stand now ("Seeded once, branched many", In the settings). `stops` empty says nothing is known to stop it, never that a preview will use it. Reads the project's repos' default branches (each seed input, 10 s a repo at most); makes, claims and wakes nothing. 404 for a project that isn't the caller's |
@@ -8636,6 +8774,13 @@ who can push to both repos, runs the project's other repo at that change's head 
 it as it's pushed, until it lands or closes or `@roll preview without acme/api` is said; only a
 repo the project stands for, and never a fork's head, approved or not; the comment and the sheet
 say which head of which change each service runs ("Another change's service in this preview").
+Then builds shared across previews: a service whose `roll.toml` says `build_env = "project"` is
+built once per revision for its project, with the project's plain variables only (no preview's
+secrets environment, branches' URLs, host or own variables), kept under a keyed digest of them
+as a Docker image or, with `build_keeps = "tree"`, the fleet's files, and started from by every
+preview of the repo's own code at that revision; a changed variable builds again, a fork's
+preview never shares, and it's swept and capped once, as its project's ("Builds shared across
+previews").
 
 1. **A wake on the fleet in seconds**: Fargate has no pause, so every visit after `sleep_after` is a
    cold task start. Measured first, then a change's services kept up through a working window after
@@ -8657,10 +8802,7 @@ say which head of which change each service runs ("Another change's service in t
 6. **Sign in with Google in a preview**: one stable callback host per project, registered once with
     the provider, hands an OAuth callback to the preview a signed `state` names; trusted previews
     only, never a fork's.
-7. **Builds shared across previews**: with `build_env = "project"`, an image keyed by repo, service,
-    revision and the project's variables, so a new preview doesn't build again what main's baseline
-    built.
-8. **What coverage can't yet pick by** ("Flows picked by what a change's code reaches"). Each is
+7. **What coverage can't yet pick by** ("Flows picked by what a change's code reaches"). Each is
    left out because roll can't do it soundly today, so those pushes replay:
     - the server's code. Node's own `NODE_V8_COVERAGE` on main's flows' copies would say what the
       server ran per run, but three things are missing: the copy's process must write it at the
