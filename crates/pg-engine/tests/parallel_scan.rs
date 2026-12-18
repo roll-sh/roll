@@ -2557,13 +2557,15 @@ fn is_distinct_body() {
     // (A parallel plan whatever the table's size: the probe is whether the filter is a kernel
     // the workers can run.)
     s.query("ANALYZE dt; SET max_parallel_workers_per_gather = 2; SET min_parallel_table_scan_size = 0; SET parallel_setup_cost = 0; SET parallel_tuple_cost = 0").unwrap();
-    let started = pg_engine::exec::parscan::started;
-    // (The probe itself: the same aggregate under a filter that is a kernel today runs in the
-    // scan's workers here.)
+    // (Chunks read with the filter's kernel, in workers or, a heap under 8 MB, on this
+    // thread: either says the filter is one.)
+    let started = || pg_engine::exec::parscan::started() + pg_engine::exec::parscan::inline_started();
+    // (The probe itself: the same aggregate under a filter that is a kernel today reads the
+    // scan's chunks here.)
     let before = started();
     let plan = out(&mut s, "EXPLAIN (COSTS OFF) SELECT count(*) FROM dt WHERE a = 3");
     out(&mut s, "SELECT count(*) FROM dt WHERE a = 3");
-    assert!(started() > before, "a = 3 runs in the scan's workers: {plan:?}");
+    assert!(started() > before, "a = 3 reads the scan's chunks: {plan:?}");
     for (test, same) in [
         ("a IS DISTINCT FROM 3", "(a <> 3 OR a IS NULL)"),
         ("a IS NOT DISTINCT FROM 3", "a = 3"),
@@ -2586,7 +2588,7 @@ fn is_distinct_body() {
         let got = out(&mut s, &q(test));
         assert!(
             started() > before,
-            "{test}: its filter is a kernel, run in the scan's workers: {:?}",
+            "{test}: its filter is a kernel, the scan's chunks read with it: {:?}",
             out(&mut s, &format!("EXPLAIN (COSTS OFF) {}", q(test)))
         );
         assert_eq!(got, out(&mut s, &q(same)), "{test}");
