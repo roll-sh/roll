@@ -118,6 +118,9 @@ class Scratch:
         (root / 'home/.cargo/bin').mkdir(parents=True)
         (root / 'home/.cargo/bin/cargo').write_text('#!/bin/sh\nexit 0\n')
         (root / 'home/.cargo/bin/cargo').chmod(0o755)
+        (root / 'home/.local/bin').mkdir(parents=True)
+        (root / 'home/.local/bin/systemctl').write_text('#!/bin/sh\necho "$*" >>"$STUB_ROOT/systemctl"\n[ "$2" = set-property ]\n')
+        (root / 'home/.local/bin/systemctl').chmod(0o755)
         cpus = ','.join(str(c) for c in sorted(os.sched_getaffinity(0)))
         self.env = dict(os.environ, HOME=str(root / 'home'), STUB_ROOT=str(root), BT_HOME=str(self.bt), FS_CPUS=cpus,
                         FS_TRAIN_SCRIPT=str(root / 'train.sh'), FS_PREFIX='stub', FS_MIN_FREE_MB='0', FS_YIELD_STEP='0.2',
@@ -207,6 +210,12 @@ def check(script):
     expect((s.run(), stages(s), s.green(), s.result()[0].split()[2:]), (0, [FULL], head[0], ['green']), 'green: exit, passes, the green head, the result')
     expect([p[3].split()[:4] for p in s.passes()], [['yield', '1', 'nice', '19']], 'the train is told to wait for measurements, at nice 19')
     expect((s.run(), len(s.passes())), (0, 1), 'the same head again: no pass')
+    assert not (s.root / 'systemctl').exists(), 'something was asked of the unit without a "fullweight" line'
+    s.close()
+    # "fullweight N" in the caps file: the unit's CPU weight.
+    s = Scratch(script, {'c1': [DOCS]}, caps='fullweight 40\n')
+    s.run(FS_UNIT='pg-engine-full-suite-x')
+    expect((s.root / 'systemctl').read_text().splitlines(), ['--user set-property --runtime pg-engine-full-suite-x CPUWeight=40'], 'caps "fullweight 40"')
     s.close()
 
     # A flake.

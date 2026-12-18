@@ -21,7 +21,8 @@ with BT_DRY=1 (nothing is pushed) and BT_RUN set (in this process, not a systemd
   stage of the train is in one of the two tiers, and a green batch leaves the landing's record
   ($BT_HOME/landed/<head>: the base and each candidate's commits);
 - the caps lines "nice N" and "incremental 1" reach the train (HEAVY_NICE, TRAIN_INCREMENTAL),
-  and with "incremental 1" the worktree's build is still there after the batch.
+  and with "incremental 1" the worktree's build is still there after the batch; "weight N" sets
+  the unit's CPUWeight (a stand-in systemctl), and nothing is asked without it.
 A few seconds.
 """
 import os
@@ -121,6 +122,10 @@ def batch(script, cands, caps='', stages=None):
         (root / 'home/.cargo/bin').mkdir(parents=True)
         (root / 'home/.cargo/bin/cargo').write_text('#!/bin/sh\nexit 0\n')
         (root / 'home/.cargo/bin/cargo').chmod(0o755)
+        # (systemctl: what the script asks of its unit, which a run in this process has not.)
+        (root / 'home/.local/bin').mkdir(parents=True)
+        (root / 'home/.local/bin/systemctl').write_text('#!/bin/sh\necho "$*" >>"$STUB_ROOT/systemctl"\n[ "$2" = set-property ]\n')
+        (root / 'home/.local/bin/systemctl').chmod(0o755)
         r = subprocess.run(['sh', str(tools / 'batch-train.sh')] + [f'cand/{n}' for n in cands], env=env, cwd=co,
                            stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=120)
         assert (run / 'result').exists(), f'no result: {r.stdout}{r.stderr}\n{(run / "log").read_text() if (run / "log").exists() else ""}'
@@ -129,7 +134,8 @@ def batch(script, cands, caps='', stages=None):
         passes = [l.split('|')[0].split() for l in lines]
         ledger = (root / 'bt/flakes.tsv').read_text().splitlines() if (root / 'bt/flakes.tsv').exists() else []
         landed = [f.read_text().replace(base, 'BASE').splitlines() for f in sorted((root / 'bt/landed').glob('*'))] if (root / 'bt/landed').exists() else []
-        more = dict(stages=[l.split('|')[1].strip() for l in lines], seen=[l.split('|')[3].strip() for l in lines], landed=landed,
+        asked = (root / 'systemctl').read_text().splitlines() if (root / 'systemctl').exists() else []
+        more = dict(asked=asked, stages=[l.split('|')[1].strip() for l in lines], seen=[l.split('|')[3].strip() for l in lines], landed=landed,
                     built=(root / 'bt/wt/target/verify/incremental/pg_engine-1/s-1/dep-graph.bin').exists())
         return result, passes, ledger, more
 
@@ -196,9 +202,10 @@ def check(script, other=None):
     # Another gate for one batch; the caps.
     cands = SCENARIOS['green'][0]
     _, _, _, more = batch(script, cands, stages='build,tests')
-    expect((more['stages'], more['built']), (['build,tests'], False), 'BT_STAGES: the stages; no build left without "incremental 1"')
-    _, _, _, more = batch(script, cands, caps='nice 10\nincremental 1\n')
+    expect((more['stages'], more['built'], more['asked']), (['build,tests'], False, []), 'BT_STAGES: the stages; no build left without "incremental 1"; nothing asked of the unit without "weight"')
+    _, _, _, more = batch(script, cands, caps='nice 10\nincremental 1\nweight 300\n')
     expect((more['seen'], more['built']), (['nice 10 incremental 1'], True), 'caps "nice 10" and "incremental 1": what the train saw; its build kept')
+    expect(more['asked'], ['--user set-property --runtime pg-engine-batch-train-run CPUWeight=300'], 'caps "weight 300": what is asked of the unit')
 
 
 if __name__ == '__main__':

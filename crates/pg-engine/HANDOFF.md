@@ -44912,6 +44912,15 @@ takes its lane (`tools/train-wait.sh --measure`) and is marked until it ends; th
 crash and power stages wait for marked measurements, and a waiting one goes before its next
 head. Tests: tools/test-batch.py, tools/test-full.py (the real push.sh), tools/test-train.py.
 
+**The two tiers' first real runs** (2026-12-18 14:47-16:03, box load 65-120, a full suite
+beside each gate). Gates: 32.8 min the first (its build from nothing, 17.3), then 18.3 and 19.3
+(builds 5.9 and 4.1 min on the kept build; tests 12.3-15.1, regress 12.0-14.6). The full suite's
+first head: 42.5 min (build 23.1), green, and it went on to the next landed head by itself.
+The gate's tests are short of CPU, not of work: the CPU controller shares a busy CPU between
+this user's ~37 units by weight (100 each), whatever `nice` says inside one. Caps lines
+`weight N` (the gate's unit, systemd CPUWeight) and `fullweight N` (the full suite's) set them
+(cand/a363-13); nothing changes without the lines.
+
 **A red batch, one pass** (cand/a363-10). A batch with a candidate at fault took the full pass,
 the flake check, log2(n) halving passes and one more on the rest, each a build of the engine.
 Before the halving batch-train.sh asks which candidate the failing tests point at (its changed

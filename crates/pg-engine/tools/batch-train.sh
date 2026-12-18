@@ -86,6 +86,10 @@
 # pg-engine-gate-keepalive, touches it every 110 s so the machine's cleanup of idle targets
 # leaves it; BT_KEEPALIVE=0: no unit); a gate that finds none builds from nothing once. A build
 # from nothing is then proved by the full suite, minutes after the landing.
+# And "weight N": the CPU weight of the train's unit (systemd's CPUWeight, 100 without). On this
+# machine the CPU controller shares a busy CPU between the user's units by weight, whatever the
+# processes' nice values inside them, so `nice` alone does not put a gate ahead of 30 other
+# units' work; "fullweight N" is the full suite's (tools/full-suite.sh).
 set -u
 BRANCH=docs/postgres-architecture-strategy
 H=${BT_HOME:-$HOME/.cache/pg-engine-train}
@@ -200,6 +204,8 @@ train() {
   [ -n "$J$T$PL" ] && log "caps: ${J:+jobs $J }${T:+threads $T }${PL:+pool $PL}"
   CJ=$(cap crash) RF=$(cap refs)
   [ -n "$CJ$RF" ] && log "caps: ${CJ:+crash $CJ }${RF:+refs $RF}"
+  CW=$(cap weight)
+  if [ -n "$CW" ] && systemctl --user set-property --runtime "pg-engine-batch-train-$(basename "$RUN")" CPUWeight="$CW" 2>/dev/null; then log "caps: weight $CW"; fi
   NI=$(cap nice) INC=$(cap incremental)
   [ -n "$NI$INC" ] && log "caps: ${NI:+nice $NI }${INC:+incremental $INC}"
   [ -z "$NI" ] || export HEAVY_NICE="$NI"

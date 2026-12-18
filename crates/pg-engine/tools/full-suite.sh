@@ -69,6 +69,7 @@ if [ "${1:-}" = --start ]; then
   UNIT=pg-engine-full-suite-$(date +%Y%m%d-%H%M%S)
   systemd-run --user --unit="$UNIT" --collect --quiet -p LimitNOFILE=524288 -p WorkingDirectory="$REPO" \
     --setenv=PATH="$PATH" --setenv=HOME="$HOME" --setenv=BT_HOME="$H" --setenv=FS_PREFIX="$P" --setenv=FS_CPUS="$CPUS" \
+    --setenv=FS_UNIT="$UNIT" \
     --setenv=FS_DRY="${FS_DRY:-}" --setenv=FS_TRAIN_SCRIPT="${FS_TRAIN_SCRIPT:-}" ${HEAVY_LOCK:+--setenv=HEAVY_LOCK="$HEAVY_LOCK"} \
     /usr/bin/sg docker -c "exec $SELF >>$F/log 2>&1" || exit 1
   echo "full suite $UNIT: $F/result (progress in $F/log)"
@@ -98,6 +99,9 @@ train() {
   log "pass $PASS on $(git -C "$WT" rev-parse --short=9 HEAD): stages $1${2:+, tests $2}"
   echo "=== pass $PASS" >>"$RD/train.log"
   J=$(cap jobs) T=$(cap threads) PL=$(cap pool) CJ=$(cap crash) RF=$(cap refs)
+  # (Its unit's CPU weight, batch-train.sh's header: a caps line "fullweight N".)
+  CW=$(cap fullweight)
+  [ -z "$CW" ] || [ -z "${FS_UNIT:-}" ] || systemctl --user set-property --runtime "$FS_UNIT" CPUWeight="$CW" 2>/dev/null
   ICU=$H/icu4c/$(sha256sum "$WT/crates/pg-icu/build.rs" | cut -c1-16)
   mkdir -p "$ICU"
   HEAVY_NO_SLOT=1 HEAVY_NICE=19 taskset -c "$CPUS" "$WT/crates/pg-engine/tools/heavy.sh" env TRAIN_DIR="$TD" TRAIN_PREFIX="$P" \
