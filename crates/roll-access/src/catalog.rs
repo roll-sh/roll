@@ -1756,6 +1756,9 @@ static ROWS: &[Row] = &[
     // The slowest statements the database's own roles ran, with their text, read as roll's own
     // SQL (read-only SQL's role can't see others' text in pg_stat_statements).
     row("GET", "/v1/endpoints/{id}/slow-queries", "postgres", R, one(PG, "endpoint")),
+    // Every session's state, waits and blockers and the health checks, read as roll's own SQL;
+    // statements' text only for the database's own roles, never one that holds a password.
+    row("GET", "/v1/endpoints/{id}/activity", "postgres", R, one(PG, "endpoint")),
     // ── Redis ──
     row("GET", "/v1/redis", "redis", R, Tgt::AnyGrant),
     row("GET", "/v1/redis/databases", "redis", R, list("id")).reveals(REDIS_SECRETS),

@@ -979,14 +979,14 @@ impl Control {
         Ok(r.iter().rev().find_map(|r| r.rows.first()?.first().cloned().flatten()).is_some_and(|v| v == "t"))
     }
 
-    /// The 20 slowest statements by mean time that the database's own roles ran: its owners
-    /// ([`crate::roles::OWNERS_SQL`]: the app's role, `roll_owner`) and roll's query roles
-    /// (`read_only`'s and writers'). Read from `pg_stat_statements` as roll's own SQL, since its
-    /// text is shown only to the role that ran a statement or to `pg_read_all_stats`, which no
-    /// query role holds; never the superuser's or any other role's statements, and never one
-    /// that sets a password (`[not shown: …]`). The extension's own view, found through
-    /// `pg_extension` (its schema may be the app's, which can't replace an extension's member).
-    /// A conflict when the database hasn't made it (`POST …/extensions`).
+    /// The 20 slowest statements by mean time that the database's own roles ran ([`ours`]: its
+    /// owners, roles that are members of one or of `roll_reader`, roll's query roles) and roles
+    /// dropped since (roll's query roles are, after each query: "roll's query"). Read from
+    /// `pg_stat_statements` as roll's own SQL, since its text is shown only to the role that ran a
+    /// statement or to `pg_read_all_stats`, which no query role holds; never the superuser's or
+    /// any other role's, and never one that holds a password ([`shown`]). The extension's own
+    /// view, found through `pg_extension` (its schema may be the app's, which can't replace an
+    /// extension's member). A conflict when the database hasn't made it (`POST …/extensions`).
     pub async fn slow_queries(self: &Arc<Self>, endpoint_id: &str) -> Result<QueryResult> {
         let ep = self.endpoint_or_404(endpoint_id)?;
         let find = format!(
@@ -1001,18 +1001,46 @@ impl Control {
         };
         let schema = format!("\"{}\"", schema.replace('"', "\"\""));
         let sql = format!(
-            "{}SELECT CASE WHEN s.query ~* '\\mpassword\\M' THEN '[not shown: a statement that sets a password]' ELSE pg_catalog.left(s.query, 500) END AS query, \
+            "{}SELECT {} AS query, coalesce(u.rolname::text, 'roll''s query') AS role, \
              s.calls, pg_catalog.round(s.mean_exec_time::numeric, 2) AS mean_ms, pg_catalog.round(s.total_exec_time::numeric, 2) AS total_ms, s.rows, \
              pg_catalog.round((100.0 * s.shared_blks_hit / nullif(s.shared_blks_hit + s.shared_blks_read, 0))::numeric, 1) AS cache_hit_pct \
-             FROM {schema}.pg_stat_statements s JOIN pg_catalog.pg_roles u ON u.oid = s.userid \
+             FROM {schema}.pg_stat_statements s LEFT JOIN pg_catalog.pg_roles u ON u.oid = s.userid \
              WHERE s.dbid = (SELECT oid FROM pg_catalog.pg_database WHERE datname = pg_catalog.current_database()) AND s.query NOT LIKE '%pg_stat_statements%' \
-               AND (u.rolname LIKE 'roll\\_ro\\_%' OR u.rolname LIKE 'roll\\_wr\\_%' OR u.rolname IN ({})) \
+               AND (u.oid IS NULL OR {}) \
              ORDER BY s.mean_exec_time DESC LIMIT 20",
             crate::roles::NO_TRIGGERS,
-            crate::roles::OWNERS_SQL
+            shown("s.query", 500),
+            ours("u"),
         );
         let mut out = self.query(&ep.id, &sql, SqlAs::Internal).await?;
         Ok(out.pop().unwrap_or_default())
+    }
+
+    /// The database's client sessions now, blocked ones first (`sessions`), and its health
+    /// checks (`checks`), read as roll's own SQL: `pg_stat_activity` shows another role's
+    /// session to no query role (none holds `pg_read_all_stats`), so read-only SQL would see
+    /// every transaction but its own as none. Every session is there, with who, where, its
+    /// state, waits, blockers and times; its statement's text only for the database's own roles
+    /// ([`ours`]), never one that holds a password ([`shown`]): another role's (the superuser's)
+    /// says so.
+    pub async fn activity(self: &Arc<Self>, endpoint_id: &str) -> Result<(QueryResult, QueryResult)> {
+        let ep = self.endpoint_or_404(endpoint_id)?;
+        let sql = format!(
+            r#"{}SELECT a.pid, a.usename AS "user", a.application_name AS app, a.client_addr::text AS client, a.state,
+  a.wait_event_type || coalesce(':' || a.wait_event, '') AS waiting_on, pg_catalog.pg_blocking_pids(a.pid) AS blocked_by,
+  pg_catalog.round(EXTRACT(epoch FROM pg_catalog.now() - a.xact_start)::numeric, 1) AS transaction_s,
+  pg_catalog.round(EXTRACT(epoch FROM pg_catalog.now() - a.query_start)::numeric, 1) AS query_s,
+  CASE WHEN {} THEN {} ELSE '[not shown: another role''s statement]' END AS query
+FROM pg_catalog.pg_stat_activity a LEFT JOIN pg_catalog.pg_roles u ON u.oid = a.usesysid
+WHERE a.datname = pg_catalog.current_database() AND a.pid <> pg_catalog.pg_backend_pid() AND a.backend_type = 'client backend'
+ORDER BY pg_catalog.cardinality(pg_catalog.pg_blocking_pids(a.pid)) DESC, a.xact_start NULLS LAST; {HEALTH_SQL}"#,
+            crate::roles::NO_TRIGGERS,
+            ours("u"),
+            shown("a.query", 300),
+        );
+        let mut out = self.query(&ep.id, &sql, SqlAs::Internal).await?;
+        let checks = out.pop().unwrap_or_default();
+        Ok((out.pop().unwrap_or_default(), checks))
     }
 
     // ── decoy roles ──
@@ -1632,16 +1660,17 @@ async fn run_sql(addr: SocketAddr, password: &str, pg_version: u32, run: Run<'_>
             // An `ALTER … OWNER` waits on the app's open transactions, and the app's queries would
             // queue behind it: a second for each lock, ten for all of them, then the write goes on
             // without the moves (the next write tries again).
+            // `roll_reader`'s catch-up grants take no table's lock, but go under the same bounds.
             admin.batch_execute("SET lock_timeout = '1s'; SET statement_timeout = '10s'").await?;
-            let moved = admin.batch_execute(crate::roles::OWNER_MOVE_SQL).await;
-            admin.batch_execute("RESET lock_timeout; RESET statement_timeout").await?;
-            match moved {
-                Err(e) if matches!(e.code(), Some(c) if *c == tokio_postgres::error::SqlState::LOCK_NOT_AVAILABLE || *c == tokio_postgres::error::SqlState::QUERY_CANCELED) => {
-                    tracing::info!(error = %pg_error_text(&e), "a write went on without taking the superuser's objects");
+            for (step, what) in [(crate::roles::OWNER_MOVE_SQL, "taking the superuser's objects"), (crate::roles::READER_SQL, "granting roll_reader what's new")] {
+                match admin.batch_execute(step).await {
+                    Err(e) if matches!(e.code(), Some(c) if *c == tokio_postgres::error::SqlState::LOCK_NOT_AVAILABLE || *c == tokio_postgres::error::SqlState::QUERY_CANCELED) => {
+                        tracing::info!(error = %pg_error_text(&e), "a write went on without {what}");
+                    }
+                    done => done?,
                 }
-                moved => moved?,
             }
-            admin.batch_execute(crate::roles::READER_SQL).await?;
+            admin.batch_execute("RESET lock_timeout; RESET statement_timeout").await?;
         }
         let v16 = admin.query_one("SELECT current_setting('server_version_num')::int >= 160000", &[]).await?.get::<_, bool>(0);
         let mut sql = format!(
@@ -1660,9 +1689,12 @@ async fn run_sql(addr: SocketAddr, password: &str, pg_version: u32, run: Run<'_>
                 let quoted = format!("\"{}\"", o.replace('"', "\"\""));
                 sql.push_str(&format!(" GRANT {quoted} TO {role}{rights};"));
             }
-            // What it makes `roll_reader` reads, as what an owner makes.
-            for what in ["SELECT ON TABLES", "SELECT ON SEQUENCES", "USAGE ON SCHEMAS"] {
-                sql.push_str(&format!(" ALTER DEFAULT PRIVILEGES FOR ROLE {role} GRANT {what} TO roll_reader;"));
+            // What it makes `roll_reader` reads, as what an owner makes (once there is one: its
+            // first catch-up may have run out of time).
+            if admin.query_one("SELECT EXISTS (SELECT 1 FROM pg_catalog.pg_roles WHERE rolname = 'roll_reader')", &[]).await?.get::<_, bool>(0) {
+                for what in ["SELECT ON TABLES", "SELECT ON SEQUENCES", "USAGE ON SCHEMAS"] {
+                    sql.push_str(&format!(" ALTER DEFAULT PRIVILEGES FOR ROLE {role} GRANT {what} TO roll_reader;"));
+                }
             }
             if as_ == (SqlAs::Writer { may_drop: false }) {
                 sql.push_str(&format!(" GRANT roll_no_drop TO {role};"));
@@ -1673,11 +1705,11 @@ async fn run_sql(addr: SocketAddr, password: &str, pg_version: u32, run: Run<'_>
         sql.push_str(crate::roles::FORGET_PASSWORDS);
         admin.batch_execute(&sql).await?;
         let beyond = if ro {
-            format!("SELECT r.rolname FROM pg_catalog.pg_roles r WHERE r.rolname NOT IN ('{role}', 'roll_reader') AND pg_catalog.pg_has_role('{role}', r.oid, 'USAGE')")
+            format!("SELECT r.rolname FROM pg_catalog.pg_roles r WHERE r.rolname NOT IN ('{role}', 'roll_reader') AND pg_catalog.pg_has_role('{role}', r.oid, 'MEMBER')")
         } else {
             format!(
                 "SELECT r.rolname FROM pg_catalog.pg_roles r WHERE (r.rolsuper OR (r.rolname LIKE 'pg\\_%' AND r.rolname <> 'pg_database_owner')) \
-                 AND r.rolname <> '{role}' AND pg_catalog.pg_has_role('{role}', r.oid, 'USAGE')"
+                 AND r.rolname <> '{role}' AND pg_catalog.pg_has_role('{role}', r.oid, 'MEMBER')"
             )
         };
         Ok(admin.query(&beyond, &[]).await?.iter().map(|r| r.get::<_, String>(0)).collect::<Vec<_>>())
@@ -1733,6 +1765,67 @@ fn chrono_like_in(secs: u64) -> String {
     let y = yoe + era * 400 + i64::from(m <= 2);
     format!("{y:04}-{m:02}-{d:02} {:02}:{:02}:{:02}+00", rem / 3600, rem % 3600 / 60, rem % 60)
 }
+
+/// A statement's text (`col`, its first `n` characters) as roll shows another session's: never
+/// one that holds a password, as a word (`ALTER ROLE … PASSWORD`) or in a URI (`scheme://user:pw@host`).
+fn shown(col: &str, n: usize) -> String {
+    format!(
+        "CASE WHEN {col} ~* '\\mpassword\\M' OR {col} ~ '[[:alpha:]][[:alnum:]+.-]*://[^[:space:]/@]*:[^[:space:]/@]*@' \
+         THEN '[not shown: a statement that holds a password]' ELSE pg_catalog.left({col}, {n}) END"
+    )
+}
+
+/// Whether `u` (a `pg_roles` row, maybe null) is one of the database's own roles, whose
+/// statements roll shows: never a superuser; one of the owners ([`crate::roles::OWNERS_SQL`]),
+/// a role that is a member of one or of `roll_reader` (roll's query roles, roll secrets' link
+/// roles), or a query role.
+fn ours(u: &str) -> String {
+    format!(
+        "({u}.rolname LIKE 'roll\\_ro\\_%' OR {u}.rolname LIKE 'roll\\_wr\\_%' OR ({u}.oid IS NOT NULL AND NOT {u}.rolsuper AND EXISTS ( \
+           SELECT 1 FROM pg_catalog.pg_roles o WHERE (o.rolname = 'roll_reader' OR o.rolname IN ({})) AND pg_catalog.pg_has_role({u}.oid, o.oid, 'MEMBER'))))",
+        crate::roles::OWNERS_SQL
+    )
+}
+
+/// A database's health in one read (Neon's `inspect_database`), as roll's own SQL
+/// ([`Control::activity`]): every check's value, `ok` or `warn`, and what it means. Counts and
+/// ages only, never a statement.
+const HEALTH_SQL: &str = r#"SELECT name AS "check", value, status, detail FROM (
+  SELECT 1 AS n, 'cache hit rate' AS name, coalesce(round(100.0 * sum(blks_hit) / nullif(sum(blks_hit) + sum(blks_read), 0), 1)::text || '%', 'no reads yet') AS value,
+    CASE WHEN sum(blks_hit) + sum(blks_read) < 10000 OR 100.0 * sum(blks_hit) / (sum(blks_hit) + sum(blks_read)) >= 99 THEN 'ok' ELSE 'warn' END AS status,
+    'reads served from memory (judged from 10,000 reads on); under 99% the working set doesn''t fit (a bigger compute, or fewer scans: postgres_slow_queries)' AS detail
+  FROM pg_stat_database WHERE datname = current_database()
+  UNION ALL
+  SELECT 2, 'index hit rate', coalesce(round(100.0 * sum(idx_blks_hit) / nullif(sum(idx_blks_hit) + sum(idx_blks_read), 0), 1)::text || '%', 'no index reads yet'),
+    CASE WHEN coalesce(sum(idx_blks_hit) + sum(idx_blks_read), 0) < 10000 OR 100.0 * sum(idx_blks_hit) / (sum(idx_blks_hit) + sum(idx_blks_read)) >= 99 THEN 'ok' ELSE 'warn' END,
+    'index reads served from memory'
+  FROM pg_statio_user_indexes
+  UNION ALL
+  SELECT 3, 'dead rows', coalesce(string_agg(relname || ' ' || n_dead_tup || ' (' || round(100.0 * n_dead_tup / nullif(n_live_tup + n_dead_tup, 0)) || '%)', ', ' ORDER BY n_dead_tup DESC), 'none'),
+    CASE WHEN count(*) = 0 THEN 'ok' ELSE 'warn' END,
+    'tables with 10,000 or more dead rows and over 20% of them: bloat until vacuum reclaims it'
+  FROM (SELECT relname, n_dead_tup, n_live_tup FROM pg_stat_user_tables WHERE n_dead_tup >= 10000 AND n_dead_tup > 0.2 * (n_live_tup + n_dead_tup) ORDER BY n_dead_tup DESC LIMIT 5) d
+  UNION ALL
+  SELECT 4, 'oldest open transaction', coalesce(round(max(extract(epoch FROM now() - xact_start)))::text || ' s', 'none'),
+    CASE WHEN coalesce(max(extract(epoch FROM now() - xact_start)), 0) < 300 THEN 'ok' ELSE 'warn' END,
+    'a transaction open for minutes holds locks and keeps vacuum from cleaning up (postgres_activity shows whose)'
+  FROM pg_stat_activity WHERE datname = current_database() AND xact_start IS NOT NULL AND pid <> pg_backend_pid()
+  UNION ALL
+  SELECT 5, 'idle in transaction', count(*)::text, CASE WHEN count(*) = 0 THEN 'ok' ELSE 'warn' END,
+    'sessions that began a transaction and went quiet: they hold their locks'
+  FROM pg_stat_activity WHERE datname = current_database() AND state LIKE 'idle in transaction%'
+  UNION ALL
+  SELECT 6, 'connections', count(*)::text || ' of ' || current_setting('max_connections'),
+    CASE WHEN count(*) < 0.8 * current_setting('max_connections')::int THEN 'ok' ELSE 'warn' END,
+    'client connections against the limit (a pooler, or fewer idle connections)'
+  FROM pg_stat_activity WHERE backend_type = 'client backend'
+  UNION ALL
+  SELECT 7, 'transaction id age', age(datfrozenxid)::text, CASE WHEN age(datfrozenxid) < 500000000 THEN 'ok' ELSE 'warn' END,
+    'past about 2 billion Postgres stops taking writes; vacuum freezes old rows'
+  FROM pg_database WHERE datname = current_database()
+  UNION ALL
+  SELECT 8, 'database size', pg_size_pretty(pg_database_size(current_database())), 'ok', ''
+) checks ORDER BY n"#;
 
 fn pg_error_text(e: &tokio_postgres::Error) -> String {
     match e.as_db_error() {

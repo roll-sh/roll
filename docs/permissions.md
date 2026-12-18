@@ -604,17 +604,27 @@ first, so they can't hide what runs, and anything that makes or changes credenti
       in the app's schemas (`roles::OWNER_MOVE_SQL`), each `ALTER … OWNER` waiting a second at most
       for the app's locks and ten seconds for all of them: past that the write goes on without
       the moves, so the app's queries never queue behind them.
-    - **`postgres_slow_queries`** is `GET /v1/endpoints/{id}/slow-queries` (`read`): roll's own
-      SQL reads `pg_stat_statements` (the extension's own view) for the statements the
-      database's own roles ran (its owners and roll's query roles), with their text, since a
-      role without `pg_read_all_stats` sees only its own; never the superuser's or another
-      role's, and never one that sets a password.
+    - **`postgres_slow_queries`** is `GET /v1/endpoints/{id}/slow-queries`, and
+      `postgres_activity` and `postgres_health_checks` are `GET /v1/endpoints/{id}/activity`
+      (`read`): roll's own SQL reads `pg_stat_statements` (the extension's own view) and
+      `pg_stat_activity`, since a role without `pg_read_all_stats` sees only its own statements
+      and sessions (the health checks' open transactions would all read as none). Every session
+      is there, with its state, waits and blockers; a statement's text only for the database's
+      own roles (its owners, a role that is a member of one or of `roll_reader`, roll's query
+      roles, and for slow queries a role dropped since: "roll's query"), never the superuser's
+      or another role's, and never one holding a password (the word, or a URI's
+      `user:password@`).
+    - **Row security filters direct reads.** A view runs its query as its owner unless it's
+      `security_invoker`, so a view an owner made shows `roll_reader` the rows the owner sees
+      (all of them, unless the table forces row security): row security filters what read-only
+      SQL reads from a table, not from such a view.
 
     `crates/pg-control/tests/e2e.rs` (`read_only_and_write_sql_read_no_credentials`) checks it:
     a subscription's and a user mapping's passwords, `pg_authid`'s verifiers and another role's
     statement in `pg_stat_activity`, directly, through an owner's shadowing function and through
     an owner that holds `pg_read_all_data`; no predefined role in either query role; a read that
     can't end the app's session, isn't held up by its lock, and is filtered by row-level security.
+    `slow_queries_and_activity_are_the_databases_own_roles` checks the two routes.
   - **A grant that may only read is told how to read** (decided 2026-12-05, gap review 8): SQL sent
     without `read_only` from a grant that may `read` the endpoint but not `write` it is refused
     with what would pass instead: the message names `roll db sql --read-only`, the
