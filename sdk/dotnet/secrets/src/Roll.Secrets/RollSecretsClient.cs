@@ -226,7 +226,7 @@ public sealed class RollSecretsClient : IDisposable
             using var res = await _http.SendAsync(req, HttpCompletionOption.ResponseHeadersRead, cts.Token).ConfigureAwait(false);
             if (res.Headers.TryGetValues("X-Roll-Seq", out var seqs))
             {
-                Saw(seqs.First());
+                Saw(seqs.First(), !res.Headers.Contains("X-Roll-Region"));
             }
             if ((int)res.StatusCode is 301 or 302 or 303 or 307 or 308)
             {
@@ -270,17 +270,25 @@ public sealed class RollSecretsClient : IDisposable
     }
 
     /// <summary>
-    /// Keeps an answer's X-Roll-Seq when it's newer: one decimal number of 1 to 20 digits (at most
-    /// 2^64 - 1), as rolld takes it back; anything else is ignored.
+    /// How far behind the kept X-Roll-Seq the home's answer may be (a minute of beats; a home node's
+    /// answer may trail another's by a beat or two): further back, its beacon went back.
     /// </summary>
-    private void Saw(string h)
+    private const ulong SeqBack = 60;
+
+    /// <summary>
+    /// Keeps an answer's X-Roll-Seq when it's newer: one decimal number of 1 to 20 digits (at most
+    /// 2^64 - 1), as rolld takes it back; anything else is ignored. The home's answer (<paramref
+    /// name="home"/>: no X-Roll-Region) much further back replaces it: the home's beacon went back
+    /// (a restore, a reset), and the kept one would send every read home.
+    /// </summary>
+    private void Saw(string h, bool home)
     {
         if (h.Length is 0 or > 20 || !h.All(char.IsAsciiDigit)
             || !ulong.TryParse(h, System.Globalization.NumberStyles.None, System.Globalization.CultureInfo.InvariantCulture, out ulong n))
         {
             return;
         }
-        for (ulong old = Interlocked.Read(ref _seq); n > old;)
+        for (ulong old = Interlocked.Read(ref _seq); n > old || (home && n < old && old - n > SeqBack);)
         {
             ulong was = Interlocked.CompareExchange(ref _seq, n, old);
             if (was == old)
