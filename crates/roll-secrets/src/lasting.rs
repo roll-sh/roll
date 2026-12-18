@@ -2,7 +2,8 @@
 //! access"): every registration that reads it later as its maker, where that maker is a person or a
 //! token of theirs. Syncs, workload identities whose rule reveals there or that log a gateway in
 //! (with who may log in as each), keys bound to hosts, folders shared with other projects, the
-//! project's gateways, and its backup schedule. Each is listed with the lasting approval it was
+//! project's gateways, its backup schedule, and the values and folders of the project's other
+//! environments that reference or import it (`crate::gated_links`). Each is listed with the lasting approval it was
 //! made under, or none: made before approved reveals were turned on there, or while they were off. Turning the protection on
 //! revokes nothing (but pauses a person's backup schedule), so this list is what its approvers
 //! review. They act on a row through that registration's own route (pause a sync, disable an
@@ -97,7 +98,9 @@ impl Lasted {
 pub struct LastingAccess {
     /// Which one: a sync's, an identity's or a gateway's id; the key's secret id (hosts: its route
     /// takes `lasting.paths[0]` and `lasting.name`); `<project>:<folder>` (export: the project
-    /// it's shared with is `lasting.to`); roll previews' rule (preview: `lasting.name` too).
+    /// it's shared with is `lasting.to`); roll previews' rule (preview: `lasting.name` too); a
+    /// link's `lnk_…` (value-reference: the key `lasting.name` in the folder `lasting.to`,
+    /// `<environment>:<folder>`, references it; import: that folder imports it).
     pub id: String,
     /// What it is, as a lasting request names it: its kind, name, folders and keys, and where the
     /// values go (a sync's target by host, the hosts, the project) or what it may do.
@@ -106,7 +109,8 @@ pub struct LastingAccess {
     pub what: String,
     /// Who made it: `usr_…` or a token of theirs (`token:<id>`).
     pub maker: String,
-    /// The person it reads as (`usr_…`).
+    /// The person it reads as (`usr_…`); empty for a reference or an import a person didn't
+    /// write (the operator, a token with no person, an import set where nobody had to decide it).
     pub person: String,
     pub made_at: i64,
     /// The lasting approval (a reveal request's id) it was made under; absent: made before
@@ -190,13 +194,19 @@ impl Secrets {
         let mut out = vec![];
         for f in found {
             if !makers.contains_key(&f.by) {
-                let person = match self.maker(&f.by)? {
-                    Origin::Person(p) => Some(p),
-                    Origin::Operator | Origin::Gone => None,
+                let person = match f.by.as_str() {
+                    "" => None,
+                    by => match self.maker(by)? {
+                        Origin::Person(p) => Some(p),
+                        Origin::Operator | Origin::Gone => None,
+                    },
                 };
                 makers.insert(f.by.clone(), person);
             }
-            let Some(person) = makers[&f.by].clone() else { continue };
+            // A link from another environment is read by everyone who reads it, whoever wrote it:
+            // listed whatever its maker (`person` empty when it isn't a person's).
+            let link = [crate::gated_links::VALUE_REFERENCE, crate::gated_links::IMPORT].contains(&f.lasting.registration.as_str());
+            let Some(person) = makers[&f.by].clone().or_else(|| link.then(String::new)) else { continue };
             let approval = f.approval.clone().or_else(|| approvals.get(&(f.lasting.registration.clone(), f.id.clone())).cloned());
             out.push(LastingAccess { what: f.lasting.what(), id: f.id, lasting: f.lasting, maker: f.by, person, made_at: f.made_at, approval, active: f.active, problem: f.problem });
         }
@@ -269,6 +279,12 @@ impl Secrets {
             let Ok(lasting) = serde_json::from_str::<Lasting>(&lasting) else { continue };
             out.push(Found { id, lasting, by, made_at, active: true, approval: None, problem: None });
         }
+        // Values and folders of the project's other environments that reference or import it
+        // (gated_links.rs): stopped by changing the value (`lasting.name` its key, in
+        // `lasting.to`'s folder) or removing the import.
+        for (id, lasting, by, made_at) in crate::gated_links::into(c, env, LIST_MAX)? {
+            out.push(Found { id, lasting, by, made_at, active: true, approval: None, problem: None });
+        }
         // Promotes out of it, each under its own approval, used once: what happened, not what reads.
         let promotes: Vec<(String, String, String, i64)> = c.query(
             "SELECT id, lasting, requested_by, used_at FROM reveal_requests WHERE env_id = ? AND kind = 'lasting' AND state = 'used' AND used_at IS NOT NULL AND lasting LIKE '%\"registration\":\"promote\"%' ORDER BY used_at DESC LIMIT ?",
@@ -336,7 +352,7 @@ impl Secrets {
             let mut raced = Vec::new();
             for (r, must) in asked.iter().map(|r| (r, true)).chain(passing.iter().map(|r| (*r, false))) {
                 let lasted = match caller.reveal_gate() {
-                    Some(g) => g.lasting_used_in(c, caller, project, &r.lasting(), now),
+                    Some(g) => g.lasting_in(c, caller, project, &r.lasting(), now),
                     None => Ok(Lasted::default()),
                 };
                 match lasted {
