@@ -1470,7 +1470,7 @@ async fn bot_tools_map_onto_their_routes() {
     let turn_token = a.code.mint_turn_token(said["id"].as_str().unwrap(), i64::MAX).unwrap();
     let mut rev = Client::new(&a, Some(turn_token.as_str()));
     rev.initialize("2025-11-25").await;
-    let listed = rev.tool_err("list_github_repos", json!({ "owner": "ada", "bot": "rev", "query": "app" })).await;
+    let listed = rev.tool_err("list_github_repos", json!({ "owner": "ada", "bot": "rev", "query": "octo/hello" })).await;
     assert!(listed.contains("not found: GitHub authorization"), "{listed}");
     let asked = rev.tool_err("import_github_repo", json!({ "owner": "ada", "bot": "rev", "repo": "octo/hello", "installation_id": 7 })).await;
     assert!(asked.contains("not found: GitHub authorization"), "{asked}");

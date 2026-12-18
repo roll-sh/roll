@@ -468,19 +468,25 @@ export type RequestKind = "question" | "approval" | "plan" | "approve_run" | "ac
  * (`githubInstall` for `install`) from the person's browser, `returnTo` the bot's chat; coming back
  * answers the card and wakes the bot. Its options ("done", "decline") answer it from the chat for a
  * sign-in made elsewhere. `import` (kind `approval`): Import / Decline imports and gives the bot
- * access on one yes; `answer.github` is what happened.
+ * access on one yes, with the visibility shown; `answer.github` is what happened. `pick`: an org's
+ * bot asks the person to pick one of their own repositories. Only the card's person answers it, in
+ * their own signed-in session (§8.7 has the whole contract).
  */
 export interface GithubCard {
-  action: "connect" | "install" | "import";
+  /** `pick` (an org's bot): the person picks one of their own repositories in the dashboard and
+   * answers `{option: "pick", text: "owner/name"}`; the bot never sees their list (§8.7). */
+  action: "connect" | "install" | "import" | "pick";
   reason: "not_connected" | "expired" | "install" | null;
   /** Whose sign-in: the person's own owner, the authorize call's `owner`. */
   owner: string;
   /** The GitHub repository, "owner/name". */
   repo: string | null;
   install_url?: string | null;
-  into?: string;
+  into?: string | null;
   name?: string;
   level?: "read" | "write";
+  /** An import's visibility, as the yes will make it: show it on the card. */
+  visibility?: "private" | "public";
 }
 export interface BotRequest {
   id: string;
@@ -520,7 +526,8 @@ export interface BotRequest {
     /** A placement card's outcome: what was made (`{repo: "owner/name"}`), or why nothing was. */
     place?: { made: { repo?: string } | null } | { error: string; code: string | null } | null;
     /** An import's outcome (§4.6). */
-    github?: { repo: string; level: "read" | "write"; import?: RepoImport | null } | { error: string };
+    /** `request`: a new connect card when the sign-in died before the yes. */
+    github?: { repo: string; level: "read" | "write"; import?: RepoImport | null } | { error: string; code?: string | null; request?: string | null };
   } | null;
   answered_by: string | null;
   deadline: number | null;
