@@ -6144,7 +6144,7 @@ impl Scan {
                 pushed = false;
             }
             if gathered {
-                self.ungather(i)?;
+                self.ungather::<C>(i)?;
                 continue;
             }
             // (The other source's head the run stopped at: a newer version or a new key, taken
@@ -6510,8 +6510,9 @@ impl Scan {
 
     /// After a run with the overlay list (`gather`): each source past its entries the run took
     /// or passed (a file's at the position its block was read to, when it took all it read),
-    /// and the sources ranked again.
-    fn ungather(&mut self, i: usize) -> Result<()> {
+    /// and the sources ranked again. `C`: by their heads' keys (`head_key`: a column block's row
+    /// not made, as `position::<true>` ranks them).
+    fn ungather<const C: bool>(&mut self, i: usize) -> Result<()> {
         let m = &mut self.merge;
         let (list, peeked) = {
             let o = self.ov.as_ref().expect("a list");
@@ -6553,16 +6554,23 @@ impl Scan {
         });
         for j in out {
             m.sources[j].fill()?;
-            if let Some((k, _)) = m.sources[j].head() {
-                let at = rank_of::<false>(&m.sources, &m.rank, k);
+            let k = match C {
+                true => m.sources[j].head_key(),
+                false => m.sources[j].head().map(|(k, _)| k),
+            };
+            if let Some(k) = k {
+                let at = rank_of::<C>(&m.sources, &m.rank, k);
                 m.rank.insert(at, j);
             }
         }
         m.bound.clear();
         m.bounded = m.rank.len() > 1;
         if m.bounded {
-            let (b, _) = m.sources[m.rank[1]].head().expect("a ranked head");
-            m.bound.extend_from_slice(b);
+            let b = match C {
+                true => m.sources[m.rank[1]].head_key(),
+                false => m.sources[m.rank[1]].head().map(|(k, _)| k),
+            };
+            m.bound.extend_from_slice(b.expect("a ranked head"));
         }
         m.cur = m.rank.first().copied();
         Ok(())
@@ -10186,9 +10194,13 @@ mod tests {
             w.into_iter().map(|i| (key(i), Some(row(i, g)))).collect()
         };
         let took = COL_RUN_WITH_OV.load(Ordering::Relaxed);
-        // The memtable over the blocks: one row in five, and every block's first and last.
+        // (The cut range ends inside a block, past its first row.)
+        assert!(!ends.contains(&(n - 23)), "the cut range's end at a block's first row");
+        // The memtable over the first half of the blocks: one row in five, and every block's first
+        // and last. (The cut range ends in a block no entry of the list is in: its run stops at
+        // the list's limit, past which the merge has the range's end.)
         let ends2 = ends.clone();
-        s.commit(updates(&|i| i % 5 == 2 || ends2.contains(&i), 1), |_| Ok(())).unwrap();
+        s.commit(updates(&|i| i < n / 2 && (i % 5 == 2 || ends2.contains(&i)), 1), |_| Ok(())).unwrap();
         check("the memtable over the blocks", s.visible_ts());
         check("the memtable over the blocks, the snapshot before", t0);
         assert!(COL_RUN_WITH_OV.load(Ordering::Relaxed) > took, "no column-block run took the list's rows");
