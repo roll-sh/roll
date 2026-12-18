@@ -241,13 +241,13 @@ fn split<'a>(rows: &'a [&'a [u8]]) -> Option<Split<'a>> {
         }
         let mut p = 1;
         let mut h = [0u64; 3];
-        h[0] = get_varint(v, &mut p).ok()?;
+        h[0] = shortest_varint(v, &mut p)?;
         if tid {
-            h[1] = get_varint(v, &mut p).ok()?;
-            h[2] = get_varint(v, &mut p).ok()?;
+            h[1] = shortest_varint(v, &mut p)?;
+            h[2] = shortest_varint(v, &mut p)?;
         }
         hdr.push(h);
-        let c = get_varint(v, &mut p).ok()? as usize;
+        let c = shortest_varint(v, &mut p)? as usize;
         if ncols.is_none() {
             spans.resize(n * c, (0, 0));
             tags.resize(n * c, 0);
@@ -293,6 +293,16 @@ fn split<'a>(rows: &'a [&'a [u8]]) -> Option<Split<'a>> {
         }
     }
     Some(Split { rows, tid, hdr, spans, tags, ncols: ncols.unwrap_or(0) })
+}
+
+/// `get_varint` of a number written as `put_varint` writes it (shortest, under 2^63), the form
+/// `rows_into` writes a row's header numbers back in. None: any other (a longer form of the
+/// number: the rows are no section, `encode_in`).
+#[inline(always)]
+fn shortest_varint(v: &[u8], p: &mut usize) -> Option<u64> {
+    let s = *p;
+    let x = get_varint(v, p).ok()?;
+    (*p - s == varint_len(x) && x >> 63 == 0).then_some(x)
 }
 
 fn put_ints(dir: &mut Vec<u8>, pay: &mut Vec<u8>, vals: impl Iterator<Item = u64> + Clone) {
@@ -651,11 +661,98 @@ fn encode_in(rows: &[&[u8]], keys: &[&[u8]], whole: Option<&[u8]>, vbase: usize,
     out.extend_from_slice(&pay);
     out.extend_from_slice(&[0; 8]);
     out.extend_from_slice(&(vbase as u32).to_le_bytes());
-    // (Checked: every row made back from the section is the row it was, all of them a column
-    // at a time (`rows_into`), and every key the key column's at its row, the keys ascending
-    // there: so a seek finds each where it is.)
+    // (Every value is taken in the form its column's layout writes back, or as its bytes: the
+    // header's numbers shortest (`shortest_varint`), a fixed-width value of its width
+    // (`fixed_into`), a numeric's shortest parts (`num_parts`), a string's length shortest
+    // (`str_body`), a NULL or boolean its tag alone (`cols::skip`'s), and a raw column's bytes as
+    // they are; so every row made back from the section is the row it was. Release builds check
+    // the section where a layout's mistake would show at its cheapest: its directory read back,
+    // every row's header and length as the section gives them (`lens_back`: a row's readers take
+    // its place in a block from its length) and the rows of a sample made back (`sampled_back`: the first, every
+    // 64th, the last). Debug builds make every row back (`made_back`): every test that writes a
+    // column block checks the encoder so. Making every block's rows back in release builds too
+    // was about a third of the encoder, 2% of a TPC-H load (HANDOFF "Storage format 5: the
+    // encoder's round trip of every row in debug builds").)
     let Some(d) = ColDir::parse(out, vbase, out.len()) else { return false };
-    let same = CHECK.with(|c| {
+    if !lens_back(&d, out, rows) || !sampled_back(&d, out, rows) {
+        return false;
+    }
+    debug_assert!(made_back(&d, out, rows, whole), "a column block's rows made back unlike the rows encoded");
+    if kc.is_some() && !d.keys_are(out, keys) {
+        return false;
+    }
+    true
+}
+
+/// Whether section `d` (in `out`) gives every row of `rows` its header and its length, and
+/// their sum as its `vlen`: each row's header as `rows_into` writes it (against the row's first
+/// bytes) and its columns' values' lengths as `rows_into` sizes them, no value made.
+/// `encode_in`'s release check, with `sampled_back`.
+#[cold]
+#[inline(never)]
+fn lens_back(d: &ColDir, out: &[u8], rows: &[&[u8]]) -> bool {
+    let n = rows.len();
+    if d.n as usize != n || d.vlen as usize != rows.iter().map(|r| r.len()).sum::<usize>() {
+        return false;
+    }
+    CHECK.with(|c| {
+        let (all, _, lens) = &mut *c.borrow_mut();
+        if all.len() < n {
+            all.extend(all.len() as u32..n as u32);
+        }
+        // (Each row's header as `rows_into` writes it, against the row's first bytes: its tag,
+        // xmin, TID and column count.)
+        let first = if d.tid { ROW_HEADER_TID } else { ROW_HEADER };
+        let mut h = [0u8; 48];
+        lens.clear();
+        for (r, row) in rows.iter().enumerate() {
+            h[0] = first;
+            let mut p = 1;
+            varint_at(&mut h, &mut p, d.xmin.get(out, r));
+            if d.tid {
+                varint_at(&mut h, &mut p, d.tb.get(out, r));
+                varint_at(&mut h, &mut p, d.to.get(out, r));
+            }
+            varint_at(&mut h, &mut p, d.ncols as u64);
+            if row.get(..p) != Some(&h[..p]) {
+                return false;
+            }
+            lens.push(p);
+        }
+        for c in 0..d.ncols as usize {
+            d.col_lens(out, c, &all[..n], lens);
+        }
+        lens.iter().zip(rows).all(|(&l, r)| l == r.len())
+    })
+}
+
+/// Whether the rows of a sample of section `d` (in `out`), the first, every 64th and the last,
+/// made back are those rows of `rows`. `encode_in`'s release check, with `lens_back`.
+#[cold]
+#[inline(never)]
+fn sampled_back(d: &ColDir, out: &[u8], rows: &[&[u8]]) -> bool {
+    let n = rows.len();
+    let pick: smallvec::SmallVec<[u32; 8]> = (0..n).step_by(64).chain((n % 64 != 1).then_some(n - 1)).map(|r| r as u32).collect();
+    CHECK.with(|c| {
+        let (_, buf, ends) = &mut *c.borrow_mut();
+        buf.clear();
+        ends.clear();
+        d.rows_into(out, &pick, None, buf, ends);
+        let same = pick.iter().zip(&*ends).scan(0, |a, (&r, &e)| Some((r, std::mem::replace(a, e), e))).all(|(r, a, e)| buf[a..e] == *rows[r as usize]);
+        if buf.capacity() > CHECK_KEEP {
+            *buf = Vec::new();
+        }
+        same
+    })
+}
+
+/// Whether every row made back from the section `d` (in `out`) is the row it was (`rows`, one
+/// after another in `whole` when given): all of them a column at a time (`rows_into`), in the
+/// thread's buffers (`CHECK`). `encode_in`'s debug check.
+fn made_back(d: &ColDir, out: &[u8], rows: &[&[u8]], whole: Option<&[u8]>) -> bool {
+    let n = rows.len();
+    let vlen: usize = rows.iter().map(|r| r.len()).sum();
+    CHECK.with(|c| {
         // (The row numbers, the rows made and their ends: kept from block to block.)
         let (all, buf, ends) = &mut *c.borrow_mut();
         if all.len() < n {
@@ -677,14 +774,7 @@ fn encode_in(rows: &[&[u8]], keys: &[&[u8]], whole: Option<&[u8]>, vbase: usize,
             *buf = Vec::new();
         }
         same
-    });
-    if !same {
-        return false;
-    }
-    if kc.is_some() && !d.keys_are(out, keys) {
-        return false;
-    }
-    true
+    })
 }
 
 /// The bytes a numeric of scale `scale` and unscaled value `v` takes at offset `off` of a heap
@@ -1803,6 +1893,227 @@ mod tests {
                 assert_eq!(num_parts(&w), None, "{x}");
             }
         }
+    }
+
+    /// Rows with a number or value written longer than the form a section writes it back in: a
+    /// header number (xmin, a TID's block or offset) or the column count make no section; a
+    /// string's length or a numeric's bytes are kept as the column's bytes (a raw column). Either
+    /// way no row comes back changed (release builds don't make the rows back to check).
+    #[test]
+    fn rows_in_longer_forms_come_back_as_they_were() {
+        let num = |s: &str| Value::numeric(Numeric::parse_pg(s).unwrap());
+        let val = |v: Value| row::encode_row(&[v])[1..].to_vec();
+        let vals = |i: u8| vec![val(Value::Int4(i as i32)), val(Value::Text(format!("t{i}").into())), val(num(&format!("{i}.5")))];
+        let make = |hdr: &[u8], ncols: &[u8], vs: &[Vec<u8>]| -> Vec<u8> { [hdr, ncols, &vs.concat()].concat() };
+        let back = |rows: &[Vec<u8>]| -> bool {
+            let refs: Vec<&[u8]> = rows.iter().map(|v| v.as_slice()).collect();
+            let mut out = Vec::new();
+            if !encode(&refs, 0, &mut out) {
+                assert!(out.is_empty());
+                return false;
+            }
+            let d = ColDir::parse(&out, 0, out.len()).unwrap();
+            assert_eq!(d.rows(&out), rows.concat());
+            true
+        };
+        for tid in [false, true] {
+            // (A TID's block and offset as `stored` writes them from the xmin.)
+            let hdr = |i: u8| if tid { vec![ROW_HEADER_TID, 5 + i, (5 + i) / 3, 5 + i] } else { vec![ROW_HEADER, 5 + i] };
+            let rows: Vec<Vec<u8>> = (0..8).map(|i| make(&hdr(i), &[3], &vals(i))).collect();
+            let i = 3u8;
+            assert_eq!(rows[i as usize], stored(&[Value::Int4(3), Value::Text("t3".into()), num("3.5")], tid, 8));
+            assert!(back(&rows));
+            let with = |r: Vec<u8>| {
+                let mut rs = rows.clone();
+                rs[i as usize] = r;
+                rs
+            };
+            // (Header numbers and the column count two bytes long.)
+            let mut longer = vec![[hdr(i)[0], 0x80 | (5 + i), 0x00].as_slice(), &hdr(i)[2..]].concat();
+            assert!(!back(&with(make(&longer, &[3], &vals(i)))), "xmin tid {tid}");
+            if tid {
+                longer = vec![ROW_HEADER_TID, 5 + i, 0x81, 0x00, 2];
+                assert!(!back(&with(make(&longer, &[3], &vals(i)))), "TID block");
+                longer = vec![ROW_HEADER_TID, 5 + i, 1, 0x82, 0x00];
+                assert!(!back(&with(make(&longer, &[3], &vals(i)))), "TID offset");
+            }
+            assert!(!back(&with(make(&hdr(i), &[0x83, 0x00], &vals(i)))), "column count tid {tid}");
+            // (A row of the other header among them, `[FE, 8, 3, 0, 1, int4]`: also the bytes of a
+            // row without a TID of three columns, NULL, false and an int4.)
+            if !tid {
+                let rs: Vec<Vec<u8>> = (0..8u8).map(|j| make(&hdr(j), &[3], &[vec![tag::NULL], vec![tag::FALSE], val(Value::Int4(j as i32))])).collect();
+                assert!(back(&rs));
+                let mut mixed = rs.clone();
+                mixed[3] = [vec![ROW_HEADER_TID, 8, 3, 0, 1], val(Value::Int4(9))].concat();
+                assert!(!back(&mixed), "rows with and without TIDs");
+            }
+            // (A string's length in two bytes; a numeric's unscaled value in two.)
+            let mut vs = vals(i);
+            vs[1] = vec![tag::TEXT, 0x82, 0x00, b't', b'3'];
+            assert!(back(&with(make(&hdr(i), &[3], &vs))), "string tid {tid}");
+            let mut vs = vals(i);
+            assert_eq!(vs[2], vec![tag::NUMERIC, 1, 1, 35]);
+            vs[2] = vec![tag::NUMERIC, 1, 2, 35, 0];
+            assert!(back(&with(make(&hdr(i), &[3], &vs))), "numeric tid {tid}");
+        }
+    }
+
+    /// Every block of rows the encoder takes comes back from its section byte for byte, and it
+    /// takes exactly the blocks whose header numbers are under 2^63. 3,000 random blocks (a fixed
+    /// seed), both entry points (`encode`, and `encode_lens`, a compaction's), columns of every
+    /// layout and the values at their edges: NULLs (none, some, all), empty strings, strings of
+    /// 127 / 128 bytes and of 70,000, few distinct strings (a dictionary) and all distinct,
+    /// numerics NaN / ±Infinity / zero / of up to 40 digits and of one scale or several, fixed
+    /// widths at their limits and NaN floats, booleans, columns of mixed types (char, interval,
+    /// timetz, macaddr, tid among them); xmin and a TID's block and offset at every varint
+    /// length's edge up to u64::MAX. This, not a round trip of every block, is what checks the
+    /// encoder in release builds (`made_back` runs in debug builds alone).
+    #[test]
+    fn random_blocks_come_back_or_stay_rows() {
+        struct Rng(u64);
+        impl Rng {
+            fn next(&mut self) -> u64 {
+                // (splitmix64.)
+                self.0 = self.0.wrapping_add(0x9E37_79B9_7F4A_7C15);
+                let mut z = self.0;
+                z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+                z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+                z ^ (z >> 31)
+            }
+            fn below(&mut self, n: u64) -> u64 {
+                self.next() % n
+            }
+            fn pick<T: Clone>(&mut self, xs: &[T]) -> T {
+                xs[self.below(xs.len() as u64) as usize].clone()
+            }
+        }
+        let mut g = Rng(0x0356_5EED);
+        // (Each varint length's edges below 2^63.)
+        let edges: Vec<u64> = [0u64, 1, 127, 128, (1 << 14) - 1, 1 << 14, (1 << 21) - 1, 1 << 21, (1 << 28) - 1, 1 << 28, 1 << 35, 1 << 42, 1 << 49, (1 << 56) - 1, 1 << 56, (1 << 63) - 1].to_vec();
+        let text = |g: &mut Rng| -> String {
+            let len = match g.below(400) {
+                0 => 70_000,
+                1..=40 => 0,
+                41..=80 => g.pick(&[1, 7, 8, 9, 127, 128, 129, 255, 256]),
+                _ => g.below(300) as usize,
+            };
+            (0..len).map(|_| (b'a' + g.below(26) as u8) as char).collect()
+        };
+        let numeric = |g: &mut Rng, scale: u32| -> Value {
+            let n = match g.below(30) {
+                0 => Numeric::NaN,
+                1 => Numeric::PosInf,
+                2 => Numeric::NegInf,
+                3 => Numeric::parse_pg(&format!("0.{}", "0".repeat(scale as usize))).unwrap(),
+                _ => {
+                    let most = if g.below(4) == 0 { 40 } else { 12 };
+                    let digits = 1 + g.below(most) as usize;
+                    let mut d: String = (0..digits).map(|_| (b'0' + g.below(10) as u8) as char).collect();
+                    let sc = (scale as usize).min(digits);
+                    if sc > 0 {
+                        d.insert(digits - sc, '.');
+                    }
+                    let sign = if g.below(3) == 0 { "-" } else { "" };
+                    Numeric::parse_pg(&format!("{sign}{d}")).unwrap()
+                }
+            };
+            Value::numeric(n)
+        };
+        let mut sections = 0;
+        for case in 0..3000u32 {
+            let most = if g.below(8) == 0 { 300 } else { 40 };
+            let n = 1 + g.below(most) as usize;
+            let ncols = 1 + g.below(12) as usize;
+            let tid = g.below(2) == 0;
+            // (One block in 20 has a header number of 2^63 or more: no section.)
+            let huge = g.below(20) == 0;
+            let kinds: Vec<(u64, u64, u32, Vec<String>)> = (0..ncols)
+                .map(|_| {
+                    let pool: Vec<String> = (0..1 + g.below(40)).map(|_| text(&mut g)).collect();
+                    (g.below(15), g.pick(&[0, 0, 10, 50, 100]), g.below(9) as u32, pool)
+                })
+                .collect();
+            let value = |g: &mut Rng, kind: u64, scale: u32, pool: &[String]| -> Value {
+                let (x, y, z) = (g.next(), g.next(), g.next());
+                match kind {
+                    0 => Value::Int2(g.pick(&[i16::MIN, -1, 0, 1, i16::MAX, x as i16])),
+                    1 => Value::Int4(g.pick(&[i32::MIN, -1, 0, 1, i32::MAX, x as i32])),
+                    2 => Value::Int8(g.pick(&[i64::MIN, -1, 0, 1, i64::MAX, x as i64])),
+                    3 => Value::Float4(g.pick(&[f32::NAN, f32::INFINITY, f32::NEG_INFINITY, -0.0, f32::from_bits(x as u32)])),
+                    4 => Value::Float8(g.pick(&[f64::NAN, f64::INFINITY, -0.0, f64::from_bits(x)])),
+                    5 => Value::Date(x as i32),
+                    6 => g.pick(&[Value::Timestamp(x as i64), Value::Timestamptz(y as i64), Value::Time(z as i64 & 0xFF_FFFF_FFFF)]),
+                    7 => g.pick(&[Value::Oid(x as u32), Value::Money(y as i64), Value::PgLsn(z), Value::Xid8(x ^ y)]),
+                    8 => {
+                        let sc = if g.below(5) == 0 { g.below(9) as u32 } else { scale };
+                        numeric(g, sc)
+                    }
+                    9 => Value::Text(g.pick(pool).into()),
+                    10 => Value::Text(text(g).into()),
+                    11 => Value::Bytea(text(g).into_bytes().into()),
+                    12 => Value::Bool(g.below(2) == 0),
+                    13 => Value::Null,
+                    _ => match g.below(8) {
+                        0 => Value::Char(x as u8),
+                        1 => Value::Interval(crate::types::Interval { months: x as i32, days: y as i32, micros: z as i64 }),
+                        2 => Value::Timetz(x as i64 & 0xFF_FFFF_FFFF, (y % 100_000) as i32 - 50_000),
+                        3 => Value::Macaddr(x.to_le_bytes()[..6].try_into().unwrap()),
+                        4 => Value::Tid(x as u32, y as u16),
+                        5 => Value::Text(text(g).into()),
+                        6 => {
+                            let sc = g.below(9) as u32;
+                            numeric(g, sc)
+                        }
+                        _ => Value::Int4(x as i32),
+                    },
+                }
+            };
+            let num = |g: &mut Rng| {
+                if g.below(10) == 0 {
+                    return g.pick(&edges);
+                }
+                let bits = g.below(40);
+                g.below(1 << bits)
+            };
+            let mut rows: Vec<Vec<u8>> = Vec::with_capacity(n);
+            let big_row = g.below(n as u64) as usize;
+            for r in 0..n {
+                let mut b = vec![if tid { ROW_HEADER_TID } else { ROW_HEADER }];
+                let mut h = [num(&mut g), num(&mut g), num(&mut g)];
+                if huge && r == big_row {
+                    h[g.below(if tid { 3 } else { 1 }) as usize] = g.pick(&[1u64 << 63, u64::MAX]);
+                }
+                for x in &h[..if tid { 3 } else { 1 }] {
+                    put_varint(&mut b, *x);
+                }
+                let vals: Vec<Value> = kinds.iter().map(|(k, nulls, sc, pool)| if g.below(100) < *nulls { Value::Null } else { value(&mut g, *k, *sc, pool) }).collect();
+                b.extend(row::encode_row(&vals));
+                rows.push(b);
+            }
+            let vbase = g.below(16) as usize;
+            let mut out = vec![7u8; vbase];
+            let refs: Vec<&[u8]> = rows.iter().map(|v| v.as_slice()).collect();
+            let ok = match case % 2 {
+                0 => encode(&refs, vbase, &mut out),
+                _ => {
+                    let lens: Vec<u32> = rows.iter().map(|r| r.len() as u32).collect();
+                    encode_lens(&rows.concat(), &lens, &[], &[], vbase, &mut out)
+                }
+            };
+            assert_eq!(ok, !huge, "case {case}: n {n} ncols {ncols} tid {tid}");
+            if !ok {
+                assert_eq!(out, vec![7u8; vbase], "case {case}");
+                continue;
+            }
+            sections += 1;
+            let d = ColDir::parse(&out, vbase, out.len()).unwrap();
+            assert_eq!(d.rows(&out), rows.concat(), "case {case}: n {n} ncols {ncols} tid {tid}");
+            let r = g.below(n as u64) as usize;
+            let mut one = Vec::new();
+            d.row(&out, r, &mut one);
+            assert_eq!(one, rows[r], "case {case} row {r}");
+        }
+        assert!(sections > 2500, "{sections}");
     }
 
     /// A block's keys written as a key column (table rows' keys: a prefix, a row id, a version)
