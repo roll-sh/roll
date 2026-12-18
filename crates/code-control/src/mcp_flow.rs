@@ -58,7 +58,10 @@ pub const TRANSCRIPTS: &[&str] = &["bot_session", "bot_chat", "teammate_replies"
 /// Routes held while `untrusted` is live whatever the policy's `flow_guard_acts`, and what each
 /// does: roll-access's catalogue rows with `flow_holds` (rolld's tests keep them equal). What an
 /// agent just read never becomes a bot's standing orders.
-pub const HELD: &[(&str, &str, &str)] = &[("PUT", "/v1/code/agents/{owner}/bots/{handle}/instructions", "changes what a bot is told on every turn")];
+pub const HELD: &[(&str, &str, &str)] = &[
+    ("PUT", "/v1/code/agents/{owner}/bots/{handle}/instructions", "changes what a bot is told on every turn"),
+    ("POST", "/v1/code/agents/{owner}/bots/{handle}/profile", "changes what a person's bots follow"),
+];
 
 /// What a request of a [`HELD`] route does.
 fn held_route(method: &Method, path: &str) -> Option<&'static str> {
@@ -422,6 +425,14 @@ pub(crate) fn start_turn(code: &Code, token: &str, turn: &str, session: &str, un
         m.clone().live(now).add_to(c, Table::Token, &hash)?;
         Ok::<_, crate::Error>(())
     })
+}
+
+/// What a token read from outside in the last hour (its live `untrusted` mark), if it did: a route
+/// that must never take such a caller's words as a person's (a person's profile, docs/code/bots.md
+/// §7.9; a bot's make outside a card, §4.5) asks, whatever the policy.
+pub(crate) fn untrusted_now(code: &Code, bearer: &str) -> crate::Result<Option<String>> {
+    let marks = code.db.sql().read(|c| Marks::read(c, Table::Token, &crate::hash_token(bearer)))?;
+    Ok(live(&marks.untrusted, crate::db::now_ms()).map(|(what, _)| what.to_string()))
 }
 
 fn live(m: &Option<(i64, String)>, now: i64) -> Option<(&str, i64)> {

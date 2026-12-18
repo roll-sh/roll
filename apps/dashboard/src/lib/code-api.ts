@@ -596,6 +596,8 @@ export type LandResult =
   /** It can't be queued or land yet (422). */
   | { status: "blocked"; error: string; blockers: Blocker[] };
 
+/** How a pull request lands: its commits as they are (rebased), or one commit (squash). */
+export type LandMethod = "rebase" | "squash";
 export type Lane = "urgent" | "normal";
 
 // ── changes, checks, previews ──
@@ -1054,6 +1056,8 @@ export interface PreviewEnvironment {
   screenshot_url?: string;
   /** When it goes (ms: its TTL, or a keep, running out), once that's a day away. */
   expires_at?: number;
+  /** The changes the project's other repos run at in it (`@roll preview with acme/api#481`): the services, the change as it's called, its head. */
+  with?: { services: string[]; change: string; head: string; url?: string }[];
   /** Earlier pushes still reachable (newest first). */
   earlier?: { service: string; head: string; url: string; own_data?: boolean }[];
   /** Production's browser checks on the preview's head. */
@@ -1196,6 +1200,9 @@ export interface Change {
   ended_by?: string;
   /** Auto-land on (GitHub's auto-merge): who turned it on; it lands as theirs once its checks pass. */
   auto_land?: { by: string };
+  /** `squash`: it lands as one commit, its title and number the message (GitHub's "Squash and
+   *  merge"); absent: its commits as they are. */
+  land_method?: "squash";
   conflict: { paths: string[]; head: string } | null;
   created_at: number;
   updated_at: number;
@@ -1468,6 +1475,16 @@ export interface Reaction {
   count: number;
   mine: boolean;
   people: string[];
+}
+
+/** What of a person's inbox reaches their email (`GET /v1/code/me/email`): `participating` until
+ *  they choose (mentions, review requests, assignments, replies, their pull requests' outcomes),
+ *  `all` adds what they subscribed to and releases they watch. */
+export type EmailLevel = "off" | "participating" | "all";
+export interface EmailSetting {
+  level: EmailLevel;
+  /** Whether mail goes out on this roll at all. */
+  available: boolean;
 }
 
 /** One row of a person's inbox (`GET /v1/code/inbox`): a pull request or issue where something of
@@ -2306,11 +2323,11 @@ export function createCodeApi(
         : call<Change>("GET", `${rp(repo)}/changes/${enc(String(ref))}`),
     revise: (id: string, body: { changeset: string } | WriteChangeset) => call<Change>("POST", `${ch(id)}/revise`, body),
     /** `bypass` (admin token) lands past the merge queue; it's audited. */
-    landChange: (id: string, opts: { bypass?: boolean; lane?: Lane } = {}) =>
-      land(`${ch(id)}/land`, opts.bypass || opts.lane ? opts : undefined),
+    landChange: (id: string, opts: { bypass?: boolean; lane?: Lane; method?: LandMethod } = {}) =>
+      land(`${ch(id)}/land`, opts.bypass || opts.lane || opts.method ? opts : undefined),
     updateChange: (id: string, patch: { title?: string; body?: string; draft?: boolean; labels?: string[]; work_item?: string }) => call<Change>("PATCH", ch(id), patch),
     approveRun: (id: string) => call<Change>("POST", `${ch(id)}/approve-run`),
-    enqueue: (id: string, lane?: Lane) => land(`${ch(id)}/enqueue`, lane ? { lane } : {}),
+    enqueue: (id: string, lane?: Lane, method?: LandMethod) => land(`${ch(id)}/enqueue`, { ...(lane ? { lane } : {}), ...(method ? { method } : {}) }),
     /** Moves a queued change to the other lane, keeping its place in time. */
     moveLane: (id: string, lane: Lane) => call<Change>("PATCH", `${ch(id)}/enqueue`, { lane }),
     dequeue: (id: string) => call<Change>("DELETE", `${ch(id)}/enqueue`),
@@ -2432,6 +2449,9 @@ export function createCodeApi(
     inboxUndone: (ids: string[]) => call<null>("POST", "/v1/code/inbox/undone", { ids }),
     /** Rows back to unread (GitHub's Mark as unread). */
     inboxUnread: (ids: string[]) => call<null>("POST", "/v1/code/inbox/unread", { ids }),
+    /** What of the inbox reaches the person's email, and whether mail goes out here at all. */
+    myEmail: () => call<EmailSetting>("GET", "/v1/code/me/email"),
+    setMyEmail: (level: EmailLevel) => call<EmailSetting>("PUT", "/v1/code/me/email", { level }),
     reviewRequests: (id: string) => call<ReviewRequest[]>("GET", `${ch(id)}/review-requests`),
     /** `@name`, `agent:name`, `app:name` or `roll`. */
     requestReview: (id: string, reviewer: string, required?: boolean) =>

@@ -247,7 +247,13 @@ The product should feel alive: dots react to the cursor and the marks "think". E
     own credential with no MCP, and a chat's threads are its person's alone in the agents mirror
     (`private_to`). A bot reports to at most one lead of its owner (`reports_to`, no cycles): its
     lead may ask it without an allow list (`bots::reports_to`), and a lead takes a goal from a chat
-    only while that person waits (`goals::lead_takes_goal`). Tests:
+    only while that person waits (`goals::lead_takes_goal`). What a bot makes goes in its turn's
+    space (`bots/place.rs`, bots.md §4.5: the subject's owner, the chat's place, a personal bot's
+    person); the other side of the person/org line is the person's card, never the bot's choice, and
+    who pays across it is the org's (`personal_bots`, `personal_work`). A person's own profile
+    (`bots/profile.rs`, §7.9) is keyed by the person, never an owner: a bot writes it only in their
+    own chat, never into an org's audit, and a secret only as a card (the value goes to their own
+    `profile` secrets project, never through the bot). Tests:
     `code-control/tests/bots.rs`, the pool's in `agent-host/tests/pool.rs`. In the dashboard a bot lives in the
     sidebar's Bots section and the teammate panel beside every page (`lib/bots-panel.ts`,
     `lib/bots-team.ts`; docs/code/bots.md §10.2), its head moving with what it's doing

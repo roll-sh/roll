@@ -4,6 +4,22 @@ The ranked work list and the log of roll secrets' review rounds. It's internal: 
 
 ## Next
 
+**State, 2026-12-18 16:50 CET.** The eighty-eighth review is done (#2950 to #2976, read together). It found no new high in those PRs; its findings in older code are fixed on main, apart from roll MCP's half. Since #2977:
+- #2984: read-your-writes in the Go, Python, Java, .NET and Ruby clients (each keeps the newest `X-Roll-Seq` and sends it back; no surface change), and `x-roll-seq` exposed to browsers.
+- #2993, the 88th's fixes:
+  - Medium: a person can ask from any product's refusal. roll search, roll code and the MCP gateway carry `roll_auth::Approval` (code, `lasting`, `project`), and the dashboard asks from any route. Read-your-writes no longer writes per request: a write's answer names the beacon's next beat, read-only. `lasting_in` refuses a call through roll MCP itself.
+  - Low: a cap on waiting reads per client address in a region; home reads carry `X-Roll-Seq`; one bad sync no longer breaks the lasting-access list; ACME `rateLimited` carries `Retry-After`, and the renewal check runs at new-order.
+- #2987 (SECURITY, the 88th's H2, with roll previews): previews' rules that let trusted previews read an environment asking for approved reveals (`secrets.base`, each reference, under `allow_production`) need a lasting approval for exactly that rule (kind `preview`), listed for approvers with "Turn off". A rule without one, or a preview's own variable naming such an environment (now refused), makes the preview resolve untrusted.
+- Open, roll MCP's: `fix/mcp-mark-fleet-hop` carries the MCP mark across a fleet hop for a person's session, and from roll code's own `/v1/code/mcp` (the 88th's H1). Until it lands, an agent on a person's session forwarded to another node, or through `/v1/code/mcp` on a fleet, arrives unmarked.
+
+Ranked next:
+1. Multi-region phase 3 (the deny ledger) and a second region on roll.sh: **waiting on the operator's answers to multi-region.md §7.**
+2. Bound `roll://` references on the lasting-access list: the products that bind them report their bindings' makers (M).
+3. Read-your-writes for writes outside secrets' router (a new project token from roll-access, other products' in-process writes) and the dashboard (S).
+4. EST through a trusted TLS-terminating proxy, then SCEP and CMP for Intune and Jamf fleets (L).
+5. Serving reads through a home outage (L, after phase 3).
+6. The eighty-ninth review (cold, read only): #2984 onward, with previews' trust end to end and every product's refusal carrying an ask.
+
 **State, 2026-12-17 23:20 CET.** The eighty-seventh review is done (#2931 to #2944, read together, with approved reveals traced end to end again), and every finding from it is fixed on main. It found no high. Since #2941:
 - #2944: a promote checks values it copies through imports or a base against their own environments' approvals; a sync's or backup's whole-target digest is keyed (HKDF from the deployment key); inventory device certificates count per device (two at most), not against `CSR_MAX`.
 - #2950, the 87th's fixes:

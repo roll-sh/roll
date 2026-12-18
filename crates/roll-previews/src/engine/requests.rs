@@ -589,6 +589,26 @@ impl Engine {
         }
     }
 
+    /// Whether grant `grant` (its id; `agent`: asked through roll's MCP server) may make the write
+    /// into roll code that a previews route makes for it on preview `r`'s change: roll code's own
+    /// route for `what`, decided by rolld's gate as that request would be
+    /// ([`crate::ports::Gate`]). The change's repo is named as roll code names it now. A preview
+    /// of no change writes nothing there (the routes say so themselves); with no gate to ask, no
+    /// grant does.
+    pub async fn grant_writes_code(&self, r: &Row, grant: &str, agent: bool, what: CodeWrite) -> bool {
+        let Some(change) = r.change_id.as_deref() else { return true };
+        let Some(gate) = self.gate.get() else { return false };
+        let path = match what {
+            CodeWrite::Comment => format!("/v1/code/changes/{change}/comments"),
+            CodeWrite::Review => format!("/v1/code/changes/{change}/reviews"),
+            CodeWrite::Work => {
+                let repo = self.source.change(change).await.ok().flatten().map_or_else(|| r.repo.clone(), |c| c.repo);
+                format!("/v1/code/repos/{repo}/work")
+            }
+        };
+        gate.may(grant, agent, "POST", &path).await
+    }
+
     /// `POST …/{id}/notes/{note}/work`: the note made a work item on its change's repo (roll
     /// code's issues, which an agent can claim; Vercel Comments' "Create issue"), labelled
     /// `preview-feedback`, its words as they are (a guest's marked as someone's outside the team,
@@ -2592,7 +2612,7 @@ impl Engine {
     /// (Vercel's branch-scoped variables, Railway's per-environment ones). Its services redeploy
     /// with them. roll's own (`ROLL_*`, `PORT`) and its branches' are refused: those always win.
     pub async fn set_vars(&self, id: &str, changes: BTreeMap<String, Option<String>>) -> Result<BTreeMap<String, String>> {
-        self.set_vars_as(id, changes, &crate::ports::Asker { operator: true, user: None, grant: None }).await
+        self.set_vars_as(id, changes, &crate::ports::Asker { operator: true, user: None, grant: None, mcp: false }).await
     }
 
     /// [`Engine::set_vars`] by `who`: a value that's a reference to another environment's key
@@ -2627,6 +2647,12 @@ impl Engine {
                 let base = self.store.settings(&r.project_id)?.secrets.base;
                 if env != base && !reveal.may_reveal(who, &r.project_id, &env, &folder) {
                     return Err(Error::Forbidden(format!("{k}: naming {env}'s keys needs reveal on {env} in roll secrets")));
+                }
+                // Only the project's rules hold a lasting approval (docs/previews.md, "Secrets").
+                if env != base && reveal.asks_approval(&r.project_id, &env).map_err(|e| Error::Internal(format!("roll secrets: {e}")))? {
+                    return Err(Error::Forbidden(format!(
+                        "{k}: {env} asks for approved reveals, so a preview's own variable can't name its keys: put it in the project's rules (env or env_for) instead, whose save takes a lasting approval"
+                    )));
                 }
             }
         }
@@ -3166,3 +3192,15 @@ mod tests {
     }
 }
 
+
+/// What a previews route writes into roll code for its caller, named by roll code's own route
+/// for it ([`Engine::grant_writes_code`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CodeWrite {
+    /// A comment on the preview's change (asking a bot): `POST /v1/code/changes/{id}/comments`.
+    Comment,
+    /// A review on it (a resolved note is said there): `POST /v1/code/changes/{id}/reviews`.
+    Review,
+    /// A work item on its repo: `POST /v1/code/repos/{owner}/{repo}/work`.
+    Work,
+}

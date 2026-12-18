@@ -2851,7 +2851,8 @@ static ROWS: &[Row] = &[
     row("POST", "/v1/previews/{id}/replay", "previews", W, one(PG, "preview")).env(EnvFrom::Fixed("preview")),
     // A person asks a bot about a note or a failed preview: their own comment on the preview's
     // change, posted through roll code's comment path as them (docs/previews.md, "Ask a bot").
-    // Write here, and write on the repo's code inside (`writes_code`), as a note's work item is.
+    // Write here, and write on the repo's code inside (`writes_code`: this evaluator again, asked
+    // about the grant's own comment on the change), as a note's work item is.
     // Nobody's to make but a person's, as a comment is: a grant with no person behind it is
     // refused first, with roll code's own answer. Who may be asked (`GET`) is read, by the prefix.
     row("POST", "/v1/previews/{id}/ask", "previews", W, one(PG, "preview")).env(EnvFrom::Fixed("preview")).refuses_without_person(person_only::COMMENTS),
@@ -2937,7 +2938,18 @@ static ROWS: &[Row] = &[
     // A person's own pull requests and issues across repos: each by its repo.
     row("GET", "/v1/code/me/changes", "code", R, list("repo")),
     row("GET", "/v1/code/me/work", "code", R, list("repo")),
+    // A person's own profile (bots.md §7.9): theirs, no repo named. What steers their bots (writing
+    // it, who reads it) is their signed-in session's; forgetting is any of their credentials'.
+    row("GET", "/v1/code/me/profile", "code", R, Tgt::Product),
+    row("POST", "/v1/code/me/profile", "code", W, Tgt::Product).session_only("writing your profile", "/dashboard/settings/profile"),
+    row("PUT", "/v1/code/me/profile/settings", "code", W, Tgt::Product).session_only("changing who reads your preferences", "/dashboard/settings/profile"),
+    row("PATCH", "/v1/code/me/profile/{id}", "code", W, Tgt::Product).session_only("writing your profile", "/dashboard/settings/profile"),
+    row("DELETE", "/v1/code/me/profile/{id}", "code", W, Tgt::Product),
+    row("POST", "/v1/code/me/profile/{id}/confirm", "code", W, Tgt::Product).session_only("confirming what a bot saved to your profile", "/dashboard/settings/profile"),
     row("GET", "/v1/code/inbox/count", "code", R, Tgt::Product),
+    // A person's email setting: theirs alone (`not_a_person` for a token with no person).
+    row("GET", "/v1/code/me/email", "code", R, Tgt::Product),
+    row("PUT", "/v1/code/me/email", "code", W, Tgt::Product).refuses_without_person(person_only::EMAIL),
     row("POST", "/v1/code/inbox/read", "code", W, Tgt::Product),
     row("POST", "/v1/code/inbox/done", "code", W, Tgt::Product),
     row("POST", "/v1/code/inbox/unread", "code", W, Tgt::Product),
@@ -3194,6 +3206,12 @@ static ROWS: &[Row] = &[
     // grant's caller is a person, refused by the route), and sending is write.
     row("GET", "/v1/code/agents/{owner}/bots/{handle}/exchanges", "agents", R, one(&["owner"], "owner")),
     row("POST", "/v1/code/agents/{owner}/bots/{handle}/exchanges", "agents", W, one(&["owner"], "owner")),
+    // The person's own profile, from a bot's turn for them (docs/code/bots.md §7.9): only the
+    // bot's own turn reaches it (a grant's caller is a person, refused by the route); writes are
+    // write.
+    row("GET", "/v1/code/agents/{owner}/bots/{handle}/profile", "agents", R, one(&["owner"], "owner")),
+    row("POST", "/v1/code/agents/{owner}/bots/{handle}/profile", "agents", W, one(&["owner"], "owner")).flow_holds("changes what a person's bots follow"),
+    row("DELETE", "/v1/code/agents/{owner}/bots/{handle}/profile/{id}", "agents", W, one(&["owner"], "owner")),
     // Undoing what a bot's turn changed (§4.4): the person it worked for, or the owner's admins,
     // as the route decides, in their signed-in session.
     row("POST", "/v1/code/agents/{owner}/bots/{handle}/actions/{id}/undo", "agents", W, one(&["owner"], "owner")).session_only("undoing a bot's action", "/dashboard/bots/{owner}/{handle}"),

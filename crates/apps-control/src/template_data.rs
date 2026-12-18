@@ -132,11 +132,14 @@ pub struct Table {
 
 /// `GET …/template/tables/{table}/columns`: a table's columns, in their order (MySQL's), or the
 /// fields a collection's first [`FIELD_SAMPLE`] documents have, in the order they first come
-/// (MongoDB's). The Data tab's editor completes them.
+/// (MongoDB's). The Data tab's editor completes them, and its table browser shows and filters by
+/// each one's type and links its foreign keys (`fields`).
 #[derive(Serialize, Debug)]
 pub struct Columns {
     pub template: &'static str,
+    /// `fields`' names, for clients from before them.
     pub columns: Vec<String>,
+    pub fields: Vec<Field>,
     /// More than [`MAX_COLUMNS`]: the first ones.
     pub cut: bool,
     /// What a browse's pages end their order with, so none repeats or skips a row (review 33,
@@ -152,17 +155,72 @@ pub struct Columns {
     pub binary: Vec<String>,
 }
 
-/// A table's columns from its read (each with whether it's in the primary key), at most
-/// [`MAX_COLUMNS`], and its browse's tiebreak ([`Columns::key`]): `fixed` (MongoDB's `_id`), else
-/// the primary key's columns, else every column.
-pub(crate) fn columns_and_key(template: &'static str, mut read: Vec<(String, bool)>, cut: bool, fixed: Option<&str>, binary: Vec<String>) -> Columns {
-    read.truncate(MAX_COLUMNS);
-    let (key, key_unique): (Vec<String>, bool) = match fixed {
+/// One column as the table's catalog says it is (Supabase's table editor shows the same): its
+/// type as the database writes it (MySQL's `column_type`, Postgres' `format_type`, the BSON types
+/// a collection's sampled documents hold there, `|` between), whether it may be null (a field
+/// some sampled document lacks may), whether it's in the primary key (MongoDB's `_id`), and the
+/// column a foreign key on it references (one of a composite key's: its own).
+#[derive(Serialize, Debug, Clone, PartialEq, Eq)]
+pub struct Field {
+    pub name: String,
+    #[serde(rename = "type")]
+    pub ty: String,
+    pub nullable: bool,
+    pub primary_key: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub references: Option<Reference>,
+}
+
+/// What a foreign key references: a MySQL's `database` or a Postgres' `schema`, its table and
+/// column.
+#[derive(Serialize, Debug, Clone, PartialEq, Eq)]
+pub struct Reference {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub database: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub schema: Option<String>,
+    pub table: String,
+    pub column: String,
+}
+
+/// A table's columns from its read, at most [`MAX_COLUMNS`], and its browse's tiebreak
+/// ([`Columns::key`]): `fixed` (MongoDB's `_id`, its primary key then), else the primary key's
+/// columns, else every column.
+pub(crate) fn columns_and_key(template: &'static str, mut fields: Vec<Field>, cut: bool, fixed: Option<&str>, binary: Vec<String>) -> Columns {
+    fields.truncate(MAX_COLUMNS);
+    if let Some(k) = fixed {
+        for f in fields.iter_mut().filter(|f| f.name == k) {
+            (f.primary_key, f.nullable) = (true, false);
+        }
+    }
+    let names = |pk: bool| fields.iter().filter(|f| !pk || f.primary_key).map(|f| f.name.clone()).collect::<Vec<_>>();
+    let (key, key_unique) = match fixed {
         Some(k) => (vec![k.to_string()], true),
-        None if read.iter().any(|(_, pk)| *pk) => (read.iter().filter(|(_, pk)| *pk).map(|(n, _)| n.clone()).collect(), true),
-        None => (read.iter().map(|(n, _)| n.clone()).collect(), false),
+        None if fields.iter().any(|f| f.primary_key) => (names(true), true),
+        None => (names(false), false),
     };
-    Columns { template, columns: read.into_iter().map(|(n, _)| n).collect(), cut, key, key_unique, binary }
+    Columns { template, columns: names(false), fields, cut, key, key_unique, binary }
+}
+
+/// A row of [`Apps::template_columns`]' MySQL read (`name`, `pk`, `bin`, `type`, `nullable`,
+/// `rdb`, `rtable`, `rcol`) as a column, and whether it's binary.
+fn mysql_field(r: &[Value]) -> Option<(Field, bool)> {
+    let s = |i: usize| r.get(i).and_then(Value::as_str).map(str::to_string);
+    let references = match (s(6), s(7)) {
+        (Some(table), Some(column)) => Some(Reference { database: s(5), schema: None, table, column }),
+        _ => None,
+    };
+    let field = Field { name: s(0)?, ty: s(3).unwrap_or_default(), nullable: s(4).as_deref() != Some("0"), primary_key: s(1).as_deref() == Some("1"), references };
+    Some((field, s(2).as_deref() == Some("1")))
+}
+
+/// A line of the MongoDB fields' read (`[name, types, missing somewhere]`) as a column: its types
+/// but null, `|` between (`null` when that's all it held), nullable when it held null or a sampled
+/// document lacked it.
+fn mongo_field((name, types, missing): (String, Vec<String>, bool)) -> Field {
+    let held: Vec<&str> = types.iter().map(String::as_str).filter(|t| *t != "null").collect();
+    let ty = if held.is_empty() { "null".to_string() } else { held.join("|") };
+    Field { name, ty, nullable: missing || held.len() < types.len(), primary_key: false, references: None }
 }
 
 /// mysql as [`READER`] (its password from the exec's environment), reading its statement from
@@ -218,17 +276,27 @@ all: for (const x of db.adminCommand({ listDatabases: 1, nameOnly: true }).datab
 '; echo \"roll-exit $?\" >&2; } | head -c \"$ROLL_MAX\"";
 
 /// The top-level fields of a collection's first [`FIELD_SAMPLE`] documents (`ROLL_QUERY` is
-/// `{collection, database?}`), as [`READER`], one JSON string a line, at most `ROLL_LIMIT` + 1.
-/// The server sends each document's keys only (`$objectToArray`), never the documents.
+/// `{collection, database?}`), as [`READER`], one a line as JSON `[name, BSON types seen, missing
+/// from a sampled document]`, at most `ROLL_LIMIT` + 1. The server sends each document's keys and
+/// their values' types only (`$objectToArray`, `$type`), never the documents.
 const MONGO_FIELDS: &str = "{ mongosh --quiet --norc mongodb://127.0.0.1:27017/admin --eval '
 const e = process.env;
 db.getSiblingDB(\"admin\").auth(\"roll_read\", e.ROLL_READ_PASSWORD);
 const q = JSON.parse(e.ROLL_QUERY);
 const d = db.getSiblingDB(q.database || e.MONGO_INITDB_DATABASE || \"app\");
-const c = d.getCollection(q.collection).aggregate([{ $limit: 100 }, { $project: { _id: 0, k: { $map: { input: { $objectToArray: \"$$ROOT\" }, in: \"$$this.k\" } } } }], { maxTimeMS: 15000 });
-const seen = new Set();
-while (c.hasNext() && seen.size <= Number(e.ROLL_LIMIT)) for (const k of c.next().k) seen.add(k);
-for (const k of [...seen].slice(0, Number(e.ROLL_LIMIT) + 1)) print(JSON.stringify(k));
+const c = d.getCollection(q.collection).aggregate([{ $limit: 100 }, { $project: { _id: 0, k: { $map: { input: { $objectToArray: \"$$ROOT\" }, in: [\"$$this.k\", { $type: \"$$this.v\" }] } } } }], { maxTimeMS: 15000 });
+const seen = new Map();
+let docs = 0;
+while (c.hasNext() && seen.size <= Number(e.ROLL_LIMIT)) {
+  docs++;
+  for (const [k, t] of c.next().k) {
+    const f = seen.get(k) || { t: new Set(), n: 0 };
+    f.t.add(t);
+    f.n++;
+    seen.set(k, f);
+  }
+}
+for (const [k, f] of [...seen].slice(0, Number(e.ROLL_LIMIT) + 1)) print(JSON.stringify([k, [...f.t], f.n < docs]));
 '; echo \"roll-exit $?\" >&2; } | head -c \"$ROLL_MAX\"";
 
 /// The vhost on its first line, then its queues and their messages, a tab between.
@@ -294,9 +362,11 @@ impl Apps {
 
     /// `GET …/template/tables/{table}/columns`: `table`'s columns in `database` (the app's when
     /// none: `MYSQL_DATABASE`, `MONGO_INITDB_DATABASE`), read as [`READER`] in the live instance as
-    /// the tables are. MySQL's from `information_schema.columns` (the names as hex literals, so
-    /// nothing in one is SQL); MongoDB's the fields its first [`FIELD_SAMPLE`] documents have. Not
-    /// audited, as the tables aren't: names, never rows. None for a table that isn't there.
+    /// the tables are. MySQL's from `information_schema.columns` and `key_column_usage` (the names
+    /// as hex literals, so nothing in one is SQL; a column in several foreign keys answers the
+    /// first by name); MongoDB's the fields its first [`FIELD_SAMPLE`] documents have, with the
+    /// types they hold there. Not audited, as the tables aren't: names, never rows. None for a
+    /// table that isn't there.
     pub async fn template_columns(self: &Arc<Self>, service: &str, env: &str, table: &str, database: Option<&str>) -> Result<Columns> {
         if !name_ok(table) || database.is_some_and(|d| !name_ok(d)) {
             return Err(Error::BadRequest(format!("a table's and a database's names are 1–{MAX_NAME} bytes with no control character")));
@@ -306,7 +376,7 @@ impl Apps {
         let (command, query) = match t {
             Template::Mysql => {
                 let schema = database.map_or_else(|| "DATABASE()".to_string(), hex);
-                (MYSQL, one_line(&format!("SELECT column_name AS `name`, column_key = 'PRI' AS `pk`, data_type IN ('binary', 'varbinary', 'tinyblob', 'blob', 'mediumblob', 'longblob') AS `bin` FROM information_schema.columns WHERE table_schema = {schema} AND table_name = {} ORDER BY ordinal_position LIMIT {}", hex(table), MAX_COLUMNS + 1)))
+                (MYSQL, one_line(&format!("SELECT c.column_name AS `name`, c.column_key = 'PRI' AS `pk`, c.data_type IN ('binary', 'varbinary', 'tinyblob', 'blob', 'mediumblob', 'longblob') AS `bin`, c.column_type AS `type`, c.is_nullable = 'YES' AS `nullable`, k.referenced_table_schema AS `rdb`, k.referenced_table_name AS `rtable`, k.referenced_column_name AS `rcol` FROM information_schema.columns c LEFT JOIN information_schema.key_column_usage k ON k.table_schema = c.table_schema AND k.table_name = c.table_name AND k.column_name = c.column_name AND k.referenced_table_name IS NOT NULL AND k.constraint_name = (SELECT MIN(f.constraint_name) FROM information_schema.key_column_usage f WHERE f.table_schema = c.table_schema AND f.table_name = c.table_name AND f.column_name = c.column_name AND f.referenced_table_name IS NOT NULL) WHERE c.table_schema = {schema} AND c.table_name = {} ORDER BY c.ordinal_position LIMIT {}", hex(table), MAX_COLUMNS + 1)))
             }
             Template::Mongodb => (MONGO_FIELDS, serde_json::json!({ "collection": table, "database": database }).to_string()),
             Template::Rabbitmq => return Err(Error::BadRequest("RabbitMQ holds messages, not rows: a queue has no columns".into())),
@@ -314,14 +384,14 @@ impl Apps {
         let reader = self.reader(service, env, t).await?;
         let target = self.data_target(service, env).await?;
         let ran = self.run_data(&target.instance, command, &query, MAX_COLUMNS, &reader).await?;
-        // (name, in the primary key, binary)
-        let read: Vec<(String, bool, bool)> = match t {
-            Template::Mysql => mysql_xml(&ran.out, MAX_COLUMNS + 1).1.into_iter().filter_map(|r| Some((r.first()?.as_str()?.to_string(), r.get(1).and_then(Value::as_str) == Some("1"), r.get(2).and_then(Value::as_str) == Some("1")))).collect(),
-            _ => lines(&ran).filter_map(|l| serde_json::from_str::<String>(l).ok()).map(|n| (n, false, false)).collect(),
+        // (the column, binary)
+        let read: Vec<(Field, bool)> = match t {
+            Template::Mysql => mysql_xml(&ran.out, MAX_COLUMNS + 1).1.into_iter().filter_map(|r| mysql_field(&r)).collect(),
+            _ => lines(&ran).filter_map(|l| serde_json::from_str::<(String, Vec<String>, bool)>(l).ok()).map(|f| (mongo_field(f), false)).collect(),
         };
         let cut = ran.over || read.len() > MAX_COLUMNS;
-        let binary = read.iter().filter(|c| c.2).map(|c| c.0.clone()).collect();
-        Ok(columns_and_key(t.name(), read.into_iter().map(|(n, pk, _)| (n, pk)).collect(), cut, (t == Template::Mongodb).then_some("_id"), binary))
+        let binary = read.iter().filter(|c| c.1).map(|c| c.0.name.clone()).collect();
+        Ok(columns_and_key(t.name(), read.into_iter().map(|(f, _)| f).collect(), cut, (t == Template::Mongodb).then_some("_id"), binary))
     }
 
     /// `POST …/template/query`: `query`, or the saved query `saved` (audited by its id). Every

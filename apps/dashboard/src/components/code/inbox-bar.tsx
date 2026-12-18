@@ -1,6 +1,9 @@
-import { CheckCheck, ChevronDown, CircleCheck, CircleDot, GitPullRequest, Inbox, Keyboard, ListFilter, Mail } from "lucide-react";
+import { AtSign, CheckCheck, ChevronDown, CircleCheck, CircleDot, GitPullRequest, Inbox, Keyboard, ListFilter, Mail } from "lucide-react";
+import { useEffect, useState } from "react";
+import { codeApi, type EmailLevel, type EmailSetting } from "@/lib/code-api";
+import { noticeFailed } from "@/lib/notice";
 import { cn } from "@/components/agents/ui/cn";
-import { Menu, MenuPopup, MenuRadioGroup, MenuRadioItem, MenuSeparator, MenuTrigger } from "@/components/agents/ui/menu";
+import { Menu, MenuGroup, MenuGroupLabel, MenuPopup, MenuRadioGroup, MenuRadioItem, MenuSeparator, MenuTrigger } from "@/components/agents/ui/menu";
 import { Popover, PopoverPopup, PopoverTitle, PopoverTrigger } from "@/components/agents/ui/popover";
 import { Select } from "@/components/agents/ui/select";
 import { SlidingThumb } from "@/components/agents/ui/thumb";
@@ -159,7 +162,58 @@ export function InboxActions({ reason, onReason, markAll, shortcuts }: {
           </Tip>
         </>
       )}
+      <EmailMenu />
       {shortcuts && <Shortcuts />}
     </span>
+  );
+}
+
+const levels: { value: EmailLevel; name: string; hint: string }[] = [
+  { value: "participating", name: "What I take part in", hint: "Mentions, review requests, assignments, replies, your pull requests" },
+  { value: "all", name: "Everything in my inbox", hint: "Also what you subscribed to, and releases you watch" },
+  { value: "off", name: "Nothing", hint: "Your inbox keeps it all" },
+];
+
+/** What of the inbox reaches the person's email (GitHub's notification emails): one mail a pull
+ *  request or issue a minute, to their own address. Hidden where mail doesn't go out. */
+function EmailMenu() {
+  const [setting, setSetting] = useState<EmailSetting | null>(null);
+  useEffect(() => {
+    let alive = true;
+    codeApi.myEmail().then((s) => alive && setSetting(s), () => {});
+    return () => {
+      alive = false;
+    };
+  }, []);
+  if (!setting?.available) return null;
+  const choose = (level: EmailLevel) => {
+    const was = setting;
+    setSetting({ ...setting, level });
+    codeApi.setMyEmail(level).then(setSetting, (e) => {
+      setSetting(was);
+      noticeFailed("Your email setting wasn't saved", e);
+    });
+  };
+  return (
+    <Menu>
+      <MenuTrigger aria-label="Email" title="Email" className={cn(tool, setting.level === "off" && "text-subtle")}>
+        <AtSign className="size-4" />
+      </MenuTrigger>
+      <MenuPopup aria-label="Email" align="end" className="w-72">
+        <MenuGroup>
+          <MenuGroupLabel>Email me about</MenuGroupLabel>
+          <MenuRadioGroup value={setting.level} onValueChange={(v) => choose(v as EmailLevel)}>
+            {levels.map((l) => (
+              <MenuRadioItem key={l.value} value={l.value} closeOnClick>
+                <span className="flex flex-col">
+                  <span>{l.name}</span>
+                  <span className="text-[11.5px] text-subtle">{l.hint}</span>
+                </span>
+              </MenuRadioItem>
+            ))}
+          </MenuRadioGroup>
+        </MenuGroup>
+      </MenuPopup>
+    </Menu>
   );
 }
