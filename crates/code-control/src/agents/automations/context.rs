@@ -317,7 +317,16 @@ impl Code {
             return ApiAnswer { status: StatusCode::SERVICE_UNAVAILABLE, body: json!({ "error": format!("recording the run's token: {e}") }) };
         }
         let router = router.clone();
+        // What the automation keeps, because a marked token made or changed it, rides on its own
+        // requests, as of now: a bot turn or agent grant one starts starts with it.
+        let marks = match crate::mcp_flow::carried(self, automation.as_str()) {
+            Ok(m) => m,
+            Err(e) => return ApiAnswer { status: StatusCode::SERVICE_UNAVAILABLE, body: json!({ "error": format!("reading the automation's flow guard marks: {e}") }) },
+        };
         let mut b = Request::builder().method(method).uri(path).header(header::AUTHORIZATION, format!("Bearer {token}"));
+        if let Some(m) = marks {
+            b = b.extension(m);
+        }
         let req = match body {
             Some(v) => {
                 b = b.header(header::CONTENT_TYPE, "application/json");

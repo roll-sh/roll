@@ -596,6 +596,8 @@ export type LandResult =
   /** It can't be queued or land yet (422). */
   | { status: "blocked"; error: string; blockers: Blocker[] };
 
+/** How a pull request lands: its commits as they are (rebased), or one commit (squash). */
+export type LandMethod = "rebase" | "squash";
 export type Lane = "urgent" | "normal";
 
 // ── changes, checks, previews ──
@@ -1198,6 +1200,9 @@ export interface Change {
   ended_by?: string;
   /** Auto-land on (GitHub's auto-merge): who turned it on; it lands as theirs once its checks pass. */
   auto_land?: { by: string };
+  /** `squash`: it lands as one commit, its title and number the message (GitHub's "Squash and
+   *  merge"); absent: its commits as they are. */
+  land_method?: "squash";
   conflict: { paths: string[]; head: string } | null;
   created_at: number;
   updated_at: number;
@@ -2350,11 +2355,11 @@ export function createCodeApi(
         : call<Change>("GET", `${rp(repo)}/changes/${enc(String(ref))}`),
     revise: (id: string, body: { changeset: string } | WriteChangeset) => call<Change>("POST", `${ch(id)}/revise`, body),
     /** `bypass` (admin token) lands past the merge queue; it's audited. */
-    landChange: (id: string, opts: { bypass?: boolean; lane?: Lane } = {}) =>
-      land(`${ch(id)}/land`, opts.bypass || opts.lane ? opts : undefined),
+    landChange: (id: string, opts: { bypass?: boolean; lane?: Lane; method?: LandMethod } = {}) =>
+      land(`${ch(id)}/land`, opts.bypass || opts.lane || opts.method ? opts : undefined),
     updateChange: (id: string, patch: { title?: string; body?: string; draft?: boolean; labels?: string[]; work_item?: string }) => call<Change>("PATCH", ch(id), patch),
     approveRun: (id: string) => call<Change>("POST", `${ch(id)}/approve-run`),
-    enqueue: (id: string, lane?: Lane) => land(`${ch(id)}/enqueue`, lane ? { lane } : {}),
+    enqueue: (id: string, lane?: Lane, method?: LandMethod) => land(`${ch(id)}/enqueue`, { ...(lane ? { lane } : {}), ...(method ? { method } : {}) }),
     /** Moves a queued change to the other lane, keeping its place in time. */
     moveLane: (id: string, lane: Lane) => call<Change>("PATCH", `${ch(id)}/enqueue`, { lane }),
     dequeue: (id: string) => call<Change>("DELETE", `${ch(id)}/enqueue`),

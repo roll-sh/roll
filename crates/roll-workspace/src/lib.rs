@@ -21,12 +21,14 @@
 pub mod api;
 pub mod elevation;
 pub mod events;
+pub mod feed;
 pub mod groups;
 pub mod members;
 pub mod orgs;
 pub mod shortcuts;
 
-pub use events::{EventPage, EventsQuery, FeedEvent};
+pub use events::{EventPage, EventsQuery, FeedEvent, Provisioning, ProvisioningState};
+pub use feed::{Credential, FeedQuery, LiveEvent, LivePage, LiveStream, Out, Probe, ProbeFn, Sessions, Viewer};
 pub use groups::{Counts, Group, GroupMember, GroupOp, GroupRole};
 pub use members::{Actor, HomeRow, Homed, Invite, Member, MemberEvent, People, Person, TrustBasis};
 pub use shortcuts::{Shortcut, ShortcutOrg};
@@ -136,6 +138,10 @@ pub enum Error {
     /// A product refused a delete ([`Workspace::before_delete`]).
     #[error("{}", .0.message)]
     Refused(Refusal),
+    /// A live feed cursor this feed can't follow (made up, from before what's kept, ahead of the
+    /// head): start again from this one, the head (410 `resync`).
+    #[error("this cursor can't be followed: start again from next")]
+    Resync(String),
     /// An org by a name it had: it is called this now (301 `{redirect}`).
     #[error("the org is called {0} now")]
     Moved(String),
@@ -216,7 +222,16 @@ pub struct Resource {
     pub x: f64,
     pub y: f64,
     pub added_at: i64,
+    /// While its product is still making it, or gave up (docs/workspace.md, "Provisioning"):
+    /// absent once it's ready.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub provisioning: Option<ProvisioningState>,
 }
+
+/// A resource's columns as [`resource_row`] reads them, from `resources` (or `deleted_resources`)
+/// as `r` joined with `provisioning` as `pv`.
+const RESOURCE_COLUMNS: &str = "r.kind, r.ref, r.x, r.y, r.added_at, pv.state, pv.error, pv.at";
+const PROVISIONING_JOIN: &str = "LEFT JOIN provisioning pv ON pv.kind = r.kind AND pv.ref = r.ref";
 
 /// A project being deleted, and the request deleting it: what a [`BeforeDelete`] decides on and
 /// an [`OnDelete`] is told.
@@ -311,6 +326,16 @@ pub struct Workspace {
     on_homed: std::sync::RwLock<Vec<members::OnHomed>>,
     in_delete: std::sync::RwLock<Vec<InDelete>>,
     in_restore: std::sync::RwLock<Vec<InRestore>>,
+    /// The live feed's open streams on this node per credential ([`api::FEED_STREAMS`] each).
+    pub(crate) streams: std::sync::Arc<std::sync::Mutex<HashMap<String, usize>>>,
+    /// The node's one reader of the live feed ([`feed::Hub`]).
+    pub(crate) hub: feed::Hub,
+    /// The key the live feed's cursors are made with ([`Workspace::seal`]).
+    pub(crate) feed_key: std::sync::OnceLock<[u8; 32]>,
+    /// Whether a session still works, for the live feed's streams.
+    pub(crate) sessions: std::sync::OnceLock<std::sync::Arc<dyn feed::Sessions>>,
+    /// Each product's answer about a resource it's making ([`Workspace::probe`]).
+    pub(crate) probes: std::sync::RwLock<HashMap<&'static str, feed::ProbeFn>>,
 }
 
 impl Workspace {
@@ -337,6 +362,8 @@ impl Workspace {
         db.ensure_schema(events::SCHEMA)?;
         db.ensure_schema(orgs::SCHEMA)?;
         db.ensure_schema(shortcuts::SCHEMA)?;
+        // The live feed's sequence and resources' provisioning (docs/workspace.md, "The live feed").
+        feed::migrate(&db)?;
         // A project's elevation policy (docs/members-v1-1.md): moves with it when it's deleted.
         db.add_column("projects", "elevation", "TEXT")?;
         db.add_column("deleted_projects", "elevation", "TEXT")?;
@@ -362,7 +389,10 @@ impl Workspace {
         })?;
         // Members came after owners: every project's maker is its owner.
         db.migrate("workspace-members", members::migrate)?;
-        Ok(Workspace { db, before_delete: Default::default(), on_delete: Default::default(), on_canvas: Default::default(), owners: Default::default(), people: Default::default(), org_owners: Default::default(), grants: Default::default(), web_url: Default::default(), on_event: Default::default(), on_homed: Default::default(), in_delete: Default::default(), in_restore: Default::default() })
+        let ws = Workspace { db, before_delete: Default::default(), on_delete: Default::default(), on_canvas: Default::default(), owners: Default::default(), people: Default::default(), org_owners: Default::default(), grants: Default::default(), web_url: Default::default(), on_event: Default::default(), on_homed: Default::default(), in_delete: Default::default(), in_restore: Default::default(), streams: Default::default(), hub: feed::Hub::new(), feed_key: Default::default(), sessions: Default::default(), probes: Default::default() };
+        // The cursors' key, made now where this node may write (a read region's comes from its home).
+        let _ = ws.feed_key();
+        Ok(ws)
     }
 
     /// Every project `scope` sees, with its resources, oldest first.
@@ -399,7 +429,7 @@ impl Workspace {
                 }
             };
             let resources = c.query(
-                "SELECT project_id, kind, ref, x, y, added_at FROM resources ORDER BY added_at, kind, ref",
+                &format!("SELECT r.project_id, {RESOURCE_COLUMNS} FROM resources r {PROVISIONING_JOIN} ORDER BY r.added_at, r.kind, r.ref"),
                 (),
                 |r| Ok((r.get::<_, String>(0)?, resource_row(r, 1)?)),
             )?;
@@ -445,6 +475,8 @@ impl Workspace {
             let last: Option<i64> = c.query_row("SELECT MAX(created_at) FROM projects", (), |r| r.get(0))?;
             let at = last.map_or(now, |l| now.max(l + 1));
             c.execute("INSERT INTO projects (id, owner, name, description, icon, created_at) VALUES (?, ?, ?, ?, ?, ?)", params![id, owner, name, description, icon, at])?;
+            let by = if owner.is_empty() { "operator" } else { owner };
+            events::emit(c, &id, at, events::Kind::ProjectCreated, &id, by, serde_json::json!({ "name": name, "owner": owner }))?;
             if person {
                 members::first_owner(c, &id, owner, at)?;
                 let data = serde_json::json!({ "user": owner, "handle": handle, "role": "owner", "environments": null, "via": "created" });
@@ -469,6 +501,7 @@ impl Workspace {
             Some(None) => Some(None),
             None => None,
         };
+        let now = self.db.now_ms()?;
         self.db.write(|c| {
             let owner = owner_of(c, scope, id)?;
             if let Some(name) = &change.name {
@@ -481,7 +514,11 @@ impl Workspace {
             if let Some(icon) = &icon {
                 c.execute("UPDATE projects SET icon = ? WHERE id = ?", params![icon, id])?;
             }
-            load(c, id)
+            let p = load(c, id)?;
+            // The icon's picture can be 200 KiB: only that it changed.
+            let data = serde_json::json!({ "name": change.name, "description": change.description, "icon": icon.is_some() });
+            events::emit(c, id, now, events::Kind::ProjectUpdated, id, events::actor_of(scope), data)?;
+            Ok(p)
         })
     }
 
@@ -537,6 +574,7 @@ impl Workspace {
             c.execute(&format!("INSERT INTO deleted_projects ({PROJECT_COLUMNS}, elevation, deleted_at) SELECT {PROJECT_COLUMNS}, elevation, ? FROM projects WHERE id = ?"), params![now, id])?;
             c.execute("INSERT INTO deleted_resources (project_id, owner, kind, ref, x, y, added_at) SELECT project_id, owner, kind, ref, x, y, added_at FROM resources WHERE project_id = ?", [id])?;
             c.execute("DELETE FROM resources WHERE project_id = ?", [id])?;
+            events::emit(c, id, now, events::Kind::ProjectDeleted, id, events::actor_of(scope), serde_json::json!({ "name": project.name }))?;
             members::put_aside(c, id)?;
             c.execute("DELETE FROM projects WHERE id = ?", [id])?;
             Ok::<_, Error>(())
@@ -551,7 +589,7 @@ impl Workspace {
     pub fn deleted(&self, id: &str) -> Result<Option<Project>> {
         self.db.read(|c| {
             let Some(mut project) = c.query_row(&format!("SELECT {PROJECT_COLUMNS} FROM deleted_projects WHERE id = ?"), [id], project_row).optional()? else { return Ok(None) };
-            project.resources = c.query("SELECT kind, ref, x, y, added_at FROM deleted_resources WHERE project_id = ? ORDER BY added_at, kind, ref", [id], |r| resource_row(r, 0))?;
+            project.resources = c.query(&format!("SELECT {RESOURCE_COLUMNS} FROM deleted_resources r {PROVISIONING_JOIN} WHERE r.project_id = ? ORDER BY r.added_at, r.kind, r.ref"), [id], |r| resource_row(r, 0))?;
             Ok(Some(project))
         })
     }
@@ -594,7 +632,9 @@ impl Workspace {
                 }
             }
             forget_deleted_rows(c, id)?;
-            load(c, id)
+            let p = load(c, id)?;
+            events::emit(c, id, now, events::Kind::ProjectRestored, id, "roll", serde_json::json!({ "name": p.name }))?;
+            Ok(p)
         })?;
         for (kind, r#ref) in &homes {
             if let Ok(kind) = Kind::parse(kind) {
@@ -750,7 +790,21 @@ impl Workspace {
                     params![owner, kind.as_str(), r#ref, id, x, y, added_at],
                 )?;
             }
-            Ok::<_, Error>(Resource { kind, r#ref: r#ref.to_string(), x, y, added_at })
+            let provisioning = events::provisioning_of(c, kind.as_str(), r#ref)?;
+            let subject = format!("{}:{ref}", kind.as_str());
+            let by = events::actor_of(scope);
+            let from = match &was {
+                Some(Some(from)) => Some(from.clone()),
+                _ => None,
+            };
+            // Moved between projects: each side hears it, never the other project's id (their
+            // members may not be the same people).
+            if let Some(from) = &from {
+                events::emit(c, from, now, events::Kind::ResourceRemoved, &subject, by, serde_json::json!({ "kind": kind.as_str(), "ref": r#ref, "reason": "moved" }))?;
+            }
+            let data = serde_json::json!({ "kind": kind.as_str(), "ref": r#ref, "x": x, "y": y, "added_at": added_at, "moved": from.is_some(), "provisioning": provisioning });
+            events::emit(c, id, now, events::Kind::ResourcePlaced, &subject, by, data)?;
+            Ok::<_, Error>(Resource { kind, r#ref: r#ref.to_string(), x, y, added_at, provisioning })
         })?;
         if let Some(from) = was {
             self.canvas_changed(id);
@@ -766,13 +820,16 @@ impl Workspace {
         // By its id where it's known; a ref that no longer resolves is taken off as it's kept.
         let canonical = self.canonical(kind, r#ref).unwrap_or_else(|_| r#ref.to_string());
         let r#ref = canonical.as_str();
+        let now = self.db.now_ms()?;
         self.db.write(|c| {
             owner_of(c, scope, id)?;
             let n = c.execute("DELETE FROM resources WHERE project_id = ? AND kind = ? AND ref = ?", [id, kind.as_str(), r#ref])?;
-            match n {
-                0 => Err(Error::NotFound(format!("{} {ref:?} isn't in project {id}", kind.as_str()))),
-                _ => Ok(()),
+            if n == 0 {
+                return Err(Error::NotFound(format!("{} {ref:?} isn't in project {id}", kind.as_str())));
             }
+            let data = serde_json::json!({ "kind": kind.as_str(), "ref": r#ref, "reason": "removed" });
+            events::emit(c, id, now, events::Kind::ResourceRemoved, &format!("{}:{ref}", kind.as_str()), events::actor_of(scope), data)?;
+            Ok(())
         })?;
         self.canvas_changed(id);
         Ok(())
@@ -800,17 +857,18 @@ fn project_row(r: &code_sql::Row<'_>) -> code_sql::Result<Project> {
 fn resource_row(r: &code_sql::Row<'_>, at: usize) -> code_sql::Result<Resource> {
     let kind: String = r.get(at)?;
     let kind = Kind::parse(&kind).map_err(|e| code_sql::Error::Conversion(e.to_string()))?;
-    Ok(Resource { kind, r#ref: r.get(at + 1)?, x: r.get(at + 2)?, y: r.get(at + 3)?, added_at: r.get(at + 4)? })
+    let state: Option<String> = r.get(at + 5)?;
+    let provisioning = match state {
+        Some(state) => Some(ProvisioningState { state: if state == "failed" { Provisioning::Failed } else { Provisioning::Creating }, error: r.get(at + 6)?, at: r.get(at + 7)? }),
+        None => None,
+    };
+    Ok(Resource { kind, r#ref: r.get(at + 1)?, x: r.get(at + 2)?, y: r.get(at + 3)?, added_at: r.get(at + 4)?, provisioning })
 }
 
 pub(crate) fn load(c: &code_sql::Conn<'_>, id: &str) -> Result<Project> {
     let project = c.query_row(&format!("SELECT {PROJECT_COLUMNS} FROM projects WHERE id = ?"), [id], project_row).optional()?;
     let mut project = project.ok_or_else(|| not_found(id))?;
-    project.resources = c.query(
-        "SELECT kind, ref, x, y, added_at FROM resources WHERE project_id = ? ORDER BY added_at, kind, ref",
-        [id],
-        |r| resource_row(r, 0),
-    )?;
+    project.resources = c.query(&format!("SELECT {RESOURCE_COLUMNS} FROM resources r {PROVISIONING_JOIN} WHERE r.project_id = ? ORDER BY r.added_at, r.kind, r.ref"), [id], |r| resource_row(r, 0))?;
     Ok(project)
 }
 

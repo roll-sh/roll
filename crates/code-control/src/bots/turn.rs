@@ -1218,8 +1218,11 @@ async fn prepare(code: &Arc<Code>, ctx: &mut StepContext) -> Step<StepOutcome> {
     };
     // 6. The prompt.
     let owner_name = code.owner_name_of(&bot.owner_id);
-    // A scheduled ask's words are its maker's (they still manage the bot: `schedules`), not data.
+    // A scheduled ask's words are its maker's (they still manage the bot: `schedules`), not data,
+    // unless a token that had read outside text made or changed it: then they're data on every
+    // run, until a person saves it in their session (docs/mcp.md, "Hand-offs carry the marks").
     let scheduled = t.origin == "schedule";
+    let maker_says = scheduled && !crate::mcp_flow::keeps_untrusted(code, &t.id).map_err(retry)?;
     let asked_by = match t.asked_by.as_deref() {
         _ if scheduled => Some(code.owner_name_of(&t.principal)),
         Some(a) if a.starts_with("bot_") => Some(bot_by_id(code.db.sql(), a).ok().flatten().map_or_else(|| a.to_string(), |b| b.handle)),
@@ -1256,7 +1259,7 @@ async fn prepare(code: &Arc<Code>, ctx: &mut StepContext) -> Step<StepOutcome> {
         asked_by,
         message: &t.message,
         // A carry-on's words are roll's own, and so is the turn that brings a bot its answers.
-        message_untrusted: !t.attended && !scheduled && t.origin != CARRY_ON_ORIGIN && t.origin != super::exchanges::REPLIES_ORIGIN,
+        message_untrusted: !t.attended && !maker_says && t.origin != CARRY_ON_ORIGIN && t.origin != super::exchanges::REPLIES_ORIGIN,
         origin: &t.origin,
         relayed: (t.origin == super::exchanges::EXCHANGE_ORIGIN).then(|| super::exchanges::relayed(code, &t.id)).flatten(),
     };

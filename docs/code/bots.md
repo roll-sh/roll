@@ -2489,14 +2489,22 @@ Where the build differs from this design, both here and in `http-api.md`:
   - what the requests that started or messaged it handed it (`mcp_flow::hand`): the live marks of
     the token that asked it (`ask_bot`, a summoning comment, a delegated issue or a review), sent
     it a message (`message_bot`, `chat_bot`, `message_teammate`; a message that steers a running
-    turn adds them to that turn's token at once) or made or changed its routine (§5.12; kept on
-    the routine, `mcp_flow_handed`). A grant's come from rolld's gate on its request
+    turn adds them to that turn's token at once) or made or changed its routine (§5.12,
+    `mcp_flow_handed`). A grant's come from rolld's gate on its request
     (`roll_auth::mcp::FlowMarks`), an owner token's from control.db;
   - the marks of the tokens of the turns it goes on from (the same conversation, or its recap),
     and a carry-on's (§5.8) of the turn it carries on.
 
   Each keeps the time of the read that set it, so it lasts the rest of that hour. A bot that
   answers a stranger on a public repo still does, unless it reads something private first.
+- **A routine keeps its maker's marks for good** (decided 2026-12-17, gap review 16). A routine
+  made or changed by a token with a live mark (an agent's `make_routine` or `change_routine`)
+  keeps which marks, and what set them, with no time (`mcp_flow_kept`, `mcp_flow::keep`), and
+  says so in its answer (`flow_marks`: `{untrusted, private, why}`, `null` when it keeps none).
+  Every turn it asks, at its firing or by Run now, keeps them too and its token starts with them
+  as of the turn's own start, a fresh hour per run. While it keeps `untrusted`, its message is
+  fenced as data (§7.8), not its maker's words. Its maker saving it in their signed-in session
+  clears them; a token's later change keeps them.
 - A bot's turn hands the provider roll code's MCP server as `roll`, and a worker's (not a lead's)
   the daemon's orchestrator server as `agents` beside it when `agents_per_turn` isn't 0 (§5.13):
   it hands work to bots through roll code (§5.10, §5.11) and starts agents on its home through the

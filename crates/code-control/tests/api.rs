@@ -1440,3 +1440,43 @@ async fn closing_keywords_close_issues_when_the_pull_request_lands() {
     assert_eq!(state(&other).await, "open", "ada can't write bob/other");
     assert_eq!(state(&code_only).await, "open");
 }
+
+// ── squash and land ──
+
+/// Squash and land (GitHub's "Squash and merge"): a pull request of two commits lands on a moved
+/// main as one commit, its title and number the message and its description the body, and says
+/// how it landed; a bad method is a 400.
+#[tokio::test]
+async fn a_pull_request_squashes_into_one_commit_when_it_lands() {
+    let a = app(None);
+    a.repo("acme", "sq").await;
+    let p = "/v1/code/repos/acme/sq";
+    a.ok("POST", &format!("{p}/land"), Some(json!({ "message": "init", "files": { "README.md": { "content": "hi\n" } } }))).await;
+    let c = a.ok("POST", &format!("{p}/changes"), Some(json!({ "title": "Add a and b", "body": "Two steps.", "message": "one", "files": { "a": { "content": "a\n" } } }))).await;
+    let (cid, repo_id) = (c["id"].as_str().unwrap(), c["repo_id"].as_str().unwrap());
+    // A second commit on it.
+    let head = a.code.store.resolve(repo_id, c["head"].as_str().unwrap()).unwrap().unwrap();
+    let edit = (code_store::RepoPath::new("b").unwrap(), code_store::Edit::Write { content: "b\n".into(), mode: code_store::Mode::Regular });
+    let two = a
+        .code
+        .store
+        .create_changeset(repo_id, code_store::NewChangeset { base: Some(head), other_parents: vec![], author: code_store::Signature::now("ana", "ana@x.dev"), committer: None, message: "two".into(), edits: vec![edit] })
+        .await
+        .unwrap();
+    a.ok("POST", &format!("/v1/code/changes/{cid}/revise"), Some(json!({ "changeset": code_control::cs_id(&two) }))).await;
+    // Main moves meanwhile.
+    a.ok("POST", &format!("{p}/land"), Some(json!({ "message": "z", "files": { "z": { "content": "z\n" } } }))).await;
+    let before = a.code.store.get_ref(repo_id, "main").unwrap().unwrap();
+    assert_eq!(a.req("POST", &format!("/v1/code/changes/{cid}/land"), Some(json!({ "method": "fast" })), None).await.0, StatusCode::BAD_REQUEST);
+    let (s, v) = a.req("POST", &format!("/v1/code/changes/{cid}/land"), Some(json!({ "method": "squash" })), None).await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    let landed = a.ok("GET", &format!("/v1/code/changes/{cid}"), None).await;
+    assert_eq!((landed["state"].as_str(), landed["land_method"].as_str()), (Some("landed"), Some("squash")), "{landed}");
+    let tip = a.code.store.get_ref(repo_id, "main").unwrap().unwrap();
+    assert_eq!(landed["landed_as"].as_str(), Some(code_control::cs_id(&tip).as_str()));
+    let cs = a.code.store.changeset(repo_id, &tip).unwrap().unwrap();
+    assert_eq!(cs.parents, vec![before], "one commit on main");
+    let number = landed["number"].as_i64().unwrap();
+    assert_eq!(String::from_utf8_lossy(&cs.message), format!("Add a and b (#{number})\n\nTwo steps.\n"));
+    assert_eq!(cs.files.keys().map(|p| p.to_string()).collect::<Vec<_>>(), ["a", "b"]);
+}
