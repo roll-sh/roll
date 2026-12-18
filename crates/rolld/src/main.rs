@@ -642,13 +642,6 @@ async fn run_with(mut args: Args) -> anyhow::Result<()> {
 
     // Workspace projects: always on (docs/workspace.md); roll apps places its services there.
     let workspace = workspace::open(&args, &home)?;
-    // A Postgres project at home in a workspace project has members, and a project admin holds its
-    // owner role: the operator's SQL there never runs as the superuser (docs/members.md). A home
-    // that can't be read counts as one.
-    if let Some(pg) = &postgres {
-        let ws = workspace.clone();
-        pg.control.set_homed(Box::new(move |id| ws.home_of(roll_workspace::Kind::Postgres, id).map_or(true, |h| h.is_some())));
-    }
     // A Redis branch is at home in its parent's workspace project, as search's are: a copy of the
     // project's data is the project's (docs/members.md, "The canvas rule"). One that can't be is
     // undone.

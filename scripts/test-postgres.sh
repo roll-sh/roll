@@ -66,8 +66,6 @@ if [[ $unit_only == 0 ]]; then
   # gate runs). Not on `--e2e-only` or with a test's name: those are pg-control's own.
   if [[ $e2e_only == 0 && ${#args[@]} == 0 ]]; then
     cargo test -p rolld --bin rolld -- --ignored previews::data:: --test-threads="${ROLL_E2E_THREADS:-2}"
-    # Postgres for a project's members through rolld's real gate (docs/members.md).
-    cargo test -p rolld --test auth -- --ignored a_member_reaches_the_projects_postgres
   fi
 fi
 
