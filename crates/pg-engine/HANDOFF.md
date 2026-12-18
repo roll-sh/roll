@@ -31592,6 +31592,23 @@ a bitmap scan never fetched; 18.6 counts 1 there (the planner's probe: `v < 100`
 (EXPLAIN's `describe_need` and `parallel::partial_scans`, the checked build's `check_rechoose`) count no probe
 (`Planner::rederiving`): 18.6 plans once. Reviewed by agent 361.
 
+## The planner's end probe walks dead entries as 18.6's does (agent 352)
+
+Correctness, off the hot path; no cells. cand/a352-40, on a352-39b. 18.6's get_actual_variable_endpoint walks from the
+end past entries whose tuples are dead. It counts each one read (not their heap visits), fetches the first live one, and
+marks the dead ones LP_DEAD as any index scan does, so the next probe reads 1. Past 100 heap pages of dead tuples it
+gives up, marking all it read but the last, and the planner keeps the histogram's end. For modelled tables
+`sizing::end_probe` walks `Btree::end_walk` the same way: forward through `kill_walk`, backward through the descent's
+path, since the model has no left links. A probe that gives up returns no end. A planner re-deriving a planned scan's
+estimates (EXPLAIN's, `check_rechoose`) takes the ends its planning read (`ScanPlan::probed`) and walks nothing: walking
+again found another end after the planning's marks. Golden `a352_hot_reads` (18.6): both ends, dead entries at either
+end twice, 1,500 dead rows of 1 kB (estimates 9, 9, 1), an UPDATE, a partitioned table. Mutants: no LP_DEAD marks and no
+give-up each fail it. Reviews: agent 351 (btsim, sizing), 356 (scan.rs), 361 (paths.rs, plan.rs). Left: an UPDATE
+through an index counts its non-HOT versions' new entries in idx_tup_read (376 for 18.6's 202 on 200 rows; the golden's
+updates are HOT). A prepared statement's PREPARE (and Parse) plans in roll, where 18.6 only analyzes, and probes once
+more (19 scans for 18 over 7 EXECUTEs): under `ExecCtx::defer_estimates` the probe should count nothing, or not run with
+the binding deferred (agent 361).
+
 ## Where the LIMIT statements' time goes, stacked no-op casts dropped at planning, a window's Sort holds PostgreSQL's tuple (agent 361)
 
 After "A plain run executes the join tree EXPLAIN shows": the profile the coordinator asked for of the
