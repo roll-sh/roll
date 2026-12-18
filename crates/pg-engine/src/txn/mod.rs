@@ -4472,7 +4472,27 @@ impl TxnState {
     /// Lock relation `rel` in `mode` (LockRelationOid) until the transaction ends.
     pub fn lock_relation(&mut self, rel: u32, mode: LockMode, policy: WaitPolicy, name: &dyn Fn() -> String) -> Result<bool> {
         let key = locks::relation_key_bytes(self.db.oid, rel);
-        let got = self.lock(&key, mode, policy, &|| format!("relation \"{}\"", name()))?;
+        let what = || format!("relation \"{}\"", name());
+        // (A statement with no snapshot of its own (LOCK, ALTER TABLE, ...) that waits for
+        // the lock holds the catalog snapshot its name's lookup took, as 18.6's backend does
+        // (MyProc->xmin while LockRelationOid sleeps): a concurrent index build's
+        // WaitForOlderSnapshots waits for it, a deadlock where the build's session holds the
+        // lock waited for. Only once it is found taken; a plain VACUUM's isn't waited for
+        // (`Xids::set_safe_ic`).)
+        let got = if self.xmin.is_none() && matches!(policy, WaitPolicy::Block) {
+            match self.lock(&key, mode, WaitPolicy::SkipLocked, &what)? {
+                true => true,
+                false => {
+                    let _catalog = self.db.with_xids(|x| x.register_snapshot_in(self.xmin_slot.as_ref(), Some(self.id)));
+                    // (The virtual transaction id's lock, which that wait sleeps on: 18.6's
+                    // backend has it from its transaction's start.)
+                    self.hold_own_xact_lock();
+                    self.lock(&key, mode, policy, &what)?
+                }
+            }
+        } else {
+            self.lock(&key, mode, policy, &what)?
+        };
         // A lock writers' RowExclusiveLock conflicts with (SHARE and up: CREATE INDEX, ALTER
         // TABLE, CLUSTER, ...) waited for the transactions writing the table to end. What they
         // committed meanwhile is the command's to read, as PostgreSQL's index build (SnapshotAny)

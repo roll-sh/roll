@@ -367,6 +367,17 @@ k:int4 | count:int8
 > SET min_parallel_index_scan_size = 0
 -- SET
 
+> EXPLAIN (COSTS OFF) SELECT k, count(*) FROM a352i_l GROUP BY k ORDER BY k
+QUERY PLAN:text
+Finalize GroupAggregate
+  Group Key: k
+  ->  Gather Merge
+        Workers Planned: 2
+        ->  Partial GroupAggregate
+              Group Key: k
+              ->  Parallel Index Only Scan using a352i_lk on a352i_l
+-- EXPLAIN
+
 > SELECT k, count(*) FROM a352i_l GROUP BY k ORDER BY k
 k:int4 | count:int8
 1 | 70000
@@ -374,6 +385,17 @@ k:int4 | count:int8
 3 | 3333
 4 | 3334
 -- SELECT 4
+
+> EXPLAIN (COSTS OFF) SELECT m, count(*), count(m) FROM a352i_t GROUP BY m ORDER BY m
+QUERY PLAN:text
+Finalize GroupAggregate
+  Group Key: m
+  ->  Gather Merge
+        Workers Planned: 2
+        ->  Partial GroupAggregate
+              Group Key: m
+              ->  Parallel Index Only Scan using a352i_mc on a352i_t
+-- EXPLAIN
 
 > SELECT m, count(*), count(m) FROM a352i_t GROUP BY m ORDER BY m
 m:int4 | count:int8 | count:int8
