@@ -930,7 +930,9 @@ impl Engine {
         }
         self.store.mark_step(&r.id, &r.head, "setup")?;
 
-        // 4. Services: the change's repo at its head, every other repo at its default head.
+        // 4. Services: the change's repo at its head, every other repo at the head of the change
+        // it was paired with (`@roll preview with …`), else its branch of the same name, else its
+        // default head.
         // From roll apps' catalog when the project has services there, else the repos'
         // `roll.toml`.
         // Only repos the project stands for (`Workspace::trusts`): they run with its secrets.
@@ -944,7 +946,8 @@ impl Engine {
                 // Another Git URL service of the project: its own (production's) build.
                 Ok(Some(String::new()))
             } else {
-                self.head_for(&repo, r.branch.as_deref(), None).await
+                // Another repo of the project: the change it was paired with, else its usual head.
+                self.other_head(r, &repo, None).await
             }
         };
         match self.apps.catalog(&r.project_id).await.map_err(|e| anyhow::anyhow!("reading the project's services: {e:#}"))? {

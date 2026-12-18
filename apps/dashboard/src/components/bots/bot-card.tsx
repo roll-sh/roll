@@ -10,9 +10,8 @@ import { StateGlyph } from "./state-glyph";
 export const modelText = (b: Pick<PublicBot, "provider" | "model">) => b.model ?? `${providerName(b.provider)}, its default`;
 
 /**
- * A bot in a list (an owner's Bots tab, docs/code/bots.md §10.2.1): its hexagon with the state
- * ring, its name with the "bot" chip, its handle, its role, what it's doing, who made it and its
- * model. The whole card opens its profile.
+ * A bot in a list (an owner's Bots tab, docs/code/bots.md §10.2.1): its face, name with the "bot"
+ * chip, handle, role, activity, creator and model. The whole card opens its profile.
  */
 export function BotCard({ bot: b }: { bot: PublicBot }) {
   return (

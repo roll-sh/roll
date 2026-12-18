@@ -38,6 +38,29 @@ export interface PreviewService {
   error: string | null;
 }
 
+/** Another change one of the project's other repos runs at in a preview, in place of its usual
+ * head (`@roll preview with acme/api#481`), followed until it lands or closes. */
+export interface PreviewWith {
+  /** The repo, as the preview's services name theirs. */
+  repo: string;
+  change: string;
+  /** Its number in roll, and its host's merge request's where it's one (what people call it by). */
+  number: number;
+  merge_request?: number;
+  /** Its head as last followed: what that repo's services run. */
+  head: string;
+  /** Where the change is shown. */
+  url?: string;
+  by: string;
+  at: number;
+}
+
+/** The change of `with` that `service` runs, when its repo was paired with one. */
+export function runsWith(p: { with?: PreviewWith[] }, service: { repo: string }): (PreviewWith & { label: string }) | null {
+  const w = p.with?.find((x) => x.repo === service.repo);
+  return w ? { ...w, label: `${w.repo}#${w.merge_request ?? w.number}` } : null;
+}
+
 export interface PreviewResource {
   kind: PreviewKind;
   /** The resource in the project it branches. */
@@ -239,6 +262,8 @@ export interface Preview {
   regressions_compared?: boolean;
   /** The branch its change is into, when that isn't its repo's default branch: compared with that branch's preview when the project has one, else main's. */
   base_branch?: string;
+  /** The changes its project's other repos run at here, in place of their usual heads, by repo. */
+  with?: PreviewWith[];
   /** The keys it holds as placeholders (its egress proxy swaps each in for its hosts only), and
    * how many requests had one swapped in or were refused. Never a value. */
   /** How its head came up: when converging it started, and when each step first finished

@@ -2864,7 +2864,7 @@ async fn a_writers_comment_sets_the_page_and_the_comment_links_to_it() {
         other => panic!("{body}: {other:?}"),
     };
     let change = code.change_or_404(&c.id).unwrap();
-    let answer = backend.act(&change, said("@roll preview open /Checkout?step=2"), "@octo").await.unwrap();
+    let answer = backend.act(&change, said("@roll preview open /Checkout?step=2"), "@octo", &Pushes(&[])).await.unwrap();
     assert!(answer.contains(&format!("{web}/Checkout?step=2")), "{answer}");
     let p = store.preview(&id).unwrap();
     let token = store.access(&id).unwrap().and_then(|a| a.link_token().map(str::to_string)).expect("a link's token");
@@ -2873,7 +2873,7 @@ async fn a_writers_comment_sets_the_page_and_the_comment_links_to_it() {
     assert!(store.activity(&id).unwrap().iter().any(|a| a.message == "@octo said the page this change is about: /Checkout?step=2"));
 
     // `/` is no one page: the first service's own address again.
-    backend.act(&change, said("@roll preview open /"), "@octo").await.unwrap();
+    backend.act(&change, said("@roll preview open /"), "@octo", &Pushes(&[])).await.unwrap();
     assert_eq!((store.preview(&id).unwrap().page, store.preview(&id).unwrap().open_url), (None, None));
     assert!(comment().contains(&format!("| web | {web} |")), "{}", comment());
 }
@@ -2928,6 +2928,130 @@ async fn a_page_off_the_preview_or_from_outside_is_refused() {
     e.code.edit("chg_in", |c| c.description_page = None);
     e.engine.pass().await.unwrap();
     assert_eq!(page(&inside), None);
+}
+
+/// Another change's service in a preview (`@roll preview with acme/api#481`): asked by a writer
+/// of both repos, the project's other repo runs at that change's head here, in place of its
+/// default branch's; a push to that change redeploys it here, the record and the change's report
+/// say which head of which change it runs, and when that change lands (or `@roll preview
+/// without` is said) the repo is back at its usual head, said in the activity.
+#[tokio::test]
+async fn a_writer_of_both_repos_runs_another_changes_service_in_the_preview() {
+    let e = env(json!({ "enabled": true, "resources": { "redis:rdb_cache": "skip" } }));
+    e.code.open(change("chg_web", 4));
+    e.code.open(ChangeInfo { repo: "acme/api".into(), branch: Some("orders".into()), head: "cs_api481a".into(), github_pr: Some(481), ..change("chg_api", 9) });
+    e.engine.pass().await.unwrap();
+    let id = e.engine.store.row_by_change("chg_web").unwrap().unwrap().id;
+    let runs = |svc: &str| e.apps.deployed.lock()[&(id.clone(), svc.to_string())].clone();
+    let said = |what: &str| e.engine.store.activity(&id).unwrap().iter().any(|a| a.message.contains(what));
+    assert_eq!((runs("web"), runs("api")), ("cs_4a".to_string(), "cs_api0".to_string()), "the other repo at its default head");
+
+    let both = Pushes(&["acme/api"]);
+    let p = e.engine.pair(&id, "Acme/API", 481, "@octo", &both).await.unwrap();
+    let with: Vec<_> = p.with.iter().map(|w| (w.label(), w.head.as_str(), w.url.as_deref(), w.by.as_str())).collect();
+    assert_eq!(with, [("acme/api#481".to_string(), "cs_api481a", Some("https://github.test/acme/api/pull/481"), "@octo")]);
+    e.engine.pass().await.unwrap();
+    assert_eq!((runs("web"), runs("api")), ("cs_4a".to_string(), "cs_api481a".to_string()), "the other repo at that change's head");
+    assert!(said("@octo asked for acme/api at the head of acme/api#481 here"));
+
+    // A push to that change rebuilds its service here; the change's report says which head.
+    e.code.edit("chg_api", |c| c.head = "cs_api481b".into());
+    e.engine.pass().await.unwrap();
+    assert_eq!(runs("api"), "cs_api481b");
+    let reported = e.code.last_report("chg_web");
+    assert_eq!(reported.with.iter().map(|w| (w.label(), w.head.clone())).collect::<Vec<_>>(), [("acme/api#481".to_string(), "cs_api481b".to_string())]);
+    assert!(reported.services.iter().any(|s| s.repo == "acme/api" && s.revision.as_deref() == Some("cs_api481b")));
+
+    // `@roll preview without acme/api`: its usual head again; asked again, it's paired again.
+    e.engine.unpair(&id, "acme/api", "@octo").await.unwrap();
+    e.engine.pass().await.unwrap();
+    assert_eq!(runs("api"), "cs_api0");
+    e.engine.pair(&id, "acme/api", 481, "@octo", &both).await.unwrap();
+    e.engine.pass().await.unwrap();
+    assert_eq!(runs("api"), "cs_api481b");
+
+    // That change lands: the repo falls back to its usual head, and the activity says so.
+    e.code.edit("chg_api", |c| c.open = false);
+    e.engine.pass().await.unwrap();
+    assert_eq!((runs("web"), runs("api")), ("cs_4a".to_string(), "cs_api0".to_string()));
+    assert!(e.engine.store.preview(&id).unwrap().with.is_empty());
+    assert!(said("acme/api runs at its usual head again: it ran acme/api#481's, and that change landed or closed"));
+    let landed = e.engine.pair(&id, "acme/api", 481, "@octo", &both).await.unwrap_err();
+    assert!(matches!(&landed, roll_previews::Error::NotFound(why) if why.contains("no open change #481")), "{landed}");
+}
+
+/// Who may pair, and with what: a repo the preview's project doesn't stand for, someone who
+/// can't push to the other repo, and a fork's head (approved or not) are each refused saying why,
+/// and nothing is kept or run. A change that stops being its repo's own code is let go of too.
+#[tokio::test]
+async fn pairing_with_a_fork_a_repo_you_cant_push_to_or_one_outside_the_project_is_refused() {
+    use roll_workspace::{Kind as Res, Scope};
+    let e = env(json!({ "enabled": true, "resources": { "redis:rdb_cache": "skip" } }));
+    e.code.heads.lock().insert("evil/api@main".into(), "cs_evil0".into());
+    e.code.open(change("chg_web", 4));
+    e.code.open(ChangeInfo { repo: "acme/api".into(), head: "cs_api481".into(), github_pr: Some(481), ..change("chg_api", 9) });
+    e.code.open(ChangeInfo { repo: "acme/api".into(), head: "cs_fork".into(), github_pr: Some(482), trusted: false, approved: true, ..change("chg_fork", 10) });
+    e.code.open(ChangeInfo { repo: "evil/api".into(), head: "cs_evil1".into(), github_pr: Some(7), ..change("chg_evil", 11) });
+    e.engine.pass().await.unwrap();
+    let id = e.engine.store.row_by_change("chg_web").unwrap().unwrap().id;
+    let runs_api = || e.apps.deployed.lock()[&(id.clone(), "api".to_string())].clone();
+    let everything = Pushes(&["acme/api", "evil/api", "acme/web"]);
+
+    // A fork's head, approved to run in its own repo's preview: never here.
+    let fork = e.engine.pair(&id, "acme/api", 482, "@octo", &everything).await.unwrap_err();
+    assert!(matches!(&fork, roll_previews::Error::Forbidden(why) if why.contains("code from outside `acme/api`")), "{fork}");
+    // Someone who can push to this change's repo only.
+    let reader = e.engine.pair(&id, "acme/api", 481, "@octo", &Pushes(&["acme/web"])).await.unwrap_err();
+    assert!(matches!(&reader, roll_previews::Error::Forbidden(why) if why.contains("push to `acme/api` too")), "{reader}");
+    // A repo that isn't on the project's canvas, one that is but that the project doesn't stand
+    // for (anyone may put any repo on their own canvas), and the change's own repo.
+    struct NotEvil;
+    impl roll_workspace::Owners for NotEvil {
+        fn trusts(&self, _user: &str, _kind: Res, r: &str) -> bool {
+            r != "evil/api"
+        }
+        fn owns(&self, user: &str, kind: Res, r: &str) -> bool {
+            self.trusts(user, kind, r)
+        }
+    }
+    let outside = e.engine.pair(&id, "evil/api", 7, "@octo", &everything).await.unwrap_err();
+    assert!(matches!(&outside, roll_previews::Error::BadRequest(why) if why.contains("isn't another repo this preview's project stands for")), "{outside}");
+    let theirs = e.ws.create("usr_ada", "ada-shop", "", None).unwrap();
+    e.ws.set_owners(Arc::new(NotEvil));
+    for r in ["acme/web", "evil/api"] {
+        e.ws.place(Scope::All, &theirs.id, Res::Repo, r, 0.0, 0.0).unwrap();
+    }
+    e.engine.store.put_settings(&theirs.id, &roll_previews::Settings::default().patched(&json!({ "enabled": true })).unwrap()).unwrap();
+    e.code.heads.lock().insert("acme/web@feat/x".into(), "cs_x".into());
+    let (ada, _) = e.engine.create(&theirs.id, "acme/web", Some("feat/x"), None, "ada").await.unwrap();
+    for (repo, n) in [("evil/api", 7), ("acme/web", 104)] {
+        let refused = e.engine.pair(&ada.id, repo, n, "@ada", &everything).await.unwrap_err();
+        assert!(matches!(&refused, roll_previews::Error::BadRequest(why) if why.contains("isn't another repo this preview's project stands for")), "{repo}: {refused}");
+    }
+    e.engine.pass().await.unwrap();
+    assert!(e.engine.store.preview(&id).unwrap().with.is_empty() && e.engine.store.preview(&ada.id).unwrap().with.is_empty(), "nothing kept of a refusal");
+    assert_eq!(runs_api(), "cs_api0", "and nothing run");
+
+    // Paired with the repo's own change, which then stops being its repo's own code: let go of,
+    // and never run at that head. So is one whose repo the project stops standing for.
+    e.engine.pair(&id, "acme/api", 481, "@octo", &everything).await.unwrap();
+    e.engine.pass().await.unwrap();
+    assert_eq!(runs_api(), "cs_api481");
+    e.ws.remove(Scope::All, &e.project, Res::Repo, "acme/api").unwrap();
+    e.engine.pass().await.unwrap();
+    assert!(e.engine.store.preview(&id).unwrap().with.is_empty(), "a repo off the canvas");
+    e.ws.place(Scope::All, &e.project, Res::Repo, "acme/api", 0.0, 0.0).unwrap();
+    e.engine.pair(&id, "acme/api", 481, "@octo", &everything).await.unwrap();
+    e.engine.pass().await.unwrap();
+    assert_eq!(runs_api(), "cs_api481");
+    e.code.edit("chg_api", |c| {
+        c.trusted = false;
+        c.approved = true;
+        c.head = "cs_forked".into();
+    });
+    e.engine.pass().await.unwrap();
+    assert_eq!(runs_api(), "cs_api0");
+    assert!(e.engine.store.preview(&id).unwrap().with.is_empty());
 }
 
 /// The page a change is about leads its screenshot run, ahead of the project's other widths and
