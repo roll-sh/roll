@@ -226,14 +226,22 @@ fn withdraw_connect(code: &Code, u: &Using) -> Result<()> {
     Ok(())
 }
 
-/// The turn's card of `kind` asking what `payload.data` says, opened once in one write: its key is
-/// `github:{session}:{turn}:{hash of data}` (as `place::card` keys its own), so asking again in the
-/// turn shows the same card. Its `BotRequest`.
+/// The turn's open card of `kind` asking what `payload.data` says, or a new one, in one write: its
+/// key starts `github:{session}:{turn}:{hash of data}` (as `place::card` keys its own), so asking
+/// again in the turn shows the same open card, and once that one's answered or withdrawn, a new one.
+/// Its `BotRequest`.
 fn card(code: &Code, u: &Using, kind: &str, payload: &Value) -> Result<Value> {
-    let key = format!("github:{}:{}:{}", u.turn.session, u.turn.id, super::exchanges::hash_of(&payload["data"].to_string()));
-    code.in_write(|c, p| requests::open(c, p, &u.turn.session, Some(&u.turn.id), kind, Some(&u.person), payload, None, None, &key))?;
+    let base = format!("github:{}:{}:{}", u.turn.session, u.turn.id, super::exchanges::hash_of(&payload["data"].to_string()));
+    let fresh = format!("{base}:{}", crate::new_id("k"));
+    const OPEN: &str = "SELECT id FROM bot_requests WHERE substr(key, 1, length(?1)) = ?1 AND state = 'open' ORDER BY created_at DESC, id DESC LIMIT 1";
+    code.in_write(|c, p| {
+        if c.query_row(OPEN, [base.as_str()], |r| r.get::<_, String>(0)).optional()?.is_some() {
+            return Ok(vec![]);
+        }
+        requests::open(c, p, &u.turn.session, Some(&u.turn.id), kind, Some(&u.person), payload, None, None, &fresh)
+    })?;
     code.push_bot_session(&u.turn.session);
-    let id: String = code.db.sql().query_row("SELECT id FROM bot_requests WHERE key = ?", [key.as_str()], |r| r.get(0))?;
+    let id: String = code.db.sql().query_row(OPEN, [base.as_str()], |r| r.get(0))?;
     let r = requests::by_id(code, &id)?.ok_or_else(|| Error::NotFound(format!("request {id}")))?;
     Ok(requests::request_json(code, &r))
 }
@@ -295,6 +303,11 @@ async fn import(State(code): State<Arc<Code>>, caller: Caller, headers: axum::ht
         Signin::Missing => return Ok((StatusCode::ACCEPTED, Json(connect(&code, &u, "not_connected", None)?))),
         Signin::Expired => return Ok((StatusCode::ACCEPTED, Json(connect(&code, &u, "expired", None)?))),
         Signin::Ready(Reach::Unseen | Reach::NotInstalled) => return Ok((StatusCode::ACCEPTED, Json(connect(&code, &u, "install", Some(&full))?))),
+        // What the person can only read is theirs to know: a turn holding outside text, or an org's
+        // bot, hears the same as for a repository they can't see at all.
+        Signin::Ready(Reach::ReadOnly) if untrusted || !u.bot.personal() => {
+            return Ok((StatusCode::ACCEPTED, Json(connect(&code, &u, "install", Some(&full))?)));
+        }
         Signin::Ready(Reach::ReadOnly) => {
             return Err(refuse("no_push", format!("@{person} can't push to {full} on GitHub: importing it makes roll its landing authority, so it needs write access.")));
         }
@@ -498,7 +511,10 @@ fn carry_on(code: &Code, c: &Conn<'_>, promised: &mut Promises, r: &RequestRow, 
         if subject != person {
             return Ok(vec![]);
         }
-        let ask = ChatAsk { bot, person, asked_by: Some(person), principal: person, attended: true, direct: false, origin: "chat", message, model: bot.model.clone(), key: &key };
+        // Every carry-on is the person's own: their answer in their signed-in session
+        // (`check_answer`, `person_decides`) or their verified trip back from GitHub. So it's their
+        // direct chat turn, as an answer's words are (`requests::answer`).
+        let ask = ChatAsk { bot, person, asked_by: Some(person), principal: person, attended: true, direct: true, origin: "chat", message, model: bot.model.clone(), key: &key };
         let (turn, event) = queue_chat_turn(c, promised, &r.session, false, &ask)?;
         if let Some(repo) = works_in {
             c.execute("UPDATE bot_turns SET repo_id = ? WHERE id = ?", params![repo, turn])?;
@@ -598,18 +614,18 @@ async fn import_now(code: &Arc<Code>, caller: &Caller, r: &RequestRow, data: &Va
     let source = json!({ "installation_id": data["installation_id"], "owner": gh_owner, "repo": gh_repo });
     // Their sign-in now, as the card asked it: gone, expired or out of reach is a card, not a guess.
     let who = code.owner_name_of(person);
-    match people::reach(code, person, &crate::github::spec(&source)?).await? {
+    let private_now = match people::reach(code, person, &crate::github::spec(&source)?).await? {
         Signin::Missing => return Err(Error::Coded(409, "not_connected", format!("@{who} isn't connected to GitHub any more: nothing was imported."))),
         Signin::Expired => return Err(Error::Coded(409, "expired", format!("@{who}'s GitHub sign-in expired: nothing was imported."))),
         Signin::Ready(Reach::Unseen | Reach::NotInstalled) => {
             return Err(Error::Coded(403, "install", format!("@{who}'s GitHub sign-in doesn't reach it through roll's app any more: nothing was imported.")));
         }
         Signin::Ready(Reach::ReadOnly) => return Err(refuse("no_push", format!("@{who} can't push to it on GitHub any more: nothing was imported."))),
-        Signin::Ready(Reach::Pushable { .. }) => {}
-    }
+        Signin::Ready(Reach::Pushable { private }) => private,
+    };
     let mut input = json!({ "owner": into.name, "name": data["name"], "source": { "github": source } });
-    // The visibility the card showed: never more open than that.
-    input["visibility"] = json!(if data["visibility"] == "public" { "public" } else { "private" });
+    // Never more open than the card showed, nor than GitHub has it now: public only when both say so.
+    input["visibility"] = json!(if data["visibility"] == "public" && !private_now { "public" } else { "private" });
     let repo = code.create_repo_with(caller, &input, Some(person)).await?;
     // At most the person's own level on it now (a bot never administers).
     let asked = data["level"].as_str().and_then(level).unwrap_or(RepoPermission::Write);

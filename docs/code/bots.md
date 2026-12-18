@@ -944,7 +944,9 @@ request}`): into the turn's own space, an `approval` card "Import acme/app as ad
 give @scribe write" (`Import`, `Decline`); anywhere else, or with no place yet, §4.5's placement card
 for "app (private), imported from acme/app on GitHub" (`space:<owner>`, `decline`; its `place.what`
 says so and `github.action` is `import`), whose `space:` yes imports there. Either yes does the same
-below. Nothing is imported before the yes. A repository they only read is `403 no_push`; one roll
+below. Nothing is imported before the yes. A repository they only read is `403 no_push`, but only to their own bot in a turn holding nothing
+untrusted: an org's bot, or a turn holding outside text, hears it as a repository they can't see
+(the `install` card), so it can't learn what the person reads. One roll
 has connected already is `{status: "already_imported", repo}` (the bot asks for access with
 `set_bot_access`, the person's yes too).
 
@@ -952,7 +954,8 @@ has connected already is `{status: "already_imported", repo}` (the bot asks for 
 it out ("as on GitHub"); `"public"` is `400 bad_visibility`, since making a repository public is the
 person's call. The visibility it'll get (private when asked, else GitHub's) is in the card's title,
 in `GithubCard.visibility` (and the placement card's `place.visibility`), and in the card's bound
-data: the yes imports exactly that, never more open.
+data: the yes imports exactly that, and never more open than GitHub has it then (public only when
+the card said public and GitHub still does).
 On "Import", in the person's signed-in session and only theirs (not an admin's for them: it's their
 sign-in; `403 not_your_signin`; a teammate doesn't see the card at all, 404):
 1. Everything the bot's call checked is read again, before anything is made or placed: the switch,
@@ -989,8 +992,10 @@ the one repository it was told about (an exact `owner/name`), asks, and the card
 session until the person answers. Nothing is ever imported without them, and their list never
 reaches it.
 
-Cards are opened in one write with a key of their own (`github:{session}:{turn}:{hash of data}`,
-as §4.5's are), so asking again in a turn shows the same card.
+Cards are opened in one write with a key of their own (starting `github:{session}:{turn}:{hash of
+data}`, as §4.5's are), so asking again in a turn shows the same open card, and a new one once that
+one's answered or withdrawn. A card's carry-on turn is the person's own direct chat turn (they
+answered in their session, or came back from their own verified trip), so a woken bot lists again.
 
 **Other hosts.** GitLab, Bitbucket, Gitea and Azure DevOps (`crates/code-forge`) have no per-person
 sign-in: a connection is an owner's pasted token, managed by its admins (docs/code/hosts.md,

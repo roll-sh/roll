@@ -66,6 +66,8 @@ struct Mock {
     read_only: std::sync::atomic::AtomicBool,
     /// The App is installed nowhere the person reaches (`/user/installations` is empty).
     no_installs: std::sync::atomic::AtomicBool,
+    /// GitHub says acme/app is private (`GET /repos/{o}/{r}`) while set.
+    private: std::sync::atomic::AtomicBool,
     /// Tokens revoked through `DELETE /applications/{client_id}/token` (with the client's Basic).
     revoked: Mutex<Vec<String>>,
 }
@@ -101,6 +103,7 @@ async fn installation_repos(State(m): S) -> Json<Value> {
 async fn repo(State(m): S) -> Json<Value> {
     let mut r = repo_json(&m);
     r["permissions"] = json!({ "admin": false, "push": !m.read_only.load(Ordering::SeqCst), "pull": true });
+    r["private"] = json!(m.private.load(Ordering::SeqCst));
     Json(r)
 }
 
@@ -3382,6 +3385,21 @@ impl Bench {
         (turn.clone(), self.a.code.mint_turn_token(&turn, i64::MAX).unwrap())
     }
 
+    /// The bot's next turn a card queued, once the engine settled it, as it runs: its id and token.
+    /// Its own columns (direct, attended) are as roll queued them.
+    async fn carried(&self, request: &str) -> (String, String) {
+        let turn: String = self.a.code.db.sql().query_row("SELECT id FROM bot_turns WHERE key = ?", [format!("answer:{request}")], |r| r.get(0)).unwrap();
+        for _ in 0..100 {
+            let state: String = self.a.code.db.sql().query_row("SELECT state FROM bot_turns WHERE id = ?", [turn.as_str()], |r| r.get(0)).unwrap();
+            if !matches!(state.as_str(), "queued" | "dispatching") {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(30)).await;
+        }
+        self.set(&turn, "state = 'running', untrusted = 0, report = NULL, ended_at = NULL");
+        (turn.clone(), self.a.code.mint_turn_token(&turn, i64::MAX).unwrap())
+    }
+
     fn set(&self, turn: &str, set: &str) {
         self.a.code.db.sql().execute(&format!("UPDATE bot_turns SET {set} WHERE id = ?"), [turn]).unwrap();
     }
@@ -3444,6 +3462,14 @@ async fn bots_import_github_repos_with_their_persons_signin() {
     assert_eq!(b.request_state(&card_id), "answered");
     let by: String = a.code.db.sql().query_row("SELECT answered_by FROM bot_requests WHERE id = ?", [card_id.as_str()], |r| r.get(0)).unwrap();
     assert_eq!(by, b.ada_id);
+
+    // The turn the trip woke is her own chat's (she answered it herself): it lists.
+    let (carried, carried_token) = b.carried(&card_id).await;
+    let direct: i64 = a.code.db.sql().query_row("SELECT direct_chat FROM bot_turns WHERE id = ?", [carried.as_str()], |r| r.get(0)).unwrap();
+    assert_eq!(direct, 1);
+    let (s, v) = a.req("GET", list, None, Some(carried_token.as_str())).await;
+    assert_eq!((s, v["status"].as_str()), (StatusCode::OK, Some("ok")), "the woken turn lists: {v}");
+    b.set(&carried, "state = 'done'");
 
     // Connected, in her own chat: what she can push to (acme/old is read-only), never the token.
     let (s, v) = a.req("GET", list, None, bot).await;
@@ -3569,6 +3595,19 @@ async fn a_bots_github_card_is_its_persons_alone() {
     let (s, v) = a.req("POST", "/v1/code/github/me/authorize", Some(trip), Some(b.ada_token.as_str())).await;
     assert_eq!((s, v["code"].as_str()), (StatusCode::FORBIDDEN, Some("not_your_signin")), "a token isn't her session: {v}");
     assert_eq!(b.request_state(card["id"].as_str().unwrap()), "open");
+    // An install trip for the card that comes back without roll's state (an installation's own
+    // page drops it): the browser lands back in the chat, and the card stays open.
+    let mut req = axum::http::Request::post("/v1/code/github/me/install")
+        .header("content-type", "application/json")
+        .body(axum::body::Body::from(json!({ "owner": "ada", "return_to": "/dashboard/bots/ada/scribe", "request": card["id"] }).to_string()))
+        .unwrap();
+    req.extensions_mut().insert(roll_auth::SignedIn { user: "usr_ada".into(), handle: "ada".into(), admin: false, code_owner: Some(b.ada_id.clone()), fresh_until: 0, session: "ses_ada".into() });
+    let r = a.send(req).await;
+    assert_eq!(r.status(), StatusCode::OK);
+    let browser = r.headers().get("set-cookie").unwrap().to_str().unwrap().split(';').next().unwrap().to_string();
+    let r = a.send(axum::http::Request::get(format!("/v1/code/github/setup?installation_id={INSTALLATION}&setup_action=install")).header("cookie", browser).body(axum::body::Body::empty()).unwrap()).await;
+    assert_eq!(r.headers().get("location").unwrap().to_str().unwrap(), "https://roll.sh/dashboard/bots/ada/scribe?github=installed");
+    assert_eq!(b.request_state(card["id"].as_str().unwrap()), "open", "a way back without roll's state answers nothing");
     b.trip(Some(card["id"].as_str().unwrap())).await;
 
     // Her sign-in gone between the card and the yes: nothing imported, the card says why and
@@ -3631,6 +3670,22 @@ async fn a_bots_github_card_is_its_persons_alone() {
     assert_eq!(one["repos"][0]["full_name"], "acme/app", "Ada's sign-in, through acme's bot: {one}");
     let (s, v) = a.req("POST", "/v1/code/agents/acme/bots/rev/github/import", Some(json!({ "repo": "acme/app", "installation_id": INSTALLATION, "into": "ada" })), rev).await;
     assert_eq!((s, v["code"].as_str()), (StatusCode::FORBIDDEN, Some("outside_its_org")), "{v}");
+
+    // Made private on GitHub after a card said public: it comes in private.
+    let (_, v) = a.req("POST", import, Some(ask("flip")), bot).await;
+    let card = v["request"].clone();
+    assert_eq!(card["github"]["visibility"], "public", "{v}");
+    g.mock.private.store(true, Ordering::SeqCst);
+    let (_, v) = b.answer("ada", &card, "approve", None).await;
+    assert_eq!(v["answer"]["github"]["repo"], "ada/flip", "{v}");
+    assert_eq!(a.req("GET", "/v1/code/repos/ada/flip", None, Some(BENCH_ADMIN)).await.1["visibility"], "private");
+    g.mock.private.store(false, Ordering::SeqCst);
+    until("import", || async { a.req("GET", "/v1/code/repos/ada/flip", None, Some(BENCH_ADMIN)).await.1["import"]["state"] == "done" }).await;
+    // What she can only read stays hers to know: acme's bot hears it as a repository she can't see.
+    g.mock.read_only.store(true, Ordering::SeqCst);
+    let v = a.req("POST", "/v1/code/agents/acme/bots/rev/github/import", Some(json!({ "repo": "acme/app", "installation_id": INSTALLATION, "name": "probe" })), rev).await.1;
+    assert_eq!((v["status"].as_str(), v["reason"].as_str()), (Some("install_app"), Some("install")), "{v}");
+    g.mock.read_only.store(false, Ordering::SeqCst);
 
     // A teammate's turn of Ada's own bot: never Ada's sign-in. (Her running turn ends first, so
     // the next message is a turn of its own rather than a steer of it.)
