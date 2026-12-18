@@ -2672,6 +2672,11 @@ async fn change_variables(State(apps): S, Path((id, env)): Path<(String, String)
         if from == env {
             return Err(Error::BadRequest("copy_from is another environment".into()));
         }
+        // Copying values is revealing them there: every grant the request carries must reveal in
+        // `from`, as apps judges its protection (the gate decided the target only).
+        if !apps.allowed_on(&id, &from, |r| may(&ext, r, roll_auth::scope::Action::Reveal)).await? {
+            return Err(Error::Forbidden(format!("copying {from}'s variables needs reveal on {from}")));
+        }
         // Copying values is revealing them: production's, or a step-up environment's, ask a
         // fresh session as revealing them there does.
         need_fresh_on(&ext, &from, "copying production's variables")?;

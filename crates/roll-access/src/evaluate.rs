@@ -2014,11 +2014,14 @@ pub(crate) async fn copy_outcome(
     for (src, path) in sources {
         let (a, product, id, s2) = (access.clone(), row.product, id.clone(), src.clone());
         // A lookup that fails decides nothing in the request's favour.
-        let Ok(env) = tokio::task::spawn_blocking(move || a.resolvers.environment(product, &id, &s2)).await else {
+        let Ok((env, protected)) = tokio::task::spawn_blocking(move || (a.resolvers.environment(product, &id, &s2), a.resolvers.protected(product, &id, &s2))).await else {
             return Some((Outcome::Deny, src, path, None));
         };
         let mut from = r.clone();
         from.environment = Some(env.clone());
+        // The source's own protection, never the target's: a copy from a protected environment
+        // into one that isn't (a preview) is a reveal there. Unknown is protected.
+        from.protected = protected;
         // A source's folder as roll secrets spells it; one it would refuse decides nothing in the
         // request's favour (and is never asked about).
         if let Some(p) = path {
