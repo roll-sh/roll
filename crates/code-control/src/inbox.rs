@@ -105,7 +105,8 @@ pub(crate) fn put(c: &Conn<'_>, to: &str, reason: &str, kind: &str, subject: &st
             .as_str(),
         params![new_id("ibx"), to, kind, subject, repo, reason, actor, comment, t],
     )?;
-    Ok(())
+    // Their email too, as their setting chooses (in this write: a row never misses its mail).
+    crate::mail::queue(c, to, reason, kind, subject, repo, actor, comment)
 }
 
 /// The people a comment's text @mentions, as owner ids: `@name` naming a person (never a bot of
