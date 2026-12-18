@@ -1005,6 +1005,10 @@ export interface ScheduledAsk {
   created_by: string;
   created_at: number;
   updated_at: number;
+  /** The flow guard's marks it keeps for good, because a token that had read outside text or
+   * private data made or changed it (docs/mcp.md, "Hand-offs carry the marks"): each run starts
+   * with them. Saving it in the person's session clears them. Null when it keeps none. */
+  flow_marks?: { untrusted: string | null; private: string | null; why: string } | null;
 }
 /** `default_branch_moved`: the repo's default branch moved since the last run; `open_changes`: it has open changes. */
 export type RoutineCondition = "default_branch_moved" | "open_changes";

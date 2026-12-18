@@ -424,6 +424,10 @@ pub(crate) fn set_import(code: &Code, repo_id: &str, state: &str, commits: usize
     if let Err(e) = code.db.set_import(repo_id, Some(&v)) {
         tracing::warn!(repo = repo_id, error = %e, "recording import progress");
     }
+    // A flip, not each batch's progress: the start (nothing read yet), the end, a failure.
+    if state != "importing" || commits == 0 {
+        code.import_state(repo_id, state, error);
+    }
 }
 
 // ── marks: idempotency for notifications, deliveries and check-run ids ──

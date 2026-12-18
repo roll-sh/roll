@@ -17,6 +17,16 @@ export interface PlacedResource {
   x: number;
   y: number;
   added_at: number;
+  /** While its product is still making it, or gave up (docs/workspace.md, "Provisioning"); absent once ready. */
+  provisioning?: Provisioning;
+}
+
+/** A resource being made: a repo importing, a service's first deploy (docs/workspace.md, "Provisioning"). */
+export interface Provisioning {
+  state: "creating" | "failed";
+  /** Why it failed, in its product's words. */
+  error?: string;
+  at: number;
 }
 
 /** How a project shows itself (docs/workspace.md, "Shapes"); colours are the identity colours. */
@@ -131,8 +141,19 @@ export const WORKSPACE_EVENT_KINDS = [
   "invite.sent",
   "invite.accepted",
   "invite.revoked",
+  "project.created",
+  "project.updated",
+  "project.deleted",
+  "project.restored",
+  "resource.placed",
+  "resource.removed",
+  "resource.state",
+  "resource.changed",
 ] as const;
 export type WorkspaceEventKind = (typeof WORKSPACE_EVENT_KINDS)[number];
+
+/** Who holds a role on a project: the members page's history reads only these. */
+export const MEMBER_EVENT_FAMILIES = ["member.*", "group.*", "invite.*"];
 
 export interface WorkspaceEvent {
   seq: number;
@@ -147,6 +168,32 @@ export interface WorkspaceEventPage {
   /** The cursor for the next call (`after`). */
   next: number;
 }
+
+/**
+ * One event of the live feed (docs/workspace.md, "The live feed"): a project's event with its
+ * place in one sequence across every project the caller sees. `data` by kind:
+ * `resource.placed` {kind, ref, x, y, added_at, moved, provisioning}, `resource.removed` {kind, ref,
+ * reason: removed | moved | deleted}, `resource.state` {kind, ref, state: creating | ready |
+ * failed, error}, `resource.changed` {kind, ref, part, id, state, …: read its product again},
+ * `project.*` {name, …}; the members' kinds as in {@link WorkspaceEvent}.
+ */
+export interface LiveEvent {
+  /** Where a follower resumes after it: opaque, the server's own. */
+  cursor: string;
+  project: string;
+  at: number;
+  kind: WorkspaceEventKind;
+  data: Record<string, unknown> & { actor: string };
+}
+
+export interface LivePage {
+  events: LiveEvent[];
+  /** Opaque; a cursor the feed can't follow any more is a 410 `{code: "resync", next}`. */
+  next: string;
+}
+
+/** The live feed's route: a page as JSON, or every event as it's stamped with `Accept: text/event-stream` (`id:` is the cursor; `?after=` or `Last-Event-ID` resumes; `event: reset` with the head when it can't). */
+export const LIVE_FEED = "/v1/workspace/feed";
 
 /**
  * A person's shortcut to something in one of their orgs (docs/workspace.md, "Shortcuts"): a
@@ -174,6 +221,16 @@ const resource = (id: string, kind: ResourceKind, ref: string) =>
 
 export const workspaceApi = {
   projects: () => call<WorkspaceProject[]>("GET", "/v1/workspace/projects"),
+  project: (id: string) => call<WorkspaceProject>("GET", project(id)),
+  /** The live feed after a cursor, as a page; `latest` answers no events and the head's cursor. */
+  feed: (q: { after?: string; limit?: number; latest?: boolean } = {}) => {
+    const p = new URLSearchParams();
+    if (q.latest) p.set("latest", "1");
+    if (q.after !== undefined) p.set("after", q.after);
+    if (q.limit !== undefined) p.set("limit", String(q.limit));
+    const qs = p.toString();
+    return call<LivePage>("GET", `${LIVE_FEED}${qs ? `?${qs}` : ""}`);
+  },
   /** `org` (a name or `org_…`) makes it the org's (docs/orgs.md): an admin of the org's. */
   create: (name: string, look: { description?: string; icon?: WorkspaceIcon | null; org?: string } = {}) =>
     call<WorkspaceProject>("POST", "/v1/workspace/projects", { name, ...look }),
