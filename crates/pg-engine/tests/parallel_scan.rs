@@ -2573,7 +2573,9 @@ fn is_distinct_body() {
         ("3 IS DISTINCT FROM b", "(b <> 3 OR b IS NULL)"),
         ("a IS DISTINCT FROM 3 AND b IS NOT DISTINCT FROM 1", "(a <> 3 OR a IS NULL) AND b = 1"),
     ] {
-        let q = |w: &str| format!("SELECT count(*), sum(id::int8), min(id), max(id) FROM (SELECT id FROM dt WHERE {w} OFFSET 0) x");
+        // (An aggregate straight over the scan: its workers take it only when the filter is
+        // a kernel, `start_parallel`.)
+        let q = |w: &str| format!("SELECT count(*), sum(id::int8), min(id), max(id) FROM dt WHERE {w}");
         let before = started();
         let got = out(&mut s, &q(test));
         assert!(started() > before, "{test}: its filter is a kernel, run in the scan's workers");
@@ -2581,15 +2583,11 @@ fn is_distinct_body() {
         assert!(!got[0].starts_with("ERROR") && !got[0].contains("Int8(0)"), "{test}: {got:?}");
     }
     // (An operand that is neither a column nor a constant: the row path, as before.)
-    let q = "SELECT id FROM dt WHERE a + 1 IS DISTINCT FROM 4";
+    let q = "SELECT count(*), sum(id::int8) FROM dt WHERE a + 1 IS DISTINCT FROM 4";
     let before = started();
     let got = out(&mut s, q);
     assert_eq!(started(), before, "{q}: no kernel");
-    let mut same = out(&mut s, "SELECT id FROM dt WHERE (a + 1 <> 4 OR a IS NULL)");
-    let mut got = got;
-    got.sort();
-    same.sort();
-    assert_eq!(got, same, "{q}");
+    assert_eq!(got, out(&mut s, "SELECT count(*), sum(id::int8) FROM dt WHERE (a + 1 <> 4 OR a IS NULL)"), "{q}");
     // (A user's `=`, which IS DISTINCT FROM takes by its name: the row path, and its answer.)
     s.query(
         "CREATE TYPE dpt AS (x int, y int); \
@@ -2601,11 +2599,11 @@ fn is_distinct_body() {
     // (A composite column under the built-in record `=`: the row path too, agent 351's ask.)
     s.query("CREATE TYPE dq AS (x int, y int); CREATE TABLE dv (id int, p dq)").unwrap();
     s.query("INSERT INTO dv SELECT i, CASE WHEN i % 5 = 0 THEN NULL ELSE ROW(i % 4, 1)::dq END FROM generate_series(1, 20000) i").unwrap();
-    let q = "SELECT count(*) FROM (SELECT id FROM dv WHERE p IS DISTINCT FROM ROW(2, 1)::dq OFFSET 0) x";
+    let q = "SELECT count(*) FROM dv WHERE p IS DISTINCT FROM ROW(2, 1)::dq";
     let before = started();
     assert_eq!(out(&mut s, q), ["[Int8(16000)]"], "{q}");
     assert_eq!(started(), before, "{q}: a record's `=` is no kernel");
-    let q = "SELECT count(*) FROM (SELECT id FROM du WHERE p IS DISTINCT FROM ROW(2, 0)::dpt OFFSET 0) x";
+    let q = "SELECT count(*) FROM du WHERE p IS DISTINCT FROM ROW(2, 0)::dpt";
     let before = started();
     assert_eq!(out(&mut s, q), ["[Int8(15000)]"], "{q}: by the user's `=`");
     assert_eq!(started(), before, "{q}: a user's `=` is no kernel");
