@@ -1481,7 +1481,8 @@ layer, table read or background work.
   up to 1.5 s for it, a beat and the replica's lag (one waiting read at a time reads the replica,
   every 50 ms; at most 256 wait, 8 of one client: one address, or an IPv6 address's /56), then
   sends the read to the home. A `seq` more than 2^20 past the newest this node has seen goes home
-  at once, and a header that isn't one number of 1 to 20 digits is 400 `bad_min_seq`. The wait
+  at once, and a header that isn't one number of 1 to 20 digits is 400 `bad_min_seq` on roll
+  secrets' routes (every other product's ignores it, writes the home stamps included). The wait
   comes before the gate, so the caller's token, session and memberships are read from a replica
   that has the write too. The /56 can group a mobile carrier's neighbouring subscribers:
   accepted, it only sends their reads home.
@@ -1493,11 +1494,13 @@ layer, table read or background work.
     confirmation), the workspace (`/v1/workspace`: a project, a member added, a role), and the
     products that write into roll secrets in process (`/v1/apps`: a service's variables;
     `/v1/search`: a stored password; `/v1/previews`). Their reads, and every other product's
-    answers, carry none: a read region sends them home.
+    answers, carry none: a read region sends them home. They ignore a malformed `X-Roll-Min-Seq`
+    rather than answering 400: only roll secrets' routes read one.
   - **A credential the replica doesn't have yet.** A token (`rlt_`, `rlo_`) or session cookie the
     replica doesn't know isn't refused in a read region: it goes to the home as it came, which
     decides it, with or without `X-Roll-Min-Seq` (a made-up token's checksum fails before any
-    lookup, so only a token roll could have made costs a hop, as any write does). A grant
+    lookup, and a cookie that isn't a session's shape, `rls_` and 64 hex digits, is no session
+    there and then, so only a credential roll could have made costs a hop, as any write does). A grant
     narrowed, or a member removed, the replica hasn't replayed is still allowed there until it
     has: see "Revocations in a read region" below.
   - **Who sends it.** `roll` and the six runtime clients send it by themselves (`roll` remembers
@@ -3074,7 +3077,9 @@ repository that can't be searched here (the index not ready, roll code off) make
 nothing at all rather than guess. Whether a name appears in a repository says something about its contents,
 so the check is only for a caller who may read every repository on the canvas, as a `GET` of it
 on roll code would be decided now: the operator; a token whose own rules read it; a signed-in
-person whom roll code lets read it (their own, their orgs', a public one); a token of roll-access's
+person whom roll code lets read it (their own, their orgs', a public one: the gate's
+`Access::acting_may` asks roll code about the person, as it decides their session's request, and
+holds a session to no agent rule, a session being a person); a token of roll-access's
 that the gate would let read it (`Access::acting_may` on `GET /v1/code/repos/{owner}/{repo}`, its
 rules and the policy's guardrails, an agent's call held as one), and, a person's, whose person roll
 code lets read it (rolld's `CodeRefs::may_read`, never cached). Never a person's session rules:
@@ -10347,7 +10352,8 @@ reads any key there alone.
   production:/api until it's removed"), made from the definition, not from anything the person
   wrote. The approval is bound to that definition by a digest computed the same way when it's
   opened and when the registration is made again: one approval pays for exactly that registration,
-  once, within the hour. A look approval never stands in for it, nor it for a look. A rule over
+  once, within the hour (one a change request holds for its author waits for that request
+  instead: "Links into it"). A look approval never stands in for it, nor it for a look. A rule over
   every environment needs one in each environment that asks. Registrations made before the
   protection was turned on **keep running**: turning it on revokes nothing (its audit row counts
   them: "reveal approval on (3 registrations made before it keep running)"); review them in
@@ -10367,13 +10373,27 @@ reads any key there alone.
   removed"). A person's write that makes one (a set, a move, a rollback, a promote that copies
   one, a new environment's values) or the imports that add one wait on a lasting approval for
   exactly it, used in the same write, which records it (no look approval pays for it); the
-  operator and tokens with no person record theirs without one. A change request that adds one is
-  its author's: opening it asks that the author has that approval (unused, so they learn before
-  anyone reviews it), and applying it uses the author's, in the apply's write, whoever applies,
-  and records the link as the author's. An applier never stands in for an author whose reveals
+  operator and tokens with no person record theirs without one. A change request that adds one (a
+  value set, or a key moved in with its references: read from the references it keeps, else by
+  opening it with the project's key, never logged) is its author's: opening it asks the author's
+  session for a recent sign-in where the environment it reads asks one (step-up, as a direct write
+  does), and **holds** an approved, unused lasting approval of theirs for exactly it, in the write
+  that opens it (else 403 `lasting_approval_required`, so they learn before anyone reviews it). A
+  held approval (`held_by` the request, on the reveal request) no longer waits out its hour: it
+  waits for that request, is used by nothing else meanwhile (two requests racing for one: one
+  holds it), and is let go when the request is closed, rejected or goes stale (a rejected one
+  reopened holds it again while it's unused), as Infisical and Doppler keep a change's approval
+  until it merges. Applying it uses the held one (else one of the author's, free and within the
+  hour), in the apply's write, whoever applies, and records the link as the author's; the audit
+  rows (`reveal_request.use`, `link.record`) name the applier and say "for" the author. With none,
+  applying is 403 `author_lasting_approval_required`, naming the author and the link and carrying
+  nothing to ask with (the dashboard offers the applier no ask: only the author can). An author
+  that was a token since revoked or expired never spends one: applying a request that would makes
+  it `stale` (409), its person opens it again. An applier never stands in for an author whose reveals
   wait (a token with no person applying Ada's request still needs hers), nor asks for their own. Writing the same
   value again, or the same imports, asks nothing; a link the value or the imports no longer have
-  goes with its record. roll's own rotations and renames make none. Personal values aren't
+  goes with its record. A recorded link keeps resolving after its maker leaves the project (its
+  approval holds it, as for any registration): an approver removes it by having the value changed. roll's own rotations and renames make none. Personal values aren't
   links: their person is their only reader, and each of their reads is asked anyway. **The
   resolver hands a value out through such a link only while it's recorded**, to every reader:
   without a record it's a problem ("…reaches production, which asks for approved reveals, through
@@ -10385,8 +10405,8 @@ reads any key there alone.
   keeps) and values of environments in their recovery window (a recovered one keeps its links).
   Links into an environment that already asked when roll began recording them were recorded the
   same way, once more after every node recorded them (`secrets-gated-links-before-2`: links nodes
-  from before wrote during that deploy), project by project, each marked in the write that records
-  it. A project whose data key doesn't open at that start (a sealed start, its customer's KMS
+  from before wrote during that deploy), project by project (a deleted one in its recovery window
+  too, so recovering it finds its links), each marked in the write that records it. A project whose data key doesn't open at that start (a sealed start, its customer's KMS
   refusing) has everything but its values from before references were kept recorded, and only
   those wait for a start where it opens; no other project waits on it. A digest leaves out what no
   one is handed through a link with no record (a value through such an import, a reference's
@@ -11039,7 +11059,7 @@ region:
   region answers from its replica only once the replica has reached it, waiting up to 1.5 s, and
   otherwise sends the request to the home, which is always current; the wait comes before the
   caller's credential is looked up. One header of 1 to 20 digits; anything else is 400
-  `bad_min_seq` (on a route the home stamps; elsewhere it's ignored).
+  `bad_min_seq` on roll secrets' routes (`/v1/secrets`); everywhere else it's ignored.
 
 | Route | Body | Answer |
 | --- | --- | --- |
@@ -11113,7 +11133,7 @@ region:
 | `GET /environments/{env}/requests/{id}` | | `Request` |
 | `GET /environments/{env}/requests/{id}/values?key=&path=` | | `RequestValue[]` (`reveal`; audited: the value now and the one proposed; `key`: that item alone, 404 when the request doesn't change it; 409 once it's applied, closed or stale, when it carries no value) |
 | `POST /environments/{env}/requests/{id}/review` | `{verdict: "approve"\|"reject", comment?}` | `Request` |
-| `POST /environments/{env}/requests/{id}/apply` | `{bypass?, reason?}` (`reason` required with `bypass`, audited; `bypass` as rollback's) | `Request` |
+| `POST /environments/{env}/requests/{id}/apply` | `{bypass?, reason?}` (`reason` required with `bypass`, audited; `bypass` as rollback's) | `Request` (403 `author_lasting_approval_required` when it adds a link into an environment that asks for approved reveals and its author holds no approval for it, with nothing to ask with; 409 `stale` when that author was a token that's gone: "Links into it") |
 | `POST /environments/{env}/requests/{id}/close` | | `Request` |
 | `POST /environments/{env}/requests/{id}/reopen` | | `Request` (its author, or a standing admin from their signed-in session or the operator: 403 for an elevation, 403 `needs_session` for a token or a call through roll MCP; 409 unless it's `rejected`: every review dropped, `open`, its approvers mailed again) |
 | `GET /environments/{env}/reveal-requests?state=` | | `RevealRequest[]`, newest first (200 at most): the caller's own, and those of folders they're an admin of on their standing role (`state`: `open`, `approved`, `denied`, `used` or `expired`) ("Approved reveals") |

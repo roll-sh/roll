@@ -2025,6 +2025,12 @@ pub fn authorize_loopback(ctx: &Ctx, st: &crate::meta::ClusterState, alias: &str
         });
     }
     let Some(p) = ctx.principal.get().filter(|p| !p.is_superuser()) else { return Ok(exprs) };
+    // A linked cluster's request names no further remote, this cluster's loopback included,
+    // on either dialect and for every API that reads one: it reads by the names its link
+    // sends, under the link's ceiling, never by another alias.
+    if ctx.request.header(crate::remote::links::REMOTE_ACCESS_HEADER).is_some() {
+        return Err(denied(p, action, Some(&[format!("{alias}:")])));
+    }
     let eff = effective(&file_roles(ctx.cluster), st, p);
     if let Some(id) = p.os() {
         if id.link.is_some() {

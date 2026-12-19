@@ -2389,10 +2389,10 @@ export function createCodeApi(
     /** Newest first, 200 at most. `state`: one or several, comma-separated; `before`: numbered
      *  below it (the next page); `q`: the title holds it, any case. */
     /** A page of a repo's pull requests: `before` a number, narrowed as `ChangeQuery` says (`@me`: the caller). */
-    changes: (repo: string, state?: ChangeState | string, page: { before?: number } & ChangeQuery = {}) =>
+    changes: (repo: string, state?: ChangeState | string, page: { before?: number; page?: number } & ChangeQuery = {}) =>
       call<Change[]>(
         "GET",
-        `${rp(repo)}/changes${qs({ state, before: page.before, q: page.q || undefined, author: page.author, label: page.label, review_requested: page.review_requested, draft: page.draft === undefined ? undefined : String(page.draft), assignee: page.assignee, milestone: page.milestone })}`,
+        `${rp(repo)}/changes${qs({ state, before: page.before, q: page.q || undefined, author: page.author, label: page.label, review_requested: page.review_requested, draft: page.draft === undefined ? undefined : String(page.draft), assignee: page.assignee, milestone: page.milestone, sort: page.sort, direction: page.direction, page: page.page })}`,
       ),
     createChange: (repo: string, body: ChangeInput) => call<Change>("POST", `${rp(repo)}/changes`, body),
     /** By per-repo number, or by `chg_…` id (landed events and work items carry ids). */
@@ -2592,7 +2592,7 @@ export function createCodeApi(
 
     /** `state`: one or several, comma-separated (finished ones come newest first); `before`: numbered below it (the next page); `q`: the title holds it. */
     /** A page of a repo's issues, narrowed as `WorkQuery` says (`@me`: the caller; assignee `none`: nobody). */
-    work: (repo: string, q: { state?: WorkState | string; before?: number; limit?: number } & WorkQuery = {}) => call<WorkItem[]>("GET", `${rp(repo)}/work${qs({ ...q, q: q.q || undefined })}`),
+    work: (repo: string, q: { state?: WorkState | string; before?: number; page?: number; limit?: number } & WorkQuery = {}) => call<WorkItem[]>("GET", `${rp(repo)}/work${qs({ ...q, q: q.q || undefined })}`),
     createWork: (repo: string, body: WorkInput) => call<WorkItem>("POST", `${rp(repo)}/work`, body),
     /** The highest-priority open item, leased to `agent`; null when there's nothing to do. */
     claim: (repo: string, agent: string, opts: { labels?: string[]; lease_s?: number } = {}) =>

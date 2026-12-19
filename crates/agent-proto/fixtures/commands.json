@@ -125,7 +125,8 @@
       }
     },
     "agents": 2,
-    "private_to": "own_ana"
+    "private_to": "own_ana",
+    "runtime_mode": "full_access"
   },
   {
     "type": "bot.start",

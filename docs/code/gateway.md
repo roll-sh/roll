@@ -924,7 +924,7 @@ The owner's plan is on the relay (`GatewayPlan`, docs/code/http-api.md, "Gateway
 | `PUT …/gateway/public` | Turn the public address on or off ("The public address") |
 | `POST …/gateway/keys` | A key for the public address, sealed to the asker |
 | `DELETE …/gateway/keys/{client}` | Revoke one (a member: one they made) |
-| `POST …/gateway/links` | Create a one-time guest link and show its token once |
+| `POST …/gateway/links` | Create a one-time guest link and show its token once. With `enable_public: true` it also turns the gateway's public address on, which makes every existing key work there again |
 | `GET …/gateway/links` | List pending links and claimed guest keys |
 | `DELETE …/gateway/links/{id}` | Revoke a guest's link or key |
 | `POST …/gateway/links/claim` | Exchange a live link for a key sealed to the guest, without a roll account |
