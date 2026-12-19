@@ -159,14 +159,42 @@ pub fn wrap_location(store: &Store, domain: &str, preview: &str, project: &str, 
     Ok(format!("{base}?{}{}", with_state(&pairs, Some(format!("state={wrapped}"))), fragment.map(|f| format!("#{f}")).unwrap_or_default()))
 }
 
-/// The start route's answer ([`START_PATH`]): the authorize URL in its query's single `to`, with
-/// roll's wrapper as its `state`, as [`wrap_location`] wraps a service's redirect. Only an https
-/// URL (http too when `http_ok`: roll's own previews are plain http) on a provider host the
-/// project names in `by_host` or a [`WELL_KNOWN`] one, so the start sends a browser nowhere but
-/// a provider that answers to roll's callback. `Err`: why not, for a 400 page. The caller checks
-/// the preview (through its gate, trusted).
+/// A preview's service's redirect (`location`, its `Location`) with roll's wrapper as its
+/// `state` ([`wrap_location`], the app's path by the project's rules), when the preview is live
+/// and runs trusted code now and `service` isn't a run on a copy of its data. None: leave the
+/// answer as it came. Previews' own proxy and roll apps' (`Engine::oauth_wrap`) both ask this.
+pub fn wrap_redirect(store: &Store, domain: &str, preview: &str, service: &str, location: &str) -> Option<String> {
+    if service.split_once('@').is_some_and(|(_, tag)| crate::on_a_copy(tag)) {
+        return None;
+    }
+    let row = store.row(preview).ok()?;
+    if !row.trusted || row.desired == crate::Desired::Deleted {
+        return None;
+    }
+    let settings = store.settings(&row.project_id).unwrap_or_default();
+    wrap_location(store, domain, preview, &row.project_id, service, |h| app_path(&settings.oauth_callback_paths, settings.oauth_callback_path.as_deref(), h), location).ok()
+}
+
+/// The start route's answer ([`START_PATH`]) for a preview's `service`, once the visitor is
+/// through the preview's gate: the authorize URL to send the browser to ([`start`]), or why not,
+/// for a plain 400 page. A preview that's gone, runs a fork's code now, or a run on a copy of its
+/// data never starts one. Previews' own proxy and roll apps' (`Engine::oauth_start`) both ask this.
+pub fn start_for(store: &Store, domain: &str, http_ok: bool, preview: &str, service: &str, query: Option<&str>) -> Result<String, String> {
+    let row = store.row(preview).ok().filter(|r| r.desired != crate::Desired::Deleted).ok_or("This preview is gone.")?;
+    if !row.trusted || service.split_once('@').is_some_and(|(_, tag)| crate::on_a_copy(tag)) {
+        return Err("This preview runs code from a fork, which never takes a sign-in through the project's callback.".into());
+    }
+    let settings = store.settings(&row.project_id).unwrap_or_default();
+    start(store, domain, preview, &row.project_id, service, &settings, http_ok, query)
+}
+
+/// The start route's authorize URL: the one in its query's single `to`, with roll's wrapper as
+/// its `state`, as [`wrap_location`] wraps a service's redirect. Only an https URL (http too when
+/// `http_ok`: roll's own previews are plain http) on a provider host the project names in
+/// `by_host` or a [`WELL_KNOWN`] one, so the start sends a browser nowhere but a provider that
+/// answers to roll's callback. `Err`: why not, for a 400 page. [`start_for`] checks the preview.
 #[allow(clippy::too_many_arguments)]
-pub fn start(store: &Store, domain: &str, preview: &str, project: &str, service: &str, settings: &crate::settings::Settings, http_ok: bool, query: Option<&str>) -> Result<String, String> {
+fn start(store: &Store, domain: &str, preview: &str, project: &str, service: &str, settings: &crate::settings::Settings, http_ok: bool, query: Option<&str>) -> Result<String, String> {
     let pairs = pairs(query.unwrap_or(""));
     let tos: Vec<&String> = pairs.iter().filter(|(k, _, _)| k == "to").map(|(_, v, _)| v).collect();
     let [to] = tos[..] else { return Err("Send the browser here with one to: the provider's authorize URL (/_roll/oauth/start?to=…).".into()) };
@@ -306,7 +334,7 @@ fn decode(s: &str) -> String {
 }
 
 /// Percent-encoding of everything but RFC 3986's unreserved characters.
-pub(crate) fn encode(s: &str) -> String {
+pub fn encode(s: &str) -> String {
     s.bytes().map(|b| if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'.' | b'_' | b'~') { (b as char).to_string() } else { format!("%{b:02X}") }).collect()
 }
 

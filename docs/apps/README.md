@@ -2225,6 +2225,13 @@ others then to previews with it (`FeedbackNotes::keep_session`'s `RequestLines`)
 joins them by id as its own proxy's. Nobody else's answers carry either header, and nobody else's
 requests are kept
 (`api.rs::a_session_keepers_answers_on_a_preview_name_rolls_line_for_the_waterfall`).
+**Sign-ins** through the project's OAuth callback (docs/previews.md, "OAuth callbacks") go
+through the same port: on a `pv-` environment's own host, an app's 3xx has its `Location` wrapped
+when roll previews wraps it (`FeedbackNotes::oauth_wrap`: a trusted preview's authorize URL naming
+the callback; nothing else in the answer changes), and `/_roll/oauth/start?to=` is answered after
+the environment's gate from roll previews (`FeedbackNotes::oauth_start`: 302, else a 400 page;
+`no-store`). Other environments, a deployment's URL and roll's own answers are never asked about
+(`api.rs::a_trusted_previews_sign_in_is_wrapped_for_the_projects_callback`).
 Each browser a link lets in is its own visitor for previews' replay limits: redeeming the link
 sets a random host-only `HttpOnly` visit cookie (roll's alone, never logged) when it has none.
 It's taken out of every request to a `pv-` environment before anything else, so the app never

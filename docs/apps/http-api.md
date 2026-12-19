@@ -1350,6 +1350,15 @@ An answer's tags are its `Cache-Tag`, `Netlify-Cache-Tag` and `Vercel-Cache-Tag`
 and `Surrogate-Key` (space-separated), at most 128, matched in any case; those headers never reach
 a visitor, kept or not.
 
+`GET /_roll/oauth/start?to=<authorize URL>` on a preview's (`pv-…`) own host, after the
+environment's gate (a stranger gets its 401 or sign-in): roll previews' sign-in a page starts
+(docs/previews.md, "OAuth callbacks"): 302 to the authorize URL with its `state` wrapped, else a
+400 page saying why (another method, a deployment's URL, a fork's preview, a `to` roll previews
+refuses), never a `Location`; `Cache-Control: no-store`, `Referrer-Policy: no-referrer`. On any
+other environment it's the app's path. A `pv-` environment's app's 3xx on its own host has its
+`Location` wrapped the same way when it's such an authorize URL of a trusted preview's; nothing
+else in it changes.
+
 `POST /_roll/awake/{id}/{env}/{token}?instance=&for=` on the apps listener (a web service's
 instances' `ROLL_AWAKE_URL`, sealed; the environment's `rlr_` instance token): the instance named
 isn't suspended, put to sleep or scaled in for `for` seconds (1–900, default 60; a longer hold

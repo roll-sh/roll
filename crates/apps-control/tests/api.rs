@@ -9049,6 +9049,86 @@ async fn a_previews_share_link_lets_its_guest_in_until_it_ends() {
     assert_eq!(send("GET", "/pricing", jar, None, "").await.unwrap().status(), StatusCode::UNAUTHORIZED);
 }
 
+/// Sign in with Google in a preview roll apps serves (docs/previews.md, "OAuth callbacks"): a
+/// trusted preview's redirect to a provider has its `Location` wrapped by roll previews and
+/// nothing else changed; an untrusted preview's and production's pass as they came (production's
+/// never asked about). `/_roll/oauth/start` is behind the preview's gate: a stranger gets its 401,
+/// a visitor with the link the 302 roll previews answered.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_trusted_previews_sign_in_is_wrapped_for_the_projects_callback() {
+    use apps_control::integrations::{FeedbackNotes, Note};
+    let w = world().await;
+    let (svc, _) = image_service(&w, "web", json!({"port": 80})).await;
+    let id = svc["id"].as_str().unwrap().to_string();
+    let token = "t".repeat(32);
+    let mut hosts = BTreeMap::new();
+    for (env, untrusted) in [("pv-ok", false), ("pv-fork", true)] {
+        let base = format!("/v1/apps/services/{id}/environments/{env}");
+        let (st, e) = call(&w.api, "PUT", &base, Some(json!({"ephemeral": true, "access": {"token": token}, "untrusted": untrusted}))).await;
+        assert_eq!(st, StatusCode::OK, "{e}");
+        let (_, d) = call(&w.api, "POST", &format!("{base}/deploys"), Some(json!({}))).await;
+        settled(&w, &id, env, d["id"].as_str().unwrap()).await;
+        hosts.insert(env, host(&call(&w.api, "GET", &base, None).await.1["url"]));
+    }
+    hosts.insert("production", host(&call(&w.api, "GET", &format!("/v1/apps/services/{id}/environments/production"), None).await.1["url"]));
+    // roll previews: it wraps what it's asked about but a fork's, and starts a sign-in the same.
+    #[derive(Default)]
+    struct Previews(Mutex<Vec<String>>);
+    #[async_trait]
+    impl FeedbackNotes for Previews {
+        async fn notes(&self, _service: &str, _env: &str, _path: &str) -> anyhow::Result<Vec<Note>> {
+            Ok(Vec::new())
+        }
+        fn keeps_recordings(&self) -> bool {
+            false
+        }
+        async fn keep_recording(&self, _service: &str, _env: &str, _visitor: &str, _bytes: Vec<u8>) -> Result<Option<String>, (u16, String)> {
+            Ok(None)
+        }
+        async fn oauth_wrap(&self, _service: &str, env: &str, location: &str) -> Option<String> {
+            self.0.lock().push(env.to_string());
+            (env != "pv-fork").then(|| location.replace("state=app-1", "state=roll1.wrapped"))
+        }
+        async fn oauth_start(&self, _service: &str, env: &str, query: Option<&str>) -> Result<String, String> {
+            self.0.lock().push(format!("start {env}"));
+            assert_eq!(query, Some("to=https%3A%2F%2Faccounts.google.com%2Fo"));
+            Ok("https://accounts.google.com/o?state=roll1.started".into())
+        }
+    }
+    let previews = Arc::new(Previews::default());
+    w.apps.set_feedback_notes(previews.clone());
+    let ask = |env: &'static str, path: &'static str, with_link: bool| {
+        let mut r = Request::builder().uri(path).header("host", &hosts[env]);
+        if with_link {
+            r = r.header("cookie", format!("roll_access_{env}={token}"));
+        }
+        let public = w.public.clone();
+        async move {
+            let resp = public.oneshot(r.body(Body::empty()).unwrap()).await.unwrap();
+            let (parts, body) = resp.into_parts();
+            (parts.status, parts.headers, String::from_utf8(body.collect().await.unwrap().to_bytes().to_vec()).unwrap())
+        }
+    };
+    let app = "https://accounts.google.com/o/oauth2/v2/auth?client_id=c&state=app-1";
+    let (st, wrapped, body) = ask("pv-ok", "/login", true).await;
+    assert_eq!((st, wrapped["location"].to_str().unwrap(), body.as_str()), (StatusCode::FOUND, "https://accounts.google.com/o/oauth2/v2/auth?client_id=c&state=roll1.wrapped", "to the provider"));
+    let (st, fork, body) = ask("pv-fork", "/login", true).await;
+    assert_eq!((st, fork["location"].to_str().unwrap(), body.as_str()), (StatusCode::FOUND, app, "to the provider"), "an untrusted preview's passes as it came");
+    let others = |h: &axum::http::HeaderMap| h.iter().filter(|(k, _)| !matches!(k.as_str(), "location" | "date")).map(|(k, v)| (k.to_string(), v.as_bytes().to_vec())).collect::<std::collections::BTreeSet<_>>();
+    assert_eq!(others(&wrapped), others(&fork), "only Location changes");
+    let (st, prod, _) = ask("production", "/login", false).await;
+    assert_eq!((st, prod["location"].to_str().unwrap()), (StatusCode::FOUND, app), "production's passes as it came");
+    assert_eq!(*previews.0.lock(), ["pv-ok", "pv-fork"], "production's never asked about");
+    // A page's start: the gate first.
+    previews.0.lock().clear();
+    let (st, h, _) = ask("pv-ok", "/_roll/oauth/start?to=https%3A%2F%2Faccounts.google.com%2Fo", false).await;
+    assert_eq!((st, h.get("location")), (StatusCode::UNAUTHORIZED, None), "a stranger can't have one wrapped");
+    assert!(previews.0.lock().is_empty(), "nor is roll previews asked");
+    let (st, h, _) = ask("pv-ok", "/_roll/oauth/start?to=https%3A%2F%2Faccounts.google.com%2Fo", true).await;
+    assert_eq!((st, h["location"].to_str().unwrap(), h["cache-control"].to_str().unwrap()), (StatusCode::FOUND, "https://accounts.google.com/o?state=roll1.started", "no-store"));
+    assert_eq!(*previews.0.lock(), ["start pv-ok"]);
+}
+
 /// A team visitor's note on a roll apps preview carries a session replay, as on previews' own
 /// proxy: their button records, their upload goes to roll previews and its token comes back;
 /// anyone else's upload is a 404 (a cookie by the link's name proves nothing), and one past
