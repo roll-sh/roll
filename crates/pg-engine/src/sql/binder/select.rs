@@ -5505,6 +5505,21 @@ impl Binder<'_, '_> {
                     c.domain = b.poly_result_domain(&call.func, &call.args, b.levels.len());
                     c.domain_array = b.domain_array(c.domain);
                 }
+                // A composite's columns are of the types its fields are declared as, domains
+                // included (`json_populate_record(NULL::ct, ...)`: the record's tuple
+                // descriptor's).
+                if let DataType::Row(r) = &call.ty
+                    && r.oid != 0
+                    && fcols.len() == r.fields.len()
+                    && let Some(domains) = b.cat.row_field_domains(r)
+                {
+                    for (c, d) in fcols.iter_mut().zip(domains) {
+                        if c.domain.is_none() && d.is_some() {
+                            c.domain = d;
+                            c.domain_array = b.domain_array(d);
+                        }
+                    }
+                }
                 calls.push(call);
                 cols.extend(fcols);
             }

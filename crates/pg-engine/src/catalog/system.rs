@@ -5835,7 +5835,10 @@ fn generate_raw(table: SysTable, ctx: &ExecCtx, only: Option<u32>, out: &mut Out
                     nm(text),
                     Value::Timestamptz(*at),
                     types(params),
-                    result.as_deref().map(types).unwrap_or(N),
+                    result
+                        .as_deref()
+                        .map(|r| arr(DataType::Regtype, r.iter().map(|(t, d)| o(d.unwrap_or_else(|| type_oid(cat, t)))).collect()))
+                        .unwrap_or(N),
                     b(*from_sql),
                     i8v(*generic as i64),
                     i8v(*custom as i64),

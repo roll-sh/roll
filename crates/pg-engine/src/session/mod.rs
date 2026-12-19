@@ -137,7 +137,7 @@ struct PlanUses {
     /// What its latest plan counted: an execution bound again takes it back
     /// (`Session::planned_again`).
     counted: Option<Counted>,
-    cols: Option<Vec<DataType>>,
+    cols: Option<Vec<ResultType>>,
     /// The custom plans' costs, planning charged (total_custom_cost).
     custom_cost: f64,
     /// The generic plan's cost, and which binding it is of (generic_cost; None: not built).
@@ -197,16 +197,25 @@ pub(crate) fn missing_statement(name: &str, routine: &'static str) -> Error {
 impl Prepared {
     /// What pg_prepared_statements shows of it besides its name and text: parameter types,
     /// result types (when known), generic and custom plans made.
-    pub fn listing(&self) -> (Vec<DataType>, Option<Vec<DataType>>, u64, u64) {
+    pub fn listing(&self) -> (Vec<DataType>, Option<Vec<ResultType>>, u64, u64) {
         let plans = self.plans.lock();
         let result = self
             .bound
             .lock()
             .as_ref()
-            .map(|b| b.3.cols.iter().map(|c| c.ty.clone()).collect())
+            .map(|b| result_types(&b.3.cols))
             .or_else(|| plans.cols.clone());
         (self.param_types.clone(), result, plans.generic, plans.custom)
     }
+}
+
+/// A result column's type as pg_prepared_statements.result_types and RevalidateCachedQuery see
+/// it: the value's type, and the domain (or array-of-domain) type it is declared as, which its
+/// tuple descriptor names.
+pub type ResultType = (DataType, Option<u32>);
+
+pub(crate) fn result_types(cols: &[OutCol]) -> Vec<ResultType> {
+    cols.iter().map(|c| (c.ty.clone(), c.domain)).collect()
 }
 
 fn result_row(cols: &[OutCol]) -> Vec<(String, u32, i32)> {
@@ -2353,7 +2362,7 @@ impl Session {
                         Counted::Uncosted
                     }
                 });
-                plans.cols = Some(bq.cols.iter().map(|c| c.ty.clone()).collect());
+                plans.cols = Some(result_types(&bq.cols));
                 // (Kept few: only an unnamed statement bound again and again has more.)
                 let fold = (plans.uncosted.len() > 4).then(|| std::mem::take(&mut plans.uncosted));
                 drop(plans);
@@ -2393,7 +2402,7 @@ impl Session {
                     Counted::First
                 }
             });
-            plans.cols = Some(bq.cols.iter().map(|c| c.ty.clone()).collect());
+            plans.cols = Some(result_types(&bq.cols));
             drop(plans);
             if let Some(cost) = cost.filter(|_| learns) {
                 self.param_learn(p, stmt, &bq, params, cost);

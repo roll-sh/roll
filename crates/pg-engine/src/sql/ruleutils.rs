@@ -1613,6 +1613,21 @@ impl Deparser<'_, '_> {
                     // (A constant of an array-of-domain type is that type's own: array_in
                     // read the literal as it, `'{1}'::d[]`, `NULL::d[]`.)
                     Expr::Const(v, t) if d.array => self.constant(v, t, -1),
+                    // (In a plan, a constant coerced to a domain without constraints is a
+                    // constant of the domain, the coercion a relabel 18.6's planner folds:
+                    // `'1'::d`.)
+                    Expr::Const(v, t)
+                        if self.subplans.is_some()
+                            && !v.is_null()
+                            && !d.tag
+                            && !d.not_null
+                            && d.checks.is_empty()
+                            && d.base.is_none()
+                            && d.fields.is_empty() =>
+                    {
+                        let text = format_value(v, t, self.ctx.fmt());
+                        self.buf.push_str(&format!("'{}'", text.replace('\'', "''")));
+                    }
                     _ => {
                         self.open();
                         self.paren(inner, false, Parent::Cast)?;

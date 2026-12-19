@@ -683,7 +683,7 @@ impl Session {
                     })?;
                     // The result's types are known once it is analyzed (result_types).
                     if !is_select_into && !b.cols.is_empty() {
-                        p.plans.lock().cols = Some(b.cols.iter().map(|c| c.ty.clone()).collect());
+                        p.plans.lock().cols = Some(super::result_types(&b.cols));
                     }
                     // (PrepareQuery's fixed_result: a later analysis with other result
                     // columns, names included, fails.)
@@ -695,7 +695,7 @@ impl Session {
                 Err(e) => {
                     let (params, cols) = self.analyzed_params(&stmt, &p.param_types, e)?;
                     if !is_select_into && !cols.is_empty() {
-                        p.plans.lock().cols = Some(cols.iter().map(|c| c.ty.clone()).collect());
+                        p.plans.lock().cols = Some(super::result_types(&cols));
                     }
                     if !is_select_into {
                         p.plans.lock().fixed_result = Some(super::result_row(&cols));
@@ -730,7 +730,7 @@ impl Session {
             let b = self.bound(&p, &stmt, &values);
             self.defer_procs = defer;
             let b = b.map_err(strip)?;
-            let now: Vec<crate::types::DataType> = b.cols.iter().map(|c| c.ty.clone()).collect();
+            let now = super::result_types(&b.cols);
             if now != cols {
                 return Err(Error::new(
                     code::FEATURE_NOT_SUPPORTED,

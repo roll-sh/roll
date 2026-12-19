@@ -5315,6 +5315,10 @@ pub(super) fn through_projection(e: &crate::sql::expr::Expr, proj: &[crate::sql:
         .transform(&mut |x| {
             Ok(match x {
                 Expr::Col(i, t) => match proj.get(i) {
+                    // (A column that stays a column keeps its type: the one below may have
+                    // been made without it, a join's projection restoring its columns'
+                    // order, and `pg_typeof` reads the outer one's.)
+                    Some(Expr::Col(j, pt)) => Expr::Col(*j, if matches!(t, crate::types::DataType::Unknown) { pt.clone() } else { t }),
                     Some(p) => p.clone(),
                     None => {
                         ok = false;
