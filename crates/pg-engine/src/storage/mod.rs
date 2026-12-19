@@ -3885,11 +3885,18 @@ impl Store {
     /// again in the bottom level's form"). The reclaim thread writes it again in that form
     /// (`reclaim_one`: zstd with a dictionary, column blocks, its blocks clean for a later
     /// compaction to copy), as a clean close does (`rewrite_linked_l1_for_close`), off every
-    /// statement's path: at its next look, at the lowest CPU priority, and to its end. It
-    /// doesn't wait for the store to be idle, nor stop for a statement: the queries that
-    /// follow a load or a REINDEX read the file, and a rewrite stopped and begun again is the
-    /// same work twice (the 22 after a COPY load cost 25% more that way). In format 4 a run's
-    /// blocks scan as cheaply as the bottom form's: they stay as they are.
+    /// statement's path, at the lowest CPU priority, once no commit has come for
+    /// `SETTLE_QUIET`, and to its end:
+    /// - not while commits come: a load's later statements (its CREATE INDEX builds) then read
+    ///   the run's row blocks, cheaper to build from than column blocks, and its rewrite runs
+    ///   once after it (at once instead, a TPC-H SF1 load cost +10.9% with the rewrite counted);
+    /// - but not waiting for the store to be idle of statements, nor stopping for one: read-only
+    ///   queries that follow a load make no commits and read the rewritten file, and a rewrite
+    ///   stopped and begun again is the same work twice (the 22 after a COPY load cost 25% more
+    ///   that way).
+    ///
+    /// It doesn't depend on `opts.reclaim` (`never` too): the file's form is the store's own.
+    /// In format 4 a run's blocks scan as cheaply as the bottom form's: they stay as they are.
     ///
     /// Only a run that begins with a table's rows (index id 0): column blocks hold rows, and an
     /// index's entries scan as cheaply from the run's blocks, so writing a REINDEX's run again
@@ -3910,6 +3917,8 @@ impl Store {
         let spawned = std::thread::Builder::new().name("roll-reclaim".into()).spawn(move || {
             idle_priority();
             let mut seen = (u64::MAX, std::time::Instant::now());
+            // (The last commit seen, and when: `unsettled` files wait for `SETTLE_QUIET` of none.)
+            let mut committed = (u64::MAX, std::time::Instant::now());
             let mut wait = true;
             loop {
                 if wait {
@@ -3922,6 +3931,9 @@ impl Store {
                 if ts != seen.0 || busy() {
                     seen = (ts, std::time::Instant::now());
                 }
+                if ts != committed.0 {
+                    committed = (ts, std::time::Instant::now());
+                }
                 let next = {
                     let v = this.view();
                     let (dead, entries) = v.l1.iter().fold((0u64, 0u64), |(d, e), s| (d + s.meta.dead, e + s.meta.entries));
@@ -3930,10 +3942,11 @@ impl Store {
                     let worst = v.l1.iter().filter(|s| !never && reclaimable(s)).max_by_key(|s| s.meta.dead).cloned();
                     let unsettled = v.l1.iter().find(|s| this.unsettled(s)).cloned();
                     // (A file to write, whether now, and whether a statement stops it.)
+                    let quiet = committed.1.elapsed() >= SETTLE_QUIET;
                     match (unsettled, worst) {
-                        (Some(f), _) => Some((f, true, false)),
-                        (None, Some(f)) => Some((f, due, true)),
-                        (None, None) => None,
+                        (Some(f), _) if quiet => Some((f, true, false)),
+                        (_, Some(f)) if due => Some((f, true, true)),
+                        (u, w) => u.or(w).map(|f| (f, false, false)),
                     }
                 };
                 wait = true;
@@ -5135,6 +5148,9 @@ const RECLAIM_DEAD: u64 = 16;
 /// (`Store::schedule_reclaim`).
 const RECLAIM_TICK: std::time::Duration = std::time::Duration::from_secs(1);
 
+/// How long no commit may come before the reclaim thread writes a load's linked run again with
+/// column blocks (`Store::unsettled`).
+const SETTLE_QUIET: std::time::Duration = std::time::Duration::from_secs(1);
 
 fn reclaimable(s: &SstReader) -> bool {
     s.meta.dv.is_some() && s.meta.dead * RECLAIM_DEAD >= s.meta.entries
@@ -7801,7 +7817,16 @@ mod tests {
             }
             assert_eq!(file(&s).meta.commit_ts, Some(ts), "cols={cols}");
             if cols {
-                // (The thread looks every second.)
+                // (Not while commits come, `SETTLE_QUIET`: a load's later statements read the run.)
+                let busy_until = std::time::Instant::now() + std::time::Duration::from_millis(2500);
+                let mut n = 0;
+                while std::time::Instant::now() < busy_until {
+                    put(&s, &format!("z{n}"), Some("v"));
+                    n += 1;
+                    std::thread::sleep(std::time::Duration::from_millis(100));
+                }
+                assert_eq!(file(&s).meta.commit_ts, Some(ts), "written again while commits came");
+                // (Then once none has come for a while; the thread looks every second.)
                 let start = std::time::Instant::now();
                 while file(&s).meta.commit_ts.is_some() && start.elapsed() < std::time::Duration::from_secs(30) {
                     std::thread::sleep(std::time::Duration::from_millis(50));
