@@ -6328,6 +6328,15 @@ impl SortedSetOpNode {
         )
     }
 
+    /// An input's rows in the keys' order: `plan`'s as they come when the plan reads it so
+    /// (`presorted`), else sorted (`sorted`).
+    fn input(&self, plan: &Arc<Plan>, presorted: bool, ctx: &ExecCtx) -> Result<BoxNode> {
+        match presorted {
+            true => open(plan, ctx),
+            false => self.sorted(plan, ctx),
+        }
+    }
+
     /// `plan`'s rows sorted on the keys. Under EXPLAIN ANALYZE as the Sort EXPLAIN shows over
     /// it (its key the plan's address + 1): the rows read of it and its tuplesort's figures.
     fn sorted(&self, plan: &Arc<Plan>, ctx: &ExecCtx) -> Result<BoxNode> {
@@ -6374,7 +6383,16 @@ impl SortedSetOpNode {
             self.counted = Some(self.set.hashed_groups(&first, &second, ctx)?.into_iter());
             return Ok(());
         }
-        let held = match analyzed {
+        // (An input the plan reads in the keys' order, an index scan with no Sort over it
+        // (`SetOpOrder::presorted`: the input read first, then the other): read as it comes
+        // and merged with the other, sorted or as it comes too; neither input is held.)
+        let presorted = self.set.order(ctx).map(|o| o.presorted.clone()).unwrap_or_default();
+        let pre = |i: usize| presorted.get(i).copied().unwrap_or(false);
+        let streamed = match analyzed {
+            None if pre(0) || pre(1) => Self::sort_keys(plan, types, ctx),
+            keys => keys,
+        };
+        let held = match streamed {
             Some(keys) => Err((None, keys)),
             None => ctx.temp_cleanup.run(|| {
             ctx.statement(|| {
@@ -6433,7 +6451,7 @@ impl SortedSetOpNode {
                 self.keys = keys;
                 match sorted {
                     Some(s) => s,
-                    None => self.sorted(&first, ctx)?,
+                    None => self.input(&first, pre(0), ctx)?,
                 }
             }
         };
@@ -6442,7 +6460,7 @@ impl SortedSetOpNode {
             self.done = true;
             return Ok(());
         }
-        let mut b = self.sorted(&second, ctx)?;
+        let mut b = self.input(&second, pre(1), ctx)?;
         let rb = b.next(ctx)?;
         // (The first input drives the merge, nodeSetOp's outer one: INTERSECT's with fewer
         // groups. Either side's row of a group is the same value.)
@@ -6541,6 +6559,7 @@ impl Node for SortedSetOpNode {
             return Ok(match groups.next() {
                 Some((row, 1)) => Some(row),
                 Some((row, n)) => {
+                    debug_assert!(n > 0, "a group that comes out no times");
                     self.out = Some((row.clone(), n - 1));
                     Some(row)
                 }
@@ -6723,7 +6742,7 @@ impl SetOpNode {
             // the set operation's, as a sorted SetOp's input Sorts are at theirs + 1.)
             let counted = ctx
                 .instrumented()
-                .then(|| super::setop_sorted::Counted { at: Arc::as_ptr(plan) as usize + 1, arms: list.iter().map(shown_key).collect() });
+                .then(|| super::setop_sorted::Counted { at: Arc::as_ptr(plan) as usize + 1, arms: list.iter().map(shown_key).collect(), presorted: o.presorted.clone() });
             return super::setop_sorted::union(&list, o.merged, order, self.key_norms(ctx), counted.as_ref(), ctx);
         }
         let mut table = self.hashed_union(plan, ctx)?;
@@ -7117,6 +7136,7 @@ impl Node for SetOpNode {
             return Ok(match groups.next() {
                 Some((row, 1)) => Some(row),
                 Some((row, n)) => {
+                    debug_assert!(n > 0, "a group that comes out no times");
                     self.copies = Some((row.clone(), n - 1));
                     Some(row)
                 }
