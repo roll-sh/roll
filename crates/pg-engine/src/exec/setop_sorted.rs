@@ -308,24 +308,26 @@ enum Read {
 /// (`sorts.counted`) every row goes into the Sorts from the start.
 /// `same` (`union`): no row is looked at for a difference and none is numbered; the groups'
 /// first rows are all that goes into the Sorts when the rest do (the Unique drops a row equal
-/// to one of them), which they also do when the groups' rows pass hash_mem (`GROUP_BYTES` a
-/// value: the table itself doesn't spill).
+/// to one of them).
+/// What the phase holds is bounded by hash_mem, as nodeAgg's table is (it doesn't spill:
+/// past the limit the rows go into the Sorts, which do): the groups' first rows
+/// (`GROUP_BYTES` a value) and the rows' numbers (`Numbers`: a byte a row while the groups
+/// are few, which is where the phase pays). A UNION of numerics of 60 values held four bytes
+/// for every row it read, whatever work_mem said.
 fn read(arms: &[Arc<Plan>], norms: &[Option<KeyNorm>], same: bool, mut sorts: Sorts, ctx: &ExecCtx) -> Result<Read> {
-    /// What a group's row is taken to hold a value, for `same`'s limit: the value and its
-    /// share of the table's entry.
+    /// What a group's row is taken to hold a value: the value and its share of the table's
+    /// entry.
     const GROUP_BYTES: usize = 48;
     let plain = norms.iter().all(Option::is_none);
-    let most = match same {
-        true => (super::pghash::hash_mem(ctx) as usize / (GROUP_BYTES * norms.len().max(1))).max(4096),
-        false => usize::MAX,
-    };
+    // (At least 4,096 groups' worth: the rows are first looked at after that many.)
+    let group_bytes = GROUP_BYTES * norms.len().max(1);
+    let limit = (super::pghash::hash_mem(ctx) as usize).max(4096 * group_bytes);
     let mut groups: super::fasthash::HashMap<Vec<Value>, u32> = Default::default();
     let mut firsts: Vec<Row> = Vec::new();
-    let mut numbers: Vec<Vec<u32>> = Vec::with_capacity(arms.len());
+    let mut numbers = Numbers::new(arms.len());
     let mut numbered = sorts.counted.is_none();
     let mut seen = 0usize;
     for (arm, a) in arms.iter().enumerate() {
-        numbers.push(Vec::new());
         super::for_rows(a, ctx, |node| {
             while let Some(r) = node.next(ctx)? {
                 if numbered {
@@ -334,14 +336,14 @@ fn read(arms: &[Arc<Plan>], norms: &[Option<KeyNorm>], same: bool, mut sorts: So
                     if look {
                         ctx.check()?;
                     }
-                    if !(look && groups.len() * 2 > seen) && firsts.len() < most {
+                    if !(look && groups.len() * 2 > seen) && firsts.len() * group_bytes + numbers.bytes() < limit {
                         // (A row is its own key where equality needs no norm: nothing is copied
                         // for a row of a group already there.)
                         let key = if plain { std::borrow::Cow::Borrowed(&r[..]) } else { std::borrow::Cow::Owned(group_key(&r, norms)) };
                         match groups.get(&key[..]).copied() {
                             Some(_) if same => continue,
                             Some(g) if r.iter().zip(&firsts[g as usize]).all(|(a, b)| identical(a, b)) => {
-                                numbers.last_mut().expect("an arm").push(g);
+                                numbers.push(arm, g);
                                 continue;
                             }
                             Some(_) => {}
@@ -350,7 +352,7 @@ fn read(arms: &[Arc<Plan>], norms: &[Option<KeyNorm>], same: bool, mut sorts: So
                                 groups.insert(key.into_owned(), g);
                                 firsts.push(r);
                                 if !same {
-                                    numbers.last_mut().expect("an arm").push(g);
+                                    numbers.push(arm, g);
                                 }
                                 continue;
                             }
@@ -362,14 +364,14 @@ fn read(arms: &[Arc<Plan>], norms: &[Option<KeyNorm>], same: bool, mut sorts: So
                         super::nodes::UNIONS_SORTED_WHOLE.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                         // (No row was numbered: the loop below, which makes rows again from
                         // their groups', has nothing to do. Agent 361's review.)
-                        debug_assert!(numbers.iter().all(Vec::is_empty));
+                        debug_assert_eq!(numbers.bytes(), 0);
                         // (One Sort, `union`: each group's first row, once.)
                         for first in std::mem::take(&mut firsts) {
                             sorts.put(0, first, ctx)?;
                         }
                     }
-                    for (before, kept) in numbers.iter_mut().enumerate() {
-                        for g in std::mem::take(kept) {
+                    for before in 0..=arm {
+                        for g in numbers.take(before) {
                             sorts.put(before, firsts[g as usize].clone(), ctx)?;
                         }
                     }
@@ -381,6 +383,56 @@ fn read(arms: &[Arc<Plan>], norms: &[Option<KeyNorm>], same: bool, mut sorts: So
         })?;
     }
     Ok(if numbered { Read::Groups(firsts) } else { Read::Sorted(sorts.finish(ctx)?) })
+}
+
+/// The group numbers of the rows a UNION's hash phase read (`read`), an arm's in the order its
+/// rows came: as wide as the groups need, a byte while there are at most 256 of them, two up
+/// to 65,536, four past that (every arm's widened when a number no longer fits).
+struct Numbers {
+    width: usize,
+    arms: Vec<Vec<u8>>,
+}
+
+impl Numbers {
+    fn new(arms: usize) -> Numbers {
+        Numbers { width: 1, arms: vec![Vec::new(); arms] }
+    }
+
+    /// The bytes held.
+    fn bytes(&self) -> usize {
+        self.arms.iter().map(Vec::len).sum()
+    }
+
+    fn push(&mut self, arm: usize, g: u32) {
+        if self.width < 4 && g >> (8 * self.width) != 0 {
+            self.widen(if g >> 16 != 0 { 4 } else { 2 });
+        }
+        self.arms[arm].extend_from_slice(&g.to_le_bytes()[..self.width]);
+    }
+
+    #[cold]
+    fn widen(&mut self, width: usize) {
+        for a in &mut self.arms {
+            let mut wide = Vec::with_capacity(a.len() / self.width * width);
+            for n in a.chunks_exact(self.width) {
+                let mut g = [0u8; 4];
+                g[..self.width].copy_from_slice(n);
+                wide.extend_from_slice(&g[..width]);
+            }
+            *a = wide;
+        }
+        self.width = width;
+    }
+
+    /// An arm's numbers, in order; none are left for it.
+    fn take(&mut self, arm: usize) -> impl Iterator<Item = u32> + use<> {
+        let (width, bytes) = (self.width, std::mem::take(&mut self.arms[arm]));
+        (0..bytes.len() / width).map(move |i| {
+            let mut g = [0u8; 4];
+            g[..width].copy_from_slice(&bytes[i * width..(i + 1) * width]);
+            u32::from_le_bytes(g)
+        })
+    }
 }
 
 /// Whether two values the set operation finds equal (two rows of one group) are the same value
@@ -556,6 +608,31 @@ mod tests {
             }
         }
         out
+    }
+
+    /// `Numbers` gives back what was pushed, each arm's in order, through both widenings.
+    #[test]
+    fn numbers_widen_as_the_groups_grow() {
+        let mut n = super::Numbers::new(3);
+        let mut want: Vec<Vec<u32>> = vec![Vec::new(); 3];
+        let mut g = 0u32;
+        for i in 0..200_000u32 {
+            // (Group numbers come in order, as `read` makes them: a new one is one past the last.)
+            let x = if i % 3 == 0 { g += u32::from(g < 70_000); g } else { i.wrapping_mul(2_654_435_761) % (g + 1) };
+            let arm = (i / 70_000) as usize;
+            n.push(arm, x);
+            want[arm].push(x);
+            match g {
+                0..=255 => assert_eq!(n.width, 1),
+                256..=65_535 => assert_eq!(n.width, 2),
+                _ => assert_eq!(n.width, 4),
+            }
+        }
+        assert_eq!(n.bytes(), 200_000 * 4);
+        for (arm, w) in want.iter().enumerate() {
+            assert_eq!(&n.take(arm).collect::<Vec<_>>(), w, "arm {arm}");
+        }
+        assert_eq!(n.bytes(), 0);
     }
 
     #[test]
