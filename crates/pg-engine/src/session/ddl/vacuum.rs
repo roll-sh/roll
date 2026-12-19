@@ -1636,7 +1636,10 @@ impl Ddl<'_, '_> {
                 .unzip();
             let newer: Vec<crate::exec::Row> =
                 rows.iter().zip(&copied).filter(|(_, c)| matches!(c, Copied::Newer(_))).map(|(r, _)| r.clone()).collect();
-            let keys = self.write_rows_as(t, rows, false, Some(&kept))?;
+            // (Rows copied as the snapshot and the newest version alike: nothing reads them
+            // back from the buffer, `hold_for_commit`, so they go in as a load's do.)
+            let bulk = copied.iter().all(|c| matches!(c, Copied::Both(_)));
+            let keys = self.write_rows_as(t, rows, false, Some(&kept), bulk)?;
             let held = self.hold_for_commit(&keys, &copied, newer)?;
             let built: Vec<Index> = bixs.iter().map(|b| (*b.index).clone()).collect();
             for i in &built {
