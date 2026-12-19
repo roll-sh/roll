@@ -325,6 +325,8 @@ pub struct WorkFilter<'a> {
     pub assignee: Option<&'a str>,
     /// Assigned to nobody.
     pub unassigned: bool,
+    /// In this milestone (or none, or any).
+    pub milestone: Option<crate::milestones::Narrow>,
     /// Numbered below it: the next page.
     pub before: Option<i64>,
     /// The title holds it, any case.
@@ -350,6 +352,8 @@ pub struct ChangeFilter<'a> {
     pub assignee: Option<&'a str>,
     /// Assigned to nobody.
     pub unassigned: bool,
+    /// In this milestone (or none, or any).
+    pub milestone: Option<crate::milestones::Narrow>,
     pub draft: Option<bool>,
 }
 
@@ -357,7 +361,8 @@ const CHANGE_COLS: &str = "id, repo_id, number, title, body, author, state, base
                            github_url, preview, landed_as, conflict, created_at, updated_at, trusted, draft, \
                            (run_approved_head IS NOT NULL AND run_approved_head = head), labels, preview_hold, github_author, host, host_author, ended_at, \
                            (SELECT name FROM owners WHERE owners.id = changes.ended_by), auto_land_by, \
-                           (SELECT name FROM owners WHERE owners.id = changes.auto_land_by), base_branch, land_method, assignee";
+                           (SELECT name FROM owners WHERE owners.id = changes.auto_land_by), base_branch, land_method, assignee, \
+                           (SELECT number FROM milestones WHERE milestones.id = changes.milestone), (SELECT title FROM milestones WHERE milestones.id = changes.milestone)";
 
 fn change_row(r: &Row<'_>) -> code_sql::Result<Change> {
     Ok(Change {
@@ -400,6 +405,7 @@ fn change_row(r: &Row<'_>) -> code_sql::Result<Change> {
         land_method: r.get(32)?,
         assignee_id: r.get(33)?,
         assignee: None,
+        milestone: crate::milestones::of_row(r.get(34)?, r.get(35)?),
         auto_land: r.get::<_, Option<String>>(30)?.map(|by| crate::model::AutoLand { by }),
         queue: None,
         blockers: Vec::new(),
@@ -477,7 +483,8 @@ pub struct RepoQueue {
 }
 
 const WORK_COLS: &str =
-    "id, repo_id, number, title, body, labels, priority, state, source, github_url, claimed_by, lease_until, created_at, updated_at, outside, assignee, delegate, parent_id, acceptance, opened_by, duplicate_of";
+    "id, repo_id, number, title, body, labels, priority, state, source, github_url, claimed_by, lease_until, created_at, updated_at, outside, assignee, delegate, parent_id, acceptance, opened_by, duplicate_of, \
+     (SELECT number FROM milestones WHERE milestones.id = work_items.milestone), (SELECT title FROM milestones WHERE milestones.id = work_items.milestone)";
 
 fn work_row(r: &Row<'_>) -> code_sql::Result<WorkItem> {
     Ok(WorkItem {
@@ -507,6 +514,7 @@ fn work_row(r: &Row<'_>) -> code_sql::Result<WorkItem> {
         author: None,
         opened_by: r.get(19)?,
         duplicate_of: r.get(20)?,
+        milestone: crate::milestones::of_row(r.get(21)?, r.get(22)?),
         blocked: 0,
         assignee_id: r.get(15)?,
         delegate_id: r.get(16)?,
@@ -749,6 +757,9 @@ const COLUMNS: &[(&str, &str, &str)] = &[
     ("changes", "land_method", "TEXT"),
     // The person who answers for a change (an owner id; GitHub's assignee).
     ("changes", "assignee", "TEXT"),
+    // The milestone a change or an issue is in (a `milestones` row's id; `milestones.rs`).
+    ("changes", "milestone", "TEXT"),
+    ("work_items", "milestone", "TEXT"),
     // Who wrote the words a change closes an issue by (a person's owner id).
     ("change_closes", "by_id", "TEXT"),
 ];
@@ -808,6 +819,7 @@ impl Db {
             crate::closes::SCHEMA,
             crate::squash::SCHEMA,
             crate::releases::SCHEMA,
+            crate::milestones::SCHEMA,
             crate::bots::SCHEMA,
             crate::bots::pool::SCHEMA,
             crate::bots::gateway::SCHEMA,
@@ -1322,6 +1334,7 @@ impl Db {
             c.execute("DELETE FROM change_events WHERE change_id IN (SELECT id FROM changes WHERE repo_id = ?)", [id])?;
             c.execute("DELETE FROM viewed_files WHERE change_id IN (SELECT id FROM changes WHERE repo_id = ?)", [id])?;
             c.execute("DELETE FROM repo_watches WHERE repo_id = ?", [id])?;
+            crate::milestones::forget_repo(c, id)?;
             c.execute("DELETE FROM change_closes WHERE change_id IN (SELECT id FROM changes WHERE repo_id = ?)", [id])?;
             c.execute("DELETE FROM change_squash WHERE change_id IN (SELECT id FROM changes WHERE repo_id = ?)", [id])?;
             c.execute("DELETE FROM review_requests WHERE change_id IN (SELECT id FROM changes WHERE repo_id = ?)", [id])?;
@@ -1480,6 +1493,9 @@ impl Db {
         }
         if f.unassigned {
             sql.push_str(" AND assignee IS NULL");
+        }
+        if let Some(m) = f.milestone {
+            m.push("changes", &mut sql, &mut args);
         }
         if let Some(draft) = f.draft {
             sql.push_str(" AND draft = ?");
@@ -2122,6 +2138,9 @@ impl Db {
         }
         if f.unassigned {
             sql.push_str(" AND assignee IS NULL");
+        }
+        if let Some(m) = f.milestone {
+            m.push("work_items", &mut sql, &mut args);
         }
         if let Some(before) = f.before {
             sql.push_str(" AND number < ?");
