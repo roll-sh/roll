@@ -174,12 +174,40 @@ pub struct DomainCoerce {
     pub tag: bool,
     /// A domain over an array of a domain: that array type's coercion, applied first.
     pub base: Option<Arc<DomainCoerce>>,
+    /// Not a domain's coercion but a composite type's (`oid`; with `array`, its array
+    /// type's): the fields that are of domains, by position, each checked with its own
+    /// coercion (a nested composite's with one of this kind). PostgreSQL coerces each field
+    /// to its type wherever a row becomes the composite; the value's type stays the
+    /// composite, and deparsing shows just the value.
+    pub fields: Vec<(usize, Arc<DomainCoerce>)>,
 }
 
 impl DomainCoerce {
+    /// Whether the value shows as itself where an expression is deparsed: a mark of its
+    /// declared type (`tag`), or a composite's fields' checks (`fields`).
+    pub fn transparent(&self) -> bool {
+        self.tag || !self.fields.is_empty()
+    }
+
     pub fn check(&self, v: &Value, ctx: &ExecCtx) -> Result<()> {
         if self.tag {
             return Ok(());
+        }
+        if !self.fields.is_empty() {
+            let row = |v: &Value| -> Result<()> {
+                if let Value::Record(r) = v {
+                    for (i, d) in &self.fields {
+                        if let Some(x) = r.get(*i) {
+                            d.check(x, ctx)?;
+                        }
+                    }
+                }
+                Ok(())
+            };
+            return match v {
+                Value::Array(a) if self.array => a.items.iter().try_for_each(row),
+                v => row(v),
+            };
         }
         if self.array {
             if let Value::Array(a) = v {

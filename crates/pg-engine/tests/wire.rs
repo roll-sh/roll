@@ -854,6 +854,17 @@ fn copy_in_and_out() {
         let err = sink.finish().await.unwrap_err();
         assert_eq!(err.code().map(|c| c.code()), Some("22P02"));
         assert_eq!(c.query_one("SELECT count(*) FROM cp", &[]).await.unwrap().get::<_, i64>(0), 1010);
+        // A composite column whose field is of a domain: COPY reads the column through the
+        // type's input, and the field's domain holds (a row that violated it was stored).
+        c.batch_execute("CREATE DOMAIN cpd AS int CHECK (VALUE > 0); CREATE TYPE cpt AS (f cpd, g text); CREATE TABLE cpc (id int, r cpt)")
+            .await
+            .unwrap();
+        let sink = c.copy_in("COPY cpc FROM STDIN").await.unwrap();
+        futures::pin_mut!(sink);
+        sink.send(bytes::Bytes::from_static(b"1\t(1,a)\n2\t(0,b)\n")).await.unwrap();
+        let err = sink.finish().await.unwrap_err();
+        assert_eq!(err.code().map(|c| c.code()), Some("23514"));
+        assert_eq!(c.query_one("SELECT count(*) FROM cpc", &[]).await.unwrap().get::<_, i64>(0), 0);
     });
     s.engine.shutdown();
 }
