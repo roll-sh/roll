@@ -28124,6 +28124,24 @@ expectation's relpartbound) and the three sqlbody goldens above; fixed as descri
 - New suites: Knex 3.3.0 (523, identical) and TypeORM 1.1.2 (3,078: 12 differ, all pgvector
   tests that fail on the reference image, which lacks the extension) are in `compat.sh`'s list.
 
+## A composite field's domain: DROP DOMAIN refused, ALTER TYPE keeps it, `(r).*` and unnest() are of it (agent 361)
+
+cand/a361-52, the rest of the composite-field and lost-domain items of the two sections below.
+- `catalog/depend.rs`: a composite type's field depends on the domain (or array of one) it is declared as, from
+  `Catalog::composite_domains`; it depended on the base type only, so DROP DOMAIN went through and the type kept a
+  field of a type that no longer existed. 18.6's `cannot drop type d because other objects depend on it` now.
+- `session/ddl/composite.rs`: ALTER TYPE ADD / ALTER / RENAME / DROP ATTRIBUTE keep that map (only CREATE TYPE
+  filled it): an added or retyped field showed its base type in pg_attribute and had no dependency or checks.
+- `Ddl::drop_objects`: a cascade dropping two attributes of one composite type removed only the first (each was
+  looked up by position after the earlier ones were gone); they are named before any is removed.
+- `Binder::declared_domain_at`: a composite's field (`(r).f`, and the columns of `(r).*`), a set-returning
+  function in the select list (unnest() of an array of a domain, RETURNS SETOF a domain); `bind_range_function`:
+  a polymorphic function's lone FROM column (unnest()).
+Goldens `a361_fielddom_deps`, `a361_fielddom_srf` (18.6), the golden suite, tests + regress through a
+quick-check; nine mutants, one per fix. **Left** (gap log): Describe gives unnest() of an array of a
+domain-over-varchar(7) no typmod; a dropped composite attribute isn't kept in pg_attribute as
+`........pg.dropped.N........`; pg_typeof of a function scan's composite column reads `unknown`.
+
 ## A composite type's fields of a domain type are checked against the domain (agent 361)
 
 cand/a361-51, a data-integrity gap found by probing: with `CREATE DOMAIN d AS int CHECK (VALUE > 0)` and
