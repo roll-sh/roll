@@ -6889,35 +6889,21 @@ impl SetOpNode {
     /// A non-ALL UNION's rows in its sorted form `o` (`setop_sorted`), given out as its Sorts
     /// are read. Rows that can be equal and differ, and any under EXPLAIN ANALYZE (its Sorts'
     /// figures are theirs): put in the form's order before the groups are made, each arm on its
-    /// own under a Merge Append. Rows identical when equal: the distinct rows, hashed as the
-    /// hashed form reads its arms, then sorted on every column (no two of them tie, so that is
-    /// the Unique's output).
+    /// own under a Merge Append. Rows identical when equal: the distinct rows sorted on every
+    /// column, or every row sorted and the first of each run kept, whichever the rows make
+    /// cheaper (`setop_sorted::union`'s `same`): the same output either way.
     fn sorted_union(&self, o: &crate::sql::explain::SetOpOrder, plan: &Arc<Plan>, ctx: &ExecCtx) -> Result<super::setop_sorted::Rows> {
         let order = super::setop_sorted::Order::new(&o.cols, &self.col_types(), plan, ctx);
-        if self.ties_differ() || ctx.instrumented() {
-            let list = self.union_arms();
-            // (The Sort over the arms, or their Merge Append, is counted at the set
-            // operation's address + 1: a key of its own, apart from the Unique's, which is
-            // the set operation's, as a sorted SetOp's input Sorts are at theirs + 1.)
-            let counted = ctx
-                .instrumented()
-                .then(|| super::setop_sorted::Counted { at: Arc::as_ptr(plan) as usize + 1, arms: list.iter().map(shown_key).collect() });
-            return super::setop_sorted::union(&list, o.merged, order, self.key_norms(ctx), counted.as_ref(), ctx);
-        }
-        let mut table = self.hashed_union(plan, ctx)?;
-        super::setop_sorted::sorted(
-            order,
-            &mut || {
-                let Some(t) = &mut table else { return Ok(None) };
-                let r = t.next_row(ctx)?;
-                // (Its last row out: the table goes before the Sort sorts.)
-                if r.is_none() {
-                    table = None;
-                }
-                Ok(r)
-            },
-            ctx,
-        )
+        let list = self.union_arms();
+        // (The Sort over the arms, or their Merge Append, is counted at the set
+        // operation's address + 1: a key of its own, apart from the Unique's, which is
+        // the set operation's, as a sorted SetOp's input Sorts are at theirs + 1.)
+        let counted = ctx
+            .instrumented()
+            .then(|| super::setop_sorted::Counted { at: Arc::as_ptr(plan) as usize + 1, arms: list.iter().map(shown_key).collect() });
+        // (Rows identical when equal, `same`: the form's order shows nothing, and its rows
+        // are hashed while they are few and sorted whole once they are mostly distinct.)
+        super::setop_sorted::union(&list, o.merged, !self.ties_differ(), order, self.key_norms(ctx), counted.as_ref(), ctx)
     }
 
     /// A hashed INTERSECT or EXCEPT (`first` the input read first): its table filled as the

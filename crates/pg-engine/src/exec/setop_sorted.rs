@@ -101,9 +101,16 @@ impl Order {
 /// sorted whole, or (`merged`) each arm sorted and the arms merged; the first row of each run
 /// of equal rows (`norms`: how the columns' values are equal), given out as they are read off
 /// the Sorts.
+/// `same`: rows that are equal are the same in all that can be seen (plain types: no two
+/// rows of a group can differ). Which of them is kept then doesn't show, nor whether the arms
+/// were sorted apart, so they go through one Sort; and the rows are sorted whole, not hashed
+/// first, once they turn out mostly distinct or their groups pass hash_mem (`read`). Hashed
+/// and then sorted, a million distinct ints were hashed for nothing (a quarter of the
+/// statement) and at work_mem 4MB spilled twice, from the table and from the Sort.
 pub(super) fn union(
     arms: &[Arc<Plan>],
     merged: bool,
+    same: bool,
     order: Order,
     norms: Vec<Option<KeyNorm>>,
     counted: Option<&Counted>,
@@ -111,14 +118,15 @@ pub(super) fn union(
 ) -> Result<Rows> {
     // (No group with rows that differ: the groups' rows in the columns' order are the form's
     // output. Under EXPLAIN ANALYZE the form itself runs: its Sorts' figures are theirs.)
-    let streams = match read(arms, &norms, Sorts::new(&order, merged && arms.len() > 1, arms.len(), counted), ctx)? {
+    let merged = merged && arms.len() > 1 && !(same && counted.is_none());
+    let streams = match read(arms, &norms, same, Sorts::new(&order, merged, arms.len(), counted), ctx)? {
         Read::Groups(groups) => {
             let mut groups = groups.into_iter();
             return sorted(order, &mut || Ok(groups.next()), ctx);
         }
         Read::Sorted(streams) => streams,
     };
-    Ok(Rows { merge: Merge::new(streams.len()), streams, order, norms, prev: None, unique: true })
+    Ok(Rows::new(streams, order, norms, true))
 }
 
 /// Rows no two of which are equal (a UNION's, hashed), in the sorted form's order: through one
@@ -129,7 +137,7 @@ pub(super) fn sorted(order: Order, next: &mut dyn FnMut() -> Result<Option<Row>>
         sorts.put(0, r, ctx)?;
     }
     let streams = sorts.finish(ctx)?;
-    Ok(Rows { merge: Merge::new(streams.len()), streams, order, norms: Vec::new(), prev: None, unique: false })
+    Ok(Rows::new(streams, order, Vec::new(), false))
 }
 
 /// A sorted UNION's rows, read off its Sorts as they are asked for.
@@ -142,23 +150,62 @@ pub(super) struct Rows {
     prev: Option<Vec<Value>>,
     /// The Unique's work is to do: the first of each run of equal rows.
     unique: bool,
+    /// One stream: its rows are the merge's (no heap of one arm, a call through it a row).
+    single: bool,
+    /// Equality needs no norm (`norms` all None): a run's first row is held until a row that
+    /// isn't equal to it comes, where a key was made of every row to compare with the last.
+    plain: bool,
+    held: Option<Row>,
 }
 
 impl Rows {
+    fn new(streams: Vec<super::extsort::Sorted>, order: Order, norms: Vec<Option<KeyNorm>>, unique: bool) -> Rows {
+        let (single, plain) = (streams.len() == 1, norms.iter().all(Option::is_none));
+        Rows { merge: Merge::new(streams.len()), streams, order, norms, prev: None, unique, single, plain, held: None }
+    }
+
+    /// The next row of the Sorts' merge.
+    #[inline]
+    fn merged(&mut self, ctx: &ExecCtx) -> Result<Option<Row>> {
+        let Rows { streams, merge, order, single, .. } = self;
+        if *single {
+            return streams[0].next(ctx);
+        }
+        merge.next(&mut |arm| streams[arm].next(ctx), &mut |a, b| order.cmp(a, b, ctx))
+    }
+
     pub(super) fn next(&mut self, ctx: &ExecCtx) -> Result<Option<Row>> {
-        let Rows { streams, merge, order, norms, prev, unique } = self;
+        if !self.unique {
+            return self.merged(ctx);
+        }
+        if self.plain {
+            return self.next_plain(ctx);
+        }
         loop {
-            let Some(r) = merge.next(&mut |arm| streams[arm].next(ctx), &mut |a, b| order.cmp(a, b, ctx))? else {
+            let Some(r) = self.merged(ctx)? else {
                 return Ok(None);
             };
-            if !*unique {
+            ctx.check()?;
+            let k = group_key(&r, &self.norms);
+            if self.prev.as_ref() != Some(&k) {
+                self.prev = Some(k);
                 return Ok(Some(r));
             }
+        }
+    }
+
+    /// `next` of a Unique whose rows are equal as their values are: the first of each run,
+    /// held until the run ends.
+    fn next_plain(&mut self, ctx: &ExecCtx) -> Result<Option<Row>> {
+        loop {
+            let Some(r) = self.merged(ctx)? else {
+                return Ok(self.held.take());
+            };
             ctx.check()?;
-            let k = group_key(&r, norms);
-            if prev.as_ref() != Some(&k) {
-                *prev = Some(k);
-                return Ok(Some(r));
+            match &self.held {
+                Some(h) if *h == r => {}
+                Some(_) => return Ok(self.held.replace(r)),
+                None => self.held = Some(r),
             }
         }
     }
@@ -259,8 +306,19 @@ enum Read {
 /// so far go into the form's Sorts, made again from their groups', and the rest as they come:
 /// the form's own order decides which row of a group is kept. Under EXPLAIN ANALYZE
 /// (`sorts.counted`) every row goes into the Sorts from the start.
-fn read(arms: &[Arc<Plan>], norms: &[Option<KeyNorm>], mut sorts: Sorts, ctx: &ExecCtx) -> Result<Read> {
+/// `same` (`union`): no row is looked at for a difference and none is numbered; the groups'
+/// first rows are all that goes into the Sorts when the rest do (the Unique drops a row equal
+/// to one of them), which they also do when the groups' rows pass hash_mem (`GROUP_BYTES` a
+/// value: the table itself doesn't spill).
+fn read(arms: &[Arc<Plan>], norms: &[Option<KeyNorm>], same: bool, mut sorts: Sorts, ctx: &ExecCtx) -> Result<Read> {
+    /// What a group's row is taken to hold a value, for `same`'s limit: the value and its
+    /// share of the table's entry.
+    const GROUP_BYTES: usize = 48;
     let plain = norms.iter().all(Option::is_none);
+    let most = match same {
+        true => (super::pghash::hash_mem(ctx) as usize / (GROUP_BYTES * norms.len().max(1))).max(4096),
+        false => usize::MAX,
+    };
     let mut groups: super::fasthash::HashMap<Vec<Value>, u32> = Default::default();
     let mut firsts: Vec<Row> = Vec::new();
     let mut numbers: Vec<Vec<u32>> = Vec::with_capacity(arms.len());
@@ -276,11 +334,12 @@ fn read(arms: &[Arc<Plan>], norms: &[Option<KeyNorm>], mut sorts: Sorts, ctx: &E
                     if look {
                         ctx.check()?;
                     }
-                    if !(look && groups.len() * 2 > seen) {
+                    if !(look && groups.len() * 2 > seen) && firsts.len() < most {
                         // (A row is its own key where equality needs no norm: nothing is copied
                         // for a row of a group already there.)
                         let key = if plain { std::borrow::Cow::Borrowed(&r[..]) } else { std::borrow::Cow::Owned(group_key(&r, norms)) };
                         match groups.get(&key[..]).copied() {
+                            Some(_) if same => continue,
                             Some(g) if r.iter().zip(&firsts[g as usize]).all(|(a, b)| identical(a, b)) => {
                                 numbers.last_mut().expect("an arm").push(g);
                                 continue;
@@ -290,13 +349,21 @@ fn read(arms: &[Arc<Plan>], norms: &[Option<KeyNorm>], mut sorts: Sorts, ctx: &E
                                 let g = firsts.len() as u32;
                                 groups.insert(key.into_owned(), g);
                                 firsts.push(r);
-                                numbers.last_mut().expect("an arm").push(g);
+                                if !same {
+                                    numbers.last_mut().expect("an arm").push(g);
+                                }
                                 continue;
                             }
                         }
                     }
                     numbered = false;
                     groups = Default::default();
+                    if same {
+                        // (One Sort, `union`: each group's first row, once.)
+                        for first in std::mem::take(&mut firsts) {
+                            sorts.put(0, first, ctx)?;
+                        }
+                    }
                     for (before, kept) in numbers.iter_mut().enumerate() {
                         for g in std::mem::take(kept) {
                             sorts.put(before, firsts[g as usize].clone(), ctx)?;
