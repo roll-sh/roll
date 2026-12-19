@@ -40165,6 +40165,14 @@ check without its overhead); against format 4 DELETE +15.6%, VACUUM +4.5%, ANALY
   table only read is never. Format 5's gains and costs apply to tables written through the
   memtable and compacted.
 
+**`cand/a356-29`** (plain dist, **n76** against **b73**; a column block's runs take the memtable's and L0's newer
+versions in their loop):
+- Range reads over the memtable with format 5 -3.44% (100 rows) / -6.07% (1,000), over L0 files -1.84% / -3.50%;
+  nothing over the table level. Format 4 level (q01 +0.002%, q12 -0.01%).
+- **Carried into the flip table:** format 5's q01 +0.06% / q12 +0.26%, read as layout (see the entry); to be
+  measured again without jump padding (NOJCC) at flip time.
+- The default stays off.
+
 **`cand/a356-28`** (plain dist, **n72** against **b72** on `64c8912a50`; q16's passed rows decoded from
 the columns, and the encoder's round trip of every row in debug builds):
 - TPC-H q16 with format 5 -1.03% (format 4 level, +0.002%); the TPC-H SF1 load with format 5 -1.27%.
@@ -40531,6 +40539,26 @@ unit tests and `parallel_scan`, switch off and on: pass.
 **Left**: format 5's DELETE +15.6%, ANALYZE +8.2% and VACUUM +4.5% against format 4. How to go on
 with them (an encoder round, or where the rewrite encodes) is the coordinator's decision. The
 default stays off.
+
+## Storage format 5: a column block's runs take the memtable's newer versions in their loop (`cand/a356-29`, agent 356)
+
+Plain dist **n76** (`a11c042c2d`) against **b73** (`303a1925f9`, `cand/a356-28`'s head); BENCH "Column runs take the
+list, cand/a356-29". Agent 352 reviewed the `mod.rs` / `sst.rs` lines. The step `cand/a356-23`'s "Left" named.
+- **Where it was:** `gathered = !C && …` kept `gather`'s list (the newer sources' entries ahead) from every scan with
+  column blocks: each memtable row in a column block's range came through the merge alone and the block's run
+  restarted after it (format 5's range reads over the memtable +3.9 / +5.1% against format 4's).
+- **What changed:** `Scan::gathered_cols` (cold: `gather`, the runs, `ungather::<true>`), `Cursor::run_into_cols_ov`
+  and `Block::run_rows_col_ov` take the list in a column run's loop; `run_rows_to` notes a column block's unmade rows
+  a stretch at a time between the list's made rows; `gather` refuses a newer column block; under C the merge ranks
+  by head keys after a gathered run (`ungather::<C>`, 352's finding).
+- **Inlining, three times** (`nm -S`): a second caller of `run_rows_to::<false, true, …>` took it out of
+  `run_into_cols` (nothing over the table +0.9%: `NoOv` for the plain runs, the list path its own instance); a
+  second caller of `gather` took it out of format 4's `fill_batch_rows`; the list branch inline grew
+  `fill_batch_cols` 1.1 kB (q01 +0.12%). Now: `gather` `inline(always)`, the column list path out of line whole.
+- **Measured:** l0mem -3.44% / -6.07%, l0_30 -1.84% / -3.50%, none level; format 4 level. **Format 5's q01 +0.06%,
+  q12 +0.26%: layout, by the evidence** (not measured without padding): q12 read +0.15..+0.48 / +0.09 / +0.26% on
+  three builds of the same logic on its path, and only the 8 storage functions changed differ in size (of 39,563).
+  The dist builds' jump padding (`dist-flags.sh`) makes executed NOPs follow placement.
 
 ## Storage format 5: the encoder's round trip of every row in debug builds; q16's passed rows decoded from the columns (`cand/a356-28`, agent 356)
 

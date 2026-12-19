@@ -12726,6 +12726,40 @@ f5 5 format=2 colblocks=True l1: 0 files; dict (bottom form) 0 = 0.0 MB; no dict
 (format 4 268,503 / 285,894, format 5 290,173 / 280,712); TPC-B-like, all threads (the connection threads'
 exact counts -0.39% / +0.31%).
 
+## Column runs take the list, cand/a356-29 (2026-12-19, agent 356)
+
+HANDOFF "Storage format 5: a column block's runs take the memtable's newer versions in their loop". Plain dist **b73**
+(`303a1925f9`) against **n76** (`a11c042c2d`); one alternating pair a cell (B N N B), user instructions of the engine's
+cgroup, through `tools/lane.sh` (`train-wait.sh --measure`). Windows: the l0probe runs overlapped full-suite heads'
+build stages (allowed beside a measurement) and the starts of the 07:21 and 08:11 trains; each arm's two runs agree
+within 0.15%.
+
+**l0probe, format 5** (`pgbench_accounts`, 8 clients; user instructions a read; mean of each arm's two runs):
+
+| phase | read | b73 | n76 | change |
+|---|---|---|---|---|
+| none | point | 32,219 | 32,223 | +0.01% |
+| none | range100 | 256,941 | 256,894 | -0.02% |
+| none | range1k | 1,581,851 | 1,582,046 | +0.01% |
+| l0_30 | point | 32,907 | 32,973 | +0.20% |
+| l0_30 | range100 | 273,718 | 268,691 | **-1.84%** |
+| l0_30 | range1k | 1,718,637 | 1,658,535 | **-3.50%** |
+| l0mem | point | 33,040 | 33,035 | -0.02% |
+| l0mem | range100 | 287,426 | 277,527 | **-3.44%** |
+| l0mem | range1k | 1,842,093 | 1,730,349 | **-6.07%** |
+
+**TPC-H q01 / q12** (`tpch/pair.sh`, 3 runs a window; result hashes equal; M; b73 / n76 / n76 / b73):
+
+| | q01 | change | q12 | change |
+|---|---|---|---|---|
+| format 4 | 5,913.25 / 5,913.34 / 5,913.38 / 5,913.29 | +0.002% | 5,701.72 / 5,701.01 / 5,701.24 / 5,701.63 | -0.01% |
+| format 5 | 3,987.87 / 3,990.37 / 3,989.91 / 3,987.86 | +0.06% | 3,574.34 / 3,583.01 / 3,582.59 / 3,572.94 | +0.26% |
+
+The format 5 residual across builds of the same logic on its path (q12): n74 +0.15 / +0.48%, n75 +0.09%, n76 +0.26%.
+`nm -S`, n76 against b73: 8 of 39,563 functions differ in size, all in `storage` (`fill_batch_cols` 5,869 -> 6,086,
+`fill_batch_rows` 13,174 -> 11,767, `fill_count_cols` 4,005 -> 4,119, `gathered_cols` new 6,118, `run_into_cols`
+5,973 both). The earlier forms: n73 (none +0.9%, `run_into_cols` 1,488 + an out-of-line run of 4,399), n74 / n75.
+
 ## q16's passed rows and the encoder's checks, cand/a356-28 (2026-12-18, agent 356)
 
 HANDOFF "Storage format 5: the encoder's round trip of every row in debug builds". Plain dist **b72** origin
