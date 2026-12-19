@@ -48,8 +48,9 @@ function Row({ env, row: r, onDone }: { env: Environment; row: LastingAccess; on
   const { dir, me } = usePeople();
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
-  // A reference or an import no person wrote (the operator, a token with no person) has none.
-  const who = actorLabel(r.person || r.maker || "operator", dir, me);
+  // A reference or an import no person wrote (the operator, a token with no person) has no
+  // person; one recorded as made before approved reveals were turned on may have no maker either.
+  const who = r.person || r.maker ? actorLabel(r.person || r.maker, dir, me) : { text: "made before", title: "Made before approved reveals were turned on here: who made it wasn't recorded" };
   // A link's reader: `<environment>:<folder>` in another environment of the project.
   const [readerEnv, readerPath] = [r.lasting.to.slice(0, r.lasting.to.indexOf(":")), r.lasting.to.slice(r.lasting.to.indexOf(":") + 1) || "/"];
   const Icon = ICONS[r.lasting.registration];
@@ -128,7 +129,7 @@ function Row({ env, row: r, onDone }: { env: Environment; row: LastingAccess; on
             {!r.active && <span className="text-subtle">{r.lasting.registration === "promote" ? " (made once)" : " (stopped)"}</span>}
           </div>
           <div className="text-[11.5px] text-subtle">
-            <span title={r.maker === r.person ? who.title : `${who.title} · made with ${r.maker}`}>{who.text}</span> · {ago(r.made_at)} ·{" "}
+            <span title={!r.maker || r.maker === r.person ? who.title : `${who.title} · made with ${r.maker}`}>{who.text}</span> · {ago(r.made_at)} ·{" "}
             {r.approval ? (
               <span title="The lasting approval it was made under">
                 approved, <span className="font-mono">{r.approval}</span>

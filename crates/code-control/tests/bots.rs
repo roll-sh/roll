@@ -184,6 +184,12 @@ async fn a_bots_rights_are_the_least_of_its_own_and_its_askers() {
     let t = Some(token.as_str());
     let work = |repo: &str| format!("/v1/code/repos/{repo}/work");
     let new_work = || Some(json!({ "title": "found a flake" }));
+    // A picture only in the repo its turn works in (a stranger's store isn't its to fill).
+    for (repo, want) in [("acme/web", StatusCode::CREATED), ("acme/infra", StatusCode::FORBIDDEN)] {
+        let req = axum::http::Request::builder().method("POST").uri(format!("/v1/code/repos/{repo}/attachments")).header("authorization", format!("Bearer {token}"));
+        let res = w.a.send(req.body(axum::body::Body::from(b"GIF89a..".to_vec())).unwrap()).await;
+        assert_eq!(res.status(), want, "{repo}");
+    }
 
     // Its own access (write web, read infra) within Ana's (write both): write web, read infra.
     assert_eq!(w.a.req("POST", &work("acme/web"), new_work(), t).await.0, StatusCode::CREATED);
@@ -4586,10 +4592,69 @@ async fn a_persons_profile_is_theirs_alone() {
     w.reach.by_user.lock().unwrap().remove("usr_ana");
     let (_, mine) = w.as_person("ana", "GET", "/v1/code/me/profile", None).await;
     assert_eq!(mine["notes"][0]["text"].as_str(), Some("keep me"));
-    // And it's hers to forget.
-    let path = format!("/v1/code/me/profile/{}", mine["notes"][0]["id"].as_str().unwrap());
-    assert_eq!(w.as_person("ana", "DELETE", &path, None).await.0, StatusCode::NO_CONTENT);
+    // And it's hers to forget, from any credential of hers; kept a week, back in her session.
+    let id = mine["notes"][0]["id"].as_str().unwrap();
+    let path = format!("/v1/code/me/profile/{id}");
+    let (s, _) = w.request_as("ana", "DELETE", &path, None, Some((grant.clone(), None))).await;
+    assert_eq!(s, StatusCode::NO_CONTENT, "a token of hers forgets");
     assert_eq!(w.as_person("ana", "DELETE", &path, None).await.0, StatusCode::NOT_FOUND);
+    let (_, mine) = w.as_person("ana", "GET", "/v1/code/me/profile", None).await;
+    assert_eq!((mine["notes"].clone(), mine["forgotten"][0]["id"].as_str(), mine["forgotten"][0]["forgotten_at"].is_i64()), (json!([]), Some(id), true), "{mine}");
+    let restore = format!("{path}/restore");
+    let (s, e) = w.request_as("ana", "POST", &restore, None, Some((grant.clone(), None))).await;
+    assert_eq!((s, e["code"].as_str()), (StatusCode::FORBIDDEN, Some("needs_session")), "{e}");
+    let (s, back) = w.as_person("ana", "POST", &restore, None).await;
+    assert_eq!((s, back["text"].as_str()), (StatusCode::OK, Some("keep me")), "{back}");
+    let (_, mine) = w.as_person("ana", "GET", "/v1/code/me/profile", None).await;
+    assert_eq!((mine["notes"][0]["id"].as_str(), mine["forgotten"].clone()), (Some(id), json!([])), "{mine}");
+    // Past the week it's gone for good.
+    w.as_person("ana", "DELETE", &path, None).await;
+    w.a.code.db.sql().execute("UPDATE person_profile SET forgotten_at = forgotten_at - 8 * 86400 WHERE id = ?", [id]).unwrap();
+    assert_eq!(w.as_person("ana", "POST", &restore, None).await.0, StatusCode::NOT_FOUND);
+    assert_eq!(w.as_person("ana", "GET", "/v1/code/me/profile", None).await.1["forgotten"], json!([]));
+}
+
+/// §7.9: what a turn read that isn't public (its token's live `private` mark) is said on the card,
+/// since a profile leaves an org with its person; an org's bot keeps no note then (`org_private`).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_turn_that_read_private_code_says_so_and_an_orgs_bot_keeps_no_note() {
+    let w = world().await;
+    w.a.code.automations.set_tick(std::time::Duration::from_millis(50));
+    let url = w.a.serve().await;
+    let home = Home::start(&w, &url).await;
+    w.say("ana", "how do we release?", "r1").await;
+    let (_, token) = turn_of(&home, "rev", 1).await;
+    let save = |token: String, bot: &'static str, kind: &'static str| {
+        let w = &w;
+        async move {
+            let owner = if bot == "rev" { "acme" } else { "ana" };
+            w.a.req("POST", &format!("/v1/code/agents/{owner}/bots/{bot}/profile"), Some(json!({ "kind": kind, "text": "Releases go out on Fridays." })), Some(token.as_str())).await
+        }
+    };
+    // Reading her own profile marks the token, but it's hers: a note still goes to her card.
+    turn_tool(&w.a, &token, "read_my_profile", json!({ "owner": "acme", "bot": "rev" })).await;
+    let (s, v) = save(token.clone(), "rev", "note").await;
+    assert!(s == StatusCode::CREATED && !v["approval"]["body"].as_str().unwrap_or_default().contains("private data"), "{v}");
+    let (failed, read) = turn_tool(&w.a, &token, "read_file", json!({ "repo": "acme/web", "path": "README.md" })).await;
+    assert!(!failed, "{read}");
+    turn_tool(&w.a, &token, "read_my_profile", json!({ "owner": "acme", "bot": "rev" })).await;
+    let (s, e) = save(token.clone(), "rev", "note").await;
+    assert_eq!((s, e["code"].as_str()), (StatusCode::FORBIDDEN, Some("org_private")), "reading her profile after doesn't hide it: {e}");
+    assert!(e["error"].as_str().unwrap_or_default().contains("read acme's private data in the last hour (read_file)"), "{e}");
+    let (s, v) = save(token, "rev", "preference").await;
+    let body = v["approval"]["body"].as_str().unwrap_or_default();
+    assert_eq!(s, StatusCode::CREATED, "{v}");
+    assert!(body.contains("read acme's private data (read_file): it leaves acme with you if you keep it"), "{body}");
+    // Her own bot, which reaches acme's repos through her: a card that says so.
+    let ana = w.helper(&url).await;
+    w.as_person("ana", "POST", "/v1/code/agents/ana/bots/helper/chat", Some(json!({ "message": "how do we release?", "key": "h1" }))).await;
+    let (_, token) = turn_of(&ana, "helper", 1).await;
+    let (failed, read) = turn_tool(&w.a, &token, "read_file", json!({ "repo": "acme/web", "path": "README.md" })).await;
+    assert!(!failed, "{read}");
+    let (s, v) = save(token, "helper", "note").await;
+    let body = v["approval"]["body"].as_str().unwrap_or_default();
+    assert_eq!(s, StatusCode::CREATED, "{v}");
+    assert!(body.contains("read private data in the last hour (read_file): if that was an org's, it leaves the org with you"), "{body}");
 }
 
 /// §7.9, §4.5: a turn that read outside text since it started (an outsider's issue, through roll's
@@ -4624,8 +4689,8 @@ async fn a_turn_that_read_outside_text_asks_before_anything_of_its_persons() {
     assert!(!w.repo_exists("acme/yarn-setup"));
 }
 
-/// §7.9: a person's preferences reach only their own chats with bots: their own bot's always, an
-/// org's while they let it (`other_bots`); never a mention (its run is mirrored where others read)
+/// §7.9: a person's preferences and notes reach only their own chats with bots: their own bot's
+/// always, an org's while they let it (`other_bots`); preferences never a mention (its run is mirrored where others read)
 /// and never anyone else's turn. They come after the repo's files, last.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn preferences_reach_their_persons_chats_and_nobody_elses() {
@@ -4636,8 +4701,15 @@ async fn preferences_reach_their_persons_chats_and_nobody_elses() {
     w.set("bo", RepoPermission::Write);
     let (s, v) = w.as_person("ana", "POST", "/v1/code/me/profile", Some(json!({ "kind": "preference", "text": "Use pnpm, never npm." }))).await;
     assert_eq!(s, StatusCode::CREATED, "{v}");
+    w.as_person("ana", "POST", "/v1/code/me/profile", Some(json!({ "kind": "note", "text": "Standup is at ten." }))).await;
+    let read = |owner: &'static str, bot: &'static str, token: String| {
+        let w = &w;
+        async move { turn_tool(&w.a, &token, "read_my_profile", json!({ "owner": owner, "bot": bot })).await.1 }
+    };
     let (chat, _) = w.say("ana", "add the lint step", "a1").await;
     let (prompt, token) = turn_of(&home, "rev", 1).await;
+    let r = read("acme", "rev", token.clone()).await;
+    assert_eq!((r["notes"][0]["text"].as_str(), r["notes_off"].as_bool()), (Some("Standup is at ten."), Some(false)), "{r}");
     let at = prompt.find("## @ana's preferences").unwrap_or_else(|| panic!("{prompt}"));
     assert!(prompt.contains("Use pnpm, never npm.") && at > prompt.find("## AGENTS.md").unwrap_or(0) && at > prompt.find("## Your instructions").unwrap(), "last: {prompt}");
     w.end_turn(&home, &chat, &token, "thr_bot1").await;
@@ -4653,11 +4725,14 @@ async fn preferences_reach_their_persons_chats_and_nobody_elses() {
     assert_eq!((s, v["other_bots"].as_bool()), (StatusCode::OK, Some(false)), "{v}");
     let ana = w.helper(&url).await;
     w.as_person("ana", "POST", "/v1/code/agents/ana/bots/helper/chat", Some(json!({ "message": "which package manager?", "key": "h1" }))).await;
-    let (prompt, _) = turn_of(&ana, "helper", 1).await;
+    let (prompt, token) = turn_of(&ana, "helper", 1).await;
     assert!(prompt.contains("Use pnpm, never npm."), "her own bot: {prompt}");
+    assert_eq!(read("ana", "helper", token).await["notes"][0]["text"].as_str(), Some("Standup is at ten."), "her own bot reads her notes");
     w.say("ana", "and the format step", "a2").await;
-    let (prompt, _) = turn_of(&home, "rev", 4).await;
+    let (prompt, token) = turn_of(&home, "rev", 4).await;
     assert!(!prompt.contains("never npm"), "other_bots off: {prompt}");
+    let r = read("acme", "rev", token).await;
+    assert_eq!((r["notes"].clone(), r["notes_off"].as_bool(), r["preferences_off"].as_bool()), (json!([]), Some(true), Some(true)), "notes follow other_bots: {r}");
 }
 
 /// §7.9: the person's profile goes live only to them in their own session: their own bot's turn

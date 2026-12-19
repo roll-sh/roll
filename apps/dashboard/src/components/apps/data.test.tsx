@@ -33,7 +33,7 @@ describe("DataTab", () => {
 
   it("knows the table: a type under each header, the row estimate, and a foreign key's cell opening the row it references", async () => {
     api.savedQueries.mockResolvedValue([]);
-    api.templateTables.mockResolvedValue({ template: "mysql", cut: false, tables: [{ database: "app", name: "orders", kind: "table", rows: 12400 }] });
+    api.templateTables.mockResolvedValue({ template: "mysql", cut: false, tables: [{ database: "app", name: "orders", kind: "table", rows: 12400 }, { database: "crm", name: "people", kind: "table", rows: 9 }] });
     api.templateColumns.mockResolvedValue({
       template: "mysql",
       columns: ["id", "user_id"],
@@ -54,6 +54,17 @@ describe("DataTab", () => {
     expect(onView).toHaveBeenLastCalledWith(to);
     expect(viewToSearch(to)).toEqual({ table: "people", db: "crm", where: "id:eq:7" });
     expect(screen.getAllByRole("cell")[3].querySelector("button")).toBeNull();
+  });
+
+  it("shows a foreign key into a table the reader can't open as text, not a link", async () => {
+    api.savedQueries.mockResolvedValue([]);
+    api.templateTables.mockResolvedValue({ template: "mysql", cut: false, tables: [{ database: "app", name: "orders", kind: "table", rows: 2 }] });
+    api.templateColumns.mockResolvedValue({ template: "mysql", columns: ["user_id"], fields: [{ name: "user_id", type: "int", nullable: false, primary_key: false, references: { database: "crm", table: "people", column: "id" } }], cut: false });
+    api.templateQuery.mockResolvedValue({ template: "mysql", columns: ["user_id"], rows: [["7"]], cut: null, limit: 100, took_ms: 4 });
+    render(<DataTab service="svc_1" env="production" template="mysql" onView={vi.fn()} />);
+    await userEvent.click(await screen.findByRole("button", { name: /orders/ }));
+    expect(await screen.findByTitle("in crm.people, which this view can't open")).toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: "7" })).toBeNull();
   });
 
   it("completes a table's name as it's typed, and its columns after it", async () => {

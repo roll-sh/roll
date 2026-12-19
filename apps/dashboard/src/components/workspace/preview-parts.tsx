@@ -18,6 +18,7 @@ export const PREVIEW_KIND_ICON: Record<PreviewKind, LucideIcon> = {
   queue: Inbox,
   tasks: ListChecks,
   search: Search,
+  neon: Database,
 };
 
 export function TextAgainst({ diff, branch, what = "words" }: { diff: TextDiff; branch: string; what?: "words" | "api" }) {
