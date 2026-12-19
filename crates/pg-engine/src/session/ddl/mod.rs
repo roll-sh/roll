@@ -311,6 +311,10 @@ pub(crate) struct Ddl<'c, 'a> {
     /// Why each table in `rewrites` is rewritten (AT_REWRITE_* bits, for table_rewrite
     /// event triggers).
     pub rewrite_why: Vec<(u32, i32)>,
+    /// Tables a rewrite of this ALTER laid out afresh as it wrote them (heap order, each row
+    /// with its new heap TID), with what the layout read of the table (`Ddl::rewrite`): the
+    /// end of the ALTER doesn't lay them out again while it reads the same.
+    pub laid_out: Vec<(u32, Arc<Table>)>,
     /// What ALTER COLUMN TYPE re-creates (ATPostAlterTypeCleanup), per altered table in
     /// work-queue order: the constraints (owner table, oid) in changedConstraintOids order,
     /// and the plain indexes.
@@ -361,6 +365,7 @@ impl<'c, 'a> Ddl<'c, 'a> {
             only: false,
             rewrites: Vec::new(),
             rewrite_why: Vec::new(),
+            laid_out: Vec::new(),
             type_rebuilds: Vec::new(),
             stat_rebuilds: Vec::new(),
             params: Vec::new(),

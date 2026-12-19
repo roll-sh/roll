@@ -3923,9 +3923,17 @@ impl Ddl<'_, '_> {
         if new.oid != old.oid {
             self.adopt_latest(new)?;
         }
-        let rows = self.table_rows(old)?;
-        // The rows keep their places in the heap (a rewrite Postgres does too happens at the
-        // end of the ALTER TABLE).
+        let mut rows = self.table_rows(old)?;
+        // The rows keep their places in the heap: the rewrite PostgreSQL does too happens at
+        // the end of the ALTER TABLE (ATRewriteTables), which lays the heap out afresh from
+        // them. When this ALTER will (`rewrite_later`), they are laid out so here, as they are
+        // written (`fresh`): read in heap order, written with their new heap TIDs, so the
+        // end of the ALTER needn't read and stamp every row again (`laid_out`).
+        let fresh = self.rewrites.contains(&new.oid);
+        if fresh {
+            crate::exec::sizing::in_heap_order(old, &mut rows, self.ctx);
+        }
+        self.laid_out.retain(|(o, _)| *o != new.oid && *o != old.oid);
         let saved = crate::exec::sizing::detach(old, &self.ctx.sess.db);
         crate::exec::dml::truncate(&Arc::new(old.clone()), self.ctx)?;
         let mut cat2 = self.cat.clone();
@@ -3949,6 +3957,60 @@ impl Ddl<'_, '_> {
                 _ => None,
             })
             .collect();
+        // (With new row ids every key written is new, a row's and its entries': through the
+        // sink, `with_bulk_sink`.)
+        let out = self.rewrite_rows(new, rows, &f, &bixs, &rowid_seq, &invalid_nn, &mut seen, &mut written)?;
+        crate::exec::sizing::reattach(new, saved, &written, &self.ctx.sess.db);
+        // (The end of the ALTER's layout: `rewrite_heap_rows`.)
+        let tids = if fresh {
+            let rows: Vec<(Vec<u8>, Row)> = out.iter().map(|r| (r.0.clone(), r.1.clone())).collect();
+            crate::exec::sizing::loaded(new, &rows, false, self.ctx)
+        } else {
+            Vec::new()
+        };
+        let ctx = self.ctx;
+        with_bulk_sink(ctx, new.has_rowid(), |sink| {
+            let xid = ctx.txn.borrow_mut().cur_xid();
+            for (i, (dkey, nr, entries)) in out.into_iter().enumerate() {
+                let mut txn = ctx.txn.borrow_mut();
+                for k in entries {
+                    if sink {
+                        txn.put_fresh(k, dkey.clone())?;
+                    } else {
+                        txn.put(k, dkey.clone())?;
+                    }
+                }
+                let tid = tids.get(i).copied();
+                if sink {
+                    crate::exec::toast::put_new_row(new, dkey, &nr, xid, tid, &mut txn)?;
+                } else {
+                    crate::exec::toast::put_row(new, dkey, &nr, xid, tid, &mut txn)?;
+                }
+            }
+            Ok(())
+        })?;
+        if fresh {
+            self.laid_out.push((new.oid, Arc::new(new.clone())));
+        }
+        Ok(())
+    }
+
+    /// `rewrite`'s rows: each mapped by `f`, checked, given its key (`written`: old key, new
+    /// key) and its index entries' keys, in `rows`' order; written by the caller once every
+    /// row has passed (data key, row, entry keys).
+    #[allow(clippy::too_many_arguments, clippy::type_complexity)]
+    fn rewrite_rows(
+        &mut self,
+        new: &Table,
+        rows: Vec<(Vec<u8>, Row)>,
+        f: &impl Fn(Row) -> Result<Row>,
+        bixs: &[BoundIndex],
+        rowid_seq: &Sequence,
+        invalid_nn: &[usize],
+        seen: &mut [HashSet<Vec<u8>>],
+        written: &mut Vec<(Vec<u8>, Vec<u8>)>,
+    ) -> Result<Vec<(Vec<u8>, Row, Vec<Vec<u8>>)>> {
+        let mut out = Vec::with_capacity(rows.len());
         for (okey, row) in rows {
             let mut nr = f(row)?;
             nr.resize(new.columns.len(), Value::Null);
@@ -3966,11 +4028,12 @@ impl Ddl<'_, '_> {
                 }
             }
             let rowid = if new.has_rowid() {
-                Some(self.ctx.sess.db.nextval(&rowid_seq)?)
+                Some(self.ctx.sess.db.nextval(rowid_seq)?)
             } else {
                 None
             };
             let dkey = data_key(new, &nr, rowid);
+            let mut entries = Vec::new();
             for (n, bix) in bixs.iter().enumerate() {
                 let Some(vals) = index_values(bix, &nr, self)? else {
                     continue;
@@ -3983,19 +4046,14 @@ impl Ddl<'_, '_> {
                 }
                 // (A native method's index is built again after the statement.)
                 if crate::exec::scan::stores_entries(bix) && !crate::ext::index_am::is_native(&self.cat, &bix.index.method) {
-                    self.ctx
-                        .txn
-                        .borrow_mut()
-                        .put(index_entry_key(new, &bix.index, &vals, &dkey, &bix.colls), dkey.clone())?;
+                    entries.push(index_entry_key(new, &bix.index, &vals, &dkey, &bix.colls));
                 }
             }
-            let xid = self.ctx.txn.borrow_mut().cur_xid();
-            crate::exec::toast::put_row(new, dkey.clone(), &nr, xid, None, &mut self.ctx.txn.borrow_mut())?;
             crate::repl::log::rewrite_insert(new, &nr, self.ctx)?;
-            written.push((okey, dkey));
+            written.push((okey, dkey.clone()));
+            out.push((dkey, nr, entries));
         }
-        crate::exec::sizing::reattach(new, saved, &written, &self.ctx.sess.db);
-        Ok(())
+        Ok(out)
     }
 
     /// Store `new`'s rows under the keys its layout gives them: by its primary key's
@@ -4006,6 +4064,8 @@ impl Ddl<'_, '_> {
     /// unique violation of the primary key. (`old`: the table as its models know it.)
     pub(super) fn relayout(&mut self, old: &Table, new: &Table) -> Result<()> {
         use crate::storage::keys::{index_prefix, prefix_end};
+        // (Its rows keep their places, not a rewrite's layout: the ALTER's end lays them out.)
+        self.laid_out.retain(|(o, _)| *o != new.oid);
         let start = index_prefix(new.oid, 0);
         let mut rows: Vec<(Vec<u8>, bytes::Bytes)> = self
             .ctx
@@ -4495,6 +4555,12 @@ impl Ddl<'_, '_> {
     fn rewrite_rows_latest(&mut self, t: &Table) -> Result<()> {
         if self.adopt_latest(t)? {
             return self.rewrite(t, t, Ok);
+        }
+        // (Laid out by this ALTER's rewrite as it wrote them, from a table that reads as this
+        // one does: columns and options the same.)
+        let same = |l: &Table| l.options == t.options && serde_json::to_vec(&l.columns).ok() == serde_json::to_vec(&t.columns).ok();
+        if self.laid_out.iter().any(|(o, l)| *o == t.oid && same(l)) {
+            return Ok(());
         }
         self.rewrite_heap_rows(t)
     }
@@ -10037,6 +10103,26 @@ pub(super) fn type_max(ty: &DataType) -> i64 {
 }
 
 /// The per-table counter behind hidden row ids (keyed by the table's oid).
+/// `f` with the transaction's sink open for its fresh writes when `want` and none is open
+/// already (another load's: not taken over), as a load's (`Txn::open_sink`: sorted runs linked
+/// at commit, not the write buffer, its journal and a compaction over the table's old files);
+/// `f` is told whether it is. Closed after `f` whatever it returned: what follows reads the rows.
+pub(super) fn with_bulk_sink<T>(ctx: &crate::exec::ExecCtx, want: bool, f: impl FnOnce(bool) -> Result<T>) -> Result<T> {
+    let sink = want && {
+        let mut txn = ctx.txn.borrow_mut();
+        let open = !txn.sink_open() && txn.open_sink();
+        if open {
+            txn.sink_runs_ok();
+        }
+        open
+    };
+    let r = f(sink);
+    if sink {
+        ctx.txn.borrow_mut().close_sink()?;
+    }
+    r
+}
+
 pub(crate) fn rowid_sequence(t: &Table) -> Sequence {
     Sequence {
         oid: t.oid,
