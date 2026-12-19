@@ -883,7 +883,9 @@ export interface Digest {
  * the home's mirror, so it's gone when the mirror forgets the run. Verbs come from `kind`
  * (`bot-state.ts`), never from the server, so present and past tense always agree.
  */
-export type StepKind = "read" | "search" | "edit" | "command" | "test" | "push" | "comment" | "review" | "web" | "roll" | "other";
+export type StepKind = "read" | "search" | "edit" | "command" | "test" | "push" | "comment" | "review" | "web" | "roll" | "other" | NoteKind;
+/** A work log's notes (never `SessionLive.step`): what it thought and what it said between steps, their first lines. */
+export type NoteKind = "think" | "said";
 export interface LiveStep {
   id: string;
   kind: StepKind;
