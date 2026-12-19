@@ -1386,6 +1386,50 @@ async fn milestones_gather_issues_and_pull_requests() {
     assert_eq!(a.ok("POST", &format!("{p}/milestones"), Some(json!({ "title": "v2" }))).await["number"].as_i64(), Some(3));
 }
 
+// ── list order ──
+
+/// Lists sort as GitHub's do (`sort=created|updated|comments`, `direction=asc|desc`), the number
+/// breaking ties, a page at a time (`page`); `before` pages only the newest-first order.
+#[tokio::test]
+async fn lists_sort_by_created_updated_and_comments() {
+    let (a, t) = people().await;
+    let (ada, bob) = (Some(t["ada"].as_str()), Some(t["bob"].as_str()));
+    let (s, v) = a.req("POST", "/v1/code/repos", Some(json!({ "owner": "ada", "name": "sorted" })), ada).await;
+    assert_eq!(s, StatusCode::CREATED, "{v}");
+    let p = "/v1/code/repos/ada/sorted";
+    a.req("POST", &format!("{p}/land"), Some(json!({ "message": "init", "files": { "README.md": { "content": "hi\n" } } })), ada).await;
+    let mut ids = Vec::new();
+    for n in 1..=3 {
+        let (s, c) = a.req("POST", &format!("{p}/changes"), Some(json!({ "title": format!("c{n}"), "message": "m", "files": { format!("f{n}"): { "content": "x\n" } } })), ada).await;
+        assert_eq!(s, StatusCode::CREATED, "{c}");
+        ids.push(c["id"].as_str().unwrap().to_string());
+        a.req("POST", &format!("{p}/work"), Some(json!({ "title": format!("w{n}") })), ada).await;
+    }
+    // #1 has the most comments; #2 was updated last.
+    for body in ["one", "two"] {
+        let (s, v) = a.req("POST", &format!("/v1/code/changes/{}/comments", ids[0]), Some(json!({ "body": body })), bob).await;
+        assert_eq!(s, StatusCode::CREATED, "{v}");
+    }
+    a.req("POST", &format!("/v1/code/changes/{}/comments", ids[2]), Some(json!({ "body": "three" })), bob).await;
+    tokio::time::sleep(std::time::Duration::from_millis(1100)).await;
+    a.req("PATCH", &format!("/v1/code/changes/{}", ids[1]), Some(json!({ "title": "c2 again" })), ada).await;
+    let titles = async |q: &str| -> Vec<String> {
+        let (s, v) = a.req("GET", &format!("{p}/changes?{q}"), None, None).await;
+        assert_eq!(s, StatusCode::OK, "{q}: {v}");
+        v.as_array().unwrap().iter().map(|c| c["title"].as_str().unwrap().trim_end_matches(" again").to_string()).collect()
+    };
+    assert_eq!(titles("").await, ["c3", "c2", "c1"]);
+    assert_eq!(titles("sort=comments").await, ["c1", "c3", "c2"]);
+    assert_eq!(titles("sort=updated").await[0], "c2");
+    assert_eq!(titles("sort=created&direction=asc").await, ["c1", "c2", "c3"]);
+    assert_eq!(titles("sort=created&direction=asc&limit=1&page=2").await, ["c2"]);
+    assert_eq!(a.req("GET", &format!("{p}/changes?sort=updated&before=3"), None, None).await.0, StatusCode::BAD_REQUEST);
+    assert_eq!(a.req("GET", &format!("{p}/changes?sort=hearts"), None, None).await.0, StatusCode::BAD_REQUEST);
+    let (_, w) = a.req("GET", &format!("{p}/work?sort=created&direction=asc"), None, None).await;
+    let titles: Vec<&str> = w.as_array().unwrap().iter().map(|i| i["title"].as_str().unwrap()).collect();
+    assert_eq!(titles, ["w1", "w2", "w3"], "{w}");
+}
+
 // ── pictures in comments ──
 
 /// Pictures in comments: anyone signed in who reads the repo uploads one (told by its bytes,
