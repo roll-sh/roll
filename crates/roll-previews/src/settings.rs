@@ -1562,7 +1562,15 @@ impl Settings {
     /// runs the code ([`crate::ports::Apps::can`]), never from the project's rules or its code:
     /// nothing a change's author sets lets go of a rule where it can run.
     pub fn required_rules_here(&self, can: &crate::ports::Can) -> Vec<String> {
-        self.required_rules().into_iter().filter(|rule| rule != "visual" || can.browser).collect()
+        self.required_rules().into_iter().filter(|rule| rule != "visual" || self.browser_for(can, true)).collect()
+    }
+
+    /// Whether roll's browser takes the pages of this project's previews (`trusted`: of the
+    /// repo's own code; a fork's otherwise) on a backend that `can` so much. One that's a job of
+    /// its own (a Fargate task, which has the internet) never loads the pages of code held to
+    /// roll's products (docs/previews.md, "Roll-only egress on the fleet").
+    pub fn browser_for(&self, can: &crate::ports::Can, trusted: bool) -> bool {
+        can.browser && (can.browser_beside || self.egress_for(trusted) == EgressRule::Open)
     }
 
     /// The rules among these a backend that `can` do only so much couldn't keep, each with why:
@@ -1578,10 +1586,14 @@ impl Settings {
         {
             out.push(Unkept { rule: "egress", why: format!("\"roll\" can't be kept here: {why}, so the preview wouldn't start. Leave it \"open\", or run the project's previews where roll closes a network (Docker)") });
         }
-        if self.visual_review == VisualReviewRule::Required && !can.browser {
+        if self.visual_review == VisualReviewRule::Required && !self.browser_for(can, true) {
+            let why = match can.browser {
+                true => format!("this server's runtime ({}) runs its browser as a task of its own, with the internet, which never loads the pages of code held to roll's products (egress: \"roll\")", can.runtime),
+                false => format!("this server's runtime ({}) runs no browser beside a preview", can.runtime),
+            };
             out.push(Unkept {
                 rule: "visual_review",
-                why: format!("\"required\" can't be kept here: this server's runtime ({}) runs no browser beside a preview, so no screenshot is taken and a change it held could never be reviewed. \"check\" and \"off\" hold nothing; or run the project's previews where roll takes screenshots (Docker)", can.runtime),
+                why: format!("\"required\" can't be kept here: {why}, so no screenshot is taken and a change it held could never be reviewed. \"check\" and \"off\" hold nothing; or run the project's previews where roll takes screenshots (Docker)"),
             });
         }
         out
@@ -2056,6 +2068,25 @@ fn merge(into: &mut Value, patch: &Value) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// On the fleet with a closed network a project held to roll's products starts, but a
+    /// browser task (with the internet) never takes its pages: a required visual review is
+    /// refused at save and held of no change, as where no browser runs; an open project keeps it,
+    /// and Docker's browser beside the preview takes a closed one's pages.
+    #[test]
+    fn a_browser_task_takes_no_page_of_code_held_to_roll() {
+        let fleet = crate::ports::Can { runtime: "fargate".into(), closed_egress: true, closed_jobs: true, browser: true, browser_beside: false };
+        let docker = crate::ports::Can { runtime: "docker".into(), browser_beside: true, ..fleet.clone() };
+        let mut held = Settings { egress: EgressRule::Roll, visual_review: VisualReviewRule::Required, ..Default::default() };
+        held.checks.screenshot = true;
+        let refused: Vec<&str> = held.unkept(&fleet).iter().map(|u| u.rule).collect();
+        assert_eq!(refused, ["visual_review"], "egress itself keeps on the fleet");
+        assert!(!held.required_rules_here(&fleet).iter().any(|r| r == "visual"));
+        assert!(held.unkept(&docker).is_empty() && held.required_rules_here(&docker).iter().any(|r| r == "visual"));
+        let open = Settings { egress: EgressRule::Open, ..held.clone() };
+        assert!(open.unkept(&fleet).is_empty() && open.browser_for(&fleet, true));
+        assert!(!open.browser_for(&fleet, false), "a fork's under egress_forks' default isn't taken there either");
+    }
     use serde_json::json;
 
     #[test]

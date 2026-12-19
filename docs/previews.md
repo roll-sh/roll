@@ -2336,7 +2336,9 @@ the address it comes from, read from ECS.**
   endpoint, search) is reachable once the project lists its host, as any outside host is;
   branches reached over another protocol (Redis, streams' Kafka, NoSQL's CQL, queues) aren't.
   That's a new item in `## Next`. Its pages aren't screenshotted either: a browser task has the
-  internet, so no browser key is made for it ("Checks on the fleet").
+  internet, so no browser key is made for it ("Checks on the fleet"), the activity says so once,
+  and `visual_review: "required"` is refused at save for a project under `egress: "roll"` there
+  and holds no change, as where no browser runs (`Settings::browser_for`).
 - **Off, nothing changes.** Without the stack's closed subnets (`ROLL_CODE_FARGATE_CLOSED_*`
   unset), `Can::closed_egress` stays false on Fargate and a job that asks for a closed network
   is refused, as before. Set halfway (subnets without a group, a mirror or a proxy), rolld
@@ -2365,7 +2367,8 @@ the address it comes from, read from ECS.**
 `code-preview/tests/fargate.rs::a_closed_previews_task_has_no_public_ip_and_reaches_out_only_through_the_fleets_proxy`,
 `::without_the_stacks_closed_subnets_a_closed_network_is_refused`,
 `roll-previews/src/runtime/fleet_egress.rs::tests::the_fleets_proxy_keeps_the_list_of_the_closed_job_a_connection_comes_from`,
-`::a_request_names_its_host_and_nothing_of_the_proxys_reaches_it`.
+`::a_request_names_its_host_and_nothing_of_the_proxys_reaches_it`,
+`roll-previews/src/settings.rs::tests::a_browser_task_takes_no_page_of_code_held_to_roll`.
 
 ### Checks on the fleet
 

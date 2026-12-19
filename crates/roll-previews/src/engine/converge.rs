@@ -302,10 +302,16 @@ impl Engine {
 
     /// No browser runs beside a preview where `r`'s project's code runs (`can`): nothing is
     /// taken at its head, and its activity says what that leaves out, once.
-    fn say_no_browser(&self, r: &Row, can: &crate::ports::Can) {
+    /// `closed`: a browser runs here, as a task of its own with the internet, which never loads
+    /// the pages of code held to roll's products.
+    fn say_no_browser(&self, r: &Row, can: &crate::ports::Can, closed: bool) {
         let required = self.store.settings(&r.project_id).is_ok_and(|s| s.visual_review == crate::settings::VisualReviewRule::Required);
         let held = if required { "; visual_review: \"required\" holds no change here" } else { "" };
-        let said = format!("no screenshots: this server's runtime ({}) runs no browser beside a preview, so its pages aren't compared with main's, its flows aren't replayed and its notes get no crop{held}", can.runtime);
+        let why = match closed {
+            true => format!("its code is held to roll's products, and this server's runtime ({}) runs its browser as a task of its own, with the internet", can.runtime),
+            false => format!("this server's runtime ({}) runs no browser beside a preview", can.runtime),
+        };
+        let said = format!("no screenshots: {why}, so its pages aren't compared with main's, its flows aren't replayed and its notes get no crop{held}");
         if self.store.set_runtime_fact(&r.id, NO_BROWSER, Some(&said)).unwrap_or(false) {
             let _ = self.store.log(&r.id, &said);
         }
@@ -1491,8 +1497,10 @@ impl Engine {
                 return false;
             }
         };
-        if !can.browser {
-            self.say_no_browser(r, &can);
+        // A browser task of its own never loads the pages of code held to roll's products.
+        let held = can.browser && self.store.settings(&r.project_id).is_ok_and(|s| !s.browser_for(&can, r.trusted));
+        if !can.browser || held {
+            self.say_no_browser(r, &can, held);
             let _ = self.store.set_screenshot_tried(&r.id, r.build());
             return false;
         }
@@ -2763,12 +2771,13 @@ impl Engine {
         let _ = self.refresh_voice(&row);
         // Up at a head: the people named to sign off are asked there, before it's said.
         self.ask_sign_off(&row, &s).await;
+        let trusted = row.trusted;
         if let Ok(mut p) = self.store.view(row) {
             // A review kept from where a browser ran (the deployment's runtime changed since) is
             // required of no change where none runs now: no new head could be compared.
             if p.visual_review.as_ref().is_some_and(|v| v.required)
                 && let Ok(can) = self.apps.can(&p.project).await
-                && !can.browser
+                && !s.browser_for(&can, trusted)
                 && let Some(v) = p.visual_review.as_mut()
             {
                 v.required = false;
