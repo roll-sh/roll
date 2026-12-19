@@ -2743,8 +2743,8 @@ fn is_distinct_body() {
 /// column holds its datums so (`ExtSort::put_stored_datum`): the same rows in the same order
 /// as the sort of rows made one at a time, in memory and through runs; numerics of several
 /// scales that compare equal, NULLs, a column twice, columns in another order, a key the
-/// list leaves out, a numeric whose key doesn't pack. A filter, a computed column and a key
-/// that doesn't pack keep the sort of values.
+/// list leaves out, a numeric whose key doesn't pack. A filter, a computed column, a bound
+/// and keys that don't pack keep the sort of values.
 #[test]
 fn a_sort_holds_a_projections_columns_as_stored() {
     on_session_thread(stored_pick_body);
@@ -2776,13 +2776,13 @@ fn stored_pick_body() {
         "SELECT id FROM sp ORDER BY 1 DESC",
         "SELECT k FROM sp ORDER BY 1",
         "SELECT b FROM sp ORDER BY 1",
-        "SELECT id, m FROM sp ORDER BY m, id",
-        "SELECT m, id FROM sp ORDER BY 1, 2 DESC",
+        "SELECT id, m FROM sp ORDER BY id",
+        "SELECT m, id FROM sp ORDER BY 2 DESC",
         "SELECT k, t, id FROM sp ORDER BY 1, 3",
-        "SELECT m, m, id FROM sp ORDER BY 1, 3",
-        "SELECT t, id FROM sp ORDER BY n, id",
+        "SELECT m, m, id FROM sp ORDER BY 3",
+        "SELECT t, id FROM sp ORDER BY k, id",
         "SELECT id, n FROM sp ORDER BY id OFFSET 29000",
-        "SELECT x, y FROM (SELECT m AS y, k AS x, id FROM sp) z ORDER BY y, x",
+        "SELECT x, y FROM (SELECT m AS y, k AS x, id FROM sp) z ORDER BY x",
     ];
     for mem in ["64kB", "1GB"] {
         s.query(&format!("SET work_mem = '{mem}'")).unwrap();
@@ -2797,13 +2797,16 @@ fn stored_pick_body() {
             assert_eq!(stored, made, "{q} at {mem}");
         }
     }
+    // (Not held so: a filter, a computed column, a key that doesn't pack (a string; a numeric
+    // beside an int4, seventeen bytes with their markers), a bound.)
     let before = STORED_SORTS.load(Relaxed);
     for q in [
-        "SELECT id, m FROM sp WHERE id % 7 <> 0 ORDER BY m, id",
-        "SELECT id, m + 1 FROM sp ORDER BY m, id",
+        "SELECT id, m FROM sp WHERE id % 7 <> 0 ORDER BY id",
+        "SELECT id, m + 1 FROM sp ORDER BY id",
         "SELECT m + 1 FROM sp ORDER BY 1",
         "SELECT t FROM sp ORDER BY 1",
-        "SELECT id, m FROM sp ORDER BY m, id LIMIT 10",
+        "SELECT id, m FROM sp ORDER BY m, id",
+        "SELECT id, m FROM sp ORDER BY id LIMIT 10",
     ] {
         assert_eq!(out(&mut s, q), without_serial_inline(|| out(&mut s, q)), "{q}");
     }
