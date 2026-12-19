@@ -7623,6 +7623,39 @@ impl Builder<'_, '_> {
                         _ => conv.as_ref().unwrap_or(n).wrapped(),
                     })
                     .collect();
+                // (The scan's order by a value the projection computes, an index's: on that
+                // expression, or on a column under the collation a COLLATE over it gives it.
+                // The nodes above refer to the value by its name in this list: one more name
+                // of that order (`ExNode::order_eq`), for a DISTINCT on it to find its rows
+                // in order; the order's own name stays, which an ORDER BY's keys go by.)
+                if c.node.is_scan() && !c.node.order.is_empty() {
+                    let exported: &Vec<Name> = &exported;
+                    for (i, e) in exprs.iter().enumerate() {
+                        let scan = match e {
+                            Expr::Col(..) => continue,
+                            Expr::Collate(x, coll, _) if matches!(**x, Expr::Col(..)) => {
+                                format!("{} COLLATE {}", self.show(x, &jcols, Cx::Upper), quote_ident(coll))
+                            }
+                            e if !e.columns().is_empty() => self.pick(&internal[i], Cx::Upper),
+                            _ => continue,
+                        };
+                        let mine = self.pick(&exported[i], Cx::Upper);
+                        for oi in 0..c.node.order.len() {
+                            if let Some(dir) = c.node.order[oi].strip_prefix(&scan)
+                                && (dir.is_empty() || dir.starts_with(' '))
+                                && !dir.starts_with(" COLLATE ")
+                            {
+                                let alias = format!("{mine}{dir}");
+                                if c.node.order_eq.len() <= oi {
+                                    c.node.order_eq.resize(oi + 1, Vec::new());
+                                }
+                                if !c.node.order_eq[oi].contains(&alias) {
+                                    c.node.order_eq[oi].push(alias);
+                                }
+                            }
+                        }
+                    }
+                }
                 // (The target list's SubPlans, for the relation's other paths too.)
                 let proj_subs = if c.node.alt.is_some() { self.pending.clone() } else { Vec::new() };
                 if c.node.node_type == "Aggregate" || c.node.is_join() || c.node.node_type.ends_with(" Scan") {
@@ -15113,6 +15146,36 @@ impl Builder<'_, '_> {
             .zip(&computed)
             .map(|(g, &k)| if k { g.wrapped() } else { g.clone() })
             .collect();
+        // (The input's order by a key that isn't a plain column, an index's: on the key's
+        // expression, or on its column under the key's own collation, `c COLLATE "C"`. The
+        // scan names it as the index has it; the grouping's key is that value, so its groups
+        // come together: the grouping's name of the key is one more name of that order
+        // (`ExNode::order_eq`; the order's own name stays for an ORDER BY above).)
+        for (i, g) in groups.iter().enumerate() {
+            let scan = match g {
+                Expr::Col(..) => continue,
+                Expr::Collate(e, coll, _) if matches!(**e, Expr::Col(..)) => {
+                    format!("{} COLLATE {}", self.show(e, &c.exported, Cx::Upper), quote_ident(coll))
+                }
+                g if c.node.is_scan() && !g.columns().is_empty() => self.show(g, &c.exported, Cx::Upper),
+                _ => continue,
+            };
+            let mine = self.pick(&gref[i], Cx::Upper);
+            for oi in 0..c.node.order.len() {
+                if let Some(dir) = c.node.order[oi].strip_prefix(&scan)
+                    && (dir.is_empty() || dir.starts_with(' '))
+                    && !dir.starts_with(" COLLATE ")
+                {
+                    let alias = format!("{mine}{dir}");
+                    if c.node.order_eq.len() <= oi {
+                        c.node.order_eq.resize(oi + 1, Vec::new());
+                    }
+                    if !c.node.order_eq[oi].contains(&alias) {
+                        c.node.order_eq[oi].push(alias);
+                    }
+                }
+            }
+        }
         for ((e, g), r) in key_exprs.iter().zip(&gnames).zip(&gref) {
             if let Expr::Subquery(s) = e
                 && s.call.is_none()
@@ -15627,6 +15690,10 @@ impl Builder<'_, '_> {
             if !groups.is_empty() {
                 n.strategy = Some("Sorted");
                 n.title = "GroupAggregate".into();
+                // (Over a scan in the keys' order itself, a key the scan computes shows as its
+                // expression, as a hashed grouping's does: show_agg_keys deparses the child's
+                // target list entry; through a Sort it is a reference to that, parenthesized.)
+                let shown = if c.node.is_scan() { keys(self, &presort_idx) } else { keys_ref(self, &presort_idx) };
                 let keys = presort_idx
                     .iter()
                     .filter(|i| !redundant.get(**i).copied().unwrap_or(false))
@@ -15636,7 +15703,6 @@ impl Builder<'_, '_> {
                     })
                     .collect();
                 put_group_sort(&mut n.details, keys);
-                let shown = keys_ref(self, &presort_idx);
                 if !shown.is_empty() {
                     n.details.push(Detail::List("Group Key", shown));
                 }
@@ -16228,9 +16294,17 @@ impl Builder<'_, '_> {
                 ga.strategy = Some("Sorted");
                 put_group_sort(&mut ga.details, group_sort.clone());
                 ga.details.retain(|d| !matches!(d, Detail::HashAggInfo(_)));
+                // (Over a scan in the keys' order itself, a key the scan computes shows as its
+                // expression: show_agg_keys deparses the child's target list entry; through a
+                // Sort it is a reference to that, parenthesized.)
+                let shown_keys: Vec<String> = if input.is_scan() {
+                    group_sort.iter().map(|&(i, ..)| self.pick(&graw[i], Cx::Upper)).collect()
+                } else {
+                    group_names.clone()
+                };
                 for d in &mut ga.details {
                     if let Detail::List("Group Key", k) = d {
-                        *k = group_names.clone();
+                        *k = shown_keys.clone();
                     }
                 }
                 ga.startup_cost = input.startup_cost;

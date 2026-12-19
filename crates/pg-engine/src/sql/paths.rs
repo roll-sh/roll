@@ -6697,12 +6697,29 @@ impl Planner<'_, '_> {
             _ => None,
         };
         let all_cols = mapped.iter().all(|e| col_of(e).is_some());
+        // (A key that is an expression an index of the table leads with: the index's order
+        // is the grouping's by that key too, an index expression's pathkey.)
+        let Some(rel) = self.rel(s, &scan_needed) else {
+            return false;
+        };
+        let indexed = |e: &Expr| {
+            !e.columns().is_empty()
+                && rel.indexes.iter().any(|ii| ii.am == Am::Btree && ii.keys.first().is_some_and(|k| !matches!(k, Expr::Col(..)) && same_key(k, e)))
+        };
         let mut merge: Vec<Expr> = Vec::new();
         let mut merge_coll: Vec<Option<String>> = Vec::new();
-        for (i, coll) in mapped.into_iter().filter_map(|e| col_of(&e)) {
-            let e = Expr::Col(i, s.table.columns[i].ty.clone());
+        for m in mapped {
+            let (e, coll) = match col_of(&m) {
+                Some((i, coll)) => {
+                    let e = Expr::Col(i, s.table.columns[i].ty.clone());
+                    let coll = coll.or_else(|| derived_collation(&s.table, &e));
+                    (e, coll)
+                }
+                None if indexed(&m) => (m, None),
+                None => continue,
+            };
             if !merge.iter().any(|x| same_key(x, &e)) {
-                merge_coll.push(coll.or_else(|| derived_collation(&s.table, &e)));
+                merge_coll.push(coll);
                 merge.push(e);
             }
         }
@@ -6742,9 +6759,6 @@ impl Planner<'_, '_> {
         // (Each key's own collation, `merge_coll`: an index keyed under it groups the key, one
         // under another is no pathkey of the grouping's, build_index_pathkeys.)
         let want = Want { keys, limit: None, merge, merge_coll, group: true };
-        let Some(rel) = self.rel(s, &scan_needed) else {
-            return false;
-        };
         if rel.indexes.is_empty() {
             let want = Want { keys: Vec::new(), ..want };
             self.plan_scan(s, &scan_needed, &want, 0);
