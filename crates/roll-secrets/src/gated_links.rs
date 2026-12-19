@@ -203,11 +203,17 @@ pub(crate) struct Maker<'a> {
     pub gate: Option<&'a crate::reveal_requests::RevealGate>,
     /// The caller is the maker: its session's step-up is asked too.
     pub present: bool,
+    /// The change request being applied, whose author's approval it holds
+    /// ([`crate::reveal_requests::RevealGate::hold_in`]): used first, past the hour.
+    pub held: Option<&'a str>,
+    /// The maker is a token that's gone (revoked, expired): an approval asked by it is never spent
+    /// for it, so a link it would make leaves the request stale.
+    pub gone: bool,
 }
 
 impl<'a> Maker<'a> {
     pub(crate) fn caller(caller: &'a Caller) -> Maker<'a> {
-        Maker { by: caller.did(), gate: caller.reveal_gate(), present: true }
+        Maker { by: caller.did(), gate: caller.reveal_gate(), present: true, held: None, gone: false }
     }
 }
 
@@ -233,20 +239,38 @@ fn links_of(c: &Conn<'_>, env: &EnvRow, s: &Slot<'_>, targets: &mut HashMap<Stri
 }
 
 /// The links a write of `slots` in `env` would add (none recorded yet), each with what its
-/// registration is as a lasting request names it: what a change request asks its author's lasting
-/// approval for when it's opened ([`crate::reveal_requests::RevealGate::lasting_asked`]), so they
-/// learn before anyone reviews it.
-pub(crate) fn added(c: &Conn<'_>, env: &EnvRow, slots: &[Slot<'_>]) -> Result<Vec<Lasting>> {
+/// registration is as a lasting request names it and the environment it reads: what a change
+/// request holds its author's lasting approval for when it's opened
+/// ([`crate::reveal_requests::RevealGate::hold_in`]), so they learn before anyone reviews it.
+pub(crate) fn added(c: &Conn<'_>, env: &EnvRow, slots: &[Slot<'_>]) -> Result<Vec<(Lasting, EnvRow)>> {
     let mut targets: HashMap<String, Option<EnvRow>> = HashMap::new();
     let mut out = Vec::new();
     for s in slots {
         let before = from_slot(c, &env.id, s.path, s.key)?;
         for l in links_of(c, env, s, &mut targets)?.into_iter().filter(|l| !before.contains(l)) {
-            let to = targets.values().flatten().find(|t| t.id == l.to_env).ok_or_else(|| Error::Internal("a link's environment went missing".into()))?;
-            out.push(l.lasting(&env.slug, &to.slug));
+            let to = targets.values().flatten().find(|t| t.id == l.to_env).cloned().ok_or_else(|| Error::Internal("a link's environment went missing".into()))?;
+            out.push((l.lasting(&env.slug, &to.slug), to));
         }
     }
     Ok(out)
+}
+
+/// The references of the shared value at `path`/`key` of `env` as stored (`secrets.refs`), or,
+/// for a row from before they were kept, found by opening it with `dek` (never kept or logged):
+/// what a move carries to where it goes. None when there's no such key.
+pub(crate) fn stored_refs(c: &Conn<'_>, dek: &Dek, env: &EnvRow, path: &str, key: &str) -> Result<Vec<Ref>> {
+    let row: Option<(String, i64, Option<String>, Option<Vec<u8>>)> = c
+        .query_row(
+            "SELECT id, version, refs, CASE WHEN refs IS NULL THEN value END FROM secrets WHERE env_id = ? AND path = ? AND key = ? AND owner = ''",
+            [&env.id, path, key],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+        )
+        .optional()?;
+    Ok(match row {
+        Some((_, _, Some(stored), _)) => crate::from_json::<Vec<String>>(&stored).iter().flat_map(|d| crate::refs::refs(&format!("${{{d}}}"))).collect(),
+        Some((id, version, None, Some(ct))) => crate::refs::refs(dek.open(&crate::crypto::value_aad(&env.project_id, &id, version), &ct)?.expose()),
+        _ => vec![],
+    })
 }
 
 /// After a write of values in `env` (in its transaction, as [`crate::write::apply_approved`] runs
@@ -296,17 +320,24 @@ pub(crate) fn follow_imports(c: &Conn<'_>, mac: &crate::Keyring, caller: &Caller
 fn make(c: &Conn<'_>, mac: &crate::Keyring, caller: &Caller, maker: &Maker<'_>, from: &EnvRow, to: &EnvRow, l: &Link, now: i64) -> Result<()> {
     let lasting = l.lasting(&from.slug, &to.slug);
     let lasted = match maker.gate {
+        Some(_) if maker.gone => {
+            return Err(Error::Conflict(
+                "stale",
+                format!("{}, which opened the request, was revoked or has expired, and the request adds a link into {} its lasting approval would pay for: an approval isn't spent for a token that's gone; its person opens the request again", maker.by, to.slug),
+            ));
+        }
         Some(g) => {
             if maker.present {
                 caller.need_fresh_write(c, to, "letting another environment's readers read values here")?;
             }
-            g.lasting_in(c, caller, &from.project_id, &lasting, now)?
+            g.lasting_held_in(c, caller, &from.project_id, &lasting, maker.held, now)?
         }
         None => Lasted::default(),
     };
     l.insert(c, &from.project_id, maker.by, now)?;
     lasted.record(c, &from.project_id, l.kind(), &l.id(), Some(&to.id), now)?;
-    crate::audit::record(c, mac, &from.project_id, caller, "link.record", Some(&to.slug), Some(&l.to_path), &key_of(l), &lasting.what(), now)
+    let what = if maker.by == caller.did() { lasting.what() } else { format!("{} (for {})", lasting.what(), maker.by) };
+    crate::audit::record(c, mac, &from.project_id, caller, "link.record", Some(&to.slug), Some(&l.to_path), &key_of(l), &what, now)
 }
 
 fn key_of(l: &Link) -> Vec<String> {
@@ -423,13 +454,15 @@ pub(crate) type OpenDek<'a> = dyn Fn(&str, String) -> Result<Dek> + 'a;
 /// were kept needs its data key (opened by `open` before its write: a customer's key is a call to
 /// their KMS; `None`: the deployment key is sealed); when that doesn't open, everything else of the
 /// project is recorded now and only those values wait (`values_pending`) for a later start: no
-/// other project waits on it. Whether every project is done, so the migration can be marked.
+/// other project waits on it. A deleted project in its recovery window counts (only a closed one
+/// doesn't), so recovering it finds its links recorded. Whether every project is done, so the
+/// migration can be marked.
 pub(crate) fn record_before_projects(db: &code_sql::Db, open: Option<&OpenDek<'_>>) -> Result<bool> {
     const GATED: &str = "SELECT id FROM environments WHERE project_id = ? AND forgotten_at IS NULL AND protected = 1 AND COALESCE(reveal_approval, 0) = 1";
     const UNKEPT: &str = "SELECT CASE WHEN EXISTS (SELECT 1 FROM secrets WHERE project_id = ? AND owner = '' AND refs IS NULL) THEN 1 ELSE 0 END";
     let projects: Vec<(String, String)> = db.read(|c| {
         c.query(
-            "SELECT p.project_id, p.dek FROM projects p WHERE p.forgotten_at IS NULL
+            "SELECT p.project_id, p.dek FROM projects p WHERE p.closed_at IS NULL
              AND NOT EXISTS (SELECT 1 FROM gated_links_before b WHERE b.project_id = p.project_id AND b.values_pending = 0)
              AND EXISTS (SELECT 1 FROM environments e WHERE e.project_id = p.project_id AND e.forgotten_at IS NULL AND e.protected = 1 AND COALESCE(e.reveal_approval, 0) = 1)",
             (),
