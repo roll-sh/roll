@@ -298,7 +298,7 @@ describe("a turn's answer", () => {
     const { container } = show();
     expect(await screen.findByText("What's the feature?")).toHaveProperty("tagName", "STRONG");
     expect(container.textContent).not.toContain("**");
-    expect(container.querySelector(".caret, .shimmer")).toBeNull();
+    expect(container.querySelector(".caret, .caret-tail, .shimmer")).toBeNull();
     const fold = screen.getByRole("button", { name: /^Worked/ });
     expect(fold).toHaveAttribute("aria-expanded", "false");
     await userEvent.click(fold);
@@ -325,7 +325,7 @@ describe("a turn at work", () => {
     act(() => onEvent({ type: "bot_session", session: at(2000, { ...running, reply: "Both are running" }, steps) }, "ada"));
     expect(within(log).getByText("Listing repos")).toHaveClass("shimmer");
     expect(screen.getByText("Both are running")).toBeInTheDocument();
-    expect(container.querySelector(".caret")).not.toBeNull();
+    expect(container.querySelector(".caret-tail")).not.toBeNull();
     expect(screen.queryByRole("button", { name: /^Worked/ })).toBeNull();
     // It ends: the log folds above the answer, and opens again.
     const done = steps.map((s) => ({ ...s, status: "done" as const, ended_at: T0 + 9 }));

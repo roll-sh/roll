@@ -300,8 +300,8 @@ function BotTurn({ turn: t, ctx, steps, plan, asked, answered }: { turn: Turn; c
         <Exchanges list={t.exchanges ?? []} />
         {reply && (
           <div className={`text-[13.5px] leading-relaxed ${going ? "" : "bot-settle"}`}>
-            <Markdown source={reply} className="text-fg/90" />
-            {arriving && <span className="caret inline-block" aria-hidden />}
+            {/* The caret ends the last line it's writing, not a line of its own (`caret-tail`). */}
+            <Markdown source={reply} className={`text-fg/90 ${arriving ? "caret-tail" : ""}`} />
           </div>
         )}
         {ctx.question?.turn === t.id && <ChatAsk key={ctx.question.id} request={ctx.question} ctx={ctx} reply={reply} />}
