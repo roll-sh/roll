@@ -681,11 +681,14 @@ impl Secrets {
         };
         let path = names::path(new.path.as_deref().unwrap_or("/"))?;
         // An ephemeral environment shows its base's values: whoever makes one must be able to
-        // read them.
+        // read them. A trusted one reads them for as long as it's there: where the base asks for
+        // approved reveals, that's a lasting approval (its `base` record, below), never a look.
         if let Some(b) = &new.base {
-            caller.need(Action::Reveal, &Scope::at(project, b, &path))?;
             if new.trusted {
+                caller.need_ungated(Action::Reveal, &Scope::at(project, b, &path))?;
                 caller.need(Action::Admin, &Scope::at(project, b, &path))?;
+            } else {
+                caller.need(Action::Reveal, &Scope::at(project, b, &path))?;
             }
         }
         if new.trusted && kind != Kind::Ephemeral {

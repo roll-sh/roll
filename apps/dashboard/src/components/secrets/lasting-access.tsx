@@ -1,4 +1,4 @@
-import { ArrowRightLeft, ChevronRight, Eye, Fingerprint, FolderInput, Globe, HardDrive, KeyRound, Link2, Network, Send, Share2, type LucideIcon } from "lucide-react";
+import { ArrowRightLeft, ChevronRight, Eye, Fingerprint, FolderInput, Globe, HardDrive, KeyRound, Layers, Link2, Network, Send, Share2, type LucideIcon } from "lucide-react";
 import { useState } from "react";
 import { isProduction, previewsApi } from "@/lib/previews-api";
 import { SecretsError, type Environment, type LastingAccess } from "@/lib/secrets-api";
@@ -8,7 +8,7 @@ import { usePeople } from "./people";
 import { useSecrets } from "./secrets-page";
 import { ago, ErrorNote, errorText, ghost, useLoad } from "./ui";
 
-const ICONS: Record<LastingAccess["lasting"]["registration"], LucideIcon> = { sync: Send, identity: Fingerprint, hosts: Globe, export: Share2, gateway: Network, reference: Globe, bootstrap: KeyRound, backup: HardDrive, promote: ArrowRightLeft, preview: Eye, "value-reference": Link2, import: FolderInput };
+const ICONS: Record<LastingAccess["lasting"]["registration"], LucideIcon> = { sync: Send, identity: Fingerprint, hosts: Globe, export: Share2, gateway: Network, reference: Globe, bootstrap: KeyRound, backup: HardDrive, promote: ArrowRightLeft, preview: Eye, "value-reference": Link2, import: FolderInput, base: Layers };
 
 /**
  * "Reads as people" (docs/secrets.md, "Reviewing lasting access"): what reads a protected
@@ -89,6 +89,9 @@ function Row({ env, row: r, onDone }: { env: Environment; row: LastingAccess; on
             await previewsApi.putSettings(project.id, { secrets: { allow_production: false, base: isProduction(secrets.base) ? "development" : secrets.base } });
           },
         };
+      // A trusted ephemeral environment on this one: it goes, with what's in it.
+      case "base":
+        return { label: "Delete environment", ask: `Delete ephemeral environment ${r.lasting.name}? It goes at once, with everything in it.`, run: () => api.deleteEnvironment(r.lasting.name, r.lasting.name) };
       // A folder of another environment that imports this one: its import goes.
       case "import":
         return {

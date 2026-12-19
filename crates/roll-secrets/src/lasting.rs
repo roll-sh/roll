@@ -2,8 +2,9 @@
 //! access"): every registration that reads it later as its maker, where that maker is a person or a
 //! token of theirs. Syncs, workload identities whose rule reveals there or that log a gateway in
 //! (with who may log in as each), keys bound to hosts, folders shared with other projects, the
-//! project's gateways, its backup schedule, and the values and folders of the project's other
-//! environments that reference or import it (`crate::gated_links`). Each is listed with the lasting approval it was
+//! project's gateways, its backup schedule, the values and folders of the project's other
+//! environments that reference or import it, and the trusted ephemeral environments on it
+//! (`crate::gated_links`). Each is listed with the lasting approval it was
 //! made under, or none: made before approved reveals were turned on there, or while they were off. Turning the protection on
 //! revokes nothing (but pauses a person's backup schedule), so this list is what its approvers
 //! review. They act on a row through that registration's own route (pause a sync, disable an
@@ -100,7 +101,8 @@ pub struct LastingAccess {
     /// takes `lasting.paths[0]` and `lasting.name`); `<project>:<folder>` (export: the project
     /// it's shared with is `lasting.to`); roll previews' rule (preview: `lasting.name` too); a
     /// link's `lnk_…` (value-reference: the key `lasting.name` in the folder `lasting.to`,
-    /// `<environment>:<folder>`, references it; import: that folder imports it).
+    /// `<environment>:<folder>`, references it; import: that folder imports it; base: the trusted
+    /// ephemeral environment `lasting.name` is on it).
     pub id: String,
     /// What it is, as a lasting request names it: its kind, name, folders and keys, and where the
     /// values go (a sync's target by host, the hosts, the project) or what it may do.
@@ -109,7 +111,7 @@ pub struct LastingAccess {
     pub what: String,
     /// Who made it: `usr_…` or a token of theirs (`token:<id>`).
     pub maker: String,
-    /// The person it reads as (`usr_…`); empty for a reference or an import a person didn't
+    /// The person it reads as (`usr_…`); empty for a reference, an import or a base a person didn't
     /// write (the operator, a token with no person, an import set where nobody had to decide it).
     pub person: String,
     pub made_at: i64,
