@@ -255,7 +255,7 @@ impl StorageNode {
         let public = any(move |req: Request| {
             let node = node.clone();
             async move {
-                if node.bounced(&req).await {
+                if node.bounced(from(&req)).await {
                     return roll_cluster::unavailable(Duration::from_millis(50));
                 }
                 node.ask_public(req).await
@@ -543,7 +543,7 @@ impl StorageNode {
 
     /// A request another node forwarded: run it here, or pass it on if the metadata moved.
     async fn forwarded(self: Arc<Self>, surface: Surface, req: Request) -> Response {
-        if self.bounced(&req).await {
+        if self.bounced(from(&req)).await {
             return roll_cluster::unavailable(Duration::from_millis(50));
         }
         self.dispatch(surface, req).await
@@ -551,8 +551,8 @@ impl StorageNode {
 
     /// Whether a forwarded request would go straight back where it came from: the two nodes
     /// disagree right now about the owner, and the first one tries again shortly.
-    async fn bounced(&self, req: &Request) -> bool {
-        if let Some(from) = req.extensions().get::<Forwarded>().map(|f| f.node.clone())
+    async fn bounced(&self, from: Option<String>) -> bool {
+        if let Some(from) = from
             && let Ok(Route::Forward(n)) = self.cluster.route_async(KEY).await
             && n.id == from
         {
@@ -629,6 +629,11 @@ impl StorageNode {
         drop(guard);
         resp
     }
+}
+
+/// The node that forwarded `req`, if one did.
+fn from(req: &Request) -> Option<String> {
+    req.extensions().get::<Forwarded>().map(|f| f.node.clone())
 }
 
 fn bad_request(msg: &str) -> Box<Response> {
