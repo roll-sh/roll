@@ -1792,6 +1792,59 @@ fn copy_into_fresh_unique_index_waits_for_writers() {
     }
 }
 
+/// An INSERT … SELECT from another table into unique indexes empty as it starts takes COPY's
+/// checks (`dml::FreshUnique`, `SELECT_FRESH`) and its sink: a duplicate among its own rows
+/// fails with the key and leaves no row; it waits for another transaction writing one of its
+/// keys, fails when that one commits and goes in when it rolls back, as PostgreSQL's
+/// _bt_check_unique does; its rows then read the same through the table and both indexes.
+#[test]
+fn insert_select_into_fresh_unique_index() {
+    let dir = tempfile::tempdir().unwrap();
+    let eng = open(dir.path());
+    let mut s = eng.connect(1, "postgres", "postgres", "t").unwrap();
+    run(&mut s, "CREATE TABLE fs (id int PRIMARY KEY, a int NOT NULL);\nCREATE INDEX fs_a ON fs (a);\nCREATE TABLE fs_src (id int, a int);\nINSERT INTO fs_src SELECT g, g % 101 FROM generate_series(1, 12000) g");
+    let fresh = || pg_engine::exec::dml::SELECT_FRESH.load(Ordering::Relaxed);
+    // (A duplicate among the statement's own rows.)
+    run(&mut s, "INSERT INTO fs_src VALUES (5000, 1)");
+    let f0 = fresh();
+    let e = s.query("INSERT INTO fs SELECT id, a FROM fs_src").map(|_| ()).map_err(|e| format!("{e:?}")).unwrap_err();
+    assert!(e.contains("duplicate key value violates unique constraint \\\"fs_pkey\\\"") && e.contains("Key (id)=(5000) already exists."), "{e}");
+    assert!(fresh() > f0, "the INSERT … SELECT took FreshUnique");
+    assert_eq!(rows(&mut s, "SELECT count(*) FROM fs"), ["[Int8(0)]"]);
+    run(&mut s, "DELETE FROM fs_src WHERE id = 5000 AND a = 1");
+    for commit in [true, false] {
+        let mut w = eng.connect(2, "postgres", "postgres", "t").unwrap();
+        run(&mut w, "BEGIN;\nINSERT INTO fs VALUES (11000, 7)");
+        let e2 = eng.clone();
+        let ins = std::thread::spawn(move || {
+            let mut c = e2.connect(3, "postgres", "postgres", "t").unwrap();
+            c.query("INSERT INTO fs SELECT id, a FROM fs_src").map(|_| ()).map_err(|e| format!("{e:?}"))
+        });
+        // (Until the INSERT waits for the key; whenever the writer ends, the answer is the same.)
+        for _ in 0..200 {
+            if rows(&mut s, "SELECT count(*) FROM pg_stat_activity WHERE wait_event_type = 'Lock'") == ["[Int8(1)]"] {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(25));
+        }
+        run(&mut w, if commit { "COMMIT" } else { "ROLLBACK" });
+        let r = ins.join().unwrap();
+        if commit {
+            let e = r.unwrap_err();
+            assert!(e.contains("duplicate key value violates unique constraint \\\"fs_pkey\\\"") && e.contains("Key (id)=(11000) already exists."), "{e}");
+            assert_eq!(rows(&mut s, "SELECT count(*), sum(a) FROM fs"), ["[Int8(1), Int8(7)]"]);
+        } else {
+            r.unwrap();
+            assert_eq!(rows(&mut s, "SELECT count(*), sum(id) FROM fs"), ["[Int8(12000), Int8(72006000)]"]);
+            run(&mut s, "SET enable_seqscan = off");
+            assert_eq!(rows(&mut s, "SELECT count(*) FROM fs WHERE id > 0"), ["[Int8(12000)]"]);
+            assert_eq!(rows(&mut s, "SELECT count(*) FROM fs WHERE a >= 0"), ["[Int8(12000)]"]);
+            run(&mut s, "RESET enable_seqscan");
+        }
+        run(&mut s, "TRUNCATE fs");
+    }
+}
+
 /// A DELETE nothing reads the rows of goes in batches (`dml::BulkDelete`): its rows locked a
 /// batch at a time where nothing can conflict, one another transaction holds waited for in
 /// its place, one another transaction changed meanwhile rechecked (READ COMMITTED), one it

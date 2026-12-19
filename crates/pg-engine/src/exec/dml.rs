@@ -3864,6 +3864,10 @@ fn index_entries_checked(
 /// another transaction has ended since: until then no row but this statement's can hold the
 /// key (`Xids::completions`: a transaction's rows are stored before its end counts, and its
 /// key locks released after). PostgreSQL's _bt_check_unique finds the same rows in the index.
+/// INSERT … SELECT statements whose unique checks `FreshUnique` answered (tests).
+#[doc(hidden)]
+pub static SELECT_FRESH: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
 pub struct FreshUnique {
     /// The indexes it answers for (oids).
     indexes: Vec<u32>,
@@ -3884,7 +3888,8 @@ struct FreshKeys {
 }
 
 impl FreshUnique {
-    /// For a multi-insert COPY into `rules`' table whose row-checking indexes are all unique
+    /// For a multi-insert COPY, or an INSERT … SELECT of more than a row that reads only other
+    /// tables, into `rules`' table whose row-checking indexes are all unique
     /// btree indexes over columns (no expression, predicate, deferral, exclusion or
     /// record_image_ops column) of a table keyed by row ids, outside serializable tracking:
     /// those of them holding no entry now (None if none).
@@ -4543,7 +4548,7 @@ impl InsertNode {
             && rules.table.foreign.is_none()
             && rules.generated.iter().all(Option::is_none);
         // (A multi-insert COPY into unique indexes empty as it starts: `FreshUnique`.)
-        let fresh = match copied {
+        let mut fresh = match copied {
             Some(c) if c.multi && simple && rules.indexes.iter().any(checks_rows) => FreshUnique::start(rules, ctx)?,
             _ => None,
         };
@@ -4574,11 +4579,20 @@ impl InsertNode {
         if copy_load.as_ref().is_some_and(|l| l.held()) {
             ctx.txn.borrow_mut().hold_rows(rules.table.oid);
         }
+        // (An INSERT … SELECT of more than a row that reads only other tables, into unique indexes
+        // empty as it starts: their checks answered as a COPY's are, `FreshUnique`. Before, a
+        // unique index kept such an INSERT from the sink: each row's check read the index and the
+        // transaction's writes, and each row and entry went through the write buffer, its record
+        // and its spill: INSERT … SELECT into a table with a unique index +29% against 18.6.)
+        if fresh.is_none() && plan.copy.is_none() && simple && rules.indexes.iter().any(checks_rows) && !at_most_one_row(&plan.source) && deferrable() {
+            fresh = FreshUnique::start(rules, ctx)?;
+            SELECT_FRESH.fetch_add(fresh.is_some() as u64, std::sync::atomic::Ordering::Relaxed);
+        }
         // So does an INSERT … SELECT that reads only other tables and models as it goes
         // (`deferred_inserts`: each row stored once, with its TID while the table is modelled).
         let select_bulk = plan.copy.is_none()
             && rules.table.has_rowid()
-            && rules.indexes.iter().all(|b| b.index.method == "btree" && !checks_rows(b))
+            && rules.indexes.iter().all(|b| b.index.method == "btree" && (!checks_rows(b) || fresh.as_ref().is_some_and(|f| f.covers(b))))
             && deferrable()
             && !ctx.txn.borrow().sink_open();
         let sink = (bulk || select_bulk).then_some(false);
