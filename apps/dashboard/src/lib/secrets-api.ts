@@ -210,7 +210,7 @@ export function secretsApi(project: string) {
     /** Ask another person to approve one reveal of these keys (none: every key in the folder and under it). */
     openRevealRequest: (env: string, b: NewRevealRequest) => req<RevealRequest>("POST", `${E(env)}/reveal-requests`, b),
     /** Approve or deny someone else's reveal request (a standing admin's own session). */
-    decideReveal: (env: string, id: string, verdict: "approve" | "deny", note?: string) => req<RevealRequest>("POST", `${E(env)}/reveal-requests/${enc(id)}/${verdict}`, { note }),
+    decideReveal: (env: string, id: string, verdict: "approve" | "deny" | "withdraw", note?: string) => req<RevealRequest>("POST", `${E(env)}/reveal-requests/${enc(id)}/${verdict}`, { note }),
     /** What reads the environment as people, with the lasting approval each was made under (its standing admins'; 404 to anyone else). */
     lastingAccess: (env: string) => req<LastingAccess[]>("GET", `${E(env)}/lasting-access`),
 

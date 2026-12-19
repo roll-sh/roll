@@ -4,12 +4,15 @@
 //! of the customer's (nginx, Envoy, HAProxy) ends the device's mutual TLS and passes the verified
 //! certificate on in a header; a CA trusts it only as a proxy an admin registered on that CA:
 //!
-//! - **Recognising it.** `hmac` (the default): the proxy sends `Roll-EST-Proxy: id=…, t=…, n=…,
-//!   sig=…`, an HMAC-SHA256 with the proxy's secret (shown once, sealed with the project's data
-//!   key) over [`proof_message`]: the method, the CA and operation, a timestamp within
-//!   [`SKEW_S`] of roll's clock, a nonce taken once, and the certificate header exactly as sent.
-//!   `address`: the TCP peer is in the proxy's addresses; only where rolld doesn't trust
-//!   X-Forwarded-For (nothing in front of it), refused at registration and at use otherwise.
+//! - **Recognising it.** `hmac` (the default): the proxy sends `Roll-EST-Proxy: v=2, id=…, t=…,
+//!   n=…, sig=…`, an HMAC-SHA256 with the proxy's secret (shown once, sealed with the project's
+//!   data key) over [`proof_message`]: the method, the CA and operation, a timestamp within
+//!   [`SKEW_S`] of roll's clock, a nonce taken once, the certificate header exactly as sent, and
+//!   (`v=2`) the SHA-256 of the request's body, so nothing that ends TLS between the proxy and
+//!   rolld (a CDN, a load balancer) can swap the CSR. A `v1` proof (no `v=`) covers no body: est.rs
+//!   takes it only where a swapped CSR gains nothing (a reenroll onto the same key).
+//!   `address`: the TCP peer is in the proxy's addresses; only where nothing is in front of rolld
+//!   ([`Secrets::set_behind_proxy`]), refused at registration and at use otherwise.
 //! - **Spoofing.** A request carrying a certificate header (`Roll-EST-Client-Cert` or
 //!   `X-Forwarded-Client-Cert`) that no registered proxy of this CA proves is refused, never read
 //!   and never ignored; so is one carrying the header the proxy doesn't send. With no proxy at all,
@@ -176,11 +179,24 @@ pub(crate) fn secret_aad(project: &str, id: &str) -> String {
     format!("roll-secrets:est-proxy:{project}:{id}")
 }
 
-/// What a proxy's HMAC covers: the method, the CA and operation (the path's last two segments,
-/// the same at every base and behind any prefix), the timestamp and nonce, and the certificate
-/// header's value exactly as sent (empty when there's none).
+/// What a `v1` proof's HMAC covers: the method, the CA and operation (the path's last two
+/// segments, the same at every base and behind any prefix), the timestamp and nonce, and the
+/// certificate header's value exactly as sent (empty when there's none). No body: see
+/// [`proof_message_v2`].
 pub fn proof_message(method: &str, ca: &str, op: &str, t: &str, nonce: &str, cert: &str) -> String {
     format!("roll-est-proxy-v1\n{method}\n{ca}/{op}\n{t}\n{nonce}\n{cert}")
+}
+
+/// What a `v2` proof's HMAC covers: [`proof_message`]'s lines under `roll-est-proxy-v2`, then the
+/// lowercase hex SHA-256 of the request's body as received ([`body_hash`]).
+pub fn proof_message_v2(method: &str, ca: &str, op: &str, t: &str, nonce: &str, cert: &str, body_sha256: &str) -> String {
+    format!("roll-est-proxy-v2\n{method}\n{ca}/{op}\n{t}\n{nonce}\n{cert}\n{body_sha256}")
+}
+
+/// The lowercase hex SHA-256 of a request's body, as a `v2` proof names it.
+pub fn body_hash(body: &[u8]) -> String {
+    use roll_crypto::sha2::Digest;
+    roll_crypto::sha2::Sha256::digest(body).iter().map(|b| format!("{b:02x}")).collect()
 }
 
 /// A device certificate a proxy passed on, as DER, with what's above it when the proxy sends that.
@@ -205,6 +221,9 @@ pub(crate) struct Forwarded {
     pub label: String,
     /// None: the device presented no certificate to the proxy.
     pub cert: Option<Presented>,
+    /// The proof covers the body too (a `v2` HMAC, or an address proxy, whose connection is
+    /// rolld's own with nothing between): a CSR the proxy passed on is the device's.
+    pub covers_body: bool,
 }
 
 impl Forwarded {
@@ -250,13 +269,30 @@ pub(crate) fn forget_ca(c: &code_sql::Conn<'_>, ca: &str) -> Result<()> {
 }
 
 /// An address or network a proxy connects from: a bare address is itself; a network is no wider
-/// than an IPv4 /24 or an IPv6 /64 (a proxy is a host or a few, never a whole range).
+/// than an IPv4 /24 or an IPv6 /64 (a proxy is a host or a few, never a whole range). Never
+/// loopback, unspecified or link-local: a proxy on rolld's own host, or anything that reaches it
+/// there (a sidecar, another tenant's process), isn't one proven by where it connects from. An
+/// IPv4-mapped IPv6 address is its IPv4 one.
 fn address(s: &str) -> std::result::Result<ipnet::IpNet, String> {
     let s = s.trim();
     let net = match s.parse::<std::net::IpAddr>() {
-        Ok(ip) => ipnet::IpNet::from(ip),
-        Err(_) => s.parse::<ipnet::IpNet>().map_err(|_| format!("{s} isn't an IP address or network"))?,
+        Ok(ip) => ipnet::IpNet::from(ip.to_canonical()),
+        Err(_) => match s.parse::<ipnet::IpNet>().map_err(|_| format!("{s} isn't an IP address or network"))? {
+            ipnet::IpNet::V6(n) if n.addr().to_ipv4_mapped().is_some() && n.prefix_len() >= 96 => {
+                let v4 = n.addr().to_ipv4_mapped().unwrap_or(std::net::Ipv4Addr::UNSPECIFIED);
+                ipnet::IpNet::V4(ipnet::Ipv4Net::new(v4, n.prefix_len() - 96).map_err(|_| format!("{s} isn't an IP network"))?)
+            }
+            n => n,
+        },
     };
+    let ip = net.network();
+    let local = match ip {
+        std::net::IpAddr::V4(v4) => v4.is_loopback() || v4.is_unspecified() || v4.is_link_local(),
+        std::net::IpAddr::V6(v6) => v6.is_loopback() || v6.is_unspecified() || v6.is_unicast_link_local(),
+    };
+    if local {
+        return Err(format!("{s} is a loopback, unspecified or link-local address: anything on rolld's own host or link connects from there, so it proves no proxy (use proof hmac)"));
+    }
     let narrow = match net {
         ipnet::IpNet::V4(n) => n.prefix_len() >= 24,
         ipnet::IpNet::V6(n) => n.prefix_len() >= 64,
@@ -289,13 +325,17 @@ fn escaped_pem(v: &str, max: usize, what: &str) -> std::result::Result<Vec<Vec<u
     pem_certs(&pem, max, what)
 }
 
-/// Envoy's `X-Forwarded-Client-Cert`: one element (`SANITIZE_SET`), its `Cert=` and `Chain=`.
+/// Envoy's `X-Forwarded-Client-Cert`: one element (`SANITIZE_SET`), its `Cert=` and `Chain=`. A
+/// quoted value may hold `\"` (and `\\`), as Envoy writes a subject's quotes; a key given twice
+/// in the element is refused, never one of them picked.
 fn xfcc(v: &str) -> std::result::Result<Option<Presented>, String> {
-    // Split on `sep` outside double quotes.
+    // Split on `sep` outside double quotes; a backslash inside quotes escapes the next character.
     fn split(s: &str, sep: char) -> Vec<&str> {
-        let (mut out, mut quoted, mut from) = (vec![], false, 0);
+        let (mut out, mut quoted, mut escaped, mut from) = (vec![], false, false, 0);
         for (i, ch) in s.char_indices() {
             match ch {
+                _ if escaped => escaped = false,
+                '\\' if quoted => escaped = true,
                 '"' => quoted = !quoted,
                 c if c == sep && !quoted => {
                     out.push(&s[from..i]);
@@ -307,27 +347,48 @@ fn xfcc(v: &str) -> std::result::Result<Option<Presented>, String> {
         out.push(&s[from..]);
         out
     }
+    // A value, its quotes and escapes taken off.
+    fn unquoted(v: &str) -> String {
+        let v = v.trim();
+        let Some(inner) = v.strip_prefix('"').and_then(|v| v.strip_suffix('"')) else { return v.to_string() };
+        let (mut out, mut escaped) = (String::with_capacity(inner.len()), false);
+        for ch in inner.chars() {
+            match ch {
+                _ if escaped => {
+                    out.push(ch);
+                    escaped = false;
+                }
+                '\\' => escaped = true,
+                c => out.push(c),
+            }
+        }
+        out
+    }
     let elements = split(v, ',');
     if elements.len() != 1 {
         return Err(format!("{XFCC_HEADER} holds {} elements, one per proxy it passed: set Envoy's forward_client_cert_details to SANITIZE_SET", elements.len()));
     }
     let (mut cert, mut chain) = (None, None);
+    let mut seen = std::collections::HashSet::new();
     for pair in split(elements[0], ';') {
         let Some((k, val)) = pair.split_once('=') else { continue };
-        let val = val.trim().trim_matches('"');
-        match k.trim().to_ascii_lowercase().as_str() {
-            "cert" => cert = Some(val),
-            "chain" => chain = Some(val),
+        let k = k.trim().to_ascii_lowercase();
+        if !seen.insert(k.clone()) {
+            return Err(format!("{XFCC_HEADER} names {k} twice in one element"));
+        }
+        match k.as_str() {
+            "cert" => cert = Some(unquoted(val)),
+            "chain" => chain = Some(unquoted(val)),
             _ => {}
         }
     }
     let Some(cert) = cert.filter(|c| !c.is_empty()) else { return Ok(None) };
-    let leaf = match escaped_pem(cert, 1, &format!("{XFCC_HEADER}'s Cert"))?.pop() {
+    let leaf = match escaped_pem(&cert, 1, &format!("{XFCC_HEADER}'s Cert"))?.pop() {
         Some(l) => l,
         None => return Err(format!("{XFCC_HEADER}'s Cert holds no certificate")),
     };
     let chain = match chain {
-        Some(c) if !c.is_empty() => escaped_pem(c, CHAIN_MAX + 1, &format!("{XFCC_HEADER}'s Chain"))?.into_iter().filter(|d| *d != leaf).collect(),
+        Some(c) if !c.is_empty() => escaped_pem(&c, CHAIN_MAX + 1, &format!("{XFCC_HEADER}'s Chain"))?.into_iter().filter(|d| *d != leaf).collect(),
         _ => vec![],
     };
     if chain.len() > CHAIN_MAX {
@@ -336,25 +397,42 @@ fn xfcc(v: &str) -> std::result::Result<Option<Presented>, String> {
     Ok(Some(Presented { leaf, chain }))
 }
 
-/// `Roll-EST-Proxy`'s `id`, `t`, `n` and `sig`.
-fn proof_fields(v: &str) -> Option<(String, String, String, Vec<u8>)> {
-    let (mut id, mut t, mut n, mut sig) = (None, None, None, None);
+/// `Roll-EST-Proxy`'s version (`v`: 1 when absent, or 2), `id`, `t`, `n` and `sig`.
+struct ProofFields {
+    v2: bool,
+    id: String,
+    t: String,
+    n: String,
+    sig: Vec<u8>,
+}
+
+fn proof_fields(v: &str) -> Option<ProofFields> {
+    let (mut version, mut id, mut t, mut n, mut sig) = (None, None, None, None, None);
     for part in v.split(',') {
         let (k, val) = part.split_once('=')?;
         let val = val.trim().to_string();
-        match k.trim() {
-            "id" => id = Some(val),
-            "t" => t = Some(val),
-            "n" => n = Some(val),
-            "sig" => sig = Some(val),
+        let slot = match k.trim() {
+            "v" => &mut version,
+            "id" => &mut id,
+            "t" => &mut t,
+            "n" => &mut n,
+            "sig" => &mut sig,
             _ => return None,
+        };
+        if slot.replace(val).is_some() {
+            return None;
         }
     }
+    let v2 = match version.as_deref() {
+        None | Some("1") => false,
+        Some("2") => true,
+        Some(_) => return None,
+    };
     let n = n.filter(|n| (8..=128).contains(&n.len()) && n.bytes().all(|b| b.is_ascii_alphanumeric() || b"-_.".contains(&b)))?;
     let t = t.filter(|t| (1..=12).contains(&t.len()) && t.bytes().all(|b| b.is_ascii_digit()))?;
     let sig = sig.filter(|s| s.len() == 64)?;
     let sig = (0..64).step_by(2).map(|i| u8::from_str_radix(sig.get(i..i + 2)?, 16).ok()).collect::<Option<Vec<u8>>>()?;
-    Some((id?, t, n, sig))
+    Some(ProofFields { v2, id: id?, t, n, sig })
 }
 
 /// Whether `c` may stand above another certificate: a CA (basicConstraints `cA`, required), with
@@ -370,8 +448,11 @@ fn issues(c: &X509Certificate<'_>) -> bool {
 }
 
 /// A binding's `client_issuer`: 1–[`ISSUER_CERTS_MAX`] CA certificates (a manufacturer's IDevID
-/// CA, and its root), each a CA with `keyCertSign`, valid now. Answers their subjects.
-pub(crate) fn check_issuer(pem: &str, now_ms: i64) -> std::result::Result<Vec<String>, String> {
+/// CA, and its root), each a CA with `keyCertSign`, valid now, and none of them for a key of
+/// `own` (the CA's own certificates, current and earlier, and what's above them: every
+/// certificate it issued chains to those, so a device would prove nothing by presenting one).
+/// Answers their subjects.
+pub(crate) fn check_issuer(pem: &str, now_ms: i64, own: &[Vec<u8>]) -> std::result::Result<Vec<String>, String> {
     if pem.len() > ISSUER_PEM_MAX {
         return Err(format!("client_issuer is {} KiB at most", ISSUER_PEM_MAX / 1024));
     }
@@ -380,12 +461,16 @@ pub(crate) fn check_issuer(pem: &str, now_ms: i64) -> std::result::Result<Vec<St
         return Err("client_issuer is the PEM of the CA certificates a device's certificate is from (its manufacturer's IDevID CA)".into());
     }
     let now = x509_parser::time::ASN1Time::from_timestamp(now_ms / 1000).map_err(|_| "roll's clock".to_string())?;
+    let own_keys: Vec<Vec<u8>> = own.iter().filter_map(|d| x509_parser::parse_x509_certificate(d).ok().map(|(_, c)| c.public_key().raw.to_vec())).collect();
     let mut subjects = vec![];
     for der in &ders {
         let c = match x509_parser::parse_x509_certificate(der) {
             Ok(([], c)) => c,
             _ => return Err("a certificate in client_issuer doesn't parse".into()),
         };
+        if own_keys.iter().any(|k| k.as_slice() == c.public_key().raw) {
+            return Err(format!("{} in client_issuer is this CA's own (or above it): every certificate the CA issued chains to it, so it proves no device's maker", c.subject()));
+        }
         if !issues(&c) {
             return Err(format!("{} in client_issuer isn't a CA's certificate that signs others (basicConstraints cA, keyCertSign)", c.subject()));
         }
@@ -450,6 +535,18 @@ pub(crate) fn verify_chain(p: &Presented, anchors: &[Vec<u8>], now_ms: i64, to: 
 }
 
 impl Secrets {
+    /// Whether something ends rolld's connections before they reach it: roll's edge (`ROLL_EDGE`,
+    /// as roll-access decides it), or a proxy rolld trusts X-Forwarded-For from. rolld says so at
+    /// startup; `Options::trust_forwarded_for` says it too. Then a connection's address proves no
+    /// EST proxy: `proof: address` is refused when it's registered and never matched.
+    pub fn set_behind_proxy(&self, behind: bool) {
+        self.behind_proxy.fetch_or(behind, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    pub(crate) fn behind_proxy(&self) -> bool {
+        self.behind_proxy.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
     /// Register a TLS proxy on `ca` (admin, audited). An `hmac` proxy's secret is in this answer only.
     pub fn add_est_proxy(&self, project: &str, ca: &str, n: NewProxy, caller: &Caller) -> Result<NewProxyKey> {
         caller.need(Action::Admin, &Scope::project(project))?;
@@ -464,8 +561,8 @@ impl Secrets {
         let addresses = match (proof, n.addresses) {
             (Proof::Hmac, None) => None,
             (Proof::Hmac, Some(_)) => return Err(Error::BadRequest("addresses are an address proxy's (proof: address); an hmac proxy is recognised by its secret wherever it is".into())),
-            (Proof::Address, _) if self.trust_forwarded_for => {
-                return Err(Error::BadRequest("rolld here trusts X-Forwarded-For (something is in front of it, such as a CDN), so a connection's address proves nothing: use proof hmac".into()));
+            (Proof::Address, _) if self.behind_proxy() => {
+                return Err(Error::BadRequest("rolld here is behind something that ends its connections (roll's edge, a CDN or a load balancer), so a connection's address proves nothing: use proof hmac".into()));
             }
             (Proof::Address, list) => {
                 let list = list.unwrap_or_default();
@@ -525,8 +622,9 @@ impl Secrets {
 
     /// The proxy an EST request came through, proven, and the certificate it passed on; none for a
     /// request that carries no proxy header at all. A certificate header that no registered proxy
-    /// of `ca` proves is refused (403), never read or ignored.
-    pub(crate) fn est_forwarded(&self, ca: &str, op: &str, parts: &axum::http::request::Parts) -> Result<Option<Forwarded>> {
+    /// of `ca` proves is refused (403), never read or ignored. `body` is the request's, already
+    /// bounded by EST's cap: a `v2` proof covers its hash.
+    pub(crate) fn est_forwarded(&self, ca: &str, op: &str, parts: &axum::http::request::Parts, body: &[u8]) -> Result<Option<Forwarded>> {
         let h = &parts.headers;
         let all = |name: &str| -> Result<Vec<&str>> {
             h.get_all(name)
@@ -552,19 +650,19 @@ impl Secrets {
         let (row, proof) = match proofs.as_slice() {
             [] => {
                 // No HMAC: only an address proxy, where the TCP peer is the proxy itself.
-                if self.trust_forwarded_for {
+                if self.behind_proxy() {
                     return Err(unproven());
                 }
-                let peer = parts.extensions.get::<axum::extract::ConnectInfo<std::net::SocketAddr>>().map(|c| c.0.ip());
+                let peer = parts.extensions.get::<axum::extract::ConnectInfo<std::net::SocketAddr>>().map(|c| c.0.ip().to_canonical());
                 let Some(peer) = peer else { return Err(unproven()) };
                 let rows: Vec<Row> = self.db.read(|c| c.query(&format!("SELECT {COLS} FROM est_proxies WHERE ca_id = ? AND proof = 'address' ORDER BY id"), [ca], row_of))?;
-                let hit = rows.into_iter().find(|r| r.5.as_deref().and_then(|a| serde_json::from_str::<Vec<String>>(a).ok()).unwrap_or_default().iter().any(|n| n.parse::<ipnet::IpNet>().is_ok_and(|n| n.contains(&peer))));
+                let hit = rows.into_iter().find(|r| r.5.as_deref().and_then(|a| serde_json::from_str::<Vec<String>>(a).ok()).unwrap_or_default().iter().any(|n| address(n).is_ok_and(|n| n.contains(&peer))));
                 (hit.ok_or_else(unproven)?, None)
             }
             [one] => {
-                let (id, t, nonce, sig) = proof_fields(one).ok_or_else(|| Error::BadRequest(format!("{PROOF_HEADER} is `id=<proxy>, t=<unix seconds>, n=<nonce>, sig=<hex HMAC-SHA256>`")))?;
-                let row: Option<Row> = self.db.read(|c| c.query_row(&format!("SELECT {COLS} FROM est_proxies WHERE id = ? AND ca_id = ? AND proof = 'hmac'"), [id.as_str(), ca], row_of).optional())?;
-                (row.ok_or_else(|| Error::Forbidden(format!("{id} isn't a TLS proxy this CA trusts")))?, Some((t, nonce, sig)))
+                let f = proof_fields(one).ok_or_else(|| Error::BadRequest(format!("{PROOF_HEADER} is `v=2, id=<proxy>, t=<unix seconds>, n=<nonce>, sig=<hex HMAC-SHA256>`")))?;
+                let row: Option<Row> = self.db.read(|c| c.query_row(&format!("SELECT {COLS} FROM est_proxies WHERE id = ? AND ca_id = ? AND proof = 'hmac'"), [f.id.as_str(), ca], row_of).optional())?;
+                (row.ok_or_else(|| Error::Forbidden(format!("{} isn't a TLS proxy this CA trusts", f.id)))?, Some(f))
             }
             _ => return Err(Error::BadRequest(format!("one {PROOF_HEADER} header, not {}", proofs.len()))),
         };
@@ -582,20 +680,24 @@ impl Secrets {
             return Err(Error::BadRequest(format!("one {} header, not {}", header.name(), mine.len())));
         }
         let value = mine.first().copied().unwrap_or("");
-        if let Some((t, nonce, sig)) = proof {
+        // An address proxy's connection is rolld's own, nothing between: what it sent is the body.
+        let covers_body = proof.as_ref().is_none_or(|f| f.v2);
+        if let Some(ProofFields { v2, t, n: nonce, sig, .. }) = proof {
             let secret = match sealed {
                 Some(s) => self.project(&project)?.open(&secret_aad(&project, &id), &s)?,
                 None => return Err(Error::Internal("an hmac proxy has no secret".into())),
             };
-            let msg = proof_message(parts.method.as_str(), ca, op, &t, &nonce, value);
+            let msg = if v2 { proof_message_v2(parts.method.as_str(), ca, op, &t, &nonce, value, &body_hash(body)) } else { proof_message(parts.method.as_str(), ca, op, &t, &nonce, value) };
             if !roll_crypto::hmac::sha256_verify(secret.expose().as_bytes(), msg.as_bytes(), &sig) {
-                return Err(Error::Forbidden(format!("TLS proxy {id}'s proof doesn't verify: sign the request with its secret ({PROOF_HEADER}, docs/secrets.md \"Behind your own TLS proxy\")")));
+                let what = if v2 { " (v2: the body's SHA-256 too, of the body exactly as sent on)" } else { "" };
+                return Err(Error::Forbidden(format!("TLS proxy {id}'s proof doesn't verify{what}: sign the request with its secret ({PROOF_HEADER}, docs/secrets.md \"Behind your own TLS proxy\")")));
             }
             let at: i64 = t.parse().unwrap_or_default();
             if (at - now / 1000).abs() > SKEW_S {
                 return Err(Error::Forbidden(format!("TLS proxy {id}'s proof is from {at}, more than {SKEW_S} seconds from roll's clock: check the proxy's")));
             }
-            // A proof is taken once: a copy of it, a CDN's or a log's, proves nothing more.
+            // A proof is taken once: a replay of it (a CDN's copy, a log's) proves nothing more. That
+            // stops replays, not a change in flight: only a v2 proof binds the body.
             let fresh = self.db.write(|c| {
                 c.execute("DELETE FROM est_proxy_nonces WHERE proxy_id = ? AND expires_at < ?", params![id, now])?;
                 Ok::<_, Error>(c.execute("INSERT INTO est_proxy_nonces (proxy_id, nonce, expires_at) VALUES (?, ?, ?) ON CONFLICT (proxy_id, nonce) DO NOTHING", params![id, nonce, now + 2 * SKEW_S * 1000])?)
@@ -616,7 +718,7 @@ impl Secrets {
             }
             (v, CertHeader::Xfcc) => xfcc(v).map_err(Error::BadRequest)?,
         };
-        Ok(Some(Forwarded { proxy: id, label, cert }))
+        Ok(Some(Forwarded { proxy: id, label, cert, covers_body }))
     }
 
     /// Old proofs' nonces, past when their proof could still be taken.
@@ -644,5 +746,11 @@ mod tests {
         assert_eq!((p.leaf.as_slice(), p.chain.len()), (leaf.der().as_ref(), 1), "the leaf, and the chain without it");
         assert!(xfcc(&format!("{v},By=other")).err().unwrap().contains("SANITIZE_SET"));
         assert!(xfcc("By=spiffe://fake.example/roll;Hash=00ff").unwrap().is_none(), "no Cert: no certificate");
+        // A quoted subject may hold an escaped quote (and the separators inside it), and a key
+        // named twice is refused, never one of them picked.
+        let escaped = format!("Subject=\"CN=fake \\\"a,b;c\\\" O=x\";Cert=\"{}\"", enc(&leaf.pem()));
+        assert_eq!(xfcc(&escaped).unwrap().unwrap().leaf.as_slice(), leaf.der().as_ref());
+        let twice = format!("Cert=\"{}\";Cert=\"{}\"", enc(&leaf.pem()), enc(&ca_cert.pem()));
+        assert!(xfcc(&twice).err().unwrap().contains("twice"));
     }
 }
