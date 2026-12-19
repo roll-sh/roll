@@ -9,8 +9,15 @@
 //! reveals on records every link already there as made before it ([`record_before`]). The
 //! resolver hands out a value through a link into such an environment only while its record is
 //! here ([`recorded`]): never otherwise, whoever reads.
+//!
+//! A trusted ephemeral environment on such a base is one too (`base`): everyone who reads it reads
+//! every value of its base. Its record is made with the environment ([`make_base`]); roll previews'
+//! own (its `preview` label) are held by previews' rules instead (`crate::lasting::PreviewRead`).
+//! One whose base or references nothing holds reads as an untrusted one
+//! ([`crate::Secrets::ephemeral_unheld`]).
 
 use crate::access::Caller;
+use crate::crypto::Dek;
 use crate::envs::{self, EnvRow};
 use crate::lasting::Lasted;
 use crate::refs::Ref;
@@ -40,9 +47,11 @@ CREATE INDEX IF NOT EXISTS gated_links_project ON gated_links (project_id);
 /// The registrations they are ([`crate::reveal_requests::REGISTRATIONS`]).
 pub(crate) const VALUE_REFERENCE: &str = "value-reference";
 pub(crate) const IMPORT: &str = "import";
+pub(crate) const BASE: &str = "base";
 
-/// One link: a shared value's reference (`from_key` its key, `to_key` the key it names) or a
-/// folder's import (both keys empty), from one environment of a project into another.
+/// One link: a shared value's reference (`from_key` its key, `to_key` the key it names), a
+/// folder's import (both keys empty), or a trusted ephemeral environment's base (`from_path`
+/// empty, `to_path` `/`: no folder is ever empty), from one environment of a project into another.
 #[derive(Clone, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub(crate) struct Link {
     pub from_env: String,
@@ -62,8 +71,19 @@ impl Link {
         Link { from_env: from.id.clone(), from_path: path.into(), from_key: String::new(), to_env: to.id.clone(), to_path: to_path.into(), to_key: String::new() }
     }
 
+    /// A trusted ephemeral environment `from` reading its base `to`.
+    pub(crate) fn base(from: &EnvRow, to: &EnvRow) -> Link {
+        Link { from_env: from.id.clone(), from_path: String::new(), from_key: String::new(), to_env: to.id.clone(), to_path: "/".into(), to_key: String::new() }
+    }
+
     fn kind(&self) -> &'static str {
-        if self.from_key.is_empty() { IMPORT } else { VALUE_REFERENCE }
+        if self.from_path.is_empty() {
+            BASE
+        } else if self.from_key.is_empty() {
+            IMPORT
+        } else {
+            VALUE_REFERENCE
+        }
     }
 
     /// Its id as a registration (`lasting_approvals.registration_id`, the lasting-access list's
@@ -80,11 +100,13 @@ impl Link {
     }
 
     /// The registration it is, as a lasting request names it: in `to` (the environment that
-    /// asks), its folder and key; `name` the referencing key (a reference) or the importing
-    /// folder (an import); `to` the folder whose readers read it.
+    /// asks), its folder and key; `name` the referencing key (a reference), the importing folder
+    /// (an import) or the ephemeral environment (a base); `to` the folder (or environment) whose
+    /// readers read it.
     pub(crate) fn lasting(&self, from_slug: &str, to_slug: &str) -> Lasting {
         let reader = format!("{from_slug}:{}", self.from_path);
         match self.kind() {
+            BASE => Lasting::new(BASE, from_slug, to_slug, ["/".to_string()], None, from_slug),
             IMPORT => Lasting::new(IMPORT, reader.clone(), to_slug, [self.to_path.clone()], None, reader),
             _ => Lasting::new(VALUE_REFERENCE, self.from_key.clone(), to_slug, [self.to_path.clone()], Some(vec![self.to_key.clone()]), reader),
         }
@@ -93,6 +115,9 @@ impl Link {
     /// Why a value through it isn't handed out: it has no record here. Names only.
     pub(crate) fn unrecorded(&self, from_slug: &str, to_slug: &str) -> String {
         match self.kind() {
+            BASE => format!(
+                "{from_slug} is a trusted ephemeral environment on {to_slug}, which asks for approved reveals, with no lasting approval for it: it reads as an untrusted one until it's made again by someone who may reveal there, with one"
+            ),
             IMPORT => format!(
                 "{from_slug}:{} imports {to_slug}:{}, which asks for approved reveals, with no lasting approval: someone who may reveal there sets the import again with one ({to_slug}'s approvers see it in what reads it as people)",
                 self.from_path, self.to_path
@@ -135,8 +160,25 @@ pub(crate) fn recorded(c: &Conn<'_>, l: &Link) -> Result<bool> {
         .is_some())
 }
 
-fn gated(e: &EnvRow) -> bool {
+/// Who made `l`, if it's recorded.
+pub(crate) fn made_by(c: &Conn<'_>, l: &Link) -> Result<Option<String>> {
+    Ok(c.query_row(
+        "SELECT made_by FROM gated_links WHERE from_env_id = ? AND from_path = ? AND from_key = ? AND to_env_id = ? AND to_path = ? AND to_key = ?",
+        [&l.from_env, &l.from_path, &l.from_key, &l.to_env, &l.to_path, &l.to_key],
+        |r| r.get(0),
+    )
+    .optional()?)
+}
+
+pub(crate) fn gated(e: &EnvRow) -> bool {
     e.protected && e.reveal_approval
+}
+
+/// The trusted ephemeral environment `env`, just made on `base` (which asks for approved reveals),
+/// in its write: the caller's lasting approval for exactly that (a `base`) used, or 403
+/// `lasting_approval_required` (none for a caller who waits on no one), and recorded.
+pub(crate) fn make_base(c: &Conn<'_>, mac: &crate::Keyring, caller: &Caller, env: &EnvRow, base: &EnvRow, now: i64) -> Result<()> {
+    make(c, mac, caller, env, base, &Link::base(env, base), now)
 }
 
 /// What a write of values changes about one shared key's links: its slot, and the references of
@@ -230,15 +272,14 @@ fn from_slot(c: &Conn<'_>, env_id: &str, path: &str, key: &str) -> Result<BTreeS
         .collect())
 }
 
-/// Every link from a folder of `env` (`path` and the folders under it), when it goes.
+/// Every link from a folder of `env` (`path` and the folders under it), when it goes. Matched
+/// here as the folder's delete matches its keys ([`crate::names::under`]), never by `LIKE` (whose
+/// `_` is any character, and which ignores case on SQLite). Its base's stays.
 pub(crate) fn drop_folder(c: &Conn<'_>, env_id: &str, path: &str) -> Result<()> {
-    let under = format!("{}/%", path.trim_end_matches('/'));
-    let links: Vec<Link> = c.query(
-        "SELECT from_path, from_key, to_env_id, to_path, to_key FROM gated_links WHERE from_env_id = ? AND (from_path = ? OR from_path LIKE ?)",
-        [env_id, path, under.as_str()],
-        |r| Ok(Link { from_env: env_id.into(), from_path: r.get(0)?, from_key: r.get(1)?, to_env: r.get(2)?, to_path: r.get(3)?, to_key: r.get(4)? }),
-    )?;
-    for l in links {
+    let links: Vec<Link> = c.query("SELECT from_path, from_key, to_env_id, to_path, to_key FROM gated_links WHERE from_env_id = ?", [env_id], |r| {
+        Ok(Link { from_env: env_id.into(), from_path: r.get(0)?, from_key: r.get(1)?, to_env: r.get(2)?, to_path: r.get(3)?, to_key: r.get(4)? })
+    })?;
+    for l in links.into_iter().filter(|l| l.kind() != BASE && crate::names::under(&l.from_path, path)) {
         l.delete(c)?;
     }
     Ok(())
@@ -247,7 +288,7 @@ pub(crate) fn drop_folder(c: &Conn<'_>, env_id: &str, path: &str) -> Result<()> 
 /// Every link from or into `env`, when it goes.
 pub(crate) fn drop_env(c: &Conn<'_>, env_id: &str) -> Result<()> {
     c.execute(
-        "DELETE FROM lasting_approvals WHERE registration IN ('value-reference', 'import') AND registration_id IN (SELECT id FROM gated_links WHERE from_env_id = ? OR to_env_id = ?)",
+        "DELETE FROM lasting_approvals WHERE registration IN ('value-reference', 'import', 'base') AND registration_id IN (SELECT id FROM gated_links WHERE from_env_id = ? OR to_env_id = ?)",
         [env_id, env_id],
     )?;
     c.execute("DELETE FROM gated_links WHERE from_env_id = ? OR to_env_id = ?", [env_id, env_id])?;
@@ -257,30 +298,41 @@ pub(crate) fn drop_env(c: &Conn<'_>, env_id: &str) -> Result<()> {
 /// Records every link into `env` from its project's other environments that isn't recorded yet,
 /// as made before approved reveals were turned on there (no approval, made by whoever wrote the
 /// value or set the import): in the write that turns them on, so they keep resolving. Reads the
-/// references each value keeps (`secrets.refs`), never a value. How many it recorded.
-pub(crate) fn record_before(c: &Conn<'_>, env: &EnvRow, now: i64) -> Result<i64> {
+/// references each value keeps (`secrets.refs`), never a value, but a row's from before they were
+/// kept, opened with `dek` (the project's data key; `None`: those rows aren't recorded, and fail
+/// closed) only to find them, as a deleted environment's refusal does: never kept or logged. A
+/// source in its recovery window counts too, so it keeps them when it's recovered. Trusted
+/// ephemeral environments on it that aren't roll previews' (their `preview` label: previews'
+/// rules hold those) get their `base` record. How many it recorded.
+pub(crate) fn record_before(c: &Conn<'_>, dek: Option<&Dek>, env: &EnvRow, now: i64) -> Result<i64> {
     let mut n = 0;
-    let rows: Vec<(String, String, String, String, i64, String)> = c.query(
-        "SELECT s.env_id, s.path, s.key, s.refs, s.updated_at, s.updated_by FROM secrets s JOIN environments e ON e.id = s.env_id
-         WHERE s.project_id = ? AND s.env_id <> ? AND s.owner = '' AND e.forgotten_at IS NULL AND s.refs LIKE ?",
+    type Row = (String, String, String, String, i64, String, Option<String>, i64, Option<Vec<u8>>);
+    let rows: Vec<Row> = c.query(
+        "SELECT id, env_id, path, key, updated_at, updated_by, refs, version, CASE WHEN refs IS NULL THEN value END FROM secrets
+         WHERE project_id = ? AND env_id <> ? AND owner = '' AND (refs IS NULL OR refs LIKE ?)",
         params![env.project_id, env.id, format!("%\"{}.%", env.slug)],
-        |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?)),
+        |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?, r.get(6)?, r.get(7)?, r.get(8)?)),
     )?;
-    for (from_env, path, key, refs, at, by) in rows {
-        let displays: Vec<String> = serde_json::from_str(&refs).unwrap_or_default();
-        for d in displays {
-            for r in crate::refs::refs(&format!("${{{d}}}")) {
-                if r.env.as_deref() != Some(env.slug.as_str()) {
-                    continue;
+    for (id, from_env, path, key, at, by, stored, version, value) in rows {
+        let found: Vec<Ref> = match (stored, value, dek) {
+            (Some(stored), _, _) => serde_json::from_str::<Vec<String>>(&stored).unwrap_or_default().iter().flat_map(|d| crate::refs::refs(&format!("${{{d}}}"))).collect(),
+            (None, Some(ct), Some(dek)) => match dek.open(&crate::crypto::value_aad(&env.project_id, &id, version), &ct) {
+                Ok(v) => crate::refs::refs(v.expose()),
+                Err(_) => {
+                    tracing::warn!(project = %env.project_id, secret = %id, "a value from before references were kept doesn't open: its references into an environment that asks for approved reveals aren't recorded");
+                    vec![]
                 }
-                let l = Link { from_env: from_env.clone(), from_path: path.clone(), from_key: key.clone(), to_env: env.id.clone(), to_path: r.path.clone(), to_key: r.key.clone() };
-                n += l.insert(c, &env.project_id, &by, at)? as i64;
-            }
+            },
+            _ => vec![],
+        };
+        for r in found.into_iter().filter(|r| r.env.as_deref() == Some(env.slug.as_str())) {
+            let l = Link { from_env: from_env.clone(), from_path: path.clone(), from_key: key.clone(), to_env: env.id.clone(), to_path: r.path, to_key: r.key };
+            n += l.insert(c, &env.project_id, &by, at)? as i64;
         }
     }
     let imports: Vec<(String, String, String, Option<String>)> = c.query(
         "SELECT i.env_id, i.path, i.from_path, i.created_by FROM imports i JOIN environments e ON e.id = i.env_id
-         WHERE i.from_env_id = ? AND i.env_id <> ? AND e.project_id = ? AND e.forgotten_at IS NULL",
+         WHERE i.from_env_id = ? AND i.env_id <> ? AND e.project_id = ?",
         [&env.id, &env.id, &env.project_id],
         |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
     )?;
@@ -288,19 +340,56 @@ pub(crate) fn record_before(c: &Conn<'_>, env: &EnvRow, now: i64) -> Result<i64>
         let l = Link { from_env, from_path: path, from_key: String::new(), to_env: env.id.clone(), to_path, to_key: String::new() };
         n += l.insert(c, &env.project_id, by.as_deref().unwrap_or_default(), now)? as i64;
     }
+    for e in envs::all(c, &env.project_id)? {
+        if e.kind == envs::Kind::Ephemeral && e.trusted && e.base_id.as_deref() == Some(env.id.as_str()) && !e.labels.contains_key(envs::PREVIEW_LABEL) {
+            n += Link::base(&e, env).insert(c, &env.project_id, "", e.created_at)? as i64;
+        }
+    }
     Ok(n)
 }
 
 /// Every environment that asks for approved reveals now, its links recorded as made before
-/// (once, when this table came: links made while they asked, before roll recorded them, keep
-/// resolving).
-pub(crate) fn record_before_everywhere(c: &Conn<'_>) -> Result<()> {
+/// ([`record_before`], with `deks` the projects' data keys it has): once when this table came, and
+/// once more (`secrets-gated-links-before-2`) for links nodes from before it wrote while a rolling
+/// deploy put it on, rows from before references were kept, and trusted ephemeral environments'
+/// bases.
+pub(crate) fn record_before_everywhere(c: &Conn<'_>, deks: &HashMap<String, Dek>) -> Result<()> {
     let gated: Vec<String> = c.query("SELECT id FROM environments WHERE forgotten_at IS NULL AND protected = 1 AND COALESCE(reveal_approval, 0) = 1", (), |r| r.get(0))?;
     let now = code_sql::now_ms();
     for id in gated {
-        record_before(c, &envs::by_id(c, &id)?, now)?;
+        let env = envs::by_id(c, &id)?;
+        record_before(c, deks.get(&env.project_id), &env, now)?;
     }
     Ok(())
+}
+
+/// The data keys [`record_before_everywhere`] needs: each project's that has an environment that
+/// asks for approved reveals and values from before references were kept. Opened before its
+/// write (a customer's key is a call to their KMS). `None` when one doesn't open: the migration
+/// waits for a start where they all do, rather than leaving those references unrecorded for good.
+pub(crate) fn deks_for_before(db: &code_sql::Db, open: impl Fn(&str, String) -> Result<Dek>) -> Result<Option<HashMap<String, Dek>>> {
+    let sealed: Vec<(String, String)> = db.read(|c| {
+        c.query(
+            "SELECT p.project_id, p.dek FROM projects p WHERE p.forgotten_at IS NULL
+             AND EXISTS (SELECT 1 FROM environments e WHERE e.project_id = p.project_id AND e.forgotten_at IS NULL AND e.protected = 1 AND COALESCE(e.reveal_approval, 0) = 1)
+             AND EXISTS (SELECT 1 FROM secrets s WHERE s.project_id = p.project_id AND s.owner = '' AND s.refs IS NULL)",
+            (),
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+    })?;
+    let mut out = HashMap::new();
+    for (project, sealed) in sealed {
+        match open(&project, sealed) {
+            Ok(dek) => {
+                out.insert(project, dek);
+            }
+            Err(e) => {
+                tracing::warn!(%project, error = %e, "recording references into environments that ask for approved reveals waits: a project's data key doesn't open now");
+                return Ok(None);
+            }
+        }
+    }
+    Ok(Some(out))
 }
 
 /// How many links into `env` are recorded.
