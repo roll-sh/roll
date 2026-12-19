@@ -33837,6 +33837,22 @@ its inner side runs (it was skipped), and (b) a build's error over an empty oute
   binaries, checked 516, regress 51148/51150 (0 newly differing), iso 1647/1648, dump 14609; exec:: lib tests 63.
   Replayed onto `066ea0b2c9` (agent 361's set operations, `nodes.rs`'s set-operation nodes) unchanged.
 
+## regress's spgist.sql: an SP-GiST index's split counted once a statement (agent 360)
+
+Handed in as `cand/a360-39`. `exec/dml.rs` (`quad_insert_check`), `exec/mod.rs` (`ExecCtx::spgist_split`).
+- 2 statements were 47 s of spgist.sql's 48 (verify build, statement timings); a profile of the second 10,000-point INSERT
+  was the transaction's buffer scan (`TxnState::mem_in`, its `Bytes` clones and drops): `quad_insert_check` counted the
+  index's entries to 227 for each row, through a scan that collects the buffered writes in the range whole, so a
+  statement's own new entries were copied once a row. An index the statement found split is now not counted again;
+  its later rows check only the point (PostgreSQL never joins a split root).
+- Pair, dist, lane c, the file alone: base 15.26 / 15.32 s, new 0.68 / 0.58 s (foreign load 7.3 cores: past the 1.0
+  bar, the effect 25x and the arms each within 0.4%).
+- Golden `a360_spgist_split`, recorded from 18.6 (a root split mid-statement, a NaN point after it); `a114_spgist_nan`
+  as before. Mutant m57-1 (no NaN check once split) fails it.
+- Left: a NaN point inserted before the split in the same statement: 18.6 fails as the root splits with it on, roll
+  (origin's code too) doesn't. And a transaction of many single-row INSERTs still counts once each: the transaction
+  scan's buffer read would have to stop at what it's asked for.
+
 ## A STABLE function's call runs for every row (agent 360)
 
 Handed in as `cand/a360-37b`. `exec/mod.rs` (`ExecCtx::subquery_rows_here`), seven lines; `exec/scan.rs` (below). Only user PL/pgSQL STABLE calls
