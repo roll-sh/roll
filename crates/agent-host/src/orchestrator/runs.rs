@@ -67,6 +67,27 @@ pub(crate) struct Active {
 }
 
 impl Active {
+    /// A streamed delta folded into its node, which the next flush re-sends (at most every
+    /// [`super::FLUSH_EVERY`]): the durable record catches up with what streamed
+    /// (docs/code/agents.md, "Deltas"), so a reader of records alone (a bot's chat, the relay's
+    /// own steps) sees the words and output as they come, not only when the item completes.
+    fn grow(&mut self, id: &NodeId, text: &str, output: bool) {
+        let Some(node) = self.nodes.get_mut(id).filter(|n| !is_done(n.status)) else { return };
+        match (&mut node.body, output) {
+            (NodeBody::Message { text: t } | NodeBody::Reasoning { text: t } | NodeBody::Plan { text: t }, false) => t.push_str(text),
+            (NodeBody::Tool(tool), true) => {
+                let out = tool.output.get_or_insert_with(String::new);
+                out.push_str(text);
+                // Cut in steps, not at every delta past the cap.
+                if out.len() > OUTPUT_CAP + OUTPUT_CAP / 4 {
+                    cap_middle(out);
+                }
+            }
+            _ => return,
+        }
+        self.dirty.insert(id.clone());
+    }
+
     fn new(run: Run, thread_usage_before: Usage) -> Active {
         Active {
             run,
@@ -750,13 +771,19 @@ impl Host {
             }
             ProviderEvent::Item(item) => self.on_item(rt, item)?,
             ProviderEvent::TextDelta { item, text } => {
-                if let Some(node) = rt.active.as_ref().and_then(|a| a.items.get(&item)) {
-                    self.delta(Delta::Text { thread: thread.clone(), node: node.clone(), text });
+                if let Some(active) = rt.active.as_mut()
+                    && let Some(node) = active.items.get(&item).cloned()
+                {
+                    active.grow(&node, &text, false);
+                    self.delta(Delta::Text { thread: thread.clone(), node, text });
                 }
             }
             ProviderEvent::OutputDelta { item, text } => {
-                if let Some(node) = rt.active.as_ref().and_then(|a| a.items.get(&item)) {
-                    self.delta(Delta::Output { thread: thread.clone(), node: node.clone(), text });
+                if let Some(active) = rt.active.as_mut()
+                    && let Some(node) = active.items.get(&item).cloned()
+                {
+                    active.grow(&node, &text, true);
+                    self.delta(Delta::Output { thread: thread.clone(), node, text });
                 }
             }
             ProviderEvent::Request { id, item, body } => {

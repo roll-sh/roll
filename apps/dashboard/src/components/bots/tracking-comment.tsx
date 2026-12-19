@@ -4,7 +4,7 @@ import { Collapse } from "@/components/agents/animated-height";
 import { Markdown } from "@/components/code/markdown";
 import { Link } from "@/components/link";
 import { botHref, newKey, viewerBots, type BotRequest, type Comment, type SessionView, type Turn } from "@/lib/bots-api";
-import { activeTurn, answersRequest, carriesOn, duration, foldLine, latestTurn, live, planOf, planProgress, againLine, stateWord, stepLine, stepsOf, turnWhy } from "@/lib/bot-state";
+import { activeTurn, answersRequest, carriesOn, duration, foldLine, latestTurn, live, planOf, planProgress, againLine, stateWord, stepLine, stepsOf, toolSteps, turnWhy } from "@/lib/bot-state";
 import { ago } from "@/lib/time";
 import { activityOf } from "@/lib/bot-activity";
 import { BotAvatar } from "./bot-avatar";
@@ -35,7 +35,7 @@ function whyLine(turn: Turn | null, handle: string): string | null {
 /** What the collapsed line says the bot is doing now. */
 
 function nowLine(s: SessionView, turn: Turn | null): { text: string; busy: boolean } {
-  const step = s.live?.step ?? stepsOf(s, turn?.id).at(-1);
+  const step = s.live?.step ?? toolSteps(stepsOf(s, turn?.id)).at(-1);
   const open = s.requests.find((r) => r.state === "open");
   switch (s.display) {
     case "working":
@@ -53,7 +53,7 @@ function nowLine(s: SessionView, turn: Turn | null): { text: string; busy: boole
     case "failed":
       return { text: whyLine(turn, s.handle) ?? "It didn't finish", busy: false };
     case "done":
-      return { text: turn ? foldLine(turn, stepsOf(s, turn.id).length) : "Done", busy: false };
+      return { text: turn ? foldLine(turn, stepsOf(s, turn.id)) : "Done", busy: false };
     case "stopped":
       return { text: whyLine(turn, s.handle) ?? "Stopped", busy: false };
   }
@@ -238,7 +238,7 @@ function Turns({ session: s, going }: { session: SessionView; going: boolean }) 
           className="group flex items-center gap-1.5 text-[12.5px] text-muted outline-none hover:text-fg focus-visible:underline"
         >
           <ChevronDown aria-hidden className={`size-3.5 transition-transform duration-200 ease-out motion-reduce:transition-none ${unfolded ? "" : "-rotate-90"}`} />
-          {foldLine(last, steps.length)}
+          {foldLine(last, steps)}
         </button>
       )}
       <Collapse open={showSteps}>

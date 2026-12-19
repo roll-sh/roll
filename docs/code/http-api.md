@@ -1651,14 +1651,17 @@ TurnCredential = {mode: "owner_plan" | "asker_plan" | "endpoint" | "pool" | null
                  /* recorded on the turn whatever it decided, held and refused turns too */
 Report  = {status: "done" | "failed" | "needs_input", summary /* at most 64 KiB */, changed: {branch, commits, pushed} | null, left: string[] /* at most 50 */}
           /* a stopped turn that didn't report gets one: status "failed", the stop's words, and what it kept (pushed work; its commits are the bot's among the branch's latest 100) */
-LiveStep = {id, kind: "read" | "search" | "edit" | "command" | "test" | "push" | "comment" | "review" | "web" | "roll" | "other", arg, count: number | null,
+LiveStep = {id, kind: "read" | "search" | "edit" | "command" | "test" | "push" | "comment" | "review" | "web" | "roll" | "other" | "think" | "said", arg, count: number | null,
             /* "roll": one of roll's own MCP tools, `arg` the tool and what it was about ("get_change #12", "ask_bot @rev", "list_changes in acme/web"),
-               worded by the dashboard; loading deferred tools (Claude Code's ToolSearch) and the `report` call are never steps */
+               worded by the dashboard; loading deferred tools (Claude Code's ToolSearch) and the `report` call are never steps.
+               "think" and "said" are a work log's notes, never `SessionLive.step`: the first line of what it thought (a reasoning summary)
+               and of what it said between steps (a message that isn't its newest, which is the turn's `reply`), at most 200 characters */
             result: string | null /* "exit 1" */, status: "running" | "done" | "failed", started_at, ended_at: number | null,
             output: string | null /* a command's output, its last 16 KiB; members only */, lines: {added, removed} | null /* an edit with diffs */}
 SessionLive = {step: LiveStep | null /* the step it's running; null while it thinks or writes */, plan: {text, status}[],
                agents: {thread /* thr_… */, title, state: "running" | "waiting" | "done" | "failed" | "stopped"}[] /* the agents its turn started (bots.md §5.13) */}
-WorkLog  = {turn, plan: {text, status}[], steps: LiveStep[] /* its last 50, oldest first */, activity_at: number | null}
+WorkLog  = {turn, plan: {text, status}[], steps: LiveStep[] /* its last 80, notes too, oldest first */, activity_at: number | null}
+           /* while a turn runs, its session's `bot_session` event comes again as it writes and works (its `reply` and work log), at most every second */
 ```
 
 A turn runs on the bot's home (docs/code/bots.md §5.2): the owner's agents node takes the bot's

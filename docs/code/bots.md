@@ -3160,8 +3160,12 @@ below Projects; the phone's drawer has it too)
     each `#n` a link; the header's state line says the goal's progress,
   - a failed turn's line is quiet, with a danger glyph,
   - older turns load as the reader scrolls up, keeping their place; the chat opens at its end,
-  - working: its plan, and one calm line of what it's doing now (its step shimmering, else
-    "Thinking" or "Writing") with its clock, as T3 Code's "Working for"; done: its work folded into
+  - working: its plan, its work log growing as it goes, as T3 Code's (each step a row as it
+    starts, shimmering while it runs, then settled; what it thought and said between steps as
+    quiet notes; the latest few, "N earlier" opening the rest), and one calm line under it
+    ("Working", "Thinking" or "Writing") with its clock, as T3 Code's "Working for". The session
+    comes again as it writes and works (at most every second), so its answer streams in as it's
+    written; done: its work folded into
     "Worked for 12s" above the answer, opening to its steps (height animated, `Collapse`). Steps
     never show plumbing (loading deferred tools, its `report`), and roll's own tools read as what
     they did ("Listed repos", "Commented on issue #12"; `rollLine`), never as their names; a
@@ -3592,7 +3596,8 @@ export interface Report {
   changed: { branch: string; commits: number; pushed: boolean } | null; left: string[];
   outside?: true;             // as its turn's: lockdown withholds summary and left
 }
-export type StepKind = "read" | "search" | "edit" | "command" | "test" | "push" | "comment" | "review" | "web" | "roll" | "other";
+export type StepKind = "read" | "search" | "edit" | "command" | "test" | "push" | "comment" | "review" | "web" | "roll" | "other"
+  | "think" | "said";         // a work log's notes: what it thought, what it said between steps (first lines; never `live.step`)
 export interface LiveStep {
   id: string; kind: StepKind; arg: string; count: number | null; result: string | null;
   status: "running" | "done" | "failed"; started_at: number; ended_at: number | null;

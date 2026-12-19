@@ -1033,6 +1033,53 @@ async fn a_report_ends_the_turn_while_its_run_goes_on() {
     assert!(v["as_of"].as_i64() >= before["as_of"].as_i64(), "a later read is newer: {v}");
 }
 
+/// §10.2: a chat shows its bot working, as T3 Code's does: while the turn runs, the person's own
+/// stream carries the chat again as the bot thinks, says and does things (its work log's steps
+/// and notes) and as its words grow, not only at the turn's end.
+#[tokio::test]
+async fn a_chats_work_and_words_stream_before_its_turn_ends() {
+    let w = world().await;
+    w.a.code.automations.set_tick(std::time::Duration::from_millis(50));
+    let url = w.a.serve().await;
+    let home = Home::start(&w, &url).await;
+    let (_, turn) = w.say("ana", "do you see my sandboxes?", "l1").await;
+    home.nth("bot.start", 1).await;
+    w.turn_until("ana", &turn, "running", |t| t["state"] == "running").await;
+    let req = axum::http::Request::get("/v1/code/agents/ana/events").header("authorization", "Bearer root").body(axum::body::Body::empty()).unwrap();
+    let mut stream = w.a.send(req).await.into_body().into_data_stream();
+    // The chat as the stream last carried it, once `f` holds of it.
+    let mut buf = String::new();
+    let mut until = async |what: &str, f: &dyn Fn(&Value) -> bool| -> Value {
+        tokio::time::timeout(PATIENCE, async {
+            loop {
+                while let Some(end) = buf.find("\n\n") {
+                    let frame: String = buf.drain(..end + 2).collect();
+                    let Some(data) = frame.lines().find_map(|l| l.strip_prefix("data: ")) else { continue };
+                    let ev: Value = serde_json::from_str(data).unwrap_or_default();
+                    if ev["type"] == "bot_session" && f(&ev["session"]) {
+                        return ev["session"].clone();
+                    }
+                }
+                buf.push_str(&String::from_utf8_lossy(&stream.next().await.expect("the stream ended").unwrap()));
+            }
+        })
+        .await
+        .unwrap_or_else(|_| panic!("the chat's stream never carried {what}"))
+    };
+    let thread = "thr_bot1";
+    home.node(thread, 1, 1, json!({ "type": "reasoning", "text": "**Listing the sandboxes**\n\nThe person wants to know what I can reach." }));
+    home.node(thread, 1, 2, json!({ "type": "message", "text": "Let me look." }));
+    home.node(thread, 1, 3, json!({ "type": "tool", "name": "mcp__roll__list_repos", "kind": "mcp", "title": "roll: list_repos", "input": { "owner": "acme", "repo": "web" } }));
+    home.node(thread, 1, 4, json!({ "type": "message", "text": "Both are" }));
+    let v = until("its work log and words", &|v| v["turns"][0]["reply"] == "Both are" && v["logs"][0]["steps"].as_array().is_some_and(|s| s.len() == 3)).await;
+    let steps: Vec<(&str, &str)> = v["logs"][0]["steps"].as_array().unwrap().iter().map(|s| (s["kind"].as_str().unwrap(), s["arg"].as_str().unwrap())).collect();
+    assert_eq!(steps, [("think", "Listing the sandboxes"), ("said", "Let me look."), ("roll", "list_repos in acme/web")], "{v}");
+    assert_eq!((v["turns"][0]["state"].as_str(), v["live"]["step"]["kind"].as_str()), (Some("running"), Some("roll")), "a note is never the live step: {v}");
+    // Its words as they grow (the home re-sends a streaming message every 500 ms).
+    home.node(thread, 1, 4, json!({ "type": "message", "text": "Both are running at standard size." }));
+    until("its words growing", &|v| v["turns"][0]["reply"] == "Both are running at standard size." && v["turns"][0]["state"] == "running").await;
+}
+
 /// §2.1, §10.6: two people's chats with one bot are two, each its own person's: neither reads the
 /// other's (not as an org admin, not by its id), and a bot's row carries only the caller's own.
 #[tokio::test]

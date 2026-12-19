@@ -1,7 +1,7 @@
 import { act, render, renderHook, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import type { BotRow, Chat } from "@/lib/bots-api";
+import type { BotRow, Chat, SessionView } from "@/lib/bots-api";
 import { logOf, request, session, step, T0, turn } from "@/test/bots";
 import { forgetDrafts } from "@/lib/drafts";
 import { applyTeamEvent, chatChanged, putTeamChat, resetTeam, teamRow, useTeam } from "@/lib/bots-team";
@@ -298,10 +298,40 @@ describe("a turn's answer", () => {
     const { container } = show();
     expect(await screen.findByText("What's the feature?")).toHaveProperty("tagName", "STRONG");
     expect(container.textContent).not.toContain("**");
-    expect(container.querySelector(".caret, .shimmer")).toBeNull();
+    expect(container.querySelector(".caret, .caret-tail, .shimmer")).toBeNull();
     const fold = screen.getByRole("button", { name: /^Worked/ });
     expect(fold).toHaveAttribute("aria-expanded", "false");
     await userEvent.click(fold);
+    expect(await screen.findByText("Listed repos")).toBeInTheDocument();
+  });
+});
+
+describe("a turn at work", () => {
+  it("shows its work log growing and its words arriving while it works, then folds the log into Worked for", async () => {
+    const running = turn({ id: "btn_1", session: "bss_c", origin: "chat", message: "do you see my sandboxes?", state: "running", started_at: T0, reply: "Both are" });
+    const steps = [
+      step({ id: "st_1", kind: "think", arg: "Listing the sandboxes", status: "done", started_at: T0 + 1, ended_at: T0 + 2 }),
+      step({ id: "st_2", kind: "said", arg: "Let me look.", status: "done", started_at: T0 + 2, ended_at: T0 + 2 }),
+      step({ id: "st_3", kind: "roll", arg: "list_repos", status: "running", started_at: T0 + 3 }),
+    ];
+    const at = (as_of: number, t: typeof running, s: typeof steps) => ({ ...chat(), id: "bss_c", fresh: [], as_of, turns: [t], logs: [logOf(s)] }) as unknown as Chat & SessionView;
+    bots.chat.mockImplementation(async () => at(1000, running, steps.slice(0, 2)));
+    const { container } = show();
+    const log = await screen.findByRole("list", { name: "What it's doing" });
+    expect(within(log).getByText("Listing the sandboxes")).toBeInTheDocument();
+    expect(within(log).getByText("Let me look.")).toBeInTheDocument();
+    // The stream carries the next step and more of its words before the turn ends.
+    const onEvent = vi.mocked(useBotStream).mock.lastCall![1];
+    act(() => onEvent({ type: "bot_session", session: at(2000, { ...running, reply: "Both are running" }, steps) }, "ada"));
+    expect(within(log).getByText("Listing repos")).toHaveClass("shimmer");
+    expect(screen.getByText("Both are running")).toBeInTheDocument();
+    expect(container.querySelector(".caret-tail")).not.toBeNull();
+    expect(screen.queryByRole("button", { name: /^Worked/ })).toBeNull();
+    // It ends: the log folds above the answer, and opens again.
+    const done = steps.map((s) => ({ ...s, status: "done" as const, ended_at: T0 + 9 }));
+    act(() => onEvent({ type: "bot_session", session: at(3000, { ...running, state: "done", ended_at: T0 + 9, reply: "Both are running." }, done) }, "ada"));
+    expect(screen.queryByRole("list", { name: "What it's doing" })).toBeNull();
+    await userEvent.click(screen.getByRole("button", { name: /^Worked for 9s/ }));
     expect(await screen.findByText("Listed repos")).toBeInTheDocument();
   });
 });
