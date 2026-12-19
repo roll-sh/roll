@@ -1931,6 +1931,18 @@ impl Binder<'_, '_> {
             pb::AExprKind::AexprNullif => {
                 let l = self.bind_expr(a.lexpr.as_deref().unwrap())?;
                 let r = self.bind_expr(a.rexpr.as_deref().unwrap())?;
+                // (A user routine's `=`: ExecEvalNullIf's steps written out. Neither NULL and
+                // the operator true: NULL; else the first value.)
+                if let Some(eq) = self.routine_eq(&l, &r, true, loc)? {
+                    let ty = l.ty();
+                    let both = Expr::Not(Box::new(Expr::Or(vec![Self::datum_is_null(&l), Self::datum_is_null(&r)])));
+                    return Ok(Expr::Case {
+                        operand: None,
+                        whens: vec![(Expr::And(vec![both, eq]), Expr::Const(Value::Null, ty.clone()))],
+                        else_: Some(Box::new(l)),
+                        ty,
+                    });
+                }
                 let (def, types) = self.equality_op(&l, &r, loc)?;
                 let l = self.coerce_implicit(l, &types[0])?;
                 let r = self.coerce_implicit(r, &types[1])?;
@@ -2783,6 +2795,40 @@ impl Binder<'_, '_> {
         }
     }
 
+    /// `l = r` by a user-defined operator whose function is a user routine (SQL or PL/pgSQL):
+    /// bound as that routine's call. Such an operator has no function for a DistinctExpr, a
+    /// NullIfExpr or an IN list's ScalarArrayOpExpr to call per value (`user_op_def` finds
+    /// none), so those were compared by the built-in `=` of the type (a composite's record
+    /// comparison) where PostgreSQL resolves `=` by name and calls the user's. None: no such
+    /// operator; or a side that is volatile (it would be evaluated more than once), or
+    /// (`consts` false, IS DISTINCT FROM's) both constants: two ROW constructors are
+    /// compared field by field there in PostgreSQL, and are constants here by then.
+    fn routine_eq(&mut self, l: &Expr, r: &Expr, consts: bool, loc: i32) -> Result<Option<Expr>> {
+        if self.deparse || self.cat.operators.is_empty() || (!consts && l.is_const() && r.is_const()) || l.is_volatile() || r.is_volatile() {
+            return Ok(None);
+        }
+        if self.user_op_def("=", &l.ty(), &r.ty(), loc)?.is_some() {
+            return Ok(None);
+        }
+        let probe = |t: &DataType| Expr::Const(Value::Null, t.clone());
+        if self.user_operator(None, "=", Some(probe(&l.ty())), probe(&r.ty()), loc)?.is_none() {
+            return Ok(None);
+        }
+        self.binop("=", l.clone(), r.clone(), loc).map(Some)
+    }
+
+    /// Whether `x`'s value is NULL, as a function's argnull is: a composite's value itself,
+    /// not its fields (`IS NULL` on a row tests those).
+    fn datum_is_null(x: &Expr) -> Expr {
+        let ty = x.ty();
+        match (&ty, resolve_binop("=", &ty, &ty)) {
+            (DataType::Row(_) | DataType::Record, Ok(res)) => {
+                Expr::IsDistinct(Box::new(x.clone()), Box::new(Expr::Const(Value::Null, ty.clone())), true, res.def)
+            }
+            _ => Expr::IsNull(Box::new(x.clone()), false),
+        }
+    }
+
     fn distinct(&mut self, l: Expr, r: Expr, not: bool, loc: i32) -> Result<Expr> {
         // An undecorated NULL on one side: a null test of the other
         // (make_nulltest_from_distinct), except on a composite, whose IS NOT NULL would
@@ -2811,6 +2857,18 @@ impl Binder<'_, '_> {
                 Expr::And(parts)
             } else {
                 Expr::Or(parts)
+            });
+        }
+        // (A user routine's `=`: ExecEvalDistinct's steps written out. Both NULL: not
+        // distinct; one NULL: distinct; else NOT the operator's result.)
+        if let Some(eq) = self.routine_eq(&l, &r, false, loc)? {
+            let (ln, rn) = (Self::datum_is_null(&l), Self::datum_is_null(&r));
+            let b = |v: bool| Expr::Const(Value::Bool(v), DataType::Bool);
+            return Ok(Expr::Case {
+                operand: None,
+                whens: vec![(Expr::And(vec![ln.clone(), rn.clone()]), b(not)), (Expr::Or(vec![ln, rn]), b(!not))],
+                else_: Some(Box::new(if not { eq } else { Expr::Not(Box::new(eq)) })),
+                ty: DataType::Bool,
             });
         }
         let (def, types) = self.equality_op(&l, &r, loc)?;
@@ -2934,6 +2992,21 @@ impl Binder<'_, '_> {
         }
         if self.deparse {
             return self.in_list_parsed(l, items, not, loc);
+        }
+        // (A user routine's `=` has no function for a ScalarArrayOpExpr to call per value:
+        // each value compared by it, ORed, which gives the same rows, NULLs included.)
+        if !not
+            && !items.is_empty()
+            && let Some(first) = self.routine_eq(&l, &items[0], true, loc)?
+        {
+            let mut parts = vec![first];
+            for it in &items[1..] {
+                match self.routine_eq(&l, it, true, loc)? {
+                    Some(e) => parts.push(e),
+                    None => parts.push(self.binop("=", l.clone(), it.clone(), loc)?),
+                }
+            }
+            return Ok(if parts.len() == 1 { parts.pop().expect("one") } else { Expr::Or(parts) });
         }
         // transformAExprIn: the values that read the level's columns are compared one by
         // one (make_op, each with the left side as written), ORed after the array of the

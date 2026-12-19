@@ -1,0 +1,110 @@
+> CREATE TYPE a361q_pt AS (x int, y int)
+-- CREATE TYPE
+
+> CREATE FUNCTION a361q_same_x(a361q_pt, a361q_pt) RETURNS bool LANGUAGE plpgsql IMMUTABLE AS $$ BEGIN RETURN ($1).x = ($2).x; END $$
+-- CREATE FUNCTION
+
+> CREATE OPERATOR = (LEFTARG = a361q_pt, RIGHTARG = a361q_pt, FUNCTION = a361q_same_x)
+-- CREATE OPERATOR
+
+> CREATE TABLE a361q_t (id int, p a361q_pt)
+-- CREATE TABLE
+
+> INSERT INTO a361q_t SELECT i, ROW(i % 4, i)::a361q_pt FROM generate_series(1, 2000) i
+-- INSERT 0 2000
+
+> INSERT INTO a361q_t VALUES (0, NULL)
+-- INSERT 0 1
+
+> INSERT INTO a361q_t VALUES (-1, ROW(NULL, NULL)::a361q_pt)
+-- INSERT 0 1
+
+> ANALYZE a361q_t
+-- ANALYZE
+
+> SELECT count(*) FROM a361q_t WHERE p = ROW(2, 0)::a361q_pt
+count:int8
+500
+-- SELECT 1
+
+> SELECT count(*) FROM a361q_t WHERE p IS DISTINCT FROM ROW(2, 0)::a361q_pt
+count:int8
+1501
+-- SELECT 1
+
+> SELECT count(*) FROM a361q_t WHERE p IS NOT DISTINCT FROM ROW(2, 0)::a361q_pt
+count:int8
+500
+-- SELECT 1
+
+> SELECT count(*) FROM a361q_t WHERE p IS DISTINCT FROM NULL::a361q_pt
+count:int8
+2001
+-- SELECT 1
+
+> SELECT count(*) FROM a361q_t WHERE p IS NOT DISTINCT FROM NULL::a361q_pt
+count:int8
+1
+-- SELECT 1
+
+> SELECT count(*) FROM a361q_t WHERE NULLIF(p, ROW(2, 0)::a361q_pt) IS NULL
+count:int8
+502
+-- SELECT 1
+
+> SELECT count(*) FROM a361q_t WHERE p IN (ROW(2, 0)::a361q_pt, ROW(3, 0)::a361q_pt)
+count:int8
+1000
+-- SELECT 1
+
+> SELECT count(*) FROM a361q_t WHERE p IN (ROW(2, 0)::a361q_pt)
+count:int8
+500
+-- SELECT 1
+
+> SELECT count(*) FROM a361q_t WHERE p NOT IN (ROW(2, 0)::a361q_pt, ROW(3, 0)::a361q_pt)
+count:int8
+2001
+-- SELECT 1
+
+> SELECT count(*) FROM a361q_t a JOIN a361q_t b ON a.p IS NOT DISTINCT FROM b.p WHERE a.id < 5
+count:int8
+2001
+-- SELECT 1
+
+> SELECT count(*) FROM a361q_t a JOIN a361q_t b ON a.p IS DISTINCT FROM b.p WHERE a.id < 3 AND b.id < 9
+count:int8
+24
+-- SELECT 1
+
+> SELECT ROW(1, 2)::a361q_pt IS DISTINCT FROM ROW(1, 3)::a361q_pt, NULLIF(ROW(1, 2)::a361q_pt, ROW(1, 3)::a361q_pt) IS NULL
+?column?:bool | ?column?:bool
+t | t
+-- SELECT 1
+
+> SELECT id, NULLIF(p, ROW(1, 0)::a361q_pt) FROM a361q_t WHERE id < 4 ORDER BY id
+id:int4 | nullif:user
+-1 | (,)
+0 | NULL
+1 | NULL
+2 | (2,2)
+3 | (3,3)
+-- SELECT 5
+
+> CREATE FUNCTION a361q_mod10(int8, int8) RETURNS bool LANGUAGE sql IMMUTABLE AS 'SELECT $1 % 10 = $2 % 10'
+-- CREATE FUNCTION
+
+> CREATE OPERATOR === (LEFTARG = int8, RIGHTARG = int8, FUNCTION = a361q_mod10)
+-- CREATE OPERATOR
+
+> SELECT count(*) FROM a361q_t WHERE id::int8 === 13
+count:int8
+200
+-- SELECT 1
+
+> DROP OPERATOR === (int8, int8)
+-- DROP OPERATOR
+
+> DROP FUNCTION a361q_mod10(int8, int8)
+-- DROP FUNCTION
+
