@@ -417,6 +417,11 @@ impl Engine {
                 }
                 self.store.update(&r.id, |row| row.next_at = 0)?;
             }
+            // Its Neon branch expires by itself a while after it's expected to go: pushed back as
+            // that moves (used, kept). Best effort: the next discovery asks again.
+            if let Err(e) = self.renew_neon(&r, s, held, now).await {
+                warn!(preview = %r.id, error = %format!("{e:#}"), "previews: pushing back a Neon branch's expiry");
+            }
             // When this is next due whatever is heard of the project: its warning's start, then
             // its end, read by the pass at that time (`Store::discover_due`), not at the sweep.
             // One a baseline's changes hold has none: their going is heard. One used since is

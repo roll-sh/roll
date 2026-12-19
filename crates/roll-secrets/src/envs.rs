@@ -135,7 +135,24 @@ pub(crate) fn by_roll_previews(by: &str) -> bool {
 /// its base only by a `base` record, and one that gains it would read it by previews' rules.
 fn preview_label(caller: &Caller, from: &BTreeMap<String, String>, to: &BTreeMap<String, String>) -> Result<()> {
     if from.get(PREVIEW_LABEL) != to.get(PREVIEW_LABEL) && !roll_previews(caller) {
-        return Err(Error::Forbidden(format!("the {PREVIEW_LABEL} label is roll previews' own: only previews sets, changes or removes it")));
+        return Err(Error::Forbidden(format!(
+            "the {PREVIEW_LABEL} label is roll previews' own: only previews sets, changes or removes it. Make the environment without it (a trusted one on a base that asks for approved reveals then asks for a `base` lasting approval there)"
+        )));
+    }
+    Ok(())
+}
+
+/// 403 unless `caller` is roll previews, when a change of `env`, one of previews' own (its
+/// [`PREVIEW_LABEL`]), renames it or changes its expiry: previews deletes its environments by
+/// slug and holds a trusted one's read of its base by its rules only while it has the slug
+/// previews gave it and an expiry ([`Secrets::ephemeral_unheld`]), so a renamed or lasting copy is
+/// never previews' to forget.
+fn previews_lifecycle(caller: &Caller, env: &EnvRow, renames: bool, expiry: bool) -> Result<()> {
+    if env.labels.contains_key(PREVIEW_LABEL) && (renames || expiry) && !roll_previews(caller) {
+        return Err(Error::Forbidden(format!(
+            "{} is roll previews' own environment: only previews renames it or changes its expiry (it deletes it when the preview goes). Make an environment of your own for anything that should last",
+            env.slug
+        )));
     }
     Ok(())
 }
@@ -600,6 +617,9 @@ impl Secrets {
         // leaves it: a preview ensured on every converge with "a day from now" isn't a change (or
         // an audit row) each time. An earlier one always moves it.
         let expires_at = expires_at.filter(|&at| env.expires_at.is_none_or(|old| at < old || at - old > ((at - now) / 10).max(10 * 60_000)));
+        if expires_at.is_some_and(|at| Some(at) != env.expires_at) {
+            previews_lifecycle(caller, &env, false, true)?;
+        }
         if e.labels.as_ref().is_some_and(|l| *l != env.labels) || expires_at.is_some_and(|at| Some(at) != env.expires_at) || e.name.as_ref().is_some_and(|n| *n != env.name) {
             if let Some(n) = &e.name {
                 names::env_name(n)?;
@@ -636,14 +656,48 @@ impl Secrets {
     /// A trusted one that reads an environment that asks for approved reveals by something nothing
     /// holds (its base, a reference) reads the same way ([`Secrets::ephemeral_unheld`]).
     pub(crate) fn caller_for(&self, project: &str, slug: &str, caller: &Caller) -> Result<Caller> {
-        let env = self.db.read(|c| by_slug(c, project, slug))?;
-        if env.kind == Kind::Ephemeral && (!env.trusted || self.ephemeral_unheld(&env)?) { Ok(self.untrusted(project, caller)?.not_runtime()) } else { Ok(caller.clone()) }
+        self.narrowed_for(project, slug, caller).map(|(c, _)| c)
+    }
+
+    /// [`Secrets::caller_for`], with why a trusted ephemeral environment reads as an untrusted one
+    /// when nothing holds what it reads (names only). Asked on every read, never cached: one read
+    /// of the environment and whether its project has an environment that asks for approved
+    /// reveals, and nothing more when it hasn't (no data key opened); the data key only when one
+    /// of the environment's own values is from before references were kept.
+    pub(crate) fn narrowed_for(&self, project: &str, slug: &str, caller: &Caller) -> Result<(Caller, Option<String>)> {
+        const GATED_ANY: &str = "SELECT CASE WHEN EXISTS (SELECT 1 FROM environments WHERE project_id = ? AND forgotten_at IS NULL AND protected = 1 AND COALESCE(reveal_approval, 0) = 1) THEN 1 ELSE 0 END";
+        const UNKEPT: &str = "SELECT CASE WHEN EXISTS (SELECT 1 FROM secrets WHERE env_id = ? AND owner = '' AND refs IS NULL) THEN 1 ELSE 0 END";
+        let (env, gated, unkept) = self.db.read(|c| {
+            let env = by_slug(c, project, slug)?;
+            if env.kind != Kind::Ephemeral || !env.trusted {
+                return Ok::<_, Error>((env, false, false));
+            }
+            let gated: i64 = c.query_row(GATED_ANY, [project], |r| r.get(0))?;
+            let unkept: i64 = if gated == 1 { c.query_row(UNKEPT, [&env.id], |r| r.get(0))? } else { 0 };
+            Ok((env, gated == 1, unkept == 1))
+        })?;
+        if env.kind != Kind::Ephemeral || (env.trusted && !gated) {
+            return Ok((caller.clone(), None));
+        }
+        if !env.trusted {
+            return Ok((self.untrusted(project, caller)?.not_runtime(), None));
+        }
+        let dek = if unkept { Some(self.project(project)?) } else { None };
+        Ok(match self.ephemeral_unheld(&env, dek.as_ref())? {
+            None => (caller.clone(), None),
+            Some(why) => (self.without_protected(project, caller)?.not_runtime(), Some(why)),
+        })
     }
 
     /// `caller` as a consumer running code nobody vetted (a check, a sandbox, a preview): kept out
     /// of the project's protected environments, as they are when it asks.
     pub fn untrusted(&self, project: &str, caller: &Caller) -> Result<Caller> {
         self.project(project)?;
+        self.without_protected(project, caller)
+    }
+
+    /// [`Secrets::untrusted`] for a project already known to be there.
+    fn without_protected(&self, project: &str, caller: &Caller) -> Result<Caller> {
         let protected = self.db.read(|c| Ok::<_, Error>(all(c, project)?.into_iter().filter(|e| e.protected).map(|e| e.slug).collect()))?;
         Ok(caller.without(protected))
     }
@@ -763,6 +817,9 @@ impl Secrets {
 
     pub fn update_environment(&self, project: &str, slug: &str, change: EnvChange, caller: &Caller) -> Result<Environment> {
         caller.need(Action::Admin, &Scope::env(project, slug))?;
+        let renames = change.slug.as_deref().is_some_and(|s| s != slug);
+        let lifecycle = |env: &EnvRow| previews_lifecycle(caller, env, renames, change.expires_at.is_some());
+        lifecycle(&self.db.read(|c| by_slug(c, project, slug))?)?;
         if let Some(s) = &change.slug {
             names::slug(s)?;
             caller.need(Action::Admin, &Scope::env(project, s))?;
@@ -799,6 +856,7 @@ impl Secrets {
         let now = self.db.now_ms()?;
         let env = self.db.write(|c| {
             let mut env = by_slug(c, project, slug)?;
+            lifecycle(&env)?;
             if let Some(n) = &change.name {
                 c.execute("UPDATE environments SET name = ? WHERE id = ?", [n, &env.id])?;
                 env.name = n.clone();

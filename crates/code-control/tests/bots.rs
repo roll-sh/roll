@@ -4842,5 +4842,18 @@ async fn watching_a_repo_reaches_the_inbox() {
     assert!(w.as_person("bo", "GET", "/v1/code/inbox", None).await.1.as_array().unwrap().is_empty());
     w.as_person("ana", "POST", &format!("/v1/code/changes/{cid}/comments"), Some(json!({ "body": "@bo look" }))).await;
     assert_eq!(w.as_person("bo", "GET", "/v1/code/inbox", None).await.1[0]["reason"], "mention");
+    // Given the pull request while ignoring the repo: it's asked of bo by name, so it reaches him,
+    // and a watcher's news or a reply doesn't turn the unread row into a weaker one.
+    let (s, v) = w.as_person("ana", "PATCH", &format!("/v1/code/changes/{cid}"), Some(json!({ "assignee": "bo" }))).await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    assert_eq!(w.as_person("bo", "GET", "/v1/code/inbox", None).await.1[0]["reason"], "assigned");
+    w.as_person("bo", "PUT", at, Some(json!({ "level": "all" }))).await;
+    w.as_person("ana", "POST", &format!("/v1/code/changes/{cid}/comments"), Some(json!({ "body": "still there?" }))).await;
+    let rows = w.as_person("bo", "GET", "/v1/code/inbox", None).await.1;
+    assert_eq!(rows[0]["reason"], "assigned", "{rows}");
+    // Its assignee is in its conversation, watching or not.
     assert_eq!(w.as_person("bo", "DELETE", at, None).await.1, json!({ "level": "participating" }));
+    w.as_person("bo", "POST", "/v1/code/inbox/done", Some(json!({ "ids": [rows[0]["id"].clone()] }))).await;
+    w.as_person("ana", "POST", &format!("/v1/code/changes/{cid}/comments"), Some(json!({ "body": "a reply" }))).await;
+    assert_eq!(w.as_person("bo", "GET", "/v1/code/inbox", None).await.1[0]["reason"], "reply");
 }
