@@ -59,7 +59,10 @@ fn tenth(f: fn()) {
 /// spilled as often, `n` times since `before` (`txn::TXN_SPILLS`). The one size that decides
 /// a table's layout in the last level: a spilled transaction's run stays in row blocks
 /// there, and rows that came through the memtable are rewritten by a compaction, into column
-/// blocks where those are on (agent 356's review).
+/// blocks where those are on (agent 356's review). An INSERT … SELECT into unique indexes
+/// empty as it starts writes through the sink past its first rows (`dml::FreshUnique`,
+/// cand/a356-30), at both sizes: its runs are linked into the last level in row blocks as a
+/// spilled run's are, and a sink's flush isn't a spill, so such a load counts fewer.
 fn spilled(before: usize, n: usize) {
     assert_eq!(pg_engine::txn::TXN_SPILLS.load(std::sync::atomic::Ordering::Relaxed) - before, n, "the load's spills");
 }
@@ -1781,7 +1784,8 @@ fn parallel_fetches_match_serial_inner() {
          INSERT INTO dim3 SELECT k, 'name ' || k FROM generate_series(0, 30) k",
     )
     .unwrap();
-    spilled(spills, 2);
+    // (big3's INSERT … SELECT writes through the sink: `spilled`.)
+    spilled(spills, 0);
     for t in ["big3", "dim3"] {
         s.query(&format!("VACUUM ANALYZE {t}")).unwrap();
     }
@@ -1872,7 +1876,8 @@ fn bitmap_quals_on_entries_inner() {
          DELETE FROM big4 WHERE id % 7 = 0",
     )
     .unwrap();
-    spilled(spills, 3);
+    // (big4's INSERT … SELECT writes through the sink: `spilled`.)
+    spilled(spills, 1);
     s.query("VACUUM ANALYZE big4").unwrap();
     let queries = [
         "SELECT count(*), sum(id) FROM big4 WHERE v BETWEEN 10 AND 30",
