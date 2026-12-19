@@ -35994,6 +35994,20 @@ part's processes each run once were not measured on PostgreSQL and are not count
 by the executor's shape they would be, as a plain Hash's input is. The cases above that vary on
 PostgreSQL itself stay the engine's one count.
 
+## Sorts under an OFFSET, a computed datum's header, IS DISTINCT FROM in the kernel (`cand/a362-50`, agent 362)
+
+Four small items bundled (the coordinator's "N3 + N4 a second candidate", the LIMIT + OFFSET left over from levers B to D, and the IS [NOT] DISTINCT FROM kernel item).
+- **N4: an OFFSET over a Sort** (`Sorted::skip`, `SortNode::skip_rows`; counter `SORT_SKIPPED`). The rows an OFFSET throws away are passed over in what the sort holds: in memory no value is dropped one by one and no stored row is made; through runs they are read off the merge as before, without the node's call a row.
+- **LIMIT n OFFSET m over a plain scan** (`ScanNode::skip_rows`). The unmade skip of lever D now runs under the scan's own bound (`ScanPlan::limit`, the LIMIT with its OFFSET): no row is passed over past it.
+- **N3: a one-column sort of a computed varlena** (`ExtSort::made_datum`, `nodes::column_made`; `SortNode::below`). tuplesort_putdatum copies a varlena an expression made with its four-byte header; one read from a formed tuple has the short one. So `SELECT u + 0 … ORDER BY 1` is Disk 280 kB where `SELECT u … ORDER BY 1` is 224, as 18.6's. The rule is agent 361's probes': the header only in a sort of one column, for a datum computed since a tuple was last formed (through projections that move it; not a scan's column, a join's, an aggregation's key, a materialized set's). Only a varlena that packs: not a fixed-length type by reference, not one stored plain.
+- **IS [NOT] DISTINCT FROM as a kernel term** (`kernel::is_distinct`). By IS NULL, AND / OR and the operator's own `=`: each operand a column or a constant, the `=` built in and strict, one the kernel compiles for a filter's own `a = b`. A filter with one was no kernel at all: a scan of column blocks made every row to test it. A user's `=` (bound as the operator's call since agent 361's `routine_eq`; the test checks its 15,000 rows), a record's, an array's stay on the row path.
+- **Measured** (BENCH.md, same heading): sorts under an OFFSET in memory -24% to -40%, through runs -1.3% to -1.7%; `LIMIT 5 OFFSET 500000` 451.6 -> 76.7 M; plain scans +0.04%, the 22 +0.02%, hashes equal.
+- **Tests.** `parallel_scan`: `a_sequential_scan_makes_its_projections_rows` (an OFFSET over a Sort: the rows after it and `SORT_SKIPPED`, in memory and through runs), `is_distinct_from_is_a_kernel_term` (chunks read for the built-in `=`, both forms, NULLs; none for a computed operand, a record's `=`, a user's `=`), the LIMIT + OFFSET count in the OFFSET test (12,344 rows skipped unmade); goldens `a362_datum_header` and `a362_offset_skip` (recorded from 18.6: Disk, rows, EXPLAIN ANALYZE's counts, FOR UPDATE under an OFFSET).
+- **Mutants.** Two, each fails its golden: an OFFSET over a sort held in memory passing one row too many (`a362_offset_skip`), a computed varlena counted with its short header (`a362_datum_header`: the Sort's Disk).
+- **Reviews.** Agent 351 the kernel hunk, agent 360 the `SortNode` lines and `column_made`'s plan shapes, agent 361's probes the N3 rule.
+- **Not run** (lean hand-in): quick-check, regress, isolation, pg_dump, the checked build; after the replay onto origin, `cargo check` only.
+- **Left.** Two Disk differences N3's golden leaves out: a mixed Append's rows (some arms computed, some not: 480 kB against 18.6's 416) and an aggregate's group key sorted alone (456 against 280: the key comes from the aggregation's own tuple). N2 redone (`wip/a362-51`).
+
 ## Numerics, N1: a merge packs a numeric sort key into its one number (`cand/a362-49`, agent 362)
 
 The coordinator's item of 2026-12-15 (agent 361's control: a Sort of 1,000,000 numerics). N1 of the numerics design alone. N2 as first written (rows with a numeric held as encoded bytes, `cand/a362-44`) was measured with it and withdrawn: 13% fewer instructions through runs, 19 to 24% more in memory.

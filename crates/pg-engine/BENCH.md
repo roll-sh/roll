@@ -9670,6 +9670,32 @@ read's path but its projection's open.
 
 `tools/crash-binary.py` on n11 (seed 1, 7 rounds): ok.
 
+## Sorts under an OFFSET, a computed datum's header, IS DISTINCT FROM in the kernel (2026-12-19, agent 362)
+
+`cand/a362-50` (HANDOFF, the section of the same name). Dist builds on origin `fa06709cce`: n92 its parent (N1 as first built: the candidate's own commits are the only difference), n90 the candidate; M user instructions a statement, 1,000,000 rows, workers off, a fresh server an arm, B N N B; no measurement overlapped a train.
+
+| statement | work_mem | n92 | n90 | |
+|---|---|---|---|---|
+| `SELECT id, k, r FROM s32 ORDER BY id OFFSET 999999` | 4MB | 2,221.3, 2,221.2 | 2,183.2, 2,183.2 | -1.71% |
+| `SELECT id, k, r FROM s32 ORDER BY id OFFSET 999999` | 256MB | 2,110.1, 2,110.2 | 1,579.9, 1,579.9 | -25.13% |
+| `SELECT id, k, r FROM s32 ORDER BY r, id OFFSET 999999` | 4MB | 2,403.4, 2,403.3 | 2,365.3, 2,365.3 | -1.58% |
+| `SELECT id, k, r FROM s32 ORDER BY r, id OFFSET 999999` | 256MB | 2,186.2, 2,186.2 | 1,655.9, 1,656.0 | -24.25% |
+| `SELECT id, r FROM sw ORDER BY r, id OFFSET 999999` (two of twelve columns) | 4MB | 3,079.2, 3,087.1 | 3,038.2, 3,046.1 | -1.33% |
+| `SELECT id, r FROM sw ORDER BY r, id OFFSET 999999` (two of twelve columns) | 256MB | 2,261.5, 2,261.5 | 2,213.5, 2,213.5 | -2.12% |
+| `SELECT * FROM a361n_t ORDER BY id OFFSET 999999` | 4MB | 2,883.5, 2,883.5 | 2,845.5, 2,845.4 | -1.32% |
+| `SELECT * FROM a361n_t ORDER BY id OFFSET 999999` | 256MB | 2,590.2, 2,590.2 | 1,559.0, 1,559.0 | -39.81% |
+| `SELECT m FROM a361n_t ORDER BY 1 OFFSET 999999` | 4MB | 4,819.4, 4,819.2 | 4,814.8, 4,814.9 | -0.09% |
+| `SELECT m FROM a361n_t ORDER BY 1 OFFSET 999999` | 256MB | 3,468.5, 3,468.5 | 3,450.5, 3,450.5 | -0.52% |
+| `SELECT n FROM a361n_t ORDER BY 1 OFFSET 999999` | 4MB | 3,939.2, 3,937.9 | 3,933.5, 3,934.6 | -0.11% |
+| `SELECT n FROM a361n_t ORDER BY 1 OFFSET 999999` | 256MB | 2,528.0, 2,527.8 | 2,510.0, 2,510.0 | -0.71% |
+| `SELECT id, k FROM a361g_t LIMIT 5 OFFSET 500000` | - | 451.6, 451.6 | 76.7, 76.7 | -83.01% |
+| `SELECT k FROM a361g_t OFFSET 999999` | - | 152.5, 152.5 | 152.6, 152.6 | +0.04% |
+| `SELECT * FROM a361g_t OFFSET 999999` | - | 152.5, 152.5 | 152.6, 152.6 | +0.04% |
+| `SELECT k FROM a361g_t WHERE k >= 0 OFFSET 999999` | - | 2,217.1, 2,217.1 | 2,217.1, 2,217.1 | +0.00% |
+
+TPC-H's 22 (SF1, two runs a query an arm, B N N B): +0.016% in all, every query's hash equal, no query past 0.2%.
+EXPLAIN ANALYZE's Sort Method, Memory and Disk of every sort cell: the same in both arms.
+
 ## Numerics, N1 (2026-12-19, agent 362)
 
 `cand/a362-49` (HANDOFF, "Numerics, N1"). Dist builds on origin `fa06709cce`: b88 the base, n93 N1; M user instructions a statement, 1,000,000 rows, workers off, a fresh server an arm, B N N B; no measurement overlapped a train.
