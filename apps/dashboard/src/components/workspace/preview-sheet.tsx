@@ -78,6 +78,7 @@ const KIND_NAME: Record<PreviewKind, string> = {
   queue: "Queue",
   tasks: "Tasks",
   search: "Search",
+  neon: "Neon",
 };
 
 const small =
