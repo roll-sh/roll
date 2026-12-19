@@ -9719,6 +9719,44 @@ read's path but its projection's open.
 
 `tools/crash-binary.py` on n11 (seed 1, 7 rounds): ok.
 
+## A sorted UNION's rows off its Sorts without the wrappers (2026-12-19, agent 362)
+
+`cand/a362-54` (HANDOFF, the section of the same name). Dist builds on origin `93c8803d29`: n99 the base, n102 the candidate; M user instructions a statement (`SELECT … UNION SELECT … ORDER BY` every column, OFFSET past the end), workers off, a fresh server an arm, B N N B; no measurement overlapped a train.
+
+| the UNION | work_mem | n99 | n102 | |
+|---|---|---|---|---|
+| ints, 1,200,000 rows of 1,000,000 values | 4MB | 5,327.3, 5,327.7 | 5,213.1, 5,201.3 | -2.26% |
+| ints, 1,200,000 rows of 1,000,000 values | 256MB | 3,839.4, 3,839.5 | 3,715.3, 3,716.8 | -3.21% |
+| text, 1,200,000 rows of 1,000,000 values | 4MB | 8,084.9, 8,089.0 | 7,957.9, 7,961.7 | -1.57% |
+| text, 1,200,000 rows of 1,000,000 values | 256MB | 5,638.0, 5,637.7 | 5,513.6, 5,517.5 | -2.17% |
+| ints, 2,000,000 rows of 1,000,000 values | 4MB | 6,341.6, 6,343.0 | 6,211.2, 6,215.8 | -2.03% |
+| ints, 2,000,000 rows of 1,000,000 values | 256MB | 3,965.8, 3,965.9 | 3,841.8, 3,921.4 | -2.12% |
+| two int columns, 2,000,000 rows of 1,000,000 values | 4MB | 7,758.5, 7,755.3 | 7,637.5, 7,783.3 | -0.60% |
+| two int columns, 2,000,000 rows of 1,000,000 values | 256MB | 4,699.0, 4,708.4 | 4,576.9, 4,576.9 | -2.70% |
+| ints, 2,000,000 rows of 60 values | 4MB | 2,718.1, 2,717.9 | 2,717.9, 2,718.2 | +0.00% |
+| ints, 2,000,000 rows of 60 values | 256MB | 2,793.3, 2,793.1 | 2,793.0, 2,793.3 | +0.00% |
+| ints, 2,000,000 rows of 300,000 values | 4MB | 4,549.4, 4,564.0 | 4,526.2, 4,526.2 | -0.67% |
+| ints, 2,000,000 rows of 300,000 values | 256MB | 3,532.6, 3,534.5 | 3,497.3, 3,497.3 | -1.03% |
+| numerics, 2,000,000 rows of 60 values at three scales (agent 361's control) | 4MB | 12,585.6, 12,587.9 | 12,279.7, 12,286.5 | -2.41% |
+| numerics, 2,000,000 rows of 60 values at three scales (agent 361's control) | 256MB | 9,857.6, 9,857.5 | 9,551.4, 9,551.3 | -3.11% |
+| numerics, 1,200,000 rows of 1,000,000 values | 4MB | 8,165.0, 8,163.9 | 7,978.1, 7,977.8 | -2.28% |
+| numerics, 1,200,000 rows of 1,000,000 values | 256MB | 6,418.2, 6,418.2 | 6,230.6, 6,230.6 | -2.92% |
+
+The two-column cell at 4MB reads 7,638 or 7,783 M in the candidate (two levels, as in earlier holds of this cell in either arm); ints of 1,000,000 values at 256MB 3,842 and 3,921.
+TPC-H's 22 (SF1, two runs a query an arm, B N N B): -0.047% in all, every query's hash equal; q10 -0.25%, q13 -0.58% (q13's two levels), no other past 0.2%.
+
+The larger lever, parked (HANDOFF, Left): n100 = `wip/a362-52` against the same n99, the same day:
+
+| the UNION | 4MB | 256MB |
+|---|---|---|
+| ints, 1,200,000 rows of 1,000,000 values | -31.7% | -15.2% |
+| text, the same | -29.6% | -5.3% |
+| ints, 2,000,000 rows of 1,000,000 values | -19.7% | -1.2% |
+| two int columns, 2,000,000 rows of 1,000,000 values | +4.9% | -0.6% |
+| ints, 2,000,000 rows of 60 values | -6.8% | -9.3% |
+| ints, 2,000,000 rows of 300,000 values | +21.6% | +26.9% |
+| the numeric forms | -2.3% to -2.5% | -3.0% to -3.2% |
+
 ## Numerics, N2 (2026-12-19, agent 362)
 
 `cand/a362-51` (HANDOFF, "Numerics, N2"). Dist builds on `7be86cb527` (origin `659f70827d` with `cand/a362-50`, as it then landed): n96 the base, n98 N2; M user instructions a statement, 1,000,000 rows, workers off, a fresh server an arm, B N N B; no measurement overlapped a train.
