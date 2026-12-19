@@ -79,7 +79,7 @@ fn leaves<'p>(
 /// UNION ALL may merge them.
 pub fn plan_ordered_append(ctx: &ExecCtx, plan: &mut Plan) {
     let planner = Planner::new(ctx);
-    let (sort, lim) = match plan {
+    let (sort, lim) = match &mut *plan {
         Plan::Limit { input, limit, offset, .. } => {
             let lim = Some((limit_est(limit, true), limit_est(offset, false)));
             (take(input), lim)
@@ -89,6 +89,20 @@ pub fn plan_ordered_append(ctx: &ExecCtx, plan: &mut Plan) {
     if let Plan::Sort { input, .. } = sort {
         let w = crate::sql::binder::plan_width(input);
         planner.merge_append(sort, &vec![true; w], lim);
+    }
+    // A non-ALL set operation (or the ORDER BY over one): its arms read in an index's order
+    // where its sorted form over them costs less (`Planner::setop_arms_in_order`).
+    let level: &mut Plan = match plan {
+        Plan::Limit { input, .. } => take(input),
+        other => other,
+    };
+    let over_setop = match &*level {
+        Plan::SetOp { all: false, .. } => true,
+        Plan::Sort { input, .. } => matches!(&**input, Plan::SetOp { all: false, .. }),
+        _ => false,
+    };
+    if over_setop {
+        planner.setop_arms_in_order(level);
     }
 }
 

@@ -6258,16 +6258,6 @@ impl Planner<'_, '_> {
             }
             _ => {}
         }
-        // A non-ALL set operation (or the ORDER BY over one): its arms read in an index's
-        // order where its sorted form then costs less, `setop_arms_in_order`.
-        let over_setop = match &*p {
-            Plan::SetOp { all: false, .. } => true,
-            Plan::Sort { input, .. } => matches!(&**input, Plan::SetOp { all: false, .. }),
-            _ => false,
-        };
-        if over_setop {
-            self.setop_arms_in_order(p);
-        }
         // A WHERE clause over a join made partitionwise: each child join's own.
         if let Plan::Filter { input, pred } = p
             && let Plan::Append { inputs, inh: None, pw: Some(id), .. } = &**input
@@ -6333,12 +6323,12 @@ impl Planner<'_, '_> {
                 changed |= self.order_setop_arms(take(arm));
                 continue;
             }
-            // A scan through projections of its columns, not read in an index's order yet.
+            // A sequential scan through projections of its columns.
             let mut q: &Plan = arm;
             let scan = loop {
                 match q {
                     Plan::Project { input, exprs } if exprs.iter().all(|e| matches!(e, Expr::Col(..))) => q = input,
-                    Plan::Scan(s) => break !matches!(s.access, Access::Index { ordered: true, .. }),
+                    Plan::Scan(s) => break matches!(s.access, Access::Seq) && s.index.is_none(),
                     _ => break false,
                 }
             };
@@ -6350,7 +6340,23 @@ impl Planner<'_, '_> {
                 .enumerate()
                 .map(|(i, t)| SortKey { expr: Expr::Col(i, t.clone()), desc: false, nulls_first: false, using: None })
                 .collect();
-            let mut tmp = Plan::Sort { input: arm.clone(), keys };
+            // (The arm was planned with its level: its scan's path chosen again, for the order.)
+            let mut fresh = (**arm).clone();
+            let mut q = &mut fresh;
+            loop {
+                match q {
+                    Plan::Project { input, .. } => q = take(input),
+                    Plan::Scan(s) => {
+                        let mut again = unchosen(s, s.filter.clone());
+                        again.written = s.written.clone();
+                        again.access = Access::Unplanned;
+                        **s = again;
+                        break;
+                    }
+                    _ => break,
+                }
+            }
+            let mut tmp = Plan::Sort { input: Arc::new(fresh), keys };
             if self.ordered_scan(&mut tmp, &vec![true; types.len()], None) && !matches!(tmp, Plan::Sort { .. }) {
                 *arm = Arc::new(tmp);
                 changed = true;
