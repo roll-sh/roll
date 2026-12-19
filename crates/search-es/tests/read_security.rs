@@ -3376,12 +3376,13 @@ async fn send(c: &Cluster, method: &str, uri: &str, body: &str, who: &Sender) ->
     (r.status, String::from_utf8_lossy(&r.body).into_owned())
 }
 
-/// An answer without what differs between two runs of one request (`took`, a context's id),
-/// and with the loopback's `loop:items` as the local `items`.
+/// An answer without what differs between two runs of one request (`took`, a context's id) or
+/// says only that a remote was named (`_clusters`), and with the loopback's `loop:items` as the
+/// local `items`.
 fn settled(text: &str) -> String {
     fn walk(v: Value) -> Value {
         match v {
-            Value::Obj(m) => Value::Obj(m.into_iter().filter(|(k, _)| !matches!(k.as_str(), "took" | "_scroll_id" | "pit_id" | "id")).map(|(k, v)| (k, walk(v))).collect()),
+            Value::Obj(m) => Value::Obj(m.into_iter().filter(|(k, _)| !matches!(k.as_str(), "took" | "_scroll_id" | "pit_id" | "id" | "_clusters")).map(|(k, v)| (k, walk(v))).collect()),
             Value::Arr(a) => Value::Arr(a.into_iter().map(walk).collect()),
             Value::Str(s) => Value::Str(s.replace("loop:items", "items")),
             other => other,
@@ -3407,7 +3408,9 @@ async fn reads_of(c: &Cluster, index: &str, who: &Sender) -> Vec<(String, u16, S
         ("a vector tile", "GET", "_mvt/loc/0/0/0", ""),
     ] {
         let (s, text) = send(c, m, &format!("/{index}/{path}"), body, who).await;
-        out.push((what.to_string(), s, settled(&text)));
+        // A tile is bytes, with its own timings: its hits are counted by the index name each holds.
+        let answer = if path.starts_with("_mvt") && s == 200 { format!("{} hits in the tile", text.matches("items").count()) } else { settled(&text) };
+        out.push((what.to_string(), s, answer));
     }
     // A scroll: its first page, then the next by its id.
     let (s, first) = send(c, "POST", &format!("/{index}/_search?scroll=1m"), r#"{"size":1,"sort":[{"n":"asc"}]}"#, who).await;
@@ -3520,7 +3523,9 @@ async fn a_loopback_remote_reads_exactly_as_the_local_request() {
         }
         let terms = count(&looped, "terms enum").1;
         match *reader {
-            "a wildcard, a reader of one index" | "a wildcard and an exclusion" if terms.contains("u9") || !terms.contains("t1") => failures.push(format!("{reader}: terms through the loopback {terms}")),
+            // (`_terms_enum` narrows no wildcard: a reader of one index is refused `it*` on
+            // both names, which the comparison above holds.)
+            "a wildcard and an exclusion" if terms.contains("u9") || !terms.contains("t1") => failures.push(format!("{reader}: terms through the loopback {terms}")),
             "a wildcard, a reader of both" if !terms.contains("u9") => failures.push(format!("{reader}: terms through the loopback {terms}")),
             _ => {}
         }
