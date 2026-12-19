@@ -342,9 +342,6 @@ pub(crate) fn prompt_block(plan: &Plan) -> String {
     )
 }
 
-/// What marks a failed check's turn's grant as holding outside text.
-const CHECK_OUTPUT: &str = "a failed check's output, which another writer's push may have made";
-
 /// After the turn's token and its marks exist: mint the turn's grant, with the token's marks and
 /// the earlier turns' approvals it takes over, and the platform server for `bot.start`. `None`
 /// when it couldn't be made (the turn runs with roll code alone; the bot finds no platform tools).
@@ -353,10 +350,9 @@ pub(crate) async fn start(code: &Arc<Code>, plan: &Plan, bot: &BotRow, t: &super
     let p = code.platform.get()?;
     // A dispatch tried again mints again, and the last try's grant stays until the turn ends: its
     // `bot.start` may have reached the home after all (a timeout), and the provider holds it.
+    // An unattended turn's message (a failed check's output too, which another writer's push may
+    // have made) marked its token untrusted as it started (`turn::dispatch`): every change asks.
     let (untrusted, private) = crate::mcp_flow::token_marks(code, token);
-    // A failed check's turn reads the check's output, which another writer's push may have made:
-    // outside text from its start, so every change asks (§5.14).
-    let untrusted = untrusted.or_else(|| (t.origin == "check").then(|| (crate::db::now_ms(), CHECK_OUTPUT.to_string())));
     let projects: Option<Vec<String>> = plan.projects.as_ref().map(|l| l.iter().map(|(id, _)| id.clone()).collect());
     // Only rules here: a routine's standing approvals are the grant's own, never rules
     // (feat/bots-unattended-routines, §5.12), so the narrowing after outside text leaves them be.

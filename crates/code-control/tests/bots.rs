@@ -4857,19 +4857,20 @@ async fn an_admins_ask_works_for_them_on_rolls_platform() {
     w.report_as("rev", &ana_rev, &token, "Looked.").await;
     home.finish(&thread, 3, "completed");
 
-    // A turn is never wider than what asked it: Ana asks in person, then with a token of hers
-    // (an MCP client's): its words don't steer the turn she's in; its own turn is minted within it.
-    // Bo, an admin, the same; Ana's roll code token reaches roll code alone, no platform.
-    let (s, t) = w.as_person("ana", "POST", &chat("fix"), Some(json!({ "message": "Tidy the cache", "key": "w1" }))).await;
+    // A turn is never wider than what asked it: Ana asks with a wide token of hers, then with a
+    // narrow one (an MCP client's): its words don't steer the wider turn; its own turn is minted
+    // within it. Bo, an admin, the same; Ana's roll code token reaches roll code alone.
+    let token_of = |id: &str| roll_auth::Grant { id: id.to_string().into(), name: id.to_string().into(), kind: roll_auth::GrantKind::Token, scope: Default::default(), user: Some("usr_ana".into()), ask_otherwise: false, consented: false };
+    let (s, t) = w.signed_in_with(Some(("ana", false)), None, "POST", &chat("fix"), Some(json!({ "message": "Tidy the cache", "key": "w1" })), Some((token_of("tok_wide"), None))).await;
     assert_eq!(s, StatusCode::CREATED, "{t}");
-    assert_eq!(minted(&start_cmd(&home, "fix", 3).await).within, None, "in person");
+    assert_eq!(minted(&start_cmd(&home, "fix", 3).await).within.as_deref(), Some("tok_wide"));
     w.chat_with_until("ana", "fix", "her turn running", |v| v["turns"].as_array().is_some_and(|l| l.iter().any(|x| x["id"] == t["id"] && x["state"] == "running"))).await;
-    let (s, narrow) = w.with_token("ana", "POST", &chat("fix"), json!({ "message": "And drop the old one", "key": "w2" }), None).await;
-    assert!(s.is_success() && narrow["id"] != t["id"], "a token's words don't steer a turn asked in person: {narrow}");
+    let (s, narrow) = w.signed_in_with(Some(("ana", false)), None, "POST", &chat("fix"), Some(json!({ "message": "And drop the old one", "key": "w2" })), Some((token_of("tok_ana"), None))).await;
+    assert!(s.is_success() && narrow["id"] != t["id"], "a narrow token's words don't steer a wider turn: {narrow}");
     let (thread, _, token) = home.start_of("fix", 3).await;
     w.report_as("fix", t["session"].as_str().unwrap(), &token, "Tidied.").await;
     home.finish(&thread, 1, "completed");
-    assert_eq!(minted(&start_cmd(&home, "fix", 4).await).within.as_deref(), Some("tok_ana"), "within her token");
+    assert_eq!(minted(&start_cmd(&home, "fix", 4).await).within.as_deref(), Some("tok_ana"), "within her narrow token");
     let (_, _, token) = home.start_of("fix", 4).await;
     w.report_as("fix", t["session"].as_str().unwrap(), &token, "Dropped.").await;
     home.finish(&thread, 2, "completed");
