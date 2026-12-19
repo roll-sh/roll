@@ -28124,6 +28124,36 @@ expectation's relpartbound) and the three sqlbody goldens above; fixed as descri
 - New suites: Knex 3.3.0 (523, identical) and TypeORM 1.1.2 (3,078: 12 differ, all pgvector
   tests that fail on the reference image, which lacks the extension) are in `compat.sh`'s list.
 
+## A user routine's `=` under IS DISTINCT FROM, NULLIF and IN; and a parked change (agent 361)
+
+cand/a361-46, `sql/binder/expr.rs` (`routine_eq`, `datum_is_null`; `distinct`, NULLIF, `in_list`). Found by
+agent 362. PostgreSQL 18.6 resolves `=` by name for a DistinctExpr, a NullIfExpr and an IN list and calls a
+user-defined operator; where that operator's function is a SQL or PL/pgSQL routine roll has no function to
+call per value, and compared by the type's built-in `=` (a composite's record comparison): `p IS NOT DISTINCT
+FROM ROW(2, 0)::t` 0 rows for 18.6's 500, `p IN (..)` 0 for 1,000, a join ON it 5 for 2,001. Those constructs
+are now bound as the operator's call with their own NULL rules written out (both NULL: not distinct; one:
+distinct; NULLIF of a NULL: its first value), the NULL tests on the value itself, not a row's fields. Not
+where a side is volatile (it would be evaluated twice), nor IS DISTINCT FROM of two constants (two ROW
+constructors compare field by field in 18.6, and are constants here by then). Golden
+`a361_user_eq_constructs` (18.6, rows); no other golden moved; two mutants
+fail it (the operator not found: the built-in again; the NULL test on a row's fields: a row of NULL
+fields counted as a NULL). Not measured: a binding, for types with such an
+operator only.
+**Left.** EXPLAIN shows the written-out CASE where 18.6 shows `p IS DISTINCT FROM ..` / `NULLIF(..)` /
+`= ANY ('{..}'::t[])`, and a PL/pgSQL operator's call as `f(a, b)` for `(a = b)`; `'(1,2)'::t IS DISTINCT
+FROM '(1,3)'::t` (two literals, not ROW constructors) still compares by the built-in.
+
+**Parked: a sorted set operation's arms read in an index's order** (patch
+`~/.cache/a361/patches/a361-45-setop-index-arms.patch` on 64efc2de66, branch `wip/a361`). 18.6 feeds SetOp
+Intersect / Except and a UNION's Merge Append from Index Only Scans; roll sorts a Seq Scan for every arm (7
+of 8 probe plans differ in shape, `~/.cache/a361/io1.sql`). Built, with every gate green (golden from 18.6,
+both golden suites, three mutants, agent 360's review of nodes.rs) and plans and costs equal to 18.6's, and
+not landed: over 1,000,000 indexed ints it costs 54 to 99% more instructions (INTERSECT 3,679 -> 6,292 M,
+UNION under ORDER BY 3,890 -> 7,731 M; lane c, foreign load 5.2 cores) for 21 to 245 MB less memory. The
+cause is the scan, not the set operation: an ordered full-range Index Only Scan costs 3,006 M instructions
+for the Seq Scan's 1,561 M, about 3.5 times 18.6's time (agent 356's item in the gap log). To replay when
+that is down: the arm's second planning must be a non-counting one (`Planner::rederiving`).
+
 ## A grouping's or DISTINCT's key served by an index's expression or collated-column order (agent 361)
 
 cand/a361-44, `sql/paths.rs` `hinted_scan`, `sql/explain.rs` (the Project arm, the grouping). Agent 351's
