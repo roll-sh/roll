@@ -1503,13 +1503,17 @@ async fn ask(AxState(e): S, Path(id): Path<String>, who: Option<axum::Extension<
 /// product's resource, so the grant must be allowed roll code's own route for it too. rolld's gate
 /// decides that as it would the grant's own request there ([`Engine::grant_writes_code`]:
 /// roll-access, the one evaluator), never rules matched here, so previews and roll code can't
-/// disagree about who writes a repo. No grant is the operator or a person's session (`members`
-/// took its grant off): what's posted as a person, roll code asks of the person. `doing`: what,
-/// for the 403.
+/// disagree about who writes a repo. A person's session (`scoped` took its grant off: its rules
+/// hold their projects' products, never roll code) asks roll code whether the person writes it
+/// ([`Engine::person_writes_code`], roll code's own rule for them); only the operator, with
+/// neither, isn't asked. `doing`: what, for the 403.
 async fn writes_code(e: &Engine, row: &crate::store::Row, ext: &axum::http::Extensions, what: CodeWrite, doing: &str) -> crate::Result<()> {
-    let Some(grant) = roll_auth::Grant::on(ext) else { return Ok(()) };
-    let agent = ext.get::<roll_auth::AgentCall>().is_some();
-    if !e.grant_writes_code(row, &grant.id, agent, what).await {
+    let writes = match (roll_auth::Grant::on(ext), ext.get::<roll_auth::SignedIn>()) {
+        (Some(grant), _) => e.grant_writes_code(row, &grant.id, ext.get::<roll_auth::AgentCall>().is_some(), what).await,
+        (None, Some(person)) => e.person_writes_code(row, person, what).await?,
+        (None, None) => true,
+    };
+    if !writes {
         return Err(Error::Forbidden(format!("{doing} writes {}'s code: this grant doesn't", row.repo)));
     }
     Ok(())

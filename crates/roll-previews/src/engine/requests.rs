@@ -609,6 +609,15 @@ impl Engine {
         gate.may(grant, agent, "POST", &path).await
     }
 
+    /// [`Engine::grant_writes_code`] for a signed-in person on their session (no grant of theirs
+    /// decides a write into roll code): whether `person` may make roll code's own route for
+    /// `what` on preview `r`'s change themselves, as roll code decides it for them now
+    /// ([`crate::ports::Source::person_writes`]). A preview of no change writes nothing there.
+    pub async fn person_writes_code(&self, r: &Row, person: &roll_auth::SignedIn, what: CodeWrite) -> Result<bool> {
+        let Some(change) = r.change_id.as_deref() else { return Ok(true) };
+        self.source.person_writes(change, person, what).await.map_err(|e| Error::Internal(format!("{e:#}")))
+    }
+
     /// `POST …/{id}/notes/{note}/work`: the note made a work item on its change's repo (roll
     /// code's issues, which an agent can claim; Vercel Comments' "Create issue"), labelled
     /// `preview-feedback`, its words as they are (a guest's marked as someone's outside the team,
@@ -3194,7 +3203,7 @@ mod tests {
 
 
 /// What a previews route writes into roll code for its caller, named by roll code's own route
-/// for it ([`Engine::grant_writes_code`]).
+/// for it ([`Engine::grant_writes_code`], [`Engine::person_writes_code`]).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum CodeWrite {
     /// A comment on the preview's change (asking a bot): `POST /v1/code/changes/{id}/comments`.
