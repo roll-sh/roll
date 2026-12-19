@@ -31890,6 +31890,24 @@ relabeled to the base type and shown so (`(ARRAY[(1)::d, (2)::d])::integer[]`, `
 golden gains 361's cases (a constraint-less domain under EXPLAIN, `= ANY` over a primary key, both InitPlan shapes).
 Mutant: no constant fold fails it.
 
+## Static types where 18.6 keeps them (agent 352)
+
+Correctness, off the hot path; no cells. cand/a352-50, from 361's notes. (1) `pg_typeof(a)` of a LATERAL subquery's
+column read `unknown` over a join the planner reordered (`FROM t, t2, LATERAL (SELECT t.x AS a OFFSET 0) l`): the
+projection putting the reordered join's columns back in order had that column Unknown, and the executor's
+`merge_moves` fused the query's projection through it with `agg::through_projection`, which took the inner column whole.
+A column put through now keeps the outer one's type (as `lift::subst` does). EXPLAIN never showed it: an instrumented
+plan isn't merged. (2) A function scan's composite columns (`json_populate_record(NULL::ct, ...)`) are of the domains
+the composite declares its fields as (`row_field_domains`, `bind_range_function`). (3) pg_prepared_statements'
+result_types name a column's domain (`PlanUses.cols` keeps `OutCol.domain`; RevalidateCachedQuery compares it as
+18.6's tuple descriptor does). (4) In a plan, a constant coerced to a domain without constraints shows as the domain's
+constant, `ARRAY['1'::d, (y)::d]` (agent 361's note on a352-49b). Golden `a352_static_types` (18.6). Mutants: the merge
+taking the inner type, no composite field domains: each fails it.
+
+**Left.** A domain-typed column under an operator: 18.6's EXPLAIN / pg_get_viewdef show its relabel to the base type,
+`(t.dd)::integer = 1`, roll `t.dd = 1` (every filter on a domain column). A parameter inferred from a domain column
+(`INSERT ... VALUES ($1)` into one): 18.6's parameter_types name the domain, roll's the base type.
+
 ## A LOCK waiting behind CREATE INDEX CONCURRENTLY holds a snapshot (agent 352)
 
 A correctness item off the hot path (a lock wait); no cells. cand/a352-38. In 18.6, a LOCK with no snapshot holds the
