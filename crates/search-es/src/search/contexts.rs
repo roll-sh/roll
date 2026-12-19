@@ -46,8 +46,9 @@ pub struct SearchContext {
     pub created_ms: i64,
     /// The keep alive it was opened with (ms).
     pub keep_alive_ms: i64,
-    /// Who opened it ([`owner_of`]): anyone else finds no such context, as Elasticsearch's
-    /// `SecuritySearchOperationListener` answers.
+    /// Who opened it ([`owner_of`]): anyone else finds no such scroll, as Elasticsearch's
+    /// `SecuritySearchOperationListener` answers. A point in time is found by whom
+    /// [`with_pit`] says.
     pub owner: String,
     /// What its searchers are charged to the `request` breaker, given back when it goes (set
     /// when it opens).
@@ -107,6 +108,33 @@ pub(crate) fn owner_of(ctx: &Ctx) -> String {
         }
         crate::xpack::security::AuthKind::OpenSearch(id) if id.link.is_some() => format!("link:{}", id.link.as_ref().map(|l| l.owner.as_str()).unwrap_or_default()),
         _ => format!("user:{}:{}:{}", p.realm_type, p.realm_name, p.username),
+    }
+}
+
+/// Runs `f` on the point in time `id` that `ctx`'s caller may search (extending its expiry by
+/// `keep_alive`): `None` when it finds none.
+///
+/// Neither reference keeps an owner for a point in time (a scroll has one): whoever holds the
+/// id searches it, each search authorized on the indices it holds and restricted by its own
+/// caller's role queries and field security, as [`pit_targets`] and
+/// `xpack::security::authorize_pit` do here (Elasticsearch 9.5.5 and OpenSearch 3.9.0 alike).
+/// So a user, an API key and roll's per-index route (its scope is what the authorization
+/// asks) find anyone's. A browser key and a key derived from another find only what they
+/// opened: what one of a parent's derived keys keeps is never another's
+/// (`xpack::security::derived::DerivedAuth::id`). So does a linked cluster's request.
+/// Closing one stays its opener's for everyone.
+pub(crate) fn with_pit<R>(ctx: &Ctx, id: &str, keep_alive: Option<Duration>, f: impl FnOnce(&mut SearchContext) -> R) -> Option<R> {
+    use crate::xpack::security::AuthKind;
+    let p = crate::xpack::security::principal(ctx);
+    let own_only = crate::xpack::security::browser::policy(ctx).is_some()
+        || match &p.kind {
+            AuthKind::ApiKey(a) => a.derived.is_some() || a.remote.is_some(),
+            AuthKind::OpenSearch(id) => id.link.is_some(),
+            _ => false,
+        };
+    match own_only {
+        true => ctx.cluster.contexts.with(id, &owner_of(ctx), keep_alive, f),
+        false => ctx.cluster.contexts.with_any_pit(id, keep_alive, f),
     }
 }
 
@@ -288,9 +316,19 @@ impl Contexts {
 
     /// Runs `f` on a live context of `owner`'s (extending its expiry by `keep_alive`).
     pub fn with<R>(&self, id: &str, owner: &str, keep_alive: Option<Duration>, f: impl FnOnce(&mut SearchContext) -> R) -> Option<R> {
+        self.find(id, |c| c.owner == owner, keep_alive, f)
+    }
+
+    /// Runs `f` on a live point in time, whoever opened it (extending its expiry by
+    /// `keep_alive`): never on a scroll, which is its opener's alone.
+    fn with_any_pit<R>(&self, id: &str, keep_alive: Option<Duration>, f: impl FnOnce(&mut SearchContext) -> R) -> Option<R> {
+        self.find(id, |c| c.pit, keep_alive, f)
+    }
+
+    fn find<R>(&self, id: &str, wanted: impl Fn(&SearchContext) -> bool, keep_alive: Option<Duration>, f: impl FnOnce(&mut SearchContext) -> R) -> Option<R> {
         self.purge();
         let mut g = self.map.lock();
-        let c = g.get_mut(id).filter(|c| c.owner == owner)?;
+        let c = g.get_mut(id).filter(|c| wanted(c))?;
         if let Some(k) = keep_alive {
             c.expires = Instant::now() + k;
         }
@@ -641,8 +679,21 @@ pub(crate) fn open_pit_for(ctx: &Ctx, mut req: SearchRequest, ka: Duration, inde
             let table = t.table();
             let qctx = super::query::QueryCtx::new(ctx.cluster, &st, &t.idx, &table, &searcher, ctx.now_ms, t.reader()).in_remote(t.remote());
             let q = qctx.to_filter(f).map_err(|e| super::query::shard_exception(&t.idx, e))?;
-            // Counted over the documents the opener may read: a skip says nothing of the ones
-            // hidden from it (document level security, a filtered alias that bounds it).
+            // On the Elasticsearch dialect a shard is left out as Elasticsearch leaves it out:
+            // when the filter rewrites to match nothing on it, a role query or not
+            // (`field_caps::rewrites_to_none`). A shard a term matches no document of stays.
+            let security = crate::xpack::security::dls::ReadSecurity::of(ctx);
+            let bound = security.as_ref().is_some_and(|s| s.own_rule_hides(crate::xpack::security::dls::READ, &t.idx.name));
+            if ctx.cluster.dialect == crate::cluster::Dialect::Elasticsearch && !bound {
+                let hides_documents = security.as_ref().is_some_and(|s| s.role_queries(crate::xpack::security::dls::READ, &t.idx.name));
+                if !crate::api::field_caps::rewrites_to_none(&qctx, f, hides_documents) {
+                    kept.push(t);
+                }
+                continue;
+            }
+            // Otherwise counted over the documents the opener may read: a skip says nothing of
+            // the ones hidden from it (a rule of roll's own, or the OpenSearch dialect's
+            // document level security).
             let q = match (&t.filter.security, t.filter.build(&qctx).map_err(|e| super::query::shard_exception(&t.idx, e))?) {
                 (Some(_), Some(own)) => super::query::arc(search_index::query::BooleanQuery::new().add(search_index::query::Occur::Filter, q).add(search_index::query::Occur::Filter, own)),
                 _ => q,
@@ -821,7 +872,7 @@ pub fn pit_targets(ctx: &Ctx, req: &SearchRequest, pit: &crate::search_source::P
         Some(k) => Some(check_keep_alive(ctx, *k)?),
         None => None,
     };
-    let Some(mut targets) = ctx.cluster.contexts.with(&pit.id, &owner_of(ctx), keep, |c| c.targets.clone()) else { return Err(missing(&pit.id)) };
+    let Some(mut targets) = with_pit(ctx, &pit.id, keep, |c| c.targets.clone()) else { return Err(missing(&pit.id)) };
     for t in targets.iter_mut() {
         t.filter.security = super::reader_documents(ctx.cluster, req, &t.idx.name)?;
         t.security = req.security.clone();

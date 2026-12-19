@@ -8,7 +8,7 @@
 //! timings are `ClusterConfig::for_tests` (twice as long on Postgres or DynamoDB).
 //!
 //! Covered: every kind of repo request through every node runs on the repo's owner (API, git
-//! push and clone, event streams, MCP); concurrent landings through every node land exactly
+//! push and clone, event streams, MCP, whose calls arrive there marked as MCP's); concurrent landings through every node land exactly
 //! once; a killed owner's repos move after its leases expire with nothing acknowledged lost, its
 //! merge-queue batch landing and its running review run again; a joining node takes repos over
 //! with no request failing; draining moves everything off a node; a rename keeps the owner; an
@@ -120,6 +120,9 @@ struct Node {
     accept: AbortHandle,
     conns: Arc<Mutex<Vec<AbortHandle>>>,
     dead: AtomicBool,
+    /// Every request another node forwarded here: its path, and whether it arrived as a call through
+    /// an MCP server (`roll_auth::mcp::through_mcp_server`).
+    hops: Arc<Mutex<Vec<(String, bool)>>>,
 }
 
 impl Node {
@@ -174,7 +177,18 @@ async fn start_node(env: &Env, id: &str, f: &(dyn Fn(&mut Config) + Send + Sync)
             Code::open(config, objects).unwrap()
         }
     };
-    let router = code_control::api::router(code.clone());
+    // As rolld mounts it: hops verified first (`accept_forwarded`, which puts a hop's signed MCP
+    // mark back), then what decides; here, a note of what arrived.
+    let hops: Arc<Mutex<Vec<(String, bool)>>> = Arc::default();
+    let seen = hops.clone();
+    let router = code_control::api::router(code.clone())
+        .layer(axum::middleware::from_fn(move |req: axum::extract::Request, next: axum::middleware::Next| {
+            if req.extensions().get::<roll_cluster::Forwarded>().is_some() {
+                seen.lock().push((req.uri().path().to_string(), roll_auth::mcp::through_mcp_server(req.extensions())));
+            }
+            next.run(req)
+        }))
+        .layer(axum::middleware::from_fn_with_state(code.cluster().expect("a cluster node").clone(), roll_cluster::accept_forwarded));
     // A server of our own (not axum::serve) so a kill can drop every open connection.
     let conns: Arc<Mutex<Vec<AbortHandle>>> = Arc::default();
     let c2 = conns.clone();
@@ -193,7 +207,7 @@ async fn start_node(env: &Env, id: &str, f: &(dyn Fn(&mut Config) + Send + Sync)
         }
     })
     .abort_handle();
-    Node { id: id.into(), code, url, _home: home, accept, conns, dead: AtomicBool::new(false) }
+    Node { id: id.into(), code, url, _home: home, accept, conns, dead: AtomicBool::new(false), hops }
 }
 
 struct Net {
@@ -421,7 +435,11 @@ async fn every_request_for_a_repo_runs_on_its_owner() {
     .await;
     reader.abort();
 
-    // MCP on a node that doesn't own the repo: its tool calls run on the owner.
+    // MCP on a node that doesn't own the repo: its tool calls run on the owner, and arrive there as
+    // calls through an MCP server (a forward's signed mark), where a plain request arrives unmarked.
+    let to_repo = |n: &Node| n.hops.lock().drain(..).filter(|(path, _)| path.starts_with(base)).map(|(_, mcp)| mcp).collect::<Vec<bool>>();
+    let plain = to_repo(&net.nodes[o]);
+    assert!(!plain.is_empty() && plain.iter().all(|m| !m), "{plain:?}");
     let mcp = |sid: Option<String>, body: Value| {
         let mut b = net.http.post(format!("{}/v1/code/mcp", net.nodes[q].url)).header("content-type", "application/json").header("accept", "application/json");
         if let Some(s) = sid {
@@ -442,6 +460,8 @@ async fn every_request_for_a_repo_runs_on_its_owner() {
     )
     .unwrap();
     assert!(r["result"]["isError"] != true, "{r}");
+    let marked = to_repo(&net.nodes[o]);
+    assert!(!marked.is_empty() && marked.iter().all(|m| *m), "{marked:?}");
 
     // A rename keeps the repo on the same owner (the lease is the repo id), and the old name keeps
     // working through any node: 301 on the API, followed by git.

@@ -200,6 +200,30 @@ describe("CodeChange: landing and the merge queue", () => {
     expect(api.enqueue).not.toHaveBeenCalled();
   });
 
+  it("reverts a landed pull request with a new one", async () => {
+    api.change.mockResolvedValue(change({ state: "landed", landed_as: "cs_landed0000" }));
+    api.revertChange.mockResolvedValue(change({ id: "chg_9", number: 9, title: 'Revert "Fix the login"' }));
+    const u = userEvent.setup();
+    render(
+      <MarkStateProvider>
+        <CodeChange fullName="acme/web" id="7" />
+      </MarkStateProvider>,
+    );
+    await u.click(await screen.findByRole("button", { name: "Revert" }));
+    await waitFor(() => expect(api.revertChange).toHaveBeenCalledWith("chg_1"));
+  });
+
+  it("assigns the pull request to its writer, and takes it off again", async () => {
+    api.info.mockResolvedValue(info({ caller: { kind: "owner", owner: "grace" } }));
+    api.updateChange.mockResolvedValue(change({ assignee: { kind: "person", id: "own_grace", name: "grace", display_name: "Grace" } }));
+    const { u } = await openChange();
+    await u.click(screen.getByRole("button", { name: "Assign to me" }));
+    await waitFor(() => expect(api.updateChange).toHaveBeenCalledWith("chg_1", { assignee: "grace" }));
+    api.change.mockResolvedValue(change({ assignee: { kind: "person", id: "own_grace", name: "grace", display_name: "Grace" } }));
+    await u.click(await screen.findByRole("button", { name: "Unassign grace" }));
+    await waitFor(() => expect(api.updateChange).toHaveBeenLastCalledWith("chg_1", { assignee: null }));
+  });
+
   it("squash and land: the toggle says so and the land request carries it", async () => {
     api.repo.mockResolvedValue(repo({ land_policy: "post_merge" }));
     api.landChange.mockResolvedValue({ status: "landed", changeset: "cs_landed0000", git_commit: null, ref: "main", generation: 4 });

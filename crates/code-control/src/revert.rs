@@ -118,6 +118,36 @@ impl Code {
         Ok(c)
     }
 
+    /// A landed pull request undone (GitHub's Revert button): a new pull request, `caller`'s, that
+    /// sets every file its commits touched back to its base's (`Store::revert_branch`, on its own
+    /// head, so landing it merges 3-way onto what landed since). Not landed: it's reviewed and
+    /// landed like any other. 409 unless it landed, `nothing_to_revert` when it changed nothing,
+    /// `revert_too_long` past what a revert reads.
+    pub async fn revert_change(&self, r: &RepoRow, caller: &Caller, c: &Change) -> Result<Change> {
+        if c.state != crate::model::ChangeState::Landed {
+            return Err(Error::Conflict(format!("change {} hasn't landed: close it instead", c.number)));
+        }
+        let head = self.store.resolve_or_404(&r.id, &c.head)?;
+        let base = self.store.resolve_or_404(&r.id, &c.base)?;
+        let title = c.title.trim();
+        let message = format!("Revert \"{title}\" (#{n})\n\nThis reverts pull request #{n}.\n", n = c.number);
+        let cs = match self.store.revert_branch(&r.id, &head, &base, self.signature(caller, None), message).await.map_err(Error::Internal)? {
+            Ok(cs) if cs == head => return Err(Error::Coded(409, "nothing_to_revert", format!("change {} changed nothing to revert", c.number))),
+            Ok(cs) => cs,
+            Err(_) => {
+                return Err(Error::Coded(409, "revert_too_long", format!("change {} has more than {} commits over its base to revert", c.number, code_store::REBASE_MAX)));
+            }
+        };
+        let input = json!({
+            "title": format!("Revert \"{title}\""),
+            "body": format!("Reverts #{}.", c.number),
+            "changeset": cs_id(&cs),
+        });
+        let made = self.create_change(r, caller, &input, None).await?;
+        info!(repo = %r.full_name(), change = made.number, reverts = c.number, "opened a revert of a pull request");
+        Ok(made)
+    }
+
     /// Land a revert the repo's way: directly (`post_merge`) or first in the queue (`queue`).
     pub async fn land_revert(&self, r: &RepoRow, c: &Change) -> Result<Value> {
         match r.land_policy {

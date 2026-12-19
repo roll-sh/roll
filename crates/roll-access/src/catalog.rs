@@ -212,8 +212,16 @@ pub enum Lands {
     /// The bot the path's `{owner}/{handle}` names, when the body sets what anyone reads of it
     /// (`roll_auth::mcp::PUBLIC_BOT_FIELDS`): public when the bot is (resolver `public-bot`).
     BotProfile,
+    /// The storage bucket the path's `{name}` names, when anyone may read it now (resolver
+    /// `public-bucket`: its `public` flag, a public policy or ACL; one roll can't check counts).
+    Bucket,
+    /// The change of the preview the path's `{id}` names (a comment or a work item on it): public
+    /// when its repo is (resolvers `preview-repo`, then `public-repo`).
+    Preview,
     /// Always somewhere anyone reads, or people outside roll: in words.
     Out(&'static str),
+    /// Outside roll when the body says so (where it sends, never its text): in words.
+    OutWhen(&'static str, Makes),
     /// Out of roll when the body says so: where, in words (an automation with a step that sends
     /// data out of roll, `roll_auth::mcp::automation_sends_out`). Only the body's targets and kinds
     /// are read, never its text.
@@ -428,6 +436,13 @@ fn search_remote(b: &Value) -> Vec<Lent> {
     b.get("cluster").and_then(Value::as_str).map(|p| Lent { kind: "search".into(), r#ref: p.into(), action: Action::Admin, folder: None, key: None }).into_iter().collect()
 }
 
+/// The roll Postgres project a search connector reads (`project`): `reveal` on it, since roll makes
+/// a role there that reads every table for the cluster. A body without one lends nothing, and
+/// search refuses it before anything is made.
+fn search_postgres_link(b: &Value) -> Vec<Lent> {
+    b.get("project").and_then(Value::as_str).map(|p| Lent { kind: "postgres".into(), r#ref: p.into(), action: Action::Reveal, folder: None, key: None }).into_iter().collect()
+}
+
 /// What an apps link's kind is, as a rule names it: its product and the resource kind its ids are.
 pub fn link_target(kind: &str) -> Option<(&'static str, &'static str)> {
     Some(match kind {
@@ -464,7 +479,7 @@ pub type Sources = Vec<(String, Option<String>)>;
 
 impl Row {
     pub fn needs_body(&self) -> bool {
-        self.publishes.is_some() || matches!(self.lands, Some(Lands::Subject | Lands::BotProfile | Lands::OutIf(_))) || self.admin_if_field.is_some() || self.project_in_body.is_some() || self.path_body.is_some() || matches!(self.env, EnvFrom::Body(_)) || matches!(self.act, Act::Body(_) | Act::Raw(_) | Act::Pinned(_)) || matches!(self.copies_from, Some(CopyFrom::Body(_) | CopyFrom::Each(_))) || matches!(self.lends, Some(Lend::Each(_)))
+        self.publishes.is_some() || matches!(self.lands, Some(Lands::Subject | Lands::BotProfile | Lands::OutIf(_) | Lands::OutWhen(..))) || self.admin_if_field.is_some() || self.project_in_body.is_some() || self.path_body.is_some() || matches!(self.env, EnvFrom::Body(_)) || matches!(self.act, Act::Body(_) | Act::Raw(_) | Act::Pinned(_)) || matches!(self.copies_from, Some(CopyFrom::Body(_) | CopyFrom::Each(_))) || matches!(self.lends, Some(Lend::Each(_)))
     }
 
     /// Whether a JSON body has the shape this row decides from: an object (an array where the row
@@ -1381,6 +1396,50 @@ const STATUS_PAGE: &str = "a project's public status page";
 /// ([`Row::lands`]); changing what it sends, or to whom, sends every later event there.
 const NOTIFIED: &str = "a notification's recipients outside roll";
 
+/// A storage bucket's notifications or replication ([`Row::lands`]).
+const BUCKET_SENDS: &str = "a bucket's notification or replication targets outside roll";
+
+/// A new bucket anyone may read ([`Row::publishes`]).
+fn bucket_made_public(b: &Value) -> bool {
+    b["public"] == true
+}
+
+/// A bucket changed so that anyone may read it ([`Row::publishes`]): `public: true`, a website, a
+/// policy that allows anyone (`*`), or its own public access block loosened or removed. Only
+/// these fields are read, never an object's text.
+fn bucket_set_public(b: &Value) -> bool {
+    let anyone = |p: &Value| match p {
+        Value::String(s) => s == "*",
+        Value::Array(a) => a.iter().any(|p| p == "*"),
+        Value::Object(o) => o.values().any(|p| p == "*" || p.as_array().is_some_and(|a| a.iter().any(|p| p == "*"))),
+        _ => false,
+    };
+    // A policy is an object or its JSON text; one that doesn't parse is the product's to refuse.
+    let policy = match &b["policy"] {
+        Value::String(s) => serde_json::from_str(s).unwrap_or(Value::Null),
+        p => p.clone(),
+    };
+    let statements = match &policy["Statement"] {
+        Value::Array(a) => a.clone(),
+        s @ Value::Object(_) => vec![s.clone()],
+        _ => Vec::new(),
+    };
+    let allows_anyone = statements.iter().any(|s| s["Effect"] == "Allow" && anyone(&s["Principal"]));
+    let block = b.as_object().and_then(|o| o.get("public_access_block"));
+    let loosened = block.is_some_and(|p| p.is_null() || p.as_object().is_some_and(|o| o.values().any(|v| v == false)));
+    b["public"] == true || b["website"].is_object() || allows_anyone || loosened
+}
+
+/// A bucket change that sends its events or copies of its objects on ([`Row::lands`]): event
+/// notifications other than to roll's own queues and streams, or replication rules (a roll
+/// bucket a rule names may be public, and a target outside roll is people outside it).
+fn bucket_sends_out(b: &Value) -> bool {
+    let roll_own = |t: &Value| t["destination"].as_str().is_some_and(|d| d.starts_with("arn:roll:queues:") || d.starts_with("arn:roll:streams:"));
+    let notifies = b["notifications"]["configurations"].as_array().is_some_and(|c| c.iter().any(|t| !roll_own(t)));
+    let replicates = b["replication"]["rules"].as_array().is_some_and(|r| !r.is_empty());
+    notifies || replicates
+}
+
 /// An email notification to the project's admins or members (`to`): it mails people, as a chat
 /// install posts as them, so it's an admin's call.
 fn mails_the_project(b: &Value) -> bool {
@@ -1931,18 +1990,21 @@ static ROWS: &[Row] = &[
     row("*", "/v1/storage/accounts/{id}", "storage", ADMIN, Tgt::Product),
     row("GET", "/v1/storage/accounts/{id}", "storage", R, Tgt::Product),
     row("GET", "/v1/storage/buckets", "storage", R, list("name")).reveals(STORAGE_SECRETS),
-    row("POST", "/v1/storage/buckets", "storage", W, create("bucket", "name")).reveals(STORAGE_SECRETS),
+    // A public bucket is anyone's to read (over S3, or its website): making one, or writing to one
+    // that is, counts as sending data out to the flow guard (docs/mcp.md, "Flow guard"), and so do
+    // notifications and replication that send its objects' news or copies on.
+    row("POST", "/v1/storage/buckets", "storage", W, create("bucket", "name")).reveals(STORAGE_SECRETS).publishes("bucket", bucket_made_public),
     row("GET", "/v1/storage/buckets/{name}", "storage", R, one(&["name"], "bucket")).reveals(STORAGE_SECRETS),
-    row("PATCH", "/v1/storage/buckets/{name}", "storage", ADMIN, one(&["name"], "bucket")).reveals(STORAGE_SECRETS),
+    row("PATCH", "/v1/storage/buckets/{name}", "storage", ADMIN, one(&["name"], "bucket")).reveals(STORAGE_SECRETS).publishes("bucket", bucket_set_public).lands(Lands::OutWhen(BUCKET_SENDS, bucket_sends_out)),
     row("DELETE", "/v1/storage/buckets/{name}", "storage", D, one(&["name"], "bucket")),
-    row("POST", "/v1/storage/buckets/{name}/branches", "storage", W, one(&["name"], "bucket")).reveals(STORAGE_SECRETS),
+    row("POST", "/v1/storage/buckets/{name}/branches", "storage", W, one(&["name"], "bucket")).reveals(STORAGE_SECRETS).lands(Lands::Bucket),
     row("GET", "/v1/storage/buckets/{name}/", "storage", R, one(&["name"], "bucket")),
     row("DELETE", "/v1/storage/buckets/{name}/object", "storage", D, one(&["name"], "bucket")),
     row("POST", "/v1/storage/buckets/{name}/delete", "storage", D, one(&["name"], "bucket")),
-    row("PUT", "/v1/storage/buckets/{name}/upload", "storage", W, one(&["name"], "bucket")),
+    row("PUT", "/v1/storage/buckets/{name}/upload", "storage", W, one(&["name"], "bucket")).lands(Lands::Bucket),
     row("POST", "/v1/storage/buckets/{name}/presign", "storage", REVEAL, one(&["name"], "bucket")),
     row("POST", "/v1/storage/buckets/{name}/url", "storage", REVEAL, one(&["name"], "bucket")),
-    row("POST", "/v1/storage/buckets/{name}/trash/restore", "storage", W, one(&["name"], "bucket")),
+    row("POST", "/v1/storage/buckets/{name}/trash/restore", "storage", W, one(&["name"], "bucket")).lands(Lands::Bucket),
     row("POST", "/v1/storage/buckets/{name}/rules", "storage", ADMIN, one(&["name"], "bucket")),
     row("GET", "/v1/storage/keys", "storage", R, Tgt::Product),
     row("POST", "/v1/storage/keys", "storage", REVEAL, Tgt::Product),
@@ -2071,6 +2133,16 @@ static ROWS: &[Row] = &[
     // A roll stream's topic into the cluster: `read` on the stream is asked by search itself
     // (`Grant::allows`, and roll-access for the maker on every read).
     row("POST", "/v1/search/clusters/{id}/connectors/roll-stream", "search", W, one(PG, "cluster")),
+    // A roll Postgres table or query into the cluster: roll makes a reader role of the connector's
+    // own on the database, whose password only a sync ever holds, so linking lends the database
+    // (`reveal` on it, as linking it to a roll apps service does); search asks the maker's reveal
+    // again on every sync. Listing, reading, pausing and deleting the links are the cluster's.
+    row("POST", "/v1/search/clusters/{id}/connectors/roll-postgres", "search", W, one(PG, "cluster")).lends(Lend::Each(search_postgres_link)),
+    row("GET", "/v1/search/clusters/{id}/connectors/roll-postgres", "search", R, one(PG, "cluster")),
+    row("GET", "/v1/search/clusters/{id}/connectors/roll-postgres/{connector}", "search", R, one(PG, "cluster")),
+    row("DELETE", "/v1/search/clusters/{id}/connectors/roll-postgres/{connector}", "search", D, one(PG, "cluster")),
+    row("POST", "/v1/search/clusters/{id}/connectors/roll-postgres/{connector}/pause", "search", W, one(PG, "cluster")),
+    row("POST", "/v1/search/clusters/{id}/connectors/roll-postgres/{connector}/resume", "search", W, one(PG, "cluster")),
     row("GET", "/v1/search/clusters/{id}/export", "search", R, one(PG, "cluster")),
     row("PUT", "/v1/search/clusters/{id}/export", "search", ADMIN, one(PG, "cluster")),
     row("DELETE", "/v1/search/clusters/{id}/export", "search", ADMIN, one(PG, "cluster")),
@@ -2884,7 +2956,10 @@ static ROWS: &[Row] = &[
     // about the grant's own comment on the change), as a note's work item is.
     // Nobody's to make but a person's, as a comment is: a grant with no person behind it is
     // refused first, with roll code's own answer. Who may be asked (`GET`) is read, by the prefix.
-    row("POST", "/v1/previews/{id}/ask", "previews", W, one(PG, "preview")).env(EnvFrom::Fixed("preview")).refuses_without_person(person_only::COMMENTS),
+    // Both land on the preview's change, or its repo's work items: the flow guard counts them as
+    // a write to that repo when it's public (`lands`).
+    row("POST", "/v1/previews/{id}/ask", "previews", W, one(PG, "preview")).env(EnvFrom::Fixed("preview")).refuses_without_person(person_only::COMMENTS).lands(Lands::Preview),
+    row("POST", "/v1/previews/{id}/notes/{note}/work", "previews", W, one(PG, "preview")).env(EnvFrom::Fixed("preview")).lands(Lands::Preview),
     // A share link lets someone outside the team in, its token only in the answer: reveal, as the
     // bypass secret is. Listing (no tokens) is read and revoking one is delete, by the prefix.
     row("POST", "/v1/previews/{id}/shares", "previews", REVEAL, one(PG, "preview")).env(EnvFrom::Fixed("preview")),
@@ -3067,6 +3142,8 @@ static ROWS: &[Row] = &[
     row("DELETE", "/v1/code/repos/{owner}/{repo}/star", "code", M, one(REPO, "repo")).refuses_without_person(person_only::FOLLOWING),
     row("PUT", "/v1/code/repos/{owner}/{repo}/releases/watch", "code", M, one(REPO, "repo")).refuses_without_person(person_only::RELEASE_WATCH),
     row("DELETE", "/v1/code/repos/{owner}/{repo}/releases/watch", "code", M, one(REPO, "repo")).refuses_without_person(person_only::RELEASE_WATCH),
+    row("PUT", "/v1/code/repos/{owner}/{repo}/watch", "code", M, one(REPO, "repo")).refuses_without_person(person_only::WATCHING),
+    row("DELETE", "/v1/code/repos/{owner}/{repo}/watch", "code", M, one(REPO, "repo")).refuses_without_person(person_only::WATCHING),
     row("*", "/v1/code/threads/{id}", "code", M, one(PG, "thread")),
     row("*", "/v1/code/threads/{id}/", "code", M, one(PG, "thread")),
     row("*", "/v1/code/work/{id}", "code", M, one(PG, "work")),
@@ -3127,6 +3204,14 @@ static ROWS: &[Row] = &[
     row("POST", "/v1/code/github/me/authorize", "code", ADMIN, Tgt::Product),
     row("POST", "/v1/code/github/me/install", "code", ADMIN, Tgt::Product),
     row("GET", "/v1/code/github/me/repos", "code", R, Tgt::Product),
+    // An owner's one GitHub connection (an installation of roll's App bound to it; roll code checks
+    // who's in the owner): what it is and what it reaches are its members' reads; connecting,
+    // binding and disconnecting it are its admins', and the connect trip is OAuth: admin.
+    row("GET", "/v1/code/owners/{owner}/github", "code", R, Tgt::Product),
+    row("GET", "/v1/code/owners/{owner}/github/repos", "code", R, Tgt::Product),
+    row("POST", "/v1/code/owners/{owner}/github/connect", "code", ADMIN, Tgt::Product),
+    row("POST", "/v1/code/owners/{owner}/github/bind", "code", ADMIN, Tgt::Product),
+    row("DELETE", "/v1/code/owners/{owner}/github/{installation}", "code", ADMIN, Tgt::Product),
     // git smart HTTP with a scoped token (Basic: any user name, the token as password).
     row("GET", "/git/{owner}/{repo}/info/refs", "code", R, one(REPO, "git-repo")),
     row("POST", "/git/{owner}/{repo}/git-upload-pack", "code", R, one(REPO, "git-repo")),

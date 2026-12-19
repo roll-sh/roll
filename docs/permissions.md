@@ -1482,7 +1482,13 @@ take only signed requests, so nobody outside the cluster can put a path there. O
   has no token to forward, so the hop names the grant (`x-roll-code-acting: <grant id>`,
   `roll_cluster::Acting`, signed with a tag of its own) and the owner's gate acts for it again
   (rolld's `act_as_from_hop`: only from a verified hop, never beside a token), looking the grant up
-  as it is now.
+  as it is now;
+- a call through roll's MCP server stays one (`x-roll-code-mcp`, signed with a tag of its own;
+  docs/mcp.md, "How it works"): `agent` for a call the first node's gate decided as an agent's, and
+  `mcp` for any other, a person's session's included. `accept_forwarded` turns it back into
+  `roll_auth::AgentCall` or `roll_auth::mcp::McpHop` before the gate runs, so the products'
+  `through_mcp_server` holds on the owner, and a route only a person's own session may call
+  refuses it there too. A hop without it is unmarked, and an unsigned one is a 401.
 
 ### People's sessions
 
@@ -1731,8 +1737,10 @@ type Approval = {
   approval as a result the agent can wait on (`access_wait_approval`).
 - The flow guard asks too (docs/mcp.md, "Flow guard"): an agent's call the rules allow, that sends
   data out (including a request whose text lands somewhere anyone reads: a catalogue row's `lands`,
-  such as a bot session on a public repo's issue, a public bot's role, a status page's incident or
-  a notification's recipients), from a token that read outside text and private data in the last hour, or that needs
+  such as a bot session on a public repo's issue, a public bot's role, a status page's incident,
+  a notification's recipients, an object in a public bucket or a preview's change on a public
+  repo; one whose body makes a repo, a bot or a bucket public, `publishes`; and a write to a repo
+  that's public or whose writes leave roll), from a token that read outside text and private data in the last hour, or that needs
   one of the policy's `flow_guard_acts` (`delete` by default), from a token that read outside text
   in the last hour. Its approval
   has `flow` (why), its summary starts "flow guard:", and the audit row's decision is
@@ -2554,6 +2562,13 @@ MCP clients for themselves, as GitHub's fine-grained tokens act for the person w
   before it takes the gate's word), projects are the ones they're a member of, secrets are those
   projects' as their roles allow, search clusters are their own, and every other product answers
   `403 operator_only`, whatever the rules say.
+- roll code isn't a member product, so a person's token reaches it by its own rules alone, and
+  roll code asks the person (their own owner, their repos). Their session's grant holds no rule
+  for roll code and never narrows a token there. Where roll code narrows a list itself before it
+  cuts a page (its search across repos, `GET /v1/code/search`: rolld's `CodeReach`), it keeps
+  each repo as the gate's filter of the answer would: the token's rules and the policy's
+  guardrails. A product that checks another product's resource for a token asks the gate
+  (`Access::acting_may`), never the session's grant.
 - They see and manage only their own tokens, connections, approvals and audit rows, and **they
   decide their own token's approvals** (a token never decides one). The operator sees everyone's.
 - A token or connection made from an admin's session is that admin's too: it acts as the operator

@@ -34,6 +34,23 @@ token, through the same gate as any other request. So:
   `_meta["roll/then"]` the wait that follows what a tool starts (see [Search mode](#search-mode)),
   read from the waits: a wait follows the tools that make what it reads (`POST …/deploys` for
   `GET …/deploys/{deploy}`), that its id argument names, or that name it.
+- **A call stays a call through roll's MCP server on every node it reaches.** On the node that
+  took it, the request carries `McpCall` (`roll_auth::mcp`). On a fleet, a request for a repo, a
+  search cluster, an apps service or storage's metadata goes on to the node that owns it
+  (`Cluster::dispatch`), and `McpCall` doesn't cross. So the forward carries a signed attribute,
+  `x-roll-code-mcp`, under the cluster's HMAC with the hop's other attributes (as
+  `x-roll-code-mark` is). Its value is `agent` when the gate decided the call as an agent's
+  (`AgentCall`) and `mcp` for any other call through the server, a person's session's included.
+  The owner verifies the signature first (`accept_forwarded`, rolld's outermost layer) and puts the
+  mark back before anything decides: `AgentCall` for `agent`, `McpHop` for anything else. Products
+  ask `roll_auth::mcp::through_mcp_server`, which reads all three, so roll secrets never lets an
+  agent spend a person's approved reveal on the owner either (docs/secrets.md, "Approved reveals").
+  roll code's own `/v1/code/mcp` puts `McpCall` on every request its tools make too, and the
+  agents relay keeps the mark on the calls it makes for a request (`agents::code::Forward`). A hop
+  without the attribute stays unmarked. A client that sends the header, or a hop with the
+  attribute added after signing, gets a 401, and a forward never copies a client's header. Why:
+  before 2026-12-17 only a token's call kept its mark (in its signed decision), so an agent on a
+  person's session reached the owner unmarked and could spend the person's approval there.
 - **`tools/list` shows only tools the connection can use.** A token without Postgres `delete` doesn't
   see `postgres_delete_project`. The list is a convenience: the gate decides every call anyway.
 - **Every call is in the audit log**, with the tool name and its arguments redacted
@@ -853,8 +870,16 @@ into the list in the same transaction (on the whole family).
   automations made by clean tokens don't change, and a marked one is held only where a run would
   send private data somewhere public.
 
+- **A bot's memory keeps the private mark** (decided 2026-12-17, gap review 16). A note outlives
+  the hour: it loads in every later turn of its bot on its repo. So a note `code_remember` adds
+  with a token whose `private` mark is live (a grant's, from rolld's gate; an owner token's or a
+  turn's, in control.db) is stored private (`mcp_flow::private_at_hand`), and a private note never
+  loads in a public repo's turns. A clean token's notes, and a person's in their session, are as
+  before.
+
 **Egress.** A call that can send data where people or systems outside the grant read it. Bodies
-are read for it only for whether they make something public (`visibility`), never for their text.
+are read for it only for whether they make something public (`visibility`, a bucket's access
+settings) or where they send (a bucket's notifications and replication), never for their text.
 - A roll tool that reaches outside roll and isn't read-only (`Tool::egress`: `openWorldHint` and
   not `readOnlyHint`): a webhook or a topic's endpoints, a log drain, a notification and its test,
   a task's URL, an alert's test delivery, a domain check (its DNS lookup names what it's given),
@@ -868,13 +893,22 @@ are read for it only for whether they make something public (`visibility`), neve
   where it came from.
 - A write (`write`, `deploy`, `admin`) to a public roll code repo: its comments, work items,
   changes and description are anyone's to read. The gate asks rolld's `public-repo` resolver, only
-  once a grant has both marks.
+  once a grant has both marks. A private repo counts too when what's written to it leaves roll
+  (decided 2026-12-17, gap review 16; `code_control::Code::sends_out`, both servers): it mirrors
+  to GitHub or another host, or roll apps deploys it on each push to an environment (not a
+  preview) that lets anyone in (`apps_control::Store::deploys_publicly`; one roll can't check
+  counts). Reading such a repo is still reading private data.
 - A request whose body makes a roll code repo or bot public (`Row::publishes`,
   `roll_auth::mcp::makes_public`): `code_create_repo` and a machine's new project unless
   `visibility` is `private`, since a repo is public when it's left out; `code_make_bot` unless it's
   `members` (an organisation's bot is public when it's left out); and a repo's or a bot's change to
   `public`. What such a create writes (a description, a bot's name and role) is anyone's to read at
   once. A private create isn't held.
+- A storage bucket made public (decided 2026-12-17, gap review 16): `storage_create_bucket` with
+  `public: true`, and `storage_update_bucket` that sets `public: true`, a website, a policy allowing
+  anyone (`*`), or loosens or removes the bucket's own public access block. Only those fields are
+  read. Only `/v1/storage` and its tools are guarded: the S3 API is S3's own wire, and roll never
+  parses it for the guard.
 - A request whose text lands somewhere anyone reads (`Row::lands`, `catalog::Lands`). Only the
   request's targets and their visibility decide, never its text. roll code's own MCP server holds
   the same routes (`code_control::mcp_flow::LANDS`, kept equal by rolld's tests):
@@ -886,6 +920,18 @@ are read for it only for whether they make something public (`visibility`), neve
   - `code_change_bot` on a public bot when it sets `handle`, `display_name`, `role` or `avatar`
     (`roll_auth::mcp::PUBLIC_BOT_FIELDS`), which anyone reads at `GET /v1/code/owners/{owner}/bots`
     (resolver `public-bot`). A members-only bot isn't held, and neither is a change of its model.
+  - A write to a bucket anyone may read now (`Lands::Bucket`, resolver `public-bucket`: its
+    `public` flag, a public policy or a public ACL, a public access block not weighed):
+    `storage_write_object`, `storage_restore_object` and `storage_branch_bucket`. Only the node
+    that holds storage's metadata can check, so on any other node such a write counts (fails
+    closed). A private bucket isn't held.
+  - `storage_update_bucket` with event notifications other than to roll's own queues and
+    streams, or replication rules (`Lands::OutWhen`: a rule's roll bucket may be public, and a target
+    outside roll is people outside the grant).
+  - `previews_ask_bot` and `previews_note_to_work`, which comment on a preview's change or make a
+    work item on its repo (`Lands::Preview`: resolvers `preview-repo`, then `public-repo`). The bot
+    they summon starts with the grant's marks (`code_control::mcp_flow::with_marks`), as one
+    `code_ask_bot` summons does.
   - Rows that always land outside the grant (`Lands::Out`): a status page's incidents and their
     updates (`apps_create_incident`, `apps_update_incident`) and the page itself, a notification
     made or changed (`apps_update_notification` can change whom an email one mails, and every
@@ -901,7 +947,8 @@ are read for it only for whether they make something public (`visibility`), neve
     token's marks instead (above).
 
   A fronted roll code tool on such a route carries `_meta["roll/lands"]`, so it keeps its
-  `approval` argument too.
+  `approval` argument too, and so does a roll tool whose row has `lands` or `publishes`
+  (`Tool::lands_somewhere`).
 - Not covered: a git push isn't an MCP call (the agent's git does it with the token), so it's the
   API's and isn't guarded.
 
@@ -3732,7 +3779,7 @@ is `-32602`.
 | `tune_slow_search` | `cluster` | Why a search cluster answers slowly: its slowest requests, a profile of the worst, the usual causes in mapping and query, and a fix tried on a branch (`search_branch_cluster`) before the cluster. | `search_slowlog`, `search_cluster_metrics`, `search_get_mapping`, `search_query` |
 | `set_up_semantic_search` | `cluster`, `index`, `field` (optional) | An index searched by meaning: roll's own E5 embeddings (no key), or a provider keyed by a roll secret where the token may (`search_create_inference_endpoint` needs admin and reveal; the key never in a call). The mapping change is shown and made once you say (a `semantic_text` field fed by `copy_to`, its old targets kept). Documents already there are embedded in place only when you say (`search_update_by_query`, followed with `search_wait_task`). Then semantic, keyword and hybrid (`rrf`) results for three queries side by side. | `search_get_mapping`, `search_put_mapping`, `search_query`, `search_list_indices`, `search_update_by_query` |
 | `review_preview` | `preview` | Whether a change's preview is ready to land: why it failed or waits for `approve-run`, its schema changes (a dropped column, a `NOT NULL` with no default), new errors, routes slower than main's preview, its pages against the base (screenshots it looks at), people's notes. Changes nothing without asking. | `previews_wait`, `previews_get`, `previews_logs`, `previews_errors`, `previews_routes`, `previews_screenshot`, `previews_list_notes` |
-| `ship_from_github` | `project` (optional) | A bot's playbook (docs/code/bots.md §7.8): a GitHub repository as a service with a new Postgres database and Redis, both given as `links` so roll writes `DATABASE_URL` and `REDIS_URL` into the service (`apps_link` then `apps_redeploy` for a service that exists, `apps_deploy` when nothing is live yet); a private repo imported with the person's own GitHub sign-in first; checked once live. The creates answer connection strings: the bot never repeats, keeps or passes one on, and names each resource by id. Postgres is unavailable only when its tool isn't listed or the refusal says it's off (a refusal, `approval_pending` or a timeout is a card or an error); an app that needs a database stops before the service, since it deploys to production at once. Reports once, at the end. | `workspace_create_project`, `redis_create_database`, `apps_create_service`, `apps_link`, `apps_wait_deploy`, `apps_get_environment` |
+| `ship_from_github` | `project` (optional) | A bot's playbook (docs/code/bots.md §7.8): a GitHub repository as a service with a new Postgres database and Redis, both given as `links` so roll writes `DATABASE_URL` and `REDIS_URL` into the service (`apps_link` then `apps_redeploy` for a service that exists, `apps_deploy` when nothing is live yet); a private repo imported through the owner's one GitHub connection first (none: its admins are asked, and the bot reports and waits); checked once live. The creates answer connection strings: the bot never repeats, keeps or passes one on, and names each resource by id. Postgres is unavailable only when its tool isn't listed or the refusal says it's off (a refusal, `approval_pending` or a timeout is a card or an error); an app that needs a database stops before the service, since it deploys to production at once. Reports once, at the end. | `workspace_create_project`, `redis_create_database`, `apps_create_service`, `apps_link`, `apps_wait_deploy`, `apps_get_environment` |
 | `fix_failing_service` | `service`, `env` (optional: staging) | A bot's playbook: a service failing outside production made healthy without its person. It never targets `env=production`; an environment without data of its own (`data.mode` isn't `"branch"`) runs on production's databases, so a rollback or deploy there is proposed, not done. Run settings through `apps_set_environment` (`run`) on that environment, never `apps_update_service` (every environment); a code fix on its own branch deployed there and checked; a report with the evidence and the change to land. | `apps_get_environment`, `apps_list_deploys`, `apps_deploy_logs`, `apps_logs`, `apps_errors`, `apps_rollback_previous`, `apps_deploy`, `apps_wait_deploy` |
 | `preview_with_fresh_database` | `project` | A bot's playbook: a preview of a branch or change on its own copy of the project's databases. `previews_list` first: a preview already listed for the repo and branch (maybe a teammate's) is branched again (`previews_reset`) only when the person asked for fresh data, otherwise the bot asks, saying what it drops; one the turn made is fresh already. Its answers can hold connection strings, never repeated or passed on; its data checked on the copy, never production. | `previews_list`, `previews_create`, `previews_wait`, `previews_get`, `previews_reset`, `previews_tables` |
 | `search_from_postgres` | `project` | A bot's playbook: a search index kept in step with a Postgres table by roll's connector (a read-only role of its own), the counts and a query checked; its answers can hold connection strings, never repeated or passed on. Offered once `search_link_postgres` lands (`prompts::PENDING`). | `postgres_get_project`, `postgres_describe_schema`, `search_list_clusters`, `search_create_index`, `search_link_postgres`, `search_get_postgres_link`, `search_query` |
@@ -4048,6 +4095,12 @@ previews and packages are listed once those products are on.
 | `search_browser_key_usage` | One browser key's requests, 429s and other refusals by reason over time (`window` 1h, 24h, 14d), its top users and refused origins. | `GET /v1/search/clusters/{cluster}/browser-keys/{key}/usage` |
 | `search_revoke_browser_key` | Revoke a browser key at once. | `DELETE /v1/search/clusters/{cluster}/browser-keys/{key}` |
 | `search_link_stream` | Index a roll stream's topic through a stream connector: read as the caller on every page (write on the cluster, read on the stream), poison to `<index>-dead-letter`, a sleeping cluster woken when the topic has records past the cursor. | `POST /v1/search/clusters/{cluster}/connectors/roll-stream` |
+| `search_link_postgres` | Index a roll Postgres table or query: a read-only role of the connector's own (`roll_reader`'s reads only, never an owner's role or `pg_read_all_data`; it signs in only while a sync runs), a full copy, then incremental syncs by `incremental_column` and a daily full sync that deletes rows gone since (write on the cluster, reveal on the database, asked again on every sync). | `POST /v1/search/clusters/{cluster}/connectors/roll-postgres` |
+| `search_list_postgres_links` | A cluster's connectors fed from roll Postgres: source, key, schedules, paused, last sync. | `GET /v1/search/clusters/{cluster}/connectors/roll-postgres` |
+| `search_get_postgres_link` | One roll Postgres connector with its newest job. | `GET /v1/search/clusters/{cluster}/connectors/roll-postgres/{connector}` |
+| `search_pause_postgres_link` | Pause a roll Postgres connector (schedules off, a running job canceled). | `POST /v1/search/clusters/{cluster}/connectors/roll-postgres/{connector}/pause` |
+| `search_resume_postgres_link` | Resume a paused roll Postgres connector, with an incremental sync at once. | `POST /v1/search/clusters/{cluster}/connectors/roll-postgres/{connector}/resume` |
+| `search_unlink_postgres` | Delete a roll Postgres connector and drop its role (the index stays). | `DELETE /v1/search/clusters/{cluster}/connectors/roll-postgres/{connector}` |
 | `search_create_inference_endpoint` | An inference endpoint (embeddings, sparse, rerank, completion) whose API key a roll secret holds: read as the caller (reveal), followed on rotation, never in the call or the answer (roll search #1076). | `POST /v1/search/clusters/{cluster}/inference/secrets` |
 | `search_list_inference_secrets` | Inference endpoints keyed by a roll secret, and what each follows (never the value). | `GET /v1/search/clusters/{id}/inference/secrets` |
 | `search_branch_cluster` | A copy-on-write branch of a cluster. | `POST /v1/search/clusters/{cluster}/branches` |

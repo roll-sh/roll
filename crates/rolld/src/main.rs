@@ -795,6 +795,10 @@ async fn run_with(mut args: Args) -> anyhow::Result<()> {
         // ops; a press there acts as the person who pressed.
         if let Some(c) = &code {
             apps::chat(&a.apps, &c.code, &accounts);
+            // A repo roll apps deploys for anyone on each push is public to the flow guard
+            // (code_control::Code::sends_out); one it can't check counts.
+            let apps = a.apps.clone();
+            c.code.set_deploys_from(std::sync::Arc::new(move |repo: &str| apps.store.deploys_publicly(repo).unwrap_or_else(|e| Some(format!("roll apps may deploy for anyone (roll couldn't check: {e})")))));
         }
     }
     // roll previews' team access asks the same accounts, and the workspace for who owns what.
@@ -833,6 +837,7 @@ async fn run_with(mut args: Args) -> anyhow::Result<()> {
             apps: apps.as_ref().map(|a| a.apps.clone()),
             previews: previews_engine.clone(),
             packages: packages_slot.clone(),
+            storage: storage_svc.as_ref().map(|s| s.node.clone()),
         },
         workspace.clone(),
     )?;
@@ -1047,6 +1052,16 @@ async fn run_with(mut args: Args) -> anyhow::Result<()> {
         if let Some(st) = &streams {
             s.control.set_streams(std::sync::Arc::new(search::streams_for_search(st.broker.clone(), products_api.routes(), access.clone())));
         }
+        // `roll_postgres` connectors read a roll Postgres branch as a reader role of their own, while
+        // whoever linked them may still reveal the database (docs/search/architecture.md).
+        if let Some(p) = &postgres {
+            s.control.set_postgres(std::sync::Arc::new(search::PostgresForSearch { control: p.control.clone(), access: access.clone() }));
+        }
+        // What each roll Postgres link is doing reaches every canvas its cluster is on, live
+        // (docs/workspace.md, "Parts of a resource"): the broadcast only triggers the workspace's
+        // durable `resource.changed`, and one it drops under lag is caught by the dashboard's next
+        // read of the cluster, whose `status.connectors` is the truth.
+        search::connector_states_to_workspace(s.control.connector_events(), workspace.clone());
         // Health alerts post to chat through roll code's installs, and send as far as their maker
         // may still read the cluster, as roll-access decides it on every send.
         s.control.set_alert_chat(std::sync::Arc::new(search::AlertChat { accounts: people.accounts.clone(), code: code.as_ref().map(|c| c.code.clone()) }));

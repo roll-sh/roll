@@ -6877,6 +6877,22 @@ impl Store {
             .optional()?)
     }
 
+    /// Where a roll code repo (`owner/name`) is deployed on each push for anyone to reach, in words,
+    /// when it is: a service built from it with an environment (not a preview) that follows a
+    /// branch and lets anyone in (no `access`). roll code's flow guard counts a write to such a
+    /// repo as sending data out, private or not (`code_control::Code::sends_out`).
+    pub fn deploys_publicly(&self, repo: &str) -> Result<Option<String>> {
+        for svc in self.services(None)?.iter().filter(|s| matches!(&s.source, crate::model::Source::Repo { repo: r, .. } if r.eq_ignore_ascii_case(repo))) {
+            for e in self.environments(&svc.id)? {
+                let Some(branch) = e.branch.as_deref().filter(|_| !e.ephemeral) else { continue };
+                if self.access(&svc.id, &e.name)?.is_none() {
+                    return Ok(Some(format!("roll apps deploys for anyone to reach on each push to {branch} (service {}, {})", svc.name, e.name)));
+                }
+            }
+        }
+        Ok(None)
+    }
+
     /// A FIPS build's move of an environment's password to its new hash (`roll_crypto::password`):
     /// only while the password is still `old`. Whether it moved.
     /// Moves an environment's password hash from `old` to `new` unless it changed in between, and

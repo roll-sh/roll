@@ -502,14 +502,22 @@ fn view_in(c: &Conn<'_>, env: &EnvRow, path: &str, owner: Option<&str>, through:
 
 /// [`view_in`] for a digest, of `names` alone where they're given: each key's entry read by its
 /// key, in key order, so a key-scoped digest reads a few indexed rows per key it could reach and
-/// nothing of the folder's other keys.
+/// nothing of the folder's other keys. An entry no one is handed (`unlinked`: through an import
+/// into an environment that asks for approved reveals, with no record) is left out, so a poller
+/// never sees its version move.
 #[allow(clippy::too_many_arguments)]
 fn digest_view(c: &Conn<'_>, env: &EnvRow, path: &str, owner: Option<&str>, through: Through<'_>, pass: Pass<'_>, untrusted: bool, names: Option<&BTreeSet<String>>, dead: &crate::exports::Dead) -> Result<Vec<Entry>> {
-    let Some(names) = names else { return view_in(c, env, path, owner, through, pass, untrusted, DIGEST_COLUMNS, None, 0, &mut HashSet::new(), dead) };
-    let mut out = vec![];
-    for k in names {
-        out.extend(view_in(c, env, path, owner, through, pass, untrusted, DIGEST_COLUMNS, Some(k), 0, &mut HashSet::new(), dead)?);
-    }
+    let mut out = match names {
+        None => view_in(c, env, path, owner, through, pass, untrusted, DIGEST_COLUMNS, None, 0, &mut HashSet::new(), dead)?,
+        Some(names) => {
+            let mut out = vec![];
+            for k in names {
+                out.extend(view_in(c, env, path, owner, through, pass, untrusted, DIGEST_COLUMNS, Some(k), 0, &mut HashSet::new(), dead)?);
+            }
+            out
+        }
+    };
+    out.retain(|e| e.unlinked.is_none());
     Ok(out)
 }
 

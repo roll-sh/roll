@@ -597,6 +597,8 @@ export type LandResult =
   | { status: "blocked"; error: string; blockers: Blocker[] };
 
 /** How a pull request lands: its commits as they are (rebased), or one commit (squash). */
+/** A person watching a repo: what they take part in (the default), all its activity, or only mentions. */
+export type WatchLevel = "participating" | "all" | "ignore";
 export type LandMethod = "rebase" | "squash";
 export type Lane = "urgent" | "normal";
 
@@ -1121,7 +1123,7 @@ export interface PreviewEnvironment {
 export interface ChangeHistoryEvent {
   seq: number;
   /** `retargeted`: its host's merge request is into another branch now (`data.from`, `data.to`: branch names). */
-  kind: "labeled" | "unlabeled" | "renamed" | "draft" | "ready" | "queued" | "dequeued" | "closed" | "reopened" | "retargeted" | "auto_land";
+  kind: "labeled" | "unlabeled" | "renamed" | "draft" | "ready" | "queued" | "dequeued" | "closed" | "reopened" | "retargeted" | "auto_land" | "assigned" | "unassigned";
   at: number;
   /** Who did it by hand, by name (absent for an agent, the queue, a host). */
   by?: string;
@@ -1203,6 +1205,8 @@ export interface Change {
   /** `squash`: it lands as one commit, its title and number the message (GitHub's "Squash and
    *  merge"); absent: its commits as they are. */
   land_method?: "squash";
+  /** The person who answers for it (GitHub's assignee). */
+  assignee?: { kind: "person"; id: string; name: string; display_name: string };
   conflict: { paths: string[]; head: string } | null;
   created_at: number;
   updated_at: number;
@@ -2097,7 +2101,39 @@ export type GithubMe =
       expires_at: number | null;
     };
 
-/** A repository the person's own GitHub authorization reaches, to import. */
+/** An installation of roll's GitHub App bound to a roll owner: its one GitHub connection. */
+export interface GithubConnection {
+  installation_id: number;
+  /** The GitHub user or organisation. */
+  account: string;
+  account_type: "User" | "Organization" | null;
+  /** How many repositories it reaches now; null when GitHub didn't say. */
+  repositories: number | null;
+  suspended: boolean;
+  /** GitHub's page for the installation. */
+  manage_url: string | null;
+  /** A person's name, "admin" or "migration". */
+  bound_by: string;
+  bound_at: number;
+}
+
+/** `GET /v1/code/owners/{owner}/github`. */
+export interface OwnerGithub {
+  /** roll's App is configured. */
+  configured: boolean;
+  /** People connect it from roll (else the operator binds one). */
+  connect: boolean;
+  can_manage: boolean;
+  can_import: boolean;
+  connections: GithubConnection[];
+  /** The caller's own verified installations to pick from, after a trip with several. */
+  pending: { installation_id: number; account: string; account_type: "User" | "Organization" }[];
+  /** Bots waiting for the owner's admins to install roll's App: the owner's one ask. */
+  waiting: { bot: string; bot_owner: string; since: number }[];
+  install_url: string | null;
+}
+
+/** A repository a GitHub connection reaches, to import. */
 export interface GithubRepoChoice {
   owner: string;
   name: string;
@@ -2107,7 +2143,7 @@ export interface GithubRepoChoice {
   /** Unix seconds of the last push. */
   pushed_at: number | null;
   installation_id: number;
-  /** The person can push to it on GitHub: importing needs that. */
+  /** The caller may import it: write on the owner (its connection), or they can push to it on GitHub (their own). */
   can_import: boolean;
   /** `owner/name` of the roll repo it's already connected to. */
   connected_repo: string | null;
@@ -2251,6 +2287,9 @@ export function createCodeApi(
     starred: (name: string) => call<{ items: Repo[] }>("GET", `/v1/code/owners/${enc(name)}/starred`),
     star: (repo: string) => call<void>("PUT", `${rp(repo)}/star`),
     unstar: (repo: string) => call<void>("DELETE", `${rp(repo)}/star`),
+    /** What of a repo reaches the person's inbox (GitHub's Watch). */
+    watching: (repo: string) => call<{ level: WatchLevel }>("GET", `${rp(repo)}/watch`),
+    watch: (repo: string, level: WatchLevel) => call<{ level: WatchLevel }>("PUT", `${rp(repo)}/watch`, { level }),
     stargazers: (repo: string) => call<{ items: Owner[] }>("GET", `${rp(repo)}/stargazers`),
 
     repos: (owner?: string) => call<Repo[]>("GET", `/v1/code/repos${qs({ owner })}`),
@@ -2313,7 +2352,7 @@ export function createCodeApi(
     changes: (repo: string, state?: ChangeState | string, page: { before?: number } & ChangeQuery = {}) =>
       call<Change[]>(
         "GET",
-        `${rp(repo)}/changes${qs({ state, before: page.before, q: page.q || undefined, author: page.author, label: page.label, review_requested: page.review_requested, draft: page.draft === undefined ? undefined : String(page.draft) })}`,
+        `${rp(repo)}/changes${qs({ state, before: page.before, q: page.q || undefined, author: page.author, label: page.label, review_requested: page.review_requested, draft: page.draft === undefined ? undefined : String(page.draft), assignee: page.assignee })}`,
       ),
     createChange: (repo: string, body: ChangeInput) => call<Change>("POST", `${rp(repo)}/changes`, body),
     /** By per-repo number, or by `chg_…` id (landed events and work items carry ids). */
@@ -2325,8 +2364,10 @@ export function createCodeApi(
     /** `bypass` (admin token) lands past the merge queue; it's audited. */
     landChange: (id: string, opts: { bypass?: boolean; lane?: Lane; method?: LandMethod } = {}) =>
       land(`${ch(id)}/land`, opts.bypass || opts.lane || opts.method ? opts : undefined),
-    updateChange: (id: string, patch: { title?: string; body?: string; draft?: boolean; labels?: string[]; work_item?: string }) => call<Change>("PATCH", ch(id), patch),
+    updateChange: (id: string, patch: { title?: string; body?: string; draft?: boolean; labels?: string[]; work_item?: string; assignee?: string | null }) => call<Change>("PATCH", ch(id), patch),
     approveRun: (id: string) => call<Change>("POST", `${ch(id)}/approve-run`),
+    /** A new pull request undoing a landed one (GitHub's Revert button): opened, not landed. */
+    revertChange: (id: string) => call<Change>("POST", `${ch(id)}/revert`),
     enqueue: (id: string, lane?: Lane, method?: LandMethod) => land(`${ch(id)}/enqueue`, { ...(lane ? { lane } : {}), ...(method ? { method } : {}) }),
     /** Moves a queued change to the other lane, keeping its place in time. */
     moveLane: (id: string, lane: Lane) => call<Change>("PATCH", `${ch(id)}/enqueue`, { lane }),
@@ -2567,24 +2608,37 @@ export function createCodeApi(
     /**
      * Where to send the browser to authorize the App; the answer also sets the cookie the
      * callback checks (sent with credentials). GitHub comes back to `returnTo` (a dashboard path)
-     * with `github=connected`, or `github=error&reason=state|denied|github|sealing`. `request`: a
-     * bot's `github` card the trip answers (docs/code/bots.md §4.6): coming back wakes the bot.
+     * with `github=connected`, or `github=error&reason=state|denied|github|sealing`. The fallback
+     * for an owner with no GitHub connection of its own (`ownerGithub`).
      */
-    githubAuthorize: (owner: string, returnTo: string, request?: string) =>
-      call<{ url: string }>("POST", "/v1/code/github/me/authorize", { owner, return_to: returnTo, ...(request ? { request } : {}) }),
+    githubAuthorize: (owner: string, returnTo: string) => call<{ url: string }>("POST", "/v1/code/github/me/authorize", { owner, return_to: returnTo }),
     /**
      * Where to send the browser to install the App, or change what an installation reaches (the
      * same cookie as `githubAuthorize`). GitHub's setup redirect comes back to `returnTo` with
      * `github=installed`, or `github=requested` when an organisation's owners must approve it.
-     * `request`: a bot's card the trip answers (docs/code/bots.md §4.6), as for `githubAuthorize`.
      */
-    githubInstall: (owner: string, returnTo: string, request?: string) =>
-      call<{ url: string }>("POST", "/v1/code/github/me/install", { owner, return_to: returnTo, ...(request ? { request } : {}) }),
+    githubInstall: (owner: string, returnTo: string) => call<{ url: string }>("POST", "/v1/code/github/me/install", { owner, return_to: returnTo }),
     githubDisconnect: async (owner: string): Promise<void> => {
       await call<null>("DELETE", `/v1/code/github/me${qs({ owner })}`);
     },
     /** 409 with `{connected: false, reconnect}` when the owner isn't connected or must connect again. */
     githubRepos: (owner: string, q?: string) => call<GithubRepoList>("GET", `/v1/code/github/me/repos${qs({ owner, q })}`),
+    /** The owner's one GitHub connection: anyone in the owner reads it (404 to anyone else). */
+    ownerGithub: (owner: string) => call<OwnerGithub>("GET", `/v1/code/owners/${enc(owner)}/github`),
+    /** What the owner's connection reaches, through its installations' own tokens. */
+    ownerGithubRepos: (owner: string, q?: string) => call<GithubRepoList>("GET", `/v1/code/owners/${enc(owner)}/github/repos${qs({ q })}`),
+    /**
+     * Connect the owner's GitHub (its managers): GitHub's web flow, back to `returnTo` with
+     * `github=connected`, `github=pick` (choose one of `pending`, then `ownerGithubBind`), or
+     * `github=error&reason=not_admin|bound_elsewhere|not_installed|github|state`. Installed nowhere
+     * the person administers: GitHub's install page first.
+     */
+    ownerGithubConnect: (owner: string, returnTo: string, installationId?: number) =>
+      call<{ url: string }>("POST", `/v1/code/owners/${enc(owner)}/github/connect`, { return_to: returnTo, ...(installationId ? { installation_id: installationId } : {}) }),
+    ownerGithubBind: (owner: string, installationId: number) => call<OwnerGithub>("POST", `/v1/code/owners/${enc(owner)}/github/bind`, { installation_id: installationId }),
+    ownerGithubUnbind: async (owner: string, installationId: number): Promise<void> => {
+      await call<null>("DELETE", `/v1/code/owners/${enc(owner)}/github/${installationId}`);
+    },
 
     /** The repo's API base, for snippets agents can copy. */
     url: (repo: string) => `${base}${rp(repo)}`,

@@ -4780,3 +4780,61 @@ async fn email_follows_the_inbox_as_each_person_chooses() {
     assert_eq!(w.a.code.send_mail().await.unwrap(), 0);
     assert!(take().is_empty());
 }
+
+/// A pull request's assignee (GitHub's): a writer gives it to someone who reads the repo, who hears
+/// of it in their inbox and finds it under `assignee=@me`; nobody who can't see the repo is one, a
+/// bot assigns nothing, and the timeline says who had it.
+#[tokio::test]
+async fn a_pull_request_is_assigned_to_a_person() {
+    let w = world().await;
+    let change = w.change("acme/web").await;
+    let at = format!("/v1/code/changes/{change}");
+    let (s, c) = w.as_person("ana", "PATCH", &at, Some(json!({ "assignee": "bo" }))).await;
+    assert_eq!((s, c["assignee"]["name"].as_str()), (StatusCode::OK, Some("bo")), "{c}");
+    let inbox = w.as_person("bo", "GET", "/v1/code/inbox", None).await.1;
+    assert_eq!((inbox[0]["reason"].as_str(), inbox[0]["subject"]["kind"].as_str()), (Some("assigned"), Some("change")), "{inbox}");
+    let mine = w.as_person("bo", "GET", "/v1/code/repos/acme/web/changes?assignee=@me", None).await.1;
+    assert_eq!(mine.as_array().map(|l| l.iter().map(|c| c["id"].clone()).collect::<Vec<_>>()), Some(vec![json!(change)]), "{mine}");
+    assert!(w.as_person("bo", "GET", "/v1/code/repos/acme/web/changes?assignee=none", None).await.1.as_array().unwrap().iter().all(|c| c["id"] != json!(change)));
+    // Someone who can't see the repo isn't one.
+    w.a.code.create_user_owner("cy", "Cy").unwrap().unwrap();
+    assert_eq!(w.as_person("ana", "PATCH", &at, Some(json!({ "assignee": "cy" }))).await.0, StatusCode::BAD_REQUEST);
+    let (s, c) = w.as_person("ana", "PATCH", &at, Some(json!({ "assignee": null }))).await;
+    assert_eq!((s, c.get("assignee")), (StatusCode::OK, None), "{c}");
+    let events = w.a.req("GET", &format!("{at}/events"), None, A).await.1;
+    let kinds: Vec<&str> = events.as_array().unwrap().iter().map(|e| e["kind"].as_str().unwrap()).filter(|k| k.contains("assigned")).collect();
+    assert_eq!(kinds, ["assigned", "unassigned"], "{events}");
+}
+
+/// Watching a repo (GitHub's Watch): all activity writes a watcher's row for each pull request or
+/// issue a person opens there and each comment; ignoring it leaves only mentions; the setting is a
+/// person's own.
+#[tokio::test]
+async fn watching_a_repo_reaches_the_inbox() {
+    let w = world().await;
+    let at = "/v1/code/repos/acme/web/watch";
+    assert_eq!(w.as_person("bo", "GET", at, None).await.1, json!({ "level": "participating" }));
+    assert_eq!(w.as_person("bo", "PUT", at, Some(json!({ "level": "loud" }))).await.0, StatusCode::BAD_REQUEST);
+    let (s, v) = w.a.req("PUT", at, Some(json!({ "level": "all" })), A).await;
+    assert_eq!((s, v["code"].as_str()), (StatusCode::FORBIDDEN, Some("not_a_person")), "{v}");
+    assert_eq!(w.as_person("bo", "PUT", at, Some(json!({ "level": "all" }))).await.1, json!({ "level": "all" }));
+    // A pull request and an issue ana opens: bo hears of both (she doesn't, of her own).
+    let (s, c) = w.as_person("ana", "POST", "/v1/code/repos/acme/web/changes", Some(json!({ "title": "watched", "message": "m", "files": { "w.txt": { "content": "w\n" } } }))).await;
+    assert_eq!(s, StatusCode::CREATED, "{c}");
+    let (s, i) = w.as_person("ana", "POST", "/v1/code/repos/acme/web/work", Some(json!({ "title": "watched issue" }))).await;
+    assert_eq!(s, StatusCode::CREATED, "{i}");
+    let rows = w.as_person("bo", "GET", "/v1/code/inbox", None).await.1;
+    let mut seen: Vec<(String, String)> = rows.as_array().unwrap().iter().map(|r| (r["reason"].as_str().unwrap().to_string(), r["subject"]["title"].as_str().unwrap().to_string())).collect();
+    seen.sort();
+    assert_eq!(seen, [("subscribed".to_string(), "watched".to_string()), ("subscribed".to_string(), "watched issue".to_string())], "{rows}");
+    assert!(w.as_person("ana", "GET", "/v1/code/inbox", None).await.1.as_array().unwrap().is_empty());
+    // Ignored: a comment no longer reaches bo, a mention still does.
+    w.as_person("bo", "POST", "/v1/code/inbox/done", Some(json!({ "ids": rows.as_array().unwrap().iter().map(|r| r["id"].clone()).collect::<Vec<_>>() }))).await;
+    w.as_person("bo", "PUT", at, Some(json!({ "level": "ignore" }))).await;
+    let cid = c["id"].as_str().unwrap();
+    w.as_person("ana", "POST", &format!("/v1/code/changes/{cid}/comments"), Some(json!({ "body": "a note" }))).await;
+    assert!(w.as_person("bo", "GET", "/v1/code/inbox", None).await.1.as_array().unwrap().is_empty());
+    w.as_person("ana", "POST", &format!("/v1/code/changes/{cid}/comments"), Some(json!({ "body": "@bo look" }))).await;
+    assert_eq!(w.as_person("bo", "GET", "/v1/code/inbox", None).await.1[0]["reason"], "mention");
+    assert_eq!(w.as_person("bo", "DELETE", at, None).await.1, json!({ "level": "participating" }));
+}

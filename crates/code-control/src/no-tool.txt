@@ -96,6 +96,11 @@ GET /v1/code/hosts                                                              
 POST /v1/code/hosts/hooks/{repo}                                                a host's own deliveries, verified with the repo's secret
 POST /v1/code/owners/{owner}/ci/runners                                         a credential: the runner's token is answered once
 DELETE /v1/code/owners/{owner}/ci/runners/{runner}                              a person's: revoking a machine that runs the owner's code
+GET /v1/code/owners/{owner}/github                                              no tool yet: an owner's GitHub connection, shown in its settings (bots use list_github_repos)
+GET /v1/code/owners/{owner}/github/repos                                        no tool yet: the import picker for people (bots use list_github_repos)
+POST /v1/code/owners/{owner}/github/connect                                     a person's: binding GitHub is OAuth in a browser, as an admin of the GitHub account
+POST /v1/code/owners/{owner}/github/bind                                        a person's: which installation serves an owner is its admins' call
+DELETE /v1/code/owners/{owner}/github/{installation}                            a person's: disconnecting an owner's GitHub is its admins' call
 GET /v1/code/owners/{owner}/hosts                                               a person's: an owner's host connections (their tokens)
 POST /v1/code/owners/{owner}/hosts                                              a credential: a host token, a person's to give
 DELETE /v1/code/owners/{owner}/hosts/{id}                                       a person's: an owner's host connections (their tokens)
@@ -234,6 +239,9 @@ GET /v1/code/repos/{owner}/{repo}/releases/latest                               
 GET /v1/code/repos/{owner}/{repo}/releases/watch                                a person's own watch of a repo's releases, on its Releases page
 PUT /v1/code/repos/{owner}/{repo}/releases/watch                                a person watching a repo's releases into their inbox: their call
 DELETE /v1/code/repos/{owner}/{repo}/releases/watch                             a person no longer watching a repo's releases
+GET /v1/code/repos/{owner}/{repo}/watch                                         a person's own watch of a repo, on its header
+PUT /v1/code/repos/{owner}/{repo}/watch                                         a person choosing what of a repo reaches their inbox: their call
+DELETE /v1/code/repos/{owner}/{repo}/watch                                      a person back to participating in a repo
 GET /v1/code/repos/{owner}/{repo}/releases/latest/download/{name}               the latest release's file, a link for a browser or curl
 GET /v1/code/repos/{owner}/{repo}/releases/download/{*path}                     a release's file by tag and name, a link for a browser or curl
 GET /v1/code/repos/{owner}/{repo}/releases/tags/{*tag}                          one release's page, in the dashboard; list_releases has each one whole
@@ -250,6 +258,7 @@ GET /v1/code/changes/{id}/revisions                                             
 GET /v1/code/changes/{id}/events                                                the dashboard's timeline; get_change answers the change as it is
 POST /v1/code/changes/{id}/reopen                                               a person's call from the pull request's page (an agent makes a new change instead)
 POST /v1/code/changes/{id}/update                                               a person's call from the pull request's page (an agent merges on its machine and pushes)
+POST /v1/code/changes/{id}/revert                                               a person's call from a landed pull request's page (an agent opens a change that undoes it)
 PUT /v1/code/changes/{id}/auto-land                                             a person's call: it lands as their landing (an agent lands when it's ready)
 DELETE /v1/code/changes/{id}/auto-land                                          a person's call from the pull request's page
 PUT /v1/code/changes/{id}/reactions/{emoji}                                     a person's reaction, in the dashboard
