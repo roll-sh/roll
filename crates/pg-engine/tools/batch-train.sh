@@ -165,6 +165,25 @@ trap 'prune; rm -rf "$LOCK"' EXIT
 : >"$RUN/result.part"
 RP=$(echo "$PORTS" | cut -d, -f1-3); IREF=$(echo "$PORTS" | cut -s -d, -f4)
 LEDGER=$H/flakes.tsv LIMIT=${BT_FLAKE_LIMIT:-3} PASS=0 HELD=
+# A green batch the push guard refused waits in the worktree for the coordinator's push with a
+# review (push.sh's header: it pushes the worktree's HEAD), and this batch would check origin
+# out over it: on 2026-12-18 cand/a352-40's green head was gone when the reviewed push ran from
+# the worktree, which "pushed" nothing, and since then the coordinator held the next waiter back
+# by hand. $H/unpushed names such a head ("<head> <origin's head then> <run>", written below).
+# This batch waits for it, BT_HELD_WAIT seconds at most (1800): until origin has moved (the
+# push, or anything else) or the file is removed (the head is given up). Then it goes on.
+if [ -s "$H/unpushed" ] && [ -d "$WT" ]; then
+  read -r UH UO UR <"$H/unpushed"
+  t0=$(date +%s)
+  while [ -s "$H/unpushed" ]; do
+    git -C "$WT" fetch -q origin "$BRANCH" 2>/dev/null
+    [ "$(git -C "$WT" rev-parse "origin/$BRANCH" 2>/dev/null)" = "$UO" ] || { log "unpushed $UH (batch $UR): origin has moved, going on"; break; }
+    [ $(( $(date +%s) - t0 )) -lt "${BT_HELD_WAIT:-1800}" ] || { log "unpushed $UH (batch $UR): not pushed in ${BT_HELD_WAIT:-1800} s, going on without it"; break; }
+    [ -f "$RUN/unpushed-waiting" ] || { log "waiting for the push with a review of $UH (batch $UR: green, refused by the push guard); rm $H/unpushed gives it up"; : >"$RUN/unpushed-waiting"; }
+    sleep "${BT_HELD_STEP:-20}"
+  done
+  rm -f "$H/unpushed"
+fi
 git -C "$REPO" fetch -q origin || { res "exit 1 fetch failed"; mv "$RUN/result.part" "$RUN/result"; exit 1; }
 [ -d "$WT" ] || git -C "$REPO" worktree add -q --detach "$WT" "origin/$BRANCH"
 ORIGIN=$(git -C "$WT" rev-parse "origin/$BRANCH")
@@ -364,6 +383,15 @@ if [ -n "$FINAL" ]; then
     # Origin moved (run the batch again), or push.sh's guard refused lines a candidate takes
     # back: push $HEAD from the worktree by hand with PUSH_REMOVAL_REVIEW (push.sh's header).
     res "push failed for $HEAD: $(grep -v '^ *$' "$RUN/push.log" | head -3 | paste -sd' ' -)"
+    # (The guard's refusal, not origin having moved: the head stays for a push with a review,
+    # and the next batch waits for it, above. A branch names it too, should the worktree go.)
+    NOW=$(git -C "$WT" rev-parse "origin/$BRANCH" 2>/dev/null)
+    if [ -n "$NOW" ] && git -C "$WT" merge-base --is-ancestor "$NOW" "$HEAD" 2>/dev/null; then
+      echo "$HEAD $NOW $(basename "$RUN")" >"$H/unpushed"
+      git -C "$WT" for-each-ref --format='%(refname:short)' 'refs/heads/unpushed/*' | while read -r b; do git -C "$WT" branch -q -D "$b" 2>/dev/null; done
+      git -C "$WT" branch -q -f "unpushed/$(basename "$RUN")" "$HEAD" 2>/dev/null
+      res "unpushed: $HEAD stays in $WT (branch unpushed/$(basename "$RUN")); the next batch waits up to ${BT_HELD_WAIT:-1800} s for its push with a review; rm $H/unpushed gives it up"
+    fi
   fi
   cat "$RUN/push.log" >>"$RUN/log"
   for c in $FINAL; do res "candidate $c $([ -n "$PUSHED" ] && echo landed || echo green-not-pushed)"; done

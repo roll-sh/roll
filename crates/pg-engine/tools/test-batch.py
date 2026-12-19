@@ -140,6 +140,109 @@ def batch(script, cands, caps='', stages=None):
         return result, passes, ledger, more
 
 
+def unpushed(script):
+    """A green batch the push guard refuses (its candidate takes back lines origin's last commit
+    added) stays in the worktree, named in bt/unpushed and by a branch; the next batch waits for
+    its push with a review: the worktree's head is still the green one while it waits, it goes
+    on from origin once that has moved, and without a push it goes on after BT_HELD_WAIT."""
+    import threading
+    import time
+    for pushed in (True, False):
+        with tempfile.TemporaryDirectory(prefix='batch-unpushed-') as d:
+            root = Path(d)
+            git = ['git', '-c', 'user.name=t', '-c', 'user.email=t@localhost', '-c', 'init.defaultBranch=main']
+            sh(*git, 'init', '-q', '--bare', str(root / 'origin.git'))
+            co = root / 'co'
+            tools = co / 'crates/pg-engine/tools'
+            shutil.copytree(TOOLS, tools, ignore=shutil.ignore_patterns('bench', 'compat', 'refimage', 'powercut', 'fdwtraffic', '__pycache__'))
+            shutil.copyfile(script, tools / 'batch-train.sh')
+            (co / '.gitignore').write_text('/target\n')
+            (co / 'crates/pg-icu').mkdir()
+            (co / 'crates/pg-icu/build.rs').write_text('fn main() {}\n')
+            (co / 'crates/pg-engine/tests').mkdir()
+            (co / 'crates/pg-engine/tests/alpha.rs').write_text(''.join(f'// alpha {i}\n' for i in range(40)))
+            sh(*git, 'init', '-q', cwd=co)
+            sh(*git, 'remote', 'add', 'origin', str(root / 'origin.git'), cwd=co)
+            sh(*git, 'add', '-A', cwd=co)
+            sh(*git, 'commit', '-q', '-m', 'base', cwd=co)
+            # Origin's last commit adds lines; candidate "takes" removes them (the guard refuses
+            # that), candidate "other" touches another file.
+            (co / 'crates/pg-engine/tests/guarded.rs').write_text(''.join(f'// a line somebody added {i}\n' for i in range(6)))
+            sh(*git, 'add', '-A', cwd=co)
+            sh(*git, 'commit', '-q', '-m', 'adds lines', cwd=co)
+            sh(*git, 'push', '-q', 'origin', f'HEAD:refs/heads/{BRANCH}', cwd=co)
+            base = sh(*git, 'rev-parse', 'HEAD', cwd=co).strip()
+            (co / 'crates/pg-engine/tests/guarded.rs').write_text('// all of it rewritten\n')
+            sh(*git, 'commit', '-q', '-am', 'takes', cwd=co)
+            sh(*git, 'push', '-q', 'origin', 'HEAD:refs/heads/cand/takes', cwd=co)
+            sh(*git, 'checkout', '-q', '--detach', base, cwd=co)
+            (co / 'crates/pg-engine/tests/alpha.rs').write_text('// other\n' + ''.join(f'// alpha {i}\n' for i in range(40)))
+            sh(*git, 'commit', '-q', '-am', 'other', cwd=co)
+            sh(*git, 'push', '-q', 'origin', 'HEAD:refs/heads/cand/other', cwd=co)
+            sh(*git, 'checkout', '-q', '--detach', base, cwd=co)
+            (root / 'train.sh').write_text(TRAIN)
+            (root / 'train.sh').chmod(0o755)
+            cpus = ','.join(str(c) for c in sorted(os.sched_getaffinity(0)))
+            env = dict(os.environ, HOME=str(root / 'home'), STUB_ROOT=str(root), BT_HOME=str(root / 'bt'), BT_FULL='0', BT_KEEPALIVE='0',
+                       BT_CPUS=cpus, BT_TRAIN_SCRIPT=str(root / 'train.sh'), BT_PREFIX='stub', BT_HELD_STEP='0.2', BT_HELD_WAIT='3',
+                       HEAVY_LOCK=str(root / 'heavy-lock'), HEAVY_MIN_FREE_GB='0', GIT_CONFIG_GLOBAL='/dev/null',
+                       GIT_AUTHOR_NAME='t', GIT_AUTHOR_EMAIL='t@localhost', GIT_COMMITTER_NAME='t', GIT_COMMITTER_EMAIL='t@localhost')
+            for k in ('BT_DRY', 'BT_PORTS', 'BT_FLAKE_LIMIT', 'BT_KEEP_DEPS', 'BT_KEEP_TARGET', 'BT_STAGES', 'BT_GATE_MAX_MB', 'HEAVY_NO_SLOT',
+                      'HEAVY_NICE', 'CARGO_TARGET_DIR', 'QC_MAP', 'QC_DIR', 'PUSH_DRY', 'PUSH_REMOVAL_REVIEW'):
+                env.pop(k, None)
+            (root / 'home/.cargo/bin').mkdir(parents=True)
+            (root / 'home/.cargo/bin/cargo').write_text('#!/bin/sh\nexit 0\n')
+            (root / 'home/.cargo/bin/cargo').chmod(0o755)
+            (root / 'home/.local/bin').mkdir(parents=True)
+            (root / 'home/.local/bin/systemctl').write_text('#!/bin/sh\n[ "$2" = set-property ]\n')
+            (root / 'home/.local/bin/systemctl').chmod(0o755)
+
+            def run(name, cand):
+                r = root / 'bt/runs' / name
+                r.mkdir(parents=True)
+                p = subprocess.run(['sh', str(tools / 'batch-train.sh'), cand], env=dict(env, BT_RUN=str(r)), cwd=co,
+                                   stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=120)
+                assert (r / 'result').exists(), f'no result: {p.stdout}{p.stderr}'
+                # (What the unit's log gets: the script's own lines, here on its stdout.)
+                return (r / 'result').read_text().splitlines(), p.stdout + p.stderr
+
+            head = lambda: sh(*git, 'rev-parse', 'HEAD', cwd=root / 'bt/wt').strip()
+            origin = lambda: sh(*git, 'ls-remote', str(root / 'origin.git'), BRANCH).split()[0]
+            result, _ = run('one', 'cand/takes')
+            green = head()
+            assert any(l.startswith('push failed') for l in result) and 'candidate cand/takes green-not-pushed' in result, result
+            assert any(l.startswith(f'unpushed: {green}') for l in result), result
+            expect(((root / 'bt/unpushed').read_text().split(), origin()), ([green, base, 'one'], base), 'the unpushed head\'s record; origin as it was')
+            expect(sh(*git, 'rev-parse', 'unpushed/one', cwd=root / 'bt/wt').strip(), green, 'the branch that names it')
+            seen = {}
+
+            def review():
+                # (The coordinator's push with a review, from the worktree, once the next batch waits.)
+                deadline = time.time() + 60
+                while not (root / 'bt/runs/two/unpushed-waiting').exists() and time.time() < deadline:
+                    time.sleep(0.05)
+                seen['head'] = head()
+                if pushed:
+                    sh(*git, 'push', '-q', 'origin', f'HEAD:refs/heads/{BRANCH}', cwd=root / 'bt/wt')
+            t = threading.Thread(target=review, daemon=True)
+            t0 = time.time()
+            t.start()
+            result, log = run('two', 'cand/other')
+            t.join(timeout=10)
+            expect(seen.get('head'), green, 'the worktree\'s head while the next batch waits')
+            assert 'waiting for the push with a review' in log, log
+            assert not (root / 'bt/unpushed').exists(), 'the record stays after the wait'
+            if pushed:
+                assert 'origin has moved' in log and 'going on without it' not in log, log
+                expect([l for l in result if l.startswith('candidate ')], ['candidate cand/other landed'], 'the next batch, on the pushed head')
+                assert sh(*git, 'merge-base', '--is-ancestor', green, origin(), cwd=co) == '', 'origin has the green head and the next candidate'
+            else:
+                # (BT_HELD_WAIT in whole seconds of the clock: 2 to 3 s of this run.)
+                assert 'going on without it' in log and time.time() - t0 >= 1.9, f'{time.time() - t0:.1f} s: {log}'
+                expect([l for l in result if l.startswith('candidate ')], ['candidate cand/other landed'], 'the next batch, without the unpushed head')
+                assert sh(*git, 'rev-list', '--count', f'{base}..{origin()}', cwd=co).strip() == '1', 'origin has the next candidate alone'
+
+
 def verdicts(result):
     """What a result says of each candidate, and whether it would push."""
     return sorted(' '.join(l.split()[:4]) for l in result if l.startswith('candidate ')), any(l.startswith('dry run: would push') for l in result)
@@ -216,4 +319,5 @@ if __name__ == '__main__':
         other = args[i + 1]
         del args[i:i + 2]
     check(args[0] if args else TOOLS / 'batch-train.sh', other)
+    unpushed(args[0] if args else TOOLS / 'batch-train.sh')
     print('ok' + (f': the same candidates at fault and landed as {other}' if other else ''))

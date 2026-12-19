@@ -45206,6 +45206,16 @@ A head held by a marked measurement for 30 minutes (TRAIN_WAIT_LONG) now says so
 marked process, how long ago it was marked and its command, and the same line in
 ~/.cache/pg-engine-train/full/held while the wait lasts.
 
+**A green batch the push guard refused** (cand/a363-24). Its head was only the batch
+worktree's HEAD, and the next batch checked origin out over it: on 2026-12-18 the push with a
+review of cand/a352-40's green head "pushed" nothing, and since then the coordinator held the
+next waiter back by hand whenever a candidate might trip the guard. batch-train.sh now records
+such a head (~/.cache/pg-engine-train/unpushed: head, origin's head then, the run; a branch
+unpushed/<run> in the worktree's repository), says so in the result, and the next batch waits
+before it touches the worktree: until origin has moved (the push with a review, made from the
+worktree as before) or the record is removed (the head given up), 30 minutes at most
+(BT_HELD_WAIT). tools/test-batch.py has both ends (a real refusal by push.sh).
+
 **dist binaries, built once** (cand/a363-20). A measured pair is two dist builds, about 50
 minutes each of fat LTO, and the base arm is one of a few commits (origin's head, a landed
 candidate) that every agent measuring against it built again. tools/dist.sh keeps each build's
