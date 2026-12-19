@@ -3235,6 +3235,105 @@ async fn a_masking_rule_that_cannot_be_run_never_answers_the_value() {
     }
 }
 
+/// A `flattened` or `flat_object` field's root holds every key's values, whatever the keys
+/// are named: a reader one key is hidden from (field level security, both dialects) or
+/// masked for (OpenSearch Security) doesn't read the root, or the rule would change `_source`
+/// and leave the value to a suggester, a script, a sort, an aggregation and
+/// every query on the root (a match is a guess confirmed). The keys the reader may see are
+/// still read by their own paths. Each row is first shown to answer a reader of everything.
+#[tokio::test]
+async fn a_hidden_key_is_never_read_through_its_fields_root() {
+    use Kept::*;
+    let es = Cluster::in_memory("flatroot").await;
+    let cfg = search_es::ClusterConfig { dialect: search_es::Dialect::OpenSearch, unsealed_secrets: true, ..search_es::ClusterConfig::new("flatrootos") };
+    let os = Cluster::open(cfg, std::sync::Arc::new(search_es::MemoryStore::new())).await.unwrap();
+    let mut failures: Vec<String> = Vec::new();
+    for (c, dialect) in [(&es, search_es::Dialect::Elasticsearch), (&os, search_es::Dialect::OpenSearch)] {
+        let elastic = dialect == search_es::Dialect::Elasticsearch;
+        let mapping = format!(r#"{{"settings":{{"number_of_shards":1}},"mappings":{{"properties":{{"docid":{{"type":"keyword"}},"flat":{{"type":"{}"}}}}}}}}"#, if elastic { "flattened" } else { "flat_object" });
+        let (s, v) = call(c, "PUT", "/fo", &mapping, None).await;
+        assert!(s < 300, "{dialect:?} mapping: {s} {}", v.to_json());
+        for i in 1..=3 {
+            let doc = format!(r#"{{"docid":"d{i}","flat":{{"secret":"zqxcanaryflat{i}","open":"open{i}"}}}}"#);
+            assert!(call(c, "PUT", &format!("/fo/_doc/{i}?refresh=true"), &doc, None).await.0 < 300);
+        }
+        let readers: Vec<(&str, Option<String>)> = if elastic {
+            let role = r#"{"indices":[{"names":["fo"],"privileges":["read"],"field_security":{"grant":["*"],"except":["flat.secret"]}}]}"#;
+            assert_eq!(call(c, "PUT", "/_security/role/fl", role, None).await.0, 200);
+            assert_eq!(call(c, "PUT", "/_security/user/fl", r#"{"password":"fl-password-1","roles":["fl"]}"#, None).await.0, 200);
+            vec![("an excluded key", Some(basic("fl")))]
+        } else {
+            let mut readers = Vec::new();
+            for (name, what, rule) in [
+                ("fl", "an excluded key", r#""fls":["~flat.secret"]"#),
+                ("mk", "a masked key", r#""masked_fields":["flat.secret"]"#),
+                ("mp", "a key masked by a pattern", r#""masked_fields":["flat.s*"]"#),
+            ] {
+                for (m, u, b) in [
+                    ("PUT", format!("/_plugins/_security/api/roles/{name}"), format!(r#"{{"cluster_permissions":["cluster_composite_ops_ro"],"index_permissions":[{{"index_patterns":["fo"],{rule},"allowed_actions":["read"]}}]}}"#)),
+                    ("PUT", format!("/_plugins/_security/api/internalusers/{name}"), r#"{"password":"Flat-root-1234!"}"#.to_string()),
+                    ("PUT", format!("/_plugins/_security/api/rolesmapping/{name}"), format!(r#"{{"users":["{name}"]}}"#)),
+                ] {
+                    let (s, v) = call(c, m, &u, &b, None).await;
+                    assert!(s < 300, "{m} {u}: {s} {}", v.to_json());
+                }
+                readers.push((what, Some(format!("Basic {}", base64::engine::general_purpose::STANDARD.encode(format!("{name}:Flat-root-1234!"))))));
+            }
+            readers
+        };
+        let query = |q: &str| format!(r#"{{"_source":false,"query":{q}}}"#);
+        let mut rows: Vec<(&str, &str, String, Kept)> = vec![
+            ("POST", "/fo/_search", r#"{"query":{"match_all":{}}}"#.into(), Out("zqxcanaryflat")),
+            ("POST", "/fo/_search", r#"{"size":0,"suggest":{"a":{"text":"zqxcanaryflax1","term":{"field":"flat","suggest_mode":"always"}}}}"#.into(), Out("zqxcanaryflat")),
+            ("POST", "/fo/_search", r#"{"_source":false,"script_fields":{"a":{"script":"doc.containsKey('flat') && doc['flat'].size() > 0 ? doc['flat'] : 'none'"}}}"#.into(), Out("zqxcanaryflat")),
+            ("POST", "/fo/_search", r#"{"_source":false,"sort":{"_script":{"type":"string","script":"doc.containsKey('flat') && doc['flat'].size() > 1 ? doc['flat'][1] : 'none'"}}}"#.into(), Out("zqxcanaryflat")),
+            ("POST", "/fo/_search", query(r#"{"term":{"flat":"zqxcanaryflat1"}}"#), NoHits),
+            ("POST", "/fo/_search", query(r#"{"prefix":{"flat":"zqx"}}"#), NoHits),
+            ("POST", "/fo/_search", query(r#"{"wildcard":{"flat":"zqx*"}}"#), NoHits),
+            ("POST", "/fo/_search", query(r#"{"match":{"flat":"zqxcanaryflat1"}}"#), NoHits),
+            ("POST", "/fo/_search", query(r#"{"range":{"flat":{"gte":"zqx"}}}"#), NoHits),
+            ("POST", "/fo/_search", query(r#"{"query_string":{"query":"zqxcanaryflat1"}}"#), NoHits),
+            ("POST", "/fo/_search", query(r#"{"multi_match":{"query":"zqxcanaryflat1","fields":["*"]}}"#), NoHits),
+            // The key by its own path.
+            ("POST", "/fo/_search", query(r#"{"term":{"flat.secret":"zqxcanaryflat1"}}"#), NoHits),
+            ("POST", "/fo/_search", query(r#"{"exists":{"field":"flat.secret"}}"#), NoHits),
+        ];
+        if elastic {
+            // A `flattened` root has doc values; a `flat_object`'s refuses them for everyone.
+            rows.push(("POST", "/fo/_search", r#"{"size":0,"aggs":{"a":{"terms":{"field":"flat"}}}}"#.into(), Out("zqxcanaryflat")));
+            rows.push(("POST", "/fo/_search", r#"{"_source":false,"sort":[{"flat":"desc"}],"docvalue_fields":["flat"]}"#.into(), Out("zqxcanaryflat")));
+        }
+        for (m, uri, body, kept) in &rows {
+            let (s, v) = call_bytes(c, m, uri, body, None).await;
+            let teeth = match kept {
+                Out(bytes) => v.contains(bytes),
+                NoHits => !v.contains(r#""hits":[]"#),
+            };
+            if s != 200 || !teeth {
+                failures.push(format!("{dialect:?}, a reader of everything, {m} {uri} {body}: {s} {v}"));
+            }
+            for (who, auth) in &readers {
+                let (s, v) = call_bytes(c, m, uri, body, auth.clone()).await;
+                let leaks = match kept {
+                    Out(bytes) => v.contains(bytes),
+                    NoHits => s == 200 && !v.contains(r#""hits":[]"#),
+                };
+                if s >= 500 || leaks {
+                    failures.push(format!("{dialect:?}, {who}, {m} {uri} {body}: {s} {v}"));
+                }
+            }
+        }
+        // The key the reader may see is still read, by its own path.
+        for (who, auth) in &readers {
+            let (s, v) = call_as(c, "POST", "/fo/_search", &query(r#"{"term":{"flat.open":"open1"}}"#), auth.clone()).await;
+            if (s, hits(&v)) != (200, 1) {
+                failures.push(format!("{dialect:?}, {who}, the visible key: {s} {}", v.to_json()));
+            }
+        }
+    }
+    assert!(failures.is_empty(), "{} rows:\n{}", failures.len(), failures.join("\n"));
+}
+
 /// A link to a cluster `far` that is never reached: naming it beside a loopback leaves the
 /// request as written.
 struct FarLink;
