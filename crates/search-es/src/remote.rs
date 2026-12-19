@@ -277,7 +277,7 @@ pub fn loopback_as_local(ctx: &crate::rest::Ctx) -> EsResult<Option<String>> {
         return Ok(None);
     }
     let Some(index) = ctx.path_param("index") else { return Ok(None) };
-    if ctx.principal.get().and_then(|p| p.os()).is_some_and(|id| id.link.is_some()) {
+    if ctx.request.header(links::REMOTE_ACCESS_HEADER).is_some() {
         return Ok(None);
     }
     let st = ctx.state();
