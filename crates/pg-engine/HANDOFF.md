@@ -45994,6 +45994,26 @@ EXECUTE 2.5 s in the lock's queue). Without the fix the test reads 0 and 5 at it
 check. Left: a portal bound for one statement and run after another statement's plan was
 counted is found by the statement, so that is right; EXPLAIN EXECUTE has no second binding.
 
+**The gate's tests on the measurement lanes' CPUs, a trial** (cand/a363-33; caps line `wide 1`,
+off until the coordinator writes it). Gate 20261219-215619 (pool 5), its unit's cgroup read
+every 10 s: the build used 5.1 of the train's 12 CPUs and waited for one 6% of the time (it
+lacks parallelism: one crate, whose check alone is 91 s after a one-file change); the tests
+used 8.4 and a task of theirs waited 46% of the time while regress ran, 5.1 and 16% in their
+last minute. parallel_scan's tests take 242 s alone and 350-450 s in a gate. The 12 CPUs
+(0-5,18-23) are the ones every agent's builds and the full suite use; the other 24 are
+tools/lane.sh's three lanes. With `wide 1` batch-train.sh gives the train TRAIN_WIDE_CPUS
+(BT_WIDE_CPUS, 6-17,24-35), and verification-train.sh starts a tests or checked stage's test
+binaries on the train's CPUs and those when no measurement is marked as running at that
+moment (`train-wait.sh --running`); the builds, clippy, the crash stages and the reference
+suites stay where they were. No measurement begins while a batch train runs (lane.sh waits
+for it), and one the train did not wait out keeps the stage on the 12. The pass's `cpus.log`
+says what each stage ran on. tools/test-train.py `check_wide` and tools/test-batch.py (a
+mutant that ignores the running measurement and one that drops the cap fail them). To read:
+three gates each way, the tests' time and work, and the lanes' logs for a measurement begun
+right after a wide gate (`foreign load ... before`). Also seen, not explained: a candidate of
+tools and HANDOFF alone (a363-29) compiled pg-engine for 59 s in its gate, where the same
+kind of change leaves it fresh in 1.5 s in an agent's target.
+
 **regress as pg_regress runs it** (cand/a363-17, an opt-in, not the gate's). `PGREGRESS_GROUPS=1`
 runs each `test:` line's files side by side on both servers. One run beside the schedule's
 order, same build: 265 s against 466 s, and 1,283 units newly differing in 38 files

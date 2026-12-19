@@ -74,6 +74,14 @@
 #                  tools/test-weights.tsv; logs tests/<stage>-<binary>.<i>.log. A run of named
 #                  tests (TRAIN_TESTS, a second pass's) is one process as before, and a binary
 #                  that cannot list its tests fails as "<binary>:list".
+#   TRAIN_WIDE_CPUS  CPUs the test binaries of tests and checked may use beside the train's own
+#                  ("6-17,24-35": the measurement lanes', tools/lane.sh), when no measurement
+#                  is marked as running as the stage starts (tools/train-wait.sh --running;
+#                  none begins while a batch train runs: tools/lane.sh waits for it). The
+#                  gate's tests were short of CPUs on the train's 12: 8.4 used, a task of
+#                  theirs waiting for one 46% of the time (gate 20261219-215619). Builds,
+#                  clippy and the reference suites stay on the train's CPUs. What a stage
+#                  ran on: $TRAIN_DIR/cpus.log.
 #   TRAIN_POOL     the test binaries tests and checked each run at once (default 1: one after
 #                  another, as cargo test does). More: the longest first (golden, parallel_scan,
 #                  ...), each with TRAIN_THREADS threads, so a lane has up to TRAIN_POOL x
@@ -251,7 +259,18 @@ crate_tests() {
     i=1; while [ "$i" -le "$n" ]; do echo "$s%$i/$n"; i=$((i + 1)); done
   done)
   rm -f "$D/tests/$stage"-*.log
-  echo $order | tr ' ' '\n' | TRAIN_ONE="$stage $bins" xargs -P "$POOL" -n 1 sh "$0"
+  # (TRAIN_WIDE_CPUS: the stage's processes on those CPUs too, unless a measurement runs.)
+  wide=
+  if [ -n "${TRAIN_WIDE_CPUS:-}" ]; then
+    own=$(taskset -cp $$ 2>/dev/null | sed 's/.*: //')
+    if [ -z "$own" ] || "$TOOLS/train-wait.sh" --running; then
+      echo "$stage: CPUs ${own:-?} (a measurement runs) $(date +%T)" >>"$D/cpus.log"
+    else
+      wide="taskset -c $own,$TRAIN_WIDE_CPUS"
+      echo "$stage: CPUs $own,$TRAIN_WIDE_CPUS $(date +%T)" >>"$D/cpus.log"
+    fi
+  fi
+  echo $order | tr ' ' '\n' | TRAIN_ONE="$stage $bins" $wide xargs -P "$POOL" -n 1 sh "$0"
   for s in $BINS; do
     for f in "$D/tests/$stage-$s.bad" "$D/tests/$stage-$s".*.bad; do
       [ -f "$f" ] || continue

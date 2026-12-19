@@ -25,6 +25,8 @@ failure in every stage:
   read are yet to be fetched; their status lines either way;
 - TRAIN_SHARDS: a binary's tests in two processes, every test in exactly one, a failure reported
   as the binary's; named tests in one process; a binary that lists no tests fails;
+- TRAIN_WIDE_CPUS: the test binaries on the train's CPUs and those, the builds and the crash
+  stages on the train's alone; all on the train's alone while a measurement is marked running;
 - TRAIN_INCREMENTAL=1: the builds without CARGO_INCREMENTAL=0; TRAIN_MEASURE_YIELD=1: while a
   measurement is marked as running no crash or power stage starts, and the tests do;
 - the builds: verify, verify-checked, clippy, and the power cut build in `--profile verify-power`,
@@ -51,7 +53,7 @@ a = sys.argv[1:]
 power = '--features' in a
 def note(what):
     with open(os.path.join(os.environ['STUB_ROOT'], 'cargos'), 'a') as f:
-        f.write(json.dumps({'what': what, 'args': a[:3], 'power': power, 'jobs': os.environ.get('CARGO_BUILD_JOBS'), 'incremental': os.environ.get('CARGO_INCREMENTAL'), 'at': time.monotonic()}) + '\n')
+        f.write(json.dumps({'what': what, 'args': a[:3], 'power': power, 'jobs': os.environ.get('CARGO_BUILD_JOBS'), 'incremental': os.environ.get('CARGO_INCREMENTAL'), 'cpus': sorted(os.sched_getaffinity(0)), 'at': time.monotonic()}) + '\n')
 note('start')
 if a[0] == 'clippy':
     sys.exit(0)
@@ -82,7 +84,7 @@ note('end')
 TESTBIN = r'''import json, os, sys, time
 build, name, args = sys.argv[1], sys.argv[2], sys.argv[3:]
 env = {k: v for k, v in sorted(os.environ.items()) if k.startswith('CRASH_')}
-run = {'build': build, 'bin': name, 'args': args, 'env': env, 'threads': os.environ.get('RUST_TEST_THREADS')}
+run = {'build': build, 'bin': name, 'args': args, 'env': env, 'threads': os.environ.get('RUST_TEST_THREADS'), 'cpus': sorted(os.sched_getaffinity(0))}
 def trace(what):
     with open(os.environ['STUB_ROOT'] + '/trace', 'a') as f:
         f.write(json.dumps(dict(run, what=what, at=time.monotonic())) + '\n')
@@ -134,7 +136,7 @@ REF_SUITES = r'''ref_suite() {
 '''
 
 
-def train(script, fail, pool=None, jobs=None, crash=None, refs=None, shards=None, named=None):
+def train(script, fail, pool=None, jobs=None, crash=None, refs=None, shards=None, named=None, cpus=None):
     """Run `script` in a scratch checkout: its status lines (times out), .fails and runs."""
     with tempfile.TemporaryDirectory(prefix='train-check-') as d:
         root = Path(d)
@@ -184,15 +186,18 @@ def train(script, fail, pool=None, jobs=None, crash=None, refs=None, shards=None
             env['TRAIN_STAGES'] = 'build,regress,iso,dump'
             if refs == 'serial':
                 env['TRAIN_REF_POOL'] = '1'
-        for k in ('TRAIN_TESTS', 'TRAIN_SHARDS', 'TRAIN_THREADS', *(() if pool else ('TRAIN_POOL',)), *(() if jobs else ('TRAIN_JOBS',)), 'TRAIN_ENGINE_BIN', 'TRAIN_PGO_PROFDATA', 'TRAIN_PORTS', 'TRAIN_ISO_REF',
+        for k in ('TRAIN_TESTS', 'TRAIN_SHARDS', 'TRAIN_WIDE_CPUS', 'TRAIN_THREADS', *(() if pool else ('TRAIN_POOL',)), *(() if jobs else ('TRAIN_JOBS',)), 'TRAIN_ENGINE_BIN', 'TRAIN_PGO_PROFDATA', 'TRAIN_PORTS', 'TRAIN_ISO_REF',
                   'TRAIN_PLAN', 'RUST_TEST_THREADS', 'CARGO_TARGET_DIR'):
             env.pop(k, None)
         if shards is not None:
             env['TRAIN_SHARDS'] = shards
         if named:
             env['TRAIN_TESTS'] = named
-        r = subprocess.run(['sh', str(tools / 'verification-train.sh')], env=env, stdin=subprocess.DEVNULL,
-                           capture_output=True, text=True, timeout=120)
+        # (cpus: (the train's own, TRAIN_WIDE_CPUS), as lists for taskset.)
+        if cpus:
+            env['TRAIN_WIDE_CPUS'] = cpus[1]
+        r = subprocess.run([*(['taskset', '-c', cpus[0]] if cpus else []), 'sh', str(tools / 'verification-train.sh')], env=env,
+                           stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=120)
         td = root / 'train'
         assert (td / 'status').exists(), r.stdout + r.stderr
         status = []
@@ -357,6 +362,42 @@ def check_shards(script):
         TESTS.update(saved)
 
 
+def check_wide(script):
+    """TRAIN_WIDE_CPUS: the test binaries of tests and checked on the train's CPUs and those,
+    the builds and the crash stages on the train's alone; with a measurement marked as running
+    as a stage starts, its test binaries on the train's alone too."""
+    have = sorted(os.sched_getaffinity(0))
+    if len(have) < 4:
+        return
+    own, more = have[:2], have[2:4]
+    lists = (','.join(map(str, own)), ','.join(map(str, more)))
+    for measuring in (False, True):
+        with tempfile.TemporaryDirectory(prefix='train-wide-') as d:
+            holder = subprocess.Popen(['sleep', '60'])
+            try:
+                if measuring:
+                    stat = open(f'/proc/{holder.pid}/stat').read().rsplit(') ', 1)[1].split()
+                    Path(d, f'running.{holder.pid}').write_text(f'{holder.pid} {stat[19]}\n')
+                os.environ['PG_ENGINE_MEASURE_DIR'] = d
+                status, _, trace, (cargos, _) = train(script, '', pool='3', cpus=lists)
+            finally:
+                os.environ.pop('PG_ENGINE_MEASURE_DIR', None)
+                holder.kill()
+                holder.wait()
+        expect(status[-1], 'done 0', 'the last status line with TRAIN_WIDE_CPUS')
+        starts = [t for t in trace if t['what'] == 'start']
+        staged = lambda t: t['bin'] == 'crash_random' and (t['env'] or t['args'])
+        tests = {tuple(t['cpus']) for t in starts if not staged(t)}
+        want = tuple(own) if measuring else tuple(own + more)
+        expect(tests, {want}, f"the test binaries' CPUs (a measurement runs: {measuring})")
+        crash = {tuple(t['cpus']) for t in starts if staged(t)}
+        expect(crash, {tuple(own)}, "the crash and power stages' CPUs with TRAIN_WIDE_CPUS")
+        expect({tuple(c['cpus']) for c in cargos}, {tuple(own)}, "the builds' CPUs with TRAIN_WIDE_CPUS")
+    # Without it: where the train runs.
+    _, _, trace, _ = train(script, '', pool='3', cpus=(lists[0], ''))
+    expect({tuple(t['cpus']) for t in trace if t['what'] == 'start'}, {tuple(own)}, 'CPUs without TRAIN_WIDE_CPUS')
+
+
 def check_refs(script):
     for refs in ('at-once', 'serial', 'no-sources'):
         status, fails, _, at = train(script, '', refs=refs)
@@ -391,6 +432,7 @@ if __name__ == '__main__':
     check_refs(script)
     check_knobs(script)
     check_shards(script)
+    check_wide(script)
     if other:
         same(script, other)
     print('ok' + (f': same runs, status lines and .fails as {other}' if other else ''))

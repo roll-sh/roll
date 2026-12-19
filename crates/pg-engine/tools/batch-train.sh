@@ -79,6 +79,13 @@
 # batch instead; BT_FULL=0 starts no full suite. Each landing leaves $BT_HOME/landed/<head>:
 # "base <origin before>" and a line "<candidate> <its commits as landed>" each, which the full
 # suite reads to tell candidates apart.
+# "wide 1": the tests stage's test binaries may also run on the measurement lanes' CPUs
+# (BT_WIDE_CPUS, default 6-17,24-35: tools/lane.sh's three lanes), when no measurement is marked
+# as running as the stage starts (TRAIN_WIDE_CPUS, tools/verification-train.sh). The train's own
+# CPUs are the ones every agent's builds use, and its tests waited for a CPU nearly half the
+# time there; a measurement cannot begin while a train runs, and the one a train did not wait
+# out (BT_MEASURE_WAIT) keeps the stage where it was. A trial (2026-12-19): the pass's
+# cpus.log says what each stage ran on.
 # More caps lines: "nice N" (the train's priority, tools/heavy.sh's HEAVY_NICE; 19 without) and
 # "groups 1": the regress stage runs each `test:` line's files side by side on both servers, as
 # pg_regress runs its schedule (PGREGRESS_GROUPS, tests/harness/regress.rs): 102 s for 297
@@ -255,6 +262,9 @@ train() {
   # held at the limit.)
   GR=$(cap groups)
   [ -n "$GR" ] && log "caps: groups $GR"
+  # ("wide 1": the tests' processes on the measurement lanes' CPUs too, header.)
+  WD=$(cap wide)
+  [ -n "$WD" ] && log "caps: wide $WD (${BT_WIDE_CPUS:-6-17,24-35})"
   [ -z "$NI" ] || export HEAVY_NICE="$NI"
   [ "$INC" = 1 ] && keepalive
   ICU=$H/icu4c/$(sha256sum "$WT/crates/pg-icu/build.rs" | cut -c1-16)
@@ -263,6 +273,7 @@ train() {
   HEAVY_NO_SLOT=1 taskset -c "$CPUS" "$WT/crates/pg-engine/tools/heavy.sh" env TRAIN_DIR="$TD" TRAIN_PREFIX="$P" PG_ICU_CACHE="$ICU" \
     ${J:+TRAIN_JOBS="$J"} ${T:+TRAIN_THREADS="$T"} ${PL:+TRAIN_POOL="$PL"} \
     ${CJ:+TRAIN_CRASH_JOBS="$CJ"} ${RF:+TRAIN_REF_POOL="$RF"} ${INC:+TRAIN_INCREMENTAL="$INC"} ${GR:+TRAIN_REGRESS_GROUPS=1} \
+    ${WD:+TRAIN_WIDE_CPUS="${BT_WIDE_CPUS:-6-17,24-35}"} \
     ${RP:+TRAIN_PORTS="$RP"} ${IREF:+TRAIN_ISO_REF="127.0.0.1:$IREF"} TRAIN_NO_CHECKOUT=1 CARGO_TARGET_DIR="$WT/target" \
     TRAIN_STAGES="${1:-$GATE}" TRAIN_TESTS="${2:-}" \
     "${BT_TRAIN_SCRIPT:-$WT/crates/pg-engine/tools/verification-train.sh}" >>"$RUN/train.log" 2>&1
