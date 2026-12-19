@@ -1510,15 +1510,16 @@ POST   /v1/code/agents/{owner}/bots/{handle}/actions/{id}/undo → BotAction
 GET    /v1/code/agents/{owner}/bots/{handle}/profile → BotProfileRead
        the bot's own turn only, for the person it works for (403 `not_a_turn` for anyone else: its admins, another bot, the
        person's own token; 404 a turn for no person). In their own signed-in chat with it (`in_chat`): their confirmed
-       `preferences` (empty, `preferences_off: true`, when they keep them from bots that aren't theirs, or it's another
-       person's own bot) and `notes`; elsewhere nothing (`preferences: []`, `notes: null`). bots.md §7.9
+       `preferences` and `notes` (both empty, `preferences_off` and `notes_off` true, when they keep them from bots that
+       aren't theirs, or it's another person's own bot); elsewhere nothing (`preferences: []`, `notes: null`). bots.md §7.9
 POST   /v1/code/agents/{owner}/bots/{handle}/profile {kind: "preference" | "note", text} → 201 {status: "waiting_on_person", entry: ProfileEntry (pending), action, approval: BotRequest}
        the entry loads nowhere until the person answers its card (`profile_confirm`) `confirm`, or confirms it on their page.
        {kind: "secret", name} → 202 {status: "waiting_on_person", approval: BotRequest}: a card (`profile_secret: {name, project,
        environment, command}`) naming the person's own profile project (made on first use, kept by id); its `saved` answer is a
        409 `not_saved` until the key is there. A body with `text` or `value`, or a name past 64, is a 400. Only in the person's
        own chat (403 `not_your_chat`), from a turn that holds nothing untrusted, by its row or its token's live flow-guard mark
-       (403 `untrusted_turn`; the flow guard holds it too: `flow_guard`). 409 `no_secrets` (no roll secrets), `profile_project`
+       (403 `untrusted_turn`; the flow guard holds it too: `flow_guard`). After the turn read private data (its token's
+       live `private` mark) the card says it may carry an org's code out, and an org's bot's note is a 403 `org_private`. 409 `no_secrets` (no roll secrets), `profile_project`
        (their project has another member). 413 `too_large` (2 KiB), 429 `too_many_pending` (20 of a bot's waiting for the
        person; their own entries keep their 200, `profile_full`), 429 `too_many_cards` (10 profile cards open). A receipt
        with Undo, and no row in the owner's audit log unless it was refused.
@@ -1528,7 +1529,10 @@ GET    /v1/code/me/profile → Profile                                  the pers
        agent's; the operator: 404, it isn't a person; an org's token: 403)
 POST   /v1/code/me/profile {kind: "preference" | "note", text} → 201 ProfileEntry   the person, in their session (403 `needs_session`)
 PATCH  /v1/code/me/profile/{id} {text} → ProfileEntry                the person, in their session; the source becomes them
-DELETE /v1/code/me/profile/{id} → 204                                 the person (any credential of theirs)
+DELETE /v1/code/me/profile/{id} → 204                                 the person (any credential of theirs); kept 7 days in
+       `Profile.forgotten` (each with `forgotten_at`), then deleted
+POST   /v1/code/me/profile/{id}/restore → ProfileEntry                the person, in their session: an entry forgotten in the last
+       7 days (by them or a bot) back as it was (a pending one still waits for their yes); 404 otherwise
 PUT    /v1/code/me/profile/settings {other_bots: boolean} → Profile   the person, in their session
 POST   /v1/code/me/profile/{id}/confirm → ProfileEntry                the person, in their session: a bot's pending write kept (it loads
        from now on), its card withdrawn
@@ -3013,6 +3017,10 @@ GET  /v1/code/github/setup?installation_id&setup_action&state   no caller: the A
 # or an org; github/bindings.rs). Once bound, everything in that owner uses the installation's own
 # token: its members list and import, its bots (docs/code/bots.md §4.6), mirrors, sync, webhooks and
 # checks. Nobody connects GitHub as themselves. An installation binds to at most one owner.
+# Its reach is the owner's (decided, review 17): everyone who can write here can list and import any
+# repository the installation reaches, private ones included, even one they can't read on GitHub.
+# The connect card and the connection's row say so, and suggest "Only selected repositories" in the
+# installation's settings on GitHub to keep it to the repositories meant for roll.
 # Reads: anyone in the owner (Code::repo_permission: its members, its managers, the operator), 404
 # to anyone else, 401 anonymous. Writes: who manages the owner (Code::manages), 403 otherwise.
 GitHubConnection = {installation_id, account /* the GitHub user or organisation */, account_type: "User" | "Organization" | null,
