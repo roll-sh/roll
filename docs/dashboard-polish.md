@@ -3123,6 +3123,18 @@ The twenty-second review (of #2723-#2724, and a pass over repo browsing) found, 
   one node). Someone who doesn't write the repo uploads at most 20 pictures or 20 MiB a day there.
   A bot uploads only into the repo its turn works in (`bot_picture_elsewhere`).
 
+## Milestones: the API (#3031)
+
+- A repo's milestones (GitHub's; `milestones.rs`): `GET|POST /repos/{owner}/{repo}/milestones`
+  (open ones soonest due first; `state=closed|all`) and `GET|PATCH|DELETE …/milestones/{number}`,
+  each with its open and finished issues and pull requests counted. Writers make, change, close and
+  delete them; titles are one per repo in any case; numbers aren't given again
+  (`milestone_numbers`). `PATCH /work/{id}` and `/changes/{id}` take `milestone` (a number, or
+  null; a pull request's timeline says `milestoned`/`demilestoned`), items show
+  `milestone {number, title}` (read with the row), and both lists take `milestone=` (a number,
+  `none`, `*`). MCP: `list_milestones`, `create_milestone`, `update_milestone`, and `milestone` on
+  `update_work`, `update_change`, `list_work` and `list_changes`. The dashboard is next.
+
 ## Next
 
 Ranked by what a person notices first. The top item is in progress.
@@ -3132,7 +3144,8 @@ Ranked by what a person notices first. The top item is in progress.
    - Issue list: sort (newest, recently updated); the filters are done.
    - A merge method per repo (which methods a repo allows, and its default); a merge commit (the
      lander fast-forwards merges only).
-   - Milestones; labels with colours from a repo catalogue (colours a person picks aren't among
+   - Milestones in the dashboard (the API is #3031: a Milestones page, the sidebar part on issues and
+     pull requests, the lists' `milestone:` filter); labels with colours from a repo catalogue (colours a person picks aren't among
      AGENTS.md's colour exceptions: the user's call first).
    - Per-repo collaborators.
    - Resolve conflicts in the browser; a pull request's commits one by one; saved replies.

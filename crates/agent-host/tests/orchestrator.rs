@@ -219,6 +219,16 @@ async fn streaming_nodes_are_upserted_at_most_every_500ms_and_on_completion() {
         }
     }
     assert!((1..=3).contains(&upserts), "{upserts} upserts for 50 updates");
+    // Words that only stream as deltas (Claude's open text block) reach the record too, before
+    // the item completes: a reader of records alone (a bot's chat) sees them as they come.
+    session.emit(ProviderEvent::Item(Item { id: "d".into(), parent: None, status: NodeStatus::Running, body: NodeBody::Message { text: String::new() } }));
+    let mut said = String::new();
+    for i in 0..50 {
+        said.push_str(&format!("d{i} "));
+        session.emit(ProviderEvent::TextDelta { item: "d".into(), text: format!("d{i} ") });
+    }
+    let streamed = w.wait("the streamed words", |s| s.nodes(&thread).into_iter().find(|n| n.body == NodeBody::Message { text: said.clone() })).await;
+    assert_eq!(streamed.status, NodeStatus::Running, "{streamed:?}");
 }
 
 #[tokio::test]

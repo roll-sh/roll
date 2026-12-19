@@ -546,8 +546,16 @@ backend roles; inside a string they stay the comma-joined text). The
   reader sees, where OpenSearch suggests the words only hidden documents hold, with their
   frequencies (its completion suggester does respect `dls`); a masked key of a `flat_object`
   stays unmapped, where OpenSearch's `terms` aggregation answers `java.lang.Object@…` and
-  the clear value; another reader's close of a point in time is a no-op, where OpenSearch
-  closes it for anyone. Differences: a DLS query
+  the clear value; a `flat_object` whose key is excluded or masked is unmapped at its root
+  too (the root holds every key's values; OpenSearch Security goes by the index's field
+  names and most likely reads it, which was not run), its other keys read by their own
+  paths (`read_security`'s `a_hidden_key_is_never_read_through_its_fields_root`); another reader's close of a point in time is a no-op, where OpenSearch
+  closes it for anyone; a masked field's `/regex/` is a pattern of Rust's `regex` crate, where
+  the plugin's is Java's: a rule with look-around, a backreference or an atomic group
+  (`pii::/.(?=.{4})/::*`), or a pattern without its replacement, is refused when the role is
+  written (400 `Invalid masked field […]: …`, by PUT and PATCH), where OpenSearch takes it,
+  and one stored before roll refused it hashes the value as the plain rule does (roll skipped
+  such a pattern and printed the value as stored). Differences: a DLS query
   filters without adding OpenSearch's +1.0 to scores; masked fields are unmapped for queries
   and aggregations, where OpenSearch 3.9.0 answers the field's hash wherever its value is read
   (`fields`, doc value fields, `terms`, `composite`, a sort, term vectors, SQL and PPL, a
@@ -2609,7 +2617,15 @@ Checked against Elasticsearch 9.5.5 (captures in
   - **What field level security hides, by every road** (review 6 of #2796). A `flattened`
     field's key is hidden by an exception on it, by name or by pattern (`flat.k`,
     `flat.*`), for queries and aggregations; an exception on the root hides its keys too,
-    where 9.5.5 still finds `flat.k`. An alias of a hidden field is hidden with it whatever
+    where 9.5.5 still finds `flat.k`. The root holds every key's values, so a reader one key
+    is hidden from doesn't read the root either: with `except: ["flat.secret"]` (or any rule
+    that could name a key there, `*secret*` included) `flat` is unmapped to queries and
+    aggregations, and mapped with no value to a script, a sort, a collapse
+    and a suggester, while `flat.open` is still read by its own path. roll read the root, as
+    9.5.5 does (its field security goes by the index's field names, and `flat.secret` isn't
+    one): a term suggester listed the hidden values, `doc['flat']` answered them and a `term`
+    query on `flat` confirmed a guess. The OpenSearch dialect's `flat_object` the same, for
+    an `fls` exclusion and for a mask of a key (`masked_fields: ["flat.secret"]`, `flat.s*`). An alias of a hidden field is hidden with it whatever
     its own name: `_terms_enum` lists no term through it, field caps doesn't list it, and
     ES|QL, SQL and EQL answer `Unknown column`. An `index_filter` (field caps,
     `_terms_enum`, a point in time) on a hidden field answers the same wherever the field's
@@ -2627,6 +2643,16 @@ Checked against Elasticsearch 9.5.5 (captures in
     3.9.0 does (`size()` 0, `containsKey` true, `.value` its script error; a field under an
     excluded object too). A masked field stays unmapped to a script there, which fails
     (400), where OpenSearch hands the script the hash.
+  - **A rule is asked of the field's own path.** An exception, an exclusion or a mask on
+    `meta._secret` (a field whose name starts with an underscore, under an object) hides or
+    masks `meta._secret`, on both dialects. roll took such a name for an internal sub-field
+    of `meta` and judged it by `meta`, so the rule changed `_source` and nothing else:
+    aggregations, queries, scripts, sorts, doc values, highlights, suggesters and term
+    vectors read the field in clear. Only a leaf field's real internal sub-fields
+    (`title._index_prefix`, `title._index_phrase`, a `search_as_you_type`'s `._2gram`) go
+    with their field, decided from the field's own record. A multi-field named that way
+    (`title._raw`) is now reached by patterns (`fields: ["title.*"]`, a highlight on `*`)
+    like any other.
   - **A bounding alias and field level security.** A restriction is built on the index's
     fields, never on the ones the reader's field level security leaves it, as Elasticsearch
     builds a role query. That holds for the filter of an alias that bounds the reader too: a

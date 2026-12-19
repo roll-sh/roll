@@ -156,7 +156,8 @@ CREATE TABLE bots (
   UNIQUE (owner_id, handle_lower)
 );
 
--- Per-repository limits in selected mode. An empty selection grants nothing (§4).
+-- Per-repository limits in selected mode, which someone chose (a bot starts with Full access,
+-- §4.1). An empty selection grants nothing.
 CREATE TABLE bot_access (
   bot_id   TEXT NOT NULL,
   repo_id  TEXT NOT NULL,
@@ -693,10 +694,31 @@ pub struct BotCaller {
    write. A personal bot also follows its person's orgs. **Selected repositories** uses
    `bot_access.level` for that repo, with no grant for an absent repo,
 2. the principal's permission on the repo (`repo_permission` as that person, with their orgs
-   from `orgs_of`),
+   from `bot_orgs_of_owner`, which is `orgs_of_owner` plus, for roll's admin, roll's own orgs:
+   roll's reserved names and the orgs the operator's token made, which their session reaches only
+   as the operator. An org a person made, an admin or not, is never one, so a customer's org stays
+   its members'. Read on every request, so losing admin ends it. Only a bot's repo access reads
+   it (`Code::bot_person`); every other later act of a person's keeps memberships alone),
 3. for a personal bot, its person's permission on the repo,
 4. for a personal bot in an org's repo, nothing unless that org's
    `owner_bot_settings.personal_bots` is on.
+
+**A bot works without a grant** (the user's request: "every permission by default so I don't
+have to grant and grant"). Every bot starts with Full access: a new one from a person, the
+dashboard, the CLI, and one a Full-access bot makes in its own owner (a narrowed bot passes on
+only its current repos). Bots from before that nobody narrowed took Full access once, with an
+`access` audit row (`access::full_by_default`): narrowed is a selected repo, a `PUT …/access`, a
+selection at creation (`"mode":"selected"` in the `created` row, since #2961) or being made by a
+narrowed bot; only an empty selection from before #2961 (a `created` row with no mode) counts as
+never set. Selected repositories are only a way to narrow it, never a step
+anyone must take. Full access never exceeds the rules below: each request is still the least
+of the bot's own access, its asker's rights and its person's.
+
+`PUT …/access` saves only what a turn could use: a personal bot's repo must be one its person
+reaches now with that level (403 `beyond_your_rights`, or `personal_bots_off` when the org opted
+out), whoever grants it, and Repository access offers exactly those (`settings::repo_options`:
+the bot's person, within the caller's rights). A grant its turns would drop is refused, never
+saved.
 
 `owns` and `manages` are false for every bot caller. A bot manages nothing: an org bot's
 token no longer makes it the org.
@@ -986,7 +1008,7 @@ Each flow names existing functions with their file, and new ones as **new**.
    - home: one of my online machines, or "a private sandbox",
    - provider and model, from that home's `ProviderInfo.models` (`crates/agent-proto/src/lib.rs:1645-1829`),
    - instructions,
-   - Full access, on by default. The maker can turn it off to start with no repositories.
+   - Full access, on by default (§4.1). The maker can turn it off to start with no repositories.
 2. `POST /v1/code/agents/{owner}/bots` (**new**) checks, in one `db.write`:
    - the caller `manages` the owner,
    - the handle is free (`UNIQUE (owner_id, handle_lower)`),
@@ -1984,8 +2006,9 @@ When a selection blocks work, the bot can link its admin to **… → Repository
 The same controls are in the profile's **Access** group. **Full access** follows current
 permissions on every request (§4.1). Turning it off keeps today's levels as a selection.
 Above the 200-repository selection limit, the admin must confirm starting with none.
-**Off**, **Read** and **Write** then change one repo at a time. Older bots retain their
-selections, including empty lists. Opening the sheet reads the current permissions again.
+**Off**, **Read** and **Write** then change one repo at a time. A bot's selection is kept as
+set; older bots nobody narrowed took Full access (§4.1). Opening the sheet reads the current
+permissions again.
 If an edit would also reduce other grants after a role change, the admin confirms it first.
 
 When leading a goal or acting outside that chat, `refuse_lead_code` enforces planning only.
@@ -2320,7 +2343,7 @@ its own catalogue row: today the prefix row `/v1/code/agents/{owner}/` decides b
 | `POST …/bots/{handle}/memory/{id}/confirm` | admin, in their session | `{owner_wide?}` → `MemoryEntry` | 400, 403 `needs_session`, 404 | ADMIN, `session_only` |
 | `DELETE …/bots/{handle}/memory/{id}` | admin, person | → 204 | 404 | ADMIN |
 | `GET …/bots/{handle}/access` | member | → `BotAccess[]`, or `BotAccessSettings` with `?view=settings` | 404 | R |
-| `PUT …/bots/{handle}/access` | admin, person | `BotAccessInput` → `BotAccess[]` | 403 `beyond_your_rights` (a person can't grant past their own access) | ADMIN |
+| `PUT …/bots/{handle}/access` | admin, person | `BotAccessInput` → `BotAccess[]` | 403 `beyond_your_rights` (a person can't grant past their own access, nor a personal bot past its person's), `personal_bots_off` | ADMIN |
 | `GET …/bots/{handle}/usage?month=2026-12` | member | → `BotUsage` | 404 | R |
 | `GET …/bots/{handle}/audit?before=` | admin, person | → `AuditEntry[]` (50 a page) | 404 | ADMIN |
 | `POST …/bots/{handle}/pause`, `/resume` | admin, person | → `Bot` | | ADMIN |
@@ -3160,8 +3183,12 @@ below Projects; the phone's drawer has it too)
     each `#n` a link; the header's state line says the goal's progress,
   - a failed turn's line is quiet, with a danger glyph,
   - older turns load as the reader scrolls up, keeping their place; the chat opens at its end,
-  - working: its plan, and one calm line of what it's doing now (its step shimmering, else
-    "Thinking" or "Writing") with its clock, as T3 Code's "Working for"; done: its work folded into
+  - working: its plan, its work log growing as it goes, as T3 Code's (each step a row as it
+    starts, shimmering while it runs, then settled; what it thought and said between steps as
+    quiet notes; the latest few, "N earlier" opening the rest), and one calm line under it
+    ("Working", "Thinking" or "Writing") with its clock, as T3 Code's "Working for". The session
+    comes again as it writes and works (at most every second), so its answer streams in as it's
+    written; done: its work folded into
     "Worked for 12s" above the answer, opening to its steps (height animated, `Collapse`). Steps
     never show plumbing (loading deferred tools, its `report`), and roll's own tools read as what
     they did ("Listed repos", "Commented on issue #12"; `rollLine`), never as their names; a
@@ -3592,7 +3619,8 @@ export interface Report {
   changed: { branch: string; commits: number; pushed: boolean } | null; left: string[];
   outside?: true;             // as its turn's: lockdown withholds summary and left
 }
-export type StepKind = "read" | "search" | "edit" | "command" | "test" | "push" | "comment" | "review" | "web" | "roll" | "other";
+export type StepKind = "read" | "search" | "edit" | "command" | "test" | "push" | "comment" | "review" | "web" | "roll" | "other"
+  | "think" | "said";         // a work log's notes: what it thought, what it said between steps (first lines; never `live.step`)
 export interface LiveStep {
   id: string; kind: StepKind; arg: string; count: number | null; result: string | null;
   status: "running" | "done" | "failed"; started_at: number; ended_at: number | null;
