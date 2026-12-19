@@ -65,7 +65,7 @@ describe("steps", () => {
   });
 
   it("fold a finished turn into its count and how long it took", () => {
-    expect(foldLine(turn({ created_at: T0, started_at: T0 + 2, ended_at: T0 + 254 }), 12)).toBe("12 steps · 4m 12s");
+    expect(foldLine(turn({ created_at: T0, started_at: T0 + 2, ended_at: T0 + 254 }), Array.from({ length: 12 }, () => ({ kind: "read" as const })))).toBe("12 steps · 4m 12s");
   });
 });
 

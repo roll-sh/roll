@@ -3043,13 +3043,15 @@ static ROWS: &[Row] = &[
     row("GET", "/v1/code/me/changes", "code", R, list("repo")),
     row("GET", "/v1/code/me/work", "code", R, list("repo")),
     // A person's own profile (bots.md §7.9): theirs, no repo named. What steers their bots (writing
-    // it, who reads it) is their signed-in session's; forgetting is any of their credentials'.
+    // it, who reads it, restoring a forgotten entry) is their signed-in session's; forgetting is any of
+    // their credentials' (kept a week).
     row("GET", "/v1/code/me/profile", "code", R, Tgt::Product),
     row("POST", "/v1/code/me/profile", "code", W, Tgt::Product).session_only("writing your profile", "/dashboard/settings/profile"),
-    row("PUT", "/v1/code/me/profile/settings", "code", W, Tgt::Product).session_only("changing who reads your preferences", "/dashboard/settings/profile"),
+    row("PUT", "/v1/code/me/profile/settings", "code", W, Tgt::Product).session_only("changing who reads your preferences and notes", "/dashboard/settings/profile"),
     row("PATCH", "/v1/code/me/profile/{id}", "code", W, Tgt::Product).session_only("writing your profile", "/dashboard/settings/profile"),
     row("DELETE", "/v1/code/me/profile/{id}", "code", W, Tgt::Product),
     row("POST", "/v1/code/me/profile/{id}/confirm", "code", W, Tgt::Product).session_only("confirming what a bot saved to your profile", "/dashboard/settings/profile"),
+    row("POST", "/v1/code/me/profile/{id}/restore", "code", W, Tgt::Product).session_only("restoring what was forgotten from your profile", "/dashboard/settings/profile"),
     row("GET", "/v1/code/inbox/count", "code", R, Tgt::Product),
     // A person's email setting: theirs alone (`not_a_person` for a token with no person).
     row("GET", "/v1/code/me/email", "code", R, Tgt::Product),

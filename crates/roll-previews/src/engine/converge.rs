@@ -39,14 +39,12 @@ const MASK_BASE_HOLD_MS: i64 = 30 * 60_000;
 const MASK_BASE_WAIT: std::time::Duration = std::time::Duration::from_secs(120);
 
 /// The data a preview of `project` branches under `s` (`trusted`: not a fork's): every data
-/// resource on its canvas the rules don't skip, with how each is branched.
+/// resource on its canvas the rules don't skip, and the outside database its rules name (first,
+/// so it takes `DATABASE_URL`), with how each is branched.
 pub(super) fn data_wanted(project: &roll_workspace::Project, s: &Settings, trusted: bool) -> Vec<(Kind, String, Mode)> {
-    project
-        .resources
-        .iter()
-        .filter_map(|res| Kind::of_workspace(res.kind).map(|k| (k, res.r#ref.clone())))
-        .filter_map(|(k, parent)| s.mode_for(k, &parent, trusted).map(|m| (k, parent, m)))
-        .collect()
+    let outside = s.database.iter().map(|d| d.resource());
+    let canvas = project.resources.iter().filter_map(|res| Kind::of_workspace(res.kind).map(|k| (k, res.r#ref.clone())));
+    outside.chain(canvas).filter_map(|(k, parent)| s.mode_for(k, &parent, trusted).map(|m| (k, parent, m))).collect()
 }
 
 /// The runtime fact of a preview that didn't start for a rule its runtime can't keep (why).
@@ -817,8 +815,9 @@ impl Engine {
         // preview nobody converges any more lets it lapse.
         let trusted = self.secrets_trusted(r, &s).await?;
         let expires_at = self.store.now_ms()? + SECRETS_ENV_MARGIN_MS;
-        // What it branched: roll secrets resolves nothing of those parents' (`followed`).
-        let branched: Vec<(Kind, String)> = self.store.resources(&r.id)?.into_iter().map(|x| (x.kind, x.parent)).collect();
+        // What it branched: roll secrets resolves nothing of those parents' (`followed`). An
+        // outside provider's branch isn't a resource roll secrets links to: not named.
+        let branched: Vec<(Kind, String)> = self.store.resources(&r.id)?.into_iter().filter(|x| x.kind != Kind::Neon).map(|x| (x.kind, x.parent)).collect();
         // The project's rules' references (checked when saved), where nothing overrode them, go to
         // roll secrets as references; everything else, whatever it looks like, as plain text.
         let own = self.store.vars(&r.id)?;
@@ -2521,7 +2520,9 @@ impl Engine {
         let mut seen: BTreeMap<Kind, usize> = BTreeMap::new();
         let mut env = Vec::new();
         for (kind, parent, vars) in self.branch_vars_at(id, at).await? {
-            let n = seen.entry(kind).or_default();
+            // An outside provider's Postgres and roll's go by the same names: one `DATABASE_URL`
+            // (the outside one's, listed first), the others suffixed.
+            let n = seen.entry(if kind.is_postgres() { Kind::Postgres } else { kind }).or_default();
             let suffix = (*n > 0).then(|| env_suffix(&parent));
             *n += 1;
             // With the names a roll secrets link to the parent would hand out, so the parent's

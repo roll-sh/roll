@@ -1378,6 +1378,27 @@ async fn comment_pictures_are_the_repos_own() {
     assert_eq!(a.req("DELETE", &at(&his), None, Some(bob)).await.0, StatusCode::NO_CONTENT);
     assert_eq!(a.req("DELETE", &at(&hers), None, Some(ada)).await.0, StatusCode::NO_CONTENT);
     assert_eq!(a.req("GET", &at(&hers), None, None).await.0, StatusCode::NOT_FOUND);
+    // Someone who doesn't write the repo has a small share of it a day.
+    let mut took = Vec::new();
+    loop {
+        let (s, v) = upload("ada/pics", Some(bob), png.clone()).await;
+        if s != StatusCode::CREATED {
+            assert_eq!((s, v["code"].as_str()), (StatusCode::PAYLOAD_TOO_LARGE, Some("attachments_quota")), "{v}");
+            break;
+        }
+        took.push(v);
+    }
+    assert_eq!(took.len() as i64 + 1, code_control::attachments::MAX_OUTSIDE_DAY_COUNT, "his first one counts too");
+    assert_eq!(upload("ada/pics", Some(ada), png.clone()).await.0, StatusCode::CREATED, "a writer's share is her own");
+    // A day on, what nothing links goes; what a comment links stays, and counts against the repo.
+    let (_, issue) = a.req("POST", "/v1/code/repos/ada/pics/work", Some(json!({ "title": "look" })), Some(ada)).await;
+    let (s, v) = a.req("POST", &format!("/v1/code/work/{}/comments", issue["id"].as_str().unwrap()), Some(json!({ "body": pic["markdown"] })), Some(bob)).await;
+    assert_eq!(s, StatusCode::CREATED, "{v}");
+    let gone = a.code.sweep_attachments(i64::MAX).await.unwrap();
+    assert_eq!(gone, took.len() + 1, "his unlinked ones and hers");
+    assert_eq!(a.req("GET", &at(&took[0]), None, None).await.0, StatusCode::NOT_FOUND);
+    assert_eq!(a.raw("GET", path, None, None).await, (StatusCode::OK, png.clone()));
+    assert_eq!(a.code.sweep_attachments(i64::MAX).await.unwrap(), 0, "a linked one stays");
     // Renamed, the repo's pictures still answer where comments link them, and a browser's copy
     // is still good.
     a.req("PATCH", "/v1/code/repos/ada/pics", Some(json!({ "name": "photos" })), Some(ada)).await;
@@ -1534,4 +1555,29 @@ async fn a_landed_pull_request_is_reverted_by_a_new_one() {
     assert_eq!(read("a").await.0, StatusCode::NOT_FOUND, "its file is gone");
     assert_eq!(read("keep").await, (StatusCode::OK, b"1\n".to_vec()), "its edit is undone");
     assert_eq!(read("z").await, (StatusCode::OK, b"z\n".to_vec()), "what landed since stays");
+
+    // What landed is undone, not the pull request's own head: two commits on one file, rebased
+    // onto a main that moved, then squashed.
+    for method in ["rebase", "squash"] {
+        let c = a.ok("POST", &format!("{p}/changes"), Some(json!({ "title": "Twice", "message": "f1", "files": { "f": { "content": "1\n" } } }))).await;
+        let cid = c["id"].as_str().unwrap();
+        a.ok("POST", &format!("/v1/code/changes/{cid}/revise"), Some(json!({ "message": "f2", "files": { "f": { "content": "2\n" } } }))).await;
+        a.ok("POST", &format!("{p}/land"), Some(json!({ "message": "y", "files": { "y": { "content": "y\n" } } }))).await;
+        let (s, v) = a.req("POST", &format!("/v1/code/changes/{cid}/land"), Some(json!({ "method": method })), None).await;
+        assert_eq!(s, StatusCode::OK, "{method}: {v}");
+        let rv = a.ok("POST", &format!("/v1/code/changes/{cid}/revert"), None).await;
+        let rid = rv["id"].as_str().unwrap().to_string();
+        let cmp = a.ok("GET", &format!("{p}/compare/{}...{}", rv["base"].as_str().unwrap(), rv["head"].as_str().unwrap()), None).await;
+        assert!(cmp["files"].to_string().contains("\"f\""), "{method}: the revert shows the file it undoes: {cmp}");
+        let (s, v) = a.req("POST", &format!("/v1/code/changes/{rid}/land"), None, None).await;
+        assert_eq!(s, StatusCode::OK, "{method}: {v}");
+        assert_eq!(read("f").await.0, StatusCode::NOT_FOUND, "{method}");
+        assert_eq!(read("y").await, (StatusCode::OK, b"y\n".to_vec()), "{method}");
+        // The revert reverted brings it back.
+        let again = a.ok("POST", &format!("/v1/code/changes/{rid}/revert"), None).await;
+        let (s, v) = a.req("POST", &format!("/v1/code/changes/{}/land", again["id"].as_str().unwrap()), None, None).await;
+        assert_eq!(s, StatusCode::OK, "{method}: {v}");
+        assert_eq!(read("f").await, (StatusCode::OK, b"2\n".to_vec()), "{method}");
+        a.ok("POST", &format!("{p}/land"), Some(json!({ "message": "rm f", "files": { "f": { "delete": true } } }))).await;
+    }
 }
