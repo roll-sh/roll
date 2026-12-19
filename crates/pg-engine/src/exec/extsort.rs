@@ -399,7 +399,9 @@ impl ExtSort {
             && !self.bounded
             && self.rows.is_empty()
             && self.tapes.is_none();
-        let Some(packer) = fits.then(|| super::fastsort::Packer::of(&self.keys)).flatten() else {
+        // (Keys of fixed widths: a numeric key has none from a row's stored bytes,
+        // `Packer::numeric`, and its sort holds values as before.)
+        let Some(packer) = fits.then(|| super::fastsort::Packer::of(&self.keys)).flatten().filter(|p| !p.numeric()) else {
             return false;
         };
         self.stored = Some(Box::new(Stored {
@@ -947,6 +949,19 @@ impl Merge {
     fn pack(&mut self, row: &[Value]) -> u128 {
         let Some(p) = &self.packer else { return 0 };
         match p.key(row) {
+            Some(k) => k,
+            None => self.pack_numeric(row),
+        }
+    }
+
+    /// `pack` of a row the fixed-width walk has no key for: a numeric key's
+    /// (`Packer::key_numeric`); else 0, and no more packing.
+    /// (Out of line and cold: a merge by fixed-width keys, which never comes here, packs
+    /// every row it reads through `pack`.)
+    #[cold]
+    #[inline(never)]
+    fn pack_numeric(&mut self, row: &[Value]) -> u128 {
+        match self.packer.as_ref().and_then(|p| p.key_numeric(row)) {
             Some(k) => k,
             None => {
                 self.packer = None;

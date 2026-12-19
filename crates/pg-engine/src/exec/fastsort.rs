@@ -125,6 +125,59 @@ fn numeric_key(n: &crate::types::numeric::Numeric, out: &mut Vec<u8>) {
     }
 }
 
+/// The bytes a numeric's packed key takes (`numeric_bits`).
+const NUMERIC_KEY_BYTES: u32 = 11;
+
+/// A finite numeric `v * 10^-scale` as a number of eleven bytes that orders as
+/// `numeric_key`'s bytes do, equal for equal values (1.0 and 1.00): its class (1 a negative,
+/// 2 zero, 3 a positive; `numeric_special`'s between and around them), then for a nonzero
+/// value its decimal exponent (the place of its first digit, two bytes) and its digits as
+/// one number of nineteen, the first digit first (eight bytes), both inverted for a
+/// negative. None: more than nineteen significant digits, or an exponent past two bytes;
+/// such a value's key is compared as a value.
+#[inline(never)]
+fn numeric_bits(v: i128, scale: u32) -> Option<u128> {
+    if v == 0 {
+        return Some(2 << 80);
+    }
+    let mut m = v.unsigned_abs();
+    let mut digits = m.ilog10() + 1;
+    let exp = digits as i64 - scale as i64;
+    // (Trailing zeros say nothing: 1.0 is 1.)
+    while digits > 19 {
+        if m % 10 != 0 {
+            return None;
+        }
+        m /= 10;
+        digits -= 1;
+    }
+    let exp = i16::try_from(exp).ok()?;
+    let body = ((((exp as u16) ^ 0x8000) as u128) << 64) | (m as u64 * 10u64.pow(19 - digits)) as u128;
+    Some(if v < 0 { (1 << 80) | (!body & ((1 << 80) - 1)) } else { (3 << 80) | body })
+}
+
+/// `numeric_bits` of a numeric that isn't finite: -Infinity under every number, Infinity
+/// over them, NaN over that (numeric_cmp).
+fn numeric_special(n: &crate::types::numeric::Numeric) -> Option<u128> {
+    use crate::types::numeric::Numeric as N;
+    Some(match n {
+        N::NegInf => 0,
+        N::PosInf => 4 << 80,
+        N::NaN => 5 << 80,
+        N::Finite { .. } => return None,
+    })
+}
+
+/// `numeric_bits` of a value (None: not a numeric, or one that doesn't pack).
+#[inline(never)]
+fn numeric_bits_of(v: &Value) -> Option<u128> {
+    let Value::Numeric(n) = v else { return None };
+    match n.as_ref() {
+        crate::types::numeric::Numeric::Finite { int, scale } => numeric_bits(int.to_i128()?, *scale),
+        n => numeric_special(n),
+    }
+}
+
 /// The bytes a non-NULL value of a fixed-width class packs into (`fixed_bits`): `encode`'s,
 /// but an integer's own width, where `encode` gives every integer eight (None: text and
 /// numerics, whose bytes vary).
@@ -200,6 +253,14 @@ fn pack<'a>(i: usize, keys: &[SortKey], fields: &[(u32, bool)], key: &impl Fn(us
 pub struct Packer {
     /// Per key: its column, its values' class and width, DESC, NULLS FIRST.
     fields: Vec<(usize, Class, u32, bool, bool)>,
+    /// A key is a numeric: `key` and `key_stored` have no key for its rows (a numeric is of
+    /// no fixed width); `key_numeric` packs them, a function of its own that a caller goes
+    /// to where `key` gave None. `key` and `key_stored` are the code they were, and so are
+    /// the loops they are inlined in. (The class tested inside `key`'s loop cost a sort by
+    /// two int keys 9 to 13 instructions a row, +0.4% to +0.5%; a flag tested before it 5 a
+    /// call; `key_numeric` called from the loop's own exit 5 a row still, in the registers
+    /// its callers' loops then kept: an exact count each time, release builds side by side.)
+    numeric: bool,
 }
 
 impl Packer {
@@ -220,12 +281,21 @@ impl Packer {
                 T::Bool => (Class::Bool, 1),
                 T::Date => (Class::Date, 4),
                 T::Time(_) | T::Timestamp(_) | T::Timestamptz(_) => (Class::Micros, 8),
+                // (A numeric's class, exponent and nineteen digits: `numeric_bits`. One
+                // of more digits doesn't pack, as a value of another class doesn't.)
+                T::Numeric(_) => (Class::Numeric, NUMERIC_KEY_BYTES),
                 _ => return None,
             };
             total += w + 1;
             fields.push((*c, class, w, k.desc, k.nulls_first));
         }
-        (total <= 16 && !fields.is_empty()).then_some(Packer { fields })
+        let numeric = fields.iter().any(|f| f.1 == Class::Numeric);
+        (total <= 16 && !fields.is_empty()).then_some(Packer { fields, numeric })
+    }
+
+    /// A key is a numeric: its rows' keys are `key_numeric`'s, where `key` has none.
+    pub(super) fn numeric(&self) -> bool {
+        self.numeric
     }
 
     /// `row`'s keys as one number (None: a key's value isn't of its column's class or is
@@ -254,6 +324,33 @@ impl Packer {
             let v = row.get(c)?;
             if v.is_null() {
                 acc = ((acc << 8) | if nulls_first { 0 } else { 2 }) << (8 * w);
+            } else {
+                if class(v) != Some(cl) || fixed_width(v).is_none_or(|vw| vw > w) {
+                    return None;
+                }
+                acc = (((acc << 8) | 1) << (8 * w)) | fixed_bits(v, w, desc) as u128;
+            }
+        }
+        Some(acc)
+    }
+
+    /// `key` where a key is a numeric (`numeric`; None where none is: the value `key` met
+    /// was of another class than its column's).
+    #[cold]
+    #[inline(never)]
+    pub(super) fn key_numeric(&self, row: &[Value]) -> Option<u128> {
+        if !self.numeric {
+            return None;
+        }
+        let mut acc: u128 = 0;
+        for &(c, cl, w, desc, nulls_first) in &self.fields {
+            let v = row.get(c)?;
+            if v.is_null() {
+                acc = ((acc << 8) | if nulls_first { 0 } else { 2 }) << (8 * w);
+            } else if cl == Class::Numeric {
+                let bits = numeric_bits_of(v)?;
+                let mask = (1u128 << (8 * w)) - 1;
+                acc = (((acc << 8) | 1) << (8 * w)) | if desc { !bits & mask } else { bits };
             } else {
                 if class(v) != Some(cl) || fixed_width(v).is_none_or(|vw| vw > w) {
                     return None;
@@ -566,6 +663,56 @@ mod tests {
                 if desc { o.reverse() } else { o }
             }
         }
+    }
+
+    /// A numeric's packed key (`numeric_bits`, through `Packer::key_numeric` where
+    /// `Packer::key` has none) orders as numeric_cmp orders the values, equal for equal
+    /// values of different scales; one of more than nineteen significant digits has none.
+    #[test]
+    fn numeric_keys_pack_as_their_values_compare() {
+        use crate::sql::expr::Expr;
+        use crate::types::DataType as T;
+        let num = |s: &str| Value::numeric(s.parse::<crate::types::numeric::Numeric>().unwrap());
+        let vals: Vec<Value> = [
+            "-Infinity", "-1e30", "-9999999999999999999", "-12.5", "-12.50", "-12.4", "-1.2", "-1.23", "-0.001", "-1e-40", "0", "0.000",
+            "1e-40", "1e-20", "0.001", "0.0010", "0.5", "1", "1.0", "1.00", "1.2", "1.23", "1.230", "9.99", "10", "10.0", "12", "120",
+            "123456789.123456789", "9999999999999999999", "10000000000000000000", "1e30", "170141183460469231731687303715884105727", "Infinity",
+            "NaN",
+        ]
+        .iter()
+        .map(|s| num(s))
+        .collect();
+        let ty = T::Numeric(-1);
+        for desc in [false, true] {
+            for nf in [false, true] {
+                let p = Packer::of(&[SortKey { expr: Expr::Col(0, ty.clone()), desc, nulls_first: nf, using: None }]).unwrap();
+                assert!(p.numeric());
+                // (As a merge packs a row: `key`, which has none for a numeric, then `key_numeric`.)
+                let key = |v: &Value| {
+                    let row = std::slice::from_ref(v);
+                    assert_eq!(p.key(row).is_some(), v.is_null(), "{v:?}: the fixed-width walk takes a NULL alone");
+                    p.key(row).or_else(|| p.key_numeric(row))
+                };
+                let mut all = vals.clone();
+                all.push(Value::Null);
+                for a in &all {
+                    for b in &all {
+                        let (Some(x), Some(y)) = (key(a), key(b)) else { continue };
+                        assert_eq!(x.cmp(&y), compare(a, b, desc, nf), "{a:?} {b:?} desc={desc} nf={nf}");
+                    }
+                }
+                // (Only the one of thirty-nine digits has no key.)
+                let unpacked: Vec<String> = all.iter().filter(|v| key(v).is_none()).map(|v| format!("{v:?}")).collect();
+                assert_eq!(unpacked.len(), 1, "{unpacked:?}");
+            }
+        }
+        // (More than nineteen significant digits, a twentieth that isn't zero: no key. And a
+        // numeric key with an int2 packs, with an int4 it is too wide.)
+        assert_eq!(numeric_bits(12345678901234567891, 0), None);
+        assert!(numeric_bits(12345678901234567890, 3).is_some());
+        let k = |c: usize, t: T| SortKey { expr: Expr::Col(c, t), desc: false, nulls_first: false, using: None };
+        assert!(Packer::of(&[k(0, ty.clone()), k(1, T::Int2)]).is_some());
+        assert!(Packer::of(&[k(0, ty.clone()), k(1, T::Int4)]).is_none());
     }
 
     #[test]

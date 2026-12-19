@@ -1,0 +1,258 @@
+> CREATE TABLE a362_ns (id int, n numeric, m numeric, sm int2) WITH (autovacuum_enabled = off)
+-- CREATE TABLE
+
+> INSERT INTO a362_ns SELECT i, CASE WHEN i % 97 = 0 THEN NULL ELSE (i - 3000) / 8.0 END,
+>   CASE WHEN i % 89 = 0 THEN NULL WHEN i % 1013 = 0 THEN 'NaN' WHEN i % 2003 = 0 THEN '-Infinity' WHEN i % 3001 = 0 THEN 'Infinity'
+>   ELSE (i % 40) + CASE i % 3 WHEN 0 THEN 0.0 WHEN 1 THEN 0.00 ELSE 0.000 END END, (i % 5)::int2 FROM generate_series(1, 6000) i
+-- INSERT 0 6000
+
+> SET max_parallel_workers_per_gather = 0
+-- SET
+
+> SET work_mem = '64kB'
+-- SET
+
+> SELECT m FROM a362_ns ORDER BY 1 OFFSET 5960
+m:numeric
+NULL
+NULL
+NULL
+NULL
+NULL
+NULL
+NULL
+NULL
+NULL
+NULL
+NULL
+NULL
+NULL
+NULL
+NULL
+NULL
+NULL
+NULL
+NULL
+NULL
+NULL
+NULL
+NULL
+NULL
+NULL
+NULL
+NULL
+NULL
+NULL
+NULL
+NULL
+NULL
+NULL
+NULL
+NULL
+NULL
+NULL
+NULL
+NULL
+NULL
+-- SELECT 40
+
+> SELECT m FROM a362_ns ORDER BY m DESC NULLS LAST LIMIT 30 OFFSET 140
+m:numeric
+39.00
+39.000
+39.000
+39.0
+39.0
+39.000
+39.0
+39.000
+39.00
+39.0
+39.0
+39.0
+39.00
+39.00
+38.00
+38.000
+38.0
+38.00
+38.0
+38.000
+38.00
+38.0
+38.000
+38.000
+38.0
+38.00
+38.0
+38.000
+38.00
+38.00
+-- SELECT 30
+
+> SELECT md5(string_agg(m::text, ',')) FROM (SELECT m FROM a362_ns ORDER BY 1 OFFSET 0) x
+md5:text
+701ac1e2f74d6e6c76eadbc770aa941b
+-- SELECT 1
+
+> SELECT md5(string_agg(n::text, ',')) FROM (SELECT n FROM a362_ns ORDER BY 1 DESC OFFSET 0) x
+md5:text
+4294f8a93783057cffa13b861d6ca094
+-- SELECT 1
+
+> SELECT md5(string_agg(x::text, ',')) FROM (SELECT m, sm FROM a362_ns ORDER BY m, sm DESC OFFSET 0) x
+md5:text
+6431f27487c2df3a477614cd689d5aa8
+-- SELECT 1
+
+> SELECT md5(string_agg(x::text, ',')) FROM (SELECT * FROM a362_ns ORDER BY m OFFSET 0) x
+md5:text
+52374f495637d73a7d0dd6557fee9bbb
+-- SELECT 1
+
+> SELECT md5(string_agg(m::text, ',')) FROM (SELECT m FROM a362_ns UNION SELECT m + 20 FROM a362_ns ORDER BY 1 OFFSET 0) x
+md5:text
+a32a6229b919b532f893518e5f7fe72f
+-- SELECT 1
+
+> EXPLAIN (ANALYZE, COSTS OFF, TIMING OFF, SUMMARY OFF, BUFFERS OFF) SELECT m FROM a362_ns ORDER BY 1
+QUERY PLAN:text
+Sort (actual rows=6000.00 loops=1)
+  Sort Key: m
+  Sort Method: external merge  Disk: 56kB
+  ->  Seq Scan on a362_ns (actual rows=6000.00 loops=1)
+-- EXPLAIN
+
+> EXPLAIN (ANALYZE, COSTS OFF, TIMING OFF, SUMMARY OFF, BUFFERS OFF) SELECT n FROM a362_ns ORDER BY 1
+QUERY PLAN:text
+Sort (actual rows=6000.00 loops=1)
+  Sort Key: n
+  Sort Method: external merge  Disk: 72kB
+  ->  Seq Scan on a362_ns (actual rows=6000.00 loops=1)
+-- EXPLAIN
+
+> EXPLAIN (ANALYZE, COSTS OFF, TIMING OFF, SUMMARY OFF, BUFFERS OFF) SELECT m, sm FROM a362_ns ORDER BY m, sm
+QUERY PLAN:text
+Sort (actual rows=6000.00 loops=1)
+  Sort Key: m, sm
+  Sort Method: external merge  Disk: 112kB
+  ->  Seq Scan on a362_ns (actual rows=6000.00 loops=1)
+-- EXPLAIN
+
+> EXPLAIN (ANALYZE, COSTS OFF, TIMING OFF, SUMMARY OFF, BUFFERS OFF) SELECT * FROM a362_ns ORDER BY n
+QUERY PLAN:text
+Sort (actual rows=6000.00 loops=1)
+  Sort Key: n
+  Sort Method: external merge  Disk: 184kB
+  ->  Seq Scan on a362_ns (actual rows=6000.00 loops=1)
+-- EXPLAIN
+
+> SET work_mem = '1GB'
+-- SET
+
+> SELECT m FROM a362_ns ORDER BY 1 OFFSET 5960
+m:numeric
+NULL
+NULL
+NULL
+NULL
+NULL
+NULL
+NULL
+NULL
+NULL
+NULL
+NULL
+NULL
+NULL
+NULL
+NULL
+NULL
+NULL
+NULL
+NULL
+NULL
+NULL
+NULL
+NULL
+NULL
+NULL
+NULL
+NULL
+NULL
+NULL
+NULL
+NULL
+NULL
+NULL
+NULL
+NULL
+NULL
+NULL
+NULL
+NULL
+NULL
+-- SELECT 40
+
+> SELECT md5(string_agg(m::text, ',')) FROM (SELECT m FROM a362_ns ORDER BY 1 OFFSET 0) x
+md5:text
+5961b0c889b03277c298eaf1f80e6093
+-- SELECT 1
+
+> SELECT md5(string_agg(x::text, ',')) FROM (SELECT m, sm FROM a362_ns ORDER BY m DESC, sm OFFSET 0) x
+md5:text
+e16e0db5d2fcda07240e117a0c4e4b65
+-- SELECT 1
+
+> SELECT md5(string_agg(x::text, ',')) FROM (SELECT * FROM a362_ns ORDER BY m OFFSET 0) x
+md5:text
+21025679cea628535d356e5c6fa1c6ea
+-- SELECT 1
+
+> SELECT md5(string_agg(m::text, ',')) FROM (SELECT m FROM a362_ns UNION SELECT m + 20 FROM a362_ns ORDER BY 1 OFFSET 0) x
+md5:text
+314801b6b820c1726d08c3da67a10629
+-- SELECT 1
+
+> EXPLAIN (ANALYZE, COSTS OFF, TIMING OFF, SUMMARY OFF, BUFFERS OFF) SELECT m FROM a362_ns ORDER BY 1
+QUERY PLAN:text
+Sort (actual rows=6000.00 loops=1)
+  Sort Key: m
+  Sort Method: quicksort  Memory: 193kB
+  ->  Seq Scan on a362_ns (actual rows=6000.00 loops=1)
+-- EXPLAIN
+
+> EXPLAIN (ANALYZE, COSTS OFF, TIMING OFF, SUMMARY OFF, BUFFERS OFF) SELECT * FROM a362_ns ORDER BY n
+QUERY PLAN:text
+Sort (actual rows=6000.00 loops=1)
+  Sort Key: n
+  Sort Method: quicksort  Memory: 420kB
+  ->  Seq Scan on a362_ns (actual rows=6000.00 loops=1)
+-- EXPLAIN
+
+> INSERT INTO a362_ns SELECT 7000 + i, 12345678901234567890123 + i * 0.5, 9999999999999999999 + i, 1 FROM generate_series(1, 40) i
+-- INSERT 0 40
+
+> SET work_mem = '64kB'
+-- SET
+
+> SELECT md5(string_agg(n::text, ',')) FROM (SELECT n FROM a362_ns ORDER BY 1 OFFSET 0) x
+md5:text
+03906cf3fc4516b5807047b7c9ccd40d
+-- SELECT 1
+
+> SELECT n FROM a362_ns ORDER BY 1 DESC NULLS LAST LIMIT 4
+n:numeric
+12345678901234567890143.0
+12345678901234567890142.5
+12345678901234567890142.0
+12345678901234567890141.5
+-- SELECT 4
+
+> SELECT m FROM a362_ns ORDER BY 1 DESC NULLS LAST LIMIT 3 OFFSET 2
+m:numeric
+NaN
+NaN
+NaN
+-- SELECT 3
+
