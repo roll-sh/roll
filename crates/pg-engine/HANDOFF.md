@@ -33882,7 +33882,7 @@ Handed in as `cand/a360-39`. `exec/dml.rs` (`quad_insert_check`), `exec/mod.rs` 
 
 ## A STABLE function's call runs for every row (agent 360)
 
-Handed in as `cand/a360-37b`. `exec/mod.rs` (`ExecCtx::subquery_rows_here`), seven lines; `exec/scan.rs` (below). Only user PL/pgSQL STABLE calls
+Handed in as `cand/a360-37b` (and `cand/a360-40`, below). `exec/mod.rs` (`ExecCtx::subquery_rows_here`), seven lines; `exec/scan.rs` (below). Only user PL/pgSQL STABLE calls
 take the path (built-in stable functions are calls, not subqueries): not measured.
 - The binder runs a PL/pgSQL call as a scalar subquery over `Plan::PlCall` (`Subquery::func`, its volatility). One with
   no argument from the row had no params and was cached for the statement (`subq_cache`), as an uncorrelated
@@ -33900,9 +33900,43 @@ take the path (built-in stable functions are calls, not subqueries): not measure
   scan's filter is now implied by its exact btree range as an index scan's (`implied_conjuncts`); a bitmap index scan's
   keys that run something run once as it begins, its rows checked with their values (`bind_running`). Agent 356's
   `exec/scan.rs`, reviewed by 356. Mutants m56-1 (index-only not implied), m56-2 (bitmap keys per row) fail the golden.
-- Left: a plain or index-only scan whose key's condition its range doesn't apply exactly (text under a collation,
-  bpchar, a lossy qual) re-checks it per row and runs such a key again: its bound value would go in the node's filter,
-  across rescans. The "(never executed)" gap logged with this one was candidate 5 (`cand/a360-30`).
+- The "(never executed)" gap logged with this one was candidate 5 (`cand/a360-30`).
+- `cand/a360-40`. A btree key whose condition its range doesn't apply exactly (text under a collation, bpchar) was
+  re-checked on each row a plain or index-only scan returned, running the call again: 5 calls for 3 rows, where 18.6
+  makes 2 counting the estimate (its btree has no recheck; the scan key holds the value). Now such a STABLE call runs
+  once as the scan binds its keys (`ExecCtx::bind_call`, from `bind_key_calls`): in `bind_keys` as a btree scan
+  begins, in `rescan_index` on each rescan, in `open_ranges` for GiST, SP-GiST, GIN and BRIN (whose rescan reopens),
+  and in a bitmap's index scan as it runs. It binds the range keys' calls and those of the scan's index conditions
+  (a GiST or SP-GiST operator's, `p <@ f()`, which is no range key), each id once. The range and the per-row conditions read that value (`bound_calls`, by subquery id), but only for the
+  arguments it was run with (the call's params evaluated now). So the same call evaluated for another outer row, by
+  another node or before a rebind, runs.
+- A hash index's scan isn't bound (`rechecks_every_row`). On 18.6 hashgettuple re-checks every row through
+  indexqualorig, running the call again: 3 rows, 5 calls. Its bitmap heap scan's Recheck Cond does the same. So a
+  bitmap's leaf quals take `bind_running`'s values except a hash index's; its bounds are bound either way, one call for
+  the range.
+- Reviewed by 356 (`exec/scan.rs`; the hash recheck is theirs). Golden `a360_stable_keys`, recorded from 18.6:
+  - btree: index-only, plain and bitmap scans of a text key, and a nested loop's inner scan keyed by `f(outer.v)`,
+    run once per rescan;
+  - GiST and SP-GiST point `<@` box keys, and the SP-GiST key's bitmap scan (exact: once);
+  - a hash key's index and bitmap scans.
+  Mutants that fail it: m59-1 (nothing bound; run on the revision before the hash rule), m64-1 (index conditions not
+  bound: SP-GiST 9 calls), m63-1 (hash keys bound) and m63-2 (hash bitmap checks with values).
+- The GiST case also showed a planning call 18.6 doesn't make. `Est::ineq_clause` (`sql/costs.rs`) estimated a
+  clause's sides before asking whether its operator is a range one, so `p <@ f()` ran `f()` for the estimate
+  (`estimate_call`). clauselist_selectivity asks oprrest first, and contsel reads no constant. The operator is now asked
+  first (the result is the same in every case; 361 agreed).
+- Left: a lossy GiST operator (polygon `<@`). 18.6 re-checks each candidate whose bounding box passes, running the
+  call: an index scan and a bitmap scan of 12 polygons, 8 calls each (7 candidates). Roll's scans check their own
+  candidates (all 12 in the index scan, 6 in the bitmap's), so no binding rule matches. Bound, as now, roll makes 1
+  call in both forms; unbound it made 13 and 7. That needs a model of GiST's candidates, as `Rows Removed by Index Recheck` would.
+- Left: a copy of the same call (same subquery id) evaluated for the same arguments outside the scan in that
+  statement reads the scan's value: possibly one call fewer than 18.6 makes, with the same value. In a parallel worker
+  a scan's per-row check runs the call again (more calls, same values), but a user function is PARALLEL UNSAFE by
+  default, so 18.6 doesn't run such a plan in parallel either. A btree bitmap that goes lossy (work_mem too small for
+  exact pages) has 18.6 re-check its lossy pages' rows through Recheck Cond, calling per row; roll's checks use the
+  bound value (agent 356; whether roll's bitmap goes lossy at all is unchecked). Not probed (agent 361): a user operator without a
+  RESTRICT estimator falls past `user_op` and `restrict_default` to `binary_op`, which estimates both sides first; 18.6
+  gives it 0.5 without evaluating anything, so a STABLE call on its other side may run once more at planning in roll.
 
 ## A projection narrows an input wider than the columns it reads (agent 360)
 
