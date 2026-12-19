@@ -45495,6 +45495,15 @@ The merge and a prepared transaction's reapply take the newer version's stamp (t
 the current shared catalogs into its own under the shared lock). tests/catalog_storage.rs
 `racing_role_ddl_commits`; without the fix it fails with that error.
 
+**A command's save against its own base** (cand/a351-69; 361's cand/a361-49 the same for
+reserve_names). Every lock a statement takes moves the catalog it reads on to what others
+committed (`Txn::accept_catalog`), and `Ddl::save`'s steps diffed `cat` against that: a table
+another session dropped meanwhile read as one the command made. Its column types were locked and
+found dropped ("referenced type was concurrently dropped"), and edits prepare_save gave it failed
+the commit's merge ("concurrent schema change", the grouped run's unrelated DDL). They diff from
+`Ddl::edited_from` (the transaction's own catalog, else `base`). Spec
+roll-ddl-beside-dropped-type.
+
 **parallel_scan's big tables, a tenth the size** (cand/a363-18). tests/parallel_scan.rs is the
 gate's longest binary (361 s on one thread: its tests run one at a time, they read process-wide
 counters), and seven of its tests load 420,000 rows. The first two, parallel_scans_match_serial
