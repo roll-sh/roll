@@ -118,18 +118,32 @@ pub(super) fn union(
         }
         Read::Sorted(streams) => streams,
     };
-    Ok(Rows { merge: Merge::new(streams.len()), streams, order, norms, prev: None, unique: true })
+    Ok(Rows::new(streams, order, norms, true))
 }
 
 /// Rows no two of which are equal (a UNION's, hashed), in the sorted form's order: through one
 /// Sort, as the plan's sorts them.
 pub(super) fn sorted(order: Order, next: &mut dyn FnMut() -> Result<Option<Row>>, ctx: &ExecCtx) -> Result<Rows> {
     let mut sorts = Sorts::new(&order, false, 1, None);
-    while let Some(r) = next()? {
-        sorts.put(0, r, ctx)?;
+    if let Some(first) = next()? {
+        sorts.put(0, first, ctx)?;
+    }
+    // (The first row made the one Sort: the rest go straight into it, not through `Sorts::put`
+    // and its slot's test a row.)
+    match &mut sorts.slots[0] {
+        Slot::Sort(s) => {
+            while let Some(r) = next()? {
+                s.put(r, None, ctx)?;
+            }
+        }
+        _ => {
+            while let Some(r) = next()? {
+                sorts.put(0, r, ctx)?;
+            }
+        }
     }
     let streams = sorts.finish(ctx)?;
-    Ok(Rows { merge: Merge::new(streams.len()), streams, order, norms: Vec::new(), prev: None, unique: false })
+    Ok(Rows::new(streams, order, Vec::new(), false))
 }
 
 /// A sorted UNION's rows, read off its Sorts as they are asked for.
@@ -142,23 +156,64 @@ pub(super) struct Rows {
     prev: Option<Vec<Value>>,
     /// The Unique's work is to do: the first of each run of equal rows.
     unique: bool,
+    /// One stream: its rows are the merge's (no heap of one arm, and a call through it and
+    /// its two closures a row).
+    single: bool,
+    /// Equality needs no norm (`norms` all None): a run's first row is held until a row that
+    /// isn't equal to it comes, where a key was made of every row to compare with the last.
+    plain: bool,
+    held: Option<Row>,
 }
 
 impl Rows {
+    fn new(streams: Vec<super::extsort::Sorted>, order: Order, norms: Vec<Option<KeyNorm>>, unique: bool) -> Rows {
+        let (single, plain) = (streams.len() == 1, norms.iter().all(Option::is_none));
+        Rows { merge: Merge::new(streams.len()), streams, order, norms, prev: None, unique, single, plain, held: None }
+    }
+
+    /// The next row of the Sorts' merge.
+    #[inline]
+    fn merged(&mut self, ctx: &ExecCtx) -> Result<Option<Row>> {
+        let Rows { streams, merge, order, single, .. } = self;
+        if *single {
+            return streams[0].next(ctx);
+        }
+        merge.next(&mut |arm| streams[arm].next(ctx), &mut |a, b| order.cmp(a, b, ctx))
+    }
+
     pub(super) fn next(&mut self, ctx: &ExecCtx) -> Result<Option<Row>> {
-        let Rows { streams, merge, order, norms, prev, unique } = self;
+        if !self.unique {
+            return self.merged(ctx);
+        }
+        if self.plain {
+            return self.next_plain(ctx);
+        }
         loop {
-            let Some(r) = merge.next(&mut |arm| streams[arm].next(ctx), &mut |a, b| order.cmp(a, b, ctx))? else {
+            let Some(r) = self.merged(ctx)? else {
                 return Ok(None);
             };
-            if !*unique {
+            ctx.check()?;
+            let k = group_key(&r, &self.norms);
+            if self.prev.as_ref() != Some(&k) {
+                self.prev = Some(k);
                 return Ok(Some(r));
             }
+        }
+    }
+
+    /// `next` of a Unique whose rows are equal as their values are (`plain`): the first of
+    /// each run, held until the run ends. (The first, as the keyed loop gives it: rows that
+    /// are equal may still differ, a float's -0 and 0, and which is kept shows.)
+    fn next_plain(&mut self, ctx: &ExecCtx) -> Result<Option<Row>> {
+        loop {
+            let Some(r) = self.merged(ctx)? else {
+                return Ok(self.held.take());
+            };
             ctx.check()?;
-            let k = group_key(&r, norms);
-            if prev.as_ref() != Some(&k) {
-                *prev = Some(k);
-                return Ok(Some(r));
+            match &self.held {
+                Some(h) if *h == r => {}
+                Some(_) => return Ok(self.held.replace(r)),
+                None => self.held = Some(r),
             }
         }
     }
