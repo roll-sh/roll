@@ -1264,7 +1264,19 @@ fn authorize_action(ctx: &Ctx) -> EsResult<Option<String>> {
             Err(denied(p, &action, Some(&target_expressions(ctx))))
         }
         Scope::Index if DATA_STREAM_LISTS.contains(&ctx.api.name()) || ctx.api.name() == "indices.resolve_index" => {
-            let explicit = target_expressions(ctx).into_iter().filter(|e| !e.contains('*') && e != "_all" && !e.starts_with('-'));
+            // `_resolve/index` lists a loopback remote's names as this cluster's own
+            // (`alias:name`): an explicit one is asked as the local name it is, never as the
+            // literal `alias:name` a role pattern could match.
+            let exprs = target_expressions(ctx);
+            let loopbacks: Vec<String> = match ctx.api.name() {
+                "indices.resolve_index" => crate::remote::plan(ctx.cluster, &ctx.state(), &exprs).ok().flatten().map(|p| p.remote.into_iter().map(|(alias, _)| alias).collect()).unwrap_or_default(),
+                _ => Vec::new(),
+            };
+            let local_name = |e: String| match crate::remote::split_expression(&e) {
+                Some((alias, index)) if loopbacks.iter().any(|a| a == alias) => index.to_string(),
+                _ => e,
+            };
+            let explicit = exprs.into_iter().map(local_name).filter(|e| !e.contains('*') && e != "_all" && !e.starts_with('-'));
             let denied_on: Vec<String> = explicit.map(|e| authz_name(&e, ctx.now_ms)).filter(|n| !eff.allows_index(&action, n)).collect();
             if denied_on.is_empty() { Ok(None) } else { Err(denied(p, &action, Some(&denied_on))) }
         }
