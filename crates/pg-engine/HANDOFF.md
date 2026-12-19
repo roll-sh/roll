@@ -45569,6 +45569,14 @@ the commit's merge ("concurrent schema change", the grouped run's unrelated DDL)
 `Ddl::edited_from` (the transaction's own catalog, else `base`). Spec
 roll-ddl-beside-dropped-type.
 
+**A transaction's own relations beside others' commits** (cand/a351-70). `Ddl::note_lock` looks
+a relation up again once its lock is held, for one dropped or renamed meanwhile; read against the
+committed catalog alone, a table the transaction made (or renamed) read as dropped whenever
+anything committed between lookup and lock: CREATE TABLE AS then ALTER TABLE in one transaction
+failed with "relation does not exist" (grouped regress's join_hash). It compares the committed
+catalog with the transaction's base. Test hold point "relation lock <name>"; test
+`own_relations_beside_other_commits`.
+
 **parallel_scan's big tables, a tenth the size** (cand/a363-18). tests/parallel_scan.rs is the
 gate's longest binary (361 s on one thread: its tests run one at a time, they read process-wide
 counters), and seven of its tests load 420,000 rows. The first two, parallel_scans_match_serial
