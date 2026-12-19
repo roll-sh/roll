@@ -1951,7 +1951,7 @@ async fn reading_rows_then_sending_data_out_asks_a_person() {
     assert!(link["structuredContent"]["flow"].as_str().unwrap_or_default().contains("storage_presign, whose text lands on a presigned link"), "{link}");
     let upload = d.tool(&agent, "storage_presign", json!({ "bucket": "quiet", "key": "notes.txt", "method": "PUT" })).await;
     assert_eq!(upload["isError"], false, "{upload}");
-    let shared_upload = d.tool(&agent, "storage_presign", json!({ "bucket": "share", "key": "notes.txt", "method": "put" })).await;
+    let shared_upload = d.tool(&agent, "storage_presign", json!({ "bucket": "share", "key": "notes.txt", "method": "PUT" })).await;
     assert!(shared_upload["structuredContent"]["flow"].as_str().unwrap_or_default().contains("public bucket share"), "{shared_upload}");
     // An environment's own pages are anyone's to read: setting them asks; a change without them doesn't.
     let env = |extra: Value| {
