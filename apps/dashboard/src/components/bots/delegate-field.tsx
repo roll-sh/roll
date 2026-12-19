@@ -173,7 +173,8 @@ const PICKER = {
 } as const;
 
 /** Bots to delegate to, or people to assign (anyone the repo's mention list knows), filtered as typed. */
-function Picker({ kind, repo, onPick, disabled, skip, reassign = false }: { kind: "bot" | "person"; repo: string; onPick: (o: MentionOption) => void; disabled: boolean; skip?: string; reassign?: boolean }) {
+/** A person or a bot to pick for `repo` (who can be mentioned there): a `pop` list with a filter. */
+export function Picker({ kind, repo, onPick, disabled, skip, reassign = false }: { kind: "bot" | "person"; repo: string; onPick: (o: MentionOption) => void; disabled: boolean; skip?: string; reassign?: boolean }) {
   const [open, setOpen] = useState(false);
   const [q, setQ] = useState("");
   const [found, setFound] = useState<{ q: string; list: MentionOption[] | null } | undefined>(undefined);

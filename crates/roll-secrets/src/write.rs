@@ -1034,6 +1034,19 @@ pub(crate) fn apply_approved(c: &Conn<'_>, dek: &Dek, mac: &crate::Keyring, env:
         );
         steps.run(c)?;
     }
+    // A shared value's references into an environment that asks for approved reveals are lasting
+    // access (gated_links.rs): they follow the value, and a new one needs a lasting approval of a
+    // person's, never on roll's own rotation or rename. Personal values are their person's alone,
+    // whose every read is asked as a reveal already.
+    let mut slots: Vec<crate::gated_links::Slot<'_>> = vec![];
+    for w in writes.iter().filter(|w| w.item.owner.is_empty()) {
+        if let ItemAction::Move { from, .. } = &w.item.action {
+            slots.push(crate::gated_links::Slot { path: from, key: &w.item.key, refs: None });
+        }
+        let refs = w.set.then(|| crate::from_json::<Vec<String>>(&w.refs).iter().flat_map(|d| crate::refs::refs(&format!("${{{d}}}"))).collect());
+        slots.push(crate::gated_links::Slot { path: &w.item.path, key: &w.item.key, refs });
+    }
+    crate::gated_links::follow_values(c, mac, caller, env, &slots, !matches!(via, Via::Rotation | Via::Rename), now)?;
     // A managed credential no secret uses any more keeps working for its grace period, then
     // the sweeper revokes it; a delete with `retire_now` makes it due now (revoked once this
     // commits: [`Secrets::revoke_retired_now`]).
@@ -2024,7 +2037,7 @@ impl Secrets {
         let approvals = |c: &Conn<'_>, now: i64| -> Result<()> {
             let Some(g) = caller.reveal_gate() else { return Ok(()) };
             for (env, l) in &lasting {
-                g.lasting_in(c, caller, project, &crate::reveal_requests::Lasting { environment: env.clone(), ..l.clone() }, now)?;
+                g.lasting_in(c, caller, project, &crate::reveal_requests::Lasting { environment: env.clone(), ..l.clone() }, now)?.not_kept();
             }
             Ok(())
         };

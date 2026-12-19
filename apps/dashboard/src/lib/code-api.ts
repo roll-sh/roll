@@ -1121,7 +1121,7 @@ export interface PreviewEnvironment {
 export interface ChangeHistoryEvent {
   seq: number;
   /** `retargeted`: its host's merge request is into another branch now (`data.from`, `data.to`: branch names). */
-  kind: "labeled" | "unlabeled" | "renamed" | "draft" | "ready" | "queued" | "dequeued" | "closed" | "reopened" | "retargeted" | "auto_land";
+  kind: "labeled" | "unlabeled" | "renamed" | "draft" | "ready" | "queued" | "dequeued" | "closed" | "reopened" | "retargeted" | "auto_land" | "assigned" | "unassigned";
   at: number;
   /** Who did it by hand, by name (absent for an agent, the queue, a host). */
   by?: string;
@@ -1203,6 +1203,8 @@ export interface Change {
   /** `squash`: it lands as one commit, its title and number the message (GitHub's "Squash and
    *  merge"); absent: its commits as they are. */
   land_method?: "squash";
+  /** The person who answers for it (GitHub's assignee). */
+  assignee?: { kind: "person"; id: string; name: string; display_name: string };
   conflict: { paths: string[]; head: string } | null;
   created_at: number;
   updated_at: number;
@@ -2313,7 +2315,7 @@ export function createCodeApi(
     changes: (repo: string, state?: ChangeState | string, page: { before?: number } & ChangeQuery = {}) =>
       call<Change[]>(
         "GET",
-        `${rp(repo)}/changes${qs({ state, before: page.before, q: page.q || undefined, author: page.author, label: page.label, review_requested: page.review_requested, draft: page.draft === undefined ? undefined : String(page.draft) })}`,
+        `${rp(repo)}/changes${qs({ state, before: page.before, q: page.q || undefined, author: page.author, label: page.label, review_requested: page.review_requested, draft: page.draft === undefined ? undefined : String(page.draft), assignee: page.assignee })}`,
       ),
     createChange: (repo: string, body: ChangeInput) => call<Change>("POST", `${rp(repo)}/changes`, body),
     /** By per-repo number, or by `chg_…` id (landed events and work items carry ids). */
@@ -2325,7 +2327,7 @@ export function createCodeApi(
     /** `bypass` (admin token) lands past the merge queue; it's audited. */
     landChange: (id: string, opts: { bypass?: boolean; lane?: Lane; method?: LandMethod } = {}) =>
       land(`${ch(id)}/land`, opts.bypass || opts.lane || opts.method ? opts : undefined),
-    updateChange: (id: string, patch: { title?: string; body?: string; draft?: boolean; labels?: string[]; work_item?: string }) => call<Change>("PATCH", ch(id), patch),
+    updateChange: (id: string, patch: { title?: string; body?: string; draft?: boolean; labels?: string[]; work_item?: string; assignee?: string | null }) => call<Change>("PATCH", ch(id), patch),
     approveRun: (id: string) => call<Change>("POST", `${ch(id)}/approve-run`),
     enqueue: (id: string, lane?: Lane, method?: LandMethod) => land(`${ch(id)}/enqueue`, { ...(lane ? { lane } : {}), ...(method ? { method } : {}) }),
     /** Moves a queued change to the other lane, keeping its place in time. */

@@ -7805,15 +7805,20 @@ async fn results_across_clusters_equal_one_clusters() {
         let (s, v) = e.es(&shrinks, "pass-word-1", Method::POST, "/items/_search", Some(json!({ "pit": { "id": pit } }))).await;
         assert_eq!((s, v["error"]["type"].as_str()), (400, Some("action_request_validation_exception")), "{v}");
 
-        // One cluster's point in time is its opener's too: another user can't search or close it.
+        // One cluster's point in time is searched by whoever holds its id and may read its
+        // index, under their own roles, as Elasticsearch's is (a point in time over linked
+        // clusters stays its opener's: above). Another user still can't close it.
         let (_, v) = e.es(&near, &near_pw, Method::POST, "/items/_pit?keep_alive=1m", None).await;
         let local = v["id"].as_str().unwrap().to_string();
-        let (s, v) = e.es(&other, "pass-word-1", Method::POST, "/_search", Some(json!({ "pit": { "id": local } }))).await;
-        assert!(missing(s, &v), "{s} {v}");
+        let (s, v) = e.es(&near, &near_pw, Method::POST, "/_search", Some(json!({ "pit": { "id": local }, "size": 0 }))).await;
+        let total = v["hits"]["total"]["value"].as_i64();
+        assert!(s == 200 && total.is_some_and(|n| n > 0), "its opener's search: {s} {v}");
+        let (s, v) = e.es(&other, "pass-word-1", Method::POST, "/_search", Some(json!({ "pit": { "id": local }, "size": 0 }))).await;
+        assert_eq!((s, v["hits"]["total"]["value"].as_i64()), (200, total), "another reader of its index: {v}");
         let (s, v) = e.es(&other, "pass-word-1", Method::DELETE, "/_pit", Some(json!({ "id": local }))).await;
         assert_eq!((s, v["num_freed"].as_i64()), (404, Some(0)), "{v}");
         let (s, v) = e.es(&near, &near_pw, Method::POST, "/_search", Some(json!({ "pit": { "id": local }, "size": 0 }))).await;
-        assert_eq!(s, 200, "still its opener's: {v}");
+        assert_eq!(s, 200, "still open: {v}");
     }
 }
 
