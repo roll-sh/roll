@@ -10,7 +10,7 @@ use crate::{Caller, Code, Error, Result, new_id};
 use axum::extract::{Path, Query, State};
 use axum::http::{HeaderValue, StatusCode, header};
 use axum::response::{IntoResponse, Response};
-use axum::routing::{get, post};
+use axum::routing::get;
 use axum::{Json, Router};
 use code_sql::{OptionalExtension, params};
 use roll_crypto::sha2::{Digest, Sha256};
