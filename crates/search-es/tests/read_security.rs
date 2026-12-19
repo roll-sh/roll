@@ -20,6 +20,16 @@ async fn call_as(c: &Cluster, method: &str, uri: &str, body: &str, auth: Option<
     (r.status, parse(&r.body).ok().flatten().unwrap_or(Value::Null))
 }
 
+/// A request's answer as its status and bytes.
+async fn call_bytes(c: &Cluster, method: &str, uri: &str, body: &str, auth: Option<String>) -> (u16, String) {
+    let mut req = if body.is_empty() { EsRequest::new(method, uri) } else { EsRequest::json(method, uri, body.to_string()) };
+    if let Some(a) = auth {
+        req.headers.push(("Authorization".into(), a));
+    }
+    let r = search_es::handle(c, req).await;
+    (r.status, String::from_utf8_lossy(&r.body).into_owned())
+}
+
 /// As roll's per-index routes call the cluster: the owner narrowed to the index names `scope`.
 async fn call_scoped(c: &Cluster, method: &str, uri: &str, body: &str, scope: &str) -> (u16, Value) {
     let mut req = if body.is_empty() { EsRequest::new(method, uri) } else { EsRequest::json(method, uri, body.to_string()) };
@@ -3061,4 +3071,166 @@ async fn the_opensearch_dialect_stays_inside_dls_where_opensearch_reads_past_it(
     }
     let (s, v) = call_as(&c, "POST", "/t/_search", global, auth).await;
     assert!(s == 200 && v.to_json().contains("a-only"), "global under dls still answers what the reader sees: {s} {}", v.to_json());
+}
+
+/// What a row of [`a_field_is_judged_by_its_own_path_whatever_its_name`] must not answer a
+/// reader the field is hidden from.
+enum Kept {
+    /// These bytes, anywhere in the answer. A reader of everything gets them.
+    Out(&'static str),
+    /// A hit. A reader of everything gets one.
+    NoHits,
+}
+
+/// Every consumer of a field, asked for `meta._secret` (values `mcanary1`..`mcanary3`):
+/// method, path, body, and what a reader it is hidden from must not get.
+fn own_path_rows(dialect: search_es::Dialect) -> Vec<(&'static str, &'static str, &'static str, Kept)> {
+    use Kept::*;
+    let mut rows = vec![
+        ("POST", "/p/_search", r#"{"query":{"match_all":{}}}"#, Out("mcanary")),
+        ("POST", "/p/_search", r#"{"size":0,"aggs":{"a":{"terms":{"field":"meta._secret"}}}}"#, Out("mcanary")),
+        ("POST", "/p/_search", r#"{"_source":false,"query":{"term":{"meta._secret":"mcanary1"}}}"#, NoHits),
+        ("POST", "/p/_search", r#"{"_source":false,"query":{"prefix":{"meta._secret":"mcan"}}}"#, NoHits),
+        ("POST", "/p/_search", r#"{"_source":false,"query":{"exists":{"field":"meta._secret"}}}"#, NoHits),
+        ("POST", "/p/_search", r#"{"_source":false,"query":{"query_string":{"query":"*canary1","fields":["meta.*"]}}}"#, NoHits),
+        ("POST", "/p/_count", r#"{"query":{"wildcard":{"meta._secret":"*canary*"}}}"#, Out(r#""count":3"#)),
+        ("POST", "/p/_search", r#"{"_source":false,"script_fields":{"a":{"script":"doc['meta._secret'].size() == 0 ? 'none' : doc['meta._secret'].value"}}}"#, Out("mcanary")),
+        ("POST", "/p/_search", r#"{"_source":false,"sort":[{"meta._secret":"asc"}]}"#, Out("mcanary")),
+        ("POST", "/p/_search", r#"{"_source":false,"fields":["meta.*"],"docvalue_fields":["meta._secret"]}"#, Out("mcanary")),
+        ("POST", "/p/_search", r#"{"size":0,"aggs":{"t":{"top_hits":{"size":3,"_source":false,"docvalue_fields":["meta._secret"]}}}}"#, Out("mcanary")),
+        ("POST", "/p/_search", r#"{"_source":false,"collapse":{"field":"meta._secret"}}"#, Out("mcanary")),
+        ("POST", "/p/_search", r#"{"_source":false,"highlight":{"fields":{"meta._secret":{"highlight_query":{"wildcard":{"meta._secret":"*canary*"}}}}}}"#, Out("mcanary")),
+        ("POST", "/p/_search", r#"{"size":0,"suggest":{"s":{"text":"mcanarx1","term":{"field":"meta._secret","suggest_mode":"always"}}}}"#, Out("mcanary")),
+        ("POST", "/p/_termvectors/1", r#"{"fields":["meta._secret"],"term_statistics":true}"#, Out("mcanary")),
+        // A guess, checked against the index's statistics.
+        ("POST", "/p/_termvectors", r#"{"doc":{"meta":{"_secret":"mcanary1"}},"fields":["meta._secret"],"term_statistics":true}"#, Out("doc_freq")),
+        ("GET", "/p/_doc/1", "", Out("mcanary")),
+        // An internal sub-field has no path of its own: it goes with its field (`title`).
+        ("POST", "/p/_search", r#"{"_source":false,"query":{"term":{"title._index_prefix":"tca"}}}"#, NoHits),
+    ];
+    if dialect == search_es::Dialect::OpenSearch {
+        rows.push(("POST", "/p/_search", r#"{"_source":false,"derived":{"d":{"type":"keyword","script":{"source":"emit(doc['meta._secret'].size() == 0 ? 'none' : doc['meta._secret'].value)"}}},"fields":["d"]}"#, Out("mcanary")));
+        rows.push(("POST", "/_plugins/_ppl", r#"{"query":"source=p | where meta._secret = 'mcanary1' | fields vis"}"#, Out("v1")));
+    } else {
+        rows.push(("POST", "/_query", r#"{"query":"FROM p | STATS c = COUNT(*) BY meta._secret"}"#, Out("mcanary")));
+        rows.push(("POST", "/_sql?format=json", r#"{"query":"SELECT vis FROM p WHERE \"meta._secret\" = 'mcanary1'"}"#, Out("v1")));
+        rows.push(("POST", "/p/_eql/search", r#"{"query":"any where meta._secret == \"mcanary1\"","timestamp_field":"ts"}"#, Out("v1")));
+    }
+    rows
+}
+
+/// A rule about a field is asked of the field's own path, whatever the path looks like:
+/// `meta._secret` under an object is `meta._secret`, never `meta` with an internal sub-field
+/// (the mistake hid nothing of it from anything that reads the index: aggregations, queries,
+/// scripts, sorts, doc values, highlights, suggesters, term vectors). Only a leaf field's real
+/// internal sub-fields (`title._index_prefix`) go with their field. Every consumer is walked
+/// for a role that excludes the field on both dialects and for one that masks it on
+/// OpenSearch's; each row is first shown to answer a reader of everything.
+#[tokio::test]
+async fn a_field_is_judged_by_its_own_path_whatever_its_name() {
+    let es = Cluster::in_memory("ownpath").await;
+    let cfg = search_es::ClusterConfig { dialect: search_es::Dialect::OpenSearch, unsealed_secrets: true, ..search_es::ClusterConfig::new("ownpathos") };
+    let os = Cluster::open(cfg, std::sync::Arc::new(search_es::MemoryStore::new())).await.unwrap();
+    let mapping = r#"{"mappings":{"properties":{"meta":{"properties":{"_secret":{"type":"keyword"},"plain":{"type":"keyword"}}},"title":{"type":"text","index_prefixes":{}},"vis":{"type":"keyword"},"ts":{"type":"date"}}}}"#;
+    let mut failures: Vec<String> = Vec::new();
+    for (c, dialect) in [(&es, search_es::Dialect::Elasticsearch), (&os, search_es::Dialect::OpenSearch)] {
+        let (s, v) = call(c, "PUT", "/p", mapping, None).await;
+        assert!(s < 300, "{dialect:?} mapping: {s} {}", v.to_json());
+        for i in 1..=3 {
+            let doc = format!(r#"{{"meta":{{"_secret":"mcanary{i}","plain":"p{i}"}},"title":"tcanary harbor","vis":"v{i}","ts":"2026-01-0{i}T00:00:00Z"}}"#);
+            assert!(call(c, "PUT", &format!("/p/_doc/{i}?refresh=true"), &doc, None).await.0 < 300);
+        }
+        let readers: Vec<(&str, Option<String>)> = if dialect == search_es::Dialect::Elasticsearch {
+            let role = r#"{"indices":[{"names":["p"],"privileges":["read"],"field_security":{"grant":["*"],"except":["meta._secret","title"]}}]}"#;
+            assert_eq!(call(c, "PUT", "/_security/role/fl", role, None).await.0, 200);
+            assert_eq!(call(c, "PUT", "/_security/user/fl", r#"{"password":"fl-password-1","roles":["fl"]}"#, None).await.0, 200);
+            vec![("excluded", Some(basic("fl")))]
+        } else {
+            for (m, u, b) in [
+                ("PUT", "/_plugins/_security/api/roles/fl", r#"{"cluster_permissions":["cluster_composite_ops_ro"],"index_permissions":[{"index_patterns":["p"],"fls":["~meta._secret","~title"],"allowed_actions":["read"]}]}"#),
+                ("PUT", "/_plugins/_security/api/roles/mk", r#"{"cluster_permissions":["cluster_composite_ops_ro"],"index_permissions":[{"index_patterns":["p"],"fls":["~title"],"masked_fields":["meta._secret"],"allowed_actions":["read"]}]}"#),
+                ("PUT", "/_plugins/_security/api/internalusers/fl", r#"{"password":"Own-path-1234!"}"#),
+                ("PUT", "/_plugins/_security/api/internalusers/mk", r#"{"password":"Own-path-1234!"}"#),
+                ("PUT", "/_plugins/_security/api/rolesmapping/fl", r#"{"users":["fl"]}"#),
+                ("PUT", "/_plugins/_security/api/rolesmapping/mk", r#"{"users":["mk"]}"#),
+            ] {
+                let (s, v) = call(c, m, u, b, None).await;
+                assert!(s < 300, "{m} {u}: {s} {}", v.to_json());
+            }
+            let auth = |u: &str| Some(format!("Basic {}", base64::engine::general_purpose::STANDARD.encode(format!("{u}:Own-path-1234!"))));
+            vec![("excluded", auth("fl")), ("masked", auth("mk"))]
+        };
+        for (m, uri, body, kept) in own_path_rows(dialect) {
+            // The row has teeth: a reader of everything gets what the others must not.
+            let (s, v) = call_bytes(c, m, uri, body, None).await;
+            let teeth = match &kept {
+                Kept::Out(bytes) => v.contains(bytes),
+                Kept::NoHits => !v.contains(r#""hits":[]"#),
+            };
+            if s != 200 || !teeth {
+                failures.push(format!("{dialect:?}, a reader of everything, {m} {uri} {body}: {s} {v}"));
+            }
+            for (who, auth) in &readers {
+                let (s, v) = call_bytes(c, m, uri, body, auth.clone()).await;
+                let leaks = match &kept {
+                    Kept::Out(bytes) => v.contains(bytes),
+                    Kept::NoHits => s == 200 && !v.contains(r#""hits":[]"#),
+                };
+                // Answered or refused, never a failure of the node, and never the value.
+                if s >= 500 || leaks {
+                    failures.push(format!("{dialect:?}, {who}, {m} {uri} {body}: {s} {v}"));
+                }
+            }
+        }
+        // What masks the field prints its hash in `_source`, the one value it has anywhere.
+        if let Some((_, auth)) = readers.iter().find(|(w, _)| *w == "masked") {
+            let (s, v) = call_bytes(c, "GET", "/p/_doc/1", "", auth.clone()).await;
+            let hash = search_es::xpack::security::opensearch::mask("meta._secret", &search_es::xpack::security::opensearch::masking_salt(c), "mcanary1");
+            assert!(s == 200 && v.contains(&hash), "the masked reader's _source: {s} {v}");
+        }
+    }
+    assert!(failures.is_empty(), "{} rows:\n{}", failures.len(), failures.join("\n"));
+}
+
+/// A masking rule roll can't run never leaves a value as stored. OpenSearch Security's rules
+/// are Java patterns; roll runs the `regex` crate's, which has no look-around and no
+/// backreferences, and "all but the last four" is usually written with a lookahead. The role
+/// API refuses such a rule and says why, and one stored before it did (or put in the state
+/// some other way) hashes the value as a plain mask does.
+#[tokio::test]
+async fn a_masking_rule_that_cannot_be_run_never_answers_the_value() {
+    let cfg = search_es::ClusterConfig { dialect: search_es::Dialect::OpenSearch, unsealed_secrets: true, ..search_es::ClusterConfig::new("maskrule") };
+    let c = Cluster::open(cfg, std::sync::Arc::new(search_es::MemoryStore::new())).await.unwrap();
+    let role = |rule: &str| format!(r#"{{"cluster_permissions":["cluster_composite_ops_ro"],"index_permissions":[{{"index_patterns":["s"],"masked_fields":["{rule}"],"allowed_actions":["read"]}}]}}"#);
+    for (m, u, b) in [
+        ("PUT", "/s", r#"{"mappings":{"properties":{"pii":{"type":"keyword"}}}}"#.to_string()),
+        ("PUT", "/s/_doc/1?refresh=true", r#"{"pii":"acanary-1234"}"#.to_string()),
+        ("PUT", "/_plugins/_security/api/roles/old", role("pii::/x/::y")),
+        ("PUT", "/_plugins/_security/api/internalusers/u", r#"{"password":"Mask-rule-1234!"}"#.to_string()),
+        ("PUT", "/_plugins/_security/api/rolesmapping/old", r#"{"users":["u"]}"#.to_string()),
+    ] {
+        let (s, v) = call(&c, m, u, &b, None).await;
+        assert!(s < 300, "{m} {u}: {s} {}", v.to_json());
+    }
+    // Refused when written, by PUT and by PATCH, naming what isn't supported.
+    for (rule, why) in [(r"pii::/.(?=.{4})/::*", "look-around"), (r"pii::/(a)\\1/::X", "backreferences"), ("pii::/a/::b::/c/", "replacement")] {
+        let (s, v) = call(&c, "PUT", "/_plugins/_security/api/roles/new", &role(rule), None).await;
+        assert!(s == 400 && v.to_json().contains(why), "PUT {rule}: {s} {}", v.to_json());
+    }
+    let patch = r#"[{"op":"add","path":"/new","value":{"index_permissions":[{"index_patterns":["s"],"masked_fields":["pii::/.(?=.{4})/::*"],"allowed_actions":["read"]}]}}]"#;
+    let (s, v) = call(&c, "PATCH", "/_plugins/_security/api/roles", patch, None).await;
+    assert!(s == 400 && v.to_json().contains("look-around"), "PATCH: {s} {}", v.to_json());
+    assert_eq!(call(&c, "GET", "/_plugins/_security/api/roles/new", "", None).await.0, 404);
+    // A role as an earlier build stored it: the same entry with the lookahead rule.
+    let family = search_es::xpack::security::opensearch::Kind::Roles.family();
+    let stored = c.state().metadata.xpack.get(family, "old").expect("the stored role").to_json();
+    assert!(stored.contains("pii::/x/::y"), "{stored}");
+    let old = parse(stored.replace("pii::/x/::y", r"pii::/.(?=.{4})/::*").as_bytes()).unwrap().unwrap();
+    c.update(move |st| search_es::xpack::store::put(st, family, "old", old, 0).map(|_| ())).await.unwrap();
+    let auth = Some(format!("Basic {}", base64::engine::general_purpose::STANDARD.encode("u:Mask-rule-1234!")));
+    let hash = search_es::xpack::security::opensearch::mask("pii", &search_es::xpack::security::opensearch::masking_salt(&c), "acanary-1234");
+    for (m, uri, body) in [("POST", "/s/_search", r#"{"query":{"match_all":{}}}"#), ("GET", "/s/_doc/1", ""), ("POST", "/s/_mget", r#"{"ids":["1"]}"#)] {
+        let (s, v) = call_bytes(&c, m, uri, body, auth.clone()).await;
+        assert!(s == 200 && v.contains(&hash) && !v.contains("acanary"), "{m} {uri}: {s} {v}");
+    }
 }
