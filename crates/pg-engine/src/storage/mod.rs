@@ -6105,15 +6105,15 @@ impl Scan {
             if !C && !off && self.sides_ok(i) && self.sides(i, resolve, batch, target)? {
                 continue;
             }
-            // (The other sources' entries ahead in the range, taken in the run's loop: a row block's
-            // run, and a column block's (`Cursor::run_into_cols_ov`).)
-            let gathered = self.merge.bounded
-                && match C {
-                    // (Out of line for column blocks: `gather` stays inlined in a row block's fill,
-                    // as before column runs took a list.)
-                    true => self.gather_cols(i, resolve, batch)?,
-                    false => self.gather(i, resolve, batch)?,
-                };
+            // (A column block's run with the other sources' entries ahead as a list, `gather`'s: out
+            // of line, the whole of it (`Scan::gathered_cols`). The loop below is then the one a column
+            // block's fill had before column runs took a list.)
+            if C && self.merge.bounded && self.gathered_cols(i, resolve, batch, target, lazy.as_deref_mut())? {
+                continue;
+            }
+            // (The other sources' entries ahead in the range, taken in the run's loop.)
+            // (A row block's only here: a column block's take them above.)
+            let gathered = !C && self.merge.bounded && self.gather(i, resolve, batch)?;
             let mut pushed = true;
             loop {
                 let bound = self.merge.bounded.then_some(self.merge.bound.as_slice());
@@ -6139,12 +6139,7 @@ impl Scan {
                     break;
                 }
                 c.fill()?;
-                // (A column block's head by its key: `head` would make the block's rows.)
-                let none = match C {
-                    true => c.head_meta().is_none(),
-                    false => c.head().is_none(),
-                };
-                if none {
+                if c.head().is_none() {
                     break;
                 }
                 pushed = false;
@@ -6272,14 +6267,46 @@ impl Scan {
         (!next_holds).then_some(key)
     }
 
-    /// `gather` for a scan with column blocks among its sources, out of line: a row block's fill
-    /// keeps it inlined as it was, and a column block's fill grows by a call (a second caller of
-    /// an inlined `gather` took it out of the row blocks' fill, format 4's code changed; and the
-    /// column blocks' fill grew 1.1 kB inline: TPC-H q01 +0.1% in format 5).
+    /// For a scan with column blocks among its sources: `gather`'s list for source `i`'s block of
+    /// columns, and, where there is one, the block's rows after the head taken with it (`Cursor::
+    /// run_into_cols_ov`), on into the source's next blocks while the list lasts, the sources then
+    /// moved and ranked again (`ungather::<true>`). False, nothing done: no list. Out of line, the
+    /// whole of it: in `fill_batch_in`'s loop it took `gather` out of a row block's fill (format 4's
+    /// code changed) and grew a column block's 1.1 kB (TPC-H q01 +0.12% in format 5).
     #[cold]
     #[inline(never)]
-    fn gather_cols(&mut self, i: usize, resolve: bool, batch: &mut batch::RowBatch) -> Result<bool> {
-        self.gather(i, resolve, batch)
+    fn gathered_cols(&mut self, i: usize, resolve: bool, batch: &mut batch::RowBatch, target: usize, mut lazy: Option<&mut batch::LazyRows>) -> Result<bool> {
+        if !self.gather(i, resolve, batch)? {
+            return Ok(false);
+        }
+        let mut pushed = true;
+        loop {
+            let bound = self.merge.bounded.then_some(self.merge.bound.as_slice());
+            let ov = self.ov.as_deref_mut().map(|o| &mut o.0);
+            let (n, last) = self.merge.sources[i].run_into::<true, sst::Overlay>(self.ts, bound, resolve, batch, target - batch.len(), !self.zip_ok, ov, pushed, lazy.as_deref_mut());
+            if pushed || n > 0 {
+                self.zip_ok = n < ZIP_RUN;
+            }
+            if n > 0 {
+                let d = self.decided.get_or_insert_with(Vec::new);
+                d.clear();
+                d.extend_from_slice(batch.last_key().expect("a row"));
+                self.decided_ts = last;
+            }
+            // (The run goes on into the source's next block while the list lasts.)
+            let c = &mut self.merge.sources[i];
+            if batch.len() >= target || !c.block_done() {
+                break;
+            }
+            c.fill()?;
+            // (A column block's head by its key: `head` would make the block's rows.)
+            if c.head_meta().is_none() {
+                break;
+            }
+            pushed = false;
+        }
+        self.ungather::<true>(i)?;
+        Ok(true)
     }
 
     /// The entries of the sources ranked after `i` from their heads on, read without moving the
