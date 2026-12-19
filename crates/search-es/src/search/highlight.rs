@@ -557,7 +557,7 @@ fn hit_highlights(
             {
                 continue;
             }
-            if !highlightable(&f) || (fs.pattern.contains('*') && f.name.rsplit('.').next().is_some_and(|l| l.starts_with('_'))) {
+            if !highlightable(&f) || (fs.pattern.contains('*') && (f.internal || f.name.starts_with('_'))) {
                 continue;
             }
             // The `semantic` highlighter leaves other fields alone.

@@ -225,6 +225,65 @@ pub struct Settings {
     /// [`MAX_RELATIONS`]. A subset follows each as it follows a foreign key, and masking carries a
     /// key's rule along each as along a foreign key `ON UPDATE NO ACTION`.
     pub relations: BTreeMap<String, Vec<Relation>>,
+    /// Where a preview's database comes from when it isn't roll's Postgres (docs/previews.md, "A
+    /// database that isn't roll's"): a branch of the project's own Neon project per preview, made
+    /// with its API key in roll secrets. `None`: roll's own Postgres resources only.
+    pub database: Option<Database>,
+}
+
+/// An outside provider's database a preview gets a branch of ([`Settings::database`]).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Database {
+    pub provider: DatabaseProvider,
+    /// The provider's project id (Neon's `project_id`, `wispy-pond-12345678`).
+    pub project: String,
+    /// The branch each preview's is made from (Neon's branch id, `br-…`); none: the project's
+    /// default branch.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parent: Option<String>,
+    /// The provider's API key, as a reference into the project's roll secrets (`roll://ENV/KEY`):
+    /// read by roll as whoever wrote it into the rules, for roll's own calls to the provider only.
+    /// Never a service's variable, a log line or an error.
+    pub key: String,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum DatabaseProvider {
+    Neon,
+}
+
+/// The scope of [`Database::key`] among a project's references (`env_refs`), its name `key`.
+pub const DATABASE_SCOPE: &str = "database";
+
+impl Database {
+    /// The kind its branches are and the parent they're recorded under (`<project>` or
+    /// `<project>/<branch>`).
+    pub fn resource(&self) -> (Kind, String) {
+        let parent = match &self.parent {
+            Some(b) => format!("{}/{b}", self.project),
+            None => self.project.clone(),
+        };
+        (Kind::Neon, parent)
+    }
+
+    fn check(&self) -> std::result::Result<(), String> {
+        // Ids as Neon makes them: they go into the API's paths, so nothing that could change one.
+        let id = |s: &str| (1..=64).contains(&s.len()) && s.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-') && !s.starts_with('-');
+        if !id(&self.project) {
+            return Err(format!("database.project: {:?} isn't a Neon project id (lowercase letters, digits and -)", self.project));
+        }
+        if let Some(b) = &self.parent
+            && !(b.starts_with("br-") && id(b))
+        {
+            return Err(format!("database.parent: {b:?} isn't a Neon branch id (br-…); leave it out for the project's default branch"));
+        }
+        if !is_reference(&self.key) {
+            return Err("database.key: the provider's API key goes in roll secrets: name it as roll://ENV/KEY, never the key itself".into());
+        }
+        check_reference(&self.key).map_err(|e| format!("database.key: {e}"))
+    }
 }
 
 /// A relation the database doesn't declare ([`Settings::relations`]): `from`'s columns hold
@@ -1430,6 +1489,7 @@ impl Default for Settings {
             masking: BTreeMap::new(),
             subset: BTreeMap::new(),
             relations: BTreeMap::new(),
+            database: None,
         }
     }
 }
@@ -1484,13 +1544,14 @@ pub const REPLAY_LOGIN_SCOPE: &str = "replay_login";
 pub const GITHUB_LOGIN_SCOPE: &str = "github.login";
 
 /// The references a project's rules hold: `(scope, name, reference)`, `scope` `env`,
-/// `env_for <glob>` or [`REPLAY_LOGIN_SCOPE`].
+/// `env_for <glob>`, [`REPLAY_LOGIN_SCOPE`] or [`DATABASE_SCOPE`].
 pub fn references(s: &Settings) -> Vec<(String, String, String)> {
     let login = s.replay_login.iter().flat_map(|l| l.body.references()).map(|(at, reference)| (REPLAY_LOGIN_SCOPE.to_string(), at, reference));
     std::iter::once(("env".to_string(), &s.env))
         .chain(s.env_for.iter().map(|(g, v)| (format!("env_for {g}"), v)))
         .flat_map(|(scope, vars)| vars.iter().filter(|(_, v)| is_reference(v)).map(move |(k, v)| (scope.clone(), k.clone(), v.clone())))
         .chain(login)
+        .chain(s.database.iter().map(|d| (DATABASE_SCOPE.to_string(), "key".to_string(), d.key.clone())))
         .collect()
 }
 
@@ -1847,7 +1908,28 @@ impl Settings {
                 }
             }
         }
+        if let Some(d) = &self.database {
+            d.check().map_err(Error::BadRequest)?;
+            // A Neon branch carries the parent's rows as they are (roll masks only its own), so a
+            // fork's preview would get production's rows unmasked: forks stay on structure only.
+            if self.data_forks == DataForks::Same {
+                return bad("data_forks: \"same\" can't be kept with `database` on Neon: a Neon branch carries its parent's rows unmasked, so a fork's preview would get them. Forks get structure only on roll's Postgres; leave data_forks \"schema\"".into());
+            }
+            // A closed network's only way out is the egress proxy, which passes HTTPS and HTTP
+            // only (`egress.js`): a Postgres connection to the branch's endpoint can't go
+            // through it, so the preview would start without its database.
+            if self.egress == EgressRule::Roll {
+                return bad("egress: \"roll\" can't be kept with `database` on Neon: a closed network reaches nothing outside roll but HTTPS through its proxy, and the Neon branch is a Postgres connection. Leave egress \"open\", or keep the database on roll's Postgres".into());
+            }
+        }
         for (key, cols) in &self.masking {
+            // roll masks only its own branches: an outside provider's is its data as it is, and a
+            // Postgres rule beside one would read as if the preview's database were masked.
+            if key.starts_with("neon:") || (self.database.is_some() && key.starts_with("postgres:") && !cols.is_empty()) {
+                return bad(format!(
+                    "masking: {key}: masks can't run on a Neon branch, and with `database` on Neon a preview's database is one: remove the masks, or keep the database on roll's Postgres"
+                ));
+            }
             let of = |k: &str| key.strip_prefix(k).is_some_and(|r| !r.is_empty());
             let (postgres, search) = (of("postgres:"), of("search:"));
             if !postgres && !search && !of("nosql:") {
@@ -2084,8 +2166,9 @@ fn merge(into: &mut Value, patch: &Value) {
                 match a.get_mut(k) {
                     // `resources`, `env`, `env_for`, `masking`, `subset`, `relations` and `oauth_callback_paths` are maps: a patch replaces them
                     // whole, so a key can be removed. `replay_login` is one request: replaced
-                    // whole too, so its body never keeps a field of the one before.
-                    Some(slot) if v.is_object() && !matches!(k.as_str(), "resources" | "env" | "env_for" | "masking" | "subset" | "relations" | "routes" | "replay_login" | "logins" | "oauth_callback_paths") => merge(slot, v),
+                    // whole too, so its body never keeps a field of the one before; so is
+                    // `database` (a parent left out is the default branch, not the last one).
+                    Some(slot) if v.is_object() && !matches!(k.as_str(), "resources" | "env" | "env_for" | "masking" | "subset" | "relations" | "routes" | "replay_login" | "logins" | "database" | "oauth_callback_paths") => merge(slot, v),
                     _ => {
                         a.insert(k.clone(), v.clone());
                     }

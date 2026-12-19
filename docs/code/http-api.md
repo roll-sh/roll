@@ -621,10 +621,13 @@ PATCH /v1/code/changes/{id}/enqueue {lane: "urgent" | "normal"} → Change     w
 DELETE /v1/code/changes/{id}/enqueue → Change (back to "open"; 409 if it isn't queued)
 POST /v1/code/changes/{id}/close → Change
 POST /v1/code/changes/{id}/revert → 201 Change    a landed pull request undone (GitHub's Revert button): a new pull request,
-      the caller's, titled `Revert "<title>"`, "Reverts #n." its description, whose one commit sets every file the
-      landed one's commits touched back to its base's. It sits on the landed one's own head, so landing it merges 3-way
-      onto what landed since (kept, or a conflict). Not landed: it's reviewed and landed like any other. Writers;
-      409 for one that hasn't landed, `nothing_to_revert`, `revert_too_long` (more than 250 commits)
+      the caller's, titled `Revert "<title>"`, "Reverts #n." its description, whose one commit sets every file its
+      landing touched back to what the default branch had before it. It sits on the changeset it landed as (what
+      landed, never the pull request's own head: a rebased or squashed landing's commits aren't the head's), so landing
+      it merges 3-way onto what landed since (kept, or a conflict); a revert reverts too. Not landed: it's reviewed and
+      landed like any other. Writers, people (403 `person_revert` for a bot or an agent's token); 409 for one that
+      hasn't landed, `nothing_to_revert`, `revert_too_long` (more than 250 commits), `revert_unknown` (landed before
+      roll kept where it landed, rebased onto a moved branch)
 POST /v1/code/changes/{id}/reopen → Change     writers, people (403 `person_reopen` for a bot or an agent's token); a closed change
      open again at its head, checked in the write that opens it (409 when it isn't closed, landed included; a host's pull
      request, which reopens on the host; its branch gone, or moved on since it closed; another change open for its
@@ -1029,10 +1032,13 @@ GET|PUT|DELETE /v1/code/changes/{id}/viewed → {[path]: print} | 204    a perso
       DELETE ?path=; theirs alone, at most 5,000 a pull request (400 past it); a token with no person reads {} and gets 403 on a write
 POST  /v1/code/repos/{owner}/{repo}/attachments?name= <the picture's bytes> → 201 {id /* att_… */, name, content_type, size, url, markdown /* ![name](url) */}
       a picture for a comment (GitHub's paste or drop into a comment box): whoever may comment (a person or a bot who reads
-      the repo; 401 for nobody, 403 `not_a_person` for the operator or a token with no person, 404 for a repo they don't read). PNG, JPEG, GIF or WebP, told by its bytes (415
-      `not_an_image` for anything else, SVG too); 413 `image_too_large` past 10 MiB, `attachments_quota` past 300 pictures
-      or 200 MiB a day (a person's, or a bot's own), `repo_attachments_full` past 2 GiB a repo. `url` is absolute (this
-      API's public address)
+      the repo; 401 for nobody, 403 `not_a_person` for the operator or a token with no person, 403 `bot_picture_elsewhere`
+      for a bot's turn token outside the repo its turn works in, 404 for a repo they don't read). PNG, JPEG, GIF or WebP,
+      told by its bytes (415 `not_an_image` for anything else, SVG too); 413 `image_too_large` past 10 MiB,
+      `attachments_quota` past 300 pictures or 200 MiB a day (a person's, or a bot's own; someone who doesn't write the
+      repo: 20 pictures or 20 MiB a day there), `repo_attachments_full` past 2 GiB a repo of pictures something links. A
+      picture nothing in the repo links (a comment, a review, a description, release notes) a day after it went up is
+      deleted. `url` is absolute (this API's public address)
 GET   /v1/code/repos/{owner}/{repo}/attachments/{id} → the picture    for whoever reads the repo (404 otherwise): its own
       type, `X-Content-Type-Options: nosniff`, `Content-Security-Policy: default-src 'none'; sandbox`, cached privately
       for a year (never rewritten; ETag is its SHA-256, 304 for `If-None-Match`). A renamed or moved repo's answer 301
@@ -1051,8 +1057,8 @@ GET|POST /v1/code/email/unsubscribe?t= → a small page    every mail's one-clic
       email off; no session needed. 400 for a link roll didn't sign
 GET|PUT|DELETE /v1/code/repos/{owner}/{repo}/watch → {level: "participating" | "all" | "ignore"}    a person watching a repo
       (GitHub's Watch). `all`: every pull request and issue a person opens there, every comment, and every landing or
-      close writes their row (`subscribed`; imports, which no person opened, tell nobody); `ignore`: only a mention of
-      them; `participating` (no row, the default): what they take part in. PUT {level} (400 for another word), DELETE
+      close writes their row (`subscribed`; imports, which no person opened, tell nobody); `ignore`: only what's asked
+      of them by name (a mention, an assignment, a review request) and what they subscribed to themselves; `participating` (no row, the default): what they take part in. PUT {level} (400 for another word), DELETE
       (back to participating): the person's own (403 `not_a_person` for any other token); anyone else reads
       `participating`. Readers of the repo (404 otherwise)
 GET|PUT|DELETE /v1/code/{changes|work}/{id}/mute → {muted, subscribed} | 204    a person's own mute of a pull request or
@@ -1504,15 +1510,16 @@ POST   /v1/code/agents/{owner}/bots/{handle}/actions/{id}/undo → BotAction
 GET    /v1/code/agents/{owner}/bots/{handle}/profile → BotProfileRead
        the bot's own turn only, for the person it works for (403 `not_a_turn` for anyone else: its admins, another bot, the
        person's own token; 404 a turn for no person). In their own signed-in chat with it (`in_chat`): their confirmed
-       `preferences` (empty, `preferences_off: true`, when they keep them from bots that aren't theirs, or it's another
-       person's own bot) and `notes`; elsewhere nothing (`preferences: []`, `notes: null`). bots.md §7.9
+       `preferences` and `notes` (both empty, `preferences_off` and `notes_off` true, when they keep them from bots that
+       aren't theirs, or it's another person's own bot); elsewhere nothing (`preferences: []`, `notes: null`). bots.md §7.9
 POST   /v1/code/agents/{owner}/bots/{handle}/profile {kind: "preference" | "note", text} → 201 {status: "waiting_on_person", entry: ProfileEntry (pending), action, approval: BotRequest}
        the entry loads nowhere until the person answers its card (`profile_confirm`) `confirm`, or confirms it on their page.
        {kind: "secret", name} → 202 {status: "waiting_on_person", approval: BotRequest}: a card (`profile_secret: {name, project,
        environment, command}`) naming the person's own profile project (made on first use, kept by id); its `saved` answer is a
        409 `not_saved` until the key is there. A body with `text` or `value`, or a name past 64, is a 400. Only in the person's
        own chat (403 `not_your_chat`), from a turn that holds nothing untrusted, by its row or its token's live flow-guard mark
-       (403 `untrusted_turn`; the flow guard holds it too: `flow_guard`). 409 `no_secrets` (no roll secrets), `profile_project`
+       (403 `untrusted_turn`; the flow guard holds it too: `flow_guard`). After the turn read private data (its token's
+       live `private` mark) the card says it may carry an org's code out, and an org's bot's note is a 403 `org_private`. 409 `no_secrets` (no roll secrets), `profile_project`
        (their project has another member). 413 `too_large` (2 KiB), 429 `too_many_pending` (20 of a bot's waiting for the
        person; their own entries keep their 200, `profile_full`), 429 `too_many_cards` (10 profile cards open). A receipt
        with Undo, and no row in the owner's audit log unless it was refused.
@@ -1522,7 +1529,10 @@ GET    /v1/code/me/profile → Profile                                  the pers
        agent's; the operator: 404, it isn't a person; an org's token: 403)
 POST   /v1/code/me/profile {kind: "preference" | "note", text} → 201 ProfileEntry   the person, in their session (403 `needs_session`)
 PATCH  /v1/code/me/profile/{id} {text} → ProfileEntry                the person, in their session; the source becomes them
-DELETE /v1/code/me/profile/{id} → 204                                 the person (any credential of theirs)
+DELETE /v1/code/me/profile/{id} → 204                                 the person (any credential of theirs); kept 7 days in
+       `Profile.forgotten` (each with `forgotten_at`), then deleted
+POST   /v1/code/me/profile/{id}/restore → ProfileEntry                the person, in their session: an entry forgotten in the last
+       7 days (by them or a bot) back as it was (a pending one still waits for their yes); 404 otherwise
 PUT    /v1/code/me/profile/settings {other_bots: boolean} → Profile   the person, in their session
 POST   /v1/code/me/profile/{id}/confirm → ProfileEntry                the person, in their session: a bot's pending write kept (it loads
        from now on), its card withdrawn
@@ -1641,14 +1651,17 @@ TurnCredential = {mode: "owner_plan" | "asker_plan" | "endpoint" | "pool" | null
                  /* recorded on the turn whatever it decided, held and refused turns too */
 Report  = {status: "done" | "failed" | "needs_input", summary /* at most 64 KiB */, changed: {branch, commits, pushed} | null, left: string[] /* at most 50 */}
           /* a stopped turn that didn't report gets one: status "failed", the stop's words, and what it kept (pushed work; its commits are the bot's among the branch's latest 100) */
-LiveStep = {id, kind: "read" | "search" | "edit" | "command" | "test" | "push" | "comment" | "review" | "web" | "roll" | "other", arg, count: number | null,
+LiveStep = {id, kind: "read" | "search" | "edit" | "command" | "test" | "push" | "comment" | "review" | "web" | "roll" | "other" | "think" | "said", arg, count: number | null,
             /* "roll": one of roll's own MCP tools, `arg` the tool and what it was about ("get_change #12", "ask_bot @rev", "list_changes in acme/web"),
-               worded by the dashboard; loading deferred tools (Claude Code's ToolSearch) and the `report` call are never steps */
+               worded by the dashboard; loading deferred tools (Claude Code's ToolSearch) and the `report` call are never steps.
+               "think" and "said" are a work log's notes, never `SessionLive.step`: the first line of what it thought (a reasoning summary)
+               and of what it said between steps (a message that isn't its newest, which is the turn's `reply`), at most 200 characters */
             result: string | null /* "exit 1" */, status: "running" | "done" | "failed", started_at, ended_at: number | null,
             output: string | null /* a command's output, its last 16 KiB; members only */, lines: {added, removed} | null /* an edit with diffs */}
 SessionLive = {step: LiveStep | null /* the step it's running; null while it thinks or writes */, plan: {text, status}[],
                agents: {thread /* thr_… */, title, state: "running" | "waiting" | "done" | "failed" | "stopped"}[] /* the agents its turn started (bots.md §5.13) */}
-WorkLog  = {turn, plan: {text, status}[], steps: LiveStep[] /* its last 50, oldest first */, activity_at: number | null}
+WorkLog  = {turn, plan: {text, status}[], steps: LiveStep[] /* its last 80, notes too, oldest first */, activity_at: number | null}
+           /* while a turn runs, its session's `bot_session` event comes again as it writes and works (its `reply` and work log), at most every second */
 ```
 
 A turn runs on the bot's home (docs/code/bots.md §5.2): the owner's agents node takes the bot's
@@ -3007,6 +3020,10 @@ GET  /v1/code/github/setup?installation_id&setup_action&state   no caller: the A
 # or an org; github/bindings.rs). Once bound, everything in that owner uses the installation's own
 # token: its members list and import, its bots (docs/code/bots.md §4.6), mirrors, sync, webhooks and
 # checks. Nobody connects GitHub as themselves. An installation binds to at most one owner.
+# Its reach is the owner's (decided, review 17): everyone who can write here can list and import any
+# repository the installation reaches, private ones included, even one they can't read on GitHub.
+# The connect card and the connection's row say so, and suggest "Only selected repositories" in the
+# installation's settings on GitHub to keep it to the repositories meant for roll.
 # Reads: anyone in the owner (Code::repo_permission: its members, its managers, the operator), 404
 # to anyone else, 401 anonymous. Writes: who manages the owner (Code::manages), 403 otherwise.
 GitHubConnection = {installation_id, account /* the GitHub user or organisation */, account_type: "User" | "Organization" | null,

@@ -13,7 +13,7 @@ pub fn with_standard(kind: Kind, vars: Vec<(String, String)>) -> Vec<(String, St
     let get = |k: &str| vars.iter().find(|(n, _)| n == k).map(|(_, v)| v.clone());
     let mut extra: Vec<(&str, String)> = Vec::new();
     match kind {
-        Kind::Postgres => {
+        Kind::Postgres | Kind::Neon => {
             if let Some(u) = get("DATABASE_URL").as_deref().and_then(Url::parse) {
                 extra.extend([("PGHOST", u.host.clone()), ("PGPORT", u.port.clone().unwrap_or_else(|| "5432".into())), ("PGUSER", u.user.clone()), ("PGPASSWORD", u.password.clone()), ("PGDATABASE", u.path.clone())]);
                 // Its `options` (roll Postgres picks the endpoint by `endpoint=…` on one node) and

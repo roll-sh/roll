@@ -3152,7 +3152,7 @@ mod tests {
         // regressions' gates, real mail and the jobs (which run with the preview's secrets) stay a
         // person's, so the closed schema refuses them (no-field.txt says so per field).
         let rules = all().iter().find(|t| t.name == "previews_set_rules").unwrap();
-        for field in ["access", "secrets", "egress", "egress_hosts", "egress_forks", "env", "env_for", "masking", "visual_review", "regressions", "notes", "sign_off", "sign_off_people", "mail", "github", "checks", "seed", "release", "teardown"] {
+        for field in ["access", "secrets", "egress", "egress_hosts", "egress_forks", "env", "env_for", "masking", "visual_review", "regressions", "notes", "sign_off", "sign_off_people", "mail", "github", "checks", "seed", "release", "teardown", "database"] {
             assert!(rules.request(&json!({ "project": "prj_a", field: "x" })).is_err(), "previews_set_rules takes {field}");
         }
         assert!(rules.request(&json!({ "project": "prj_a", "ttl_hours": 24 })).is_ok());

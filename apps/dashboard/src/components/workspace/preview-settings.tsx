@@ -1,6 +1,6 @@
 import { AlertTriangle, KeyRound, Plus, X } from "lucide-react";
 import { useEffect, useId, useState, type ReactNode, type TextareaHTMLAttributes } from "react";
-import { GITHUB_ACTIONS_ISSUER, isProduction, issuerForm, issuerRules, parseRelations, parseRouteBudgets, parseSubset, PREVIEW_OIDC_AUDIENCE, previewsApi, relationLines, routeBudgetLines, subsetEstimateLine, subsetLines, unmaskedNote, type IssuerRow, type MaskSuggestion, type MaskSuggestions, type PageState, type PreviewBypass, type PreviewHook, type PreviewJob, type PreviewSettings, type Relation, type ResourceRule, type SettingsPatch, type SubsetEstimate, type SubsetRule } from "@/lib/previews-api";
+import { GITHUB_ACTIONS_ISSUER, isProduction, issuerForm, issuerRules, parseRelations, parseRouteBudgets, parseSubset, PREVIEW_OIDC_AUDIENCE, previewsApi, relationLines, routeBudgetLines, subsetEstimateLine, subsetLines, unmaskedNote, type IssuerRow, type MaskSuggestion, type MaskSuggestions, type PageState, type PreviewBypass, type PreviewDatabase, type PreviewHook, type PreviewJob, type PreviewSettings, type Relation, type ResourceRule, type SettingsPatch, type SubsetEstimate, type SubsetRule } from "@/lib/previews-api";
 import { askOf, type RevealAsk } from "@/lib/reveal-ask";
 import { ApiError, ROLL_API } from "@/lib/roll-api";
 import { keepable } from "@/lib/secret-names";
@@ -368,6 +368,7 @@ function Form({
       </Section>
 
       <Section title="Data">
+        <DatabaseSource value={s.database ?? null} onChange={(v) => set("database", v)} />
         <Field group label="By default" note="A branch has every row; schema only has the structure and no rows.">
           <Choice value={s.data} options={["branch", "schema"]} onChange={(v) => set("data", v)} labels={{ branch: "Branch", schema: "Schema only" }} />
         </Field>
@@ -997,6 +998,40 @@ function MaskHints({ items, onAdd }: { items: MaskSuggestion[]; onAdd: (add: Mas
         </button>
       )}
     </div>
+  );
+}
+
+/** Where a preview's database comes from: roll's Postgres, or a branch of the project's own Neon project per preview. */
+function DatabaseSource({ value, onChange }: { value: PreviewDatabase | null; onChange: (v: PreviewDatabase | null) => void }) {
+  const neon = value ?? { provider: "neon" as const, project: "", key: "" };
+  const edit = (patch: Partial<PreviewDatabase>) => onChange({ ...neon, ...patch });
+  return (
+    <>
+      <Field group label="Database" note={value ? "Each preview gets a branch of your Neon project, its connection string as DATABASE_URL, deleted with the preview. Masks can't run on it." : "Branches of the Postgres databases on the canvas."}>
+        <Choice value={value ? "neon" : "roll"} options={["roll", "neon"]} labels={{ roll: "roll", neon: "Neon" }} onChange={(v) => onChange(v === "neon" ? neon : null)} />
+      </Field>
+      {value && (
+        <div className="grid grid-cols-2 gap-3">
+          <Field label="Neon project" note="Its id, from the project's settings.">
+            <input value={neon.project} onChange={(e) => edit({ project: e.target.value.trim() })} placeholder="wispy-pond-12345678" className={`${field} h-8 w-full font-mono text-[12px]`} spellCheck={false} />
+          </Field>
+          <Field label="Parent branch" note="A branch id (br-…). Empty: the default branch.">
+            <input
+              value={neon.parent ?? ""}
+              onChange={(e) => edit({ parent: e.target.value.trim() || undefined })}
+              placeholder="default branch"
+              className={`${field} h-8 w-full font-mono text-[12px]`}
+              spellCheck={false}
+            />
+          </Field>
+          <div className="col-span-2">
+            <Field label="API key" note="A key in roll secrets, read by roll only to make and delete branches: never given to the preview's code.">
+              <input value={neon.key} onChange={(e) => edit({ key: e.target.value.trim() })} placeholder="roll://development/NEON_API_KEY" className={`${field} h-8 w-full font-mono text-[12px]`} spellCheck={false} />
+            </Field>
+          </div>
+        </div>
+      )}
+    </>
   );
 }
 
