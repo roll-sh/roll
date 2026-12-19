@@ -1082,6 +1082,7 @@ pub struct Control {
     secret_refs: Arc<crate::secret_refs::CatalogRefs>,
     /// roll streams, for `roll_stream` connectors ([`Control::set_streams`]).
     pub(crate) streams: Arc<crate::streams::Hub>,
+    pub(crate) postgres: Arc<crate::roll_postgres::Hub>,
     /// Told of the branches people make ([`Control::on_branch`]).
     on_branch: OnceLock<OnBranch>,
     /// The workspace project a cluster is at home in ([`Control::set_home_of`]).
@@ -1165,6 +1166,7 @@ impl Control {
         let hooks = Arc::new(ControlHooks { meter: MeterHooks(meter.clone()), wakes: wakes.clone(), control: OnceLock::new() });
         let secret_refs = Arc::new(crate::secret_refs::CatalogRefs { store: store.clone(), secrets: OnceLock::new() });
         let streams = Arc::new(crate::streams::Hub::default());
+        let postgres = Arc::new(crate::roll_postgres::Hub::default());
         let links = Arc::new(crate::remotes::ControlLinks::new(cfg.domain.clone()));
         let grants = Arc::new(crate::follows::ControlGrants::default());
         let node = Node::with_hooks(
@@ -1190,6 +1192,7 @@ impl Control {
                 embedder: cfg.embed.clone().map(search_server::embed::EmbedPool::new),
                 secret_refs: Some(search_es::secret_refs::Resolver(secret_refs.clone())),
                 streams: Some(search_es::xpack::entsearch::sync::stream::Streams(streams.clone())),
+                roll_postgres: Some(search_es::xpack::entsearch::sync::roll_postgres::Postgres(postgres.clone())),
                 lineages: Some(Arc::new(CatalogLineages { store: store.clone(), data: data.clone() })),
                 ..NodeConfig::default()
             },
@@ -1230,6 +1233,7 @@ impl Control {
             leases: OnceLock::new(),
             secret_refs,
             streams,
+            postgres,
             on_branch: OnceLock::new(),
             home_of: OnceLock::new(),
             on_purged: OnceLock::new(),
@@ -1330,6 +1334,7 @@ impl Control {
                 }
                 c.wake_for_suggestions().await;
                 c.wake_for_streams().await;
+                c.sweep_postgres_lag().await;
             }
         });
     }
@@ -2718,6 +2723,8 @@ impl Control {
     async fn delete_run(&self, id: &str) -> Result<()> {
         let c = self.get(id).await?;
         let _op = self.operation(&c, true, "delete")?;
+        // What its roll Postgres links reported goes with it.
+        self.postgres.forget_cluster(&c.id);
         // Kept for restoring, its storage is copied: what it holds, a reset waiting included. One
         // whose reset can't be carried out is kept as it is, the reset given up.
         if !self.cfg.deleted_retention.is_zero()
@@ -3086,6 +3093,16 @@ impl Control {
     /// asks its owner (`crate::cluster::on_owner`); a list shows a cluster loaded on another
     /// live node as `loaded` there (`node`), from the catalog (no lease read per cluster).
     pub async fn status(&self, c: &SearchCluster) -> Value {
+        let mut v = self.status_of(c).await;
+        // What its roll Postgres links are doing, live (`crate::roll_postgres`).
+        let links = self.postgres_states(c);
+        if !links.is_empty() {
+            v["connectors"] = Value::Array(links);
+        }
+        v
+    }
+
+    async fn status_of(&self, c: &SearchCluster) -> Value {
         match self.node.get_loaded(&c.name) {
             Some(l) => {
                 let st = l.cluster.state();
@@ -3144,7 +3161,7 @@ impl Control {
     pub(crate) async fn call_any(&self, c: &SearchCluster, mut req: EsRequest, unbilled: bool) -> EsResponse {
         // Who wrote a repository's references is said only by `put_repository`, never by a
         // request relayed here (the console's headers are the caller's).
-        req.headers.retain(|(k, _)| !k.eq_ignore_ascii_case(search_es::secret_refs::MAKER_HEADER) && !k.eq_ignore_ascii_case(search_es::xpack::entsearch::sync::stream::LINK_HEADER) && !k.eq_ignore_ascii_case(search_es::xpack::security::DORMANT_KEY_HEADER));
+        req.headers.retain(|(k, _)| !k.eq_ignore_ascii_case(search_es::secret_refs::MAKER_HEADER) && !k.eq_ignore_ascii_case(search_es::xpack::entsearch::sync::stream::LINK_HEADER) && !k.eq_ignore_ascii_case(search_es::xpack::entsearch::sync::roll_postgres::LINK_HEADER) && !k.eq_ignore_ascii_case(search_es::xpack::security::DORMANT_KEY_HEADER));
         self.call_as_roll(c, req, unbilled).await
     }
 

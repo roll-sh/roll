@@ -2084,7 +2084,10 @@ default) with the project's `env` overrides and the branched resources' URLs on 
   once. roll secrets asks at every read of the preview's environment (one it ensured, labelled
   `preview`, made trusted): a base or a rule's reference into an environment that asks, with no
   record that still holds for that folder and key, reads as an untrusted environment would, at
-  once, whatever previews last decided. A preview's own variable never names the keys of an
+  once, whatever previews last decided (a reference a person wrote there under their own lasting
+  approval is held by its own record). The `preview` label is previews' alone: roll secrets
+  refuses anyone else setting or removing it, and an environment without it reads its base only
+  by a `base` record (docs/secrets.md, "Bases"), which previews' own never have. A preview's own variable never names the keys of an
   environment that asks (other than the base): only the rules hold a lasting approval, so setting
   one is 403, saying to put it in the rules, and one stored before resolves its preview as
   untrusted the same way. A save that changes `secrets.base` or `allow_production` (an approver's

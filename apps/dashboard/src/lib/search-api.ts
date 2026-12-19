@@ -105,6 +105,8 @@ export interface SearchStatus {
   cluster_uuid?: string;
   /** Asleep: when a background job (a watch, a transform, ILM, a rollup) wakes it (unix s). */
   wakes_at?: number;
+  /** Its roll Postgres links and what each is doing, live (absent without any). */
+  connectors?: ConnectorLiveState[];
 }
 
 export interface SearchSettings {
@@ -477,6 +479,79 @@ export interface StreamLinkSpec {
   interval?: string;
 }
 
+/** `POST …/connectors/roll-postgres`'s body (docs/search/README.md, the roll API's table). */
+export interface PostgresLinkSpec {
+  /** The roll Postgres project, by id or name. */
+  project: string;
+  branch?: string;
+  schema?: string;
+  /** A table, or `query` (one SELECT, which needs `key_column`). */
+  table?: string;
+  query?: string;
+  key_column?: string | string[];
+  incremental_column?: string;
+  index_name?: string;
+  id?: string;
+  name?: string;
+  /** Quartz crons: incremental syncs (every 15 minutes by default) and full ones (daily). */
+  interval?: string;
+  full_interval?: string;
+}
+
+/** What a roll Postgres link is doing (docs/search/architecture.md, "roll Postgres", "Live state"). */
+export type PostgresLinkState = "copying" | "syncing" | "synced" | "lagging" | "paused" | "failed" | "pending";
+
+/** A link's live state on its cluster's status (`status.connectors`), and in a `search.connector.state` event. */
+export interface ConnectorLiveState {
+  connector: string;
+  state: PostgresLinkState;
+  indexed: number | null;
+  error: string | null;
+  last_synced: number | null;
+  every_ms: number | null;
+  /** Rows its newest sync left out for a NULL key. */
+  null_keys: number;
+}
+
+/** A connector fed from roll Postgres, as `…/connectors/roll-postgres` answers it. */
+export interface PostgresLink {
+  id: string;
+  name: string | null;
+  index_name: string;
+  project: string | null;
+  branch: string | null;
+  schema: string | null;
+  table: string | null;
+  query: string | null;
+  key_column: string | null;
+  incremental_column: string | null;
+  paused: boolean;
+  schedule: { incremental: { enabled: boolean; interval: string | null }; full: { enabled: boolean; interval: string | null } };
+  status: string | null;
+  last_sync_status: string | null;
+  last_sync_error: string | null;
+  last_synced: string | null;
+  last_indexed_document_count: number | null;
+  last_deleted_document_count: number | null;
+  /** Only on one link's answer: what it's doing now, and its count so far while it reads. */
+  state?: PostgresLinkState;
+  indexed?: number | null;
+  null_keys?: number;
+  /** Only on one link's answer: its newest job. */
+  last_job?: {
+    id: string;
+    job_type: "full" | "incremental";
+    status: string;
+    error: string | null;
+    created_at: string | null;
+    started_at: string | null;
+    completed_at: string | null;
+    indexed_document_count: number | null;
+    deleted_document_count: number | null;
+    total_document_count: number | null;
+  } | null;
+}
+
 /** One URL through the web crawler's path (`POST …/crawl-test`): what a crawl would do with it. */
 export interface CrawlTest {
   url: string;
@@ -712,6 +787,13 @@ export const searchApi = {
   crawlTest: (id: string, url: string, connector?: string) => call<CrawlTest>("POST", `${cl(id)}/crawl-test`, { url, connector }),
   /** A roll stream's topic into an index (docs/search/guides/roll-streams.md): the new connector. */
   linkStream: (id: string, link: StreamLinkSpec) => call<{ id: string }>("POST", `${cl(id)}/connectors/roll-stream`, link),
+  /** A roll Postgres table or query into an index (docs/search/architecture.md, "roll Postgres"). */
+  linkPostgres: (id: string, link: PostgresLinkSpec) => call<PostgresLink>("POST", `${cl(id)}/connectors/roll-postgres`, link),
+  postgresLinks: (id: string) => call<{ connectors: PostgresLink[] }>("GET", `${cl(id)}/connectors/roll-postgres`),
+  postgresLink: (id: string, connector: string) => call<PostgresLink>("GET", `${cl(id)}/connectors/roll-postgres/${encodeURIComponent(connector)}`),
+  pausePostgresLink: (id: string, connector: string) => call<PostgresLink>("POST", `${cl(id)}/connectors/roll-postgres/${encodeURIComponent(connector)}/pause`, {}),
+  resumePostgresLink: (id: string, connector: string) => call<PostgresLink>("POST", `${cl(id)}/connectors/roll-postgres/${encodeURIComponent(connector)}/resume`, {}),
+  unlinkPostgres: (id: string, connector: string) => call<{ deleted: boolean; role_dropped: boolean }>("DELETE", `${cl(id)}/connectors/roll-postgres/${encodeURIComponent(connector)}`),
   siteVerifications: (id: string) => call<{ verifications: SiteVerification[] }>("GET", `${cl(id)}/site-verifications`),
   /** Discover's saved searches (docs/search/README.md, the roll API's `saved-searches` rows): the cluster's, by name. */
   savedSearches: (id: string) => call<{ saved_searches: SavedSearchSummary[] }>("GET", `${cl(id)}/saved-searches`),

@@ -192,6 +192,7 @@ pub fn router(code: Arc<Code>) -> Router {
         .route("/v1/code/changes/{id}/revise", post(revise))
         .route("/v1/code/changes/{id}/land", post(land_change))
         .route("/v1/code/changes/{id}/close", post(close_change))
+        .route("/v1/code/changes/{id}/revert", post(revert_change))
         .route("/v1/code/changes/{id}/reopen", post(reopen_change))
         .route("/v1/code/changes/{id}/update", post(update_branch))
         .route("/v1/code/changes/{id}/checks", post(report_check))
@@ -208,6 +209,11 @@ pub fn router(code: Arc<Code>) -> Router {
         .route("/v1/code/github/me/authorize", post(github_authorize))
         .route("/v1/code/github/me/install", post(github_install))
         .route("/v1/code/github/me/repos", get(github_my_repos))
+        .route("/v1/code/owners/{owner}/github", get(owner_github))
+        .route("/v1/code/owners/{owner}/github/repos", get(owner_github_repos))
+        .route("/v1/code/owners/{owner}/github/connect", post(owner_github_connect))
+        .route("/v1/code/owners/{owner}/github/bind", post(owner_github_bind))
+        .route("/v1/code/owners/{owner}/github/{installation}", axum::routing::delete(owner_github_unbind))
         .route("/v1/code/github/callback", get(github_callback))
         // GitHub sends payloads up to 25 MB (a push with many commits); axum's default is 2 MB.
         .route("/v1/code/github/webhook", post(github_webhook).layer(axum::extract::DefaultBodyLimit::max(25 << 20)))
@@ -564,8 +570,8 @@ struct SearchQuery {
 async fn search_documents(State(code): S, caller: Caller, ext: axum::http::Extensions, Q(q): Q<SearchQuery>) -> Result<Json<Value>> {
     // A scoped grant (the operator's caller here, narrowed by the gate) keeps only the repos it may
     // read before the page is cut.
-    let reach = code.grant_reach.get().filter(|_| roll_auth::Grant::on(&ext).is_some()).cloned();
-    let reads = |repo: &str| reach.as_ref().is_none_or(|r| r.reads(&ext, repo));
+    let reader = code.grant_reach.get().and_then(|r| r.reader(&ext));
+    let reads = |repo: &str| reader.as_ref().is_none_or(|r| r(repo));
     Ok(Json(code.search_documents(&caller, &q.q, q.kinds.as_deref(), q.limit.unwrap_or(20), &reads).await?))
 }
 
@@ -1306,6 +1312,14 @@ async fn store_unstored(State(code): S, caller: Caller, ext: axum::http::Extensi
     Ok(Json(code.store_unstored(&caller, &crate::SecretsAsker::of(&ext), &id, &fp, &b).await?))
 }
 
+/// `POST /changes/{id}/revert`: a new pull request undoing a landed one (GitHub's Revert button).
+async fn revert_change(State(code): S, caller: Caller, Path(id): Path<String>) -> Result<(StatusCode, Json<Change>)> {
+    let (r, c) = code.writable_change(&caller, &id)?;
+    let made = code.revert_change(&r, &caller, &c).await?;
+    code.contributed(&caller, &r.id, crate::profile::Contribution::Change, 1);
+    Ok((StatusCode::CREATED, Json(made)))
+}
+
 async fn close_change(State(code): S, caller: Caller, Path(id): Path<String>) -> Result<Json<Change>> {
     let (_, c) = code.writable_change(&caller, &id)?;
     let by = crate::inbox::person(&code, &caller)?;
@@ -1650,12 +1664,39 @@ async fn github_me(State(code): S, caller: Caller, Q(q): Q<GitHubMeQuery>) -> Re
     Ok(Json(crate::github::people::me(&code, &caller, q.owner.as_deref()).await?))
 }
 
-async fn github_authorize(State(code): S, caller: Caller, via: Via, Body(b): Body) -> Result<Response> {
-    crate::github::people::authorize(&code, &caller, via, &b).await
+async fn github_authorize(State(code): S, caller: Caller, Body(b): Body) -> Result<Response> {
+    crate::github::people::authorize(&code, &caller, &b).await
 }
 
-async fn github_install(State(code): S, caller: Caller, via: Via, Body(b): Body) -> Result<Response> {
-    crate::github::people::install(&code, &caller, via, &b).await
+async fn github_install(State(code): S, caller: Caller, Body(b): Body) -> Result<Response> {
+    crate::github::people::install(&code, &caller, &b).await
+}
+
+/// An owner's one GitHub connection (`github::bindings`).
+async fn owner_github(State(code): S, caller: Caller, Path(owner): Path<String>) -> Result<Json<Value>> {
+    Ok(Json(crate::github::bindings::show(&code, &caller, &owner).await?))
+}
+
+#[derive(Deserialize)]
+struct OwnerGitHubQuery {
+    q: Option<String>,
+}
+
+async fn owner_github_repos(State(code): S, caller: Caller, Path(owner): Path<String>, Q(q): Q<OwnerGitHubQuery>) -> Result<Json<Value>> {
+    Ok(Json(crate::github::bindings::repos(&code, &caller, &owner, q.q.as_deref()).await?))
+}
+
+async fn owner_github_connect(State(code): S, caller: Caller, Path(owner): Path<String>, Body(b): Body) -> Result<Response> {
+    crate::github::bindings::connect(&code, &caller, &owner, &b).await
+}
+
+async fn owner_github_bind(State(code): S, caller: Caller, Path(owner): Path<String>, Body(b): Body) -> Result<Json<Value>> {
+    Ok(Json(crate::github::bindings::bind_route(&code, &caller, &owner, &b).await?))
+}
+
+async fn owner_github_unbind(State(code): S, caller: Caller, Path((owner, installation)): Path<(String, u64)>) -> Result<StatusCode> {
+    crate::github::bindings::unbind(&code, &caller, &owner, installation).await?;
+    Ok(StatusCode::NO_CONTENT)
 }
 
 async fn github_disconnect(State(code): S, caller: Caller, Q(q): Q<GitHubMeQuery>) -> Result<StatusCode> {
