@@ -21,7 +21,7 @@ Metadata:
       - Label: { default: Slack }
         Parameters: [SlackClientId]
       - Label: { default: Isolated work }
-        Parameters: [PreviewPort, ChecksOnSpot, MachinesImage, MachinesUrl, SandboxImage]
+        Parameters: [PreviewPort, ChecksOnSpot, PreviewsBrowser, PreviewsClosedEgress, PreviewsMirrorDockerHubSecret, PreviewsMirrorGitHubSecret, MachinesImage, MachinesUrl, SandboxImage]
 
 Parameters:
   ImageTag:
@@ -187,6 +187,33 @@ Parameters:
       preview's (docs/previews.md, "Checks on the fleet"): roll's browser image
       (mcr.microsoft.com/playwright, about 1 vCPU and 2 GiB for a few minutes a push) pulled by
       each task. "true" sets both halves: the preview template's label and the nodes' setting.
+  PreviewsClosedEgress:
+    Type: String
+    Default: "false"
+    AllowedValues: ["true", "false"]
+    Description: >-
+      A closed network for previews whose code is held to roll's products (`egress: "roll"`, and
+      approved forks' by default; docs/previews.md, "Roll-only egress on the fleet"): their tasks
+      run with no public IP in a VPC of their own (ClosedVpc), whose only ways out are roll's
+      egress proxy on the nodes (port 3128, the project's `egress_hosts` only) and the ECR, S3
+      and CloudWatch Logs endpoints a task starts with, its names answered by a DNS firewall for
+      those endpoints only, its images pulled through ECR's pull-through cache. "true" sets the
+      network and the nodes' settings together; "false" (the default) changes nothing, and such
+      previews don't start here. About 70 USD a month in interface endpoints.
+  PreviewsMirrorDockerHubSecret:
+    Type: String
+    Default: ""
+    Description: >-
+      With PreviewsClosedEgress: the ARN of a Secrets Manager secret named
+      `ecr-pullthroughcache/<anything>` holding a Docker Hub `username` and `accessToken`, so a
+      closed preview's Docker Hub images (`node:22`) come through the stack's ECR. Empty: they
+      don't (ECR Public, Quay and registry.k8s.io are mirrored without one).
+  PreviewsMirrorGitHubSecret:
+    Type: String
+    Default: ""
+    Description: >-
+      With PreviewsClosedEgress: the same for ghcr.io (a GitHub `username` and a classic token
+      with `read:packages` as `accessToken`). Empty: ghcr.io images aren't mirrored.
   SandboxImage:
     Type: String
     Default: ""
@@ -255,6 +282,9 @@ Conditions:
   HasMachines: !Not [!Equals [!Ref MachinesImage, ""]]
   ChecksSpot: !Equals [!Ref ChecksOnSpot, "true"]
   BrowserTasks: !Equals [!Ref PreviewsBrowser, "true"]
+  ClosedEgress: !Equals [!Ref PreviewsClosedEgress, "true"]
+  MirrorsDockerHub: !And [!Condition ClosedEgress, !Not [!Equals [!Ref PreviewsMirrorDockerHubSecret, ""]]]
+  MirrorsGitHub: !And [!Condition ClosedEgress, !Not [!Equals [!Ref PreviewsMirrorGitHubSecret, ""]]]
   CreateOidc: !Equals [!Ref GitHubOidcProviderArn, ""]
   HasMail: !Not [!Equals [!Ref MailFrom, ""]]
   HasGitHubSignIn: !Not [!Equals [!Ref GitHubOAuthClientId, ""]]
@@ -404,6 +434,324 @@ Resources:
       VpcEndpointType: Gateway
       ServiceName: !Sub com.amazonaws.${AWS::Region}.dynamodb
       RouteTableIds: [!Ref RouteTable]
+
+  # ── closed work (PreviewsClosedEgress; docs/previews.md, "Roll-only egress on the fleet") ──
+  # Previews whose code may reach only roll's products run here: a VPC of their own (a DNS
+  # firewall is a VPC's, and the fleet's nodes resolve everything), no internet gateway, no NAT,
+  # no public IP. Its subnets route to the fleet's subnets (nodes reach a preview on PreviewPort;
+  # a task reaches roll's egress proxy, on the nodes, on 3128) and to S3's gateway endpoint;
+  # ECR's and CloudWatch Logs' interface endpoints are in them. Each endpoint's policy holds it
+  # to what a task needs of this account, so none of them is a way out with someone else's keys.
+  ClosedVpc:
+    Condition: ClosedEgress
+    Type: AWS::EC2::VPC
+    Properties:
+      CidrBlock: 10.81.0.0/16
+      # Interface endpoints answer under AWS's names in this VPC (private DNS).
+      EnableDnsHostnames: true
+      EnableDnsSupport: true
+      Tags: [{ Key: Name, Value: roll-cloud-closed }]
+  ClosedSubnet1:
+    Condition: ClosedEgress
+    Type: AWS::EC2::Subnet
+    Properties:
+      VpcId: !Ref ClosedVpc
+      AvailabilityZone: !Select [0, !GetAZs ""]
+      CidrBlock: 10.81.0.0/20
+      Tags: [{ Key: Name, Value: roll-cloud-closed-1 }]
+  ClosedSubnet2:
+    Condition: ClosedEgress
+    Type: AWS::EC2::Subnet
+    Properties:
+      VpcId: !Ref ClosedVpc
+      AvailabilityZone: !Select [1, !GetAZs ""]
+      CidrBlock: 10.81.16.0/20
+      Tags: [{ Key: Name, Value: roll-cloud-closed-2 }]
+  ClosedSubnet3:
+    Condition: ClosedEgress
+    Type: AWS::EC2::Subnet
+    Properties:
+      VpcId: !Ref ClosedVpc
+      AvailabilityZone: !Select [2, !GetAZs ""]
+      CidrBlock: 10.81.32.0/20
+      Tags: [{ Key: Name, Value: roll-cloud-closed-3 }]
+  ClosedRouteTable:
+    Condition: ClosedEgress
+    Type: AWS::EC2::RouteTable
+    Properties:
+      VpcId: !Ref ClosedVpc
+      Tags: [{ Key: Name, Value: roll-cloud-closed }]
+  ClosedSubnet1Routes:
+    Condition: ClosedEgress
+    Type: AWS::EC2::SubnetRouteTableAssociation
+    Properties: { SubnetId: !Ref ClosedSubnet1, RouteTableId: !Ref ClosedRouteTable }
+  ClosedSubnet2Routes:
+    Condition: ClosedEgress
+    Type: AWS::EC2::SubnetRouteTableAssociation
+    Properties: { SubnetId: !Ref ClosedSubnet2, RouteTableId: !Ref ClosedRouteTable }
+  ClosedSubnet3Routes:
+    Condition: ClosedEgress
+    Type: AWS::EC2::SubnetRouteTableAssociation
+    Properties: { SubnetId: !Ref ClosedSubnet3, RouteTableId: !Ref ClosedRouteTable }
+  ClosedPeering:
+    Condition: ClosedEgress
+    Type: AWS::EC2::VPCPeeringConnection
+    Properties:
+      VpcId: !Ref Vpc
+      PeerVpcId: !Ref ClosedVpc
+      Tags: [{ Key: Name, Value: roll-cloud-closed }]
+  # The fleet's subnets only (10.80.0.0/18), never the isolated ones.
+  ClosedToFleet:
+    Condition: ClosedEgress
+    Type: AWS::EC2::Route
+    Properties: { RouteTableId: !Ref ClosedRouteTable, DestinationCidrBlock: 10.80.0.0/18, VpcPeeringConnectionId: !Ref ClosedPeering }
+  FleetToClosed:
+    Condition: ClosedEgress
+    Type: AWS::EC2::Route
+    Properties: { RouteTableId: !Ref RouteTable, DestinationCidrBlock: 10.81.0.0/16, VpcPeeringConnectionId: !Ref ClosedPeering }
+  # The second wall, as the isolated subnets' (security groups are the first): from the fleet's
+  # subnets only nodes reaching a preview and the proxy's replies; to them only the proxy and
+  # replies; nothing else of the fleet's VPC; HTTPS within these subnets (the endpoints); and
+  # HTTPS out, which only S3's gateway endpoint routes.
+  ClosedAcl:
+    Condition: ClosedEgress
+    Type: AWS::EC2::NetworkAcl
+    Properties:
+      VpcId: !Ref ClosedVpc
+      Tags: [{ Key: Name, Value: roll-cloud-closed }]
+  ClosedAclInPreview:
+    Condition: ClosedEgress
+    Type: AWS::EC2::NetworkAclEntry
+    Properties: { NetworkAclId: !Ref ClosedAcl, RuleNumber: 100, Protocol: 6, RuleAction: allow, CidrBlock: 10.80.0.0/18, PortRange: { From: !Ref PreviewPort, To: !Ref PreviewPort } }
+  ClosedAclInProxyReplies:
+    Condition: ClosedEgress
+    Type: AWS::EC2::NetworkAclEntry
+    Properties: { NetworkAclId: !Ref ClosedAcl, RuleNumber: 110, Protocol: 6, RuleAction: allow, CidrBlock: 10.80.0.0/18, PortRange: { From: 1024, To: 65535 } }
+  ClosedAclInFleet:
+    Condition: ClosedEgress
+    Type: AWS::EC2::NetworkAclEntry
+    Properties: { NetworkAclId: !Ref ClosedAcl, RuleNumber: 120, Protocol: -1, RuleAction: deny, CidrBlock: 10.80.0.0/16 }
+  ClosedAclInEndpoints:
+    Condition: ClosedEgress
+    Type: AWS::EC2::NetworkAclEntry
+    Properties: { NetworkAclId: !Ref ClosedAcl, RuleNumber: 130, Protocol: 6, RuleAction: allow, CidrBlock: 10.81.0.0/16, PortRange: { From: 443, To: 443 } }
+  ClosedAclInReplies:
+    Condition: ClosedEgress
+    Type: AWS::EC2::NetworkAclEntry
+    Properties: { NetworkAclId: !Ref ClosedAcl, RuleNumber: 200, Protocol: 6, RuleAction: allow, CidrBlock: 0.0.0.0/0, PortRange: { From: 1024, To: 65535 } }
+  ClosedAclOutProxy:
+    Condition: ClosedEgress
+    Type: AWS::EC2::NetworkAclEntry
+    Properties: { NetworkAclId: !Ref ClosedAcl, RuleNumber: 100, Egress: true, Protocol: 6, RuleAction: allow, CidrBlock: 10.80.0.0/18, PortRange: { From: 3128, To: 3128 } }
+  ClosedAclOutReplies:
+    Condition: ClosedEgress
+    Type: AWS::EC2::NetworkAclEntry
+    Properties: { NetworkAclId: !Ref ClosedAcl, RuleNumber: 110, Egress: true, Protocol: 6, RuleAction: allow, CidrBlock: 10.80.0.0/18, PortRange: { From: 32768, To: 60999 } }
+  ClosedAclOutFleet:
+    Condition: ClosedEgress
+    Type: AWS::EC2::NetworkAclEntry
+    Properties: { NetworkAclId: !Ref ClosedAcl, RuleNumber: 120, Egress: true, Protocol: -1, RuleAction: deny, CidrBlock: 10.80.0.0/16 }
+  ClosedAclOutEndpointReplies:
+    Condition: ClosedEgress
+    Type: AWS::EC2::NetworkAclEntry
+    Properties: { NetworkAclId: !Ref ClosedAcl, RuleNumber: 130, Egress: true, Protocol: 6, RuleAction: allow, CidrBlock: 10.81.0.0/16, PortRange: { From: 1024, To: 65535 } }
+  ClosedAclOutHttps:
+    Condition: ClosedEgress
+    Type: AWS::EC2::NetworkAclEntry
+    Properties: { NetworkAclId: !Ref ClosedAcl, RuleNumber: 200, Egress: true, Protocol: 6, RuleAction: allow, CidrBlock: 0.0.0.0/0, PortRange: { From: 443, To: 443 } }
+  ClosedSubnet1Acl:
+    Condition: ClosedEgress
+    Type: AWS::EC2::SubnetNetworkAclAssociation
+    Properties: { SubnetId: !Ref ClosedSubnet1, NetworkAclId: !Ref ClosedAcl }
+  ClosedSubnet2Acl:
+    Condition: ClosedEgress
+    Type: AWS::EC2::SubnetNetworkAclAssociation
+    Properties: { SubnetId: !Ref ClosedSubnet2, NetworkAclId: !Ref ClosedAcl }
+  ClosedSubnet3Acl:
+    Condition: ClosedEgress
+    Type: AWS::EC2::SubnetNetworkAclAssociation
+    Properties: { SubnetId: !Ref ClosedSubnet3, NetworkAclId: !Ref ClosedAcl }
+  # Closed tasks: out only to roll's egress proxy on the nodes, the interface endpoints, and
+  # HTTPS that only S3's gateway endpoint routes (CloudFormation can't name S3's prefix list;
+  # the routes and ClosedAcl hold it there); in, only nodes on the preview port.
+  ClosedSecurityGroup:
+    Condition: ClosedEgress
+    Type: AWS::EC2::SecurityGroup
+    # A group of the fleet's VPC is named across the peering only once it's up.
+    DependsOn: ClosedPeering
+    Properties:
+      GroupDescription: roll cloud closed work (customer code held to roll products)
+      VpcId: !Ref ClosedVpc
+      SecurityGroupIngress:
+        - { IpProtocol: tcp, FromPort: !Ref PreviewPort, ToPort: !Ref PreviewPort, SourceSecurityGroupId: !Ref NodeSecurityGroup, Description: previews from fleet nodes }
+      SecurityGroupEgress:
+        - { IpProtocol: tcp, FromPort: 3128, ToPort: 3128, DestinationSecurityGroupId: !Ref NodeSecurityGroup, Description: roll egress proxy on the nodes }
+        - { IpProtocol: tcp, FromPort: 443, ToPort: 443, CidrIp: 0.0.0.0/0, Description: endpoints and S3 through its gateway endpoint (the only route for it) }
+      Tags: [{ Key: Name, Value: roll-cloud-closed }]
+  ClosedEndpointSecurityGroup:
+    Condition: ClosedEgress
+    Type: AWS::EC2::SecurityGroup
+    Properties:
+      GroupDescription: roll cloud closed work endpoints
+      VpcId: !Ref ClosedVpc
+      SecurityGroupIngress:
+        - { IpProtocol: tcp, FromPort: 443, ToPort: 443, SourceSecurityGroupId: !Ref ClosedSecurityGroup, Description: closed tasks }
+      SecurityGroupEgress:
+        - { IpProtocol: "-1", CidrIp: 127.0.0.1/32, Description: nothing (an endpoint only answers) }
+      Tags: [{ Key: Name, Value: roll-cloud-closed-endpoints }]
+  # Nodes take closed tasks on the proxy's port only.
+  ClosedToProxy:
+    Condition: ClosedEgress
+    Type: AWS::EC2::SecurityGroupIngress
+    DependsOn: ClosedPeering
+    Properties:
+      GroupId: !Ref NodeSecurityGroup
+      SourceSecurityGroupId: !Ref ClosedSecurityGroup
+      IpProtocol: tcp
+      FromPort: 3128
+      ToPort: 3128
+      Description: roll egress proxy from closed tasks
+  # Image layers (ECR's own bucket) and roll's bundles, builds and caches, through presigned
+  # URLs under code/: nothing else of S3, whoever's keys a request is signed with.
+  ClosedS3Endpoint:
+    Condition: ClosedEgress
+    Type: AWS::EC2::VPCEndpoint
+    Properties:
+      VpcId: !Ref ClosedVpc
+      VpcEndpointType: Gateway
+      ServiceName: !Sub com.amazonaws.${AWS::Region}.s3
+      RouteTableIds: [!Ref ClosedRouteTable]
+      PolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Effect: Allow
+            Principal: "*"
+            Action: s3:GetObject
+            Resource: !Sub "arn:${AWS::Partition}:s3:::prod-${AWS::Region}-starport-layer-bucket/*"
+          - Effect: Allow
+            Principal: "*"
+            Action: [s3:GetObject, s3:PutObject]
+            Resource: !Sub "${DataBucket.Arn}/code/*"
+  # Pulls from this account's registry only (the stack's images and its mirror).
+  ClosedEcrApiEndpoint:
+    Condition: ClosedEgress
+    Type: AWS::EC2::VPCEndpoint
+    Properties:
+      VpcId: !Ref ClosedVpc
+      VpcEndpointType: Interface
+      ServiceName: !Sub com.amazonaws.${AWS::Region}.ecr.api
+      PrivateDnsEnabled: true
+      SubnetIds: [!Ref ClosedSubnet1, !Ref ClosedSubnet2, !Ref ClosedSubnet3]
+      SecurityGroupIds: [!Ref ClosedEndpointSecurityGroup]
+      PolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Effect: Allow
+            Principal: "*"
+            Action: ecr:GetAuthorizationToken
+            Resource: "*"
+          - Effect: Allow
+            Principal: "*"
+            Action: [ecr:BatchGetImage, ecr:GetDownloadUrlForLayer, ecr:BatchCheckLayerAvailability, ecr:BatchImportUpstreamImage, ecr:CreateRepository]
+            Resource: !Sub "arn:${AWS::Partition}:ecr:${AWS::Region}:${AWS::AccountId}:repository/*"
+  ClosedEcrDkrEndpoint:
+    Condition: ClosedEgress
+    Type: AWS::EC2::VPCEndpoint
+    Properties:
+      VpcId: !Ref ClosedVpc
+      VpcEndpointType: Interface
+      ServiceName: !Sub com.amazonaws.${AWS::Region}.ecr.dkr
+      PrivateDnsEnabled: true
+      SubnetIds: [!Ref ClosedSubnet1, !Ref ClosedSubnet2, !Ref ClosedSubnet3]
+      SecurityGroupIds: [!Ref ClosedEndpointSecurityGroup]
+      PolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Effect: Allow
+            Principal: "*"
+            Action: ecr:GetAuthorizationToken
+            Resource: "*"
+          - Effect: Allow
+            Principal: "*"
+            Action: [ecr:BatchGetImage, ecr:GetDownloadUrlForLayer, ecr:BatchCheckLayerAvailability, ecr:BatchImportUpstreamImage, ecr:CreateRepository]
+            Resource: !Sub "arn:${AWS::Partition}:ecr:${AWS::Region}:${AWS::AccountId}:repository/*"
+  # The templates' containers log to RunnerLogs, and to nothing else.
+  ClosedLogsEndpoint:
+    Condition: ClosedEgress
+    Type: AWS::EC2::VPCEndpoint
+    Properties:
+      VpcId: !Ref ClosedVpc
+      VpcEndpointType: Interface
+      ServiceName: !Sub com.amazonaws.${AWS::Region}.logs
+      PrivateDnsEnabled: true
+      SubnetIds: [!Ref ClosedSubnet1, !Ref ClosedSubnet2, !Ref ClosedSubnet3]
+      SecurityGroupIds: [!Ref ClosedEndpointSecurityGroup]
+      PolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Effect: Allow
+            Principal: "*"
+            Action: [logs:CreateLogStream, logs:PutLogEvents]
+            Resource: !Sub "${RunnerLogs.Arn}:*"
+  # A name lookup carries data out as well as a connection does (`<secret>.attacker.example`):
+  # this VPC's resolver answers the endpoints' names and nothing else.
+  ClosedDnsAllowed:
+    Condition: ClosedEgress
+    Type: AWS::Route53Resolver::FirewallDomainList
+    Properties:
+      Name: !Sub ${AWS::StackName}-closed-allowed
+      Domains:
+        - !Sub api.ecr.${AWS::Region}.amazonaws.com
+        - !Sub "*.dkr.ecr.${AWS::Region}.amazonaws.com"
+        - !Sub logs.${AWS::Region}.amazonaws.com
+        - !Sub s3.${AWS::Region}.amazonaws.com
+        - !Sub "*.s3.${AWS::Region}.amazonaws.com"
+        - s3.amazonaws.com
+        - "*.s3.amazonaws.com"
+  ClosedDnsEverything:
+    Condition: ClosedEgress
+    Type: AWS::Route53Resolver::FirewallDomainList
+    Properties:
+      Name: !Sub ${AWS::StackName}-closed-everything
+      Domains: ["*"]
+  ClosedDnsFirewall:
+    Condition: ClosedEgress
+    Type: AWS::Route53Resolver::FirewallRuleGroup
+    Properties:
+      Name: !Sub ${AWS::StackName}-closed
+      FirewallRules:
+        - { FirewallDomainListId: !GetAtt ClosedDnsAllowed.Id, Priority: 100, Action: ALLOW }
+        - { FirewallDomainListId: !GetAtt ClosedDnsEverything.Id, Priority: 200, Action: BLOCK, BlockResponse: NXDOMAIN }
+  ClosedDnsFirewallVpc:
+    Condition: ClosedEgress
+    Type: AWS::Route53Resolver::FirewallRuleGroupAssociation
+    Properties:
+      Name: !Sub ${AWS::StackName}-closed
+      FirewallRuleGroupId: !GetAtt ClosedDnsFirewall.Id
+      VpcId: !Ref ClosedVpc
+      Priority: 101
+  # Closed tasks reach this account's registry only: other registries' images come through its
+  # pull-through cache (`roll-<upstream>/<path>`; rolld names them so).
+  MirrorEcrPublic:
+    Condition: ClosedEgress
+    Type: AWS::ECR::PullThroughCacheRule
+    Properties: { EcrRepositoryPrefix: roll-ecr-public, UpstreamRegistryUrl: public.ecr.aws }
+  MirrorQuay:
+    Condition: ClosedEgress
+    Type: AWS::ECR::PullThroughCacheRule
+    Properties: { EcrRepositoryPrefix: roll-quay, UpstreamRegistryUrl: quay.io }
+  MirrorK8s:
+    Condition: ClosedEgress
+    Type: AWS::ECR::PullThroughCacheRule
+    Properties: { EcrRepositoryPrefix: roll-k8s, UpstreamRegistryUrl: registry.k8s.io }
+  MirrorDockerHub:
+    Condition: MirrorsDockerHub
+    Type: AWS::ECR::PullThroughCacheRule
+    Properties: { EcrRepositoryPrefix: roll-docker-hub, UpstreamRegistryUrl: registry-1.docker.io, CredentialArn: !Ref PreviewsMirrorDockerHubSecret }
+  MirrorGitHub:
+    Condition: MirrorsGitHub
+    Type: AWS::ECR::PullThroughCacheRule
+    Properties: { EcrRepositoryPrefix: roll-github, UpstreamRegistryUrl: ghcr.io, CredentialArn: !Ref PreviewsMirrorGitHubSecret }
 
   # The NLB takes the public ports from anywhere; nodes take them only from the NLB, and the
   # internal port (7070) only from the NLB's health checks and each other.
@@ -1054,6 +1402,16 @@ Resources:
                   - !Sub "arn:${AWS::Partition}:ecs:${AWS::Region}:${AWS::AccountId}:task-definition/${AWS::StackName}-preview*"
                   - !Sub "arn:${AWS::Partition}:ecs:${AWS::Region}:${AWS::AccountId}:task-definition/${AWS::StackName}-sandbox*"
                 Condition: { ArnEquals: { ecs:cluster: !GetAtt Cluster.Arn } }
+              # A closed task carries its network's name (`roll:egress`), which the proxy reads
+              # back from ECS by the task's address (PreviewsClosedEgress).
+              - !If
+                - ClosedEgress
+                - Sid: ClosedTags
+                  Effect: Allow
+                  Action: ecs:TagResource
+                  Resource: "*"
+                  Condition: { StringEquals: { ecs:CreateAction: RunTask } }
+                - !Ref AWS::NoValue
               - Sid: IsolatedTasks
                 Effect: Allow
                 Action: [ecs:StopTask, ecs:DescribeTasks, ecs:ListTasks]
@@ -1102,6 +1460,18 @@ Resources:
             Action: sts:AssumeRole
             Condition: { StringEquals: { aws:SourceAccount: !Ref AWS::AccountId } }
       ManagedPolicyArns: [!Sub "arn:${AWS::Partition}:iam::aws:policy/service-role/AmazonECSTaskExecutionRolePolicy"]
+      # A closed task's image comes through the pull-through cache, which makes its repository
+      # on the first pull (PreviewsClosedEgress).
+      Policies: !If
+        - ClosedEgress
+        - - PolicyName: mirror
+            PolicyDocument:
+              Version: "2012-10-17"
+              Statement:
+                - Effect: Allow
+                  Action: [ecr:BatchImportUpstreamImage, ecr:CreateRepository]
+                  Resource: !Sub "arn:${AWS::Partition}:ecr:${AWS::Region}:${AWS::AccountId}:repository/roll-*"
+        - !Ref AWS::NoValue
   # What customer code gets from AWS: nothing. (A task needs a role for ECS to run it; this one
   # has no policy.) The bundle comes through a presigned URL the node signs.
   RunnerTaskRole:
@@ -1305,6 +1675,7 @@ Resources:
             - { ContainerPort: 61614, HostPort: 61614, Protocol: tcp }
             - { ContainerPort: 5551, HostPort: 5551, Protocol: tcp }
             - { ContainerPort: 7070, HostPort: 7070, Protocol: tcp }
+            - !If [ClosedEgress, { ContainerPort: 3128, HostPort: 3128, Protocol: tcp }, !Ref AWS::NoValue]
           # docs/cloud/README.md, "Node settings". ROLL_NODE_ID, ROLL_ZONE and
           # ROLL_ADVERTISE_URL come from instance metadata (deploy/cloud/entrypoint.sh).
           Environment:
@@ -1331,8 +1702,13 @@ Resources:
             # much memory free on the instance (and as much as the serving one holds); else
             # deploy.sh replaces tasks.
             - { Name: ROLL_SWAP_SOURCE, Value: !Sub "s3://${DataBucket}" }
+            # With PreviewsClosedEgress, roll previews' egress proxy too (ROLL_PREVIEWS_EGRESS):
+            # closed tasks reach it on the node that started them, through a swap too.
             - Name: ROLL_SWAP_SHARE
-              Value: ROLL_API=0.0.0.0:7070,ROLL_EDGE_HTTPS=0.0.0.0:8443,ROLL_EDGE_PG=0.0.0.0:5432,ROLL_EDGE_REDIS=0.0.0.0:6379,ROLL_EDGE_KAFKA=0.0.0.0:9092,ROLL_EDGE_NOSQL=0.0.0.0:9042,ROLL_EDGE_AMQPS=0.0.0.0:5671,ROLL_EDGE_MQTTS=0.0.0.0:8883,ROLL_EDGE_STOMPS=0.0.0.0:61614,ROLL_EDGE_MQ_STREAM=0.0.0.0:5551
+              Value: !If
+                - ClosedEgress
+                - ROLL_API=0.0.0.0:7070,ROLL_EDGE_HTTPS=0.0.0.0:8443,ROLL_EDGE_PG=0.0.0.0:5432,ROLL_EDGE_REDIS=0.0.0.0:6379,ROLL_EDGE_KAFKA=0.0.0.0:9092,ROLL_EDGE_NOSQL=0.0.0.0:9042,ROLL_EDGE_AMQPS=0.0.0.0:5671,ROLL_EDGE_MQTTS=0.0.0.0:8883,ROLL_EDGE_STOMPS=0.0.0.0:61614,ROLL_EDGE_MQ_STREAM=0.0.0.0:5551,ROLL_PREVIEWS_EGRESS=0.0.0.0:3128
+                - ROLL_API=0.0.0.0:7070,ROLL_EDGE_HTTPS=0.0.0.0:8443,ROLL_EDGE_PG=0.0.0.0:5432,ROLL_EDGE_REDIS=0.0.0.0:6379,ROLL_EDGE_KAFKA=0.0.0.0:9092,ROLL_EDGE_NOSQL=0.0.0.0:9042,ROLL_EDGE_AMQPS=0.0.0.0:5671,ROLL_EDGE_MQTTS=0.0.0.0:8883,ROLL_EDGE_STOMPS=0.0.0.0:61614,ROLL_EDGE_MQ_STREAM=0.0.0.0:5551
             - { Name: ROLL_SWAP_MIN_MEMORY_MB, Value: "1024" }
             # JSON lines: the metric filters and the Embedded Metric Format metrics below read them.
             - { Name: ROLL_LOG_FORMAT, Value: json }
@@ -1364,6 +1740,24 @@ Resources:
             # only with `PreviewsBrowser`: the preview template says the same
             # (`sh.roll.fetch.browser`), and a browser runs only when both do.
             - !If [BrowserTasks, { Name: ROLL_CODE_FARGATE_BROWSER, Value: "1" }, !Ref AWS::NoValue]
+            # A closed network for previews held to roll's products, only with
+            # `PreviewsClosedEgress` (docs/previews.md, "Roll-only egress on the fleet"): its
+            # subnets and group, the registry its tasks pull from and its pull-through rules. The
+            # proxy a task is told of is its node's own (ROLL_ADVERTISE_URL's host, port 3128).
+            - !If [ClosedEgress, { Name: ROLL_CODE_FARGATE_CLOSED_SUBNETS, Value: !Join [",", [!Ref ClosedSubnet1, !Ref ClosedSubnet2, !Ref ClosedSubnet3]] }, !Ref AWS::NoValue]
+            - !If [ClosedEgress, { Name: ROLL_CODE_FARGATE_CLOSED_SECURITY_GROUP, Value: !Ref ClosedSecurityGroup }, !Ref AWS::NoValue]
+            - !If [ClosedEgress, { Name: ROLL_CODE_FARGATE_CLOSED_MIRROR, Value: !Sub "${AWS::AccountId}.dkr.ecr.${AWS::Region}.${AWS::URLSuffix}" }, !Ref AWS::NoValue]
+            - !If
+              - ClosedEgress
+              - Name: ROLL_CODE_FARGATE_CLOSED_REGISTRIES
+                Value: !Join
+                  - ","
+                  - - roll-ecr-public=public.ecr.aws
+                    - roll-quay=quay.io
+                    - roll-k8s=registry.k8s.io
+                    - !If [MirrorsDockerHub, roll-docker-hub=registry-1.docker.io, !Ref AWS::NoValue]
+                    - !If [MirrorsGitHub, roll-github=ghcr.io, !Ref AWS::NoValue]
+              - !Ref AWS::NoValue
             # The most kept builds hold, the whole fleet's (they're in the bucket, every
             # project's): past it the project holding the most loses its oldest first.
             - { Name: ROLL_PREVIEWS_IMAGES_MAX_GB, Value: "200" }
@@ -2349,3 +2743,7 @@ Outputs:
   RunnerLogGroup:
     Description: Isolated work's logs (checks, previews, sandboxes).
     Value: !Ref RunnerLogs
+  ClosedVpc:
+    Condition: ClosedEgress
+    Description: Closed previews' VPC (PreviewsClosedEgress).
+    Value: !Ref ClosedVpc
