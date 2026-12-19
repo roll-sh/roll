@@ -831,6 +831,7 @@ impl Db {
             crate::bots::goals::SCHEMA,
             crate::bots::exchanges::SCHEMA,
             crate::bots::manage::SCHEMA,
+            crate::bots::platform::SCHEMA,
             crate::bots::profile::SCHEMA,
         ] {
             sql.ensure_schema(schema)?;

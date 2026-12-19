@@ -1857,6 +1857,79 @@ async fn a_member_reaches_the_projects_databases_and_services_as_their_role_allo
     assert_eq!(does(ada, M::DELETE, scratch, None, None).await.0, 200, "deletes stay with admins");
 }
 
+/// A project's owner builds a roll apps service from her own repo, through her session and through
+/// her own token (apps admin and deploy, code read on `*`): roll apps reads the repo for her, and roll code
+/// isn't a member product, so what she may read there is roll code's answer about her, never her
+/// session's rules (which hold none for roll code: they refused her own repo). A repo she can't
+/// read (another person's private one) is refused both ways, as missing, whatever her token's
+/// rules say.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_member_builds_a_service_from_her_own_repo_and_not_from_one_she_cant_read() {
+    let home = tempfile::tempdir().unwrap();
+    let env = vec![
+        ("ROLL_ADMIN_TOKEN", TOKEN.to_string()),
+        ("ROLL_DASHBOARD_ORIGIN", DASHBOARD.to_string()),
+        ("ROLL_PRODUCTS", "code,apps".to_string()),
+        ("ROLL_ACCOUNTS_OUTBOX", home.path().join("outbox").display().to_string()),
+    ];
+    let mut cmd = rolld(home.path(), &[], &env);
+    let started = common::on_any_port(&mut cmd, common::LISTENERS, home.path());
+    let mut child = cmd.stdout(Stdio::null()).spawn().expect("rolld starts");
+    let api = started.addrs(&mut child).await.url("api");
+    let _d = Rolld(child);
+    let http = reqwest::Client::builder().timeout(Duration::from_secs(60)).build().unwrap();
+    let up = std::time::Instant::now();
+    while !http.get(format!("{api}/v1/info")).bearer_auth(TOKEN).send().await.is_ok_and(|r| r.status().is_success()) {
+        assert!(up.elapsed() < Duration::from_secs(60), "rolld didn't answer:\n{}", started.tail());
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    let cookie = sign_in(&http, &api, &home.path().join("outbox"), "alice@example.com").await;
+    // Zed signs up too: his own (private) repo is one Alice can't read.
+    sign_in(&http, &api, &home.path().join("outbox"), "zed@example.com").await;
+    let session: serde_json::Value = http.get(format!("{api}/v1/accounts/session")).header("cookie", &cookie).send().await.unwrap().json().await.unwrap();
+    let csrf = session["csrf"].as_str().unwrap().to_string();
+    // A request with a bearer token (the operator's, one of Alice's), or with her session (`None`).
+    let call = |bearer: Option<&str>, method: reqwest::Method, path: String, body: serde_json::Value| {
+        let req = http.request(method, format!("{api}{path}")).json(&body);
+        let req = match bearer {
+            Some(b) => req.bearer_auth(b),
+            None => req.header("cookie", &cookie).header("origin", DASHBOARD).header("x-roll-csrf", &csrf),
+        };
+        async move {
+            let r = req.send().await.unwrap_or_else(|e| panic!("{path}: {e}"));
+            (r.status().as_u16(), r.json::<serde_json::Value>().await.unwrap_or_default())
+        }
+    };
+    let post = reqwest::Method::POST;
+    for (owner, name) in [("alice", "site"), ("zed", "secret")] {
+        let (s, v) = call(Some(TOKEN), post.clone(), "/v1/code/repos".into(), serde_json::json!({ "owner": owner, "name": name, "visibility": "private" })).await;
+        assert_eq!(s, 201, "{v}");
+        let (s, v) = call(Some(TOKEN), post.clone(), format!("/v1/code/repos/{owner}/{name}/land"), serde_json::json!({ "message": "one", "files": { "index.html": { "content": "one" } } })).await;
+        assert!(s < 300, "{s} {v}");
+    }
+    let (s, p) = call(None, post.clone(), "/v1/workspace/projects".into(), serde_json::json!({ "name": "site" })).await;
+    assert_eq!(s, 201, "{p}");
+    let project = p["id"].as_str().unwrap().to_string();
+    let rules = serde_json::json!([
+        { "product": "apps", "resources": [{ "project": project }], "actions": { "read": "allow", "write": "allow", "deploy": "allow", "admin": "allow" } },
+        { "product": "code", "resources": "*", "actions": { "read": "allow" } },
+    ]);
+    let (s, t) = call(None, post.clone(), "/v1/access/tokens".into(), serde_json::json!({ "name": "apps-agent", "rules": rules })).await;
+    assert!(s < 300, "{s} {t}");
+    let token = t["token"].as_str().unwrap().to_string();
+    let services = format!("/v1/apps/projects/{project}/services");
+    let from = |name: &str, repo: &str| serde_json::json!({ "name": name, "source": { "kind": "repo", "repo": repo } });
+    let (s, v) = call(None, post.clone(), services.clone(), from("web", "alice/site")).await;
+    assert_eq!(s, 201, "her session, her own repo: {v}");
+    let (s, v) = call(Some(&token), post.clone(), services.clone(), from("api", "alice/site")).await;
+    assert_eq!(s, 201, "her token, her own repo: {v}");
+    for (who, bearer) in [("her session", None), ("her token", Some(token.as_str()))] {
+        let (s, v) = call(bearer, post.clone(), services.clone(), from("stolen", "zed/secret")).await;
+        assert_eq!((s, v["code"].as_str()), (404, Some("not_found")), "{who}, a repo she can't read: {v}");
+        assert!(v["error"].as_str().is_some_and(|e| e.contains("a roll code repository you can't read")), "{who}: {v}");
+    }
+}
+
 /// Postgres for a project's members, through the real gate and real computes (Docker: `pnpm
 /// test:pg` runs it): a database made in the project answers its admin no superuser login, a
 /// branch's answer neither; a viewer's and a developer's read-only SQL is held (members' read-only

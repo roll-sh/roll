@@ -124,6 +124,13 @@ pub trait Grants: Send + Sync + std::fmt::Debug {
         let _ = (project, repo);
         false
     }
+    /// Who rolld's gate would decide a request of theirs as, for another product's resource that
+    /// isn't a member product's (roll code's repositories): the person of a session (`usr_…`),
+    /// or a token's or connection's grant id (a person's own token held as the gate holds it).
+    /// Never the session's rules: they hold nothing for such a product. `None`: nobody to ask.
+    fn acting(&self) -> Option<String> {
+        None
+    }
     /// Whether the caller may know `project` exists: a person's projects only (those they're a
     /// member of), so anyone else's answers 404, as the workspace does.
     fn sees(&self, project: &str) -> bool {
@@ -285,6 +292,10 @@ impl Grants for Within {
     }
     fn reads_code(&self, project: &str, repo: &str) -> bool {
         self.1.reads_code(project, repo) && self.0.reads_code(project, repo)
+    }
+    /// The token's: roll-access holds it within the person's session where the gate does.
+    fn acting(&self) -> Option<String> {
+        self.0.acting()
     }
     fn sees(&self, project: &str) -> bool {
         self.1.sees(project)
@@ -732,6 +743,14 @@ impl Grants for GrantGrants {
         use roll_auth::scope;
         let r = scope::Resource { product: "code".into(), id: Some(repo.into()), project: Some(project.into()), ..Default::default() };
         self.0.allows(&r, scope::Action::Read) == scope::Outcome::Allow
+    }
+
+    /// A session's person, or the token's or connection's own id.
+    fn acting(&self) -> Option<String> {
+        match self.0.kind {
+            roll_auth::GrantKind::Session => self.0.user.as_deref().map(str::to_string),
+            roll_auth::GrantKind::Token | roll_auth::GrantKind::Oauth => Some(self.0.id.to_string()),
+        }
     }
 
     /// A person's session knows only the projects they're a member of: anyone else's is a 404.

@@ -256,7 +256,8 @@ fn person(code: &Code, caller: &Caller) -> Result<String> {
     match caller {
         Caller::Anonymous => Err(Error::Unauthorized),
         Caller::Owner { id, bot: None, .. } if caller.agent().is_none() && code.db.owner_by_id(id)?.is_some_and(|o| o.kind == OwnerKind::User) => Ok(id.clone()),
-        Caller::Admin => Err(Error::NotFound("the operator's profile: only a person has one".into())),
+        // A signed-in admin is their own person here (`bots::acting_person`); the operator isn't.
+        Caller::Admin => super::acting_person(caller).filter(|p| p != super::OPERATOR).ok_or_else(|| Error::NotFound("the operator's profile: only a person has one".into())),
         _ => Err(Error::Forbidden("A profile is a person's own: sign in as them.".into())),
     }
 }

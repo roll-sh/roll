@@ -51,7 +51,12 @@ Ask for the least you need; never ask for access to tokens or approvals.
 
 - `not allowed`: your connection's rules refuse it. Don't retry or try another tool for the same
   thing: ask the user to widen the token (the refusal links where), or ask for it for a while
-  (above) if the refusal says you may.
+  (above) if the refusal says you may. In a roll bot's turn (the `platform` server beside roll
+  code's `roll`), a refusal is final for the turn: say in your report what you couldn't do and who
+  can; never ask for a wider token.
+- `approval_pending`: a person decides it. In a roll bot's turn that's a card in your chat with
+  them: wait with `access_wait_approval` while they're there, then call the tool again with its
+  `approval`. Report a card you leave as pending, not done, and never ask for a second yes.
 - `not sent: … looks like a credential`: the call would have written a token, key or secret
   where people and other agents read it (code, issues, comments, previews' notes, project
   descriptions). Don't paste credentials anywhere; keep them in roll secrets (`secrets_set`) and

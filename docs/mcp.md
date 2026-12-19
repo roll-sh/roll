@@ -320,6 +320,12 @@ audit's `?grant=`), an approval (`/dashboard/access/approvals?id=`, read without
 or a virtual host's queues. Any origin works (roll cloud, a local dashboard): only the path and the
 query are read.
 
+**A connection's project.** A tool that makes something takes `workspace_project` (the
+`X-Roll-Project` its request carries: where the new resource goes, and what a project-scoped token
+is decided by). A connection that sends its own `X-Roll-Project` header has that as the default:
+a call that names no `workspace_project` carries the connection's. A roll code bot's turn connects
+so (docs/code/bots.md §5.14), with its turn's project, so what the bot makes lands on that canvas.
+
 ### Reaching outside roll
 
 A tool that has roll reach an address the caller chose says so with MCP's `openWorldHint: true`

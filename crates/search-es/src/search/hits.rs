@@ -694,9 +694,11 @@ pub fn render_doc_stored(
         // The fetched fields come in field-name order into the hit's `fields` hash map.
         fetched.sort_keys();
         fields.extend(fetched);
+        // (Read from the reader's own `_source`, which is masked already: hidden, never
+        // masked again.)
         if let Some(f) = &fls {
-            fields = f.filter_fields(fields);
-            ignored = f.filter_fields(ignored);
+            fields = f.hide_fields(fields);
+            ignored = f.hide_fields(ignored);
         }
         with_doc_values(&mut fields, doc_values);
         crate::ingest::doc::java_hash_order(&mut fields, false);
