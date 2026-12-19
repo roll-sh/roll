@@ -8213,13 +8213,23 @@ impl Ddl<'_, '_> {
             crate::txn::locks::WaitPolicy::Block
         };
         let before = self.ctx.sess.db.catalog().version;
+        crate::engine::hold_at(|| format!("relation lock {rel}"));
         self.ctx.txn.borrow_mut().lock_relation(oid, lm, policy, &|| rel.clone())?;
         // RangeVarGetRelidExtended: the name looked up again once the lock is held; a
-        // relation another transaction dropped or renamed meanwhile isn't there by it.
+        // relation another transaction dropped or renamed meanwhile isn't there by it. What
+        // others changed is the committed catalog against the one this transaction's DDL
+        // started from (else the command's): a relation this transaction made is in no
+        // committed catalog, and one it renamed has its old name there. (Read against the
+        // committed catalog alone, a transaction's own new table read as dropped whenever
+        // anything committed while its next statement took its lock: CREATE TABLE then ALTER
+        // TABLE in one transaction failed with "relation does not exist", grouped regress's
+        // join_hash.)
         let now = self.ctx.sess.db.catalog();
         if now.version != before && oid >= crate::catalog::FIRST_USER_OID {
+            let from = self.ctx.txn.borrow().catalog_base().unwrap_or_else(|| self.base.clone());
+            let (was, was_name) = crate::sql::binder::perms::rel_word(&from, oid);
             let (word, name) = crate::sql::binder::perms::rel_word(&now, oid);
-            if word == "relation" || name != rel {
+            if was != "relation" && (word == "relation" || name != was_name) {
                 return Err(crate::catalog::no_such_relation(None, &rel));
             }
         }

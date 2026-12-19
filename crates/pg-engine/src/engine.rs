@@ -317,7 +317,8 @@ impl Drop for Opening<'_> {
 
 /// A test's hold on one point of the engine ("open <database>": where a database's open
 /// starts; "shared catalog commit": a commit of the cluster-wide catalogs, `shared_lock`
-/// just taken), and how many threads wait there now.
+/// just taken; "relation lock <name>": a DDL command about to lock a relation,
+/// `Ddl::note_lock`), and how many threads wait there now.
 static HOLD: Mutex<(Option<String>, usize)> = Mutex::new((None, 0));
 
 /// Hold every thread that comes to `point` there, until this is called again (None: hold
@@ -333,7 +334,7 @@ pub fn held_for_test() -> usize {
     HOLD.lock().1
 }
 
-fn hold_at(point: impl FnOnce() -> String) {
+pub(crate) fn hold_at(point: impl FnOnce() -> String) {
     let mut h = HOLD.lock();
     if h.0.is_none() {
         return;
