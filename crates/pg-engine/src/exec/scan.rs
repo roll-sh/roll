@@ -4593,7 +4593,7 @@ impl ScanNode {
             let r = self.next_stored(ctx)?;
             if let Some(k) = &mut self.kills {
                 match &r {
-                    Some((key, _)) => k.passed(key),
+                    Some((key, _)) => k.passed_own(key, || ctx.txn.borrow().xid_if_assigned()),
                     None => k.done(),
                 }
             }
@@ -4680,7 +4680,7 @@ impl ScanNode {
         }
         if more.is_empty() {
             if let Some(k) = &mut self.kills {
-                k.passed(&prefix);
+                k.passed_own(&prefix, || ctx.txn.borrow().xid_if_assigned());
             }
             return Ok(Some((fk, fv)));
         }
@@ -4695,7 +4695,7 @@ impl ScanNode {
             }
         }
         if let Some(k) = &mut self.kills {
-            k.passed(&prefix);
+            k.passed_own(&prefix, || ctx.txn.borrow().xid_if_assigned());
             // (The run's other rows come out too: each a row the marks' count of entries walked
             // stands against, as `passed` counts its first.)
             k.rows_read(run.len() as u64 - 1);
@@ -4880,7 +4880,7 @@ impl ScanNode {
         if !self.tid_order {
             self.rb.set_pos(self.erow[j] as usize);
             if let Some(k) = &mut self.kills {
-                k.passed(self.rb.peek().expect("a row").0);
+                k.passed_own(self.rb.peek().expect("a row").0, || ctx.txn.borrow().xid_if_assigned());
             }
             return Ok(true);
         }
@@ -4907,7 +4907,7 @@ impl ScanNode {
         if more.is_empty() && !continues {
             self.rb.set_pos(self.erow[j] as usize);
             if let Some(k) = &mut self.kills {
-                k.passed(entry_prefix(&self.erb, j));
+                k.passed_own(entry_prefix(&self.erb, j), || ctx.txn.borrow().xid_if_assigned());
             }
             return Ok(true);
         }
@@ -4958,7 +4958,7 @@ impl ScanNode {
             }
         }
         if let Some(k) = &mut self.kills {
-            k.passed(&prefix);
+            k.passed_own(&prefix, || ctx.txn.borrow().xid_if_assigned());
             // (The run's other rows come out too: `next_raw`'s.)
             k.rows_read(run.len().saturating_sub(1) as u64);
         }
@@ -5105,7 +5105,7 @@ impl ScanNode {
         if !self.tid_order {
             self.rb.set_pos(self.erow[j] as usize);
             if let Some(k) = &mut self.kills {
-                k.passed(self.rb.key(self.rb.pos()));
+                k.passed_own(self.rb.key(self.rb.pos()), || ctx.txn.borrow().xid_if_assigned());
             }
             return Ok(true);
         }
@@ -5133,7 +5133,7 @@ impl ScanNode {
         if more.is_empty() && !continues {
             self.rb.set_pos(self.erow[j] as usize);
             if let Some(k) = &mut self.kills {
-                k.passed(entry_prefix(&self.erb, j));
+                k.passed_own(entry_prefix(&self.erb, j), || ctx.txn.borrow().xid_if_assigned());
             }
             return Ok(true);
         }
@@ -5199,7 +5199,7 @@ impl ScanNode {
             }
         }
         if let Some(k) = &mut self.kills {
-            k.passed(&prefix);
+            k.passed_own(&prefix, || ctx.txn.borrow().xid_if_assigned());
             // (The run's other rows come out too: `next_raw`'s.)
             k.rows_read(run.len().saturating_sub(1) as u64);
         }
@@ -9233,7 +9233,7 @@ impl ScanNode {
         // (The entry's key columns: the entry key less the data key's suffix, `next_entry`.)
         let cut = ikey.len().saturating_sub(dkey.len().saturating_sub(8));
         if let Some(k) = &mut self.kills {
-            k.passed(&ikey[..cut]);
+            k.passed_own(&ikey[..cut], || ctx.txn.borrow().xid_if_assigned());
         }
         Ok(Some((dkey.to_vec(), row)))
     }
@@ -9291,7 +9291,7 @@ impl ScanNode {
         // (The entry's key columns: the entry key less the data key's suffix, `next_entry`.)
         let cut = ikey.len().saturating_sub(dkey.len().saturating_sub(8));
         if let Some(k) = &mut self.kills {
-            k.passed(&ikey[..cut]);
+            k.passed_own(&ikey[..cut], || ctx.txn.borrow().xid_if_assigned());
         }
         Ok(Some((dkey.to_vec(), row)))
     }

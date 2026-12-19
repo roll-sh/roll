@@ -1964,6 +1964,18 @@ impl<'a> ExecCtx<'a> {
         self.est_defer.replace((on, false)).1
     }
 
+    /// Whether the statement is only being prepared (`defer_estimates`): a planning
+    /// PostgreSQL doesn't do (it only analyzes), whose end probes count nothing. Asked while
+    /// it is, the binding is one to make again at its first execution (as `estimate_call`'s
+    /// wait), where PostgreSQL plans it and probes.
+    pub fn estimates_deferred(&self) -> bool {
+        let (on, _) = self.est_defer.get();
+        if on {
+            self.est_defer.set((true, true));
+        }
+        on
+    }
+
     /// The error a user function's call raised while the planner ran it for an estimate
     /// (`estimate_call`), taken: the statement's planning fails with it.
     pub fn take_estimate_error(&self) -> Option<Error> {

@@ -4147,9 +4147,18 @@ pub struct InsertNode {
 #[doc(hidden)]
 pub static STORED_INSERTS: crate::counter::Counter = crate::counter::Counter::new();
 
-/// A plain COPY's rows that went in as stored (`InsertNode::insert_stored_copy`), for tests.
+thread_local! {
+    /// A plain COPY's rows that went in as stored (`InsertNode::insert_stored_copy`), on the
+    /// thread running the statement: a test reads its own session's, not those of the tests
+    /// running beside it (`stored_copy_rows`).
+    static STORED_COPY_ROWS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+/// `STORED_COPY_ROWS` of this thread, for tests.
 #[doc(hidden)]
-pub static STORED_COPY_ROWS: crate::counter::Counter = crate::counter::Counter::new();
+pub fn stored_copy_rows() -> u64 {
+    STORED_COPY_ROWS.with(std::cell::Cell::get)
+}
 
 /// Whether rows of table `t` (its `rules`; the columns an insert gives, `target`) may go in
 /// as stored values (`StoredInsert`): a table keyed by row ids, not temporary, without
@@ -4878,7 +4887,7 @@ impl InsertNode {
         if let Some(si) = copy_stored.get_or_insert_with(|| StoredInsert::of_copy(plan, ctx))
             && si.insert_data(plan, data, plain_counts, ctx)?
         {
-            STORED_COPY_ROWS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            STORED_COPY_ROWS.with(|n| n.set(n.get() + 1));
             return Ok(true);
         }
         Ok(false)

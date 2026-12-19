@@ -2366,7 +2366,10 @@ impl<'c, 'a> Planner<'c, 'a> {
         // (A re-derivation's, of a key its planning's relation didn't read (a clause the scan
         // took later, as a join's parameter): counted and marked by nothing, `column_end`.)
         let r = if indexed {
-            crate::exec::scan::column_end(t, v.col, min, !self.rederived, self.ctx).ok().flatten()
+            // (Counted, and the dead entries passed marked, only for a planning 18.6 does too:
+            // not a re-derivation's, nor a PREPARE's or a Parse's, `estimates_deferred`.)
+            let count = !self.rederived && !self.ctx.estimates_deferred();
+            crate::exec::scan::column_end(t, v.col, min, count, self.ctx).ok().flatten()
         } else {
             None
         };

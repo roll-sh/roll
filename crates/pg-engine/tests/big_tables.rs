@@ -1489,7 +1489,7 @@ ALTER TABLE dnn ALTER COLUMN a SET NOT NULL",
 /// NULL go the general way, and a bad value fails with its line and column.
 #[test]
 fn copy_stored_rows() {
-    use pg_engine::exec::dml::STORED_COPY_ROWS;
+    use pg_engine::exec::dml::stored_copy_rows;
     let dir = tempfile::tempdir().unwrap();
     let eng = open(dir.path());
     with_max_versions(500, || {
@@ -1506,13 +1506,13 @@ fn copy_stored_rows() {
                 })
                 .collect()
         };
-        let before = STORED_COPY_ROWS.load(Ordering::Relaxed);
+        let before = stored_copy_rows();
         run(&mut s, "BEGIN");
         s.query_copy("COPY cst FROM STDIN", data(false).as_bytes()).unwrap();
-        let stored = STORED_COPY_ROWS.load(Ordering::Relaxed) - before;
+        let stored = stored_copy_rows() - before;
         assert!(stored > 2900 && stored < 3000, "{stored} rows stored");
         s.query_copy("COPY csd FROM STDIN", data(true).as_bytes()).unwrap();
-        assert_eq!(STORED_COPY_ROWS.load(Ordering::Relaxed) - before, stored);
+        assert_eq!(stored_copy_rows() - before, stored);
         assert_eq!(rows(&mut s, "SELECT n_tup_ins FROM pg_stat_xact_user_tables WHERE relname IN ('cst', 'csd') ORDER BY relname"), ["[Int8(3000)]", "[Int8(3000)]"]);
         run(&mut s, "COMMIT");
         let all = |s: &mut Session, t: &str| rows(s, &format!("SELECT ctid, * FROM {t} ORDER BY id"));
@@ -1725,10 +1725,11 @@ UPDATE ou SET n = n + 1 WHERE id % 10 = 3";
             // PostgreSQL's Gather would.)
             let (q, want) = &steps[1];
             run(&mut s, "SET max_parallel_workers_per_gather = 2; SET min_parallel_table_scan_size = 64");
-            let started = pg_engine::exec::parscan::started();
+            // (This thread's count: the tests beside it start parallel scans too.)
+            let started = pg_engine::exec::parscan::started_here();
             assert_eq!(rows(&mut s, q).join("|"), *want, "{q}, under the size, too big to model: {big}");
             if big {
-                assert_eq!(pg_engine::exec::parscan::started(), started, "no parallel scan under the size");
+                assert_eq!(pg_engine::exec::parscan::started_here(), started, "no parallel scan under the size");
             }
             run(&mut s, "SET min_parallel_table_scan_size = 8");
             let got = rows(&mut s, &q.replace("string_agg(id::text, ',')", "string_agg(id::text, ',' ORDER BY id)"));

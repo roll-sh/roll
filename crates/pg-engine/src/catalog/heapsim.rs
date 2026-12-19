@@ -1697,6 +1697,14 @@ impl Heap {
         self.pages.get(tid.0 as usize)?.tup(tid.1)
     }
 
+    /// Whether the tuple at `tid` is a version that replaced another (an UPDATE's new one),
+    /// written by command `cid` of transaction `xid`: a scan of that command meets its entry
+    /// only after it went into a leaf page the scan had read (an unchanged key's, next to the
+    /// old version's), where PostgreSQL's scan, reading a leaf page at once, never sees it.
+    pub fn own_new_version(&self, tid: Tid, xid: u64, cid: u32) -> bool {
+        self.tuple(tid).is_some_and(|t| t.prev_off != 0 && t.xmin == xid && t.cid == cid)
+    }
+
     fn vm_pin(&mut self, blk: u32) {
         let need = blk / VM_HEAPBLOCKS as u32 + 1;
         self.vm_blocks = self.vm_blocks.max(need);

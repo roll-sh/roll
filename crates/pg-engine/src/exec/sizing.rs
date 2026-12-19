@@ -4576,6 +4576,11 @@ pub struct Kills {
     /// before `pending`: `ScanNode` holds it inline.)
     since: u32,
     every: u32,
+    /// The scan's command (the id its writes carry, `TxnState::current_cid`) and its transaction's
+    /// xid once it has one (`passed` asks while it hasn't: an UPDATE's comes with its first
+    /// write): their new versions' entries it walks aren't counted read (`Heap::own_new_version`).
+    cid: u32,
+    own: Option<u64>,
     /// Every heap page all-visible when the scan began, if it was found so: no entry can
     /// be dead while that holds, so there is nothing to mark.
     visible: Option<crate::catalog::heapsim::VisWatch>,
@@ -4621,7 +4626,7 @@ impl Kills {
             .then(|| ctx.txn.borrow().xid_if_assigned());
         let strip = |k: &[u8]| k.strip_prefix(prefix).map(<[u8]>::to_vec);
         let ranges = ranges.iter().map(|(lo, hi)| (strip(lo), strip(hi))).collect();
-        let mut k = Kills { db: ctx.sess.db.clone(), table, index, prefix: prefix.to_vec(), temp, rev, ranges, from: None, at: None, since: 0, every: 1, visible, queued: None, queued_once: false, pending: 0 };
+        let mut k = Kills { db: ctx.sess.db.clone(), table, index, prefix: prefix.to_vec(), temp, rev, ranges, from: None, at: None, since: 0, every: 1, cid: ctx.txn.borrow().current_cid(), own: ctx.txn.borrow().xid_if_assigned(), visible, queued: None, queued_once: false, pending: 0 };
         k.from = k.start();
         Some(k)
     }
@@ -4657,6 +4662,8 @@ impl Kills {
                 k.every = 1;
                 k.queued_once = false;
                 k.pending = 0;
+                k.cid = ctx.txn.borrow().current_cid();
+                k.own = ctx.txn.borrow().xid_if_assigned();
                 if k.temp.is_some() {
                     k.temp = Some(ctx.txn.borrow().xid_if_assigned());
                 }
@@ -4688,9 +4695,18 @@ impl Kills {
     /// A row whose entry's key columns are `key` (a storage key, the index's prefix first)
     /// comes out: the entries before it were passed.
     pub fn passed(&mut self, key: &[u8]) {
+        self.passed_own(key, || None);
+    }
+
+    /// `passed`, from a scan whose transaction may write (an UPDATE's or DELETE's): `own`, its
+    /// xid, asked only while none is known (`Kills::own`).
+    pub fn passed_own(&mut self, key: &[u8], own: impl FnOnce() -> Option<u64>) {
         self.pending -= 1;
         if self.visible.as_ref().is_some_and(crate::catalog::heapsim::VisWatch::holds) {
             return;
+        }
+        if self.own.is_none() {
+            self.own = own();
         }
         let Some(k) = key.strip_prefix(&self.prefix[..]).map(<[u8]>::to_vec) else { return };
         // Ranges the scan has gone past.
@@ -4799,7 +4815,13 @@ impl Kills {
             None => Vis::new(xids).with_multis(&self.db.multis),
         };
         let walked = mark_passed(&self.db, self.table, self.index, &v, &[(lo.as_deref(), hi.as_deref())], true, false);
-        self.pending += walked.map_or(0, |e| e.len() as i64);
+        let Some(walked) = walked else { return };
+        // (Not the scan's own command's new versions: entries its writes added behind it.)
+        let own = match (self.own, self.db.relfiles.of(self.table).try_read()) {
+            (Some(xid), Some(rf)) => rf.heaps.get(&self.table).map_or(0, |h| walked.iter().filter(|(t, _)| h.own_new_version(*t, xid, self.cid)).count()),
+            _ => 0,
+        };
+        self.pending += (walked.len() - own) as i64;
     }
 }
 

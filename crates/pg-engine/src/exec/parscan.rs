@@ -24,6 +24,17 @@ pub fn started() -> u64 {
     STARTED.load(std::sync::atomic::Ordering::Relaxed)
 }
 
+thread_local! {
+    /// `STARTED` of the scans this thread led (a session's): a test reads its own, not those
+    /// of the tests running beside it (`started_here`).
+    static STARTED_HERE: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+/// How many parallel scans this thread has started (tests).
+pub fn started_here() -> u64 {
+    STARTED_HERE.with(std::cell::Cell::get)
+}
+
 /// Parallel scans started with hash join probes in their workers (`pipe`; for tests).
 static PIPELINED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
@@ -4963,6 +4974,7 @@ impl ParScan {
             return None;
         }
         STARTED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        STARTED_HERE.with(|n| n.set(n.get() + 1));
         if !d.stages.is_empty() {
             PIPELINED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         }

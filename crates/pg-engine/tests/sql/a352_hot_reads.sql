@@ -90,8 +90,10 @@ SELECT pg_stat_force_next_flush();
 SELECT idx_scan, idx_tup_read, idx_tup_fetch FROM pg_stat_user_indexes WHERE indexrelname = 'a352h_g_pkey';
 DROP TABLE a352h_g;
 DROP FUNCTION a352h_rows(text);
--- Other ways in (each planned once, as 18.6): an UPDATE's target scan (HOT updates: fillfactor 50); a partitioned
--- table's partitions, each with its own probes.
+-- Other ways in (each planned once, as 18.6): an UPDATE's target scan (HOT updates: fillfactor 50); a prepared
+-- statement's five custom plans and its generic one, whose bound is a parameter (the PREPARE plans nothing in 18.6),
+-- and one without parameters, planned at its first EXECUTE;
+-- a partitioned table's partitions, each with its own probes.
 CREATE TABLE a352h_u (id int PRIMARY KEY, v int) WITH (fillfactor = 50, autovacuum_enabled = off);
 INSERT INTO a352h_u SELECT g, 0 FROM generate_series(1, 200) g;
 VACUUM (ANALYZE) a352h_u;
@@ -108,7 +110,36 @@ SELECT indexrelname, idx_scan, idx_tup_read, idx_tup_fetch FROM pg_stat_user_ind
 UPDATE a352h_u SET v = v + 1 WHERE id BETWEEN -5 AND 500;
 SELECT pg_stat_force_next_flush();
 SELECT indexrelname, idx_scan, idx_tup_read, idx_tup_fetch FROM pg_stat_user_indexes WHERE relname IN ('a352h_u', 'a352h_p1', 'a352h_p2') ORDER BY 1;
+PREPARE a352h_q(int) AS SELECT count(*) FROM a352h_u WHERE id BETWEEN $1 AND 500;
+EXECUTE a352h_q(-1);
+EXECUTE a352h_q(-2);
+EXECUTE a352h_q(-3);
+EXECUTE a352h_q(-4);
+EXECUTE a352h_q(-5);
+EXECUTE a352h_q(-6);
+EXECUTE a352h_q(-7);
+SELECT pg_stat_force_next_flush();
+SELECT indexrelname, idx_scan, idx_tup_read, idx_tup_fetch FROM pg_stat_user_indexes WHERE relname IN ('a352h_u', 'a352h_p1', 'a352h_p2') ORDER BY 1;
+DEALLOCATE a352h_q;
+PREPARE a352h_r AS SELECT count(*) FROM a352h_u WHERE id BETWEEN -5 AND 500;
+SELECT pg_stat_force_next_flush();
+SELECT indexrelname, idx_scan, idx_tup_read, idx_tup_fetch FROM pg_stat_user_indexes WHERE relname IN ('a352h_u', 'a352h_p1', 'a352h_p2') ORDER BY 1;
+EXECUTE a352h_r;
+EXECUTE a352h_r;
+SELECT pg_stat_force_next_flush();
+SELECT indexrelname, idx_scan, idx_tup_read, idx_tup_fetch FROM pg_stat_user_indexes WHERE relname IN ('a352h_u', 'a352h_p1', 'a352h_p2') ORDER BY 1;
+DEALLOCATE a352h_r;
 SELECT count(*) FROM a352h_p WHERE id BETWEEN -5 AND 500;
 SELECT pg_stat_force_next_flush();
 SELECT indexrelname, idx_scan, idx_tup_read, idx_tup_fetch FROM pg_stat_user_indexes WHERE relname IN ('a352h_u', 'a352h_p1', 'a352h_p2') ORDER BY 1;
 DROP TABLE a352h_u, a352h_p;
+-- An UPDATE through the primary key whose new versions don't fit their pages (fillfactor 100: not HOT): its scan
+-- doesn't meet their entries, added to the leaf page after it read it (18.6 reads the 200 and the 2 ends).
+CREATE TABLE a352h_n (id int PRIMARY KEY, v int) WITH (autovacuum_enabled = off);
+INSERT INTO a352h_n SELECT g, 0 FROM generate_series(1, 200) g;
+VACUUM (ANALYZE) a352h_n;
+UPDATE a352h_n SET v = v + 1 WHERE id BETWEEN -5 AND 500;
+SELECT pg_stat_force_next_flush();
+SELECT idx_scan, idx_tup_read, idx_tup_fetch FROM pg_stat_user_indexes WHERE indexrelname = 'a352h_n_pkey';
+SELECT n_tup_upd, n_tup_hot_upd FROM pg_stat_user_tables WHERE relname = 'a352h_n';
+DROP TABLE a352h_n;
