@@ -2379,8 +2379,18 @@ pub enum EstCmd {
         /// proof. By default a reenroll keeps the certificate's key, which its CSR proves.
         #[arg(long)]
         allow_new_key: bool,
+        /// Enrolling needs (`required`) or checks when presented (`optional`) a device certificate
+        /// from --client-issuer, passed on by a TLS proxy the CA trusts.
+        #[arg(long, value_parser = ["required", "optional"], requires = "client_issuer")]
+        client_cert: Option<String>,
+        /// A PEM file of the CA certificates that device certificate is from (an IDevID CA).
+        #[arg(long, requires = "client_cert")]
+        client_issuer: Option<std::path::PathBuf>,
     },
-    /// The CA's EST base URLs and bindings.
+    /// The TLS proxies the CA trusts to pass on a device's certificate.
+    #[command(subcommand)]
+    Proxy(EstProxyCmd),
+    /// The CA's EST base URLs, bindings and TLS proxies.
     #[command(alias = "list")]
     Ls { ca: String },
     /// Change a binding: whether a reenroll may move a device onto a new key.
@@ -2395,6 +2405,26 @@ pub enum EstCmd {
         allow_new_key: bool,
     },
     /// Revoke a binding: its next request is refused.
+    Rm { ca: String, id: String },
+}
+
+#[derive(Subcommand)]
+pub enum EstProxyCmd {
+    /// Trust a TLS proxy of yours that ends devices' mutual TLS: by default it signs each request
+    /// with a secret, shown once; `--from` trusts its address instead (only with nothing in front of
+    /// rolld).
+    Add {
+        ca: String,
+        #[arg(long)]
+        label: Option<String>,
+        /// How it passes the certificate: `pem` (Roll-EST-Client-Cert, nginx) or `xfcc` (Envoy).
+        #[arg(long, value_parser = ["pem", "xfcc"], default_value = "pem")]
+        header: String,
+        /// Its address or network: recognised by where it connects from, not a secret.
+        #[arg(long = "from")]
+        addresses: Vec<String>,
+    },
+    /// Stop trusting a proxy: its next request is refused.
     Rm { ca: String, id: String },
 }
 
@@ -9763,7 +9793,7 @@ async fn devices(c: &Client<'_>, cmd: DevicesCmd, json_out: bool) -> anyhow::Res
 async fn est(c: &Client<'_>, cmd: EstCmd, json_out: bool) -> anyhow::Result<()> {
     let at = |ca: &str| format!("{}/cas/{}/est", c.base(), enc(ca));
     match cmd {
-        EstCmd::Add { ca, names, days, max_uses, reusable, count, out, label, allow_new_key } => {
+        EstCmd::Add { ca, names, days, max_uses, reusable, count, out, label, allow_new_key, client_cert, client_issuer } => {
             // Codes go to a terminal or a file of the caller's, never into a pipe or a log: checked
             // before anything is made, so no code is made that can't be shown.
             if out.is_none() && !std::io::IsTerminal::is_terminal(&std::io::stdout()) {
@@ -9774,8 +9804,12 @@ async fn est(c: &Client<'_>, cmd: EstCmd, json_out: bool) -> anyhow::Result<()> 
             {
                 bail!("{} exists: --out writes a new file", path.display());
             }
+            let issuer = match &client_issuer {
+                Some(path) => Some(std::fs::read_to_string(path).with_context(|| format!("reading {}", path.display()))?),
+                None => None,
+            };
             let id = ca_id(c, &ca).await?;
-            let body = json!({ "names": (!names.is_empty()).then_some(names), "days": days, "max_uses": max_uses, "reusable": reusable, "count": count, "label": label, "renew_same_key": !allow_new_key });
+            let body = json!({ "names": (!names.is_empty()).then_some(names), "days": days, "max_uses": max_uses, "reusable": reusable, "count": count, "label": label, "renew_same_key": !allow_new_key, "client_cert": client_cert, "client_issuer": issuer });
             let v = c.call(Method::POST, &format!("{}/bindings", at(&id)), Some(body)).await?;
             let mut made: Vec<Value> = match v {
                 Value::Array(list) => list,
@@ -9842,8 +9876,44 @@ async fn est(c: &Client<'_>, cmd: EstCmd, json_out: bool) -> anyhow::Result<()> 
                     None => format!("{} enrolment(s)", b["uses"]),
                 };
                 let rekey = if b["renew_same_key"] == true { "same key" } else { "new key allowed" };
-                println!("{}  {:<16} {}  {uses}  {rekey}  {state}", s(&b["id"]), s(&b["label"]), scope);
+                let device = match b["client_cert"].as_str() {
+                    Some(m) => format!("  device certificate {m}"),
+                    None => String::new(),
+                };
+                println!("{}  {:<16} {}  {uses}  {rekey}{device}  {state}", s(&b["id"]), s(&b["label"]), scope);
             }
+            for p in v["proxies"].as_array().into_iter().flatten() {
+                let how = match p["addresses"].as_array() {
+                    Some(a) => format!("from {}", a.iter().filter_map(Value::as_str).collect::<Vec<_>>().join(",")),
+                    None => "hmac".into(),
+                };
+                println!("proxy {}  {:<16} {how}  {}", s(&p["id"]), s(&p["label"]), s(&p["header"]));
+            }
+        }
+        EstCmd::Proxy(EstProxyCmd::Add { ca, label, header, addresses }) => {
+            let hmac = addresses.is_empty();
+            // A secret goes to a terminal only, never into a pipe or a log.
+            if hmac && !json_out && !std::io::IsTerminal::is_terminal(&std::io::stdout()) {
+                bail!("a proxy's secret is shown once and only to a terminal: run it in one, or give --json to take it in a script");
+            }
+            let id = ca_id(c, &ca).await?;
+            let body = json!({ "label": label, "header": header, "proof": if hmac { "hmac" } else { "address" }, "addresses": (!hmac).then_some(addresses) });
+            let v = c.call(Method::POST, &format!("{}/proxies", at(&id)), Some(body)).await?;
+            if json_out {
+                println!("{}", serde_json::to_string_pretty(&v)?);
+                return Ok(());
+            }
+            println!("Proxy        {}", s(&v["id"]));
+            println!("Certificate  {}", s(&v["cert_header"]));
+            if hmac {
+                println!("Secret       {}", s(&v["secret"]));
+                eprintln!("The secret isn't shown again. The proxy signs each request with it in {} (docs/secrets.md, \"Behind your own TLS proxy\").", s(&v["proof_header"]));
+            }
+        }
+        EstCmd::Proxy(EstProxyCmd::Rm { ca, id }) => {
+            let ca_id = ca_id(c, &ca).await?;
+            c.call(Method::DELETE, &format!("{}/proxies/{}", at(&ca_id), enc(&id)), None).await?;
+            println!("Removed {id}: the CA no longer trusts it");
         }
         EstCmd::Set { ca, id, same_key, allow_new_key: _ } => {
             let ca_id = ca_id(c, &ca).await?;

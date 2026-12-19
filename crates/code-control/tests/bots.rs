@@ -674,11 +674,16 @@ impl Home {
 
     /// `machine` connected to roll with `token`, saying hello, once roll has it online.
     async fn link(w: &World, url: &str, owner: &str, machine: String, token: String) -> Home {
+        Home::link_saying(w, url, owner, machine, token, hello_info(None)).await
+    }
+
+    /// As [`Home::link`], saying `info` in its hello (an older daemon's, say).
+    async fn link_saying(w: &World, url: &str, owner: &str, machine: String, token: String, info: agent_proto::MachineInfo) -> Home {
         let mut req = format!("{}/v1/code/agents/connect", url.replace("http://", "ws://")).into_client_request().unwrap();
         req.headers_mut().insert("authorization", format!("Bearer {token}").parse().unwrap());
         let (ws, _) = tokio_tungstenite::connect_async(req).await.unwrap();
         let (mut tx, mut rx) = ws.split();
-        let hello = DaemonFrame::Hello { protocol: agent_proto::PROTOCOL, info: hello_info(None) };
+        let hello = DaemonFrame::Hello { protocol: agent_proto::PROTOCOL, info };
         tx.send(Message::text(serde_json::to_string(&hello).unwrap())).await.unwrap();
         let (out, mut outq) = mpsc::unbounded_channel::<DaemonFrame>();
         let commands = Arc::new(Mutex::new(Vec::new()));
@@ -1421,6 +1426,82 @@ async fn a_bots_sandbox_is_identified_by_its_machine() {
     assert_eq!((b["home"]["id"].as_str(), b["home_online"].as_bool()), (Some(home.machine.as_str()), Some(false)), "{b}");
     let (_, public) = w.as_person("ana", "GET", "/v1/code/owners/acme/bots/rev", None).await;
     assert!(public["home"]["kind"] == "sandbox" && public["home"].get("id").is_none());
+}
+
+/// A daemon's hello names what it does (`features`); an older one takes `bot.start` and drops what
+/// it doesn't know. So a turn never sends roll's platform to a home that didn't name it (bots.md
+/// §5.14, "An older home"): its own sandbox moves to the server's current image while nothing runs
+/// on it, the turn held as "Updating…", and starts with the platform once the new daemon says it
+/// has it; with no newer image, or on a person's machine, it runs without and its prompt says the
+/// one line to pass on.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_older_home_is_brought_up_to_date_before_its_turn() {
+    use code_control::agents::sandbox::{BackendConfig, ExternalBackend};
+    use std::time::Duration;
+
+    let instances = Arc::new(Instances::default());
+    let w = world_in(common::app_with(|c| {
+        c.admin_token = A.map(String::from);
+        c.sandboxes.backend = Some(BackendConfig::External(ExternalBackend(instances.clone())));
+        c.sandboxes.reconcile_every = Duration::from_millis(100);
+    })).await;
+    w.a.code.start_sandboxes();
+    w.a.code.automations.set_tick(Duration::from_millis(50));
+    let p = Arc::new(Platform::default());
+    w.a.code.set_platform(p.clone());
+    let url = w.a.serve().await;
+    let older = || agent_proto::MachineInfo { features: vec![], ..hello_info(None) };
+    let has_platform = |c: &(String, Command)| matches!(&c.1, Command::BotStart { more_mcp, .. } if more_mcp.iter().any(|m| m.name == "platform"));
+
+    // Its own sandbox, on an image as old as the server's: nothing to move to, so it runs without.
+    let (chat, first) = w.say("ana", "Make a Redis for the shop", "old-1").await;
+    let env = tokio::time::timeout(PATIENCE, async {
+        loop {
+            if let Some((_, env, _)) = instances.0.lock().values().next() {
+                break env.clone();
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+    }).await.unwrap();
+    let home = Home::link_saying(&w, &url, "acme", env["ROLL_AGENT_MACHINE"].clone(), env["ROLL_AGENT_TOKEN"].clone(), older()).await;
+    let start = home.nth("bot.start", 1).await;
+    let (_, _, prompt, _, turn_token) = started(&start);
+    assert!(!has_platform(&start) && matches!(start.1, Command::BotStart { runtime_mode: None, .. }), "an older daemon would drop them: {:?}", start.1);
+    assert!(!prompt.contains("## roll's platform"), "{prompt}");
+    assert!(prompt.contains("@rev's sandbox runs an older roll without roll's platform tools (databases, Redis, storage and the rest) and full access on its own sandbox, and roll has no newer sandbox image for it yet."), "{prompt}");
+    assert_eq!(w.report(&chat, &turn_token, json!({ "status": "done", "summary": "No platform here yet." })).await, StatusCode::NO_CONTENT);
+    home.finish("thr_bot1", 1, "completed");
+    w.turn_until("ana", &first, "answered", |t| t["state"] == "done").await;
+
+    // A newer image: the idle sandbox moves to it before the next turn, which waits for it.
+    instances.1.store(1, Ordering::Relaxed);
+    let (_, second) = w.say("ana", "And now?", "old-2").await;
+    let held = w.turn_until("ana", &second, "held while its sandbox updates", |t| t["state"] == "held").await;
+    assert_eq!((held["reason"].as_str(), held["reason_text"].as_str()), (Some("home_updating"), Some("Updating @rev's sandbox to roll's current version. The turn starts once it's back.")), "{held}");
+    assert_eq!(instances.0.lock().values().next().unwrap().2, "image-v2", "moved to the current image");
+    assert_eq!(home.sent("bot.start").len(), 1, "nothing sent to the old daemon meanwhile");
+    // Its daemon on the new image names the features (as a restarted one's hello would), and the
+    // turn carries them.
+    let _ = home.out.send(DaemonFrame::Hello { protocol: agent_proto::PROTOCOL, info: hello_info(None) });
+    let start = home.nth("bot.start", 2).await;
+    let (_, _, prompt, _, turn_token) = started(&start);
+    assert!(has_platform(&start) && prompt.contains("## roll's platform") && !prompt.contains("## Not on your home"), "{prompt}");
+    assert!(matches!(start.1, Command::BotStart { runtime_mode: Some(RuntimeMode::FullAccess), .. }));
+    assert_eq!(w.report(&chat, &turn_token, json!({ "status": "done", "summary": "Platform's here." })).await, StatusCode::NO_CONTENT);
+    home.finish("thr_bot1", 2, "completed");
+    w.turn_until("ana", &second, "answered", |t| t["state"] == "done").await;
+
+    // A person's machine is theirs to update: one line says what to run there.
+    let theirs = Home::connect(&w, &url, "acme").await;
+    theirs.away(&w).await;
+    let theirs = Home::link_saying(&w, &url, "acme", theirs.machine.clone(), theirs.token.clone(), older()).await;
+    let (s, v) = w.a.req("PATCH", "/v1/code/agents/acme/bots/rev", Some(json!({ "home": { "kind": "machine", "id": theirs.machine } })), A).await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    w.say("ana", "Make a Redis", "old-3").await;
+    let start = theirs.nth("bot.start", 1).await;
+    let (_, _, prompt, _, _) = started(&start);
+    assert!(!has_platform(&start), "{:?}", start.1);
+    assert!(prompt.contains("acme-box, @rev's home, runs an older roll without roll's platform tools (databases, Redis, storage and the rest): update roll there and run `roll agent up` again."), "{prompt}");
 }
 
 /// A bot sees its own admin's sandboxes while they chat. Only that person can commit a precise

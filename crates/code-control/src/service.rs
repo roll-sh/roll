@@ -454,6 +454,8 @@ impl Code {
             default_branch,
             land_policy: LandPolicy::PostMerge,
             required_checks: Vec::new(),
+            land_methods: vec!["rebase".into(), "squash".into()],
+            default_land_method: "rebase".into(),
             github: github.as_ref().map(|g| serde_json::to_value(&g.link).unwrap_or_default()),
             remote: host.as_ref().map(|h| serde_json::to_value(&h.remote).unwrap_or_default()),
             import: (github.is_some() || host.is_some()).then(|| json!({ "state": "importing", "commits": 0, "total": null, "error": null })),
@@ -520,6 +522,25 @@ impl Code {
         }
         if let Some(p) = s("land_policy") {
             r.land_policy = LandPolicy::parse(p).ok_or_else(|| Error::Invalid("land_policy must be post_merge or queue".into()))?;
+        }
+        // How its pull requests may land (GitHub's "Allow squash merging"…), and which by default.
+        if let Some(m) = patch.get("land_methods") {
+            let list: Vec<String> = serde_json::from_value(m.clone()).map_err(|_| Error::Invalid("land_methods is a list: rebase, squash".into()))?;
+            let mut methods: Vec<String> = crate::squash::METHODS.iter().filter(|x| list.iter().any(|l| l == *x)).map(|x| x.to_string()).collect();
+            if methods.is_empty() || list.iter().any(|l| !crate::squash::METHODS.contains(&l.as_str())) {
+                return Err(Error::Invalid("land_methods is rebase, squash or both".into()));
+            }
+            methods.dedup();
+            r.land_methods = methods;
+        }
+        if let Some(d) = s("default_land_method") {
+            r.default_land_method = d.to_string();
+        } else if !r.land_methods.contains(&r.default_land_method) {
+            // The default went with its method: the one left.
+            r.default_land_method = r.land_methods[0].clone();
+        }
+        if !r.land_methods.contains(&r.default_land_method) {
+            return Err(Error::Invalid(format!("default_land_method is one of land_methods ({})", r.land_methods.join(", "))));
         }
         if let Some(c) = patch.get("required_checks") {
             let list: Vec<String> = serde_json::from_value(c.clone()).map_err(|_| Error::Invalid("required_checks must be a list of names".into()))?;
@@ -636,6 +657,8 @@ impl Code {
             updated_at: r.updated_at,
             land_policy: r.land_policy,
             required_checks: r.required_checks.clone(),
+            land_methods: r.land_methods.clone(),
+            default_land_method: r.default_land_method.clone(),
             clone_url: self.clone_url(r),
             web_url: self.web_url(r),
             github: r.github.clone(),
@@ -853,6 +876,8 @@ impl Code {
             Some(id) => crate::bots::ways::work_person(self.db.sql(), id, Some(&r.owner_id))?,
             None => None,
         };
+        // How it lands: its own choice while the repo allows it, else the repo's default.
+        c.land_method = Some(Self::land_method_of(&r, &c));
         Ok(c)
     }
 
