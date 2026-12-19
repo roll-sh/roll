@@ -124,6 +124,9 @@ pub struct Prepared {
 struct PlanUses {
     generic: u64,
     custom: u64,
+    /// What its latest plan counted, a custom one (true) or the generic one: an execution
+    /// bound again takes it back (`Session::planned_again`).
+    counted: Option<bool>,
     cols: Option<Vec<DataType>>,
     /// The custom plans' costs, planning charged (total_custom_cost).
     custom_cost: f64,
@@ -2308,7 +2311,9 @@ impl Session {
                 let avg = plans.custom_cost / plans.custom as f64;
                 drop(plans);
                 if cost < avg {
-                    p.plans.lock().generic += 1;
+                    let mut plans = p.plans.lock();
+                    plans.generic += 1;
+                    plans.counted = Some(false);
                     return Ok((bq, false));
                 }
                 true
@@ -2327,6 +2332,7 @@ impl Session {
                 }
                 let mut plans = p.plans.lock();
                 plans.custom += 1;
+                plans.counted = Some(true);
                 match cost {
                     Some(c) => plans.custom_cost += c,
                     None => plans.uncosted.push((bq.clone(), params.to_vec())),
@@ -2356,6 +2362,7 @@ impl Session {
             });
             let mut plans = p.plans.lock();
             plans.custom += 1;
+            plans.counted = Some(true);
             plans.custom_cost += first.unwrap_or(0.0) + cost.unwrap_or(0.0);
             if cost.is_none() {
                 plans.first_custom = Some((bq.clone(), params.to_vec(), version));
@@ -2368,8 +2375,33 @@ impl Session {
             return Ok((bq, true));
         }
         let bq = self.bound(p, stmt, params)?;
-        p.plans.lock().generic += 1;
+        let mut plans = p.plans.lock();
+        plans.generic += 1;
+        plans.counted = Some(false);
+        drop(plans);
         Ok((bq, false))
+    }
+
+    /// `planned` for an execution that has a plan already, bound under a catalog its locks
+    /// then found changed (another transaction's DDL, committed while it waited for them or
+    /// since its statement began): the execution is bound again and counted once.
+    /// PostgreSQL's GetCachedPlan counts an execution's plan once, after
+    /// RevalidateCachedQuery has taken the locks and analyzed again whatever it found. So
+    /// the earlier plan's count is taken back before this one is chosen: counted twice, a
+    /// fifth execution chose with five custom plans behind it and could take the generic
+    /// plan where PostgreSQL makes its fifth custom one (regress's plancache beside other
+    /// sessions' DDL: generic_plans 2 for 1). The earlier custom plan's cost stays in the
+    /// total.
+    fn planned_again(&mut self, p: &Prepared, stmt: &Node, params: &[Value]) -> Result<Arc<BoundQuery>> {
+        {
+            let mut plans = p.plans.lock();
+            match plans.counted.take() {
+                Some(true) => plans.custom = plans.custom.saturating_sub(1),
+                Some(false) => plans.generic = plans.generic.saturating_sub(1),
+                None => {}
+            }
+        }
+        Ok(self.planned(p, stmt, params)?.0)
     }
 
     /// cached_plan_cost (`plan_cost_estimate`).
@@ -2501,7 +2533,7 @@ impl Session {
                     if version(self) == before {
                         break;
                     }
-                    bq = self.planned(p, own(p)?, given)?.0;
+                    bq = self.planned_again(p, own(p)?, given)?;
                     lit_vals.clear();
                 }
                 if timed {
@@ -2642,7 +2674,7 @@ impl Session {
                 if streams {
                     self.row_sink = sink;
                 }
-                bq = self.planned(p, own(p)?, given)?.0;
+                bq = self.planned_again(p, own(p)?, given)?;
                 lit_vals.clear();
                 fused = false;
                 continue;

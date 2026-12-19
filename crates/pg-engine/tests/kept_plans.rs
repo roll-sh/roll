@@ -636,6 +636,70 @@ fn restarted_trees_follow_another_sessions_ddl() {
     assert_eq!(one(&mut a, "SELECT bal FROM acc WHERE id = 5"), Some(Value::Int8(5)));
 }
 
+/// An execution bound again counts its plan once (`Session::planned_again`), as PostgreSQL's
+/// GetCachedPlan does: a prepared statement that waits for its table's lock while another
+/// transaction changes the table is bound under the catalog it finds when it has the lock.
+/// Counted at both bindings, the fifth execution was a sixth plan: it chose with five custom
+/// plans behind it, took the generic one, and pg_prepared_statements read 1 and 5 where
+/// PostgreSQL reads 0 and 5 (regress's plancache beside other sessions' DDL). The generic
+/// plan's count the same way.
+#[test]
+fn an_execution_bound_again_counts_one_plan() {
+    use pg_engine::session::{Session, state::SessionState};
+    let dir = tempfile::tempdir().unwrap();
+    let mut a = engine_session(open_store(dir.path()), "kept");
+    a.query("CREATE TABLE pc (id int PRIMARY KEY, c int)").unwrap();
+    a.query("INSERT INTO pc SELECT g, CASE WHEN g <= 1000 THEN 1 ELSE 2 END FROM generate_series(1, 1001) g").unwrap();
+    a.query("CREATE INDEX pc_c ON pc (c)").unwrap();
+    a.query("ANALYZE pc").unwrap();
+    a.query("PREPARE q (int) AS SELECT count(*) FROM pc WHERE c = $1").unwrap();
+    let counts = |s: &mut Session| {
+        let r = s.query("SELECT generic_plans, custom_plans FROM pg_prepared_statements WHERE name = 'q'").unwrap();
+        let row = &r.last().unwrap().rows[0];
+        (row[0].clone(), row[1].clone())
+    };
+    // `a` runs `sql` while another transaction, which has changed the table, holds its lock,
+    // and commits once `a` waits for it.
+    let mut step = 0;
+    let mut waits = |a: &mut Session, sql: &str| {
+        step += 1;
+        let (db, cluster, ddl) = (a.state.db.clone(), a.state.cluster.clone(), format!("ALTER TABLE pc ADD COLUMN z{step} int"));
+        let (locked, is_locked) = std::sync::mpsc::channel();
+        let other = std::thread::spawn(move || {
+            let mut b = Session::new(SessionState::new(db, cluster, "postgres", 4250));
+            b.query("BEGIN").unwrap();
+            b.query(&ddl).unwrap();
+            locked.send(()).unwrap();
+            let until = std::time::Instant::now() + std::time::Duration::from_secs(60);
+            while one(&mut b, "SELECT count(*) FROM pg_locks WHERE NOT granted") != Some(Value::Int8(1)) {
+                assert!(std::time::Instant::now() < until, "the statement never waited for the lock");
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+            b.query("COMMIT").unwrap();
+        });
+        is_locked.recv().unwrap();
+        let r = a.query(sql).map(|_| ()).map_err(|e| e.message.clone());
+        other.join().unwrap();
+        r
+    };
+    // Four custom plans, the fourth bound twice.
+    for _ in 0..3 {
+        a.query("EXECUTE q(1)").unwrap();
+    }
+    waits(&mut a, "EXECUTE q(1)").unwrap();
+    assert_eq!(counts(&mut a), (Value::Int8(0), Value::Int8(4)));
+    // The fifth, bound twice, is the fifth custom plan: not a sixth plan's choice.
+    waits(&mut a, "EXECUTE q(1)").unwrap();
+    assert_eq!(counts(&mut a), (Value::Int8(0), Value::Int8(5)));
+    // A generic plan bound twice.
+    a.query("SET plan_cache_mode = force_generic_plan").unwrap();
+    waits(&mut a, "EXECUTE q(1)").unwrap();
+    assert_eq!(counts(&mut a), (Value::Int8(1), Value::Int8(5)));
+    a.query("EXECUTE q(2)").unwrap();
+    assert_eq!(counts(&mut a), (Value::Int8(2), Value::Int8(5)));
+    assert_eq!(one(&mut a, "SELECT count(*) FROM pc WHERE c = 1"), Some(Value::Int8(1000)));
+}
+
 /// The unnamed portal (`session::Portals`' slot): each Bind replaces it, a named portal stays
 /// beside it until a Close ends it.
 #[test]

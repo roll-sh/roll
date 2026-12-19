@@ -45974,6 +45974,26 @@ CPU weight 30).
   slow (checked 5,171 s, the autovacuum binary 559 s); the retry path (`autovacuum_retry`, the
   launcher woken when the worker ends) shows no lost wake-up.
 
+**An execution bound again counts its plan once** (cand/a363-32; the grouped regress's first
+flake line, plancache:89, 91 and 95 in gate 20261219-210406, the second pass clean).
+pg_prepared_statements read generic_plans 2 where 18.6 reads 1 after the statement's fifth
+execution. `Session::run_query` binds a statement again when its locks find another catalog
+than it was bound under (another transaction's DDL, committed while it waited for them or
+since its statement began: beside 19 other files' sessions that is common), through
+`planned`, which counted the plan a second time. So the execution was two plans, and the one
+that should have been the fifth custom plan chose with five behind it, compared costs and
+took the generic plan. PostgreSQL's GetCachedPlan counts an execution once, after
+RevalidateCachedQuery has the locks. `Session::planned_again` takes the earlier count back
+(`PlanUses::counted`: what the statement's latest plan counted) before it chooses and counts
+again; the earlier custom plan's cost stays in total_custom_cost (one plan's cost too many in
+the average, once). tests/kept_plans.rs `an_execution_bound_again_counts_one_plan`: an
+EXECUTE that waits for its table's lock while another session's ALTER TABLE holds it, as its
+fourth and fifth execution and under force_generic_plan: 0 and 4, 0 and 5, 1 and 5, 2 and 5,
+which is what 18.6 reads for the same steps (two psql sessions on a private reference, each
+EXECUTE 2.5 s in the lock's queue). Without the fix the test reads 0 and 5 at its first
+check. Left: a portal bound for one statement and run after another statement's plan was
+counted is found by the statement, so that is right; EXPLAIN EXECUTE has no second binding.
+
 **regress as pg_regress runs it** (cand/a363-17, an opt-in, not the gate's). `PGREGRESS_GROUPS=1`
 runs each `test:` line's files side by side on both servers. One run beside the schedule's
 order, same build: 265 s against 466 s, and 1,283 units newly differing in 38 files
