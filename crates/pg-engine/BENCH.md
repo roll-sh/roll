@@ -9688,6 +9688,40 @@ read's path but its projection's open.
 
 `tools/crash-binary.py` on n11 (seed 1, 7 rounds): ok.
 
+## Numerics, N2 (2026-12-19, agent 362)
+
+`cand/a362-51` (HANDOFF, "Numerics, N2"). Dist builds on `7be86cb527` (origin `659f70827d` with `cand/a362-50`, as it then landed): n96 the base, n98 N2; M user instructions a statement, 1,000,000 rows, workers off, a fresh server an arm, B N N B; no measurement overlapped a train.
+
+| statement | work_mem | n96 | n98 | |
+|---|---|---|---|---|
+| `SELECT m FROM a361n_t ORDER BY 1 OFFSET 999999` (one numeric column, 40 values) | 4MB | 4,819.3, 4,819.2 | 3,589.8, 3,589.9 | -25.51% |
+| `SELECT m FROM a361n_t ORDER BY 1 OFFSET 999999` (one numeric column, 40 values) | 256MB | 3,450.3, 3,450.2 | 2,567.8, 2,567.8 | -25.58% |
+| `SELECT n FROM a361n_t ORDER BY 1 OFFSET 999999` (1M values) | 4MB | 3,938.2, 3,937.3 | 2,690.7, 2,690.7 | -31.67% |
+| `SELECT n FROM a361n_t ORDER BY 1 OFFSET 999999` (1M values) | 256MB | 2,509.9, 2,509.8 | 1,548.9, 1,548.9 | -38.29% |
+| `SELECT id, m FROM a361n_t ORDER BY m, id OFFSET 999999` (a key that doesn't pack) | 4MB | 6,156.7, 6,154.5 | 6,156.2, 6,156.2 | +0.01% |
+| `SELECT id, m FROM a361n_t ORDER BY m, id OFFSET 999999` (a key that doesn't pack) | 256MB | 4,229.1, 4,229.0 | 4,230.2, 4,230.2 | +0.03% |
+| `SELECT * FROM a361n_t ORDER BY id OFFSET 999999` (whole rows, int key) | 4MB | 2,821.7, 2,821.7 | 2,821.5, 2,821.7 | -0.00% |
+| `SELECT * FROM a361n_t ORDER BY id OFFSET 999999` (whole rows, int key) | 256MB | 1,545.1, 1,545.0 | 1,545.1, 1,545.0 | +0.00% |
+| `SELECT id, r FROM sw ORDER BY r, id OFFSET 999999` (two of twelve columns) | 4MB | 3,038.2, 3,038.4 | 2,501.3, 2,501.6 | -17.67% |
+| `SELECT id, r FROM sw ORDER BY r, id OFFSET 999999` (two of twelve columns) | 256MB | 2,213.5, 2,213.5 | 1,838.9, 1,838.8 | -16.92% |
+| `SELECT id, k, r FROM s32 ORDER BY r, id OFFSET 999999` | 4MB | 2,345.5, 2,345.5 | 2,345.5, 2,345.5 | -0.00% |
+| `SELECT id, k, r FROM s32 ORDER BY r, id OFFSET 999999` | 256MB | 1,637.9, 1,637.9 | 1,637.9, 1,638.0 | +0.00% |
+| `SELECT id, k, r FROM s32 ORDER BY id OFFSET 999999` | 4MB | 2,155.4, 2,155.4 | 2,155.4, 2,155.5 | +0.00% |
+| `SELECT id, k, r FROM s32 ORDER BY id OFFSET 999999` | 256MB | 1,561.9, 1,561.9 | 1,561.9, 1,561.9 | -0.00% |
+| `SELECT id FROM s32 UNION SELECT id FROM s40 ORDER BY 1` | 4MB | 6,349.5, 6,343.5 | 6,350.9, 6,340.2 | -0.01% |
+| `SELECT id FROM s32 UNION SELECT id FROM s40 ORDER BY 1` | 256MB | 3,966.2, 3,966.6 | 3,966.1, 3,966.7 | +0.00% |
+| `SELECT id, k FROM s32 UNION SELECT id, k FROM s40 ORDER BY 1, 2` | 4MB | 7,756.4, 7,756.6 | 7,755.4, 7,774.9 | +0.11% |
+| `SELECT id, k FROM s32 UNION SELECT id, k FROM s40 ORDER BY 1, 2` | 256MB | 4,720.0, 4,699.9 | 4,717.0, 4,699.5 | -0.04% |
+| `SELECT m … UNION SELECT m + 20 … ORDER BY 1` | 4MB | 12,577.6, 12,577.7 | 12,584.1, 12,576.6 | +0.02% |
+| `SELECT m … UNION SELECT m + 20 … ORDER BY 1` | 256MB | 9,857.6, 9,855.4 | 9,855.3, 9,857.6 | -0.00% |
+| `SELECT n … UNION SELECT n … ORDER BY 1` (1M values) | 4MB | 8,160.2, 8,160.8 | 8,160.8, 8,160.0 | -0.00% |
+| `SELECT n … UNION SELECT n … ORDER BY 1` (1M values) | 256MB | 6,418.4, 6,417.0 | 6,416.9, 6,418.3 | -0.00% |
+
+Peak memory (anon + shmem of the server's cgroup, MB) over the one-column sort of `m` at 256MB, no EXPLAIN ANALYZE run in the arm: n96 340.6, 313.1; n98 244.7, 243.5.
+TPC-H's 22 (SF1, two runs a query an arm, B N N B): +0.039% in all, every query's hash equal, no query past 0.2%.
+The sorted UNION of two columns at 4MB reads 7,756 or 7,775 M in either arm (two levels, as in the hold before: n96 7,756.6 and 7,778.6).
+EXPLAIN ANALYZE wraps every node (`InstrNode`), and a wrapped node hands nothing on as stored: under it these sorts hold values, in both arms. Its Memory and Disk are held equal to the stored path's by `storedrow`'s unit tests, not by these cells.
+
 ## Sorts under an OFFSET, a computed datum's header, IS DISTINCT FROM in the kernel (2026-12-19, agent 362)
 
 `cand/a362-50` (HANDOFF, the section of the same name). Dist builds on origin `fa06709cce`: n92 its parent (N1 as first built: the candidate's own commits are the only difference), n90 the candidate; M user instructions a statement, 1,000,000 rows, workers off, a fresh server an arm, B N N B; no measurement overlapped a train.
