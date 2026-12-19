@@ -128,7 +128,8 @@ impl Code {
 
     /// Whether a person is here themselves: their signed-in session, or the operator's own token.
     /// Never a token of any kind (a scoped or OAuth grant, an owner's, an agent's), which anything
-    /// holding it, or an agent that read outsiders' words, can use.
+    /// holding it, or an agent that read outsiders' words, can use, and never a call through roll's
+    /// MCP server, on a session or the operator's token too ([`crate::api::Via::McpServer`]).
     pub(crate) fn in_person(caller: &Caller, via: crate::api::Via) -> bool {
         use crate::api::Via;
         matches!((caller, via), (Caller::Owner { bot: None, .. } | Caller::Admin, Via::Session) | (Caller::Admin, Via::Bearer))

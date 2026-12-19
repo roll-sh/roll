@@ -467,7 +467,13 @@ async fn forward(c: &Control, name: &str, method: Method, path: &str, headers: &
         r = r.header(k, v);
     }
     let mut req = r.body(Body::from(body)).ok()?;
-    // The owner decides and records it as this caller's, from the address they came from.
+    // What `Cluster::forward` carries for the request this node took: the owner takes the gate's
+    // decision here (an MCP-only grant's tool call isn't refused there, nor a person asked twice)
+    // and keeps it a call through roll's MCP server.
+    if let Some(carried) = crate::audit::carried() {
+        req.extensions_mut().extend(carried);
+    }
+    // The owner records it as this caller's, from the address they came from.
     if let Some(ip) = crate::audit::address() {
         req.extensions_mut().insert(roll_cluster::ClientAddr(ip.to_string()));
     }

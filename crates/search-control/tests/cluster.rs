@@ -139,6 +139,10 @@ async fn node_full(id: &str, leases: &MemoryStore, objects: &search_store::Objec
 /// `x-test-from` (the connection's peer here); the person from `x-test-as` (a header, as the
 /// session cookie the real gate resolves is: an admin, who sees the operator's clusters); and
 /// where products' events go (`roll_auth::AuditTo`). A request with no address is roll's own.
+/// `x-test-connector` names an MCP-only grant (an OAuth connector's `rlo_`): on the node that took
+/// it, roll's MCP server's call, decided for that grant; on a node a forward reaches, taken only as
+/// decided for it by the node that sent it (roll-access's `mcp_only`) and still a call through
+/// roll's MCP server (what roll secrets and `session_only` read there), else 401.
 async fn gate(axum::extract::State(events): axum::extract::State<Arc<Events>>, mut req: axum::extract::Request, next: axum::middleware::Next) -> axum::response::Response {
     let ip = match req.extensions().get::<roll_cluster::Forwarded>() {
         Some(f) => f.client.as_deref().and_then(|c| c.parse().ok()),
@@ -150,6 +154,17 @@ async fn gate(axum::extract::State(events): axum::extract::State<Arc<Events>>, m
     if let Some(who) = req.headers().get("x-test-as").and_then(|v| v.to_str().ok()).map(str::to_string) {
         req.extensions_mut().insert(roll_auth::Operator);
         req.extensions_mut().insert(roll_auth::SignedIn { user: format!("usr_{who}"), handle: who, admin: true, code_owner: None, fresh_until: 0, session: "ses_test".into() });
+    }
+    if let Some(grant) = req.headers().get("x-test-connector").and_then(|v| v.to_str().ok()).map(str::to_string) {
+        match req.extensions().get::<roll_cluster::Forwarded>() {
+            None => {
+                let call = roll_auth::mcp::McpCall { tool: "search_create_cluster".into(), args: Arc::new(json!({})), ip: None, elicits: false, client: None, connection: None, quiet: false, unattended: false, egress: false };
+                req.extensions_mut().insert(call);
+                req.extensions_mut().insert(roll_cluster::Decided(grant));
+            }
+            Some(f) if f.decided.as_deref() == Some(grant.as_str()) && roll_auth::mcp::through_mcp_server(req.extensions()) => {}
+            Some(_) => return axum::response::IntoResponse::into_response((axum::http::StatusCode::UNAUTHORIZED, "this token is for roll's MCP server only")),
+        }
     }
     req.extensions_mut().insert(roll_auth::AuditTo::new(events));
     next.run(req).await
@@ -422,6 +437,12 @@ async fn a_forward_carries_the_clients_address_to_the_owner() {
     rows.sort_by(|a, b| a.1.cmp(&b.1));
     let row = |ip: &str, outcome| (Some("usr_ana".to_string()), Some(ip.to_string()), "cluster.console.request".to_string(), Some(vault.to_string()), Some("/v1/search/clusters/{id}/request".to_string()), outcome);
     assert_eq!(rows, [row("198.51.100.1", roll_auth::EventOutcome::Refused), row("203.0.113.5", roll_auth::EventOutcome::Done)]);
+    // A connector's tool call (an MCP-only grant) branching vault through the other node: search's
+    // own forward to the parent's owner carries the gate's decision and the MCP mark, so the owner
+    // takes it.
+    let branch = http.post(format!("{}/v1/search/clusters", other.api)).header("x-test-from", "203.0.113.5").header("x-test-connector", "tok_conn").json(&json!({"name": "vault-pv", "parent": "vault"}));
+    let r = branch.send().await.unwrap();
+    assert_eq!(r.status(), 200, "{}", r.text().await.unwrap());
 
     // The internal route takes only signed forwards: a client can't name its own address there,
     // nor reach an open cluster unsigned.

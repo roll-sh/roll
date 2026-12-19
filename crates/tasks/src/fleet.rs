@@ -598,14 +598,20 @@ fn fresh(req: Request, uri: Uri) -> Request {
     if let Some(f) = parts.extensions.get::<Forwarded>() {
         out.extensions_mut().insert(f.clone());
     }
+    // What a forward to the leader carries (`roll_cluster::carry`, as `Cluster::forward` reads it
+    // off the request it's given): this node's gate decision, the client's address, and whether it
+    // came through roll's MCP server. The leader's gate takes the decision rather than deciding a
+    // hop again (an MCP-only grant isn't refused there, a person isn't asked twice), and roll
+    // secrets and `session_only` routes there see an MCP call as one.
+    roll_cluster::carry(&parts.extensions, out.extensions_mut());
     // This node's gate found the operator: their token, or a signed-in admin's session (on a hop,
     // the leader's gate finds it again from the cookie that travels). Dropped here, an admin's
     // session got the tenants' 401 and the dashboard sent them to sign in again, and again.
     if parts.extensions.get::<roll_auth::Operator>().is_some() {
         out.extensions_mut().insert(roll_auth::Operator);
     }
-    // What this node's gate decided for a grant (on a hop the leader's gate decides it again):
-    // a route that answers a credential asks it (`POST /v1/tasks/keys/rotate`).
+    // What this node's gate decided for a grant (on a hop the leader's gate finds it again): a
+    // route that answers a credential asks it (`POST /v1/tasks/keys/rotate`).
     if let Some(g) = parts.extensions.get::<roll_auth::Grant>() {
         out.extensions_mut().insert(g.clone());
     }
@@ -656,5 +662,24 @@ mod tests {
         assert_eq!(back.uri(), "/t/acme/v1/tasks/publish/https://x.example/a?b=1");
         assert!(!back.headers().contains_key(URI_HEADER));
         assert!(external(Request::new(Body::empty())).is_err());
+        // What the forward to the leader carries goes with it, as `Cluster::forward` reads it: the
+        // gate's decision, the client's address, and a call through roll's MCP server stays one
+        // (an agent's too), to the leader and on to the cell.
+        let call = roll_auth::mcp::McpCall { tool: "tasks_publish".into(), args: std::sync::Arc::new(serde_json::json!({})), ip: None, elicits: false, client: None, connection: None, quiet: false, unattended: false, egress: false };
+        for agent in [false, true] {
+            let mut req = Request::builder().method("POST").uri("/v1/tasks/publish/https://x.example/a").body(Body::empty()).unwrap();
+            req.extensions_mut().insert(call.clone());
+            if agent {
+                req.extensions_mut().insert(roll_auth::AgentCall);
+            }
+            req.extensions_mut().insert(roll_cluster::Decided("tok_a".into()));
+            req.extensions_mut().insert(roll_cluster::ClientAddr("203.0.113.5".into()));
+            let hop = internal(req).unwrap();
+            let back = external(hop).unwrap();
+            let ext = back.extensions();
+            let mark = if agent { roll_auth::mcp::HOP_AGENT } else { roll_auth::mcp::HOP_MCP };
+            assert_eq!(roll_auth::mcp::hop_mark(ext), Some(mark));
+            assert_eq!((ext.get::<roll_cluster::Decided>().map(|d| d.0.as_str()), ext.get::<roll_cluster::ClientAddr>().map(|c| c.0.as_str())), (Some("tok_a"), Some("203.0.113.5")));
+        }
     }
 }

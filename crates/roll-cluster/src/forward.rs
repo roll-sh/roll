@@ -88,6 +88,34 @@ impl Carry {
     fn signed(&self) -> Carried<'_> {
         Carried { client: self.client.as_deref(), decided: self.decided.as_deref(), acting: self.acting.as_deref(), mark: self.mark.as_deref(), mcp: self.mcp.as_deref() }
     }
+
+    /// Put back on a request, so that [`Carry::of`] it is this again.
+    fn onto(self, ext: &mut axum::http::Extensions) {
+        if let Some(c) = self.client {
+            ext.insert(ClientAddr(c));
+        }
+        if let Some(d) = self.decided {
+            ext.insert(Decided(d));
+        }
+        if let Some(a) = self.acting {
+            ext.insert(Acting(a));
+        }
+        if let Some(m) = self.mark {
+            ext.insert(Mark(m));
+        }
+        if let Some(via) = self.mcp {
+            roll_auth::mcp::from_hop(ext, &via);
+        }
+    }
+}
+
+/// What [`Cluster::forward`] carries past this node, read from `from` (the request this node took)
+/// and put on `to` (a request built afresh to forward in its place, as a product does that
+/// forwards from its handler): the client's address, the access decision, the grant roll acts for,
+/// roll's own caller's mark and whether it came through roll's MCP server. Without it the owner
+/// decides the request again as a plain one, and an MCP-only grant is refused there.
+pub fn carry(from: &axum::http::Extensions, to: &mut axum::http::Extensions) {
+    Carry::of(from).onto(to);
 }
 
 /// The client address to pass on when forwarding, if the application knows better than the TCP

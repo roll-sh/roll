@@ -739,7 +739,10 @@ approve its own lead's plan and set its budget aside). A chat button a person pr
 is their session (rolld's gate acts for them). Each route refuses a bot first with its own code,
 then any other token with `403 needs_session`, "… needs your signed-in session: <page>", after it
 found what it acts on (who can't see it still gets its 404): `Code::person_decides`, reading
-`api::Via`. rolld's gate refuses the same rows first (`session_only` in roll-access's catalogue,
+`api::Via`. A call through roll's MCP server (`/v1/mcp` or `/v1/code/mcp`, or either's on the
+repo's owner after a fleet's forward) is never the person, on their session or the operator's
+token too (`Via::McpServer`): an agent may be driving the open session. rolld's gate refuses the
+same rows first (`session_only` in roll-access's catalogue,
 docs/permissions.md). The emergency stops stay any writer's, tokens too: stopping is the safe
 direction.
 
@@ -2512,7 +2515,8 @@ Where the build differs from this design, both here and in `http-api.md`:
   Every turn it asks, at its firing or by Run now, keeps them too and its token starts with them
   as of the turn's own start, a fresh hour per run. While it keeps `untrusted`, its message is
   fenced as data (§7.8), not its maker's words. Its maker saving it in their signed-in session
-  clears them; a token's later change keeps them.
+  clears them; a token's later change keeps them, and so does their session's call through roll's
+  MCP server (§4.2: an agent may be driving the session; decided 2026-12-19, gap review 17).
 - A bot's turn hands the provider roll code's MCP server as `roll`, and a worker's (not a lead's)
   the daemon's orchestrator server as `agents` beside it when `agents_per_turn` isn't 0 (§5.13):
   it hands work to bots through roll code (§5.10, §5.11) and starts agents on its home through the

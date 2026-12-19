@@ -109,7 +109,7 @@ impl World {
 
     /// A request as `user`, signed in.
     async fn as_person(&self, user: &str, method: &str, path: &str, body: Option<Value>) -> (StatusCode, Value) {
-        self.request_as(user, method, path, body, None).await
+        self.request_as(user, method, path, body, axum::http::Extensions::new()).await
     }
 
     /// The same person acting through a scoped token accepted by rolld's gate, with the flow
@@ -119,10 +119,17 @@ impl World {
             id: format!("tok_{user}").into(), name: format!("{user}'s laptop").into(), kind: roll_auth::GrantKind::Token, scope: Default::default(),
             user: Some(format!("usr_{user}").into()), ask_otherwise: false, consented: false,
         };
-        self.request_as(user, method, path, Some(body), Some((grant, marks))).await
+        let mut ext = axum::http::Extensions::new();
+        ext.insert(grant);
+        if let Some(m) = marks {
+            ext.insert(m);
+        }
+        self.request_as(user, method, path, Some(body), ext).await
     }
 
-    async fn request_as(&self, user: &str, method: &str, path: &str, body: Option<Value>, grant: Option<(roll_auth::Grant, Option<roll_auth::mcp::FlowMarks>)>) -> (StatusCode, Value) {
+    /// A request as `user`, signed in, with what rolld put on it (`ext`: a grant, marks, a call
+    /// through roll's MCP server).
+    async fn request_as(&self, user: &str, method: &str, path: &str, body: Option<Value>, ext: axum::http::Extensions) -> (StatusCode, Value) {
         let mut req = axum::http::Request::builder()
             .method(method)
             .uri(path)
@@ -130,12 +137,7 @@ impl World {
             .body(axum::body::Body::from(body.map(|b| b.to_string()).unwrap_or_default()))
             .unwrap();
         req.extensions_mut().insert(roll_auth::SignedIn { user: format!("usr_{user}"), handle: user.into(), admin: false, code_owner: Some(self.ids[user].clone()), fresh_until: 0, session: format!("ses_{user}") });
-        if let Some((g, marks)) = grant {
-            req.extensions_mut().insert(g);
-            if let Some(m) = marks {
-                req.extensions_mut().insert(m);
-            }
-        }
+        req.extensions_mut().extend(ext);
         let r = self.a.send(req).await;
         let s = r.status();
         let bytes = axum::body::to_bytes(r.into_body(), 1 << 20).await.unwrap();
@@ -3182,7 +3184,7 @@ impl World {
 /// rights theirs (never more often than every 15 minutes; Run now with a key answers one turn);
 /// its runs aren't the owner's automations. Changed by a marked token, it keeps the marks for good:
 /// its turn after their hour starts marked, its words fenced as data, until its maker saves it in
-/// their session.
+/// their session (not their session's call through roll's MCP server, here or on a fleet's owner).
 /// When its maker can no longer change the bot, it turns itself off saying so and asks nothing.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_scheduled_ask_runs_unattended_within_its_makers_rights() {
@@ -3236,6 +3238,17 @@ async fn a_scheduled_ask_runs_unattended_within_its_makers_rights() {
         .query_row("SELECT m.untrusted_what, m.private_what FROM mcp_flow_marks m JOIN owner_tokens o ON o.hash = m.token_hash WHERE o.turn_id = ?", [turn.as_str()], |r| Ok((r.get(0)?, r.get(1)?)))
         .unwrap();
     assert_eq!((held.0.is_some(), held.1.as_deref()), (true, Some("code_read_file")), "{held:?}");
+    // Her session's call through roll's MCP server (an agent may be driving her open session), on
+    // the node that took it (`McpCall`: `/v1/mcp`'s or `/v1/code/mcp`'s) or on the repo's owner
+    // after a fleet's forward (`McpHop`), isn't her in person: it clears nothing.
+    let mut took = axum::http::Extensions::new();
+    took.insert(roll_auth::mcp::McpCall { tool: "code_edit_routine".into(), args: Arc::new(json!({})), ip: None, elicits: false, client: None, connection: None, quiet: false, unattended: false, egress: false });
+    let mut owner = axum::http::Extensions::new();
+    owner.insert(roll_auth::mcp::McpHop);
+    for ext in [took, owner] {
+        let (s, via_mcp) = w.request_as("ana", "PATCH", &format!("{path}/{id}"), Some(json!({ "message": "Summarise yesterday's changes." })), ext).await;
+        assert_eq!((s, via_mcp["flow_marks"]["private"].as_str()), (StatusCode::OK, Some("code_read_file")), "{via_mcp}");
+    }
     // Ana saves it herself, in her session: it keeps nothing.
     let (s, mine) = w.as_person("ana", "PATCH", &format!("{path}/{id}"), Some(json!({ "message": "Summarise yesterday's changes." }))).await;
     assert_eq!((s, mine["flow_marks"].clone()), (StatusCode::OK, Value::Null), "{mine}");
@@ -4553,7 +4566,9 @@ async fn a_persons_profile_is_theirs_alone() {
     };
     let id = mine["preferences"][0]["id"].as_str().unwrap();
     for (method, path, body) in [("POST", "/v1/code/me/profile".to_string(), json!({ "kind": "note", "text": "x" })), ("PATCH", format!("/v1/code/me/profile/{id}"), json!({ "text": "x" })), ("PUT", "/v1/code/me/profile/settings".to_string(), json!({ "other_bots": false }))] {
-        let (s, e) = w.request_as("ana", method, &path, Some(body), Some((grant.clone(), None))).await;
+        let mut ext = axum::http::Extensions::new();
+        ext.insert(grant.clone());
+        let (s, e) = w.request_as("ana", method, &path, Some(body), ext).await;
         assert_eq!((s, e["code"].as_str()), (StatusCode::FORBIDDEN, Some("needs_session")), "{method} {path}: {e}");
     }
     // Nobody else: another member, an org admin (as a person, and with the bot's route), the operator.
