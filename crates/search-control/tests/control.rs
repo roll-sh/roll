@@ -4429,6 +4429,40 @@ async fn keys_reach_only_what_they_were_given() {
             let v: Value = r.json().await.unwrap();
             assert_eq!(hits(&v), Some(want), "t={t}: {v}");
         }
+
+        // A loopback remote is the cluster's own indices: a derived key's filter and its parent's
+        // bound a read through it exactly as they bound the local one, and it reaches no index
+        // the key doesn't (a loopback is never a way around a key).
+        let nodes: Value = e.http.get(format!("{}/_nodes/_local", e.es)).basic_auth(&user, Some(&pw)).send().await.unwrap().json().await.unwrap();
+        let me = nodes["nodes"].as_object().unwrap().values().next().unwrap()["transport_address"].as_str().unwrap().to_string();
+        let r = e.http.put(format!("{}/_cluster/settings", e.es)).basic_auth(&user, Some(&pw)).json(&json!({"persistent": {"cluster.remote.me.seeds": [me]}})).send().await.unwrap();
+        assert_eq!(r.status().as_u16(), 200);
+        let by_index = e.post(&keys, json!({"name": "by-index", "indices": ["products"], "filter": {"term": {"public": true}}, "derivable": true})).await;
+        let narrowed = search_es::xpack::security::derived::sign(
+            by_index["signing_secret"].as_str().unwrap(),
+            &json!({"key": by_index["id"], "cluster": "spoof", "exp": exp, "filter": {"term": {"tenant.keyword": "acme"}}}).to_string(),
+        );
+        let read = |api: &'static str, index: &'static str| {
+            let req = e.http.post(format!("{}/{index}/{api}", e.es)).header("authorization", format!("ApiKey {narrowed}")).json(&json!({}));
+            async move {
+                let r = req.send().await.unwrap();
+                let status = r.status().as_u16();
+                (status, r.json::<Value>().await.unwrap_or(Value::Null))
+            }
+        };
+        let (s, v) = read("_search", "products").await;
+        assert_eq!((s, hits(&v)), (200, Some(vec!["1".to_string()])), "the derived key, locally: {v}");
+        let (s, v) = read("_search", "me:products").await;
+        assert_eq!((s, hits(&v)), (200, Some(vec!["1".to_string()])), "the derived key, through the loopback: {v}");
+        for api in ["_count", "_terms_enum", "_search?scroll=1m"] {
+            let (local, looped) = (read(api, "products").await, read(api, "me:products").await);
+            assert_eq!(local.0, looped.0, "{api}: {} and through the loopback {}", local.1, looped.1);
+            if api == "_count" && local.0 == 200 {
+                assert_eq!((local.1["count"].as_i64(), looped.1["count"].as_i64()), (Some(1), Some(1)), "{api}: {} {}", local.1, looped.1);
+            }
+            let (local, looped) = (read(api, "other").await, read(api, "me:other").await);
+            assert!(local.0 >= 400 && looped.0 >= 400, "{api} on an index the key doesn't reach: {} {} {} {}", local.0, local.1, looped.0, looped.1);
+        }
     }
 }
 
