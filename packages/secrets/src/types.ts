@@ -779,11 +779,19 @@ export type AcmeChange = { pre_authorize?: boolean; device_attest?: Partial<Devi
 /** A new binding and its HMAC key (base64url), shown this once. */
 export type NewAcmeKey = AcmeBinding & { key_id: string; hmac_key: string; directory: string };
 /** An EST enrolment binding on a CA: the HTTP Basic credentials a device enrols with (`names`: each takes every name under it; none: the CA's whole policy; `max_uses`: enrolments it makes, none: no cap; `renew_same_key`: a reenroll's CSR carries the key of the certificate it renews, which its signature proves the device holds; off, a new key with the password as the only proof). */
-export type EstBinding = { id: string; label: string; names: string[] | null; expires_at: number | null; max_uses: number | null; uses: number; created_at: number; created_by: string; revoked_at: number | null; revoked_by: string | null; used_at: number | null; renew_same_key: boolean; batch: string | null };
-/** A CA's EST bases (roll's and RFC 7030's `/.well-known/est/{ca}`) and its bindings (`GET …/cas/{id}/est`). */
-export type EstSettings = { base: string; well_known: string; bindings: EstBinding[]; total: number };
+export type EstBinding = { id: string; label: string; names: string[] | null; expires_at: number | null; max_uses: number | null; uses: number; created_at: number; created_by: string; revoked_at: number | null; revoked_by: string | null; used_at: number | null; renew_same_key: boolean; batch: string | null; client_cert: EstClientCert | null; client_issuers: string[] | null };
+/** Whether an enrolment needs (`required`) or checks when presented (`optional`) a device certificate from the binding's `client_issuer`, passed on by a TLS proxy the CA trusts. */
+export type EstClientCert = "optional" | "required";
+/** A TLS proxy a CA trusts to pass on a device's certificate: recognised by an HMAC with its secret (`hmac`) or by its address (`address`, only where nothing is in front of rolld); the certificate in `Roll-EST-Client-Cert` (`pem`) or Envoy's `X-Forwarded-Client-Cert` (`xfcc`). */
+export type EstProxy = { id: string; label: string; proof: "hmac" | "address"; header: "pem" | "xfcc"; addresses: string[] | null; created_at: number; created_by: string };
+/** `POST …/cas/{id}/est/proxies`. */
+export type NewEstProxy = { label?: string; proof?: "hmac" | "address"; header?: "pem" | "xfcc"; addresses?: string[] };
+/** A new proxy and, for `hmac`, its secret, shown this once. */
+export type NewEstProxyKey = EstProxy & { secret: string | null; proof_header: string | null; cert_header: string };
+/** A CA's EST bases (roll's and RFC 7030's `/.well-known/est/{ca}`), its bindings and its TLS proxies (`GET …/cas/{id}/est`). */
+export type EstSettings = { base: string; well_known: string; bindings: EstBinding[]; total: number; proxies: EstProxy[] };
 /** What a new EST binding is (`POST …/cas/{id}/est/bindings`): one enrolment unless `max_uses` (1–100,000) or `reusable` (no cap) says otherwise. */
-export type NewEstBinding = { label?: string; names?: string[]; days?: number; max_uses?: number; reusable?: boolean; renew_same_key?: boolean };
+export type NewEstBinding = { label?: string; names?: string[]; days?: number; max_uses?: number; reusable?: boolean; renew_same_key?: boolean; client_cert?: EstClientCert; client_issuer?: string };
 /** A new binding with its username (its id) and password, shown this once. */
 export type NewEstKey = EstBinding & { username: string; password: string; base: string };
 /** A project's SSH CA: the principals it signs for, and its public key for servers' TrustedUserCAKeys. */

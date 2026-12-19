@@ -5587,8 +5587,9 @@ a client that builds that path itself (libest's `estclient` takes only a host, a
   `GET …/cas/{id}/est` lists the newest 2,000 and the count of all (`total`). Give each device its
   own code with only its names and an end: the password is the whole proof.
 - **HTTP Basic** (RFC 7030 §3.2.3): the binding's id and password. roll.sh sits behind a CDN that
-  ends TLS, so a TLS client certificate never reaches rolld, and nothing here relies on one (nor on
-  §3.5's `tls-unique` binding). A wrong password counts against the binding, durably and on every
+  ends TLS, so a TLS client certificate never reaches rolld directly (nor does §3.5's `tls-unique`
+  binding); one reaches it only from a TLS proxy of yours that the CA trusts ("Behind your own TLS
+  proxy" below). A wrong password counts against the binding, durably and on every
   node: after 10 within 15 minutes, further wrong ones are answered 429 with `Retry-After` until
   those 15 minutes end. The right password still works then: it's 32 random bytes, so there's
   nothing to guess, and refusing it would let anyone who knows a binding's id lock its devices
@@ -5602,6 +5603,20 @@ a client that builds that path itself (libest's `estclient` takes only a host, a
   "est"`, `issued_by: "est:<binding>"`: the CA's list, revocation, its CRL and OCSP have it) and the
   audit row (`ca.est.enroll`, naming the binding and its maker); a binding revoked or spent
   meanwhile issues nothing.
+- **A device certificate to enrol** (RFC 7030 §3.3.2, 802.1AR's IDevID), per binding: made with
+  `client_cert: "required"` (or `"optional"`) and `client_issuer`, the PEM of the CA certificates
+  the device's certificate is from (a manufacturer's IDevID CA and its root: 1–10, each a CA that
+  signs certificates, valid when the binding is made; 64 KiB at most; `roll secrets cas est add
+  NAME --client-cert required --client-issuer FILE`). Off by default. Such a binding enrols only
+  with the binding's password and a device certificate a TLS proxy the CA trusts passed on, whose
+  chain reaches `client_issuer` (`optional`: a device that presents none enrols with the password
+  alone; one that presents one is checked). The chain is checked at enrolment with rustls-webpki,
+  as a TLS server would: signatures (no SHA-1), every certificate valid now, basic constraints and
+  path lengths, name constraints, the clientAuth extended usage where one is listed, and beyond
+  webpki every issuer a CA with `keyCertSign` and the device's key usage taking `digitalSignature`.
+  Envoy's `Chain=` may carry up to 4 certificates above the device's. The audit row names the
+  proxy and the certificate's serial and issuer. The binding's list shows the issuers' subjects
+  (`client_issuers`).
 - **Reenrolling** (`simplereenroll`) takes the binding too (its cap aside: a renewal takes no use)
   and renews a certificate that binding enrolled, still valid, unrevoked and not renewed before,
   with exactly the CSR's names (DNS names and IP addresses, sorted; roll writes the subject from
@@ -5609,7 +5624,13 @@ a client that builds that path itself (libest's `estclient` takes only a host, a
   binding's names again.
 - **Proof of the old key.** RFC 7030 proves it with TLS client authentication by the old
   certificate (§3.3.2), as EJBCA and step-ca require; roll.sh's CDN ends TLS, so that never reaches
-  rolld. No standard EST client proves the old key any other way: `fullcmc` (§4.3), a CMC request
+  rolld on its own. Through a TLS proxy the CA trusts it does ("Behind your own TLS proxy"): the
+  certificate the device presented is the one renewed, and it must be signed by this CA (its
+  current key, or a rekeyed root's older one while that lasts), valid now, enrolled over EST,
+  unrevoked, not renewed before and carrying the key roll issued it for, with exactly the CSR's
+  names. The handshake proved the old key, so the CSR may carry a new one whatever the binding's
+  `renew_same_key`, and no password is needed (HTTP Basic, if sent, must be that certificate's
+  binding's). Without a proxy: No standard EST client proves the old key any other way: `fullcmc` (§4.3), a CMC request
   the old key signs, isn't in libest, step-ca's clients or most devices, and roll invents no header.
   So a binding renews onto the **same key only** (`renew_same_key: true`, the default for a new
   binding): the reenroll's CSR must carry the public key of the certificate it renews (roll keeps a
@@ -5641,6 +5662,91 @@ a client that builds that path itself (libest's `estclient` takes only a host, a
   EST) valid at once; revoked ones don't count, so renewals that revoke can't stop every team's
   signing on the CA. Nor do those devices got through the CA's inventory: they count against it,
   two a device (ACME's "The inventory").
+- **Behind your own TLS proxy.** A proxy of yours (nginx, Envoy, HAProxy, F5) ends the devices'
+  mutual TLS and passes the verified certificate on, as EJBCA's and step-ca's deployments behind a
+  load balancer do. A CA trusts a proxy an admin registers on it (`POST …/cas/{id}/est/proxies
+  {label?, proof?, header?, addresses?}`, audited as `ca.est.proxy.add`; `roll secrets cas est proxy
+  add NAME [--label L] [--header pem|xfcc] [--from ADDRESS…]`; 20 a CA; `DELETE
+  …/est/proxies/{proxy}`, `roll secrets cas est proxy rm NAME ID`; listed in `GET …/cas/{id}/est`),
+  and only while its maker is an admin of the project. The certificate comes in `Roll-EST-Client-Cert`
+  (`header: "pem"`, the default: URL-encoded PEM, nginx's `$ssl_client_escaped_cert`) or Envoy's
+  `X-Forwarded-Client-Cert` (`header: "xfcc"`: one element, its `Cert=` and `Chain=`), 32 KiB at
+  most. The proxy is recognised by:
+  - **An HMAC** (`proof: "hmac"`, the default): a secret (32 random bytes, base64url; shown once,
+    kept sealed with the project's data key, never in a log, an error or an audit row) keys an
+    HMAC-SHA256 the proxy sends in `Roll-EST-Proxy: id=<proxy>, t=<unix seconds>, n=<nonce>,
+    sig=<hex>`, over these lines joined by `\n`: `roll-est-proxy-v1`, the method, the CA and the
+    operation (`<ca>/simpleenroll`: the path's last two segments, the same at every base and behind
+    any prefix), `t`, `n` (8–128 of `A-Z a-z 0-9 - _ .`; nginx's `$request_id`), and the certificate
+    header's value exactly as sent (empty when the device presented none). `t` must be within 5
+    minutes of roll's clock, and a proof is taken once (its nonce is kept 10 minutes): a copy of a
+    request, a CDN's or a log's, proves nothing more, and a header can't be moved onto another
+    certificate.
+  - **Its address** (`proof: "address"`, `addresses`: 1–8 IP addresses or networks no wider than an
+    IPv4 /24 or an IPv6 /64): the TCP connection's own source address, never X-Forwarded-For. Only
+    where nothing is in front of rolld: where rolld trusts X-Forwarded-For
+    (`--code-trust-forwarded-for`: a CDN or load balancer, as on roll.sh), an address proves
+    nothing, so such a proxy is refused when it's registered and never matched.
+
+  **Spoofing.** A request that carries `Roll-EST-Client-Cert` or `X-Forwarded-Client-Cert` without a
+  valid proof from a proxy this CA trusts is refused (403), never read and never ignored; so is one
+  carrying the header its proxy doesn't send. With no proxy registered, every such request is
+  refused: a device, or anyone on the internet, that writes a certificate into a header gets a 403
+  and nothing is taken from it. The proxy must replace the header with what it verified (nginx's
+  `proxy_set_header`, Envoy's `SANITIZE_SET`), and verify the client itself (nginx's
+  `ssl_verify_client on` or `optional`, never `optional_no_ca`). Rate limits and the audit log are
+  as for direct requests; the audit row names the proxy, and a certificate roll checked (a
+  reenroll's, a `client_cert` binding's) by serial and issuer.
+
+  nginx with its JavaScript module (njs; `nginx-module-njs`), the proxy's id and secret in its
+  environment:
+
+  ```js
+  // /etc/nginx/roll_est.js
+  import crypto from 'crypto';
+  function proof(r) {
+    const t = Math.floor(Date.now() / 1000), n = r.variables.request_id;
+    const msg = ['roll-est-proxy-v1', r.method, r.uri.split('/').slice(-2).join('/'), t, n,
+                 r.variables.ssl_client_escaped_cert || ''].join('\n');
+    const sig = crypto.createHmac('sha256', process.env.ROLL_EST_PROXY_SECRET).update(msg).digest('hex');
+    return `id=${process.env.ROLL_EST_PROXY_ID}, t=${t}, n=${n}, sig=${sig}`;
+  }
+  export default { proof };
+  ```
+
+  ```nginx
+  load_module modules/ngx_http_js_module.so;
+  env ROLL_EST_PROXY_ID;
+  env ROLL_EST_PROXY_SECRET;
+  http {
+    js_import est from /etc/nginx/roll_est.js;
+    js_set $roll_est_proof est.proof;
+    server {
+      listen 443 ssl;
+      ssl_certificate     /etc/nginx/est.example.pem;
+      ssl_certificate_key /etc/nginx/est.example.key;
+      ssl_client_certificate /etc/nginx/est-clients.pem;  # the CA's cacerts, and any IDevID CA
+      ssl_verify_client optional;
+      location /.well-known/est/ {
+        proxy_pass https://roll.example.com/v1/secrets/est/;
+        proxy_set_header Roll-EST-Client-Cert $ssl_client_escaped_cert;
+        proxy_set_header Roll-EST-Proxy $roll_est_proof;
+      }
+    }
+  }
+  ```
+
+  Envoy has no HMAC of its own, so it's an address proxy, where it reaches rolld directly
+  (`roll secrets cas est proxy add devices --header xfcc --from 10.0.4.10`). In the
+  `HttpConnectionManager` of the listener that requires the devices' certificates
+  (`require_client_certificate: true`):
+
+  ```yaml
+  forward_client_cert_details: SANITIZE_SET
+  set_current_client_cert_details: { cert: true, chain: true }
+  ```
+
+  Behind a CDN (roll.sh), sign in a proxy that can: nginx as above, or HAProxy's `hmac` converter.
 - **What isn't served.** `csrattrs` is a 404, which RFC 7030 §4.5.2 allows: roll asks for no
   attribute (it reads only the key and names). `serverkeygen` isn't served: a key roll made would
   cross the CDN in the clear, and few devices take one encrypted to a key of their own.
@@ -11340,13 +11446,15 @@ region:
 | `POST /v1/secrets/acme/{ca}/cert/{serial}` | JWS, empty | `application/pem-certificate-chain`: the certificate, then the CA's chain (an intermediate's up to its root) |
 | `POST /v1/secrets/acme/{ca}/revoke-cert` | JWS (`kid`, or the certificate's key as `jwk`) of `{certificate, reason?}` | 200; on the CRL at once; `alreadyRevoked` |
 | `POST /v1/secrets/acme/{ca}/key-change` | JWS wrapping the new key's JWS of `{account, oldKey}` | the account; 409 and `Location` if another account has the new key |
-| `GET /cas/{id}/est` | | `{base, well_known, bindings: EstBinding[], total}` (`read`; `base` is `<ROLL_CODE_PUBLIC_URL>/v1/secrets/est/{ca}`, `well_known` is `/.well-known/est/{ca}` on that host; the newest 2,000 bindings, `total` counts all); a binding is `{id, label, names, expires_at, max_uses, uses, created_at, created_by, revoked_at, revoked_by, used_at, renew_same_key, batch}` ("EST") |
-| `POST /cas/{id}/est/bindings` | `{label?, names?, days?, max_uses?, reusable?, count?, renew_same_key?}` (`max_uses` defaults to 1, a one-time code; `reusable: true` is no cap; `renew_same_key` defaults to `true`; `count` 1–1,000 one-time bindings) | 201 `EstBinding` with `username` (its id), `password` (this answer only) and `base`; with `count`, a list of them sharing a `batch` (`admin`, audited once) |
+| `GET /cas/{id}/est` | | `{base, well_known, bindings: EstBinding[], total, proxies: EstProxy[]}` (`read`; `base` is `<ROLL_CODE_PUBLIC_URL>/v1/secrets/est/{ca}`, `well_known` is `/.well-known/est/{ca}` on that host; the newest 2,000 bindings, `total` counts all); a binding is `{id, label, names, expires_at, max_uses, uses, created_at, created_by, revoked_at, revoked_by, used_at, renew_same_key, batch, client_cert, client_issuers}` (`client_issuers`: the subjects of its `client_issuer`), a proxy `{id, label, proof, header, addresses, created_at, created_by}` ("EST") |
+| `POST /cas/{id}/est/bindings` | `{label?, names?, days?, max_uses?, reusable?, count?, renew_same_key?, client_cert?, client_issuer?}` (`max_uses` defaults to 1, a one-time code; `reusable: true` is no cap; `renew_same_key` defaults to `true`; `count` 1–1,000 one-time bindings; `client_cert` `required` or `optional` with `client_issuer` the PEM of 1–10 CA certificates, 64 KiB at most) | 201 `EstBinding` with `username` (its id), `password` (this answer only) and `base`; with `count`, a list of them sharing a `batch` (`admin`, audited once) |
 | `PATCH /cas/{id}/est/bindings/{binding}` | `{renew_same_key}` | `EstBinding`: its next reenroll renews onto the same key only, or takes a new key too (`admin`, audited as `ca.est.edit`) |
 | `DELETE /cas/{id}/est/bindings/{binding}` | | 204: its next request is refused (`admin`, audited) |
+| `POST /cas/{id}/est/proxies` | `{label?, proof?, header?, addresses?}` (`proof` `hmac`, the default, or `address` with 1–8 addresses or networks no wider than an IPv4 /24 or IPv6 /64, refused where rolld trusts X-Forwarded-For; `header` `pem`, the default, or `xfcc`) | 201 `EstProxy` with `secret` (`hmac`: this answer only), `proof_header` and `cert_header` (`admin`, audited as `ca.est.proxy.add`; 20 a CA) |
+| `DELETE /cas/{id}/est/proxies/{proxy}` | | 204: its next request is refused (`admin`, audited as `ca.est.proxy.remove`) |
 | `GET /v1/secrets/est/{ca}/cacerts` | | base64 certs-only CMS SignedData (`application/pkcs7-mime; smime-type=certs-only`): the CA's certificate and every one above it, and a rekeyed root's rollover set; no credential (also at `/.well-known/est/{ca}/cacerts`) |
-| `POST /v1/secrets/est/{ca}/simpleenroll` | a PKCS#10 CSR, base64 (`application/pkcs10`); HTTP Basic: a binding's id and password | the issued certificate, base64 certs-only; 401 (no or wrong credentials), 403 (outside the CA's policy or the binding's names; revoked, expired, its maker gone, its uses spent), 429 and `Retry-After` (a wrong password after 10 within 15 minutes) |
-| `POST /v1/secrets/est/{ca}/simplereenroll` | the same | the renewed certificate, the one it renews revoked (`superseded`); 403 unless a certificate this binding enrolled, still valid, unrevoked and not renewed before, has exactly the CSR's names, and (a `renew_same_key` binding) the CSR carries that certificate's key; 429 past 100 reenrolls an hour; takes no use |
+| `POST /v1/secrets/est/{ca}/simpleenroll` | a PKCS#10 CSR, base64 (`application/pkcs10`); HTTP Basic: a binding's id and password; through a TLS proxy the CA trusts, its `Roll-EST-Proxy` and the device's certificate (`Roll-EST-Client-Cert` or `X-Forwarded-Client-Cert`) | the issued certificate, base64 certs-only; 401 (no or wrong credentials), 403 (outside the CA's policy or the binding's names; revoked, expired, its maker gone, its uses spent; a certificate header no trusted proxy proves; a `client_cert` binding's device certificate missing or not from its `client_issuer`), 429 and `Retry-After` (a wrong password after 10 within 15 minutes) |
+| `POST /v1/secrets/est/{ca}/simplereenroll` | the same; through a TLS proxy, the device's certificate in place of HTTP Basic | the renewed certificate, the one it renews revoked (`superseded`); 403 unless a certificate this binding enrolled, still valid, unrevoked and not renewed before, has exactly the CSR's names, and (a `renew_same_key` binding, without a proxy) the CSR carries that certificate's key; through a proxy, the certificate presented is that one (signed by this CA, any key in the CSR); 429 past 100 reenrolls an hour; takes no use |
 | `GET /ssh-cas` | | `SshCa[]` (`read` on the project; public keys, never private ones) |
 | `POST /ssh-cas` | `{name, principals, max_hours?, host_domains?, max_host_days?, environments?, source_address?, force_command?}` | 201 `SshCa` (`admin`); `environments`: where it links, each by that environment's writers (else anywhere, by the whole project's: what `sign-user` asks); `source_address`, `force_command`: on every user certificate it signs (a link's or `sign-user`'s may only narrow the addresses and repeat the command) |
 | `DELETE /ssh-cas/{id}` | | 204; 409 while a key links to it (`admin`) |

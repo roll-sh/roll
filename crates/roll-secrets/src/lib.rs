@@ -14,6 +14,7 @@ pub mod folder_policy;
 pub mod access;
 pub mod acme;
 pub mod est;
+pub mod est_proxy;
 pub mod adopt;
 mod alerts;
 pub mod decoys;
@@ -988,6 +989,11 @@ impl Secrets {
         db.add_column("est_certs", "key_hash", "TEXT")?;
         // The batch a one-time binding was made in (est.rs): bindings made one at a time have none.
         db.add_column("est_bindings", "batch", "TEXT")?;
+        // A binding's device certificates (est_proxy.rs): whether an enrolment needs one, and the
+        // CA certificates (PEM) it's from. The TLS proxies a CA trusts to pass one on.
+        db.add_column("est_bindings", "client_cert", "TEXT")?;
+        db.add_column("est_bindings", "client_issuer", "TEXT")?;
+        db.ensure_schema(est_proxy::SCHEMA)?;
         db.add_column("cas", "acme_preauthorize", "INTEGER")?;
         // The device attestations a CA's ACME server takes, and what a device's attestation proved
         // (acme/attest.rs).
