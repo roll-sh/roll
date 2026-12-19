@@ -3135,7 +3135,7 @@ The twenty-second review (of #2723-#2724, and a pass over repo browsing) found, 
   `none`, `*`). MCP: `list_milestones`, `create_milestone`, `update_milestone`, and `milestone` on
   `update_work`, `update_change`, `list_work` and `list_changes`. The dashboard is next.
 
-## Milestones in the dashboard (#TAG)
+## Milestones in the dashboard (#3039)
 
 - A repo's Milestones page (`/{owner}/{repo}/milestones`, linked from the issues list): open and
   closed tabs, each milestone's due date (past due in red), description and progress (finished
