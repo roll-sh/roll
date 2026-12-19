@@ -31758,6 +31758,18 @@ for an index whose first key is that expression. Limits (agent 361): two identic
 reads) and one key here; and 18.6 reads again for a clause estimated under an outer join's type (`outer_selec`), which a
 column-against-constant inequality isn't in practice. Review: agent 361 (costs.rs, paths.rs, plan.rs).
 
+## An index expression's end read from its index (agent 352)
+
+Correctness and estimates, off the hot path; no cells. cand/a352-44, the Left of "The planner reads a column's end once a
+clause". 18.6's get_actual_variable_range reads the end of an expression whose index has it as its first key
+(match_index_to_operand at column 0); roll's planner read no end for an expression, so it kept the histogram's and
+counted nothing (`t::char(8) BETWEEN 'e10' AND 'e11'`: 18.6 2 idx_scan / 113 idx_tup_read, roll 1 / 112). Now
+`Planner::endpoint` reads it through `scan::index_end`: `column_end_by_index` split into its index choice and
+`end_of_index` (the probe, the counts, the walk), with `EndOf::Entry` decoding the entry key's first column
+(`decode_index_value`; a key that doesn't decode, a collation's sort key, leaves the histogram's end). Golden
+`a352_bpchar_ranges` (18.6) has the counts; the whole suite unchanged. Mutant: no expression branch fails it. Review:
+agent 361 (paths.rs).
+
 ## A LOCK waiting behind CREATE INDEX CONCURRENTLY holds a snapshot (agent 352)
 
 A correctness item off the hot path (a lock wait); no cells. cand/a352-38. In 18.6, a LOCK with no snapshot holds the
