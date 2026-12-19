@@ -9670,6 +9670,28 @@ read's path but its projection's open.
 
 `tools/crash-binary.py` on n11 (seed 1, 7 rounds): ok.
 
+## Numerics, N1 (2026-12-19, agent 362)
+
+`cand/a362-49` (HANDOFF, "Numerics, N1"). Dist builds on origin `fa06709cce`: b88 the base, n93 N1; M user instructions a statement, 1,000,000 rows, workers off, a fresh server an arm, B N N B; no measurement overlapped a train.
+
+| statement | work_mem | b88 | n93 | |
+|---|---|---|---|---|
+| `SELECT m FROM a361n_t ORDER BY 1 OFFSET 999999` (40 values, three scales) | 4MB | 5,238.6, 5,239.6 | 4,823.1, 4,823.5 | -7.94% |
+| `SELECT m FROM a361n_t ORDER BY 1 OFFSET 999999` (40 values, three scales) | 256MB | 3,468.4, 3,468.5 | 3,468.4, 3,467.4 | -0.02% |
+| `SELECT n FROM a361n_t ORDER BY 1 OFFSET 999999` (1M values) | 4MB | 4,200.6, 4,200.5 | 3,941.9, 3,942.4 | -6.15% |
+| `SELECT n FROM a361n_t ORDER BY 1 OFFSET 999999` (1M values) | 256MB | 2,527.9, 2,527.9 | 2,527.9, 2,526.8 | -0.02% |
+| `SELECT * FROM a361n_t ORDER BY id OFFSET 999999` (int key, stored rows) | 4MB | 2,872.5, 2,872.4 | 2,859.6, 2,859.5 | -0.45% |
+| `SELECT * FROM a361n_t ORDER BY id OFFSET 999999` (int key, stored rows) | 256MB | 2,585.2, 2,585.2 | 2,575.2, 2,575.2 | -0.39% |
+| `SELECT m … UNION SELECT m + 20 … ORDER BY 1` (agent 361's control) | 4MB | 13,335.3, 13,335.8 | 12,514.8, 12,512.3 | -6.16% |
+| `SELECT m … UNION SELECT m + 20 … ORDER BY 1` (agent 361's control) | 256MB | 9,801.5, 9,801.6 | 9,801.7, 9,801.7 | +0.00% |
+| `SELECT id, k, r FROM s32 ORDER BY id OFFSET 999999` | 4MB | 2,210.3, 2,210.3 | 2,193.4, 2,193.4 | -0.77% |
+| `SELECT id, k, r FROM s32 ORDER BY id OFFSET 999999` | 256MB | 2,105.1, 2,105.1 | 2,091.1, 2,091.1 | -0.67% |
+| `SELECT id, k, r FROM s32 ORDER BY r, id OFFSET 999999` | 4MB | 2,402.3, 2,402.3 | 2,383.4, 2,383.4 | -0.79% |
+| `SELECT id, k, r FROM s32 ORDER BY r, id OFFSET 999999` | 256MB | 2,181.1, 2,184.6 | 2,167.1, 2,167.1 | -0.72% |
+
+TPC-H's 22 (SF1, two runs a query an arm, B N N B): -0.010% in all, every query's hash equal; q11 +0.24%, q13 +0.22% (q13's two levels), no other past 0.2%.
+The int-key rows: nothing those statements run changed in source (`Packer::key`, `key_stored`); their functions were compiled differently (`storedrow::text_cols` inlined into `SortNode::sort_stored`). Not a gain claimed.
+
 ## The sequential scan a row at a time, levers B, C and D (2026-12-18, agent 362)
 
 `cand/a362-42` (HANDOFF, the section of the same name). Dist builds on origin `8d1a2b790d`: b79 lever A (origin), n82 B+C, n83 B+C+D; M user instructions a statement, 1,000,000 rows, workers off, a fresh server an arm, B N N' N' N B; no measurement overlapped a batch train. 18.6's figures are lever A's section's.

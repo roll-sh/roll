@@ -35944,6 +35944,18 @@ part's processes each run once were not measured on PostgreSQL and are not count
 by the executor's shape they would be, as a plain Hash's input is. The cases above that vary on
 PostgreSQL itself stay the engine's one count.
 
+## Numerics, N1: a merge packs a numeric sort key into its one number (`cand/a362-49`, agent 362)
+
+The coordinator's item of 2026-12-15 (agent 361's control: a Sort of 1,000,000 numerics). N1 of the numerics design alone. N2 as first written (rows with a numeric held as encoded bytes, `cand/a362-44`) was measured with it and withdrawn: 13% fewer instructions through runs, 19 to 24% more in memory.
+- **What** (`exec/fastsort.rs`, `exec/extsort.rs`). `Packer::of` takes a numeric key in eleven bytes (`numeric_bits`: its class, a two-byte decimal exponent, nineteen digits as one number, inverted for a negative; equal for 1.0 and 1.00). `Packer::key_numeric` packs it; a merge of runs goes there from the arm where its `pack` gave up (`Merge::pack_numeric`, cold, out of line). A value of more than nineteen significant digits has no key: the merge goes back to comparing values, as it did for every numeric.
+- **The hot functions' source is the base's.** `Packer::key` and `Packer::key_stored` are unchanged, and a sort of stored rows takes no packer with a numeric key (`ExtSort::begin_stored`), as before. Three earlier shapes each cost a sort by int keys 0.2 to 0.5% (exact counts, release builds side by side): the class tested in `key`'s loop; a flag tested before it; the numeric walk called from the loops' own exits, which changed how their callers (`SortNode::sort_stored`, `Merge::pack`) were compiled though the walks themselves were the base's code.
+- **Same answers.** Rows of equal numerics at different scales come in PostgreSQL's order; EXPLAIN ANALYZE's Sort Method, Memory and Disk are unchanged. Golden `a362_numeric_sort` (recorded from 18.6).
+- **Measured** (BENCH.md, "Numerics, N1"): numerics through runs -6.2% to -7.9%; in memory level; sorts by int keys -0.4% to -0.8%, not a gain claimed (their functions compiled differently, nothing they run changed); the 22 -0.01%, hashes equal.
+- **Tests.** `fastsort::tests::numeric_keys_pack_as_their_values_compare` (35 values, both directions and NULL placements, packed as a merge packs them); goldens `a362_numeric_sort`, `a362_stored_sort`.
+- **Mutants.** Two, both fail that unit test: a negative numeric packed as a positive; the exponent packed without its sign bit flipped.
+- **Not run** (lean hand-in): quick-check, regress, isolation, pg_dump, the checked build; nothing re-run after the replay onto origin but `cargo check`.
+- **Left.** A numeric key from a row's stored bytes (a sort of one numeric column holds its datums as stored: N2 redone, `wip/a362-51`); N3/N4 and an OFFSET's skip under LIMIT (`wip/a362-50`). A numeric key beside an int4 or wider key is past sixteen bytes and keeps values. In memory a numeric sort is where it was (3,468 M for 1,000,000 values of 40).
+
 ## The sequential scan a row at a time, levers B, C and D: `next` makes a plain scan's row itself, and an OFFSET's skipped rows aren't made (`cand/a362-42`, agent 362)
 
 On lever A (the section below). After it a row of `SELECT k FROM t` was 1,569 instructions, about 450 of them `emit`'s way to a row it does nothing to but count and make; and an OFFSET's skipped rows were all made (`SELECT * FROM t OFFSET n` 6.4 times PostgreSQL 18.6). BENCH has the tables.
