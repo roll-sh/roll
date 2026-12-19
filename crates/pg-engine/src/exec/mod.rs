@@ -619,6 +619,10 @@ pub struct ExecCtx<'a> {
     outer: RefCell<Vec<Rc<Row>>>,
     case_vals: RefCell<Vec<Value>>,
     subq_cache: RefCell<HashMap<usize, Rc<Vec<Row>>>>,
+    /// SP-GiST quad_point_ops indexes this statement found past their root leaf page
+    /// (`dml::quad_insert_check`): PostgreSQL never joins a split root again, so their later
+    /// insertions only check the point.
+    pub spgist_split: RefCell<Vec<u32>>,
     /// A statement only being prepared (PostgreSQL analyzes it, plans nothing): the planner's
     /// calls for its estimates aren't run (`defer_estimates`), and whether one was asked for.
     est_defer: std::cell::Cell<(bool, bool)>,
@@ -1256,6 +1260,7 @@ impl<'a> ExecCtx<'a> {
             outer: RefCell::new(Vec::new()),
             case_vals: RefCell::new(Vec::new()),
             subq_cache: RefCell::new(HashMap::default()),
+            spgist_split: RefCell::new(Vec::new()),
             est_error: RefCell::new(None),
             est_defer: std::cell::Cell::new((false, false)),
             enclosing_cache: RefCell::new(HashMap::default()),
@@ -1394,6 +1399,7 @@ impl<'a> ExecCtx<'a> {
             outer: RefCell::new(Vec::new()),
             case_vals: RefCell::new(Vec::new()),
             subq_cache: RefCell::new(HashMap::default()),
+            spgist_split: RefCell::new(Vec::new()),
             est_error: RefCell::new(None),
             est_defer: std::cell::Cell::new((false, false)),
             enclosing_cache: RefCell::new(HashMap::default()),

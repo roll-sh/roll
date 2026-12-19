@@ -1610,6 +1610,12 @@ fn quad_insert_check(t: &Table, bix: &BoundIndex, vals: Option<&[Value]>, ctx: &
     if bix.index.method != "spgist" || v.is_null() || !quad_point_index(bix, ctx) {
         return Ok(());
     }
+    // (An index this statement found split already: the point alone. Counting its entries again
+    // for each row read the statement's own buffered writes whole, a 10,000-row INSERT's
+    // quadratic: regress's spgist.sql spent 17 s of its 18 there.)
+    if ctx.spgist_split.borrow().contains(&bix.index.oid) {
+        return if nan_point(v) { Err(quadrant_error()) } else { Ok(()) };
+    }
     let start = index_prefix(t.oid, bix.index.id);
     let nulls = index_value_prefix(t, &bix.index, &[Value::Null], &bix.colls);
     let mut dkeys = Vec::new();
@@ -1624,7 +1630,10 @@ fn quad_insert_check(t: &Table, bix: &BoundIndex, vals: Option<&[Value]>, ctx: &
     }
     let split = match dkeys.len() {
         n if n < SPGIST_ROOT_POINTS => return Ok(()),
-        n if n > SPGIST_ROOT_POINTS => false,
+        n if n > SPGIST_ROOT_POINTS => {
+            ctx.spgist_split.borrow_mut().push(bix.index.oid);
+            false
+        }
         _ => true,
     };
     if nan_point(v) {
