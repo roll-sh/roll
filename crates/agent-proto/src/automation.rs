@@ -86,6 +86,23 @@ pub struct Automation {
     pub next_at: Option<Millis>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_run: Option<RunBrief>,
+    /// The flow guard's marks it keeps for good, because a token that had read outside text or
+    /// private data made or changed it (docs/mcp.md, "Hand-offs carry the marks"): each run starts
+    /// with them. Saving it in the person's signed-in session clears them. A routine answers the
+    /// same.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub flow_marks: Option<FlowMarksKept>,
+}
+
+/// What a routine or an automation keeps of its maker's flow marks: what set each one.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FlowMarksKept {
+    /// The outside text its maker had read (`untrusted`).
+    pub untrusted: Option<String>,
+    /// The private data its maker had read (`private`).
+    pub private: Option<String>,
+    /// The sentence a person reads.
+    pub why: String,
 }
 
 /// An inbound webhook's address. The secret is shown once, when it's made

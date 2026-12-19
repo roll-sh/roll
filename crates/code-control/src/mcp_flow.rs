@@ -539,22 +539,24 @@ impl Kept {
         Marks { untrusted: self.untrusted.clone().map(|w| (now, w)), private: self.private.clone().map(|w| (now, w)) }
     }
 
-    /// The routine's or automation's answer says so (`flow_marks`): `null` when it keeps none.
-    pub fn json(&self) -> Value {
-        if self.is_empty() {
-            return Value::Null;
-        }
+    /// The routine's or automation's answer says so (`flow_marks`): `None` when it keeps none.
+    pub fn wire(&self) -> Option<agent_proto::automation::FlowMarksKept> {
         let read = match (&self.untrusted, &self.private) {
             (Some(u), Some(p)) => format!("outside text ({u}) and private data ({p})"),
             (Some(u), None) => format!("outside text ({u})"),
             (None, Some(p)) => format!("private data ({p})"),
-            (None, None) => String::new(),
+            (None, None) => return None,
         };
-        serde_json::json!({
-            "untrusted": self.untrusted,
-            "private": self.private,
-            "why": format!("made or changed by a token that had read {read}: each run starts with that, until a person saves it in their signed-in session"),
+        Some(agent_proto::automation::FlowMarksKept {
+            untrusted: self.untrusted.clone(),
+            private: self.private.clone(),
+            why: format!("made or changed by a token that had read {read}: each run starts with that, until a person saves it in their signed-in session"),
         })
+    }
+
+    /// [`Kept::wire`] as JSON, for a routine's answer: `null` when it keeps none.
+    pub fn json(&self) -> Value {
+        serde_json::to_value(self.wire()).unwrap_or(Value::Null)
     }
 }
 

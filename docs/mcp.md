@@ -859,7 +859,7 @@ into the list in the same transaction (on the whole family).
   What runs later as its maker keeps its maker's marks for good (decided 2026-12-17, gap review
   16): a routine (`make_routine`, `change_routine`) or an automation (`save_agent_automation`)
   made or changed by a token with a live mark keeps which marks, and what set them, with no time
-  (`mcp_flow_kept`, `mcp_flow::keep`). A routine answers them as `flow_marks` ("made or changed by
+  (`mcp_flow_kept`, `mcp_flow::keep`). A routine and an automation answer them as `flow_marks` ("made or changed by
   a token that had read outside text (…) and private data (…)"). Each run starts with them as of
   its own start, a fresh hour per run:
   - a routine's turn: its token starts with them, and its message is fenced as data, not its

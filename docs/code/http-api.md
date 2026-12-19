@@ -2739,6 +2739,9 @@ POST   /v1/code/agents/{owner}/automations/runs/{run}/retry → AutomationRun /*
        `retried_at` (its time counts from there); each step that goes again keeps its error and a
        "Retried after the run failed: …" line in its log */
 GET    /v1/code/agents/{owner}/automations/{id} → Automation
+       Automation.flow_marks {untrusted, private, why} is there while it keeps its maker's flow marks (a
+       token that had read outside text or private data saved it; docs/mcp.md, "Hand-offs carry the
+       marks"): each run starts with them. A save in a person's signed-in session clears them.
 PUT    /v1/code/agents/{owner}/automations/{id} AutomationSpec & {revision?} → AutomationSaved
        replaces the definition; with `revision`, 409 {error, current: Automation} when it isn't the current one.
        Runs going on keep the definition they started with.
