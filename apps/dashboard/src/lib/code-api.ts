@@ -628,6 +628,22 @@ export interface Milestone extends MilestoneRef {
   closed_at: number | null;
 }
 
+/** A repo's comment picture as its writers list them (`GET …/attachments`). */
+export interface RepoPicture {
+  id: string;
+  name: string;
+  content_type: string;
+  size: number;
+  /** Who uploaded it: a person's name, or `bot:<id>`. */
+  by: string | null;
+  /** Something in the repo links it: it counts against the repo's 2 GiB. */
+  linked: boolean;
+  /** Uploaded by someone who didn't write the repo. */
+  outside: boolean;
+  created_at: number;
+  url: string;
+}
+
 export interface MilestoneInput {
   title?: string;
   description?: string;
@@ -2331,6 +2347,9 @@ export function createCodeApi(
     /** What of a repo reaches the person's inbox (GitHub's Watch). */
     watching: (repo: string) => call<{ level: WatchLevel }>("GET", `${rp(repo)}/watch`),
     /** Open ones soonest due first; `closed` the latest closed first; `all` both. */
+    /** The repo's pictures, newest first (writers); `before`: the last one's id. */
+    pictures: (repo: string, before?: string) => call<{ items: RepoPicture[]; linked_bytes: number; outside_bytes: number }>("GET", `${rp(repo)}/attachments${qs({ before })}`),
+    deletePicture: (repo: string, id: string) => call<void>("DELETE", `${rp(repo)}/attachments/${enc(id)}`),
     milestones: (repo: string, state?: "open" | "closed" | "all") => call<Milestone[]>("GET", `${rp(repo)}/milestones${qs({ state })}`),
     milestone: (repo: string, number: number) => call<Milestone>("GET", `${rp(repo)}/milestones/${number}`),
     createMilestone: (repo: string, body: MilestoneInput & { title: string }) => call<Milestone>("POST", `${rp(repo)}/milestones`, body),
