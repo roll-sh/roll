@@ -174,6 +174,8 @@ function Form({
   // which a save sends back to keep it).
   const [logins, setLogins] = useState(Object.keys(saved.checks.logins ?? {}).length ? JSON.stringify(saved.checks.logins, null, 2) : "");
   const [env, setEnv] = useState<[string, string][]>(Object.entries(saved.env));
+  // `oauth_callback_paths` as rows of (provider host, app path).
+  const [oauthPaths, setOauthPaths] = useState<[string, string][]>(Object.entries(saved.oauth_callback_paths ?? {}));
   // `bypass_issuers` as the switch for GitHub Actions in the project's repos, and other issuers' rows.
   const [ownRepos, setOwnRepos] = useState(() => issuerForm(saved.bypass_issuers).ownRepos);
   const [issuerRows, setIssuerRows] = useState(() => issuerForm(saved.bypass_issuers).rows);
@@ -243,7 +245,7 @@ function Form({
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
-  useEffect(() => setError(null), [s, branches, paths, ignorePaths, skipAuthors, signers, pages, widths, openapi, storybook, endpoints, routeBudgets, states, logins, hide, env, perBranch, ownRepos, issuerRows]);
+  useEffect(() => setError(null), [s, branches, paths, ignorePaths, skipAuthors, signers, pages, widths, openapi, storybook, endpoints, routeBudgets, states, logins, hide, env, oauthPaths, perBranch, ownRepos, issuerRows]);
 
   const next: PreviewSettings = {
     ...s,
@@ -271,6 +273,8 @@ function Form({
         .filter(Boolean),
     },
     bypass_issuers: issuers.rules,
+    // Left out while there are none and were none, so an untouched form changes nothing.
+    ...(oauthPaths.length || saved.oauth_callback_paths ? { oauth_callback_paths: Object.fromEntries(oauthPaths.filter(([h]) => h.trim()).map(([h, p]) => [h.trim().toLowerCase(), p.trim()])) } : {}),
     env: Object.fromEntries(env.filter(([k]) => k.trim()).map(([k, v]) => [k.trim(), v])),
     env_for: perBranch
       .filter(([g, k]) => g.trim() && k.trim())
@@ -715,7 +719,7 @@ function Form({
         )}
         <Hooks projectId={projectId} />
         {saved.oauth_redirect_uri && <OauthCallback uri={saved.oauth_redirect_uri} />}
-        <Field label="Your app's OAuth callback" note="Where roll hands a provider's answer on, on the preview's own host. Empty: /api/auth/callback/google (Auth.js).">
+        <Field label="Your app's OAuth callback" note="Where roll hands a provider's answer on, on the preview's own host, for a provider not listed below. Empty: Auth.js's /api/auth/callback/<provider> for Google, GitHub, Microsoft, GitLab, Discord and other well-known ones; Google's for the rest.">
           <input
             value={s.oauth_callback_path ?? ""}
             onChange={(e) => set("oauth_callback_path", e.target.value.trim() || null)}
@@ -724,6 +728,7 @@ function Form({
             spellCheck={false}
           />
         </Field>
+        <OauthPaths rows={oauthPaths} onRows={setOauthPaths} />
         <Field group label="Mail" note="Previews run on copies of production's people. Caught: their services send mail to roll, where it's listed on the preview and goes no further (mail providers' API keys are removed).">
           <Choice value={s.mail ?? "catch"} options={["catch", "deliver"]} onChange={(v) => set("mail", v)} labels={{ catch: "Caught by roll", deliver: "Delivered" }} />
         </Field>
@@ -1282,7 +1287,7 @@ function Hooks({ projectId }: { projectId: string }) {
 function OauthCallback({ uri }: { uri: string }) {
   const [copied, setCopied] = useState(false);
   return (
-    <Field group label="Sign in with Google" note="Add this redirect URI to your OAuth app once (Google, GitHub, any provider). Trusted previews get it as ROLL_OAUTH_REDIRECT_URI: use it as your app's redirect URI.">
+    <Field group label="OAuth sign-in" note="Add this redirect URI to your OAuth app once (Google, GitHub, any provider). Trusted previews get it as ROLL_OAUTH_REDIRECT_URI: use it as your app's redirect URI.">
       <span className="flex items-center gap-2">
         <code className={`${field} flex h-8 min-w-0 flex-1 items-center break-all font-mono text-[12px]`}>{uri}</code>
         <button
@@ -1293,6 +1298,31 @@ function OauthCallback({ uri }: { uri: string }) {
           {copied ? "Copied" : "Copy"}
         </button>
       </span>
+    </Field>
+  );
+}
+
+/** `oauth_callback_paths`: a provider's authorize host → the app's path for its answer. */
+function OauthPaths({ rows, onRows }: { rows: [string, string][]; onRows: (r: [string, string][]) => void }) {
+  const input = `${field} h-8 min-w-0 flex-1 font-mono text-[12px]`;
+  const edit = (i: number, at: 0 | 1, v: string) => onRows(rows.map((r, j) => (j === i ? (at === 0 ? [v, r[1]] : [r[0], v]) : r)));
+  return (
+    <Field group label="By provider" note="A single-page app signs in the same way by sending the browser to /_roll/oauth/start?to=<authorize URL> on its own host (a provider listed here or a well-known one).">
+      <div className="space-y-1.5">
+        {rows.map(([host, path], i) => (
+          <div key={i} className="flex items-center gap-1.5">
+            <input aria-label="Provider host" placeholder="github.com" value={host} onChange={(e) => edit(i, 0, e.target.value)} className={input} spellCheck={false} />
+            <span aria-hidden className="text-[12px] text-subtle">→</span>
+            <input aria-label="App path" placeholder="/auth/github/callback" value={path} onChange={(e) => edit(i, 1, e.target.value)} className={input} spellCheck={false} />
+            <button type="button" aria-label="Remove" onClick={() => onRows(rows.filter((_, j) => j !== i))} className="grid size-8 shrink-0 place-items-center rounded-md text-muted hover:bg-fg/[0.05] hover:text-fg">
+              <X className="size-3.5" strokeWidth={1.5} />
+            </button>
+          </div>
+        ))}
+        <button type="button" onClick={() => onRows([...rows, ["", ""]])} className="flex h-7 items-center gap-1 rounded-md px-1.5 text-[12px] text-muted hover:bg-fg/[0.05] hover:text-fg">
+          <Plus className="size-3.5" strokeWidth={1.5} /> Add a provider
+        </button>
+      </div>
     </Field>
   );
 }
