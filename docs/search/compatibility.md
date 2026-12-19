@@ -3590,7 +3590,21 @@ the rest are skipped by the tests' own prerequisites.
   keystore. Exclusions are Elasticsearch's: `-alias:*` leaves a remote out, `-alias:index`
   excludes `index` there, with its errors for a remote not included before and for excluding
   everything; an alias holding `:` isn't a setting. On a loopback, `_index` in a query, sort or
-  aggregation is `alias:index`, as on Elasticsearch's remote shards. Searches merge as `ccs_minimize_roundtrips: true` does whatever the parameter says
+  aggregation is `alias:index`, as on Elasticsearch's remote shards. A loopback's indices
+  are read under the reader's own roles by `_search`, `_search/template`, `_count`, a scroll,
+  a point in time (opened over `loop:items`, its searches' hits name `loop:items`),
+  `_terms_enum`, `_mvt` and `_graph/explore`, as 9.5.5 reads a remote that is itself: the
+  answer is the one the local name gives that reader (a role query, field level security,
+  roll's per-index route and a browser or derived key bound it the same; `read_security`'s
+  `a_loopback_remote_reads_exactly_as_the_local_request` compares the two answers).
+  `_count`, a scroll and a point in time read the loopback's shards as a search does; the
+  other three are the local request, authorized as their own action on the local names.
+  Different on purpose: a reader with no privilege on a loopback's index is refused (403), as
+  on the local name, where Elasticsearch skips the remote and answers 200 with nothing
+  (`skip_unavailable`). `_rank_eval` is authorized on its names as written, as on 9.5.5: a
+  request naming a remote, linked or loopback, is a 403 for everyone but a superuser (it
+  was a 200). Not over a loopback yet: `_field_caps`, `_resolve`, EQL, ES|QL and SQL
+  (README.md, "Next"). Searches merge as `ccs_minimize_roundtrips: true` does whatever the parameter says
   (aggregations from each cluster's partially reduced state, so they equal one cluster's; a
   `geo_centroid` may differ in its last digit, as Elasticsearch's does). A scroll over several
   clusters is a set of per-cluster scrolls under one id, paged as one cluster's would be, where

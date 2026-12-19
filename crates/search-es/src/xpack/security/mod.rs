@@ -1221,6 +1221,12 @@ fn authorize_action(ctx: &Ctx) -> EsResult<Option<String>> {
             }
             Ok(None)
         }
+        // `_rank_eval` is authorized on its names as written (Elasticsearch 9.5.5): a remote's
+        // `alias:index` is no index a role grants, linked or loopback, so only a superuser's
+        // request names one.
+        Scope::Index if ctx.api.name() == "rank_eval" && ctx.cluster.dialect == crate::cluster::Dialect::Elasticsearch && !remote_expressions(ctx).is_empty() => {
+            Err(denied(p, &action, Some(&remote_expressions(ctx))))
+        }
         Scope::Index if narrows(p, ctx.api.name()) => narrow(ctx, p, &eff, &action),
         // Composite requests: their items are authorized as they run (`authorize_writes`,
         // `authorize_gets`, each search of an msearch).
@@ -1961,6 +1967,11 @@ fn narrow(ctx: &Ctx, p: &Principal, eff: &Effective, action: &str) -> EsResult<O
     let own = if ctx.api.name() == "eql.search" { IndicesOptions::LENIENT_EXPAND_OPEN } else { IndicesOptions::STRICT_EXPAND_OPEN };
     let ignore_unavailable = ctx.indices_options(own).map(|o| o.ignore_unavailable).unwrap_or(false);
     Ok(narrow_exprs(ctx, p, eff, action, crate::api::index_expressions(ctx), &opts, ignore_unavailable)?.map(|v| v.join(",")))
+}
+
+/// The request's index expressions that name a remote cluster, as written.
+fn remote_expressions(ctx: &Ctx) -> Vec<String> {
+    crate::api::index_expressions(ctx).into_iter().filter(|e| matches!(crate::remote::read_expression(ctx.cluster.dialect, e), crate::remote::Expr::Remote(..))).collect()
 }
 
 fn narrow_exprs(

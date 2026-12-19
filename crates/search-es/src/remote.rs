@@ -171,6 +171,10 @@ pub struct Plan {
     pub local: Option<Vec<String>>,
     /// Loopback remotes and the expressions to search there.
     pub remote: Vec<(String, Vec<String>)>,
+    /// Linked remotes the expressions name. Their expressions are in no group here: a search
+    /// splits them off before it plans ([`links::search`]); anything else that plans refuses
+    /// them.
+    pub linked: Vec<String>,
     /// Remotes skipped because they can't be reached.
     pub skipped: Vec<String>,
     /// The search used a cluster wildcard.
@@ -250,7 +254,44 @@ pub fn plan(cluster: &Cluster, st: &ClusterState, expressions: &[String]) -> EsR
             )));
         }
     }
-    Ok(Some(Plan { local: (!local.is_empty()).then_some(local), remote: remote.into_iter().collect(), skipped, wildcards }))
+    Ok(Some(Plan { local: (!local.is_empty()).then_some(local), remote: remote.into_iter().collect(), linked, skipped, wildcards }))
+}
+
+/// APIs that read a loopback remote's expressions as the local request they are. Each is one
+/// request over the indices its path names and answers no index name, so `loop:items` is
+/// `items`: the request is rewritten before it is authorized, and from there it is the local
+/// request, checked and answered as one (its action on the local names, the reader's document
+/// and field level security, a key's or a route's bounds). Elasticsearch 9.5.5 answers them
+/// over a loopback the same way. Search's own family (`_search`, `_count`, a scroll, a point
+/// in time) isn't here: it shows `alias:index` in its hits, so it plans the loopback's shards
+/// itself ([`crate::search::reader_targets`]).
+const AS_LOCAL: &[&str] = &["terms_enum", "search_mvt", "graph.explore"];
+
+/// The index expressions of a request of [`AS_LOCAL`] with its loopback remotes' expressions
+/// as local ones, when it names any (`None`: the request stays as written). A request that
+/// names a linked remote too stays as written (a link's indices aren't this node's; it is
+/// refused as before), and so does a linked cluster's user's (it reads through the link,
+/// never past it).
+pub fn loopback_as_local(ctx: &crate::rest::Ctx) -> EsResult<Option<String>> {
+    if !AS_LOCAL.contains(&ctx.api.name()) {
+        return Ok(None);
+    }
+    let Some(index) = ctx.path_param("index") else { return Ok(None) };
+    if ctx.principal.get().and_then(|p| p.os()).is_some_and(|id| id.link.is_some()) {
+        return Ok(None);
+    }
+    let st = ctx.state();
+    let Some(plan) = plan(ctx.cluster, &st, &crate::meta::resolve::split_expressions(index))? else { return Ok(None) };
+    if plan.remote.is_empty() || !plan.linked.is_empty() {
+        return Ok(None);
+    }
+    let mut local = plan.local.unwrap_or_default();
+    for e in plan.remote.into_iter().flat_map(|(_, exprs)| exprs) {
+        if !local.contains(&e) {
+            local.push(e);
+        }
+    }
+    Ok(Some(local.join(",")))
 }
 
 /// A `took` series (`ccs._search.took` and per cluster): max, average, 90th percentile.

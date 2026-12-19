@@ -3234,3 +3234,164 @@ async fn a_masking_rule_that_cannot_be_run_never_answers_the_value() {
         assert!(s == 200 && v.contains(&hash) && !v.contains("acanary"), "{m} {uri}: {s} {v}");
     }
 }
+
+/// Who sends a request of [`a_loopback_remote_reads_exactly_as_the_local_request`].
+enum Sender {
+    /// An `Authorization` header (`None`: the superuser).
+    Auth(Option<String>),
+    /// roll's per-index route: the owner narrowed to these index names.
+    Scoped(&'static str),
+}
+
+async fn send(c: &Cluster, method: &str, uri: &str, body: &str, who: &Sender) -> (u16, String) {
+    let mut req = if body.is_empty() { EsRequest::new(method, uri) } else { EsRequest::json(method, uri, body.to_string()) };
+    match who {
+        Sender::Auth(Some(a)) => req.headers.push(("Authorization".into(), a.clone())),
+        Sender::Auth(None) => {}
+        Sender::Scoped(scope) => {
+            req.verified = Some(search_es::rest::Verified::ClusterUser("elastic".into()));
+            req.headers.push((search_es::xpack::security::INDEX_SCOPE_HEADER.into(), scope.to_string()));
+        }
+    }
+    let r = search_es::handle(c, req).await;
+    (r.status, String::from_utf8_lossy(&r.body).into_owned())
+}
+
+/// An answer without what differs between two runs of one request (`took`, a context's id),
+/// and with the loopback's `loop:items` as the local `items`.
+fn settled(text: &str) -> String {
+    fn walk(v: Value) -> Value {
+        match v {
+            Value::Obj(m) => Value::Obj(m.into_iter().filter(|(k, _)| !matches!(k.as_str(), "took" | "_scroll_id" | "pit_id" | "id")).map(|(k, v)| (k, walk(v))).collect()),
+            Value::Arr(a) => Value::Arr(a.into_iter().map(walk).collect()),
+            Value::Str(s) => Value::Str(s.replace("loop:items", "items")),
+            other => other,
+        }
+    }
+    match parse(text.as_bytes()) {
+        Ok(Some(v)) => walk(v).to_json(),
+        _ => text.to_string(),
+    }
+}
+
+/// What a reader gets of `items` named as `index` (`items`, or `loop:items` through the
+/// loopback remote): every request that reads a loopback, each answer settled.
+async fn reads_of(c: &Cluster, index: &str, who: &Sender) -> Vec<(String, u16, String)> {
+    let mut out = Vec::new();
+    let field = |text: &str, k: &str| parse(text.as_bytes()).ok().flatten().and_then(|v| v.get(k).and_then(Value::as_str).map(str::to_string)).unwrap_or_default();
+    for (what, m, path, body) in [
+        ("count", "POST", "_count", r#"{"query":{"match_all":{}}}"#),
+        ("count by a field", "POST", "_count", r#"{"query":{"term":{"tag":"t1"}}}"#),
+        ("search", "POST", "_search", r#"{"sort":[{"n":"asc"}]}"#),
+        ("terms enum", "POST", "_terms_enum", r#"{"field":"tag"}"#),
+        ("graph", "POST", "_graph/explore", r#"{"query":{"match_all":{}},"controls":{"use_significance":false,"sample_size":100},"vertices":[{"field":"tag","min_doc_count":1,"shard_min_doc_count":1}]}"#),
+        ("a vector tile", "GET", "_mvt/loc/0/0/0", ""),
+    ] {
+        let (s, text) = send(c, m, &format!("/{index}/{path}"), body, who).await;
+        out.push((what.to_string(), s, settled(&text)));
+    }
+    // A scroll: its first page, then the next by its id.
+    let (s, first) = send(c, "POST", &format!("/{index}/_search?scroll=1m"), r#"{"size":1,"sort":[{"n":"asc"}]}"#, who).await;
+    out.push(("a scroll".into(), s, settled(&first)));
+    if s == 200 {
+        let (s, next) = send(c, "POST", "/_search/scroll", &format!(r#"{{"scroll":"1m","scroll_id":"{}"}}"#, field(&first, "_scroll_id")), who).await;
+        out.push(("a scroll's next page".into(), s, settled(&next)));
+    }
+    // A point in time: opened, then searched.
+    let (s, pit) = send(c, "POST", &format!("/{index}/_pit?keep_alive=1m"), "", who).await;
+    out.push(("a point in time".into(), s, settled(&pit)));
+    if s == 200 {
+        let (s, hits) = send(c, "POST", "/_search", &format!(r#"{{"pit":{{"id":"{}"}},"sort":[{{"n":"asc"}}]}}"#, field(&pit, "id")), who).await;
+        out.push(("a point in time's search".into(), s, settled(&hits)));
+    }
+    out
+}
+
+/// A loopback remote is this node's own indices, and reading them through it is the local
+/// read: `loop:items` answers each reader exactly what `items` answers it, for every request
+/// that reads a loopback (`_count`, a search, a scroll, a point in time, `_terms_enum`,
+/// `_graph/explore`, a vector tile). A role query, field level security, the per-index route's
+/// scope and a browser key's filter each bound it as they bound the local read: a loopback is
+/// never a way around a restriction. `_rank_eval` names no remote unless a superuser asks.
+#[tokio::test]
+async fn a_loopback_remote_reads_exactly_as_the_local_request() {
+    let c = Cluster::in_memory("loopread").await;
+    let mapping = r#"{"settings":{"number_of_shards":1},"mappings":{"properties":{"tenant":{"type":"keyword"},"tag":{"type":"keyword"},"n":{"type":"integer"},"loc":{"type":"geo_point"},"body":{"type":"text"}}}}"#;
+    for (m, u, b) in [
+        ("PUT", "/items", mapping),
+        ("PUT", "/other", mapping),
+        ("PUT", "/other/_doc/1?refresh=true", r#"{"tenant":"a","tag":"o1","n":1}"#),
+        ("PUT", "/_cluster/settings", r#"{"persistent":{"cluster.remote.loop.seeds":["127.0.0.1:9300"]}}"#),
+        ("PUT", "/_security/role/full", r#"{"indices":[{"names":["items"],"privileges":["read"]}]}"#),
+        ("PUT", "/_security/role/dls", r#"{"indices":[{"names":["items"],"privileges":["read"],"query":{"term":{"tenant":"a"}}}]}"#),
+        ("PUT", "/_security/role/fls", r#"{"indices":[{"names":["items"],"privileges":["read"],"field_security":{"grant":["tenant","n","loc","body"]}}]}"#),
+        ("PUT", "/_security/user/full", r#"{"password":"full-password-1","roles":["full"]}"#),
+        ("PUT", "/_security/user/dls", r#"{"password":"dls-password-1","roles":["dls"]}"#),
+        ("PUT", "/_security/user/fls", r#"{"password":"fls-password-1","roles":["fls"]}"#),
+    ] {
+        let (s, v) = call(&c, m, u, b, None).await;
+        assert!(s < 300, "{m} {u}: {s} {}", v.to_json());
+    }
+    for i in 1..=4 {
+        let doc = format!(r#"{{"tenant":"{}","tag":"t{i}","n":{i},"loc":{{"lat":1,"lon":1}},"body":"quick fox"}}"#, if i <= 2 { "a" } else { "b" });
+        assert_eq!(call(&c, "PUT", &format!("/items/_doc/{i}?refresh=true"), &doc, None).await.0, 201);
+    }
+    let key = r#"{"name":"page","metadata":{"roll_browser":{"limits":{"allow_scripts":true}}},"role_descriptors":{"roll_browser":{"indices":[{"names":["items"],"privileges":["read"],"query":{"term":{"tenant":"a"}}}]}}}"#;
+    let (s, k) = call(&c, "POST", "/_security/api_key", key, None).await;
+    assert_eq!(s, 200, "{}", k.to_json());
+    let part = |f: &str| k.get(f).and_then(Value::as_str).unwrap_or_default().to_string();
+    let browser = format!("ApiKey {}", base64::engine::general_purpose::STANDARD.encode(format!("{}:{}", part("id"), part("api_key"))));
+
+    let readers = [
+        ("a reader of everything", Sender::Auth(Some(basic("full")))),
+        ("a role query", Sender::Auth(Some(basic("dls")))),
+        ("field level security", Sender::Auth(Some(basic("fls")))),
+        ("the per-index route on the index", Sender::Scoped("items")),
+        ("the per-index route on another index", Sender::Scoped("other")),
+        ("a browser key", Sender::Auth(Some(browser))),
+    ];
+    let mut failures: Vec<String> = Vec::new();
+    let count = |rows: &[(String, u16, String)], what: &str| rows.iter().find(|(w, _, _)| w == what).map(|(_, s, t)| (*s, t.clone())).unwrap_or_default();
+    for (reader, who) in &readers {
+        let local = reads_of(&c, "items", who).await;
+        let looped = reads_of(&c, "loop:items", who).await;
+        if local.len() != looped.len() {
+            failures.push(format!("{reader}: {} local answers, {} through the loopback", local.len(), looped.len()));
+        }
+        for ((what, ls, lt), (_, rs, rt)) in local.iter().zip(&looped) {
+            // The same status, and the same answer when there is one (a refusal names the
+            // request's own expression).
+            if ls != rs || (*ls == 200 && lt != rt) {
+                failures.push(format!("{reader}, {what}: local {ls} {lt}\n  through the loopback {rs} {rt}"));
+            }
+        }
+        // The restriction is there to bound: what each reader gets through the loopback.
+        let (all, by_tag) = (count(&looped, "count"), count(&looped, "count by a field"));
+        let expected: (u16, &str, &str) = match *reader {
+            "a reader of everything" | "the per-index route on the index" => (200, r#""count":4"#, r#""count":1"#),
+            "a role query" => (200, r#""count":2"#, r#""count":1"#),
+            "field level security" => (200, r#""count":4"#, r#""count":0"#),
+            _ => (0, "", ""),
+        };
+        if expected.0 != 0 && (all.0 != expected.0 || !all.1.contains(expected.1) || !by_tag.1.contains(expected.2)) {
+            failures.push(format!("{reader}: counts through the loopback {all:?} {by_tag:?}"));
+        }
+        if *reader == "the per-index route on another index" && looped.iter().any(|(_, s, _)| *s == 200) {
+            failures.push(format!("{reader}: an answer through the loopback {looped:?}"));
+        }
+        if *reader == "a reader of everything" && looped.iter().any(|(_, s, _)| *s != 200) {
+            failures.push(format!("{reader}: not every request answers through the loopback {:?}", looped.iter().map(|(w, s, _)| (w, s)).collect::<Vec<_>>()));
+        }
+        if *reader == "a browser key" && (count(&looped, "search").1.contains(r#""tenant":"b""#) || !count(&looped, "search").1.contains(r#""tenant":"a""#)) {
+            failures.push(format!("{reader}: the search through the loopback {:?}", count(&looped, "search")));
+        }
+    }
+    assert!(failures.is_empty(), "{} failures:\n{}", failures.len(), failures.join("\n"));
+
+    // `_rank_eval` is authorized on its names as written: a remote's are no index a role grants.
+    let eval = r#"{"requests":[{"id":"q","request":{"query":{"match_all":{}}},"ratings":[{"_index":"items","_id":"1","rating":1}]}],"metric":{"precision":{"k":4}}}"#;
+    let (s, text) = send(&c, "POST", "/loop:items/_rank_eval", eval, &Sender::Auth(Some(basic("full")))).await;
+    assert!(s == 403 && text.contains("indices:data/read/rank_eval") && text.contains("loop:items"), "_rank_eval over a remote, a reader: {s} {text}");
+    assert_eq!(send(&c, "POST", "/items/_rank_eval", eval, &Sender::Auth(Some(basic("full")))).await.0, 200);
+    assert_eq!(send(&c, "POST", "/loop:items/_rank_eval", eval, &Sender::Auth(None)).await.0, 200);
+}
