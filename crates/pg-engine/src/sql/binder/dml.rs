@@ -335,7 +335,10 @@ impl Binder<'_, '_> {
             });
             domain_checks.push(match c.domain {
                 Some(d) => self.domain_coerce(d)?,
-                None => None,
+                // (A composite column's fields of domains are checked as the row is formed
+                // too: whatever made the value, a field assigned alone or a parameter
+                // read by the type's input, it isn't stored unchecked.)
+                None => self.composite_coerce(&c.ty)?,
             });
         }
         let mut checks = Vec::new();
@@ -2200,7 +2203,8 @@ impl Binder<'_, '_> {
             let value = if path.len() == 1 {
                 let fty = fields[i].1.clone();
                 let field = f.sval.clone();
-                self.coerce_with(value, &fty, crate::types::cast::CastContext::Assignment, &|from| {
+                let lit = matches!(value, Expr::Const(Value::Text(_), DataType::Unknown)).then(|| value.clone());
+                let v = self.coerce_with(value, &fty, crate::types::cast::CastContext::Assignment, &|from| {
                     with_pos(
                         Error::new(
                             code::DATATYPE_MISMATCH,
@@ -2213,7 +2217,16 @@ impl Binder<'_, '_> {
                         .hint("You will need to rewrite or cast the expression."),
                         loc,
                     )
-                })?
+                })?;
+                // (A field of a domain: what is assigned to it is coerced to the domain,
+                // constraints and all; a literal for an array of one is read as that type.)
+                match self.cat.composite_domains.get(&fields.oid).and_then(|m| m.get(&field)).copied() {
+                    Some(d) => match &lit {
+                        Some(l) if self.cat.domain_type(d).is_some_and(|(_, array)| array) => self.literal_domain_check(l, v, Some(d))?,
+                        _ => self.domain_check(v, d)?,
+                    },
+                    None => v,
+                }
             } else {
                 self.assign_path(inner_base, &path[1..], value, &f.sval, loc)?
             };

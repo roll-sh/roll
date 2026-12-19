@@ -1423,10 +1423,21 @@ fn run_routine(
             None => Ok(None),
         }
     };
+    // (So does one of a composite type whose fields are of domains: `Binder::composite_coerce`.
+    // No binder is made where no composite type has such a field.)
+    let fields = |ty: &DataType| -> Result<_> {
+        if !matches!(ty, DataType::Row(_) | DataType::Array(_)) || ctx.with_catalog(|c| c.composite_domains.is_empty()) {
+            return Ok(None);
+        }
+        Binder::new(ctx, Vec::new()).composite_coerce(ty)
+    };
     let mut in_slots = Vec::new();
     for (i, ((name, ty), v)) in f.args.iter().zip(args).enumerate() {
         let slot = it.push_var(name.as_deref().unwrap_or(""), ty.clone(), v);
-        it.vars[slot].domain = domain(f.arg_domain(i))?;
+        it.vars[slot].domain = match domain(f.arg_domain(i))? {
+            Some(d) => Some(d),
+            None => fields(ty)?,
+        };
         in_slots.push(slot);
     }
     for (i, (name, ty)) in f.out_cols.iter().enumerate() {
@@ -1439,7 +1450,10 @@ fn run_routine(
             None => it.push_var(name, ty.clone(), empty_value(ty)),
         };
         if it.vars[slot].domain.is_none() {
-            it.vars[slot].domain = domain(f.out_domains.get(i).copied().flatten())?;
+            it.vars[slot].domain = match domain(f.out_domains.get(i).copied().flatten())? {
+                Some(d) => Some(d),
+                None => fields(ty)?,
+            };
         }
         it.out_slots.push(slot);
     }
@@ -2859,7 +2873,7 @@ impl<'c, 'a> Interp<'c, 'a> {
             {
                 return Ok((
                     self.vars[s].ty.clone(),
-                    self.vars[s].domain.as_ref().map(|d| d.oid),
+                    self.vars[s].domain.as_ref().filter(|d| d.fields.is_empty()).map(|d| d.oid),
                 ));
             }
             if parts.len() == 2
@@ -2875,7 +2889,7 @@ impl<'c, 'a> Interp<'c, 'a> {
             {
                 return Ok((
                     self.vars[s].ty.clone(),
-                    self.vars[s].domain.as_ref().map(|d| d.oid),
+                    self.vars[s].domain.as_ref().filter(|d| d.fields.is_empty()).map(|d| d.oid),
                 ));
             }
         }
@@ -2896,13 +2910,24 @@ impl<'c, 'a> Interp<'c, 'a> {
                 let (ty, domain) = self.resolve_type_domain(ty)?;
                 let domain = match domain {
                     Some(d) => Binder::new(&self.cx(), Vec::new()).domain_coerce(d)?,
+                    // (A composite whose fields are of domains: what is assigned to the
+                    // variable, or to one of its fields, is checked against them.)
+                    None if matches!(ty, DataType::Row(_) | DataType::Array(_))
+                        && !self.cx().with_catalog(|c| c.composite_domains.is_empty()) =>
+                    {
+                        Binder::new(&self.cx(), Vec::new()).composite_coerce(&ty)?
+                    }
                     None => None,
                 };
                 let value = match default {
                     Some(e) => self.eval(e, Some(&ty))?.0,
                     None => empty_value(&ty),
                 };
-                if let Some(dc) = &domain {
+                // (A composite variable without a DEFAULT starts out NULL as a whole: its
+                // fields' domains have nothing to check yet.)
+                if let Some(dc) = &domain
+                    && (default.is_some() || dc.fields.is_empty())
+                {
                     dc.check(&value, &self.cx())?;
                 }
                 if *not_null && value.is_null() {
@@ -3127,6 +3152,13 @@ impl<'c, 'a> Interp<'c, 'a> {
             && let Some(d) = &var.domain
         {
             d.check(&cur, ctx)?;
+        }
+        // (A field of a composite whose fields are of domains takes what its own domain
+        // allows: `DomainCoerce::fields`.)
+        if let (Some(f), Some(d)) = (p.field, &var.domain)
+            && let Some((_, fd)) = d.fields.iter().find(|(i, _)| *i == f)
+        {
+            fd.check(&cur, ctx)?;
         }
         match p.field {
             Some(f) => {
@@ -3814,7 +3846,7 @@ impl<'c, 'a> Interp<'c, 'a> {
                                 (
                                     if self.out_slots.len() == 1 { String::new() } else { self.vars[s].name.clone() },
                                     self.vars[s].ty.clone(),
-                                    self.vars[s].domain.as_ref().map(|d| d.oid),
+                                    self.vars[s].domain.as_ref().filter(|d| d.fields.is_empty()).map(|d| d.oid),
                                 )
                             })
                             .collect(),

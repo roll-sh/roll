@@ -1695,6 +1695,36 @@ impl<'b, 'a> Binder<'b, 'a> {
         cc: CastContext,
         err: &dyn Fn(&DataType) -> Error,
     ) -> Result<Expr> {
+        // (A value made a composite whose fields are of domains owes them their checks:
+        // `with_field_domains`. Nothing to do where no composite type has such a field, or
+        // the value is of the type already.)
+        if self.cat.composite_domains.is_empty() || !matches!(to, DataType::Row(_) | DataType::Array(_)) || e.ty() == *to {
+            return self.coerce_unchecked(e, to, cc, err);
+        }
+        // (A ROW() is coerced field by field, each to its domain: nothing more to check. A
+        // literal is read by the type's input function as the statement is analyzed: where
+        // it is written, for the error's position.)
+        let row = matches!(e, Expr::Row(..));
+        let literal = match &e {
+            Expr::Const(Value::Text(s), DataType::Unknown) => Some(self.lit_locs.get(&(s.as_ptr() as usize)).copied().unwrap_or(-1)),
+            Expr::Const(_, DataType::Unknown) => Some(-1),
+            _ => None,
+        };
+        let out = self.coerce_unchecked(e, to, cc, err)?;
+        if row {
+            return Ok(out);
+        }
+        self.with_field_domains(out, to, literal)
+    }
+
+    /// `coerce_with` but for a composite's fields' domain checks.
+    fn coerce_unchecked(
+        &mut self,
+        e: Expr,
+        to: &DataType,
+        cc: CastContext,
+        err: &dyn Fn(&DataType) -> Error,
+    ) -> Result<Expr> {
         if matches!(to, DataType::Any | DataType::Unknown) || to.is_polymorphic() {
             if let (DataType::Any, Expr::Param(i, DataType::Unknown)) = (to, &e) {
                 self.untyped_params.push(*i);
@@ -1947,7 +1977,11 @@ impl<'b, 'a> Binder<'b, 'a> {
                 let n = items.len();
                 let mut items = items.into_iter();
                 let mut out = Vec::with_capacity(tf.len());
-                for (i, (_, ft)) in tf.iter().enumerate() {
+                // (The fields of domains: each column is coerced to its field's type, a
+                // domain's with its constraints, coerce_record_to_complex; shown as the
+                // casts they are, `ROW((x)::d, ..)::t`.)
+                let field_domains = to.row_oid().and_then(|o| self.cat.composite_domains.get(&o).cloned());
+                for (i, (fname, ft)) in tf.iter().enumerate() {
                     let item = items.next().ok_or_else(|| cannot("few"))?;
                     // (A column that can't be coerced: coerce_record_to_complex's error.)
                     let from_col = item.ty();
@@ -1956,7 +1990,18 @@ impl<'b, 'a> Binder<'b, 'a> {
                             format!("Cannot cast type {} to {} in column {}.", from_col.display(), ft.display(), i + 1),
                         )
                     };
-                    out.push(self.coerce_with(item, ft, cc, &col_err)?);
+                    let domain = field_domains.as_ref().and_then(|m| m.get(fname)).copied();
+                    // (A literal for a field of an array of a domain is read as that array
+                    // type, its elements checked now: `literal_domain_check`.)
+                    let lit = (domain.is_some() && matches!(item, Expr::Const(Value::Text(_), DataType::Unknown))).then(|| item.clone());
+                    let x = self.coerce_with(item, ft, cc, &col_err)?;
+                    out.push(match (domain, &lit) {
+                        (Some(d), Some(l)) if self.cat.domain_type(d).is_some_and(|(_, array)| array) => {
+                            self.literal_domain_check(l, x, Some(d))?
+                        }
+                        (Some(d), _) => self.domain_check(x, d)?,
+                        (None, _) => x,
+                    });
                 }
                 if n > tf.len() {
                     return Err(cannot("many"));
@@ -2081,7 +2126,7 @@ impl<'b, 'a> Binder<'b, 'a> {
     /// The (non-array) domain a value has: a domain-typed column, or a cast to a domain.
     fn domain_of(&self, e: &Expr) -> Option<u32> {
         let (level, col) = match e {
-            Expr::CoerceToDomain(_, d) => return (!d.array).then_some(d.oid),
+            Expr::CoerceToDomain(_, d) => return (!d.array && d.fields.is_empty()).then_some(d.oid),
             Expr::Col(i, _) => (self.levels.len().checked_sub(1)?, *i),
             Expr::Outer(up, i, _) => (self.levels.len().checked_sub(1 + *up)?, *i),
             _ => return None,
@@ -2129,6 +2174,8 @@ impl<'b, 'a> Binder<'b, 'a> {
             out
         };
         let (level, col) = match e {
+            // (A composite's fields' checks: the value is what it was.)
+            Expr::CoerceToDomain(x, d) if !d.fields.is_empty() => return self.declared_domain_at(x, depth),
             Expr::CoerceToDomain(_, d) => return Some(d.oid),
             // A parameter declared (by Parse) or cast to a domain.
             Expr::Param(i, _) => return self.param_domains.iter().find(|(j, _)| j == i).map(|(_, d)| *d),

@@ -1765,7 +1765,7 @@ fn populate_target(
     func: &str,
 ) -> Result<(Arc<crate::types::RowType>, Option<u32>, Option<Vec<Value>>)> {
     let domain = match c.args.first() {
-        Some(crate::sql::expr::Expr::CoerceToDomain(_, d)) => Some(d.oid),
+        Some(crate::sql::expr::Expr::CoerceToDomain(_, d)) if d.fields.is_empty() => Some(d.oid),
         _ => None,
     };
     let rec = match &a[0] {

@@ -579,7 +579,9 @@ fn key_runs(e: &Expr) -> bool {
 /// Whether casting to domain `d` runs something (`key_runs`): one of its CHECK constraints
 /// (its base domain's too) does.
 fn domain_runs(d: &crate::sql::expr::DomainCoerce) -> bool {
-    d.checks.iter().any(|(_, e)| key_runs(e)) || d.base.as_deref().is_some_and(domain_runs)
+    d.checks.iter().any(|(_, e)| key_runs(e))
+        || d.base.as_deref().is_some_and(domain_runs)
+        || d.fields.iter().any(|(_, f)| domain_runs(f))
 }
 
 /// Whether one of `b`'s keys runs something (`key_runs`).

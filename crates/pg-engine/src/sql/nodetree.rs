@@ -4379,7 +4379,7 @@ impl Tree<'_, '_, '_> {
                     names_list(&names)
                 );
             }
-            Expr::CoerceToDomain(arg, d) if d.tag => self.expr(out, arg, lvl)?,
+            Expr::CoerceToDomain(arg, d) if d.transparent() => self.expr(out, arg, lvl)?,
             Expr::CoerceToDomain(arg, d) if !d.array => {
                 out.push_str("{COERCETODOMAIN :arg ");
                 self.expr(out, arg, lvl)?;

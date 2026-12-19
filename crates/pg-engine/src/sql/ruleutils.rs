@@ -1059,7 +1059,7 @@ impl Deparser<'_, '_> {
                 // the outer side computes: `(((64)::d))::integer`.)
                 if (!showimplicit || self.subplans.is_some())
                     && !(self.subplans.is_some()
-                        && matches!(&**inner, Expr::CoerceToDomain(_, d) if !d.tag)
+                        && matches!(&**inner, Expr::CoerceToDomain(_, d) if !d.transparent())
                         || self.subplans.is_some() && matches!(&**inner, Expr::Outer(1, ..)))
                 {
                     return self.paren(inner, false, Parent::Cast);
@@ -1605,11 +1605,18 @@ impl Deparser<'_, '_> {
                 }
             }
             Expr::Default(_) => self.buf.push_str("DEFAULT"),
-            Expr::CoerceToDomain(inner, d) if d.tag => self.expr(inner, showimplicit)?,
+            Expr::CoerceToDomain(inner, d) if d.transparent() => self.expr(inner, showimplicit)?,
             Expr::CoerceToDomain(inner, d) => {
-                self.open();
-                self.paren(inner, false, Parent::Cast)?;
-                self.close();
+                match &**inner {
+                    // (A constant of an array-of-domain type is that type's own: array_in
+                    // read the literal as it, `'{1}'::d[]`, `NULL::d[]`.)
+                    Expr::Const(v, t) if d.array => self.constant(v, t, -1),
+                    _ => {
+                        self.open();
+                        self.paren(inner, false, Parent::Cast)?;
+                        self.close();
+                    }
+                }
                 self.buf.push_str("::");
                 let name = match self.cat.domain_type(d.oid) {
                     Some((x, array)) => format!(

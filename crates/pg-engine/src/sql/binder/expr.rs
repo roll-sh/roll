@@ -1681,6 +1681,15 @@ impl Binder<'_, '_> {
         } else {
             None
         };
+        // (A composite result made of the query's columns: each is its field, a domain's
+        // with its constraints.)
+        let d = d.or_else(|| match &f.ret {
+            DataType::Row(r) if r.oid != 0 && r.fields.len() == n && n > 1 => {
+                let name = r.fields.get(i).map(|(name, _)| name.as_str()).unwrap_or_default();
+                self.cat.composite_domains.get(&r.oid).and_then(|m| m.get(name)).copied()
+            }
+            _ => None,
+        });
         match d {
             Some(d) => self.domain_check(e, d),
             None => Ok(e),
@@ -1763,7 +1772,76 @@ impl Binder<'_, '_> {
             checks,
             tag: false,
             base,
+            fields: Vec::new(),
         })))
+    }
+
+    /// The checks a value of composite type `ty` (or of an array of one) owes its fields'
+    /// domains (`DomainCoerce::fields`): wherever a row becomes the composite (a ROW() cast,
+    /// the type's input, a row stored in a column of it) PostgreSQL coerces each field to
+    /// its type, a domain's with its constraints. None: no field of a domain at any depth
+    /// (and nothing looked up where no composite type has one).
+    pub(crate) fn composite_coerce(&mut self, ty: &DataType) -> Result<Option<Arc<crate::sql::expr::DomainCoerce>>> {
+        if self.cat.composite_domains.is_empty() {
+            return Ok(None);
+        }
+        let (row, array) = match ty {
+            DataType::Row(r) if r.oid != 0 => (r.clone(), false),
+            DataType::Array(e) => match &**e {
+                DataType::Row(r) if r.oid != 0 => (r.clone(), true),
+                _ => return Ok(None),
+            },
+            _ => return Ok(None),
+        };
+        crate::stack::check()?;
+        let domains = self.cat.composite_domains.get(&row.oid).cloned();
+        let mut fields = Vec::new();
+        for (i, (name, ft)) in row.fields.iter().enumerate() {
+            let c = match domains.as_ref().and_then(|m| m.get(name)).copied() {
+                Some(d) => self.domain_coerce(d)?,
+                None => self.composite_coerce(ft)?,
+            };
+            if let Some(c) = c {
+                fields.push((i, c));
+            }
+        }
+        if fields.is_empty() {
+            return Ok(None);
+        }
+        let name = row.name.as_deref().unwrap_or_default().to_string();
+        Ok(Some(Arc::new(crate::sql::expr::DomainCoerce {
+            oid: if array { row.array_oid } else { row.oid },
+            shown: name.clone(),
+            name,
+            schema: String::new(),
+            array,
+            not_null: false,
+            checks: Vec::new(),
+            tag: false,
+            base: None,
+            fields,
+        })))
+    }
+
+    /// `e`, just made a value of `to`, with the checks a composite `to` owes its fields'
+    /// domains (`composite_coerce`). `literal`: `e` came of a literal (written there) through
+    /// the type's input function, which PostgreSQL runs (and whose domains it checks) as the
+    /// statement is analyzed; anything else is checked when it is evaluated.
+    pub(crate) fn with_field_domains(&mut self, e: Expr, to: &DataType, literal: Option<i32>) -> Result<Expr> {
+        if self.deparse || matches!(&e, Expr::CoerceToDomain(_, d) if !d.fields.is_empty()) {
+            return Ok(e);
+        }
+        let Some(c) = self.composite_coerce(to)? else {
+            return Ok(e);
+        };
+        Ok(match e {
+            Expr::Const(v, t) if v.is_null() => Expr::Const(v, t),
+            Expr::Const(v, t) if literal.is_some() && !self.unplanned => {
+                c.check(&v, self.ctx).map_err(|e| with_pos(e, literal.unwrap_or(-1)))?;
+                Expr::Const(v, t)
+            }
+            e => Expr::CoerceToDomain(Box::new(e), c),
+        })
     }
 
     /// `e` marked as being of the domain (or array-of-domain) type it's declared as, when
@@ -1789,6 +1867,7 @@ impl Binder<'_, '_> {
             checks: Vec::new(),
             tag: true,
             base: None,
+            fields: Vec::new(),
         };
         Ok(Expr::CoerceToDomain(Box::new(e), Arc::new(dc)))
     }
@@ -1797,7 +1876,7 @@ impl Binder<'_, '_> {
     /// declared as one.
     pub(crate) fn expr_domain(&self, e: &Expr, table: u32, attnum: i16) -> Option<u32> {
         match e {
-            Expr::CoerceToDomain(_, d) => Some(d.oid),
+            Expr::CoerceToDomain(_, d) if d.fields.is_empty() => Some(d.oid),
             Expr::Col(..) | Expr::Outer(..) if attnum > 0 => {
                 self.cat
                     .tables
@@ -8944,11 +9023,14 @@ impl Binder<'_, '_> {
             let mut items = Vec::with_capacity(cols.len());
             for (i, (c, (name, t))) in cols.iter().zip(&fields).enumerate() {
                 let e = Expr::Col(i, c.ty.clone());
-                items.push(match &declared {
+                let e = match &declared {
                     Some(f) => b.coerce_assign(e, &f[i].1, &f[i].0)?,
                     None if outs => b.coerce_assign(e, t, name)?,
                     None => e,
-                });
+                };
+                // (Each column is its field, or its OUT parameter: a domain's with its
+                // constraints, as where the function is called in FROM.)
+                items.push(b.result_domain(fdef, i, cols.len(), e)?);
             }
             // Of the declared composite type; anonymous for OUT parameters / RECORD
             // (named by the OUT parameters).
