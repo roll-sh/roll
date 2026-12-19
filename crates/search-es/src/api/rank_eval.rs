@@ -332,7 +332,10 @@ pub fn rank_eval(ctx: &Ctx) -> EsResult<Reply> {
         let joined: Vec<Rated> = hits
             .into_iter()
             .map(|h| {
-                let index = h.get("_index").map(Value::to_es_string).unwrap_or_default();
+                // A remote's hit is rated, and listed when unrated, by its index's own name
+                // (`SearchHit.getIndex()`), while the hit itself shows `alias:index` (9.5.5).
+                let shown = h.get("_index").map(Value::to_es_string).unwrap_or_default();
+                let index = shown.rsplit_once(':').map_or(shown.clone(), |(_, i)| i.to_string());
                 let id = h.get("_id").map(Value::to_es_string).unwrap_or_default();
                 let rating = rr.ratings.iter().find(|r| r.0 == index && r.1 == id).map(|r| r.2);
                 Rated { hit: h, index, id, rating }
