@@ -8,7 +8,7 @@
 //! People are named by their roll code owner (`own_…`) in these tables, as everywhere in roll
 //! code, and by that owner's name in the API.
 
-mod access;
+pub(crate) mod access;
 pub(crate) mod api;
 pub(crate) mod authority;
 pub(crate) mod comments;
@@ -372,7 +372,8 @@ pub(crate) const COLUMNS: &[(&str, &str, &str)] = &[
     ("bot_schedules", "seen_head", "TEXT"),
     // The lead a bot reports to (§5.11): a bot of the same owner that leads, or none.
     ("bots", "reports_to", "TEXT"),
-    // Older bots used explicit grants, including deliberately empty lists. Keep them selected.
+    // Selected repositories (0) or Full access (1). Bots nobody narrowed took Full access
+    // (`access::full_by_default`).
     ("bots", "full_access", "INTEGER NOT NULL DEFAULT 0"),
     // What a goal's person was last told of each issue (§5.11): `{work_id: "done" | "stuck"}`.
     ("bot_goals", "told", "TEXT NOT NULL DEFAULT '{}'"),

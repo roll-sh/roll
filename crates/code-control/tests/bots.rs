@@ -29,6 +29,8 @@ struct Reach {
     by_user: Mutex<BTreeMap<String, Orgs>>,
     owner_user: Mutex<BTreeMap<String, String>>,
     own_machines_only: AtomicBool,
+    /// roll's admins, by handle: their session is the operator's.
+    admins: Mutex<std::collections::BTreeSet<String>>,
 }
 
 impl OrgReach for Reach {
@@ -129,7 +131,8 @@ impl World {
             .header("content-type", "application/json")
             .body(axum::body::Body::from(body.map(|b| b.to_string()).unwrap_or_default()))
             .unwrap();
-        req.extensions_mut().insert(roll_auth::SignedIn { user: format!("usr_{user}"), handle: user.into(), admin: false, code_owner: Some(self.ids[user].clone()), fresh_until: 0, session: format!("ses_{user}") });
+        let admin = self.reach.admins.lock().unwrap().contains(user);
+        req.extensions_mut().insert(roll_auth::SignedIn { user: format!("usr_{user}"), handle: user.into(), admin, code_owner: Some(self.ids[user].clone()), fresh_until: 0, session: format!("ses_{user}") });
         if let Some((g, marks)) = grant {
             req.extensions_mut().insert(g);
             if let Some(m) = marks {
@@ -223,6 +226,70 @@ async fn a_bots_rights_are_the_least_of_its_own_and_its_askers() {
     assert_eq!((s, v["state"].as_str()), (StatusCode::OK, Some("paused")), "{v}");
     let (s, v) = w.as_person("ana", "POST", "/v1/code/agents/ana/bots/scribe/resume", None).await;
     assert_eq!((s, v["state"].as_str()), (StatusCode::OK, Some("active")), "{v}");
+}
+
+/// §4.1, a user's report ("my repo access list is still empty"): a bot works without a grant.
+/// Dee, roll's admin, makes a bot and sets nothing: in her chat its turn lists her repos and the
+/// org her person owns (as rolld gives an admin roll's own orgs, which her session reaches only
+/// as the operator) and pushes its own branch there. Narrowed to nothing it can't; Repository
+/// access offers what her person reaches (not just her own repos, as an admin's session saw it),
+/// and a repo her person can't reach is refused when it's granted, never saved for turns to drop.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_fresh_bot_works_in_its_persons_repos_without_a_grant() {
+    let mut w = world().await;
+    let dee = w.a.code.create_user_owner("dee", "Dee").unwrap().unwrap();
+    w.reach.owner_user.lock().unwrap().insert(dee.clone(), "usr_dee".into());
+    w.reach.admins.lock().unwrap().insert("dee".into());
+    let owns_acme = Orgs(Arc::new(BTreeMap::from([(w.acme.clone(), OrgAccess { repos: Some(RepoPermission::Admin), manages: true })])));
+    w.reach.by_user.lock().unwrap().insert("usr_dee".into(), owns_acme);
+    w.ids.insert("dee", dee);
+    let (s, v) = w.a.req("POST", "/v1/code/repos", Some(json!({ "owner": "dee", "name": "site", "visibility": "private" })), A).await;
+    assert_eq!(s, StatusCode::CREATED, "{v}");
+    let bot = "/v1/code/agents/dee/bots/rollie";
+    let (s, v) = w.as_person("dee", "POST", "/v1/code/agents/dee/bots", Some(json!({ "handle": "rollie", "home": { "kind": "sandbox" } }))).await;
+    assert_eq!((s, v["personal"].as_bool(), v["access_mode"].as_str()), (StatusCode::CREATED, Some(true), Some("full")), "{v}");
+    let turn = |key: &'static str| {
+        let w = &w;
+        async move {
+            let (s, v) = w.as_person("dee", "POST", &format!("{bot}/chat"), Some(json!({ "message": "do you have access to everything?", "key": key }))).await;
+            assert_eq!(s, StatusCode::CREATED, "{v}");
+            w.a.code.mint_turn_token(v["id"].as_str().unwrap(), i64::MAX).unwrap()
+        }
+    };
+    let token = turn("first").await;
+    let everything = json!([
+        { "repo": "acme/infra", "level": "write" }, { "repo": "dee/site", "level": "write" }, { "repo": "acme/web", "level": "write" },
+    ]);
+    assert_eq!(w.a.req("GET", &format!("{bot}/access"), None, Some(&token)).await.1, everything, "get_bot_access");
+    let url = w.a.serve().await;
+    let home = tempfile::tempdir().unwrap();
+    let push = |token: &str| {
+        let remote = format!("{}/git/acme/web.git", url.replace("http://", &format!("http://x:{token}@")));
+        let dir = home.path().join(&token[token.len() - 12..]);
+        if !common::git_raw(home.path(), home.path(), &["clone", "-q", &remote, dir.to_str().unwrap()]).status.success() {
+            return false;
+        }
+        common::write(&dir, "fix.txt", "fixed\n");
+        common::git(home.path(), &dir, &["add", "."]);
+        common::git(home.path(), &dir, &["commit", "-qm", "fix"]);
+        common::git_raw(home.path(), &dir, &["push", "-q", "origin", "HEAD:bot/rollie/fix"]).status.success()
+    };
+    assert!(push(&token), "a fresh bot pushes its own branch in its person's repo");
+
+    // Narrowed to nothing: the next turn lists nothing and can't push.
+    let (s, v) = w.as_person("dee", "PUT", &format!("{bot}/access"), Some(json!([]))).await;
+    assert_eq!((s, &v), (StatusCode::OK, &json!([])), "{v}");
+    let narrowed = turn("narrowed").await;
+    assert_eq!(w.a.req("GET", &format!("{bot}/access"), None, Some(&narrowed)).await.1, json!([]));
+    assert!(!push(&narrowed), "a narrowed bot can't push there");
+    // Narrowing offers what her person reaches, and refuses what it doesn't.
+    let (_, settings) = w.as_person("dee", "GET", &format!("{bot}/access?view=settings"), None).await;
+    let offered: Vec<&str> = settings["available"].as_array().unwrap().iter().filter_map(|r| r["repo"].as_str()).collect();
+    assert_eq!(offered, ["acme/infra", "dee/site", "acme/web"], "{settings}");
+    let (s, v) = w.as_person("dee", "PUT", &format!("{bot}/access"), Some(json!([{ "repo": "ana/notes", "level": "read" }]))).await;
+    assert_eq!((s, v["code"].as_str()), (StatusCode::FORBIDDEN, Some("beyond_your_rights")), "{v}");
+    assert!(v["error"].as_str().is_some_and(|e| e.contains("@dee has no access to ana/notes")), "{v}");
+    assert_eq!(w.a.req("GET", &format!("{bot}/access"), None, Some(&narrowed)).await.1, json!([]), "nothing saved");
 }
 
 /// Full access tracks membership, repo creation and the org's opt-out even for existing tokens.

@@ -156,7 +156,8 @@ CREATE TABLE bots (
   UNIQUE (owner_id, handle_lower)
 );
 
--- Per-repository limits in selected mode. An empty selection grants nothing (§4).
+-- Per-repository limits in selected mode, which someone chose (a bot starts with Full access,
+-- §4.1). An empty selection grants nothing.
 CREATE TABLE bot_access (
   bot_id   TEXT NOT NULL,
   repo_id  TEXT NOT NULL,
@@ -693,10 +694,27 @@ pub struct BotCaller {
    write. A personal bot also follows its person's orgs. **Selected repositories** uses
    `bot_access.level` for that repo, with no grant for an absent repo,
 2. the principal's permission on the repo (`repo_permission` as that person, with their orgs
-   from `orgs_of`),
+   from `orgs_of_owner`; roll's admin also owns roll's own orgs there, the ones billing counts as
+   roll's: roll's names and the orgs the operator made, which their session reaches only as the
+   operator, read on every request, so losing admin ends it),
 3. for a personal bot, its person's permission on the repo,
 4. for a personal bot in an org's repo, nothing unless that org's
    `owner_bot_settings.personal_bots` is on.
+
+**A bot works without a grant** (the user's request: "every permission by default so I don't
+have to grant and grant"). Every bot starts with Full access: a new one from a person, the
+dashboard, the CLI, and one a Full-access bot makes in its own owner (a narrowed bot passes on
+only its current repos). Bots from before that nobody narrowed (no selected repo and no
+`PUT …/access` in their audit) took Full access once, with an `access` audit row
+(`access::full_by_default`). Selected repositories are only a way to narrow it, never a step
+anyone must take. Full access never exceeds the rules below: each request is still the least
+of the bot's own access, its asker's rights and its person's.
+
+`PUT …/access` saves only what a turn could use: a personal bot's repo must be one its person
+reaches now with that level (403 `beyond_your_rights`, or `personal_bots_off` when the org opted
+out), whoever grants it, and Repository access offers exactly those (`settings::repo_options`:
+the bot's person, within the caller's rights). A grant its turns would drop is refused, never
+saved.
 
 `owns` and `manages` are false for every bot caller. A bot manages nothing: an org bot's
 token no longer makes it the org.
@@ -986,7 +1004,7 @@ Each flow names existing functions with their file, and new ones as **new**.
    - home: one of my online machines, or "a private sandbox",
    - provider and model, from that home's `ProviderInfo.models` (`crates/agent-proto/src/lib.rs:1645-1829`),
    - instructions,
-   - Full access, on by default. The maker can turn it off to start with no repositories.
+   - Full access, on by default (§4.1). The maker can turn it off to start with no repositories.
 2. `POST /v1/code/agents/{owner}/bots` (**new**) checks, in one `db.write`:
    - the caller `manages` the owner,
    - the handle is free (`UNIQUE (owner_id, handle_lower)`),
@@ -1984,8 +2002,9 @@ When a selection blocks work, the bot can link its admin to **… → Repository
 The same controls are in the profile's **Access** group. **Full access** follows current
 permissions on every request (§4.1). Turning it off keeps today's levels as a selection.
 Above the 200-repository selection limit, the admin must confirm starting with none.
-**Off**, **Read** and **Write** then change one repo at a time. Older bots retain their
-selections, including empty lists. Opening the sheet reads the current permissions again.
+**Off**, **Read** and **Write** then change one repo at a time. A bot's selection is kept as
+set; older bots nobody narrowed took Full access (§4.1). Opening the sheet reads the current
+permissions again.
 If an edit would also reduce other grants after a role change, the admin confirms it first.
 
 When leading a goal or acting outside that chat, `refuse_lead_code` enforces planning only.
@@ -2300,7 +2319,7 @@ its own catalogue row: today the prefix row `/v1/code/agents/{owner}/` decides b
 | `POST …/bots/{handle}/memory/{id}/confirm` | admin, in their session | `{owner_wide?}` → `MemoryEntry` | 400, 403 `needs_session`, 404 | ADMIN, `session_only` |
 | `DELETE …/bots/{handle}/memory/{id}` | admin, person | → 204 | 404 | ADMIN |
 | `GET …/bots/{handle}/access` | member | → `BotAccess[]`, or `BotAccessSettings` with `?view=settings` | 404 | R |
-| `PUT …/bots/{handle}/access` | admin, person | `BotAccessInput` → `BotAccess[]` | 403 `beyond_your_rights` (a person can't grant past their own access) | ADMIN |
+| `PUT …/bots/{handle}/access` | admin, person | `BotAccessInput` → `BotAccess[]` | 403 `beyond_your_rights` (a person can't grant past their own access, nor a personal bot past its person's), `personal_bots_off` | ADMIN |
 | `GET …/bots/{handle}/usage?month=2026-12` | member | → `BotUsage` | 404 | R |
 | `GET …/bots/{handle}/audit?before=` | admin, person | → `AuditEntry[]` (50 a page) | 404 | ADMIN |
 | `POST …/bots/{handle}/pause`, `/resume` | admin, person | → `Bot` | | ADMIN |

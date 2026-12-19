@@ -191,3 +191,21 @@ impl BotCaller {
         self.access.permission(&repo.owner_id, &repo.id)
     }
 }
+
+/// Bots work without a grant (docs/code/bots.md §4.1): every bot that nobody narrowed (no
+/// selected repo, and no `PUT …/access` in its audit) takes Full access, with a row in its audit
+/// saying so. A selection someone set stays as it is. Older bots started with an empty
+/// selection, which can't be told from one chosen at creation: that counts as never set.
+pub(crate) fn full_by_default(c: &code_sql::Conn<'_>) -> code_sql::Result<()> {
+    let bots: Vec<(String, String)> = c.query(
+        "SELECT b.id, b.owner_id FROM bots b WHERE b.full_access = 0 AND NOT EXISTS (SELECT 1 FROM bot_access a WHERE a.bot_id = b.id) \
+         AND NOT EXISTS (SELECT 1 FROM bot_audit u WHERE u.bot_id = b.id AND u.action = 'access')",
+        (),
+        |r| Ok((r.get(0)?, r.get(1)?)),
+    )?;
+    for (id, owner) in bots {
+        c.execute("UPDATE bots SET full_access = 1 WHERE id = ?", [id.as_str()])?;
+        super::audit(c, &owner, Some(&id), super::OPERATOR, "access", &json!({ "mode": "full", "why": "default" }))?;
+    }
+    Ok(())
+}

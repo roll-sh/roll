@@ -524,14 +524,16 @@ async fn options(State(code): S, caller: Caller, Path(owner): Path<String>) -> R
     Ok(Json(json!({ "homes": homes, "endpoints": endpoints, "repos": repos, "manage": Code::manages(&caller, &o.id) })))
 }
 
-/// Repositories available for selection follow the same rules as Full access.
+/// Repositories available for selection follow the same rules as Full access: a personal bot's are
+/// what its person reaches now (never the caller's, who may be an admin editing it), within the
+/// caller's own rights.
 pub(super) fn repo_options(code: &Code, caller: &Caller, o: &Owner) -> Result<Vec<Value>> {
     use super::access::Access;
     if let Some(me) = caller.bot() {
         return me.access.json(code, None);
     }
-    let person = (o.kind == OwnerKind::User).then_some(caller);
-    let mut access = Access::Full(Access::owners(code, &o.id, person)?);
+    let person = if o.kind == OwnerKind::User { code.person_caller(&o.id)? } else { None };
+    let mut access = Access::Full(Access::owners(code, &o.id, person.as_ref())?);
     access.limit_to(Some(caller));
     access.json(code, None)
 }

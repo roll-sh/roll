@@ -2150,6 +2150,50 @@ async fn an_orgs_billing_is_read_by_its_members_and_run_by_its_admins() {
     assert_eq!(http.post(format!("{api}/v1/billing/stripe/webhook")).body("{}").send().await.unwrap().status(), 400);
 }
 
+/// docs/code/bots.md §4.1 (a user's report: "my repo access list is still empty"): roll's admin
+/// reaches roll's own org only as the operator, with no membership, so their own bot reached none
+/// of it. Now an admin's person owns roll's own orgs: their bot, given nothing, lists and works
+/// in roll's repo, and stops when they're no longer an admin.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_admins_own_bot_works_in_rolls_own_repos() {
+    let home = tempfile::tempdir().unwrap();
+    let env = vec![
+        ("ROLL_ADMIN_TOKEN", TOKEN.to_string()),
+        ("ROLL_DASHBOARD_ORIGIN", DASHBOARD.to_string()),
+        ("ROLL_PRODUCTS", "code".to_string()),
+        ("ROLL_ACCOUNTS_OUTBOX", home.path().join("outbox").display().to_string()),
+    ];
+    let mut cmd = rolld(home.path(), &[], &env);
+    let started = common::on_any_port(&mut cmd, common::LISTENERS, home.path());
+    let mut child = cmd.stdout(Stdio::null()).spawn().expect("rolld starts");
+    let api = started.addrs(&mut child).await.url("api");
+    let _d = Rolld(child);
+    let http = reqwest::Client::builder().timeout(Duration::from_secs(30)).build().unwrap();
+    let up = std::time::Instant::now();
+    while !http.get(format!("{api}/v1/info")).bearer_auth(TOKEN).send().await.is_ok_and(|r| r.status().is_success()) {
+        assert!(up.elapsed() < Duration::from_secs(60), "rolld didn't answer:\n{}", started.tail());
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    let cookie = sign_in_as(&http, &api, &home.path().join("outbox"), "cy@example.com", true).await;
+    let session: serde_json::Value = http.get(format!("{api}/v1/accounts/session")).header("cookie", &cookie).send().await.unwrap().json().await.unwrap();
+    let csrf = session["csrf"].as_str().unwrap().to_string();
+    let operator = |method: reqwest::Method, path: &str, body: serde_json::Value| http.request(method, format!("{api}{path}")).bearer_auth(TOKEN).json(&body).send();
+    assert_eq!(operator(reqwest::Method::POST, "/v1/orgs", serde_json::json!({ "name": "roll" })).await.unwrap().status(), 201);
+    assert_eq!(operator(reqwest::Method::POST, "/v1/code/repos", serde_json::json!({ "owner": "roll", "name": "site" })).await.unwrap().status(), 201);
+    let r = http.post(format!("{api}/v1/code/agents/cy/bots")).header("cookie", &cookie).header("origin", DASHBOARD).header("x-roll-csrf", &csrf)
+        .json(&serde_json::json!({ "handle": "rollie", "home": { "kind": "sandbox" } })).send().await.unwrap();
+    assert_eq!(r.status(), 201, "{}", r.text().await.unwrap());
+    let r = operator(reqwest::Method::POST, "/v1/code/owners/cy/tokens", serde_json::json!({ "name": "agent:rollie" })).await.unwrap();
+    let token = r.json::<serde_json::Value>().await.unwrap()["token"].as_str().unwrap().to_string();
+    let access = || async { http.get(format!("{api}/v1/code/agents/cy/bots/rollie/access")).bearer_auth(&token).send().await.unwrap().json::<serde_json::Value>().await.unwrap() };
+    assert_eq!(access().await, serde_json::json!([{ "repo": "roll/site", "level": "write" }]));
+    let r = http.post(format!("{api}/v1/code/repos/roll/site/work")).bearer_auth(&token).json(&serde_json::json!({ "title": "from rollie" })).send().await.unwrap();
+    assert_eq!(r.status(), 201, "{}", r.text().await.unwrap());
+    let r = operator(reqwest::Method::PATCH, &format!("/v1/accounts/users/{}", session["user"]["id"].as_str().unwrap()), serde_json::json!({ "admin": false })).await.unwrap();
+    assert_eq!(r.status(), 200, "{}", r.text().await.unwrap());
+    assert_eq!(access().await, serde_json::json!([]), "no longer an admin: roll's own is no longer hers");
+}
+
 /// docs/permissions.md, "Cutting a person off": an admin's cut-off ends the person's roll code
 /// owner tokens and their machines' links (`rlm_`) too, as disabling does, and nobody else's; a
 /// second call ends nothing more.
