@@ -5864,6 +5864,21 @@ const EST_WINDOW_GROUPS: usize = 2048;
 const EST_PROBE_ROWS: usize = 4096;
 const EST_PROBE_EVERY: usize = 65_536;
 
+thread_local! {
+    /// `with_est_probe_every`'s rows on this thread (0: `EST_PROBE_EVERY`).
+    static EST_PROBE_EVERY_HERE: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// Run `f` with `ScanNode::est_displaced` on this thread opening a window of keys every `n`
+/// rows (tests: a table a tenth the size has as many windows as the big one, the later ones
+/// read by no other test; agent 352's review of agent 363's smaller fixtures). Read once a
+/// pass. `n` stays above `EST_PROBE_ROWS`: under it the windows would run back to back.
+#[doc(hidden)]
+pub fn with_est_probe_every<R>(n: usize, f: impl FnOnce() -> R) -> R {
+    let _g = crate::scoped::set(&EST_PROBE_EVERY_HERE, n, "scan::EST_PROBE_EVERY_HERE");
+    f()
+}
+
 /// A hash of the stored values of columns `cols` (ascending) of the stored row `bytes`, as
 /// they are encoded: equal for equal encodings (None: not a row read in place).
 fn stored_cols_hash(bytes: &[u8], cols: &[usize]) -> Option<u64> {
@@ -5934,6 +5949,10 @@ impl ScanNode {
         let mut seen: Vec<u64> = if probe.is_some() { vec![0; 1024] } else { Vec::new() };
         let mut distinct = 0usize;
         let (mut win, mut next_win, mut many_keys) = (0usize, 0usize, false);
+        let every = match EST_PROBE_EVERY_HERE.with(|c| c.get()) {
+            0 => EST_PROBE_EVERY,
+            n => n,
+        };
         let mut scan = txn.scan_snap(start, end, snap).raw();
         loop {
             ctx.check()?;
@@ -5962,7 +5981,7 @@ impl ScanNode {
                 if win == EST_PROBE_ROWS {
                     many_keys |= distinct > EST_WINDOW_GROUPS;
                     seen.fill(0);
-                    (win, next_win, distinct) = (0, next_win + EST_PROBE_EVERY, 0);
+                    (win, next_win, distinct) = (0, next_win + every, 0);
                 }
             }
             // (The batch's rows ranked a few hundred under one hold of the estimate's lock,

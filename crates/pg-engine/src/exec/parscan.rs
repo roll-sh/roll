@@ -117,6 +117,30 @@ const CHUNKS_PER_WORKER: usize = 64;
 /// Chunks read ahead of the one being taken, per worker.
 const AHEAD: usize = 2;
 
+thread_local! {
+    /// `with_chunks_per_worker`'s count on this thread (0: `CHUNKS_PER_WORKER`).
+    static CHUNKS_HERE: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// The chunks per worker of a scan started on this thread.
+fn chunks_per_worker() -> usize {
+    match CHUNKS_HERE.with(|c| c.get()) {
+        0 => CHUNKS_PER_WORKER,
+        n => n,
+    }
+}
+
+/// Run `f` with the scans it starts on this thread cut into `n` chunks per worker (tests: a
+/// table a tenth the size in a tenth as many chunks has chunks as long as the big one's, so
+/// that a chunk still fills several of a worker's batches, `BATCH`, and of its fills, `FILL`;
+/// agent 362's review of agent 363's smaller fixtures). Read once a scan, on its session's
+/// thread.
+#[doc(hidden)]
+pub fn with_chunks_per_worker<R>(n: usize, f: impl FnOnce() -> R) -> R {
+    let _g = crate::scoped::set(&CHUNKS_HERE, n, "parscan::CHUNKS_HERE");
+    f()
+}
+
 /// What every worker needs to make a stored row the scan's row.
 pub struct Decode {
     /// The table columns decoded (None: all).
@@ -4994,7 +5018,7 @@ impl ParScan {
 
     /// How many chunks to cut a scan into for `workers` threads.
     pub fn chunks(workers: usize) -> usize {
-        workers * CHUNKS_PER_WORKER
+        workers * chunks_per_worker()
     }
 
     fn hand_out(&mut self) {

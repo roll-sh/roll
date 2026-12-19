@@ -45131,6 +45131,30 @@ CREATE ROLE / CREATE USER that works alone, the rest knock-on. It shows the engi
 concurrent sessions' DDL, which nothing else in the pipeline does; ~/.cache/coord-unowned-gaps.md
 has the units.
 
+**parallel_scan's big tables, a tenth the size** (cand/a363-18). tests/parallel_scan.rs is the
+gate's longest binary (361 s on one thread: its tests run one at a time, they read process-wide
+counters), and seven of its tests load 420,000 rows. The first two, parallel_scans_match_serial
+and parallel_joins_match_serial, now load 42,000, with what a plan or a scan weighs the table
+against a tenth too (`TENTH`, `tenth`, `open_tenth` in the test file): the heap model's limit,
+the block cache and the memtable, min_parallel_table_scan_size, parallel_setup_cost, work_mem,
+the queries' row numbers. Two sizes had no setting, and a tenth-size table stopped crossing
+them without any assertion noticing; each has a test-only thread-local now, in the style of
+`sizing::with_max_versions`, read once a scan: `parscan::with_chunks_per_worker` (64 chunks a
+worker made a chunk 219 rows, under a worker's 512-row batch and 256-row fill; 6 keeps about
+2,300) and `scan::with_est_probe_every` (est_displaced's key window every 65,536 rows, whose
+later windows only the scans test reads; 6,000 keeps seven). One engine build, old and new:
+32.7 + 53.0 s against 3.9 + 6.0 s; scans started 26 = 26, inline 9 = 9, windows 15 = 15, a
+worker's full batches 192 -> 18 and 12,388 -> 1,172, the tables' seq_scan counts equal. Plans:
+the scans test's are the big table's but one serial reference (it also sets seq_page_cost 10:
+a sort of the workers' groups doesn't shrink with the table, and a sorted path only replaces a
+hashed one while it costs no more than a hundredth over it); 9 of the joins test's 64 differ
+(a hash join with dim where a nested loop over its index stood, one join order, two groupings
+hashed above a Gather), read and accepted by the tests' author (agent 362). Both tests now
+assert which queries plan no Parallel Seq Scan and which a Gather Merge. Left: the other
+five (lookups, unique lookups, fetches: agent 352; bitmap quals, probe keys: agent 356), where
+`MIN_KEYS` (4,096), `KEPT_BYTES` (8 MB) and `INLINE_MAX_PAGES` (1,024 pages, for a table inside
+the model) are sizes of the same kind.
+
 **A red batch, one pass** (cand/a363-10). A batch with a candidate at fault took the full pass,
 the flake check, log2(n) halving passes and one more on the rest, each a build of the engine.
 Before the halving batch-train.sh asks which candidate the failing tests point at (its changed

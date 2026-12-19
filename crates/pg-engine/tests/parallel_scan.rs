@@ -9,10 +9,65 @@ use std::time::Duration;
 use pg_engine::exec::scan::ROWS_FROM_INDEX_ENTRIES;
 
 fn open(dir: &std::path::Path) -> std::sync::Arc<Engine> {
+    open_sized(dir, 64 << 20, 8 << 20)
+}
+
+/// `open` for a fixture a tenth the size (`TENTH`): the store's sizes a tenth too. A commit
+/// goes in as a file of its own from a quarter of a memtable on, and a scan reads a range in
+/// bulk from a quarter of the block cache on: the 42,000 rows meet both as the 420,000 did.
+fn open_tenth(dir: &std::path::Path) -> std::sync::Arc<Engine> {
+    open_sized(dir, (64 << 20) / 10, (8 << 20) / 10)
+}
+
+/// What a fixture of 42,000 rows sets where the same one had 420,000 (a tenth of the time
+/// to load and to read, agent 363), so that its plans and its scans weigh it as they weighed
+/// the big one: the size a table gets workers from (8 MB: two workers from 24 MB on, as the
+/// big table had and this one has from 2.4 MB on), a Gather's setup cost (its rows' cost is
+/// per row and scales by itself) and the memory a sort or a hash table may take. With them:
+/// the heap model's limit and the scans' chunks (`tenth`), the store's sizes (`open_tenth`),
+/// and in the queries the row numbers and the moduli that count rows (an error's row, a
+/// range's bound, a key's groups).
+const TENTH: &str = "SET min_parallel_table_scan_size = '816kB'; SET parallel_setup_cost = 100; SET work_mem = '409kB'";
+
+/// Run a `TENTH` fixture's test: the heap model's limit a tenth of `on_session_thread`'s
+/// (40,000: the 42,000 rows past it by as much, read in storage order), and its scans cut
+/// into a tenth as many chunks (6 a worker for 64: about 2,300 rows a chunk under two
+/// workers and the thread in the leader's place, as the 420,000 rows' 192 chunks had, so a
+/// chunk fills several of a worker's batches of 512 rows and of its fills of 256; agent
+/// 362's review), and a reordered table's keys counted in a window every 6,000 rows for
+/// every 65,536 (`scan::with_est_probe_every`: seven windows, each one closed before the
+/// table's end, as the 420,000 rows had; the later ones are read by no other test; agents
+/// 352's and 362's reviews).
+fn tenth(f: fn()) {
+    use pg_engine::exec::{parscan::with_chunks_per_worker, scan::with_est_probe_every, sizing::with_max_versions};
+    with_max_versions(40_000, || with_chunks_per_worker(6, || with_est_probe_every(6_000, f)))
+}
+
+/// A `TENTH` fixture's load went to the store as the 420,000 rows' did: no transaction of it
+/// spilled (`txn::TXN_SPILLS` as before it, `spills`). The one size that decides a table's
+/// layout in the last level: a spilled transaction's run stays in row blocks there, and rows
+/// that came through the memtable are rewritten by a compaction, into column blocks where
+/// those are on (agent 356's review).
+fn not_spilled(spills: usize) {
+    assert_eq!(pg_engine::txn::TXN_SPILLS.load(std::sync::atomic::Ordering::Relaxed), spills, "the load spilled");
+}
+
+/// The queries (their places in `queries`) whose plan shows `node` (`shown`), or doesn't.
+fn plans_where(s: &mut Session, queries: &[&str], node: &str, shown: bool) -> Vec<usize> {
+    let mut found = Vec::new();
+    for (i, q) in queries.iter().enumerate() {
+        if out(s, &format!("EXPLAIN (COSTS OFF) {q}")).iter().any(|l| l.contains(node)) == shown {
+            found.push(i);
+        }
+    }
+    found
+}
+
+fn open_sized(dir: &std::path::Path, cache_bytes: usize, memtable_bytes: usize) -> std::sync::Arc<Engine> {
     Engine::open(EngineOptions {
         data_dir: dir.to_path_buf(),
-        cache_bytes: 64 << 20,
-        memtable_bytes: 8 << 20,
+        cache_bytes,
+        memtable_bytes,
         sync: false,
         idle_close: Duration::from_secs(600),
         superuser: "postgres".into(),
@@ -49,29 +104,29 @@ const QUERIES: &[&str] = &[
     "SELECT count(*), sum(x), avg(x), min(s), max(f) FROM big WHERE g < 10 AND x > 50",
     "SELECT id, x FROM big WHERE x IS NULL OR (x * 2 > 190 AND s NOT LIKE 'a%')",
     "SELECT id FROM big WHERE CASE WHEN g = 3 THEN f > 1000 ELSE id < 50 END",
-    "SELECT id, g FROM big WHERE c = 'b' AND id + 5 > 419990",
+    "SELECT id, g FROM big WHERE c = 'b' AND id + 5 > 41990",
     // Filters left to the executor's thread (id % 3: no kernel).
     "SELECT g, count(*), sum(f) FROM big WHERE id % 3 = 0 GROUP BY g ORDER BY g",
     "SELECT id FROM big WHERE x * 2 > 150 LIMIT 7",
     // No filter; all columns; a projection over few.
-    "SELECT * FROM big WHERE id > 419995",
+    "SELECT * FROM big WHERE id > 41995",
     "SELECT count(*) FROM big",
     "SELECT sum(id::bigint), count(s) FROM big",
     // Errors: a kernel's overflow, a bad LIKE pattern, a division by zero, at a late row.
-    "SELECT count(*) FROM big WHERE id * 100000 > 0",
+    "SELECT count(*) FROM big WHERE id * 1000000 > 0",
     "SELECT count(*) FROM big WHERE s LIKE 'ab\\'",
-    "SELECT count(*) FROM big WHERE id = 400000 AND 1 / (id - 400000) > 0",
-    "SELECT count(*) FROM big WHERE g > 200 OR (id > 419000 AND id * 10000 > 0)",
+    "SELECT count(*) FROM big WHERE id = 40000 AND 1 / (id - 40000) > 0",
+    "SELECT count(*) FROM big WHERE g > 200 OR (id > 41900 AND id * 100000 > 0)",
     // Aggregates over the scan, aggregated in parts by the workers (`exec::partial`): the
     // hash table's group order, exact sums, the first min / max, NULLs, a row a kernel
     // can't do (x / 0 below an OR, left to the serial path) and errors.
     // (Ordered where the parallel plan groups sorted and the serial one hashed: their groups
     // come out in different orders, as Postgres's do; the values are the serial plan's.)
-    "SELECT g, count(*), sum(x), avg(x), min(s), max(s), count(x), sum(id), avg(id), max(f) FROM big WHERE id > 1000 GROUP BY g ORDER BY g",
+    "SELECT g, count(*), sum(x), avg(x), min(s), max(s), count(x), sum(id), avg(id), max(f) FROM big WHERE id > 100 GROUP BY g ORDER BY g",
     "SELECT c, g % 2 = 0, sum(x * 2), min(x), max(c) FROM big GROUP BY c, g % 2 = 0",
     "SELECT count(*), sum(x), min(id) FROM big WHERE s LIKE '%a%'",
-    "SELECT g, sum(id * 100000) FROM big GROUP BY g",
-    "SELECT s, count(*) FROM big WHERE id < 100 OR id > 419900 GROUP BY s",
+    "SELECT g, sum(id * 1000000) FROM big GROUP BY g",
+    "SELECT s, count(*) FROM big WHERE id < 100 OR id > 41900 GROUP BY s",
     "SELECT sum(f), count(*) FROM big WHERE g = 1",
     // min / max over values that compare equal but differ (3 and 3.00): which one a tie
     // keeps shows.
@@ -80,7 +135,7 @@ const QUERIES: &[&str] = &[
     // equal but for trailing spaces grouped together under the first row's value.
     "SELECT c, count(*), sum(x) FROM big WHERE c IN ('a', 'c') AND c <> 'b' GROUP BY c",
     "SELECT k, count(*) FROM (SELECT (CASE WHEN g < 50 THEN 'x ' ELSE 'x' END)::bpchar k FROM big WHERE id > 1) t GROUP BY k",
-    "SELECT count(*), sum(x::int) FROM big WHERE x::int8 > 50 AND id::numeric < 400000.5",
+    "SELECT count(*), sum(x::int) FROM big WHERE x::int8 > 50 AND id::numeric < 40000.5",
     // Bytewise string comparisons compiled to kernels, and ICU comparisons that must
     // retain their collation, including deterministic equality and bpchar padding.
     "SELECT count(*), sum(id) FROM big WHERE s >= 'a' AND s < 'c'",
@@ -90,6 +145,12 @@ const QUERIES: &[&str] = &[
     "SELECT count(*) FROM big WHERE s COLLATE und_ci = 'ABC'",
     "SELECT count(*), sum(id) FROM big WHERE c = 'b ' AND s > 'a'",
 ];
+
+/// `QUERIES` planned without a Parallel Seq Scan when workers are on, and those whose groups
+/// or rows come sorted through a Gather Merge (the workers' parts in any order below it): as
+/// with 420,000 rows, every one.
+const SCANS_SERIAL: &[usize] = &[2, 3, 6, 7];
+const SCANS_MERGED: &[usize] = &[5, 14, 15, 17, 18, 20, 21, 22, 25];
 
 fn run_all(s: &mut Session) -> Vec<Vec<String>> {
     QUERIES.iter().map(|q| out(s, q)).collect()
@@ -198,13 +259,21 @@ fn on_session_thread(f: fn()) {
 
 #[test]
 fn parallel_scans_match_serial() {
-    on_session_thread(parallel_scans_match_serial_inner);
+    on_session_thread(|| tenth(parallel_scans_match_serial_inner));
 }
 
 fn parallel_scans_match_serial_inner() {
     let dir = tempfile::tempdir().unwrap();
-    let engine = open(dir.path());
+    let engine = open_tenth(dir.path());
     let mut s = engine.connect(1, "postgres", "postgres", "t").unwrap();
+    s.query(TENTH).unwrap();
+    // (A page's cost ten times too: the scan then costs about what the 420,000 rows' did, and
+    // what doesn't shrink with the table, a sort of the workers' groups and their merge, stays
+    // under a hundredth of it. A path costing no more than a hundredth over another and
+    // sorted replaces it: so the groupings come sorted through a Gather Merge, `SCANS_MERGED`,
+    // as with the big table, where without this they are hashed above a Gather.)
+    s.query("SET seq_page_cost = 10; SET random_page_cost = 40").unwrap();
+    let spills = pg_engine::txn::TXN_SPILLS.load(std::sync::atomic::Ordering::Relaxed);
     s.query(
         "CREATE TABLE big (id int NOT NULL, g int, x numeric(12,2), s text, f float8, c char(1), n numeric)",
     )
@@ -213,13 +282,14 @@ fn parallel_scans_match_serial_inner() {
         "INSERT INTO big SELECT i, i % 97, CASE WHEN i % 11 = 0 THEN NULL ELSE (i % 1000) / 10.0 END, \
          md5(i::text), i / 7.0, chr(97 + i % 3), \
          CASE WHEN i % 2 = 0 THEN (i % 50)::numeric ELSE (i % 50)::numeric(10, 2) END \
-         FROM generate_series(1, 420000) i",
+         FROM generate_series(1, 42000) i",
     )
     .unwrap();
     s.query("CREATE COLLATION und_d (provider = icu, locale = 'und')").unwrap();
     s.query("CREATE COLLATION und_ci (provider = icu, locale = 'und-u-ks-level2', deterministic = false)").unwrap();
     s.query("UPDATE big SET s = 'abc' WHERE id % 101 = 0").unwrap();
     s.query("DELETE FROM big WHERE id % 103 = 0").unwrap();
+    not_spilled(spills);
     let stat_before = seq_read(&mut s);
     s.query("SET max_parallel_workers_per_gather = 0").unwrap();
     let serial_plans: Vec<&str> = QUERIES.iter().map(|q| grouping(&mut s, q)).collect();
@@ -261,6 +331,9 @@ fn parallel_scans_match_serial_inner() {
     assert_eq!(i, [2 * a[0], 2 * a[1]], "{stat_serial} {stat_inline}");
     let workers = worker_scans(&mut s, QUERIES, "big");
     assert!(workers > 0, "parallel plans");
+    // (The plans the 420,000 rows had.)
+    assert_eq!(plans_where(&mut s, QUERIES, "Parallel Seq Scan on big", false), SCANS_SERIAL, "the queries planned without workers");
+    assert_eq!(plans_where(&mut s, QUERIES, "Gather Merge", true), SCANS_MERGED, "the queries merged sorted from the workers");
     assert_eq!(b[0], 3 * a[0] + workers, "{stat_serial} {stat_parallel}");
     // (An error stops a scan at the first row it meets that fails: the serial scan meets it in
     // the updated table's heap order, the workers in storage order, a few hundred rows apart.)
@@ -278,50 +351,50 @@ fn parallel_scans_match_serial_inner() {
 /// parallel scan's workers (`exec::pipe`): rows in the serial order, errors at the same row.
 const JOIN_QUERIES: &[&str] = &[
     // Inner joins: rows (their order shows), and aggregated in parts.
-    "SELECT b.id, d.name, b.x FROM big b JOIN dim d ON b.g = d.k WHERE b.id > 419000",
+    "SELECT b.id, d.name, b.x FROM big b JOIN dim d ON b.g = d.k WHERE b.id > 41900",
     // (Ordered: the serial plan hashes, the parallel one sorts, so their groups come out
     // in different orders, as Postgres's do.)
     "SELECT d.name, count(*), sum(b.x), avg(b.id), min(b.s), max(d.w) FROM big b JOIN dim d ON b.g = d.k GROUP BY d.name ORDER BY 1",
     "SELECT d.w, count(*), sum(b.f) FROM big b JOIN dim d ON b.g = d.k WHERE b.s LIKE '%a%' GROUP BY d.w ORDER BY 1",
     // Several inner rows per key; a join condition beyond the keys.
-    "SELECT b.id, m.k, m.t FROM big b JOIN multi m ON b.g = m.k AND m.t <> b.c WHERE b.id < 2000",
+    "SELECT b.id, m.k, m.t FROM big b JOIN multi m ON b.g = m.k AND m.t <> b.c WHERE b.id < 200",
     "SELECT m.t, count(*), sum(b.id) FROM big b JOIN multi m ON b.g = m.k AND b.x > m.k GROUP BY m.t",
     // Outer, semi and anti joins (keys that match nothing: dim has 60 of g's 97 values).
-    "SELECT b.id, d.name FROM big b LEFT JOIN dim d ON b.g = d.k WHERE b.id % 5000 = 1",
+    "SELECT b.id, d.name FROM big b LEFT JOIN dim d ON b.g = d.k WHERE b.id % 500 = 1",
     "SELECT d.name IS NULL, count(*), sum(b.x) FROM big b LEFT JOIN dim d ON b.g = d.k GROUP BY 1",
     "SELECT count(*), sum(b.x) FROM big b WHERE EXISTS (SELECT 1 FROM dim d WHERE d.k = b.g AND d.w < 3)",
     "SELECT b.g, count(*) FROM big b WHERE NOT EXISTS (SELECT 1 FROM dim d WHERE d.k = b.g) GROUP BY b.g",
     // Two joins stacked over the scan.
     "SELECT d2.t, count(*), sum(b.x) FROM big b JOIN dim d ON b.g = d.k JOIN multi d2 ON d.w = d2.k GROUP BY d2.t",
-    "SELECT b.id, d.name, d2.t FROM big b JOIN dim d ON b.g = d.k JOIN multi d2 ON d.w = d2.k WHERE b.id > 419900",
+    "SELECT b.id, d.name, d2.t FROM big b JOIN dim d ON b.g = d.k JOIN multi d2 ON d.w = d2.k WHERE b.id > 41900",
     // Keys of other types: a numeric meeting an integer, text.
     "SELECT d.name, count(*) FROM big b JOIN dim d ON b.n = d.k GROUP BY d.name",
     "SELECT count(*), min(b.id) FROM big b JOIN dim d ON b.c = d.c1",
     // Errors at a late row: in a key, in the join condition; a filter left to the
     // executor's thread (id % 3).
-    "SELECT count(*) FROM big b JOIN dim d ON b.id * 10000 = d.k",
-    "SELECT count(*) FROM big b JOIN dim d ON b.g = d.k AND 1 / (b.id - 419990) > -5",
+    "SELECT count(*) FROM big b JOIN dim d ON b.id * 100000 = d.k",
+    "SELECT count(*) FROM big b JOIN dim d ON b.g = d.k AND 1 / (b.id - 41990) > -5",
     "SELECT d.name, count(*) FROM big b JOIN dim d ON b.g = d.k WHERE b.id % 3 = 0 GROUP BY d.name",
     // A LIMIT stopping early.
     "SELECT b.id, d.name FROM big b JOIN dim d ON b.g = d.k LIMIT 5",
     // Right and full joins probed in the workers: the inner rows nothing matched last.
-    "SELECT d.k, b.id FROM big b RIGHT JOIN dim d ON b.g = d.k + 40 AND b.id < 2000",
+    "SELECT d.k, b.id FROM big b RIGHT JOIN dim d ON b.g = d.k + 40 AND b.id < 200",
     "SELECT d.name, count(b.id), sum(b.x) FROM big b RIGHT JOIN dim d ON b.g = d.k + 30 GROUP BY d.name",
-    "SELECT b.id, d.k FROM big b FULL JOIN dim d ON b.g = d.k + 50 AND b.id > 419000 WHERE b.id IS NULL OR b.id > 419900",
+    "SELECT b.id, d.k FROM big b FULL JOIN dim d ON b.g = d.k + 50 AND b.id > 41900 WHERE b.id IS NULL OR b.id > 41990",
     // Aggregations over a projection of the join (a FROM subquery's computed outputs): its
     // keys and arguments through the projection, aggregated in the workers; one read only
     // in a CASE keeps the serial path unless another aggregate reads it whatever the row.
     "SELECT g2, w, sum(v), count(*) FROM (SELECT b.g % 5 AS g2, d.w, b.x * 2 AS v FROM big b JOIN dim d ON b.g = d.k) t GROUP BY g2, w",
     "SELECT g2, sum(CASE WHEN g2 = 1 THEN v ELSE 0 END), sum(v) FROM (SELECT b.g % 5 AS g2, b.x * 2 AS v FROM big b JOIN dim d ON b.g = d.k) t GROUP BY g2",
     "SELECT n, sum(CASE WHEN n = 'name 1' THEN v END) FROM (SELECT d.name AS n, b.x + 1 AS v FROM big b JOIN dim d ON b.g = d.k) t GROUP BY n",
-    "SELECT count(*), sum(e) FROM (SELECT 100000 / (b.id - 419950) AS e FROM big b JOIN dim d ON b.g = d.k) t",
+    "SELECT count(*), sum(e) FROM (SELECT 100000 / (b.id - 41950) AS e FROM big b JOIN dim d ON b.g = d.k) t",
     // Groupings sorted on their keys (as TPC-H q13's): an outer join's unmatched rows; NULL
     // keys.
-    "SELECT c, count(*) FROM (SELECT b.id % 150000 AS k, count(d.k) AS c FROM big b LEFT JOIN dim d ON b.g = d.k GROUP BY 1) t GROUP BY c ORDER BY 2 DESC, 1",
+    "SELECT c, count(*) FROM (SELECT b.id % 15000 AS k, count(d.k) AS c FROM big b LEFT JOIN dim d ON b.g = d.k GROUP BY 1) t GROUP BY c ORDER BY 2 DESC, 1",
     "SELECT k, n, s FROM (SELECT d.k, count(b.id) AS n, sum(b.g) AS s FROM big b RIGHT JOIN dim d ON b.g = d.k + 30 AND b.id % 7 = 0 GROUP BY d.k) t ORDER BY n DESC, k LIMIT 15",
-    "SELECT n, count(*) FROM (SELECT CASE WHEN b.id % 9 = 0 THEN NULL ELSE b.id % 120000 END AS k, count(*) AS n FROM big b JOIN dim d ON b.g = d.k GROUP BY 1) t GROUP BY n ORDER BY n",
+    "SELECT n, count(*) FROM (SELECT CASE WHEN b.id % 9 = 0 THEN NULL ELSE b.id % 12000 END AS k, count(*) AS n FROM big b JOIN dim d ON b.g = d.k GROUP BY 1) t GROUP BY n ORDER BY n",
     // A char(n) key (padded alike: no presort) among many groups.
-    "SELECT c, count(*), sum(n), sum(s) FROM (SELECT b.c, b.id % 60000 AS k, count(*) AS n, sum(b.x) AS s FROM big b JOIN dim d ON b.g = d.k GROUP BY 1, 2) t GROUP BY c ORDER BY c",
+    "SELECT c, count(*), sum(n), sum(s) FROM (SELECT b.c, b.id % 6000 AS k, count(*) AS n, sum(b.x) AS s FROM big b JOIN dim d ON b.g = d.k GROUP BY 1, 2) t GROUP BY c ORDER BY c",
     // Computed keys and arguments over two joins (TPC-H q07 / q09's shape: the joins'
     // column reorderings, projections over projections, read through by the grouping).
     "SELECT d.name, extract(year FROM date '2000-01-01' + b.g * 40) AS y, count(*), sum(b.x * (1 - d.w)) FROM big b JOIN dim d ON b.g = d.k JOIN multi m ON m.k = d.w GROUP BY 1, 2 ORDER BY 1, 2",
@@ -329,19 +402,29 @@ const JOIN_QUERIES: &[&str] = &[
     // only those rows read past the key (`Pre::decode_split`, TPC-H q10's and q21's shape);
     // a filter that can raise an error is checked on every row as before.
     "SELECT d.name, count(*), sum(b.x), max(b.s) FROM big b JOIN dim d ON b.g = d.k + 90 WHERE b.c = 'b' AND b.s > '4' GROUP BY d.name ORDER BY 1",
-    "SELECT b.id, d.k, b.f FROM big b JOIN dim d ON b.g = d.k + 90 WHERE b.id > 400000 AND (b.s LIKE 'a%' OR b.x IS NULL) AND b.n < 30",
-    "SELECT count(*) FROM big b JOIN dim d ON b.g = d.k + 90 WHERE b.x / (b.id - 419990) > -1",
+    "SELECT b.id, d.k, b.f FROM big b JOIN dim d ON b.g = d.k + 90 WHERE b.id > 40000 AND (b.s LIKE 'a%' OR b.x IS NULL) AND b.n < 30",
+    "SELECT count(*) FROM big b JOIN dim d ON b.g = d.k + 90 WHERE b.x / (b.id - 41990) > -1",
 ];
+
+/// `JOIN_QUERIES` planned without a Parallel Seq Scan of big when workers are on (as with
+/// 420,000 rows), and those grouped sorted above a Gather Merge (with 420,000 rows 20 and 28
+/// too: their groups' sort cost under a hundredth of the scan there, and a path that costs
+/// no more than a hundredth over another and comes sorted replaces it; here they are hashed
+/// above a Gather, as `QUERIES`' would be but for the page cost its test sets).
+const JOINS_SERIAL: &[usize] = &[16, 18, 19, 24, 26, 27];
+const JOINS_MERGED: &[usize] = &[1, 2, 4, 6, 8, 9, 11, 15, 21, 22, 29];
 
 #[test]
 fn parallel_joins_match_serial() {
-    on_session_thread(parallel_joins_match_serial_inner);
+    on_session_thread(|| tenth(parallel_joins_match_serial_inner));
 }
 
 fn parallel_joins_match_serial_inner() {
     let dir = tempfile::tempdir().unwrap();
-    let engine = open(dir.path());
+    let engine = open_tenth(dir.path());
     let mut s = engine.connect(1, "postgres", "postgres", "t").unwrap();
+    s.query(TENTH).unwrap();
+    let spills = pg_engine::txn::TXN_SPILLS.load(std::sync::atomic::Ordering::Relaxed);
     s.query(
         "CREATE TABLE big (id int NOT NULL, g int, x numeric(12,2), s text, f float8, c char(1), n numeric)",
     )
@@ -349,7 +432,7 @@ fn parallel_joins_match_serial_inner() {
     s.query(
         "INSERT INTO big SELECT i, i % 97, CASE WHEN i % 11 = 0 THEN NULL ELSE (i % 1000) / 10.0 END, \
          md5(i::text), i / 7.0, chr(97 + i % 3), (i % 50)::numeric(10, 2) \
-         FROM generate_series(1, 420000) i",
+         FROM generate_series(1, 42000) i",
     )
     .unwrap();
     s.query(
@@ -360,6 +443,7 @@ fn parallel_joins_match_serial_inner() {
          ANALYZE big; ANALYZE dim; ANALYZE multi",
     )
     .unwrap();
+    not_spilled(spills);
     let run = |s: &mut Session| -> Vec<Vec<String>> { JOIN_QUERIES.iter().map(|q| out(s, q)).collect() };
     s.query("SET max_parallel_workers_per_gather = 0").unwrap();
     let serial_plans: Vec<&str> = JOIN_QUERIES.iter().map(|q| grouping(&mut s, q)).collect();
@@ -372,7 +456,7 @@ fn parallel_joins_match_serial_inner() {
     let split = pg_engine::exec::parscan::SPLIT_PASSED.load(std::sync::atomic::Ordering::Relaxed);
     let parallel = run(&mut s);
     assert!(
-        pg_engine::exec::parscan::SPLIT_PASSED.load(std::sync::atomic::Ordering::Relaxed) > split + 300_000,
+        pg_engine::exec::parscan::SPLIT_PASSED.load(std::sync::atomic::Ordering::Relaxed) > split + 30_000,
         "rows a probe dropped by their key alone"
     );
     assert!(pg_engine::exec::parscan::pipelined() > before, "join probes ran in the workers");
@@ -397,14 +481,16 @@ fn parallel_joins_match_serial_inner() {
     // (And in the parallel run a scan for each worker of each parallel scan of it.)
     let workers = worker_scans(&mut s, JOIN_QUERIES, "big");
     assert!(workers > 0, "parallel plans");
+    assert_eq!(plans_where(&mut s, JOIN_QUERIES, "Parallel Seq Scan on big", false), JOINS_SERIAL, "the queries planned without workers");
+    assert_eq!(plans_where(&mut s, JOIN_QUERIES, "Gather Merge", true), JOINS_MERGED, "the queries merged sorted from the workers");
     assert_eq!(b[0], 2 * a[0] + workers, "{stat_serial} {stat_parallel}");
     assert_eq!(b[1], 2 * a[1], "{stat_serial} {stat_parallel}");
     assert!(serial[13][0].starts_with("ERROR: integer out of range"), "{:?}", serial[13]);
     assert!(serial[14][0].starts_with("ERROR: division by zero"), "{:?}", serial[14]);
-    assert!(serial[0].len() > 300, "{:?}", serial[0].len());
+    assert!(serial[0].len() > 30, "{:?}", serial[0].len());
     let last = JOIN_QUERIES.len() - 1;
     assert!(serial[last][0].starts_with("ERROR: division by zero"), "{:?}", serial[last]);
-    assert!(serial[last - 1].len() > 50 && serial[last - 2].len() > 5, "{:?}", &serial[last - 2..]);
+    assert!(serial[last - 1].len() > 5 && serial[last - 2].len() > 5, "{:?}", &serial[last - 2..]);
     // Probes looked up from column batches (`exec::vector`) give what the row path gives.
     let rows = pg_engine::exec::parscan::without_vectors(|| run(&mut s));
     for ((q, a), b) in JOIN_QUERIES.iter().zip(&rows).zip(&parallel) {
