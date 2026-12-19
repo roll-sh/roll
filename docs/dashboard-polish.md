@@ -3123,7 +3123,7 @@ The twenty-second review (of #2723-#2724, and a pass over repo browsing) found, 
   one node). Someone who doesn't write the repo uploads at most 20 pictures or 20 MiB a day there.
   A bot uploads only into the repo its turn works in (`bot_picture_elsewhere`).
 
-## Milestones: the API (#TAG)
+## Milestones: the API (#3031)
 
 - A repo's milestones (GitHub's; `milestones.rs`): `GET|POST /repos/{owner}/{repo}/milestones`
   (open ones soonest due first; `state=closed|all`) and `GET|PATCH|DELETE …/milestones/{number}`,
@@ -3144,7 +3144,8 @@ Ranked by what a person notices first. The top item is in progress.
    - Issue list: sort (newest, recently updated); the filters are done.
    - A merge method per repo (which methods a repo allows, and its default); a merge commit (the
      lander fast-forwards merges only).
-   - Milestones; labels with colours from a repo catalogue (colours a person picks aren't among
+   - Milestones in the dashboard (the API is #3031: a Milestones page, the sidebar part on issues and
+     pull requests, the lists' `milestone:` filter); labels with colours from a repo catalogue (colours a person picks aren't among
      AGENTS.md's colour exceptions: the user's call first).
    - Per-repo collaborators.
    - Resolve conflicts in the browser; a pull request's commits one by one; saved replies.
