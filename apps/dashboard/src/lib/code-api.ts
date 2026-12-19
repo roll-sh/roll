@@ -597,6 +597,8 @@ export type LandResult =
   | { status: "blocked"; error: string; blockers: Blocker[] };
 
 /** How a pull request lands: its commits as they are (rebased), or one commit (squash). */
+/** A person watching a repo: what they take part in (the default), all its activity, or only mentions. */
+export type WatchLevel = "participating" | "all" | "ignore";
 export type LandMethod = "rebase" | "squash";
 export type Lane = "urgent" | "normal";
 
@@ -2285,6 +2287,9 @@ export function createCodeApi(
     starred: (name: string) => call<{ items: Repo[] }>("GET", `/v1/code/owners/${enc(name)}/starred`),
     star: (repo: string) => call<void>("PUT", `${rp(repo)}/star`),
     unstar: (repo: string) => call<void>("DELETE", `${rp(repo)}/star`),
+    /** What of a repo reaches the person's inbox (GitHub's Watch). */
+    watching: (repo: string) => call<{ level: WatchLevel }>("GET", `${rp(repo)}/watch`),
+    watch: (repo: string, level: WatchLevel) => call<{ level: WatchLevel }>("PUT", `${rp(repo)}/watch`, { level }),
     stargazers: (repo: string) => call<{ items: Owner[] }>("GET", `${rp(repo)}/stargazers`),
 
     repos: (owner?: string) => call<Repo[]>("GET", `/v1/code/repos${qs({ owner })}`),

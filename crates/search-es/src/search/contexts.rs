@@ -114,19 +114,22 @@ pub(crate) fn owner_of(ctx: &Ctx) -> String {
 /// Runs `f` on the point in time `id` that `ctx`'s caller may search (extending its expiry by
 /// `keep_alive`): `None` when it finds none.
 ///
-/// Elasticsearch keeps no owner for a point in time (a scroll has one): whoever holds the id
-/// searches it, each search authorized on the indices it holds and restricted by its own
+/// Neither reference keeps an owner for a point in time (a scroll has one): whoever holds the
+/// id searches it, each search authorized on the indices it holds and restricted by its own
 /// caller's role queries and field security, as [`pit_targets`] and
-/// `xpack::security::authorize_pit` do here. So on its dialect a user or an API key finds
-/// anyone's. roll's own callers find only what they opened: a scoped route's key (each scope
-/// its own owner), a browser key, a derived key, and a linked cluster's request. So does every
-/// caller on the OpenSearch dialect, and closing one stays its opener's on both.
+/// `xpack::security::authorize_pit` do here (Elasticsearch 9.5.5 and OpenSearch 3.9.0 alike).
+/// So a user, an API key and roll's per-index route (its scope is what the authorization
+/// asks) find anyone's. A browser key and a key derived from another find only what they
+/// opened: what one of a parent's derived keys keeps is never another's
+/// (`xpack::security::derived::DerivedAuth::id`). So does a linked cluster's request.
+/// Closing one stays its opener's for everyone.
 pub(crate) fn with_pit<R>(ctx: &Ctx, id: &str, keep_alive: Option<Duration>, f: impl FnOnce(&mut SearchContext) -> R) -> Option<R> {
+    use crate::xpack::security::AuthKind;
     let p = crate::xpack::security::principal(ctx);
-    let own_only = ctx.cluster.dialect != crate::cluster::Dialect::Elasticsearch
-        || crate::xpack::security::browser::policy(ctx).is_some()
+    let own_only = crate::xpack::security::browser::policy(ctx).is_some()
         || match &p.kind {
-            crate::xpack::security::AuthKind::ApiKey(a) => p.is_index_scoped() || a.derived.is_some() || a.remote.is_some(),
+            AuthKind::ApiKey(a) => a.derived.is_some() || a.remote.is_some(),
+            AuthKind::OpenSearch(id) => id.link.is_some(),
             _ => false,
         };
     match own_only {

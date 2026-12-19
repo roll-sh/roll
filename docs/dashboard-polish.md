@@ -3091,6 +3091,15 @@ The twenty-second review (of #2723-#2724, and a pass over repo browsing) found, 
   opens it. `Store::squash` and `revert_branch` share the branch walk (`branch_paths`) and the tree
   edits (`tree_edits`).
 
+## Watch a repo (#3020)
+
+- `GET|PUT|DELETE /repos/{owner}/{repo}/watch` (GitHub's Watch): `all` writes a watcher's inbox row
+  (`subscribed`) for every pull request and issue a person opens there (`inbox::opened`, in the
+  write that records who; imports tell nobody), every comment, and every landing or close; `ignore`
+  leaves only mentions (`inbox::put`, as a mute does); participating is the default. A person's own
+  (`not_a_person` otherwise). The repo header has a Watch button (Participating, All activity,
+  Ignore).
+
 ## Next
 
 Ranked by what a person notices first. The top item is in progress.
@@ -3100,8 +3109,9 @@ Ranked by what a person notices first. The top item is in progress.
    - Issue list: sort (newest, recently updated); the filters are done.
    - A merge method per repo (which methods a repo allows, and its default); a merge commit (the
      lander fast-forwards merges only).
-   - Milestones; labels with colours from a repo catalogue.
-   - Watch a repo; per-repo collaborators.
+   - Milestones; labels with colours from a repo catalogue (colours a person picks aren't among
+     AGENTS.md's colour exceptions: the user's call first).
+   - Per-repo collaborators.
    - Resolve conflicts in the browser; a pull request's commits one by one; saved replies.
 2. **What people miss in repo browsing** (the twenty-second review's pass against GitHub and
    GitLab), most often hit first:

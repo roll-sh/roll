@@ -899,6 +899,12 @@ pub trait Source: Send + Sync {
     async fn ask_bot(&self, _change: &str, _asker: &roll_auth::SignedIn, _bot: &str, _text: &str, _key: Option<&str>) -> crate::Result<BotAsked> {
         Err(crate::Error::Conflict("no bots to ask here".into()))
     }
+    /// Whether signed-in `person`, on their session, may make roll code's own route for `what` on
+    /// the change themselves: roll code's rule for a person writing the change's repo, read now
+    /// ([`crate::engine::Engine::person_writes_code`]). No where this source can't say.
+    async fn person_writes(&self, _change: &str, _person: &roll_auth::SignedIn, _what: crate::engine::CodeWrite) -> anyhow::Result<bool> {
+        Ok(false)
+    }
     /// A work item on the change's repo (roll code's issues: what an agent can claim) with
     /// `title`, `body` and `labels`, `outside` when its words are someone's outside the team: its
     /// number and where it's shown. On a repo mirrored to GitHub, the team's words open an issue
