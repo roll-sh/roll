@@ -3949,6 +3949,31 @@ impl Ddl<'_, '_> {
                 _ => None,
             })
             .collect();
+        // (With new row ids every key written is new, a row's and its entries': through the
+        // sink, `with_bulk_sink`.)
+        let ctx = self.ctx;
+        with_bulk_sink(ctx, new.has_rowid(), |sink| {
+            self.rewrite_rows(new, rows, &f, &bixs, sink, &rowid_seq, &invalid_nn, &mut seen, &mut written)
+        })?;
+        crate::exec::sizing::reattach(new, saved, &written, &self.ctx.sess.db);
+        Ok(())
+    }
+
+    /// `rewrite`'s rows: each mapped by `f`, checked, given its key, entries and place
+    /// (`written`); `sink`: put as fresh keys into the open sink.
+    #[allow(clippy::too_many_arguments)]
+    fn rewrite_rows(
+        &mut self,
+        new: &Table,
+        rows: Vec<(Vec<u8>, Row)>,
+        f: &impl Fn(Row) -> Result<Row>,
+        bixs: &[BoundIndex],
+        sink: bool,
+        rowid_seq: &Sequence,
+        invalid_nn: &[usize],
+        seen: &mut [HashSet<Vec<u8>>],
+        written: &mut Vec<(Vec<u8>, Vec<u8>)>,
+    ) -> Result<()> {
         for (okey, row) in rows {
             let mut nr = f(row)?;
             nr.resize(new.columns.len(), Value::Null);
@@ -3966,7 +3991,7 @@ impl Ddl<'_, '_> {
                 }
             }
             let rowid = if new.has_rowid() {
-                Some(self.ctx.sess.db.nextval(&rowid_seq)?)
+                Some(self.ctx.sess.db.nextval(rowid_seq)?)
             } else {
                 None
             };
@@ -3983,18 +4008,27 @@ impl Ddl<'_, '_> {
                 }
                 // (A native method's index is built again after the statement.)
                 if crate::exec::scan::stores_entries(bix) && !crate::ext::index_am::is_native(&self.cat, &bix.index.method) {
-                    self.ctx
-                        .txn
-                        .borrow_mut()
-                        .put(index_entry_key(new, &bix.index, &vals, &dkey, &bix.colls), dkey.clone())?;
+                    let k = index_entry_key(new, &bix.index, &vals, &dkey, &bix.colls);
+                    let mut txn = self.ctx.txn.borrow_mut();
+                    if sink {
+                        txn.put_fresh(k, dkey.clone())?;
+                    } else {
+                        txn.put(k, dkey.clone())?;
+                    }
                 }
             }
-            let xid = self.ctx.txn.borrow_mut().cur_xid();
-            crate::exec::toast::put_row(new, dkey.clone(), &nr, xid, None, &mut self.ctx.txn.borrow_mut())?;
+            {
+                let mut txn = self.ctx.txn.borrow_mut();
+                let xid = txn.cur_xid();
+                if sink {
+                    crate::exec::toast::put_new_row(new, dkey.clone(), &nr, xid, None, &mut txn)?;
+                } else {
+                    crate::exec::toast::put_row(new, dkey.clone(), &nr, xid, None, &mut txn)?;
+                }
+            }
             crate::repl::log::rewrite_insert(new, &nr, self.ctx)?;
             written.push((okey, dkey));
         }
-        crate::exec::sizing::reattach(new, saved, &written, &self.ctx.sess.db);
         Ok(())
     }
 
@@ -4510,13 +4544,15 @@ impl Ddl<'_, '_> {
     /// Insert rows into a table with no indexes (fresh CTAS / matview storage); `logged`:
     /// into the change stream too (CREATE TABLE AS).
     pub(super) fn write_new_rows(&self, t: &Table, rows: Vec<Row>, logged: bool) -> Result<()> {
-        self.write_rows_as(t, rows, logged, None).map(|_| ())
+        self.write_rows_as(t, rows, logged, None, true).map(|_| ())
     }
 
     /// `write_new_rows`, each row with its xmin of `xmins` (CLUSTER's copy keeps the old
     /// rows' headers), else the transaction's.
-    /// (The keys written, in the rows' order.)
-    pub(super) fn write_rows_as(&self, t: &Table, rows: Vec<Row>, logged: bool, xmins: Option<&[u64]>) -> Result<Vec<Vec<u8>>> {
+    /// (The keys written, in the rows' order.) `bulk`: nothing reads the rows before this
+    /// returns, nor the transaction's buffer for them after: they go in through the sink
+    /// (`with_bulk_sink`), under keys never used before (new row ids).
+    pub(super) fn write_rows_as(&self, t: &Table, rows: Vec<Row>, logged: bool, xmins: Option<&[u64]>, bulk: bool) -> Result<Vec<Vec<u8>>> {
         let mut written = Vec::with_capacity(rows.len());
         for r in rows {
             let id = self.ctx.sess.db.nextval_by_one(t.oid, || rowid_sequence(t))?;
@@ -4529,17 +4565,29 @@ impl Ddl<'_, '_> {
         let frozen = self.cat.views.get(&t.oid).is_some_and(|v| v.materialized);
         let tids = crate::exec::sizing::loaded(t, &written, frozen, self.ctx);
         let xid = self.ctx.txn.borrow_mut().cur_xid();
+        // (A sink already open is another load's: not taken over.)
         let mut keys = Vec::with_capacity(written.len());
-        for (i, (k, r)) in written.into_iter().enumerate() {
-            keys.push(k.clone());
-            let xid = xmins.and_then(|x| x.get(i).copied()).unwrap_or(xid);
-            crate::exec::toast::put_row(t, k, &r, xid, tids.get(i).copied(), &mut self.ctx.txn.borrow_mut())?;
-            // (CREATE TABLE AS's rows are logically logged inserts, decoded as any others; a
-            // rewrite's new storage and a materialized view's aren't.)
-            if logged && !frozen {
-                crate::repl::log::insert(t, &r, self.ctx)?;
+        let put = |keys: &mut Vec<Vec<u8>>, sink: bool| -> Result<()> {
+            for (i, (k, r)) in written.into_iter().enumerate() {
+                keys.push(k.clone());
+                let xid = xmins.and_then(|x| x.get(i).copied()).unwrap_or(xid);
+                let tid = tids.get(i).copied();
+                let mut txn = self.ctx.txn.borrow_mut();
+                if sink {
+                    crate::exec::toast::put_new_row(t, k, &r, xid, tid, &mut txn)?;
+                } else {
+                    crate::exec::toast::put_row(t, k, &r, xid, tid, &mut txn)?;
+                }
+                drop(txn);
+                // (CREATE TABLE AS's rows are logically logged inserts, decoded as any others; a
+                // rewrite's new storage and a materialized view's aren't.)
+                if logged && !frozen {
+                    crate::repl::log::insert(t, &r, self.ctx)?;
+                }
             }
-        }
+            Ok(())
+        };
+        with_bulk_sink(self.ctx, bulk, |sink| put(&mut keys, sink))?;
         Ok(keys)
     }
 
@@ -10027,6 +10075,26 @@ pub(super) fn type_max(ty: &DataType) -> i64 {
 }
 
 /// The per-table counter behind hidden row ids (keyed by the table's oid).
+/// `f` with the transaction's sink open for its fresh writes when `want` and none is open
+/// already (another load's: not taken over), as a load's (`Txn::open_sink`: sorted runs linked
+/// at commit, not the write buffer, its journal and a compaction over the table's old files);
+/// `f` is told whether it is. Closed after `f` whatever it returned: what follows reads the rows.
+pub(super) fn with_bulk_sink<T>(ctx: &crate::exec::ExecCtx, want: bool, f: impl FnOnce(bool) -> Result<T>) -> Result<T> {
+    let sink = want && {
+        let mut txn = ctx.txn.borrow_mut();
+        let open = !txn.sink_open() && txn.open_sink();
+        if open {
+            txn.sink_runs_ok();
+        }
+        open
+    };
+    let r = f(sink);
+    if sink {
+        ctx.txn.borrow_mut().close_sink()?;
+    }
+    r
+}
+
 pub(crate) fn rowid_sequence(t: &Table) -> Sequence {
     Sequence {
         oid: t.oid,
