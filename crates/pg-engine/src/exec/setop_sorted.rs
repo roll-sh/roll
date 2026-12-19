@@ -336,7 +336,11 @@ fn read(arms: &[Arc<Plan>], norms: &[Option<KeyNorm>], same: bool, mut sorts: So
                     if look {
                         ctx.check()?;
                     }
-                    if !(look && groups.len() * 2 > seen) && firsts.len() * group_bytes + numbers.bytes() < limit {
+                    let fits = firsts.len() * group_bytes + numbers.bytes() < limit;
+                    if !fits {
+                        super::nodes::UNIONS_PAST_HASH_MEM.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    }
+                    if !(look && groups.len() * 2 > seen) && fits {
                         // (A row is its own key where equality needs no norm: nothing is copied
                         // for a row of a group already there.)
                         let key = if plain { std::borrow::Cow::Borrowed(&r[..]) } else { std::borrow::Cow::Owned(group_key(&r, norms)) };
