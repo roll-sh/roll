@@ -173,6 +173,9 @@ pub struct ClusterConfig {
     /// roll streams, which `roll_stream` connectors read ([`crate::xpack::entsearch::sync::stream`]);
     /// `None`: they fail.
     pub streams: Option<crate::xpack::entsearch::sync::stream::Streams>,
+    /// roll Postgres, which `roll_postgres` connectors read
+    /// ([`crate::xpack::entsearch::sync::roll_postgres`]); `None`: they fail.
+    pub roll_postgres: Option<crate::xpack::entsearch::sync::roll_postgres::Postgres>,
     /// The node's budget for what requests hold, shared by every cluster on the node and set by
     /// its operator, never by a tenant: the parent of the cluster's `request` breaker, whose
     /// limit is held to [`crate::breaker::REQUEST_MAX_LIMIT`] of it ([`crate::breaker::Breakers::node`]).
@@ -221,6 +224,7 @@ impl ClusterConfig {
             embedder: None,
             secret_refs: None,
             streams: None,
+            roll_postgres: None,
             request_memory: None,
             cache_memory: None,
             unsealed_secrets: false,

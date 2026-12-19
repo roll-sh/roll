@@ -214,6 +214,7 @@ fn postgres() -> Router {
         .route("/v1/apps/services/{id}/environments/{env}/volume/backups/{bid}/restore", post(|| async { axum::Json(json!({ "ok": true })) }))
         .route("/v1/apps/services/{id}/environments/{env}/domains/{host}/configure", post(|| async { axum::Json(json!({ "status": "active" })) }))
         .route("/v1/search/clusters/{id}/indices/{index}/search", post(|| async { axum::Json(json!({ "hits": [] })) }))
+        .route("/v1/search/clusters/{id}/connectors/roll-postgres", post(|| async { (StatusCode::CREATED, axum::Json(json!({ "id": "pg-1" }))) }))
         .route("/v1/search/clusters/{id}/esql", post(|ext: axum::http::Extensions| async move { axum::Json(json!({ "index_scope": roll_auth::IndexScope::on(&ext).map(|s| s.0.clone()) })) }))
         .route("/v1/search/clusters/{id}/judgments", get(|ext: axum::http::Extensions| async move { axum::Json(json!({ "index_scope": roll_auth::IndexScope::on(&ext).map(|s| s.0.clone()) })) }))
         .route("/v1/search/clusters/{id}/judgments/{name}", get(|| async { "{}" }).put(|| async { "{}" }))
@@ -3630,6 +3631,22 @@ async fn a_link_or_a_branch_needs_rights_on_what_it_takes() {
         let (s, e) = link(&apps, "postgres", "prj_x").await;
         assert_eq!((s, e["needs"]["product"].as_str(), e["needs"]["action"].as_str()), (StatusCode::FORBIDDEN, Some("postgres"), Some("reveal")), "{e}");
         assert_eq!(link(&apps, "mystery", "x").await.0, StatusCode::FORBIDDEN, "a kind roll doesn't know");
+        // A search connector fed from roll Postgres reads the database as a role roll makes there:
+        // write on the cluster and read on the database aren't enough, reveal on it is.
+        let feed = json!({ "project": "prj_x", "table": "products" });
+        let (search, _) = d.token(json!([
+            { "product": "search", "resources": "*", "actions": { "read": "allow", "write": "allow" } },
+            { "product": "postgres", "resources": "*", "actions": { "read": "allow" } },
+        ]), json!({})).await;
+        let (s, e) = d.call(&search, Method::POST, "/v1/search/clusters/cl_1/connectors/roll-postgres", Some(feed.clone())).await;
+        assert_eq!((s, e["needs"]["product"].as_str(), e["needs"]["action"].as_str()), (StatusCode::FORBIDDEN, Some("postgres"), Some("reveal")), "{e}");
+        let (lender, _) = d.token(json!([
+            { "product": "search", "resources": "*", "actions": { "read": "allow", "write": "allow" } },
+            { "product": "postgres", "resources": [{ "id": "prj_x" }], "actions": { "read": "allow", "reveal": "allow" } },
+        ]), json!({})).await;
+        assert_eq!(d.call(&lender, Method::POST, "/v1/search/clusters/cl_1/connectors/roll-postgres", Some(feed)).await.0, StatusCode::CREATED);
+        let other = json!({ "project": "prj_y", "table": "products" });
+        assert_eq!(d.call(&lender, Method::POST, "/v1/search/clusters/cl_1/connectors/roll-postgres", Some(other)).await.0, StatusCode::FORBIDDEN, "reveal on another database");
         let create = json!({ "project": "p", "name": "web", "source": { "image": "nginx" }, "links": [{ "kind": "redis", "ref": "rdb_9" }] });
         let (s, e) = d.call(&apps, Method::POST, "/v1/apps/services", Some(create)).await;
         assert_eq!((s, e["needs"]["product"].as_str()), (StatusCode::FORBIDDEN, Some("redis")), "{e}");

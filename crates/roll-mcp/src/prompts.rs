@@ -72,8 +72,6 @@ pub const FRONTED: &[&str] = &[
 /// workflow writes them: `/v1/mcp`'s (`code_…` for roll code's fronted tools), or roll code's own
 /// in backticks (`save_to_profile`, a bot's `roll` server).
 pub(crate) const PENDING: &[(&str, &str, &str)] = &[
-    ("search_link_postgres", "feat/search-roll-postgres-connector", "2026-12-17"),
-    ("search_get_postgres_link", "feat/search-roll-postgres-connector", "2026-12-17"),
 ];
 
 /// How long a [`PENDING`] entry may wait for its branch.

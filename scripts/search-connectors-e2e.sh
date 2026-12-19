@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
 # roll search's connector flows against real servers: Postgres (postgres:18-alpine) and an S3
 # store (MinIO), each on 127.0.0.1 with -m 1g, removed afterwards. Runs
-# crates/search-es/tests/connectors.rs (it skips itself without these servers).
+# crates/search-es/tests/connectors.rs and search-control's roll_postgres tests (they skip
+# themselves without these servers).
 #
 #   scripts/search-connectors-e2e.sh            # build and run
 #   CARGO_TARGET_DIR=… scripts/search-connectors-e2e.sh
@@ -38,3 +39,5 @@ sleep 2
 export ROLL_E2E_CONNECTORS_PG="127.0.0.1:$pg_port"
 export ROLL_E2E_CONNECTORS_S3="http://127.0.0.1:$s3_port"
 cargo test -p search-es --test connectors -- --test-threads 1
+# roll_postgres links through roll's API, the same server standing in for roll Postgres.
+cargo test -p search-control --test control roll_postgres -- --test-threads 1

@@ -66,6 +66,7 @@ PUT /v1/previews/projects/{project}/settings replay_login   signs replays in to 
 PUT /v1/previews/projects/{project}/settings rehearse_when_queued  runs the project's release with its secrets on fresh branches of production's data: a person's
 PUT /v1/previews/projects/{project}/settings env_for        per-branch variable values, API keys among them: a person's (as env)
 PUT /v1/previews/projects/{project}/settings oidc_audiences which clouds a preview's code gets roll's word for (a cloud session): a person's, as egress
+PUT /v1/previews/projects/{project}/settings database       where previews' database comes from (branches of a Neon project's production rows) and which roll secrets key roll reads, as its writer, to make them: a person's (the rules form)
 PUT /v1/previews/projects/{project}/settings egress         what previews' code may reach outside roll: a person's
 PUT /v1/previews/projects/{project}/settings egress_hosts   hosts outside roll previews' code may reach: a person's
 PUT /v1/previews/projects/{project}/settings egress_forks   what a fork's preview may reach: a person's

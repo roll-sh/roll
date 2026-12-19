@@ -800,6 +800,20 @@ pub struct Asked {
 }
 
 impl Code {
+    /// Whether signed-in `person` may write `change`'s repo now, as [`Code::ask_bot_on_change`]
+    /// asks of its asker: for another product that writes into roll code on a person's session
+    /// (roll previews' resolved note, a review on the change; its note made a work item), so it
+    /// asks roll code's rule, never one of its own. A change they can't read (or that's gone) is
+    /// a no.
+    pub fn person_writes_change(&self, person: &roll_auth::SignedIn, change: &str) -> Result<bool> {
+        let caller = self.session_caller(person)?;
+        match self.readable_change(&caller, change) {
+            Ok((r, _)) => Ok(Code::writes(&caller, &r)),
+            Err(Error::NotFound(_)) => Ok(false),
+            Err(e) => Err(e),
+        }
+    }
+
     /// The bots `asker` may ask on `change`, as the mention list's rows (`GET …/mentionable`,
     /// the same rule: [`summoner`]). None for someone who can't write the change's repo, as their
     /// mention would summon none.
