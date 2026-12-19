@@ -542,6 +542,26 @@ pub(crate) fn bot_by_id(db: &code_sql::Db, id: &str) -> code_sql::Result<Option<
     db.query_row(&format!("SELECT {BOT_COLS} FROM bots WHERE id = ?"), [id], bot_row).optional()
 }
 
+/// Whether machine `m` is bot `bot_id`'s own sandbox (docs/code/bots.md, "Its own sandbox"), read
+/// from roll's records now, never from what a daemon says: the bot's home is a sandbox its turns
+/// made (`turn::home` keeps its sandbox id; no route sets it), that sandbox is the bot's owner's,
+/// live and running as `m`, and no other bot of the owner has `m` as its home. Its turns' threads
+/// there run in `full_access` (`agents::policy`).
+pub(crate) fn own_sandbox(code: &Code, bot_id: &str, m: &crate::agents::store::MachineRow) -> code_sql::Result<bool> {
+    let Some(bot) = bot_by_id(code.db.sql(), bot_id)? else { return Ok(false) };
+    let Some(made) = parse_json(&bot.home, Value::Null)["sandbox"].as_str().map(str::to_string) else { return Ok(false) };
+    let sandbox = crate::agents::sandbox::store::by_machine(code.db.sql(), &m.id)?;
+    if m.revoked || m.owner_id != bot.owner_id || !sandbox.is_some_and(|s| s.id == made && s.owner_id == bot.owner_id) {
+        return Ok(false);
+    }
+    let others: Vec<String> = code.db.sql().query("SELECT home FROM bots WHERE owner_id = ? AND id <> ?", params![bot.owner_id, bot.id], |r| r.get(0))?;
+    let names_m = |h: &String| {
+        let h = parse_json(h, Value::Null);
+        h["machine"] == m.id.as_str() || h["kind"] == "machine" && h["id"] == m.id.as_str()
+    };
+    Ok(!others.iter().any(names_m))
+}
+
 /// One row of `bot_audit`, inside a write.
 pub(crate) fn audit(c: &Conn<'_>, owner_id: &str, bot_id: Option<&str>, actor: &str, action: &str, detail: &Value) -> code_sql::Result<()> {
     c.execute("INSERT INTO bot_audit (owner_id, bot_id, actor, action, detail, at) VALUES (?, ?, ?, ?, ?, ?)", params![owner_id, bot_id, actor, action, detail.to_string(), now()])?;

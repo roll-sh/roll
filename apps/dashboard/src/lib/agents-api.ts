@@ -1764,6 +1764,8 @@ export type Command =
       agents?: number;
       /** The person whose chat this is (`Thread.private_to`). */
       private_to?: string;
+      /** The turn's thread's runtime mode, which its agents inherit: `full_access` on the bot's own sandbox; `auto_edit` when absent. */
+      runtime_mode?: RuntimeMode;
     }
   | {
       type: "thread.configure";
@@ -3016,6 +3018,7 @@ export const commandD: Decoder<Command> = tagged("type", {
       lead: optional(bool),
       agents: optional(int),
       private_to: optional(str),
+      runtime_mode: optional(runtimeModeD),
     }),
   ),
   "thread.configure": cmd<"thread.configure">(

@@ -718,17 +718,20 @@ async fn command(
     Body(b): Body,
 ) -> Result<Response> {
     let o = drivable(&code, &caller, &owner)?;
-    // The wire's default for a person is full_access. Give agent callers a usable
-    // default while keeping explicit requests subject to the same policy below.
+    let m = live_machine(&code, &o, &machine)?;
+    // A bot's turn on its own sandbox runs its threads in full_access (docs/code/bots.md, "Its own
+    // sandbox"); every other agent caller is held to auto_edit.
+    let own_sandbox = caller.agent().is_some() && super::policy::own_sandbox(&code, &caller, &m)?;
+    // The wire's default for a person is full_access. Give agent callers the most they may have
+    // by default, while keeping explicit requests subject to the same policy below.
     let mut b = b;
     if caller.agent().is_some() && b["command"]["type"] == "thread.create" && b["command"].get("runtime_mode").is_none() {
-        b["command"]["runtime_mode"] = json!("auto_edit");
+        b["command"]["runtime_mode"] = json!(super::policy::default_runtime(own_sandbox));
     }
     let mut req: CommandRequest = serde_json::from_value(b).map_err(|e| Error::Invalid(format!("invalid command: {e}")))?;
     if req.id.trim().is_empty() || req.id.len() > 128 {
         return Err(Error::Invalid("id must be 1 to 128 characters".into()));
     }
-    let m = live_machine(&code, &o, &machine)?;
     used(&code, &m).await;
     // A thread private to someone else (a bot's chat, its agents) isn't there for this caller.
     if let Some(thread) = thread_named(&code, &o.id, &req.command)? {
@@ -741,7 +744,7 @@ async fn command(
             }
             _ => None,
         };
-        super::policy::agent_may(&req.command, current).map_err(Error::Forbidden)?;
+        super::policy::agent_may(&req.command, current, own_sandbox).map_err(Error::Forbidden)?;
     }
     // Machine settings never carry a credential: refused here, before they reach the machine
     // (the daemon checks again).
@@ -861,7 +864,7 @@ async fn create_project(
     let o = drivable(&code, &caller, &owner)?;
     if caller.agent().is_some() {
         let add = agent_proto::Command::ProjectAdd { background: false, path: String::new(), name: None, clone: None };
-        super::policy::agent_may(&add, None).map_err(Error::Forbidden)?;
+        super::policy::agent_may(&add, None, false).map_err(Error::Forbidden)?;
     }
     let m = live_machine(&code, &o, &machine)?;
     let reply = super::code::create_project(&code, api.as_ref().map(|e| &e.0), &caller, &fwd, &o, &m, &b).await?;
