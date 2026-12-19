@@ -7301,15 +7301,24 @@ async fn cross_cluster_search_between_linked_clusters() {
         let (s, v) = e.es(&user, "pass-word-1", Method::GET, "/app*,me:*,-me:app/_search", None).await;
         let shown: Vec<&str> = v["hits"]["hits"].as_array().map(|h| h.iter().filter_map(|h| h["_index"].as_str()).collect()).unwrap_or_default();
         assert_eq!((s, shown), (200, vec!["app"]), "{v}");
-        // The APIs that don't plan remotes refuse a loopback, as written, before reading it.
+        // A `_count` and a scroll read a loopback under the same check as its search: an index
+        // the user may not read is refused, a wildcard is narrowed to what it may. An API that
+        // doesn't plan remotes (a by-query write) refuses a loopback, as written, before
+        // reading it.
         for (method, path, body) in [
             (Method::GET, "/me:secret/_count", None),
-            (Method::GET, "/me:*/_search?scroll=1m", None),
+            (Method::GET, "/me:secret/_search?scroll=1m", None),
             (Method::POST, "/me:secret/_delete_by_query", Some(json!({ "query": { "match_all": {} } }))),
         ] {
             let (s, v) = e.es(&user, "pass-word-1", method, path, body).await;
             assert!(!(200..300).contains(&s) && !v.to_string().contains("secret doc"), "{path}: {s} {v}");
         }
+        let (s, v) = e.es(&user, "pass-word-1", Method::GET, "/me:*/_search?scroll=1m", None).await;
+        let shown: Vec<&str> = v["hits"]["hits"].as_array().map(|h| h.iter().filter_map(|h| h["_index"].as_str()).collect()).unwrap_or_default();
+        assert!(s == 200 && !shown.is_empty() && shown.iter().all(|i| *i == "me:app") && !v.to_string().contains("secret doc"), "a scroll over a loopback's wildcard: {s} {v}");
+        let (local, looped) = (e.es(&user, "pass-word-1", Method::GET, "/app/_count", None).await, e.es(&user, "pass-word-1", Method::GET, "/me:*/_count", None).await);
+        assert_eq!((local.0, &local.1["count"]), (looped.0, &looped.1["count"]), "a count over a loopback's wildcard: {} {}", local.1, looped.1);
+        assert_eq!(local.0, 200, "{}", local.1);
         // A loopback is authorized as the request's own action: a role that may only search
         // `app` searches it through `me` and renders a template there (a raw action name is a
         // prefix, so `…/search` grants `…/search/template`, as on Elasticsearch 9.5.5), but
