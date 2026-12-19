@@ -1140,7 +1140,20 @@ impl Secrets {
         })?;
         // References and imports into an environment that already asked for approved reveals
         // when roll began recording them are recorded as made before, so they keep resolving.
-        db.migrate("secrets-gated-links-before", |c| gated_links::record_before_everywhere(c).map_err(|e| code_sql::Error::Other(e.to_string())))?;
+        // Values from before references were kept are opened (with their project's data key, opened
+        // first, outside the write) only to find theirs.
+        let before_deks = match &opts.keyring {
+            Ok(keys) if !db.is_read_only() => gated_links::deks_for_before(&db, |project, sealed| Ok(keys.open_dek(project, &unwrap.inner(project, &sealed)?)?.0))?,
+            _ => None,
+        };
+        db.migrate("secrets-gated-links-before", |c| gated_links::record_before_everywhere(c, before_deks.as_ref().unwrap_or(&Default::default())).map_err(|e| code_sql::Error::Other(e.to_string())))?;
+        // Once more: links nodes from before it wrote while a rolling deploy put it on, values from
+        // before references were kept, and trusted ephemeral environments' bases. Only with every
+        // data key it needs open (a sealed start, a customer's KMS refusing for now: a later start).
+        // A read region doesn't wait for its home's: it changes rows, not what a node reads.
+        if before_deks.is_some() {
+            db.migrate("secrets-gated-links-before-2", |c| gated_links::record_before_everywhere(c, before_deks.as_ref().unwrap_or(&Default::default())).map_err(|e| code_sql::Error::Other(e.to_string())))?;
+        }
         if let (Some(c), Ok(keys)) = (&opts.clouds, &opts.keyring) {
             // The issuer's key exists before anyone asks for its public half (the home's, in a
             // read region).

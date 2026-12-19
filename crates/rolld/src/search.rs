@@ -927,3 +927,173 @@ pub fn streams_for_search(broker: Arc<stream_broker::Broker>, routes: Arc<std::s
     });
     search_control::streams::Routed { routes, resolve, reaches, may_link }
 }
+
+/// roll Postgres for roll search's `roll_postgres` connectors (docs/search/architecture.md, "roll
+/// Postgres"), on roll Postgres' existing interface only: its catalog (projects, branches, their
+/// primary endpoints), its own SQL in process (`SqlAs::Internal`: catalog names only, no trigger of
+/// the owner's fires, checked to be the superuser) for the connector's reader role
+/// (`search_control::roll_postgres::reader_sql`, a member of roll Postgres' fixed `roll_reader`
+/// role and of nothing else), and its connection strings. roll-access says
+/// whether the connector's maker may still reveal the database, on every sync
+/// (`search_control::roll_postgres::Databases`).
+pub struct PostgresForSearch {
+    pub control: Arc<pg_control::Control>,
+    pub access: Arc<roll_access::Access>,
+}
+
+/// How long a reader's new password can start a session (only the handshake checks it): the sync
+/// signs in at once, and its login is ended as the sync ends.
+const READER_LOGIN_S: i64 = 120;
+
+/// A project by id, or by a name exactly one project has.
+fn pick_project(by_id: Option<pg_control::store::Project>, all: impl FnOnce() -> anyhow::Result<Vec<pg_control::store::Project>>, key: &str) -> Result<Option<pg_control::store::Project>, String> {
+    if let Some(p) = by_id {
+        return Ok(Some(p));
+    }
+    let mut named = all().map_err(|e| e.to_string())?.into_iter().filter(|p| p.name == key);
+    Ok(match (named.next(), named.next()) {
+        (Some(p), None) => Some(p),
+        _ => None,
+    })
+}
+
+/// A reader's login from where roll Postgres says its endpoint is (`connection_uri_as`, without the superuser: its proxy,
+/// `options=endpoint=<id>` or the endpoint's name under the fleet's domain over TLS), as `role` with
+/// `password`. Never logged: the caller holds the password.
+async fn login_at(uri: &str, role: &str, password: String) -> Result<search_control::roll_postgres::Login, String> {
+    let u = url::Url::parse(uri).map_err(|_| "roll Postgres' connection string doesn't parse".to_string())?;
+    let host = u.host_str().unwrap_or_default().trim_matches(['[', ']']).to_string();
+    let port = u.port().unwrap_or(5432);
+    let addr = tokio::net::lookup_host((host.as_str(), port)).await.ok().and_then(|mut a| a.next()).ok_or_else(|| format!("roll Postgres' host {host} doesn't resolve"))?;
+    let query = |k: &str| u.query_pairs().find(|(n, _)| n == k).map(|(_, v)| v.into_owned());
+    Ok(search_control::roll_postgres::Login {
+        host,
+        addr,
+        user: role.to_string(),
+        password,
+        database: u.path().trim_start_matches('/').to_string(),
+        options: query("options").unwrap_or_default(),
+        tls: query("sslmode").as_deref() == Some("require"),
+    })
+}
+
+/// What a login runs, as roll's own SQL: [`pg_control::roles::QUIET`] first (its statements
+/// neither tracked nor logged, a failed one's text included), then roll Postgres' `roll_reader`
+/// kept current ([`pg_control::roles::READER_SQL`]: made if missing, what the owners made since
+/// granted to it), then the reader given `verifier` until `until`.
+fn login_sql(role: &str, verifier: &str, until: &str) -> (&'static str, String) {
+    (pg_control::roles::QUIET, format!("{}{}", pg_control::roles::READER_SQL, search_control::roll_postgres::reader_sql(role, Some((verifier, until)))))
+}
+
+impl PostgresForSearch {
+    /// The project and the primary endpoint of its branch `branch` (by name or id), when `role` is
+    /// one roll makes for a connector.
+    fn endpoint(&self, project: &str, branch: &str, role: &str) -> Result<Option<(pg_control::store::Project, pg_control::store::Endpoint)>, String> {
+        if !search_control::roll_postgres::valid_role(role) {
+            return Err("a role roll doesn't make for a connector".into());
+        }
+        let c = &self.control;
+        let Some(p) = c.store.project(project).map_err(|e| e.to_string())? else { return Ok(None) };
+        let Ok(b) = c.branch_in(&p.id, branch) else { return Ok(None) };
+        Ok(c.store.endpoint_for_branch(&b.id).map_err(|e| e.to_string())?.map(|ep| (p, ep)))
+    }
+}
+
+#[async_trait::async_trait]
+impl search_control::roll_postgres::Databases for PostgresForSearch {
+    async fn resolve(&self, project: &str, branch: &str) -> Result<(String, String), search_control::roll_postgres::Failure> {
+        use search_control::roll_postgres::Failure;
+        let c = &self.control;
+        let by_id = c.store.project(project).map_err(|e| Failure::Unavailable(e.to_string()))?;
+        let p = pick_project(by_id, || c.store.projects(), project).map_err(Failure::Unavailable)?.ok_or_else(|| Failure::Refused(format!("roll Postgres has no project {project}")))?;
+        let b = c.branch_in(&p.id, branch).map_err(|_| Failure::Refused(format!("roll Postgres project {project} has no branch {branch}")))?;
+        Ok((p.id, b.name))
+    }
+
+    async fn reaches(&self, maker: &str, project: &str) -> bool {
+        let reveal = roll_auth::scope::Action::Reveal;
+        let (access, maker, project) = (self.access.clone(), maker.to_string(), project.to_string());
+        tokio::task::spawn_blocking(move || match maker.strip_prefix(search_control::alerts::OPERATOR_TOKEN) {
+            _ if maker == search_control::remotes::OPERATOR => true,
+            Some(grant) => access.grant_reaches(grant, "postgres", "postgres-project", &project, reveal),
+            None => access.person_reaches(&maker, "postgres", "postgres-project", &project, reveal),
+        })
+        .await
+        .unwrap_or(false)
+    }
+
+    async fn issue(&self, project: &str, branch: &str, role: &str) -> Result<(), String> {
+        let (_, ep) = self.endpoint(project, branch, role)?.ok_or("the database's branch is gone")?;
+        let sql = format!("{}{}", pg_control::roles::READER_SQL, search_control::roll_postgres::reader_sql(role, None));
+        self.control.query(&ep.id, &sql, pg_control::SqlAs::Internal).await.map(drop).map_err(|e| format!("making the connector's role failed: {e}"))
+    }
+
+    async fn login(&self, project: &str, branch: &str, role: &str) -> Result<search_control::roll_postgres::Login, String> {
+        let (p, ep) = self.endpoint(project, branch, role)?.ok_or("the database's branch is gone")?;
+        let password: String = roll_crypto::random_array::<24>().iter().map(|b| format!("{b:02x}")).collect();
+        let until = (chrono::Utc::now() + chrono::Duration::seconds(READER_LOGIN_S)).to_rfc3339();
+        let verifier = pg_control::roles::scram_verifier(&password);
+        let (first, sql) = login_sql(role, &verifier, &until);
+        // pg-control's errors carry Postgres' code and message, never its CONTEXT (which quotes the
+        // statement); the verifier is scrubbed all the same.
+        self.control.query_internal_after(&ep.id, first, &sql).await.map_err(|e| format!("signing the connector's role in failed: {e}").replace(&verifier, "[redacted]"))?;
+        // Where the endpoint is, never the superuser's login (`superuser: false`).
+        login_at(&self.control.connection_uri_as(&p, &ep.id, false), role, password).await
+    }
+
+    async fn close(&self, project: &str, branch: &str, role: &str) -> Result<(), String> {
+        let Some((_, ep)) = self.endpoint(project, branch, role)? else { return Ok(()) };
+        let sql = search_control::roll_postgres::close_reader_sql(role);
+        self.control.query(&ep.id, &sql, pg_control::SqlAs::Internal).await.map(drop).map_err(|e| format!("ending the connector's login failed: {e}"))
+    }
+
+    async fn revoke(&self, project: &str, branch: &str, role: &str) -> Result<(), String> {
+        // A project or branch that's gone took the role with it.
+        let Some((_, ep)) = self.endpoint(project, branch, role)? else { return Ok(()) };
+        let sql = search_control::roll_postgres::drop_reader_sql(role);
+        self.control.query(&ep.id, &sql, pg_control::SqlAs::Internal).await.map(drop).map_err(|e| format!("dropping the connector's role failed: {e}"))
+    }
+}
+
+#[cfg(test)]
+mod postgres_for_search_tests {
+    use super::*;
+
+    fn project(id: &str, name: &str) -> pg_control::store::Project {
+        pg_control::store::Project { id: id.into(), name: name.into(), pg_version: 18, region: "local".into(), password: String::new(), created_at: 0, history_retention_s: 0 }
+    }
+
+    /// A project by id first; by name only when exactly one project has it.
+    #[test]
+    fn a_project_is_found_by_id_or_by_a_name_only_one_has() {
+        let all = || Ok(vec![project("prj_a", "shop"), project("prj_b", "blog"), project("prj_c", "blog")]);
+        assert_eq!(pick_project(Some(project("prj_z", "x")), all, "prj_z").unwrap().map(|p| p.id), Some("prj_z".into()));
+        assert_eq!(pick_project(None, all, "shop").unwrap().map(|p| p.id), Some("prj_a".into()));
+        assert!(pick_project(None, all, "blog").unwrap().is_none(), "two projects named blog");
+        assert!(pick_project(None, all, "nope").unwrap().is_none());
+    }
+
+    /// A login goes to the proxy roll Postgres names, with its endpoint option, as the reader with
+    /// the password the caller holds; over TLS when the string says so.
+    #[tokio::test]
+    async fn a_login_goes_where_roll_postgres_says_its_endpoint_is() {
+        let l = login_at("postgres://127.0.0.1:6543/main?options=endpoint%3Dep_1&sslmode=disable", "roll_srch_0123456789abcdef", "pw".into()).await.unwrap();
+        assert_eq!((l.host.as_str(), l.addr.port(), l.user.as_str(), l.password.as_str(), l.database.as_str(), l.options.as_str(), l.tls), ("127.0.0.1", 6543, "roll_srch_0123456789abcdef", "pw", "main", "endpoint=ep_1", false));
+        // The superuser's login in the string (where tenants hold it) is never the reader's.
+        let l = login_at("postgres://roll:secret@localhost:5432/main?sslmode=require", "roll_srch_0123456789abcdef", "pw".into()).await.unwrap();
+        assert_eq!((l.user.as_str(), l.password.as_str(), l.tls), ("roll_srch_0123456789abcdef", "pw", true));
+    }
+
+    /// A login's SQL runs after QUIET (nothing of it tracked or logged), gives the verifier, never
+    /// the password, and makes the reader a member of `roll_reader` only, never an owner role or
+    /// `pg_read_all_data`.
+    #[test]
+    fn a_login_is_quiet_and_sends_only_the_verifier() {
+        let verifier = pg_control::roles::scram_verifier("the-password");
+        let (first, sql) = login_sql("roll_srch_0123456789abcdef", &verifier, "2026-12-18T00:02:00Z");
+        assert_eq!(first, pg_control::roles::QUIET);
+        assert!(sql.contains(&verifier) && !sql.contains("the-password"));
+        assert!(sql.starts_with(pg_control::roles::READER_SQL) && sql.contains("GRANT roll_reader TO roll_srch_0123456789abcdef"), "roll_reader isn't kept first: {sql}");
+        assert!(!sql.contains("GRANT pg_read_all_data") && !sql.contains("OWNERS"), "{sql}");
+    }
+}

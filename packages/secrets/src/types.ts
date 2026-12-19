@@ -323,15 +323,15 @@ export type ChangeRequest = {
 export type RevealRequestState = "open" | "approved" | "denied" | "used" | "expired";
 /** What a lasting-access approval is for: one registration that reads an environment as its maker until it's removed. Names and places, never a credential; sent back as a `lasting_approval_required` answer gave it. */
 export type Lasting = {
-  /** `bootstrap` (one more machine of a workload identity) and `promote` (a copy into another environment) are made once; `backup` is the project's schedule; `preview` is one of roll previews' rules its trusted previews read by (`secrets.allow_production`); `value-reference` (a value's `${env.KEY}`) and `import` (a folder's import) let another environment's readers read it. */
-  registration: "sync" | "identity" | "reference" | "hosts" | "export" | "gateway" | "bootstrap" | "backup" | "promote" | "preview" | "value-reference" | "import";
-  /** Which one: a sync's kind, an identity's name, a reference's reader, a gateway's name, a key, a folder, roll previews' rule (`secrets.base`, `env: KEY`), the key that references it (value-reference), the folder that imports it (import, `<environment>:<folder>`). */
+  /** `bootstrap` (one more machine of a workload identity) and `promote` (a copy into another environment) are made once; `backup` is the project's schedule; `preview` is one of roll previews' rules its trusted previews read by (`secrets.allow_production`); `value-reference` (a value's `${env.KEY}`) and `import` (a folder's import) let another environment's readers read it; `base` (a trusted ephemeral environment on it) lets that one's readers read all of it. */
+  registration: "sync" | "identity" | "reference" | "hosts" | "export" | "gateway" | "bootstrap" | "backup" | "promote" | "preview" | "value-reference" | "import" | "base";
+  /** Which one: a sync's kind, an identity's name, a reference's reader, a gateway's name, a key, a folder, roll previews' rule (`secrets.base`, `env: KEY`), the key that references it (value-reference), the folder that imports it (import, `<environment>:<folder>`), the ephemeral environment (base). */
   name: string;
   environment: string;
   /** The folders it reads. */
   paths: string[];
   keys?: string[];
-  /** Where the values go, or what it may do (value-reference and import: the folder whose readers read it, `<environment>:<folder>`). */
+  /** Where the values go, or what it may do (value-reference and import: the folder whose readers read it, `<environment>:<folder>`; base: the ephemeral environment). */
   to: string;
   /** Who may log in as it: an identity's, a bootstrap token's. */
   trust?: LastingTrust;
@@ -381,7 +381,7 @@ export type RevealRequest = {
 export type NewRevealRequest = { path?: string; keys?: string[]; reason: string } | { kind: "lasting"; lasting: Lasting; reason: string };
 /** One registration that reads an environment as a person (`GET …/environments/{env}/lasting-access`, docs/secrets.md "Reviewing lasting access"): names and hosts, never a value or a credential. */
 export type LastingAccess = {
-  /** Which one: a sync's, an identity's or a gateway's id; the key's secret id (hosts); `<project>:<folder>` (export); roll previews' rule (preview); `lnk_…` (value-reference, import). */
+  /** Which one: a sync's, an identity's or a gateway's id; the key's secret id (hosts); `<project>:<folder>` (export); roll previews' rule (preview); `lnk_…` (value-reference, import, base). */
   id: string;
   /** What it is, as a lasting request names it. */
   lasting: Lasting;
