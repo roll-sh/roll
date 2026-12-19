@@ -1902,6 +1902,17 @@ impl Settings {
         }
         if let Some(d) = &self.database {
             d.check().map_err(Error::BadRequest)?;
+            // A Neon branch carries the parent's rows as they are (roll masks only its own), so a
+            // fork's preview would get production's rows unmasked: forks stay on structure only.
+            if self.data_forks == DataForks::Same {
+                return bad("data_forks: \"same\" can't be kept with `database` on Neon: a Neon branch carries its parent's rows unmasked, so a fork's preview would get them. Forks get structure only on roll's Postgres; leave data_forks \"schema\"".into());
+            }
+            // A closed network's only way out is the egress proxy, which passes HTTPS and HTTP
+            // only (`egress.js`): a Postgres connection to the branch's endpoint can't go
+            // through it, so the preview would start without its database.
+            if self.egress == EgressRule::Roll {
+                return bad("egress: \"roll\" can't be kept with `database` on Neon: a closed network reaches nothing outside roll but HTTPS through its proxy, and the Neon branch is a Postgres connection. Leave egress \"open\", or keep the database on roll's Postgres".into());
+            }
         }
         for (key, cols) in &self.masking {
             // roll masks only its own branches: an outside provider's is its data as it is, and a

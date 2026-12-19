@@ -16,13 +16,22 @@ use tower::ServiceExt;
 
 const KEY: &str = "napi_previews_secret_0123456789";
 const REFERENCE: &str = "roll://development/NEON_API_KEY";
+/// The parent's (production's) owner role's password: Neon copies it into every child branch.
+const PARENT_PASSWORD: &str = "npg_production_owner_secret";
 
-/// Neon's branches as the mock keeps them: id → (name, parent id).
+/// Neon's branches as the mock keeps them: id → (name, parent id). Each branch's owner role has
+/// its parent's password until it's reset on the branch (Neon's roles are copied, passwords too).
 #[derive(Default)]
 struct Neon {
     branches: Mutex<Vec<(String, String, String)>>,
     made: std::sync::atomic::AtomicUsize,
     deleted: Mutex<Vec<String>>,
+    /// Branch id → its owner role's password now.
+    passwords: Mutex<std::collections::HashMap<String, String>>,
+    /// Every `expires_at` Neon was told: (branch id, the time as sent).
+    expiries: Mutex<Vec<(String, String)>>,
+    /// Resetting a role's password fails (Neon answers 500).
+    refuse_reset: std::sync::atomic::AtomicBool,
 }
 
 type N = AxState<Arc<Neon>>;
@@ -48,8 +57,39 @@ async fn create(AxState(n): N, Path(project): Path<String>, h: HeaderMap, axum::
     let name = body["branch"]["name"].as_str().unwrap().to_string();
     let parent = body["branch"]["parent_id"].as_str().unwrap_or("br-default").to_string();
     n.branches.lock().push((id.clone(), name.clone(), parent.clone()));
-    let uri = format!("postgresql://neondb_owner:npg_pass{i}@ep-{i}.eu-central-1.aws.neon.tech/neondb?sslmode=require");
-    Ok((StatusCode::CREATED, axum::Json(json!({ "branch": branch_json(&id, &name, &parent), "endpoints": [{ "id": format!("ep-{i}") }], "connection_uris": [{ "connection_uri": uri }], "operations": [] }))))
+    if let Some(at) = body["branch"]["expires_at"].as_str() {
+        n.expiries.lock().push((id.clone(), at.to_string()));
+    }
+    // As Neon answers it: the parent's role, with the parent's password, on the new endpoint.
+    n.passwords.lock().insert(id.clone(), PARENT_PASSWORD.into());
+    let host = format!("ep-{i}.eu-central-1.aws.neon.tech");
+    let uri = format!("postgresql://neondb_owner:{PARENT_PASSWORD}@{host}/neondb?sslmode=require");
+    let ops = json!([{ "id": format!("op-start-{i}"), "action": "start_compute", "status": "running" }]);
+    Ok((StatusCode::CREATED, axum::Json(json!({ "branch": branch_json(&id, &name, &parent), "endpoints": [{ "id": format!("ep-{i}"), "host": host, "type": "read_write" }], "connection_uris": [{ "connection_uri": uri }], "operations": ops }))))
+}
+
+async fn reset_password(AxState(n): N, Path((_, id, role)): Path<(String, String, String)>, h: HeaderMap) -> Result<axum::Json<Value>, (StatusCode, axum::Json<Value>)> {
+    authed(&h)?;
+    assert_eq!(role, "neondb_owner");
+    if n.refuse_reset.load(std::sync::atomic::Ordering::SeqCst) {
+        return Err((StatusCode::INTERNAL_SERVER_ERROR, axum::Json(json!({ "message": "the compute didn't answer" }))));
+    }
+    let mut passwords = n.passwords.lock();
+    let Some(p) = passwords.get_mut(&id) else { return Err((StatusCode::NOT_FOUND, axum::Json(json!({ "message": "not found" })))) };
+    *p = format!("npg_own_{id}");
+    Ok(axum::Json(json!({ "role": { "branch_id": id, "name": role, "password": p.clone() }, "operations": [{ "id": format!("op-pw-{id}"), "action": "apply_config", "status": "running" }] })))
+}
+
+async fn operation(Path((_, op)): Path<(String, String)>, h: HeaderMap) -> Result<axum::Json<Value>, (StatusCode, axum::Json<Value>)> {
+    authed(&h)?;
+    Ok(axum::Json(json!({ "operation": { "id": op, "status": "finished" } })))
+}
+
+async fn update(AxState(n): N, Path((_, id)): Path<(String, String)>, h: HeaderMap, axum::Json(body): axum::Json<Value>) -> Result<axum::Json<Value>, (StatusCode, axum::Json<Value>)> {
+    authed(&h)?;
+    let at = body["branch"]["expires_at"].as_str().expect("only an expiry is changed").to_string();
+    n.expiries.lock().push((id.clone(), at));
+    Ok(axum::Json(json!({ "branch": { "id": id }, "operations": [] })))
 }
 
 async fn list(AxState(n): N, h: HeaderMap, Query(q): Query<std::collections::HashMap<String, String>>) -> Result<axum::Json<Value>, (StatusCode, axum::Json<Value>)> {
@@ -80,7 +120,9 @@ async fn neon() -> (String, Arc<Neon>) {
     let n = Arc::new(Neon::default());
     let app = axum::Router::new()
         .route("/api/v2/projects/{project}/branches", get(list).post(create))
-        .route("/api/v2/projects/{project}/branches/{id}", get(one).delete(delete))
+        .route("/api/v2/projects/{project}/branches/{id}", get(one).delete(delete).patch(update))
+        .route("/api/v2/projects/{project}/branches/{id}/roles/{role}/reset_password", axum::routing::post(reset_password))
+        .route("/api/v2/projects/{project}/operations/{op}", get(operation))
         .with_state(n.clone());
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
@@ -173,7 +215,7 @@ async fn a_preview_gets_a_neon_branch_that_goes_with_it() {
 
     let vars = e.apps.vars.lock()[&(p.id.clone(), "web".to_string())].clone();
     let var = |k: &str| vars.iter().find(|(n, _)| n == k).map(|(_, v)| v.clone());
-    assert_eq!(var("DATABASE_URL").as_deref(), Some("postgresql://neondb_owner:npg_pass0@ep-0.eu-central-1.aws.neon.tech/neondb?sslmode=require"));
+    assert_eq!(var("DATABASE_URL").as_deref(), Some("postgresql://neondb_owner:npg_own_br-made-0@ep-0.eu-central-1.aws.neon.tech/neondb?sslmode=require"));
     assert_eq!((var("PGHOST").as_deref(), var("PGSSLMODE").as_deref()), (Some("ep-0.eu-central-1.aws.neon.tech"), Some("require")));
     assert!(var("DATABASE_URL_PRJ_DB").is_some(), "roll's own Postgres beside it is suffixed: {vars:?}");
 
@@ -184,7 +226,7 @@ async fn a_preview_gets_a_neon_branch_that_goes_with_it() {
     assert!(said.iter().any(|m| m.contains("branched neon:wispy-pond-1/br-main-1")), "{said:?}");
     assert!(!said.iter().any(|m| m.contains(KEY)), "not in its activity");
     let record = serde_json::to_string(&e.engine.store.preview(&p.id).unwrap()).unwrap();
-    assert!(!record.contains(KEY) && !record.contains("npg_pass0"), "not on its record");
+    assert!(!record.contains(KEY) && !record.contains("npg_own_br-made-0"), "not on its record");
     assert!(!e.at_rest().contains(KEY), "not in the previews database");
 
     // The change lands: the Neon branch goes with the preview, its parent stays.
@@ -247,12 +289,11 @@ async fn a_mask_rule_with_a_neon_database_is_refused() {
     assert!(body.contains("roll://ENV/KEY") && !body.contains(KEY), "{body}");
 }
 
-/// A fork's preview follows roll's branches' rule (`data_forks`): by default its data is
-/// structure-only, which a Neon branch can't be, so it gets none (and the project's key isn't
-/// read for it); with `same` it gets a branch as the project's own previews do, its key read as
-/// untrusted.
+/// A fork's preview never gets a Neon branch: its data is structure-only (`data_forks`' default),
+/// which a Neon branch can't be, so it gets none (and the project's key isn't read for it); and
+/// `same`, which would hand it production's rows unmasked, is refused beside Neon, either order.
 #[tokio::test]
-async fn a_forks_preview_follows_the_fork_rule_for_neon() {
+async fn a_forks_preview_never_gets_a_neon_branch() {
     let (e, n, secrets) = neon_env().await;
     e.code.open(ChangeInfo { trusted: false, approved: true, ..change("chg_fk", 5) });
     e.engine.pass().await.unwrap();
@@ -261,12 +302,114 @@ async fn a_forks_preview_follows_the_fork_rule_for_neon() {
     assert!(!e.engine.store.resources(&fork.id).unwrap().iter().any(|r| r.kind == Kind::Neon), "no Neon branch for a fork by default");
     assert!(n.branches.lock().is_empty() && secrets.reads.lock().is_empty(), "nor the key read for it");
     let (status, body) = put_rules(&e, json!({ "data_forks": "same" })).await;
-    assert_eq!(status, 200, "{body}");
+    assert_eq!(status, 400, "{body}");
+    assert!(body.contains("data_forks") && body.contains("unmasked"), "{body}");
+    let (status, _) = put_rules(&e, json!({ "database": null, "data_forks": "same" })).await;
+    assert_eq!(status, 200);
+    let (status, body) = put_rules(&e, json!({ "database": database() })).await;
+    assert_eq!(status, 400, "{body}");
+    assert!(body.contains("data_forks"), "{body}");
+}
+
+/// A closed network (`egress: "roll"`) reaches nothing outside roll but HTTPS through its proxy, so
+/// it can't reach a Neon branch's Postgres endpoint: refused beside Neon, either order.
+#[tokio::test]
+async fn a_closed_network_with_a_neon_database_is_refused() {
+    let (e, _, _) = neon_env().await;
+    let (status, body) = put_rules(&e, json!({ "egress": "roll" })).await;
+    assert_eq!(status, 400, "{body}");
+    assert!(body.contains("egress") && body.contains("can't be kept with `database` on Neon"), "{body}");
+    let (status, body) = put_rules(&e, json!({ "database": null, "egress": "roll" })).await;
+    if status == 200 {
+        let (status, body) = put_rules(&e, json!({ "database": database() })).await;
+        assert_eq!(status, 400, "{body}");
+        assert!(body.contains("with `database` on Neon"), "{body}");
+    } else {
+        // This runtime closes no network: `roll` is refused for that alone.
+        assert!(!body.contains("on Neon"), "{body}");
+    }
+}
+
+/// Neon copies the parent's roles into a branch, passwords included: a preview's branch gets a
+/// password of its own before anything is handed out, so neither its services' `DATABASE_URL` nor
+/// its connections answer ever holds the parent's (production's), after a reset of its data too.
+#[tokio::test]
+async fn a_neon_branch_never_hands_out_the_parents_password() {
+    let (e, n, _) = neon_env().await;
+    e.code.open(change("chg_1", 7));
     e.engine.pass().await.unwrap();
     e.engine.pass().await.unwrap();
-    assert!(e.engine.store.resources(&fork.id).unwrap().iter().any(|r| r.kind == Kind::Neon && r.state == ResourceState::Ready));
-    assert_eq!(n.branches.lock().len(), 1);
-    assert!(secrets.reads.lock().iter().all(|(_, untrusted)| *untrusted), "read for a fork's preview as untrusted");
+    let p = e.engine.store.row_by_change("chg_1").unwrap().unwrap();
+    let check = |branch: &str| {
+        let vars = e.apps.vars.lock()[&(p.id.clone(), "web".to_string())].clone();
+        let url = vars.iter().find(|(k, _)| k == "DATABASE_URL").map(|(_, v)| v.clone()).expect("DATABASE_URL");
+        assert!(url.contains(&format!("npg_own_{branch}@")), "the branch's own password: {url}");
+        assert!(!vars.iter().any(|(_, v)| v.contains(PARENT_PASSWORD)), "not in its services' environment");
+        assert_eq!(n.passwords.lock()[branch], format!("npg_own_{branch}"));
+    };
+    check("br-made-0");
+    let connections = serde_json::to_string(&e.engine.connections(&p.id).await.unwrap()).unwrap();
+    assert!(connections.contains("npg_own_br-made-0") && !connections.contains(PARENT_PASSWORD), "{connections}");
+    // Its data reset: a new branch, its own password again.
+    e.engine.reset(&p.id, vec!["neon:wispy-pond-1/br-main-1".into()]).unwrap();
+    for _ in 0..2 {
+        e.engine.store.update(&p.id, |row| row.next_at = 0).ok();
+        e.engine.pass().await.unwrap();
+    }
+    assert_eq!(n.branches.lock().iter().map(|b| b.0.clone()).collect::<Vec<_>>(), vec!["br-made-1".to_string()]);
+    check("br-made-1");
+    assert!(!e.at_rest().contains(PARENT_PASSWORD), "not in the previews database");
+}
+
+/// A branch whose password can't be reset is never handed out: it's deleted, and the preview's
+/// start fails saying why.
+#[tokio::test]
+async fn a_neon_branch_whose_password_cant_be_reset_is_deleted() {
+    let (e, n, _) = neon_env().await;
+    n.refuse_reset.store(true, std::sync::atomic::Ordering::SeqCst);
+    e.code.open(change("chg_1", 7));
+    e.engine.pass().await.unwrap();
+    e.engine.pass().await.unwrap();
+    let p = e.engine.store.row_by_change("chg_1").unwrap().unwrap();
+    let error = e.engine.store.row(&p.id).unwrap().error.unwrap_or_default();
+    assert!(error.contains("a password of its own") && error.contains("the compute didn't answer") && error.contains("deleted rather than handed out"), "{error}");
+    assert!(n.branches.lock().is_empty(), "deleted");
+    assert_eq!(*n.deleted.lock(), vec!["br-made-0".to_string()]);
+    assert!(!e.engine.store.resources(&p.id).unwrap().iter().any(|r| r.kind == Kind::Neon && r.state == ResourceState::Ready));
+    let vars = e.apps.vars.lock().get(&(p.id.clone(), "web".to_string())).cloned().unwrap_or_default();
+    assert!(!vars.iter().any(|(_, v)| v.contains(PARENT_PASSWORD)), "{vars:?}");
+}
+
+/// Every Neon branch is made with an expiry (its preview's TTL plus a margin, within Neon's 30
+/// days), so one roll can't delete any more still goes; keeping the preview pushes it back, never
+/// past 30 days.
+#[tokio::test]
+async fn a_neon_branch_expires_after_its_preview_and_a_keep_pushes_it_back() {
+    let (e, n, _) = neon_env().await;
+    e.code.open(change("chg_1", 7));
+    e.engine.pass().await.unwrap();
+    e.engine.pass().await.unwrap();
+    let p = e.engine.store.row_by_change("chg_1").unwrap().unwrap();
+    let ms = |at: &str| humantime::parse_rfc3339(at).unwrap().duration_since(std::time::UNIX_EPOCH).unwrap().as_millis() as i64;
+    let (day, ttl) = (86_400_000i64, 168 * 3_600_000i64);
+    let made = n.expiries.lock().clone();
+    assert_eq!(made.len(), 1, "{made:?}");
+    let now = e.engine.store.now_ms().unwrap();
+    let at = ms(&made[0].1);
+    assert_eq!(made[0].0, "br-made-0");
+    assert!(at > now + ttl && at <= now + ttl + 2 * day, "its TTL plus a margin: {at} vs {now}");
+    // Discovering again moves nothing: Neon isn't called for it.
+    e.engine.pass().await.unwrap();
+    assert_eq!(n.expiries.lock().len(), 1);
+    // Kept for 30 days: pushed back, within Neon's 30.
+    e.engine.keep(&p.id, 720).unwrap();
+    e.engine.pass().await.unwrap();
+    let all = n.expiries.lock().clone();
+    assert_eq!(all.len(), 2, "{all:?}");
+    let now = e.engine.store.now_ms().unwrap();
+    let at = ms(&all[1].1);
+    assert_eq!(all[1].0, "br-made-0");
+    assert!(at > now + 29 * day && at <= now + 30 * day, "pushed back within 30 days: {at} vs {now}");
 }
 
 /// The Neon key is read as trusted only as #2987's rule says a trusted preview's secrets are

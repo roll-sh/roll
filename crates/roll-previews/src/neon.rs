@@ -11,7 +11,16 @@
 //! Neon's API v2 (<https://api-docs.neon.tech/reference/getting-started-with-neon-api>), bearer
 //! auth:
 //! - `POST /projects/{project_id}/branches` ("Create branch"): the branch, its endpoints and its
-//!   `connection_uris`;
+//!   `connection_uris`, with `branch.expires_at` so Neon deletes it if roll never can
+//!   (<https://neon.com/docs/guides/branch-expiration>);
+//! - `PATCH /projects/{project_id}/branches/{branch_id}` ("Update branch"): that expiry pushed
+//!   back while the preview lasts ([`Engine::renew_neon`]);
+//! - `POST /projects/{project_id}/branches/{branch_id}/roles/{role_name}/reset_password` ("Reset
+//!   branch role password",
+//!   <https://neon.com/docs/reference/api/branches/reset-project-branch-role-password>): the
+//!   branch's role gets a password of its own, never the parent's ([`Branches::own_password`]);
+//! - `GET /projects/{project_id}/operations/{operation_id}` ("Retrieve operation details"): waited
+//!   on until the branch's compute is up and its new password applied;
 //! - `GET /projects/{project_id}/branches?search=…` ("List branches", `search` by name or id):
 //!   finding a branch roll made again after a crash;
 //! - `GET /projects/{project_id}/branches/{branch_id}` ("Retrieve branch details"): checked before
@@ -40,6 +49,33 @@ const TIMEOUT: Duration = Duration::from_secs(30);
 /// Calls Neon refuses while another operation on the project runs (423) or for its rate (429):
 /// asked again this many times, a second apart, before the converge's own backoff takes over.
 const BUSY_TRIES: u32 = 4;
+/// How long past its preview's expected end a branch lasts before Neon deletes it on its own (roll's
+/// teardown deletes it first; this is for a branch roll can no longer reach: its key rotated, or its
+/// writer's rights gone).
+const EXPIRES_MARGIN_MS: i64 = 2 * 86_400_000;
+/// Neon's furthest expiry is 30 days ahead: an hour short of it, for clocks.
+const EXPIRES_MAX_MS: i64 = 30 * 86_400_000 - 3_600_000;
+/// A branch's expiry is pushed back once what it should be is this much later than what it is
+/// (about once a day for a kept preview, never every discovery).
+const RENEW_SLACK_MS: i64 = 86_400_000;
+/// How long Neon's operations on a new branch may take (its compute starting, a password applied).
+const OPS_WAIT: Duration = Duration::from_secs(120);
+
+/// When a branch of a preview expected to go at `goes_at` expires: that plus a margin, at least the
+/// margin from `now` (a preview about to go, or held), and never past Neon's 30 days.
+fn expiry(goes_at: i64, now: i64) -> i64 {
+    (goes_at + EXPIRES_MARGIN_MS).clamp(now + EXPIRES_MARGIN_MS, now + EXPIRES_MAX_MS)
+}
+
+/// Unix milliseconds as Neon takes a time: RFC 3339, to the second, in UTC.
+fn rfc3339(ms: i64) -> String {
+    humantime::format_rfc3339_seconds(std::time::UNIX_EPOCH + Duration::from_millis(ms.max(0) as u64)).to_string()
+}
+
+/// A name as one segment of an API path.
+fn segment(name: &str) -> String {
+    percent_encoding::utf8_percent_encode(name, percent_encoding::NON_ALPHANUMERIC).to_string()
+}
 
 /// The client roll calls Neon with: `roll_net::PublicOnly`, no redirects, IP literals checked, a
 /// bounded read. Its base is Neon's own, or the operator's (`ROLL_PREVIEWS_NEON_URL`, for tests
@@ -131,15 +167,20 @@ pub(crate) struct Access {
     /// it can still be deleted once the rules name another project or none).
     pub reference: String,
     pub by: String,
+    /// When the branch should expire now (unix ms): its preview's expected end plus a margin.
+    pub expires_at: i64,
 }
 
 /// What's kept with a Neon branch (sealed at rest with the preview's resources, never returned by
-/// the API): its connection string, and the reference and writer its key was read through.
+/// the API): its connection string, the reference and writer its key was read through, and when
+/// Neon was last told to expire it (unix ms).
 #[derive(serde::Serialize, serde::Deserialize)]
 struct Kept {
     uri: String,
     key: String,
     by: String,
+    #[serde(default)]
+    expires_at: i64,
 }
 
 /// The name roll gives a preview's Neon branch: `roll-pv-<preview id>`, so it finds its own again
@@ -201,7 +242,7 @@ impl Branches {
             self.delete_with(&a, parent, &old, name).await?;
         }
         let (project, from) = split(parent);
-        let mut branch = json!({ "name": neon_name(name) });
+        let mut branch = json!({ "name": neon_name(name), "expires_at": rfc3339(a.expires_at) });
         if let Some(f) = from {
             branch["parent_id"] = json!(f);
         }
@@ -212,12 +253,74 @@ impl Branches {
         let body = json!({ "branch": branch, "endpoints": [{ "type": "read_write" }] });
         let v = a.api.ok(&a.key, reqwest::Method::POST, &format!("/projects/{project}/branches"), Some(body), "creating a branch").await?;
         let id = v["branch"]["id"].as_str().ok_or_else(|| anyhow::anyhow!("Neon made a branch but named no id"))?.to_string();
-        let uri = match v["connection_uris"][0]["connection_uri"].as_str() {
-            Some(u) => u.to_string(),
-            None => self.connection_uri(&a, project, &id).await?,
+        let uri = match self.own_password(&a, project, &id, &v).await {
+            Ok(uri) => uri,
+            // Never handed out with the parent's password: the branch goes, and the start fails.
+            Err(e) => match self.delete_with(&a, parent, &id, name).await {
+                Ok(()) => anyhow::bail!("{e:#}: the Neon branch {id} was deleted rather than handed out with its parent's password"),
+                Err(d) => anyhow::bail!("{e:#}, and deleting the Neon branch {id} failed too ({d:#}): it's never handed out"),
+            },
         };
-        let kept = Kept { uri, key: a.reference, by: a.by };
+        let kept = Kept { uri, key: a.reference, by: a.by, expires_at: a.expires_at };
         Ok(Branched { r#ref: id, kept: Some(serde_json::to_string(&kept)?) })
+    }
+
+    /// The new branch's connection string, with a password of its own on the branch's own endpoint.
+    /// Neon copies the parent's roles into a child branch, passwords included
+    /// (<https://neon.com/docs/manage/roles>), so the string a create answers holds the parent's
+    /// (production's) owner password, for anyone who can read the preview's connection. The role's
+    /// password is reset on this branch alone ("Reset branch role password": `POST
+    /// /projects/{project_id}/branches/{branch_id}/roles/{role_name}/reset_password`, no body,
+    /// answering `role.password`, in use once its `operations` finish:
+    /// <https://neon.com/docs/reference/api/branches/reset-project-branch-role-password>). A role of
+    /// the branch's own (`POST …/branches/{branch_id}/roles`) wouldn't own the parent's tables, so
+    /// the app couldn't run against its schema as it does on production: resetting the owner role's
+    /// password keeps the app's role and changes only its secret.
+    async fn own_password(&self, a: &Access, project: &str, branch: &str, made: &Value) -> anyhow::Result<String> {
+        let endpoints = made["endpoints"].as_array().map(Vec::as_slice).unwrap_or_default();
+        let endpoint = endpoints.iter().find(|e| e["type"].as_str() == Some("read_write")).or(endpoints.first());
+        let host = endpoint.and_then(|e| e["host"].as_str()).ok_or_else(|| anyhow::anyhow!("Neon made the branch {branch} without naming its endpoint's host"))?;
+        let raw = match made["connection_uris"][0]["connection_uri"].as_str() {
+            Some(u) => u.to_string(),
+            None => self.connection_uri(a, project, branch).await?,
+        };
+        // Never in an error: it holds the inherited password.
+        let mut uri = url::Url::parse(&raw).map_err(|_| anyhow::anyhow!("Neon's connection string for the branch {branch} isn't a URL"))?;
+        let role = percent_encoding::percent_decode_str(uri.username()).decode_utf8().map_err(|_| anyhow::anyhow!("Neon's connection string for the branch {branch} names no role"))?.into_owned();
+        anyhow::ensure!(!role.is_empty(), "Neon's connection string for the branch {branch} names no role");
+        // The create's operations (its compute starting) first: Neon refuses a reset meanwhile.
+        self.settle(a, project, made).await?;
+        let path = format!("/projects/{project}/branches/{branch}/roles/{}/reset_password", segment(&role));
+        let v = a.api.ok(&a.key, reqwest::Method::POST, &path, None, "resetting the branch's role password").await.map_err(|e| anyhow::anyhow!("giving the branch's role {role:?} a password of its own: {e:#}"))?;
+        let password = v["role"]["password"].as_str().filter(|p| !p.is_empty()).ok_or_else(|| anyhow::anyhow!("Neon reset the branch's role {role:?} but gave no password"))?;
+        self.settle(a, project, &v).await.map_err(|e| anyhow::anyhow!("applying the branch's role {role:?}'s new password: {e:#}"))?;
+        let inherited = uri.password().map(String::from);
+        uri.set_host(Some(host)).map_err(|_| anyhow::anyhow!("Neon named the branch {branch}'s endpoint host {host:?}, which isn't a host"))?;
+        uri.set_password(Some(password)).map_err(|_| anyhow::anyhow!("Neon's connection string for the branch {branch} takes no password"))?;
+        anyhow::ensure!(uri.password().is_some() && uri.password() != inherited.as_deref(), "Neon reset the branch's role {role:?} to the password it had: the parent's");
+        Ok(uri.to_string())
+    }
+
+    /// Wait for the operations a Neon answer lists to finish (each asked about until it has), for
+    /// at most [`OPS_WAIT`]; one that failed, or didn't finish by then, fails this.
+    async fn settle(&self, a: &Access, project: &str, answer: &Value) -> anyhow::Result<()> {
+        let deadline = tokio::time::Instant::now() + OPS_WAIT;
+        for op in answer["operations"].as_array().into_iter().flatten() {
+            let Some(id) = op["id"].as_str() else { continue };
+            let mut status = op["status"].as_str().unwrap_or("").to_string();
+            loop {
+                match status.as_str() {
+                    "finished" | "skipped" => break,
+                    "failed" | "error" | "cancelling" | "cancelled" => anyhow::bail!("Neon's operation {id} ({}) {status}", op["action"].as_str().unwrap_or("?")),
+                    _ => {}
+                }
+                anyhow::ensure!(tokio::time::Instant::now() < deadline, "Neon's operation {id} ({}) didn't finish in {} s", op["action"].as_str().unwrap_or("?"), OPS_WAIT.as_secs());
+                tokio::time::sleep(Duration::from_millis(500)).await;
+                let v = a.api.ok(&a.key, reqwest::Method::GET, &format!("/projects/{project}/operations/{}", segment(id)), None, "reading an operation").await?;
+                status = v["operation"]["status"].as_str().unwrap_or("").to_string();
+            }
+        }
+        Ok(())
     }
 
     /// The branch's connection string from its first database and that database's owner.
@@ -349,12 +452,58 @@ impl Engine {
                 (kept.key, kept.by)
             }
         };
+        let now_ms = self.store.now_ms()?;
+        let expires_at = self.neon_expiry(&r, &s, false, now_ms)?;
         let untrusted = !self.secrets_trusted(&r, &s).await?;
         let (project, repo, at, writer) = (r.project_id.clone(), r.repo.clone(), reference.clone(), by.clone());
         let key = tokio::task::spawn_blocking(move || reveal.read(&project, crate::canvas_resource(&repo), untrusted, &at, &writer))
             .await?
             .map_err(|why| anyhow::anyhow!("database.key: {why}"))?;
-        Ok(Some(Access { api, key: Key(key), reference, by }))
+        Ok(Some(Access { api, key: Key(key), reference, by, expires_at }))
+    }
+
+    /// When preview `r`'s Neon branch should expire now: when the preview is expected to go (its
+    /// TTL from its last use, its fixed expiry, its keep) plus a margin, within Neon's 30 days; a
+    /// `held` one (a baseline its changes still compare with) as far as Neon allows.
+    fn neon_expiry(&self, r: &crate::store::Row, s: &crate::settings::Settings, held: bool, now: i64) -> anyhow::Result<i64> {
+        if held {
+            return Ok(now + EXPIRES_MAX_MS);
+        }
+        let kept_until = self.store.kept_until(&r.id)?.filter(|t| *t > now);
+        let (goes_at, _) = crate::engine::goes(r.last_active_at, r.expires_at, kept_until, s.ttl_hours);
+        Ok(expiry(goes_at, now))
+    }
+
+    /// Preview `r`'s Neon branch's expiry pushed back to follow when the preview now goes, from its
+    /// project's discovery (every [`crate::engine::Config::discover_every`], and at once on a keep):
+    /// a branch roll can't delete any more (its key rotated, its writer's rights gone) still goes
+    /// by itself, never billed for good. Neon is called, and the key read, only once it's due
+    /// ([`RENEW_SLACK_MS`]).
+    pub(crate) async fn renew_neon(&self, r: &crate::store::Row, s: &crate::settings::Settings, held: bool, now: i64) -> anyhow::Result<()> {
+        if s.database.is_none() {
+            return Ok(());
+        }
+        for res in self.store.resources(&r.id)?.into_iter().filter(|x| x.kind == Kind::Neon) {
+            let (Some(branch), Some(kept)) = (res.r#ref.clone(), res.kept.as_deref().and_then(|k| serde_json::from_str::<Kept>(k).ok())) else { continue };
+            let wanted = self.neon_expiry(r, s, held, now)?;
+            if wanted < kept.expires_at + RENEW_SLACK_MS {
+                continue;
+            }
+            let Some(a) = self.neon_access(&r.id, &res.parent).await? else { continue };
+            let (project, _) = split(&res.parent);
+            let body = json!({ "branch": { "expires_at": rfc3339(wanted) } });
+            a.api.ok(&a.key, reqwest::Method::PATCH, &format!("/projects/{project}/branches/{branch}"), Some(body), "pushing back the branch's expiry").await?;
+            self.store.set_resource(&r.id, Kind::Neon, &res.parent, |row| {
+                if row.r#ref.as_deref() != Some(branch.as_str()) {
+                    return;
+                }
+                if let Some(mut k) = row.kept.as_deref().and_then(|k| serde_json::from_str::<Kept>(k).ok()) {
+                    k.expires_at = wanted;
+                    row.kept = serde_json::to_string(&k).ok();
+                }
+            })?;
+        }
+        Ok(())
     }
 }
 
@@ -377,6 +526,15 @@ mod tests {
         assert!(!neon.private_ok);
         assert!(neon.url("/projects/p/branches").unwrap().as_str().starts_with("https://console.neon.tech/api/v2/projects/p/"));
         assert!(Api::new(Some("http://127.0.0.1:9/api/v2")).unwrap().url("/x").is_ok());
+    }
+
+    #[test]
+    fn a_branch_expires_within_neons_bounds() {
+        let (now, day) = (1_800_000_000_000, 86_400_000);
+        assert_eq!(expiry(now + 7 * day, now), now + 9 * day, "its preview's end plus the margin");
+        assert_eq!(expiry(now - day, now), now + 2 * day, "never in the past");
+        assert_eq!(expiry(now + 90 * day, now), now + EXPIRES_MAX_MS, "never past Neon's 30 days");
+        assert_eq!(rfc3339(1_800_000_000_123), "2027-01-15T08:00:00Z");
     }
 
     #[test]

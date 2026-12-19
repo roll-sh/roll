@@ -962,11 +962,23 @@ integration. Neon is the one provider so far. The project's rules say so:
 
 - **The branch.** Each preview gets a branch of that Neon project from `parent` (a branch id;
   left out, the project's default branch), named `roll-pv-<preview id>`, with a read-write compute
-  endpoint (Neon's `POST /api/v2/projects/{project}/branches`). Its connection string from Neon's
-  answer is kept with the preview's resources (sealed at rest) and goes to its services as
+  endpoint (Neon's `POST /api/v2/projects/{project}/branches`). Its connection string is kept with
+  the preview's resources (sealed at rest) and goes to its services as
   `DATABASE_URL` and the `PG*` names, as a roll branch's does. Beside roll's own Postgres
   resources it takes `DATABASE_URL`, and theirs add their suffix. It's a resource of kind `neon`
   (`neon:<project>/<parent>`) on the preview, never on a canvas.
+- **Never the parent's password.** Neon copies the parent's roles into a branch, passwords
+  included, so the connection string a create answers holds production's owner password. Before
+  anything is handed out, roll resets that role's password on the branch alone (Neon's `POST
+  …/branches/{branch}/roles/{role}/reset_password`, waiting for its operations) and builds the
+  string from the new password and the branch's own endpoint host. The owner role is kept, not a
+  new one, so the app's tables are still its own. A reset that fails deletes the branch and fails
+  the start, saying why. On a reset of the preview's data the new branch gets its own again.
+- **It expires by itself.** Each branch is made with Neon's `expires_at`: when the preview is
+  expected to go (its TTL from its last use, its keep) plus two days, never past Neon's 30 days.
+  The project's discovery pushes it back as that moves (used, kept; about once a day at most,
+  `PATCH …/branches/{branch}`). A branch roll can't delete any more (its key rotated, its writer's
+  rights gone) still goes, rather than being billed to the project for good.
 - **One lifecycle.** It's another `Brancher` (`roll_previews::neon`), so the converge and teardown
   that make, reset and delete roll's branches do Neon's too: made with the preview, made again on a
   reset (deleted, then branched again: a new id and connection string), deleted when the preview
@@ -994,7 +1006,11 @@ integration. Neon is the one provider so far. The project's rules say so:
   rule while `database` names Neon (the preview's database is then the Neon branch, and a mask
   beside it would read as if it were masked): "masks can't run on a Neon branch". Nor can it be
   structure-only or a subset, so a fork's preview gets none under the default `data_forks:
-  "schema"` (its key isn't read for it), and one under `same`, as the project's own do.
+  "schema"` (its key isn't read for it), and `same` is refused while `database` names Neon (it
+  would hand a fork production's rows unmasked; forks get structure only on roll's Postgres).
+- **Not on a closed network.** `egress: "roll"` is refused beside it: a closed network's only way
+  out is the egress proxy, which passes HTTPS and HTTP, and the branch is a Postgres connection to
+  `*.neon.tech`. A fork's preview, closed by `egress_forks`, never gets a Neon branch anyway.
 - **Not yet:** restore points, flows' and replays' copies (a Neon branch isn't copied: they say
   so), seeded bases, and its cost (Neon bills the project's own account).
 
@@ -7387,7 +7403,7 @@ type Settings = {
   teardown: Job | null;               // once when the preview goes, before its services and branches
   subset: Record<string, { percent?: number; tables?: Record<string, string>; children?: Record<string, string[]> }>; // "postgres:<ref>" → which rows a subset keeps: percent (10) for a table without a rule; tables "schema.table" → "all" | "none" | "<n>%" | "where <condition>"; children "schema.table" → the tables whose kept rows bring its rows that reference them ("A subset holds every foreign key")
   relations: Record<string, { from: string; to: string }[]>; // "postgres:<ref>" → keys the database doesn't declare, at most 100: from "schema.table(col[, col…])" (the referencing columns) → to "schema.table(col[, col…])" (the key); followed by subsets and carried by masks as foreign keys ("A subset holds every foreign key", "Keys carry their rule")
-  database: { provider: "neon"; project: string; parent?: string; key: string } | null; // a preview's database from Neon instead of roll's Postgres: a branch of Neon project `project` from branch `parent` (a `br-…` id; none: its default branch), made with the API key `key` names in roll secrets (roll://ENV/KEY, read as whoever wrote it); a patch replaces it whole; refused beside a Postgres mask (null: roll's own; "A database that isn't roll's")
+  database: { provider: "neon"; project: string; parent?: string; key: string } | null; // a preview's database from Neon instead of roll's Postgres: a branch of Neon project `project` from branch `parent` (a `br-…` id; none: its default branch), made with the API key `key` names in roll secrets (roll://ENV/KEY, read as whoever wrote it); a patch replaces it whole; refused beside a Postgres mask, `data_forks: "same"` or `egress: "roll"` (null: roll's own; "A database that isn't roll's")
   masking: Record<string, Record<string, string>>; // "postgres:<ref>" → {"schema.table.column": "null" | "redact" | "hash" | "email" | "fixed:<value>" | "name" | "first_name" | "last_name" | "phone" | "address" | "street" | "city" | "postcode" | "format" | "keep", "schema.table.column.profile.email": a rule for that path inside a json or jsonb column (keys only, 8 deep at most; arrays on the way are walked); a key's rule is carried to the columns of the foreign keys that reference it, over their own}, "nosql:<ref>" → {"ks.table.column": "mask_default()"}, "search:<ref>" → {"index.field": "redact" | "remove" | "email"} (redact and email only on a text-like field of the parent's: a number, a date or a vector is refused when set, use remove; an index whose name has dots, `logs.2024.user.email`, is split off at the longest name the cluster has)
 };
 ```
@@ -8913,24 +8929,35 @@ preview is still trusted; never a fork's ("OAuth callbacks").
 Then a database that isn't roll's: a project's rules can take its previews' database from Neon
 (`database`), each preview a branch of the project's Neon project made with its own key in roll
 secrets, read as whoever wrote it and never handed to a service, its connection string as
-`DATABASE_URL`, deleted with the preview; masks refused beside it, and a fork's following
-`data_forks` ("A database that isn't roll's").
+`DATABASE_URL` with a password of the branch's own, deleted with the preview (and expiring by
+itself if roll can't); masks, `data_forks: "same"` and `egress: "roll"` refused beside it ("A
+database that isn't roll's").
 
-1. **A wake on the fleet in seconds**: Fargate has no pause, so every visit after `sleep_after` is a
+1. **More than one sign-in provider**: `oauth_callback_path` per authorize host (Auth.js's
+   `/api/auth/callback/<provider>` by default for the well-known hosts), so Google and GitHub
+   buttons both come back.
+2. **Sign-ins a single-page app starts**: `GET /_roll/oauth/start?to=<authorize URL>` on the
+   preview's host, wrapped with the same checks, for Supabase/Firebase/Clerk-style apps.
+3. **Tests for a pairing that ends**: a followed head that turns into a fork's or leaves the
+   project's repos lets its pairing go (`engine/with.rs`), tested.
+4. **The OAuth callback across nodes**: one two-node test (`tests/cluster.rs`).
+5. **Sign-ins for roll apps services**: apps' proxy wraps a `pv-` environment's redirects
+   (self-hosted; roll apps is off on roll.sh).
+6. **A wake on the fleet in seconds**: Fargate has no pause, so every visit after `sleep_after` is a
    cold task start. Measured first, then a change's services kept up through a working window after
    a push or a visit, capped per project and counted in the budget.
-2. **Roll-only egress on the fleet**: a closed preview's task with no public IP, in a subnet whose
+7. **Roll-only egress on the fleet**: a closed preview's task with no public IP, in a subnet whose
    only way out is roll's proxy and the endpoints for images and bundles, so `egress: "roll"` and
    approved forks run on roll.sh (the stack's change is the operator's).
-3. **Flows, `try` and the other browsers on the fleet**: the browser task takes Chromium's pages
+8. **Flows, `try` and the other browsers on the fleet**: the browser task takes Chromium's pages
    only ("Checks on the fleet"). Flows need their copy shut in and a way to it that isn't a
    visitor's (after "Roll-only egress on the fleet"); `try` needs a browser that's up before it's
    asked (a task kept for a working window, or an answer that's fetched later); Firefox, WebKit
    and Storybook's stories need their image where a task can pull it.
-4. **A Dockerfile on the fleet**: a `dockerfile` service built on an isolated builder off the node,
+9. **A Dockerfile on the fleet**: a `dockerfile` service built on an isolated builder off the node,
    under the same `dockerfile_ok` rules, into a registry of the project's own, then run as its task
    (Render and Railway build a repo's Dockerfile for every pull request).
-5. **What coverage can't yet pick by** ("Flows picked by what a change's code reaches"). Each is
+10. **What coverage can't yet pick by** ("Flows picked by what a change's code reaches"). Each is
    left out because roll can't do it soundly today, so those pushes replay:
     - the server's code. Node's own `NODE_V8_COVERAGE` on main's flows' copies would say what the
       server ran per run, but three things are missing: the copy's process must write it at the

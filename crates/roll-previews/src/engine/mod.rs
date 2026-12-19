@@ -44,7 +44,7 @@ pub(crate) const PAGE_RETAKE: &str = "page_retake";
 
 /// When a preview goes, and how long before that it says so: unused since `last_active_at` for
 /// `ttl_hours`, or at `expires_at`, whichever is first, and never before its keep.
-fn goes(last_active_at: i64, expires_at: Option<i64>, kept_until: Option<i64>, ttl_hours: u32) -> (i64, i64) {
+pub(crate) fn goes(last_active_at: i64, expires_at: Option<i64>, kept_until: Option<i64>, ttl_hours: u32) -> (i64, i64) {
     let ttl_ms = ttl_hours as i64 * 3_600_000;
     // It goes once it's past both its keep and its first deadline (the TTL, or a fixed expiry).
     let deadline = expires_at.map_or(last_active_at + ttl_ms, |e| e.min(last_active_at + ttl_ms));
