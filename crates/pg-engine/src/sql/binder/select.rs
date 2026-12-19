@@ -3325,12 +3325,14 @@ impl Binder<'_, '_> {
                                 Expr::Row(items, _) => items[i].clone(),
                                 _ => Expr::Field(Box::new(e.clone()), i, ty.clone()),
                             };
+                            // (Of the domain the composite declares the field as.)
+                            let domain = self.declared_domain(&fe);
                             out.push(Target {
                                 name: n.clone(),
                                 expr: fe,
                                 table: 0,
                                 attnum: 0,
-                                domain: None,
+                                domain,
                             });
                         }
                     }
@@ -5494,6 +5496,14 @@ impl Binder<'_, '_> {
                     if let super::Coll::Implicit(_) | super::Coll::Explicit(..) = merged {
                         c.collation = Some(merged);
                     }
+                }
+                // A polymorphic function's lone column is of the domain its arguments fix:
+                // unnest() of an array of a domain is the domain.
+                if let [c] = fcols.as_mut_slice()
+                    && matches!(call.func.ret, crate::sql::func::Ret::Poly | crate::sql::func::Ret::PolyArray)
+                {
+                    c.domain = b.poly_result_domain(&call.func, &call.args, b.levels.len());
+                    c.domain_array = b.domain_array(c.domain);
                 }
                 calls.push(call);
                 cols.extend(fcols);

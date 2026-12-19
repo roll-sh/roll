@@ -64,6 +64,10 @@ impl Ddl<'_, '_> {
         let mut fields = comp.fields.clone();
         let mut dims = (*comp).clone();
         let mut layout: Layout = (0..fields.len()).map(Some).collect();
+        // (The domains the fields are declared as, `Catalog::composite_domains`: an added
+        // attribute's and a retyped one's are recorded as CREATE TYPE's are, so the type
+        // depends on them and their constraints are checked.)
+        let mut field_domains = self.cat.composite_domains.get(&comp.oid).cloned().unwrap_or_default();
         let missing = |name: &str| {
             Error::new(
                 code::UNDEFINED_COLUMN,
@@ -103,6 +107,7 @@ impl Ddl<'_, '_> {
                             None => self.drop_attribute_dependents(&comp, layout[i].unwrap_or(i), cascade)?,
                         }
                         dims.dims.remove(&fields[i].0);
+                        field_domains.remove(&fields[i].0);
                         fields.remove(i);
                         layout.remove(i);
                     }
@@ -129,6 +134,10 @@ impl Ddl<'_, '_> {
                         let (ty, dom) = resolve_type_name(&self.cat, self.search_path(), tn)?;
                         self.require_type_usage(&ty, dom)?;
                         fields[i].1 = ty;
+                        match dom {
+                            Some(d) => field_domains.insert(fields[i].0.clone(), d),
+                            None => field_domains.remove(&fields[i].0),
+                        };
                         dims.set_dims(&fields[i].0, &fields[i].1, tn.array_bounds.len() as i16);
                     }
                     _ => {
@@ -160,6 +169,9 @@ impl Ddl<'_, '_> {
                             ));
                         }
                         dims.set_dims(&cd.colname, &ty, tn.array_bounds.len() as i16);
+                        if let Some(d) = dom {
+                            field_domains.insert(cd.colname.clone(), d);
+                        }
                         fields.push((cd.colname.clone(), ty));
                         layout.push(None);
                     }
@@ -257,6 +269,11 @@ impl Ddl<'_, '_> {
                     self.cat.put_table(c);
                 }
             }
+        }
+        if field_domains.is_empty() {
+            self.cat.composite_domains.remove(&comp.oid);
+        } else {
+            self.cat.composite_domains.insert(comp.oid, field_domains);
         }
         self.retype_composite(
             CompositeType {
@@ -452,6 +469,12 @@ impl Ddl<'_, '_> {
                 self.typed_cascade = false;
                 r?;
             }
+        }
+        // (The field's domain is kept by its name.)
+        if let Some(m) = self.cat.composite_domains.get_mut(&comp.oid)
+            && let Some(d) = m.remove(&fields[i].0)
+        {
+            m.insert(newname.clone(), d);
         }
         fields[i].0 = newname;
         let layout = (0..fields.len()).map(Some).collect();

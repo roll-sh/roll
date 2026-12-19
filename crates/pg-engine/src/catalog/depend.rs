@@ -940,8 +940,12 @@ fn derived_depends(ctx: &ExecCtx, cat: &Arc<Catalog>, scope: Option<&Scope>) -> 
         out.add((TYPE, c.oid, 0), (NAMESPACE, c.schema, 0), 'n');
         out.add((REL, c.relid, 0), (TYPE, c.oid, 0), 'i');
         out.add((TYPE, c.array_oid, 0), (TYPE, c.oid, 0), 'i');
-        for (i, (_, t)) in c.fields.iter().enumerate() {
-            out.ty(cat, (REL, c.relid, i as i32 + 1), t, None, 'n');
+        for (i, (f, t)) in c.fields.iter().enumerate() {
+            // (A field of a domain, or of an array of one, depends on it: DROP DOMAIN is
+            // refused while a composite type has such a field. Its type alone is the base
+            // type, and the domain went, leaving the field of a type that no longer was.)
+            let domain = cat.composite_domains.get(&c.oid).and_then(|m| m.get(f)).copied();
+            out.ty(cat, (REL, c.relid, i as i32 + 1), t, domain, 'n');
         }
     }
     for r in cat.ranges.values() {

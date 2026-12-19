@@ -2224,6 +2224,26 @@ impl<'b, 'a> Binder<'b, 'a> {
                     _ => None,
                 };
             }
+            // A field of a composite type: the domain the type declares it as (`(r).f`, and
+            // each column of `(r).*`).
+            Expr::Field(base, i, _) => {
+                let DataType::Row(r) = base.ty() else { return None };
+                let (name, _) = r.fields.get(*i)?;
+                return self.cat.composite_domains.get(&r.oid)?.get(name).copied();
+            }
+            // A set-returning function in the select list: a user function's declared result,
+            // a polymorphic built-in's as its arguments fix it (unnest() of an array of a
+            // domain is the domain).
+            Expr::Srf(i, _) => {
+                let c = self.levels.get(depth.checked_sub(1)?)?.st.srfs.get(*i)?;
+                if c.func.oid >= crate::catalog::FIRST_USER_OID {
+                    return self.cat.functions.get(&c.func.oid)?.ret_domain;
+                }
+                return match c.func.ret {
+                    crate::sql::func::Ret::Poly | crate::sql::func::Ret::PolyArray => self.poly_result_domain(&c.func, &c.args, depth),
+                    _ => None,
+                };
+            }
             // lag / lead (without a default: with one they are anycompatible's, a base type)
             // and first_value / last_value / nth_value return their anyelement argument's type.
             Expr::Window(i, _) => {

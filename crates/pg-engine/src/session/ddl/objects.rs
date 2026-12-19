@@ -6210,6 +6210,13 @@ impl Ddl<'_, '_> {
                         c.fields.retain(|(n, _)| *n != field);
                         self.cat.composites.insert(ty, Arc::new(c));
                     }
+                    // (The domain it was declared as goes with it.)
+                    if let Some(m) = self.cat.composite_domains.get_mut(&ty) {
+                        m.remove(&field);
+                        if m.is_empty() {
+                            self.cat.composite_domains.remove(&ty);
+                        }
+                    }
                 }
                 Dep::Function(o) => {
                     self.cat.functions.remove(&o);
@@ -6398,8 +6405,30 @@ impl Ddl<'_, '_> {
                 self.note_lock(t.toast + 1, super::table::lockmode::ACCESS_EXCLUSIVE)?;
             }
         }
-        for t in &targets {
-            self.delete_object(t.obj, &whole)?;
+        // (A composite type's attributes are found by their positions, which move as its
+        // attributes go: each is named before any is removed. Two fields of one type dropped
+        // by one cascade left the second in place.)
+        let attributes: Vec<Option<(u32, String)>> = targets
+            .iter()
+            .map(|t| match t.obj {
+                (depend::REL, oid, sub) if sub > 0 && !self.cat.tables.contains_key(&oid) => self
+                    .cat
+                    .composites
+                    .values()
+                    .find(|c| c.relid == oid)
+                    .and_then(|c| Some((c.oid, c.fields.get(sub as usize - 1)?.0.clone()))),
+                _ => None,
+            })
+            .collect();
+        for (t, attribute) in targets.iter().zip(attributes) {
+            match attribute {
+                Some((ty, field)) => {
+                    if !whole.whole.contains(&(depend::REL, t.obj.1)) && !whole.whole.contains(&(depend::TYPE, ty)) {
+                        self.apply_deps(vec![Dep::Attribute { ty, field }])?;
+                    }
+                }
+                None => self.delete_object(t.obj, &whole)?,
+            }
         }
         Ok(())
     }
