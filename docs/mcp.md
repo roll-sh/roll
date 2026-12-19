@@ -34,6 +34,23 @@ token, through the same gate as any other request. So:
   `_meta["roll/then"]` the wait that follows what a tool starts (see [Search mode](#search-mode)),
   read from the waits: a wait follows the tools that make what it reads (`POST …/deploys` for
   `GET …/deploys/{deploy}`), that its id argument names, or that name it.
+- **A call stays a call through roll's MCP server on every node it reaches.** On the node that
+  took it, the request carries `McpCall` (`roll_auth::mcp`). On a fleet, a request for a repo, a
+  search cluster, an apps service or storage's metadata goes on to the node that owns it
+  (`Cluster::dispatch`), and `McpCall` doesn't cross. So the forward carries a signed attribute,
+  `x-roll-code-mcp`, under the cluster's HMAC with the hop's other attributes (as
+  `x-roll-code-mark` is). Its value is `agent` when the gate decided the call as an agent's
+  (`AgentCall`) and `mcp` for any other call through the server, a person's session's included.
+  The owner verifies the signature first (`accept_forwarded`, rolld's outermost layer) and puts the
+  mark back before anything decides: `AgentCall` for `agent`, `McpHop` for anything else. Products
+  ask `roll_auth::mcp::through_mcp_server`, which reads all three, so roll secrets never lets an
+  agent spend a person's approved reveal on the owner either (docs/secrets.md, "Approved reveals").
+  roll code's own `/v1/code/mcp` puts `McpCall` on every request its tools make too, and the
+  agents relay keeps the mark on the calls it makes for a request (`agents::code::Forward`). A hop
+  without the attribute stays unmarked. A client that sends the header, or a hop with the
+  attribute added after signing, gets a 401, and a forward never copies a client's header. Why:
+  before 2026-12-17 only a token's call kept its mark (in its signed decision), so an agent on a
+  person's session reached the owner unmarked and could spend the person's approval there.
 - **`tools/list` shows only tools the connection can use.** A token without Postgres `delete` doesn't
   see `postgres_delete_project`. The list is a convenience: the gate decides every call anyway.
 - **Every call is in the audit log**, with the tool name and its arguments redacted
