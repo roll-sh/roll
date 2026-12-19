@@ -876,7 +876,7 @@ impl Regions {
         // The home as rolld serves it with regions: each write's answer carries the seq of the
         // beat after it, read (only `secrets:beacon` beats: here, the test).
         let h = home.clone();
-        let router = roll_region::stamp(roll_secrets::router(home.clone()), Arc::new(move || h.beacon().map_err(|e| e.to_string())), roll_secrets::region::writes);
+        let router = roll_region::stamp(roll_secrets::router(home.clone()), Arc::new(move || h.beacon().map_err(|e| e.to_string())), roll_secrets::region::stamp);
         let link = Arc::new(LinkToHome { router, secrets: home.clone(), down: Default::default(), forwarded: Default::default(), seen: Default::default() });
         let (clock, offset) = test_clock();
         let r = reader.clone();
@@ -987,7 +987,11 @@ async fn a_read_with_its_writes_seq_never_reads_a_replica_without_the_write() {
         let req = axum::http::Request::get(format!("/v1/secrets/projects/{}{LIST}", r.project)).body(axum::body::Body::empty()).unwrap();
         r.link.router.clone().oneshot(req).await.unwrap()
     };
-    assert_eq!((at_home.status().as_u16(), at_home.headers()["x-roll-seq"].to_str().unwrap()), (200, r.home.beacon().unwrap().to_string().as_str()), "a home read's seq");
+    // Where it was as last read (a read may carry one up to 100 ms old): at least where the write
+    // read it, never past where it is.
+    let read: u64 = at_home.headers()["x-roll-seq"].to_str().unwrap().parse().unwrap();
+    assert_eq!(at_home.status().as_u16(), 200);
+    assert!((seq.parse::<u64>().unwrap() - 1..=r.home.beacon().unwrap()).contains(&read), "a home read's seq: {read}");
     if r.frozen {
         // Without it, the replica's older list is an answer; with it, the replica doesn't reach it
         // within the wait, so the home answers.

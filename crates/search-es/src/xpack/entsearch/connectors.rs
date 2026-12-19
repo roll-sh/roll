@@ -119,6 +119,7 @@ async fn create(ctx: &Ctx<'_>, id: String) -> EsResult<(bool, String)> {
     let now = ctx.now_ms;
     let user = crate::xpack::internal::stored_user(crate::xpack::security::principal(ctx));
     let link = ctx.request.header(sync::stream::LINK_HEADER).map(str::to_string);
+    let pg_link = ctx.request.header(sync::roll_postgres::LINK_HEADER).map(str::to_string);
     let created = ctx
         .cluster
         .update(move |st| {
@@ -130,6 +131,7 @@ async fn create(ctx: &Ctx<'_>, id: String) -> EsResult<(bool, String)> {
             // no inherited link; then the link roll's API sent with this request, if any.
             sync::adopt(st, &id, now)?;
             sync::stream::remember_link(st, &id, link.as_deref(), now)?;
+            sync::roll_postgres::remember_link(st, &id, pg_link.as_deref(), now)?;
             store::put(st, CONNECTORS, &id, Value::Obj(c), now)
         })
         .await?;

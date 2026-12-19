@@ -340,6 +340,10 @@ export interface Repo {
   created_at: number;
   updated_at: number;
   land_policy: LandPolicy;
+  /** How its pull requests may land (GitHub's merge methods), and the one they land by unless
+   *  they chose another. Absent from an API before they were kept: both, rebasing. */
+  land_methods?: LandMethod[];
+  default_land_method?: LandMethod;
   /** Checks every change must have passed before it's queued (any source). */
   required_checks: string[];
   /** https://roll.sh/owner/name.git */
@@ -386,6 +390,8 @@ export interface RepoSettings {
   default_branch?: string;
   /** Replaces the repo's topics: at most 20, each `a-z0-9-`. */
   topics?: string[];
+  land_methods?: LandMethod[];
+  default_land_method?: LandMethod;
 }
 
 export interface Ref {
@@ -597,6 +603,37 @@ export type LandResult =
   | { status: "blocked"; error: string; blockers: Blocker[] };
 
 /** How a pull request lands: its commits as they are (rebased), or one commit (squash). */
+/** A person watching a repo: what they take part in (the default), all its activity, or only mentions. */
+export type WatchLevel = "participating" | "all" | "ignore";
+
+/** A milestone as an issue or a pull request names it. */
+export interface MilestoneRef {
+  number: number;
+  title: string;
+}
+
+/** A repo's milestone (GitHub's; docs/code/http-api.md, "Milestones"): a numbered goal with an
+ *  optional due day, and how many of its issues and pull requests are open and finished. */
+export interface Milestone extends MilestoneRef {
+  description: string;
+  /** A day, `YYYY-MM-DD`. */
+  due_on: string | null;
+  state: "open" | "closed";
+  open_issues: number;
+  closed_issues: number;
+  open_changes: number;
+  closed_changes: number;
+  created_at: number;
+  updated_at: number;
+  closed_at: number | null;
+}
+
+export interface MilestoneInput {
+  title?: string;
+  description?: string;
+  due_on?: string | null;
+  state?: "open" | "closed";
+}
 export type LandMethod = "rebase" | "squash";
 export type Lane = "urgent" | "normal";
 
@@ -1121,13 +1158,14 @@ export interface PreviewEnvironment {
 export interface ChangeHistoryEvent {
   seq: number;
   /** `retargeted`: its host's merge request is into another branch now (`data.from`, `data.to`: branch names). */
-  kind: "labeled" | "unlabeled" | "renamed" | "draft" | "ready" | "queued" | "dequeued" | "closed" | "reopened" | "retargeted" | "auto_land";
+  kind: "labeled" | "unlabeled" | "renamed" | "draft" | "ready" | "queued" | "dequeued" | "closed" | "reopened" | "retargeted" | "auto_land" | "assigned" | "unassigned" | "milestoned" | "demilestoned";
   at: number;
   /** Who did it by hand, by name (absent for an agent, the queue, a host). */
   by?: string;
   /** `reason`: why the queue took it out (a failed check, a conflict). */
   /** `on`: auto-land turned on or off (`reason: "conflict"` when it went off by itself). */
-  data: { label?: string; from?: string; to?: string; lane?: string; reason?: string; on?: boolean };
+  /** `milestone`: the milestone's title (`milestoned`, `demilestoned`). */
+  data: { label?: string; from?: string; to?: string; lane?: string; reason?: string; on?: boolean; milestone?: string };
   outside?: boolean;
 }
 
@@ -1200,9 +1238,14 @@ export interface Change {
   ended_by?: string;
   /** Auto-land on (GitHub's auto-merge): who turned it on; it lands as theirs once its checks pass. */
   auto_land?: { by: string };
-  /** `squash`: it lands as one commit, its title and number the message (GitHub's "Squash and
-   *  merge"); absent: its commits as they are. */
-  land_method?: "squash";
+  /** How it lands: `squash`, one commit, its title and number the message (GitHub's "Squash and
+   *  merge"); `rebase` (or absent, from an older API), its commits as they are. Its own choice
+   *  while the repo allows it, else the repo's default. */
+  land_method?: LandMethod;
+  /** The person who answers for it (GitHub's assignee). */
+  assignee?: { kind: "person"; id: string; name: string; display_name: string };
+  /** The repo's milestone it's in. */
+  milestone?: MilestoneRef;
   conflict: { paths: string[]; head: string } | null;
   created_at: number;
   updated_at: number;
@@ -2049,6 +2092,8 @@ export interface WorkItem {
   author?: WorkPerson | null;
   /** The issue (its number, same repo) it was closed as a duplicate of. */
   duplicate_of?: number | null;
+  /** The repo's milestone it's in. */
+  milestone?: MilestoneRef;
   /** How many of the issues it waits on aren't done or closed (a list's "blocked" mark). */
   blocked?: number;
   /** Change ids. */
@@ -2097,7 +2142,39 @@ export type GithubMe =
       expires_at: number | null;
     };
 
-/** A repository the person's own GitHub authorization reaches, to import. */
+/** An installation of roll's GitHub App bound to a roll owner: its one GitHub connection. */
+export interface GithubConnection {
+  installation_id: number;
+  /** The GitHub user or organisation. */
+  account: string;
+  account_type: "User" | "Organization" | null;
+  /** How many repositories it reaches now; null when GitHub didn't say. */
+  repositories: number | null;
+  suspended: boolean;
+  /** GitHub's page for the installation. */
+  manage_url: string | null;
+  /** A person's name, "admin" or "migration". */
+  bound_by: string;
+  bound_at: number;
+}
+
+/** `GET /v1/code/owners/{owner}/github`. */
+export interface OwnerGithub {
+  /** roll's App is configured. */
+  configured: boolean;
+  /** People connect it from roll (else the operator binds one). */
+  connect: boolean;
+  can_manage: boolean;
+  can_import: boolean;
+  connections: GithubConnection[];
+  /** The caller's own verified installations to pick from, after a trip with several. */
+  pending: { installation_id: number; account: string; account_type: "User" | "Organization" }[];
+  /** Bots waiting for the owner's admins to install roll's App: the owner's one ask. */
+  waiting: { bot: string; bot_owner: string; since: number }[];
+  install_url: string | null;
+}
+
+/** A repository a GitHub connection reaches, to import. */
 export interface GithubRepoChoice {
   owner: string;
   name: string;
@@ -2107,7 +2184,7 @@ export interface GithubRepoChoice {
   /** Unix seconds of the last push. */
   pushed_at: number | null;
   installation_id: number;
-  /** The person can push to it on GitHub: importing needs that. */
+  /** The caller may import it: write on the owner (its connection), or they can push to it on GitHub (their own). */
   can_import: boolean;
   /** `owner/name` of the roll repo it's already connected to. */
   connected_repo: string | null;
@@ -2251,6 +2328,15 @@ export function createCodeApi(
     starred: (name: string) => call<{ items: Repo[] }>("GET", `/v1/code/owners/${enc(name)}/starred`),
     star: (repo: string) => call<void>("PUT", `${rp(repo)}/star`),
     unstar: (repo: string) => call<void>("DELETE", `${rp(repo)}/star`),
+    /** What of a repo reaches the person's inbox (GitHub's Watch). */
+    watching: (repo: string) => call<{ level: WatchLevel }>("GET", `${rp(repo)}/watch`),
+    /** Open ones soonest due first; `closed` the latest closed first; `all` both. */
+    milestones: (repo: string, state?: "open" | "closed" | "all") => call<Milestone[]>("GET", `${rp(repo)}/milestones${qs({ state })}`),
+    milestone: (repo: string, number: number) => call<Milestone>("GET", `${rp(repo)}/milestones/${number}`),
+    createMilestone: (repo: string, body: MilestoneInput & { title: string }) => call<Milestone>("POST", `${rp(repo)}/milestones`, body),
+    updateMilestone: (repo: string, number: number, patch: MilestoneInput) => call<Milestone>("PATCH", `${rp(repo)}/milestones/${number}`, patch),
+    deleteMilestone: (repo: string, number: number) => call<void>("DELETE", `${rp(repo)}/milestones/${number}`),
+    watch: (repo: string, level: WatchLevel) => call<{ level: WatchLevel }>("PUT", `${rp(repo)}/watch`, { level }),
     stargazers: (repo: string) => call<{ items: Owner[] }>("GET", `${rp(repo)}/stargazers`),
 
     repos: (owner?: string) => call<Repo[]>("GET", `/v1/code/repos${qs({ owner })}`),
@@ -2310,10 +2396,10 @@ export function createCodeApi(
     /** Newest first, 200 at most. `state`: one or several, comma-separated; `before`: numbered
      *  below it (the next page); `q`: the title holds it, any case. */
     /** A page of a repo's pull requests: `before` a number, narrowed as `ChangeQuery` says (`@me`: the caller). */
-    changes: (repo: string, state?: ChangeState | string, page: { before?: number } & ChangeQuery = {}) =>
+    changes: (repo: string, state?: ChangeState | string, page: { before?: number; page?: number } & ChangeQuery = {}) =>
       call<Change[]>(
         "GET",
-        `${rp(repo)}/changes${qs({ state, before: page.before, q: page.q || undefined, author: page.author, label: page.label, review_requested: page.review_requested, draft: page.draft === undefined ? undefined : String(page.draft) })}`,
+        `${rp(repo)}/changes${qs({ state, before: page.before, q: page.q || undefined, author: page.author, label: page.label, review_requested: page.review_requested, draft: page.draft === undefined ? undefined : String(page.draft), assignee: page.assignee, milestone: page.milestone, sort: page.sort, direction: page.direction, page: page.page })}`,
       ),
     createChange: (repo: string, body: ChangeInput) => call<Change>("POST", `${rp(repo)}/changes`, body),
     /** By per-repo number, or by `chg_…` id (landed events and work items carry ids). */
@@ -2325,8 +2411,10 @@ export function createCodeApi(
     /** `bypass` (admin token) lands past the merge queue; it's audited. */
     landChange: (id: string, opts: { bypass?: boolean; lane?: Lane; method?: LandMethod } = {}) =>
       land(`${ch(id)}/land`, opts.bypass || opts.lane || opts.method ? opts : undefined),
-    updateChange: (id: string, patch: { title?: string; body?: string; draft?: boolean; labels?: string[]; work_item?: string }) => call<Change>("PATCH", ch(id), patch),
+    updateChange: (id: string, patch: { title?: string; body?: string; draft?: boolean; labels?: string[]; work_item?: string; assignee?: string | null; milestone?: number | null }) => call<Change>("PATCH", ch(id), patch),
     approveRun: (id: string) => call<Change>("POST", `${ch(id)}/approve-run`),
+    /** A new pull request undoing a landed one (GitHub's Revert button): opened, not landed. */
+    revertChange: (id: string) => call<Change>("POST", `${ch(id)}/revert`),
     enqueue: (id: string, lane?: Lane, method?: LandMethod) => land(`${ch(id)}/enqueue`, { ...(lane ? { lane } : {}), ...(method ? { method } : {}) }),
     /** Moves a queued change to the other lane, keeping its place in time. */
     moveLane: (id: string, lane: Lane) => call<Change>("PATCH", `${ch(id)}/enqueue`, { lane }),
@@ -2511,7 +2599,7 @@ export function createCodeApi(
 
     /** `state`: one or several, comma-separated (finished ones come newest first); `before`: numbered below it (the next page); `q`: the title holds it. */
     /** A page of a repo's issues, narrowed as `WorkQuery` says (`@me`: the caller; assignee `none`: nobody). */
-    work: (repo: string, q: { state?: WorkState | string; before?: number; limit?: number } & WorkQuery = {}) => call<WorkItem[]>("GET", `${rp(repo)}/work${qs({ ...q, q: q.q || undefined })}`),
+    work: (repo: string, q: { state?: WorkState | string; before?: number; page?: number; limit?: number } & WorkQuery = {}) => call<WorkItem[]>("GET", `${rp(repo)}/work${qs({ ...q, q: q.q || undefined })}`),
     createWork: (repo: string, body: WorkInput) => call<WorkItem>("POST", `${rp(repo)}/work`, body),
     /** The highest-priority open item, leased to `agent`; null when there's nothing to do. */
     claim: (repo: string, agent: string, opts: { labels?: string[]; lease_s?: number } = {}) =>
@@ -2519,7 +2607,7 @@ export function createCodeApi(
     workItem: (repo: string, number: number) => call<WorkItem>("GET", `${rp(repo)}/work/${number}`),
     /** An issue by its id (`wi_…`): a pull request's linked issue. */
     workById: (id: string) => call<WorkItem>("GET", wk(id)),
-    updateWork: (id: string, patch: Partial<WorkInput> & { state?: WorkState; duplicate_of?: number | null }) => call<WorkItem>("PATCH", wk(id), patch),
+    updateWork: (id: string, patch: Partial<WorkInput> & { state?: WorkState; duplicate_of?: number | null; milestone?: number | null }) => call<WorkItem>("PATCH", wk(id), patch),
     /** Every issue this one waits on, done or not (readers). */
     blockers: (id: string) => call<{ blocked_by: WorkRef[] }>("GET", `${wk(id)}/blockers`),
     /** Writers: the whole list (issues of the same repo by id or number, at most 30; 400 `cycle`). */
@@ -2567,24 +2655,37 @@ export function createCodeApi(
     /**
      * Where to send the browser to authorize the App; the answer also sets the cookie the
      * callback checks (sent with credentials). GitHub comes back to `returnTo` (a dashboard path)
-     * with `github=connected`, or `github=error&reason=state|denied|github|sealing`. `request`: a
-     * bot's `github` card the trip answers (docs/code/bots.md §4.6): coming back wakes the bot.
+     * with `github=connected`, or `github=error&reason=state|denied|github|sealing`. The fallback
+     * for an owner with no GitHub connection of its own (`ownerGithub`).
      */
-    githubAuthorize: (owner: string, returnTo: string, request?: string) =>
-      call<{ url: string }>("POST", "/v1/code/github/me/authorize", { owner, return_to: returnTo, ...(request ? { request } : {}) }),
+    githubAuthorize: (owner: string, returnTo: string) => call<{ url: string }>("POST", "/v1/code/github/me/authorize", { owner, return_to: returnTo }),
     /**
      * Where to send the browser to install the App, or change what an installation reaches (the
      * same cookie as `githubAuthorize`). GitHub's setup redirect comes back to `returnTo` with
      * `github=installed`, or `github=requested` when an organisation's owners must approve it.
-     * `request`: a bot's card the trip answers (docs/code/bots.md §4.6), as for `githubAuthorize`.
      */
-    githubInstall: (owner: string, returnTo: string, request?: string) =>
-      call<{ url: string }>("POST", "/v1/code/github/me/install", { owner, return_to: returnTo, ...(request ? { request } : {}) }),
+    githubInstall: (owner: string, returnTo: string) => call<{ url: string }>("POST", "/v1/code/github/me/install", { owner, return_to: returnTo }),
     githubDisconnect: async (owner: string): Promise<void> => {
       await call<null>("DELETE", `/v1/code/github/me${qs({ owner })}`);
     },
     /** 409 with `{connected: false, reconnect}` when the owner isn't connected or must connect again. */
     githubRepos: (owner: string, q?: string) => call<GithubRepoList>("GET", `/v1/code/github/me/repos${qs({ owner, q })}`),
+    /** The owner's one GitHub connection: anyone in the owner reads it (404 to anyone else). */
+    ownerGithub: (owner: string) => call<OwnerGithub>("GET", `/v1/code/owners/${enc(owner)}/github`),
+    /** What the owner's connection reaches, through its installations' own tokens. */
+    ownerGithubRepos: (owner: string, q?: string) => call<GithubRepoList>("GET", `/v1/code/owners/${enc(owner)}/github/repos${qs({ q })}`),
+    /**
+     * Connect the owner's GitHub (its managers): GitHub's web flow, back to `returnTo` with
+     * `github=connected`, `github=pick` (choose one of `pending`, then `ownerGithubBind`), or
+     * `github=error&reason=not_admin|bound_elsewhere|not_installed|github|state`. Installed nowhere
+     * the person administers: GitHub's install page first.
+     */
+    ownerGithubConnect: (owner: string, returnTo: string, installationId?: number) =>
+      call<{ url: string }>("POST", `/v1/code/owners/${enc(owner)}/github/connect`, { return_to: returnTo, ...(installationId ? { installation_id: installationId } : {}) }),
+    ownerGithubBind: (owner: string, installationId: number) => call<OwnerGithub>("POST", `/v1/code/owners/${enc(owner)}/github/bind`, { installation_id: installationId }),
+    ownerGithubUnbind: async (owner: string, installationId: number): Promise<void> => {
+      await call<null>("DELETE", `/v1/code/owners/${enc(owner)}/github/${installationId}`);
+    },
 
     /** The repo's API base, for snippets agents can copy. */
     url: (repo: string) => `${base}${rp(repo)}`,

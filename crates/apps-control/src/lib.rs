@@ -380,9 +380,12 @@ pub const PENDING_CLAIM_TTL: Duration = Duration::from_secs(7 * 24 * 3600);
 /// [`Apps::functions_service`]'s key in the names' cache: no service's name has a `#`.
 const FUNCTIONS_OF: &str = "#functions";
 
-pub fn gate_resource(project: &str, service: Option<&str>, env: &str, ephemeral: bool) -> roll_auth::scope::Resource {
+/// A resource as rolld's gate would build it, for a second check inside one request. `protected`:
+/// [`Apps::env_protected`]'s answer for it (`None`: not known, which no rule limited to
+/// unprotected resources reaches).
+pub fn gate_resource(project: &str, service: Option<&str>, env: &str, ephemeral: bool, protected: Option<bool>) -> roll_auth::scope::Resource {
     let environment = if ephemeral { "preview".to_string() } else { env.to_string() };
-    roll_auth::scope::Resource { product: "apps".into(), id: service.map(str::to_string), project: Some(project.to_string()), environment: Some(environment), ..Default::default() }
+    roll_auth::scope::Resource { product: "apps".into(), id: service.map(str::to_string), project: Some(project.to_string()), protected, environment: Some(environment), ..Default::default() }
 }
 
 /// What a request that changes the code production runs brings to [`Apps::check_production_code`]
@@ -936,7 +939,35 @@ fn label(s: &str, max: usize) -> String {
 /// deploy): one switched to `roll` needs one while what runs still has the open network. `3:`
 /// marks this form; `2:` is the one before egress counted ([`fingerprint_v2`]), and a hash with
 /// neither is older still ([`Apps::needs_deploy`]).
+/// [`Apps::own_deploy_state`]: the repo and branch a service's own deploy takes its head from,
+/// what's live, and the settings' hash it must go live with.
+#[derive(Clone, Debug)]
+pub struct OwnDeploy {
+    pub repo: String,
+    pub branch: Option<String>,
+    pub active: String,
+    pub vars_hash: String,
+}
+
+/// The `4:` form, every deployment's since a service's own deploy (docs/mcp.md): its variables,
+/// build and run settings, a closed egress, and where it's built from (`source`: its repo and root,
+/// an image, a Git URL), so a source moved to another repo is a change to deploy.
 fn fingerprint(vars: &[(String, String)], svc: &ServiceRow, egress: &crate::model::Egress) -> String {
+    let mut run = set_only(&svc.run, &Run::default());
+    if egress.closed()
+        && let Value::Object(o) = &mut run
+    {
+        o.insert("egress".into(), serde_json::to_value(egress).expect("JSON"));
+    }
+    if let Value::Object(o) = &mut run {
+        o.insert("source".into(), serde_json::to_value(&svc.source).expect("JSON"));
+    }
+    format!("4:{}", fingerprint_of(vars, &set_only(&svc.build, &Build::default()), &run))
+}
+
+/// The `3:` form: what deployments made before the source counted were hashed with, so they don't
+/// all read as needing a deploy (a source changed since is the next deploy's to carry).
+fn fingerprint_v3(vars: &[(String, String)], svc: &ServiceRow, egress: &crate::model::Egress) -> String {
     let mut run = set_only(&svc.run, &Run::default());
     if egress.closed()
         && let Value::Object(o) = &mut run
@@ -1048,6 +1079,7 @@ impl Shown {
     }
 }
 
+#[derive(Default)]
 pub struct ResolvedVars {
     pub vars: Vec<(String, String)>,
     pub sources: HashMap<String, &'static str>,
@@ -1355,8 +1387,21 @@ impl Apps {
         source.check_for(self.roll_registry_host().as_deref())?;
         if let Source::Git { url, .. } = source {
             git_source::check_url(url, self.cfg.allow_private).map_err(Error::BadRequest)?;
+            // roll code's own repository by its Git URL: a second way to deploy it, without roll's
+            // checks and unseen by roll MCP's flow guard (`Store::deploys_publicly` reads
+            // `source.repo`; review 35, finding 2). `source.repo` is the way.
+            if self.is_own_host(url) {
+                return Err(Error::BadRequest("source.url is a repository on roll code here: use source.repo (\"owner/name\"), which deploys each landing and runs the repo's checks".into()));
+            }
         }
         Ok(())
+    }
+
+    /// Whether a URL's host is this roll's own (its API's or its dashboard's public address).
+    fn is_own_host(&self, url: &str) -> bool {
+        let host = |u: &str| url::Url::parse(u).ok().and_then(|u| u.host_str().map(str::to_ascii_lowercase));
+        let Some(h) = host(url) else { return false };
+        [&self.cfg.api_url, &self.cfg.web_url].into_iter().flatten().any(|own| host(own).as_deref() == Some(h.as_str()))
     }
 
     /// `who`: whoever asks, and whether they may deploy production in the project (`deploys`),
@@ -2781,7 +2826,8 @@ impl Apps {
         let a = active.to_string();
         let dep = self.db(move |s| s.deployment(&a)).await?;
         let v = match self.listed_vars(svc, r, &dep.id).await {
-            Ok(v) if dep.vars_hash.starts_with("3:") => fingerprint(&v.vars_for_hash(), svc, &r.egress) != dep.vars_hash,
+            Ok(v) if dep.vars_hash.starts_with("4:") => fingerprint(&v.vars_for_hash(), svc, &r.egress) != dep.vars_hash,
+            Ok(v) if dep.vars_hash.starts_with("3:") => fingerprint_v3(&v.vars_for_hash(), svc, &r.egress) != dep.vars_hash,
             Ok(v) if dep.vars_hash.starts_with("2:") => fingerprint_v2(&v.vars_for_hash(), svc) != dep.vars_hash,
             // From before settings counted by what they set: any setting added since moves its
             // hash, so what `/pending` names decides (variables, run settings, secrets).
@@ -2796,6 +2842,65 @@ impl Apps {
             self.needs.lock().insert(key, (std::time::Instant::now(), seen, active.to_string(), digest, v));
         }
         Ok(v)
+    }
+
+    /// What a deploy of `env`'s own branch would put live, when only what people put there would
+    /// (docs/mcp.md, "A service's own deploy"): the service deploys a roll code repo; the
+    /// environment isn't a preview's, production, one that asks for approvals or one that follows
+    /// tags; something is live in it; and its settings and variables (its own run overrides
+    /// included) are what that live deployment went live with. The branch and whether its head is
+    /// a landing are roll code's to say (rolld's `apps-own-deploy`). `Err`: why not.
+    pub async fn own_deploy_state(self: &Arc<Self>, service: &str, env: &str) -> std::result::Result<OwnDeploy, String> {
+        let (sid, e) = (service.to_string(), env.to_string());
+        let (svc, deleted) = self.db(move |s| s.service_any(&sid)).await.map_err(|e| e.to_string())?;
+        if deleted.is_some() {
+            return Err("the service was deleted".into());
+        }
+        let Source::Repo { repo, .. } = &svc.source else { return Err("it doesn't deploy a roll code repo".into()) };
+        let sid = svc.id.clone();
+        let row = self.db(move |s| s.environment(&sid, &e)).await.map_err(|e| e.to_string())?;
+        if row.ephemeral || row.name == crate::model::PRODUCTION {
+            return Err(format!("{} is never deployed on its own", row.name));
+        }
+        if row.approvals > 0 {
+            return Err(format!("{} asks for approvals", row.name));
+        }
+        if row.follow_tag {
+            return Err(format!("{} follows tags", row.name));
+        }
+        // A freeze holds every deploy but an admin's override, which is never a service's own.
+        if row.freeze.as_ref().is_some_and(|f| f.on(code_sql::now_ms())) {
+            return Err(format!("a deploy freeze is on in {}", row.name));
+        }
+        let active = row.active.clone().ok_or_else(|| format!("nothing is live in {} yet", row.name))?;
+        let a = active.clone();
+        let dep = self.db(move |s| s.deployment(&a)).await.map_err(|e| e.to_string())?;
+        // A `roll://` reference nobody is bound to (one kept from before roll apps bound them),
+        // or one that doesn't resolve: its value isn't what the hash covers, so it could change
+        // behind it.
+        let (sid, e) = (svc.id.clone(), row.name.clone());
+        let unbound = self.db(move |s| s.unbound_references(&sid, &e)).await.map_err(|e| e.to_string())?;
+        if let Some((name, _)) = unbound.first() {
+            return Err(format!("{}'s {name} is a roll:// reference nobody is bound to", row.name));
+        }
+        let svc_env = svc.for_env(&row).map_err(|e| e.to_string())?;
+        let vars = self.listed_vars(&svc_env, &row, &dep.id).await.map_err(|e| e.to_string())?;
+        if let Some(r) = vars.refused.first() {
+            return Err(format!("{}'s {r}", row.name));
+        }
+        // The `4:` form only: an older deployment's hash doesn't say where it was built from.
+        let now = fingerprint(&vars.vars_for_hash(), &svc_env, &row.egress);
+        if !dep.vars_hash.starts_with("4:") || now != dep.vars_hash {
+            return Err(format!("{}'s settings, variables or source changed since what's live went live (or it went live before roll kept its source in the hash: a person's deploy first)", row.name));
+        }
+        // What the project's secrets hold now (a reference's value) is what went live with it.
+        let a = dep.id.clone();
+        if let Some(then) = self.db(move |s| s.secrets_digest(&a)).await.map_err(|e| e.to_string())?
+            && self.secrets_digest_of(&svc_env, &row.name).await.as_ref() != Some(&then)
+        {
+            return Err(format!("{}'s secrets changed since what's live went live", row.name));
+        }
+        Ok(OwnDeploy { repo: repo.clone(), branch: row.branch.clone(), active, vars_hash: now })
     }
 
     /// `service` changed: whoever follows it reads it again.
@@ -2828,6 +2933,26 @@ impl Apps {
     /// Forget every host's kept answer ([`Apps::env_for_host`]).
     pub(crate) fn hosts_changed(&self) {
         self.hosts_gen.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    /// Whether `env` of `service` is protected to roll's rules ([`Store::env_protected`]): what
+    /// rolld's gate is told for a request naming it, and what apps' own second checks build their
+    /// resources with. `None` when it can't be read (no rule limited to unprotected resources
+    /// reaches it then).
+    pub fn env_protected(&self, service: &str, env: &str) -> Option<bool> {
+        self.store.env_protected(service, env).ok()
+    }
+
+    /// Whether `service` as a whole (its settings, its links: what production runs at its next
+    /// deploy) is protected: once it has a production environment. `None`: no such service, or it
+    /// can't be read.
+    pub fn service_protected(&self, service: &str) -> Option<bool> {
+        self.store.service_any(service).ok()?;
+        match self.store.environment(service, PRODUCTION) {
+            Ok(_) => Some(true),
+            Err(Error::NotFound(_)) => Some(false),
+            Err(_) => None,
+        }
     }
 
     pub fn settings_changed(&self) {
@@ -2972,7 +3097,8 @@ impl Apps {
             attack_mode: attack.mode,
             challenge_until: attack.until.filter(|u| *u > code_sql::now_ms()),
             credentials_ending: self.credentials_ending(&r.service, &r.name).await,
-            held_after: r.held_by.clone().filter(|h| h != crate::deploy::MANUAL_HOLD),
+            held_after: r.held_by.clone().filter(|h| h != crate::deploy::MANUAL_HOLD && h != crate::deploy::PROTECTED_HOLD),
+            held_why: (r.held_by.as_deref() == Some(crate::deploy::PROTECTED_HOLD)).then_some(crate::deploy::PROTECTED_HOLD_WHY),
             held: r.held_by.as_deref() == Some(crate::deploy::MANUAL_HOLD),
             pages: r.pages.clone(),
             allow_ips: r.allow_ips.clone(),
@@ -3052,23 +3178,24 @@ impl Apps {
     /// `GET …/environments/{env}/diff?from=`: how `env` differs from `from` (Railway's
     /// environment sync): its own variables' names missing here, extra here, or with another
     /// value (never a value; sealed ones can't be compared), and each setting that differs, with
-    /// the `PUT …/environments/{env}` body that makes it `from`'s. A grant reads `from` too, and
+    /// the `PUT …/environments/{env}` body that makes it `from`'s. The caller reads `from` too, and
     /// sees which values differ only with reveal on both (a value set here and compared would
-    /// tell `from`'s).
-    pub async fn environment_diff(self: &Arc<Self>, service: &str, env: &str, from: &str, grant: Option<&roll_auth::Grant>) -> Result<Value> {
+    /// tell `from`'s). `allows`: what the request's grants say, every one of them (a person's
+    /// token and the session it acts within: `api::may`); the operator's allows everything.
+    pub async fn environment_diff(self: &Arc<Self>, service: &str, env: &str, from: &str, allows: impl Fn(&roll_auth::scope::Resource, roll_auth::scope::Action) -> bool) -> Result<Value> {
         if from == env {
             return Err(Error::BadRequest("from is another environment".into()));
         }
         let (to_env, from_env) = (self.environment(service, env).await?, self.environment(service, from).await?);
-        let mut values = true;
-        if let Some(g) = grant {
+        let values;
+        {
             let sid = service.to_string();
             let project = self.db(move |s| s.service(&sid)).await?.project;
-            let on = |e: &str| roll_auth::scope::Resource { product: "apps".into(), id: Some(service.to_string()), project: Some(project.clone()), environment: Some(e.to_string()), ..Default::default() };
-            if g.allows(&on(from), roll_auth::scope::Action::Read) != roll_auth::scope::Outcome::Allow {
+            let on = |e: &str| roll_auth::scope::Resource { product: "apps".into(), id: Some(service.to_string()), project: Some(project.clone()), environment: Some(e.to_string()), protected: self.env_protected(service, e), ..Default::default() };
+            if !allows(&on(from), roll_auth::scope::Action::Read) {
                 return Err(Error::Forbidden(format!("comparing with {from} needs read on {from}")));
             }
-            values = [from, env].iter().all(|e| g.allows(&on(e), roll_auth::scope::Action::Reveal) == roll_auth::scope::Outcome::Allow);
+            values = [from, env].iter().all(|e| allows(&on(e), roll_auth::scope::Action::Reveal));
         }
         let (sid, e, f) = (service.to_string(), env.to_string(), from.to_string());
         let (here, there, sealed_here, sealed_there) = self.db(move |s| Ok((s.variables(&sid, &e)?, s.variables(&sid, &f)?, s.sealed_variables(&sid, &e)?, s.sealed_variables(&sid, &f)?))).await?;
@@ -4464,7 +4591,7 @@ impl Apps {
         // No CA kept for it here (a restart, a takeover): its interception CA's key lived only in
         // the node that made it, so the instances this adopts trust one no proxy can serve.
         let unknown_ca = row.egress.closed() && !self.intercept_cas.lock().contains_key(&closed_network_name(&svc.project, env));
-        let tpl = self.template(&svc, &row, &dep).await?;
+        let tpl = self.template_kept(&svc, &row, &dep).await?;
         live.adopt(Arc::new(tpl)).await;
         // So they're moved to the CA its proxy serves now (the same image, a new deployment);
         // marked, so the minute's check moves them again if this doesn't go live.
@@ -5255,7 +5382,7 @@ impl Apps {
             // A grant decides whenever there is one: rolld's gate puts the operator marker beside
             // an operator's token, narrowed by its rules, so the marker alone would read as all.
             if let Some(g) = who.grant {
-                let resource = roll_auth::scope::Resource { product: "apps".into(), id: Some(target.id.clone()), project: Some(project.to_string()), environment: Some(env.to_string()), ..Default::default() };
+                let resource = roll_auth::scope::Resource { product: "apps".into(), id: Some(target.id.clone()), project: Some(project.to_string()), environment: Some(env.to_string()), protected: self.env_protected(&target.id, env), ..Default::default() };
                 if g.allows(&resource, roll_auth::scope::Action::Reveal) != roll_auth::scope::Outcome::Allow {
                     return Err(Error::Forbidden(format!("a reference to {name}'s variables needs reveal on {name}")));
                 }
@@ -5307,6 +5434,15 @@ impl Apps {
     /// [`store::Store::functions_of`], cached as [`Self::project_service`] is (under a name no
     /// service has, [`FUNCTIONS_OF`]): the site's
     /// functions service, for each request to one of its edge paths.
+    /// `id` kept as `site`'s functions service ([`crate::store::Store::keep_functions`]), its edge paths going
+    /// there at once (not after the last answer kept for 30 s).
+    pub(crate) async fn keep_functions(self: &Arc<Self>, site: &str, id: &str) -> Result<()> {
+        let (s2, i) = (site.to_string(), id.to_string());
+        self.db(move |s| s.keep_functions(&s2, &i)).await?;
+        self.service_names.lock().remove(&(site.to_string(), FUNCTIONS_OF.to_string()));
+        Ok(())
+    }
+
     pub(crate) async fn functions_service(self: &Arc<Self>, site: &str) -> Option<String> {
         let key = (site.to_string(), FUNCTIONS_OF.to_string());
         if let Some((at, id)) = self.service_names.lock().get(&key)
@@ -5402,10 +5538,22 @@ impl Apps {
     /// rule there.
     pub async fn check_production_code(self: &Arc<Self>, project: &str, service: &str, gate: ProductionCode<'_>) -> Result<()> {
         gate.fresh?;
-        if !(gate.reveals)(&gate_resource(project, Some(service), PRODUCTION, false)) {
+        if !(gate.reveals)(&gate_resource(project, Some(service), PRODUCTION, false, Some(true))) {
             return Err(Error::Forbidden(format!("{} needs reveal on production as well as deploy: it can choose what runs there, and that runs with every production value", gate.what)));
         }
         self.check_secret_reveal_if_there(service, PRODUCTION, gate.who).await
+    }
+
+    /// Whether a data copy into `env` (or its cutover) writes into production's database, so it
+    /// asks [`Self::check_production_code`] (review 34, finding 1): production's own, and any other
+    /// environment without data of its own (`data: "branch"`) whose service links data, because
+    /// its copy's target is the linked resource itself, which a production uses (this service's,
+    /// or another's that links it: deleting this one's production changes nothing; review 35,
+    /// finding 1). That is [`store::Store::env_protected`], the one predicate the gate's resolver
+    /// and members' rules ask too. A preview (ephemeral) is never a copy's target.
+    pub async fn copy_targets_production(self: &Arc<Self>, service: &str, env: &str) -> Result<bool> {
+        let (sid, e) = (service.to_string(), env.to_string());
+        self.db(move |s| s.env_protected(&sid, &e)).await
     }
 
     /// [`Self::check_secret_reveal`] where `env` is there already: a deploy that makes it has no
@@ -5665,7 +5813,7 @@ impl Apps {
     /// promote copy `env`'s image elsewhere.
     pub async fn allowed_on(self: &Arc<Self>, service: &str, env: &str, allows: impl Fn(&roll_auth::scope::Resource) -> bool) -> Result<bool> {
         let (svc, row) = self.service_env(service, env).await?;
-        Ok(allows(&gate_resource(&svc.project, Some(service), env, row.ephemeral)))
+        Ok(allows(&gate_resource(&svc.project, Some(service), env, row.ephemeral, self.env_protected(service, env))))
     }
 
     /// `who`: whoever writes them, and whether they may deploy the service in `env` (`deploys`).
@@ -5932,14 +6080,20 @@ impl Apps {
         let vars = self.link_listed(&svc, kind, r#ref, minted.clone(), handed_over).await.map_err(|e| Error::BadRequest(e.to_string()))?;
         // One name, one link (review 33, finding 5): where two gave it, the later by `kind, ref`
         // would win at a deploy, so a second is refused, naming both.
-        let clash = match self.link_clash(service, kind, r#ref, &prefix, &vars).await {
-            Ok(None) => Ok(()),
-            Ok(Some(why)) => Err(Error::Conflict(why)),
+        // The other links it's checked against, which the write finds unchanged or refuses.
+        let (sid, r) = (service.to_string(), r#ref.to_string());
+        let seen = self.db(move |s| Ok(s.links(&sid)?.into_iter().filter(|(k, rr, _)| !(*k == kind && *rr == r)).collect::<Vec<_>>())).await;
+        let clash = match seen {
+            Ok(seen) => match self.link_clash(service, kind, r#ref, &prefix, &vars).await {
+                Ok(None) => Ok(seen),
+                Ok(Some(why)) => Err(Error::Conflict(why)),
+                Err(e) => Err(e),
+            },
             Err(e) => Err(e),
         };
         let (sid, r, p, m, o) = (service.to_string(), r#ref.to_string(), prefix.clone(), minted.clone(), opts_text.clone());
         let kept = match clash {
-            Ok(()) => self.db(move |s| s.put_link(&sid, kind, &r, &p, m.as_ref(), &o)).await,
+            Ok(seen) => self.db(move |s| s.put_link(&sid, kind, &r, &p, m.as_ref(), &o, &seen)).await,
             Err(e) => Err(e),
         };
         let vars = match kept {

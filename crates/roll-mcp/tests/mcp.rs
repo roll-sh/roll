@@ -78,6 +78,9 @@ fn products() -> Router {
         }))
         // A project's log drain: what it's sent leaves roll.
         .route("/v1/apps/projects/{project}/drains", axum::routing::post(|| async { (axum::http::StatusCode::CREATED, axum::Json(json!({ "id": "drn_1" }))) }))
+        // A bucket made, and an object written: `share` is public (the resolver below says so).
+        .route("/v1/storage/buckets", axum::routing::post(|| async { axum::Json(json!({ "name": "made" })) }))
+        .route("/v1/storage/buckets/{name}/upload", axum::routing::put(|| async { axum::Json(json!({ "etag": "e1" })) }))
         // A project's public status page: anyone reads its incidents.
         .route("/v1/apps/projects/{project}/status-page/incidents", axum::routing::post(|| async { (axum::http::StatusCode::CREATED, axum::Json(json!({ "id": "inc_1" }))) }))
         // A deploy still building (MCP Apps views read it again until it settles).
@@ -171,7 +174,10 @@ impl Daemon {
         let workspace = Arc::new(roll_workspace::Workspace::new(ws).unwrap());
         let mut config = Config { locked: true, approval_wait: std::time::Duration::from_millis(50), ..Config::default() };
         set(&mut config);
-        let access = Access::with_db(code_sql::Db::open_or_test(&code_sql::Target::Sqlite(dir.path().join("access.db")), "access").unwrap(), config, Resolvers::default()).unwrap();
+        // What rolld's storage resolver answers: anyone reads bucket `share`.
+        let mut resolvers = Resolvers::default();
+        resolvers.by_fn("public-bucket", |b: &str| (b == "share").then(|| format!("public bucket {b}")));
+        let access = Access::with_db(code_sql::Db::open_or_test(&code_sql::Target::Sqlite(dir.path().join("access.db")), "access").unwrap(), config, resolvers).unwrap();
         let gate = roll_auth::Gate::new(Some(roll_auth::AdminToken::new(OPERATOR).unwrap()), vec![roll_auth::Rule { route: "/v1/mcp", access: roll_auth::Access::Product("MCP: answers 401 itself") }]);
         gate.set_authorizer(Arc::new(roll_access::evaluate::Evaluator(access.clone())));
         let layer = || axum::middleware::from_fn_with_state(gate.clone(), roll_auth::check);
@@ -1305,14 +1311,14 @@ async fn a_token_is_offered_what_it_reaches() {
         // A person's own token's page shows only what their account reaches (as `tools/list` would for
         // them): rules for everything, but Postgres is the operator's, so none of its tools; previews are a
         // member product (their role decides), so its tools are there.
-        let d = Daemon::with_products(vec!["postgres".into(), "previews".into()]);
+        let d = Daemon::with_products(vec!["streams".into(), "previews".into()]);
         let new = serde_json::from_value::<roll_access::store::NewGrant>(json!({ "name": "alices", "rules": [{ "product": "*", "resources": "*", "actions": { "read": "allow" } }] })).unwrap();
         let (g, _) = d.access.store.create(&new, roll_auth::GrantKind::Token, "usr_alice", None, Some("usr_alice")).unwrap();
         let (s, _, seen) = d.http(OPERATOR, Method::GET, &format!("/v1/access/tokens/{}/tools", g.id), None).await;
         assert_eq!(s, StatusCode::OK, "{seen}");
         let tools: Vec<&str> = seen["tools"].as_array().unwrap().iter().filter_map(|t| t["name"].as_str()).collect();
         assert!(tools.contains(&"workspace_list_projects"), "{tools:?}");
-        assert!(!tools.iter().any(|t| t.starts_with("postgres_")), "a person's token never reaches Postgres: {tools:?}");
+        assert!(!tools.iter().any(|t| t.starts_with("streams_")), "a person's token never reaches streams (not a member product): {tools:?}");
         assert!(tools.contains(&"previews_list"), "a member's role reaches previews: {tools:?}");
     }
     {
@@ -1897,12 +1903,18 @@ async fn data_answers_carry_a_boundary() {
 }
 
 /// Rows read with SQL are anyone's text and private data at once (docs/mcp.md, "Flow guard"):
-/// after a query, an agent's call that sends data out (a log drain, a status page's incident) asks
-/// a person, saying why.
+/// after a query, an agent's call that sends data out (a log drain, a status page's incident, an
+/// object in a public bucket, a bucket made public) asks a person, saying why.
 #[tokio::test]
 async fn reading_rows_then_sending_data_out_asks_a_person() {
-    let d = Daemon::with_products(vec!["postgres".into(), "apps".into()]);
-    let agent = d.token(json!([{ "product": "postgres", "resources": "*", "actions": { "read": "allow" } }, { "product": "apps", "resources": "*", "actions": { "read": "allow", "write": "allow", "reveal": "allow" } }])).await;
+    let d = Daemon::with_products(vec!["postgres".into(), "apps".into(), "storage".into()]);
+    let agent = d
+        .token(json!([
+            { "product": "postgres", "resources": "*", "actions": { "read": "allow" } },
+            { "product": "apps", "resources": "*", "actions": { "read": "allow", "write": "allow", "reveal": "allow" } },
+            { "product": "storage", "resources": "*", "actions": { "read": "allow", "write": "allow", "reveal": "allow" } },
+        ]))
+        .await;
     let drain = json!({ "project": "pa", "url": "https://logs.example.com/in" });
     assert_eq!(d.tool(&agent, "apps_add_drain", drain.clone()).await["isError"], false, "nothing read yet");
     assert_eq!(d.tool(&agent, "postgres_query", json!({ "endpoint": "ep_1", "sql": "select * from notes" })).await["isError"], false);
@@ -1915,6 +1927,19 @@ async fn reading_rows_then_sending_data_out_asks_a_person() {
     assert_eq!(posted["structuredContent"]["status"], "approval_pending", "{posted}");
     let why = posted["structuredContent"]["flow"].as_str().unwrap_or_default();
     assert!(why.contains("apps_create_incident, whose text lands on a project's public status page"), "{posted}");
+    // An object written to a public bucket is anyone's to read over S3; one in a private bucket isn't.
+    let shared = d.tool(&agent, "storage_write_object", json!({ "bucket": "share", "key": "notes.txt", "content": "a row's text" })).await;
+    assert_eq!(shared["structuredContent"]["status"], "approval_pending", "{shared}");
+    assert!(shared["structuredContent"]["flow"].as_str().unwrap_or_default().contains("storage_write_object, whose text lands on public bucket share"), "{shared}");
+    let kept = d.tool(&agent, "storage_write_object", json!({ "bucket": "quiet", "key": "notes.txt", "content": "a row's text" })).await;
+    assert_eq!(kept["isError"], false, "{kept}");
+    // Making a bucket public asks too (its body's `public`, never an object's text), and the tool
+    // keeps its approval argument for the wait.
+    let made = d.tool(&agent, "storage_create_bucket", json!({ "name": "made", "public": true })).await;
+    assert!(made["structuredContent"]["flow"].as_str().unwrap_or_default().contains("storage_create_bucket, which makes a bucket public"), "{made}");
+    let listed = d.rpc(&agent, "tools/list", json!({})).await;
+    let write = listed["tools"].as_array().unwrap().iter().find(|t| t["name"] == "storage_write_object").unwrap();
+    assert!(write["inputSchema"]["properties"].get("approval").is_some(), "{write}");
 }
 
 /// Search mode lists what an agent at work needs, small enough to load upfront: finding and

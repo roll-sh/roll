@@ -89,6 +89,33 @@ describe("importing from GitHub", () => {
     expect(api.githubInstall).toHaveBeenLastCalledWith("ada", RETURN);
   });
 
+  it("lists through the owner's one connection, and an owner without one is connected once by its admins", async () => {
+    const u = userEvent.setup();
+    const own = { configured: true, connect: true, can_manage: true, can_import: true, pending: [], waiting: [], install_url: null };
+    // Not connected: its admin installs roll's App for the owner, not their own GitHub.
+    api.ownerGithub.mockResolvedValue({ ...own, connections: [] });
+    api.githubMe.mockResolvedValue({ connected: false, enabled: true });
+    api.ownerGithubConnect.mockResolvedValue({ url: "https://github.com/login/oauth/authorize?state=b1" });
+    const first = render(<RepoPicker owner="ada" suggest="app" returnTo={RETURN} onPick={() => {}} />);
+    await u.click(await screen.findByRole("button", { name: "Install roll's GitHub App" }));
+    expect(api.ownerGithubConnect).toHaveBeenCalledWith("ada", RETURN);
+    expect(api.githubAuthorize).not.toHaveBeenCalled();
+    first.unmount();
+
+    // Connected: everyone in it picks from the connection's list, with no GitHub of their own.
+    api.ownerGithub.mockResolvedValue({
+      ...own,
+      can_manage: false,
+      connections: [{ installation_id: 7, account: "acme", account_type: "Organization", repositories: 1, suspended: false, manage_url: "https://github.com/organizations/acme/settings/installations/7", bound_by: "ada", bound_at: 1 }],
+    });
+    api.ownerGithubRepos.mockResolvedValue({ installations: [{ id: 7, account: "acme", account_type: "Organization" }], repos: [choice()], install_url: null, truncated: false });
+    const onPick = picker();
+    await u.click(await screen.findByRole("button", { name: /acme\/app/ }));
+    expect(onPick).toHaveBeenCalledWith({ type: "github", installation: 7, repo: expect.objectContaining({ full_name: "acme/app" }) });
+    expect(api.githubMe).toHaveBeenCalledTimes(1);
+    expect(api.githubRepos).not.toHaveBeenCalled();
+  });
+
   it("says why a trip failed and offers it again; a lapsed authorization asks to reconnect", async () => {
     const u = userEvent.setup();
     window.history.replaceState(null, "", `${RETURN}&github=error&reason=denied`);

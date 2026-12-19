@@ -55,6 +55,11 @@ __all__ = [
 ]
 
 
+
+# How far behind the kept ``X-Roll-Seq`` the home's answer may be (a minute of beats; a home node's
+# answer may trail another's by a beat or two): further back, its beacon went back.
+_SEQ_BACK = 60
+
 class SecretsError(Exception):
     """An answer that wasn't a success: its status, roll's code and message. Never a value.
     ``retry_after`` is a 429's ``Retry-After`` in seconds, when it gave one. No answer at all (the
@@ -509,21 +514,23 @@ class Client:
                 if last:
                     raise _unanswered(e) from e
             else:
-                self._saw(a.headers.get("X-Roll-Seq"))
+                self._saw(a.headers.get("X-Roll-Seq"), a.headers.get("X-Roll-Region") is None)
                 if last or a.status < 500:
                     return a
             time.sleep(_RETRY * 2**n * (0.5 + random.random()))
         raise AssertionError("unreachable")
 
-    def _saw(self, h: Optional[str]) -> None:
+    def _saw(self, h: Optional[str], home: bool = False) -> None:
         """Keeps an answer's ``X-Roll-Seq`` when it's newer: one decimal number of 1 to 20 digits
-        (at most 2^64 - 1), as rolld takes it back; anything else is ignored."""
+        (at most 2^64 - 1), as rolld takes it back; anything else is ignored. The home's answer
+        (``home``: no ``X-Roll-Region``) much further back replaces it: the home's beacon went back
+        (a restore, a reset), and the kept one would send every read home."""
         if not h or len(h) > 20 or h.strip("0123456789"):
             return
         n = int(h)
         if n < 1 << 64:
             with self._seq_lock:
-                self._seq = max(self._seq, n)
+                self._seq = n if home and n + _SEQ_BACK < self._seq else max(self._seq, n)
 
     def _connection(self) -> http.client.HTTPConnection:
         """This thread's connection to roll: the one it kept, unless the server closed it, or a new

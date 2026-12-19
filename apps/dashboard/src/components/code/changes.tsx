@@ -2,6 +2,8 @@ import { HorizonMark } from "@roll/brand";
 import { ArrowLeft, Database, ExternalLink, GitMergeConflict, ListOrdered, MemoryStick, MessageSquare, Trash2, X } from "lucide-react";
 import { usePollLoop } from "@/lib/use-poll-loop";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { useNavigate } from "@tanstack/react-router";
+import { changeHref } from "@/components/repo/paths";
 import { Link } from "@/components/link";
 import { confirmAction } from "@/components/confirm-dialog";
 import { useWorkspace } from "@/lib/workspace-store";
@@ -55,6 +57,8 @@ import { RepoConversation } from "@/components/bots/comments";
 import { MentionTextarea } from "@/components/bots/mention-list";
 import { ReviewTextBox, type ReviewTextProps } from "./review-text";
 import { usePictures } from "./use-pictures";
+import { AssigneePart } from "./assignee-part";
+import { MilestoneField } from "./milestone-field";
 import { uploading } from "@/lib/comment-pictures";
 import { LinkedIssue } from "./linked-issue";
 import { useReactions } from "@/components/bots/reactions";
@@ -229,6 +233,7 @@ export function CodeChange({ fullName, id }: { fullName: string; id: string }) {
     await Promise.all([load(), refreshRepo(), reloadReview(), reloadAi()]);
   }, [load, refreshRepo, reloadReview, reloadAi]);
   const { busy, error, run } = useAction(refresh);
+  const navigate = useNavigate();
 
   /** `a` jumps to the composer with Approve chosen; the submit button is the confirmation. */
   const startApprove = useCallback(() => {
@@ -523,6 +528,20 @@ export function CodeChange({ fullName, id }: { fullName: string; id: string }) {
                     {pending.comments.length > 0 && <span className="font-mono text-[11px] text-accent">{pending.comments.length}</span>}
                   </button>
                 )}
+                {/* A landed one undone by a new pull request (GitHub's Revert), opened for review. */}
+                {c.state === "landed" && writer && (
+                  <button
+                    onClick={async () => {
+                      const made = await run("revert", () => codeApi.revertChange(c.id));
+                      if (made) void navigate({ href: changeHref(r.full_name, made.number) });
+                    }}
+                    disabled={busy !== null}
+                    title="Open a pull request that undoes this one"
+                    className={btn}
+                  >
+                    {busy === "revert" ? <span className="shimmer">Reverting…</span> : "Revert"}
+                  </button>
+                )}
                 {c.state === "queued" && writer && (
                   <button onClick={() => run("dequeue", () => codeApi.dequeue(c.id))} disabled={busy !== null} className={btn}>
                     {busy === "dequeue" ? <span className="shimmer">Removing…</span> : "Remove from queue"}
@@ -539,7 +558,8 @@ export function CodeChange({ fullName, id }: { fullName: string; id: string }) {
                   </button>
                 )}
                 {/* A writer's (the API refuses anyone else's land or queue). */}
-                {canLand && writer && (
+                {/* Only where the repo allows both ways (its merge methods). */}
+                {canLand && writer && (r.land_methods?.length ?? 2) > 1 && (
                   <button
                     type="button"
                     aria-pressed={squash}
@@ -793,6 +813,10 @@ export function CodeChange({ fullName, id }: { fullName: string; id: string }) {
                     />
                   </Part>
                 )}
+                <AssigneePart change={c} repo={r.full_name} writer={writer} me={me} onChanged={() => void load()} />
+                <Part title="Milestone">
+                  <MilestoneField repo={r.full_name} current={c.milestone} writer={writer} onPick={(milestone) => codeApi.updateChange(c.id, { milestone }).then(() => load())} />
+                </Part>
                 <ChecksPart repo={r.full_name} change={c} policy={r.land_policy} required={r.required_checks} writer={writer} onChanged={() => void load()} />
                 <Part title="Review">
                   <div className="space-y-4">

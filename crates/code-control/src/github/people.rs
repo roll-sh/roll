@@ -16,9 +16,11 @@
 //!   setup URL also finds the browser's own trip by its cookie: that keeps nothing, it only says
 //!   where to go back to. A token is only ever kept from a callback carrying roll's state.
 //! - None of these routes names a repo: any node answers (control.db is shared).
-//! - A bot's turn uses its person's authorization through [`list_for`] and [`reach`]
-//!   (docs/code/bots.md §4.6, `bots/github.rs`): read on that call, never handed to the bot. A
-//!   trip a bot's card started carries the card's id (`request`), and the callback resumes the bot.
+//! - The fallback: an owner with an installation bound to it ([`super::bindings`]) needs none of
+//!   this, and bots never use it. A person's authorization still lists and imports from an
+//!   installation no owner is bound to.
+//! - A bind trip (`purpose` `bind`, [`bind_trip`]) is the same trip: its callback hands the token to
+//!   [`super::bindings::finish`], which uses it once and never keeps it.
 
 use crate::{Caller, Code, Error, Result, hash_token};
 use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
@@ -54,9 +56,11 @@ CREATE TABLE IF NOT EXISTS github_oauth_states (
     -- A dashboard path to go back to.
     return_to TEXT NOT NULL,
     expires_at INTEGER NOT NULL,
-    -- The bot's card (`bot_requests.id`) the trip answers, when a card started it, and the person
-    -- whose own signed-in session started it (`own_…`): only they answer that card.
-    request_id TEXT,
+    -- `bind`: the trip binds an installation to the owner (github/bindings.rs), naming the one to
+    -- bind when it's known (after GitHub's install page), and who started it (a roll owner id, or
+    -- `admin`). NULL: a person's own authorization.
+    purpose TEXT,
+    installation_id INTEGER,
     started_by TEXT
 );
 "#;
@@ -323,38 +327,34 @@ fn redirect_uri(code: &Code) -> String {
 
 /// A trip to GitHub for the owner the body names: a single-use state bound to the owner, the
 /// dashboard path to go back to, and the browser (whose cookie value is the second half).
-/// The trip's state and the browser's half. `request`: a bot's card the trip answers (§4.6 of
-/// docs/code/bots.md), open and for this owner's own person, checked here; and only from that
-/// person's own signed-in session (never the admin's or the operator's, nor any token): whoever
-/// finishes the trip is whose GitHub the bot then uses.
-fn begin(code: &Code, caller: &Caller, via: crate::api::Via, body: &Value) -> Result<(String, String)> {
+fn begin(code: &Code, caller: &Caller, body: &Value) -> Result<(String, String)> {
     let o = managed(code, caller, body.get("owner").and_then(Value::as_str))?;
     let return_to = return_path(body.get("return_to"))?;
-    let request = match body.get("request") {
-        None | Some(Value::Null) => None,
-        Some(Value::String(id)) => {
-            let theirs = matches!(caller, Caller::Owner { id, bot: None, .. } if *id == o.id) && Code::in_person(caller, via);
-            if !theirs {
-                return Err(Error::Coded(403, "not_your_signin", format!("Only @{} answers a bot's GitHub card, in their own signed-in session: it's their GitHub sign-in.", o.name)));
-            }
-            Some(crate::bots::github::trip_request(code, &o.id, id)?)
-        }
-        Some(_) => return Err(Error::Invalid("request is a bot's card id (brq_…)".into())),
-    };
-    let started_by = request.as_ref().map(|_| o.id.clone());
     let (state, browser) = (random_b64(24), random_b64(24));
-    keep_trip(code, &o.id, &browser, &return_to, &state, request.as_deref(), started_by.as_deref())?;
+    let trip = Trip { owner_id: o.id, browser: String::new(), return_to, purpose: None, installation: None, started_by: None };
+    keep_trip(code, &trip, &browser, &state)?;
     Ok((state, browser))
 }
 
-#[allow(clippy::too_many_arguments)]
-fn keep_trip(code: &Code, owner_id: &str, browser: &str, return_to: &str, state: &str, request: Option<&str>, started_by: Option<&str>) -> Result<()> {
+/// A bind trip for `owner_id` (`POST /v1/code/owners/{owner}/github/connect`, its caller checked
+/// there): GitHub's authorize URL and the browser's cookie.
+pub(crate) fn bind_trip(code: &Code, owner_id: &str, by: &str, installation: Option<u64>, return_to: Option<&Value>) -> Result<Response> {
+    let hub = hub(code)?;
+    let trip = Trip { owner_id: owner_id.into(), browser: String::new(), return_to: return_path(return_to)?, purpose: Some(BIND.into()), installation, started_by: Some(by.into()) };
+    let (state, browser) = (random_b64(24), random_b64(24));
+    keep_trip(code, &trip, &browser, &state)?;
+    let url = hub.config.authorize_url(&state, &redirect_uri(code)).ok_or_else(|| Error::NotFound("GitHub authorization".into()))?;
+    trip_answer(code, url, &browser)
+}
+
+/// Keeps trip `t` under `state`, for the browser whose cookie value is `browser`.
+fn keep_trip(code: &Code, t: &Trip, browser: &str, state: &str) -> Result<()> {
     let now = crate::db::now();
     code.db.write(|c| {
         c.execute("DELETE FROM github_oauth_states WHERE expires_at < ?", [now])?;
         c.execute(
-            "INSERT INTO github_oauth_states (hash, owner_id, browser, return_to, expires_at, request_id, started_by) VALUES (?, ?, ?, ?, ?, ?, ?)",
-            params![hash_token(state), owner_id, hash_token(browser), return_to, now + STATE_TTL_S, request, started_by],
+            "INSERT INTO github_oauth_states (hash, owner_id, browser, return_to, expires_at, purpose, installation_id, started_by) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+            params![hash_token(state), t.owner_id, hash_token(browser), t.return_to, now + STATE_TTL_S, t.purpose, t.installation.map(|i| i as i64), t.started_by],
         )?;
         Ok(())
     })?;
@@ -375,9 +375,9 @@ fn trip_answer(code: &Code, url: String, browser: &str) -> Result<Response> {
 }
 
 /// `POST /v1/code/github/me/authorize {owner, return_to}` → `{url}`, and the browser's cookie.
-pub async fn authorize(code: &Code, caller: &Caller, via: crate::api::Via, body: &Value) -> Result<Response> {
+pub async fn authorize(code: &Code, caller: &Caller, body: &Value) -> Result<Response> {
     let hub = hub(code)?;
-    let (state, browser) = begin(code, caller, via, body)?;
+    let (state, browser) = begin(code, caller, body)?;
     let url = hub.config.authorize_url(&state, &redirect_uri(code)).ok_or_else(|| Error::NotFound("GitHub authorization".into()))?;
     trip_answer(code, url, &browser)
 }
@@ -385,9 +385,9 @@ pub async fn authorize(code: &Code, caller: &Caller, via: crate::api::Via, body:
 /// `POST /v1/code/github/me/install {owner, return_to}` → `{url}`, and the browser's cookie:
 /// GitHub's page to install the App or change what an installation reaches, coming back to
 /// `return_to` through the setup URL. Needs only the App, not people's authorization.
-pub async fn install(code: &Code, caller: &Caller, via: crate::api::Via, body: &Value) -> Result<Response> {
+pub async fn install(code: &Code, caller: &Caller, body: &Value) -> Result<Response> {
     let hub = code.github_hub().ok_or_else(|| Error::NotFound("GitHub (roll's App isn't configured)".into()))?;
-    let (state, browser) = begin(code, caller, via, body)?;
+    let (state, browser) = begin(code, caller, body)?;
     trip_answer(code, hub.config.install_url(Some(&state)), &browser)
 }
 
@@ -411,15 +411,43 @@ pub struct Setup {
     state: Option<String>,
     #[serde(default)]
     setup_action: Option<String>,
+    #[serde(default)]
+    installation_id: Option<u64>,
 }
 
-struct State {
-    owner_id: String,
+/// A trip's `purpose` when it binds an installation.
+const BIND: &str = "bind";
+
+/// A trip to GitHub and back, as kept (the browser's half hashed).
+pub(crate) struct Trip {
+    pub owner_id: String,
     browser: String,
-    return_to: String,
-    /// A bot's card the trip answers, and the person whose session started it.
-    request: Option<String>,
-    started_by: Option<String>,
+    pub return_to: String,
+    /// `bind`, or none (a person's own authorization).
+    purpose: Option<String>,
+    /// The installation a bind trip binds, when it's known.
+    pub installation: Option<u64>,
+    /// Who started a bind trip.
+    pub started_by: Option<String>,
+}
+
+impl Trip {
+    fn binds(&self) -> bool {
+        self.purpose.as_deref() == Some(BIND)
+    }
+}
+
+const TRIP_COLS: &str = "owner_id, browser, return_to, purpose, installation_id, started_by";
+
+fn trip_row(r: &code_sql::Row<'_>, at: usize) -> code_sql::Result<Trip> {
+    Ok(Trip {
+        owner_id: r.get(at)?,
+        browser: r.get(at + 1)?,
+        return_to: r.get(at + 2)?,
+        purpose: r.get(at + 3)?,
+        installation: r.get::<_, Option<i64>>(at + 4)?.map(|i| i as u64),
+        started_by: r.get(at + 5)?,
+    })
 }
 
 /// Every value of the cookie the browser sent (an older one under another path can come too).
@@ -438,58 +466,53 @@ fn cookie_values(headers: &HeaderMap) -> Vec<String> {
 }
 
 /// This browser's cookie value for the trip `st`, when it's the one that started it.
-fn browser_of(headers: &HeaderMap, st: &State) -> Option<String> {
+fn browser_of(headers: &HeaderMap, st: &Trip) -> Option<String> {
     cookie_values(headers).into_iter().find(|v| crate::constant_eq(hash_token(v).as_bytes(), st.browser.as_bytes()))
 }
 
 /// Takes (once) the trip `state` names.
-fn take_state(code: &Code, state: &str) -> Result<Option<State>> {
+fn take_state(code: &Code, state: &str) -> Result<Option<Trip>> {
     let hash = hash_token(state);
     let now = crate::db::now();
     Ok(code.db.write(|c| {
-        let s = c
-            .query_row(
-                "SELECT owner_id, browser, return_to, request_id, started_by FROM github_oauth_states WHERE hash = ? AND expires_at > ?",
-                params![hash, now],
-                |r| Ok(State { owner_id: r.get(0)?, browser: r.get(1)?, return_to: r.get(2)?, request: r.get(3)?, started_by: r.get(4)? }),
-            )
-            .optional()?;
+        let s = c.query_row(&format!("SELECT {TRIP_COLS} FROM github_oauth_states WHERE hash = ? AND expires_at > ?"), params![hash, now], |r| trip_row(r, 0)).optional()?;
         c.execute("DELETE FROM github_oauth_states WHERE hash = ?", [&hash])?;
         Ok(s)
     })?)
 }
 
-/// Takes (once) this browser's newest trip, for a way back that lost roll's state.
-fn take_browsers(code: &Code, headers: &HeaderMap) -> Result<Option<State>> {
-    let browsers: Vec<String> = cookie_values(headers).iter().map(|v| hash_token(v)).collect();
+/// Takes (once) this browser's newest trip, for a way back that lost roll's state: the trip, and
+/// the browser's cookie value that found it.
+fn take_browsers(code: &Code, headers: &HeaderMap) -> Result<Option<(Trip, String)>> {
+    let browsers: Vec<(String, String)> = cookie_values(headers).into_iter().map(|v| (hash_token(&v), v)).collect();
     if browsers.is_empty() {
         return Ok(None);
     }
     let now = crate::db::now();
     Ok(code.db.write(|c| {
-        let mut newest: Option<(i64, String, State)> = None;
-        for b in &browsers {
+        let mut newest: Option<(i64, String, Trip, String)> = None;
+        for (b, value) in &browsers {
             let row = c
                 .query_row(
-                    "SELECT hash, expires_at, owner_id, browser, return_to, request_id, started_by FROM github_oauth_states WHERE browser = ? AND expires_at > ? ORDER BY expires_at DESC LIMIT 1",
+                    &format!("SELECT hash, expires_at, {TRIP_COLS} FROM github_oauth_states WHERE browser = ? AND expires_at > ? ORDER BY expires_at DESC LIMIT 1"),
                     params![b, now],
-                    |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?, State { owner_id: r.get(2)?, browser: r.get(3)?, return_to: r.get(4)?, request: r.get(5)?, started_by: r.get(6)? })),
+                    |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?, trip_row(r, 2)?)),
                 )
                 .optional()?;
             if let Some((hash, exp, st)) = row
                 && newest.as_ref().is_none_or(|n| exp > n.0)
             {
-                newest = Some((exp, hash, st));
+                newest = Some((exp, hash, st, value.clone()));
             }
         }
-        let Some((_, hash, st)) = newest else { return Ok(None) };
+        let Some((_, hash, st, value)) = newest else { return Ok(None) };
         c.execute("DELETE FROM github_oauth_states WHERE hash = ?", [&hash])?;
-        Ok(Some(st))
+        Ok(Some((st, value)))
     })?)
 }
 
 /// Back to the dashboard with `github=<outcome>` (and a `reason` code), the cookie cleared.
-fn back(code: &Code, path: &str, outcome: &str, reason: Option<&str>) -> Response {
+pub(crate) fn back(code: &Code, path: &str, outcome: &str, reason: Option<&str>) -> Response {
     let (path, fragment) = match path.split_once('#') {
         Some((p, f)) => (p, Some(f)),
         None => (path, None),
@@ -509,10 +532,25 @@ fn back(code: &Code, path: &str, outcome: &str, reason: Option<&str>) -> Respons
 }
 
 /// On to GitHub's install page, the same browser's trip going on (a new state, the cookie kept).
-fn on_to_install(code: &Code, hub: &super::Hub, browser: &str, st: &State) -> Result<Response> {
+pub(crate) fn on_to_install(code: &Code, hub: &super::Hub, browser: &str, st: &Trip) -> Result<Response> {
     let state = random_b64(24);
-    keep_trip(code, &st.owner_id, browser, &st.return_to, &state, st.request.as_deref(), st.started_by.as_deref())?;
-    let to = HeaderValue::from_str(&hub.config.install_url(Some(&state))).map_err(|e| Error::Internal(e.into()))?;
+    keep_trip(code, st, browser, &state)?;
+    go(code, &hub.config.install_url(Some(&state)), browser)
+}
+
+/// A bind trip back from GitHub's install page with the installation's id: on to GitHub's
+/// authorize page (it comes straight back for someone who authorized the App already), the same
+/// browser's trip going on, now naming the installation. Only the callback after it binds.
+fn on_to_authorize(code: &Code, hub: &super::Hub, browser: &str, st: &Trip, installation: u64) -> Result<Response> {
+    let state = random_b64(24);
+    let next = Trip { installation: Some(installation), purpose: st.purpose.clone(), started_by: st.started_by.clone(), owner_id: st.owner_id.clone(), return_to: st.return_to.clone(), browser: String::new() };
+    keep_trip(code, &next, browser, &state)?;
+    let url = hub.config.authorize_url(&state, &redirect_uri(code)).ok_or_else(|| Error::NotFound("GitHub authorization".into()))?;
+    go(code, &url, browser)
+}
+
+fn go(code: &Code, url: &str, browser: &str) -> Result<Response> {
+    let to = HeaderValue::from_str(url).map_err(|e| Error::Internal(e.into()))?;
     let headers = [(header::LOCATION, to), (header::SET_COOKIE, cookie(code, browser, STATE_TTL_S)?), (header::CACHE_CONTROL, HeaderValue::from_static("no-store"))];
     Ok((StatusCode::FOUND, headers).into_response())
 }
@@ -526,24 +564,27 @@ fn installed(setup_action: Option<&str>) -> &'static str {
 /// `GET /v1/code/github/setup?installation_id&setup_action&state`: GitHub's redirect after the App
 /// was installed or changed. Back where the browser's trip started (`?github=installed`, or
 /// `requested`): the one its state names, else this browser's newest (an installation's own
-/// settings page drops the state); `/dashboard/code` for an install that didn't start in roll. Nothing
-/// is kept: the person's own token says what the App reaches.
+/// settings page drops the state); `/dashboard/code` for an install that didn't start in roll. A
+/// bind trip back with the installation's id goes on to GitHub's authorize page, whose callback
+/// binds it. Nothing is kept here.
 pub async fn setup(code: &Code, q: Setup, headers: &HeaderMap) -> Result<Response> {
     let outcome = installed(q.setup_action.as_deref());
     let named = match q.state.as_deref().filter(|s| !s.is_empty() && s.len() <= 200) {
-        Some(state) => take_state(code, state)?.filter(|st| browser_of(headers, st).is_some()),
+        Some(state) => take_state(code, state)?.and_then(|st| browser_of(headers, &st).map(|b| (st, b))),
         None => None,
     };
-    // Only a trip whose state came back, with this browser's cookie, answers a bot's card: the
-    // browser's newest trip (GitHub's page dropped the state) only says where to go back to.
-    if let Some(st) = &named {
-        resume(code, st, outcome);
-    }
-    let st = match named {
-        Some(st) => Some(st),
+    let trip = match named {
+        Some(t) => Some(t),
         None => take_browsers(code, headers)?,
     };
-    Ok(back(code, st.as_ref().map_or(NO_TRIP, |s| s.return_to.as_str()), outcome, None))
+    if let Some((st, browser)) = &trip
+        && st.binds()
+        && outcome == "installed"
+        && let (Some(hub), Some(id)) = (code.github_hub().filter(|_| enabled(code)), q.installation_id.or(st.installation))
+    {
+        return on_to_authorize(code, hub, browser, st, id);
+    }
+    Ok(back(code, trip.as_ref().map_or(NO_TRIP, |(s, _)| s.return_to.as_str()), outcome, None))
 }
 
 /// `GET /v1/code/github/callback?code&state`: GitHub's redirect after a person authorized the
@@ -553,7 +594,7 @@ pub async fn setup(code: &Code, q: Setup, headers: &HeaderMap) -> Result<Respons
 /// "Request user authorization during installation"), or
 /// `?github=error&reason=<state|denied|github|sealing>`. When the App is installed nowhere the
 /// person reaches, the trip goes on to GitHub's install page first (a new state, the same browser).
-pub async fn callback(code: &Code, q: Callback, headers: &HeaderMap) -> Result<Response> {
+pub async fn callback(code: &Arc<Code>, q: Callback, headers: &HeaderMap) -> Result<Response> {
     let hub = hub(code)?;
     // With "Request user authorization during installation", an install comes back here.
     let installing = q.setup_action.as_deref().map(|a| installed(Some(a)));
@@ -561,9 +602,8 @@ pub async fn callback(code: &Code, q: Callback, headers: &HeaderMap) -> Result<R
         // Without roll's state the code is kept by nobody (it could be anyone's, sent in a link),
         // but the browser's own trip still says where to go back to.
         if let Some(outcome) = installing {
-            // Without roll's state nothing is answered either: the trip only says where to go back to.
             let st = take_browsers(code, headers)?;
-            return Ok(back(code, st.as_ref().map_or(NO_TRIP, |s| s.return_to.as_str()), outcome, None));
+            return Ok(back(code, st.as_ref().map_or(NO_TRIP, |(s, _)| s.return_to.as_str()), outcome, None));
         }
         return Ok(back(code, "/dashboard", "error", Some("state")));
     };
@@ -584,6 +624,10 @@ pub async fn callback(code: &Code, q: Callback, headers: &HeaderMap) -> Result<R
             return Ok(back(code, &st.return_to, "error", Some("github")));
         }
     };
+    // A bind uses the token once and never keeps it: `finish` revokes it on every path.
+    if st.binds() {
+        return super::bindings::finish(code, hub, &st, &browser, t.access_token).await;
+    }
     let who = match hub.client.user(&t.access_token).await {
         Ok(u) => u,
         Err(e) => {
@@ -599,7 +643,6 @@ pub async fn callback(code: &Code, q: Callback, headers: &HeaderMap) -> Result<R
         return Ok(back(code, &st.return_to, "error", Some("sealing")));
     }
     if let Some(outcome) = installing {
-        resume(code, &st, outcome);
         return Ok(back(code, &st.return_to, outcome, None));
     }
     // Installed nowhere this person reaches: the only next step is installing it, so the trip
@@ -608,18 +651,7 @@ pub async fn callback(code: &Code, q: Callback, headers: &HeaderMap) -> Result<R
     if nowhere {
         return on_to_install(code, hub, &browser, &st);
     }
-    resume(code, &st, "connected");
     Ok(back(code, &st.return_to, "connected", None))
-}
-
-/// A trip a bot's card started came back (`connected`, `installed` or `requested`): the card is
-/// answered and the bot's next turn queued, in one write. A failure is logged: the person still
-/// lands back in the chat, where the card stays open to press again.
-fn resume(code: &Code, st: &State, outcome: &str) {
-    let (Some(request), Some(person)) = (&st.request, &st.started_by) else { return };
-    if let Err(e) = crate::bots::github::resume(code, request, person, outcome) {
-        tracing::warn!(request = %request, error = %e, "GitHub authorization: resuming a bot's card");
-    }
 }
 
 /// `DELETE /v1/code/github/me?owner=` → 204: the tokens are forgotten here at once, and revoked at
@@ -780,6 +812,15 @@ pub(crate) async fn check_reach(code: &Code, auth_owner: &str, spec: &super::Spe
     }
 }
 
+/// Whether installation account `a` is the account that owns `repo`: by GitHub's ids when both
+/// have one, else by login.
+fn same_account(a: &code_github::model::User, repo: &Repository) -> bool {
+    match repo.owner.as_ref() {
+        Some(o) if o.id != 0 && a.id != 0 => o.id == a.id,
+        _ => a.login.eq_ignore_ascii_case(repo.owner_and_name().0),
+    }
+}
+
 /// What a person's authorization says of a repository to import.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Reach {
@@ -807,7 +848,13 @@ pub(crate) async fn reach(code: &Code, auth_owner: &str, spec: &super::Spec) -> 
             Err(e) => return Err(e),
         };
         let installs = client.user_installations(&token).await?;
-        Ok((repo, installs.items.iter().any(|i| i.id == inst && i.suspended_at.is_none())))
+        // The installation named must be live and on the repository's own account: an installation
+        // the person reaches on another account (an org they're an outside collaborator of, say)
+        // isn't how this repository comes in.
+        let theirs = repo.as_ref().is_some_and(|repo| {
+            installs.items.iter().any(|i| i.id == inst && i.suspended_at.is_none() && i.account.as_ref().is_some_and(|a| same_account(a, repo)))
+        });
+        Ok((repo, theirs))
     })
     .await;
     Ok(match Signin::from(read)? {
@@ -817,9 +864,4 @@ pub(crate) async fn reach(code: &Code, auth_owner: &str, spec: &super::Spec) -> 
         Signin::Missing => Signin::Missing,
         Signin::Expired => Signin::Expired,
     })
-}
-
-/// The login kept for `auth_owner`'s authorization, when one is kept (its tokens aren't opened).
-pub(crate) fn login_of(code: &Code, auth_owner: &str) -> Result<Option<String>> {
-    Ok(stored(code, auth_owner)?.map(|s| s.login))
 }

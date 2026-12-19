@@ -8,7 +8,7 @@
 //! People are named by their roll code owner (`own_…`) in these tables, as everywhere in roll
 //! code, and by that owner's name in the API.
 
-mod access;
+pub(crate) mod access;
 pub(crate) mod api;
 pub(crate) mod authority;
 pub(crate) mod comments;
@@ -18,6 +18,7 @@ pub(crate) mod exchanges;
 pub(crate) mod gateway;
 pub(crate) mod github;
 pub(crate) mod goals;
+pub(crate) mod home_update;
 pub(crate) mod inbox;
 pub(crate) mod limits;
 pub(crate) mod manage;
@@ -376,7 +377,8 @@ pub(crate) const COLUMNS: &[(&str, &str, &str)] = &[
     ("bot_schedules", "seen_head", "TEXT"),
     // The lead a bot reports to (§5.11): a bot of the same owner that leads, or none.
     ("bots", "reports_to", "TEXT"),
-    // Older bots used explicit grants, including deliberately empty lists. Keep them selected.
+    // Selected repositories (0) or Full access (1). Bots nobody narrowed took Full access
+    // (`access::full_by_default`).
     ("bots", "full_access", "INTEGER NOT NULL DEFAULT 0"),
     // What a goal's person was last told of each issue (§5.11): `{work_id: "done" | "stuck"}`.
     ("bot_goals", "told", "TEXT NOT NULL DEFAULT '{}'"),
@@ -392,10 +394,16 @@ pub(crate) const COLUMNS: &[(&str, &str, &str)] = &[
     ("bot_schedules", "repo_id", "TEXT"),
     ("bot_schedules", "standing", "TEXT NOT NULL DEFAULT '[]'"),
     ("bot_turns", "routine", "TEXT"),
-    // The standing approvals' rules a turn's platform grant was given as it started (§5.12): a
-    // grant narrowed later (it read outside text) keeps exactly these.
-    ("bot_platform_grants", "standing", "TEXT"),
-    // Whether it may use its person's GitHub sign-in to find and import repositories (§4.6).
+    // A routine an untrusted turn changed (§5.12): paused, its standing approvals off, until its
+    // person confirms it in their session; what made it so.
+    ("bot_schedules", "untrusted", "INTEGER NOT NULL DEFAULT 0"),
+    ("bot_schedules", "untrusted_what", "TEXT"),
+    // A routine's revision: every change compares it and swaps.
+    ("bot_schedules", "rev", "INTEGER NOT NULL DEFAULT 0"),
+    // What a declined card asked (its title is its person's): `{note, what}`, shown only while
+    // the note is still that decline's, and only to whom `waiting` is.
+    ("bot_schedules", "declined", "TEXT"),
+    // Whether it may use its owner's GitHub connection to find and import repositories (§4.6).
     ("bots", "github_signin", "INTEGER NOT NULL DEFAULT 1"),
     // The repo a chat turn works in, when roll queued it for one (an import's next turn, §4.6).
     ("bot_turns", "repo_id", "TEXT"),
@@ -443,7 +451,7 @@ pub struct BotRow {
     pub reports_to: Option<String>,
     /// Full access follows current rights, including on repositories added later.
     pub full_access: bool,
-    /// It may use its person's GitHub sign-in (§4.6): list what it reaches, import from it.
+    /// It may use its owner's GitHub connection (§4.6): list what it reaches, import from it.
     pub github_signin: bool,
 }
 
@@ -553,6 +561,43 @@ pub(crate) fn bot_by_id(db: &code_sql::Db, id: &str) -> code_sql::Result<Option<
     db.query_row(&format!("SELECT {BOT_COLS} FROM bots WHERE id = ?"), [id], bot_row).optional()
 }
 
+/// Whether turn `turn` speaks for its person (docs/code/bots.md, "Its own sandbox"), from its row
+/// now: attended, in that person's chat, and holding nothing untrusted (`bot_turns.untrusted`,
+/// written before its token is minted; unknown counts as untrusted). An unattended turn, a
+/// mention, a check's or an outside issue's is not.
+pub(crate) fn trusted_turn(code: &Code, turn: &str) -> code_sql::Result<bool> {
+    let trusted: Option<bool> = code
+        .db
+        .sql()
+        .query_row(
+            "SELECT t.attended = 1 AND COALESCE(t.untrusted, 1) = 0 AND s.subject_kind = 'chat' FROM bot_turns t JOIN bot_sessions s ON s.id = t.session_id WHERE t.id = ?",
+            [turn],
+            |r| r.get(0),
+        )
+        .optional()?;
+    Ok(trusted.unwrap_or(false))
+}
+
+/// Whether machine `m` is bot `bot_id`'s own sandbox (docs/code/bots.md, "Its own sandbox"), read
+/// from roll's records now, never from what a daemon says: the bot's home is a sandbox its turns
+/// made (`turn::home` keeps its sandbox id; no route sets it), that sandbox is the bot's owner's,
+/// live and running as `m`, and no other bot of the owner has `m` as its home. Its trusted turns'
+/// threads there run in `full_access` (`agents::policy::full_access`).
+pub(crate) fn own_sandbox(code: &Code, bot_id: &str, m: &crate::agents::store::MachineRow) -> code_sql::Result<bool> {
+    let Some(bot) = bot_by_id(code.db.sql(), bot_id)? else { return Ok(false) };
+    let Some(made) = parse_json(&bot.home, Value::Null)["sandbox"].as_str().map(str::to_string) else { return Ok(false) };
+    let sandbox = crate::agents::sandbox::store::by_machine(code.db.sql(), &m.id)?;
+    if m.revoked || m.owner_id != bot.owner_id || !sandbox.is_some_and(|s| s.id == made && s.owner_id == bot.owner_id) {
+        return Ok(false);
+    }
+    let others: Vec<String> = code.db.sql().query("SELECT home FROM bots WHERE owner_id = ? AND id <> ?", params![bot.owner_id, bot.id], |r| r.get(0))?;
+    let names_m = |h: &String| {
+        let h = parse_json(h, Value::Null);
+        h["machine"] == m.id.as_str() || h["kind"] == "machine" && h["id"] == m.id.as_str()
+    };
+    Ok(!others.iter().any(names_m))
+}
+
 /// One row of `bot_audit`, inside a write.
 pub(crate) fn audit(c: &Conn<'_>, owner_id: &str, bot_id: Option<&str>, actor: &str, action: &str, detail: &Value) -> code_sql::Result<()> {
     c.execute("INSERT INTO bot_audit (owner_id, bot_id, actor, action, detail, at) VALUES (?, ?, ?, ?, ?, ?)", params![owner_id, bot_id, actor, action, detail.to_string(), now()])?;
@@ -602,10 +647,10 @@ impl Code {
             }
         };
         let owner_user = bot.owner_user.clone();
-        let principal_caller = principal.as_deref().map(|p| self.person_caller(p)).transpose()?.flatten();
+        let principal_caller = principal.as_deref().map(|p| self.bot_person(p)).transpose()?.flatten();
         let person_caller = match (&owner_user, &principal) {
             (Some(u), Some(p)) if u == p => principal_caller.clone(),
-            (Some(u), _) => Some(self.person_caller(u)?.ok_or_else(bot_deleted)?),
+            (Some(u), _) => Some(self.bot_person(u)?.ok_or_else(bot_deleted)?),
             (None, _) => None,
         };
         // The operator (`roll`, an open daemon's caller) has every right: nothing to cap by.
@@ -638,11 +683,21 @@ impl Code {
     /// A person as a caller of their own (`own_…`, a user owner), with what they reach of their
     /// orgs now: `None` when there's no such person.
     pub(crate) fn person_caller(&self, owner_id: &str) -> Result<Option<Caller>> {
+        self.person_with(owner_id, Self::orgs_of_owner)
+    }
+
+    /// [`Code::person_caller`] as a bot's rights cap it (§4.1): roll's admin also owns roll's own
+    /// orgs ([`Code::bot_orgs_of_owner`]). Only a bot's repo access reads it.
+    pub(crate) fn bot_person(&self, owner_id: &str) -> Result<Option<Caller>> {
+        self.person_with(owner_id, Self::bot_orgs_of_owner)
+    }
+
+    fn person_with(&self, owner_id: &str, orgs_of: fn(&Self, &str) -> Result<crate::Orgs>) -> Result<Option<Caller>> {
         let Some(o) = self.db.owner_by_id(owner_id)? else { return Ok(None) };
         if o.kind != OwnerKind::User {
             return Ok(None);
         }
-        let orgs = self.orgs_of_owner(&o.id)?;
+        let orgs = orgs_of(self, &o.id)?;
         Ok(Some(Caller::Owner { id: o.id, name: o.name, token: crate::SESSION_TOKEN_NAME.into(), orgs, bot: None }))
     }
 
@@ -713,6 +768,19 @@ impl Code {
 
 /// Who the operator is in a bot's records (`created_by`, a session's `started_by`).
 pub(crate) const OPERATOR: &str = "roll";
+
+/// The person a request by `caller` acts as with bots (docs/code/bots.md §5.14): whose chat it
+/// is, whose turn, whose card answer, whose profile. A person's own owner; for `Caller::Admin`, a
+/// signed-in admin's own owner when their session decided the caller (`mcp_flow::admin_person`),
+/// else the operator (`roll`: its own token, a scoped operator token, an admin with no owner).
+/// `None` for a bot, an app or anyone else. Reads and writes resolve it the same way.
+pub(crate) fn acting_person(caller: &crate::Caller) -> Option<String> {
+    match caller {
+        crate::Caller::Owner { id, bot: None, .. } => Some(id.clone()),
+        crate::Caller::Admin => Some(crate::mcp_flow::admin_person().unwrap_or_else(|| OPERATOR.to_string())),
+        _ => None,
+    }
+}
 
 /// The turn states that haven't ended: a session with one is busy.
 pub(crate) const ACTIVE_TURNS: &str = "'queued', 'dispatching', 'running', 'waiting', 'held', 'stopping'";

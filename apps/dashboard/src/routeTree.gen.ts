@@ -80,8 +80,7 @@ import { Route as DashboardRedisIndexRouteImport } from './routes/dashboard/redi
 import { Route as DashboardRedisIdRouteImport } from './routes/dashboard/redis/$id'
 import { Route as DashboardSearchIndexRouteImport } from './routes/dashboard/search/index'
 import { Route as DashboardSearchIdRouteImport } from './routes/dashboard/search/$id'
-import { Route as DashboardSettingsBillingRouteImport } from './routes/dashboard/settings/billing'
-import { Route as DashboardSettingsProfileRouteImport } from './routes/dashboard/settings/profile'
+import { Route as DashboardSettingsPageRouteImport } from './routes/dashboard/settings/$page'
 import { Route as DashboardStorageIndexRouteImport } from './routes/dashboard/storage/index'
 import { Route as DashboardStorageBucketRouteImport } from './routes/dashboard/storage/$bucket'
 import { Route as PackagesOwnerSplatRouteImport } from './routes/packages/$owner/$'
@@ -94,6 +93,7 @@ import { Route as OwnerRepoCommitsIndexRouteImport } from './routes/$owner/$repo
 import { Route as OwnerRepoCommitsRevRouteImport } from './routes/$owner/$repo/commits/$rev'
 import { Route as OwnerRepoCompareSplatRouteImport } from './routes/$owner/$repo/compare/$'
 import { Route as OwnerRepoInfoRefsRouteImport } from './routes/$owner/$repo/info/refs'
+import { Route as OwnerRepoMilestonesSplatRouteImport } from './routes/$owner/$repo/milestones/$'
 import { Route as OwnerRepoReleasesSplatRouteImport } from './routes/$owner/$repo/releases/$'
 import { Route as OwnerRepoWorkIndexRouteImport } from './routes/$owner/$repo/work/index'
 import { Route as OwnerRepoWorkNumberRouteImport } from './routes/$owner/$repo/work/$number'
@@ -480,18 +480,11 @@ const DashboardSearchIdRoute = DashboardSearchIdRouteImport.update({
   path: '/dashboard/search/$id',
   getParentRoute: () => rootRouteImport,
 } as any)
-const DashboardSettingsBillingRoute =
-  DashboardSettingsBillingRouteImport.update({
-    id: '/dashboard/settings/billing',
-    path: '/dashboard/settings/billing',
-    getParentRoute: () => rootRouteImport,
-  } as any)
-const DashboardSettingsProfileRoute =
-  DashboardSettingsProfileRouteImport.update({
-    id: '/dashboard/settings/profile',
-    path: '/dashboard/settings/profile',
-    getParentRoute: () => rootRouteImport,
-  } as any)
+const DashboardSettingsPageRoute = DashboardSettingsPageRouteImport.update({
+  id: '/dashboard/settings/$page',
+  path: '/dashboard/settings/$page',
+  getParentRoute: () => rootRouteImport,
+} as any)
 const DashboardStorageIndexRoute = DashboardStorageIndexRouteImport.update({
   id: '/dashboard/storage/',
   path: '/dashboard/storage/',
@@ -552,6 +545,12 @@ const OwnerRepoInfoRefsRoute = OwnerRepoInfoRefsRouteImport.update({
   path: '/info/refs',
   getParentRoute: () => OwnerRepoRouteRoute,
 } as any)
+const OwnerRepoMilestonesSplatRoute =
+  OwnerRepoMilestonesSplatRouteImport.update({
+    id: '/milestones/$',
+    path: '/milestones/$',
+    getParentRoute: () => OwnerRepoRouteRoute,
+  } as any)
 const OwnerRepoReleasesSplatRoute = OwnerRepoReleasesSplatRouteImport.update({
   id: '/releases/$',
   path: '/releases/$',
@@ -760,8 +759,7 @@ export interface FileRoutesByFullPath {
   '/dashboard/queues/vhosts': typeof DashboardQueuesVhostsRoute
   '/dashboard/redis/$id': typeof DashboardRedisIdRoute
   '/dashboard/search/$id': typeof DashboardSearchIdRoute
-  '/dashboard/settings/billing': typeof DashboardSettingsBillingRoute
-  '/dashboard/settings/profile': typeof DashboardSettingsProfileRoute
+  '/dashboard/settings/$page': typeof DashboardSettingsPageRoute
   '/dashboard/storage/$bucket': typeof DashboardStorageBucketRoute
   '/packages/$owner/$': typeof PackagesOwnerSplatRoute
   '/$owner/$repo/': typeof OwnerRepoIndexRoute
@@ -781,6 +779,7 @@ export interface FileRoutesByFullPath {
   '/$owner/$repo/commits/$rev': typeof OwnerRepoCommitsRevRoute
   '/$owner/$repo/compare/$': typeof OwnerRepoCompareSplatRoute
   '/$owner/$repo/info/refs': typeof OwnerRepoInfoRefsRoute
+  '/$owner/$repo/milestones/$': typeof OwnerRepoMilestonesSplatRoute
   '/$owner/$repo/releases/$': typeof OwnerRepoReleasesSplatRoute
   '/$owner/$repo/work/$number': typeof OwnerRepoWorkNumberRouteWithChildren
   '/agents/s/$id/opengraph-image': typeof AgentsSIdOpengraphImageRoute
@@ -872,8 +871,7 @@ export interface FileRoutesByTo {
   '/dashboard/queues/vhosts': typeof DashboardQueuesVhostsRoute
   '/dashboard/redis/$id': typeof DashboardRedisIdRoute
   '/dashboard/search/$id': typeof DashboardSearchIdRoute
-  '/dashboard/settings/billing': typeof DashboardSettingsBillingRoute
-  '/dashboard/settings/profile': typeof DashboardSettingsProfileRoute
+  '/dashboard/settings/$page': typeof DashboardSettingsPageRoute
   '/dashboard/storage/$bucket': typeof DashboardStorageBucketRoute
   '/packages/$owner/$': typeof PackagesOwnerSplatRoute
   '/$owner/$repo': typeof OwnerRepoIndexRoute
@@ -893,6 +891,7 @@ export interface FileRoutesByTo {
   '/$owner/$repo/commits/$rev': typeof OwnerRepoCommitsRevRoute
   '/$owner/$repo/compare/$': typeof OwnerRepoCompareSplatRoute
   '/$owner/$repo/info/refs': typeof OwnerRepoInfoRefsRoute
+  '/$owner/$repo/milestones/$': typeof OwnerRepoMilestonesSplatRoute
   '/$owner/$repo/releases/$': typeof OwnerRepoReleasesSplatRoute
   '/$owner/$repo/work/$number': typeof OwnerRepoWorkNumberRouteWithChildren
   '/agents/s/$id/opengraph-image': typeof AgentsSIdOpengraphImageRoute
@@ -986,8 +985,7 @@ export interface FileRoutesById {
   '/dashboard/queues/vhosts': typeof DashboardQueuesVhostsRoute
   '/dashboard/redis/$id': typeof DashboardRedisIdRoute
   '/dashboard/search/$id': typeof DashboardSearchIdRoute
-  '/dashboard/settings/billing': typeof DashboardSettingsBillingRoute
-  '/dashboard/settings/profile': typeof DashboardSettingsProfileRoute
+  '/dashboard/settings/$page': typeof DashboardSettingsPageRoute
   '/dashboard/storage/$bucket': typeof DashboardStorageBucketRoute
   '/packages/$owner/$': typeof PackagesOwnerSplatRoute
   '/$owner/$repo/': typeof OwnerRepoIndexRoute
@@ -1007,6 +1005,7 @@ export interface FileRoutesById {
   '/$owner/$repo/commits/$rev': typeof OwnerRepoCommitsRevRoute
   '/$owner/$repo/compare/$': typeof OwnerRepoCompareSplatRoute
   '/$owner/$repo/info/refs': typeof OwnerRepoInfoRefsRoute
+  '/$owner/$repo/milestones/$': typeof OwnerRepoMilestonesSplatRoute
   '/$owner/$repo/releases/$': typeof OwnerRepoReleasesSplatRoute
   '/$owner/$repo/work/$number': typeof OwnerRepoWorkNumberRouteWithChildren
   '/agents/s/$id/opengraph-image': typeof AgentsSIdOpengraphImageRoute
@@ -1101,8 +1100,7 @@ export interface FileRouteTypes {
     | '/dashboard/queues/vhosts'
     | '/dashboard/redis/$id'
     | '/dashboard/search/$id'
-    | '/dashboard/settings/billing'
-    | '/dashboard/settings/profile'
+    | '/dashboard/settings/$page'
     | '/dashboard/storage/$bucket'
     | '/packages/$owner/$'
     | '/$owner/$repo/'
@@ -1122,6 +1120,7 @@ export interface FileRouteTypes {
     | '/$owner/$repo/commits/$rev'
     | '/$owner/$repo/compare/$'
     | '/$owner/$repo/info/refs'
+    | '/$owner/$repo/milestones/$'
     | '/$owner/$repo/releases/$'
     | '/$owner/$repo/work/$number'
     | '/agents/s/$id/opengraph-image'
@@ -1213,8 +1212,7 @@ export interface FileRouteTypes {
     | '/dashboard/queues/vhosts'
     | '/dashboard/redis/$id'
     | '/dashboard/search/$id'
-    | '/dashboard/settings/billing'
-    | '/dashboard/settings/profile'
+    | '/dashboard/settings/$page'
     | '/dashboard/storage/$bucket'
     | '/packages/$owner/$'
     | '/$owner/$repo'
@@ -1234,6 +1232,7 @@ export interface FileRouteTypes {
     | '/$owner/$repo/commits/$rev'
     | '/$owner/$repo/compare/$'
     | '/$owner/$repo/info/refs'
+    | '/$owner/$repo/milestones/$'
     | '/$owner/$repo/releases/$'
     | '/$owner/$repo/work/$number'
     | '/agents/s/$id/opengraph-image'
@@ -1326,8 +1325,7 @@ export interface FileRouteTypes {
     | '/dashboard/queues/vhosts'
     | '/dashboard/redis/$id'
     | '/dashboard/search/$id'
-    | '/dashboard/settings/billing'
-    | '/dashboard/settings/profile'
+    | '/dashboard/settings/$page'
     | '/dashboard/storage/$bucket'
     | '/packages/$owner/$'
     | '/$owner/$repo/'
@@ -1347,6 +1345,7 @@ export interface FileRouteTypes {
     | '/$owner/$repo/commits/$rev'
     | '/$owner/$repo/compare/$'
     | '/$owner/$repo/info/refs'
+    | '/$owner/$repo/milestones/$'
     | '/$owner/$repo/releases/$'
     | '/$owner/$repo/work/$number'
     | '/agents/s/$id/opengraph-image'
@@ -1432,8 +1431,7 @@ export interface RootRouteChildren {
   DashboardQueuesVhostsRoute: typeof DashboardQueuesVhostsRoute
   DashboardRedisIdRoute: typeof DashboardRedisIdRoute
   DashboardSearchIdRoute: typeof DashboardSearchIdRoute
-  DashboardSettingsBillingRoute: typeof DashboardSettingsBillingRoute
-  DashboardSettingsProfileRoute: typeof DashboardSettingsProfileRoute
+  DashboardSettingsPageRoute: typeof DashboardSettingsPageRoute
   DashboardStorageBucketRoute: typeof DashboardStorageBucketRoute
   PackagesOwnerSplatRoute: typeof PackagesOwnerSplatRoute
   OwnerAtChar123handleChar125IndexRoute: typeof OwnerAtChar123handleChar125IndexRoute
@@ -1961,18 +1959,11 @@ declare module '@tanstack/react-router' {
       preLoaderRoute: typeof DashboardSearchIdRouteImport
       parentRoute: typeof rootRouteImport
     }
-    '/dashboard/settings/billing': {
-      id: '/dashboard/settings/billing'
-      path: '/dashboard/settings/billing'
-      fullPath: '/dashboard/settings/billing'
-      preLoaderRoute: typeof DashboardSettingsBillingRouteImport
-      parentRoute: typeof rootRouteImport
-    }
-    '/dashboard/settings/profile': {
-      id: '/dashboard/settings/profile'
-      path: '/dashboard/settings/profile'
-      fullPath: '/dashboard/settings/profile'
-      preLoaderRoute: typeof DashboardSettingsProfileRouteImport
+    '/dashboard/settings/$page': {
+      id: '/dashboard/settings/$page'
+      path: '/dashboard/settings/$page'
+      fullPath: '/dashboard/settings/$page'
+      preLoaderRoute: typeof DashboardSettingsPageRouteImport
       parentRoute: typeof rootRouteImport
     }
     '/dashboard/storage/': {
@@ -2057,6 +2048,13 @@ declare module '@tanstack/react-router' {
       path: '/info/refs'
       fullPath: '/$owner/$repo/info/refs'
       preLoaderRoute: typeof OwnerRepoInfoRefsRouteImport
+      parentRoute: typeof OwnerRepoRouteRoute
+    }
+    '/$owner/$repo/milestones/$': {
+      id: '/$owner/$repo/milestones/$'
+      path: '/milestones/$'
+      fullPath: '/$owner/$repo/milestones/$'
+      preLoaderRoute: typeof OwnerRepoMilestonesSplatRouteImport
       parentRoute: typeof OwnerRepoRouteRoute
     }
     '/$owner/$repo/releases/$': {
@@ -2287,6 +2285,7 @@ interface OwnerRepoRouteRouteChildren {
   OwnerRepoCommitsRevRoute: typeof OwnerRepoCommitsRevRoute
   OwnerRepoCompareSplatRoute: typeof OwnerRepoCompareSplatRoute
   OwnerRepoInfoRefsRoute: typeof OwnerRepoInfoRefsRoute
+  OwnerRepoMilestonesSplatRoute: typeof OwnerRepoMilestonesSplatRoute
   OwnerRepoReleasesSplatRoute: typeof OwnerRepoReleasesSplatRoute
   OwnerRepoWorkNumberRoute: typeof OwnerRepoWorkNumberRouteWithChildren
   OwnerRepoChangesIndexRoute: typeof OwnerRepoChangesIndexRoute
@@ -2314,6 +2313,7 @@ const OwnerRepoRouteRouteChildren: OwnerRepoRouteRouteChildren = {
   OwnerRepoCommitsRevRoute: OwnerRepoCommitsRevRoute,
   OwnerRepoCompareSplatRoute: OwnerRepoCompareSplatRoute,
   OwnerRepoInfoRefsRoute: OwnerRepoInfoRefsRoute,
+  OwnerRepoMilestonesSplatRoute: OwnerRepoMilestonesSplatRoute,
   OwnerRepoReleasesSplatRoute: OwnerRepoReleasesSplatRoute,
   OwnerRepoWorkNumberRoute: OwnerRepoWorkNumberRouteWithChildren,
   OwnerRepoChangesIndexRoute: OwnerRepoChangesIndexRoute,
@@ -2400,8 +2400,7 @@ const rootRouteChildren: RootRouteChildren = {
   DashboardQueuesVhostsRoute: DashboardQueuesVhostsRoute,
   DashboardRedisIdRoute: DashboardRedisIdRoute,
   DashboardSearchIdRoute: DashboardSearchIdRoute,
-  DashboardSettingsBillingRoute: DashboardSettingsBillingRoute,
-  DashboardSettingsProfileRoute: DashboardSettingsProfileRoute,
+  DashboardSettingsPageRoute: DashboardSettingsPageRoute,
   DashboardStorageBucketRoute: DashboardStorageBucketRoute,
   PackagesOwnerSplatRoute: PackagesOwnerSplatRoute,
   OwnerAtChar123handleChar125IndexRoute: OwnerAtChar123handleChar125IndexRoute,

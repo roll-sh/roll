@@ -202,6 +202,8 @@ pub(crate) async fn approved(code: &Arc<Code>, caller: &Caller, data: &Value) ->
         Some("delete") => super::api::remove(State(code.clone()), caller.clone(), path).await.map(|_| ()),
         Some("access") => super::api::set_access(State(code.clone()), caller.clone(), path, crate::api::Body(data["body"].clone())).await.map(|_| ()),
         Some("can_lead") => super::api::edit(State(code.clone()), caller.clone(), path, crate::api::Body(data["body"].clone())).await.map(|_| ()),
+        // A routine's approvals in advance, or confirming it after outside text (§5.12).
+        Some(a @ ("routine.standing" | "routine.confirm")) => super::schedules::card_approved(code, caller, &bot, a, &data["body"]).await,
         _ => Ok(()),
     }
 }
@@ -234,8 +236,8 @@ pub(crate) fn actions_of(code: &Code, turn: &str) -> Vec<Value> {
             [turn],
             |r| {
                 let kind: String = r.get(1)?;
-                // A resource the platform made undoes only where its product has a delete route.
-                let undoable = UNDOABLE.contains(&kind.as_str()) && (kind != "resource.created" || parse_json(&r.get::<_, String>(7)?, json!({}))["delete"].is_string());
+                // A resource the platform made undoes only while it can be (super::platform::undoable).
+                let undoable = UNDOABLE.contains(&kind.as_str()) && (kind != "resource.created" || super::platform::undoable(code, r.get(4)?, &parse_json(&r.get::<_, String>(7)?, json!({}))));
                 Ok(json!({
                     "id": r.get::<_, String>(0)?, "undoable": undoable, "kind": kind, "target": r.get::<_, String>(2)?, "text": r.get::<_, String>(3)?,
                     "at": r.get::<_, i64>(4)?, "undone_at": r.get::<_, Option<i64>>(5)?, "link": r.get::<_, Option<String>>(6)?,
@@ -265,15 +267,15 @@ pub(crate) async fn undo(State(code): S, caller: Caller, via: crate::api::Via, P
     let o = member_owner(&code, &caller, &owner)?;
     let bot = bot_or_404(&code, &o, &handle)?;
     let not_found = || Error::NotFound(format!("action {id}"));
-    let row: (String, String, String, String, Option<i64>, String) = code
+    let row: (String, String, String, String, Option<i64>, String, i64) = code
         .db
         .sql()
-        .query_row("SELECT kind, target, undo, principal, undone_at, turn_id FROM bot_actions WHERE id = ? AND bot_id = ?", params![id, bot.id], |r| {
-            Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?))
+        .query_row("SELECT kind, target, undo, principal, undone_at, turn_id, at FROM bot_actions WHERE id = ? AND bot_id = ?", params![id, bot.id], |r| {
+            Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?, r.get::<_, i64>(6)?))
         })
         .optional()?
         .ok_or_else(not_found)?;
-    let (kind, target, undo, principal, undone_at, turn) = row;
+    let (kind, target, undo, principal, undone_at, turn, made_at) = row;
     let me = code.bot_actor(&caller);
     // The person's profile is theirs alone: no admin of the bot's owner undoes it (§7.9).
     let theirs = kind.starts_with("profile.");
@@ -318,7 +320,7 @@ pub(crate) async fn undo(State(code): S, caller: Caller, via: crate::api::Via, P
         }
         "routine.created" | "routine.updated" | "routine.approved" => super::schedules::undo(&code, &kind, &target, &undo)?,
         // What the bot made on roll's platform (§5.14): the person's own delete, as them.
-        "resource.created" => super::platform::undo(&code, &me, &undo).await?,
+        "resource.created" => super::platform::undo(&code, &me, made_at, &undo).await?,
         "profile.saved" | "profile.forgotten" => super::profile::undo(&code, &principal, &kind, &target)?,
         _ => {}
     }

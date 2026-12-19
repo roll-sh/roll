@@ -66,6 +66,7 @@ PUT /v1/previews/projects/{project}/settings replay_login   signs replays in to 
 PUT /v1/previews/projects/{project}/settings rehearse_when_queued  runs the project's release with its secrets on fresh branches of production's data: a person's
 PUT /v1/previews/projects/{project}/settings env_for        per-branch variable values, API keys among them: a person's (as env)
 PUT /v1/previews/projects/{project}/settings oidc_audiences which clouds a preview's code gets roll's word for (a cloud session): a person's, as egress
+PUT /v1/previews/projects/{project}/settings database       where previews' database comes from (branches of a Neon project's production rows) and which roll secrets key roll reads, as its writer, to make them: a person's (the rules form)
 PUT /v1/previews/projects/{project}/settings egress         what previews' code may reach outside roll: a person's
 PUT /v1/previews/projects/{project}/settings egress_hosts   hosts outside roll previews' code may reach: a person's
 PUT /v1/previews/projects/{project}/settings egress_forks   what a fork's preview may reach: a person's
@@ -92,3 +93,5 @@ POST /v1/access/check agent                                                     
 POST /v1/search/clusters expires_at                    only null, which keeps a reset's undo copy: a new cluster has no expiry to keep (search_update_cluster takes it)
 POST /v1/search/clusters reindex_whitelist             outside hosts the cluster's reindex may fetch from roll's network: a person's call, or the migration's, which adds the one host it reached (search_update_cluster doesn't take it either)
 PATCH /v1/search/clusters/{id} reindex_whitelist       outside hosts the cluster's reindex may fetch from roll's network: a person's call, or the migration's, which adds the one host it reached
+POST /v1/apps/services/{id}/environments/{env}/deploys expect_vars                 roll's gate sets it for a service's own deploy (docs/mcp.md, "A service's own deploy"); an agent sending it only narrows
+POST /v1/apps/services/{id}/environments/{env}/redeploy expect_vars                roll's gate sets it for a service's own deploy (docs/mcp.md, "A service's own deploy"); an agent sending it only narrows

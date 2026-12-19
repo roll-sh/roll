@@ -102,7 +102,7 @@ export const PAGES: { label: string; href: string; kind?: ResourceKind; also?: s
   { label: "Agents", href: "/dashboard/agents" },
   { label: "Account", href: "/dashboard/account", also: "profile passkeys sessions two-factor 2fa security email" },
   { label: "Billing", href: "/dashboard/settings/billing", also: "plan spend cap invoices payment subscription" },
-  { label: "Your profile", href: "/dashboard/settings/profile", also: "preferences notes what my bots remember forget personal secrets" },
+  { label: "Your profile", href: "/dashboard/settings/profile", also: "preferences notes what my bots remember forget secrets" },
   { label: "Invites", href: "/dashboard/invites", also: "invitations join" },
   { label: "New organisation", href: "/dashboard/orgs/new", also: "org team create" },
   { label: "People", href: "/dashboard/people", also: "users accounts invite admins" },

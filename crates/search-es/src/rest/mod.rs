@@ -449,6 +449,8 @@ struct Negotiated {
     accept: Option<MediaType>,
     content: Option<MediaType>,
     compat: Option<u8>,
+    /// The `format` parameter, when it names a content type: an error is answered in it too.
+    format: Option<XContentType>,
 }
 
 fn negotiate(req: &EsRequest) -> Result<Negotiated, EsError> {
@@ -511,7 +513,8 @@ fn negotiate(req: &EsRequest) -> Result<Negotiated, EsError> {
         }
     }
     let compat = av.or(if has_content { cv } else { None });
-    Ok(Negotiated { accept, content, compat })
+    let format = req.uri.split_once('?').and_then(|(_, q)| parse_query(q).into_iter().find(|(k, _)| k == "format")).and_then(|(_, f)| XContentType::from_format(&f));
+    Ok(Negotiated { accept, content, compat, format })
 }
 
 /// Parses `a=1&b=x%20y` leniently (malformed escapes kept), for rendering errors.
@@ -738,13 +741,22 @@ async fn handle_inner(cluster: &Cluster, req: &EsRequest, admitted: Option<Admit
             // doesn't read.
             } else if !req.body.is_empty() && cluster.dialect != Dialect::OpenSearch && ctx.api.spec_in(cluster.dialect).body == BodySpec::None && !body_ignorable(ctx.api) {
                 Err(EsError::illegal_argument(format!("request [{} {}] does not support having a body", method, path)))
-            } else if let Err(e) = crate::xpack::security::authorize(&ctx).map(|narrowed| {
-                // Wildcards the security layer expanded to the user's authorized indices.
-                if let Some(index) = narrowed {
+            } else if let Err(e) = {
+                // A loopback remote's expressions, for an API that reads them as the local
+                // request they are: authorized below as that request.
+                if let Some(index) = crate::remote::loopback_as_local(&ctx) {
                     ctx.route.params.retain(|(n, _)| *n != "index");
                     ctx.route.params.push(("index", index));
                 }
-            }) {
+                let authorized = crate::xpack::security::authorize(&ctx).map(|narrowed| {
+                    // Wildcards the security layer expanded to the user's authorized indices.
+                    if let Some(index) = narrowed {
+                        ctx.route.params.retain(|(n, _)| *n != "index");
+                        ctx.route.params.push(("index", index));
+                    }
+                });
+                authorized.and_then(|()| crate::remote::refuse_link_beside_loopback(&ctx))
+            } {
                 Err(e)
             } else {
                 if let Some(a) = &audit {
@@ -1092,6 +1104,9 @@ fn response_type(ctx_format: Option<&str>, neg: Option<&Negotiated>) -> XContent
         return t;
     }
     if let Some(n) = neg {
+        if let Some(t) = n.format {
+            return t;
+        }
         if let Some(t) = n.accept.as_ref().and_then(|a| a.xcontent()) {
             return t;
         }
@@ -1116,7 +1131,6 @@ fn render_error(e: &EsError, neg: Option<&Negotiated>, pretty: bool, trace: bool
         return EsResponse { status: e.status, headers, body: Bytes::from(text.clone()), head, stream: None };
     }
     let ty = response_type(None, neg);
-    let ty = if ty == XContentType::Smile { XContentType::Json } else { ty };
     let mut v = e.to_body_with(trace, dialect == Dialect::OpenSearch);
     if dialect == Dialect::OpenSearch {
         opensearch_error_order(&mut v);
@@ -1158,7 +1172,6 @@ fn render_reply(ctx: &Ctx, neg: &Negotiated, reply: Reply, pretty: bool, warning
         },
         Reply::Body(status, v) => {
             let ty = response_type(ctx.query("format"), Some(neg));
-            let ty = if ty == XContentType::Smile { XContentType::Json } else { ty };
             let v = match ctx.query("filter_path").map(FilterPath::parse) {
                 Some(Ok(Some(fp))) => {
                     // Filters look inside pre-rendered JSON (`json::raw`).

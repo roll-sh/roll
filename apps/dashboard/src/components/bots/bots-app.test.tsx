@@ -16,6 +16,8 @@ vi.mock("@/lib/workspace-store", async (orig) => ({
   ...(await orig()),
   useWorkspace: () => ({ status: "ready", projects: [{ id: "prj_shop", name: "shop", description: "", icon: null, created_at: T0, resources: [] }, { id: "prj_docs", name: "docs", description: "", icon: null, created_at: T0, resources: [] }], inventory: new Map(), kinds: new Set(), spend: new Map(), staged: {} }),
 }));
+// The viewer is the card's own person, the one who may answer it.
+vi.mock("@/lib/viewer", async (orig) => ({ ...(await orig()), useViewer: () => ({ status: "signed_in", user: null, handle: "ada", admin: false, info: null }) }));
 vi.mock("@/lib/bots-live", async (orig) => ({ ...(await orig()), useBotStream: (_: string[], on: typeof stream.on) => ((stream.on = on), true) }));
 
 const { InboxCard } = await import("./needs-you");
@@ -147,7 +149,7 @@ describe("Needs you", () => {
   it("never answers a card with its own buttons by a number key: 1 on a platform delete does nothing", async () => {
     const del = request({
       kind: "approval",
-      platform: { approval: "apr_1", tool: "redis_delete_database", product: "redis", action: "delete", resource: "rds_1" },
+      platform: { approval: "apr_1", tool: "redis_delete_database", product: "redis", action: "delete", resource: "rds_1", outside: false },
       title: "@rev asks to: delete redis rds_1 (DELETE /v1/redis/databases/{id}, tool redis_delete_database)",
       body: "delete redis rds_1 (DELETE /v1/redis/databases/{id}, tool redis_delete_database)",
       options: [{ id: "approve", label: "Approve", primary: true }, { id: "decline", label: "Decline", primary: false }],
@@ -158,6 +160,21 @@ describe("Needs you", () => {
     fireEvent.keyDown(card, { key: "1" });
     expect(bots.answer).not.toHaveBeenCalled();
     expect(screen.getByRole("button", { name: "Yes" })).toBeInTheDocument();
+  });
+
+  it("shows a platform card's answers only to its own person: anyone else sees whose yes it waits for", async () => {
+    const bobs = request({
+      kind: "approval",
+      for_user: "bob",
+      platform: { approval: "apr_2", tool: "redis_delete_database", product: "redis", action: "delete", resource: "rds_1", outside: false },
+      title: "@rev asks to: delete redis rds_1 (DELETE /v1/redis/databases/{id}, tool redis_delete_database)",
+      body: "delete redis rds_1 (DELETE /v1/redis/databases/{id}, tool redis_delete_database)",
+      options: [{ id: "approve", label: "Approve", primary: true }, { id: "decline", label: "Decline", primary: false }],
+    });
+    render(<InboxCard item={{ ...item(), request: bobs }} now={T0 + 60} onAnswered={vi.fn()} />);
+    expect(screen.getByText("Waits for @bob's yes")).toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: "Yes" })).toBeNull();
+    expect(screen.queryByRole("button", { name: "No" })).toBeNull();
   });
 
   it("answers a request with choices in words alone", async () => {

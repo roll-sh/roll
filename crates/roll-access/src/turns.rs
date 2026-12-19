@@ -12,12 +12,28 @@
 //! turn's roll code token marked the same). roll code ignores what isn't a turn's.
 
 use crate::store::{self, NewGrant};
+use roll_auth::scope::Action;
 use crate::{Access, Error, Result};
 use code_sql::{OptionalExtension, params};
 use std::sync::Arc;
 
 /// What [`Access::mint_turn`] makes a turn's grant's `created_by` start with.
 pub const CREATED_BY: &str = "bot:";
+
+/// Whether a grant is a bot's turn's (its `created_by`).
+pub fn is_turn(created_by: &str) -> bool {
+    created_by.starts_with(CREATED_BY)
+}
+
+/// What the flow guard holds of a turn's grant while it holds outside text, besides the policy's
+/// `flow_guard_acts`: every change, so words a turn just read never make, change, ship or remove
+/// anything without its person (an outsider's issue repointing staging's image and deploying it).
+/// Reading goes on.
+pub const FLOW_ACTS: crate::Actions = crate::Actions::of(&[Action::Write, Action::Deploy, Action::Admin, Action::Delete]);
+
+/// Routes a turn's grant asks its person about whatever its rules allow: making an org is a new
+/// owner and new billing, a person's own act.
+pub const ASKS: &[(&str, &str)] = &[("POST", "/v1/orgs")];
 
 /// A resource a grant's request made (a create route answered it).
 #[derive(Clone, Debug)]
@@ -26,6 +42,8 @@ pub struct Made {
     /// The catalogue's kind for it (`redis`, `project`, `service`, …).
     pub kind: String,
     pub id: String,
+    /// Its name, when the answer says one (a link may name it so).
+    pub name: Option<String>,
     /// The workspace project it was made in (the gate's decision), if any.
     pub project: Option<String>,
     /// The MCP tool that made it, when a tool did.
@@ -80,25 +98,68 @@ impl Access {
     }
 
     /// A bot's turn's grant: `new`'s rules until `until` (unix ms), its person's own (`user`, a
-    /// `usr_…`; `None`: the operator's turn), made for `bot` (its id). The person must be able to
-    /// sign in now. Its secret is returned this once.
-    pub async fn mint_turn(self: &Arc<Self>, new: NewGrant, until: i64, user: Option<&str>, bot: &str) -> Result<(store::Grant, String)> {
+    /// `usr_…`; `None`: the operator's turn), made for `bot` (its id), in the turn's space
+    /// (`space`: the workspace namespace its things go in, a person's `usr_…` or an org's `org_…`;
+    /// empty while the turn has no place yet; `None`: no limit), within the grant that asked the
+    /// turn (`within`: a person's token or connection; the gate weighs it, as it is then, against
+    /// every request: [`Store::asked_within`]; `None`: asked in person or by the operator). The
+    /// person must be able to sign in now, and the grant that asked must still work. Its secret is
+    /// returned this once.
+    pub async fn mint_turn(self: &Arc<Self>, new: NewGrant, until: i64, user: Option<&str>, bot: &str, space: Option<&str>, within: Option<&str>) -> Result<(store::Grant, String)> {
         // Roll's token policy and products' caps hold for it as for any grant.
         self.meets_policy(&new.rules, Some(until), None)?;
+        if let Some(w) = within {
+            let (a, w) = (self.clone(), w.to_string());
+            let asked = tokio::task::spawn_blocking(move || a.store.get(&w)).await.map_err(|e| Error::Internal(e.to_string()))?;
+            if !asked.is_ok_and(|g| g.live(code_sql::now_ms())) {
+                return Err(Error::Forbidden("the token that asked this turn has ended".into()));
+            }
+        }
         if let Some(u) = user {
             let people = self.people.get().cloned().ok_or_else(|| Error::Forbidden("no accounts here".into()))?;
             if people.person(u).await.map_err(Error::Internal)?.is_none() {
                 return Err(Error::Forbidden("the turn's person can't sign in".into()));
             }
         }
-        let (a, by, user) = (self.clone(), format!("{CREATED_BY}{bot}"), user.map(str::to_string));
-        tokio::task::spawn_blocking(move || a.store.create_turn(&new, until, &by, user.as_deref())).await.map_err(|e| Error::Internal(e.to_string()))?
+        let (a, by, user, space, within) = (self.clone(), format!("{CREATED_BY}{bot}"), user.map(str::to_string), space.map(str::to_string), within.map(str::to_string));
+        tokio::task::spawn_blocking(move || a.store.create_turn(&new, until, &by, user.as_deref(), space.as_deref(), within.as_deref())).await.map_err(|e| Error::Internal(e.to_string()))?
+    }
+
+    /// The other space a turn's grant's change lands in, when it does (its namespace; `""` for the
+    /// operator's): a resource none of whose projects is the turn's space's, a create in another
+    /// space's project, or a new project (`own_create`: the person's own) from a turn in an org's
+    /// space. `None`: its space, or a grant with no space, or nothing a project says (an unplaced
+    /// resource, a project roll can't find: the rules and the product decide). Blocking.
+    pub(crate) fn turn_crossing(&self, grant: &str, target: &roll_auth::scope::Target, user: Option<&str>, own_create: bool) -> Option<String> {
+        use roll_auth::scope::Target;
+        let space = self.store.turn_space(grant).ok().flatten()?;
+        let projects: Vec<String> = match target {
+            Target::Create { project: Some(p), .. } => vec![p.clone()],
+            Target::One(r) => r.project.iter().chain(&r.also_in).cloned().collect(),
+            _ => Vec::new(),
+        };
+        if projects.is_empty() {
+            return match user.filter(|_| own_create) {
+                Some(u) if u != space => Some(u.to_string()),
+                _ => None,
+            };
+        }
+        let ws = self.workspace.get()?;
+        let owners: Vec<String> = projects.iter().filter_map(|p| ws.get(roll_workspace::Scope::All, p).ok().map(|p| p.owner)).collect();
+        if owners.is_empty() || owners.contains(&space) {
+            return None;
+        }
+        owners.into_iter().next()
     }
 }
 
+/// What a crossing's approval summary starts with: `other space (<namespace>): …` (roll code
+/// shows its card as the placement card).
+pub const CROSSING: &str = "other space";
+
 impl store::Store {
     /// [`Access::mint_turn`]'s write: a workload grant with the turn's own end.
-    pub fn create_turn(&self, new: &NewGrant, until: i64, created_by: &str, user: Option<&str>) -> Result<(store::Grant, String)> {
+    pub fn create_turn(&self, new: &NewGrant, until: i64, created_by: &str, user: Option<&str>, space: Option<&str>, within: Option<&str>) -> Result<(store::Grant, String)> {
         store::check_name(&new.name)?;
         store::check_rules(&new.rules)?;
         let now = code_sql::now_ms();
@@ -110,14 +171,40 @@ impl store::Store {
         let rules = serde_json::to_string(&new.rules).map_err(|e| Error::Internal(e.to_string()))?;
         self.db.write(|c| {
             c.execute(
-                "INSERT INTO grants (id, name, kind, rules, expires_at, ip_allow, created_by, created_at, client_id, rate_per_minute, user_id, ask_otherwise) VALUES (?, ?, 'workload', ?, ?, '[]', ?, ?, NULL, NULL, ?, 0)",
-                params![id, new.name.trim(), rules, until, created_by, now, user],
+                "INSERT INTO grants (id, name, kind, rules, expires_at, ip_allow, created_by, created_at, client_id, rate_per_minute, user_id, ask_otherwise, space, asked_within) VALUES (?, ?, 'workload', ?, ?, '[]', ?, ?, NULL, NULL, ?, 0, ?, ?)",
+                params![id, new.name.trim(), rules, until, created_by, now, user, space, within],
             )?;
             store::name_rules(c, &id)?;
-            c.execute("INSERT INTO grant_secrets (hash, grant_id, kind, expires_at, created_at) VALUES (?, ?, 'token', ?, ?)", params![crate::hash(&token), id, until, now])?;
+            // roll's MCP server's only (RFC 8707's audience): its secret on the API directly is a 401,
+            // so every call goes through the server's guards (the flow guard among them).
+            c.execute(
+                "INSERT INTO grant_secrets (hash, grant_id, kind, expires_at, created_at, audience) VALUES (?, ?, 'token', ?, ?, ?)",
+                params![crate::hash(&token), id, until, now, store::AUDIENCE_MCP],
+            )?;
             Ok::<_, Error>(())
         })?;
         Ok((self.get(&id)?, token))
+    }
+
+    /// A turn's grant's space ([`Access::mint_turn`]): `None` for any other grant, or one with no
+    /// limit.
+    /// The grant a turn's grant `id` was asked within, as it is now (revoked or expired too: the
+    /// gate refuses then). `None`: not a turn's grant, or asked in person or by the operator.
+    pub fn asked_within(&self, id: &str) -> Result<Option<store::Grant>> {
+        let within: Option<String> = self.db.read(|c| c.query_row("SELECT asked_within FROM grants WHERE id = ? AND created_by LIKE 'bot:%'", [id], |r| r.get::<_, Option<String>>(0)).optional())?.flatten();
+        match within {
+            None => Ok(None),
+            Some(w) => match self.get(&w) {
+                Ok(g) => Ok(Some(g)),
+                // Gone altogether: as ended.
+                Err(Error::NotFound(_)) => Ok(Some(store::Grant { id: w, revoked_at: Some(0), ..Default::default() })),
+                Err(e) => Err(e),
+            },
+        }
+    }
+
+    pub fn turn_space(&self, id: &str) -> Result<Option<String>> {
+        Ok(self.db.read(|c| c.query_row("SELECT space FROM grants WHERE id = ? AND created_by LIKE 'bot:%'", [id], |r| r.get::<_, Option<String>>(0)).optional())?.flatten())
     }
 
     /// A turn's grant as its turn ends: its secret goes at once (the token answers 401 from its
@@ -165,21 +252,23 @@ impl store::Store {
     /// A later turn of the same conversation takes over what a person still has to answer, or has
     /// just answered, of earlier turns' grants (`from`, retired): those approvals become `to`'s, so
     /// the bot's call sent again with the approval runs once, for its new grant. The earlier grants
-    /// are then revoked. Only turns' grants. How many it took over.
+    /// are then revoked. Only turns' grants, and only the same person's: another person's
+    /// approvals are never `to`'s, whatever roll code asks. How many it took over.
     pub fn rebind_turn(&self, from: &[String], to: &str) -> Result<usize> {
         if from.is_empty() {
             return Ok(0);
         }
         let now = code_sql::now_ms();
         self.db.write(|c| {
-            let ok: Option<String> = c.query_row("SELECT created_by FROM grants WHERE id = ?", [to], |r| r.get(0)).optional()?;
-            if !ok.is_some_and(|b| b.starts_with(CREATED_BY)) {
+            let who = |id: &str| c.query_row("SELECT created_by, user_id FROM grants WHERE id = ?", [id], |r| Ok((r.get::<_, String>(0)?, r.get::<_, Option<String>>(1)?))).optional();
+            let Some((by, user)) = who(to)?.filter(|(b, _)| is_turn(b)) else {
                 return Err(Error::BadRequest("only a turn's grant takes over a turn's approvals".into()));
-            }
+            };
+            let _ = by;
             let mut n = 0;
             for id in from.iter().filter(|f| f.as_str() != to) {
-                let turn: Option<String> = c.query_row("SELECT created_by FROM grants WHERE id = ?", [id.as_str()], |r| r.get(0)).optional()?;
-                if !turn.is_some_and(|b| b.starts_with(CREATED_BY)) {
+                // Another person's turn's grant: never.
+                if !who(id)?.is_some_and(|(b, u)| is_turn(&b) && u == user) {
                     continue;
                 }
                 n += c.execute("UPDATE approvals SET grant_id = ? WHERE grant_id = ? AND state IN ('pending', 'approved') AND expires_at > ?", params![to, id, now])?;
@@ -201,7 +290,7 @@ mod tests {
         let s = store::Store::new(code_sql::Db::open_sqlite(&dir.path().join("a.db"), code_sql::SqliteOptions { readers: 1, cache_kib: 2048 }).unwrap()).unwrap();
         let rules: roll_auth::scope::Scope = serde_json::from_value(serde_json::json!([{ "product": "redis", "resources": "*", "actions": { "write": "allow" } }])).unwrap();
         let new = NewGrant { name: "bot @rev · btn_1".into(), rules, ..Default::default() };
-        let (g, secret) = s.create_turn(&new, code_sql::now_ms() + 60_000, "bot:bot_1", Some("usr_ana")).unwrap();
+        let (g, secret) = s.create_turn(&new, code_sql::now_ms() + 60_000, "bot:bot_1", Some("usr_ana"), None, None).unwrap();
         assert_eq!(g.kind, "workload");
         assert!(s.by_secret(&secret).unwrap().is_some());
         assert!(s.retire_turn(&g.id).unwrap());

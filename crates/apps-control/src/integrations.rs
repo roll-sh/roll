@@ -570,6 +570,19 @@ pub trait FeedbackNotes: Send + Sync {
     async fn keep_session(&self, _service: &str, _env: &str, _user: &str, _visitor: &str, _why: &str, _bytes: Vec<u8>, _lines: RequestLines) -> Result<Option<String>, (u16, String)> {
         Err((404, "roll previews keeps no sessions here".into()))
     }
+    /// A 3xx `Location` the app on `env` (`pv-<id>`) answered with, its `state` wrapped for the
+    /// project's OAuth callback (roll previews' `Engine::oauth_wrap`, docs/previews.md "OAuth
+    /// callbacks"): only for a trusted preview that runs on `service`, and only an authorize URL
+    /// naming the project's callback. None: the answer passes as it came.
+    async fn oauth_wrap(&self, _service: &str, _env: &str, _location: &str) -> Option<String> {
+        None
+    }
+    /// `/_roll/oauth/start?to=…` on `env` (`pv-<id>`)'s host, from a visitor its gate let in: the
+    /// authorize URL to send the browser to (roll previews' `Engine::oauth_start`), or why not,
+    /// for a 400 page. Refused for a preview that doesn't run on `service` or isn't trusted.
+    async fn oauth_start(&self, _service: &str, _env: &str, _query: Option<&str>) -> Result<String, String> {
+        Err("roll previews doesn't start sign-ins here.".into())
+    }
 }
 
 /// One answer apps' proxy gave a session-keeping visitor on a `pv-` host (docs/apps/README.md,
@@ -628,6 +641,12 @@ pub trait PreviewShares: Send + Sync {
 #[async_trait]
 pub trait LinkMakers: Send + Sync {
     async fn reaches(&self, maker: &Acting, service: &str, env: &str, saved: &str) -> bool;
+    /// Whether `person` (`usr_…`) may deploy `service` in `env` now, as rolld's gate would decide
+    /// their own deploy there: what a person deployed gets the environment's variables only at
+    /// their rights now (docs/members.md). Default: yes (no one to ask).
+    async fn deploys(&self, _person: &str, _service: &str, _env: &str) -> bool {
+        true
+    }
 }
 
 /// A live share link.
@@ -951,10 +970,9 @@ pub struct Asker<'a> {
     pub operator: bool,
     pub user: Option<&'a roll_auth::SignedIn>,
     pub grant: Option<&'a roll_auth::Grant>,
-    /// A tool call through roll's MCP server (`roll_auth::mcp::through_mcp_server`: `McpCall` on
-    /// the request, or `AgentCall` where a fleet forwarded it to the service's owner): roll secrets
-    /// answers it as its own routes answer one (an approved reveal is a person's to spend, never
-    /// their agent's).
+    /// A tool call through roll's MCP server (`roll_auth::mcp::through_mcp_server`: on the node
+    /// that took it, or on the service's owner after a fleet's forward): roll secrets answers it as
+    /// its own routes answer one (an approved reveal is a person's to spend, never their agent's).
     pub mcp: bool,
 }
 

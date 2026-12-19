@@ -100,6 +100,11 @@ pub struct RepoRow {
     pub default_branch: String,
     pub land_policy: LandPolicy,
     pub required_checks: Vec<String>,
+    /// How its pull requests may land (GitHub's merge button's methods): `rebase` and `squash`
+    /// (`squash.rs`, `METHODS`), at least one.
+    pub land_methods: Vec<String>,
+    /// The one a pull request lands by unless it chose another of `land_methods`.
+    pub default_land_method: String,
     /// GitHub link (phase 2), as stored.
     pub github: Option<Value>,
     /// Another host's link ([`crate::hosts::Remote`]), as stored.
@@ -172,6 +177,9 @@ pub struct Repo {
     pub created_at: i64,
     pub updated_at: i64,
     pub land_policy: LandPolicy,
+    /// How its pull requests may land, and the one they land by unless they chose another.
+    pub land_methods: Vec<String>,
+    pub default_land_method: String,
     pub required_checks: Vec<String>,
     pub clone_url: String,
     pub web_url: String,
@@ -1511,6 +1519,15 @@ pub struct Change {
     /// number); none: its commits as they are, rebased onto the default branch.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub land_method: Option<String>,
+    /// The person who answers for it (GitHub's assignee): someone who reads its repo.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub assignee: Option<WorkPerson>,
+    /// `assignee` as stored: the person's owner (`own_…`).
+    #[serde(skip)]
+    pub assignee_id: Option<String>,
+    /// The repo's milestone it's in (`milestones.rs`).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub milestone: Option<MilestoneRef>,
     /// Its labels (a GitHub pull request's, or set with `PATCH`); roll previews reads
     /// `preview` and `no-preview`.
     #[serde(default)]
@@ -1615,6 +1632,9 @@ pub struct WorkItem {
     pub opened_by: Option<String>,
     /// The issue (its number, same repo) it was closed as a duplicate of.
     pub duplicate_of: Option<i64>,
+    /// The repo's milestone it's in (`milestones.rs`).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub milestone: Option<MilestoneRef>,
     /// How many of the issues it waits on aren't done or closed (a list's "blocked" mark).
     pub blocked: u32,
     /// `assignee` as stored: the person's owner (`own_…`).
@@ -1641,6 +1661,13 @@ pub struct LinkedChange {
     pub number: u64,
     pub title: String,
     pub state: String,
+}
+
+/// A milestone as an issue or a pull request names it: its number in the repo and its title.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct MilestoneRef {
+    pub number: i64,
+    pub title: String,
 }
 
 /// Who answers for an issue, or does it (`WorkItem.assignee`, `.delegate`): a person by their

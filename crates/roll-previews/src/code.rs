@@ -518,6 +518,7 @@ pub fn service_of(repo: &str, p: &PreviewSpec) -> ServiceSpec {
         dockerfile: p.dockerfile.clone(),
         build: p.build.clone(),
         build_in_tree: p.build_in_tree,
+        build_for_project: p.build_for_project,
         run: p.run.clone(),
         port: p.port,
         worker: p.worker,
@@ -759,6 +760,14 @@ impl Source for CodeSource {
         // The change's page, where its conversation (the bot's answer) is.
         let url = self.code.db.change(change).ok().flatten().and_then(|c| Some(format!("{}/changes/{}", self.code.web_url(&self.code.db.repo_by_id(&c.repo_id).ok()??), c.number)));
         Ok(crate::ports::BotAsked { comment: asked.comment, bot: asked.bot, session: asked.session, turn: asked.turn, url, again: asked.again })
+    }
+
+    async fn person_writes(&self, change: &str, person: &roll_auth::SignedIn, what: crate::engine::CodeWrite) -> anyhow::Result<bool> {
+        // Each route takes write on the change's repo: the work item's (`writable`), and the
+        // comment's and review's as previews asks of them (a bot's asker, a grant's `write`).
+        match what {
+            crate::engine::CodeWrite::Comment | crate::engine::CodeWrite::Review | crate::engine::CodeWrite::Work => Ok(self.code.person_writes_change(person, change)?),
+        }
     }
 
     async fn work_item(&self, change: &str, title: &str, body: &str, labels: &[&str], outside: bool) -> anyhow::Result<Option<(u64, String)>> {

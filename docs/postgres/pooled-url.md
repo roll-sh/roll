@@ -1154,8 +1154,9 @@ differs from the design above, for the pg-engine coordinator's review:
   `rolpassword` (random, set once), not a `mock_key` table: the function runs as its owner, and a
   table would need a second grant beside the six columns of `pg_authid`. It's never a login: the
   role is `NOLOGIN`, and the lookup refuses it like any role that can't log in. Whoever reads
-  `pg_authid` can read it: a superuser, and `pg_read_all_data`'s members (roll's read-only and
-  writer query roles, `roll_ro_…` and `roll_wr_…`, which no tenant logs in as on the fleet). With
+  `pg_authid` can read it: a superuser, and `pg_read_all_data`'s members (roll secrets' Postgres
+  link's roles; not roll's read-only and writer query roles, `roll_ro_…` and `roll_wr_…`, which
+  read only what the app's owners read: docs/permissions.md). With
   it they can tell "no such role" from "refused", as they could already read every verifier; no
   login follows, since a proof needs the `ClientKey` behind a `StoredKey`.
 - **The fake verifier's iterations are 4,096**, Postgres' default. A tenant's own role made under

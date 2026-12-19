@@ -153,6 +153,7 @@ impl Host {
             rt.thread.provider = spec.provider;
             rt.thread.model = spec.model;
             rt.thread.effort = spec.effort;
+            rt.thread.runtime_mode = spec.runtime_mode;
             self.save_private(&rt)?;
             self.close_session(&mut rt).await;
             self.start_run(&mut rt, crate::provider::TurnInput { text: prompt, attachments: vec![] }).await?;

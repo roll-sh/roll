@@ -96,6 +96,7 @@ const redisDb = (d: { id: string; name: string }) => ({
   parent_id: null,
   parent_at: null,
   created_at: 1,
+  protected: false,
   status: { state: "idle" },
   replicas: [],
   max_memory_mb: 256,

@@ -7,7 +7,7 @@
  * revealed value for as long as it's shown and no longer.
  */
 
-import type { Action, SecretType, Environment, NewEnvironment, Overview, Folder, Import, Link, Secret, SetSecret, Batch, Change, Written, Applied, ChangeDetail, Version, Problem, Values, HeldValues, ValuesDelta, Grid, Compare, PromotePlan, RequestState, RequestValue, Insights, ChangeRequest, LinkTarget, Lease, Hosts, PlaceholderRecord, Token, Export, Ensure, Ensured, Suggestion, Identity, NewIdentity, NewBootstrap, MadeBootstrap, MachineChain, Required, KeyType, Totp, Share, NewShare, ValueRequest, NewValueRequest, NewToken, AuditEntry, AuditFilter, AuditVerification, AuditFormat, EventsQuery, EventPage, NewNotification, SecretsNotification, Sink, Imported, ImportedAsRequest, ExportFormat, Sync, NewSync, SyncEdit, SyncKind, Health, WhoAmI, Place, Found, Rotator, SaasRotator, NewSaasRotator, SaasRotatorChange, PublicCert, NewPublicCert, PublicCertChange, RevokePublicCert, AwsRole, Finding, FindingRef, Dismissal, DismissReason, ProjectFindings, SyncPreview, FileDiff, OutsideDatabase, Directory, NewDirectory, SnowflakeAccount, NewSnowflakeAccount, AtlasProject, NewAtlasProject, AwsUser, CloudAccount, NewCloudAccount, KubernetesCluster, NewKubernetesCluster, KubernetesClusterChange, SignedCertificate, CaCertificate, CaRevokeReason, Ca, AcmeSettings, AcmeChange, NewAcmeKey, AcmeDevicePage, NewAcmeDevice, AcmeDevicesAdded, AcmeDevicesRemoved, EstBinding, EstSettings, NewEstBinding, NewEstKey, SshCa, HostCertificate, UserCertificate, TransitKey, TransitKeyType, TransitPublicKey, Rotation, FolderPolicy, Reach, GitHubApp, SinkFormat, SinkTested, Gateway, MadeGateway, NewDecoy, CutOff, CutOffRequest, ValidityProbe, CheckedCredential, LeakRotate, DeletedProject, Recovered, EnvironmentDeletion, EnvironmentDeleted, RecoveredEnvironment, Guardrails, RevealRequest, RevealRequestState, NewRevealRequest, Lasting, LastingAccess } from "@roll/secrets/types";
+import type { Action, SecretType, Environment, NewEnvironment, Overview, Folder, Import, Link, Secret, SetSecret, Batch, Change, Written, Applied, ChangeDetail, Version, Problem, Values, HeldValues, ValuesDelta, Grid, Compare, PromotePlan, RequestState, RequestValue, Insights, ChangeRequest, LinkTarget, Lease, Hosts, PlaceholderRecord, Token, Export, Ensure, Ensured, Suggestion, Identity, NewIdentity, NewBootstrap, MadeBootstrap, MachineChain, Required, KeyType, Totp, Share, NewShare, ValueRequest, NewValueRequest, NewToken, AuditEntry, AuditFilter, AuditVerification, AuditFormat, EventsQuery, EventPage, NewNotification, SecretsNotification, Sink, Imported, ImportedAsRequest, ExportFormat, Sync, NewSync, SyncEdit, SyncKind, Health, WhoAmI, Place, Found, Rotator, SaasRotator, NewSaasRotator, SaasRotatorChange, PublicCert, NewPublicCert, PublicCertChange, RevokePublicCert, AwsRole, Finding, FindingRef, Dismissal, DismissReason, ProjectFindings, SyncPreview, FileDiff, OutsideDatabase, Directory, NewDirectory, SnowflakeAccount, NewSnowflakeAccount, AtlasProject, NewAtlasProject, AwsUser, CloudAccount, NewCloudAccount, KubernetesCluster, NewKubernetesCluster, KubernetesClusterChange, SignedCertificate, CaCertificate, CaRevokeReason, Ca, AcmeSettings, AcmeChange, NewAcmeKey, AcmeDevicePage, NewAcmeDevice, AcmeDevicesAdded, AcmeDevicesRemoved, EstBinding, EstSettings, NewEstBinding, NewEstKey, NewEstProxy, NewEstProxyKey, SshCa, HostCertificate, UserCertificate, TransitKey, TransitKeyType, TransitPublicKey, Rotation, FolderPolicy, Reach, GitHubApp, SinkFormat, SinkTested, Gateway, MadeGateway, NewDecoy, CutOff, CutOffRequest, ValidityProbe, CheckedCredential, LeakRotate, DeletedProject, Recovered, EnvironmentDeletion, EnvironmentDeleted, RecoveredEnvironment, Guardrails, RevealRequest, RevealRequestState, NewRevealRequest, Lasting, LastingAccess } from "@roll/secrets/types";
 import type { Grant, TokenPage } from "./access-api";
 import { withSession } from "./code-token";
 import { grantFor, tokenOf } from "./secrets-tokens";
@@ -15,6 +15,7 @@ import { apiHeaders, onApiStatus, apiUrl } from "./roll-api";
 import { startEarly } from "./prefetch";
 import { withReauth } from "./reauth";
 import { earlyKey, req, SecretsError, send } from "./secrets-call";
+import { sawSeq, withMinSeq } from "./secrets-seq";
 
 /** The API's shapes live in the `@roll/secrets` package, shared with services. */
 export type * from "@roll/secrets/types";
@@ -57,7 +58,8 @@ function text(url: string): Promise<string> {
 }
 
 async function textOnce(url: string): Promise<string> {
-  const res = await fetch(apiUrl(url), withSession({ headers: apiHeaders(), cache: "no-store" }));
+  const res = await fetch(apiUrl(url), withSession({ headers: withMinSeq(url, apiHeaders()), cache: "no-store" }));
+  sawSeq(url, res.headers);
   onApiStatus(res.status);
   const body = await res.text();
   if (!res.ok) {
@@ -406,6 +408,10 @@ export function secretsApi(project: string) {
     editEstBinding: (id: string, binding: string, b: { renew_same_key: boolean }) => req<EstBinding>("PATCH", `${P}/cas/${enc(id)}/est/bindings/${enc(binding)}`, b),
     /** Its next request is refused. */
     revokeEstBinding: (id: string, binding: string) => req<null>("DELETE", `${P}/cas/${enc(id)}/est/bindings/${enc(binding)}`),
+    /** A TLS proxy the CA trusts to pass on a device's certificate: an `hmac` proxy's secret is in this answer only. */
+    addEstProxy: (id: string, p: NewEstProxy) => req<NewEstProxyKey>("POST", `${P}/cas/${enc(id)}/est/proxies`, p),
+    /** Its next request is refused. */
+    removeEstProxy: (id: string, proxy: string) => req<null>("DELETE", `${P}/cas/${enc(id)}/est/proxies/${enc(proxy)}`),
     /** GCP and Azure accounts: registering one proves its trust names this project and no other. */
     cloudAccounts: () => req<CloudAccount[]>("GET", `${P}/cloud-accounts`),
     addCloudAccount: (a: NewCloudAccount) => req<CloudAccount>("POST", `${P}/cloud-accounts`, a),

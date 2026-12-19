@@ -118,6 +118,70 @@ impl Code {
         Ok(c)
     }
 
+    /// A landed pull request undone (GitHub's Revert button): a new pull request, `caller`'s, that
+    /// sets every file its landing touched back to what the default branch had before it
+    /// (`Store::revert_branch` on the changeset it landed as, so landing it merges 3-way onto what
+    /// landed since). What landed is read from the branch, never from the pull request's own
+    /// head: a rebased or squashed landing's commits aren't the head's. Not landed: it's reviewed
+    /// and landed like any other. 409 unless it landed, `nothing_to_revert` when it changed
+    /// nothing, `revert_too_long` past what a revert reads, `revert_unknown` for a landing roll
+    /// can't place (one before roll kept where it landed, not a fast-forward or a squash).
+    pub async fn revert_change(&self, r: &RepoRow, caller: &Caller, c: &Change) -> Result<Change> {
+        if c.state != crate::model::ChangeState::Landed {
+            return Err(Error::Conflict(format!("change {} hasn't landed: close it instead", c.number)));
+        }
+        let (landed, onto) = self.landed_range(r, c)?;
+        let title = c.title.trim();
+        let message = format!("Revert \"{title}\" (#{n})\n\nThis reverts pull request #{n}.\n", n = c.number);
+        let cs = match self.store.revert_branch(&r.id, &landed, &onto, self.signature(caller, None), message).await.map_err(Error::Internal)? {
+            Ok(cs) if cs == landed => return Err(Error::Coded(409, "nothing_to_revert", format!("change {} changed nothing to revert", c.number))),
+            Ok(cs) => cs,
+            Err(_) => {
+                return Err(Error::Coded(409, "revert_too_long", format!("change {} has more than {} commits over its base to revert", c.number, code_store::REBASE_MAX)));
+            }
+        };
+        let input = json!({
+            "title": format!("Revert \"{title}\""),
+            "body": format!("Reverts #{}.", c.number),
+            "changeset": cs_id(&cs),
+        });
+        let made = self.create_change(r, caller, &input, None).await?;
+        info!(repo = %r.full_name(), change = made.number, reverts = c.number, "opened a revert of a pull request");
+        Ok(made)
+    }
+
+    /// What a landed change put on the default branch: the changeset it landed as and the head it
+    /// landed onto. A change landed before roll kept the head: a fast-forward's own (its head is
+    /// what landed) or a squash's (one changeset, onto its first parent); any other is
+    /// `revert_unknown`. Merged on its host with no landing roll saw: its own head over its base.
+    fn landed_range(&self, r: &RepoRow, c: &Change) -> Result<(ChangesetId, ChangesetId)> {
+        let head = self.store.resolve_or_404(&r.id, &c.head)?;
+        let Some(landed) = &c.landed_as else {
+            // Merged on its host: its head is what landed only when the host fast-forwarded or
+            // merged it as is (the head is in the default branch's history); a squash or a rebase
+            // there made commits roll can't place.
+            let tip = self.store.get_ref(&r.id, &format!("refs/heads/{}", r.default_branch))?;
+            if !tip.is_some_and(|t| self.store.is_ancestor(&r.id, &head, &t).unwrap_or(false)) {
+                return Err(Error::Coded(409, "revert_unknown", format!("change {} was merged on its host in a way roll can't place: revert it there", c.number)));
+            }
+            return Ok((head, self.store.resolve_or_404(&r.id, &c.base)?));
+        };
+        let landed = self.store.resolve_or_404(&r.id, landed)?;
+        let onto: Option<String> = self.db.sql().query_row("SELECT landed_onto FROM changes WHERE id = ?", code_sql::params![c.id], |x| x.get(0))?;
+        if let Some(onto) = onto {
+            return Ok((landed, self.store.resolve_or_404(&r.id, &onto)?));
+        }
+        if landed == head {
+            return Ok((head, self.store.resolve_or_404(&r.id, &c.base)?));
+        }
+        if c.land_method.as_deref() == Some("squash")
+            && let Some(parent) = self.store.meta(&r.id, &landed)?.and_then(|m| m.cs.parents.first().copied())
+        {
+            return Ok((landed, parent));
+        }
+        Err(Error::Coded(409, "revert_unknown", format!("change {} landed before roll kept where: revert its commits by hand", c.number)))
+    }
+
     /// Land a revert the repo's way: directly (`post_merge`) or first in the queue (`queue`).
     pub async fn land_revert(&self, r: &RepoRow, c: &Change) -> Result<Value> {
         match r.land_policy {

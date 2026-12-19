@@ -10,7 +10,7 @@ import { errorText } from "@/lib/error-text";
 import { Busy } from "./session-parts";
 import { dropInboxItem } from "@/lib/bots-inbox";
 import { afterManage, putTeamAnswer } from "@/lib/bots-team";
-import { isPlatformAsk, PlatformWords } from "./platform-card";
+import { isPlatformAsk, PlatformWords, useMayAnswer, WaitsFor } from "./platform-card";
 
 /**
  * A bot's request answered in place, the one way everywhere it shows (Needs you, the session, the
@@ -192,6 +192,9 @@ const DENIALS: ReadonlySet<string> = new Set(["decline", "cancel"]);
  */
 export function RequestChoices({ answering: x, keys = false, after, size = "card" }: { answering: Answering; keys?: boolean; after?: ReactNode; size?: "card" | "inline" }) {
   const r = x.request;
+  // A platform card only its own person answers (or an admin, the operator's own).
+  const may = useMayAnswer(r);
+  if (!may) return <div className="flex flex-wrap items-center gap-2"><WaitsFor request={r} />{after}</div>;
   const h = size === "card" ? "h-8 px-3" : "h-7 px-2.5";
   // A bot's change to bots is a yes or a no: Approve is the one press, and Decline ends nothing.
   const manage = !!manageOf(r) || !!r.sandbox || !!r.platform || !!r.place || !!r.profile_secret || !!r.profile_confirm || !!r.github;
@@ -219,8 +222,8 @@ export function RequestChoices({ answering: x, keys = false, after, size = "card
       </button>
     );
   };
-  // A profile secret is saved from its own field, and a pick from the picker, never by a bare button.
-  const go = r.options.map((o, i) => [o, i] as const).filter(([o]) => (!approval || !DENIALS.has(o.id)) && !(r.profile_secret && o.id === "saved") && !(r.github?.action === "pick" && o.id === "pick"));
+  // A profile secret is saved from its own field, never by a bare "Save".
+  const go = r.options.map((o, i) => [o, i] as const).filter(([o]) => (!approval || !DENIALS.has(o.id)) && !(r.profile_secret && o.id === "saved"));
   const no = approval ? r.options.map((o, i) => [o, i] as const).filter(([o]) => DENIALS.has(o.id)) : [];
   return (
     <div className="flex flex-wrap items-center gap-2">

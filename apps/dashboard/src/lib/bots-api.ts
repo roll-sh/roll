@@ -99,7 +99,7 @@ export interface Bot {
   allow: string[];
   fix_checks: boolean;
   budget: BotBudget;
-  /** It may use its person's GitHub sign-in to find and import repositories (§4.6; default on). */
+  /** It may use its owner's GitHub connection to find and import repositories (§4.6; default on). */
   github_signin: boolean;
   instructions_rev: number;
   busy: number;
@@ -243,19 +243,19 @@ export interface BotPatch {
  * the turn worked for or an admin (`POST …/actions/{id}/undo`; 409 `undone`, `in_use`, `not_undoable`).
  */
 export type BotActionKind =
-  | "bot.created" | "self.updated" | "bot.updated" | "bot.paused" | "bot.resumed" | "routine.created" | "routine.updated" | "routine.removed" | "routine.approved"
-  /** What it made on roll's platform (§5.14): Undo is the person's own delete. */
-  | "resource.created"
+  | "bot.created" | "self.updated" | "bot.updated" | "bot.paused" | "bot.resumed" | "routine.created" | "routine.updated" | "routine.removed"
   /** A repo the turn made in its space (§4.5): not undoable here. */
   | "repo.created"
   /** A GitHub repository imported on the person's yes (§4.6): `target` is the new repo (`repo_…`); not undoable. */
   | "repo.imported"
   /** The turn's person's own profile (§7.9): only that person undoes these, never an admin. */
-  | "profile.saved" | "profile.forgotten";
+  | "profile.saved" | "profile.forgotten"
+  /** What it made on roll's platform (§5.14). */
+  | "resource.created";
 export interface BotAction {
   id: string;
   kind: BotActionKind;
-  /** A bot (`bot_…`), a routine (`bsc_…`), a repo (`repo_…`), a profile entry (`ppf_…`), or what it made on roll's platform (`<product>:<id>`). */
+  /** A bot (`bot_…`), a routine (`bsc_…`), a repo (`repo_…`), a profile entry (`ppf_…`), or what it made on roll's platform (`<product>:<id>`, `resource.created`). */
   target: string;
   text: string;
   at: number;
@@ -502,40 +502,25 @@ export interface PlatformAsk {
   product: string;
   action: string;
   resource: string | null;
-  /** A make's name (its `name` argument), for the card's line. */
-  name?: string | null;
-  /** A make's project, by name: the one it names, else the turn's home. */
-  project?: string | null;
-  /** The environment it's about (a deploy's). */
-  environment?: string | null;
-  /**
-   * The turn read outside text before it asked (roll-access's flow guard held the call): the card
-   * says so and links the approval's details. Not sent yet: #2975's card data is to carry it
-   * (`data.outside`, from the approval's `flow`); until then the card shows nothing for it.
-   */
-  outside?: boolean;
+  /** The turn holds outside text (the flow guard asked, or it read an outsider's words): the card says so, since its words may be a stranger's. */
+  outside: boolean;
 }
-export type RequestKind = "question" | "approval" | "plan" | "approve_run" | "access" | "credential" | "review_ready" | "blocked" | "github";
+export type RequestKind = "question" | "approval" | "plan" | "approve_run" | "access" | "credential" | "review_ready" | "blocked";
 /**
- * What a card about the person's GitHub sign-in asks (docs/code/bots.md §4.6). `connect` and
- * `install` (kind `github`): the button is `codeApi.githubAuthorize(owner, returnTo, request.id)`
- * (`githubInstall` for `install`) from the person's browser, `returnTo` the bot's chat; coming back
- * answers the card and wakes the bot. Its options ("done", "decline") answer it from the chat for a
- * sign-in made elsewhere. `import` (kind `approval`): Import / Decline imports and gives the bot
- * access on one yes, with the visibility shown; `answer.github` is what happened. `pick`: an org's
- * bot asks the person to pick one of their own repositories. Only the card's person answers it, in
- * their own signed-in session (§8.7 has the whole contract).
+ * A bot's GitHub import (docs/code/bots.md §4.6, §8.7), through its owner's one GitHub connection:
+ * kind `approval`, Import / Decline imports and gives the bot access on one yes, with the
+ * visibility shown; `answer.github` is what happened. Only the card's person answers it, in their
+ * own signed-in session. There's no connect card: an owner with no connection shows its one ask
+ * (`OwnerGithub.waiting`) to its admins.
  */
 export interface GithubCard {
-  /** `pick` (an org's bot): the person picks one of their own repositories in the dashboard and
-   * answers `{option: "pick", text: "owner/name"}`; the bot never sees their list (§8.7). */
-  action: "connect" | "install" | "import" | "pick";
-  reason: "not_connected" | "expired" | "install" | null;
-  /** Whose sign-in: the person's own owner, the authorize call's `owner`. */
+  action: "import";
+  reason: null;
+  /** The person the bot asked. */
   owner: string;
   /** The GitHub repository, "owner/name". */
   repo: string | null;
-  install_url?: string | null;
+  /** The roll owner it's imported into. */
   into?: string | null;
   name?: string;
   level?: "read" | "write";
@@ -570,7 +555,7 @@ export interface BotRequest {
   profile_secret?: ProfileSecretRequest | null;
   /** A bot's write to the person's profile, pending until they answer `confirm` (or `decline`). */
   profile_confirm?: { entry: string; kind: "preference" | "note"; by: string } | null;
-  /** A card about the person's GitHub sign-in (§4.6); null for every other request. */
+  /** A bot's GitHub import (§4.6); null for every other request. */
   github: GithubCard | null;
   title: string;
   body: string;
@@ -586,8 +571,8 @@ export interface BotRequest {
     sandbox?: { id?: string; status?: string; error?: string | null; image_pending?: boolean } | null;
     /** A placement card's outcome: what was made (`{repo: "owner/name"}`), or why nothing was. */
     place?: { made: { repo?: string } | null } | { error: string; code: string | null } | null;
-    /** An import's outcome (§4.6); `request` is a new connect card when the sign-in died before the yes. */
-    github?: { repo: string; level: "read" | "write"; import?: RepoImport | null } | { error: string; code?: string | null; request?: string | null };
+    /** An import's outcome (§4.6). */
+    github?: { repo: string; level: "read" | "write"; import?: RepoImport | null } | { error: string; code?: string | null };
   } | null;
   answered_by: string | null;
   deadline: number | null;
@@ -631,8 +616,11 @@ export interface Space {
 export interface Profile {
   /** Loaded into every turn they're the principal of (their own bots always; others' while `other_bots`). */
   preferences: ProfileEntry[];
-  /** Read by a bot only in their own chat with it. */
+  /** Read by a bot only in their own chat with it, and only a bot that reads their preferences. */
   notes: ProfileEntry[];
+  /** Forgotten in the last week (by them or a bot): `restoreProfileEntry` brings one back. */
+  forgotten: (ProfileEntry & { forgotten_at: number })[];
+  /** Whether bots that aren't theirs (an org's) read their preferences and notes in their chats. */
   other_bots: boolean;
   /** Their profile's roll secrets project (made on a bot's first secret card), or null. */
   secrets: { project: string; environment: string } | null;
@@ -662,8 +650,9 @@ export interface BotProfileRead {
   in_chat: boolean;
   preferences: ProfileEntry[];
   preferences_off: boolean;
-  /** Null outside the person's own chat. */
+  /** Null outside the person's own chat; empty (`notes_off`) when it doesn't read their profile. */
   notes: ProfileEntry[] | null;
+  notes_off: boolean;
 }
 /** One of its options, or words alone (a request with options takes words too). */
 export interface RequestAnswer {
@@ -949,7 +938,9 @@ export interface Digest {
  * the home's mirror, so it's gone when the mirror forgets the run. Verbs come from `kind`
  * (`bot-state.ts`), never from the server, so present and past tense always agree.
  */
-export type StepKind = "read" | "search" | "edit" | "command" | "test" | "push" | "comment" | "review" | "web" | "roll" | "other";
+export type StepKind = "read" | "search" | "edit" | "command" | "test" | "push" | "comment" | "review" | "web" | "roll" | "other" | NoteKind;
+/** A work log's notes (never `SessionLive.step`): what it thought and what it said between steps, their first lines. */
+export type NoteKind = "think" | "said";
 export interface LiveStep {
   id: string;
   kind: StepKind;
@@ -1108,8 +1099,14 @@ export interface ScheduledAsk {
   repo: string | null;
   /** Its maker's yes, given in advance, to these actions in its runs (§5.12): never production, a protected environment, a delete or a reveal. */
   standing: StandingApproval[];
-  /** Its last run ended waiting on this card (§5.12, "Parked asks"): its next firings skip until it's answered. */
+  /** Its last run ended waiting on this card (§5.12, "Parked asks"): its next firings skip until it's answered. Only its maker and the bot's admins see it. */
   waiting: { on: string; request: string; what: string } | null;
+  /** Changed by a token that read outside text: paused, its standing approvals off, until its person confirms it (`confirm: true`). */
+  untrusted: { what: string } | null;
+  /** A bot's turn's change: the cards it opened for its person (approvals in advance, a confirmation). */
+  asked?: BotRequest[];
+  /** A change by a new maker: the standing approvals another person gave, gone. */
+  dropped?: string[];
   /** Unix seconds; null while it's off. */
   next_run_at: number | null;
   /** The last run: when, its maker's chat and how it went. */
@@ -1131,10 +1128,11 @@ export interface ScheduledAsk {
  */
 export type RoutineCondition = "default_branch_moved" | "open_changes" | { kind: "service_failing"; service: string; environment: string };
 /**
- * A routine's standing approval (docs/code/bots.md §5.12): its runs may deploy (and otherwise
- * `write`) this service in this environment without asking, within its maker's rights at each
- * request. Production, an environment that asks for approvals and a preview's are refused (400
- * `not_standing`).
+ * A routine's standing approval (docs/code/bots.md §5.12): its maker's yes, given in advance in
+ * their session, to the service's own deploy to this environment (landed code, the settings
+ * what's live went live with), within their rights at each request. Never a rule: nothing else
+ * the run does there. Production, an environment that asks for approvals and a preview's are
+ * refused (400 `not_standing`).
  */
 export interface StandingApproval {
   id: string;
@@ -1163,8 +1161,10 @@ export interface ScheduledAskInput {
   only_if?: RoutineCondition | null;
   /** `owner/name`; the bot must reach it for the routine's maker (400 `no_access`); null clears it. */
   repo?: string | null;
-  /** Replaces the list (at most 5). */
+  /** Replaces the list (at most 5). Adding one takes its person's signed-in session (403 `needs_session`); a bot's turn opens a card instead. */
   standing?: StandingApprovalInput[];
+  /** PATCH, in its person's session: confirm a change made after reading outside text. */
+  confirm?: boolean;
   /** IANA; "UTC" when absent. */
   timezone?: string;
   /** On when absent. */
@@ -1326,7 +1326,10 @@ export function createBotsApi(base: string, token?: string | (() => string | und
     profile: () => get<Profile>("/v1/code/me/profile"),
     addProfileEntry: (kind: ProfileEntry["kind"], text: string) => send<ProfileEntry>("POST", "/v1/code/me/profile", { kind, text }),
     editProfileEntry: (id: string, text: string) => send<ProfileEntry>("PATCH", `/v1/code/me/profile/${e(id)}`, { text }),
+    /** Kept a week in `Profile.forgotten`, restorable. */
     forgetProfileEntry: (id: string) => send<null>("DELETE", `/v1/code/me/profile/${e(id)}`),
+    /** Back as it was, within the week (session only). */
+    restoreProfileEntry: (id: string) => send<ProfileEntry>("POST", `/v1/code/me/profile/${e(id)}/restore`, {}),
     /** Keep what a bot wrote for them (session only): it loads from now on. */
     confirmProfileEntry: (id: string) => send<ProfileEntry>("POST", `/v1/code/me/profile/${e(id)}/confirm`, {}),
     setProfileSettings: (settings: { other_bots: boolean }) => send<Profile>("PUT", "/v1/code/me/profile/settings", settings),

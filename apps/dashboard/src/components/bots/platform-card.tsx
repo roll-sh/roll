@@ -3,6 +3,7 @@ import type { CSSProperties } from "react";
 import { Link } from "@/components/link";
 import type { BotRequest, PlatformAsk } from "@/lib/bots-api";
 import { approvalHref, askLine, askText, type AskLine } from "@/lib/bot-platform";
+import { useViewer } from "@/lib/viewer";
 import { Busy } from "./session-parts";
 import type { Answering } from "./request-answer";
 
@@ -16,6 +17,27 @@ import type { Answering } from "./request-answer";
 
 type Asking = BotRequest & { platform: PlatformAsk };
 export const isPlatformAsk = (r: BotRequest): r is Asking => !!r.platform;
+
+/** roll code's operator, as a card's `for_user` names it. */
+const OPERATOR = "roll";
+
+/**
+ * Whether the viewer may answer `r` (`requests::may_answer`): a platform card only by its own
+ * person, and the operator's own only by an admin. Anyone else sees whose yes it waits for, never
+ * buttons that would answer a 404. Any other request: yes (the server decides as before).
+ */
+export function useMayAnswer(r: BotRequest): boolean {
+  const v = useViewer();
+  if (!r.platform) return true;
+  if (v.status !== "signed_in") return false;
+  if (r.for_user === OPERATOR) return v.admin;
+  return !!v.handle && !!r.for_user && v.handle.toLowerCase() === r.for_user.toLowerCase();
+}
+
+/** "Waits for @ana's yes", where the viewer can't give it. */
+export function WaitsFor({ request: r }: { request: BotRequest }) {
+  return <span className="text-[12px] text-subtle">{r.for_user === OPERATOR || !r.for_user ? "Waits for an admin's yes" : `Waits for @${r.for_user}'s yes`}</span>;
+}
 
 /** "It read something from outside first", with the approval's details a click away. */
 function Outside({ approval }: { approval: string }) {
@@ -65,14 +87,16 @@ export function PlatformWords({ request: r, size }: { request: Asking; size: "ca
 /** Yes and No in the chat, the bot's line beside them. A delete's or a password's Yes is the one in danger. */
 export function PlatformCard({ request: r, handle, answering: x }: { request: Asking; handle: string; answering: Answering }) {
   const a = askLine(r);
-  const yes = r.options.find((o) => o.id === "approve");
-  const no = r.options.find((o) => o.id === "decline");
+  const may = useMayAnswer(r);
+  const yes = may ? r.options.find((o) => o.id === "approve") : undefined;
+  const no = may ? r.options.find((o) => o.id === "decline") : undefined;
   const button = "inline-flex h-7 items-center rounded-lg px-2.5 text-[12.5px] font-medium transition outline-none focus-visible:ring-2 focus-visible:ring-accent/70 disabled:opacity-50 max-sm:min-h-9";
   return (
     <div role="group" aria-label={`@${handle} asks: ${askText(a)}`} style={{ "--pop-from": "4px" } as CSSProperties} className="pop-in ml-9 rounded-xl border border-line bg-fg/[0.02] px-3.5 py-2.5">
       <div className="flex flex-wrap items-center gap-x-3 gap-y-2">
         <AskWords line={a} className="flex-1 basis-60 text-[13.5px] text-fg/90" />
         <div className="ml-auto flex shrink-0 items-center gap-1.5">
+          {!may && <WaitsFor request={r} />}
           {no && (
             <button type="button" disabled={x.busy !== null} onClick={() => void x.answer(no.id, "No")} className={`${button} border border-line text-fg/85 hover:border-line-2 hover:text-fg`}>
               {x.busy === no.id ? <Busy on>No</Busy> : "No"}

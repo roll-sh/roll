@@ -18,8 +18,9 @@ import { BotsCrumb, ShrinkButton } from "./expanded";
 import { useNow } from "./clock";
 import { DenialNote, RequestChoices, RequestWords, RequestWordsBox, useAnswer } from "./request-answer";
 import { ProfileSecretForm } from "./space-cards";
-import { ConnectGithubButton, RepoPicker } from "./github-cards";
 
+/** Each kind's label. A bot's GitHub import is an `approval` (docs/code/bots.md §4.6): an owner's
+ * one GitHub connection needs no card of its own in anyone's chat. */
 const KIND: Record<RequestKind, string> = {
   question: "Question",
   approval: "Approval",
@@ -29,7 +30,6 @@ const KIND: Record<RequestKind, string> = {
   credential: "Whose plan",
   review_ready: "Ready for review",
   blocked: "Blocked",
-  github: "GitHub",
 };
 
 /** What happens at the deadline (`on_deadline`: `expire`, or an option's id, with or without `default:`). */
@@ -257,7 +257,6 @@ export function InboxCard({ item, now, onAnswered, here = false }: { item: Inbox
                     <ArrowUpRight className="size-3.5" />
                   </Link>
                 )}
-                {r.github && !r.place && (r.github.action === "pick" ? <RepoPicker request={{ ...r, github: r.github }} owner={item.owner} onPicked={() => onAnswered(item, "Picked a repository")} /> : (r.github.action === "connect" || r.github.action === "install") && <ConnectGithubButton request={{ ...r, github: r.github }} />)}
                 {!here && (
                   <Link href={session} className="ml-auto inline-flex h-8 items-center gap-1 rounded-lg px-2 text-[12.5px] text-muted hover:text-fg max-sm:min-h-9">
                     {item.subject.kind === "chat" ? "Chat" : "Session"}

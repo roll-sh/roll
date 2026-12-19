@@ -1324,6 +1324,145 @@ async fn an_orgs_page_names_only_the_members_who_chose_to_be_named() {
     assert_eq!(page(Some(("cat", cat.clone())), "zed").await["orgs"], json!([]), "a private membership isn't on its member's page, even to a fellow member");
 }
 
+// ── milestones ──
+
+/// Milestones (GitHub's): a repo's numbered goals that issues and pull requests are put in, each
+/// counting how many of them are open and finished; listed, filtered on, renamed, closed and
+/// deleted (which takes them off their items; a number isn't given again).
+#[tokio::test]
+async fn milestones_gather_issues_and_pull_requests() {
+    let a = app(None);
+    a.repo("acme", "ms").await;
+    let p = "/v1/code/repos/acme/ms";
+    a.ok("POST", &format!("{p}/land"), Some(json!({ "message": "init", "files": { "README.md": { "content": "hi\n" } } }))).await;
+    let (s, v1) = a.req("POST", &format!("{p}/milestones"), Some(json!({ "title": "v1", "due_on": "2027-01-31" })), None).await;
+    assert_eq!(s, StatusCode::CREATED, "{v1}");
+    assert_eq!((v1["number"].as_i64(), v1["state"].as_str(), v1["due_on"].as_str(), v1["open_issues"].as_i64()), (Some(1), Some("open"), Some("2027-01-31"), Some(0)), "{v1}");
+    let (s, v) = a.req("POST", &format!("{p}/milestones"), Some(json!({ "title": "V1" })), None).await;
+    assert_eq!((s, v["code"].as_str()), (StatusCode::CONFLICT, Some("milestone_exists")), "one title a repo, any case: {v}");
+    for due in ["2027-02-30", "2027-+1-+1"] {
+        assert_eq!(a.req("POST", &format!("{p}/milestones"), Some(json!({ "title": "x", "due_on": due })), None).await.0, StatusCode::BAD_REQUEST, "{due}");
+    }
+    a.ok("POST", &format!("{p}/milestones"), Some(json!({ "title": "later" }))).await;
+    // An issue and a pull request in v1; another issue in none.
+    let issue = a.ok("POST", &format!("{p}/work"), Some(json!({ "title": "in v1" }))).await;
+    let wid = issue["id"].as_str().unwrap();
+    let w = a.ok("PATCH", &format!("/v1/code/work/{wid}"), Some(json!({ "milestone": 1 }))).await;
+    assert_eq!(w["milestone"], json!({ "number": 1, "title": "v1" }), "{w}");
+    a.ok("POST", &format!("{p}/work"), Some(json!({ "title": "in none" }))).await;
+    assert_eq!(a.req("PATCH", &format!("/v1/code/work/{wid}"), Some(json!({ "milestone": 9 })), None).await.0, StatusCode::BAD_REQUEST);
+    let c = a.ok("POST", &format!("{p}/changes"), Some(json!({ "title": "Ship it", "message": "m", "files": { "a": { "content": "a\n" } } }))).await;
+    let cid = c["id"].as_str().unwrap();
+    // A PATCH that's refused for another field leaves the milestone as it was.
+    assert_eq!(a.req("PATCH", &format!("/v1/code/changes/{cid}"), Some(json!({ "milestone": 1, "assignee": "nobody" })), None).await.0, StatusCode::BAD_REQUEST);
+    assert!(a.ok("GET", &format!("/v1/code/changes/{cid}"), None).await.get("milestone").is_none());
+    let c = a.ok("PATCH", &format!("/v1/code/changes/{cid}"), Some(json!({ "milestone": 1 }))).await;
+    assert_eq!(c["milestone"]["title"], "v1", "{c}");
+    let events = a.ok("GET", &format!("/v1/code/changes/{cid}/events"), None).await;
+    assert!(events.as_array().unwrap().iter().any(|e| e["kind"] == "milestoned" && e["data"]["milestone"] == "v1"), "{events}");
+    // Open ones soonest due first (an undated one last), with their counts.
+    let list = a.ok("GET", &format!("{p}/milestones"), None).await;
+    let titles: Vec<&str> = list.as_array().unwrap().iter().map(|m| m["title"].as_str().unwrap()).collect();
+    assert_eq!(titles, ["v1", "later"], "{list}");
+    assert_eq!((list[0]["open_issues"].as_i64(), list[0]["open_changes"].as_i64()), (Some(1), Some(1)), "{list}");
+    a.ok("POST", &format!("/v1/code/changes/{cid}/land"), None).await;
+    assert_eq!(a.ok("GET", &format!("{p}/milestones/1"), None).await["closed_changes"].as_i64(), Some(1));
+    // Lists narrow to a milestone, to none, or to any.
+    let n = async |path: String| a.ok("GET", &path, None).await.as_array().unwrap().len();
+    assert_eq!(n(format!("{p}/work?milestone=1")).await, 1);
+    assert_eq!(n(format!("{p}/work?milestone=none")).await, 1);
+    assert_eq!(n(format!("{p}/changes?milestone=*")).await, 1);
+    assert_eq!(n(format!("{p}/changes?milestone=2")).await, 0);
+    // Renamed and closed: its items show the new title; only open ones list by default.
+    let closed = a.ok("PATCH", &format!("{p}/milestones/1"), Some(json!({ "title": "v1.0", "state": "closed", "due_on": null }))).await;
+    assert_eq!((closed["state"].as_str(), closed["due_on"].is_null(), closed["closed_at"].is_i64()), (Some("closed"), true, true), "{closed}");
+    assert_eq!(a.ok("GET", &format!("/v1/code/work/{wid}"), None).await["milestone"]["title"], "v1.0");
+    assert_eq!(n(format!("{p}/milestones")).await, 1);
+    assert_eq!(n(format!("{p}/milestones?state=all")).await, 2);
+    // Deleted: off its items, and its number isn't given again.
+    assert_eq!(a.req("DELETE", &format!("{p}/milestones/1"), None, None).await.0, StatusCode::NO_CONTENT);
+    assert!(a.ok("GET", &format!("/v1/code/work/{wid}"), None).await.get("milestone").is_none());
+    assert_eq!(a.req("GET", &format!("{p}/milestones/1"), None, None).await.0, StatusCode::NOT_FOUND);
+    assert_eq!(a.ok("POST", &format!("{p}/milestones"), Some(json!({ "title": "v2" }))).await["number"].as_i64(), Some(3));
+}
+
+// ── merge methods ──
+
+/// A repo's merge methods (GitHub's "Allow squash merging", "Allow rebase merging"): which ways its
+/// pull requests may land, and the one they land by unless they chose another. A pull request
+/// asked to land another way is refused; one that chose a way since taken away lands by the
+/// default.
+#[tokio::test]
+async fn a_repos_merge_methods_decide_how_its_pull_requests_land() {
+    let a = app(None);
+    a.repo("acme", "mm").await;
+    let p = "/v1/code/repos/acme/mm";
+    a.ok("POST", &format!("{p}/land"), Some(json!({ "message": "init", "files": { "README.md": { "content": "hi\n" } } }))).await;
+    let r = a.ok("GET", p, None).await;
+    assert_eq!((&r["land_methods"], r["default_land_method"].as_str()), (&json!(["rebase", "squash"]), Some("rebase")), "{r}");
+    for bad in [json!({ "land_methods": [] }), json!({ "land_methods": ["merge"] }), json!({ "land_methods": ["rebase"], "default_land_method": "squash" })] {
+        assert_eq!(a.req("PATCH", p, Some(bad.clone()), None).await.0, StatusCode::BAD_REQUEST, "{bad}");
+    }
+    // Squash only: the default goes with it.
+    let r = a.ok("PATCH", p, Some(json!({ "land_methods": ["squash"] }))).await;
+    assert_eq!((&r["land_methods"], r["default_land_method"].as_str()), (&json!(["squash"]), Some("squash")), "{r}");
+    let c = a.ok("POST", &format!("{p}/changes"), Some(json!({ "title": "Two", "message": "one", "files": { "a": { "content": "a\n" } } }))).await;
+    let cid = c["id"].as_str().unwrap();
+    assert_eq!(c["land_method"].as_str(), Some("squash"), "it lands by the repo's default: {c}");
+    a.ok("POST", &format!("/v1/code/changes/{cid}/revise"), Some(json!({ "message": "two", "files": { "b": { "content": "b\n" } } }))).await;
+    let (s, v) = a.req("POST", &format!("/v1/code/changes/{cid}/land"), Some(json!({ "method": "rebase" })), None).await;
+    assert_eq!((s, v["code"].as_str()), (StatusCode::BAD_REQUEST, Some("method_not_allowed")), "{v}");
+    a.ok("POST", &format!("/v1/code/changes/{cid}/land"), None).await;
+    let log = a.ok("GET", &format!("{p}/log?limit=3"), None).await;
+    let subjects: Vec<String> = log["items"].as_array().unwrap().iter().map(|c| c["message"].as_str().unwrap_or_default().to_string()).collect();
+    assert!(subjects[0].starts_with("Two (#"), "one squashed commit: {subjects:?}");
+    assert_eq!(subjects[1], "init", "{subjects:?}");
+}
+
+// ── list order ──
+
+/// Lists sort as GitHub's do (`sort=created|updated|comments`, `direction=asc|desc`), the number
+/// breaking ties, a page at a time (`page`); `before` pages only the newest-first order.
+#[tokio::test]
+async fn lists_sort_by_created_updated_and_comments() {
+    let (a, t) = people().await;
+    let (ada, bob) = (Some(t["ada"].as_str()), Some(t["bob"].as_str()));
+    let (s, v) = a.req("POST", "/v1/code/repos", Some(json!({ "owner": "ada", "name": "sorted" })), ada).await;
+    assert_eq!(s, StatusCode::CREATED, "{v}");
+    let p = "/v1/code/repos/ada/sorted";
+    a.req("POST", &format!("{p}/land"), Some(json!({ "message": "init", "files": { "README.md": { "content": "hi\n" } } })), ada).await;
+    let mut ids = Vec::new();
+    for n in 1..=3 {
+        let (s, c) = a.req("POST", &format!("{p}/changes"), Some(json!({ "title": format!("c{n}"), "message": "m", "files": { format!("f{n}"): { "content": "x\n" } } })), ada).await;
+        assert_eq!(s, StatusCode::CREATED, "{c}");
+        ids.push(c["id"].as_str().unwrap().to_string());
+        a.req("POST", &format!("{p}/work"), Some(json!({ "title": format!("w{n}") })), ada).await;
+    }
+    // #1 has the most comments; #2 was updated last.
+    for body in ["one", "two"] {
+        let (s, v) = a.req("POST", &format!("/v1/code/changes/{}/comments", ids[0]), Some(json!({ "body": body })), bob).await;
+        assert_eq!(s, StatusCode::CREATED, "{v}");
+    }
+    a.req("POST", &format!("/v1/code/changes/{}/comments", ids[2]), Some(json!({ "body": "three" })), bob).await;
+    tokio::time::sleep(std::time::Duration::from_millis(1100)).await;
+    a.req("PATCH", &format!("/v1/code/changes/{}", ids[1]), Some(json!({ "title": "c2 again" })), ada).await;
+    let titles = async |q: &str| -> Vec<String> {
+        let (s, v) = a.req("GET", &format!("{p}/changes?{q}"), None, None).await;
+        assert_eq!(s, StatusCode::OK, "{q}: {v}");
+        v.as_array().unwrap().iter().map(|c| c["title"].as_str().unwrap().trim_end_matches(" again").to_string()).collect()
+    };
+    assert_eq!(titles("").await, ["c3", "c2", "c1"]);
+    assert_eq!(titles("sort=comments").await, ["c1", "c3", "c2"]);
+    assert_eq!(titles("sort=updated").await[0], "c2");
+    assert_eq!(titles("sort=created&direction=asc").await, ["c1", "c2", "c3"]);
+    assert_eq!(titles("sort=created&direction=asc&limit=1&page=2").await, ["c2"]);
+    assert_eq!(a.req("GET", &format!("{p}/changes?sort=updated&before=3"), None, None).await.0, StatusCode::BAD_REQUEST);
+    assert_eq!(a.req("GET", &format!("{p}/changes?sort=hearts"), None, None).await.0, StatusCode::BAD_REQUEST);
+    let (_, w) = a.req("GET", &format!("{p}/work?sort=created&direction=asc"), None, None).await;
+    let titles: Vec<&str> = w.as_array().unwrap().iter().map(|i| i["title"].as_str().unwrap()).collect();
+    assert_eq!(titles, ["w1", "w2", "w3"], "{w}");
+}
+
 // ── pictures in comments ──
 
 /// Pictures in comments: anyone signed in who reads the repo uploads one (told by its bytes,
@@ -1378,6 +1517,27 @@ async fn comment_pictures_are_the_repos_own() {
     assert_eq!(a.req("DELETE", &at(&his), None, Some(bob)).await.0, StatusCode::NO_CONTENT);
     assert_eq!(a.req("DELETE", &at(&hers), None, Some(ada)).await.0, StatusCode::NO_CONTENT);
     assert_eq!(a.req("GET", &at(&hers), None, None).await.0, StatusCode::NOT_FOUND);
+    // Someone who doesn't write the repo has a small share of it a day.
+    let mut took = Vec::new();
+    loop {
+        let (s, v) = upload("ada/pics", Some(bob), png.clone()).await;
+        if s != StatusCode::CREATED {
+            assert_eq!((s, v["code"].as_str()), (StatusCode::PAYLOAD_TOO_LARGE, Some("attachments_quota")), "{v}");
+            break;
+        }
+        took.push(v);
+    }
+    assert_eq!(took.len() as i64 + 1, code_control::attachments::MAX_OUTSIDE_DAY_COUNT, "his first one counts too");
+    assert_eq!(upload("ada/pics", Some(ada), png.clone()).await.0, StatusCode::CREATED, "a writer's share is her own");
+    // A day on, what nothing links goes; what a comment links stays, and counts against the repo.
+    let (_, issue) = a.req("POST", "/v1/code/repos/ada/pics/work", Some(json!({ "title": "look" })), Some(ada)).await;
+    let (s, v) = a.req("POST", &format!("/v1/code/work/{}/comments", issue["id"].as_str().unwrap()), Some(json!({ "body": pic["markdown"] })), Some(bob)).await;
+    assert_eq!(s, StatusCode::CREATED, "{v}");
+    let gone = a.code.sweep_attachments(i64::MAX).await.unwrap();
+    assert_eq!(gone, took.len() + 1, "his unlinked ones and hers");
+    assert_eq!(a.req("GET", &at(&took[0]), None, None).await.0, StatusCode::NOT_FOUND);
+    assert_eq!(a.raw("GET", path, None, None).await, (StatusCode::OK, png.clone()));
+    assert_eq!(a.code.sweep_attachments(i64::MAX).await.unwrap(), 0, "a linked one stays");
     // Renamed, the repo's pictures still answer where comments link them, and a browser's copy
     // is still good.
     a.req("PATCH", "/v1/code/repos/ada/pics", Some(json!({ "name": "photos" })), Some(ada)).await;
@@ -1432,6 +1592,8 @@ async fn closing_keywords_close_issues_when_the_pull_request_lands() {
     // Linked as soon as it says so (the issue lists it).
     assert_eq!(work(&app).await["linked"][0]["id"].as_str(), Some(cid));
     assert!(work(&code_only).await["linked"].as_array().unwrap().is_empty());
+    // Another repo's issue never lists it: its readers aren't this repo's (a private one's title).
+    assert!(work(&lib).await["linked"].as_array().unwrap().is_empty());
     let (s, v) = a.req("POST", &format!("/v1/code/changes/{cid}/land"), None, ada).await;
     assert!(s.is_success(), "{s} {v}");
     let state = async |id: &str| a.req("GET", &format!("/v1/code/work/{id}"), None, Some(PROFILE_ADMIN)).await.1["state"].clone();
@@ -1477,6 +1639,95 @@ async fn a_pull_request_squashes_into_one_commit_when_it_lands() {
     let cs = a.code.store.changeset(repo_id, &tip).unwrap().unwrap();
     assert_eq!(cs.parents, vec![before], "one commit on main");
     let number = landed["number"].as_i64().unwrap();
-    assert_eq!(String::from_utf8_lossy(&cs.message), format!("Add a and b (#{number})\n\nTwo steps.\n"));
+    // The last commit's author; the other's a co-author (GitHub's trailer).
+    assert_eq!(cs.author.name(), "ana");
+    let first = a.code.store.changeset(repo_id, &head).unwrap().unwrap().author;
+    assert_eq!(String::from_utf8_lossy(&cs.message), format!("Add a and b (#{number})\n\nTwo steps.\n\nCo-authored-by: {} <{}>\n", first.name(), first.email()));
     assert_eq!(cs.files.keys().map(|p| p.to_string()).collect::<Vec<_>>(), ["a", "b"]);
+
+    // A branch that merged main (its merge base on the merge's other side) squashes to its own files.
+    let c2 = a.ok("POST", &format!("{p}/changes"), Some(json!({ "title": "Add c", "message": "c", "files": { "c": { "content": "c\n" } } }))).await;
+    let c2id = c2["id"].as_str().unwrap();
+    a.ok("POST", &format!("{p}/land"), Some(json!({ "message": "y", "files": { "y": { "content": "y\n" } } }))).await;
+    let main = a.code.store.get_ref(repo_id, "main").unwrap().unwrap();
+    let c2head = a.code.store.resolve(repo_id, c2["head"].as_str().unwrap()).unwrap().unwrap();
+    let y = (code_store::RepoPath::new("y").unwrap(), code_store::Edit::Write { content: "y\n".into(), mode: code_store::Mode::Regular });
+    let merged = a
+        .code
+        .store
+        .create_changeset(repo_id, code_store::NewChangeset { base: Some(c2head), other_parents: vec![main], author: code_store::Signature::now("ana", "ana@x.dev"), committer: None, message: "merge main".into(), edits: vec![y] })
+        .await
+        .unwrap();
+    a.ok("POST", &format!("/v1/code/changes/{c2id}/revise"), Some(json!({ "changeset": code_control::cs_id(&merged) }))).await;
+    let (s, v) = a.req("POST", &format!("/v1/code/changes/{c2id}/land"), Some(json!({ "method": "squash" })), None).await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    let tip = a.code.store.get_ref(repo_id, "main").unwrap().unwrap();
+    let cs = a.code.store.changeset(repo_id, &tip).unwrap().unwrap();
+    assert_eq!((cs.parents.clone(), cs.files.keys().map(|p| p.to_string()).collect::<Vec<_>>()), (vec![main], vec!["c".to_string()]));
+}
+
+// ── reverting a landed pull request ──
+
+/// Revert (GitHub's button on a merged pull request): a new pull request that undoes every file a
+/// landed one's commits touched, opened (not landed), on its own head so landing it keeps what
+/// landed since on other files; one that hasn't landed can't be reverted.
+#[tokio::test]
+async fn a_landed_pull_request_is_reverted_by_a_new_one() {
+    let a = app(None);
+    a.repo("acme", "rv").await;
+    let p = "/v1/code/repos/acme/rv";
+    a.ok("POST", &format!("{p}/land"), Some(json!({ "message": "init", "files": { "README.md": { "content": "hi\n" }, "keep": { "content": "1\n" } } }))).await;
+    let c = a.ok("POST", &format!("{p}/changes"), Some(json!({ "title": "Add a", "message": "one", "files": { "a": { "content": "a\n" }, "keep": { "content": "2\n" } } }))).await;
+    let cid = c["id"].as_str().unwrap();
+    assert_eq!(a.req("POST", &format!("/v1/code/changes/{cid}/revert"), None, None).await.0, StatusCode::CONFLICT, "not landed yet");
+    a.ok("POST", &format!("/v1/code/changes/{cid}/land"), None).await;
+    // Main moves on another file.
+    a.ok("POST", &format!("{p}/land"), Some(json!({ "message": "z", "files": { "z": { "content": "z\n" } } }))).await;
+    let (s, rv) = a.req("POST", &format!("/v1/code/changes/{cid}/revert"), None, None).await;
+    assert_eq!(s, StatusCode::CREATED, "{rv}");
+    assert_eq!((rv["state"].as_str(), rv["title"].as_str()), (Some("open"), Some("Revert \"Add a\"")), "{rv}");
+    assert_eq!(rv["body"].as_str(), Some(format!("Reverts #{}.", c["number"]).as_str()));
+    let rid = rv["id"].as_str().unwrap();
+    let (s, v) = a.req("POST", &format!("/v1/code/changes/{rid}/land"), None, None).await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    let read = async |path: &str| a.raw("GET", &format!("{p}/blob/main/{path}"), None, None).await;
+    assert_eq!(read("a").await.0, StatusCode::NOT_FOUND, "its file is gone");
+    assert_eq!(read("keep").await, (StatusCode::OK, b"1\n".to_vec()), "its edit is undone");
+    assert_eq!(read("z").await, (StatusCode::OK, b"z\n".to_vec()), "what landed since stays");
+
+    // What landed is undone, not the pull request's own head: two commits on one file, rebased
+    // onto a main that moved, then squashed.
+    for method in ["rebase", "squash"] {
+        let c = a.ok("POST", &format!("{p}/changes"), Some(json!({ "title": "Twice", "message": "f1", "files": { "f": { "content": "1\n" } } }))).await;
+        let cid = c["id"].as_str().unwrap();
+        a.ok("POST", &format!("/v1/code/changes/{cid}/revise"), Some(json!({ "message": "f2", "files": { "f": { "content": "2\n" } } }))).await;
+        a.ok("POST", &format!("{p}/land"), Some(json!({ "message": "y", "files": { "y": { "content": "y\n" } } }))).await;
+        let (s, v) = a.req("POST", &format!("/v1/code/changes/{cid}/land"), Some(json!({ "method": method })), None).await;
+        assert_eq!(s, StatusCode::OK, "{method}: {v}");
+        let rv = a.ok("POST", &format!("/v1/code/changes/{cid}/revert"), None).await;
+        let rid = rv["id"].as_str().unwrap().to_string();
+        let cmp = a.ok("GET", &format!("{p}/compare/{}...{}", rv["base"].as_str().unwrap(), rv["head"].as_str().unwrap()), None).await;
+        assert!(cmp["files"].to_string().contains("\"f\""), "{method}: the revert shows the file it undoes: {cmp}");
+        let (s, v) = a.req("POST", &format!("/v1/code/changes/{rid}/land"), None, None).await;
+        assert_eq!(s, StatusCode::OK, "{method}: {v}");
+        assert_eq!(read("f").await.0, StatusCode::NOT_FOUND, "{method}");
+        assert_eq!(read("y").await, (StatusCode::OK, b"y\n".to_vec()), "{method}");
+        // The revert reverted brings it back.
+        let again = a.ok("POST", &format!("/v1/code/changes/{rid}/revert"), None).await;
+        let (s, v) = a.req("POST", &format!("/v1/code/changes/{}/land", again["id"].as_str().unwrap()), None, None).await;
+        assert_eq!(s, StatusCode::OK, "{method}: {v}");
+        assert_eq!(read("f").await, (StatusCode::OK, b"2\n".to_vec()), "{method}");
+        a.ok("POST", &format!("{p}/land"), Some(json!({ "message": "rm f", "files": { "f": { "delete": true } } }))).await;
+    }
+
+    // Its commits on the branch before it landed (pushed there, or a stack's): the landing added
+    // nothing onto anything, and its own head over its base is what's undone.
+    let c = a.ok("POST", &format!("{p}/changes"), Some(json!({ "title": "Pushed", "message": "g", "files": { "g": { "content": "g\n" } } }))).await;
+    let cid = c["id"].as_str().unwrap();
+    a.ok("POST", &format!("{p}/land"), Some(json!({ "changeset": c["head"] }))).await;
+    a.ok("POST", &format!("/v1/code/changes/{cid}/land"), None).await;
+    let rv = a.ok("POST", &format!("/v1/code/changes/{cid}/revert"), None).await;
+    let (s, v) = a.req("POST", &format!("/v1/code/changes/{}/land", rv["id"].as_str().unwrap()), None, None).await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    assert_eq!(read("g").await.0, StatusCode::NOT_FOUND);
 }

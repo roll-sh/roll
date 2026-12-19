@@ -35,6 +35,7 @@ pub mod closes;
 pub mod squash;
 pub(crate) mod auto_land;
 pub mod releases;
+pub mod milestones;
 mod secret_leaks;
 mod unstored;
 pub mod mcp;
@@ -56,7 +57,7 @@ pub mod streams;
 pub mod trackers;
 pub mod webhooks;
 
-pub use ext::{About, AppsReach, Asker, Billing, JobEnd, Warmth, Cause, CredentialValue, FlowPolicy, FoundLeak, GrantReach, Marked, Platform, PreviewBackend, PreviewKeys, ProfileSecrets, PushScan, Ran, RanOn, Refused, Reread, Revealed, RunOutcome, Runner, SecretEnv, SecretsAsker, Stage, StoreCredential, StoreTarget, StoredCredential, Timings, Tree};
+pub use ext::{About, AppsReach, Asker, Billing, JobEnd, Warmth, Cause, CredentialValue, FlowPolicy, FoundLeak, GrantReach, Marked, Platform, PreviewBackend, PreviewKeys, ProfileSecrets, TurnGrant, PushScan, Ran, RanOn, Refused, Reread, Revealed, RunOutcome, Runner, SecretEnv, SecretsAsker, Stage, StoreCredential, StoreTarget, StoredCredential, Timings, Tree};
 pub use orgs::{OrgAccess, OrgPeople, OrgPerson, OrgReach, Orgs, PublicOrg, RepoPermission};
 pub use service::{FileWrite, LandOutcome, WriteFiles};
 
@@ -715,7 +716,14 @@ pub struct Code {
     pub(crate) product_pressers: parking_lot::RwLock<std::collections::HashMap<String, chatops::product::ProductPresser>>,
     /// roll's accounts, for linking chat identities (rolld), once set.
     pub(crate) chat_accounts: std::sync::OnceLock<chatops::product::ChatAccounts>,
+    /// What deploys a repo where anyone reads it (rolld: roll apps), once set ([`DeploysFrom`]).
+    pub(crate) deploys_from: std::sync::OnceLock<DeploysFrom>,
 }
+
+/// Where a repo (`owner/name`) is deployed for anyone to read on each push, in words, when it is
+/// (rolld: roll apps' services following it with no access restriction). The flow guard counts a
+/// write to such a repo as sending data out ([`Code::sends_out`]).
+pub type DeploysFrom = Arc<dyn Fn(&str) -> Option<String> + Send + Sync>;
 
 /// The databases a [`Code`] runs on: code-store's, code-control's, and the cluster's tables
 /// (code-control's database unless given).
@@ -800,6 +808,7 @@ impl Code {
             leak_handler: Default::default(),
             product_pressers: Default::default(),
             chat_accounts: Default::default(),
+            deploys_from: Default::default(),
             summaries: Default::default(),
             last_changes: Cache::new(4096),
             readmes: Cache::new(1024),
@@ -864,6 +873,7 @@ impl Code {
         clone_packs::start(&code);
         hosts::start(&code);
         mail::start(&code);
+        attachments::start(&code);
         Ok(code)
     }
 
@@ -1052,13 +1062,20 @@ impl Code {
             {
                 return Ok(c);
             }
+            mcp_flow::operator_asks();
             return Ok(Caller::Admin);
         }
         let Some(token) = token else { return Ok(Caller::Anonymous) };
         if self.config.admin_token.as_ref().is_some_and(|admin| constant_eq(token.as_bytes(), admin.as_bytes())) || self.config.operator_token.as_ref().is_some_and(|op| op.matches(token)) {
+            mcp_flow::operator_asks();
             return Ok(Caller::Admin);
         }
-        self.owner_token_caller(token, false)?.ok_or(Error::Unauthorized)
+        let c = self.owner_token_caller(token, false)?.ok_or(Error::Unauthorized)?;
+        // A person's own roll code token: what it asks a bot has no platform (bots.md §5.14).
+        if matches!(c, Caller::Owner { bot: None, .. }) {
+            mcp_flow::code_token_asks();
+        }
+        Ok(c)
     }
 
     /// An owner's `rlc_` token as its caller (`None`: no such token; with `bots_only`, also any

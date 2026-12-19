@@ -133,6 +133,13 @@ impl EnvSource for Engine {
         for other in services.iter().filter(|x| !replay && !x.worker) {
             set(&mut env, &format!("ROLL_PREVIEW_URL_{}", env_suffix(&other.name)), other.url.clone());
         }
+        // The project's stable OAuth callback (docs/previews.md, "OAuth callbacks"), which roll's
+        // proxy hands a provider's answer back from: a trusted preview's web services only, never a
+        // fork's (whatever its roll.toml says) nor a run on a copy of its data.
+        env.retain(|(k, _)| k != "ROLL_OAUTH_REDIRECT_URI");
+        if r.trusted && !spec.worker && !earlier.is_some_and(crate::on_a_copy) {
+            set(&mut env, "ROLL_OAUTH_REDIRECT_URI", self.oauth_redirect_uri(&r.project_id));
+        }
         // The key that opens them to it (`x-roll-preview-key`; the runtime's gate): its own
         // preview's only, never a name its repo or rules chose, and out of what the preview shows.
         env.retain(|(k, _)| k != "ROLL_PREVIEW_KEY");
@@ -194,6 +201,25 @@ impl EnvSource for Engine {
 }
 
 impl Engine {
+    /// The project's stable OAuth redirect URI on roll's preview domain ([`crate::oauth`]).
+    pub fn oauth_redirect_uri(&self, project: &str) -> String {
+        crate::oauth::redirect_uri(|h| self.cfg.url(h), project)
+    }
+
+    /// A preview's service's redirect with its `state` wrapped for the project's callback, as
+    /// previews' own proxy wraps one ([`crate::oauth::wrap_redirect`]): for a proxy that serves the
+    /// preview's hosts itself (roll apps' `pv-` environments). None: pass it as it came.
+    pub fn oauth_wrap(&self, preview: &str, service: &str, location: &str) -> Option<String> {
+        crate::oauth::wrap_redirect(&self.store, &self.cfg.domain, preview, service, location)
+    }
+
+    /// The authorize URL a sign-in a preview's page starts goes to (`/_roll/oauth/start?to=…`),
+    /// as previews' own proxy answers it ([`crate::oauth::start_for`]), or why not. The caller
+    /// let the visitor through the preview's gate first.
+    pub fn oauth_start(&self, preview: &str, service: &str, query: Option<&str>) -> Result<String, String> {
+        crate::oauth::start_for(&self.store, &self.cfg.domain, self.cfg.scheme == "http", preview, service, query)
+    }
+
     /// The sign-in a browser run takes first (`checks.login`: screenshots, `try`), and why there's
     /// none when the project has one: a fork's preview signs in with nothing (its code would get
     /// what's typed), and one whose variables can't be read is taken signed out.
@@ -320,6 +346,39 @@ impl Engine {
         let _ = self.store.log(preview, &msg);
         self.report(row).await;
     }
+}
+
+/// What a build its project's previews share is given (`roll.toml` `build_env = "project"`;
+/// docs/previews.md, "Builds shared across previews"), in place of the environment of the start
+/// that needed it: only what every preview of the project's own code gets alike at this
+/// revision. Later entries win, as in a start's:
+///
+/// 1. its `roll.toml` `env`;
+/// 2. the project's preview `env` overrides whose value isn't a reference (a `roll://…` is roll
+///    secrets' to read, into a preview's own environment);
+/// 3. `PORT`, `ROLL_REPO`, `ROLL_CHANGESET` and `ROLL_DEPLOYMENT`.
+///
+/// Nothing of one preview: no secrets environment (`pv-<id>`, so no dynamic credential, followed
+/// key or placeholder), no per-branch variable (`env_for`), no variable of the preview's own, no
+/// branch's URL or credential, no mail catcher's, traces' or OIDC variable, and none of
+/// `ROLL_PREVIEW*` and `ROLL_CHANGE` (only a start sets them: `roll.toml` and the project's rules
+/// both refuse a `ROLL_*` name). A mail provider's API key never goes to it either: a start
+/// whose mail is caught gets none, and a build sends no mail.
+pub(crate) fn shared_build_env(spec: &ServiceSpec, s: &Settings, repo: &str, revision: &str) -> Vec<(String, String)> {
+    let mut env = spec.env.clone();
+    for (k, v) in s.env.iter().filter(|(_, v)| !crate::settings::is_reference(v)) {
+        set(&mut env, k, v.clone());
+    }
+    env.retain(|(k, _)| !MAIL_API_KEYS.contains(&k.as_str()));
+    if !spec.worker {
+        set(&mut env, "PORT", spec.port.to_string());
+    }
+    set(&mut env, "ROLL_REPO", repo.to_string());
+    set(&mut env, "ROLL_CHANGESET", revision.to_string());
+    if !revision.is_empty() {
+        set(&mut env, "ROLL_DEPLOYMENT", revision.to_string());
+    }
+    env
 }
 
 /// Mail providers' API keys a preview's code could send real mail with: removed while mail is

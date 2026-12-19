@@ -195,6 +195,13 @@ impl Tool {
         a["openWorldHint"] == true && a["readOnlyHint"] != true
     }
 
+    /// It can send data out when where it writes is public, which only the gate knows: its row's
+    /// `lands` or `publishes` (a public bucket, a preview's change on a public repo). The flow
+    /// guard may ask about it, so it keeps the `approval` argument.
+    pub fn lands_somewhere(&self) -> bool {
+        PREPARED.get(self.name).is_some_and(|p| p.lands)
+    }
+
     /// What it answers is data that isn't public (the flow guard's private mark): a product's data
     /// ([`answers_data`]) or a revealed value.
     pub fn private(&self) -> bool {
@@ -737,73 +744,6 @@ fn advisors() -> Value {
 ) a ORDER BY kind, \"table\"" })
 }
 
-/// What a statement's text shows: never one that sets a password (`ALTER ROLE … PASSWORD '…'`,
-/// recorded in the clear by `pg_stat_statements` before roll sent SCRAM verifiers, and by anyone's
-/// own SQL since), which a read-only grant would otherwise read back.
-const SHOWN_QUERY: &str = "CASE WHEN query ~* '\\mpassword\\M' THEN '[not shown: a statement that sets a password]' ELSE left(query, {n}) END";
-
-/// The slowest statements by mean time (`pg_stat_statements`, which every compute preloads; the
-/// database needs it made once: `postgres_create_extension`).
-fn slow_queries() -> Value {
-    json!({ "read_only": true, "sql": format!("SELECT {} AS query, calls, round(mean_exec_time::numeric, 2) AS mean_ms, round(total_exec_time::numeric, 2) AS total_ms, rows, round((100.0 * shared_blks_hit / nullif(shared_blks_hit + shared_blks_read, 0))::numeric, 1) AS cache_hit_pct \
-FROM pg_stat_statements WHERE dbid = (SELECT oid FROM pg_database WHERE datname = current_database()) AND query NOT LIKE '%pg_stat_statements%' \
-ORDER BY mean_exec_time DESC LIMIT 20", SHOWN_QUERY.replace("{n}", "500")) })
-}
-
-/// Every client session on the database now, blocked ones first (Neon's and PlanetScale's live
-/// connections): what it runs, waits on and is blocked by, and how long its transaction has been
-/// open. Read-only (the read-only role has `pg_read_all_stats`).
-fn activity() -> Value {
-    json!({ "read_only": true, "sql": format!(r#"SELECT pid, usename AS "user", application_name AS app, client_addr::text AS client, state,
-  wait_event_type || coalesce(':' || wait_event, '') AS waiting_on, pg_blocking_pids(pid) AS blocked_by,
-  round(extract(epoch FROM now() - xact_start)::numeric, 1) AS transaction_s, round(extract(epoch FROM now() - query_start)::numeric, 1) AS query_s,
-  {} AS query
-FROM pg_stat_activity
-WHERE datname = current_database() AND pid <> pg_backend_pid() AND backend_type = 'client backend'
-ORDER BY cardinality(pg_blocking_pids(pid)) DESC, xact_start NULLS LAST"#, SHOWN_QUERY.replace("{n}", "300")) })
-}
-
-/// A database's health in one read (Neon's `inspect_database`): each check's value, `ok` or
-/// `warn`, and what it means.
-fn health_checks() -> Value {
-    json!({ "read_only": true, "sql": r#"SELECT name AS "check", value, status, detail FROM (
-  SELECT 1 AS n, 'cache hit rate' AS name, coalesce(round(100.0 * sum(blks_hit) / nullif(sum(blks_hit) + sum(blks_read), 0), 1)::text || '%', 'no reads yet') AS value,
-    CASE WHEN sum(blks_hit) + sum(blks_read) < 10000 OR 100.0 * sum(blks_hit) / (sum(blks_hit) + sum(blks_read)) >= 99 THEN 'ok' ELSE 'warn' END AS status,
-    'reads served from memory (judged from 10,000 reads on); under 99% the working set doesn''t fit (a bigger compute, or fewer scans: postgres_slow_queries)' AS detail
-  FROM pg_stat_database WHERE datname = current_database()
-  UNION ALL
-  SELECT 2, 'index hit rate', coalesce(round(100.0 * sum(idx_blks_hit) / nullif(sum(idx_blks_hit) + sum(idx_blks_read), 0), 1)::text || '%', 'no index reads yet'),
-    CASE WHEN coalesce(sum(idx_blks_hit) + sum(idx_blks_read), 0) < 10000 OR 100.0 * sum(idx_blks_hit) / (sum(idx_blks_hit) + sum(idx_blks_read)) >= 99 THEN 'ok' ELSE 'warn' END,
-    'index reads served from memory'
-  FROM pg_statio_user_indexes
-  UNION ALL
-  SELECT 3, 'dead rows', coalesce(string_agg(relname || ' ' || n_dead_tup || ' (' || round(100.0 * n_dead_tup / nullif(n_live_tup + n_dead_tup, 0)) || '%)', ', ' ORDER BY n_dead_tup DESC), 'none'),
-    CASE WHEN count(*) = 0 THEN 'ok' ELSE 'warn' END,
-    'tables with 10,000 or more dead rows and over 20% of them: bloat until vacuum reclaims it'
-  FROM (SELECT relname, n_dead_tup, n_live_tup FROM pg_stat_user_tables WHERE n_dead_tup >= 10000 AND n_dead_tup > 0.2 * (n_live_tup + n_dead_tup) ORDER BY n_dead_tup DESC LIMIT 5) d
-  UNION ALL
-  SELECT 4, 'oldest open transaction', coalesce(round(max(extract(epoch FROM now() - xact_start)))::text || ' s', 'none'),
-    CASE WHEN coalesce(max(extract(epoch FROM now() - xact_start)), 0) < 300 THEN 'ok' ELSE 'warn' END,
-    'a transaction open for minutes holds locks and keeps vacuum from cleaning up (postgres_activity shows whose)'
-  FROM pg_stat_activity WHERE datname = current_database() AND xact_start IS NOT NULL AND pid <> pg_backend_pid()
-  UNION ALL
-  SELECT 5, 'idle in transaction', count(*)::text, CASE WHEN count(*) = 0 THEN 'ok' ELSE 'warn' END,
-    'sessions that began a transaction and went quiet: they hold their locks'
-  FROM pg_stat_activity WHERE datname = current_database() AND state LIKE 'idle in transaction%'
-  UNION ALL
-  SELECT 6, 'connections', count(*)::text || ' of ' || current_setting('max_connections'),
-    CASE WHEN count(*) < 0.8 * current_setting('max_connections')::int THEN 'ok' ELSE 'warn' END,
-    'client connections against the limit (a pooler, or fewer idle connections)'
-  FROM pg_stat_activity WHERE backend_type = 'client backend'
-  UNION ALL
-  SELECT 7, 'transaction id age', age(datfrozenxid)::text, CASE WHEN age(datfrozenxid) < 500000000 THEN 'ok' ELSE 'warn' END,
-    'past about 2 billion Postgres stops taking writes; vacuum freezes old rows'
-  FROM pg_database WHERE datname = current_database()
-  UNION ALL
-  SELECT 8, 'database size', pg_size_pretty(pg_database_size(current_database())), 'ok', ''
-) checks ORDER BY n"# })
-}
-
 /// TypeScript interfaces for every table, written by the query itself (Supabase's generated
 /// types): one per table, enums as unions of their labels, arrays, nullable columns `| null`.
 fn typescript_types() -> Value {
@@ -1066,13 +1006,13 @@ static TOOLS: &[Tool] = &[
     t("postgres_reset_branch", "Reset a branch", "Put a branch back to its parent's current state, in place: the same endpoint and connection string, its own changes gone (schema_only: then empty every table).", "postgres", "POST", "/v1/projects/{project}/branches/{branch}/reset", &[PROJECT, BRANCH, b("schema_only", Ty::Bool, "Keep only the structure")]),
     t("postgres_get_endpoint", "Get an endpoint", "An endpoint's compute: state (running, suspended), size limits and suspend timeout (connection strings need reveal).", "postgres", "GET", "/v1/endpoints/{endpoint}", &[ENDPOINT]),
     t("postgres_update_endpoint", "Resize an endpoint", "An endpoint's autoscaling limits and how long it idles before suspending.", "postgres", "PATCH", "/v1/endpoints/{endpoint}", &[ENDPOINT, b("min_cu", Ty::Num, "Smallest size (compute units)"), b("max_cu", Ty::Num, "Largest size"), b("suspend_timeout_s", Ty::Int, "Idle seconds before suspending")]),
-    t("postgres_query", "Query Postgres (read-only)", "Run read-only SQL on an endpoint, one statement a call: it runs in a read-only transaction that is always rolled back, so writes fail. Returns columns and rows. A suspended endpoint starts first, which takes a few seconds.", "postgres", "POST", "/v1/endpoints/{endpoint}/query", &[ENDPOINT, breq("sql", Ty::Str, "SQL to run")]).fixed(read_only),
+    t("postgres_query", "Query Postgres (read-only)", "Run read-only SQL on an endpoint, one statement a call: it runs in a read-only transaction that is always rolled back, so writes fail. It reads the app's tables, views and sequences as a reader, not their owner: row-level security filters rows, and a table made through the superuser's own connection isn't readable until a write takes it over. Returns columns and rows. A suspended endpoint starts first, which takes a few seconds.", "postgres", "POST", "/v1/endpoints/{endpoint}/query", &[ENDPOINT, breq("sql", Ty::Str, "SQL to run")]).fixed(read_only),
     t("postgres_execute", "Execute SQL", "Run SQL that may change data or schema (INSERT, UPDATE, DDL) on an endpoint. Without admin on the endpoint it runs as a role that owns the database's objects but isn't the superuser: making roles, untrusted extensions, COPY … PROGRAM and the server's files need admin (and on roll's hosted fleet aren't available at all: there admin's SQL runs as the branch's own role), and dropping a table, column or schema needs delete.", "postgres", "POST", "/v1/endpoints/{endpoint}/query", &[ENDPOINT, breq("sql", Ty::Str, "SQL to run")]).fixed(writes).destructive(),
     t("postgres_describe_schema", "Describe the schema", "Every table's columns and types on an endpoint (read-only).", "postgres", "POST", "/v1/endpoints/{endpoint}/query", &[ENDPOINT]).fixed(describe_schema),
     t("postgres_explain", "Explain a query", "A statement's plan as JSON (EXPLAIN, FORMAT JSON), without running it: which indexes it uses, its estimated cost and rows. For real timings, postgres_query with EXPLAIN ANALYZE.", "postgres", "POST", "/v1/endpoints/{endpoint}/query", &[ENDPOINT, breq("sql", Ty::Str, "The statement")]).fixed(read_only).wraps(explain),
-    t("postgres_activity", "What's running and blocking queries", "Every client session on an endpoint now: user, application (`roll tok_…` or `roll usr_…`: SQL that token or person sent through roll), state, what it waits on, which sessions block it (blocked_by), how long its transaction and query have run, and its query (300 characters). Blocked sessions first. Start here when queries hang or time out.", "postgres", "POST", "/v1/endpoints/{endpoint}/query", &[ENDPOINT]).fixed(activity),
-    t("postgres_health_checks", "Database health checks", "A database's health in one read, each check ok or warn with what it means: cache and index hit rates, tables bloated with dead rows, the oldest open transaction, sessions idle in a transaction, connections against the limit, transaction ID age, and size.", "postgres", "POST", "/v1/endpoints/{endpoint}/query", &[ENDPOINT]).fixed(health_checks),
-    t("postgres_slow_queries", "Slowest queries", "The 20 slowest statements by mean time, with calls, rows and cache hit rate (pg_stat_statements; if it's missing, postgres_create_extension makes it once).", "postgres", "POST", "/v1/endpoints/{endpoint}/query", &[ENDPOINT]).fixed(slow_queries),
+    t("postgres_activity", "What's running and blocking queries", "Every client session on an endpoint now: user, application (`roll tok_…` or `roll usr_…`: SQL that token or person sent through roll), state, what it waits on, which sessions block it (blocked_by), how long its transaction and query have run, and its query (300 characters; another role's, such as the superuser's, and one holding a password aren't shown). Blocked sessions first, then the database's health checks (`checks`). Start here when queries hang or time out.", "postgres", "GET", "/v1/endpoints/{endpoint}/activity", &[ENDPOINT]),
+    t("postgres_health_checks", "Database health checks", "A database's health in one read, each check ok or warn with what it means: cache and index hit rates, tables bloated with dead rows, the oldest open transaction, sessions idle in a transaction, connections against the limit, transaction ID age, and size (`checks`), with the sessions now beside them.", "postgres", "GET", "/v1/endpoints/{endpoint}/activity", &[ENDPOINT]),
+    t("postgres_slow_queries", "Slowest queries", "The 20 slowest statements by mean time that the database's own roles ran (the app's and roll's query roles), with calls, rows and cache hit rate (pg_stat_statements; if it's missing, postgres_create_extension makes it once). A statement that could hold a password isn't shown.", "postgres", "GET", "/v1/endpoints/{endpoint}/slow-queries", &[ENDPOINT]),
     t("postgres_advisors", "Database advice", "What's worth fixing: unused indexes, foreign keys without an index, tables without a primary key, large tables read by sequential scans.", "postgres", "POST", "/v1/endpoints/{endpoint}/query", &[ENDPOINT]).fixed(advisors),
     t("postgres_create_extension", "Make an extension roll vets", "Make an extension only a superuser may make, from roll's short list (pg_stat_statements, which postgres_slow_queries reads). Trusted extensions (pgcrypto, citext, pg_trgm, …) are made with CREATE EXTENSION through postgres_execute.", "postgres", "POST", "/v1/endpoints/{endpoint}/extensions", &[ENDPOINT, breq("name", Ty::Str, "Extension name (pg_stat_statements)")]),
     t("postgres_list_extensions", "Extensions", "Extensions installed and available, with versions.", "postgres", "POST", "/v1/endpoints/{endpoint}/query", &[ENDPOINT]).fixed(extensions),
@@ -1089,7 +1029,7 @@ static TOOLS: &[Tool] = &[
     t("redis_overview", "roll Redis here", "What roll Redis offers here: its version, region, defaults, endpoints (RESP, HTTP, TLS), storage and pricing.", "redis", "GET", "/v1/redis", &[]),
     t("redis_create_replica", "Add a read replica", "A read replica of a Redis database: its own address that follows the primary, for reads. Its password is a credential (shown only to a caller that may reveal).", "redis", "POST", "/v1/redis/databases/{database}/replicas", &[REDIS]),
     t("redis_delete_replica", "Remove a read replica", "Remove one of a database's read replicas: its address stops answering.", "redis", "DELETE", "/v1/redis/replicas/{replica}", &[req("replica", "Replica id")]),
-    t("redis_create_database", "Create a Redis database", "A new serverless Redis database.", "redis", "POST", "/v1/redis/databases", &[breq("name", Ty::Str, "Database name"), b("max_memory_mb", Ty::Int, "Memory limit"), b("eviction_policy", Ty::Choice(&["noeviction", "allkeys-lru", "allkeys-lfu", "allkeys-random", "allkeys-lrm", "volatile-lru", "volatile-lfu", "volatile-random", "volatile-ttl", "volatile-lrm"]), "What goes when memory is full (default noeviction)"), IN_PROJECT]),
+    t("redis_create_database", "Create a Redis database", "A new serverless Redis database.", "redis", "POST", "/v1/redis/databases", &[breq("name", Ty::Str, "Database name"), b("max_memory_mb", Ty::Int, "Memory limit"), b("eviction_policy", Ty::Choice(&["noeviction", "allkeys-lru", "allkeys-lfu", "allkeys-random", "allkeys-lrm", "volatile-lru", "volatile-lfu", "volatile-random", "volatile-ttl", "volatile-lrm"]), "What goes when memory is full (default noeviction)"), b("protected", Ty::Bool, "Only the workspace project's admins change it or read its credentials (a project admin's call; default false)"), IN_PROJECT]),
     t("redis_delete_database", "Delete a Redis database", "Delete a database and its data. Irreversible.", "redis", "DELETE", "/v1/redis/databases/{database}", &[REDIS]),
     t("redis_create_branch", "Branch a Redis database", "A fork of a database's data, now or at a point in time.", "redis", "POST", "/v1/redis/databases/{database}/branches", &[REDIS, breq("name", Ty::Str, "Branch name"), b("at", Ty::Int, "Unix seconds")]),
     t("redis_command", "Run a Redis command", "Run one command on a database, e.g. [\"GET\", \"key\"]. Read-only commands are reads; FLUSHDB and FLUSHALL delete.", "redis", "POST", "/v1/redis/databases/{database}/command", &[REDIS, breq("command", Ty::Arr, "The command and its arguments")]),
@@ -1098,11 +1038,11 @@ static TOOLS: &[Tool] = &[
     t(
         "redis_update_database",
         "Change a Redis database",
-        "Change a database's name, memory limit, eviction policy, durability, idle timeout or history: what's left out stays.",
+        "Change a database's name, memory limit, eviction policy, durability, idle timeout, history or protection: what's left out stays.",
         "redis",
         "PATCH",
         "/v1/redis/databases/{database}",
-        &[REDIS, b("name", Ty::Str, "Name"), b("max_memory_mb", Ty::Int, "Memory limit in MB"), b("eviction_policy", Ty::Choice(&["noeviction", "allkeys-lru", "allkeys-lfu", "allkeys-random", "allkeys-lrm", "volatile-lru", "volatile-lfu", "volatile-random", "volatile-ttl", "volatile-lrm"]), "What goes when memory is full"), b("durability", Ty::Str, "How writes are kept"), b("idle_timeout_s", Ty::Int, "Seconds idle before it sleeps"), b("history_retention_s", Ty::Int, "Seconds of history for restores")],
+        &[REDIS, b("name", Ty::Str, "Name"), b("max_memory_mb", Ty::Int, "Memory limit in MB"), b("eviction_policy", Ty::Choice(&["noeviction", "allkeys-lru", "allkeys-lfu", "allkeys-random", "allkeys-lrm", "volatile-lru", "volatile-lfu", "volatile-random", "volatile-ttl", "volatile-lrm"]), "What goes when memory is full"), b("durability", Ty::Str, "How writes are kept"), b("idle_timeout_s", Ty::Int, "Seconds idle before it sleeps"), b("history_retention_s", Ty::Int, "Seconds of history for restores"), b("protected", Ty::Bool, "Only the workspace project's admins change it or read its credentials (a project admin's call)")],
     ),
     t("redis_list_replicas", "List Redis replicas", "A database's read replicas and their lag.", "redis", "GET", "/v1/redis/databases/{database}/replicas", &[REDIS]),
     // ── storage ──
@@ -1394,6 +1334,12 @@ static TOOLS: &[Tool] = &[
     t("search_revoke_browser_key", "Revoke a browser key", "Revoke one of a cluster's browser keys at once: pages shipping it stop getting answers (on a deleted cluster the revoke is applied by its restore).", "search", "DELETE", "/v1/search/clusters/{cluster}/browser-keys/{key}", &[req("cluster", "Cluster id or name"), req("key", "Browser key id (from search_list_browser_keys)")]),
     t("search_create_inference_endpoint", "Create an inference endpoint keyed by a roll secret", "An inference endpoint (embeddings for semantic_text, sparse embeddings, reranking, completion) whose provider's API key comes from a roll secret of the project the cluster is in: roll reads the key as you (reveal on that secret), creates the endpoint with it and keeps it following the secret (a rotated value reaches the endpoint within seconds). The key is never in the call or the answer: config is {service, service_settings (model_id and the like; no api_key), task_settings?, chunking_settings?}, secret is {environment, key, path?, project?}. Services whose key is service_settings.api_key: openai, azureopenai, anthropic, cohere, mistral, voyageai, jinaai, googleaistudio, hugging_face, deepseek (not Bedrock's access keys or Vertex's service account; roll's own E5 needs no endpoint). It needs reveal on that secret allowed, not asked: roll reads it as you again at every rotation, so an approval can't stand in for it. The cluster then calls the provider.", "search", "POST", "/v1/search/clusters/{cluster}/inference/secrets", &[req("cluster", "Cluster id or name"), breq("inference_id", Ty::Str, "The endpoint's id, e.g. my-embeddings"), breq("task_type", Ty::Choice(&["text_embedding", "sparse_embedding", "embedding", "rerank", "completion", "chat_completion"]), "What the endpoint does"), breq("config", Ty::Obj, "{service, service_settings (no api_key), task_settings?, chunking_settings?}"), breq("secret", Ty::Obj, "The roll secret holding the key: {environment, key, path?, project?}")]).open_world(),
     t("search_link_stream", "Index a roll stream's topic", "Link a topic of one of your roll streams to an index of the cluster: a stream connector reads the topic from its cursor on a schedule and indexes each record's JSON value (its _id partition-offset, or the record's key with id_from: key, where a record without a value deletes its key's document); a value that isn't one JSON object goes to <index>-dead-letter. It needs write on the cluster and read on the stream (a stream or topic you can't read is the same 403 as one that doesn't exist), and reads as you on every page, so losing read on the stream stops it. Its first sync starts at once. A sleeping cluster is woken when the topic has records past the cursor. The answer is the connector (as GET _connector/{id}); its jobs are in _connector/_sync_job.", "search", "POST", "/v1/search/clusters/{cluster}/connectors/roll-stream", &[req("cluster", "Cluster id or name"), breq("stream", Ty::Str, "The stream, by id or name"), breq("topic", Ty::Str, "The topic"), b("index_name", Ty::Str, "The index (made when missing; content-<topic> by default, and it must start with content-)"), b("id", Ty::Str, "The connector's id (letters, digits, - and _; generated when absent)"), b("name", Ty::Str, "The connector's name"), b("start", Ty::Choice(&["earliest", "latest"]), "Where a new link starts: earliest (default) or latest"), b("id_from", Ty::Choice(&["offset", "key"]), "offset (default: one document per record) or key (one per key, its latest record)"), b("interval", Ty::Str, "How often it reads while the cluster is loaded, a Quartz cron (every minute by default: 0 * * * * ?)")]),
+    t("search_link_postgres", "Index a roll Postgres table or query", "Feed an index of the cluster from a table (or one SELECT) of one of your roll Postgres databases: roll makes a read-only role of the connector's own there (it reads the app's tables through roll Postgres' fixed reader role and nothing more, never writes, never the superuser; it can sign in only while a sync runs and nobody ever sees its password), checks the table or query first (a column named _id or _timestamp is refused: rename it in a query), copies every row in key order, then keeps the index current: an incremental sync every 15 minutes reads rows whose incremental_column (an updated_at, or an ever-increasing number) is at or after the last sync's, and a daily full sync also deletes rows gone since (both Quartz crons you can set). Each row is a document of its columns as named, its _id the key's values joined by _. It needs write on the cluster and reveal on the database, and syncs only while you may still reveal it. The first (full) sync starts at once; follow it with search_get_postgres_link (its state: copying with its count so far, syncing, synced, lagging, paused, or failed with why; the cluster's status lists every link's). The answer is the link with its newest job.", "search", "POST", "/v1/search/clusters/{cluster}/connectors/roll-postgres", &[req("cluster", "Cluster id or name"), breq("project", Ty::Str, "The roll Postgres project, by id or name"), b("branch", Ty::Str, "The branch, by name or id (main by default)"), b("schema", Ty::Str, "The table's schema (public by default)"), b("table", Ty::Str, "The table (or query)"), b("query", Ty::Str, "One SELECT read instead of a table (needs key_column; name its tables with their schema, as public.products)"), b("key_column", Ty::Any, "The column (or columns, an array) whose values are a document's _id and the read order: unique, never NULL; a table's primary key by default"), b("incremental_column", Ty::Str, "A timestamp or ever-increasing column, such as updated_at: incremental syncs read only rows at or after the last sync's maximum (without it they read every row)"), b("index_name", Ty::Str, "The index (made when missing; content-<table> by default, and it must start with content-)"), b("id", Ty::Str, "The connector's id (letters, digits, - and _; generated when absent)"), b("name", Ty::Str, "The connector's name"), b("interval", Ty::Str, "How often an incremental sync runs, a Quartz cron (every 15 minutes by default: 0 0/15 * * * ?)"), b("full_interval", Ty::Str, "How often a full sync runs, which also deletes rows gone since (daily by default: 0 0 3 * * ?)")]),
+    t("search_list_postgres_links", "List a cluster's roll Postgres links", "The cluster's connectors fed from roll Postgres: each one's project, branch, table or query, key, incremental column, schedules, whether it's paused and how its last sync went.", "search", "GET", "/v1/search/clusters/{cluster}/connectors/roll-postgres", &[req("cluster", "Cluster id or name")]),
+    t("search_get_postgres_link", "Get a roll Postgres link", "One connector fed from roll Postgres: its state now (copying with its count so far, syncing, synced, lagging, paused, failed with why) and its newest job: status (pending, in_progress, completed, error, canceled), its error, and the documents it indexed and deleted.", "search", "GET", "/v1/search/clusters/{cluster}/connectors/roll-postgres/{connector}", &[req("cluster", "Cluster id or name"), req("connector", "The connector's id")]),
+    t("search_pause_postgres_link", "Pause a roll Postgres link", "Stop a connector fed from roll Postgres syncing: its schedules off and a job waiting or running canceled. The index stays as it is.", "search", "POST", "/v1/search/clusters/{cluster}/connectors/roll-postgres/{connector}/pause", &[req("cluster", "Cluster id or name"), req("connector", "The connector's id")]).undoable(),
+    t("search_resume_postgres_link", "Resume a roll Postgres link", "Start a paused roll Postgres connector's schedules again, with an incremental sync at once.", "search", "POST", "/v1/search/clusters/{cluster}/connectors/roll-postgres/{connector}/resume", &[req("cluster", "Cluster id or name"), req("connector", "The connector's id")]),
+    t("search_unlink_postgres", "Delete a roll Postgres link", "Delete a connector fed from roll Postgres and its jobs, and drop the role roll made for it in the database. The index and its documents stay.", "search", "DELETE", "/v1/search/clusters/{cluster}/connectors/roll-postgres/{connector}", &[req("cluster", "Cluster id or name"), req("connector", "The connector's id")]).destructive(),
     t("search_list_inference_secrets", "Inference endpoints keyed by a roll secret", "A cluster's inference endpoints whose API key comes from a roll secret, with the project and key each follows (a rotated value reaches the endpoint within seconds; never the value), and the projects whose secrets it could use.", "search", "GET", "/v1/search/clusters/{cluster}/inference/secrets", &[req("cluster", "Cluster id or name")]),
     t("search_branch_cluster", "Branch a search cluster", "A copy-on-write branch of a cluster, now or at a time within its history.", "search", "POST", "/v1/search/clusters/{cluster}/branches", &[req("cluster", "Cluster id or name"), breq("name", Ty::Str, "Branch name"), b("at", Ty::Int, "Unix seconds")]),
     t("search_reset_branch", "Reset a search cluster in place", "Put a search cluster's indices, data streams and their aliases back, in place, to a moment inside its history window (at, Unix seconds: undoes a bad _delete_by_query or migration) or to a copy of it (from: the undo copy a reset to a moment kept, or a branch of it made without at, with search_branch_cluster). Its id, name, URL, password, users, API keys, roles and settings stay as they are now, so a key made since keeps working; whatever was written after the moment or the copy is gone from it. A reset with at keeps what the cluster held as an undo copy (the answer's undo: {id, name, expires_at}; reset from it to undo; it is deleted at expires_at unless updated with expires_at null). Open scrolls and points in time are dropped. Read the answer's reset, not just the status: applied (200, with the cluster); dropped (409, final: the cluster was written meanwhile and stays as it was); pending (503, recorded and applied on its next load: don't send it again). Any other 409, 503 or 5xx: send it again, it converges. 400 and 404 are final.", "search", "POST", "/v1/search/clusters/{cluster}/reset", &[req("cluster", "The cluster's id or name"), b("at", Ty::Int, "Unix seconds inside its history window (history_window_s back)"), b("from", Ty::Str, "Or the copy to put back: its id or name")]).destructive(),
@@ -1627,7 +1573,7 @@ static TOOLS: &[Tool] = &[
         "/v1/secrets/projects/{project}/environments/{env}/secrets/{name}/versions/{v}/value",
         &[SECRET_PROJECT, ENV, req("name", "Secret name"), req_int("v", "Version number"), q("path", Ty::Str, "Folder"), q("type", Ty::Choice(&["shared", "personal"]), "personal: your own override instead of the shared value")],
     ),
-    t("secrets_request_value", "Ask a person for an API key or other secret value", "When you need a value you don't have (a vendor's API key, a webhook secret), don't ask for it in the chat: this answers a link where the person pastes it, sealed in their browser and written straight into the folder, so it never passes through the conversation. The link is set when roll knows the dashboard's address; the token (rlq_…) always comes back, and the page is <dashboard>/request/<token>. Give the link or token only to the person it's for, in a message to them: whoever opens it first can send values for these keys, and roll refuses to write either where others read (a repo, an issue, a comment). By default it takes one answer and expires in a day. An answer lands as a change by request:<id> on behalf of whoever asked (a change request in a protected environment), so it can be seen and rolled back. Follow it with secrets_list_value_requests.", "secrets", "POST", "/v1/secrets/projects/{project}/environments/{env}/value-requests", &[SECRET_PROJECT, ENV, q("path", Ty::Str, "Folder, e.g. /api (the root when left out)"), breq("keys", Ty::Arr, "1-20 key names to ask for"), b("note", Ty::Str, "What it's for, shown on the page (never the project or who asked)"), b("ttl_minutes", Ty::Int, "Minutes until it expires (5-43200; default 1440, a day)"), b("answers", Ty::Int, "How many times it may be answered (1-10; default 1)")]).fixed(value_request_defaults),
+    t("secrets_request_value", "Ask a person for an API key or other secret value", "When you need a value you don't have (a vendor's API key, a webhook secret), don't ask for it in the chat: this answers a link where the person pastes it, sealed in their browser and written straight into the folder, so it never passes through the conversation. The link is set when roll knows the dashboard's address; the token (rlq_…) always comes back, and the page is <dashboard>/request/<token>. Only the person it's for gets the link or token, in a message to them: whoever opens it first can send values for these keys, and roll refuses to write either where others read (a repo, an issue, a comment). By default it takes one answer and expires in a day. An answer lands as a change by request:<id> on behalf of whoever asked (a change request in a protected environment), so it can be seen and rolled back. Follow it with secrets_list_value_requests.", "secrets", "POST", "/v1/secrets/projects/{project}/environments/{env}/value-requests", &[SECRET_PROJECT, ENV, q("path", Ty::Str, "Folder, e.g. /api (the root when left out)"), breq("keys", Ty::Arr, "1-20 key names to ask for"), b("note", Ty::Str, "What it's for, shown on the page (never the project or who asked)"), b("ttl_minutes", Ty::Int, "Minutes until it expires (5-43200; default 1440, a day)"), b("answers", Ty::Int, "How many times it may be answered (1-10; default 1)")]).fixed(value_request_defaults),
     t("secrets_list_value_requests", "List secret value requests", "A project's value requests, newest first: keys, folder, whether each is open, answered, expired or cancelled, and what an answer became (a change or a change request). Never a value.", "secrets", "GET", "/v1/secrets/projects/{project}/value-requests", &[SECRET_PROJECT]),
     t("secrets_cancel_value_request", "Cancel a secret value request", "Close a value request so its link stops working (whoever asked, or an admin of the folder).", "secrets", "DELETE", "/v1/secrets/projects/{project}/value-requests/{id}", &[SECRET_PROJECT, req("id", "Value request id")]),
     t("secrets_renew_lease", "Renew a lease", "Push a dynamic credential's expiry out, as a long-running consumer does instead of restarting.", "secrets", "POST", "/v1/secrets/projects/{project}/leases/{id}/renew", &[SECRET_PROJECT, req("id", "Lease id"), b("ttl_minutes", Ty::Int, "Minutes from now")]),
@@ -1761,7 +1707,7 @@ static TOOLS: &[Tool] = &[
         "POST",
         "/v1/apps/services/{service}/environments/{env}/promote",
         &[SERVICE, ENV, breq("from", Ty::Str, "The environment to take it from"), b("message", Ty::Str, "Why"), b("expect", Ty::Str, "The deployment id you expect live in from (409 if it moved: promote what you checked)"), OVERRIDE],
-    ),
+    ).open_world(),
     t("apps_cancel_deploy", "Cancel a deploy", "Stop a deploy that hasn't gone live.", "apps", "POST", "/v1/apps/services/{service}/environments/{env}/deploys/{deploy}/cancel", &[SERVICE, ENV, req("deploy", "Deploy id")]),
     t(
         "apps_rollout",
@@ -1801,7 +1747,7 @@ static TOOLS: &[Tool] = &[
         &[SERVICE, ENV, b("paths", Ty::Arr, "1-100 absolute paths (any query; a trailing * is a prefix)"), b("tags", Ty::Arr, "1-100 cache tags its answers carried (any case)")],
     ),
     t("apps_restart_instance", "Restart one instance", "Replace one instance of a web service (a fresh one answers before this one drains; if it doesn't start, this one keeps serving). Instance names are in apps_get_environment. Production is a \"deploy\" action.", "apps", "POST", "/v1/apps/services/{service}/environments/{env}/instances/{name}/restart", &[SERVICE, ENV, req("name", "Instance id (instances[].id in apps_get_environment)")]),
-    t("apps_redeploy", "Redeploy", "Deploy what's running again with the current settings and variables (production is a \"deploy\" action).", "apps", "POST", "/v1/apps/services/{service}/environments/{env}/redeploy", &[SERVICE, ENV, b("message", Ty::Str, "Why"), b("closed", Ty::Bool, "Refuse (409) unless the environment builds closed"), OVERRIDE]),
+    t("apps_redeploy", "Redeploy", "Deploy what's running again with the current settings and variables (production is a \"deploy\" action).", "apps", "POST", "/v1/apps/services/{service}/environments/{env}/redeploy", &[SERVICE, ENV, b("message", Ty::Str, "Why"), b("closed", Ty::Bool, "Refuse (409) unless the environment builds closed"), OVERRIDE]).open_world(),
     t(
         "apps_run_job",
         "Run a job",
@@ -2047,7 +1993,8 @@ static TOOLS: &[Tool] = &[
     t("apps_delete_form_submission", "Delete a form submission", "Delete one submission for good (someone asked to be forgotten, or spam). Audited.", "apps", "DELETE", "/v1/apps/services/{service}/environments/{env}/forms/{form}/submissions/{submission}", &[SERVICE, ENV, req("form", "Form name"), req("submission", "Submission id")]),
     t("apps_rollback", "Roll back a deployment", "Roll an environment back to an earlier deploy, with the variables it went live with (keep_variables: true keeps today's). With no_traffic and variables: a view of that deploy at its own URL with some of the environment's variables given values of its own (another copy of the data), never put live.", "apps", "POST", "/v1/apps/services/{service}/environments/{env}/deploys/{deploy}/rollback", &[SERVICE, ENV, req("deploy", "Deploy id"), b("keep_variables", Ty::Bool, "Keep the variables as they are now"), b("no_traffic", Ty::Bool, "With variables: a view at its own URL, nothing switches"), b("variables", Ty::Obj, "With no_traffic: {NAME: value} for some of the environment's own variables (sealed, never listed)"), DATA_TOO, DRY_RUN, OVERRIDE])
     // With data it drops what the databases held since (not only because its action is deploy).
-    .destructive(),
+    .destructive()
+    .open_world(),
     t("apps_send_request", "Send a request", "A request of your own to an environment (a function's \"Send a request\", Cloud Run's Testing tab): method (GET by default; POST, PUT, PATCH, DELETE, HEAD, OPTIONS), a path on it with its query, headers and a text body, sent through roll past its sign-in, password or token as apps_fetch reads a page. Only a path is taken, never a host: it reaches nothing but the environment. Answers its status, every header, the body as text (at most 256 KiB, truncated past it) and took_ms. It can change the app's data, as any request to it can.", "apps", "POST", "/v1/apps/services/{service}/environments/{env}/fetch", &[SERVICE, ENV, b("method", Ty::Str, "GET, HEAD, POST, PUT, PATCH, DELETE or OPTIONS (GET by default)"), b("path", Ty::Str, "A path on the environment with its query, / by default"), b("headers", Ty::Obj, "Headers to send, {name: value} (at most 50; not Host, Content-Length, connection headers or x-roll-*)"), b("body", Ty::Str, "The body as text, at most 1 MiB (none with GET or HEAD)")]),
     t("apps_function_code", "A function's code", "A function from the dashboard: the text of its index.ts and the few modules beside it, as the environment's newest version has them ([{path, text}] and that deployment; none before its first deploy). What the dashboard's editor opens. Needs reveal, as a deployment's source does: a key can be typed into its code.", "apps", "GET", "/v1/apps/services/{service}/environments/{env}/function", &[SERVICE, ENV]),
     t("apps_deploy_source", "A deployment's source", "What a folder upload (roll up) deployed, kept until the deployment is pruned: its paths, or with path one's text (UTF-8, at most 1 MiB).", "apps", "GET", "/v1/apps/services/{service}/environments/{env}/deploys/{deploy}/source", &[SERVICE, ENV, req("deploy", "The deployment's id (dep_…)"), q("path", Ty::Str, "One file's path in the source")]),
@@ -2247,6 +2194,8 @@ static TOOLS: &[Tool] = &[
             b("browser_checks", Ty::Str, "Production's browser checks on each preview head: report (shown), check (the roll/browser-checks status) or required (also keeps a change from landing)"),
             b("traces", Ty::Bool, "roll.toml services get the OpenTelemetry SDK's variables"),
             bnull("data_at", Ty::Str, "Branch the data as of then: -24h, -30m, -7d or an RFC 3339 time; clear it for now"),
+            bnull("oauth_callback_path", Ty::Str, "Where the app takes an OAuth provider's answer on the preview's own host after roll's stable callback hands it on, for a provider oauth_callback_paths doesn't name (a path; clear it for Auth.js's /api/auth/callback/<provider>)"),
+            b("oauth_callback_paths", Ty::Obj, "A provider's authorize host (github.com) → the app's callback path for it, over oauth_callback_path; at most 20; replaced whole ({} clears it)"),
         ],
     ),
     t("previews_visitors", "Who opened a preview", "The last 8 people signed in to roll who opened a preview (team access), by handle, latest first. Share links and the CI bypass aren't people and aren't listed.", "previews", "GET", "/v1/previews/{id}/visitors", &[req("id", "Preview id")]),
@@ -2405,6 +2354,8 @@ struct Prepared {
     asks: AskScope,
     open: bool,
     within: bool,
+    /// Its row has `lands` or `publishes` ([`Tool::lands_somewhere`]).
+    lands: bool,
     definition: Value,
 }
 
@@ -2415,7 +2366,8 @@ static PREPARED: std::sync::LazyLock<std::collections::HashMap<&'static str, Pre
             let found = t.route();
             let found = found.as_ref();
             let actions = t.find_actions(found);
-            let p = Prepared { asks: t.find_asks(found), open: t.find_open(found), within: t.find_within(found), definition: t.build_definition(&actions, found), actions };
+            let lands = found.is_some_and(|f| f.row.lands.is_some() || f.row.publishes.is_some());
+            let p = Prepared { asks: t.find_asks(found), open: t.find_open(found), within: t.find_within(found), lands, definition: t.build_definition(&actions, found), actions };
             (t.name, p)
         })
         .collect()
@@ -3201,7 +3153,7 @@ mod tests {
         // regressions' gates, real mail and the jobs (which run with the preview's secrets) stay a
         // person's, so the closed schema refuses them (no-field.txt says so per field).
         let rules = all().iter().find(|t| t.name == "previews_set_rules").unwrap();
-        for field in ["access", "secrets", "egress", "egress_hosts", "egress_forks", "env", "env_for", "masking", "visual_review", "regressions", "notes", "sign_off", "sign_off_people", "mail", "github", "checks", "seed", "release", "teardown"] {
+        for field in ["access", "secrets", "egress", "egress_hosts", "egress_forks", "env", "env_for", "masking", "visual_review", "regressions", "notes", "sign_off", "sign_off_people", "mail", "github", "checks", "seed", "release", "teardown", "database"] {
             assert!(rules.request(&json!({ "project": "prj_a", field: "x" })).is_err(), "previews_set_rules takes {field}");
         }
         assert!(rules.request(&json!({ "project": "prj_a", "ttl_hours": 24 })).is_ok());

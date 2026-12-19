@@ -989,12 +989,16 @@ fn allow_input(v: &Value) -> Result<String> {
 }
 
 /// `BotAccess[]` as rows: each repo read by `caller` at no more than their own rights (403
-/// `beyond_your_rights`), and an org bot's only in its org.
+/// `beyond_your_rights`), an org bot's only in its org, and a personal bot's only where its person
+/// reaches now (403 `beyond_your_rights`, `personal_bots_off`): a row its turns would drop is
+/// refused, never saved (§4.1).
 fn access_input(code: &Code, caller: &Caller, o: &Owner, v: &Value) -> Result<Vec<(String, &'static str)>> {
     let list = v.as_array().ok_or_else(|| bad("access is {mode: \"full\"} or a list of {repo, level}"))?;
     if list.len() > MAX_ACCESS {
         return Err(bad(format!("access names at most {MAX_ACCESS} repos")));
     }
+    let person = if o.kind == OwnerKind::User { code.bot_person(&o.id)? } else { None };
+    let reach = person.as_ref().map(|p| super::access::Access::owners(code, &o.id, Some(p))).transpose()?;
     let mut out: Vec<(String, &'static str)> = Vec::new();
     for a in list {
         let (Some(repo), Some(lvl)) = (a["repo"].as_str(), a["level"].as_str().and_then(level)) else {
@@ -1007,6 +1011,17 @@ fn access_input(code: &Code, caller: &Caller, o: &Owner, v: &Value) -> Result<Ve
         }
         if Code::permission_on(caller, &r) < Some(lvl) {
             return Err(Error::Coded(403, "beyond_your_rights", format!("You can't give a bot more than your own access to {}.", r.full_name())));
+        }
+        if let (Some(p), Some(reach)) = (&person, &reach)
+            && reach.get(&r.owner_id).copied() < Some(lvl)
+        {
+            let repo = r.full_name();
+            let who = p.identity().unwrap_or_default();
+            return Err(match (reach.get(&r.owner_id), Code::repo_permission(p, &r.owner_id)) {
+                (None, Some(_)) => Error::Coded(403, "personal_bots_off", format!("{} doesn't let members' own bots work in its repos, so @{who}'s bots can't use {repo}.", r.owner)),
+                (None, None) => Error::Coded(403, "beyond_your_rights", format!("@{who} has no access to {repo}, and a personal bot works only within its person's rights.")),
+                (Some(_), _) => Error::Coded(403, "beyond_your_rights", format!("@{who} can only read {repo}, and a personal bot works only within its person's rights.")),
+            });
         }
         out.retain(|(id, _)| *id != r.id);
         out.push((r.id, level_name(lvl)));
@@ -1045,9 +1060,14 @@ impl AccessInput {
         if !v.is_null() {
             return Self::parse(code, caller, o, v);
         }
-        // The gate already checked that a person manages this owner. A bot can pass on
-        // only its current rights for this turn, never a rule covering future repositories.
+        // The gate already checked that a person manages this owner. A bot with Full access makes
+        // its owner's bots with Full access too (each turn still at the least of its own, its
+        // asker's and its person's rights); a narrowed one passes on only its current rights,
+        // never a rule covering future repositories.
         let Some(me) = caller.bot() else { return Ok(Self::Full) };
+        if me.bot.full_access && me.bot.owner_id == o.id {
+            return Ok(Self::Full);
+        }
         let repos = me.access.repos(code)?;
         if repos.len() > MAX_ACCESS {
             return Err(bad(format!("Choose up to {MAX_ACCESS} repositories in access for the new bot, or pass [] for none.")));
@@ -1467,6 +1487,8 @@ pub(crate) fn delete_bot(code: &Arc<Code>, b: &BotRow, actor: &str) -> Result<()
         audit(c, &o_id, Some(&b.id), actor, "deleted", &json!({ "handle": b.handle }))?;
         Ok::<_, Error>(revoked)
     })?;
+    // A turn that started while it was being deleted: its grant goes now.
+    super::platform::sweep(code);
     if revoked {
         code.send_gateway_revokes(&o_id);
     }

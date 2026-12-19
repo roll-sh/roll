@@ -94,14 +94,14 @@ fn preview_read(r: &roll_previews::ports::Reads) -> roll_secrets::lasting::Previ
 }
 
 /// roll secrets' refusal as previews answers it: one a person acts on keeps its code (and a
-/// lasting approval's registration), as roll apps' `Approval` does.
+/// lasting approval's registration and project, to ask with), as roll secrets' own does.
 fn previews_refusal(e: roll_secrets::Error) -> roll_previews::Error {
     use roll_secrets::Error as E;
-    let approval = |code: &'static str, why: String, lasting: Option<Value>| roll_previews::Error::ApprovalRequired(Box::new(roll_previews::ports::Approval { code, why, lasting }));
+    let approval = |code: &'static str, why: String, fields| roll_previews::Error::ApprovalRequired(Box::new(roll_previews::ports::Approval { code, why, fields }));
     match e {
-        E::LastingApprovalRequired(why, ask) => approval("lasting_approval_required", why, serde_json::to_value(&ask.lasting).ok()),
-        E::RevealApprovalRequired(why) => approval("reveal_approval_required", why, None),
-        E::StepUpRequired(why) => approval("step_up_required", why, None),
+        E::LastingApprovalRequired(why, ask) => approval("lasting_approval_required", why, ask.fields()),
+        E::RevealApprovalRequired(why) => approval("reveal_approval_required", why, Default::default()),
+        E::StepUpRequired(why) => approval("step_up_required", why, Default::default()),
         E::Forbidden(m) | E::Unauthorized(m) | E::NeedsSession(m) | E::MakerUnreachable(m) => roll_previews::Error::Forbidden(m),
         E::NotFound(m) => roll_previews::Error::NotFound(m),
         E::BadRequest(m) | E::Invalid(_, m) => roll_previews::Error::BadRequest(m),

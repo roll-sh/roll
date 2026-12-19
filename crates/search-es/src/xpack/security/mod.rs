@@ -1221,6 +1221,12 @@ fn authorize_action(ctx: &Ctx) -> EsResult<Option<String>> {
             }
             Ok(None)
         }
+        // `_rank_eval` is authorized on its names as written (Elasticsearch 9.5.5): a remote's
+        // `alias:index` is no index a role grants, linked or loopback, so only a superuser's
+        // request names one.
+        Scope::Index if ctx.api.name() == "rank_eval" && ctx.cluster.dialect == crate::cluster::Dialect::Elasticsearch && !remote_expressions(ctx).is_empty() => {
+            Err(denied(p, &action, Some(&remote_expressions(ctx))))
+        }
         Scope::Index if narrows(p, ctx.api.name()) => narrow(ctx, p, &eff, &action),
         // Composite requests: their items are authorized as they run (`authorize_writes`,
         // `authorize_gets`, each search of an msearch).
@@ -1928,7 +1934,9 @@ fn pit_of(ctx: &Ctx) -> Option<String> {
 /// A search on point in time `id`: allowed when the caller may search every index it holds, on
 /// every search (a role that lost an index loses it here too). One over linked clusters is
 /// checked here for its local part; each remote part is authorized on its own cluster with the
-/// caller's `remote_indices`. An id that names nothing of the caller's is the search's own 404.
+/// caller's `remote_indices`. An id that names nothing the caller finds
+/// (`search::contexts::with_pit`: on the Elasticsearch dialect a point in time someone else
+/// opened is found, and searched only with this check passed) is the search's own 404.
 fn authorize_pit(ctx: &Ctx, p: &Principal, eff: &Effective, action: &str, id: &str) -> EsResult<Option<String>> {
     let owner = crate::search::contexts::owner_of(ctx);
     let local = if crate::remote::contexts::is_ccs(id) {
@@ -1939,11 +1947,16 @@ fn authorize_pit(ctx: &Ctx, p: &Principal, eff: &Effective, action: &str, id: &s
     } else {
         id.to_string()
     };
-    let Some(mut names) = ctx.cluster.contexts.with(&local, &owner, None, |c| c.targets.iter().map(|t| t.idx.name.clone()).collect::<Vec<String>>()) else { return Ok(None) };
+    let Some(mut names) = crate::search::contexts::with_pit(ctx, &local, None, |c| c.targets.iter().map(|t| t.idx.name.clone()).collect::<Vec<String>>()) else { return Ok(None) };
     names.sort();
     names.dedup();
     let denied_on: Vec<String> = names.into_iter().filter(|n| !eff.allows_index(action, n)).collect();
-    if denied_on.is_empty() { Ok(None) } else { Err(denied(p, action, Some(&denied_on))) }
+    if denied_on.is_empty() {
+        return Ok(None);
+    }
+    // The answer names no index: the request named none (they are the point in time's).
+    audit::access_denied(p, action, Some(&denied_on));
+    Err(refusal(p, action, None))
 }
 
 fn narrow(ctx: &Ctx, p: &Principal, eff: &Effective, action: &str) -> EsResult<Option<String>> {
@@ -1954,6 +1967,11 @@ fn narrow(ctx: &Ctx, p: &Principal, eff: &Effective, action: &str) -> EsResult<O
     let own = if ctx.api.name() == "eql.search" { IndicesOptions::LENIENT_EXPAND_OPEN } else { IndicesOptions::STRICT_EXPAND_OPEN };
     let ignore_unavailable = ctx.indices_options(own).map(|o| o.ignore_unavailable).unwrap_or(false);
     Ok(narrow_exprs(ctx, p, eff, action, crate::api::index_expressions(ctx), &opts, ignore_unavailable)?.map(|v| v.join(",")))
+}
+
+/// The request's index expressions that name a remote cluster, as written.
+fn remote_expressions(ctx: &Ctx) -> Vec<String> {
+    crate::api::index_expressions(ctx).into_iter().filter(|e| matches!(crate::remote::read_expression(ctx.cluster.dialect, e), crate::remote::Expr::Remote(..))).collect()
 }
 
 fn narrow_exprs(
@@ -1997,6 +2015,12 @@ fn narrow_exprs(
 /// linked cluster's user may name none (it would read past the link's ceiling).
 pub fn authorize_loopback(ctx: &Ctx, st: &crate::meta::ClusterState, alias: &str, action: &str, exprs: Vec<String>, opts: &crate::meta::resolve::IndicesOptions) -> EsResult<Vec<String>> {
     let Some(p) = ctx.principal.get().filter(|p| !p.is_superuser()) else { return Ok(exprs) };
+    // A linked cluster's request names no further remote, this cluster's loopback included,
+    // on either dialect and for every API that reads one: it reads by the names its link
+    // sends, under the link's ceiling, never by another alias.
+    if ctx.request.header(crate::remote::links::REMOTE_ACCESS_HEADER).is_some() {
+        return Err(denied(p, action, Some(&[format!("{alias}:")])));
+    }
     let eff = effective(&file_roles(ctx.cluster), st, p);
     if let Some(id) = p.os() {
         if id.link.is_some() {
@@ -2335,6 +2359,11 @@ pub fn allows_indices_of(cluster: &crate::Cluster, p: &Principal, action: &str, 
 /// Elasticsearch's 403 for an action the principal's roles don't grant.
 fn denied(p: &Principal, action: &str, indices: Option<&[String]>) -> EsError {
     audit::access_denied(p, action, indices);
+    refusal(p, action, indices)
+}
+
+/// [`denied`]'s answer, naming `indices` when the request did.
+fn refusal(p: &Principal, action: &str, indices: Option<&[String]>) -> EsError {
     if let Some(id) = p.os() {
         return opensearch::denied(p, id, action);
     }

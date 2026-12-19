@@ -1079,6 +1079,8 @@ export interface Environment extends EnvironmentSummary {
   /** Link credentials its running deployments still hold that are revoked within a day whatever runs: one roll secrets rotated, whose 7-day grace is ending (docs/apps/links-in-secrets.md). A redeploy picks up the new one. Absent: none. */
   credentials_ending?: CredentialEnding[];
   /** Deploys are held after this rollback: pushes, hooks and tag moves aren't put live until a person deploys or resumes them. */
+  /** Why deploys are held when a link made the environment protected under a developer's deployment: an admin's redeploy lifts it. */
+  held_why?: string;
   held_after?: string;
   /** A person holds its deploys: pushes, hooks and tag moves build to `ready` for them to put live. */
   held?: boolean;
@@ -1150,6 +1152,8 @@ export interface NewDeploy {
   no_cache?: boolean;
   /** Built and health-checked, never put live: tried at its own URL first, then put live from the list. */
   no_traffic?: boolean;
+  /** Fails unless it goes live with this settings and variables hash (roll's gate sets it for a service's own deploy). */
+  expect_vars?: string;
 }
 
 /** Where a linked database was before a deployment's pre-deploy ran: what a rollback with its data rewinds it to. */

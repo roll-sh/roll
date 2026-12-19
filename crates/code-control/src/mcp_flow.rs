@@ -237,15 +237,139 @@ impl Table {
 tokio::task_local! {
     /// The live marks of the token whose write request this is ([`handing`]).
     static HANDED: Marks;
+    /// Who this write request is, for a bot's turn it starts ([`hand`]).
+    static ASKING: Asking;
+}
+
+/// Who a request is, beyond its `Caller` (docs/code/bots.md §5.14): read by every request to roll
+/// code's API, reads too, so a chat resolves the same way for both ([`crate::bots::acting_person`]).
+struct Asking {
+    /// A signed-in admin whose session decided the caller: their own roll code owner (`own_…`),
+    /// `None` for one with no owner. `Caller::Admin` in roll code, they ask bots as their own
+    /// person (`sessions::asker`) and decide a card as their own account; one with no owner asks
+    /// as the operator (`roll`) and decides nothing.
+    admin: Option<Option<String>>,
+    /// Set once this request's caller turned out to be roll's operator's own token, no one signed
+    /// in ([`operator_asks`]).
+    operator: std::cell::Cell<bool>,
+    /// The grant rolld's gate decided this request with, when it isn't a person's session: a
+    /// token's or a connection's (`rlt_`, `rlo_`). A bot's turn it asks is never wider.
+    grant: Option<String>,
+    /// Set once this request's caller turned out to be a person's own roll code token (`rlc_`):
+    /// roll code's only, so a turn it asks has no platform ([`code_token_asks`]).
+    code_token: std::cell::Cell<bool>,
+}
+
+/// A turn asked with a roll code owner token: no platform grant at all ([`asking_within`]).
+pub(crate) const CODE_ONLY: &str = "code";
+
+/// This request's caller is a person's own roll code token (`rlc_`, no bot's): what it asks a bot
+/// gets no platform.
+pub(crate) fn code_token_asks() {
+    let _ = ASKING.try_with(|a| a.code_token.set(true));
+}
+
+/// What a bot's turn this request asks is never wider than (§5.14): the grant it came with (a
+/// token's or a connection's), [`CODE_ONLY`] for a roll code owner token, `None` in person or as
+/// the operator.
+pub(crate) fn asking_within() -> Option<String> {
+    ASKING.try_with(|a| a.grant.clone().or_else(|| a.code_token.get().then(|| CODE_ONLY.to_string()))).ok().flatten()
+}
+
+/// What turn (or routine) `id` was asked within ([`asking_within`]).
+pub(crate) fn within_row(c: &Conn<'_>, id: &str) -> code_sql::Result<Option<String>> {
+    c.query_row("SELECT within FROM bot_turn_within WHERE id = ?", [id], |r| r.get(0)).optional()
+}
+
+/// In the write that makes or changes routine `id`, or a turn this request asks: what it's asked
+/// within, this request's ([`asking_within`]), replacing what it had (an edit makes its editor the
+/// maker).
+pub(crate) fn hand_within(c: &Conn<'_>, id: &str) -> code_sql::Result<()> {
+    c.execute("DELETE FROM bot_turn_within WHERE id = ?", [id])?;
+    if let Some(w) = asking_within() {
+        c.execute("INSERT INTO bot_turn_within (id, within) VALUES (?, ?)", params![id, w])?;
+    }
+    Ok(())
+}
+
+/// Inside a write: `id` (a routine an undo puts back) is asked within `within`, or nothing,
+/// replacing what it had.
+pub(crate) fn set_within(c: &Conn<'_>, id: &str, within: Option<&str>) -> code_sql::Result<()> {
+    c.execute("DELETE FROM bot_turn_within WHERE id = ?", [id])?;
+    if let Some(w) = within {
+        c.execute("INSERT INTO bot_turn_within (id, within) VALUES (?, ?)", params![id, w])?;
+    }
+    Ok(())
+}
+
+/// Inside a write: `to` is asked within what `from` (a turn, a routine) was, replacing what it had:
+/// a failed check's turn its last asker's, a routine a bot's turn makes its turn's.
+pub(crate) fn copy_within(c: &Conn<'_>, from: &str, to: &str) -> code_sql::Result<()> {
+    c.execute("DELETE FROM bot_turn_within WHERE id = ?", [to])?;
+    c.execute("INSERT INTO bot_turn_within (id, within) SELECT ?, within FROM bot_turn_within WHERE id = ?", params![to, from])?;
+    Ok(())
+}
+
+/// The signed-in admin whose request this is ([`Asking::admin`]).
+pub(crate) fn admin_person() -> Option<String> {
+    ASKING.try_with(|a| a.admin.clone().flatten()).ok().flatten()
+}
+
+/// A signed-in admin with no roll code owner of their own: they have no account to decide as.
+pub(crate) fn admin_without_owner() -> bool {
+    ASKING.try_with(|a| matches!(a.admin, Some(None))).unwrap_or(false)
+}
+
+/// This request's caller is roll's operator's own token (or an open daemon's anyone), no one signed
+/// in: a bot's turn it starts works for the operator on roll's platform. Never for a signed-in admin.
+pub(crate) fn operator_asks() {
+    let _ = ASKING.try_with(|a| {
+        if a.admin.is_none() {
+            a.operator.set(true);
+        }
+    });
+}
+
+/// The person this request records for a bot's turn it starts (§5.14): `roll` for the operator's
+/// own token, the one ask filed under the operator that acts on roll's platform. `None` for anyone
+/// else: a person's turn (a signed-in admin's with an owner too) is its principal's, a bot's is
+/// its asker's, and an ask filed under the operator with no person (an admin with no owner, a
+/// scoped operator token) has no one to act as.
+pub(crate) fn asking_person() -> Option<String> {
+    ASKING
+        .try_with(|a| match &a.admin {
+            Some(_) => None,
+            None => a.operator.get().then(|| crate::bots::OPERATOR.to_string()),
+        })
+        .ok()
+        .flatten()
+}
+
+/// The person turn (or routine) `id` was recorded for ([`hand`], [`copy_person`]).
+pub(crate) fn person_row(c: &Conn<'_>, id: &str) -> code_sql::Result<Option<String>> {
+    c.query_row("SELECT person FROM bot_turn_people WHERE id = ?", [id], |r| r.get(0)).optional()
 }
 
 /// Middleware on roll code's API: a write request by a token with live marks (an owner token's in
 /// `mcp_flow_marks`, a grant's from rolld's gate: `roll_auth::mcp::FlowMarks`) runs with them at
 /// hand, for [`hand`]. Reads start no turn, so they cost nothing here.
 pub(crate) async fn handing(State(code): State<Arc<Code>>, req: Request, next: Next) -> Response {
+    // A signed-in admin only when their session decided the caller, as `Caller`'s extractor
+    // reads it: with a grant rolld's gate decided, or with no credential of the request's own.
+    let session = roll_auth::Grant::on(req.extensions()).is_some() || !req.headers().contains_key(axum::http::header::AUTHORIZATION);
+    let admin = req.extensions().get::<roll_auth::SignedIn>().filter(|s| session && s.admin).map(|s| s.code_owner.clone());
+    let grant = roll_auth::Grant::on(req.extensions()).filter(|g| g.kind != roll_auth::GrantKind::Session).map(|g| g.id.to_string());
+    let asking = Asking { admin, operator: Default::default(), grant, code_token: Default::default() };
     if matches!(*req.method(), Method::GET | Method::HEAD | Method::OPTIONS) {
-        return next.run(req).await;
+        return ASKING.scope(asking, next.run(req)).await;
     }
+    let resp = ASKING.scope(asking, handed(code.clone(), req, next)).await;
+    // What it handed a running turn's token reaches the turn's grant now its write is in (§5.14).
+    crate::bots::platform::flush_marks(&code);
+    resp
+}
+
+async fn handed(code: Arc<Code>, req: Request, next: Next) -> Response {
     let mut marks = req.extensions().get::<roll_auth::mcp::FlowMarks>().map(|f| Marks { untrusted: f.untrusted.clone(), private: f.private.clone() }).unwrap_or_default();
     if let Some(bearer) = crate::mcp::bearer(req.headers()) {
         match code.db.sql().read(|c| Marks::read(c, Table::Token, &crate::hash_token(&bearer))) {
@@ -266,11 +390,45 @@ pub(crate) fn handed_untrusted() -> Option<String> {
     HANDED.try_with(|m| m.clone().live(crate::db::now_ms()).untrusted.map(|(_, what)| what)).ok().flatten()
 }
 
-/// Hand this request's token's live marks ([`handing`]) to `id`, a bot's turn or routine the
-/// request starts or messages (docs/mcp.md, "Flow guard"): kept for the token the turn gets, and
-/// added at once to a token the turn already has (a running turn a message steers). Called in the
-/// write that makes or messages it; a re-run adds the same marks again, which changes nothing.
+/// Run `f` with a grant's live marks at hand (`roll_auth::mcp::FlowMarks`, which rolld's gate puts
+/// on its request), as [`handing`] does for requests to roll code's API: for another product's
+/// calls into roll code in process that can start a bot's turn (roll previews' Ask a bot and a
+/// note's work item), so the turn starts with them and a public repo's bot can't be handed what a
+/// marked token read. Marks already at hand stay.
+pub async fn with_marks<F: std::future::Future>(marks: Option<&roll_auth::mcp::FlowMarks>, f: F) -> F::Output {
+    let mut m = HANDED.try_with(Marks::clone).unwrap_or_default();
+    if let Some(g) = marks {
+        m.merge(&Marks { untrusted: g.untrusted.clone(), private: g.private.clone() });
+    }
+    let m = m.live(crate::db::now_ms());
+    if m.is_empty() { f.await } else { HANDED.scope(m, f).await }
+}
+
+/// What set the live `private` mark of the token behind this write request ([`handing`]), when
+/// it has one: what it adds to a bot's memory is stored private (docs/code/bots.md, "Memory"), so
+/// it never loads in a public repo's turns.
+pub(crate) fn private_at_hand() -> Option<String> {
+    HANDED.try_with(|m| m.private.as_ref().map(|(_, what)| what.clone())).ok().flatten()
+}
+
+/// In the write that makes bot turn `id`, a new one: the person it works for on roll's platform
+/// ([`asking_person`], §5.14), and this request's token's marks ([`hand_marks`]). Never for a turn
+/// that exists already (a steer) or a routine: their person is set where they're made.
 pub(crate) fn hand(c: &Conn<'_>, id: &str) -> code_sql::Result<()> {
+    if let Some(person) = asking_person() {
+        c.execute("INSERT INTO bot_turn_people (id, person) VALUES (?, ?) ON CONFLICT (id) DO NOTHING", params![id, person])?;
+    }
+    if let Some(w) = asking_within() {
+        c.execute("INSERT INTO bot_turn_within (id, within) VALUES (?, ?) ON CONFLICT (id) DO NOTHING", params![id, w])?;
+    }
+    hand_marks(c, id)
+}
+
+/// Hand this request's token's live marks ([`handing`]) to `id`, a bot's turn or routine the
+/// request starts, changes or messages (docs/mcp.md, "Flow guard"): kept for the token the turn
+/// gets, and added at once to a token the turn already has (a running turn a message steers).
+/// Called in that write; a re-run adds the same marks again, which changes nothing.
+pub(crate) fn hand_marks(c: &Conn<'_>, id: &str) -> code_sql::Result<()> {
     match HANDED.try_with(Marks::clone) {
         Ok(m) => give(c, id, &m),
         Err(_) => Ok(()),
@@ -281,6 +439,7 @@ pub(crate) fn hand(c: &Conn<'_>, id: &str) -> code_sql::Result<()> {
 /// token's, to the turn that carries it on. What `from` keeps for good ([`keep`]), `to` keeps too,
 /// and holds as of now.
 pub(crate) fn hand_on(c: &Conn<'_>, from: &str, to: &str) -> code_sql::Result<()> {
+    copy_person(c, from, to)?;
     let now = crate::db::now_ms();
     let mut m = Marks::read(c, Table::Handed, from)?;
     for hash in c.query("SELECT hash FROM owner_tokens WHERE turn_id = ?", [from], |r| r.get::<_, String>(0))? {
@@ -300,6 +459,15 @@ fn give(c: &Conn<'_>, id: &str, m: &Marks) -> code_sql::Result<()> {
     }
     // A running turn's grant on roll's platform gets them too, once this write is in.
     crate::bots::platform::handed(c, id)
+}
+
+/// Inside a write: the person `from` (a turn, a routine) was asked for, and what it was asked
+/// within, are `to`'s too (§5.14): a teammate's turn, a reply's, a routine's turn, a carry-on works
+/// for the same person on roll's platform, never wider than what asked.
+pub(crate) fn copy_person(c: &Conn<'_>, from: &str, to: &str) -> code_sql::Result<()> {
+    c.execute("INSERT INTO bot_turn_people (id, person) SELECT ?, person FROM bot_turn_people WHERE id = ? ON CONFLICT (id) DO NOTHING", params![to, from])?;
+    c.execute("INSERT INTO bot_turn_within (id, within) SELECT ?, within FROM bot_turn_within WHERE id = ? ON CONFLICT (id) DO NOTHING", params![to, from])?;
+    Ok(())
 }
 
 /// A token's live marks: each one's time and what set it (`untrusted`, `private`).
@@ -492,6 +660,17 @@ pub(crate) fn untrusted_now(code: &Code, bearer: &str) -> crate::Result<Option<S
     Ok(live(&marks.untrusted, crate::db::now_ms()).map(|(what, _)| what.to_string()))
 }
 
+/// The tool a bot's turn reads its person's own profile with: its `private` mark never hides
+/// another's ([`Guard::mark`]).
+pub(crate) const PROFILE_READ: &str = "read_my_profile";
+
+/// What a token read that isn't public in the last hour (its live `private` mark), if it did: a
+/// person's profile asks before a bot's turn carries it there (docs/code/bots.md §7.9).
+pub(crate) fn private_now(code: &Code, bearer: &str) -> crate::Result<Option<String>> {
+    let marks = code.db.sql().read(|c| Marks::read(c, Table::Token, &crate::hash_token(bearer)))?;
+    Ok(live(&marks.private, crate::db::now_ms()).map(|(what, _)| what.to_string()))
+}
+
 fn live(m: &Option<(i64, String)>, now: i64) -> Option<(&str, i64)> {
     m.as_ref().filter(|(at, _)| now - at < WINDOW_MS).map(|(at, what)| (what.as_str(), at + WINDOW_MS))
 }
@@ -568,7 +747,11 @@ impl Reads {
             return true;
         }
         let seen = self.0.lock().unwrap_or_else(|e| e.into_inner());
-        seen.is_empty() || seen.iter().any(|p| !public(repo_of(code, p)))
+        // A call's requests mostly name one repo: each is read once.
+        let mut ids: Vec<Option<String>> = seen.iter().map(|p| code.repo_named_by(p)).collect();
+        ids.sort();
+        ids.dedup();
+        ids.is_empty() || ids.into_iter().any(|id| !public(id.and_then(|id| code.db.repo_by_id(&id).ok().flatten())))
     }
 }
 
@@ -615,44 +798,84 @@ const LISTS: &[(&str, &[&str], Row)] = &[
 ];
 
 /// Whether every row under `keys` of `answer` is public (failing closed: an answer or a key that
-/// isn't what the tool answers, or a row whose repo can't be told, isn't).
+/// isn't what the tool answers, or a row whose repo can't be told, isn't). Every repo id the rows
+/// name is read in one query, and each repo at most once.
 fn rows_public(code: &Code, answer: &Value, keys: &[&str], row: Row) -> bool {
     let Some(answer) = answer.as_object() else { return false };
     let rows = |k: &str| answer.get(k).and_then(Value::as_array).map(Vec::as_slice).unwrap_or_default();
     // An agent's thread names its project, and a request its thread.
     let project = |id: &Value| rows("projects").iter().find(|p| p["id"] == *id).map(|p| &p["repo"]);
     let thread = |id: &Value| rows("threads").iter().find(|t| t["id"] == *id).and_then(|t| project(&t["project"]));
+    let ids: Vec<String> = keys
+        .iter()
+        .flat_map(|k| rows(k))
+        .filter_map(|r| match row {
+            Row::Repo => r["id"].as_str(),
+            Row::Of => r["repo_id"].as_str(),
+            Row::Bot | Row::Agent => None,
+        })
+        .map(str::to_string)
+        .collect();
+    let known = Known::new(code, ids);
     keys.iter().all(|k| match answer.get(*k) {
         None | Some(Value::Null) => true,
         Some(Value::Array(list)) => list.iter().all(|r| match (row, *k) {
-            (Row::Repo, _) => repo_public(code, &r["id"]),
+            (Row::Repo, _) => known.public(&r["id"]),
             (Row::Bot, _) => r["visibility"] == "public",
-            (Row::Agent, "projects") => repo_public(code, &r["repo"]),
-            (Row::Agent, "threads") => project(&r["project"]).is_some_and(|p| repo_public(code, p)),
-            (Row::Agent, _) => thread(&r["thread"]).is_some_and(|p| repo_public(code, p)),
-            (Row::Of, _) => repo_public(code, r.get("repo_id").filter(|v| v.is_string()).unwrap_or(&r["repo"])),
+            (Row::Agent, "projects") => known.public(&r["repo"]),
+            (Row::Agent, "threads") => project(&r["project"]).is_some_and(|p| known.public(p)),
+            (Row::Agent, _) => thread(&r["thread"]).is_some_and(|p| known.public(p)),
+            (Row::Of, _) => known.public(r.get("repo_id").filter(|v| v.is_string()).unwrap_or(&r["repo"])),
         }),
         Some(_) => false,
     })
 }
 
-/// Whether a repo an answer names (an id, `owner/name`, or `{id}`, `{full_name}`, `{owner, repo}`)
-/// is public; anything else isn't.
-fn repo_public(code: &Code, r: &Value) -> bool {
-    let by_name = |full: &str| full.split_once('/').and_then(|(o, n)| code.find_repo(o, n).ok());
-    let by_id = |id: &str| code.db.repo_by_id(id).ok().flatten();
-    let found = match r {
-        Value::String(s) if s.contains('/') => by_name(s),
-        Value::String(s) => by_id(s),
-        Value::Object(o) => match (o.get("id").and_then(Value::as_str), o.get("full_name").and_then(Value::as_str), o.get("owner").and_then(Value::as_str), o.get("repo").and_then(Value::as_str)) {
-            (Some(id), ..) => by_id(id),
-            (_, Some(full), ..) => by_name(full),
-            (_, _, Some(owner), Some(repo)) => by_name(&format!("{owner}/{repo}")),
+/// Repos' visibility for one answer: each repo looked up once (ids given up front in one query).
+struct Known<'a> {
+    code: &'a Code,
+    /// By id, and by `owner/name` as named: public or not, or `false` for no such repo.
+    seen: std::cell::RefCell<std::collections::HashMap<String, bool>>,
+}
+
+impl<'a> Known<'a> {
+    fn new(code: &'a Code, mut ids: Vec<String>) -> Known<'a> {
+        ids.sort();
+        ids.dedup();
+        let mut seen: std::collections::HashMap<String, bool> = ids.iter().map(|id| (id.clone(), false)).collect();
+        // A failed read leaves them unknown, each then read on its own.
+        match code.db.repos_by_ids(&ids) {
+            Ok(found) => seen.extend(found.iter().map(|r| (r.id.clone(), Code::is_public(r)))),
+            Err(_) => seen.clear(),
+        }
+        Known { code, seen: std::cell::RefCell::new(seen) }
+    }
+
+    /// Whether a repo an answer names (an id, `owner/name`, or `{id}`, `{full_name}`, `{owner,
+    /// repo}`) is public; anything else isn't.
+    fn public(&self, r: &Value) -> bool {
+        let named = match r {
+            Value::String(s) => Some(s.clone()),
+            Value::Object(o) => match (o.get("id").and_then(Value::as_str), o.get("full_name").and_then(Value::as_str), o.get("owner").and_then(Value::as_str), o.get("repo").and_then(Value::as_str)) {
+                (Some(id), ..) => Some(id.to_string()),
+                (_, Some(full), ..) => Some(full.to_string()),
+                (_, _, Some(owner), Some(repo)) => Some(format!("{owner}/{repo}")),
+                _ => None,
+            },
             _ => None,
-        },
-        _ => None,
-    };
-    found.is_some_and(|r| Code::is_public(&r))
+        };
+        let Some(named) = named else { return false };
+        if let Some(p) = self.seen.borrow().get(&named) {
+            return *p;
+        }
+        let found = match named.split_once('/') {
+            Some((o, n)) => self.code.find_repo(o, n).ok(),
+            None => self.code.db.repo_by_id(&named).ok().flatten(),
+        };
+        let p = found.is_some_and(|r| Code::is_public(&r));
+        self.seen.borrow_mut().insert(named, p);
+        p
+    }
 }
 
 /// What a request makes public, when its body does (`roll_auth::mcp::makes_public`, the rule
@@ -718,7 +941,7 @@ impl<'a> Guard<'a> {
             } else if let Some(place) = self.lands(method, path, body) {
                 Some(roll_auth::mcp::lands_public_call(self.tool, &place))
             } else if matches!(action, Action::Write | Action::Deploy | Action::Admin) {
-                repo().filter(Code::is_public).map(|r| format!("{}, a write to public repo {}", self.tool, r.full_name()))
+                repo().and_then(|r| self.code.sends_out(&r)).map(|p| format!("{}, a write to {p}", self.tool))
             } else {
                 None
             };
@@ -742,7 +965,7 @@ impl<'a> Guard<'a> {
         let (place, params) = LANDS.iter().find_map(|(m, route, place)| matched(m, route, method, path).map(|p| (*place, p)))?;
         let param = |k: &str| params.iter().find(|(n, _)| *n == k).map(|(_, v)| *v).unwrap_or_default();
         let code = self.code;
-        let public_repo = |repo: Option<String>| repo.filter(|r| code.repo_is_public(r)).map(|r| format!("a bot session on public repo {r}"));
+        let public_repo = |repo: Option<String>| repo.and_then(|r| code.repo_sends_out(&r)).map(|p| format!("a bot session on {p}"));
         match place {
             Place::Subject => {
                 let (kind, id) = (body["subject"]["kind"].as_str().unwrap_or_default(), body["subject"]["id"].as_str().unwrap_or_default());
@@ -776,7 +999,16 @@ impl<'a> Guard<'a> {
         let due = |m: &Option<(i64, String)>| m.as_ref().is_none_or(|(at, _)| now - at >= REWRITE_MS);
         let data = TRANSCRIPTS.contains(&self.tool);
         let untrusted = (data || (!lockdown && outside_record(&result["structuredContent"]))) && due(&self.marks.untrusted);
-        let private = self.read_only && due(&self.marks.private) && reads.private(self.code, self.tool, args, &result["structuredContent"]);
+        // The mark keeps one source. A bot's read of its person's own profile is theirs, not an
+        // org's (docs/code/bots.md §7.9), so it never hides another: any other read replaces it at
+        // once, and while another's is live a profile read keeps that source's name but still
+        // moves the hour on (it is private data too).
+        let (due_private, private_what) = match &self.marks.private {
+            Some((_, what)) if what == PROFILE_READ && self.tool != PROFILE_READ => (true, self.tool),
+            Some((at, what)) if what != PROFILE_READ && self.tool == PROFILE_READ && now - at < WINDOW_MS => (due(&self.marks.private), what.as_str()),
+            m => (due(m), self.tool),
+        };
+        let private = self.read_only && due_private && reads.private(self.code, self.tool, args, &result["structuredContent"]);
         if !(untrusted || private) || !matches!(self.code.caller(Some(bearer)), Ok(Caller::Owner { .. } | Caller::App { .. })) {
             return Ok(false);
         }
@@ -793,7 +1025,7 @@ impl<'a> Guard<'a> {
             sql.execute(
                 "INSERT INTO mcp_flow_marks (token_hash, private_at, private_what) VALUES (?, ?, ?) \
                  ON CONFLICT (token_hash) DO UPDATE SET private_at = excluded.private_at, private_what = excluded.private_what",
-                params![self.token, now, self.tool],
+                params![self.token, now, private_what],
             )?;
         }
         // A bot's turn: its grant on roll's platform is marked the same (docs/code/bots.md §5.14).

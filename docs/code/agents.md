@@ -248,6 +248,12 @@ command, or garbage) is skipped and the link stays up; a command among them gets
 reply. The relay does the same after `hello`: a daemon frame it can't read is skipped, a reply
 among them gives its waiters an `internal` error at once (not the timeout), and an entities batch
 keeps the records that parse. The daemon reconnects with jittered backoff (1 s doubling to 30 s).
+**Features.** A command field a daemon doesn't know is dropped without a word (serde skips it), so a
+field whose loss changes what a run can do is named in `hello`'s `features` (agent-proto `feature`:
+`bot.more_mcp`, `bot.runtime_mode`), and the relay sends it only to a daemon that named it. A new
+such field adds its name there, in `feature::ALL`, and a check before the relay sends it (a bot's
+turn: docs/code/bots.md §5.14, "An older home", which moves the bot's own sandbox to the current
+image and tells a person's machine what to run). `version` is the crate's and says nothing.
 Before a fleet sleep the relay requests a reconnect (1012) so a checkpoint can capture the daemon
 between connections. In the sandbox image the daemon also samples wall time every 200 ms. After
 a gap of at least 3 s it redials immediately, even if the old socket still looks open and the
@@ -910,6 +916,12 @@ server (`docs/orchestration-v2/orchestrator-mcp-server.md` there), ported in
     (modes only go down: `ask` < `auto_edit` < `full_access`, `plan` < `default`, against the
     thread as the relay mirrors it), fork, message, interrupt, archive and publish them, and read
     their state, diffs, status and files inside a project.
+  - The one exception: a bot's trusted turn (attended, in its person's chat, nothing untrusted in
+    it) on the bot's own sandbox starts threads in `full_access` by
+    default and may set any runtime mode there, and its own `bot.start` thread runs in it too
+    (docs/code/bots.md, "Its own sandbox"). The relay decides it from its records
+    (`policy::full_access`), never from the daemon; anywhere else, for an unattended or untrusted
+    turn, and for every other agent token, the rule above holds.
   - Terminals, files outside a project (`fs.list` without one), writing files (`fs.write`),
     answering a thread's approvals
     and questions (an agent could approve itself), adding, changing (`project.update`,
@@ -1738,10 +1750,20 @@ from the first time its daemon connects: a sandbox that never reaches roll is ne
     redirects and reads a bounded body. Tests use a mock service.
     - The image: `.github/workflows/agent-image.yml` builds `deploy/agent/Dockerfile` for the
       fleet's architecture (linux/amd64) and pushes it to roll cloud's public ECR repository
-      (`roll-agent`, the stack's `AgentImageRepo`), which machines pull anonymously. It runs on a
-      change to `deploy/agent/` and by hand (`gh workflow run agent-image.yml`); its summary
-      prints `MachinesImage=public.ecr.aws/<alias>/roll-agent@sha256:<digest>`, the value for the
-      stack's `MachinesImage` (`ROLL_MACHINES_IMAGE`). On startup each server checks
+      (`roll-agent`, the stack's `AgentImageRepo`), which machines pull anonymously. It runs on
+      every merge to main that changes what the image is made of (`deploy/agent/inputs.sh`: the
+      `roll` binary's crates and everything they depend on, and `deploy/agent/`, which pins the
+      proxy release and the provider CLIs); a merge that changed none of it reuses the image
+      tagged `inputs-<hash>`. `roll` is built outside Docker with the fleet deploy's compiler
+      cache. Only after the push does it publish the digest to the servers:
+      `releases/agent-image.json` (`{"image": "<repo>@sha256:<digest>", "commit": …}`) in the
+      data bucket, which only the deploy role writes. Every server reads it again each minute
+      (`ROLL_MACHINES_IMAGE_FROM`, by default the fleet's releases, `ROLL_SWAP_SOURCE`) and boots
+      new sandboxes on it, moves updated ones to it and warms the hosts with it; a published
+      image must be pinned by digest and in `ROLL_MACHINES_IMAGE`'s repository. Nothing
+      published (or no source) is `ROLL_MACHINES_IMAGE` (the stack's `MachinesImage`), the
+      fallback, and a pin that can't be read or used keeps the image the server has. No deploy
+      waits for the image, and no stack update is needed for a new one. On startup each server checks
       `GET /v1/images/warm` in the background and sends
       `PUT /v1/images/warm` with the current digest first and the previous one while sandboxes
       still use it. Every host can pull ahead of the first create. Failures retry with exponential
@@ -1759,7 +1781,10 @@ from the first time its daemon connects: a sandbox that never reaches roll is ne
     dropped, memory (no swap), CPU and process limits, an init, a named volume for `/home/roll`, no
     Docker socket, `runsc` (gVisor) when Docker has it (`ROLL_SANDBOX_RUNTIME`). The env goes in
     through a 0600 env file removed after `docker run`. Change `ROLL_SANDBOX_IMAGE` to a new
-    reference to offer an update. The replacement uses the same named home volume and env.
+    reference to offer an update. Nothing publishes one for a self-hosted server: keep the image
+    current by building `deploy/agent/Dockerfile` from the release you run (its `roll` must be as
+    new as the server for bots' features) and setting `ROLL_SANDBOX_IMAGE` to it by digest,
+    then restarting the server. The replacement uses the same named home volume and env.
     Files outside the home volume belong to the old container's writable layer.
     - Network: a bridge of their own, `roll-sandboxes`, made on first use with traffic between
       its containers off (`enable_icc=false`), so sandboxes can't reach each other; or the

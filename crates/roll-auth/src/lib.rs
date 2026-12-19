@@ -267,6 +267,13 @@ pub struct InProject(pub String);
 /// The header naming the storage account a request acts in ([`account_named`]).
 pub const ACCOUNT_HEADER: &str = "x-roll-account";
 
+/// What the gate checked of a service's own deploy (docs/mcp.md, "A service's own deploy"),
+/// pinned for roll apps: `<head sha> <live deployment>`. Set only by the gate (it removes any a
+/// request brought); roll apps deploys that commit, refuses when the live deployment moved, and
+/// fails the deploy if the settings it goes live with aren't the ones checked. It only ever
+/// narrows what a request does.
+pub const OWN_DEPLOY_HEADER: &str = "x-roll-own-deploy";
+
 /// The storage account a request names: `X-Roll-Account`, else `?account=`, else none (the
 /// default account). The one reader of it: roll-access decides by what this returns and storage
 /// acts in it, so the two never read a request differently.
@@ -696,6 +703,12 @@ pub trait Sessions: Send + Sync + 'static {
         let _ = (user, binding, proof);
         Box::pin(async { Ok(Err("roll can't check a second factor here".to_string())) })
     }
+    /// Whether sessions are read from a read region's replica (docs/secrets/multi-region.md): a
+    /// cookie it doesn't know may be a session the home made since, so the home decides it, as it
+    /// does an unknown token. False by default.
+    fn replica(&self) -> bool {
+        false
+    }
 }
 
 /// How a person proves a fresh second factor ([`Sessions::fresh_factor`]).
@@ -888,6 +901,21 @@ impl Gate {
     }
 }
 
+/// Whether `token` has the shape roll-accounts gives a session's token: `rls_` and 64 lowercase hex
+/// digits (32 random bytes). Only such a cookie a read region's replica doesn't know yet goes home:
+/// anything else can't be a session anywhere, so it's no session, answered where it came.
+pub fn session_shaped(token: &str) -> bool {
+    token.strip_prefix("rls_").is_some_and(|h| h.len() == 64 && h.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')))
+}
+
+/// In a read region: a request this node's replica can't decide (a session cookie it doesn't know
+/// yet). Its layer sends it to the home as it came (`roll_region::READ_ONLY_HEADER`).
+fn error_to_home() -> Response {
+    let mut r = error(StatusCode::SERVICE_UNAVAILABLE, "this region can't decide this request: the home region does", "read_only");
+    r.headers_mut().insert(roll_region::READ_ONLY_HEADER, axum::http::HeaderValue::from_static("1"));
+    r
+}
+
 /// The middleware: `router.layer(axum::middleware::from_fn_with_state(gate, roll_auth::check))`.
 /// It reads the matched route, so it goes on the router whose routes it guards.
 pub async fn check(State(gate): State<Arc<Gate>>, mut req: Request, next: Next) -> Response {
@@ -979,6 +1007,10 @@ pub async fn check(State(gate): State<Arc<Gate>>, mut req: Request, next: Next) 
             None => match cookie(req.headers(), sessions.cookie()) {
                 Some(token) => {
                     let session = match sessions.resolve(token).await {
+                        // A read region's replica may not have it yet (a sign-in a moment ago):
+                        // the region's layer sends the request home as it came, which decides it.
+                        // A cookie that can't be a session is no session, here as at home.
+                        Ok(None) if sessions.replica() && session_shaped(token) => return error_to_home(),
                         Ok(s) => s,
                         Err(e) => {
                             tracing::warn!(error = %e, "sessions: lookup failed");
@@ -1248,8 +1280,9 @@ fn is_local(origin: &HeaderValue) -> bool {
 
 /// Response headers the dashboard may read besides the CORS-safelisted ones (with credentials
 /// allowed, `*` isn't an option). `x-roll-seq` is read-your-writes across regions: a browser client
-/// sends it back as `x-roll-min-seq` (a request header, allowed as every one is).
-const EXPOSED: [&str; 11] = ["location", "retry-after", "www-authenticate", "content-disposition", "etag", "last-modified", "x-roll-changeset", "x-roll-next-after", "mcp-session-id", "x-request-id", "x-roll-seq"];
+/// sends it back as `x-roll-min-seq` (a request header, allowed as every one is); `x-roll-region`
+/// tells it a read region's answer from the home's (only the home's moves a kept `seq` back).
+const EXPOSED: [&str; 12] = ["location", "retry-after", "www-authenticate", "content-disposition", "etag", "last-modified", "x-roll-changeset", "x-roll-next-after", "mcp-session-id", "x-request-id", "x-roll-seq", "x-roll-region"];
 
 /// One CORS policy for every control-plane API: these origins, any method and request header,
 /// with credentials (the session cookie, docs/accounts.md).

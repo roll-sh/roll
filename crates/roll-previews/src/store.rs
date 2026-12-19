@@ -4224,6 +4224,15 @@ impl Store {
         Ok(hex::encode(&m.finalize().into_bytes()[..16]))
     }
 
+    /// The MAC an OAuth `state` roll wrapped is signed with ([`crate::oauth`]): the store's key,
+    /// kept for that use alone.
+    pub(crate) fn oauth_mac(&self) -> Result<roll_crypto::hmac::Hmac<roll_crypto::sha2::Sha256>> {
+        use roll_crypto::hmac::Mac;
+        let mut m = roll_crypto::hmac::Hmac::<roll_crypto::sha2::Sha256>::new_from_slice(&self.signing_key()?).map_err(|e| Error::Internal(e.to_string()))?;
+        m.update(b"oauth-state\n");
+        Ok(m)
+    }
+
     /// The key a preview's own services call each other with through its gate
     /// (`ROLL_PREVIEW_KEY`, sent as `x-roll-preview-key`), derived as its SMTP password is from its
     /// id, how often it was rebuilt and whether its code is the repo's own: nothing kept, another
@@ -5312,6 +5321,52 @@ impl Store {
             c.execute("INSERT INTO runtime_facts (preview_id, kind, json) VALUES (?1, 'replay', ?2) ON CONFLICT (preview_id, kind) DO UPDATE SET json = excluded.json", params![id, json])?;
             Ok(None)
         })
+    }
+
+    /// What a build `project`'s previews share is keyed by beyond its service and revision
+    /// (docs/previews.md, "Builds shared across previews"): its repo, its folder, whose code
+    /// built it (the repo's own, the only code that shares) and the variables it's given, by
+    /// name and value, as 40 hex digits of an HMAC under the deployment's signing key. Keyed, so
+    /// the names it's kept under (an image's, an object's) and the logs it's in say nothing of a
+    /// value, not even to someone who guesses one; the same on every node, and, like the
+    /// preview's own keys, new with a new signing key (the next start builds again). Each field
+    /// goes in with its length, so no two inputs read the same.
+    pub fn shared_build_key(&self, project: &str, repo: &str, service: &str, dir: Option<&str>, env: &[(String, String)]) -> Result<String> {
+        use roll_crypto::hmac::Mac;
+        let mut m = roll_crypto::hmac::Hmac::<roll_crypto::sha2::Sha256>::new_from_slice(&self.signing_key()?).map_err(|e| Error::Internal(e.to_string()))?;
+        let mut field = |v: &[u8]| {
+            m.update(&(v.len() as u64).to_be_bytes());
+            m.update(v);
+        };
+        field(b"shared-build:repo");
+        for v in [project, repo, service, dir.unwrap_or("")] {
+            field(v.as_bytes());
+        }
+        // By name, whatever order they were set in.
+        let mut vars: Vec<&(String, String)> = env.iter().collect();
+        vars.sort();
+        for (k, v) in vars {
+            field(k.as_bytes());
+            field(v.as_bytes());
+        }
+        Ok(hex::encode(&m.finalize().into_bytes()[..20]))
+    }
+
+    /// Whether a preview of `project` running the repo's own code (trusted: the only ones a
+    /// shared build is ever started from) runs `revision` of `service`, or keeps it as an
+    /// earlier push: what a build the project's previews share stays for. `beside`: a preview
+    /// that doesn't count (its service is going).
+    pub fn project_runs(&self, project: &str, service: &str, revision: &str, beside: Option<&str>) -> Result<bool> {
+        Ok(self.db.read(|c| {
+            c.query_row(
+                "SELECT 1 FROM previews p WHERE p.project_id = ? AND p.id <> ? AND p.trusted <> 0 AND (EXISTS (SELECT 1 FROM services s WHERE s.preview_id = p.id AND s.name = ? AND s.revision = ?) \
+                 OR EXISTS (SELECT 1 FROM pinned n WHERE n.preview_id = p.id AND n.service = ? AND n.revision = ?)) LIMIT 1",
+                [project, beside.unwrap_or(""), service, revision, service, revision],
+                |_| Ok(()),
+            )
+            .optional()
+        })?
+        .is_some())
     }
 
     /// Whether any preview but `except` has a service from `repo`.

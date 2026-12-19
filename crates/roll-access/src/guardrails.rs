@@ -299,7 +299,7 @@ pub(crate) async fn admin(access: Arc<Access>, req: Request, next: Next) -> Resp
     // What it hands over from elsewhere (a copy's source, a link's credentials) is held too.
     let empty = Scope::default();
     let _ = crate::evaluate::copy_outcome(&access, row, &params, &target, (json_body.as_ref(), original.query()), &empty, Some(&guard)).await;
-    let _ = crate::evaluate::lend_outcome(&access, row, &params, json_body.as_ref(), &target, &empty, false, Some(&guard)).await;
+    let _ = crate::evaluate::lend_outcome(&access, row, &params, json_body.as_ref(), &target, &empty, false, None, Some(&guard)).await;
     let req = Request::from_parts(parts, body);
     let Some((index, n)) = guard.hit() else {
         // An answer holding credentials (a database's connection string) that a guardrail on

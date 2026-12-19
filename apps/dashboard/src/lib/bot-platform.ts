@@ -64,19 +64,18 @@ export function askLine(r: Pick<BotRequest, "title" | "body"> & { platform: Plat
   const summary = (r.body.split("\n")[0] || r.title.replace(/^@\S+ asks to: /, "")).trim();
   const call = CALL.exec(summary);
   const method = call?.[2] ?? null;
-  const base = { name: p.name ?? p.resource, to: null, project: null, hidden: false, call: call?.[1] ?? null, outside: p.outside === true, danger: p.action === "delete" || p.action === "reveal" };
+  const base = { name: p.resource, to: null, project: null, hidden: false, call: call?.[1] ?? null, outside: p.outside === true, danger: p.action === "delete" || p.action === "reveal" };
   const lend = LEND.exec(summary);
   if (lend) return { ...base, verb: "Lend", thing: thing(lend[1]), name: lend[2], to: `to service ${lend[3]}`, hidden: true };
   const bot = /^@(\S+) asks to:/.exec(r.title)?.[1];
   const what = thing(p.product);
-  const env = p.environment ? (p.environment === "production" ? "production" : `${p.environment}`) : null;
   switch (p.action) {
     case "write":
-      return method === "POST" && !p.resource ? { ...base, verb: "Create", thing: what, project: p.project ?? null } : { ...base, verb: "Change", thing: what, to: env ? `in ${env}` : null };
+      return method === "POST" && !p.resource ? { ...base, verb: "Create", thing: what } : { ...base, verb: "Change", thing: what };
     case "delete":
       return { ...base, verb: "Delete", thing: what };
     case "deploy":
-      return { ...base, verb: "Deploy", thing: what, to: env ? `to ${env}` : null };
+      return { ...base, verb: "Deploy", thing: what };
     case "reveal":
       return { ...base, verb: bot ? `Give @${bot} the password of` : "Show the password of", thing: what };
     case "admin":

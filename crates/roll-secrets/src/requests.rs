@@ -822,6 +822,7 @@ impl Secrets {
                 &format!("INSERT INTO requests ({COLUMNS}, project_id) VALUES (?, ?, ?, ?, ?, ?, ?, 'open', ?, ?, '[]', NULL, NULL, NULL, ?, ?)"),
                 params![id, env.id, path, message, caller.did(), now, base_seq, json(&ops).into_bytes(), json(&diff), author, project],
             )?;
+            self.hold_author_approvals(c, &dek, &env, &items, &id, caller, now)?;
             let keys: Vec<String> = diff.iter().map(|d| d.key.clone()).collect();
             let event = crate::events::Event::new(crate::events::Kind::RequestPending, serde_json::json!({ "request": id, "type": "change" }));
             audit::record_event(c, self.keys()?, project, caller, "request.open", Some(slug), Some(&path), &keys, &format!("opened {id}: {}", crate::write::summarize(&diff)), now, event)?;
@@ -837,6 +838,41 @@ impl Secrets {
             mail_approvers(c, &env, &row, &author, &st, now)?;
             view(c, &env, row, &st, caller)
         })
+    }
+
+    /// A reference request `id` adds into an environment that asks for approved reveals (a value
+    /// set, or a key moved here with its references) is lasting access, made as its author's when
+    /// it's applied, under their lasting approval for exactly it: one is held for it now, in the
+    /// write that opens it, so they learn before anyone reviews it and it waits for the review
+    /// however long that takes ([`crate::reveal_requests::RevealGate::hold_in`]). Their session's
+    /// step-up is asked for the environment it reads, as a direct write asks it.
+    #[allow(clippy::too_many_arguments)]
+    fn hold_author_approvals(&self, c: &Conn<'_>, dek: &Dek, env: &EnvRow, items: &[Item], id: &str, caller: &Caller, now: i64) -> Result<()> {
+        let Some(g) = caller.reveal_gate() else { return Ok(()) };
+        let mut written: Vec<(&str, &str, Vec<crate::refs::Ref>)> = vec![];
+        for i in items {
+            let refs = match &i.action {
+                ItemAction::Set { value: Some(v), .. } => crate::refs::refs(v.expose()),
+                ItemAction::Move { from, .. } => crate::gated_links::stored_refs(c, dek, env, from, &i.key)?,
+                _ => continue,
+            };
+            if refs.iter().any(|r| r.env.is_some()) {
+                written.push((i.path.as_str(), i.key.as_str(), refs));
+            }
+        }
+        if written.is_empty() {
+            return Ok(());
+        }
+        let slots: Vec<crate::gated_links::Slot<'_>> = written.iter().map(|(path, key, refs)| crate::gated_links::Slot { path, key, refs: Some(refs.clone()) }).collect();
+        let mut held = std::collections::HashSet::new();
+        for (l, to) in crate::gated_links::added(c, env, &slots)? {
+            if !held.insert(l.digest(&env.project_id)) {
+                continue;
+            }
+            caller.need_fresh_write(c, &to, "letting another environment's readers read values here")?;
+            g.hold_in(c, caller, &env.project_id, &l, id, now)?;
+        }
+        Ok(())
     }
 
     pub fn review_request(&self, project: &str, slug: &str, id: &str, v: Verdict, caller: &Caller) -> Result<Request> {
@@ -1034,6 +1070,14 @@ impl Secrets {
         // Not with bypass: that's the applier's own admin.
         let admins = if bypass { BTreeMap::new() } else { self.approving_admins(project, slug, &from_json::<Vec<Review>>(&r.reviews), &items) };
         let prepared = self.prepare(project, slug, &items, caller)?;
+        // A link into an environment that asks for approved reveals it adds is its author's: made
+        // under their lasting approval for exactly it, never the applier's (who may wait on no one).
+        let author_gate = self.author_gate(&r);
+        let gone = match (r.by.strip_prefix("token:"), &self.grants) {
+            (Some(token), Some(_)) => self.grant_now(token)?.is_none(),
+            _ => false,
+        };
+        let author = crate::gated_links::Maker { by: &r.by, gate: author_gate.as_deref(), present: false, held: Some(id), gone };
         let now = self.db.now_ms()?;
         // One transaction: the request is still in the state it was read in, no key it touches
         // changed since it was opened, the change, and the request marked applied.
@@ -1059,7 +1103,7 @@ impl Secrets {
                     return Err(Error::Conflict("stale", format!("{} changed after {id} was opened: open a new request", i.key)));
                 }
             }
-            let (change, diffs) = crate::write::apply_approved(c, &dek, self.keys()?, &env, &prepared.items, crate::write::Via::Request, &message, caller, now, &admins)?;
+            let (change, diffs) = crate::write::apply_approved(c, &dek, self.keys()?, &env, &prepared.items, crate::write::Via::Request, &message, caller, now, &admins, Some(&author))?;
             let seq = (!diffs.is_empty()).then_some(change.seq);
             c.execute("UPDATE requests SET state = 'applied', applied_seq = ? WHERE id = ? AND state = ?", params![seq, id, r.state])?;
             drop_values(c, id)?;
@@ -1538,6 +1582,15 @@ impl Secrets {
             return false;
         }
         self.maker_reaches(by, &[(Action::Admin, *at)]).unwrap_or(false)
+    }
+
+    /// The reveal gate of `r`'s author, as it was when they opened it: a person's session (`by`
+    /// the person) or a person's own token (`by` the token), whose lasting approvals count only
+    /// from that credential. `None` for an author whose reveals wait on no one (the operator, a
+    /// token with no person, a workload identity's login).
+    fn author_gate(&self, r: &RequestRow) -> Option<std::sync::Arc<crate::reveal_requests::RevealGate>> {
+        let person = r.person.clone().unwrap_or_else(|| self.approver(&r.by));
+        (crate::access::is_person(&person) && (r.by == person || r.by.starts_with("token:"))).then(|| self.reveal_gate(&person, &r.by))
     }
 
     /// Who `caller` counts as on a change request, as its author or a reviewer: who made it

@@ -1587,6 +1587,10 @@ impl roll_auth::Sessions for Resolver {
         self.0.config.session_cookie()
     }
 
+    fn replica(&self) -> bool {
+        self.0.db.is_read_only()
+    }
+
     fn resolve<'a>(&'a self, token: &'a str) -> roll_auth::BoxFuture<'a, Result<Option<roll_auth::Session>, String>> {
         let accounts = self.0.clone();
         let token = zeroize::Zeroizing::new(token.to_string());
@@ -1851,6 +1855,8 @@ mod tests {
         let c = six_digits();
         assert!(c.len() == 6 && c.bytes().all(|b| b.is_ascii_digit()));
         assert!(new_token("rls").starts_with("rls_") && new_id("usr").len() == 18);
+        // A read region sends home only a cookie of a session's shape (roll-auth).
+        assert!(roll_auth::session_shaped(&new_token("rls")) && !roll_auth::session_shaped(&new_token("rli")));
         assert!(!format!("{:?}", Secret::new("hunter2")).contains("hunter2"));
     }
 }

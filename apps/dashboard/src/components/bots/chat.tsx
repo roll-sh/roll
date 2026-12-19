@@ -6,7 +6,7 @@ import { CopyButton, useCopy } from "@/components/ui";
 import { useReducedMotion, type MarkState } from "@roll/brand";
 import { useMarkActions, useMarkBusy } from "@/components/mark-state";
 import type { Avatar, BotRequest, Chat, LiveStep, PlanItem, Turn } from "@/lib/bots-api";
-import { activeTurn, carriesOn, carryOnLine, hitLimit, stepLine, stepsOf, turnGoing, workedLine } from "@/lib/bot-state";
+import { activeTurn, carriesOn, carryOnLine, hitLimit, isNote, stepsOf, turnGoing, workedLine } from "@/lib/bot-state";
 import { foldSteps, type LogEntry } from "@/lib/bot-worklog";
 import { Collapse } from "@/components/agents/animated-height";
 import { activityOf } from "@/lib/bot-activity";
@@ -19,7 +19,7 @@ import { Busy, PlanList, StepRow, TurnWhy } from "./session-parts";
 import { Clock } from "./clock";
 import { AskWords, isPlatformAsk, PlatformCard } from "./platform-card";
 import { ConfirmCard, PlaceCard, ProfileSecretCard } from "./space-cards";
-import { GithubConnectCard, GithubImportCard, GithubPickCard, ImportOutcome } from "./github-cards";
+import { GithubImportCard, ImportOutcome } from "./github-cards";
 import { askLine, askOutcome } from "@/lib/bot-platform";
 
 /**
@@ -278,13 +278,8 @@ function ChatAsk({ request: r, ctx, reply }: { request: BotRequest; ctx: ChatCon
   if (isPlatformAsk(r)) return <PlatformCard request={r} handle={handle} answering={x} />;
   if (r.profile_confirm) return <ConfirmCard request={r} handle={handle} answering={x} />;
   if (r.place) return <PlaceCard request={r} handle={handle} answering={x} />;
-  if (r.github) {
-    const g = { ...r, github: r.github };
-    if (r.github.action === "import") return <GithubImportCard request={g} handle={handle} answering={x} />;
-    if (r.github.action === "pick") return <GithubPickCard request={g} handle={handle} owner={owner} answering={x} onPicked={(saved) => (onAnswered ? onAnswered(saved) : onChanged?.())} />;
-    if (r.github.action === "connect" || r.github.action === "install") return <GithubConnectCard request={g} handle={handle} answering={x} />;
-    // An action this dashboard doesn't know yet: the generic card below, its words and choices.
-  }
+  // A GitHub import; anything else GitHub sends that this dashboard doesn't know is the generic card below.
+  if (r.github?.action === "import") return <GithubImportCard request={{ ...r, github: r.github }} handle={handle} answering={x} />;
   if (r.profile_secret) return <ProfileSecretCard request={{ ...r, profile_secret: r.profile_secret }} handle={handle} owner={owner} answering={x} onSaved={(saved) => (onAnswered ? onAnswered(saved) : onChanged?.())} />;
   return (
     <div role="group" aria-label={`@${handle} asks`} className="bot-arrive ml-9 rounded-xl border border-line bg-fg/[0.02] px-3.5 py-3">
@@ -311,7 +306,7 @@ function BotTurn({ turn: t, ctx, steps, plan, asked, answered }: { turn: Turn; c
   const reply = t.state === "stopped" && t.reply?.trim() === t.reason_text?.trim() ? null : (t.reply ?? null);
   // The caret blinks only while words are arriving, and never once the turn is over.
   const arriving = useArriving(going ? reply : null);
-  const step = going ? (steps.findLast((s) => s.status === "running") ?? null) : null;
+  const step = going ? (steps.findLast((s) => s.status === "running" && !isNote(s)) ?? null) : null;
   return (
     <div className="flex gap-3">
       <span className="mt-0.5 shrink-0">
@@ -324,12 +319,13 @@ function BotTurn({ turn: t, ctx, steps, plan, asked, answered }: { turn: Turn; c
             <PlanList plan={plan} moving={t.state === "running"} />
           </div>
         )}
+        {going && <LiveLog steps={steps} />}
         <AgentsStrip agents={agents} />
         <Exchanges list={t.exchanges ?? []} />
         {reply && (
           <div className={`text-[13.5px] leading-relaxed ${going ? "" : "bot-settle"}`}>
-            <Markdown source={reply} className="text-fg/90" />
-            {arriving && <span className="caret inline-block" aria-hidden />}
+            {/* The caret ends the last line it's writing, not a line of its own (`caret-tail`). */}
+            <Markdown source={reply} className={`text-fg/90 ${arriving ? "caret-tail" : ""}`} />
           </div>
         )}
         {ctx.question?.turn === t.id && <ChatAsk key={ctx.question.id} request={ctx.question} ctx={ctx} reply={reply} />}
@@ -366,24 +362,46 @@ function BotTurn({ turn: t, ctx, steps, plan, asked, answered }: { turn: Turn; c
 }
 
 /**
- * While a turn runs, T3's one live line: what it's doing now, calm and shimmering (its step,
- * else thinking or writing), and how long it has worked, counting.
+ * While a turn runs, its work log grows as T3 Code's does (`components/chat/WorkLog.tsx`): each step
+ * a row as it starts, shimmering while it runs and settling when it's done, what it thought and
+ * said between steps as quiet notes, the latest few in view and the rest behind "N earlier". When
+ * the turn ends it folds into "Worked for" (`WorkedFor`).
+ */
+function LiveLog({ steps }: { steps: LiveStep[] }) {
+  const [all, setAll] = useState(false);
+  const entries = foldSteps(steps);
+  if (!entries.length) return null;
+  const hidden = all ? 0 : Math.max(0, entries.length - LIVE_ROWS);
+  return (
+    <div>
+      {hidden > 0 && (
+        <button type="button" onClick={() => setAll(true)} className="-ml-1 mb-0.5 flex items-center gap-1 rounded-md px-1 text-[12.5px] text-subtle transition-colors duration-150 hover:text-fg">
+          <ChevronRight aria-hidden className="size-3.5" strokeWidth={1.5} />
+          {hidden} earlier
+        </button>
+      )}
+      <ul aria-label="What it's doing" className="border-l border-line pl-3">
+        {entries.slice(hidden).map((e) => (e.kind === "step" ? <StepRow key={e.step.id} step={e.step} /> : <StepGroup key={e.id} entry={e} />))}
+      </ul>
+    </div>
+  );
+}
+/** The rows a running turn's work log shows before "N earlier". */
+const LIVE_ROWS = 6;
+
+/**
+ * Under the work log, T3's one live line: what it's doing in a word (working on a step, else
+ * thinking or writing), calm and shimmering, and how long it has worked, counting.
  */
 function LiveLine({ turn: t, step, writing }: { turn: Turn; step: LiveStep | null; writing: boolean }) {
   const reduced = useReducedMotion();
-  const line = step ? stepLine(step) : null;
-  const words = t.state === "queued" ? "Queued" : t.state === "stopping" ? "Stopping" : line ? null : writing ? "Writing" : "Thinking";
+  const words = t.state === "queued" ? "Queued" : t.state === "stopping" ? "Stopping" : step ? "Working" : writing ? "Writing" : "Thinking";
   const since = t.started_at ?? t.created_at;
   return (
     <p className="bot-arrive flex h-6 min-w-0 items-center gap-2 text-[13px] text-muted" aria-live="polite">
       <span className={`size-1.5 shrink-0 rounded-full bg-accent ${reduced ? "" : "pulse-dot"}`} aria-hidden />
-      <span key={words ?? `${line?.verb} ${line?.arg}`} className={`fade-in min-w-0 truncate ${reduced ? "" : "shimmer"}`}>
-        {words ?? (
-          <>
-            {line!.verb}
-            {line!.arg && <span className={line!.code ? "font-mono text-[12px]" : ""}> {line!.arg}</span>}
-          </>
-        )}
+      <span key={words} className={`fade-in min-w-0 truncate ${reduced ? "" : "shimmer"}`}>
+        {words}
       </span>
       <Clock from={since} running now={since} className="shrink-0 !text-[11.5px] text-subtle" />
     </p>
@@ -424,8 +442,8 @@ function WorkedFor({ turn: t, steps, ran }: { turn: Turn; steps: LiveStep[]; ran
 /** Steps of one kind in a row as one sentence ("Read 4 files"), each file under it. */
 function StepGroup({ entry }: { entry: Extract<LogEntry, { kind: "group" }> }) {
   return (
-    <li className="py-[5px] text-[13px]">
-      <span className={entry.failed ? "text-danger" : "text-fg/80"}>{entry.text}</span>
+    <li className="bot-arrive py-[5px] text-[13px]">
+      <span className={entry.failed ? "text-danger" : entry.running ? "shimmer" : "text-fg/80"}>{entry.text}</span>
       <span className="ml-1.5 truncate text-muted">{entry.steps.map((s) => s.arg).join(", ")}</span>
     </li>
   );

@@ -68,6 +68,20 @@ it("saves what a spent budget does beside the budget", async () => {
   expect([sent.max_usd_month, sent.budget_action]).toEqual([50, "sleep"]);
 });
 
+/** A preview's database can come from Neon instead of roll's Postgres: "Database: Neon" asks for
+ * the Neon project, its parent branch and the key's place in roll secrets, and saves `database`. */
+it("saves a database from Neon", async () => {
+  vi.mocked(previewsApi.putSettings).mockReset().mockResolvedValue(settings);
+  render(<PreviewSettingsDialog projectId="prj_1" resources={[]} names={new Map()} settings={settings} open onClose={() => {}} onSaved={() => {}} />);
+  expect(screen.queryByRole("textbox", { name: /^Neon project/ })).toBeNull();
+  await userEvent.click(screen.getByRole("radio", { name: "Neon" }));
+  fireEvent.change(screen.getByRole("textbox", { name: /^Neon project/ }), { target: { value: "wispy-pond-1" } });
+  fireEvent.change(screen.getByRole("textbox", { name: /^Parent branch/ }), { target: { value: "br-main-1" } });
+  fireEvent.change(screen.getByRole("textbox", { name: /^API key/ }), { target: { value: "roll://development/NEON_API_KEY" } });
+  await userEvent.click(screen.getByRole("button", { name: "Save" }));
+  expect(vi.mocked(previewsApi.putSettings).mock.calls[0][1].database).toEqual({ provider: "neon", project: "wispy-pond-1", parent: "br-main-1", key: "roll://development/NEON_API_KEY" });
+});
+
 /** `seed.base` has a switch and its inputs beside the seed, and a save with it on says what roll
  * says would stop it beside the switch, in the form left open on the saved rules: by the
  * resource's name here, and never that a preview will use it. */
@@ -103,4 +117,17 @@ it("says what would stop a seeded base when it's saved", async () => {
   // The form stays, starting again on the rules as roll saved them.
   expect(screen.getByRole("switch", { name: /Seed once, branch many/ })).toHaveAttribute("aria-checked", "true");
   expect(screen.getByRole("textbox", { name: /^Branches/ })).toHaveValue("main");
+});
+
+/** OAuth sign-ins by provider: a row of the "By provider" list saves as `oauth_callback_paths`
+ * (the host lowercased), and an untouched form sends no map at all. */
+it("saves an OAuth provider's own callback path", async () => {
+  vi.mocked(previewsApi.putSettings).mockReset().mockResolvedValue(settings);
+  render(<PreviewSettingsDialog projectId="prj_1" resources={[]} names={new Map()} settings={settings} open onClose={() => {}} onSaved={() => {}} />);
+  const list = screen.getByRole("group", { name: "By provider" });
+  await userEvent.click(within(list).getByRole("button", { name: "Add a provider" }));
+  fireEvent.change(within(list).getByRole("textbox", { name: "Provider host" }), { target: { value: " GitHub.com " } });
+  fireEvent.change(within(list).getByRole("textbox", { name: "App path" }), { target: { value: "/auth/github/callback" } });
+  await userEvent.click(screen.getByRole("button", { name: "Save" }));
+  expect(vi.mocked(previewsApi.putSettings).mock.calls[0][1].oauth_callback_paths).toEqual({ "github.com": "/auth/github/callback" });
 });

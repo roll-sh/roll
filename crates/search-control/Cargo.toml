@@ -49,6 +49,11 @@ tracing.workspace = true
 [dev-dependencies]
 # roll_stream connectors read a real broker in process (tests/control/roll_stream.rs).
 stream-broker.workspace = true
+# roll_postgres connectors read a real Postgres (tests/control/roll_postgres.rs, with
+# scripts/search-connectors-e2e.sh's server).
+tokio-postgres.workspace = true
+# The connector's reader joins roll Postgres' roll_reader, made by its own SQL (roles::READER_SQL).
+pg-control.workspace = true
 search-embed.workspace = true
 flate2.workspace = true
 # The `gcs` and `azure` repository tests: a service account's key and its token endpoint, an

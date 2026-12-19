@@ -477,7 +477,17 @@ pub struct Resolvers {
     /// `id` is protected as a whole. An `unprotected` rule, a developer's default (docs/members.md,
     /// D3), reaches one only when this says `Some(false)`.
     pub protected_whole: HashMap<&'static str, WholeProtectedFn>,
+    /// Per product people aren't members of (not in `roles::MEMBER_PRODUCTS`: roll code): whether
+    /// a person, as they are now, may `action` its resource `id` themselves, as the product
+    /// decides it for their own request (the gate lets a person's session through to it, and the
+    /// product asks about the person). A person's session holds no rule for such a product, so
+    /// this is their reach there ([`Access::acting_may`] as them, a lent repo).
+    pub person_reach: HashMap<&'static str, PersonReachFn>,
 }
+
+/// Whether person `p` may `action` resource `id` themselves, as its product decides it
+/// ([`Resolvers::person_reach`]). Blocking; never cached.
+pub type PersonReachFn = Arc<dyn Fn(&roll_auth::SignedIn, &str, Action) -> bool + Send + Sync>;
 
 /// Whether resource `id` is protected as a whole (`None`: not known, so no `unprotected` rule
 /// reaches it).
@@ -560,6 +570,12 @@ impl Resolvers {
         self.protected_whole.insert(product, Arc::new(f));
     }
 
+    /// Register what `product` (one people aren't members of) lets a person do themselves with its
+    /// resource `id`: `f(person, id, action)` ([`Resolvers::person_reach`]).
+    pub fn person_reach_fn(&mut self, product: &'static str, f: impl Fn(&roll_auth::SignedIn, &str, Action) -> bool + Send + Sync + 'static) {
+        self.person_reach.insert(product, Arc::new(f));
+    }
+
     /// Whether `env` of `product`'s resource `id` is protected, as the product says now.
     pub fn protected(&self, product: &str, id: &str, env: &str) -> Option<bool> {
         self.protected.get(product).and_then(|f| f(id, env))
@@ -631,7 +647,7 @@ pub fn mail_name(name: &str) -> String {
 
 /// An approval as it leaves roll (a chat card): its route's body fields that can hold a value
 /// (`catalog::Row::redacts_body`) only as their length. The dashboard reads it whole.
-fn outward(mut a: store::Approval) -> store::Approval {
+pub fn outward(mut a: store::Approval) -> store::Approval {
     redact::outward(&a.method, &a.route, &a.path, &mut a.args);
     a
 }
@@ -862,10 +878,15 @@ pub type LifetimeCap = Box<dyn Fn(&roll_auth::scope::Scope) -> Option<(u32, Stri
 /// [`Access::step_up_reach`].
 pub type StepUpReach = Box<dyn Fn(&roll_auth::scope::Scope) -> bool + Send + Sync>;
 
+/// Member products whose resources reach a person's grant only through their home (docs/members.md,
+/// "The canvas rule"): an operator's project trusts its whole canvas, so a database placed there
+/// would otherwise be every member's.
+const DATABASES: &[&str] = &["postgres", "redis"];
+
 /// What a user who isn't an admin reaches, and so what their tokens can (docs/accounts.md, "What a
 /// session can reach"): roll code and agents through their own owners, and every product whose
 /// routes rolld's gate lets a person's session call (rolld's `auth::tests` holds the two together).
-pub const USER_REACH: [&str; 7] = ["code", "agents", "workspace", "search", "secrets", "previews", "mcp"];
+pub const USER_REACH: [&str; 10] = ["code", "agents", "workspace", "search", "secrets", "previews", "mcp", "postgres", "redis", "apps"];
 
 impl Access {
     pub fn open(target: &code_sql::Target, pg: code_sql::PgOptions, config: Config, resolvers: Resolvers) -> Result<Arc<Access>> {
@@ -939,6 +960,13 @@ impl Access {
             let wk = catalog::workspace_kind(product);
             let mut on = wk.map(|wk| self.resolvers.projects_of(wk, &id)).unwrap_or_default();
             if let (true, Some(wk)) = (person && roll_auth::roles::MEMBER_PRODUCTS.contains(&product), wk) {
+                // A database is a person's only through its home (docs/members.md), as an MCP
+                // upstream is, canvas or not: an operator's project trusts its whole canvas, and
+                // every database the operator ever dropped there would otherwise be its members'.
+                // A home that can't be read is none.
+                if DATABASES.contains(&product) {
+                    on = self.home_of(wk, &id).into_iter().collect();
+                }
                 on.retain(|p| self.trusts(p, wk, &id, memo));
             }
             on
@@ -946,6 +974,12 @@ impl Access {
         let project = (!projects.is_empty()).then(|| projects.remove(0));
         let protected = self.resolvers.protected_whole.get(product).and_then(|f| f(&id));
         Resource { product: product.into(), id: Some(id), project, also_in: projects, environment: resolved.and_then(|r| r.environment), protected, ..Default::default() }
+    }
+
+    /// The workspace project `workspace_kind ref` is at home in, if it has one it can read.
+    fn home_of(&self, workspace_kind: &str, r#ref: &str) -> Option<String> {
+        let (ws, kind) = (self.workspace.get()?, roll_workspace::Kind::parse(workspace_kind).ok()?);
+        ws.home_of(kind, r#ref).ok().flatten()
     }
 
     /// Whether workspace project `project` stands for `kind ref` (`Workspace::trusts`), its basis
@@ -2448,6 +2482,10 @@ impl Actions {
     pub fn is_empty(self) -> bool {
         self.0 == 0
     }
+    /// These and `other`'s.
+    pub const fn union(self, other: Actions) -> Actions {
+        Actions(self.0 | other.0)
+    }
 }
 
 impl serde::Serialize for Actions {
@@ -2480,6 +2518,12 @@ impl Policy {
             .or(self.approval_wait_minutes)
             .unwrap_or(10);
         i64::from(minutes.clamp(1, MAX_WAIT_MINUTES)) * 60_000
+    }
+
+    /// Whether an approval rule covers this request: its ask needs that rule's approvers, never
+    /// a routine's standing approval (docs/code/bots.md §5.12).
+    pub fn gated(&self, product: &str, action: &str, environment: Option<&str>) -> bool {
+        self.approval_rules.iter().any(|r| r.covers_request(product, action, environment))
     }
 
     /// The shortest wait an approval rule covering this request says, if one does (a parked ask

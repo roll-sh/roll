@@ -1479,12 +1479,47 @@ layer, table read or background work.
   request), and a read's answer the `seq` the beacon is at. A read that sends it back as
   `X-Roll-Min-Seq` is answered from a replica only once the replica has that `seq`. The node waits
   up to 1.5 s for it, a beat and the replica's lag (one waiting read at a time reads the replica,
-  every 50 ms; at most 256 wait, 8 of one client address), then sends the read to the home. A
-  `seq` more than 2^20 past the newest this node has seen goes home at once, and a header that
-  isn't one number of 1 to 20 digits is 400 `bad_min_seq`. `roll` and the six runtime clients
-  send it by themselves (`roll` remembers it per project for 2 minutes, across commands, so `roll
-  secrets set` then `roll run` reads the new value in any region; a client, for its own life);
-  multi-region.md 4.8 has the rest.
+  every 50 ms; at most 256 wait, 8 of one client: one address, or an IPv6 address's /56), then
+  sends the read to the home. A `seq` more than 2^20 past the newest this node has seen goes home
+  at once, and a header that isn't one number of 1 to 20 digits is 400 `bad_min_seq` on roll
+  secrets' routes (every other product's ignores it, writes the home stamps included). The wait
+  comes before the gate, so the caller's token, session and memberships are read from a replica
+  that has the write too. The /56 can group a mobile carrier's neighbouring subscribers:
+  accepted, it only sends their reads home.
+  - **Writes outside roll secrets.** The beacon is one row of the system database, which a
+    replica replays whole in commit order, so the home stamps every product's write that a read
+    region's reads rest on the same way (rolld's `region::stamps`, one `roll_region::stamp`
+    layer): roll-access (`/v1/access`: a token made, revoked or its rules changed, an OAuth token,
+    a workload identity's grant), roll accounts (`/v1/accounts`: a sign-in, a step-up
+    confirmation), the workspace (`/v1/workspace`: a project, a member added, a role), and the
+    products that write into roll secrets in process (`/v1/apps`: a service's variables;
+    `/v1/search`: a stored password; `/v1/previews`). Their reads, and every other product's
+    answers, carry none: a read region sends them home. They ignore a malformed `X-Roll-Min-Seq`
+    rather than answering 400: only roll secrets' routes read one.
+  - **A credential the replica doesn't have yet.** A token (`rlt_`, `rlo_`) or session cookie the
+    replica doesn't know isn't refused in a read region: it goes to the home as it came, which
+    decides it, with or without `X-Roll-Min-Seq` (a made-up token's checksum fails before any
+    lookup, and a cookie that isn't a session's shape, `rls_` and 64 hex digits, is no session
+    there and then, so only a credential roll could have made costs a hop, as any write does). A grant
+    narrowed, or a member removed, the replica hasn't replayed is still allowed there until it
+    has: see "Revocations in a read region" below.
+  - **Who sends it.** `roll` and the six runtime clients send it by themselves (`roll` remembers
+    it per project for 2 minutes, across commands, so `roll secrets set` then `roll run` reads the
+    new value in any region, and a seq from outside roll secrets, such as `roll token create`'s or
+    `roll token narrow`'s, is kept for every project, so `roll run` with the new token reads with
+    it; a client, for its own life). The dashboard keeps the newest per project, and outside any,
+    in memory (`apps/dashboard/src/lib/secrets-seq.ts`), and sends it on every request to roll
+    secrets. A home's answer more than 60 beats behind the kept `seq` replaces it, and every other
+    kept one past it (its beacon went back: a restore); a read region's never does. multi-region.md
+    4.8 has the rest.
+- **Revocations in a read region.** Grants, sessions and memberships are read from the replica
+  on every request, never cached, so a revocation, a sign-out, a narrowed rule or a removed member
+  the replica hasn't replayed yet is still honoured there: for names and metadata while the
+  replica is within 60 s of a live home (past that the region refuses with `region_behind`, and
+  10 s after it last reached the home with `region_isolated`), for values within 5 s (plus a beat
+  and an ask). `X-Roll-Seq` on the revoking answer doesn't help: the holder of the revoked token
+  doesn't send it. The deny ledger (multi-region.md 4.3, phase 3) is what closes it; it isn't
+  built yet.
 - **Reads of values** (phase 2; `Served::Values` in the same table): a reveal, a version's value,
   `…/values` and its exports, `…/values/delta`, `…/resolve` and TOTP codes are answered from the
   replica, each only once its audit row is stored in the region's spool (below). One that would
@@ -2343,6 +2378,15 @@ environment is a first-class kind, built to be cheap:
 - It carries **labels** (`{"change": "chg_42", "pr": "117"}`, keys and values of `[a-z0-9_.-]`, up
   to 16) and an optional **expiry**. It is deleted when it expires (its leases are revoked first),
   and `DELETE …/environments?label=pr=117` deletes every environment with that label in one call.
+  The `preview` label is roll previews' own (the operator, as its adapter calls the API, or its
+  in-process consumer; never an admin's session): anyone else setting, changing or removing it is
+  403 `forbidden`, since a trusted one reads its base by previews' rules while it has it ("Approved
+  reveals", "Bases"); the refusal says to make the environment without it (a trusted one on a base
+  that asks for approved reveals then asks for a `base` lasting approval). Only previews renames an
+  environment with the label or changes its expiry (`PATCH`, or an ensure's `expires_at`): previews
+  deletes its environments by slug, and holds a trusted one's base by its rules only while it has
+  the slug previews gave it (the label's value) and an expiry, so a renamed or lasting copy is never
+  one previews would forget. A restore skips them: previews ensures them again.
 - One call creates the environment together with its first secrets and links. roll previews
   writes its branched resources' addresses (the preview's Postgres branch, its Redis branch) as
   plain values: a branch is the preview's own resource, not a link to a parent on the canvas.
@@ -2380,7 +2424,9 @@ environment is a first-class kind, built to be cheap:
 - It is **untrusted** unless made with `"trusted": true` (which needs `admin` on its base): it
   runs a change's code, so reading it never reaches a protected environment (its base, an import, a
   reference), whoever reads it. A preview of a same-repo change in a project that allows it is made
-  trusted; a fork's never is. `Environment.trusted` says which.
+  trusted; a fork's never is. `Environment.trusted` says which. A trusted one on a base that asks
+  for approved reveals is lasting access ("Approved reveals", "Bases"), and reads its base only
+  while something holds that.
 
 #### For roll previews: branches and `followed`
 
@@ -3029,10 +3075,17 @@ files). A mention anywhere counts, as a case-sensitive substring, so a key that 
 never flagged. It's a search per key and repository (up to 500 keys), so only on request, and any
 repository that can't be searched here (the index not ready, roll code off) makes the check say
 nothing at all rather than guess. Whether a name appears in a repository says something about its contents,
-so the check is only for a caller who may read every repository on the canvas (`Grants::reads_code`:
-with roll-access, the caller's Grant for `code` read on that repository; until then, the operator):
-anyone else gets a 403 that doesn't name it (that would tell a caller who can't see the canvas
-the repository is there). In the
+so the check is only for a caller who may read every repository on the canvas, as a `GET` of it
+on roll code would be decided now: the operator; a token whose own rules read it; a signed-in
+person whom roll code lets read it (their own, their orgs', a public one: the gate's
+`Access::acting_may` asks roll code about the person, as it decides their session's request, and
+holds a session to no agent rule, a session being a person); a token of roll-access's
+that the gate would let read it (`Access::acting_may` on `GET /v1/code/repos/{owner}/{repo}`, its
+rules and the policy's guardrails, an agent's call held as one), and, a person's, whose person roll
+code lets read it (rolld's `CodeRefs::may_read`, never cached). Never a person's session rules:
+roll code isn't a member product, so they hold nothing for it. Dismissing an `unreferenced`
+finding asks the same. Anyone else gets a 403 that doesn't name the repository (that would tell a
+caller who can't see the canvas it's there). In the
 dashboard each finding fixes where it's listed: a weak key's "New value" (48 random characters
 made in the browser) and an expired or expiring key's new date, each one change, or a change
 request where the environment is protected. "New values for all N in Staging" does every weak key
@@ -3461,14 +3514,28 @@ its network. Every credential of the link is one of two roles:
   roll apps' own rotation of the link changes the same role, so a resolve reads the new one
   either way.
 - **The issued fields** are a role made for the link (`roll_` and 12 letters and digits). It
-  holds `pg_read_all_data`, so it reads every table whoever owns it. With `permission: write`
-  (the default) it also holds `pg_write_all_data` and everything on the schema `public`, and
+  never holds a predefined role (checked when it's made): `pg_read_all_data` would read the
+  catalogs' credentials (a subscription's connection string, user mappings' options,
+  `pg_authid`'s verifiers). With `permission: read` it's a member of `roll_reader` (roll
+  Postgres' reader, [permissions.md](permissions.md), "Postgres SQL"): `SELECT` on the tables,
+  views and sequences the app's own roles own, under their row security, and no owner's
+  rights. With `permission: write` (the default) it has everything on the schema `public`, and
   it's a member of the branch's own role (its rights, not its name: `WITH INHERIT TRUE, SET
-  FALSE`), so a migration can alter and drop the tables the app's role owns, and through that
-  role's membership the ones `roll_owner` took over from a revoked role. Asking for a `write`
+  FALSE`), so it reads and writes the app's tables and a migration can alter and drop the
+  tables the app's role owns, and through that role's membership the ones `roll_owner` took
+  over from a revoked role; `roll_reader` reads what it makes. A link role issued before
+  2026-12-18 keeps the predefined roles it was given until it's issued again.
+- **A data copy's role** (roll apps' `data copy`) is made for one copy, for its TTL, and loads
+  only the dump roll supplies: it's a member of `roll_reader` and of `pg_write_all_data` and
+  of nothing else (checked once it's made), with everything on `public` and `CREATE` on the
+  database. `pg_write_all_data` reads no row, but what it still allows is this: writing to any
+  table on the compute, in every database there, the superuser's and an extension's included,
+  and telling whether a row exists by the unique violation an insert of it meets. That's why
+  it's the copy's alone, ended (its sessions too) when the copy is. Asking for a `write`
   role also asks roll Postgres for the branch's own role (made then, if the branch had none),
   which hands it whatever the superuser made in the app's schemas since. A `read` role asks for
-  nothing: a database linked only to be read keeps its owner.
+  nothing: a database linked only to be read keeps its owner, so a table the superuser still
+  owns there isn't readable until the branch's role, or SQL that writes, takes it over.
 
 **A link from before this change switches by itself.** Live fields are read on every resolve, so
 the next one answers with the branch's own role, and the app connects as the database's owner
@@ -5520,8 +5587,9 @@ a client that builds that path itself (libest's `estclient` takes only a host, a
   `GET …/cas/{id}/est` lists the newest 2,000 and the count of all (`total`). Give each device its
   own code with only its names and an end: the password is the whole proof.
 - **HTTP Basic** (RFC 7030 §3.2.3): the binding's id and password. roll.sh sits behind a CDN that
-  ends TLS, so a TLS client certificate never reaches rolld, and nothing here relies on one (nor on
-  §3.5's `tls-unique` binding). A wrong password counts against the binding, durably and on every
+  ends TLS, so a TLS client certificate never reaches rolld directly (nor does §3.5's `tls-unique`
+  binding); one reaches it only from a TLS proxy of yours that the CA trusts ("Behind your own TLS
+  proxy" below). A wrong password counts against the binding, durably and on every
   node: after 10 within 15 minutes, further wrong ones are answered 429 with `Retry-After` until
   those 15 minutes end. The right password still works then: it's 32 random bytes, so there's
   nothing to guess, and refusing it would let anyone who knows a binding's id lock its devices
@@ -5535,6 +5603,20 @@ a client that builds that path itself (libest's `estclient` takes only a host, a
   "est"`, `issued_by: "est:<binding>"`: the CA's list, revocation, its CRL and OCSP have it) and the
   audit row (`ca.est.enroll`, naming the binding and its maker); a binding revoked or spent
   meanwhile issues nothing.
+- **A device certificate to enrol** (RFC 7030 §3.3.2, 802.1AR's IDevID), per binding: made with
+  `client_cert: "required"` (or `"optional"`) and `client_issuer`, the PEM of the CA certificates
+  the device's certificate is from (a manufacturer's IDevID CA and its root: 1–10, each a CA that
+  signs certificates, valid when the binding is made; 64 KiB at most; `roll secrets cas est add
+  NAME --client-cert required --client-issuer FILE`). Off by default. Such a binding enrols only
+  with the binding's password and a device certificate a TLS proxy the CA trusts passed on, whose
+  chain reaches `client_issuer` (`optional`: a device that presents none enrols with the password
+  alone; one that presents one is checked). The chain is checked at enrolment with rustls-webpki,
+  as a TLS server would: signatures (no SHA-1), every certificate valid now, basic constraints and
+  path lengths, name constraints, the clientAuth extended usage where one is listed, and beyond
+  webpki every issuer a CA with `keyCertSign` and the device's key usage taking `digitalSignature`.
+  Envoy's `Chain=` may carry up to 4 certificates above the device's. The audit row names the
+  proxy and the certificate's serial and issuer. The binding's list shows the issuers' subjects
+  (`client_issuers`).
 - **Reenrolling** (`simplereenroll`) takes the binding too (its cap aside: a renewal takes no use)
   and renews a certificate that binding enrolled, still valid, unrevoked and not renewed before,
   with exactly the CSR's names (DNS names and IP addresses, sorted; roll writes the subject from
@@ -5542,7 +5624,13 @@ a client that builds that path itself (libest's `estclient` takes only a host, a
   binding's names again.
 - **Proof of the old key.** RFC 7030 proves it with TLS client authentication by the old
   certificate (§3.3.2), as EJBCA and step-ca require; roll.sh's CDN ends TLS, so that never reaches
-  rolld. No standard EST client proves the old key any other way: `fullcmc` (§4.3), a CMC request
+  rolld on its own. Through a TLS proxy the CA trusts it does ("Behind your own TLS proxy"): the
+  certificate the device presented is the one renewed, and it must be signed by this CA (its
+  current key, or a rekeyed root's older one while that lasts), valid now, enrolled over EST,
+  unrevoked, not renewed before and carrying the key roll issued it for, with exactly the CSR's
+  names. The handshake proved the old key, so the CSR may carry a new one whatever the binding's
+  `renew_same_key`, and no password is needed (HTTP Basic, if sent, must be that certificate's
+  binding's). Without a proxy: No standard EST client proves the old key any other way: `fullcmc` (§4.3), a CMC request
   the old key signs, isn't in libest, step-ca's clients or most devices, and roll invents no header.
   So a binding renews onto the **same key only** (`renew_same_key: true`, the default for a new
   binding): the reenroll's CSR must carry the public key of the certificate it renews (roll keeps a
@@ -5574,6 +5662,91 @@ a client that builds that path itself (libest's `estclient` takes only a host, a
   EST) valid at once; revoked ones don't count, so renewals that revoke can't stop every team's
   signing on the CA. Nor do those devices got through the CA's inventory: they count against it,
   two a device (ACME's "The inventory").
+- **Behind your own TLS proxy.** A proxy of yours (nginx, Envoy, HAProxy, F5) ends the devices'
+  mutual TLS and passes the verified certificate on, as EJBCA's and step-ca's deployments behind a
+  load balancer do. A CA trusts a proxy an admin registers on it (`POST …/cas/{id}/est/proxies
+  {label?, proof?, header?, addresses?}`, audited as `ca.est.proxy.add`; `roll secrets cas est proxy
+  add NAME [--label L] [--header pem|xfcc] [--from ADDRESS…]`; 20 a CA; `DELETE
+  …/est/proxies/{proxy}`, `roll secrets cas est proxy rm NAME ID`; listed in `GET …/cas/{id}/est`),
+  and only while its maker is an admin of the project. The certificate comes in `Roll-EST-Client-Cert`
+  (`header: "pem"`, the default: URL-encoded PEM, nginx's `$ssl_client_escaped_cert`) or Envoy's
+  `X-Forwarded-Client-Cert` (`header: "xfcc"`: one element, its `Cert=` and `Chain=`), 32 KiB at
+  most. The proxy is recognised by:
+  - **An HMAC** (`proof: "hmac"`, the default): a secret (32 random bytes, base64url; shown once,
+    kept sealed with the project's data key, never in a log, an error or an audit row) keys an
+    HMAC-SHA256 the proxy sends in `Roll-EST-Proxy: id=<proxy>, t=<unix seconds>, n=<nonce>,
+    sig=<hex>`, over these lines joined by `\n`: `roll-est-proxy-v1`, the method, the CA and the
+    operation (`<ca>/simpleenroll`: the path's last two segments, the same at every base and behind
+    any prefix), `t`, `n` (8–128 of `A-Z a-z 0-9 - _ .`; nginx's `$request_id`), and the certificate
+    header's value exactly as sent (empty when the device presented none). `t` must be within 5
+    minutes of roll's clock, and a proof is taken once (its nonce is kept 10 minutes): a copy of a
+    request, a CDN's or a log's, proves nothing more, and a header can't be moved onto another
+    certificate.
+  - **Its address** (`proof: "address"`, `addresses`: 1–8 IP addresses or networks no wider than an
+    IPv4 /24 or an IPv6 /64): the TCP connection's own source address, never X-Forwarded-For. Only
+    where nothing is in front of rolld: where rolld trusts X-Forwarded-For
+    (`--code-trust-forwarded-for`: a CDN or load balancer, as on roll.sh), an address proves
+    nothing, so such a proxy is refused when it's registered and never matched.
+
+  **Spoofing.** A request that carries `Roll-EST-Client-Cert` or `X-Forwarded-Client-Cert` without a
+  valid proof from a proxy this CA trusts is refused (403), never read and never ignored; so is one
+  carrying the header its proxy doesn't send. With no proxy registered, every such request is
+  refused: a device, or anyone on the internet, that writes a certificate into a header gets a 403
+  and nothing is taken from it. The proxy must replace the header with what it verified (nginx's
+  `proxy_set_header`, Envoy's `SANITIZE_SET`), and verify the client itself (nginx's
+  `ssl_verify_client on` or `optional`, never `optional_no_ca`). Rate limits and the audit log are
+  as for direct requests; the audit row names the proxy, and a certificate roll checked (a
+  reenroll's, a `client_cert` binding's) by serial and issuer.
+
+  nginx with its JavaScript module (njs; `nginx-module-njs`), the proxy's id and secret in its
+  environment:
+
+  ```js
+  // /etc/nginx/roll_est.js
+  import crypto from 'crypto';
+  function proof(r) {
+    const t = Math.floor(Date.now() / 1000), n = r.variables.request_id;
+    const msg = ['roll-est-proxy-v1', r.method, r.uri.split('/').slice(-2).join('/'), t, n,
+                 r.variables.ssl_client_escaped_cert || ''].join('\n');
+    const sig = crypto.createHmac('sha256', process.env.ROLL_EST_PROXY_SECRET).update(msg).digest('hex');
+    return `id=${process.env.ROLL_EST_PROXY_ID}, t=${t}, n=${n}, sig=${sig}`;
+  }
+  export default { proof };
+  ```
+
+  ```nginx
+  load_module modules/ngx_http_js_module.so;
+  env ROLL_EST_PROXY_ID;
+  env ROLL_EST_PROXY_SECRET;
+  http {
+    js_import est from /etc/nginx/roll_est.js;
+    js_set $roll_est_proof est.proof;
+    server {
+      listen 443 ssl;
+      ssl_certificate     /etc/nginx/est.example.pem;
+      ssl_certificate_key /etc/nginx/est.example.key;
+      ssl_client_certificate /etc/nginx/est-clients.pem;  # the CA's cacerts, and any IDevID CA
+      ssl_verify_client optional;
+      location /.well-known/est/ {
+        proxy_pass https://roll.example.com/v1/secrets/est/;
+        proxy_set_header Roll-EST-Client-Cert $ssl_client_escaped_cert;
+        proxy_set_header Roll-EST-Proxy $roll_est_proof;
+      }
+    }
+  }
+  ```
+
+  Envoy has no HMAC of its own, so it's an address proxy, where it reaches rolld directly
+  (`roll secrets cas est proxy add devices --header xfcc --from 10.0.4.10`). In the
+  `HttpConnectionManager` of the listener that requires the devices' certificates
+  (`require_client_certificate: true`):
+
+  ```yaml
+  forward_client_cert_details: SANITIZE_SET
+  set_current_client_cert_details: { cert: true, chain: true }
+  ```
+
+  Behind a CDN (roll.sh), sign in a proxy that can: nginx as above, or HAProxy's `hmac` converter.
 - **What isn't served.** `csrattrs` is a 404, which RFC 7030 §4.5.2 allows: roll asks for no
   attribute (it reads only the key and names). `serverkeygen` isn't served: a key roll made would
   cross the CDN in the clear, and few devices take one encrypted to a key of their own.
@@ -10285,7 +10458,8 @@ reads any key there alone.
   production:/api until it's removed"), made from the definition, not from anything the person
   wrote. The approval is bound to that definition by a digest computed the same way when it's
   opened and when the registration is made again: one approval pays for exactly that registration,
-  once, within the hour. A look approval never stands in for it, nor it for a look. A rule over
+  once, within the hour (one a change request holds for its author waits for that request
+  instead: "Links into it"). A look approval never stands in for it, nor it for a look. A rule over
   every environment needs one in each environment that asks. Registrations made before the
   protection was turned on **keep running**: turning it on revokes nothing (its audit row counts
   them: "reveal approval on (3 registrations made before it keep running)"); review them in
@@ -10293,6 +10467,78 @@ reads any key there alone.
   exception is a backup schedule a person set up (or a token of theirs): turning approved reveals
   on pauses it in the same write (`paused_why` says so), until it's set up again with a lasting
   approval in each environment that asks.
+- **Links into it.** A value elsewhere in the project that references it (`${production.db.PASSWORD}`
+  written in `staging`) or a folder that imports one of its folders (`staging:/api` importing
+  `production:/db`) is read by everyone who reads that folder: roll apps' and previews' runtimes,
+  checks, tokens with no person, workload identities' logins, people. So it's lasting access too,
+  for as long as it's there: `lasting: {registration: "value-reference", name: <the key that
+  references it>, environment, paths: [its folder], keys: [its key], to: "<environment>:<folder>"}`
+  (its source), or `{registration: "import", name: "<environment>:<folder>", environment, paths:
+  [the folder imported], to: "<environment>:<folder>"}` (`what`: "DB_URL in staging:/ references
+  production:/db (PASSWORD): everyone who reads staging:/ reads it until the reference is
+  removed"). A person's write that makes one (a set, a move, a rollback, a promote that copies
+  one, a new environment's values) or the imports that add one wait on a lasting approval for
+  exactly it, used in the same write, which records it (no look approval pays for it); the
+  operator and tokens with no person record theirs without one. A change request that adds one (a
+  value set, or a key moved in with its references: read from the references it keeps, else by
+  opening it with the project's key, never logged) is its author's: opening it asks the author's
+  session for a recent sign-in where the environment it reads asks one (step-up, as a direct write
+  does), and **holds** an approved, unused lasting approval of theirs for exactly it, in the write
+  that opens it (else 403 `lasting_approval_required`, so they learn before anyone reviews it). A
+  held approval (`held_by` the request, on the reveal request) no longer waits out its hour: it
+  waits for that request, is used by nothing else meanwhile (two requests racing for one: one
+  holds it), and is let go when the request is closed, rejected or goes stale (a rejected one
+  reopened holds it again while it's unused), as Infisical and Doppler keep a change's approval
+  until it merges. Applying it uses the held one (else one of the author's, free and within the
+  hour), in the apply's write, whoever applies, and records the link as the author's; the audit
+  rows (`reveal_request.use`, `link.record`) name the applier and say "for" the author. With none,
+  applying is 403 `author_lasting_approval_required`, naming the author and the link and carrying
+  nothing to ask with (the dashboard offers the applier no ask: only the author can). An author
+  that was a token since revoked or expired never spends one: applying a request that would makes
+  it `stale` (409), its person opens it again. An applier never stands in for an author whose reveals
+  wait (a token with no person applying Ada's request still needs hers), nor asks for their own. Writing the same
+  value again, or the same imports, asks nothing; a link the value or the imports no longer have
+  goes with its record. A recorded link keeps resolving after its maker leaves the project (its
+  approval holds it, as for any registration): an approver removes it by having the value changed. roll's own rotations and renames make none. Personal values aren't
+  links: their person is their only reader, and each of their reads is asked anyway. **The
+  resolver hands a value out through such a link only while it's recorded**, to every reader:
+  without a record it's a problem ("…reaches production, which asks for approved reveals, through
+  a reference with no lasting approval…"), never the value. When approved reveals are turned on,
+  every reference and import into the environment from the project's other environments is
+  recorded as made before it, in the same write, so running services keep reading (counted in the
+  audit row's "registrations made before it keep running", listed with no approval). That includes
+  values from before roll kept a value's references (found by opening the value, which nothing
+  keeps) and values of environments in their recovery window (a recovered one keeps its links).
+  Links into an environment that already asked when roll began recording them were recorded the
+  same way, once more after every node recorded them (`secrets-gated-links-before-2`: links nodes
+  from before wrote during that deploy), project by project (a deleted one in its recovery window
+  too, so recovering it finds its links), each marked in the write that records it. A project whose data key doesn't open at that start (a sealed start, its customer's KMS
+  refusing) has everything but its values from before references were kept recorded, and only
+  those wait for a start where it opens; no other project waits on it. A digest leaves out what no
+  one is handed through a link with no record (a value through such an import, a reference's
+  target), so polling it never shows that value's version moving.
+- **Bases.** A trusted ephemeral environment (`"trusted": true`, above) on a base that asks for
+  approved reveals is read by everyone who reads it, so it's lasting access too, for as long as it
+  exists: `lasting: {registration: "base", name: <the ephemeral environment>, environment: <the
+  base>, paths: ["/"], to: <the ephemeral environment>}` (`what`: "pv-7 is a trusted ephemeral
+  environment on production: everyone who reads it reads every value of production until it's
+  deleted"). Making one waits on a lasting approval for exactly it (no look approval pays for it,
+  nor is one asked: the lasting approval stands for reading the base), used in the write that
+  makes it, which records it (`id` `lnk_…` in "Reads as people", whose action deletes the
+  environment); the operator and tokens with no person record theirs without one. roll previews'
+  own (its `preview` label, which only previews sets, while it has the slug previews gave it and an
+  expiry) make none: its rules hold them (`preview`, above). **A trusted ephemeral environment reads as an untrusted one** (at every read, never
+  cached) when something it reads in an environment that asks isn't held: its base, by its `base`
+  record or (roll previews' own) a rule's record; and each reference in its own values, by its
+  recorded link or a rule's record (in roll previews' own, a link previews itself wrote counts only
+  through its rule, so turning the rule off drops the preview at once, whatever a link says). So a
+  preview whose `preview` label is removed reads as untrusted until it's made again: its base has
+  no `base` record. A person's or a token's read of its values names why in `problems`, for each
+  key that leaves out (`roll run` stops on it); a runtime's (roll apps, previews) reads it as an
+  untrusted one without failing on what that leaves out. Turning approved reveals on records a
+  `base` for each trusted ephemeral environment on it that isn't roll previews', as made before
+  it, with no maker; those that existed when roll began recording bases were recorded once, the
+  same way.
 - **Reviewing lasting access.** `GET …/environments/{env}/lasting-access` (`roll secrets envs
   lasting-access production`; the dashboard's environment settings, "Reads as people" under the
   "Approved reveals" switch) lists every registration that reads the environment later as a
@@ -10301,7 +10547,10 @@ reads any key there alone.
   `lasting.trust`), its keys
   bound to hosts, its folders shared with other projects, the project's gateways and its backup
   schedule (`id` the project's), roll previews' rules recorded here (`id` the rule; saved while it
-  asked, so with their approval, unless an admin's session saved them), and, as what happened, the promotes made out of it under a
+  asked, so with their approval, unless an admin's session saved them), the references and imports
+  into it from the project's other environments and the trusted ephemeral environments on it
+  (`id` `lnk_…`; listed whoever wrote them, `person` empty when no person did, and `maker` empty
+  too for one recorded as made before without a maker: shown as "made before"), and, as what happened, the promotes made out of it under a
   lasting approval. Each row is the registration as a lasting request names
   it (`lasting`: kind, name, folders and keys, and where values go: a sync's target with its URLs
   by host only, the hosts, the project; never a credential), `what` in roll's words, its maker and
@@ -10314,7 +10563,8 @@ reads any key there alone.
   anyone else. It changes nothing. Its approvers act on a row through the registration's own
   route, audited as always: pause a sync, disable an identity, unbind a key's hosts, unshare a
   folder, remove a gateway, stop the backups, turn previews' `secrets.allow_production` off
-  (previews' own rules route). References a product bound (`roll://`, read as its maker) are that
+  (previews' own rules route), remove an import (`PUT …/imports` of the folder in `lasting.to`), or
+  have the writer change the referencing key (`lasting.name` in `lasting.to`). References a product bound (`roll://`, read as its maker) are that
   product's to list, so they're not here: each read is audited as `secrets.resolve`, naming its
   maker.
 - **Copies out of it.** A person whose reveals wait there can't promote its values into an
@@ -10359,7 +10609,8 @@ reads any key there alone.
      asking roll secrets for such a call (roll code's runners, sandboxes, found credentials and
      `roll://` keys; roll search's repositories and kept passwords; the MCP gateway's upstreams):
      it marks its caller as one (`Caller::through_mcp`) from `roll_auth::mcp::through_mcp_server`,
-     which also reads the gate's `AgentCall` on the node a forward reaches.
+     which also reads, on the node a fleet's forward reaches, the mark the hop carried signed
+     (`AgentCall` or `McpHop`, a person's session's call included; docs/mcp.md, "How it works").
   2. Who may approve the environment's changes is mailed (as for a change request: its approvers,
      or with none named its admins and owners; never the requester; names and the reason, never a
      value; the mail names who asked, through which token if one). One of them approves or denies
@@ -10905,13 +11156,16 @@ In several regions ("In several regions"), two headers give a client its own wri
 region:
 
 - `X-Roll-Seq`, on an answer: the home's beacon `seq` the answer reflects. It's on the home's
-  successful answers (to a request that isn't a read, `roll_secrets::region::writes`, a login too:
-  the next beat's; to a read, the beacon's now), and on a read region's local answers. Nothing
-  sets it with one region.
+  successful answers (to a request that isn't a read, `roll_secrets::region::stamp`, a login too:
+  the next beat's; to a read, the beacon's now), on its successful writes under `/v1/access`,
+  `/v1/accounts`, `/v1/workspace`, `/v1/apps`, `/v1/search` and `/v1/previews` (the next beat's:
+  a read region's reads rest on them), and on a read region's local answers. Nothing sets it with
+  one region. Browsers read it and `X-Roll-Region` (CORS exposes both).
 - `X-Roll-Min-Seq: <seq>`, on a request: the highest `X-Roll-Seq` the client has seen. A read
   region answers from its replica only once the replica has reached it, waiting up to 1.5 s, and
-  otherwise sends the request to the home, which is always current. One header of 1 to 20 digits;
-  anything else is 400 `bad_min_seq`.
+  otherwise sends the request to the home, which is always current; the wait comes before the
+  caller's credential is looked up. One header of 1 to 20 digits; anything else is 400
+  `bad_min_seq` on roll secrets' routes (`/v1/secrets`); everywhere else it's ignored.
 
 | Route | Body | Answer |
 | --- | --- | --- |
@@ -10985,7 +11239,7 @@ region:
 | `GET /environments/{env}/requests/{id}` | | `Request` |
 | `GET /environments/{env}/requests/{id}/values?key=&path=` | | `RequestValue[]` (`reveal`; audited: the value now and the one proposed; `key`: that item alone, 404 when the request doesn't change it; 409 once it's applied, closed or stale, when it carries no value) |
 | `POST /environments/{env}/requests/{id}/review` | `{verdict: "approve"\|"reject", comment?}` | `Request` |
-| `POST /environments/{env}/requests/{id}/apply` | `{bypass?, reason?}` (`reason` required with `bypass`, audited; `bypass` as rollback's) | `Request` |
+| `POST /environments/{env}/requests/{id}/apply` | `{bypass?, reason?}` (`reason` required with `bypass`, audited; `bypass` as rollback's) | `Request` (403 `author_lasting_approval_required` when it adds a link into an environment that asks for approved reveals and its author holds no approval for it, with nothing to ask with; 409 `stale` when that author was a token that's gone: "Links into it") |
 | `POST /environments/{env}/requests/{id}/close` | | `Request` |
 | `POST /environments/{env}/requests/{id}/reopen` | | `Request` (its author, or a standing admin from their signed-in session or the operator: 403 for an elevation, 403 `needs_session` for a token or a call through roll MCP; 409 unless it's `rejected`: every review dropped, `open`, its approvers mailed again) |
 | `GET /environments/{env}/reveal-requests?state=` | | `RevealRequest[]`, newest first (200 at most): the caller's own, and those of folders they're an admin of on their standing role (`state`: `open`, `approved`, `denied`, `used` or `expired`) ("Approved reveals") |
@@ -11152,13 +11406,15 @@ region:
 | `POST /v1/secrets/acme/{ca}/cert/{serial}` | JWS, empty | `application/pem-certificate-chain`: the certificate, then the CA's chain (an intermediate's up to its root) |
 | `POST /v1/secrets/acme/{ca}/revoke-cert` | JWS (`kid`, or the certificate's key as `jwk`) of `{certificate, reason?}` | 200; on the CRL at once; `alreadyRevoked` |
 | `POST /v1/secrets/acme/{ca}/key-change` | JWS wrapping the new key's JWS of `{account, oldKey}` | the account; 409 and `Location` if another account has the new key |
-| `GET /cas/{id}/est` | | `{base, well_known, bindings: EstBinding[], total}` (`read`; `base` is `<ROLL_CODE_PUBLIC_URL>/v1/secrets/est/{ca}`, `well_known` is `/.well-known/est/{ca}` on that host; the newest 2,000 bindings, `total` counts all); a binding is `{id, label, names, expires_at, max_uses, uses, created_at, created_by, revoked_at, revoked_by, used_at, renew_same_key, batch}` ("EST") |
-| `POST /cas/{id}/est/bindings` | `{label?, names?, days?, max_uses?, reusable?, count?, renew_same_key?}` (`max_uses` defaults to 1, a one-time code; `reusable: true` is no cap; `renew_same_key` defaults to `true`; `count` 1–1,000 one-time bindings) | 201 `EstBinding` with `username` (its id), `password` (this answer only) and `base`; with `count`, a list of them sharing a `batch` (`admin`, audited once) |
+| `GET /cas/{id}/est` | | `{base, well_known, bindings: EstBinding[], total, proxies: EstProxy[]}` (`read`; `base` is `<ROLL_CODE_PUBLIC_URL>/v1/secrets/est/{ca}`, `well_known` is `/.well-known/est/{ca}` on that host; the newest 2,000 bindings, `total` counts all); a binding is `{id, label, names, expires_at, max_uses, uses, created_at, created_by, revoked_at, revoked_by, used_at, renew_same_key, batch, client_cert, client_issuers}` (`client_issuers`: the subjects of its `client_issuer`), a proxy `{id, label, proof, header, addresses, created_at, created_by}` ("EST") |
+| `POST /cas/{id}/est/bindings` | `{label?, names?, days?, max_uses?, reusable?, count?, renew_same_key?, client_cert?, client_issuer?}` (`max_uses` defaults to 1, a one-time code; `reusable: true` is no cap; `renew_same_key` defaults to `true`; `count` 1–1,000 one-time bindings; `client_cert` `required` or `optional` with `client_issuer` the PEM of 1–10 CA certificates, 64 KiB at most) | 201 `EstBinding` with `username` (its id), `password` (this answer only) and `base`; with `count`, a list of them sharing a `batch` (`admin`, audited once) |
 | `PATCH /cas/{id}/est/bindings/{binding}` | `{renew_same_key}` | `EstBinding`: its next reenroll renews onto the same key only, or takes a new key too (`admin`, audited as `ca.est.edit`) |
 | `DELETE /cas/{id}/est/bindings/{binding}` | | 204: its next request is refused (`admin`, audited) |
+| `POST /cas/{id}/est/proxies` | `{label?, proof?, header?, addresses?}` (`proof` `hmac`, the default, or `address` with 1–8 addresses or networks no wider than an IPv4 /24 or IPv6 /64, refused where rolld trusts X-Forwarded-For; `header` `pem`, the default, or `xfcc`) | 201 `EstProxy` with `secret` (`hmac`: this answer only), `proof_header` and `cert_header` (`admin`, audited as `ca.est.proxy.add`; 20 a CA) |
+| `DELETE /cas/{id}/est/proxies/{proxy}` | | 204: its next request is refused (`admin`, audited as `ca.est.proxy.remove`) |
 | `GET /v1/secrets/est/{ca}/cacerts` | | base64 certs-only CMS SignedData (`application/pkcs7-mime; smime-type=certs-only`): the CA's certificate and every one above it, and a rekeyed root's rollover set; no credential (also at `/.well-known/est/{ca}/cacerts`) |
-| `POST /v1/secrets/est/{ca}/simpleenroll` | a PKCS#10 CSR, base64 (`application/pkcs10`); HTTP Basic: a binding's id and password | the issued certificate, base64 certs-only; 401 (no or wrong credentials), 403 (outside the CA's policy or the binding's names; revoked, expired, its maker gone, its uses spent), 429 and `Retry-After` (a wrong password after 10 within 15 minutes) |
-| `POST /v1/secrets/est/{ca}/simplereenroll` | the same | the renewed certificate, the one it renews revoked (`superseded`); 403 unless a certificate this binding enrolled, still valid, unrevoked and not renewed before, has exactly the CSR's names, and (a `renew_same_key` binding) the CSR carries that certificate's key; 429 past 100 reenrolls an hour; takes no use |
+| `POST /v1/secrets/est/{ca}/simpleenroll` | a PKCS#10 CSR, base64 (`application/pkcs10`); HTTP Basic: a binding's id and password; through a TLS proxy the CA trusts, its `Roll-EST-Proxy` and the device's certificate (`Roll-EST-Client-Cert` or `X-Forwarded-Client-Cert`) | the issued certificate, base64 certs-only; 401 (no or wrong credentials), 403 (outside the CA's policy or the binding's names; revoked, expired, its maker gone, its uses spent; a certificate header no trusted proxy proves; a `client_cert` binding's device certificate missing or not from its `client_issuer`), 429 and `Retry-After` (a wrong password after 10 within 15 minutes) |
+| `POST /v1/secrets/est/{ca}/simplereenroll` | the same; through a TLS proxy, the device's certificate in place of HTTP Basic | the renewed certificate, the one it renews revoked (`superseded`); 403 unless a certificate this binding enrolled, still valid, unrevoked and not renewed before, has exactly the CSR's names, and (a `renew_same_key` binding, without a proxy) the CSR carries that certificate's key; through a proxy, the certificate presented is that one (signed by this CA, any key in the CSR); 429 past 100 reenrolls an hour; takes no use |
 | `GET /ssh-cas` | | `SshCa[]` (`read` on the project; public keys, never private ones) |
 | `POST /ssh-cas` | `{name, principals, max_hours?, host_domains?, max_host_days?, environments?, source_address?, force_command?}` | 201 `SshCa` (`admin`); `environments`: where it links, each by that environment's writers (else anywhere, by the whole project's: what `sign-user` asks); `source_address`, `force_command`: on every user certificate it signs (a link's or `sign-user`'s may only narrow the addresses and repeat the command) |
 | `DELETE /ssh-cas/{id}` | | 204; 409 while a key links to it (`admin`) |

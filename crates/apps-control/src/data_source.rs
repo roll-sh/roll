@@ -5,7 +5,7 @@
 //! never opens.
 //!
 //! A Postgres read runs through roll Postgres' own query route with `read_only` (a role made for
-//! the query holding only `pg_read_all_data`: Postgres refuses a write, whatever the SQL does), in
+//! the query that reads the app's tables, as `roll_reader`: Postgres refuses a write, whatever the SQL does), in
 //! process and as whoever asked ([`crate::integrations::Resources::pg_read`]): its gate decides
 //! it as their own request, at `read` on the endpoint. A link's read runs as its maker, re-checked
 //! on every read ([`crate::integrations::Resources::pg_may_read`]). Nothing here parses the SQL.
@@ -143,8 +143,10 @@ impl Apps {
 /// A linked Postgres' tables, views, materialized views and foreign tables in every schema but
 /// its own (`pg_catalog`, `information_schema`, `pg_toast*`, other sessions' `pg_temp_*`), with
 /// `reltuples` as the estimate (none for a view, or a table never analyzed), sorted, at most
-/// [`MAX_TABLES`] + 1. One statement, roll's own text, so the route takes it.
-const PG_TABLES: &str = "SELECT n.nspname, c.relname, CASE WHEN c.relkind IN ('r', 'p') THEN 'table' WHEN c.relkind = 'v' THEN 'view' WHEN c.relkind = 'm' THEN 'materialized_view' ELSE 'foreign_table' END, CASE WHEN c.relkind = 'v' OR c.reltuples < 0 THEN NULL ELSE c.reltuples::bigint END FROM pg_catalog.pg_class c JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace WHERE c.relkind IN ('r', 'p', 'v', 'm', 'f') AND n.nspname NOT IN ('pg_catalog', 'information_schema') AND pg_catalog.left(n.nspname, 8) NOT IN ('pg_toast', 'pg_temp_') ORDER BY 1, 2 LIMIT 1001";
+/// [`MAX_TABLES`] + 1: those the reader may read (`SELECT` on it, `USAGE` on its schema), as a
+/// MySQL's `information_schema` lists only those, so a foreign key's link to one it can't is plain
+/// text in the browser. One statement, roll's own text, so the route takes it.
+const PG_TABLES: &str = "SELECT n.nspname, c.relname, CASE WHEN c.relkind IN ('r', 'p') THEN 'table' WHEN c.relkind = 'v' THEN 'view' WHEN c.relkind = 'm' THEN 'materialized_view' ELSE 'foreign_table' END, CASE WHEN c.relkind = 'v' OR c.reltuples < 0 THEN NULL ELSE c.reltuples::bigint END FROM pg_catalog.pg_class c JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace WHERE c.relkind IN ('r', 'p', 'v', 'm', 'f') AND n.nspname NOT IN ('pg_catalog', 'information_schema') AND pg_catalog.left(n.nspname, 8) NOT IN ('pg_toast', 'pg_temp_') AND pg_catalog.has_schema_privilege(n.oid, 'USAGE') AND pg_catalog.has_table_privilege(c.oid, 'SELECT') ORDER BY 1, 2 LIMIT 1001";
 const _: () = assert!(MAX_TABLES == 1000 && MAX_COLUMNS == 1000, "PG_TABLES' and pg_columns' LIMIT 1001");
 
 /// A name as a Postgres text constant that holds nothing but hex digits, whatever the session's

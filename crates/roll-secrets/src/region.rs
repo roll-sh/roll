@@ -74,16 +74,14 @@ pub fn served(method: &Method, path: &str) -> Served {
     best.map_or(Home, |(_, s)| s)
 }
 
-/// Whether the home's answer to a request carries the `seq` of the beacon's next beat after it
-/// (`X-Roll-Seq`, [`roll_region::stamp`]), so the caller's next reads in a read region wait for
-/// what it wrote (a read's carries the `seq` the beacon is at):
-/// every request but a read. A read is a `GET` or `HEAD`, a route a read region answers itself,
-/// or a `POST` that changes nothing a caller reads back ([`POSTED_READS`]).
-pub fn writes(method: &Method, path: &str) -> bool {
-    if matches!(*method, Method::GET | Method::HEAD | Method::OPTIONS) || served(method, path) != Home {
-        return false;
-    }
-    !(*method == Method::POST && POSTED_READS.iter().any(|p| matches(p, path).is_some()))
+/// What the home's answer to a request of roll secrets carries ([`roll_region::stamp`]): a write's,
+/// the `seq` of the beacon's next beat after it (`X-Roll-Seq`), so the caller's next reads in a
+/// read region wait for what it wrote; a read's, the `seq` the beacon is at. Every request is a
+/// write but a read: a `GET` or `HEAD`, a route a read region answers itself, or a `POST` that
+/// changes nothing a caller reads back ([`POSTED_READS`]).
+pub fn stamp(method: &Method, path: &str) -> roll_region::Stamp {
+    let read = matches!(*method, Method::GET | Method::HEAD | Method::OPTIONS) || served(method, path) != Home || (*method == Method::POST && POSTED_READS.iter().any(|p| matches(p, path).is_some()));
+    if read { roll_region::Stamp::Read } else { roll_region::Stamp::Write }
 }
 
 /// `POST` routes that change nothing a caller reads back: their callers' next reads in a read
@@ -138,6 +136,7 @@ pub const ROUTES: &[(&str, &str, Served)] = &[
     ("DELETE", "/v1/secrets/projects/{project}/cas/{id}", Home),
     ("DELETE", "/v1/secrets/projects/{project}/cas/{id}/acme/eab/{eab}", Home),
     ("DELETE", "/v1/secrets/projects/{project}/cas/{id}/est/bindings/{binding}", Home),
+    ("DELETE", "/v1/secrets/projects/{project}/cas/{id}/est/proxies/{proxy}", Home),
     ("DELETE", "/v1/secrets/projects/{project}/cloud-accounts/{id}", Home),
     ("DELETE", "/v1/secrets/projects/{project}/directories/{id}", Home),
     ("DELETE", "/v1/secrets/projects/{project}/environments", Home),
@@ -309,6 +308,7 @@ pub const ROUTES: &[(&str, &str, Served)] = &[
     ("POST", "/v1/secrets/projects/{project}/cas/{id}/acme/devices/remove", Home),
     ("POST", "/v1/secrets/projects/{project}/cas/{id}/acme/eab", Home),
     ("POST", "/v1/secrets/projects/{project}/cas/{id}/est/bindings", Home),
+    ("POST", "/v1/secrets/projects/{project}/cas/{id}/est/proxies", Home),
     ("POST", "/v1/secrets/projects/{project}/cas/{id}/renew", Home),
     ("POST", "/v1/secrets/projects/{project}/cas/{id}/revoke", Home),
     ("POST", "/v1/secrets/projects/{project}/cas/{id}/sign", Home),
@@ -418,11 +418,12 @@ mod tests {
         assert_eq!(served(&get, "/v1/secrets/nothing/here"), Home);
         assert_eq!(served(&get, "/v1/secrets/projects/p/environments/production/digest"), Home, "live links are read at the home");
         // What the home stamps with the seq after it: writes, not reads.
-        assert!(writes(&Method::PUT, "/v1/secrets/projects/p/environments/production/secrets/DB_URL"));
-        assert!(writes(&Method::POST, "/v1/secrets/login"), "a login's grant is read back in a region");
-        assert!(!writes(&get, "/v1/secrets/projects/p/environments/production/secrets"));
-        assert!(!writes(&Method::POST, "/v1/secrets/projects/p/environments/production/resolve"), "a read by POST");
-        assert!(!writes(&Method::POST, "/v1/secrets/projects/p/transit/k/encrypt"));
+        let write = |m: &Method, p: &str| stamp(m, p) == roll_region::Stamp::Write;
+        assert!(write(&Method::PUT, "/v1/secrets/projects/p/environments/production/secrets/DB_URL"));
+        assert!(write(&Method::POST, "/v1/secrets/login"), "a login's grant is read back in a region");
+        assert!(!write(&get, "/v1/secrets/projects/p/environments/production/secrets"));
+        assert!(!write(&Method::POST, "/v1/secrets/projects/p/environments/production/resolve"), "a read by POST");
+        assert!(!write(&Method::POST, "/v1/secrets/projects/p/transit/k/encrypt"));
         for p in POSTED_READS {
             assert!(ROUTES.iter().any(|(m, r, _)| *m == "POST" && r == p), "{p} is a POST route");
         }

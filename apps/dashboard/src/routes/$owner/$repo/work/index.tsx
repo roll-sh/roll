@@ -1,8 +1,8 @@
 import { createFileRoute } from "@tanstack/react-router";
-import { Bot } from "lucide-react";
+import { Bot, Milestone } from "lucide-react";
 import { SourceBadge } from "@/components/code/shared";
 import { Link } from "@/components/link";
-import { changeHref } from "@/components/repo/paths";
+import { changeHref, milestonesHref } from "@/components/repo/paths";
 import { TableSkeleton } from "@/components/repo/table-skeleton";
 import type { WorkItem } from "@/lib/code-api";
 import { repoHead } from "@/lib/code-meta";
@@ -12,7 +12,9 @@ import { canChange, useViewer } from "@/lib/viewer";
 import { lazy, Suspense } from "react";
 import { input } from "@/components/ui";
 import { Markdown } from "@/components/code/markdown";
-import { namesViewer } from "@/lib/change-query";
+import { namesViewer } from "@/lib/names-viewer";
+import { sortIn } from "@/lib/list-sort";
+import { SortMenu } from "@/components/repo/sort-menu";
 
 // The server filters each tab (`readWork`); these are its names.
 const FILTERS = [
@@ -35,15 +37,21 @@ export const Route = createFileRoute("/$owner/$repo/work/")({
   // Each tab asks the server for its own states, a page `before` the last one's number, and `q`
   // is GitHub's search box (title words and qualifiers, lib/change-query.ts).
   loaderDeps: ({ search }) => {
-    const s = search as { state?: string; before?: string | number; q?: string };
+    const s = search as { state?: string; before?: string | number; page?: string | number; q?: string };
     const before = Number(s.before);
+    const page = Math.min(Number(s.page) | 0, 1000);
     // The tabs' keys as literals: `FILTERS` here would put its labels in the route tree every page loads.
     const tab: WorkTab = (["done", "closed", "all"] as const).find((k) => k === s.state) ?? "active";
-    return { tab, before: Number.isInteger(before) && before > 0 ? before : undefined, q: typeof s.q === "string" && s.q.trim() ? s.q.trim().slice(0, 200) : undefined };
+    return {
+      tab,
+      before: Number.isInteger(before) && before > 0 ? before : undefined,
+      page: page > 1 ? page : undefined,
+      q: typeof s.q === "string" && s.q.trim() ? s.q.trim().slice(0, 200) : undefined,
+    };
   },
-  loader: async ({ context: { repo }, deps: { tab, before, q } }) => {
+  loader: async ({ context: { repo }, deps: { tab, before, page, q } }) => {
     const data = await import("@/lib/repo-data");
-    return data.work(repo, tab, { before, q });
+    return data.work(repo, tab, { before, page, q });
   },
   // `@me` is the viewer, whom the server (reading anonymously) doesn't know: the browser loads it.
   ssr: ({ search }) => !(search.status === "success" && namesViewer((search.value as { q?: unknown }).q as string | undefined)),
@@ -68,13 +76,18 @@ function Work() {
 
 function WorkList() {
   const { full_name: repo, stats } = Route.useRouteContext().repo;
-  const { tab, before, q } = Route.useLoaderDeps();
+  const { tab, before, page, q } = Route.useLoaderDeps();
   const { items, capped, now } = Route.useLoaderData();
+  // A `sort:` the person chose is the server's order and pages by number.
+  const sorted = sortIn(q) !== null;
   const filter = FILTERS.find((f) => f.key === tab) ?? FILTERS[0];
   // Finished ones come newest first from the server; what's in flight in the board's order.
   const order: Record<WorkItem["state"], number> = { claimed: 0, review: 1, open: 2, done: 3, closed: 4 };
-  const shown = tab === "active" ? [...items].sort((a, b) => order[a.state] - order[b.state] || a.priority - b.priority || b.updated_at - a.updated_at) : items;
-  const at = (page: { before?: number }) => `?${new URLSearchParams({ ...(tab === "active" ? {} : { state: tab }), ...(q ? { q } : {}), ...(page.before ? { before: String(page.before) } : {}) })}`;
+  const shown = tab === "active" && !sorted ? [...items].sort((a, b) => order[a.state] - order[b.state] || a.priority - b.priority || b.updated_at - a.updated_at) : items;
+  const at = (to: { before?: number; page?: number; q?: string }) => {
+    const search = to.q ?? q;
+    return `?${new URLSearchParams({ ...(tab === "active" ? {} : { state: tab }), ...(search ? { q: search } : {}), ...(to.before ? { before: String(to.before) } : {}), ...(to.page ? { page: String(to.page) } : {}) })}`;
+  };
 
   return (
     <div className="space-y-4">
@@ -94,9 +107,9 @@ function WorkList() {
             </Link>
           );
         })}
-        <p className="ml-auto text-[12px] text-subtle">
-          Agents claim issues with <span className="font-mono">POST …/work/claim</span>.
-        </p>
+        <Link href={milestonesHref(repo)} className="ml-auto inline-flex items-center gap-1.5 rounded-lg px-2.5 py-1 text-muted transition hover:text-fg">
+          <Milestone className="size-3.5" strokeWidth={1.5} /> Milestones
+        </Link>
       </nav>
       <form method="get" role="search" className="flex items-center gap-2">
         {tab !== "active" && <input type="hidden" name="state" value={tab} />}
@@ -106,15 +119,18 @@ function WorkList() {
           key={q ?? ""}
           placeholder="Search, or author: assignee: label:"
           aria-label="Search issues"
-          title="Words search titles. Narrow with author:name, assignee:name, no:assignee or label:name (quote one with spaces); @me is you."
+          title="Words search titles. Narrow with author:name, assignee:name, no:assignee, milestone:number, no:milestone or label:name (quote one with spaces); @me is you."
           spellCheck={false}
           className={`${input} w-full max-w-sm`}
         />
-        {(q || before) && (
+        {(q || before || page) && (
           <Link href={q ? (tab === "active" ? "?" : `?state=${tab}`) : at({})} className="text-[12px] text-muted hover:text-fg">
             {q ? "Clear search" : "Newest"}
           </Link>
         )}
+        <span className="ml-auto">
+          <SortMenu q={q} href={(next) => at({ q: next || "" })} fallback="Board order" />
+        </span>
       </form>
       {shown.length === 0 ? (
         <p className="rounded-xl border border-line bg-panel px-5 py-12 text-center text-[13px] text-subtle">{q ? "No issues match." : "Nothing here."}</p>
@@ -200,8 +216,11 @@ function WorkList() {
       {capped && shown.length > 0 && (
         <div className="flex items-center justify-between text-[12px] text-subtle">
           <span>{WORK_PAGE} a page.</span>
-          <Link href={at({ before: shown.reduce((m, w) => Math.min(m, w.number), Infinity) })} className="rounded-lg border border-line-2 px-2.5 py-1 text-[12.5px] text-fg hover:bg-fg/[0.04]">
-            Older
+          <Link
+            href={sorted ? at({ page: (page ?? 1) + 1 }) : at({ before: shown.reduce((m, w) => Math.min(m, w.number), Infinity) })}
+            className="rounded-lg border border-line-2 px-2.5 py-1 text-[12.5px] text-fg hover:bg-fg/[0.04]"
+          >
+            {sorted ? "Next" : "Older"}
           </Link>
         </div>
       )}
