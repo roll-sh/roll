@@ -1,0 +1,424 @@
+//! roll previews' egress proxy on the fleet (docs/previews.md, "Roll-only egress on the fleet"):
+//! the one way out of a closed preview's Fargate task, whose subnets have no other route than
+//! the endpoints it starts with. Every node serves it (`ROLL_PREVIEWS_EGRESS`); a closed task is
+//! told its own node's (`HTTPS_PROXY`).
+//!
+//! It keeps `egress.js`'s rules, Docker's per-preview proxy: HTTPS tunnels (`CONNECT`) and plain
+//! HTTP to a listed host (`egress_hosts`) on port 443 or 80, connected to at a public address
+//! it resolved itself, a key's bound host handed to the preview's interception, and anything
+//! else a 403, said in the preview's activity.
+//!
+//! **Whose list a connection gets** is the isolation's to say, by the address it comes from
+//! ([`Isolation::closed_at`]: on Fargate, the closed task with that address, from ECS, and its
+//! tag, which rolld wrote and the task can't): never by anything the connection sends. An
+//! address that isn't a closed task's is closed before a byte is read.
+
+use super::Runtime;
+use crate::intercept::Interceptor;
+use std::net::IpAddr;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::{TcpListener, TcpStream};
+use tracing::warn;
+
+/// The most a request's head may hold (its request line and headers).
+const MAX_HEAD: usize = 16 << 10;
+/// How long a connection has to send its head, and the proxy to reach its host.
+const HEAD_WITHIN: Duration = Duration::from_secs(10);
+const DIAL_WITHIN: Duration = Duration::from_secs(10);
+/// Connections one node serves at once: past it a new one is closed at once.
+const MAX_CONNECTIONS: usize = 4096;
+/// The most refused hosts kept per preview for its activity (Docker's proxy's log tail is read
+/// the same way).
+const MAX_REFUSED: usize = 200;
+/// How long a preview's interception is used before it's read again.
+const INTERCEPT_FOR: Duration = Duration::from_secs(30);
+
+/// A preview's interception as the proxy last read it: what it covers (its hosts and CA's
+/// record), its interceptor, its CA, and when it was read. `None`: it has none.
+pub(super) struct Kept {
+    made: String,
+    it: Option<(Arc<Interceptor>, String)>,
+    read: Instant,
+}
+
+const FORBIDDEN: &[u8] = b"HTTP/1.1 403 Forbidden\r\nContent-Type: text/plain\r\nConnection: close\r\n\r\nroll previews: this host isn't in the project's egress_hosts\n";
+const NO_PUBLIC: &[u8] = b"HTTP/1.1 403 Forbidden\r\nContent-Type: text/plain\r\nConnection: close\r\n\r\nroll previews: this host has no public address\n";
+const BOUND_KEY: &[u8] = b"HTTP/1.1 403 Forbidden\r\nContent-Type: text/plain\r\nConnection: close\r\n\r\nroll previews: a key is bound to this host: call it over HTTPS\n";
+const BAD: &[u8] = b"HTTP/1.1 400 Bad Request\r\nConnection: close\r\n\r\n";
+const UNREACHED: &[u8] = b"HTTP/1.1 502 Bad Gateway\r\nConnection: close\r\n\r\n";
+const TUNNEL: &[u8] = b"HTTP/1.1 200 Connection Established\r\n\r\n";
+
+/// What a connection asks for: a tunnel, or one plain HTTP request (its head rewritten to the
+/// origin's form).
+#[derive(Debug, PartialEq)]
+enum Ask {
+    Connect { host: String, port: u16 },
+    Http { host: String, port: u16, head: Vec<u8> },
+}
+
+impl Ask {
+    fn target(&self) -> (&str, u16) {
+        match self {
+            Ask::Connect { host, port } | Ask::Http { host, port, .. } => (host, *port),
+        }
+    }
+}
+
+/// A host as a request names it: a DNS name (lowercase, no trailing dot), never an address or
+/// anything with a port or user in it.
+fn host_name(h: &str) -> Option<String> {
+    let h = h.trim_end_matches('.').to_ascii_lowercase();
+    let ok = !h.is_empty() && h.len() <= 253 && h.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'.' || b == b'-') && h.parse::<IpAddr>().is_err();
+    ok.then_some(h)
+}
+
+/// Read a request's head (`MAX_HEAD` at most): it, and what came after it.
+async fn read_head(s: &mut TcpStream) -> std::io::Result<(Vec<u8>, Vec<u8>)> {
+    let mut buf = Vec::with_capacity(1024);
+    let mut chunk = [0u8; 2048];
+    loop {
+        if let Some(end) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+            let rest = buf.split_off(end + 4);
+            return Ok((buf, rest));
+        }
+        if buf.len() > MAX_HEAD {
+            return Err(std::io::Error::new(std::io::ErrorKind::InvalidData, "a request's head too long"));
+        }
+        let n = s.read(&mut chunk).await?;
+        if n == 0 {
+            return Err(std::io::ErrorKind::UnexpectedEof.into());
+        }
+        buf.extend_from_slice(&chunk[..n]);
+    }
+}
+
+/// The ask in a head: `CONNECT host:port`, or a request for an absolute `http://` URL.
+fn parse(head: &[u8]) -> Option<Ask> {
+    let text = std::str::from_utf8(head).ok()?;
+    let mut lines = text.split("\r\n");
+    let mut first = lines.next()?.split(' ');
+    let (method, target, version) = (first.next()?, first.next()?, first.next()?);
+    if first.next().is_some() || !version.starts_with("HTTP/1.") {
+        return None;
+    }
+    if method == "CONNECT" {
+        let (host, port) = target.rsplit_once(':')?;
+        return Some(Ask::Connect { host: host_name(host)?, port: port.parse().ok()? });
+    }
+    let rest = target.strip_prefix("http://")?;
+    let (authority, path) = match rest.find(['/', '?']) {
+        Some(i) => (&rest[..i], &rest[i..]),
+        None => (rest, "/"),
+    };
+    let path = if path.starts_with('?') { format!("/{path}") } else { path.to_string() };
+    if authority.contains('@') {
+        return None;
+    }
+    let (host, port) = match authority.rsplit_once(':') {
+        Some((h, p)) => (h, p.parse().ok()?),
+        None => (authority, 80),
+    };
+    let host = host_name(host)?;
+    // To the origin as it'd be asked directly: its path, its own `Host`, and nothing of the
+    // proxy's (`Proxy-*`).
+    let mut out = format!("{method} {path} {version}\r\nHost: {authority}\r\n");
+    for line in lines.filter(|l| !l.is_empty()) {
+        let name = line.split(':').next().unwrap_or_default().trim().to_ascii_lowercase();
+        if name != "host" && !name.starts_with("proxy-") {
+            out.push_str(line);
+            out.push_str("\r\n");
+        }
+    }
+    out.push_str("\r\n");
+    Some(Ask::Http { host, port, head: out.into_bytes() })
+}
+
+impl Runtime {
+    /// Serve the fleet's egress proxy on `l` until it ends.
+    pub async fn serve_fleet_egress(self: Arc<Self>, l: TcpListener) {
+        let room = Arc::new(tokio::sync::Semaphore::new(MAX_CONNECTIONS));
+        loop {
+            let (s, peer) = match l.accept().await {
+                Ok(c) => c,
+                Err(e) => {
+                    warn!(error = %e, "previews: the egress proxy's accept");
+                    tokio::time::sleep(Duration::from_millis(100)).await;
+                    continue;
+                }
+            };
+            let Ok(permit) = room.clone().try_acquire_owned() else { continue };
+            let rt = self.clone();
+            tokio::spawn(async move {
+                let _permit = permit;
+                rt.egress_connection(s, peer.ip().to_canonical()).await;
+            });
+        }
+    }
+
+    async fn egress_connection(&self, mut s: TcpStream, ip: IpAddr) {
+        // Whose it is, from the isolation's own records; nothing it sent.
+        let Some(preview) = self.iso.closed_at(ip).await else { return };
+        let Ok(Ok((head, rest))) = tokio::time::timeout(HEAD_WITHIN, read_head(&mut s)).await else { return };
+        let Some(ask) = parse(&head) else {
+            let _ = s.write_all(BAD).await;
+            return;
+        };
+        let (host, port) = ask.target();
+        let (host, port) = (host.to_string(), port);
+        if !matches!(port, 443 | 80) || !crate::settings::egress_allows(&self.fleet_egress_hosts(&preview), &host) {
+            self.fleet_refused(&preview, &host, false);
+            let _ = s.write_all(FORBIDDEN).await;
+            return;
+        }
+        let intercepting = self.fleet_interceptor(&preview).await.map(|(it, _)| it).filter(|it| it.covers(&host));
+        match ask {
+            Ask::Connect { .. } => {
+                // rolld swaps the placeholders, then dials a public address itself.
+                if let Some(it) = intercepting {
+                    if s.write_all(TUNNEL).await.is_err() {
+                        return;
+                    }
+                    let (r, w) = s.into_split();
+                    let client = tokio::io::join(std::io::Cursor::new(rest).chain(r), w);
+                    let out = it.handle(client, &host, port).await;
+                    (self.intercept_done(&preview))(host, out);
+                    return;
+                }
+                let Some(mut up) = self.fleet_dial(&preview, &host, port, &mut s).await else { return };
+                if s.write_all(TUNNEL).await.is_err() || up.write_all(&rest).await.is_err() {
+                    return;
+                }
+                let _ = tokio::io::copy_bidirectional(&mut s, &mut up).await;
+            }
+            Ask::Http { head, .. } => {
+                // A key bound to this host goes to it over TLS only.
+                if intercepting.is_some() {
+                    let _ = s.write_all(BOUND_KEY).await;
+                    return;
+                }
+                let Some(mut up) = self.fleet_dial(&preview, &host, port, &mut s).await else { return };
+                if up.write_all(&head).await.is_err() || up.write_all(&rest).await.is_err() {
+                    return;
+                }
+                // Whatever follows on this connection goes to the same host.
+                let _ = tokio::io::copy_bidirectional(&mut s, &mut up).await;
+            }
+        }
+    }
+
+    /// `host:port` at a public address it resolves to (roll-net's `private_ip`), connected to as
+    /// resolved: a listed name pointed at the cloud's metadata, a node or the VPC reaches
+    /// nothing. `None` once the client was told why.
+    async fn fleet_dial(&self, preview: &str, host: &str, port: u16, s: &mut TcpStream) -> Option<TcpStream> {
+        let addrs: Vec<std::net::SocketAddr> = match tokio::time::timeout(DIAL_WITHIN, tokio::net::lookup_host((host, port))).await {
+            Ok(Ok(a)) => a.filter(|a| !roll_net::private_ip(a.ip())).collect(),
+            _ => Vec::new(),
+        };
+        let Some(addr) = addrs.first() else {
+            self.fleet_refused(preview, host, true);
+            let _ = s.write_all(NO_PUBLIC).await;
+            return None;
+        };
+        match tokio::time::timeout(DIAL_WITHIN, TcpStream::connect(addr)).await {
+            Ok(Ok(up)) => Some(up),
+            _ => {
+                let _ = s.write_all(UNREACHED).await;
+                None
+            }
+        }
+    }
+
+    /// The hosts outside roll a preview's code may reach (its project's `egress_hosts`), read at
+    /// every connection: a list that changed holds at once.
+    fn fleet_egress_hosts(&self, preview: &str) -> Vec<String> {
+        let Ok(row) = self.store.row(preview) else { return Vec::new() };
+        let Ok(s) = self.store.settings(&row.project_id) else { return Vec::new() };
+        s.egress_hosts.into_iter().filter(|h| crate::settings::egress_host_ok(h)).take(crate::settings::MAX_EGRESS_HOSTS).collect()
+    }
+
+    /// Note a refused host for the preview's activity, as Docker's proxy's log says it
+    /// (`<host>`, `<host> private` when it's listed and has no public address).
+    fn fleet_refused(&self, preview: &str, host: &str, private: bool) {
+        let host: String = host.chars().take(253).collect();
+        let said = if private { format!("{host} private") } else { host };
+        let mut all = self.fleet_refused.lock();
+        let seen = all.entry(preview.to_string()).or_default();
+        if !seen.contains(&said) && seen.len() < MAX_REFUSED {
+            seen.push(said);
+        }
+    }
+
+    /// The preview's interception on the fleet (keys it holds placeholders for: docs/previews.md,
+    /// "Keys a preview never holds"), and its CA: read again past [`INTERCEPT_FOR`], made again
+    /// when what it covers changed. `None`: it has none, or this node intercepts nothing.
+    async fn fleet_interceptor(&self, preview: &str) -> Option<(Arc<Interceptor>, String)> {
+        if let Some(k) = self.fleet_interceptors.lock().get(preview).filter(|k| k.read.elapsed() < INTERCEPT_FOR) {
+            return k.it.clone();
+        }
+        let source = self.intercepts.get()?.clone();
+        let p = preview.to_string();
+        let i = match tokio::task::spawn_blocking(move || source.of(&p)).await {
+            Ok(Ok(i)) => i,
+            Ok(Err(e)) => {
+                warn!(preview, error = %format!("{e:#}"), "previews: reading a preview's interception");
+                return None;
+            }
+            Err(_) => return None,
+        };
+        let made = i.as_ref().map(|i| format!("{}#{}", serde_json::to_string(&i.hosts).unwrap_or_default(), i.id)).unwrap_or_default();
+        let mut all = self.fleet_interceptors.lock();
+        if let Some(k) = all.get_mut(preview).filter(|k| k.made == made) {
+            k.read = Instant::now();
+            return k.it.clone();
+        }
+        let it = match i {
+            Some(i) => {
+                let (upstream, dial) = match &self.cfg.intercept_private {
+                    Some(root) => (crate::intercept::with_root(root).ok()?, crate::intercept::any_dial()),
+                    None => (crate::intercept::system_upstream(), crate::intercept::public_dial()),
+                };
+                Some((Arc::new(Interceptor::new(i.interception, upstream, dial)), i.ca_pem))
+            }
+            None => None,
+        };
+        all.insert(preview.to_string(), Kept { made, it: it.clone(), read: Instant::now() });
+        it
+    }
+
+    /// A closed fleet job of an intercepted preview trusts its interception's CA, as Docker's
+    /// do ([`Runtime::trust_intercept_ca`]).
+    pub(super) async fn fleet_trust_intercept_ca(&self, preview: &str, job: &mut code_preview::isolation::Job) {
+        if let Some((_, pem)) = self.fleet_interceptor(preview).await {
+            job.env.push(("ROLL_INTERCEPT_CA".into(), pem));
+            job.run = format!("{}\n{}", super::TRUST_INTERCEPT_CA, job.run);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use async_trait::async_trait;
+    use code_preview::isolation::{Can, Isolation, Job, Kind};
+    use parking_lot::Mutex;
+
+    /// An isolation whose one closed job, if any, is at this test's address (loopback).
+    struct Closed(Mutex<Option<String>>);
+
+    #[async_trait]
+    impl Isolation for Closed {
+        fn name(&self) -> &'static str {
+            "fargate"
+        }
+        fn can(&self) -> Can {
+            Can { closed_egress: true, ..Can::NOTHING }
+        }
+        async fn prepare(&self, _: &Job, _: &std::path::Path) -> anyhow::Result<()> {
+            anyhow::bail!("not in this test")
+        }
+        async fn attach(&self, _: &str, _: Arc<Mutex<code_preview::docker::Tail>>) -> anyhow::Result<i32> {
+            anyhow::bail!("not in this test")
+        }
+        async fn start(&self, _: &str, _: u16) -> anyhow::Result<std::net::SocketAddr> {
+            anyhow::bail!("not in this test")
+        }
+        async fn running(&self, _: &str) -> bool {
+            false
+        }
+        async fn logs_tail(&self, _: &str, _: usize) -> String {
+            String::new()
+        }
+        async fn remove(&self, _: &str) {}
+        async fn release(&self, _: &str) {}
+        async fn remove_leftovers(&self, _: Kind) {}
+        fn reach(&self, url: &str) -> String {
+            url.to_string()
+        }
+        async fn closed_at(&self, ip: IpAddr) -> Option<String> {
+            self.0.lock().clone().filter(|_| ip.is_loopback())
+        }
+    }
+
+    struct NoTrees;
+
+    #[async_trait]
+    impl super::super::Trees for NoTrees {
+        async fn prepare(&self, _: &dyn Isolation, _: &Job, _: &str, _: &str, _: Option<&str>) -> anyhow::Result<()> {
+            anyhow::bail!("not in this test")
+        }
+        async fn run(&self, _: &Arc<dyn Isolation>, _: &code_preview::config::CheckSpec, _: &str, _: &str, _: &[(String, String)], _: Option<code_preview::isolation::Network>, _: Option<code_preview::docker::Watch>) -> anyhow::Result<code_preview::runner::RunOutput> {
+            anyhow::bail!("not in this test")
+        }
+    }
+
+    async fn ask(addr: std::net::SocketAddr, line: &str) -> String {
+        let mut s = TcpStream::connect(addr).await.unwrap();
+        s.write_all(format!("{line}\r\nHost: x\r\n\r\n").as_bytes()).await.unwrap();
+        let mut out = Vec::new();
+        let _ = tokio::time::timeout(Duration::from_secs(20), s.read_to_end(&mut out)).await;
+        String::from_utf8_lossy(&out).into_owned()
+    }
+
+    /// The fleet's proxy gives a connection the allow-list of the closed job its address is, as
+    /// the isolation says, and nothing at all to an address that's no closed job's: another
+    /// preview's list never applies, whatever the request names. What it refused is the
+    /// preview's activity's.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn the_fleets_proxy_keeps_the_list_of_the_closed_job_a_connection_comes_from() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Arc::new(crate::Store::open(&code_sql::Target::Sqlite(dir.path().join("p.db")), Default::default()).unwrap());
+        let new = |project: &str, number: i64| crate::store::New {
+            project_id: project.into(),
+            key: format!("pr{number}"),
+            project_name: project.into(),
+            repo: format!("acme/{project}"),
+            change_id: Some(format!("chg_{number}")),
+            branch: None,
+            number: Some(number),
+            title: "t".into(),
+            github_pr: Some(number),
+            head: "cs_1".into(),
+            trusted: true,
+            state: crate::State::Ready,
+            expires_at: None,
+            created_by: "roll".into(),
+        };
+        let (mine, _) = store.create(&new("prj_1", 1)).unwrap();
+        store.create(&new("prj_2", 2)).unwrap();
+        let held = |hosts: &[&str]| crate::Settings { egress: crate::settings::EgressRule::Roll, egress_hosts: hosts.iter().map(|h| h.to_string()).collect(), ..Default::default() };
+        store.put_settings("prj_1", &held(&["listed.invalid"])).unwrap();
+        store.put_settings("prj_2", &held(&["theirs.invalid"])).unwrap();
+        let iso = Arc::new(Closed(Mutex::new(None)));
+        let rt = Runtime::new(super::super::RuntimeConfig::default(), iso.clone(), Arc::new(NoTrees), store);
+        let l = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = l.local_addr().unwrap();
+        tokio::spawn(rt.clone().serve_fleet_egress(l));
+
+        // No closed job here: closed with nothing said, even for a listed host.
+        assert_eq!(ask(addr, "CONNECT listed.invalid:443 HTTP/1.1").await, "");
+        *iso.0.lock() = Some(mine.id.clone());
+        let theirs = ask(addr, "CONNECT theirs.invalid:443 HTTP/1.1").await;
+        assert!(theirs.starts_with("HTTP/1.1 403") && theirs.contains("egress_hosts"), "another project's host: {theirs}");
+        let port = ask(addr, "CONNECT listed.invalid:22 HTTP/1.1").await;
+        assert!(port.starts_with("HTTP/1.1 403") && port.contains("egress_hosts"), "a listed host on another port: {port}");
+        // Its own listed host passes the list, and is then reached only at a public address.
+        let listed = ask(addr, "GET http://listed.invalid/ HTTP/1.1").await;
+        assert!(listed.starts_with("HTTP/1.1 403") && listed.contains("no public address"), "{listed}");
+        use crate::ports::Apps;
+        assert_eq!(rt.egress_refused(&mine.id).await, ["theirs.invalid", "listed.invalid", "listed.invalid private"]);
+    }
+
+    #[test]
+    fn a_request_names_its_host_and_nothing_of_the_proxys_reaches_it() {
+        assert_eq!(parse(b"CONNECT API.Stripe.com.:443 HTTP/1.1\r\nHost: x\r\n\r\n"), Some(Ask::Connect { host: "api.stripe.com".into(), port: 443 }));
+        let Some(Ask::Http { host, port, head }) = parse(b"POST http://hooks.example/a?b=1 HTTP/1.1\r\nHost: elsewhere.example\r\nProxy-Authorization: x\r\nContent-Length: 2\r\n\r\n") else { panic!() };
+        assert_eq!((host.as_str(), port), ("hooks.example", 80));
+        assert_eq!(String::from_utf8(head).unwrap(), "POST /a?b=1 HTTP/1.1\r\nHost: hooks.example\r\nContent-Length: 2\r\n\r\n");
+        // Never an address, a user, another scheme or an origin-form request.
+        for bad in ["CONNECT 169.254.169.254:80 HTTP/1.1\r\n\r\n", "GET http://u@a.example/ HTTP/1.1\r\n\r\n", "GET https://a.example/ HTTP/1.1\r\n\r\n", "GET / HTTP/1.1\r\n\r\n", "CONNECT [::1]:443 HTTP/1.1\r\n\r\n"] {
+            assert_eq!(parse(bad.as_bytes()), None, "{bad}");
+        }
+    }
+}

@@ -451,6 +451,16 @@ pub fn start(
         }
         Err(e) => tracing::warn!(addr = %args.previews_smtp, error = %e, "roll previews: no mail catcher (previews' mail fails)"),
     }
+    // The fleet's egress proxy: a closed preview's Fargate task's one way out.
+    if let Some(addr) = args.previews_egress {
+        match crate::listen::bind(addr) {
+            Ok(l) => {
+                tracing::info!(%addr, "roll previews: the egress proxy for closed previews' tasks");
+                tokio::spawn(runtime.clone().serve_fleet_egress(l));
+            }
+            Err(e) => tracing::warn!(%addr, error = %e, "roll previews: no egress proxy (closed previews' tasks reach nothing outside)"),
+        }
+    }
     drop(engine.start());
     crate::logs::PreviewMetrics::start(&engine);
     tracing::info!("roll previews: on");
