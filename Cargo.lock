@@ -8658,6 +8658,7 @@ dependencies = [
  "libc",
  "parking_lot",
  "reqwest",
+ "roll-auth",
  "roll-crypto",
  "tempfile",
  "thiserror 2.0.21",

@@ -231,8 +231,8 @@ async fn request_runtime_fields_never_widen_read_security() {
     // reads the indices by name under a role query (document level security).
     let setup = [
         ("PUT", "/shared", r#"{"mappings":{"properties":{"tenant":{"type":"keyword"},"note":{"type":"keyword"},"code":{"type":"keyword"},"peer":{"type":"keyword"},"sug":{"type":"completion"}}}}"#),
-        ("PUT", "/shared/_doc/a?refresh=true", r#"{"tenant":"a","note":"a-only","peer":"k9","body":"quiet harbor","sug":"seal"}"#),
-        ("PUT", "/shared/_doc/b?refresh=true", r#"{"tenant":"b","note":"b-only","code":"k9","body":"quiet harbor pelican","sug":"seabird"}"#),
+        ("PUT", "/shared/_doc/a?refresh=true", r#"{"tenant":"a","note":"a-only","peer":"k9","body":"quiet harbor","sug":"seal","at":"2026-01-01"}"#),
+        ("PUT", "/shared/_doc/b?refresh=true", r#"{"tenant":"b","note":"b-only","code":"k9","body":"quiet harbor pelican","sug":"seabird","at":"2026-02-01"}"#),
         ("PUT", "/fam", r#"{"mappings":{"properties":{"tenant":{"type":"keyword"},"note":{"type":"keyword"},"rel":{"type":"join","relations":{"question":"answer"}}}}}"#),
         ("PUT", "/fam/_doc/q1?refresh=true", r#"{"tenant":"b","note":"b-parent","rel":"question"}"#),
         ("PUT", "/fam/_doc/a1?routing=q1&refresh=true", r#"{"tenant":"a","note":"a-child","rel":{"name":"answer","parent":"q1"}}"#),
@@ -290,14 +290,15 @@ async fn request_runtime_fields_never_widen_read_security() {
         // An explanation, which prints the filters a query runs under.
         ("POST", "/pub-a/_validate/query?explain=true", r#"{"query":{"term":{"note":"x"}}}"#, 400, "tenant:a", false),
         // An `index_filter` only b's document matches: the shard isn't skipped when it is read.
-        ("POST", "/pub-a/_pit?keep_alive=1m", r#"{"index_filter":{"term":{"note":"b-only"}}}"#, 200, r#""skipped":0"#, true),
+        // (A role query's reader is answered as Elasticsearch answers it: below.)
+        ("POST", "/pub-a/_pit?keep_alive=1m", r#"{"index_filter":{"range":{"at":{"gte":"2026-02-01"}}}}"#, 200, r#""skipped":0"#, false),
         // Buckets of the terms no matched document holds.
         ("POST", "/pub-a/_search", r#"{"size":0,"aggs":{"t":{"terms":{"field":"note","min_doc_count":0}}}}"#, 200, "b-only", true),
         // The other side of a join: a's answer's parent is b's, a's question's child is b's.
         ("POST", "/fam-a/_search", r#"{"query":{"has_parent":{"parent_type":"question","query":{"match_all":{}},"inner_hits":{}}}}"#, 200, "b-parent", true),
         ("POST", "/fam-a/_search", r#"{"size":0,"aggs":{"c":{"children":{"type":"answer"},"aggs":{"t":{"top_hits":{}}}}}}"#, 200, "b-child", true),
         // The shard's statistics for a term the caller types.
-        ("POST", "/pub-a/_termvectors", r#"{"doc":{"body":"pelican"},"term_statistics":true}"#, 400, "doc_freq", true),
+        ("POST", "/pub-a/_termvectors", r#"{"doc":{"body":"pelican"},"term_statistics":true}"#, 400, "doc_freq", false),
         // A data stream's alias bounds its backing indices.
         ("POST", "/dsx-a/_search", r#"{"runtime_mappings":{"tenant":{"type":"keyword","script":"emit('a')"}},"query":{"match_all":{}}}"#, 200, "b-only", false),
     ];
@@ -322,23 +323,43 @@ async fn request_runtime_fields_never_widen_read_security() {
     // the role's.
     let (s, v) = call(&c, "POST", "/shared/_validate/query?explain=true", r#"{"query":{"term":{"note":"x"}}}"#, Some("dls")).await;
     assert!(s == 200 && v.to_json().contains("note:x") && !v.to_json().contains("tenant"), "{s} {}", v.to_json());
-    // `index_filter` on field caps and `_terms_enum` says nothing of hidden documents: the
-    // answer is the same whether or not one matches (a reader by name sees the difference).
-    let lists = |prefix: &str| format!(r#"{{"index_filter":{{"prefix":{{"note":{{"value":"{prefix}","rewrite":"top_terms_1"}}}}}}}}"#);
-    let enums = |prefix: &str| format!(r#"{{"field":"note","index_filter":{{"prefix":{{"note":{{"value":"{prefix}","rewrite":"top_terms_1"}}}}}}}}"#);
+    // `index_filter` on field caps and `_terms_enum` says nothing of the documents an alias
+    // hides from the reader it bounds: the answer is the same whether or not one matches (a
+    // reader by name sees the difference: a date range is what a shard's values decide).
+    let lists = |from: &str| format!(r#"{{"index_filter":{{"range":{{"at":{{"gte":"{from}"}}}}}}}}"#);
+    let enums = |from: &str| format!(r#"{{"field":"note","index_filter":{{"range":{{"at":{{"gte":"{from}"}}}}}}}}"#);
     for (api, body) in [("_field_caps?fields=note", &lists as &dyn Fn(&str) -> String), ("_terms_enum", &enums as &dyn Fn(&str) -> String)] {
-        let (hit, miss) = (body("b-"), body("zz"));
+        let (hit, miss) = (body("2026-02-01"), body("2028-01-01"));
         let by_name = (call(&c, "POST", &format!("/pub-a/{api}"), &hit, None).await.1.to_json(), call(&c, "POST", &format!("/pub-a/{api}"), &miss, None).await.1.to_json());
         assert_ne!(by_name.0, by_name.1, "{api}: a reader of the index by name");
         let bounded = [
             ("the role", call(&c, "POST", &format!("/pub-a/{api}"), &hit, Some("pub")).await, call(&c, "POST", &format!("/pub-a/{api}"), &miss, Some("pub")).await),
             ("the per-index route", call_scoped(&c, "POST", &format!("/pub-a/{api}"), &hit, "pub-a").await, call_scoped(&c, "POST", &format!("/pub-a/{api}"), &miss, "pub-a").await),
-            ("a role query", call(&c, "POST", &format!("/shared/{api}"), &hit, Some("dls")).await, call(&c, "POST", &format!("/shared/{api}"), &miss, Some("dls")).await),
         ];
         for (who, (s, with), (_, without)) in bounded {
             assert!(s == 200 && with.to_json() == without.to_json(), "{who}, {api}: {s} {} / {}", with.to_json(), without.to_json());
         }
     }
+    // A role query's reader is answered as Elasticsearch 9.5.5 answers it (the fixture
+    // `security_read_parity`): an `index_filter` is decided on the shard's own bounds, as for
+    // a reader of every document, and on nothing else of the shard; `_terms_enum` reads no
+    // shard; a point in time holds the shard; term vectors print the shard's statistics.
+    let indices = |v: &Value| v.get("indices").map(Value::to_json).unwrap_or_default();
+    for (from, listed) in [("2026-02-01", r#"["shared"]"#), ("2028-01-01", "[]")] {
+        let (s, v) = call(&c, "POST", "/shared/_field_caps?fields=note", &lists(from), Some("dls")).await;
+        assert!(s == 200 && indices(&v) == listed, "a role query, field caps from {from}: {s} {}", v.to_json());
+        let (s, v) = call(&c, "POST", "/shared/_terms_enum", &enums(from), Some("dls")).await;
+        assert!(s == 200 && v.get("terms").map(Value::to_json).as_deref() == Some("[]"), "a role query, _terms_enum from {from}: {s} {}", v.to_json());
+    }
+    // What a shard's values never decide answers the same whatever the hidden documents hold.
+    for filter in [r#"{"term":{"note":"b-only"}}"#, r#"{"term":{"note":"zz"}}"#, r#"{"prefix":{"note":"b-"}}"#, r#"{"exists":{"field":"code"}}"#, r#"{"range":{"note":{"gte":"b"}}}"#] {
+        let (s, v) = call(&c, "POST", "/shared/_field_caps?fields=note", &format!(r#"{{"index_filter":{filter}}}"#), Some("dls")).await;
+        assert!(s == 200 && indices(&v) == r#"["shared"]"#, "a role query, field caps on {filter}: {s} {}", v.to_json());
+        let (s, v) = call(&c, "POST", "/shared/_pit?keep_alive=1m", &format!(r#"{{"index_filter":{filter}}}"#), Some("dls")).await;
+        assert!(s == 200 && v.to_json().contains(r#""skipped":0"#), "a role query, a point in time on {filter}: {s} {}", v.to_json());
+    }
+    let (s, v) = call(&c, "POST", "/shared/_termvectors", r#"{"doc":{"body":"pelican"},"term_statistics":true}"#, Some("dls")).await;
+    assert!(s == 200 && v.to_json().contains(r#""doc_freq":1"#), "a role query, term vectors: {s} {}", v.to_json());
     // `_cat/count` counts as a search does: what the alias shows, what the reader may read.
     let counts = [
         ("a reader by name", call(&c, "GET", "/_cat/count/shared?format=json", "", None).await, "2"),
@@ -1288,7 +1309,10 @@ async fn split_role_entries_restrict_each_action_by_the_entries_granting_it() {
 
 /// A search on a point in time reads under its reader's role as it is now, as Elasticsearch's
 /// do: a role query or field restriction added after the point in time opened applies to its
-/// next search, and a role that lost the index can't search it.
+/// next search, and a role that lost the index can't search it. Whoever holds its id searches
+/// it, under their own role (neither reference keeps an owner for one; the fixtures
+/// `security_read_parity` and `os_security_read_parity`), roll's per-index route within its
+/// scope too, and closing it stays its opener's.
 #[tokio::test]
 async fn a_point_in_time_reads_under_its_readers_current_role() {
     let c = Cluster::in_memory("pit-rs").await;
@@ -1303,9 +1327,28 @@ async fn a_point_in_time_reads_under_its_readers_current_role() {
     }
     let (s, v) = call(&c, "POST", "/p/_pit?keep_alive=1h", "", Some("r")).await;
     assert_eq!(s, 200, "{}", v.to_json());
-    let search = format!(r#"{{"pit":{{"id":"{}","keep_alive":"1h"}}}}"#, v.get("id").and_then(Value::as_str).unwrap());
+    let id = v.get("id").and_then(Value::as_str).unwrap().to_string();
+    let search = format!(r#"{{"pit":{{"id":"{id}","keep_alive":"1h"}}}}"#);
     let (s, v) = call(&c, "POST", "/_search", &search, Some("r")).await;
     assert_eq!((s, hits(&v)), (200, 2), "{}", v.to_json());
+    // Another reader, under its own role query and field security.
+    for (m, u, b) in [
+        ("PUT", "/_security/role/blue", r#"{"indices":[{"names":["p"],"privileges":["read"],"query":{"term":{"team":"blue"}},"field_security":{"grant":["team"]}}]}"#),
+        ("PUT", "/_security/user/blue", r#"{"password":"blue-password-1","roles":["blue"]}"#),
+    ] {
+        assert!(call(&c, m, u, b, None).await.0 < 300, "{m} {u}");
+    }
+    let (s, v) = call(&c, "POST", "/_search", &search, Some("blue")).await;
+    let text = v.to_json();
+    assert!((s, hits(&v)) == (200, 1) && text.contains(r#""team":"blue""#) && !text.contains("secret-"), "another reader's search: {s} {text}");
+    // roll's per-index route searches it too, when its scope holds the index: the scope is
+    // what each search is authorized on.
+    let (s, v) = call_scoped(&c, "POST", "/_search", &search, "p").await;
+    assert_eq!((s, hits(&v)), (200, 2), "a scoped route's search of it: {}", v.to_json());
+    let (s, v) = call_scoped(&c, "POST", "/_search", &search, "elsewhere").await;
+    assert_eq!(s, 403, "a route scoped to another index: {}", v.to_json());
+    let (s, v) = call(&c, "DELETE", "/_pit", &format!(r#"{{"id":"{id}"}}"#), Some("blue")).await;
+    assert_eq!(s, 404, "closed by another reader: {}", v.to_json());
     let role = r#"{"indices":[{"names":["p"],"privileges":["read"],"query":{"term":{"team":"red"}},"field_security":{"grant":["team"]}}]}"#;
     assert_eq!(call(&c, "PUT", "/_security/role/r", role, None).await.0, 200);
     let (s, v) = call(&c, "POST", "/_search", &search, Some("r")).await;
@@ -1694,10 +1737,10 @@ async fn a_hidden_field_stays_hidden_through_keys_aliases_filters_and_scripts() 
         (
             "PUT",
             "/fr6",
-            r#"{"settings":{"number_of_shards":1},"mappings":{"runtime":{"rt_pub":{"type":"keyword","script":"if (doc['secret'].size() > 0) { emit(doc['secret'].value) }"}},"properties":{"@timestamp":{"type":"date"},"event":{"properties":{"category":{"type":"keyword"}}},"docid":{"type":"keyword"},"tag":{"type":"keyword"},"secret":{"type":"keyword","store":true},"secret_n":{"type":"long"},"flat":{"type":"flattened"},"pub_alias":{"type":"alias","path":"secret"},"pub_n":{"type":"alias","path":"secret_n"}}}}"#,
+            r#"{"settings":{"number_of_shards":1},"mappings":{"runtime":{"rt_pub":{"type":"keyword","script":"if (doc['secret'].size() > 0) { emit(doc['secret'].value) }"}},"properties":{"@timestamp":{"type":"date"},"event":{"properties":{"category":{"type":"keyword"}}},"docid":{"type":"keyword"},"tag":{"type":"keyword"},"secret":{"type":"keyword","store":true},"secret_n":{"type":"long"},"secret_at":{"type":"date"},"flat":{"type":"flattened"},"pub_alias":{"type":"alias","path":"secret"},"pub_n":{"type":"alias","path":"secret_n"}}}}"#,
         ),
-        ("PUT", "/fr6/_doc/1?refresh=true", r#"{"@timestamp":"2026-01-01T00:00:00Z","event":{"category":"process"},"docid":"v1","tag":"t1","secret":"fieldcanary1","secret_n":42424201,"flat":{"k":"fieldcanaryflat","o":"open"}}"#),
-        ("PUT", "/fr6/_doc/2?refresh=true", r#"{"@timestamp":"2026-01-02T00:00:00Z","event":{"category":"process"},"docid":"v2","tag":"t2","secret":"fieldcanary2","secret_n":42424202,"flat":{"k":"other","o":"open"}}"#),
+        ("PUT", "/fr6/_doc/1?refresh=true", r#"{"@timestamp":"2026-01-01T00:00:00Z","event":{"category":"process"},"docid":"v1","tag":"t1","secret":"fieldcanary1","secret_n":42424201,"secret_at":"2026-03-01","flat":{"k":"fieldcanaryflat","o":"open"}}"#),
+        ("PUT", "/fr6/_doc/2?refresh=true", r#"{"@timestamp":"2026-01-02T00:00:00Z","event":{"category":"process"},"docid":"v2","tag":"t2","secret":"fieldcanary2","secret_n":42424202,"secret_at":"2026-03-02","flat":{"k":"other","o":"open"}}"#),
         // An exception on the hidden fields and on one key; an exception on every key.
         ("PUT", "/_security/role/r6x", r#"{"indices":[{"names":["fr6"],"privileges":["read"],"field_security":{"grant":["*"],"except":["secret*","flat.k"]}}]}"#),
         ("PUT", "/_security/role/r6s", r#"{"indices":[{"names":["fr6"],"privileges":["read"],"field_security":{"grant":["*"],"except":["flat.*"]}}]}"#),
@@ -1740,9 +1783,11 @@ async fn a_hidden_field_stays_hidden_through_keys_aliases_filters_and_scripts() 
     assert_eq!(enumerate(r#"{"field":"tag"}"#, X).await, r#"["t1","t2"]"#, "a visible field's terms");
 
     // M2. An index filter on a hidden field answers the same wherever the field's values
-    // end: nothing is rewritten on them. (The operator's answer follows the bounds.)
-    let inside = r#"{"index_filter":{"range":{"secret_n":{"gte":42424202}}}}"#;
-    let past = r#"{"index_filter":{"range":{"secret_n":{"gte":42424203}}}}"#;
+    // end: nothing is rewritten on them. As Elasticsearch 9.5.5 answers: a range on a hidden
+    // date matches no index, one on a hidden number every index. (The operator's answer
+    // follows a date's bounds; a number's decide for nobody.)
+    let inside = r#"{"index_filter":{"range":{"secret_at":{"gte":"2026-03-02"}}}}"#;
+    let past = r#"{"index_filter":{"range":{"secret_at":{"gte":"2026-03-03"}}}}"#;
     let listed = |body: &'static str, user: Option<&'static str>| {
         let c = &c;
         async move {
@@ -1752,9 +1797,12 @@ async fn a_hidden_field_stays_hidden_through_keys_aliases_filters_and_scripts() 
         }
     };
     assert_eq!((listed(inside, None).await, listed(past, None).await), (r#"["fr6"]"#.to_string(), "[]".to_string()), "the operator's index filter");
-    assert_eq!(listed(inside, X).await, listed(past, X).await, "field caps: the same inside and past a hidden field's values");
-    let enum_inside = r#"{"field":"tag","index_filter":{"range":{"secret_n":{"gte":42424202}}}}"#;
-    let enum_past = r#"{"field":"tag","index_filter":{"range":{"secret_n":{"gte":42424203}}}}"#;
+    assert_eq!((listed(inside, X).await, listed(past, X).await), ("[]".to_string(), "[]".to_string()), "field caps: the same inside and past a hidden date's values");
+    for number in [r#"{"index_filter":{"range":{"secret_n":{"gte":42424202}}}}"#, r#"{"index_filter":{"range":{"secret_n":{"gte":42424203}}}}"#] {
+        assert_eq!((listed(number, None).await, listed(number, X).await), (r#"["fr6"]"#.to_string(), r#"["fr6"]"#.to_string()), "field caps on a number: {number}");
+    }
+    let enum_inside = r#"{"field":"tag","index_filter":{"range":{"secret_at":{"gte":"2026-03-02"}}}}"#;
+    let enum_past = r#"{"field":"tag","index_filter":{"range":{"secret_at":{"gte":"2026-03-03"}}}}"#;
     assert_ne!(enumerate(enum_inside, None).await, enumerate(enum_past, None).await, "the operator's terms follow the bounds");
     assert_eq!(enumerate(enum_inside, X).await, enumerate(enum_past, X).await, "_terms_enum: the same inside and past");
 
@@ -2975,4 +3023,42 @@ async fn a_document_write_is_a_bulk_item_where_it_lands() {
             Err(missing) => assert!(s == 403 && reason(&v).starts_with(&format!("no permissions for [{missing}] and User [name={who}, ")), "{who} {uri}: {s} {}", v.to_json()),
         }
     }
+}
+
+/// Where OpenSearch Security 3.9.0 reads past a `dls`, roll's OpenSearch dialect doesn't
+/// (docs/search/compatibility.md, "Stricter than OpenSearch on purpose"). There a `global`
+/// aggregation answers the hidden documents themselves (`global` > `top_hits` prints their
+/// `_source`, `global` > `terms` their values), and a term or a phrase suggester suggests the
+/// words only they hold. Here each stays inside what the reader's `dls` shows.
+#[tokio::test]
+async fn the_opensearch_dialect_stays_inside_dls_where_opensearch_reads_past_it() {
+    let cfg = search_es::ClusterConfig { dialect: search_es::Dialect::OpenSearch, unsealed_secrets: true, ..search_es::ClusterConfig::new("osdls") };
+    let c = Cluster::open(cfg, std::sync::Arc::new(search_es::MemoryStore::new())).await.unwrap();
+    let setup = [
+        ("PUT", "/t", r#"{"mappings":{"properties":{"tenant":{"type":"keyword"},"note":{"type":"keyword"},"body":{"type":"text"}}}}"#),
+        ("PUT", "/t/_doc/a?refresh=true", r#"{"tenant":"a","note":"a-only","body":"quiet harbor"}"#),
+        ("PUT", "/t/_doc/b?refresh=true", r#"{"tenant":"b","note":"b-only","body":"quiet pelican"}"#),
+        ("PUT", "/_plugins/_security/api/roles/osd", r#"{"cluster_permissions":["cluster_composite_ops_ro"],"index_permissions":[{"index_patterns":["t"],"dls":"{\"term\":{\"tenant\":\"a\"}}","allowed_actions":["read"]}]}"#),
+        ("PUT", "/_plugins/_security/api/internalusers/u", r#"{"password":"Osd-pass-1234!"}"#),
+        ("PUT", "/_plugins/_security/api/rolesmapping/osd", r#"{"users":["u"]}"#),
+    ];
+    for (m, u, b) in setup {
+        let (s, v) = call(&c, m, u, b, None).await;
+        assert!(s < 300, "{m} {u}: {s} {}", v.to_json());
+    }
+    let auth = Some(format!("Basic {}", base64::engine::general_purpose::STANDARD.encode("u:Osd-pass-1234!")));
+    let global = r#"{"size":0,"aggs":{"all":{"global":{},"aggs":{"n":{"terms":{"field":"note"}},"top":{"top_hits":{"size":5}}}}}}"#;
+    let term = r#"{"size":0,"suggest":{"t":{"text":"pelicam","term":{"field":"body","suggest_mode":"always"}}}}"#;
+    let phrase = r#"{"size":0,"suggest":{"p":{"text":"quiet pelicam","phrase":{"field":"body"}}}}"#;
+    // The canaries work: a reader of every document gets b's note and b's word.
+    for (what, body, canary) in [("global", global, "b-only"), ("a term suggester", term, "pelican")] {
+        let (s, v) = call(&c, "POST", "/t/_search", body, None).await;
+        assert!(s == 200 && v.to_json().contains(canary), "{what}, a reader of every document: {s} {}", v.to_json());
+    }
+    for (what, body, canary) in [("global", global, "b-only"), ("a term suggester", term, "pelican"), ("a phrase suggester", phrase, "pelican")] {
+        let (s, v) = call_as(&c, "POST", "/t/_search", body, auth.clone()).await;
+        assert!(s < 500 && !v.to_json().contains(canary), "{what}, under dls: {s} {}", v.to_json());
+    }
+    let (s, v) = call_as(&c, "POST", "/t/_search", global, auth).await;
+    assert!(s == 200 && v.to_json().contains("a-only"), "global under dls still answers what the reader sees: {s} {}", v.to_json());
 }

@@ -1,15 +1,20 @@
-//! SMILE, Jackson's binary JSON (FasterXML's "Smile Data Format" specification), read only:
-//! what Elasticsearch writes its snapshot metadata in (`snap-*.dat`, `meta-*.dat`, shard
-//! snapshots). Header `:)\n` and a flags byte; tokens for literals, zigzag variable-length
-//! integers, floats in 7-bit groups, ASCII and Unicode strings of three length classes,
-//! back references to earlier names and short values (when the header enables them), raw and
-//! 7-bit encoded binary.
+//! SMILE, Jackson's binary JSON (FasterXML's "Smile Data Format" specification): what
+//! Elasticsearch writes its snapshot metadata in (`snap-*.dat`, `meta-*.dat`, shard snapshots)
+//! and answers a request for `format=smile` or `Accept: application/smile` with. Header `:)\n`
+//! and a flags byte; tokens for literals, zigzag variable-length integers, floats in 7-bit
+//! groups, ASCII and Unicode strings of three length classes, back references to earlier names
+//! and short values (when the header enables them), raw and 7-bit encoded binary.
 //!
-//! The input is someone else's: nesting is bounded ([`Limits::depth`]), every length is checked
-//! against the bytes left, and what the parsed tree takes is counted as it is built and handed
-//! to [`Limits::charge`] in steps, so a caller can charge it to a breaker before it is held.
+//! Reading, the input is someone else's: nesting is bounded ([`Limits::depth`]), every length is
+//! checked against the bytes left, and what the parsed tree takes is counted as it is built and
+//! handed to [`Limits::charge`] in steps, so a caller can charge it to a breaker before it is held.
 //! Binary values come back as [`Value::Str`] of their base64 (as Jackson renders binary in
 //! JSON), or raw through [`parse_with_binary`].
+//!
+//! Writing ([`write_smile`]) is byte for byte what Elasticsearch 9.5.5 answers, learned from
+//! its answers: names are shared and string values aren't (flags `0x05`), every name but the
+//! empty one takes a place in the table whatever its length, a short name is at most 64 ASCII
+//! bytes or 56 of anything else, a short string at most 64 bytes, and no end marker follows.
 
 use crate::json::{Map, Number, Value};
 
@@ -323,7 +328,9 @@ impl Parser<'_, '_, '_> {
                 let i = ((t & 3) as usize) << 8 | self.byte()? as usize;
                 return self.names.get(i).cloned().map(Some).ok_or_else(|| format!("invalid SMILE shared name reference [{i}]"));
             }
-            0x34 => return self.until_end_marker().map(Some),
+            // A long name takes its place in the table like any other: the generator
+            // remembers every name it writes.
+            0x34 => self.until_end_marker()?,
             0x40..=0x7F => {
                 let i = (t & 0x3F) as usize;
                 return self.names.get(i).cloned().map(Some).ok_or_else(|| format!("invalid SMILE shared name reference [{i}]"));
@@ -348,6 +355,12 @@ fn big_integer(raw: &[u8]) -> Number {
             v = v << 8 | x as i64;
         }
         return Number::Int(v);
+    }
+    // Past a long and within an unsigned one: the number the JSON parser makes of it.
+    if let [0, rest @ ..] = raw
+        && let Ok(bytes) = <[u8; 8]>::try_from(rest)
+    {
+        return Number::UInt(u64::from_be_bytes(bytes));
     }
     // Wider: its decimal digits (rare in snapshot metadata).
     let neg = raw.first().is_some_and(|b| b & 0x80 != 0);
@@ -381,6 +394,150 @@ fn big_integer(raw: &[u8]) -> Number {
     Number::Big(s.into_boxed_str())
 }
 
+/// Writes `v` as a SMILE document, as Elasticsearch does.
+pub fn write_smile(out: &mut Vec<u8>, v: &Value) {
+    out.extend_from_slice(b":)\n\x05");
+    write(out, v, &mut Names::new());
+}
+
+/// The names written so far and their places, for back references.
+type Names<'a> = std::collections::HashMap<&'a str, usize>;
+
+fn write<'a>(out: &mut Vec<u8>, v: &'a Value, names: &mut Names<'a>) {
+    match v {
+        Value::Null => out.push(0x21),
+        Value::Bool(b) => out.push(if *b { 0x23 } else { 0x22 }),
+        Value::Num(Number::Int(i)) => {
+            let zigzag = ((*i << 1) ^ (*i >> 63)) as u64;
+            match *i {
+                -16..=15 => out.push(0xC0 | zigzag as u8),
+                i => {
+                    out.push(if i32::try_from(i).is_ok() { 0x24 } else { 0x25 });
+                    write_vint(out, zigzag);
+                }
+            }
+        }
+        // Past a long: Jackson's `BigInteger`, as its two's complement bytes.
+        Value::Num(Number::UInt(u)) => {
+            let mut raw = vec![0];
+            raw.extend_from_slice(&u.to_be_bytes());
+            write_big(out, &raw);
+        }
+        Value::Num(Number::Big(s)) => write_big(out, &twos_complement(s)),
+        Value::Num(Number::Float(f)) => {
+            let bits = f.to_bits();
+            out.push(0x29);
+            out.push((bits >> 63) as u8);
+            out.extend((0..9).rev().map(|k| (bits >> (7 * k)) as u8 & 0x7F));
+        }
+        Value::Str(s) => match (s.len(), s.is_ascii()) {
+            (0, _) => out.push(0x20),
+            (n @ ..=64, ascii) => {
+                let first: u8 = if ascii { 0x3F } else { 0x7E };
+                out.push(first + n as u8);
+                out.extend_from_slice(s.as_bytes());
+            }
+            (_, ascii) => {
+                out.push(if ascii { 0xE0 } else { 0xE4 });
+                out.extend_from_slice(s.as_bytes());
+                out.push(0xFC);
+            }
+        },
+        Value::Arr(a) => {
+            out.push(0xF8);
+            for v in a {
+                crate::stack::maybe_grow(|| write(out, v, names));
+            }
+            out.push(0xF9);
+        }
+        Value::Obj(m) => {
+            out.push(0xFA);
+            for (k, v) in m {
+                write_name(out, k, names);
+                crate::stack::maybe_grow(|| write(out, v, names));
+            }
+            out.push(0xFB);
+        }
+    }
+}
+
+fn write_name<'a>(out: &mut Vec<u8>, name: &'a str, names: &mut Names<'a>) {
+    if name.is_empty() {
+        return out.push(0x20);
+    }
+    match names.get(name) {
+        Some(&i) if i < 64 => return out.push(0x40 | i as u8),
+        Some(&i) => return out.extend_from_slice(&[0x30 | (i >> 8) as u8, i as u8]),
+        None => {}
+    }
+    let short = match (name.len(), name.is_ascii()) {
+        (n @ ..=64, true) => Some(0x7F + n as u8),
+        (n @ ..=56, false) => Some(0xBE + n as u8),
+        _ => None,
+    };
+    out.push(short.unwrap_or(0x34));
+    out.extend_from_slice(name.as_bytes());
+    if short.is_none() {
+        out.push(0xFC);
+    }
+    // A full table starts over with this name.
+    if names.len() >= SHARED_MAX {
+        names.clear();
+    }
+    names.insert(name, names.len());
+}
+
+/// A variable-length integer: 7 bits a byte from the top, the last byte marked and holding 6.
+fn write_vint(out: &mut Vec<u8>, v: u64) {
+    let mut buf = [0u8; 10];
+    let mut at = buf.len() - 1;
+    buf[at] = 0x80 | (v & 0x3F) as u8;
+    let mut rest = v >> 6;
+    while rest != 0 {
+        at -= 1;
+        buf[at] = (rest & 0x7F) as u8;
+        rest >>= 7;
+    }
+    out.extend_from_slice(&buf[at..]);
+}
+
+/// A big integer: its length, then its bytes in 7-bit groups (what [`Parser::seven_bit`] reads).
+fn write_big(out: &mut Vec<u8>, raw: &[u8]) {
+    out.push(0x26);
+    write_vint(out, raw.len() as u64);
+    for chunk in raw.chunks(7) {
+        let acc = chunk.iter().fold(0u64, |acc, &b| acc << 8 | b as u64);
+        let bits = chunk.len() * 8;
+        // Whole groups from the top, then what's left of the bits, right-aligned.
+        out.extend((1..=bits / 7).map(|g| (acc >> (bits - 7 * g)) as u8 & 0x7F));
+        if bits % 7 != 0 {
+            out.push(acc as u8 & ((1 << (bits % 7)) - 1));
+        }
+    }
+}
+
+/// The shortest two's complement bytes of a decimal integer (`BigInteger.toByteArray`).
+fn twos_complement(decimal: &str) -> Vec<u8> {
+    let (negative, digits) = match decimal.strip_prefix('-') {
+        Some(d) => (true, d),
+        None => (false, decimal),
+    };
+    let mut raw = vec![0];
+    raw.extend(super::cbor::decimal_to_be_bytes(digits));
+    if negative {
+        // Invert and add one.
+        let mut carry = true;
+        for b in raw.iter_mut().rev() {
+            let (x, c) = (!*b).overflowing_add(carry as u8);
+            (*b, carry) = (x, c);
+        }
+    }
+    // Drop the sign bytes the next byte's top bit already says.
+    let sign = if negative { 0xFF } else { 0 };
+    let keep = raw.windows(2).take_while(|w| w[0] == sign && (w[1] & 0x80 != 0) == negative).count();
+    raw.split_off(keep)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -403,6 +560,70 @@ mod tests {
         let doc = [b':', b')', b'\n', 0x04, 0xF8, 0x25, 0x01, 0xBF, 0x28, 0x03, 0x7C, 0x00, 0x00, 0x00, 0xFD, 0x82, 1, 2, 0xF9];
         let v = parse_all(&doc).unwrap();
         assert_eq!(v.to_json(), r#"[-64,1.0,"AQI="]"#);
+    }
+
+    /// What Elasticsearch 9.5.5 answered `GET /i/_source/1?format=smile` for the document
+    /// [`ORACLE_JSON`]: every token class at its length boundaries.
+    const ORACLE_SMILE: &str = "\
+3a290a05fa806b406184656d7074792082756e698b68c3a96c6c6f2077c3b6726c64816930c082693135de83696d3136df8269313624a0\
+84696d31303024038783696d6178241f7f7f7fbe83696d696e241f7f7f7fbf826c333325010000000080846c6d696e3125200000008183\
+6c6d617825037f7f7f7f7f7f7f7fbe836c6d696e25037f7f7f7f7f7f7f7fbf827536342689003f7f7f7f7f7f7f7f7f0382626967268d00\
+635d107f5b0673703b4963782b12836e626967268d7f1c226f0024790c0f44361c07542e806629003f7c00000000000000806429003f5c\
+6633194c66331a826f6e6529003f7800000000000000836e656730290100000000000000000080742381666122806e2182617272f8c242\
+74776f290040060000000000000021f8f9fafbf9bf61616161616161616161616161616161616161616161616161616161616161616161\
+6161616161616161616161616161616161616161616161616161616161617f767676767676767676767676767676767676767676767676\
+76767676767676767676767676767676767676767676767676767676767676767676767676767676346262626262626262626262626262\
+626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262fce07777\
+77777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777\
+7777777777777777fcf6c3a975757575757575757575757575757575757575757575757575757575757575757575757575757575757575\
+7575757575757575757575bec3a97878787878787878787878787878787878787878787878787878787878787878787878787878787878\
+78787878787878787878787878787878787878787834c3a976767676767676767676767676767676767676767676767676767676767676\
+767676767676767676767676767676767676767676767676fce4c3a9797979797979797979797979797979797979797979797979797979\
+797979797979797979797979797979797979797979797979797979797979797979797979fc826f626afa4044616761696e42c259c45ac6\
+5bc85cca84696e6e6572fa40f840614061f9c2f09f988082f09f9880fbfbfb";
+
+    fn oracle_json() -> String {
+        let (a64, a65) = ("a".repeat(64), "b".repeat(65));
+        let (u56, u57) = (format!("é{}", "u".repeat(54)), format!("é{}", "v".repeat(55)));
+        let (v64, v65) = ("v".repeat(64), "w".repeat(65));
+        let (x64, y65) = (format!("é{}", "x".repeat(62)), format!("é{}", "y".repeat(63)));
+        format!(
+            r#"{{"k":"a","empty":"","uni":"héllo wörld","i0":0,"i15":15,"im16":-16,"i16":16,"im100":-100,"imax":2147483647,"imin":-2147483648,"l33":8589934592,"lmin1":-2147483649,"lmax":9223372036854775807,"lmin":-9223372036854775808,"u64":18446744073709551615,"big":123456789012345678901234567890,"nbig":-123456789012345678901234567890,"f":1.5,"d":0.1,"one":1.0,"neg0":-0.0,"t":true,"fa":false,"n":null,"arr":[1,"two",3.5,null,[],{{}}],"{a64}":"{v64}","{a65}":"{v65}","{u56}":"{x64}","{u57}":"{y65}","obj":{{"k":"again","uni":1,"{a64}":2,"{a65}":3,"{u56}":4,"{u57}":5,"inner":{{"k":["a","a"],"😀":"😀"}}}}}}"#
+        )
+    }
+
+    fn hex(b: &[u8]) -> String {
+        b.iter().map(|x| format!("{x:02x}")).collect()
+    }
+
+    #[test]
+    fn writes_what_elasticsearch_writes() {
+        let v = crate::json::parse(oracle_json().as_bytes()).unwrap().unwrap();
+        let mut out = Vec::new();
+        write_smile(&mut out, &v);
+        assert_eq!(hex(&out), ORACLE_SMILE);
+        // And reads it back: the long names' places in the table included.
+        assert_eq!(parse_all(&out).unwrap(), v);
+    }
+
+    #[test]
+    fn a_full_name_table_starts_over() {
+        // 1,100 names, then some of them again: Elasticsearch's answer for this document ended
+        // in these bytes. The 1,025th name emptied the table and took its first place.
+        let mut m = Map::new();
+        for i in 0..1100 {
+            m.insert(format!("k{i:04}"), Value::from(i % 3));
+        }
+        let again = |k: &str, n: i64| Value::Obj(Map::from_iter([(k.to_string(), Value::from(n))]));
+        let rep = [("k0000", 1), ("k0075", 1), ("k1023", 1), ("k1024", 1), ("k1099", 1), ("rep", 1), ("k0000", 2), ("k1024", 2)];
+        m.insert("rep".to_string(), Value::Arr(rep.iter().map(|(k, n)| again(k, *n)).collect()));
+        let v = Value::Obj(m);
+        let mut out = Vec::new();
+        write_smile(&mut out, &v);
+        let tail = "846b31303939c282726570f8fa846b30303030c2fbfa846b30303735c2fbfa846b31303233c2fbfa40c2fbfa304bc2fbfa304cc2fbfa304dc4fbfa40c4fbf9fb";
+        assert_eq!(out.len(), 7762);
+        assert!(hex(&out).ends_with(tail), "{}", &hex(&out)[out.len() * 2 - tail.len()..]);
+        assert_eq!(parse_all(&out).unwrap(), v);
     }
 
     #[test]

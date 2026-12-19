@@ -346,6 +346,10 @@ pub struct ChangeFilter<'a> {
     pub label: Option<&'a str>,
     /// Waiting on this reviewer (kind, name) at its head.
     pub review_requested: Option<(&'a str, &'a str)>,
+    /// Assigned to this person (a name), any case.
+    pub assignee: Option<&'a str>,
+    /// Assigned to nobody.
+    pub unassigned: bool,
     pub draft: Option<bool>,
 }
 
@@ -353,7 +357,7 @@ const CHANGE_COLS: &str = "id, repo_id, number, title, body, author, state, base
                            github_url, preview, landed_as, conflict, created_at, updated_at, trusted, draft, \
                            (run_approved_head IS NOT NULL AND run_approved_head = head), labels, preview_hold, github_author, host, host_author, ended_at, \
                            (SELECT name FROM owners WHERE owners.id = changes.ended_by), auto_land_by, \
-                           (SELECT name FROM owners WHERE owners.id = changes.auto_land_by), base_branch, land_method";
+                           (SELECT name FROM owners WHERE owners.id = changes.auto_land_by), base_branch, land_method, assignee";
 
 fn change_row(r: &Row<'_>) -> code_sql::Result<Change> {
     Ok(Change {
@@ -394,6 +398,8 @@ fn change_row(r: &Row<'_>) -> code_sql::Result<Change> {
         ended_by: r.get(28)?,
         auto_land_by: r.get(29)?,
         land_method: r.get(32)?,
+        assignee_id: r.get(33)?,
+        assignee: None,
         auto_land: r.get::<_, Option<String>>(30)?.map(|by| crate::model::AutoLand { by }),
         queue: None,
         blockers: Vec::new(),
@@ -741,6 +747,10 @@ const COLUMNS: &[(&str, &str, &str)] = &[
     ("changes", "base_branch", "TEXT"),
     // How landing a change lands it (`squash`; none: its commits, rebased).
     ("changes", "land_method", "TEXT"),
+    // The person who answers for a change (an owner id; GitHub's assignee).
+    ("changes", "assignee", "TEXT"),
+    // Who wrote the words a change closes an issue by (a person's owner id).
+    ("change_closes", "by_id", "TEXT"),
 ];
 
 /// An owner token as a request resolves it.
@@ -1162,6 +1172,16 @@ impl Db {
             .optional()?)
     }
 
+    /// The repos of `ids` that exist, read 200 to a query.
+    pub fn repos_by_ids(&self, ids: &[String]) -> Result<Vec<RepoRow>> {
+        let mut out = Vec::with_capacity(ids.len());
+        for chunk in ids.chunks(200) {
+            let marks = vec!["?"; chunk.len()].join(", ");
+            out.extend(self.sql.query(&format!("SELECT {REPO_COLS} FROM repos r JOIN owners o ON o.id = r.owner_id WHERE r.id IN ({marks})"), chunk.to_vec(), repo_row)?);
+        }
+        Ok(out)
+    }
+
     pub fn redirect(&self, owner_id: &str, name: &str) -> Result<Option<String>> {
         Ok(self
             .sql
@@ -1351,7 +1371,7 @@ impl Db {
                 params![id, repo_id, number, n.title, n.body, n.author, n.base, n.head, n.work_item, n.branch, n.base_branch, n.trusted, n.draft, n.opened_by, t, t],
             )?;
             c.execute("INSERT INTO change_revisions (change_id, revision, base, head, created_at) VALUES (?, 1, ?, ?, ?)", params![id, n.base, n.head, t])?;
-            crate::closes::sync(c, id, repo_id, n.title, n.body)?;
+            crate::closes::sync(c, id, repo_id, n.body, n.opened_by)?;
             let mut p = crate::webhooks::Promises::default();
             p.promise(c, repo_id, "change", id, None)?;
             Ok(p)
@@ -1441,6 +1461,13 @@ impl Db {
                  AND LOWER(rr.reviewer_name) = LOWER(?) AND rr.reviewer_app = '' AND rr.done_at IS NULL AND rr.head = changes.head)",
             );
             args.extend([text(kind), text(name)]);
+        }
+        if let Some(name) = f.assignee {
+            sql.push_str(" AND assignee IN (SELECT id FROM owners WHERE LOWER(name) = LOWER(?))");
+            args.push(text(name));
+        }
+        if f.unassigned {
+            sql.push_str(" AND assignee IS NULL");
         }
         if let Some(draft) = f.draft {
             sql.push_str(" AND draft = ?");
@@ -1987,7 +2014,11 @@ impl Db {
 
     fn with_changes(&self, mut w: WorkItem) -> Result<WorkItem> {
         // The changes that do it, and those that say they close it ("Fixes #12").
-        w.linked = self.sql.query("SELECT id, number, title, state FROM changes WHERE work_item = ?1 OR id IN (SELECT change_id FROM change_closes WHERE work_id = ?1) ORDER BY number", [w.id.as_str()], |r| {
+        // Only its own repo's: another repo's change (a private one's title) isn't the issue's readers' to see.
+        w.linked = self.sql.query(
+            "SELECT id, number, title, state FROM changes WHERE (work_item = ?1 OR id IN (SELECT change_id FROM change_closes WHERE work_id = ?1)) AND repo_id = ?2 ORDER BY number",
+            [w.id.as_str(), w.repo_id.as_str()],
+            |r| {
             Ok(crate::model::LinkedChange { id: r.get(0)?, number: r.get::<_, i64>(1)? as u64, title: r.get(2)?, state: r.get(3)? })
         })?;
         w.changes = w.linked.iter().map(|c| c.id.clone()).collect();
@@ -2167,7 +2198,8 @@ impl Db {
 
     // ── change flags ──
 
-    pub fn update_change_meta(&self, id: &str, title: Option<&str>, body: Option<&str>, draft: Option<bool>, labels: Option<&[String]>) -> Result<()> {
+    /// A change's title, body, draft and labels; `by` (a person's owner id) wrote them.
+    pub fn update_change_meta(&self, id: &str, title: Option<&str>, body: Option<&str>, draft: Option<bool>, labels: Option<&[String]>, by: Option<&str>) -> Result<()> {
         let labels = labels.map(|l| serde_json::to_string(l).unwrap_or_else(|_| "[]".into()));
         let t = now();
         self.write(|c| {
@@ -2176,9 +2208,9 @@ impl Db {
                 params![title, body, draft, labels, t, id],
             )?;
             // What it says it closes, as its words read now.
-            if title.is_some() || body.is_some() {
-                for (repo, title, body) in c.query("SELECT repo_id, title, body FROM changes WHERE id = ?", [id], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, String>(2)?)))? {
-                    crate::closes::sync(c, id, &repo, &title, &body)?;
+            if body.is_some() {
+                for (repo, body) in c.query("SELECT repo_id, body FROM changes WHERE id = ?", [id], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))? {
+                    crate::closes::sync(c, id, &repo, &body, by)?;
                 }
             }
             Ok(())

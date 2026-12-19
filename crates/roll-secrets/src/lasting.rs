@@ -2,7 +2,9 @@
 //! access"): every registration that reads it later as its maker, where that maker is a person or a
 //! token of theirs. Syncs, workload identities whose rule reveals there or that log a gateway in
 //! (with who may log in as each), keys bound to hosts, folders shared with other projects, the
-//! project's gateways, and its backup schedule. Each is listed with the lasting approval it was
+//! project's gateways, its backup schedule, the values and folders of the project's other
+//! environments that reference or import it, and the trusted ephemeral environments on it
+//! (`crate::gated_links`). Each is listed with the lasting approval it was
 //! made under, or none: made before approved reveals were turned on there, or while they were off. Turning the protection on
 //! revokes nothing (but pauses a person's backup schedule), so this list is what its approvers
 //! review. They act on a row through that registration's own route (pause a sync, disable an
@@ -97,7 +99,10 @@ impl Lasted {
 pub struct LastingAccess {
     /// Which one: a sync's, an identity's or a gateway's id; the key's secret id (hosts: its route
     /// takes `lasting.paths[0]` and `lasting.name`); `<project>:<folder>` (export: the project
-    /// it's shared with is `lasting.to`); roll previews' rule (preview: `lasting.name` too).
+    /// it's shared with is `lasting.to`); roll previews' rule (preview: `lasting.name` too); a
+    /// link's `lnk_…` (value-reference: the key `lasting.name` in the folder `lasting.to`,
+    /// `<environment>:<folder>`, references it; import: that folder imports it; base: the trusted
+    /// ephemeral environment `lasting.name` is on it).
     pub id: String,
     /// What it is, as a lasting request names it: its kind, name, folders and keys, and where the
     /// values go (a sync's target by host, the hosts, the project) or what it may do.
@@ -106,7 +111,8 @@ pub struct LastingAccess {
     pub what: String,
     /// Who made it: `usr_…` or a token of theirs (`token:<id>`).
     pub maker: String,
-    /// The person it reads as (`usr_…`).
+    /// The person it reads as (`usr_…`); empty for a reference, an import or a base a person didn't
+    /// write (the operator, a token with no person, an import set where nobody had to decide it).
     pub person: String,
     pub made_at: i64,
     /// The lasting approval (a reveal request's id) it was made under; absent: made before
@@ -190,13 +196,19 @@ impl Secrets {
         let mut out = vec![];
         for f in found {
             if !makers.contains_key(&f.by) {
-                let person = match self.maker(&f.by)? {
-                    Origin::Person(p) => Some(p),
-                    Origin::Operator | Origin::Gone => None,
+                let person = match f.by.as_str() {
+                    "" => None,
+                    by => match self.maker(by)? {
+                        Origin::Person(p) => Some(p),
+                        Origin::Operator | Origin::Gone => None,
+                    },
                 };
                 makers.insert(f.by.clone(), person);
             }
-            let Some(person) = makers[&f.by].clone() else { continue };
+            // A link from another environment is read by everyone who reads it, whoever wrote it:
+            // listed whatever its maker (`person` empty when it isn't a person's).
+            let link = [crate::gated_links::VALUE_REFERENCE, crate::gated_links::IMPORT, crate::gated_links::BASE].contains(&f.lasting.registration.as_str());
+            let Some(person) = makers[&f.by].clone().or_else(|| link.then(String::new)) else { continue };
             let approval = f.approval.clone().or_else(|| approvals.get(&(f.lasting.registration.clone(), f.id.clone())).cloned());
             out.push(LastingAccess { what: f.lasting.what(), id: f.id, lasting: f.lasting, maker: f.by, person, made_at: f.made_at, approval, active: f.active, problem: f.problem });
         }
@@ -269,6 +281,12 @@ impl Secrets {
             let Ok(lasting) = serde_json::from_str::<Lasting>(&lasting) else { continue };
             out.push(Found { id, lasting, by, made_at, active: true, approval: None, problem: None });
         }
+        // Values and folders of the project's other environments that reference or import it
+        // (gated_links.rs): stopped by changing the value (`lasting.name` its key, in
+        // `lasting.to`'s folder) or removing the import.
+        for (id, lasting, by, made_at) in crate::gated_links::into(c, env, LIST_MAX)? {
+            out.push(Found { id, lasting, by, made_at, active: true, approval: None, problem: None });
+        }
         // Promotes out of it, each under its own approval, used once: what happened, not what reads.
         let promotes: Vec<(String, String, String, i64)> = c.query(
             "SELECT id, lasting, requested_by, used_at FROM reveal_requests WHERE env_id = ? AND kind = 'lasting' AND state = 'used' AND used_at IS NOT NULL AND lasting LIKE '%\"registration\":\"promote\"%' ORDER BY used_at DESC LIMIT ?",
@@ -290,16 +308,17 @@ impl Secrets {
     /// `asked` (read by trusted previews now and not before: `secrets.allow_production` turned on,
     /// a new base, a new reference) needs reveal on its folder and, where its environment asks for
     /// approved reveals, a lasting approval for exactly it (none for a caller who waits on no one:
-    /// the operator, an admin's session, a token with no person): every one is checked first,
-    /// using none, so one refused refuses them all and spends nothing; then each is used, and what
-    /// was saved, by whom and under which approval is recorded here. Each of `kept` (read before
-    /// too: the dashboard's form sends every rule back) is asked nothing, but one with no record
-    /// here is recorded when it passes now (an approval that's waiting for it is used); those still
-    /// without one are answered (their definitions, to ask with). What the project's other rules
-    /// recorded is dropped. previews' rules are in its own database, so this is recorded before
-    /// they're saved: if that save fails, a record names a rule no preview reads by, which opens
-    /// nothing (a preview reads by its rules as saved, [`Secrets::preview_reads_unheld`]); it shows
-    /// in the list until the project's next save drops it.
+    /// the operator, an admin's session): every one is checked first, using none, so one refused
+    /// refuses them all. Each of `kept` (read before too: the dashboard's form sends every rule
+    /// back) is asked nothing, but one with no record here is recorded when it passes now (an
+    /// approval that's waiting for it is used); those still without one are answered (their
+    /// definitions, to ask with), one whose saver may not reveal there too. Approvals are used in
+    /// the write that records what was saved, by whom and under which approval, so a save that
+    /// fails here spends none. What the project's other rules recorded is dropped. previews' rules
+    /// are in its own database, so this is recorded before they're saved: if that save fails, a
+    /// record names a rule no preview reads by, which opens nothing (a preview reads by its rules as
+    /// saved, [`Secrets::preview_reads_unheld`]); it shows in the list until the project's next
+    /// save drops it.
     pub fn keep_preview_reads(&self, caller: &Caller, project: &str, asked: &[PreviewRead], kept: &[PreviewRead]) -> Result<Vec<Lasting>> {
         // Who saved it: nothing to record, no one to name (a workload identity's login may still
         // turn the rules off).
@@ -310,18 +329,16 @@ impl Secrets {
             }
             caller.need_lasting_unspent(&r.scope(project), PREVIEW_WHAT, r.lasting())?;
         }
-        let mut used = Vec::new();
-        for r in asked {
-            used.push((r, caller.need_lasting(&r.scope(project), PREVIEW_WHAT, r.lasting())?));
-        }
         let mut waiting = Vec::new();
+        let mut passing = Vec::new();
         let unheld = self.unheld(project, kept)?;
         for r in kept.iter().zip(unheld).filter_map(|(r, why)| why.map(|_| r)) {
             if !caller.allows(Action::Reveal, &r.scope(project)) {
+                waiting.push(r.lasting());
                 continue;
             }
-            match caller.need_lasting(&r.scope(project), PREVIEW_WHAT, r.lasting()) {
-                Ok(l) => used.push((r, l)),
+            match caller.need_lasting_unspent(&r.scope(project), PREVIEW_WHAT, r.lasting()) {
+                Ok(()) => passing.push(r),
                 Err(Error::LastingApprovalRequired(_, ask)) => waiting.push(ask.lasting),
                 Err(Error::RevealApprovalRequired(_) | Error::StepUpRequired(_) | Error::Forbidden(_) | Error::NeedsSession(_)) => waiting.push(r.lasting()),
                 Err(e) => return Err(e),
@@ -330,7 +347,22 @@ impl Secrets {
         let rules: Vec<&str> = asked.iter().chain(kept).map(|r| r.rule.as_str()).collect();
         let now = self.db.now_ms()?;
         let mac = self.keys()?;
-        self.db.write(|c| {
+        let raced = self.db.write(|c| {
+            // Each approval used here, with what it pays for: an asked rule's refusal refuses the
+            // save; a kept one's (its approval used meanwhile) leaves it waiting.
+            let mut used: Vec<(&PreviewRead, Lasted)> = Vec::new();
+            let mut raced = Vec::new();
+            for (r, must) in asked.iter().map(|r| (r, true)).chain(passing.iter().map(|r| (*r, false))) {
+                let lasted = match caller.reveal_gate() {
+                    Some(g) => g.lasting_in(c, caller, project, &r.lasting(), now),
+                    None => Ok(Lasted::default()),
+                };
+                match lasted {
+                    Ok(l) => used.push((r, l)),
+                    Err(Error::LastingApprovalRequired(_, ask)) if !must => raced.push(ask.lasting),
+                    Err(e) => return Err(e),
+                }
+            }
             // Each rule dropped is audited in the environment it read, naming who saved the rules
             // (an approver's "Turn off" among them), and each one recorded too.
             let recorded: Vec<(String, String)> =
@@ -355,8 +387,9 @@ impl Secrets {
                     crate::audit::record(c, mac, project, caller, "preview_rule.record", Some(&r.environment), Some(&r.path), r.key.as_slice(), &l.what(), now)?;
                 }
             }
-            Ok::<_, Error>(())
+            Ok::<_, Error>(raced)
         })?;
+        waiting.extend(raced);
         Ok(waiting)
     }
 
@@ -371,7 +404,8 @@ impl Secrets {
     /// environment now, if it may not: the environment asks for approved reveals and nothing
     /// saved exactly that rule here since (rules from before it was asked, or dropped), or whoever
     /// saved it may no longer reveal there. Its trusted previews then resolve as untrusted. Asked
-    /// at every start and wake, never cached. Names only.
+    /// by previews at every start and converge, never cached (and by roll secrets at every read of
+    /// a preview's environment, [`Secrets::ephemeral_unheld`]). Names only.
     pub fn preview_reads_unheld(&self, project: &str, reads: &[PreviewRead]) -> Result<Vec<String>> {
         Ok(self.unheld(project, reads)?.into_iter().flatten().collect())
     }
@@ -397,6 +431,83 @@ impl Secrets {
             });
         }
         Ok(out)
+    }
+}
+
+impl Secrets {
+    /// Whether `env`, a trusted ephemeral environment, reads an environment that asks for approved
+    /// reveals by something nothing holds now. Its base is held by its `base` record
+    /// (`crate::gated_links`, made with it under a lasting approval) or, for roll previews' own (its
+    /// `preview` label), by a rule's record here ([`PreviewRead`]) whose saver may still reveal
+    /// there. A reference in its own values is held by its recorded link, or by a rule's record. In
+    /// roll previews' own, a link previews wrote (the rules' `roll://`) counts only through its
+    /// rule: turning a rule off drops the preview at once. One that isn't held reads as an untrusted
+    /// one ([`Secrets::caller_for`]): a preview roll apps wakes from its kept template is never
+    /// ensured again, so this is asked at every read, never cached. Any other environment: false.
+    pub(crate) fn ephemeral_unheld(&self, env: &envs::EnvRow) -> Result<bool> {
+        if env.kind != envs::Kind::Ephemeral || !env.trusted {
+            return Ok(false);
+        }
+        let previews = env.labels.contains_key(envs::PREVIEW_LABEL);
+        let project = env.project_id.as_str();
+        let dek = self.project(project)?;
+        // What only a rule can hold (slug, id, folder, key), or `None`: something nothing holds.
+        type Read = (String, String, String, Option<String>);
+        let reads: Option<Vec<Read>> = self.db.read(|c| {
+            let gated: Vec<(String, String)> = c.query(
+                "SELECT slug, id FROM environments WHERE project_id = ? AND forgotten_at IS NULL AND protected = 1 AND COALESCE(reveal_approval, 0) = 1",
+                [project],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )?;
+            if gated.is_empty() {
+                return Ok::<_, Error>(Some(Vec::new()));
+            }
+            let mut reads: Vec<Read> = Vec::new();
+            let base = gated.iter().find(|(_, id)| env.base_id.as_ref() == Some(id));
+            if let Some((slug, id)) = base {
+                let record = crate::gated_links::Link { from_env: env.id.clone(), from_path: String::new(), from_key: String::new(), to_env: id.clone(), to_path: "/".into(), to_key: String::new() };
+                if !crate::gated_links::recorded(c, &record)? {
+                    if !previews {
+                        return Ok(None);
+                    }
+                    reads.push((slug.clone(), id.clone(), "/".to_string(), None));
+                }
+            }
+            for row in crate::read::own_references(c, &env.id)? {
+                for display in row.references(&dek, project) {
+                    let Some(r) = crate::refs::refs(&format!("${{{display}}}")).into_iter().next() else { continue };
+                    let Some(target) = r.env.as_deref() else { continue };
+                    // Its base, held, covers every key of it.
+                    if base.is_some_and(|(slug, _)| slug == target) {
+                        continue;
+                    }
+                    let Some((slug, id)) = gated.iter().find(|(slug, _)| slug == target) else { continue };
+                    let link = crate::gated_links::Link { from_env: env.id.clone(), from_path: row.path.clone(), from_key: row.key.clone(), to_env: id.clone(), to_path: r.path.clone(), to_key: r.key.clone() };
+                    match crate::gated_links::made_by(c, &link)? {
+                        Some(by) if !(previews && crate::envs::by_roll_previews(&by)) => {}
+                        _ if previews => reads.push((slug.clone(), id.clone(), r.path.clone(), Some(r.key.clone()))),
+                        _ => return Ok(None),
+                    }
+                }
+            }
+            Ok(Some(reads))
+        })?;
+        let Some(reads) = reads else { return Ok(true) };
+        if reads.is_empty() {
+            return Ok(false);
+        }
+        let kept: Vec<(String, String, String)> = self.db.read(|c| c.query("SELECT env_id, lasting, made_by FROM preview_reads WHERE project_id = ?", [project], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?))))?;
+        for (slug, id, path, key) in &reads {
+            let keys = key.clone().map(|k| vec![k]);
+            let held = kept.iter().filter(|(env, ..)| env == id).find_map(|(_, lasting, by)| {
+                serde_json::from_str::<Lasting>(lasting).ok().filter(|l| l.paths.len() == 1 && l.paths[0] == *path && l.keys == keys).map(|_| by)
+            });
+            match held {
+                Some(by) if self.registration_reaches(by, &[(Action::Reveal, Scope::at(project, slug, path))])? => {}
+                _ => return Ok(true),
+            }
+        }
+        Ok(false)
     }
 }
 

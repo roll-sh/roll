@@ -430,7 +430,7 @@ pub(crate) fn target(access: &Access, row: &Row, path: &str, params: &[(String, 
                 EnvFrom::Body(_) => body_env,
                 EnvFrom::None => None,
             };
-            Target::Create { product, project, environment }
+            Target::Create { product, project, environment, unprotected: row.makes_unprotected }
         }
         Tgt::Product | Tgt::AnyGrant => Target::Product { product },
     }
@@ -806,7 +806,7 @@ async fn decide(access: Arc<Access>, req: Request, next: Next) -> Response {
     );
     if as_user && !reachable {
         ctx.audit(None, None, None, "deny", None, StatusCode::FORBIDDEN);
-        return deny(StatusCode::FORBIDDEN, "operator_only", "a user's token reaches what their account does: roll code, agents, their projects (with their secrets and previews) and their search clusters".into(), json!({}));
+        return deny(StatusCode::FORBIDDEN, "operator_only", "a user's token reaches what their account does: roll code, agents, their projects (with their secrets, previews, databases and services) and their search clusters".into(), json!({}));
     }
     // A person's token acts within their session too (docs/members.md, "Evaluation"): their
     // memberships as they are now, so removing someone stops every token of theirs at once.
@@ -974,7 +974,7 @@ async fn judge(mut ctx: Ctx, req: Request, next: Next, j: Judge) -> Response {
         let carried = req.extensions().get::<roll_auth::RouteRules>().map(|r| r.access(row.route));
         if !matches!(carried, Some(roll_auth::Access::Public(_) | roll_auth::Access::Product(_) | roll_auth::Access::User(_))) {
             ctx.audit(None, None, None, "deny", None, StatusCode::FORBIDDEN);
-            return deny(StatusCode::FORBIDDEN, "operator_only", "a user's token reaches what their account does: roll code, agents, their projects (with their secrets and previews) and their search clusters".into(), json!({}));
+            return deny(StatusCode::FORBIDDEN, "operator_only", "a user's token reaches what their account does: roll code, agents, their projects (with their secrets, previews, databases and services) and their search clusters".into(), json!({}));
         }
     }
     // A person's time-boxed elevations do the work, and never decide for others (D16): a row
@@ -1035,8 +1035,8 @@ async fn judge(mut ctx: Ctx, req: Request, next: Next, j: Judge) -> Response {
     // A person's own call (a review of someone else's change request): their session decides it,
     // never a token, whoever holds it (their own, `roll login`'s, an agent's, a workload's), and
     // never a call through roll's MCP server, even on their session: an agent would be acting
-    // through the person's open session.
-    if let Some(only) = row.session_only.filter(|_| !session || parts.extensions.get::<McpCall>().is_some()) {
+    // through the person's open session (on a fleet's owner too, where the hop says so).
+    if let Some(only) = row.session_only.filter(|_| !session || roll_auth::mcp::through_mcp_server(&parts.extensions)) {
         ctx.audit(Some(row), None, None, "deny", None, StatusCode::FORBIDDEN);
         return deny(StatusCode::FORBIDDEN, "needs_session", format!("{} needs your signed-in session", only.what), json!({ "url": only.url(access.web_url(), &params) }));
     }
@@ -1986,11 +1986,14 @@ pub(crate) async fn copy_outcome(
     for (src, path) in sources {
         let (a, product, id, s2) = (access.clone(), row.product, id.clone(), src.clone());
         // A lookup that fails decides nothing in the request's favour.
-        let Ok(env) = tokio::task::spawn_blocking(move || a.resolvers.environment(product, &id, &s2)).await else {
+        let Ok((env, protected)) = tokio::task::spawn_blocking(move || (a.resolvers.environment(product, &id, &s2), a.resolvers.protected(product, &id, &s2))).await else {
             return Some((Outcome::Deny, src, path, None));
         };
         let mut from = r.clone();
         from.environment = Some(env.clone());
+        // The source's own protection, never the target's: a copy from a protected environment
+        // into one that isn't (a preview) is a reveal there. Unknown is protected.
+        from.protected = protected;
         // A source's folder as roll secrets spells it; one it would refuse decides nothing in the
         // request's favour (and is never asked about).
         if let Some(p) = path {

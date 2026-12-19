@@ -358,18 +358,30 @@ impl Code {
         self.db.repo_by_id(id)?.ok_or_else(|| Error::NotFound(format!("repository {id}")))
     }
 
+    /// A new repo. A GitHub source from an installation bound to the owner
+    /// (`github::bindings`) is imported by anyone with write on the owner's repos; otherwise
+    /// creating one is the owner's to manage.
     pub async fn create_repo(self: &Arc<Self>, caller: &Caller, input: &Value) -> Result<RepoRow> {
-        self.create_repo_with(caller, input, None).await
-    }
-
-    /// [`Code::create_repo`]; a GitHub source is checked with the authorization kept under
-    /// `signin` (a person's own owner: a bot's import their card approved, docs/code/bots.md
-    /// §4.6) instead of the target owner's, and for the admin too.
-    pub(crate) async fn create_repo_with(self: &Arc<Self>, caller: &Caller, input: &Value, signin: Option<&str>) -> Result<RepoRow> {
         let s = |k: &str| input.get(k).and_then(Value::as_str);
         let owner_name = s("owner").ok_or_else(|| Error::Invalid("owner is required".into()))?;
         let owner = self.owner_or_404(owner_name)?;
-        if !Self::owns(caller, &owner.id) {
+        let github_spec = match input.get("source") {
+            Some(Value::Object(o)) if o.contains_key("github") => Some(crate::github::spec(&o["github"])?),
+            _ => None,
+        };
+        // The installation's binding, read once: the owner's own, another's, or none.
+        let bound = match &github_spec {
+            Some(spec) => crate::github::bindings::bound_to(self, spec.installation_id)?,
+            None => None,
+        };
+        let bound_here = bound.as_deref() == Some(owner.id.as_str());
+        // A GitHub source is never an agent's or bot's own token's (a bot asks its person, §4.6),
+        // whoever its token names; the owner's bound installation is anyone's with write.
+        let may = match &github_spec {
+            Some(_) => crate::github::bindings::may_import(caller, &owner.id) && (bound_here || Self::owns(caller, &owner.id)),
+            None => Self::owns(caller, &owner.id),
+        };
+        if !may {
             return Err(if *caller == Caller::Anonymous { Error::Unauthorized } else { Error::Forbidden(format!("not allowed to create repositories for {}", owner.name)) });
         }
         let name = names::repo(s("name").unwrap_or("")).map_err(Error::Unprocessable)?;
@@ -393,15 +405,16 @@ impl Code {
                 None
             }
             Some(Value::Object(o)) if o.contains_key("github") => {
-                // Any installation's repositories could be imported with the admin token (see
-                // `api::github_installations`); anyone else only what their own GitHub
-                // authorization reaches (`github::people`).
-                let spec = crate::github::spec(&o["github"])?;
-                match signin {
-                    Some(person) if Self::manages(caller, &owner.id) => crate::github::people::check_reach(self, person, &spec).await?,
-                    Some(_) => return Err(Error::Forbidden(format!("not allowed to connect repositories for {}", owner.name))),
-                    None if *caller != Caller::Admin => crate::github::people::check_import(self, caller, &owner.id, &spec).await?,
-                    None => {}
+                // The owner's own installation: its token decides what's there (`prepare`). Another
+                // owner's: never through this one (the operator excepted). None bound: any
+                // installation's repositories with the admin token; anyone else only what their own
+                // GitHub authorization reaches (`github::people`, the fallback).
+                let spec = github_spec.clone().unwrap_or_else(|| unreachable!("a github source has a spec"));
+                match (&bound, caller) {
+                    _ if bound_here => {}
+                    (_, Caller::Admin) => {}
+                    (Some(_), _) => return Err(Error::Forbidden(format!("installation {} isn't connected to {}: connect GitHub in {}'s settings", spec.installation_id, owner.name, owner.name))),
+                    (None, _) => crate::github::people::check_import(self, caller, &owner.id, &spec).await?,
                 }
                 Some(crate::github::prepare(self, &spec).await?)
             }
@@ -836,6 +849,10 @@ impl Code {
         c.notices.extend(self.unstored_findings(&r, &c, &settings, false, &validity));
         c.notices.extend(crate::hosts::reviews::notices(self, &c));
         c.review = self.review_summary(&r, &c);
+        c.assignee = match &c.assignee_id {
+            Some(id) => crate::bots::ways::work_person(self.db.sql(), id, Some(&r.owner_id))?,
+            None => None,
+        };
         Ok(c)
     }
 
@@ -1148,6 +1165,20 @@ impl Code {
             Some(_) => return Err(Error::Invalid("draft must be true or false".into())),
         };
         let labels = patch.get("labels").filter(|v| !v.is_null()).map(|v| Self::labels(Some(v))).transpose()?;
+        // The person who answers for it (GitHub's assignee): someone who reads the repo, or nobody.
+        let assignee: Option<Option<String>> = match patch.get("assignee") {
+            None => None,
+            Some(Value::Null) => Some(None),
+            Some(Value::String(name)) => {
+                let name = name.trim().trim_start_matches('@');
+                let o = self.db.owner(name)?.filter(|o| o.kind == OwnerKind::User).ok_or_else(|| Error::Invalid(format!("assignee {name:?} isn't a person")))?;
+                if !self.person_caller(&o.id)?.is_some_and(|p| Code::can_read(&p, r)) {
+                    return Err(Error::Invalid(format!("@{} can't see {}", o.name, r.full_name())));
+                }
+                Some(Some(o.id))
+            }
+            Some(_) => return Err(Error::Invalid("assignee is a person's name, or null".into())),
+        };
         if labels.as_ref().is_some_and(|l| l.len() > 20) {
             return Err(Error::Invalid("labels: at most 20".into()));
         }
@@ -1168,7 +1199,19 @@ impl Code {
         {
             return Err(Error::Conflict(format!("change {} does another work item", c.number)));
         }
-        self.db.update_change_meta(&c.id, title.as_deref(), body.as_deref(), draft, labels.as_deref())?;
+        self.db.update_change_meta(&c.id, title.as_deref(), body.as_deref(), draft, labels.as_deref(), by)?;
+        if let Some(to) = assignee.filter(|a| *a != c.assignee_id) {
+            self.db.sql().write(|x| {
+                x.execute("UPDATE changes SET assignee = ?, updated_at = ? WHERE id = ?", code_sql::params![to, crate::db::now(), c.id])?;
+                // Given it by someone else: their inbox says so.
+                if let (Some(to), Some(by)) = (&to, by)
+                    && to != by
+                {
+                    crate::inbox::put(x, to, "assigned", "change", &c.id, &r.id, by, None)?;
+                }
+                Ok::<_, Error>(())
+            })?;
+        }
         if draft == Some(true) && c.state == ChangeState::Queued {
             self.queued_change_moved(r, c, false)?;
             self.db.set_change_state(&c.id, ChangeState::Open, None, None)?;
@@ -1433,7 +1476,11 @@ impl Code {
                 self.emit_work(&self.work_view(wi)?);
             }
         }
-        self.close_referenced(&c, by)
+        // It landed: an issue it couldn't close says so in the log, never as the landing's error.
+        if let Err(e) = self.close_referenced(&c, by) {
+            tracing::warn!(change = %c.id, error = %e, "closing the issues a landed change names");
+        }
+        Ok(())
     }
 
     pub fn report_check(&self, c: &Change, input: &Value) -> Result<Change> {
@@ -1839,6 +1886,12 @@ fn meta_events(was: &Change, now: &Change) -> Vec<(&'static str, Value)> {
     }
     for l in was.labels.iter().filter(|l| !now.labels.contains(l)) {
         out.push(("unlabeled", json!({ "label": l })));
+    }
+    if was.assignee_id != now.assignee_id {
+        match &now.assignee {
+            Some(p) => out.push(("assigned", json!({ "to": p.name }))),
+            None => out.push(("unassigned", json!({ "from": was.assignee.as_ref().map(|p| p.name.clone()) }))),
+        }
     }
     out
 }

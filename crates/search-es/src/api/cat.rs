@@ -337,7 +337,6 @@ pub fn render(ctx: &Ctx, t: &Table, accept: Option<&MediaType>) -> EsResult<(Str
     let headers = display_headers(t, ctx);
     let order = row_order(t, ctx)?;
     if let Some(ty) = structured {
-        let ty = if ty == XContentType::Smile { XContentType::Json } else { ty };
         let mut rows = Vec::with_capacity(order.len());
         for &r in &order {
             let mut m = Map::new();

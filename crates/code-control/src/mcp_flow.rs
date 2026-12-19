@@ -532,7 +532,11 @@ impl Reads {
             return true;
         }
         let seen = self.0.lock().unwrap_or_else(|e| e.into_inner());
-        seen.is_empty() || seen.iter().any(|p| !public(repo_of(code, p)))
+        // A call's requests mostly name one repo: each is read once.
+        let mut ids: Vec<Option<String>> = seen.iter().map(|p| code.repo_named_by(p)).collect();
+        ids.sort();
+        ids.dedup();
+        ids.is_empty() || ids.into_iter().any(|id| !public(id.and_then(|id| code.db.repo_by_id(&id).ok().flatten())))
     }
 }
 
@@ -579,44 +583,84 @@ const LISTS: &[(&str, &[&str], Row)] = &[
 ];
 
 /// Whether every row under `keys` of `answer` is public (failing closed: an answer or a key that
-/// isn't what the tool answers, or a row whose repo can't be told, isn't).
+/// isn't what the tool answers, or a row whose repo can't be told, isn't). Every repo id the rows
+/// name is read in one query, and each repo at most once.
 fn rows_public(code: &Code, answer: &Value, keys: &[&str], row: Row) -> bool {
     let Some(answer) = answer.as_object() else { return false };
     let rows = |k: &str| answer.get(k).and_then(Value::as_array).map(Vec::as_slice).unwrap_or_default();
     // An agent's thread names its project, and a request its thread.
     let project = |id: &Value| rows("projects").iter().find(|p| p["id"] == *id).map(|p| &p["repo"]);
     let thread = |id: &Value| rows("threads").iter().find(|t| t["id"] == *id).and_then(|t| project(&t["project"]));
+    let ids: Vec<String> = keys
+        .iter()
+        .flat_map(|k| rows(k))
+        .filter_map(|r| match row {
+            Row::Repo => r["id"].as_str(),
+            Row::Of => r["repo_id"].as_str(),
+            Row::Bot | Row::Agent => None,
+        })
+        .map(str::to_string)
+        .collect();
+    let known = Known::new(code, ids);
     keys.iter().all(|k| match answer.get(*k) {
         None | Some(Value::Null) => true,
         Some(Value::Array(list)) => list.iter().all(|r| match (row, *k) {
-            (Row::Repo, _) => repo_public(code, &r["id"]),
+            (Row::Repo, _) => known.public(&r["id"]),
             (Row::Bot, _) => r["visibility"] == "public",
-            (Row::Agent, "projects") => repo_public(code, &r["repo"]),
-            (Row::Agent, "threads") => project(&r["project"]).is_some_and(|p| repo_public(code, p)),
-            (Row::Agent, _) => thread(&r["thread"]).is_some_and(|p| repo_public(code, p)),
-            (Row::Of, _) => repo_public(code, r.get("repo_id").filter(|v| v.is_string()).unwrap_or(&r["repo"])),
+            (Row::Agent, "projects") => known.public(&r["repo"]),
+            (Row::Agent, "threads") => project(&r["project"]).is_some_and(|p| known.public(p)),
+            (Row::Agent, _) => thread(&r["thread"]).is_some_and(|p| known.public(p)),
+            (Row::Of, _) => known.public(r.get("repo_id").filter(|v| v.is_string()).unwrap_or(&r["repo"])),
         }),
         Some(_) => false,
     })
 }
 
-/// Whether a repo an answer names (an id, `owner/name`, or `{id}`, `{full_name}`, `{owner, repo}`)
-/// is public; anything else isn't.
-fn repo_public(code: &Code, r: &Value) -> bool {
-    let by_name = |full: &str| full.split_once('/').and_then(|(o, n)| code.find_repo(o, n).ok());
-    let by_id = |id: &str| code.db.repo_by_id(id).ok().flatten();
-    let found = match r {
-        Value::String(s) if s.contains('/') => by_name(s),
-        Value::String(s) => by_id(s),
-        Value::Object(o) => match (o.get("id").and_then(Value::as_str), o.get("full_name").and_then(Value::as_str), o.get("owner").and_then(Value::as_str), o.get("repo").and_then(Value::as_str)) {
-            (Some(id), ..) => by_id(id),
-            (_, Some(full), ..) => by_name(full),
-            (_, _, Some(owner), Some(repo)) => by_name(&format!("{owner}/{repo}")),
+/// Repos' visibility for one answer: each repo looked up once (ids given up front in one query).
+struct Known<'a> {
+    code: &'a Code,
+    /// By id, and by `owner/name` as named: public or not, or `false` for no such repo.
+    seen: std::cell::RefCell<std::collections::HashMap<String, bool>>,
+}
+
+impl<'a> Known<'a> {
+    fn new(code: &'a Code, mut ids: Vec<String>) -> Known<'a> {
+        ids.sort();
+        ids.dedup();
+        let mut seen: std::collections::HashMap<String, bool> = ids.iter().map(|id| (id.clone(), false)).collect();
+        // A failed read leaves them unknown, each then read on its own.
+        match code.db.repos_by_ids(&ids) {
+            Ok(found) => seen.extend(found.iter().map(|r| (r.id.clone(), Code::is_public(r)))),
+            Err(_) => seen.clear(),
+        }
+        Known { code, seen: std::cell::RefCell::new(seen) }
+    }
+
+    /// Whether a repo an answer names (an id, `owner/name`, or `{id}`, `{full_name}`, `{owner,
+    /// repo}`) is public; anything else isn't.
+    fn public(&self, r: &Value) -> bool {
+        let named = match r {
+            Value::String(s) => Some(s.clone()),
+            Value::Object(o) => match (o.get("id").and_then(Value::as_str), o.get("full_name").and_then(Value::as_str), o.get("owner").and_then(Value::as_str), o.get("repo").and_then(Value::as_str)) {
+                (Some(id), ..) => Some(id.to_string()),
+                (_, Some(full), ..) => Some(full.to_string()),
+                (_, _, Some(owner), Some(repo)) => Some(format!("{owner}/{repo}")),
+                _ => None,
+            },
             _ => None,
-        },
-        _ => None,
-    };
-    found.is_some_and(|r| Code::is_public(&r))
+        };
+        let Some(named) = named else { return false };
+        if let Some(p) = self.seen.borrow().get(&named) {
+            return *p;
+        }
+        let found = match named.split_once('/') {
+            Some((o, n)) => self.code.find_repo(o, n).ok(),
+            None => self.code.db.repo_by_id(&named).ok().flatten(),
+        };
+        let p = found.is_some_and(|r| Code::is_public(&r));
+        self.seen.borrow_mut().insert(named, p);
+        p
+    }
 }
 
 /// What a request makes public, when its body does (`roll_auth::mcp::makes_public`, the rule

@@ -258,8 +258,8 @@ impl IntoResponse for Error {
         let mut answer = json!({ "error": self.to_string() });
         if let Error::ApprovalRequired(a) = &self {
             answer["code"] = json!(a.code);
-            if let Some(l) = &a.lasting {
-                answer["lasting"] = l.clone();
+            for (k, v) in &a.fields {
+                answer[k] = v.clone();
             }
         }
         (status, Json(answer)).into_response()
@@ -2343,10 +2343,14 @@ async fn visitors(AxState(e): S, Path(id): Path<String>) -> crate::Result<Json<V
     .map(Json)
 }
 
-async fn settings(AxState(e): S, Path(project): Path<String>) -> crate::Result<Json<crate::Settings>> {
+/// The project's rules, and its stable OAuth redirect URI (`oauth_redirect_uri`, roll's, not a
+/// rule: docs/previews.md, "OAuth callbacks").
+async fn settings(AxState(e): S, Path(project): Path<String>) -> crate::Result<Json<Value>> {
     blocking(e, move |e| {
         e.workspace_project(&project)?;
-        e.store.settings(&project)
+        let mut v = serde_json::to_value(e.store.settings(&project)?).expect("settings serialize");
+        v["oauth_redirect_uri"] = json!(e.oauth_redirect_uri(&project));
+        Ok(v)
     })
     .await
     .map(Json)
@@ -2407,6 +2411,10 @@ async fn seed_base(AxState(e): S, Path(project): Path<String>) -> crate::Result<
 /// named a check rule by its old name under `github` as well as under `checks` (which is kept).
 async fn put_settings(AxState(e): S, Path(project): Path<String>, ext: axum::http::Extensions, b: Bytes) -> crate::Result<Json<Value>> {
     let mut patch: Value = body(&b)?;
+    // roll's own, answered beside the rules: a form that sends it back changes nothing.
+    if let Some(o) = patch.as_object_mut() {
+        o.remove("oauth_redirect_uri");
+    }
     let warnings = crate::settings::upgrade(&mut patch);
     let (p, check) = (project.clone(), patch.clone());
     let (old, new) = blocking(e.clone(), move |e| {
@@ -2462,21 +2470,20 @@ async fn put_settings(AxState(e): S, Path(project): Path<String>, ext: axum::htt
             return Err(Error::Forbidden(format!("{scope}: {name}: naming {env}'s keys needs reveal on {env} in roll secrets")));
         }
     }
-    // What the rules let trusted previews read of an environment that asks for approved reveals
-    // is lasting access: an approval for exactly that, used and recorded in roll secrets first
-    // (docs/previews.md, "Secrets"). What they read before too asks nothing.
-    let waiting = e.keep_lasting(&who, &project, &old, &new)?;
-    if !waiting.is_empty() {
-        warnings.push(format!("secrets.allow_production: {} of these rules wait on a lasting approval in roll secrets (lasting_needed), so trusted previews resolve as untrusted until one is approved and the rules are saved again", waiting.len()));
-    }
     let by = who.principal();
-    let s = blocking(e.clone(), move |e| {
+    let oauth_uri = e.oauth_redirect_uri(&project);
+    let (s, waiting) = blocking(e.clone(), move |e| {
         // What's written is what was checked: rules another request changed since are its own.
         let current = e.store.settings(&project)?;
         if current != old {
             return Err(Error::Conflict("the project's preview rules changed while these were checked: try again".into()));
         }
         let s = current.patched(&patch)?;
+        // What the rules let trusted previews read of an environment that asks for approved
+        // reveals is lasting access: an approval for exactly that, used and recorded in roll
+        // secrets just before the rules are saved (docs/previews.md, "Secrets"), so a save refused
+        // above spends none. What they read before too asks nothing.
+        let waiting = e.keep_lasting(&crate::ports::Asker::of(&ext), &project, &current, &s)?;
         let s = e.store.put_settings(&project, &s)?;
         // What its previews read of roll secrets changed (a base moved, production allowed or
         // not, an approver's "Turn off" among them): said in each one's activity, with who.
@@ -2493,11 +2500,15 @@ async fn put_settings(AxState(e): S, Path(project): Path<String>, ext: axum::htt
         // Every preview of the project converges on the new rules (modes, masks, variables,
         // access): nothing waits for its next push.
         e.reconverge(&project)?;
-        Ok(s)
+        Ok((s, waiting))
     })
     .await?;
     e.kick();
+    if !waiting.is_empty() {
+        warnings.push(format!("secrets.allow_production: {} of these rules wait on a lasting approval in roll secrets (lasting_needed), so trusted previews resolve as untrusted until one is approved and the rules are saved again", waiting.len()));
+    }
     let mut answer = serde_json::to_value(&s).expect("settings serialize");
+    answer["oauth_redirect_uri"] = json!(oauth_uri);
     if !warnings.is_empty() {
         answer["warnings"] = json!(warnings);
     }

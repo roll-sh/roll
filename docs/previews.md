@@ -1885,6 +1885,63 @@ has a URL. roll does the same for `roll.toml` services, without writing anything
   the suggestion's "Add this to roll.toml". `a_preview_with_no_services_says_so`,
   `a_repo_without_a_preview_section_gets_one_suggested`.
 
+### OAuth callbacks
+
+Sign in with Google (or GitHub, Microsoft, Auth0, any OAuth 2 or OIDC provider) works in a
+preview without registering each preview's host with the provider. A provider allows only a
+fixed list of redirect URIs (a GitHub OAuth app allows one), and a preview's host changes with
+every change. Vercel's users get around it with Auth.js's `redirectProxyUrl`; roll does it for
+every app, which only has to read one variable.
+
+- **One callback per project.** Each project has a stable redirect URI on roll's preview domain:
+  `<scheme>://oauth--<project id>.<domain>/_roll/oauth/callback` (the project's id as a host
+  label, `prj_ab12` as `prj-ab12`). Register it once with the provider. The project's preview
+  rules in the dashboard show it with a copy button, and `GET`/`PUT …/settings` answer it as
+  `oauth_redirect_uri` (roll's, not a rule: sent back, it's ignored). Its label holds `--`, which
+  no preview's host can (a host label is made by `label_part`, which never makes two dashes in a
+  row), and it's made from roll's id for the project, never from a name a tenant picks.
+- **`ROLL_OAUTH_REDIRECT_URI`.** Every web service of a trusted preview on roll's runtime gets it,
+  as it gets the other `ROLL_*` variables. The app uses it as the `redirect_uri` of its authorize
+  request and again in its token exchange, so the two match. A fork's preview never gets it (a
+  `roll.toml` that sets it has it removed), nor does a worker or a run on a copy of the data.
+- **On the way out.** When a trusted preview's service answers any request with a redirect (3xx)
+  whose `Location` is an authorize URL with one `redirect_uri` equal to the project's callback
+  (its host and path; any port), roll's proxy swaps its `state` for roll's own: `roll1.` and the
+  base64url JSON of the preview, its project, the service, the app's `state` (none when it sent
+  none), an expiry 10 minutes on and the app's callback path, then a base64url HMAC-SHA256 of it
+  under the store's key (the one screenshot links use, sealed with `ROLL_SECRET_KEY`, the same on
+  every node; through `roll_crypto`). Nothing else in the answer changes. A `Location` naming any
+  other `redirect_uri`, a relative one, a fork's preview's redirects, or a state that's already
+  roll's pass as they came.
+- **The callback.** A `GET` of `/_roll/oauth/callback` on the project's callback host checks the
+  state's MAC, then its expiry, that the host is its project's, and that its preview still exists,
+  is that project's and runs trusted code now (whatever it ran when the state was signed: a fork's
+  never takes a sign-in, approved or not). Then it answers 302 to the preview's own service
+  (its URL read from the store by the signed preview id and service, never from the request: an
+  earlier push's URL for an earlier push's sign-in), at the app's callback path, with the
+  provider's query as it came except `state`, which is the app's again. `Cache-Control: no-store`
+  and `Referrer-Policy: no-referrer`, since the provider's code is in the URL. Anything that fails
+  a check gets a plain 400 page saying why, never a `Location`; a `POST` (a provider's
+  `response_mode=form_post`) is a 400 too, saying to ask for `query`; any other path there is the
+  404 of a host that names nothing.
+- **The app's callback path.** The authorize URL names roll's callback, so it can't say where the
+  app takes the answer. The project's rules do: `oauth_callback_path` (a path on the preview's own
+  host: no query, `#`, `%`, `\`, `..` or `//`; 200 characters at most), `/api/auth/callback/google`
+  (Auth.js's) when unset. It's read when the state is signed and carried in it.
+- **In the app.** Set the OAuth library's redirect URI option to it, which it sends in the
+  authorize request and the token exchange alike: Auth.js's `redirectProxyUrl`, Passport's
+  `callbackURL`, arctic's `redirectURI`. Outside a preview the variable is unset, and the app's
+  usual one applies.
+- **Not yet.** One callback path per project, so an app with several providers on paths of their
+  own (`/api/auth/callback/github` beside Google's) gets only the one the rule names. Only a
+  service's own redirect is wrapped: an authorize URL a page builds in the browser (a single-page
+  app's `window.location`) isn't, and neither is a roll apps service's (roll apps' ingress serves
+  those, not previews' proxy). The callback is on roll's preview domain only, so a project with
+  its own preview domain registers roll's.
+
+`an_oauth_answer_comes_back_to_the_trusted_preview_that_asked`,
+`only_a_trusted_previews_services_get_the_projects_oauth_callback`.
+
 ## Git URL services on roll apps
 
 A roll apps service built from a Git URL (roll apps' `Source::Git`, public or with a private
@@ -2009,18 +2066,28 @@ default) with the project's `env` overrides and the branched resources' URLs on 
   reference, while it's on) needs the saver's reveal there and a lasting approval for exactly it
   (none for whoever waits on no one there: the operator, an admin's session).
   Without one the save answers 403 with roll secrets' code (`lasting_approval_required`, with the
-  `lasting` to ask with; `step_up_required`; `reveal_approval_required` through roll's MCP server,
+  `lasting` and `project` to ask with, which the rules form offers as Ask and `roll preview
+  settings` prints as the `roll secrets reveal-requests open --lasting` line; `step_up_required`; `reveal_approval_required` through roll's MCP server,
   which never uses a person's approval). A save that leaves those rules as they were asks nothing
   (the form sends every rule back), but uses an approval that's waiting for one with none kept;
-  those still without one come back in `lasting_needed`, with a warning. What the save passed is recorded
-  in roll secrets (previews' rules are in a database of its own, so it's recorded first and the
-  rules saved after: a save that then fails leaves a record no rule reads by, which opens nothing
-  and is dropped by the next save), and listed in the environment's "Reads as people", whose
-  "Turn off" turns `allow_production` off. A trusted preview asks roll secrets at every start and
-  wake (never cached) whether each such rule still has its approval and its maker may still
-  reveal there; if one hasn't (rules saved before this was asked, the record dropped, the
-  saver's reveal gone), the preview resolves as untrusted, its environment made untrusted
-  too, and its activity says why once. A preview's own variable never names the keys of an
+  those still without one (or whose saver may not reveal there) come back in `lasting_needed`,
+  with a warning and, in the form, Ask. What the save passed is recorded in roll secrets, its
+  approvals used in that same write, just before the rules are saved and after previews checked
+  that nobody changed them meanwhile, so a refused save spends none (previews' rules are in a
+  database of its own: a save that then fails leaves a record no rule reads by, which opens
+  nothing and is dropped by the next save), and listed in the environment's "Reads as people",
+  whose "Turn off" turns `allow_production` off. Whether each such rule still has its approval
+  and its maker may still reveal there (rules saved before this was asked, the record dropped,
+  the saver's reveal gone) is asked twice, never cached. previews asks at every start and at each
+  converge (a wake from roll apps' kept template doesn't converge first); if one hasn't, the
+  preview resolves as untrusted, its environment made untrusted too, and its activity says why
+  once. roll secrets asks at every read of the preview's environment (one it ensured, labelled
+  `preview`, made trusted): a base or a rule's reference into an environment that asks, with no
+  record that still holds for that folder and key, reads as an untrusted environment would, at
+  once, whatever previews last decided (a reference a person wrote there under their own lasting
+  approval is held by its own record). The `preview` label is previews' alone: roll secrets
+  refuses anyone else setting or removing it, and an environment without it reads its base only
+  by a `base` record (docs/secrets.md, "Bases"), which previews' own never have. A preview's own variable never names the keys of an
   environment that asks (other than the base): only the rules hold a lasting approval, so setting
   one is 403, saying to put it in the rules, and one stored before resolves its preview as
   untrusted the same way. A save that changes `secrets.base` or `allow_production` (an approver's
@@ -2901,9 +2968,13 @@ rotation"), `unopened` how many no key here opens.
     brings nothing down. A child naming a table it has no foreign key to fails the branch.
   - The rows are chosen on the parent (the branch the structure came from, never another) in one
     `REPEATABLE READ READ ONLY` transaction, so a row and what it references are read as of one
-    moment, by a login role made for this subset alone that holds only `pg_read_all_data` and
-    `BYPASSRLS` (row security would hide rows a kept row references), valid for an hour and
-    dropped after. A `where` (the project's rules: the operator's or a maintainer's, never the
+    moment, by a login role made for this subset alone that is only a member of `roll_reader`
+    (`SELECT` on what the app's own roles own: [permissions.md](permissions.md), "Postgres SQL";
+    never `pg_read_all_data`, which reads the catalogs' credentials) and holds `BYPASSRLS` (row
+    security would hide rows a kept row references), checked to hold no predefined role, valid
+    for an hour and dropped after. It holds no owner's rights, so a rule can't end the app's
+    sessions. What a superuser still owns in the app's schemas it reads too, rows only (a table,
+    a materialized view, a sequence; never a view, whose query would run as the superuser). A `where` (the project's rules: the operator's or a maintainer's, never the
     change's) runs as that role: a function of the app's it calls, `RESET ROLE` or not, has
     that role's rights and writes nothing. Names other than the table's columns go in full
     (`public.f(id)`): only the catalog's resolve. The transaction holds the parent's oldest
@@ -3000,7 +3071,7 @@ rotation"), `unopened` how many no key here opens.
     roll's own superuser SQL (`pg_class.reltuples`, or the activity statistics' live rows for a
     table never analyzed; a key's first column's `n_distinct` and `null_frac`; whether an index
     leads with a key's columns). A `where` is only planned (`EXPLAIN`, its plan's rows), as a
-    reading role made for the estimate as a subset's is (only `pg_read_all_data`, its statements
+    reading role made for the estimate as a subset's is (only `roll_reader`, its statements
     5 s at most, dropped after); one that can't be planned in time is counted whole and named,
     with its SQLSTATE. The saved `relations` are keys to it as to the subset, read from the same
     catalog the same way (whether an index leads with the referencing columns, their first one's
@@ -7082,7 +7153,7 @@ every route rolld serves under `/v1/previews` with one.
 | `GET /v1/previews/{id}/errors/count?minutes=` | | `{minutes, count}`: how many errors those groups hold. Nothing in them leaves, so nothing is masked and no values are read. Kept as long. A row of the Previews tab shows the last hour's once it's on screen, three rows at a time |
 | `GET /v1/previews/{id}/activity` | | `Activity[]`, newest first |
 | `GET /v1/previews/{id}/visitors` | | `[{who, last_at}]`: the last 8 people signed in to roll who opened it (`access: "team"`), by their handle, latest first; `last_at` is as of their session's last 5-minute recheck. Share links and the CI bypass aren't people and aren't listed |
-| `GET /v1/previews/projects/{project}/settings` | | `Settings`; `replay_login.body` with every value that isn't a `$NAME` or a `roll://` reference as `"***"`, and `checks.login.steps` with every typed text that isn't a `$NAME` as `"***"`, for every caller |
+| `GET /v1/previews/projects/{project}/settings` | | `Settings` and `oauth_redirect_uri` (the project's stable OAuth callback, "OAuth callbacks"; also in the `PUT`'s answer, and ignored in its body); `replay_login.body` with every value that isn't a `$NAME` or a `roll://` reference as `"***"`, and `checks.login.steps` with every typed text that isn't a `$NAME` as `"***"`, for every caller |
 | `PUT /v1/previews/projects/{project}/settings` | `Settings` (partial; a check rule's old name `github.<key>` is read as `checks.<key>`, "Checks") | `Settings`, always in today's shape (the check rules under `checks`), `replay_login.body` and `checks.login.steps` masked as the GET's, plus `warnings: string[]` when the patch named a check rule both ways (`checks`'s is kept). A `"***"` typed by a step of `checks.login.steps` keeps what that selector's step typed before. 400 for a value that only looks like a reference (` roll://…`, `ROLL://…`) in `env`, `env_for` or `replay_login.body`, for a `"***"` in `replay_login.body`, for a `"***"` in `checks.login.steps` on a selector that typed no value before, for a pasted value with no `ROLL_SECRET_KEY`, and for a rule the runtime can't keep, naming it and why (`egress: "roll"` where no network can be closed, `visual_review: "required"` where no browser runs: "What a runtime can keep"; `egress_forks: "roll"` there is a `warnings` line instead: an approved fork's preview doesn't start); 403 for a new or changed reference to an environment without the caller's reveal on its folder (`replay_login.body`'s: the base's too); 403 with roll secrets' `code` (`lasting_approval_required` with its `lasting`, `step_up_required`, `reveal_approval_required`) for a rule trusted previews now read in an environment whose reveals wait on approval, without its lasting approval ("Secrets"); `lasting_needed: Lasting[]` (with a `warnings` line) for such rules saved before that still wait on one |
 | `GET /v1/previews/projects/{project}/mask-suggestions` | | `{suggestions: [{resource, path, rule, why, carries}], unread: [{resource, why}]}`: columns of the project's Postgres, NoSQL and search resources (whatever their rule) that look like people's data and have no mask yet, with a rule their type and constraints take ("Masked columns", Suggestions), and the columns the rule is carried to (`carries`: the foreign keys that reference a key); `resource` is `masking`'s key (`postgres:<ref>`). At most 2,000 columns read per resource, each for at most 10 s; one asleep (not woken), not read in time, unreadable or with more columns is in `unread`. As the settings are: the operator and whoever sees the project; a scoped token only sees resources its grant lets it read |
 | `GET /v1/previews/projects/{project}/suggest` | | `{repos: [{repo, toml, why, base?}], why}`: for each repo the project stands for, the `[preview]` roll suggests from its default branch's files (roll apps' detector; nothing is run), `toml` `null` with `why` when nothing was detected, its `roll.toml` has a `[preview]` already, doesn't parse, or it builds from its own Dockerfile; `base` the head it read, where the change that adds it goes ("A repo without `[preview]`"). Top-level `why` when there's none at all: the project's previews run its roll apps services (`repos` empty), or it has no repo. Never a repo's own file. Read, as the settings are (roll MCP's `previews_suggest`) |
@@ -7240,6 +7311,7 @@ type Settings = {
   note_mail: boolean;                 // mail about notes: a new one to the change's author, a reply to its thread, a resolve to the note's author, either to whom it mentions (true)
   flags?: {name: string; options: string[]}[]; // feature flags a reviewer sets for their own view from that button's toolbar (x-roll-flags)
   oidc_audiences?: string[];          // clouds a trusted preview's own services may have roll's OIDC token for (ROLL_OIDC_URL), at most 5
+  oauth_callback_path?: string;       // where the app takes an OAuth provider's answer on its own host after roll's callback hands it on ("/api/auth/callback/google"; "OAuth callbacks")
   bypass_issuers?: { issuer: string; audience?: string /* "roll-previews" */; subject?: string; claims?: Record<string, string> }[]; // CI's OIDC tokens (x-roll-preview-oidc) that open the project's private previews, as the bypass secret does, verified by roll-oidc; at most 5; subject: the token's sub or a pattern of it, naming one tenant of a shared issuer, left out only for GitHub's (https://token.actions.githubusercontent.com): the preview's own repo's mirror; never a fork's preview
   egress: "open" | "roll";            // what its services' code may reach: anything ("open"), or only roll's products on a network with no route out (see "Egress")
   egress_hosts?: string[];            // with "roll" (or egress_forks "roll", for forks): hosts outside roll still reachable through its egress proxy (api.stripe.com, *.sentry.io; at most 20)
@@ -8781,6 +8853,12 @@ as a Docker image or, with `build_keeps = "tree"`, the fleet's files, and starte
 preview of the repo's own code at that revision; a changed variable builds again, a fork's
 preview never shares, and it's swept and capped once, as its project's ("Builds shared across
 previews").
+Then sign in with Google in a preview: each project has one stable OAuth callback on roll's
+preview domain (`oauth--<project>`), registered once with the provider and shown in its preview
+rules; a trusted preview's services get it as `ROLL_OAUTH_REDIRECT_URI`, roll's proxy signs the
+`state` of their redirects to an authorize URL naming it, and the callback hands the provider's
+answer on to that preview's own host, checking the MAC, the expiry, the project and that the
+preview is still trusted; never a fork's ("OAuth callbacks").
 
 1. **A wake on the fleet in seconds**: Fargate has no pause, so every visit after `sleep_after` is a
    cold task start. Measured first, then a change's services kept up through a working window after
@@ -8799,10 +8877,7 @@ previews").
 5. **A Dockerfile on the fleet**: a `dockerfile` service built on an isolated builder off the node,
    under the same `dockerfile_ok` rules, into a registry of the project's own, then run as its task
    (Render and Railway build a repo's Dockerfile for every pull request).
-6. **Sign in with Google in a preview**: one stable callback host per project, registered once with
-    the provider, hands an OAuth callback to the preview a signed `state` names; trusted previews
-    only, never a fork's.
-7. **What coverage can't yet pick by** ("Flows picked by what a change's code reaches"). Each is
+6. **What coverage can't yet pick by** ("Flows picked by what a change's code reaches"). Each is
    left out because roll can't do it soundly today, so those pushes replay:
     - the server's code. Node's own `NODE_V8_COVERAGE` on main's flows' copies would say what the
       server ran per run, but three things are missing: the copy's process must write it at the

@@ -1429,6 +1429,29 @@ async fn a_previews_service_gets_roll_s_word_for_a_named_cloud_only() {
     assert_eq!(issuer.0.lock().unwrap().len(), 2, "a minute's token answered again, not signed again");
 }
 
+/// Sign in with Google in a preview (docs/previews.md, "OAuth callbacks"): a trusted preview's
+/// services get the project's stable callback as `ROLL_OAUTH_REDIRECT_URI`, the one the project's
+/// settings show to register with the provider; a fork's never do.
+#[tokio::test]
+async fn only_a_trusted_previews_services_get_the_projects_oauth_callback() {
+    use roll_previews::ports::EnvSource;
+    use tower::ServiceExt;
+    let e = env(json!({ "enabled": true }));
+    e.code.open(change("chg_oa", 10));
+    e.engine.pass().await.unwrap();
+    let p = e.engine.store.row_by_change("chg_oa").unwrap().unwrap();
+    let web = e.engine.store.services(&p.id).unwrap()[0].name.clone();
+    let given = || async { EnvSource::env(e.engine.as_ref(), &p.id, &web).await.unwrap().1.into_iter().find(|(k, _)| k == "ROLL_OAUTH_REDIRECT_URI").map(|(_, v)| v) };
+    let uri = given().await.expect("a trusted preview's services get it");
+    assert_eq!(uri, format!("http://oauth--{}.preview.test/_roll/oauth/callback", roll_previews::label_part(&p.project_id, 56)));
+    let req = axum::http::Request::builder().uri(format!("/v1/previews/projects/{}/settings", p.project_id)).body(axum::body::Body::empty()).unwrap();
+    let resp = roll_previews::api::router(e.engine.clone()).oneshot(req).await.unwrap();
+    let settings: serde_json::Value = serde_json::from_slice(&axum::body::to_bytes(resp.into_body(), 1 << 20).await.unwrap()).unwrap();
+    assert_eq!(settings["oauth_redirect_uri"], json!(uri), "the one the settings show");
+    e.engine.store.update(&p.id, |r| r.trusted = false).unwrap();
+    assert_eq!(given().await, None, "a fork's preview never gets it");
+}
+
 /// A look at a data branch from the sheet (Neon's Tables): a ready Postgres branch's tables and a
 /// table's rows, through the product as the branch's own role; a kind with no way to show it yet
 /// is a 409, and a data branch the preview doesn't have a 404.
@@ -2869,7 +2892,7 @@ async fn allowing_production_where_reveals_wait_on_approval_needs_a_lasting_appr
             for r in asked.iter().filter(|r| r.env == "production") {
                 if !self.approved.swap(false, Ordering::SeqCst) {
                     let lasting = json!({ "registration": "preview", "name": r.rule, "environment": r.env, "paths": [r.folder], "to": "every trusted preview of the project" });
-                    return Err(roll_previews::Error::ApprovalRequired(Box::new(roll_previews::ports::Approval { code: "lasting_approval_required", why: "ask for it".into(), lasting: Some(lasting) })));
+                    return Err(roll_previews::Error::ApprovalRequired(Box::new(roll_previews::ports::Approval { code: "lasting_approval_required", why: "ask for it".into(), fields: [("lasting".to_string(), lasting)].into_iter().collect() })));
                 }
                 self.held.lock().push(r.rule.clone());
             }

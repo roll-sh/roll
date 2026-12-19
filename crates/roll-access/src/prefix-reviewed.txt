@@ -121,6 +121,7 @@ POST /v1/code/changes/{id}/checks
 POST /v1/code/changes/{id}/close
 POST /v1/code/changes/{id}/reopen
 POST /v1/code/changes/{id}/update
+POST /v1/code/changes/{id}/revert
 DELETE /v1/code/changes/{id}/auto-land
 DELETE /v1/code/changes/{id}/enqueue
 DELETE /v1/code/changes/{id}/preview

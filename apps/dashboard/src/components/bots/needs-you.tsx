@@ -18,6 +18,8 @@ import { BotsCrumb, ShrinkButton } from "./expanded";
 import { useNow } from "./clock";
 import { DenialNote, RequestChoices, RequestWords, RequestWordsBox, useAnswer } from "./request-answer";
 
+/** Each kind's label. A bot's GitHub import is an `approval` (docs/code/bots.md §4.6): an owner's
+ * one GitHub connection needs no card of its own in anyone's chat. */
 const KIND: Record<RequestKind, string> = {
   question: "Question",
   approval: "Approval",
@@ -27,7 +29,6 @@ const KIND: Record<RequestKind, string> = {
   credential: "Whose plan",
   review_ready: "Ready for review",
   blocked: "Blocked",
-  github: "GitHub",
 };
 
 /** What happens at the deadline (`on_deadline`: `expire`, or an option's id, with or without `default:`). */
