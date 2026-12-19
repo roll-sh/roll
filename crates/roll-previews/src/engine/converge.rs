@@ -302,9 +302,18 @@ impl Engine {
     /// taken at its head, and its activity says what that leaves out, once.
     /// `closed`: a browser runs here, as a task of its own with the internet, which never loads
     /// the pages of code held to roll's products.
+    /// A fork's preview there under `egress_forks: "roll"`, when the project's own previews are
+    /// compared: a required review still holds its change (the project's rule, never its
+    /// author's runtime, lets go of one).
     fn say_no_browser(&self, r: &Row, can: &crate::ports::Can, closed: bool) {
-        let required = self.store.settings(&r.project_id).is_ok_and(|s| s.visual_review == crate::settings::VisualReviewRule::Required);
-        let held = if required { "; visual_review: \"required\" holds no change here" } else { "" };
+        let s = self.store.settings(&r.project_id).ok();
+        let required = s.as_ref().is_some_and(|s| s.visual_review == crate::settings::VisualReviewRule::Required);
+        let holds = s.as_ref().is_some_and(|s| s.browser_for(can, true));
+        let held = match (required, holds) {
+            (false, _) => "",
+            (true, false) => "; visual_review: \"required\" holds no change here",
+            (true, true) => "; visual_review: \"required\" still holds this change, as the project's own previews are compared: with egress_forks \"open\" its pages are taken, or an admin's bypass lands it",
+        };
         let why = match closed {
             true => format!("its code is held to roll's products, and this server's runtime ({}) runs its browser as a task of its own, with the internet", can.runtime),
             false => format!("this server's runtime ({}) runs no browser beside a preview", can.runtime),
@@ -530,6 +539,13 @@ impl Engine {
             let can = self.apps.can(&r.project_id).await.map_err(|e| anyhow::anyhow!("reading what this server's runtime can keep: {e:#}"))?;
             if let Some(why) = s.unkept_at_start(r.trusted, &can) {
                 return self.refuse_unkept(r, &why).await;
+            }
+            if !can.closed_products {
+                let project = self.workspace.get(roll_workspace::Scope::All, &r.project_id)?;
+                let kinds: Vec<Kind> = data_wanted(&project, &s, r.trusted).into_iter().map(|(k, _, _)| k).collect();
+                if let Some(why) = s.unkept_products(r.trusted, &can, &kinds) {
+                    return self.refuse_unkept(r, &why).await;
+                }
             }
         }
         if self.store.runtime_fact::<String>(&r.id, UNKEPT)?.is_some() {
@@ -2772,13 +2788,15 @@ impl Engine {
         let _ = self.refresh_voice(&row);
         // Up at a head: the people named to sign off are asked there, before it's said.
         self.ask_sign_off(&row, &s).await;
-        let trusted = row.trusted;
         if let Ok(mut p) = self.store.view(row) {
             // A review kept from where a browser ran (the deployment's runtime changed since) is
-            // required of no change where none runs now: no new head could be compared.
+            // required of no change where none runs now: no new head could be compared. Where the
+            // project's own previews are compared it still is of a fork's that isn't (its code
+            // held to roll's products, which a browser task never loads): the project's rule
+            // holds it, as `rules_held` tells roll code, never where its author's code runs.
             if p.visual_review.as_ref().is_some_and(|v| v.required)
                 && let Ok(can) = self.apps.can(&p.project).await
-                && !s.browser_for(&can, trusted)
+                && !s.browser_for(&can, true)
                 && let Some(v) = p.visual_review.as_mut()
             {
                 v.required = false;

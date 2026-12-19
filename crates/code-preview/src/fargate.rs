@@ -162,8 +162,12 @@ const SHARED: &str = "shared.builds";
 /// The tag a closed job's task carries ([`ClosedEgress`]): its network's name, which roll's
 /// egress proxy reads back from ECS by the task's address ([`Fargate::closed_at`]).
 pub const EGRESS_TAG: &str = "roll:egress";
-/// How long [`Fargate::closed_at`] trusts what it read of an address.
+/// How long [`Fargate::closed_at`] trusts what it read of an address. An address a stopped
+/// task let go of reaches another task only once that one has made its network interface and
+/// pulled its image, which takes longer than this.
 const CLOSED_SEEN_FOR: Duration = Duration::from_secs(10);
+/// How long [`Fargate::closed_at`] waits for ECS: past it the connection gets no list.
+const CLOSED_READ_WITHIN: Duration = Duration::from_secs(5);
 
 /// Where a job on a closed network runs (docs/previews.md, "Roll-only egress on the fleet"): the
 /// stack's closed subnets and security group, and roll's egress proxy, its only way out.
@@ -187,7 +191,7 @@ pub fn closed_image(c: &ClosedEgress, image: &str) -> Result<String, Couldnt> {
     let image = image.trim();
     // `[registry/]path[:tag][@digest]`: a first part that has a `.` or `:`, or is `localhost`,
     // names a registry; Docker Hub's otherwise, its single names under `library/`.
-    let (registry, path) = match image.split_once('/') {
+    let (registry, mut path) = match image.split_once('/') {
         Some((first, rest)) if first.contains(['.', ':']) || first == "localhost" => (first.to_ascii_lowercase(), rest.to_string()),
         Some(_) => ("docker.io".to_string(), image.to_string()),
         None => ("docker.io".to_string(), format!("library/{image}")),
@@ -195,12 +199,23 @@ pub fn closed_image(c: &ClosedEgress, image: &str) -> Result<String, Couldnt> {
     if image.is_empty() || path.is_empty() {
         return Err(Couldnt::spec(About::Image, format!("{image:?} isn't an image")));
     }
+    // Docker Hub has three names, and its single names are under `library/` by any of them.
+    let hub = |r: &str| matches!(r, "docker.io" | "index.docker.io" | "registry-1.docker.io");
+    let registry = if hub(&registry) { "docker.io".to_string() } else { registry };
+    if registry == "docker.io" && !path.contains('/') {
+        path = format!("library/{path}");
+    }
+    // The mirror's own images: only those its pull-through rules made, never another of this
+    // account's repositories.
     if registry == c.mirror.to_ascii_lowercase() {
-        return Ok(image.to_string());
+        return match c.registries.iter().any(|(prefix, _)| path.strip_prefix(prefix.as_str()).is_some_and(|rest| rest.starts_with('/') && rest.len() > 1)) {
+            true => Ok(image.to_string()),
+            false => Err(Couldnt::spec(About::Image, format!("{image} is in roll's mirror outside what it mirrors, and a preview whose code is held to roll's products pulls only the mirror's copies of other registries' images"))),
+        };
     }
     let same = |up: &str| {
         let up = up.to_ascii_lowercase();
-        up == registry || (registry == "docker.io" && matches!(up.as_str(), "registry-1.docker.io" | "index.docker.io"))
+        up == registry || (registry == "docker.io" && hub(&up))
     };
     match c.registries.iter().find(|(_, up)| same(up)) {
         Some((prefix, _)) => Ok(format!("{}/{prefix}/{path}", c.mirror)),
@@ -494,6 +509,9 @@ struct Started {
     cache: Option<String>,
     /// A browser's task: where its results are put, which goes with its bundle.
     out: Option<ObjPath>,
+    /// A closed job's task ([`Prepared::closed`]): its network's name, and its address and when
+    /// it was last read RUNNING at it ([`Fargate::closed_at`]).
+    closed: Option<(String, Option<(IpAddr, Instant)>)>,
 }
 
 /// Which copy of a template a job runs from.
@@ -579,9 +597,13 @@ pub struct Fargate {
     template_browser: std::sync::atomic::AtomicBool,
     /// Whether the preview template has been read at all: until then what it says isn't known.
     template_read: std::sync::atomic::AtomicBool,
-    /// Closed tasks by address, as last read from ECS ([`Fargate::closed_at`]): the network's
-    /// name and when it was read.
-    closed_seen: tokio::sync::Mutex<HashMap<IpAddr, (Option<String>, Instant)>>,
+    /// Closed tasks other than this process's by address, as last read from ECS
+    /// ([`Fargate::closed_at`]): the task's ARN and network's name (none: no closed task there),
+    /// and when it was read.
+    closed_seen: Mutex<HashMap<IpAddr, (Option<(String, String)>, Instant)>>,
+    /// Held by the one reading ECS for [`Fargate::closed_at`]: an address it already knows
+    /// never waits for it.
+    closed_reading: tokio::sync::Mutex<()>,
 }
 
 /// A connection to a build's guard, a line at a time.
@@ -678,6 +700,7 @@ impl Fargate {
             template_browser: Default::default(),
             template_read: Default::default(),
             closed_seen: Default::default(),
+            closed_reading: Default::default(),
         });
         // What the preview template says of its `fetch` image, before the first start asks. One
         // that can't be read yet keeps no build until it can (every later read says again).
@@ -974,6 +997,8 @@ impl Fargate {
     }
 
     pub(crate) async fn stop_task(&self, arn: &str, reason: &str) {
+        // Its address is nobody's from now on, whatever ECS said of it a moment ago.
+        self.closed_seen.lock().retain(|_, (t, _)| t.as_ref().is_none_or(|(a, _)| a != arn));
         if let Err(e) = self.ecs.stop_task().cluster(&self.cfg.cluster).task(arn).reason(reason).send().await {
             warn!(task = arn, error = %e, "StopTask");
         }
@@ -1128,7 +1153,8 @@ impl Fargate {
         ];
         let group = format!("roll-{}", p.kind.as_str());
         let arn = self.launch(Launch { name, group: &group, task_def: &p.task_def, spot, cpu: p.cpu, memory: p.memory, disk_gib: None, containers, closed: p.closed.as_deref() }).await?;
-        self.started.lock().insert(name.to_string(), Started { arn: arn.clone(), bundle: p.bundle.clone(), template: p.template.clone(), seen: None, build: token.map(|t| (t, None)), cache: p.cache.clone(), out: None });
+        let closed = p.closed.clone().map(|n| (n, None));
+        self.started.lock().insert(name.to_string(), Started { arn: arn.clone(), bundle: p.bundle.clone(), template: p.template.clone(), seen: None, build: token.map(|t| (t, None)), cache: p.cache.clone(), out: None, closed });
         Ok(arn)
     }
 
@@ -1494,6 +1520,11 @@ impl Fargate {
     }
 }
 
+/// The private addresses of a task's network interfaces.
+fn task_addresses(t: &Task) -> impl Iterator<Item = IpAddr> + '_ {
+    t.containers().iter().flat_map(|c| c.network_interfaces()).filter_map(|n| n.private_ipv4_address()?.parse::<IpAddr>().ok())
+}
+
 /// What [`Fargate::closed_for`] says of a job: its closed network's name (none: it's open), the
 /// image its task pulls, and the env that tells its code of the proxy.
 type ClosedFor = (Option<String>, String, Vec<(String, String)>);
@@ -1515,38 +1546,88 @@ impl Fargate {
         Ok((Some(n.name.clone()), image, env))
     }
 
-    /// The closed network of the task at `ip` ([`Isolation::closed_at`]): what its
-    /// [`EGRESS_TAG`] says, read from ECS for a running task of this cluster whose network
-    /// interface has that address. Read again past [`CLOSED_SEEN_FOR`], and at most once a poll
-    /// for an address nothing answered for.
+    /// The closed network of the task at `ip` ([`Isolation::closed_at`]). A task is told its own
+    /// node's proxy, so first among this process's closed tasks ([`Started::closed`]): the one
+    /// read RUNNING at that address within [`CLOSED_SEEN_FOR`]; past it, or for an address none
+    /// of them has, all of them are read again (one stopped or removed has none, so an address a
+    /// task let go of is never another's list). Then, for a task a previous process on this node
+    /// started (a swap), what its [`EGRESS_TAG`] says, read from ECS for a running task of the
+    /// cluster with that address, at most once a poll for an address nothing answered for.
+    /// ECS is read under [`CLOSED_READ_WITHIN`], by one caller at a time, with no lock held that
+    /// an address already known waits for.
     async fn closed_lookup(&self, ip: IpAddr) -> Option<String> {
         self.cfg.closed.as_ref()?;
-        let mut seen = self.closed_seen.lock().await;
-        if let Some((name, at)) = seen.get(&ip)
-            && at.elapsed() < if name.is_some() { CLOSED_SEEN_FOR } else { self.cfg.poll }
-        {
-            return name.clone();
+        if let Some(own) = self.own_closed_at(ip) {
+            return Some(own);
         }
-        let tasks = match self.list(None).await {
-            Ok(arns) => self.describe_tagged(&arns).await,
-            Err(e) => Err(e),
+        let _reading = self.closed_reading.lock().await;
+        if let Some(own) = self.own_closed_at(ip) {
+            return Some(own);
+        }
+        self.read_own_closed().await;
+        if let Some(own) = self.own_closed_at(ip) {
+            return Some(own);
+        }
+        if let Some((t, at)) = self.closed_seen.lock().get(&ip)
+            && at.elapsed() < if t.is_some() { CLOSED_SEEN_FOR } else { self.cfg.poll }
+        {
+            return t.as_ref().map(|(_, name)| name.clone());
+        }
+        let read = async {
+            let arns = self.list(None).await?;
+            self.describe_tagged(&arns).await
         };
-        let tasks = match tasks {
-            Ok(t) => t,
-            Err(e) => {
+        let tasks = match tokio::time::timeout(CLOSED_READ_WITHIN, read).await {
+            Ok(Ok(t)) => t,
+            Ok(Err(e)) => {
                 warn!(error = %format!("{e:#}"), "reading which closed task an address is");
                 return None;
             }
+            Err(_) => {
+                warn!("reading which closed task an address is: ECS didn't answer in time");
+                return None;
+            }
         };
-        seen.retain(|_, (_, at)| at.elapsed() < CLOSED_SEEN_FOR);
+        let own: Vec<String> = self.started.lock().values().filter(|s| s.closed.is_some()).map(|s| s.arn.clone()).collect();
         let now = Instant::now();
+        let mut seen = self.closed_seen.lock();
+        // What this read says replaces every address it could have answered for.
+        seen.retain(|_, (t, at)| t.is_none() && at.elapsed() < self.cfg.poll);
         for t in tasks.iter().filter(|t| t.last_status() == Some("RUNNING")) {
+            let Some(arn) = t.task_arn().filter(|a| !own.iter().any(|o| o == a)) else { continue };
             let Some(name) = t.tags().iter().find(|g| g.key() == Some(EGRESS_TAG)).and_then(|g| g.value()) else { continue };
-            for a in t.containers().iter().flat_map(|c| c.network_interfaces()).filter_map(|n| n.private_ipv4_address()?.parse::<IpAddr>().ok()) {
-                seen.insert(a, (Some(name.to_string()), now));
+            for a in task_addresses(t) {
+                seen.insert(a, (Some((arn.to_string(), name.to_string())), now));
             }
         }
-        seen.entry(ip).or_insert((None, now)).0.clone()
+        seen.entry(ip).or_insert((None, now)).0.as_ref().map(|(_, name)| name.clone())
+    }
+
+    /// The network of this process's closed task read RUNNING at `ip` within [`CLOSED_SEEN_FOR`].
+    fn own_closed_at(&self, ip: IpAddr) -> Option<String> {
+        let started = self.started.lock();
+        started.values().filter_map(|s| s.closed.as_ref()).find(|(_, at)| at.is_some_and(|(a, read)| a == ip && read.elapsed() < CLOSED_SEEN_FOR)).map(|(name, _)| name.clone())
+    }
+
+    /// Read this process's closed tasks' addresses from ECS: a task not RUNNING has none.
+    async fn read_own_closed(&self) {
+        let arns: Vec<String> = self.started.lock().values().filter(|s| s.closed.is_some() && !s.arn.is_empty()).map(|s| s.arn.clone()).collect();
+        if arns.is_empty() {
+            return;
+        }
+        let tasks = match tokio::time::timeout(CLOSED_READ_WITHIN, self.describe_all(&arns)).await {
+            Ok(Ok(t)) => t,
+            Ok(Err(e)) => return warn!(error = %format!("{e:#}"), "reading this node's closed tasks' addresses"),
+            Err(_) => return warn!("reading this node's closed tasks' addresses: ECS didn't answer in time"),
+        };
+        let now = Instant::now();
+        let mut started = self.started.lock();
+        for s in started.values_mut().filter(|s| arns.contains(&s.arn)) {
+            let Some((_, addr)) = s.closed.as_mut() else { continue };
+            // RUNNING at its address; anything else (not yet, stopped, not in ECS's answer) at none.
+            let task = tasks.iter().find(|t| t.task_arn() == Some(s.arn.as_str()) && t.last_status() == Some("RUNNING"));
+            *addr = task.and_then(|t| task_addresses(t).next()).map(|a| (a, now));
+        }
     }
 
     /// [`Fargate::describe_all`] with each task's tags.
@@ -1656,7 +1737,7 @@ impl Isolation for Fargate {
         uploaded?;
         let out = ObjPath::from(format!("{}{bundle}.out.tgz", self.cfg.prefix));
         // From here on what's made for it goes with `release`, whoever calls it.
-        self.started.lock().insert(b.name.clone(), Started { arn: String::new(), bundle: bundle.clone(), template: template.clone(), seen: None, build: None, cache: None, out: Some(out.clone()) });
+        self.started.lock().insert(b.name.clone(), Started { arn: String::new(), bundle: bundle.clone(), template: template.clone(), seen: None, build: None, cache: None, out: Some(out.clone()), closed: None });
         let began = Instant::now();
         let ran = self.browsed(b, &template, &task_def, &bundle, &out, (cpu, memory)).await;
         self.release(&b.name).await;

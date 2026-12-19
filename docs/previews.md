@@ -2321,6 +2321,11 @@ nowhere it could be read, whatever the Docker version. From version 26, Docker d
 from an internal network; before that, it did, from the host. The egress proxy checks a name
 against `egress_hosts` before it resolves it.
 
+The list holds what a connection names, not what it says inside the tunnel: a listed host on a
+shared CDN (Cloudflare, CloudFront, Fastly) can front for any other site on that CDN (`CONNECT`
+names the listed host, and the request inside asks the CDN for another), on Docker and on the
+fleet alike, so a listed CDN-hosted name reaches what that CDN serves; list the narrowest host.
+
 **Decision (2026-11-16): enforce it on the node, with a Docker internal network per preview.**
 A preview whose project chooses `"roll"` gets its own network made with `--internal`, which has
 no route out, on a /26 of previews' own range (`ROLL_PREVIEWS_NETWORKS`, by default
@@ -2585,23 +2590,40 @@ the address it comes from, read from ECS.**
   isolated subnets' is: from the fleet's subnets it admits only the preview port and the proxy's
   replies, to them only the proxy's port and replies, and nothing else of the fleet's VPC.
 - **No endpoint is a way out.** Each endpoint's policy holds it to what a task needs of this
-  account: S3 to ECR's layer bucket and roll's bucket under `code/` (bundles, kept builds and
-  caches, all through URLs a node signed); ECR to pulls from this account's registry; Logs to
-  the runs' log group. A preview's code holding someone else's AWS keys reaches none of theirs
-  through them.
+  account, and to requests signed with this account's keys (`aws:PrincipalAccount`): S3 to
+  roll's bucket under `code/` (bundles, kept builds and caches, all through URLs a node signed);
+  ECR to pulls from the mirror's repositories (`roll-*`) and the stack's own (`fetch`,
+  `guard`); Logs to the runs' log group. Without the account condition an endpoint passes a
+  request signed with anyone's keys, and the request reaches its owner's CloudTrail with what
+  the code put in it (its user agent, its key's name), so an approved fork with keys of its own
+  could carry data out through it. What's left: ECR's layer bucket
+  (`prod-<region>-starport-layer-bucket`) takes no account condition, because ECR's presigned
+  layer URLs are signed by AWS's own account. A request to it with foreign keys, and a request
+  to a bucket of the attacker's that the policy refuses, may still show in the requester's own
+  trail or in that bucket's access logs, carrying what the request said. Check it on the first
+  deploy: from a closed task, a `GetObject` on a bucket of another account (its owner's keys,
+  then none) must fail at the endpoint and leave nothing in that account's CloudTrail data
+  events or server access logs.
 - **Names.** A lookup carries data out as well as a connection does (`<secret>.attacker.example`
   read at the attacker's name server). The closed VPC's resolver has a Route 53 Resolver DNS
   Firewall that answers the endpoints' names and blocks everything else (`NXDOMAIN`). That's
   why the closed subnets are a VPC of their own: a DNS firewall is a whole VPC's, and the fleet's
-  nodes resolve everything. The proxy resolves its listed hosts itself, on the node.
+  nodes resolve everything. The proxy resolves its listed hosts itself, on the node. The allow
+  rule trusts where an allowed name leads (`TRUST_REDIRECTION_DOMAIN`): S3's names are CNAMEs to
+  `s3-r-w.<region>.amazonaws.com` and the like, which the default (inspect every name in the
+  chain) would block; the allowed names are AWS's own, so following them opens nothing.
 - **Images.** A closed task reaches this account's registry only, so its image comes through
   ECR's pull-through cache (`code_preview::fargate::closed_image`): `node:22` is pulled as
   `<account>.dkr.ecr.<region>.amazonaws.com/roll-docker-hub/library/node:22`. The stack mirrors
   ECR Public, Quay and registry.k8s.io, and Docker Hub and ghcr.io once it's given a login for
   each (`PreviewsMirrorDockerHubSecret`, `PreviewsMirrorGitHubSecret`: ECR's pull-through cache
   needs one for both). An image of another registry fails the start, saying which registries
-  are mirrored (a `Couldnt` about the table's `image`). The stack's own images (`fetch`, `guard`)
-  are in its registry already.
+  are mirrored (a `Couldnt` about the table's `image`); so does one named in the mirror itself
+  outside a pull-through rule's prefix (the stack's other repositories aren't a preview's to
+  pull). Docker Hub is Docker Hub by any of its names (`docker.io`, `index.docker.io`,
+  `registry-1.docker.io`). The stack's own images (`fetch`, `guard`) are in its registry
+  already. A repository creation template per prefix keeps the mirror small: a cached image
+  goes 30 days after it was cached (the next pull caches it again), untagged layers after a day.
 - **The proxy** (`roll-previews/src/runtime/fleet_egress.rs`) is `egress.js`'s rules in rolld:
   HTTPS tunnels and plain HTTP to a host the project lists in `egress_hosts`, on 443 or 80,
   connected to at a public address the node resolved (roll-net's `private_ip`); a key's bound
@@ -2616,7 +2638,28 @@ the address it comes from, read from ECS.**
     cluster with a network interface at that address and the tag `roll:egress=<preview>`, which
     rolld writes at `RunTask` (the task's role can do nothing, so it can't tag itself). In a VPC a
     task can't send from an address that isn't its own. A connection from any other address is
-    closed before a byte is read. Nothing the connection sends picks the list.
+    closed before a byte is read. Nothing the connection sends picks the list. A task is told
+    its own node's proxy, so the node looks first among the closed tasks it started: the one
+    read RUNNING at that address within 10 s, all of them read again past that or for an
+    address none of them has. An address of a task it stopped or removed is nobody's from then
+    on, and one ECS doesn't say is RUNNING has no list: an address a stopped task let go of
+    reaches another task only after that task has made its interface and pulled its image,
+    longer than the 10 s. Only for an address none of its own has does it read the cluster's
+    tasks and their tags (a task a previous process on the node started, before a swap). ECS is
+    read under a 5 s timeout, by one connection at a time, and never in the way of an address
+    already known.
+  - **Bounds.** A request's head is 16 KiB and 10 s at most; a host's addresses are tried in
+    turn (4 s each, four at most); a tunnel that carries nothing either way for 5 minutes is
+    closed; and one address (one task) holds at most 256 of the node's 4,096 connections, past
+    which its next one is closed at once, so one task can't take the proxy from the others.
+  - **A node that can't serve it.** `ROLL_PREVIEWS_EGRESS` that can't be bound is an error in
+    rolld's log, and the node's closed jobs don't start (their activity says why), rather than
+    start with no way out.
+  - **A node that goes.** A task is told its node's proxy, so a closed task whose node is
+    replaced loses its way out. Nothing routes to it either: the preview's new owner serves it,
+    starts it again at its next wake (each start stops the older tasks of its name, the gone
+    node's included) with its own proxy, and the old task ends by its guard's deadline. A worker
+    of it may run without its way out until then. `## Next` item 7 lifts that.
   - **Why one proxy on the nodes rather than one per preview.** Docker's is per preview because
     a network is. On Fargate a proxy per preview would be a task of its own, started before the
     preview's (its address goes in the preview's env), so every wake waits for two task starts,
@@ -2631,11 +2674,17 @@ the address it comes from, read from ECS.**
   answer at the edge's public names, which a closed task can't reach, and the proxy doesn't
   pass them (it keeps Docker's list: `egress_hosts` only). An HTTPS product (storage's S3
   endpoint, search) is reachable once the project lists its host, as any outside host is;
-  branches reached over another protocol (Redis, streams' Kafka, NoSQL's CQL, queues) aren't.
-  That's a new item in `## Next`. Its pages aren't screenshotted either: a browser task has the
-  internet, so no browser key is made for it ("Checks on the fleet"), the activity says so once,
-  and `visual_review: "required"` is refused at save for a project under `egress: "roll"` there
-  and holds no change, as where no browser runs (`Settings::browser_for`).
+  branches reached over another protocol (Postgres, Neon, Redis, streams' Kafka, NoSQL's CQL,
+  queues) aren't. Such a preview doesn't start there, its error naming the branches
+  (`Settings::unkept_products`, `Can::closed_products`), rather than start with its data out of
+  reach; `## Next` item 6 lifts that. Its pages aren't screenshotted either: a browser task has
+  the internet, so no browser key is made for it ("Checks on the fleet"), the activity says so
+  once, and `visual_review: "required"` is refused at save for a project under `egress: "roll"`
+  there and holds no change, as where no browser runs (`Settings::browser_for`). An approved
+  fork's preview under `egress_forks: "roll"` of an open project isn't screenshotted either, but
+  the project's own previews are, so its required review still holds the fork's change: the
+  project's rule decides, never where the fork's code runs. Its activity says so, and how it's
+  let go of (`egress_forks: "open"`, or an admin's bypass).
 - **Off, nothing changes.** Without the stack's closed subnets (`ROLL_CODE_FARGATE_CLOSED_*`
   unset), `Can::closed_egress` stays false on Fargate and a job that asks for a closed network
   is refused, as before. Set halfway (subnets without a group, a mirror or a proxy), rolld
@@ -2659,13 +2708,21 @@ the address it comes from, read from ECS.**
   through the pull-through cache (the first pull of an image fills the cache, later ones read
   it from ECR in the region), and the DNS firewall's word on the names Fargate's agent looks up
   while it starts a task. Check both on the first closed preview: `previews: …` lines in rolld's
-  log and the task's stop reason say which.
+  log and the task's stop reason say which. Also check, from a closed task, that `dig` answers
+  S3's and ECR's names (`s3.<region>.amazonaws.com`, `<bucket>.s3.<region>.amazonaws.com`,
+  `api.ecr.<region>.amazonaws.com`, `<account>.dkr.ecr.<region>.amazonaws.com`) through their
+  CNAMEs, and `NXDOMAIN` for any other; and the endpoints' account condition (above, "No
+  endpoint is a way out").
 
 `code-preview/tests/fargate.rs::a_closed_previews_task_has_no_public_ip_and_reaches_out_only_through_the_fleets_proxy`,
 `::without_the_stacks_closed_subnets_a_closed_network_is_refused`,
+`::an_address_a_closed_task_let_go_of_never_keeps_its_list`,
 `roll-previews/src/runtime/fleet_egress.rs::tests::the_fleets_proxy_keeps_the_list_of_the_closed_job_a_connection_comes_from`,
+`::one_task_holds_only_so_many_of_the_proxys_connections`,
 `::a_request_names_its_host_and_nothing_of_the_proxys_reaches_it`,
-`roll-previews/src/settings.rs::tests::a_browser_task_takes_no_page_of_code_held_to_roll`.
+`roll-previews/src/settings.rs::tests::a_browser_task_takes_no_page_of_code_held_to_roll`,
+`roll-previews/tests/engine.rs::a_closed_preview_on_the_fleet_with_a_branch_it_cant_reach_doesnt_start`,
+`::a_required_visual_review_holds_a_forks_change_whose_pages_cant_be_taken`.
 
 ### Checks on the fleet
 
@@ -9121,7 +9178,15 @@ fleet").
    closed preview's branches answer at the edge's public names, which its task can't reach; a
    private way in the closed security group may use (an internal load balancer in the fleet's
    VPC, or a PrivateLink endpoint in the closed one) and names for it that the closed VPC's DNS
-   firewall answers, so its Redis, streams, NoSQL and queues branches work there as on Docker.
+   firewall answers, so its Postgres, Redis, streams, NoSQL and queues branches work there as on
+   Docker. Until then such a preview doesn't start there (`Settings::unkept_products`).
+7. **A closed task's way out that outlives its node** ("Roll-only egress on the fleet", "A node
+   that goes"): a task is told its launching node's proxy, so one whose node is replaced has no
+   way out until its preview's next start. An internal NLB on 3128 in the fleet's VPC, with
+   client IP preservation so the proxy still knows the task by its address, and every node
+   behind it answering for every closed task (the lookup by the cluster's tags it does for a
+   previous process's tasks today), or stopping the gone node's closed tasks when the new owner
+   takes the preview.
 Blocked on other threads or unowned:
 
 1. **Postgres and roll apps on roll.sh**: the fleet's `ROLL_PRODUCTS` has neither, so a preview

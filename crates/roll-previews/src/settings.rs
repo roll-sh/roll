@@ -1716,6 +1716,33 @@ impl Settings {
         Some(format!("not started: {rule}: \"roll\" can't be kept here ({why}), and its code never runs with the internet unasked"))
     }
 
+    /// Why a preview of a head that's `trusted` or not, with branches of `kinds`, can't start on
+    /// a backend that `can` do only so much: its code is held to roll's products, and its closed
+    /// network there reaches them only over HTTPS (`Can::closed_products` false: a closed task on
+    /// the fleet, until internal names for the others are in: docs/previews.md, `## Next`), so a
+    /// branch of a kind reached over another protocol would be out of its reach. `None`: nothing
+    /// keeps it from starting.
+    pub fn unkept_products(&self, trusted: bool, can: &crate::ports::Can, kinds: &[crate::Kind]) -> Option<String> {
+        use crate::Kind;
+        if can.closed_products || !can.closed_egress || self.egress_for(trusted) != EgressRule::Roll {
+            return None;
+        }
+        let wire = |k: &Kind| matches!(k, Kind::Postgres | Kind::Neon | Kind::Redis | Kind::Nosql | Kind::Stream | Kind::Queue);
+        let mut out: Vec<&str> = kinds.iter().filter(|k| wire(k)).map(|k| k.as_str()).collect();
+        out.sort();
+        out.dedup();
+        if out.is_empty() {
+            return None;
+        }
+        let rule = if self.egress == EgressRule::Roll { "egress" } else { "egress_forks" };
+        Some(format!(
+            "not started: {rule}: \"roll\" holds its code to roll's products, and on this server's runtime ({}) a closed preview reaches them only over HTTPS, so its {} {} would be out of its reach. Leave {rule} \"open\", or run the project's previews where roll closes a network (Docker)",
+            can.runtime,
+            out.join(", "),
+            if out.len() == 1 { "branch" } else { "branches" }
+        ))
+    }
+
     /// Why a preview's code can't be held to roll's products where `can` says so: its services'
     /// network, or (where something else closes that) a command's of the project's that roll's
     /// own runtime runs.
@@ -2201,8 +2228,8 @@ mod tests {
     /// and Docker's browser beside the preview takes a closed one's pages.
     #[test]
     fn a_browser_task_takes_no_page_of_code_held_to_roll() {
-        let fleet = crate::ports::Can { runtime: "fargate".into(), closed_egress: true, closed_jobs: true, browser: true, browser_beside: false };
-        let docker = crate::ports::Can { runtime: "docker".into(), browser_beside: true, ..fleet.clone() };
+        let fleet = crate::ports::Can { runtime: "fargate".into(), closed_egress: true, closed_jobs: true, browser: true, browser_beside: false, closed_products: false };
+        let docker = crate::ports::Can { runtime: "docker".into(), browser_beside: true, closed_products: true, ..fleet.clone() };
         let mut held = Settings { egress: EgressRule::Roll, visual_review: VisualReviewRule::Required, ..Default::default() };
         held.checks.screenshot = true;
         let refused: Vec<&str> = held.unkept(&fleet).iter().map(|u| u.rule).collect();

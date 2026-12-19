@@ -15,8 +15,10 @@
 
 use super::Runtime;
 use crate::intercept::Interceptor;
+use std::collections::HashMap;
 use std::net::IpAddr;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
@@ -27,8 +29,17 @@ const MAX_HEAD: usize = 16 << 10;
 /// How long a connection has to send its head, and the proxy to reach its host.
 const HEAD_WITHIN: Duration = Duration::from_secs(10);
 const DIAL_WITHIN: Duration = Duration::from_secs(10);
+/// How long one of a host's addresses has to answer before the next is tried, and how many are.
+const DIAL_EACH: Duration = Duration::from_secs(4);
+const DIAL_MOST: usize = 4;
 /// Connections one node serves at once: past it a new one is closed at once.
 const MAX_CONNECTIONS: usize = 4096;
+/// Connections one address (one closed task) has open at once: past it its new one is closed
+/// at once, so one task can't take the node's [`MAX_CONNECTIONS`] from the others.
+const MAX_PER_TASK: usize = 256;
+/// How long a tunnel or a plain request's connection may carry nothing either way before it's
+/// closed.
+const IDLE_FOR: Duration = Duration::from_secs(300);
 /// The most refused hosts kept per preview for its activity (Docker's proxy's log tail is read
 /// the same way).
 const MAX_REFUSED: usize = 200;
@@ -135,10 +146,87 @@ fn parse(head: &[u8]) -> Option<Ask> {
     Some(Ask::Http { host, port, head: out.into_bytes() })
 }
 
+/// The connections each address has open ([`MAX_PER_TASK`]).
+#[derive(Default)]
+struct PerTask(parking_lot::Mutex<HashMap<IpAddr, usize>>);
+
+/// One of an address's connections, counted while it lives.
+struct Counted(Arc<PerTask>, IpAddr);
+
+impl PerTask {
+    fn take(self: &Arc<Self>, ip: IpAddr) -> Option<Counted> {
+        let mut all = self.0.lock();
+        let n = all.entry(ip).or_default();
+        if *n >= MAX_PER_TASK {
+            return None;
+        }
+        *n += 1;
+        Some(Counted(self.clone(), ip))
+    }
+}
+
+impl Drop for Counted {
+    fn drop(&mut self) {
+        let mut all = self.0.0.lock();
+        if let Some(n) = all.get_mut(&self.1) {
+            *n -= 1;
+            if *n == 0 {
+                all.remove(&self.1);
+            }
+        }
+    }
+}
+
+/// Carry bytes both ways between `a` and `b` until both ends are done or nothing has moved
+/// either way for `idle`. One end done shuts the other's writing side, as
+/// `copy_bidirectional` does.
+async fn tunnel(a: TcpStream, b: TcpStream, idle: Duration) {
+    let began = Instant::now();
+    let last = AtomicU64::new(0);
+    let moved = || last.store(began.elapsed().as_millis() as u64, Ordering::Relaxed);
+    async fn pump(mut from: tokio::net::tcp::OwnedReadHalf, mut to: tokio::net::tcp::OwnedWriteHalf, moved: &(dyn Fn() + Sync)) {
+        let mut buf = vec![0u8; 16 << 10];
+        loop {
+            match from.read(&mut buf).await {
+                Ok(0) | Err(_) => break,
+                Ok(n) => {
+                    if to.write_all(&buf[..n]).await.is_err() {
+                        break;
+                    }
+                    moved();
+                }
+            }
+        }
+        let _ = to.shutdown().await;
+    }
+    let ((ar, aw), (br, bw)) = (a.into_split(), b.into_split());
+    let both = async { tokio::join!(pump(ar, bw, &moved), pump(br, aw, &moved)) };
+    let quiet = async {
+        loop {
+            let since = began.elapsed().saturating_sub(Duration::from_millis(last.load(Ordering::Relaxed)));
+            if since >= idle {
+                return;
+            }
+            tokio::time::sleep(idle - since).await;
+        }
+    };
+    tokio::select! {
+        _ = both => {}
+        _ = quiet => {}
+    }
+}
+
 impl Runtime {
+    /// This node was to serve the fleet's egress proxy and can't (`why`): its closed jobs don't
+    /// start, rather than start with no way out.
+    pub fn fleet_egress_down(&self, why: String) {
+        *self.fleet_egress_down.lock() = Some(why);
+    }
+
     /// Serve the fleet's egress proxy on `l` until it ends.
     pub async fn serve_fleet_egress(self: Arc<Self>, l: TcpListener) {
         let room = Arc::new(tokio::sync::Semaphore::new(MAX_CONNECTIONS));
+        let per_task = Arc::new(PerTask::default());
         loop {
             let (s, peer) = match l.accept().await {
                 Ok(c) => c,
@@ -148,11 +236,13 @@ impl Runtime {
                     continue;
                 }
             };
+            let ip = peer.ip().to_canonical();
+            let Some(counted) = per_task.take(ip) else { continue };
             let Ok(permit) = room.clone().try_acquire_owned() else { continue };
             let rt = self.clone();
             tokio::spawn(async move {
-                let _permit = permit;
-                rt.egress_connection(s, peer.ip().to_canonical()).await;
+                let _held = (permit, counted);
+                rt.egress_connection(s, ip).await;
             });
         }
     }
@@ -190,7 +280,7 @@ impl Runtime {
                 if s.write_all(TUNNEL).await.is_err() || up.write_all(&rest).await.is_err() {
                     return;
                 }
-                let _ = tokio::io::copy_bidirectional(&mut s, &mut up).await;
+                tunnel(s, up, IDLE_FOR).await;
             }
             Ask::Http { head, .. } => {
                 // A key bound to this host goes to it over TLS only.
@@ -203,31 +293,31 @@ impl Runtime {
                     return;
                 }
                 // Whatever follows on this connection goes to the same host.
-                let _ = tokio::io::copy_bidirectional(&mut s, &mut up).await;
+                tunnel(s, up, IDLE_FOR).await;
             }
         }
     }
 
     /// `host:port` at a public address it resolves to (roll-net's `private_ip`), connected to as
-    /// resolved: a listed name pointed at the cloud's metadata, a node or the VPC reaches
-    /// nothing. `None` once the client was told why.
+    /// resolved, each in turn until one answers: a listed name pointed at the cloud's metadata,
+    /// a node or the VPC reaches nothing. `None` once the client was told why.
     async fn fleet_dial(&self, preview: &str, host: &str, port: u16, s: &mut TcpStream) -> Option<TcpStream> {
         let addrs: Vec<std::net::SocketAddr> = match tokio::time::timeout(DIAL_WITHIN, tokio::net::lookup_host((host, port))).await {
             Ok(Ok(a)) => a.filter(|a| !roll_net::private_ip(a.ip())).collect(),
             _ => Vec::new(),
         };
-        let Some(addr) = addrs.first() else {
+        if addrs.is_empty() {
             self.fleet_refused(preview, host, true);
             let _ = s.write_all(NO_PUBLIC).await;
             return None;
-        };
-        match tokio::time::timeout(DIAL_WITHIN, TcpStream::connect(addr)).await {
-            Ok(Ok(up)) => Some(up),
-            _ => {
-                let _ = s.write_all(UNREACHED).await;
-                None
+        }
+        for addr in addrs.iter().take(DIAL_MOST) {
+            if let Ok(Ok(up)) = tokio::time::timeout(DIAL_EACH, TcpStream::connect(addr)).await {
+                return Some(up);
             }
         }
+        let _ = s.write_all(UNREACHED).await;
+        None
     }
 
     /// The hosts outside roll a preview's code may reach (its project's `egress_hosts`), read at
@@ -408,6 +498,34 @@ mod tests {
         assert!(listed.starts_with("HTTP/1.1 403") && listed.contains("no public address"), "{listed}");
         use crate::ports::Apps;
         assert_eq!(rt.egress_refused(&mine.id).await, ["theirs.invalid", "listed.invalid", "listed.invalid private"]);
+    }
+
+    /// One closed task can't take the node's proxy from the others: past [`MAX_PER_TASK`]
+    /// connections open from its address, its next one is closed with nothing said, and once
+    /// one of its own ends it's served again.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn one_task_holds_only_so_many_of_the_proxys_connections() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Arc::new(crate::Store::open(&code_sql::Target::Sqlite(dir.path().join("p.db")), Default::default()).unwrap());
+        let iso = Arc::new(Closed(Mutex::new(Some("pv_1".into()))));
+        let rt = Runtime::new(super::super::RuntimeConfig::default(), iso, Arc::new(NoTrees), store);
+        let l = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = l.local_addr().unwrap();
+        tokio::spawn(rt.serve_fleet_egress(l));
+        // Held open, each waiting to send its head.
+        let mut held = Vec::new();
+        for _ in 0..MAX_PER_TASK {
+            held.push(TcpStream::connect(addr).await.unwrap());
+        }
+        assert_eq!(ask(addr, "CONNECT unlisted.invalid:443 HTTP/1.1").await, "", "one past the cap is closed at once");
+        drop(held.pop());
+        let waited = Instant::now();
+        let mut again = String::new();
+        while !again.starts_with("HTTP/1.1 403") && waited.elapsed() < Duration::from_secs(5) {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+            again = ask(addr, "CONNECT unlisted.invalid:443 HTTP/1.1").await;
+        }
+        assert!(again.starts_with("HTTP/1.1 403"), "served again once one of its own ended: {again:?}");
     }
 
     #[test]

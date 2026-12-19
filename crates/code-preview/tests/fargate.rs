@@ -640,17 +640,20 @@ async fn env_built(caches: bool, browser: (bool, bool), unread: bool) -> Env {
 /// The fleet's proxy, as a closed task is told of it.
 const PROXY: &str = "http://10.80.1.5:3128";
 
-/// A stack with closed subnets (`PreviewsClosedEgress`), whose open tasks have a public IP as
-/// roll.sh's do.
-async fn env_closed() -> Env {
-    let closed = code_preview::fargate::ClosedEgress {
+fn env_closed_cfg() -> code_preview::fargate::ClosedEgress {
+    code_preview::fargate::ClosedEgress {
         subnets: vec!["subnet-closed-a".into(), "subnet-closed-b".into()],
         security_group: "sg-closed".into(),
         proxy: PROXY.into(),
         mirror: "1.dkr.ecr.us-east-1.amazonaws.com".into(),
         registries: vec![("docker-hub".into(), "registry-1.docker.io".into()), ("ecr-public".into(), "public.ecr.aws".into())],
-    };
-    env_full(true, (false, false), false, Some(closed)).await
+    }
+}
+
+/// A stack with closed subnets (`PreviewsClosedEgress`), whose open tasks have a public IP as
+/// roll.sh's do.
+async fn env_closed() -> Env {
+    env_full(true, (false, false), false, Some(env_closed_cfg())).await
 }
 
 async fn env_full(caches: bool, browser: (bool, bool), unread: bool, closed: Option<code_preview::fargate::ClosedEgress>) -> Env {
@@ -1584,6 +1587,16 @@ async fn a_closed_previews_task_has_no_public_ip_and_reaches_out_only_through_th
     let c = refused.downcast_ref::<code_preview::isolation::Couldnt>().expect("a Couldnt");
     assert_eq!((c.cause, c.about), (Cause::Spec, Some(About::Image)), "{}", c.why);
     assert!(c.why.contains("quay.io"), "{}", c.why);
+    // Docker Hub by any of its names; of the mirror itself, only what its rules mirror.
+    let closed = env_closed_cfg();
+    let mirrored = |image: &str| code_preview::fargate::closed_image(&closed, image).map_err(|e| e.why);
+    for hub in ["index.docker.io/nginx:1", "docker.io/library/nginx:1", "registry-1.docker.io/nginx:1"] {
+        assert_eq!(mirrored(hub).as_deref(), Ok("1.dkr.ecr.us-east-1.amazonaws.com/docker-hub/library/nginx:1"), "{hub}");
+    }
+    assert_eq!(mirrored("1.dkr.ecr.us-east-1.amazonaws.com/ecr-public/acme/api:1").as_deref(), Ok("1.dkr.ecr.us-east-1.amazonaws.com/ecr-public/acme/api:1"));
+    for other in ["1.dkr.ecr.us-east-1.amazonaws.com/roll-cloud:fetch-1", "1.dkr.ecr.us-east-1.amazonaws.com/docker-hubx/a:1", "1.dkr.ecr.us-east-1.amazonaws.com/docker-hub/"] {
+        assert!(mirrored(other).is_err_and(|why| why.contains("outside what it mirrors")), "{other}: {:?}", mirrored(other));
+    }
 
     // An open job beside it is as before: the isolated subnets, with a public IP, untagged.
     let open = code_preview::Job { keep: false, ..service_job("roll-preview-open", "serve", Some(8080)) };
@@ -1613,4 +1626,26 @@ async fn without_the_stacks_closed_subnets_a_closed_network_is_refused() {
     assert!(refused.contains("no route out") && refused.contains("wasn't started"), "{refused}");
     assert!(e.fake.calls("RunTask").is_empty() && e.store.keys("code/").await.is_empty(), "nothing was made for it");
     assert_eq!(e.fargate.closed_at("127.0.0.1".parse().unwrap()).await, None, "and no address is a closed task's");
+}
+
+/// An address a closed task let go of is never another's list: when the node removes a closed
+/// task and starts another of another preview at the same address (every task of the fake has
+/// one), the proxy says the new one's network at once, never what it read of the old; once
+/// that one is removed too, the address is nobody's.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_address_a_closed_task_let_go_of_never_keeps_its_list() {
+    use code_preview::Isolation;
+    let e = env_closed().await;
+    let ip: std::net::IpAddr = "127.0.0.1".parse().unwrap();
+    let tree = tempfile::tempdir().unwrap();
+    std::fs::write(tree.path().join("index.html"), "closed\n").unwrap();
+    for preview in ["pv_1", "pv_2"] {
+        let network = e.fargate.network(preview, true).await.unwrap().expect("a closed network");
+        let job = code_preview::Job { keep: false, network: Some(network), ..service_job(&format!("roll-preview-{preview}"), "serve", Some(8080)) };
+        e.fargate.prepare(&job, tree.path()).await.unwrap();
+        e.fargate.start(&job.name, 8080).await.unwrap();
+        assert_eq!(e.fargate.closed_at(ip).await.as_deref(), Some(preview), "the task at the address now");
+        e.fargate.remove(&job.name).await;
+    }
+    assert_eq!(e.fargate.closed_at(ip).await, None, "removed, its address is nobody's");
 }

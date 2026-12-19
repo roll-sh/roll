@@ -458,7 +458,10 @@ pub fn start(
                 tracing::info!(%addr, "roll previews: the egress proxy for closed previews' tasks");
                 tokio::spawn(runtime.clone().serve_fleet_egress(l));
             }
-            Err(e) => tracing::warn!(%addr, error = %e, "roll previews: no egress proxy (closed previews' tasks reach nothing outside)"),
+            Err(e) => {
+                tracing::error!(%addr, error = %e, "roll previews: no egress proxy (closed previews don't start on this node)");
+                runtime.fleet_egress_down(format!("{addr} couldn't be bound: {e}"));
+            }
         }
     }
     drop(engine.start());

@@ -341,6 +341,9 @@ pub struct Runtime {
     /// activity, and each preview's interception, read again when it's due.
     fleet_refused: Mutex<HashMap<String, Vec<String>>>,
     fleet_interceptors: Mutex<HashMap<String, fleet_egress::Kept>>,
+    /// Why this node's egress proxy isn't serving, when it was asked to and couldn't
+    /// ([`Runtime::fleet_egress_down`]): a closed job doesn't start here meanwhile.
+    fleet_egress_down: Mutex<Option<String>>,
     /// The builders a repo's own Dockerfile is built on ([`crate::image_builder`]).
     image_builders: crate::image_builder::Builders,
     /// Builds that succeeded and couldn't be kept for what they left ([`Unkeepable`]), and why:
@@ -606,6 +609,7 @@ impl Runtime {
             told_rebuilds: Mutex::default(),
             fleet_refused: Mutex::default(),
             fleet_interceptors: Mutex::default(),
+            fleet_egress_down: Mutex::default(),
             unkeepable: Mutex::default(),
             swaps: Mutex::new(HashMap::new()),
             client: Client::builder(TokioExecutor::new()).build_http(),
@@ -1227,6 +1231,14 @@ impl Runtime {
     /// this is what holds whoever asks.
     async fn closed_network(&self, preview: &str, what: &str, egress: crate::settings::EgressRule) -> anyhow::Result<Option<code_preview::isolation::Network>> {
         let closed = egress == crate::settings::EgressRule::Roll;
+        let down = self.fleet_egress_down.lock().clone().filter(|_| closed && self.iso.name() != "docker");
+        if let Some(down) = down {
+            let why = format!("its code is held to roll's products (egress: \"roll\"), and this node's egress proxy, its one way out, isn't serving ({down})");
+            if self.told_rebuilds.lock().insert((preview.to_string(), what.to_string(), why.clone())) {
+                let _ = self.store.log(preview, &format!("{what} doesn't start: {why}"));
+            }
+            anyhow::bail!("{why}");
+        }
         if closed && !self.iso.can().closed_egress {
             let why = format!("its code is held to roll's products (egress: \"roll\"), and this server's runtime ({}) can't close a preview's network", self.iso.name());
             if self.told_rebuilds.lock().insert((preview.to_string(), what.to_string(), why.clone())) {
@@ -5137,11 +5149,16 @@ impl Runtime {
     }
 
     /// The preview has no container left on this node (its last service went, or it moved to
-    /// another node): its egress proxy goes, then its network.
+    /// another node): its egress proxy goes, then its network. On the fleet what the nodes'
+    /// proxy kept of it goes (what it refused, as Docker's proxy's log does, and its
+    /// interception).
     async fn drop_network(&self, preview: &str) {
         if self.iso.name() == "docker" {
             code_preview::docker::remove(&egress_name(preview)).await;
             self.egress_making.lock().remove(preview);
+        } else {
+            self.fleet_refused.lock().remove(preview);
+            self.fleet_interceptors.lock().remove(preview);
         }
         self.iso.remove_network(preview).await;
     }

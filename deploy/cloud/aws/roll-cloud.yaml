@@ -612,7 +612,9 @@ Resources:
       ToPort: 3128
       Description: roll egress proxy from closed tasks
   # Image layers (ECR's own bucket) and roll's bundles, builds and caches, through presigned
-  # URLs under code/: nothing else of S3, whoever's keys a request is signed with.
+  # URLs under code/: nothing else of S3. roll's bucket only for this account's keys (a node
+  # signs the URLs); ECR's layer bucket for any, since ECR's presigned URLs are signed by AWS's
+  # own account (docs/previews.md, "Roll-only egress on the fleet": what's left of it).
   ClosedS3Endpoint:
     Condition: ClosedEgress
     Type: AWS::EC2::VPCEndpoint
@@ -632,7 +634,9 @@ Resources:
             Principal: "*"
             Action: [s3:GetObject, s3:PutObject]
             Resource: !Sub "${DataBucket.Arn}/code/*"
-  # Pulls from this account's registry only (the stack's images and its mirror).
+            Condition: { StringEquals: { aws:PrincipalAccount: !Ref AWS::AccountId } }
+  # Pulls with this account's keys from its mirror's repositories (roll-*, the pull-through
+  # rules' prefixes) and the stack's own (fetch, guard) only.
   ClosedEcrApiEndpoint:
     Condition: ClosedEgress
     Type: AWS::EC2::VPCEndpoint
@@ -650,10 +654,14 @@ Resources:
             Principal: "*"
             Action: ecr:GetAuthorizationToken
             Resource: "*"
+            Condition: { StringEquals: { aws:PrincipalAccount: !Ref AWS::AccountId } }
           - Effect: Allow
             Principal: "*"
             Action: [ecr:BatchGetImage, ecr:GetDownloadUrlForLayer, ecr:BatchCheckLayerAvailability, ecr:BatchImportUpstreamImage, ecr:CreateRepository]
-            Resource: !Sub "arn:${AWS::Partition}:ecr:${AWS::Region}:${AWS::AccountId}:repository/*"
+            Resource:
+              - !Sub "arn:${AWS::Partition}:ecr:${AWS::Region}:${AWS::AccountId}:repository/roll-*"
+              - !GetAtt Repository.Arn
+            Condition: { StringEquals: { aws:PrincipalAccount: !Ref AWS::AccountId } }
   ClosedEcrDkrEndpoint:
     Condition: ClosedEgress
     Type: AWS::EC2::VPCEndpoint
@@ -671,10 +679,14 @@ Resources:
             Principal: "*"
             Action: ecr:GetAuthorizationToken
             Resource: "*"
+            Condition: { StringEquals: { aws:PrincipalAccount: !Ref AWS::AccountId } }
           - Effect: Allow
             Principal: "*"
             Action: [ecr:BatchGetImage, ecr:GetDownloadUrlForLayer, ecr:BatchCheckLayerAvailability, ecr:BatchImportUpstreamImage, ecr:CreateRepository]
-            Resource: !Sub "arn:${AWS::Partition}:ecr:${AWS::Region}:${AWS::AccountId}:repository/*"
+            Resource:
+              - !Sub "arn:${AWS::Partition}:ecr:${AWS::Region}:${AWS::AccountId}:repository/roll-*"
+              - !GetAtt Repository.Arn
+            Condition: { StringEquals: { aws:PrincipalAccount: !Ref AWS::AccountId } }
   # The templates' containers log to RunnerLogs, and to nothing else.
   ClosedLogsEndpoint:
     Condition: ClosedEgress
@@ -693,6 +705,7 @@ Resources:
             Principal: "*"
             Action: [logs:CreateLogStream, logs:PutLogEvents]
             Resource: !Sub "${RunnerLogs.Arn}:*"
+            Condition: { StringEquals: { aws:PrincipalAccount: !Ref AWS::AccountId } }
   # A name lookup carries data out as well as a connection does (`<secret>.attacker.example`):
   # this VPC's resolver answers the endpoints' names and nothing else.
   ClosedDnsAllowed:
@@ -720,7 +733,10 @@ Resources:
     Properties:
       Name: !Sub ${AWS::StackName}-closed
       FirewallRules:
-        - { FirewallDomainListId: !GetAtt ClosedDnsAllowed.Id, Priority: 100, Action: ALLOW }
+        # The allowed names are AWS's own and CNAME to AWS's other names (S3's to
+        # s3-r-w.<region>.amazonaws.com and the like): trusting where they lead opens nothing, and
+        # the default (INSPECT_REDIRECTION_DOMAIN) would block every one of them.
+        - { FirewallDomainListId: !GetAtt ClosedDnsAllowed.Id, Priority: 100, Action: ALLOW, FirewallDomainRedirectionAction: TRUST_REDIRECTION_DOMAIN }
         - { FirewallDomainListId: !GetAtt ClosedDnsEverything.Id, Priority: 200, Action: BLOCK, BlockResponse: NXDOMAIN }
   ClosedDnsFirewallVpc:
     Condition: ClosedEgress
@@ -752,6 +768,94 @@ Resources:
     Condition: MirrorsGitHub
     Type: AWS::ECR::PullThroughCacheRule
     Properties: { EcrRepositoryPrefix: roll-github, UpstreamRegistryUrl: ghcr.io, CredentialArn: !Ref PreviewsMirrorGitHubSecret }
+  # What the pull-through cache makes, kept small: an image goes 30 days after it was cached (its
+  # next pull caches it again), untagged layers after a day. A template applies under its prefix,
+  # so one each.
+  MirrorEcrPublicRepos:
+    Condition: ClosedEgress
+    Type: AWS::ECR::RepositoryCreationTemplate
+    Properties:
+      Prefix: roll-ecr-public
+      Description: roll previews' mirror (pull-through cache)
+      AppliedFor: [PULL_THROUGH_CACHE]
+      ImageTagMutability: MUTABLE
+      LifecyclePolicy: |
+        {"rules": [
+          {"rulePriority": 1, "description": "untagged layers after a day",
+           "selection": {"tagStatus": "untagged", "countType": "sinceImagePushed", "countUnit": "days", "countNumber": 1},
+           "action": {"type": "expire"}},
+          {"rulePriority": 2, "description": "cached images after 30 days (pulled again on demand)",
+           "selection": {"tagStatus": "any", "countType": "sinceImagePushed", "countUnit": "days", "countNumber": 30},
+           "action": {"type": "expire"}}
+        ]}
+  MirrorQuayRepos:
+    Condition: ClosedEgress
+    Type: AWS::ECR::RepositoryCreationTemplate
+    Properties:
+      Prefix: roll-quay
+      Description: roll previews' mirror (pull-through cache)
+      AppliedFor: [PULL_THROUGH_CACHE]
+      ImageTagMutability: MUTABLE
+      LifecyclePolicy: |
+        {"rules": [
+          {"rulePriority": 1, "description": "untagged layers after a day",
+           "selection": {"tagStatus": "untagged", "countType": "sinceImagePushed", "countUnit": "days", "countNumber": 1},
+           "action": {"type": "expire"}},
+          {"rulePriority": 2, "description": "cached images after 30 days (pulled again on demand)",
+           "selection": {"tagStatus": "any", "countType": "sinceImagePushed", "countUnit": "days", "countNumber": 30},
+           "action": {"type": "expire"}}
+        ]}
+  MirrorK8sRepos:
+    Condition: ClosedEgress
+    Type: AWS::ECR::RepositoryCreationTemplate
+    Properties:
+      Prefix: roll-k8s
+      Description: roll previews' mirror (pull-through cache)
+      AppliedFor: [PULL_THROUGH_CACHE]
+      ImageTagMutability: MUTABLE
+      LifecyclePolicy: |
+        {"rules": [
+          {"rulePriority": 1, "description": "untagged layers after a day",
+           "selection": {"tagStatus": "untagged", "countType": "sinceImagePushed", "countUnit": "days", "countNumber": 1},
+           "action": {"type": "expire"}},
+          {"rulePriority": 2, "description": "cached images after 30 days (pulled again on demand)",
+           "selection": {"tagStatus": "any", "countType": "sinceImagePushed", "countUnit": "days", "countNumber": 30},
+           "action": {"type": "expire"}}
+        ]}
+  MirrorDockerHubRepos:
+    Condition: MirrorsDockerHub
+    Type: AWS::ECR::RepositoryCreationTemplate
+    Properties:
+      Prefix: roll-docker-hub
+      Description: roll previews' mirror (pull-through cache)
+      AppliedFor: [PULL_THROUGH_CACHE]
+      ImageTagMutability: MUTABLE
+      LifecyclePolicy: |
+        {"rules": [
+          {"rulePriority": 1, "description": "untagged layers after a day",
+           "selection": {"tagStatus": "untagged", "countType": "sinceImagePushed", "countUnit": "days", "countNumber": 1},
+           "action": {"type": "expire"}},
+          {"rulePriority": 2, "description": "cached images after 30 days (pulled again on demand)",
+           "selection": {"tagStatus": "any", "countType": "sinceImagePushed", "countUnit": "days", "countNumber": 30},
+           "action": {"type": "expire"}}
+        ]}
+  MirrorGitHubRepos:
+    Condition: MirrorsGitHub
+    Type: AWS::ECR::RepositoryCreationTemplate
+    Properties:
+      Prefix: roll-github
+      Description: roll previews' mirror (pull-through cache)
+      AppliedFor: [PULL_THROUGH_CACHE]
+      ImageTagMutability: MUTABLE
+      LifecyclePolicy: |
+        {"rules": [
+          {"rulePriority": 1, "description": "untagged layers after a day",
+           "selection": {"tagStatus": "untagged", "countType": "sinceImagePushed", "countUnit": "days", "countNumber": 1},
+           "action": {"type": "expire"}},
+          {"rulePriority": 2, "description": "cached images after 30 days (pulled again on demand)",
+           "selection": {"tagStatus": "any", "countType": "sinceImagePushed", "countUnit": "days", "countNumber": 30},
+           "action": {"type": "expire"}}
+        ]}
 
   # The NLB takes the public ports from anywhere; nodes take them only from the NLB, and the
   # internal port (7070) only from the NLB's health checks and each other.
