@@ -1,6 +1,6 @@
 import { ArrowDownUp } from "lucide-react";
 import { Link } from "@/components/link";
-import { SORTS, sortIn, withSort } from "@/lib/change-query";
+import { SORTS, sortIn, withSort } from "@/lib/list-sort";
 import { Dropdown } from "./dropdown";
 
 /** A list's Sort menu (GitHub's): each order is the search's `sort:` qualifier, so the address,

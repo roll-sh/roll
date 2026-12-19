@@ -9,7 +9,8 @@ import { repoHead } from "@/lib/code-meta";
 import { reviewHeadline } from "@/lib/review";
 import { CHANGES_PAGE } from "@/lib/repo-read";
 import { ago } from "@/lib/time";
-import { namesViewer, sortIn } from "@/lib/change-query";
+import { namesViewer } from "@/lib/names-viewer";
+import { sortIn } from "@/lib/list-sort";
 import { useViewer } from "@/lib/viewer";
 
 const FILTERS = [
@@ -32,18 +33,18 @@ export const Route = createFileRoute("/$owner/$repo/changes/")({
   loaderDeps: ({ search }) => {
     const s = search as { state?: string; before?: string | number; page?: string | number; q?: string };
     const before = Number(s.before);
-    const page = Number(s.page);
+    const page = Math.min(Number(s.page) | 0, 1000);
     return {
       tab: (FILTERS.find((f) => f.key === s.state) ?? FILTERS[0]).key,
       before: Number.isInteger(before) && before > 0 ? before : undefined,
       // A sorted list's pages are numbered (`before` follows only the newest-first order).
-      page: Number.isInteger(page) && page > 1 && page <= 1000 ? page : undefined,
+      page: page > 1 ? page : undefined,
       q: typeof s.q === "string" && s.q.trim() ? s.q.trim().slice(0, 200) : undefined,
     };
   },
   loader: async ({ context: { repo }, deps: { tab, before, page, q } }) => {
     const data = await import("@/lib/repo-data");
-    return data.changes(repo, tab, { before: sortIn(q) ? undefined : before, page, q });
+    return data.changes(repo, tab, { before, page, q });
   },
   // `@me` is the viewer, whom the server (reading anonymously) doesn't know: the browser loads it.
   ssr: ({ search }) => !(search.status === "success" && namesViewer((search.value as { q?: unknown }).q as string | undefined)),

@@ -43,28 +43,6 @@ function sortOf(v: string): { sort: SortKey; direction: "asc" | "desc" } | undef
   return m ? { sort: m[1].toLowerCase() as SortKey, direction: (m[2]?.toLowerCase() as "asc" | "desc" | undefined) ?? "desc" } : undefined;
 }
 
-/** The orders the lists' Sort menu offers (GitHub's), as their `sort:` qualifier. */
-export const SORTS: { value: string; label: string }[] = [
-  { value: "created-desc", label: "Newest" },
-  { value: "created-asc", label: "Oldest" },
-  { value: "comments-desc", label: "Most commented" },
-  { value: "comments-asc", label: "Least commented" },
-  { value: "updated-desc", label: "Recently updated" },
-  { value: "updated-asc", label: "Least recently updated" },
-];
-
-/** The search `q` with its `sort:` qualifier replaced (`value` null: none, the list's own order). */
-export function withSort(q: string | undefined, value: string | null): string {
-  const rest = (q ?? "").replace(/(^|\s)sort:\S+/gi, " ").replace(/\s+/g, " ").trim();
-  return [rest, value ? `sort:${value}` : ""].filter(Boolean).join(" ");
-}
-
-/** The `sort:` qualifier a search names (`created-desc` for a bare `sort:created`), if any. */
-export function sortIn(q: string | undefined): string | null {
-  const s = parseChangeQuery(q);
-  return s.sort ? `${s.sort}-${s.direction ?? "desc"}` : null;
-}
-
 /** A `milestone:` value the lists take: a number (`#3` too), `none` or `*`. */
 const milestoneOf = (v: string) => (/^#?\d+$/.test(v) ? v.replace("#", "") : /^(none|\*)$/i.test(v) ? v.toLowerCase() : undefined);
 
@@ -135,12 +113,7 @@ export function parseWorkQuery(text: string | undefined): WorkQuery {
 
 const isMe = (v: string | undefined) => v?.toLowerCase() === "@me";
 
-/** Whether a search names the viewer (`@me`): only their own session can answer it. */
-export function namesViewer(text: string | undefined): boolean {
-  const c = parseChangeQuery(text);
-  const w = parseWorkQuery(text);
-  return isMe(c.author) || isMe(c.review_requested) || isMe(c.assignee) || isMe(w.assignee);
-}
+export { namesViewer } from "./names-viewer";
 
 /** A name a list's qualifier asks for, `@me` as the viewer's handle (none: nobody matches). */
 export function nameFor(v: string, me: string | null): string | null {

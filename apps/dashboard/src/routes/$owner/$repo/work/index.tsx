@@ -12,7 +12,8 @@ import { canChange, useViewer } from "@/lib/viewer";
 import { lazy, Suspense } from "react";
 import { input } from "@/components/ui";
 import { Markdown } from "@/components/code/markdown";
-import { namesViewer, sortIn } from "@/lib/change-query";
+import { namesViewer } from "@/lib/names-viewer";
+import { sortIn } from "@/lib/list-sort";
 import { SortMenu } from "@/components/repo/sort-menu";
 
 // The server filters each tab (`readWork`); these are its names.
@@ -38,19 +39,19 @@ export const Route = createFileRoute("/$owner/$repo/work/")({
   loaderDeps: ({ search }) => {
     const s = search as { state?: string; before?: string | number; page?: string | number; q?: string };
     const before = Number(s.before);
-    const page = Number(s.page);
+    const page = Math.min(Number(s.page) | 0, 1000);
     // The tabs' keys as literals: `FILTERS` here would put its labels in the route tree every page loads.
     const tab: WorkTab = (["done", "closed", "all"] as const).find((k) => k === s.state) ?? "active";
     return {
       tab,
       before: Number.isInteger(before) && before > 0 ? before : undefined,
-      page: Number.isInteger(page) && page > 1 && page <= 1000 ? page : undefined,
+      page: page > 1 ? page : undefined,
       q: typeof s.q === "string" && s.q.trim() ? s.q.trim().slice(0, 200) : undefined,
     };
   },
   loader: async ({ context: { repo }, deps: { tab, before, page, q } }) => {
     const data = await import("@/lib/repo-data");
-    return data.work(repo, tab, { before: sortIn(q) ? undefined : before, page, q });
+    return data.work(repo, tab, { before, page, q });
   },
   // `@me` is the viewer, whom the server (reading anonymously) doesn't know: the browser loads it.
   ssr: ({ search }) => !(search.status === "success" && namesViewer((search.value as { q?: unknown }).q as string | undefined)),

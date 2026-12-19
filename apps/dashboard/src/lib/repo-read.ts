@@ -313,7 +313,9 @@ export const CHANGES_PAGE = 200;
  *  words and GitHub's qualifiers, `change-query.ts`). `capped`: there may be more, the next page
  *  is `before` the last one's number. */
 export async function readChanges(code: CodeApi, repo: string, tab: ChangeTab = "open", page: { before?: number; page?: number; q?: string } = {}) {
-  const changes = (await orNull(code.changes(repo, TAB_STATES[tab], { before: page.before, page: page.page, ...parseChangeQuery(page.q) }))) ?? [];
+  const query = parseChangeQuery(page.q);
+  // A `sort:` the person chose pages by number (`before` follows only the newest-first order).
+  const changes = (await orNull(code.changes(repo, TAB_STATES[tab], { before: query.sort ? undefined : page.before, page: page.page, ...query }))) ?? [];
   return { changes, capped: changes.length >= CHANGES_PAGE, now: nowSeconds() };
 }
 
@@ -360,7 +362,8 @@ export const WORK_PAGE = 500;
 /** A tab's issues, a page at a time, from the server by state and title (one ask of every state
  *  held the oldest 500 by state and priority: the newest closed issue wasn't there). */
 export async function readWork(code: CodeApi, repo: string, tab: WorkTab = "active", page: { before?: number; page?: number; q?: string } = {}) {
-  const items = (await orNull(code.work(repo, { state: WORK_STATES[tab], before: page.before, page: page.page, ...parseWorkQuery(page.q) }))) ?? [];
+  const query = parseWorkQuery(page.q);
+  const items = (await orNull(code.work(repo, { state: WORK_STATES[tab], before: query.sort ? undefined : page.before, page: page.page, ...query }))) ?? [];
   return { items, capped: items.length >= WORK_PAGE, now: nowSeconds() };
 }
 

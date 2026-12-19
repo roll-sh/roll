@@ -14,7 +14,7 @@ import { ROLL_API } from "./roll-api";
 import { createReleasesApi, type ReleasesApi } from "./releases-api";
 import * as read from "./repo-read";
 import { hintIn } from "./signed-in-hint";
-import { namesViewer } from "./change-query";
+import { namesViewer } from "./names-viewer";
 
 /** Whether this browser reads as someone (a session, or a saved token). Never on the server. */
 export function asSomeone(): boolean {
