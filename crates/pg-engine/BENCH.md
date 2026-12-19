@@ -2115,6 +2115,26 @@ dm seq again, six runs b n n b b n: b49 766.75 / 765.90 / 765.64, n98 766.67 / 7
 
 The 22 (tpch01, G): b49 11.1396 / 11.1394, n98 11.1400 / 11.1407, hashes equal: level.
 
+## A load's linked run settles once commits stop (2026-12-19, agent 351)
+
+b57 = origin `066ea0b2c9` (before cand/a351-60), n117 = `b203cb16f4` (this, on origin `88bd920847`).
+ROLL_COLBLOCKS=1, B/N/N/B, user instructions of the server's cgroup.
+- Each load arm waited for `tools/train-wait.sh --measure`: no batch train in any window (trains started
+  01:50:35, 02:03:26, 02:22:35, 02:34:57 and 02:44:59 UTC).
+- The full-suite unit 20261219-033535 was active during the last three load arms and the 22; the tool
+  admitted them, and the suite yields its heavy stages to measurements.
+
+| cell | b57 | n117 | n117 / b57 |
+|---|---:|---:|---:|
+| TPC-H SF1 load, through quiet and the clean close (`bench/load1.sh`) | 484.8 / 472.7 G | 479.6 / 473.4 G | 0.995 |
+| its VmHWM | 1,433 / 1,426 MB | 1,429 / 1,414 MB | 0.995 |
+| its close | 25.5 / 22.2 s | 10.5 / 8.7 s | |
+| the 22 after the load (tpch01, SF 0.1) | 11.1902 / 11.1865 G | 10.8350 / 10.6818 G | 0.962 |
+
+cand/a351-60 (n115) on the same load: 531.4 / 543.4 G (+10.9%). By phase (`bench/loadphase.sh`, one
+load each): copy 214.4 → 340.6 G, indexes 89.5 → 121.0 G, VACUUM ANALYZE 30.5 → 29.3 G, close
+134.0 → 40.6 G.
+
 ## Concurrent index validation reads only the changed rows (2026-12-18, agent 351)
 
 `bench/cicw.sh`: reindex.sh's table ri (300,000 rows) plus a row (id 0, k = -1). The index is on

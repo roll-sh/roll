@@ -11212,6 +11212,33 @@ trimming; fastsort's encoding without it: each fails the golden.
 - `exec/window.rs`: the partition test's `None => x.cmp_total(y)` (2026-10-25, `f691ed4cfc`);
 - `types/text.rs`: `bpchar_trim`'s body (2026-10-20, `2a71a91a59`).
 
+## A load's linked run settles once commits stop, not at once (agent 351)
+
+cand/a351-60 had the reclaim thread rewrite a load's linked run with column blocks at its next look.
+Counted whole (load through quiet and close, ROLL_COLBLOCKS=1), a TPC-H SF1 load cost +10.9%
+(484.7 → 537.4 G). Split by phase (`bench/loadphase.sh`):
+- the row runs' rewrite moved from the close (b57 134.0 G → 40.6 G) into the COPYs (214.4 → 340.6 G),
+  about 33 G dearer there;
+- the CREATE INDEX builds then read column blocks instead of the runs' row blocks (89.5 → 121.0 G).
+
+Now an `unsettled` run waits until no commit has come for `SETTLE_QUIET` (1 s). A load commits
+continuously, so its rewrite runs once after it, as the close's did. Read-only queries make no
+commits, so the 22 still finds its tables in column blocks.
+
+**Test:** `a_linked_run_in_l1_gets_column_blocks_in_the_background` also commits every 100 ms for 2.5 s
+and requires the run as it was meanwhile; the mutant without the quiet condition fails it.
+
+Also (352's post-landing notes on a351-60): `never` doesn't stop it (doc line); linked runs are cut per
+(table, index) segment (`spill::Runs::segs`), so judging by the first key is exact.
+
+**What it gives** (BENCH "A load's linked run settles once commits stop"), b57 (before cand/a351-60) vs
+n117, ROLL_COLBLOCKS=1:
+- the SF1 load counted whole: level (478.7 → 476.5 G), VmHWM level;
+- the 22 after a COPY load: −3.8% (11.19 → 10.76 G), where cand/a351-60 gave −10.2%. Part of the rewrite
+  now lands after the load's last commit, inside tpch01's warm-up and measured passes.
+
+cand/a351-65, agent 352 reviewing. Replaces lines of mine (cand/a351-60).
+
 ## REINDEX CONCURRENTLY keeps the index's stats; REINDEX SCHEMA / DATABASE a transaction per table (agent 351)
 
 Three follow-ups of cand/a351-59 (352's review) and the coordinator's list:
