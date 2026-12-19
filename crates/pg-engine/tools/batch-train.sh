@@ -80,6 +80,12 @@
 # "base <origin before>" and a line "<candidate> <its commits as landed>" each, which the full
 # suite reads to tell candidates apart.
 # More caps lines: "nice N" (the train's priority, tools/heavy.sh's HEAVY_NICE; 19 without) and
+# "groups 1": the regress stage runs each `test:` line's files side by side on both servers, as
+# pg_regress runs its schedule (PGREGRESS_GROUPS, tests/harness/regress.rs): 102 s for 297
+# on 2026-12-19, and the one place the engine is seen under concurrent sessions' DDL. Two
+# runs in a row matched the schedule's order unit for unit before it was switched on; a unit
+# that differs only so is a finding (it goes the way of any failing unit: the batch's second
+# pass, and a flake's line in the result and the ledger when it does not come back).
 # "incremental 1": the gate builds as an agent's quick-check does, on the build the last gate
 # left in $BT_HOME/wt/target (TRAIN_INCREMENTAL): 1 to 3 minutes where a build from nothing is
 # 11 to 12. That build then stays between batches (up to BT_GATE_MAX_MB, 25000; a unit,
@@ -244,6 +250,11 @@ train() {
   if [ -n "$CW" ] && systemctl --user set-property --runtime "pg-engine-batch-train-$(basename "$RUN")" CPUWeight="$CW" 2>/dev/null; then log "caps: weight $CW"; fi
   NI=$(cap nice) INC=$(cap incremental)
   [ -n "$NI$INC" ] && log "caps: ${NI:+nice $NI }${INC:+incremental $INC}"
+  # ("groups 1": regress in pg_regress's order, header. A unit that differs in a pass and not
+  # in the pass after it is a flake like a test's: in the result and the ledger, the batch
+  # held at the limit.)
+  GR=$(cap groups)
+  [ -n "$GR" ] && log "caps: groups $GR"
   [ -z "$NI" ] || export HEAVY_NICE="$NI"
   [ "$INC" = 1 ] && keepalive
   ICU=$H/icu4c/$(sha256sum "$WT/crates/pg-icu/build.rs" | cut -c1-16)
@@ -251,7 +262,7 @@ train() {
   # (No heavy slot: agents' parked jobs hold them while a train runs, heavy.sh's header.)
   HEAVY_NO_SLOT=1 taskset -c "$CPUS" "$WT/crates/pg-engine/tools/heavy.sh" env TRAIN_DIR="$TD" TRAIN_PREFIX="$P" PG_ICU_CACHE="$ICU" \
     ${J:+TRAIN_JOBS="$J"} ${T:+TRAIN_THREADS="$T"} ${PL:+TRAIN_POOL="$PL"} \
-    ${CJ:+TRAIN_CRASH_JOBS="$CJ"} ${RF:+TRAIN_REF_POOL="$RF"} ${INC:+TRAIN_INCREMENTAL="$INC"} \
+    ${CJ:+TRAIN_CRASH_JOBS="$CJ"} ${RF:+TRAIN_REF_POOL="$RF"} ${INC:+TRAIN_INCREMENTAL="$INC"} ${GR:+TRAIN_REGRESS_GROUPS=1} \
     ${RP:+TRAIN_PORTS="$RP"} ${IREF:+TRAIN_ISO_REF="127.0.0.1:$IREF"} TRAIN_NO_CHECKOUT=1 CARGO_TARGET_DIR="$WT/target" \
     TRAIN_STAGES="${1:-$GATE}" TRAIN_TESTS="${2:-}" \
     "${BT_TRAIN_SCRIPT:-$WT/crates/pg-engine/tools/verification-train.sh}" >>"$RUN/train.log" 2>&1

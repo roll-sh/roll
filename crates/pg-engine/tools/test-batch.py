@@ -39,7 +39,7 @@ TRAIN = r'''#!/bin/sh
 # Stand-in for verification-train.sh: a status file from what the worktree holds.
 WT=$(dirname "$CARGO_TARGET_DIR"); D=$TRAIN_DIR
 mkdir -p "$D"; rm -f "$D"/*.fails; : >"$D/status"
-echo "$(ls "$WT/marks" 2>/dev/null | tr '\n' ' ')| ${TRAIN_STAGES:-} | ${TRAIN_TESTS:-} | nice $(awk '{print $19}' /proc/self/stat) incremental ${TRAIN_INCREMENTAL:-0}" >>"$STUB_ROOT/passes"
+echo "$(ls "$WT/marks" 2>/dev/null | tr '\n' ' ')| ${TRAIN_STAGES:-} | ${TRAIN_TESTS:-} | nice $(awk '{print $19}' /proc/self/stat) incremental ${TRAIN_INCREMENTAL:-0} groups ${TRAIN_REGRESS_GROUPS:-0}" >>"$STUB_ROOT/passes"
 # (What an incremental build leaves: gone after a batch unless the gate keeps its build.)
 mkdir -p "$CARGO_TARGET_DIR/verify/incremental/pg_engine-1/s-1"; : >"$CARGO_TARGET_DIR/verify/incremental/pg_engine-1/s-1/dep-graph.bin"
 bad=
@@ -153,6 +153,22 @@ def batch(script, cands, caps='', stages=None, measuring=None):
                     out=r.stdout + r.stderr, took=took, measuring_at_end=bool(meas) and still, yielding=(root / 'bt/yielding').exists(),
                     built=(root / 'bt/wt/target/verify/incremental/pg_engine-1/s-1/dep-graph.bin').exists())
         return result, passes, ledger, more
+
+
+def regress_order():
+    """tools/ref-suites.sh (the real one) hands the gate's "groups 1" (TRAIN_REGRESS_GROUPS) to
+    the regress harness as PGREGRESS_GROUPS=1, and runs the harness as before without it."""
+    for groups, want in (('1', '1'), (None, '')):
+        with tempfile.TemporaryDirectory(prefix='ref-suites-') as d:
+            env = {k: v for k, v in os.environ.items() if k != 'TRAIN_REGRESS_GROUPS'}
+            if groups:
+                env['TRAIN_REGRESS_GROUPS'] = groups
+            sh_ = (f'D={d}; P=x; TOOLS={TOOLS}; run() {{ printf "%s" "${{PGREGRESS_GROUPS-unset}}" >{d}/seen; }}; '
+                   f'. {TOOLS}/ref-suites.sh; ref_suite regress 1 2; true')
+            r = subprocess.run(['sh', '-c', sh_], env=env, capture_output=True, text=True, timeout=60)
+            seen = Path(d, 'seen')
+            assert seen.exists(), f'the regress harness was not run (TRAIN_REGRESS_GROUPS={groups}): {r.stdout}{r.stderr}'
+            expect(seen.read_text(), want, f'PGREGRESS_GROUPS as the harness sees it with TRAIN_REGRESS_GROUPS={groups}')
 
 
 def measured(script):
@@ -325,7 +341,7 @@ def check(script, other=None):
         tiers = dict(l.split('=') for l in (TOOLS / 'train-tiers.sh').read_text().splitlines() if l.startswith('TIER_'))
         expect(more['stages'][0], tiers['TIER_GATE'], f'{name}: the first pass\'s stages')
         expect(set(more['stages'][1:]), set() if name == 'green' else {'build,tests'}, f'{name}: the later passes\' stages')
-        expect(more['seen'][0], 'nice 19 incremental 0', f'{name}: the train\'s priority and build without caps')
+        expect(more['seen'][0], 'nice 19 incremental 0 groups 0', f'{name}: the train\'s priority, build and regress order without caps')
         landed = [c.split()[1] for c in said if 'green' in c]
         expect([[l.split()[0] for l in rec] for rec in more['landed']], [['base'] + landed], f'{name}: the landing\'s record')
         assert all(len(l.split()) == 2 for l in more['landed'][0]), more['landed']
@@ -336,7 +352,10 @@ def check(script, other=None):
     _, _, _, more = batch(script, cands, stages='build,tests')
     expect((more['stages'], more['built'], more['asked']), (['build,tests'], False, []), 'BT_STAGES: the stages; no build left without "incremental 1"; nothing asked of the unit without "weight"')
     _, _, _, more = batch(script, cands, caps='nice 10\nincremental 1\nweight 300\n')
-    expect((more['seen'], more['built']), (['nice 10 incremental 1'], True), 'caps "nice 10" and "incremental 1": what the train saw; its build kept')
+    expect((more['seen'], more['built']), (['nice 10 incremental 1 groups 0'], True), 'caps "nice 10" and "incremental 1": what the train saw; its build kept')
+    # "groups 1": regress in pg_regress's order.
+    _, _, _, grouped = batch(script, cands, caps='groups 1\n')
+    expect(grouped['seen'], ['nice 19 incremental 0 groups 1'], 'caps "groups 1": the train is told')
     expect(more['asked'], ['--user set-property --runtime pg-engine-batch-train-run CPUWeight=300'], 'caps "weight 300": what is asked of the unit')
 
 
@@ -349,5 +368,6 @@ if __name__ == '__main__':
         del args[i:i + 2]
     check(args[0] if args else TOOLS / 'batch-train.sh', other)
     measured(args[0] if args else TOOLS / 'batch-train.sh')
+    regress_order()
     unpushed(args[0] if args else TOOLS / 'batch-train.sh')
     print('ok' + (f': the same candidates at fault and landed as {other}' if other else ''))

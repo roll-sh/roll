@@ -65,9 +65,11 @@
 //! - `PGREGRESS_SERIAL=1`: each file on the reference, then on the engine, then the next file.
 //!   By default the reference runs the schedule ahead on a thread of its own and the engine
 //!   follows file by file (the main suite; a contrib module's files run one side after the other).
-//! - `PGREGRESS_GROUPS=1` (an experiment): each `test:` line's files side by side on both
-//!   servers, as pg_regress runs the schedule. Not the suite's bar: the units' verdicts can
-//!   differ from the run in the schedule's order for reasons of concurrency alone.
+//! - `PGREGRESS_GROUPS=1`: each `test:` line's files side by side on both servers, as
+//!   pg_regress runs the schedule. The gate's order where the train's caps say "groups 1"
+//!   (tools/batch-train.sh): 102 s for 297, and it shows the engine under concurrent
+//!   sessions, which the schedule's order never does (it found 20 statements that failed
+//!   only so, 2026-12-18/19: HANDOFF, "regress as pg_regress runs it").
 //! - `PGREGRESS_KEEP=1`: keep the reference's database, roles and tablespaces (and the engine's
 //!   data directory, `$PGREGRESS_DIR/enginedata`) at the end, e.g. to dump the regression
 //!   database as `tests/pg_dump.rs` does.

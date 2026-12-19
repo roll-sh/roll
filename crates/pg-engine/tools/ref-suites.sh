@@ -31,8 +31,9 @@ ref_suite() {
     case $suite in
       regress)
         rm -rf "$D/pgr/report"; rm -f "$D/pgr/out/engine.log"; elogs=$D/pgr/out/engine.log
+        # (TRAIN_REGRESS_GROUPS=1, the gate's where its caps say "groups 1": pg_regress's order.)
         PGREGRESS_DIR=$D/pgr PGREGRESS_DB=regression_$P PGREGRESS_PORT=$port PGREGRESS_CONTAINER=$P-rref \
-          PGREGRESS_ENGINE_CONTAINER=$P-psql PGREGRESS_REPORT_DIR=$D/pgr/report \
+          PGREGRESS_ENGINE_CONTAINER=$P-psql PGREGRESS_REPORT_DIR=$D/pgr/report PGREGRESS_GROUPS=${TRAIN_REGRESS_GROUPS:+1} \
           run pg_regress pg_regress --exact --ignored --nocapture >"$D/regress.log" 2>&1
         REF_RC=$?; ref_left_engine; (exit $REF_RC) ;;
       iso)

@@ -45707,6 +45707,19 @@ it is the base arm that is saved, not the candidate's. tools/test-dist.py (stand
 and rustc); one run in the real tree with a stand-in cargo: key and build 0.6 s, the copy 0.4 s,
 index and status as before. No real dist build was made for this.
 
+**The gate's regress in pg_regress's order** (cand/a363-28). A caps line `groups 1`
+(tools/batch-train.sh) makes the gate's regress stage run each `test:` line's files side by
+side (PGREGRESS_GROUPS): 102 to 152 s (217 beside a gate's build) for 297 after the build, and the tests stage bounds the gate
+again. What it took: the order found 20 statements that failed only beside other sessions
+(role DDL "invalid length 4", "could not serialize access due to concurrent schema change",
+a duplicate pg_type key naming another session's type, "referenced type was concurrently
+dropped", a CREATE TABLE AS whose table its own transaction then did not see, a lost "used
+the temporary namespace" mark), fixed by agents 351, 361 and 352 between 2026-12-18 and
+12-19; the lists are in ~/.cache/coord-unowned-gaps.md. Switched on after two runs in a row
+on 9ef2d229d5 matched the schedule's order unit for unit. A unit that differs only in this
+order is a finding, not noise: it takes the batch's second pass, and when it does not come
+back it is a flake's line in the result and the ledger (the batch held at the third).
+
 **regress as pg_regress runs it** (cand/a363-17, an opt-in, not the gate's). `PGREGRESS_GROUPS=1`
 runs each `test:` line's files side by side on both servers. One run beside the schedule's
 order, same build: 265 s against 466 s, and 1,283 units newly differing in 38 files
