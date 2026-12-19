@@ -45,6 +45,7 @@ SELECT md5(string_agg(t, ',')), count(*) FROM (SELECT t FROM a361z_a INTERSECT A
 SELECT min(d), max(d), count(*) FROM (SELECT d FROM a361z_a EXCEPT SELECT d FROM a361z_b) s;
 SELECT * FROM (SELECT v FROM a361z_a INTERSECT SELECT v FROM a361z_b) s ORDER BY v NULLS FIRST LIMIT 3;
 SELECT count(*), count(w), sum(w) FROM (SELECT w FROM a361z_a INTERSECT ALL SELECT w FROM a361z_b) s;
+SELECT count(*), sum(v), md5(string_agg(t, ',' ORDER BY v, t)) FROM (SELECT v, t FROM a361z_a INTERSECT SELECT v, t FROM a361z_b) s;
 -- Equal values that differ: the first input's is kept (40.0 against 40.00; 'c5' against 'c5 ').
 SELECT md5(string_agg(n::text, ',' ORDER BY n)), count(*) FROM (SELECT n FROM a361z_a INTERSECT SELECT n FROM a361z_b) s;
 SELECT md5(string_agg(n::text, ',' ORDER BY n)), count(*) FROM (SELECT n FROM a361z_b INTERSECT SELECT n FROM a361z_a) s;
