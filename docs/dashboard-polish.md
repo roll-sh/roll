@@ -3082,7 +3082,7 @@ The twenty-second review (of #2723-#2724, and a pass over repo browsing) found, 
   `update_change` takes `assignee`. The page's sidebar has an Assignee part (the issue page's person
   picker, "Assign to me").
 
-## Revert a landed pull request (#TAG)
+## Revert a landed pull request (#3014)
 
 - `POST /changes/{id}/revert` opens a new pull request, the caller's (`Revert "<title>"`, "Reverts
   #n."), whose one commit (`Store::revert_branch`) sets every file the landed one's commits touched
