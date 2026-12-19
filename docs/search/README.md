@@ -2059,8 +2059,9 @@ Working order (2026-12-17: what touches security first, then 2026-12-07's order;
     with no privilege there is a 403, as on the local name, where Elasticsearch answers 200
     with the remote skipped;
   - `_terms_enum` narrows no wildcard: a reader of one index asking `it*` is a 403 naming
-    the others, on the local name and through a loopback alike. Whether 9.5.5 narrows the
-    wildcard to what the reader may enumerate, as it does for a search, wasn't run;
+    the others, on the local name and through a loopback alike, where 9.5.5 narrows the
+    wildcard to what the reader may enumerate, as it does for a search (200 over the one
+    index, on both names);
   - what a masked field costs (review 3021-r1, L4): `FieldTable::masked_names` walks the
     mapping once a shard when a search's scope is built and once a hit where a fetch has no
     scope, and every aggregation by a reader with masks rebuilds its restricted table a

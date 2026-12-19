@@ -741,22 +741,22 @@ async fn handle_inner(cluster: &Cluster, req: &EsRequest, admitted: Option<Admit
             // doesn't read.
             } else if !req.body.is_empty() && cluster.dialect != Dialect::OpenSearch && ctx.api.spec_in(cluster.dialect).body == BodySpec::None && !body_ignorable(ctx.api) {
                 Err(EsError::illegal_argument(format!("request [{} {}] does not support having a body", method, path)))
-            } else if let Err(e) = crate::remote::loopback_as_local(&ctx).map(|local| {
+            } else if let Err(e) = {
                 // A loopback remote's expressions, for an API that reads them as the local
                 // request they are: authorized below as that request.
-                if let Some(index) = local {
+                if let Some(index) = crate::remote::loopback_as_local(&ctx) {
                     ctx.route.params.retain(|(n, _)| *n != "index");
                     ctx.route.params.push(("index", index));
                 }
-            }) {
-                Err(e)
-            } else if let Err(e) = crate::xpack::security::authorize(&ctx).map(|narrowed| {
-                // Wildcards the security layer expanded to the user's authorized indices.
-                if let Some(index) = narrowed {
-                    ctx.route.params.retain(|(n, _)| *n != "index");
-                    ctx.route.params.push(("index", index));
-                }
-            }) {
+                let authorized = crate::xpack::security::authorize(&ctx).map(|narrowed| {
+                    // Wildcards the security layer expanded to the user's authorized indices.
+                    if let Some(index) = narrowed {
+                        ctx.route.params.retain(|(n, _)| *n != "index");
+                        ctx.route.params.push(("index", index));
+                    }
+                });
+                authorized.and_then(|()| crate::remote::refuse_link_beside_loopback(&ctx))
+            } {
                 Err(e)
             } else {
                 if let Some(a) = &audit {

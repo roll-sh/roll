@@ -4442,26 +4442,37 @@ async fn keys_reach_only_what_they_were_given() {
             by_index["signing_secret"].as_str().unwrap(),
             &json!({"key": by_index["id"], "cluster": "spoof", "exp": exp, "filter": {"term": {"tenant.keyword": "acme"}}}).to_string(),
         );
-        let read = |api: &'static str, index: &'static str| {
-            let req = e.http.post(format!("{}/{index}/{api}", e.es)).header("authorization", format!("ApiKey {narrowed}")).json(&json!({}));
+        let read = |api: &'static str, index: &'static str, body: Value| {
+            let req = e.http.post(format!("{}/{index}/{api}", e.es)).header("authorization", format!("ApiKey {narrowed}")).json(&body);
             async move {
                 let r = req.send().await.unwrap();
                 let status = r.status().as_u16();
                 (status, r.json::<Value>().await.unwrap_or(Value::Null))
             }
         };
-        let (s, v) = read("_search", "products").await;
-        assert_eq!((s, hits(&v)), (200, Some(vec!["1".to_string()])), "the derived key, locally: {v}");
-        let (s, v) = read("_search", "me:products").await;
-        assert_eq!((s, hits(&v)), (200, Some(vec!["1".to_string()])), "the derived key, through the loopback: {v}");
-        for api in ["_count", "_terms_enum", "_search?scroll=1m"] {
-            let (local, looped) = (read(api, "products").await, read(api, "me:products").await);
-            assert_eq!(local.0, looped.0, "{api}: {} and through the loopback {}", local.1, looped.1);
-            if api == "_count" && local.0 == 200 {
-                assert_eq!((local.1["count"].as_i64(), looped.1["count"].as_i64()), (Some(1), Some(1)), "{api}: {} {}", local.1, looped.1);
+        for index in ["products", "me:products"] {
+            let (s, v) = read("_search", index, json!({})).await;
+            assert_eq!((s, hits(&v)), (200, Some(vec!["1".to_string()])), "the derived key's search of {index}: {v}");
+            let (s, v) = read("_count", index, json!({})).await;
+            assert_eq!((s, v["count"].as_i64()), (200, Some(1)), "the derived key's count of {index}: {v}");
+        }
+        // Terms are enumerated only for a reader of every document, which a key with a filter
+        // never is: none, on both names (and none of globex's).
+        let enumerate = json!({"field": "tenant.keyword"});
+        let (local, looped) = (read("_terms_enum", "products", enumerate.clone()).await, read("_terms_enum", "me:products", enumerate.clone()).await);
+        assert_eq!((local.0, &local.1["terms"]), (200, &json!([])), "the derived key's terms: {}", local.1);
+        assert_eq!((looped.0, &looped.1["terms"]), (200, &json!([])), "the derived key's terms through the loopback: {}", looped.1);
+        // A browser key opens no scroll, through a loopback either.
+        for index in ["products", "me:products"] {
+            let (s, v) = read("_search?scroll=1m", index, json!({})).await;
+            assert_eq!(s, 400, "a browser key's scroll of {index}: {v}");
+        }
+        // An index the key doesn't reach is refused by the gate, on both names.
+        for (api, body) in [("_search", json!({})), ("_count", json!({})), ("_terms_enum", enumerate)] {
+            for index in ["other", "me:other"] {
+                let (s, v) = read(api, index, body.clone()).await;
+                assert_eq!(s, 403, "{api} on {index}, which the key doesn't reach: {v}");
             }
-            let (local, looped) = (read(api, "other").await, read(api, "me:other").await);
-            assert!(local.0 >= 400 && looped.0 >= 400, "{api} on an index the key doesn't reach: {} {} {} {}", local.0, local.1, looped.0, looped.1);
         }
     }
 }

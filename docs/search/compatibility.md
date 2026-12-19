@@ -3645,9 +3645,19 @@ the rest are skipped by the tests' own prerequisites.
   `_terms_enum`, `_mvt` and `_graph/explore`, as 9.5.5 reads a remote that is itself: the
   answer is the one the local name gives that reader (a role query, field level security,
   roll's per-index route and a browser or derived key bound it the same; `read_security`'s
-  `a_loopback_remote_reads_exactly_as_the_local_request` compares the two answers).
+  `a_loopback_remote_reads_exactly_as_the_local_request` compares the two answers). One
+  thing differs by design, as on 9.5.5: `_index` is `alias:index` on a remote's shard, in
+  the request's own query and in an alias's filter alike, so an alias filtered on
+  `{"term": {"_index": "items"}}` counts its documents by the local name and none through
+  the loopback (`security_remote_loopback.json`). A restriction that reads `_index` (a role
+  query, a bounding alias of the per-index route) is the index's own and answers the same
+  on both names.
   `_count`, a scroll and a point in time read the loopback's shards as a search does; the
-  other three are the local request, authorized as their own action on the local names.
+  other three are the local request, authorized as their own action on the local names,
+  and cross no link: naming a link beside the loopback (or a pattern matching both) is a
+  400 for them, whatever the reader's roles. A linked cluster's own request names no
+  further remote, a loopback included, on both dialects and for every API that reads one
+  (a 403; the Elasticsearch dialect's `_search` read it under the link's ceiling before).
   Different on purpose: a reader with no privilege on a loopback's index is refused (403), as
   on the local name, where Elasticsearch skips the remote and answers 200 with nothing
   (`skip_unavailable`). `_rank_eval` is authorized on its names as written, as on 9.5.5: a

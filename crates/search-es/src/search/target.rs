@@ -112,13 +112,7 @@ pub fn reader_targets(ctx: &Ctx, st: &ClusterState, req: &SearchRequest) -> EsRe
     let Some(plan) = crate::remote::plan(ctx.cluster, st, &req.indices)? else {
         return super::shard_targets(ctx.cluster, st, req);
     };
-    let linked: Vec<String> = req
-        .indices
-        .iter()
-        .filter(|e| crate::remote::split_expression(e).is_some_and(|(pattern, _)| plan.linked.iter().any(|a| crate::xcontent::filter::glob_match(pattern, a))))
-        .cloned()
-        .collect();
-    crate::meta::resolve::reject_remote(&linked)?;
+    crate::meta::resolve::reject_remote(&plan.linked_expressions(&req.indices))?;
     planned_targets(ctx, st, req, &plan)
 }
 
