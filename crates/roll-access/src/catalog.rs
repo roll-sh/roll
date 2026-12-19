@@ -440,6 +440,13 @@ fn search_remote(b: &Value) -> Vec<Lent> {
     b.get("cluster").and_then(Value::as_str).map(|p| Lent { kind: "search".into(), r#ref: p.into(), action: Action::Admin, folder: None, key: None }).into_iter().collect()
 }
 
+/// The roll Postgres project a search connector reads (`project`): `reveal` on it, since roll makes
+/// a role there that reads every table for the cluster. A body without one lends nothing, and
+/// search refuses it before anything is made.
+fn search_postgres_link(b: &Value) -> Vec<Lent> {
+    b.get("project").and_then(Value::as_str).map(|p| Lent { kind: "postgres".into(), r#ref: p.into(), action: Action::Reveal, folder: None, key: None }).into_iter().collect()
+}
+
 /// What an apps link's kind is, as a rule names it: its product and the resource kind its ids are.
 pub fn link_target(kind: &str) -> Option<(&'static str, &'static str)> {
     Some(match kind {
@@ -2167,6 +2174,16 @@ static ROWS: &[Row] = &[
     // A roll stream's topic into the cluster: `read` on the stream is asked by search itself
     // (`Grant::allows`, and roll-access for the maker on every read).
     row("POST", "/v1/search/clusters/{id}/connectors/roll-stream", "search", W, one(PG, "cluster")),
+    // A roll Postgres table or query into the cluster: roll makes a reader role of the connector's
+    // own on the database, whose password only a sync ever holds, so linking lends the database
+    // (`reveal` on it, as linking it to a roll apps service does); search asks the maker's reveal
+    // again on every sync. Listing, reading, pausing and deleting the links are the cluster's.
+    row("POST", "/v1/search/clusters/{id}/connectors/roll-postgres", "search", W, one(PG, "cluster")).lends(Lend::Each(search_postgres_link)),
+    row("GET", "/v1/search/clusters/{id}/connectors/roll-postgres", "search", R, one(PG, "cluster")),
+    row("GET", "/v1/search/clusters/{id}/connectors/roll-postgres/{connector}", "search", R, one(PG, "cluster")),
+    row("DELETE", "/v1/search/clusters/{id}/connectors/roll-postgres/{connector}", "search", D, one(PG, "cluster")),
+    row("POST", "/v1/search/clusters/{id}/connectors/roll-postgres/{connector}/pause", "search", W, one(PG, "cluster")),
+    row("POST", "/v1/search/clusters/{id}/connectors/roll-postgres/{connector}/resume", "search", W, one(PG, "cluster")),
     row("GET", "/v1/search/clusters/{id}/export", "search", R, one(PG, "cluster")),
     row("PUT", "/v1/search/clusters/{id}/export", "search", ADMIN, one(PG, "cluster")),
     row("DELETE", "/v1/search/clusters/{id}/export", "search", ADMIN, one(PG, "cluster")),
@@ -3069,13 +3086,15 @@ static ROWS: &[Row] = &[
     row("GET", "/v1/code/me/changes", "code", R, list("repo")),
     row("GET", "/v1/code/me/work", "code", R, list("repo")),
     // A person's own profile (bots.md §7.9): theirs, no repo named. What steers their bots (writing
-    // it, who reads it) is their signed-in session's; forgetting is any of their credentials'.
+    // it, who reads it, restoring a forgotten entry) is their signed-in session's; forgetting is any of
+    // their credentials' (kept a week).
     row("GET", "/v1/code/me/profile", "code", R, Tgt::Product),
     row("POST", "/v1/code/me/profile", "code", W, Tgt::Product).session_only("writing your profile", "/dashboard/settings/profile"),
-    row("PUT", "/v1/code/me/profile/settings", "code", W, Tgt::Product).session_only("changing who reads your preferences", "/dashboard/settings/profile"),
+    row("PUT", "/v1/code/me/profile/settings", "code", W, Tgt::Product).session_only("changing who reads your preferences and notes", "/dashboard/settings/profile"),
     row("PATCH", "/v1/code/me/profile/{id}", "code", W, Tgt::Product).session_only("writing your profile", "/dashboard/settings/profile"),
     row("DELETE", "/v1/code/me/profile/{id}", "code", W, Tgt::Product),
     row("POST", "/v1/code/me/profile/{id}/confirm", "code", W, Tgt::Product).session_only("confirming what a bot saved to your profile", "/dashboard/settings/profile"),
+    row("POST", "/v1/code/me/profile/{id}/restore", "code", W, Tgt::Product).session_only("restoring what was forgotten from your profile", "/dashboard/settings/profile"),
     row("GET", "/v1/code/inbox/count", "code", R, Tgt::Product),
     // A person's email setting: theirs alone (`not_a_person` for a token with no person).
     row("GET", "/v1/code/me/email", "code", R, Tgt::Product),
@@ -3168,6 +3187,8 @@ static ROWS: &[Row] = &[
     row("DELETE", "/v1/code/repos/{owner}/{repo}/star", "code", M, one(REPO, "repo")).refuses_without_person(person_only::FOLLOWING),
     row("PUT", "/v1/code/repos/{owner}/{repo}/releases/watch", "code", M, one(REPO, "repo")).refuses_without_person(person_only::RELEASE_WATCH),
     row("DELETE", "/v1/code/repos/{owner}/{repo}/releases/watch", "code", M, one(REPO, "repo")).refuses_without_person(person_only::RELEASE_WATCH),
+    row("PUT", "/v1/code/repos/{owner}/{repo}/watch", "code", M, one(REPO, "repo")).refuses_without_person(person_only::WATCHING),
+    row("DELETE", "/v1/code/repos/{owner}/{repo}/watch", "code", M, one(REPO, "repo")).refuses_without_person(person_only::WATCHING),
     row("*", "/v1/code/threads/{id}", "code", M, one(PG, "thread")),
     row("*", "/v1/code/threads/{id}/", "code", M, one(PG, "thread")),
     row("*", "/v1/code/work/{id}", "code", M, one(PG, "work")),

@@ -726,7 +726,7 @@ async fn functions_for(apps: &Arc<Apps>, ext: &Extensions, b: &mut Value) -> Res
 async fn keep_functions_for(apps: &Arc<Apps>, site: Option<String>, id: &str) -> Result<(), Error> {
     if let Some(site) = site {
         let id = id.to_string();
-        apps.db(move |s| s.state_or(&crate::store::functions_key(&site), &id)).await?;
+        apps.keep_functions(&site, &id).await?;
     }
     Ok(())
 }
@@ -3266,12 +3266,18 @@ async fn delete_private_network(State(apps): S, Path((id, env)): Path<(String, S
 /// `POST …/data/copy`: a Postgres database copied into the linked one, as a job; see
 /// `crate::data_copy`.
 async fn data_copy(State(apps): S, Path((id, env)): Path<(String, String)>, ext: Extensions, b: Bytes) -> R {
-    let body = body(&b)?;
-    // Into production's database (review 33, finding 2): the source's dump runs as its owner, so
+    let mut body = body(&b)?;
+    // The reference as the copy reads it (review 34, finding 4): trimmed once here, so the check
+    // below and the copy see the same one.
+    if let Some(Value::String(r)) = body.get_mut("from_secret_ref") {
+        *r = r.trim().to_string();
+    }
+    // Into production's database (review 33, finding 2; review 34, finding 1: wherever the copy
+    // starts, when its target is production's database): the source's dump runs as its owner, so
     // it asks what changing production's code asks, and never takes a preview's or an untrusted
     // environment's reference. Production's own source is as before.
-    if env == crate::model::PRODUCTION {
-        check_production_code(&apps, &ext, &id, "copying another database into production's").await?;
+    if apps.copy_targets_production(&id, &env).await? {
+        check_production_code(&apps, &ext, &id, copy_into_production(&env)).await?;
         if let Some(Ok(Some(r))) = body.get("from_secret_ref").and_then(Value::as_str).map(roll_secrets_ref::Reference::parse)
             && r.env != crate::model::PRODUCTION
         {
@@ -3285,6 +3291,15 @@ async fn data_copy(State(apps): S, Path((id, env)): Path<(String, String)>, ext:
     Ok((StatusCode::ACCEPTED, Json(job)).into_response())
 }
 
+/// What a copy into production's database is called in its 403: from production, or from an
+/// environment that has no data of its own (its target is the linked database production uses).
+fn copy_into_production(env: &str) -> &'static str {
+    match env == crate::model::PRODUCTION {
+        true => "copying another database into production's",
+        false => "copying another database into production's database (this environment has no data of its own)",
+    }
+}
+
 /// `GET …/data/copy/{copy}`: a copy that follows its source, and how far behind it the target
 /// is; see `crate::data_follow`.
 async fn data_copy_status(State(apps): S, Path((id, env, copy)): Path<(String, String, String)>) -> R {
@@ -3294,8 +3309,12 @@ async fn data_copy_status(State(apps): S, Path((id, env, copy)): Path<(String, S
 /// `POST …/data/copy/{copy}/cutover`: the environment moved onto the database the copy followed
 /// into, each step's outcome answered.
 async fn data_copy_cutover(State(apps): S, Path((id, env, copy)): Path<(String, String, String)>, ext: Extensions, b: Bytes) -> R {
-    if env == crate::model::PRODUCTION {
-        check_production_code(&apps, &ext, &id, "moving production onto another database").await?;
+    if apps.copy_targets_production(&id, &env).await? {
+        let what = match env == crate::model::PRODUCTION {
+            true => "moving production onto another database",
+            false => "cutting production's database over to another (this environment has no data of its own)",
+        };
+        check_production_code(&apps, &ext, &id, what).await?;
     }
     let out = apps.cut_over(&id, &env, &copy, body(&b)?, actor(&ext)).await?;
     apps.audit("data.copy_cutover", &id, &env, actor(&ext), json!({ "job": copy, "ok": out["ok"], "steps": out["steps"].as_array().map(|s| s.iter().map(|s| json!({ "step": s["step"], "ok": s["ok"] })).collect::<Vec<_>>()) })).await;

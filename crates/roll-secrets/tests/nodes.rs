@@ -876,7 +876,7 @@ impl Regions {
         // The home as rolld serves it with regions: each write's answer carries the seq of the
         // beat after it, read (only `secrets:beacon` beats: here, the test).
         let h = home.clone();
-        let router = roll_region::stamp(roll_secrets::router(home.clone()), Arc::new(move || h.beacon().map_err(|e| e.to_string())), roll_secrets::region::writes);
+        let router = roll_region::stamp(roll_secrets::router(home.clone()), Arc::new(move || h.beacon().map_err(|e| e.to_string())), roll_secrets::region::stamp);
         let link = Arc::new(LinkToHome { router, secrets: home.clone(), down: Default::default(), forwarded: Default::default(), seen: Default::default() });
         let (clock, offset) = test_clock();
         let r = reader.clone();

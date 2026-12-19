@@ -213,6 +213,11 @@ struct Args {
     /// "Egress").
     #[arg(long, env = "ROLL_PREVIEWS_NETWORKS", default_value = "10.253.0.0/16")]
     previews_networks: roll_net::subnets::Pool,
+    /// Neon's API for previews whose rules take their database from Neon (docs/previews.md, "A
+    /// database that isn't roll's"): Neon's own unless set. The operator's, for tests and local
+    /// development (a mock of it on a private address is reached then); never a tenant's.
+    #[arg(long, env = "ROLL_PREVIEWS_NEON_URL")]
+    previews_neon_url: Option<String>,
     /// roll code checks running at once from this node on Fargate (each its own task;
     /// `ROLL_CODE_RUNNER`, see `isolation.rs`). On Docker, checks run in containers packed within
     /// `ROLL_CODE_NODE_CPUS` and `ROLL_CODE_NODE_MEMORY_MB` instead (docs/code/ci.md).
@@ -1052,6 +1057,16 @@ async fn run_with(mut args: Args) -> anyhow::Result<()> {
         if let Some(st) = &streams {
             s.control.set_streams(std::sync::Arc::new(search::streams_for_search(st.broker.clone(), products_api.routes(), access.clone())));
         }
+        // `roll_postgres` connectors read a roll Postgres branch as a reader role of their own, while
+        // whoever linked them may still reveal the database (docs/search/architecture.md).
+        if let Some(p) = &postgres {
+            s.control.set_postgres(std::sync::Arc::new(search::PostgresForSearch { control: p.control.clone(), access: access.clone() }));
+        }
+        // What each roll Postgres link is doing reaches every canvas its cluster is on, live
+        // (docs/workspace.md, "Parts of a resource"): the broadcast only triggers the workspace's
+        // durable `resource.changed`, and one it drops under lag is caught by the dashboard's next
+        // read of the cluster, whose `status.connectors` is the truth.
+        search::connector_states_to_workspace(s.control.connector_events(), workspace.clone());
         // Health alerts post to chat through roll code's installs, and send as far as their maker
         // may still read the cluster, as roll-access decides it on every send.
         s.control.set_alert_chat(std::sync::Arc::new(search::AlertChat { accounts: people.accounts.clone(), code: code.as_ref().map(|c| c.code.clone()) }));
@@ -1193,7 +1208,7 @@ async fn run_with(mut args: Args) -> anyhow::Result<()> {
         rt.set_intercepts(i);
     }
     if let Some(c) = &code {
-        secrets.set_code_refs(std::sync::Arc::new(secrets::CodeRefs(c.code.clone())));
+        secrets.set_code_refs(std::sync::Arc::new(secrets::CodeRefs { code: c.code.clone(), access: access.clone(), accounts: offboarding.clone() }));
     }
     // Reach names the services and sandboxes that hold a folder's values.
     secrets.set_reach_holders(std::sync::Arc::new(secrets::ReachHolders { workspace: workspace.clone(), apps: apps.as_ref().map(|a| a.apps.clone()), code: code.as_ref().map(|c| c.code.clone()) }));
@@ -1202,13 +1217,7 @@ async fn run_with(mut args: Args) -> anyhow::Result<()> {
         let secrets = secrets.clone();
         access.on_leaked("rlq_", move |token, why| secrets.cancel_leaked_value_request(token, why));
     }
-    let mut secrets_router = roll_secrets::router(secrets.clone()).layer(axum::middleware::map_request(secrets::from_roll_mcp));
-    // The home of several regions: each write's answer carries the beacon `seq` of the beat after
-    // it, so the caller's reads in a read region wait for it (docs/secrets/multi-region.md, 4.8).
-    if regions.as_ref().is_some_and(|r| r.is_home()) {
-        let s = secrets.clone();
-        secrets_router = roll_region::stamp(secrets_router, std::sync::Arc::new(move || s.beacon().map_err(|e| e.to_string())), roll_secrets::region::writes);
-    }
+    let secrets_router = roll_secrets::router(secrets.clone()).layer(axum::middleware::map_request(secrets::from_roll_mcp));
     router = router.merge(secrets_router).merge(gateways.router());
     // The home of several regions: its beacon, beaten once a second on one node, asked by the
     // read regions.
@@ -1283,6 +1292,13 @@ async fn run_with(mut args: Args) -> anyhow::Result<()> {
     // …and another site's fonts a preview's session replay shows, fetched when it's kept.
     if let Some(e) = &previews_engine {
         let _ = e.outside.set(secrets::page_fetch(args.code_webhook_allow_private.unwrap_or(!auth.enforcing())));
+        // …and Neon's API, which a project's own key in roll secrets makes its previews' branches on.
+        match roll_previews::neon::Api::new(args.previews_neon_url.as_deref()) {
+            Ok(api) => {
+                let _ = e.neon.set(api);
+            }
+            Err(err) => tracing::warn!(error = %err, "previews: Neon's API is off"),
+        }
     }
     // Approvals can be posted to a Slack channel through roll code's chat ops.
     if let Some(c) = &code {
@@ -1377,6 +1393,17 @@ async fn run_with(mut args: Args) -> anyhow::Result<()> {
         .merge(on.off_routes())
         .merge(roll_access::oauth::public_router(access.clone()))
         .merge(auth.gate("api", router));
+    // The home of several regions: each write's answer, roll secrets' and those of the products a
+    // read region's reads rest on (a new token, a session, a member), carries the beacon `seq` of
+    // the beat after it, so the caller's reads in a read region wait for it
+    // (docs/secrets/multi-region.md, 4.8). Inside CORS, so a browser reads it and a 400.
+    let router = match regions.as_ref().filter(|r| r.is_home()) {
+        Some(_) => {
+            let s = secrets.clone();
+            roll_region::stamp(router, std::sync::Arc::new(move || s.beacon().map_err(|e| e.to_string())), region::stamps)
+        }
+        None => router,
+    };
     // MCP's server card and the AI Catalog answer any origin with CORS of their own (a browser's
     // preflight for `If-None-Match` too), so they sit outside the dashboard's, which would answer
     // that preflight for the dashboard's origins only. `/v1/mcp` itself keeps the dashboard's.

@@ -88,6 +88,7 @@ mod tests {
         "addr-file", // where rolld writes its listeners' addresses
         "nosql-cluster-name", // what NoSQL clients are told the cluster is called
         "code-hosts-allow-private", // a switch: whether roll code may reach git hosts on private addresses
+        "previews-neon-url", // Neon's API, which previews call out to for a preview's database branch
     ];
 
     /// Every argument that names a host is either one roll serves (and its value reaches the

@@ -4,6 +4,26 @@ The ranked work list and the log of roll secrets' review rounds. It's internal: 
 
 ## Next
 
+**State, 2026-12-19 14:00 CET.** The ninety-first review is done (#3017, with approved reveals traced end to end again), and every finding from it is fixed on main. roll MCP's fleet hop landed (#3016), which closes the 88th's H1 and the 89th's H2. Since #3018:
+- #3024 (SECURITY), the 91st's fixes:
+  - High: the migration that records links made before roll recorded them now runs project by project. A project whose key won't open defers only itself, and once it's done no start opens every project's key again.
+  - Medium:
+    - A previews environment can't be renamed, or have its expiry changed, by anyone but roll previews.
+    - A change request that adds a link into an environment that asks for approved reveals needs its author's lasting approval, spent when it's applied. A token with no person never stands in for a gated author.
+    - The every-read check on trusted ephemeral environments costs one query when the project has no gated environment, and opens the data key only for rows from before `refs`.
+  - Low: digests skip unrecorded references; people see why an unheld environment withheld its keys; rows nobody made read "made before"; the label refusal says what to do; restores skip previews' environments quietly.
+- #3037: read-your-writes for writes outside secrets' router. One stamp layer at the home covers roll-access (tokens, rules, OAuth, workload grants), accounts (sign-ins, step-up), the workspace (members, roles) and the products that write into secrets in process (apps, search, previews). A token or session the region's replica doesn't know yet goes home instead of answering 401. `roll` and the dashboard keep the seq too.
+  - Documented, not fixable without phase 3: a revocation, sign-out or removed member that a read region's replica hasn't replayed is still honoured there, for up to 60 s for names and metadata and about 5 s for values. The deny ledger closes it.
+- #3038 (roll MCP's gap review 17, item 4): a person's `health?code=true`, and dismissing an `unreferenced` finding, asks roll code whether they can read each repository on the canvas: by the person for a session, and through the gate and then roll code for a token. It no longer asks their session grant, which holds no `code` rules. This found that `Access::acting_may` can't decide a session on roll code; the watchdog passed that on for roll apps' half of the item.
+
+Ranked next:
+1. Multi-region phase 3 (the deny ledger, which also closes revocations in a read region) and a second region on roll.sh: **waiting on the operator's answers to multi-region.md §7.**
+2. The ninety-second review (cold, read only): #3024, #3037 and #3038, the stamp layer across every product, and `may_read`'s two paths.
+3. EST through a trusted TLS-terminating proxy, then SCEP and CMP for Intune and Jamf fleets (L).
+4. Lasting access that expires and is re-approved, with each lasting-access row's last use, and unused ones flagged, as Infisical, Vault and AWS's access analyzer do (M).
+5. Bound `roll://` references on the lasting-access list: the products that bind them report their bindings' makers (M).
+6. Serving reads through a home outage (L, after phase 3).
+
 **State, 2026-12-19 04:00 CET.** The ninetieth review is done (#3009 and #3010, read together), and every finding from it is fixed on main. Since #3011:
 - #3017 (SECURITY, the 90th's H1): every trusted ephemeral environment is checked at every read, not only roll previews' labelled ones, and the `preview` label is roll previews' alone (anyone else setting, changing or removing it gets 403). A trusted ephemeral environment on a base that asks for approved reveals is lasting access (kind `base`): creating one needs a lasting approval for exactly that base, never a look, and it's listed for approvers with "Delete environment". Those already there are recorded as made before.
   - Medium: references in rows from before `refs` was stored are recorded too (opened with the project's key, only the references kept), so they keep resolving. A writer's own approved reference no longer drops a preview to untrusted.

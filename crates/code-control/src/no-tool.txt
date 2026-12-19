@@ -239,6 +239,11 @@ GET /v1/code/repos/{owner}/{repo}/releases/latest                               
 GET /v1/code/repos/{owner}/{repo}/releases/watch                                a person's own watch of a repo's releases, on its Releases page
 PUT /v1/code/repos/{owner}/{repo}/releases/watch                                a person watching a repo's releases into their inbox: their call
 DELETE /v1/code/repos/{owner}/{repo}/releases/watch                             a person no longer watching a repo's releases
+GET /v1/code/repos/{owner}/{repo}/watch                                         a person's own watch of a repo, on its header
+PUT /v1/code/repos/{owner}/{repo}/watch                                         a person choosing what of a repo reaches their inbox: their call
+DELETE /v1/code/repos/{owner}/{repo}/watch                                      a person back to participating in a repo
+GET /v1/code/repos/{owner}/{repo}/milestones/{number}                           one milestone's page; list_milestones answers each one whole
+DELETE /v1/code/repos/{owner}/{repo}/milestones/{number}                        deleting a milestone takes it off every item in it: a person's call
 GET /v1/code/repos/{owner}/{repo}/releases/latest/download/{name}               the latest release's file, a link for a browser or curl
 GET /v1/code/repos/{owner}/{repo}/releases/download/{*path}                     a release's file by tag and name, a link for a browser or curl
 GET /v1/code/repos/{owner}/{repo}/releases/tags/{*tag}                          one release's page, in the dashboard; list_releases has each one whole
@@ -295,7 +300,8 @@ PUT /v1/code/work/{id}/subscription                                             
 DELETE /v1/code/work/{id}/subscription                                          a person unsubscribing from a thread of their own inbox, in the dashboard
 GET /v1/code/me/profile                                                         a person's own profile, read in the dashboard: a bot reads its person's with read_my_profile
 POST /v1/code/me/profile                                                        a person's, in their signed-in session: a bot saves for its person with save_to_profile, in their chat
-PUT /v1/code/me/profile/settings                                                a person's, in their signed-in session: who reads their preferences is never a token's call
+PUT /v1/code/me/profile/settings                                                a person's, in their signed-in session: who reads their preferences and notes is never a token's call
 PATCH /v1/code/me/profile/{id}                                                  a person's, in their signed-in session: a token's edit would make its words the person's
 DELETE /v1/code/me/profile/{id}                                                 a person's own profile: a bot forgets for its person with forget_from_profile
 POST /v1/code/me/profile/{id}/confirm                                           a person's, in their signed-in session: a bot never confirms what it wrote for them
+POST /v1/code/me/profile/{id}/restore                                           a person's, in their signed-in session: what comes back steers their bots again

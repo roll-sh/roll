@@ -3126,7 +3126,7 @@ async fn a_writer_of_both_repos_runs_another_changes_service_in_the_preview() {
 
 /// Who may pair, and with what: a repo the preview's project doesn't stand for, someone who
 /// can't push to the other repo, and a fork's head (approved or not) are each refused saying why,
-/// and nothing is kept or run. A change that stops being its repo's own code is let go of too.
+/// and nothing is kept or run.
 #[tokio::test]
 async fn pairing_with_a_fork_a_repo_you_cant_push_to_or_one_outside_the_project_is_refused() {
     use roll_workspace::{Kind as Res, Scope};
@@ -3175,27 +3175,67 @@ async fn pairing_with_a_fork_a_repo_you_cant_push_to_or_one_outside_the_project_
     e.engine.pass().await.unwrap();
     assert!(e.engine.store.preview(&id).unwrap().with.is_empty() && e.engine.store.preview(&ada.id).unwrap().with.is_empty(), "nothing kept of a refusal");
     assert_eq!(runs_api(), "cs_api0", "and nothing run");
+}
 
-    // Paired with the repo's own change, which then stops being its repo's own code: let go of,
-    // and never run at that head. So is one whose repo the project stops standing for.
-    e.engine.pair(&id, "acme/api", 481, "@octo", &everything).await.unwrap();
+/// A pairing holds only while it could still be asked for: when the followed change turns into
+/// a fork's (approved or not), is deleted, or its repo leaves the project's canvas, the next
+/// discovery lets it go. The repo is back at its usual head (off the canvas, its service goes),
+/// the fork's head never runs, and the activity says why. Each is what a roll code event wakes:
+/// the project's discovery and the converge it makes due, not a whole sweep.
+#[tokio::test]
+async fn a_pairing_lets_go_when_its_change_is_a_forks_leaves_the_project_or_is_deleted() {
+    use roll_workspace::{Kind as Res, Scope};
+    let e = env(json!({ "enabled": true, "resources": { "redis:rdb_cache": "skip" } }));
+    e.code.open(change("chg_web", 4));
+    e.code.open(ChangeInfo { repo: "acme/api".into(), head: "cs_api481".into(), github_pr: Some(481), ..change("chg_api", 9) });
     e.engine.pass().await.unwrap();
-    assert_eq!(runs_api(), "cs_api481");
-    e.ws.remove(Scope::All, &e.project, Res::Repo, "acme/api").unwrap();
-    e.engine.pass().await.unwrap();
-    assert!(e.engine.store.preview(&id).unwrap().with.is_empty(), "a repo off the canvas");
-    e.ws.place(Scope::All, &e.project, Res::Repo, "acme/api", 0.0, 0.0).unwrap();
-    e.engine.pair(&id, "acme/api", 481, "@octo", &everything).await.unwrap();
-    e.engine.pass().await.unwrap();
-    assert_eq!(runs_api(), "cs_api481");
+    let id = e.engine.store.row_by_change("chg_web").unwrap().unwrap().id;
+    // Where the other repo's service runs (none: not deployed).
+    let runs_api = || e.apps.deployed.lock().get(&(id.clone(), "api".to_string())).cloned().unwrap_or_default();
+    let paired = || e.engine.store.preview(&id).unwrap().with.iter().map(|w| w.label()).collect::<Vec<_>>();
+    let said = |why: &str| e.engine.store.activity(&id).unwrap().iter().any(|a| a.message == format!("acme/api runs at its usual head again: it ran acme/api#481's, and {why}"));
+    let both = Pushes(&["acme/api", "acme/web"]);
+    // What a roll code event about the project's repos wakes.
+    let woken = || async {
+        e.engine.want(&e.project);
+        e.engine.tick().await.unwrap();
+    };
+    let pair = || async {
+        e.engine.pair(&id, "acme/api", 481, "@octo", &both).await.unwrap();
+        woken().await;
+        assert_eq!((paired(), runs_api()), (vec!["acme/api#481".to_string()], "cs_api481".to_string()), "paired");
+    };
+
+    // Its code isn't its repo's own any more (a fork's head, approved to run in its own preview).
+    pair().await;
     e.code.edit("chg_api", |c| {
         c.trusted = false;
         c.approved = true;
         c.head = "cs_forked".into();
     });
-    e.engine.pass().await.unwrap();
-    assert_eq!(runs_api(), "cs_api0");
-    assert!(e.engine.store.preview(&id).unwrap().with.is_empty());
+    woken().await;
+    assert_eq!((paired(), runs_api()), (Vec::<String>::new(), "cs_api0".to_string()), "a fork's head: let go, never run");
+    assert!(said("that change's code isn't its repo's own any more"));
+    e.code.edit("chg_api", |c| {
+        c.trusted = true;
+        c.head = "cs_api481".into();
+    });
+
+    // The change is deleted.
+    pair().await;
+    let kept = e.code.changes.lock().remove("chg_api").unwrap();
+    woken().await;
+    assert_eq!((paired(), runs_api()), (Vec::<String>::new(), "cs_api0".to_string()), "a deleted change: let go");
+    assert!(said("that change was deleted"));
+    e.code.open(kept);
+
+    // The project stops standing for its repo (taken off the canvas): let go, and its service
+    // goes with it.
+    pair().await;
+    e.ws.remove(Scope::All, &e.project, Res::Repo, "acme/api").unwrap();
+    woken().await;
+    assert_eq!((paired(), runs_api()), (Vec::<String>::new(), String::new()), "a repo off the canvas: let go");
+    assert!(said("its repo is no longer one this project stands for"));
 }
 
 /// The page a change is about leads its screenshot run, ahead of the project's other widths and
