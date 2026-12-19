@@ -2042,8 +2042,8 @@ async fn a_persons_token_that_reads_code_searches_her_repos() {
         body["results"].as_array().unwrap_or_else(|| panic!("{body}")).iter().map(|r| r["id"].as_str().unwrap_or_default().to_string()).collect::<Vec<_>>()
     };
     let search = "/v1/code/search?q=needle";
-    assert_eq!(found(call(None, get.clone(), search, None).await), [change.clone()], "her session");
-    assert_eq!(found(call(Some(&tokens[0]), get.clone(), search, None).await), [change.clone()], "her token that reads roll code");
+    assert_eq!(found(call(None, get.clone(), search, None).await), std::slice::from_ref(&change), "her session");
+    assert_eq!(found(call(Some(&tokens[0]), get.clone(), search, None).await), std::slice::from_ref(&change), "her token that reads roll code");
     assert!(found(call(Some(&tokens[1]), get.clone(), search, None).await).is_empty(), "her token that reads only ada/docs");
 }
 
