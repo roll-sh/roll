@@ -86,6 +86,10 @@
 # time there; a measurement cannot begin while a train runs, and the one a train did not wait
 # out (BT_MEASURE_WAIT) keeps the stage where it was. A trial (2026-12-19): the pass's
 # cpus.log says what each stage ran on.
+# Three gates with it: tests 179, 205 and 209 s where nine without took 214 to 286, on 11 CPUs
+# with a task waiting 6 to 15% of the time (8.4 and 46% before). "widepool N": the pool of a
+# stage that does run there too (TRAIN_WIDE_POOL); "pool" stays the full suite's and that of a
+# stage a measurement keeps on the train's CPUs.
 # More caps lines: "nice N" (the train's priority, tools/heavy.sh's HEAVY_NICE; 19 without) and
 # "groups 1": the regress stage runs each `test:` line's files side by side on both servers, as
 # pg_regress runs its schedule (PGREGRESS_GROUPS, tests/harness/regress.rs): 102 s for 297
@@ -265,6 +269,9 @@ train() {
   # ("wide 1": the tests' processes on the measurement lanes' CPUs too, header.)
   WD=$(cap wide)
   [ -n "$WD" ] && log "caps: wide $WD (${BT_WIDE_CPUS:-6-17,24-35})"
+  # ("widepool N": the pool of a stage that does run there, header.)
+  WP=$(cap widepool)
+  [ -n "$WP" ] && log "caps: widepool $WP"
   [ -z "$NI" ] || export HEAVY_NICE="$NI"
   [ "$INC" = 1 ] && keepalive
   ICU=$H/icu4c/$(sha256sum "$WT/crates/pg-icu/build.rs" | cut -c1-16)
@@ -274,6 +281,7 @@ train() {
     ${J:+TRAIN_JOBS="$J"} ${T:+TRAIN_THREADS="$T"} ${PL:+TRAIN_POOL="$PL"} \
     ${CJ:+TRAIN_CRASH_JOBS="$CJ"} ${RF:+TRAIN_REF_POOL="$RF"} ${INC:+TRAIN_INCREMENTAL="$INC"} ${GR:+TRAIN_REGRESS_GROUPS=1} \
     ${WD:+TRAIN_WIDE_CPUS="${BT_WIDE_CPUS:-6-17,24-35}"} \
+    ${WP:+TRAIN_WIDE_POOL="$WP"} \
     ${RP:+TRAIN_PORTS="$RP"} ${IREF:+TRAIN_ISO_REF="127.0.0.1:$IREF"} TRAIN_NO_CHECKOUT=1 CARGO_TARGET_DIR="$WT/target" \
     TRAIN_STAGES="${1:-$GATE}" TRAIN_TESTS="${2:-}" \
     "${BT_TRAIN_SCRIPT:-$WT/crates/pg-engine/tools/verification-train.sh}" >>"$RUN/train.log" 2>&1

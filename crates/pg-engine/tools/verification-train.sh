@@ -82,6 +82,10 @@
 #                  theirs waiting for one 46% of the time (gate 20261219-215619). Builds,
 #                  clippy and the reference suites stay on the train's CPUs. What a stage
 #                  ran on: $TRAIN_DIR/cpus.log.
+#   TRAIN_WIDE_POOL  TRAIN_POOL for a stage that does run on those CPUs too (not for one a
+#                  measurement keeps on the train's own, nor for a train without
+#                  TRAIN_WIDE_CPUS): on them the stage was its work over the pool's five
+#                  (176, 202, 206 s of 179, 205, 209), with 11 of 36 CPUs in use.
 #   TRAIN_POOL     the test binaries tests and checked each run at once (default 1: one after
 #                  another, as cargo test does). More: the longest first (golden, parallel_scan,
 #                  ...), each with TRAIN_THREADS threads, so a lane has up to TRAIN_POOL x
@@ -248,9 +252,22 @@ bin() { awk -v n="$1" '$1 == n {print $2}' "$2"; }
 LONG="golden parallel_scan logical_apply wire wire_waits lib deep_input big_tables"
 crate_tests() {
   stage=$1 bins=$2 t=$(date +%s) bad=
+  # (TRAIN_WIDE_CPUS: the stage's processes on those CPUs too, unless a measurement runs; then
+  # TRAIN_WIDE_POOL of them at once.)
+  wide= pool=$POOL
+  if [ -n "${TRAIN_WIDE_CPUS:-}" ]; then
+    own=$(taskset -cp $$ 2>/dev/null | sed 's/.*: //')
+    if [ -z "$own" ] || "$TOOLS/train-wait.sh" --running; then
+      echo "$stage: CPUs ${own:-?} (a measurement runs), $pool at once $(date +%T)" >>"$D/cpus.log"
+    else
+      wide="taskset -c $own,$TRAIN_WIDE_CPUS"
+      case ${TRAIN_WIDE_POOL:-} in ''|*[!0-9]*|0) ;; *) pool=$TRAIN_WIDE_POOL ;; esac
+      echo "$stage: CPUs $own,$TRAIN_WIDE_CPUS, $pool at once $(date +%T)" >>"$D/cpus.log"
+    fi
+  fi
   order=$BINS
   # (A pool takes the longest first, or it ends with golden alone.)
-  [ "$POOL" -gt 1 ] && order=$(for s in $LONG $BINS; do for b in $BINS; do [ "$b" = "$s" ] && echo "$s"; done; done | awk '!seen[$0]++')
+  [ "$pool" -gt 1 ] && order=$(for s in $LONG $BINS; do for b in $BINS; do [ "$b" = "$s" ] && echo "$s"; done; done | awk '!seen[$0]++')
   # (A binary of TRAIN_SHARDS, all of its tests asked for: one entry a shard.)
   order=$(for s in $order; do
     n=$(for x in $SHARDS; do [ "${x%%:*}" = "$s" ] && echo "${x#*:}"; done | head -1)
@@ -259,18 +276,7 @@ crate_tests() {
     i=1; while [ "$i" -le "$n" ]; do echo "$s%$i/$n"; i=$((i + 1)); done
   done)
   rm -f "$D/tests/$stage"-*.log
-  # (TRAIN_WIDE_CPUS: the stage's processes on those CPUs too, unless a measurement runs.)
-  wide=
-  if [ -n "${TRAIN_WIDE_CPUS:-}" ]; then
-    own=$(taskset -cp $$ 2>/dev/null | sed 's/.*: //')
-    if [ -z "$own" ] || "$TOOLS/train-wait.sh" --running; then
-      echo "$stage: CPUs ${own:-?} (a measurement runs) $(date +%T)" >>"$D/cpus.log"
-    else
-      wide="taskset -c $own,$TRAIN_WIDE_CPUS"
-      echo "$stage: CPUs $own,$TRAIN_WIDE_CPUS $(date +%T)" >>"$D/cpus.log"
-    fi
-  fi
-  echo $order | tr ' ' '\n' | TRAIN_ONE="$stage $bins" $wide xargs -P "$POOL" -n 1 sh "$0"
+  echo $order | tr ' ' '\n' | TRAIN_ONE="$stage $bins" $wide xargs -P "$pool" -n 1 sh "$0"
   for s in $BINS; do
     for f in "$D/tests/$stage-$s.bad" "$D/tests/$stage-$s".*.bad; do
       [ -f "$f" ] || continue

@@ -40,6 +40,7 @@ TRAIN = r'''#!/bin/sh
 WT=$(dirname "$CARGO_TARGET_DIR"); D=$TRAIN_DIR
 mkdir -p "$D"; rm -f "$D"/*.fails; : >"$D/status"
 echo "$(ls "$WT/marks" 2>/dev/null | tr '\n' ' ')| ${TRAIN_STAGES:-} | ${TRAIN_TESTS:-} | nice $(awk '{print $19}' /proc/self/stat) incremental ${TRAIN_INCREMENTAL:-0} groups ${TRAIN_REGRESS_GROUPS:-0} wide ${TRAIN_WIDE_CPUS:-0}" >>"$STUB_ROOT/passes"
+echo "${TRAIN_WIDE_POOL:-0}" >>"$STUB_ROOT/widepools"
 # (What an incremental build leaves: gone after a batch unless the gate keeps its build.)
 mkdir -p "$CARGO_TARGET_DIR/verify/incremental/pg_engine-1/s-1"; : >"$CARGO_TARGET_DIR/verify/incremental/pg_engine-1/s-1/dep-graph.bin"
 bad=
@@ -152,6 +153,7 @@ def batch(script, cands, caps='', stages=None, measuring=None):
         more = dict(asked=asked, stages=[l.split('|')[1].strip() for l in lines], seen=[l.split('|')[3].strip() for l in lines], landed=landed,
                     out=r.stdout + r.stderr, took=took, measuring_at_end=bool(meas) and still, yielding=(root / 'bt/yielding').exists(),
                     built=(root / 'bt/wt/target/verify/incremental/pg_engine-1/s-1/dep-graph.bin').exists())
+        more['widepool'] = (root / 'widepools').read_text().split() if (root / 'widepools').exists() else []
         return result, passes, ledger, more
 
 
@@ -359,6 +361,10 @@ def check(script, other=None):
     # "wide 1": the tests may use the measurement lanes' CPUs.
     _, _, _, wide = batch(script, cands, caps='wide 1\n')
     expect(wide['seen'], ['nice 19 incremental 0 groups 0 wide 6-17,24-35'], 'caps "wide 1": the train is given the lanes\' CPUs')
+    expect(wide['widepool'], ['0'], 'caps "wide 1" alone: no pool of its own')
+    # "widepool 7": the pool of a stage on those CPUs; "pool" is passed as it was.
+    _, _, _, wide = batch(script, cands, caps='pool 5\nwide 1\nwidepool 7\n')
+    expect((wide['seen'], wide['widepool']), (['nice 19 incremental 0 groups 0 wide 6-17,24-35'], ['7']), 'caps "widepool 7": the train is told')
     expect(more['asked'], ['--user set-property --runtime pg-engine-batch-train-run CPUWeight=300'], 'caps "weight 300": what is asked of the unit')
 
 

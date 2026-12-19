@@ -27,6 +27,7 @@ failure in every stage:
   as the binary's; named tests in one process; a binary that lists no tests fails;
 - TRAIN_WIDE_CPUS: the test binaries on the train's CPUs and those, the builds and the crash
   stages on the train's alone; all on the train's alone while a measurement is marked running;
+  TRAIN_WIDE_POOL: that many binaries at once in a stage on those CPUs, TRAIN_POOL otherwise;
 - TRAIN_INCREMENTAL=1: the builds without CARGO_INCREMENTAL=0; TRAIN_MEASURE_YIELD=1: while a
   measurement is marked as running no crash or power stage starts, and the tests do;
 - the builds: verify, verify-checked, clippy, and the power cut build in `--profile verify-power`,
@@ -186,16 +187,18 @@ def train(script, fail, pool=None, jobs=None, crash=None, refs=None, shards=None
             env['TRAIN_STAGES'] = 'build,regress,iso,dump'
             if refs == 'serial':
                 env['TRAIN_REF_POOL'] = '1'
-        for k in ('TRAIN_TESTS', 'TRAIN_SHARDS', 'TRAIN_WIDE_CPUS', 'TRAIN_THREADS', *(() if pool else ('TRAIN_POOL',)), *(() if jobs else ('TRAIN_JOBS',)), 'TRAIN_ENGINE_BIN', 'TRAIN_PGO_PROFDATA', 'TRAIN_PORTS', 'TRAIN_ISO_REF',
+        for k in ('TRAIN_TESTS', 'TRAIN_SHARDS', 'TRAIN_WIDE_CPUS', 'TRAIN_WIDE_POOL', 'TRAIN_THREADS', *(() if pool else ('TRAIN_POOL',)), *(() if jobs else ('TRAIN_JOBS',)), 'TRAIN_ENGINE_BIN', 'TRAIN_PGO_PROFDATA', 'TRAIN_PORTS', 'TRAIN_ISO_REF',
                   'TRAIN_PLAN', 'RUST_TEST_THREADS', 'CARGO_TARGET_DIR'):
             env.pop(k, None)
         if shards is not None:
             env['TRAIN_SHARDS'] = shards
         if named:
             env['TRAIN_TESTS'] = named
-        # (cpus: (the train's own, TRAIN_WIDE_CPUS), as lists for taskset.)
+        # (cpus: (the train's own, TRAIN_WIDE_CPUS[, TRAIN_WIDE_POOL]), as lists for taskset.)
         if cpus:
             env['TRAIN_WIDE_CPUS'] = cpus[1]
+            if len(cpus) > 2:
+                env['TRAIN_WIDE_POOL'] = cpus[2]
         r = subprocess.run([*(['taskset', '-c', cpus[0]] if cpus else []), 'sh', str(tools / 'verification-train.sh')], env=env,
                            stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=120)
         td = root / 'train'
@@ -396,6 +399,27 @@ def check_wide(script):
     # Without it: where the train runs.
     _, _, trace, _ = train(script, '', pool='3', cpus=(lists[0], ''))
     expect({tuple(t['cpus']) for t in trace if t['what'] == 'start'}, {tuple(own)}, 'CPUs without TRAIN_WIDE_CPUS')
+    # TRAIN_WIDE_POOL: the pool of a stage on those CPUs, and of no other.
+    for measuring, wide in ((False, True), (True, True), (False, False)):
+        with tempfile.TemporaryDirectory(prefix='train-wide-') as d:
+            holder = subprocess.Popen(['sleep', '60'])
+            try:
+                if measuring:
+                    stat = open(f'/proc/{holder.pid}/stat').read().rsplit(') ', 1)[1].split()
+                    Path(d, f'running.{holder.pid}').write_text(f'{holder.pid} {stat[19]}\n')
+                os.environ['PG_ENGINE_MEASURE_DIR'] = d
+                status, _, trace, _ = train(script, '', pool='2', cpus=(lists[0], lists[1] if wide else '', '5'))
+            finally:
+                os.environ.pop('PG_ENGINE_MEASURE_DIR', None)
+                holder.kill()
+                holder.wait()
+        expect(status[-1], 'done 0', 'the last status line with TRAIN_WIDE_POOL')
+        for build in ('verify', 'verify-checked'):
+            most = at_once(trace, build)
+            if wide and not measuring:
+                assert 3 <= most <= 5, f'{build}: {most} binaries at once on the wide CPUs (TRAIN_POOL=2, TRAIN_WIDE_POOL=5)'
+            else:
+                assert most <= 2, f'{build}: {most} binaries at once (TRAIN_POOL=2; a measurement runs: {measuring}; TRAIN_WIDE_CPUS: {wide})'
 
 
 def check_refs(script):

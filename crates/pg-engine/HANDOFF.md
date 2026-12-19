@@ -46044,9 +46044,16 @@ moment (`train-wait.sh --running`); the builds, clippy, the crash stages and the
 suites stay where they were. No measurement begins while a batch train runs (lane.sh waits
 for it), and one the train did not wait out keeps the stage on the 12. The pass's `cpus.log`
 says what each stage ran on. tools/test-train.py `check_wide` and tools/test-batch.py (a
-mutant that ignores the running measurement and one that drops the cap fail them). To read:
-three gates each way, the tests' time and work, and the lanes' logs for a measurement begun
-right after a wide gate (`foreign load ... before`). Also seen, not explained: a candidate of
+mutant that ignores the running measurement and one that drops the cap fail them). Read on
+the evening it was switched on (2026-12-19, pool 5): the tests took 179, 205 and 209 s (box
+load 21, 62, 59) where the nine gates before, without it, took 214 to 286 (mean 252); they
+used 11.8, 10.7 and 11.1 CPUs and waited for one 6, 15 and 12% of the time; golden 119-149 s
+for 179-238, a parallel_scan shard 103-139 for 173-228, regress 107-135 s after the build
+for 147-202 (the tests no longer on its CPUs); no flake line. The stage was then its work
+over the pool's five to the second (176, 202, 206 s), with 11 of 36 CPUs in use: caps line
+`widepool N` (cand/a363-35; TRAIN_WIDE_POOL) is the pool of a stage that does run on the
+lanes' CPUs, and `pool` stays the full suite's and that of a stage a measurement keeps on the
+train's own (two more mutants: the wide pool beside a measurement, and none). Also seen, not explained: a candidate of
 tools and HANDOFF alone (a363-29) compiled pg-engine for 59 s in its gate, where the same
 kind of change leaves it fresh in 1.5 s in an agent's target.
 
