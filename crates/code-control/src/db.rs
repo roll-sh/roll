@@ -362,7 +362,7 @@ const CHANGE_COLS: &str = "id, repo_id, number, title, body, author, state, base
                            (run_approved_head IS NOT NULL AND run_approved_head = head), labels, preview_hold, github_author, host, host_author, ended_at, \
                            (SELECT name FROM owners WHERE owners.id = changes.ended_by), auto_land_by, \
                            (SELECT name FROM owners WHERE owners.id = changes.auto_land_by), base_branch, land_method, assignee, \
-                           (SELECT number FROM milestones WHERE milestones.id = changes.milestone), (SELECT title FROM milestones WHERE milestones.id = changes.milestone)";
+                           (SELECT number FROM milestones WHERE milestones.id = changes.milestone) AS milestone_number, (SELECT title FROM milestones WHERE milestones.id = changes.milestone) AS milestone_title";
 
 fn change_row(r: &Row<'_>) -> code_sql::Result<Change> {
     Ok(Change {
@@ -484,7 +484,7 @@ pub struct RepoQueue {
 
 const WORK_COLS: &str =
     "id, repo_id, number, title, body, labels, priority, state, source, github_url, claimed_by, lease_until, created_at, updated_at, outside, assignee, delegate, parent_id, acceptance, opened_by, duplicate_of, \
-     (SELECT number FROM milestones WHERE milestones.id = work_items.milestone), (SELECT title FROM milestones WHERE milestones.id = work_items.milestone)";
+     (SELECT number FROM milestones WHERE milestones.id = work_items.milestone) AS milestone_number, (SELECT title FROM milestones WHERE milestones.id = work_items.milestone) AS milestone_title";
 
 fn work_row(r: &Row<'_>) -> code_sql::Result<WorkItem> {
     Ok(WorkItem {
