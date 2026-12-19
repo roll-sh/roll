@@ -1457,7 +1457,9 @@ impl Code {
     }
 
     pub(crate) fn mark_landed(&self, c: &Change, l: &Landed, by: Option<&str>) -> Result<()> {
-        self.mark_landed_as(c, &cs_id(&l.changeset), l.previous.as_ref(), by)
+        // Already on the branch (pushed there, or with a stack): nothing was added onto anything,
+        // and a revert undoes its own head over its base.
+        self.mark_landed_as(c, &cs_id(&l.changeset), if l.already { None } else { l.previous.as_ref() }, by)
     }
 
     /// The change landed as changeset `landed_as`, onto `onto` (the branch's head before it, when

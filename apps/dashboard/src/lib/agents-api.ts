@@ -1753,6 +1753,8 @@ export type Command =
       thread?: ThreadId;
       branch: string;
       mcp: BotMcp;
+      /** The turn's other MCP servers: roll's platform MCP with the turn's grant (docs/code/bots.md §5.14). */
+      more_mcp?: BotMcp[];
       isolated?: boolean;
       /** The org's pool for this turn (docs/code/bots.md §6.3). */
       pool?: BotPool;
@@ -1764,6 +1766,8 @@ export type Command =
       agents?: number;
       /** The person whose chat this is (`Thread.private_to`). */
       private_to?: string;
+      /** The turn's thread's runtime mode, which its agents inherit: `full_access` on the bot's own sandbox; `auto_edit` when absent. */
+      runtime_mode?: RuntimeMode;
     }
   | {
       type: "thread.configure";
@@ -3010,12 +3014,14 @@ export const commandD: Decoder<Command> = tagged("type", {
       thread: optional(str),
       branch: str,
       mcp: obj<BotMcp>({ name: str, url: str, headers: withDefault(map(str), () => ({})) }),
+      more_mcp: optional(array(obj<BotMcp>({ name: str, url: str, headers: withDefault(map(str), () => ({})) }))),
       isolated: optional(bool),
       pool: optional(obj<BotPool>({ base_url: str, client: str, sealed: sealedSecretD })),
       gateway: optional(obj<BotGateway>({ base_url: str, client: str, sealed: optional(sealedSecretD) })),
       lead: optional(bool),
       agents: optional(int),
       private_to: optional(str),
+      runtime_mode: optional(runtimeModeD),
     }),
   ),
   "thread.configure": cmd<"thread.configure">(

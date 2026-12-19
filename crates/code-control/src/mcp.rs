@@ -135,6 +135,8 @@ impl Mcp {
     /// marks whose hour ended, and tool calls' audit rows past [`AUDIT_DAYS`].
     fn prune(&self, now: i64) -> crate::Result<()> {
         crate::mcp_flow::prune(&self.code)?;
+        // Bots' turns' platform grants whose turn ended without retiring them (docs/code/bots.md §5.14).
+        crate::bots::platform::sweep(&self.code);
         let sql = self.code.db.sql();
         sql.execute("DELETE FROM bot_audit WHERE action = 'mcp.call' AND at < ?", [now - AUDIT_DAYS * 86_400])?;
         sql.execute("DELETE FROM mcp_sessions WHERE last_seen <= ?", [now - SESSION_IDLE_S])?;
@@ -1578,7 +1580,7 @@ fn every_tool() -> Vec<Value> {
                 "owner": owner.clone(), "machine": machine.clone(), "project": s("Project (prj_…)"), "provider": s("codex, claude or acp:<name>"),
                 "model": s("Model"), "effort": s("Reasoning effort"), "prompt": s("First message"), "title": s("Title"),
                 "worktree": boolean("Run in its own git worktree on a new branch"),
-                "runtime_mode": json!({ "type": "string", "enum": ["full_access", "auto_edit", "ask"], "description": "Defaults to auto_edit for agent tokens (ask is also allowed), full_access for people" }),
+                "runtime_mode": json!({ "type": "string", "enum": ["full_access", "auto_edit", "ask"], "description": "Defaults to auto_edit for agent tokens (ask is also allowed; a bot's turn on its own sandbox defaults to and may use full_access), full_access for people" }),
                 "interaction_mode": json!({ "type": "string", "enum": ["default", "plan"] }),
                 "id": command_id.clone()
             }),

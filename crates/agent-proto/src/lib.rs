@@ -2256,7 +2256,7 @@ pub enum Command {
     },
     /// Start a roll bot's turn (docs/code/bots.md §5.2, §7.1): a thread as `thread.create`
     /// makes one, in its own worktree on `branch` (made from the project's HEAD when the
-    /// repository has no such branch, checked out when it has), in `auto_edit`, with roll code's
+    /// repository has no such branch, checked out when it has), in `runtime_mode`, with roll code's
     /// MCP server for the turn and, when `isolated`, the provider started without the
     /// checkout's own settings, hooks, MCP servers or instructions. Only roll's relay sends it
     /// (the commands route refuses it); answers `Reply::Created` with the thread.
@@ -2279,6 +2279,11 @@ pub enum Command {
         /// The worktree's branch (`bot/<handle>/<short>`, or the change's own branch).
         branch: String,
         mcp: BotMcp,
+        /// More MCP servers for the turn beside `mcp`, each with the turn's own credential: roll's
+        /// platform MCP (`platform`, `{api}/v1/mcp` with the turn's grant, docs/code/bots.md §5.14).
+        /// A daemon that doesn't know the field starts the turn with `mcp` alone.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        more_mcp: Vec<BotMcp>,
         #[serde(default, skip_serializing_if = "is_false")]
         isolated: bool,
         /// The org's pool (docs/code/bots.md §6.3): the turn's provider goes through it, as an
@@ -2304,6 +2309,11 @@ pub enum Command {
         /// The person whose chat this is ([`Thread::private_to`]).
         #[serde(default, skip_serializing_if = "Option::is_none")]
         private_to: Option<String>,
+        /// The turn's thread's runtime mode, a going-on thread's too; the agents it starts inherit
+        /// it. The relay decides it from its records (docs/code/bots.md, "Its own sandbox"):
+        /// `full_access` only on the bot's own sandbox. Unset: `auto_edit`.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        runtime_mode: Option<RuntimeMode>,
     },
     /// Change what future runs use. Switching provider hands the conversation over with a
     /// summary (T3's provider handoff).
