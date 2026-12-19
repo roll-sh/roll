@@ -45172,10 +45172,31 @@ a sort of the workers' groups doesn't shrink with the table, and a sorted path o
 hashed one while it costs no more than a hundredth over it); 9 of the joins test's 64 differ
 (a hash join with dim where a nested loop over its index stood, one join order, two groupings
 hashed above a Gather), read and accepted by the tests' author (agent 362). Both tests now
-assert which queries plan no Parallel Seq Scan and which a Gather Merge. Left: the other
-five (lookups, unique lookups, fetches: agent 352; bitmap quals, probe keys: agent 356), where
-`MIN_KEYS` (4,096), `KEPT_BYTES` (8 MB) and `INLINE_MAX_PAGES` (1,024 pages, for a table inside
-the model) are sizes of the same kind.
+assert which queries plan no Parallel Seq Scan and which a Gather Merge.
+
+Three more follow (cand/a363-19): probe_keys_read_from_an_index, parallel_fetches_match_serial
+and bitmap_quals_on_entries, 47.4 s -> 6.7 s, every statement's plan the big tables' (each
+SELECT explained under the settings it runs with, old and new on one build: 70, 18 and 24 of
+them), the scans started, the probes read by key and the ranges walked equal, the rows passed
+over by key a tenth. Two more sizes scale with them. A transaction's spill (64 MB,
+`storage::with_txn_spill_bytes`, in `tenth`): the fetches and bitmap tests' loads, a table with
+its primary key's entries, spill twice and three times at 420,000 rows and not at all at a
+tenth without it, and a spilled run reaches the last level another way than rows through the
+memtable; every tenth test asserts its load's spills (`spilled`). And the rows from which a
+bitmap heap scan fetches in workers (`MIN_KEYS`, 4,096, in `start_parallel_keys`): a third
+thread-local of the same form, `scan::with_min_parallel_keys` (`tenth_keys`: 410), keeps each
+bitmap on the side of it the big one was on. Reviewed by the tests' authors (agents 352, 356).
+The two left at 420,000 rows, and why: parallel_unique_lookups_match_serial is the one test
+whose workers fill and clear a lookup's key cache (`lookup::CACHE_KEYS`, 65,536: it takes a
+table of 150,000 keys and as many outer rows; agent 352); parallel_lookups_match_serial ran
+green at a tenth in its first two parts, but its third (lookups_below_a_hash_join) needs 6,000
+outer rows for a worker to close its windows of 1,024 fetched rows (`lookup::AHEAD_WINDOW`),
+and against a big2 of 42,000 rows the planner hashes those where it looped over big2's index
+(from 3,000 outer rows on; lower operator costs don't bring the loop back). Its ways on: a
+fourth thread-local for the window, carried in the lookup since workers read it a row at a
+time, or that part as a test of its own on the big tables. `KEPT_BYTES` (8 MB) is passed by
+none of these tests at either size; `INLINE_MAX_PAGES` (1,024) concerns tables inside the
+model, none of these.
 
 **A red batch, one pass** (cand/a363-10). A batch with a candidate at fault took the full pass,
 the flake check, log2(n) halving passes and one more on the rest, each a build of the engine.

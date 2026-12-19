@@ -7509,6 +7509,20 @@ impl ScanNode {
     }
 }
 
+thread_local! {
+    /// `with_min_parallel_keys`'s count on this thread (0: `start_parallel_keys`'s `MIN_KEYS`).
+    static MIN_KEYS_HERE: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// Run `f` with the bitmap heap scans it starts on this thread fetching their rows in workers
+/// from `n` rows on (tests: a table a tenth the size, its bitmaps a tenth the rows, keeps the
+/// workers the big one's bitmaps had; agent 363's smaller fixtures). Read once a scan.
+#[doc(hidden)]
+pub fn with_min_parallel_keys<R>(n: usize, f: impl FnOnce() -> R) -> R {
+    let _g = crate::scoped::set(&MIN_KEYS_HERE, n, "scan::MIN_KEYS_HERE");
+    f()
+}
+
 impl ScanNode {
     /// A bitmap heap scan of a big table (its row keys collected, `bitmap_rows`) whose rows
     /// worker threads fetch, decode and filter: the keys cut into runs taken in order, so the
@@ -7522,9 +7536,13 @@ impl ScanNode {
         use super::parscan::{Decode, IndexChunk, ParScan};
         /// Fewer rows than this are fetched on this thread.
         const MIN_KEYS: usize = 4096;
+        let min_keys = match MIN_KEYS_HERE.with(|c| c.get()) {
+            0 => MIN_KEYS,
+            n => n,
+        };
         let begun = self.begin(ctx)?;
         let p = &self.plan;
-        if self.keys.as_ref().is_none_or(|k| k.len() < MIN_KEYS)
+        if self.keys.as_ref().is_none_or(|k| k.len() < min_keys)
             || self.only.is_some()
             || self.sample.is_some()
             || self.ios
