@@ -77,6 +77,15 @@ impl Code {
         Ok(())
     }
 
+    /// `403 person_revert`: undoing a landed pull request is a person's call: no bot, no agent's
+    /// token. An agent makes a change of its own that undoes it.
+    pub(crate) fn refuse_agent_revert(caller: &Caller) -> Result<()> {
+        if caller.bot().is_some() || caller.agent().is_some() {
+            return Err(Error::Coded(403, "person_revert", "A person reverts a pull request: an agent makes a change that undoes it.".into()));
+        }
+        Ok(())
+    }
+
     /// `403 person_auto_land`: auto-land lands as a person's own landing.
     pub(crate) fn refuse_agent_auto_land(caller: &Caller) -> Result<()> {
         if caller.bot().is_some() || caller.agent().is_some() {

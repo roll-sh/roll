@@ -1139,20 +1139,24 @@ impl Secrets {
             Ok(())
         })?;
         // References and imports into an environment that already asked for approved reveals
-        // when roll began recording them are recorded as made before, so they keep resolving.
-        // Values from before references were kept are opened (with their project's data key, opened
-        // first, outside the write) only to find theirs.
-        let before_deks = match &opts.keyring {
-            Ok(keys) if !db.is_read_only() => gated_links::deks_for_before(&db, |project, sealed| Ok(keys.open_dek(project, &unwrap.inner(project, &sealed)?)?.0))?,
-            _ => None,
-        };
-        db.migrate("secrets-gated-links-before", |c| gated_links::record_before_everywhere(c, before_deks.as_ref().unwrap_or(&Default::default())).map_err(|e| code_sql::Error::Other(e.to_string())))?;
-        // Once more: links nodes from before it wrote while a rolling deploy put it on, values from
-        // before references were kept, and trusted ephemeral environments' bases. Only with every
-        // data key it needs open (a sealed start, a customer's KMS refusing for now: a later start).
-        // A read region doesn't wait for its home's: it changes rows, not what a node reads.
-        if before_deks.is_some() {
-            db.migrate("secrets-gated-links-before-2", |c| gated_links::record_before_everywhere(c, before_deks.as_ref().unwrap_or(&Default::default())).map_err(|e| code_sql::Error::Other(e.to_string())))?;
+        // when roll began recording them, links nodes from before it wrote while a rolling deploy
+        // put it on, values from before references were kept, and trusted ephemeral environments'
+        // bases: recorded as made before, so they keep resolving, project by project
+        // (`gated_links::record_before_projects`). Once it's marked, nothing is read or opened. A
+        // project whose data key doesn't open (a sealed start, a customer's KMS refusing for now)
+        // leaves only its own values from before references were kept for a later start. A read
+        // region doesn't wait for its home's: it changes rows, not what a node reads.
+        const GATED_LINKS_BEFORE: &str = "secrets-gated-links-before-2";
+        let ran = || db.read(|c| c.query_row("SELECT 1 FROM code_migrations WHERE name = ?", [GATED_LINKS_BEFORE], |_| Ok(())).optional()).map(|r| r.is_some());
+        if !db.is_read_only() && !ran()? {
+            let open = |project: &str, sealed: String| -> Result<crypto::Dek> {
+                let keys = opts.keyring.as_ref().map_err(|e| Error::Unavailable(e.clone()))?;
+                Ok(keys.open_dek(project, &unwrap.inner(project, &sealed)?)?.0)
+            };
+            let open: Option<&gated_links::OpenDek<'_>> = if opts.keyring.is_ok() { Some(&open) } else { None };
+            if gated_links::record_before_projects(&db, open)? {
+                db.migrate(GATED_LINKS_BEFORE, |_| Ok(()))?;
+            }
         }
         if let (Some(c), Ok(keys)) = (&opts.clouds, &opts.keyring) {
             // The issuer's key exists before anyone asks for its public half (the home's, in a
