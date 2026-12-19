@@ -2895,8 +2895,9 @@ Where the build differs from this design, both here and in `http-api.md`:
   says so in its answer (`flow_marks`: `{untrusted, private, why}`, `null` when it keeps none).
   Every turn it asks, at its firing or by Run now, keeps them too and its token starts with them
   as of the turn's own start, a fresh hour per run. While it keeps `untrusted`, its message is
-  fenced as data (§7.8), not its maker's words. Its maker saving it in their signed-in session
-  clears them; a token's later change keeps them.
+  fenced as data (§7.8), not its maker's words, and it doesn't run at all: words written after
+  outside text wait, paused, for its person to confirm them (§5.12). Its maker saving it in their
+  signed-in session clears them; a token's later change keeps them.
 - A bot's turn hands the provider roll code's MCP server as `roll`, and a worker's (not a lead's)
   the daemon's orchestrator server as `agents` beside it when `agents_per_turn` isn't 0 (§5.13):
   it hands work to bots through roll code (§5.10, §5.11) and starts agents on its home through the
