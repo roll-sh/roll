@@ -118,15 +118,16 @@ impl<'a> Waiting<'a> {
     }
 }
 
-/// Whose share a client address counts against: an IPv6 address's /64 (one host holds a whole
-/// one), any other address itself (an IPv4-mapped one as its IPv4 address).
+/// Whose share a client address counts against: an IPv6 address's /56 (one host holds a whole /64,
+/// and one customer is commonly given a /56 of them), any other address itself (an IPv4-mapped one
+/// as its IPv4 address).
 fn client_key(addr: &str) -> String {
     match addr.parse::<std::net::IpAddr>() {
         Ok(std::net::IpAddr::V6(v6)) => match v6.to_ipv4_mapped() {
             Some(v4) => v4.to_string(),
             None => {
                 let s = v6.segments();
-                format!("{:x}:{:x}:{:x}:{:x}::/64", s[0], s[1], s[2], s[3])
+                format!("{:x}:{:x}:{:x}:{:x}::/56", s[0], s[1], s[2], s[3] & 0xff00)
             }
         },
         _ => addr.to_string(),
@@ -409,10 +410,10 @@ mod tests {
         drop(theirs);
         drop(other);
         assert!(Waiting::enter(&waiters, Some("203.0.113.9")).is_some());
-        // An IPv6 host has a whole /64: its addresses share one share.
-        let v6: Vec<_> = (0..MIN_SEQ_WAITERS_PER_CLIENT).map(|i| Waiting::enter(&waiters, Some(&format!("2001:db8:1:2::{i:x}"))).expect("its share")).collect();
-        assert!(Waiting::enter(&waiters, Some("2001:db8:1:2:ffff::1")).is_none(), "the same /64");
-        assert!(Waiting::enter(&waiters, Some("2001:db8:1:3::1")).is_some(), "another /64");
+        // An IPv6 customer has a whole /56: its addresses, in any of its /64s, share one share.
+        let v6: Vec<_> = (0..MIN_SEQ_WAITERS_PER_CLIENT).map(|i| Waiting::enter(&waiters, Some(&format!("2001:db8:1:{:x}::{i:x}", i % 2 * 0xff))).expect("its share")).collect();
+        assert!(Waiting::enter(&waiters, Some("2001:db8:1:3:ffff::1")).is_none(), "another /64 of the same /56");
+        assert!(Waiting::enter(&waiters, Some("2001:db8:1:100::1")).is_some(), "another /56");
         drop(v6);
         let w = waiters.lock().unwrap();
         assert_eq!((w.all, w.by_client.len()), (0, 0), "all given back");
