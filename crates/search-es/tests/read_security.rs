@@ -1310,9 +1310,9 @@ async fn split_role_entries_restrict_each_action_by_the_entries_granting_it() {
 /// A search on a point in time reads under its reader's role as it is now, as Elasticsearch's
 /// do: a role query or field restriction added after the point in time opened applies to its
 /// next search, and a role that lost the index can't search it. Whoever holds its id searches
-/// it, under their own role (Elasticsearch keeps no owner for one; the fixture
-/// `security_read_parity`): never roll's own scoped route, which finds only what it opened,
-/// and closing it stays its opener's.
+/// it, under their own role (neither reference keeps an owner for one; the fixtures
+/// `security_read_parity` and `os_security_read_parity`), roll's per-index route within its
+/// scope too, and closing it stays its opener's.
 #[tokio::test]
 async fn a_point_in_time_reads_under_its_readers_current_role() {
     let c = Cluster::in_memory("pit-rs").await;
@@ -1341,8 +1341,12 @@ async fn a_point_in_time_reads_under_its_readers_current_role() {
     let (s, v) = call(&c, "POST", "/_search", &search, Some("blue")).await;
     let text = v.to_json();
     assert!((s, hits(&v)) == (200, 1) && text.contains(r#""team":"blue""#) && !text.contains("secret-"), "another reader's search: {s} {text}");
+    // roll's per-index route searches it too, when its scope holds the index: the scope is
+    // what each search is authorized on.
     let (s, v) = call_scoped(&c, "POST", "/_search", &search, "p").await;
-    assert_eq!(s, 404, "a scoped route's search of it: {}", v.to_json());
+    assert_eq!((s, hits(&v)), (200, 2), "a scoped route's search of it: {}", v.to_json());
+    let (s, v) = call_scoped(&c, "POST", "/_search", &search, "elsewhere").await;
+    assert_eq!(s, 403, "a route scoped to another index: {}", v.to_json());
     let (s, v) = call(&c, "DELETE", "/_pit", &format!(r#"{{"id":"{id}"}}"#), Some("blue")).await;
     assert_eq!(s, 404, "closed by another reader: {}", v.to_json());
     let role = r#"{"indices":[{"names":["p"],"privileges":["read"],"query":{"term":{"team":"red"}},"field_security":{"grant":["team"]}}]}"#;
@@ -3019,4 +3023,42 @@ async fn a_document_write_is_a_bulk_item_where_it_lands() {
             Err(missing) => assert!(s == 403 && reason(&v).starts_with(&format!("no permissions for [{missing}] and User [name={who}, ")), "{who} {uri}: {s} {}", v.to_json()),
         }
     }
+}
+
+/// Where OpenSearch Security 3.9.0 reads past a `dls`, roll's OpenSearch dialect doesn't
+/// (docs/search/compatibility.md, "Stricter than OpenSearch on purpose"). There a `global`
+/// aggregation answers the hidden documents themselves (`global` > `top_hits` prints their
+/// `_source`, `global` > `terms` their values), and a term or a phrase suggester suggests the
+/// words only they hold. Here each stays inside what the reader's `dls` shows.
+#[tokio::test]
+async fn the_opensearch_dialect_stays_inside_dls_where_opensearch_reads_past_it() {
+    let cfg = search_es::ClusterConfig { dialect: search_es::Dialect::OpenSearch, unsealed_secrets: true, ..search_es::ClusterConfig::new("osdls") };
+    let c = Cluster::open(cfg, std::sync::Arc::new(search_es::MemoryStore::new())).await.unwrap();
+    let setup = [
+        ("PUT", "/t", r#"{"mappings":{"properties":{"tenant":{"type":"keyword"},"note":{"type":"keyword"},"body":{"type":"text"}}}}"#),
+        ("PUT", "/t/_doc/a?refresh=true", r#"{"tenant":"a","note":"a-only","body":"quiet harbor"}"#),
+        ("PUT", "/t/_doc/b?refresh=true", r#"{"tenant":"b","note":"b-only","body":"quiet pelican"}"#),
+        ("PUT", "/_plugins/_security/api/roles/osd", r#"{"cluster_permissions":["cluster_composite_ops_ro"],"index_permissions":[{"index_patterns":["t"],"dls":"{\"term\":{\"tenant\":\"a\"}}","allowed_actions":["read"]}]}"#),
+        ("PUT", "/_plugins/_security/api/internalusers/u", r#"{"password":"Osd-pass-1234!"}"#),
+        ("PUT", "/_plugins/_security/api/rolesmapping/osd", r#"{"users":["u"]}"#),
+    ];
+    for (m, u, b) in setup {
+        let (s, v) = call(&c, m, u, b, None).await;
+        assert!(s < 300, "{m} {u}: {s} {}", v.to_json());
+    }
+    let auth = Some(format!("Basic {}", base64::engine::general_purpose::STANDARD.encode("u:Osd-pass-1234!")));
+    let global = r#"{"size":0,"aggs":{"all":{"global":{},"aggs":{"n":{"terms":{"field":"note"}},"top":{"top_hits":{"size":5}}}}}}"#;
+    let term = r#"{"size":0,"suggest":{"t":{"text":"pelicam","term":{"field":"body","suggest_mode":"always"}}}}"#;
+    let phrase = r#"{"size":0,"suggest":{"p":{"text":"quiet pelicam","phrase":{"field":"body"}}}}"#;
+    // The canaries work: a reader of every document gets b's note and b's word.
+    for (what, body, canary) in [("global", global, "b-only"), ("a term suggester", term, "pelican")] {
+        let (s, v) = call(&c, "POST", "/t/_search", body, None).await;
+        assert!(s == 200 && v.to_json().contains(canary), "{what}, a reader of every document: {s} {}", v.to_json());
+    }
+    for (what, body, canary) in [("global", global, "b-only"), ("a term suggester", term, "pelican"), ("a phrase suggester", phrase, "pelican")] {
+        let (s, v) = call_as(&c, "POST", "/t/_search", body, auth.clone()).await;
+        assert!(s < 500 && !v.to_json().contains(canary), "{what}, under dls: {s} {}", v.to_json());
+    }
+    let (s, v) = call_as(&c, "POST", "/t/_search", global, auth).await;
+    assert!(s == 200 && v.to_json().contains("a-only"), "global under dls still answers what the reader sees: {s} {}", v.to_json());
 }

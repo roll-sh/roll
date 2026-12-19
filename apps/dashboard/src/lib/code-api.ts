@@ -2361,6 +2361,8 @@ export function createCodeApi(
       land(`${ch(id)}/land`, opts.bypass || opts.lane || opts.method ? opts : undefined),
     updateChange: (id: string, patch: { title?: string; body?: string; draft?: boolean; labels?: string[]; work_item?: string; assignee?: string | null }) => call<Change>("PATCH", ch(id), patch),
     approveRun: (id: string) => call<Change>("POST", `${ch(id)}/approve-run`),
+    /** A new pull request undoing a landed one (GitHub's Revert button): opened, not landed. */
+    revertChange: (id: string) => call<Change>("POST", `${ch(id)}/revert`),
     enqueue: (id: string, lane?: Lane, method?: LandMethod) => land(`${ch(id)}/enqueue`, { ...(lane ? { lane } : {}), ...(method ? { method } : {}) }),
     /** Moves a queued change to the other lane, keeping its place in time. */
     moveLane: (id: string, lane: Lane) => call<Change>("PATCH", `${ch(id)}/enqueue`, { lane }),

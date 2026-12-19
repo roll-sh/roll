@@ -2024,23 +2024,21 @@ Working order (2026-12-17: what touches security first, then 2026-12-07's order;
   comparison itself, and the copy of the whole family that every key's write makes;
 - where the read side answers less than its reference (reviews 6 and 7 of #2796, L3 and L2;
   each was run against Elasticsearch 9.5.5 or OpenSearch 3.9.0, none reads more):
-  - a point in time someone else opened is searched under the searcher's own roles, but
-    another's close of it is still a 404 (Elasticsearch lets anyone close one), and a
-    per-index route's key, a derived key and every caller on the OpenSearch dialect still
-    find only their own;
+  - a point in time someone else opened is searched under the searcher's own roles on both
+    dialects, but another's close of it still closes nothing (both references let anyone
+    close one);
   - an enrich policy made by a reader under a role query is a 403 (the invariant);
-  - on the OpenSearch dialect: a `global` aggregation and a term suggester under `dls` stay
-    inside the restriction (OpenSearch counts and suggests from every document); a masked
-    field is unmapped in `composite`, SQL `GROUP BY` and term vectors (OpenSearch answers
-    clear values); a get of a document changed since the last refresh is judged on what is
-    written now; an include list (`fls: ["name", "addr"]`) hides `addr.*`, and one naming a
-    nested object (`fls: ["docid", "items"]`) hides the object where OpenSearch searches
-    its leaves and prints `items: [{}]`; a masked field is unmapped in `fields`, queries,
-    aggregations and PPL `stats` too, where OpenSearch answers the hash (and a `flat_object`
-    key in clear); and a script still fails on a hidden field, where the Elasticsearch
-    dialect reads it as empty;
-  - over a linked remote: `_search/template` and `_rank_eval` answer 200 with nothing
-    searched, for every reader (Elasticsearch: the hits, or a 403 without remote
+  - on the OpenSearch dialect a masked field is unmapped to whatever reads the index: OpenSearch
+    3.9.0 answers its hash in `fields`, doc value fields, `terms`, `composite`, a sort, term
+    vectors, SQL (`SELECT` and `GROUP BY`), PPL (`fields` and `stats`) and a script's
+    `doc[...]`, matches `exists` on it, and matches no term or prefix query, clear value or
+    hash. (This list said OpenSearch answers clear values in `composite`, SQL `GROUP BY` and
+    term vectors; it answers the hash there too.) Its own pull request: a hashed view of the
+    field's doc values for every reader of them. What stays stricter than OpenSearch on
+    purpose is in compatibility.md (`global` and suggesters under `dls`, a masked
+    `flat_object` key);
+  - the next pull request, the linked and loopback remote rows. Over a linked remote:
+    `_search/template` and `_rank_eval` answer 200 with nothing searched, for every reader (Elasticsearch: the hits, or a 403 without remote
     privileges); `_count`, `_terms_enum` and `_mvt` are a 400 or 403; SQL over a
     multi-valued column is a 400; an EQL sequence answers its sequences with each event
     `"missing": true`; and a mixed local and remote `terms` aggregation on a field that is

@@ -3082,6 +3082,15 @@ The twenty-second review (of #2723-#2724, and a pass over repo browsing) found, 
   `update_change` takes `assignee`. The page's sidebar has an Assignee part (the issue page's person
   picker, "Assign to me").
 
+## Revert a landed pull request (#3014)
+
+- `POST /changes/{id}/revert` opens a new pull request, the caller's (`Revert "<title>"`, "Reverts
+  #n."), whose one commit (`Store::revert_branch`) sets every file the landed one's commits touched
+  back to its base's, on the landed one's own head: landing it merges 3-way onto what landed since.
+  It's reviewed and landed like any other. A landed pull request's page has a Revert button that
+  opens it. `Store::squash` and `revert_branch` share the branch walk (`branch_paths`) and the tree
+  edits (`tree_edits`).
+
 ## Next
 
 Ranked by what a person notices first. The top item is in progress.
@@ -3092,7 +3101,7 @@ Ranked by what a person notices first. The top item is in progress.
    - A merge method per repo (which methods a repo allows, and its default); a merge commit (the
      lander fast-forwards merges only).
    - Milestones; labels with colours from a repo catalogue.
-   - Revert a landed pull request from its page; watch a repo; per-repo collaborators.
+   - Watch a repo; per-repo collaborators.
    - Resolve conflicts in the browser; a pull request's commits one by one; saved replies.
 2. **What people miss in repo browsing** (the twenty-second review's pass against GitHub and
    GitLab), most often hit first:

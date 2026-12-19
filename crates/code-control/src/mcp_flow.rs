@@ -325,6 +325,27 @@ async fn handed(code: Arc<Code>, req: Request, next: Next) -> Response {
     HANDED.scope(marks, next.run(req)).await
 }
 
+/// Run `f` with a grant's live marks at hand (`roll_auth::mcp::FlowMarks`, which rolld's gate puts
+/// on its request), as [`handing`] does for requests to roll code's API: for another product's
+/// calls into roll code in process that can start a bot's turn (roll previews' Ask a bot and a
+/// note's work item), so the turn starts with them and a public repo's bot can't be handed what a
+/// marked token read. Marks already at hand stay.
+pub async fn with_marks<F: std::future::Future>(marks: Option<&roll_auth::mcp::FlowMarks>, f: F) -> F::Output {
+    let mut m = HANDED.try_with(Marks::clone).unwrap_or_default();
+    if let Some(g) = marks {
+        m.merge(&Marks { untrusted: g.untrusted.clone(), private: g.private.clone() });
+    }
+    let m = m.live(crate::db::now_ms());
+    if m.is_empty() { f.await } else { HANDED.scope(m, f).await }
+}
+
+/// What set the live `private` mark of the token behind this write request ([`handing`]), when
+/// it has one: what it adds to a bot's memory is stored private (docs/code/bots.md, "Memory"), so
+/// it never loads in a public repo's turns.
+pub(crate) fn private_at_hand() -> Option<String> {
+    HANDED.try_with(|m| m.private.as_ref().map(|(_, what)| what.clone())).ok().flatten()
+}
+
 /// In the write that makes bot turn `id`, a new one: the person it works for on roll's platform
 /// ([`asking_person`], §5.14), and this request's token's marks ([`hand_marks`]). Never for a turn
 /// that exists already (a steer) or a routine: their person is set where they're made.
@@ -839,7 +860,7 @@ impl<'a> Guard<'a> {
             } else if let Some(place) = self.lands(method, path, body) {
                 Some(roll_auth::mcp::lands_public_call(self.tool, &place))
             } else if matches!(action, Action::Write | Action::Deploy | Action::Admin) {
-                repo().filter(Code::is_public).map(|r| format!("{}, a write to public repo {}", self.tool, r.full_name()))
+                repo().and_then(|r| self.code.sends_out(&r)).map(|p| format!("{}, a write to {p}", self.tool))
             } else {
                 None
             };
@@ -863,7 +884,7 @@ impl<'a> Guard<'a> {
         let (place, params) = LANDS.iter().find_map(|(m, route, place)| matched(m, route, method, path).map(|p| (*place, p)))?;
         let param = |k: &str| params.iter().find(|(n, _)| *n == k).map(|(_, v)| *v).unwrap_or_default();
         let code = self.code;
-        let public_repo = |repo: Option<String>| repo.filter(|r| code.repo_is_public(r)).map(|r| format!("a bot session on public repo {r}"));
+        let public_repo = |repo: Option<String>| repo.and_then(|r| code.repo_sends_out(&r)).map(|p| format!("a bot session on {p}"));
         match place {
             Place::Subject => {
                 let (kind, id) = (body["subject"]["kind"].as_str().unwrap_or_default(), body["subject"]["id"].as_str().unwrap_or_default());

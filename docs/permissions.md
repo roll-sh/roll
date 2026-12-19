@@ -1482,7 +1482,13 @@ take only signed requests, so nobody outside the cluster can put a path there. O
   has no token to forward, so the hop names the grant (`x-roll-code-acting: <grant id>`,
   `roll_cluster::Acting`, signed with a tag of its own) and the owner's gate acts for it again
   (rolld's `act_as_from_hop`: only from a verified hop, never beside a token), looking the grant up
-  as it is now.
+  as it is now;
+- a call through roll's MCP server stays one (`x-roll-code-mcp`, signed with a tag of its own;
+  docs/mcp.md, "How it works"): `agent` for a call the first node's gate decided as an agent's, and
+  `mcp` for any other, a person's session's included. `accept_forwarded` turns it back into
+  `roll_auth::AgentCall` or `roll_auth::mcp::McpHop` before the gate runs, so the products'
+  `through_mcp_server` holds on the owner, and a route only a person's own session may call
+  refuses it there too. A hop without it is unmarked, and an unsigned one is a 401.
 
 ### People's sessions
 
@@ -1754,8 +1760,10 @@ type Approval = {
   approval as a result the agent can wait on (`access_wait_approval`).
 - The flow guard asks too (docs/mcp.md, "Flow guard"): an agent's call the rules allow, that sends
   data out (including a request whose text lands somewhere anyone reads: a catalogue row's `lands`,
-  such as a bot session on a public repo's issue, a public bot's role, a status page's incident or
-  a notification's recipients), from a token that read outside text and private data in the last hour, or that needs
+  such as a bot session on a public repo's issue, a public bot's role, a status page's incident,
+  a notification's recipients, an object in a public bucket or a preview's change on a public
+  repo; one whose body makes a repo, a bot or a bucket public, `publishes`; and a write to a repo
+  that's public or whose writes leave roll), from a token that read outside text and private data in the last hour, or that needs
   one of the policy's `flow_guard_acts` (`delete` by default), from a token that read outside text
   in the last hour. Its approval
   has `flow` (why), its summary starts "flow guard:", and the audit row's decision is

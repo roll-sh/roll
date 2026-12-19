@@ -2274,7 +2274,11 @@ Every memory entry shows its provenance:
 - the turn that wrote it (with a link to its session),
 - or the person who added or last edited it.
 
-A memory entry is `private = 1` when it was learned in a private repo or a members-only chat.
+A memory entry is `private = 1` when it was learned in a private repo or a members-only chat,
+or when the token that added it had read private data in the last hour (the flow guard's live
+`private` mark, docs/mcp.md "Flow guard"; a turn's token starts with what its prompt and the tokens
+that asked it held; decided 2026-12-17, gap review 16). Else a marked token's note on a public repo
+would carry what it read past the hour into every later turn there, unmarked.
 **Private memory never loads in a public repo**, and that's checked in `bot.prepare`, not in
 the prompt. Repo-scoped entries load only in their repo.
 

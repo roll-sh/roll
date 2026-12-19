@@ -379,13 +379,14 @@ fn term_suggest(targets: &[Target], text: &str, t: &Map, failed: &mut Vec<ShardF
     for (ti, tg) in targets.iter().enumerate() {
         let table = tg.table();
         // A field the reader may not see (field level security) is mapped and holds no term,
-        // as Elasticsearch's reader over the index answers: the text's tokens, each without
-        // options. A field the shard doesn't map fails it (`TermSuggestionBuilder.build`).
+        // as the references' readers over the index answer: the text's tokens, each without
+        // options. A field the shard doesn't map fails it (`TermSuggestionBuilder.build`),
+        // on OpenSearch too.
         let (fi, hidden) = match (table.get(field), table.hidden(field)) {
             (Some(fi), _) => (fi, false),
             (None, Some(fi)) => (fi, true),
             (None, None) => {
-                if !crate::opensearch::active() && !failed.iter().any(|f| f.0 == ti) {
+                if !failed.iter().any(|f| f.0 == ti) {
                     failed.push((ti, EsError::illegal_argument(format!("no mapping found for field [{field}]")), false));
                 }
                 continue;

@@ -39,7 +39,7 @@ use crate::policy::{Context, Policy, Principal, Via};
 use axum::http::Method;
 use s3_proto::{Code, S3Error};
 use s3_store::config::kind;
-use s3_store::{AccessKey, Bucket, PublicAccessBlock};
+use s3_store::{AccessKey, Bucket, PublicAccessBlock, Store};
 use std::collections::{BTreeMap, HashMap};
 use std::sync::{Arc, OnceLock};
 
@@ -63,7 +63,10 @@ pub(crate) struct Access {
 
 impl Access {
     fn load(ctx: &Ctx, bucket: Bucket) -> Result<Self, S3Error> {
-        let store = ctx.store();
+        Self::load_in(ctx.store(), bucket)
+    }
+
+    fn load_in(store: &Store, bucket: Bucket) -> Result<Self, S3Error> {
         let settings = store.bucket_settings(&bucket.id).s3()?;
         // A stored policy was valid when it was put; if it no longer parses, deny rather than
         // silently drop it.
@@ -94,6 +97,12 @@ impl Access {
     /// `GetBucketPolicyStatus` reports).
     pub fn is_public(&self) -> bool {
         self.policy_public || self.bucket.public
+    }
+
+    /// Whether anyone reads its objects without credentials: [`Access::is_public`] or a bucket ACL
+    /// granting everyone. A public access block isn't weighed, so it never says private wrongly.
+    fn anyone_reads(&self) -> bool {
+        self.is_public() || self.bucket_acl.is_public()
     }
 
     /// The bucket owner's account id.
@@ -538,4 +547,13 @@ pub(crate) fn action_of(ctx: &Ctx) -> &'static str {
         Method::POST => "s3:PutObject",
         _ => "s3:ListBucket",
     }
+}
+
+/// Whether anyone may read bucket `name` without credentials now (its `public` flag, a public
+/// policy or a public ACL; a public access block isn't weighed): roll's flow guard counts a write
+/// there as sending data out (docs/mcp.md, "Flow guard"). `None`: no such bucket. A policy that
+/// no longer parses counts as public.
+pub fn anyone_reads(store: &Store, name: &str) -> Option<bool> {
+    let bucket = store.bucket(name).ok()?;
+    Some(Access::load_in(store, bucket).map_or(true, |a| a.anyone_reads()))
 }

@@ -637,7 +637,19 @@ pub fn render_doc_stored(
             fields.insert(k, v);
         }
     }
-    docvalue_fields(table, seg, local, &o.docvalue_fields, o.id_fielddata, &mut fields)?;
+    // Doc values are the index's own, read as queries and sorts read it: under an OpenSearch
+    // include list a field under a named object is a doc value field though `_source` prints
+    // the object empty (`FieldFilter::allows_field`). They join `fields` once it is filtered.
+    let mut doc_values = Map::new();
+    docvalue_fields(table, seg, local, &o.docvalue_fields, o.id_fielddata, &mut doc_values)?;
+    if let Some(f) = &fls {
+        doc_values = f.filter_doc_values(doc_values);
+    }
+    let with_doc_values = |fields: &mut Map, doc_values: Map| {
+        let mut all = doc_values;
+        all.extend(std::mem::take(fields));
+        *fields = all;
+    };
     // `_index` (and Elasticsearch's `_index_mode`) answer the index's constant.
     for spec in &o.docvalue_fields {
         let hit = |n: &str| if spec.field.contains('*') { crate::xcontent::filter::glob_match(&spec.field, n) } else { spec.field == n };
@@ -686,6 +698,7 @@ pub fn render_doc_stored(
             fields = f.filter_fields(fields);
             ignored = f.filter_fields(ignored);
         }
+        with_doc_values(&mut fields, doc_values);
         crate::ingest::doc::java_hash_order(&mut fields, false);
         if !fields.is_empty() {
             m.insert("fields".into(), Value::Obj(std::mem::take(&mut fields)));
@@ -698,6 +711,7 @@ pub fn render_doc_stored(
     if let Some(f) = &fls {
         fields = f.filter_fields(fields);
     }
+    with_doc_values(&mut fields, doc_values);
     if !fields.is_empty() {
         crate::ingest::doc::java_hash_order(&mut fields, false);
         m.insert("fields".into(), Value::Obj(fields));
