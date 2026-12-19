@@ -4510,13 +4510,15 @@ impl Ddl<'_, '_> {
     /// Insert rows into a table with no indexes (fresh CTAS / matview storage); `logged`:
     /// into the change stream too (CREATE TABLE AS).
     pub(super) fn write_new_rows(&self, t: &Table, rows: Vec<Row>, logged: bool) -> Result<()> {
-        self.write_rows_as(t, rows, logged, None).map(|_| ())
+        self.write_rows_as(t, rows, logged, None, true).map(|_| ())
     }
 
     /// `write_new_rows`, each row with its xmin of `xmins` (CLUSTER's copy keeps the old
     /// rows' headers), else the transaction's.
-    /// (The keys written, in the rows' order.)
-    pub(super) fn write_rows_as(&self, t: &Table, rows: Vec<Row>, logged: bool, xmins: Option<&[u64]>) -> Result<Vec<Vec<u8>>> {
+    /// (The keys written, in the rows' order.) `bulk`: nothing reads the rows before this
+    /// returns, nor the transaction's buffer for them after: they go in through the sink
+    /// (`with_bulk_sink`), under keys never used before (new row ids).
+    pub(super) fn write_rows_as(&self, t: &Table, rows: Vec<Row>, logged: bool, xmins: Option<&[u64]>, bulk: bool) -> Result<Vec<Vec<u8>>> {
         let mut written = Vec::with_capacity(rows.len());
         for r in rows {
             let id = self.ctx.sess.db.nextval_by_one(t.oid, || rowid_sequence(t))?;
@@ -4530,16 +4532,27 @@ impl Ddl<'_, '_> {
         let tids = crate::exec::sizing::loaded(t, &written, frozen, self.ctx);
         let xid = self.ctx.txn.borrow_mut().cur_xid();
         let mut keys = Vec::with_capacity(written.len());
-        for (i, (k, r)) in written.into_iter().enumerate() {
-            keys.push(k.clone());
-            let xid = xmins.and_then(|x| x.get(i).copied()).unwrap_or(xid);
-            crate::exec::toast::put_row(t, k, &r, xid, tids.get(i).copied(), &mut self.ctx.txn.borrow_mut())?;
-            // (CREATE TABLE AS's rows are logically logged inserts, decoded as any others; a
-            // rewrite's new storage and a materialized view's aren't.)
-            if logged && !frozen {
-                crate::repl::log::insert(t, &r, self.ctx)?;
+        let put = |keys: &mut Vec<Vec<u8>>, sink: bool| -> Result<()> {
+            for (i, (k, r)) in written.into_iter().enumerate() {
+                keys.push(k.clone());
+                let xid = xmins.and_then(|x| x.get(i).copied()).unwrap_or(xid);
+                let tid = tids.get(i).copied();
+                let mut txn = self.ctx.txn.borrow_mut();
+                if sink {
+                    crate::exec::toast::put_new_row(t, k, &r, xid, tid, &mut txn)?;
+                } else {
+                    crate::exec::toast::put_row(t, k, &r, xid, tid, &mut txn)?;
+                }
+                drop(txn);
+                // (CREATE TABLE AS's rows are logically logged inserts, decoded as any others; a
+                // rewrite's new storage and a materialized view's aren't.)
+                if logged && !frozen {
+                    crate::repl::log::insert(t, &r, self.ctx)?;
+                }
             }
-        }
+            Ok(())
+        };
+        with_bulk_sink(self.ctx, bulk, |sink| put(&mut keys, sink))?;
         Ok(keys)
     }
 
@@ -10034,6 +10047,27 @@ pub(super) fn type_max(ty: &DataType) -> i64 {
         DataType::Int4 => i32::MAX as i64,
         _ => i64::MAX,
     }
+}
+
+/// `f` with the transaction's sink open for its fresh writes when `want` and none is open
+/// already (another load's: not taken over), as a load's (`Txn::open_sink`: sorted runs linked
+/// at commit, not the write buffer, its journal and a compaction over the table's old files);
+/// `f` is told whether it is. Closed after `f` whatever it returned: what follows reads the rows.
+/// (Agent 351's, for the table rewrites as well.)
+pub(super) fn with_bulk_sink<T>(ctx: &crate::exec::ExecCtx, want: bool, f: impl FnOnce(bool) -> Result<T>) -> Result<T> {
+    let sink = want && {
+        let mut txn = ctx.txn.borrow_mut();
+        let open = !txn.sink_open() && txn.open_sink();
+        if open {
+            txn.sink_runs_ok();
+        }
+        open
+    };
+    let r = f(sink);
+    if sink {
+        ctx.txn.borrow_mut().close_sink()?;
+    }
+    r
 }
 
 /// The per-table counter behind hidden row ids (keyed by the table's oid).
