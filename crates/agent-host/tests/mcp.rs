@@ -899,8 +899,9 @@ async fn parts_for_an_unavailable_provider_are_refused_and_the_orchestrator_stil
 /// A roll bot's turn (`bot.start` with `agents`; docs/code/bots.md, "Agents a bot starts") gets
 /// this daemon's orchestrator as `agents` beside roll code's `roll`, and starts at most that many
 /// agents at once, at most one level down. They run on its provider with its isolation, no MCP
-/// server at all, private to the chat's person; their results wake no one, and they stop when its
-/// run ends. A lead's turn gets none.
+/// server at all, private to the chat's person, in the runtime mode the relay gave the turn
+/// (`full_access` on the bot's own sandbox); their results wake no one, and they stop when its
+/// run ends. A lead's turn gets none, and with no mode given runs in `auto_edit`.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_bots_turn_starts_agents_that_end_with_it() {
     let claude = manual("claude");
@@ -915,18 +916,22 @@ async fn a_bots_turn_starts_agents_that_end_with_it() {
         thread: None,
         branch: if lead { String::new() } else { "bot/rev/a1b2c3".into() },
         mcp: BotMcp { name: "roll".into(), url: "http://127.0.0.1:1/v1/code/mcp".into(), headers: Default::default() },
+        more_mcp: Vec::new(),
         isolated: true,
         pool: None,
         gateway: None,
         lead,
         agents: 2,
         private_to: Some("own_ana".into()),
+        // The relay's decision: the bot's own sandbox (a lead's here: none given).
+        runtime_mode: (!lead).then_some(RuntimeMode::FullAccess),
     };
     let Reply::BotStarted { id, .. } = w.run(start(false)).await else { panic!("the bot's turn didn't start") };
     let bot = ThreadId(id);
     let t = w.wait_thread(&bot, |t| t.status == ThreadStatus::Running).await;
-    assert_eq!(t.private_to.as_deref(), Some("own_ana"));
+    assert_eq!((t.private_to.as_deref(), t.runtime_mode), (Some("own_ana"), RuntimeMode::FullAccess));
     let session = claude.session(0).await;
+    assert_eq!(session.config.runtime_mode, RuntimeMode::FullAccess, "no approvals on its own sandbox");
     assert_eq!(session.config.mcp.iter().map(|s| s.name.as_str()).collect::<Vec<_>>(), ["roll", "agents"]);
     let agents = Mcp::named(&session, "agents").await;
     let caps = agents.ok("orchestrator_capabilities", json!({})).await;
@@ -935,7 +940,7 @@ async fn a_bots_turn_starts_agents_that_end_with_it() {
     agents.delegate(json!({ "task": "Part 2", "title": "Part 2" })).await;
     assert_eq!(agents.refused("delegate_task", json!({ "task": "Part 3" })).await, "too_many_tasks");
     let c = w.wait_thread(&child, |t| t.status == ThreadStatus::Running).await;
-    assert_eq!(c.private_to.as_deref(), Some("own_ana"), "as private as the chat");
+    assert_eq!((c.private_to.as_deref(), c.runtime_mode), (Some("own_ana"), RuntimeMode::FullAccess), "as private as the chat, in its mode");
     let kid = claude.sessions().into_iter().find(|s| s.config.cwd.to_str() == Some(c.cwd.as_str()) && s.config.mcp.is_empty());
     let kid = kid.unwrap_or_else(|| panic!("an agent with no MCP server: {:?}", claude.sessions().iter().map(|s| s.config.mcp.len()).collect::<Vec<_>>()));
     assert!(kid.config.isolated, "the bot's isolation");
@@ -950,7 +955,8 @@ async fn a_bots_turn_starts_agents_that_end_with_it() {
     assert_eq!(s.thread(&bot).map(|t| (t.run_count, t.queued.len())), Some((1, 0)), "no wake");
     // A lead's turn starts none.
     let Reply::BotStarted { id, .. } = w.run(start(true)).await else { panic!("the lead's turn didn't start") };
-    w.wait_thread(&ThreadId(id), |t| t.status == ThreadStatus::Running).await;
+    let t = w.wait_thread(&ThreadId(id), |t| t.status == ThreadStatus::Running).await;
+    assert_eq!(t.runtime_mode, RuntimeMode::AutoEdit);
     let lead = claude.sessions().into_iter().last().unwrap();
     assert_eq!(lead.config.mcp.iter().map(|s| s.name.as_str()).collect::<Vec<_>>(), ["roll"]);
 }

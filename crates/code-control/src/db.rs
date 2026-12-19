@@ -762,6 +762,8 @@ const COLUMNS: &[(&str, &str, &str)] = &[
     ("changes", "landed_onto", "TEXT"),
     // A comment's picture something links (`attachments.rs`); those kept before it was counted are.
     ("attachments", "linked", "INTEGER NOT NULL DEFAULT 1"),
+    // Uploaded by someone who didn't write the repo then: theirs share a small part of it.
+    ("attachments", "outside", "INTEGER NOT NULL DEFAULT 0"),
     // The milestone a change or an issue is in (a `milestones` row's id; `milestones.rs`).
     ("changes", "milestone", "TEXT"),
     ("work_items", "milestone", "TEXT"),
@@ -831,6 +833,7 @@ impl Db {
             crate::bots::goals::SCHEMA,
             crate::bots::exchanges::SCHEMA,
             crate::bots::manage::SCHEMA,
+            crate::bots::platform::SCHEMA,
             crate::bots::profile::SCHEMA,
         ] {
             sql.ensure_schema(schema)?;
@@ -845,6 +848,21 @@ impl Db {
         // indexes), or a pull request a host merged by its head.
         sql.migrate("changes_landed_as_index", |c| c.execute_batch("CREATE INDEX IF NOT EXISTS changes_landed_as ON changes (repo_id, landed_as)"))?;
         sql.migrate("changes_head_index", |c| c.execute_batch("CREATE INDEX IF NOT EXISTS changes_head ON changes (repo_id, head)"))?;
+        // A milestone's counts and lists (`milestones.rs`); the columns are newer than the tables.
+        sql.migrate("milestone_indexes", |c| {
+            c.execute_batch(
+                "CREATE INDEX IF NOT EXISTS changes_milestone ON changes (repo_id, milestone) WHERE milestone IS NOT NULL; \
+                 CREATE INDEX IF NOT EXISTS work_milestone ON work_items (repo_id, milestone) WHERE milestone IS NOT NULL",
+            )
+        })?;
+        // The picture sweep looks for links in a repo's own text (`attachments.rs`).
+        sql.migrate("comments_repo_indexes", |c| {
+            c.execute_batch(
+                "CREATE INDEX IF NOT EXISTS comments_repo ON comments (repo_id); \
+                 CREATE INDEX IF NOT EXISTS review_comments_repo ON review_comments (repo_id); \
+                 CREATE INDEX IF NOT EXISTS reviews_repo ON reviews (repo_id)",
+            )
+        })?;
         // A person's own pull requests and issues across repos (`mine.rs`); both columns are newer
         // than their tables.
         sql.migrate("your_work_indexes", |c| {

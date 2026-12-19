@@ -123,6 +123,34 @@ export interface Bot {
   reports_to: string | null;
   /** The bots that report to it, by handle: a lead's team. */
   team: string[];
+  /** Its reach into roll's platform (docs/code/bots.md §5.14). */
+  platform: BotPlatform;
+}
+
+/**
+ * A bot's reach into roll's platform (docs/code/bots.md §5.14): its turns' `platform` MCP server,
+ * a grant within the turn's person (making and changing allowed; deleting, administering, deploying
+ * to a protected environment and revealing a credential asked of them, as a card in the chat).
+ * `products` and `projects` null are the defaults: every product in `available`, every project the
+ * person reaches (and new ones). A list of projects keeps it to them, and it makes no new project.
+ */
+export interface BotPlatform {
+  enabled: boolean;
+  /** Of `available`; null: all of them. */
+  products: string[] | null;
+  /** Workspace project ids (`prj_…`, at most 20); null: every project its person reaches. */
+  projects: string[] | null;
+  /** What this deployment runs that a bot may reach (`DEFAULT_PRODUCTS` as far as it runs them). */
+  available: string[];
+  /** What its turns reach now: empty when it's off, or the platform isn't on here. */
+  reaches: string[];
+}
+
+/** `BotPatch.platform`: the fields given change; null sets one back to its default. 400 `bad_product` for one outside `available`'s list (never `access`, `agents`, `code`, `mcp` or `packages`). An admin's or the person's; a bot's turn gets 403 `not_yours_to_change`. */
+export interface BotPlatformInput {
+  enabled?: boolean;
+  products?: string[] | null;
+  projects?: string[] | null;
 }
 /** The caller's one chat with a bot, as its row in the sidebar says it. */
 export interface ChatSummary {
@@ -206,6 +234,7 @@ export interface BotPatch {
   github_signin?: boolean;
   /** A lead of the owner; 400 when it names no lead, `cycle` when that lead reports (through its leads) to this bot, `too_deep` past 8 leads up. */
   reports_to?: string | null;
+  platform?: BotPlatformInput;
 }
 
 /**
@@ -220,16 +249,21 @@ export type BotActionKind =
   /** A GitHub repository imported on the person's yes (§4.6): `target` is the new repo (`repo_…`); not undoable. */
   | "repo.imported"
   /** The turn's person's own profile (§7.9): only that person undoes these, never an admin. */
-  | "profile.saved" | "profile.forgotten";
+  | "profile.saved" | "profile.forgotten"
+  /** What it made on roll's platform (§5.14). */
+  | "resource.created";
 export interface BotAction {
   id: string;
   kind: BotActionKind;
-  /** A bot (`bot_…`), a routine (`bsc_…`), a repo (`repo_…`) or a profile entry (`ppf_…`). */
+  /** A bot (`bot_…`), a routine (`bsc_…`), a repo (`repo_…`), a profile entry (`ppf_…`), or what it made on roll's platform (`<product>:<id>`, `resource.created`). */
   target: string;
   text: string;
   at: number;
   undone_at: number | null;
+  /** `resource.created`: only where its product has a delete route. Its Undo is the presser's own delete, as them (the product refuses one in use: 409 `in_use`). */
   undoable: boolean;
+  /** `resource.created`: its card on its project's canvas (`/dashboard/projects/{id}?resource={kind}:{id}`); null when it's in none. */
+  link?: string | null;
   /** `repo.imported`: the repo's import, live over the agents stream (§4.6). */
   import?: RepoImport | null;
 }
@@ -461,6 +495,16 @@ export interface Report {
  * `approval` (options `accept`, `accept_for_session`, `decline`, `cancel`) or a `question` (one:
  * choices `o0`, `o1`… or words; several: words that answer each), with `thread_request` set.
  */
+/** `BotRequest.platform`. */
+export interface PlatformAsk {
+  approval: string;
+  tool: string | null;
+  product: string;
+  action: string;
+  resource: string | null;
+  /** The turn holds outside text (the flow guard asked, or it read an outsider's words): the card says so, since its words may be a stranger's. */
+  outside: boolean;
+}
 export type RequestKind = "question" | "approval" | "plan" | "approve_run" | "access" | "credential" | "review_ready" | "blocked";
 /**
  * A bot's GitHub import (docs/code/bots.md §4.6, §8.7), through its owner's one GitHub connection:
@@ -495,6 +539,13 @@ export interface BotRequest {
   manage: ManageRequest | null;
   /** One change to a sandbox, confirmed by its owner's signed-in admin. */
   sandbox?: "create" | "start" | "stop" | "update" | "delete" | null;
+  /**
+   * A call on roll's platform that asked its person (§5.14): roll-access's approval (`apr_…`) and
+   * what the call is. Its options are `approve` and `decline`; the answer decides the approval as
+   * the person (409 `answered` when it was decided elsewhere, 403 `fresh_factor_required` naming the
+   * approvals page when it takes a fresh second factor). Its deadline is the approval's own.
+   */
+  platform?: PlatformAsk | null;
   /** A placement card (§4.5): where the bot's new thing goes. Options are `space:<owner>` (made there,
    * as the person) and `decline`; what it came to is `answer.place`. */
   place?: PlaceRequest | null;

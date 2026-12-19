@@ -17,7 +17,9 @@ export function Dropdown({
   className: string;
   panelClassName?: string;
   align?: "start" | "end";
-  children: ReactNode;
+  /** Its content, or a function of `close` (content that closes the panel: a pick) and whether
+   *  it's open (content read only once it's wanted). */
+  children: ReactNode | ((close: () => void, open: boolean) => ReactNode);
 }) {
   const [open, setOpen] = useState(false);
   const root = useRef<HTMLDivElement>(null);
@@ -34,7 +36,7 @@ export function Dropdown({
           align === "end" ? "right-0 origin-top-right" : "left-0 origin-top-left"
         } ${open ? "scale-100 opacity-100" : "pointer-events-none scale-95 opacity-0"} ${panelClassName}`}
       >
-        {children}
+        {typeof children === "function" ? children(() => (setOpen(false), trigger.current?.focus()), open) : children}
       </div>
     </div>
   );

@@ -187,7 +187,7 @@ pub fn build(ctx: &QueryCtx, sorts: &[Sort]) -> EsResult<BuiltSort> {
                     out.formats.push(ValueFormat::Keyword);
                     continue;
                 }
-                if let Some(rf) = ctx.runtime_field(field) {
+                if let Some(rf) = ctx.runtime_field(field).or_else(|| ctx.masked_field(field)) {
                     use super::runtime::{RtType, SortMissing};
                     if rf.ty == RtType::GeoPoint {
                         return Err(EsError::illegal_argument("can't sort on geo_point field without using specific sorting feature, like geo_distance"));

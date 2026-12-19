@@ -319,6 +319,7 @@ pub(crate) fn bot_json(code: &Code, b: &BotRow) -> Result<Value> {
         "created_by": code.owner_name_of(&b.created_by), "created_at": b.created_at, "updated_at": b.updated_at, "as_of": as_of,
         "usd_month": usd_month(code, &b.id)?, "last_activity": last_activity, "waiting": waiting(code, &b.id)?,
         "reports_to": reports_to_handle(code, b)?, "team": team_of(code, &b.id)?,
+        "platform": super::platform::setting_json(code, b)?,
     }))
 }
 
@@ -1331,6 +1332,14 @@ pub(crate) async fn edit(State(code): S, caller: Caller, Path((owner, handle)): 
     if p.get("reports_to").is_some() {
         changed.push("reports_to");
     }
+    // Its reach into roll's platform (§5.14): an admin's, never a bot's (not in SELF_FIELDS).
+    let platform = match p.get("platform") {
+        Some(v) => {
+            changed.push("platform");
+            Some(super::platform::input(&super::platform::setting(code.db.sql(), &b.id)?, v)?)
+        }
+        None => None,
+    };
     if changed.iter().any(|c| matches!(*c, "home" | "provider" | "model")) {
         let ps = match providers {
             Some(ps) => ps,
@@ -1393,6 +1402,9 @@ pub(crate) async fn edit(State(code): S, caller: Caller, Path((owner, handle)): 
                 b.id
             ],
         )?;
+        if let Some(s) = &platform {
+            super::platform::save(c, &b.id, s, &actor)?;
+        }
         audit(c, &o.id, Some(&b.id), &actor, "edited", &json!({ "fields": changed }))?;
         if let Some(a) = &acting {
             let kind = if a.bot.id == b.id { "self.updated" } else { "bot.updated" };
@@ -1446,6 +1458,11 @@ pub(crate) async fn remove(State(code): S, caller: Caller, Path((owner, handle))
 /// now, or as it next connects).
 pub(crate) fn delete_bot(code: &Arc<Code>, b: &BotRow, actor: &str) -> Result<()> {
     let o_id = b.owner_id.clone();
+    // Its turns' grants on roll's platform go with its tokens (§5.14).
+    let turns: Vec<String> = code.db.sql().query("SELECT turn_id FROM bot_platform_grants WHERE bot_id = ? AND retired_at IS NULL", [b.id.as_str()], |r| r.get(0))?;
+    for t in turns {
+        super::platform::end(code, &t);
+    }
     let revoked = code.db.sql().write(|c| {
         let t = now();
         c.execute(
@@ -1459,6 +1476,7 @@ pub(crate) fn delete_bot(code: &Arc<Code>, b: &BotRow, actor: &str) -> Result<()
         c.execute("DELETE FROM bot_memory WHERE bot_id = ?", [b.id.as_str()])?;
         c.execute("DELETE FROM bot_inbox WHERE bot_id = ?", [b.id.as_str()])?;
         c.execute("DELETE FROM bot_reservations WHERE bot_id = ?", [b.id.as_str()])?;
+        c.execute("DELETE FROM bot_platform WHERE bot_id = ?", [b.id.as_str()])?;
         let schedules: Vec<String> = c.query("SELECT id FROM bot_schedules WHERE bot_id = ?", [b.id.as_str()], |r| r.get(0))?;
         for s in schedules {
             super::schedules::drop_on(c, &b.owner_id, &s)?;
@@ -1469,6 +1487,8 @@ pub(crate) fn delete_bot(code: &Arc<Code>, b: &BotRow, actor: &str) -> Result<()
         audit(c, &o_id, Some(&b.id), actor, "deleted", &json!({ "handle": b.handle }))?;
         Ok::<_, Error>(revoked)
     })?;
+    // A turn that started while it was being deleted: its grant goes now.
+    super::platform::sweep(code);
     if revoked {
         code.send_gateway_revokes(&o_id);
     }

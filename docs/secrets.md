@@ -3072,10 +3072,15 @@ files). A mention anywhere counts, as a case-sensitive substring, so a key that 
 never flagged. It's a search per key and repository (up to 500 keys), so only on request, and any
 repository that can't be searched here (the index not ready, roll code off) makes the check say
 nothing at all rather than guess. Whether a name appears in a repository says something about its contents,
-so the check is only for a caller who may read every repository on the canvas (`Grants::reads_code`:
-with roll-access, the caller's Grant for `code` read on that repository; until then, the operator):
-anyone else gets a 403 that doesn't name it (that would tell a caller who can't see the canvas
-the repository is there). In the
+so the check is only for a caller who may read every repository on the canvas, as a `GET` of it
+on roll code would be decided now: the operator; a token whose own rules read it; a signed-in
+person whom roll code lets read it (their own, their orgs', a public one); a token of roll-access's
+that the gate would let read it (`Access::acting_may` on `GET /v1/code/repos/{owner}/{repo}`, its
+rules and the policy's guardrails, an agent's call held as one), and, a person's, whose person roll
+code lets read it (rolld's `CodeRefs::may_read`, never cached). Never a person's session rules:
+roll code isn't a member product, so they hold nothing for it. Dismissing an `unreferenced`
+finding asks the same. Anyone else gets a 403 that doesn't name the repository (that would tell a
+caller who can't see the canvas it's there). In the
 dashboard each finding fixes where it's listed: a weak key's "New value" (48 random characters
 made in the browser) and an expired or expiring key's new date, each one change, or a change
 request where the environment is protected. "New values for all N in Staging" does every weak key

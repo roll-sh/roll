@@ -3135,6 +3135,31 @@ The twenty-second review (of #2723-#2724, and a pass over repo browsing) found, 
   `none`, `*`). MCP: `list_milestones`, `create_milestone`, `update_milestone`, and `milestone` on
   `update_work`, `update_change`, `list_work` and `list_changes`. The dashboard is next.
 
+## Milestones in the dashboard (#3039)
+
+- A repo's Milestones page (`/{owner}/{repo}/milestones`, linked from the issues list): open and
+  closed tabs, each milestone's due date (past due in red), description and progress (finished
+  over all of its issues and pull requests); its writers make one (`/milestones/new`), edit, close,
+  reopen and delete it. A milestone's own page shows its issues and pull requests, open ones first.
+  An issue's and a pull request's sidebar has a Milestone part (a picker of the open ones, "No
+  milestone", "Manage milestones"; the `Dropdown` closes on a pick); the timeline says
+  `added this to the v1 milestone`; both lists' search takes `milestone:3`, `no:milestone`.
+
+## The fortieth review's fixes: revert, pictures, milestones (#3045)
+
+- A pull request whose commits were on the branch before it landed (pushed there, or a stack's)
+  reverts again: its landing records no `landed_onto` (it added nothing onto anything), so its head
+  over its base is undone (#3023 answered `nothing_to_revert`). One squashed or rebased on its host
+  is `revert_unknown` rather than a revert built off the branch.
+- Pictures: people who don't write a repo hold at most 256 MiB of its pictures together, linked or
+  not (they could fill its 2 GiB by linking theirs); one nothing links is kept a week, not a day (a
+  comment drafted over days); a milestone's description links one too; the sweep goes on past a
+  picture whose bytes won't go; comments, review comments and reviews are indexed by repo.
+- Milestones: indexed (`changes`, `work_items` by repo and milestone); a due date is digits only
+  (`2026-+1-+1` was taken); a PATCH refused for another field leaves the milestone as it was; the
+  sidebar's picker reads the milestones when it opens (it read them as the page loaded); "past
+  due" is the viewer's day, not UTC's.
+
 ## Next
 
 Ranked by what a person notices first. The top item is in progress.
@@ -3144,8 +3169,8 @@ Ranked by what a person notices first. The top item is in progress.
    - Issue list: sort (newest, recently updated); the filters are done.
    - A merge method per repo (which methods a repo allows, and its default); a merge commit (the
      lander fast-forwards merges only).
-   - Milestones in the dashboard (the API is #3031: a Milestones page, the sidebar part on issues and
-     pull requests, the lists' `milestone:` filter); labels with colours from a repo catalogue (colours a person picks aren't among
+   - Milestones: a milestone by its title in search (`milestone:"v1"`), a milestone column in the
+     lists, `milestone` webhook events; labels with colours from a repo catalogue (colours a person picks aren't among
      AGENTS.md's colour exceptions: the user's call first).
    - Per-repo collaborators.
    - Resolve conflicts in the browser; a pull request's commits one by one; saved replies.
@@ -3156,37 +3181,46 @@ Ranked by what a person notices first. The top item is in progress.
      one closes it; a branch made empty here would open an empty one.
    - A PDF is a download (see #2831).
    - No fork for a reader of a public repo; clone is HTTPS only.
-3. **The thirty-ninth review's rest** (#3008-#3020): a repo's watchers past the first 100 hear
+3. **The fortieth review's rest** (#3023-#3039): a linked picture stays counted after its comment
+   goes, and writers have no list of a repo's pictures to take one down (mark links when the text
+   is written); a PR merged on its host as a merge commit could record it as `landed_as`; a
+   recovered queue batch's member has no `landed_onto`; a revert doesn't check `landed_as` is still
+   on the branch; milestone events aren't written in the milestone's write, issues get none, and a
+   deleted milestone writes none; the milestone page lists 200 PRs and 500 issues without "more";
+   `milestone:"v1"` by title; picture quotas count live rows (upload, delete, upload again).
+   Against GitHub: a milestone when opening an issue or PR, milestones on list rows and a filter
+   menu, sync with hosts, webhooks.
+4. **The thirty-ninth review's rest** (#3008-#3020): a repo's watchers past the first 100 hear
    nothing, and one who lost access keeps a slot (fan out from a durable outbox, readers only); a
    bot's or an agent's pull request reaches no watcher (`opened_by` is a person's); an assignment's
    inbox row, timeline event and column are three writes, and an agent token's assignment writes
    no row; an assignee who loses access stays named; a revert names nothing back on the original
    ("reverted by #N"), and a second click opens a second revert; no list of what you watch, no
    custom levels (releases are their own watch), no watching on creating a repo.
-4. **The twenty-seventh review's rest** (#2774-#2781): a blame range's `before` is withheld on a
+5. **The twenty-seventh review's rest** (#2774-#2781): a blame range's `before` is withheld on a
    fork's blame in lockdown.
-5. **The twenty-sixth review's rest** (#2766-#2772): search context isn't merged server-side
+6. **The twenty-sixth review's rest** (#2766-#2772): search context isn't merged server-side
    (consecutive matches each carry their neighbours to an MCP client); the table isn't searchable or virtualized.
-6. **The twenty-fifth review's rest** (#2760-#2765): opening the editor runs the folder's
+7. **The twenty-fifth review's rest** (#2760-#2765): opening the editor runs the folder's
    last-change scan it doesn't use.
-7. **The twenty-fourth review's rest** (#2746-#2759): a history filter by `since` reads on to the
+8. **The twenty-fourth review's rest** (#2746-#2759): a history filter by `since` reads on to the
    root (author times needn't fall along history); `#N` links whether or not it exists, and a
    mirrored host's `(#1234)` names roll's 1234;
-8. **The twenty-third review's rest** (#2734-#2745): a squash-merged pull request's changeset has
+9. **The twenty-third review's rest** (#2734-#2745): a squash-merged pull request's changeset has
    no "Landed from" (no head to find it by: the host's merge commit isn't stored); `/raw/…`,
    `/issues/new` and `/actions` from GitHub are 404s; expanding keeps no scroll anchor; the git id
    button's "copied" isn't announced.
-9. **The twenty-second review's rest** (#2723-#2724): a failed review-file read has no test (blob
+10. **The twenty-second review's rest** (#2723-#2724): a failed review-file read has no test (blob
    reads have no fault hook to make one fail); "Owned by" links names no roll owner may have;
    `RepoIndex::lookup` repeats `definitions` and `references`' SQL; the touch button hides on a
    sideways pan too.
-10. **The twenty-first review's rest** (#2716-#2721):
+11. **The twenty-first review's rest** (#2716-#2721):
    - Names outside ASCII: the index reads only ASCII names (`[A-Za-z_$][A-Za-z0-9_$]*`), so the
      lookup stays ASCII until the index reads any script's (a rebuild of every index).
-11. **The twentieth review's rest** (#2699-#2711), most harmful first:
+12. **The twentieth review's rest** (#2699-#2711), most harmful first:
    - The symbol panel answers only for the default branch (a change's head or an old tag shows the
      default branch's places, saying so).
-12. **The nineteenth review's rest** (#2680-#2697), most harmful first:
+13. **The nineteenth review's rest** (#2680-#2697), most harmful first:
    - A file windowed past 2,000 lines can't be selected whole (⌘A copies what's drawn): Copy is
      the way, and says so nowhere.
    - "Unrelated" histories on a repo past 200,000 changesets read as too far apart, and a first
@@ -3195,24 +3229,24 @@ Ranked by what a person notices first. The top item is in progress.
    - A selection as long as the file keeps every one of its blocks drawn; the window's row height
      is a guess (22 px) rather than a measured row; a long file's server page holds its first 128
      lines only.
-13. **The eighteenth review's rest** (#2675-#2677 against GitHub, GitLab and Sourcegraph), most
+14. **The eighteenth review's rest** (#2675-#2677 against GitHub, GitLab and Sourcegraph), most
    harmful first:
    - Blame's way back leads to a "binary" page when the older file was.
    - Compare: the list is first-parent only (a merge of 40 reads as one); the branches page has no ahead and behind (a
      walk per branch: wants a cached count).
-14. **The seventeenth review's rest**, most harmful first:
+15. **The seventeenth review's rest**, most harmful first:
    - Blame on a phone takes 224 px of 375; a range needs shift or a drag (no touch).
-15. **The twelfth review's rest**, most harmful first:
+16. **The twelfth review's rest**, most harmful first:
    - Completeness: link cards for text in scripts Geist lacks (CJK, Arabic, Devanagari…), which
      draw as boxes.
-16. **Calls still without a button:** none a person reaches for. The scan's rest are runners' and
+17. **Calls still without a button:** none a person reaches for. The scan's rest are runners' and
    agents' (`createChange`, `heartbeat`, `postStatus`, `reportCheck`, `writeChangeset`), the
    operator's (`setTerms`, `accountStatement`, `rotateDataKey`), the apps thread's (`dataCopy*`),
    or used by the CLI's flows (`valuesDelta`, `unstored`, `ensureEnvironment`). Every contract
    route a person reaches for has a client now (#2447).
-17. **Postgres:** password rotation (pg-control has no route) and a pooled connection choice
+18. **Postgres:** password rotation (pg-control has no route) and a pooled connection choice
    (pooling is #2317).
-18. **Other threads' dashboard work as it lands.** On the e2e rolld (rebuilt from main 986ba54680):
+19. **Other threads' dashboard work as it lands.** On the e2e rolld (rebuilt from main 986ba54680):
    `pv-restart.sh` under `systemd-run … -p MemoryHigh=6G -p MemoryMax=8G`, stopped with the
    dashboard when the drive ends; a signed-in person is `/tmp/polish-tour/{invite,accept}.mjs`.
 18. Left as they are, with the reasons: generated notes saved as a release's body keep no outside
