@@ -1794,6 +1794,31 @@ impl Ddl<'_, '_> {
         r
     }
 
+    /// `index_built` of each of `indexes`, `t`'s, built anew together (a table rewrite's
+    /// reindex_relation): each one's model built, then one pass over the rows measures the
+    /// table and all of them (`measure_rows` of every index), where a pass each read the
+    /// table once an index. What each stores is what `index_built` one after the other
+    /// stores: an index's measure reads its own model and the heap's, and the table's
+    /// statistics are the same pass's each time.
+    pub(super) fn indexes_built(&mut self, t: &Table, indexes: &[crate::catalog::Index]) -> Result<()> {
+        if indexes.is_empty() {
+            return Ok(());
+        }
+        self.ctx.txn.borrow_mut().inplace_lock_catalog_row(1259, t.oid)?;
+        let hold = self.ctx.sess.hold_notices();
+        let quiet = self.ctx.notices.borrow().len();
+        let r = (|| {
+            for index in indexes {
+                crate::exec::sizing::index_built(t, index.oid, crate::exec::sizing::models_build(&index.method), None, self.ctx)?;
+            }
+            let m = self.measure_rows(t, Some(None))?;
+            self.store_table_measure(t, m)
+        })();
+        self.ctx.notices.borrow_mut().truncate(quiet);
+        drop(hold);
+        r
+    }
+
     fn index_built_measured(
         &mut self,
         t: &Table,
@@ -1815,6 +1840,16 @@ impl Ddl<'_, '_> {
             let pages = crate::exec::sizing::btree_blocks(t.oid, index.oid, db)?;
             Some(RowMeasure { rows, modelled: Some(heap as i32), live: heap as i32, estimated: false, indexes: vec![(index.oid, pages as i32, tuples as f64)] })
         });
+        let m = match measured {
+            Some(m) => m,
+            None => self.measure_rows(t, Some(Some(index.oid)))?,
+        };
+        self.store_table_measure(t, m)
+    }
+
+    /// index_update_stats of a build's measure `m`: the table's pg_class statistics (unless
+    /// autovacuum is off for it) and its indexes'.
+    fn store_table_measure(&mut self, t: &Table, m: RowMeasure) -> Result<()> {
         // index_update_stats leaves the table's statistics alone when autovacuum is off
         // for it (a dump restoring statistics before its indexes keeps them), or isn't
         // running at all (AutoVacuumingActive: autovacuum and track_counts).
@@ -1828,10 +1863,6 @@ impl Ddl<'_, '_> {
                     && crate::types::text::parse_bool(v.trim_matches('\'')).is_ok_and(|b| !b)
             })
         });
-        let m = match measured {
-            Some(m) => m,
-            None => self.measure_rows(t, Some(Some(index.oid)))?,
-        };
         let before = self.cat.relstats.get(&t.oid).copied();
         if !autovacuum_off && (m.rows > 0 || before.is_some_and(|s| s.tuples >= 0.0)) {
             let pages = self.heap_pages(t, &m);
