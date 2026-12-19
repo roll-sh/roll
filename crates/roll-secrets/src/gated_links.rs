@@ -259,7 +259,9 @@ pub(crate) fn added(c: &Conn<'_>, env: &EnvRow, slots: &[Slot<'_>]) -> Result<Ve
 /// for a row from before they were kept, found by opening it with `dek` (never kept or logged):
 /// what a move carries to where it goes. None when there's no such key.
 pub(crate) fn stored_refs(c: &Conn<'_>, dek: &Dek, env: &EnvRow, path: &str, key: &str) -> Result<Vec<Ref>> {
-    let row: Option<(String, i64, Option<String>, Option<Vec<u8>>)> = c
+    // Its id and version, its kept references, and its sealed value when none are kept.
+    type Stored = (String, i64, Option<String>, Option<Vec<u8>>);
+    let row: Option<Stored> = c
         .query_row(
             "SELECT id, version, refs, CASE WHEN refs IS NULL THEN value END FROM secrets WHERE env_id = ? AND path = ? AND key = ? AND owner = ''",
             [&env.id, path, key],
