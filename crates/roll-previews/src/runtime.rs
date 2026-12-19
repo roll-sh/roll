@@ -6317,6 +6317,7 @@ mod tests {
             (start("https://discord.com/api/oauth2/authorize?redirect_uri=https%3A%2F%2Fevil.example%2Fcb&state=s"), "isn't the project's callback"),
             (start(&format!("https://discord.com/api/oauth2/authorize?redirect_uri={callback}&redirect_uri=https%3A%2F%2Fevil.example%2Fcb")), "exactly one redirect_uri"),
             (start("javascript:alert(1)"), "absolute https"),
+            (start(&format!("https://evil.example\\@discord.com/api/oauth2/authorize?redirect_uri={callback}")), "absolute https"),
             (start(&format!("https://evil.example/authorize?redirect_uri={callback}")), "isn't a provider roll knows"),
             (crate::oauth::START_PATH.to_string(), "one to"),
         ] {

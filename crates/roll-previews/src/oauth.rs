@@ -100,14 +100,18 @@ pub fn app_path(by_host: &std::collections::BTreeMap<String, String>, default: O
     }
 }
 
-/// An absolute URL's host, lowercase, without a user or port (`https://a@B.example:8443/x` is
-/// `b.example`). None: not an absolute http(s) URL with a host.
+/// An absolute URL's host, lowercase, without its port (`https://B.example:8443/x` is
+/// `b.example`). None: not an absolute http(s) URL whose host is a plain host name, or one with a
+/// user or a `\` before its path, which a browser and this would read as different hosts
+/// (`https://evil.example\@accounts.google.com` is `evil.example` to a browser).
 fn url_host(url: &str) -> Option<String> {
     let rest = url.strip_prefix("https://").or_else(|| url.strip_prefix("http://"))?;
     let authority = rest.split(['/', '?', '#']).next()?;
-    let host = authority.rsplit_once('@').map_or(authority, |(_, h)| h);
-    let host = host.rsplit_once(':').filter(|(_, p)| p.bytes().all(|b| b.is_ascii_digit())).map_or(host, |(h, _)| h);
-    (!host.is_empty()).then(|| host.to_ascii_lowercase())
+    if authority.contains(['@', '\\']) {
+        return None;
+    }
+    let host = authority.rsplit_once(':').filter(|(_, p)| p.bytes().all(|b| b.is_ascii_digit())).map_or(authority, |(h, _)| h).to_ascii_lowercase();
+    check_host(&host).is_ok().then_some(host)
 }
 
 /// What roll's wrapper holds, signed.
@@ -336,8 +340,10 @@ mod tests {
         for bad in ["", "GitHub.com", "github.com:443", "https://github.com", "github.com/x", "a..b", "-a.com"] {
             assert!(check_host(bad).is_err(), "{bad}");
         }
-        assert_eq!(url_host("https://u@Accounts.Google.com:8443/o?x"), Some("accounts.google.com".into()));
-        assert_eq!(url_host("javascript:alert(1)"), None);
+        assert_eq!(url_host("https://Accounts.Google.com:8443/o?x"), Some("accounts.google.com".into()));
+        for bad in ["javascript:alert(1)", "https://evil.example\\@accounts.google.com/o", "https://accounts.google.com@evil.example/o", "https:///o", "https://a%2eb/o"] {
+            assert_eq!(url_host(bad), None, "{bad}");
+        }
     }
 
     /// The app's path for a provider: the project's for its host, then the project's one path,
