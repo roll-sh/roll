@@ -28124,6 +28124,19 @@ expectation's relpartbound) and the three sqlbody goldens above; fixed as descri
 - New suites: Knex 3.3.0 (523, identical) and TypeORM 1.1.2 (3,078: 12 differ, all pgvector
   tests that fail on the reference image, which lacks the extension) are in `compat.sh`'s list.
 
+## An expression index's scan is costed with the index's own correlation (agent 361)
+
+cand/a361-47, `sql/paths.rs` `Planner::correlation`: btcostestimate reads the statistics ANALYZE keeps for the
+index itself when its first column is an expression; roll took 0 there (a plain column's index read the
+column's already). Hardly correlated data hid it (862.29 for 18.6's 862.27 over 20,000 rows, the Left item of
+the grouping section below); a correlated expression is costed as random heap reads, several times 18.6's
+cost, so such an index loses to other paths it should beat. Golden `a361_expr_index_cost` (18.6: seven
+costed scans: an uncorrelated and a wholly correlated expression, a two-column index (three quarters of the
+correlation), a descending one); no other golden moved; one mutant fails it. Not measured: a cost.
+**Left.** A resjunk sort expression an expression index serves isn't in the scan's width (`SELECT id ..
+ORDER BY k + 1`: 4 for 18.6's 8), and a hash join's width when a GROUP BY expression reads both sides (8 for
+4): EXPLAIN widths that nothing above reads in the probes; in the gap log, no candidate planned.
+
 ## A user routine's `=` under IS DISTINCT FROM, NULLIF and IN; and a parked change (agent 361)
 
 cand/a361-46, `sql/binder/expr.rs` (`routine_eq`, `datum_is_null`; `distinct`, NULLIF, `in_list`). Found by
