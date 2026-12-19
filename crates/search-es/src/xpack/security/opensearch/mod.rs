@@ -612,7 +612,7 @@ fn salted_hash(salt: &[u8; 16], value: &str) -> String {
 /// can't be run. The patterns are the `regex` crate's, which has no look-around, no
 /// backreferences and no atomic groups, where the plugin's are Java's.
 fn replacements<'a>(parts: &[&'a str]) -> Result<Vec<(regex::Regex, &'a str)>, String> {
-    if parts.len() % 2 != 0 {
+    if !parts.len().is_multiple_of(2) {
         return Err("each pattern needs a replacement (field::/pattern/::replacement, any number of pairs)".into());
     }
     parts
