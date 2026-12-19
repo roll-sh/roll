@@ -74,6 +74,72 @@ pg_get_viewdef:text
  SELECT (ARRAY[1])::a352ad_da AS x;
 -- SELECT 1
 
+> CREATE DOMAIN a352ad_d0 AS int
+-- CREATE DOMAIN
+
+> CREATE TABLE a352ad_k (x int PRIMARY KEY, y int)
+-- CREATE TABLE
+
+> INSERT INTO a352ad_k SELECT g, g FROM generate_series(1, 2000) g
+-- INSERT 0 2000
+
+> ANALYZE a352ad_k
+-- ANALYZE
+
+> EXPLAIN (VERBOSE, COSTS OFF) SELECT ARRAY[1, 2]::a352ad_d0[], ARRAY[1, 2]::a352ad_d[], ARRAY[y]::a352ad_d0[] FROM a352ad_k WHERE x = ANY (ARRAY[1, 2]::a352ad_d0[])
+QUERY PLAN:text
+Index Scan using a352ad_k_pkey on public.a352ad_k
+  Output: '{1,2}'::a352ad_d0[], ARRAY[(1)::a352ad_d, (2)::a352ad_d], ARRAY[(y)::a352ad_d0]
+  Index Cond: (a352ad_k.x = ANY ('{1,2}'::integer[]))
+-- EXPLAIN
+
+> EXPLAIN (VERBOSE, COSTS OFF) SELECT x FROM a352ad_k WHERE x = ANY (ARRAY[1, 2]::a352ad_d[])
+QUERY PLAN:text
+Index Only Scan using a352ad_k_pkey on public.a352ad_k
+  Output: x
+  Index Cond: (a352ad_k.x = ANY ((ARRAY[(1)::a352ad_d, (2)::a352ad_d])::integer[]))
+-- EXPLAIN
+
+> EXPLAIN (VERBOSE, COSTS OFF) SELECT ARRAY[(SELECT max(y) FROM a352ad_k), 2]::a352ad_d[], ARRAY[ARRAY[(SELECT min(y) FROM a352ad_k)]]::a352ad_d[] FROM a352ad_k WHERE x = 1
+QUERY PLAN:text
+Index Only Scan using a352ad_k_pkey on public.a352ad_k
+  Output: ARRAY[((InitPlan 1).col1)::a352ad_d, (2)::a352ad_d], ARRAY[ARRAY[((InitPlan 2).col1)::a352ad_d]]
+  Index Cond: (a352ad_k.x = 1)
+  InitPlan 1
+    ->  Aggregate
+          Output: max(a352ad_k_1.y)
+          ->  Seq Scan on public.a352ad_k a352ad_k_1
+                Output: a352ad_k_1.x, a352ad_k_1.y
+  InitPlan 2
+    ->  Aggregate
+          Output: min(a352ad_k_2.y)
+          ->  Seq Scan on public.a352ad_k a352ad_k_2
+                Output: a352ad_k_2.x, a352ad_k_2.y
+-- EXPLAIN
+
+> SELECT ARRAY[(SELECT max(y) FROM a352ad_k), 2]::a352ad_d[], ARRAY[ARRAY[(SELECT min(y) FROM a352ad_k)]]::a352ad_d[], pg_typeof(ARRAY[1, 2]::a352ad_d0[]), x FROM a352ad_k WHERE x = ANY (ARRAY[1, 2]::a352ad_d0[]) ORDER BY x
+array:user | array:user | pg_typeof:regtype | x:int4
+{2000,2} | {{1}} | a352ad_d0[] | 1
+{2000,2} | {{1}} | a352ad_d0[] | 2
+-- SELECT 2
+
+> CREATE VIEW a352ad_v3 AS SELECT ARRAY[1, 2]::a352ad_d0[] AS z
+-- CREATE VIEW
+
+> SELECT pg_get_viewdef('a352ad_v3'::regclass)
+pg_get_viewdef:text
+ SELECT ARRAY[(1)::a352ad_d0, (2)::a352ad_d0] AS z;
+-- SELECT 1
+
+> DROP VIEW a352ad_v3
+-- DROP VIEW
+
+> DROP TABLE a352ad_k
+-- DROP TABLE
+
+> DROP DOMAIN a352ad_d0
+-- DROP DOMAIN
+
 > DROP TABLE a352ad_t CASCADE
 NOTICE 00000: drop cascades to view a352ad_v
 -- DROP TABLE

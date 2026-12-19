@@ -370,10 +370,33 @@ fn strip_free_domains(e: Expr) -> Expr {
                     .collect();
                 Expr::Call(d, args, ty)
             }
+            // (`x = ANY (ARRAY[1, 2]::d[])`: the array's coercion to an array of a domain
+            // without constraints too, `'{1,2}'::integer[]` as 18.6's index condition shows it;
+            // one with constraints, or an array of a domain's elements, relabeled to the base
+            // type, `(ARRAY[(1)::d, (2)::d])::integer[]`.)
+            Expr::ArrayOp { left, right, op, all }
+                if [&*left, &*right].iter().any(|a| matches!(a, Expr::CoerceToDomain(_, dc) if !dc.tag || dc.array)) =>
+            {
+                let strip = |a: Box<Expr>| match *a {
+                    Expr::CoerceToDomain(inner, dc) if free_any(&dc) => inner,
+                    a @ Expr::CoerceToDomain(..) if matches!(&a, Expr::CoerceToDomain(_, dc) if !dc.tag || dc.array) => {
+                        let t = a.ty();
+                        Box::new(Expr::Relabel(Box::new(a), t))
+                    }
+                    a => Box::new(a),
+                };
+                Expr::ArrayOp { left: strip(left), right: strip(right), op, all }
+            }
             x => x,
         })
     })
     .unwrap()
+}
+
+/// A coercion to a domain (or an array of one) that checks nothing: a relabel to 18.6's
+/// planner.
+fn free_any(d: &crate::sql::expr::DomainCoerce) -> bool {
+    !d.tag && !d.not_null && d.checks.is_empty() && d.base.is_none() && d.fields.is_empty()
 }
 
 /// The equalities between columns among `parts` (process_equivalence's candidates whose

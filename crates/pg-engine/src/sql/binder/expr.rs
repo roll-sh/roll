@@ -1553,30 +1553,27 @@ impl Binder<'_, '_> {
                 format!("array is not a valid {}", ty.display()),
             ));
         }
-        // ARRAY[...]::d[], d a domain: transformArrayExpr coerces each element to d (shown:
-        // `ARRAY[(1)::d]`, not folded) and the array is d[] with nothing over it, only a mark
-        // of its type for pg_typeof. (A domain over an array type is coerced as a whole below,
-        // as 18.6's is.)
-        if let (Some(NodeEnum::AArrayExpr(a)), DataType::Array(elem), Some(d)) = (inner(arg), &ty, domain)
-            && let Some(x) = self.cat.domain_type(d).and_then(|(x, array)| array.then_some(x.oid))
-        {
-            let e = self.bind_array_expr_in(a, Some(elem), Some(x))?;
-            let pushed = matches!(&e, Expr::Array(items, _) if !items.is_empty()
-                && items.iter().all(|i| matches!(i, Expr::CoerceToDomain(_, c) if c.oid == x)));
-            if pushed {
-                let out = self.cast_explicit(e, &ty).map_err(|e| with_pos(e, tc.location))?;
+        // ARRAY[...]::T[] coerces the elements first (so ARRAY[]::int[] works). For d[], d a
+        // domain, transformArrayExpr coerces each element of a one-dimensional array to d
+        // (shown: `ARRAY[(1)::d]`, not folded) and the array is d[] with nothing over it, only
+        // a mark of its type for pg_typeof (constants of a domain without constraints are
+        // folded, `bind_array_expr_in`). The elements are bound once, whichever way.
+        if let (Some(NodeEnum::AArrayExpr(a)), DataType::Array(elem)) = (inner(arg), &ty) {
+            let elem_domain = match domain.and_then(|d| self.cat.domain_type(d)) {
+                Some((x, true)) => Some(x.oid),
+                _ => None,
+            };
+            let e = self.bind_array_expr_in(a, Some(elem), elem_domain)?;
+            let pushed = elem_domain.is_some_and(|x| pushed_to(&e, x));
+            let out = self
+                .cast_explicit(e, &ty)
+                .map_err(|e| with_pos(e, tc.location))?;
+            if let (true, Some(d)) = (pushed, domain) {
                 return match self.domain_coerce(d)? {
                     Some(dc) => Ok(Expr::CoerceToDomain(Box::new(out), Arc::new(domain_tag(&dc)))),
                     None => Ok(out),
                 };
             }
-        }
-        // ARRAY[...]::T[] coerces the elements first (so ARRAY[]::int[] works).
-        if let (Some(NodeEnum::AArrayExpr(a)), DataType::Array(elem)) = (inner(arg), &ty) {
-            let e = self.bind_array_expr(a, Some(elem))?;
-            let out = self
-                .cast_explicit(e, &ty)
-                .map_err(|e| with_pos(e, tc.location))?;
             return match domain {
                 // (An ArrayExpr of the domain's elements, each coerced to the domain: what
                 // collects dependencies records the domain, not its array type.)
@@ -4224,7 +4221,7 @@ impl Binder<'_, '_> {
         for el in &a.elements {
             let e = match (inner(el), elem_hint) {
                 // Nested ARRAY[...] inherit the hint.
-                (Some(NodeEnum::AArrayExpr(sub)), Some(h)) => self.bind_array_expr(sub, Some(h))?,
+                (Some(NodeEnum::AArrayExpr(sub)), Some(h)) => self.bind_array_expr_in(sub, Some(h), elem_domain)?,
                 _ => self.bind_expr(el)?,
             };
             items.push(e);
@@ -4302,6 +4299,16 @@ impl Binder<'_, '_> {
             ty.elem().cloned().unwrap()
         } else {
             ty
+        };
+        // (Constants coerced to a domain without constraints: 18.6's planner makes the
+        // coercions relabels and folds the array, `'{1,2}'::d[]`; 361's review.)
+        let items = if !self.deparse
+            && elem_domain.is_some()
+            && items.iter().all(|i| matches!(i, Expr::CoerceToDomain(c, d) if !domain_constrained(d) && matches!(**c, Expr::Const(..))))
+        {
+            items.into_iter().map(|i| if let Expr::CoerceToDomain(c, _) = i { *c } else { i }).collect()
+        } else {
+            items
         };
         if !self.deparse && items.iter().all(|i| matches!(i, Expr::Const(..))) {
             let vals = items
@@ -10568,4 +10575,20 @@ fn domain_tag(dc: &crate::sql::expr::DomainCoerce) -> crate::sql::expr::DomainCo
         base: None,
         fields: Vec::new(),
     }
+}
+
+/// Whether coercing to domain `dc` checks anything (a NOT NULL, a CHECK, a constrained base
+/// domain): 18.6's planner makes a coercion to one without constraints a relabel.
+fn domain_constrained(dc: &crate::sql::expr::DomainCoerce) -> bool {
+    dc.not_null || !dc.checks.is_empty() || dc.base.is_some() || !dc.fields.is_empty()
+}
+
+/// Whether array constructor `e` has every leaf coerced to domain `x` (`bind_array_expr_in`'s
+/// push, a multidimensional one's at its innermost level).
+fn pushed_to(e: &Expr, x: u32) -> bool {
+    matches!(e, Expr::Array(items, _) if !items.is_empty() && items.iter().all(|i| match i {
+        Expr::CoerceToDomain(_, c) => c.oid == x,
+        i @ Expr::Array(..) => pushed_to(i, x),
+        _ => false,
+    }))
 }
