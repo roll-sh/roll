@@ -4593,7 +4593,12 @@ impl TxnState {
             match self.lock(&key, mode, WaitPolicy::SkipLocked, &what)? {
                 true => true,
                 false => {
-                    let _catalog = self.db.with_xids(|x| x.register_snapshot_in(self.xmin_slot.as_ref(), Some(self.id)));
+                    // (Not when the transaction holds a lock on it already: it resolved the name
+                    // earlier, and 18.6's lookup then hits the backend's cache, takes no catalog
+                    // snapshot, and the build doesn't wait for it: `BEGIN; SELECT ... FROM t; LOCK
+                    // t` waits behind the build where `BEGIN; LOCK t` deadlocks.)
+                    let _catalog = (!self.holds_lock(&key))
+                        .then(|| self.db.with_xids(|x| x.register_snapshot_in(self.xmin_slot.as_ref(), Some(self.id))));
                     // (The virtual transaction id's lock, which that wait sleeps on: 18.6's
                     // backend has it from its transaction's start.)
                     self.hold_own_xact_lock();

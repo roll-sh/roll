@@ -10,6 +10,7 @@
 # - a LOCK TABLE queued behind the build's session lock holds the catalog snapshot its name's
 #   lookup took while it waits (18.6's MyProc->xmin in LockRelationOid's sleep), so the build's
 #   WaitForOlderSnapshots waits for it: the LOCK is the deadlock's victim, the index ends valid;
+#   one whose transaction read the table before resolves the name from the cache and holds none;
 # - a statement canceled while it waits leaves the index INVALID: not ready when it waited for
 #   the writers before the build, ready when it waited for the older snapshot;
 # - a materialized view's index is built the same way.
@@ -57,6 +58,7 @@ session s4
 step s4vacuum   { VACUUM cic_t; }
 step s4begin    { BEGIN; }
 step s4lock     { LOCK TABLE cic_t IN ACCESS EXCLUSIVE MODE; }
+step s4read     { SELECT count(*) FROM cic_t; }
 step s4commit   { COMMIT; }
 
 # The build waits on the advisory lock after its snapshot; the row inserted then is added by
@@ -76,3 +78,7 @@ permutation s3rr s1cicmv s3commit s1checkmv
 # A LOCK TABLE queued behind the build in a READ COMMITTED transaction with no statement before
 # it: the build waits for its catalog snapshot; the LOCK gets the deadlock, as in 18.6.
 permutation s2lock s1cicwait s4begin s4lock s2unlock s4commit s1check
+# The same LOCK after the transaction read the table: its name is resolved already (18.6's lookup
+# hits the backend's cache, no catalog snapshot), so the build doesn't wait for it: no deadlock,
+# the LOCK is granted once the build is done.
+permutation s2lock s1cicwait s4begin s4read s4lock s2unlock s4commit s1check
