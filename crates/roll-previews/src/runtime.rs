@@ -5429,12 +5429,70 @@ fn page_shots<'a>(asked: &[&String], said: &str, pngs: impl Iterator<Item = &'a 
 /// Middleware for the API listener: requests for a preview service's host go to it, the rest
 /// pass through.
 pub async fn route(State(rt): State<Arc<Runtime>>, req: Request, next: Next) -> Response {
+    if let Some(label) = oauth_host(&rt, &req) {
+        return oauth_callback(&rt, &label, &req);
+    }
     match named(&rt, &req) {
         Some((preview, service)) => serve_named(rt, preview, service, req).await,
         None => match gone_host(&rt, &req) {
             Some(g) => gone(&rt, g, req).await,
             None => next.run(req).await,
         },
+    }
+}
+
+/// The label of a project's OAuth callback host under roll's preview domain
+/// (`oauth--<project>`, [`crate::oauth`]) a request names, if it names one.
+fn oauth_host(rt: &Runtime, req: &Request) -> Option<String> {
+    let host = req.headers().get(header::HOST).and_then(|h| h.to_str().ok()).map(str::to_string).or_else(|| req.uri().host().map(str::to_string))?;
+    let host = host.rsplit_once(':').filter(|(_, p)| p.bytes().all(|b| b.is_ascii_digit())).map_or(host.as_str(), |(h, _)| h);
+    let host = host.trim_end_matches('.').to_ascii_lowercase();
+    let label = host.strip_suffix(&rt.cfg.domain)?.strip_suffix('.')?;
+    (label.starts_with(crate::oauth::LABEL_PREFIX) && !label.contains('.')).then(|| label.to_string())
+}
+
+/// A provider's answer on a project's callback host: on to the preview whose redirect started the
+/// sign-in, at its own host (read by the signed preview id, never from the request), or a plain
+/// 400 saying why, never a redirect. Nothing else is served there.
+fn oauth_callback(rt: &Runtime, label: &str, req: &Request) -> Response {
+    if req.uri().path() != crate::oauth::CALLBACK_PATH {
+        return no_preview();
+    }
+    let answer = match req.method() {
+        &axum::http::Method::GET | &axum::http::Method::HEAD => crate::oauth::callback(&rt.store, label, req.uri().query()),
+        _ => Err("roll takes a provider's answer in the URL only: ask the provider for response_mode=query (not form_post).".into()),
+    };
+    let mut r = match answer.map(|to| HeaderValue::from_str(&to)) {
+        Ok(Ok(to)) => {
+            let mut r = StatusCode::FOUND.into_response();
+            r.headers_mut().insert(header::LOCATION, to);
+            r
+        }
+        Ok(Err(_)) => roll_page(StatusCode::BAD_REQUEST, "This sign-in can't go on", "<p>The provider's answer can't be handed on as a URL.</p>"),
+        Err(why) => roll_page(StatusCode::BAD_REQUEST, "This sign-in can't go on", &format!("<p>{}</p>", escape(&why))),
+    };
+    // The provider's code is in the URL: kept out of caches and of the next page's Referer.
+    r.headers_mut().insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    r.headers_mut().insert(header::REFERRER_POLICY, HeaderValue::from_static("no-referrer"));
+    r.headers_mut().insert(header::HeaderName::from_static("x-robots-tag"), header::HeaderValue::from_static("noindex"));
+    r
+}
+
+/// A trusted preview's redirect to a provider's authorize URL naming the project's callback: its
+/// `state` swapped for roll's signed wrapper ([`crate::oauth::wrap_location`]). Nothing else in
+/// the answer changes, and any other answer, or a fork's, passes as it came.
+fn oauth_wrap(rt: &Runtime, preview: &str, service: &str, resp: &mut Response) {
+    if !resp.status().is_redirection() || service.split_once('@').is_some_and(|(_, tag)| crate::on_a_copy(tag)) {
+        return;
+    }
+    let Some(location) = resp.headers().get(header::LOCATION).and_then(|l| l.to_str().ok()) else { return };
+    let Ok(row) = rt.store.row(preview) else { return };
+    if !row.trusted || row.desired == crate::Desired::Deleted {
+        return;
+    }
+    let path = rt.store.settings(&row.project_id).ok().and_then(|s| s.oauth_callback_path).unwrap_or_else(|| crate::oauth::DEFAULT_APP_PATH.to_string());
+    if let Some(to) = crate::oauth::wrap_location(&rt.store, &rt.cfg.domain, preview, &row.project_id, service, &path, location).and_then(|to| HeaderValue::from_str(&to).ok()) {
+        resp.headers_mut().insert(header::LOCATION, to);
     }
 }
 
@@ -5521,7 +5579,8 @@ async fn serve_named(rt: Arc<Runtime>, preview: String, service: String, req: Re
     if rt.store.row(&preview).is_ok_and(|r| r.desired == crate::Desired::Deleted) {
         return no_preview();
     }
-    let mut resp = serve(rt.clone(), preview.clone(), service, req).await;
+    let mut resp = serve(rt.clone(), preview.clone(), service.clone(), req).await;
+    oauth_wrap(&rt, &preview, &service, &mut resp);
     // Kept out of search engines, whatever the service says (as Vercel's previews are): a public
     // preview, a share link or an earlier push's URL is never what a search should land on.
     resp.headers_mut().insert(header::HeaderName::from_static("x-robots-tag"), header::HeaderValue::from_static("noindex"));
@@ -6004,6 +6063,117 @@ mod tests {
         for out in [get("web-pr1-shop.preview.test", String::new()).await, get("roll.test", String::new()).await] {
             assert!(!out.contains("server-timing") && !out.contains("timing-allow-origin"), "{out}");
         }
+    }
+
+    /// Sign in with Google in a preview (docs/previews.md, "OAuth callbacks"): a trusted
+    /// preview's redirect to an authorize URL naming the project's stable callback gets roll's
+    /// signed `state`, and the callback sends the provider's answer on to that preview's own host
+    /// with the app's `state` back. A redirect naming another `redirect_uri` passes untouched. A
+    /// tampered, expired or other project's `state` is a 400 with no `Location`, and so is one
+    /// naming a fork's preview, whose redirects are never wrapped.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn an_oauth_answer_comes_back_to_the_trusted_preview_that_asked() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Arc::new(Store::open(&code_sql::Target::Sqlite(dir.path().join("p.db")), Default::default()).unwrap());
+        let (row, _) = store
+            .create(&crate::store::New {
+                project_id: "prj_1".into(),
+                key: "pr1".into(),
+                project_name: "shop".into(),
+                repo: "acme/web".into(),
+                change_id: Some("chg_1".into()),
+                branch: None,
+                number: Some(1),
+                title: "t".into(),
+                github_pr: Some(1),
+                head: "cs_1".into(),
+                trusted: true,
+                state: crate::State::Ready,
+                expires_at: None,
+                created_by: "roll".into(),
+            })
+            .unwrap();
+        store.want_service(&row.id, "web", "acme/web", "cs_1", 512, &|h| format!("http://{h}.preview.test")).unwrap();
+        let rt = Runtime::new(RuntimeConfig { domain: "preview.test".into(), ..RuntimeConfig::default() }, Arc::new(code_preview::docker::Docker), Arc::new(NoTrees), store);
+        let callback = "http%3A%2F%2Foauth--prj-1.preview.test%3A7070%2F_roll%2Foauth%2Fcallback";
+        let upstream = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let up = upstream.local_addr().unwrap();
+        tokio::spawn(async move {
+            loop {
+                let Ok((mut s, _)) = upstream.accept().await else { return };
+                tokio::spawn(async move {
+                    let mut buf = vec![0u8; 4096];
+                    let n = s.read(&mut buf).await.unwrap_or(0);
+                    let head = String::from_utf8_lossy(&buf[..n]).to_string();
+                    let to = match head.split_whitespace().nth(1).unwrap_or("") {
+                        "/login" => format!("https://accounts.google.com/o/oauth2/v2/auth?client_id=c&redirect_uri={callback}&response_type=code&scope=openid%20email&state=app%2Fstate-1#x"),
+                        _ => "https://accounts.google.com/o/oauth2/v2/auth?client_id=c&redirect_uri=https%3A%2F%2Fshop.example%2Fcb&state=keep".into(),
+                    };
+                    let _ = s.write_all(format!("HTTP/1.1 302 Found\r\nLocation: {to}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").as_bytes()).await;
+                });
+            }
+        });
+        rt.pretend_running(&row.id, "web", up);
+        let app = axum::Router::new().fallback(|| async { "api" }).layer(axum::middleware::from_fn_with_state(rt.clone(), route));
+        let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = l.local_addr().unwrap();
+        tokio::spawn(async move { axum::serve(l, app).await.unwrap() });
+        let token = rt.store.access(&row.id).unwrap().unwrap().token;
+        let ask = |method: &'static str, host: &'static str, path: String| {
+            let cookie = format!("roll_access_{}={token}", row.id);
+            async move {
+                let mut s = tokio::net::TcpStream::connect(addr).await.unwrap();
+                s.write_all(format!("{method} {path} HTTP/1.1\r\nHost: {host}\r\nCookie: {cookie}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").as_bytes()).await.unwrap();
+                let mut out = String::new();
+                s.read_to_string(&mut out).await.unwrap();
+                let location = out.lines().find_map(|l| l.strip_prefix("location: ")).map(str::to_string);
+                (out.split_whitespace().nth(1).unwrap_or("").to_string(), location, out)
+            }
+        };
+        // The app's redirect: everything as it sent it but `state`, which is roll's.
+        let (status, location, out) = ask("GET", "web-pr1-shop.preview.test", "/login".into()).await;
+        let location = location.unwrap_or_else(|| panic!("{out}"));
+        let prefix = format!("https://accounts.google.com/o/oauth2/v2/auth?client_id=c&redirect_uri={callback}&response_type=code&scope=openid%20email&state=roll1.");
+        assert!(status == "302" && location.starts_with(&prefix) && location.ends_with("#x"), "{location}");
+        let state = location[prefix.len() - "roll1.".len()..location.len() - 2].to_string();
+        // The provider's answer: on to the preview's own host, at the app's callback path, its
+        // query as the provider sent it with the app's `state` back.
+        let (status, location, out) = ask("GET", "oauth--prj-1.preview.test:7070", format!("/_roll/oauth/callback?code=4%2F0Ab&state={state}&scope=email")).await;
+        assert_eq!((status.as_str(), location.as_deref()), ("302", Some("http://web-pr1-shop.preview.test/api/auth/callback/google?code=4%2F0Ab&state=app%2Fstate-1&scope=email")), "{out}");
+        // Any other redirect_uri: untouched.
+        let (_, location, _) = ask("GET", "web-pr1-shop.preview.test", "/other".into()).await;
+        assert_eq!(location.as_deref(), Some("https://accounts.google.com/o/oauth2/v2/auth?client_id=c&redirect_uri=https%3A%2F%2Fshop.example%2Fcb&state=keep"));
+        // Refused, never a redirect: a changed state, an expired one, another project's callback
+        // host, a state for another project naming this one's preview, a form post.
+        let now = rt.store.now_ms().unwrap();
+        let mut tampered = state.clone().into_bytes();
+        tampered[10] = if tampered[10] == b'A' { b'B' } else { b'A' };
+        let tampered = String::from_utf8(tampered).unwrap();
+        let expired = crate::oauth::sign(&rt.store, &row.id, "prj_1", "web", "s", now - 1);
+        let theirs = crate::oauth::sign(&rt.store, &row.id, "prj_2", "web", "s", now + 60_000);
+        // A state that reads well (this project, this preview, in time) under another state's MAC.
+        let good = crate::oauth::sign(&rt.store, &row.id, "prj_1", "web", "s", now + 60_000);
+        let forged = format!("{}.{}", good.rsplit_once('.').unwrap().0, expired.rsplit_once('.').unwrap().1);
+        for (host, state, why) in [
+            ("oauth--prj-1.preview.test", tampered.as_str(), "isn't one roll signed"),
+            ("oauth--prj-1.preview.test", forged.as_str(), "isn't one roll signed"),
+            ("oauth--prj-1.preview.test", expired.as_str(), "longer than 10 minutes"),
+            ("oauth--prj-2.preview.test", state.as_str(), "another project"),
+            ("oauth--prj-2.preview.test", theirs.as_str(), "names a preview of another project"),
+        ] {
+            let (status, location, out) = ask("GET", host, format!("/_roll/oauth/callback?code=c&state={state}")).await;
+            assert!(status == "400" && location.is_none() && out.contains(why), "{why}: {out}");
+        }
+        let (status, location, _) = ask("POST", "oauth--prj-1.preview.test", format!("/_roll/oauth/callback?code=c&state={state}")).await;
+        assert!(status == "400" && location.is_none());
+        assert_eq!(ask("GET", "oauth--prj-1.preview.test", "/".into()).await.0, "404", "nothing else on the callback host");
+        // A fork's preview: its redirect passes as the app sent it, and the state signed while it
+        // was trusted no longer takes it there.
+        rt.store.update(&row.id, |r| r.trusted = false).unwrap();
+        let (_, location, _) = ask("GET", "web-pr1-shop.preview.test", "/login".into()).await;
+        assert!(location.as_deref().is_some_and(|l| l.ends_with("&state=app%2Fstate-1#x")), "{location:?}");
+        let (status, location, out) = ask("GET", "oauth--prj-1.preview.test", format!("/_roll/oauth/callback?code=c&state={state}")).await;
+        assert!(status == "400" && location.is_none() && out.contains("from a fork"), "{out}");
     }
 
     /// An app's own `roll` entries in its `Server-Timing` (another visitor's line's id, echoed)

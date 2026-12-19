@@ -1208,26 +1208,26 @@ fn every_tool() -> Vec<Value> {
         ),
         tool(
             "list_github_repos",
-            "List your person's GitHub repositories",
-            "A bot's turn: the GitHub repositories the turn's person can push to, through their own sign-in to roll's GitHub app (each with installation_id and connected_repo), newest push first. Their sign-in is used for this call only and never given to you. The whole list comes only in the person's own chat with their own bot; elsewhere pass query as one exact \"owner/name\" to look up that repository. Statuses: \"pick_in_chat\" (an org's bot: the person picks one in a card, and you're woken with its name), \"ask_in_chat\" (not here: ask them which repository, or say so in your report), \"connect_github\" (they haven't connected GitHub, or it expired: a card asks them, and you're woken once they have).",
-            json!({ "owner": s("Owner of the bot (yours)"), "bot": s("Your handle"), "query": s("One exact \"owner/name\" (needed outside the person's own chat), or in their chat words to filter by") }),
+            "List an owner's GitHub repositories",
+            "A bot's turn: the GitHub repositories roll's GitHub app reaches through the owner's one GitHub connection (an org bot's org; a personal bot's person's own space, or into), each with installation_id and connected_repo, newest push first. Any turn may list; nobody's own GitHub sign-in is used. Statuses: \"ok\"; \"install_app\" (the owner hasn't connected GitHub: its admins are asked once, and you're woken when they have); \"unavailable\" (GitHub didn't answer: try later).",
+            json!({ "owner": s("Owner of the bot (yours)"), "bot": s("Your handle"), "query": s("Words to filter full names by"), "into": s("The roll code owner whose connection to list (default: the turn's space)") }),
             &["owner", "bot"],
             true,
         ),
         tool(
             "import_github_repo",
             "Import a GitHub repository",
-            "A bot's turn: ask your person to import one of their GitHub repositories into a roll code owner they manage, with their own GitHub sign-in, and give you access to it. Their card does both on one yes (status \"awaiting_approval\"); then you're woken in the new repo. status \"connect_github\" or \"install_app\": a card asks them to connect GitHub or install roll's app there first. \"already_imported\": it's in roll already (ask for access with set_bot_access).",
+            "A bot's turn: ask your person to import a repository from the owner's GitHub connection into that owner (they need write there), and give you access to it. Their card does both on one yes (status \"awaiting_approval\"); then you're woken in the new repo. \"install_app\": the owner hasn't connected GitHub (its admins are asked; you're woken). \"not_in_connection\": the owner's connection doesn't reach it. \"already_imported\": it's in roll already (ask for access with set_bot_access).",
             json!({
                 "owner": s("Owner of the bot (yours)"), "bot": s("Your handle"),
                 "repo": s("The GitHub repository, \"owner/name\""),
-                "installation_id": int("Its installation_id, from list_github_repos"),
-                "into": s("The roll code owner to import into (default: yours)"),
+                "installation_id": int("Its installation_id, from list_github_repos (it names the owner it imports into)"),
+                "into": s("The roll code owner to import into (default: the turn's space)"),
                 "name": s("Its name in roll (default: its name on GitHub)"),
                 "level": json!({ "type": "string", "enum": ["write", "read"], "description": "Your access to it (default write; at most your person's)" }),
                 "visibility": json!({ "type": "string", "enum": ["private"], "description": "private keeps it private; leave it out for as on GitHub. Making it public is the person's call" }),
             }),
-            &["owner", "bot", "repo", "installation_id"],
+            &["owner", "bot", "repo"],
             false,
         ),
         tool("get_bot_access", "Get a bot's repository access", "The repositories and levels granted to this bot. A calling bot sees the intersection with its own current rights and those of the person who asked.", json!({ "owner": s("Owner of the bot"), "bot": s("The bot's handle") }), &["owner", "bot"], true),
@@ -2523,7 +2523,7 @@ async fn run(c: &Call<'_>, name: &str, args: &Value) -> std::result::Result<Outc
             let bot = str_arg(args, "bot").ok_or_else(|| fail("bot is required (your handle)"))?;
             let base = format!("/v1/code/agents/{}/bots/{}/github", seg(owner), seg(bot));
             pass(if name == "list_github_repos" {
-                c.get(&format!("{base}/repos{}", query(&[("q", opt(args, "query"))]))).await
+                c.get(&format!("{base}/repos{}", query(&[("q", opt(args, "query")), ("into", opt(args, "into"))]))).await
             } else {
                 c.post(&format!("{base}/import"), body_of(args, &["owner", "bot"])).await
             })

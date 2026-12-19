@@ -99,9 +99,10 @@ fn breadth(path: &str, keys: Option<&[String]>) -> (u8, std::cmp::Reverse<usize>
 /// environment's values copied into another) are made once; a `backup` schedule is the project's;
 /// a `preview` is one of roll previews' rules that a trusted preview reads the environment by
 /// (`crate::lasting::PreviewRead`); a `value-reference` (a value's `${env.KEY}` into it) and an
-/// `import` (a folder importing one of its folders) let another environment's readers read it
+/// `import` (a folder importing one of its folders) let another environment's readers read it, and
+/// a `base` (a trusted ephemeral environment on it) lets that one's readers read all of it
 /// (`crate::gated_links`).
-pub const REGISTRATIONS: &[&str] = &["sync", "identity", "reference", "hosts", "export", "gateway", "bootstrap", "backup", "promote", "preview", "value-reference", "import"];
+pub const REGISTRATIONS: &[&str] = &["sync", "identity", "reference", "hosts", "export", "gateway", "bootstrap", "backup", "promote", "preview", "value-reference", "import", "base"];
 
 /// Who may log in as a workload identity (an identity's lasting access, a bootstrap token's): its
 /// kind and what a login must show, as the identity holds them. Public parts only: the pinned keys
@@ -293,6 +294,7 @@ impl Lasting {
             "preview" => format!("{} reads {at}{keys} by its rule {} until it's turned off", self.to, self.name),
             "value-reference" => format!("{} in {} references {at}{keys}: everyone who reads {} reads it until the reference is removed", self.name, self.to, self.to),
             "import" => format!("{} imports {at}: everyone who reads {} reads it until the import is removed", self.to, self.to),
+            "base" => format!("{} is a trusted ephemeral environment on {}: everyone who reads it reads every value of {} until it's deleted", self.name, self.environment, self.environment),
             other => format!("{other} {} reads {at}{keys} for {} until it's removed", self.name, self.to),
         }
     }

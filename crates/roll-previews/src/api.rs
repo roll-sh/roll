@@ -2339,10 +2339,14 @@ async fn visitors(AxState(e): S, Path(id): Path<String>) -> crate::Result<Json<V
     .map(Json)
 }
 
-async fn settings(AxState(e): S, Path(project): Path<String>) -> crate::Result<Json<crate::Settings>> {
+/// The project's rules, and its stable OAuth redirect URI (`oauth_redirect_uri`, roll's, not a
+/// rule: docs/previews.md, "OAuth callbacks").
+async fn settings(AxState(e): S, Path(project): Path<String>) -> crate::Result<Json<Value>> {
     blocking(e, move |e| {
         e.workspace_project(&project)?;
-        e.store.settings(&project)
+        let mut v = serde_json::to_value(e.store.settings(&project)?).expect("settings serialize");
+        v["oauth_redirect_uri"] = json!(e.oauth_redirect_uri(&project));
+        Ok(v)
     })
     .await
     .map(Json)
@@ -2403,6 +2407,10 @@ async fn seed_base(AxState(e): S, Path(project): Path<String>) -> crate::Result<
 /// named a check rule by its old name under `github` as well as under `checks` (which is kept).
 async fn put_settings(AxState(e): S, Path(project): Path<String>, ext: axum::http::Extensions, b: Bytes) -> crate::Result<Json<Value>> {
     let mut patch: Value = body(&b)?;
+    // roll's own, answered beside the rules: a form that sends it back changes nothing.
+    if let Some(o) = patch.as_object_mut() {
+        o.remove("oauth_redirect_uri");
+    }
     let warnings = crate::settings::upgrade(&mut patch);
     let (p, check) = (project.clone(), patch.clone());
     let (old, new) = blocking(e.clone(), move |e| {
@@ -2459,6 +2467,7 @@ async fn put_settings(AxState(e): S, Path(project): Path<String>, ext: axum::htt
         }
     }
     let by = who.principal();
+    let oauth_uri = e.oauth_redirect_uri(&project);
     let (s, waiting) = blocking(e.clone(), move |e| {
         // What's written is what was checked: rules another request changed since are its own.
         let current = e.store.settings(&project)?;
@@ -2495,6 +2504,7 @@ async fn put_settings(AxState(e): S, Path(project): Path<String>, ext: axum::htt
         warnings.push(format!("secrets.allow_production: {} of these rules wait on a lasting approval in roll secrets (lasting_needed), so trusted previews resolve as untrusted until one is approved and the rules are saved again", waiting.len()));
     }
     let mut answer = serde_json::to_value(&s).expect("settings serialize");
+    answer["oauth_redirect_uri"] = json!(oauth_uri);
     if !warnings.is_empty() {
         answer["warnings"] = json!(warnings);
     }
