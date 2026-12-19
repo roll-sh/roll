@@ -234,7 +234,9 @@ The product should feel alive: dots react to the cursor and the marks "think". E
     are everything since its merge base, never just its last commit.
   - Bots (`crates/code-control/src/bots/`, docs/code/bots.md) are records under an owner (`bots`);
     a token named `agent:<handle>` needs one. A bot acts at the least of its own access, its
-    asker's rights and (a personal bot) its person's, all read on every request (`BotCaller`); it
+    asker's rights and (a personal bot) its person's, all read on every request (`BotCaller`). Its
+    own access is Full by default (the user's request: no granting repo by repo); a selection
+    only narrows it, and a grant its person can't reach is refused, never saved. It
     pushes only to `bot/<handle>/…` or the change it was asked on, never approves, lands or
     resolves another's thread, and its changes are blocked by `bot_authored` until a person
     approves. Which credential a turn uses is settings (owner, bot, member) read at dispatch in

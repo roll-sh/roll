@@ -29,6 +29,8 @@ struct Reach {
     by_user: Mutex<BTreeMap<String, Orgs>>,
     owner_user: Mutex<BTreeMap<String, String>>,
     own_machines_only: AtomicBool,
+    /// roll's admins, by handle: their session is the operator's.
+    admins: Mutex<std::collections::BTreeSet<String>>,
 }
 
 impl OrgReach for Reach {
@@ -129,7 +131,8 @@ impl World {
             .header("content-type", "application/json")
             .body(axum::body::Body::from(body.map(|b| b.to_string()).unwrap_or_default()))
             .unwrap();
-        req.extensions_mut().insert(roll_auth::SignedIn { user: format!("usr_{user}"), handle: user.into(), admin: false, code_owner: Some(self.ids[user].clone()), fresh_until: 0, session: format!("ses_{user}") });
+        let admin = self.reach.admins.lock().unwrap().contains(user);
+        req.extensions_mut().insert(roll_auth::SignedIn { user: format!("usr_{user}"), handle: user.into(), admin, code_owner: Some(self.ids[user].clone()), fresh_until: 0, session: format!("ses_{user}") });
         if let Some((g, marks)) = grant {
             req.extensions_mut().insert(g);
             if let Some(m) = marks {
@@ -229,6 +232,88 @@ async fn a_bots_rights_are_the_least_of_its_own_and_its_askers() {
     assert_eq!((s, v["state"].as_str()), (StatusCode::OK, Some("paused")), "{v}");
     let (s, v) = w.as_person("ana", "POST", "/v1/code/agents/ana/bots/scribe/resume", None).await;
     assert_eq!((s, v["state"].as_str()), (StatusCode::OK, Some("active")), "{v}");
+}
+
+/// §4.1, a user's report ("my repo access list is still empty"): a bot works without a grant.
+/// Dee, roll's admin, makes a bot and sets nothing: in her chat its turn lists her repos and the
+/// org her person owns (as rolld gives an admin roll's own orgs, which her session reaches only
+/// as the operator) and pushes its own branch there. Narrowed to nothing it can't; Repository
+/// access offers what her person reaches (not just her own repos, as an admin's session saw it),
+/// and a repo her person can't reach is refused when it's granted, never saved for turns to drop.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_fresh_bot_works_in_its_persons_repos_without_a_grant() {
+    let mut w = world().await;
+    let dee = w.a.code.create_user_owner("dee", "Dee").unwrap().unwrap();
+    w.reach.owner_user.lock().unwrap().insert(dee.clone(), "usr_dee".into());
+    w.reach.admins.lock().unwrap().insert("dee".into());
+    let owns_acme = Orgs(Arc::new(BTreeMap::from([(w.acme.clone(), OrgAccess { repos: Some(RepoPermission::Admin), manages: true })])));
+    w.reach.by_user.lock().unwrap().insert("usr_dee".into(), owns_acme);
+    w.ids.insert("dee", dee);
+    let (s, v) = w.a.req("POST", "/v1/code/repos", Some(json!({ "owner": "dee", "name": "site", "visibility": "private" })), A).await;
+    assert_eq!(s, StatusCode::CREATED, "{v}");
+    let bot = "/v1/code/agents/dee/bots/rollie";
+    let (s, v) = w.as_person("dee", "POST", "/v1/code/agents/dee/bots", Some(json!({ "handle": "rollie", "home": { "kind": "sandbox" } }))).await;
+    assert_eq!((s, v["personal"].as_bool(), v["access_mode"].as_str()), (StatusCode::CREATED, Some(true), Some("full")), "{v}");
+    let turn = |key: &'static str| {
+        let w = &w;
+        async move {
+            let (s, v) = w.as_person("dee", "POST", &format!("{bot}/chat"), Some(json!({ "message": "do you have access to everything?", "key": key }))).await;
+            assert_eq!(s, StatusCode::CREATED, "{v}");
+            w.a.code.mint_turn_token(v["id"].as_str().unwrap(), i64::MAX).unwrap()
+        }
+    };
+    let token = turn("first").await;
+    let everything = json!([
+        { "repo": "acme/infra", "level": "write" }, { "repo": "dee/site", "level": "write" }, { "repo": "acme/web", "level": "write" },
+    ]);
+    assert_eq!(w.a.req("GET", &format!("{bot}/access"), None, Some(&token)).await.1, everything, "get_bot_access");
+    let url = w.a.serve().await;
+    let home = tempfile::tempdir().unwrap();
+    let push = |token: &str| {
+        let remote = format!("{}/git/acme/web.git", url.replace("http://", &format!("http://x:{token}@")));
+        let dir = home.path().join(&token[token.len() - 12..]);
+        if !common::git_raw(home.path(), home.path(), &["clone", "-q", &remote, dir.to_str().unwrap()]).status.success() {
+            return false;
+        }
+        common::write(&dir, "fix.txt", "fixed\n");
+        common::git(home.path(), &dir, &["add", "."]);
+        common::git(home.path(), &dir, &["commit", "-qm", "fix"]);
+        common::git_raw(home.path(), &dir, &["push", "-q", "origin", "HEAD:bot/rollie/fix"]).status.success()
+    };
+    assert!(push(&token), "a fresh bot pushes its own branch in its person's repo");
+
+    // Narrowed to nothing: the next turn lists nothing and can't push.
+    let (s, v) = w.as_person("dee", "PUT", &format!("{bot}/access"), Some(json!([]))).await;
+    assert_eq!((s, &v), (StatusCode::OK, &json!([])), "{v}");
+    let narrowed = turn("narrowed").await;
+    assert_eq!(w.a.req("GET", &format!("{bot}/access"), None, Some(&narrowed)).await.1, json!([]));
+    assert!(!push(&narrowed), "a narrowed bot can't push there");
+    // Narrowing offers what her person reaches, and refuses what it doesn't.
+    let (_, settings) = w.as_person("dee", "GET", &format!("{bot}/access?view=settings"), None).await;
+    let offered: Vec<&str> = settings["available"].as_array().unwrap().iter().filter_map(|r| r["repo"].as_str()).collect();
+    assert_eq!(offered, ["acme/infra", "dee/site", "acme/web"], "{settings}");
+    let (s, v) = w.as_person("dee", "PUT", &format!("{bot}/access"), Some(json!([{ "repo": "ana/notes", "level": "read" }]))).await;
+    assert_eq!((s, v["code"].as_str()), (StatusCode::FORBIDDEN, Some("beyond_your_rights")), "{v}");
+    assert!(v["error"].as_str().is_some_and(|e| e.contains("@dee has no access to ana/notes")), "{v}");
+    assert_eq!(w.a.req("GET", &format!("{bot}/access"), None, Some(&narrowed)).await.1, json!([]), "nothing saved");
+
+    // Bots from before take Full access once, unless someone narrowed them: an empty selection
+    // from before Full was the default (a `created` row with no mode) is never set; one chosen at
+    // creation, one with a repo and one a narrowed bot (rev) made stay as they are.
+    for (handle, access) in [("old", json!([])), ("chose", json!([])), ("picked", json!([{ "repo": "acme/web", "level": "read" }])), ("kid", json!([]))] {
+        let (s, v) = w.a.req("POST", "/v1/code/agents/acme/bots", Some(json!({ "handle": handle, "home": { "kind": "sandbox" }, "access": access })), A).await;
+        assert_eq!(s, StatusCode::CREATED, "{v}");
+    }
+    let sql = w.a.code.db.sql();
+    let id = |h: &str| sql.query_row("SELECT id FROM bots WHERE handle = ?", [h], |r| r.get::<_, String>(0)).unwrap();
+    for h in ["old", "kid"] {
+        sql.execute("UPDATE bot_audit SET detail = ? WHERE bot_id = ? AND action = 'created'", code_sql::params![json!({ "handle": h, "repos": 0 }).to_string(), id(h)]).unwrap();
+    }
+    sql.execute("UPDATE bots SET created_by = ? WHERE handle = 'kid'", [id("rev")]).unwrap();
+    sql.execute("DELETE FROM code_migrations WHERE name = 'bots_full_access_by_default'", ()).unwrap();
+    let reopened = common::open_in(w.a.dir.path(), |c| c.admin_token = A.map(str::to_string));
+    let full = |h: &str| reopened.db.sql().query_row("SELECT full_access FROM bots WHERE handle = ?", [h], |r| r.get::<_, i64>(0)).unwrap();
+    assert_eq!(["old", "chose", "picked", "kid"].map(full), [1, 0, 0, 0], "only the bot nobody narrowed");
 }
 
 /// Full access tracks membership, repo creation and the org's opt-out even for existing tokens.
@@ -1031,6 +1116,53 @@ async fn a_report_ends_the_turn_while_its_run_goes_on() {
     assert_eq!(said[2].0, "thanks!", "{v}");
     assert!(v["as_of"].as_i64().is_some() && v["summary"]["as_of"].as_i64().is_some(), "{v}");
     assert!(v["as_of"].as_i64() >= before["as_of"].as_i64(), "a later read is newer: {v}");
+}
+
+/// §10.2: a chat shows its bot working, as T3 Code's does: while the turn runs, the person's own
+/// stream carries the chat again as the bot thinks, says and does things (its work log's steps
+/// and notes) and as its words grow, not only at the turn's end.
+#[tokio::test]
+async fn a_chats_work_and_words_stream_before_its_turn_ends() {
+    let w = world().await;
+    w.a.code.automations.set_tick(std::time::Duration::from_millis(50));
+    let url = w.a.serve().await;
+    let home = Home::start(&w, &url).await;
+    let (_, turn) = w.say("ana", "do you see my sandboxes?", "l1").await;
+    home.nth("bot.start", 1).await;
+    w.turn_until("ana", &turn, "running", |t| t["state"] == "running").await;
+    let req = axum::http::Request::get("/v1/code/agents/ana/events").header("authorization", "Bearer root").body(axum::body::Body::empty()).unwrap();
+    let mut stream = w.a.send(req).await.into_body().into_data_stream();
+    // The chat as the stream last carried it, once `f` holds of it.
+    let mut buf = String::new();
+    let mut until = async |what: &str, f: &dyn Fn(&Value) -> bool| -> Value {
+        tokio::time::timeout(PATIENCE, async {
+            loop {
+                while let Some(end) = buf.find("\n\n") {
+                    let frame: String = buf.drain(..end + 2).collect();
+                    let Some(data) = frame.lines().find_map(|l| l.strip_prefix("data: ")) else { continue };
+                    let ev: Value = serde_json::from_str(data).unwrap_or_default();
+                    if ev["type"] == "bot_session" && f(&ev["session"]) {
+                        return ev["session"].clone();
+                    }
+                }
+                buf.push_str(&String::from_utf8_lossy(&stream.next().await.expect("the stream ended").unwrap()));
+            }
+        })
+        .await
+        .unwrap_or_else(|_| panic!("the chat's stream never carried {what}"))
+    };
+    let thread = "thr_bot1";
+    home.node(thread, 1, 1, json!({ "type": "reasoning", "text": "**Listing the sandboxes**\n\nThe person wants to know what I can reach." }));
+    home.node(thread, 1, 2, json!({ "type": "message", "text": "Let me look." }));
+    home.node(thread, 1, 3, json!({ "type": "tool", "name": "mcp__roll__list_repos", "kind": "mcp", "title": "roll: list_repos", "input": { "owner": "acme", "repo": "web" } }));
+    home.node(thread, 1, 4, json!({ "type": "message", "text": "Both are" }));
+    let v = until("its work log and words", &|v| v["turns"][0]["reply"] == "Both are" && v["logs"][0]["steps"].as_array().is_some_and(|s| s.len() == 3)).await;
+    let steps: Vec<(&str, &str)> = v["logs"][0]["steps"].as_array().unwrap().iter().map(|s| (s["kind"].as_str().unwrap(), s["arg"].as_str().unwrap())).collect();
+    assert_eq!(steps, [("think", "Listing the sandboxes"), ("said", "Let me look."), ("roll", "list_repos in acme/web")], "{v}");
+    assert_eq!((v["turns"][0]["state"].as_str(), v["live"]["step"]["kind"].as_str()), (Some("running"), Some("roll")), "a note is never the live step: {v}");
+    // Its words as they grow (the home re-sends a streaming message every 500 ms).
+    home.node(thread, 1, 4, json!({ "type": "message", "text": "Both are running at standard size." }));
+    until("its words growing", &|v| v["turns"][0]["reply"] == "Both are running at standard size." && v["turns"][0]["state"] == "running").await;
 }
 
 /// §2.1, §10.6: two people's chats with one bot are two, each its own person's: neither reads the
@@ -3471,10 +3603,16 @@ async fn a_bot_changes_bots_within_its_persons_rights() {
     }
     let (_, access) = w.a.req("GET", "/v1/code/agents/acme/bots/ivy/access", None, A).await;
     assert_eq!(access, json!([{ "repo": "acme/infra", "level": "read" }, { "repo": "acme/web", "level": "write" }]), "rev's own, within Ana's");
+    // With Full access, rev makes bots with Full access (§4.1): new repos need no second grant.
+    assert!(w.a.req("PUT", "/v1/code/agents/acme/bots/rev/access", Some(json!({ "mode": "full" })), A).await.0.is_success());
+    let (s, v) = w.a.req("POST", "/v1/code/agents/acme/bots", Some(json!({ "handle": "kit" })), tk).await;
+    assert_eq!((s, v["access_mode"].as_str()), (StatusCode::CREATED, Some("full")), "{v}");
+    let narrowed = json!([{ "repo": "acme/web", "level": "write" }, { "repo": "acme/infra", "level": "read" }]);
+    assert!(w.a.req("PUT", "/v1/code/agents/acme/bots/rev/access", Some(narrowed), A).await.0.is_success());
     // Receipts on the turn; Ana undoes making jay (it never worked) and the new look.
-    let v = w.chat_with_until("ana", "rev", "three receipts", |v| v["turns"][0]["actions"].as_array().is_some_and(|a| a.len() == 3)).await;
+    let v = w.chat_with_until("ana", "rev", "four receipts", |v| v["turns"][0]["actions"].as_array().is_some_and(|a| a.len() == 4)).await;
     let acts = v["turns"][0]["actions"].as_array().unwrap().clone();
-    assert_eq!(acts.iter().map(|a| (a["kind"].as_str().unwrap(), a["text"].as_str().unwrap())).collect::<Vec<_>>(), [("self.updated", "Changed its own look"), ("bot.created", "Made @ivy"), ("bot.created", "Made @jay")]);
+    assert_eq!(acts.iter().map(|a| (a["kind"].as_str().unwrap(), a["text"].as_str().unwrap())).collect::<Vec<_>>(), [("self.updated", "Changed its own look"), ("bot.created", "Made @ivy"), ("bot.created", "Made @jay"), ("bot.created", "Made @kit")]);
     assert_eq!(v["turns"][0]["id"].as_str(), Some(turn.as_str()));
     let undo = |a: &Value| format!("/v1/code/agents/acme/bots/rev/actions/{}/undo", a["id"].as_str().unwrap());
     assert_eq!(w.a.req("POST", &undo(&acts[2]), None, tk).await.0, StatusCode::FORBIDDEN, "a bot undoes nothing");

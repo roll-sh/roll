@@ -390,13 +390,13 @@ function TurnBlock({ turn: t, carried, branch, steps, latest, asked, now, handle
           {entries.length > 0 && !latest && (
             <button type="button" onClick={() => setOpen(!open)} aria-expanded={open} className="inline-flex items-center gap-1 text-[12.5px] text-muted hover:text-fg pointer-coarse:min-h-9">
               <ChevronRight className={`size-3.5 transition-transform duration-200 ${open ? "rotate-90" : ""}`} />
-              {foldLine(t, steps.length)}
+              {foldLine(t, steps)}
             </button>
           )}
           {latest && !going && entries.length > 0 && (
             <button type="button" onClick={() => setOpen(!open)} aria-expanded={open} className="inline-flex items-center gap-1 text-[12.5px] text-muted hover:text-fg pointer-coarse:min-h-9">
               <ChevronRight className={`size-3.5 transition-transform duration-200 ${open ? "rotate-90" : ""}`} />
-              {foldLine(t, steps.length)}
+              {foldLine(t, steps)}
             </button>
           )}
           <Collapse open={going || open}>

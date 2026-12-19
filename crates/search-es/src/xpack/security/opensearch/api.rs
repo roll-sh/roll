@@ -516,6 +516,16 @@ fn make(st: &crate::meta::ClusterState, kind: Kind, name: &str, m: &Map, existin
             if strs(m.get("cluster_permissions")).iter().any(|c| c.starts_with("restapi:")) {
                 return Err(message(403, "FORBIDDEN", "Access denied"));
             }
+            // A masking rule roll can't run is refused here, where its writer reads why: the
+            // plugin takes Java's patterns (look-around, backreferences), roll the `regex`
+            // crate's. One already stored hashes its values (`super::mask`).
+            for e in m.get("index_permissions").and_then(Value::as_array).into_iter().flatten() {
+                for rule in strs(e.get("masked_fields")) {
+                    if let Some(why) = super::mask_error(&rule) {
+                        return Err(message(400, "BAD_REQUEST", format!("Invalid masked field [{rule}]: {why}")));
+                    }
+                }
+            }
         }
     }
     Ok(v)
