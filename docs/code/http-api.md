@@ -620,6 +620,11 @@ PATCH /v1/code/changes/{id}/enqueue {lane: "urgent" | "normal"} → Change     w
      the batch being tested moves for the next batch. Recorded in the audit log (`queue_lane`).
 DELETE /v1/code/changes/{id}/enqueue → Change (back to "open"; 409 if it isn't queued)
 POST /v1/code/changes/{id}/close → Change
+POST /v1/code/changes/{id}/revert → 201 Change    a landed pull request undone (GitHub's Revert button): a new pull request,
+      the caller's, titled `Revert "<title>"`, "Reverts #n." its description, whose one commit sets every file the
+      landed one's commits touched back to its base's. It sits on the landed one's own head, so landing it merges 3-way
+      onto what landed since (kept, or a conflict). Not landed: it's reviewed and landed like any other. Writers;
+      409 for one that hasn't landed, `nothing_to_revert`, `revert_too_long` (more than 250 commits)
 POST /v1/code/changes/{id}/reopen → Change     writers, people (403 `person_reopen` for a bot or an agent's token); a closed change
      open again at its head, checked in the write that opens it (409 when it isn't closed, landed included; a host's pull
      request, which reopens on the host; its branch gone, or moved on since it closed; another change open for its

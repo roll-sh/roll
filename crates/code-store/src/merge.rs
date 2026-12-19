@@ -147,40 +147,12 @@ impl Store {
         committer: &crate::model::Signature,
         message: String,
     ) -> anyhow::Result<Result<ChangesetId, RebaseStop>> {
-        let mut paths = std::collections::BTreeSet::new();
-        let mut others: Vec<(String, String)> = Vec::new();
-        let mut cur = *head;
-        let mut walked = 0;
-        while cur != *base && !self.is_fp_ancestor(repo, &cur, base)? {
-            let m = self.meta_or_404(repo, &cur)?;
-            paths.extend(m.cs.files.keys().cloned());
-            let who = (m.cs.author.name(), m.cs.author.email());
-            if who.1 != author.email() && !others.iter().any(|o| o.1 == who.1) {
-                others.push(who);
-            }
-            walked += 1;
-            let Some(p) = m.cs.parents.first().copied() else { return Ok(Err(RebaseStop::TooLong)) };
-            if walked > REBASE_MAX {
-                return Ok(Err(RebaseStop::TooLong));
-            }
-            cur = p;
-        }
-        let overlay = Overlay::default();
-        let (was_root, now_root) = (self.root_tree(repo, base)?, self.root_tree(repo, head)?);
-        let file = |e: Option<TreeEntry>| e.filter(|e| !e.is_tree());
-        let mut edits = Vec::new();
-        for path in paths {
-            let was = file(self.lookup(repo, was_root, &path, &overlay)?);
-            let now = file(self.lookup(repo, now_root, &path, &overlay)?);
-            match now {
-                Some(e) if was.as_ref().is_none_or(|w| w.oid != e.oid || w.mode != e.mode) => {
-                    let mode = Mode::from_git(&e.mode).ok_or_else(|| anyhow::anyhow!("{path}: a mode git doesn't have"))?;
-                    edits.push((path, Edit::Blob { oid: e.oid, mode }));
-                }
-                None if was.is_some() => edits.push((path, Edit::Delete)),
-                _ => {}
-            }
-        }
+        let (paths, mut others) = match self.branch_paths(repo, head, base)? {
+            Ok(found) => found,
+            Err(stop) => return Ok(Err(stop)),
+        };
+        others.retain(|(_, e)| *e != author.email());
+        let edits = self.tree_edits(repo, &paths, base, head)?;
         if edits.is_empty() {
             return Ok(Ok(*base));
         }
@@ -193,6 +165,70 @@ impl Store {
             .create_changeset(repo, crate::NewChangeset { base: Some(*base), other_parents: Vec::new(), author, committer: Some(committer.clone()), message, edits })
             .await?;
         Ok(Ok(id))
+    }
+
+    /// A merged branch undone (GitHub's Revert button): one changeset on `head` setting every path
+    /// the first-parent chain from `head` touched (down to `base`'s line, as [`Store::squash`]
+    /// reads it) back to what `base` has there. Landed, the lander merges it 3-way onto the
+    /// branch's tip: what landed since on the same files is kept, or it conflicts. Nothing to undo
+    /// is `Ok(head)`.
+    pub async fn revert_branch(&self, repo: &str, head: &ChangesetId, base: &ChangesetId, author: crate::model::Signature, message: String) -> anyhow::Result<Result<ChangesetId, RebaseStop>> {
+        let (paths, _) = match self.branch_paths(repo, head, base)? {
+            Ok(found) => found,
+            Err(stop) => return Ok(Err(stop)),
+        };
+        let edits = self.tree_edits(repo, &paths, head, base)?;
+        if edits.is_empty() {
+            return Ok(Ok(*head));
+        }
+        let id = self.create_changeset(repo, crate::NewChangeset { base: Some(*head), other_parents: Vec::new(), author, committer: None, message, edits }).await?;
+        Ok(Ok(id))
+    }
+
+    /// The paths a branch's first-parent chain from `head` touched until it reaches `base`'s own
+    /// first-parent line, and its commits' authors (name, email), newest first, once each. More
+    /// than [`REBASE_MAX`] changesets, or no way down, is [`RebaseStop::TooLong`].
+    fn branch_paths(&self, repo: &str, head: &ChangesetId, base: &ChangesetId) -> anyhow::Result<Result<(std::collections::BTreeSet<crate::RepoPath>, Vec<(String, String)>), RebaseStop>> {
+        let mut paths = std::collections::BTreeSet::new();
+        let mut authors: Vec<(String, String)> = Vec::new();
+        let mut cur = *head;
+        let mut walked = 0;
+        while cur != *base && !self.is_fp_ancestor(repo, &cur, base)? {
+            let m = self.meta_or_404(repo, &cur)?;
+            paths.extend(m.cs.files.keys().cloned());
+            let who = (m.cs.author.name(), m.cs.author.email());
+            if !authors.iter().any(|o| o.1 == who.1) {
+                authors.push(who);
+            }
+            walked += 1;
+            let Some(p) = m.cs.parents.first().copied() else { return Ok(Err(RebaseStop::TooLong)) };
+            if walked > REBASE_MAX {
+                return Ok(Err(RebaseStop::TooLong));
+            }
+            cur = p;
+        }
+        Ok(Ok((paths, authors)))
+    }
+
+    /// The edits that make `paths` in `from`'s tree what they are in `to`'s.
+    fn tree_edits(&self, repo: &str, paths: &std::collections::BTreeSet<crate::RepoPath>, from: &ChangesetId, to: &ChangesetId) -> anyhow::Result<Vec<(crate::RepoPath, Edit)>> {
+        let overlay = Overlay::default();
+        let (was_root, now_root) = (self.root_tree(repo, from)?, self.root_tree(repo, to)?);
+        let file = |e: Option<TreeEntry>| e.filter(|e| !e.is_tree());
+        let mut edits = Vec::new();
+        for path in paths {
+            let was = file(self.lookup(repo, was_root, path, &overlay)?);
+            let now = file(self.lookup(repo, now_root, path, &overlay)?);
+            match now {
+                Some(e) if was.as_ref().is_none_or(|w| w.oid != e.oid || w.mode != e.mode) => {
+                    let mode = Mode::from_git(&e.mode).ok_or_else(|| anyhow::anyhow!("{path}: a mode git doesn't have"))?;
+                    edits.push((path.clone(), Edit::Blob { oid: e.oid, mode }));
+                }
+                None if was.is_some() => edits.push((path.clone(), Edit::Delete)),
+                _ => {}
+            }
+        }
+        Ok(edits)
     }
 
     /// The first-parent chain from `head` down to `base` (an ancestor of `onto`, their merge base)

@@ -192,6 +192,7 @@ pub fn router(code: Arc<Code>) -> Router {
         .route("/v1/code/changes/{id}/revise", post(revise))
         .route("/v1/code/changes/{id}/land", post(land_change))
         .route("/v1/code/changes/{id}/close", post(close_change))
+        .route("/v1/code/changes/{id}/revert", post(revert_change))
         .route("/v1/code/changes/{id}/reopen", post(reopen_change))
         .route("/v1/code/changes/{id}/update", post(update_branch))
         .route("/v1/code/changes/{id}/checks", post(report_check))
@@ -1304,6 +1305,14 @@ async fn unstored_target(State(code): S, caller: Caller, ext: axum::http::Extens
 
 async fn store_unstored(State(code): S, caller: Caller, ext: axum::http::Extensions, Path((id, fp)): Path<(String, String)>, Body(b): Body) -> Result<Json<Value>> {
     Ok(Json(code.store_unstored(&caller, &crate::SecretsAsker::of(&ext), &id, &fp, &b).await?))
+}
+
+/// `POST /changes/{id}/revert`: a new pull request undoing a landed one (GitHub's Revert button).
+async fn revert_change(State(code): S, caller: Caller, Path(id): Path<String>) -> Result<(StatusCode, Json<Change>)> {
+    let (r, c) = code.writable_change(&caller, &id)?;
+    let made = code.revert_change(&r, &caller, &c).await?;
+    code.contributed(&caller, &r.id, crate::profile::Contribution::Change, 1);
+    Ok((StatusCode::CREATED, Json(made)))
 }
 
 async fn close_change(State(code): S, caller: Caller, Path(id): Path<String>) -> Result<Json<Change>> {
