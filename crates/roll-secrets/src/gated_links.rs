@@ -81,7 +81,7 @@ impl Link {
         Link { from_env: from.id.clone(), from_path: String::new(), from_key: String::new(), to_env: to.id.clone(), to_path: "/".into(), to_key: String::new() }
     }
 
-    fn kind(&self) -> &'static str {
+    pub(crate) fn kind(&self) -> &'static str {
         if self.from_path.is_empty() {
             BASE
         } else if self.from_key.is_empty() {
@@ -93,7 +93,7 @@ impl Link {
 
     /// Its id as a registration (`lasting_approvals.registration_id`, the lasting-access list's
     /// `id`): the same for the same link, whoever makes it.
-    fn id(&self) -> String {
+    pub(crate) fn id(&self) -> String {
         use roll_crypto::sha2::Digest as _;
         let mut h = roll_crypto::sha2::Sha256::new();
         for p in [&self.from_env, &self.from_path, &self.from_key, &self.to_env, &self.to_path, &self.to_key] {
@@ -117,9 +117,11 @@ impl Link {
         }
     }
 
-    /// Why a value through it isn't handed out: it has no record here. Names only.
+    /// Why a value through it isn't handed out: it has no record here, or its lasting approval
+    /// ended. Names only.
     pub(crate) fn unrecorded(&self, from_slug: &str, to_slug: &str) -> String {
-        match self.kind() {
+        let ended = format!("; or its lasting approval in {to_slug} ended, and its maker renews it (POST …/environments/{to_slug}/lasting-access/{}/{}/renew)", self.kind(), self.id());
+        let why = match self.kind() {
             BASE => format!(
                 "{from_slug} is a trusted ephemeral environment on {to_slug}, which asks for approved reveals, with no lasting approval for it: it reads as an untrusted one until it's made again by someone who may reveal there, with one"
             ),
@@ -131,7 +133,8 @@ impl Link {
                 "{from_slug} reaches {to_slug}, which asks for approved reveals, through a reference with no lasting approval: someone who may reveal there writes {} again with one ({to_slug}'s approvers see it in what reads it as people)",
                 self.from_key
             ),
-        }
+        };
+        why + &ended
     }
 
     fn insert(&self, c: &Conn<'_>, project: &str, by: &str, made_at: i64) -> Result<bool> {
@@ -152,27 +155,26 @@ impl Link {
     }
 }
 
-/// Whether `l` is recorded: a value through it is handed out only then, where its target asks for
-/// approved reveals. One indexed row.
+/// Whether `l` is recorded and its lasting approval hasn't ended (`crate::lasting::lapsed`): a
+/// value through it is handed out only then, where its target asks for approved reveals. Two
+/// indexed rows.
 pub(crate) fn recorded(c: &Conn<'_>, l: &Link) -> Result<bool> {
-    Ok(c
-        .query_row(
-            "SELECT 1 FROM gated_links WHERE from_env_id = ? AND from_path = ? AND from_key = ? AND to_env_id = ? AND to_path = ? AND to_key = ?",
-            [&l.from_env, &l.from_path, &l.from_key, &l.to_env, &l.to_path, &l.to_key],
-            |_| Ok(()),
-        )
-        .optional()?
-        .is_some())
+    Ok(made_by(c, l)?.is_some())
 }
 
-/// Who made `l`, if it's recorded.
+/// Who made `l`, if it's recorded and its lasting approval hasn't ended.
 pub(crate) fn made_by(c: &Conn<'_>, l: &Link) -> Result<Option<String>> {
-    Ok(c.query_row(
-        "SELECT made_by FROM gated_links WHERE from_env_id = ? AND from_path = ? AND from_key = ? AND to_env_id = ? AND to_path = ? AND to_key = ?",
-        [&l.from_env, &l.from_path, &l.from_key, &l.to_env, &l.to_path, &l.to_key],
-        |r| r.get(0),
-    )
-    .optional()?)
+    let by: Option<String> = c
+        .query_row(
+            "SELECT made_by FROM gated_links WHERE from_env_id = ? AND from_path = ? AND from_key = ? AND to_env_id = ? AND to_path = ? AND to_key = ?",
+            [&l.from_env, &l.from_path, &l.from_key, &l.to_env, &l.to_path, &l.to_key],
+            |r| r.get(0),
+        )
+        .optional()?;
+    match by {
+        Some(_) if crate::lasting::lapsed(c, l.kind(), &l.id(), Some(&l.to_env), code_sql::now_ms())?.is_some() => Ok(None),
+        by => Ok(by),
+    }
 }
 
 pub(crate) fn gated(e: &EnvRow) -> bool {

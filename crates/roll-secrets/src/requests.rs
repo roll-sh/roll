@@ -1239,9 +1239,11 @@ impl Secrets {
             }
             // A reveal request (reveal_requests.rs) waits on its approvers the same way, and its
             // approvers hear at once when approved reveals end.
-            if id.starts_with("rvr_") || id.starts_with("rvo:") {
+            if id.starts_with("rvr_") || id.starts_with("rvo:") || id.starts_with("lse:") {
                 let mail = match self.mail_reader(&user) {
                     Ok(Some(reader)) if id.starts_with("rvo:") => self.reveal_approval_off_mail(&id, &env_id, &project, &reader),
+                    // A lasting approval's end, a week before (lasting.rs).
+                    Ok(Some(reader)) if id.starts_with("lse:") => self.lasting_end_mail(&id, &env_id, &project, &reader),
                     Ok(Some(reader)) => self.reveal_request_mail(&id, &env_id, &project, &reader),
                     Ok(None) => Ok(None),
                     Err(e) => Err(e),

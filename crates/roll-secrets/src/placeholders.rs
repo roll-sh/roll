@@ -390,7 +390,16 @@ impl Secrets {
             .optional()
         })?;
         let Some((by, project, slug, path)) = row else { return Ok(false) };
-        self.registration_reaches(&by, &[(Action::Admin, Scope::at(&project, &slug, &path))])
+        // Its lasting approval ended (lasting.rs): it swaps nothing until it's renewed.
+        let env_id: Option<String> = self.db.read(|c| c.query_row("SELECT env_id FROM secrets WHERE id = ?", [secret_id], |r| r.get(0)).optional())?;
+        if self.lasting_lapsed("hosts", secret_id, env_id.as_deref())?.is_some() {
+            return Ok(false);
+        }
+        let reaches = self.registration_reaches(&by, &[(Action::Admin, Scope::at(&project, &slug, &path))])?;
+        if reaches && let Some(env) = &env_id {
+            self.note_lasting_use("hosts", secret_id, env, &project);
+        }
+        Ok(reaches)
     }
 
     /// Bind shared key `key` of `slug`'s own folder `path` to `hosts`: an admin's, audited.
