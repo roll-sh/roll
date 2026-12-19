@@ -1340,7 +1340,9 @@ async fn milestones_gather_issues_and_pull_requests() {
     assert_eq!((v1["number"].as_i64(), v1["state"].as_str(), v1["due_on"].as_str(), v1["open_issues"].as_i64()), (Some(1), Some("open"), Some("2027-01-31"), Some(0)), "{v1}");
     let (s, v) = a.req("POST", &format!("{p}/milestones"), Some(json!({ "title": "V1" })), None).await;
     assert_eq!((s, v["code"].as_str()), (StatusCode::CONFLICT, Some("milestone_exists")), "one title a repo, any case: {v}");
-    assert_eq!(a.req("POST", &format!("{p}/milestones"), Some(json!({ "title": "x", "due_on": "2027-02-30" })), None).await.0, StatusCode::BAD_REQUEST);
+    for due in ["2027-02-30", "2027-+1-+1"] {
+        assert_eq!(a.req("POST", &format!("{p}/milestones"), Some(json!({ "title": "x", "due_on": due })), None).await.0, StatusCode::BAD_REQUEST, "{due}");
+    }
     a.ok("POST", &format!("{p}/milestones"), Some(json!({ "title": "later" }))).await;
     // An issue and a pull request in v1; another issue in none.
     let issue = a.ok("POST", &format!("{p}/work"), Some(json!({ "title": "in v1" }))).await;
@@ -1351,6 +1353,9 @@ async fn milestones_gather_issues_and_pull_requests() {
     assert_eq!(a.req("PATCH", &format!("/v1/code/work/{wid}"), Some(json!({ "milestone": 9 })), None).await.0, StatusCode::BAD_REQUEST);
     let c = a.ok("POST", &format!("{p}/changes"), Some(json!({ "title": "Ship it", "message": "m", "files": { "a": { "content": "a\n" } } }))).await;
     let cid = c["id"].as_str().unwrap();
+    // A PATCH that's refused for another field leaves the milestone as it was.
+    assert_eq!(a.req("PATCH", &format!("/v1/code/changes/{cid}"), Some(json!({ "milestone": 1, "assignee": "nobody" })), None).await.0, StatusCode::BAD_REQUEST);
+    assert!(a.ok("GET", &format!("/v1/code/changes/{cid}"), None).await.get("milestone").is_none());
     let c = a.ok("PATCH", &format!("/v1/code/changes/{cid}"), Some(json!({ "milestone": 1 }))).await;
     assert_eq!(c["milestone"]["title"], "v1", "{c}");
     let events = a.ok("GET", &format!("/v1/code/changes/{cid}/events"), None).await;
@@ -1681,4 +1686,15 @@ async fn a_landed_pull_request_is_reverted_by_a_new_one() {
         assert_eq!(read("f").await, (StatusCode::OK, b"2\n".to_vec()), "{method}");
         a.ok("POST", &format!("{p}/land"), Some(json!({ "message": "rm f", "files": { "f": { "delete": true } } }))).await;
     }
+
+    // Its commits on the branch before it landed (pushed there, or a stack's): the landing added
+    // nothing onto anything, and its own head over its base is what's undone.
+    let c = a.ok("POST", &format!("{p}/changes"), Some(json!({ "title": "Pushed", "message": "g", "files": { "g": { "content": "g\n" } } }))).await;
+    let cid = c["id"].as_str().unwrap();
+    a.ok("POST", &format!("{p}/land"), Some(json!({ "changeset": c["head"] }))).await;
+    a.ok("POST", &format!("/v1/code/changes/{cid}/land"), None).await;
+    let rv = a.ok("POST", &format!("/v1/code/changes/{cid}/revert"), None).await;
+    let (s, v) = a.req("POST", &format!("/v1/code/changes/{}/land", rv["id"].as_str().unwrap()), None, None).await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    assert_eq!(read("g").await.0, StatusCode::NOT_FOUND);
 }

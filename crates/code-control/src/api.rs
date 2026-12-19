@@ -1271,10 +1271,14 @@ async fn update_change(State(code): S, caller: Caller, Path(id): Path<String>, B
         return Err(Error::Coded(403, "cannot_summon", "A bot doesn't assign pull requests: a person does.".into()));
     }
     let by = crate::inbox::person(&code, &caller)?;
-    if let Some(m) = b.get("milestone") {
-        crate::milestones::set_on(&code, &r, crate::milestones::Subject::Change(&c.id), m, by.as_deref())?;
+    // The other fields first: one that's refused leaves the milestone as it was.
+    let updated = code.update_change_by(&r, &c, &b, by.as_deref())?;
+    if let Some(m) = b.get("milestone")
+        && crate::milestones::set_on(&code, &r, crate::milestones::Subject::Change(&c.id), m, by.as_deref())?
+    {
+        return Ok(Json(code.change_view(code.change_or_404(&c.id)?)?));
     }
-    Ok(Json(code.update_change_by(&r, &c, &b, by.as_deref())?))
+    Ok(Json(updated))
 }
 
 async fn approve_run(State(code): S, caller: Caller, Path(id): Path<String>) -> Result<Json<Change>> {
@@ -1514,8 +1518,9 @@ async fn get_work(State(code): S, caller: Caller, Path(id): Path<String>) -> Res
 
 async fn update_work(State(code): S, caller: Caller, Path(id): Path<String>, Body(b): Body) -> Result<Json<WorkItem>> {
     let (r, w) = code.writable_work(&caller, &id)?;
+    // A milestone that isn't the repo's is refused before anything else is written.
     if let Some(m) = b.get("milestone") {
-        crate::milestones::set_on(&code, &r, crate::milestones::Subject::Work(&w.id), m, None)?;
+        crate::milestones::check(&code, &r, m)?;
     }
     if b.get("parent_id").is_some() || b.get("acceptance").is_some() {
         code.set_child(&caller, &r, &w, &b)?;
@@ -1523,7 +1528,13 @@ async fn update_work(State(code): S, caller: Caller, Path(id): Path<String>, Bod
     if b.get("assignee").is_some() || b.get("delegate").is_some() {
         code.assign_work(&caller, &r, &w, &b).await?;
     }
-    Ok(Json(code.update_work(&w, &b)?))
+    let updated = code.update_work(&w, &b)?;
+    if let Some(m) = b.get("milestone")
+        && crate::milestones::set_on(&code, &r, crate::milestones::Subject::Work(&w.id), m, None)?
+    {
+        return Ok(Json(code.work_or_404(&w.id)?));
+    }
+    Ok(Json(updated))
 }
 
 async fn heartbeat(State(code): S, caller: Caller, Path(id): Path<String>, Body(b): Body) -> Result<Json<WorkItem>> {

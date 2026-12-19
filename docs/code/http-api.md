@@ -652,7 +652,7 @@ POST /v1/code/changes/{id}/revert → 201 Change    a landed pull request undone
       it merges 3-way onto what landed since (kept, or a conflict); a revert reverts too. Not landed: it's reviewed and
       landed like any other. Writers, people (403 `person_revert` for a bot or an agent's token); 409 for one that
       hasn't landed, `nothing_to_revert`, `revert_too_long` (more than 250 commits), `revert_unknown` (landed before
-      roll kept where it landed, rebased onto a moved branch)
+      roll kept where it landed, rebased onto a moved branch; or squashed or rebased on its host)
 POST /v1/code/changes/{id}/reopen → Change     writers, people (403 `person_reopen` for a bot or an agent's token); a closed change
      open again at its head, checked in the write that opens it (409 when it isn't closed, landed included; a host's pull
      request, which reopens on the host; its branch gone, or moved on since it closed; another change open for its
@@ -1061,9 +1061,9 @@ POST  /v1/code/repos/{owner}/{repo}/attachments?name= <the picture's bytes> → 
       for a bot's turn token outside the repo its turn works in, 404 for a repo they don't read). PNG, JPEG, GIF or WebP,
       told by its bytes (415 `not_an_image` for anything else, SVG too); 413 `image_too_large` past 10 MiB,
       `attachments_quota` past 300 pictures or 200 MiB a day (a person's, or a bot's own; someone who doesn't write the
-      repo: 20 pictures or 20 MiB a day there), `repo_attachments_full` past 2 GiB a repo of pictures something links. A
-      picture nothing in the repo links (a comment, a review, a description, release notes) a day after it went up is
-      deleted. `url` is absolute (this API's public address)
+      repo: 20 pictures or 20 MiB a day there), `repo_attachments_full` past 2 GiB a repo of pictures something links,
+      or past 256 MiB of pictures from people who don't write it, together. A picture nothing in the repo links (a
+      comment, a review, a description, release notes, a milestone) a week after it went up is deleted. `url` is absolute (this API's public address)
 GET   /v1/code/repos/{owner}/{repo}/attachments/{id} → the picture    for whoever reads the repo (404 otherwise): its own
       type, `X-Content-Type-Options: nosniff`, `Content-Security-Policy: default-src 'none'; sandbox`, cached privately
       for a year (never rewritten; ETag is its SHA-256, 304 for `If-None-Match`). A renamed or moved repo's answer 301
@@ -1408,7 +1408,12 @@ Bot = {id /* bot_… */, owner, handle, display_name, role, avatar: Avatar,
        waiting: {reason, text, resume_at: number | null /* s; the dashboard words it */} | null /* its oldest held turn's */,
        chat?: ChatSummary | null /* the caller's own chat with it: null before they wrote to it (and for a caller who
                                    can't chat: an org's token); absent in a `bot` event that isn't the caller's own */,
-       reports_to: string | null /* the lead it reports to (a handle; bots.md §5.11) */, team: string[] /* the bots that report to it, by handle */}
+       reports_to: string | null /* the lead it reports to (a handle; bots.md §5.11) */, team: string[] /* the bots that report to it, by handle */,
+       platform: BotPlatform}
+BotPlatform = {enabled, products: string[] | null /* null: every one in available */, projects: string[] | null /* prj_…, at most 20;
+                 null: every project its person reaches (and new ones) */, available: string[] /* what this deployment runs that a bot
+                 may reach */, reaches: string[] /* what its turns reach now: empty when off or no platform here */}
+               /* a bot's reach into roll's platform (bots.md §5.14): its turns' `platform` MCP server, a grant within the turn's person */
 ChatSummary = {id /* bss_…: the chat */, active: boolean /* has an unfinished turn, even while waiting */,
                display: DisplayState, updated_at, as_of /* as Bot.as_of */,
                last: {text /* the first line, plain, ≤ 200 characters */, at, from: "bot" | "me" | "roll" | "asked" | "answered",
@@ -1423,12 +1428,16 @@ ChatSummary = {id /* bss_…: the chat */, active: boolean /* has an unfinished 
 BotCreate = {handle, display_name? /* left out or empty: the handle in words, capitalised ("doc-writer" → "Doc writer") */, avatar?: Avatar /* null: a generated face with no seed */, role?, visibility? /* "public" */, can_lead?, provider, model?, effort?, credential?,
              endpoint_id?, teammates?, home: HomeInput, instructions /* at most 64 KiB */, access?: BotAccessInput, budget?,
              reports_to?: string | null /* a lead of the owner; a lead's turn making a bot: that lead unless said */}
-BotPatch  = any of BotCreate's fields but instructions and access, plus allow?: string[] /* bots that may summon it: ids or "owner/handle" */, fix_checks?
+BotPatch  = any of BotCreate's fields but instructions and access, plus allow?: string[] /* bots that may summon it: ids or "owner/handle" */, fix_checks?,
+            platform?: {enabled?, products?: string[] | null, projects?: string[] | null}
+            /* platform: an admin's or the person's (a bot's turn: 403 not_yours_to_change); 400 bad_product outside its list (never
+               access, agents, code, mcp or packages) */
             /* reports_to: 400 when it names no lead of the owner, 400 `cycle` when that lead reports (through its leads) to this
                bot, 400 `too_deep` past 8 leads up; a bot that stops leading, or is deleted, leaves its team with none */
 BotAction = {id /* bac_… */, kind: "bot.created" | "self.updated" | "bot.updated" | "bot.paused" | "bot.resumed" | "routine.created"
-             | "routine.updated" | "routine.removed", target /* bot_… or bsc_… */, text /* roll's one line: "Made @ivy" */, at,
-             undone_at: number | null, undoable}
+             | "routine.updated" | "routine.removed" | "resource.created", target /* bot_…, bsc_…, or <product>:<id> for what it made on
+             roll's platform */, text /* roll's one line: "Made @ivy" */, at, undone_at: number | null, undoable,
+             link: string | null /* resource.created: its card on its project's canvas */}
 Exchange  = {id /* bex_… */, bot /* the receiver's handle */, owner, from /* the sender's handle */, mode: "ask" | "work" | "tell", message,
              state: "sent" | "running" | "answered" | "stopped" | "stalled" | "failed", reply: string | null /* the receiving turn's report's
              first lines, at most 4,000 characters; roll's words for a stall or a failure */, turn: string | null /* the receiving turn */,
@@ -1761,6 +1770,9 @@ BotOptions  = {homes: {home: HomeInput, label, online, providers: {id, name, aut
 BotRequest  = {id /* brq_… */, session, turn: string | null, kind: "question" | "approval" | "credential" | "blocked" | …, for_user: string | null,
                thread_request: string | null /* the provider's own request on the bot's thread (req_…) this one is: answering it answers the thread */,
                sandbox: "create" | "start" | "stop" | "update" | "delete" | null /* sandbox approval below */,
+               platform: {approval /* apr_… */, tool, product, action, resource, outside: boolean /* the turn holds outside
+                         text: the flow guard asked, or it read an outsider's words */} | null /* a call on roll's platform that asked its
+                         person (bots.md §5.14): approve or decline decides the approval in roll-access as them */,
                manage: {action: "delete" | "access" | "can_lead", bot: string | null /* the bot it would change: its handle (the one it
                         was asked with, once that bot is gone) */, by: string | null /* the bot that asks */,
                         lead: boolean | null /* can_lead: true to lead goals, false to stop; null otherwise */} | null

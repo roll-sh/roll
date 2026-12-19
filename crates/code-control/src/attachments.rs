@@ -50,6 +50,11 @@ pub const MAX_REPO_BYTES: i64 = 2 << 30;
 pub const MAX_OUTSIDE_DAY_BYTES: i64 = 20 << 20;
 /// How many pictures someone who can't write a repo uploads there in a day.
 pub const MAX_OUTSIDE_DAY_COUNT: i64 = 20;
+/// What someone who doesn't write a repo holds there in pictures, linked or not, everyone together:
+/// strangers never fill [`MAX_REPO_BYTES`].
+pub const MAX_OUTSIDE_REPO_BYTES: i64 = 256 << 20;
+/// How long a picture nothing links is kept (a comment drafted over days keeps its picture).
+pub const KEEP_UNLINKED_MS: i64 = 7 * DAY_MS;
 /// How often the sweep looks for pictures nothing links.
 const SWEEP_EVERY: std::time::Duration = std::time::Duration::from_secs(3600);
 /// Most pictures one sweep looks at.
@@ -131,6 +136,10 @@ async fn upload(State(code): S, caller: Caller, Path((owner, repo)): Path<(Strin
                 params![by, r.id, now - DAY_MS],
                 |x| Ok((x.get(0)?, x.get(1)?)),
             )?;
+            let outsiders: i64 = c.query_row("SELECT COALESCE(SUM(size), 0) FROM attachments WHERE repo_id = ? AND outside = 1", params![r.id], |x| x.get(0))?;
+            if outsiders + size > MAX_OUTSIDE_REPO_BYTES {
+                return Err(Error::Coded(413, "repo_attachments_full", format!("pictures from people who don't write {} are at most {} MiB there together", r.full_name(), MAX_OUTSIDE_REPO_BYTES >> 20)));
+            }
             if count >= MAX_OUTSIDE_DAY_COUNT || today + size > MAX_OUTSIDE_DAY_BYTES {
                 return Err(Error::Coded(
                     413,
@@ -140,8 +149,8 @@ async fn upload(State(code): S, caller: Caller, Path((owner, repo)): Path<(Strin
             }
         }
         c.execute(
-            "INSERT INTO attachments (id, repo_id, by_id, name, content_type, size, sha256, created_ms, linked) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 0)",
-            params![id, r.id, by, name, content_type, size, sha256, now],
+            "INSERT INTO attachments (id, repo_id, by_id, name, content_type, size, sha256, created_ms, linked, outside) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 0, ?)",
+            params![id, r.id, by, name, content_type, size, sha256, now, outside as i64],
         )?;
         Ok(())
     });
@@ -257,7 +266,7 @@ pub(crate) fn start(code: &Arc<Code>) {
             tokio::time::sleep(SWEEP_EVERY).await;
             let Some(code) = weak.upgrade() else { return };
             if code.singleton("attachments-sweep")
-                && let Err(e) = code.sweep_attachments(code_store::now_ms() - DAY_MS).await
+                && let Err(e) = code.sweep_attachments(code_store::now_ms() - KEEP_UNLINKED_MS).await
             {
                 tracing::warn!(error = %e, "sweeping pictures nothing links");
             }
@@ -265,10 +274,11 @@ pub(crate) fn start(code: &Arc<Code>) {
     });
 }
 
-/// Where a repo's text links a picture: comments, review comments and reviews, descriptions and
-/// release notes (`%` around its address; an id is `att_` and letters and digits, nothing `LIKE`
-/// reads as a pattern).
-const LINKS: [&str; 6] = [
+/// Where a repo's text links a picture: comments, review comments and reviews, descriptions,
+/// release notes and milestones (`%` around its address; an id is `att_` and letters and digits:
+/// its `_` matches itself among the others).
+const LINKS: [&str; 7] = [
+    "SELECT 1 FROM milestones WHERE repo_id = ? AND description LIKE ? LIMIT 1",
     "SELECT 1 FROM comments WHERE repo_id = ? AND body LIKE ? LIMIT 1",
     "SELECT 1 FROM review_comments WHERE repo_id = ? AND body LIKE ? LIMIT 1",
     "SELECT 1 FROM reviews WHERE repo_id = ? AND body LIKE ? LIMIT 1",
@@ -298,8 +308,12 @@ impl Code {
                 self.db.sql().execute("UPDATE attachments SET linked = 1 WHERE id = ?", params![id])?;
                 continue;
             }
-            // The bytes first: a crash between leaves a row the next sweep takes again.
-            self.objects.delete(&format!("{}{id}", prefix(&repo))).await.map_err(Error::Internal)?;
+            // The bytes first: a crash between leaves a row the next sweep takes again; one that
+            // can't go now is tried again next time, and the rest still go.
+            if let Err(e) = self.objects.delete(&format!("{}{id}", prefix(&repo))).await {
+                tracing::warn!(picture = %id, error = %e, "sweeping a picture's bytes");
+                continue;
+            }
             self.db.sql().execute("DELETE FROM attachments WHERE id = ? AND linked = 0", params![id])?;
             gone += 1;
         }

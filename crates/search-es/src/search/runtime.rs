@@ -353,6 +353,11 @@ fn from_json_value(ty: RtType, v: &Value, out: &mut Vec<RtValue>) {
     out.extend(parsed);
 }
 
+/// The reader's masked field `name` as a field without a script.
+pub fn masked_field(name: String) -> Arc<RtField> {
+    Arc::new(RtField { name, ty: RtType::Keyword, script: None, composite_key: None, format: default_format(), lenient: false })
+}
+
 /// A runtime field bound to an index (script compiled once).
 pub struct Evaluator {
     pub field: Arc<RtField>,
@@ -425,7 +430,8 @@ impl Evaluator {
             }
             None => None,
         };
-        Ok(EvalLeaf { field: self.field.clone(), leaf, seg: seg.clone(), table: self.table.clone(), refused: None })
+        let mask = if leaf.is_none() { self.table.mask_spec(&self.field.name) } else { None };
+        Ok(EvalLeaf { field: self.field.clone(), leaf, seg: seg.clone(), table: self.table.clone(), mask, refused: None })
     }
 }
 
@@ -485,13 +491,22 @@ impl RuntimeScope {
     /// The scope of a search on `idx` (`None` without runtime fields); fails on an invalid
     /// request runtime field.
     pub fn build(scripts: &Arc<crate::scripting::ScriptService>, st: Arc<crate::meta::ClusterState>, idx: &crate::meta::IndexMeta, table: &Arc<FieldTable>, shard: i32, request: Option<&Map>) -> EsResult<Option<Arc<RuntimeScope>>> {
-        if idx.mapping.runtime.is_empty() && request.is_none_or(|r| r.is_empty()) {
+        // The reader's masked string fields (OpenSearch Security) are read as keyword fields
+        // without a script: their values come masked from `_source` ([`EvalLeaf::collect`]).
+        let masked = table.masked_names();
+        if idx.mapping.runtime.is_empty() && request.is_none_or(|r| r.is_empty()) && masked.is_empty() {
             return Ok(None);
         }
         let request = request.filter(|r| !r.is_empty());
         let shared = match request {
-            None => mapping_fields(&idx.mapping)?,
-            Some(r) => Arc::new(ScopeFields::new(RuntimeFields::of_index(&idx.mapping, Some(r))?, &idx.mapping, Some(r))),
+            None if masked.is_empty() => mapping_fields(&idx.mapping)?,
+            _ => {
+                let mut fields = RuntimeFields::of_index(&idx.mapping, request)?;
+                for name in masked {
+                    fields.fields.entry(name.clone()).or_insert_with(|| masked_field(name));
+                }
+                Arc::new(ScopeFields::new(fields, &idx.mapping, request))
+            }
         };
         if shared.fields.is_empty() {
             return Ok(None);
@@ -716,6 +731,9 @@ pub struct EvalLeaf {
     seg: SegmentContext,
     /// The reader's fields: a field without a script reads the `_source` it may see.
     table: Arc<FieldTable>,
+    /// A field without a script that the reader's role masks (OpenSearch Security): its
+    /// values are the masked ones `_source` prints ([`crate::engine::fields::MaskSpec`]).
+    mask: Option<crate::engine::fields::MaskSpec>,
     /// A failure no script may swallow (the memory breaker refused what the field's script
     /// keeps, a cancelled search): every later document gets it without running the script.
     refused: Option<EsError>,
@@ -780,7 +798,11 @@ impl EvalLeaf {
             None => {
                 self.seg.ensure_stored().map_err(crate::engine::convert::index_error)?;
                 let stored = self.seg.reader.stored().document(doc).map_err(|e| EsError::internal(e.to_string()))?;
-                if let Some(b) = crate::fetch::source_bytes(&stored) {
+                if let (Some(mask), Some(b)) = (&self.mask, crate::fetch::source_bytes(&stored)) {
+                    // A masked field (or a multi-field of one): each value as `_source` prints
+                    // it under the mask, made by the same function.
+                    out.extend(mask.values(&crate::fetch::parse_source(b)?).into_iter().map(RtValue::Str));
+                } else if let Some(b) = crate::fetch::source_bytes(&stored) {
                     // Under field level security, the fields its reader may read only.
                     let src = self.table.visible_source(crate::fetch::parse_source(b)?);
                     if let Value::Obj(m) = &src {

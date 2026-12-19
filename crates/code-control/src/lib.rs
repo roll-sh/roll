@@ -57,7 +57,7 @@ pub mod streams;
 pub mod trackers;
 pub mod webhooks;
 
-pub use ext::{About, Asker, Billing, JobEnd, Warmth, Cause, CredentialValue, FlowPolicy, FoundLeak, GrantReach, PreviewBackend, PreviewKeys, ProfileSecrets, PushScan, Ran, RanOn, Refused, Reread, Revealed, RunOutcome, Runner, SecretEnv, SecretsAsker, Stage, StoreCredential, StoreTarget, StoredCredential, Timings, Tree};
+pub use ext::{About, Asker, Billing, JobEnd, Warmth, Cause, CredentialValue, FlowPolicy, FoundLeak, GrantReach, Marked, Platform, PreviewBackend, PreviewKeys, ProfileSecrets, TurnGrant, PushScan, Ran, RanOn, Refused, Reread, Revealed, RunOutcome, Runner, SecretEnv, SecretsAsker, Stage, StoreCredential, StoreTarget, StoredCredential, Timings, Tree};
 pub use orgs::{OrgAccess, OrgPeople, OrgPerson, OrgReach, Orgs, PublicOrg, RepoPermission};
 pub use service::{FileWrite, LandOutcome, WriteFiles};
 
@@ -635,6 +635,8 @@ pub struct Code {
     pub(crate) grant_reach: std::sync::OnceLock<Arc<dyn GrantReach>>,
     /// roll-access's flow guard policy for `/v1/code/mcp` ([`Code::set_flow_policy`]).
     pub(crate) flow_policy: std::sync::OnceLock<Arc<dyn FlowPolicy>>,
+    /// roll's platform for bots' turns ([`Code::set_platform`]).
+    pub(crate) platform: std::sync::OnceLock<Arc<dyn Platform>>,
     /// The workspace's orgs: what a signed-in person reaches of each ([`Code::set_org_reach`]).
     pub(crate) org_reach: std::sync::OnceLock<Arc<dyn OrgReach>>,
     /// Told when a repo's import starts, ends or fails ([`Code::on_provisioning`]).
@@ -823,6 +825,7 @@ impl Code {
             mailbox: std::sync::OnceLock::new(),
             grant_reach: std::sync::OnceLock::new(),
             flow_policy: std::sync::OnceLock::new(),
+            platform: std::sync::OnceLock::new(),
             org_reach: std::sync::OnceLock::new(),
             provisioning: std::sync::OnceLock::new(),
             queues: queue::Queues::default(),
@@ -948,6 +951,11 @@ impl Code {
         let _ = self.flow_policy.set(p);
     }
 
+    /// Plug in roll's platform for bots' turns (docs/code/bots.md §5.14).
+    pub fn set_platform(&self, p: Arc<dyn Platform>) {
+        let _ = self.platform.set(p);
+    }
+
     /// The cluster, if this node is part of one.
     pub fn cluster(&self) -> Option<&Arc<roll_cluster::Cluster>> {
         self.cluster.get()
@@ -1044,13 +1052,20 @@ impl Code {
             {
                 return Ok(c);
             }
+            mcp_flow::operator_asks();
             return Ok(Caller::Admin);
         }
         let Some(token) = token else { return Ok(Caller::Anonymous) };
         if self.config.admin_token.as_ref().is_some_and(|admin| constant_eq(token.as_bytes(), admin.as_bytes())) || self.config.operator_token.as_ref().is_some_and(|op| op.matches(token)) {
+            mcp_flow::operator_asks();
             return Ok(Caller::Admin);
         }
-        self.owner_token_caller(token, false)?.ok_or(Error::Unauthorized)
+        let c = self.owner_token_caller(token, false)?.ok_or(Error::Unauthorized)?;
+        // A person's own roll code token: what it asks a bot has no platform (bots.md §5.14).
+        if matches!(c, Caller::Owner { bot: None, .. }) {
+            mcp_flow::code_token_asks();
+        }
+        Ok(c)
     }
 
     /// An owner's `rlc_` token as its caller (`None`: no such token; with `bots_only`, also any
