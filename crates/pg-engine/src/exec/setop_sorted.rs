@@ -359,6 +359,7 @@ fn read(arms: &[Arc<Plan>], norms: &[Option<KeyNorm>], same: bool, mut sorts: So
                     numbered = false;
                     groups = Default::default();
                     if same {
+                        super::nodes::UNIONS_SORTED_WHOLE.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                         // (One Sort, `union`: each group's first row, once.)
                         for first in std::mem::take(&mut firsts) {
                             sorts.put(0, first, ctx)?;

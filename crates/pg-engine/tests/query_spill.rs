@@ -997,6 +997,61 @@ fn grouping_sets() {
 /// its first within work_mem, the second is counted into the first's groups); a sorted UNION's
 /// arms go into its Sorts. None of them runs an input to its end with every row held
 /// (`exec::collect`), which is what held 300 MB for a million-row INTERSECT.
+/// A sorted UNION of plain types (`setop_sorted::union`'s `same`): its rows hashed while they
+/// are few, and sorted whole with the first of each run kept once they are mostly distinct
+/// or their groups pass hash_mem. The rows are those of DISTINCT over the arms' UNION ALL,
+/// sorted, whichever way it went: few values, all distinct, a third distinct past a small
+/// hash_mem, two columns, strings; in memory and through runs.
+#[test]
+fn a_sorted_union_of_plain_rows_is_hashed_or_sorted_whole() {
+    use pg_engine::exec::nodes::UNIONS_SORTED_WHOLE;
+    use std::sync::atomic::Ordering::Relaxed;
+    let dir = tempfile::tempdir().unwrap();
+    let eng = open(dir.path());
+    let mut s = eng.connect(1, "postgres", "postgres", "postgres").unwrap();
+    for sql in [
+        "CREATE TABLE su_a (id int, k int, t text)",
+        "CREATE TABLE su_b (id int, k int, t text)",
+        "INSERT INTO su_a SELECT g, g % 40, 'v' || (g * 7919 % 30011) FROM generate_series(1, 30000) g",
+        "INSERT INTO su_b SELECT g, g % 60, CASE WHEN g % 97 = 0 THEN NULL ELSE 'v' || (g * 31 % 30011) END FROM generate_series(20001, 50000) g",
+        "ANALYZE su_a",
+        "ANALYZE su_b",
+        "SET max_parallel_workers_per_gather = 0",
+    ] {
+        q(&mut s, sql).unwrap();
+    }
+    // (the UNION's two select lists, whether its rows are sorted whole at the default work_mem
+    // and at 64kB.)
+    let cases = [
+        ("k", "k", false, false),
+        ("id", "id", true, true),
+        ("id, k", "id, k", true, true),
+        ("t", "t", true, true),
+        // (A third distinct: hashed to the end where the groups fit, 10,000 of them; past a
+        // hash_mem of 128 kB the rest are sorted.)
+        ("id % 10000", "id % 10000", false, true),
+        ("k, t", "k + 100, t", true, true),
+    ];
+    for mem in ["4MB", "64kB"] {
+        q(&mut s, &format!("SET work_mem = '{mem}'")).unwrap();
+        for (a, b, whole_wide, whole_small) in cases {
+            let cols = (1..=a.split(", ").count()).map(|i| i.to_string()).collect::<Vec<_>>().join(", ");
+            let union = format!("SELECT {a} FROM su_a UNION SELECT {b} FROM su_b ORDER BY {cols}");
+            let want = q(&mut s, &format!("SELECT DISTINCT * FROM (SELECT {a} FROM su_a UNION ALL SELECT {b} FROM su_b) x ORDER BY {cols}")).unwrap();
+            let before = UNIONS_SORTED_WHOLE.load(Relaxed);
+            let got = q(&mut s, &union).unwrap();
+            assert_eq!(got.len(), want.len(), "{union} at {mem}");
+            assert_eq!(format!("{got:?}"), format!("{want:?}"), "{union} at {mem}");
+            // (The count is the process's: it only rises, so only a rise is checked.)
+            if if mem == "4MB" { whole_wide } else { whole_small } {
+                assert!(UNIONS_SORTED_WHOLE.load(Relaxed) > before, "{union} at {mem}: its rows sorted whole");
+            }
+        }
+    }
+    drop(s);
+    eng.shutdown();
+}
+
 #[test]
 fn set_operations_read_their_inputs_as_they_come() {
     let dir = tempfile::tempdir().unwrap();

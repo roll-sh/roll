@@ -5262,6 +5262,10 @@ pub static SORT_SKIPPED: crate::counter::Counter = crate::counter::Counter::new(
 /// Rows a projection handed up as stored bytes, its columns picked (`ProjectNode::next_stored_batch`; tests).
 pub static STORED_PICKED: crate::counter::Counter = crate::counter::Counter::new();
 
+/// Sorted UNIONs of plain types that sorted their rows whole, not hashed first
+/// (`setop_sorted::union`'s `same`; tests).
+pub static UNIONS_SORTED_WHOLE: crate::counter::Counter = crate::counter::Counter::new();
+
 /// Sorts that held their input's rows as they are stored (`SortNode::sort_stored`; tests).
 pub static STORED_SORTS: crate::counter::Counter = crate::counter::Counter::new();
 
