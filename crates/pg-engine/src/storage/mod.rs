@@ -6107,7 +6107,13 @@ impl Scan {
             }
             // (The other sources' entries ahead in the range, taken in the run's loop: a row block's
             // run, and a column block's (`Cursor::run_into_cols_ov`).)
-            let gathered = self.merge.bounded && self.gather(i, resolve, batch)?;
+            let gathered = self.merge.bounded
+                && match C {
+                    // (Out of line for column blocks: `gather` stays inlined in a row block's fill,
+                    // as before column runs took a list.)
+                    true => self.gather_cols(i, resolve, batch)?,
+                    false => self.gather(i, resolve, batch)?,
+                };
             let mut pushed = true;
             loop {
                 let bound = self.merge.bounded.then_some(self.merge.bound.as_slice());
@@ -6266,6 +6272,16 @@ impl Scan {
         (!next_holds).then_some(key)
     }
 
+    /// `gather` for a scan with column blocks among its sources, out of line: a row block's fill
+    /// keeps it inlined as it was, and a column block's fill grows by a call (a second caller of
+    /// an inlined `gather` took it out of the row blocks' fill, format 4's code changed; and the
+    /// column blocks' fill grew 1.1 kB inline: TPC-H q01 +0.1% in format 5).
+    #[cold]
+    #[inline(never)]
+    fn gather_cols(&mut self, i: usize, resolve: bool, batch: &mut batch::RowBatch) -> Result<bool> {
+        self.gather(i, resolve, batch)
+    }
+
     /// The entries of the sources ranked after `i` from their heads on, read without moving the
     /// sources, into the overlay list the runs of `i`'s blocks take in their loop (`sst::Overlay`),
     /// their values referenced from `batch`. Each source's are read up to the end of what it has
@@ -6275,6 +6291,7 @@ impl Scan {
     /// source's block of rows, or an entry is what a run can't take (a deletion, an out-of-line
     /// value under `resolve`, a derived value, a long key), or range deletions or a dead-range
     /// hint want `position`.
+    #[inline(always)]
     fn gather(&mut self, i: usize, resolve: bool, batch: &mut batch::RowBatch) -> Result<bool> {
         let m = &self.merge;
         // (Only the oldest source's blocks: the others' entries over them are the newer versions
