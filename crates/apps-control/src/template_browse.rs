@@ -79,8 +79,10 @@ pub enum Op {
     After,
     IsTrue,
     IsFalse,
-    /// A JSON object holding the key `value` at its top (Postgres' `?`, MySQL's
-    /// `JSON_CONTAINS_PATH`, MongoDB's `$exists`).
+    /// A JSON object holding the key `value` at its top (Postgres' `?` on an object, MySQL's
+    /// `JSON_CONTAINS_PATH`, MongoDB's `$exists`). An array, a string or a number never has one,
+    /// but on MongoDB, whose path steps into arrays, an array of objects one of which has the key
+    /// does, as an array does for a key of digits (its element there).
     HasKey,
 }
 
@@ -94,13 +96,20 @@ impl Op {
 /// (`T` or a space, `HH:MM`, then `:SS` and up to six digits of a fraction, as a browser's date
 /// and datetime-local inputs write them) as `YYYY-MM-DD HH:MM:SS[.ffffff]`. No time zone: the
 /// database's own (MySQL's session's, Postgres' `TimeZone`; MongoDB's UTC). Only digits, `-`,
-/// `:`, `.` and a space come out, so it's safe as SQL text; none for anything else.
+/// `:`, `.` and a space come out, so it's safe as SQL text; none for anything else, a day the
+/// month hasn't (`2024-04-31`, `2023-02-29`) too.
 pub(crate) fn moment(v: &str) -> Option<String> {
     let b = v.as_bytes();
     let digits = |from: usize, n: usize| b.get(from..from + n).filter(|d| d.iter().all(u8::is_ascii_digit)).map(|d| d.iter().fold(0u32, |a, x| a * 10 + u32::from(x - b'0')));
     let at = |i: usize, c: u8| b.get(i) == Some(&c);
-    let (_, month, day) = (digits(0, 4)?, digits(5, 2)?, digits(8, 2)?);
-    if !at(4, b'-') || !at(7, b'-') || !(1..=12).contains(&month) || !(1..=31).contains(&day) {
+    let (year, month, day) = (digits(0, 4)?, digits(5, 2)?, digits(8, 2)?);
+    let days = match month {
+        2 if year % 4 == 0 && (year % 100 != 0 || year % 400 == 0) => 29,
+        2 => 28,
+        4 | 6 | 9 | 11 => 30,
+        _ => 31,
+    };
+    if !at(4, b'-') || !at(7, b'-') || !(1..=12).contains(&month) || !(1..=days).contains(&day) {
         return None;
     }
     if b.len() == 10 {
@@ -291,8 +300,9 @@ pub fn postgres(b: &Browse, rows: usize, key: Shape<'_>) -> String {
                     Some(m) => format!("{c} {} {}", op(if f.op == Op::Before { "<" } else { ">" }), pg_value(&m)),
                     None => "false".into(),
                 },
-                // `json` and `jsonb` alike (text holding JSON too).
-                Op::HasKey => format!("{c}::pg_catalog.jsonb {} {}", op("?"), pg_value(v)),
+                // `json` and `jsonb` alike (text holding JSON too). An object's key only: `?`
+                // alone also takes a string in a top-level array, or a string (review 34, nit 3).
+                Op::HasKey => format!("(pg_catalog.jsonb_typeof({c}::pg_catalog.jsonb) {} 'object' AND {c}::pg_catalog.jsonb {} {})", op("="), op("?"), pg_value(v)),
             }
         })
         .collect();
@@ -505,7 +515,9 @@ mod tests {
         assert_eq!(moment("2024-02-29").as_deref(), Some("2024-02-29"));
         assert_eq!(moment("2024-02-29T07:05").as_deref(), Some("2024-02-29 07:05:00"));
         assert_eq!(moment("2024-02-29 07:05:09.123456").as_deref(), Some("2024-02-29 07:05:09.123456"));
-        for bad in ["2024-13-01", "2024-01-01T24:00", "2024-01-01T10:00Z", "2024-01-01'; DROP TABLE t; --", "2024-01-01 10:00:00.", "２０２４-01-01", "", HOSTILE] {
+        assert_eq!(moment("2000-02-29").as_deref(), Some("2000-02-29"));
+        assert_eq!(moment("2024-04-30").as_deref(), Some("2024-04-30"));
+        for bad in ["2023-02-29", "2024-04-31", "2024-02-30", "1900-02-29", "2024-11-31T10:00", "2024-13-01", "2024-01-01T24:00", "2024-01-01T10:00Z", "2024-01-01'; DROP TABLE t; --", "2024-01-01 10:00:00.", "２０２４-01-01", "", HOSTILE] {
             assert_eq!(moment(bad), None, "{bad}");
             let b = browse(Op::Before, Some(bad));
             assert!(b.check(&Source::Template).is_err(), "{bad}");
@@ -526,7 +538,7 @@ mod tests {
         let pc = "\"a`b\"\"c'd\\e%f_g!h$v$i\"";
         assert!(postgres(&browse(Op::After, Some("2024-01-02 03:04:05.5")), 1, Shape::default()).contains(&format!("WHERE {pc} OPERATOR(pg_catalog.>) $v$2024-01-02 03:04:05.5$v$ ORDER")));
         assert!(postgres(&browse(Op::IsFalse, None), 1, Shape::default()).contains(&format!("WHERE {pc} IS FALSE ORDER")));
-        assert!(postgres(&browse(Op::HasKey, Some(HOSTILE)), 1, Shape::default()).contains(&format!("WHERE {pc}::pg_catalog.jsonb OPERATOR(pg_catalog.?) $v1${HOSTILE}$v1$ ORDER")));
+        assert!(postgres(&browse(Op::HasKey, Some(HOSTILE)), 1, Shape::default()).contains(&format!("WHERE (pg_catalog.jsonb_typeof({pc}::pg_catalog.jsonb) OPERATOR(pg_catalog.=) 'object' AND {pc}::pg_catalog.jsonb OPERATOR(pg_catalog.?) $v1${HOSTILE}$v1$) ORDER")));
         let filter = |op, v: Option<&str>| serde_json::from_str::<Value>(&mongo(&browse(op, v), 1).unwrap()).unwrap()["filter"]["$and"][0].clone();
         assert_eq!(filter(Op::Before, Some("2024-01-02")), json!({ HOSTILE: { "$lt": { "$date": "2024-01-02T00:00:00Z" } } }));
         assert_eq!(filter(Op::After, Some("2024-01-02T03:04:05.123456")), json!({ HOSTILE: { "$gt": { "$date": "2024-01-02T03:04:05.123Z" } } }));

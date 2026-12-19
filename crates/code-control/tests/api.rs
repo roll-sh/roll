@@ -1534,4 +1534,29 @@ async fn a_landed_pull_request_is_reverted_by_a_new_one() {
     assert_eq!(read("a").await.0, StatusCode::NOT_FOUND, "its file is gone");
     assert_eq!(read("keep").await, (StatusCode::OK, b"1\n".to_vec()), "its edit is undone");
     assert_eq!(read("z").await, (StatusCode::OK, b"z\n".to_vec()), "what landed since stays");
+
+    // What landed is undone, not the pull request's own head: two commits on one file, rebased
+    // onto a main that moved, then squashed.
+    for method in ["rebase", "squash"] {
+        let c = a.ok("POST", &format!("{p}/changes"), Some(json!({ "title": "Twice", "message": "f1", "files": { "f": { "content": "1\n" } } }))).await;
+        let cid = c["id"].as_str().unwrap();
+        a.ok("POST", &format!("/v1/code/changes/{cid}/revise"), Some(json!({ "message": "f2", "files": { "f": { "content": "2\n" } } }))).await;
+        a.ok("POST", &format!("{p}/land"), Some(json!({ "message": "y", "files": { "y": { "content": "y\n" } } }))).await;
+        let (s, v) = a.req("POST", &format!("/v1/code/changes/{cid}/land"), Some(json!({ "method": method })), None).await;
+        assert_eq!(s, StatusCode::OK, "{method}: {v}");
+        let rv = a.ok("POST", &format!("/v1/code/changes/{cid}/revert"), None).await;
+        let rid = rv["id"].as_str().unwrap().to_string();
+        let cmp = a.ok("GET", &format!("{p}/compare/{}...{}", rv["base"].as_str().unwrap(), rv["head"].as_str().unwrap()), None).await;
+        assert!(cmp["files"].to_string().contains("\"f\""), "{method}: the revert shows the file it undoes: {cmp}");
+        let (s, v) = a.req("POST", &format!("/v1/code/changes/{rid}/land"), None, None).await;
+        assert_eq!(s, StatusCode::OK, "{method}: {v}");
+        assert_eq!(read("f").await.0, StatusCode::NOT_FOUND, "{method}");
+        assert_eq!(read("y").await, (StatusCode::OK, b"y\n".to_vec()), "{method}");
+        // The revert reverted brings it back.
+        let again = a.ok("POST", &format!("/v1/code/changes/{rid}/revert"), None).await;
+        let (s, v) = a.req("POST", &format!("/v1/code/changes/{}/land", again["id"].as_str().unwrap()), None, None).await;
+        assert_eq!(s, StatusCode::OK, "{method}: {v}");
+        assert_eq!(read("f").await, (StatusCode::OK, b"2\n".to_vec()), "{method}");
+        a.ok("POST", &format!("{p}/land"), Some(json!({ "message": "rm f", "files": { "f": { "delete": true } } }))).await;
+    }
 }
