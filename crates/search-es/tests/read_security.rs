@@ -3861,6 +3861,10 @@ async fn a_loopback_remote_reads_exactly_as_the_local_request() {
         assert!(r.status == 403 && !text.contains(r#""keyword""#) && !text.contains(r#""name""#), "a linked cluster's request naming a loopback, {uri}: {} {text}", r.status);
     }
 
+    // `_terms_enum` crosses no remote: a link named alone is refused by name, as it was.
+    let (s, text) = send(&c, "POST", "/far:items/_terms_enum", r#"{"field":"tag"}"#, &Sender::Auth(Some(basic("full")))).await;
+    assert!(s == 403 && text.contains("far:items"), "_terms_enum over a link, a reader: {s} {text}");
+
     // A request the gate refuses is refused by the gate, whatever its expressions would plan
     // to: no list of the cluster's remotes, and the same answer for an alias that exists and
     // one that doesn't. (A key bound to another workflow runs none of these.)
