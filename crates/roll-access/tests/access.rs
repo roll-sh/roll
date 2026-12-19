@@ -79,12 +79,25 @@ impl People {
     }
 }
 
+/// A session token shaped as roll-accounts makes them (`rls_` and 64 hex digits) for `user`:
+/// what a read region sends home when its replica doesn't know it (`roll_auth::session_shaped`).
+fn session_cookie(user: &str) -> String {
+    let hex: String = user.bytes().map(|b| format!("{b:02x}")).collect();
+    format!("rls_{hex:0<64}")
+}
+
 impl roll_auth::Sessions for People {
     fn cookie(&self) -> &str {
         "roll_session"
     }
     fn resolve<'a>(&'a self, token: &'a str) -> roll_auth::BoxFuture<'a, Result<Option<roll_auth::Session>, String>> {
-        let p = token.strip_prefix("rls_").filter(|u| !self.6.lock().unwrap().contains(*u)).and_then(|u| self.0.lock().unwrap().get(u).cloned());
+        // `rls_<user>`, or a session-shaped token for one (`session_cookie`, as a read region
+        // forwards only those home).
+        let user = token.strip_prefix("rls_").map(|u| match roll_auth::session_shaped(token) {
+            true => self.0.lock().unwrap().keys().find(|k| session_cookie(k) == token).cloned().unwrap_or_default(),
+            false => u.to_string(),
+        });
+        let p = user.filter(|u| !self.6.lock().unwrap().contains(u)).and_then(|u| self.0.lock().unwrap().get(&u).cloned());
         // Fresh as `fresh` says, as the gate resolves it: unless the test made them stale.
         let fresh_until = p.as_ref().map_or(0, |p| if self.3.lock().unwrap().contains(&p.user) { 0 } else { i64::MAX });
         Box::pin(async move { Ok(p.map(|p| roll_auth::Session::Full(roll_auth::SignedIn { session: "ses_1".into(), fresh_until, ..p }))) })
@@ -6700,11 +6713,11 @@ async fn a_token_made_at_the_home_works_at_once_in_a_lagging_read_region() {
     assert_eq!((status, local, forwarded()), (StatusCode::OK, !frozen, sent), "{body}");
     // So does a session cookie the replica doesn't know yet (a sign-in a moment ago).
     d.people.add("usr_ada", "ada");
-    let (status, local, body) = get(vec![("cookie", "roll_session=rls_usr_ada".to_string())]).await;
+    let (status, local, body) = get(vec![("cookie", format!("roll_session={}", session_cookie("usr_ada")))]).await;
     assert_eq!((status, local, forwarded()), (StatusCode::OK, false, sent + 1), "the home's answer: {body}");
     // Once it has replayed the sign-in, the region decides it itself.
     sessions.1.store(true, Ordering::SeqCst);
-    let (status, local, body) = get(vec![("cookie", "roll_session=rls_usr_ada".to_string())]).await;
+    let (status, local, body) = get(vec![("cookie", format!("roll_session={}", session_cookie("usr_ada")))]).await;
     assert_eq!((status, local, forwarded()), (StatusCode::OK, true, sent + 1), "{body}");
 }
 
