@@ -28093,6 +28093,28 @@ expectation's relpartbound) and the three sqlbody goldens above; fixed as descri
 - New suites: Knex 3.3.0 (523, identical) and TypeORM 1.1.2 (3,078: 12 differ, all pgvector
   tests that fail on the reference image, which lacks the extension) are in `compat.sh`'s list.
 
+## A grouping's or DISTINCT's key served by an index's expression or collated-column order (agent 361)
+
+cand/a361-44, `sql/paths.rs` `hinted_scan`, `sql/explain.rs` (the Project arm, the grouping). Agent 351's
+unowned item (an index on `c COLLATE "C"` over a nondeterministic-collation column doesn't serve
+`DISTINCT c COLLATE "C"`), which was wider: with hashing off PostgreSQL 18.6 groups the index scan's rows as
+they come (Unique / GroupAggregate over the Index [Only] Scan) and roll sorted, for a key that is a column
+under a COLLATE an index is keyed by (an ordinary column's too), and for a key that is an index's expression
+(`k + 1`). An ORDER BY on those took the index already.
+- The collated column: the planner had the ordered path; the Sort came from the names. The scan names its
+  order `d COLLATE "C"`, the node above names the key `((d)::text)`. A projection over a scan and a grouping
+  over a scan record their name of the key as one more name of the scan's order (`ExNode::order_eq`); the
+  order's own name stays, which an ORDER BY above goes by (renaming it lost a285_plans' Incremental Sort).
+- The expression: `hinted_scan` took columns only; a key that is the leading expression of a btree index of
+  the table is a merge key now, so the index's path is in the grouping's order.
+- A GroupAggregate's key over the scan itself shows as its expression, `(k + 1)`, not a reference `((k + 1))`.
+Plans differing from 18.6 in shape (`~/.cache/a361/{cc1,cc2}.sql`, 19 plans): 7 -> 0. Golden
+`a361_group_index_order` (18.6: six plans grouped off the index, two costed, three that must still sort,
+and rows: 1,000 values under "C" for 500 under the column's collation); no other golden moved; two mutants fail it; the
+golden suite also once under verify-checked. Not measured: the executor runs the form the plan has, a Sort
+less.
+**Left.** An index scan on an expression index costs 0.03 more than 18.6's (930.29 for 930.26).
+
 ## A BitmapOr arm that reads no outer value is charged the relation's own rows (agent 361)
 
 cand/a361-43, `sql/paths.rs` (`bitmap_arm_rows`, used by `rebase` and `bpath`). Found probing the split IN
