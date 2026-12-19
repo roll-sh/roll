@@ -5,14 +5,14 @@
 //! never opens.
 //!
 //! A Postgres read runs through roll Postgres' own query route with `read_only` (a role made for
-//! the query holding only `pg_read_all_data`: Postgres refuses a write, whatever the SQL does), in
+//! the query that reads the app's tables, as `roll_reader`: Postgres refuses a write, whatever the SQL does), in
 //! process and as whoever asked ([`crate::integrations::Resources::pg_read`]): its gate decides
 //! it as their own request, at `read` on the endpoint. A link's read runs as its maker, re-checked
 //! on every read ([`crate::integrations::Resources::pg_may_read`]). Nothing here parses the SQL.
 
 use crate::integrations::Acting;
 use crate::model::LinkKind;
-use crate::template_data::{Answer, Columns, Cut, MAX_BYTES, MAX_COLUMNS, MAX_NAME, MAX_QUERY, MAX_TABLES, Table, Tables, name_ok};
+use crate::template_data::{Answer, Columns, Cut, Field, MAX_BYTES, MAX_COLUMNS, MAX_NAME, MAX_QUERY, MAX_TABLES, Reference, Table, Tables, name_ok};
 use crate::template_stream::{Download, STREAM_BYTES, STREAM_ROWS};
 use crate::{Apps, Error, Result};
 use serde_json::{Value, json};
@@ -143,8 +143,10 @@ impl Apps {
 /// A linked Postgres' tables, views, materialized views and foreign tables in every schema but
 /// its own (`pg_catalog`, `information_schema`, `pg_toast*`, other sessions' `pg_temp_*`), with
 /// `reltuples` as the estimate (none for a view, or a table never analyzed), sorted, at most
-/// [`MAX_TABLES`] + 1. One statement, roll's own text, so the route takes it.
-const PG_TABLES: &str = "SELECT n.nspname, c.relname, CASE WHEN c.relkind IN ('r', 'p') THEN 'table' WHEN c.relkind = 'v' THEN 'view' WHEN c.relkind = 'm' THEN 'materialized_view' ELSE 'foreign_table' END, CASE WHEN c.relkind = 'v' OR c.reltuples < 0 THEN NULL ELSE c.reltuples::bigint END FROM pg_catalog.pg_class c JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace WHERE c.relkind IN ('r', 'p', 'v', 'm', 'f') AND n.nspname NOT IN ('pg_catalog', 'information_schema') AND pg_catalog.left(n.nspname, 8) NOT IN ('pg_toast', 'pg_temp_') ORDER BY 1, 2 LIMIT 1001";
+/// [`MAX_TABLES`] + 1: those the reader may read (`SELECT` on it, `USAGE` on its schema), as a
+/// MySQL's `information_schema` lists only those, so a foreign key's link to one it can't is plain
+/// text in the browser. One statement, roll's own text, so the route takes it.
+const PG_TABLES: &str = "SELECT n.nspname, c.relname, CASE WHEN c.relkind IN ('r', 'p') THEN 'table' WHEN c.relkind = 'v' THEN 'view' WHEN c.relkind = 'm' THEN 'materialized_view' ELSE 'foreign_table' END, CASE WHEN c.relkind = 'v' OR c.reltuples < 0 THEN NULL ELSE c.reltuples::bigint END FROM pg_catalog.pg_class c JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace WHERE c.relkind IN ('r', 'p', 'v', 'm', 'f') AND n.nspname NOT IN ('pg_catalog', 'information_schema') AND pg_catalog.left(n.nspname, 8) NOT IN ('pg_toast', 'pg_temp_') AND pg_catalog.has_schema_privilege(n.oid, 'USAGE') AND pg_catalog.has_table_privilege(c.oid, 'SELECT') ORDER BY 1, 2 LIMIT 1001";
 const _: () = assert!(MAX_TABLES == 1000 && MAX_COLUMNS == 1000, "PG_TABLES' and pg_columns' LIMIT 1001");
 
 /// A name as a Postgres text constant that holds nothing but hex digits, whatever the session's
@@ -175,26 +177,54 @@ impl Apps {
     }
 
     /// `GET …/template/tables/{table}/columns?source=pg:<ref>&schema=`: `table`'s columns in
-    /// `schema` in their order (`pg_attribute`: not dropped, no system column), read as
-    /// [`Apps::pg_tables`] reads the tables. The names reach Postgres as hex ([`pg_text`]), checked
-    /// as a template's are. Empty for a table that isn't there.
+    /// `schema` in their order (`pg_attribute`: not dropped, no system column), each with its
+    /// `format_type`, whether it's `NOT NULL`, in the primary key, and the column a foreign key on it
+    /// references (`pg_constraint`; the first by name when several do), read as
+    /// [`Apps::pg_tables`] reads the tables: one statement, every operator `pg_catalog`'s. The
+    /// names reach Postgres as hex ([`pg_text`]), checked as a template's are. Empty for a table
+    /// that isn't there.
     pub(crate) async fn pg_columns(self: &Arc<Self>, service: &str, env: &str, r: &str, schema: &str, table: &str, who: &Acting) -> Result<Columns> {
         if !name_ok(table) || !name_ok(schema) {
             return Err(Error::BadRequest(format!("a table's and a schema's names are 1–{MAX_NAME} bytes with no control character")));
         }
         let branch = self.pg_branch(service, env, r).await?;
-        let sql = format!(
-            "SELECT a.attname, CASE WHEN EXISTS (SELECT 1 FROM pg_catalog.pg_index i WHERE i.indrelid = c.oid AND i.indisprimary AND a.attnum OPERATOR(pg_catalog.=) ANY (i.indkey)) THEN 't' ELSE 'f' END FROM pg_catalog.pg_attribute a JOIN pg_catalog.pg_class c ON c.oid = a.attrelid JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace WHERE n.nspname = {} AND c.relname = {} AND a.attnum > 0 AND NOT a.attisdropped ORDER BY a.attnum LIMIT {}",
-            pg_text(schema),
-            pg_text(table),
-            MAX_COLUMNS + 1
-        );
+        let sql = pg_columns_sql(schema, table);
         let read = self.deps.resources.pg_read(who, r, branch.as_deref(), &sql, MAX_COLUMNS + 1, MAX_BYTES).await?;
-        // (name, in the primary key)
-        let cols: Vec<(String, bool)> = read.rows.into_iter().filter_map(|row| Some((row.first()?.clone()?, row.get(1).cloned().flatten().as_deref() == Some("t")))).collect();
+        let cols: Vec<Field> = read
+            .rows
+            .into_iter()
+            .filter_map(|row| {
+                let cell = |i: usize| row.get(i).cloned().flatten();
+                let references = match (cell(5), cell(6)) {
+                    (Some(table), Some(column)) => Some(Reference { database: None, schema: cell(4), table, column }),
+                    _ => None,
+                };
+                Some(Field { name: cell(0)?, ty: cell(1).unwrap_or_default(), nullable: cell(2).as_deref() != Some("f"), primary_key: cell(3).as_deref() == Some("t"), references })
+            })
+            .collect();
         let cut = read.cut || cols.len() > MAX_COLUMNS;
         Ok(crate::template_data::columns_and_key(POSTGRES, cols, cut, None, Vec::new()))
     }
+}
+
+/// [`Apps::pg_columns`]' statement: (name, type, nullable, in the primary key, and the schema,
+/// table and column a foreign key on it references), `t`/`f` for the flags.
+fn pg_columns_sql(schema: &str, table: &str) -> String {
+    let eq = "OPERATOR(pg_catalog.=)";
+    format!(
+        "SELECT a.attname, pg_catalog.format_type(a.atttypid, a.atttypmod), CASE WHEN a.attnotnull THEN 'f' ELSE 't' END, \
+         CASE WHEN EXISTS (SELECT 1 FROM pg_catalog.pg_constraint p WHERE p.conrelid {eq} c.oid AND p.contype {eq} 'p' AND a.attnum {eq} ANY (p.conkey)) THEN 't' ELSE 'f' END, \
+         f.nspname, f.relname, f.attname \
+         FROM pg_catalog.pg_attribute a JOIN pg_catalog.pg_class c ON c.oid {eq} a.attrelid JOIN pg_catalog.pg_namespace n ON n.oid {eq} c.relnamespace \
+         LEFT JOIN LATERAL (SELECT rn.nspname, rc.relname, ra.attname FROM pg_catalog.pg_constraint k \
+         JOIN pg_catalog.pg_class rc ON rc.oid {eq} k.confrelid JOIN pg_catalog.pg_namespace rn ON rn.oid {eq} rc.relnamespace \
+         JOIN pg_catalog.pg_attribute ra ON ra.attrelid {eq} k.confrelid AND ra.attnum {eq} k.confkey[pg_catalog.array_position(k.conkey, a.attnum)] \
+         WHERE k.conrelid {eq} c.oid AND k.contype {eq} 'f' AND a.attnum {eq} ANY (k.conkey) ORDER BY k.conname LIMIT 1) f ON true \
+         WHERE n.nspname {eq} {} AND c.relname {eq} {} AND a.attnum OPERATOR(pg_catalog.>) 0 AND NOT a.attisdropped ORDER BY a.attnum LIMIT {}",
+        pg_text(schema),
+        pg_text(table),
+        MAX_COLUMNS + 1
+    )
 }
 
 /// How many of `rows` fit in `bytes` as JSON writes them: a cell escaped (a quote or a backslash

@@ -9,7 +9,8 @@ import { newKey, subjectHref, subjectTitle, viewerBots, type BotRow, type InboxI
 import { activeTurn, carriesOn, carryOnLine, foldLine, planOf, planProgress, sessionSteps, stateWord, stepsOf, turnGoing } from "@/lib/bot-state";
 import { changedFiles, foldSteps, keptLine, type LogEntry } from "@/lib/bot-worklog";
 import { ago, formatDateTime } from "@/lib/time";
-import { errorText, Failed, Rows, sheet, Tag, useLoad, useWho } from "./app-ui";
+import { Failed, Rows, sheet, Tag, useLoad, useWho } from "./app-ui";
+import { errorText } from "@/lib/error-text";
 import { newer, useBotStream } from "@/lib/bots-live";
 import { activityOf } from "@/lib/bot-activity";
 import { BotAvatar } from "./bot-avatar";
@@ -389,13 +390,13 @@ function TurnBlock({ turn: t, carried, branch, steps, latest, asked, now, handle
           {entries.length > 0 && !latest && (
             <button type="button" onClick={() => setOpen(!open)} aria-expanded={open} className="inline-flex items-center gap-1 text-[12.5px] text-muted hover:text-fg pointer-coarse:min-h-9">
               <ChevronRight className={`size-3.5 transition-transform duration-200 ${open ? "rotate-90" : ""}`} />
-              {foldLine(t, steps.length)}
+              {foldLine(t, steps)}
             </button>
           )}
           {latest && !going && entries.length > 0 && (
             <button type="button" onClick={() => setOpen(!open)} aria-expanded={open} className="inline-flex items-center gap-1 text-[12.5px] text-muted hover:text-fg pointer-coarse:min-h-9">
               <ChevronRight className={`size-3.5 transition-transform duration-200 ${open ? "rotate-90" : ""}`} />
-              {foldLine(t, steps.length)}
+              {foldLine(t, steps)}
             </button>
           )}
           <Collapse open={going || open}>

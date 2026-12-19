@@ -58,3 +58,15 @@ test("set and delete write one key and drop the cache; approval_required is an e
     return true;
   });
 });
+
+test("the home's answer far behind the kept X-Roll-Seq replaces it (its beacon went back); a region's never does", async () => {
+  const minSeqs: (string | null)[] = [];
+  const answers: Record<string, string>[] = [{ "x-roll-seq": "5000" }, { "x-roll-seq": "4990", "x-roll-region": "eu-west-1" }, { "x-roll-seq": "4990" }, { "x-roll-seq": "12" }, {}];
+  const fetch = (async (_url: string | URL | Request, init?: RequestInit) => {
+    minSeqs.push(new Headers(init?.headers).get("x-roll-min-seq"));
+    return new Response(JSON.stringify({ values: {}, problems: [], leases: [], dynamic: [], linked: [] }), { status: 200, headers: answers.shift() });
+  }) as typeof globalThis.fetch;
+  const client = createClient({ api: "http://127.0.0.1", token: "rlt_test", project: "prj_1", fetch, cacheTtlMs: 0 });
+  for (let i = 0; i < 5; i++) await client.values("production", { dynamic: false });
+  assert.deepEqual(minSeqs, [null, "5000", "5000", "5000", "12"], "a region's or a home's a beat or two behind keeps it; the home's far behind replaces it");
+});

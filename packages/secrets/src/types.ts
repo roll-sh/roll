@@ -323,15 +323,15 @@ export type ChangeRequest = {
 export type RevealRequestState = "open" | "approved" | "denied" | "used" | "expired";
 /** What a lasting-access approval is for: one registration that reads an environment as its maker until it's removed. Names and places, never a credential; sent back as a `lasting_approval_required` answer gave it. */
 export type Lasting = {
-  /** `bootstrap` (one more machine of a workload identity) and `promote` (a copy into another environment) are made once; `backup` is the project's schedule. */
-  registration: "sync" | "identity" | "reference" | "hosts" | "export" | "gateway" | "bootstrap" | "backup" | "promote";
-  /** Which one: a sync's kind, an identity's name, a reference's reader, a gateway's name, a key, a folder. */
+  /** `bootstrap` (one more machine of a workload identity) and `promote` (a copy into another environment) are made once; `backup` is the project's schedule; `preview` is one of roll previews' rules its trusted previews read by (`secrets.allow_production`); `value-reference` (a value's `${env.KEY}`) and `import` (a folder's import) let another environment's readers read it; `base` (a trusted ephemeral environment on it) lets that one's readers read all of it. */
+  registration: "sync" | "identity" | "reference" | "hosts" | "export" | "gateway" | "bootstrap" | "backup" | "promote" | "preview" | "value-reference" | "import" | "base";
+  /** Which one: a sync's kind, an identity's name, a reference's reader, a gateway's name, a key, a folder, roll previews' rule (`secrets.base`, `env: KEY`), the key that references it (value-reference), the folder that imports it (import, `<environment>:<folder>`), the ephemeral environment (base). */
   name: string;
   environment: string;
   /** The folders it reads. */
   paths: string[];
   keys?: string[];
-  /** Where the values go, or what it may do. */
+  /** Where the values go, or what it may do (value-reference and import: the folder whose readers read it, `<environment>:<folder>`; base: the ephemeral environment). */
   to: string;
   /** Who may log in as it: an identity's, a bootstrap token's. */
   trust?: LastingTrust;
@@ -381,7 +381,7 @@ export type RevealRequest = {
 export type NewRevealRequest = { path?: string; keys?: string[]; reason: string } | { kind: "lasting"; lasting: Lasting; reason: string };
 /** One registration that reads an environment as a person (`GET …/environments/{env}/lasting-access`, docs/secrets.md "Reviewing lasting access"): names and hosts, never a value or a credential. */
 export type LastingAccess = {
-  /** Which one: a sync's, an identity's or a gateway's id; the key's secret id (hosts); `<project>:<folder>` (export). */
+  /** Which one: a sync's, an identity's or a gateway's id; the key's secret id (hosts); `<project>:<folder>` (export); roll previews' rule (preview); `lnk_…` (value-reference, import, base). */
   id: string;
   /** What it is, as a lasting request names it. */
   lasting: Lasting;
@@ -389,13 +389,15 @@ export type LastingAccess = {
   what: string;
   /** Who made it: `usr_…` or a token of theirs (`token:<id>`). */
   maker: string;
-  /** The person (`usr_…`) it reads as. */
+  /** The person (`usr_…`) it reads as; empty for a reference or an import no person wrote. */
   person: string;
   made_at: number;
   /** The lasting approval (a reveal request's id) it was made under; absent: made before approved reveals were turned on here, or while they were off. */
   approval?: string;
   /** It reads now: a paused sync or a disabled identity doesn't. */
   active: boolean;
+  /** Why it can't be shown in full: a sync whose sealed URLs don't open (its target by host only, and no `lasting.bound`). */
+  problem?: string;
 };
 /** Something that stops working when an environment goes: a value elsewhere in the project that references it (`key`), or a folder here or in another project (`project`) that imports from it. Names only. */
 /** What stops working when an environment goes: a key referencing it, a folder importing it, a roll apps service or agents sandbox reading it, a sync of it, or an identity or token whose scope names it.

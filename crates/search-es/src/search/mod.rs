@@ -126,6 +126,12 @@ impl Target {
         query::Reader::of(self.security.clone())
     }
 
+    /// Whether the reader's role masks fields of the target's index (OpenSearch Security):
+    /// asked without building the reader's field table.
+    pub fn masks_fields(&self) -> bool {
+        self.security.as_ref().and_then(|s| s.fields(crate::xpack::security::dls::READ, &self.idx.name)).is_some_and(|f| f.has_masks())
+    }
+
     /// The fields the target's reader sees: under field level security, the fields it may not
     /// read are unmapped (queries, aggregations, sorts and `fields` don't find them).
     pub fn table(&self) -> Arc<crate::engine::fields::FieldTable> {
@@ -219,6 +225,38 @@ fn list(s: &str) -> Vec<String> {
 }
 
 /// Assembles the request from the body and URL parameters (`RestSearchAction.parseSearchRequest`).
+/// `suggest_field`, with `suggest_text` (else `q`), `suggest_mode` and `suggest_size`: one term
+/// suggestion named after the field, in place of the body's suggesters
+/// (`RestSearchAction.parseSearchSource`). Without `suggest_mode` Elasticsearch 9.5.5 fails on
+/// the null it resolves (a 500), and so does this; the others without `suggest_field` are
+/// refused by name, in this order.
+fn url_suggestion(ctx: &Ctx) -> EsResult<Option<Map>> {
+    let Some(field) = ctx.query("suggest_field") else {
+        let alone: Vec<&str> = ["suggest_text", "suggest_size", "suggest_mode"].into_iter().filter(|p| ctx.has_query(p)).collect();
+        if alone.is_empty() || crate::opensearch::active() {
+            return Ok(None);
+        }
+        return Err(EsError::illegal_argument(format!("request [{}] contains parameters [{}] but missing 'suggest_field' parameter.", ctx.path, alone.join(", "))));
+    };
+    if crate::opensearch::active() {
+        return Ok(None);
+    }
+    let size = ctx.int_param("suggest_size", 5)?;
+    let mode = match ctx.query("suggest_mode") {
+        None => return Err(EsError::java(500, "null_pointer_exception", "Input string is null")),
+        Some(m) => match m.to_uppercase().as_str() {
+            "MISSING" | "POPULAR" | "ALWAYS" => m.to_lowercase(),
+            other => return Err(EsError::illegal_argument(format!("No enum constant org.elasticsearch.search.suggest.term.TermSuggestionBuilder.SuggestMode.{other}"))),
+        },
+    };
+    let mut suggestion = Map::new();
+    if let Some(text) = ctx.query("suggest_text").or(ctx.query("q")) {
+        suggestion.insert("text".into(), Value::from(text));
+    }
+    suggestion.insert("term".into(), obj! { "field" => field, "size" => size, "suggest_mode" => mode });
+    Ok(Some(Map::from_iter([(field.to_string(), Value::Obj(suggestion))])))
+}
+
 pub fn parse_request(ctx: &Ctx, body: Option<&Value>, raw: Option<&[u8]>) -> EsResult<SearchRequest> {
     let mut source = match body {
         Some(v @ Value::Obj(_)) => SearchSource::parse(v, raw)?,
@@ -255,6 +293,9 @@ pub fn parse_request(ctx: &Ctx, body: Option<&Value>, raw: Option<&[u8]>) -> EsR
     }
     if ctx.has_query("size") {
         source.size = Some(ctx.int_param("size", 10)? as i32);
+    }
+    if let Some(suggest) = url_suggestion(ctx)? {
+        source.suggest = Some(suggest);
     }
     if let Some(s) = ctx.query("sort") {
         source.sort.clear();
@@ -2364,13 +2405,26 @@ fn collapse_field(qctx: &QueryCtx, name: &str) -> EsResult<search_index::collect
             format!("collapse is not supported for the field [{name}] of the type [{ty}]")
         })
     };
-    let Some(f) = qctx.field(name) else {
-        // Metadata fields have a type, just not a collapsible one.
-        const BOTH: &[&str] = &["_id", "_index", "_seq_no", "_version", "_routing", "_ignored", "_source", "_doc_count", "_field_names", "_nested_path", "_data_stream_timestamp"];
-        if BOTH.contains(&name) || (!os && matches!(name, "_tier" | "_index_mode")) {
-            return Err(unsupported(name, name));
+    // A field the reader may not see (field level security) is mapped and no document has a
+    // value of it, as Elasticsearch's reader over the index answers: the hits collapse into
+    // the one group of no value. (`NO_VALUES`: a field number no segment has.)
+    const NO_VALUES: u32 = u32::MAX;
+    let (f, number) = match qctx.field(name) {
+        Some(f) => {
+            let number = f.number;
+            (f, number)
         }
-        return Err(EsError::illegal_argument(format!("no mapping found for `{name}` in order to collapse on")));
+        None => match qctx.table.hidden(name) {
+            Some(hidden) => (hidden.clone(), NO_VALUES),
+            None => {
+                // Metadata fields have a type, just not a collapsible one.
+                const BOTH: &[&str] = &["_id", "_index", "_seq_no", "_version", "_routing", "_ignored", "_source", "_doc_count", "_field_names", "_nested_path", "_data_stream_timestamp"];
+                if BOTH.contains(&name) || (!os && matches!(name, "_tier" | "_index_mode")) {
+                    return Err(unsupported(name, name));
+                }
+                return Err(EsError::illegal_argument(format!("no mapping found for `{name}` in order to collapse on")));
+            }
+        },
     };
     let field = match f.kind {
         _ if f.flattened_key.is_some() && !os => {
@@ -2379,9 +2433,9 @@ fn collapse_field(qctx: &QueryCtx, name: &str) -> EsResult<search_index::collect
             let root = name.strip_suffix(key).and_then(|r| r.strip_suffix('.')).unwrap_or(name);
             return Err(unsupported(&format!("{root}._keyed"), &f.ty));
         }
-        Kind::Keyword => search_index::collector::collapse::CollapseField::Keyword(f.number),
+        Kind::Keyword => search_index::collector::collapse::CollapseField::Keyword(number),
         Kind::Long | Kind::Integer | Kind::Short | Kind::Byte | Kind::UnsignedLong | Kind::Double | Kind::Float | Kind::HalfFloat | Kind::TokenCount => {
-            search_index::collector::collapse::CollapseField::Numeric(f.number)
+            search_index::collector::collapse::CollapseField::Numeric(number)
         }
         _ => return Err(unsupported(name, &f.ty)),
     };
@@ -2785,7 +2839,7 @@ fn execute_targets(cluster: &Cluster, req: &SearchRequest, targets: &[Target]) -
     let agg_req = match &src.aggs {
         Some(a) => {
             // Aggregations over runtime fields run their scripts.
-            let any_runtime = src.runtime_mappings.is_some() || targets.iter().any(|t| !t.idx.mapping.runtime.is_empty());
+            let any_runtime = src.runtime_mappings.is_some() || targets.iter().any(|t| !t.idx.mapping.runtime.is_empty() || t.masks_fields());
             if any_runtime {
                 let orig = a;
                 let mut a = a.clone();
@@ -2798,7 +2852,10 @@ fn execute_targets(cluster: &Cluster, req: &SearchRequest, targets: &[Target]) -
                     if !requested && targets.iter().all(|t| t.table().get(name).is_some() && !runtime_in(t)) {
                         return None;
                     }
-                    let mut d = targets.iter().find_map(|t| runtime::definition(&t.idx.mapping, src.runtime_mappings.as_ref(), name))?;
+                    // A masked keyword field (OpenSearch Security) is aggregated as a field
+                    // without a script: over the hashes `_source` prints.
+                    let masked = || targets.iter().any(|t| t.table().mask_spec(name).is_some_and(|m| m.keyword)).then(|| obj! { "type" => "keyword" });
+                    let mut d = targets.iter().find_map(|t| runtime::definition(&t.idx.mapping, src.runtime_mappings.as_ref(), name)).or_else(masked)?;
                     if requested && let Value::Obj(m) = &mut d {
                         m.insert(runtime::REQUEST_MARKER.into(), Value::Bool(true));
                     }
@@ -3437,7 +3494,7 @@ fn render_hit(cluster: &Cluster, st: &ClusterState, req: &SearchRequest, t: &Tar
     }
     let score = if h.sort.is_empty() || src.track_scores || src.sort.iter().any(|s| matches!(s, Sort::Score { .. })) { Some(h.score) } else { None };
     hits::render_doc_stored(&table, Some(&t.idx), &r.searcher, h.doc, &stored, opts, &mut m, score, req.now_ms)?;
-    if (!src.fields.is_empty() || !src.docvalue_fields.is_empty()) && (src.runtime_mappings.is_some() || !t.idx.mapping.runtime.is_empty() || (!src.fields.is_empty() && index_time::has_scripts(&t.idx.mapping))) {
+    if (!src.fields.is_empty() || !src.docvalue_fields.is_empty()) && (src.runtime_mappings.is_some() || !t.idx.mapping.runtime.is_empty() || table.masks_fields() || (!src.fields.is_empty() && index_time::has_scripts(&t.idx.mapping))) {
         runtime_fields_of_hit(cluster, st, src, t, &table, &r.searcher, h.doc, &mut m)?;
     }
     if !src.script_fields.is_empty() {
@@ -3696,7 +3753,7 @@ fn complete_top_hit(cluster: &Cluster, st: &ClusterState, req: &SearchRequest, t
     let table = t.table();
     let src = &req.source;
     let nested = m.contains_key("_nested");
-    if !nested && mk.get("parent_fields").is_some() && !src.fields.is_empty() && (src.runtime_mappings.is_some() || !t.idx.mapping.runtime.is_empty() || index_time::has_scripts(&t.idx.mapping)) {
+    if !nested && mk.get("parent_fields").is_some() && !src.fields.is_empty() && (src.runtime_mappings.is_some() || !t.idx.mapping.runtime.is_empty() || table.masks_fields() || index_time::has_scripts(&t.idx.mapping)) {
         runtime_fields_of_hit(cluster, st, src, t, &table, &r.searcher, doc, m)?;
     }
     if let Some(Value::Obj(spec)) = mk.get("script_fields") {

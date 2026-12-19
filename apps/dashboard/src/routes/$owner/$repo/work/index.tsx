@@ -1,8 +1,8 @@
 import { createFileRoute } from "@tanstack/react-router";
-import { Bot } from "lucide-react";
+import { Bot, Milestone } from "lucide-react";
 import { SourceBadge } from "@/components/code/shared";
 import { Link } from "@/components/link";
-import { changeHref } from "@/components/repo/paths";
+import { changeHref, milestonesHref } from "@/components/repo/paths";
 import { TableSkeleton } from "@/components/repo/table-skeleton";
 import type { WorkItem } from "@/lib/code-api";
 import { repoHead } from "@/lib/code-meta";
@@ -94,9 +94,9 @@ function WorkList() {
             </Link>
           );
         })}
-        <p className="ml-auto text-[12px] text-subtle">
-          Agents claim issues with <span className="font-mono">POST …/work/claim</span>.
-        </p>
+        <Link href={milestonesHref(repo)} className="ml-auto inline-flex items-center gap-1.5 rounded-lg px-2.5 py-1 text-muted transition hover:text-fg">
+          <Milestone className="size-3.5" strokeWidth={1.5} /> Milestones
+        </Link>
       </nav>
       <form method="get" role="search" className="flex items-center gap-2">
         {tab !== "active" && <input type="hidden" name="state" value={tab} />}
@@ -106,7 +106,7 @@ function WorkList() {
           key={q ?? ""}
           placeholder="Search, or author: assignee: label:"
           aria-label="Search issues"
-          title="Words search titles. Narrow with author:name, assignee:name, no:assignee or label:name (quote one with spaces); @me is you."
+          title="Words search titles. Narrow with author:name, assignee:name, no:assignee, milestone:number, no:milestone or label:name (quote one with spaces); @me is you."
           spellCheck={false}
           className={`${input} w-full max-w-sm`}
         />
@@ -136,7 +136,13 @@ function WorkList() {
                         <Link href={`/${repo}/work/${w.number}`} className="min-w-0 outline-none hover:underline focus-visible:underline">
                           {w.title}
                         </Link>
-                        {w.labels.map((l) => (
+                        {w.labels.map((l) =>
+                          // A label with a `"` can't be written as a filter: it stays a chip.
+                          l.includes('"') ? (
+                            <span key={l} className="rounded-full border border-line px-2 py-px text-[11px] font-normal text-muted">
+                              {l}
+                            </span>
+                          ) : (
                           <Link
                             key={l}
                             href={`?${new URLSearchParams({ ...(tab === "active" ? {} : { state: tab }), q: `label:${/\s/.test(l) ? `"${l}"` : l}` })}`}
@@ -145,7 +151,8 @@ function WorkList() {
                           >
                             {l}
                           </Link>
-                        ))}
+                          ),
+                        )}
                         {!!w.blocked && w.state !== "done" && w.state !== "closed" && (
                           <span
                             title={w.blocked === 1 ? "Waits on an issue that isn't done" : `Waits on ${w.blocked} issues that aren't done`}

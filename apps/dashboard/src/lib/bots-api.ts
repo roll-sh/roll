@@ -63,6 +63,17 @@ export interface BotAccess {
   level: "read" | "write";
 }
 
+/** An explicit list, including [], always switches off automatic access to new repositories. */
+export type BotAccessInput = { mode: "full" } | BotAccess[];
+export interface BotAccessSettings {
+  mode: "full" | "selected";
+  manage: boolean;
+  repos: BotAccess[];
+  /** Choices for an admin editing a selection. With Full access the list above covers them. */
+  available: BotAccess[];
+  selection_limit: number;
+}
+
 export interface Bot {
   id: string;
   owner: string;
@@ -76,6 +87,7 @@ export interface Bot {
   can_lead: boolean;
   personal: boolean;
   owner_user: string | null;
+  access_mode: BotAccessSettings["mode"];
   provider: string;
   model: string | null;
   effort: string | null;
@@ -87,6 +99,8 @@ export interface Bot {
   allow: string[];
   fix_checks: boolean;
   budget: BotBudget;
+  /** It may use its owner's GitHub connection to find and import repositories (§4.6; default on). */
+  github_signin: boolean;
   instructions_rev: number;
   busy: number;
   display: DisplayState;
@@ -192,10 +206,12 @@ export interface BotCreate {
   teammates?: Teammates;
   home: HomeInput;
   instructions: string;
-  access: BotAccess[];
+  access?: BotAccessInput;
   budget?: Partial<BotBudget>;
   /** A lead of the owner it reports to. */
   reports_to?: string | null;
+  /** Default on (§4.5). */
+  github_signin?: boolean;
 }
 export interface BotPatch {
   handle?: string;
@@ -214,6 +230,8 @@ export interface BotPatch {
   allow?: string[];
   fix_checks?: boolean;
   budget?: Partial<BotBudget>;
+  /** The person's or an admin's switch, never a bot's (§4.5). */
+  github_signin?: boolean;
   /** A lead of the owner; 400 when it names no lead, `cycle` when that lead reports (through its leads) to this bot, `too_deep` past 8 leads up. */
   reports_to?: string | null;
   platform?: BotPlatformInput;
@@ -228,6 +246,8 @@ export type BotActionKind =
   | "bot.created" | "self.updated" | "bot.updated" | "bot.paused" | "bot.resumed" | "routine.created" | "routine.updated" | "routine.removed"
   /** A repo the turn made in its space (§4.5): not undoable here. */
   | "repo.created"
+  /** A GitHub repository imported on the person's yes (§4.6): `target` is the new repo (`repo_…`); not undoable. */
+  | "repo.imported"
   /** The turn's person's own profile (§7.9): only that person undoes these, never an admin. */
   | "profile.saved" | "profile.forgotten"
   /** What it made on roll's platform (§5.14). */
@@ -244,6 +264,15 @@ export interface BotAction {
   undoable: boolean;
   /** `resource.created`: its card on its project's canvas (`/dashboard/projects/{id}?resource={kind}:{id}`); null when it's in none. */
   link?: string | null;
+  /** `repo.imported`: the repo's import, live over the agents stream (§4.6). */
+  import?: RepoImport | null;
+}
+/** A repo's import as a bot's card and receipt show it, live: importing, then done or error (with why). */
+export interface RepoImport {
+  state: "importing" | "done" | "error";
+  commits: number;
+  total: number | null;
+  error: string | null;
 }
 
 /**
@@ -473,8 +502,31 @@ export interface PlatformAsk {
   product: string;
   action: string;
   resource: string | null;
+  /** The turn holds outside text (the flow guard asked, or it read an outsider's words): the card says so, since its words may be a stranger's. */
+  outside: boolean;
 }
 export type RequestKind = "question" | "approval" | "plan" | "approve_run" | "access" | "credential" | "review_ready" | "blocked";
+/**
+ * A bot's GitHub import (docs/code/bots.md §4.6, §8.7), through its owner's one GitHub connection:
+ * kind `approval`, Import / Decline imports and gives the bot access on one yes, with the
+ * visibility shown; `answer.github` is what happened. Only the card's person answers it, in their
+ * own signed-in session. There's no connect card: an owner with no connection shows its one ask
+ * (`OwnerGithub.waiting`) to its admins.
+ */
+export interface GithubCard {
+  action: "import";
+  reason: null;
+  /** The person the bot asked. */
+  owner: string;
+  /** The GitHub repository, "owner/name". */
+  repo: string | null;
+  /** The roll owner it's imported into. */
+  into?: string | null;
+  name?: string;
+  level?: "read" | "write";
+  /** An import's visibility, as the yes will make it: show it on the card. */
+  visibility?: "private" | "public";
+}
 export interface BotRequest {
   id: string;
   session: string;
@@ -503,6 +555,8 @@ export interface BotRequest {
   profile_secret?: ProfileSecretRequest | null;
   /** A bot's write to the person's profile, pending until they answer `confirm` (or `decline`). */
   profile_confirm?: { entry: string; kind: "preference" | "note"; by: string } | null;
+  /** A bot's GitHub import (§4.6); null for every other request. */
+  github: GithubCard | null;
   title: string;
   body: string;
   /** None: the answer is words. */
@@ -517,6 +571,8 @@ export interface BotRequest {
     sandbox?: { id?: string; status?: string; error?: string | null; image_pending?: boolean } | null;
     /** A placement card's outcome: what was made (`{repo: "owner/name"}`), or why nothing was. */
     place?: { made: { repo?: string } | null } | { error: string; code: string | null } | null;
+    /** An import's outcome (§4.6). */
+    github?: { repo: string; level: "read" | "write"; import?: RepoImport | null } | { error: string; code?: string | null };
   } | null;
   answered_by: string | null;
   deadline: number | null;
@@ -560,8 +616,11 @@ export interface Space {
 export interface Profile {
   /** Loaded into every turn they're the principal of (their own bots always; others' while `other_bots`). */
   preferences: ProfileEntry[];
-  /** Read by a bot only in their own chat with it. */
+  /** Read by a bot only in their own chat with it, and only a bot that reads their preferences. */
   notes: ProfileEntry[];
+  /** Forgotten in the last week (by them or a bot): `restoreProfileEntry` brings one back. */
+  forgotten: (ProfileEntry & { forgotten_at: number })[];
+  /** Whether bots that aren't theirs (an org's) read their preferences and notes in their chats. */
   other_bots: boolean;
   /** Their profile's roll secrets project (made on a bot's first secret card), or null. */
   secrets: { project: string; environment: string } | null;
@@ -591,8 +650,9 @@ export interface BotProfileRead {
   in_chat: boolean;
   preferences: ProfileEntry[];
   preferences_off: boolean;
-  /** Null outside the person's own chat. */
+  /** Null outside the person's own chat; empty (`notes_off`) when it doesn't read their profile. */
   notes: ProfileEntry[] | null;
+  notes_off: boolean;
 }
 /** One of its options, or words alone (a request with options takes words too). */
 export interface RequestAnswer {
@@ -878,7 +938,9 @@ export interface Digest {
  * the home's mirror, so it's gone when the mirror forgets the run. Verbs come from `kind`
  * (`bot-state.ts`), never from the server, so present and past tense always agree.
  */
-export type StepKind = "read" | "search" | "edit" | "command" | "test" | "push" | "comment" | "review" | "web" | "roll" | "other";
+export type StepKind = "read" | "search" | "edit" | "command" | "test" | "push" | "comment" | "review" | "web" | "roll" | "other" | NoteKind;
+/** A work log's notes (never `SessionLive.step`): what it thought and what it said between steps, their first lines. */
+export type NoteKind = "think" | "said";
 export interface LiveStep {
   id: string;
   kind: StepKind;
@@ -1054,6 +1116,10 @@ export interface ScheduledAsk {
   created_by: string;
   created_at: number;
   updated_at: number;
+  /** The flow guard's marks it keeps for good, because a token that had read outside text or
+   * private data made or changed it (docs/mcp.md, "Hand-offs carry the marks"): each run starts
+   * with them. Saving it in the person's session clears them. Null when it keeps none. */
+  flow_marks?: { untrusted: string | null; private: string | null; why: string } | null;
 }
 /**
  * `default_branch_moved`: the repo's default branch moved since the last run; `open_changes`: it has
@@ -1223,8 +1289,8 @@ export function createBotsApi(base: string, token?: string | (() => string | und
     editMemory: (owner: string, handle: string, id: string, text: string) => send<MemoryEntry>("PATCH", `${botBase(owner, handle)}/memory/${e(id)}`, { text }),
     forget: (owner: string, handle: string, id: string) => send<null>("DELETE", `${botBase(owner, handle)}/memory/${e(id)}`),
     confirmMemory: (owner: string, handle: string, id: string, ownerWide: boolean) => send<MemoryEntry>("POST", `${botBase(owner, handle)}/memory/${e(id)}/confirm`, { owner_wide: ownerWide }),
-    access: (owner: string, handle: string) => get<BotAccess[]>(`${botBase(owner, handle)}/access`),
-    setAccess: (owner: string, handle: string, access: BotAccess[]) => send<BotAccess[]>("PUT", `${botBase(owner, handle)}/access`, access),
+    access: (owner: string, handle: string) => get<BotAccessSettings>(`${botBase(owner, handle)}/access?view=settings`),
+    setAccess: (owner: string, handle: string, access: BotAccessInput) => send<BotAccess[]>("PUT", `${botBase(owner, handle)}/access`, access),
     usage: (owner: string, handle: string, month?: string) => get<BotUsage>(`${botBase(owner, handle)}/usage${month ? `?month=${e(month)}` : ""}`),
     audit: (owner: string, handle: string, before?: number) => get<AuditEntry[]>(`${botBase(owner, handle)}/audit${before ? `?before=${before}` : ""}`),
     /** Its work: sessions on changes and issues, newest first (a chat is never here). */
@@ -1260,7 +1326,10 @@ export function createBotsApi(base: string, token?: string | (() => string | und
     profile: () => get<Profile>("/v1/code/me/profile"),
     addProfileEntry: (kind: ProfileEntry["kind"], text: string) => send<ProfileEntry>("POST", "/v1/code/me/profile", { kind, text }),
     editProfileEntry: (id: string, text: string) => send<ProfileEntry>("PATCH", `/v1/code/me/profile/${e(id)}`, { text }),
+    /** Kept a week in `Profile.forgotten`, restorable. */
     forgetProfileEntry: (id: string) => send<null>("DELETE", `/v1/code/me/profile/${e(id)}`),
+    /** Back as it was, within the week (session only). */
+    restoreProfileEntry: (id: string) => send<ProfileEntry>("POST", `/v1/code/me/profile/${e(id)}/restore`, {}),
     /** Keep what a bot wrote for them (session only): it loads from now on. */
     confirmProfileEntry: (id: string) => send<ProfileEntry>("POST", `/v1/code/me/profile/${e(id)}/confirm`, {}),
     setProfileSettings: (settings: { other_bots: boolean }) => send<Profile>("PUT", "/v1/code/me/profile/settings", settings),

@@ -129,7 +129,7 @@ fn outside_now(code: &Code, r: &RepoRow, author: &str) -> bool {
     let writes = || -> Result<bool> {
         if author.starts_with("bot_") {
             let Some(b) = super::bot_by_id(code.db.sql(), author)? else { return Ok(false) };
-            return Ok(code.bot_caller_with(b, None, None)?.repos.get(&r.id).is_some_and(|p| *p >= RepoPermission::Write));
+            return Ok(code.bot_caller_with(b, None, None)?.permission_on(r) >= Some(RepoPermission::Write));
         }
         Ok(code.person_caller(author)?.is_some_and(|c| Code::writes(&c, r)))
     };
@@ -243,12 +243,8 @@ fn summoner(code: &Code, caller: &Caller, author: &Author, bot: &BotRow, r: &Rep
             }
         }
     };
-    // A member's own bot in an org that doesn't take them (§3.1, `personal_bots`): no ack.
-    if bot.personal() && r.owner_id != bot.owner_id && !super::credential::owner_settings(code.db.sql(), &r.owner_id)?.personal_bots {
-        return Ok(None);
-    }
     let rights = code.bot_caller_with(bot.clone(), None, Some(principal.clone()))?;
-    Ok(rights.repos.contains_key(&r.id).then_some((principal, attended)))
+    Ok(rights.permission_on(r).map(|_| (principal, attended)))
 }
 
 /// The bots a comment's mentions summon, each once.
@@ -373,13 +369,18 @@ async fn post(code: &Code, caller: &Caller, kind: &'static str, id: &str, b: &Va
                     |r| Ok((r.get(0)?, r.get(1)?)),
                 )
                 .optional()?;
+            // Only the same person's words steer it (§5.14): another admin's is a turn of its own.
+            let steering = match steering {
+                Some((turn, steers)) if crate::mcp_flow::person_row(c, &turn)? == crate::mcp_flow::asking_person() && crate::mcp_flow::within_row(c, &turn)? == crate::mcp_flow::asking_within() => Some((turn, steers)),
+                _ => None,
+            };
             if let Some((turn, steers)) = steering {
                 let mut list: Vec<Value> = steers.as_deref().and_then(|s| serde_json::from_str(s).ok()).unwrap_or_default();
                 if !list.iter().any(|s| s["key"] == turn_key.as_str()) {
                     list.push(json!({ "text": text, "by": author_id, "at": t, "key": turn_key }));
                     c.execute("UPDATE bot_turns SET steers = ? WHERE id = ?", params![Value::Array(list).to_string(), turn])?;
                 }
-                crate::mcp_flow::hand(c, &turn)?;
+                crate::mcp_flow::hand_marks(c, &turn)?;
                 let payload = json!({ "session": session, "turn": turn, "comment": comment_id });
                 c.wake("roll_automations");
                 c.execute(
@@ -799,6 +800,20 @@ pub struct Asked {
 }
 
 impl Code {
+    /// Whether signed-in `person` may write `change`'s repo now, as [`Code::ask_bot_on_change`]
+    /// asks of its asker: for another product that writes into roll code on a person's session
+    /// (roll previews' resolved note, a review on the change; its note made a work item), so it
+    /// asks roll code's rule, never one of its own. A change they can't read (or that's gone) is
+    /// a no.
+    pub fn person_writes_change(&self, person: &roll_auth::SignedIn, change: &str) -> Result<bool> {
+        let caller = self.session_caller(person)?;
+        match self.readable_change(&caller, change) {
+            Ok((r, _)) => Ok(Code::writes(&caller, &r)),
+            Err(Error::NotFound(_)) => Ok(false),
+            Err(e) => Err(e),
+        }
+    }
+
     /// The bots `asker` may ask on `change`, as the mention list's rows (`GET …/mentionable`,
     /// the same rule: [`summoner`]). None for someone who can't write the change's repo, as their
     /// mention would summon none.

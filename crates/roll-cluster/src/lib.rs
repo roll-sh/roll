@@ -117,7 +117,10 @@
 //! `x-roll-code-hop`, `x-roll-code-client` and, when the request has a [`Decided`] extension (the
 //! access decision a node made for a grant), `x-roll-code-decided`; an [`Acting`] one (the grant
 //! roll's own work acts for), `x-roll-code-acting`; a [`Mark`] one (which of roll's own
-//! in-process callers made it), `x-roll-code-mark`. Bodies with a known length up to
+//! in-process callers made it), `x-roll-code-mark`; and, when it came through roll's MCP server
+//! (`roll_auth::mcp::hop_mark`: a person's session's call too), `x-roll-code-mcp`, which
+//! [`accept_forwarded`] and [`require_signed`] turn back into its mark on the owner
+//! (`roll_auth::mcp::from_hop`). Bodies with a known length up to
 //! `forward_buffer` (4 MiB) are buffered so the forward can be retried once, after routing
 //! again, on a connection error or on an Unavailable answer (a 503 carrying
 //! `x-roll-code-unavailable`, from [`unavailable`]); bigger or unsized bodies stream with one

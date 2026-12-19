@@ -530,7 +530,8 @@ fn render_vector(name: &str, tv: &FieldTermVector, positions: bool, offsets: boo
                     Value::Obj(km)
                 })
                 .collect();
-            if !toks.is_empty() {
+            // Nothing asked for that the vector holds: no `tokens` at all.
+            if toks.iter().any(|t| t.as_object().is_some_and(|m| !m.is_empty())) {
                 tm.insert("tokens".into(), Value::Arr(toks));
             }
         }
@@ -568,16 +569,20 @@ fn termvectors_one(ctx: &Ctx, index: &str, id: Option<&str>, doc: Option<&Value>
         None => None,
     };
     // Statistics are the shard's, over every document: how many hold a term the caller types
-    // (an artificial document's too), and `filter` keeps and scores terms by them. A reader
-    // some documents are hidden from gets none (Elasticsearch answers the shard's under
-    // document level security); `field_statistics` is off by default for it.
-    if hidden.is_some() {
+    // (an artificial document's too), and `filter` keeps and scores terms by them. Under a
+    // role query Elasticsearch 9.5.5 and OpenSearch Security 3.9.0 answer them all the same,
+    // the documents hidden from the reader counted, and so do both dialects here. A reader a
+    // rule of roll's own hides documents from (an alias's filter, a browser or derived key)
+    // gets none.
+    let as_reference = !security.as_ref().is_some_and(|s| s.own_rule_hides(restricted_as, &idx.name));
+    let counted = hidden.is_none() || as_reference;
+    if !counted {
         let asked = [("term_statistics", term_stats), ("field_statistics", flag("field_statistics", false)), ("filter", opts.contains_key("filter"))];
         if let Some((name, _)) = asked.iter().find(|(_, on)| *on) {
             return Err(EsError::security(400, format!("[{name}] isn't supported if some of the index's documents are hidden from the caller (document level security, or a filtered alias it reads the index through): its numbers count every document")));
         }
     }
-    let field_stats = hidden.is_none() && flag("field_statistics", true);
+    let field_stats = counted && flag("field_statistics", true);
     // Under field level security the fields the reader may not see have no vectors.
     let table = match security.as_ref().and_then(|s| s.fields(restricted_as, &idx.name)) {
         Some(f) => std::sync::Arc::new(engine.table().restricted(&f)),
@@ -686,6 +691,42 @@ fn termvectors_one(ctx: &Ctx, index: &str, id: Option<&str>, doc: Option<&Value>
         let ftv = searcher.with_stats(f.number, vector, term_stats, field_stats);
         let (k, v) = render_vector(&name, &ftv, positions, offsets, payloads, scores.as_deref(), field_stats);
         out.insert(k, v);
+    }
+    // A masked field (OpenSearch Security) that the request names: the vector of what
+    // `_source` prints for it, the hash, analyzed as the field analyzes. Never the vectors the
+    // document stored (OpenSearch 3.9.0 answers a masked text field's stored terms in clear),
+    // no statistics, and nothing for a document the request brings.
+    if doc.is_none()
+        && let Some(src) = &source
+    {
+        let named: Vec<String> = match opts.get("fields") {
+            Some(Value::Arr(a)) => a.iter().map(Value::to_es_string).collect(),
+            Some(Value::Str(s)) => s.split(',').map(|p| p.trim().to_string()).collect(),
+            _ => Vec::new(),
+        };
+        let masked = table.masked_names();
+        // (Only then are the keys sorted: an answer without a masked vector keeps its order.)
+        let mut added = false;
+        for name in masked.iter().filter(|n| named.iter().any(|p| if p.contains('*') { crate::xcontent::filter::glob_match(p, n) } else { p == *n })) {
+            let (Some(spec), Some(f)) = (table.mask_spec(name), table.masked_base(name)) else { continue };
+            let vals = spec.values(src);
+            if vals.is_empty() {
+                continue;
+            }
+            let vector = computed_vector(f, &vals, positions, offsets);
+            if vector.terms.is_empty() {
+                continue;
+            }
+            // (`NO_TERMS`: a field number no segment has, so no statistic is the index's.)
+            const NO_TERMS: u32 = u32::MAX;
+            let ftv = searcher.with_stats(NO_TERMS, vector, false, false);
+            let (k, v) = render_vector(name, &ftv, positions, offsets, payloads, None, field_stats);
+            out.insert(k, v);
+            added = true;
+        }
+        if added {
+            out.sort_keys();
+        }
     }
     m.insert("term_vectors".into(), Value::Obj(out));
     shard.counters.field_usage.lock().record(&usage.used);

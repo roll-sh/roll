@@ -51,9 +51,11 @@ pub(crate) fn asker(code: &Code, caller: &Caller, bot: &BotRow) -> Result<Asker>
     }
     match caller {
         Caller::Owner { id, .. } if code.db.owner_by_id(id)?.is_some_and(|o| o.kind == OwnerKind::User) => Ok(Asker { by: id.clone(), principal: id.clone(), attended: true }),
-        // The operator (an open daemon): as whoever made the bot.
+        // A signed-in admin with a roll code owner asks as that person: their own chat, within
+        // their own person's rights. The operator (its own token, a scoped one, an admin with no
+        // owner): the operator's chat. Never the bot's maker's (docs/code/bots.md §5.14).
         Caller::Admin => {
-            let p = bot.owner_user.clone().unwrap_or_else(|| bot.created_by.clone());
+            let p = super::acting_person(caller).unwrap_or_else(|| super::OPERATOR.into());
             Ok(Asker { by: p.clone(), principal: p, attended: true })
         }
         Caller::Anonymous => Err(Error::Unauthorized),
@@ -79,7 +81,7 @@ fn subject_for(code: &Code, caller: &Caller, bot: &BotRow, a: &Asker, v: Option<
     if !Code::writes(caller, &r) {
         return Err(cannot_summon(format!("Asking @{} on {} takes write access to it.", bot.handle, r.full_name())));
     }
-    if !rights.repos.contains_key(&r.id) {
+    if rights.permission_on(&r).is_none() {
         return Err(cannot_summon(format!("@{} has no access to {}.", bot.handle, r.full_name())));
     }
     Ok((kind.to_string(), sid, r))
@@ -90,9 +92,19 @@ fn subject_for(code: &Code, caller: &Caller, bot: &BotRow, a: &Asker, v: Option<
 /// roll's tools, with no checkout (§2.1).
 pub(crate) fn chat_repo(code: &Code, bot: &BotRow, principal: &str) -> Result<Option<RepoRow>> {
     let rights = code.bot_caller_with(bot.clone(), None, Some(principal.to_string()))?;
-    let mut repos: Vec<(RepoRow, crate::RepoPermission)> = rights.repos.iter().filter_map(|(id, p)| code.db.repo_by_id(id).ok().flatten().map(|r| (r, *p))).collect();
-    repos.sort_by(|(a, pa), (b, pb)| pb.cmp(pa).then_with(|| a.full_name().cmp(&b.full_name())));
-    Ok(repos.into_iter().next().map(|(r, _)| r))
+    // Its space first (docs/code/bots.md §4.5), then the best repo in it, or none: an org's repo
+    // comes into a person's chat only through a placement card or a subject, never because the
+    // bot's access reaches it.
+    let chosen: Option<String> = code
+        .db
+        .sql()
+        .query_row("SELECT space FROM bot_sessions WHERE bot_id = ? AND subject_kind = 'chat' AND subject_id = ? AND open = 1", params![bot.id, principal], |r| r.get(0))
+        .optional()?
+        .flatten();
+    let space = chosen.unwrap_or_else(|| super::place::chat_home(bot, principal));
+    let mut access = rights.access.clone();
+    access.within(&space);
+    access.checkout(code)
 }
 
 fn message_of(b: &Value) -> Result<String> {
@@ -259,6 +271,12 @@ fn steer_on(c: &code_sql::Conn<'_>, bot: &BotRow, session: &str, by: &str, messa
         )
         .optional()?;
     let Some((turn, steers)) = steering else { return Ok(None) };
+    // Only the same person's words, with the same credential's reach, steer it: the operator's chat
+    // is several askers', a turn works for the person recorded as asking it, and a narrow token's
+    // words never steer a wider turn (§5.14). Another's message is a turn of its own.
+    if crate::mcp_flow::person_row(c, &turn)? != crate::mcp_flow::asking_person() || crate::mcp_flow::within_row(c, &turn)? != crate::mcp_flow::asking_within() {
+        return Ok(None);
+    }
     let t = now();
     let mut list: Vec<Value> = steers.as_deref().and_then(|s| serde_json::from_str(s).ok()).unwrap_or_default();
     if !list.iter().any(|s| s["key"] == key) {
@@ -276,7 +294,7 @@ fn steer_on(c: &code_sql::Conn<'_>, bot: &BotRow, session: &str, by: &str, messa
         c.execute("UPDATE bot_turns SET steers = ? WHERE id = ?", params![Value::Array(list).to_string(), turn])?;
     }
     // The running turn reads these words now: its token takes the sender's marks.
-    crate::mcp_flow::hand(c, &turn)?;
+    crate::mcp_flow::hand_marks(c, &turn)?;
     c.wake("roll_automations");
     c.execute(
         "INSERT INTO bot_inbox (owner_id, bot_id, key, kind, payload, created_at) VALUES (?, ?, ?, 'steer', ?, ?) ON CONFLICT (key) DO NOTHING",
@@ -358,11 +376,13 @@ pub(crate) struct ChatAsk<'a> {
     pub message: &'a str,
     pub model: Option<String>,
     pub key: &'a str,
-    /// The routine it runs for (§5.12): its repo, its standing approvals.
+    /// The routine that asks (a scheduled ask): its turn starts with what the routine holds
+    /// (`mcp_flow::hand_on`), handed in the write that queues it, before it can start; and its
+    /// repo and standing approvals (§5.12).
     pub routine: Option<&'a str>,
-    /// The routine (`bsc_…`) that asks, whose marks and person the turn carries from its own write
-    /// (`mcp_flow::hand_on`).
-    pub from: Option<&'a str>,
+    /// The turn this one carries on (§5.12, a parked ask's yes): its person, what it was asked
+    /// within and its marks, not the routine's (whose maker may have changed since).
+    pub carries: Option<&'a str>,
 }
 
 /// What [`chat_send`] did: the chat, its turn (a new one, or the one steered or asked before
@@ -430,9 +450,19 @@ pub(crate) fn queue_chat_turn(c: &code_sql::Conn<'_>, promised: &mut Promises, s
         "INSERT INTO bot_turns (id, session_id, seq, key, origin, asked_by, principal, attended, direct_chat, message, model, state, created_at, routine) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'queued', ?, ?)",
         params![turn, session, seq, a.key, a.origin, a.asked_by, a.principal, a.attended as i64, a.direct as i64, a.message, a.model, t, a.routine],
     )?;
-    crate::mcp_flow::hand(c, &turn)?;
-    if let Some(from) = a.from {
-        crate::mcp_flow::hand_on(c, from, &turn)?;
+    match (a.carries, a.routine) {
+        // A carry-on works for whom the turn it carries on did, within what that turn was asked.
+        (Some(from), _) => {
+            crate::mcp_flow::hand_marks(c, &turn)?;
+            crate::mcp_flow::hand_on(c, from, &turn)?;
+        }
+        // A routine's turn is its maker's (its principal), whoever runs it now: only the marks of
+        // the request, and what the routine holds.
+        (None, Some(routine)) => {
+            crate::mcp_flow::hand_marks(c, &turn)?;
+            crate::mcp_flow::hand_on(c, routine, &turn)?;
+        }
+        (None, None) => crate::mcp_flow::hand(c, &turn)?,
     }
     c.wake("roll_automations");
     c.execute(
@@ -481,7 +511,7 @@ pub(crate) async fn chat_post(State(code): S, caller: Caller, via: crate::api::V
     let model = model_of(&b)?.or(bot.model.clone());
     let key = format!("chat:{}:{}:{key}", bot.id, a.by);
     let direct = Code::in_person(&caller, via);
-    let ask = ChatAsk { bot: &bot, person: &a.by, asked_by: Some(&a.by), principal: &a.principal, attended: a.attended, direct, origin: "chat", message: &message, model, key: &key, from: None, routine: None };
+    let ask = ChatAsk { bot: &bot, person: &a.by, asked_by: Some(&a.by), principal: &a.principal, attended: a.attended, direct, origin: "chat", message: &message, model, key: &key, routine: None, carries: None };
     let sent = chat_send(&code, &ask)?;
     let v = turns_json(&code, &sent.session, Some(&sent.turn))?.into_iter().next().ok_or_else(|| Error::NotFound(format!("turn {}", sent.turn)))?;
     Ok((if sent.new { StatusCode::CREATED } else { StatusCode::OK }, Json(v)))

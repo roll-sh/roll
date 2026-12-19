@@ -9,6 +9,7 @@ import { OwnerRunners } from "./ci-runners";
 import { CiUsagePanel } from "./ci-tab";
 import { AccessTokens, ConnectAgent } from "./connect-agent";
 import { DeliveryLog } from "./deliveries";
+import { GithubConnection } from "./github-connection";
 import { HostConnections } from "./host-connections";
 import { Field, useAction, type Run } from "./shared";
 
@@ -45,6 +46,7 @@ export function OwnerPanels({
   return (
     <div className="space-y-4">
       <ErrorNote error={error} />
+      <GithubConnection owner={owner} />
       {manage && <HostConnections owner={owner} repos={repos} onMade={() => void onChanged()} />}
       <ConnectAgent owner={owner} info={info} manage={manage} onTokensChanged={() => setTokensTick((n) => n + 1)} />
       {manage && <AccessTokens owner={owner} reload={tokensTick} />}

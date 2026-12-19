@@ -1,20 +1,21 @@
-import { radioArrows } from "../menu-keys";
 import { closeTeammate, isExpandedPage } from "@/lib/bots-panel";
 import { useNavigate } from "@tanstack/react-router";
 import { ChevronRight, OctagonX } from "lucide-react";
-import { useEffect, useMemo, useRef, useState, type FormEvent, type ReactNode } from "react";
+import { useEffect, useId, useMemo, useRef, useState, type FormEvent, type ReactNode } from "react";
 import { Collapse } from "@/components/agents/animated-height";
 import { Select } from "@/components/agents/ui/select";
 import { confirmAction } from "@/components/confirm-dialog";
+import { Link } from "@/components/link";
 import { Switch } from "@/components/ui";
-import { sameHome, viewerBots, type AuditEntry, type BotAccess, type BotCredential, type BotPatch, type BotRow, type ScheduledAsk, type Teammates } from "@/lib/bots-api";
+import { sameHome, viewerBots, type AuditEntry, type BotAccess, type BotAccessInput, type BotAccessSettings, type BotCredential, type BotPatch, type BotRow, type ScheduledAsk, type Teammates } from "@/lib/bots-api";
 import { botColor, type BotColor } from "@/lib/bot-color";
 import { KEY_MONTHLY_USD, modelLabel, providerName, runsOn } from "@/lib/bot-state";
 import { cronText } from "@/lib/automations-ui";
 import { routineWhen } from "@/lib/bot-together";
 import { dropTeamBot, putTeamBot, teamBot, useTeam, useTeamFace } from "@/lib/bots-team";
 import { ago, formatDateTime } from "@/lib/time";
-import { BudgetAlert, errorText, Failed, field, ghost, Rows, SavedNote, sheet, useLoad } from "./app-ui";
+import { BudgetAlert, Failed, field, ghost, Rows, SavedNote, sheet, useLoad } from "./app-ui";
+import { errorText } from "@/lib/error-text";
 import { BotAvatar } from "./bot-avatar";
 import { BotChip } from "./bot-chip";
 import { BotCredentialPicker } from "./credential-picker";
@@ -37,12 +38,13 @@ export type SettingsGroup = (typeof SETTINGS_GROUPS)[number];
  * Activity, Advanced. Changes apply at once with a quiet "Saved" (Undo where it's cheap); only the
  * instructions, a document, have a Save.
  */
-export function ProfileBody({ bot: b, ctx, viewer, onChanged, open: first = null }: { bot: BotRow; ctx: OwnerContext | null; viewer: string | null; onChanged: (b: BotRow) => void; open?: SettingsGroup | null }) {
+export function ProfileBody({ bot: b, ctx, viewer, onChanged, open: first = null, visible = true }: { bot: BotRow; ctx: OwnerContext | null; viewer: string | null; onChanged: (b: BotRow) => void; open?: SettingsGroup | null; visible?: boolean }) {
   const [open, setOpen] = useState<SettingsGroup | null>(first === "look" ? null : first);
   useEffect(() => setOpen(first === "look" ? null : first), [first]);
   const patch = async (body: BotPatch) => onChanged({ ...b, ...(await viewerBots.patch(b.owner, b.handle, body)) });
   const toggle = (g: SettingsGroup) => setOpen((o) => (o === g ? null : g));
-  const access = useLoad(() => viewerBots.access(b.owner, b.handle), [b.owner, b.handle]);
+  const access = useRepoAccess(b, visible && open === "access");
+  const mode = access.data?.mode ?? b.access_mode;
   // Read again as the group folds, in case one was added or switched there.
   const routines = useLoad(() => viewerBots.schedules(b.owner, b.handle), [b.owner, b.handle, open === "schedules"]);
   const decision = predict(b, ctx, viewer);
@@ -60,7 +62,7 @@ export function ProfileBody({ bot: b, ctx, viewer, onChanged, open: first = null
         {g("memory", "Memory", "What it remembers", <MemoryList owner={b.owner} handle={b.handle} />)}
         {g("model", "Model", `${modelLabel(b, ctx?.options?.homes)}${b.effort ? `, ${b.effort}` : ""} · ${b.home.label}`, <ModelForm bot={b} ctx={ctx} onSave={patch} />)}
         {g("pays", "Who pays", decision?.kind === "run" ? upper(runsOn(decision.credential, null).replace(/^runs on /, "")) : "Nothing yet", ctx ? <RunsOnForm bot={b} ctx={ctx} onSave={patch} /> : <Rows n={3} />)}
-        {g("access", "Access", access.status === "ready" ? accessLine(access.data) : "…", <AccessForm bot={b} ctx={ctx} cur={access} />)}
+        {g("access", "Access", mode === "full" ? "Full access" : "Selected repositories", <AccessForm bot={b} cur={access} />)}
         {g("schedules", "Routines", routines.status === "ready" ? routinesLine(routines.data ?? []) : "…", <Schedules bot={b} manage={!!ctx?.options?.manage} bare />)}
         {g("team", "Team", teamLine(b), <TeamForm bot={b} manage={!!ctx?.options?.manage} onChanged={onChanged} />)}
         {g("activity", "Activity", "Who changed what", <AuditLog owner={b.owner} handle={b.handle} />)}
@@ -81,7 +83,7 @@ function accessLine(rows: BotAccess[]): string {
   if (!rows.length) return "No repositories yet";
   const w = rows.filter((r) => r.level === "write").length;
   const n = `${rows.length} ${rows.length === 1 ? "repository" : "repositories"}`;
-  return w === rows.length ? `Works in ${n}` : w ? `${n}, writes to ${w}` : `Reads ${n}`;
+  return w === rows.length ? n : w ? `${n} · ${w} writable` : `${n} · Read only`;
 }
 
 /**
@@ -531,68 +533,143 @@ function RunsOnForm({ bot: b, ctx, onSave }: { bot: BotRow; ctx: OwnerContext; o
   );
 }
 
-/** Which repositories it works in and how, each switch applied as it's flipped. */
-function AccessForm({ bot: b, ctx, cur }: { bot: BotRow; ctx: OwnerContext | null; cur: ReturnType<typeof useLoad<BotAccess[]>> }) {
-  const s = useSave();
+// A sheet stays mounted when closed. Read current levels and admin rights each time it opens.
+function useRepoAccess(b: BotRow, visible: boolean) {
+  // Hide the previous choices during a refresh so a late read can't undo a newer save.
+  const [version, setVersion] = useState(0);
+  const access = useLoad(visible ? () => viewerBots.access(b.owner, b.handle) : null, [b.owner, b.handle, version]);
+  return { ...access, refresh: () => setVersion((v) => v + 1) };
+}
+
+/** The chat's shortcut opens the same controls without the rest of the profile. */
+export function RepositoryAccess({ bot: b, visible }: { bot: BotRow; visible: boolean }) {
+  const access = useRepoAccess(b, visible);
+  return (
+    <div className="space-y-4 py-5">
+      <div className="flex items-center gap-3">
+        <BotAvatar owner={b.owner} handle={b.handle} avatar={b.avatar} size={38} look />
+        <div className="min-w-0">
+          <div className="flex items-center gap-1.5">
+            <span className="truncate text-[15px] font-semibold tracking-[-0.025em]">{b.display_name}</span>
+            <BotChip />
+          </div>
+          <p className="truncate font-mono text-[12px] text-muted">@{b.owner}/{b.handle}</p>
+        </div>
+      </div>
+      <AccessForm bot={b} cur={access} />
+    </div>
+  );
+}
+
+/** Keep showing the saved levels until the server confirms the change. */
+function AccessForm({ bot: b, cur }: { bot: BotRow; cur: ReturnType<typeof useRepoAccess> }) {
   if (cur.status === "loading") return <Rows n={2} />;
-  if (cur.status === "error") return <Failed what="its access" error={cur.error} onRetry={() => void cur.reload()} />;
-  if (cur.status === "absent" || !cur.data) return <p className="text-[13px] text-muted">Not readable on this roll yet.</p>;
-  const rows = cur.data;
-  const admin = ctx?.options?.manage;
-  const repos = ctx?.options?.repos ?? [];
-  const configured = new Map(rows.map((r) => [r.repo, r]));
-  const available = new Map(repos.map((r) => [r.repo, r]));
+  if (cur.error) return <Failed what="repository access" error={cur.error} onRetry={cur.refresh} />;
+  if (!cur.data || Array.isArray(cur.data)) return <p className="text-[13px] text-muted">Repository access settings are unavailable on this server.</p>;
+  return <AccessChoices bot={b} settings={cur.data} onSaved={cur.set} refresh={cur.refresh} />;
+}
+
+function AccessChoices({ bot: b, settings, onSaved, refresh }: {
+  bot: BotRow;
+  settings: BotAccessSettings;
+  onSaved: (next: BotAccessSettings) => void;
+  refresh: () => void;
+}) {
+  const s = useSave();
+  const { mode, manage, repos, selection_limit: limit } = settings;
+  const full = mode === "full";
+  const choices = full ? repos : settings.available;
+  const configured = new Map(repos.map((r) => [r.repo, r]));
+  const available = new Map(choices.map((r) => [r.repo, r.level]));
   const all = [...new Set([...available.keys(), ...configured.keys()])].sort();
-  const changes = repos.filter((r) => configured.get(r.repo)?.level !== r.level);
-  const put = (next: BotAccess[]) => {
-    const was = rows;
-    cur.set(next);
+  const atLimit = !full && manage && configured.size >= limit && all.length > configured.size;
+  const put = (next: BotAccessInput) => {
     void s.run(async () => {
-      try {
-        cur.set(await viewerBots.setAccess(b.owner, b.handle, next));
-      } catch (e) {
-        cur.set(was);
-        throw e;
-      }
+      const saved = await viewerBots.setAccess(b.owner, b.handle, next);
+      const mode = Array.isArray(next) ? "selected" : "full";
+      onSaved({ ...settings, mode, repos: saved, available: mode === "full" ? [] : choices });
+      putTeamBot({ ...b, access_mode: mode });
     })();
   };
+  const changeMode = async (on: boolean) => {
+    if (on) return put({ mode: "full" });
+    // Freeze today's levels when switching to a selection. Never silently truncate a large team.
+    if (repos.length <= limit) return put(repos);
+    if (await confirmAction(`Start with no repositories? You can select up to ${limit}. Turning off Full access removes all ${repos.length} until you choose which ones to allow.`, { action: "Remove access", danger: true })) put([]);
+  };
+  const changeLevel = async (repo: string, level: Level) => {
+    const next = new Map(configured);
+    if (level === "off") next.delete(repo);
+    else next.set(repo, { repo, level });
+    // A replacement must fit today's grants, even if a different repository lost access.
+    let restricted = false;
+    for (const [name, row] of next) {
+      const max = available.get(name);
+      if (!max) next.delete(name);
+      else if (max === "read" && row.level === "write") next.set(name, { repo: name, level: "read" });
+      else continue;
+      restricted = true;
+    }
+    if (restricted && !await confirmAction("Update other permissions too? Some saved permissions are no longer available. Saving this change also removes unavailable repositories and reduces write access where you can only read.", { action: "Update permissions" })) return;
+    put([...next.values()]);
+  };
   return (
-    <div className="space-y-2">
-      <p className="text-[12.5px] leading-relaxed text-muted">
-        In chat, @{b.handle} can write on its own branches wherever both of you have write access. A person reviews and lands the changes.
-        {admin && " It can inspect your sandboxes and ask you to approve changes."}
-      </p>
-      {admin && changes.length > 0 && (
-        <button
-          type="button"
-          className={ghost}
-          disabled={s.busy}
-          onClick={async () => {
-            const count = changes.length === 1 ? changes[0]!.repo : `${changes.length} repositories`;
-            if (await confirmAction(`Give @${b.handle} your current read or write access to ${count}?`, { action: "Apply access" })) {
-              const next = new Map(configured);
-              for (const r of changes) next.set(r.repo, r);
-              put([...next.values()]);
-            }
-          }}
-        >
-          Match my repo access
-        </button>
+    <div className="space-y-3">
+      <label className={`${sheet} flex items-start justify-between gap-4 p-3`}>
+        <span className="min-w-0">
+          <span className="block text-[13px] font-medium text-fg">Full access</span>
+          <span className="mt-1 block wrap-anywhere text-[12.5px] leading-relaxed text-muted">
+            {b.personal ? "Everything its person can reach, now and later, including organizations that allow personal bots." : <>Covers all current and future repositories in {b.owner}, within each person’s permissions.</>}
+            {full && manage && <> On by default: turn it off only to limit @{b.handle} to chosen repositories.</>}
+          </span>
+        </span>
+        <Switch checked={full} onChange={(on) => void changeMode(on)} disabled={s.busy || !manage} aria-label="Full access" />
+      </label>
+      <div className="flex flex-wrap items-center justify-between gap-2">
+        <p className="text-[12.5px] font-medium text-fg">{full ? accessLine(repos) : "Selected repositories"}</p>
+        <div className="flex items-center gap-3 text-[12px] text-muted">
+          {!full && manage && repos.length > 1 && (
+            <button type="button" className="hover:text-fg" disabled={s.busy} onClick={async () => {
+              if (await confirmAction(`Clear the selection? This removes access to all ${repos.length} selected repositories.`, { action: "Remove access" })) put([]);
+            }}>Clear</button>
+          )}
+          <button type="button" aria-label="Refresh repositories" className="hover:text-fg" disabled={s.busy} onClick={refresh}>Refresh</button>
+        </div>
+      </div>
+      {s.error && <p role="alert" className="wrap-anywhere text-[12.5px] text-danger">{s.error}</p>}
+      {atLimit && <p className="text-[12.5px] text-muted">You’ve selected the maximum of {limit}. Turn one off to add another.</p>}
+      {manage && all.length === 0 && (
+        <p className="text-[12.5px] leading-relaxed text-muted">
+          <Link href="/dashboard/code" className="text-accent hover:underline" target="_blank" rel="noopener">Add a repository to roll</Link>{full ? " and this bot will get access automatically." : ", then refresh this list to grant access."}
+        </p>
       )}
-      <ul className={`${sheet} divide-y divide-line overflow-hidden`}>
-        {all.map((repo) => {
-          const row = configured.get(repo);
-          const max = available.get(repo)?.level ?? row?.level ?? "read";
-          return (
-            <li key={repo} className="flex items-center gap-3 px-3 py-2.5">
-              <Switch checked={!!row} disabled={s.busy || !admin} onChange={(on) => put(on ? [...rows, { repo, level: "read" }] : rows.filter((x) => x.repo !== repo))} aria-label={`@${b.handle} on ${repo}`} />
-              <span className={`min-w-0 flex-1 truncate font-mono text-[12.5px] ${row ? "" : "text-subtle"}`}>{repo}</span>
-              <LevelToggle value={row?.level ?? "read"} max={max} disabled={!row || s.busy || !admin} onChange={(level) => put(rows.map((x) => (x.repo === repo ? { ...x, level } : x)))} label={`Read or write on ${repo}`} />
-            </li>
-          );
-        })}
-      </ul>
-      <Said {...s} />
+      {all.length > 0 && (
+        <ul className={`${sheet} divide-y divide-line overflow-hidden`}>
+          {all.map((repo) => {
+            const row = configured.get(repo);
+            return (
+              <li key={repo} className="flex flex-wrap items-center justify-between gap-2 px-3 py-2.5">
+                <span className="min-w-0 wrap-anywhere font-mono text-[12.5px] text-fg">{repo}</span>
+                {full || !manage ? (
+                  <span className="text-[12px] font-medium text-muted">{upper(row?.level ?? "off")}</span>
+                ) : (
+                  <LevelToggle
+                    label={`Access to ${repo}`}
+                    value={row?.level ?? "off"}
+                    max={atLimit && !row ? undefined : available.get(repo)}
+                    saving={s.busy}
+                    onChange={(level) => void changeLevel(repo, level)}
+                  />
+                )}
+              </li>
+            );
+          })}
+        </ul>
+      )}
+      <p className="wrap-anywhere text-[12.5px] leading-relaxed text-muted">
+        {manage ? <>@{b.handle} can push to its own branches with write access. A person reviews and lands changes.</> : <>Ask an admin of {b.owner} to change repository access.</>}
+      </p>
+      {!s.error && <Said {...s} />}
     </div>
   );
 }
@@ -735,25 +812,37 @@ export function gone(b: BotRow) {
   closeTeammate();
 }
 
-/** Read or write on one repo; write only where the person can write. */
-export function LevelToggle({ value, max, onChange, disabled, label }: { value: "read" | "write"; max: "read" | "write"; onChange: (v: "read" | "write") => void; disabled?: boolean; label: string }) {
+type Level = "off" | BotAccess["level"];
+
+function LevelToggle({ value, max, onChange, saving, label }: {
+  value: Level;
+  max: BotAccess["level"] | undefined;
+  onChange: (v: Level) => void;
+  saving: boolean;
+  label: string;
+}) {
+  const name = useId();
   return (
-    <span role="radiogroup" aria-label={label} onKeyDown={(e) => !disabled && max === "write" && radioArrows(e, ["read", "write"] as const, value, onChange)} className={`flex shrink-0 rounded-lg border border-line p-0.5 ${disabled ? "opacity-40" : ""}`}>
-      {(["read", "write"] as const).map((l) => (
-        <button
-          key={l}
-          type="button"
-          role="radio"
-          aria-checked={value === l}
-          tabIndex={value === l ? 0 : -1}
-          disabled={disabled || (l === "write" && max !== "write")}
-          title={l === "write" && max !== "write" ? "You can only read this repository, so it can only read it too." : undefined}
-          onClick={() => onChange(l)}
-          className={`min-h-6 relative rounded-md px-2 py-0.5 text-[12px] transition-colors duration-150 pointer-coarse:after:absolute pointer-coarse:after:-inset-y-2 pointer-coarse:after:inset-x-0 pointer-coarse:after:content-[''] disabled:cursor-not-allowed ${value === l ? "bg-fg/[0.08] text-fg" : "text-subtle hover:text-fg"}`}
-        >
-          {l === "read" ? "Read" : "Write"}
-        </button>
-      ))}
+    <span role="radiogroup" aria-label={label} aria-busy={saving} className="flex shrink-0 rounded-lg border border-line-2 p-0.5">
+      {(["off", "read", "write"] as const).map((level) => {
+        const disabled = (level === "read" && !max) || (level === "write" && max !== "write");
+        return (
+          <label key={level} title={disabled ? `You can’t grant ${level} access to this repository.` : undefined} className="relative">
+            <input
+              type="radio"
+              name={name}
+              className="peer absolute top-1/2 left-0 z-10 size-full -translate-y-1/2 cursor-pointer opacity-0 disabled:cursor-not-allowed pointer-coarse:h-10"
+              checked={value === level}
+              disabled={disabled}
+              aria-disabled={saving || undefined}
+              onChange={() => !saving && onChange(level)}
+            />
+            <span className={`flex min-h-6 items-center justify-center rounded-md px-2 py-0.5 text-[12px] transition-colors duration-150 peer-focus-visible:ring-2 peer-focus-visible:ring-accent/70 pointer-coarse:min-w-10 ${value === level ? "bg-fg/[0.08] font-medium text-fg" : "text-muted peer-hover:text-fg peer-disabled:opacity-45"}`}>
+              {upper(level)}
+            </span>
+          </label>
+        );
+      })}
     </span>
   );
 }
@@ -796,6 +885,7 @@ const BOT_FIELD: Record<string, string> = {
   home: "where it runs",
   allow: "what it may do",
   fix_checks: "whether failed checks wake it",
+  github_signin: "whether it uses its owner's GitHub connection",
   budget: "its budget",
 };
 
@@ -851,12 +941,14 @@ function auditWords(a: AuditEntry): string {
   const s = (k: string) => (d[k] === null || d[k] === undefined ? "" : String(d[k]));
   switch (a.action) {
     case "created":
+      if (d.mode === "full") return `made @${s("handle")} with Full access`;
       return `made @${s("handle")}${Number(d.repos) > 0 ? ` with ${s("repos")} ${Number(d.repos) === 1 ? "repository" : "repositories"}` : ""}`;
     case "edited":
       return `changed ${fieldNames(d.fields, BOT_FIELD)}`;
     case "deleted":
       return `removed @${s("handle")}`;
     case "access": {
+      if (d.mode === "full") return "gave it Full access to current and future repositories";
       const repos = Array.isArray(d.repos) ? (d.repos as { repo?: string; level?: string }[]) : [];
       if (!repos.length) return "took away every repository it could touch";
       const named = repos.slice(0, 3).map((r) => `${r.repo ?? "?"}${r.level === "write" ? " (write)" : ""}`).join(", ");

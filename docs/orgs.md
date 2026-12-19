@@ -44,7 +44,11 @@ type Org = {
 ```
 
 - **Anyone signed in makes an org** (`POST /v1/orgs`) and becomes its `owner`. The operator can
-  too; an org the operator makes has no members until someone is invited.
+  too; an org the operator makes has no members until someone is invited. For a bot's rights only
+  (its person and asker, docs/code/bots.md §4.1, `OrgReach::bot_orgs_of_owner`), each admin owns
+  roll's own orgs: roll's reserved names and the orgs the operator's token made (never one a
+  person made, admin or not), as their session reaches them, read on every request. Everything
+  else that acts for a person later reads their memberships alone.
 - Its name is checked as a roll code owner's (`code_control::names::owner`: 1–39 of `[a-z0-9-]`,
   the reserved names) and must not be a person's handle or another owner. The org's roll code
   owner of kind `org` is made with it, under the same name. roll's own names (`roll`, `rollsh`,

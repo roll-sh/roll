@@ -35,7 +35,8 @@ mod syncs;
 pub use syncs::search::router as search_inference;
 
 /// What roll secrets knows of a call through roll's MCP server (roll-access's `McpCall`, which only
-/// roll MCP's in-process requests carry). Every such call is [`roll_secrets::ThroughMcp`]: a
+/// roll MCP's in-process requests carry, or a fleet's forward of one:
+/// `roll_auth::mcp::through_mcp_server`). Every such call is [`roll_secrets::ThroughMcp`]: a
 /// person's own call for others refuses it, even on their session. `X-Roll-Guard` (a credential
 /// guard's scan, audited apart as `secrets.guard`) is kept only on a request its guard tool makes
 /// (`McpCall` with tool `guard`), removed from anyone else's, so no caller can file deliberate scans
@@ -46,7 +47,7 @@ pub async fn from_roll_mcp(req: Request<Body>) -> Request<Body> {
 
 fn mark_roll_mcp(mut req: Request<Body>) -> Request<Body> {
     let call = req.extensions().get::<roll_access::evaluate::McpCall>().map(|m| &*m.tool == "guard");
-    if call.is_some() {
+    if roll_auth::mcp::through_mcp_server(req.extensions()) {
         req.extensions_mut().insert(roll_secrets::ThroughMcp);
     }
     if call != Some(true) {
@@ -710,7 +711,7 @@ pub fn store(args: &crate::Args, home: &Path) -> anyhow::Result<(code_sql::Targe
 }
 
 #[allow(clippy::too_many_arguments)]
-pub fn open(args: &crate::Args, home: &Path, workspace: Arc<roll_workspace::Workspace>, open: bool, api: Api, access: Arc<roll_access::Access>, people: People, gateways: Arc<gateway::Gateways>, cluster: Arc<roll_cluster::Cluster>, apps: AppsAt) -> anyhow::Result<Arc<Secrets>> {
+pub fn open(args: &crate::Args, home: &Path, workspace: Arc<roll_workspace::Workspace>, open: bool, api: Api, access: Arc<roll_access::Access>, people: People, gateways: Arc<gateway::Gateways>, cluster: Arc<roll_cluster::Cluster>, apps: AppsAt, pg_sql: Option<PgSql>) -> anyhow::Result<Arc<Secrets>> {
     let (target, pg) = store(args, home)?;
     let (keyring, key_source) = keyring(args, home, matches!(target, code_sql::Target::Postgres { .. }));
     if let Err(why) = &keyring {
@@ -721,7 +722,7 @@ pub fn open(args: &crate::Args, home: &Path, workspace: Arc<roll_workspace::Work
     // Syncs' webhooks go to private addresses only where roll code's may (local development).
     let allow_private = args.code_webhook_allow_private.unwrap_or(open);
     let guard = people.search.clone().map(|search| Arc::new(SearchGuard { workspace: workspace.clone(), search }));
-    let opts = roll_secrets::Options { keyring, key_source, links: links(api.clone(), guard, Some(apps)), syncs: syncs::kinds(api.clone(), allow_private), open, trust_forwarded_for: args.code_trust_forwarded_for, web_url, deliver: Some(Arc::new(syncs::AuditDeliver::new(allow_private, api))),
+    let opts = roll_secrets::Options { keyring, key_source, links: links(api.clone(), guard, Some(apps), pg_sql), syncs: syncs::kinds(api.clone(), allow_private), open, trust_forwarded_for: args.code_trust_forwarded_for, web_url, deliver: Some(Arc::new(syncs::AuditDeliver::new(allow_private, api))),
         // Grants are looked up when a sync made by one pushes; identities' logins mint workload tokens.
         grants: Some(access.clone() as Arc<dyn roll_auth::Grants>),
         workloads: Some(Arc::new(Workloads(access.clone()))),
@@ -1009,9 +1010,9 @@ pub enum AppsAt {
 }
 
 /// The link providers of every product rolld serves.
-fn links(api: Api, search: Option<Arc<SearchGuard>>, apps: Option<AppsAt>) -> Links {
+fn links(api: Api, search: Option<Arc<SearchGuard>>, apps: Option<AppsAt>, pg: Option<PgSql>) -> Links {
     let mut l = Links::default();
-    l.register(Arc::new(Postgres(api.clone(), apps)));
+    l.register(Arc::new(Postgres(api.clone(), apps, pg)));
     l.register(Arc::new(Redis(api.clone())));
     l.register(Arc::new(Stream(api.clone())));
     l.register(Arc::new(Bucket(api.clone())));
@@ -1110,10 +1111,37 @@ fn bucket_permission(link: &Link) -> roll_secrets::Result<&str> {
 /// none of the roles that run programs or read the server's files) or a role made for the link.
 /// Rotating a live link re-passwords the branch's role ([`LinkProvider::rotate_source`]), through
 /// roll apps when one of its services holds it. `.1`: where roll apps runs (`None`: a provider
-/// that never rotates, a data copy's).
-struct Postgres(Api, Option<AppsAt>);
+/// that never rotates, a data copy's). `.2`: roll Postgres' own SQL on this node
+/// (`SqlAs::Internal`, [`PgSql`]), which a role link's roles are made, renewed and dropped with;
+/// `None` where roll Postgres doesn't run here.
+struct Postgres(Api, Option<AppsAt>, Option<PgSql>);
+
+/// roll's own SQL on one endpoint as the project's superuser, through pg-control's
+/// `SqlAs::Internal` in process: its session resolves only the catalog's names and fires no
+/// trigger of the owner's. Never the console's query route: that's the operator's SQL, which on a
+/// project with members runs as the branch's own role (docs/members.md), and roll's would fail
+/// there. `None` when the endpoint is gone.
+pub type PgSql = Arc<dyn Fn(&str, &str) -> roll_secrets::Result<Option<Rows>> + Send + Sync>;
+
+/// [`PgSql`] on this node's roll Postgres. Made on the runtime, called from a blocking thread.
+pub fn pg_sql(c: Arc<pg_control::Control>) -> PgSql {
+    let rt = tokio::runtime::Handle::current();
+    Arc::new(move |endpoint: &str, sql: &str| match rt.block_on(c.query(endpoint, sql, pg_control::SqlAs::Internal)) {
+        Ok(results) => Ok(Some(results.into_iter().flat_map(|r| r.rows).collect())),
+        Err(pg_control::control::ControlError::NotFound(_)) => Ok(None),
+        Err(e) => Err(Error::Link(e.to_string())),
+    })
+}
 
 impl Postgres {
+    /// roll's own SQL on `endpoint` ([`PgSql`]).
+    fn sql(&self, endpoint: &str, sql: &str) -> roll_secrets::Result<Option<Rows>> {
+        match &self.2 {
+            Some(f) => f(endpoint, sql),
+            None => Err(Error::Link("roll Postgres doesn't run on this node: a role link's roles are made where it does".into())),
+        }
+    }
+
     fn branch(&self, project: &str, link: &Link) -> roll_secrets::Result<Json> {
         Self::branch_of(&self.0.call(Method::GET, &format!("/v1/projects/{}", enc(project)), None)?, project, link)
     }
@@ -1162,9 +1190,11 @@ impl Postgres {
 
     /// A data copy's role on the link's branch, by the name it was given before it exists
     /// ([`postgres_copy_handle`]), not made yet: the endpoint it goes on, the SQL that makes it,
-    /// and its connection string. As a `write` lease's role for rows (the predefined roles,
-    /// create in `public`), and it may create in the database too (schemas, trusted
-    /// extensions), as loading a dump needs. Never a member of the branch's own role: what it
+    /// and its connection string. It writes rows anywhere (`pg_write_all_data`, which reads
+    /// nothing), reads the app's tables as `roll_reader` does (never `pg_read_all_data`, which
+    /// reads the catalogs' credentials: a subscription's connection string, `pg_authid`), creates
+    /// in `public` and in the database (schemas, trusted extensions), as loading a dump needs,
+    /// and `roll_reader` reads what it makes. Never a member of the branch's own role: what it
     /// makes goes to `roll_owner` when it ends, and the tables already there aren't a copy's.
     fn copy_role_sql(&self, r#ref: &str, role: &str, ttl_minutes: u64) -> roll_secrets::Result<(String, String, String)> {
         let b = self.branch(r#ref, &copy_link(r#ref))?;
@@ -1177,9 +1207,12 @@ impl Postgres {
         let url = role_url(&b, role, &password)?;
         // The SCRAM verifier, not the password: a statement that fails is logged by the compute.
         let sql = format!(
-            "CREATE ROLE {role} LOGIN PASSWORD '{}' VALID UNTIL '{until}'; GRANT pg_read_all_data, pg_write_all_data TO {role}; GRANT ALL ON SCHEMA public TO {role}; GRANT CREATE ON DATABASE \"{}\" TO {role};",
+            "{} CREATE ROLE {role} LOGIN PASSWORD '{}' VALID UNTIL '{until}'; GRANT roll_reader, pg_write_all_data TO {role}; GRANT ALL ON SCHEMA public TO {role}; GRANT CREATE ON DATABASE \"{}\" TO {role}; {}{}",
+            pg_control::roles::READER_SQL,
             pg_control::roles::scram_verifier(&password),
             db.replace('"', "\"\""),
+            pg_control::roles::reader_reads_sql(role),
+            pg_control::roles::no_predefined_but_sql(role, &["pg_write_all_data"]),
         );
         Ok((endpoint, sql, url))
     }
@@ -1234,7 +1267,7 @@ const COPY_SESSION: &str = "SET search_path = pg_catalog, pg_temp; SET session_r
 /// signs in to this database as, which [`postgres_end_copy_role`] lets change what the copy
 /// made). Nothing is made here.
 pub fn postgres_copy_handle(api: &Api, r#ref: &str, app_roles: &[String]) -> roll_secrets::Result<Json> {
-    let b = Postgres(api.clone(), None).branch(r#ref, &copy_link(r#ref))?;
+    let b = Postgres(api.clone(), None, None).branch(r#ref, &copy_link(r#ref))?;
     let endpoint = b["endpoint"]["id"].as_str().ok_or_else(|| Error::Link(format!("postgres {ref}'s branch has no endpoint")))?;
     Ok(json!({ "role": format!("roll_{}", random(12)), "endpoint": endpoint, "app_roles": app_roles.iter().filter(|r| plain_role(r)).take(8).collect::<Vec<_>>() }))
 }
@@ -1245,7 +1278,7 @@ pub fn postgres_copy_handle(api: &Api, r#ref: &str, app_roles: &[String]) -> rol
 /// [`postgres_end_copy_role`]). Its connection string.
 pub fn postgres_copy_role(api: &Api, internal: Internal, r#ref: &str, handle: &Json, ttl_minutes: u64) -> roll_secrets::Result<Value> {
     let (role, endpoint) = copy_handle(handle)?;
-    let (made_on, sql, url) = Postgres(api.clone(), None).copy_role_sql(r#ref, role, ttl_minutes)?;
+    let (made_on, sql, url) = Postgres(api.clone(), None, None).copy_role_sql(r#ref, role, ttl_minutes)?;
     // Made only where the handle says, or its end would look for it somewhere else.
     if made_on != endpoint {
         return Err(Error::Link(format!("postgres {ref}'s endpoint changed before the copy's role was made")));
@@ -1424,8 +1457,21 @@ impl LinkProvider for Postgres {
     fn name(&self, r#ref: &str) -> Option<String> {
         self.0.call(Method::GET, &format!("/v1/projects/{}", enc(r#ref)), None).ok()?["name"].as_str().map(Into::into)
     }
+    /// `reveal` for a credential, and `write` too where the role it hands out can write: the
+    /// branch's own role (`url`, `user`, `password`, which owns the app's objects) and an issued
+    /// role with `permission: write` (the default). A member who may only read the database
+    /// never links a role that writes it (docs/members.md).
     fn link_asks(&self, link: &Link) -> Option<ResourceAsks> {
-        canvas_asks(self.kind(), self.fields(), link, &[])
+        let mut asks = canvas_asks(self.kind(), self.fields(), link, &[])?;
+        let writes = match link.field.as_str() {
+            "url" | "user" | "password" => true,
+            f if f.starts_with("role_") => pg_writes(link).unwrap_or(true),
+            _ => false,
+        };
+        if writes && !asks.actions.contains(&roll_auth::scope::Action::Write) {
+            asks.actions.push(roll_auth::scope::Action::Write);
+        }
+        Some(asks)
     }
     fn check(&self, link: &Link) -> roll_secrets::Result<()> {
         if link.options.get("branch").is_some_and(|b| !b.is_string()) {
@@ -1463,26 +1509,31 @@ impl LinkProvider for Postgres {
             Some(m) => format!("VALID UNTIL '{}'", chrono::Utc::now().checked_add_signed(chrono::Duration::minutes(m as i64 + 5)).unwrap_or_else(chrono::Utc::now).to_rfc3339()),
             None => String::new(),
         };
-        // Rows are the predefined roles', whoever owns the table (the branch's role, a role
-        // before this one, a writer query). Changing a table is its owner's: a role that may
-        // write has the branch's role's rights too (and through it `roll_owner`'s, which takes
-        // what revoked roles made), so a migration alters tables it didn't make. Its rights,
-        // not its name (`SET FALSE`): what this role makes is its own until it's revoked.
-        // A role that only reads needs no owner: the branch's own role isn't made (or asked to
-        // take the superuser's tables) for it.
+        // Never a predefined role (checked once the grants are made): `pg_read_all_data` reads
+        // the catalogs' credentials (a subscription's connection string, user mappings' options,
+        // `pg_authid`'s verifiers), and `pg_write_all_data` would make it a role no writer may
+        // join once a migration made it an owner.
+        // A role that may write has the branch's role's rights (and through it `roll_owner`'s,
+        // which takes what revoked roles made): it reads and writes the app's tables, and a
+        // migration alters tables it didn't make. Its rights, not its name (`SET FALSE`): what
+        // this role makes is its own until it's revoked, and `roll_reader` reads it.
+        // A role that only reads is `roll_reader`'s (`pg_control::roles::READER_SQL`): `SELECT`
+        // on what the app's roles own, row security as theirs, no owner's rights. The branch's
+        // own role isn't made (or asked to take the superuser's tables) for it, so a table the
+        // superuser still owns isn't readable until it is.
         let grants = match pg_writes(link)? {
-            false => "GRANT pg_read_all_data TO {r};".to_string(),
+            false => format!("{} GRANT roll_reader TO {{r}};", pg_control::roles::READER_SQL),
             true => {
                 let owner = url_part(&self.app_uri(r#ref, &b, true)?, "user")?;
                 let owner = format!("\"{}\"", owner.expose().replace('"', "\"\""));
-                format!("GRANT pg_read_all_data, pg_write_all_data TO {{r}}; GRANT ALL ON SCHEMA public TO {{r}}; GRANT {owner} TO {{r}} WITH INHERIT TRUE, SET FALSE;")
+                format!("{} GRANT ALL ON SCHEMA public TO {{r}}; GRANT {owner} TO {{r}} WITH INHERIT TRUE, SET FALSE; {}", pg_control::roles::READER_SQL, pg_control::roles::reader_reads_sql("{r}"))
             }
         }
         .replace("{r}", &role);
         let url = role_url(&b, &role, &password)?;
         // The SCRAM verifier, not the password: a statement that fails is logged by the compute.
-        let sql = format!("{CATALOG_ONLY} CREATE ROLE {role} LOGIN PASSWORD '{}' {until}; {grants}", pg_control::roles::scram_verifier(&password));
-        self.0.call(Method::POST, &format!("/v1/endpoints/{}/query", enc(&endpoint)), Some(json!({ "sql": sql })))?;
+        let sql = format!("{CATALOG_ONLY} CREATE ROLE {role} LOGIN PASSWORD '{}' {until}; {grants} {}", pg_control::roles::scram_verifier(&password), pg_control::roles::no_predefined_sql(&role));
+        self.sql(&endpoint, &sql)?.ok_or_else(|| Error::Link(format!("postgres {ref}'s endpoint is gone")))?;
         let parts = BTreeMap::from([
             ("role_url".to_string(), Value::new(url)),
             ("role_user".to_string(), Value::new(role.clone())),
@@ -1514,7 +1565,7 @@ impl LinkProvider for Postgres {
             Held::Role(role, endpoint) => (role, endpoint),
         };
         let at = chrono::DateTime::from_timestamp_millis(until + 5 * 60_000).ok_or_else(|| Error::BadRequest("a time out of range".into()))?.to_rfc3339();
-        self.0.call(Method::POST, &format!("/v1/endpoints/{}/query", enc(endpoint)), Some(json!({ "sql": format!("{CATALOG_ONLY} ALTER ROLE {role} VALID UNTIL '{at}'") }))).map(|_| ())
+        self.sql(endpoint, &format!("{CATALOG_ONLY} ALTER ROLE {role} VALID UNTIL '{at}'"))?.map(drop).ok_or_else(|| Error::Link(format!("postgres {ref}: the lease's endpoint is gone, and its role with it")))
     }
     /// Ends the role's sessions and drops it. What it made (tables from a migration) is given to
     /// the database's owner role first, so revoking a credential never drops data. Never to the
@@ -1538,7 +1589,8 @@ impl LinkProvider for Postgres {
              SELECT pg_terminate_backend(pid) FROM pg_stat_activity WHERE usename = '{role}'; \
              DO $$ BEGIN IF EXISTS (SELECT 1 FROM pg_roles WHERE rolname = '{role}') THEN {OWNER_ROLE} EXECUTE 'REASSIGN OWNED BY {role} TO roll_owner'; EXECUTE 'DROP OWNED BY {role}'; EXECUTE 'DROP ROLE {role}'; END IF; END $$;"
         );
-        self.0.call(Method::POST, &format!("/v1/endpoints/{}/query", enc(endpoint)), Some(json!({ "sql": sql }))).map(|_| false)
+        // An endpoint that's gone took the role with it.
+        self.sql(endpoint, &sql).map(|rows| rows.is_none())
     }
     /// A new password for the link's branch's own role, which `url`, `user` and `password` then
     /// read, asked as the caller (roll-access decides it on the product, as their own request).
@@ -2202,17 +2254,36 @@ fn search_parts(k: &Json) -> roll_secrets::Result<BTreeMap<String, Value>> {
 /// roll code for roll secrets' health: whether a repository's default branch mentions each key
 /// (`code` check), from roll code's trigram index, and where a repository is public (roll code's
 /// visibility, or its GitHub mirror's as last seen). Any error (code search off, the index not
-/// ready, the repository not on this node) is "can't tell": nothing gets flagged.
-pub struct CodeRefs(pub Arc<code_control::Code>);
+/// ready, the repository not on this node) is "can't tell": nothing gets flagged. Who may run the
+/// check is roll-access's and roll code's: what a `GET` of each repository would get now.
+pub struct CodeRefs {
+    pub code: Arc<code_control::Code>,
+    pub access: Arc<roll_access::Access>,
+    pub accounts: Arc<roll_accounts::Accounts>,
+}
+
+impl CodeRefs {
+    /// Whether person `user`, as they are now (an account that can sign in), reads `owner/name`
+    /// by roll code's own rule: their own owner and their orgs', or a public repository.
+    fn person_reads(&self, user: &str, owner: &str, name: &str) -> bool {
+        let u = match self.accounts.user(user) {
+            Ok(u) if !u.disabled => u,
+            _ => return false,
+        };
+        let Ok(code_owner) = self.accounts.code_owner_id(user) else { return false };
+        let person = roll_auth::SignedIn { user: u.id, handle: u.handle, admin: u.admin, code_owner, fresh_until: 0, session: String::new() };
+        self.code.session_caller(&person).is_ok_and(|c| self.code.readable(&c, owner, name).is_ok())
+    }
+}
 
 impl roll_secrets::health::CodeRefs for CodeRefs {
     fn referenced(&self, repo: &str, keys: &[String]) -> Option<std::collections::BTreeSet<String>> {
         let (owner, name) = repo.split_once('/')?;
-        let r = self.0.find_repo(owner, name).ok()?;
+        let r = self.code.find_repo(owner, name).ok()?;
         tokio::runtime::Handle::current().block_on(async {
             let mut found = std::collections::BTreeSet::new();
             for k in keys {
-                let v = self.0.search_code(&r, k, false, true, None, 1, None).await.ok()?;
+                let v = self.code.search_code(&r, k, false, true, None, 1, None).await.ok()?;
                 if v["matches"].as_array().is_some_and(|m| !m.is_empty()) {
                     found.insert(k.clone());
                 }
@@ -2225,7 +2296,7 @@ impl roll_secrets::health::CodeRefs for CodeRefs {
     /// node can tell. A database that doesn't answer is said in the log, not taken for private.
     fn public(&self, repo: &str) -> Option<String> {
         let (owner, name) = repo.split_once('/')?;
-        match self.0.find_repo(owner, name) {
+        match self.code.find_repo(owner, name) {
             Ok(r) => code_control::github::public_at(&r),
             Err(code_control::Error::NotFound(_) | code_control::Error::Moved(_)) => None,
             Err(e) => {
@@ -2233,6 +2304,36 @@ impl roll_secrets::health::CodeRefs for CodeRefs {
                 None
             }
         }
+    }
+
+    /// As that request would go: a person's session passes rolld's gate on roll code's routes (not
+    /// a member product) and roll code decides it by the person; a token is decided by the gate
+    /// (`Access::acting_may` on roll code's read of the repository, the catalogue's `code` read
+    /// of it: its rules, standing and the policy's guardrails), then roll code reads it as the
+    /// token's person when it's a person's.
+    fn may_read(&self, acting: &str, agent: bool, repo: &str) -> bool {
+        let Some((owner, name)) = repo.split_once('/') else { return false };
+        if [owner, name].iter().any(|p| p.is_empty() || p.contains(['/', '?', '#', '%'])) {
+            return false;
+        }
+        let person = if acting.starts_with("usr_") {
+            acting.to_string()
+        } else {
+            let path = format!("/v1/code/repos/{owner}/{name}");
+            let held = tokio::runtime::Handle::current().block_on(async {
+                if !self.access.acting_may(acting, agent, "GET", &path, None).await {
+                    return None;
+                }
+                self.access.grant_now(acting, false).await.ok().flatten()
+            });
+            match held {
+                Some((_, Some(user), _)) => user,
+                // The operator's token: the gate's word is roll code's (it acts as the operator).
+                Some((_, None, _)) => return true,
+                None => return false,
+            }
+        };
+        self.person_reads(&person, owner, name)
     }
 }
 
@@ -2614,7 +2715,7 @@ fn for_apps(e: Error) -> anyhow::Error {
         Error::StepUpRequired(why) => apps_control::integrations::StepUp(why).into(),
         // A person whose reveals wait on another person's approval: told to ask, as roll secrets says.
         Error::RevealApprovalRequired(why) => apps_control::integrations::Approval { code: "reveal_approval_required", why, lasting: None, link: None }.into(),
-        Error::LastingApprovalRequired(why, l) => apps_control::integrations::Approval { code: "lasting_approval_required", why, lasting: serde_json::to_value(&*l).ok(), link: None }.into(),
+        Error::LastingApprovalRequired(why, ask) => apps_control::integrations::Approval { code: "lasting_approval_required", why, lasting: serde_json::to_value(&ask.lasting).ok(), link: None }.into(),
         e => anyhow::anyhow!("{e}"),
     }
 }
@@ -3252,7 +3353,9 @@ impl apps_control::integrations::SecretSource for ForApps {
             let person = accounts.person(&user).map_err(|e| anyhow::anyhow!("{e}"))?.ok_or_else(|| anyhow::anyhow!("{user} can no longer sign in"))?;
             let deploys = person.admin || {
                 let grant = access.session_grant(&user, None).map_err(|e| anyhow::anyhow!("{e}"))?;
-                grant.allows(&apps_control::gate_resource(&project, Some(&service), &env, false), roll_auth::scope::Action::Deploy) == roll_auth::scope::Outcome::Allow
+                // Its protection as roll apps says it (rolld's resolver asks `Apps::env_protected`).
+                let protected = access.resolvers.protected("apps", &service, &env);
+                grant.allows(&apps_control::gate_resource(&project, Some(&service), &env, false, protected), roll_auth::scope::Action::Deploy) == roll_auth::scope::Outcome::Allow
             };
             // As their request would be: a signed-in person, their session's grant built now. No
             // session is behind it (they set it before roll apps bound references), so step-up
@@ -3409,6 +3512,15 @@ impl s3_server::TargetCredentials for ForStorage {
     }
 }
 
+/// A reference's refusal that waits on another person's approval, as another product answers it
+/// (`roll_secrets::Error::approval`).
+fn refused_approval(e: &roll_secrets::Refusal) -> Option<roll_auth::approval::Approval> {
+    match e {
+        roll_secrets::Refusal::Failed(e) => e.approval(),
+        _ => None,
+    }
+}
+
 /// roll secrets for roll's MCP gateway (`roll_mcp::gateway::SecretRefs`): a project upstream's
 /// `roll://` credential is bound by whoever registers it (`Secrets::bind_ref`, the caller as a
 /// request to secrets would be) and read as that maker at every request (`resolve_as`, their
@@ -3432,19 +3544,32 @@ impl ForMcp {
     }
 }
 
+/// roll secrets' caller for whoever registers a gateway upstream's `roll://` credential, marked as
+/// a tool call through roll's MCP server where it was one (`Who::mcp`, as [`apps_caller`]): binding
+/// is lasting access, whose approval is the person's to spend, never their agent's.
+fn gateway_caller(secrets: &Secrets, who: &roll_mcp::gateway::Who) -> Result<roll_secrets::Caller, Error> {
+    let caller = secrets.caller_of(who.operator, who.user.as_ref(), who.grant.as_ref())?;
+    Ok(if who.mcp { caller.through_mcp() } else { caller })
+}
+
 impl roll_mcp::gateway::SecretRefs for ForMcp {
     fn bind(&self, upstream: &str, project: &str, reference: &str, who: &roll_mcp::gateway::Who) -> Result<String, roll_access::Error> {
         use roll_access::Error as A;
         let resource = Self::resource(upstream);
-        let caller = self.0.caller_of(who.operator, who.user.as_ref(), who.grant.as_ref()).map_err(|e| A::Forbidden(e.to_string()))?;
-        let maker = self.in_home(&resource, reference, project).and_then(|()| self.0.bind_ref(&resource, reference, &caller)).map_err(|e| match e {
-            roll_secrets::Refusal::NotAllowed(_) | roll_secrets::Refusal::MakerUnreachable(_) | roll_secrets::Refusal::Protected(_) => A::Forbidden(e.to_string()),
-            // A stale session binding one where step-up is asked: confirm it's you, as roll-access asks.
-            roll_secrets::Refusal::Failed(e @ Error::StepUpRequired(_)) => A::ReauthRequired(e.to_string()),
-            // Lasting access where approved reveals are asked: another person approves it first.
-            roll_secrets::Refusal::Failed(e @ (Error::LastingApprovalRequired(..) | Error::RevealApprovalRequired(_))) => A::Forbidden(e.to_string()),
-            roll_secrets::Refusal::Failed(e) => A::Internal(e.to_string()),
-            e => A::BadRequest(e.to_string()),
+        let caller = gateway_caller(&self.0, who).map_err(|e| A::Forbidden(e.to_string()))?;
+        let maker = self.in_home(&resource, reference, project).and_then(|()| self.0.bind_ref(&resource, reference, &caller)).map_err(|e| {
+            // Lasting access where approved reveals are asked: another person approves it first,
+            // asked for with what the refusal carries.
+            if let Some(a) = refused_approval(&e) {
+                return A::ApprovalRequired(Box::new(a));
+            }
+            match e {
+                roll_secrets::Refusal::NotAllowed(_) | roll_secrets::Refusal::MakerUnreachable(_) | roll_secrets::Refusal::Protected(_) => A::Forbidden(e.to_string()),
+                // A stale session binding one where step-up is asked: confirm it's you, as roll-access asks.
+                roll_secrets::Refusal::Failed(e @ Error::StepUpRequired(_)) => A::ReauthRequired(e.to_string()),
+                roll_secrets::Refusal::Failed(e) => A::Internal(e.to_string()),
+                e => A::BadRequest(e.to_string()),
+            }
         })?;
         serde_json::to_value(&maker).ok().and_then(|v| v.as_str().map(str::to_string)).ok_or_else(|| A::Internal("a maker that isn't a string".into()))
     }
@@ -3490,6 +3615,14 @@ impl ForSearch {
     }
 }
 
+/// roll secrets' caller for roll search's writer (`Secrets::caller_of`), marked as a tool call
+/// through roll's MCP server where it was one (`Who::mcp`, as [`apps_caller`]): a repository's
+/// binding is lasting access, whose approval is the person's to spend, never their agent's.
+fn search_caller(secrets: &Secrets, who: &search_control::secret_refs::Who) -> Result<roll_secrets::Caller, Error> {
+    let caller = secrets.caller_of(who.operator, who.user.as_ref(), who.grant.as_ref())?;
+    Ok(if who.mcp { caller.through_mcp() } else { caller })
+}
+
 #[async_trait::async_trait]
 impl search_control::secret_refs::ResourceSecrets for ForSearch {
     async fn may_write(&self, who: &search_control::secret_refs::Who, holder: &search_control::secret_refs::Holder, reference: &str) -> Result<String, search_control::secret_refs::Refused> {
@@ -3497,10 +3630,15 @@ impl search_control::secret_refs::ResourceSecrets for ForSearch {
         let resource = Self::resource(holder);
         let (secrets, reference, who) = (self.0.clone(), reference.to_string(), who.clone());
         tokio::task::spawn_blocking(move || {
-            let caller = secrets.caller_of(who.operator, who.user.as_ref(), who.grant.as_ref()).map_err(|e| Refused::Forbidden(e.to_string()))?;
-            let maker = secrets.bind_ref(&resource, &reference, &caller).map_err(|e| match e {
-                roll_secrets::Refusal::NotAllowed(_) | roll_secrets::Refusal::MakerUnreachable(_) | roll_secrets::Refusal::NotTrusted(_) | roll_secrets::Refusal::Protected(_) | roll_secrets::Refusal::Failed(Error::StepUpRequired(_) | Error::LastingApprovalRequired(..)) => Refused::Forbidden(e.to_string()),
-                e => Refused::Invalid(e.to_string()),
+            let caller = search_caller(&secrets, &who).map_err(|e| Refused::Forbidden(e.to_string()))?;
+            let maker = secrets.bind_ref(&resource, &reference, &caller).map_err(|e| {
+                if let Some(a) = refused_approval(&e) {
+                    return Refused::ApprovalRequired(Box::new(a));
+                }
+                match e {
+                    roll_secrets::Refusal::NotAllowed(_) | roll_secrets::Refusal::MakerUnreachable(_) | roll_secrets::Refusal::NotTrusted(_) | roll_secrets::Refusal::Protected(_) | roll_secrets::Refusal::Failed(Error::StepUpRequired(_)) => Refused::Forbidden(e.to_string()),
+                    e => Refused::Invalid(e.to_string()),
+                }
             })?;
             Ok(maker.to_string())
         })
@@ -3533,7 +3671,7 @@ impl search_control::secret_refs::ResourceSecrets for ForSearch {
         let resource = Self::resource(holder);
         let (secrets, who, to, value) = (self.0.clone(), who.clone(), to.clone(), search_control::secret_refs::Revealed::new(value.expose()));
         tokio::task::spawn_blocking(move || {
-            let caller = secrets.caller_of(who.operator, who.user.as_ref(), who.grant.as_ref()).map_err(|e| Refused::Forbidden(e.to_string()))?;
+            let caller = search_caller(&secrets, &who).map_err(|e| Refused::Forbidden(e.to_string()))?;
             let project = secrets.project_for(&resource, to.project.as_deref()).map_err(|e| Refused::Invalid(e.to_string()))?;
             // Checked with the password about to be set: a password or pattern rule judges it now.
             let batch = store_batch(&to, store_tags(&secrets, &project, &to, &caller), value.expose().to_string(), None);
@@ -3564,7 +3702,7 @@ impl search_control::secret_refs::ResourceSecrets for ForSearch {
         use search_control::secret_refs::Refused;
         let (secrets, who, to, target) = (self.0.clone(), who.clone(), to.clone(), target.clone());
         tokio::task::spawn_blocking(move || {
-            let caller = secrets.caller_of(who.operator, who.user.as_ref(), who.grant.as_ref()).map_err(|e| Refused::Forbidden(e.to_string()))?;
+            let caller = search_caller(&secrets, &who).map_err(|e| Refused::Forbidden(e.to_string()))?;
             let batch = store_batch(&to, store_tags(&secrets, &target.project, &to, &caller), value.expose().to_string(), Some(target.version));
             drop(value);
             secrets.batch(&target.project, &to.environment, batch, &caller).map_err(store_refusal)?;
@@ -3605,6 +3743,9 @@ fn store_batch(to: &search_control::secret_refs::StoreTo, tags: Option<Vec<Strin
 /// A refusal of roll secrets as search says it: what the caller may not do is 403, the rest 400.
 /// Never carries a value (roll secrets' errors don't).
 fn store_refusal(e: Error) -> search_control::secret_refs::Refused {
+    if let Some(a) = e.approval() {
+        return search_control::secret_refs::Refused::ApprovalRequired(Box::new(a));
+    }
     match e {
         Error::Forbidden(m) | Error::Unauthorized(m) => search_control::secret_refs::Refused::Forbidden(m),
         Error::Conflict(_, m) => search_control::secret_refs::Refused::Conflict(m),
@@ -3868,12 +4009,23 @@ impl ForCode {
                 // project's values. Their rules decide references and imports too.
                 Some(a) => {
                     let caller = a.caller(&secrets)?;
-                    match caller.need(roll_secrets::Action::Reveal, &roll_secrets::Scope::at(&project, &slug, &path)) {
+                    let at = roll_secrets::Scope::at(&project, &slug, &path);
+                    let may_not = || -> anyhow::Error { code_control::Refused(format!("{} may not reveal {environment}", caller.principal, environment = if path == "/" { slug.clone() } else { format!("{slug}:{path}") })).into() };
+                    if !caller.allows(roll_secrets::Action::Reveal, &at) {
+                        return Err(may_not());
+                    }
+                    // A protected environment is refused before anything is asked of the person:
+                    // it never goes to a sandbox, so an approved reveal of theirs is never used up
+                    // on one (only a protected environment asks for approved reveals).
+                    if !secrets.untrusted(&project, &caller.clone().not_runtime())?.allows(roll_secrets::Action::Reveal, &at) {
+                        return Err(refuse(format!("{slug} is protected: protected environments never go to checks or sandboxes")));
+                    }
+                    match caller.need(roll_secrets::Action::Reveal, &at) {
                         Ok(()) => {
                             let consumer = format!("{consumer} for {}", caller.principal);
                             (caller, consumer)
                         }
-                        Err(roll_secrets::Error::Forbidden(_)) => return Err(code_control::Refused(format!("{} may not reveal {environment}", caller.principal, environment = if path == "/" { slug.clone() } else { format!("{slug}:{path}") })).into()),
+                        Err(roll_secrets::Error::Forbidden(_)) => return Err(may_not()),
                         Err(e) => return Err(e.into()),
                     }
                 }
@@ -3924,16 +4076,19 @@ struct Asker {
     operator: bool,
     user: Option<roll_auth::SignedIn>,
     grant: Option<roll_auth::Grant>,
+    mcp: bool,
 }
 
 impl Asker {
     /// As roll secrets answers a request of theirs; one it wouldn't answer at all (a roll code
     /// owner token is no one to roll secrets) is refused.
     fn caller(&self, secrets: &Secrets) -> anyhow::Result<roll_secrets::Caller> {
-        secrets.caller_of(self.operator, self.user.as_ref(), self.grant.as_ref()).map_err(|e| match e {
+        let caller = secrets.caller_of(self.operator, self.user.as_ref(), self.grant.as_ref()).map_err(|e| match e {
             roll_secrets::Error::Unauthorized(_) => code_control::Refused("copying secrets into a sandbox needs a session, the operator token or a roll token (rlt_…) that may reveal them".into()).into(),
             e => anyhow::Error::from(e),
-        })
+        })?;
+        // A tool call through roll's MCP server never uses an approved reveal (as [`apps_caller`]).
+        Ok(if self.mcp { caller.through_mcp() } else { caller })
     }
 }
 
@@ -3972,7 +4127,7 @@ impl code_control::SecretEnv for ForCode {
         })?;
         let (environment, asker) = (environment.to_string(), asker.clone());
         tokio::task::spawn_blocking(move || {
-            let caller = secrets.caller_of(asker.operator, asker.user.as_ref(), asker.grant.as_ref()).map_err(|e| match e {
+            let caller = code_caller(&secrets, &asker).map_err(|e| match e {
                 // A roll code owner token is no one to roll secrets.
                 Error::Unauthorized(_) => code_control::Error::Forbidden("a runner's secrets environments are chosen by someone roll secrets knows: a session, the operator token or a roll token (rlt_…) that may reveal them".into()),
                 e => for_code(e),
@@ -4005,7 +4160,7 @@ impl code_control::SecretEnv for ForCode {
     }
 
     async fn for_owner(&self, owner: &str, project: &str, environment: &str, consumer: &str, who: code_control::Asker<'_>) -> anyhow::Result<code_control::Revealed> {
-        let asker = Asker { operator: who.operator, user: who.user.cloned(), grant: who.grant.cloned() };
+        let asker = Asker { operator: who.operator, user: who.user.cloned(), grant: who.grant.cloned(), mcp: who.mcp };
         let (secrets, ws) = self.0.get().cloned().ok_or_else(|| anyhow::anyhow!("roll secrets is starting"))?;
         let prefix = format!("{owner}/");
         // One of the owner's repositories on its canvas, which the project may reach.
@@ -4145,7 +4300,7 @@ impl code_control::SecretEnv for ForCode {
         let secrets = self.secrets()?;
         let (repo, asker, prefer) = (repo.to_string(), asker.clone(), prefer.map(str::to_string));
         let t = tokio::task::spawn_blocking(move || {
-            let caller = secrets.caller_of(asker.operator, asker.user.as_ref(), asker.grant.as_ref())?;
+            let caller = code_caller(&secrets, &asker)?;
             secrets.found_target(&repo, prefer.as_deref(), &caller)
         })
         .await
@@ -4158,7 +4313,7 @@ impl code_control::SecretEnv for ForCode {
         let secrets = self.secrets()?;
         let (repo, asker) = (repo.to_string(), asker.clone());
         let s = tokio::task::spawn_blocking(move || {
-            let caller = secrets.caller_of(asker.operator, asker.user.as_ref(), asker.grant.as_ref())?;
+            let caller = code_caller(&secrets, &asker)?;
             secrets.store_found(&repo, c.environment.as_deref(), c.prefer.as_deref(), &c.path, &c.key, c.value.0, c.message, &caller)
         })
         .await
@@ -4222,11 +4377,20 @@ impl ForCode {
     }
 }
 
+/// roll secrets' caller for roll code's asker (`Secrets::caller_of`), marked as a tool call through
+/// roll's MCP server where it was one (`SecretsAsker::mcp`, as [`apps_caller`]): a runner's
+/// environment, a found credential's store and a `roll://` key's binding never use the approved
+/// reveal that's the person's to spend, never their agent's.
+fn code_caller(secrets: &Secrets, asker: &code_control::SecretsAsker) -> Result<roll_secrets::Caller, Error> {
+    let caller = secrets.caller_of(asker.operator, asker.user.as_ref(), asker.grant.as_ref())?;
+    Ok(if asker.mcp { caller.through_mcp() } else { caller })
+}
+
 /// A `roll://` key roll code keeps for `resource` (an owner's reviewer, an agent machine's
 /// endpoint), bound to the request's caller (`Secrets::bind_ref`): the maker to keep, as roll
 /// code's API answers a refusal. On the store's blocking threads.
 fn bind_for_code(secrets: &Secrets, resource: &roll_secrets::ResourceRef, reference: &str, asker: &code_control::SecretsAsker) -> code_control::Result<String> {
-    let caller = secrets.caller_of(asker.operator, asker.user.as_ref(), asker.grant.as_ref()).map_err(|e| match e {
+    let caller = code_caller(secrets, asker).map_err(|e| match e {
         // A roll code owner token is no one to roll secrets.
         Error::Unauthorized(_) => code_control::Error::Forbidden("a roll:// key is set by someone roll secrets knows: a session, the operator token or a roll token (rlt_…) that may reveal it".into()),
         e => for_code(e),
@@ -4253,6 +4417,9 @@ fn machine_refusal(e: roll_secrets::Refusal) -> anyhow::Error {
 /// roll secrets' answer as roll code's API answers it (the same statuses).
 fn for_code(e: Error) -> code_control::Error {
     use code_control::Error as C;
+    if let Some(a) = e.approval() {
+        return C::ApprovalRequired(Box::new(a));
+    }
     match e {
         Error::BadRequest(m) => C::Invalid(m),
         Error::Unauthorized(_) => C::Unauthorized,
@@ -4413,7 +4580,7 @@ mod tests {
         let opts = roll_secrets::Options {
             keyring: Ok(roll_secrets::Keyring::new(&"k".repeat(32), None).unwrap()),
             key_source: roll_secrets::KeySource::Env,
-            links: super::links(super::Api::default(), None, None),
+            links: super::links(super::Api::default(), None, None, None),
             syncs: Default::default(),
             open: true,
             trust_forwarded_for: false,
@@ -4593,7 +4760,7 @@ mod tests {
         let opts = roll_secrets::Options {
             keyring: Ok(roll_secrets::Keyring::new(&"k".repeat(32), None).unwrap()),
             key_source: roll_secrets::KeySource::Env,
-            links: super::links(api, None, None),
+            links: super::links(api, None, None, None),
             syncs: Default::default(),
             open: true,
             trust_forwarded_for: false,
@@ -5064,41 +5231,13 @@ mod tests {
     #[tokio::test(flavor = "multi_thread")]
     async fn a_sandbox_gets_an_environment_only_for_someone_who_may_reveal_it() {
         use code_control::SecretEnv;
-        use tower::ServiceExt;
         let dir = tempfile::tempdir().unwrap();
         let ws_db = code_sql::Db::open_or_test(&code_sql::Target::Sqlite(dir.path().join("workspace.db")), "workspace").unwrap();
         let ws = Arc::new(roll_workspace::Workspace::new(ws_db).unwrap());
         let project = ws.create("", "shop", "", None).unwrap().id;
         ws.place(roll_workspace::Scope::All, &project, roll_workspace::Kind::Repo, "acme/api", 0.0, 0.0).unwrap();
-        let db = code_sql::Db::open_or_test(&code_sql::Target::Sqlite(dir.path().join("secrets.db")), "secrets").unwrap();
-        let opts = roll_secrets::Options {
-            keyring: Ok(roll_secrets::Keyring::new(&"k".repeat(32), None).unwrap()),
-            key_source: roll_secrets::KeySource::Env,
-            links: Default::default(),
-            syncs: Default::default(),
-            open: false,
-            trust_forwarded_for: false,
-            web_url: None,
-            deliver: None,
-            grants: None,
-            people: None,
-            kms: None,
-            sts: None,
-            outside: None,
-            directory: None,
-            github: None,
-            clouds: None,
-            workloads: None,
-            gateways: None,
-        };
-        let secrets = Arc::new(roll_secrets::Secrets::new(db, ws.clone(), opts).unwrap());
-        let mut set = axum::http::Request::put(format!("/v1/secrets/projects/{project}/environments/development/secrets/DB_URL"))
-            .header("content-type", "application/json")
-            .body(axum::body::Body::from(json!({ "value": "postgres://dev" }).to_string()))
-            .unwrap();
-        set.extensions_mut().insert(roll_auth::Operator);
-        let r = roll_secrets::router(secrets.clone()).oneshot(set).await.unwrap();
-        assert!(r.status().is_success(), "{}", r.status());
+        let secrets = bare_secrets(dir.path(), ws.clone(), None);
+        as_operator(&secrets, "PUT", &format!("/v1/secrets/projects/{project}/environments/development/secrets/DB_URL"), json!({ "value": "postgres://dev" })).await;
         let code = super::ForCode::default();
         code.set(secrets.clone(), ws);
         let grant = |id: &str, on: &str| {
@@ -5109,19 +5248,19 @@ mod tests {
         // A token with code manage but no reveal here, and a code owner token (no one to roll
         // secrets): refused, and nothing read.
         let other = grant("tok_other", "prj_other");
-        let asker = code_control::Asker { operator: true, user: None, grant: Some(&other) };
+        let asker = code_control::Asker { operator: true, user: None, grant: Some(&other), mcp: false };
         assert!(refused(code.for_owner("acme", "shop", "development", "sandbox:sbx_1", asker).await).is_some_and(|m| m.contains("may not reveal development")));
         assert!(refused(code.for_owner("acme", "shop", "development", "sandbox:sbx_1", code_control::Asker::default()).await).is_some());
         // A token that may reveal it, and the operator: the values, and who copied them.
         let mine = grant("tok_mine", &project);
-        let got = code.for_owner("acme", "shop", "development", "sandbox:sbx_2", code_control::Asker { operator: true, user: None, grant: Some(&mine) }).await.unwrap();
+        let got = code.for_owner("acme", "shop", "development", "sandbox:sbx_2", code_control::Asker { operator: true, user: None, grant: Some(&mine), mcp: false }).await.unwrap();
         assert_eq!((got.by.as_str(), got.values), ("token:tok_mine", vec![("DB_URL".to_string(), "postgres://dev".to_string())]));
-        let got = code.for_owner("acme", "shop", "development", "sandbox:sbx_3", code_control::Asker { operator: true, user: None, grant: None }).await.unwrap();
+        let got = code.for_owner("acme", "shop", "development", "sandbox:sbx_3", code_control::Asker { operator: true, user: None, grant: None, mcp: false }).await.unwrap();
         assert_eq!(got.by, "operator");
         // Never production as a project starts (protected, nobody set it so), not even the
         // operator's copy, and not for a check naming it.
         let protected = |e: Option<anyhow::Error>| e.is_some_and(|e| e.to_string().contains("production is protected"));
-        assert!(protected(code.for_owner("acme", "shop", "production", "sandbox:sbx_4", code_control::Asker { operator: true, user: None, grant: None }).await.err()));
+        assert!(protected(code.for_owner("acme", "shop", "production", "sandbox:sbx_4", code_control::Asker { operator: true, user: None, grant: None, mcp: false }).await.err()));
         assert!(protected(code.resolve(project.clone(), "production", "check:acme/api#deploy", None).await.err()));
         let audit = secrets.audit(&project, roll_secrets::AuditFilter::default(), &roll_secrets::Caller::operator()).unwrap();
         // The read is the person's or token's own, for the sandbox.
@@ -5129,6 +5268,218 @@ mod tests {
         assert!(reads.contains(&("token:tok_mine", "resolved 1 value for sandbox:sbx_2 for token:tok_mine")), "{reads:?}");
         assert!(reads.contains(&("operator", "resolved 1 value for sandbox:sbx_3 for operator")), "{reads:?}");
         assert!(!reads.iter().any(|(_, s)| s.contains("sbx_1")), "a refused copy read nothing: {reads:?}");
+    }
+
+    /// Every `usr_…` is an admin who can sign in.
+    struct Admins;
+
+    impl roll_secrets::People for Admins {
+        fn person(&self, user: &str) -> Result<Option<roll_secrets::Person>, String> {
+            Ok(user.starts_with("usr_").then_some(roll_secrets::Person { admin: true, code_owner: None }))
+        }
+    }
+
+    /// roll secrets with no outside services, on `ws`, in `dir`, knowing `people`.
+    fn bare_secrets(dir: &std::path::Path, ws: Arc<roll_workspace::Workspace>, people: Option<Arc<dyn roll_secrets::People>>) -> Arc<roll_secrets::Secrets> {
+        let db = code_sql::Db::open_or_test(&code_sql::Target::Sqlite(dir.join("secrets.db")), "secrets").unwrap();
+        let opts = roll_secrets::Options {
+            keyring: Ok(roll_secrets::Keyring::new(&"k".repeat(32), None).unwrap()),
+            key_source: roll_secrets::KeySource::Env,
+            links: Default::default(),
+            syncs: Default::default(),
+            open: false,
+            trust_forwarded_for: false,
+            web_url: None,
+            deliver: None,
+            grants: None,
+            people,
+            kms: None,
+            sts: None,
+            outside: None,
+            directory: None,
+            github: None,
+            clouds: None,
+            workloads: None,
+            gateways: None,
+        };
+        Arc::new(roll_secrets::Secrets::new(db, ws, opts).unwrap())
+    }
+
+    /// A request of the operator's to roll secrets' own routes, which must succeed.
+    async fn as_operator(secrets: &Arc<roll_secrets::Secrets>, method: &str, path: &str, body: Json) {
+        use tower::ServiceExt;
+        let mut req = axum::http::Request::builder().method(method).uri(path).header("content-type", "application/json").body(axum::body::Body::from(body.to_string())).unwrap();
+        req.extensions_mut().insert(roll_auth::Operator);
+        let r = roll_secrets::router(secrets.clone()).oneshot(req).await.unwrap();
+        assert!(r.status().is_success(), "{method} {path}: {}", r.status());
+    }
+
+    /// Two fleet nodes in process (`roll_cluster`, one Memory backend): a request with `sent`'s
+    /// extensions forwarded from `a` to `b` arrives with what `b`'s handler sees behind
+    /// `accept_forwarded` (rolld's outermost layer), plus the person `b`'s gate signs in from the
+    /// forwarded cookie. Also the owner's answer to a forged hop mark.
+    struct Fleet {
+        a: Arc<roll_cluster::Cluster>,
+        b: Arc<roll_cluster::Cluster>,
+        url: String,
+        seen: tokio::sync::Mutex<tokio::sync::mpsc::UnboundedReceiver<axum::http::Extensions>>,
+    }
+
+    impl Fleet {
+        const SECRET: &'static [u8] = b"0123456789abcdef0123456789abcdef";
+
+        async fn start() -> Fleet {
+            let store = roll_cluster::MemoryStore::new();
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let url = format!("http://{}", listener.local_addr().unwrap());
+            let join = |id: &'static str, url: String| {
+                let store = store.clone();
+                tokio::task::spawn_blocking(move || roll_cluster::Cluster::join(Box::new(roll_cluster::Memory::new(store)), roll_cluster::ClusterConfig::for_tests(id, url, Fleet::SECRET)).unwrap())
+            };
+            let b = join("b", url.clone()).await.unwrap();
+            let a = join("a", "http://127.0.0.1:9".into()).await.unwrap();
+            let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+            let app = axum::Router::new()
+                .route(
+                    "/v1/code/repos/acme/api",
+                    axum::routing::any(move |req: axum::extract::Request| {
+                        let _ = tx.send(req.extensions().clone());
+                        async { "ok" }
+                    }),
+                )
+                .layer(axum::middleware::from_fn_with_state(b.clone(), roll_cluster::accept_forwarded));
+            tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+            Fleet { a, b, url, seen: tokio::sync::Mutex::new(rx) }
+        }
+
+        async fn hop(&self, sent: &axum::http::Extensions, person: &roll_auth::SignedIn) -> axum::http::Extensions {
+            let mut req = axum::http::Request::post("/v1/code/repos/acme/api").body(axum::body::Body::empty()).unwrap();
+            *req.extensions_mut() = sent.clone();
+            req.extensions_mut().remove::<roll_auth::SignedIn>();
+            let r = self.a.forward(&self.b.node(), req, 0).await;
+            assert_eq!(r.status(), 200);
+            let mut got = self.seen.lock().await.recv().await.unwrap();
+            assert_eq!(got.get::<roll_cluster::Forwarded>().map(|f| f.node.as_str()), Some("a"), "it hopped");
+            assert!(got.get::<roll_auth::mcp::McpCall>().is_none(), "no McpCall crosses");
+            got.insert(person.clone());
+            got
+        }
+
+        /// The owner's answer to a hop whose mark nobody signed: added to a signed hop, or sent alone.
+        async fn forged(&self, mark: &str) -> u16 {
+            let http = reqwest::Client::builder().no_proxy().build().unwrap();
+            let path = "/v1/code/repos/acme/api";
+            let mut signed = self.a.sign(&axum::http::Method::POST, path);
+            signed.insert("x-roll-code-mcp", mark.parse().unwrap());
+            let added = http.post(format!("{}{path}", self.url)).headers(signed).send().await.unwrap().status().as_u16();
+            let alone = http.post(format!("{}{path}", self.url)).header("x-roll-code-mcp", mark).send().await.unwrap().status().as_u16();
+            assert_eq!(added, alone);
+            added
+        }
+    }
+
+    /// A call through roll's MCP server into roll code or roll search
+    /// (`roll_auth::mcp::through_mcp_server`: roll-mcp's `McpCall`, or, on the owner a fleet's
+    /// forward reaches, the hop's signed mark as `McpHop` or `AgentCall`) never uses a person's
+    /// approved reveal, as secrets' own routes don't (docs/secrets.md, "Approved reveals"). Where
+    /// production asks for approved reveals, an admin's look approval isn't spent by her agent
+    /// enabling a runner's production secrets, nor her lasting approval by its binding a search
+    /// repository's reference to production, on the node that took the call or on the owner it's
+    /// forwarded to (her session's call included): all are refused, the approvals stay unspent, and
+    /// her own calls (forwarded too) then use them. A hop mark nobody signed is refused.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_call_through_roll_mcp_never_spends_a_persons_approval_in_code_or_search() {
+        use code_control::SecretEnv;
+        use search_control::secret_refs::ResourceSecrets;
+        let dir = tempfile::tempdir().unwrap();
+        let ws_db = code_sql::Db::open_or_test(&code_sql::Target::Sqlite(dir.path().join("workspace.db")), "workspace").unwrap();
+        let ws = Arc::new(roll_workspace::Workspace::new(ws_db).unwrap());
+        let project = ws.create("", "shop", "", None).unwrap().id;
+        ws.place(roll_workspace::Scope::All, &project, roll_workspace::Kind::Repo, "acme/api", 0.0, 0.0).unwrap();
+        ws.place(roll_workspace::Scope::All, &project, roll_workspace::Kind::Search, "srch_logs", 0.0, 0.0).unwrap();
+        let secrets = bare_secrets(dir.path(), ws.clone(), Some(Arc::new(Admins)));
+        let production = format!("/v1/secrets/projects/{project}/environments/production");
+        as_operator(&secrets, "PUT", &format!("{production}/secrets/DB_URL"), json!({ "value": "fake-production-url" })).await;
+        as_operator(&secrets, "PUT", &format!("{production}/policy"), json!({ "protected": true, "approvals": 0, "reveal_approval": true })).await;
+        let person = |id: &str| roll_auth::SignedIn { user: id.into(), handle: id.into(), admin: true, code_owner: None, fresh_until: 0, session: format!("ses_{id}") };
+        let (ada, bob) = (person("usr_ada"), person("usr_bob"));
+        let caller = |u: &roll_auth::SignedIn| secrets.caller_of(false, Some(u), None).unwrap();
+        // Ada asks (`look` or `lasting`), Bob approves: the request's id.
+        let approved = |asked: Json| {
+            let (secrets, project, ada, bob) = (secrets.clone(), project.clone(), caller(&ada), caller(&bob));
+            let new: roll_secrets::reveal_requests::NewRevealRequest = serde_json::from_value(asked).unwrap();
+            let r = secrets.open_reveal_request(&project, "production", new, &ada).unwrap();
+            let decided = secrets.decide_reveal_request(&project, "production", &r.id, true, serde_json::from_value(json!({})).unwrap(), &bob).unwrap();
+            assert_eq!(decided.state, "approved");
+            r.id
+        };
+        let state = |id: &str| secrets.reveal_request(&project, "production", id, &caller(&ada)).unwrap().state;
+        // Ada's own request, and her agent's: roll MCP's call on her session.
+        let mut hers = axum::http::Extensions::new();
+        hers.insert(ada.clone());
+        let mut agents = hers.clone();
+        agents.insert(roll_auth::mcp::McpCall { tool: "code_enable_runner".into(), args: Arc::new(json!({})), ip: None, elicits: false, client: None, connection: None, quiet: false, unattended: false, egress: false });
+        // Forwarded to the repo's or cluster's owner on a fleet: her agent's call on her session
+        // (no `AgentCall`: a session is a person to the gate), and a call the gate decided as an
+        // agent's; her own call arrives unmarked.
+        let fleet = Fleet::start().await;
+        let sessions_hop = fleet.hop(&agents, &ada).await;
+        assert!(sessions_hop.get::<roll_auth::mcp::McpHop>().is_some());
+        let mut decided = agents.clone();
+        decided.insert(roll_auth::AgentCall);
+        let agents_hop = fleet.hop(&decided, &ada).await;
+        assert!(agents_hop.get::<roll_auth::AgentCall>().is_some());
+        let hers_hop = fleet.hop(&hers, &ada).await;
+        assert!(!roll_auth::mcp::through_mcp_server(&hers_hop), "unmarked stays unmarked");
+        for mark in ["mcp", "agent"] {
+            assert_eq!(fleet.forged(mark).await, 401, "a hop mark nobody signed");
+        }
+        let no_spend = |e: &str| assert!(e.contains("never uses one") && !e.contains("fake-production-url"), "{e}");
+
+        // roll code: enabling a runner's production secrets reveals production as whoever asks.
+        let code = super::ForCode::default();
+        code.set(secrets.clone(), ws.clone());
+        let look = approved(json!({ "reason": "the runner deploys production" }));
+        for ext in [&agents, &sessions_hop, &agents_hop] {
+            let asker = code_control::SecretsAsker::of(ext);
+            assert!(asker.mcp);
+            match code.enable_for_runner("acme/api", "production", &asker).await {
+                Err(code_control::Error::ApprovalRequired(a)) => no_spend(&a.why),
+                other => panic!("an agent's call spent or skipped her approval: {:?}", other.map_err(|e| e.to_string())),
+            }
+            assert_eq!(state(&look), "approved", "unspent");
+        }
+        let asker = code_control::SecretsAsker::of(&hers_hop);
+        assert!(!asker.mcp);
+        assert_eq!(code.enable_for_runner("acme/api", "production", &asker).await.map_err(|e| e.to_string()).unwrap(), "usr_ada");
+        assert_eq!(state(&look), "used");
+
+        // roll search: a snapshot repository's reference to production is lasting access, bound to
+        // whoever writes it.
+        let search = super::ForSearch(secrets.clone());
+        let holder = search_control::secret_refs::Holder { id: "srch_logs".into(), copy: false, maker: String::new() };
+        let reference = "roll://production/DB_URL";
+        let lasting = match secrets.bind_ref(&roll_secrets::ResourceRef::new(roll_workspace::Kind::Search, "srch_logs"), reference, &caller(&ada)) {
+            Err(roll_secrets::Refusal::Failed(roll_secrets::Error::LastingApprovalRequired(_, ask))) => serde_json::to_value(&ask.lasting).unwrap(),
+            other => panic!("binding production waits on a lasting approval: {:?}", other.map(|m| m.to_string())),
+        };
+        // Refused to Ada herself, roll search answers what she asks with, as roll secrets would.
+        let refused = search.may_write(&search_control::secret_refs::Who::of(&hers), &holder, reference).await.unwrap_err();
+        let answer = axum::response::IntoResponse::into_response(search_control::control::ControlError::from(refused.about(reference)));
+        assert_eq!(answer.status(), 403);
+        let body: Json = serde_json::from_slice(&axum::body::to_bytes(answer.into_body(), 1 << 20).await.unwrap()).unwrap();
+        assert_eq!((&body["code"], &body["lasting"], &body["project"]), (&json!("lasting_approval_required"), &lasting, &json!(project)), "{body}");
+        assert!(body["error"].as_str().unwrap().starts_with(reference), "{body}");
+        let kept = approved(json!({ "kind": "lasting", "lasting": lasting, "reason": "the logs cluster's snapshots" }));
+        for ext in [&agents, &sessions_hop, &agents_hop] {
+            match search.may_write(&search_control::secret_refs::Who::of(ext), &holder, reference).await {
+                Err(search_control::secret_refs::Refused::ApprovalRequired(a)) => no_spend(&a.why),
+                other => panic!("an agent's call spent or skipped her approval: {other:?}"),
+            }
+            assert_eq!(state(&kept), "approved", "unspent");
+        }
+        assert_eq!(search.may_write(&search_control::secret_refs::Who::of(&hers_hop), &holder, reference).await.unwrap(), "usr_ada");
+        assert_eq!(state(&kept), "used");
     }
 
     /// An instance's token from roll's issuer goes only to a service its project stands for, in an

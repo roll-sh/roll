@@ -163,6 +163,8 @@ struct Member {
     entry: EntryRow,
     change: Change,
     tip: ChangesetId,
+    /// The batch's tip before it: where its range on the default branch starts.
+    onto: Option<ChangesetId>,
 }
 
 impl Code {
@@ -391,6 +393,21 @@ impl Code {
                     Some(Blocker::new("regressions", format!("against main's preview: {routes} route(s) slower, {errors} new error(s): fix them, or someone else accepts them on its preview")))
                 } else {
                     None
+                }
+            }
+            // The people named sign off on its preview as a whole, each at its head (asked once
+            // the preview is up there). Its own author's never counts: previews never asks them.
+            "sign_off" => {
+                let Some(s) = e.sign_off.as_ref().filter(|s| same_head(&s.head, &c.head)) else {
+                    return Some(Blocker::new("sign_off", "nobody has been asked to sign off on its preview at its head yet"));
+                };
+                let own: Vec<&str> = s.signed.iter().map(String::as_str).filter(|by| own(Some(by))).collect();
+                match s.state.as_str() {
+                    "signed" if own.is_empty() => None,
+                    "signed" => Some(Blocker::new("sign_off", "its preview was signed off by its own author: someone else must sign off")),
+                    "waiting" => Some(Blocker::new("sign_off", format!("its preview waits for a sign-off from {}", s.waiting.join(", ")))),
+                    "nobody" => Some(Blocker::new("sign_off", "nobody named to sign off on its preview can: name someone other than its author (`@roll preview sign-off @handle`, or the project's preview rules)")),
+                    _ => Some(Blocker::new("sign_off", "nobody has been asked to sign off on its preview at its head yet (they're asked once it's up)")),
                 }
             }
             _ => None,
@@ -713,7 +730,7 @@ impl Code {
                         let tip = e.landed_as.clone().unwrap_or_default();
                         self.db.finish_entry(&e.id, EntryState::Landed, None, Some(&tip))?;
                         if let Some(c) = self.db.change(&e.change_id)? {
-                            self.mark_landed_as(&c, &tip, None)?;
+                            self.mark_landed_as(&c, &tip, None, None)?;
                         }
                         self.queue_landed(&e);
                         info!(repo = %r.full_name(), change = %e.change_id, "a batch that was landing when roll stopped did land");
@@ -873,7 +890,15 @@ impl Code {
                 self.eject(&r, &e, &c, &format!("can't land: {why}"), None)?;
                 continue;
             }
-            let cs = self.store.resolve_or_404(repo_id, &c.head)?;
+            // Its commits, or (squashing) its one changeset, made once a head.
+            let cs = match self.land_tip(&r, &c, &self.signature(&Caller::Admin, None)).await {
+                Ok(cs) => cs,
+                Err(err @ Error::Coded(409, ..)) => {
+                    self.eject(&r, &e, &c, &format!("can't land: {err}"), None)?;
+                    continue;
+                }
+                Err(err) => return Err(err.into()),
+            };
             ready.push((e, c, cs));
         }
         if ready.is_empty() {
@@ -903,9 +928,9 @@ impl Code {
                 Ok(l) if l.already => {
                     // Already on the default branch (it landed some other way).
                     self.db.finish_entry(&e.id, EntryState::Landed, None, Some(&cs_id(&cs)))?;
-                    self.mark_landed_as(&c, &cs_id(&cs), None)?;
+                    self.mark_landed_as(&c, &cs_id(&cs), None, None)?;
                 }
-                Ok(l) => members.push(Member { entry: e, change: c, tip: l.changeset }),
+                Ok(l) => members.push(Member { entry: e, change: c, tip: l.changeset, onto: l.previous }),
                 Err(LandError::Conflict(k)) => self.eject_conflict(&r, &e, &c, &k)?,
                 Err(LandError::Other(err)) => self.eject(&r, &e, &c, &format!("couldn't be rebased onto {}: {err:#}", r.default_branch), None)?,
             }
@@ -1251,7 +1276,7 @@ impl Code {
             let tip = cs_id(&m.tip);
             self.db.finish_entry(&m.entry.id, EntryState::Landed, None, Some(&tip))?;
             if let Some(c) = self.db.change(&m.change.id)? {
-                self.mark_landed_as(&c, &tip, None)?;
+                self.mark_landed_as(&c, &tip, m.onto.as_ref(), None)?;
             }
             self.queue_landed(&m.entry);
         }

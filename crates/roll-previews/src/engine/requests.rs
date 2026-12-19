@@ -491,7 +491,8 @@ impl Engine {
     }
 
     /// What of each of `rows` waits on one person (`GET /v1/previews?for=me`; docs/previews.md,
-    /// "Waiting on you"), by preview, only those with anything: its change asks them for a review
+    /// "Waiting on you"), by preview, only those with anything: it asked them to sign off at its
+    /// head and they haven't (`sign_off`), its change asks them for a review
     /// of its head (roll code's review requests, by their own roll code owner:
     /// [`crate::ports::Source::review_asked`], read for sure: an error refuses), and its open
     /// notes (`open`: [`Engine::open_notes_in`] of the same rows) assigned to their account
@@ -507,6 +508,26 @@ impl Engine {
             let asked = self.source.review_asked(&changes, owner).await.map_err(|e| Error::Internal(format!("reading who is asked to review: {e:#}")))?;
             for r in live.iter().filter(|r| r.change_id.as_ref().is_some_and(|c| asked.contains(c))) {
                 out.entry(r.id.clone()).or_default().review = true;
+            }
+        }
+        // A sign-off asked of them at its head (while the project still asks for one, and their
+        // own role still opens its previews: only then would theirs count).
+        let asked = self.store.sign_offs_asked_of(user)?;
+        let signing: Vec<&Row> = live.iter().filter(|r| asked.iter().any(|(id, head)| *id == r.id && *head == r.head)).copied().collect();
+        if !signing.is_empty() {
+            let mut projects: Vec<String> = signing.iter().map(|r| r.project_id.clone()).collect();
+            projects.sort();
+            projects.dedup();
+            projects.retain(|p| self.store.settings(p).is_ok_and(|s| s.sign_off != crate::settings::SignOffRule::Off));
+            let (visitors, u) = (self.visitors.get().cloned(), user.to_string());
+            let theirs: Vec<String> = tokio::task::spawn_blocking(move || match visitors {
+                Some(v) => projects.into_iter().filter(|p| v.opens(&u, p)).collect(),
+                None => Vec::new(),
+            })
+            .await
+            .map_err(|e| Error::Internal(format!("reading your projects: {e}")))?;
+            for r in signing.into_iter().filter(|r| theirs.contains(&r.project_id)) {
+                out.entry(r.id.clone()).or_default().sign_off = true;
             }
         }
         let noted: Vec<&Row> = live.into_iter().filter(|r| open.contains_key(&r.id)).collect();
@@ -566,6 +587,35 @@ impl Engine {
             Ok(None) => {}
             Err(e) => tracing::warn!(change = %change, error = %e, "previews: finding a noted change's preview"),
         }
+    }
+
+    /// Whether grant `grant` (its id; `agent`: asked through roll's MCP server) may make the write
+    /// into roll code that a previews route makes for it on preview `r`'s change: roll code's own
+    /// route for `what`, decided by rolld's gate as that request would be
+    /// ([`crate::ports::Gate`]). The change's repo is named as roll code names it now. A preview
+    /// of no change writes nothing there (the routes say so themselves); with no gate to ask, no
+    /// grant does.
+    pub async fn grant_writes_code(&self, r: &Row, grant: &str, agent: bool, what: CodeWrite) -> bool {
+        let Some(change) = r.change_id.as_deref() else { return true };
+        let Some(gate) = self.gate.get() else { return false };
+        let path = match what {
+            CodeWrite::Comment => format!("/v1/code/changes/{change}/comments"),
+            CodeWrite::Review => format!("/v1/code/changes/{change}/reviews"),
+            CodeWrite::Work => {
+                let repo = self.source.change(change).await.ok().flatten().map_or_else(|| r.repo.clone(), |c| c.repo);
+                format!("/v1/code/repos/{repo}/work")
+            }
+        };
+        gate.may(grant, agent, "POST", &path).await
+    }
+
+    /// [`Engine::grant_writes_code`] for a signed-in person on their session (no grant of theirs
+    /// decides a write into roll code): whether `person` may make roll code's own route for
+    /// `what` on preview `r`'s change themselves, as roll code decides it for them now
+    /// ([`crate::ports::Source::person_writes`]). A preview of no change writes nothing there.
+    pub async fn person_writes_code(&self, r: &Row, person: &roll_auth::SignedIn, what: CodeWrite) -> Result<bool> {
+        let Some(change) = r.change_id.as_deref() else { return Ok(true) };
+        self.source.person_writes(change, person, what).await.map_err(|e| Error::Internal(format!("{e:#}")))
     }
 
     /// `POST …/{id}/notes/{note}/work`: the note made a work item on its change's repo (roll
@@ -2244,7 +2294,7 @@ impl Engine {
                 let user = if t.why.by_account() { Some(t.to.clone()) } else { v.account(&t.to)? };
                 let Some(user) = user else { return Ok(false) };
                 let (wants, what, stop) = match t.why {
-                    Why::Failed | Why::Assigned => (store.preview_mail(&user)?, Unsubscribe::Failed, "Stop mail about your pushes' failed previews and notes assigned to you"),
+                    Why::Failed | Why::Assigned | Why::SignOff => (store.preview_mail(&user)?, Unsubscribe::Failed, "Stop mail about your pushes' failed previews, notes assigned to you and sign-offs asked of you"),
                     why => (store.note_mail(&user)?.wants(why), Unsubscribe::Notes, "Stop all of it"),
                 };
                 if !wants {
@@ -2571,7 +2621,7 @@ impl Engine {
     /// (Vercel's branch-scoped variables, Railway's per-environment ones). Its services redeploy
     /// with them. roll's own (`ROLL_*`, `PORT`) and its branches' are refused: those always win.
     pub async fn set_vars(&self, id: &str, changes: BTreeMap<String, Option<String>>) -> Result<BTreeMap<String, String>> {
-        self.set_vars_as(id, changes, &crate::ports::Asker { operator: true, user: None, grant: None }).await
+        self.set_vars_as(id, changes, &crate::ports::Asker { operator: true, user: None, grant: None, mcp: false }).await
     }
 
     /// [`Engine::set_vars`] by `who`: a value that's a reference to another environment's key
@@ -2606,6 +2656,12 @@ impl Engine {
                 let base = self.store.settings(&r.project_id)?.secrets.base;
                 if env != base && !reveal.may_reveal(who, &r.project_id, &env, &folder) {
                     return Err(Error::Forbidden(format!("{k}: naming {env}'s keys needs reveal on {env} in roll secrets")));
+                }
+                // Only the project's rules hold a lasting approval (docs/previews.md, "Secrets").
+                if env != base && reveal.asks_approval(&r.project_id, &env).map_err(|e| Error::Internal(format!("roll secrets: {e}")))? {
+                    return Err(Error::Forbidden(format!(
+                        "{k}: {env} asks for approved reveals, so a preview's own variable can't name its keys: put it in the project's rules (env or env_for) instead, whose save takes a lasting approval"
+                    )));
                 }
             }
         }
@@ -3145,3 +3201,15 @@ mod tests {
     }
 }
 
+
+/// What a previews route writes into roll code for its caller, named by roll code's own route
+/// for it ([`Engine::grant_writes_code`], [`Engine::person_writes_code`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CodeWrite {
+    /// A comment on the preview's change (asking a bot): `POST /v1/code/changes/{id}/comments`.
+    Comment,
+    /// A review on it (a resolved note is said there): `POST /v1/code/changes/{id}/reviews`.
+    Review,
+    /// A work item on its repo: `POST /v1/code/repos/{owner}/{repo}/work`.
+    Work,
+}

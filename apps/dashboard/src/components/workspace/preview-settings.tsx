@@ -1,6 +1,7 @@
 import { AlertTriangle, KeyRound, Plus, X } from "lucide-react";
 import { useEffect, useId, useState, type ReactNode, type TextareaHTMLAttributes } from "react";
-import { GITHUB_ACTIONS_ISSUER, isProduction, issuerForm, issuerRules, parseRelations, parseRouteBudgets, parseSubset, PREVIEW_OIDC_AUDIENCE, previewsApi, relationLines, routeBudgetLines, subsetEstimateLine, subsetLines, unmaskedNote, type IssuerRow, type MaskSuggestion, type MaskSuggestions, type PageState, type PreviewBypass, type PreviewHook, type PreviewJob, type PreviewSettings, type Relation, type ResourceRule, type SettingsPatch, type SubsetEstimate, type SubsetRule } from "@/lib/previews-api";
+import { GITHUB_ACTIONS_ISSUER, isProduction, issuerForm, issuerRules, parseRelations, parseRouteBudgets, parseSubset, PREVIEW_OIDC_AUDIENCE, previewsApi, relationLines, routeBudgetLines, subsetEstimateLine, subsetLines, unmaskedNote, type IssuerRow, type MaskSuggestion, type MaskSuggestions, type PageState, type PreviewBypass, type PreviewDatabase, type PreviewHook, type PreviewJob, type PreviewSettings, type Relation, type ResourceRule, type SettingsPatch, type SubsetEstimate, type SubsetRule } from "@/lib/previews-api";
+import { askOf, type RevealAsk } from "@/lib/reveal-ask";
 import { ApiError, ROLL_API } from "@/lib/roll-api";
 import { keepable } from "@/lib/secret-names";
 import { needsApproval, secretsApi } from "@/lib/secrets-api";
@@ -9,6 +10,7 @@ import { KIND_LABEL, resourceKey } from "@/lib/workspace-resources";
 import { Dialog } from "../agents/ui/dialog";
 import { errorText } from "./previews-common";
 import { Flows } from "./preview-flows";
+import { LastingAsks } from "./preview-lasting";
 import { SeedBase, type SeedBaseSaid } from "./preview-seed-base";
 import { SuggestPreview } from "./preview-suggest";
 import { Connecting, enterSubmits, Switch } from "../ui";
@@ -73,6 +75,8 @@ export function PreviewSettingsDialog({
   // What roll said about the saved seed.base: kept here, so the form a save leaves open starts
   // again on the rules as saved, with it beside the switch.
   const [seedBase, setSeedBase] = useState<SeedBaseSaid | null>(null);
+  // What the rules wait on in roll secrets, kept here too: a save can start the form again.
+  const [asks, setAsks] = useState<RevealAsk[]>([]);
   return (
     <Dialog
       open={open}
@@ -80,6 +84,7 @@ export function PreviewSettingsDialog({
       onExited={() => {
         setKey((k) => k + 1);
         setSeedBase(null);
+        setAsks([]);
       }}
       title="Preview rules"
       lead="Which pull requests get a preview, how their data is branched, and when they sleep and go."
@@ -95,6 +100,8 @@ export function PreviewSettingsDialog({
           onDone={onClose}
           onSaved={onSaved}
           seedBase={seedBase}
+          asks={asks}
+          onAsks={setAsks}
           onSeedBase={(said) => {
             setSeedBase(said);
             if (said.saved) setKey((k) => k + 1);
@@ -130,6 +137,8 @@ function Form({
   onSaved,
   seedBase,
   onSeedBase,
+  asks,
+  onAsks,
 }: {
   projectId: string;
   resources: PlacedResource[];
@@ -138,6 +147,9 @@ function Form({
   onDone: () => void;
   onSaved: (s: PreviewSettings) => void;
   seedBase: SeedBaseSaid | null;
+  /** The lasting approvals the rules wait on in roll secrets (`LastingAsks`). */
+  asks: RevealAsk[];
+  onAsks: (asks: RevealAsk[]) => void;
   onSeedBase: (said: SeedBaseSaid) => void;
 }) {
   const [s, setS] = useState(saved);
@@ -148,6 +160,7 @@ function Form({
   const [skipAuthors, setSkipAuthors] = useState((saved.skip_authors ?? []).join(", "));
   const [egressHosts, setEgressHosts] = useState((saved.egress_hosts ?? []).join(", "));
   const [pages, setPages] = useState((saved.checks.pages ?? []).join(", "));
+  const [signers, setSigners] = useState((saved.sign_off_people ?? []).map((h) => `@${h}`).join(", "));
   const [widths, setWidths] = useState((saved.checks.widths ?? []).join(", "));
   const [openapi, setOpenapi] = useState(saved.checks.openapi ?? "");
   const [storybook, setStorybook] = useState(saved.checks.storybook ?? "");
@@ -161,6 +174,8 @@ function Form({
   // which a save sends back to keep it).
   const [logins, setLogins] = useState(Object.keys(saved.checks.logins ?? {}).length ? JSON.stringify(saved.checks.logins, null, 2) : "");
   const [env, setEnv] = useState<[string, string][]>(Object.entries(saved.env));
+  // `oauth_callback_paths` as rows of (provider host, app path).
+  const [oauthPaths, setOauthPaths] = useState<[string, string][]>(Object.entries(saved.oauth_callback_paths ?? {}));
   // `bypass_issuers` as the switch for GitHub Actions in the project's repos, and other issuers' rows.
   const [ownRepos, setOwnRepos] = useState(() => issuerForm(saved.bypass_issuers).ownRepos);
   const [issuerRows, setIssuerRows] = useState(() => issuerForm(saved.bypass_issuers).rows);
@@ -230,7 +245,7 @@ function Form({
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
-  useEffect(() => setError(null), [s, branches, paths, ignorePaths, skipAuthors, pages, widths, openapi, storybook, endpoints, routeBudgets, states, logins, hide, env, perBranch, ownRepos, issuerRows]);
+  useEffect(() => setError(null), [s, branches, paths, ignorePaths, skipAuthors, signers, pages, widths, openapi, storybook, endpoints, routeBudgets, states, logins, hide, env, oauthPaths, perBranch, ownRepos, issuerRows]);
 
   const next: PreviewSettings = {
     ...s,
@@ -239,6 +254,7 @@ function Form({
     ignore_paths: words(ignorePaths),
     skip_authors: words(skipAuthors),
     egress_hosts: s.egress === "roll" || (s.egress_forks ?? "roll") === "roll" ? words(egressHosts) : [],
+    sign_off_people: words(signers).map((h) => h.replace(/^@/, "").toLowerCase()),
     checks: {
       ...s.checks,
       pages: words(pages),
@@ -257,6 +273,8 @@ function Form({
         .filter(Boolean),
     },
     bypass_issuers: issuers.rules,
+    // Left out while there are none and were none, so an untouched form changes nothing.
+    ...(oauthPaths.length || saved.oauth_callback_paths ? { oauth_callback_paths: Object.fromEntries(oauthPaths.filter(([h]) => h.trim()).map(([h, p]) => [h.trim().toLowerCase(), p.trim()])) } : {}),
     env: Object.fromEntries(env.filter(([k]) => k.trim()).map(([k, v]) => [k.trim(), v])),
     env_for: perBranch
       .filter(([g, k]) => g.trim() && k.trim())
@@ -291,6 +309,9 @@ function Form({
     try {
       const rules = await previewsApi.putSettings(projectId, patch);
       onSaved(rules);
+      // Rules saved that still wait on a lasting approval: said with Ask, and the form stays open.
+      const needed = (rules.lasting_needed ?? []).map((lasting): RevealAsk => ({ project: projectId, env: lasting.environment, path: "/", lasting }));
+      onAsks(needed);
       // A save of the seed or of what its base depends on, with seed.base on: roll says what would
       // stop it, said beside the switch in the form left open on the rules as saved. Nothing to
       // say closes it, as any other save does (the rules say it again when they're opened).
@@ -302,8 +323,11 @@ function Form({
           )
         : null;
       if (said) onSeedBase(said);
-      else onDone();
+      else if (!needed.length) onDone();
     } catch (e) {
+      // A rule that waits on a lasting approval: what to ask for, beside roll's words.
+      const ask = e instanceof ApiError && e.status === 403 ? askOf(`/v1/previews/projects/${encodeURIComponent(projectId)}/settings`, e.body, projectId) : null;
+      onAsks(ask?.lasting ? [ask] : []);
       setError(errorText(e));
     } finally {
       setBusy(false);
@@ -344,6 +368,7 @@ function Form({
       </Section>
 
       <Section title="Data">
+        <DatabaseSource value={s.database ?? null} onChange={(v) => set("database", v)} />
         <Field group label="By default" note="A branch has every row; schema only has the structure and no rows.">
           <Choice value={s.data} options={["branch", "schema"]} onChange={(v) => set("data", v)} labels={{ branch: "Branch", schema: "Schema only" }} />
         </Field>
@@ -693,6 +718,17 @@ function Form({
           <TrustedCi own={ownRepos} onOwn={setOwnRepos} rows={issuerRows} onRows={setIssuerRows} error={issuersError} />
         )}
         <Hooks projectId={projectId} />
+        {saved.oauth_redirect_uri && <OauthCallback uri={saved.oauth_redirect_uri} />}
+        <Field label="Your app's OAuth callback" note="Where roll hands a provider's answer on, on the preview's own host, for a provider not listed below. Empty: Auth.js's /api/auth/callback/<provider> for Google, GitHub, Microsoft, GitLab, Discord and other well-known ones; Google's for the rest.">
+          <input
+            value={s.oauth_callback_path ?? ""}
+            onChange={(e) => set("oauth_callback_path", e.target.value.trim() || null)}
+            placeholder="/api/auth/callback/google"
+            className={`${field} h-8 w-full font-mono text-[12px]`}
+            spellCheck={false}
+          />
+        </Field>
+        <OauthPaths rows={oauthPaths} onRows={setOauthPaths} />
         <Field group label="Mail" note="Previews run on copies of production's people. Caught: their services send mail to roll, where it's listed on the preview and goes no further (mail providers' API keys are removed).">
           <Choice value={s.mail ?? "catch"} options={["catch", "deliver"]} onChange={(v) => set("mail", v)} labels={{ catch: "Caught by roll", deliver: "Delivered" }} />
         </Field>
@@ -792,6 +828,18 @@ function Form({
         >
           <Choice value={s.notes ?? "off"} options={["off", "check", "required"]} onChange={(v) => set("notes", v)} labels={{ off: "Off", check: "A check", required: "Required to land" }} />
         </Field>
+        <Field
+          group
+          label="Sign-off"
+          note="The people you name sign off on a pull request's preview as a whole, at each push: each is mailed once it's up and signs off in roll, never its author. A check posts the roll/sign-off status, pending until every one asked has; required also keeps the pull request from landing in roll until then. A pull request adds people with @roll preview sign-off @handle."
+        >
+          <Choice value={s.sign_off ?? "off"} options={["off", "check", "required"]} onChange={(v) => set("sign_off", v)} labels={{ off: "Off", check: "A check", required: "Required to land" }} />
+        </Field>
+        {(s.sign_off ?? "off") !== "off" && (
+          <Field label="Who signs off" note="Members of this project who can open its previews, by handle (up to 10).">
+            <input value={signers} onChange={(e) => setSigners(e.target.value)} placeholder="@ada, @bob" aria-label="Who signs off" className={`${field} h-8 w-full font-mono text-[12px]`} spellCheck={false} />
+          </Field>
+        )}
         {s.checks.screenshot && (
           <Field label="Other pages" note="Taken with / at each push and compared the same way (up to 10: /pricing, or another service's, admin:/users).">
             <input value={pages} onChange={(e) => setPages(e.target.value)} placeholder="/ only" className={`${field} h-8 w-full font-mono text-[12px]`} spellCheck={false} />
@@ -902,6 +950,7 @@ function Form({
         )}
       </Section>
 
+      <LastingAsks page={projectId} asks={asks} />
       {error && !issuersError && <p className="rounded-lg border border-danger/40 bg-danger/10 px-3 py-2 text-[12px] text-danger">{error}</p>}
       <div className="flex justify-end gap-2">
         <button type="button" onClick={onDone} className="h-8 rounded-lg px-3 text-[12.5px] text-muted hover:bg-fg/[0.05] hover:text-fg">
@@ -949,6 +998,40 @@ function MaskHints({ items, onAdd }: { items: MaskSuggestion[]; onAdd: (add: Mas
         </button>
       )}
     </div>
+  );
+}
+
+/** Where a preview's database comes from: roll's Postgres, or a branch of the project's own Neon project per preview. */
+function DatabaseSource({ value, onChange }: { value: PreviewDatabase | null; onChange: (v: PreviewDatabase | null) => void }) {
+  const neon = value ?? { provider: "neon" as const, project: "", key: "" };
+  const edit = (patch: Partial<PreviewDatabase>) => onChange({ ...neon, ...patch });
+  return (
+    <>
+      <Field group label="Database" note={value ? "Each preview gets a branch of your Neon project, its connection string as DATABASE_URL, deleted with the preview. Masks can't run on it." : "Branches of the Postgres databases on the canvas."}>
+        <Choice value={value ? "neon" : "roll"} options={["roll", "neon"]} labels={{ roll: "roll", neon: "Neon" }} onChange={(v) => onChange(v === "neon" ? neon : null)} />
+      </Field>
+      {value && (
+        <div className="grid grid-cols-2 gap-3">
+          <Field label="Neon project" note="Its id, from the project's settings.">
+            <input value={neon.project} onChange={(e) => edit({ project: e.target.value.trim() })} placeholder="wispy-pond-12345678" className={`${field} h-8 w-full font-mono text-[12px]`} spellCheck={false} />
+          </Field>
+          <Field label="Parent branch" note="A branch id (br-…). Empty: the default branch.">
+            <input
+              value={neon.parent ?? ""}
+              onChange={(e) => edit({ parent: e.target.value.trim() || undefined })}
+              placeholder="default branch"
+              className={`${field} h-8 w-full font-mono text-[12px]`}
+              spellCheck={false}
+            />
+          </Field>
+          <div className="col-span-2">
+            <Field label="API key" note="A key in roll secrets, read by roll only to make and delete branches: never given to the preview's code.">
+              <input value={neon.key} onChange={(e) => edit({ key: e.target.value.trim() })} placeholder="roll://development/NEON_API_KEY" className={`${field} h-8 w-full font-mono text-[12px]`} spellCheck={false} />
+            </Field>
+          </div>
+        </div>
+      )}
+    </>
   );
 }
 
@@ -1200,6 +1283,50 @@ function Hooks({ projectId }: { projectId: string }) {
 
 /** A setting: one control's label around it, or (`group`) several controls' own labels named
  *  together. A label around labels names every control inside it after the whole field. */
+/** The project's stable OAuth redirect URI (docs/previews.md, "OAuth callbacks"), to register once with the provider. */
+function OauthCallback({ uri }: { uri: string }) {
+  const [copied, setCopied] = useState(false);
+  return (
+    <Field group label="OAuth sign-in" note="Add this redirect URI to your OAuth app once (Google, GitHub, any provider). Trusted previews get it as ROLL_OAUTH_REDIRECT_URI: use it as your app's redirect URI.">
+      <span className="flex items-center gap-2">
+        <code className={`${field} flex h-8 min-w-0 flex-1 items-center break-all font-mono text-[12px]`}>{uri}</code>
+        <button
+          type="button"
+          className="h-7 rounded-md border border-line-2 px-2.5 text-[12px] text-muted transition-colors hover:text-fg"
+          onClick={() => copyPlain(uri).then(() => setCopied(true), () => setCopied(false))}
+        >
+          {copied ? "Copied" : "Copy"}
+        </button>
+      </span>
+    </Field>
+  );
+}
+
+/** `oauth_callback_paths`: a provider's authorize host → the app's path for its answer. */
+function OauthPaths({ rows, onRows }: { rows: [string, string][]; onRows: (r: [string, string][]) => void }) {
+  const input = `${field} h-8 min-w-0 flex-1 font-mono text-[12px]`;
+  const edit = (i: number, at: 0 | 1, v: string) => onRows(rows.map((r, j) => (j === i ? (at === 0 ? [v, r[1]] : [r[0], v]) : r)));
+  return (
+    <Field group label="By provider" note="A single-page app signs in the same way by sending the browser to /_roll/oauth/start?to=<authorize URL> on its own host (a provider listed here or a well-known one).">
+      <div className="space-y-1.5">
+        {rows.map(([host, path], i) => (
+          <div key={i} className="flex items-center gap-1.5">
+            <input aria-label="Provider host" placeholder="github.com" value={host} onChange={(e) => edit(i, 0, e.target.value)} className={input} spellCheck={false} />
+            <span aria-hidden className="text-[12px] text-subtle">→</span>
+            <input aria-label="App path" placeholder="/auth/github/callback" value={path} onChange={(e) => edit(i, 1, e.target.value)} className={input} spellCheck={false} />
+            <button type="button" aria-label="Remove" onClick={() => onRows(rows.filter((_, j) => j !== i))} className="grid size-8 shrink-0 place-items-center rounded-md text-muted hover:bg-fg/[0.05] hover:text-fg">
+              <X className="size-3.5" strokeWidth={1.5} />
+            </button>
+          </div>
+        ))}
+        <button type="button" onClick={() => onRows([...rows, ["", ""]])} className="flex h-7 items-center gap-1 rounded-md px-1.5 text-[12px] text-muted hover:bg-fg/[0.05] hover:text-fg">
+          <Plus className="size-3.5" strokeWidth={1.5} /> Add a provider
+        </button>
+      </div>
+    </Field>
+  );
+}
+
 function Field({ label, note, group, children }: { label: string; note?: string; group?: boolean; children: ReactNode }) {
   const id = useId();
   const Tag = group ? "div" : "label";

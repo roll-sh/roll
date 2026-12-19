@@ -6,6 +6,8 @@ import { startEarly, viaEarly } from "./prefetch";
 import { withReauth } from "./reauth";
 import { reaching } from "./reach";
 import { noteRefusal } from "./elevation-offer";
+import { noteRevealAsk } from "./reveal-ask";
+import { sawSeq, withMinSeq } from "./secrets-seq";
 
 /** The API as browsers reach it (`VITE_ROLL_API`, built in), and the server's default. */
 export const ROLL_API = import.meta.env?.VITE_ROLL_API ?? "http://127.0.0.1:7070";
@@ -62,7 +64,7 @@ export interface Project {
   region: string;
   created_at: number;
   branches: Branch[];
-  /** Whether the project's superuser signs in from outside; false on roll's hosted fleet, where code connects as a branch's own role. */
+  /** Whether the project's superuser signs in from outside; false on roll's hosted fleet, where code connects as a branch's own role, and to a member who isn't roll's admin. */
   tenant_superuser: boolean;
 }
 
@@ -204,7 +206,7 @@ async function answerOnce<T>(method: string, path: string, body?: unknown, heade
       apiUrl(path),
       withSession({
         method,
-        headers: headers ? { ...apiHeaders(body), ...headers } : apiHeaders(body),
+        headers: withMinSeq(path, headers ? { ...apiHeaders(body), ...headers } : apiHeaders(body)),
         body: body === undefined ? undefined : JSON.stringify(body),
         cache: "no-store",
       }),
@@ -212,6 +214,8 @@ async function answerOnce<T>(method: string, path: string, body?: unknown, heade
   } catch (e) {
     throw e instanceof TypeError ? new Unreachable() : e;
   }
+  // A write a read region's reads rest on (a token made, a member added) carries the next beat's.
+  sawSeq(path, res.headers);
   if (!quiet) onApiStatus(res.status);
   const text = await res.text();
   let data = null;
@@ -222,7 +226,11 @@ async function answerOnce<T>(method: string, path: string, body?: unknown, heade
     if (res.ok) throw new Error(`${method} ${path}: the response isn't JSON`);
   }
   if (!res.ok) {
-    if (!background) noteRefusal(res.status, data);
+    if (!background) {
+      noteRefusal(res.status, data);
+      // Another product's registration that waits on a lasting approval in roll secrets.
+      noteRevealAsk(res.status, path, data);
+    }
     throw new ApiError(data?.error ?? `${res.status} ${res.statusText}`.trim(), res.status, typeof data?.code === "string" ? data.code : undefined, data);
   }
   return { data: data as T, res };
@@ -232,8 +240,9 @@ export const api = {
   info: () => call<Info>("GET", "/v1/info"),
   health: () => call<Health>("GET", "/v1/health"),
   projects: () => call<Project[]>("GET", "/v1/projects"),
-  createProject: (name: string, pg_version?: number) =>
-    call<Project & { password?: string }>("POST", "/v1/projects", { name, pg_version }),
+  /** With `projectId`, made in that workspace project (`X-Roll-Project`): a member's role there decides, and it's at home there. */
+  createProject: (name: string, pg_version?: number, projectId?: string) =>
+    call<Project & { password?: string }>("POST", "/v1/projects", { name, pg_version }, projectId ? { "x-roll-project": projectId } : undefined),
   deleteProject: (id: string) => call<null>("DELETE", `/v1/projects/${id}`),
   createBranch: (project: string, name: string, parent?: string) =>
     call<{ took_ms: number }>("POST", `/v1/projects/${project}/branches`, { name, parent }),

@@ -8,6 +8,8 @@ use crate::{Activity, Desired, Error, Kind, Mode, Preview, Resource, ResourceSta
 use code_sql::{Conn, Db, OptionalExtension, Target, params};
 
 mod reseal;
+mod sign_off;
+pub use sign_off::Named;
 pub use reseal::Resealed;
 
 const SCHEMA: &str = "
@@ -332,6 +334,28 @@ CREATE TABLE IF NOT EXISTS note_assign (
     by TEXT NOT NULL,
     at INTEGER NOT NULL,
     PRIMARY KEY (preview_id, review_id)
+);
+-- Who a change's preview asks to sign off (docs/previews.md, a sign-off from the people you
+-- name), as its head `head` was read: one row a named handle. `state`: `asked` (`account`,
+-- a `usr_…` whose own role opened the project's previews then), `author` (the change's own: never
+-- asked), `gone` (no member whose role opens them). `signed_at`: when they signed off at `head`.
+-- Rows of an earlier head count for nothing, and go when the next head is asked.
+CREATE TABLE IF NOT EXISTS sign_offs (
+    preview_id TEXT NOT NULL,
+    handle TEXT NOT NULL,
+    head TEXT NOT NULL,
+    account TEXT,
+    state TEXT NOT NULL,
+    signed_at INTEGER,
+    PRIMARY KEY (preview_id, handle)
+);
+-- The people a change adds to its project's (`@roll preview sign-off @a`), by handle.
+CREATE TABLE IF NOT EXISTS sign_off_named (
+    preview_id TEXT NOT NULL,
+    handle TEXT NOT NULL,
+    by TEXT NOT NULL,
+    at INTEGER NOT NULL,
+    PRIMARY KEY (preview_id, handle)
 );
 CREATE TABLE IF NOT EXISTS resolved_notes (
     preview_id TEXT NOT NULL,
@@ -1002,8 +1026,13 @@ pub fn bypass_hash(secret: &str) -> String {
 /// its task's start.
 pub const BROWSER_KEY_MS: i64 = 30 * 60_000;
 
-/// A browser run's key in its parts (`rpb_<r|w><until>_<nonce>_<mac>`): what it may do, when it
-/// ends, its run's nonce and its MAC.
+/// The longest a check's key for its preview is good for ([`Store::check_key`]): `roll.toml`'s
+/// longest `timeout` (an hour), preparing its container and a minute.
+pub const CHECK_KEY_MS: i64 = 72 * 60_000;
+
+/// A run's key in its parts (`rpb_<r|w|c><until>_<nonce>_<mac>`): what it may do (a browser
+/// run's reads, or its writes too; `c`: a `roll.toml` check's), when it ends, its run's nonce
+/// and its MAC.
 fn browser_key_parts(key: &str) -> Option<(char, i64, &str, &str)> {
     let mut parts = key.strip_prefix("rpb_")?.split('_');
     let (head, nonce, mac) = (parts.next()?, parts.next()?, parts.next()?);
@@ -1011,7 +1040,7 @@ fn browser_key_parts(key: &str) -> Option<(char, i64, &str, &str)> {
         return None;
     }
     let mut c = head.chars();
-    let scope = c.next().filter(|s| matches!(s, 'r' | 'w'))?;
+    let scope = c.next().filter(|s| matches!(s, 'r' | 'w' | 'c'))?;
     Some((scope, c.as_str().parse::<i64>().ok()?, nonce, mac))
 }
 
@@ -2641,7 +2670,7 @@ impl Store {
             if let Some((project, change, head)) = gone {
                 emit(c, now, "deleted", &project, id, change.as_deref(), &serde_json::json!({ "head": head }))?;
             }
-            for t in ["resources", "services", "pinned", "pinned_data", "restore_points", "shares", "guest_notes", "note_tells", "visit_tickets", "visit_sessions", "browser_runs", "visits", "activity", "replay_writes", "screenshots", "page_shots", "visual_page_accepts", "visual_page_refusals", "mail", "resolved_notes", "note_work", "note_assign", "base_history", "leases", "note_crops", "own_screens", "note_requests", "note_recordings", "sessions", "replay_asset_uses", "replay_assets", "replay_asset_keys", "replay_asset_skips", "note_drafts", "own_notes", "page_uploads", "git_pulls", "git_reports", "runtime_facts", "gone_pushes", "run_usage", "service_spend", "kept_output", "previews"] {
+            for t in ["resources", "services", "pinned", "pinned_data", "restore_points", "shares", "guest_notes", "note_tells", "visit_tickets", "visit_sessions", "browser_runs", "visits", "activity", "replay_writes", "screenshots", "page_shots", "visual_page_accepts", "visual_page_refusals", "mail", "resolved_notes", "note_work", "note_assign", "sign_offs", "sign_off_named", "base_history", "leases", "note_crops", "own_screens", "note_requests", "note_recordings", "sessions", "replay_asset_uses", "replay_assets", "replay_asset_keys", "replay_asset_skips", "note_drafts", "own_notes", "page_uploads", "git_pulls", "git_reports", "runtime_facts", "gone_pushes", "run_usage", "service_spend", "kept_output", "previews"] {
                 let col = if t == "previews" { "id" } else { "preview_id" };
                 c.execute(&format!("DELETE FROM {t} WHERE {col} = ?"), [id])?;
             }
@@ -4195,6 +4224,15 @@ impl Store {
         Ok(hex::encode(&m.finalize().into_bytes()[..16]))
     }
 
+    /// The MAC an OAuth `state` roll wrapped is signed with ([`crate::oauth`]): the store's key,
+    /// kept for that use alone.
+    pub(crate) fn oauth_mac(&self) -> Result<roll_crypto::hmac::Hmac<roll_crypto::sha2::Sha256>> {
+        use roll_crypto::hmac::Mac;
+        let mut m = roll_crypto::hmac::Hmac::<roll_crypto::sha2::Sha256>::new_from_slice(&self.signing_key()?).map_err(|e| Error::Internal(e.to_string()))?;
+        m.update(b"oauth-state\n");
+        Ok(m)
+    }
+
     /// The key a preview's own services call each other with through its gate
     /// (`ROLL_PREVIEW_KEY`, sent as `x-roll-preview-key`), derived as its SMTP password is from its
     /// id, how often it was rebuilt and whether its code is the repo's own: nothing kept, another
@@ -4260,9 +4298,56 @@ impl Store {
         Ok(Some(format!("rpb_{scope}{until}_{nonce}_{mac}")))
     }
 
-    /// The run a browser's key was made for is over (it finished, failed or was given up): the
-    /// key opens nothing from now on. Any key's, whoever holds it; one that isn't a key ends
-    /// nothing.
+    /// A `roll.toml` check's way into preview `id` (`preview = true`; docs/previews.md, "Your own
+    /// tests on the preview"), sent as the bypass secret is (`x-roll-preview-bypass`): good until
+    /// `until` (ms; at most [`CHECK_KEY_MS`] from now) or until its run ends it
+    /// ([`Store::end_browser_key`]), for this preview only. Made as a browser run's is
+    /// ([`Store::browser_key`]): a MAC a rebuild or a change of whose code it runs makes
+    /// worthless, and a nonce of the run's own kept only as its hash.
+    ///
+    /// None for a preview being deleted, and for one that runs code from outside the repo: a
+    /// fork's code would get what's sent to it, as the bypass secret's rule has it. The check is
+    /// the repo's own code using the preview as a person would, so the project's egress rule
+    /// doesn't hold it back.
+    pub fn check_key(&self, id: &str, until: i64) -> Result<Option<String>> {
+        let Ok(r) = self.row(id) else { return Ok(None) };
+        if r.desired == crate::Desired::Deleted || !r.trusted {
+            return Ok(None);
+        }
+        let now = self.now_ms()?;
+        let until = until.min(now + CHECK_KEY_MS);
+        let mut nonce = [0u8; 16];
+        roll_crypto::random(&mut nonce);
+        let nonce = hex::encode(nonce);
+        let mac = self.browser_key_mac(&r, 'c', until, &nonce)?;
+        self.db.write(|c| {
+            c.execute("DELETE FROM browser_runs WHERE expires_at < ?", [now])?;
+            c.execute("INSERT INTO browser_runs (hash, preview_id, expires_at) VALUES (?, ?, ?) ON CONFLICT (hash) DO NOTHING", params![bypass_hash(&nonce), id, until])?;
+            Ok::<_, Error>(())
+        })?;
+        Ok(Some(format!("rpb_c{until}_{nonce}_{mac}")))
+    }
+
+    /// Whether `given` is a check's key for preview `id` that's still good ([`Store::check_key`]):
+    /// its own time, its run still on, and the preview still the repo's own code. Asked at every
+    /// request.
+    pub fn check_key_opens(&self, id: &str, given: &str) -> bool {
+        let Some(('c', until, nonce, mac)) = browser_key_parts(given) else { return false };
+        let (Ok(now), Ok(r)) = (self.now_ms(), self.row(id)) else { return false };
+        if now >= until || until - now > CHECK_KEY_MS || r.desired == crate::Desired::Deleted || !r.trusted {
+            return false;
+        }
+        let Ok(want) = self.browser_key_mac(&r, 'c', until, nonce) else { return false };
+        if mac.len() != want.len() || mac.bytes().zip(want.bytes()).fold(0u8, |acc, (x, y)| acc | (x ^ y)) != 0 {
+            return false;
+        }
+        let hash = bypass_hash(nonce);
+        self.db.read(|c| c.query_row("SELECT 1 FROM browser_runs WHERE hash = ? AND preview_id = ? AND expires_at > ?", params![hash, id, now], |_| Ok(())).optional()).ok().flatten().is_some()
+    }
+
+    /// The run a browser's key (or a check's) was made for is over (it finished, failed or was
+    /// given up): the key opens nothing from now on. Any key's, whoever holds it; one that isn't
+    /// a key ends nothing.
     pub fn end_browser_key(&self, key: &str) {
         let Some((.., nonce, _)) = browser_key_parts(key) else { return };
         let hash = bypass_hash(nonce);
@@ -4284,7 +4369,8 @@ impl Store {
     /// Whether `given` is a browser run's key for preview `id` that's still good ([`Store::browser_key`]),
     /// and for a request that isn't a read too (`write`). Asked at every request.
     pub fn browser_key_opens(&self, id: &str, given: &str, write: bool) -> bool {
-        let Some((scope, until, nonce, mac)) = browser_key_parts(given) else { return false };
+        // A check's key (`c`) is a header's, never a cookie's.
+        let Some((scope @ ('r' | 'w'), until, nonce, mac)) = browser_key_parts(given) else { return false };
         let (Ok(now), Ok(r)) = (self.now_ms(), self.row(id)) else { return false };
         // Its own time, and never more of it than a run's key is given.
         if now >= until || until - now > BROWSER_KEY_MS || (write && scope != 'w') || r.desired == crate::Desired::Deleted {
@@ -5235,6 +5321,52 @@ impl Store {
             c.execute("INSERT INTO runtime_facts (preview_id, kind, json) VALUES (?1, 'replay', ?2) ON CONFLICT (preview_id, kind) DO UPDATE SET json = excluded.json", params![id, json])?;
             Ok(None)
         })
+    }
+
+    /// What a build `project`'s previews share is keyed by beyond its service and revision
+    /// (docs/previews.md, "Builds shared across previews"): its repo, its folder, whose code
+    /// built it (the repo's own, the only code that shares) and the variables it's given, by
+    /// name and value, as 40 hex digits of an HMAC under the deployment's signing key. Keyed, so
+    /// the names it's kept under (an image's, an object's) and the logs it's in say nothing of a
+    /// value, not even to someone who guesses one; the same on every node, and, like the
+    /// preview's own keys, new with a new signing key (the next start builds again). Each field
+    /// goes in with its length, so no two inputs read the same.
+    pub fn shared_build_key(&self, project: &str, repo: &str, service: &str, dir: Option<&str>, env: &[(String, String)]) -> Result<String> {
+        use roll_crypto::hmac::Mac;
+        let mut m = roll_crypto::hmac::Hmac::<roll_crypto::sha2::Sha256>::new_from_slice(&self.signing_key()?).map_err(|e| Error::Internal(e.to_string()))?;
+        let mut field = |v: &[u8]| {
+            m.update(&(v.len() as u64).to_be_bytes());
+            m.update(v);
+        };
+        field(b"shared-build:repo");
+        for v in [project, repo, service, dir.unwrap_or("")] {
+            field(v.as_bytes());
+        }
+        // By name, whatever order they were set in.
+        let mut vars: Vec<&(String, String)> = env.iter().collect();
+        vars.sort();
+        for (k, v) in vars {
+            field(k.as_bytes());
+            field(v.as_bytes());
+        }
+        Ok(hex::encode(&m.finalize().into_bytes()[..20]))
+    }
+
+    /// Whether a preview of `project` running the repo's own code (trusted: the only ones a
+    /// shared build is ever started from) runs `revision` of `service`, or keeps it as an
+    /// earlier push: what a build the project's previews share stays for. `beside`: a preview
+    /// that doesn't count (its service is going).
+    pub fn project_runs(&self, project: &str, service: &str, revision: &str, beside: Option<&str>) -> Result<bool> {
+        Ok(self.db.read(|c| {
+            c.query_row(
+                "SELECT 1 FROM previews p WHERE p.project_id = ? AND p.id <> ? AND p.trusted <> 0 AND (EXISTS (SELECT 1 FROM services s WHERE s.preview_id = p.id AND s.name = ? AND s.revision = ?) \
+                 OR EXISTS (SELECT 1 FROM pinned n WHERE n.preview_id = p.id AND n.service = ? AND n.revision = ?)) LIMIT 1",
+                [project, beside.unwrap_or(""), service, revision, service, revision],
+                |_| Ok(()),
+            )
+            .optional()
+        })?
+        .is_some())
     }
 
     /// Whether any preview but `except` has a service from `repo`.
@@ -6909,6 +7041,7 @@ impl Store {
         // What the run at the screenshot's head left out of what the change touched.
         let untaken = self.runtime_fact::<crate::SkippedAt>(&r.id, "skipped")?.filter(|s| f.head.as_deref() == Some(s.head.as_str())).map_or(0, |s| s.skipped.touched_stories);
         let visual_review = self.visual_review(&r, settings.visual_review, settings.checks.visual_threshold, base_change.as_ref(), &pages, first_unstable, f.head, untaken)?;
+        let sign_off = self.sign_off_view(&r, settings.sign_off, &settings.sign_off_people)?;
         let page_speed = f.speed.map(|now| crate::PageSpeedView { now: now.without_shapes(), before: f.prev_speed.map(crate::PageSpeed::without_shapes) });
         // What the holder read against main's, for this head only (a push reads it again), and
         // whether it compared at this head at all (errors; routes too with traces).
@@ -6918,6 +7051,7 @@ impl Store {
         let skipped = self.runtime_fact::<crate::SkippedAt>(&r.id, "skipped")?.filter(|f| f.head == r.build() && !f.skipped.is_empty()).map(|f| f.skipped);
         let slower_routes = if settings.traces { self.runtime_fact::<crate::SlowerRoutes>(&r.id, "slower_routes")?.filter(|f| f.head == r.head) } else { None };
         let base_branch = if r.change_id.is_some() { self.runtime_fact::<String>(&r.id, crate::BASE_BRANCH)? } else { None };
+        let with: Vec<crate::With> = self.runtime_fact(&r.id, crate::WITH)?.unwrap_or_default();
         let compared_at = |kind: &str| -> Result<bool> { Ok(self.runtime_fact::<String>(&r.id, kind)?.as_deref() == Some(r.head.as_str())) };
         let regressions_compared = compared_at("compared_errors")? && (!settings.traces || compared_at("compared_routes")?);
         // Its own proxy's record (with the keys it holds), and roll apps' counts for its services there.
@@ -7048,6 +7182,7 @@ impl Store {
             base_change,
             pages,
             visual_review,
+            sign_off,
             page_links,
             slower_routes,
             new_errors,
@@ -7059,6 +7194,7 @@ impl Store {
             regressions_accepted,
             regressions_compared,
             base_branch,
+            with,
             intercepted,
             notes: None,
             waiting: None,

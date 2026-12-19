@@ -1,7 +1,12 @@
 //! Read-your-writes across regions (docs/secrets/multi-region.md, 4.8): the home's answer to a
-//! write carries the beacon `seq` it bumped after the write committed (`X-Roll-Seq`); a read that
-//! sends it back (`X-Roll-Min-Seq`) is never answered from a replica short of it
+//! write carries the beacon `seq` of the first beat after the write committed (`X-Roll-Seq`); a
+//! read that sends it back (`X-Roll-Min-Seq`) is never answered from a replica short of it
 //! ([`crate::Region`] waits a moment, then asks the home).
+//!
+//! Nothing is written for it: the beacon is beaten once a [`crate::POLL_EVERY`] by one node, and
+//! a write's answer names the beat after the one it read once the write had committed. That beat
+//! commits after the write, and a replica applies the home's commits in order, so one that has the
+//! beat has the write; a read waits up to [`crate::MIN_SEQ_WAIT`], which covers a beat.
 
 use crate::SEQ_HEADER;
 use axum::Router;
@@ -11,11 +16,23 @@ use axum::middleware::Next;
 use axum::response::{IntoResponse, Response};
 use std::sync::Arc;
 
-/// The home's beacon bumped once (a blocking database write): the new `seq`.
-pub type Bump = Arc<dyn Fn() -> Result<u64, String> + Send + Sync>;
-/// A product's say on whether a request (its method and path) is a write whose answer carries the
-/// `seq` after it.
-pub type Writes = fn(&Method, &str) -> bool;
+/// The home's beacon `seq` now (a blocking database read).
+pub type BeaconSeq = Arc<dyn Fn() -> Result<u64, String> + Send + Sync>;
+
+/// What the home's successful answer to a request carries.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Stamp {
+    /// A write (or anything a read region reads back): the `seq` of the beacon's next beat after
+    /// it, so a replica that has that beat has the write.
+    Write,
+    /// A read: the `seq` the beacon is at.
+    Read,
+    /// Nothing, and its `X-Roll-Min-Seq` is ignored: a route nothing a read region serves rests on.
+    Skip,
+}
+
+/// The deployment's say on what a request's (its method and path) answer carries.
+pub type Stamps = fn(&Method, &str) -> Stamp;
 
 /// A `X-Roll-Min-Seq` that isn't one beacon `seq`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -43,30 +60,71 @@ pub(crate) fn bad_min_seq() -> Response {
     r
 }
 
-/// `router` as the home serves it with read regions: each successful write (`writes`) bumps the
-/// beacon once it has answered, and its answer carries the new `seq`; a malformed
-/// `X-Roll-Min-Seq` is a 400 here as in a read region. The home's own reads are always current,
-/// so a well-formed one is otherwise ignored here.
-pub fn stamp(router: Router, bump: Bump, writes: Writes) -> Router {
-    router.layer(axum::middleware::from_fn_with_state((bump, writes), stamped))
+/// `router` as the home serves it with read regions, as `stamps` says for each request: each
+/// successful write's answer carries the beacon `seq` of the next beat after it (read once it has
+/// answered, so committed), and each successful read's the `seq` the beacon is at, so a client
+/// that moves to a read region never reads older than the last beat before it; a malformed
+/// `X-Roll-Min-Seq` is a 400 here as in a read region. The home's own reads are always current, so
+/// a well-formed one is otherwise ignored here. One layer for every product: the beacon is one row
+/// of the system database, and a read region's replica replays all of it in commit order, so a
+/// grant, a session or a membership written before the beat is in any replica that has it.
+pub fn stamp(router: Router, beacon: BeaconSeq, stamps: Stamps) -> Router {
+    router.layer(axum::middleware::from_fn_with_state(Stamper { beacon, stamps, last: Default::default() }, stamped))
 }
 
-async fn stamped(State((bump, writes)): State<(Bump, Writes)>, req: Request, next: Next) -> Response {
+/// How long a read's answer may carry the beacon's `seq` as last read rather than read anew: a
+/// read's `seq` only has to be one the beacon reached before it answered, so an older one just
+/// asks a read region for less. A write's is always read fresh (its beat must come after it).
+const READ_SEQ_FOR: std::time::Duration = std::time::Duration::from_millis(100);
+
+#[derive(Clone)]
+struct Stamper {
+    beacon: BeaconSeq,
+    stamps: Stamps,
+    /// The beacon's `seq` as last read, and when that read started.
+    last: Arc<std::sync::Mutex<Option<(std::time::Instant, u64)>>>,
+}
+
+impl Stamper {
+    /// The beacon's `seq`: read anew for a write, or a read past [`READ_SEQ_FOR`].
+    async fn seq(&self, write: bool) -> Result<u64, String> {
+        if !write
+            && let Some((at, seq)) = *self.last.lock().unwrap_or_else(|e| e.into_inner())
+            && at.elapsed() < READ_SEQ_FOR
+        {
+            return Ok(seq);
+        }
+        let (beacon, started) = (self.beacon.clone(), std::time::Instant::now());
+        let seq = tokio::task::spawn_blocking(move || beacon()).await.map_err(|e| e.to_string()).and_then(|r| r)?;
+        // Kept unless a read that started later is kept already (it read as new a beacon, or newer).
+        let mut last = self.last.lock().unwrap_or_else(|e| e.into_inner());
+        if last.is_none_or(|(at, _)| at <= started) {
+            *last = Some((started, seq));
+        }
+        Ok(seq)
+    }
+}
+
+async fn stamped(State(stamp): State<Stamper>, req: Request, next: Next) -> Response {
+    let write = match (stamp.stamps)(req.method(), req.uri().path()) {
+        Stamp::Skip => return next.run(req).await,
+        Stamp::Write => true,
+        Stamp::Read => false,
+    };
     if min_seq(req.headers()).is_err() {
         return bad_min_seq();
     }
-    let write = writes(req.method(), req.uri().path());
     let mut answer = next.run(req).await;
-    if !write || !answer.status().is_success() {
+    if !answer.status().is_success() {
         return answer;
     }
-    // The handler has answered, so its write committed: a beat after it is in every replica that
-    // has the write, and in none that doesn't.
-    match tokio::task::spawn_blocking(move || bump()).await.map_err(|e| e.to_string()).and_then(|r| r) {
+    // The handler has answered, so a write committed: the beat after the one read now commits
+    // after it, so it is in every replica that has that beat.
+    match stamp.seq(write).await {
         Ok(seq) => {
-            answer.headers_mut().insert(SEQ_HEADER, HeaderValue::from(seq));
+            answer.headers_mut().insert(SEQ_HEADER, HeaderValue::from(if write { seq + 1 } else { seq }));
         }
-        Err(e) => tracing::warn!(error = %e, "bumping the region beacon after a write: its answer carries no X-Roll-Seq"),
+        Err(e) => tracing::warn!(error = %e, write, "reading the region beacon for an answer: it carries no X-Roll-Seq"),
     }
     answer
 }

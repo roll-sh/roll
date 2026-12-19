@@ -253,14 +253,16 @@ impl Matcher<'_> {
 }
 
 /// The terms of `field` over the shards of `targets` the reader may enumerate, as (term bytes,
-/// text), unsorted; and the indices whose field an aggregation enumerates instead.
+/// text), unsorted; the indices whose field an aggregation enumerates instead; and how many
+/// shards the reader may not enumerate (a role query hides documents of theirs, or field
+/// security the field), which Elasticsearch never asks and leaves out of `_shards`.
 fn enumerate(
     cluster: &crate::cluster::Cluster,
     security: Option<&crate::xpack::security::dls::ReadSecurity>,
     targets: &str,
     field: &str,
     m: &Matcher<'_>,
-) -> EsResult<(Vec<Found>, Vec<String>)> {
+) -> EsResult<(Vec<Found>, Vec<String>, i64)> {
     use crate::xpack::security::dls::READ;
     let st = cluster.state();
     let req = crate::search::SearchRequest {
@@ -289,6 +291,7 @@ fn enumerate(
     let mut out: Vec<Found> = Vec::new();
     let mut by_aggregation: Vec<String> = Vec::new();
     let mut readable: std::collections::HashMap<String, bool> = std::collections::HashMap::new();
+    let mut unread = 0;
     for t in shards {
         if let Some(sec) = security {
             let ok = match readable.get(&t.idx.name) {
@@ -301,6 +304,7 @@ fn enumerate(
                 }
             };
             if !ok {
+                unread += 1;
                 continue;
             }
         }
@@ -335,7 +339,7 @@ fn enumerate(
             m.segment(&seg.reader, &dict, &mut out);
         }
     }
-    Ok((out, by_aggregation))
+    Ok((out, by_aggregation, unread))
 }
 
 /// A Lucene regexp matching strings that start with `prefix` (case-insensitively if asked).
@@ -444,7 +448,8 @@ pub async fn terms_enum(ctx: &Ctx<'_>) -> EsResult<Reply> {
     let security = crate::xpack::security::dls::ReadSecurity::of(ctx);
     let clock = Clock::new(started + std::time::Duration::from_millis(timeout_ms.max(0) as u64));
     let m = Matcher { prefix: &prefix, ci, after_text: after.as_deref(), after: None, size: size as usize, clock: &clock };
-    let (mut out, by_aggregation) = enumerate(ctx.cluster, security.as_ref(), &targets, &field, &m)?;
+    let (mut out, by_aggregation, unread) = enumerate(ctx.cluster, security.as_ref(), &targets, &field, &m)?;
+    let total_shards = total_shards - unread;
     if !by_aggregation.is_empty() && !clock.up() {
         out.extend(aggregated(ctx, &by_aggregation.join(","), &field, &prefix, ci, after.as_deref(), size, &clock).await?.into_iter().map(|t| (t.clone().into_bytes(), t)));
     }

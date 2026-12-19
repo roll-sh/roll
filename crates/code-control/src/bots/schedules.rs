@@ -18,7 +18,7 @@ use super::{BOT_SOURCE, BotRow, audit, bot_by_id};
 use crate::agents::automations::registry::{OwnerRef, StepKind, StepOutcome};
 use crate::agents::automations::schedule::Schedule;
 use crate::agents::automations::StepContext;
-use crate::api::Body;
+use crate::api::{Body, Via};
 use crate::db::now;
 use crate::model::Owner;
 use crate::{Caller, Code, Error, Result, new_id};
@@ -149,6 +149,7 @@ fn schedule_json(code: &Code, s: &Row, sees_waiting: bool) -> Result<Value> {
         "standing": s.standing.iter().map(|a| a.json(code)).collect::<Vec<_>>(),
         "waiting": if sees_waiting { super::unattended::waiting_json(code, &s.id)? } else { Value::Null },
         "untrusted": s.untrusted.as_ref().map(|what| json!({ "what": what })),
+        "flow_marks": crate::mcp_flow::kept(code, &s.id).json(),
     }))
 }
 
@@ -275,7 +276,7 @@ fn repo_of(code: &Code, bot: &BotRow, person: &str, v: Option<&Value>) -> Result
     let (owner, repo) = name.split_once('/').ok_or_else(|| Error::Invalid("repo is owner/name".into()))?;
     let r = code.find_repo(owner, repo).map_err(|_| no_access())?;
     let rights = code.bot_caller_with(bot.clone(), None, Some(person.to_string()))?;
-    if !rights.repos.contains_key(&r.id) {
+    if rights.permission_on(&r).is_none() {
         return Err(no_access());
     }
     Ok(Some(Some(r.id)))
@@ -323,13 +324,19 @@ fn manager(code: &Code, caller: &Caller, owner: &str, handle: &str) -> Result<(O
     Ok((o, b, a))
 }
 
-/// Who made a schedule: a person (a bot's turn makes it for its person), never a bot.
+/// Who made a schedule: a person (a bot's turn makes it for its person: the one recorded as
+/// asking it, else its principal; §5.14), never a bot or the operator. Its runs act as them.
 fn maker(code: &Code, caller: &Caller, acting: Option<&super::manage::Acting>) -> Result<String> {
     if let Some(a) = acting {
-        return Ok(a.turn.principal.clone());
+        return match turn_person(code, &a.turn)? {
+            p if p != super::OPERATOR => Ok(p),
+            _ => Err(Error::Forbidden("a scheduled ask runs within its maker's rights: ask for it as a person, signed in with your own account".into())),
+        };
     }
     match caller {
         Caller::Owner { id, bot: None, .. } if code.db.owner_by_id(id)?.is_some_and(|o| o.kind == crate::model::OwnerKind::User) => Ok(id.clone()),
+        // A signed-in admin with an account makes it as that person (`bots::acting_person`).
+        Caller::Admin if super::acting_person(caller).is_some_and(|p| p != super::OPERATOR) => Ok(super::acting_person(caller).unwrap_or_default()),
         Caller::Owner { bot: None, .. } | Caller::Admin => {
             Err(Error::Forbidden("a scheduled ask runs within its maker's rights: make it as a person, signed in or with your own token".into()))
         }
@@ -337,12 +344,20 @@ fn maker(code: &Code, caller: &Caller, acting: Option<&super::manage::Acting>) -
     }
 }
 
+/// The person a bot's turn works for: the one recorded as asking it, else its principal.
+fn turn_person(code: &Code, t: &super::turn::TurnRow) -> Result<String> {
+    let row = code.db.sql().read(|c| crate::mcp_flow::person_row(c, &t.id))?;
+    Ok(row.unwrap_or_else(|| t.principal.clone()))
+}
+
 /// The schedule `id` of the bot `owner/handle`, for its admins (404 when it's another bot's).
 fn admin_schedule(code: &Code, caller: &Caller, owner: &str, handle: &str, id: &str) -> Result<(Owner, BotRow, Row, Option<super::manage::Acting>)> {
     let (o, b, a) = manager(code, caller, owner, handle)?;
     let s = one(code.db.sql(), id)?.filter(|s| s.bot_id == b.id).ok_or_else(|| Error::NotFound(format!("schedule {id}")))?;
     // A bot changes only its person's own routines.
-    if a.as_ref().is_some_and(|a| a.turn.principal != s.made_by) {
+    if let Some(a) = &a
+        && turn_person(code, &a.turn)? != s.made_by
+    {
         return Err(Error::NotFound(format!("schedule {id}")));
     }
     Ok((o, b, s, a))
@@ -392,8 +407,9 @@ fn routine_cards(code: &Code, a: &super::manage::Acting, bot: &BotRow, id: &str,
 
 /// `POST …/bots/{handle}/schedules` (`ScheduledAskInput` → `ScheduledAsk`, with `asked`: the cards
 /// a bot's turn opened for its person).
-async fn create(State(code): S, caller: Caller, via: crate::api::Via, Path((owner, handle)): Path<(String, String)>, Body(b): Body) -> Result<(StatusCode, Json<Value>)> {
+async fn create(State(code): S, caller: Caller, via: Via, Path((owner, handle)): Path<(String, String)>, Body(b): Body) -> Result<(StatusCode, Json<Value>)> {
     let (o, bot, acting) = manager(&code, &caller, &owner, &handle)?;
+    let person = Code::in_person(&caller, via);
     let by = maker(&code, &caller, acting.as_ref())?;
     let message = message_of(b.get("message"))?.ok_or_else(|| Error::Invalid("message is required".into()))?;
     let at = b.get("at").filter(|v| !v.is_null()).map(|v| v.as_i64().ok_or_else(|| Error::Invalid("at is a time (Unix seconds)".into()))).transpose()?;
@@ -433,8 +449,16 @@ async fn create(State(code): S, caller: Caller, via: crate::api::Via, Path((owne
             "INSERT INTO bot_schedules (id, bot_id, message, made_by, created_at, updated_at, once, only_if, repo_id, standing, untrusted, untrusted_what, note) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
             params![id, bot.id, message, by, t, t, once as i64, only_if, repo, serde_json::to_string(&standing).unwrap_or_else(|_| "[]".into()), untrusted.is_some() as i64, untrusted, note],
         )?;
-        // Its turns start with what the token that made it read, for the rest of the hour.
-        crate::mcp_flow::hand(c, &id)?;
+        // Its turns start with what the token that made it read, for the rest of the hour, and
+        // with a marked token's marks on every run (docs/mcp.md, "Hand-offs carry the marks").
+        crate::mcp_flow::hand_marks(c, &id)?;
+        // Its turns are never wider than what made it (§5.14): the token its maker used, or the
+        // turn of theirs that made it.
+        match &acting {
+            Some(a) => crate::mcp_flow::copy_within(c, &a.turn.id, &id)?,
+            None => crate::mcp_flow::hand_within(c, &id)?,
+        }
+        crate::mcp_flow::keep(c, &id, person)?;
         if let Some(a) = &acting {
             super::manage::receipt(c, a, "routine.created", &id, &routine_text(if once { "Made a one-off routine" } else { "Made a routine" }, &message), &json!({}))?;
         }
@@ -467,8 +491,9 @@ async fn create(State(code): S, caller: Caller, via: crate::api::Via, Path((owne
 /// their rights), and its standing approvals another person gave go (§5.12). `confirm: true`, in
 /// its person's session, confirms a change made after reading outside text. A change compares the
 /// routine's revision and swaps it: one that raced another is 409 `stale`.
-async fn edit(State(code): S, caller: Caller, via: crate::api::Via, Path((owner, handle, id)): Path<(String, String, String)>, Body(b): Body) -> Result<Json<Value>> {
+async fn edit(State(code): S, caller: Caller, via: Via, Path((owner, handle, id)): Path<(String, String, String)>, Body(b): Body) -> Result<Json<Value>> {
     let (o, bot, s, acting) = admin_schedule(&code, &caller, &owner, &handle, &id)?;
+    let person = Code::in_person(&caller, via);
     let by = maker(&code, &caller, acting.as_ref())?;
     let message = message_of(b.get("message"))?.unwrap_or(s.message.clone());
     let at = b.get("at").filter(|v| !v.is_null()).map(|v| v.as_i64().ok_or_else(|| Error::Invalid("at is a time (Unix seconds)".into()))).transpose()?;
@@ -504,9 +529,13 @@ async fn edit(State(code): S, caller: Caller, via: crate::api::Via, Path((owner,
     };
     let next = when(&cron, &timezone)?;
     let actor = code.bot_actor(&caller);
-    let undo = json!({ "message": s.message, "cron": s.cron, "timezone": s.timezone, "enabled": s.enabled, "only_if": s.only_if, "once": s.once, "repo_id": s.repo_id, "standing": s.standing, "rev": s.rev + 1 });
+    let undo = json!({ "message": s.message, "cron": s.cron, "timezone": s.timezone, "enabled": s.enabled, "only_if": s.only_if, "once": s.once, "repo_id": s.repo_id, "standing": s.standing, "rev": s.rev + 1, "made_by": s.made_by });
     code.db.sql().write(|c| -> Result<()> {
         let t = now();
+        // Undo puts its maker back with its words, and what they were asked within (a routine acts
+        // as whoever wrote its current prompt, never one person's words on another's rights).
+        let mut undo = undo.clone();
+        undo["within"] = json!(crate::mcp_flow::within_row(c, &s.id)?);
         let n = c.execute(
             "UPDATE bot_schedules SET message = ?, made_by = ?, once = ?, only_if = ?, repo_id = ?, standing = ?, untrusted = ?, untrusted_what = ?, note = ?, updated_at = ?, rev = rev + 1 WHERE id = ? AND rev = ?",
             params![message, by, once as i64, only_if, repo, serde_json::to_string(&standing).unwrap_or_else(|_| "[]".into()), untrusted.is_some() as i64, untrusted, note, t, s.id, s.rev],
@@ -514,7 +543,13 @@ async fn edit(State(code): S, caller: Caller, via: crate::api::Via, Path((owner,
         if n != 1 {
             return Err(Error::Coded(409, "stale", "The routine changed meanwhile: read it again and decide from what's there now.".into()));
         }
-        crate::mcp_flow::hand(c, &s.id)?;
+        crate::mcp_flow::hand_marks(c, &s.id)?;
+        // Its editor is its maker now: its turns are within what they edited it with.
+        match &acting {
+            Some(a) => crate::mcp_flow::copy_within(c, &a.turn.id, &s.id)?,
+            None => crate::mcp_flow::hand_within(c, &s.id)?,
+        }
+        crate::mcp_flow::keep(c, &s.id, person)?;
         if let Some(a) = &acting {
             let verb = if !enabled && s.enabled { "Paused a routine" } else { "Changed a routine" };
             let mut text = routine_text(verb, &message);
@@ -589,6 +624,7 @@ pub(crate) fn drop_on(c: &Conn<'_>, owner_id: &str, id: &str) -> code_sql::Resul
     crate::agents::automations::engine::cancel_runs_of(c, owner_id, &a, "the scheduled ask was deleted")?;
     c.execute("UPDATE automations SET deleted_at = ?, next_at = NULL, enabled = 0 WHERE id = ?", params![crate::db::now_ms(), a])?;
     c.execute("DELETE FROM bot_schedules WHERE id = ?", [id])?;
+    c.execute("DELETE FROM mcp_flow_kept WHERE id = ?", [id])?;
     Ok(())
 }
 
@@ -704,10 +740,10 @@ impl Code {
             message: &s.message,
             model: bot.model.clone(),
             key,
+            // What the routine holds and the person it was made for, in the turn's own write
+            // (crate::mcp_flow::hand_on).
             routine: Some(&s.id),
-            // What the token that made or changed it had read, while it lasts, and the person it was
-            // made for, in the turn's own write (crate::mcp_flow::hand_on).
-            from: Some(&s.id),
+            carries: None,
         };
         let sent = chat_send(self, &ask)?;
         if sent.new {
@@ -732,7 +768,7 @@ impl Code {
         let Some(id) = repo_id else { return chat_repo(self, bot, made_by) };
         let rights = self.bot_caller_with(bot.clone(), None, Some(made_by.to_string()))?;
         match self.db.repo_by_id(id)? {
-            Some(r) if rights.repos.contains_key(&r.id) => Ok(Some(r)),
+            Some(r) if rights.permission_on(&r).is_some() => Ok(Some(r)),
             Some(r) => Err(Error::Forbidden(format!("@{} can no longer reach {} for @{}.", bot.handle, r.full_name(), self.owner_name_of(made_by)))),
             None => Err(Error::NotFound("its repo was deleted.".into())),
         }
@@ -837,9 +873,10 @@ pub(crate) fn undo(code: &Code, kind: &str, id: &str, undo: &Value) -> Result<()
     let rev = undo["rev"].as_i64().unwrap_or(s.rev);
     code.db.sql().write(|c| -> Result<()> {
         let n = c.execute(
-            "UPDATE bot_schedules SET message = ?, once = ?, only_if = ?, repo_id = ?, standing = ?, updated_at = ?, rev = rev + 1 WHERE id = ? AND rev = ?",
+            "UPDATE bot_schedules SET message = ?, made_by = ?, once = ?, only_if = ?, repo_id = ?, standing = ?, updated_at = ?, rev = rev + 1 WHERE id = ? AND rev = ?",
             params![
                 undo["message"].as_str().unwrap_or(&s.message),
+                undo["made_by"].as_str().unwrap_or(&s.made_by),
                 undo["once"].as_bool().unwrap_or(s.once) as i64,
                 undo["only_if"].as_str(),
                 undo["repo_id"].as_str(),
@@ -852,7 +889,13 @@ pub(crate) fn undo(code: &Code, kind: &str, id: &str, undo: &Value) -> Result<()
         if n != 1 {
             return Err(Error::Coded(409, "stale", "The routine changed since: undo only puts back what that change left.".into()));
         }
-        crate::mcp_flow::hand(c, &s.id)?;
+        // Its previous maker's, as they made it: within what they were asked within, never the
+        // undoer's.
+        if undo.get("made_by").is_some() {
+            crate::mcp_flow::set_within(c, &s.id, undo["within"].as_str())?;
+        }
+        crate::mcp_flow::hand_marks(c, &s.id)?;
+        crate::mcp_flow::keep(c, &s.id, false)?;
         c.wake("roll_automations");
         c.execute(
             "UPDATE automations SET spec = ?, enabled = ?, next_at = ?, updated_at = ?, revision = revision + 1 WHERE id = ?",

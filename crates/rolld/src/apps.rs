@@ -2109,6 +2109,13 @@ impl apps_control::integrations::LinkMakers for LinkMakers {
         let path = format!("/v1/apps/services/{service}/environments/{env}/template/queries/{saved}/links");
         access.acting_may(acting, agent, "POST", &path, None).await
     }
+
+    /// As their own deploy there would be decided now. Without roll-access, nobody's but the
+    /// operator's: a person's deployment then gets no variables of a protected environment.
+    async fn deploys(&self, person: &str, service: &str, env: &str) -> bool {
+        let Some(access) = self.0.get().cloned() else { return false };
+        access.acting_may(person, false, "POST", &format!("/v1/apps/services/{service}/environments/{env}/deploys"), None).await
+    }
 }
 
 /// The tokens that name a service by its id, from roll-access (the one place tokens are decided):

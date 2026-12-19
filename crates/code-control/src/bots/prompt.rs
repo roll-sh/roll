@@ -279,9 +279,9 @@ pub(crate) async fn build(code: &Code, a: &Ask<'_>) -> Result<(String, Value, Op
         parts.push(format!(
             "You are @{}, a bot of {} on roll{role}. This machine has no usable checkout of {}. You have {} access through roll's tools. \
              Answer directly and use those tools as needed. Do not retry the clone, claim to have run a local command or ask for a repo for unrelated work.",
-            a.bot.handle, a.owner, repo.full_name(), a.rights.repos.get(&repo.id).copied().map_or("no", super::level_name)
+            a.bot.handle, a.owner, repo.full_name(), a.rights.permission_on(repo).map_or("no", super::level_name)
         ));
-    } else if let Some(repo) = a.repo && a.rights.repos.get(&repo.id) == Some(&crate::RepoPermission::Read) {
+    } else if let Some(repo) = a.repo && a.rights.permission_on(repo) == Some(crate::RepoPermission::Read) {
         parts.push(format!(
             "You are @{}, a bot of {} on roll{role}. You have read access to {} for this turn. You can inspect and review it. Writing needs both your own write access and the person's.",
             a.bot.handle, a.owner, repo.full_name()
@@ -301,8 +301,17 @@ pub(crate) async fn build(code: &Code, a: &Ask<'_>) -> Result<(String, Value, Op
     if manager_chat {
         parts.push("You can work directly in this chat, including writing code where you have write access. Leading a delegated goal is a separate planning role. You can still organize and delegate work to your team.".into());
     }
-    if a.rights.chat.is_some() {
-        parts.push("Use `get_bot_access` to check your current repository permissions. You can start agent threads with `create_agent_thread` in auto_edit or ask mode.".into());
+    if let Some(chat) = &a.rights.chat {
+        parts.push("Use `get_bot_access` for this turn's effective permissions. An empty list can also mean the person lacks access. Never rebuild a bot's full grants from this filtered list. You can start agent threads with `create_agent_thread` in auto_edit or ask mode.".into());
+        if a.bot.full_access {
+            parts.push("Full access already follows the owner's eligible repositories and the asker's current rights. Check the target repository even if the checkout is elsewhere. If access is missing, name the repository and permission needed. Do not ask the person to enable Full access again.".into());
+        } else if chat.manages {
+            parts.push(format!(
+                "When missing repository access matters, name the repo and level needed and link to [Repository access](/dashboard/bots/{}/{}?settings=access). \
+                 The person can grant one repo or choose Full access for current and future repositories. Check again on their next message. Use a done report for a status check.",
+                a.owner, a.bot.handle
+            ));
+        }
     }
     if a.rights.chat.as_ref().is_some_and(|chat| chat.manages) && code.sandboxes.backend.is_some() {
         parts.push(format!(
@@ -404,9 +413,12 @@ pub(crate) async fn build(code: &Code, a: &Ask<'_>) -> Result<(String, Value, Op
         if a.repo.is_none() {
             parts.push(format!(
                 "## No repo in this chat\n\nYou have no repo in this chat: no checkout, no branch and no repo's files. Talk with @{person}, answer, plan, and \
-                 use the `roll` MCP server's tools within their rights. If what they ask needs code, say so, and which repo's access would let you do it: \
-                 {fixer} can give you access to one.",
-                fixer = code.fixer(&a.bot.owner_id, false),
+                 use the `roll` MCP server's tools within their rights. If what they ask needs code, name the repository and permission needed. {fix}",
+                fix = if a.bot.full_access {
+                    "Full access is already on. Check whether the repository is connected to roll and available to the person.".to_string()
+                } else {
+                    format!("{} can change your repository access.", code.fixer(&a.bot.owner_id, true))
+                },
             ));
         }
         if let Some(recap) = a.recap {

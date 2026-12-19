@@ -10,6 +10,86 @@
 
 use axum::http::{HeaderMap, StatusCode};
 use serde_json::{Value, json};
+use std::net::IpAddr;
+use std::sync::Arc;
+
+/// In the extensions of a request the MCP server makes for a tool call: the tool, its redacted
+/// arguments and the client's address (an in-process request has no peer of its own). Here so
+/// products can read it without roll-access, which re-exports it (`roll_access::evaluate::McpCall`).
+#[derive(Clone, Debug)]
+pub struct McpCall {
+    pub tool: Arc<str>,
+    pub args: Arc<Value>,
+    pub ip: Option<IpAddr>,
+    /// The client shows the person the approval page itself (MCP URL elicitation): an `ask`
+    /// answers at once instead of waiting for the decision.
+    pub elicits: bool,
+    /// The MCP client's name and version, as it said in `initialize`.
+    pub client: Option<Arc<str>>,
+    /// The MCP connection the call was made on (`conn_…`, docs/mcp.md "Sessions"): every audit row
+    /// the call writes carries it. None for what no connection made (an MCP Events delivery).
+    pub connection: Option<Arc<str>>,
+    /// Made by roll on its own, never by the agent (the credential guard's scan, an argument's
+    /// completions, `roll_find`'s lookups): what would ask a person is refused at once instead, so
+    /// typing or a lookup never opens an approval.
+    pub quiet: bool,
+    /// Nobody can be asked for it now, and its answer goes on to someone (MCP Events' webhook
+    /// deliveries and the read a subscribe makes to check them; completions and `roll_find`'s
+    /// lookups): what would ask a person is refused (`would_ask`), and the policy's `agents_ask`
+    /// holds it as it holds an agent's calls. Only a quiet probe whose answer reaches nobody (the
+    /// guard's scan) skips the policy.
+    pub unattended: bool,
+    /// The tool sends data where people or systems outside the grant read it (MCP's
+    /// `openWorldHint` on a tool that isn't read-only): the flow guard weighs it (roll-access's `flow`).
+    pub egress: bool,
+}
+
+/// Whether a request came through roll's MCP server: roll-mcp's [`McpCall`] (in process, on the
+/// node that took the call), [`crate::AgentCall`], which the gate puts on a call it decided as an
+/// agent's, or, on the node a fleet's forward reaches (where no `McpCall` is), what the forward
+/// carried ([`from_hop`]: [`McpHop`], or `AgentCall` again). Roll secrets never lets such a call use
+/// a person's approved reveal (docs/secrets.md, "Approved reveals"), so a product asking secrets on
+/// the request's behalf says so (`roll_secrets::Caller::through_mcp`).
+pub fn through_mcp_server(ext: &axum::http::Extensions) -> bool {
+    ext.get::<McpCall>().is_some() || ext.get::<crate::AgentCall>().is_some() || ext.get::<McpHop>().is_some()
+}
+
+/// On a request a node of the fleet forwarded here (to a repo's, search cluster's, service's or
+/// storage's owner) that came through roll's MCP server there with no [`crate::AgentCall`]: a
+/// person's session's call, or one nobody decided as an agent's. Only `roll_cluster` puts it there,
+/// from a verified hop's signed mark ([`from_hop`]); a client can't send one. It changes nothing
+/// but [`through_mcp_server`]: the node that took the call decided it, as it does every hop.
+#[derive(Clone, Copy, Debug)]
+pub struct McpHop;
+
+/// A forward's signed mark (`roll_cluster`'s `x-roll-code-mcp`) for a call the gate decided as an
+/// agent's ([`crate::AgentCall`]).
+pub const HOP_AGENT: &str = "agent";
+/// A forward's signed mark for any other call through roll's MCP server ([`McpCall`], [`McpHop`]).
+pub const HOP_MCP: &str = "mcp";
+
+/// What a forward to a resource's owner carries, signed, for a request that came through roll's
+/// MCP server here, a person's session's included: [`HOP_AGENT`], [`HOP_MCP`], or nothing.
+pub fn hop_mark(ext: &axum::http::Extensions) -> Option<&'static str> {
+    if ext.get::<crate::AgentCall>().is_some() {
+        Some(HOP_AGENT)
+    } else if ext.get::<McpCall>().is_some() || ext.get::<McpHop>().is_some() {
+        Some(HOP_MCP)
+    } else {
+        None
+    }
+}
+
+/// On the owner, before anything decides: a verified hop's mark ([`hop_mark`] on the node that sent
+/// it) back on the request. [`HOP_AGENT`] is [`crate::AgentCall`] again; any other mark (a newer
+/// node's too) is [`McpHop`], so a mark this node doesn't know never reads as unmarked.
+pub fn from_hop(ext: &mut axum::http::Extensions, mark: &str) {
+    if mark == HOP_AGENT {
+        ext.insert(crate::AgentCall);
+    } else {
+        ext.insert(McpHop);
+    }
+}
 
 /// The stateless revision.
 pub const MODERN: &str = "2026-07-28";
@@ -65,6 +145,22 @@ pub const PUBLIC_BOT_FIELDS: &[&str] = &["handle", "display_name", "role", "avat
 /// repo's issue, a public bot's profile, a status page), in both flow guards' words.
 pub fn lands_public_call(tool: &str, place: &str) -> String {
     format!("{tool}, whose text lands on {place}, anyone's to read")
+}
+
+/// The automation step kinds that keep what they're given inside roll (docs/code/automations.md):
+/// an agent's steps on the owner's own machines (their turns start untrusted and carry the
+/// automation's marks), a dashboard notice and a wait. Every other kind sends data out of roll
+/// (`webhook`, `agent.publish`, and every integration's: Slack, Discord, GitHub, Jira, Linear),
+/// and so does a kind roll doesn't know yet.
+pub const IN_ROLL_STEPS: &[&str] = &["agent.start", "agent.wait", "agent.message", "agent.respond", "agent.script", "agent.settle", "notify", "delay"];
+
+/// Where an automation's spec (the body of a `POST` or `PUT` of `…/automations`) sends data out of
+/// roll, for both flow guards (docs/mcp.md, "Flow guard"): its first step of a kind not in
+/// [`IN_ROLL_STEPS`], in words. It runs on its own trigger, every later run included, so saving it
+/// is sending. Only the steps' kinds are read, never their text.
+pub fn automation_sends_out(spec: &Value) -> Option<String> {
+    let mut kinds = spec.get("steps").and_then(Value::as_array)?.iter().map(|s| s.get("kind").and_then(Value::as_str).unwrap_or_default());
+    kinds.find(|k| !IN_ROLL_STEPS.contains(k)).map(|k| format!("an automation's {k} step, which sends what it's given out of roll on every run"))
 }
 const SERVER_INFO: &str = "io.modelcontextprotocol/serverInfo";
 /// How long a client may keep a list (`ttlMs`): tools follow the caller's rights, which can

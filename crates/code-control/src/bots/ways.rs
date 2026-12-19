@@ -188,7 +188,7 @@ impl Code {
                     None => super::sessions::asker(self, caller, bot)?,
                 };
                 let rights = self.bot_caller_with(bot.clone(), None, Some(a.principal.clone()))?;
-                if !rights.repos.contains_key(&r.id) {
+                if rights.permission_on(r).is_none() {
                     return Err(Error::Coded(403, "cannot_summon", format!("@{} has no access to {} within your rights.", bot.handle, r.full_name())));
                 }
                 Some(a)
@@ -296,7 +296,7 @@ impl Code {
         let Some(bot) = named_bot(self, r, &reviewer.name)? else { return Ok(None) };
         let a = super::sessions::asker(self, caller, &bot)?;
         let rights = self.bot_caller_with(bot.clone(), None, Some(a.principal.clone()))?;
-        if !rights.repos.contains_key(&r.id) {
+        if rights.permission_on(r).is_none() {
             return Err(Error::Coded(403, "cannot_summon", format!("@{} has no access to {}.", bot.handle, r.full_name())));
         }
         let as_reviewer = Reviewer::agent(&bot.handle);
@@ -385,11 +385,15 @@ pub(crate) fn on_check(c: &Conn<'_>, promised: &mut Promises, change_id: &str, h
             wake.push(owner_id);
             continue;
         }
-        // The principal: whoever asked last (§5.5, 2).
-        let principal: String = c
-            .query_row("SELECT principal FROM bot_turns WHERE session_id = ? ORDER BY seq DESC LIMIT 1", [session.as_str()], |r| r.get(0))
-            .optional()?
-            .unwrap_or(started_by);
+        // The principal: whoever asked last (§5.5, 2). Unattended, it acts on roll's platform as
+        // them only when that's a person (§5.14): never as the operator.
+        let last: Option<(String, String)> = c
+            .query_row("SELECT id, principal FROM bot_turns WHERE session_id = ? ORDER BY seq DESC LIMIT 1", [session.as_str()], |r| Ok((r.get(0)?, r.get(1)?)))
+            .optional()?;
+        let (last, principal) = match last {
+            Some((id, p)) => (Some(id), p),
+            None => (None, started_by),
+        };
         let message = format!(
             "The check `{name}` failed on change #{number} at {head} (try {fails} of {CHECK_TRIES}). Push a fix to the same branch. Its output's tail, as the check reported it:\n\n{tail}"
         );
@@ -404,6 +408,10 @@ pub(crate) fn on_check(c: &Conn<'_>, promised: &mut Promises, change_id: &str, h
         )?;
         if n == 0 {
             continue;
+        }
+        // Never wider than what asked the turn before it (§5.14).
+        if let Some(last) = &last {
+            crate::mcp_flow::copy_within(c, last, &turn)?;
         }
         c.wake("roll_automations");
         c.execute(

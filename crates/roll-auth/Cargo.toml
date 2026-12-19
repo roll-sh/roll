@@ -15,6 +15,7 @@ chrono-tz.workspace = true
 crc32fast.workspace = true
 flate2.workspace = true
 qrcode.workspace = true
+roll-region.workspace = true
 roll-secrets-ref.workspace = true
 serde.workspace = true
 serde_json.workspace = true

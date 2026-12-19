@@ -2995,6 +2995,156 @@ The twenty-second review (of #2723-#2724, and a pass over repo browsing) found, 
   links to its filter. The writer's board reads the same qualifiers on the issues it already has
   (`workMatches`). The parser is `lib/change-query.ts`, both lists'.
 
+## Pictures in comments (#2960)
+
+- `POST /repos/{owner}/{repo}/attachments` takes a picture from anyone who may comment (signed in,
+  reads the repo): PNG, JPEG, GIF or WebP by its bytes (never SVG), 10 MiB each, 200 MiB a person a
+  day, 2 GiB a repo, one object each under the repo's prefix, gone with the repo. `GET …/{id}` serves
+  it to the repo's readers as only an image (nosniff, a sandbox CSP, cached privately).
+- The conversation's box takes pictures pasted, dropped or picked (its picture button), holding
+  GitHub's "Uploading…" line at the caret until the markdown takes its place; sending waits. The
+  pull request's review boxes take them pasted or dropped.
+- Comments show `![alt](url)` as a picture only when it's one of roll's own; any other image stays
+  a link (a comment never makes its readers' browsers ask another server). A private repo's picture
+  is read again with the viewer's credentials when the browser can't load it.
+
+## The thirty-seventh review's fixes: list filters and pictures (#2966)
+
+- A renamed or moved repo's pictures answer 301 to their new address (the repo's own 301 dropped
+  the path, so every posted picture broke). A picture is taken down by whoever uploaded it or a
+  writer (`DELETE …/attachments/{id}`). The bytes go up before the row is written; a bot's uploads
+  count against its own quota (an org's bot had none), and a day allows 300 pictures too.
+- `author:@me` (and any author) matches who opened a pull request, not only the author name its
+  commits carry. A title search matches each word, wherever it is (`fix author:ana login`).
+- Sending waits for pictures still going up in every comment box (a review reply, a draft, the
+  review itself), and an upload that ends while its box is gone (a review box's Preview) still
+  takes its placeholder's place when the box is back. A `$` in a file's name stays a character;
+  several pictures land in the order picked.
+- `-label:bug` stays words instead of meaning `label:bug`; `review_requested:` parses; a signed-out
+  `@me` link shows an empty list, not an error; `[![CI](badge)](link)` is one linked picture; a
+  label with a `"` stays a plain chip.
+
+## The pull request page off its budget (#2978)
+
+- `errorText` (one line) lives in `lib/error-text.ts`: the bots' request answer took it from
+  `components/bots/app-ui.tsx`, which brought all 9 KiB of that module onto the pull request page.
+  990 → 981 KiB of its 990.
+
+## Email for the inbox (#2981)
+
+- What writes a person's inbox row queues their mail in the same write (`mail.rs`), as their
+  setting chooses: participating until they choose (mentions, review requests, assignments,
+  replies, their pull requests' outcomes), all (subscriptions and releases too) or off. One mail a
+  pull request, issue or release a minute; one node sends, claiming each row first, and only while
+  the person still reads the repo; to their own account's address only (rolld's `AccountsMail`,
+  roll-accounts' `mail_user`). Every mail has a one-click unsubscribe link (RFC 8058) signed for
+  its person.
+- `GET|PUT /v1/code/me/email`; the inbox's bar has an Email menu beside the filter (hidden where no
+  mail goes out).
+
+## Closing keywords (#2986)
+
+- A pull request whose title or body says it closes, fixes or resolves an issue (`#12`, or
+  `owner/repo#12`; words in code don't count) is linked to it from its write on (`closes.rs`,
+  `change_closes`, in the same write as its words): the issue lists it. Landing it closes the
+  issue as done; another repo's only while whoever landed it (else who opened it) writes that repo
+  then.
+
+## Squash and land (#2994)
+
+- A pull request lands as one commit when asked (`method: "squash"` on Land, Add to queue or
+  auto-land; the pull request keeps it as `land_method`): `Store::squash` makes one changeset on its
+  base with its head's files at every path its commits touched, `<title> (#n)` and its description
+  the message, made once a head (`change_squash`) so the queue lands what it tested; the lander
+  rebases it like any change. The page has a Squash toggle beside Land ("Squash and land").
+
+## The thirty-eighth review's fixes: closing keywords, squash, email (#3000)
+
+- An issue lists only its own repo's changes (a private repo's change that said `fixes pub/oss#3`
+  showed its title there). Another repo's issue closes only while both whoever wrote the words
+  (`change_closes.by_id`) and whoever landed it write that repo; words in an HTML comment don't
+  count; only the description counts (GitHub's); `préfixes` isn't `fixes`. A landing whose issues
+  can't be closed still answers that it landed.
+- Auto-land squashes when asked (it landed the commits as they were), and goes off saying why when
+  it can't. A branch that merged main squashes (its merge base is on the merge's other side: the
+  walk stops at the base's line); a squash is made again when its title or description changes;
+  one that changes nothing is a 409; the other commits' authors are `Co-authored-by` trailers.
+- The unsubscribe page's button works signed in (a Public rule at rolld's gate, as apps' and
+  previews'). One mail that can't be read no longer holds the rest; a setting lowered since a mail
+  was queued holds it back.
+
+## Pull request assignees (#3008)
+
+- A pull request has an assignee (GitHub's): `PATCH {assignee}` gives it to someone who reads the
+  repo (or null), a writer's only and never a bot's; someone else's assignment reaches theirs as an
+  `assigned` inbox row, and the timeline says `assigned`/`unassigned`. The list takes `assignee=`
+  (`@me`, `none`; the search box's `assignee:`, `no:assignee`), as does `list_changes`, and
+  `update_change` takes `assignee`. The page's sidebar has an Assignee part (the issue page's person
+  picker, "Assign to me").
+
+## Revert a landed pull request (#3014)
+
+- `POST /changes/{id}/revert` opens a new pull request, the caller's (`Revert "<title>"`, "Reverts
+  #n."), whose one commit (`Store::revert_branch`) sets every file the landed one's commits touched
+  back to its base's, on the landed one's own head: landing it merges 3-way onto what landed since.
+  It's reviewed and landed like any other. A landed pull request's page has a Revert button that
+  opens it. `Store::squash` and `revert_branch` share the branch walk (`branch_paths`) and the tree
+  edits (`tree_edits`).
+
+## Watch a repo (#3020)
+
+- `GET|PUT|DELETE /repos/{owner}/{repo}/watch` (GitHub's Watch): `all` writes a watcher's inbox row
+  (`subscribed`) for every pull request and issue a person opens there (`inbox::opened`, in the
+  write that records who; imports tell nobody), every comment, and every landing or close; `ignore`
+  leaves only mentions (`inbox::put`, as a mute does); participating is the default. A person's own
+  (`not_a_person` otherwise). The repo header has a Watch button (Participating, All activity,
+  Ignore).
+
+## The thirty-ninth review's fixes: revert, the inbox (#3023)
+
+- A revert undoes what landed, never the pull request's own head: a rebased or squashed landing's
+  commits aren't the head's, so a revert of one showed no files, conflicted on a file touched twice
+  and couldn't itself be reverted. A landing keeps the head it landed onto (`changes.landed_onto`,
+  the lander's and the queue's), and a revert sits on `landed_as` back to it; one landed before
+  then is placed when it was a fast-forward or a squash, else `revert_unknown`. Reverting is a
+  person's (`person_revert`, as reopening is).
+- A watcher's news no longer turns an unread `assigned`, `review_requested`, mention or failed check
+  into `subscribed`. A pull request's assignee is in its conversation (comments, diff comments, its
+  landing or close). Ignoring a repo still lets through what's asked of you by name (assignments,
+  review requests) and what you subscribed to yourself. A watcher's mail says opened, landed or
+  closed rather than "commented".
+
+## A public repo's pictures can't be filled by strangers (#3025)
+
+- roll MCP's gap review 17 (item 9): any commenter could fill a public repo's 2 GiB of comment
+  pictures in a day, and a bot's turn token could upload anywhere it reads. A picture now counts
+  against the repo only once something there links it (a comment, a review, a description, release
+  notes); one nothing links a day after it went up is deleted (`Code::sweep_attachments`, hourly,
+  one node). Someone who doesn't write the repo uploads at most 20 pictures or 20 MiB a day there.
+  A bot uploads only into the repo its turn works in (`bot_picture_elsewhere`).
+
+## Milestones: the API (#3031)
+
+- A repo's milestones (GitHub's; `milestones.rs`): `GET|POST /repos/{owner}/{repo}/milestones`
+  (open ones soonest due first; `state=closed|all`) and `GET|PATCH|DELETE …/milestones/{number}`,
+  each with its open and finished issues and pull requests counted. Writers make, change, close and
+  delete them; titles are one per repo in any case; numbers aren't given again
+  (`milestone_numbers`). `PATCH /work/{id}` and `/changes/{id}` take `milestone` (a number, or
+  null; a pull request's timeline says `milestoned`/`demilestoned`), items show
+  `milestone {number, title}` (read with the row), and both lists take `milestone=` (a number,
+  `none`, `*`). MCP: `list_milestones`, `create_milestone`, `update_milestone`, and `milestone` on
+  `update_work`, `update_change`, `list_work` and `list_changes`. The dashboard is next.
+
+## Milestones in the dashboard (#3039)
+
+- A repo's Milestones page (`/{owner}/{repo}/milestones`, linked from the issues list): open and
+  closed tabs, each milestone's due date (past due in red), description and progress (finished
+  over all of its issues and pull requests); its writers make one (`/milestones/new`), edit, close,
+  reopen and delete it. A milestone's own page shows its issues and pull requests, open ones first.
+  An issue's and a pull request's sidebar has a Milestone part (a picker of the open ones, "No
+  milestone", "Manage milestones"; the `Dropdown` closes on a pick); the timeline says
+  `added this to the v1 milestone`; both lists' search takes `milestone:3`, `no:milestone`.
+
 ## Next
 
 Ranked by what a person notices first. The top item is in progress.
@@ -3002,12 +3152,12 @@ Ranked by what a person notices first. The top item is in progress.
 1. **What a GitHub or GitLab user misses first** (the thirty-sixth review, ranked):
    - Pull request list: sort (recently updated, most commented); the filters are done.
    - Issue list: sort (newest, recently updated); the filters are done.
-   - Images in comments (paste, drop, pick): attachment storage.
-   - Email for notifications, with preferences.
-   - A merge method per pull request or repo (squash, rebase, merge commit): the lander.
-   - Closing keywords ("Fixes #12", across repos).
-   - Assignees on pull requests; milestones; labels with colours from a repo catalogue.
-   - Revert a landed pull request from its page; watch a repo; per-repo collaborators.
+   - A merge method per repo (which methods a repo allows, and its default); a merge commit (the
+     lander fast-forwards merges only).
+   - Milestones: a milestone by its title in search (`milestone:"v1"`), a milestone column in the
+     lists, `milestone` webhook events; labels with colours from a repo catalogue (colours a person picks aren't among
+     AGENTS.md's colour exceptions: the user's call first).
+   - Per-repo collaborators.
    - Resolve conflicts in the browser; a pull request's commits one by one; saved replies.
 2. **What people miss in repo browsing** (the twenty-second review's pass against GitHub and
    GitLab), most often hit first:
@@ -3016,30 +3166,37 @@ Ranked by what a person notices first. The top item is in progress.
      one closes it; a branch made empty here would open an empty one.
    - A PDF is a download (see #2831).
    - No fork for a reader of a public repo; clone is HTTPS only.
-3. **The twenty-seventh review's rest** (#2774-#2781): a blame range's `before` is withheld on a
+3. **The thirty-ninth review's rest** (#3008-#3020): a repo's watchers past the first 100 hear
+   nothing, and one who lost access keeps a slot (fan out from a durable outbox, readers only); a
+   bot's or an agent's pull request reaches no watcher (`opened_by` is a person's); an assignment's
+   inbox row, timeline event and column are three writes, and an agent token's assignment writes
+   no row; an assignee who loses access stays named; a revert names nothing back on the original
+   ("reverted by #N"), and a second click opens a second revert; no list of what you watch, no
+   custom levels (releases are their own watch), no watching on creating a repo.
+4. **The twenty-seventh review's rest** (#2774-#2781): a blame range's `before` is withheld on a
    fork's blame in lockdown.
-4. **The twenty-sixth review's rest** (#2766-#2772): search context isn't merged server-side
+5. **The twenty-sixth review's rest** (#2766-#2772): search context isn't merged server-side
    (consecutive matches each carry their neighbours to an MCP client); the table isn't searchable or virtualized.
-5. **The twenty-fifth review's rest** (#2760-#2765): opening the editor runs the folder's
+6. **The twenty-fifth review's rest** (#2760-#2765): opening the editor runs the folder's
    last-change scan it doesn't use.
-6. **The twenty-fourth review's rest** (#2746-#2759): a history filter by `since` reads on to the
+7. **The twenty-fourth review's rest** (#2746-#2759): a history filter by `since` reads on to the
    root (author times needn't fall along history); `#N` links whether or not it exists, and a
    mirrored host's `(#1234)` names roll's 1234;
-7. **The twenty-third review's rest** (#2734-#2745): a squash-merged pull request's changeset has
+8. **The twenty-third review's rest** (#2734-#2745): a squash-merged pull request's changeset has
    no "Landed from" (no head to find it by: the host's merge commit isn't stored); `/raw/…`,
    `/issues/new` and `/actions` from GitHub are 404s; expanding keeps no scroll anchor; the git id
    button's "copied" isn't announced.
-8. **The twenty-second review's rest** (#2723-#2724): a failed review-file read has no test (blob
+9. **The twenty-second review's rest** (#2723-#2724): a failed review-file read has no test (blob
    reads have no fault hook to make one fail); "Owned by" links names no roll owner may have;
    `RepoIndex::lookup` repeats `definitions` and `references`' SQL; the touch button hides on a
    sideways pan too.
-9. **The twenty-first review's rest** (#2716-#2721):
+10. **The twenty-first review's rest** (#2716-#2721):
    - Names outside ASCII: the index reads only ASCII names (`[A-Za-z_$][A-Za-z0-9_$]*`), so the
      lookup stays ASCII until the index reads any script's (a rebuild of every index).
-10. **The twentieth review's rest** (#2699-#2711), most harmful first:
+11. **The twentieth review's rest** (#2699-#2711), most harmful first:
    - The symbol panel answers only for the default branch (a change's head or an old tag shows the
      default branch's places, saying so).
-11. **The nineteenth review's rest** (#2680-#2697), most harmful first:
+12. **The nineteenth review's rest** (#2680-#2697), most harmful first:
    - A file windowed past 2,000 lines can't be selected whole (⌘A copies what's drawn): Copy is
      the way, and says so nowhere.
    - "Unrelated" histories on a repo past 200,000 changesets read as too far apart, and a first
@@ -3048,27 +3205,27 @@ Ranked by what a person notices first. The top item is in progress.
    - A selection as long as the file keeps every one of its blocks drawn; the window's row height
      is a guess (22 px) rather than a measured row; a long file's server page holds its first 128
      lines only.
-12. **The eighteenth review's rest** (#2675-#2677 against GitHub, GitLab and Sourcegraph), most
+13. **The eighteenth review's rest** (#2675-#2677 against GitHub, GitLab and Sourcegraph), most
    harmful first:
    - Blame's way back leads to a "binary" page when the older file was.
    - Compare: the list is first-parent only (a merge of 40 reads as one); the branches page has no ahead and behind (a
      walk per branch: wants a cached count).
-13. **The seventeenth review's rest**, most harmful first:
+14. **The seventeenth review's rest**, most harmful first:
    - Blame on a phone takes 224 px of 375; a range needs shift or a drag (no touch).
-14. **The twelfth review's rest**, most harmful first:
+15. **The twelfth review's rest**, most harmful first:
    - Completeness: link cards for text in scripts Geist lacks (CJK, Arabic, Devanagari…), which
      draw as boxes.
-15. **Calls still without a button:** none a person reaches for. The scan's rest are runners' and
+16. **Calls still without a button:** none a person reaches for. The scan's rest are runners' and
    agents' (`createChange`, `heartbeat`, `postStatus`, `reportCheck`, `writeChangeset`), the
    operator's (`setTerms`, `accountStatement`, `rotateDataKey`), the apps thread's (`dataCopy*`),
    or used by the CLI's flows (`valuesDelta`, `unstored`, `ensureEnvironment`). Every contract
    route a person reaches for has a client now (#2447).
-16. **Postgres:** password rotation (pg-control has no route) and a pooled connection choice
+17. **Postgres:** password rotation (pg-control has no route) and a pooled connection choice
    (pooling is #2317).
-17. **Other threads' dashboard work as it lands.** On the e2e rolld (rebuilt from main 986ba54680):
+18. **Other threads' dashboard work as it lands.** On the e2e rolld (rebuilt from main 986ba54680):
    `pv-restart.sh` under `systemd-run … -p MemoryHigh=6G -p MemoryMax=8G`, stopped with the
    dashboard when the drive ends; a signed-in person is `/tmp/polish-tour/{invite,accept}.mjs`.
-19. Left as they are, with the reasons: generated notes saved as a release's body keep no outside
+18. Left as they are, with the reasons: generated notes saved as a release's body keep no outside
    mark (`list_releases` returns them as a writer's text: a writer chose to publish them, as on
    GitHub); a published release's watchers are told inside the
    publishing write (at most 1,000 rows, each a select and an upsert: bounded, and the rows can't
@@ -3078,7 +3235,7 @@ Ranked by what a person notices first. The top item is in progress.
    borrowing tasks' `ui.tsx` (Drawer, `iconBtn`, `LoadMore`, `Spinner`) and with it `tasks-api`
    (6 KiB) on a bucket; ⌘K putting a service ahead of the Services page for "services" (it ranks
    the same way for every kind).
-20. Also left as they are: the agents page, 2,185 KiB (713 gzipped), the heaviest by
+19. Also left as they are: the agents page, 2,185 KiB (713 gzipped), the heaviest by
    far: Base UI 194 KiB and the motion library 126 beyond Home, which its design calls for
    (docs/code/agents-design.md; the agents thread's); `agents-api` on every page (21 KiB, mostly the
    stream decoders the agents row needs; the agents thread's file, regenerated with its fixtures),

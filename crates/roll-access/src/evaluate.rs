@@ -47,35 +47,7 @@ fn decided_for(d: Option<&str>, grant: &str) -> (bool, bool, bool) {
 /// Names the workspace project a create goes in.
 pub const PROJECT_HEADER: &str = "x-roll-project";
 
-/// In the extensions of a request the MCP server makes for a tool call: the tool, its redacted
-/// arguments and the client's address (an in-process request has no peer of its own).
-#[derive(Clone, Debug)]
-pub struct McpCall {
-    pub tool: Arc<str>,
-    pub args: Arc<Value>,
-    pub ip: Option<IpAddr>,
-    /// The client shows the person the approval page itself (MCP URL elicitation): an `ask`
-    /// answers at once instead of waiting for the decision.
-    pub elicits: bool,
-    /// The MCP client's name and version, as it said in `initialize`.
-    pub client: Option<Arc<str>>,
-    /// The MCP connection the call was made on (`conn_…`, docs/mcp.md "Sessions"): every audit row
-    /// the call writes carries it. None for what no connection made (an MCP Events delivery).
-    pub connection: Option<Arc<str>>,
-    /// Made by roll on its own, never by the agent (the credential guard's scan, an argument's
-    /// completions, `roll_find`'s lookups): what would ask a person is refused at once instead, so
-    /// typing or a lookup never opens an approval.
-    pub quiet: bool,
-    /// Nobody can be asked for it now, and its answer goes on to someone (MCP Events' webhook
-    /// deliveries and the read a subscribe makes to check them; completions and `roll_find`'s
-    /// lookups): what would ask a person is refused (`would_ask`), and the policy's `agents_ask`
-    /// holds it as it holds an agent's calls. Only a quiet probe whose answer reaches nobody (the
-    /// guard's scan) skips the policy.
-    pub unattended: bool,
-    /// The tool sends data where people or systems outside the grant read it (MCP's
-    /// `openWorldHint` on a tool that isn't read-only): the flow guard weighs it (crate::flow).
-    pub egress: bool,
-}
+pub use roll_auth::mcp::McpCall;
 
 /// On a request the gate let through to a route decided by `catalog::Act::Pinned` (a call of an
 /// upstream MCP server's tool): the action it was decided as, and the pin's hash then. The
@@ -458,7 +430,7 @@ pub(crate) fn target(access: &Access, row: &Row, path: &str, params: &[(String, 
                 EnvFrom::Body(_) => body_env,
                 EnvFrom::None => None,
             };
-            Target::Create { product, project, environment }
+            Target::Create { product, project, environment, unprotected: row.makes_unprotected }
         }
         Tgt::Product | Tgt::AnyGrant => Target::Product { product },
     }
@@ -840,9 +812,9 @@ async fn decide(access: Arc<Access>, req: Request, next: Next) -> Response {
         let product = catalog::find(&ctx.method, &ctx.route, &path).map(|f| f.row.product).filter(|p| !roll_auth::roles::MEMBER_PRODUCTS.contains(p));
         let text = match product {
             Some(p) => format!(
-                "{p} isn't open to members on this roll yet: a member's token reaches roll code, agents, their projects (with their secrets and previews) and their search clusters. An admin of this roll can do this for you"
+                "{p} isn't open to members on this roll yet: a member's token reaches roll code, agents, their projects (with their secrets, previews, databases and services) and their search clusters. An admin of this roll can do this for you"
             ),
-            None => "a user's token reaches what their account does: roll code, agents, their projects (with their secrets and previews) and their search clusters".into(),
+            None => "a user's token reaches what their account does: roll code, agents, their projects (with their secrets, previews, databases and services) and their search clusters".into(),
         };
         return deny(StatusCode::FORBIDDEN, "operator_only", text, json!({ "product": product }));
     }
@@ -1012,7 +984,7 @@ async fn judge(mut ctx: Ctx, req: Request, next: Next, j: Judge) -> Response {
         let carried = req.extensions().get::<roll_auth::RouteRules>().map(|r| r.access(row.route));
         if !matches!(carried, Some(roll_auth::Access::Public(_) | roll_auth::Access::Product(_) | roll_auth::Access::User(_))) {
             ctx.audit(None, None, None, "deny", None, StatusCode::FORBIDDEN);
-            return deny(StatusCode::FORBIDDEN, "operator_only", "a user's token reaches what their account does: roll code, agents, their projects (with their secrets and previews) and their search clusters".into(), json!({}));
+            return deny(StatusCode::FORBIDDEN, "operator_only", "a user's token reaches what their account does: roll code, agents, their projects (with their secrets, previews, databases and services) and their search clusters".into(), json!({}));
         }
     }
     // A person's time-boxed elevations do the work, and never decide for others (D16): a row
@@ -1073,8 +1045,8 @@ async fn judge(mut ctx: Ctx, req: Request, next: Next, j: Judge) -> Response {
     // A person's own call (a review of someone else's change request): their session decides it,
     // never a token, whoever holds it (their own, `roll login`'s, an agent's, a workload's), and
     // never a call through roll's MCP server, even on their session: an agent would be acting
-    // through the person's open session.
-    if let Some(only) = row.session_only.filter(|_| !session || parts.extensions.get::<McpCall>().is_some()) {
+    // through the person's open session (on a fleet's owner too, where the hop says so).
+    if let Some(only) = row.session_only.filter(|_| !session || roll_auth::mcp::through_mcp_server(&parts.extensions)) {
         ctx.audit(Some(row), None, None, "deny", None, StatusCode::FORBIDDEN);
         return deny(StatusCode::FORBIDDEN, "needs_session", format!("{} needs your signed-in session", only.what), json!({ "url": only.url(access.web_url(), &params) }));
     }
@@ -1384,6 +1356,29 @@ async fn judge(mut ctx: Ctx, req: Request, next: Next, j: Judge) -> Response {
         ctx.audit(Some(row), Some(l.action), Some(l.id.clone()), "deny", None, StatusCode::NOT_FOUND);
         return (StatusCode::NOT_FOUND, axum::Json(json!({ "error": format!("the request names a {} resource you may not {} (none, as far as you can see)", l.product, l.action) }))).into_response();
     }
+    // A bot's turn's grant is never wider than the grant that asked the turn (docs/code/bots.md
+    // §5.14): that grant, as it is now, decides too, and the weaker wins; one that ended refuses.
+    // A routine's standing approval never answers what that grant itself asks or refuses (§5.12):
+    // it passes only what the grant that made the routine could do on its own.
+    let mut asked_allows = true;
+    if crate::turns::is_turn(&ctx.grant.created_by) && !matches!(row.target, Tgt::AnyGrant) {
+        let (a, g) = (access.clone(), ctx.grant.id.clone());
+        match blocking(move || a.store.asked_within(&g)).await {
+            Ok(None) => {}
+            Ok(Some(asked)) if !asked.live(code_sql::now_ms()) => {
+                ctx.audit(Some(row), Some(action), describe(&target), "deny", None, StatusCode::FORBIDDEN);
+                return deny(StatusCode::FORBIDDEN, "insufficient_scope", "the token that asked this bot's turn has ended: ask again with a token that works".into(), json!({}));
+            }
+            Ok(Some(asked)) => {
+                let (o, a, _) = weakest(&needs, &asked.rules, &target);
+                asked_allows = o == Outcome::Allow;
+                if rank(o) < rank(outcome) {
+                    (outcome, action) = (o, a);
+                }
+            }
+            Err(_) => return deny(StatusCode::SERVICE_UNAVAILABLE, "unavailable", "access is unavailable; try again".into(), json!({})),
+        }
+    }
     // "Ask for anything else": what the rules refuse asks a person instead. Operator-only routes
     // were refused before any rule; a move between projects stays refused.
     let asks_otherwise = outcome == Outcome::Deny && ctx.grant.ask_otherwise && catalog::placement(row, &params).is_none();
@@ -1535,7 +1530,7 @@ async fn judge(mut ctx: Ctx, req: Request, next: Next, j: Judge) -> Response {
         // own deploy: its person said yes to it ahead, for a run that reads (docs/code/bots.md
         // §5.12). Never data going out.
         let standing = match (egress, &own_pin) {
-            (false, Some(_)) => standing_approval(&access, &ctx.grant.id, &params).await,
+            (false, Some(_)) if asked_allows => standing_approval(&access, &ctx.grant.id, &params).await,
             _ => None,
         };
         let found = match standing {
@@ -1626,7 +1621,7 @@ async fn judge(mut ctx: Ctx, req: Request, next: Next, j: Judge) -> Response {
     // what it would hold, a standing approval never answers.
     // The person asked hears why the guard holds it too.
     let standing = match (outcome, &own_pin, &ctx.mcp) {
-        (Outcome::Ask, Some(_), Some(m)) if !decided_before && flow.is_none() && unusual.is_none() && over_quota.is_none() => {
+        (Outcome::Ask, Some(_), Some(m)) if asked_allows && !decided_before && flow.is_none() && unusual.is_none() && over_quota.is_none() => {
             let held = match policy.flow_guard {
                 crate::flow::FlowGuard::Off => None,
                 _ => flow_held(&access, m, row, pin.as_ref(), &target, &params, action, &needs, json_body.as_ref(), true, &ctx.grant.taint, flow_acts(&ctx.grant, policy.flow_guard_acts)).await,
@@ -2107,11 +2102,14 @@ pub(crate) async fn copy_outcome(
     for (src, path) in sources {
         let (a, product, id, s2) = (access.clone(), row.product, id.clone(), src.clone());
         // A lookup that fails decides nothing in the request's favour.
-        let Ok(env) = tokio::task::spawn_blocking(move || a.resolvers.environment(product, &id, &s2)).await else {
+        let Ok((env, protected)) = tokio::task::spawn_blocking(move || (a.resolvers.environment(product, &id, &s2), a.resolvers.protected(product, &id, &s2))).await else {
             return Some((Outcome::Deny, src, path, None));
         };
         let mut from = r.clone();
         from.environment = Some(env.clone());
+        // The source's own protection, never the target's: a copy from a protected environment
+        // into one that isn't (a preview) is a reveal there. Unknown is protected.
+        from.protected = protected;
         // A source's folder as roll secrets spells it; one it would refuse decides nothing in the
         // request's favour (and is never asked about).
         if let Some(p) = path {
@@ -2615,9 +2613,12 @@ async fn flow_held(access: &Arc<Access>, m: &McpCall, row: &Row, pin: Option<&De
 /// sent leaves roll, whether the tool reads or writes there; one pinned `read` doesn't count only
 /// when all the grant's private data came from that upstream itself, `from`), a write to a public
 /// roll code repo (its comments, work items, changes and settings are anyone's to read), a
-/// request whose body makes a repo or a bot public ([`Row::publishes`]: its `visibility` only;
-/// the body's text is never read for it), or one whose text lands somewhere public
-/// ([`Row::lands`]: a bot session on a public repo, a public bot's profile, a status page).
+/// request whose body makes a repo, a bot or a bucket public ([`Row::publishes`]: `visibility`
+/// and a bucket's access settings only; the body's text is never read for it), or one whose text
+/// lands somewhere public ([`Row::lands`]: a bot session on a public repo, a public bot's profile,
+/// a status page, a public bucket, a preview's change on a public repo). A repo is public to the
+/// guard when anyone reads it in roll code, or what's written to it leaves roll (resolver
+/// `public-repo`: a GitHub mirror, a site roll apps deploys from it).
 #[allow(clippy::too_many_arguments)]
 async fn egress(access: &Arc<Access>, m: &McpCall, row: &Row, pin: Option<&DecidedPin>, target: &Target, params: &[(String, String)], action: Action, body: Option<&Value>, own: bool, from: &crate::flow::Sources) -> Option<String> {
     let on = describe(target).map(|r| format!(" on {r}")).unwrap_or_default();
@@ -2654,8 +2655,8 @@ async fn egress(access: &Arc<Access>, m: &McpCall, row: &Row, pin: Option<&Decid
         && let Some(repo) = r.id.clone()
     {
         let a = access.clone();
-        let public = tokio::task::spawn_blocking(move || a.resolvers.resolve("public-repo", &repo).is_some()).await.unwrap_or(true);
-        return public.then(|| format!("{}, a write to public repo {}", m.tool, r.id.as_deref().unwrap_or_default()));
+        let place = tokio::task::spawn_blocking(move || a.resolvers.resolve("public-repo", &repo).map(|p| p.id)).await.unwrap_or_else(|_| Some(format!("{} (roll couldn't check it)", r.id.as_deref().unwrap_or_default())));
+        return place.map(|p| format!("{}, a write to {p}", m.tool));
     }
     None
 }
@@ -2701,12 +2702,19 @@ async fn lands_public(access: &Arc<Access>, lands: crate::catalog::Lands, params
     use crate::catalog::Lands;
     let param = |k: &str| params.iter().find(|(n, _)| n == k).map(|(_, v)| v.clone()).unwrap_or_default();
     let (a, body) = (access.clone(), body.cloned().unwrap_or(Value::Null));
-    let (session, bot) = (param("id"), format!("{}/{}", param("owner"), param("handle")));
+    let (session, bot, bucket) = (param("id"), format!("{}/{}", param("owner"), param("handle")), param("name"));
     let found = tokio::task::spawn_blocking(move || {
         let r = &a.resolvers;
-        let public_repo = |repo: Option<crate::Resolved>| repo.and_then(|repo| r.resolve("public-repo", &repo.id)).map(|p| format!("a bot session on public repo {}", p.id));
+        // `public-repo` answers the place in words ("public repo acme/site", or a private one's
+        // way out of roll).
+        let place = |repo: Option<crate::Resolved>| repo.and_then(|repo| r.resolve("public-repo", &repo.id)).map(|p| p.id);
+        let public_repo = |repo: Option<crate::Resolved>| place(repo).map(|p| format!("a bot session on {p}"));
         match lands {
             Lands::Out(what) => Some(what.to_string()),
+            Lands::OutWhen(what, sends) => sends(&body).then(|| what.to_string()),
+            Lands::Bucket => r.resolve("public-bucket", &bucket).map(|b| b.id),
+            Lands::Preview => place(r.resolve("preview-repo", &session)).map(|p| format!("a preview's change on {p}")),
+            Lands::OutIf(sends) => sends(&body),
             Lands::Subject => {
                 let (kind, id) = (body["subject"]["kind"].as_str().unwrap_or_default(), body["subject"]["id"].as_str().unwrap_or_default());
                 public_repo(matches!(kind, "change" | "work").then(|| r.resolve(kind, id)).flatten())

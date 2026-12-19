@@ -401,7 +401,7 @@ impl Access {
             _ => None,
         };
         let target = match (crow.target, row.resource.clone()) {
-            (Tgt::Create { .. }, r) => Target::Create { product: product.clone(), project: r.and_then(|r| r.strip_prefix("new in ").map(str::to_string)), environment: fixed.map(str::to_string) },
+            (Tgt::Create { .. }, r) => Target::Create { product: product.clone(), project: r.and_then(|r| r.strip_prefix("new in ").map(str::to_string)), environment: fixed.map(str::to_string), unprotected: crow.makes_unprotected },
             (Tgt::List { .. }, None) => Target::List { product: product.clone() },
             (Tgt::Param(..), Some(res)) | (Tgt::List { .. }, Some(res)) => {
                 // A resource's indices are named after it (`cl_1/logs-a`, a tool's `up_1/tool:value`).

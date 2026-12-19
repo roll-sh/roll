@@ -1,7 +1,8 @@
 import { openGatewayPopup } from "@/components/agents/gateway/popup-state";
 import { useNavigate } from "@tanstack/react-router";
-import { ChevronDown, Eraser, ListTodo, Maximize2, Minimize2, MoreHorizontal, Pause, Play, Trash2, UserRound, X } from "lucide-react";
-import { useEffect, useRef, useState, type ReactNode } from "react";
+import { BookMarked, ChevronDown, Eraser, ListTodo, Maximize2, Minimize2, MoreHorizontal, Pause, Play, Trash2, UserRound, X } from "lucide-react";
+import { useEffect, useRef, useState, type MouseEvent, type ReactNode } from "react";
+import { useKept } from "@/components/agents/ui/kept";
 import { Menu, MenuItem, MenuPopup, MenuRadioGroup, MenuRadioItem, MenuSeparator, MenuTrigger } from "@/components/agents/ui/menu";
 import { Link } from "@/components/link";
 import { sameHome, viewerBots, type BotRow, type SessionSummary } from "@/lib/bots-api";
@@ -14,10 +15,11 @@ import { useInbox } from "@/lib/bots-inbox";
 import { botAppHref, sessionHref, type PanelPane } from "@/lib/bots-panel";
 import { mergeBot, putTeamBot, teamRow, useTeam, type TeamRow } from "@/lib/bots-team";
 import { ago } from "@/lib/time";
-import { errorText, Failed, Rows, useLoad, useWho } from "./app-ui";
+import { Failed, Rows, useLoad, useWho } from "./app-ui";
+import { errorText } from "@/lib/error-text";
 import { BotAvatar } from "./bot-avatar";
 import { BotChip } from "./bot-chip";
-import { gone, ProfileBody, removeBot, SETTINGS_GROUPS, type SettingsGroup } from "./bot-settings";
+import { gone, ProfileBody, removeBot, RepositoryAccess, SETTINGS_GROUPS, type SettingsGroup } from "./bot-settings";
 import { ChatTranscript, Composer, useOlderOnScroll, type ChatContext } from "./chat";
 import { Clock, Countdown, useNow } from "./clock";
 import { useOwnerContext, predict, type OwnerContext } from "./owner-context";
@@ -86,19 +88,26 @@ export function TeammateBot(p: TeammateProps) {
   return <Messenger key={b.id} bot={b} ctx={ctx} viewer={who.handle} props={p} onChanged={changed} />;
 }
 
+const sheetTitles = { work: "Work", access: "Repository access", profile: "Profile" };
+
 function Messenger({ bot: b, ctx, viewer, props: p, onChanged }: { bot: BotRow; ctx: OwnerContext | null; viewer: string | null; props: TeammateProps; onChanged: (b: Partial<BotRow>) => void }) {
   const chat = useChat(b, viewer);
-  const sheetOpen = p.pane === "profile" || p.pane === "work";
+  const pane = p.pane === "profile" && p.group === "access" ? "access" : p.pane;
+  const sheet = useKept<keyof typeof sheetTitles>(pane === "chat" ? null : pane);
   return (
     <div className="relative flex min-h-0 flex-1 overflow-hidden">
       <div className="flex min-w-0 flex-1 flex-col">
         <Header bot={b} ctx={ctx} viewer={viewer} props={p} onChanged={onChanged} onFresh={() => void chat.fresh().catch(() => null)} />
         <WorkLine bot={b} />
-        <Conversation bot={b} ctx={ctx} c={chat} form={p.form} landing={p.turn} />
+        <Conversation bot={b} ctx={ctx} c={chat} form={p.form} landing={p.turn} onAccess={() => p.onPane("profile", "access")} />
       </div>
-      <Sheet open={sheetOpen} push={p.form === "page"} title={p.pane === "work" ? "Work" : "Profile"} onClose={() => p.onPane("chat")}>
-        {p.pane === "work" ? <WorkList bot={b} /> : <ProfileBody bot={b} ctx={ctx} viewer={viewer} onChanged={(n) => onChanged(n)} open={groupOf(p.group)} />}
-      </Sheet>
+      {sheet.value && (
+        <Sheet open={sheet.open} push={p.form === "page"} title={sheetTitles[sheet.value]} onClose={() => p.onPane("chat")}>
+          {sheet.value === "work" && <WorkList bot={b} visible={sheet.open} />}
+          {sheet.value === "access" && <RepositoryAccess bot={b} visible={sheet.open} />}
+          {sheet.value === "profile" && <ProfileBody bot={b} ctx={ctx} viewer={viewer} onChanged={onChanged} open={groupOf(p.group)} visible={sheet.open} />}
+        </Sheet>
+      )}
     </div>
   );
 }
@@ -114,15 +123,10 @@ function Note({ children }: { children: ReactNode }) {
  * hidden while shut. Escape closes it.
  */
 function Sheet({ open, push, title, onClose, children }: { open: boolean; push: boolean; title: string; onClose: () => void; children: ReactNode }) {
-  const [ever, setEver] = useState(open);
-  useEffect(() => {
-    if (open) setEver(true);
-  }, [open]);
   const close = useRef<HTMLButtonElement>(null);
   useEffect(() => {
     if (open) close.current?.focus({ preventScroll: true });
   }, [open]);
-  if (!ever) return null;
   const wrap = push
     ? `absolute inset-y-0 right-0 z-30 w-full max-w-[420px] min-[1280px]:relative min-[1280px]:inset-auto min-[1280px]:z-auto min-[1280px]:max-w-none min-[1280px]:shrink-0 min-[1280px]:overflow-hidden min-[1280px]:transition-[width] min-[1280px]:duration-[240ms] min-[1280px]:ease-drawer motion-reduce:transition-none ${open ? "min-[1280px]:w-[400px]" : "min-[1280px]:w-0"}`
     : "absolute inset-0 z-30";
@@ -133,7 +137,7 @@ function Sheet({ open, push, title, onClose, children }: { open: boolean; push: 
         aria-hidden={!open}
         aria-label={title}
         onKeyDown={(e) => {
-          if (e.key === "Escape" && open && !(e.target instanceof HTMLTextAreaElement || e.target instanceof HTMLInputElement)) {
+          if (e.key === "Escape" && open && !(e.target instanceof HTMLTextAreaElement || (e.target instanceof HTMLInputElement && e.target.type !== "radio"))) {
             e.preventDefault();
             e.stopPropagation();
             onClose();
@@ -147,7 +151,7 @@ function Sheet({ open, push, title, onClose, children }: { open: boolean; push: 
             <X className="size-4" />
           </button>
         </header>
-        <div className="@container min-h-0 flex-1 overflow-y-auto overscroll-contain px-4">{children}</div>
+        <div key={title} className="@container min-h-0 flex-1 overflow-y-auto overscroll-contain px-4">{children}</div>
       </aside>
     </div>
   );
@@ -195,7 +199,7 @@ function Header({ bot: b, ctx, viewer, props: p, onChanged, onFresh }: { bot: Bo
       {/* A hint of its colour behind its head. */}
       <span aria-hidden className="pointer-events-none absolute inset-0 bg-[color-mix(in_oklab,var(--tint)_6%,transparent)]" />
       <div className={`relative flex min-h-14 items-center gap-1 py-2 pr-2 ${page ? "pl-4 sm:pl-5" : "pl-4"}`}>
-        <button type="button" onClick={() => p.onPane(p.pane === "profile" ? "chat" : "profile")} aria-label={`${b.display_name}'s profile`} className="mr-2 shrink-0 rounded-full outline-none focus-visible:ring-2 focus-visible:ring-accent/60">
+        <button type="button" onClick={() => p.onPane(p.pane === "profile" && p.group !== "access" ? "chat" : "profile")} aria-label={`${b.display_name}'s profile`} className="mr-2 shrink-0 rounded-full outline-none focus-visible:ring-2 focus-visible:ring-accent/60">
           <BotAvatar owner={b.owner} handle={b.handle} avatar={b.avatar} size={page ? 34 : 32} state={r.state} activity={r.activity} asleep={r.asleep} look />
         </button>
         <div className="min-w-0 flex-1">
@@ -214,6 +218,10 @@ function Header({ bot: b, ctx, viewer, props: p, onChanged, onFresh }: { bot: Bo
             <MenuItem onClick={() => p.onPane("profile")}>
               <UserRound className="size-3.5" />
               Profile
+            </MenuItem>
+            <MenuItem onClick={() => p.onPane("profile", "access")}>
+              <BookMarked className="size-3.5" />
+              Repository access
             </MenuItem>
             <MenuItem onClick={onFresh}>
               <Eraser className="size-3.5" />
@@ -368,7 +376,7 @@ export function suggestions(b: Pick<BotRow, "can_lead" | "role">): string[] {
  * messenger's (older turns load as the reader scrolls up), and the composer under it. Empty, the
  * bot says hello there, in roll's words, with a few things to ask.
  */
-export function Conversation({ bot: b, ctx, c, form, landing }: { bot: BotRow; ctx: OwnerContext | null; c: ReturnType<typeof useChat>; form: "dock" | "page"; landing?: string }) {
+export function Conversation({ bot: b, ctx, c, form, landing, onAccess }: { bot: BotRow; ctx: OwnerContext | null; c: ReturnType<typeof useChat>; form: "dock" | "page"; landing?: string; onAccess: () => void }) {
   const [fill, setFill] = useState<{ text: string; at: number } | null>(null);
   const box = useRef<HTMLDivElement>(null);
   const chat = c.chat;
@@ -399,9 +407,24 @@ export function Conversation({ bot: b, ctx, c, form, landing }: { bot: BotRow; c
       }
     : null;
   const empty = <Hello bot={b} off={off} onPick={(text) => setFill({ text, at: Date.now() })} />;
+  // Markdown links are ordinary anchors. Keep this bot's access link in the current chat.
+  const followAccess = (e: MouseEvent) => {
+    if (e.defaultPrevented || e.button !== 0 || e.metaKey || e.ctrlKey || e.shiftKey || e.altKey || !(e.target instanceof Element)) return;
+    const link = e.target.closest("a");
+    if (link?.getAttribute("href") !== `${botAppHref(b.owner, b.handle)}?settings=access` || link.target) return;
+    e.preventDefault();
+    onAccess();
+  };
   return (
     <>
-      <div ref={box} className="min-h-0 flex-1 overflow-y-auto overscroll-contain">
+      <div
+        ref={box}
+        role="region"
+        aria-label={`Conversation with ${b.display_name}`}
+        tabIndex={0}
+        onClick={followAccess}
+        className="min-h-0 flex-1 overflow-y-auto overscroll-contain focus-visible:outline-1 focus-visible:-outline-offset-1 focus-visible:outline-accent/60"
+      >
         <div className={`mx-auto flex min-h-full w-full flex-col justify-end pt-6 pb-4 ${column}`}>
           {c.state.status === "loading" ? (
             <Rows n={3} />
@@ -603,12 +626,12 @@ function WorkLine({ bot: b }: { bot: BotRow }) {
 }
 
 /** Its work on issues and pull requests, newest first: each opens its session's screen. */
-function WorkList({ bot: b }: { bot: BotRow }) {
-  const list = useLoad(() => viewerBots.botSessions(b.owner, b.handle), [b.owner, b.handle]);
-  const now = useNow(true, Math.floor(Date.now() / 1000));
+function WorkList({ bot: b, visible }: { bot: BotRow; visible: boolean }) {
+  const list = useLoad(visible ? () => viewerBots.botSessions(b.owner, b.handle) : null, [b.owner, b.handle]);
+  const now = useNow(visible, Math.floor(Date.now() / 1000));
   // Pages past the first 50, asked for with Older; `end` once a page brings nothing new.
   const [older, setOlder] = useState<{ rows: SessionSummary[]; end: boolean; busy: boolean; error: string | null }>({ rows: [], end: false, busy: false, error: null });
-  useEffect(() => setOlder({ rows: [], end: false, busy: false, error: null }), [b.owner, b.handle]);
+  useEffect(() => setOlder({ rows: [], end: false, busy: false, error: null }), [b.owner, b.handle, visible]);
   if (list.status === "loading") return <Rows n={4} className="pt-3" />;
   if (list.status === "error") return <Failed what="its work" error={list.error} onRetry={() => void list.reload()} />;
   const first = list.status === "ready" ? (list.data ?? []) : [];

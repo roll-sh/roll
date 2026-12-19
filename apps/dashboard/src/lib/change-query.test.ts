@@ -14,6 +14,9 @@ describe("parseChangeQuery", () => {
     // A colon in a title isn't a qualifier, nor is one the list doesn't know.
     expect(parseChangeQuery("fix: login milestone:v2")).toEqual({ q: "fix: login milestone:v2" });
     expect(parseChangeQuery("  ")).toEqual({});
+    // A negation the list can't ask stays words, never its opposite; the underscore spelling too.
+    expect(parseChangeQuery("-label:bug review_requested:ana")).toEqual({ q: "-label:bug", review_requested: "ana" });
+    expect(parseChangeQuery("assignee:@me no:assignee")).toEqual({ assignee: "none" });
   });
 
   it("knows a search that names the viewer", () => {
@@ -38,5 +41,15 @@ describe("issue searches", () => {
     expect(workMatches(item({ assignee: { name: "bo" } }), parseWorkQuery("no:assignee"), "bo")).toBe(false);
     // Signed out, @me is nobody.
     expect(workMatches(item({ assignee: { name: "bo" } }), parseWorkQuery("assignee:@me"), null)).toBe(false);
+  });
+
+  it("reads a milestone by its number, none or any, and matches on it", () => {
+    expect(parseWorkQuery("milestone:#3 login")).toEqual({ q: "login", milestone: "3" });
+    expect(parseChangeQuery("no:milestone")).toEqual({ milestone: "none" });
+    // A milestone's title isn't something the lists take: it stays words.
+    expect(parseWorkQuery("milestone:v1")).toEqual({ q: "milestone:v1" });
+    expect(workMatches(item({ milestone: { number: 3 } }), parseWorkQuery("milestone:3"), null)).toBe(true);
+    expect(workMatches(item({ milestone: { number: 3 } }), parseWorkQuery("no:milestone"), null)).toBe(false);
+    expect(workMatches(item(), parseWorkQuery("milestone:*"), null)).toBe(false);
   });
 });

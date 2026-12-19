@@ -265,6 +265,11 @@ ranked in the README's [Next](README.md#next), item 37.
   Script fields leave `_source` out unless asked for (search and `top_hits`, which now runs
   its `script_fields`). Pinned by `os_id_fielddata.json` (73 steps) and `es_id_fielddata.json`
   (65 steps, captured from a private Elasticsearch 9.5.5 since they change a cluster setting).
+- A JSON number as a date field's value in a `range`, `term`, `terms` or `match` query (and so
+  in a `_field_caps` `index_filter`): Elasticsearch 9.5.5 reads it as epoch milliseconds
+  whatever the field's format (`date_numeric_query_value.json`), OpenSearch 3.9.0 reads its
+  digits through the field's format, so `gte: 2019` on a default date field is the year 2019
+  and a `yyyy-MM-dd` field refuses `3` (`os_date_numeric_query_value.json`).
 - Index State Management (`_plugins/_ism/*` and `_opendistro/_ism/*`): policy CRUD with the
   plugin's normalized form, sequence-number concurrency and every validation message,
   `ism_template` conflicts and auto-management of new indices and backing indices, and
@@ -513,15 +518,85 @@ backend roles; inside a string they stay the comma-joined text). The
   pattern excludes stays as `{}`, as in `~flat.*` answering `"flat": {}`; and a
   `flat_object`'s root is hidden from queries by an exclusion of what is under it, since
   OpenSearch searches the root through `._value`) by `os_security_dls.json` (62 steps). An
-  include list is the stricter side: `fls: ["name", "addr"]` hides `addr.street` on roll,
-  where OpenSearch searches and aggregates it. An Elasticsearch role's exception is a
-  field's own path, as on 9.5.5: `except: ["addr"]` leaves `addr.street`. Where they restrict an
+  include list that names an object shows what is under it to whatever reads the index
+  itself, as OpenSearch 3.9.0 does: `fls: ["name", "addr"]` leaves `addr.city` searchable,
+  aggregatable, sortable, a doc value field and in field caps, while `_source` (and `fields`,
+  which read it) print `"addr": {}`; a nested object the same way (`"items": [{}]`, its
+  leaves searched and aggregated), and a multi-field follows its field (`title` shows
+  `title.kw`). Naming `addr.city` alone doesn't show `addr.zip`. (roll hid everything under
+  the object before.) An Elasticsearch role's exception is a
+  field's own path, as on 9.5.5: `except: ["addr"]` leaves `addr.street`. A get by a reader
+  under `dls`, `fls` or masked fields reads the last refreshed copy, as OpenSearch's does:
+  judged and answered on that copy, whatever `realtime` says (a document moved out of the
+  reader's `dls` since the refresh is found as it was; one moved into it, or new, isn't found
+  until a refresh); roll judged what was written now. Term vectors' statistics under `dls`
+  are the shard's, a point in time is searched by whoever holds its id and may read its
+  index, and a script, a sort, a collapse or a suggester on a hidden field take it for
+  mapped with no value, all as on the Elasticsearch dialect and as OpenSearch 3.9.0 answers
+  (`os_security_read_parity.json`, 111 steps). Where they restrict an
   index, an update is refused (500 `security_exception` "Update is not supported when FLS or
   DLS or Fieldmasking is activated"; in `_bulk`, every item of the shard request holding the
   update), and an update by query writes back only what the user reads, as Elasticsearch's
-  does. Differences: a DLS query
-  filters without adding OpenSearch's +1.0 to scores; masked fields are unmapped for queries
-  and aggregations (OpenSearch aggregates and matches their hashes); mappings by `hosts` never
+  does. **Stricter than OpenSearch on purpose** (each checked on OpenSearch 3.9.0, where
+  the plugin reads past the restriction; don't align these, `read_security`'s
+  `the_opensearch_dialect_stays_inside_dls_where_opensearch_reads_past_it` holds them): a
+  `global` aggregation under `dls` stays inside it, where OpenSearch answers the hidden
+  documents themselves (`global` > `top_hits` prints their `_source`, `global` > `terms`
+  their values); a term and a phrase suggester under `dls` suggest from the documents the
+  reader sees, where OpenSearch suggests the words only hidden documents hold, with their
+  frequencies (its completion suggester does respect `dls`); a masked key of a `flat_object`
+  stays unmapped, where OpenSearch's `terms` aggregation answers `java.lang.Object@…` and
+  the clear value; a `flat_object` whose key is excluded or masked is unmapped at its root
+  too (the root holds every key's values; OpenSearch Security goes by the index's field
+  names and most likely reads it, which was not run), its other keys read by their own
+  paths (`read_security`'s `a_hidden_key_is_never_read_through_its_fields_root`); another reader's close of a point in time is a no-op, where OpenSearch
+  closes it for anyone; a masked field's `/regex/` is a pattern of Rust's `regex` crate, where
+  the plugin's is Java's: a rule with look-around, a backreference or an atomic group
+  (`pii::/.(?=.{4})/::*`), or a pattern without its replacement, is refused when the role is
+  written (400 `Invalid masked field […]: …`, by PUT and PATCH), where OpenSearch takes it,
+  and one stored before roll refused it hashes the value as the plain rule does (roll skipped
+  such a pattern and printed the value as stored). Differences: a DLS query
+  filters without adding OpenSearch's +1.0 to scores; a masked string field (a keyword, or a text field where it is only fetched) answers
+  its hash wherever its value is read, as OpenSearch 3.9.0 does: `fields`, doc value fields, a
+  sort and `search_after`, `terms` (its `include` reads the hashes), `composite`,
+  `cardinality`, `rare_terms`, `significant_terms`, a script's `doc[...]`, term vectors and
+  PPL (`os_security_masked.json`, 62 steps). The hash is the value `_source` prints for that
+  document, made by the same function (BLAKE2b with the salt, `::SHA-512`, or the regex's
+  replacement); nothing is answered that `_source` doesn't print, so a number in a masked
+  keyword field (printed as it is) has no value elsewhere, where OpenSearch hashes its text.
+  The one value `_source` doesn't print is a multi-field's under a rule of its own: with
+  `masked_fields: ["name", "name.kw::/[aeiou]/::*"]`, `name.kw` answers by its own rule
+  (`Z*xc*n*ry`) while `_source.name` is the hash, as OpenSearch reads a sub-field's doc
+  values by the sub-field's rule; a role that masks a field and gives its sub-field a weaker
+  rule shows what the weaker rule shows.
+  No query matches a masked field, by its clear value, its hash or `exists`, as on 3.9.0 (the
+  field is unmapped to queries); a script comparing `doc[...]` with the hash does. A masked
+  field's values are read from each document's `_source`, so an aggregation or a sort on one
+  costs a stored-fields read a document. **Stricter than OpenSearch on purpose** here too
+  (each checked on 3.9.0; `read_security`'s `a_masked_field_never_answers_its_clear_value`
+  walks every reader of one document and finds no clear value in any answer's bytes): a
+  multi-field of a masked field is masked with it (`name.kw` under a mask of `name`), where
+  OpenSearch answers it in clear to doc value fields, `terms`, scripts and queries; a
+  `copy_to` target of a masked field is unmapped for the reader, where OpenSearch answers
+  the clear values and matches queries on them (both are deliberate changes for anyone who
+  searched, sorted or aggregated on such a multi-field or target under a mask: the clear
+  values answered before, hashes or `No mapping found` now; copying a masked value into
+  another field must not be a way around the mask), and a get's or `_mget`'s
+  `stored_fields` answer neither when stored, nor the masked field itself, as a search's
+  `stored_fields` don't (a get answered a masked stored string's hash, a stored date's hash
+  of its stored form, and a stored number or boolean as stored; a masked field's one hash is
+  read from `_source`, `fields` or its doc values); an unmapped value `fields` reads with
+  `include_unmapped` is that hash too (it was a hash of the hash); a mask that names a
+  `flat_object`'s root (`masked_fields: ["flat"]`) unmaps the root and leaves the keys in
+  `_source` as stored, since `_source` is masked by leaf path: mask the keys (`flat.*`); a document's several values come in the
+  hashes' order, where OpenSearch's doc value fields keep the clear values' order; term
+  vectors of a masked text field are the hash's, with no statistics, where OpenSearch answers
+  the stored terms in clear; a suggester finds no term of one (the same there). Left
+  unmapped, reading less: a masked number, date, ip or boolean (OpenSearch fails every read
+  of their doc values with a 500), a `collapse` on a masked field (OpenSearch collapses on the
+  hash), a highlight of one (OpenSearch highlights the hash's text), an alias of one, and a
+  masked text field in a sort or an aggregation (an error on both). `_plugins/_sql` isn't
+  served at all. Mappings by `hosts` never
   match (roll doesn't see the client's address); `hash`es given by clients are bcrypt (as the
   plugin's) up to cost 14; a DLS query with a terms lookup (or any query reading another
   document) fails the request, where the plugin's filter-level DLS runs the lookup (roll's DLS
@@ -766,6 +841,16 @@ see them, so roll writes the same bytes rather than declaring the tests out of s
   - A snapshot keeps only the synthetic `_source`, so a restore derives the entries from it again.
     That can change their order and how arrays of objects group. A reindex does the same in
     Elasticsearch too. Clones, splits and shrinks copy the entries as they are.
+- Smile is answered: `format=smile` and `Accept: application/smile` (or
+  `application/vnd.elasticsearch+smile`) get the answer in Smile, byte for byte as 9.5.5 writes
+  it (shared names, no shared values, no end marker; checked against its bytes for every
+  token class at its length boundaries and for a name table that fills), where roll sent JSON
+  text. What differs: every float is an 8-byte double, where Elasticsearch writes its `float`s
+  (a score) in 5 bytes, and a Smile request body is still refused. An error is answered in the
+  content type `format` names too (YAML, CBOR and Smile), as Elasticsearch answers it; it was
+  JSON whatever `format` said. Reading Elasticsearch's own Smile (a snapshot's metadata), a
+  long name (over 64 bytes, or over 56 with a character outside ASCII) takes its place among
+  the shared names, as its generator gives it one: the names after it were read one place off.
 
 **`index.mapping.use_doc_values_skipper` (decided: accept and report it, no skip index).**
 Elasticsearch 9.5.5 drops the points of a `logsdb` index's `@timestamp` and the terms of its
@@ -1903,9 +1988,15 @@ Checked against Elasticsearch 9.5.5 (captures in
   - `_all` with the cluster action clears every scroll of the cluster on Elasticsearch, and
     the caller's own on roll.
   - A point in time isn't bound to who opened it on Elasticsearch: anyone who may search its
-    indices searches it, and anyone closes it. On roll it's its opener's, as a scroll is. Its
-    searches are authorized as there (`indices:data/read/search` on its indices, by the roles as
-    they are then, so a role that lost the index gets 403 and a raw search action is enough).
+    indices searches it, and anyone closes it (OpenSearch 3.9.0 the same). A user, an API
+    key and roll's per-index route search one someone else opened, under their own role
+    queries, field security and scope, on both dialects. Closing it stays its opener's
+    (another's close is the 404, or on the OpenSearch dialect its `successful: true` with
+    nothing closed). A browser key never searches a point in time (its policy refuses
+    `pit`), nor does a key derived from one, and a linked cluster's request finds only what
+    it opened. Its searches are authorized as there
+    (`indices:data/read/search` on its indices, by the roles as they are then, so a role that
+    lost the index gets 403, naming no index, and a raw search action is enough).
 
   A write an ingest pipeline moves (`_index`, `reroute`; the request's `pipeline` or the
   index's default one) is authorized where it lands as the item it is, as on Elasticsearch
@@ -2540,31 +2631,66 @@ Checked against Elasticsearch 9.5.5 (captures in
     which Elasticsearch keeps apart too. A role that relied on a write entry to lift its read
     entry's query reads less on roll: give the read entry no query, or add `read` to the
     other.
-  - **Term vectors' statistics.** `term_statistics`, `field_statistics` and `filter` are refused
-    (400) for a reader some documents are hidden from, and `field_statistics` is off by default
-    for it. Elasticsearch answers the shard's numbers, which say how many hidden documents hold
-    a term the caller types.
+  - **Term vectors' statistics.** Under a role query both dialects answer
+    `term_statistics`, `field_statistics` (on by default) and `filter` as 9.5.5 and OpenSearch
+    3.9.0 do: the shard's numbers, which count the documents hidden from the reader too (so
+    they say how many hold a term the caller types). They stay refused (400) for a reader a
+    rule of roll's own hides documents from (an alias's filter that bounds it; a browser key
+    and a derived key never reach term vectors at all), where `field_statistics` is off by
+    default. A vector with no positions,
+    offsets or payloads to print has no `tokens`.
   - **`_validate` with `explain`.** It prints the reader's query without its restriction, as
     Elasticsearch does; `rewrite` is refused, with Elasticsearch's message.
   - **Refusals' shape.** `suggest` and `profile` answer Elasticsearch's 400
     `security_exception` (roll answered a validation exception before).
+  - **`suggest_field` in the URL.** `_search` takes `suggest_field` with `suggest_text` (else
+    `q`), `suggest_mode` and `suggest_size`: one term suggestion named after the field, in
+    place of the body's suggesters, refused under a role query like any suggester. As on
+    9.5.5, leaving `suggest_mode` out is its 500 (`null_pointer_exception`), and the others
+    without `suggest_field` are a 400 naming them. A term suggester on a field no mapping has
+    fails the shard (`no mapping found for field`; it answered no entries), on the OpenSearch
+    dialect too, as 3.9.0 does. The OpenSearch dialect ignores the URL parameters, as before.
   - **What field level security hides, by every road** (review 6 of #2796). A `flattened`
     field's key is hidden by an exception on it, by name or by pattern (`flat.k`,
     `flat.*`), for queries and aggregations; an exception on the root hides its keys too,
-    where 9.5.5 still finds `flat.k`. An alias of a hidden field is hidden with it whatever
-    its own name: `_terms_enum` lists no term through it, field caps doesn't list it, and
-    ES|QL, SQL and EQL answer `Unknown column`. An `index_filter` (field caps,
-    `_terms_enum`) is rewritten on the fields the reader sees, so a range on a hidden field
-    answers the same wherever the field's values end; for a hidden number roll then lists
-    no index, where 9.5.5 lists it. To a script a hidden field is mapped and no document
+    where 9.5.5 still finds `flat.k`. The root holds every key's values, so a reader one key
+    is hidden from doesn't read the root either: with `except: ["flat.secret"]` (or any rule
+    that could name a key there, `*secret*` included) `flat` is unmapped to queries and
+    aggregations, and mapped with no value to a script, a sort, a collapse
+    and a suggester, while `flat.open` is still read by its own path. roll read the root, as
+    9.5.5 does (its field security goes by the index's field names, and `flat.secret` isn't
+    one): a term suggester listed the hidden values, `doc['flat']` answered them and a `term`
+    query on `flat` confirmed a guess. The OpenSearch dialect's `flat_object` the same, for
+    an `fls` exclusion and for a mask of a key (`masked_fields: ["flat.secret"]`, `flat.s*`). An alias of a hidden field is hidden with it whatever
+    its own name: `_terms_enum` lists no term through it, field caps doesn't list it,
+    ES|QL, SQL and EQL answer `Unknown column`, and a get's or `_mget`'s `stored_fields`
+    answer nothing through it (they answered the hidden field's stored value under the
+    alias's name, on both dialects). An `index_filter` (field caps,
+    `_terms_enum`, a point in time) on a hidden field answers the same wherever the field's
+    values end, as 9.5.5 answers it: a range on a hidden date matches no index, and any other
+    query on a hidden field (a range on a number, a term, `exists`) every index. A sort on a
+    hidden field sorts every document as missing, a `collapse` on one makes one group of no
+    value, and a term, phrase or completion suggester on one has no options (each was a 400).
+    To a script a hidden field is mapped and no document
     has a value of it, as on 9.5.5: `doc['hidden'].size()` is 0, `doc.containsKey` is true,
     `.value` is Elasticsearch's 400, and a mapped runtime field whose script reads one has
     no value while the rest of the request answers (roll answered every such read with a
     400, wildcard reads of the index included). An alias of a hidden field is the same to
     a script, whatever the alias's own name, and an aggregation's script reads as a
-    search's does. On the OpenSearch dialect a hidden or
-    masked field stays unmapped to a script, which fails (400): what OpenSearch Security
-    hands a script there wasn't checked, so that side stays closed.
+    search's does. The OpenSearch dialect reads a hidden field the same way, as OpenSearch
+    3.9.0 does (`size()` 0, `containsKey` true, `.value` its script error; a field under an
+    excluded object too). A masked string field's `doc[...]` is its hash there, as on
+    OpenSearch; a field that field security hides and a mask also names stays hidden.
+  - **A rule is asked of the field's own path.** An exception, an exclusion or a mask on
+    `meta._secret` (a field whose name starts with an underscore, under an object) hides or
+    masks `meta._secret`, on both dialects. roll took such a name for an internal sub-field
+    of `meta` and judged it by `meta`, so the rule changed `_source` and nothing else:
+    aggregations, queries, scripts, sorts, doc values, highlights, suggesters and term
+    vectors read the field in clear. Only a leaf field's real internal sub-fields
+    (`title._index_prefix`, `title._index_phrase`, a `search_as_you_type`'s `._2gram`) go
+    with their field, decided from the field's own record. A multi-field named that way
+    (`title._raw`) is now reached by patterns (`fields: ["title.*"]`, a highlight on `*`)
+    like any other.
   - **A bounding alias and field level security.** A restriction is built on the index's
     fields, never on the ones the reader's field level security leaves it, as Elasticsearch
     builds a role query. That holds for the filter of an alias that bounds the reader too: a
@@ -2589,9 +2715,18 @@ Checked against Elasticsearch 9.5.5 (captures in
   `has_parent`, their inner hits and the `children` and `parent` aggregations don't reach a
   hidden parent or child; a role granting gets alone restricts gets by its query and fields; and
   a role's query or field security granted on a data stream alias applies to the data stream's
-  backing indices. An `index_filter` is decided over what the reader sees: a point in time
-  counts it there, and field caps and `_terms_enum` never leave out an index some documents of
-  are hidden from the reader (Elasticsearch's can-match reads no terms; roll's rewrite would).
+  backing indices. On the Elasticsearch dialect an `index_filter` (field caps, `_terms_enum`,
+  a point in time) leaves a shard out as 9.5.5's can-match does, for every reader: a `range`
+  on a date field is decided on the smallest and largest value the shard holds, a query on a
+  field no mapping has matches nothing, and `bool`, `constant_score` and `boosting` follow
+  their clauses; a numeric range past the field's values, a term or a prefix no document holds
+  and `dis_max` leave nothing out (roll's own rewrite did, and a point in time counted
+  matching documents). Under a role query the shard's dates decide all the same, the hidden
+  documents' too, as on 9.5.5, and nothing else of the shard does; `_terms_enum` reads no
+  shard there and counts none in `_shards`. A reader a rule of roll's own hides documents from
+  (an alias's filter that bounds it, a browser key or a derived key under a role query) never
+  has an index left out of field caps or `_terms_enum`, and its point in time counts over
+  what it sees; so does the OpenSearch dialect for every reader documents are hidden from.
   `_cat/count` counts as a search, so an alias's filter and document level security apply to it
   (it summed the shards' documents before), and it counts a query as Elasticsearch's does: `q`
   with `df`, `analyzer`, `analyze_wildcard`, `lenient` and `default_operator`, or a body's

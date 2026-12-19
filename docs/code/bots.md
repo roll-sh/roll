@@ -145,8 +145,10 @@ CREATE TABLE bots (
   teammates     TEXT NOT NULL DEFAULT 'ask_owner', -- personal bots: owner_plan | ask_owner | asker_plan
   home          TEXT NOT NULL,               -- {"kind":"machine","id":"…"} | {"kind":"sandbox","size":"…"} | {"kind":"role","role":"…"}
   owner_user    TEXT,                        -- the person, for a personal bot; NULL for an org bot
+  full_access   INTEGER NOT NULL DEFAULT 0,   -- set at creation or by an admin. Existing selections stay intact.
   allow         TEXT NOT NULL DEFAULT '[]',  -- bots and apps whose text may start its turns
   fix_checks    INTEGER NOT NULL DEFAULT 1,
+  github_signin INTEGER NOT NULL DEFAULT 1,   -- it may use its owner's GitHub connection (§4.6)
   budget        TEXT NOT NULL DEFAULT '{}',  -- {"monthly_usd":…, "session_usd":…, "turn_minutes":…}
   created_by    TEXT NOT NULL,
   created_at    INTEGER NOT NULL,
@@ -154,7 +156,8 @@ CREATE TABLE bots (
   UNIQUE (owner_id, handle_lower)
 );
 
--- What a bot may do per repo, at most. Absent = none. Checked with the person's rights (§4).
+-- Per-repository limits in selected mode, which someone chose (a bot starts with Full access,
+-- §4.1). An empty selection grants nothing.
 CREATE TABLE bot_access (
   bot_id   TEXT NOT NULL,
   repo_id  TEXT NOT NULL,
@@ -575,6 +578,7 @@ the dashboard's "Auto: the model gateway" reads it.
 | Teammates on a personal bot | `teammates` | `ask_owner` | the bot's person only | Bot → Settings → "When teammates ask" |
 | Fix failed checks unasked | `fix_checks` | on | the same | Bot → Settings → "Checks" |
 | Budget | `budget` | none on plans; $50 a month on a key | the same | Bot → Budget |
+| Uses its owner's GitHub connection (§4.6) | `github_signin` | on: the connection of the owner it lists or imports for, within its person's rights | the same (never a bot) | Bot → Settings → "GitHub" |
 
 `teammates`, for a personal bot that someone other than its person asks:
 - `owner_plan`: the turn runs on the person's plan straight away.
@@ -684,15 +688,37 @@ pub struct BotCaller {
 }
 ```
 
-`Code::repo_permission` (`service.rs:157`) gets a first branch for a bot caller. It returns the
-least of these, read now:
+`Code::permission_on` checks the bot caller's current rights, using the least of these on each request.
 
-1. `bot_access.level` for the repo (absent: none),
+1. the bot's mode. **Full access** covers its owner's current and future repositories up to
+   write. A personal bot also follows its person's orgs. **Selected repositories** uses
+   `bot_access.level` for that repo, with no grant for an absent repo,
 2. the principal's permission on the repo (`repo_permission` as that person, with their orgs
-   from `orgs_of`),
+   from `bot_orgs_of_owner`, which is `orgs_of_owner` plus, for roll's admin, roll's own orgs:
+   roll's reserved names and the orgs the operator's token made, which their session reaches only
+   as the operator. An org a person made, an admin or not, is never one, so a customer's org stays
+   its members'. Read on every request, so losing admin ends it. Only a bot's repo access reads
+   it (`Code::bot_person`); every other later act of a person's keeps memberships alone),
 3. for a personal bot, its person's permission on the repo,
 4. for a personal bot in an org's repo, nothing unless that org's
    `owner_bot_settings.personal_bots` is on.
+
+**A bot works without a grant** (the user's request: "every permission by default so I don't
+have to grant and grant"). Every bot starts with Full access: a new one from a person, the
+dashboard, the CLI, and one a Full-access bot makes in its own owner (a narrowed bot passes on
+only its current repos). Bots from before that nobody narrowed took Full access once, with an
+`access` audit row (`access::full_by_default`): narrowed is a selected repo, a `PUT …/access`, a
+selection at creation (`"mode":"selected"` in the `created` row, since #2961) or being made by a
+narrowed bot; only an empty selection from before #2961 (a `created` row with no mode) counts as
+never set. Selected repositories are only a way to narrow it, never a step
+anyone must take. Full access never exceeds the rules below: each request is still the least
+of the bot's own access, its asker's rights and its person's.
+
+`PUT …/access` saves only what a turn could use: a personal bot's repo must be one its person
+reaches now with that level (403 `beyond_your_rights`, or `personal_bots_off` when the org opted
+out), whoever grants it, and Repository access offers exactly those (`settings::repo_options`:
+the bot's person, within the caller's rights). A grant its turns would drop is refused, never
+saved.
 
 `owns` and `manages` are false for every bot caller. A bot manages nothing: an org bot's
 token no longer makes it the org.
@@ -799,12 +825,20 @@ own. All of it is `crates/code-control/src/bots/place.rs`.
 | The turn | Its space | `why` |
 | --- | --- | --- |
 | on a change or an issue | the subject's repo's owner (an org's change: the org; a person's repo: that person) | `subject` |
-| a chat with a repo | that repo's owner | `repo` |
-| a chat with none, whose person answered a "where" card | what they answered (`bot_sessions.space`; Start fresh clears it, and a "where" card from before a fresh start doesn't set it) | `chosen` |
-| a personal bot's chat with none | the person it works for: their own space | `personal_bot` |
-| an org bot's unattended work with none (a routine) | the org | `unattended` |
-| an org bot's chat with none, where only one place is allowed | that place (with `personal_work` off: the org) | `only_place` |
-| an org bot's chat with none, both allowed | nothing: the first thing it makes asks | `ask` |
+| a chat whose person answered a "where" card | what they answered (`bot_sessions.space`; Start fresh clears it, and a "where" card from before a fresh start doesn't set it) | `chosen` |
+| a personal bot's chat | the person it works for: their own space | `personal_bot` |
+| an org bot's unattended work (a routine) | the org | `unattended` |
+| an org bot's chat, where only one place is allowed | that place (with `personal_work` off: the org) | `only_place` |
+| an org bot's chat, both allowed | nothing: the first thing it makes asks | `ask` |
+
+**The space first, then the repo.** A chat's repo never decides its space. Its checkout is picked
+within its space (`sessions::chat_repo`: the chosen place, else a personal bot's person's own space,
+else the org bot's own org), and a chat whose space has no repo the bot reaches runs with none,
+never in a repo of another owner's. A bot with Full access (the default since #2961) reaches its
+person's orgs too, so without this a personal bot's chat would quietly move into an org's space. An
+org's repo comes into a person's chat only through a placement card or a subject (a change or an
+issue); a repo pinned on one turn (a carry-on after a GitHub import) is that turn's only and never
+moves the chat's space.
 
 **Where a bot may make anything at all**: the person's own space, an org bot's own org, or for a
 personal bot an org its person is in now. Never another org (403 `not_your_space`), whoever says so.
@@ -817,13 +851,16 @@ visibility}`, options `space:<owner>` and `decline`), done as them through the s
 answer. The card keeps what its answer came to (`answer.place`: what was made, or the refusal), and
 a "where" card's answer is the chat's place from then on only when something was made. A make
 answering a card is a result the bot reports ("waiting on you"), never an error and never retried.
-A repo a bot makes is private unless it asks otherwise, and the card says which.
+A repo a bot makes is private unless it asks for `"public"`, and the card says which: a
+`visibility` that isn't `"private"` or `"public"` is a 400, from a bot and from anyone's
+`POST /v1/code/repos` alike, so the card never shows one thing while another is made. A "where"
+card sets the chat's place only when it came from a turn after the chat's last fresh start.
 
 **Access to what it made.** A bot keeps write access to a repo it made only where `PUT …/access`
 would allow it: an org's bot only in its own org's repos, a personal bot wherever its person can
-write. Every request reads it again (`bot_caller_with`): an org's bot never reaches a repo outside
-its org whatever a row says, and a member's own bot reaches an org's repos only while that org's
-`personal_bots` is on. `GET …/access` lists only repos the caller can read.
+write. Every request reads it again (`bot_caller_with`, `bots/access.rs`): an org's bot never
+reaches a repo outside its org whatever a row says, and a member's own bot reaches an org's repos
+only while that org's `personal_bots` is on. `GET …/access` lists only what the caller reaches.
 
 **Who pays across the line** is the org's, and is refused before any card (a card the person can't
 make work would only waste their yes):
@@ -860,6 +897,101 @@ Decisions (2026-12-17):
 - **Unattended work never asks.** No one is waiting: a routine of an org bot makes things in the
   org; anything else is a card in the person's inbox, like any request.
 
+### 4.6 A bot uses its owner's GitHub connection
+
+The person's goal: bots that work without them, bringing GitHub repos into roll. The user's
+request (2026-12-18): "I want one GitHub connection for the whole roll app to be enough." So a bot
+uses the one connection its owner has (docs/code/http-api.md "GitHub", `github/bindings.rs`): an
+installation of roll's GitHub App bound to a roll owner, once, by one of its admins. Nobody connects
+GitHub as themselves for a bot, and there is no Connect card per person or per bot. All of it is
+in `crates/code-control/src/bots/github.rs`.
+
+**What changed from #2963.** The first version used the turn's person's own GitHub sign-in
+(`github_people`), so every member of an org connected GitHub before its bots could import for
+them, and the list of a person's repositories was theirs alone (a picker card, the whole list only
+in their own chat). With the owner's connection, the list is the owner's own data, which its members
+see anyway; the per-person cards, the picker and the sign-in trip from a card are gone.
+
+**Whose connection.** The owner the list or import is about:
+- an org's bot: its org (`403 outside_its_org` when it names another owner);
+- a personal bot: the turn's space (§4.5), else its person's own space; `into` names another the
+  person is in;
+- the installation named on an import: the owner it's bound to (an installation binds to one).
+
+The installation's token is read inside roll on each call and never reaches the bot, the turn, a
+log, an error, an answer or the model. The operator (`roll`) as the turn's principal has no person
+to say yes (`403 no_person`). The bot's `github_signin` switch (§3.2; its name kept, it now means
+"uses GitHub") must be on (`403 github_off`).
+
+**Rights.** The least of the bot's (its switch, its org) and the person's now on that owner: in it
+at all to list (`403 beyond_your_rights` otherwise), write on its repos to import (read on the
+request and again on the yes). Who pays across the line is §4.5's (`place::decide`,
+`place::may_work_in`: `403 not_your_space`, `personal_bots_off`, `personal_work_off`).
+
+**Listing** (`GET …/bots/{handle}/github/repos?q=&into=`, `list_github_repos`): any turn, attended
+or not, holding outside text or not: `{status: "ok", owner, installations, repos, truncated}`, the
+owner's `GET /owners/{owner}/github/repos` with a row's `connected_repo` only when the person reads
+that roll repo.
+
+**What's bound before anyone connects.** Only what the migration could prove is a person's own
+(docs/code/http-api.md "GitHub"): their user account's installation, in their own space. An org's
+installation is never bound for it, so an org's bots ask its admins (below) until one connects it.
+
+**Nothing bound is a status, and one ask per owner.** `{status: "install_app", reason:
+"not_installed", owner, text}`; the bot's chat (or change's, or issue's session) is kept as waiting
+on the owner (`github_install_waits`, one row per owner and session). Its admins see the ask once,
+wherever the owner's GitHub shows (`GET /owners/{owner}/github` → `waiting: [{bot, bot_owner,
+since}]`): "Install roll's GitHub App for acme", not a card per person or per bot. Binding an
+installation (`bindings::bind`, from any of its ways) wakes every waiting bot with a turn in the
+session it asked from (key `github-bound:{owner}:{session}:{at}`, not the person's direct turn:
+roll made it), and the waits go.
+
+**Nothing probes across tenants.** An installation the owner isn't bound to (another owner's that
+the person isn't in, or nobody's), or a repository its token doesn't reach, is the same `{status:
+"not_in_connection", repo}`. GitHub or roll failing is `{status: "unavailable"}` with nothing of the
+cause (the log has it).
+
+**Importing is the person's one yes** (`POST …/bots/{handle}/github/import {repo, installation_id?,
+into?, name?, level?, visibility?: "private"}`, `import_github_repo`). The installation's token
+shows the repository first (nothing, not even "already imported", is answered before it), then the
+rights, then one card (202 `{status: "awaiting_approval", request}`): into the turn's own space an
+`approval` card "Import acme/app as acme/app (private) and give @rev write" (`Import`, `Decline`);
+anywhere else, or a turn holding outside text, §4.5's placement card for "app (private), imported
+from acme/app on GitHub" (its `space:` yes imports there). `installation_id` left out: the owner's
+binding for the repository's account (else its first). One roll has connected already is
+`{status: "already_imported", repo}` (the bot asks for access with `set_bot_access`).
+
+**Visibility is on the card.** A bot keeps it private (`visibility: "private"`) or leaves it out
+("as on GitHub"); `"public"` is `400 bad_visibility`. What it'll get is in the card's title,
+`GithubCard.visibility` (and `place.visibility`) and its bound data: the yes imports exactly that,
+and never more open than GitHub has it then.
+
+On "Import", in the person's signed-in session and only theirs (`403 not_your_card` to anyone
+else; a teammate doesn't see the card at all, 404):
+1. Everything is read again before anything is made: the switch, where it goes
+   (`may_import_into`), the person's rights, the binding (`409 not_connected` in `answer.github`
+   when the installation isn't bound to that owner any more) and the installation's reach
+   (`not_in_connection`). Nothing is imported then, and the bot's next turn says why.
+2. The repo is imported through `Code::create_repo` as the person (write on the owner, through the
+   owner's own installation).
+3. The bot gets `bot_access` at the least of what it asked (`write` by default) and the person's
+   permission there (never admin); a bot with Full access gets no row.
+4. A receipt (`bot_actions`, `repo.imported`) and an audit row naming the bot and the person.
+5. The bot's next turn is queued (`answer:<card>`, the person's own direct turn) in the card's
+   session, working in the new repo. A failure is on the card (`answer.github.error`, with its
+   `code` for roll's refusals; roll's own failures as "Couldn't import it just now", the cause in the
+   log only).
+6. **Live.** The card (`answer.github.import`) and the receipt (`import`) carry the repo's import
+   as it is; the sessions holding them are sent again on the agents stream when it starts or ends.
+
+Cards are opened in one write with a key of their own (starting `github:{session}:{turn}:{hash of
+data}`), so asking again in a turn shows the same open card, and a new one once it's answered.
+
+**Other hosts.** GitLab, Bitbucket, Gitea and Azure DevOps (`crates/code-forge`) have no per-person
+sign-in: a connection is an owner's pasted token, managed by its admins (docs/code/hosts.md,
+"Connections"). A bot importing from them is a follow-up: either a person's own OAuth for each
+host (kept and used as GitHub's is here) or a connection an admin lets the owner's bots use.
+
 ---
 
 ## 5. Flows
@@ -876,14 +1008,14 @@ Each flow names existing functions with their file, and new ones as **new**.
    - home: one of my online machines, or "a private sandbox",
    - provider and model, from that home's `ProviderInfo.models` (`crates/agent-proto/src/lib.rs:1645-1829`),
    - instructions,
-   - repos and levels.
+   - Full access, on by default (§4.1). The maker can turn it off to start with no repositories.
 2. `POST /v1/code/agents/{owner}/bots` (**new**) checks, in one `db.write`:
    - the caller `manages` the owner,
    - the handle is free (`UNIQUE (owner_id, handle_lower)`),
    - the handle isn't a reserved owner name (`names.rs`) and isn't the name of a person with
      access to the owner's repos.
 
-   It inserts `bots`, `bot_instructions` rev 1, `bot_access`, the bot's automation (§12) and
+   It inserts `bots`, `bot_instructions` rev 1, any selected `bot_access` rows, the bot's automation (§12) and
    `bot_audit created`.
 3. For a sandbox home, it sends `sandbox.create` through the existing sandbox path
    (docs/code/agents.md, "Sandboxes") for the owner, sized `small`. That happens after the write
@@ -984,7 +1116,7 @@ its asker's (§7.1), so it never quotes an outsider's text or a fork's output th
    - Bo has write access,
    - Ana (the bot's person) has write access to `acme/web`,
    - `acme`'s `personal_bots` is on,
-   - @rev's `bot_access` includes `acme/web`.
+   - @rev has Full access or its selection includes `acme/web`.
 2. @rev's `teammates` is `ask_owner`. The ack row says "@rev · asking @ana". A `credential`
    request goes to Ana with "Run on mine", "Run on Bo's plan" (only if Bo has set up a plan for bots)
    and "Decline", with a 4-hour deadline that expires the request.
@@ -1344,15 +1476,40 @@ Redis its work needs. Beside roll code's MCP server (`roll`), a turn gets roll's
   both, so that turn has roll code alone.
 - **None for a lead planning a goal** (`planning_only`: it makes nothing), when the bot's setting
   is off, when the deployment runs none of its products, or when the person has no roll account.
-- **Always a person's, never the operator's by default.** A signed-in admin acts as the operator
-  in roll code (`Caller::Admin`), so a turn an admin asked for records the admin's own owner
-  (`bot_turn_people`, written by `mcp_flow::hand` from the request's `SignedIn`; carried in the
-  same write to a routine's turns (`ChatAsk::from`), a carry-on, a teammate's turn an exchange
-  starts and the replies that come back (`mcp_flow::copy_person`); read for a failed check's turn
-  from the session's latest). It comes first, before the turn's principal (an admin's ask records
-  the bot's maker or the operator there): its grant is theirs, re-checked on every request (an
-  admin demoted is decided as a member from then on). A turn whose principal is still the bare operator (`roll`) gets no platform,
-  except when the operator's own token asked and waits on it.
+- **Always a person's, never the operator's by default.** Whoever asks, never the bot's maker
+  (`sessions::asker`). One helper says who a request acts as with bots, for reads and writes
+  alike (`bots::acting_person`: whose chat, turn, card answer and profile it is): a person's own
+  owner, and for `Caller::Admin` a signed-in admin's own owner when their session decided the
+  caller (read as `Caller`'s extractor does: with a gate's grant, or no `Authorization` header;
+  `mcp_flow::handing` puts it in every request's scope). So an admin with a roll code owner asks
+  as that person: their own chat with any bot, their own person's rights, their own grant. The
+  operator's own token, a scoped operator token (`rlt_…` with no person) and an admin with no
+  owner ask as the operator (`roll`): its chat, and the operator's own token alone records `roll`
+  as the turn's person (`bot_turn_people`, written only in the write that makes the new turn,
+  `mcp_flow::hand`, when the caller resolved to it with no one signed in:
+  `mcp_flow::operator_asks`), which acts only while it waits on the turn (never a failed check's).
+  The other two record nothing and get no platform, and an admin with no owner can't answer a card.
+  The row is copied in the same write to an exchange's turn, a reply's and a carry-on's
+  (`mcp_flow::copy_person`); a failed check's turn is its last asker's principal, unattended, so
+  never the operator's (`ways::on_check`); a steer only hands its marks
+  (`mcp_flow::hand_marks`), and a routine has no row. The grant acts as that row, else as the
+  turn's principal when that's a person: a person's ask, and a routine's turn (its `made_by`,
+  whoever runs it now or undoes a change to it; a routine a bot's turn makes is for that turn's
+  person, never the operator's). It's re-checked on every request (an admin demoted is decided as
+  a member from then on). **Never wider than what asked it:** the write that makes a turn also
+  records the grant it was asked with (`bot_turn_within`, `mcp_flow::hand`): a person's token or
+  connection (`rlt_`, `rlo_`: any grant but a session), or `code` for their roll code token (`rlc_`).
+  It's copied as the person row is (an exchange's, a reply's and a carry-on's turn), to a failed
+  check's turn from its last asker's, and to a routine from what made or last edited it (its
+  maker's token, or the turn of theirs that made it). The turn's grant is minted within that grant
+  (`TurnGrant::within`, roll-access's `asked_within`: weighed on every request, so a revoked token
+  ends its turns' reach at once); `code` gets no platform; a session's or the operator's ask, none
+  of either. Words steer a running turn only when they record the same person and the same grant
+  (`sessions::steer_on`, a mention's steer): in the operator's chat, its own token's turn and a
+  scoped token's stay apart, and a narrow token's words never steer a turn asked in person. A
+  platform card is decided only by its person (`requests::may_answer`; any admin only for the
+  operator's). A failed check's turn starts with outside text (its check output may be another
+  writer's push): every change it'd make asks.
 - **A workload grant**: out of the token list, the checkup and the tokens' caps (a turn's grant
   isn't a token anyone keeps), it makes no token, exchanges none, asks for no access of its own and
   can't be changed except narrowed by roll code (`Store::narrow_turn`, only ever within what it
@@ -1486,7 +1643,9 @@ nothing.
 answers `approval_pending` with the approval. The card shows what the call is bound to: its summary,
 why the flow guard asked (when it did), and the request's body as an approval leaves roll
 (`roll_access::outward`, as a chat card's: secrets redacted, and a field that can hold a value only
-as its length), fenced as the bot's words. roll-access tells roll code of every new approval
+as its length), fenced as the bot's words. `data.outside` (`BotRequest.platform.outside`) says
+the turn holds outside text (the approval's `flow`, a narrowed grant, or its live `untrusted`
+mark), so the card can say a stranger's words may be behind the ask. roll-access tells roll code of every new approval
 (`GrantEvents::asked`, beside the mail and the chat post); the one whose grant is a turn's opens a
 request in the turn's session (`bot_requests`, kind `approval`, `data.for = "platform"`,
 `data.approval = "apr_…"`, for the turn's person, its deadline the approval's own, `decline` on
@@ -2177,9 +2336,18 @@ Only active, attended turns for the same person in the same open chat qualify. A
 a relay, a routine, a teammate and a goal never inherit that flag. Steering requires the same
 source of authority. The dashboard's unchanged original Manager starter adapts to this role
 both in the bot's profile and in the prompt. Custom instructions and archived revisions stay
-as written. In **Access**, an admin can choose **Match my repo access** to apply their current
-levels to the listed repositories in one confirmed change. The bot keeps its other grants.
-Custom instructions remain the person's.
+as written.
+
+**Repository access in chat.** `get_bot_access` shows what this turn can reach. An empty list
+can mean the person lacks access. Public visibility alone allows reading, never writing.
+When a selection blocks work, the bot can link its admin to **… → Repository access**.
+The same controls are in the profile's **Access** group. **Full access** follows current
+permissions on every request (§4.1). Turning it off keeps today's levels as a selection.
+Above the 200-repository selection limit, the admin must confirm starting with none.
+**Off**, **Read** and **Write** then change one repo at a time. A bot's selection is kept as
+set; older bots nobody narrowed took Full access (§4.1). Opening the sheet reads the current
+permissions again.
+If an edit would also reduce other grants after a role change, the admin confirms it first.
 
 When leading a goal or acting outside that chat, `refuse_lead_code` enforces planning only.
 - A lead's session gets no repo checkout, no project with a clone, and no `rlg_` grant.
@@ -2240,7 +2408,11 @@ Every memory entry shows its provenance:
 - the turn that wrote it (with a link to its session),
 - or the person who added or last edited it.
 
-A memory entry is `private = 1` when it was learned in a private repo or a members-only chat.
+A memory entry is `private = 1` when it was learned in a private repo or a members-only chat,
+or when the token that added it had read private data in the last hour (the flow guard's live
+`private` mark, docs/mcp.md "Flow guard"; a turn's token starts with what its prompt and the tokens
+that asked it held; decided 2026-12-17, gap review 16). Else a marked token's note on a public repo
+would carry what it read past the hour into every later turn there, unmarked.
 **Private memory never loads in a public repo**, and that's checked in `bot.prepare`, not in
 the prompt. Repo-scoped entries load only in their repo.
 
@@ -2298,6 +2470,65 @@ opens.
 The total loaded is bounded at 64 KiB. Past that, the oldest memory entries are skipped and
 listed in `skipped`, never cut silently.
 
+**Playbooks** (decided 2026-12-17). A bot that can reach the whole platform still has to know how
+to do a whole job without its person: deploy a GitHub repo with Postgres and Redis, fix a failing
+service on staging, make a preview on a fresh database branch, feed a search index from Postgres,
+ask for something to be kept in the person's own profile. Those are roll's workflows
+(`crates/roll-mcp/src/prompts.rs`, `PLAYBOOKS`), one source that is at once an MCP prompt, an Agent
+Skill (`skill://roll/<name>/SKILL.md`) and a `roll_find_tools` workflow. Each is short imperative
+steps naming the exact tool, saying what asks the person (a card in the bot's chat, reported as
+waiting, never asked twice) and what to report: once, at the end, since the dashboard shows what
+the bot makes live (no polling or re-listing to show progress). Their rules:
+- **Credentials.** A create answers connection strings to a grant that may reveal them, and the
+  turn's work log keeps tool answers, so a playbook says never to repeat, keep or pass one on, and
+  to name each resource by id; a service gets its connection strings from links, which roll writes
+  into it. (Redacting those fields from a bot turn's answers at the gate is the platform grant's
+  to do.)
+- **Production.** `fix_failing_service` never targets `env=production`. An environment without
+  data of its own (`data.mode` isn't `"branch"`) runs on production's databases, so a rollback or deploy
+  there is a production change: proposed, not done. Per-environment settings go through
+  `apps_set_environment` (`run`); `apps_update_service` changes every environment, so it's
+  proposed too.
+- **Someone else's.** An existing preview may be a teammate's, and `previews_create` answers it
+  as it answers a new one, so the bot calls `previews_list` first: one already listed is branched
+  again only when the person asked for fresh data; otherwise the bot asks, saying what it drops.
+- **Postgres** is still being built. It's unavailable only when its tool isn't listed or the
+  refusal says roll postgres is off on this node: then the bot says so and carries on. "Not
+  allowed", `approval_pending` or a timeout is a card or an error, never "unavailable". An app that
+  needs a database stops before its service is made, since a repo service deploys to production
+  at once.
+- **The person's profile.** A save is a request the person confirms on a card in the chat; the
+  bot reports it as waiting for them. `read_my_profile` shows only what's confirmed, so an earlier
+  request may still be waiting.
+
+- **How they reach a turn.** Not through the turn's prompt: they're served by roll's platform MCP
+  server (`/v1/mcp`), which a turn holds as its `platform` server (the platform grant). A provider
+  CLI never invokes an MCP prompt, so the server says, in its `initialize` instructions, which
+  workflows this connection has by name and how to get one's steps (`roll_find_tools` with
+  `{"workflow": …}`), and each is also a resource the CLI can read (`resources/read` of its
+  `skill://` URI; `skills/list` for hosts that load skills over MCP). The names come after
+  everything else in the instructions, a bot's playbooks first, each whole name only while it fits
+  under Claude Code's 4,096-character cut, and `Playbooks: roll_find_tools.` when none fits (room
+  for it is always left). Claude Code puts a server's instructions in its system
+  prompt, so every CLI learns them the same way, from the server, and the bot's own prompt stays byte for byte what it was. The instructions vary only with the
+  connection's tools, so they're the same text every turn of the same bot.
+- **What a turn is offered.** The workflows whose tools the turn's grant has, as for any
+  connection: a bot without Redis gets no Redis playbook. roll code's server (`roll`,
+  `/v1/code/mcp`) serves none.
+- **They can't rot.** `prompts::tests::every_tool_a_workflow_names_exists` holds every tool a
+  workflow, a skill or the guide names to a real one: roll-mcp's own, roll code's as `/v1/mcp`
+  fronts it (`code_…`), or, in a workflow's backticks, as a bot's `roll` server names it. A tool
+  another branch is still adding goes on `prompts::PENDING` with that branch: a workflow that
+  `needs` it isn't offered until it lands, a step naming it is skipped and said, and the test fails
+  once the tool exists (take the entry off), once no workflow names it, or 21 days after the entry
+  was added (a misspelt name never lands: check it against the branch). `the_instructions_keep_safety_and_whole_workflow_names_within_the_cut`
+  holds the instructions, every product on and in the longest modes, under the cut with whole names.
+- **They're checked end to end.** The MCP sweep's journeys (`scripts/mcp-sweep.py`, `--writes`)
+  run the deploy playbook's chain against a rolld with every product on: a project, Redis,
+  Postgres when that rolld has it working, a service from an image linked to them, a deploy waited for, and no connection string in
+  any answer. The same journey driven by a bot's turn (the fake provider's `roll:journey`,
+  `roll-cli/tests/agent.rs`) waits on the turn's `platform` server (`feat/bots-platform-reach`).
+
 ### 7.9 The person's own profile
 
 A person can keep things of their own while they work inside an org: "remember I prefer pnpm and
@@ -2309,7 +2540,7 @@ org's records. All of it is `crates/code-control/src/bots/profile.rs`.
 | Part | Where | Who writes | Who reads |
 | --- | --- | --- | --- |
 | Preferences | `person_profile` (`kind: preference`) | the person in their session; a bot's turn in their own chat, **pending** until they confirm | the person; their bots **only in their own chat** with them (their own bots always, an org's while `other_bots`), confirmed ones only |
-| Notes | `person_profile` (`kind: note`) | the same | the person; a bot only in their own chat, when it asks (`read_my_profile`), confirmed ones only |
+| Notes | `person_profile` (`kind: note`) | the same, except an org's bot after reading its org's private data (`org_private`, below) | the person; a bot only in their own chat, when it asks (`read_my_profile`), and only a bot that reads their preferences (their own always, an org's while `other_bots`), confirmed ones only |
 | Secrets | roll secrets: the person's own workspace project, kept by id (`person_profile_settings.secrets_project`), environment `profile` | the person themselves, set as any secret (the dashboard's field in their session, or `roll secrets set`) | as roll secrets decides: they're its only member |
 
 **What's private, and where preferences apply.** A bot's run is mirrored (its prompt is
@@ -2324,28 +2555,48 @@ repo's files.
 `read_my_profile` (`GET`), `forget_from_profile` (`DELETE …/profile/{id}`). They act for the
 turn's principal only; anyone else (the bot's admins, another bot, the person's own token) is a
 403 `not_a_turn`.
-- **Reads**: in the person's own chat, their confirmed preferences (when this bot reads them) and
-  notes; elsewhere nothing (`in_chat: false`, `notes: null`).
+- **Reads**: in the person's own chat, their confirmed preferences and notes when this bot reads
+  them (their own bot always, an org's while `other_bots`; otherwise `[]` with `preferences_off`
+  and `notes_off`); elsewhere nothing (`in_chat: false`, `notes: null`).
 - **Writes** only in the person's own signed-in chat with the bot (`BotCaller.chat`; 403
   `not_your_chat`), from a turn that holds nothing untrusted: neither its row (what its prompt
   carried) nor its token's live flow-guard mark (what it read since, through roll's tools; 403
   `untrusted_turn`). The flow guard also holds `POST …/profile` while that mark is live (`HELD`,
   catalogue `flow_holds`), on `/v1/code/mcp` and `/v1/mcp` alike.
+- **Private data a turn read** (its token's live flow-guard `private` mark, the hour after a read
+  of something that isn't public): a profile outlives the person's membership, so it's how an org's
+  code would leave the org. The card says so ("Written after @acme/rev read acme's private data
+  (read_file): it leaves acme with you if you keep it"), and an org's bot keeps no note then (403
+  `org_private`: a note about the org's work goes in `remember`); its preferences still go to a
+  card. An org's bot reaches only its org's repos, so what it read is the org's. The mark names
+  the tool that read, not the repo, so a personal bot's card says "if that was an org's".
+  `read_my_profile` marks the token too (the person's notes are private data to the flow guard),
+  but that's theirs: it counts for neither, and never hides another read in the mark (any other
+  private read replaces it at once, and it replaces no other).
 - **A bot's preference or note is pending** (`ProfileEntry.pending`) until the person confirms it:
   a card in their chat (`profile_confirm: {entry, kind, by}`, "@acme/rev wants to keep a preference
   in your profile", quoting it; `confirm` or `decline`, decided in the answer's own write), or
   `POST /v1/code/me/profile/{id}/confirm` from their session. A pending entry loads nowhere and no
   bot reads it. This is what keeps an org's bot (whose instructions its admins write) from writing
   a person-wide standing order without the person's yes.
+- **Bounded.** A bot's pending entries count apart from the person's own: at most 20 waiting
+  (`PENDING_MAX`, 429 `too_many_pending`), while the person's own still have their 200. At most 10
+  profile cards (confirm and secret) are open for a person at once (`CARDS_MAX`, 429
+  `too_many_cards`).
 - Each write is a receipt on the turn (`profile.saved`, `profile.forgotten`) only the person undoes,
-  never an admin; a forget is undoable for 7 days. No `bot_audit` row for a successful write: the
+  never an admin; a forget is undoable for 7 days. The person's own `DELETE` keeps the entry 7 days
+  too (`Profile.forgotten`; `POST /v1/code/me/profile/{id}/restore` in their session brings it
+  back), so a token of theirs that forgets everything loses nothing for good; after the week it's
+  deleted. No `bot_audit` row for a successful write: the
   receipt is in the person's own chat, which nobody else reads (§2.1). A refused profile call is in
   the owner's audit log by the tool's name, never its arguments, as is `read_my_profile`.
 - **Secrets.** `kind: "secret"` takes only `name` (at most 64 characters; a body with a value is a
   400). roll makes the person's profile project on first use, through roll secrets
   (`ProfileSecrets::ensure_project`: a new project in their own namespace with the environment
   `profile`), keeps it by id and never looks it up by name; one that has gained another member or
-  owner is never written into (409 `profile_project`). The card (`profile_secret: {name, project,
+  owner is never written into (409 `profile_project`). It's made once: the call that claims the
+  person's row (`secrets_claim`, one write keyed by them) makes it, and another call meanwhile waits
+  for its id instead of making a second. The card (`profile_secret: {name, project,
   environment, command}`) says how to set the value: the dashboard's field (writing to roll secrets
   in their session), or `roll secrets set NAME --project prj_… --env profile` in a terminal. Its
   `saved` answer is refused (409 `not_saved`, with the command) until the key is there
@@ -2376,6 +2627,12 @@ Decisions (2026-12-17, review 2026-12-18):
   saved them to steer their bots, and an org's bot they chat with is one of theirs to steer. It's
   their consent to share them with that chat's model and credential (the org's pool, gateway or
   key), so it's one switch for them to turn off, and then only their own bots read them.
+- **Notes follow the same switch (review 17, 2026-12-19).** A note sent to an org's bot's model is
+  shared just as a preference is, so `other_bots` decides both: off, an org's bot reads neither
+  (`notes: []`, `notes_off: true`).
+- **An org's bot keeps no note after reading the org's private data (review 17).** Nothing in it
+  becomes public, so the flow guard rightly doesn't hold it, but once confirmed it's the person's
+  and leaves the org with them. Preferences still go to a card that says so.
 - **Notes stay out of the prompt.** A note is something the person keeps, not an instruction.
 - **A bot's note about the org's work goes in `remember`, not the profile.** The prompt says so: the
   profile is never a way to carry an org's code or knowledge out of it.
@@ -2423,8 +2680,8 @@ its own catalogue row: today the prefix row `/v1/code/agents/{owner}/` decides b
 | `PATCH …/bots/{handle}/memory/{id}` | admin, in their session | `{text}` → `MemoryEntry` | 403 `needs_session`, 404 | ADMIN, `session_only` |
 | `POST …/bots/{handle}/memory/{id}/confirm` | admin, in their session | `{owner_wide?}` → `MemoryEntry` | 400, 403 `needs_session`, 404 | ADMIN, `session_only` |
 | `DELETE …/bots/{handle}/memory/{id}` | admin, person | → 204 | 404 | ADMIN |
-| `GET …/bots/{handle}/access` | member | → `BotAccess[]` | 404 | R |
-| `PUT …/bots/{handle}/access` | admin, person | `BotAccess[]` → `BotAccess[]` | 403 `beyond_your_rights` (a person can't grant past their own access) | ADMIN |
+| `GET …/bots/{handle}/access` | member | → `BotAccess[]`, or `BotAccessSettings` with `?view=settings` | 404 | R |
+| `PUT …/bots/{handle}/access` | admin, person | `BotAccessInput` → `BotAccess[]` | 403 `beyond_your_rights` (a person can't grant past their own access, nor a personal bot past its person's), `personal_bots_off` | ADMIN |
 | `GET …/bots/{handle}/usage?month=2026-12` | member | → `BotUsage` | 404 | R |
 | `GET …/bots/{handle}/audit?before=` | admin, person | → `AuditEntry[]` (50 a page) | 404 | ADMIN |
 | `POST …/bots/{handle}/pause`, `/resume` | admin, person | → `Bot` | | ADMIN |
@@ -2442,10 +2699,12 @@ its own catalogue row: today the prefix row `/v1/code/agents/{owner}/` decides b
 | `POST …/bots/{handle}/schedules/{id}/run` | admin | `{key}` → `Session` (Run now) | 409 `schedule_off` | ADMIN |
 | `GET`, `POST …/bots/{handle}/exchanges` | the bot's own turn | `{to, mode, message}` → `Exchange` (201, or 200 when already sent); → `Exchange[]` | 403 `not_a_turn`, `cannot_summon`; 409 `turn_ended`, `ancestor`, `too_deep`; 429 `too_many_messages`; 413 | W |
 | `POST …/bots/{handle}/actions/{id}/undo` | the turn's person, an admin; in their session (§4.2) | → `BotAction` | 403 for a bot, `needs_session` for any other token; 404; 409 `undone`, `in_use`, `not_undoable` | W, session only |
-| `POST …/bots/requests/{id}/answer` | the request's person, or any writer when it names none; in their session (§4.2) | `{option, text}` → `BotRequest` | 403 `needs_session` (a token); 409 `answered`, 410 `expired` | W, session only |
-| `GET …/bots/{handle}/profile` | bot (its turn, for its person only) | → `BotProfileRead` (notes only in the person's own chat) | 403 `not_a_turn` | R |
-| `POST …/bots/{handle}/profile` | bot, in its person's own chat, from a turn that holds nothing untrusted (row or live mark) | `{kind: "preference" \| "note", text}` → 201 `{status: "waiting_on_person", entry (pending), action, approval}`; `{kind: "secret", name}` → 202 `{status: "waiting_on_person", approval}` | 400 (a value sent, a name past 64), 403 `not_your_chat`, `untrusted_turn`, `not_a_turn`, `flow_guard`; 409 `no_secrets`, `profile_project`; 413; 429 `profile_full` | W, `flow_holds` |
+| `POST …/bots/requests/{id}/answer` | the request's person, or any writer when it names none; in their session (§4.2) | `{option, text}` → `BotRequest` | 403 `needs_session` (a token), `not_your_card` (a GitHub import card, §4.6, answered by anyone but its person); 409 `answered`, 410 `expired` | W, session only |
+| `GET …/bots/{handle}/profile` | bot (its turn, for its person only) | → `BotProfileRead` (notes only in the person's own chat, and only while it reads their preferences) | 403 `not_a_turn` | R |
+| `POST …/bots/{handle}/profile` | bot, in its person's own chat, from a turn that holds nothing untrusted (row or live mark) | `{kind: "preference" \| "note", text}` → 201 `{status: "waiting_on_person", entry (pending), action, approval}`; `{kind: "secret", name}` → 202 `{status: "waiting_on_person", approval}` | 400 (a value sent, a name past 64), 403 `not_your_chat`, `untrusted_turn`, `not_a_turn`, `flow_guard`; 409 `no_secrets`, `profile_project`; 413; 429 `too_many_pending` (20 waiting), `too_many_cards` (10 open) | W, `flow_holds` |
 | `DELETE …/bots/{handle}/profile/{id}` | as above | → `{status: "forgotten", action}` | 403, 404 | W |
+| `GET …/bots/{handle}/github/repos?q=&into=` | bot (its own turn, any turn, §4.6) | → `{status: "ok", owner, installations, repos, install_url, truncated}`, `{status: "install_app", reason: "not_installed", owner, text}` or `{status: "unavailable"}` | 403 `not_a_bot`, `not_yours`, `not_a_turn`, `github_off`, `no_person`, `outside_its_org`, `beyond_your_rights`; 404 without roll's GitHub App | R |
+| `POST …/bots/{handle}/github/import` | bot (its own turn, §4.6) | `{repo, installation_id?, into?, name?, level?, visibility?}` → 202 `{status: "awaiting_approval", request}`, 200 `{status: "install_app" \| "not_in_connection" \| "already_imported" \| "unavailable", …}` | as above, and 403 `personal_bots_off`, `personal_work_off`, `not_your_space`; 400 `bad_visibility`; 409 `name_taken` | W |
 | `GET …/bots/settings` | member | → `OwnerBotSettings` | | R |
 | `PUT …/bots/settings` | admin | `OwnerBotSettings` (without read-only fields) → `OwnerBotSettings` | 400 `no_endpoint`, 400 `no_pool` | ADMIN |
 | `GET …/bots/me` | member (an org) | → `MemberSetup` | | R |
@@ -2517,9 +2776,10 @@ above decide a scoped token.
 | `GET /v1/code/me/profile` | the person (any credential of theirs that isn't a bot's or agent's; the operator 404, an org's token 403) | → `Profile` | R |
 | `POST /v1/code/me/profile` | the person, in their session | `{kind, text}` → 201 `ProfileEntry` | W, session only |
 | `PATCH /v1/code/me/profile/{id}` | the person, in their session | `{text}` → `ProfileEntry` | W, session only |
-| `DELETE /v1/code/me/profile/{id}` | the person | → 204 | W |
+| `DELETE /v1/code/me/profile/{id}` | the person | → 204 (kept a week in `Profile.forgotten`) | W |
 | `PUT /v1/code/me/profile/settings` | the person, in their session | `{other_bots}` → `Profile` | W, session only |
 | `POST /v1/code/me/profile/{id}/confirm` | the person, in their session | → `ProfileEntry` (no longer pending; its card withdrawn) | W, session only |
+| `POST /v1/code/me/profile/{id}/restore` | the person, in their session | → `ProfileEntry` (an entry forgotten in the last week, back as it was; 404 otherwise) | W, session only |
 
 `POST /v1/code/repos` from a bot's turn follows §4.5: no `owner` is the turn's space; the other
 space, an org bot's chat with no place yet, or a turn holding outside text, answers 202
@@ -2619,14 +2879,22 @@ Where the build differs from this design, both here and in `http-api.md`:
   - what the requests that started or messaged it handed it (`mcp_flow::hand`): the live marks of
     the token that asked it (`ask_bot`, a summoning comment, a delegated issue or a review), sent
     it a message (`message_bot`, `chat_bot`, `message_teammate`; a message that steers a running
-    turn adds them to that turn's token at once) or made or changed its routine (§5.12; kept on
-    the routine, `mcp_flow_handed`). A grant's come from rolld's gate on its request
+    turn adds them to that turn's token at once) or made or changed its routine (§5.12,
+    `mcp_flow_handed`). A grant's come from rolld's gate on its request
     (`roll_auth::mcp::FlowMarks`), an owner token's from control.db;
   - the marks of the tokens of the turns it goes on from (the same conversation, or its recap),
     and a carry-on's (§5.8) of the turn it carries on.
 
   Each keeps the time of the read that set it, so it lasts the rest of that hour. A bot that
   answers a stranger on a public repo still does, unless it reads something private first.
+- **A routine keeps its maker's marks for good** (decided 2026-12-17, gap review 16). A routine
+  made or changed by a token with a live mark (an agent's `make_routine` or `change_routine`)
+  keeps which marks, and what set them, with no time (`mcp_flow_kept`, `mcp_flow::keep`), and
+  says so in its answer (`flow_marks`: `{untrusted, private, why}`, `null` when it keeps none).
+  Every turn it asks, at its firing or by Run now, keeps them too and its token starts with them
+  as of the turn's own start, a fresh hour per run. While it keeps `untrusted`, its message is
+  fenced as data (§7.8), not its maker's words. Its maker saving it in their signed-in session
+  clears them; a token's later change keeps them.
 - A bot's turn hands the provider roll code's MCP server as `roll`, and a worker's (not a lead's)
   the daemon's orchestrator server as `agents` beside it when `agents_per_turn` isn't 0 (§5.13):
   it hands work to bots through roll code (§5.10, §5.11) and starts agents on its home through the
@@ -2975,6 +3243,30 @@ Where the build differs from this design, both here and in `http-api.md`:
 
 ---
 
+### 8.7 What the dashboard builds for a bot's GitHub (§4.6)
+
+The server side is done; this is the contract for the chat's cards and the owner's settings (types
+in `apps/dashboard/src/lib/bots-api.ts`, calls in `lib/code-api.ts`). PR #2983's cards change to
+this: there is no Connect GitHub card and no picker card any more, only the import.
+
+| `BotRequest` | Shows | Its buttons |
+| --- | --- | --- |
+| kind `approval`, `github.action: "import"` | its title ("Import acme/app as acme/app (private) and give @rev write") and `github.visibility` | **Import** / **Decline**: answer `approve` / `decline`. After, `answer.github` is `{repo, level, import: RepoImport}` (live) or `{error, code?}`. |
+| kind `approval` with `place` and `github.action: "import"` (§4.5's placement card for an import) | `place.what` and `place.visibility` | `space:<owner>` / `decline`, as every placement card; the outcome is in `answer.github`. |
+
+A `repo.imported` receipt (`BotAction`) carries `import` (`RepoImport`) live as well. Only the
+card's person answers it, in their signed-in session; show its buttons only in their own chat.
+
+**The owner's one ask.** When a bot found no GitHub connection, `GET /v1/code/owners/{owner}/github`
+says so in `waiting` (`[{bot, bot_owner, since}]`). Show it once, to the owner's admins
+(`can_manage`), next to "Install roll's GitHub App" in the owner's GitHub settings and in the Bots
+section ("@rev is waiting for GitHub"); `codeApi.ownerGithubConnect(owner, <return path>)` starts it.
+The bot's own reply in the chat already says it's waiting; nothing else is drawn in the chat.
+
+**The bot's setting.** `Bot.github_signin` (default on): "Uses acme's GitHub connection to find and
+import repositories" in the bot's settings sheet, a switch shown to its person (a personal bot) or
+an admin (an org's bot), saved with `PATCH …/bots/{handle} {github_signin}`. A bot never changes it.
+
 ## 9. Events, MCP tools, the access catalogue
 
 ### 9.1 Webhook events
@@ -3030,6 +3322,7 @@ each. A land or a refused turn is a result, not an error.
 | `pause_bot`, `resume_bot` | `POST …/bots/{handle}/pause`, `…/resume` | as above |
 | `list_routines`, `make_routine`, `change_routine`, `remove_routine` | `GET`, `POST …/schedules`, `PATCH`, `DELETE …/schedules/{id}` | bots for their person (§5.12), admins' agents |
 | `report` | `POST …/sessions/{id}/report` | bots (the terminal call, §7.6) |
+| `list_github_repos`, `import_github_repo` | `GET …/bots/{handle}/github/repos`, `POST …/github/import` | bots, through their owner's one GitHub connection (§4.6): statuses, never errors, for no connection or a repository it doesn't reach |
 
 The existing `create_work`, `request_review`, `comment` and `claim_work` stay as they are.
 
@@ -3053,6 +3346,7 @@ There's no tool for these routes, and each gets a line in `no-tool.txt` saying w
 | memory edit and confirm | agents | ADMIN, `session_only` (the bot's Memory page) | `owner` |
 | memory add (one repo's; owner-wide, `repo: null`, is ADMIN), sessions, messages, stop, report, estop on | agents | W | `owner` |
 | request answer, undo, `PUT bots/me` | agents | W, `session_only` (naming the inbox, the bot's page, the "You" tab) | `owner` |
+| a bot's GitHub repos (R), its import (W) (§4.6) | agents | R / W | `owner` |
 | the pool's reads; sign-ins, accounts (member fields) | agents | R / W | `owner` |
 | `POST/PATCH/DELETE …/bots/pool`, account admin fields | agents | ADMIN | `owner` |
 | comments, blockers, plan, bot-sessions, mentionable | code | R / W by method, through the existing prefix rows | the repo |
@@ -3084,15 +3378,13 @@ hexagon** with a tip at the top and bottom and vertical sides. `BotAvatar` draws
 chosen `avatar.seed` or, by default, the owner and handle. When a review or comment supplies only
 a handle, the dashboard uses the team's saved face and colour if it knows the bot.
 
-- The 12 classic heads vary the proportions and corners of the hexagon, the plates around
-  the eyes and the areas of ink. The other 24 have their own silhouettes (`lib/bot-shapes.ts`).
-  The hexagon can be the head between a moth's wings, for example, or the dark faceplate
-  inside a star. The outline and eyes still distinguish them at 16px.
+- Each face is one solid shape with two upright, rounded eyes. The 12 classic heads
+  vary the proportions of the hexagon. The other 24 build a silhouette around it,
+  like Glider's soft triangle or Sprout's single leaf (`lib/bot-shapes.ts`).
 - Saved choices carry the build name in `avatar.seed` (`shape_<build>_<suffix>`). A plain seed
   still draws from the classic set. A bot with no seed draws from the whole collection.
-  `lib/bot-face.ts` takes the same draws at every size and fits the eyes to the face. From
-  20px heads with room for them can show an antenna, notch, seam, bar or ears, and a line,
-  smile, "o", grill or dots for a mouth.
+  `lib/bot-face.ts` keeps the same traits at every size. The original top and mouth traits
+  now set the spacing and height of the eyes. Below 28px the eyes grow slightly for clarity.
 - `faceKey` combines build, eyes, top and mouth independently of colour. Both pickers mix
   silhouettes with classic heads, favour builds the owner hasn't used and vary the eyes.
   Shuffle favours builds that haven't appeared yet. **All 36** shows the collection in a
@@ -3103,33 +3395,28 @@ a handle, the dashboard uses the team's saved face and colour if it knows the bo
 **Colour.** A bot's head has a colour (`avatar.color`, one of `blue`, `sky`, `teal`, `green`,
 `lime`, `yellow`, `red`, `pink`, `violet`, `slate`; never orange), so two bots side by side never
 look alike:
-- The colours are one family: tokens `--bot-<name>` (the fill) and `--bot-<name>-ink` (the
-  features) in `globals.css`, one lightness for all of them (as the languages'), redefined for
-  light mode. The features use ink on colour and colour on ink. Plates that reach an edge
-  let a little of the fill through so the silhouette stays visible on a dark sidebar.
+- `globals.css` pairs each fill (`--bot-<name>`) with dark ink for the eyes
+  (`--bot-<name>-ink`). The fills share a lightness level in each theme.
 - `null` leaves it to the dashboard (`lib/bot-color.ts`): a bot gets the first colour its owner's
   bots don't already have, in the order they were made, starting from its seed's, so neighbours
   in a list differ; anyone else's bot gets its seed's colour.
 - It says which bot, nothing else. Outward it's used sparingly: the head itself, a faint tint
   behind its sidebar row on hover and while its panel is open, and a hint in the panel's header.
-  Never text, a button or a state. Only a blocked or failed head gets an outline, muted or danger,
-  with a gap so it reads on a blue or red head; a failed head also shuts its eyes and dims, so a
-  red bot is never read as failed.
+  Never text, a button or a state. Every avatar is borderless, including uploaded pictures.
+  A blocked or failed bot has a stationary dot at the lower right, muted or danger respectively.
+  It measures 6px across, or 4px on heads smaller than 24px.
+  A failed head also shuts its eyes and dims, so a red bot is never read as failed.
 
 **The living head.** A bot looks like a teammate at the next desk who is visibly doing
-something, readable from the corner of an eye at sidebar size. The head, including any wings or ears,
-moves as one body. As it turns, the outline moves a little and
-narrows, the features move further, the eyes further still. It tilts (a few degrees: the outline
-at most 2.5°, inside the ring's gap, and the face the rest), turns, nods, bobs and leans (a
-percent or two of the size). The outline's travel stops growing at 96px to stay within the
-ring. The eyes move less inside narrow masks. A faceplate turns about its own centre and the
-lids travel with the eyes.
+something, readable from the corner of an eye at sidebar size. The whole silhouette moves
+together. It tilts up to 5° and narrows a little as it turns. The eyes lead each turn and
+move less on narrow faces. The head's travel stops growing at 96px.
 
 | State | What the head does |
 | --- | --- |
-| Idle, Done | almost still: a blink every few seconds, a rare glance, the slightest breathing from 64px; a pointer that comes near turns the head a little toward it (`look`, on from 96px: wherever it is). Done arriving from busy: one nod |
+| Idle, Done | blinks occasionally, glances around and turns toward a nearby pointer. From 64px it breathes gently. From 96px it follows the pointer across the page by default (`look`). When work finishes it closes its eyes for one nod. |
 | Thinking | the eyes look up to one side and then the other, followed by a head tilt, over 2.4 seconds |
-| Working | `activityOf(live.step)` makes the face scan a line while reading, search both sides, nod over edits, lean in to follow a command or nod and move its mouth while writing. The eyes leave the pointer as soon as work begins. |
+| Working | perks up and looks away from the pointer as work starts. With `activityOf(live.step)` it scans a line while reading, searches both sides, taps twice and checks the result while editing, leans in to follow a command or nods with each phrase while writing. |
 | Needs you | turns to face the pointer (else straight out), tilts its head, one small nod as it starts asking; then waits, looking at you |
 | On hold | head a little down, eyes half shut, slow breathing (3.6 s, from 40px) |
 | Failed | one small shake when it happens, then eyes shut, head down |
@@ -3138,13 +3425,12 @@ lids travel with the eyes.
 
 - Entering a state is a movement: critically damped springs (no overshoot), the head round in
   about 300ms. Leaving a loop finishes the gesture it's in (a line, a nod) when that ends within
-  0.45 s. One-off gestures (nod, shake) and blinks play only when the state changes on screen.
+  0.45 s. One-off gestures play only when the state changes on screen.
 - Each bot's seed gives it a temperament (`temperament`): its tempo, its place in every loop,
   the side it tilts to, how much it tilts, nods and sways, so a list never moves in unison.
-- Sizes: below 20px only the eyes move (travel and lids) and the state is the dot; from 20px
-  the head moves and blinks; glances from 24px; the slow breathing of a still state from 40px;
-  at rest from 64px. Under 32px the head moves twice as far, the features and eyes half again as
-  far, and the blink is longer, so a working bot reads as busy at 28px (still no overshoot).
+- Below 20px only the eyes move. The head moves and blinks from 20px, glances from 24px
+  and breathes while asleep or on hold from 40px. Under 32px the head moves twice as far
+  and the eyes travel further, so a working bot reads as busy at 28px.
 - Reduced motion: nothing moves, and the pose still says the state (tilted and looking up for
   Thinking, eyes down for editing, facing out and tilted for Needs you, head down and lids half
   shut for On hold, shut for Failed and asleep). The server draws the same rest pose, so the
@@ -3155,13 +3441,7 @@ lids travel with the eyes.
   blink. Offscreen (one shared IntersectionObserver) and in a hidden tab, nothing runs. Measured
   in headless Chrome: 20 avatars at 24px in a sidebar, 0.1–0.27ms of script and 0.15–0.42ms of
   style and layout a frame; 100, at most 0.33ms and 0.92ms.
-- The ring and the dot are the frame: they never move with the head.
 - The pose model is `lib/bot-motion.ts` (pure); the ticker and springs are `lib/bot-head.ts`.
-
-- From 24px up, a 1.5px ring follows the classic head's outline or frames the whole
-  silhouette, including detached pieces such as the halo (`lib/bot-hex.ts`). It stays still,
-  muted while blocked and danger when failed. All other states have a bare face.
-- Below 24px it's a 6px dot at the lower right.
 - The word "bot" always appears next to its name as a hairline chip (`BotChip`), so the shape is
   never the only signal.
 
@@ -3253,8 +3533,12 @@ below Projects; the phone's drawer has it too)
     each `#n` a link; the header's state line says the goal's progress,
   - a failed turn's line is quiet, with a danger glyph,
   - older turns load as the reader scrolls up, keeping their place; the chat opens at its end,
-  - working: its plan, and one calm line of what it's doing now (its step shimmering, else
-    "Thinking" or "Writing") with its clock, as T3 Code's "Working for"; done: its work folded into
+  - working: its plan, its work log growing as it goes, as T3 Code's (each step a row as it
+    starts, shimmering while it runs, then settled; what it thought and said between steps as
+    quiet notes; the latest few, "N earlier" opening the rest), and one calm line under it
+    ("Working", "Thinking" or "Writing") with its clock, as T3 Code's "Working for". The session
+    comes again as it writes and works (at most every second), so its answer streams in as it's
+    written; done: its work folded into
     "Worked for 12s" above the answer, opening to its steps (height animated, `Collapse`). Steps
     never show plumbing (loading deferred tools, its `report`), and roll's own tools read as what
     they did ("Listed repos", "Commented on issue #12"; `rollLine`), never as their names; a
@@ -3280,7 +3564,7 @@ below Projects; the phone's drawer has it too)
   until it's turned back on." **Turn back on** · "Nothing is set up to run it yet." **Set up a
   computer** · "Its computer, studio, is offline." **Change** · "Claude isn't signed in on
   studio." · on hold: the reason, counting down. A bot that can run says nothing there.
-- **…** (`pop`): Profile, Start fresh (a marker: the next turn starts a new provider
+- **…** (`pop`): Profile, Repository access, Start fresh (a marker: the next turn starts a new provider
   conversation; the transcript keeps everything above a quiet "Started fresh" line), Work, Pause
   or Resume, Open full view (in the panel), then Delete.
 - **The profile** slides one sheet in from the right (240 ms, the drawer curve; over the chat in
@@ -3297,8 +3581,9 @@ below Projects; the phone's drawer has it too)
   owner's managers or nobody; a manager's team as heads with Remove, and Add a bot), **Activity**
   (the audit log), **Advanced** (budget, who sees it, teammates,
   Manager, emergency stop, delete). `?settings=<group>` on the expanded address opens it there
-  (a turn held on its budget links to Advanced). Machinery shows only when it's the person's
-  problem.
+  (a turn held on its budget links to Advanced). `?settings=access` opens just the repository
+  controls. A link to the current bot's access in a reply opens that sheet in place.
+  Machinery shows only when it's the person's problem.
 - The same components as the expanded page, never a second chat or session view.
 - **Needs you** opens it on the requests (the same list as `/dashboard/bots/inbox`); an asking row
   opens straight to its card. Answering anywhere (the panel, a session, a pull request) takes the
@@ -3356,15 +3641,17 @@ over Home)
     directly in chat and leads other bots on bigger goals (`lib/bot-templates.ts`),
   - **Reports to**, only when the role isn't Manager and the owner has managers: a row of chips,
     Nobody (the default) and each manager with its head,
+  - **Full access** starts on for every role. Turn it off to choose repositories after creation,
   - **Create** (Enter).
   "in rollhq ▾" beside the handle only when the person can make a bot in more than one place; it
   starts on the owner of the page the viewer is on, else the org the sidebar is on.
 - Everything else is defaulted (`lib/bot-defaults.ts`, pure): the owner's first online computer
   with a signed-in provider, else any online computer, else a sandbox; that provider's default
   model at medium effort (a preset's own effort when it has one); who pays: Inherit; who sees
-  it: everyone for an org's bot, its members for a member's own bot; access: every repo of the
-  owner's the maker can reach, at the maker's own level (a Reviewer reads). A bot never acts past
-  its asker's rights and its changes wait for a person, so this widens nothing.
+  it: everyone for an org's bot, its members for a member's own bot. **Create** reads current
+  home and model choices and sends the chosen access mode. A failed read
+  leaves the form open with the draft intact for a retry. A bot never acts past its asker's
+  rights and its changes wait for a person.
 - Create closes the dialog, the row arrives in the sidebar, and the panel opens on the new bot
   (from a bot's full view, the new bot's full view), which greets. A bot nothing can run yet is still made: its panel says the one thing to do.
   No second screen, no test chat.
@@ -3543,14 +3830,22 @@ export type AvatarColor = "blue" | "sky" | "teal" | "green" | "lime" | "yellow" 
 
 export interface BotBudget { monthly_usd: number | null; session_usd: number | null; turn_minutes: number; goal_children: number }
 export interface BotAccess { repo: string; level: "read" | "write" } // repo: "owner/name"
+export type BotAccessInput = { mode: "full" } | BotAccess[];
+export interface BotAccessSettings {
+  mode: "full" | "selected"; manage: boolean; repos: BotAccess[];
+  available: BotAccess[]; // choices for an admin editing a selection
+  selection_limit: number;
+}
 
 export interface Bot {
   id: string; owner: string; handle: string; display_name: string; role: string; avatar: Avatar;
   visibility: "public" | "members"; state: "active" | "paused" | "stopped"; estop: boolean;
   can_lead: boolean; personal: boolean; owner_user: string | null;
+  access_mode: "full" | "selected";
   provider: string; model: string | null; effort: string | null;
   credential: BotCredential; endpoint_id: string | null; teammates: Teammates;
   home: Home; home_online: boolean; allow: string[]; fix_checks: boolean; budget: BotBudget;
+  github_signin: boolean;     // it may use its owner's GitHub connection (§4.6): the person's or an admin's switch
   instructions_rev: number; busy: number; display: DisplayState;
   created_by: string; created_at: number; updated_at: number;
   as_of: number;              // ms: when the server read it; of two records, the later read is the newer
@@ -3595,7 +3890,7 @@ export interface BotCreate {
   handle: string; display_name: string; role?: string; visibility?: "public" | "members";
   can_lead?: boolean; provider: string; model?: string | null; effort?: string | null;
   credential?: BotCredential; endpoint_id?: string | null; teammates?: Teammates;
-  home: HomeInput; instructions: string; access: BotAccess[]; budget?: Partial<BotBudget>;
+  home: HomeInput; instructions: string; access?: BotAccessInput; budget?: Partial<BotBudget>;
   reports_to?: string | null;
 }
 export interface BotPatch {
@@ -3603,7 +3898,7 @@ export interface BotPatch {
   can_lead?: boolean; provider?: string; model?: string | null; effort?: string | null;
   credential?: BotCredential; endpoint_id?: string | null; teammates?: Teammates;
   home?: HomeInput; allow?: string[]; fix_checks?: boolean; budget?: Partial<BotBudget>;
-  reports_to?: string | null;
+  reports_to?: string | null; github_signin?: boolean;
 }
 export interface Instructions {
   rev: number; text: string; edited_by: string; created_at: number;
@@ -3687,7 +3982,8 @@ export interface Report {
   changed: { branch: string; commits: number; pushed: boolean } | null; left: string[];
   outside?: true;             // as its turn's: lockdown withholds summary and left
 }
-export type StepKind = "read" | "search" | "edit" | "command" | "test" | "push" | "comment" | "review" | "web" | "roll" | "other";
+export type StepKind = "read" | "search" | "edit" | "command" | "test" | "push" | "comment" | "review" | "web" | "roll" | "other"
+  | "think" | "said";         // a work log's notes: what it thought, what it said between steps (first lines; never `live.step`)
 export interface LiveStep {
   id: string; kind: StepKind; arg: string; count: number | null; result: string | null;
   status: "running" | "done" | "failed"; started_at: number; ended_at: number | null;
@@ -3704,19 +4000,35 @@ export interface Exchange {
 }
 export interface BotAction {
   id: string; kind: "bot.created" | "self.updated" | "bot.updated" | "bot.paused" | "bot.resumed"
-    | "routine.created" | "routine.updated" | "routine.removed";
+    | "routine.created" | "routine.updated" | "routine.removed" | "repo.imported";
   target: string; text: string; at: number; undone_at: number | null; undoable: boolean;
+  import?: RepoImport | null; // repo.imported: the repo's import, live (§4.6)
 }
+export interface RepoImport { state: "importing" | "done" | "error"; commits: number; total: number | null; error: string | null }
 export interface WorkLog { turn: string; plan: PlanItem[]; steps: LiveStep[]; activity_at: number | null }
 export type RequestKind =
   | "question" | "approval" | "plan" | "approve_run" | "access" | "credential" | "review_ready" | "budget" | "blocked";
+/** A bot's GitHub import (§4.6), kind `approval`: Import / Decline, which imports through the
+ *  owner's GitHub connection and gives the bot access on one yes. */
+export interface GithubCard {
+  action: "import";
+  reason: null;
+  owner: string;              // the person the bot asked
+  repo: string | null;        // the GitHub repository, "owner/name"
+  into?: string | null; name?: string; level?: "read" | "write";
+  visibility?: "private" | "public"; // an import's, as its yes makes it
+}
 export interface BotRequest {
   id: string; session: string; turn: string | null; kind: RequestKind; for_user: string | null;
   thread_request: string | null;  // the provider's own request on the bot's thread: answering this answers it
   manage: { action: "delete" | "access" | "can_lead"; bot: string | null; by: string | null; lead: boolean | null } | null; // §4.4, by handles
+  github: GithubCard | null;  // §4.6
   title: string; body: string; options: { id: string; label: string; primary: boolean }[];
   state: "open" | "answered" | "expired" | "withdrawn";
-  answer: { option: string | null; text: string | null; turn?: string | null } | null; answered_by: string | null;
+  answer: { option: string | null; text: string | null; turn?: string | null;
+    github?: { repo: string; level: "read" | "write"; import: RepoImport | null }
+      | { error: string; code: string | null } } | null; // an import's outcome (§4.6)
+  answered_by: string | null;
   deadline: number | null; on_deadline: string | null; created_at: number; answered_at: number | null;
 }
 export interface RequestAnswer { option?: string; text?: string | null }
@@ -3834,13 +4146,13 @@ export interface PlaceRequest { what: string; ask: boolean }           // BotReq
 // { entry, kind, by } | null; BotRequest.answer.place: { made } | { error, code }; PlaceRequest.visibility
 // Chat.space: Space | null; Loaded.preferences: number; ProfileEntry.pending; Profile.secrets: { project, environment } | null
 // OwnerBotSettings.personal_work: boolean; BotActionKind adds "repo.created", "profile.saved", "profile.forgotten"
-export interface Profile { preferences: ProfileEntry[]; notes: ProfileEntry[]; other_bots: boolean }
+export interface Profile { preferences: ProfileEntry[]; notes: ProfileEntry[]; forgotten: (ProfileEntry & { forgotten_at: number })[]; other_bots: boolean }
 export interface ProfileEntry {
   id: string; kind: "preference" | "note"; text: string;
   source: { kind: "person" } | { kind: "bot"; bot: string | null; turn: string };
   created_at: number; updated_at: number;
 }
-export interface BotProfileRead { person: string; in_chat: boolean; preferences: ProfileEntry[]; preferences_off: boolean; notes: ProfileEntry[] | null }
+export interface BotProfileRead { person: string; in_chat: boolean; preferences: ProfileEntry[]; preferences_off: boolean; notes: ProfileEntry[] | null; notes_off: boolean }
 ```
 
 ---
@@ -3853,8 +4165,8 @@ tests are in `roll-cli/tests/code.rs` and its rows are in the coverage map.
 | Command | Does |
 | --- | --- |
 | `roll code bot list [--owner acme]` | the owner's bots, with display states |
-| `roll code bot create rev --owner acme --home sandbox --model claude-opus-5-5 --instructions FILE --repo acme/web=write` | `POST …/bots` |
-| `roll code bot show rev` · `edit rev --role "…"` · `delete rev` | |
+| `roll code bot create acme/rev --home sandbox --instructions-file FILE` | Full access by default. Use `--repo acme/web:read` to select or `--no-repos` to start empty. |
+| `roll code bot show acme/rev` · `edit acme/rev --full-access` · `delete acme/rev` | Edit also takes repeated `--repo` or `--no-repos`. |
 | `roll code bot instructions rev [--edit]` | prints, or opens `$EDITOR` and puts a new revision |
 | `roll code bot memory rev [--repo acme/web]` · `memory rev rm bmm_…` | |
 | `roll code bot ask rev "fix the flake" [--change 214 \| --work 12]` | opens or follows a session; streams its states until the turn ends |

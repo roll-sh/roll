@@ -120,9 +120,43 @@ impl FieldFilter {
         METADATA.contains(&path) || self.sets.iter().all(|set| set.iter().any(|e| e.shows(path)))
     }
 
-    /// Whether queries and aggregations see the field: visible and not masked.
+    /// Whether the index's field at `path` is visible to what reads the index itself (queries,
+    /// aggregations, sorts, doc values, field caps), where [`FieldFilter::allows`] is what
+    /// `_source` prints. They differ on an OpenSearch role's include list: a field under an
+    /// object the list names is read there though `_source` prints the object empty
+    /// ([`FieldEntry::shows_field`]).
+    pub fn allows_field(&self, path: &str) -> bool {
+        METADATA.contains(&path) || self.sets.iter().all(|set| set.iter().any(|e| e.shows_field(path)))
+    }
+
+    /// Whether queries and aggregations see the field: visible and not masked. A field an
+    /// include list shows only through a field above it that is masked isn't: `fls: ["email"]`
+    /// with `masked_fields: ["email"]` never hands out `email.keyword` in clear.
     pub fn searchable(&self, path: &str) -> bool {
-        self.allows(path) && self.mask_of(path).is_none()
+        let above_masked = || !self.allows(path) && std::iter::successors(path.rfind('.').map(|i| &path[..i]), |p| p.rfind('.').map(|i| &p[..i])).any(|a| self.mask_of(a).is_some());
+        self.allows_field(path) && self.mask_of(path).is_none() && !above_masked()
+    }
+
+    /// Whether the field at `path` is visible and masked (OpenSearch Security).
+    pub fn masked(&self, path: &str) -> bool {
+        self.allows_field(path) && self.mask_of(path).is_some()
+    }
+
+    /// Whether any field is masked.
+    pub fn has_masks(&self) -> bool {
+        self.masks.iter().any(|m| !m.is_empty())
+    }
+
+    /// The masking rule that names the field at `path`, whether or not field security shows
+    /// the field: what a multi-field inherits from the field it copies.
+    pub fn mask_rule(&self, path: &str) -> Option<&str> {
+        self.mask_of(path)
+    }
+
+    /// `value` as `_source` prints a string under masking rule `rule`: the one place a
+    /// masked value is made, whoever reads it.
+    pub fn mask(&self, rule: &str, value: &str) -> String {
+        super::opensearch::mask(rule, &self.salt, value)
     }
 
     /// The masking rule of the field at `path`, when it is masked.
@@ -148,6 +182,17 @@ impl FieldFilter {
         self.searchable(path) && self.searchable(&format!("{path}._value"))
     }
 
+    /// Whether some path under `root` may be hidden from the reader or masked for it: an
+    /// exclusion or a mask that could name a path there, or a set of entries none of which
+    /// shows everything there. Asked of a `flattened` or `flat_object` field, whose root holds
+    /// every key's values: a reader a key is hidden from doesn't read the root
+    /// ([`crate::engine::fields::FieldTable::restricted`]). In doubt, yes.
+    pub fn hides_under(&self, root: &str) -> bool {
+        let probe = format!("{root}.");
+        self.masks.iter().flatten().any(|r| prefix_may_match(super::opensearch::mask_field(r), &probe, privileges::Raw::Whole))
+            || !self.sets.iter().all(|set| set.iter().any(|e| e.shows_field(root) && !e.except.iter().any(|p| prefix_may_match(p, &probe, e.raw))))
+    }
+
     /// Whether some field under the object at `path` may be visible.
     fn may_allow_under(&self, path: &str) -> bool {
         let probe = format!("{path}.");
@@ -159,7 +204,7 @@ impl FieldFilter {
     /// left empty are dropped.
     pub fn filter_source(&self, v: Value) -> Value {
         match v {
-            Value::Obj(m) => Value::Obj(self.filter_map(m, "")),
+            Value::Obj(m) => Value::Obj(self.filter_map(m, "", true)),
             other => other,
         }
     }
@@ -213,36 +258,53 @@ impl FieldFilter {
     /// A `fields` (or stored fields) response map, keyed by full field paths, without the
     /// hidden fields.
     pub fn filter_fields(&self, m: Map) -> Map {
-        self.filter_map(m, "")
+        self.filter_map(m, "", true)
     }
 
-    fn filter_map(&self, m: Map, prefix: &str) -> Map {
+    /// [`FieldFilter::filter_fields`] for values read from a `_source` this filter filtered
+    /// already (a hit's `fields`, its unmapped values included): the hidden fields are left
+    /// out and nothing is masked a second time. A mask of a mask is a second hash of one
+    /// value, where a masked field answers the one `_source` prints.
+    pub fn hide_fields(&self, m: Map) -> Map {
+        self.filter_map(m, "", false)
+    }
+
+    /// A hit's doc value fields, keyed by full field paths, without the fields hidden from what
+    /// reads the index ([`FieldFilter::allows_field`]).
+    pub fn filter_doc_values(&self, m: Map) -> Map {
+        m.into_iter().filter(|(k, _)| self.allows_field(k)).collect()
+    }
+
+    fn filter_map(&self, m: Map, prefix: &str, mask: bool) -> Map {
         let mut out = Map::new();
         for (k, v) in m {
             let path = if prefix.is_empty() { k.clone() } else { format!("{prefix}.{k}") };
-            if let Some(v) = self.filter_value(v, &path) {
+            if let Some(v) = self.filter_value(v, &path, mask) {
                 out.insert(k, v);
             }
         }
         out
     }
 
-    fn filter_value(&self, v: Value, path: &str) -> Option<Value> {
+    fn filter_value(&self, v: Value, path: &str, mask: bool) -> Option<Value> {
         match v {
             Value::Obj(m) => {
                 if !self.may_allow_under(path) {
-                    return None;
+                    // An object an OpenSearch include list names without anything under it
+                    // prints empty: `fls: ["addr"]` answers `"addr": {}`, and a nested
+                    // `items` `[{}]` (checked on OpenSearch 3.9.0).
+                    return self.keeps_emptied(path).then(|| Value::Obj(Map::new()));
                 }
-                let inner = self.filter_map(m, path);
+                let inner = self.filter_map(m, path, mask);
                 (!inner.is_empty() || self.keeps_emptied(path)).then_some(Value::Obj(inner))
             }
             Value::Arr(a) => {
-                let kept: Vec<Value> = a.into_iter().filter_map(|x| self.filter_value(x, path)).collect();
+                let kept: Vec<Value> = a.into_iter().filter_map(|x| self.filter_value(x, path, mask)).collect();
                 (!kept.is_empty()).then_some(Value::Arr(kept))
             }
             _ if !self.allows(path) => None,
-            leaf => Some(match (self.mask_of(path), leaf) {
-                (Some(rule), Value::Str(s)) => Value::Str(super::opensearch::mask(rule, &self.salt, &s)),
+            leaf => Some(match (self.mask_of(path).filter(|_| mask), leaf) {
+                (Some(rule), Value::Str(s)) => Value::Str(self.mask(rule, &s)),
                 (_, leaf) => leaf,
             }),
         }
@@ -265,6 +327,22 @@ impl FieldEntry {
             return self.grant.iter().any(|p| privileges::glob(p, path)) && !self.except.iter().any(|p| above().any(|a| privileges::glob(p, a)));
         }
         self.grant.iter().any(|p| super::patterns::field(p, path)) && !self.except.iter().any(|p| super::patterns::field(p, path) || !super::patterns::field_is_valid(p))
+    }
+
+    /// Whether the entry shows the index's field at `path` to what reads the index itself
+    /// ([`FieldFilter::allows_field`]). OpenSearch Security decides a field of the index by
+    /// its path and every object above it: an include that names an object (`addr`, a nested
+    /// `items`, a field with multi-fields `title`) shows everything under it (`addr.city`,
+    /// `items.name`, `title.kw`) to queries, aggregations, sorts, doc value fields and field
+    /// caps, while `_source` keeps only the paths the list names. Checked on OpenSearch 3.9.0;
+    /// an include of `addr.city` alone doesn't show `addr.zip`. An Elasticsearch role's
+    /// patterns decide both alike.
+    fn shows_field(&self, path: &str) -> bool {
+        if self.raw == privileges::Raw::Prefix {
+            return self.shows(path);
+        }
+        let above = || std::iter::successors(Some(path), |p| p.rfind('.').map(|i| &p[..i]));
+        above().any(|a| self.grant.iter().any(|p| privileges::glob(p, a))) && !self.except.iter().any(|p| above().any(|a| privileges::glob(p, a)))
     }
 }
 
@@ -581,6 +659,17 @@ impl ReadSecurity {
         self.filtered(index) && self.sets().any(|set| !self.granting(set, action, index).1.is_empty())
     }
 
+    /// Whether a restriction of roll's own hides documents of `index` from `action`: an
+    /// alias's filter that bounds the reader ([`ReadSecurity::alias_bounds`]), or a role query
+    /// on a browser key or a key derived from another (their narrowing is roll's). Where the
+    /// Elasticsearch dialect answers a role query's reader with what the shard holds, as
+    /// Elasticsearch does (term vectors' statistics, an `index_filter`), these readers keep
+    /// roll's own stricter answer: Elasticsearch has no such reader to answer as.
+    pub fn own_rule_hides(&self, action: &str, index: &str) -> bool {
+        let own_key = self.0.browser.is_some() || !self.0.eff.also.is_empty();
+        self.alias_bounds(action, index) || (own_key && self.role_queries(action, index))
+    }
+
     /// Whether `action` reads every document of `idx` (`TransportTermsEnumAction.canAccess`):
     /// in each set, an entry without a query, or one whose query rewrites to `match_all` on the
     /// index.
@@ -830,6 +919,31 @@ mod tests {
         let objects = filter(&[&[(&["object.*"], &[])]]);
         assert_eq!(objects.filter_source(src).to_json(), r#"{"object":{"secret":"m","public":"i"}}"#);
         assert!(only.allows("_id") && !only.allows("secret"));
+    }
+
+    /// An OpenSearch include list (checked on OpenSearch 3.9.0): what reads the index sees
+    /// the fields under an object, a nested object or a field the list names; `_source`
+    /// prints only what it names, an object left with nothing as `{}`.
+    #[test]
+    fn an_opensearch_include_shows_what_is_under_it_to_the_index() {
+        let s = |a: &[&str]| a.iter().map(|x| x.to_string()).collect::<Vec<_>>();
+        let os = |grant: &[&str], masks: &[&str]| FieldFilter { sets: vec![vec![FieldEntry { grant: s(grant), except: Vec::new(), raw: privileges::Raw::Whole }]], masks: vec![s(masks)], salt: [0; 16] };
+        let f = os(&["name", "addr", "items", "title"], &[]);
+        for shown in ["name", "addr.city", "addr.geo.lat", "items.name", "title.kw"] {
+            assert!(f.searchable(shown) && f.allows_field(shown), "{shown}");
+        }
+        assert!(!f.searchable("secret") && !f.searchable("address"));
+        assert!(!f.allows("addr.city") && f.allows("addr") && f.allows("name"));
+        let src = crate::json::parse(br#"{"name":"a","secret":"s","addr":{"city":"c"},"items":[{"name":"i"}]}"#).unwrap().unwrap();
+        assert_eq!(f.filter_source(src).to_json(), r#"{"name":"a","addr":{},"items":[{}]}"#);
+        let leaf = os(&["addr.city"], &[]);
+        assert!(leaf.searchable("addr.city") && !leaf.searchable("addr.zip"));
+        // A masked field's sub-field doesn't come back in clear through the include.
+        let masked = os(&["email", "name"], &["email"]);
+        assert!(!masked.searchable("email") && masked.masked("email") && !masked.searchable("email.keyword") && masked.searchable("name"));
+        // An Elasticsearch role's grant is a field's own path.
+        let es = filter(&[&[(&["addr"], &[])]]);
+        assert!(!es.searchable("addr.city") && !es.allows_field("addr.city"));
     }
 
     #[test]

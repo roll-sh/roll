@@ -20,6 +20,16 @@ async fn call_as(c: &Cluster, method: &str, uri: &str, body: &str, auth: Option<
     (r.status, parse(&r.body).ok().flatten().unwrap_or(Value::Null))
 }
 
+/// A request's answer as its status and bytes.
+async fn call_bytes(c: &Cluster, method: &str, uri: &str, body: &str, auth: Option<String>) -> (u16, String) {
+    let mut req = if body.is_empty() { EsRequest::new(method, uri) } else { EsRequest::json(method, uri, body.to_string()) };
+    if let Some(a) = auth {
+        req.headers.push(("Authorization".into(), a));
+    }
+    let r = search_es::handle(c, req).await;
+    (r.status, String::from_utf8_lossy(&r.body).into_owned())
+}
+
 /// As roll's per-index routes call the cluster: the owner narrowed to the index names `scope`.
 async fn call_scoped(c: &Cluster, method: &str, uri: &str, body: &str, scope: &str) -> (u16, Value) {
     let mut req = if body.is_empty() { EsRequest::new(method, uri) } else { EsRequest::json(method, uri, body.to_string()) };
@@ -231,8 +241,8 @@ async fn request_runtime_fields_never_widen_read_security() {
     // reads the indices by name under a role query (document level security).
     let setup = [
         ("PUT", "/shared", r#"{"mappings":{"properties":{"tenant":{"type":"keyword"},"note":{"type":"keyword"},"code":{"type":"keyword"},"peer":{"type":"keyword"},"sug":{"type":"completion"}}}}"#),
-        ("PUT", "/shared/_doc/a?refresh=true", r#"{"tenant":"a","note":"a-only","peer":"k9","body":"quiet harbor","sug":"seal"}"#),
-        ("PUT", "/shared/_doc/b?refresh=true", r#"{"tenant":"b","note":"b-only","code":"k9","body":"quiet harbor pelican","sug":"seabird"}"#),
+        ("PUT", "/shared/_doc/a?refresh=true", r#"{"tenant":"a","note":"a-only","peer":"k9","body":"quiet harbor","sug":"seal","at":"2026-01-01"}"#),
+        ("PUT", "/shared/_doc/b?refresh=true", r#"{"tenant":"b","note":"b-only","code":"k9","body":"quiet harbor pelican","sug":"seabird","at":"2026-02-01"}"#),
         ("PUT", "/fam", r#"{"mappings":{"properties":{"tenant":{"type":"keyword"},"note":{"type":"keyword"},"rel":{"type":"join","relations":{"question":"answer"}}}}}"#),
         ("PUT", "/fam/_doc/q1?refresh=true", r#"{"tenant":"b","note":"b-parent","rel":"question"}"#),
         ("PUT", "/fam/_doc/a1?routing=q1&refresh=true", r#"{"tenant":"a","note":"a-child","rel":{"name":"answer","parent":"q1"}}"#),
@@ -290,14 +300,15 @@ async fn request_runtime_fields_never_widen_read_security() {
         // An explanation, which prints the filters a query runs under.
         ("POST", "/pub-a/_validate/query?explain=true", r#"{"query":{"term":{"note":"x"}}}"#, 400, "tenant:a", false),
         // An `index_filter` only b's document matches: the shard isn't skipped when it is read.
-        ("POST", "/pub-a/_pit?keep_alive=1m", r#"{"index_filter":{"term":{"note":"b-only"}}}"#, 200, r#""skipped":0"#, true),
+        // (A role query's reader is answered as Elasticsearch answers it: below.)
+        ("POST", "/pub-a/_pit?keep_alive=1m", r#"{"index_filter":{"range":{"at":{"gte":"2026-02-01"}}}}"#, 200, r#""skipped":0"#, false),
         // Buckets of the terms no matched document holds.
         ("POST", "/pub-a/_search", r#"{"size":0,"aggs":{"t":{"terms":{"field":"note","min_doc_count":0}}}}"#, 200, "b-only", true),
         // The other side of a join: a's answer's parent is b's, a's question's child is b's.
         ("POST", "/fam-a/_search", r#"{"query":{"has_parent":{"parent_type":"question","query":{"match_all":{}},"inner_hits":{}}}}"#, 200, "b-parent", true),
         ("POST", "/fam-a/_search", r#"{"size":0,"aggs":{"c":{"children":{"type":"answer"},"aggs":{"t":{"top_hits":{}}}}}}"#, 200, "b-child", true),
         // The shard's statistics for a term the caller types.
-        ("POST", "/pub-a/_termvectors", r#"{"doc":{"body":"pelican"},"term_statistics":true}"#, 400, "doc_freq", true),
+        ("POST", "/pub-a/_termvectors", r#"{"doc":{"body":"pelican"},"term_statistics":true}"#, 400, "doc_freq", false),
         // A data stream's alias bounds its backing indices.
         ("POST", "/dsx-a/_search", r#"{"runtime_mappings":{"tenant":{"type":"keyword","script":"emit('a')"}},"query":{"match_all":{}}}"#, 200, "b-only", false),
     ];
@@ -322,23 +333,43 @@ async fn request_runtime_fields_never_widen_read_security() {
     // the role's.
     let (s, v) = call(&c, "POST", "/shared/_validate/query?explain=true", r#"{"query":{"term":{"note":"x"}}}"#, Some("dls")).await;
     assert!(s == 200 && v.to_json().contains("note:x") && !v.to_json().contains("tenant"), "{s} {}", v.to_json());
-    // `index_filter` on field caps and `_terms_enum` says nothing of hidden documents: the
-    // answer is the same whether or not one matches (a reader by name sees the difference).
-    let lists = |prefix: &str| format!(r#"{{"index_filter":{{"prefix":{{"note":{{"value":"{prefix}","rewrite":"top_terms_1"}}}}}}}}"#);
-    let enums = |prefix: &str| format!(r#"{{"field":"note","index_filter":{{"prefix":{{"note":{{"value":"{prefix}","rewrite":"top_terms_1"}}}}}}}}"#);
+    // `index_filter` on field caps and `_terms_enum` says nothing of the documents an alias
+    // hides from the reader it bounds: the answer is the same whether or not one matches (a
+    // reader by name sees the difference: a date range is what a shard's values decide).
+    let lists = |from: &str| format!(r#"{{"index_filter":{{"range":{{"at":{{"gte":"{from}"}}}}}}}}"#);
+    let enums = |from: &str| format!(r#"{{"field":"note","index_filter":{{"range":{{"at":{{"gte":"{from}"}}}}}}}}"#);
     for (api, body) in [("_field_caps?fields=note", &lists as &dyn Fn(&str) -> String), ("_terms_enum", &enums as &dyn Fn(&str) -> String)] {
-        let (hit, miss) = (body("b-"), body("zz"));
+        let (hit, miss) = (body("2026-02-01"), body("2028-01-01"));
         let by_name = (call(&c, "POST", &format!("/pub-a/{api}"), &hit, None).await.1.to_json(), call(&c, "POST", &format!("/pub-a/{api}"), &miss, None).await.1.to_json());
         assert_ne!(by_name.0, by_name.1, "{api}: a reader of the index by name");
         let bounded = [
             ("the role", call(&c, "POST", &format!("/pub-a/{api}"), &hit, Some("pub")).await, call(&c, "POST", &format!("/pub-a/{api}"), &miss, Some("pub")).await),
             ("the per-index route", call_scoped(&c, "POST", &format!("/pub-a/{api}"), &hit, "pub-a").await, call_scoped(&c, "POST", &format!("/pub-a/{api}"), &miss, "pub-a").await),
-            ("a role query", call(&c, "POST", &format!("/shared/{api}"), &hit, Some("dls")).await, call(&c, "POST", &format!("/shared/{api}"), &miss, Some("dls")).await),
         ];
         for (who, (s, with), (_, without)) in bounded {
             assert!(s == 200 && with.to_json() == without.to_json(), "{who}, {api}: {s} {} / {}", with.to_json(), without.to_json());
         }
     }
+    // A role query's reader is answered as Elasticsearch 9.5.5 answers it (the fixture
+    // `security_read_parity`): an `index_filter` is decided on the shard's own bounds, as for
+    // a reader of every document, and on nothing else of the shard; `_terms_enum` reads no
+    // shard; a point in time holds the shard; term vectors print the shard's statistics.
+    let indices = |v: &Value| v.get("indices").map(Value::to_json).unwrap_or_default();
+    for (from, listed) in [("2026-02-01", r#"["shared"]"#), ("2028-01-01", "[]")] {
+        let (s, v) = call(&c, "POST", "/shared/_field_caps?fields=note", &lists(from), Some("dls")).await;
+        assert!(s == 200 && indices(&v) == listed, "a role query, field caps from {from}: {s} {}", v.to_json());
+        let (s, v) = call(&c, "POST", "/shared/_terms_enum", &enums(from), Some("dls")).await;
+        assert!(s == 200 && v.get("terms").map(Value::to_json).as_deref() == Some("[]"), "a role query, _terms_enum from {from}: {s} {}", v.to_json());
+    }
+    // What a shard's values never decide answers the same whatever the hidden documents hold.
+    for filter in [r#"{"term":{"note":"b-only"}}"#, r#"{"term":{"note":"zz"}}"#, r#"{"prefix":{"note":"b-"}}"#, r#"{"exists":{"field":"code"}}"#, r#"{"range":{"note":{"gte":"b"}}}"#] {
+        let (s, v) = call(&c, "POST", "/shared/_field_caps?fields=note", &format!(r#"{{"index_filter":{filter}}}"#), Some("dls")).await;
+        assert!(s == 200 && indices(&v) == r#"["shared"]"#, "a role query, field caps on {filter}: {s} {}", v.to_json());
+        let (s, v) = call(&c, "POST", "/shared/_pit?keep_alive=1m", &format!(r#"{{"index_filter":{filter}}}"#), Some("dls")).await;
+        assert!(s == 200 && v.to_json().contains(r#""skipped":0"#), "a role query, a point in time on {filter}: {s} {}", v.to_json());
+    }
+    let (s, v) = call(&c, "POST", "/shared/_termvectors", r#"{"doc":{"body":"pelican"},"term_statistics":true}"#, Some("dls")).await;
+    assert!(s == 200 && v.to_json().contains(r#""doc_freq":1"#), "a role query, term vectors: {s} {}", v.to_json());
     // `_cat/count` counts as a search does: what the alias shows, what the reader may read.
     let counts = [
         ("a reader by name", call(&c, "GET", "/_cat/count/shared?format=json", "", None).await, "2"),
@@ -1288,7 +1319,10 @@ async fn split_role_entries_restrict_each_action_by_the_entries_granting_it() {
 
 /// A search on a point in time reads under its reader's role as it is now, as Elasticsearch's
 /// do: a role query or field restriction added after the point in time opened applies to its
-/// next search, and a role that lost the index can't search it.
+/// next search, and a role that lost the index can't search it. Whoever holds its id searches
+/// it, under their own role (neither reference keeps an owner for one; the fixtures
+/// `security_read_parity` and `os_security_read_parity`), roll's per-index route within its
+/// scope too, and closing it stays its opener's.
 #[tokio::test]
 async fn a_point_in_time_reads_under_its_readers_current_role() {
     let c = Cluster::in_memory("pit-rs").await;
@@ -1303,9 +1337,28 @@ async fn a_point_in_time_reads_under_its_readers_current_role() {
     }
     let (s, v) = call(&c, "POST", "/p/_pit?keep_alive=1h", "", Some("r")).await;
     assert_eq!(s, 200, "{}", v.to_json());
-    let search = format!(r#"{{"pit":{{"id":"{}","keep_alive":"1h"}}}}"#, v.get("id").and_then(Value::as_str).unwrap());
+    let id = v.get("id").and_then(Value::as_str).unwrap().to_string();
+    let search = format!(r#"{{"pit":{{"id":"{id}","keep_alive":"1h"}}}}"#);
     let (s, v) = call(&c, "POST", "/_search", &search, Some("r")).await;
     assert_eq!((s, hits(&v)), (200, 2), "{}", v.to_json());
+    // Another reader, under its own role query and field security.
+    for (m, u, b) in [
+        ("PUT", "/_security/role/blue", r#"{"indices":[{"names":["p"],"privileges":["read"],"query":{"term":{"team":"blue"}},"field_security":{"grant":["team"]}}]}"#),
+        ("PUT", "/_security/user/blue", r#"{"password":"blue-password-1","roles":["blue"]}"#),
+    ] {
+        assert!(call(&c, m, u, b, None).await.0 < 300, "{m} {u}");
+    }
+    let (s, v) = call(&c, "POST", "/_search", &search, Some("blue")).await;
+    let text = v.to_json();
+    assert!((s, hits(&v)) == (200, 1) && text.contains(r#""team":"blue""#) && !text.contains("secret-"), "another reader's search: {s} {text}");
+    // roll's per-index route searches it too, when its scope holds the index: the scope is
+    // what each search is authorized on.
+    let (s, v) = call_scoped(&c, "POST", "/_search", &search, "p").await;
+    assert_eq!((s, hits(&v)), (200, 2), "a scoped route's search of it: {}", v.to_json());
+    let (s, v) = call_scoped(&c, "POST", "/_search", &search, "elsewhere").await;
+    assert_eq!(s, 403, "a route scoped to another index: {}", v.to_json());
+    let (s, v) = call(&c, "DELETE", "/_pit", &format!(r#"{{"id":"{id}"}}"#), Some("blue")).await;
+    assert_eq!(s, 404, "closed by another reader: {}", v.to_json());
     let role = r#"{"indices":[{"names":["p"],"privileges":["read"],"query":{"term":{"team":"red"}},"field_security":{"grant":["team"]}}]}"#;
     assert_eq!(call(&c, "PUT", "/_security/role/r", role, None).await.0, 200);
     let (s, v) = call(&c, "POST", "/_search", &search, Some("r")).await;
@@ -1694,10 +1747,10 @@ async fn a_hidden_field_stays_hidden_through_keys_aliases_filters_and_scripts() 
         (
             "PUT",
             "/fr6",
-            r#"{"settings":{"number_of_shards":1},"mappings":{"runtime":{"rt_pub":{"type":"keyword","script":"if (doc['secret'].size() > 0) { emit(doc['secret'].value) }"}},"properties":{"@timestamp":{"type":"date"},"event":{"properties":{"category":{"type":"keyword"}}},"docid":{"type":"keyword"},"tag":{"type":"keyword"},"secret":{"type":"keyword","store":true},"secret_n":{"type":"long"},"flat":{"type":"flattened"},"pub_alias":{"type":"alias","path":"secret"},"pub_n":{"type":"alias","path":"secret_n"}}}}"#,
+            r#"{"settings":{"number_of_shards":1},"mappings":{"runtime":{"rt_pub":{"type":"keyword","script":"if (doc['secret'].size() > 0) { emit(doc['secret'].value) }"}},"properties":{"@timestamp":{"type":"date"},"event":{"properties":{"category":{"type":"keyword"}}},"docid":{"type":"keyword"},"tag":{"type":"keyword"},"secret":{"type":"keyword","store":true},"secret_n":{"type":"long"},"secret_at":{"type":"date"},"flat":{"type":"flattened"},"pub_alias":{"type":"alias","path":"secret"},"pub_n":{"type":"alias","path":"secret_n"}}}}"#,
         ),
-        ("PUT", "/fr6/_doc/1?refresh=true", r#"{"@timestamp":"2026-01-01T00:00:00Z","event":{"category":"process"},"docid":"v1","tag":"t1","secret":"fieldcanary1","secret_n":42424201,"flat":{"k":"fieldcanaryflat","o":"open"}}"#),
-        ("PUT", "/fr6/_doc/2?refresh=true", r#"{"@timestamp":"2026-01-02T00:00:00Z","event":{"category":"process"},"docid":"v2","tag":"t2","secret":"fieldcanary2","secret_n":42424202,"flat":{"k":"other","o":"open"}}"#),
+        ("PUT", "/fr6/_doc/1?refresh=true", r#"{"@timestamp":"2026-01-01T00:00:00Z","event":{"category":"process"},"docid":"v1","tag":"t1","secret":"fieldcanary1","secret_n":42424201,"secret_at":"2026-03-01","flat":{"k":"fieldcanaryflat","o":"open"}}"#),
+        ("PUT", "/fr6/_doc/2?refresh=true", r#"{"@timestamp":"2026-01-02T00:00:00Z","event":{"category":"process"},"docid":"v2","tag":"t2","secret":"fieldcanary2","secret_n":42424202,"secret_at":"2026-03-02","flat":{"k":"other","o":"open"}}"#),
         // An exception on the hidden fields and on one key; an exception on every key.
         ("PUT", "/_security/role/r6x", r#"{"indices":[{"names":["fr6"],"privileges":["read"],"field_security":{"grant":["*"],"except":["secret*","flat.k"]}}]}"#),
         ("PUT", "/_security/role/r6s", r#"{"indices":[{"names":["fr6"],"privileges":["read"],"field_security":{"grant":["*"],"except":["flat.*"]}}]}"#),
@@ -1740,9 +1793,11 @@ async fn a_hidden_field_stays_hidden_through_keys_aliases_filters_and_scripts() 
     assert_eq!(enumerate(r#"{"field":"tag"}"#, X).await, r#"["t1","t2"]"#, "a visible field's terms");
 
     // M2. An index filter on a hidden field answers the same wherever the field's values
-    // end: nothing is rewritten on them. (The operator's answer follows the bounds.)
-    let inside = r#"{"index_filter":{"range":{"secret_n":{"gte":42424202}}}}"#;
-    let past = r#"{"index_filter":{"range":{"secret_n":{"gte":42424203}}}}"#;
+    // end: nothing is rewritten on them. As Elasticsearch 9.5.5 answers: a range on a hidden
+    // date matches no index, one on a hidden number every index. (The operator's answer
+    // follows a date's bounds; a number's decide for nobody.)
+    let inside = r#"{"index_filter":{"range":{"secret_at":{"gte":"2026-03-02"}}}}"#;
+    let past = r#"{"index_filter":{"range":{"secret_at":{"gte":"2026-03-03"}}}}"#;
     let listed = |body: &'static str, user: Option<&'static str>| {
         let c = &c;
         async move {
@@ -1752,9 +1807,12 @@ async fn a_hidden_field_stays_hidden_through_keys_aliases_filters_and_scripts() 
         }
     };
     assert_eq!((listed(inside, None).await, listed(past, None).await), (r#"["fr6"]"#.to_string(), "[]".to_string()), "the operator's index filter");
-    assert_eq!(listed(inside, X).await, listed(past, X).await, "field caps: the same inside and past a hidden field's values");
-    let enum_inside = r#"{"field":"tag","index_filter":{"range":{"secret_n":{"gte":42424202}}}}"#;
-    let enum_past = r#"{"field":"tag","index_filter":{"range":{"secret_n":{"gte":42424203}}}}"#;
+    assert_eq!((listed(inside, X).await, listed(past, X).await), ("[]".to_string(), "[]".to_string()), "field caps: the same inside and past a hidden date's values");
+    for number in [r#"{"index_filter":{"range":{"secret_n":{"gte":42424202}}}}"#, r#"{"index_filter":{"range":{"secret_n":{"gte":42424203}}}}"#] {
+        assert_eq!((listed(number, None).await, listed(number, X).await), (r#"["fr6"]"#.to_string(), r#"["fr6"]"#.to_string()), "field caps on a number: {number}");
+    }
+    let enum_inside = r#"{"field":"tag","index_filter":{"range":{"secret_at":{"gte":"2026-03-02"}}}}"#;
+    let enum_past = r#"{"field":"tag","index_filter":{"range":{"secret_at":{"gte":"2026-03-03"}}}}"#;
     assert_ne!(enumerate(enum_inside, None).await, enumerate(enum_past, None).await, "the operator's terms follow the bounds");
     assert_eq!(enumerate(enum_inside, X).await, enumerate(enum_past, X).await, "_terms_enum: the same inside and past");
 
@@ -2975,4 +3033,542 @@ async fn a_document_write_is_a_bulk_item_where_it_lands() {
             Err(missing) => assert!(s == 403 && reason(&v).starts_with(&format!("no permissions for [{missing}] and User [name={who}, ")), "{who} {uri}: {s} {}", v.to_json()),
         }
     }
+}
+
+/// Where OpenSearch Security 3.9.0 reads past a `dls`, roll's OpenSearch dialect doesn't
+/// (docs/search/compatibility.md, "Stricter than OpenSearch on purpose"). There a `global`
+/// aggregation answers the hidden documents themselves (`global` > `top_hits` prints their
+/// `_source`, `global` > `terms` their values), and a term or a phrase suggester suggests the
+/// words only they hold. Here each stays inside what the reader's `dls` shows.
+#[tokio::test]
+async fn the_opensearch_dialect_stays_inside_dls_where_opensearch_reads_past_it() {
+    let cfg = search_es::ClusterConfig { dialect: search_es::Dialect::OpenSearch, unsealed_secrets: true, ..search_es::ClusterConfig::new("osdls") };
+    let c = Cluster::open(cfg, std::sync::Arc::new(search_es::MemoryStore::new())).await.unwrap();
+    let setup = [
+        ("PUT", "/t", r#"{"mappings":{"properties":{"tenant":{"type":"keyword"},"note":{"type":"keyword"},"body":{"type":"text"}}}}"#),
+        ("PUT", "/t/_doc/a?refresh=true", r#"{"tenant":"a","note":"a-only","body":"quiet harbor"}"#),
+        ("PUT", "/t/_doc/b?refresh=true", r#"{"tenant":"b","note":"b-only","body":"quiet pelican"}"#),
+        ("PUT", "/_plugins/_security/api/roles/osd", r#"{"cluster_permissions":["cluster_composite_ops_ro"],"index_permissions":[{"index_patterns":["t"],"dls":"{\"term\":{\"tenant\":\"a\"}}","allowed_actions":["read"]}]}"#),
+        ("PUT", "/_plugins/_security/api/internalusers/u", r#"{"password":"Osd-pass-1234!"}"#),
+        ("PUT", "/_plugins/_security/api/rolesmapping/osd", r#"{"users":["u"]}"#),
+    ];
+    for (m, u, b) in setup {
+        let (s, v) = call(&c, m, u, b, None).await;
+        assert!(s < 300, "{m} {u}: {s} {}", v.to_json());
+    }
+    let auth = Some(format!("Basic {}", base64::engine::general_purpose::STANDARD.encode("u:Osd-pass-1234!")));
+    let global = r#"{"size":0,"aggs":{"all":{"global":{},"aggs":{"n":{"terms":{"field":"note"}},"top":{"top_hits":{"size":5}}}}}}"#;
+    let term = r#"{"size":0,"suggest":{"t":{"text":"pelicam","term":{"field":"body","suggest_mode":"always"}}}}"#;
+    let phrase = r#"{"size":0,"suggest":{"p":{"text":"quiet pelicam","phrase":{"field":"body"}}}}"#;
+    // The canaries work: a reader of every document gets b's note and b's word.
+    for (what, body, canary) in [("global", global, "b-only"), ("a term suggester", term, "pelican")] {
+        let (s, v) = call(&c, "POST", "/t/_search", body, None).await;
+        assert!(s == 200 && v.to_json().contains(canary), "{what}, a reader of every document: {s} {}", v.to_json());
+    }
+    for (what, body, canary) in [("global", global, "b-only"), ("a term suggester", term, "pelican"), ("a phrase suggester", phrase, "pelican")] {
+        let (s, v) = call_as(&c, "POST", "/t/_search", body, auth.clone()).await;
+        assert!(s < 500 && !v.to_json().contains(canary), "{what}, under dls: {s} {}", v.to_json());
+    }
+    let (s, v) = call_as(&c, "POST", "/t/_search", global, auth).await;
+    assert!(s == 200 && v.to_json().contains("a-only"), "global under dls still answers what the reader sees: {s} {}", v.to_json());
+}
+
+/// A field OpenSearch Security masks answers its hash wherever its value is read, and the
+/// hash is the one `_source` prints: `fields`, doc value fields, a sort, `terms`, `composite`,
+/// a script's `doc[...]`, term vectors and PPL. A multi-field of a masked field is masked
+/// with it (OpenSearch 3.9.0 answers `name.kw` in clear), and so is one an include list shows
+/// through a masked field. No query matches a masked field by its clear value.
+///
+/// The walk: one document whose every masked value holds a canary, read through every
+/// consumer; the canary is in no answer's bytes.
+#[tokio::test]
+async fn a_masked_field_never_answers_its_clear_value() {
+    let cfg = search_es::ClusterConfig { dialect: search_es::Dialect::OpenSearch, unsealed_secrets: true, ..search_es::ClusterConfig::new("osmask") };
+    let c = Cluster::open(cfg, std::sync::Arc::new(search_es::MemoryStore::new())).await.unwrap();
+    const CANARY: &str = "zqxcanary";
+    let masked = r#"["pii","name","tags","email","txt","sha::SHA-512","rx::/[a-z]/::#","meta._secret","num","flag","flat.secret"]"#;
+    let access = r#""allowed_actions":["read","indices:admin/mappings/get","indices:monitor/settings/get"]"#;
+    let cluster_permissions = r#""cluster_permissions":["cluster_composite_ops_ro","cluster:admin/opensearch/ppl","cluster:admin/opensearch/sql"]"#;
+    let setup = [
+        (
+            "PUT",
+            "/m".to_string(),
+            r#"{"settings":{"number_of_shards":1},"mappings":{"properties":{"docid":{"type":"keyword"},"pii":{"type":"keyword","copy_to":"all"},"all":{"type":"text","store":true,"fields":{"kw":{"type":"keyword","store":true}}},"kwn":{"type":"keyword"},"name":{"type":"text","store":true,"fields":{"kw":{"type":"keyword","store":true}}},"meta":{"properties":{"_secret":{"type":"keyword"}}},"num":{"type":"long","store":true},"flag":{"type":"boolean","store":true},"flat":{"type":"flat_object"},"tags":{"type":"keyword"},"email":{"type":"text","fields":{"keyword":{"type":"keyword"}}},"txt":{"type":"text","term_vector":"with_positions_offsets","store":true},"sha":{"type":"keyword"},"rx":{"type":"keyword"},"sugg":{"type":"completion"}}}}"#.to_string(),
+        ),
+        ("PUT", "/m/_doc/1?refresh=true".to_string(), r#"{"docid":"d1","pii":"zqxcanarypii","name":"Zqxcanary Person","tags":["zqxcanarytwo","zqxcanaryone"],"email":"zqxcanary@example.com","txt":"zqxcanary words here","sha":"zqxcanarysha","rx":"zqxcanaryrx","meta":{"_secret":"zqxcanarymeta"},"num":"4242421","flag":"true","flat":{"secret":"zqxcanaryflat","open":"open1"}}"#.to_string()),
+        ("PUT", "/m/_doc/2?refresh=true".to_string(), r#"{"docid":"d2","pii":"zqxcanaryother","name":"Zqxcanary Other","tags":["zqxcanarythree"],"email":"zqxcanary2@example.com","txt":"zqxcanary more words","sha":"zqxcanarysha2","rx":"zqxcanaryry","meta":{"_secret":"zqxcanarymeta2"}}"#.to_string()),
+        ("PUT", "/_plugins/_security/api/roles/mk".to_string(), format!(r#"{{{cluster_permissions},"index_permissions":[{{"index_patterns":["m"],"masked_fields":{masked},{access}}}]}}"#)),
+        // An include list that shows `email.keyword` only through the masked `email`.
+        ("PUT", "/_plugins/_security/api/roles/inc".to_string(), format!(r#"{{{cluster_permissions},"index_permissions":[{{"index_patterns":["m"],"fls":["docid","email"],"masked_fields":["email"],{access}}}]}}"#)),
+        ("PUT", "/_plugins/_security/api/internalusers/mk".to_string(), r#"{"password":"Mask-pass-1234!","opendistro_security_roles":["mk"]}"#.to_string()),
+        ("PUT", "/_plugins/_security/api/internalusers/inc".to_string(), r#"{"password":"Mask-pass-1234!","opendistro_security_roles":["inc"]}"#.to_string()),
+    ];
+    for (m, u, b) in &setup {
+        let (s, v) = call(&c, m, u, b, None).await;
+        assert!(s < 300, "{m} {u}: {s} {}", v.to_json());
+    }
+    let auth = |user: &str| Some(format!("Basic {}", base64::engine::general_purpose::STANDARD.encode(format!("{user}:Mask-pass-1234!"))));
+    let mk = auth("mk");
+    // What `_source` prints is the hash every other reader must answer.
+    let (s, v) = call_as(&c, "POST", "/m/_search", r#"{"size":1,"sort":[{"docid":"asc"}]}"#, mk.clone()).await;
+    assert_eq!(s, 200, "{}", v.to_json());
+    let printed = |v: &Value, field: &str| v.pointer(&["hits", "hits"]).and_then(Value::as_array).and_then(|h| h.first()).and_then(|h| h.pointer(&["_source", field])).cloned().unwrap_or(Value::Null);
+    let hash = |field: &str| printed(&v, field).as_str().map(str::to_string).unwrap_or_default();
+    let (pii, name, email, txt, num) = (hash("pii"), hash("name"), hash("email"), hash("txt"), hash("num"));
+    // A field whose name starts with an underscore under an object is a field like any other.
+    let secret = printed(&v, "meta").get("_secret").and_then(Value::as_str).map(str::to_string).unwrap_or_default();
+    assert!([&pii, &name, &email, &txt, &secret, &num].iter().all(|h| h.len() == 64) && pii != name, "the hashes _source prints: {}", v.to_json());
+    let tags: Vec<String> = printed(&v, "tags").as_array().map(|a| a.iter().filter_map(Value::as_str).map(str::to_string).collect()).unwrap_or_default();
+    assert_eq!(tags.len(), 2, "{}", v.to_json());
+
+    // Every consumer, with what its answer must hold (never the canary).
+    let all = r#"["*"]"#;
+    let s = |q: &str| format!(r#"{{"query":"{q}"}}"#);
+    let walk: Vec<(&str, &str, String, u16, Vec<&String>)> = vec![
+        ("POST", "/m/_search", r#"{"sort":[{"docid":"asc"}]}"#.into(), 200, vec![&pii, &name, &email]),
+        ("GET", "/m/_doc/1", String::new(), 200, vec![&pii]),
+        ("GET", "/m/_source/1", String::new(), 200, vec![&pii]),
+        ("POST", "/m/_mget", r#"{"ids":["1","2"]}"#.into(), 200, vec![&pii]),
+        ("POST", "/m/_search", format!(r#"{{"_source":false,"fields":{all}}}"#), 200, vec![&pii, &name, &email]),
+        ("POST", "/m/_search", r#"{"_source":false,"fields":["pii","name","name.kw","email","email.keyword","tags","txt","sha","rx"]}"#.into(), 200, vec![&pii, &name, &email]),
+        ("POST", "/m/_search", r#"{"_source":false,"docvalue_fields":["pii","name.kw","email.keyword","tags","sha","rx"]}"#.into(), 200, vec![&pii, &name, &email, &tags[0], &tags[1]]),
+        // A `copy_to` target of a masked field holds its clear values under another name.
+        ("POST", "/m/_search", r#"{"_source":false,"docvalue_fields":["all.kw"],"fields":["all","all.kw"],"aggs":{"a":{"terms":{"field":"all.kw"}}},"script_fields":{"a":{"script":"doc.containsKey('all.kw') && doc['all.kw'].size() > 0 ? doc['all.kw'].value : ''"}}}"#.into(), 200, vec![]),
+        ("POST", "/m/_termvectors/1", r#"{"fields":["all","all.kw"]}"#.into(), 200, vec![]),
+        ("POST", "/m/_search", r#"{"_source":false,"stored_fields":["txt","pii"]}"#.into(), 200, vec![]),
+        // A get's stored fields, as a search's: nothing of a masked field (a stored number
+        // or boolean is no value `_source` prints), nor of a stored multi-field or `copy_to`
+        // target of one (the clear value under a name no rule names).
+        ("GET", "/m/_doc/1?stored_fields=name,name.kw,all,all.kw,pii,txt,num,flag", String::new(), 200, vec![]),
+        ("GET", "/m/_doc/1?stored_fields=*", String::new(), 200, vec![]),
+        ("POST", "/m/_mget?stored_fields=name,name.kw,all,all.kw,txt,num,flag", r#"{"ids":["1","2"]}"#.into(), 200, vec![]),
+        ("POST", "/m/_mget", r#"{"docs":[{"_id":"1","stored_fields":["num","flag","name.kw"]}]}"#.into(), 200, vec![]),
+        // One masked field, one hash: an unmapped value in `fields` is the one `_source` prints.
+        ("POST", "/m/_search", r#"{"_source":false,"query":{"term":{"docid":"d1"}},"fields":[{"field":"*","include_unmapped":true}]}"#.into(), 200, vec![&pii, &num]),
+        // A `flat_object` whose key is masked: nothing of it through the field's root.
+        ("POST", "/m/_search", r#"{"size":0,"suggest":{"a":{"text":"zqxcanarzflat","term":{"field":"flat","suggest_mode":"always"}}}}"#.into(), 200, vec![]),
+        ("POST", "/m/_search", r#"{"_source":false,"script_fields":{"a":{"script":"doc.containsKey('flat') && doc['flat'].size() > 0 ? doc['flat'] : 'none'"}}}"#.into(), 200, vec![]),
+        // The same reads through the other ways a search is sent.
+        ("POST", "/m/_msearch", "{}\n{\"sort\":[{\"docid\":\"asc\"}],\"_source\":false,\"docvalue_fields\":[\"pii\"],\"stored_fields\":[\"num\",\"name.kw\"]}\n".into(), 200, vec![&pii]),
+        ("POST", "/m/_search?scroll=1m", r#"{"size":1,"sort":[{"docid":"asc"}],"_source":false,"docvalue_fields":["pii","name.kw"]}"#.into(), 200, vec![&pii, &name]),
+        ("POST", "/m/_search/template", r#"{"source":{"sort":[{"docid":"asc"}],"_source":false,"docvalue_fields":["pii"],"query":{"match_all":{}}},"params":{}}"#.into(), 200, vec![&pii]),
+        ("POST", "/m/_search", r#"{"_source":false,"stored_fields":["name","name.kw","all","all.kw"],"aggs":{"t":{"top_hits":{"_source":false,"stored_fields":["name.kw","all.kw"]}}}}"#.into(), 200, vec![]),
+        // `meta._secret` is its own path, never an internal sub-field of `meta`.
+        ("POST", "/m/_search", r#"{"_source":false,"fields":["meta.*"],"docvalue_fields":["meta._secret"],"sort":[{"meta._secret":"asc"}],"aggs":{"a":{"terms":{"field":"meta._secret"}},"t":{"top_hits":{"size":1,"_source":false,"docvalue_fields":["meta._secret"]}}},"script_fields":{"a":{"script":"doc['meta._secret'].value"}}}"#.into(), 200, vec![&secret]),
+        ("POST", "/m/_termvectors/1", r#"{"fields":["meta._secret"],"term_statistics":true}"#.into(), 200, vec![&secret]),
+        ("POST", "/m/_termvectors", r#"{"doc":{"meta":{"_secret":"zqxcanarymeta"}},"fields":["meta._secret"],"term_statistics":true}"#.into(), 200, vec![]),
+        ("POST", "/m/_search", r#"{"_source":false,"collapse":{"field":"meta._secret"}}"#.into(), 400, vec![]),
+        ("POST", "/m/_search", r#"{"size":0,"suggest":{"s":{"text":"zqxcanarxmeta","term":{"field":"meta._secret","suggest_mode":"always"}}}}"#.into(), 200, vec![]),
+        ("POST", "/_plugins/_ppl", s("source=m | sort docid | fields meta._secret"), 200, vec![&secret]),
+        ("POST", "/m/_search", r#"{"_source":false,"sort":[{"pii":"asc"}]}"#.into(), 200, vec![&pii]),
+        ("POST", "/m/_search", r#"{"_source":false,"sort":[{"name.kw":"desc"},{"email.keyword":"asc"},{"tags":"asc"}]}"#.into(), 200, vec![&name, &email]),
+        ("POST", "/m/_search", r#"{"_source":false,"sort":[{"name":"asc"}]}"#.into(), 400, vec![]),
+        ("POST", "/m/_search", r#"{"_source":false,"collapse":{"field":"pii"}}"#.into(), 400, vec![]),
+        ("POST", "/m/_search", r#"{"_source":false,"collapse":{"field":"name.kw"}}"#.into(), 400, vec![]),
+        ("POST", "/m/_search", r#"{"size":0,"aggs":{"p":{"terms":{"field":"pii"}},"n":{"terms":{"field":"name.kw"}},"e":{"terms":{"field":"email.keyword"}},"t":{"terms":{"field":"tags"}},"x":{"terms":{"field":"txt"}}}}"#.into(), 200, vec![&pii, &name, &email, &tags[0], &tags[1]]),
+        ("POST", "/m/_search", r#"{"size":0,"aggs":{"c":{"composite":{"sources":[{"p":{"terms":{"field":"pii"}}},{"n":{"terms":{"field":"name.kw"}}}]}}}}"#.into(), 200, vec![&pii, &name]),
+        ("POST", "/m/_search", r#"{"size":0,"aggs":{"c":{"cardinality":{"field":"pii"}},"r":{"rare_terms":{"field":"pii"}},"s":{"significant_terms":{"field":"pii","min_doc_count":1}},"st":{"significant_text":{"field":"txt","min_doc_count":1}},"m":{"multi_terms":{"terms":[{"field":"pii"},{"field":"name.kw"}]}},"top":{"top_hits":{"size":2,"sort":[{"pii":"asc"}]}}}}"#.into(), 200, vec![&pii]),
+        ("POST", "/m/_search", r#"{"size":0,"aggs":{"t":{"terms":{"script":"doc['pii'].value"}},"u":{"terms":{"script":"doc['name.kw'].value"}}}}"#.into(), 200, vec![&pii, &name]),
+        ("POST", "/m/_search", r#"{"_source":false,"script_fields":{"a":{"script":"doc['pii'].value"},"b":{"script":"doc['name.kw'].value"},"c":{"script":"doc['email.keyword'].value"},"d":{"script":"doc['tags']"},"e":{"script":"params._source"}}}"#.into(), 200, vec![&pii, &name, &email, &tags[0]]),
+        ("POST", "/m/_search", r#"{"_source":false,"script_fields":{"a":{"script":"doc['txt'].size() == 0 ? '' : doc['txt'].value"}}}"#.into(), 200, vec![]),
+        ("POST", "/m/_search", r#"{"_source":false,"script_fields":{"a":{"script":"doc['name'].size() == 0 ? '' : doc['name'].value"}}}"#.into(), 200, vec![]),
+        ("POST", "/m/_search", r#"{"_source":false,"sort":{"_script":{"type":"string","script":"doc['pii'].value"}}}"#.into(), 200, vec![&pii]),
+        ("POST", "/m/_search", r#"{"_source":false,"query":{"term":{"docid":"d1"}},"highlight":{"require_field_match":false,"fields":{"txt":{},"name":{},"pii":{},"email":{},"*":{}},"highlight_query":{"query_string":{"query":"zqxcanary* OR words"}}}}"#.into(), 200, vec![]),
+        ("POST", "/m/_search", r#"{"size":0,"suggest":{"a":{"text":"zqxcanarx wordz","term":{"field":"txt","suggest_mode":"always"}},"b":{"text":"zqxcanarxpii","term":{"field":"pii","suggest_mode":"always"}},"c":{"text":"zqxcanarx wordz","phrase":{"field":"txt"}},"d":{"text":"zqxcanarx","term":{"field":"name.kw","suggest_mode":"always"}}}}"#.into(), 200, vec![]),
+        ("POST", "/m/_termvectors/1", r#"{"fields":["pii","name","name.kw","tags","email","email.keyword","txt","sha","rx"],"term_statistics":true}"#.into(), 200, vec![&pii, &name, &email]),
+        ("POST", "/m/_termvectors/1", r#"{"fields":["*"],"term_statistics":true,"field_statistics":true}"#.into(), 200, vec![&pii]),
+        ("GET", "/m/_termvectors/1", String::new(), 200, vec![]),
+        ("POST", "/m/_mtermvectors", r#"{"docs":[{"_id":"1","fields":["txt","pii"]},{"_id":"2"}]}"#.into(), 200, vec![&pii]),
+        ("POST", "/m/_explain/1", r#"{"query":{"match_all":{}}}"#.into(), 200, vec![]),
+        ("GET", "/m/_field_caps?fields=*", String::new(), 200, vec![]),
+        ("POST", "/_plugins/_ppl", s("source=m | sort docid | fields pii, name, email, tags, txt"), 200, vec![&pii, &name, &email]),
+        ("POST", "/_plugins/_ppl", s("source=m | stats count() by pii, name"), 200, vec![&pii, &name]),
+        ("POST", "/_plugins/_ppl", s("source=m | sort pii | fields docid, pii | head 2"), 200, vec![&pii]),
+        ("POST", "/_plugins/_ppl", s("source=m | top pii"), 200, vec![&pii]),
+        ("POST", "/_plugins/_ppl", s("source=m | dedup name | fields name"), 200, vec![]),
+    ];
+    // Every row is run and every failure reported: a row that stopped answering (a 400 where
+    // it read the hash, a 200 where the field was refused) is a failure too.
+    let mut failures: Vec<String> = Vec::new();
+    for (m, u, body, status, holds) in &walk {
+        let (s, text) = call_bytes(&c, m, u, body, mk.clone()).await;
+        if text.to_lowercase().contains(CANARY) || text.contains("4242421") {
+            failures.push(format!("{m} {u} {body} answered a clear value: {s} {text}"));
+        } else if s != *status {
+            failures.push(format!("{m} {u} {body} answered {s}, not {status}: {text}"));
+        }
+        for h in holds.iter().filter(|h| !text.contains(h.as_str())) {
+            failures.push(format!("{m} {u} {body} doesn't answer the hash _source prints ({h}): {s} {text}"));
+        }
+    }
+    assert!(failures.is_empty(), "{} rows:\n{}", failures.len(), failures.join("\n"));
+    // No query matches a masked field, or a multi-field of one, by its clear value: a match
+    // would say what the hash hides.
+    let hits_of = |v: &Value| v.pointer(&["hits", "total", "value"]).and_then(Value::as_i64);
+    for q in [
+        r#"{"term":{"pii":"zqxcanarypii"}}"#,
+        r#"{"prefix":{"pii":"zqx"}}"#,
+        r#"{"wildcard":{"pii":"zqx*"}}"#,
+        r#"{"range":{"pii":{"gte":"z"}}}"#,
+        r#"{"exists":{"field":"pii"}}"#,
+        r#"{"term":{"name.kw":"Zqxcanary Person"}}"#,
+        r#"{"prefix":{"name.kw":"Zqx"}}"#,
+        r#"{"term":{"email.keyword":"zqxcanary@example.com"}}"#,
+        r#"{"prefix":{"email.keyword":"zqx"}}"#,
+        r#"{"match":{"name":"zqxcanary"}}"#,
+        r#"{"match":{"email":"zqxcanary"}}"#,
+        r#"{"match":{"txt":"zqxcanary"}}"#,
+        r#"{"term":{"tags":"zqxcanaryone"}}"#,
+        r#"{"match":{"all":"zqxcanarypii"}}"#,
+        r#"{"term":{"all.kw":"zqxcanarypii"}}"#,
+        r#"{"prefix":{"all.kw":"zqx"}}"#,
+        r#"{"exists":{"field":"all"}}"#,
+        r#"{"term":{"meta._secret":"zqxcanarymeta"}}"#,
+        r#"{"prefix":{"meta._secret":"zqx"}}"#,
+        r#"{"exists":{"field":"meta._secret"}}"#,
+        r#"{"term":{"flat":"zqxcanaryflat"}}"#,
+        r#"{"prefix":{"flat":"zqx"}}"#,
+        r#"{"term":{"flat.secret":"zqxcanaryflat"}}"#,
+        r#"{"query_string":{"query":"zqxcanary*"}}"#,
+        r#"{"multi_match":{"query":"zqxcanary","fields":["*"]}}"#,
+        r#"{"simple_query_string":{"query":"zqxcanary*"}}"#,
+        r#"{"script":{"script":"doc['pii'].size() > 0 && doc['pii'].value == 'zqxcanarypii'"}}"#,
+        r#"{"script":{"script":"doc['name.kw'].size() > 0 && doc['name.kw'].value == 'Zqxcanary Person'"}}"#,
+    ] {
+        let (s, v) = call_as(&c, "POST", "/m/_search", &format!(r#"{{"size":0,"query":{q}}}"#), mk.clone()).await;
+        assert!(s == 200 && hits_of(&v) == Some(0), "{q} matched a masked field by its clear value: {s} {}", v.to_json());
+    }
+    // Nor by its hash, nor `exists`, as on OpenSearch 3.9.0: the hashed values are for what
+    // reads a value, never for a query. With a `derived` field in the request (queries look
+    // the search's computed fields up then) the same, whatever the derived field is named.
+    let derived = r#""derived":{"dv":{"type":"keyword","script":{"source":"emit('dv')"}}}"#;
+    for q in [format!(r#"{{"term":{{"pii":"{pii}"}}}}"#), format!(r#"{{"prefix":{{"pii":"{}"}}}}"#, &pii[..6]), r#"{"wildcard":{"pii":"*"}}"#.to_string(), r#"{"exists":{"field":"pii"}}"#.to_string(), r#"{"exists":{"field":"name.kw"}}"#.to_string(), r#"{"term":{"pii":"zqxcanarypii"}}"#.to_string()] {
+        for body in [format!(r#"{{"size":0,"query":{q}}}"#), format!(r#"{{"size":0,{derived},"query":{q}}}"#)] {
+            let (s, v) = call_as(&c, "POST", "/m/_search", &body, mk.clone()).await;
+            assert!(s == 200 && hits_of(&v) == Some(0), "{body} matched a masked field: {s} {}", v.to_json());
+        }
+    }
+    let (s, v) = call_as(&c, "POST", "/m/_search", &format!(r#"{{"size":0,{derived},"query":{{"term":{{"dv":"dv"}}}}}}"#), mk.clone()).await;
+    assert!(s == 200 && hits_of(&v) == Some(2), "the request's own derived field is still searched: {s} {}", v.to_json());
+    // A derived field that reads a masked field, or takes its name, reads the hash.
+    let reads = r#"{"_source":false,"derived":{"dv":{"type":"keyword","script":{"source":"emit(doc['pii'].value)"}},"name":{"type":"keyword","script":{"source":"emit(params._source.name)"}}},"fields":["dv","name"],"aggs":{"a":{"terms":{"field":"dv"}},"b":{"terms":{"field":"name"}}}}"#;
+    let (s, text) = call_bytes(&c, "POST", "/m/_search", reads, mk.clone()).await;
+    assert!(s == 200 && !text.to_lowercase().contains(CANARY) && text.contains(&pii) && text.contains(&name), "derived fields over masked ones: {s} {text}");
+    for q in ["source=m | where pii = 'zqxcanarypii' | fields docid", "source=m | where like(pii, 'zqx%') | fields docid"] {
+        let (s, v) = call_as(&c, "POST", "/_plugins/_ppl", &format!(r#"{{"query":"{q}"}}"#), mk.clone()).await;
+        assert!(s == 200 && v.get("total").and_then(Value::as_i64) == Some(0), "{q}: {s} {}", v.to_json());
+    }
+    // A scroll's next page and a point in time's search read as any search does.
+    let (s, v) = call_as(&c, "POST", "/m/_search?scroll=1m", r#"{"size":1,"sort":[{"docid":"asc"}],"_source":false,"docvalue_fields":["pii"]}"#, mk.clone()).await;
+    assert_eq!(s, 200, "{}", v.to_json());
+    let page = format!(r#"{{"scroll":"1m","scroll_id":"{}"}}"#, v.get("_scroll_id").and_then(Value::as_str).unwrap_or_default());
+    let (s, text) = call_bytes(&c, "POST", "/_search/scroll", &page, mk.clone()).await;
+    assert!(s == 200 && !text.to_lowercase().contains(CANARY) && text.contains(r#""fields":{"pii":[""#), "a scroll's next page: {s} {text}");
+    let (s, v) = call_as(&c, "POST", "/m/_search/point_in_time?keep_alive=1m", "", mk.clone()).await;
+    assert_eq!(s, 200, "{}", v.to_json());
+    let pit = format!(r#"{{"pit":{{"id":"{}"}},"sort":[{{"docid":"asc"}}],"docvalue_fields":["pii","name.kw"]}}"#, v.get("pit_id").and_then(Value::as_str).unwrap_or_default());
+    let (s, text) = call_bytes(&c, "POST", "/_search", &pit, mk.clone()).await;
+    assert!(s == 200 && !text.to_lowercase().contains(CANARY) && text.contains(&pii) && text.contains(&name), "a point in time's search: {s} {text}");
+
+    // A document's values come in the hashes' order, never the clear values' (OpenSearch
+    // 3.9.0 keeps the clear order there): `zqxcanaryone` sorts before `zqxcanarytwo`.
+    let (s, v) = call_as(&c, "POST", "/m/_search", r#"{"_source":false,"query":{"term":{"docid":"d1"}},"docvalue_fields":["tags"]}"#, mk.clone()).await;
+    let printed_tags: Vec<String> = v.pointer(&["hits", "hits"]).and_then(Value::as_array).and_then(|h| h.first()).and_then(|h| h.pointer(&["fields", "tags"])).and_then(Value::as_array).map(|a| a.iter().filter_map(Value::as_str).map(str::to_string).collect()).unwrap_or_default();
+    let mut sorted = tags.clone();
+    sorted.sort();
+    assert!(s == 200 && printed_tags == sorted, "a document's masked values, in the hashes' order: {s} {}", v.to_json());
+
+    // A value `_source` prints as it is (a number in a keyword field) has no masked value
+    // anywhere else: nothing is answered that `_source` doesn't print.
+    assert_eq!(call(&c, "PUT", "/m/_doc/3?refresh=true", r#"{"docid":"d3","kwn":4242}"#, None).await.0, 201);
+    assert_eq!(call(&c, "PUT", "/_plugins/_security/api/roles/mk", &format!(r#"{{{cluster_permissions},"index_permissions":[{{"index_patterns":["m"],"fls":["~sha"],"masked_fields":["kwn","pii","sha"],{access}}}]}}"#), None).await.0, 200);
+    let (s, text) = call_bytes(&c, "POST", "/m/_search", r#"{"query":{"term":{"docid":"d3"}},"docvalue_fields":["kwn"],"fields":["kwn"],"aggs":{"k":{"terms":{"field":"kwn"}}}}"#, mk.clone()).await;
+    assert!(s == 200 && text.contains(r#""kwn":4242"#) && !text.contains(r#""fields""#) && text.contains(r#""buckets":[]"#), "a number in a masked keyword: {s} {text}");
+    // A field that field security hides stays hidden when a mask names it too: mapped, with
+    // no value, as any hidden field is.
+    let (s, text) = call_bytes(&c, "POST", "/m/_search", r#"{"_source":false,"sort":[{"sha":"asc"}],"docvalue_fields":["sha"]}"#, mk.clone()).await;
+    assert!(s == 200 && !text.contains(r#""fields""#) && !text.to_lowercase().contains(CANARY), "a field both hidden and masked: {s} {text}");
+
+    // An include list that shows `email.keyword` only through the masked `email`.
+    let inc = auth("inc");
+    for (m, u, body, holds) in [
+        ("POST", "/m/_search", r#"{"sort":[{"docid":"asc"}]}"#, true),
+        ("POST", "/m/_search", r#"{"_source":false,"docvalue_fields":["email.keyword"],"fields":["email","email.keyword"],"sort":[{"email.keyword":"asc"}]}"#, true),
+        ("POST", "/m/_search", r#"{"size":0,"aggs":{"e":{"terms":{"field":"email.keyword"}}}}"#, true),
+        ("POST", "/m/_search", r#"{"_source":false,"script_fields":{"a":{"script":"doc['email.keyword'].size() == 0 ? '' : doc['email.keyword'].value"}}}"#, true),
+        ("POST", "/m/_termvectors/1", r#"{"fields":["email","email.keyword"]}"#, true),
+        ("GET", "/m/_field_caps?fields=*", "", false),
+    ] {
+        let (s, text) = call_bytes(&c, m, u, body, inc.clone()).await;
+        assert!(s == 200 && !text.to_lowercase().contains(CANARY), "include list, {m} {u} {body} answered a clear value: {s} {text}");
+        assert!(!holds || text.contains(&email), "include list, {m} {u} {body} doesn't answer the hash: {s} {text}");
+    }
+    let (s, v) = call_as(&c, "POST", "/m/_search", r#"{"size":0,"query":{"prefix":{"email.keyword":"zqx"}}}"#, inc).await;
+    assert!(s == 200 && hits_of(&v) == Some(0), "include list, a query on the multi-field: {s} {}", v.to_json());
+}
+
+/// What a row of [`a_field_is_judged_by_its_own_path_whatever_its_name`] must not answer a
+/// reader the field is hidden from.
+enum Kept {
+    /// These bytes, anywhere in the answer. A reader of everything gets them.
+    Out(&'static str),
+    /// A hit. A reader of everything gets one.
+    NoHits,
+}
+
+/// Every consumer of a field, asked for `meta._secret` (values `mcanary1`..`mcanary3`):
+/// method, path, body, and what a reader it is hidden from must not get.
+fn own_path_rows(dialect: search_es::Dialect) -> Vec<(&'static str, &'static str, &'static str, Kept)> {
+    use Kept::*;
+    let mut rows = vec![
+        ("POST", "/p/_search", r#"{"query":{"match_all":{}}}"#, Out("mcanary")),
+        ("POST", "/p/_search", r#"{"size":0,"aggs":{"a":{"terms":{"field":"meta._secret"}}}}"#, Out("mcanary")),
+        ("POST", "/p/_search", r#"{"_source":false,"query":{"term":{"meta._secret":"mcanary1"}}}"#, NoHits),
+        ("POST", "/p/_search", r#"{"_source":false,"query":{"prefix":{"meta._secret":"mcan"}}}"#, NoHits),
+        ("POST", "/p/_search", r#"{"_source":false,"query":{"exists":{"field":"meta._secret"}}}"#, NoHits),
+        ("POST", "/p/_search", r#"{"_source":false,"query":{"query_string":{"query":"*canary1","fields":["meta.*"]}}}"#, NoHits),
+        ("POST", "/p/_count", r#"{"query":{"wildcard":{"meta._secret":"*canary*"}}}"#, Out(r#""count":3"#)),
+        ("POST", "/p/_search", r#"{"_source":false,"script_fields":{"a":{"script":"doc['meta._secret'].size() == 0 ? 'none' : doc['meta._secret'].value"}}}"#, Out("mcanary")),
+        ("POST", "/p/_search", r#"{"_source":false,"sort":[{"meta._secret":"asc"}]}"#, Out("mcanary")),
+        ("POST", "/p/_search", r#"{"_source":false,"fields":["meta.*"],"docvalue_fields":["meta._secret"]}"#, Out("mcanary")),
+        ("POST", "/p/_search", r#"{"size":0,"aggs":{"t":{"top_hits":{"size":3,"_source":false,"docvalue_fields":["meta._secret"]}}}}"#, Out("mcanary")),
+        ("POST", "/p/_search", r#"{"_source":false,"collapse":{"field":"meta._secret"}}"#, Out("mcanary")),
+        ("POST", "/p/_search", r#"{"_source":false,"highlight":{"fields":{"meta._secret":{"highlight_query":{"wildcard":{"meta._secret":"*canary*"}}}}}}"#, Out("mcanary")),
+        ("POST", "/p/_search", r#"{"size":0,"suggest":{"s":{"text":"mcanarx1","term":{"field":"meta._secret","suggest_mode":"always"}}}}"#, Out("mcanary")),
+        ("POST", "/p/_termvectors/1", r#"{"fields":["meta._secret"],"term_statistics":true}"#, Out("mcanary")),
+        // A guess, checked against the index's statistics.
+        ("POST", "/p/_termvectors", r#"{"doc":{"meta":{"_secret":"mcanary1"}},"fields":["meta._secret"],"term_statistics":true}"#, Out("doc_freq")),
+        ("GET", "/p/_doc/1", "", Out("mcanary")),
+        // A hidden stored field through its alias, by a get and a multi get: an alias is hidden
+        // with its target, whatever its own name.
+        ("GET", "/p/_doc/1?stored_fields=al,hid", "", Out("mcanaryhid")),
+        ("GET", "/p/_doc/1?stored_fields=*", "", Out("mcanaryhid")),
+        ("POST", "/p/_mget?stored_fields=al", r#"{"ids":["1"]}"#, Out("mcanaryhid")),
+        // An internal sub-field has no path of its own: it goes with its field (`title`).
+        ("POST", "/p/_search", r#"{"_source":false,"query":{"term":{"title._index_prefix":"tca"}}}"#, NoHits),
+    ];
+    if dialect == search_es::Dialect::OpenSearch {
+        rows.push(("POST", "/p/_search", r#"{"_source":false,"derived":{"d":{"type":"keyword","script":{"source":"emit(doc['meta._secret'].size() == 0 ? 'none' : doc['meta._secret'].value)"}}},"fields":["d"]}"#, Out("mcanary")));
+        rows.push(("POST", "/_plugins/_ppl", r#"{"query":"source=p | where meta._secret = 'mcanary1' | fields vis"}"#, Out("v1")));
+    } else {
+        rows.push(("POST", "/_query", r#"{"query":"FROM p | STATS c = COUNT(*) BY meta._secret"}"#, Out("mcanary")));
+        rows.push(("POST", "/_sql?format=json", r#"{"query":"SELECT vis FROM p WHERE \"meta._secret\" = 'mcanary1'"}"#, Out("v1")));
+        rows.push(("POST", "/p/_eql/search", r#"{"query":"any where meta._secret == \"mcanary1\"","timestamp_field":"ts"}"#, Out("v1")));
+    }
+    rows
+}
+
+/// A rule about a field is asked of the field's own path, whatever the path looks like:
+/// `meta._secret` under an object is `meta._secret`, never `meta` with an internal sub-field
+/// (the mistake hid nothing of it from anything that reads the index: aggregations, queries,
+/// scripts, sorts, doc values, highlights, suggesters, term vectors). Only a leaf field's real
+/// internal sub-fields (`title._index_prefix`) go with their field. Every consumer is walked
+/// for a role that excludes the field on both dialects and for one that masks it on
+/// OpenSearch's; each row is first shown to answer a reader of everything.
+#[tokio::test]
+async fn a_field_is_judged_by_its_own_path_whatever_its_name() {
+    let es = Cluster::in_memory("ownpath").await;
+    let cfg = search_es::ClusterConfig { dialect: search_es::Dialect::OpenSearch, unsealed_secrets: true, ..search_es::ClusterConfig::new("ownpathos") };
+    let os = Cluster::open(cfg, std::sync::Arc::new(search_es::MemoryStore::new())).await.unwrap();
+    let mapping = r#"{"mappings":{"properties":{"meta":{"properties":{"_secret":{"type":"keyword"},"plain":{"type":"keyword"}}},"title":{"type":"text","index_prefixes":{}},"vis":{"type":"keyword"},"ts":{"type":"date"},"hid":{"type":"keyword","store":true},"al":{"type":"alias","path":"hid"}}}}"#;
+    let mut failures: Vec<String> = Vec::new();
+    for (c, dialect) in [(&es, search_es::Dialect::Elasticsearch), (&os, search_es::Dialect::OpenSearch)] {
+        let (s, v) = call(c, "PUT", "/p", mapping, None).await;
+        assert!(s < 300, "{dialect:?} mapping: {s} {}", v.to_json());
+        for i in 1..=3 {
+            let doc = format!(r#"{{"meta":{{"_secret":"mcanary{i}","plain":"p{i}"}},"title":"tcanary harbor","vis":"v{i}","ts":"2026-01-0{i}T00:00:00Z","hid":"mcanaryhid{i}"}}"#);
+            assert!(call(c, "PUT", &format!("/p/_doc/{i}?refresh=true"), &doc, None).await.0 < 300);
+        }
+        let readers: Vec<(&str, Option<String>)> = if dialect == search_es::Dialect::Elasticsearch {
+            let role = r#"{"indices":[{"names":["p"],"privileges":["read"],"field_security":{"grant":["*"],"except":["meta._secret","title","hid"]}}]}"#;
+            assert_eq!(call(c, "PUT", "/_security/role/fl", role, None).await.0, 200);
+            assert_eq!(call(c, "PUT", "/_security/user/fl", r#"{"password":"fl-password-1","roles":["fl"]}"#, None).await.0, 200);
+            vec![("excluded", Some(basic("fl")))]
+        } else {
+            for (m, u, b) in [
+                ("PUT", "/_plugins/_security/api/roles/fl", r#"{"cluster_permissions":["cluster_composite_ops_ro"],"index_permissions":[{"index_patterns":["p"],"fls":["~meta._secret","~title","~hid"],"allowed_actions":["read"]}]}"#),
+                ("PUT", "/_plugins/_security/api/roles/mk", r#"{"cluster_permissions":["cluster_composite_ops_ro"],"index_permissions":[{"index_patterns":["p"],"fls":["~title","~hid"],"masked_fields":["meta._secret"],"allowed_actions":["read"]}]}"#),
+                ("PUT", "/_plugins/_security/api/internalusers/fl", r#"{"password":"Own-path-1234!"}"#),
+                ("PUT", "/_plugins/_security/api/internalusers/mk", r#"{"password":"Own-path-1234!"}"#),
+                ("PUT", "/_plugins/_security/api/rolesmapping/fl", r#"{"users":["fl"]}"#),
+                ("PUT", "/_plugins/_security/api/rolesmapping/mk", r#"{"users":["mk"]}"#),
+            ] {
+                let (s, v) = call(c, m, u, b, None).await;
+                assert!(s < 300, "{m} {u}: {s} {}", v.to_json());
+            }
+            let auth = |u: &str| Some(format!("Basic {}", base64::engine::general_purpose::STANDARD.encode(format!("{u}:Own-path-1234!"))));
+            vec![("excluded", auth("fl")), ("masked", auth("mk"))]
+        };
+        for (m, uri, body, kept) in own_path_rows(dialect) {
+            // The row has teeth: a reader of everything gets what the others must not.
+            let (s, v) = call_bytes(c, m, uri, body, None).await;
+            let teeth = match &kept {
+                Kept::Out(bytes) => v.contains(bytes),
+                Kept::NoHits => !v.contains(r#""hits":[]"#),
+            };
+            if s != 200 || !teeth {
+                failures.push(format!("{dialect:?}, a reader of everything, {m} {uri} {body}: {s} {v}"));
+            }
+            for (who, auth) in &readers {
+                let (s, v) = call_bytes(c, m, uri, body, auth.clone()).await;
+                let leaks = match &kept {
+                    Kept::Out(bytes) => v.contains(bytes),
+                    Kept::NoHits => s == 200 && !v.contains(r#""hits":[]"#),
+                };
+                // Answered or refused, never a failure of the node, and never the value.
+                if s >= 500 || leaks {
+                    failures.push(format!("{dialect:?}, {who}, {m} {uri} {body}: {s} {v}"));
+                }
+            }
+        }
+        // What masks the field prints its hash in `_source`, the one value it has anywhere.
+        if let Some((_, auth)) = readers.iter().find(|(w, _)| *w == "masked") {
+            let (s, v) = call_bytes(c, "GET", "/p/_doc/1", "", auth.clone()).await;
+            let hash = search_es::xpack::security::opensearch::mask("meta._secret", &search_es::xpack::security::opensearch::masking_salt(c), "mcanary1");
+            assert!(s == 200 && v.contains(&hash), "the masked reader's _source: {s} {v}");
+        }
+    }
+    assert!(failures.is_empty(), "{} rows:\n{}", failures.len(), failures.join("\n"));
+}
+
+/// A masking rule roll can't run never leaves a value as stored. OpenSearch Security's rules
+/// are Java patterns; roll runs the `regex` crate's, which has no look-around and no
+/// backreferences, and "all but the last four" is usually written with a lookahead. The role
+/// API refuses such a rule and says why, and one stored before it did (or put in the state
+/// some other way) hashes the value as a plain mask does.
+#[tokio::test]
+async fn a_masking_rule_that_cannot_be_run_never_answers_the_value() {
+    let cfg = search_es::ClusterConfig { dialect: search_es::Dialect::OpenSearch, unsealed_secrets: true, ..search_es::ClusterConfig::new("maskrule") };
+    let c = Cluster::open(cfg, std::sync::Arc::new(search_es::MemoryStore::new())).await.unwrap();
+    let role = |rule: &str| format!(r#"{{"cluster_permissions":["cluster_composite_ops_ro"],"index_permissions":[{{"index_patterns":["s"],"masked_fields":["{rule}"],"allowed_actions":["read"]}}]}}"#);
+    for (m, u, b) in [
+        ("PUT", "/s", r#"{"mappings":{"properties":{"pii":{"type":"keyword"}}}}"#.to_string()),
+        ("PUT", "/s/_doc/1?refresh=true", r#"{"pii":"acanary-1234"}"#.to_string()),
+        ("PUT", "/_plugins/_security/api/roles/old", role("pii::/x/::y")),
+        ("PUT", "/_plugins/_security/api/internalusers/u", r#"{"password":"Mask-rule-1234!"}"#.to_string()),
+        ("PUT", "/_plugins/_security/api/rolesmapping/old", r#"{"users":["u"]}"#.to_string()),
+    ] {
+        let (s, v) = call(&c, m, u, &b, None).await;
+        assert!(s < 300, "{m} {u}: {s} {}", v.to_json());
+    }
+    // Refused when written, by PUT and by PATCH, naming what isn't supported.
+    for (rule, why) in [(r"pii::/.(?=.{4})/::*", "look-around"), (r"pii::/(a)\\1/::X", "backreferences"), ("pii::/a/::b::/c/", "replacement")] {
+        let (s, v) = call(&c, "PUT", "/_plugins/_security/api/roles/new", &role(rule), None).await;
+        assert!(s == 400 && v.to_json().contains(why), "PUT {rule}: {s} {}", v.to_json());
+    }
+    let patch = r#"[{"op":"add","path":"/new","value":{"index_permissions":[{"index_patterns":["s"],"masked_fields":["pii::/.(?=.{4})/::*"],"allowed_actions":["read"]}]}}]"#;
+    let (s, v) = call(&c, "PATCH", "/_plugins/_security/api/roles", patch, None).await;
+    assert!(s == 400 && v.to_json().contains("look-around"), "PATCH: {s} {}", v.to_json());
+    assert_eq!(call(&c, "GET", "/_plugins/_security/api/roles/new", "", None).await.0, 404);
+    // A role as an earlier build stored it: the same entry with the lookahead rule.
+    let family = search_es::xpack::security::opensearch::Kind::Roles.family();
+    let stored = c.state().metadata.xpack.get(family, "old").expect("the stored role").to_json();
+    assert!(stored.contains("pii::/x/::y"), "{stored}");
+    let old = parse(stored.replace("pii::/x/::y", r"pii::/.(?=.{4})/::*").as_bytes()).unwrap().unwrap();
+    c.update(move |st| search_es::xpack::store::put(st, family, "old", old, 0).map(|_| ())).await.unwrap();
+    let auth = Some(format!("Basic {}", base64::engine::general_purpose::STANDARD.encode("u:Mask-rule-1234!")));
+    let hash = search_es::xpack::security::opensearch::mask("pii", &search_es::xpack::security::opensearch::masking_salt(&c), "acanary-1234");
+    for (m, uri, body) in [("POST", "/s/_search", r#"{"query":{"match_all":{}}}"#), ("GET", "/s/_doc/1", ""), ("POST", "/s/_mget", r#"{"ids":["1"]}"#)] {
+        let (s, v) = call_bytes(&c, m, uri, body, auth.clone()).await;
+        assert!(s == 200 && v.contains(&hash) && !v.contains("acanary"), "{m} {uri}: {s} {v}");
+    }
+}
+
+/// A `flattened` or `flat_object` field's root holds every key's values, whatever the keys
+/// are named: a reader one key is hidden from (field level security, both dialects) or
+/// masked for (OpenSearch Security) doesn't read the root, or the rule would change `_source`
+/// and leave the value to a suggester, a script, a sort, an aggregation and
+/// every query on the root (a match is a guess confirmed). The keys the reader may see are
+/// still read by their own paths. Each row is first shown to answer a reader of everything.
+#[tokio::test]
+async fn a_hidden_key_is_never_read_through_its_fields_root() {
+    use Kept::*;
+    let es = Cluster::in_memory("flatroot").await;
+    let cfg = search_es::ClusterConfig { dialect: search_es::Dialect::OpenSearch, unsealed_secrets: true, ..search_es::ClusterConfig::new("flatrootos") };
+    let os = Cluster::open(cfg, std::sync::Arc::new(search_es::MemoryStore::new())).await.unwrap();
+    let mut failures: Vec<String> = Vec::new();
+    for (c, dialect) in [(&es, search_es::Dialect::Elasticsearch), (&os, search_es::Dialect::OpenSearch)] {
+        let elastic = dialect == search_es::Dialect::Elasticsearch;
+        let mapping = format!(r#"{{"settings":{{"number_of_shards":1}},"mappings":{{"properties":{{"docid":{{"type":"keyword"}},"flat":{{"type":"{}"}}}}}}}}"#, if elastic { "flattened" } else { "flat_object" });
+        let (s, v) = call(c, "PUT", "/fo", &mapping, None).await;
+        assert!(s < 300, "{dialect:?} mapping: {s} {}", v.to_json());
+        for i in 1..=3 {
+            let doc = format!(r#"{{"docid":"d{i}","flat":{{"secret":"zqxcanaryflat{i}","open":"open{i}"}}}}"#);
+            assert!(call(c, "PUT", &format!("/fo/_doc/{i}?refresh=true"), &doc, None).await.0 < 300);
+        }
+        let readers: Vec<(&str, Option<String>)> = if elastic {
+            let role = r#"{"indices":[{"names":["fo"],"privileges":["read"],"field_security":{"grant":["*"],"except":["flat.secret"]}}]}"#;
+            assert_eq!(call(c, "PUT", "/_security/role/fl", role, None).await.0, 200);
+            assert_eq!(call(c, "PUT", "/_security/user/fl", r#"{"password":"fl-password-1","roles":["fl"]}"#, None).await.0, 200);
+            vec![("an excluded key", Some(basic("fl")))]
+        } else {
+            let mut readers = Vec::new();
+            for (name, what, rule) in [
+                ("fl", "an excluded key", r#""fls":["~flat.secret"]"#),
+                ("mk", "a masked key", r#""masked_fields":["flat.secret"]"#),
+                ("mp", "a key masked by a pattern", r#""masked_fields":["flat.s*"]"#),
+            ] {
+                for (m, u, b) in [
+                    ("PUT", format!("/_plugins/_security/api/roles/{name}"), format!(r#"{{"cluster_permissions":["cluster_composite_ops_ro"],"index_permissions":[{{"index_patterns":["fo"],{rule},"allowed_actions":["read"]}}]}}"#)),
+                    ("PUT", format!("/_plugins/_security/api/internalusers/{name}"), r#"{"password":"Flat-root-1234!"}"#.to_string()),
+                    ("PUT", format!("/_plugins/_security/api/rolesmapping/{name}"), format!(r#"{{"users":["{name}"]}}"#)),
+                ] {
+                    let (s, v) = call(c, m, &u, &b, None).await;
+                    assert!(s < 300, "{m} {u}: {s} {}", v.to_json());
+                }
+                readers.push((what, Some(format!("Basic {}", base64::engine::general_purpose::STANDARD.encode(format!("{name}:Flat-root-1234!"))))));
+            }
+            readers
+        };
+        let query = |q: &str| format!(r#"{{"_source":false,"query":{q}}}"#);
+        let mut rows: Vec<(&str, &str, String, Kept)> = vec![
+            ("POST", "/fo/_search", r#"{"query":{"match_all":{}}}"#.into(), Out("zqxcanaryflat")),
+            ("POST", "/fo/_search", r#"{"size":0,"suggest":{"a":{"text":"zqxcanaryflax1","term":{"field":"flat","suggest_mode":"always"}}}}"#.into(), Out("zqxcanaryflat")),
+            ("POST", "/fo/_search", r#"{"_source":false,"script_fields":{"a":{"script":"doc.containsKey('flat') && doc['flat'].size() > 0 ? doc['flat'] : 'none'"}}}"#.into(), Out("zqxcanaryflat")),
+            ("POST", "/fo/_search", r#"{"_source":false,"sort":{"_script":{"type":"string","script":"doc.containsKey('flat') && doc['flat'].size() > 1 ? doc['flat'][1] : 'none'"}}}"#.into(), Out("zqxcanaryflat")),
+            ("POST", "/fo/_search", query(r#"{"term":{"flat":"zqxcanaryflat1"}}"#), NoHits),
+            ("POST", "/fo/_search", query(r#"{"prefix":{"flat":"zqx"}}"#), NoHits),
+            ("POST", "/fo/_search", query(r#"{"wildcard":{"flat":"zqx*"}}"#), NoHits),
+            ("POST", "/fo/_search", query(r#"{"match":{"flat":"zqxcanaryflat1"}}"#), NoHits),
+            ("POST", "/fo/_search", query(r#"{"range":{"flat":{"gte":"zqx"}}}"#), NoHits),
+            ("POST", "/fo/_search", query(r#"{"query_string":{"query":"zqxcanaryflat1"}}"#), NoHits),
+            ("POST", "/fo/_search", query(r#"{"multi_match":{"query":"zqxcanaryflat1","fields":["*"]}}"#), NoHits),
+            // The key by its own path.
+            ("POST", "/fo/_search", query(r#"{"term":{"flat.secret":"zqxcanaryflat1"}}"#), NoHits),
+            ("POST", "/fo/_search", query(r#"{"exists":{"field":"flat.secret"}}"#), NoHits),
+        ];
+        if elastic {
+            // A `flattened` root has doc values; a `flat_object`'s refuses them for everyone.
+            rows.push(("POST", "/fo/_search", r#"{"size":0,"aggs":{"a":{"terms":{"field":"flat"}}}}"#.into(), Out("zqxcanaryflat")));
+            rows.push(("POST", "/fo/_search", r#"{"_source":false,"sort":[{"flat":"desc"}],"docvalue_fields":["flat"]}"#.into(), Out("zqxcanaryflat")));
+        }
+        for (m, uri, body, kept) in &rows {
+            let (s, v) = call_bytes(c, m, uri, body, None).await;
+            let teeth = match kept {
+                Out(bytes) => v.contains(bytes),
+                NoHits => !v.contains(r#""hits":[]"#),
+            };
+            if s != 200 || !teeth {
+                failures.push(format!("{dialect:?}, a reader of everything, {m} {uri} {body}: {s} {v}"));
+            }
+            for (who, auth) in &readers {
+                let (s, v) = call_bytes(c, m, uri, body, auth.clone()).await;
+                let leaks = match kept {
+                    Out(bytes) => v.contains(bytes),
+                    NoHits => s == 200 && !v.contains(r#""hits":[]"#),
+                };
+                if s >= 500 || leaks {
+                    failures.push(format!("{dialect:?}, {who}, {m} {uri} {body}: {s} {v}"));
+                }
+            }
+        }
+        // The key the reader may see is still read, by its own path.
+        for (who, auth) in &readers {
+            let (s, v) = call_as(c, "POST", "/fo/_search", &query(r#"{"term":{"flat.open":"open1"}}"#), auth.clone()).await;
+            if (s, hits(&v)) != (200, 1) {
+                failures.push(format!("{dialect:?}, {who}, the visible key: {s} {}", v.to_json()));
+            }
+        }
+    }
+    assert!(failures.is_empty(), "{} rows:\n{}", failures.len(), failures.join("\n"));
 }

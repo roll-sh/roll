@@ -296,6 +296,17 @@ impl CodeSource {
                 release_before_ms: p.release.as_ref().and_then(|x| x.before_ms),
                 main_on_change: p.main_on_change.as_ref().filter(|m| m.error.is_none()).map(|m| code_control::model::PreviewMainOnChange { asked: m.pages.len() as u32, broke: m.pages.iter().filter(|x| x.broke()).map(|x| (x.path.clone(), x.status, x.main_status)).collect() }),
                 expires_at: p.goes_at,
+                // Which change's head each paired repo's services run.
+                with: p
+                    .with
+                    .iter()
+                    .map(|w| code_control::model::PreviewWith {
+                        services: p.services.iter().filter(|x| x.repo == w.repo).map(|x| x.name.clone()).collect(),
+                        change: w.label(),
+                        head: w.head.clone(),
+                        url: w.url.clone(),
+                    })
+                    .collect(),
                 base_change: p.base_change.as_ref().map(|b| code_control::model::PreviewBaseChange { branch: b.branch.clone(), percent: b.percent, phone_percent: b.phone_percent, load_ms: b.load_ms, lcp_ms: b.lcp_ms, a11y_added: b.a11y_added, errors_added: b.errors_added,
                     text: b.text.as_ref().map(|t| code_control::model::PreviewTextDiff { added: t.added.clone(), removed: t.removed.clone(), added_n: t.added_n, removed_n: t.removed_n }),
                     links_added: b.links_added,
@@ -380,6 +391,19 @@ impl CodeSource {
                         .iter()
                         .map(|m| code_control::model::PreviewEngineMissed { engine: m.engine.clone(), why: serde_json::to_value(m.why).ok().and_then(|w| w.as_str().map(str::to_string)).unwrap_or_default() })
                         .collect(),
+                }),
+                sign_off: p.sign_off.as_ref().map(|x| code_control::model::PreviewSignOff {
+                    state: match x.state {
+                        crate::SignOffState::Pending => "pending",
+                        crate::SignOffState::Nobody => "nobody",
+                        crate::SignOffState::Waiting => "waiting",
+                        crate::SignOffState::Signed => "signed",
+                    }
+                    .into(),
+                    required: x.required,
+                    head: x.head.clone(),
+                    signed: x.people.iter().filter(|p| p.at.is_some()).map(|p| p.name.clone()).collect(),
+                    waiting: x.people.iter().filter(|p| p.at.is_none() && p.not_asked.is_none()).map(|p| p.name.clone()).collect(),
                 }),
                 page_a11y: p.page_a11y.as_ref().map(|a| code_control::model::PreviewPageA11y {
                     issues: a.issues.iter().map(|i| code_control::model::PreviewA11yIssue { kind: i.kind.clone(), count: i.count, first: i.first.clone(), impact: i.impact.clone(), help: i.help.clone() }).collect(),
@@ -494,6 +518,7 @@ pub fn service_of(repo: &str, p: &PreviewSpec) -> ServiceSpec {
         dockerfile: p.dockerfile.clone(),
         build: p.build.clone(),
         build_in_tree: p.build_in_tree,
+        build_for_project: p.build_for_project,
         run: p.run.clone(),
         port: p.port,
         worker: p.worker,
@@ -550,6 +575,20 @@ impl Source for CodeSource {
         let Some(c) = self.code.db.change(id)? else { return Ok(None) };
         let Some(r) = self.code.db.repo_by_id(&c.repo_id)? else { return Ok(None) };
         Ok(Some(self.info(&r, &c)))
+    }
+
+    async fn change_called(&self, repo: &str, number: i64) -> anyhow::Result<Option<ChangeInfo>> {
+        let (Ok(r), Ok(number)) = (self.repo(repo), u64::try_from(number)) else { return Ok(None) };
+        Ok(self.code.change_called(&r, number)?.map(|c| self.info(&r, &c)))
+    }
+
+    async fn change_url(&self, id: &str) -> Option<String> {
+        let c = self.code.db.change(id).ok().flatten()?;
+        // Its merge request on its host, where it's one; else its page in roll.
+        match c.github_url.filter(|u| u.starts_with("https://")) {
+            Some(url) => Some(url),
+            None => Some(format!("{}/changes/{}", self.code.web_url(&self.code.db.repo_by_id(&c.repo_id).ok()??), c.number)),
+        }
     }
 
     async fn github_repo(&self, repo: &str) -> anyhow::Result<Option<GithubRepo>> {
@@ -721,6 +760,14 @@ impl Source for CodeSource {
         // The change's page, where its conversation (the bot's answer) is.
         let url = self.code.db.change(change).ok().flatten().and_then(|c| Some(format!("{}/changes/{}", self.code.web_url(&self.code.db.repo_by_id(&c.repo_id).ok()??), c.number)));
         Ok(crate::ports::BotAsked { comment: asked.comment, bot: asked.bot, session: asked.session, turn: asked.turn, url, again: asked.again })
+    }
+
+    async fn person_writes(&self, change: &str, person: &roll_auth::SignedIn, what: crate::engine::CodeWrite) -> anyhow::Result<bool> {
+        // Each route takes write on the change's repo: the work item's (`writable`), and the
+        // comment's and review's as previews asks of them (a bot's asker, a grant's `write`).
+        match what {
+            crate::engine::CodeWrite::Comment | crate::engine::CodeWrite::Review | crate::engine::CodeWrite::Work => Ok(self.code.person_writes_change(person, change)?),
+        }
     }
 
     async fn work_item(&self, change: &str, title: &str, body: &str, labels: &[&str], outside: bool) -> anyhow::Result<Option<(u64, String)>> {
@@ -983,7 +1030,7 @@ impl PreviewBackend for Backend {
         engine.accept_visual(&row.id, by, &[], true, None, Some(head), None).await.map(|_| ()).map_err(|e| anyhow::anyhow!("{e}"))
     }
 
-    async fn act(&self, change: &code_control::model::Change, action: code_control::ext::PreviewAction, by: &str) -> anyhow::Result<String> {
+    async fn act(&self, change: &code_control::model::Change, action: code_control::ext::PreviewAction, by: &str, asker: &dyn code_control::ext::Commenter) -> anyhow::Result<String> {
         use code_control::ext::PreviewAction::*;
         let engine = self.engine.get().and_then(Weak::upgrade).ok_or_else(|| anyhow::anyhow!("previews aren't running"))?;
         let row = engine.store.row_by_change(&change.id)?.ok_or_else(|| anyhow::anyhow!("this change has no preview"))?;
@@ -997,6 +1044,8 @@ impl PreviewBackend for Backend {
                 engine.keep(&id, hours).map(|_| if hours == 0 { "The preview follows its rules' TTL again.".to_string() } else { format!("Keeping the preview {hours} more hours past its TTL.") }),
                 format!("it kept {hours} hours"),
             ),
+            // Who else signs off on it: the engine checks each and says it in the activity.
+            SignOff(words) => return engine.name_sign_off(&id, &words, by).await.map_err(|e| anyhow::anyhow!("{e}")),
             // The page the change is about: the engine says it in the activity, with who said it.
             Open(raw) => {
                 if raw.is_empty() {
@@ -1008,6 +1057,23 @@ impl PreviewBackend for Backend {
                     (Some(page), None) => format!("This change is about `{page}`: its preview's link lands there once it has a service, and that page is taken first."),
                     (None, _) => "This change is about no one page again: its preview's link lands on its first page.".to_string(),
                 });
+            }
+            // Another repo of the project at another change's head: the engine checks the repo,
+            // the asker and the change, and says it in the activity with who asked.
+            With { repo, number } => {
+                let p = engine.pair(&id, &repo, number, by, asker).await.map_err(|e| anyhow::anyhow!("{e}"))?;
+                let w = p.with.iter().find(|w| w.repo.eq_ignore_ascii_case(&repo) || self.source.same_repo(&w.repo, &repo)).ok_or_else(|| anyhow::anyhow!("the preview didn't keep it"))?;
+                let head = &w.head[..w.head.len().min(12)];
+                return Ok(format!(
+                    "This preview runs `{}` at the head of `{}` (`{head}`) from now on, and follows it as it's pushed, until that change lands or closes. `@roll preview without {}` puts it back.",
+                    w.repo,
+                    w.label(),
+                    w.repo
+                ));
+            }
+            Without { repo } => {
+                engine.unpair(&id, &repo, by).await.map_err(|e| anyhow::anyhow!("{e}"))?;
+                return Ok(format!("This preview runs `{repo}` at its usual head again: its branch of this change's name when it has one, else its default branch."));
             }
         };
         let done = done.map_err(|e| anyhow::anyhow!("{e}"))?;

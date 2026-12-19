@@ -35,7 +35,9 @@ pub mod recording;
 pub mod mail;
 pub mod mask;
 pub mod names;
+pub mod neon;
 pub mod notes;
+pub mod oauth;
 pub mod openapi;
 pub mod page;
 pub mod runtime;
@@ -68,6 +70,10 @@ pub enum Error {
     /// Too many at once (roll code's comments a minute, when a person asks a bot): a 429.
     #[error("{0}")]
     TooMany(String),
+    /// 403 with roll secrets' code (and a lasting approval's registration): what a person asks
+    /// for before saving again (docs/previews.md, "Secrets"). Boxed: the error stays small.
+    #[error("{}", .0.why)]
+    ApprovalRequired(Box<ports::Approval>),
     #[error("previews database: {0}")]
     Db(#[from] code_sql::Error),
     #[error("{0}")]
@@ -97,10 +103,13 @@ pub enum Kind {
     Queue,
     Tasks,
     Search,
+    /// A Postgres branch from an outside provider's branch API (Neon's, `settings::Database`),
+    /// never on a canvas: the project names it in its rules.
+    Neon,
 }
 
 impl Kind {
-    pub const ALL: [Kind; 8] = [Kind::Postgres, Kind::Redis, Kind::Bucket, Kind::Nosql, Kind::Stream, Kind::Queue, Kind::Tasks, Kind::Search];
+    pub const ALL: [Kind; 9] = [Kind::Postgres, Kind::Redis, Kind::Bucket, Kind::Nosql, Kind::Stream, Kind::Queue, Kind::Tasks, Kind::Search, Kind::Neon];
 
     pub fn as_str(self) -> &'static str {
         match self {
@@ -112,6 +121,7 @@ impl Kind {
             Kind::Queue => "queue",
             Kind::Tasks => "tasks",
             Kind::Search => "search",
+            Kind::Neon => "neon",
         }
     }
 
@@ -137,7 +147,13 @@ impl Kind {
 
     /// The data kind of a workspace resource (`None` for a repo).
     pub fn of_workspace(k: roll_workspace::Kind) -> Option<Kind> {
-        Kind::parse(k.as_str()).ok()
+        Kind::parse(k.as_str()).ok().filter(|k| *k != Kind::Neon)
+    }
+
+    /// Whether its branches are Postgres databases (roll's own, or an outside provider's): they
+    /// go by Postgres's variables (`DATABASE_URL`, `PG*`), counted together for the names.
+    pub fn is_postgres(self) -> bool {
+        matches!(self, Kind::Postgres | Kind::Neon)
     }
 }
 
@@ -594,6 +610,11 @@ pub struct Preview {
     /// else main's (each comparison names the branch it was made with).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub base_branch: Option<String>,
+    /// The changes its project's other repos run at here, in place of their usual heads
+    /// (`@roll preview with acme/api#481`; docs/previews.md, "Another change's service in this
+    /// preview"), by repo: a service whose `repo` is one of these runs that change's head.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub with: Vec<With>,
     /// How much its page differs from the preview it's compared with: the project's preview of
     /// the default branch, or of the branch its change is into (`base_branch`) when the project
     /// has one (`GET …/screenshot?base=1` is that one's), when the project has one.
@@ -602,6 +623,10 @@ pub struct Preview {
     pub pages: Vec<PageCheck>,
     /// Whether how its pages look against the baseline was accepted (`github.visual_review`).
     pub visual_review: Option<VisualReview>,
+    /// Who signs off on the change's preview as a whole, and who has at this head (the project's
+    /// `sign_off`; docs/previews.md, "A sign-off from the people you name").
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub sign_off: Option<SignOff>,
     /// How fast the first service's page loaded at this head, and at the head before.
     pub page_speed: Option<PageSpeedView>,
     /// What went wrong while that page loaded (at the latest screenshot's head).
@@ -1584,6 +1609,39 @@ pub struct FlowsMissed {
 /// [`FlowsMissed`]'s name among a preview's runtime facts.
 pub const FLOWS_MISSED: &str = "flows_missed";
 
+/// Another change one of a preview's project's other repos runs at in it, in place of its usual
+/// head (`@roll preview with acme/api#481`), followed as it's pushed until it lands or closes.
+#[derive(Clone, Debug, PartialEq, Serialize, serde::Deserialize)]
+pub struct With {
+    /// The repo, as the project's canvas names it (the preview's services' `repo`).
+    pub repo: String,
+    /// The change (`chg_…`).
+    pub change: String,
+    /// The change's number in roll (its page there).
+    pub number: i64,
+    /// Its host's merge request's number, when it's one: what people call it by.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub merge_request: Option<i64>,
+    /// Its head as last followed: what that repo's services run.
+    pub head: String,
+    /// Where the change is shown (its merge request on its host, else its page in roll).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub url: Option<String>,
+    /// Who asked, and when (ms).
+    pub by: String,
+    pub at: i64,
+}
+
+impl With {
+    /// `acme/api#481`: the change as people call it (its merge request's number where it's one).
+    pub fn label(&self) -> String {
+        format!("{}#{}", self.repo, self.merge_request.unwrap_or(self.number))
+    }
+}
+
+/// [`With`]s' name among a preview's runtime facts: a list, one per repo.
+pub const WITH: &str = "with";
+
 /// The runtime fact a change's preview keeps of the branch its change is into, when that isn't
 /// its repo's default branch ([`ports::ChangeInfo::base_branch`], kept as discovery reads it): a
 /// plain string.
@@ -1638,6 +1696,47 @@ pub struct PageReview {
     /// under review for that, whatever its picture.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub failed: Option<crate::flows::FlowFailure>,
+}
+
+/// A change's preview's sign-off (Chromatic's UI Review, of the preview as a whole): the people
+/// named for it (the project's `sign_off_people` and those the change added), each asked once its
+/// preview is up at a head, and `roll/sign-off` passing once every one asked has signed off there.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct SignOff {
+    pub state: SignOffState,
+    /// The project's `sign_off` is `required`: a change waiting for one can't land in roll.
+    pub required: bool,
+    /// The head it's about: what a sign-off names (`head`).
+    pub head: String,
+    /// Everyone named, in the order they were: the project's first.
+    pub people: Vec<SignOffPerson>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SignOffState {
+    /// Its preview isn't up at this head yet: nobody was asked.
+    Pending,
+    /// Nobody named can sign off (the change's own author, or no longer one of the project's
+    /// members who can open its previews): it waits for someone to be named.
+    Nobody,
+    /// Someone asked hasn't signed off at this head.
+    Waiting,
+    /// Everyone asked has.
+    Signed,
+}
+
+/// One person named for a sign-off, by their roll handle.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct SignOffPerson {
+    pub name: String,
+    /// When they signed off at this head (ms).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub at: Option<i64>,
+    /// Why they aren't asked: `author` (the change is theirs) or `gone` (no member of the project
+    /// whose role opens its previews has that handle now).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub not_asked: Option<&'static str>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]

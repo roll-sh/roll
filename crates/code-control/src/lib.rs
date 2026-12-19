@@ -29,8 +29,13 @@ pub mod inbox;
 pub mod mine;
 pub mod reactions;
 pub mod viewed;
+pub mod attachments;
+pub mod mail;
+pub mod closes;
+pub mod squash;
 pub(crate) mod auto_land;
 pub mod releases;
+pub mod milestones;
 mod secret_leaks;
 mod unstored;
 pub mod mcp;
@@ -52,7 +57,7 @@ pub mod streams;
 pub mod trackers;
 pub mod webhooks;
 
-pub use ext::{About, AppsReach, Asker, Billing, JobEnd, Warmth, Cause, CredentialValue, FlowPolicy, FoundLeak, GrantReach, Marked, Platform, PreviewBackend, ProfileSecrets, TurnGrant, PushScan, Ran, RanOn, Refused, Reread, Revealed, RunOutcome, Runner, SecretEnv, SecretsAsker, Stage, StoreCredential, StoreTarget, StoredCredential, Timings, Tree};
+pub use ext::{About, AppsReach, Asker, Billing, JobEnd, Warmth, Cause, CredentialValue, FlowPolicy, FoundLeak, GrantReach, Marked, Platform, PreviewBackend, PreviewKeys, ProfileSecrets, TurnGrant, PushScan, Ran, RanOn, Refused, Reread, Revealed, RunOutcome, Runner, SecretEnv, SecretsAsker, Stage, StoreCredential, StoreTarget, StoredCredential, Timings, Tree};
 pub use orgs::{OrgAccess, OrgPeople, OrgPerson, OrgReach, Orgs, PublicOrg, RepoPermission};
 pub use service::{FileWrite, LandOutcome, WriteFiles};
 
@@ -154,6 +159,9 @@ pub struct Config {
     /// The most of a branch's own commits a merge base walk reads ([`review::MergeBase::TooFar`]
     /// past it).
     pub merge_base_walk: usize,
+    /// How long a person's email about one pull request or issue waits for more to say before it
+    /// goes (`mail.rs`): what happens in that window is one mail.
+    pub mail_window_ms: i64,
 }
 
 /// What `Debug` shows for a key, a token or a secret.
@@ -196,6 +204,7 @@ impl std::fmt::Debug for Config {
             ci_runs,
             ci_runners,
             merge_base_walk,
+            mail_window_ms,
         } = self;
         f.debug_struct("Config")
             .field("home", home)
@@ -231,6 +240,7 @@ impl std::fmt::Debug for Config {
             .field("ci_runners", ci_runners)
             .field("ci_runs", ci_runs)
             .field("merge_base_walk", merge_base_walk)
+            .field("mail_window_ms", mail_window_ms)
             .finish()
     }
 }
@@ -335,6 +345,7 @@ impl Config {
             ci_runs: ci::RunsConfig::default(),
             ci_runners: ci_runners::RunnerConfig::default(),
             merge_base_walk: review::MAX_MERGE_BASE_WALK,
+            mail_window_ms: 60_000,
         }
     }
 }
@@ -383,6 +394,10 @@ pub enum Error {
     /// docs/code/bots.md §8): the status, the code, the message.
     #[error("{2}")]
     Coded(u16, &'static str, String),
+    /// A 403 that waits on another person's approval (roll secrets' approved reveals): its `code`
+    /// and, a lasting one's, `lasting` and `project` to ask with.
+    #[error("{0}")]
+    ApprovalRequired(Box<roll_auth::approval::Approval>),
     #[error(transparent)]
     Internal(anyhow::Error),
 }
@@ -489,6 +504,7 @@ impl IntoResponse for Error {
                 let status = StatusCode::from_u16(*status).unwrap_or(StatusCode::BAD_REQUEST);
                 return (status, Json(json!({ "error": msg, "code": code }))).into_response();
             }
+            Error::ApprovalRequired(a) => return (StatusCode::FORBIDDEN, Json(a.body())).into_response(),
             Error::Internal(e) => {
                 tracing::error!(error = %e, "code request failed");
                 return (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({ "error": "internal error" }))).into_response();
@@ -571,6 +587,10 @@ pub(crate) type SettingsAt = (Option<ChangesetId>, Arc<settings::Settings>);
 /// once per delivery (a redelivery of one already taken isn't passed on).
 pub type GitHubListener = Arc<dyn Fn(&str, &[u8]) + Send + Sync>;
 
+/// Where a repo's import state goes: its `owner/name`, `creating`, `ready` or `failed`, and why
+/// it failed ([`Code::on_provisioning`]).
+pub type ProvisioningHook = Arc<dyn Fn(&str, &str, Option<&str>) + Send + Sync>;
+
 pub struct Code {
     pub config: Config,
     pub store: Arc<Store>,
@@ -609,6 +629,8 @@ pub struct Code {
     pub(crate) secret_env: std::sync::OnceLock<Arc<dyn SecretEnv>>,
     /// A person's profile secrets in roll secrets ([`Code::set_profile_secrets`]).
     pub(crate) profile_secrets: parking_lot::RwLock<Option<Arc<dyn ProfileSecrets>>>,
+    /// Email to people (roll-accounts' mailer), once rolld plugged it in ([`Code::set_mailbox`]).
+    pub(crate) mailbox: std::sync::OnceLock<Arc<dyn mail::Mailbox>>,
     /// roll-access's answer to "may this grant read that repo" ([`Code::set_grant_reach`]).
     pub(crate) grant_reach: std::sync::OnceLock<Arc<dyn GrantReach>>,
     /// roll-access's flow guard policy for `/v1/code/mcp` ([`Code::set_flow_policy`]).
@@ -620,6 +642,8 @@ pub struct Code {
     /// roll apps and roll-access as routines read them ([`Code::set_apps_reach`]); through rolld's
     /// gate as the person when unset.
     pub(crate) apps_reach: std::sync::OnceLock<Arc<dyn ext::AppsReach>>,
+    /// Told when a repo's import starts, ends or fails ([`Code::on_provisioning`]).
+    pub(crate) provisioning: std::sync::OnceLock<ProvisioningHook>,
     pub(crate) queues: queue::Queues,
     pub(crate) settings_cache: Mutex<HashMap<String, SettingsAt>>,
     /// What roll couldn't run, per (repo, `queue` or `main`), on this node ([`ci::Trouble`]).
@@ -692,7 +716,14 @@ pub struct Code {
     pub(crate) product_pressers: parking_lot::RwLock<std::collections::HashMap<String, chatops::product::ProductPresser>>,
     /// roll's accounts, for linking chat identities (rolld), once set.
     pub(crate) chat_accounts: std::sync::OnceLock<chatops::product::ChatAccounts>,
+    /// What deploys a repo where anyone reads it (rolld: roll apps), once set ([`DeploysFrom`]).
+    pub(crate) deploys_from: std::sync::OnceLock<DeploysFrom>,
 }
+
+/// Where a repo (`owner/name`) is deployed for anyone to read on each push, in words, when it is
+/// (rolld: roll apps' services following it with no access restriction). The flow guard counts a
+/// write to such a repo as sending data out ([`Code::sends_out`]).
+pub type DeploysFrom = Arc<dyn Fn(&str) -> Option<String> + Send + Sync>;
 
 /// The databases a [`Code`] runs on: code-store's, code-control's, and the cluster's tables
 /// (code-control's database unless given).
@@ -777,6 +808,7 @@ impl Code {
             leak_handler: Default::default(),
             product_pressers: Default::default(),
             chat_accounts: Default::default(),
+            deploys_from: Default::default(),
             summaries: Default::default(),
             last_changes: Cache::new(4096),
             readmes: Cache::new(1024),
@@ -793,11 +825,13 @@ impl Code {
             hosts: hosts::Hosts::default(),
             secret_env: std::sync::OnceLock::new(),
             profile_secrets: parking_lot::RwLock::new(None),
+            mailbox: std::sync::OnceLock::new(),
             grant_reach: std::sync::OnceLock::new(),
             flow_policy: std::sync::OnceLock::new(),
             platform: std::sync::OnceLock::new(),
             org_reach: std::sync::OnceLock::new(),
             apps_reach: std::sync::OnceLock::new(),
+            provisioning: std::sync::OnceLock::new(),
             queues: queue::Queues::default(),
             settings_cache: Mutex::new(HashMap::new()),
             ci_troubles: Mutex::new(HashMap::new()),
@@ -838,6 +872,8 @@ impl Code {
         prepared::start(&code)?;
         clone_packs::start(&code);
         hosts::start(&code);
+        mail::start(&code);
+        attachments::start(&code);
         Ok(code)
     }
 
@@ -864,9 +900,54 @@ impl Code {
         self.profile_secrets.read().clone()
     }
 
+    /// Plug in email to people (their inbox's rows, as their settings choose: `mail.rs`).
+    pub fn set_mailbox(&self, m: Arc<dyn mail::Mailbox>) {
+        let _ = self.mailbox.set(m);
+    }
+
     /// Plug in roll-access's per-repo answer for scoped grants (searches across repos).
     pub fn set_grant_reach(&self, r: Arc<dyn GrantReach>) {
         let _ = self.grant_reach.set(r);
+    }
+
+    /// Tell `f` a repo's provisioning as its import goes (docs/workspace.md, "Provisioning"):
+    /// `creating` when it starts, `ready` when it's done, `failed` with why. rolld hands it to the
+    /// workspace, so every canvas the repo is on shows it live. Called with the same state again
+    /// is fine; it must not block for long.
+    pub fn on_provisioning(&self, f: ProvisioningHook) {
+        let _ = self.provisioning.set(f);
+    }
+
+    /// What the workspace's sweep asks of a repo left `creating` (docs/workspace.md,
+    /// "Provisioning"): its import's state now, or gone.
+    pub fn import_probe(&self, full_name: &str) -> roll_workspace::Probe {
+        use roll_workspace::Probe;
+        let Some((owner, name)) = full_name.split_once('/') else { return Probe::Gone };
+        match self.find_repo(owner, name) {
+            Ok(r) => match r.import.as_ref().and_then(|i| i.get("state")).and_then(|s| s.as_str()) {
+                Some("importing") => Probe::Creating,
+                Some("error") => Probe::Failed(r.import.as_ref().and_then(|i| i.get("error")).and_then(|e| e.as_str()).unwrap_or("the import failed").to_string()),
+                _ => Probe::Ready,
+            },
+            Err(Error::NotFound(_)) => Probe::Gone,
+            Err(_) => Probe::Unknown,
+        }
+    }
+
+    /// A repo's import moved to `state` (`importing`, `done`, `error`).
+    pub(crate) fn import_state(&self, repo_id: &str, state: &str, error: Option<&str>) {
+        let Some(f) = self.provisioning.get() else { return };
+        let state = match state {
+            "importing" => "creating",
+            "done" => "ready",
+            "error" => "failed",
+            _ => return,
+        };
+        match self.db.repo_by_id(repo_id) {
+            Ok(Some(r)) => f(&r.full_name(), state, error),
+            Ok(None) => {}
+            Err(e) => tracing::warn!(repo = repo_id, error = %e, "reading a repo to tell its import's state"),
+        }
     }
 
     /// Plug in roll-access's flow guard policy and catalogue (roll code's own MCP server's guard).
@@ -981,13 +1062,20 @@ impl Code {
             {
                 return Ok(c);
             }
+            mcp_flow::operator_asks();
             return Ok(Caller::Admin);
         }
         let Some(token) = token else { return Ok(Caller::Anonymous) };
         if self.config.admin_token.as_ref().is_some_and(|admin| constant_eq(token.as_bytes(), admin.as_bytes())) || self.config.operator_token.as_ref().is_some_and(|op| op.matches(token)) {
+            mcp_flow::operator_asks();
             return Ok(Caller::Admin);
         }
-        self.owner_token_caller(token, false)?.ok_or(Error::Unauthorized)
+        let c = self.owner_token_caller(token, false)?.ok_or(Error::Unauthorized)?;
+        // A person's own roll code token: what it asks a bot has no platform (bots.md §5.14).
+        if matches!(c, Caller::Owner { bot: None, .. }) {
+            mcp_flow::code_token_asks();
+        }
+        Ok(c)
     }
 
     /// An owner's `rlc_` token as its caller (`None`: no such token; with `bots_only`, also any

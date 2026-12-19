@@ -36,10 +36,10 @@ impl code_control::Platform for BotPlatform {
     }
 
     async fn mint(&self, g: code_control::TurnGrant<'_>) -> Result<(String, String), String> {
-        let code_control::TurnGrant { name, rules, until, user, bot, space, attended, .. } = g;
+        let code_control::TurnGrant { name, rules, until, user, bot, space, attended, within, .. } = g;
         let rules: roll_auth::scope::Scope = serde_json::from_value(rules.clone()).map_err(|e| e.to_string())?;
         let new = roll_access::store::NewGrant { name: name.chars().take(80).collect(), rules, ..Default::default() };
-        let (g, secret) = self.access.mint_turn(new, until, user, bot, space).await.map_err(|e| e.to_string())?;
+        let (g, secret) = self.access.mint_turn(new, until, user, bot, space, within).await.map_err(|e| e.to_string())?;
         // An unattended turn's asks are parked (docs/permissions.md, "Parked asks"): they wait a
         // day for its person, and a yes runs within the hour its carry-on needs.
         if !attended && let Err(e) = self.access.store.set_parks(&g.id) {

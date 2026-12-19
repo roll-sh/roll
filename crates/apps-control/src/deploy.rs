@@ -11,7 +11,7 @@ use crate::logs::{LogSink, Stream};
 use crate::model::*;
 use crate::runtime::{BuildJob, InstanceSpec};
 use crate::store::{EnvRow, GitOf, NewDeployment, ServiceRow, Switch};
-use crate::{Apps, Code, Error, PENDING_CLAIM_TTL, Result, closed_network_name, fingerprint, lease_key, network_name, volume_name};
+use crate::{Apps, Code, Error, PENDING_CLAIM_TTL, ResolvedVars, Result, closed_network_name, fingerprint, lease_key, network_name, volume_name};
 use bytes::Bytes;
 use serde_json::{Value, json};
 use std::collections::HashMap;
@@ -929,11 +929,39 @@ impl Apps {
         self.db(move |s| s.deploy_person(&d)).await.ok().flatten()
     }
 
-    /// Who started `dep`, as a person, kept for its approvals.
-    pub async fn note_deploy_person(self: &Arc<Self>, dep: &str, person: Option<String>) {
+    /// What a person deployed gets an environment's variables only while they may deploy it now
+    /// (docs/members.md: what a person made acts later at their rights now), for the one case
+    /// that matters: an environment that *became* protected under a developer's deployment (a
+    /// link reaches it with production's credentials) never hands them to it at a new start. The
+    /// environment is held instead ([`PROTECTED_HOLD`]), saying so, until an admin redeploys.
+    /// Never held: an environment that isn't protected now, one that already was when its person
+    /// deployed it (a demoted admin's production goes on), a deployment no person made (a push,
+    /// a hook, roll's own) and the operator's. A hold stops no running instance
+    /// ([`Apps::template_kept`]).
+    pub(crate) async fn maker_deploys(self: &Arc<Self>, svc: &ServiceRow, env: &EnvRow, dep: &Deployment) -> Result<()> {
+        if self.env_protected(&svc.id, &env.name) == Some(false) {
+            return Ok(());
+        }
+        let d = dep.id.clone();
+        let Some((person, Some(false))) = self.db(move |s| s.deploy_maker(&d)).await?.filter(|(p, _)| p.starts_with("usr_")) else { return Ok(()) };
+        let Some(makers) = self.link_makers() else { return Ok(()) };
+        if makers.deploys(&person, &svc.id, &env.name).await {
+            return Ok(());
+        }
+        let (sid, e) = (svc.id.clone(), env.name.clone());
+        if env.held_by.is_none() && self.db(move |s| s.set_hold(&sid, &e, Some(PROTECTED_HOLD))).await.unwrap_or(false) {
+            self.logs.sink(format!("env:{}/{}", svc.id, env.name), Stream::System).line(format!("{} is held: this environment {PROTECTED_HOLD_WHY}", dep.id));
+            self.changed(&svc.id);
+        }
+        Err(Error::Conflict(format!("{} isn't started: this environment {PROTECTED_HOLD_WHY}", dep.id)))
+    }
+
+    /// Who started `dep`, as a person, kept for its approvals, with whether `env` of `service`
+    /// was protected as they did ([`Apps::maker_deploys`]).
+    pub async fn note_deploy_person(self: &Arc<Self>, service: &str, env: &str, dep: &str, person: Option<String>) {
         let Some(p) = person else { return };
-        let d = dep.to_string();
-        let _ = self.db(move |s| s.set_deploy_person(&d, &p)).await;
+        let (d, protected) = (dep.to_string(), self.env_protected(service, env));
+        let _ = self.db(move |s| s.set_deploy_person(&d, &p, protected)).await;
     }
 
     /// Under the environment's `approvals`, a person's deploy waits at `ready` for them: whether
@@ -1223,6 +1251,7 @@ impl Apps {
         let log = self.deploy_log(&d.id);
         let began = Instant::now();
         self.report(&d, "pending", "deploying").await;
+        self.provisioning(&d, None, true).await;
         let result = self.run_inner(&d, &log, cancel.clone()).await;
         self.cancels.lock().remove(&d.id);
         let id = d.id.clone();
@@ -1246,6 +1275,7 @@ impl Apps {
             Err(e) if cancel.is_cancelled() => {
                 let _ = e;
                 self.report(&d, "failure", "canceled").await;
+                self.provisioning(&d, Some("its first deploy was canceled"), false).await;
             }
             Err(e) => {
                 // roll's words go out (the commit status, notifications); what the app or the
@@ -1259,13 +1289,72 @@ impl Apps {
                 if let Some(x) = &detail {
                     log.stream(Stream::System).line(x.clone());
                 }
-                let _ = self.db(move |s| s.fail_deployment(&id, &msg, detail.as_deref())).await;
+                let m = msg.clone();
+                let _ = self.db(move |s| s.fail_deployment(&id, &m, detail.as_deref())).await;
+                self.provisioning(&d, Some(&msg), false).await;
                 warn!(service = %d.service, env = %d.environment, deployment = %d.id, error = %e, "apps: a deploy failed");
             }
         }
         self.logs.flush().await;
         self.logs.retire(&format!("build:{}", d.id));
         self.changed(&d.service);
+    }
+
+    /// Production went live: the service's card is ready.
+    async fn provisioning_ready(self: &Arc<Self>, service: &str) {
+        let Some(ws) = self.deps.workspace.clone() else { return };
+        let sid = service.to_string();
+        if let Ok(Err(e)) = tokio::task::spawn_blocking(move || ws.provisioning(roll_workspace::Kind::Service, &sid, roll_workspace::Provisioning::Ready, None)).await {
+            warn!(service = %service, error = %e, "apps: telling the canvas a service is ready");
+        }
+    }
+
+    /// What the workspace's sweep asks of a service left `creating` (docs/workspace.md,
+    /// "Provisioning"): gone, live in production, its newest production deploy failed with nothing
+    /// live, or still being made.
+    pub fn provisioning_probe(&self, service: &str) -> roll_workspace::Probe {
+        use roll_workspace::Probe;
+        match self.store.service(service) {
+            Err(Error::NotFound(_)) => return Probe::Gone,
+            Err(_) => return Probe::Unknown,
+            Ok(_) => {}
+        }
+        match self.store.environment(service, PRODUCTION) {
+            Ok(e) if e.active.is_some() => Probe::Ready,
+            Ok(_) => match self.store.deployments(service, PRODUCTION, 1, None) {
+                Ok(d) => match d.first() {
+                    Some(d) if d.status == DeployStatus::Failed => Probe::Failed(d.error.clone().unwrap_or_else(|| "its first deploy failed".into())),
+                    Some(d) if d.status == DeployStatus::Canceled => Probe::Failed("its first deploy was canceled".into()),
+                    _ => Probe::Creating,
+                },
+                Err(_) => Probe::Unknown,
+            },
+            Err(_) => Probe::Unknown,
+        }
+    }
+
+    /// A service's provisioning on its project's canvas (docs/workspace.md, "Provisioning"):
+    /// `creating` while its first production deploy runs, `ready` once something serves, `failed`
+    /// with roll's words when that first deploy didn't make it. Only production, and only while
+    /// nothing is live there: a later deploy is the card's state, not its making.
+    async fn provisioning(self: &Arc<Self>, d: &Deployment, error: Option<&str>, starting: bool) {
+        if d.environment != PRODUCTION {
+            return;
+        }
+        let Some(ws) = self.deps.workspace.clone() else { return };
+        let (sid, env) = (d.service.clone(), d.environment.clone());
+        let Ok(live) = self.db(move |s| Ok(s.environment(&sid, &env)?.active.is_some())).await else { return };
+        let state = match (live, starting, error) {
+            (true, ..) => roll_workspace::Provisioning::Ready,
+            (false, true, _) => roll_workspace::Provisioning::Creating,
+            (false, false, Some(_)) => roll_workspace::Provisioning::Failed,
+            // Built, not live yet (waiting for a release): still being made.
+            (false, false, None) => return,
+        };
+        let (sid, error) = (d.service.clone(), error.map(str::to_string));
+        if let Ok(Err(e)) = tokio::task::spawn_blocking(move || ws.provisioning(roll_workspace::Kind::Service, &sid, state, error.as_deref())).await {
+            warn!(service = %d.service, error = %e, "apps: telling the canvas a service's provisioning");
+        }
     }
 
     /// A repo deployment's progress as a commit status on its revision (`roll/apps/<service>/<env>`,
@@ -1747,6 +1836,11 @@ impl Apps {
                 .db(move |s| s.switch_active(&Switch { service: &sid, env: &e, from: from.as_deref(), to: &to, ready_ms: ready, epoch, vars_hash: Some(&vh), snapshot: Some(&snap), seed: seed.as_deref() }))
                 .await?;
             anyhow::ensure!(ok, "another deploy switched this environment meanwhile");
+            // The one place production's active deployment changes: its card is ready from here
+            // (docs/workspace.md, "Provisioning"; a tell lost to a crash is the sweep's).
+            if d.environment == PRODUCTION {
+                self.provisioning_ready(&d.service).await;
+            }
             // Its tree's edge settings are the environment's gate's now.
             live.forget_gate();
             // A preview's head: production's browser checks on it ([`crate::browser`]).
@@ -2638,6 +2732,18 @@ impl Apps {
 
     /// What a deployment's instances are made from.
     pub async fn template(self: &Arc<Self>, svc: &ServiceRow, env: &EnvRow, dep: &Deployment) -> Result<Template> {
+        // Boxed: the futures that wait on it are deep enough already.
+        Box::pin(self.template_as(svc, env, dep, false)).await
+    }
+
+    /// [`Self::template`] for a deployment's instances already running (a restart, a takeover):
+    /// one held for its maker ([`Self::maker_deploys`]) keeps them, made of none of the
+    /// environment's variables, and starts no other ([`Template::held`]).
+    pub(crate) async fn template_kept(self: &Arc<Self>, svc: &ServiceRow, env: &EnvRow, dep: &Deployment) -> Result<Template> {
+        Box::pin(self.template_as(svc, env, dep, true)).await
+    }
+
+    async fn template_as(self: &Arc<Self>, svc: &ServiceRow, env: &EnvRow, dep: &Deployment, kept: bool) -> Result<Template> {
         let image = dep.image.clone().ok_or_else(|| Error::Internal(format!("{} has no image", dep.id)))?;
         let mut run = dep.run.clone();
         if run.kind == RunType::Web && run.port.is_none() {
@@ -2645,9 +2751,14 @@ impl Apps {
         }
         let mut probe = svc.clone();
         probe.run.port = run.port;
+        let held = match self.maker_deploys(svc, env, dep).await {
+            Ok(()) => false,
+            Err(Error::Conflict(_)) if kept => true,
+            Err(e) => return Err(e),
+        };
         // When its variables are read: a link's credential current then is what it holds.
         let before = self.db(|s| s.now()).await?;
-        let resolved = self.resolve_vars(&probe, env, &dep.id).await?;
+        let resolved = if held { ResolvedVars::default() } else { self.resolve_vars(&probe, env, &dep.id).await? };
         let built = (before, self.db(|s| s.now()).await?);
         resolved.check_refs()?;
         // Its secret values never reach any of the environment's logs, whoever prints them: its
@@ -2852,7 +2963,7 @@ impl Apps {
             _ => Vec::new(),
         };
         let edge_service: String = format!("{}-fn", svc.name).chars().take(40).collect();
-        Ok(Template { deployment: dep.id.clone(), spec, run, spa, site, edge, edge_service, intercept_hosts, built })
+        Ok(Template { deployment: dep.id.clone(), spec, run, spa, site, edge, edge_service, intercept_hosts, built, held })
     }
 
     // ── the owner's background work ──
@@ -4693,6 +4804,14 @@ pub(crate) type RolloutWait = (u8, RolloutGate);
 /// What a person's hold (`PUT … {held: true}`) is kept as, where a rollback keeps its own id.
 pub const MANUAL_HOLD: &str = "manual";
 
+/// What an environment is held for when it became protected (a link: production's reach it now)
+/// under a deployment a person made there who may not deploy it now ([`Apps::maker_deploys`]):
+/// that deployment never gets the environment's variables, and an admin's redeploy lifts it.
+pub const PROTECTED_HOLD: &str = "protected";
+
+/// Why ([`PROTECTED_HOLD`]), as the environment's status and a refused start say it.
+pub const PROTECTED_HOLD_WHY: &str = "needs an admin to redeploy after a link made this environment protected";
+
 /// An environment's deploys as automation finds them: going live, built to `ready` for a person
 /// to put live (held by a person, a web service without a volume, which runs beside the live
 /// one), or not made (held after a rollback, or held where nothing can wait beside the live one).
@@ -4721,6 +4840,7 @@ pub(crate) fn hold_of(svc: &crate::store::ServiceRow, e: &crate::store::EnvRow) 
         None => Held::No,
         Some(MANUAL_HOLD) if svc.run.kind == RunType::Web && !svc.run.one_writer() => Held::Ready,
         Some(MANUAL_HOLD) => Held::Skip(Code::Held, "deploys are held, and this service's can't wait beside the live one: deploy it by hand".into()),
+        Some(PROTECTED_HOLD) => Held::Skip(Code::Held, format!("deploys are held: this environment {PROTECTED_HOLD_WHY}")),
         Some(r) => Held::Skip(Code::Held, format!("deploys are held after the rollback {r}")),
     }
 }

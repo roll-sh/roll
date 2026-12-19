@@ -417,6 +417,11 @@ impl Engine {
                 }
                 self.store.update(&r.id, |row| row.next_at = 0)?;
             }
+            // Its Neon branch expires by itself a while after it's expected to go: pushed back as
+            // that moves (used, kept). Best effort: the next discovery asks again.
+            if let Err(e) = self.renew_neon(&r, s, held, now).await {
+                warn!(preview = %r.id, error = %format!("{e:#}"), "previews: pushing back a Neon branch's expiry");
+            }
             // When this is next due whatever is heard of the project: its warning's start, then
             // its end, read by the pass at that time (`Store::discover_due`), not at the sweep.
             // One a baseline's changes hold has none: their going is heard. One used since is
@@ -449,14 +454,19 @@ impl Engine {
             if r.state == State::Ready {
                 self.read_browser_checks(&r, now).await;
             }
-            // A service from another repo of the project follows that repo's branch of the same name,
-            // else its default branch.
+            // The changes its other repos were paired with (`@roll preview with …`): followed, and
+            // let go of when they land or close.
+            if self.follow_with(&r, &repos).await? {
+                self.kick();
+            }
+            // A service from another repo of the project follows the change it was paired with,
+            // else that repo's branch of the same name, else its default branch.
             let mut stale = false;
             for svc in self.store.services(&r.id)? {
                 if svc.repo == r.repo || !heads.contains_key(&svc.repo) {
                     continue;
                 }
-                let want = self.head_for(&svc.repo, r.branch.as_deref(), heads.get(&svc.repo).cloned()).await?;
+                let want = self.other_head(&r, &svc.repo, heads.get(&svc.repo).cloned()).await?;
                 if want.is_some() && want.as_deref() != svc.revision.as_deref() {
                     stale = true;
                     break;

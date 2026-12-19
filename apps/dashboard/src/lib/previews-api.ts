@@ -6,6 +6,7 @@
 import type { Avatar } from "./bots-api";
 import { withSession } from "./code-token";
 import type { NoteRecording, ReplayData } from "./preview-recording";
+import type { Lasting } from "@roll/secrets/types";
 
 /** The image types a served picture may be (roll's `PICTURE_TYPES`): what a replay lets in as `data:`.
  * Here, not in preview-recording.ts: that module is the player, which the canvas doesn't load. */
@@ -19,7 +20,19 @@ import { myMail, setMyMail } from "./previews-mail";
 export const PREVIEW_STATES = ["queued", "awaiting_approval", "creating", "ready", "sleeping", "updating", "failed", "deleting"] as const;
 export type PreviewState = (typeof PREVIEW_STATES)[number];
 
-export type PreviewKind = "postgres" | "redis" | "bucket" | "nosql" | "stream" | "queue" | "tasks" | "search";
+export type PreviewKind = "postgres" | "redis" | "bucket" | "nosql" | "stream" | "queue" | "tasks" | "search" | "neon";
+
+/**
+ * A preview's database from an outside provider's branch API instead of roll's Postgres (docs/previews.md, "A database
+ * that isn't roll's"): a branch of Neon project `project` from branch `parent` (a `br-…` id; none: its default branch), made
+ * with the API key `key` names in roll secrets (`roll://ENV/KEY`, read as whoever saved it). Refused beside a Postgres mask.
+ */
+export interface PreviewDatabase {
+  provider: "neon";
+  project: string;
+  parent?: string;
+  key: string;
+}
 
 export interface PreviewService {
   name: string;
@@ -36,6 +49,29 @@ export interface PreviewService {
   deployed: string | null;
   state: "pending" | "deploying" | "running" | "sleeping" | "failed";
   error: string | null;
+}
+
+/** Another change one of the project's other repos runs at in a preview, in place of its usual
+ * head (`@roll preview with acme/api#481`), followed until it lands or closes. */
+export interface PreviewWith {
+  /** The repo, as the preview's services name theirs. */
+  repo: string;
+  change: string;
+  /** Its number in roll, and its host's merge request's where it's one (what people call it by). */
+  number: number;
+  merge_request?: number;
+  /** Its head as last followed: what that repo's services run. */
+  head: string;
+  /** Where the change is shown. */
+  url?: string;
+  by: string;
+  at: number;
+}
+
+/** The change of `with` that `service` runs, when its repo was paired with one. */
+export function runsWith(p: { with?: PreviewWith[] }, service: { repo: string }): (PreviewWith & { label: string }) | null {
+  const w = p.with?.find((x) => x.repo === service.repo);
+  return w ? { ...w, label: `${w.repo}#${w.merge_request ?? w.number}` } : null;
 }
 
 export interface PreviewResource {
@@ -189,6 +225,9 @@ export interface Preview {
   base_change?: { branch: string; percent: number; phone_percent: number | null; head?: string | null; load_ms?: number | null; lcp_ms?: number | null; a11y_added?: number | null; errors_added?: number | null; text?: TextDiff | null; links_added?: number | null; seo_added?: number | null; api?: TextDiff | null; api_breaking?: string[]; api_unread?: boolean; endpoints?: EndpointTime[] } | null;
   /** The project's other pages (`checks.pages`) at the latest screenshot. */
   pages?: PageCheck[];
+  /** Who signs off on the change's preview as a whole, and who has at its head (the project's
+   * `sign_off`; docs/previews.md, "A sign-off from the people you name"). */
+  sign_off?: PreviewSignOff | null;
   /** Its visual review (`github.visual_review`): whether how its pages look against the baseline was accepted at this head. */
   visual_review?: {
     /** `refused`: someone refused a page at this head (`by`, `reason`): it fails until a new push or an accept. */
@@ -236,6 +275,8 @@ export interface Preview {
   regressions_compared?: boolean;
   /** The branch its change is into, when that isn't its repo's default branch: compared with that branch's preview when the project has one, else main's. */
   base_branch?: string;
+  /** The changes its project's other repos run at here, in place of their usual heads, by repo. */
+  with?: PreviewWith[];
   /** The keys it holds as placeholders (its egress proxy swaps each in for its hosts only), and
    * how many requests had one swapped in or were refused. Never a value. */
   /** How its head came up: when converging it started, and when each step first finished
@@ -247,7 +288,8 @@ export interface Preview {
   notes?: { open: number; unanswered: number };
   /** What of it waits on the caller: only on `GET /v1/previews?for=me`'s rows. `review`: its
    * change asks them for a review of its head; `assigned` and `mentions`: how many of its open
-   * notes are assigned to them, or mention them with no word of theirs after. */
+   * notes are assigned to them, or mention them with no word of theirs after; `sign_off`: it
+   * asked them to sign off at its head and they haven't. */
   waiting?: PreviewWaiting;
   intercepted?: {
     keys: { key: string; hosts: string[] }[];
@@ -500,6 +542,20 @@ export interface PreviewWaiting {
   review: boolean;
   assigned: number;
   mentions: number;
+  sign_off?: boolean;
+}
+
+/** A change's preview's sign-off: `pending` until its preview is up at `head` (nobody was asked
+ * yet), `nobody` when nobody named can be asked, else `waiting` until everyone asked has signed
+ * off there (`signed`). */
+export interface PreviewSignOff {
+  state: "pending" | "nobody" | "waiting" | "signed";
+  /** The project's `sign_off` is `required`: the change can't land in roll until it's signed. */
+  required: boolean;
+  head: string;
+  /** Everyone named, by roll handle: `at` when they signed off at this head; `not_asked` why
+   * they aren't asked (its `author`, or `gone`: no member who opens the project's previews). */
+  people: { name: string; at?: number; not_asked?: "author" | "gone" }[];
 }
 
 /** A note's priority, as its team said it (docs/previews.md, "Notes assigned, with a priority"). */
@@ -853,6 +909,10 @@ export interface PreviewSettings {
   browser_checks?: "report" | "check" | "required";
   /** Open notes on a change's preview: `check` posts `roll/notes`, pending while any is open; `required` also keeps the change from landing in roll. */
   notes?: "off" | "check" | "required";
+  /** The people named sign off on a change's preview at its head: `check` posts `roll/sign-off`, pending until every one asked has; `required` also keeps the change from landing in roll. */
+  sign_off?: "off" | "check" | "required";
+  /** Who signs off: roll handles of the project's members whose role opens its previews (at most 10). */
+  sign_off_people?: string[];
   /** `catch` (default): services send mail to roll's catcher, listed on the preview, never delivered; `deliver`: the project's own mail settings. */
   mail?: "catch" | "deliver";
   /** Its `roll.toml` services get the OpenTelemetry SDK's variables, their spans kept on the preview a few hours. */
@@ -879,6 +939,12 @@ export interface PreviewSettings {
   bypass_issuers?: { issuer: string; audience?: string; subject?: string; claims?: Record<string, string> }[];
   /** Feature flags a reviewer sets for their own view from the page's toolbar. */
   flags?: { name: string; options: string[] }[];
+  /** Where the app takes an OAuth provider's answer on the preview's own host, after roll's stable callback hands it on, for a provider `oauth_callback_paths` doesn't name (unset: Auth.js's `/api/auth/callback/<provider>` for a well-known provider, else `/api/auth/callback/google`). */
+  oauth_callback_path?: string | null;
+  /** A provider's authorize host (`github.com`) → the app's callback path for it, over `oauth_callback_path` and the well-known defaults; at most 20. Also the hosts besides the well-known ones that `/_roll/oauth/start` sends a page's sign-in to. Replaced whole by a patch. */
+  oauth_callback_paths?: Record<string, string>;
+  /** roll's, not a rule: the project's stable OAuth redirect URI to register with the provider (docs/previews.md, "OAuth callbacks"); a trusted preview's services get it as `ROLL_OAUTH_REDIRECT_URI`. Ignored when sent back. */
+  oauth_redirect_uri?: string;
   /** Variables for a family of branches: a branch glob → `{name: value}`, over `env`. */
   env_for: Record<string, Record<string, string>>;
   /** Wake the change's services as soon as a new head is deployed (a warm first visit). */
@@ -908,6 +974,8 @@ export interface PreviewSettings {
    * `"search:<ref>"` → `{"index.field": "redact" | "remove" | "email"}`.
    */
   masking: Record<string, Record<string, string>>;
+  /** Where its database comes from when it isn't roll's Postgres (null: roll's own). A patch replaces it whole. */
+  database?: PreviewDatabase | null;
   /** Which rows a `subset` resource keeps: `"postgres:<ref>"` → its rules. A patch replaces the whole map. */
   subset?: Record<string, SubsetRule>;
   /** Keys the database doesn't declare (an ORM's): `"postgres:<ref>"` → its relations, at most 100. Subsets follow them
@@ -1418,6 +1486,8 @@ export const previewsApi = {
   /** As the person signed in (a session, never a token): a one-use URL into a team-access preview's page `to` (one of its service URLs), good for a minute. */
   visit: (id: string, to: string) => call<{ url: string }>("POST", `${one(id)}/visit`, { to }),
   acceptRegressions: (id: string, head?: string) => call<Preview>("POST", `${one(id)}/regressions/accept`, head ? { head } : {}),
+  /** Sign off on a change's preview as a whole at `head` (409 once a newer push came in): the signed-in person's, when they're asked. */
+  signOff: (id: string, head: string) => call<Preview>("POST", `${one(id)}/sign-off`, { head }),
   acceptVisual: (id: string, head?: string, path?: string, group?: string) =>
     call<Preview>("POST", `${one(id)}/visual/accept`, { ...(head ? { head } : {}), ...(path !== undefined ? { path } : {}), ...(group ? { group } : {}) }),
   /** Refuse how its pages look at `head` (every page, or `path` only), with why. */
@@ -1541,7 +1611,8 @@ export const previewsApi = {
   setMyMail,
   settings: (projectId: string) => call<PreviewSettings>("GET", `${project(projectId)}/settings`),
   /** The rules as saved; `warnings` when the patch named a check rule both under `checks` and by its old name under `github` (`checks`'s kept). */
-  putSettings: (projectId: string, patch: SettingsPatch) => call<PreviewSettings & { warnings?: string[] }>("PUT", `${project(projectId)}/settings`, patch),
+  /** 403 `lasting_approval_required` (with `lasting` and `project`, to ask roll secrets with) when the rules let trusted previews read an environment whose reveals wait on approval and no approval for that is waiting; `lasting_needed`: rules saved before that still wait on one (docs/previews.md, "Secrets"). */
+  putSettings: (projectId: string, patch: SettingsPatch) => call<PreviewSettings & { warnings?: string[]; lasting_needed?: Lasting[] }>("PUT", `${project(projectId)}/settings`, patch),
   usage: (projectId: string) => call<PreviewUsage>("GET", `${project(projectId)}/usage`),
   /** Columns of the project's branched data that look like people's data and aren't masked. */
   maskSuggestions: (projectId: string) => call<MaskSuggestions>("GET", `${project(projectId)}/mask-suggestions`),

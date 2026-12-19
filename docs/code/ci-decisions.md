@@ -73,6 +73,19 @@ rules make this safe:
 What a check runs (`image`, `run`, `env` and the rest) still comes from the tree under test,
 because that is what runs.
 
+`preview = true` is part of what a check runs: it runs on the change's preview environment
+([previews.md](../previews.md#your-own-tests-on-the-preview)), so it's read from the tree under
+test too. Only a change's own head has a preview, which decides three things for such a check:
+
+- The merge queue's run of a batch, the post-merge run of the default branch and a probe settle
+  it as `skipped` ("it runs on a change's preview"), which counts as any skip does. A check
+  named in `[queue] checks` should not be one: the queue wouldn't test it. A change that turns
+  a check into one takes it out of the queue's run of its own batch, as a change that edits its
+  `run` changes what the queue runs: `roll.toml` is reviewed as code is.
+- No pass stands for it and none of its own is kept, whatever `reuse` says: the preview's data is
+  an input that no key names. `paths` still skips it.
+- It's never deferred (`select = "auto"`): no later stage would run it.
+
 ## Affected only
 
 A check whose `paths` match nothing that changed is skipped. Its reason names the patterns and

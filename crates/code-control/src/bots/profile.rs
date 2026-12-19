@@ -7,11 +7,16 @@
 //! - **Preferences** load into the person's own chats with their bots, and with other bots (an
 //!   org's) while they let them (`other_bots`); never into a mention, a routine, a goal, any other
 //!   person's turn or another person's personal bot: those runs are mirrored where others read.
-//! - **Notes** reach a bot only there too, when it asks (`read_my_profile`).
+//! - **Notes** reach a bot only there too, when it asks (`read_my_profile`), and only a bot that
+//!   reads their preferences: `other_bots` is one consent for both.
 //! - **A bot's write is pending** until the person confirms it in their session (its card, or
 //!   `…/confirm`): a pending entry never loads. A bot writes only from a turn that read nothing
-//!   untrusted, by its row or its token's live flow-guard mark. Each write is a receipt on the turn
-//!   the person can undo, with no row in the bot owner's audit log.
+//!   untrusted, by its row or its token's live flow-guard mark; after a turn read private data (its
+//!   live `private` mark) the card says it may carry an org's code out, and an org's bot keeps no
+//!   note then (`org_private`). Each write is a receipt on the turn the person can undo, with no row
+//!   in the bot owner's audit log.
+//! - **Forgetting** (the person's `DELETE`, a bot's forget) keeps the entry a week, restorable
+//!   (`…/restore`, a receipt's Undo); then it's gone.
 //! - **Secrets** never pass through here: `save_to_profile` with kind `secret` opens a card naming
 //!   the person's own roll secrets project ([`crate::ProfileSecrets`]: made on first use, kept by
 //!   id, never one with other members), and the card is `saved` only once the key is there.
@@ -35,8 +40,8 @@ type S = State<Arc<Code>>;
 pub(crate) const SCHEMA: &str = r#"
 -- A person's own profile (bots.md §7.9): what their bots follow and keep for them. `person` is
 -- their roll code owner; `source` `{"kind":"person"}` or `{"kind":"turn","bot":…,"turn":…}`;
--- `pending` a bot's write the person hasn't confirmed (never loaded); `forgotten_at` a bot's
--- forget, which its receipt undoes for a week.
+-- `pending` a bot's write the person hasn't confirmed (never loaded); `forgotten_at` a forget (the
+-- person's or a bot's), undone for a week (`…/restore`, a bot's receipt), then deleted.
 CREATE TABLE IF NOT EXISTS person_profile (
     id TEXT PRIMARY KEY,
     person TEXT NOT NULL,
@@ -50,11 +55,14 @@ CREATE TABLE IF NOT EXISTS person_profile (
     confirmed_at INTEGER
 );
 CREATE INDEX IF NOT EXISTS person_profile_person ON person_profile (person, kind, created_at);
--- `secrets_project`: the roll secrets project of their profile's secrets, by id (never by name).
+-- `secrets_project`: the roll secrets project of their profile's secrets, by id (never by name);
+-- `secrets_claim`, `secrets_claim_at`: who's making it now, so two first cards make one.
 CREATE TABLE IF NOT EXISTS person_profile_settings (
     person TEXT PRIMARY KEY,
     other_bots INTEGER NOT NULL DEFAULT 1,
     secrets_project TEXT,
+    secrets_claim TEXT,
+    secrets_claim_at INTEGER,
     updated_at INTEGER NOT NULL
 );
 "#;
@@ -65,11 +73,17 @@ pub(crate) const TEXT_MAX: usize = 2 << 10;
 pub(crate) const ENTRIES: i64 = 200;
 /// The most of a person's preferences a turn loads.
 pub(crate) const LOAD_MAX: usize = 8 << 10;
+/// The most bot-written entries a person has waiting for their yes (429 `too_many_pending`).
+pub(crate) const PENDING_MAX: i64 = 20;
+/// The most open profile cards (confirm and secret) a person has (429 `too_many_cards`).
+pub(crate) const CARDS_MAX: i64 = 10;
+/// How long a claim to make a person's profile project holds before another call may take it.
+const CLAIM_S: i64 = 60;
 /// The longest secret's name a bot may ask for.
 pub(crate) const SECRET_NAME_MAX: usize = 64;
 /// The environment of the person's profile project that holds their profile's secrets.
 pub(crate) const SECRETS_ENV: &str = "profile";
-/// How long a bot's forget can be undone.
+/// How long a forget (the person's or a bot's) can be undone.
 const FORGOTTEN_KEPT_S: i64 = 7 * 86_400;
 /// The tools whose successful calls by a bot's turn aren't in the bot owner's audit log
 /// (`mcp.call`): they write only the turn's own person's profile. A refused one is logged, by name;
@@ -84,6 +98,7 @@ pub(crate) fn routes() -> Router<Arc<Code>> {
         .route("/v1/code/me/profile/settings", put(settings))
         .route("/v1/code/me/profile/{id}", patch(edit).delete(remove))
         .route("/v1/code/me/profile/{id}/confirm", post(confirm))
+        .route("/v1/code/me/profile/{id}/restore", post(restore))
         .route("/v1/code/agents/{owner}/bots/{handle}/profile", get(bot_read).post(bot_save))
         .route("/v1/code/agents/{owner}/bots/{handle}/profile/{id}", axum::routing::delete(bot_forget))
 }
@@ -117,6 +132,28 @@ fn list(code: &Code, person: &str, kind: &str, pending: bool) -> Result<Vec<Valu
     )?)
 }
 
+/// A person's entries forgotten in the last week (theirs or a bot's), newest forget first, each with
+/// its `forgotten_at`: what `…/restore` brings back.
+fn forgotten(code: &Code, person: &str) -> Result<Vec<Value>> {
+    Ok(code.db.sql().query(
+        &format!("SELECT {COLS}, forgotten_at FROM person_profile WHERE person = ? AND forgotten_at >= ? ORDER BY forgotten_at DESC, id DESC LIMIT ?"),
+        params![person, now() - FORGOTTEN_KEPT_S, ENTRIES],
+        |r| {
+            let mut e = entry_json(code, r)?;
+            e["forgotten_at"] = json!(r.get::<_, i64>(7)?);
+            Ok(e)
+        },
+    )?)
+}
+
+/// A forgotten entry back (the person's restore, a bot's forget undone), while its week lasts.
+fn unforget(code: &Code, person: &str, id: &str) -> Result<usize> {
+    Ok(code.db.sql().execute(
+        "UPDATE person_profile SET forgotten_at = NULL WHERE person = ? AND id = ? AND forgotten_at >= ?",
+        params![person, id, now() - FORGOTTEN_KEPT_S],
+    )?)
+}
+
 fn entry(code: &Code, person: &str, id: &str) -> Result<Value> {
     code.db
         .sql()
@@ -125,7 +162,8 @@ fn entry(code: &Code, person: &str, id: &str) -> Result<Value> {
         .ok_or_else(|| Error::NotFound(format!("profile entry {id}")))
 }
 
-/// Whether bots that aren't the person's own read their preferences in their chats (default on).
+/// Whether bots that aren't the person's own read their preferences and notes in their chats
+/// (default on).
 pub(crate) fn other_bots(code: &Code, person: &str) -> bool {
     code.db.sql().query_row("SELECT other_bots FROM person_profile_settings WHERE person = ?", [person], |r| r.get::<_, i64>(0)).optional().ok().flatten().is_none_or(|v| v != 0)
 }
@@ -134,10 +172,11 @@ fn secrets_project(code: &Code, person: &str) -> Option<String> {
     code.db.sql().query_row("SELECT secrets_project FROM person_profile_settings WHERE person = ?", [person], |r| r.get::<_, Option<String>>(0)).optional().ok().flatten().flatten()
 }
 
-/// Whether `bot`'s turn for `person` reads their preferences: only in their own chat with it
-/// (`in_chat`: its run is theirs alone in the agents mirror), from their own bot always, from an
-/// org's bot while they let it, and never from another person's personal bot.
-pub(crate) fn reads_preferences(code: &Code, bot: &BotRow, person: &str, in_chat: bool) -> bool {
+/// Whether `bot`'s turn for `person` reads their profile (preferences and notes alike): only in
+/// their own chat with it (`in_chat`: its run is theirs alone in the agents mirror), from their own
+/// bot always, from an org's bot while they let it (`other_bots`: consent to send it to that bot's
+/// model and credential), and never from another person's personal bot.
+pub(crate) fn reads_profile(code: &Code, bot: &BotRow, person: &str, in_chat: bool) -> bool {
     let theirs = bot.owner_user.as_deref() == Some(person);
     in_chat && person != OPERATOR && (theirs || (!bot.personal() && other_bots(code, person)))
 }
@@ -154,13 +193,24 @@ fn body_text(b: &Value) -> Result<String> {
     Ok(text.to_string())
 }
 
+/// A person's forgotten entries past their week, gone for good: on each of their profile's writes and
+/// forgets (unseen and unrestorable before that: [`forgotten`], [`unforget`]).
+fn purge(c: &code_sql::Conn<'_>, person: &str) -> code_sql::Result<()> {
+    c.execute("DELETE FROM person_profile WHERE person = ? AND forgotten_at IS NOT NULL AND forgotten_at < ?", params![person, now() - FORGOTTEN_KEPT_S])?;
+    Ok(())
+}
+
 /// Inside a write: a new entry, once forgotten ones past their week are gone and the person has
-/// room (429 `profile_full`).
+/// room: their own entries count toward [`ENTRIES`] (429 `profile_full`), a bot's pending ones
+/// toward [`PENDING_MAX`] apart (429 `too_many_pending`), so a bot never crowds out the person.
 fn insert(c: &code_sql::Conn<'_>, id: &str, person: &str, kind: &str, text: &str, source: &Value, pending: bool) -> Result<()> {
     let t = now();
-    c.execute("DELETE FROM person_profile WHERE person = ? AND forgotten_at IS NOT NULL AND forgotten_at < ?", params![person, t - FORGOTTEN_KEPT_S])?;
-    let n: i64 = c.query_row("SELECT COUNT(*) FROM person_profile WHERE person = ?", [person], |r| r.get(0))?;
-    if n >= ENTRIES {
+    purge(c, person)?;
+    let n: i64 = c.query_row("SELECT COUNT(*) FROM person_profile WHERE person = ? AND pending = ?", params![person, pending as i64], |r| r.get(0))?;
+    if pending && n >= PENDING_MAX {
+        return Err(Error::Coded(429, "too_many_pending", format!("The profile has {PENDING_MAX} entries waiting for its person's yes: they answer those first ({PAGE}).")));
+    }
+    if !pending && n >= ENTRIES {
         return Err(Error::Coded(429, "profile_full", format!("A profile keeps at most {ENTRIES} entries: forget some first ({PAGE}).")));
     }
     c.execute(
@@ -173,6 +223,19 @@ fn insert(c: &code_sql::Conn<'_>, id: &str, person: &str, kind: &str, text: &str
 /// The key of an entry's confirmation card.
 fn confirm_key(id: &str) -> String {
     format!("profile_confirm:{id}")
+}
+
+/// 429 `too_many_cards` when the person already has [`CARDS_MAX`] profile cards open.
+fn room_for_card(code: &Code, person: &str) -> Result<()> {
+    let open: i64 = code.db.sql().query_row(
+        "SELECT COUNT(*) FROM bot_requests WHERE for_user = ? AND state = 'open' AND (key LIKE 'profile_confirm:%' OR key LIKE 'profile_secret:%')",
+        [person],
+        |r| r.get(0),
+    )?;
+    if open >= CARDS_MAX {
+        return Err(Error::Coded(429, "too_many_cards", format!("Your person has {CARDS_MAX} profile cards waiting: they answer those first.")));
+    }
+    Ok(())
 }
 
 /// An entry's open confirmation card withdrawn (it was confirmed elsewhere, deleted or undone).
@@ -193,14 +256,16 @@ fn person(code: &Code, caller: &Caller) -> Result<String> {
     match caller {
         Caller::Anonymous => Err(Error::Unauthorized),
         Caller::Owner { id, bot: None, .. } if caller.agent().is_none() && code.db.owner_by_id(id)?.is_some_and(|o| o.kind == OwnerKind::User) => Ok(id.clone()),
-        Caller::Admin => Err(Error::NotFound("the operator's profile: only a person has one".into())),
+        // A signed-in admin is their own person here (`bots::acting_person`); the operator isn't.
+        Caller::Admin => super::acting_person(caller).filter(|p| p != super::OPERATOR).ok_or_else(|| Error::NotFound("the operator's profile: only a person has one".into())),
         _ => Err(Error::Forbidden("A profile is a person's own: sign in as them.".into())),
     }
 }
 
 fn profile_json(code: &Code, person: &str) -> Result<Value> {
     Ok(json!({
-        "preferences": list(code, person, "preference", true)?, "notes": list(code, person, "note", true)?, "other_bots": other_bots(code, person),
+        "preferences": list(code, person, "preference", true)?, "notes": list(code, person, "note", true)?, "forgotten": forgotten(code, person)?,
+        "other_bots": other_bots(code, person),
         "secrets": secrets_project(code, person).map(|p| json!({ "project": p, "environment": SECRETS_ENV })),
     }))
 }
@@ -269,10 +334,14 @@ async fn confirm(State(code): S, caller: Caller, via: Via, Path(id): Path<String
 }
 
 /// `DELETE /v1/code/me/profile/{id}` (→ 204): the person, any credential of theirs (forgetting
-/// can't poison anything).
+/// can't poison anything). Kept a week in `forgotten`, as a bot's forget is: `…/restore` brings it
+/// back, so a token of theirs that forgets everything loses nothing for good.
 async fn remove(State(code): S, caller: Caller, Path(id): Path<String>) -> Result<StatusCode> {
     let p = person(&code, &caller)?;
-    let n = code.db.sql().execute("DELETE FROM person_profile WHERE person = ? AND id = ?", params![p, id])?;
+    let n = code.db.sql().write(|c| {
+        purge(c, &p)?;
+        c.execute("UPDATE person_profile SET forgotten_at = ? WHERE person = ? AND id = ? AND forgotten_at IS NULL", params![now(), p, id])
+    })?;
     if n == 0 {
         return Err(Error::NotFound(format!("profile entry {id}")));
     }
@@ -281,10 +350,22 @@ async fn remove(State(code): S, caller: Caller, Path(id): Path<String>) -> Resul
     Ok(StatusCode::NO_CONTENT)
 }
 
+/// `POST /v1/code/me/profile/{id}/restore` (→ `ProfileEntry`): the person, in their session, brings
+/// back an entry forgotten in the last week, as it was (a pending one still waits for their yes).
+async fn restore(State(code): S, caller: Caller, via: Via, Path(id): Path<String>) -> Result<Json<Value>> {
+    let p = person(&code, &caller)?;
+    code.person_decides(&caller, via, "Restoring what was forgotten from your profile", PAGE)?;
+    if unforget(&code, &p, &id)? == 0 {
+        return Err(Error::NotFound(format!("a profile entry {id} forgotten in the last week")));
+    }
+    push(&code, &p);
+    Ok(Json(entry(&code, &p, &id)?))
+}
+
 /// `PUT /v1/code/me/profile/settings` (`{other_bots}` → `Profile`): the person, in their session.
 async fn settings(State(code): S, caller: Caller, via: Via, Body(b): Body) -> Result<Json<Value>> {
     let p = person(&code, &caller)?;
-    code.person_decides(&caller, via, "Changing who reads your preferences", PAGE)?;
+    code.person_decides(&caller, via, "Changing who reads your preferences and notes", PAGE)?;
     let on = b.get("other_bots").and_then(Value::as_bool).ok_or_else(|| Error::Invalid("other_bots is true or false".into()))?;
     code.db.sql().execute(
         "INSERT INTO person_profile_settings (person, other_bots, updated_at) VALUES (?, ?, ?) ON CONFLICT (person) DO UPDATE SET other_bots = excluded.other_bots, updated_at = excluded.updated_at",
@@ -354,6 +435,14 @@ pub(crate) fn turn_untrusted(code: &Code, me: &BotCaller, headers: &HeaderMap) -
     }
 }
 
+/// What a bot's turn read that isn't public in the last hour (its token's live flow-guard `private`
+/// mark: the tool that read it), if it did. Reading the person's own profile marks it too, and that's
+/// theirs, not an org's: that mark never hides another read ([`crate::mcp_flow::PROFILE_READ`]).
+fn turn_private(code: &Code, headers: &HeaderMap) -> Result<Option<String>> {
+    let Some(b) = crate::mcp::bearer(headers) else { return Ok(None) };
+    Ok(crate::mcp_flow::private_now(code, &b)?.filter(|what| what != crate::mcp_flow::PROFILE_READ))
+}
+
 /// Writes only in the person's own signed-in chat, from a turn that holds nothing untrusted.
 fn may_write(code: &Code, me: &BotCaller, person: &str, headers: &HeaderMap) -> Result<()> {
     let name = code.owner_name_of(person);
@@ -371,17 +460,20 @@ fn may_write(code: &Code, me: &BotCaller, person: &str, headers: &HeaderMap) -> 
 }
 
 /// `GET …/bots/{handle}/profile` (→ `BotProfileRead`): in the person's own chat, their confirmed
-/// preferences (when this bot reads them) and notes; elsewhere nothing of them.
+/// preferences and notes when this bot reads them (`[]` and `…_off` when it doesn't); elsewhere
+/// nothing of them.
 async fn bot_read(State(code): S, caller: Caller, Path((owner, handle)): Path<(String, String)>) -> Result<Json<Value>> {
     let (me, p) = turn_person(&code, &caller, &owner, &handle)?;
     let in_chat = me.chat.is_some();
-    let reads = reads_preferences(&code, &me.bot, &p, in_chat);
+    let reads = reads_profile(&code, &me.bot, &p, in_chat);
+    let of = |kind| -> Result<Vec<Value>> { if reads { list(&code, &p, kind, false) } else { Ok(vec![]) } };
     Ok(Json(json!({
         "person": code.owner_name_of(&p),
         "in_chat": in_chat,
-        "preferences": if reads { list(&code, &p, "preference", false)? } else { vec![] },
+        "preferences": of("preference")?,
         "preferences_off": !reads,
-        "notes": if in_chat { Value::from(list(&code, &p, "note", false)?) } else { Value::Null },
+        "notes": if in_chat { Value::from(of("note")?) } else { Value::Null },
+        "notes_off": !reads,
     })))
 }
 
@@ -398,6 +490,21 @@ async fn bot_save(State(code): S, caller: Caller, headers: HeaderMap, Path((owne
         return secret_card(&code, me, &p, &turn, &b).await;
     }
     let text = body_text(&b)?;
+    // An org's bot reaches only its org's repos, so what it read that isn't public is the org's.
+    let org = (!me.bot.personal()).then(|| code.owner_name_of(&me.bot.owner_id));
+    let private = turn_private(&code, &headers)?;
+    if let (Some(what), Some(org), "note") = (&private, &org, kind.as_str()) {
+        let name = code.owner_name_of(&p);
+        return Err(Error::Coded(
+            403,
+            "org_private",
+            format!(
+                "This turn read {org}'s private data in the last hour ({what}), so @{handle} keeps no note in @{name}'s profile: what it read stays in {org}. \
+                 A note about {org}'s work goes in `remember`; @{name} can write their own on {PAGE}."
+            ),
+        ));
+    }
+    room_for_card(&code, &p)?;
     let id = new_id("ppf");
     let acting = super::manage::turn_acting(&code, &me.bot, &turn)?.ok_or_else(|| Error::Forbidden("This token's turn is gone.".into()))?;
     let action = code.db.sql().write(|c| -> Result<String> {
@@ -405,10 +512,19 @@ async fn bot_save(State(code): S, caller: Caller, headers: HeaderMap, Path((owne
         Ok(super::manage::private_receipt(c, &acting, "profile.saved", &id, &format!("Asked to keep a {kind} in your profile"), &json!({}))?)
     })?;
     let by = format!("{}/{}", code.owner_name_of(&me.bot.owner_id), me.bot.handle);
-    let whose = if me.bot.personal() { "your own bot".to_string() } else { format!("{}'s bot", code.owner_name_of(&me.bot.owner_id)) };
+    let whose = match &org {
+        None => "your own bot".to_string(),
+        Some(org) => format!("{org}'s bot"),
+    };
+    // Profile text outlives the person's membership: say when it may carry an org's code out.
+    let carried = match (&private, &org) {
+        (None, _) => String::new(),
+        (Some(what), Some(org)) => format!("\n\nWritten after @{by} read {org}'s private data ({what}): it leaves {org} with you if you keep it."),
+        (Some(what), None) => format!("\n\nWritten after @{by} read private data in the last hour ({what}): if that was an org's, it leaves the org with you if you keep it."),
+    };
     let payload = json!({
         "title": format!("@{by} wants to keep a {kind} in your profile"),
-        "body": format!("Written by @{by} ({whose}) in your chat with it:\n\n> {}\n\nIt reaches your bots only once you confirm it.", text.replace('\n', "\n> ")),
+        "body": format!("Written by @{by} ({whose}) in your chat with it:\n\n> {}{carried}\n\nIt reaches your bots only once you confirm it.", text.replace('\n', "\n> ")),
         "options": [{ "id": "confirm", "label": "Keep it", "primary": true }, { "id": "decline", "label": "Don't keep it" }],
         "data": { "for": "profile_confirm", "entry": id, "kind": kind, "by": me.bot.id, "handles": { "by": by } },
     });
@@ -435,18 +551,9 @@ fn secret_name(b: &Value) -> Result<String> {
 /// they set the value themselves, and the card is `saved` only once it's there ([`check_saved`]).
 async fn secret_card(code: &Code, me: &BotCaller, person: &str, turn: &str, b: &Value) -> Result<(StatusCode, Json<Value>)> {
     let name = secret_name(b)?;
+    room_for_card(code, person)?;
     let backend = code.profile_secrets().ok_or_else(|| Error::Coded(409, "no_secrets", "roll secrets isn't on this server: a secret can't be kept in a profile here.".into()))?;
-    let known = secrets_project(code, person);
-    let project = backend.ensure_project(person, known.as_deref(), SECRETS_ENV).await.map_err(|e| match e.downcast_ref::<crate::Refused>() {
-        Some(r) => Error::Coded(409, "profile_project", format!("Your profile's secrets project can't be used: {}", r.0)),
-        None => Error::Unavailable(format!("roll secrets couldn't make your profile's project: {e}")),
-    })?;
-    if known.as_deref() != Some(project.as_str()) {
-        code.db.sql().execute(
-            "INSERT INTO person_profile_settings (person, secrets_project, updated_at) VALUES (?, ?, ?) ON CONFLICT (person) DO UPDATE SET secrets_project = excluded.secrets_project, updated_at = excluded.updated_at",
-            params![person, project, now()],
-        )?;
-    }
+    let project = profile_project(code, person, backend.as_ref()).await?;
     let session: String = code.db.sql().query_row("SELECT session_id FROM bot_turns WHERE id = ?", [turn], |r| r.get(0))?;
     let payload = json!({
         "title": format!("Keep {name} in your own secrets"),
@@ -462,6 +569,47 @@ async fn secret_card(code: &Code, me: &BotCaller, person: &str, turn: &str, b: &
     let (status, Json(mut v)) = super::requests::approval(code, &session, turn, person, &payload, None, &key)?;
     v["status"] = json!("waiting_on_person");
     Ok((status, Json(v)))
+}
+
+/// The person's profile project, made once: the call that claims the person's row (one write,
+/// keyed by them) makes it and keeps its id; another call meanwhile waits for that id rather than
+/// making a second. A kept one is used while it's still theirs alone (a new one if it's gone).
+async fn profile_project(code: &Code, person: &str, backend: &dyn crate::ProfileSecrets) -> Result<String> {
+    let refused = |e: anyhow::Error| match e.downcast_ref::<crate::Refused>() {
+        Some(r) => Error::Coded(409, "profile_project", format!("Your profile's secrets project can't be used: {}", r.0)),
+        None => Error::Unavailable(format!("roll secrets couldn't make your profile's project: {e}")),
+    };
+    for _ in 0..40 {
+        let claim = new_id("pcl");
+        let (known, mine) = code.db.sql().write(|c| -> code_sql::Result<(Option<String>, bool)> {
+            let t = now();
+            c.execute("INSERT INTO person_profile_settings (person, updated_at) VALUES (?, ?) ON CONFLICT (person) DO NOTHING", params![person, t])?;
+            let (project, by, at): (Option<String>, Option<String>, Option<i64>) =
+                c.query_row("SELECT secrets_project, secrets_claim, secrets_claim_at FROM person_profile_settings WHERE person = ?", [person], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?;
+            if project.is_some() || (by.is_some() && at.is_some_and(|a| a > t - CLAIM_S)) {
+                return Ok((project, false));
+            }
+            c.execute("UPDATE person_profile_settings SET secrets_claim = ?, secrets_claim_at = ? WHERE person = ?", params![claim, t, person])?;
+            Ok((None, true))
+        })?;
+        let made = match (known, mine) {
+            (Some(p), _) => backend.ensure_project(person, Some(&p), SECRETS_ENV).await.map_err(refused)?,
+            (None, true) => backend.ensure_project(person, None, SECRETS_ENV).await.map_err(|e| {
+                let _ = code.db.sql().execute("UPDATE person_profile_settings SET secrets_claim = NULL WHERE person = ? AND secrets_claim = ?", params![person, claim]);
+                refused(e)
+            })?,
+            (None, false) => {
+                tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+                continue;
+            }
+        };
+        code.db.sql().execute(
+            "UPDATE person_profile_settings SET secrets_project = ?, secrets_claim = NULL, updated_at = ? WHERE person = ?",
+            params![made, now(), person],
+        )?;
+        return Ok(made);
+    }
+    Err(Error::Unavailable("Your profile's secrets project is still being made: try again in a moment.".into()))
 }
 
 /// `BotRequest.profile_secret`: the key a profile-secret card asks for, where, and how to set it.
@@ -509,7 +657,7 @@ async fn bot_forget(State(code): S, caller: Caller, headers: HeaderMap, Path((ow
 pub(crate) fn undo(code: &Code, person: &str, kind: &str, id: &str) -> Result<()> {
     let n = match kind {
         "profile.saved" => code.db.sql().execute("DELETE FROM person_profile WHERE person = ? AND id = ?", params![person, id])?,
-        _ => code.db.sql().execute("UPDATE person_profile SET forgotten_at = NULL WHERE person = ? AND id = ?", params![person, id])?,
+        _ => unforget(code, person, id)?,
     };
     if n == 0 {
         return Err(Error::Coded(409, "undone", "That entry is gone from the profile already.".into()));
@@ -529,7 +677,7 @@ pub(crate) fn prompt_part(code: &Code, rights: &BotCaller, owner: &str) -> Resul
     let name = format!("@{}", code.owner_name_of(p));
     let mut parts = Vec::new();
     let mut n = 0;
-    if reads_preferences(code, &rights.bot, p, rights.chat.is_some()) {
+    if reads_profile(code, &rights.bot, p, rights.chat.is_some()) {
         let mut left = LOAD_MAX;
         let mut lines = Vec::new();
         for e in list(code, p, "preference", false)? {

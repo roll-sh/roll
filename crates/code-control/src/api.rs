@@ -192,6 +192,7 @@ pub fn router(code: Arc<Code>) -> Router {
         .route("/v1/code/changes/{id}/revise", post(revise))
         .route("/v1/code/changes/{id}/land", post(land_change))
         .route("/v1/code/changes/{id}/close", post(close_change))
+        .route("/v1/code/changes/{id}/revert", post(revert_change))
         .route("/v1/code/changes/{id}/reopen", post(reopen_change))
         .route("/v1/code/changes/{id}/update", post(update_branch))
         .route("/v1/code/changes/{id}/checks", post(report_check))
@@ -208,6 +209,11 @@ pub fn router(code: Arc<Code>) -> Router {
         .route("/v1/code/github/me/authorize", post(github_authorize))
         .route("/v1/code/github/me/install", post(github_install))
         .route("/v1/code/github/me/repos", get(github_my_repos))
+        .route("/v1/code/owners/{owner}/github", get(owner_github))
+        .route("/v1/code/owners/{owner}/github/repos", get(owner_github_repos))
+        .route("/v1/code/owners/{owner}/github/connect", post(owner_github_connect))
+        .route("/v1/code/owners/{owner}/github/bind", post(owner_github_bind))
+        .route("/v1/code/owners/{owner}/github/{installation}", axum::routing::delete(owner_github_unbind))
         .route("/v1/code/github/callback", get(github_callback))
         // GitHub sends payloads up to 25 MB (a push with many commits); axum's default is 2 MB.
         .route("/v1/code/github/webhook", post(github_webhook).layer(axum::extract::DefaultBodyLimit::max(25 << 20)))
@@ -220,9 +226,12 @@ pub fn router(code: Arc<Code>) -> Router {
         .merge(crate::bots::api::routes())
         .merge(crate::chatops::api::routes())
         .merge(crate::inbox::routes())
+        .merge(crate::milestones::routes())
         .merge(crate::mine::routes())
         .merge(crate::reactions::routes())
         .merge(crate::viewed::routes())
+        .merge(crate::attachments::routes())
+        .merge(crate::mail::routes())
         .merge(crate::auto_land::routes())
         .merge(crate::releases::routes())
         .merge(crate::archive::routes())
@@ -562,8 +571,8 @@ struct SearchQuery {
 async fn search_documents(State(code): S, caller: Caller, ext: axum::http::Extensions, Q(q): Q<SearchQuery>) -> Result<Json<Value>> {
     // A scoped grant (the operator's caller here, narrowed by the gate) keeps only the repos it may
     // read before the page is cut.
-    let reach = code.grant_reach.get().filter(|_| roll_auth::Grant::on(&ext).is_some()).cloned();
-    let reads = |repo: &str| reach.as_ref().is_none_or(|r| r.reads(&ext, repo));
+    let reader = code.grant_reach.get().and_then(|r| r.reader(&ext));
+    let reads = |repo: &str| reader.as_ref().is_none_or(|r| r(repo));
     Ok(Json(code.search_documents(&caller, &q.q, q.kinds.as_deref(), q.limit.unwrap_or(20), &reads).await?))
 }
 
@@ -1085,6 +1094,10 @@ struct ChangesQuery {
     review_requested: Option<String>,
     /// `true`: only drafts; `false`: none.
     draft: Option<bool>,
+    /// Assigned to this person (`@me`: the caller), any case; `none`: to nobody.
+    assignee: Option<String>,
+    /// In this milestone (its number); `none`: in none; `*`: in any.
+    milestone: Option<String>,
 }
 
 fn is_me(v: Option<&str>) -> bool {
@@ -1147,7 +1160,12 @@ async fn list_changes(
         (Some(agent), Some(_)) if is_me(q.review_requested.as_deref()) => Some((crate::review::ReviewerKind::Agent.as_str(), agent)),
         (_, name) => name.map(|name| (crate::review::ReviewerKind::User.as_str(), name)),
     };
-    let filter = crate::db::ChangeFilter { states: &states, before: q.before, q: q.q.as_deref(), author, label, review_requested, draft: q.draft };
+    let (assignee, unassigned) = match person_filter(&caller, q.assignee.as_deref())? {
+        Some(a) if a.eq_ignore_ascii_case("none") => (None, true),
+        a => (a, false),
+    };
+    let milestone = crate::milestones::Narrow::parse(q.milestone.as_deref())?;
+    let filter = crate::db::ChangeFilter { states: &states, before: q.before, q: q.q.as_deref(), author, label, review_requested, draft: q.draft, assignee, unassigned, milestone };
     code.settings(&r).await;
     let list = code.db.change_page(&r.id, &filter, limit)?;
     for c in &list {
@@ -1228,7 +1246,14 @@ async fn change_revisions(State(code): S, caller: Caller, Path(id): Path<String>
 
 async fn update_change(State(code): S, caller: Caller, Path(id): Path<String>, Body(b): Body) -> Result<Json<Change>> {
     let (r, c) = code.writable_change(&caller, &id)?;
+    // A person gives a pull request to someone, never a bot (as an issue's assignee).
+    if b.get("assignee").is_some() && caller.bot().is_some() {
+        return Err(Error::Coded(403, "cannot_summon", "A bot doesn't assign pull requests: a person does.".into()));
+    }
     let by = crate::inbox::person(&code, &caller)?;
+    if let Some(m) = b.get("milestone") {
+        crate::milestones::set_on(&code, &r, crate::milestones::Subject::Change(&c.id), m, by.as_deref())?;
+    }
     Ok(Json(code.update_change_by(&r, &c, &b, by.as_deref())?))
 }
 
@@ -1238,9 +1263,18 @@ async fn approve_run(State(code): S, caller: Caller, Path(id): Path<String>) -> 
     Ok(Json(code.approve_run(&r, &caller, &c)?))
 }
 
+/// A land or enqueue request's `method`: how the change lands from now on (`squash`, or `rebase`:
+/// its commits as they are). The change as it reads after.
+fn land_method(code: &Code, c: Change, b: &Value) -> Result<Change> {
+    let Some(m) = b.get("method") else { return Ok(c) };
+    code.set_land_method(&c, m.as_str().ok_or_else(|| Error::Invalid("method is rebase or squash".into()))?)?;
+    code.change_or_404(&c.id)
+}
+
 async fn enqueue(State(code): S, caller: Caller, Path(id): Path<String>, Body(b): Body) -> Result<(StatusCode, Json<Value>)> {
     let (r, c) = code.writable_change(&caller, &id)?;
     Code::refuse_bot_land(&caller)?;
+    let c = land_method(&code, c, &b)?;
     let lane = lane(&b)?;
     let v = code.enqueue(&r, &c, lane, &caller).await?;
     Ok(landed_or_queued(v))
@@ -1271,6 +1305,7 @@ async fn revise(State(code): S, caller: Caller, Path(id): Path<String>, Body(b):
 async fn land_change(State(code): S, caller: Caller, Path(id): Path<String>, Body(b): Body) -> Result<(StatusCode, Json<Value>)> {
     let (r, c) = code.writable_change(&caller, &id)?;
     Code::refuse_bot_land(&caller)?;
+    let c = land_method(&code, c, &b)?;
     Ok(landed_or_queued(code.land_change(&r, &caller, &c, bypass(&b)?, lane(&b)?).await?))
 }
 
@@ -1282,6 +1317,15 @@ async fn unstored_target(State(code): S, caller: Caller, ext: axum::http::Extens
 
 async fn store_unstored(State(code): S, caller: Caller, ext: axum::http::Extensions, Path((id, fp)): Path<(String, String)>, Body(b): Body) -> Result<Json<Value>> {
     Ok(Json(code.store_unstored(&caller, &crate::SecretsAsker::of(&ext), &id, &fp, &b).await?))
+}
+
+/// `POST /changes/{id}/revert`: a new pull request undoing a landed one (GitHub's Revert button).
+async fn revert_change(State(code): S, caller: Caller, Path(id): Path<String>) -> Result<(StatusCode, Json<Change>)> {
+    let (r, c) = code.writable_change(&caller, &id)?;
+    Code::refuse_agent_revert(&caller)?;
+    let made = code.revert_change(&r, &caller, &c).await?;
+    code.contributed(&caller, &r.id, crate::profile::Contribution::Change, 1);
+    Ok((StatusCode::CREATED, Json(made)))
 }
 
 async fn close_change(State(code): S, caller: Caller, Path(id): Path<String>) -> Result<Json<Change>> {
@@ -1353,6 +1397,8 @@ struct WorkQuery {
     author: Option<String>,
     /// Assigned to this person (`@me`: the caller), any case; `none`: to nobody.
     assignee: Option<String>,
+    /// In this milestone (its number); `none`: in none; `*`: in any.
+    milestone: Option<String>,
 }
 
 async fn list_work(
@@ -1384,7 +1430,8 @@ async fn list_work(
         a => (a, false),
     };
     let label = name_filter(q.label.as_deref())?;
-    let filter = crate::db::WorkFilter { states: &states, label, author, assignee, unassigned, before: q.before, q: q.q.as_deref() };
+    let milestone = crate::milestones::Narrow::parse(q.milestone.as_deref())?;
+    let filter = crate::db::WorkFilter { states: &states, label, author, assignee, unassigned, milestone, before: q.before, q: q.q.as_deref() };
     let list = code.db.work_page(&r.id, &filter, limit)?;
     Ok(Json(list.into_iter().map(|mut w| {
         w.repo = r.full_name();
@@ -1441,6 +1488,9 @@ async fn get_work(State(code): S, caller: Caller, Path(id): Path<String>) -> Res
 
 async fn update_work(State(code): S, caller: Caller, Path(id): Path<String>, Body(b): Body) -> Result<Json<WorkItem>> {
     let (r, w) = code.writable_work(&caller, &id)?;
+    if let Some(m) = b.get("milestone") {
+        crate::milestones::set_on(&code, &r, crate::milestones::Subject::Work(&w.id), m, None)?;
+    }
     if b.get("parent_id").is_some() || b.get("acceptance").is_some() {
         code.set_child(&caller, &r, &w, &b)?;
     }
@@ -1634,6 +1684,33 @@ async fn github_authorize(State(code): S, caller: Caller, Body(b): Body) -> Resu
 
 async fn github_install(State(code): S, caller: Caller, Body(b): Body) -> Result<Response> {
     crate::github::people::install(&code, &caller, &b).await
+}
+
+/// An owner's one GitHub connection (`github::bindings`).
+async fn owner_github(State(code): S, caller: Caller, Path(owner): Path<String>) -> Result<Json<Value>> {
+    Ok(Json(crate::github::bindings::show(&code, &caller, &owner).await?))
+}
+
+#[derive(Deserialize)]
+struct OwnerGitHubQuery {
+    q: Option<String>,
+}
+
+async fn owner_github_repos(State(code): S, caller: Caller, Path(owner): Path<String>, Q(q): Q<OwnerGitHubQuery>) -> Result<Json<Value>> {
+    Ok(Json(crate::github::bindings::repos(&code, &caller, &owner, q.q.as_deref()).await?))
+}
+
+async fn owner_github_connect(State(code): S, caller: Caller, Path(owner): Path<String>, Body(b): Body) -> Result<Response> {
+    crate::github::bindings::connect(&code, &caller, &owner, &b).await
+}
+
+async fn owner_github_bind(State(code): S, caller: Caller, Path(owner): Path<String>, Body(b): Body) -> Result<Json<Value>> {
+    Ok(Json(crate::github::bindings::bind_route(&code, &caller, &owner, &b).await?))
+}
+
+async fn owner_github_unbind(State(code): S, caller: Caller, Path((owner, installation)): Path<(String, u64)>) -> Result<StatusCode> {
+    crate::github::bindings::unbind(&code, &caller, &owner, installation).await?;
+    Ok(StatusCode::NO_CONTENT)
 }
 
 async fn github_disconnect(State(code): S, caller: Caller, Q(q): Q<GitHubMeQuery>) -> Result<StatusCode> {

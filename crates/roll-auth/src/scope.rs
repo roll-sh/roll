@@ -758,8 +758,11 @@ pub enum Target {
     One(Resource),
     /// A list of a product's resources: rules that name resources filter it.
     List { product: String },
-    /// A new resource, made in a workspace project when one is named.
-    Create { product: String, project: Option<String>, environment: Option<String> },
+    /// A new resource, made in a workspace project when one is named. `unprotected`: the product
+    /// makes it unprotected (a database's own mark, [`Resource::protected`], starts off; a body
+    /// asking for it is a stronger action), so a rule limited to unprotected resources (a
+    /// developer's default) may make it, outside [`PRODUCTION`].
+    Create { product: String, project: Option<String>, environment: Option<String>, unprotected: bool },
     /// The product as a whole (settings, its usage): only rules for every resource.
     Product { product: String },
 }
@@ -877,12 +880,13 @@ impl Rule {
             // A list's items are each checked as one resource, but a rule with keys names no
             // resource of a list (none is a key): it never takes part.
             Target::List { .. } => self.keys.is_none(),
-            Target::Create { project, environment, .. } => {
+            Target::Create { project, environment, unprotected, .. } => {
                 let resource = match &self.resources {
                     Resources::All => true,
                     Resources::Some(sel) => project.as_ref().is_some_and(|p| sel.iter().any(|s| matches!(s, Selector::Project { project } if project == p))),
                 };
-                resource && self.environment_matches(environment.as_deref()) && self.paths.is_none() && !self.unprotected && self.keys.is_none() && self.within.is_none()
+                let unprotected = !self.unprotected || (*unprotected && environment.as_deref() != Some(PRODUCTION));
+                resource && self.environment_matches(environment.as_deref()) && self.paths.is_none() && unprotected && self.keys.is_none() && self.within.is_none()
             }
             Target::Product { .. } => self.resources == Resources::All && self.environments.is_none() && self.paths.is_none() && !self.unprotected && self.keys.is_none() && self.within.is_none(),
         }
@@ -1399,7 +1403,7 @@ mod tests {
             assert!(r.matches(&at(None, true, false)), "a folder answered key by key");
             assert!(!r.matches(&at(None, false, true)), "a route that filters only by environment and folder");
             assert!(!r.matches(&Target::List { product: "secrets".into() }));
-            assert!(!r.matches(&Target::Create { product: "secrets".into(), project: Some("prj_a".into()), environment: Some("production".into()) }));
+            assert!(!r.matches(&Target::Create { product: "secrets".into(), project: Some("prj_a".into()), environment: Some("production".into()), unprotected: false }));
             assert!(!r.matches(&Target::Product { product: "secrets".into() }));
             // Environments and folders still narrow a keyed rule's key-by-key match.
             let staging = Target::One(Resource { environment: Some("staging".into()), key: Some("STRIPE_KEY".into()), ..Resource::new("secrets", "prj_a") });
@@ -1553,7 +1557,7 @@ mod tests {
             assert_eq!(scope.outcome(&secret(Some("production"), "/api"), Action::Reveal), Outcome::Deny);
             assert_eq!(scope.outcome(&secret(None, "/api"), Action::Reveal), Outcome::Deny);
             // Creating needs the project named; the product as a whole needs "*".
-            let create = |p: Option<&str>| Target::Create { product: "postgres".into(), project: p.map(Into::into), environment: None };
+            let create = |p: Option<&str>| Target::Create { product: "postgres".into(), project: p.map(Into::into), environment: None, unprotected: false };
             let one = Scope(vec![rule(serde_json::json!({ "product": "postgres", "resources": [{ "project": "prj_a" }], "actions": { "write": "allow" } }))]);
             assert_eq!(one.outcome(&create(Some("prj_a")), Action::Write), Outcome::Allow);
             assert_eq!(one.outcome(&create(None), Action::Write), Outcome::Deny);
@@ -1565,6 +1569,10 @@ mod tests {
             let dev = rule(serde_json::json!({ "product": "secrets", "resources": [{ "project": "prj_a" }], "unprotected": true, "actions": { "reveal": "allow" } }));
             let at = |protected: Option<bool>| Target::One(Resource { project: Some("prj_a".into()), environment: Some("x".into()), protected, ..Resource::new("secrets", "prj_a") });
             assert!(dev.matches(&at(Some(false))) && !dev.matches(&at(Some(true))) && !dev.matches(&at(None)));
+            // A create the product makes unprotected (a new database) is one such resource; any
+            // other create, and one in production, isn't.
+            let made = |unprotected: bool, env: Option<&str>| Target::Create { product: "secrets".into(), project: Some("prj_a".into()), environment: env.map(Into::into), unprotected };
+            assert!(dev.matches(&made(true, None)) && !dev.matches(&made(false, None)) && !dev.matches(&made(true, Some(PRODUCTION))));
             let everywhere = rule(serde_json::json!({ "product": "secrets", "resources": [{ "project": "prj_a" }], "actions": { "reveal": "allow" } }));
             assert!(everywhere.covers(&dev) && !dev.covers(&everywhere));
             assert!(wide.covers(&one) && !one.covers(&wide));

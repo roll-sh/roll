@@ -112,6 +112,51 @@ fn sets_branches(caller: &Caller) -> bool {
     caller.principal == "operator" || (caller.runtime && caller.principal == crate::access::PREVIEWS)
 }
 
+/// The label roll previews puts on each environment it ensures (`labels.preview`): its trusted
+/// ones read a base that asks for approved reveals by previews' rules (`crate::lasting::PreviewRead`),
+/// not by a `base` record. roll previews' alone ([`roll_previews`]): nobody else sets, changes or
+/// removes it.
+pub(crate) const PREVIEW_LABEL: &str = "preview";
+
+/// Whether `caller` is roll previews, as rolld calls roll secrets for it: the deployment's own
+/// token (`Api`, rolld's previews/secrets.rs; never an admin's session, whose maker is a person),
+/// or its in-process consumer. Never told by a label.
+pub(crate) fn roll_previews(caller: &Caller) -> bool {
+    (caller.principal == "operator" && caller.maker.is_none()) || (caller.runtime && caller.principal == crate::access::PREVIEWS)
+}
+
+/// Whether what `by` (a record's `made_by`, [`Caller::did`]) made, roll previews made.
+pub(crate) fn by_roll_previews(by: &str) -> bool {
+    by == "operator" || by == crate::access::PREVIEWS
+}
+
+/// 403 unless `caller` is roll previews, when `from` (the labels there) and `to` (the labels
+/// asked for) disagree on [`PREVIEW_LABEL`]: a trusted ephemeral environment that loses it reads
+/// its base only by a `base` record, and one that gains it would read it by previews' rules.
+fn preview_label(caller: &Caller, from: &BTreeMap<String, String>, to: &BTreeMap<String, String>) -> Result<()> {
+    if from.get(PREVIEW_LABEL) != to.get(PREVIEW_LABEL) && !roll_previews(caller) {
+        return Err(Error::Forbidden(format!(
+            "the {PREVIEW_LABEL} label is roll previews' own: only previews sets, changes or removes it. Make the environment without it (a trusted one on a base that asks for approved reveals then asks for a `base` lasting approval there)"
+        )));
+    }
+    Ok(())
+}
+
+/// 403 unless `caller` is roll previews, when a change of `env`, one of previews' own (its
+/// [`PREVIEW_LABEL`]), renames it or changes its expiry: previews deletes its environments by
+/// slug and holds a trusted one's read of its base by its rules only while it has the slug
+/// previews gave it and an expiry ([`Secrets::ephemeral_unheld`]), so a renamed or lasting copy is
+/// never previews' to forget.
+fn previews_lifecycle(caller: &Caller, env: &EnvRow, renames: bool, expiry: bool) -> Result<()> {
+    if env.labels.contains_key(PREVIEW_LABEL) && (renames || expiry) && !roll_previews(caller) {
+        return Err(Error::Forbidden(format!(
+            "{} is roll previews' own environment: only previews renames it or changes its expiry (it deletes it when the preview goes). Make an environment of your own for anything that should last",
+            env.slug
+        )));
+    }
+    Ok(())
+}
+
 const ENV_COLUMNS: &str = "id, project_id, slug, name, position, kind, base_id, labels, expires_at, protected, approvals, approvers, created_at";
 /// What reads select: the columns above, and the ones added since.
 const ENV_SELECT: &str = "id, project_id, slug, name, position, kind, base_id, labels, expires_at, protected, approvals, approvers, created_at, max_age_days, notify_host, COALESCE(trusted, 0), branches, approval_ttl_days, bypass, COALESCE(step_up, 0), COALESCE(reveal_approval, 0)";
@@ -536,6 +581,7 @@ impl Secrets {
         }
         if let Some(l) = &e.labels {
             names::labels(l)?;
+            preview_label(caller, &env.labels, l)?;
         }
         if e.branches.is_some() && env.kind != Kind::Ephemeral {
             return Err(Error::BadRequest("branches are an ephemeral environment's (a preview's branched resources)".into()));
@@ -571,6 +617,9 @@ impl Secrets {
         // leaves it: a preview ensured on every converge with "a day from now" isn't a change (or
         // an audit row) each time. An earlier one always moves it.
         let expires_at = expires_at.filter(|&at| env.expires_at.is_none_or(|old| at < old || at - old > ((at - now) / 10).max(10 * 60_000)));
+        if expires_at.is_some_and(|at| Some(at) != env.expires_at) {
+            previews_lifecycle(caller, &env, false, true)?;
+        }
         if e.labels.as_ref().is_some_and(|l| *l != env.labels) || expires_at.is_some_and(|at| Some(at) != env.expires_at) || e.name.as_ref().is_some_and(|n| *n != env.name) {
             if let Some(n) = &e.name {
                 names::env_name(n)?;
@@ -604,15 +653,51 @@ impl Secrets {
     /// The caller a read of `slug` runs as: an ephemeral environment that isn't trusted never reads
     /// a protected one (its base, an import or a reference), nor a sensitive key, whoever reads it
     /// (roll apps running a fork's preview included), since the code running with it wasn't vetted.
+    /// A trusted one that reads an environment that asks for approved reveals by something nothing
+    /// holds (its base, a reference) reads the same way ([`Secrets::ephemeral_unheld`]).
     pub(crate) fn caller_for(&self, project: &str, slug: &str, caller: &Caller) -> Result<Caller> {
-        let env = self.db.read(|c| by_slug(c, project, slug))?;
-        if env.kind == Kind::Ephemeral && !env.trusted { Ok(self.untrusted(project, caller)?.not_runtime()) } else { Ok(caller.clone()) }
+        self.narrowed_for(project, slug, caller).map(|(c, _)| c)
+    }
+
+    /// [`Secrets::caller_for`], with why a trusted ephemeral environment reads as an untrusted one
+    /// when nothing holds what it reads (names only). Asked on every read, never cached: one read
+    /// of the environment and whether its project has an environment that asks for approved
+    /// reveals, and nothing more when it hasn't (no data key opened); the data key only when one
+    /// of the environment's own values is from before references were kept.
+    pub(crate) fn narrowed_for(&self, project: &str, slug: &str, caller: &Caller) -> Result<(Caller, Option<String>)> {
+        const GATED_ANY: &str = "SELECT CASE WHEN EXISTS (SELECT 1 FROM environments WHERE project_id = ? AND forgotten_at IS NULL AND protected = 1 AND COALESCE(reveal_approval, 0) = 1) THEN 1 ELSE 0 END";
+        const UNKEPT: &str = "SELECT CASE WHEN EXISTS (SELECT 1 FROM secrets WHERE env_id = ? AND owner = '' AND refs IS NULL) THEN 1 ELSE 0 END";
+        let (env, gated, unkept) = self.db.read(|c| {
+            let env = by_slug(c, project, slug)?;
+            if env.kind != Kind::Ephemeral || !env.trusted {
+                return Ok::<_, Error>((env, false, false));
+            }
+            let gated: i64 = c.query_row(GATED_ANY, [project], |r| r.get(0))?;
+            let unkept: i64 = if gated == 1 { c.query_row(UNKEPT, [&env.id], |r| r.get(0))? } else { 0 };
+            Ok((env, gated == 1, unkept == 1))
+        })?;
+        if env.kind != Kind::Ephemeral || (env.trusted && !gated) {
+            return Ok((caller.clone(), None));
+        }
+        if !env.trusted {
+            return Ok((self.untrusted(project, caller)?.not_runtime(), None));
+        }
+        let dek = if unkept { Some(self.project(project)?) } else { None };
+        Ok(match self.ephemeral_unheld(&env, dek.as_ref())? {
+            None => (caller.clone(), None),
+            Some(why) => (self.without_protected(project, caller)?.not_runtime(), Some(why)),
+        })
     }
 
     /// `caller` as a consumer running code nobody vetted (a check, a sandbox, a preview): kept out
     /// of the project's protected environments, as they are when it asks.
     pub fn untrusted(&self, project: &str, caller: &Caller) -> Result<Caller> {
         self.project(project)?;
+        self.without_protected(project, caller)
+    }
+
+    /// [`Secrets::untrusted`] for a project already known to be there.
+    fn without_protected(&self, project: &str, caller: &Caller) -> Result<Caller> {
         let protected = self.db.read(|c| Ok::<_, Error>(all(c, project)?.into_iter().filter(|e| e.protected).map(|e| e.slug).collect()))?;
         Ok(caller.without(protected))
     }
@@ -632,6 +717,7 @@ impl Secrets {
         let name = new.name.clone().unwrap_or_else(|| title(&new.slug));
         names::env_name(&name)?;
         names::labels(&new.labels)?;
+        preview_label(caller, &BTreeMap::new(), &new.labels)?;
         let kind = new.kind.unwrap_or(if new.base.is_some() { Kind::Ephemeral } else { Kind::Standard });
         if kind == Kind::Standard && (new.base.is_some() || new.expires_at.is_some() || new.ttl_minutes.is_some() || !new.secrets.is_empty()) {
             return Err(Error::BadRequest("only an ephemeral environment has a base, an expiry or secrets to create it with".into()));
@@ -649,11 +735,14 @@ impl Secrets {
         };
         let path = names::path(new.path.as_deref().unwrap_or("/"))?;
         // An ephemeral environment shows its base's values: whoever makes one must be able to
-        // read them.
+        // read them. A trusted one reads them for as long as it's there: where the base asks for
+        // approved reveals, that's a lasting approval (its `base` record, below), never a look.
         if let Some(b) = &new.base {
-            caller.need(Action::Reveal, &Scope::at(project, b, &path))?;
             if new.trusted {
+                caller.need_ungated(Action::Reveal, &Scope::at(project, b, &path))?;
                 caller.need(Action::Admin, &Scope::at(project, b, &path))?;
+            } else {
+                caller.need(Action::Reveal, &Scope::at(project, b, &path))?;
             }
         }
         if new.trusted && kind != Kind::Ephemeral {
@@ -672,16 +761,17 @@ impl Secrets {
         let items = self.prepare(project, &new.slug, &items, caller)?;
         let env = self.db.write(|c| {
             free(c, project, &new.slug)?;
-            let base = match &new.base {
+            let base_row = match &new.base {
                 Some(b) => {
                     let b = by_slug(c, project, b)?;
                     if b.kind != Kind::Standard {
                         return Err(Error::BadRequest("a base is a standard environment".into()));
                     }
-                    Some(b.id)
+                    Some(b)
                 }
                 None => None,
             };
+            let base = base_row.as_ref().map(|b| b.id.clone());
             let position = match kind {
                 Kind::Standard => c.query_row("SELECT COALESCE(MAX(position), -1) + 1 FROM environments WHERE project_id = ? AND kind = 'standard'", [project], |r| r.get(0))?,
                 Kind::Ephemeral => 1_000_000,
@@ -705,6 +795,14 @@ impl Secrets {
                 env.branches = branched.clone();
             }
             audit::record(c, self.keys()?, project, caller, "environment.create", Some(&env.slug), None, &[], &format!("created {} environment {}", kind.as_str(), env.slug), now)?;
+            // Trusted on a base that asks for approved reveals: everyone who reads it reads every
+            // value of the base, lasting access (a `base`), but roll previews' own, which its
+            // rules hold.
+            if let Some(b) = base_row.as_ref().filter(|b| env.trusted && crate::gated_links::gated(b))
+                && !(roll_previews(caller) && env.labels.contains_key(PREVIEW_LABEL))
+            {
+                crate::gated_links::make_base(c, self.keys()?, caller, &env, b, now)?;
+            }
             if !items.is_empty() {
                 crate::write::apply(c, &dek, self.keys()?, &env, &items.items, crate::write::Via::Write, "created with the environment", caller, now)?;
             }
@@ -719,6 +817,9 @@ impl Secrets {
 
     pub fn update_environment(&self, project: &str, slug: &str, change: EnvChange, caller: &Caller) -> Result<Environment> {
         caller.need(Action::Admin, &Scope::env(project, slug))?;
+        let renames = change.slug.as_deref().is_some_and(|s| s != slug);
+        let lifecycle = |env: &EnvRow| previews_lifecycle(caller, env, renames, change.expires_at.is_some());
+        lifecycle(&self.db.read(|c| by_slug(c, project, slug))?)?;
         if let Some(s) = &change.slug {
             names::slug(s)?;
             caller.need(Action::Admin, &Scope::env(project, s))?;
@@ -755,6 +856,7 @@ impl Secrets {
         let now = self.db.now_ms()?;
         let env = self.db.write(|c| {
             let mut env = by_slug(c, project, slug)?;
+            lifecycle(&env)?;
             if let Some(n) = &change.name {
                 c.execute("UPDATE environments SET name = ? WHERE id = ?", [n, &env.id])?;
                 env.name = n.clone();
@@ -928,6 +1030,9 @@ impl Secrets {
                 summary.push_str(if reveal_approval { ", reveal approval on" } else { ", reveal approval off" });
                 // Turning it on revokes nothing: what reads here as its maker keeps running.
                 if reveal_approval {
+                    // References and imports into it from the project's other environments keep
+                    // resolving: recorded as made before it (gated_links.rs).
+                    crate::gated_links::record_before(c, Some(&dek), &env, now)?;
                     let n = lasting_registrations(c, &env)?;
                     summary.push_str(&format!(" ({n} registration{} made before it keep running", if n == 1 { "" } else { "s" }));
                     if let Some(by) = &person_schedule {
@@ -1116,6 +1221,7 @@ impl Secrets {
                 c.execute("DELETE FROM imports WHERE env_id = ? AND path = ?", [&env.id, f])?;
                 c.execute("DELETE FROM exports WHERE env_id = ? AND path = ?", [&env.id, f])?;
             }
+            crate::gated_links::drop_folder(c, &env.id, &path)?;
             // Its syncs stop rather than mirror an empty folder: the next push would delete at the
             // target every name they pushed (a service's folder going with the service, say).
             // What they pushed stays there; resuming one mirrors the folder as it is then.
@@ -1258,7 +1364,10 @@ impl Secrets {
                 // Another project's folder: shared with this one by its admin (checked in the
                 // write), and taken in by an admin here, since every reader of the folder reads it.
                 Some(_) => caller.need(Action::Admin, &Scope::at(project, slug, &path))?,
-                None => caller.need(Action::Reveal, &Scope::at(project, &i.environment, &i.path))?,
+                // Reveal there, never using a look approval: an import into an environment that
+                // asks for approved reveals is lasting access, asked in the write
+                // (gated_links.rs).
+                None => caller.need_ungated(Action::Reveal, &Scope::at(project, &i.environment, &i.path))?,
             }
             if i.project.is_none() && i.environment == slug && i.path == path {
                 return Err(Error::BadRequest("a folder can't import itself".into()));
@@ -1289,6 +1398,7 @@ impl Secrets {
             // What the folder imports is what it resolves to, as a write of its values is.
             caller.need_fresh_write(c, &env, "changing what a folder imports")?;
             c.execute("DELETE FROM imports WHERE env_id = ? AND path = ?", [&env.id, &path])?;
+            let mut own: Vec<(EnvRow, String)> = vec![];
             for (n, i) in list.iter().enumerate() {
                 // Another project's environment that's missing and one that isn't shared answer
                 // alike: no probing its slugs.
@@ -1304,7 +1414,13 @@ impl Secrets {
                     "INSERT INTO imports (env_id, path, position, from_env_id, from_path, created_by) VALUES (?, ?, ?, ?, ?, ?)",
                     params![env.id, path, n as i64, from.id, i.path, decided],
                 )?;
+                if i.project.is_none() {
+                    own.push((from, i.path.clone()));
+                }
             }
+            // Each import from an environment that asks for approved reveals is lasting access:
+            // a new one needs a lasting approval for exactly it, and is recorded.
+            crate::gated_links::follow_imports(c, self.keys()?, caller, &env, &path, &own, now)?;
             ensure_folders(c, &env.id, &path, now)?;
             let summary = list.iter().map(|i| format!("{}{}:{}", i.project.as_ref().map(|p| format!("{p}/")).unwrap_or_default(), i.environment, i.path)).collect::<Vec<_>>().join(", ");
             audit::record(c, self.keys()?, project, caller, "imports.set", Some(slug), Some(&path), &[], &format!("imports: {}", if summary.is_empty() { "none" } else { &summary }), now)?;
@@ -1355,10 +1471,11 @@ pub(crate) fn drop_env(c: &Conn<'_>, env: &EnvRow) -> Result<()> {
     c.execute(&format!("{}env_id = ?)", crate::intercept::RECHECK_HOLDERS), [&env.id])?;
     c.execute("DELETE FROM key_hosts WHERE secret_id IN (SELECT id FROM secrets WHERE env_id = ?)", [&env.id])?;
     c.execute("DELETE FROM totp_checks WHERE secret_id IN (SELECT id FROM secrets WHERE env_id = ?)", [&env.id])?;
-    for t in ["secrets", "versions", "requests", "leases", "folders", "imports", "exports", "folder_policies", "placeholders", "freezes", "syncs", "notices", "read_bursts", "shares", "value_requests", "lasting_approvals"] {
+    for t in ["secrets", "versions", "requests", "leases", "folders", "imports", "exports", "folder_policies", "placeholders", "freezes", "syncs", "notices", "read_bursts", "shares", "value_requests", "lasting_approvals", "preview_reads"] {
         c.execute(&format!("DELETE FROM {t} WHERE env_id = ?"), [&env.id])?;
     }
     c.execute("DELETE FROM imports WHERE from_env_id = ?", [&env.id])?;
+    crate::gated_links::drop_env(c, &env.id)?;
     c.execute("DELETE FROM changes WHERE env_id = ?", [&env.id])?;
     c.execute("DELETE FROM environments WHERE id = ?", [&env.id])?;
     Ok(())
@@ -1397,8 +1514,10 @@ fn title(slug: &str) -> String {
 /// What reads `env` as its maker and was registered before approved reveals were turned on there
 /// (they keep running, but a person's backup schedule, which pauses; docs/secrets.md, "Approved
 /// reveals"): its syncs, the workload identities whose rule reveals there, its keys bound to
-/// hosts, its folders shared with other projects, the project's gateways and its backup schedule.
-/// References other products bound are theirs to count.
+/// hosts, its folders shared with other projects, the project's gateways and its backup schedule,
+/// roll previews' rules recorded here (`lasting::PreviewRead`), and the values and folders of the
+/// project's other environments that reference or import it (`gated_links`). References other
+/// products bound are theirs to count.
 fn lasting_registrations(c: &Conn<'_>, env: &EnvRow) -> Result<i64> {
     let count = |sql: &str, arg: &str| c.query_row(sql, [arg], |r| r.get::<_, i64>(0));
     let identities: Vec<(Option<String>, String)> = c.query("SELECT environments, actions FROM identities WHERE project_id = ? AND disabled_at IS NULL", [&env.project_id], |r| Ok((r.get(0)?, r.get(1)?)))?;
@@ -1411,5 +1530,7 @@ fn lasting_registrations(c: &Conn<'_>, env: &EnvRow) -> Result<i64> {
         + count("SELECT COUNT(*) FROM key_hosts h JOIN secrets s ON s.id = h.secret_id WHERE s.env_id = ?", &env.id)?
         + count("SELECT COUNT(DISTINCT path) FROM exports WHERE env_id = ?", &env.id)?
         + count("SELECT COUNT(*) FROM gateways WHERE project_id = ?", &env.project_id)?
-        + count("SELECT COUNT(*) FROM backup_schedules WHERE project_id = ?", &env.project_id)?)
+        + count("SELECT COUNT(*) FROM backup_schedules WHERE project_id = ?", &env.project_id)?
+        + count("SELECT COUNT(*) FROM preview_reads WHERE env_id = ?", &env.id)?
+        + crate::gated_links::count_into(c, &env.id)?)
 }

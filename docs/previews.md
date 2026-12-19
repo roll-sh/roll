@@ -175,6 +175,8 @@ idle instances. Only Neon branches cheaply, and only Postgres. roll previews:
   from the project's other repos run at their own branch of the same name when they have one (a
   feature split across a front end and a back end previews as one, as Signadot, Bunnyshell and
   Qovery do), else at their default branch's head, and are redeployed only when that head moves.
+  A repo paired with another change runs that change's head instead ("Another change's service
+  in this preview", below).
   This is Railway's "focused" environment, done the cheap way. Data
   branches stay (they hold the preview's own writes) unless the change resets them.
   - With `ignore_paths` set, a push whose every changed path (since the head the services run)
@@ -260,7 +262,7 @@ idle instances. Only Neon branches cheaply, and only Postgres. roll previews:
   someone who can write to the repo comments, in the pull request's conversation, an inline
   review comment or any of the change's threads in roll, `@roll preview redeploy` (build and deploy it again), `reset` (its
   data branched again from the parents), `wake`, `sleep`, `keep [hours]` (past its TTL, 24 when
-  not said, at most 720) or `open /path` (the page the change is about, below); roll answers where it was asked with what it did, and the preview's
+  not said, at most 720), `open /path` (the page the change is about, below) `sign-off @handle …` (who else signs off on its preview, "A sign-off from the people you name") or `with owner/repo#n` and `without owner/repo` (another change's service here, below); roll answers where it was asked with what it did, and the preview's
   activity names who asked ("@octo asked for its data reset from the pull request"). Readers and
   strangers get nothing, as with every `@roll` command (roll code's GitHub permission check).
 - **The page a change is about** (Netlify's `@netlify /path`): a change that touches one page says
@@ -313,6 +315,64 @@ idle instances. Only Neon branches cheaply, and only Postgres. roll previews:
   - **Tests:** `engine.rs::a_writers_comment_sets_the_page_and_the_comment_links_to_it`,
     `a_page_off_the_preview_or_from_outside_is_refused`,
     `the_page_a_change_is_about_is_taken_first`.
+- **Another change's service in this preview** (Signadot's route groups): a feature split across
+  two repos whose branches aren't named alike, or one change tried against several of another
+  repo's, previews as one when someone says which.
+  - **The command.** `@roll preview with acme/api#481`, where the other `@roll preview` commands
+    are read, on this change. From then on the project's other repo `acme/api` runs here at the
+    head of its change #481, in place of its usual head (its branch of this change's name when
+    it has one, else its default branch). `#481` is the change as people call it: its host's
+    merge request of that number, else the change roll numbered so that isn't a merge request's
+    (GitLab's `acme/api!481` reads the same). One change per repo: saying it again for the same
+    repo replaces it, and a project of three repos can pair two.
+  - **Who can ask.** Someone who can push to this change's repo, as for every `@roll preview`
+    command, and to the other repo too. roll code vouches for them there
+    (`code_control::ext::Commenter`, `hosts::commands::Who`), read when they ask:
+    - in a thread in roll, their own rights in roll code on the other repo (write);
+    - on GitHub, a comment whose association says inside (`OWNER`, `MEMBER`, `COLLABORATOR`)
+      from a login GitHub says can write to the other repo's GitHub repository;
+    - on another host, the same account on the same host (its kind and address), where that
+      host says it can push to the other repo.
+
+    An account on one host is nobody on another, so a repo that isn't on the commenter's host
+    (or is only in roll) is one roll can't vouch for them on from there: refused, and the answer
+    says a thread in roll works.
+  - **What it's checked against** (`engine/with.rs`'s `pair`, the one place), in this order,
+    nothing of the other repo read before the first two hold:
+    1. the other repo is on this preview's project's canvas and the project stands for it
+       (`Workspace::trusts`: anyone may put any repo on their own canvas), and it isn't the
+       change's own repo;
+    2. whoever asked can push to it;
+    3. `#481` is an open change of it whose code is the repo's own. **Never a fork's head,
+       approved or not**: an approval is a writer of that repo letting it run in that change's
+       own preview; here it would run with this project's data and secrets on a decision nobody
+       made for this project.
+
+    Each refusal is answered where it was asked, saying which ("I couldn't: `acme/api#482` is
+    code from outside `acme/api` (a fork's), which never runs in another change's preview,
+    approved or not"), and nothing is kept. A fork's own change (this one) still pairs only once
+    a writer approved its head, as it runs any command.
+  - **Following it.** Each discovery reads that change again (`follow_with`): a push there moves
+    the head, and the repo's services are redeployed here at it (nudged by the push, as a branch
+    of the same name is). When that change lands, closes or is deleted, when its code stops being
+    its repo's own, or when the project stops standing for its repo, the pairing ends: the repo
+    is back at its usual head, and the preview's activity says so ("acme/api runs at its usual
+    head again: it ran acme/api#481's, and that change landed or closed"). A pairing is the
+    preview's: it stays across this change's pushes and goes with the preview.
+  - **Whose word it runs on.** The asker's rights are read when they ask, not again later: the
+    code that runs is a branch writers of the other repo pushed, in a project that stands for
+    that repo, which is what a branch of the same name already runs here without anyone asking.
+    What's read again every time is what could turn it into outside code.
+  - **Taking it back.** `@roll preview without acme/api`, from someone who can push to this
+    change's repo (nothing of the other repo is read, so no more is asked of them).
+  - **Where it shows.** The record's `with` (one per repo: the change, its numbers, the head it
+    follows, where it's shown, who asked; `GET /v1/previews/{id}`). The pull request's comment has a line per pairing ("`api` runs
+    [acme/api#481](…) at `9c1d2e3f4a`, until that change lands or closes"), the change's summary
+    in roll code carries the same (`preview.environment.with`), and the dashboard's sheet says it
+    under each of that repo's services, linked to the change.
+  - **Tests:** `engine.rs::a_writer_of_both_repos_runs_another_changes_service_in_the_preview`,
+    `pairing_with_a_fork_a_repo_you_cant_push_to_or_one_outside_the_project_is_refused`; roll
+    code's side in `github.rs::roll_commands_from_github_comments`.
 - **Watch paths** (Railway's watch paths, Render's per-service build filters): a `roll.toml`
   service lists the paths whose change rebuilds it (`[preview] watch = ["web/**",
   "package.json"]`, gitignore-style as `paths` reads them; at most 50, no `!negation`). A push to
@@ -875,6 +935,7 @@ fails saying so).
 | `queue` | A vhost with the parent vhost's definitions (exchanges, queues, bindings, policies), no messages | Delete and branch again | Nothing (a vhost suspends after 5 minutes) | A branch never holds production messages. |
 | `tasks` | A new tenant with no messages and no schedules | Delete and create again | Its own SQLite file | Copied schedules would call production endpoints, so they never are. Its services get the tenant's own URL, token and webhook signing keys (`ROLL_TASKS_SIGNING_KEY`, `ROLL_TASKS_NEXT_SIGNING_KEY`, read at each start), so its deliveries verify; roll apps' `tasks` link (#792) names them. |
 | `search` | `search_control::Control::branch` (zero copy) | Delete and branch again | Segments it wrote | Field masks rewrite the branch's documents, then expunge what they replaced; mapping changes are schema changes. |
+| `neon` | Neon's `POST /projects/{id}/branches` from the rules' parent branch, named `roll-pv-<preview id>`, with a read-write endpoint (not on a canvas: the rules name it, "A database that isn't roll's") | Delete and branch again | Nothing roll counts: Neon bills the project's own account | Copy-on-write on Neon's side. Never masked, never structure-only. |
 
 Safety rules every adapter follows:
 
@@ -888,6 +949,74 @@ Safety rules every adapter follows:
   password reaches the next start. Streams, queues, tasks and bucket keys show their secret only
   once: the adapter keeps it with the branch (`resources.kept`), never returns it from the API,
   and mints a new one if a crash lost it.
+
+### A database that isn't roll's
+
+Where roll's Postgres doesn't run (roll.sh's fleet, until it does), a preview can get its
+database from an outside provider's branch API instead, as Vercel's previews do through Neon's
+integration. Neon is the one provider so far. The project's rules say so:
+
+```json
+"database": { "provider": "neon", "project": "wispy-pond-12345678", "parent": "br-main-123456", "key": "roll://development/NEON_API_KEY" }
+```
+
+- **The branch.** Each preview gets a branch of that Neon project from `parent` (a branch id;
+  left out, the project's default branch), named `roll-pv-<preview id>`, with a read-write compute
+  endpoint (Neon's `POST /api/v2/projects/{project}/branches`). Its connection string is kept with
+  the preview's resources (sealed at rest) and goes to its services as
+  `DATABASE_URL` and the `PG*` names, as a roll branch's does. Beside roll's own Postgres
+  resources it takes `DATABASE_URL`, and theirs add their suffix. It's a resource of kind `neon`
+  (`neon:<project>/<parent>`) on the preview, never on a canvas.
+- **Never the parent's password.** Neon copies the parent's roles into a branch, passwords
+  included, so the connection string a create answers holds production's owner password. Before
+  anything is handed out, roll resets that role's password on the branch alone (Neon's `POST
+  …/branches/{branch}/roles/{role}/reset_password`, waiting for its operations) and builds the
+  string from the new password and the branch's own endpoint host. The owner role is kept, not a
+  new one, so the app's tables are still its own. A reset that fails deletes the branch and fails
+  the start, saying why. On a reset of the preview's data the new branch gets its own again.
+- **It expires by itself.** Each branch is made with Neon's `expires_at`: when the preview is
+  expected to go (its TTL from its last use, its keep) plus two days, never past Neon's 30 days.
+  The project's discovery pushes it back as that moves (used, kept; about once a day at most,
+  `PATCH …/branches/{branch}`). A branch roll can't delete any more (its key rotated, its writer's
+  rights gone) still goes, rather than being billed to the project for good.
+- **One lifecycle.** It's another `Brancher` (`roll_previews::neon`), so the converge and teardown
+  that make, reset and delete roll's branches do Neon's too: made with the preview, made again on a
+  reset (deleted, then branched again: a new id and connection string), deleted when the preview
+  goes (landed, closed, its TTL, the sweep) and when the rules stop naming it. Asleep it stays (Neon
+  suspends its compute itself). `data_at` branches as of then (Neon's `parent_timestamp`). Before a
+  delete roll reads the branch back and deletes it only if it's named for that preview and is a
+  child of the recorded parent; a branch a crash left under the name is found by its name and
+  deleted before a new one is made. roll never deletes a branch it didn't make.
+- **The key** lives in roll secrets, never in the rules: `key` is a `roll://ENV/KEY` reference
+  (a value that isn't one is refused). Saving it needs its writer's reveal there, even on the
+  environment the previews follow, and who wrote it is kept (`env_refs`, scope `database`). At
+  every call roll secrets reads it as them, may now (`Reveal::read`: `resolve_as`, audited there),
+  for the preview's repo, untrusted unless the project trusts its changes with production
+  (`secrets.allow_production`), as a sign-in's references are. A writer who lost the project or
+  its reveal fails the branching, saying so. A branch the rules no longer name is deleted with the
+  reference and writer it was made with (kept beside its connection string).
+- **Only roll calls Neon.** The key goes in no service's environment, log, activity line, error
+  or `Debug`, and isn't stored by previews. The client is roll's guarded one
+  (`roll_net::PublicOnly`, no redirects, IP literals checked, an answer read up to 1 MiB, 30 s a
+  call); its base is Neon's own unless the operator sets `ROLL_PREVIEWS_NEON_URL` (tests and local
+  development, a mock on a private address allowed then), never a tenant's. Neon's project and
+  branch ids are checked as ids (lowercase letters, digits, `-`) before they go in a path.
+- **Masks can't run on it.** roll masks only its own branches: a Neon branch holds its parent's
+  rows as they are. So a `masking` rule for it (`neon:…`) is refused, and so is a Postgres mask
+  rule while `database` names Neon (the preview's database is then the Neon branch, and a mask
+  beside it would read as if it were masked): "masks can't run on a Neon branch". Nor can it be
+  structure-only or a subset, so a fork's preview gets none under the default `data_forks:
+  "schema"` (its key isn't read for it), and `same` is refused while `database` names Neon (it
+  would hand a fork production's rows unmasked; forks get structure only on roll's Postgres).
+- **Not on a closed network.** `egress: "roll"` is refused beside it: a closed network's only way
+  out is the egress proxy, which passes HTTPS and HTTP, and the branch is a Postgres connection to
+  `*.neon.tech`. A fork's preview, closed by `egress_forks`, never gets a Neon branch anyway.
+- **Not yet:** restore points, flows' and replays' copies (a Neon branch isn't copied: they say
+  so), seeded bases, and its cost (Neon bills the project's own account).
+
+Tests: `neon.rs::a_preview_gets_a_neon_branch_that_goes_with_it`,
+`a_neon_branch_is_deleted_with_its_own_key_when_the_rules_move_on`,
+`a_mask_rule_with_a_neon_database_is_refused`, `a_forks_preview_follows_the_fork_rule_for_neon`.
 
 ## Services
 
@@ -1148,6 +1277,7 @@ name = "web"                 # the service's name (the repo's by default)
 image = "node:22-slim"
 build = "npm ci && npm run build"   # once per revision (optional)
 build_keeps = "tree"         # the build writes only inside the repo's folder (optional)
+# build_env = "project"      # the build reads only the project's variables: one build for its previews (optional)
 run = "npm start -- --port $PORT"   # every start
 port = 3000
 health = "/healthz"          # ready once this answers 2xx/3xx (optional)
@@ -1191,7 +1321,7 @@ port = 8000
 health = "/healthz"
 ```
 
-- **The keys.** Each service takes `[preview]`'s keys (`image`, `dockerfile`, `build`, `build_keeps`, `run`, `port`,
+- **The keys.** Each service takes `[preview]`'s keys (`image`, `dockerfile`, `build`, `build_keeps`, `build_env`, `run`, `port`,
   `worker`, `health`, `watch`, `memory`, `cpus`, `env`, `skew_protection`, `pages`, `hide`,
   `[[preview.services.states]]`) plus `name` and `dir`. `postgres`, `redis` and `auto` stay
   `[preview]`'s: they're roll code's own single-container previews', which run one `[preview]`
@@ -1252,7 +1382,7 @@ memory = 256
   and no URL"), and `skew_protection`, `pages`, `hide` and `states` (no page is loaded from it or
   screenshot). `host` is never a key of any service: roll names hosts. Everything else is as for
   a web service: `image` and `run` (or `dockerfile`, with `run` optional), `build`, `build_keeps`,
-  `dir`, `watch`, `memory`, `cpus` and `env`.
+  `build_env`, `dir`, `watch`, `memory`, `cpus` and `env`.
 - **A repo with only workers** is allowed. A project's preview joins its repos' services, so the
   web service may be another repo's (a `jobs` repo beside `web`): `roll.toml` is one repo's and
   can't know. roll code's own single-container previews run no worker: `[preview] worker = true`
@@ -1329,7 +1459,8 @@ runtime runs it once per preview, service and revision, and keeps the result:
 - **The build** runs in a container of its own, made as a start's would be: the same image, the
   tree copied in (never bind-mounted), the repo's package cache mounted, the same network and
   egress, and exactly the start's environment, so it holds no secret a start wouldn't (a fork's
-  build gets what a fork's start gets). Its output is the preview's `build:<service>` job at the
+  build gets what a fork's start gets; a build its project's previews share gets less: "Builds
+  shared across previews" below). Its output is the preview's `build:<service>` job at the
   head the start was at (followed while it runs, then kept: "Kept output"), and its time counts as
   a job's (`runs_usd`), at the service's `memory`. It has an hour (`build_timeout`).
 - **The image.** A build that exits 0 is kept as a Docker image (`docker commit`):
@@ -1513,6 +1644,109 @@ runtime runs it once per preview, service and revision, and keeps the result:
   where no image can be built (Fargate), it doesn't start and says so ("A repo's own
   Dockerfile", "On the fleet").
 
+**Builds shared across previews.** A build is a preview's own because it reads that preview's
+environment: its branches' URLs, its host, its secrets. A service whose build reads none of that
+says so, and its project builds each revision of it once:
+
+```toml
+[[preview.services]]
+name = "api"
+image = "node:22-slim"
+build = "npm ci && npm run build"
+build_env = "project"        # the build reads only the project's variables
+run = "node dist/server.js"
+port = 8080
+```
+
+- **The key.** `build_env = "project"` on `[preview]` or on one of `[[preview.services]]`. It's
+  the only value, and an error without `build` or beside `dockerfile`. It's the repo's word, as
+  `build_keeps` is: roll can't check what a build reads, so it gives such a build nothing else.
+- **What the build is given**, later entries winning:
+  1. its `roll.toml` `env`;
+  2. the project's preview `env` overrides whose value isn't a reference;
+  3. `PORT`, `ROLL_REPO`, `ROLL_CHANGESET` and `ROLL_DEPLOYMENT`.
+
+  And what the runtime adds alike to every job: the package cache's variables, and the egress
+  proxy's (`HTTPS_PROXY`, `NO_PROXY`, …) where the project's previews reach listed hosts only.
+- **What it isn't given**, of what a start gets ("Services") and so a preview's own build:
+  - the secrets environment (`pv-<preview id>` and the base it inherits), every key of it: no
+    dynamic credential, no followed key, no key held as a placeholder, and no `roll://`
+    reference among the project's `env` (roll secrets reads a reference into one preview's
+    environment, as whoever wrote it);
+  - the project's per-branch variables (`env_for`);
+  - the preview's own variables;
+  - the branched resources' URLs and credentials (`DATABASE_URL`, `REDIS_URL`, the table under
+    "Services");
+  - `ROLL_PREVIEW`, `ROLL_PREVIEW_URL`, every `ROLL_PREVIEW_URL_<SERVICE>`, `ROLL_PREVIEW_KEY` and
+    `ROLL_CHANGE`. Neither `roll.toml` nor the project's `env` can set a `ROLL_*` name, so a
+    build can tell it's shared by `ROLL_PREVIEW` being unset;
+  - the mail catcher's settings (`SMTP_*`, `MAIL_*`, `EMAIL_*`), traces' (`OTEL_*`), a cloud's
+    OIDC variables (`ROLL_OIDC_URL`, `ROLL_OIDC_AUDIENCE`) and the interception's
+    `ROLL_INTERCEPT_CA`;
+  - a mail provider's API key (`RESEND_API_KEY` and the other names a preview whose mail is
+    caught loses), always: a start may not have it, and a build sends no mail.
+
+  A build that needs one of these (a private registry's token kept in roll secrets, a page
+  prerendered from the preview's own database) isn't one to share: without the key it builds per
+  preview, as before. Starts don't change: each runs from the build with its own whole
+  environment.
+- **Its key.** The build is kept by its project, service and revision and a digest: 40 hex
+  digits of an HMAC-SHA-256 (`roll_crypto`) over the project, the repo, the service, its `dir`,
+  whose code built it and each of those variables' names and values (sorted by name, every
+  field with its length). It's keyed with the deployment's signing key (the one screenshot links
+  are signed with, sealed with `ROLL_SECRET_KEY` and the same on every node), so a digest
+  doesn't even confirm a guessed value. Only the digest is kept or logged, in an image's name
+  and labels or an object's key: never a value. A node without `ROLL_SECRET_KEY` has a signing
+  key of its process's own, so a restart there builds again.
+- **Who starts from it.** Every preview of the project's own code that runs that revision of
+  the service: main's baseline, a change whose head is at it, main's code on a copy
+  (`api@main`), and above all every change's preview for the services of the project's other
+  repos, which run at their default branch's head. A revision is one tree, and `dir` is read
+  from that tree's `roll.toml`, so the same build is the right one for each. Concurrent starts
+  wait for one build, across previews; on the fleet two nodes may each build once, and the
+  newer is what starts use. The build's output is the `build:<service>` job of the preview
+  whose start needed it. A preview that starts from one it didn't build says so once in its
+  activity ("api runs from the build of 4f2a91c0d3 its project's previews share").
+- **A variable changed** is another digest: the next start of any preview builds again, and the
+  build for the old values goes once the new one is in use (only the newest of a project's
+  service and revision is kept). A service that's running keeps running from what it started
+  from.
+- **Trust.** Only the repo's own code shares. A fork's preview (`trusted: false`) ignores the
+  key: it builds its preview's own, with its own start's environment and its own package
+  cache, as without the key, even at a revision the project shares a build of. So a build made
+  by code from outside the repo, or with a cache such code wrote, is never what the repo's own
+  previews start from, and a build made with the repo's cache is never what a fork starts
+  from. Whose code made a shared build is part of its digest and written on it (the image's
+  `sh.roll.code.trust=repo`; an object's place under `shared.builds/`), and nothing lists it
+  as a preview's own.
+- **Kept as builds are**, on both runtimes ("Build once, start fast"):
+  - **Docker**: an image `roll-previews-build-shared-<digest>-<service>:<revision>`, labelled
+    `sh.roll.code=preview-image` with its project (`.project`), its digest (`.shared`), `.trust`,
+    its service, revision, bytes and when it was made, and no preview (`.change`). The
+    environment it was given is reset in it as any kept build's is.
+  - **The fleet**: an object under
+    `code/builds/shared.builds/<project>/<digest>/<service>/<revision>/<when>-<random>.tgz`, for a
+    service that also says `build_keeps = "tree"` (without it nothing is kept there, shared or
+    not). `shared.builds` is a name no preview's key starts with, as `repo.caches` is.
+  - **Eviction.** It stays while a preview of the project's own code runs its revision of the
+    service or keeps it as an earlier push, whichever preview built it. A preview's service
+    that goes takes it only when no other preview still does (asked then); the sweep takes any
+    that nothing runs any more, and any but the newest of its service and revision. A store
+    that can't be read keeps it. A preview that moves to another node leaves it where it is:
+    it's the project's, and goes with its revision.
+  - **The cap** counts it once, to its project, with the project's other builds. Past the cap
+    it goes as the project's oldest would, and the next start builds again.
+- **Not yet**: a `dockerfile` service's image (it's given no variable, so its revision alone
+  could key it); the base secrets environment's keys in a shared build (roll secrets would
+  have to read a base for no one preview). roll code's own single-container previews and roll
+  apps' services keep no build here, so the key changes nothing for them.
+- **Not suggested.** The detected section ("A repo without `[preview]`") never writes it: roll
+  can't know that a build reads nothing of its preview.
+  `previews_of_one_revision_share_one_build_under_build_env_project`,
+  `a_changed_project_variable_builds_the_shared_build_again`,
+  `a_forks_build_is_never_shared`,
+  `a_build_a_projects_previews_share_is_kept_apart_from_each_previews_own`.
+
 **A repo's own Dockerfile** (Render and Railway build a repo's Dockerfile as its service). A
 service that builds from one names it instead of an image and commands, and gets a preview without
 roll apps:
@@ -1529,7 +1763,7 @@ health = "/healthz"
   root for `[preview]` and for a service without one), written as `dir` is (`Dockerfile`,
   `docker/web.Dockerfile`: never absolute, no `.` or `..`, each part of `A-Za-z0-9._-`). It takes
   the place of `image`, `build` and `build_keeps`. `dockerfile` with `image` ("dockerfile and image
-  are one or the other…"), with `build` or `build_keeps` ("build and build_keeps go with image…")
+  are one or the other…"), with `build`, `build_keeps` or `build_env` ("build, build_keeps and build_env go with image…")
   or without `port` is a `roll.toml` error, said as any is. `run` is optional: without it the
   image's own `ENTRYPOINT` and `CMD` start the service; with it, `sh -c <run>` does, in the image's
   own working directory (the image needs a shell then). Every other key is as for any service,
@@ -1720,6 +1954,87 @@ has a URL. roll does the same for `roll.toml` services, without writing anything
   the suggestion's "Add this to roll.toml". `a_preview_with_no_services_says_so`,
   `a_repo_without_a_preview_section_gets_one_suggested`.
 
+### OAuth callbacks
+
+Sign in with Google (or GitHub, Microsoft, Auth0, any OAuth 2 or OIDC provider) works in a
+preview without registering each preview's host with the provider. A provider allows only a
+fixed list of redirect URIs (a GitHub OAuth app allows one), and a preview's host changes with
+every change. Vercel's users get around it with Auth.js's `redirectProxyUrl`; roll does it for
+every app, which only has to read one variable.
+
+- **One callback per project.** Each project has a stable redirect URI on roll's preview domain:
+  `<scheme>://oauth--<project id>.<domain>/_roll/oauth/callback` (the project's id as a host
+  label, `prj_ab12` as `prj-ab12`). Register it once with the provider. The project's preview
+  rules in the dashboard show it with a copy button, and `GET`/`PUT …/settings` answer it as
+  `oauth_redirect_uri` (roll's, not a rule: sent back, it's ignored). Its label holds `--`, which
+  no preview's host can (a host label is made by `label_part`, which never makes two dashes in a
+  row), and it's made from roll's id for the project, never from a name a tenant picks.
+- **`ROLL_OAUTH_REDIRECT_URI`.** Every web service of a trusted preview on roll's runtime gets it,
+  as it gets the other `ROLL_*` variables. The app uses it as the `redirect_uri` of its authorize
+  request and again in its token exchange, so the two match. A fork's preview never gets it (a
+  `roll.toml` that sets it has it removed), nor does a worker or a run on a copy of the data.
+- **On the way out.** When a trusted preview's service answers any request with a redirect (3xx)
+  whose `Location` is an authorize URL with one `redirect_uri` equal to the project's callback
+  (its host and path; any port), roll's proxy swaps its `state` for roll's own: `roll1.` and the
+  base64url JSON of the preview, its project, the service, the app's `state` (none when it sent
+  none), an expiry 10 minutes on and the app's callback path, then a base64url HMAC-SHA256 of it
+  under the store's key (the one screenshot links use, sealed with `ROLL_SECRET_KEY`, the same on
+  every node; through `roll_crypto`). Nothing else in the answer changes. A `Location` naming any
+  other `redirect_uri`, a relative one, a fork's preview's redirects, or a state that's already
+  roll's pass as they came.
+- **The callback.** A `GET` of `/_roll/oauth/callback` on the project's callback host checks the
+  state's MAC, then its expiry, that the host is its project's, and that its preview still exists,
+  is that project's and runs trusted code now (whatever it ran when the state was signed: a fork's
+  never takes a sign-in, approved or not). Then it answers 302 to the preview's own service
+  (its URL read from the store by the signed preview id and service, never from the request: an
+  earlier push's URL for an earlier push's sign-in), at the app's callback path, with the
+  provider's query as it came except `state`, which is the app's again. `Cache-Control: no-store`
+  and `Referrer-Policy: no-referrer`, since the provider's code is in the URL. Anything that fails
+  a check gets a plain 400 page saying why, never a `Location`; a `POST` (a provider's
+  `response_mode=form_post`) is a 400 too, saying to ask for `query`; any other path there is the
+  404 of a host that names nothing.
+- **The app's callback path, per provider.** The authorize URL names roll's callback, so it can't
+  say where the app takes the answer. The project's rules do, by the authorize URL's host, read
+  when the state is signed and carried in it. In order:
+  1. `oauth_callback_paths`, a map of provider hosts to paths (`{"github.com":
+     "/auth/github/callback"}`; a lowercase host, no port; 20 at most);
+  2. `oauth_callback_path`, the project's one path, for any provider the map doesn't name;
+  3. Auth.js's `/api/auth/callback/<provider>` for a well-known host: `accounts.google.com`
+     (`google`), `github.com` (`github`), `login.microsoftonline.com` (`microsoft-entra-id`),
+     `gitlab.com` (`gitlab`), `discord.com` (`discord`), `appleid.apple.com` (`apple`),
+     `slack.com` (`slack`), `id.twitch.tv` (`twitch`), `accounts.spotify.com` (`spotify`);
+  4. `/api/auth/callback/google`.
+
+  A path the project set always wins over one roll guesses, so a rule saved before the map
+  keeps working: an Auth.js app with Google and GitHub needs no rule at all, and one with its own
+  paths names each provider in the map (or sets `oauth_callback_path` for its one provider). Every
+  path is a path on the preview's own host: no query, `#`, `%`, `\`, `..` or `//`; 200 characters
+  at most.
+- **A sign-in a page starts.** A single-page app (Supabase's, Firebase's or Clerk's client, or
+  plain code) builds the authorize URL in the browser, so no redirect passes roll's proxy. It sends
+  the browser to `/_roll/oauth/start?to=<the authorize URL, percent-encoded>` on its own host
+  instead. roll's proxy answers it before the app, behind the preview's gate like any of its pages,
+  for a trusted preview only. `to` must be one absolute `https://` URL (also `http://` where roll's
+  previews are plain http, in local development) on a well-known provider's host or one
+  `oauth_callback_paths` names, with exactly one `redirect_uri`, the project's callback. The
+  answer is a 302 to `to` with its `state` wrapped exactly as a service's redirect's is,
+  with `Cache-Control: no-store` and `Referrer-Policy: no-referrer`. Anything else is a plain 400
+  page with no `Location`. It isn't an open redirect: it sends a browser only to a provider host the
+  project named or roll knows, and only with an authorize request whose answer goes to roll's
+  callback, which hands it only to a trusted preview of the project at its own host.
+- **In the app.** Set the OAuth library's redirect URI option to it, which it sends in the
+  authorize request and the token exchange alike: Auth.js's `redirectProxyUrl`, Passport's
+  `callbackURL`, arctic's `redirectURI`. Outside a preview the variable is unset, and the app's
+  usual one applies.
+- **Not yet.** Only a service's own redirect and a page's start are wrapped: a roll apps service's
+  isn't (roll apps' ingress serves those, not previews' proxy). The callback is on roll's preview
+  domain only, so a project with its own preview domain registers roll's.
+
+`an_oauth_answer_comes_back_to_the_trusted_preview_that_asked`,
+`each_providers_sign_in_comes_back_to_its_own_path_and_a_page_can_start_one`,
+`an_app_path_is_the_projects_before_roll_guesses`,
+`only_a_trusted_previews_services_get_the_projects_oauth_callback`.
+
 ## Git URL services on roll apps
 
 A roll apps service built from a Git URL (roll apps' `Source::Git`, public or with a private
@@ -1834,6 +2149,48 @@ default) with the project's `env` overrides and the branched resources' URLs on 
 - **Production secrets are never inherited unless the project allows it.** A base named
   `production` or `prod` is refused unless `secrets.allow_production` is true, and a fork's
   preview never gets them, whatever the setting says.
+- **Where reveals wait on approval, a trusted preview's reads do too.** `secrets.allow_production`
+  opens every protected environment the rules name, not only production: the base, and each
+  rule's reference into another environment (`env`, `env_for`, `replay_login`). Where one of those
+  environments asks for approved reveals (docs/secrets.md, "Approved reveals"), the rule is
+  lasting access (`registration: "preview"`, `name` the rule: `secrets.base`, `env: KEY`,
+  `env_for main: KEY`, `replay_login: /password`; `to` every trusted preview of the project), so
+  a save that makes trusted previews read it (turning `allow_production` on, a new base, a new
+  reference, while it's on) needs the saver's reveal there and a lasting approval for exactly it
+  (none for whoever waits on no one there: the operator, an admin's session).
+  Without one the save answers 403 with roll secrets' code (`lasting_approval_required`, with the
+  `lasting` and `project` to ask with, which the rules form offers as Ask and `roll preview
+  settings` prints as the `roll secrets reveal-requests open --lasting` line; `step_up_required`; `reveal_approval_required` through roll's MCP server,
+  which never uses a person's approval). A save that leaves those rules as they were asks nothing
+  (the form sends every rule back), but uses an approval that's waiting for one with none kept;
+  those still without one (or whose saver may not reveal there) come back in `lasting_needed`,
+  with a warning and, in the form, Ask. What the save passed is recorded in roll secrets, its
+  approvals used in that same write, just before the rules are saved and after previews checked
+  that nobody changed them meanwhile, so a refused save spends none (previews' rules are in a
+  database of its own: a save that then fails leaves a record no rule reads by, which opens
+  nothing and is dropped by the next save), and listed in the environment's "Reads as people",
+  whose "Turn off" turns `allow_production` off. Whether each such rule still has its approval
+  and its maker may still reveal there (rules saved before this was asked, the record dropped,
+  the saver's reveal gone) is asked twice, never cached. previews asks at every start and at each
+  converge (a wake from roll apps' kept template doesn't converge first); if one hasn't, the
+  preview resolves as untrusted, its environment made untrusted too, and its activity says why
+  once. roll secrets asks at every read of the preview's environment (one it ensured, labelled
+  `preview`, made trusted): a base or a rule's reference into an environment that asks, with no
+  record that still holds for that folder and key, reads as an untrusted environment would, at
+  once, whatever previews last decided (a reference a person wrote there under their own lasting
+  approval is held by its own record). The `preview` label is previews' alone: roll secrets
+  refuses anyone else setting or removing it, renaming an environment that has it or changing its
+  expiry (previews deletes by slug, and its rules hold a trusted one's base only while it keeps the
+  slug previews gave it and an expiry), and an environment without it reads its base only by a
+  `base` record (docs/secrets.md, "Bases"), which previews' own never have. A restore of a project's
+  backup skips previews' environments: previews ensures them again. A preview's own variable never names the keys of an
+  environment that asks (other than the base): only the rules hold a lasting approval, so setting
+  one is 403, saying to put it in the rules, and one stored before resolves its preview as
+  untrusted the same way. A save that changes `secrets.base` or `allow_production` (an approver's
+  "Turn off" too, which moves a production-named base back to `development`) says what changed
+  and who saved it in each of the project's previews' activity, and roll secrets audits each rule
+  dropped or recorded in the environment it reads (`preview_rule.drop`, `preview_rule.record`).
+  `allowing_production_where_reveals_wait_on_approval_needs_a_lasting_approval`.
 - rolld's adapter talks to roll secrets' API (`feature/roll-secrets`). A project with no secrets,
   or a node without roll secrets, gives its previews no environment: a service then gets the
   overrides and resource URLs only.
@@ -1934,7 +2291,7 @@ previews' code may reach:
 - `data_forks`: what a fork's preview's data is. It's `"schema"` by default: its branches hold the
   structure without the rows (Postgres' schema, NoSQL's tables, streams' topics, queues' and
   tasks' definitions), whatever the project's own previews get, and a kind that can't be
-  structure-only (Redis, buckets, search) is left out, its variables blank. A fork's code is
+  structure-only (Redis, buckets, search, a Neon branch) is left out, its variables blank. A fork's code is
   approved to run, not read for what it does with the rows it can see, and masks only hide the
   columns someone named. `"same"` gives it what the project's own previews get, masked the same.
   A fork's seed still fills its structure. Changing it reaches a fork's existing previews at their
@@ -2354,6 +2711,109 @@ through roll's proxy on the preview's public host, with a key made for that one 
 `roll-previews/tests/engine.rs::a_browser_task_takes_a_fleet_previews_screenshots_and_its_visual_review_runs`,
 `::a_required_visual_review_holds_while_a_node_hasnt_read_whether_a_browser_runs`.
 
+### Your own tests on the preview
+
+A repo's own end-to-end tests run on its change's preview as a `roll.toml` check, started by
+roll once the preview is up, with no CI workflow to write and no bypass secret to keep in CI
+(Okteto runs `okteto test` against the preview on each commit and reports on the pull request):
+
+```toml
+[checks.e2e]
+image = "mcr.microsoft.com/playwright:v1.49.0-jammy"
+run = "npm ci && npx playwright test"
+timeout = 900
+preview = true          # on the change's preview, once it's ready at this head
+```
+
+- **Declaring it.** `preview = true` on a check, as `fresh = true` is (`needs` already names the
+  checks a check runs after). Its other keys are any check's: `image`, `run`, `timeout`, `cpus`,
+  `memory`, `env`, `secrets`, `paths`, `needs`.
+- **When it runs.** At every head of the change, once the change's preview is ready at that same
+  head: `ready` or `sleeping` (its first request wakes it) at the head the check is for, as the
+  change's own record says it (`PreviewEnvironment.state` and `head`, which roll previews
+  reports and roll code's rules read too). Until then nothing of it starts: no room is taken on
+  the node, no secret is read and no key is made (`CheckRunner::await_preview`). A preview still
+  at the head before doesn't count. While it waits the check shows as running.
+- **What it gets**, besides any check's variables (`ROLL_CHANGE`, `ROLL_CHANGESET`):
+  - `ROLL_PREVIEW_URL`: the preview's first service's address, the plain URL (never the link
+    with the access token).
+  - `ROLL_PREVIEW_URL_<NAME>` for each web service (`web` → `ROLL_PREVIEW_URL_WEB`, `admin-api` →
+    `ROLL_PREVIEW_URL_ADMIN_API`). A worker has no address.
+  - `ROLL_PREVIEW_BYPASS`: a key for this run, to send as the project's bypass secret is, in
+    `x-roll-preview-bypass`. Tests written for the bypass secret ("Safety", Automation) run
+    unchanged. Send it only to the preview's own origin (`page.route` on the base URL, never
+    `extraHTTPHeaders`, which a page can send anywhere).
+- **The key** (`Store::check_key`) is made as a browser run's is ("Checks on the fleet"),
+  with its own scope (`rpb_c<until>_<nonce>_<mac>`):
+  - one preview: its MAC names the preview, and another preview refuses it;
+  - the check's `timeout` plus the ten minutes preparing its container may take and a minute
+    (`PREVIEW_KEY_MARGIN`), never more than 72 minutes (`CHECK_KEY_MS`);
+  - ended with the run, however it ends (it passed, failed, timed out, was cancelled or given
+    up): only its nonce's hash is kept, and it's deleted then (`Store::end_browser_key`);
+  - worthless after a rebuild, and once the preview runs code from outside the repo;
+  - a header's only: as a cookie it opens nothing, and a browser run's key opens nothing as a
+    header. The service never sees the header;
+  - made last, for a run about to start, and put in the job's environment by name (Engine API
+    `Env` values, never a command line). It's masked in the check's summary and log as a
+    secret's value is, and is in no record.
+  It opens what the bypass secret opens at previews' own gate: the preview's pages and API,
+  reads and writes, and the team's snapshots (`POST /__roll/snapshot`). A public preview needs
+  no key and takes the same requests.
+- **Trust.** Only the repo's own code gets the key.
+  - A fork's change runs no check until a writer approves that head (`approve-run`), as any
+    fork's check. Approved, its check waits for the fork's preview and runs with
+    `ROLL_PREVIEW_URL` alone: against a public preview that's enough, and a private one answers
+    its requests 401. Its summary says `on its preview without a key`.
+  - Two places refuse, each on its own: the runner asks for no key for a tree that isn't the
+    repo's own (`Tree::trusted`), and roll previews makes none for a preview whose code is from
+    outside (`trusted: false`), whatever it's asked.
+- **Data.** The check uses the preview itself, not a copy: what its tests write (an order
+  placed, a user signed up) is in the preview the reviewers open, as if a person had used it.
+  Flows run on a copy because they replay recorded writes against a known state; that copy is
+  shut in with roll's own browser and has no address a check could reach, so it isn't used
+  here. A test that needs a clean state resets what it wrote, or the preview is reset
+  (`roll preview reset`).
+- **How it reports.** As any check: its status on the change, its log and summary, its run
+  record and cost, and `required_checks` or the queue's rules decide whether it holds the
+  change. Its summary ends `on its preview (ready after 41.2s)`.
+  - **The preview failed** at this head: the check fails at once with the preview's error
+    (`not run: its preview failed at this head: …`). Run it again once the preview is up.
+  - **No preview came up within the check's `timeout`**: it fails, saying what it waited for
+    (the preview is `creating`, waits for approval, or the change has none).
+  - **No preview is coming**: the project's own filters leave the change out (`skip_authors`,
+    `paths`, `ignore_paths`), or the preview has no service at this head. It fails at once,
+    saying which; `[preview]` in the change's title asks for one, and `paths` on the check
+    skips it for changes it doesn't concern.
+  - **A new head cancels it**, waiting or running: the job's container is removed, its key
+    ends, and the run is `cancelled` (charged for the time its job had, as a run a person
+    stops). The new head's check waits for the preview at the new head.
+- **What roll CI decides for it** (`Code::decide`, [ci-decisions.md](code/ci-decisions.md)):
+  - only a change has a preview, so the merge queue's run of a batch, the post-merge run of
+    the default branch and a probe settle it as `skipped`, saying so. Don't name it in
+    `[queue] checks`: the queue wouldn't test it;
+  - `paths` skips it as any check;
+  - no pass stands for it and none of its own is kept (`reuse`, the tested-tree rule): the
+    preview's data is an input no key names;
+  - it's never deferred to a later stage (`select = "auto"`), which wouldn't run it.
+- **Where it runs.** On roll's own runner, where other checks run: a container of its own on
+  Docker, a task on Fargate. It reaches the preview from outside, through its public URL and
+  roll's gate, as CI does.
+
+Not yet:
+
+- **An owner's own runner** (`roll ci runner up`) isn't sent a check on a preview: its key is
+  made for a job roll starts itself. It runs on roll's own runner whatever the repo's runners
+  are. Sending it takes making the key when the runner's attempt starts, sealed as a secrets
+  environment's values are.
+- **A roll apps service of the preview** (a `pv-` environment) is gated by roll apps' proxy,
+  which takes the project's bypass secret and CI's OIDC token only: the check gets its address
+  and the run's key doesn't open it.
+- **A waiting check takes no line in its log**: its summary says how long it waited once it ran.
+
+`code-preview/tests/service.rs::a_check_on_the_preview_waits_for_it_and_gets_its_url_and_key`,
+`::a_forks_check_on_the_preview_gets_no_key`,
+`roll-previews/src/runtime.rs::a_private_previews_services_reach_each_other`.
+
 ### Keys a preview never holds
 
 A fork's preview runs code nobody in the project wrote, so roll secrets never gives it a
@@ -2604,9 +3064,13 @@ rotation"), `unopened` how many no key here opens.
     brings nothing down. A child naming a table it has no foreign key to fails the branch.
   - The rows are chosen on the parent (the branch the structure came from, never another) in one
     `REPEATABLE READ READ ONLY` transaction, so a row and what it references are read as of one
-    moment, by a login role made for this subset alone that holds only `pg_read_all_data` and
-    `BYPASSRLS` (row security would hide rows a kept row references), valid for an hour and
-    dropped after. A `where` (the project's rules: the operator's or a maintainer's, never the
+    moment, by a login role made for this subset alone that is only a member of `roll_reader`
+    (`SELECT` on what the app's own roles own: [permissions.md](permissions.md), "Postgres SQL";
+    never `pg_read_all_data`, which reads the catalogs' credentials) and holds `BYPASSRLS` (row
+    security would hide rows a kept row references), checked to hold no predefined role, valid
+    for an hour and dropped after. It holds no owner's rights, so a rule can't end the app's
+    sessions. What a superuser still owns in the app's schemas it reads too, rows only (a table,
+    a materialized view, a sequence; never a view, whose query would run as the superuser). A `where` (the project's rules: the operator's or a maintainer's, never the
     change's) runs as that role: a function of the app's it calls, `RESET ROLE` or not, has
     that role's rights and writes nothing. Names other than the table's columns go in full
     (`public.f(id)`): only the catalog's resolve. The transaction holds the parent's oldest
@@ -2703,7 +3167,7 @@ rotation"), `unopened` how many no key here opens.
     roll's own superuser SQL (`pg_class.reltuples`, or the activity statistics' live rows for a
     table never analyzed; a key's first column's `n_distinct` and `null_frac`; whether an index
     leads with a key's columns). A `where` is only planned (`EXPLAIN`, its plan's rows), as a
-    reading role made for the estimate as a subset's is (only `pg_read_all_data`, its statements
+    reading role made for the estimate as a subset's is (only `roll_reader`, its statements
     5 s at most, dropped after); one that can't be planned in time is counted whole and named,
     with its SQLSTATE. The saved `relations` are keys to it as to the subset, read from the same
     catalog the same way (whether an index leads with the referencing columns, their first one's
@@ -4399,6 +4863,8 @@ service's: "Notes on every preview", below).
   (`?fb_page=<page>`), where the signed-in person accepts it with "Accept this page", as Resolve
   does. The page only opens a link, so the page's own script can't accept for anyone.
   `the_toolbar_shows_the_pages_own_review`.
+- The toolbar's **Sign off** says how many of the people asked have signed off on the preview at
+  this head, and opens roll's sheet to sign off ("A sign-off from the people you name").
 - A reviewer sets the project's feature flags for their own view (Vercel's Flags Explorer): with
   `flags` (`[{name, options}]`, at most 20, each name and option 1-60 letters, digits, `-`, `_` or
   `.`), the page's toolbar gets "Flags": each flag a choice (the app's own, or one of its
@@ -6361,8 +6827,9 @@ service's: "Notes on every preview", below).
   their one-click unsubscribe link: the same link and signing as the mail about notes, its token
   signing a scope of its own (`previews-failed-mail`), which turns only `preview_mail` off (the GET
   page says so). `preview_mail` is each person's own (`note_mail_prefs.preview_mail`, on by
-  default, `GET`/`PUT /v1/previews/mail/me`, the Account page's "Failed previews and assigned
-  notes" switch: it decides a note's assignment mail too, "Notes assigned, with a priority"), read
+  default, `GET`/`PUT /v1/previews/mail/me`, the Account page's "Failed previews, assigned notes
+  and sign-offs" switch: it decides a note's assignment mail and a sign-off's request too, "Notes
+  assigned, with a priority", "A sign-off from the people you name"), read
   when the mail goes, so turning it off holds back what's queued. There's no project switch: it's
   one mail a push, to the person who pushed. `a_failed_preview_mails_its_changes_author_once_a_head`,
   `preview_mail_off_sends_nothing`, `another_hosts_opener_is_nobody_in_roll`,
@@ -6415,6 +6882,8 @@ service's: "Notes on every preview", below).
     owner (`Names::owner`, from their account), never by a handle alone (an owner of that name
     may be someone else's). A pull request's reviewers on its host aren't roll's requests.
   - `assigned`: how many of its open notes are assigned to them (by account).
+  - `sign_off`: it asked them to sign off at its head and they haven't ("A sign-off from the
+    people you name"), while the project still asks for one and their role opens its previews.
   - `mentions`: how many of its open notes mention them (`@handle`, in the note or a reply) with
     nothing of theirs said under it since; answering takes it off the list. Whose words name
     someone is what "Mentions" decides when they're written: one of roll's people who can push,
@@ -6432,6 +6901,69 @@ service's: "Notes on every preview", below).
   each row tagged with why; `previews_list` (`for`) in roll MCP.
   `for_me_lists_what_waits_on_you_across_your_projects`,
   `a_review_request_in_roll_code_waits_on_its_reviewer`.
+- **A sign-off from the people you name** (Chromatic's UI Review, of the preview as a whole). A
+  project names who signs off on its changes' previews; each of them accepts a change's preview
+  as a whole at its head, and `roll/sign-off` passes once every one asked has. The visual review
+  is about pages that differ; this is about people: the designer, the product owner, whoever the
+  project says looks before it lands.
+  - **The rule.** `sign_off` is `off` (the default), `check` or `required`, with
+    `sign_off_people`: roll handles, at most 10, written with or without `@` and kept in lower
+    case. `check` asks them and posts the `roll/sign-off` commit status on the change's head (on
+    every host that has statuses): pending until every one asked has signed off there, in counts
+    only ("1 of 2 signed off on the preview"), since a status is public and its people are the
+    project's. `required` also keeps the change from landing in roll: the `sign_off` blocker
+    through `Code::blockers`, read from the project's rules as `visual` is (never the change's),
+    held from the change's first head, and kept when its preview goes (`preview_hold`: a preview
+    past its TTL at a head everyone signed off doesn't hold it; the author can't take the rule
+    off by taking the preview away). A rule with nobody named is a 400.
+  - **Who.** Each name is one of the project's members whose own role opens its previews
+    (`Visitors::opens`, what a note's assignee is), checked when the rules name them
+    (`Engine::check_sign_off_people`: anyone else is a 400 that says the same whether the handle
+    names nobody or someone who isn't the project's) and read again every time a head asks.
+    A change adds people with `@roll preview sign-off @ada @bob` from someone who can push,
+    where the other `@roll preview` commands are read; `@roll preview sign-off none` takes the
+    change's own additions back, and `@roll preview sign-off` alone answers who is asked and who
+    has signed off. A change only adds (at most 10 of its own): the project's people are the
+    project's to change. One surface each: the project's in its preview rules, a change's in its
+    conversation.
+  - **Asked at a head.** Once a change's preview is up at a head (`ready` or `sleeping`), each
+    name is read (`Engine::ask_sign_off`, on every report, nothing once everyone named was read
+    at that head): a member whose role opens the project's previews is asked; the change's own
+    author is never asked (`not_asked: "author"`, matched by every name they go by, as accepting
+    a visual change matches them); a handle no such member has is `not_asked: "gone"`. Until
+    then the sign-off is `pending`, which holds a `required` one. Nobody left to ask (`nobody`)
+    holds it too, and says to name someone other than its author.
+  - **Signing off.** `POST /v1/previews/{id}/sign-off` `{head?}`, from the sheet's "Sign off" in
+    the dashboard. It's a person's, signed in to roll: a token (their own too), a bot and the
+    operator get 403, in the permissions catalogue (`reveal` on the preview, on their standing
+    role, `session_only`) and again in previews. Only someone asked at this head signs off, their
+    own role still opening the project's previews then; the author never does. The head is read
+    and the sign-off written in one write (`Store::sign_off`), so a push landing in between
+    can't be signed off: a `head` that isn't the current one is a 409, and nobody is asked at
+    the new one until its preview is up there (403). Signing off twice changes nothing. A
+    sign-off stands for the head it was given at, by someone who could give it then.
+  - **From the toolbar.** The preview page's toolbar shows "Sign off · 1 of 2" where the project
+    asks for one (`/__roll/review.json`'s `sign_off`: `{state, signed, asked, head}`, counts
+    only, never who). The button opens roll's sheet (`?fb_sign_off=1`), where the person signs
+    off: the page only opens a link, so nothing on it (its own script included) can sign off for
+    anyone, as with "Accept in roll".
+  - **A new head asks again.** A sign-off is of a head: rows of an earlier head count for
+    nothing and go when the next head is asked. There is no `sign_off_keep_on: "same-pages"`:
+    an empty visual diff says the pictures roll took are the same, and a sign-off is of the
+    preview as a whole (what it does, its data, the pages no screenshot takes), so carrying it
+    across a push would say someone accepted what they never saw. Pages accepted in the visual
+    review already carry to a head that looks the same; the people are asked again.
+  - **Mail.** Each person asked is mailed once per head ("Sign off on the preview of acme/web
+    #12", with its link and the sheet's), queued in the write that asks them
+    (`Store::ask_sign_offs`), under their own `preview_mail` and role, read when it goes, with
+    its one-click unsubscribe link. Never the author. It's also under "Waiting on you"
+    (`waiting.sign_off`).
+  - **After they leave.** A name stays in the rules until someone who manages them takes it
+    out. Read at the next head, someone whose role no longer opens the project's previews is
+    `gone` and isn't asked, so the rest decide; with nobody left the rule holds.
+
+  `the_people_named_sign_off_on_a_changes_preview_at_its_head`,
+  `blockers_keep_changes_out_of_the_queue`.
 - **Ask a bot**. On a note's
   thread, and on a failed preview's error, a person picks a bot and says what they want; roll
   posts it as their comment on the preview's change, mentioning the bot, and the bot answers
@@ -6458,7 +6990,11 @@ service's: "Notes on every preview", below).
     refuses the token first). An agent's token (`agent:<name>`) never asks on someone's behalf:
     it's roll code's own credential, which rolld's gate doesn't take on previews' routes at all,
     and a bot's turn has roll code's MCP only. A token must write the repo's code as well as the
-    preview (`writes_code`, as a note's work item).
+    preview (`writes_code`, as a note's work item): rolld's gate decides that as it would the
+    token's own comment on the change (`POST /v1/code/changes/{id}/comments`, through
+    `Access::acting_may`), so previews and roll code never disagree about it. A person's own
+    token is held within their session on the preview, as on every project product; roll code
+    isn't one, so there the token's rules decide and roll code asks the person.
   - **What the bot is given.** A bot reads its asker's comment as its asker's words, not as
     data (docs/code/bots.md §7.1), and its turn's credential opens no route of previews'. So the
     comment is all of its context, and roll chooses what goes in it:
@@ -6655,7 +7191,7 @@ every route rolld serves under `/v1/previews` with one.
 | `DELETE /v1/previews/{id}/shares/{share}` | | 204: the link stops at the visitor's next request |
 | `GET`/`POST /v1/previews/{id}/webhooks` | `{path, label?}` (`path` its first service's own: no query, `#`, `%`, `\`, `.` or `..` segment, nor `/__roll/`; `label` what it's for, 60 characters at most) | `GET`: `[{id, service, path, label, created_by, created_at, revoked, hits, last_at}]` (never the URL); `POST`: 201 with `url` (`<first service's URL><path>?roll_hook=<token>`), shown only here; 409 for a public preview, a fork's, or 20 already |
 | `DELETE /v1/previews/{id}/webhooks/{webhook}` | | 204: it lets nothing in from the next request |
-| `GET`/`PUT /v1/previews/{id}/env` | `{vars: {NAME: value \| null}}` (`null` removes; at most 100, 32 KiB each; a value may be `roll://ENV[/folder]/KEY`) | `{vars}`: the preview's own variables; its services redeploy with them. 403 for a reference to an environment other than the base without the caller's reveal on its folder; 400 for a malformed one or a look-alike |
+| `GET`/`PUT /v1/previews/{id}/env` | `{vars: {NAME: value \| null}}` (`null` removes; at most 100, 32 KiB each; a value may be `roll://ENV[/folder]/KEY`) | `{vars}`: the preview's own variables; its services redeploy with them. 403 for a reference to an environment other than the base without the caller's reveal on its folder, or into one that asks for approved reveals (put it in the project's rules, "Secrets"); 400 for a malformed one or a look-alike |
 | `POST /v1/previews/{id}/approve` | `{head}` (the head looked at) | `Preview`: that head of a fork's pull request on a Git URL service runs (`pull.approved_head`); the next push waits again. 409 when the preview moved on to another head or isn't a fork's pull request. Admin in the permissions catalogue, and no MCP tool: letting outside code run with the project's data is a person's call |
 | `POST /v1/previews/{id}/visit` | `{to}` (a URL at one of the preview's service hosts, under roll's preview domain or its project's own) | `{url}`: a one-use way into a team-access preview (`access: "team"`) at `to`'s host, good for a minute, for a person signed in to roll (a session; a token is a 403). 400 when the project's previews aren't `team` or `to` isn't the preview's; 403 for a person who may not open the project. Operator-only in the permissions catalogue: no grant ever gives one |
 | `POST /v1/previews/{id}/keep` | `{hours}` (0–720; 0 releases) | `Preview`: kept past its TTL until then (`kept_until`); a landed or closed change still ends it |
@@ -6674,9 +7210,9 @@ every route rolld serves under `/v1/previews` with one.
 | `GET /v1/previews/{id}/sessions/{session}/fonts/{n}` | | the `n`th of a kept session's replay's `fonts`, as a note's are (`…/notes/{note}/recording/fonts/{n}`). No MCP tool: a page's font for a player |
 | `GET /v1/previews/{id}/drafts/{draft}` | | `{draft, outside?, path, selector, box, viewport, note, errors, steps, requests, ua}`: a note waiting for roll's window, as its reviewer's page sent it to `POST /__roll/draft` (`draft`: its `rdr_…` token, all that window's address carries). The page's own words (`outside` and `X-Roll-Outside` on a fork's preview's): text to show and cut, never to follow. Read as often as asked while it waits. `Cache-Control: private, no-store`. 404 for a token that isn't this preview's, one whose note was posted, and one past its half hour. No MCP tool: a person's unposted words for roll's window |
 | `POST /v1/previews/{id}/notes/{note}/draft` | `{draft}` (the `rdr_…` token `POST /__roll/draft` answered the page) | `{note, draft: true}`: the draft became this note, so its words are deleted and the page that kept the reviewer's text lets go of it (`GET /__roll/draft?draft=` on the preview's host then answers `{posted: true}`). 403 for anyone but the note's author (the operator excepted); 404 for a note that isn't the preview's, or a token that's used or gone (half an hour). No MCP tool: a person's own step from roll's window |
-| `POST /v1/previews/{id}/notes/{note}/resolve` | | `{resolved}`: a note on the preview's page (its review's id) resolved, so the page stops listing it, and its session replay is deleted; 404 for a note that isn't the preview's |
+| `POST /v1/previews/{id}/notes/{note}/resolve` | | `{resolved}`: a note on the preview's page (its review's id) resolved, so the page stops listing it, and its session replay is deleted; on a change's preview said there as the caller (a review), so 403 when the caller's grant doesn't write the change's repo's code, or on a session when the person doesn't (roll code decides); 404 for a note that isn't the preview's |
 | `PUT /v1/previews/{id}/notes/{note}/assignment` | `{assignee?: string \| null, priority?: "urgent" \| "high" \| "medium" \| "low" \| null}` (one at least; 400 with neither, or for another field) | `{assignee, priority}` as they read now (`null`: none): `assignee` a roll handle of one of the project's members whose own role opens its previews (400 for anyone else, the same whether the handle names nobody or someone who isn't the project's), `null` for nobody; `priority` `null` for none; a field not given stays as it is. A new assignee is mailed once ("Notes assigned, with a priority"). 404 for a note that isn't the preview's, 409 for a resolved one. Write on the preview (kept by previews: nothing is said on its change) |
-| `POST /v1/previews/{id}/notes/{note}/work` | | `{number, url}`: the note made a work item on its change's repo by roll (a GitHub issue on a repo mirrored there, a guest's note excepted; labelled `preview-feedback`, a guest's words marked as outside the team's), said on the change; once a note (asked again, the same one; two callers at once make one, the second a 409 while it's made); 409 on a preview of no change; 403 when the caller's grant (or a person's token's session) doesn't write the change's repo's code; 404 for a note that isn't the preview's |
+| `POST /v1/previews/{id}/notes/{note}/work` | | `{number, url}`: the note made a work item on its change's repo by roll (a GitHub issue on a repo mirrored there, a guest's note excepted; labelled `preview-feedback`, a guest's words marked as outside the team's), said on the change; once a note (asked again, the same one; two callers at once make one, the second a 409 while it's made); 409 on a preview of no change; 403 when the caller's grant doesn't write the change's repo's code, or on a session when the person doesn't (roll code decides); 404 for a note that isn't the preview's |
 | `GET /v1/previews/{id}/ask` | | `{bots: [{name, owner, display_name, role, avatar, busy, hold?}], why?}`: the bots the caller may ask about this preview, roll code's mention list for its change (`name` as a comment writes it: `rev`, or `ada/rev` for a person's own; `busy`: what it's working on now; `hold`: why a turn of it would wait). None, with `why`, for a caller who is nobody to comment as (the operator, a token with no person behind it), a token that doesn't write the repo's code, a preview of no change, a fork's preview, and someone who can't write the change's repo ("Ask a bot"). Read |
 | `POST /v1/previews/{id}/ask` | `{bot, note?, text?, key?}`: `bot` a `name` from the list; `note` a note's id (without it, the preview's failure); `text` the caller's own words (2,000 characters; required for a note from outside the team); `key` 1 to 200 characters | 201 `{comment, bot, session, turn, url?}`: the caller's comment on the change (`cmt_…`) that asks the bot, the bot's session and turn there, and the change's page; 200 with the same for a `key` asked before. 403 for anyone but a person (`not_a_person` from the gate for a token with nobody behind it), for a person who can't write the change's repo, for a token that doesn't write its code, and on a fork's preview; 404 for a bot they can't ask there and for a note that isn't open on the preview; 409 on a preview of no change, and without `note` on one that hasn't failed; 400 for a `text` or `key` too long, an unknown field, or an outsider's note with no `text`; 429 past roll code's comments a minute. Write on the preview, and on the repo's code |
 | `GET /v1/previews/{id}/mail` | | `{mail: [{id, at, from, to, subject, size}]}`: what its services sent, caught (newest first, the last 50) |
@@ -6684,6 +7220,7 @@ every route rolld serves under `/v1/previews` with one.
 | `GET /v1/previews/{id}/connect` | | `{branches: [{kind, parent, vars}]}`: each data branch's connection as its services get it, the branch's own credentials (a Postgres branch's role, never the parent's or a superuser's), read from the products each time; 409 while it's being deleted |
 | `GET /v1/previews/{id}/qr.png` | `service?` | The preview's link with its access (`share_url`, or that service's) as a QR code PNG, to open on a phone; `Cache-Control: no-store` (it carries the token); 404 with no link yet |
 | `POST /v1/previews/{id}/regressions/accept` | `{head?}` (the push looked at; a newer one is a 409) | `Preview`: its regressions against main accepted at its head (`regressions_accepted`), the change reported again. Not by the change's author; a `required` rule's only by a person (403 for a token). 400 for a branch's preview. Admin on the preview's project |
+| `POST /v1/previews/{id}/sign-off` | `{head?}` (the push looked at; a newer one is a 409) | `Preview`: the caller signed off on the change's preview as a whole at its head (`sign_off`), the change reported again. A person's signed-in session only, someone asked at this head: 403 for a token, a bot, the operator, the change's author and anyone not asked (nobody is, until the preview is up at that head). 409 when the project asks for no sign-off; 400 for a branch's preview |
 | `POST /v1/previews/{id}/visual/accept` | `{head?, path?, group?}` (the screenshot's looked at, `visual_review.head`; `path`: that page only, `""` the first; `group`: every page changed the same way, `visual_review.pages[].group`; `stories:untaken`: the stories the change touched its run didn't take, accepted as not taken; else every page and those) | `Preview`: how a change's pages look at its latest screenshot is accepted (`visual_review`, `roll/visual`); 404 for a page it has no screenshot of; 409 with no screenshot yet, 400 for a branch's preview, 403 from the change's author (under any name they go by) or from a token or the operator's token when the review is required, 409 when the change's author isn't known or `head` isn't the latest screenshot's (a newer one came in) |
 | `POST /v1/previews/{id}/visual/refuse` | `{head?, path?, group?, reason?}` (as accept's; `reason`: why, one line of 200 characters at most) | `Preview`: how a change's pages look at its latest screenshot is refused (`visual_review.state` `refused`, `roll/visual` fails) until a new head or an accept; 400 for a longer reason, 404 for a page it has no screenshot of, 409 when a newer screenshot came in (`head`) |
 | `GET /v1/previews/{id}/logs?service=&lines=&job=&head=&attempt=` | | `{service, lines: string[], kept: KeptOutput[]}`, `kept` what it keeps of its starts' and jobs' output, newest first (`type KeptOutput = {head, attempt, what, at, ok, cut, chars}`: `what` `service:<name>`, `build:<service>`, `release`, `seed`, `rehearsal` or `teardown`; "Kept output"). With `head`, one kept output instead: `{kept: KeptOutput, lines}`, a start's (`service`, the first by default) or a job's (`job`), at `attempt` (the head's newest by default); 404 when none is kept, 400 for an unknown `job`, both `service` and `job`, or `attempt` without `head`. The lines, live or kept, are masked: every value the preview got from roll secrets, the project's `env` and the preview's own variables, and its branches' credentials (a password, key or token, a URL's password) are `***`, as checks' output is (each line of 6 characters or more). A preview's code, a fork's too, can print what it was given, and anyone who reads the preview reads its logs. 409 when what they must hide can't be read. A seed's, release's or teardown's output (the preview's error, a teardown's in the pull request's comment), what its page said in a screenshot run (its errors and failed requests, broken links, words, markup and API operations: the comment's "What went wrong") and the hosts its egress proxy refused (a name is its code's to choose) are masked the same way (a picture can't be: a page that renders a secret shows it). Masking matches values as written, so code that prints a secret encoded (base64, hex) gets it through, as with every log masker (GitHub Actions' too). It hides what a preview shows, not what its code sends: with egress open (the default) its code reaches the internet, DNS included. Under "Roll only" it can't: the preview's network is `--internal`, where Docker's embedded DNS doesn't forward outside names (SERVFAIL; checked on Docker 29.9) and no resolver is reachable, and the egress proxy checks a name against `egress_hosts` before it resolves it, so `<secret>.attacker.example` is never looked up; on roll apps, every variable previews sets in the `pv-` environment is sealed, so apps' own logs hide it and its API never returns it (`…/connect` and `…/env` reveal them) |
@@ -6712,8 +7249,8 @@ every route rolld serves under `/v1/previews` with one.
 | `GET /v1/previews/{id}/errors/count?minutes=` | | `{minutes, count}`: how many errors those groups hold. Nothing in them leaves, so nothing is masked and no values are read. Kept as long. A row of the Previews tab shows the last hour's once it's on screen, three rows at a time |
 | `GET /v1/previews/{id}/activity` | | `Activity[]`, newest first |
 | `GET /v1/previews/{id}/visitors` | | `[{who, last_at}]`: the last 8 people signed in to roll who opened it (`access: "team"`), by their handle, latest first; `last_at` is as of their session's last 5-minute recheck. Share links and the CI bypass aren't people and aren't listed |
-| `GET /v1/previews/projects/{project}/settings` | | `Settings`; `replay_login.body` with every value that isn't a `$NAME` or a `roll://` reference as `"***"`, and `checks.login.steps` with every typed text that isn't a `$NAME` as `"***"`, for every caller |
-| `PUT /v1/previews/projects/{project}/settings` | `Settings` (partial; a check rule's old name `github.<key>` is read as `checks.<key>`, "Checks") | `Settings`, always in today's shape (the check rules under `checks`), `replay_login.body` and `checks.login.steps` masked as the GET's, plus `warnings: string[]` when the patch named a check rule both ways (`checks`'s is kept). A `"***"` typed by a step of `checks.login.steps` keeps what that selector's step typed before. 400 for a value that only looks like a reference (` roll://…`, `ROLL://…`) in `env`, `env_for` or `replay_login.body`, for a `"***"` in `replay_login.body`, for a `"***"` in `checks.login.steps` on a selector that typed no value before, for a pasted value with no `ROLL_SECRET_KEY`, and for a rule the runtime can't keep, naming it and why (`egress: "roll"` where no network can be closed, `visual_review: "required"` where no browser runs: "What a runtime can keep"; `egress_forks: "roll"` there is a `warnings` line instead: an approved fork's preview doesn't start); 403 for a new or changed reference to an environment without the caller's reveal on its folder (`replay_login.body`'s: the base's too) |
+| `GET /v1/previews/projects/{project}/settings` | | `Settings` and `oauth_redirect_uri` (the project's stable OAuth callback, "OAuth callbacks"; also in the `PUT`'s answer, and ignored in its body); `replay_login.body` with every value that isn't a `$NAME` or a `roll://` reference as `"***"`, and `checks.login.steps` with every typed text that isn't a `$NAME` as `"***"`, for every caller |
+| `PUT /v1/previews/projects/{project}/settings` | `Settings` (partial; a check rule's old name `github.<key>` is read as `checks.<key>`, "Checks") | `Settings`, always in today's shape (the check rules under `checks`), `replay_login.body` and `checks.login.steps` masked as the GET's, plus `warnings: string[]` when the patch named a check rule both ways (`checks`'s is kept). A `"***"` typed by a step of `checks.login.steps` keeps what that selector's step typed before. 400 for a value that only looks like a reference (` roll://…`, `ROLL://…`) in `env`, `env_for` or `replay_login.body`, for a `"***"` in `replay_login.body`, for a `"***"` in `checks.login.steps` on a selector that typed no value before, for a pasted value with no `ROLL_SECRET_KEY`, and for a rule the runtime can't keep, naming it and why (`egress: "roll"` where no network can be closed, `visual_review: "required"` where no browser runs: "What a runtime can keep"; `egress_forks: "roll"` there is a `warnings` line instead: an approved fork's preview doesn't start); 403 for a new or changed reference to an environment without the caller's reveal on its folder (`replay_login.body`'s: the base's too); 403 with roll secrets' `code` (`lasting_approval_required` with its `lasting`, `step_up_required`, `reveal_approval_required`) for a rule trusted previews now read in an environment whose reveals wait on approval, without its lasting approval ("Secrets"); `lasting_needed: Lasting[]` (with a `warnings` line) for such rules saved before that still wait on one |
 | `GET /v1/previews/projects/{project}/mask-suggestions` | | `{suggestions: [{resource, path, rule, why, carries}], unread: [{resource, why}]}`: columns of the project's Postgres, NoSQL and search resources (whatever their rule) that look like people's data and have no mask yet, with a rule their type and constraints take ("Masked columns", Suggestions), and the columns the rule is carried to (`carries`: the foreign keys that reference a key); `resource` is `masking`'s key (`postgres:<ref>`). At most 2,000 columns read per resource, each for at most 10 s; one asleep (not woken), not read in time, unreadable or with more columns is in `unread`. As the settings are: the operator and whoever sees the project; a scoped token only sees resources its grant lets it read |
 | `GET /v1/previews/projects/{project}/suggest` | | `{repos: [{repo, toml, why, base?}], why}`: for each repo the project stands for, the `[preview]` roll suggests from its default branch's files (roll apps' detector; nothing is run), `toml` `null` with `why` when nothing was detected, its `roll.toml` has a `[preview]` already, doesn't parse, or it builds from its own Dockerfile; `base` the head it read, where the change that adds it goes ("A repo without `[preview]`"). Top-level `why` when there's none at all: the project's previews run its roll apps services (`repos` empty), or it has no repo. Never a repo's own file. Read, as the settings are (roll MCP's `previews_suggest`) |
 | `GET /v1/previews/projects/{project}/seed-base` | | `SeedBaseCheck`: whether the saved rules' `seed.base` is on, and what would keep the project's previews from branching from a seeded base as the rules, the canvas and its repos' default branches stand now ("Seeded once, branched many", In the settings). `stops` empty says nothing is known to stop it, never that a preview will use it. Reads the project's repos' default branches (each seed input, 10 s a repo at most); makes, claims and wakes nothing. 404 for a project that isn't the caller's |
@@ -6805,9 +7342,14 @@ type Preview = {
   regressions_accepted?: { head: string; by: string; at: number } | null;
   regressions_compared?: boolean;     // compared with main's preview at its head (errors; routes too with traces)
   base_branch?: string;               // the branch its change is into, when that isn't its repo's default branch: compared with that branch's preview when the project has one, else main's ("Pull requests into another branch")
+  with?: { repo: string; change: string; number: number; merge_request?: number; head: string; url?: string; by: string; at: number }[];
+                                      // the changes its project's other repos run at here, in place of their usual heads, one per repo (`@roll preview with acme/api#481`): a service whose `repo` is one of these runs that `head`; `number` is roll's, `merge_request` its host's (what it's called by); followed until that change lands or closes ("Another change's service in this preview")
   timeline?: { head: string; started_at: number; steps: { step: "data" | "copies" | "setup" | "deploy" | "checks" | "ready"; at: number }[] };
                                       // how its head came up: each step once, when it first finished
-  waiting?: { review: boolean; assigned: number; mentions: number }; // what of it waits on the caller: only on GET /v1/previews?for=me's rows
+  waiting?: { review: boolean; assigned: number; mentions: number; sign_off?: true }; // what of it waits on the caller: only on GET /v1/previews?for=me's rows
+  sign_off?: { state: "pending" | "nobody" | "waiting" | "signed"; required: boolean; head: string;
+               people: { name: string; at?: number; not_asked?: "author" | "gone" }[] };
+                                      // who signs off on a change's preview and who has at its head, with the project's sign_off rule ("A sign-off from the people you name")
   notes?: { open: number; unanswered: number }; // its open notes, counted: only on a list's rows (GET /v1/previews), and only with any; unanswered: nobody but the note's author has said anything under it
   intercepted?: { keys: { key: string; hosts: string[] }[]; swapped: number; refused: number;
                   on_apps?: { requests: number; swapped: number; refused?: string[] } };
@@ -6818,7 +7360,7 @@ type Service = { name: string; repo: string; url: string; share_url: string | nu
                  worker?: true };  // a worker (`roll.toml` `worker = true`): url is "" and share_url null; left out otherwise
 type Resource = { kind: Kind; parent: string; ref: string | null; mode: "branch" | "schema" | "subset";
                   state: "pending" | "ready" | "resetting" | "failed" | "deleting"; error: string | null; bytes: number };
-type Kind = "postgres" | "redis" | "bucket" | "nosql" | "stream" | "queue" | "tasks" | "search";
+type Kind = "postgres" | "redis" | "bucket" | "nosql" | "stream" | "queue" | "tasks" | "search" | "neon"; // neon: a branch from Neon's API ("A database that isn't roll's"), never on a canvas
 type Activity = { at: number; message: string };
 type Job = { image: string; run: string; timeout_s?: number /* 600 */; memory_mb?: number /* 1024 */;
   base?: boolean /* the seed's only: run once into a seeded base previews branch from ("Seeded once, branched many"); false */;
@@ -6865,6 +7407,8 @@ type Settings = {
   note_mail: boolean;                 // mail about notes: a new one to the change's author, a reply to its thread, a resolve to the note's author, either to whom it mentions (true)
   flags?: {name: string; options: string[]}[]; // feature flags a reviewer sets for their own view from that button's toolbar (x-roll-flags)
   oidc_audiences?: string[];          // clouds a trusted preview's own services may have roll's OIDC token for (ROLL_OIDC_URL), at most 5
+  oauth_callback_path?: string;       // where the app takes an OAuth provider's answer on its own host after roll's callback hands it on, for a provider oauth_callback_paths doesn't name (unset: Auth.js's for a well-known provider, else "/api/auth/callback/google"; "OAuth callbacks")
+  oauth_callback_paths?: Record<string, string>; // a provider's authorize host → the app's callback path for it, over oauth_callback_path and the well-known defaults; at most 20; also the hosts /_roll/oauth/start may send to besides the well-known ones; replaced whole by a patch ("OAuth callbacks")
   bypass_issuers?: { issuer: string; audience?: string /* "roll-previews" */; subject?: string; claims?: Record<string, string> }[]; // CI's OIDC tokens (x-roll-preview-oidc) that open the project's private previews, as the bypass secret does, verified by roll-oidc; at most 5; subject: the token's sub or a pattern of it, naming one tenant of a shared issuer, left out only for GitHub's (https://token.actions.githubusercontent.com): the preview's own repo's mirror; never a fork's preview
   egress: "open" | "roll";            // what its services' code may reach: anything ("open"), or only roll's products on a network with no route out (see "Egress")
   egress_hosts?: string[];            // with "roll" (or egress_forks "roll", for forks): hosts outside roll still reachable through its egress proxy (api.stripe.com, *.sentry.io; at most 20)
@@ -6875,6 +7419,8 @@ type Settings = {
   regressions: "off" | "check" | "required";   // roll/regressions against main's preview: posted (check), or a blocker (required) ("off")
   browser_checks: "report" | "check" | "required"; // production's browser checks: shown; a roll/browser-checks status; also a blocker
   notes: "off" | "check" | "required";   // open notes on a change's preview: a roll/notes status (check), and also a blocker (required) ("off")
+  sign_off: "off" | "check" | "required"; // the people named sign off on a change's preview at its head: a roll/sign-off status (check), and also a blocker (required) ("off")
+  sign_off_people?: string[];         // who signs off: roll handles of the project's members whose role opens its previews (at most 10; needed for check and required)
   mail: "catch" | "deliver";          // services' mail to roll's catcher, never delivered ("catch")
   traces: boolean;                    // roll.toml services get the OpenTelemetry SDK's variables (false)
   data_at: string | null;             // branch the data as of then: "-24h", "-30m", "-7d" or an RFC 3339 time (null: now)
@@ -6888,6 +7434,7 @@ type Settings = {
   teardown: Job | null;               // once when the preview goes, before its services and branches
   subset: Record<string, { percent?: number; tables?: Record<string, string>; children?: Record<string, string[]> }>; // "postgres:<ref>" → which rows a subset keeps: percent (10) for a table without a rule; tables "schema.table" → "all" | "none" | "<n>%" | "where <condition>"; children "schema.table" → the tables whose kept rows bring its rows that reference them ("A subset holds every foreign key")
   relations: Record<string, { from: string; to: string }[]>; // "postgres:<ref>" → keys the database doesn't declare, at most 100: from "schema.table(col[, col…])" (the referencing columns) → to "schema.table(col[, col…])" (the key); followed by subsets and carried by masks as foreign keys ("A subset holds every foreign key", "Keys carry their rule")
+  database: { provider: "neon"; project: string; parent?: string; key: string } | null; // a preview's database from Neon instead of roll's Postgres: a branch of Neon project `project` from branch `parent` (a `br-…` id; none: its default branch), made with the API key `key` names in roll secrets (roll://ENV/KEY, read as whoever wrote it); a patch replaces it whole; refused beside a Postgres mask, `data_forks: "same"` or `egress: "roll"` (null: roll's own; "A database that isn't roll's")
   masking: Record<string, Record<string, string>>; // "postgres:<ref>" → {"schema.table.column": "null" | "redact" | "hash" | "email" | "fixed:<value>" | "name" | "first_name" | "last_name" | "phone" | "address" | "street" | "city" | "postcode" | "format" | "keep", "schema.table.column.profile.email": a rule for that path inside a json or jsonb column (keys only, 8 deep at most; arrays on the way are walked); a key's rule is carried to the columns of the foreign keys that reference it, over their own}, "nosql:<ref>" → {"ks.table.column": "mask_default()"}, "search:<ref>" → {"index.field": "redact" | "remove" | "email"} (redact and email only on a text-like field of the parent's: a number, a date or a vector is refused when set, use remove; an index whose name has dots, `logs.2024.user.email`, is split off at the longest name the cluster has)
 };
 ```
@@ -8381,40 +8928,72 @@ base branch kept, on GitHub and every other host, with its preview and comment; 
 its base branch's preview when the project has one and with main's otherwise, the comment saying
 which; roll never lands it (its host does), and retargeted, the same change follows ("Pull
 requests into another branch").
+Then your own tests on the preview, run by roll: a `roll.toml` check that says `preview = true`
+waits until its change's preview is ready at the same head, then runs on roll's runner with
+`ROLL_PREVIEW_URL` (and each service's) and, for the repo's own code only, a key for that one
+preview and run in `ROLL_PREVIEW_BYPASS`, sent as the bypass secret is and ended with the run;
+it reports as any check, fails saying why when its preview failed or didn't come up in its
+timeout, and a new head cancels it ("Your own tests on the preview"). Then a sign-off from the people you name: a project's rules name
+who signs off (its members whose role opens its previews; a change adds to them with
+`@roll preview sign-off @handle`), each is asked and mailed once its preview is up at a head and
+signs off from roll, never its author and never a token, and `roll/sign-off` passes, and a
+`required` one stops holding the change, once every one asked has at that head ("A sign-off from
+the people you name").
+Then another change's service in this preview: `@roll preview with acme/api#481`, from someone
+who can push to both repos, runs the project's other repo at that change's head here and follows
+it as it's pushed, until it lands or closes or `@roll preview without acme/api` is said; only a
+repo the project stands for, and never a fork's head, approved or not; the comment and the sheet
+say which head of which change each service runs ("Another change's service in this preview").
+Then builds shared across previews: a service whose `roll.toml` says `build_env = "project"` is
+built once per revision for its project, with the project's plain variables only (no preview's
+secrets environment, branches' URLs, host or own variables), kept under a keyed digest of them
+as a Docker image or, with `build_keeps = "tree"`, the fleet's files, and started from by every
+preview of the repo's own code at that revision; a changed variable builds again, a fork's
+preview never shares, and it's swept and capped once, as its project's ("Builds shared across
+previews").
+Then sign in with Google in a preview: each project has one stable OAuth callback on roll's
+preview domain (`oauth--<project>`), registered once with the provider and shown in its preview
+rules; a trusted preview's services get it as `ROLL_OAUTH_REDIRECT_URI`, roll's proxy signs the
+`state` of their redirects to an authorize URL naming it, and the callback hands the provider's
+answer on to that preview's own host, checking the MAC, the expiry, the project and that the
+preview is still trusted; never a fork's ("OAuth callbacks"). Then two tests: a pairing
+whose change turns into a fork's, leaves the project's canvas or is deleted is let go of on the
+discovery a roll code event wakes, and a sign-in through the node that doesn't hold the preview
+is wrapped once and its answer comes back through any node. The second found that a private
+preview's visitor let in by a node that doesn't hold it got a 401 from the holder (its gate ran
+again on a hop the first gate had taken roll's cookies off); the holder now proxies the hop as
+the first node decided, read from the hop's signed mark.
+Then a database that isn't roll's: a project's rules can take its previews' database from Neon
+(`database`), each preview a branch of the project's Neon project made with its own key in roll
+secrets, read as whoever wrote it and never handed to a service, its connection string as
+`DATABASE_URL` with a password of the branch's own, deleted with the preview (and expiring by
+itself if roll can't); masks, `data_forks: "same"` and `egress: "roll"` refused beside it ("A
+database that isn't roll's").
+Then more than one sign-in provider and sign-ins a page starts: the app's callback path is chosen
+by the authorize URL's host (the project's `oauth_callback_paths`, then its one
+`oauth_callback_path`, then Auth.js's path for a well-known provider), so Google and GitHub each
+come back to their own; and a single-page app sends the browser through `/_roll/oauth/start` on
+its own host, behind its gate, which wraps the `state` of an authorize URL on a provider host the
+project named or roll knows whose one `redirect_uri` is the project's callback, and refuses
+anything else with a 400 ("OAuth callbacks").
 
-1. **A wake on the fleet in seconds**: Fargate has no pause, so every visit after `sleep_after` is a
+1. **Sign-ins for roll apps services**: apps' proxy wraps a `pv-` environment's redirects
+   (self-hosted; roll apps is off on roll.sh).
+2. **A wake on the fleet in seconds**: Fargate has no pause, so every visit after `sleep_after` is a
    cold task start. Measured first, then a change's services kept up through a working window after
    a push or a visit, capped per project and counted in the budget.
-2. **Roll-only egress on the fleet**: a closed preview's task with no public IP, in a subnet whose
+3. **Roll-only egress on the fleet**: a closed preview's task with no public IP, in a subnet whose
    only way out is roll's proxy and the endpoints for images and bundles, so `egress: "roll"` and
    approved forks run on roll.sh (the stack's change is the operator's).
-3. **Flows, `try` and the other browsers on the fleet**: the browser task takes Chromium's pages
+4. **Flows, `try` and the other browsers on the fleet**: the browser task takes Chromium's pages
    only ("Checks on the fleet"). Flows need their copy shut in and a way to it that isn't a
    visitor's (after "Roll-only egress on the fleet"); `try` needs a browser that's up before it's
    asked (a task kept for a working window, or an answer that's fetched later); Firefox, WebKit
    and Storybook's stories need their image where a task can pull it.
-4. **A database that isn't roll's**: until roll's Postgres runs on the fleet, a preview there gets a
-   branch from an outside provider's branch API (Neon's, by the project's own key in roll secrets),
-   as Vercel's previews do through its integration; masks refused there, said so.
 5. **A Dockerfile on the fleet**: a `dockerfile` service built on an isolated builder off the node,
    under the same `dockerfile_ok` rules, into a registry of the project's own, then run as its task
    (Render and Railway build a repo's Dockerfile for every pull request).
-6. **Sign in with Google in a preview**: one stable callback host per project, registered once with
-    the provider, hands an OAuth callback to the preview a signed `state` names; trusted previews
-    only, never a fork's.
-7. **A sign-off from the people you name**: a project (or a change) names who signs off, each
-    accepts the preview as a whole from the toolbar, and `roll/sign-off` passes once all have
-    (Chromatic's UI Review), through `Code::blockers`.
-8. **Your own tests on the preview, run by roll**: a `roll.toml` check that says it needs the
-    preview runs once its head is ready, with `ROLL_PREVIEW_URL` and the preview's key (trusted
-    changes only), and reports as any check, with no CI workflow and bypass to set up.
-9. **Another change's service in this preview**: `@roll preview with acme/api#481` runs that
-   repo's service at that change's head here, for writers of both repos, never a fork's head
-   (Signadot's route groups).
-10. **Builds shared across previews**: with `build_env = "project"`, an image keyed by repo, service,
-    revision and the project's variables, so a new preview doesn't build again what main's baseline
-    built.
-11. **What coverage can't yet pick by** ("Flows picked by what a change's code reaches"). Each is
+6. **What coverage can't yet pick by** ("Flows picked by what a change's code reaches"). Each is
    left out because roll can't do it soundly today, so those pushes replay:
     - the server's code. Node's own `NODE_V8_COVERAGE` on main's flows' copies would say what the
       server ran per run, but three things are missing: the copy's process must write it at the
@@ -8436,7 +9015,8 @@ Blocked on other threads or unowned:
 
 1. **Postgres and roll apps on roll.sh**: the fleet's `ROLL_PRODUCTS` has neither, so a preview
    there has no copy-on-write Postgres and nothing routed through a `pv-` environment (Compose
-   import, template data); items 4 and 5 above are the previews side's way around it meanwhile.
+   import, template data); a database from Neon ("A database that isn't roll's") and item 4 above
+   are the previews side's way around it meanwhile.
 2. **The event feed waiting for your own events in roll MCP's follower too**: its feeds follow
    `GET /v1/previews/events`.
 3. **Restore points for buckets**: buckets need a put-back on roll storage's side (roll storage

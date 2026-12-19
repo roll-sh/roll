@@ -17,6 +17,12 @@ macro_rules! refusal {
 
 /// Posting a comment on a change or an issue (a bot's token comments too).
 pub const COMMENTS: &str = refusal!("commenting is a person's or a bot's own act");
+/// Uploading a picture for a comment (a bot's token too, as its comments).
+pub const PICTURES: &str = refusal!("uploading a comment's picture is a person's or a bot's own act");
+/// Choosing what of roll code reaches one's email.
+pub const EMAIL: &str = refusal!("email settings are a person's own");
+/// Watching a repo (what of its activity reaches one's inbox).
+pub const WATCHING: &str = refusal!("watching a repo is a person's own act");
 /// Starring a repo, and following an owner.
 pub const FOLLOWING: &str = refusal!("following and starring are a person's own acts");
 /// Reacting to a change, an issue or a comment.

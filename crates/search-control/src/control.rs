@@ -63,6 +63,10 @@ pub enum ControlError {
     /// Refused to this caller (HTTP 403): roll secrets wouldn't let them reveal a reference.
     #[error("{0}")]
     Forbidden(String),
+    /// Waits on another person's approval (HTTP 403 with its `code`, and a lasting one's
+    /// `lasting` and `project`, to ask with).
+    #[error("{0}")]
+    ApprovalRequired(Box<roll_auth::approval::Approval>),
     /// Too much of something runs at once (HTTP 429): try again later.
     #[error("{0}")]
     Busy(String),
@@ -1078,6 +1082,7 @@ pub struct Control {
     secret_refs: Arc<crate::secret_refs::CatalogRefs>,
     /// roll streams, for `roll_stream` connectors ([`Control::set_streams`]).
     pub(crate) streams: Arc<crate::streams::Hub>,
+    pub(crate) postgres: Arc<crate::roll_postgres::Hub>,
     /// Told of the branches people make ([`Control::on_branch`]).
     on_branch: OnceLock<OnBranch>,
     /// The workspace project a cluster is at home in ([`Control::set_home_of`]).
@@ -1161,6 +1166,7 @@ impl Control {
         let hooks = Arc::new(ControlHooks { meter: MeterHooks(meter.clone()), wakes: wakes.clone(), control: OnceLock::new() });
         let secret_refs = Arc::new(crate::secret_refs::CatalogRefs { store: store.clone(), secrets: OnceLock::new() });
         let streams = Arc::new(crate::streams::Hub::default());
+        let postgres = Arc::new(crate::roll_postgres::Hub::default());
         let links = Arc::new(crate::remotes::ControlLinks::new(cfg.domain.clone()));
         let grants = Arc::new(crate::follows::ControlGrants::default());
         let node = Node::with_hooks(
@@ -1186,6 +1192,7 @@ impl Control {
                 embedder: cfg.embed.clone().map(search_server::embed::EmbedPool::new),
                 secret_refs: Some(search_es::secret_refs::Resolver(secret_refs.clone())),
                 streams: Some(search_es::xpack::entsearch::sync::stream::Streams(streams.clone())),
+                roll_postgres: Some(search_es::xpack::entsearch::sync::roll_postgres::Postgres(postgres.clone())),
                 lineages: Some(Arc::new(CatalogLineages { store: store.clone(), data: data.clone() })),
                 ..NodeConfig::default()
             },
@@ -1226,6 +1233,7 @@ impl Control {
             leases: OnceLock::new(),
             secret_refs,
             streams,
+            postgres,
             on_branch: OnceLock::new(),
             home_of: OnceLock::new(),
             on_purged: OnceLock::new(),
@@ -1326,6 +1334,7 @@ impl Control {
                 }
                 c.wake_for_suggestions().await;
                 c.wake_for_streams().await;
+                c.sweep_postgres_lag().await;
             }
         });
     }
@@ -2480,11 +2489,6 @@ impl Control {
     /// the check read. A write that fails after the rotation keeps the new password (search
     /// holds it sealed) and says how to store it again without rotating.
     pub async fn store_password(&self, id: &str, who: &crate::secret_refs::Who, to: &crate::secret_refs::StoreTo, rotate: bool) -> Result<(SearchCluster, i64)> {
-        let refused = |e: crate::secret_refs::Refused| match e {
-            crate::secret_refs::Refused::Forbidden(m) => ControlError::Forbidden(m),
-            crate::secret_refs::Refused::Invalid(m) => ControlError::Invalid(m),
-            crate::secret_refs::Refused::Conflict(m) => ControlError::Conflict(m),
-        };
         let _p = self.passwords.lock().await;
         let c = self.get(id).await?;
         if c.parent_id.is_some() {
@@ -2493,7 +2497,7 @@ impl Control {
         let (holder, secrets) = self.secret_refs.holder(&c.id, "").await.map_err(ControlError::Invalid)?;
         // The password to keep, checked by roll secrets as it is (its rules judge the real value).
         let value = if rotate { random_string(32) } else { c.password.clone() };
-        let target = secrets.store_target(who, &holder, to, &crate::secret_refs::Revealed::new(value.clone())).await.map_err(refused)?;
+        let target = secrets.store_target(who, &holder, to, &crate::secret_refs::Revealed::new(value.clone())).await.map_err(ControlError::from)?;
         let c = if rotate { self.rotate_password_to(&c.id, Some(&c.password), value).await? } else { c };
         let value = crate::secret_refs::Revealed::new(c.password.clone());
         match secrets.store(who, &holder, to, &target, value).await {
@@ -2515,7 +2519,7 @@ impl Control {
                     c.name
                 )))
             }
-            Err(e) => Err(refused(e)),
+            Err(e) => Err(ControlError::from(e)),
         }
     }
 
@@ -2719,6 +2723,8 @@ impl Control {
     async fn delete_run(&self, id: &str) -> Result<()> {
         let c = self.get(id).await?;
         let _op = self.operation(&c, true, "delete")?;
+        // What its roll Postgres links reported goes with it.
+        self.postgres.forget_cluster(&c.id);
         // Kept for restoring, its storage is copied: what it holds, a reset waiting included. One
         // whose reset can't be carried out is kept as it is, the reset given up.
         if !self.cfg.deleted_retention.is_zero()
@@ -3087,6 +3093,16 @@ impl Control {
     /// asks its owner (`crate::cluster::on_owner`); a list shows a cluster loaded on another
     /// live node as `loaded` there (`node`), from the catalog (no lease read per cluster).
     pub async fn status(&self, c: &SearchCluster) -> Value {
+        let mut v = self.status_of(c).await;
+        // What its roll Postgres links are doing, live (`crate::roll_postgres`).
+        let links = self.postgres_states(c);
+        if !links.is_empty() {
+            v["connectors"] = Value::Array(links);
+        }
+        v
+    }
+
+    async fn status_of(&self, c: &SearchCluster) -> Value {
         match self.node.get_loaded(&c.name) {
             Some(l) => {
                 let st = l.cluster.state();
@@ -3145,7 +3161,7 @@ impl Control {
     pub(crate) async fn call_any(&self, c: &SearchCluster, mut req: EsRequest, unbilled: bool) -> EsResponse {
         // Who wrote a repository's references is said only by `put_repository`, never by a
         // request relayed here (the console's headers are the caller's).
-        req.headers.retain(|(k, _)| !k.eq_ignore_ascii_case(search_es::secret_refs::MAKER_HEADER) && !k.eq_ignore_ascii_case(search_es::xpack::entsearch::sync::stream::LINK_HEADER) && !k.eq_ignore_ascii_case(search_es::xpack::security::DORMANT_KEY_HEADER));
+        req.headers.retain(|(k, _)| !k.eq_ignore_ascii_case(search_es::secret_refs::MAKER_HEADER) && !k.eq_ignore_ascii_case(search_es::xpack::entsearch::sync::stream::LINK_HEADER) && !k.eq_ignore_ascii_case(search_es::xpack::entsearch::sync::roll_postgres::LINK_HEADER) && !k.eq_ignore_ascii_case(search_es::xpack::security::DORMANT_KEY_HEADER));
         self.call_as_roll(c, req, unbilled).await
     }
 
@@ -3207,11 +3223,7 @@ impl Control {
         if !refs.is_empty() {
             let (holder, secrets) = self.secret_refs.holder(&c.id, "").await.map_err(ControlError::Invalid)?;
             for r in refs {
-                let by = secrets.may_write(who, &holder, r).await.map_err(|e| match e {
-                    crate::secret_refs::Refused::Forbidden(m) => ControlError::Forbidden(format!("{r}: {m}")),
-                    crate::secret_refs::Refused::Invalid(m) => ControlError::Invalid(format!("{r}: {m}")),
-                    crate::secret_refs::Refused::Conflict(m) => ControlError::Conflict(format!("{r}: {m}")),
-                })?;
+                let by = secrets.may_write(who, &holder, r).await.map_err(|e| ControlError::from(e.about(r)))?;
                 maker = Some(by);
             }
         }

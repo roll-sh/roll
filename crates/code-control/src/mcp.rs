@@ -223,7 +223,7 @@ async fn handle(State(m): State<Mcp>, ext: axum::http::Extensions, uri: axum::ht
     };
     // The deployment's MCP policy holds this server as it holds roll's own /v1/mcp
     // (crate::mcp_policy): every caller but the operator's token, re-read on every request.
-    let conn = match crate::mcp_policy::Conn::of(&m.code, &m.code.caller(bearer(&headers).as_deref()), lockdown) {
+    let conn = match crate::mcp_policy::Conn::of(&m.code, m.code.caller(bearer(&headers).as_deref()), lockdown) {
         Ok(c) => c,
         Err(why) => return http_error(StatusCode::UNAUTHORIZED, why),
     };
@@ -254,7 +254,7 @@ async fn handle(State(m): State<Mcp>, ext: axum::http::Extensions, uri: axum::ht
         if messages.len() != 1 {
             return http_error(StatusCode::BAD_REQUEST, "initialize must be sent on its own");
         }
-        if bearer(&headers).is_some() && matches!(m.code.caller(bearer(&headers).as_deref()), Err(crate::Error::Unauthorized)) {
+        if bearer(&headers).is_some() && conn.revoked() {
             return http_error(StatusCode::UNAUTHORIZED, "the token isn't valid (revoked?)");
         }
     } else {
@@ -262,7 +262,7 @@ async fn handle(State(m): State<Mcp>, ext: axum::http::Extensions, uri: axum::ht
             return http_error(StatusCode::BAD_REQUEST, "Mcp-Session-Id is required (send initialize first)");
         };
         // A revoked (or otherwise invalid) token ends its session at once.
-        if bearer(&headers).is_some() && matches!(m.code.caller(bearer(&headers).as_deref()), Err(crate::Error::Unauthorized)) {
+        if bearer(&headers).is_some() && conn.revoked() {
             if let Err(e) = m.end_session(id) {
                 return e.into_response();
             }
@@ -287,10 +287,10 @@ async fn handle(State(m): State<Mcp>, ext: axum::http::Extensions, uri: axum::ht
         if !has_requests {
             return StatusCode::ACCEPTED.into_response();
         }
-        let (mm, h) = (m.clone(), headers.clone());
-        return as_events(&m, &ext, &headers, async move { process(&mm, &h, conn, messages).await.0 });
+        let (mm, h, c) = (m.clone(), headers.clone(), conn.clone());
+        return as_events(&m, &ext, &headers, &conn, async move { process(&mm, &h, &c, messages).await.0 });
     }
-    let (mut responses, new_session) = process(&m, &headers, conn, messages).await;
+    let (mut responses, new_session) = process(&m, &headers, &conn, messages).await;
     let mut resp = if responses.is_empty() {
         StatusCode::ACCEPTED.into_response()
     } else if batch {
@@ -308,8 +308,8 @@ async fn handle(State(m): State<Mcp>, ext: axum::http::Extensions, uri: axum::ht
 
 /// Answer as server-sent events: one `message` event per response, keep-alive comments while a
 /// long tool call runs. The stream holds one of the caller's stream slots while it's open.
-fn as_events(m: &Mcp, ext: &axum::http::Extensions, headers: &HeaderMap, answer: impl Future<Output = Vec<Value>> + Send + 'static) -> Response {
-    let caller = m.code.caller(bearer(headers).as_deref()).unwrap_or(crate::Caller::Anonymous);
+fn as_events(m: &Mcp, ext: &axum::http::Extensions, headers: &HeaderMap, conn: &crate::mcp_policy::Conn, answer: impl Future<Output = Vec<Value>> + Send + 'static) -> Response {
+    let caller = conn.caller.as_ref().as_ref().cloned().unwrap_or(crate::Caller::Anonymous);
     let peer = ext.get::<axum::extract::ConnectInfo<std::net::SocketAddr>>().map(|c| c.0);
     let key = crate::streams::key(&caller, bearer(headers).as_deref(), headers, peer, m.code.config.trust_forwarded_for);
     let permit = match m.code.stream_permit(key) {
@@ -339,17 +339,17 @@ async fn modern(m: Mcp, ext: axum::http::Extensions, headers: HeaderMap, conn: c
     if let Err((status, body)) = roll_auth::mcp::check(&headers, msg, &PROTOCOL_VERSIONS) {
         return (status, Json(body)).into_response();
     }
-    if bearer(&headers).is_some() && matches!(m.code.caller(bearer(&headers).as_deref()), Err(crate::Error::Unauthorized)) {
+    if bearer(&headers).is_some() && conn.revoked() {
         return (StatusCode::UNAUTHORIZED, Json(rpc_error(id, -32600, "the token isn't valid (revoked?)"))).into_response();
     }
     if msg.get("method").is_none() || msg.get("id").is_none() {
         return StatusCode::ACCEPTED.into_response();
     }
     if wants_sse(&headers) {
-        let (mm, h) = (m.clone(), headers.clone());
-        return as_events(&m, &ext, &headers, async move { vec![modern_answer(&mm, &h, conn, &messages[0]).await] });
+        let (mm, h, c) = (m.clone(), headers.clone(), conn.clone());
+        return as_events(&m, &ext, &headers, &conn, async move { vec![modern_answer(&mm, &h, &c, &messages[0]).await] });
     }
-    let r = modern_answer(&m, &headers, conn, msg).await;
+    let r = modern_answer(&m, &headers, &conn, msg).await;
     // A method the revision doesn't have is a 404 (with its JSON-RPC error), so a client tells it
     // from a server with no MCP endpoint here; a header that doesn't say what the body does, 400.
     let status = match r["error"]["code"].as_i64() {
@@ -360,7 +360,7 @@ async fn modern(m: Mcp, ext: axum::http::Extensions, headers: HeaderMap, conn: c
     (status, Json(r)).into_response()
 }
 
-async fn modern_answer(m: &Mcp, headers: &HeaderMap, conn: crate::mcp_policy::Conn, msg: &Value) -> Value {
+async fn modern_answer(m: &Mcp, headers: &HeaderMap, conn: &crate::mcp_policy::Conn, msg: &Value) -> Value {
     let method = msg["method"].as_str().unwrap_or_default();
     let id = msg.get("id").cloned().unwrap_or(Value::Null);
     let resp = match method {
@@ -394,7 +394,7 @@ fn wants_sse(h: &HeaderMap) -> bool {
 
 /// Answer each request in `messages` (notifications get none); the new session id when one
 /// of them was `initialize`.
-async fn process(m: &Mcp, headers: &HeaderMap, conn: crate::mcp_policy::Conn, messages: Vec<Value>) -> (Vec<Value>, Option<String>) {
+async fn process(m: &Mcp, headers: &HeaderMap, conn: &crate::mcp_policy::Conn, messages: Vec<Value>) -> (Vec<Value>, Option<String>) {
     let mut new_session = None;
     let mut responses = Vec::new();
     for msg in messages {
@@ -421,11 +421,8 @@ async fn process(m: &Mcp, headers: &HeaderMap, conn: crate::mcp_policy::Conn, me
             },
             "ping" => rpc_result(id, json!({})),
             "tools/list" => {
-                let mut listed = tools();
                 // Held to reading (the policy's mcp_read_only): only read-only tools, as /v1/mcp lists them.
-                if conn.read_only {
-                    listed.retain(|t| t["annotations"]["readOnlyHint"] == true);
-                }
+                let listed: Vec<&Value> = tools().iter().filter(|t| !conn.read_only || t["annotations"]["readOnlyHint"] == true).collect();
                 rpc_result(id, json!({ "tools": listed }))
             }
             "tools/call" => {
@@ -433,7 +430,7 @@ async fn process(m: &Mcp, headers: &HeaderMap, conn: crate::mcp_policy::Conn, me
                 let args = params.get("arguments").cloned().unwrap_or_else(|| json!({}));
                 // A tool it doesn't have is a tool error the model reads, as the official SDKs answer
                 // it (SEP-2145); arguments that aren't an object stay a protocol error.
-                let definition = tools().into_iter().find(|t| t["name"] == name);
+                let definition = definition(name);
                 if definition.is_none() {
                     let text = format!("unknown tool {name:?}");
                     rpc_result(id, json!({ "content": [{ "type": "text", "text": text }], "structuredContent": { "error": text, "code": "unknown_tool" }, "isError": true }))
@@ -531,6 +528,16 @@ fn tool(name: &str, title: &str, description: &str, props: Value, required: &[&s
     })
 }
 
+fn bot_access_schema() -> Value {
+    json!({
+        "description": "An admin can choose {mode: 'full'} for current and future repositories. A list limits access to the named repositories. An empty list grants none.",
+        "anyOf": [
+            { "type": "object", "properties": { "mode": { "type": "string", "enum": ["full"] } }, "required": ["mode"], "additionalProperties": false },
+            { "type": "array", "items": { "type": "object", "properties": { "repo": { "type": "string" }, "level": { "type": "string", "enum": ["read", "write"] } }, "required": ["repo", "level"] } }
+        ]
+    })
+}
+
 fn files_schema() -> Value {
     json!({
         "type": "object",
@@ -552,7 +559,19 @@ fn files_schema() -> Value {
 /// agent's turns and automations) or a branch's remote (publishing an agent's work).
 /// Tools whose effect can't be undone: clients ask a person first.
 const DESTRUCTIVE: [&str; 7] = ["close_change", "stop_preview", "delete_agent_automation", "delete_bot", "stop_agent_sandbox", "update_agent_sandbox", "delete_agent_sandbox"];
-const OPEN_WORLD: [&str; 9] = ["request_ai_review", "create_agent_thread", "send_agent_message", "respond_agent_request", "claim_agent_work", "run_agent_automation", "retry_agent_automation_run", "enable_agent_automation", "publish_agent_thread"];
+const OPEN_WORLD: [&str; 11] = [
+    "request_ai_review",
+    "create_agent_thread",
+    "send_agent_message",
+    "respond_agent_request",
+    "claim_agent_work",
+    "run_agent_automation",
+    "retry_agent_automation_run",
+    "enable_agent_automation",
+    "publish_agent_thread",
+    "list_github_repos",
+    "import_github_repo",
+];
 
 /// The routes each tool calls, as `(tool, method, route)` in the router's pattern: a lookup it
 /// makes on the way (a repo's default branch, `owner/repo#N`, a machine's or automation's name) is
@@ -617,6 +636,8 @@ pub const ROUTES: &[(&str, &str, &str)] = &[
     ("make_routine", "POST", "/v1/code/agents/{owner}/bots/{handle}/schedules"),
     ("change_routine", "PATCH", "/v1/code/agents/{owner}/bots/{handle}/schedules/{id}"),
     ("remove_routine", "DELETE", "/v1/code/agents/{owner}/bots/{handle}/schedules/{id}"),
+    ("list_github_repos", "GET", "/v1/code/agents/{owner}/bots/{handle}/github/repos"),
+    ("import_github_repo", "POST", "/v1/code/agents/{owner}/bots/{handle}/github/import"),
     ("heartbeat_work", "POST", "/v1/code/work/{id}/heartbeat"),
     ("heartbeat_work", "GET", "/v1/code/repos/{owner}/{repo}/work/{number}"),
     ("complete_work", "POST", "/v1/code/work/{id}/complete"),
@@ -639,6 +660,9 @@ pub const ROUTES: &[(&str, &str, &str)] = &[
     ("create_release", "POST", "/v1/code/repos/{owner}/{repo}/releases"),
     ("update_release", "PATCH", "/v1/code/repos/{owner}/{repo}/releases/{id}"),
     ("generate_release_notes", "POST", "/v1/code/repos/{owner}/{repo}/releases/notes"),
+    ("list_milestones", "GET", "/v1/code/repos/{owner}/{repo}/milestones"),
+    ("create_milestone", "POST", "/v1/code/repos/{owner}/{repo}/milestones"),
+    ("update_milestone", "PATCH", "/v1/code/repos/{owner}/{repo}/milestones/{number}"),
     ("create_repo", "POST", "/v1/code/repos"),
     ("request_ai_review", "POST", "/v1/code/changes/{id}/ai-review"),
     ("get_change", "GET", "/v1/code/changes/{id}/review-requests"),
@@ -710,8 +734,18 @@ pub const ROUTES: &[(&str, &str, &str)] = &[
     ("cancel_agent_automation_run", "POST", "/v1/code/agents/{owner}/automations/runs/{run}/cancel"),
 ];
 
-/// Every tool, with its JSON Schema.
-pub fn tools() -> Vec<Value> {
+/// Every tool, with its JSON Schema. Built once: nothing in a definition is per caller, and the
+/// ~150 of them cost most of a call when each call built them again.
+pub fn tools() -> &'static [Value] {
+    &TOOLS.0
+}
+
+/// One of [`tools`] by name.
+pub fn definition(name: &str) -> Option<&'static Value> {
+    TOOLS.1.get(name).map(|i| &TOOLS.0[*i])
+}
+
+static TOOLS: std::sync::LazyLock<(Vec<Value>, std::collections::HashMap<String, usize>)> = std::sync::LazyLock::new(|| {
     let mut all = every_tool();
     for t in &mut all {
         if t["name"].as_str().is_some_and(|n| OPEN_WORLD.contains(&n)) {
@@ -726,14 +760,13 @@ pub fn tools() -> Vec<Value> {
         let idempotent = t["annotations"]["readOnlyHint"] == true || ROUTES.iter().filter(|r| r.0 == name).all(|r| matches!(r.1, "GET" | "PUT" | "DELETE"));
         t["annotations"]["idempotentHint"] = Value::Bool(idempotent);
     }
-    all
-}
+    let index = all.iter().enumerate().filter_map(|(i, t)| t["name"].as_str().map(|n| (n.to_string(), i))).collect();
+    (all, index)
+});
 
 /// Whether `name` is a read-only tool (its `readOnlyHint`).
 fn read_only(name: &str) -> bool {
-    static READ_ONLY: std::sync::LazyLock<Vec<String>> =
-        std::sync::LazyLock::new(|| every_tool().into_iter().filter(|t| t["annotations"]["readOnlyHint"] == true).filter_map(|t| t["name"].as_str().map(str::to_string)).collect());
-    READ_ONLY.iter().any(|n| n == name)
+    definition(name).is_some_and(|t| t["annotations"]["readOnlyHint"] == true)
 }
 
 fn every_tool() -> Vec<Value> {
@@ -872,8 +905,8 @@ fn every_tool() -> Vec<Value> {
         tool(
             "update_change",
             "Update a change",
-            "Change a change's title, description, labels or work item, or mark a draft ready for review (ready: true). Only what's given changes. Taking a change out of the queue is dequeue_change's.",
-            json!({ "change": change.clone(), "title": s("New title"), "body": s("New description (markdown)"), "ready": boolean("true: a draft becomes ready for review"), "labels": json!({ "type": "array", "items": { "type": "string" }, "description": "The labels it should have (replaces them; at most 20, 50 characters each)" }), "work_item": s("The work item it does: \"wi_…\" or \"owner/repo#N\" of the change's repo") }),
+            "Change a change's title, description, labels, work item, assignee or milestone, or mark a draft ready for review (ready: true). Only what's given changes. Taking a change out of the queue is dequeue_change's.",
+            json!({ "change": change.clone(), "title": s("New title"), "body": s("New description (markdown)"), "ready": boolean("true: a draft becomes ready for review"), "labels": json!({ "type": "array", "items": { "type": "string" }, "description": "The labels it should have (replaces them; at most 20, 50 characters each)" }), "work_item": s("The work item it does: \"wi_…\" or \"owner/repo#N\" of the change's repo"), "assignee": json!({ "type": ["string", "null"], "description": "The person who answers for it (their name, someone who reads the repo), or null for nobody" }), "milestone": json!({ "type": ["integer", "null"], "description": "The milestone it's in (its number, from list_milestones), or null for none" }) }),
             &["change"],
             false,
         ),
@@ -881,7 +914,7 @@ fn every_tool() -> Vec<Value> {
             "land",
             "Land",
             "Land a change, or edits directly. Returns status landed, queued (merge queue), blocked (with blockers) or conflict (with paths).",
-            json!({ "change": change, "repo": s("For a direct land: repository, \"owner/repo\""), "base": s("Direct land: base revision"), "message": s("Direct land: commit message"), "files": files_schema(), "ref": s("Direct land: branch (default: the default branch)"), "lane": json!({ "type": "string", "enum": ["normal", "urgent"], "description": "Merge queue lane" }) }),
+            json!({ "change": change, "repo": s("For a direct land: repository, \"owner/repo\""), "base": s("Direct land: base revision"), "message": s("Direct land: commit message"), "files": files_schema(), "ref": s("Direct land: branch (default: the default branch)"), "lane": json!({ "type": "string", "enum": ["normal", "urgent"], "description": "Merge queue lane" }), "method": json!({ "type": "string", "enum": ["rebase", "squash"], "description": "A change: land its commits as they are (rebase), or as one commit with its title and number (squash); kept for its later landings" }) }),
             &[],
             false,
         ),
@@ -897,7 +930,7 @@ fn every_tool() -> Vec<Value> {
             "list_changes",
             "List pull requests (changes)",
             "A repository's pull requests (changes), newest first, 200 at most: page on with `before` (the last one's number).",
-            json!({ "repo": repo, "state": s("One state or several, comma-separated: open, queued, landed, conflict, closed (open,queued,conflict: in flight)"), "before": int("Only changes numbered below this: the next page"), "q": s("Only changes whose title holds this, any case"), "author": s("Only changes by this author (@me: you), any case"), "label": s("Only changes with this label, any case"), "review_requested": s("Only changes waiting on this person's review (@me: yours)"), "draft": json!({ "type": "boolean", "description": "true: only drafts; false: no drafts" }) }),
+            json!({ "repo": repo, "state": s("One state or several, comma-separated: open, queued, landed, conflict, closed (open,queued,conflict: in flight)"), "before": int("Only changes numbered below this: the next page"), "q": s("Only changes whose title holds this, any case"), "author": s("Only changes by this author (@me: you), any case"), "label": s("Only changes with this label, any case"), "review_requested": s("Only changes waiting on this person's review (@me: yours)"), "draft": json!({ "type": "boolean", "description": "true: only drafts; false: no drafts" }), "assignee": s("Only changes assigned to this person (@me: you; none: to nobody)"), "milestone": s("Only changes in this milestone (its number; none: in none; *: in any)") }),
             &["repo"],
             true,
         ),
@@ -916,7 +949,7 @@ fn every_tool() -> Vec<Value> {
             "list_work",
             "List issues (work items)",
             "A repository's issues (work items), 500 at most (finished ones newest first): page on with `before` (the last one's number).",
-            json!({ "repo": repo, "state": s("One state or several, comma-separated: open, claimed, review, done, closed (done,closed: finished, newest first)"), "label": s("Only items with this label, any case"), "before": int("Only items numbered below this: the next page"), "q": s("Only items whose title holds this, any case"), "author": s("Only items this person opened (@me: you)"), "assignee": s("Only items assigned to this person (@me: you; none: to nobody)") }),
+            json!({ "repo": repo, "state": s("One state or several, comma-separated: open, claimed, review, done, closed (done,closed: finished, newest first)"), "label": s("Only items with this label, any case"), "before": int("Only items numbered below this: the next page"), "q": s("Only items whose title holds this, any case"), "author": s("Only items this person opened (@me: you)"), "assignee": s("Only items assigned to this person (@me: you; none: to nobody)"), "milestone": s("Only items in this milestone (its number; none: in none; *: in any)") }),
             &["repo"],
             true,
         ),
@@ -943,7 +976,7 @@ fn every_tool() -> Vec<Value> {
         tool(
             "update_work",
             "Update a work item",
-            "Change a work item's title, body, labels or priority, who answers for it (assignee) or the bot it's delegated to (delegate: the bot starts on it; null stops it). Only what's given changes. Its state moves through claim_work, release_work and complete_work, which hold to who claimed it.",
+            "Change a work item's title, body, labels, priority or milestone, who answers for it (assignee) or the bot it's delegated to (delegate: the bot starts on it; null stops it). Only what's given changes. Its state moves through claim_work, release_work and complete_work, which hold to who claimed it.",
             json!({
                 "work": work.clone(), "title": s("New title"), "body": s("New body (markdown)"),
                 "labels": json!({ "type": "array", "items": { "type": "string" }, "description": "The labels it should have (replaces them)" }), "priority": int("0 (P0, most urgent) to 3"),
@@ -952,6 +985,7 @@ fn every_tool() -> Vec<Value> {
                 "parent_id": json!({ "type": ["string", "null"], "description": "The goal it's part of (its id or #number), or null for none" }),
                 "acceptance": acceptance.clone(),
                 "duplicate_of": json!({ "type": ["integer", "null"], "description": "Close it as a duplicate of another issue of the repo (its number), or null to take the mark off" }),
+                "milestone": json!({ "type": ["integer", "null"], "description": "The milestone it's in (its number, from list_milestones), or null for none" }),
             }),
             &["work"],
             false,
@@ -1106,7 +1140,7 @@ fn every_tool() -> Vec<Value> {
         tool(
             "remember",
             "Remember",
-            "For a bot, with its turn's token (or its admins): keep a short note for its later turns (at most 2 KiB, 500 notes). A note loads only in its repo: a turn's own (naming another is refused), or the one an admin names, which a token must (null is refused). A note from a token (an admin's too) or from a turn that held outsiders' words is untrusted: it loads fenced until an admin confirms it, signed in, on the bot's Memory page (never with a token), which can make it owner-wide. Learned in a private repo, it never loads in a public one. Never a secret.",
+            "For a bot, with its turn's token (or its admins): keep a short note for its later turns (at most 2 KiB, 500 notes). A note loads only in its repo: a turn's own (naming another is refused), or the one an admin names, which a token must (null is refused). A note from a token (an admin's too) or from a turn that held outsiders' words is untrusted: it loads fenced until an admin confirms it, signed in, on the bot's Memory page (never with a token), which can make it owner-wide. Learned in a private repo, or kept by a token that read private data in the last hour, it never loads in a public one. Never a secret.",
             json!({ "owner": s("Owner of the bot"), "bot": s("The bot's handle"), "text": s("The note"), "repo": json!({ "type": ["string", "null"], "description": "\"owner/name\" it's about (a turn's own repo; required with a token), or null: a turn's repo" }) }),
             &["owner", "bot", "text"],
             false,
@@ -1162,9 +1196,10 @@ fn every_tool() -> Vec<Value> {
         tool(
             "make_bot",
             "Make a bot",
-            "Make a bot for the owner, as its admins do, or (a bot, with its turn's token) for the person waiting on you when they manage the owner's bots: within their rights, at most 5 a turn. Only handle is required; roll fills in the rest (a home, a provider, a face and colour, what it may reach). A bot never chooses how a bot pays, a budget, an allow-list or a lead. Each one is a receipt on your turn the person can undo.",
+            "Make a bot for the owner. An admin's new bot defaults to Full access within each asker's rights. A bot can make up to 5 bots a turn for a waiting admin, limited to its own current repositories and levels. It cannot grant Full access, choose how a bot pays, set a budget or an allow-list, or make a lead. Each bot it makes has a receipt the person can undo.",
             json!({
                 "owner": s("Owner of the new bot"), "handle": s("Its handle (lowercase)"), "display_name": s("Its name"), "role": s("What it's for, in a line"),
+                "access": bot_access_schema(),
                 "instructions": s("What it's told on every turn (markdown)"), "reports_to": json!({ "type": ["string", "null"], "description": "The lead it reports to (its handle); a lead making a bot is its lead unless this says otherwise" }),
                 "avatar": json!({ "type": "object", "description": "{kind: generated, seed, color}" }),
             }),
@@ -1191,12 +1226,36 @@ fn every_tool() -> Vec<Value> {
             &["owner", "bot"],
             false,
         ),
+        tool(
+            "list_github_repos",
+            "List an owner's GitHub repositories",
+            "A bot's turn: the GitHub repositories roll's GitHub app reaches through the owner's one GitHub connection (an org bot's org; a personal bot's person's own space, or into), each with installation_id and connected_repo, newest push first. Any turn may list; nobody's own GitHub sign-in is used. Statuses: \"ok\"; \"install_app\" (the owner hasn't connected GitHub: its admins are asked once, and you're woken when they have); \"unavailable\" (GitHub didn't answer: try later).",
+            json!({ "owner": s("Owner of the bot (yours)"), "bot": s("Your handle"), "query": s("Words to filter full names by"), "into": s("The roll code owner whose connection to list (default: the turn's space)") }),
+            &["owner", "bot"],
+            true,
+        ),
+        tool(
+            "import_github_repo",
+            "Import a GitHub repository",
+            "A bot's turn: ask your person to import a repository from the owner's GitHub connection into that owner (they need write there), and give you access to it. Their card does both on one yes (status \"awaiting_approval\"); then you're woken in the new repo. \"install_app\": the owner hasn't connected GitHub (its admins are asked; you're woken). \"not_in_connection\": the owner's connection doesn't reach it. \"already_imported\": it's in roll already (ask for access with set_bot_access).",
+            json!({
+                "owner": s("Owner of the bot (yours)"), "bot": s("Your handle"),
+                "repo": s("The GitHub repository, \"owner/name\""),
+                "installation_id": int("Its installation_id, from list_github_repos (it names the owner it imports into)"),
+                "into": s("The roll code owner to import into (default: the turn's space)"),
+                "name": s("Its name in roll (default: its name on GitHub)"),
+                "level": json!({ "type": "string", "enum": ["write", "read"], "description": "Your access to it (default write; at most your person's)" }),
+                "visibility": json!({ "type": "string", "enum": ["private"], "description": "private keeps it private; leave it out for as on GitHub. Making it public is the person's call" }),
+            }),
+            &["owner", "bot", "repo"],
+            false,
+        ),
         tool("get_bot_access", "Get a bot's repository access", "The repositories and levels granted to this bot. A calling bot sees the intersection with its own current rights and those of the person who asked.", json!({ "owner": s("Owner of the bot"), "bot": s("The bot's handle") }), &["owner", "bot"], true),
         tool(
             "set_bot_access",
             "Set what a bot may reach",
-            "Replace the full list of repos a bot may reach and at what level (within the setter's own rights). From a bot this asks the person waiting on it and nothing happens until they say yes.",
-            json!({ "owner": s("Owner of the bot"), "bot": s("The bot's handle"), "access": json!({ "type": "array", "items": { "type": "object", "properties": { "repo": { "type": "string" }, "level": { "type": "string", "enum": ["read", "write"] } }, "required": ["repo", "level"] } }) }),
+            "Enable Full access or replace the entire list of selected repositories within the admin's rights. A bot can only propose an explicit list for the waiting person to approve. Never build that list from a bot's filtered view.",
+            json!({ "owner": s("Owner of the bot"), "bot": s("The bot's handle"), "access": bot_access_schema() }),
             &["owner", "bot", "access"],
             false,
         ),
@@ -1309,7 +1368,7 @@ fn every_tool() -> Vec<Value> {
             "enqueue_change",
             "Queue a change to land",
             "Put a change in its repo's merge queue (a queue repo lands only tested trees): its position and queue entry. A change something blocks answers status \"blocked\" with its blockers, not an error; queueing a queued change answers its entry.",
-            json!({ "change": change, "lane": json!({ "type": "string", "enum": ["urgent", "normal"], "description": "urgent goes before normal (default normal)" }) }),
+            json!({ "change": change, "lane": json!({ "type": "string", "enum": ["urgent", "normal"], "description": "urgent goes before normal (default normal)" }), "method": json!({ "type": "string", "enum": ["rebase", "squash"], "description": "Land its commits as they are (rebase), or as one commit with its title and number (squash)" }) }),
             &["change"],
             false,
         ),
@@ -1404,6 +1463,33 @@ fn every_tool() -> Vec<Value> {
             false,
         ),
         tool(
+            "list_milestones",
+            "List milestones",
+            "A repository's milestones (GitHub's): each one's number, title, description, due date and state, and how many of its issues and pull requests are open and finished. Open ones soonest due first; `state` closed or all for the rest.",
+            json!({ "repo": repo.clone(), "state": s("open (the default), closed or all") }),
+            &["repo"],
+            true,
+        ),
+        tool(
+            "create_milestone",
+            "Create a milestone",
+            "A new open milestone in a repository, numbered next. Put issues and pull requests in it with update_work or update_change (`milestone`: its number).",
+            json!({ "repo": repo.clone(), "title": s("Title, one per repo (any case)"), "description": s("Description (markdown)"), "due_on": s("Due date, YYYY-MM-DD") }),
+            &["repo", "title"],
+            false,
+        ),
+        tool(
+            "update_milestone",
+            "Update a milestone",
+            "Change a milestone's title, description or due date (null or empty clears it), or close or reopen it (`state`). Only what's given changes.",
+            json!({
+                "repo": repo.clone(), "milestone": int("Its number, from list_milestones"), "title": s("New title"), "description": s("New description (markdown)"),
+                "due_on": json!({ "type": ["string", "null"], "description": "Due date, YYYY-MM-DD, or null for none" }), "state": s("open or closed"),
+            }),
+            &["repo", "milestone"],
+            false,
+        ),
+        tool(
             "generate_release_notes",
             "Generate release notes",
             "Notes for a release as GitHub generates them, in markdown: the pull requests landed since the previous release (the nearest one in the tag's history, or `previous`), newest first with who landed each, what landed without one, and first-time contributors. Nothing is stored: pass the body to create_release or update_release.",
@@ -1422,7 +1508,7 @@ fn every_tool() -> Vec<Value> {
                 "owner": s("The owner it goes under (a bot's turn: leave it out for the turn's own space)"),
                 "name": s("Its name: letters, digits, - and _"),
                 "description": s("One line on it"),
-                "visibility": json!({ "type": "string", "enum": ["private", "public"], "description": "Default public: anyone can read it. private: only the owner can" }),
+                "visibility": json!({ "type": "string", "enum": ["private", "public"], "description": "public: anyone can read it; private: only the owner can. Default public for a person's own call; a bot's turn defaults to private" }),
                 "default_branch": s("Default \"main\""),
             }),
             &["name"],
@@ -1980,9 +2066,9 @@ fn body_of(args: &Value, drop: &[&str]) -> Value {
     b
 }
 
-async fn call_tool(m: &Mcp, headers: &HeaderMap, name: &str, args: &Value, conn: crate::mcp_policy::Conn) -> Value {
+async fn call_tool(m: &Mcp, headers: &HeaderMap, name: &str, args: &Value, conn: &crate::mcp_policy::Conn) -> Value {
     let result = answer(m, headers, name, args, conn).await;
-    audit_call(&m.code, headers, name, &result);
+    audit_call(&m.code, headers, &conn.caller, name, &result);
     result
 }
 
@@ -1990,9 +2076,9 @@ async fn call_tool(m: &Mcp, headers: &HeaderMap, name: &str, args: &Value, conn:
 /// "Audit"), as roll's own /v1/mcp's gate writes one per request: the tool, the token, the outcome,
 /// and a refusal's code and why. Never the arguments or the answer. The operator and no token have
 /// no owner to log it for.
-fn audit_call(code: &Code, headers: &HeaderMap, name: &str, result: &Value) {
+fn audit_call(code: &Code, headers: &HeaderMap, caller: &crate::Result<Caller>, name: &str, result: &Value) {
     let Some(bearer) = bearer(headers) else { return };
-    let Ok(caller) = code.caller(Some(&bearer)) else { return };
+    let Ok(caller) = caller else { return };
     let (owner, bot, token) = match &caller {
         Caller::Owner { id, token, .. } => (id.clone(), caller.bot().map(|b| b.bot.id.clone()), token.clone()),
         Caller::App { owner_id, name: app, .. } => (owner_id.clone(), None, format!("app:{app}")),
@@ -2004,7 +2090,7 @@ fn audit_call(code: &Code, headers: &HeaderMap, name: &str, result: &Value) {
     if bot.is_some() && crate::bots::profile::UNAUDITED_TOOLS.contains(&name) && result["isError"] != true {
         return;
     }
-    let actor = if matches!(caller, Caller::App { .. }) { token.clone() } else { code.bot_actor(&caller) };
+    let actor = if matches!(caller, Caller::App { .. }) { token.clone() } else { code.bot_actor(caller) };
     let s = &result["structuredContent"];
     let refused = matches!(s["code"].as_str(), Some(crate::mcp_flow::REFUSED | crate::mcp_policy::AGENTS_ASK)) || s["refused"].is_string();
     let outcome = if result["isError"] != true {
@@ -2035,11 +2121,11 @@ fn audit_call(code: &Code, headers: &HeaderMap, name: &str, result: &Value) {
 }
 
 /// The answer of one tool call on `/v1/code/mcp`.
-async fn answer(m: &Mcp, headers: &HeaderMap, name: &str, args: &Value, conn: crate::mcp_policy::Conn) -> Value {
+async fn answer(m: &Mcp, headers: &HeaderMap, name: &str, args: &Value, conn: &crate::mcp_policy::Conn) -> Value {
     // A credential headed where people and agents read it isn't sent (roll_auth::credentials, as
     // roll's own `/v1/mcp` does before it fronts these tools): a write's arguments only.
-    let definition = tools().into_iter().find(|t| t["name"] == name);
-    let writes = definition.as_ref().is_some_and(|t| t["annotations"]["readOnlyHint"] != true);
+    let definition = definition(name);
+    let writes = definition.is_some_and(|t| t["annotations"]["readOnlyHint"] != true);
     let product = if name.contains("agent") { "agents" } else { "code" };
     if let Some(found) = roll_auth::credentials::check(product, writes, args) {
         tracing::warn!(tool = %name, kind = %found.kind, at = %found.at, "an MCP call carrying a credential wasn't sent");
@@ -2052,13 +2138,18 @@ async fn answer(m: &Mcp, headers: &HeaderMap, name: &str, args: &Value, conn: cr
     // The flow guard (crate::mcp_flow): the token's marks, read once; a request the call makes
     // that sends data out after what it read is refused, and the answer sets the marks it sets.
     let bearer = bearer(headers);
-    let guard = match bearer.as_deref().map(|b| crate::mcp_flow::Guard::start(&m.code, b, name, definition.as_ref())).transpose() {
+    let guard = match bearer.as_deref().map(|b| crate::mcp_flow::Guard::start(&m.code, b, name, definition)).transpose() {
         Ok(g) => g,
         Err(e) => return json!({ "content": [{ "type": "text", "text": e.to_string() }], "structuredContent": { "error": e.to_string() }, "isError": true }),
     };
     let reads = crate::mcp_flow::Reads::default();
     let held = Held { code: &m.code, guard: guard.as_ref(), agents_ask: conn.agents_ask };
-    let mut result = guarded(&m.api, headers, None, Some(&held), &reads, name, args).await;
+    // Every request the call makes is one through an MCP server (`McpCall`, as roll's own `/v1/mcp`
+    // marks its tool calls; its arguments stay out): roll secrets never lets it spend a person's
+    // approval, here or on the repo's owner, where a forward carries the mark signed.
+    let mut marked = axum::http::Extensions::new();
+    marked.insert(roll_auth::mcp::McpCall { tool: name.into(), args: Arc::new(json!({})), ip: None, elicits: false, client: None, connection: None, quiet: false, unattended: false, egress: false });
+    let mut result = guarded(&m.api, headers, Some(&marked), Some(&held), &reads, name, args).await;
     let lockdown = conn.lockdown;
     if let (Some(g), Some(b)) = (&guard, &bearer) {
         match g.mark(b, args, &reads, &result, lockdown) {
@@ -2139,7 +2230,7 @@ async fn guarded(api: &Router, headers: &HeaderMap, extensions: Option<&axum::ht
     // An argument the tool doesn't take is refused, not dropped, and a value of the wrong type says
     // so, rather than "is required" (roll_auth::mcp, as roll's own /v1/mcp does).
     let product = if name.contains("agent") { "agents" } else { "code" };
-    let mistyped = tools().iter().find(|t| t["name"] == name).and_then(|t| roll_auth::mcp::check_unknown(name, &t["inputSchema"], args).or_else(|| roll_auth::mcp::check_types(&t["inputSchema"], args, product)));
+    let mistyped = definition(name).and_then(|t| roll_auth::mcp::check_unknown(name, &t["inputSchema"], args).or_else(|| roll_auth::mcp::check_types(&t["inputSchema"], args, product)));
     let outcome = match mistyped {
         Some(e) => Outcome { ok: false, data: json!({ "error": e, "code": "invalid_arguments" }), text: Some(e) },
         None => match run(&c, name, args).await {
@@ -2323,6 +2414,8 @@ async fn run(c: &Call<'_>, name: &str, args: &Value) -> std::result::Result<Outc
                 ("label", opt(args, "label")),
                 ("review_requested", opt(args, "review_requested")),
                 ("draft", opt(args, "draft")),
+                ("assignee", opt(args, "assignee")),
+                ("milestone", opt(args, "milestone")),
             ]))).await)
         }
         "claim_work" => {
@@ -2350,6 +2443,7 @@ async fn run(c: &Call<'_>, name: &str, args: &Value) -> std::result::Result<Outc
                 ("q", opt(args, "q")),
                 ("author", opt(args, "author")),
                 ("assignee", opt(args, "assignee")),
+                ("milestone", opt(args, "milestone")),
             ]))).await)
         }
         "create_work" => {
@@ -2478,6 +2572,16 @@ async fn run(c: &Call<'_>, name: &str, args: &Value) -> std::result::Result<Outc
                 "resume_bot" => c.post(&format!("{base}/resume"), json!({})).await,
                 "list_routines" => c.get(&format!("{base}/schedules")).await,
                 _ => c.post(&format!("{base}/schedules"), body).await,
+            })
+        }
+        "list_github_repos" | "import_github_repo" => {
+            let owner = c.owner(args)?;
+            let bot = str_arg(args, "bot").ok_or_else(|| fail("bot is required (your handle)"))?;
+            let base = format!("/v1/code/agents/{}/bots/{}/github", seg(owner), seg(bot));
+            pass(if name == "list_github_repos" {
+                c.get(&format!("{base}/repos{}", query(&[("q", opt(args, "query")), ("into", opt(args, "into"))]))).await
+            } else {
+                c.post(&format!("{base}/import"), body_of(args, &["owner", "bot"])).await
             })
         }
         "change_routine" | "remove_routine" => {
@@ -2647,6 +2751,19 @@ async fn run(c: &Call<'_>, name: &str, args: &Value) -> std::result::Result<Outc
             let base = c.repo(args)?;
             let id = str_arg(args, "release").ok_or_else(|| fail("release is required (its id, rel_…, from list_releases)"))?;
             pass(c.api(Method::PATCH, &format!("{base}/releases/{}", seg(id)), Some(body_of(args, &["repo", "release"]))).await)
+        }
+        "list_milestones" => {
+            let base = c.repo(args)?;
+            pass(c.get(&format!("{base}/milestones{}", query(&[("state", opt(args, "state"))]))).await)
+        }
+        "create_milestone" => {
+            let base = c.repo(args)?;
+            pass(c.post(&format!("{base}/milestones"), body_of(args, &["repo"])).await)
+        }
+        "update_milestone" => {
+            let base = c.repo(args)?;
+            let n = args.get("milestone").and_then(Value::as_i64).ok_or_else(|| fail("milestone is required (its number, from list_milestones)"))?;
+            pass(c.api(Method::PATCH, &format!("{base}/milestones/{n}"), Some(body_of(args, &["repo", "milestone"]))).await)
         }
         "generate_release_notes" => {
             let base = c.repo(args)?;

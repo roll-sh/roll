@@ -12,6 +12,17 @@ use std::path::Path;
 /// What `@roll preview …` asks of a change's preview.
 pub use code_review::commands::PreviewAction;
 
+/// Whoever wrote an `@roll preview …` command, as roll code vouches for them beyond the change's
+/// own repo (which the caller checked): a command that reaches another repo
+/// (`@roll preview with acme/api#481`) asks here before it reads anything of that repo.
+#[async_trait]
+pub trait Commenter: Send + Sync {
+    /// Whether they can push to `repo` (`owner/name`, a name roll kept: a rename is followed)
+    /// too. `false` whenever roll code can't tell: no such repo, a repo on another host than
+    /// the one their comment came from, a host that can't say.
+    async fn can_push(&self, repo: &str) -> bool;
+}
+
 /// Creates and tears down a change's preview.
 #[async_trait]
 pub trait PreviewBackend: Send + Sync {
@@ -24,15 +35,15 @@ pub trait PreviewBackend: Send + Sync {
     async fn accept_visual(&self, _change: &Change, _by: &str, _head: &str) -> anyhow::Result<()> {
         anyhow::bail!("this preview backend has no visual review")
     }
-    /// `by` (someone who can write to the change's repo: the caller checked) asks `action` of the
-    /// change's preview (`@roll preview …`): what was done, said for the answer. Backends without
-    /// one can't.
     /// A review was just made on `change` and stored (its event sent): a preview's notes and
     /// their replies are reviews, so the backend can tell people about them. Best effort: nothing
     /// waits on it, and it never fails the review.
     async fn reviewed(&self, _change: &Change, _review: &crate::review::Review) {}
 
-    async fn act(&self, _change: &Change, _action: PreviewAction, _by: &str) -> anyhow::Result<String> {
+    /// `by` (someone who can write to the change's repo: the caller checked) asks `action` of the
+    /// change's preview (`@roll preview …`): what was done, said for the answer. `asker` is them
+    /// for what the action reaches beyond that repo. Backends without one can't.
+    async fn act(&self, _change: &Change, _action: PreviewAction, _by: &str, _asker: &dyn Commenter) -> anyhow::Result<String> {
         anyhow::bail!("this change's previews can't be acted on from a comment")
     }
 }
@@ -226,12 +237,20 @@ pub trait Runner: Send + Sync {
     async fn drop_repo(&self, _repo: &str) {}
 }
 
-/// Whether the grant rolld's gate put on a request (and a person's session grant beside it) may
-/// read a repo, as roll-access decides it, the repo's workspace projects resolved: a request that
-/// reads many repos at once (`GET /v1/code/search`) keeps only those before it cuts to a page, so
-/// the gate's filter afterwards never empties a page that had answers.
+/// Which repos the grant rolld's gate put on a request may read, as the gate's filter of a list's
+/// items decides it (roll-access: the grant's rules and the policy's guardrails, the repo's
+/// workspace projects resolved): a request that reads many repos at once (`GET /v1/code/search`)
+/// keeps only those before it cuts to a page, so the gate's filter afterwards never empties a page
+/// that had answers. roll code isn't a member product, so a person's token is never held within
+/// their session here: its rules decide, and roll code asks the person (the caller) itself.
+/// A request's per-repo read check ([`GrantReach::reader`]), asked by a repo's full name.
+pub type RepoCheck = Box<dyn Fn(&str) -> bool + Send + Sync>;
+
 pub trait GrantReach: Send + Sync {
-    fn reads(&self, ext: &axum::http::Extensions, repo: &str) -> bool;
+    /// The request's decision, made once (the policy read once), asked per repo by its full name.
+    /// `None`: the request has no grant (the operator, a person's session), so every repo the
+    /// caller reaches counts.
+    fn reader(&self, ext: &axum::http::Extensions) -> Option<RepoCheck>;
 }
 
 /// A flow guard mark: when it was set (unix ms) and by what; `None`: not live.
@@ -252,6 +271,9 @@ pub struct TurnGrant<'a> {
     /// The workspace namespace of the turn's space (its changes elsewhere ask), empty while it has
     /// no place, `None` for no limit.
     pub space: Option<&'a str>,
+    /// The grant that asked the turn (a person's `rlt_`/`rlo_` token or connection), which the
+    /// turn's grant is never wider than; `None`: asked in person or by the operator.
+    pub within: Option<&'a str>,
 }
 
 /// roll's platform for a bot's turn (docs/code/bots.md §5.14): roll-access's grants, the
@@ -349,11 +371,14 @@ pub struct Asker<'a> {
     pub operator: bool,
     pub user: Option<&'a roll_auth::SignedIn>,
     pub grant: Option<&'a roll_auth::Grant>,
+    /// The request came through roll's MCP server ([`roll_auth::mcp::through_mcp_server`]): roll
+    /// secrets never lets it use a person's approved reveal.
+    pub mcp: bool,
 }
 
 impl<'a> Asker<'a> {
     pub fn on(ext: &'a axum::http::Extensions) -> Asker<'a> {
-        Asker { operator: roll_auth::Operator::on(ext), user: ext.get::<roll_auth::SignedIn>(), grant: roll_auth::Grant::on(ext) }
+        Asker { operator: roll_auth::Operator::on(ext), user: ext.get::<roll_auth::SignedIn>(), grant: roll_auth::Grant::on(ext), mcp: roll_auth::mcp::through_mcp_server(ext) }
     }
 }
 
@@ -422,6 +447,21 @@ pub trait AppsReach: Send + Sync {
     /// How roll-access decides `rules` for a request of `person`'s (`POST /v1/access/check` with
     /// those rules, held within their session): `allow`, `ask` or `deny`.
     async fn check(&self, person: &str, rules: &serde_json::Value, method: &str, path: &str) -> std::result::Result<String, String>;
+}
+
+/// roll previews' way in for a check that runs on its change's preview (`preview = true` in
+/// `roll.toml`; docs/previews.md, "Your own tests on the preview"). Where the preview stands and
+/// answers is the change's own record ([`crate::model::PreviewEnvironment`], which roll previews
+/// reports); this is only its key, which the caller puts in the job's environment and nowhere
+/// else (no records, no logs, masked in its output).
+pub trait PreviewKeys: Send + Sync {
+    /// A key that opens preview `preview` (`pv_…`), and nothing else, to one run of a check: good
+    /// for `ttl` at most, or until [`PreviewKeys::end`]. `None`: the preview runs code from
+    /// outside the repo, which never gets one (whatever the caller says of its tree), or it's
+    /// gone.
+    fn mint(&self, preview: &str, ttl: std::time::Duration) -> anyhow::Result<Option<String>>;
+    /// The run is over, however it ended: its key opens nothing from now on.
+    fn end(&self, key: &str);
 }
 
 /// An environment's secrets from roll secrets (docs/secrets.md, "Consumption"). Values come back
@@ -570,11 +610,14 @@ pub struct SecretsAsker {
     pub operator: bool,
     pub user: Option<roll_auth::SignedIn>,
     pub grant: Option<roll_auth::Grant>,
+    /// The request came through roll's MCP server ([`roll_auth::mcp::through_mcp_server`]): roll
+    /// secrets never lets it use a person's approved reveal.
+    pub mcp: bool,
 }
 
 impl SecretsAsker {
     pub fn of(ext: &axum::http::Extensions) -> SecretsAsker {
-        SecretsAsker { operator: roll_auth::Operator::on(ext), user: ext.get::<roll_auth::SignedIn>().cloned(), grant: roll_auth::Grant::on(ext).cloned() }
+        SecretsAsker { operator: roll_auth::Operator::on(ext), user: ext.get::<roll_auth::SignedIn>().cloned(), grant: roll_auth::Grant::on(ext).cloned(), mcp: roll_auth::mcp::through_mcp_server(ext) }
     }
 }
 
