@@ -4237,16 +4237,26 @@ fn cached_plan_result_change_before_result_formats() {
     s.engine.shutdown();
 }
 
-/// A CancelRequest's connection closes once the canceled statement's error is on its way:
+/// A CancelRequest's connection closes once the canceled statement's error is on its way,
+/// or after the engine's wait for the backend (`engine::CANCEL_WAIT`, 100 ms) ran out:
 /// Postgrex closes its connection as soon as the cancel's closes, and reads the error first
-/// (its "active client timeout"). Postgres's cancel is a signal its backend acts on while
-/// the process that took the request is still exiting.
+/// (its "active client timeout"). PostgreSQL's cancel is a signal: its backend acts on it
+/// while the process that took the request exits, and nothing orders the two. Measured on
+/// 18.6 (200 cancels of a sleeping statement a protocol version): the error was there when
+/// the cancel's connection closed in 189 (3.0) and 199 (3.2), and came 0.3 ms (at most
+/// 1.2 ms) after it in the others; the engine had it there in 200 of 200. So the order is
+/// the engine's while its backend acts within the wait, and a starved machine's may not
+/// (this test asserted the order alone, and failed so in a full suite): then the cancel's
+/// connection has stayed open for the whole wait.
 #[test]
 fn cancel_request_closes_after_the_error() {
     let s = server(AuthMethod::Trust);
     let mut c = raw::Raw::connect(&s.addr, "postgres");
     let mut watch = raw::Raw::connect(&s.addr, "postgres");
     let sleeping = "SELECT count(*) FROM pg_stat_activity WHERE wait_event = 'PgSleep'";
+    // (The wait this test allows the engine: no shorter than the engine's own.)
+    const WAIT: Duration = Duration::from_millis(100);
+    assert!(pg_engine::engine::CANCEL_WAIT >= WAIT);
     for _ in 0..3 {
         // Two statements in one pipeline: the cancel lands in the first, once it runs (a
         // cancel that comes while the backend waits for its client cancels nothing).
@@ -4262,8 +4272,12 @@ fn cancel_request_closes_after_the_error() {
         }
         let start = Instant::now();
         c.cancel(&s.addr);
-        assert!(start.elapsed() < Duration::from_secs(5));
-        assert!(c.has_input(), "the error comes before the cancel's connection closes");
+        let took = start.elapsed();
+        assert!(took < Duration::from_secs(5));
+        assert!(
+            c.has_input() || took >= WAIT,
+            "the cancel's connection closed after {took:?}: before the error, and before the wait for it ran out"
+        );
         assert_eq!(c.sync(), ["E 57014"]);
     }
     assert_eq!(c.query("SELECT 1"), ["T ?column?:23/-1", "D 1", "C SELECT 1"]);

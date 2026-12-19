@@ -426,6 +426,10 @@ impl Drop for Engine {
 
 const REGISTRY_FILE: &str = "databases.json";
 
+/// How long a CancelRequest's connection waits for its backend to act on the cancel before
+/// it closes (`Engine::cancel_request`).
+pub const CANCEL_WAIT: std::time::Duration = std::time::Duration::from_millis(100);
+
 impl Engine {
     /// The server's listening address (the first one noted), for connections the engine
     /// makes to itself (dblink, postgres_fdw without a host).
@@ -1338,10 +1342,13 @@ impl Engine {
     /// A CancelRequest connection's work: cancel, then wait (briefly) for the backend to act
     /// on it before the connection closes. Postgres's request is a signal the backend
     /// handles at once, while the process that took the request is still exiting, so the
-    /// canceled statement's error reaches its client before the request's connection
-    /// closes; clients rely on that order (Postgrex closes its connection once the cancel's
-    /// closes, and reads the error first). Acted on: the backend read its next message (the
-    /// flag cleared), or no longer runs a statement.
+    /// canceled statement's error mostly reaches its client before the request's connection
+    /// closes (18.6, 200 cancels of a sleeping statement: 189 with protocol 3.0, 199 with
+    /// 3.2; 0.3 ms after it in the others), and clients lean on that order (Postgrex closes
+    /// its connection once the cancel's closes, and reads the error first). Acted on: the
+    /// backend read its next message (the flag cleared), or no longer runs a statement. The
+    /// wait is `CANCEL_WAIT` at most: PostgreSQL waits for nothing, and a statement that
+    /// doesn't see the cancel keeps PQcancel (psql's Ctrl-C) no longer than that.
     /// (SendCancelRequest: the key matches in length and bytes.)
     pub fn cancel_request(&self, pid: i32, key: &[u8]) {
         // (Signalled under the lock, with what the backend was doing and how many messages
@@ -1359,7 +1366,7 @@ impl Engine {
             _ => return,
         };
         let seen = reads.load(Ordering::Acquire);
-        let until = std::time::Instant::now() + std::time::Duration::from_millis(100);
+        let until = std::time::Instant::now() + CANCEL_WAIT;
         while reads.load(Ordering::Acquire) == seen
             && std::time::Instant::now() < until
             && self.backends.lock().contains_key(&pid)

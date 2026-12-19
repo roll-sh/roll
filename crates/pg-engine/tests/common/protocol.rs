@@ -602,12 +602,25 @@ pub fn gss_request() -> Vec<u8> {
     m
 }
 
-/// A session of protocol `proto` runs pg_sleep(2); a CancelRequest `f` makes of its pid and
-/// key follows: the key's length, what the cancel connection got, then the session.
+/// A session of protocol `proto` runs pg_sleep(2); once it sleeps, a CancelRequest `f` makes
+/// of its pid and key follows: the key's length, what the cancel connection got, then the
+/// session. (A second session sees it sleep in pg_stat_activity. A request that comes before
+/// the backend runs the statement cancels nothing, in PostgreSQL too, and the 300 ms this
+/// waited instead were too few for a starved machine's backend: `cancel_32` then read the
+/// sleep's row.)
 pub fn cancel(addr: &str, proto: i32, f: impl Fn(i32, &[u8]) -> Vec<u8>) -> String {
     let (mut c, pid, key) = Conn::keyed(addr, proto);
     c.send(&query("select pg_sleep(2)"));
-    std::thread::sleep(Duration::from_millis(300));
+    let (mut watch, _, _) = Conn::keyed(addr, P30);
+    let until = std::time::Instant::now() + Duration::from_secs(20);
+    loop {
+        watch.send(&query(&format!("select 1 from pg_stat_activity where pid = {pid} and wait_event = 'PgSleep'")));
+        if watch.rest().iter().any(|m| m.starts_with("D:")) || std::time::Instant::now() >= until {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    drop(watch);
     let mut k = TcpStream::connect(addr).unwrap();
     k.write_all(&f(pid, &key)).unwrap();
     let mut got = [0u8; 1];

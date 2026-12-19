@@ -45926,6 +45926,37 @@ of it. With `pool 5` (the coordinator's trial, same evening): tests 265 / 246 / 
 1,292 / 1,206 / 1,413 s: a slot more adds a tenth to the work), checked 319 and 537 s (work
 1,534 and 2,592 s); no flake line in six gates and four full suites.
 
+**Two cancel flakes of the full suite** (cand/a363-31; tests, and no change to what the engine
+does). Both were in flakes.tsv from full suites on a saturated machine (the full suite runs at
+CPU weight 30).
+- `wire::protocol_cases`, case `cancel_32` (2026-11-22, 12-19): the test's. `protocol::cancel`
+  sent `select pg_sleep(2)`, waited a fixed 300 ms and sent the CancelRequest; a starved
+  backend had not begun the statement by then, and a request that comes while the backend
+  waits for its client cancels nothing (PostgreSQL's rule: ProcessInterrupts while
+  DoingCommandRead), so the sleep ran out and the case read its row. The helper now waits
+  until a second session sees the statement sleep in pg_stat_activity. Recorded again from
+  18.6 with the new helper (a private reference): every case's line as it was.
+- `wire::cancel_request_closes_after_the_error` (12-19): the test asserted more than the
+  engine promises. `Engine::cancel_request` waits for its backend to act on the cancel before
+  the request's connection closes, 100 ms at most (`engine::CANCEL_WAIT`, the same number
+  named); a backend starved for longer than that loses the order. PostgreSQL has no such order
+  at all: its postmaster's child signals the backend and exits. Measured on 18.6 with a raw
+  client (a statement asleep in pg_sleep by Parse / Bind / Execute, the request read until the
+  server closes it, the session's socket peeked at that instant; 200 rounds each): the error
+  was already readable in 189 (protocol 3.0) and 199 (3.2), later 196 of 200, and came 0.3 to
+  4 ms after the close in the others; the engine had it in 200 of 200 each time. The request's
+  connection closes 4.5 ms after it is sent on 18.6 (a fork's time) and 0.8 ms on the engine
+  (22 ms in the first reading, with the engine pinned to the CPUs the builds use: no gap).
+  Raising the wait was the first thought and is not done: a statement that does not see the
+  cancel would hold PQcancel (psql's Ctrl-C) for it, where 18.6 holds it for nothing. The
+  test now asserts the engine's promise: at the close the error is readable, or the close took
+  the whole wait; then it reads the error. An engine that closes without waiting fails it
+  5 runs of 5 (the mutant); the candidate passed 20 of 20, the whole wire binary once.
+- `autovacuum::a_conflicting_lock_cancels_the_worker` (12-18, once): read, not changed. It
+  failed its 60 s wait for the table's analyze after the cancel in a gate that ran ten times
+  slow (checked 5,171 s, the autovacuum binary 559 s); the retry path (`autovacuum_retry`, the
+  launcher woken when the worker ends) shows no lost wake-up.
+
 **regress as pg_regress runs it** (cand/a363-17, an opt-in, not the gate's). `PGREGRESS_GROUPS=1`
 runs each `test:` line's files side by side on both servers. One run beside the schedule's
 order, same build: 265 s against 466 s, and 1,283 units newly differing in 38 files
