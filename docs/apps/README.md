@@ -2329,8 +2329,10 @@ step-up environment; `api::need_fresh_on`):
   give one variable are refused, the second a 409 naming both, rather than the later by `kind,
   ref` winning at a deploy. Review 34 found the copy keyed on the path: an environment without
   data of its own copies into the linked database itself, which is production's, so its copy and
-  cutover ask the same whenever the service has a production (`Apps::copy_targets_production`;
-  one with data of its own copies into its branch and asks nothing more), and a `from_secret_ref`
+  cutover ask the same whenever the service links data (`Apps::copy_targets_production`, which is
+  `Store::env_protected`, members' rule too: another service's production may use that database,
+  so deleting this one's production changes nothing; one with data of its own copies into its
+  branch and asks nothing more), and a `from_secret_ref`
   is checked trimmed, as the copy reads it. What production runs without them is the service's settings as
   someone who could read its values left them, at the head of its branch, or its own image: a
   plain redeploy, or the deploy a landing makes, asks nothing more.
@@ -8925,8 +8927,6 @@ site"), and it put items 1–3 first.
 2. **Staging gets its own data by default** (Railway's environments, Render's and Northflank's add-ons per environment, Supabase's branches). A new environment other than production and previews, of a service that links data, gets `data: "branch"` unless an admin chooses `none` (said in the dashboard). *Why:* today staging runs on production's database, so a staging migration that drops a column drops production's (review 34, product gap 1); it also takes the shared-database risk out of every door, not only the copy.
 3. **Tidy.**
    - *With roll MCP's owner:* whether an environment's public HTML (`snippets`, `pages`, `maintenance` in `PUT …/environments/{env}`) counts as text that lands outside, as the status page does, by body field like `admin_if_field`, or why it doesn't in docs/mcp.md (review 33, finding 8), and `Store::deploys_publicly(repo)` (a production that follows the repo with no access restriction) for its `public-repo` resolver (docs/mcp-next.md item 7; review 34, finding 5). The drain's `POST` is marked now, as its `PATCH` was.
-   - *With roll access's owner:* `AgentCall` sent on every forward of an MCP call (`McpCall`), a session's and a quiet probe's too, so a fleet's owner never spends a person's approval for one (review 34, nit 2).
-   - *With #2967:* one predicate for "this environment's data is production's": `Apps::copy_targets_production` (the copy's gate) and #2967's `env_protected` (members' rules) call one another.
    - *With roll previews' owner:* one `no_forwarding()` for both. roll previews' (`runtime::no_forwarding`) and roll apps' (`runtime::docker::no_forwarding`, which asks the Docker daemon since review 32) are two copies of one rule: share it through a crate both use, and pass `--ipv6=false` on apps' networks too.
    - Review 31's loose ends. A saved Postgres query of two statements, saved before roll Postgres' `read_only` took one statement a call, fails on every read: mark its links stopped with a third reason (`query`), or say so once in the Data tab. Resolve a production deploy's revision once and deploy the sha `is_branch_head` saw. Name builders and their networks per home, so two rollds on one host with one project never share one. Refuse making a current mirror or split target ephemeral, or check the target at proxy time. `data.link_stopped`'s `maker` says a display name or "a token", never the kept form.
 4. *Decided 2026-12-08 (reversible); phase 3 waits on the user: where roll's compute images are published. Roll apps' thread builds the pooled URL ([docs/postgres/pooled-url.md](../postgres/pooled-url.md), "Decided").* **A pooled `DATABASE_URL`** (Neon's pooler, Supabase's Supavisor, Heroku's Connection Pooling, Render's pooling since 2026-06, Railway's one-click PgBouncer).
