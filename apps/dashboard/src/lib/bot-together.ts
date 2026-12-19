@@ -168,11 +168,6 @@ export function routineWhen(x: Pick<ScheduledAsk, "cron" | "once" | "next_run_at
   return `Every ${m[1].replace(/s$/, "")} at ${at}`;
 }
 
-export const CONDITIONS: Record<NonNullable<ScheduledAsk["only_if"]>, string> = {
-  default_branch_moved: "only if the default branch moved",
-  open_changes: "only if there are open changes",
-};
-
 // ── a manager's team in the roster ──
 
 export interface Grouped<T> {

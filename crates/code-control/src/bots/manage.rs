@@ -39,7 +39,7 @@ pub const OTHERS_FIELDS: [&str; 7] = ["display_name", "avatar", "role", "instruc
 /// The most bots one person's ask makes (its whole chain).
 pub const CREATES_PER_TURN: i64 = 5;
 /// The receipts' kinds that undo exactly.
-pub const UNDOABLE: [&str; 10] = ["bot.created", "self.updated", "bot.updated", "bot.paused", "bot.resumed", "routine.created", "routine.updated", "resource.created", "profile.saved", "profile.forgotten"];
+pub const UNDOABLE: [&str; 11] = ["bot.created", "self.updated", "bot.updated", "bot.paused", "bot.resumed", "routine.created", "routine.updated", "routine.approved", "resource.created", "profile.saved", "profile.forgotten"];
 
 pub(crate) const SCHEMA: &str = r#"
 -- What a bot's turn changed (bots.md §4.4): a receipt on the turn, with what undoes it.
@@ -202,6 +202,8 @@ pub(crate) async fn approved(code: &Arc<Code>, caller: &Caller, data: &Value) ->
         Some("delete") => super::api::remove(State(code.clone()), caller.clone(), path).await.map(|_| ()),
         Some("access") => super::api::set_access(State(code.clone()), caller.clone(), path, crate::api::Body(data["body"].clone())).await.map(|_| ()),
         Some("can_lead") => super::api::edit(State(code.clone()), caller.clone(), path, crate::api::Body(data["body"].clone())).await.map(|_| ()),
+        // A routine's approvals in advance, or confirming it after outside text (§5.12).
+        Some(a @ ("routine.standing" | "routine.confirm")) => super::schedules::card_approved(code, caller, &bot, a, &data["body"]).await,
         _ => Ok(()),
     }
 }
@@ -316,7 +318,7 @@ pub(crate) async fn undo(State(code): S, caller: Caller, via: crate::api::Via, P
                 code.send_gateway_revokes(&o.id);
             }
         }
-        "routine.created" | "routine.updated" => super::schedules::undo(&code, &kind, &target, &undo)?,
+        "routine.created" | "routine.updated" | "routine.approved" => super::schedules::undo(&code, &kind, &target, &undo)?,
         // What the bot made on roll's platform (§5.14): the person's own delete, as them.
         "resource.created" => super::platform::undo(&code, &me, made_at, &undo).await?,
         "profile.saved" | "profile.forgotten" => super::profile::undo(&code, &principal, &kind, &target)?,

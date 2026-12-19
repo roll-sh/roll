@@ -1936,7 +1936,7 @@ fn shard_stats(ctx: &Ctx, idx: &IndexMeta, metrics: &[String], throttle: &crate:
 pub async fn resolve_index(ctx: &Ctx<'_>) -> EsResult<Reply> {
     use crate::remote::links;
     let exprs = ctx.list_param("name").unwrap_or_default();
-    let Some(split) = links::split(ctx, &exprs)? else { return resolve_index_local(ctx, exprs).map(|v| Reply::Body(200, v)) };
+    let Some(split) = links::split(ctx, &exprs)? else { return resolve_index_here(ctx, exprs).map(|v| Reply::Body(200, v)) };
     let qs = links::query_string(ctx, &["name", "pretty", "human", "error_trace", "filter_path"], &[]);
     let mut legs = Vec::new();
     for (r, target, remote_exprs) in &split.legs {
@@ -1945,7 +1945,7 @@ pub async fn resolve_index(ctx: &Ctx<'_>) -> EsResult<Reply> {
     }
     let mut out = match split.local.is_empty() {
         true => obj! { "indices" => Value::Arr(Vec::new()), "aliases" => Value::Arr(Vec::new()), "data_streams" => Value::Arr(Vec::new()) },
-        false => resolve_index_local(ctx, split.local.clone())?,
+        false => resolve_index_here(ctx, split.local.clone())?,
     };
     for (r, h) in legs {
         let v = match links::join(&r.alias, h).await {
@@ -1977,6 +1977,46 @@ pub async fn resolve_index(ctx: &Ctx<'_>) -> EsResult<Reply> {
         }
     }
     Reply::ok(out)
+}
+
+/// What `exprs` resolve to on this node: its local expressions, and each loopback remote's
+/// (this cluster's own indices, aliases and data streams) named `alias:name`, as a linked
+/// remote's are. Wildcards list what the principal may see on either; a loopback's explicit
+/// names are authorized as local names by the request's own check. A linked cluster's
+/// request names no further remote, a loopback included.
+fn resolve_index_here(ctx: &Ctx, exprs: Vec<String>) -> EsResult<Value> {
+    let st = ctx.state();
+    let Some(plan) = crate::remote::plan(ctx.cluster, &st, &exprs)? else { return resolve_index_local(ctx, exprs) };
+    drop(st);
+    if !plan.remote.is_empty() && ctx.request.header(crate::remote::links::REMOTE_ACCESS_HEADER).is_some() {
+        return Err(EsError::security(403, "a linked cluster's request names no further remote"));
+    }
+    let mut out = match plan.local {
+        Some(local) => resolve_index_local(ctx, local)?,
+        None => obj! { "indices" => Value::Arr(Vec::new()), "aliases" => Value::Arr(Vec::new()), "data_streams" => Value::Arr(Vec::new()) },
+    };
+    for (alias, group) in plan.remote {
+        let v = resolve_index_local(ctx, group)?;
+        for k in ["indices", "aliases", "data_streams"] {
+            let add: Vec<Value> = v
+                .get(k)
+                .and_then(Value::as_array)
+                .into_iter()
+                .flatten()
+                .map(|e| {
+                    let mut e = e.clone();
+                    if let Some(Value::Str(n)) = e.as_object_mut().and_then(|m| m.get_mut("name")) {
+                        *n = format!("{alias}:{n}");
+                    }
+                    e
+                })
+                .collect();
+            if let Some(Value::Arr(list)) = out.as_object_mut().and_then(|m| m.get_mut(k)) {
+                list.extend(add);
+            }
+        }
+    }
+    Ok(out)
 }
 
 fn resolve_index_local(ctx: &Ctx, exprs: Vec<String>) -> EsResult<Value> {

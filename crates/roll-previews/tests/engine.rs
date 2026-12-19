@@ -1452,6 +1452,36 @@ async fn only_a_trusted_previews_services_get_the_projects_oauth_callback() {
     assert_eq!(given().await, None, "a fork's preview never gets it");
 }
 
+/// The same on roll apps (docs/previews.md, "OAuth callbacks"): a trusted preview's `pv-`
+/// environment gets `ROLL_OAUTH_REDIRECT_URI` with its other variables, and apps' proxy has its
+/// redirects wrapped and its page's sign-ins started (`Engine::oauth_wrap`, `oauth_start`) as
+/// previews' own proxy has them; a change that turns out a fork's loses all three.
+#[tokio::test]
+async fn a_roll_apps_preview_gets_the_projects_oauth_callback_while_trusted() {
+    let e = env(json!({ "enabled": true, "access": "public", "egress_forks": "open" }));
+    *e.apps.catalog.lock() = Some(vec![roll_previews::ports::CatalogService { name: "web".into(), repo: Some("acme/web".into()), root: String::new(), memory_mb: 512 }]);
+    e.code.open(change("chg_ao", 1));
+    e.engine.pass().await.unwrap();
+    let p = e.engine.store.row_by_change("chg_ao").unwrap().unwrap();
+    let web = (p.id.clone(), "web".to_string());
+    let given = || e.apps.vars.lock()[&web].iter().find(|(n, _)| n == "ROLL_OAUTH_REDIRECT_URI").map(|(_, v)| v.clone());
+    let uri = e.engine.oauth_redirect_uri(&p.project_id);
+    assert_eq!(given(), Some(uri.clone()), "a trusted preview's environment");
+    let authorize = format!("https://accounts.google.com/o/oauth2/v2/auth?client_id=c&redirect_uri={}&state=app-1", roll_previews::oauth::encode(&uri));
+    let wrapped = e.engine.oauth_wrap(&p.id, "web", &authorize).expect("its redirect is wrapped");
+    assert!(wrapped.contains("&state=roll1.") && !wrapped.contains("app-1"), "{wrapped}");
+    let started = e.engine.oauth_start(&p.id, "web", Some(&format!("to={}", roll_previews::oauth::encode(&authorize)))).unwrap();
+    assert!(started.contains("&state=roll1."), "{started}");
+    e.code.edit("chg_ao", |c| {
+        c.trusted = false;
+        c.approved = true;
+    });
+    e.engine.pass().await.unwrap();
+    assert_eq!(given(), None, "a fork's preview never gets it");
+    assert_eq!(e.engine.oauth_wrap(&p.id, "web", &authorize), None, "nor has a redirect wrapped");
+    assert!(e.engine.oauth_start(&p.id, "web", Some(&format!("to={}", roll_previews::oauth::encode(&authorize)))).unwrap_err().contains("fork"));
+}
+
 /// A look at a data branch from the sheet (Neon's Tables): a ready Postgres branch's tables and a
 /// table's rows, through the product as the branch's own role; a kind with no way to show it yet
 /// is a 409, and a data branch the preview doesn't have a 404.
@@ -2322,6 +2352,51 @@ async fn columns_that_look_like_peoples_data_are_masked_by_default() {
     let masked = e.search.masks.lock().last().map(|(_, c)| c.clone()).unwrap_or_default();
     assert_eq!(masked.get("logs.user.email").map(String::as_str), Some("email"), "the search field too: {masked:?}");
     assert!(!masked.contains_key("logs.status"));
+}
+
+/// roll apps' lasting environments branch through `Engine::masked_branch`: the project's rules and
+/// what looks like people's data with no rule, masked under the project's salt, before it returns.
+#[tokio::test]
+async fn a_masked_branch_is_masked_as_a_previews_is() {
+    let col = |path: &str, ty: &str| roll_previews::mask::Column { path: path.into(), r#type: Some(ty.into()), ..Default::default() };
+    let e = env(json!({ "enabled": true, "masking": { "postgres:prj_db": { "public.users.name": "name" } } }));
+    e.pg.columns.lock().insert("prj_db".into(), Ok(vec![col("public.users.name", "text"), col("public.users.email", "text"), col("public.orders.total", "numeric")]));
+    let made = e.engine.masked_branch(&e.project, Kind::Postgres, "prj_db", "env-staging", roll_previews::Mode::Branch).await.unwrap();
+    assert_eq!(made.r#ref, "prj_db~env-staging");
+    let masks = e.pg.masks.lock().clone();
+    assert_eq!(masks.len(), 1);
+    assert_eq!(masks[0].0, made.r#ref);
+    assert_eq!(masks[0].1.iter().map(|(c, r)| format!("{c}={r}")).collect::<Vec<_>>(), ["public.users.email=email", "public.users.name=name"], "its rule, and the email masked by default");
+    assert_eq!(*e.pg.salts.lock(), [e.engine.store.mask_salt(&e.project).unwrap()], "under the project's salt");
+    assert!(e.pg.branches.lock().contains(&made.r#ref));
+}
+
+/// A masked branch whose columns can't be read (so what's masked by default isn't known), or whose
+/// mask fails, is deleted before the error returns: nothing unmasked is left to hand over.
+#[tokio::test]
+async fn a_masked_branch_that_cant_be_masked_is_deleted() {
+    let e = env(json!({ "enabled": true, "masking": { "postgres:prj_db": { "public.users.email": "email" } } }));
+    e.pg.columns.lock().insert("prj_db".into(), Err(roll_previews::ports::Asleep));
+    let err = e.engine.masked_branch(&e.project, Kind::Postgres, "prj_db", "env-staging", roll_previews::Mode::Branch).await.unwrap_err();
+    assert!(format!("{err:#}").contains("nothing is handed over"), "{err:#}");
+    assert!(e.pg.masks.lock().is_empty());
+    assert_eq!(*e.pg.steps.lock(), ["delete:prj_db~env-staging"]);
+    assert!(e.pg.branches.lock().is_empty(), "the branch is gone");
+    // The mask itself failing the same way.
+    e.pg.columns.lock().insert("prj_db".into(), Ok(Vec::new()));
+    e.pg.fail_masks.store(1, Ordering::SeqCst);
+    let err = e.engine.masked_branch(&e.project, Kind::Postgres, "prj_db", "env-qa", roll_previews::Mode::Branch).await.unwrap_err();
+    assert!(format!("{err:#}").contains("masking postgres:prj_db"), "{err:#}");
+    assert!(e.pg.branches.lock().is_empty(), "the branch is gone");
+}
+
+/// A subset's masked branch is settled after it's masked (Postgres's materialized views are
+/// refreshed from the masked rows only).
+#[tokio::test]
+async fn a_masked_subset_settles_after_masking() {
+    let e = env(json!({ "enabled": true, "masking": { "postgres:prj_db": { "public.users.email": "email" } } }));
+    let made = e.engine.masked_branch(&e.project, Kind::Postgres, "prj_db", "env-staging", roll_previews::Mode::Subset).await.unwrap();
+    assert_eq!(*e.pg.steps.lock(), [format!("subset:{}", made.r#ref), format!("mask:{}", made.r#ref), format!("settle:{}", made.r#ref)]);
 }
 
 /// A restore point: the data saved (Postgres's and Redis's, the products that put a branch back

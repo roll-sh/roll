@@ -206,6 +206,20 @@ impl Engine {
         crate::oauth::redirect_uri(|h| self.cfg.url(h), project)
     }
 
+    /// A preview's service's redirect with its `state` wrapped for the project's callback, as
+    /// previews' own proxy wraps one ([`crate::oauth::wrap_redirect`]): for a proxy that serves the
+    /// preview's hosts itself (roll apps' `pv-` environments). None: pass it as it came.
+    pub fn oauth_wrap(&self, preview: &str, service: &str, location: &str) -> Option<String> {
+        crate::oauth::wrap_redirect(&self.store, &self.cfg.domain, preview, service, location)
+    }
+
+    /// The authorize URL a sign-in a preview's page starts goes to (`/_roll/oauth/start?to=…`),
+    /// as previews' own proxy answers it ([`crate::oauth::start_for`]), or why not. The caller
+    /// let the visitor through the preview's gate first.
+    pub fn oauth_start(&self, preview: &str, service: &str, query: Option<&str>) -> Result<String, String> {
+        crate::oauth::start_for(&self.store, &self.cfg.domain, self.cfg.scheme == "http", preview, service, query)
+    }
+
     /// The sign-in a browser run takes first (`checks.login`: screenshots, `try`), and why there's
     /// none when the project has one: a fork's preview signs in with nothing (its code would get
     /// what's typed), and one whose variables can't be read is taken signed out.

@@ -907,6 +907,15 @@
     }
   },
   {
+    "type": "bot_routine",
+    "routine": {
+      "bot": "bot_1",
+      "id": "bsc_1",
+      "note": "Skipped: web's staging is healthy.",
+      "updated_at": 1700000000
+    }
+  },
+  {
     "type": "profile",
     "profile": {
       "notes": [],
