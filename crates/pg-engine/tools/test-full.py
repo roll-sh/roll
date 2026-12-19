@@ -46,7 +46,9 @@ TRAIN = r'''#!/bin/sh
 # Stand-in for verification-train.sh: a status file from what the worktree holds.
 WT=$(dirname "$CARGO_TARGET_DIR"); D=$TRAIN_DIR
 mkdir -p "$D"; rm -f "$D"/*.fails; : >"$D/status"
-echo "$(git -C "$WT" rev-parse HEAD) $(ls "$WT/marks" 2>/dev/null | tr '\n' ' ')| ${TRAIN_STAGES:-} | ${TRAIN_TESTS:-} | yield ${TRAIN_MEASURE_YIELD:-0} nice $(awk '{print $19}' /proc/self/stat) $(date +%s.%N)" >>"$STUB_ROOT/passes"
+echo "$(git -C "$WT" rev-parse HEAD) $(ls "$WT/marks" 2>/dev/null | tr '\n' ' ')| ${TRAIN_STAGES:-} | ${TRAIN_TESTS:-} | yield ${TRAIN_MEASURE_YIELD:-0} nice $(awk '{print $19}' /proc/self/stat) incremental ${TRAIN_INCREMENTAL:-0} $(date +%s.%N)" >>"$STUB_ROOT/passes"
+# (What an incremental build leaves: gone after a head unless the suite keeps its build.)
+mkdir -p "$CARGO_TARGET_DIR/verify/incremental/pg_engine-1/s-1"; head -c "${STUB_BUILD_BYTES:-10}" /dev/zero >"$CARGO_TARGET_DIR/verify/incremental/pg_engine-1/s-1/dep-graph.bin"
 [ -e "$STUB_ROOT/move-origin" ] && { rm "$STUB_ROOT/move-origin"; sh "$STUB_ROOT/move.sh"; }
 [ -e "$STUB_ROOT/slow" ] && sleep 2
 bad= badcrash=
@@ -123,12 +125,15 @@ class Scratch:
         (root / 'home/.local/bin').mkdir(parents=True)
         (root / 'home/.local/bin/systemctl').write_text('#!/bin/sh\necho "$*" >>"$STUB_ROOT/systemctl"\n[ "$2" = set-property ]\n')
         (root / 'home/.local/bin/systemctl').chmod(0o755)
+        (root / 'home/.local/bin/systemd-run').write_text('#!/bin/sh\necho "$*" >>"$STUB_ROOT/systemd-run"\n')
+        (root / 'home/.local/bin/systemd-run').chmod(0o755)
         cpus = ','.join(str(c) for c in sorted(os.sched_getaffinity(0)))
         self.env = dict(os.environ, HOME=str(root / 'home'), STUB_ROOT=str(root), BT_HOME=str(self.bt), FS_CPUS=cpus,
                         FS_TRAIN_SCRIPT=str(root / 'train.sh'), FS_PREFIX='stub', FS_MIN_FREE_MB='0', FS_YIELD_STEP='0.2',
                         HEAVY_LOCK=str(root / 'heavy-lock'), HEAVY_MIN_FREE_GB='0', GIT_CONFIG_GLOBAL='/dev/null',
                         PG_ENGINE_MEASURE_DIR=str(root / 'measure'), TRAIN_WAIT_FULL=str(self.bt / 'full/running'),
-                        TRAIN_WAIT_BUSY='false', TRAIN_WAIT_SECONDS='0.2', TRAIN_WAIT_READINGS='1', FS_GATE_BUSY='false')
+                        TRAIN_WAIT_BUSY='false', TRAIN_WAIT_SECONDS='0.2', TRAIN_WAIT_READINGS='1', FS_GATE_BUSY='false',
+                        FS_KEEP_MIN_FREE_MB='0')
         for k in ('FS_DRY', 'FS_YIELD_MAX', 'HEAVY_NO_SLOT', 'HEAVY_NICE', 'CARGO_TARGET_DIR', 'QC_MAP', 'QC_DIR', 'PUSH_REMOVAL_REVIEW', 'PUSH_DRY'):
             self.env.pop(k, None)
         self.script = tools / 'full-suite.sh'
@@ -226,6 +231,39 @@ def check(script):
     (s.root / 'fetch-fails').write_text('50\n')
     s2 = len(s.passes())
     expect((s.run(FS_FETCH_WAIT='0.1', FS_FETCH_TRIES='3'), len(s.passes())), (1, s2), 'a fetch that keeps failing: exit 1, no pass')
+    s.close()
+    # "fullincremental 1" in the caps file: the train builds incrementally, the build stays after
+    # the head and a unit keeps it written to; without the line it goes, as before, and so it
+    # does once it is over its size.
+    built = lambda s: (s.bt / 'full/wt/target/verify/incremental/pg_engine-1/s-1/dep-graph.bin').exists()
+    kept = lambda s: (s.root / 'systemd-run').read_text() if (s.root / 'systemd-run').exists() else ''
+    s = Scratch(script, {'c1': [DOCS]})
+    s.run()
+    expect(('incremental 0' in s.passes()[0][3], built(s), kept(s)), (True, False, ''), 'without "fullincremental": no incremental build, nothing kept, no unit')
+    s.close()
+    s = Scratch(script, {'c1': [DOCS]}, caps='fullincremental 1\n')
+    s.run()
+    expect(('incremental 1' in s.passes()[0][3], built(s)), (True, True), 'caps "fullincremental 1": what the train saw; its build kept')
+    assert '--unit=pg-engine-full-keepalive' in kept(s) and str(s.bt / 'full/wt/target') in kept(s), f'the keepalive unit: {kept(s)!r}'
+    s.close()
+    s = Scratch(script, {'c1': [DOCS]}, caps='fullincremental 1\n')
+    s.run(STUB_BUILD_BYTES='3000000', FS_KEEP_MAX_MB='1')
+    expect(built(s), False, 'a kept build over its size: gone')
+    s.close()
+    s = Scratch(script, {'c1': [DOCS]}, caps='fullincremental 1\n')
+    s.run(FS_KEEP_MIN_FREE_MB='999999999')
+    expect(built(s), False, 'a short disk at the head\'s end: the build gone')
+    s.close()
+    # The unit's loop (its script as full-suite.sh gives it to systemd-run): it writes to the
+    # build while a head runs and for FS_KEEP_SECONDS after the last, then ends.
+    s = Scratch(script, {'c1': [DOCS]}, caps='fullincremental 1\n')
+    s.run(FS_KEEP_SECONDS='2')
+    loop, args = kept(s).rsplit('sh -c ', 1)[1].rsplit('done ', 1)
+    target, fdir, seconds = args.split()
+    expect(seconds, '2', 'FS_KEEP_SECONDS reaches the unit')
+    t0 = time.time()
+    subprocess.run(['sh', '-c', loop.replace('sleep 110', 'sleep 0.2') + 'done', target, fdir, seconds], timeout=30, check=True)
+    assert 0.5 < time.time() - t0 < 6 and (Path(target) / '.keepalive').exists(), f'the keepalive loop ran {time.time() - t0:.1f} s past the last head'
     s.close()
     # "fullweight N" in the caps file: the unit's CPU weight.
     s = Scratch(script, {'c1': [DOCS]}, caps='fullweight 40\n')

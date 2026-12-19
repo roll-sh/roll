@@ -45177,6 +45177,20 @@ Before a head the suite now waits for a waiting measurement only while no batch 
 (the measurement waits for that too) and 10 minutes at most (cand/a363-16): it had stood its
 30 minutes for one that back-to-back gates kept out.
 
+**The full suite's build, kept** (cand/a363-22). A head of the full suite took 29 to 36
+minutes (five heads, 2026-12-18/19), 16 to 26 of them its build: three engine builds side by
+side, verify, verify-power and verify-checked (14.4, 14.6 and 19.9 minutes on ded6d24d73), each
+from the dependencies, at CPU weight 30 beside the gates. The gate's verify build of the same
+head would spare one of the three and not the longest (it builds neither verify-checked nor
+verify-power). With a caps line `fullincremental 1` the three are incremental and stay between
+heads, as the gate's does (59 to 254 s warm for 1,041 s cold): build-prune.sh --stale after a
+head; down to the dependencies, as before, when the target directory is over 30 GB
+(FS_KEEP_MAX_MB) or the disk has under 60 GB free (FS_KEEP_MIN_FREE_MB) at a head's end; a
+unit, pg-engine-full-keepalive, writes to the build while a head runs and for an hour after
+the last (FS_KEEP_SECONDS), then the machine's cleanup may take it. The rest of a head is
+bound by the checked tests (486 to 745 s), and those by checked-parallel_scan (568 to 744 s
+before cand/a363-18). Not measured yet: a warm head's build.
+
 **A measurement asked for twice** (cand/a363-21). On 2026-12-19 the full suite's head
 ded6d24d73 stood 37 minutes between its checked tests and its crash stages, and two
 measurements (agents 356's and 360's) 68 minutes: each wrapper had called

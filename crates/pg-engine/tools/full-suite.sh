@@ -104,6 +104,45 @@ fetch() {
   done
 }
 cap() { awk -v k="$1" '$1 == k && $2 ~ /^[1-9][0-9]*$/ {print $2; exit}' "$H/caps" 2>/dev/null; }
+# A head's build is three engine builds side by side (verify, verify-power, verify-checked), 16
+# to 26 minutes of a head's 29 to 36 when each starts from the dependencies (2026-12-19, five
+# heads). With "fullincremental 1" in the caps file they are incremental, as the gate's are
+# ("incremental 1": its build 1 to 4 minutes warm for 17 cold), and the build stays between
+# heads: the caches no build has written for 6 hours go (build-prune.sh --stale). It goes down
+# to the dependencies, as before, once it is over FS_KEEP_MAX_MB (30000, everything in the
+# target directory) or the disk has under FS_KEEP_MIN_FREE_MB (61440) free at a head's end.
+# The machine's cleanup of builds deletes a directory nothing has written to for 10 minutes
+# when the disk is short: a unit of the suite's own, pg-engine-full-keepalive, writes to it
+# while a head runs and for FS_KEEP_SECONDS (3600) after the last one (the time of
+# full/kept, and full/running's process); then it ends and the cleanup may take the build.
+# FS_KEEPALIVE=0: no unit.
+keepalive() {
+  touch "$F/kept"
+  [ "${FS_KEEPALIVE:-1}" != 0 ] || return 0
+  systemctl --user is-active -q pg-engine-full-keepalive 2>/dev/null && return 0
+  systemd-run --user --unit=pg-engine-full-keepalive --collect --quiet \
+    sh -c 'while [ -d "$0" ]; do
+      p=$(cut -d" " -f1 "$1/running" 2>/dev/null)
+      [ -n "$p" ] && kill -0 "$p" 2>/dev/null || [ $(( $(date +%s) - $(stat -c %Y "$1/kept" 2>/dev/null || echo 0) )) -lt "$2" ] || break
+      touch "$0/.keepalive"; sleep 110
+    done' "$WT/target" "$F" "${FS_KEEP_SECONDS:-3600}" 2>/dev/null || true
+}
+# After a head: what stays of its build.
+keep() {
+  if [ "$(cap fullincremental)" = 1 ]; then
+    BUILD_PRUNE_ROOT="$WT" "$TOOLS/build-prune.sh" --stale 6 "$WT/target" 2>&1 | tail -1
+    mb=$(du -sm "$WT/target" 2>/dev/null | cut -f1) free=$(df -Pm "$WT" | awk 'NR==2 {print $4}')
+    if [ "${mb:-0}" -gt "${FS_KEEP_MAX_MB:-30000}" ]; then
+      log "the kept build is $mb MB, over ${FS_KEEP_MAX_MB:-30000}: down to the dependencies"
+    elif [ "${free:-0}" -lt "${FS_KEEP_MIN_FREE_MB:-61440}" ]; then
+      log "$free MB free, under ${FS_KEEP_MIN_FREE_MB:-61440}: the build goes down to the dependencies"
+    else
+      log "build kept ($mb MB)"
+      keepalive; return 0
+    fi
+  fi
+  BUILD_PRUNE_ROOT="$WT" "$TOOLS/build-prune.sh" "$WT/target" 2>&1 | tail -1
+}
 
 # Run the train's stages $1 (tests $2) on the worktree as it is: status in $TD/status, the
 # pass's logs kept in $RD/pass.<N>.
@@ -115,11 +154,14 @@ train() {
   # (Its unit's CPU weight, batch-train.sh's header: a caps line "fullweight N".)
   CW=$(cap fullweight)
   [ -z "$CW" ] || [ -z "${FS_UNIT:-}" ] || systemctl --user set-property --runtime "$FS_UNIT" CPUWeight="$CW" 2>/dev/null
+  # (Its builds incremental and kept between heads, `keep` below: a caps line "fullincremental 1".)
+  INC=$(cap fullincremental)
+  [ "$INC" = 1 ] && keepalive
   ICU=$H/icu4c/$(sha256sum "$WT/crates/pg-icu/build.rs" | cut -c1-16)
   mkdir -p "$ICU"
   HEAVY_NO_SLOT=1 HEAVY_NICE=19 taskset -c "$CPUS" "$WT/crates/pg-engine/tools/heavy.sh" env TRAIN_DIR="$TD" TRAIN_PREFIX="$P" \
     PG_ICU_CACHE="$ICU" ${J:+TRAIN_JOBS="$J"} ${T:+TRAIN_THREADS="$T"} ${PL:+TRAIN_POOL="$PL"} \
-    ${CJ:+TRAIN_CRASH_JOBS="$CJ"} ${RF:+TRAIN_REF_POOL="$RF"} TRAIN_MEASURE_YIELD=1 TRAIN_NO_CHECKOUT=1 \
+    ${CJ:+TRAIN_CRASH_JOBS="$CJ"} ${RF:+TRAIN_REF_POOL="$RF"} ${INC:+TRAIN_INCREMENTAL="$INC"} TRAIN_MEASURE_YIELD=1 TRAIN_NO_CHECKOUT=1 \
     CARGO_TARGET_DIR="$WT/target" TRAIN_STAGES="$1" TRAIN_TESTS="${2:-}" \
     "${FS_TRAIN_SCRIPT:-$WT/crates/pg-engine/tools/verification-train.sh}" >>"$RD/train.log" 2>&1
   mkdir -p "$PD"
@@ -380,5 +422,5 @@ while :; do
   { echo "full $HEAD_O $VERDICT"; cat "$RD/report"; echo "logs: $RD"; } >"$F/reports/$HEAD_O.txt"
   cp "$F/reports/$HEAD_O.txt" "$F/result.part" && mv "$F/result.part" "$F/result"
   log "full $HEAD_O $VERDICT"
-  BUILD_PRUNE_ROOT="$WT" "$TOOLS/build-prune.sh" "$WT/target" 2>&1 | tail -1
+  keep
 done
