@@ -2014,13 +2014,17 @@ fn narrow_exprs(
 /// what they may read, as [`narrow`] narrows a request; OpenSearch's must be allowed every index they name ([`check_all`]), and a
 /// linked cluster's user may name none (it would read past the link's ceiling).
 pub fn authorize_loopback(ctx: &Ctx, st: &crate::meta::ClusterState, alias: &str, action: &str, exprs: Vec<String>, opts: &crate::meta::resolve::IndicesOptions) -> EsResult<Vec<String>> {
-    let Some(p) = ctx.principal.get().filter(|p| !p.is_superuser()) else { return Ok(exprs) };
     // A linked cluster's request names no further remote, this cluster's loopback included,
     // on either dialect and for every API that reads one: it reads by the names its link
-    // sends, under the link's ceiling, never by another alias.
+    // sends, under the link's ceiling, never by another alias. Asked first, whoever the
+    // request resolved to.
     if ctx.request.header(crate::remote::links::REMOTE_ACCESS_HEADER).is_some() {
-        return Err(denied(p, action, Some(&[format!("{alias}:")])));
+        return Err(match ctx.principal.get() {
+            Some(p) => denied(p, action, Some(&[format!("{alias}:")])),
+            None => EsError::security(403, format!("action [{action}] is unauthorized for a linked cluster's request on indices [{alias}:]")),
+        });
     }
+    let Some(p) = ctx.principal.get().filter(|p| !p.is_superuser()) else { return Ok(exprs) };
     let eff = effective(&file_roles(ctx.cluster), st, p);
     if let Some(id) = p.os() {
         if id.link.is_some() {
@@ -2719,4 +2723,29 @@ mod tests {
         assert!(!verify_password("weWE6egxQm6d0os3l6Ce6B", hash));
     }
 
+    /// A linked cluster's request reads no loopback, whoever it resolves to: asked before the
+    /// superuser's pass. No request makes a linked superuser today (a link's principal has no
+    /// roles of its own); this holds the order should that change.
+    #[tokio::test]
+    async fn a_linked_clusters_request_reads_no_loopback_whoever_it_resolves_to() {
+        let c = crate::cluster::Cluster::in_memory("linkedfirst").await;
+        let opts = crate::meta::resolve::IndicesOptions::STRICT_EXPAND_OPEN;
+        let ask = |linked: bool, principal: Option<Principal>| {
+            let mut req = crate::rest::EsRequest::new("POST", "/loop:items/_count");
+            if linked {
+                req.headers.push((crate::remote::links::REMOTE_ACCESS_HEADER.into(), "{}".into()));
+            }
+            crate::rest::with_ctx(&c, &req, |ctx| {
+                if let Some(p) = principal {
+                    let _ = ctx.principal.set(p);
+                }
+                authorize_loopback(ctx, &ctx.state(), "loop", "indices:data/read/search", vec!["items".into()], &opts).map_err(|e| e.status)
+            })
+            .expect("the request routes")
+        };
+        assert!(Principal::owner().is_superuser());
+        assert_eq!(ask(true, Some(Principal::owner())), Err(403), "a linked request that resolved to a superuser");
+        assert_eq!(ask(true, None), Err(403), "a linked request with no principal");
+        assert_eq!(ask(false, Some(Principal::owner())), Ok(vec!["items".to_string()]), "a superuser's own request");
+    }
 }
