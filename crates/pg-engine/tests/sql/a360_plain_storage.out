@@ -1,0 +1,41 @@
+> CREATE TABLE a360_ps (id int, q tsquery, iv int2vector, ov oidvector, t text) WITH (autovacuum_enabled = off)
+-- CREATE TABLE
+
+> INSERT INTO a360_ps SELECT g, to_tsquery('simple', 'a' || g || ' & b'), ('1 ' || g % 7)::int2vector, ('23 ' || g)::oidvector, 'x' || g FROM generate_series(1, 2000) g
+-- INSERT 0 2000
+
+> ANALYZE a360_ps
+-- ANALYZE
+
+> SELECT attname, avg_width FROM pg_stats WHERE tablename = 'a360_ps' ORDER BY attname
+attname:name | avg_width:int4
+id | 4
+iv | 28
+ov | 32
+q | 51
+t | 5
+-- SELECT 5
+
+> SELECT relpages FROM pg_class WHERE relname = 'a360_ps'
+relpages:int4
+39
+-- SELECT 1
+
+> SELECT pg_column_size(q) AS q, pg_column_size(iv) AS iv, pg_column_size(ov) AS ov, pg_column_size(t) AS t FROM a360_ps WHERE id = 7
+q:int4 | iv:int4 | ov:int4 | t:int4
+49 | 28 | 32 | 3
+-- SELECT 1
+
+> SELECT pg_column_size('a & b'::tsquery) AS q, pg_column_size('1 2'::int2vector) AS iv, pg_column_size('xy'::text) AS t
+q:int4 | iv:int4 | t:int4
+48 | 28 | 6
+-- SELECT 1
+
+> EXPLAIN SELECT * FROM a360_ps
+QUERY PLAN:text
+Seq Scan on a360_ps  (cost=0.00..59.00 rows=2000 width=120)
+-- EXPLAIN
+
+> DROP TABLE a360_ps
+-- DROP TABLE
+

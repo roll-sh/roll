@@ -1,0 +1,429 @@
+> SET enable_seqscan = off
+-- SET
+
+> SET enable_bitmapscan = off
+-- SET
+
+> CREATE TABLE a352h_t (id int PRIMARY KEY, k int, v int) WITH (fillfactor = 50, autovacuum_enabled = off)
+-- CREATE TABLE
+
+> INSERT INTO a352h_t SELECT g, g % 10, 0 FROM generate_series(1, 200) g
+-- INSERT 0 200
+
+> CREATE INDEX a352h_k ON a352h_t (k)
+-- CREATE INDEX
+
+> VACUUM (ANALYZE) a352h_t
+-- VACUUM
+
+> SELECT pg_stat_force_next_flush()
+pg_stat_force_next_flush:void
+
+-- SELECT 1
+
+> SELECT indexrelname, idx_scan, idx_tup_read, idx_tup_fetch FROM pg_stat_user_indexes WHERE relname = 'a352h_t' ORDER BY 1
+indexrelname:name | idx_scan:int8 | idx_tup_read:int8 | idx_tup_fetch:int8
+a352h_k | 0 | 0 | 0
+a352h_t_pkey | 0 | 0 | 0
+-- SELECT 2
+
+> UPDATE a352h_t SET v = v + 1 WHERE id <= 20
+-- UPDATE 20
+
+> SELECT pg_stat_force_next_flush()
+pg_stat_force_next_flush:void
+
+-- SELECT 1
+
+> SELECT indexrelname, idx_scan, idx_tup_read, idx_tup_fetch FROM pg_stat_user_indexes WHERE relname = 'a352h_t' ORDER BY 1
+indexrelname:name | idx_scan:int8 | idx_tup_read:int8 | idx_tup_fetch:int8
+a352h_k | 0 | 0 | 0
+a352h_t_pkey | 1 | 20 | 20
+-- SELECT 2
+
+> SELECT n_tup_hot_upd FROM pg_stat_user_tables WHERE relname = 'a352h_t'
+n_tup_hot_upd:int8
+20
+-- SELECT 1
+
+> SELECT count(*) FROM a352h_t WHERE k = 3
+count:int8
+20
+-- SELECT 1
+
+> SELECT pg_stat_force_next_flush()
+pg_stat_force_next_flush:void
+
+-- SELECT 1
+
+> SELECT indexrelname, idx_scan, idx_tup_read, idx_tup_fetch FROM pg_stat_user_indexes WHERE relname = 'a352h_t' ORDER BY 1
+indexrelname:name | idx_scan:int8 | idx_tup_read:int8 | idx_tup_fetch:int8
+a352h_k | 1 | 20 | 9
+a352h_t_pkey | 1 | 20 | 20
+-- SELECT 2
+
+> SELECT sum(v) FROM a352h_t WHERE id BETWEEN 1 AND 30
+sum:int8
+20
+-- SELECT 1
+
+> SELECT pg_stat_force_next_flush()
+pg_stat_force_next_flush:void
+
+-- SELECT 1
+
+> SELECT indexrelname, idx_scan, idx_tup_read, idx_tup_fetch FROM pg_stat_user_indexes WHERE relname = 'a352h_t' ORDER BY 1
+indexrelname:name | idx_scan:int8 | idx_tup_read:int8 | idx_tup_fetch:int8
+a352h_k | 1 | 20 | 9
+a352h_t_pkey | 3 | 51 | 51
+-- SELECT 2
+
+> UPDATE a352h_t SET v = v + 1 WHERE id <= 20
+-- UPDATE 20
+
+> SELECT id, v FROM a352h_t WHERE id = 5
+id:int4 | v:int4
+5 | 2
+-- SELECT 1
+
+> SELECT pg_stat_force_next_flush()
+pg_stat_force_next_flush:void
+
+-- SELECT 1
+
+> SELECT indexrelname, idx_scan, idx_tup_read, idx_tup_fetch FROM pg_stat_user_indexes WHERE relname = 'a352h_t' ORDER BY 1
+indexrelname:name | idx_scan:int8 | idx_tup_read:int8 | idx_tup_fetch:int8
+a352h_k | 1 | 20 | 9
+a352h_t_pkey | 5 | 72 | 72
+-- SELECT 2
+
+> DELETE FROM a352h_t
+-- DELETE 200
+
+> VACUUM a352h_t
+-- VACUUM
+
+> SELECT pg_stat_force_next_flush()
+pg_stat_force_next_flush:void
+
+-- SELECT 1
+
+> SELECT indexrelname, idx_scan, idx_tup_read, idx_tup_fetch FROM pg_stat_user_indexes WHERE relname = 'a352h_t' ORDER BY 1
+indexrelname:name | idx_scan:int8 | idx_tup_read:int8 | idx_tup_fetch:int8
+a352h_k | 1 | 20 | 9
+a352h_t_pkey | 5 | 72 | 72
+-- SELECT 2
+
+> SELECT count(*) FROM a352h_t WHERE id > 250
+count:int8
+0
+-- SELECT 1
+
+> SELECT pg_stat_force_next_flush()
+pg_stat_force_next_flush:void
+
+-- SELECT 1
+
+> SELECT indexrelname, idx_scan, idx_tup_read, idx_tup_fetch FROM pg_stat_user_indexes WHERE relname = 'a352h_t' ORDER BY 1
+indexrelname:name | idx_scan:int8 | idx_tup_read:int8 | idx_tup_fetch:int8
+a352h_k | 1 | 20 | 9
+a352h_t_pkey | 7 | 72 | 72
+-- SELECT 2
+
+> DROP TABLE a352h_t
+-- DROP TABLE
+
+> CREATE TABLE a352h_e (id int PRIMARY KEY, v int) WITH (fillfactor = 50, autovacuum_enabled = off)
+-- CREATE TABLE
+
+> INSERT INTO a352h_e SELECT g, 0 FROM generate_series(1, 200) g
+-- INSERT 0 200
+
+> VACUUM (ANALYZE) a352h_e
+-- VACUUM
+
+> SELECT pg_stat_force_next_flush()
+pg_stat_force_next_flush:void
+
+-- SELECT 1
+
+> SELECT idx_scan, idx_tup_read, idx_tup_fetch FROM pg_stat_user_indexes WHERE indexrelname = 'a352h_e_pkey'
+idx_scan:int8 | idx_tup_read:int8 | idx_tup_fetch:int8
+0 | 0 | 0
+-- SELECT 1
+
+> EXPLAIN (COSTS OFF) SELECT count(*) FROM a352h_e WHERE id BETWEEN -5 AND 500
+QUERY PLAN:text
+Aggregate
+  ->  Index Only Scan using a352h_e_pkey on a352h_e
+        Index Cond: ((id >= '-5'::integer) AND (id <= 500))
+-- EXPLAIN
+
+> SELECT pg_stat_force_next_flush()
+pg_stat_force_next_flush:void
+
+-- SELECT 1
+
+> SELECT idx_scan, idx_tup_read, idx_tup_fetch FROM pg_stat_user_indexes WHERE indexrelname = 'a352h_e_pkey'
+idx_scan:int8 | idx_tup_read:int8 | idx_tup_fetch:int8
+2 | 2 | 0
+-- SELECT 1
+
+> DELETE FROM a352h_e WHERE id <= 5
+-- DELETE 5
+
+> SELECT pg_stat_force_next_flush()
+pg_stat_force_next_flush:void
+
+-- SELECT 1
+
+> SELECT idx_scan, idx_tup_read, idx_tup_fetch FROM pg_stat_user_indexes WHERE indexrelname = 'a352h_e_pkey'
+idx_scan:int8 | idx_tup_read:int8 | idx_tup_fetch:int8
+3 | 7 | 5
+-- SELECT 1
+
+> EXPLAIN (COSTS OFF) SELECT count(*) FROM a352h_e WHERE id < -1
+QUERY PLAN:text
+Aggregate
+  ->  Index Only Scan using a352h_e_pkey on a352h_e
+        Index Cond: (id < '-1'::integer)
+-- EXPLAIN
+
+> SELECT pg_stat_force_next_flush()
+pg_stat_force_next_flush:void
+
+-- SELECT 1
+
+> SELECT idx_scan, idx_tup_read, idx_tup_fetch FROM pg_stat_user_indexes WHERE indexrelname = 'a352h_e_pkey'
+idx_scan:int8 | idx_tup_read:int8 | idx_tup_fetch:int8
+4 | 13 | 6
+-- SELECT 1
+
+> EXPLAIN (COSTS OFF) SELECT count(*) FROM a352h_e WHERE id < -1
+QUERY PLAN:text
+Aggregate
+  ->  Index Only Scan using a352h_e_pkey on a352h_e
+        Index Cond: (id < '-1'::integer)
+-- EXPLAIN
+
+> SELECT pg_stat_force_next_flush()
+pg_stat_force_next_flush:void
+
+-- SELECT 1
+
+> SELECT idx_scan, idx_tup_read, idx_tup_fetch FROM pg_stat_user_indexes WHERE indexrelname = 'a352h_e_pkey'
+idx_scan:int8 | idx_tup_read:int8 | idx_tup_fetch:int8
+5 | 14 | 7
+-- SELECT 1
+
+> DELETE FROM a352h_e WHERE id >= 150
+-- DELETE 51
+
+> SELECT pg_stat_force_next_flush()
+pg_stat_force_next_flush:void
+
+-- SELECT 1
+
+> SELECT idx_scan, idx_tup_read, idx_tup_fetch FROM pg_stat_user_indexes WHERE indexrelname = 'a352h_e_pkey'
+idx_scan:int8 | idx_tup_read:int8 | idx_tup_fetch:int8
+6 | 65 | 58
+-- SELECT 1
+
+> EXPLAIN (COSTS OFF) SELECT count(*) FROM a352h_e WHERE id > 500
+QUERY PLAN:text
+Aggregate
+  ->  Index Only Scan using a352h_e_pkey on a352h_e
+        Index Cond: (id > 500)
+-- EXPLAIN
+
+> SELECT pg_stat_force_next_flush()
+pg_stat_force_next_flush:void
+
+-- SELECT 1
+
+> SELECT idx_scan, idx_tup_read, idx_tup_fetch FROM pg_stat_user_indexes WHERE indexrelname = 'a352h_e_pkey'
+idx_scan:int8 | idx_tup_read:int8 | idx_tup_fetch:int8
+7 | 117 | 59
+-- SELECT 1
+
+> EXPLAIN (COSTS OFF) SELECT count(*) FROM a352h_e WHERE id > 500
+QUERY PLAN:text
+Aggregate
+  ->  Index Only Scan using a352h_e_pkey on a352h_e
+        Index Cond: (id > 500)
+-- EXPLAIN
+
+> SELECT pg_stat_force_next_flush()
+pg_stat_force_next_flush:void
+
+-- SELECT 1
+
+> SELECT idx_scan, idx_tup_read, idx_tup_fetch FROM pg_stat_user_indexes WHERE indexrelname = 'a352h_e_pkey'
+idx_scan:int8 | idx_tup_read:int8 | idx_tup_fetch:int8
+8 | 118 | 60
+-- SELECT 1
+
+> DROP TABLE a352h_e
+-- DROP TABLE
+
+> CREATE FUNCTION a352h_rows(q text) RETURNS text LANGUAGE plpgsql AS $$
+> DECLARE j json;
+> BEGIN
+>   EXECUTE 'EXPLAIN (FORMAT JSON) ' || q INTO j;
+>   RETURN j->0->'Plan'->>'Plan Rows';
+> END $$
+-- CREATE FUNCTION
+
+> CREATE TABLE a352h_g (id int PRIMARY KEY, v text) WITH (autovacuum_enabled = off)
+-- CREATE TABLE
+
+> INSERT INTO a352h_g SELECT g, repeat('x', 1000) FROM generate_series(1, 2000) g
+-- INSERT 0 2000
+
+> VACUUM (ANALYZE) a352h_g
+-- VACUUM
+
+> DELETE FROM a352h_g WHERE id <= 1500
+-- DELETE 1500
+
+> SELECT pg_stat_force_next_flush()
+pg_stat_force_next_flush:void
+
+-- SELECT 1
+
+> SELECT idx_scan, idx_tup_read, idx_tup_fetch FROM pg_stat_user_indexes WHERE indexrelname = 'a352h_g_pkey'
+idx_scan:int8 | idx_tup_read:int8 | idx_tup_fetch:int8
+1 | 1500 | 1500
+-- SELECT 1
+
+> SELECT a352h_rows('SELECT * FROM a352h_g WHERE id < 10')
+a352h_rows:text
+9
+-- SELECT 1
+
+> SELECT pg_stat_force_next_flush()
+pg_stat_force_next_flush:void
+
+-- SELECT 1
+
+> SELECT idx_scan, idx_tup_read, idx_tup_fetch FROM pg_stat_user_indexes WHERE indexrelname = 'a352h_g_pkey'
+idx_scan:int8 | idx_tup_read:int8 | idx_tup_fetch:int8
+2 | 2201 | 1500
+-- SELECT 1
+
+> SELECT a352h_rows('SELECT * FROM a352h_g WHERE id < 10')
+a352h_rows:text
+9
+-- SELECT 1
+
+> SELECT pg_stat_force_next_flush()
+pg_stat_force_next_flush:void
+
+-- SELECT 1
+
+> SELECT idx_scan, idx_tup_read, idx_tup_fetch FROM pg_stat_user_indexes WHERE indexrelname = 'a352h_g_pkey'
+idx_scan:int8 | idx_tup_read:int8 | idx_tup_fetch:int8
+3 | 2902 | 1500
+-- SELECT 1
+
+> SELECT a352h_rows('SELECT * FROM a352h_g WHERE id < 10')
+a352h_rows:text
+1
+-- SELECT 1
+
+> SELECT pg_stat_force_next_flush()
+pg_stat_force_next_flush:void
+
+-- SELECT 1
+
+> SELECT idx_scan, idx_tup_read, idx_tup_fetch FROM pg_stat_user_indexes WHERE indexrelname = 'a352h_g_pkey'
+idx_scan:int8 | idx_tup_read:int8 | idx_tup_fetch:int8
+4 | 3003 | 1501
+-- SELECT 1
+
+> DROP TABLE a352h_g
+-- DROP TABLE
+
+> DROP FUNCTION a352h_rows(text)
+-- DROP FUNCTION
+
+> CREATE TABLE a352h_u (id int PRIMARY KEY, v int) WITH (fillfactor = 50, autovacuum_enabled = off)
+-- CREATE TABLE
+
+> INSERT INTO a352h_u SELECT g, 0 FROM generate_series(1, 200) g
+-- INSERT 0 200
+
+> VACUUM (ANALYZE) a352h_u
+-- VACUUM
+
+> CREATE TABLE a352h_p (id int, v int) PARTITION BY RANGE (id)
+-- CREATE TABLE
+
+> CREATE TABLE a352h_p1 PARTITION OF a352h_p FOR VALUES FROM (1) TO (101) WITH (autovacuum_enabled = off)
+-- CREATE TABLE
+
+> CREATE TABLE a352h_p2 PARTITION OF a352h_p FOR VALUES FROM (101) TO (201) WITH (autovacuum_enabled = off)
+-- CREATE TABLE
+
+> CREATE INDEX ON a352h_p (id)
+-- CREATE INDEX
+
+> INSERT INTO a352h_p SELECT g, 0 FROM generate_series(1, 200) g
+-- INSERT 0 200
+
+> VACUUM (ANALYZE) a352h_p1
+-- VACUUM
+
+> VACUUM (ANALYZE) a352h_p2
+-- VACUUM
+
+> ANALYZE a352h_p
+-- ANALYZE
+
+> SELECT pg_stat_force_next_flush()
+pg_stat_force_next_flush:void
+
+-- SELECT 1
+
+> SELECT indexrelname, idx_scan, idx_tup_read, idx_tup_fetch FROM pg_stat_user_indexes WHERE relname IN ('a352h_u', 'a352h_p1', 'a352h_p2') ORDER BY 1
+indexrelname:name | idx_scan:int8 | idx_tup_read:int8 | idx_tup_fetch:int8
+a352h_p1_id_idx | 0 | 0 | 0
+a352h_p2_id_idx | 0 | 0 | 0
+a352h_u_pkey | 0 | 0 | 0
+-- SELECT 3
+
+> UPDATE a352h_u SET v = v + 1 WHERE id BETWEEN -5 AND 500
+-- UPDATE 200
+
+> SELECT pg_stat_force_next_flush()
+pg_stat_force_next_flush:void
+
+-- SELECT 1
+
+> SELECT indexrelname, idx_scan, idx_tup_read, idx_tup_fetch FROM pg_stat_user_indexes WHERE relname IN ('a352h_u', 'a352h_p1', 'a352h_p2') ORDER BY 1
+indexrelname:name | idx_scan:int8 | idx_tup_read:int8 | idx_tup_fetch:int8
+a352h_p1_id_idx | 0 | 0 | 0
+a352h_p2_id_idx | 0 | 0 | 0
+a352h_u_pkey | 3 | 202 | 200
+-- SELECT 3
+
+> SELECT count(*) FROM a352h_p WHERE id BETWEEN -5 AND 500
+count:int8
+200
+-- SELECT 1
+
+> SELECT pg_stat_force_next_flush()
+pg_stat_force_next_flush:void
+
+-- SELECT 1
+
+> SELECT indexrelname, idx_scan, idx_tup_read, idx_tup_fetch FROM pg_stat_user_indexes WHERE relname IN ('a352h_u', 'a352h_p1', 'a352h_p2') ORDER BY 1
+indexrelname:name | idx_scan:int8 | idx_tup_read:int8 | idx_tup_fetch:int8
+a352h_p1_id_idx | 3 | 102 | 0
+a352h_p2_id_idx | 3 | 102 | 0
+a352h_u_pkey | 3 | 202 | 200
+-- SELECT 3
+
+> DROP TABLE a352h_u, a352h_p
+-- DROP TABLE
+

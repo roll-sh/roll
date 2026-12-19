@@ -500,6 +500,7 @@ fn stand_in_scan(table: Arc<Table>, filter: Option<Expr>) -> ScanPlan {
         fdw: None,
         rtindex: Default::default(),
         est: Default::default(),
+        probed: Default::default(),
     }
 }
 

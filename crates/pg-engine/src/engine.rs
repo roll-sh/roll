@@ -2124,6 +2124,13 @@ impl Engine {
         self.open.lock().dbs.len()
     }
 
+    /// The rewrites its open databases' stores put in place and gave up (`Store::rewrite_counts`):
+    /// this engine's, not the process's (`storage::rewrite::INSTALLED`, `DROPPED`).
+    #[doc(hidden)]
+    pub fn rewrite_counts_for_test(&self) -> (u64, u64) {
+        self.opened_databases().iter().map(|db| db.store.rewrite_counts()).fold((0, 0), |a, b| (a.0 + b.0, a.1 + b.1))
+    }
+
     /// Whether an open database's store is flushing or compacting in the background
     /// (`Store::background_running`).
     #[doc(hidden)]

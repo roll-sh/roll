@@ -17,8 +17,8 @@ impl Ddl<'_, '_> {
     ///    ShareLock), each copy is built from the rows (`build_index`) and made ready, in its
     ///    own transaction: writers from its commit on maintain it;
     /// 3. once the writers that began before the copies were ready have ended, each copy gets
-    ///    the entries of the rows its build's snapshot didn't see (`validate_index`, when any
-    ///    row changed since), and then every transaction whose snapshot is older has ended
+    ///    the entries of the rows its build's snapshot didn't see (`validate_index`, of the
+    ///    rows that changed since), and then every transaction whose snapshot is older has ended
     ///    (WaitForOlderSnapshots);
     /// 4. each copy takes its index's place (index_concurrently_swap): its name, constraint,
     ///    primary key, partition parent, CLUSTER and replica identity marks, comment and column
@@ -107,14 +107,13 @@ impl Ddl<'_, '_> {
         let mut built: Vec<(u32, u64)> = Vec::new();
         for &copy in &copies {
             let (t, ix) = self.reindex_objects(table, copy)?;
-            let safe = safe_build(&ix);
-            self.ctx.txn.borrow().set_safe_index_build(safe);
+            let ic = super::SafeIc::mark(self, safe_build(&ix));
             self.fold_index_predicate(&t, &ix)?;
             // (No newer than the snapshot the build reads the rows at.)
             built.push((copy, self.ctx.txn.borrow().snapshot_ts()));
             self.build_index(&t, &ix)?;
             self.cat.put_index(Index { not_ready: false, ..(*self.cat.indexes[&copy]).clone() });
-            self.ctx.txn.borrow().set_safe_index_build(false);
+            drop(ic);
             self.next_phase(&relock)?;
         }
         // (3) Validation, then the older snapshots, for each.
@@ -123,18 +122,18 @@ impl Ddl<'_, '_> {
         self.next_phase(&relock)?;
         for &(copy, build_ts) in &built {
             let (t, ix) = self.reindex_objects(table, copy)?;
-            let safe = safe_build(&ix);
-            self.ctx.txn.borrow().set_safe_index_build(safe);
+            let ic = super::SafeIc::mark(self, safe_build(&ix));
             report_phase(self, 6);
             // (Only rows committed after the build's snapshot can lack an entry, and an index
             // whose entries are the rows lacks none.)
             let rows = crate::storage::keys::index_prefix(table, 0);
-            if ix.id != 0
-                && self.ctx.sess.db.store.changed_since(&rows, &crate::storage::keys::prefix_end(&rows), build_ts)
-            {
-                self.validate_index(&t, &ix)?;
+            if ix.id != 0 {
+                let changed = self.ctx.sess.db.store.keys_changed_since(&rows, &crate::storage::keys::prefix_end(&rows), build_ts)?;
+                if !changed.is_empty() {
+                    self.validate_index(&t, &ix, &changed)?;
+                }
             }
-            self.ctx.txn.borrow().set_safe_index_build(false);
+            drop(ic);
             self.next_phase(&relock)?;
             report_phase(self, 7);
             self.ctx.txn.borrow_mut().wait_for_older_snapshots()?;
@@ -190,6 +189,7 @@ impl Ddl<'_, '_> {
                 }
             }
             self.cat.move_comments(old, copy);
+            crate::exec::pgstat::copy_relation_stats(self.ctx, copy, old);
             if let Some(s) = self.cat.colstats.remove(&old) {
                 self.cat.colstats.insert(copy, s);
             }

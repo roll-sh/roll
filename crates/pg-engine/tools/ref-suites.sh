@@ -11,6 +11,19 @@
 # $D/<suite>.fails (one "<test>\t<message>" line per failing test) and, per run whose engine
 # did not start, a line to $D/infra (that run's log is kept as $D/<suite>.try<N>.log).
 # REF_START_TRIES (default 3): runs before an engine that never starts fails the suite.
+# Stop the engine a regress run left behind, if it did (the harness stops it itself, also when
+# it fails; one that was killed cannot): the process its postmaster.pid names, when that is
+# still this directory's engine binary. Without this the next run's copy of the binary failed
+# (ETXTBSY) and the engine kept what it had inherited.
+ref_left_engine() {
+  p=$(head -1 "$D/pgr/postmaster.pid" 2>/dev/null)
+  case $p in ''|*[!0-9]*) return 0 ;; esac
+  case $(readlink "/proc/$p/exe" 2>/dev/null) in "$D/pgr/roll-engine.bin"*) ;; *) return 0 ;; esac
+  echo "regress: its engine (pid $p) was still running after the run: stopped" >>"$D/infra"
+  kill -TERM "$p" 2>/dev/null
+  for _ in 1 2 3 4 5 6 7 8 9 10; do [ -d "/proc/$p" ] || return 0; sleep 1; done
+  kill -KILL "$p" 2>/dev/null
+}
 ref_suite() {
   suite=$1 port=$2 iref=$3 t0=$(date +%s) try=1 why=
   rm -f "$D/$suite.fails" "$D/$suite".try*.log
@@ -20,7 +33,8 @@ ref_suite() {
         rm -rf "$D/pgr/report"; rm -f "$D/pgr/out/engine.log"; elogs=$D/pgr/out/engine.log
         PGREGRESS_DIR=$D/pgr PGREGRESS_DB=regression_$P PGREGRESS_PORT=$port PGREGRESS_CONTAINER=$P-rref \
           PGREGRESS_ENGINE_CONTAINER=$P-psql PGREGRESS_REPORT_DIR=$D/pgr/report \
-          run pg_regress pg_regress --exact --ignored --nocapture >"$D/regress.log" 2>&1 ;;
+          run pg_regress pg_regress --exact --ignored --nocapture >"$D/regress.log" 2>&1
+        REF_RC=$?; ref_left_engine; (exit $REF_RC) ;;
       iso)
         rm -rf "$D/iso/report"; rm -f "$D/iso/out/engine.log"; elogs=$D/iso/out/engine.log
         PGISOLATION_DIR=$D/iso PGISOLATION_PORT=$port PGISOLATION_REF=127.0.0.1:$iref PGISOLATION_MAX_PREPARED=5 \

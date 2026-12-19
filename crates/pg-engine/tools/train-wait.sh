@@ -1,0 +1,83 @@
+#!/bin/sh
+# The guard before a heavy step of an agent's job: return once no batch train is running
+# (tests/difftest/STATUS.md, "Verification train": agents start no build or test run while the
+# coordinator's train has the build CPUs).
+#
+#   tools/train-wait.sh        before one compile or test step
+#   tools/train-wait.sh -q     before a job of several steps (quick-check): a train that is
+#                              queued counts too (an active coord-queue-* unit)
+#
+# It returns after TRAIN_WAIT_READINGS readings (default 3) TRAIN_WAIT_SECONDS apart (default 40)
+# found none. Inside a tools/heavy.sh job it gives the job's slot back when it finds a train
+# (heavy.sh --park) and takes a slot again before it returns: a job parked here for a train
+# holds nothing another job, or the train, could want. Free disk and the build slots
+# (~/.cache/pg-engine-slot.sh) are the caller's to check, after this.
+# TRAIN_WAIT_BUSY: a command that succeeds while a train runs, in place of the units (tests).
+#
+# Measurements (tools/lane.sh calls this before it takes its lane):
+#   tools/train-wait.sh --measure     return once neither a batch train nor the full suite
+#                                     (tools/full-suite.sh) runs: their load voids a measurement.
+#                                     The caller ($PPID) is then marked as measuring until it
+#                                     exits, and a crash or power stage of the full suite waits
+#                                     for it; while it waits here it is marked as waiting, and
+#                                     the full suite lets it go first before its next run
+#   tools/train-wait.sh --measuring   (the full suite's) return once no marked measurement runs
+#   tools/train-wait.sh --waiters     exit 0 while a measurement waits
+# Marks: one file per process in $PG_ENGINE_MEASURE_DIR (default ~/.cache/pg-engine-measure),
+# "<pid> <start time>": a dead process's mark counts for nothing. The full suite is running
+# while the process named in $TRAIN_WAIT_FULL (default ~/.cache/pg-engine-train/full/running)
+# lives.
+set -u
+TOOLS=$(cd "$(dirname "$0")" && pwd)
+MD=${PG_ENGINE_MEASURE_DIR:-$HOME/.cache/pg-engine-measure}
+# "pid start-time" of a live process (/proc/<pid>/stat field 22: a reused pid is another).
+# (One that has ended and waits to be reaped, state Z, is not live.)
+ident() { [ -r "/proc/$1/stat" ] && sed 's/.*) //' "/proc/$1/stat" | awk -v p="$1" '$1 != "Z" {print p, $20}'; }
+# Whether a mark of kind $1 (running, waiting) names a live process; dead ones' files go.
+marked() {
+  for f in "$MD/$1".*; do
+    [ -f "$f" ] || continue
+    o=$(cat "$f" 2>/dev/null)
+    [ -n "$o" ] && [ "$(ident "${o%% *}")" = "$o" ] && return 0
+    rm -f "$f"
+  done
+  return 1
+}
+full_running() { o=$(cat "${TRAIN_WAIT_FULL:-$HOME/.cache/pg-engine-train/full/running}" 2>/dev/null) && [ -n "$o" ] && [ "$(ident "${o%% *}")" = "$o" ]; }
+case ${1:-} in
+  --waiters) marked waiting; exit ;;
+  --measuring)
+    n=0
+    while marked running; do
+      [ $((n % 15)) = 0 ] && echo "train-wait: a measurement is running ($MD): waiting"
+      n=$((n + 1)); sleep "${TRAIN_WAIT_SECONDS:-20}"
+    done
+    exit 0 ;;
+  --measure)
+    mkdir -p "$MD"
+    ident $$ >"$MD/waiting.$$"
+    trap 'rm -f "$MD/waiting.$$"' EXIT INT TERM
+    MEASURE=1 ;;
+esac
+UNITS='pg-engine-batch-train*'
+[ "${1:-}" = -q ] && UNITS="$UNITS coord-queue-*"
+N=${TRAIN_WAIT_READINGS:-3} SECS=${TRAIN_WAIT_SECONDS:-40}
+busy() {
+  [ -n "${MEASURE:-}" ] && full_running && return 0
+  if [ -n "${TRAIN_WAIT_BUSY:-}" ]; then sh -c "$TRAIN_WAIT_BUSY"; return; fi
+  [ -n "$(systemctl --user list-units --no-legend --state=active $UNITS 2>/dev/null)" ]
+}
+q=0
+while [ "$q" -lt "$N" ]; do
+  if busy; then
+    # A train: wait for it without this job's heavy slot.
+    [ -s "${HEAVY_SLOT_FILE:-/nonexistent}" ] && exec sh "$TOOLS/heavy.sh" --park sh "$0" "$@"
+    q=0
+  else
+    q=$((q + 1))
+  fi
+  [ "$q" -lt "$N" ] && sleep "$SECS"
+done
+# The caller measures from here on, until it exits.
+[ -z "${MEASURE:-}" ] || ident "$PPID" >"$MD/running.$PPID"
+exit 0

@@ -6950,6 +6950,88 @@ pub fn row_locations(
     )
 }
 
+/// What get_actual_variable_endpoint's index scan does in the models (`end_probe`).
+#[derive(Debug, Default, PartialEq, Eq)]
+pub struct EndProbe {
+    /// Index tuples read (idx_tup_read): those not LP_DEAD from the end up to where it stops.
+    pub read: u64,
+    /// It stopped at a tuple visible to SnapshotNonVacuumable (anything not dead to everyone).
+    pub found: bool,
+    /// That tuple's page isn't all-visible: a heap fetch (idx_tup_fetch).
+    pub fetched: bool,
+    /// More than VISITED_PAGES_LIMIT heap pages held only dead tuples: it gave up, and the
+    /// planner keeps the histogram's end.
+    pub gave_up: bool,
+}
+
+/// get_actual_variable_endpoint's walk of btree `index` of table `t` over model keys
+/// [lo, hi) (None: unbounded), from the end with `rev`, in the heap's and the btree's
+/// models: each index tuple not LP_DEAD is read; a page all-visible ends it with no heap
+/// fetch; else the tuple's HOT chain is fetched, and ends it unless dead to everyone. The
+/// dead ones' heap pages are counted, and past VISITED_PAGES_LIMIT (100) it gives up. As
+/// any index scan, it marks LP_DEAD the entries whose every TID it found dead
+/// (kill_prior_tuple, `_bt_killitems`): each is noted as the next TID is read, so not the
+/// last one read when it gives up (not with `mark` false: a planner re-deriving a plan's
+/// estimates, PostgreSQL's having probed once). None: not modelled.
+pub fn end_probe(t: &Table, index: u32, lo: Option<&[u8]>, hi: Option<&[u8]>, rev: bool, mark: bool, ctx: &ExecCtx) -> Option<EndProbe> {
+    const VISITED_PAGES_LIMIT: u32 = 100;
+    if is_estimated(t.oid, &ctx.sess.db) {
+        return None;
+    }
+    heap_blocks(t, ctx).ok().flatten()?;
+    let db = &ctx.sess.db;
+    let xids = db.xids();
+    let v = vis_of(xids, t, ctx);
+    let walk = |heap: &Heap, bt: &Btree| -> (EndProbe, Vec<(u32, usize)>) {
+        let mut p = EndProbe::default();
+        let mut marks: Vec<(u32, usize)> = Vec::new();
+        let (mut visited, mut last) = (0u32, None);
+        bt.end_walk(lo, hi, rev, &mut |blk, i, tid, entry_last| {
+            p.read += 1;
+            let dead = !heap.page_all_visible(tid.0) && heap.chain_dead(tid, &v);
+            if !dead {
+                p.found = true;
+                p.fetched = !heap.page_all_visible(tid.0);
+                return true;
+            }
+            if last != Some(tid.0) {
+                visited += 1;
+                last = Some(tid.0);
+            }
+            if visited > VISITED_PAGES_LIMIT {
+                p.gave_up = true;
+                return true;
+            }
+            // (Every TID of the entry read so far was dead: a live one ended the walk.)
+            if entry_last {
+                marks.push((blk, i));
+            }
+            false
+        });
+        (p, marks)
+    };
+    let (p, marks) = {
+        let rf = db.relfiles.of(t.oid).read();
+        walk(rf.heaps.get(&t.oid)?, rf.btrees.get(&index)?)
+    };
+    // (Marked again under the write lock: the entries may have moved meanwhile; the counts
+    // are the first walk's. While someone holds it, nothing is marked, as _bt_killitems
+    // marks only what it can.)
+    if mark
+        && !marks.is_empty()
+        && let Some(mut rf) = db.relfiles.of(t.oid).try_write()
+    {
+        let rf = &mut *rf;
+        if let (Some(heap), Some(bt)) = (rf.heaps.get(&t.oid), rf.btrees.get(&index)) {
+            let (_, marks) = walk(heap, bt);
+            if let Some(bt) = rf.btrees.get_mut(&index) {
+                bt.set_dead(&marks);
+            }
+        }
+    }
+    Some(p)
+}
+
 /// The heap TIDs of stored rows (data key, bytes) as a scan reads them: the TID each
 /// version was written at (what its ctid shows), else (a row stored before its heap was
 /// laid out afresh) where the model has it. None when the table's heap isn't modelled.

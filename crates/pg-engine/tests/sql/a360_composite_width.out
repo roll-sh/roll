@@ -1,0 +1,142 @@
+> CREATE TYPE a360_cw_pair AS (a int, b numeric)
+-- CREATE TYPE
+
+> CREATE TYPE a360_cw_wide AS (a int, t text)
+-- CREATE TYPE
+
+> CREATE TABLE a360_cw_c (id int, p a360_cw_pair, n numeric(10,2), v varchar(8)) WITH (autovacuum_enabled = off)
+-- CREATE TABLE
+
+> INSERT INTO a360_cw_c SELECT g, ROW(g % 50, g % 7)::a360_cw_pair, g % 7, 'v' || g % 9 FROM generate_series(1, 2000) g
+-- INSERT 0 2000
+
+> CREATE TABLE a360_cw_n (id int, p a360_cw_pair) WITH (autovacuum_enabled = off)
+-- CREATE TABLE
+
+> INSERT INTO a360_cw_n SELECT g, ROW(CASE WHEN g % 3 = 0 THEN NULL ELSE g END, g)::a360_cw_pair FROM generate_series(1, 1000) g
+-- INSERT 0 1000
+
+> CREATE TABLE a360_cw_w (k smallint, w a360_cw_wide) WITH (autovacuum_enabled = off)
+-- CREATE TABLE
+
+> INSERT INTO a360_cw_w SELECT g, ROW(g, repeat('x', 100 + g % 60))::a360_cw_wide FROM generate_series(1, 500) g
+-- INSERT 0 500
+
+> CREATE TABLE a360_cw_f (k smallint, w a360_cw_wide) WITH (autovacuum_enabled = off)
+-- CREATE TABLE
+
+> INSERT INTO a360_cw_f SELECT g, ROW(g, repeat('y', 132))::a360_cw_wide FROM generate_series(1, 2000) g
+-- INSERT 0 2000
+
+> CREATE TABLE a360_cw_a (id int, ps a360_cw_pair[]) WITH (autovacuum_enabled = off)
+-- CREATE TABLE
+
+> INSERT INTO a360_cw_a SELECT g, ARRAY[ROW(g, 1)::a360_cw_pair, ROW(g, 22)::a360_cw_pair] FROM generate_series(1, 1000) g
+-- INSERT 0 1000
+
+> ANALYZE a360_cw_c
+-- ANALYZE
+
+> ANALYZE a360_cw_n
+-- ANALYZE
+
+> ANALYZE a360_cw_w
+-- ANALYZE
+
+> ANALYZE a360_cw_f
+-- ANALYZE
+
+> ANALYZE a360_cw_a
+-- ANALYZE
+
+> SELECT tablename, attname, avg_width FROM pg_stats WHERE tablename LIKE 'a360_cw_%' ORDER BY tablename, attname
+tablename:name | attname:name | avg_width:int4
+a360_cw_a | id | 4
+a360_cw_a | ps | 101
+a360_cw_c | id | 4
+a360_cw_c | n | 4
+a360_cw_c | p | 29
+a360_cw_c | v | 3
+a360_cw_f | k | 2
+a360_cw_f | w | 164
+a360_cw_n | id | 4
+a360_cw_n | p | 28
+a360_cw_w | k | 2
+a360_cw_w | w | 159
+-- SELECT 12
+
+> SELECT relname, relpages, reltuples FROM pg_class WHERE relname LIKE 'a360_cw_%' AND relkind = 'r' ORDER BY relname
+relname:name | relpages:int4 | reltuples:float4
+a360_cw_a | 18 | 1000
+a360_cw_c | 19 | 2000
+a360_cw_f | 50 | 2000
+a360_cw_n | 9 | 1000
+a360_cw_w | 13 | 500
+-- SELECT 5
+
+> SELECT pg_column_size(p) AS p, pg_column_size(n) AS n FROM a360_cw_c WHERE id IN (7, 8) ORDER BY id
+p:int4 | n:int4
+28 | 3
+30 | 5
+-- SELECT 2
+
+> SELECT id, pg_column_size(p) FROM a360_cw_n WHERE id IN (2, 3) ORDER BY id
+id:int4 | pg_column_size:int4
+2 | 30
+3 | 26
+-- SELECT 2
+
+> SELECT k, pg_column_size(w) FROM a360_cw_w WHERE k IN (1, 30) ORDER BY k
+k:int2 | pg_column_size:int4
+1 | 127
+30 | 162
+-- SELECT 2
+
+> SELECT pg_column_size(ps) FROM a360_cw_a WHERE id = 5
+pg_column_size:int4
+101
+-- SELECT 1
+
+> SELECT pg_relation_size('a360_cw_c') / 8192 AS c, pg_relation_size('a360_cw_w') / 8192 AS w, pg_relation_size('a360_cw_f') / 8192 AS f, pg_relation_size('a360_cw_a') / 8192 AS a
+c:int8 | w:int8 | f:int8 | a:int8
+19 | 13 | 50 | 18
+-- SELECT 1
+
+> SELECT k, pg_column_size(w) FROM a360_cw_f WHERE k = 1
+k:int2 | pg_column_size:int4
+1 | 164
+-- SELECT 1
+
+> EXPLAIN SELECT * FROM a360_cw_c
+QUERY PLAN:text
+Seq Scan on a360_cw_c  (cost=0.00..39.00 rows=2000 width=40)
+-- EXPLAIN
+
+> EXPLAIN SELECT p FROM a360_cw_c ORDER BY p
+QUERY PLAN:text
+Sort  (cost=148.66..153.66 rows=2000 width=29)
+  Sort Key: p
+  ->  Seq Scan on a360_cw_c  (cost=0.00..39.00 rows=2000 width=29)
+-- EXPLAIN
+
+> EXPLAIN SELECT * FROM a360_cw_w
+QUERY PLAN:text
+Seq Scan on a360_cw_w  (cost=0.00..18.00 rows=500 width=161)
+-- EXPLAIN
+
+> EXPLAIN SELECT * FROM a360_cw_f
+QUERY PLAN:text
+Seq Scan on a360_cw_f  (cost=0.00..70.00 rows=2000 width=166)
+-- EXPLAIN
+
+> EXPLAIN SELECT * FROM a360_cw_a
+QUERY PLAN:text
+Seq Scan on a360_cw_a  (cost=0.00..28.00 rows=1000 width=105)
+-- EXPLAIN
+
+> DROP TABLE a360_cw_c, a360_cw_n, a360_cw_w, a360_cw_f, a360_cw_a
+-- DROP TABLE
+
+> DROP TYPE a360_cw_pair, a360_cw_wide
+-- DROP TYPE
+

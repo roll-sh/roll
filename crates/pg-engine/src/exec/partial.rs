@@ -784,6 +784,30 @@ pub struct Partials<'a> {
     /// `batch_run`'s: groups by their key packed in a word (`packed_run`), and its scratch.
     pidx: hashbrown::HashMap<u64, u32, super::fasthash::FastState>,
     run: RunScratch,
+    /// `repeat`: a words spec whose rows' states are counts of no column but its keys' (or
+    /// none), keyed by columns and constants alone, not read in the hash table's order
+    /// (`Spec::seq`: a row of a group already made still grows the modelled table at its
+    /// threshold, simplehash's insert): a row of the same values as the last one taken goes
+    /// into the same group with the same counts (`repeat_last`).
+    repeatable: bool,
+    /// The bytes the last row taken was decoded from (`note_span`; empty: none), while it
+    /// is the last row taken: cleared by `take`, and by a row the part didn't take.
+    wspan: Vec<u8>,
+    /// Rows `repeat_last` took in this part (added to `ROWS_REPEATED` by `take`).
+    repeated: u64,
+}
+
+/// Rows a part took again undecoded (`Partials::repeat_last`; tests: that the path runs).
+pub static ROWS_REPEATED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+impl Drop for Partials<'_> {
+    /// (Rows taken again in a part `take` never took, a worker's that stopped early, counted
+    /// all the same: `ROWS_REPEATED` counts every one, whatever ends the part.)
+    fn drop(&mut self) {
+        if self.repeated > 0 {
+            ROWS_REPEATED.fetch_add(self.repeated, std::sync::atomic::Ordering::Relaxed);
+        }
+    }
 }
 
 /// A group `batch_run` makes when it commits (numbered after the part's, in order).
@@ -934,7 +958,57 @@ impl<'a> Partials<'a> {
             bkey: Vec::new(),
             pidx: Default::default(),
             run: Default::default(),
+            repeatable: spec.words.as_ref().is_some_and(|l| l.states.iter().all(|s| matches!(s, WordState::Count)))
+                && !spec.seq
+                && spec.keys.iter().all(|k| matches!(k, K::Col(_) | K::Const(_)))
+                && spec.aggs.iter().all(|(a, _, _)| match a {
+                    None => true,
+                    Some(K::Col(c)) => spec.keys.iter().any(|k| matches!(k, K::Col(x) if x == c)),
+                    _ => false,
+                }),
+            wspan: Vec::new(),
+            repeated: 0,
         }
+    }
+
+    /// Whether a row decoded from `bytes` is the last row taken again (`repeat_last`): the
+    /// spec is `repeatable` and `bytes` begin with the bytes that row was decoded from
+    /// (`note_span`). The caller's decoding is prefix-free, so such a row has the same
+    /// values (equal bytes, the same values; unequal bytes may still be equal values, which
+    /// `row` groups as ever).
+    #[inline]
+    pub fn repeats(&self, bytes: &[u8]) -> bool {
+        self.repeatable && !self.wspan.is_empty() && bytes.starts_with(&self.wspan)
+    }
+
+    /// After `row` took a row (true), the bytes it was decoded from: a row decoded from
+    /// bytes beginning with them is the same row (`repeats`). After a row it didn't take:
+    /// none.
+    #[inline]
+    pub fn note_span(&mut self, taken: bool, span: &[u8]) {
+        self.wspan.clear();
+        if taken && self.repeatable && self.spec.words.is_some() {
+            self.wspan.extend_from_slice(span);
+        }
+    }
+
+    /// The last row taken (`row_words`'s) taken again (`repeats` said so): its group and,
+    /// per count, whether it counted (`vals`), as `add_words` would find them for the same
+    /// values; no key made, no hash. False (nothing changed): no such row.
+    pub fn repeat_last(&mut self) -> bool {
+        let (Some(l), Some(g)) = (self.spec.words.as_deref(), self.wlast) else { return false };
+        let (stride, nk) = (l.stride, self.wkey.len());
+        let Some(w) = self.words.get_mut(g * stride + nk..(g + 1) * stride) else { return false };
+        debug_assert!(self.repeatable && !self.spec.seq && l.states.iter().all(|s| matches!(s, WordState::Count)));
+        // (A count's word per aggregate, in order: `WordState::Count`'s width is 1.)
+        for (w, v) in w.iter_mut().zip(&self.vals) {
+            if v.is_some() {
+                *w += 1;
+            }
+        }
+        self.rows += 1;
+        self.repeated += 1;
+        true
     }
 
     /// `row` for a `fast` spec: Some(()) when it took the row, None when the general path
@@ -1000,6 +1074,8 @@ impl<'a> Partials<'a> {
     /// A row that passed the filter: aggregated (true), or left for the serial path
     /// (false; the caller ends the part first: `take`). Its columns are read in place.
     pub fn row<R: Cols + ?Sized>(&mut self, row: &R) -> bool {
+        // (Whatever it takes, its row is the last one: `note_span` names its bytes.)
+        self.wspan.clear();
         if self.spec.words.is_some() {
             return self.row_words(row);
         }
@@ -1346,6 +1422,7 @@ impl<'a> Partials<'a> {
         r: usize,
     ) -> bool {
         use super::vector::AggArg;
+        self.wspan.clear();
         self.vals.clear();
         for (i, (arg, (_, skip, _))) in plan.args.iter().zip(&self.spec.aggs).enumerate() {
             let v = match arg {
@@ -1508,6 +1585,7 @@ impl<'a> Partials<'a> {
         use super::vector::AggArg;
         // (Within this, a batch's sums and their sum with a state stay inside an i128.)
         const SUM_LIMIT: u128 = 1 << 120;
+        self.wspan.clear();
         // (1. Every aggregate takes its rows' numbers.)
         for (i, (arg, (_, skip, p))) in plan.args.iter().zip(&self.spec.aggs).enumerate() {
             match (arg, p) {
@@ -2042,6 +2120,11 @@ impl<'a> Partials<'a> {
 
     /// The part so far (the next one starts empty).
     pub fn take(&mut self) -> Option<Part> {
+        // (The last row's group goes with the part.)
+        self.wspan.clear();
+        if self.repeated > 0 {
+            ROWS_REPEATED.fetch_add(std::mem::take(&mut self.repeated), std::sync::atomic::Ordering::Relaxed);
+        }
         if self.nread == 0 && self.rows == 0 {
             return None;
         }

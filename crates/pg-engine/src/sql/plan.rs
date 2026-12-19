@@ -238,6 +238,21 @@ pub struct ScanPlan {
     /// (`sql::paths` `apply`), EXPLAIN's for the scan node; None when no path was costed.
     /// Then the rows the path is expected to return (0: not costed).
     pub est: ScanEst,
+    /// The columns' actual ends the planner read planning it (`ProbedEnds`).
+    pub probed: ProbedEnds,
+}
+
+/// The columns' actual ends (get_actual_variable_range) the planner read when it planned a
+/// scan: a planner re-deriving the scan's estimates (EXPLAIN's) takes them, as PostgreSQL
+/// prints the estimates of its one planning (a probe again could find another end: an earlier
+/// probe's LP_DEAD marks, a walk given up). Not part of its Debug text.
+#[derive(Clone, Default)]
+pub struct ProbedEnds(pub Option<Arc<std::collections::HashMap<(u32, usize, bool), Option<crate::types::Value>>>>);
+
+impl std::fmt::Debug for ProbedEnds {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("_")
+    }
 }
 
 /// `ScanPlan::est`. Not part of its Debug text.

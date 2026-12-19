@@ -2109,12 +2109,20 @@ impl Session {
                 b.arm_limit = crate::sql::paths::cursor_limit(f).map(|(c, o)| (1, c, o));
             }
             let _serial = crate::scoped::set(&crate::sql::paths::parallel::SERIAL, cursor, "parallel::SERIAL");
-            if keep_unplanned {
+            // (Only prepared: a STABLE function the planner would run for an estimate
+            // waits for the planning of an execution, as the PL/pgSQL calls it folds do.)
+            ctx.defer_estimates(defer_procs);
+            let bound = if keep_unplanned {
                 b.keep_site = true;
                 litplan::analyzed_bound(b.analyze_statement(stmt)?, ctx)
             } else {
                 b.bind_statement(stmt).map(|bq| (bq, None))
-            }
+            };
+            let waited = ctx.defer_estimates(false);
+            bound.map(|(mut bq, u)| {
+                bq.procs.deferred |= waited;
+                (bq, u)
+            })
         })?;
         // (An analysis only, its calls left for planning: the values still valid go with it
         // to the planning that follows.)

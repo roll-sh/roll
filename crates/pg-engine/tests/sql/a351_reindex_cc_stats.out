@@ -1,0 +1,81 @@
+> CREATE TABLE a351rs (id int, v int)
+-- CREATE TABLE
+
+> INSERT INTO a351rs SELECT g, g % 50 FROM generate_series(1, 1000) g
+-- INSERT 0 1000
+
+> CREATE INDEX a351rs_v ON a351rs (v)
+-- CREATE INDEX
+
+> CREATE INDEX a351rs_e ON a351rs ((v + 1))
+-- CREATE INDEX
+
+> ALTER INDEX a351rs_e ALTER COLUMN 1 SET STATISTICS 50
+-- ALTER INDEX
+
+> VACUUM ANALYZE a351rs
+-- VACUUM
+
+> SET enable_seqscan = off
+-- SET
+
+> SET enable_bitmapscan = off
+-- SET
+
+> SELECT count(*) FROM a351rs WHERE v = 5
+count:int8
+20
+-- SELECT 1
+
+> SELECT count(*) FROM a351rs WHERE v = 7
+count:int8
+20
+-- SELECT 1
+
+> SELECT count(*) FROM a351rs WHERE v + 1 = 8
+count:int8
+20
+-- SELECT 1
+
+> RESET enable_seqscan
+-- RESET
+
+> RESET enable_bitmapscan
+-- RESET
+
+> SELECT pg_stat_force_next_flush()
+pg_stat_force_next_flush:void
+
+-- SELECT 1
+
+> SELECT indexrelname, idx_scan, idx_tup_read, idx_tup_fetch, last_idx_scan IS NOT NULL AS scanned FROM pg_stat_user_indexes WHERE relname = 'a351rs' ORDER BY 1
+indexrelname:name | idx_scan:int8 | idx_tup_read:int8 | idx_tup_fetch:int8 | scanned:bool
+a351rs_e | 1 | 20 | 20 | t
+a351rs_v | 2 | 40 | 0 | t
+-- SELECT 2
+
+> REINDEX INDEX CONCURRENTLY a351rs_v
+-- REINDEX
+
+> REINDEX TABLE CONCURRENTLY a351rs
+-- REINDEX
+
+> SELECT pg_stat_force_next_flush()
+pg_stat_force_next_flush:void
+
+-- SELECT 1
+
+> SELECT indexrelname, idx_scan, idx_tup_read, idx_tup_fetch, last_idx_scan IS NOT NULL AS scanned FROM pg_stat_user_indexes WHERE relname = 'a351rs' ORDER BY 1
+indexrelname:name | idx_scan:int8 | idx_tup_read:int8 | idx_tup_fetch:int8 | scanned:bool
+a351rs_e | 1 | 20 | 20 | t
+a351rs_v | 2 | 40 | 0 | t
+-- SELECT 2
+
+> SELECT attnum, attstattarget FROM pg_attribute WHERE attrelid = 'a351rs_e'::regclass ORDER BY 1
+attnum:int2 | attstattarget:int2
+1 | 50
+-- SELECT 1
+
+> DROP TABLE a351rs
+-- DROP TABLE
+

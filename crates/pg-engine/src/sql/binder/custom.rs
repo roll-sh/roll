@@ -213,7 +213,7 @@ impl Analyzed {
         // (The scan's path is chosen again from the kept relation: the binder's index choice
         // in the placed scan would go unread.)
         let placed = self.placed(site, &Subst { vals, ctx }, false).ok()?;
-        let plan = Arc::new(scan_swapped(&kept.plan, |old| choice.rechoose(old, placed, ctx))?);
+        let plan = Arc::new(scan_swapped(&kept.plan, |old| choice.rechoose(old, placed, false, ctx))?);
         // (Still costed by its scan's path alone, no Gather over it: the cost and the Gathers
         // the custom plan's costing (`Session::plan_cost`) would find for it.)
         let total = crate::sql::paths::planned_total(&plan, ctx, true)?;

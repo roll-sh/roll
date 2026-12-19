@@ -592,6 +592,49 @@ fn bounds_run(b: &IndexBounds) -> bool {
         || b.skip.as_ref().is_some_and(|sk| bounds_run(&sk.bounds))
 }
 
+/// A scan's keys that run something (`key_runs`) evaluated once, as PostgreSQL evaluates a
+/// run-time key once as its scan begins (ExecIndexEvalRuntimeKeys): the bounds with their values
+/// in place, and each key with its value, for the conditions the scan checks on its rows (which
+/// would run the key again on each). (`any` and a skip scan's keys as they were.) A key's error
+/// is the scan's as it begins, as PostgreSQL's run-time keys' is.
+fn bind_running(b: &IndexBounds, ctx: &ExecCtx) -> Result<(IndexBounds, Vec<(Expr, Expr)>)> {
+    let mut out = b.clone();
+    let mut done: Vec<(Expr, Expr)> = Vec::new();
+    let mut fix = |e: &mut Expr| -> Result<()> {
+        if !key_runs(e) {
+            return Ok(());
+        }
+        let v = match done.iter().find(|(k, _)| k.same_as(e)) {
+            Some((_, v)) => v.clone(),
+            None => {
+                let v = Expr::Const(eval(e, &[], ctx)?, e.ty());
+                done.push((e.clone(), v.clone()));
+                v
+            }
+        };
+        *e = v;
+        Ok(())
+    };
+    for e in &mut out.eq {
+        fix(e)?;
+    }
+    if let Some((e, _)) = &mut out.lower {
+        fix(e)?;
+    }
+    if let Some((e, _)) = &mut out.upper {
+        fix(e)?;
+    }
+    Ok((out, done))
+}
+
+/// `e` with each of `keys` (`bind_running`'s) in place as its value.
+fn with_values(e: &Expr, keys: &[(Expr, Expr)]) -> Expr {
+    e.clone().rewrite(&mut |x| match keys.iter().find(|(k, _)| k.same_as(&x)) {
+        Some((_, v)) => v.clone(),
+        None => x,
+    })
+}
+
 /// Whether one of a bitmap's index scans has a key that runs something (`key_runs`).
 fn bitmap_runs(q: &BitmapQual) -> bool {
     match q {
@@ -812,6 +855,7 @@ pub fn open_scan(s: &ScanPlan, shared: Option<&Arc<crate::sql::plan::Plan>>, nee
             fetch_calls: 0,
             dscan: None,
             fmask: None,
+            plain: None,
             #[cfg(debug_assertions)]
             kept_cols: None,
             erow: Vec::new(),
@@ -931,6 +975,7 @@ pub fn open_scan(s: &ScanPlan, shared: Option<&Arc<crate::sql::plan::Plan>>, nee
             fetch_calls: 0,
             dscan: None,
             fmask: None,
+            plain: None,
             #[cfg(debug_assertions)]
             kept_cols: None,
             erow: Vec::new(),
@@ -1038,6 +1083,7 @@ pub fn open_scan(s: &ScanPlan, shared: Option<&Arc<crate::sql::plan::Plan>>, nee
             fetch_calls: 0,
             dscan: None,
             fmask: None,
+            plain: None,
             #[cfg(debug_assertions)]
             kept_cols: None,
             erow: Vec::new(),
@@ -1223,6 +1269,7 @@ fn open_scan_as(
         fetch_calls: 0,
         dscan: None,
         fmask: None,
+        plain: None,
         #[cfg(debug_assertions)]
         kept_cols: None,
         erow: Vec::new(),
@@ -1341,7 +1388,7 @@ fn conjuncts(f: &Expr) -> Vec<&Expr> {
 fn implied_conjuncts(s: &ScanPlan) -> Option<Vec<bool>> {
     use crate::catalog::IndexKey;
     use crate::types::DataType as T;
-    let (Some(f), Some((ix, b)), Access::Index { quals, only: false, .. }) = (&s.filter, &s.index, &s.access) else {
+    let (Some(f), Some((ix, b)), Access::Index { quals, .. }) = (&s.filter, &s.index, &s.access) else {
         return None;
     };
     if ix.method != "btree"
@@ -1736,9 +1783,9 @@ pub fn column_ends_by_rows_for_test() -> usize {
 /// get_actual_variable_range for one end of column `col`: its least (`min`) or greatest
 /// non-NULL value among the rows the snapshot sees (None: none), read from the end of a
 /// btree index on it when one serves, as PostgreSQL reads only the end it was asked for.
-pub fn column_end(t: &Table, col: usize, min: bool, ctx: &ExecCtx) -> Result<Option<Value>> {
+pub fn column_end(t: &Table, col: usize, min: bool, count: bool, ctx: &ExecCtx) -> Result<Option<Value>> {
     crate::sql::literals::note_read(|| crate::sql::literals::SizeRead::Data);
-    if let Some(r) = column_end_by_index(t, col, min, ctx)? {
+    if let Some(r) = column_end_by_index(t, col, min, count, ctx)? {
         return Ok(r);
     }
     ENDS_BY_ROWS.with(|n| n.set(n.get() + 1));
@@ -1772,7 +1819,8 @@ pub fn column_end(t: &Table, col: usize, min: bool, ctx: &ExecCtx) -> Result<Opt
 /// PostgreSQL's, its key without trailing spaces (index key format 4: the indexes keyed
 /// before it, `Catalog::bpchar_legacy_keys`, are INVALID until rebuilt, and no INVALID index
 /// is read here). None (outer) when no index serves.
-fn column_end_by_index(t: &Table, col: usize, min: bool, ctx: &ExecCtx) -> Result<Option<Option<Value>>> {
+/// `count`: pg_stat counts the probe (not for a planner re-deriving a plan's estimates).
+fn column_end_by_index(t: &Table, col: usize, min: bool, count: bool, ctx: &ExecCtx) -> Result<Option<Option<Value>>> {
     use crate::types::DataType as T;
     let Some(c) = t.columns.get(col) else {
         return Ok(None);
@@ -1831,44 +1879,113 @@ fn column_end_by_index(t: &Table, col: usize, min: bool, ctx: &ExecCtx) -> Resul
         let Some(row) = row else { return Ok(None) };
         Ok(decode_table_row(t, &row)?.into_iter().nth(col).filter(|v| !v.is_null()))
     };
-    // The first entry in the direction of the end asked for that isn't a NULL's.
+    // The first entry in the direction of the end asked for that isn't a NULL's (18.6's
+    // probe has an IS NOT NULL key: NULLs' entries aren't read). [from, to): every entry
+    // that isn't a NULL's (they sort before or after every other).
     let rev = min == first.desc;
-    // (From a kept hot range: that one entry, of the entries that aren't a NULL's (they sort
-    // before or after every NULL's); a scan of the range would copy every entry of it.)
+    let (from, to) = if null_byte == 0x00 {
+        ([&prefix[..], &[0x01]].concat(), end.clone())
+    } else {
+        (prefix.clone(), [&prefix[..], &[0xFF]].concat())
+    };
+    // (get_actual_variable_range's index scan as pg_stat counts it. Where the table is
+    // modelled, the walk 18.6's makes (`sizing::end_probe`): the index tuples it reads past
+    // dead ones not marked LP_DEAD, a heap fetch for the one it stops at where that page
+    // isn't all-visible, and its giving up after 100 heap pages of dead ones, the planner
+    // then keeping the histogram's end. Past the model: a scan, its entry, and a fetch where
+    // the row's page isn't all-visible. With no entry but NULLs' the scan alone: `_bt_first`
+    // counts it as it begins.)
+    let probe = crate::exec::sizing::end_probe(
+        t,
+        ix.oid,
+        (null_byte == 0x00).then_some(&[0x01u8][..]),
+        (null_byte != 0x00).then_some(&[0xFFu8][..]),
+        rev,
+        count,
+        ctx,
+    );
+    if let Some(p) = &probe
+        && count
     {
-        let mut from = prefix.clone();
-        let mut to = end.clone();
-        if null_byte == 0x00 {
-            from.push(0x01);
-        } else {
-            to = prefix.clone();
-            to.push(0xFF);
+        // (The descent's blocks are read even when no tuple comes back: `_bt_first`.)
+        crate::exec::pgstat::count_index_scan(ctx, ix.oid);
+        crate::exec::pgstat::count_blocks(ctx, ix.oid, 1);
+        if p.read > 0 {
+            crate::exec::pgstat::count_returned(ctx, ix.oid, p.read as i64);
         }
+        if p.fetched {
+            crate::exec::pgstat::count_fetched(ctx, ix.oid, 1);
+        }
+    }
+    if probe.as_ref().is_some_and(|p| p.gave_up) {
+        return Ok(Some(None));
+    }
+    let counted = |dkey: &[u8]| {
+        if probe.is_some() || !count {
+            return;
+        }
+        crate::exec::pgstat::count_index_scan(ctx, ix.oid);
+        crate::exec::pgstat::count_returned(ctx, ix.oid, 1);
+        crate::exec::pgstat::count_blocks(ctx, ix.oid, 1);
+        let all_visible = match crate::exec::sizing::row_locations(t, &[dkey.to_vec()], ctx) {
+            Some(l) => l.into_iter().next().flatten().is_some_and(|(_, v)| v),
+            None => crate::exec::sizing::estimated_all_visible(t.oid, &ctx.sess.db),
+        };
+        if !all_visible {
+            crate::exec::pgstat::count_fetched(ctx, ix.oid, 1);
+        }
+    };
+    let none = || {
+        if probe.is_none() && count {
+            crate::exec::pgstat::count_index_scan(ctx, ix.oid);
+        }
+    };
+    // (From a kept hot range: that one entry; a scan of the range would copy every entry of it.)
+    {
         let found = match snap.as_deref() {
             Some(s) => ctx.txn.borrow().end_snap(&from, &to, s, rev),
             None => ctx.txn.borrow().end_now(&from, &to, rev),
         };
         match found {
-            Some(Some((_, dkey))) => return Ok(value(&dkey)?.map(Some)),
-            Some(None) => return Ok(Some(None)),
+            Some(Some((_, dkey))) => {
+                counted(&dkey);
+                return Ok(value(&dkey)?.map(Some));
+            }
+            Some(None) => {
+                none();
+                return Ok(Some(None));
+            }
             None => {}
         }
     }
-    let txn = ctx.txn.borrow();
-    let entries: Box<dyn Iterator<Item = Result<(Vec<u8>, bytes::Bytes)>>> = match (rev, snap.as_deref()) {
-        (true, s) => Box::new(txn.scan_rev(&prefix, &end, s)),
-        (false, Some(s)) => Box::new(txn.scan_snap(&prefix, &end, s)),
-        (false, None) => Box::new(txn.scan(&prefix, &end)),
-    };
-    for e in entries {
-        let (k, dkey) = e?;
-        if k.get(prefix.len()) == Some(&null_byte) {
-            continue;
+    let dkey = {
+        let txn = ctx.txn.borrow();
+        let entries: Box<dyn Iterator<Item = Result<(Vec<u8>, bytes::Bytes)>>> = match (rev, snap.as_deref()) {
+            (true, s) => Box::new(txn.scan_rev(&prefix, &end, s)),
+            (false, Some(s)) => Box::new(txn.scan_snap(&prefix, &end, s)),
+            (false, None) => Box::new(txn.scan(&prefix, &end)),
+        };
+        let mut found = None;
+        for e in entries {
+            let (k, dkey) = e?;
+            if k.get(prefix.len()) != Some(&null_byte) {
+                found = Some(dkey);
+                break;
+            }
         }
-        // (None: not the entry's row as expected, every row is read instead.)
-        return Ok(value(&dkey)?.map(Some));
+        found
+    };
+    match dkey {
+        Some(dkey) => {
+            counted(&dkey);
+            // (None: not the entry's row as expected, every row is read instead.)
+            Ok(value(&dkey)?.map(Some))
+        }
+        None => {
+            none();
+            Ok(Some(None))
+        }
     }
-    Ok(Some(None))
 }
 
 /// Rows of an index scan in the order of the made operator classes of its columns.
@@ -2063,6 +2180,20 @@ fn bitmap_keys(t: &Arc<Table>, q: &BitmapQual, cols: Option<&[bool]>, kept: &mut
             bounds,
             ..
         } => {
+            // (Keys that run something: run once as the index scan begins, the rows checked with
+            // their values, `bind_running`.)
+            let (bound, bound_quals);
+            let (bounds, quals) = if bounds_run(bounds) {
+                let (b, keys) = bind_running(bounds, ctx)?;
+                bound = b;
+                bound_quals = quals
+                    .iter()
+                    .map(|q| crate::sql::plan::IndexQual { expr: with_values(&q.expr, &keys), orig: with_values(&q.orig, &keys), ..q.clone() })
+                    .collect::<Vec<_>>();
+                (&bound, &bound_quals[..])
+            } else {
+                (&**bounds, &quals[..])
+            };
             let ranges = ranges(t, index, bounds, ctx)?;
             if index.id != 0 && !locked_at_init(index) && predicate_locked(t, ctx) {
                 ssi_bitmap_index(t, index, bounds, quals, &ranges, ctx)?;
@@ -2735,6 +2866,7 @@ fn dense_bitmap_scan(
         fetch_calls: 0,
         dscan: None,
         fmask: None,
+        plain: None,
         #[cfg(debug_assertions)]
         kept_cols: None,
         erow: Vec::new(),
@@ -3346,6 +3478,9 @@ struct ScanNode {
     dscan: Option<Box<TxnScan>>,
     /// `fetch_mask`, once worked out.
     fmask: Option<Option<Arc<[bool]>>>,
+    /// Whether `next` makes this scan's rows itself, without `emit` (`plain_rows`), once
+    /// worked out.
+    plain: Option<bool>,
     /// The columns its bitmap's kept rows were made of at least (`run_bitmap`, `recheck_cols`):
     /// the debug build checks, as it hands the first of them out, that every column the scan
     /// reads then is one of them.
@@ -3409,6 +3544,10 @@ struct ScanNode {
 /// Index scans rescanned in place (`ScanNode::rescan_index`), for tests.
 #[doc(hidden)]
 pub static INDEX_RESCANS: crate::counter::Counter = crate::counter::Counter::new();
+
+/// Rows a sequential scan passed over unmade for an OFFSET (`ScanNode::skip_rows`; tests).
+#[doc(hidden)]
+pub static SEQ_SKIPPED: crate::counter::Counter = crate::counter::Counter::new();
 
 /// Sequential scans that made their rows of the columns a projection above reads alone
 /// (`ScanNode::project_columns`; tests: that the path ran).
@@ -5413,6 +5552,11 @@ impl ScanNode {
     /// heap order those with their TID, the pages pruned up to the last one's when `prune`,
     /// else left to the caller: `run_blocks`), leaving the last one handed out. How many.
     fn pass_run(&mut self, ctx: &ExecCtx, prune: bool) -> usize {
+        self.pass_run_upto(ctx, prune, usize::MAX)
+    }
+
+    /// `pass_run` of `max` rows at most (an OFFSET's: `skip_rows`).
+    fn pass_run_upto(&mut self, ctx: &ExecCtx, prune: bool, max: usize) -> usize {
         self.run_blocks.clear();
         if !self.held || self.one.is_some() || self.only.is_some() || self.sample.is_some() {
             return 0;
@@ -5422,7 +5566,7 @@ impl ScanNode {
             return 0;
         }
         let (mut n, mut block) = (0, None);
-        while self.rb.remaining() > 1 {
+        while self.rb.remaining() > 1 && n < max {
             if in_order {
                 match stored_tid(self.rb.get(self.rb.pos() + 1).1) {
                     Some((b, _)) => block = Some(b),
@@ -5720,6 +5864,21 @@ const EST_WINDOW_GROUPS: usize = 2048;
 const EST_PROBE_ROWS: usize = 4096;
 const EST_PROBE_EVERY: usize = 65_536;
 
+thread_local! {
+    /// `with_est_probe_every`'s rows on this thread (0: `EST_PROBE_EVERY`).
+    static EST_PROBE_EVERY_HERE: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// Run `f` with `ScanNode::est_displaced` on this thread opening a window of keys every `n`
+/// rows (tests: a table a tenth the size has as many windows as the big one, the later ones
+/// read by no other test; agent 352's review of agent 363's smaller fixtures). Read once a
+/// pass. `n` stays above `EST_PROBE_ROWS`: under it the windows would run back to back.
+#[doc(hidden)]
+pub fn with_est_probe_every<R>(n: usize, f: impl FnOnce() -> R) -> R {
+    let _g = crate::scoped::set(&EST_PROBE_EVERY_HERE, n, "scan::EST_PROBE_EVERY_HERE");
+    f()
+}
+
 /// A hash of the stored values of columns `cols` (ascending) of the stored row `bytes`, as
 /// they are encoded: equal for equal encodings (None: not a row read in place).
 fn stored_cols_hash(bytes: &[u8], cols: &[usize]) -> Option<u64> {
@@ -5790,6 +5949,10 @@ impl ScanNode {
         let mut seen: Vec<u64> = if probe.is_some() { vec![0; 1024] } else { Vec::new() };
         let mut distinct = 0usize;
         let (mut win, mut next_win, mut many_keys) = (0usize, 0usize, false);
+        let every = match EST_PROBE_EVERY_HERE.with(|c| c.get()) {
+            0 => EST_PROBE_EVERY,
+            n => n,
+        };
         let mut scan = txn.scan_snap(start, end, snap).raw();
         loop {
             ctx.check()?;
@@ -5818,7 +5981,7 @@ impl ScanNode {
                 if win == EST_PROBE_ROWS {
                     many_keys |= distinct > EST_WINDOW_GROUPS;
                     seen.fill(0);
-                    (win, next_win, distinct) = (0, next_win + EST_PROBE_EVERY, 0);
+                    (win, next_win, distinct) = (0, next_win + every, 0);
                 }
             }
             // (The batch's rows ranked a few hundred under one hold of the estimate's lock,
@@ -7346,6 +7509,20 @@ impl ScanNode {
     }
 }
 
+thread_local! {
+    /// `with_min_parallel_keys`'s count on this thread (0: `start_parallel_keys`'s `MIN_KEYS`).
+    static MIN_KEYS_HERE: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// Run `f` with the bitmap heap scans it starts on this thread fetching their rows in workers
+/// from `n` rows on (tests: a table a tenth the size, its bitmaps a tenth the rows, keeps the
+/// workers the big one's bitmaps had; agent 363's smaller fixtures). Read once a scan.
+#[doc(hidden)]
+pub fn with_min_parallel_keys<R>(n: usize, f: impl FnOnce() -> R) -> R {
+    let _g = crate::scoped::set(&MIN_KEYS_HERE, n, "scan::MIN_KEYS_HERE");
+    f()
+}
+
 impl ScanNode {
     /// A bitmap heap scan of a big table (its row keys collected, `bitmap_rows`) whose rows
     /// worker threads fetch, decode and filter: the keys cut into runs taken in order, so the
@@ -7359,9 +7536,13 @@ impl ScanNode {
         use super::parscan::{Decode, IndexChunk, ParScan};
         /// Fewer rows than this are fetched on this thread.
         const MIN_KEYS: usize = 4096;
+        let min_keys = match MIN_KEYS_HERE.with(|c| c.get()) {
+            0 => MIN_KEYS,
+            n => n,
+        };
         let begun = self.begin(ctx)?;
         let p = &self.plan;
-        if self.keys.as_ref().is_none_or(|k| k.len() < MIN_KEYS)
+        if self.keys.as_ref().is_none_or(|k| k.len() < min_keys)
             || self.only.is_some()
             || self.sample.is_some()
             || self.ios
@@ -8216,12 +8397,65 @@ impl Node for ScanNode {
         true
     }
 
+    /// (A scan `next` makes the rows of itself, `plain_rows`, reading them serially: a row
+    /// passed over is read from the batch and counted as `next` counts it, its pages pruned
+    /// as the scan passes them (`next_raw_ref`, `pass_run`), and never decoded: a batch's
+    /// rows at a step. The first row goes through `next`, which decides how the scan reads.)
+    fn skip_rows(&mut self, n: u64, ctx: &ExecCtx) -> Result<u64> {
+        let mut k = 0;
+        if n > 0 && !self.par_tried {
+            if self.next(ctx)?.is_none() {
+                return Ok(0);
+            }
+            k = 1;
+        }
+        let unmade = self.par.is_none() && self.plan.limit.is_none() && !self.point && self.plain_rows();
+        while k < n {
+            if !unmade {
+                if self.next(ctx)?.is_none() {
+                    break;
+                }
+                k += 1;
+                continue;
+            }
+            ctx.check()?;
+            if !self.next_raw_ref(ctx)? {
+                self.count_kill_reads(ctx);
+                break;
+            }
+            // (A row `next_raw` made, not the batch's: `next`'s way.)
+            if let Some((key, bytes)) = self.one.take() {
+                if self.emit(&key, &bytes, ctx)?.is_some() {
+                    k += 1;
+                }
+                continue;
+            }
+            self.count_row(ctx);
+            // (And the rows after it in the batch that it would hand out next, `pass_run`:
+            // their pages pruned as the scan passes them, counted together.)
+            let run = self.pass_run_upto(ctx, true, usize::try_from(n - k - 1).unwrap_or(usize::MAX));
+            self.count_rows(ctx, run as u32);
+            self.emitted += 1 + run;
+            k += 1 + run as u64;
+            SEQ_SKIPPED.fetch_add(1 + run as u64, std::sync::atomic::Ordering::Relaxed);
+        }
+        Ok(k)
+    }
+
     /// (A sequential scan: a projection whose every row is read asks its chunks for the
     /// columns, `Computed::whole` with `proj`, before it asks for rows made of them. One
     /// with a filter too: its chunks apply the filter, and `project_columns` would say no
     /// to it anyway.)
     fn chunks_for_whole(&self) -> bool {
         self.seq_plan()
+    }
+
+    /// (Its table's columns, when its rows are those: not with system columns or a key added,
+    /// an index-only scan's, or rows already narrowed.)
+    fn row_width(&self) -> Option<usize> {
+        let p = &self.plan;
+        (self.proj.is_none() && self.ios_cols.is_none() && !self.ios && !p.sys && !p.with_key && p.mark.is_none())
+            .then(|| p.table.columns.len())
     }
 
     /// (A btree or hash index scan `rescan_index` starts over, of a table `open_scan` would
@@ -8300,6 +8534,7 @@ impl Node for ScanNode {
             fetch_calls,
             dscan,
             fmask: _,
+            plain,
             #[cfg(debug_assertions)]
             kept_cols: _,
             erow,
@@ -8362,6 +8597,8 @@ impl Node for ScanNode {
         *probe = Probe::Not;
         // (Asked again by the projection above as it starts over.)
         *proj = None;
+        // (Decided again at the next execution's first row: the plan may be another, `adopt`.)
+        *plain = None;
         erb.clear();
         *spare = None;
         *fscan = None;
@@ -8505,6 +8742,22 @@ impl Node for ScanNode {
                 self.count_kill_reads(ctx);
                 return Ok(None);
             };
+            // (A sequential scan that does nothing to a row but count and make it,
+            // `plain_rows`: made here from the batch where it lies. `emit` has a row's every
+            // other case to pass first, and its caller moves the batch out and back for it:
+            // 400 instructions a row of the 1,569 `SELECT k FROM t` reads, an exact count.)
+            // (A scan decided not to be one passes on one byte's test: the DML and filtered
+            // scans' rows, which this must not cost.)
+            if self.plain != Some(false) && self.plain_rows() && self.one.is_none() {
+                let (key, bytes) = self.rb.peek().expect("a row handed out");
+                self.count_row(ctx);
+                let row = match &self.proj {
+                    Some(cols) => self.projected_row(key, bytes, cols, ctx)?,
+                    None => self.full_row(key, bytes, ctx)?,
+                };
+                self.emitted += 1;
+                return Ok(Some(row));
+            }
             // (The row borrowed from the batch while its row is made.)
             let (rb, one) = (std::mem::take(&mut self.rb), self.one.take());
             let (key, bytes) = match &one {
@@ -8663,6 +8916,44 @@ impl ScanNode {
     fn seq_plan(&self) -> bool {
         let p = &self.plan;
         matches!(p.access, Access::Seq | Access::Unplanned) && p.index.is_none()
+    }
+
+    /// Whether `emit` would do nothing with this scan's row but count it and make it
+    /// (`projected_row`, or `full_row` with its system columns): a sequential scan
+    /// (`seq_plan`) of the table's rows as they come, with no filter (so no `lazy_row`, no
+    /// kernel, nothing to check), no lock, its rows' keys not asked for (`with_key`: an
+    /// UPDATE's or DELETE's target, whose rows `emit` notes for the change), no sample, no
+    /// one row asked for. `note_fetch` does nothing without an index or keys, and a
+    /// predicate lock is the relation's, taken as the scan begins. Decided once an execution.
+    /// (Always inline, its deciding out of line: `next` asks it for every row of every scan,
+    /// one byte's test. As a function of its own, which a second caller made it, it cost
+    /// every scan's row five instructions.)
+    #[inline(always)]
+    fn plain_rows(&mut self) -> bool {
+        match self.plain {
+            Some(p) => p,
+            None => self.plain_decided(),
+        }
+    }
+
+    /// `plain_rows`, decided.
+    #[inline(never)]
+    fn plain_decided(&mut self) -> bool {
+        let p = &self.plan;
+        let plain = self.seq_plan()
+            && !self.secondary
+            && self.keys.is_none()
+            && self.am.is_none()
+            && self.only.is_none()
+            && self.sample.is_none()
+            && !self.ios
+            && self.ios_cols.is_none()
+            && !self.implied
+            && p.filter.is_none()
+            && p.mark.is_none()
+            && !p.with_key;
+        self.plain = Some(plain);
+        plain
     }
 
     /// Without a projection above (`proj`), whether the scan's rows are its table's rows
@@ -9199,7 +9490,9 @@ impl ScanNode {
             && let Some(f) = &self.plan.filter
             && let Some(implied) = implied_conjuncts(&self.plan)
         {
-            let whole = self.filter_row(key, bytes, f, ctx)?;
+            // (An index-only scan's row is made from its index entry, `bytes` being the entry's:
+            // the conjuncts its key range applies read only the index's columns, which it has.)
+            let whole = if self.ios_cols.is_some() { row.clone() } else { self.filter_row(key, bytes, f, ctx)? };
             for (c, _) in conjuncts(f).into_iter().zip(implied).filter(|&(c, i)| i && !key_runs(c)) {
                 assert!(eval_bool(c, &whole, ctx).unwrap_or(true), "a row outside its index range");
             }
@@ -10081,6 +10374,7 @@ fn keyed_scan(s: &ScanPlan, plan: ScanPlan, ix: &Index, keys: Keys, lock: Option
         fetch_calls: 0,
         dscan: None,
         fmask: None,
+        plain: None,
         #[cfg(debug_assertions)]
         kept_cols: None,
         erow: Vec::new(),

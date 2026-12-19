@@ -2249,10 +2249,18 @@ fn group_tlists(root: &Plan) -> GroupTlists {
 /// sets says nothing of them, one with DISTINCT or GROUP BY only that its sole such key is
 /// unique (as many values as the subquery's rows, get_variable_numdistinct's isunique);
 /// any other passes its columns' statistics on, none of them unique (isunique stays false).
-fn subquery_var_stats(input: &Plan, cols: &mut [ColInfo], rows: f64) {
+/// (A column the subquery computes is a Var without statistics from above: its
+/// `ColInfo::groups`, the Vars the expression reads, counts only in the subquery's own level.
+/// `arm`: a set operation's arm, "*SELECT* n", whose groups are estimated in its own query.)
+fn subquery_var_stats(input: &Plan, cols: &mut [ColInfo], rows: f64, arm: bool) {
     let Some(unique) = subquery_grouped_outputs(input, cols.len()) else {
-        for v in cols.iter_mut().filter_map(|c| c.var.as_mut()) {
-            v.sub = true;
+        for c in cols.iter_mut() {
+            if let Some(v) = c.var.as_mut() {
+                v.sub = true;
+            }
+            if !arm {
+                c.groups = None;
+            }
         }
         return;
     };
@@ -4016,8 +4024,13 @@ fn assign_refnames_skip(
                 };
                 used.entry(name.clone()).or_insert(0);
                 out.insert(addr(input), name);
-                inputs.clear();
-                later_sub.push(&**bi);
+                // (A set operation's arm whose Subquery Scan shows, a converted one: its
+                // relations are named in plan order all the same, as setrefs reaches the
+                // arms' scans: `a` in "*SELECT* 1", `a_1` in the arm after it.)
+                if !inline_barriers.contains(&addr(input)) {
+                    inputs.clear();
+                    later_sub.push(&**bi);
+                }
             } else if sub_shown.is_none()
                 && let Plan::Barrier { input: bi, .. } = p
                 && !inline_barriers.contains(&addr(p))
@@ -4581,12 +4594,21 @@ fn setop_types(arms: &[&Arc<Plan>]) -> Vec<DataType> {
 /// type sorts by another type's operator class (varchar by text's, a named composite by
 /// record's: make_pathkey_from_sortinfo relabels the key), and an arm whose target list had to
 /// be converted to the set operation's types (generate_setop_tlist's trivial_tlist: its
-/// Subquery Scan computes the columns). Domains, which sort by their base type's, aren't
-/// told apart here.
+/// Subquery Scan computes the columns). A domain's column is the third case of the first
+/// kind, told by the arms' table columns.
 fn setop_unmerged(types: &[DataType], built: &[&ExNode]) -> bool {
     types.iter().any(|t| matches!(t, DataType::Varchar(_)) || matches!(t, DataType::Row(rt) if rt.oid != 0))
         // (Shown as a Subquery Scan on "*SELECT* n": the scan the conversion is computed in.)
         || built.iter().any(|b| b.node_type == "Subquery Scan" && b.title.starts_with("Subquery Scan on \"*SELECT* "))
+        // (A domain, which sorts by its base type's operator class, stays the set operation's
+        // type where every arm's column is of that one domain: select_common_type.)
+        || (0..types.len()).any(|i| {
+            let domain = |b: &ExNode| {
+                let v = b.cols.get(i)?.var.as_ref().filter(|v| v.expr.is_none())?;
+                v.table.columns.get(v.col)?.domain
+            };
+            built.first().is_some_and(|f| domain(f).is_some() && built.iter().all(|b| domain(b) == domain(f)))
+        })
 }
 
 /// A non-ALL set operation's Append returns the set operation's own columns, Vars of no
@@ -6472,7 +6494,7 @@ impl Builder<'_, '_> {
                                     _ => ColInfo::default(),
                                 })
                                 .collect();
-                            subquery_var_stats(input, &mut node.cols, node.rows);
+                            subquery_var_stats(input, &mut node.cols, node.rows, alias.starts_with("*SELECT* "));
                         }
                         return Built { node, internal, exported };
                     }
@@ -6511,7 +6533,7 @@ impl Builder<'_, '_> {
                         b.node.order.truncate(*n);
                     }
                     if b.node.cols.len() == cols.len() {
-                        subquery_var_stats(input, &mut b.node.cols, b.node.rows);
+                        subquery_var_stats(input, &mut b.node.cols, b.node.rows, alias.starts_with("*SELECT* "));
                     }
                     return b;
                 };
@@ -6585,7 +6607,7 @@ impl Builder<'_, '_> {
                         .take(names.len())
                         .map(|&j| child_cols.get(j).cloned().unwrap_or_default())
                         .collect();
-                    subquery_var_stats(input, &mut b.node.cols, b.node.rows);
+                    subquery_var_stats(input, &mut b.node.cols, b.node.rows, alias.starts_with("*SELECT* "));
                     if let Some(a) = &mut b.node.alt {
                         a.cols = b.node.cols.clone();
                     }
@@ -7601,6 +7623,39 @@ impl Builder<'_, '_> {
                         _ => conv.as_ref().unwrap_or(n).wrapped(),
                     })
                     .collect();
+                // (The scan's order by a value the projection computes, an index's: on that
+                // expression, or on a column under the collation a COLLATE over it gives it.
+                // The nodes above refer to the value by its name in this list: one more name
+                // of that order (`ExNode::order_eq`), for a DISTINCT on it to find its rows
+                // in order; the order's own name stays, which an ORDER BY's keys go by.)
+                if c.node.is_scan() && !c.node.order.is_empty() {
+                    let exported: &Vec<Name> = &exported;
+                    for (i, e) in exprs.iter().enumerate() {
+                        let scan = match e {
+                            Expr::Col(..) => continue,
+                            Expr::Collate(x, coll, _) if matches!(**x, Expr::Col(..)) => {
+                                format!("{} COLLATE {}", self.show(x, &jcols, Cx::Upper), quote_ident(coll))
+                            }
+                            e if !e.columns().is_empty() => self.pick(&internal[i], Cx::Upper),
+                            _ => continue,
+                        };
+                        let mine = self.pick(&exported[i], Cx::Upper);
+                        for oi in 0..c.node.order.len() {
+                            if let Some(dir) = c.node.order[oi].strip_prefix(&scan)
+                                && (dir.is_empty() || dir.starts_with(' '))
+                                && !dir.starts_with(" COLLATE ")
+                            {
+                                let alias = format!("{mine}{dir}");
+                                if c.node.order_eq.len() <= oi {
+                                    c.node.order_eq.resize(oi + 1, Vec::new());
+                                }
+                                if !c.node.order_eq[oi].contains(&alias) {
+                                    c.node.order_eq[oi].push(alias);
+                                }
+                            }
+                        }
+                    }
+                }
                 // (The target list's SubPlans, for the relation's other paths too.)
                 let proj_subs = if c.node.alt.is_some() { self.pending.clone() } else { Vec::new() };
                 if c.node.node_type == "Aggregate" || c.node.is_join() || c.node.node_type.ends_with(" Scan") {
@@ -9126,12 +9181,13 @@ impl Builder<'_, '_> {
                     let windowed = |p: &Plan, j: usize| {
                         matches!(p, Plan::Window { input: wi, .. } if j >= super::binder::plan_width(wi))
                     };
+                    // (And what a subquery's level that isn't shown computes: `input_computes`.)
                     let computed = |i: usize| match &**input {
                         Plan::Project { exprs, input: pin } => exprs.get(i).is_some_and(|e| match e {
-                            Expr::Col(j, _) => windowed(pin, *j),
+                            Expr::Col(j, _) => windowed(pin, *j) || input_computes(pin, *j),
                             _ => true,
                         }),
-                        p => windowed(p, i),
+                        p => windowed(p, i) || input_computes(p, i),
                     };
                     // (A key listed twice is one key: remove_redundant pathkeys.)
                     let dup = |i: usize| match &**input {
@@ -9828,8 +9884,8 @@ impl Builder<'_, '_> {
                 n.target.push(("Command", cmd.into(), false));
                 // generate_nonunion_paths: the inputs' group counts; INTERSECT puts the
                 // input with fewer groups on the left.
-                let lgroups = self.num_groups(&l.node.cols, l.node.rows);
-                let rgroups = self.num_groups(&r.node.cols, r.node.rows);
+                let lgroups = self.num_groups_as(&l.node.cols, l.node.rows, true);
+                let rgroups = self.num_groups_as(&r.node.cols, r.node.rows, true);
                 let exported = l.exported.clone();
                 let mut groups = lgroups;
                 // (A Sort over an input: the executor counts it as the input's plan node's
@@ -11921,6 +11977,17 @@ impl Builder<'_, '_> {
                 if i == 0 {
                     arm_list = alist.clone();
                 }
+                // (An arm already in the keys' order, an index scan's: as it is, no Sort over
+                // it: get_cheapest_path_for_pathkeys took the arm's ordered path.)
+                let plain: Vec<String> = c.exported.iter().map(|x| self.pick(x, Cx::Upper)).collect();
+                if c.node.order.len() >= alist.len() && (c.node.order[..alist.len()] == alist[..] || c.node.order[..alist.len()] == plain[..]) {
+                    let kid = c.node.clone();
+                    startup += kid.startup_cost;
+                    run += kid.total_cost - kid.startup_cost;
+                    rows += kid.rows;
+                    kids.push(kid);
+                    continue;
+                }
                 let mut sn = ExNode::new("Sort");
                 sn.details.push(Detail::List("Sort Key", alist.clone()));
                 sn.details.push(Detail::SortInfo);
@@ -12086,6 +12153,14 @@ impl Builder<'_, '_> {
     /// estimate_num_groups: the product of the columns' distinct counts (a default for an
     /// expression), scaled down when the input is a filtered relation, at most the input.
     fn num_groups(&self, cols: &[ColInfo], in_rows: f64) -> f64 {
+        self.num_groups_as(cols, in_rows, false)
+    }
+
+    /// `own`: the columns are the level's own target list (a set operation's arm, estimated
+    /// in its own query: recurse_set_operations), so an expression counts by the Vars it
+    /// reads (`ColInfo::groups`); seen from a query above, a subquery's column that is an
+    /// expression is a Var without statistics.
+    fn num_groups_as(&self, cols: &[ColInfo], in_rows: f64, own: bool) -> f64 {
         if cols.is_empty() {
             return 1.0;
         }
@@ -12103,7 +12178,7 @@ impl Builder<'_, '_> {
                     }
                     super::extstat::add_unique(&mut vars, super::extstat::GroupVar::of(&cat, v))
                 }
-                None => total *= c.distinct.unwrap_or(costs::DEFAULT_NUM_DISTINCT),
+                None => total *= c.groups.filter(|_| own).or(c.distinct).unwrap_or(costs::DEFAULT_NUM_DISTINCT),
             }
         }
         // (estimate_num_groups scales a relation's distinct values to its own rows, rel->rows,
@@ -14965,6 +15040,21 @@ impl Builder<'_, '_> {
             .filter(|g| !matches!(g, Expr::Col(..)))
             .map(costs::qual_cost)
             .sum();
+        // (And per group, in the grouping's own target list: a key a pulled-up subquery's
+        // select list computes is the expression there too, though the row's value comes
+        // from the projection below, which is charged for it already.)
+        let gexpr_out: f64 = gexpr
+            + match &**input {
+                Plan::Project { exprs, .. } => groups
+                    .iter()
+                    .filter_map(|g| match g {
+                        Expr::Col(j, _) => exprs.get(*j).filter(|e| !matches!(e, Expr::Col(..) | Expr::Const(..))),
+                        _ => None,
+                    })
+                    .map(costs::qual_cost)
+                    .sum(),
+                _ => 0.0,
+            };
         if gexpr > 0.0 {
             c.node.total_cost += c.node.rows * gexpr;
             for a in &mut ord_in {
@@ -15067,6 +15157,36 @@ impl Builder<'_, '_> {
             .zip(&computed)
             .map(|(g, &k)| if k { g.wrapped() } else { g.clone() })
             .collect();
+        // (The input's order by a key that isn't a plain column, an index's: on the key's
+        // expression, or on its column under the key's own collation, `c COLLATE "C"`. The
+        // scan names it as the index has it; the grouping's key is that value, so its groups
+        // come together: the grouping's name of the key is one more name of that order
+        // (`ExNode::order_eq`; the order's own name stays for an ORDER BY above).)
+        for (i, g) in groups.iter().enumerate() {
+            let scan = match g {
+                Expr::Col(..) => continue,
+                Expr::Collate(e, coll, _) if matches!(**e, Expr::Col(..)) => {
+                    format!("{} COLLATE {}", self.show(e, &c.exported, Cx::Upper), quote_ident(coll))
+                }
+                g if c.node.is_scan() && !g.columns().is_empty() => self.show(g, &c.exported, Cx::Upper),
+                _ => continue,
+            };
+            let mine = self.pick(&gref[i], Cx::Upper);
+            for oi in 0..c.node.order.len() {
+                if let Some(dir) = c.node.order[oi].strip_prefix(&scan)
+                    && (dir.is_empty() || dir.starts_with(' '))
+                    && !dir.starts_with(" COLLATE ")
+                {
+                    let alias = format!("{mine}{dir}");
+                    if c.node.order_eq.len() <= oi {
+                        c.node.order_eq.resize(oi + 1, Vec::new());
+                    }
+                    if !c.node.order_eq[oi].contains(&alias) {
+                        c.node.order_eq[oi].push(alias);
+                    }
+                }
+            }
+        }
         for ((e, g), r) in key_exprs.iter().zip(&gnames).zip(&gref) {
             if let Expr::Subquery(s) = e
                 && s.call.is_none()
@@ -15581,6 +15701,10 @@ impl Builder<'_, '_> {
             if !groups.is_empty() {
                 n.strategy = Some("Sorted");
                 n.title = "GroupAggregate".into();
+                // (Over a scan in the keys' order itself, a key the scan computes shows as its
+                // expression, as a hashed grouping's does: show_agg_keys deparses the child's
+                // target list entry; through a Sort it is a reference to that, parenthesized.)
+                let shown = if c.node.is_scan() { keys(self, &presort_idx) } else { keys_ref(self, &presort_idx) };
                 let keys = presort_idx
                     .iter()
                     .filter(|i| !redundant.get(**i).copied().unwrap_or(false))
@@ -15590,7 +15714,6 @@ impl Builder<'_, '_> {
                     })
                     .collect();
                 put_group_sort(&mut n.details, keys);
-                let shown = keys_ref(self, &presort_idx);
                 if !shown.is_empty() {
                     n.details.push(Detail::List("Group Key", shown));
                 }
@@ -15976,7 +16099,7 @@ impl Builder<'_, '_> {
             }
         }
         // (create_agg_path: the grouping target's group expressions, per group.)
-        n.total_cost += n.rows * gexpr;
+        n.total_cost += n.rows * gexpr_out;
         let mut cols = gcols;
         // (A single grouping key is unique in the output: examine_variable's isunique, as
         // many values as groups.)
@@ -16182,9 +16305,17 @@ impl Builder<'_, '_> {
                 ga.strategy = Some("Sorted");
                 put_group_sort(&mut ga.details, group_sort.clone());
                 ga.details.retain(|d| !matches!(d, Detail::HashAggInfo(_)));
+                // (Over a scan in the keys' order itself, a key the scan computes shows as its
+                // expression: show_agg_keys deparses the child's target list entry; through a
+                // Sort it is a reference to that, parenthesized.)
+                let shown_keys: Vec<String> = if input.is_scan() {
+                    group_sort.iter().map(|&(i, ..)| self.pick(&graw[i], Cx::Upper)).collect()
+                } else {
+                    group_names.clone()
+                };
                 for d in &mut ga.details {
                     if let Detail::List("Group Key", k) = d {
-                        *k = group_names.clone();
+                        *k = shown_keys.clone();
                     }
                 }
                 ga.startup_cost = input.startup_cost;
@@ -22211,11 +22342,23 @@ pub fn distinct_order(plan: &Arc<Plan>, ctx: &ExecCtx) -> Option<Vec<usize>> {
 pub struct SetOpOrder {
     pub cols: Vec<usize>,
     pub merged: bool,
+    /// The inputs that come in the order already (an index scan's), no Sort over them: a
+    /// sorted INTERSECT's or EXCEPT's two inputs as the plan has them (the one read first,
+    /// then the other); a merged UNION's arms in plan order. Empty: none.
+    pub presorted: Vec<bool>,
 }
 
 fn setop_order_of(n: &ExNode) -> Option<SetOpOrder> {
     let cols = n.unique_keys.clone()?;
-    Some(SetOpOrder { cols, merged: n.children.first().is_some_and(|c| c.node_type == "Merge Append") })
+    let merged = n.children.first().is_some_and(|c| c.node_type == "Merge Append");
+    let sorts = |c: &ExNode| matches!(c.node_type, "Sort" | "Incremental Sort" | "Gather Merge");
+    let presorted: Vec<bool> = match n.node_type {
+        "SetOp" => n.children.iter().map(|c| !sorts(c)).collect(),
+        _ if merged => n.children[0].children.iter().map(|c| !sorts(c)).collect(),
+        _ => Vec::new(),
+    };
+    let presorted = if presorted.iter().any(|p| *p) { presorted } else { Vec::new() };
+    Some(SetOpOrder { cols, merged, presorted })
 }
 
 /// The sorted form of the set operation `plan` planned alone; None: hashed.
@@ -24093,6 +24236,14 @@ fn input_computes(p: &Plan, j: usize) -> bool {
             _ => true,
         }),
         Plan::Barrier { input, secure: false, .. } | Plan::Filter { input, .. } => input_computes(input, j),
+        // (limit_needed: no count and a constant zero offset make no Limit node, so the
+        // subquery's projection is the grouping's input.)
+        Plan::Limit {
+            input,
+            limit: None,
+            offset: None | Some(Expr::Const(crate::types::Value::Int8(0) | crate::types::Value::Null, _)),
+            with_ties: None,
+        } => input_computes(input, j),
         p => agg_result(p, j),
     }
 }

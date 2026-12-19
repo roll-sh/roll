@@ -1883,9 +1883,13 @@ fn bulk_delete_batches() {
 /// after a restart.
 #[test]
 fn bulk_delete_rewrites_the_table() {
-    use pg_engine::storage::rewrite::{DROPPED, INSTALLED, with_limits};
+    use pg_engine::storage::rewrite::with_limits;
     let dir = tempfile::tempdir().unwrap();
     let eng = with_txn_spill_bytes(1 << 20, || open(dir.path()));
+    // (This engine's rewrites, put in place and given up: the process's counts take the
+    // tests running beside it too.)
+    let installed_now = || eng.rewrite_counts_for_test().0;
+    let dropped_now = || eng.rewrite_counts_for_test().1;
     const Q: &str = "SELECT count(*), sum(id), sum(c)::bigint FROM rw";
     // (The rows there should be: id and c.)
     let state = |m: &[(i64, i64)]| vec![format!("[Int8({}), Int8({}), Int8({})]", m.len(), m.iter().map(|r| r.0).sum::<i64>(), m.iter().map(|r| r.1).sum::<i64>())];
@@ -1918,7 +1922,7 @@ fn bulk_delete_rewrites_the_table() {
         let mut m: Vec<(i64, i64)> = (1..=20_000).map(|g| (g, g)).collect();
         // Its file goes in.
         update(&mut s, &mut m);
-        let installed = INSTALLED.load(Ordering::Relaxed);
+        let installed = installed_now();
         let batched = pg_engine::exec::dml::BULK_DELETE_ROWS.load(Ordering::Relaxed);
         let r = s.query("DELETE FROM rw WHERE id % 4 = 1").unwrap();
         assert!(format!("{:?}", r.last().map(|r| &r.tag)).contains("DELETE 5000"));
@@ -1926,32 +1930,32 @@ fn bulk_delete_rewrites_the_table() {
         m.retain(|r| r.0 % 4 != 1);
         assert_eq!(rows(&mut s, Q), state(&m));
         for _ in 0..800 {
-            if INSTALLED.load(Ordering::Relaxed) > installed {
+            if installed_now() > installed {
                 break;
             }
             std::thread::sleep(Duration::from_millis(25));
         }
-        assert_eq!(INSTALLED.load(Ordering::Relaxed), installed + 1, "{}", pg_engine::storage::rewrite::last_why());
+        assert_eq!(installed_now(), installed + 1, "{}", pg_engine::storage::rewrite::last_why());
         assert_eq!(rows(&mut s, Q), state(&m));
         by_index(&mut s, &m);
         run(&mut s, "SELECT pg_stat_force_next_flush()");
         assert_eq!(rows(&mut s, "SELECT n_tup_del FROM pg_stat_user_tables WHERE relname = 'rw'"), ["[Int8(5000)]"]);
         // The transaction writes the table again after its DELETE: no rewrite at its commit.
         update(&mut s, &mut m);
-        let (dropped, installed) = (DROPPED.load(Ordering::Relaxed), INSTALLED.load(Ordering::Relaxed));
+        let (dropped, installed) = (dropped_now(), installed_now());
         run(&mut s, "BEGIN;\nDELETE FROM rw WHERE id % 4 = 2;\nINSERT INTO rw VALUES (20002, 1, 'n', 5);\nCOMMIT");
         m.retain(|r| r.0 % 4 != 2);
         m.push((20_002, 5));
-        assert_eq!((DROPPED.load(Ordering::Relaxed), INSTALLED.load(Ordering::Relaxed)), (dropped + 1, installed));
+        assert_eq!((dropped_now(), installed_now()), (dropped + 1, installed));
         assert_eq!(rows(&mut s, Q), state(&m));
         by_index(&mut s, &m);
         // So does a second DELETE of its rows in the transaction (its file holds them).
         update(&mut s, &mut m);
-        let dropped = DROPPED.load(Ordering::Relaxed);
+        let dropped = dropped_now();
         run(&mut s, "BEGIN;\nDELETE FROM rw WHERE id % 8 = 4;\nDELETE FROM rw WHERE id % 8 = 0;\nCOMMIT");
         m.retain(|r| r.0 % 4 != 0);
-        assert!(DROPPED.load(Ordering::Relaxed) > dropped);
-        assert_eq!(INSTALLED.load(Ordering::Relaxed), installed);
+        assert!(dropped_now() > dropped);
+        assert_eq!(installed_now(), installed);
         assert_eq!(rows(&mut s, Q), state(&m));
         by_index(&mut s, &m);
         // A snapshot from before the DELETE is held: it reads every row, and no file goes in.
@@ -1967,7 +1971,7 @@ fn bulk_delete_rewrites_the_table() {
         // under way.)
         std::thread::sleep(Duration::from_millis(700));
         assert_eq!(rows(&mut old, Q), state(&before));
-        assert_eq!(INSTALLED.load(Ordering::Relaxed), installed);
+        assert_eq!(installed_now(), installed);
         run(&mut old, "COMMIT");
         assert_eq!(rows(&mut s, Q), state(&m));
         by_index(&mut s, &m);
@@ -2069,9 +2073,12 @@ fn bitmap_scans_past_the_model_count_as_they_begin() {
         let plan = rows(&mut s, &format!("EXPLAIN (COSTS OFF) {never}")).join("\n");
         assert!(plan.contains("Bitmap Heap Scan on bd"), "{plan}");
         let dense = pg_engine::exec::scan::DENSE_BITMAPS.load(Ordering::Relaxed);
-        assert_eq!(scans(&mut s, never), r#"[Text("bd_t=0,bd_v=0")]"#, "never fetched");
+        // (`v < 100` falls in the histogram's first bucket: planning, get_actual_variable_range
+        // reads bd_v's actual minimum, one more scan of it, as 18.6 counts (1 never fetched, 2
+        // fetched).)
+        assert_eq!(scans(&mut s, never), r#"[Text("bd_t=0,bd_v=1")]"#, "never fetched");
         assert!(pg_engine::exec::scan::DENSE_BITMAPS.load(Ordering::Relaxed) > dense, "read as a dense scan");
-        assert_eq!(scans(&mut s, "SELECT count(*) FROM bd WHERE v < 100"), r#"[Text("bd_t=0,bd_v=1")]"#, "fetched");
+        assert_eq!(scans(&mut s, "SELECT count(*) FROM bd WHERE v < 100"), r#"[Text("bd_t=0,bd_v=2")]"#, "fetched");
         let spg = "SELECT count(*) FROM bd a JOIN be e ON e.k = a.k WHERE a.t = 'w7'";
         let plan = rows(&mut s, &format!("EXPLAIN (COSTS OFF) {spg}")).join("\n");
         assert!(plan.contains("Bitmap Index Scan on bd_t"), "{plan}");
@@ -2094,7 +2101,10 @@ fn bitmap_scans_past_the_model_count_as_they_begin() {
 /// `deferred_keys`) binds its keys at its first read, before deciding on parallel workers: a
 /// wide range (90% of the rows) reads with workers, a narrow one (20 rows) without, as the
 /// range-size check decides for a scan whose keys were bound as it opened, a constant key's
-/// wide range the control (agent 356's review).
+/// wide range the control (agent 356's review). The range's size is measured from storage:
+/// a file's blocks whole, a memtable's entries exact (`Store::range_at_least`), so the rows are
+/// flushed and compacted first, the same files whatever the background did (a train under
+/// load once had the narrow range in a file, a block past the old 8 kB threshold).
 #[test]
 fn deferred_keys_bind_before_the_parallel_decision() {
     use pg_engine::exec::scan::PAR_INDEX_WORKERS;
@@ -2114,10 +2124,14 @@ fn deferred_keys_bind_before_the_parallel_decision() {
              SET enable_seqscan = off;
              SET enable_bitmapscan = off;
              SET enable_indexonlyscan = off;
-             SET min_parallel_index_scan_size = '8kB'",
+             SET min_parallel_index_scan_size = '128kB'",
         );
-        // (min_parallel_index_scan_size at a page: the wide range is past it, the narrow one
-        // isn't; at its default this table's ranges all read too little for workers.)
+        let store = s.state.db.store.clone();
+        store.flush_memtables().unwrap();
+        store.compact().unwrap();
+        // (min_parallel_index_scan_size at 128 kB: the wide range's blocks are past it, the
+        // narrow one's one or two blocks aren't (four times their stored bytes); at its default this
+        // table's ranges all read too little for workers.)
         let workers = || PAR_INDEX_WORKERS.with(|c| c.get());
         let before = workers();
         assert_eq!(rows(&mut s, "SELECT count(*), sum(id) FROM pd WHERE v < 900").concat(), "[Int8(18000), Int8(179111000)]");

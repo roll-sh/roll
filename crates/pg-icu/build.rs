@@ -129,6 +129,16 @@ fn build() -> Result<PathBuf, String> {
     let dat = filter_data(&dat)?;
     fs::write(tmp.join(format!("{DATA_NAME}.dat")), dat).map_err(|e| e.to_string())?;
     fs::write(tmp.join("ok"), VERSION).map_err(|e| e.to_string())?;
+    // cargo runs a build script again when a file it watches (`ok`, main's rerun-if-changed) is
+    // newer than the start of the script's last run, and this run has just written it: without
+    // an old time on it the next cargo ran the script again and built pg-icu and everything on
+    // it (the whole engine) a second time, once after every build of ICU.
+    let old = std::time::UNIX_EPOCH + std::time::Duration::from_secs(946_684_800);
+    fs::File::options()
+        .write(true)
+        .open(tmp.join("ok"))
+        .and_then(|f| f.set_modified(old))
+        .map_err(|e| format!("ok: {e}"))?;
     let _ = fs::remove_dir_all(&done);
     fs::rename(&tmp, &done).map_err(|e| e.to_string())?;
     // The objects and the unpacked sources aren't needed any more (the tarball stays).

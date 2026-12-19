@@ -83,6 +83,9 @@ pub struct FnShow {
     /// A SQL function's statement as pg_stat_statements counts it each time the call runs:
     /// the body's text and its parameters by name (set only when the library is preloaded).
     pub pgss: Option<(Arc<str>, Vec<(String, i32)>)>,
+    /// The call's value as the planner ran it for an estimate (`ExecCtx::estimate_call`),
+    /// once for the planned statement.
+    pub est: std::sync::OnceLock<Option<Value>>,
 }
 
 /// A domain's NOT NULL and CHECK constraints (its ancestors' too), applied when a value is

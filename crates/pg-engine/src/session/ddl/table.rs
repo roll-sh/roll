@@ -3630,9 +3630,11 @@ impl Ddl<'_, '_> {
     /// snapshot sees gets its entry in index `ix` where it lacks one, a unique index checking
     /// its key as an insertion does (`dml::validate_entry`). Those are the rows the build's
     /// snapshot didn't see, written by transactions that began before the index was ready (so
-    /// didn't maintain it) and that `WaitForLockers` has seen end. Reads the table once
-    /// (table_index_validate_scan; pg_stat counts it as the build's scan).
-    pub(super) fn validate_index(&mut self, t: &Table, ix: &Index) -> Result<()> {
+    /// didn't maintain it) and that `WaitForLockers` has seen end: rows with a version
+    /// committed after the build's snapshot, `changed` (`Store::keys_changed_since`). Only
+    /// they are read, where 18.6's table_index_validate_scan reads the table and merges it
+    /// with the index's sorted TIDs (pg_stat counts one scan, of those rows).
+    pub(super) fn validate_index(&mut self, t: &Table, ix: &Index, changed: &[Vec<u8>]) -> Result<()> {
         let ta = Arc::new(t.clone());
         // (Bound INVALID as it is, from this command's catalog: `build_index`'s way.)
         let mut b = self.binder();
@@ -3645,12 +3647,14 @@ impl Ddl<'_, '_> {
         }
         crate::exec::pgstat::count_seqscan(self.ctx, t.oid);
         let scope = IndexScope::enter(&bix, self);
-        for r in self.scan_rows(t) {
+        for dkey in changed {
             self.ctx.check()?;
-            let (dkey, row) = r?;
+            // (As the transaction's snapshot sees it: a version newer than that, the one before.)
+            let Some(bytes) = self.ctx.txn.borrow().get(dkey)? else { continue };
+            let row = crate::exec::scan::decode_table_row(t, &bytes)?;
             crate::exec::pgstat::count_returned(self.ctx, t.oid, 1);
             if let Some(vals) = index_values(&bix, &row, self)? {
-                crate::exec::dml::validate_entry(t, &bix, &vals, &dkey, self.ctx)?;
+                crate::exec::dml::validate_entry(t, &bix, &vals, dkey, self.ctx)?;
             }
         }
         drop(scope);
@@ -9279,6 +9283,8 @@ impl Ddl<'_, '_> {
         };
         // (table, its indexes to rebuild, with its TOAST index).
         let mut work: Vec<(u32, Vec<u32>, bool)> = Vec::new();
+        // (ReindexMultipleTables / ReindexPartitions: each relation in a transaction of its own.)
+        let mut multi = false;
         let storage_indexes = |t: &Table| -> Vec<u32> {
             let mut v: Vec<u32> = t.indexes.iter().chain(&t.pkey_index).copied().collect();
             v.sort();
@@ -9372,6 +9378,7 @@ impl Ddl<'_, '_> {
                         ))
                     })?;
                 }
+                multi |= t.partkey.is_some();
                 for l in leaves(&self.cat, &t) {
                     let mine: Vec<u32> = storage_indexes(&l)
                         .into_iter()
@@ -9458,6 +9465,7 @@ impl Ddl<'_, '_> {
                         ))
                     })?;
                 }
+                multi |= t.partkey.is_some();
                 let ls = leaves(&self.cat, &t);
                 // ReindexRelationConcurrently skips the indexes a failed concurrent build
                 // left INVALID.
@@ -9529,6 +9537,7 @@ impl Ddl<'_, '_> {
                 }
             }
             K::ReindexObjectSchema | K::ReindexObjectDatabase => {
+                multi = true;
                 let database = K::try_from(s.kind) == Ok(K::ReindexObjectDatabase);
                 if database && !s.name.is_empty() && s.name != self.ctx.sess.database {
                     return Err(Error::new(
@@ -9603,6 +9612,11 @@ impl Ddl<'_, '_> {
         let heaps: std::collections::HashSet<u32> =
             work.iter().map(|w| w.0).filter(|o| self.cat.tables.contains_key(o)).collect();
         for (table, indexes, toast) in work {
+            // (ReindexMultipleInternal: the list's transaction commits, then each relation's,
+            // its locks with it.)
+            if multi {
+                self.next_phase(&[])?;
+            }
             // reindex_index / ReindexRelationConcurrently: SHARE on the table and ACCESS
             // EXCLUSIVE on its indexes (CONCURRENTLY: SHARE UPDATE EXCLUSIVE on both).
             let (heap_mode, index_mode) = if concurrently {
@@ -9713,6 +9727,10 @@ impl Ddl<'_, '_> {
                     info(self, format!("index \"{}\" was reindexed", x.name));
                 }
             }
+        }
+        // (And the last one's: the statement ends in a transaction of its own.)
+        if multi {
+            self.next_phase(&[])?;
         }
         self.save()?;
         Ok("REINDEX".into())

@@ -1,0 +1,60 @@
+> CREATE EXTENSION IF NOT EXISTS hstore
+-- CREATE EXTENSION
+
+> CREATE EXTENSION IF NOT EXISTS cube
+-- CREATE EXTENSION
+
+> CREATE EXTENSION IF NOT EXISTS citext
+-- CREATE EXTENSION
+
+> CREATE EXTENSION IF NOT EXISTS ltree
+-- CREATE EXTENSION
+
+> CREATE TABLE a360_ew (id int, h hstore, c cube, ct citext, l ltree) WITH (autovacuum_enabled = off)
+-- CREATE TABLE
+
+> INSERT INTO a360_ew SELECT g, hstore(ARRAY['k' || g, 'v'], ARRAY['x' || g, NULL]), cube(ARRAY[g, g + 1], ARRAY[g + 2, g + 3]), 'Name' || g, ('top.n' || g || '.leaf')::ltree FROM generate_series(1, 1000) g
+-- INSERT 0 1000
+
+> ANALYZE a360_ew
+-- ANALYZE
+
+> SELECT attname, avg_width FROM pg_stats WHERE tablename = 'a360_ew' ORDER BY attname
+attname:name | avg_width:int4
+c | 40
+ct | 7
+h | 29
+id | 4
+l | 29
+-- SELECT 5
+
+> SELECT relpages FROM pg_class WHERE relname = 'a360_ew'
+relpages:int4
+19
+-- SELECT 1
+
+> SELECT pg_column_size(h) AS h, pg_column_size(c) AS c, pg_column_size(ct) AS ct, pg_column_size(l) AS l FROM a360_ew WHERE id = 7
+h:int4 | c:int4 | ct:int4 | l:int4
+26 | 40 | 6 | 29
+-- SELECT 1
+
+> EXPLAIN SELECT * FROM a360_ew
+QUERY PLAN:text
+Seq Scan on a360_ew  (cost=0.00..29.00 rows=1000 width=109)
+-- EXPLAIN
+
+> DROP TABLE a360_ew
+-- DROP TABLE
+
+> DROP EXTENSION ltree
+-- DROP EXTENSION
+
+> DROP EXTENSION citext
+-- DROP EXTENSION
+
+> DROP EXTENSION cube
+-- DROP EXTENSION
+
+> DROP EXTENSION hstore
+-- DROP EXTENSION
+

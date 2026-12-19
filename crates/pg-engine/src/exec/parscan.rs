@@ -117,6 +117,30 @@ const CHUNKS_PER_WORKER: usize = 64;
 /// Chunks read ahead of the one being taken, per worker.
 const AHEAD: usize = 2;
 
+thread_local! {
+    /// `with_chunks_per_worker`'s count on this thread (0: `CHUNKS_PER_WORKER`).
+    static CHUNKS_HERE: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// The chunks per worker of a scan started on this thread.
+fn chunks_per_worker() -> usize {
+    match CHUNKS_HERE.with(|c| c.get()) {
+        0 => CHUNKS_PER_WORKER,
+        n => n,
+    }
+}
+
+/// Run `f` with the scans it starts on this thread cut into `n` chunks per worker (tests: a
+/// table a tenth the size in a tenth as many chunks has chunks as long as the big one's, so
+/// that a chunk still fills several of a worker's batches, `BATCH`, and of its fills, `FILL`;
+/// agent 362's review of agent 363's smaller fixtures). Read once a scan, on its session's
+/// thread.
+#[doc(hidden)]
+pub fn with_chunks_per_worker<R>(n: usize, f: impl FnOnce() -> R) -> R {
+    let _g = crate::scoped::set(&CHUNKS_HERE, n, "parscan::CHUNKS_HERE");
+    f()
+}
+
 /// What every worker needs to make a stored row the scan's row.
 pub struct Decode {
     /// The table columns decoded (None: all).
@@ -2832,10 +2856,11 @@ impl Decode {
     }
 
     /// An index-only scan's row read from its entry in place (`IosRow`): the columns the scan
-    /// reads, without the row's other columns.
-    fn ios_row(&self, bytes: &[u8]) -> Result<IosRow> {
+    /// reads, without the row's other columns, into `vals` (emptied first); and where in
+    /// `bytes` they end.
+    fn ios_row(&self, bytes: &[u8], mut vals: Vec<(usize, Value)>) -> Result<(IosRow, usize)> {
         let cols = self.ios.as_deref().unwrap_or(&[]);
-        let mut vals = Vec::new();
+        vals.clear();
         let mut pos = 8;
         for (col, ty, desc) in &cols[..ios_read(cols, self.need.as_ref())] {
             match crate::storage::keys::decode_index_value(bytes, &mut pos, ty, *desc) {
@@ -2843,7 +2868,7 @@ impl Decode {
                 None => return Err(internal("an index entry that doesn't decode")),
             }
         }
-        Ok(IosRow { width: self.missing.len(), vals })
+        Ok((IosRow { width: self.missing.len(), vals }, pos))
     }
 
     /// One inline stored column (the caller excludes external and index-only rows).
@@ -3011,6 +3036,8 @@ pub(super) struct LazyBuf {
     /// `ColDir::decoded`'s room for a column block's value it decodes through the row's form
     /// (`ColLazy::decode`).
     col_scratch: std::cell::RefCell<Vec<u8>>,
+    /// `Decode::ios_row`'s values, its room kept from row to row while the part takes them.
+    ios_vals: Vec<(usize, Value)>,
 }
 
 impl LazyBuf {
@@ -3031,6 +3058,7 @@ impl LazyBuf {
             reader: std::cell::RefCell::new(d.toast.clone().map(crate::txn::toast::Reader::new)),
             strings: Strings::default(),
             col_scratch: Default::default(),
+            ios_vals: Vec::new(),
         }
     }
 
@@ -3954,10 +3982,13 @@ fn rows_of(vals: Vec<Value>, width: usize, over: u32) -> Vec<Item> {
     out
 }
 
-/// Whether `run_rows_in::<true>` takes a scan's rows: a filter with nothing computed over the
-/// row, its rows filtered in place (`run_rows`' `in_place`, no bounded sort).
+/// Whether `run_rows_in::<true>` takes a scan's rows: a filter, no bounded sort, nothing read
+/// from the stored bytes. The rows the batch filter passed are decoded from the blocks' columns,
+/// filtered in place where nothing is computed over the row (`run_rows`' `in_place`), else
+/// with the computed values made over them as over a made row's (TPC-H q16's part, under its
+/// hash build: rows made whole, then decoded again, +0.36% against format 4).
 fn cols_passed_fit(d: &Decode) -> bool {
-    d.filter.is_some() && d.ios.is_none() && d.extra.is_empty() && d.topk.is_none() && d.need_raw.is_none() && d.raw.is_empty()
+    d.filter.is_some() && d.ios.is_none() && d.topk.is_none() && d.need_raw.is_none() && d.raw.is_empty()
 }
 
 /// `run_rows_in::<true>` (format 5's instance, out of `run_rows`' way).
@@ -4107,6 +4138,27 @@ fn run_rows_in<'d, const C: bool>(
                         match made {
                             Ok(Some(r)) => r,
                             Ok(None) => continue,
+                            Err(e) => {
+                                err = Some(e);
+                                break;
+                            }
+                        }
+                    }
+                    // (Computed values over a row of a column block the batch filter passed: the row
+                    // decoded from the block, every column it needs (no column late: a scan with
+                    // computed values decodes none so, `late` None in `start_parallel`), the values
+                    // made below over the row alone; its bytes are empty, which nothing here reads:
+                    // `with_extra` reads them only for `need_raw`, the top's key only for `topk`,
+                    // both out of `cols_passed_fit`. A `Pre` turned off passes no row, so none
+                    // comes this way then.)
+                    _ if C && let Some((blk, row)) = colrow.take() => {
+                        debug_assert!(d.need_raw.is_none() && d.raw.is_empty() && d.topk.is_none(), "a passed row of a column block read from its bytes");
+                        let mut r = Vec::new();
+                        match d.row_cols(key, &blk, row, &mut r, &mut cbuf, None) {
+                            Ok(()) => {
+                                PASSED_COL_ROWS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                                (r, true)
+                            }
                             Err(e) => {
                                 err = Some(e);
                                 break;
@@ -4715,14 +4767,31 @@ fn partial_row(
             }
         }),
         // (An index entry read in place likewise, without the key column a row can carry.)
-        Some(_) if !d.with_key => d.ios_row(v).map(|ios| {
-            let pass = filter_pass(d, &ios);
-            match pass {
-                Some(false) => None,
-                Some(true) if d.stages.is_empty() && pa.row(&ios) => None,
-                _ => Some((ios.into_row(), pass)),
+        Some(_) if !d.with_key => {
+            // (An entry whose columns' bytes are those of the last row the part took, with no
+            // filter or join to tell them apart: the same values, so the same group and counts,
+            // taken again undecoded (`Partials::repeats`: a sorted index's runs of one key).)
+            if d.filter.is_none() && !d.filtered && d.stages.is_empty() && v.get(8..).is_some_and(|b| pa.repeats(b)) && pa.repeat_last() {
+                return Ok(());
             }
-        }),
+            d.ios_row(v, std::mem::take(&mut lazy.ios_vals)).map(|(ios, end)| {
+                let pass = filter_pass(d, &ios);
+                match pass {
+                    Some(false) => None,
+                    Some(true) if d.stages.is_empty() => {
+                        let taken = pa.row(&ios);
+                        pa.note_span(taken && d.filter.is_none() && !d.filtered, &v[8..end]);
+                        if taken {
+                            lazy.ios_vals = ios.vals;
+                            None
+                        } else {
+                            Some((ios.into_row(), pass))
+                        }
+                    }
+                    _ => Some((ios.into_row(), pass)),
+                }
+            })
+        }
         Some(_) => d.row(k, v).map(|row| {
             let pass = filter_pass(d, &row);
             Some((row, pass))
@@ -4949,7 +5018,7 @@ impl ParScan {
 
     /// How many chunks to cut a scan into for `workers` threads.
     pub fn chunks(workers: usize) -> usize {
-        workers * CHUNKS_PER_WORKER
+        workers * chunks_per_worker()
     }
 
     fn hand_out(&mut self) {

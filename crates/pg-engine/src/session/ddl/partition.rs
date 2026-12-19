@@ -1217,6 +1217,8 @@ impl Ddl<'_, '_> {
             )
             .detail("There's no pending concurrent detach."));
         }
+        // (DetachPartitionFinalize's map of the parent's columns onto the partition's.)
+        detach_attr_map(&self.cat, &parent, t, self.search_path())?;
         if pending {
             self.fk_ref_detach_remove(&mut parent, t)?;
         } else {
@@ -2771,4 +2773,25 @@ fn drop_constraint_family(t: &mut Table, oid: u32) {
         gone.extend(more);
     }
     t.constraints.retain(|c| !gone.contains(&c.oid));
+}
+
+/// DetachPartitionFinalize's map of the parent's columns onto the partition's
+/// (build_attrmap_by_name): each parent column must be the partition's, of the same type. A
+/// concurrent detach's partition can lack one: an ALTER TABLE of the parent between the
+/// detach's transactions reaches no partition pending detach (find_inheritance_children leaves
+/// it out), so a column it adds or retypes is the parent's alone, and the detach (and its
+/// FINALIZE) fails until the partition has it too, leaving it pending, as 18.6's does.
+fn detach_attr_map(cat: &crate::catalog::Catalog, parent: &Table, t: &Table, search_path: &[String]) -> Result<()> {
+    let ty = |x: &Table| cat.format_type(&crate::types::DataType::Unknown, Some(x.rowtype), search_path);
+    for pc in parent.columns.iter().filter(|c| !c.dropped) {
+        let detail = match t.columns.iter().find(|c| !c.dropped && c.name == pc.name) {
+            None => format!("Attribute \"{}\" of type {} does not exist in type {}.", pc.name, ty(parent), ty(t)),
+            Some(c) if c.ty != pc.ty => {
+                format!("Attribute \"{}\" of type {} does not match corresponding attribute of type {}.", pc.name, ty(parent), ty(t))
+            }
+            Some(_) => continue,
+        };
+        return Err(Error::new(code::DATATYPE_MISMATCH, "could not convert row type").detail(detail));
+    }
+    Ok(())
 }

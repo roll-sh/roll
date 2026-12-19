@@ -3318,8 +3318,10 @@ impl ProjectNode {
             let cols: Box<[u32]> = (0..need.len()).filter(|&i| need[i]).map(|i| i as u32).collect();
             let n = Narrow { cols, width: need.len() };
             let mapped = self.exprs.iter().map(|e| n.expr(e)).collect::<Option<Vec<_>>>();
-            // (Not when they read every column up to their last: nothing before it to leave out.)
-            if n.cols.len() < need.len()
+            // (Not when they read every column of the input's rows: nothing to leave out. Where
+            // the input doesn't say how many it has, every column up to their last. An input that
+            // says no goes on to the arms below, as one never asked.)
+            if (n.cols.len() < need.len() || self.input.row_width().is_some_and(|w| n.cols.len() < w))
                 && !by_chunks
                 && let Some(mapped) = &mapped
                 && self.input.project_columns(&n.cols, ctx)
@@ -3704,6 +3706,25 @@ impl Node for ProjectNode {
 
     fn whole_in_order(&mut self, _ctx: &ExecCtx) {
         self.whole = !self.tried;
+    }
+
+    /// (Rows the input makes as projected, `passed`, read one at a time: no expression is
+    /// evaluated over them, so the input may pass them over. Any other projection's rows are
+    /// made and evaluated, as PostgreSQL's are: a volatile function is called, an error
+    /// raised.)
+    fn skip_rows(&mut self, n: u64, ctx: &ExecCtx) -> Result<u64> {
+        if !self.tried {
+            self.compute_below(ctx)?;
+            self.kernels = arith_kernels(self.exprs.iter());
+        }
+        if self.passed && self.run.is_none() && !self.piped {
+            return self.input.skip_rows(n, ctx);
+        }
+        let mut k = 0;
+        while k < n && self.next(ctx)?.is_some() {
+            k += 1;
+        }
+        Ok(k)
     }
 
     fn next_item(&mut self, ctx: &ExecCtx) -> Result<Option<super::pipe::Item>> {
@@ -5400,11 +5421,13 @@ impl Node for LimitNode {
             self.state = Some((limit, offset));
         }
         let (limit, skip) = self.state.as_mut().unwrap();
-        while *skip > 0 {
-            if self.input.next(ctx)?.is_none() {
+        if *skip > 0 {
+            // (The input passes them over its own way, `Node::skip_rows`; at its end no row
+            // is left to give.)
+            let n = std::mem::take(skip);
+            if self.input.skip_rows(n, ctx)? < n {
                 return Ok(None);
             }
-            *skip -= 1;
         }
         match limit {
             Some(0) => {
@@ -6305,6 +6328,15 @@ impl SortedSetOpNode {
         )
     }
 
+    /// An input's rows in the keys' order: `plan`'s as they come when the plan reads it so
+    /// (`presorted`), else sorted (`sorted`).
+    fn input(&self, plan: &Arc<Plan>, presorted: bool, ctx: &ExecCtx) -> Result<BoxNode> {
+        match presorted {
+            true => open(plan, ctx),
+            false => self.sorted(plan, ctx),
+        }
+    }
+
     /// `plan`'s rows sorted on the keys. Under EXPLAIN ANALYZE as the Sort EXPLAIN shows over
     /// it (its key the plan's address + 1): the rows read of it and its tuplesort's figures.
     fn sorted(&self, plan: &Arc<Plan>, ctx: &ExecCtx) -> Result<BoxNode> {
@@ -6351,7 +6383,16 @@ impl SortedSetOpNode {
             self.counted = Some(self.set.hashed_groups(&first, &second, ctx)?.into_iter());
             return Ok(());
         }
-        let held = match analyzed {
+        // (An input the plan reads in the keys' order, an index scan with no Sort over it
+        // (`SetOpOrder::presorted`: the input read first, then the other): read as it comes
+        // and merged with the other, sorted or as it comes too; neither input is held.)
+        let presorted = self.set.order(ctx).map(|o| o.presorted.clone()).unwrap_or_default();
+        let pre = |i: usize| presorted.get(i).copied().unwrap_or(false);
+        let streamed = match analyzed {
+            None if pre(0) || pre(1) => Self::sort_keys(plan, types, ctx),
+            keys => keys,
+        };
+        let held = match streamed {
             Some(keys) => Err((None, keys)),
             None => ctx.temp_cleanup.run(|| {
             ctx.statement(|| {
@@ -6410,7 +6451,7 @@ impl SortedSetOpNode {
                 self.keys = keys;
                 match sorted {
                     Some(s) => s,
-                    None => self.sorted(&first, ctx)?,
+                    None => self.input(&first, pre(0), ctx)?,
                 }
             }
         };
@@ -6419,7 +6460,7 @@ impl SortedSetOpNode {
             self.done = true;
             return Ok(());
         }
-        let mut b = self.sorted(&second, ctx)?;
+        let mut b = self.input(&second, pre(1), ctx)?;
         let rb = b.next(ctx)?;
         // (The first input drives the merge, nodeSetOp's outer one: INTERSECT's with fewer
         // groups. Either side's row of a group is the same value.)
@@ -6518,6 +6559,7 @@ impl Node for SortedSetOpNode {
             return Ok(match groups.next() {
                 Some((row, 1)) => Some(row),
                 Some((row, n)) => {
+                    debug_assert!(n > 0, "a group that comes out no times");
                     self.out = Some((row.clone(), n - 1));
                     Some(row)
                 }
@@ -6700,7 +6742,7 @@ impl SetOpNode {
             // the set operation's, as a sorted SetOp's input Sorts are at theirs + 1.)
             let counted = ctx
                 .instrumented()
-                .then(|| super::setop_sorted::Counted { at: Arc::as_ptr(plan) as usize + 1, arms: list.iter().map(shown_key).collect() });
+                .then(|| super::setop_sorted::Counted { at: Arc::as_ptr(plan) as usize + 1, arms: list.iter().map(shown_key).collect(), presorted: o.presorted.clone() });
             return super::setop_sorted::union(&list, o.merged, order, self.key_norms(ctx), counted.as_ref(), ctx);
         }
         let mut table = self.hashed_union(plan, ctx)?;
@@ -7094,6 +7136,7 @@ impl Node for SetOpNode {
             return Ok(match groups.next() {
                 Some((row, 1)) => Some(row),
                 Some((row, n)) => {
+                    debug_assert!(n > 0, "a group that comes out no times");
                     self.copies = Some((row.clone(), n - 1));
                     Some(row)
                 }
@@ -8417,6 +8460,11 @@ impl Node for NestLoopNode {
             self.whole = plan_silent(&self.left_plan);
             self.left.read_whole(ctx);
         }
+    }
+
+    /// (An inner or left join's rows: both sides' columns.)
+    fn row_width(&self) -> Option<usize> {
+        matches!(self.kind, JoinKind::Inner | JoinKind::Left).then_some(self.nleft + self.nright)
     }
 
     /// (An inner or left join, before its first row, not under EXPLAIN ANALYZE: its rows

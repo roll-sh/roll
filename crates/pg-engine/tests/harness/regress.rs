@@ -62,6 +62,12 @@
 //!   `tests/regress/results.tsv`. Run info, `results.tsv` and the report name the engine's build
 //!   profile (`engine_build`, from `roll-engine --version`): debug and release builds once
 //!   differed in 4 units, so compare runs of one profile.
+//! - `PGREGRESS_SERIAL=1`: each file on the reference, then on the engine, then the next file.
+//!   By default the reference runs the schedule ahead on a thread of its own and the engine
+//!   follows file by file (the main suite; a contrib module's files run one side after the other).
+//! - `PGREGRESS_GROUPS=1` (an experiment): each `test:` line's files side by side on both
+//!   servers, as pg_regress runs the schedule. Not the suite's bar: the units' verdicts can
+//!   differ from the run in the schedule's order for reasons of concurrency alone.
 //! - `PGREGRESS_KEEP=1`: keep the reference's database, roles and tablespaces (and the engine's
 //!   data directory, `$PGREGRESS_DIR/enginedata`) at the end, e.g. to dump the regression
 //!   database as `tests/pg_dump.rs` does.
@@ -728,6 +734,16 @@ fn sh(cmd: &mut Command) -> bool {
     cmd.status().is_ok_and(|s| s.success())
 }
 
+/// The schedule's groups: a `test:` line's files, which pg_regress runs side by side.
+fn read_schedule_groups(path: &Path) -> Vec<Vec<String>> {
+    std::fs::read_to_string(path)
+        .expect("parallel_schedule")
+        .lines()
+        .filter_map(|l| l.strip_prefix("test:"))
+        .map(|l| l.split_whitespace().map(str::to_string).collect())
+        .collect()
+}
+
 fn read_schedule(path: &Path) -> Vec<String> {
     std::fs::read_to_string(path)
         .expect("parallel_schedule")
@@ -1344,6 +1360,16 @@ impl EngineProc {
             .stderr(logf)
             .spawn()
             .expect("start roll-engine");
+        // (Its guard from here on: a start that times out below stops the engine. Left
+        // running, it held the binary's copy, and the next run's copy failed: ETXTBSY.)
+        let me = EngineProc {
+            child,
+            bin: bin.to_path_buf(),
+            data: data.to_path_buf(),
+            log: log.to_path_buf(),
+            port,
+            files: files.to_path_buf(),
+        };
         // A loaded machine (parallel builds, a debug binary) can take well over 30s.
         let deadline = Instant::now() + Duration::from_secs(180);
         while std::net::TcpStream::connect(("127.0.0.1", port)).is_err() {
@@ -1360,20 +1386,13 @@ impl EngineProc {
             files.join("postmaster.pid"),
             format!(
                 "{}\n{}\n{started}\n{port}\n\n127.0.0.1\n  {port}001         0\nready   \n",
-                child.id(),
+                me.child.id(),
                 data.display()
             ),
         )
         .unwrap();
         std::fs::create_dir_all(files.join("base")).unwrap();
-        EngineProc {
-            child,
-            bin: bin.to_path_buf(),
-            data: data.to_path_buf(),
-            log: log.to_path_buf(),
-            port,
-            files: files.to_path_buf(),
-        }
+        me
     }
 
     fn restart(&mut self) {
@@ -1722,7 +1741,7 @@ fn last_marker(out: &str) -> Option<usize> {
 /// (output, statuses, resumes, restarted).
 fn run_engine_file(
     cfg: &Config,
-    engine: &mut EngineProc,
+    engine: &std::sync::Mutex<&mut EngineProc>,
     app: &str,
     text: &str,
     ref_out: &str,
@@ -1782,6 +1801,8 @@ fn run_engine_file(
         out.push_str(&o);
         statuses.push(st);
         // (Without running a statement in contrib mode: pg_stat_statements would count it.)
+        // (One file's check and restart at a time: PGREGRESS_GROUPS runs files side by side.)
+        let mut engine = engine.lock().unwrap_or_else(|e| e.into_inner());
         let alive = engine.child.try_wait().ok().flatten().is_none()
             && if contrib_mode() {
                 psql(cfg, &eng, db_name(), "pg_regress", b"\\echo alive\n", 20).1 == "ok"
@@ -1795,6 +1816,7 @@ fn run_engine_file(
             engine.restart();
             restarted = true;
         }
+        drop(engine);
         // The unit psql stopped in.
         let failed = last_marker(&out).map_or(0, |k| k + 1);
         let resumable = matches!(st, "timeout" | "connection lost") || !alive;
@@ -1834,7 +1856,10 @@ fn run_all(cfg: &Config, schedule: &[String]) {
     // waits for a heavy slot.)
     let bin = cfg.root.join("roll-engine.bin");
     let src = std::env::var("PGREGRESS_ENGINE_BIN").unwrap_or_else(|_| env!("CARGO_BIN_EXE_roll-engine").to_string());
-    std::fs::copy(&src, &bin).expect("copy roll-engine");
+    // (Under another name, then renamed: a copy over a binary something still runs fails.)
+    let tmp = cfg.root.join("roll-engine.bin.new");
+    std::fs::copy(&src, &tmp).expect("copy roll-engine");
+    std::fs::rename(&tmp, &bin).expect("copy roll-engine");
     let mut engine = EngineProc::start(&bin, &data, &log, cfg.port, &cfg.root);
     let eng = Target::Engine(cfg.port);
 
@@ -1849,8 +1874,68 @@ fn run_all(cfg: &Config, schedule: &[String]) {
     eprintln!("{}", psql_cmd(cfg, &eng, "postgres", &setup));
     write_run_info(cfg, &src, &before);
 
-    for test in schedule {
-        run_test(cfg, &mut engine, &log, test, &before);
+    // The reference runs ahead on a thread of its own, file after file in the schedule's order,
+    // and the engine takes each file when the reference's output of it is there (it resumes by
+    // it after a crash). Each side has its server, its database and its psql; one after the
+    // other, a quarter of the suite's time was the engine waiting for the reference (151 s of
+    // 658 in a train of 2026-12-18). PGREGRESS_SERIAL=1: one after the other, as before.
+    if std::env::var("PGREGRESS_GROUPS").is_ok_and(|v| v == "1") {
+        // An experiment (agent 363): each `test:` line's files side by side, on the reference
+        // and then on the engine, as pg_regress runs its parallel schedule. The engine is then
+        // seen under concurrent sessions, which the run in the schedule's order never shows; a
+        // panic in the engine's log is put down to every file of its group.
+        let wanted: BTreeSet<&String> = schedule.iter().collect();
+        let groups: Vec<Vec<String>> = read_schedule_groups(&cfg.src.join("parallel_schedule"))
+            .into_iter()
+            .map(|g| g.into_iter().filter(|t| wanted.contains(t)).collect::<Vec<_>>())
+            .filter(|g| !g.is_empty())
+            .collect();
+        let (tx, rx) = std::sync::mpsc::sync_channel::<Vec<RefRun>>(2);
+        std::thread::scope(|scope| {
+            let (before, groups, log) = (&before, &groups, &log);
+            scope.spawn(move || {
+                for group in groups {
+                    let runs: Vec<RefRun> = std::thread::scope(|g| {
+                        let handles: Vec<_> = group.iter().map(|test| g.spawn(move || run_reference(cfg, test, before))).collect();
+                        handles.into_iter().filter_map(|h| h.join().unwrap()).collect()
+                    });
+                    if tx.send(runs).is_err() {
+                        break;
+                    }
+                }
+            });
+            let shared = std::sync::Mutex::new(&mut engine);
+            for runs in rx {
+                std::thread::scope(|g| {
+                    for r in runs {
+                        let shared = &shared;
+                        g.spawn(move || run_engine_shared(cfg, shared, log, r));
+                    }
+                });
+            }
+        });
+    } else if std::env::var("PGREGRESS_SERIAL").is_ok_and(|v| v == "1") {
+        for test in schedule {
+            run_test(cfg, &mut engine, &log, test, &before);
+        }
+    } else {
+        let (tx, rx) = std::sync::mpsc::sync_channel::<RefRun>(8);
+        std::thread::scope(|scope| {
+            let before = &before;
+            scope.spawn(move || {
+                for test in schedule {
+                    // (The engine's side gone, a panic there: no more of the reference's.)
+                    if let Some(r) = run_reference(cfg, test, before)
+                        && tx.send(r).is_err()
+                    {
+                        break;
+                    }
+                }
+            });
+            for r in rx {
+                run_engine(cfg, &mut engine, &log, r);
+            }
+        });
     }
     engine.stop();
     if std::env::var("PGREGRESS_KEEP").is_ok_and(|v| v == "1") {
@@ -2020,69 +2105,94 @@ fn read_run_info(cfg: &Config) -> BTreeMap<String, String> {
     run
 }
 
+/// A file's run on the reference: what the engine's run of it and the file's line need.
+struct RefRun {
+    test: String,
+    app: String,
+    text: String,
+    ref_out: String,
+    ref_st: &'static str,
+    ref_secs: f64,
+    ref_edited: bool,
+}
+
 /// Runs one file of the suite on both sides and saves the outputs under `cfg.out`.
 fn run_test(cfg: &Config, engine: &mut EngineProc, log: &Path, test: &str, before: &BTreeSet<String>) {
-    {
-        let path = cfg.src.join("sql").join(format!("{test}.sql"));
-        let Ok(src) = std::fs::read_to_string(&path) else {
-            eprintln!("{test}: no sql file");
-            return;
-        };
-        let p = prepare(&src, &regress_env(cfg));
-        created_databases(&p.text, &mut CREATED_DBS.lock().unwrap());
-        std::fs::write(cfg.out.join("prepared").join(format!("{test}.sql")), &p.text).unwrap();
-        let rw: String = p
-            .rewrites
-            .iter()
-            .map(|(a, b)| format!("{a}\u{1f}{b}\n"))
-            .collect();
-        std::fs::write(cfg.out.join("prepared").join(format!("{test}.rewrites")), rw).unwrap();
-        let app = format!("pg_regress/{test}");
-
-        let t0 = Instant::now();
-        let (ref_out, ref_st) = psql(cfg, &Target::Reference, db_name(), &app, p.text.as_bytes(), cfg.timeout);
-        let ref_secs = t0.elapsed().as_secs_f64();
-        let raw_len = ref_out.len();
-        let ref_out = shared_tablespace(test, before, ref_out);
-        let ref_edited = ref_out.len() != raw_len;
-        std::fs::write(cfg.out.join("ref").join(format!("{test}.out")), &ref_out).unwrap();
-
-        let log_start = std::fs::metadata(log).map(|m| m.len()).unwrap_or(0);
-        let t0 = Instant::now();
-        let (eng_out, eng_st, resumes, restarted) =
-            run_engine_file(cfg, engine, &app, &p.text, &ref_out);
-        let eng_secs = t0.elapsed().as_secs_f64();
-        std::fs::write(cfg.out.join("engine").join(format!("{test}.out")), &eng_out).unwrap();
-        let log_text = std::fs::read(log).unwrap_or_default();
-        let new_log = String::from_utf8_lossy(&log_text[(log_start as usize).min(log_text.len())..]);
-        let panics: Vec<&str> = new_log
-            .lines()
-            .filter(|l| l.contains("panicked at") || l.contains("stack overflow"))
-            .collect();
-        let mut meta = format!(
-            "ref_status={ref_st}\nengine_status={eng_st}\nref_secs={ref_secs:.1}\nengine_secs={eng_secs:.1}\nrestarted={restarted}\nresumes={resumes}\n"
-        );
-        if ref_edited {
-            meta.push_str("ref_edited=dropped the reference's \"tablespace regress_tblspace already exists\" error\n");
-        }
-        // The panic message is on the line after "panicked at".
-        let lines: Vec<&str> = new_log.lines().collect();
-        for (i, l) in lines.iter().enumerate() {
-            if l.contains("panicked at") || l.contains("stack overflow") {
-                let msg = lines.get(i + 1).copied().unwrap_or("");
-                let _ = writeln!(meta, "panic={} :: {}", l.trim(), msg.trim());
-            }
-        }
-        std::fs::write(cfg.out.join("meta").join(format!("{test}.txt")), meta).unwrap();
-        eprintln!(
-            "{test:<28} ref {ref_st} {ref_secs:>6.1}s  engine {eng_st} {eng_secs:>6.1}s{}",
-            if panics.is_empty() {
-                String::new()
-            } else {
-                format!("  ({} panics)", panics.len())
-            }
-        );
+    if let Some(r) = run_reference(cfg, test, before) {
+        run_engine(cfg, engine, log, r);
     }
+}
+
+/// The reference's half of `run_test`: the file prepared and run on the reference.
+fn run_reference(cfg: &Config, test: &str, before: &BTreeSet<String>) -> Option<RefRun> {
+    let path = cfg.src.join("sql").join(format!("{test}.sql"));
+    let Ok(src) = std::fs::read_to_string(&path) else {
+        eprintln!("{test}: no sql file");
+        return None;
+    };
+    let p = prepare(&src, &regress_env(cfg));
+    created_databases(&p.text, &mut CREATED_DBS.lock().unwrap());
+    std::fs::write(cfg.out.join("prepared").join(format!("{test}.sql")), &p.text).unwrap();
+    let rw: String = p
+        .rewrites
+        .iter()
+        .map(|(a, b)| format!("{a}\u{1f}{b}\n"))
+        .collect();
+    std::fs::write(cfg.out.join("prepared").join(format!("{test}.rewrites")), rw).unwrap();
+    let app = format!("pg_regress/{test}");
+
+    let t0 = Instant::now();
+    let (ref_out, ref_st) = psql(cfg, &Target::Reference, db_name(), &app, p.text.as_bytes(), cfg.timeout);
+    let ref_secs = t0.elapsed().as_secs_f64();
+    let raw_len = ref_out.len();
+    let ref_out = shared_tablespace(test, before, ref_out);
+    let ref_edited = ref_out.len() != raw_len;
+    std::fs::write(cfg.out.join("ref").join(format!("{test}.out")), &ref_out).unwrap();
+    Some(RefRun { test: test.to_string(), app, text: p.text, ref_out, ref_st, ref_secs, ref_edited })
+}
+
+/// The engine's half of `run_test`, and the file's line.
+fn run_engine(cfg: &Config, engine: &mut EngineProc, log: &Path, r: RefRun) {
+    run_engine_shared(cfg, &std::sync::Mutex::new(engine), log, r)
+}
+
+/// `run_engine` for an engine several files run on at once (PGREGRESS_GROUPS).
+fn run_engine_shared(cfg: &Config, engine: &std::sync::Mutex<&mut EngineProc>, log: &Path, r: RefRun) {
+    let RefRun { test, app, text, ref_out, ref_st, ref_secs, ref_edited } = r;
+    let log_start = std::fs::metadata(log).map(|m| m.len()).unwrap_or(0);
+    let t0 = Instant::now();
+    let (eng_out, eng_st, resumes, restarted) = run_engine_file(cfg, engine, &app, &text, &ref_out);
+    let eng_secs = t0.elapsed().as_secs_f64();
+    std::fs::write(cfg.out.join("engine").join(format!("{test}.out")), &eng_out).unwrap();
+    let log_text = std::fs::read(log).unwrap_or_default();
+    let new_log = String::from_utf8_lossy(&log_text[(log_start as usize).min(log_text.len())..]);
+    let panics: Vec<&str> = new_log
+        .lines()
+        .filter(|l| l.contains("panicked at") || l.contains("stack overflow"))
+        .collect();
+    let mut meta = format!(
+        "ref_status={ref_st}\nengine_status={eng_st}\nref_secs={ref_secs:.1}\nengine_secs={eng_secs:.1}\nrestarted={restarted}\nresumes={resumes}\n"
+    );
+    if ref_edited {
+        meta.push_str("ref_edited=dropped the reference's \"tablespace regress_tblspace already exists\" error\n");
+    }
+    // The panic message is on the line after "panicked at".
+    let lines: Vec<&str> = new_log.lines().collect();
+    for (i, l) in lines.iter().enumerate() {
+        if l.contains("panicked at") || l.contains("stack overflow") {
+            let msg = lines.get(i + 1).copied().unwrap_or("");
+            let _ = writeln!(meta, "panic={} :: {}", l.trim(), msg.trim());
+        }
+    }
+    std::fs::write(cfg.out.join("meta").join(format!("{test}.txt")), meta).unwrap();
+    eprintln!(
+        "{test:<28} ref {ref_st} {ref_secs:>6.1}s  engine {eng_st} {eng_secs:>6.1}s{}",
+        if panics.is_empty() {
+            String::new()
+        } else {
+            format!("  ({} panics)", panics.len())
+        }
+    );
 }
 
 // ---------------------------------------------------------------------------------------------

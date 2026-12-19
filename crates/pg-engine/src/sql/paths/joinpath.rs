@@ -5331,11 +5331,15 @@ impl Search<'_, '_, '_> {
                         .iter()
                         .filter(|&&c| self.clauses[c].on && !matches!(self.clauses[c].expr, Expr::Const(..)))
                         .count());
-        if merge_ok && (self.g.mergejoin || jt == Jt::Full) && !merge.is_empty() {
+        // (With merge joins off, PostgreSQL selects no merge clauses (but for a FULL JOIN):
+        // match_unsorted_outer then tries no merge join, and costs none (mergejoinscansel's
+        // probes of a column's actual end).)
+        let merge_on = self.g.mergejoin || jt == Jt::Full;
+        if merge_ok && merge_on && !merge.is_empty() {
             self.sort_inner_and_outer(ri, outer, inner, &merge, &ex);
         }
         if merge_ok {
-            self.match_unsorted_outer(ri, outer, inner, &merge, &ex);
+            self.match_unsorted_outer(ri, outer, inner, if merge_on { &merge } else { &[] }, &ex);
         }
         if (self.g.hashjoin || jt == Jt::Full) && !hash.is_empty() {
             self.hash_inner_and_outer(ri, outer, inner, &hash, &ex);

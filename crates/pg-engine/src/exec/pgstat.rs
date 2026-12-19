@@ -1481,6 +1481,16 @@ pub fn reset_table(ctx: &ExecCtx, rel: u32, shared: bool) {
     }
 }
 
+/// pgstat_copy_relation_stats (index_concurrently_swap): relation `src`'s cumulative counts
+/// (an index's scans, tuples read and fetched, last scan) become `dst`'s, at once, not with
+/// the transaction, as Postgres's.
+pub fn copy_relation_stats(ctx: &ExecCtx, dst: u32, src: u32) {
+    let mut s = ctx.sess.db.pgstat.lock();
+    if let Some(e) = s.tables.get(&src).cloned() {
+        s.tables.insert(dst, e);
+    }
+}
+
 /// pg_stat_reset_single_function_counters: an existing entry stays, zeroed (its calls
 /// read 0, not NULL).
 pub fn reset_function(ctx: &ExecCtx, func: u32) {

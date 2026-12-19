@@ -1,0 +1,420 @@
+> SET enable_seqscan = off
+-- SET
+
+> SET enable_bitmapscan = off
+-- SET
+
+> SET max_parallel_workers_per_gather = 0
+-- SET
+
+> SET min_parallel_index_scan_size = 0
+-- SET
+
+> CREATE COLLATION a352i_ci (provider = icu, locale = 'und-u-ks-level2', deterministic = false)
+-- CREATE COLLATION
+
+> CREATE TABLE a352i_t (id int, m int, n numeric, d text COLLATE "en-x-icu", e text COLLATE a352i_ci, c text COLLATE "C")
+-- CREATE TABLE
+
+> INSERT INTO a352i_t SELECT g, CASE WHEN g % 50 = 0 THEN NULL ELSE g % 7 END,
+>   CASE g % 3 WHEN 0 THEN 1.0 WHEN 1 THEN 1.00 ELSE 2.5 END,
+>   CASE g % 4 WHEN 0 THEN U&'\00E9' WHEN 1 THEN U&'e\0301' WHEN 2 THEN 'b' ELSE NULL END,
+>   CASE g % 3 WHEN 0 THEN 'a' WHEN 1 THEN 'A' ELSE 'b' END,
+>   CASE g % 3 WHEN 0 THEN 'a' WHEN 1 THEN 'A' ELSE 'b' END
+>   FROM generate_series(1, 3000) g
+-- INSERT 0 3000
+
+> CREATE INDEX a352i_m ON a352i_t (m)
+-- CREATE INDEX
+
+> CREATE INDEX a352i_n ON a352i_t (n)
+-- CREATE INDEX
+
+> CREATE INDEX a352i_d ON a352i_t (d)
+-- CREATE INDEX
+
+> CREATE INDEX a352i_e ON a352i_t (e)
+-- CREATE INDEX
+
+> CREATE INDEX a352i_c ON a352i_t (c)
+-- CREATE INDEX
+
+> CREATE INDEX a352i_mc ON a352i_t (m, c)
+-- CREATE INDEX
+
+> VACUUM (ANALYZE) a352i_t
+-- VACUUM
+
+> EXPLAIN (COSTS OFF) SELECT m, count(*) FROM a352i_t GROUP BY m
+QUERY PLAN:text
+GroupAggregate
+  Group Key: m
+  ->  Index Only Scan using a352i_mc on a352i_t
+-- EXPLAIN
+
+> SELECT m, count(*), count(m) FROM a352i_t GROUP BY m ORDER BY m
+m:int4 | count:int8 | count:int8
+0 | 420 | 420
+1 | 420 | 420
+2 | 420 | 420
+3 | 420 | 420
+4 | 420 | 420
+5 | 420 | 420
+6 | 420 | 420
+NULL | 60 | 0
+-- SELECT 8
+
+> SELECT n, count(*) FROM a352i_t GROUP BY n ORDER BY n
+n:numeric | count:int8
+1.00 | 2000
+2.5 | 1000
+-- SELECT 2
+
+> EXPLAIN (COSTS OFF) SELECT d, count(*) FROM a352i_t GROUP BY d
+QUERY PLAN:text
+GroupAggregate
+  Group Key: d
+  ->  Index Only Scan using a352i_d on a352i_t
+-- EXPLAIN
+
+> SELECT d, octet_length(d), count(*) FROM a352i_t GROUP BY d ORDER BY d, octet_length(d)
+d:text | octet_length:int4 | count:int8
+b | 1 | 750
+é | 3 | 750
+é | 2 | 750
+NULL | NULL | 750
+-- SELECT 4
+
+> EXPLAIN (COSTS OFF) SELECT e, count(*) FROM a352i_t GROUP BY e
+QUERY PLAN:text
+GroupAggregate
+  Group Key: e
+  ->  Index Only Scan using a352i_e on a352i_t
+-- EXPLAIN
+
+> SELECT lower(e), count(*) FROM a352i_t GROUP BY e ORDER BY 1
+lower:text | count:int8
+a | 2000
+b | 1000
+-- SELECT 2
+
+> SELECT e COLLATE "C" AS e, count(*) FROM a352i_t GROUP BY e COLLATE "C" ORDER BY 1
+e:text | count:int8
+A | 1000
+a | 1000
+b | 1000
+-- SELECT 3
+
+> EXPLAIN (COSTS OFF) SELECT c COLLATE "en-x-icu" AS c, count(*) FROM a352i_t GROUP BY c COLLATE "en-x-icu"
+QUERY PLAN:text
+HashAggregate
+  Group Key: (c)::text
+  ->  Index Only Scan using a352i_mc on a352i_t
+-- EXPLAIN
+
+> SELECT c COLLATE "en-x-icu" AS c, count(*) FROM a352i_t GROUP BY c COLLATE "en-x-icu" ORDER BY 1
+c:text | count:int8
+a | 1000
+A | 1000
+b | 1000
+-- SELECT 3
+
+> SELECT m, sum(m), count(*) FROM a352i_t GROUP BY m ORDER BY m
+m:int4 | sum:int8 | count:int8
+0 | 0 | 420
+1 | 420 | 420
+2 | 840 | 420
+3 | 1260 | 420
+4 | 1680 | 420
+5 | 2100 | 420
+6 | 2520 | 420
+NULL | NULL | 60
+-- SELECT 8
+
+> SELECT m, count(*) FROM a352i_t WHERE m > 2 GROUP BY m ORDER BY m
+m:int4 | count:int8
+3 | 420
+4 | 420
+5 | 420
+6 | 420
+-- SELECT 4
+
+> EXPLAIN (COSTS OFF) SELECT c, count(*) FROM a352i_t GROUP BY m, c
+QUERY PLAN:text
+GroupAggregate
+  Group Key: m, c
+  ->  Index Only Scan using a352i_mc on a352i_t
+-- EXPLAIN
+
+> SELECT c, m, count(*) FROM a352i_t GROUP BY m, c ORDER BY m, c
+c:text | m:int4 | count:int8
+A | 0 | 140
+a | 0 | 140
+b | 0 | 140
+A | 1 | 140
+a | 1 | 140
+b | 1 | 140
+A | 2 | 140
+a | 2 | 140
+b | 2 | 140
+A | 3 | 140
+a | 3 | 140
+b | 3 | 140
+A | 4 | 140
+a | 4 | 140
+b | 4 | 140
+A | 5 | 139
+a | 5 | 140
+b | 5 | 141
+A | 6 | 141
+a | 6 | 140
+b | 6 | 139
+A | NULL | 20
+a | NULL | 20
+b | NULL | 20
+-- SELECT 24
+
+> SELECT m, count(*) FROM a352i_t GROUP BY c, m ORDER BY m, count(*)
+m:int4 | count:int8
+0 | 140
+0 | 140
+0 | 140
+1 | 140
+1 | 140
+1 | 140
+2 | 140
+2 | 140
+2 | 140
+3 | 140
+3 | 140
+3 | 140
+4 | 140
+4 | 140
+4 | 140
+5 | 139
+5 | 140
+5 | 141
+6 | 139
+6 | 140
+6 | 141
+NULL | 20
+NULL | 20
+NULL | 20
+-- SELECT 24
+
+> SET enable_sort = off
+-- SET
+
+> EXPLAIN (COSTS OFF) SELECT m, count(*) FROM a352i_t GROUP BY m
+QUERY PLAN:text
+GroupAggregate
+  Group Key: m
+  ->  Index Only Scan using a352i_mc on a352i_t
+-- EXPLAIN
+
+> SELECT m, count(*) FROM a352i_t GROUP BY m
+m:int4 | count:int8
+0 | 420
+1 | 420
+2 | 420
+3 | 420
+4 | 420
+5 | 420
+6 | 420
+NULL | 60
+-- SELECT 8
+
+> SELECT c, m, count(*) FROM a352i_t GROUP BY c, m
+c:text | m:int4 | count:int8
+A | 0 | 140
+a | 0 | 140
+b | 0 | 140
+A | 1 | 140
+a | 1 | 140
+b | 1 | 140
+A | 2 | 140
+a | 2 | 140
+b | 2 | 140
+A | 3 | 140
+a | 3 | 140
+b | 3 | 140
+A | 4 | 140
+a | 4 | 140
+b | 4 | 140
+A | 5 | 139
+a | 5 | 140
+b | 5 | 141
+A | 6 | 141
+a | 6 | 140
+b | 6 | 139
+A | NULL | 20
+a | NULL | 20
+b | NULL | 20
+-- SELECT 24
+
+> CREATE TABLE a352i_g (id int, m int)
+-- CREATE TABLE
+
+> INSERT INTO a352i_g SELECT g, g % 57 FROM generate_series(1, 5700) g
+-- INSERT 0 5700
+
+> CREATE INDEX a352i_gm ON a352i_g (m)
+-- CREATE INDEX
+
+> VACUUM (ANALYZE) a352i_g
+-- VACUUM
+
+> EXPLAIN (COSTS OFF) SELECT m, count(*) FROM a352i_g GROUP BY m
+QUERY PLAN:text
+GroupAggregate
+  Group Key: m
+  ->  Index Only Scan using a352i_gm on a352i_g
+-- EXPLAIN
+
+> SELECT m, count(*) FROM a352i_g GROUP BY m
+m:int4 | count:int8
+0 | 100
+1 | 100
+2 | 100
+3 | 100
+4 | 100
+5 | 100
+6 | 100
+7 | 100
+8 | 100
+9 | 100
+10 | 100
+11 | 100
+12 | 100
+13 | 100
+14 | 100
+15 | 100
+16 | 100
+17 | 100
+18 | 100
+19 | 100
+20 | 100
+21 | 100
+22 | 100
+23 | 100
+24 | 100
+25 | 100
+26 | 100
+27 | 100
+28 | 100
+29 | 100
+30 | 100
+31 | 100
+32 | 100
+33 | 100
+34 | 100
+35 | 100
+36 | 100
+37 | 100
+38 | 100
+39 | 100
+40 | 100
+41 | 100
+42 | 100
+43 | 100
+44 | 100
+45 | 100
+46 | 100
+47 | 100
+48 | 100
+49 | 100
+50 | 100
+51 | 100
+52 | 100
+53 | 100
+54 | 100
+55 | 100
+56 | 100
+-- SELECT 57
+
+> RESET enable_sort
+-- RESET
+
+> CREATE TABLE a352i_l (id int, k int)
+-- CREATE TABLE
+
+> INSERT INTO a352i_l SELECT g, CASE WHEN g <= 70000 THEN 1 ELSE 2 + g % 3 END FROM generate_series(1, 80000) g
+-- INSERT 0 80000
+
+> CREATE INDEX a352i_lk ON a352i_l (k)
+-- CREATE INDEX
+
+> VACUUM (ANALYZE) a352i_l
+-- VACUUM
+
+> SELECT k, count(*) FROM a352i_l GROUP BY k ORDER BY k
+k:int4 | count:int8
+1 | 70000
+2 | 3333
+3 | 3333
+4 | 3334
+-- SELECT 4
+
+> SET max_parallel_workers_per_gather = 2
+-- SET
+
+> SET parallel_setup_cost = 0
+-- SET
+
+> SET parallel_tuple_cost = 0
+-- SET
+
+> SET min_parallel_index_scan_size = 0
+-- SET
+
+> EXPLAIN (COSTS OFF) SELECT k, count(*) FROM a352i_l GROUP BY k ORDER BY k
+QUERY PLAN:text
+Finalize GroupAggregate
+  Group Key: k
+  ->  Gather Merge
+        Workers Planned: 2
+        ->  Partial GroupAggregate
+              Group Key: k
+              ->  Parallel Index Only Scan using a352i_lk on a352i_l
+-- EXPLAIN
+
+> SELECT k, count(*) FROM a352i_l GROUP BY k ORDER BY k
+k:int4 | count:int8
+1 | 70000
+2 | 3333
+3 | 3333
+4 | 3334
+-- SELECT 4
+
+> EXPLAIN (COSTS OFF) SELECT m, count(*), count(m) FROM a352i_t GROUP BY m ORDER BY m
+QUERY PLAN:text
+Finalize GroupAggregate
+  Group Key: m
+  ->  Gather Merge
+        Workers Planned: 2
+        ->  Partial GroupAggregate
+              Group Key: m
+              ->  Parallel Index Only Scan using a352i_mc on a352i_t
+-- EXPLAIN
+
+> SELECT m, count(*), count(m) FROM a352i_t GROUP BY m ORDER BY m
+m:int4 | count:int8 | count:int8
+0 | 420 | 420
+1 | 420 | 420
+2 | 420 | 420
+3 | 420 | 420
+4 | 420 | 420
+5 | 420 | 420
+6 | 420 | 420
+NULL | 60 | 0
+-- SELECT 8
+
+> RESET ALL
+-- RESET
+
+> DROP TABLE a352i_t, a352i_l, a352i_g
+-- DROP TABLE
+
+> DROP COLLATION a352i_ci
+-- DROP COLLATION
+

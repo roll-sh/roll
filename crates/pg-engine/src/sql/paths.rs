@@ -392,6 +392,8 @@ fn user_ops(cat: &crate::catalog::Catalog, fam_ops: &[Vec<(u32, char, u32)>]) ->
 /// A base relation as path generation sees it.
 struct Rel {
     table: Arc<Table>,
+    /// The ends the planner had read when it made this (`ScanPlan::probed`).
+    probed: crate::sql::plan::ProbedEnds,
     size: RelSize,
     allvisfrac: f64,
     /// Restriction clauses (conjuncts over the table row, gating ones left out).
@@ -2181,6 +2183,10 @@ struct Planner<'c, 'a> {
     g: Gucs,
     /// Columns' actual (min, max), read once (get_actual_variable_range).
     ends: std::cell::RefCell<std::collections::HashMap<(u32, usize, bool), Option<Value>>>,
+    /// Re-deriving a planned scan's estimates for EXPLAIN's text (`describe_need`,
+    /// `parallel::partial_scans`): its end probes count nothing in pg_stat, as PostgreSQL's
+    /// planner probes once, planning.
+    rederived: bool,
     /// The next `paths` call's matches of the clauses to the indexes, kept from another
     /// call over clauses of the same shapes (`ScanChoice::rechoose`).
     skel: std::cell::RefCell<Option<Arc<Skel>>>,
@@ -2277,6 +2283,7 @@ impl<'c, 'a> Planner<'c, 'a> {
             cat: ctx.catalog(),
             g: Gucs::read(ctx),
             ends: Default::default(),
+            rederived: false,
             skel: Default::default(),
             removed: Default::default(),
             whole_rows: Default::default(),
@@ -2311,6 +2318,22 @@ impl<'c, 'a> Planner<'c, 'a> {
     /// get_actual_variable_range: the column's current min or max, when a btree index
     /// (default operator class, no predicate) has it as its first column. Only the end asked
     /// for is read.
+    /// `new` for re-deriving a planned scan's estimates (`rederived`), with the ends its
+    /// planning read (`ScanPlan::probed`).
+    fn rederiving(ctx: &'c ExecCtx<'a>, s: &ScanPlan) -> Self {
+        let p = Planner { rederived: true, ..Planner::new(ctx) };
+        if let Some(e) = &s.probed.0 {
+            p.ends.borrow_mut().extend(e.iter().map(|(k, v)| (*k, v.clone())));
+        }
+        p
+    }
+
+    /// The ends read so far (`Rel::probed`).
+    fn probed(&self) -> crate::sql::plan::ProbedEnds {
+        let e = self.ends.borrow();
+        crate::sql::plan::ProbedEnds((!e.is_empty()).then(|| Arc::new(e.clone())))
+    }
+
     fn endpoint(&self, v: &VarRef, min: bool) -> Option<Value> {
         if v.expr.is_some() {
             return None;
@@ -2340,8 +2363,10 @@ impl<'c, 'a> Planner<'c, 'a> {
                             && !matches!(c.opclass, 4217..=4219)
                     })
             });
+        // (A re-derivation's, of a key its planning's relation didn't read (a clause the scan
+        // took later, as a join's parameter): counted and marked by nothing, `column_end`.)
         let r = if indexed {
-            crate::exec::scan::column_end(t, v.col, min, self.ctx).ok().flatten()
+            crate::exec::scan::column_end(t, v.col, min, !self.rederived, self.ctx).ok().flatten()
         } else {
             None
         };
@@ -3132,6 +3157,8 @@ impl Planner<'_, '_> {
 
     /// An index path costed over quals `all`, its clause positions made `rel`'s.
     fn rebase(&self, rel: &Rel, all: &[Expr], mut p: IPath) -> IPath {
+        let own: Vec<&Expr> = p.clauses.iter().filter_map(|c| all.get(c.qual)).collect();
+        let rows = self.bitmap_arm_rows(rel, &own);
         for c in &mut p.clauses {
             let q = &all[c.qual];
             c.qual = rel
@@ -3140,8 +3167,26 @@ impl Planner<'_, '_> {
                 .position(|x| x.same_as(q))
                 .unwrap_or(usize::MAX);
         }
-        p.rows = rel.rows;
+        p.rows = rows;
         p
+    }
+
+    /// The rows of an index path in a bitmap tree, whose clauses are `own`: an IndexPath's
+    /// rows are its own parameterization's. In a scan a nested loop parameterizes, a path
+    /// whose clauses read no outer value isn't parameterized (param_info NULL): its rows are
+    /// the relation's under its restriction clauses alone, baserel->rows, which
+    /// cost_bitmap_tree_node charges 0.1 operator a row of; any other has the scan's.
+    fn bitmap_arm_rows(&self, rel: &Rel, own: &[&Expr]) -> f64 {
+        let outer = |e: &Expr| {
+            let mut found = false;
+            e.walk(&mut |x| found |= matches!(x, Expr::Outer(..)));
+            found
+        };
+        if !rel.quals.iter().any(outer) || own.iter().any(|e| outer(e)) {
+            return rel.rows;
+        }
+        let base: Vec<Expr> = rel.quals.iter().filter(|q| !outer(q)).cloned().collect();
+        costs::clamp_rows(rel.size.tuples * self.sel(rel, &base))
     }
 
 
@@ -3293,6 +3338,7 @@ impl Rel {
     /// The same relation (cheap parts), for re-matching clauses.
     fn shallow(&self) -> Rel {
         Rel {
+            probed: self.probed.clone(),
             table: self.table.clone(),
             size: self.size,
             allvisfrac: self.allvisfrac,
@@ -4218,6 +4264,7 @@ impl Planner<'_, '_> {
             params: s.params.0.clone(),
             fdw: None,
             sels: SelMemo::default(),
+            probed: Default::default(),
         };
         {
             let mut pq = self.phv_quals.borrow_mut();
@@ -4237,8 +4284,17 @@ impl Planner<'_, '_> {
             let q = (rel.qual_startup, rel.qual_cost);
             rel.fdw = Some(crate::ext::postgres_fdw::join::base_path_cost(&o, rel.rows, size.tuples, size.pages, q, local_sel, self.g.seq_page_cost));
         }
+        rel.probed = self.probed();
         Some(rel)
     }
+}
+
+/// A type whose equal values are the same value (no scale, padding, signed zero or
+/// collation-equal strings: the column's collation is checked apart): a set operation's arm
+/// of such columns may be read in an index's order.
+fn setop_arm_plain(t: &DataType) -> bool {
+    use DataType as T;
+    matches!(t, T::Bool | T::Int2 | T::Int4 | T::Int8 | T::Oid | T::Date | T::Timestamp(_) | T::Timestamptz(_) | T::Text)
 }
 
 /// A scan's restriction clauses (`Rel::quals`): its filter's conjuncts that read the row.
@@ -4459,6 +4515,7 @@ fn to_bitmap(rel: &Rel, b: &BPath) -> BitmapQual {
 /// Record path `p` in the scan.
 fn apply(rel: &Rel, s: &mut ScanPlan, p: &Path) {
     s.params = crate::sql::plan::ScanParams(rel.params.clone());
+    s.probed = rel.probed.clone();
     s.est = crate::sql::plan::ScanEst(Some((p.startup, p.total)), p.rows);
     s.pred_implied = None;
     match &p.kind {
@@ -4795,7 +4852,11 @@ impl Planner<'_, '_> {
             BitmapQual::Index { index, quals, .. } => {
                 let ix = rel.indexes.iter().position(|i| i.ix.oid == index.oid)?;
                 let cs = iclauses(&rel.indexes[ix], quals, rel);
-                BPath::Index(self.index_path(rel, ix, cs, Vec::new(), false, false))
+                let own: Vec<&Expr> = quals.iter().map(|q| &q.orig).collect();
+                let rows = self.bitmap_arm_rows(rel, &own);
+                let mut p = self.index_path(rel, ix, cs, Vec::new(), false, false);
+                p.rows = rows;
+                BPath::Index(p)
             }
             BitmapQual::And(l) => {
                 self.bitmap_and(l.iter().map(|x| self.bpath(rel, x)).collect::<Option<_>>()?)
@@ -4985,7 +5046,7 @@ fn describe_need(ctx: &ExecCtx, s: &ScanPlan, par: Option<(usize, f64)>, needed:
     if matches!(s.access, Access::Unplanned) {
         return None;
     }
-    let p = Planner::new(ctx);
+    let p = Planner::rederiving(ctx, s);
     let rel = p.rel(s, needed)?;
     let div = par.map_or(1.0, |(_, d)| d);
     let prows = |r: f64| if par.is_some() { costs::clamp_rows(r / div) } else { r };
@@ -6217,6 +6278,97 @@ impl Planner<'_, '_> {
         }
     }
 
+    /// A sorted set operation's arms in an index's order (generate_union_paths /
+    /// generate_nonunion_paths: each arm's cheapest path in the set operation's pathkeys,
+    /// get_cheapest_path_for_pathkeys, an index path in that order or the cheapest path
+    /// sorted). A scan holds one access path, chosen here before EXPLAIN's tree decides the
+    /// set operation's form, so the two candidates are whole plans: `p` as it is (its arms'
+    /// cheapest paths) and `p` with every arm that has such an index path reading it. The
+    /// one whose tree costs less in total stays, by the tree's own costs
+    /// (`explain::total_and_gathers`: the one place the hashed and the sorted forms are
+    /// weighed): the arms change only where the sorted form over them wins.
+    /// Only where equal values are the same value in every column (`setop_arm_plain`): the
+    /// value a set operation keeps of equal ones that differ follows its Sorts' order, and an
+    /// index's order among equal keys is another.
+    fn setop_arms_in_order(&self, p: &mut Plan) {
+        let mut variant = p.clone();
+        let changed = match &mut variant {
+            Plan::Sort { input, .. } => self.order_setop_arms(take(input)),
+            so => self.order_setop_arms(so),
+        };
+        if !changed {
+            return;
+        }
+        let (as_is, ordered) = (Arc::new(p.clone()), Arc::new(variant));
+        let cost = |x: &Arc<Plan>| crate::sql::explain::total_and_gathers(x, self.ctx).0;
+        if cost(&ordered) < cost(&as_is) {
+            *p = Arc::try_unwrap(ordered).unwrap_or_else(|a| (*a).clone());
+        }
+    }
+
+    fn order_setop_arms(&self, so: &mut Plan) -> bool {
+        use crate::sql::plan::SetOpKind;
+        let Plan::SetOp { kind, all, left, right, nondet, .. } = so else {
+            return false;
+        };
+        // (A UNION ALL is an Append: no order of its own.)
+        if *kind == SetOpKind::Union && *all {
+            return false;
+        }
+        let types = analyzejoins::col_types(left);
+        if nondet.iter().any(Option::is_some) || types.is_empty() || !types.iter().all(setop_arm_plain) {
+            return false;
+        }
+        let union = *kind == SetOpKind::Union;
+        let mut changed = false;
+        for arm in [left, right] {
+            // (A UNION's arm that is a UNION: one list of arms.)
+            if union && matches!(&**arm, Plan::SetOp { kind: SetOpKind::Union, all: false, .. }) {
+                changed |= self.order_setop_arms(take(arm));
+                continue;
+            }
+            // A sequential scan through projections of its columns.
+            let mut q: &Plan = arm;
+            let scan = loop {
+                match q {
+                    Plan::Project { input, exprs } if exprs.iter().all(|e| matches!(e, Expr::Col(..))) => q = input,
+                    Plan::Scan(s) => break matches!(s.access, Access::Seq) && s.index.is_none(),
+                    _ => break false,
+                }
+            };
+            if !scan || analyzejoins::col_types(arm) != types {
+                continue;
+            }
+            let keys: Vec<SortKey> = types
+                .iter()
+                .enumerate()
+                .map(|(i, t)| SortKey { expr: Expr::Col(i, t.clone()), desc: false, nulls_first: false, using: None })
+                .collect();
+            // (The arm was planned with its level: its scan's path chosen again, for the order.)
+            let mut fresh = (**arm).clone();
+            let mut q = &mut fresh;
+            loop {
+                match q {
+                    Plan::Project { input, .. } => q = take(input),
+                    Plan::Scan(s) => {
+                        let mut again = unchosen(s, s.filter.clone());
+                        again.written = s.written.clone();
+                        again.access = Access::Unplanned;
+                        **s = again;
+                        break;
+                    }
+                    _ => break,
+                }
+            }
+            let mut tmp = Plan::Sort { input: Arc::new(fresh), keys };
+            if self.ordered_scan(&mut tmp, &vec![true; types.len()], None) && !matches!(tmp, Plan::Sort { .. }) {
+                *arm = Arc::new(tmp);
+                changed = true;
+            }
+        }
+        changed
+    }
+
     /// pull_up_simple_union_all / set_append_rel_size: a filter over a UNION ALL of arms
     /// goes into each arm, its columns replaced by what the arm computes; an arm the
     /// clauses (simplified with its constants) reject drops out. Whether `p` changed.
@@ -6644,12 +6796,29 @@ impl Planner<'_, '_> {
             _ => None,
         };
         let all_cols = mapped.iter().all(|e| col_of(e).is_some());
+        // (A key that is an expression an index of the table leads with: the index's order
+        // is the grouping's by that key too, an index expression's pathkey.)
+        let Some(rel) = self.rel(s, &scan_needed) else {
+            return false;
+        };
+        let indexed = |e: &Expr| {
+            !e.columns().is_empty()
+                && rel.indexes.iter().any(|ii| ii.am == Am::Btree && ii.keys.first().is_some_and(|k| !matches!(k, Expr::Col(..)) && same_key(k, e)))
+        };
         let mut merge: Vec<Expr> = Vec::new();
         let mut merge_coll: Vec<Option<String>> = Vec::new();
-        for (i, coll) in mapped.into_iter().filter_map(|e| col_of(&e)) {
-            let e = Expr::Col(i, s.table.columns[i].ty.clone());
+        for m in mapped {
+            let (e, coll) = match col_of(&m) {
+                Some((i, coll)) => {
+                    let e = Expr::Col(i, s.table.columns[i].ty.clone());
+                    let coll = coll.or_else(|| derived_collation(&s.table, &e));
+                    (e, coll)
+                }
+                None if indexed(&m) => (m, None),
+                None => continue,
+            };
             if !merge.iter().any(|x| same_key(x, &e)) {
-                merge_coll.push(coll.or_else(|| derived_collation(&s.table, &e)));
+                merge_coll.push(coll);
                 merge.push(e);
             }
         }
@@ -6689,9 +6858,6 @@ impl Planner<'_, '_> {
         // (Each key's own collation, `merge_coll`: an index keyed under it groups the key, one
         // under another is no pathkey of the grouping's, build_index_pathkeys.)
         let want = Want { keys, limit: None, merge, merge_coll, group: true };
-        let Some(rel) = self.rel(s, &scan_needed) else {
-            return false;
-        };
         if rel.indexes.is_empty() {
             let want = Want { keys: Vec::new(), ..want };
             self.plan_scan(s, &scan_needed, &want, 0);
@@ -7583,11 +7749,13 @@ impl ScanChoice {
     /// are checked), and that the new plan still takes no Gather (`planned_total` of it).
     ///
     /// `placed`'s own access path isn't read (`optimize::add_filter_unindexed` places it).
-    pub fn rechoose(&self, kept: &ScanPlan, placed: Box<ScanPlan>, ctx: &ExecCtx) -> Option<Box<ScanPlan>> {
+    /// `rederived`: a replay checking the choice (`check_rechoose`), whose end probes count
+    /// nothing (`Planner::rederived`); a custom plan's choice is planning, counted.
+    pub fn rechoose(&self, kept: &ScanPlan, placed: Box<ScanPlan>, rederived: bool, ctx: &ExecCtx) -> Option<Box<ScanPlan>> {
         if !placed.phv_quals.is_empty() || placed.table.oid != self.rel.table.oid || FINAL_FRACTION.get().is_some() {
             return None;
         }
-        let p = Planner::new(ctx);
+        let p = if rederived { Planner::rederiving(ctx, kept) } else { Planner::new(ctx) };
         if p.g != self.gucs {
             return None;
         }
@@ -7654,6 +7822,7 @@ fn unchosen(kept: &ScanPlan, filter: Option<Expr>) -> ScanPlan {
         fdw,
         rtindex,
         est,
+        probed,
     } = kept;
     ScanPlan {
         table: table.clone(),
@@ -7685,6 +7854,7 @@ fn unchosen(kept: &ScanPlan, filter: Option<Expr>) -> ScanPlan {
         fdw: fdw.clone(),
         rtindex: *rtindex,
         est: *est,
+        probed: probed.clone(),
     }
 }
 
@@ -7718,7 +7888,7 @@ pub fn check_rechoose(plan: &Plan, choice: Option<Arc<ScanChoice>>, ctx: &ExecCt
         p = input;
     }
     let Plan::Scan(s) = p else { return };
-    let Some(again) = choice.rechoose(s, s.clone(), ctx) else {
+    let Some(again) = choice.rechoose(s, s.clone(), true, ctx) else {
         assert!(!settled(), "no scan chosen again for its own values: {s:?}");
         return;
     };
@@ -8255,6 +8425,7 @@ pub fn index_order_collated(ctx: &ExecCtx, s: &ScanPlan) -> Vec<(SortKey, Option
         conjuncts(f.clone(), &mut quals);
     }
     let rel = Rel {
+        probed: Default::default(),
         table: s.table.clone(),
         size: RelSize {
             pages: 0.0,

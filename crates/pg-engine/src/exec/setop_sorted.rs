@@ -45,6 +45,9 @@ pub(super) struct Order {
 pub(super) struct Counted {
     pub(super) at: usize,
     pub(super) arms: Vec<usize>,
+    /// The arms the plan reads in order already, no Sort over them (`SetOpOrder::presorted`):
+    /// no Sort's figures are theirs.
+    pub(super) presorted: Vec<bool>,
 }
 
 impl Order {
@@ -228,7 +231,7 @@ impl<'a> Sorts<'a> {
                 Slot::Sort(s) => {
                     let (rows, method, kb) = s.finish(ctx)?;
                     let key = match (self.counted, self.merged) {
-                        (Some(c), true) => c.arms.get(i).copied(),
+                        (Some(c), true) => c.arms.get(i).copied().filter(|_| !c.presorted.get(i).copied().unwrap_or(false)),
                         (Some(c), false) => Some(c.at),
                         (None, _) => None,
                     };
