@@ -14,6 +14,9 @@ export const commitsHref = (repo: string, rev: string, path?: string) =>
 /** Each part of a tag encoded (a tag may hold `/`). */
 const tagPath = (tag: string) => tag.split("/").map(encodeURIComponent).join("/");
 export const releasesHref = (repo: string) => `/${repo}/releases`;
+/** A repo's milestones (`?state=closed` the closed ones), one by its number, or the writers' form. */
+export const milestonesHref = (repo: string, closed?: boolean) => `/${repo}/milestones${closed ? "?state=closed" : ""}`;
+export const milestoneHref = (repo: string, number: number | "new") => `/${repo}/milestones/${number}`;
 export const releaseHref = (repo: string, tag: string) => `/${repo}/releases/tag/${tagPath(tag)}`;
 export const newReleaseHref = (repo: string, tag?: string) => `/${repo}/releases/new${tag ? `?tag=${encodeURIComponent(tag)}` : ""}`;
 export const branchesHref = (repo: string, tab?: "tags") => `/${repo}/branches${tab ? "?tab=tags" : ""}`;
