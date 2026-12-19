@@ -2090,8 +2090,16 @@ fn need_fresh(ext: &Extensions, what: &str) -> Result<(), Error> {
 /// for the refusal.
 async fn shares_production_data(apps: &Arc<Apps>, id: &str, env: &str, put: &Value, before: &Value) -> Result<Option<String>, Error> {
     let none = matches!(put.get("data"), Some(Value::Null)) || put.get("data").and_then(Value::as_str) == Some("none");
+    // A preview's environment (`pv-`, or ephemeral) has no data of its own: made new without a
+    // `data`, it shares production's too unless roll previews branches it, and roll previews asks
+    // as the operator, whom the check never stops. `ephemeral` is the caller's to choose (a `pv-`
+    // name is roll previews' only), so it isn't let past the check (review of #3046).
     let preview = env.starts_with("pv-") || put.get("ephemeral") == Some(&Value::Bool(true)) || before.get("ephemeral") == Some(&Value::Bool(true));
-    if !none || env == crate::model::PRODUCTION || preview || !(before.is_null() || before.get("data").is_some()) {
+    let shares = match before.is_null() {
+        true => none || (preview && put.get("data").is_none()),
+        false => none && before.get("data").is_some(),
+    };
+    if !shares || env == crate::model::PRODUCTION {
         return Ok(None);
     }
     let sid = id.to_string();

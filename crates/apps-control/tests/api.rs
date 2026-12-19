@@ -2465,6 +2465,9 @@ async fn variables_are_sealed_masked_and_revealed_only_on_their_route() {
         // Sharing production's database with another environment hands its code production's
         // data: a new one made so, or one with its own turned off (review 34, product gap 1).
         ("PUT", format!("{envs}/next"), json!({ "data": "none" })),
+        // `ephemeral` is the caller's to choose (a `pv-` name is roll previews' own): new and
+        // without its own data, it shares production's too.
+        ("PUT", format!("{envs}/eph"), json!({ "ephemeral": true })),
         ("PUT", format!("{envs}/qa"), json!({ "data": null })),
     ] {
         let (st, stale) = as_ada_with(method, uri.clone(), code_sql::now_ms() - 1, Some(body.clone())).await;
