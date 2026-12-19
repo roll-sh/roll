@@ -3100,7 +3100,7 @@ The twenty-second review (of #2723-#2724, and a pass over repo browsing) found, 
   (`not_a_person` otherwise). The repo header has a Watch button (Participating, All activity,
   Ignore).
 
-## A public repo's pictures can't be filled by strangers (#TAG)
+## A public repo's pictures can't be filled by strangers (#3025)
 
 - roll MCP's gap review 17 (item 9): any commenter could fill a public repo's 2 GiB of comment
   pictures in a day, and a bot's turn token could upload anywhere it reads. A picture now counts
