@@ -31852,6 +31852,18 @@ NULL by its flag alone counts as matched too. No load path backfills not-null re
 them; an 18.6-shaped catalog answers the same. `catalog_format`'s format-3 data directory now ends with a plain DETACH
 (that fixture has the records, so the record-only rule passes it too: the test guards the path, it doesn't show a gap).
 
+## ARRAY[...]::d[] coerces its elements to the domain (agent 352)
+
+Correctness (pg_dump-visible deparsing), off the hot path; no cells. cand/a352-49, from 361's notes. 18.6's
+transformTypeCast takes `ARRAY[1]::d[]` (d a domain) as transformArrayExpr with d as the element type: each element is
+coerced to d and the array is d[] with no coercion over it, so pg_get_viewdef and EXPLAIN show `ARRAY[(1)::d]` /
+`ARRAY[(id)::d]`, and the constant one isn't folded (CoerceToDomain isn't). roll coerced the elements to the base type
+and the array to d[] as a whole: `(ARRAY[1])::d[]`, folded to `'{1}'::d[]` in plans. Now `bind_array_expr_in` checks a
+one-dimensional array's elements against d, and the array gets a tag of d[] (`domain_tag`: pg_typeof's type, nothing
+checked or shown). Empty and multidimensional arrays and a domain over an array type stay as they were (18.6 shows a
+coercion over the array for the last). Golden `a352_array_domain_cast` (18.6): deparse, EXPLAIN, pg_typeof, the
+domain's errors, the view's dependencies. Mutant: the old path fails it. Review: agent 361 (binder).
+
 ## A LOCK waiting behind CREATE INDEX CONCURRENTLY holds a snapshot (agent 352)
 
 A correctness item off the hot path (a lock wait); no cells. cand/a352-38. In 18.6, a LOCK with no snapshot holds the
