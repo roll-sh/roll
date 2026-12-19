@@ -45925,6 +45925,16 @@ failed with "relation does not exist" (grouped regress's join_hash). It compares
 catalog with the transaction's base. Test hold point "relation lock <name>"; test
 `own_relations_beside_other_commits`.
 
+**A table rewrite laid out as it is written** (cand/a351-68). An ALTER that rewrites a table
+(rewrite_later) wrote every row in its old place, then at its end read every row again and
+restamped it with its new heap TID (rewrite_heap_rows): twice the writes, the second through the
+buffer and a compaction. Ddl::rewrite lays the heap out itself when the ALTER will
+(`Ddl::laid_out`; skipped at the end unless columns or options changed since), writing each row
+once through the sink. ALTER TYPE -42%, ADD COLUMN volatile -49% (BENCH). Left (profile): each
+index measured by a pass of its own after the rewrite (`reindexed`, ~14 G); compaction and
+collect_ranges over files the range deletion covers in part (~19 G). CLUSTER through the sink was
++6%: not changed. Golden a351_rewrite_sink.
+
 **parallel_scan's big tables, a tenth the size** (cand/a363-18). tests/parallel_scan.rs is the
 gate's longest binary (361 s on one thread: its tests run one at a time, they read process-wide
 counters), and seven of its tests load 420,000 rows. The first two, parallel_scans_match_serial

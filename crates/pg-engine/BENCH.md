@@ -34664,3 +34664,23 @@ and DDL, the rest").
 |---|---|---|
 | point_select (~36,300 instr/op) | +0.72% median (5: +0.37..+0.79) | +0.37% median (3: +0.17, +0.37, +0.69) |
 | short_txn (~255,000 instr/op) | -9.4, -3.3% (noise) | -0.7, +5.1% (noise) |
+
+## A table rewrite laid out as it is written (2026-12-19, agent 351)
+
+b59 = origin `f2f89c5d67`, n119 = `d897f07ca0` (this change on it; cand/a351-68 is the same change on a later origin).
+`bench/maint3.sh`: bulk.sh's 1M rows COPY'd into `m (id, a, b text, c float8)`, indexes on a and id, 10% deleted,
+CHECKPOINT; that data dir made once by b59, copied afresh for every arm and cell. User instructions of the server's
+cgroup from the statement until quiet 3 s (its flushes and compactions counted), B/N/N/B, lane C; each arm after
+`tools/train-wait.sh --measure` (no train in 18:08–18:20 UTC).
+
+| cell | b59 | n119 | n119 / b59 | 18.6 |
+|---|---:|---:|---:|---:|
+| ALTER COLUMN c TYPE numeric | 53.23 / 53.23 G | 30.87 / 30.86 G | 0.580 | 11.6 G |
+| ADD COLUMN d int DEFAULT (random() * 100)::int | 46.40 / 46.40 G | 23.55 / 23.55 G | 0.508 | 8.3 G |
+| CLUSTER m USING m_a (not changed by the candidate; n119 had its rows through the sink) | 57.98 / 57.96 G | 61.48 / 61.47 G | 1.060 | 8.9 G |
+| VACUUM FULL m (control) | 15.22 / 15.22 G | 15.22 / 15.22 G | 1.000 | 7.1 G |
+
+18.6: `bench/maint.sh` the same morning (its table made by CREATE TABLE AS, one run a cell). Where the rest goes
+(call-graph profile of n118, ADD COLUMN): each index measured by a pass of its own after the rewrite
+(`reindexed`, `measure_rows_with`, ~14 G), compaction and `collect_ranges` over files the rewrite's range
+deletion covers in part (~19 G on the background thread), the rewrite loop itself (~15 G).
