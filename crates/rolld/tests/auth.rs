@@ -1833,21 +1833,22 @@ async fn a_member_reaches_the_projects_databases_and_services_as_their_role_allo
     assert_eq!(does(bob, M::DELETE, svc.clone(), None, None).await.0, 403);
     let values = |who: usize, env: &str| does(who, M::GET, format!("{svc}/environments/{env}/variables/values"), None, None);
     assert_eq!(values(bob, "production").await.0, 403, "production's values are its admins'");
-    // Once the service links a database, production's links reach every environment without data
-    // of its own: staging is production's to a developer then (its REDIS_URL is the protected
-    // database's), and only an environment with data of its own (a branch) is theirs.
+    // An environment sharing production's data (an admin's choice, made before anything was
+    // linked) is production's to a developer once the service links a database (its REDIS_URL is
+    // the protected database's); one with data of its own (a new one's default, staging's) stays
+    // theirs.
+    let (s, v) = does(ada, M::PUT, format!("{svc}/environments/shared"), Some(serde_json::json!({ "data": "none" })), None).await;
+    assert!(s < 300, "an admin makes shared sharing production's data: {s} {v}");
     let (s, v) = does(ada, M::PUT, format!("{svc}/links/redis/{id}"), Some(serde_json::json!({})), None).await;
     assert!(s < 300, "{s} {v}");
+    let (s, v) = values(bob, "shared").await;
+    assert_eq!(s, 403, "shared without data of its own gets production's links: {v}");
+    assert_eq!(does(bob, M::POST, format!("{svc}/environments/shared/deploys"), Some(serde_json::json!({})), None).await.0, 403);
     let (s, v) = values(bob, "staging").await;
-    assert_eq!(s, 403, "staging without data of its own gets production's links: {v}");
-    assert_eq!(does(bob, M::POST, format!("{svc}/environments/staging/deploys"), Some(serde_json::json!({})), None).await.0, 403);
-    let (s, v) = does(ada, M::PUT, format!("{svc}/environments/qa"), Some(serde_json::json!({ "data": "branch" })), None).await;
-    assert!(s < 300, "an admin gives qa data of its own: {s} {v}");
-    let (s, v) = values(bob, "qa").await;
     assert_eq!(s, 200, "a developer reads an environment with data of its own: {v}");
-    // Nor copies staging's values into one that's theirs: a copy is a reveal where it comes from.
-    let (s, v) = does(bob, M::PATCH, format!("{svc}/environments/qa/variables"), Some(serde_json::json!({ "copy_from": "staging", "copy": ["REDIS_URL"] })), None).await;
-    assert_eq!(s, 403, "a copy from staging, which gets production's links, into qa: {v}");
+    // Nor copies shared's values into one that's theirs: a copy is a reveal where it comes from.
+    let (s, v) = does(bob, M::PATCH, format!("{svc}/environments/staging/variables"), Some(serde_json::json!({ "copy_from": "shared", "copy": ["REDIS_URL"] })), None).await;
+    assert_eq!(s, 403, "a copy from shared, which gets production's links, into staging: {v}");
     // Deletes stay with admins.
     let (s, scratch) = does(bob, M::POST, "/v1/redis/databases".into(), Some(serde_json::json!({ "name": "scratch" })), Some(&project)).await;
     assert_eq!(s, 200, "{scratch}");

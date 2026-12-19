@@ -2401,7 +2401,8 @@ async fn variables_are_sealed_masked_and_revealed_only_on_their_route() {
     }
     // Nor copied out into another environment, run with in a job, or opened by its firewall.
     let envs = format!("/v1/apps/services/{id}/environments");
-    assert_eq!(call(&w.api, "PUT", &format!("{envs}/staging"), Some(json!({}))).await.0, StatusCode::OK);
+    // Sharing production's data (made before its data was linked, as the operator).
+    assert_eq!(call(&w.api, "PUT", &format!("{envs}/staging"), Some(json!({ "data": "none" }))).await.0, StatusCode::OK);
     for (method, uri, body) in [
         ("PATCH", format!("{envs}/staging/variables"), json!({ "copy_from": "production", "copy": ["API_KEY"] })),
         ("PUT", format!("{envs}/tmp"), json!({ "variables_from": "production" })),
@@ -2435,6 +2436,9 @@ async fn variables_are_sealed_masked_and_revealed_only_on_their_route() {
     // A database production uses, linked: staging (no data of its own) copies into it.
     let (st, l) = call(&w.api, "PUT", &format!("/v1/apps/services/{id}/links/postgres/main"), Some(json!({}))).await;
     assert!(st.is_success(), "{st} {l}");
+    // An environment with data of its own (a new one's default).
+    let (st, own) = call(&w.api, "PUT", &format!("{envs}/qa"), Some(json!({}))).await;
+    assert!(st == StatusCode::OK && own["data"]["mode"] == "branch", "{st} {own}");
     for (method, uri, body) in [
         ("PATCH", format!("/v1/apps/services/{id}"), json!({ "run": { "start": "env" } })),
         ("POST", format!("{prod}/promote"), json!({ "from": "staging" })),
@@ -2458,6 +2462,10 @@ async fn variables_are_sealed_masked_and_revealed_only_on_their_route() {
         ("POST", format!("{envs}/staging/data/copy/job_x/cutover"), json!({})),
         ("PUT", prod.clone(), json!({ "config": { "payments_api": "https://x.example" } })),
         ("PUT", format!("/v1/apps/services/{id}/links/service/svc_other"), json!({ "prefix": "" })),
+        // Sharing production's database with another environment hands its code production's
+        // data: a new one made so, or one with its own turned off (review 34, product gap 1).
+        ("PUT", format!("{envs}/next"), json!({ "data": "none" })),
+        ("PUT", format!("{envs}/qa"), json!({ "data": null })),
     ] {
         let (st, stale) = as_ada_with(method, uri.clone(), code_sql::now_ms() - 1, Some(body.clone())).await;
         assert_eq!((st, stale["code"].as_str()), (StatusCode::FORBIDDEN, Some("step_up_required")), "{method} {uri}: {stale}");
@@ -3928,7 +3936,8 @@ async fn a_link_puts_its_variables_in_the_instances() {
     let old = key_of(MINTED.lock().iter().rev().find(|l| l.starts_with(&format!("link {rid} "))).unwrap());
     let revoked = |k: &str| MINTED.lock().contains(&format!("unlink {k}"));
     let rbase = format!("/v1/apps/services/{rid}/environments");
-    call(&w.api, "PUT", &format!("{rbase}/staging"), Some(json!({}))).await;
+    // Sharing production's link (data of its own would be a branch of the cluster, with keys of its own).
+    call(&w.api, "PUT", &format!("{rbase}/staging"), Some(json!({"data": "none"}))).await;
     let (_, sd) = call(&w.api, "POST", &format!("{rbase}/staging/deploys"), Some(json!({}))).await;
     let staged = settled(&w, &rid, "staging", sd["id"].as_str().unwrap()).await;
     assert_eq!(staged["status"], "active", "{staged}");
@@ -4181,6 +4190,43 @@ async fn an_environment_with_its_own_data_gets_a_branch_of_each_database() {
     assert_eq!(ours(), [format!("branch main {name}")]);
     assert_eq!(call(&w.api, "DELETE", &format!("/v1/apps/services/{oid}/environments/staging"), None).await.0, StatusCode::NO_CONTENT);
     assert_eq!(ours(), [format!("branch main {name}"), format!("unbranch {name}")]);
+}
+
+/// A new environment's data is its own unless sharing production's is asked for (Railway's,
+/// Render's, Supabase's default; review 34, product gap 1: a staging migration that drops a
+/// column dropped production's). A service with no data linked makes one with no branch; the
+/// operator may make one that shares, which says so; one that shares stays so until it's given
+/// its own. Asking for sharing as a token or a stale session is in
+/// `variables_are_sealed_masked_and_revealed_only_on_their_route`'s production-code list.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_new_environment_gets_its_own_data_unless_it_shares_production() {
+    let w = world().await;
+    let (svc, _) = image_service(&w, "orders", json!({"port": 80})).await;
+    let id = svc["id"].as_str().unwrap().to_string();
+    let base = format!("/v1/apps/services/{id}/environments");
+    let ours = |id: &str| BRANCHED.lock().iter().filter(|l| l.starts_with(&format!("branch {id} "))).count();
+    // Nothing linked: no branch, nothing shared.
+    let (st, e) = call(&w.api, "PUT", &format!("{base}/early"), Some(json!({}))).await;
+    assert!(st == StatusCode::OK && e["data"]["branches"] == json!([]) && e.get("shares_production_data").is_none(), "{st} {e}");
+    assert_eq!(call(&w.api, "PUT", &format!("/v1/apps/services/{id}/links/postgres/orders"), Some(json!({}))).await.0, StatusCode::OK);
+    // Linked: a new staging gets a branch of its own, its DATABASE_URL the branch's.
+    let (st, e) = call(&w.api, "PUT", &format!("{base}/staging"), Some(json!({}))).await;
+    assert!(st == StatusCode::OK && e["data"]["branches"][0]["ref"] == "orders" && e.get("shares_production_data").is_none(), "{st} {e}");
+    assert_eq!(ours("orders"), 1);
+    let (_, v) = call(&w.api, "GET", &format!("{base}/staging/variables/values"), None).await;
+    assert!(v["DATABASE_URL"].as_str().is_some_and(|u| u.contains("?branch=roll-apps-")), "{v}");
+    // The operator shares production's: said, with no branch made.
+    let (st, e) = call(&w.api, "PUT", &format!("{base}/shared"), Some(json!({"data": "none"}))).await;
+    assert!(st == StatusCode::OK && e["shares_production_data"] == true && e["data"].is_null() && e.get("cannot_branch").is_none(), "{st} {e}");
+    assert_eq!(ours("orders"), 1);
+    // Changed otherwise, it keeps sharing: nothing turns a branch on behind it.
+    let (st, e) = call(&w.api, "PUT", &format!("{base}/shared"), Some(json!({"traces": true}))).await;
+    assert!(st == StatusCode::OK && e["shares_production_data"] == true && e["data"].is_null(), "{st} {e}");
+    let (_, v) = call(&w.api, "GET", &format!("{base}/shared/variables/values"), None).await;
+    assert!(v["DATABASE_URL"].as_str().is_some_and(|u| !u.contains("branch=")), "production's: {v}");
+    // Given its own (the dashboard's action): a branch, and it no longer shares.
+    let (st, e) = call(&w.api, "PUT", &format!("{base}/shared"), Some(json!({"data": "branch"}))).await;
+    assert!(st == StatusCode::OK && e["data"]["branches"][0]["ref"] == "orders" && e.get("shares_production_data").is_none(), "{st} {e}");
 }
 
 /// Requests that pile up past an instance's concurrency start more instances, up to
@@ -15349,7 +15395,8 @@ async fn a_developers_deployment_is_held_once_a_link_makes_its_environment_prote
     let (svc, _) = image_service(&w, "api", json!({"port": 80, "min_instances": 1})).await;
     let id = svc["id"].as_str().unwrap().to_string();
     let staging = format!("/v1/apps/services/{id}/environments/staging");
-    assert_eq!(call(&w.api, "PUT", &staging, Some(json!({}))).await.0, StatusCode::OK);
+    // Sharing production's data (made so by the operator; a new one's own is the default).
+    assert_eq!(call(&w.api, "PUT", &staging, Some(json!({"data": "none"}))).await.0, StatusCode::OK);
     let d = person_deploys(&w, &id, "staging", "usr_dev").await;
     let fake = w.fake.clone();
     let running = || fake.instances(&id).into_iter().filter(|(_, dep, st)| *dep == d && *st == FakeState::Running).map(|(n, _, _)| n).collect::<Vec<_>>();

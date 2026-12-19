@@ -380,6 +380,16 @@ function Conditions({ service, env, runner, go }: { service: Service; env: Envir
         </button>
       ),
     });
+  if (env.shares_production_data)
+    lines.push({
+      key: "shares-data",
+      text: env.cannot_branch?.length ? `Shares production's data: ${env.cannot_branch.join(", ")} can't have its own yet.` : "Shares production's database: what it runs, a migration too, writes production's data.",
+      action: env.cannot_branch?.length ? undefined : (
+        <button type="button" className={btn} disabled={runner.busy !== null} onClick={() => runner.run("own-data", () => appsApi.putEnvironment(service.id, env.name, { data: "branch" }))}>
+          Give it its own data
+        </button>
+      ),
+    });
   if (env.paused)
     lines.push({
       key: "paused",

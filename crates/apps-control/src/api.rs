@@ -1471,6 +1471,9 @@ async fn put_env(State(apps): S, Path((id, env)): Path<(String, String)>, ext: E
     {
         check_production_code(&apps, &ext, &id, what).await?;
     }
+    if let Some(what) = shares_production_data(&apps, &id, &env, &put, &before).await? {
+        check_production_code(&apps, &ext, &id, &what).await?;
+    }
     // A new environment starting with another's values reveals them, as `copy_from` does.
     if let Some(from) = put.get("variables_from").and_then(Value::as_str).filter(|f| *f != env && before.is_null()) {
         need_fresh_on(&ext, from, "copying production's variables")?;
@@ -2077,6 +2080,23 @@ fn need_fresh(ext: &Extensions, what: &str) -> Result<(), Error> {
         ))),
         _ => Ok(()),
     }
+}
+
+/// Whether a `PUT` of environment `env` (`before`: as answered, null while it's new) chooses
+/// production's data for it, which hands its code production's databases (review 34, product
+/// gap 1), so it asks [`Apps::check_production_code`]: `data: "none"` (or null) on a new
+/// environment, or on one with data of its own, of a service that links data. Production's is
+/// the databases themselves, a preview's roll previews' branch: neither is asked. What it does,
+/// for the refusal.
+async fn shares_production_data(apps: &Arc<Apps>, id: &str, env: &str, put: &Value, before: &Value) -> Result<Option<String>, Error> {
+    let none = matches!(put.get("data"), Some(Value::Null)) || put.get("data").and_then(Value::as_str) == Some("none");
+    let preview = env.starts_with("pv-") || put.get("ephemeral") == Some(&Value::Bool(true)) || before.get("ephemeral") == Some(&Value::Bool(true));
+    if !none || env == crate::model::PRODUCTION || preview || !(before.is_null() || before.get("data").is_some()) {
+        return Ok(None);
+    }
+    let sid = id.to_string();
+    let links = apps.db(move |s| s.links(&sid)).await?;
+    Ok(links.iter().any(|(k, _, _)| *k != crate::model::LinkKind::Service).then(|| format!("sharing production's database with {env} (its code writes production's data, a migration too)")))
 }
 
 /// [`Apps::check_production_code`] for this request: a fresh session, `reveal` on production too

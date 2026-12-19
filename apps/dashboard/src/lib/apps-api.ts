@@ -844,8 +844,8 @@ export interface EnvironmentPut {
   preflight?: string[] | null;
   /** false: its schedules don't run (deploys and runs still do). */
   scheduled?: boolean;
-  /** Data of its own: a branch of each Postgres and Redis database it links (admin); null goes back. */
-  data?: "branch" | null;
+  /** Data of its own: a branch of each database it links (a new environment's default); `"none"` (or null) shares production's, which asks production's check (reveal there, a fresh sign-in). */
+  data?: "branch" | "none" | null;
   branch?: string | null;
   /** Its name on the roll domain (`<hostname>.<domain>`): the old one stops answering. */
   hostname?: string;
@@ -1062,6 +1062,10 @@ export interface Environment extends EnvironmentSummary {
   closed_by?: string | null;
   /** Data of its own: a branch of each Postgres and Redis database it links. */
   data?: { mode: "branch"; branches: { kind: "postgres" | "redis"; ref: string; /** Its id: a Postgres branch's, a Redis database's. */ branch?: string; name?: string }[] };
+  /** Its links reach production's own data (no data of its own, on a service that links some): what it runs writes production's database. */
+  shares_production_data?: true;
+  /** With `shares_production_data`: what it links, none of which can have its own yet (a tasks tenant), so it keeps sharing. */
+  cannot_branch?: string[];
   /** false: its schedules don't run. */
   scheduled?: false;
   /** A closed environment's interception (roll secrets' placeholders): requests filtered, placeholders swapped, the latest refusals. */
