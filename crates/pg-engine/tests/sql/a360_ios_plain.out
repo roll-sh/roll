@@ -1,0 +1,187 @@
+> CREATE TABLE a360_iop (id int, k int, t text) WITH (autovacuum_enabled = off)
+-- CREATE TABLE
+
+> INSERT INTO a360_iop SELECT g, g % 7, 'v' || g FROM generate_series(1, 3000) g
+-- INSERT 0 3000
+
+> CREATE INDEX a360_iop_id ON a360_iop (id)
+-- CREATE INDEX
+
+> CREATE INDEX a360_iop_k ON a360_iop (k)
+-- CREATE INDEX
+
+> VACUUM ANALYZE a360_iop
+-- VACUUM
+
+> CREATE TABLE a360_ioo (v int) WITH (autovacuum_enabled = off)
+-- CREATE TABLE
+
+> INSERT INTO a360_ioo VALUES (3), (5), (5)
+-- INSERT 0 3
+
+> ANALYZE a360_ioo
+-- ANALYZE
+
+> SET enable_seqscan = off
+-- SET
+
+> SET enable_bitmapscan = off
+-- SET
+
+> SET max_parallel_workers_per_gather = 0
+-- SET
+
+> EXPLAIN (COSTS OFF) SELECT count(*) FROM (SELECT id FROM a360_iop ORDER BY id OFFSET 0) s
+QUERY PLAN:text
+Aggregate
+  ->  Index Only Scan using a360_iop_id on a360_iop
+-- EXPLAIN
+
+> SELECT count(*) FROM (SELECT id FROM a360_iop ORDER BY id OFFSET 0) s
+count:int8
+3000
+-- SELECT 1
+
+> SELECT sum(id), min(id), max(id) FROM (SELECT id FROM a360_iop ORDER BY id OFFSET 0) s
+sum:int8 | min:int4 | max:int4
+4501500 | 1 | 3000
+-- SELECT 1
+
+> SELECT id FROM a360_iop ORDER BY id LIMIT 4 OFFSET 1500
+id:int4
+1501
+1502
+1503
+1504
+-- SELECT 4
+
+> SELECT id FROM a360_iop ORDER BY id DESC LIMIT 3
+id:int4
+3000
+2999
+2998
+-- SELECT 3
+
+> SELECT k, count(*) FROM (SELECT k FROM a360_iop ORDER BY k OFFSET 0) s GROUP BY k ORDER BY k
+k:int4 | count:int8
+0 | 428
+1 | 429
+2 | 429
+3 | 429
+4 | 429
+5 | 428
+6 | 428
+-- SELECT 7
+
+> SET enable_hashjoin = off
+-- SET
+
+> SET enable_mergejoin = off
+-- SET
+
+> SET enable_material = off
+-- SET
+
+> SET enable_memoize = off
+-- SET
+
+> EXPLAIN (COSTS OFF) SELECT o.v, count(*) FROM a360_ioo o JOIN a360_iop i ON i.k = o.v GROUP BY o.v ORDER BY o.v
+QUERY PLAN:text
+Sort
+  Sort Key: o.v
+  ->  HashAggregate
+        Group Key: o.v
+        ->  Nested Loop
+              ->  Seq Scan on a360_ioo o
+                    Disabled: true
+              ->  Index Only Scan using a360_iop_k on a360_iop i
+                    Index Cond: (k = o.v)
+-- EXPLAIN
+
+> SELECT o.v, count(*) FROM a360_ioo o JOIN a360_iop i ON i.k = o.v GROUP BY o.v ORDER BY o.v
+v:int4 | count:int8
+3 | 429
+5 | 856
+-- SELECT 2
+
+> EXPLAIN (COSTS OFF) SELECT o.v, x.k FROM a360_ioo o, LATERAL (SELECT k FROM a360_iop i WHERE i.k >= o.v ORDER BY k LIMIT 2) x ORDER BY 1, 2
+QUERY PLAN:text
+Sort
+  Sort Key: o.v, i.k
+  ->  Nested Loop
+        ->  Seq Scan on a360_ioo o
+              Disabled: true
+        ->  Limit
+              ->  Index Only Scan using a360_iop_k on a360_iop i
+                    Index Cond: (k >= o.v)
+-- EXPLAIN
+
+> SELECT o.v, x.k FROM a360_ioo o, LATERAL (SELECT k FROM a360_iop i WHERE i.k >= o.v ORDER BY k LIMIT 2) x ORDER BY 1, 2
+v:int4 | k:int4
+3 | 3
+3 | 3
+5 | 5
+5 | 5
+5 | 5
+5 | 5
+-- SELECT 6
+
+> RESET enable_memoize
+-- RESET
+
+> RESET enable_material
+-- RESET
+
+> RESET enable_mergejoin
+-- RESET
+
+> RESET enable_hashjoin
+-- RESET
+
+> SELECT pg_stat_force_next_flush()
+pg_stat_force_next_flush:void
+
+-- SELECT 1
+
+> SELECT indexrelname, idx_scan, idx_tup_read, idx_tup_fetch FROM pg_stat_user_indexes WHERE relname = 'a360_iop' ORDER BY 1
+indexrelname:name | idx_scan:int8 | idx_tup_read:int8 | idx_tup_fetch:int8
+a360_iop_id | 4 | 7507 | 0
+a360_iop_k | 7 | 4291 | 0
+-- SELECT 2
+
+> UPDATE a360_iop SET t = t || 'x' WHERE id % 500 = 0
+-- UPDATE 6
+
+> SELECT count(*) FROM (SELECT id FROM a360_iop ORDER BY id OFFSET 0) s
+count:int8
+3000
+-- SELECT 1
+
+> SELECT sum(id) FROM (SELECT id FROM a360_iop ORDER BY id OFFSET 0) s
+sum:int8
+4501500
+-- SELECT 1
+
+> SELECT pg_stat_force_next_flush()
+pg_stat_force_next_flush:void
+
+-- SELECT 1
+
+> SELECT indexrelname, idx_scan, idx_tup_read, idx_tup_fetch FROM pg_stat_user_indexes WHERE relname = 'a360_iop' ORDER BY 1
+indexrelname:name | idx_scan:int8 | idx_tup_read:int8 | idx_tup_fetch:int8
+a360_iop_id | 6 | 13512 | 1930
+a360_iop_k | 7 | 4291 | 0
+-- SELECT 2
+
+> RESET max_parallel_workers_per_gather
+-- RESET
+
+> RESET enable_bitmapscan
+-- RESET
+
+> RESET enable_seqscan
+-- RESET
+
+> DROP TABLE a360_iop, a360_ioo
+-- DROP TABLE
+

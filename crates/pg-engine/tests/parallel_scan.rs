@@ -3938,3 +3938,99 @@ fn an_index_runs_rows_are_taken_again_inner() {
     let noted = pg_engine::exec::partial::spans_noted() - n0;
     assert!(noted > 0 && noted < 5_000, "{noted} spans noted for 100,000 groups");
 }
+
+/// An index-only scan of a table past the heap model (`with_max_versions`, a scan with no
+/// LP_DEAD marks to keep) makes its rows from its entries where they lie
+/// (`ScanNode::next_plain_ios`) and its projection's columns itself (`ios_row`): the rows are
+/// those of the same statements read by index scans, an inner side rescanned before its end (a
+/// LATERAL's LIMIT) included; and the index's counters are `emit`'s: idx_tup_read a row, and
+/// idx_tup_fetch a row once the heap isn't all-visible, as many as EXPLAIN ANALYZE's Heap
+/// Fetches.
+#[test]
+fn a_plain_index_only_scan_makes_rows_from_its_entries() {
+    use pg_engine::exec::scan::{IOS_PLAIN_BATCHES, IOS_PROJECTED};
+    use std::sync::atomic::Ordering::Relaxed;
+    pg_engine::exec::sizing::with_max_versions(500, || {
+        let dir = tempfile::tempdir().unwrap();
+        let engine = open(dir.path());
+        let mut s = engine.connect(1, "postgres", "postgres", "t").unwrap();
+        for q in [
+            "CREATE TABLE iop (id int, k int, t text) WITH (autovacuum_enabled = off)",
+            "INSERT INTO iop SELECT g, g % 7, 'v' || g FROM generate_series(1, 3000) g",
+            "CREATE INDEX iop_id ON iop (id)",
+            "CREATE INDEX iop_k ON iop (k)",
+            "CREATE TABLE ioo (v int)",
+            "INSERT INTO ioo VALUES (3), (5), (5), (99)",
+            "VACUUM ANALYZE iop",
+            "ANALYZE ioo",
+            "SET enable_seqscan = off",
+            "SET enable_bitmapscan = off",
+            "SET max_parallel_workers_per_gather = 0",
+            "SET enable_hashjoin = off",
+            "SET enable_mergejoin = off",
+            "SET enable_material = off",
+            "SET enable_memoize = off",
+        ] {
+            let r = out(&mut s, q);
+            assert!(!r.iter().any(|l| l.starts_with("ERROR")), "{q}: {r:?}");
+        }
+        let queries = [
+            "SELECT count(*) FROM (SELECT id FROM iop ORDER BY id OFFSET 0) s",
+            "SELECT sum(id), min(id), max(id) FROM (SELECT id FROM iop ORDER BY id OFFSET 0) s",
+            "SELECT id FROM iop ORDER BY id LIMIT 4 OFFSET 1500",
+            "SELECT id FROM iop ORDER BY id DESC LIMIT 3",
+            "SELECT id FROM iop WHERE id BETWEEN 100 AND 110 ORDER BY id",
+            "SELECT o.v, x.k FROM ioo o, LATERAL (SELECT k FROM iop i WHERE i.k >= o.v ORDER BY k LIMIT 2) x ORDER BY 1, 2",
+            "SELECT o.v, count(*) FROM ioo o JOIN iop i ON i.k = o.v GROUP BY o.v ORDER BY o.v",
+            "SELECT o.v, (SELECT k FROM iop i WHERE i.k >= o.v ORDER BY k LIMIT 1) FROM ioo o ORDER BY 1",
+            "SELECT o.v FROM ioo o WHERE NOT EXISTS (SELECT 1 FROM iop i WHERE i.k = o.v) ORDER BY 1",
+        ];
+        for q in queries {
+            let plan = out(&mut s, &format!("EXPLAIN (COSTS OFF) {q}")).join("\n");
+            assert!(plan.contains("Index Only Scan"), "{q}: {plan}");
+        }
+        // (The anti join's inner side: rescanned in place, stopped at its first row for 3 and 5,
+        // from its entries where they lie; none for 99.)
+        let (b0, r0) = (IOS_PLAIN_BATCHES.load(Relaxed), pg_engine::exec::scan::INDEX_RESCANS.load(Relaxed));
+        assert_eq!(out(&mut s, queries[8]), vec!["[Int4(99)]".to_string()]);
+        let (b1, r1) = (IOS_PLAIN_BATCHES.load(Relaxed), pg_engine::exec::scan::INDEX_RESCANS.load(Relaxed));
+        assert!(b1 > b0 && r1 > r0, "the inner side's batches {} and rescans {}", b1 - b0, r1 - r0);
+        let (batches, projected) = (IOS_PLAIN_BATCHES.load(Relaxed), IOS_PROJECTED.load(Relaxed));
+        let plain: Vec<Vec<String>> = queries.iter().map(|q| out(&mut s, q)).collect();
+        assert!(IOS_PLAIN_BATCHES.load(Relaxed) > batches, "rows made from the entries where they lie");
+        assert!(IOS_PROJECTED.load(Relaxed) > projected, "a projection's columns made by the scan");
+        out(&mut s, "SET enable_indexonlyscan = off");
+        let by_index: Vec<Vec<String>> = queries.iter().map(|q| out(&mut s, q)).collect();
+        out(&mut s, "RESET enable_indexonlyscan");
+        for ((q, a), b) in queries.iter().zip(&plain).zip(&by_index) {
+            assert_eq!(a, b, "{q}");
+            assert!(!a.is_empty() && !a.iter().any(|l| l.starts_with("ERROR")), "{q}: {a:?}");
+        }
+        // The counters, as "read fetch".
+        let counts = |s: &mut Session| -> (i64, i64) {
+            out(s, "SELECT pg_stat_force_next_flush()");
+            let r = out(s, "SELECT format('%s %s', idx_tup_read, idx_tup_fetch) FROM pg_stat_user_indexes WHERE indexrelname = 'iop_id'");
+            let text = r[0].split('"').nth(1).unwrap_or_else(|| panic!("{r:?}")).to_string();
+            let mut n = text.split(' ').map(|x| x.parse::<i64>().unwrap());
+            (n.next().unwrap(), n.next().unwrap())
+        };
+        let count = "SELECT count(*) FROM (SELECT id FROM iop ORDER BY id OFFSET 0) s";
+        let before = counts(&mut s);
+        assert_eq!(out(&mut s, count), vec!["[Int8(3000)]".to_string()]);
+        let after = counts(&mut s);
+        assert_eq!((after.0 - before.0, after.1 - before.1), (3000, 0), "all-visible: a tuple read a row, no fetch");
+        out(&mut s, "UPDATE iop SET t = t || 'x' WHERE id % 500 = 0");
+        let explained = out(&mut s, &format!("EXPLAIN (ANALYZE, COSTS OFF, TIMING OFF, SUMMARY OFF) {count}")).join("\n");
+        let fetches: i64 = explained
+            .split("Heap Fetches: ")
+            .nth(1)
+            .and_then(|x| x.split(|c: char| !c.is_ascii_digit()).next())
+            .and_then(|x| x.parse().ok())
+            .unwrap_or_else(|| panic!("{explained}"));
+        assert!(fetches > 0, "{explained}");
+        let before = counts(&mut s);
+        assert_eq!(out(&mut s, count), vec!["[Int8(3000)]".to_string()]);
+        let after = counts(&mut s);
+        assert_eq!((after.0 - before.0, after.1 - before.1), (3000, fetches), "not all-visible: EXPLAIN ANALYZE's fetches");
+    });
+}
