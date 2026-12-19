@@ -3254,9 +3254,13 @@ async fn a_masked_field_never_answers_its_clear_value() {
     // A value `_source` prints as it is (a number in a keyword field) has no masked value
     // anywhere else: nothing is answered that `_source` doesn't print.
     assert_eq!(call(&c, "PUT", "/m/_doc/3?refresh=true", r#"{"docid":"d3","kwn":4242}"#, None).await.0, 201);
-    assert_eq!(call(&c, "PUT", "/_plugins/_security/api/roles/mk", &format!(r#"{{{cluster_permissions},"index_permissions":[{{"index_patterns":["m"],"masked_fields":["kwn","pii"],{access}}}]}}"#), None).await.0, 200);
+    assert_eq!(call(&c, "PUT", "/_plugins/_security/api/roles/mk", &format!(r#"{{{cluster_permissions},"index_permissions":[{{"index_patterns":["m"],"fls":["~sha"],"masked_fields":["kwn","pii","sha"],{access}}}]}}"#), None).await.0, 200);
     let (s, text) = call_bytes(&c, "POST", "/m/_search", r#"{"query":{"term":{"docid":"d3"}},"docvalue_fields":["kwn"],"fields":["kwn"],"aggs":{"k":{"terms":{"field":"kwn"}}}}"#, mk.clone()).await;
     assert!(s == 200 && text.contains(r#""kwn":4242"#) && !text.contains(r#""fields""#) && text.contains(r#""buckets":[]"#), "a number in a masked keyword: {s} {text}");
+    // A field that field security hides stays hidden when a mask names it too: mapped, with
+    // no value, as any hidden field is.
+    let (s, text) = call_bytes(&c, "POST", "/m/_search", r#"{"_source":false,"sort":[{"sha":"asc"}],"docvalue_fields":["sha"]}"#, mk.clone()).await;
+    assert!(s == 200 && !text.contains(r#""fields""#) && !text.to_lowercase().contains(CANARY), "a field both hidden and masked: {s} {text}");
 
     // An include list that shows `email.keyword` only through the masked `email`.
     let inc = auth("inc");
