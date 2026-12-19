@@ -1924,22 +1924,46 @@ every app, which only has to read one variable.
   a check gets a plain 400 page saying why, never a `Location`; a `POST` (a provider's
   `response_mode=form_post`) is a 400 too, saying to ask for `query`; any other path there is the
   404 of a host that names nothing.
-- **The app's callback path.** The authorize URL names roll's callback, so it can't say where the
-  app takes the answer. The project's rules do: `oauth_callback_path` (a path on the preview's own
-  host: no query, `#`, `%`, `\`, `..` or `//`; 200 characters at most), `/api/auth/callback/google`
-  (Auth.js's) when unset. It's read when the state is signed and carried in it.
+- **The app's callback path, per provider.** The authorize URL names roll's callback, so it can't
+  say where the app takes the answer. The project's rules do, by the authorize URL's host, read
+  when the state is signed and carried in it. In order:
+  1. `oauth_callback_paths`, a map of provider hosts to paths (`{"github.com":
+     "/auth/github/callback"}`; a lowercase host, no port; 20 at most);
+  2. `oauth_callback_path`, the project's one path, for any provider the map doesn't name;
+  3. Auth.js's `/api/auth/callback/<provider>` for a well-known host: `accounts.google.com`
+     (`google`), `github.com` (`github`), `login.microsoftonline.com` (`microsoft-entra-id`),
+     `gitlab.com` (`gitlab`), `discord.com` (`discord`), `appleid.apple.com` (`apple`),
+     `slack.com` (`slack`), `id.twitch.tv` (`twitch`), `accounts.spotify.com` (`spotify`);
+  4. `/api/auth/callback/google`.
+
+  A path the project set always wins over one roll guesses, so a rule saved before the map
+  keeps working: an Auth.js app with Google and GitHub needs no rule at all, and one with its own
+  paths names each provider in the map (or sets `oauth_callback_path` for its one provider). Every
+  path is a path on the preview's own host: no query, `#`, `%`, `\`, `..` or `//`; 200 characters
+  at most.
+- **A sign-in a page starts.** A single-page app (Supabase's, Firebase's or Clerk's client, or
+  plain code) builds the authorize URL in the browser, so no redirect passes roll's proxy. It sends
+  the browser to `/_roll/oauth/start?to=<the authorize URL, percent-encoded>` on its own host
+  instead. roll's proxy answers it before the app, behind the preview's gate like any of its pages,
+  for a trusted preview only. `to` must be one absolute `https://` URL (also `http://` where roll's
+  previews are plain http, in local development) on a well-known provider's host or one
+  `oauth_callback_paths` names, with exactly one `redirect_uri`, the project's callback. The
+  answer is a 302 to `to` with its `state` wrapped exactly as a service's redirect's is,
+  with `Cache-Control: no-store` and `Referrer-Policy: no-referrer`. Anything else is a plain 400
+  page with no `Location`. It isn't an open redirect: it sends a browser only to a provider host the
+  project named or roll knows, and only with an authorize request whose answer goes to roll's
+  callback, which hands it only to a trusted preview of the project at its own host.
 - **In the app.** Set the OAuth library's redirect URI option to it, which it sends in the
   authorize request and the token exchange alike: Auth.js's `redirectProxyUrl`, Passport's
   `callbackURL`, arctic's `redirectURI`. Outside a preview the variable is unset, and the app's
   usual one applies.
-- **Not yet.** One callback path per project, so an app with several providers on paths of their
-  own (`/api/auth/callback/github` beside Google's) gets only the one the rule names. Only a
-  service's own redirect is wrapped: an authorize URL a page builds in the browser (a single-page
-  app's `window.location`) isn't, and neither is a roll apps service's (roll apps' ingress serves
-  those, not previews' proxy). The callback is on roll's preview domain only, so a project with
-  its own preview domain registers roll's.
+- **Not yet.** Only a service's own redirect and a page's start are wrapped: a roll apps service's
+  isn't (roll apps' ingress serves those, not previews' proxy). The callback is on roll's preview
+  domain only, so a project with its own preview domain registers roll's.
 
 `an_oauth_answer_comes_back_to_the_trusted_preview_that_asked`,
+`each_providers_sign_in_comes_back_to_its_own_path_and_a_page_can_start_one`,
+`an_app_path_is_the_projects_before_roll_guesses`,
 `only_a_trusted_previews_services_get_the_projects_oauth_callback`.
 
 ## Git URL services on roll apps
@@ -7311,7 +7335,8 @@ type Settings = {
   note_mail: boolean;                 // mail about notes: a new one to the change's author, a reply to its thread, a resolve to the note's author, either to whom it mentions (true)
   flags?: {name: string; options: string[]}[]; // feature flags a reviewer sets for their own view from that button's toolbar (x-roll-flags)
   oidc_audiences?: string[];          // clouds a trusted preview's own services may have roll's OIDC token for (ROLL_OIDC_URL), at most 5
-  oauth_callback_path?: string;       // where the app takes an OAuth provider's answer on its own host after roll's callback hands it on ("/api/auth/callback/google"; "OAuth callbacks")
+  oauth_callback_path?: string;       // where the app takes an OAuth provider's answer on its own host after roll's callback hands it on, for a provider oauth_callback_paths doesn't name (unset: Auth.js's for a well-known provider, else "/api/auth/callback/google"; "OAuth callbacks")
+  oauth_callback_paths?: Record<string, string>; // a provider's authorize host → the app's callback path for it, over oauth_callback_path and the well-known defaults; at most 20; also the hosts /_roll/oauth/start may send to besides the well-known ones; replaced whole by a patch ("OAuth callbacks")
   bypass_issuers?: { issuer: string; audience?: string /* "roll-previews" */; subject?: string; claims?: Record<string, string> }[]; // CI's OIDC tokens (x-roll-preview-oidc) that open the project's private previews, as the bypass secret does, verified by roll-oidc; at most 5; subject: the token's sub or a pattern of it, naming one tenant of a shared issuer, left out only for GitHub's (https://token.actions.githubusercontent.com): the preview's own repo's mirror; never a fork's preview
   egress: "open" | "roll";            // what its services' code may reach: anything ("open"), or only roll's products on a network with no route out (see "Egress")
   egress_hosts?: string[];            // with "roll" (or egress_forks "roll", for forks): hosts outside roll still reachable through its egress proxy (api.stripe.com, *.sentry.io; at most 20)
@@ -8859,6 +8884,13 @@ rules; a trusted preview's services get it as `ROLL_OAUTH_REDIRECT_URI`, roll's 
 `state` of their redirects to an authorize URL naming it, and the callback hands the provider's
 answer on to that preview's own host, checking the MAC, the expiry, the project and that the
 preview is still trusted; never a fork's ("OAuth callbacks").
+Then more than one sign-in provider and sign-ins a page starts: the app's callback path is chosen
+by the authorize URL's host (the project's `oauth_callback_paths`, then its one
+`oauth_callback_path`, then Auth.js's path for a well-known provider), so Google and GitHub each
+come back to their own; and a single-page app sends the browser through `/_roll/oauth/start` on
+its own host, behind its gate, which wraps the `state` of an authorize URL on a provider host the
+project named or roll knows whose one `redirect_uri` is the project's callback, and refuses
+anything else with a 400 ("OAuth callbacks").
 
 1. **A wake on the fleet in seconds**: Fargate has no pause, so every visit after `sleep_after` is a
    cold task start. Measured first, then a change's services kept up through a working window after

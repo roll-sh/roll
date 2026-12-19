@@ -160,10 +160,17 @@ pub struct Settings {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub bypass_issuers: Vec<BypassIssuer>,
     /// Where a trusted preview's app takes a provider's OAuth answer on its own host, after roll's
-    /// stable callback hands it on (docs/previews.md, "OAuth callbacks"). None:
-    /// [`crate::oauth::DEFAULT_APP_PATH`] (Auth.js's Google callback).
+    /// stable callback hands it on (docs/previews.md, "OAuth callbacks"), for a provider
+    /// `oauth_callback_paths` doesn't name. None: Auth.js's path for a well-known provider
+    /// ([`crate::oauth::WELL_KNOWN`]), else [`crate::oauth::DEFAULT_APP_PATH`].
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub oauth_callback_path: Option<String>,
+    /// The app's callback path by the provider's authorize host (`"github.com"` →
+    /// `"/auth/github/callback"`), over `oauth_callback_path` and the well-known defaults, at most
+    /// [`crate::oauth::MAX_APP_PATHS`]. A host named here may also be started from the browser
+    /// ([`crate::oauth::START_PATH`]).
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub oauth_callback_paths: BTreeMap<String, String>,
     /// Wake the change's services as soon as a new head is deployed, so the first visit (often
     /// the pull request comment's link) doesn't wait for a cold start.
     pub warm: bool,
@@ -1410,6 +1417,7 @@ impl Default for Settings {
             oidc_audiences: Vec::new(),
             bypass_issuers: Vec::new(),
             oauth_callback_path: None,
+            oauth_callback_paths: BTreeMap::new(),
             warm: true,
             crons: false,
             seed: None,
@@ -2003,6 +2011,13 @@ impl Settings {
         if let Some(p) = &self.oauth_callback_path {
             crate::oauth::check_app_path(p).map_err(Error::BadRequest)?;
         }
+        if self.oauth_callback_paths.len() > crate::oauth::MAX_APP_PATHS {
+            return bad(format!("oauth_callback_paths: at most {} provider hosts", crate::oauth::MAX_APP_PATHS));
+        }
+        for (host, p) in &self.oauth_callback_paths {
+            crate::oauth::check_host(host).map_err(Error::BadRequest)?;
+            crate::oauth::check_app_path(p).map_err(|e| Error::BadRequest(format!("oauth_callback_paths[{host}]: {}", e.trim_start_matches("oauth_callback_path: "))))?;
+        }
         for (i, b) in self.bypass_issuers.iter().enumerate() {
             let usage = || format!("bypass_issuers: at most {MAX_BYPASS_ISSUERS}, each an issuer (an https:// URL of at most 512 characters, the token's iss), an audience (1-256 characters, the token's aud; roll-previews by default) and a subject (the token's sub, or a pattern of it with *; left out only for {GITHUB_ACTIONS}, where it's the preview's own repo), each issuer and subject once");
             let url_ok = b.issuer.strip_prefix("https://").is_some_and(|h| !h.is_empty() && !h.ends_with('/')) && b.issuer.len() <= 512 && !b.issuer.chars().any(|c| c.is_control() || c.is_whitespace());
@@ -2067,10 +2082,10 @@ fn merge(into: &mut Value, patch: &Value) {
         (Value::Object(a), Value::Object(b)) => {
             for (k, v) in b {
                 match a.get_mut(k) {
-                    // `resources`, `env`, `env_for`, `masking`, `subset` and `relations` are maps: a patch replaces them
+                    // `resources`, `env`, `env_for`, `masking`, `subset`, `relations` and `oauth_callback_paths` are maps: a patch replaces them
                     // whole, so a key can be removed. `replay_login` is one request: replaced
                     // whole too, so its body never keeps a field of the one before.
-                    Some(slot) if v.is_object() && !matches!(k.as_str(), "resources" | "env" | "env_for" | "masking" | "subset" | "relations" | "routes" | "replay_login" | "logins") => merge(slot, v),
+                    Some(slot) if v.is_object() && !matches!(k.as_str(), "resources" | "env" | "env_for" | "masking" | "subset" | "relations" | "routes" | "replay_login" | "logins" | "oauth_callback_paths") => merge(slot, v),
                     _ => {
                         a.insert(k.clone(), v.clone());
                     }

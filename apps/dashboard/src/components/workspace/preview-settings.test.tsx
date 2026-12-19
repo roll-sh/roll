@@ -104,3 +104,16 @@ it("says what would stop a seeded base when it's saved", async () => {
   expect(screen.getByRole("switch", { name: /Seed once, branch many/ })).toHaveAttribute("aria-checked", "true");
   expect(screen.getByRole("textbox", { name: /^Branches/ })).toHaveValue("main");
 });
+
+/** OAuth sign-ins by provider: a row of the "By provider" list saves as `oauth_callback_paths`
+ * (the host lowercased), and an untouched form sends no map at all. */
+it("saves an OAuth provider's own callback path", async () => {
+  vi.mocked(previewsApi.putSettings).mockReset().mockResolvedValue(settings);
+  render(<PreviewSettingsDialog projectId="prj_1" resources={[]} names={new Map()} settings={settings} open onClose={() => {}} onSaved={() => {}} />);
+  const list = screen.getByRole("group", { name: "By provider" });
+  await userEvent.click(within(list).getByRole("button", { name: "Add a provider" }));
+  fireEvent.change(within(list).getByRole("textbox", { name: "Provider host" }), { target: { value: " GitHub.com " } });
+  fireEvent.change(within(list).getByRole("textbox", { name: "App path" }), { target: { value: "/auth/github/callback" } });
+  await userEvent.click(screen.getByRole("button", { name: "Save" }));
+  expect(vi.mocked(previewsApi.putSettings).mock.calls[0][1].oauth_callback_paths).toEqual({ "github.com": "/auth/github/callback" });
+});
