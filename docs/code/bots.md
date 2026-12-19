@@ -1334,6 +1334,8 @@ never reaches a child.
 - **The same credential.** A child runs on the bot's provider (another is refused
   `provider_unavailable`), with the bot's isolation and the same plan, pool endpoint or key as the
   turn: nothing new is minted.
+- **The same runtime mode.** A child inherits the turn's: `full_access` for a trusted turn on the
+  bot's own sandbox (§7.3, "Its own sandbox"), `auto_edit` otherwise; it can only narrow it.
 - **Depth 1, no roll tools.** A child is given no MCP servers at all (configuration, not isolation:
   it runs as the same OS user as the turn, so what holds the turn's credentials is their own limits,
   §5.14): it reads and edits the checkout and
@@ -2203,6 +2205,42 @@ For sandboxes that are bot homes:
 - `/proc` is mounted `hidepid=2`.
 
 On a person's own computer nothing changes: the person already trusts their own processes.
+
+**Its own sandbox.** A bot's own sandbox is disposable and its own (the user's request: "every
+permission by default so I don't have to grant and grant"), so a bot's trusted turn there never
+stops to ask before a command:
+- The turn's thread, and every thread it starts there (`thread.create` through the agents API,
+  default and asked; the agents it delegates to inherit its mode), run in `full_access`. Anywhere
+  else (a person's machine, another bot's sandbox, an org's shared machine, a member's home on
+  `asker_plan`) the agent-token limit stays: `auto_edit` by default, `ask` allowed, modes only go
+  down.
+- **Only a trusted turn** (`bots::trusted_turn`, from the turn's row): attended, in its person's
+  chat, and holding nothing untrusted (`bot_turns.untrusted`, written before its token is minted).
+  An unattended turn (a routine, a check, a delegation no one waits on) or an untrusted one (a
+  mention, whose prompt fences the change's or issue's text; an outside issue; a conversation that
+  read outside text) stays at `auto_edit` on its own sandbox too: injected words could otherwise
+  run any command there, `curl` the bot's code or credentials out included, and the flow guard
+  covers only roll's own calls.
+- **Reading outside text narrows later threads.** Once a trusted turn's token reads outside text
+  through roll (the flow guard's live `untrusted` mark, docs/mcp.md), every thread it makes after
+  that runs in `auto_edit`. The turn's own first thread keeps the mode it started with: it isn't
+  interrupted or lowered.
+- roll decides it from its own records, never from what a daemon says
+  (`agents::policy::full_access`: `bots::trusted_turn`, `mcp_flow::untrusted_now` and
+  `bots::own_sandbox`, the one place the relay's commands route and the turn's `bot.start` both
+  ask): the caller is a bot's turn token; the turn is trusted and its token unmarked; the bot's
+  `home` is
+  a sandbox its turns made (`{"kind":"sandbox","machine":…,"sandbox":…}`, written only by the
+  turn's home step: no route sets those ids); that sandbox is the bot's owner's, live, and is the
+  machine; and no other bot of the owner has the machine as its home. The bot's own
+  `agent:<handle>` token outside a turn, and every other agent token, stay clamped.
+- `bot.start` carries the mode (`runtime_mode`; unset is `auto_edit`). The daemon applies it to a
+  new thread and to a going-on one.
+- Nothing else changes: it pushes only to `bot/<handle>/…` or the change it was asked on,
+  `bot_authored` blocks landing until a person approves, an untrusted turn still asks before
+  write, deploy or delete on roll's platform (the flow guard, docs/mcp.md), creating, stopping and
+  deleting a sandbox still asks the person, and approvals, terminals and files outside a project
+  stay the owner's.
 
 ### 7.4 Budgets
 

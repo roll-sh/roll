@@ -27,6 +27,10 @@ pub enum Stamp {
     Write,
     /// A read: the `seq` the beacon is at.
     Read,
+    /// A write of a product outside roll secrets that a read region's reads rest on: carries what
+    /// [`Stamp::Write`] does, and its `X-Roll-Min-Seq` is ignored, well-formed or not (only roll
+    /// secrets' routes read one, so only they answer a malformed one 400).
+    OtherWrite,
     /// Nothing, and its `X-Roll-Min-Seq` is ignored: a route nothing a read region serves rests on.
     Skip,
 }
@@ -64,7 +68,8 @@ pub(crate) fn bad_min_seq() -> Response {
 /// successful write's answer carries the beacon `seq` of the next beat after it (read once it has
 /// answered, so committed), and each successful read's the `seq` the beacon is at, so a client
 /// that moves to a read region never reads older than the last beat before it; a malformed
-/// `X-Roll-Min-Seq` is a 400 here as in a read region. The home's own reads are always current, so
+/// `X-Roll-Min-Seq` is a 400 here as in a read region (not on a [`Stamp::OtherWrite`], which
+/// ignores it). The home's own reads are always current, so
 /// a well-formed one is otherwise ignored here. One layer for every product: the beacon is one row
 /// of the system database, and a read region's replica replays all of it in commit order, so a
 /// grant, a session or a membership written before the beat is in any replica that has it.
@@ -106,12 +111,13 @@ impl Stamper {
 }
 
 async fn stamped(State(stamp): State<Stamper>, req: Request, next: Next) -> Response {
-    let write = match (stamp.stamps)(req.method(), req.uri().path()) {
+    let (write, strict) = match (stamp.stamps)(req.method(), req.uri().path()) {
         Stamp::Skip => return next.run(req).await,
-        Stamp::Write => true,
-        Stamp::Read => false,
+        Stamp::Write => (true, true),
+        Stamp::OtherWrite => (true, false),
+        Stamp::Read => (false, true),
     };
-    if min_seq(req.headers()).is_err() {
+    if strict && min_seq(req.headers()).is_err() {
         return bad_min_seq();
     }
     let mut answer = next.run(req).await;

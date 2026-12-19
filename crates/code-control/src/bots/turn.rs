@@ -1362,6 +1362,10 @@ async fn prepare(code: &Arc<Code>, ctx: &mut StepContext) -> Step<StepOutcome> {
     };
     let api = code.config.api_url.trim_end_matches('/');
     let gateway_client = gateway.as_ref().map(|g| g.client.clone());
+    // A trusted turn on its own sandbox: its thread, and the agents it starts, never stop to ask
+    // before a command (docs/code/bots.md, "Its own sandbox"); anything else, auto_edit. After the
+    // turn's `untrusted` is written above.
+    let full_access = crate::agents::policy::full_access(code, &caller, Some(&token), &m).map_err(retry)?;
     let cmd = Command::BotStart {
         project,
         provider: ProviderId(bot.provider.clone()),
@@ -1381,6 +1385,7 @@ async fn prepare(code: &Arc<Code>, ctx: &mut StepContext) -> Step<StepOutcome> {
         agents: agents as u8,
         // A person's chat is theirs alone, and so are the agents it starts.
         private_to: (s.subject_kind == "chat").then(|| s.subject_id.clone()),
+        runtime_mode: full_access.then_some(agent_proto::RuntimeMode::FullAccess),
     };
     let grant = match crate::agents::grant_for(code, &caller, &m, &cmd).await {
         Ok(g) => g.filter(|(_, r)| checkout.is_some_and(|repo| r.id == repo.id)).map(|(grant, _)| grant),

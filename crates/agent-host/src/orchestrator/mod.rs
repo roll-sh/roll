@@ -703,7 +703,7 @@ impl Host {
                 };
                 self.thread_create(spec, prompt, attachments, grant).await
             }
-            Command::BotStart { project, provider, model, effort, title, prompt, thread, branch, mcp, more_mcp, isolated, pool, gateway, lead, agents, private_to } => {
+            Command::BotStart { project, provider, model, effort, title, prompt, thread, branch, mcp, more_mcp, isolated, pool, gateway, lead, agents, private_to, runtime_mode } => {
                 let spec = threads::NewThread {
                     // A turn with no checkout (`lead`) runs in a directory of its own (`bot_start`); a worker's needs its repo's.
                     project: project.unwrap_or_else(|| ProjectId(String::new())),
@@ -711,7 +711,8 @@ impl Host {
                     model,
                     effort,
                     options: ModelOptions::new(),
-                    runtime_mode: RuntimeMode::AutoEdit,
+                    // The relay's to decide (`full_access` on the bot's own sandbox); its agents inherit it.
+                    runtime_mode: runtime_mode.unwrap_or(RuntimeMode::AutoEdit),
                     interaction_mode: InteractionMode::Default,
                     worktree: true,
                     title: Some(title),

@@ -478,6 +478,7 @@ fn commands() -> Vec<Command> {
             lead: false,
             agents: 2,
             private_to: Some("own_ana".into()),
+            runtime_mode: Some(RuntimeMode::FullAccess),
         },
         Command::BotStart {
             project: None,
@@ -496,6 +497,7 @@ fn commands() -> Vec<Command> {
             lead: true,
             agents: 0,
             private_to: None,
+            runtime_mode: None,
         },
         Command::ThreadConfigure {
             thread: thr(),
