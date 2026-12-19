@@ -45145,6 +45145,22 @@ Before a head the suite now waits for a waiting measurement only while no batch 
 (the measurement waits for that too) and 10 minutes at most (cand/a363-16): it had stood its
 30 minutes for one that back-to-back gates kept out.
 
+**dist binaries, built once** (cand/a363-20). A measured pair is two dist builds, about 50
+minutes each of fat LTO, and the base arm is one of a few commits (origin's head, a landed
+candidate) that every agent measuring against it built again. tools/dist.sh keeps each build's
+binary in ~/.cache/pg-engine-dist under a key of what it was made from (the working tree's
+crates/, vendor/, Cargo.toml and Cargo.lock as they are, committed or not, read through an
+index of its own; rustc; RUSTFLAGS with dist-flags.sh's; CARGO_PROFILE_DIST_*, PG_ICU_DISABLE,
+PG_ICU_SOURCE; the extra cargo arguments), and the same build asked for again, from any
+worktree, is copied to <target>/dist/roll-engine: no heavy slot, under a second. Asked for
+twice at once it is built once (the key's lock, taken before the slot). Binaries only, 10 GB
+at most, the ones used longest ago removed first; `DIST_CACHE=off` builds as before, and so do
+builds with a profile (-Cprofile-use) or told where to go (--target-dir, --bin, -p). The key
+has the whole of crates/: a candidate that touches only a test or HANDOFF is another key, so
+it is the base arm that is saved, not the candidate's. tools/test-dist.py (stand-ins for cargo
+and rustc); one run in the real tree with a stand-in cargo: key and build 0.6 s, the copy 0.4 s,
+index and status as before. No real dist build was made for this.
+
 **regress as pg_regress runs it** (cand/a363-17, an opt-in, not the gate's). `PGREGRESS_GROUPS=1`
 runs each `test:` line's files side by side on both servers. One run beside the schedule's
 order, same build: 265 s against 466 s, and 1,283 units newly differing in 38 files
