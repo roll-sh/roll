@@ -654,6 +654,9 @@ struct StampWalk<'a> {
     branches: &'a [Branch],
     /// Whether the caller may reveal a reference's folder (as a resolve asks).
     reveal: &'a dyn Fn(&str, &str) -> bool,
+    /// References (row id, as displayed) into an environment that asks for approved reveals with
+    /// no record: they hand nothing out.
+    unlinked: &'a HashSet<(String, String)>,
     /// By row id.
     memo: HashMap<String, Node>,
     on_path: Vec<String>,
@@ -686,6 +689,10 @@ impl StampWalk<'_> {
             };
             if !(self.reveal)(&env, &at) {
                 h.update(format!("noaccess\0{display}\n"));
+                continue;
+            }
+            if self.unlinked.contains(&(e.row.id.clone(), display.clone())) {
+                h.update(format!("unlinked\0{display}\n"));
                 continue;
             }
             let Some(view) = self.views.get(&(env, at)) else {
@@ -1475,7 +1482,8 @@ impl Secrets {
         // The folder's approved reveal, used once the quota let the read through: each value's
         // check below then finds it used by this call.
         caller.spend_reveal(&at)?;
-        let narrowed = self.caller_for(project, slug, caller)?;
+        let (narrowed, unheld) = self.narrowed_for(project, slug, caller)?;
+        let asked = caller;
         let caller = &narrowed;
         let dek = self.project(project)?;
         crate::metrics::Counters::add(&self.counters.reads, 1);
@@ -1565,6 +1573,18 @@ impl Secrets {
             for (token, p) in self.issue_placeholders(project, &env_id, &path, &to_issue, &how)? {
                 values.insert(p.key.clone(), token);
                 placeholders.push(p);
+            }
+        }
+        // A trusted ephemeral environment that reads as an untrusted one (nothing holds its base
+        // or a reference into an environment that asks for approved reveals): each key that left
+        // out says why, to a person or a token (`roll run` stops on it). Names only, read as the
+        // caller would have read them. A runtime (roll apps, previews) reads it as an untrusted
+        // one, as it was made to, without failing on what that leaves out.
+        if let Some(why) = unheld.as_ref().filter(|_| !asked.runtime) {
+            let all = self.view(project, slug, &path, asked, false, Action::Read).unwrap_or_default();
+            for e in all.iter().filter(|e| !entries.iter().any(|x| x.row.key == e.row.key)) {
+                problems.push(Problem { key: e.row.key.clone(), problem: why.clone() });
+                left_out.push(e.row.key.clone());
             }
         }
         let have: Vec<String> = values.keys().cloned().chain(left_out).collect();
@@ -1901,6 +1921,11 @@ impl Secrets {
             views.insert((slug.to_string(), path.to_string()), entries.clone());
         }
         let mut seen: HashSet<String> = HashSet::new();
+        // Each other environment a reference names, as the resolver reads it: a reference into one
+        // that asks for approved reveals with no record hands nothing out (`Resolver::unlinked`), so
+        // it moves nothing here either.
+        let mut targets: HashMap<String, Option<EnvRow>> = HashMap::new();
+        let mut unlinked: HashSet<(String, String)> = HashSet::new();
         let mut todo: Vec<(Rc<Vec<Entry>>, usize, usize)> = (0..entries.len()).map(|i| (entries.clone(), i, 0)).collect();
         while let Some((of, i, depth)) = todo.pop() {
             if depth >= DEPTH {
@@ -1913,6 +1938,23 @@ impl Secrets {
                     None => (e.env.clone(), e.row.path.clone()),
                     Some(x) => (x.clone(), r.path.clone()),
                 };
+                if r.env.is_some() && e.row.owner.is_empty() {
+                    if !targets.contains_key(&env) {
+                        let t = match self.db.read(|c| envs::by_slug(c, project, &env)) {
+                            Ok(t) => Some(t),
+                            Err(Error::NotFound(_)) => None,
+                            Err(err) => return Err(err),
+                        };
+                        targets.insert(env.clone(), t);
+                    }
+                    if let Some(to) = targets[&env].as_ref().filter(|t| crate::gated_links::gated(t) && t.id != e.row.env_id) {
+                        let link = crate::gated_links::Link { from_env: e.row.env_id.clone(), from_path: e.row.path.clone(), from_key: e.row.key.clone(), to_env: to.id.clone(), to_path: r.path.clone(), to_key: r.key.clone() };
+                        if !self.db.read(|c| crate::gated_links::recorded(c, &link))? {
+                            unlinked.insert((e.row.id.clone(), display.clone()));
+                            continue;
+                        }
+                    }
+                }
                 if !seen.insert(format!("{env}:{at}:{}", r.key)) || !read(&env, &at) {
                     continue;
                 }
@@ -1950,7 +1992,7 @@ impl Secrets {
         // Each key's stamp, where every one is exact: the views a resolve reads are the ones read
         // here, nothing followed or cyclic, nothing past the depth, nothing that failed.
         let reveal_ref = |env: &str, at: &str| ask(Action::Reveal, env, at);
-        let mut walk = StampWalk { project, dek, views: &views, lines: &lines, branches: &branches, reveal: &reveal_ref, memo: HashMap::new(), on_path: vec![], exact: keep };
+        let mut walk = StampWalk { project, dek, views: &views, lines: &lines, branches: &branches, reveal: &reveal_ref, unlinked: &unlinked, memo: HashMap::new(), on_path: vec![], exact: keep };
         let mut keys = Vec::with_capacity(entries.len());
         for e in entries.iter() {
             let Some(n) = walk.node(e, 0) else { break };

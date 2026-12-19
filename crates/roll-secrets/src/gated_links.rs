@@ -42,6 +42,11 @@ CREATE TABLE IF NOT EXISTS gated_links (
 ) WITHOUT ROWID;
 CREATE INDEX IF NOT EXISTS gated_links_to ON gated_links (to_env_id);
 CREATE INDEX IF NOT EXISTS gated_links_project ON gated_links (project_id);
+CREATE TABLE IF NOT EXISTS gated_links_before (
+    project_id TEXT PRIMARY KEY,
+    values_pending INTEGER NOT NULL,
+    at INTEGER NOT NULL
+) WITHOUT ROWID;
 ";
 
 /// The registrations they are ([`crate::reveal_requests::REGISTRATIONS`]).
@@ -305,31 +310,7 @@ pub(crate) fn drop_env(c: &Conn<'_>, env_id: &str) -> Result<()> {
 /// ephemeral environments on it that aren't roll previews' (their `preview` label: previews'
 /// rules hold those) get their `base` record. How many it recorded.
 pub(crate) fn record_before(c: &Conn<'_>, dek: Option<&Dek>, env: &EnvRow, now: i64) -> Result<i64> {
-    let mut n = 0;
-    type Row = (String, String, String, String, i64, String, Option<String>, i64, Option<Vec<u8>>);
-    let rows: Vec<Row> = c.query(
-        "SELECT id, env_id, path, key, updated_at, updated_by, refs, version, CASE WHEN refs IS NULL THEN value END FROM secrets
-         WHERE project_id = ? AND env_id <> ? AND owner = '' AND (refs IS NULL OR refs LIKE ?)",
-        params![env.project_id, env.id, format!("%\"{}.%", env.slug)],
-        |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?, r.get(6)?, r.get(7)?, r.get(8)?)),
-    )?;
-    for (id, from_env, path, key, at, by, stored, version, value) in rows {
-        let found: Vec<Ref> = match (stored, value, dek) {
-            (Some(stored), _, _) => serde_json::from_str::<Vec<String>>(&stored).unwrap_or_default().iter().flat_map(|d| crate::refs::refs(&format!("${{{d}}}"))).collect(),
-            (None, Some(ct), Some(dek)) => match dek.open(&crate::crypto::value_aad(&env.project_id, &id, version), &ct) {
-                Ok(v) => crate::refs::refs(v.expose()),
-                Err(_) => {
-                    tracing::warn!(project = %env.project_id, secret = %id, "a value from before references were kept doesn't open: its references into an environment that asks for approved reveals aren't recorded");
-                    vec![]
-                }
-            },
-            _ => vec![],
-        };
-        for r in found.into_iter().filter(|r| r.env.as_deref() == Some(env.slug.as_str())) {
-            let l = Link { from_env: from_env.clone(), from_path: path.clone(), from_key: key.clone(), to_env: env.id.clone(), to_path: r.path, to_key: r.key };
-            n += l.insert(c, &env.project_id, &by, at)? as i64;
-        }
-    }
+    let mut n = record_values(c, dek, env, false)?;
     let imports: Vec<(String, String, String, Option<String>)> = c.query(
         "SELECT i.env_id, i.path, i.from_path, i.created_by FROM imports i JOIN environments e ON e.id = i.env_id
          WHERE i.from_env_id = ? AND i.env_id <> ? AND e.project_id = ?",
@@ -348,48 +329,107 @@ pub(crate) fn record_before(c: &Conn<'_>, dek: Option<&Dek>, env: &EnvRow, now: 
     Ok(n)
 }
 
-/// Every environment that asks for approved reveals now, its links recorded as made before
-/// ([`record_before`], with `deks` the projects' data keys it has): once when this table came, and
-/// once more (`secrets-gated-links-before-2`) for links nodes from before it wrote while a rolling
-/// deploy put it on, rows from before references were kept, and trusted ephemeral environments'
-/// bases.
-pub(crate) fn record_before_everywhere(c: &Conn<'_>, deks: &HashMap<String, Dek>) -> Result<()> {
-    let gated: Vec<String> = c.query("SELECT id FROM environments WHERE forgotten_at IS NULL AND protected = 1 AND COALESCE(reveal_approval, 0) = 1", (), |r| r.get(0))?;
-    let now = code_sql::now_ms();
-    for id in gated {
-        let env = envs::by_id(c, &id)?;
-        record_before(c, deks.get(&env.project_id), &env, now)?;
+/// [`record_before`]'s references: every value's of the project's other environments that names
+/// `env` (`unkept_only`: only rows from before references were kept, the part a data key that
+/// didn't open left for later).
+fn record_values(c: &Conn<'_>, dek: Option<&Dek>, env: &EnvRow, unkept_only: bool) -> Result<i64> {
+    let mut n = 0;
+    type Row = (String, String, String, String, i64, String, Option<String>, i64, Option<Vec<u8>>);
+    const COLUMNS: &str = "id, env_id, path, key, updated_at, updated_by, refs, version, CASE WHEN refs IS NULL THEN value END";
+    let read = |r: &code_sql::Row<'_>| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?, r.get(6)?, r.get(7)?, r.get(8)?));
+    let rows: Vec<Row> = if unkept_only {
+        c.query(&format!("SELECT {COLUMNS} FROM secrets WHERE project_id = ? AND env_id <> ? AND owner = '' AND refs IS NULL"), [&env.project_id, &env.id], read)?
+    } else {
+        c.query(
+            &format!("SELECT {COLUMNS} FROM secrets WHERE project_id = ? AND env_id <> ? AND owner = '' AND (refs IS NULL OR refs LIKE ?)"),
+            params![env.project_id, env.id, format!("%\"{}.%", env.slug)],
+            read,
+        )?
+    };
+    for (id, from_env, path, key, at, by, stored, version, value) in rows {
+        let found: Vec<Ref> = match (stored, value, dek) {
+            (Some(stored), _, _) => serde_json::from_str::<Vec<String>>(&stored).unwrap_or_default().iter().flat_map(|d| crate::refs::refs(&format!("${{{d}}}"))).collect(),
+            (None, Some(ct), Some(dek)) => match dek.open(&crate::crypto::value_aad(&env.project_id, &id, version), &ct) {
+                Ok(v) => crate::refs::refs(v.expose()),
+                Err(_) => {
+                    tracing::warn!(project = %env.project_id, secret = %id, "a value from before references were kept doesn't open: its references into an environment that asks for approved reveals aren't recorded");
+                    vec![]
+                }
+            },
+            _ => vec![],
+        };
+        for r in found.into_iter().filter(|r| r.env.as_deref() == Some(env.slug.as_str())) {
+            let l = Link { from_env: from_env.clone(), from_path: path.clone(), from_key: key.clone(), to_env: env.id.clone(), to_path: r.path, to_key: r.key };
+            n += l.insert(c, &env.project_id, &by, at)? as i64;
+        }
     }
-    Ok(())
+    Ok(n)
 }
 
-/// The data keys [`record_before_everywhere`] needs: each project's that has an environment that
-/// asks for approved reveals and values from before references were kept. Opened before its
-/// write (a customer's key is a call to their KMS). `None` when one doesn't open: the migration
-/// waits for a start where they all do, rather than leaving those references unrecorded for good.
-pub(crate) fn deks_for_before(db: &code_sql::Db, open: impl Fn(&str, String) -> Result<Dek>) -> Result<Option<HashMap<String, Dek>>> {
-    let sealed: Vec<(String, String)> = db.read(|c| {
+/// `secrets-gated-links-before-2`, project by project: every environment that asks for approved
+/// reveals now has its links recorded as made before ([`record_before`]), for links nodes from
+/// before this table wrote while a rolling deploy put it on, rows from before references were
+/// kept, and trusted ephemeral environments' bases. A project is marked in `gated_links_before`
+/// in the write that records it, so it's never done twice. One with values from before references
+/// were kept needs its data key (opened by `open` before its write: a customer's key is a call to
+/// their KMS; `None`: the deployment key is sealed); when that doesn't open, everything else of the
+/// project is recorded now and only those values wait (`values_pending`) for a later start: no
+/// other project waits on it. Whether every project is done, so the migration can be marked.
+pub(crate) fn record_before_projects(db: &code_sql::Db, open: Option<&dyn Fn(&str, String) -> Result<Dek>>) -> Result<bool> {
+    const GATED: &str = "SELECT id FROM environments WHERE project_id = ? AND forgotten_at IS NULL AND protected = 1 AND COALESCE(reveal_approval, 0) = 1";
+    const UNKEPT: &str = "SELECT CASE WHEN EXISTS (SELECT 1 FROM secrets WHERE project_id = ? AND owner = '' AND refs IS NULL) THEN 1 ELSE 0 END";
+    let projects: Vec<(String, String)> = db.read(|c| {
         c.query(
             "SELECT p.project_id, p.dek FROM projects p WHERE p.forgotten_at IS NULL
-             AND EXISTS (SELECT 1 FROM environments e WHERE e.project_id = p.project_id AND e.forgotten_at IS NULL AND e.protected = 1 AND COALESCE(e.reveal_approval, 0) = 1)
-             AND EXISTS (SELECT 1 FROM secrets s WHERE s.project_id = p.project_id AND s.owner = '' AND s.refs IS NULL)",
+             AND NOT EXISTS (SELECT 1 FROM gated_links_before b WHERE b.project_id = p.project_id AND b.values_pending = 0)
+             AND EXISTS (SELECT 1 FROM environments e WHERE e.project_id = p.project_id AND e.forgotten_at IS NULL AND e.protected = 1 AND COALESCE(e.reveal_approval, 0) = 1)",
             (),
             |r| Ok((r.get(0)?, r.get(1)?)),
         )
     })?;
-    let mut out = HashMap::new();
-    for (project, sealed) in sealed {
-        match open(&project, sealed) {
-            Ok(dek) => {
-                out.insert(project, dek);
+    let mut done = true;
+    for (project, sealed) in projects {
+        let unkept: i64 = db.read(|c| c.query_row(UNKEPT, [&project], |r| r.get(0)))?;
+        let dek = match open.filter(|_| unkept == 1) {
+            Some(open) => match open(&project, sealed) {
+                Ok(dek) => Some(dek),
+                Err(e) => {
+                    tracing::warn!(%project, error = %e, "recording this project's references into environments that ask for approved reveals, from values from before references were kept, waits for a start where its data key opens");
+                    None
+                }
+            },
+            None => None,
+        };
+        let pending = db.write(|c| {
+            let state: Option<i64> = c.query_row("SELECT values_pending FROM gated_links_before WHERE project_id = ?", [&project], |r| r.get(0)).optional()?;
+            if state == Some(0) {
+                return Ok::<_, Error>(false);
             }
-            Err(e) => {
-                tracing::warn!(%project, error = %e, "recording references into environments that ask for approved reveals waits: a project's data key doesn't open now");
-                return Ok(None);
+            let now = code_sql::now_ms();
+            let unkept: i64 = c.query_row(UNKEPT, [&project], |r| r.get(0))?;
+            let gated: Vec<String> = c.query(GATED, [&project], |r| r.get(0))?;
+            for id in gated {
+                let env = envs::by_id(c, &id)?;
+                match (state, &dek) {
+                    (None, dek) => {
+                        record_before(c, dek.as_ref(), &env, now)?;
+                    }
+                    (Some(_), Some(dek)) => {
+                        record_values(c, Some(dek), &env, true)?;
+                    }
+                    (Some(_), None) => {}
+                }
             }
-        }
+            let pending = unkept == 1 && dek.is_none();
+            c.execute(
+                "INSERT INTO gated_links_before (project_id, values_pending, at) VALUES (?, ?, ?) ON CONFLICT (project_id) DO UPDATE SET values_pending = excluded.values_pending, at = excluded.at",
+                params![project, pending as i64, now],
+            )?;
+            Ok(pending)
+        })?;
+        done &= !pending;
     }
-    Ok(Some(out))
+    Ok(done)
 }
 
 /// How many links into `env` are recorded.
