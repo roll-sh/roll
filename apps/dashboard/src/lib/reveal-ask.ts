@@ -23,13 +23,17 @@ export interface RevealAsk {
 }
 
 const PROJECT = /^\/v1\/secrets\/projects\/([^/?]+)/;
+/** roll previews' routes name the same project (its rules' refusal, `…/settings`). */
+const PREVIEWS = /^\/v1\/previews\/projects\/([^/?]+)/;
 const ENVIRONMENT = /^\/v1\/secrets\/projects\/[^/?]+\/environments\/([^/?]+)(?:\/secrets\/([^/?]+))?/;
 
 /**
  * The ask a refusal of `path` (with its query) answered `body` carries, if it's one. A lasting one
  * can come from any route, roll secrets' or another product's: its environment is the one the
  * refusal names, and its project the refusal's `project` (another product's path doesn't name
- * one), else the secrets route's, else `page`, the project the page is in.
+ * one), else the secrets or previews route's, else `page`, the project the page is in. The body is
+ * the answer's word, not roll secrets': whatever asks with it shows the project and the
+ * registration (`lastingLine`) before anyone asks.
  */
 export function askOf(path: string, body: unknown, page?: string): RevealAsk | null {
   const b = body as { code?: unknown; lasting?: unknown; project?: unknown } | null;
@@ -39,7 +43,8 @@ export function askOf(path: string, body: unknown, page?: string): RevealAsk | n
   if (b?.code === "lasting_approval_required") {
     const lasting = b.lasting as Lasting | undefined;
     if (!lasting || typeof lasting !== "object" || typeof lasting.environment !== "string") return null;
-    const project = typeof b.project === "string" && b.project ? b.project : route ? dec(route[1]) : page;
+    const previews = PREVIEWS.exec(path);
+    const project = typeof b.project === "string" && b.project ? b.project : route ? dec(route[1]) : previews ? dec(previews[1]) : page;
     if (!project) return null;
     return { project, env: lasting.environment, path: route ? folder : "/", lasting };
   }
@@ -47,6 +52,13 @@ export function askOf(path: string, body: unknown, page?: string): RevealAsk | n
   const m = ENVIRONMENT.exec(path);
   if (!m) return null;
   return { project: dec(route[1]), env: dec(m[1]), path: folder, keys: m[2] ? [dec(m[2])] : undefined };
+}
+
+/** A lasting registration in a line, as the person asking reads it before asking: its kind and
+ * name, the environment and folders (and keys) it reads, and where the values go. */
+export function lastingLine(l: Lasting): string {
+  const keys = l.keys?.length ? ` (${l.keys.join(", ")})` : "";
+  return `${l.registration} ${l.name}: reads ${l.environment}:${l.paths.join(", ")}${keys} for ${l.to}`;
 }
 
 let current: RevealAsk | null = null;

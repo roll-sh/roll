@@ -957,7 +957,7 @@ fn pick_project(by_id: Option<pg_control::store::Project>, all: impl FnOnce() ->
     })
 }
 
-/// A reader's login from where roll Postgres says its endpoint is (`connection_uri`: its proxy,
+/// A reader's login from where roll Postgres says its endpoint is (`connection_uri_as`, without the superuser: its proxy,
 /// `options=endpoint=<id>` or the endpoint's name under the fleet's domain over TLS), as `role` with
 /// `password`. Never logged: the caller holds the password.
 async fn login_at(uri: &str, role: &str, password: String) -> Result<search_control::roll_postgres::Login, String> {
@@ -1037,7 +1037,8 @@ impl search_control::roll_postgres::Databases for PostgresForSearch {
         // pg-control's errors carry Postgres' code and message, never its CONTEXT (which quotes the
         // statement); the verifier is scrubbed all the same.
         self.control.query_internal_after(&ep.id, first, &sql).await.map_err(|e| format!("signing the connector's role in failed: {e}").replace(&verifier, "[redacted]"))?;
-        login_at(&self.control.connection_uri(&p, &ep.id), role, password).await
+        // Where the endpoint is, never the superuser's login (`superuser: false`).
+        login_at(&self.control.connection_uri_as(&p, &ep.id, false), role, password).await
     }
 
     async fn close(&self, project: &str, branch: &str, role: &str) -> Result<(), String> {

@@ -183,7 +183,7 @@ impl Apps {
         if let Some(g) = who.grant {
             let action = if env == crate::model::PRODUCTION { roll_auth::scope::Action::Deploy } else { roll_auth::scope::Action::Write };
             for (id, name, ephemeral, _) in &targets {
-                if g.allows(&crate::gate_resource(&svc.project, Some(id.as_str()), env, *ephemeral), action) != roll_auth::scope::Outcome::Allow {
+                if g.allows(&crate::gate_resource(&svc.project, Some(id.as_str()), env, *ephemeral, self.env_protected(id, env)), action) != roll_auth::scope::Outcome::Allow {
                     return Err(Error::Forbidden(format!("rotating {}'s password redeploys {name}, which needs {} on it in {env}: nothing was rotated", svc.name, action.as_str())));
                 }
             }

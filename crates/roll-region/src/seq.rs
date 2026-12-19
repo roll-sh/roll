@@ -55,21 +55,54 @@ pub(crate) fn bad_min_seq() -> Response {
 /// in a read region. The home's own reads are always current, so a well-formed one is otherwise
 /// ignored here.
 pub fn stamp(router: Router, beacon: BeaconSeq, writes: Writes) -> Router {
-    router.layer(axum::middleware::from_fn_with_state((beacon, writes), stamped))
+    router.layer(axum::middleware::from_fn_with_state(Stamp { beacon, writes, last: Default::default() }, stamped))
 }
 
-async fn stamped(State((beacon, writes)): State<(BeaconSeq, Writes)>, req: Request, next: Next) -> Response {
+/// How long a read's answer may carry the beacon's `seq` as last read rather than read anew: a
+/// read's `seq` only has to be one the beacon reached before it answered, so an older one just
+/// asks a read region for less. A write's is always read fresh (its beat must come after it).
+const READ_SEQ_FOR: std::time::Duration = std::time::Duration::from_millis(100);
+
+#[derive(Clone)]
+struct Stamp {
+    beacon: BeaconSeq,
+    writes: Writes,
+    /// The beacon's `seq` as last read, and when that read started.
+    last: Arc<std::sync::Mutex<Option<(std::time::Instant, u64)>>>,
+}
+
+impl Stamp {
+    /// The beacon's `seq`: read anew for a write, or a read past [`READ_SEQ_FOR`].
+    async fn seq(&self, write: bool) -> Result<u64, String> {
+        if !write
+            && let Some((at, seq)) = *self.last.lock().unwrap_or_else(|e| e.into_inner())
+            && at.elapsed() < READ_SEQ_FOR
+        {
+            return Ok(seq);
+        }
+        let (beacon, started) = (self.beacon.clone(), std::time::Instant::now());
+        let seq = tokio::task::spawn_blocking(move || beacon()).await.map_err(|e| e.to_string()).and_then(|r| r)?;
+        // Kept unless a read that started later is kept already (it read as new a beacon, or newer).
+        let mut last = self.last.lock().unwrap_or_else(|e| e.into_inner());
+        if last.is_none_or(|(at, _)| at <= started) {
+            *last = Some((started, seq));
+        }
+        Ok(seq)
+    }
+}
+
+async fn stamped(State(stamp): State<Stamp>, req: Request, next: Next) -> Response {
     if min_seq(req.headers()).is_err() {
         return bad_min_seq();
     }
-    let write = writes(req.method(), req.uri().path());
+    let write = (stamp.writes)(req.method(), req.uri().path());
     let mut answer = next.run(req).await;
     if !answer.status().is_success() {
         return answer;
     }
     // The handler has answered, so a write committed: the beat after the one read now commits
     // after it, so it is in every replica that has that beat.
-    match tokio::task::spawn_blocking(move || beacon()).await.map_err(|e| e.to_string()).and_then(|r| r) {
+    match stamp.seq(write).await {
         Ok(seq) => {
             answer.headers_mut().insert(SEQ_HEADER, HeaderValue::from(if write { seq + 1 } else { seq }));
         }

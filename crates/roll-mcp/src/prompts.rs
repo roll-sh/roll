@@ -52,6 +52,7 @@ pub const FRONTED: &[&str] = &[
     "code_enqueue_change",
     "code_create_repo",
     "code_land",
+    "code_save_to_profile",
     "code_list_github_repos",
     "code_import_github_repo",
     "agents_list_machines",
@@ -70,9 +71,6 @@ pub const FRONTED: &[&str] = &[
 /// workflow writes them: `/v1/mcp`'s (`code_…` for roll code's fronted tools), or roll code's own
 /// in backticks (`save_to_profile`, a bot's `roll` server).
 pub(crate) const PENDING: &[(&str, &str, &str)] = &[
-    ("code_save_to_profile", "feat/bots-personal-space", "2026-12-17"),
-    ("save_to_profile", "feat/bots-personal-space", "2026-12-17"),
-    ("read_my_profile", "feat/bots-personal-space", "2026-12-17"),
 ];
 
 /// How long a [`PENDING`] entry may wait for its branch.
