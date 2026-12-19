@@ -2,6 +2,7 @@ import { createFileRoute, notFound, redirect, useRouter } from "@tanstack/react-
 import type { ReactNode } from "react";
 import { CircleCheck, CircleDot, CircleSlash, GitPullRequest, LoaderCircle, type LucideIcon } from "lucide-react";
 import { ConversationView } from "@/components/bots/comments";
+import { MilestoneField } from "@/components/code/milestone-field";
 import { MuteToggle } from "@/components/code/mute-toggle";
 import { BlockedByField } from "@/components/code/blocked-by";
 import { DelegateField } from "@/components/bots/delegate-field";
@@ -157,6 +158,9 @@ function IssuePage() {
           )}
           <Side title="Labels">
             <LabelsField labels={w.labels} canEdit={writer} onSave={(labels) => update({ labels })} />
+          </Side>
+          <Side title="Milestone">
+            <MilestoneField repo={repo.full_name} current={w.milestone} writer={writer} onPick={(milestone) => update({ milestone })} />
           </Side>
           <Side title="Priority">
             <PriorityField priority={w.priority} canEdit={writer} onSave={(priority) => update({ priority })} />
