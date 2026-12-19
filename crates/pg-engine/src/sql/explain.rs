@@ -11977,6 +11977,17 @@ impl Builder<'_, '_> {
                 if i == 0 {
                     arm_list = alist.clone();
                 }
+                // (An arm already in the keys' order, an index scan's: as it is, no Sort over
+                // it: get_cheapest_path_for_pathkeys took the arm's ordered path.)
+                let plain: Vec<String> = c.exported.iter().map(|x| self.pick(x, Cx::Upper)).collect();
+                if c.node.order.len() >= alist.len() && (c.node.order[..alist.len()] == alist[..] || c.node.order[..alist.len()] == plain[..]) {
+                    let kid = c.node.clone();
+                    startup += kid.startup_cost;
+                    run += kid.total_cost - kid.startup_cost;
+                    rows += kid.rows;
+                    kids.push(kid);
+                    continue;
+                }
                 let mut sn = ExNode::new("Sort");
                 sn.details.push(Detail::List("Sort Key", alist.clone()));
                 sn.details.push(Detail::SortInfo);
@@ -22331,11 +22342,23 @@ pub fn distinct_order(plan: &Arc<Plan>, ctx: &ExecCtx) -> Option<Vec<usize>> {
 pub struct SetOpOrder {
     pub cols: Vec<usize>,
     pub merged: bool,
+    /// The inputs that come in the order already (an index scan's), no Sort over them: a
+    /// sorted INTERSECT's or EXCEPT's two inputs as the plan has them (the one read first,
+    /// then the other); a merged UNION's arms in plan order. Empty: none.
+    pub presorted: Vec<bool>,
 }
 
 fn setop_order_of(n: &ExNode) -> Option<SetOpOrder> {
     let cols = n.unique_keys.clone()?;
-    Some(SetOpOrder { cols, merged: n.children.first().is_some_and(|c| c.node_type == "Merge Append") })
+    let merged = n.children.first().is_some_and(|c| c.node_type == "Merge Append");
+    let sorts = |c: &ExNode| matches!(c.node_type, "Sort" | "Incremental Sort" | "Gather Merge");
+    let presorted: Vec<bool> = match n.node_type {
+        "SetOp" => n.children.iter().map(|c| !sorts(c)).collect(),
+        _ if merged => n.children[0].children.iter().map(|c| !sorts(c)).collect(),
+        _ => Vec::new(),
+    };
+    let presorted = if presorted.iter().any(|p| *p) { presorted } else { Vec::new() };
+    Some(SetOpOrder { cols, merged, presorted })
 }
 
 /// The sorted form of the set operation `plan` planned alone; None: hashed.

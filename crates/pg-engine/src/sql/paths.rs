@@ -4289,6 +4289,14 @@ impl Planner<'_, '_> {
     }
 }
 
+/// A type whose equal values are the same value (no scale, padding, signed zero or
+/// collation-equal strings: the column's collation is checked apart): a set operation's arm
+/// of such columns may be read in an index's order.
+fn setop_arm_plain(t: &DataType) -> bool {
+    use DataType as T;
+    matches!(t, T::Bool | T::Int2 | T::Int4 | T::Int8 | T::Oid | T::Date | T::Timestamp(_) | T::Timestamptz(_) | T::Text)
+}
+
 /// A scan's restriction clauses (`Rel::quals`): its filter's conjuncts that read the row.
 fn scan_quals(s: &ScanPlan) -> Vec<Expr> {
     let Some(f) = &s.filter else { return Vec::new() };
@@ -6250,6 +6258,16 @@ impl Planner<'_, '_> {
             }
             _ => {}
         }
+        // A non-ALL set operation (or the ORDER BY over one): its arms read in an index's
+        // order where its sorted form then costs less, `setop_arms_in_order`.
+        let over_setop = match &*p {
+            Plan::SetOp { all: false, .. } => true,
+            Plan::Sort { input, .. } => matches!(&**input, Plan::SetOp { all: false, .. }),
+            _ => false,
+        };
+        if over_setop {
+            self.setop_arms_in_order(p);
+        }
         // A WHERE clause over a join made partitionwise: each child join's own.
         if let Plan::Filter { input, pred } = p
             && let Plan::Append { inputs, inh: None, pw: Some(id), .. } = &**input
@@ -6268,6 +6286,77 @@ impl Planner<'_, '_> {
                 .collect();
             *p = Plan::Append { inputs, inh: None, alias: None, pw: Some(id) };
         }
+    }
+
+    /// A sorted set operation's arms in an index's order (generate_union_paths /
+    /// generate_nonunion_paths: each arm's cheapest path in the set operation's pathkeys,
+    /// get_cheapest_path_for_pathkeys, an index path in that order or the cheapest path
+    /// sorted). A scan holds one access path, chosen here before EXPLAIN's tree decides the
+    /// set operation's form, so the two candidates are whole plans: `p` as it is (its arms'
+    /// cheapest paths) and `p` with every arm that has such an index path reading it. The
+    /// one whose tree costs less in total stays, by the tree's own costs
+    /// (`explain::total_and_gathers`: the one place the hashed and the sorted forms are
+    /// weighed): the arms change only where the sorted form over them wins.
+    /// Only where equal values are the same value in every column (`setop_arm_plain`): the
+    /// value a set operation keeps of equal ones that differ follows its Sorts' order, and an
+    /// index's order among equal keys is another.
+    fn setop_arms_in_order(&self, p: &mut Plan) {
+        let mut variant = p.clone();
+        let changed = match &mut variant {
+            Plan::Sort { input, .. } => self.order_setop_arms(take(input)),
+            so => self.order_setop_arms(so),
+        };
+        if !changed {
+            return;
+        }
+        let (as_is, ordered) = (Arc::new(p.clone()), Arc::new(variant));
+        let cost = |x: &Arc<Plan>| crate::sql::explain::total_and_gathers(x, self.ctx).0;
+        if cost(&ordered) < cost(&as_is) {
+            *p = Arc::try_unwrap(ordered).unwrap_or_else(|a| (*a).clone());
+        }
+    }
+
+    fn order_setop_arms(&self, so: &mut Plan) -> bool {
+        use crate::sql::plan::SetOpKind;
+        let Plan::SetOp { kind, all: false, left, right, nondet, .. } = so else {
+            return false;
+        };
+        let types = analyzejoins::col_types(left);
+        if nondet.iter().any(Option::is_some) || types.is_empty() || !types.iter().all(setop_arm_plain) {
+            return false;
+        }
+        let union = *kind == SetOpKind::Union;
+        let mut changed = false;
+        for arm in [left, right] {
+            // (A UNION's arm that is a UNION: one list of arms.)
+            if union && matches!(&**arm, Plan::SetOp { kind: SetOpKind::Union, all: false, .. }) {
+                changed |= self.order_setop_arms(take(arm));
+                continue;
+            }
+            // A scan through projections of its columns, not read in an index's order yet.
+            let mut q: &Plan = arm;
+            let scan = loop {
+                match q {
+                    Plan::Project { input, exprs } if exprs.iter().all(|e| matches!(e, Expr::Col(..))) => q = input,
+                    Plan::Scan(s) => break !matches!(s.access, Access::Index { ordered: true, .. }),
+                    _ => break false,
+                }
+            };
+            if !scan || analyzejoins::col_types(arm) != types {
+                continue;
+            }
+            let keys: Vec<SortKey> = types
+                .iter()
+                .enumerate()
+                .map(|(i, t)| SortKey { expr: Expr::Col(i, t.clone()), desc: false, nulls_first: false, using: None })
+                .collect();
+            let mut tmp = Plan::Sort { input: arm.clone(), keys };
+            if self.ordered_scan(&mut tmp, &vec![true; types.len()], None) && !matches!(tmp, Plan::Sort { .. }) {
+                *arm = Arc::new(tmp);
+                changed = true;
+            }
+        }
+        changed
     }
 
     /// pull_up_simple_union_all / set_append_rel_size: a filter over a UNION ALL of arms
