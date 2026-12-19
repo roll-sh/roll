@@ -8518,6 +8518,7 @@ dependencies = [
  "flate2",
  "qrcode",
  "roll-crypto",
+ "roll-region",
  "roll-secrets-ref",
  "serde",
  "serde_json",

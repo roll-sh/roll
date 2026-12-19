@@ -1595,6 +1595,9 @@ async fn narrow(api: &Api, json_out: bool, rules: &str, minutes: Option<u32>, na
     }
     let pairs: Vec<(&str, &str)> = form.iter().map(|(k, v)| (*k, v.as_str())).collect();
     let res = crate::login::form(api.http.post(format!("{}/v1/access/oauth/token", api.base)), &pairs).send().await.with_context(|| crate::unreachable(&api.base))?;
+    // The child grant's beat (read-your-writes across regions): a following `roll run` with it
+    // reads in any region.
+    crate::secrets::seen::saw(&api.base, "/v1/access/oauth/token", res.headers());
     let status = res.status();
     let body = res.text().await?;
     let out: Value = serde_json::from_str(&body).unwrap_or(Value::Null);
