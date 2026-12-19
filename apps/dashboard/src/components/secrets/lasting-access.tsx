@@ -1,5 +1,6 @@
-import { ArrowRightLeft, ChevronRight, Fingerprint, Globe, HardDrive, KeyRound, Network, Send, Share2, type LucideIcon } from "lucide-react";
+import { ArrowRightLeft, ChevronRight, Eye, Fingerprint, FolderInput, Globe, HardDrive, KeyRound, Link2, Network, Send, Share2, type LucideIcon } from "lucide-react";
 import { useState } from "react";
+import { isProduction, previewsApi } from "@/lib/previews-api";
 import { SecretsError, type Environment, type LastingAccess } from "@/lib/secrets-api";
 import { actorLabel } from "@/lib/secrets-people";
 import { confirmAction } from "@/components/confirm-dialog";
@@ -7,7 +8,7 @@ import { usePeople } from "./people";
 import { useSecrets } from "./secrets-page";
 import { ago, ErrorNote, errorText, ghost, useLoad } from "./ui";
 
-const ICONS: Record<LastingAccess["lasting"]["registration"], LucideIcon> = { sync: Send, identity: Fingerprint, hosts: Globe, export: Share2, gateway: Network, reference: Globe, bootstrap: KeyRound, backup: HardDrive, promote: ArrowRightLeft };
+const ICONS: Record<LastingAccess["lasting"]["registration"], LucideIcon> = { sync: Send, identity: Fingerprint, hosts: Globe, export: Share2, gateway: Network, reference: Globe, bootstrap: KeyRound, backup: HardDrive, promote: ArrowRightLeft, preview: Eye, "value-reference": Link2, import: FolderInput };
 
 /**
  * "Reads as people" (docs/secrets.md, "Reviewing lasting access"): what reads a protected
@@ -43,11 +44,14 @@ export function LastingAccessList({ env }: { env: Environment }) {
 }
 
 function Row({ env, row: r, onDone }: { env: Environment; row: LastingAccess; onDone: () => void }) {
-  const { api } = useSecrets();
+  const { api, project } = useSecrets();
   const { dir, me } = usePeople();
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
-  const who = actorLabel(r.person, dir, me);
+  // A reference or an import no person wrote (the operator, a token with no person) has none.
+  const who = actorLabel(r.person || r.maker || "operator", dir, me);
+  // A link's reader: `<environment>:<folder>` in another environment of the project.
+  const [readerEnv, readerPath] = [r.lasting.to.slice(0, r.lasting.to.indexOf(":")), r.lasting.to.slice(r.lasting.to.indexOf(":") + 1) || "/"];
   const Icon = ICONS[r.lasting.registration];
   const path = r.lasting.paths[0] ?? "/";
   const action = ((): { label: string; ask: string; run: () => Promise<unknown> } | null => {
@@ -75,6 +79,30 @@ function Row({ env, row: r, onDone }: { env: Environment; row: LastingAccess; on
         return { label: "Remove", ask: `Remove gateway ${r.lasting.name}? Its link closes and its token is revoked.`, run: () => api.deleteGateway(r.id) };
       case "backup":
         return r.active ? { label: "Stop", ask: "Stop the project's scheduled backups? The backups already made stay in the bucket.", run: () => api.deleteBackupSchedule() } : null;
+      // roll previews' rule: its trusted previews read here only while it allows production.
+      case "preview":
+        return {
+          label: "Turn off",
+          ask: "Turn off secrets.allow_production in this project's preview rules? Its previews then resolve as untrusted (a base named for production goes back to development), and turning it on again asks for a lasting approval here.",
+          run: async () => {
+            const { secrets } = await previewsApi.settings(project.id);
+            await previewsApi.putSettings(project.id, { secrets: { allow_production: false, base: isProduction(secrets.base) ? "development" : secrets.base } });
+          },
+        };
+      // A folder of another environment that imports this one: its import goes.
+      case "import":
+        return {
+          label: "Remove import",
+          ask: `Stop ${r.lasting.to} importing ${env.slug}:${path}? Its readers stop getting these values; importing it again asks for a lasting approval here.`,
+          run: async () => {
+            const now = await api.imports(readerEnv, readerPath);
+            await api.setImports(
+              readerEnv,
+              readerPath,
+              now.filter((i) => i.project || i.environment !== env.slug || i.path !== path),
+            );
+          },
+        };
       default:
         return null;
     }
@@ -106,6 +134,12 @@ function Row({ env, row: r, onDone }: { env: Environment; row: LastingAccess; on
               <span title="Made before approved reveals were turned on here, or while they were off: no one approved it">no approval</span>
             )}
           </div>
+          {r.lasting.registration === "value-reference" && (
+            <div className="text-[11.5px] text-subtle">
+              To stop it, change <span className="font-mono">{r.lasting.name}</span> in <span className="font-mono">{r.lasting.to}</span>.
+            </div>
+          )}
+          {r.problem && <div className="text-[11.5px] text-danger">{r.problem}</div>}
         </div>
         {action && (
           <button type="button" className={ghost} disabled={busy} onClick={act}>

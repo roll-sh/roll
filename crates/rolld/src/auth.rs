@@ -8,8 +8,9 @@
 //! - CORS answers only the dashboard's origins (`ROLL_DASHBOARD_ORIGIN`; on loopback, by default,
 //!   any localhost port), with credentials: people sign in with a session cookie
 //!   (docs/accounts.md), which the gate resolves on every request. An admin's session opens what
-//!   the token does; anyone else's opens roll code, the agents, their own projects and their own
-//!   search clusters, and gets 403 on the rest.
+//!   the token does; anyone else's opens roll code, the agents, their own projects (with their
+//!   secrets, previews, databases and services) and their own search clusters, and gets 403 on
+//!   the rest.
 
 use crate::Args;
 use roll_auth::{Access, AdminToken, Gate, Origins, Rule};
@@ -75,6 +76,9 @@ pub const RULES: &[Rule] = &[
     // A note mail's one-click unsubscribe link (RFC 8058): a mail program POSTs it with no session.
     // Its token is signed for one person and only stops their mail about notes (HMAC, 90 days).
     Rule { route: "/v1/previews/unsubscribe", access: Access::Public("previews' one-click unsubscribe links: the signed token in the URL is the credential") },
+    // roll code's mail's (the inbox's email): a person signed in on the API's site presses the
+    // page's button with their cookie, and no CSRF header, as apps' and previews' do.
+    Rule { route: "/v1/code/email/unsubscribe", access: Access::Public("roll code's one-click unsubscribe links: the signed token in the URL is the credential") },
     Rule { route: "/v1/previews/{id}/screenshot.png", access: Access::Public("a public preview's screenshot behind a signed, expiring link (GitHub fetches the pull request comment's image anonymously)") },
     // roll code has owners and tokens of its own (docs/code/http-api.md "Auth"): public repos and
     // pages read anonymously, git per its own rules, GitHub/Slack/Discord/Linear webhooks verify
@@ -88,6 +92,22 @@ pub const RULES: &[Rule] = &[
     // owner token, or nobody for public packages. Both decide every request themselves.
     Rule { route: "/v2", access: Access::Product("roll packages' OCI registry: registry tokens, roll and owner tokens as passwords, public packages") },
     Rule { route: "/v1/packages", access: Access::Product("roll packages: sessions, roll and owner tokens, public packages") },
+    // Postgres, Redis and roll apps (docs/members.md): the operator, and every signed-in person in
+    // the projects they're a member of, each route as their role there allows (roll-access's rows
+    // decide it; a database or service in none of their projects answers 404). A database is in
+    // the project it's at home in (`Workspace::trusts`), a service in the one apps keeps it in.
+    Rule { route: "/v1/projects", access: Access::User("Postgres: the databases in a person's projects, as their role there allows (docs/members.md)") },
+    Rule { route: "/v1/endpoints", access: Access::User("Postgres: the endpoints of the databases in a person's projects, as their role there allows") },
+    Rule { route: "/v1/redis", access: Access::User("Redis: the databases in a person's projects, as their role there allows (docs/members.md)") },
+    // `/v1/apps` itself (every service on the deployment) and its event feed stay the operator's;
+    // a person reaches services, projects and transfers.
+    Rule { route: "/v1/apps/services", access: Access::User("roll apps: the services in a person's projects, as their role there allows (docs/members.md)") },
+    Rule { route: "/v1/apps/projects", access: Access::User("roll apps: what apps keeps for a person's projects, as their role there allows (docs/members.md)") },
+    Rule { route: "/v1/apps/transfers", access: Access::User("roll apps: a service offered between projects, decided by each side's admins") },
+    // …except what reaches past one tenant (catalog::OPERATOR_ONLY): the operator's, before any
+    // product sees a person.
+    Rule { route: "/v1/apps/services/{id}/environments/{env}/views/{name}", access: Access::Operator },
+    Rule { route: "/v1/apps/services/{id}/github", access: Access::Operator },
     // roll apps' deploy hooks: the secret is the URL's last segment (`rlk_…`, a hash kept), for CI
     // and registries' webhooks that send no header; anything but a live hook is a 404, and each
     // deploy is in the service's activity with the caller's address (docs/apps/README.md).
@@ -98,8 +118,8 @@ pub const RULES: &[Rule] = &[
     Rule { route: "/v1/apps/query-links", access: Access::Product("roll apps' saved query links: the secret in the URL") },
     // A mail's one-click unsubscribe link (RFC 8058): a mail program POSTs it with no session.
     // Its token is signed for one person and project (HMAC, 90 days); a bad one says only that.
-    // A person's own email from a project they're a member of (roll apps is otherwise the
-    // operator's for now): their session's grant decides it, read on the project, as members.md says.
+    // A person's own email from a project they're a member of: their session's grant decides it,
+    // read on the project, as members.md says.
     Rule { route: "/v1/apps/projects/{project}/notifications/me", access: Access::User("roll apps: a person's own notification settings in the projects they're a member of") },
     Rule { route: "/v1/apps/unsubscribe", access: Access::Public("roll apps' one-click unsubscribe links: the signed token in the URL is the credential") },
     // Accounts: sign-in is public; the rest checks the session, an admin's, or the operator's
@@ -436,9 +456,15 @@ mod tests {
         let served: Vec<&str> = super::RULES
             .iter()
             .filter(|r| matches!(r.access, Access::User(_) | Access::UserOrCredential(_)))
-            .filter_map(|r| r.route.strip_prefix("/v1/").filter(|p| !p.contains('/')))
-            // Orgs and their invites are the workspace product's routes (docs/orgs.md).
-            .filter(|p| !matches!(*p, "access" | "orgs" | "org-invites"))
+            .filter_map(|r| r.route.strip_prefix("/v1/").and_then(|p| p.split('/').next()))
+            // Orgs and their invites are the workspace product's routes (docs/orgs.md), and a
+            // person's own billing account is theirs, no product's.
+            .filter(|p| !matches!(*p, "access" | "orgs" | "org-invites" | "billing"))
+            // Postgres' routes are `/v1/projects` and `/v1/endpoints`: the product they're served for.
+            .map(|p| match p {
+                "projects" | "endpoints" => "postgres",
+                p => p,
+            })
             .collect();
         // The gateway's routes for people sit under `/v1/mcp/upstreams` (`/v1/mcp` itself is the
         // MCP server's): the upstreams that take a person's own sign-in.
@@ -446,6 +472,7 @@ mod tests {
         let mut want: Vec<&str> = served.iter().copied().chain(["code", "agents", "mcp"]).collect();
         let mut reach = roll_access::USER_REACH.to_vec();
         want.sort_unstable();
+        want.dedup();
         reach.sort_unstable();
         assert_eq!(reach, want, "roll_access::USER_REACH against the gate's rules for people");
         for p in roll_auth::roles::MEMBER_PRODUCTS {

@@ -2024,15 +2024,10 @@ Working order (2026-12-17: what touches security first, then 2026-12-07's order;
   comparison itself, and the copy of the whole family that every key's write makes;
 - where the read side answers less than its reference (reviews 6 and 7 of #2796, L3 and L2;
   each was run against Elasticsearch 9.5.5 or OpenSearch 3.9.0, none reads more):
-  - term vectors' `term_statistics` and `field_statistics` under a role query are a 400; the
-    references answer the shard's numbers (a count of documents the reader can't read);
-  - a point in time opened by someone else is a 404; Elasticsearch lets any reader search
-    it under its own roles;
-  - `index_filter` under a role query (field caps, `_terms_enum`, a point in time) never
-    leaves an index out, and under field security one on a hidden field leaves it out
-    always; Elasticsearch decides both on the shard's values;
-  - a suggester, a sort or a collapse on a hidden field is a 400; Elasticsearch answers no
-    options or the missing value;
+  - a point in time someone else opened is searched under the searcher's own roles, but
+    another's close of it is still a 404 (Elasticsearch lets anyone close one), and a
+    per-index route's key, a derived key and every caller on the OpenSearch dialect still
+    find only their own;
   - an enrich policy made by a reader under a role query is a 403 (the invariant);
   - on the OpenSearch dialect: a `global` aggregation and a term suggester under `dls` stay
     inside the restriction (OpenSearch counts and suggests from every document); a masked
@@ -2053,9 +2048,9 @@ Working order (2026-12-17: what touches security first, then 2026-12-07's order;
   - over a loopback remote (the cluster naming itself): `_count`, `_field_caps`,
     `_resolve`, ES|QL, SQL, EQL, `_pit` and a scroll are a 400, and `_terms_enum`, `_mvt`
     and `_graph/explore` a 403, where Elasticsearch answers under the reader's roles;
-  - `suggest_field` and `suggest_text` as URL parameters are ignored (Elasticsearch
-    suggests, and refuses them under a role query); `format=smile` and
-    `Accept: application/smile` answer JSON text;
+  - Smile is answered (`format=smile`, `Accept: application/smile`) but not read: a Smile
+    request body is a 400 (JSON, YAML and CBOR are read), and an answer's floats are all
+    8-byte doubles, where Elasticsearch writes a score in 5 (the same number to a reader);
   - a query's lookups in a search over a linked remote are read on the coordinating
     cluster on the Elasticsearch dialect only (review 7, L1): the OpenSearch dialect still
     sends them as written, an ES|QL request's `filter` and a field caps `index_filter`

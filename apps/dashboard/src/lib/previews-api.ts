@@ -6,6 +6,7 @@
 import type { Avatar } from "./bots-api";
 import { withSession } from "./code-token";
 import type { NoteRecording, ReplayData } from "./preview-recording";
+import type { Lasting } from "@roll/secrets/types";
 
 /** The image types a served picture may be (roll's `PICTURE_TYPES`): what a replay lets in as `data:`.
  * Here, not in preview-recording.ts: that module is the player, which the canvas doesn't load. */
@@ -36,6 +37,29 @@ export interface PreviewService {
   deployed: string | null;
   state: "pending" | "deploying" | "running" | "sleeping" | "failed";
   error: string | null;
+}
+
+/** Another change one of the project's other repos runs at in a preview, in place of its usual
+ * head (`@roll preview with acme/api#481`), followed until it lands or closes. */
+export interface PreviewWith {
+  /** The repo, as the preview's services name theirs. */
+  repo: string;
+  change: string;
+  /** Its number in roll, and its host's merge request's where it's one (what people call it by). */
+  number: number;
+  merge_request?: number;
+  /** Its head as last followed: what that repo's services run. */
+  head: string;
+  /** Where the change is shown. */
+  url?: string;
+  by: string;
+  at: number;
+}
+
+/** The change of `with` that `service` runs, when its repo was paired with one. */
+export function runsWith(p: { with?: PreviewWith[] }, service: { repo: string }): (PreviewWith & { label: string }) | null {
+  const w = p.with?.find((x) => x.repo === service.repo);
+  return w ? { ...w, label: `${w.repo}#${w.merge_request ?? w.number}` } : null;
 }
 
 export interface PreviewResource {
@@ -239,6 +263,8 @@ export interface Preview {
   regressions_compared?: boolean;
   /** The branch its change is into, when that isn't its repo's default branch: compared with that branch's preview when the project has one, else main's. */
   base_branch?: string;
+  /** The changes its project's other repos run at here, in place of their usual heads, by repo. */
+  with?: PreviewWith[];
   /** The keys it holds as placeholders (its egress proxy swaps each in for its hosts only), and
    * how many requests had one swapped in or were refused. Never a value. */
   /** How its head came up: when converging it started, and when each step first finished
@@ -901,6 +927,10 @@ export interface PreviewSettings {
   bypass_issuers?: { issuer: string; audience?: string; subject?: string; claims?: Record<string, string> }[];
   /** Feature flags a reviewer sets for their own view from the page's toolbar. */
   flags?: { name: string; options: string[] }[];
+  /** Where the app takes an OAuth provider's answer on the preview's own host, after roll's stable callback hands it on (unset: `/api/auth/callback/google`). */
+  oauth_callback_path?: string | null;
+  /** roll's, not a rule: the project's stable OAuth redirect URI to register with the provider (docs/previews.md, "OAuth callbacks"); a trusted preview's services get it as `ROLL_OAUTH_REDIRECT_URI`. Ignored when sent back. */
+  oauth_redirect_uri?: string;
   /** Variables for a family of branches: a branch glob → `{name: value}`, over `env`. */
   env_for: Record<string, Record<string, string>>;
   /** Wake the change's services as soon as a new head is deployed (a warm first visit). */
@@ -1565,7 +1595,8 @@ export const previewsApi = {
   setMyMail,
   settings: (projectId: string) => call<PreviewSettings>("GET", `${project(projectId)}/settings`),
   /** The rules as saved; `warnings` when the patch named a check rule both under `checks` and by its old name under `github` (`checks`'s kept). */
-  putSettings: (projectId: string, patch: SettingsPatch) => call<PreviewSettings & { warnings?: string[] }>("PUT", `${project(projectId)}/settings`, patch),
+  /** 403 `lasting_approval_required` (with `lasting` and `project`, to ask roll secrets with) when the rules let trusted previews read an environment whose reveals wait on approval and no approval for that is waiting; `lasting_needed`: rules saved before that still wait on one (docs/previews.md, "Secrets"). */
+  putSettings: (projectId: string, patch: SettingsPatch) => call<PreviewSettings & { warnings?: string[]; lasting_needed?: Lasting[] }>("PUT", `${project(projectId)}/settings`, patch),
   usage: (projectId: string) => call<PreviewUsage>("GET", `${project(projectId)}/usage`),
   /** Columns of the project's branched data that look like people's data and aren't masked. */
   maskSuggestions: (projectId: string) => call<MaskSuggestions>("GET", `${project(projectId)}/mask-suggestions`),

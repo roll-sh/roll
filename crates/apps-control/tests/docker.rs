@@ -1171,7 +1171,7 @@ async fn a_template_answers_a_linked_service_on_docker(template: &str, image: &s
             // as written, and a browse's `eq` on them finds the row.
             let root = w.apps.store.variables(&id, "production").unwrap().remove("MYSQL_ROOT_PASSWORD").expect("root's password");
             let made = std::process::Command::new("docker")
-                .args(["exec", "-e", "MYSQL_PWD", &db, "mysql", "-uroot", "--default-character-set=utf8mb4", "-e", "CREATE TABLE u (id INT PRIMARY KEY, prénom VARCHAR(40)) DEFAULT CHARSET utf8mb4; INSERT INTO u VALUES (1, 'café ő 😀')", "app"])
+                .args(["exec", "-e", "MYSQL_PWD", &db, "mysql", "-uroot", "--default-character-set=utf8mb4", "-e", "CREATE TABLE u (id INT PRIMARY KEY, prénom VARCHAR(40)) DEFAULT CHARSET utf8mb4; INSERT INTO u VALUES (1, 'café ő 😀'); CREATE TABLE o (id INT PRIMARY KEY, u_id INT, meta JSON, at DATETIME, paid BOOL, FOREIGN KEY (u_id) REFERENCES u (id)); INSERT INTO o VALUES (1, 1, '{\"it''s\": 1}', '2024-01-02 03:04:05', TRUE), (2, 1, '{}', '2024-01-02 03:04:05', FALSE)", "app"])
                 .env("MYSQL_PWD", &root)
                 .output()
                 .unwrap();
@@ -1180,6 +1180,13 @@ async fn a_template_answers_a_linked_service_on_docker(template: &str, image: &s
             assert_eq!((st, &q["columns"], &q["rows"]), (StatusCode::OK, &json!(["id", "prénom"]), &json!([["1", "café ő 😀"]])), "{q}");
             let (st, q) = data("query", Some(json!({ "browse": { "table": "u", "filters": [{ "column": "prénom", "op": "eq", "value": "café ő 😀" }] } }))).await;
             assert_eq!((st, &q["rows"]), (StatusCode::OK, &json!([["1", "café ő 😀"]])), "{q}");
+            // The browser knows the table (README, "Data tab"): a key and a foreign key in the
+            // columns read, and a date, a boolean and a JSON key filtered by literals roll wrote.
+            let (st, c) = data("tables/o/columns", None).await;
+            assert_eq!((st, &c["fields"][0]["primary_key"], &c["fields"][1]["references"], &c["fields"][4]["type"]), (StatusCode::OK, &json!(true), &json!({ "database": "app", "table": "u", "column": "id" }), &json!("tinyint(1)")), "{c}");
+            let typed = json!([{ "column": "at", "op": "after", "value": "2024-01-02T03:04" }, { "column": "at", "op": "before", "value": "2024-01-03" }, { "column": "paid", "op": "is_true" }, { "column": "meta", "op": "has_key", "value": "it's" }]);
+            let (st, q) = data("query", Some(json!({ "browse": { "table": "o", "filters": typed } }))).await;
+            assert_eq!((st, q["rows"].as_array().map(|r| r.iter().map(|r| r[0].clone()).collect::<Vec<_>>())), (StatusCode::OK, Some(vec![json!("1")])), "{q}");
             // A download past 500 rows and the first MiB streams, and says it was cut at 50,000
             // in its last line (README, "Downloads").
             let digits = "(SELECT 0 d UNION ALL SELECT 1 UNION ALL SELECT 2 UNION ALL SELECT 3 UNION ALL SELECT 4 UNION ALL SELECT 5 UNION ALL SELECT 6 UNION ALL SELECT 7 UNION ALL SELECT 8 UNION ALL SELECT 9)";
@@ -1196,7 +1203,7 @@ async fn a_template_answers_a_linked_service_on_docker(template: &str, image: &s
             assert_eq!((st, &q["columns"], &q["rows"][0]), (StatusCode::OK, &json!(["v"]), &json!([42])), "{q}");
             // A collection's fields: its documents' keys, read by the server alone.
             let (st, c) = data("tables/t/columns", None).await;
-            assert_eq!((st, &c["columns"]), (StatusCode::OK, &json!(["_id", "v"])), "{c}");
+            assert_eq!((st, &c["columns"], &c["fields"][0]["primary_key"], &c["fields"][0]["type"]), (StatusCode::OK, &json!(["_id", "v"]), &json!(true), &json!("objectId")), "{c}");
             // The table browser's find (README, "Data tab"): a number typed as text matches, the
             // sort a list in its order, a regex's characters escaped.
             let (st, q) = data("query", Some(json!({ "browse": { "table": "t", "sort": [{ "column": "v", "desc": true }, { "column": "_id" }], "filters": [{ "column": "v", "op": "eq", "value": "42" }] } }))).await;

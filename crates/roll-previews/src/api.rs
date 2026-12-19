@@ -3,6 +3,7 @@
 //! deploying and deleting happen in the engine.
 
 use crate::cost::Cost;
+use crate::engine::CodeWrite;
 use crate::{Engine, Error, Preview, State};
 use axum::extract::{Path, Query, State as AxState};
 use axum::http::StatusCode;
@@ -250,11 +251,18 @@ impl IntoResponse for Error {
             Error::BadRequest(_) => StatusCode::BAD_REQUEST,
             Error::NotFound(_) => StatusCode::NOT_FOUND,
             Error::Conflict(_) => StatusCode::CONFLICT,
-            Error::Forbidden(_) => StatusCode::FORBIDDEN,
+            Error::Forbidden(_) | Error::ApprovalRequired(_) => StatusCode::FORBIDDEN,
             Error::TooMany(_) => StatusCode::TOO_MANY_REQUESTS,
             Error::Db(_) | Error::Internal(_) => StatusCode::INTERNAL_SERVER_ERROR,
         };
-        (status, Json(json!({ "error": self.to_string() }))).into_response()
+        let mut answer = json!({ "error": self.to_string() });
+        if let Error::ApprovalRequired(a) = &self {
+            answer["code"] = json!(a.code);
+            for (k, v) in &a.fields {
+                answer[k] = v.clone();
+            }
+        }
+        (status, Json(answer)).into_response()
     }
 }
 
@@ -1389,7 +1397,7 @@ async fn resolve_note(AxState(e): S, Path((id, note)): Path<(String, String)>, w
     check_id(&id)?;
     let row = e.store.row(&id)?;
     if row.change_id.is_some() {
-        writes_code(&row, grant.as_ref().map(|axum::Extension(g)| g), &ext, "resolving a note says so on its change")?;
+        writes_code(&e, &row, &ext, CodeWrite::Review, "resolving a note says so on its change").await?;
     }
     let by = match (who, grant) {
         (Some(axum::Extension(u)), None) => u.handle,
@@ -1448,7 +1456,7 @@ async fn replay(AxState(e): S, Path(id): Path<String>, who: Option<axum::Extensi
 /// The note made a work item on its change's repo (the same one when asked again).
 async fn note_work(AxState(e): S, Path((id, note)): Path<(String, String)>, who: Option<axum::Extension<roll_auth::SignedIn>>, grant: Option<axum::Extension<roll_auth::Grant>>, ext: axum::http::Extensions) -> crate::Result<Json<crate::notes::NoteWork>> {
     check_id(&id)?;
-    writes_code(&e.store.row(&id)?, grant.as_ref().map(|axum::Extension(g)| g), &ext, "making a work item")?;
+    writes_code(&e, &e.store.row(&id)?, &ext, CodeWrite::Work, "making a work item").await?;
     let by = match (who, grant) {
         (Some(axum::Extension(u)), None) => u.handle,
         (_, Some(axum::Extension(g))) => format!("token:{}", g.name),
@@ -1461,11 +1469,11 @@ async fn note_work(AxState(e): S, Path((id, note)): Path<(String, String)>, who:
 /// its change), each `{name, display_name, role, avatar, busy, hold?}`, or none with `why`: a
 /// caller who is nobody to comment as, a grant that doesn't write the repo's code, a preview of
 /// no change, a fork's.
-async fn askable(AxState(e): S, Path(id): Path<String>, who: Option<axum::Extension<roll_auth::SignedIn>>, grant: Option<axum::Extension<roll_auth::Grant>>, ext: axum::http::Extensions) -> crate::Result<Json<crate::engine::ask::Askable>> {
+async fn askable(AxState(e): S, Path(id): Path<String>, who: Option<axum::Extension<roll_auth::SignedIn>>, ext: axum::http::Extensions) -> crate::Result<Json<crate::engine::ask::Askable>> {
     check_id(&id)?;
     let row = e.store.row(&id)?;
     let Some(axum::Extension(asker)) = who else { return Ok(Json(crate::engine::ask::Askable::nobody(roll_auth::person_only::COMMENTS))) };
-    if let Err(refused) = writes_code(&row, grant.as_ref().map(|axum::Extension(g)| g), &ext, "asking a bot comments on its change, which") {
+    if let Err(refused) = writes_code(&e, &row, &ext, CodeWrite::Comment, "asking a bot comments on its change, which").await {
         return Ok(Json(crate::engine::ask::Askable::nobody(refused.to_string())));
     }
     e.askable(&id, &asker).await.map(Json)
@@ -1476,24 +1484,28 @@ async fn askable(AxState(e): S, Path(id): Path<String>, who: Option<axum::Extens
 /// (docs/previews.md, "Ask a bot"). Only a person: a session or their own token, never the
 /// operator's or a token with nobody behind it. 201 `{comment, bot, session, turn, url?}`; 200
 /// for a `key` asked before.
-async fn ask(AxState(e): S, Path(id): Path<String>, who: Option<axum::Extension<roll_auth::SignedIn>>, grant: Option<axum::Extension<roll_auth::Grant>>, ext: axum::http::Extensions, b: Bytes) -> crate::Result<Response> {
+async fn ask(AxState(e): S, Path(id): Path<String>, who: Option<axum::Extension<roll_auth::SignedIn>>, ext: axum::http::Extensions, b: Bytes) -> crate::Result<Response> {
     check_id(&id)?;
     let ask: crate::engine::ask::Ask = body(&b)?;
     let row = e.store.row(&id)?;
     let Some(axum::Extension(asker)) = who else { return Err(Error::Forbidden(roll_auth::person_only::COMMENTS.into())) };
-    writes_code(&row, grant.as_ref().map(|axum::Extension(g)| g), &ext, "asking a bot comments on its change, which")?;
+    writes_code(&e, &row, &ext, CodeWrite::Comment, "asking a bot comments on its change, which").await?;
     let asked = e.ask_bot(&id, &asker, &ask).await?;
     Ok((if asked.again { StatusCode::OK } else { StatusCode::CREATED }, Json(asked)).into_response())
 }
 
-/// What writes roll code's repo of preview `row` from previews' routes (a work item, a review on
-/// its change) asks of the caller: a second product's resource, so the caller's grant (and a
-/// person's token's session) must write that repo's code too. `doing`: what, for the 403.
-fn writes_code(row: &crate::store::Row, grant: Option<&roll_auth::Grant>, ext: &axum::http::Extensions, doing: &str) -> crate::Result<()> {
-    use roll_auth::scope::{Action, Outcome, Resource};
-    let repo = Resource { product: "code".into(), id: Some(row.repo.clone()), project: Some(row.project_id.clone()), ..Default::default() };
-    let writes = |g: &roll_auth::Grant| g.allows(&repo, Action::Write) == Outcome::Allow;
-    if grant.is_some_and(|g| !writes(g)) || roll_auth::SessionGrant::on(ext).is_some_and(|g| !writes(g)) {
+/// What a previews route that writes into roll code for preview `row` (`what`: a comment or a
+/// review on its change, a work item on its repo) asks of a caller with a grant: a second
+/// product's resource, so the grant must be allowed roll code's own route for it too. rolld's gate
+/// decides that as it would the grant's own request there ([`Engine::grant_writes_code`]:
+/// roll-access, the one evaluator), never rules matched here, so previews and roll code can't
+/// disagree about who writes a repo. No grant is the operator or a person's session (`members`
+/// took its grant off): what's posted as a person, roll code asks of the person. `doing`: what,
+/// for the 403.
+async fn writes_code(e: &Engine, row: &crate::store::Row, ext: &axum::http::Extensions, what: CodeWrite, doing: &str) -> crate::Result<()> {
+    let Some(grant) = roll_auth::Grant::on(ext) else { return Ok(()) };
+    let agent = ext.get::<roll_auth::AgentCall>().is_some();
+    if !e.grant_writes_code(row, &grant.id, agent, what).await {
         return Err(Error::Forbidden(format!("{doing} writes {}'s code: this grant doesn't", row.repo)));
     }
     Ok(())
@@ -2327,10 +2339,14 @@ async fn visitors(AxState(e): S, Path(id): Path<String>) -> crate::Result<Json<V
     .map(Json)
 }
 
-async fn settings(AxState(e): S, Path(project): Path<String>) -> crate::Result<Json<crate::Settings>> {
+/// The project's rules, and its stable OAuth redirect URI (`oauth_redirect_uri`, roll's, not a
+/// rule: docs/previews.md, "OAuth callbacks").
+async fn settings(AxState(e): S, Path(project): Path<String>) -> crate::Result<Json<Value>> {
     blocking(e, move |e| {
         e.workspace_project(&project)?;
-        e.store.settings(&project)
+        let mut v = serde_json::to_value(e.store.settings(&project)?).expect("settings serialize");
+        v["oauth_redirect_uri"] = json!(e.oauth_redirect_uri(&project));
+        Ok(v)
     })
     .await
     .map(Json)
@@ -2391,6 +2407,10 @@ async fn seed_base(AxState(e): S, Path(project): Path<String>) -> crate::Result<
 /// named a check rule by its old name under `github` as well as under `checks` (which is kept).
 async fn put_settings(AxState(e): S, Path(project): Path<String>, ext: axum::http::Extensions, b: Bytes) -> crate::Result<Json<Value>> {
     let mut patch: Value = body(&b)?;
+    // roll's own, answered beside the rules: a form that sends it back changes nothing.
+    if let Some(o) = patch.as_object_mut() {
+        o.remove("oauth_redirect_uri");
+    }
     let warnings = crate::settings::upgrade(&mut patch);
     let (p, check) = (project.clone(), patch.clone());
     let (old, new) = blocking(e.clone(), move |e| {
@@ -2447,27 +2467,49 @@ async fn put_settings(AxState(e): S, Path(project): Path<String>, ext: axum::htt
         }
     }
     let by = who.principal();
-    let s = blocking(e.clone(), move |e| {
+    let oauth_uri = e.oauth_redirect_uri(&project);
+    let (s, waiting) = blocking(e.clone(), move |e| {
         // What's written is what was checked: rules another request changed since are its own.
         let current = e.store.settings(&project)?;
         if current != old {
             return Err(Error::Conflict("the project's preview rules changed while these were checked: try again".into()));
         }
         let s = current.patched(&patch)?;
+        // What the rules let trusted previews read of an environment that asks for approved
+        // reveals is lasting access: an approval for exactly that, used and recorded in roll
+        // secrets just before the rules are saved (docs/previews.md, "Secrets"), so a save refused
+        // above spends none. What they read before too asks nothing.
+        let waiting = e.keep_lasting(&crate::ports::Asker::of(&ext), &project, &current, &s)?;
         let s = e.store.put_settings(&project, &s)?;
+        // What its previews read of roll secrets changed (a base moved, production allowed or
+        // not, an approver's "Turn off" among them): said in each one's activity, with who.
+        if s.secrets != current.secrets {
+            let (was, now) = (&current.secrets, &s.secrets);
+            let said = format!("secrets: base {} → {}, allow_production {} → {}, saved by {by}", was.base, now.base, was.allow_production, now.allow_production);
+            for r in e.store.rows(Some(&project))?.into_iter().filter(|r| r.desired == crate::Desired::Active) {
+                e.store.log(&r.id, &said)?;
+            }
+        }
         e.store.set_env_refs(&project, &crate::settings::references(&s), &by)?;
         // Whom its previews' placeholders are made by: a person or their token, never the operator.
         e.store.set_rules_maker(&project, Some(by.as_str()).filter(|b| *b != "operator"))?;
         // Every preview of the project converges on the new rules (modes, masks, variables,
         // access): nothing waits for its next push.
         e.reconverge(&project)?;
-        Ok(s)
+        Ok((s, waiting))
     })
     .await?;
     e.kick();
+    if !waiting.is_empty() {
+        warnings.push(format!("secrets.allow_production: {} of these rules wait on a lasting approval in roll secrets (lasting_needed), so trusted previews resolve as untrusted until one is approved and the rules are saved again", waiting.len()));
+    }
     let mut answer = serde_json::to_value(&s).expect("settings serialize");
+    answer["oauth_redirect_uri"] = json!(oauth_uri);
     if !warnings.is_empty() {
         answer["warnings"] = json!(warnings);
+    }
+    if !waiting.is_empty() {
+        answer["lasting_needed"] = json!(waiting);
     }
     Ok(Json(answer))
 }

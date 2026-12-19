@@ -16,6 +16,7 @@ describe("parseChangeQuery", () => {
     expect(parseChangeQuery("  ")).toEqual({});
     // A negation the list can't ask stays words, never its opposite; the underscore spelling too.
     expect(parseChangeQuery("-label:bug review_requested:ana")).toEqual({ q: "-label:bug", review_requested: "ana" });
+    expect(parseChangeQuery("assignee:@me no:assignee")).toEqual({ assignee: "none" });
   });
 
   it("knows a search that names the viewer", () => {

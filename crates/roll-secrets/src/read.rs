@@ -62,6 +62,12 @@ const ROW_COLUMNS: &str = "id, env_id, path, key, owner, version, value, fp, com
 /// link moves the digest, `Secrets::live_mark`). The rest are blank.
 const DIGEST_COLUMNS: &str = "id, env_id, path, key, owner, version, CASE WHEN refs IS NULL THEN value END, '', '', tags, link, updated_at, '', refs, project_id, expires_at, NULL, CASE WHEN link IS NULL THEN '' ELSE COALESCE(linked_by, updated_by) END";
 
+/// An environment's own shared keys as a digest reads them: their references, never a value but a
+/// row's from before those were kept ([`Row::references`]).
+pub(crate) fn own_references(c: &Conn<'_>, env_id: &str) -> code_sql::Result<Vec<Row>> {
+    c.query(&format!("SELECT {DIGEST_COLUMNS} FROM secrets WHERE env_id = ? AND owner = ''"), [env_id], row)
+}
+
 fn row(r: &code_sql::Row<'_>) -> code_sql::Result<Row> {
     Ok(Row {
         id: r.get(0)?,
@@ -131,6 +137,9 @@ pub(crate) struct Entry {
     pub source: Source,
     /// A personal value of the caller replaces a shared one.
     pub overridden: bool,
+    /// Why its value isn't handed out to anyone: it came through an import into an environment
+    /// that asks for approved reveals, with no record of that import (gated_links.rs).
+    pub unlinked: Option<String>,
 }
 
 /// A secret as the API shows it, without its value.
@@ -412,12 +421,12 @@ fn view_in(c: &Conn<'_>, env: &EnvRow, path: &str, owner: Option<&str>, through:
                 if names::no_inherit(&shared.row.tags) && !names::no_inherit(&r.tags) {
                     r.tags.push(names::NO_INHERIT.to_string());
                 }
-                *shared = Entry { row: r, env: env.slug.clone(), source: Source::Own, overridden: true };
+                *shared = Entry { row: r, env: env.slug.clone(), source: Source::Own, overridden: true, unlinked: None };
                 continue;
             }
-            out.push(Entry { row: r, env: env.slug.clone(), source: Source::Own, overridden: false });
+            out.push(Entry { row: r, env: env.slug.clone(), source: Source::Own, overridden: false, unlinked: None });
         } else {
-            out.push(Entry { row: r, env: env.slug.clone(), source: Source::Own, overridden: false });
+            out.push(Entry { row: r, env: env.slug.clone(), source: Source::Own, overridden: false, unlinked: None });
         }
     }
     let mut have: HashSet<String> = out.iter().map(|e| e.row.key.clone()).collect();
@@ -430,7 +439,19 @@ fn view_in(c: &Conn<'_>, env: &EnvRow, path: &str, owner: Option<&str>, through:
                 if !through(&from.slug, &imp.path) {
                     continue;
                 }
-                view_in(c, &from, &imp.path, owner, through, pass, untrusted, cols, only, depth + 1, seen, dead)?
+                let mut entries = view_in(c, &from, &imp.path, owner, through, pass, untrusted, cols, only, depth + 1, seen, dead)?;
+                // Into an environment that asks for approved reveals, only a recorded import hands
+                // its values out, to anyone (gated_links.rs).
+                if from.id != env.id && from.protected && from.reveal_approval {
+                    let link = crate::gated_links::Link::import(env, path, &from, &imp.path);
+                    if !crate::gated_links::recorded(c, &link)? {
+                        let why = link.unrecorded(&env.slug, &from.slug);
+                        for e in &mut entries {
+                            e.unlinked.get_or_insert_with(|| why.clone());
+                        }
+                    }
+                }
+                entries
             }
             // Another project's folder, while it's shared with this one: its own stored values
             // (no personal ones, nothing it imports, no reference or live link, which would
@@ -448,7 +469,7 @@ fn view_in(c: &Conn<'_>, env: &EnvRow, path: &str, owner: Option<&str>, through:
                 };
                 rows.into_iter()
                     .filter(|r| r.refs.as_ref().is_some_and(|x| x.is_empty()) && r.link.as_ref().is_none_or(|l| l.mode == Mode::Managed))
-                    .map(|r| Entry { row: r, env: from.slug.clone(), source: Source::Own, overridden: false })
+                    .map(|r| Entry { row: r, env: from.slug.clone(), source: Source::Own, overridden: false, unlinked: None })
                     .collect()
             }
         };
@@ -2485,6 +2506,9 @@ pub(crate) struct Resolver<'a> {
     /// It hands values out (a reveal), so a person's need an approved reveal request where they
     /// live ([`Resolver::approval_needed`]); off for a check that never hands one out.
     pub reveals: bool,
+    /// Whether each reference into an environment that asks for approved reveals is recorded
+    /// ([`Resolver::unlinked`]): asked once per resolve.
+    linked: HashMap<crate::gated_links::Link, bool>,
 }
 
 /// How a read answers keys bound to hosts.
@@ -2506,7 +2530,7 @@ impl<'a> Resolver<'a> {
         // resolve, one key's reveal).
         let no_dynamic = caller.grants.untrusted();
         let branches = s.db.read(|c| envs::by_slug(c, project, slug))?.branches;
-        Ok(Resolver { s, project, dek, caller, resolve, consumer: consumer.into(), envs: HashMap::new(), views: HashMap::new(), done: HashMap::new(), stack: vec![], tainted: Default::default(), members: None, issued: BTreeMap::new(), capped: BTreeMap::new(), no_dynamic, home: false, deks: HashMap::new(), branches, withhold_bound: false, through_bound: HashMap::new(), by_key: false, keyed: HashMap::new(), opted_in: false, read: Vec::new(), reads: Default::default(), linkers: HashMap::new(), reveals: true })
+        Ok(Resolver { s, project, dek, caller, resolve, consumer: consumer.into(), envs: HashMap::new(), views: HashMap::new(), done: HashMap::new(), stack: vec![], tainted: Default::default(), members: None, issued: BTreeMap::new(), capped: BTreeMap::new(), no_dynamic, home: false, deks: HashMap::new(), branches, withhold_bound: false, through_bound: HashMap::new(), by_key: false, keyed: HashMap::new(), opted_in: false, read: Vec::new(), reads: Default::default(), linkers: HashMap::new(), reveals: true, linked: HashMap::new() })
     }
 
     /// `e`'s link, when it names a resource the read environment branched.
@@ -2572,6 +2596,10 @@ impl<'a> Resolver<'a> {
         if let Some(l) = self.followed(e) {
             return (Value::default(), Some(followed_problem(&l)));
         }
+        // Nor one an unrecorded import into an environment that asks for approved reveals brought.
+        if let Some(why) = &e.unlinked {
+            return (Value::default(), Some(why.clone()));
+        }
         self.read.push((e.row.id.clone(), e.row.project_id.clone()));
         // By the environment's id, not its slug: a folder another project shares may have the same
         // slug and path as one of this project's.
@@ -2631,7 +2659,7 @@ impl<'a> Resolver<'a> {
         };
         let out = if self.resolve && e.row.link.as_ref().is_none_or(|l| l.mode == Mode::Managed) {
             self.stack.push(id.clone());
-            let r = self.text(&e.env, &e.row.path, &raw);
+            let r = self.text(e, &raw);
             self.stack.pop();
             r
         } else {
@@ -2736,7 +2764,27 @@ impl<'a> Resolver<'a> {
         Ok(d)
     }
 
-    fn text(&mut self, env: &str, path: &str, raw: &Value) -> (Value, Option<String>) {
+    /// Whether `e`'s reference `r` (into `to`, another environment) may hand a value out: only
+    /// while it's recorded where `to` asks for approved reveals (gated_links.rs), whoever reads.
+    /// One lookup per link per resolve. Personal values are their person's, whose reads are asked.
+    fn unlinked(&mut self, e: &Entry, to: &EnvRow, r: &refs::Ref) -> std::result::Result<(), String> {
+        if !(to.protected && to.reveal_approval) || to.id == e.row.env_id || !e.row.owner.is_empty() {
+            return Ok(());
+        }
+        let link = crate::gated_links::Link { from_env: e.row.env_id.clone(), from_path: e.row.path.clone(), from_key: e.row.key.clone(), to_env: to.id.clone(), to_path: r.path.clone(), to_key: r.key.clone() };
+        let ok = match self.linked.get(&link) {
+            Some(ok) => *ok,
+            None => {
+                let ok = self.s.db.read(|c| crate::gated_links::recorded(c, &link)).map_err(|err| err.to_string())?;
+                self.linked.insert(link.clone(), ok);
+                ok
+            }
+        };
+        if ok { Ok(()) } else { Err(format!("{}: {}", r.display(), link.unrecorded(&e.env, &to.slug))) }
+    }
+
+    fn text(&mut self, e: &Entry, raw: &Value) -> (Value, Option<String>) {
+        let (env, path) = (e.env.as_str(), e.row.path.as_str());
         let parts = refs::parse(raw.expose());
         if !parts.iter().any(|p| matches!(p, Part::Ref(..) | Part::Escaped)) {
             return (raw.clone(), None);
@@ -2764,6 +2812,8 @@ impl<'a> Resolver<'a> {
                         } else {
                             Err(format!("{}: no environment {env}", r.display()))
                         }
+                    } else if let Err(p) = self.env(&env).map_or(Ok(()), |to| self.unlinked(e, &to, &r)) {
+                        Err(p)
                     } else {
                         self.lookup(&env, &path, &r.key).map_err(|p| format!("{} {p}", r.display())).and_then(|e| match self.entry(&e) {
                             (v, None) => Ok(v),

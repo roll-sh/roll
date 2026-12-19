@@ -1429,6 +1429,29 @@ async fn a_previews_service_gets_roll_s_word_for_a_named_cloud_only() {
     assert_eq!(issuer.0.lock().unwrap().len(), 2, "a minute's token answered again, not signed again");
 }
 
+/// Sign in with Google in a preview (docs/previews.md, "OAuth callbacks"): a trusted preview's
+/// services get the project's stable callback as `ROLL_OAUTH_REDIRECT_URI`, the one the project's
+/// settings show to register with the provider; a fork's never do.
+#[tokio::test]
+async fn only_a_trusted_previews_services_get_the_projects_oauth_callback() {
+    use roll_previews::ports::EnvSource;
+    use tower::ServiceExt;
+    let e = env(json!({ "enabled": true }));
+    e.code.open(change("chg_oa", 10));
+    e.engine.pass().await.unwrap();
+    let p = e.engine.store.row_by_change("chg_oa").unwrap().unwrap();
+    let web = e.engine.store.services(&p.id).unwrap()[0].name.clone();
+    let given = || async { EnvSource::env(e.engine.as_ref(), &p.id, &web).await.unwrap().1.into_iter().find(|(k, _)| k == "ROLL_OAUTH_REDIRECT_URI").map(|(_, v)| v) };
+    let uri = given().await.expect("a trusted preview's services get it");
+    assert_eq!(uri, format!("http://oauth--{}.preview.test/_roll/oauth/callback", roll_previews::label_part(&p.project_id, 56)));
+    let req = axum::http::Request::builder().uri(format!("/v1/previews/projects/{}/settings", p.project_id)).body(axum::body::Body::empty()).unwrap();
+    let resp = roll_previews::api::router(e.engine.clone()).oneshot(req).await.unwrap();
+    let settings: serde_json::Value = serde_json::from_slice(&axum::body::to_bytes(resp.into_body(), 1 << 20).await.unwrap()).unwrap();
+    assert_eq!(settings["oauth_redirect_uri"], json!(uri), "the one the settings show");
+    e.engine.store.update(&p.id, |r| r.trusted = false).unwrap();
+    assert_eq!(given().await, None, "a fork's preview never gets it");
+}
+
 /// A look at a data branch from the sheet (Neon's Tables): a ready Postgres branch's tables and a
 /// table's rows, through the product as the branch's own role; a kind with no way to show it yet
 /// is a 409, and a data branch the preview doesn't have a 404.
@@ -2741,6 +2764,15 @@ async fn a_rules_reference_to_another_environment_needs_its_writers_reveal_there
         fn read(&self, _: &str, _: (roll_workspace::Kind, &str), _: bool, _: &str, maker: &str) -> Result<String, String> {
             Err(format!("{maker} reads nothing here"))
         }
+        fn keep_lasting(&self, _: &roll_previews::ports::Asker<'_>, _: &str, _: &[roll_previews::ports::Reads], _: &[roll_previews::ports::Reads]) -> roll_previews::Result<Vec<serde_json::Value>> {
+            Ok(Vec::new())
+        }
+        fn unheld(&self, _: &str, _: &[roll_previews::ports::Reads]) -> Result<Vec<String>, String> {
+            Ok(Vec::new())
+        }
+        fn asks_approval(&self, _: &str, _: &str) -> Result<bool, String> {
+            Ok(false)
+        }
     }
     let e = env(json!({ "enabled": true }));
     let reveal = Arc::new(StagingOnly::default());
@@ -2793,7 +2825,7 @@ async fn a_rules_reference_to_another_environment_needs_its_writers_reveal_there
     let signed = |user: &str| roll_auth::SignedIn { user: user.into(), handle: user.into(), admin: false, code_owner: None, fresh_until: 0, session: "ses_1".into() };
     let (b, c) = (signed("usr_b"), signed("usr_c"));
     let own = |v: &str| std::collections::BTreeMap::from([("OWN".to_string(), Some(v.to_string()))]);
-    let by = |u| roll_previews::ports::Asker { operator: false, user: Some(u), grant: None };
+    let by = |u| roll_previews::ports::Asker { operator: false, user: Some(u), grant: None, mcp: false };
     assert!(matches!(e.engine.set_vars_as(&p.id, own("roll://staging/payments/OWN"), &by(&c)).await, Err(roll_previews::Error::Forbidden(_))), "no reveal there");
     e.engine.set_vars_as(&p.id, own("roll://staging/payments/OWN"), &by(&b)).await.unwrap();
     e.engine.pass().await.unwrap();
@@ -2824,6 +2856,118 @@ async fn a_rules_reference_to_another_environment_needs_its_writers_reveal_there
     e.engine.store.update(&p.id, |row| row.next_at = 0).unwrap();
     e.engine.pass().await.unwrap();
     assert!(reveal.0.lock().iter().any(|(_, u)| !*u), "a trusted change's preview is asked as trusted");
+}
+
+/// A trusted preview reads an environment whose protection asks for approved reveals only by a
+/// rule with a lasting approval for exactly it, recorded in roll secrets as the rules are saved
+/// (docs/previews.md, "Secrets"): a save that turns `secrets.allow_production` on for it needs one
+/// (roll secrets' refusal kept, so the person can ask), one that leaves it as it was asks nothing,
+/// and rules saved without one (before it was asked, or since dropped) resolve as untrusted, said
+/// once in the preview's activity.
+#[tokio::test]
+async fn allowing_production_where_reveals_wait_on_approval_needs_a_lasting_approval() {
+    use roll_previews::ports::Reads;
+    use tower::ServiceExt;
+    /// roll secrets where `production` asks for approved reveals: a rule reads it once an approval
+    /// was used for it.
+    #[derive(Default)]
+    struct Gated {
+        approved: std::sync::atomic::AtomicBool,
+        held: parking_lot::Mutex<Vec<String>>,
+    }
+    impl roll_previews::ports::Reveal for Gated {
+        fn may_reveal(&self, _: &roll_previews::ports::Asker<'_>, _: &str, _: &str, _: &str) -> bool {
+            true
+        }
+        fn place(&self, reference: &str) -> Result<(String, String), String> {
+            Ok((reference.strip_prefix("roll://").ok_or("not one")?.split('/').next().unwrap_or_default().to_string(), "/".into()))
+        }
+        fn still(&self, _: &str, _: (roll_workspace::Kind, &str), _: bool, _: &str, _: &str) -> Result<(), String> {
+            Ok(())
+        }
+        fn read(&self, _: &str, _: (roll_workspace::Kind, &str), _: bool, _: &str, _: &str) -> Result<String, String> {
+            Err("nothing".into())
+        }
+        fn keep_lasting(&self, _: &roll_previews::ports::Asker<'_>, _: &str, asked: &[Reads], kept: &[Reads]) -> roll_previews::Result<Vec<serde_json::Value>> {
+            for r in asked.iter().filter(|r| r.env == "production") {
+                if !self.approved.swap(false, Ordering::SeqCst) {
+                    let lasting = json!({ "registration": "preview", "name": r.rule, "environment": r.env, "paths": [r.folder], "to": "every trusted preview of the project" });
+                    return Err(roll_previews::Error::ApprovalRequired(Box::new(roll_previews::ports::Approval { code: "lasting_approval_required", why: "ask for it".into(), fields: [("lasting".to_string(), lasting)].into_iter().collect() })));
+                }
+                self.held.lock().push(r.rule.clone());
+            }
+            Ok(kept.iter().filter(|r| r.env == "production" && !self.held.lock().contains(&r.rule)).map(|r| json!({ "name": r.rule })).collect())
+        }
+        fn unheld(&self, _: &str, reads: &[Reads]) -> Result<Vec<String>, String> {
+            Ok(reads.iter().filter(|r| r.env == "production" && !self.held.lock().contains(&r.rule)).map(|r| format!("{}: production asks for approved reveals", r.rule)).collect())
+        }
+        fn asks_approval(&self, _: &str, env: &str) -> Result<bool, String> {
+            Ok(matches!(env, "production" | "vault"))
+        }
+    }
+    let e = env(json!({ "enabled": true }));
+    let reveal = Arc::new(Gated::default());
+    let _ = e.engine.reveal.set(reveal.clone());
+    let put = |patch: serde_json::Value| {
+        let router = roll_previews::api::router(e.engine.clone());
+        let req = axum::http::Request::put(format!("/v1/previews/projects/{}/settings", e.project)).header("content-type", "application/json").body(axum::body::Body::from(patch.to_string())).unwrap();
+        async move {
+            let resp = router.oneshot(req).await.unwrap();
+            let status = resp.status().as_u16();
+            (status, serde_json::from_slice::<serde_json::Value>(&axum::body::to_bytes(resp.into_body(), 1 << 22).await.unwrap()).unwrap_or_default())
+        }
+    };
+    // Rules that allow production from before it was asked: a trusted change's preview resolves as
+    // untrusted, and says why once.
+    let mut st = e.engine.store.settings(&e.project).unwrap();
+    st.secrets.base = "production".into();
+    st.secrets.allow_production = true;
+    e.engine.store.put_settings(&e.project, &st).unwrap();
+    e.code.open(change("chg_lasting", 5));
+    e.engine.pass().await.unwrap();
+    let p = e.engine.store.row_by_change("chg_lasting").unwrap().unwrap();
+    assert_eq!(e.secrets.ensured.lock().last().map(|(_, trusted)| *trusted), Some(false), "no lasting approval: untrusted");
+    e.engine.store.update(&p.id, |row| row.next_at = 0).unwrap();
+    e.engine.pass().await.unwrap();
+    let said = |p: &str| e.engine.store.activity(p).unwrap().into_iter().filter(|a| a.message.contains("secrets.base: production asks for approved reveals")).count();
+    assert_eq!(said(&p.id), 1, "said once");
+
+    // Turning it on asks for the approval, and the refusal says what to ask for. Turning it off
+    // (an approver's "Turn off" moves a production base back) is said, with who.
+    assert_eq!(put(json!({ "secrets": { "base": "development", "allow_production": false } })).await.0, 200);
+    let moved = e.engine.store.activity(&p.id).unwrap().into_iter().any(|a| a.message == "secrets: base production → development, allow_production true → false, saved by operator");
+    assert!(moved, "{:?}", e.engine.store.activity(&p.id).unwrap().into_iter().map(|a| a.message).collect::<Vec<_>>());
+    let (status, body) = put(json!({ "secrets": { "base": "production", "allow_production": true } })).await;
+    assert_eq!((status, body["code"].as_str(), body["lasting"]["name"].as_str()), (403, Some("lasting_approval_required"), Some("secrets.base")), "{body}");
+    reveal.approved.store(true, Ordering::SeqCst);
+    assert_eq!(put(json!({ "secrets": { "base": "production", "allow_production": true } })).await.0, 200);
+    // The form sends every rule back: a save that leaves it as it was asks nothing.
+    assert_eq!(put(json!({ "enabled": true })).await.0, 200);
+    e.engine.store.update(&p.id, |row| row.next_at = 0).unwrap();
+    e.engine.pass().await.unwrap();
+    assert_eq!(e.secrets.ensured.lock().last().map(|(_, trusted)| *trusted), Some(true), "approved: trusted");
+
+    // A preview's own variable never names the keys of another such environment (only the rules
+    // hold a lasting approval; the base's are its rule's), and one stored before resolves its
+    // preview as untrusted, said once.
+    let operator = roll_previews::ports::Asker { operator: true, user: None, grant: None, mcp: false };
+    let own = std::collections::BTreeMap::from([("OWN".to_string(), Some("roll://vault/KEY".to_string()))]);
+    let refused = e.engine.set_vars_as(&p.id, own, &operator).await.err().map(|e| e.to_string()).unwrap_or_default();
+    assert!(refused.contains("vault asks for approved reveals") && refused.contains("rules"), "{refused}");
+    e.engine
+        .store
+        .update_vars(&p.id, |v| {
+            v.insert("OWN".into(), "roll://vault/KEY".into());
+            Ok(())
+        })
+        .unwrap();
+    for _ in 0..2 {
+        e.engine.store.update(&p.id, |row| row.next_at = 0).unwrap();
+        e.engine.pass().await.unwrap();
+    }
+    assert_eq!(e.secrets.ensured.lock().last().map(|(_, trusted)| *trusted), Some(false), "its own variable names vault: untrusted");
+    let own_said = e.engine.store.activity(&p.id).unwrap().into_iter().filter(|a| a.message.contains("its own variable OWN names vault's keys")).count();
+    assert_eq!(own_said, 1, "said once");
 }
 
 /// The page a change is about, said by someone who can push (`@roll preview open /checkout`, as
@@ -2864,7 +3008,7 @@ async fn a_writers_comment_sets_the_page_and_the_comment_links_to_it() {
         other => panic!("{body}: {other:?}"),
     };
     let change = code.change_or_404(&c.id).unwrap();
-    let answer = backend.act(&change, said("@roll preview open /Checkout?step=2"), "@octo").await.unwrap();
+    let answer = backend.act(&change, said("@roll preview open /Checkout?step=2"), "@octo", &Pushes(&[])).await.unwrap();
     assert!(answer.contains(&format!("{web}/Checkout?step=2")), "{answer}");
     let p = store.preview(&id).unwrap();
     let token = store.access(&id).unwrap().and_then(|a| a.link_token().map(str::to_string)).expect("a link's token");
@@ -2873,7 +3017,7 @@ async fn a_writers_comment_sets_the_page_and_the_comment_links_to_it() {
     assert!(store.activity(&id).unwrap().iter().any(|a| a.message == "@octo said the page this change is about: /Checkout?step=2"));
 
     // `/` is no one page: the first service's own address again.
-    backend.act(&change, said("@roll preview open /"), "@octo").await.unwrap();
+    backend.act(&change, said("@roll preview open /"), "@octo", &Pushes(&[])).await.unwrap();
     assert_eq!((store.preview(&id).unwrap().page, store.preview(&id).unwrap().open_url), (None, None));
     assert!(comment().contains(&format!("| web | {web} |")), "{}", comment());
 }
@@ -2928,6 +3072,130 @@ async fn a_page_off_the_preview_or_from_outside_is_refused() {
     e.code.edit("chg_in", |c| c.description_page = None);
     e.engine.pass().await.unwrap();
     assert_eq!(page(&inside), None);
+}
+
+/// Another change's service in a preview (`@roll preview with acme/api#481`): asked by a writer
+/// of both repos, the project's other repo runs at that change's head here, in place of its
+/// default branch's; a push to that change redeploys it here, the record and the change's report
+/// say which head of which change it runs, and when that change lands (or `@roll preview
+/// without` is said) the repo is back at its usual head, said in the activity.
+#[tokio::test]
+async fn a_writer_of_both_repos_runs_another_changes_service_in_the_preview() {
+    let e = env(json!({ "enabled": true, "resources": { "redis:rdb_cache": "skip" } }));
+    e.code.open(change("chg_web", 4));
+    e.code.open(ChangeInfo { repo: "acme/api".into(), branch: Some("orders".into()), head: "cs_api481a".into(), github_pr: Some(481), ..change("chg_api", 9) });
+    e.engine.pass().await.unwrap();
+    let id = e.engine.store.row_by_change("chg_web").unwrap().unwrap().id;
+    let runs = |svc: &str| e.apps.deployed.lock()[&(id.clone(), svc.to_string())].clone();
+    let said = |what: &str| e.engine.store.activity(&id).unwrap().iter().any(|a| a.message.contains(what));
+    assert_eq!((runs("web"), runs("api")), ("cs_4a".to_string(), "cs_api0".to_string()), "the other repo at its default head");
+
+    let both = Pushes(&["acme/api"]);
+    let p = e.engine.pair(&id, "Acme/API", 481, "@octo", &both).await.unwrap();
+    let with: Vec<_> = p.with.iter().map(|w| (w.label(), w.head.as_str(), w.url.as_deref(), w.by.as_str())).collect();
+    assert_eq!(with, [("acme/api#481".to_string(), "cs_api481a", Some("https://github.test/acme/api/pull/481"), "@octo")]);
+    e.engine.pass().await.unwrap();
+    assert_eq!((runs("web"), runs("api")), ("cs_4a".to_string(), "cs_api481a".to_string()), "the other repo at that change's head");
+    assert!(said("@octo asked for acme/api at the head of acme/api#481 here"));
+
+    // A push to that change rebuilds its service here; the change's report says which head.
+    e.code.edit("chg_api", |c| c.head = "cs_api481b".into());
+    e.engine.pass().await.unwrap();
+    assert_eq!(runs("api"), "cs_api481b");
+    let reported = e.code.last_report("chg_web");
+    assert_eq!(reported.with.iter().map(|w| (w.label(), w.head.clone())).collect::<Vec<_>>(), [("acme/api#481".to_string(), "cs_api481b".to_string())]);
+    assert!(reported.services.iter().any(|s| s.repo == "acme/api" && s.revision.as_deref() == Some("cs_api481b")));
+
+    // `@roll preview without acme/api`: its usual head again; asked again, it's paired again.
+    e.engine.unpair(&id, "acme/api", "@octo").await.unwrap();
+    e.engine.pass().await.unwrap();
+    assert_eq!(runs("api"), "cs_api0");
+    e.engine.pair(&id, "acme/api", 481, "@octo", &both).await.unwrap();
+    e.engine.pass().await.unwrap();
+    assert_eq!(runs("api"), "cs_api481b");
+
+    // That change lands: the repo falls back to its usual head, and the activity says so.
+    e.code.edit("chg_api", |c| c.open = false);
+    e.engine.pass().await.unwrap();
+    assert_eq!((runs("web"), runs("api")), ("cs_4a".to_string(), "cs_api0".to_string()));
+    assert!(e.engine.store.preview(&id).unwrap().with.is_empty());
+    assert!(said("acme/api runs at its usual head again: it ran acme/api#481's, and that change landed or closed"));
+    let landed = e.engine.pair(&id, "acme/api", 481, "@octo", &both).await.unwrap_err();
+    assert!(matches!(&landed, roll_previews::Error::NotFound(why) if why.contains("no open change #481")), "{landed}");
+}
+
+/// Who may pair, and with what: a repo the preview's project doesn't stand for, someone who
+/// can't push to the other repo, and a fork's head (approved or not) are each refused saying why,
+/// and nothing is kept or run. A change that stops being its repo's own code is let go of too.
+#[tokio::test]
+async fn pairing_with_a_fork_a_repo_you_cant_push_to_or_one_outside_the_project_is_refused() {
+    use roll_workspace::{Kind as Res, Scope};
+    let e = env(json!({ "enabled": true, "resources": { "redis:rdb_cache": "skip" } }));
+    e.code.heads.lock().insert("evil/api@main".into(), "cs_evil0".into());
+    e.code.open(change("chg_web", 4));
+    e.code.open(ChangeInfo { repo: "acme/api".into(), head: "cs_api481".into(), github_pr: Some(481), ..change("chg_api", 9) });
+    e.code.open(ChangeInfo { repo: "acme/api".into(), head: "cs_fork".into(), github_pr: Some(482), trusted: false, approved: true, ..change("chg_fork", 10) });
+    e.code.open(ChangeInfo { repo: "evil/api".into(), head: "cs_evil1".into(), github_pr: Some(7), ..change("chg_evil", 11) });
+    e.engine.pass().await.unwrap();
+    let id = e.engine.store.row_by_change("chg_web").unwrap().unwrap().id;
+    let runs_api = || e.apps.deployed.lock()[&(id.clone(), "api".to_string())].clone();
+    let everything = Pushes(&["acme/api", "evil/api", "acme/web"]);
+
+    // A fork's head, approved to run in its own repo's preview: never here.
+    let fork = e.engine.pair(&id, "acme/api", 482, "@octo", &everything).await.unwrap_err();
+    assert!(matches!(&fork, roll_previews::Error::Forbidden(why) if why.contains("code from outside `acme/api`")), "{fork}");
+    // Someone who can push to this change's repo only.
+    let reader = e.engine.pair(&id, "acme/api", 481, "@octo", &Pushes(&["acme/web"])).await.unwrap_err();
+    assert!(matches!(&reader, roll_previews::Error::Forbidden(why) if why.contains("push to `acme/api` too")), "{reader}");
+    // A repo that isn't on the project's canvas, one that is but that the project doesn't stand
+    // for (anyone may put any repo on their own canvas), and the change's own repo.
+    struct NotEvil;
+    impl roll_workspace::Owners for NotEvil {
+        fn trusts(&self, _user: &str, _kind: Res, r: &str) -> bool {
+            r != "evil/api"
+        }
+        fn owns(&self, user: &str, kind: Res, r: &str) -> bool {
+            self.trusts(user, kind, r)
+        }
+    }
+    let outside = e.engine.pair(&id, "evil/api", 7, "@octo", &everything).await.unwrap_err();
+    assert!(matches!(&outside, roll_previews::Error::BadRequest(why) if why.contains("isn't another repo this preview's project stands for")), "{outside}");
+    let theirs = e.ws.create("usr_ada", "ada-shop", "", None).unwrap();
+    e.ws.set_owners(Arc::new(NotEvil));
+    for r in ["acme/web", "evil/api"] {
+        e.ws.place(Scope::All, &theirs.id, Res::Repo, r, 0.0, 0.0).unwrap();
+    }
+    e.engine.store.put_settings(&theirs.id, &roll_previews::Settings::default().patched(&json!({ "enabled": true })).unwrap()).unwrap();
+    e.code.heads.lock().insert("acme/web@feat/x".into(), "cs_x".into());
+    let (ada, _) = e.engine.create(&theirs.id, "acme/web", Some("feat/x"), None, "ada").await.unwrap();
+    for (repo, n) in [("evil/api", 7), ("acme/web", 104)] {
+        let refused = e.engine.pair(&ada.id, repo, n, "@ada", &everything).await.unwrap_err();
+        assert!(matches!(&refused, roll_previews::Error::BadRequest(why) if why.contains("isn't another repo this preview's project stands for")), "{repo}: {refused}");
+    }
+    e.engine.pass().await.unwrap();
+    assert!(e.engine.store.preview(&id).unwrap().with.is_empty() && e.engine.store.preview(&ada.id).unwrap().with.is_empty(), "nothing kept of a refusal");
+    assert_eq!(runs_api(), "cs_api0", "and nothing run");
+
+    // Paired with the repo's own change, which then stops being its repo's own code: let go of,
+    // and never run at that head. So is one whose repo the project stops standing for.
+    e.engine.pair(&id, "acme/api", 481, "@octo", &everything).await.unwrap();
+    e.engine.pass().await.unwrap();
+    assert_eq!(runs_api(), "cs_api481");
+    e.ws.remove(Scope::All, &e.project, Res::Repo, "acme/api").unwrap();
+    e.engine.pass().await.unwrap();
+    assert!(e.engine.store.preview(&id).unwrap().with.is_empty(), "a repo off the canvas");
+    e.ws.place(Scope::All, &e.project, Res::Repo, "acme/api", 0.0, 0.0).unwrap();
+    e.engine.pair(&id, "acme/api", 481, "@octo", &everything).await.unwrap();
+    e.engine.pass().await.unwrap();
+    assert_eq!(runs_api(), "cs_api481");
+    e.code.edit("chg_api", |c| {
+        c.trusted = false;
+        c.approved = true;
+        c.head = "cs_forked".into();
+    });
+    e.engine.pass().await.unwrap();
+    assert_eq!(runs_api(), "cs_api0");
+    assert!(e.engine.store.preview(&id).unwrap().with.is_empty());
 }
 
 /// The page a change is about leads its screenshot run, ahead of the project's other widths and
@@ -6236,6 +6504,8 @@ struct Builder {
     dockerfile: Arc<parking_lot::Mutex<String>>,
     /// The cache each container made with a tree was given: (name, cache).
     job_caches: parking_lot::Mutex<Vec<(String, Option<code_preview::Cache>)>>,
+    /// The environment each container made with a tree was given, in order.
+    job_envs: parking_lot::Mutex<Vec<Vec<(String, String)>>>,
     /// Repos' package caches kept as objects, as Fargate keeps them.
     caches: parking_lot::Mutex<Vec<code_preview::KeptCache>>,
     /// The caches dropped, in order.
@@ -6264,6 +6534,7 @@ impl code_preview::Isolation for Builder {
     async fn prepare(&self, job: &code_preview::Job, _: &std::path::Path) -> anyhow::Result<()> {
         self.prepared.lock().push((job.name.clone(), job.run.clone()));
         self.job_caches.lock().push((job.name.clone(), job.cache.clone()));
+        self.job_envs.lock().push(job.env.clone());
         Ok(())
     }
     async fn caches(&self) -> Vec<code_preview::KeptCache> {
@@ -6306,8 +6577,8 @@ impl code_preview::Isolation for Builder {
             return Err(code_preview::isolation::Unkeepable("the files are larger than 4096 MiB".into()).into());
         }
         let mut images = self.images.lock();
-        let id = format!("{}/{}/{}", of.change, of.service, of.revision);
-        let made_ms = images.len() as u128;
+        let id = format!("{}/{}/{}/{}", of.change, of.shared.as_deref().unwrap_or("own"), of.service, of.revision);
+        let made_ms = images.iter().map(|i| i.made_ms + 1).max().unwrap_or(0);
         images.push(code_preview::KeptBuild { id, of: of.clone(), current: true, bytes: 1, made_ms });
         Ok(())
     }
@@ -6330,7 +6601,7 @@ impl code_preview::Isolation for Builder {
         Ok(0)
     }
     async fn builds(&self, change: Option<&str>) -> Vec<code_preview::KeptBuild> {
-        self.images.lock().iter().filter(|i| change.is_none_or(|c| i.of.change == c)).cloned().collect()
+        self.images.lock().iter().filter(|i| change.is_none_or(|c| i.of.shared.is_none() && i.of.change == c)).cloned().collect()
     }
     async fn remove_build(&self, id: &str) -> bool {
         let mut images = self.images.lock();
@@ -6365,7 +6636,7 @@ async fn building(e: &Env) -> (Arc<roll_previews::runtime::Runtime>, Arc<Builder
             let _ = s.write_all(b"HTTP/1.0 200 OK\r\n\r\n").await;
         }
     });
-    let iso = Arc::new(Builder { prepared: Default::default(), created: Default::default(), images: Default::default(), image_builds: Default::default(), own_images: Default::default(), dockerfile: Arc::new(parking_lot::Mutex::new("FROM node:22\nCOPY . .\nRUN --mount=type=cache,target=/root/.npm npm ci\nCMD [\"node\", \"app.js\"]\n".into())), job_caches: Default::default(), caches: Default::default(), dropped: Default::default(), tree_only: Default::default(), open_only: Default::default(), unkeepable: Default::default(), build_exit: Default::default(), at });
+    let iso = Arc::new(Builder { prepared: Default::default(), created: Default::default(), images: Default::default(), image_builds: Default::default(), own_images: Default::default(), dockerfile: Arc::new(parking_lot::Mutex::new("FROM node:22\nCOPY . .\nRUN --mount=type=cache,target=/root/.npm npm ci\nCMD [\"node\", \"app.js\"]\n".into())), job_caches: Default::default(), job_envs: Default::default(), caches: Default::default(), dropped: Default::default(), tree_only: Default::default(), open_only: Default::default(), unkeepable: Default::default(), build_exit: Default::default(), at });
     let rt = roll_previews::runtime::Runtime::new(roll_previews::runtime::RuntimeConfig { domain: "preview.test".into(), ..Default::default() }, iso.clone(), Arc::new(Trees(iso.dockerfile.clone())), e.engine.store.clone());
     rt.attach(&e.engine);
     (rt, iso)
@@ -6597,6 +6868,168 @@ async fn only_the_builds_of_pushes_it_keeps_stay() {
     assert_eq!(revisions, ["cs_8b", "cs_8c", "cs_8d", "cs_8e"], "the first head's build went with its push");
 }
 
+/// With `build_env = "project"` a revision is built once for the project: a second preview that
+/// runs the same revision of a service (another repo's, at its default head) starts from the
+/// first's build and says so. That build got only what every preview of the project gets alike
+/// (the project's plain variables, never the preview's own: its secrets environment, its
+/// per-branch variables, its branches' URLs, its `ROLL_PREVIEW*`), and it's the project's: it
+/// stays while a preview still runs its revision, and goes with the last. Without the key each
+/// preview builds its own.
+#[tokio::test]
+async fn previews_of_one_revision_share_one_build_under_build_env_project() {
+    use roll_previews::ports::Apps;
+    let rules = json!({ "enabled": true, "env": { "NODE_ENV": "production", "RESEND_API_KEY": "re_live_1" }, "env_for": { "feat/*": { "PER_BRANCH": "1" } } });
+    let e = env(rules);
+    e.secrets.values.lock().push(("STRIPE_KEY".into(), "sk_test_51Hx9".into()));
+    *e.code.build.lock() = Some("npm ci && npm run build".into());
+    e.code.open(change("chg_sa", 7));
+    e.code.open(change("chg_sb", 8));
+    e.engine.pass().await.unwrap();
+    let (a, b) = (e.engine.store.row_by_change("chg_sa").unwrap().unwrap(), e.engine.store.row_by_change("chg_sb").unwrap().unwrap());
+    let at = e.engine.store.services(&a.id).unwrap().into_iter().find(|s| s.name == "api").unwrap().revision.unwrap();
+    assert_eq!(e.engine.store.services(&b.id).unwrap().into_iter().find(|s| s.name == "api").unwrap().revision.as_deref(), Some(at.as_str()), "both run the other repo at its default head");
+    let (rt, iso) = building(&e).await;
+    // Without the key: each preview builds its own, with its own start's environment.
+    rt.wake(&a.id, "api").await.unwrap();
+    rt.wake(&b.id, "api").await.unwrap();
+    let own = |p: &str| roll_previews::runtime::build_ref(p, "api", &at);
+    assert_eq!(iso.images.lock().iter().map(|i| i.of.clone()).collect::<Vec<_>>(), [own(&a.id), own(&b.id)]);
+    let names = |env: &[(String, String)]| env.iter().map(|(k, _)| k.clone()).collect::<Vec<_>>();
+    let first = iso.job_envs.lock()[0].clone();
+    assert!(["STRIPE_KEY", "PER_BRANCH", "DATABASE_URL", "ROLL_PREVIEW"].iter().all(|k| names(&first).iter().any(|n| n == k)), "a preview's own build reads its start's: {:?}", names(&first));
+
+    // With it: one build, the project's, whichever preview needed it first.
+    *e.code.build_for_project.lock() = true;
+    for p in [&a, &b] {
+        rt.sleep(&p.id, "api").await;
+        rt.wake(&p.id, "api").await.unwrap();
+    }
+    assert_eq!(iso.prepared.lock().len(), 3, "built once more, for both");
+    let shared: Vec<code_preview::BuildRef> = iso.images.lock().iter().map(|i| i.of.clone()).filter(|of| of.shared.is_some()).collect();
+    assert_eq!(shared.len(), 1, "{shared:?}");
+    assert_eq!((shared[0].change.as_str(), shared[0].service.as_str(), shared[0].revision.as_str()), (e.project.as_str(), "api", at.as_str()), "no one preview's: its project's");
+    let from: Vec<code_preview::BuildRef> = iso.created.lock().iter().rev().take(2).map(|(of, _)| of.clone()).collect();
+    assert_eq!(from, [shared[0].clone(), shared[0].clone()], "both started from it");
+    // What the build was given: the project's plain variables and what's the same at this
+    // revision for every preview. No value of the preview that built it.
+    let given = iso.job_envs.lock()[2].clone();
+    let var = |k: &str, v: &str| (k.to_string(), v.to_string());
+    assert_eq!(given, [var("NODE_ENV", "production"), var("PORT", "3000"), var("ROLL_REPO", "acme/api"), var("ROLL_CHANGESET", &at), var("ROLL_DEPLOYMENT", &at)]);
+    let said = |p: &str| e.engine.store.activity(p).unwrap().into_iter().map(|x| x.message).filter(|m| m.contains("its project's previews share")).collect::<Vec<_>>();
+    assert!(said(&a.id).is_empty(), "the one that built it has its build:api job: {:?}", said(&a.id));
+    assert_eq!(said(&b.id).len(), 1, "the other says where its build is from: {:?}", said(&b.id));
+
+    // It isn't a preview's to take: the first's service goes and the other still starts from it.
+    rt.remove(&a.id, "api").await.unwrap();
+    let left: Vec<code_preview::BuildRef> = iso.images.lock().iter().map(|i| i.of.clone()).collect();
+    assert_eq!(left, [own(&b.id), shared[0].clone()], "only what was the first's own went");
+    e.code.edit("chg_sa", |c| c.open = false);
+    e.engine.pass().await.unwrap();
+    assert!(e.engine.store.row_by_change("chg_sa").unwrap().is_none(), "the first preview is gone");
+    // And it goes with the last preview that ran its revision.
+    rt.remove(&b.id, "api").await.unwrap();
+    assert!(iso.images.lock().is_empty(), "{:?}", iso.images.lock());
+}
+
+/// A shared build is keyed by the project's variables: a wake with them unchanged starts from
+/// it, a changed value builds again under another key, and the build for the old values goes
+/// once the new one is in use. A key says nothing of a value.
+#[tokio::test]
+async fn a_changed_project_variable_builds_the_shared_build_again() {
+    use roll_previews::ports::Apps;
+    // A reference is roll secrets' to read into a preview's own environment: never a shared build's.
+    let rules = |base: &str| roll_previews::Settings::default().patched(&json!({ "enabled": true, "env": { "API_BASE": base, "SESSION_KEY": "roll://development/SESSION_KEY" } })).unwrap();
+    let e = env(json!({ "enabled": true, "env": { "API_BASE": "https://one.example", "SESSION_KEY": "roll://development/SESSION_KEY" } }));
+    // roll secrets, as far as a reference into the environment the previews follow needs it.
+    struct Base;
+    impl roll_previews::ports::Reveal for Base {
+        fn may_reveal(&self, _: &roll_previews::ports::Asker<'_>, _: &str, _: &str, _: &str) -> bool {
+            true
+        }
+        fn place(&self, reference: &str) -> Result<(String, String), String> {
+            let env = reference.strip_prefix("roll://").and_then(|r| r.split('/').next()).ok_or("not one")?;
+            Ok((env.to_string(), "/".into()))
+        }
+        fn still(&self, _: &str, _: (roll_workspace::Kind, &str), _: bool, _: &str, _: &str) -> Result<(), String> {
+            Ok(())
+        }
+        fn read(&self, _: &str, _: (roll_workspace::Kind, &str), _: bool, _: &str, _: &str) -> Result<String, String> {
+            Err("not read here".into())
+        }
+        fn keep_lasting(&self, _: &roll_previews::ports::Asker<'_>, _: &str, _: &[roll_previews::ports::Reads], _: &[roll_previews::ports::Reads]) -> roll_previews::Result<Vec<serde_json::Value>> {
+            Ok(Vec::new())
+        }
+        fn unheld(&self, _: &str, _: &[roll_previews::ports::Reads]) -> Result<Vec<String>, String> {
+            Ok(Vec::new())
+        }
+        fn asks_approval(&self, _: &str, _: &str) -> Result<bool, String> {
+            Ok(false)
+        }
+    }
+    let _ = e.engine.reveal.set(Arc::new(Base));
+    *e.code.build.lock() = Some("npm ci && npm run build".into());
+    *e.code.build_for_project.lock() = true;
+    e.code.open(change("chg_sv", 7));
+    e.engine.pass().await.unwrap();
+    let p = e.engine.store.row_by_change("chg_sv").unwrap().unwrap();
+    let (rt, iso) = building(&e).await;
+    let keys = || iso.images.lock().iter().filter_map(|i| i.of.shared.clone()).collect::<Vec<_>>();
+    rt.wake(&p.id, "web").await.unwrap();
+    rt.sleep(&p.id, "web").await;
+    rt.wake(&p.id, "web").await.unwrap();
+    let before = keys();
+    assert_eq!((iso.prepared.lock().len(), before.len()), (1, 1), "the same variables: the same build");
+    assert!(before[0].len() == 40 && before[0].bytes().all(|b| b.is_ascii_hexdigit()) && !before[0].contains("one"), "a digest: {before:?}");
+    assert!(!iso.job_envs.lock()[0].iter().any(|(k, _)| k == "SESSION_KEY"), "no reference in a shared build");
+
+    e.engine.store.put_settings(&e.project, &rules("https://two.example")).unwrap();
+    rt.sleep(&p.id, "web").await;
+    rt.wake(&p.id, "web").await.unwrap();
+    let after = keys();
+    assert_eq!(iso.prepared.lock().len(), 2, "another value: built again");
+    assert_eq!(after.len(), 1, "the build for the old values went with them: {after:?}");
+    assert_ne!(after, before);
+    assert_eq!(iso.job_envs.lock()[1].iter().find(|(k, _)| k == "API_BASE").map(|(_, v)| v.as_str()), Some("https://two.example"));
+    // Back to the first value: its key again, so nothing but the variables is in it.
+    e.engine.store.put_settings(&e.project, &rules("https://one.example")).unwrap();
+    rt.sleep(&p.id, "web").await;
+    rt.wake(&p.id, "web").await.unwrap();
+    assert_eq!((iso.prepared.lock().len(), keys()), (3, before));
+}
+
+/// Code from outside the repo never shares a build, whatever `roll.toml` says: an approved
+/// fork's preview builds its own, with its own start's environment, even at a revision the
+/// repo's own previews share a build of, and whichever built first. Nothing it built is what
+/// they start from, and nothing they built is what it starts from.
+#[tokio::test]
+async fn a_forks_build_is_never_shared() {
+    use roll_previews::ports::Apps;
+    let e = env(json!({ "enabled": true }));
+    *e.code.build.lock() = Some("npm ci && npm run build".into());
+    *e.code.build_for_project.lock() = true;
+    e.code.open(ChangeInfo { trusted: false, approved: true, ..change("chg_sf", 7) });
+    e.code.open(change("chg_so", 8));
+    e.engine.pass().await.unwrap();
+    let (fork, ours) = (e.engine.store.row_by_change("chg_sf").unwrap().unwrap(), e.engine.store.row_by_change("chg_so").unwrap().unwrap());
+    let at = e.engine.store.services(&fork.id).unwrap().into_iter().find(|s| s.name == "api").unwrap().revision.unwrap();
+    let (rt, iso) = building(&e).await;
+    // The fork's first, then the repo's own, then each again.
+    for p in [&fork, &ours, &fork, &ours] {
+        rt.sleep(&p.id, "api").await;
+        rt.wake(&p.id, "api").await.unwrap();
+    }
+    assert_eq!(iso.prepared.lock().len(), 2, "each built once: the repo's own didn't start from the fork's");
+    let forks = roll_previews::runtime::build_ref(&fork.id, "api", &at);
+    let from: Vec<code_preview::BuildRef> = iso.created.lock().iter().map(|(of, _)| of.clone()).collect();
+    assert_eq!((&from[0], &from[2]), (&forks, &forks), "the fork's starts run from its preview's own build");
+    assert!(from[1] == from[3] && from[1].shared.is_some() && from[1].change == e.project, "the repo's own from the project's: {from:?}");
+    assert!(iso.job_envs.lock()[0].iter().any(|(k, _)| k == "ROLL_PREVIEW") && !iso.job_envs.lock()[1].iter().any(|(k, _)| k == "ROLL_PREVIEW"), "the fork's build reads its own start's environment");
+    // Nor does it hold the project's build: that goes with the last preview of the repo's own
+    // code at the revision, whatever a fork's still runs.
+    rt.remove(&ours.id, "api").await.unwrap();
+    assert!(iso.images.lock().iter().all(|i| i.of.shared.is_none()), "{:?}", iso.images.lock());
+}
+
 /// Code from outside the repo never touches the repo's package cache: a fork's jobs get a cache of
 /// their preview's own (on Docker a volume named for the repo and the preview; none where caches
 /// are kept by repo), which goes with the preview, while the repo's own code shares the repo's.
@@ -6773,7 +7206,8 @@ impl Asking {
     }
 
     /// A request as `who`, as rolld's gate hands one on: signed in (their session's grant beside
-    /// them), behind a token of theirs that writes previews only (`token`), or the operator (none).
+    /// them), behind a token of theirs that writes previews only (`token`: no gate here says it
+    /// writes the repo's code, as rolld's says of one with no rule for it), or the operator (none).
     async fn send(&self, method: &str, who: Option<&roll_auth::SignedIn>, token: bool, body: Option<serde_json::Value>) -> (u16, serde_json::Value) {
         use tower::ServiceExt;
         let mut req = axum::http::Request::builder()

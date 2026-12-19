@@ -370,6 +370,22 @@ fn step_up_hint(refusal: &Value) -> Option<String> {
         .then(|| "\nThis asks a signed-in session to have confirmed it's you in the last two hours: do it in the dashboard, which asks you to confirm (a passkey, your authenticator app or an email code) and then does it".to_string())
 }
 
+/// A registration that waits on a lasting approval in roll secrets (`lasting_approval_required`,
+/// from any product): the command that asks for exactly it.
+fn lasting_refusal_hint(refusal: &Value) -> Option<String> {
+    (refusal["code"] == "lasting_approval_required").then(|| lasting_hint(&refusal["lasting"], refusal["project"].as_str())).flatten()
+}
+
+/// How to ask roll secrets for lasting access to `lasting` (a refusal's or `lasting_needed`'s), in
+/// `project` when the answer named it. Quoted for a POSIX shell: the answer's words, not roll's.
+pub(crate) fn lasting_hint(lasting: &Value, project: Option<&str>) -> Option<String> {
+    let quote = |s: &str| format!("'{}'", s.replace('\'', r"'\''"));
+    let env = lasting["environment"].as_str()?;
+    let project = project.map(|p| format!(" --project {}", quote(p))).unwrap_or_default();
+    let json = serde_json::to_string(lasting).ok()?;
+    Some(format!("\nIt waits on a lasting approval in roll secrets. Ask for exactly it with\n\n  roll secrets reveal-requests open{project} --env {} --lasting {} --reason '…'\n\nand run this again once another person approves it", quote(env), quote(&json)))
+}
+
 impl std::fmt::Display for ApiStatus {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str(&self.message)
@@ -586,7 +602,7 @@ impl Api {
                 None if text.trim().is_empty() => status.to_string(),
                 None => format!("{status}: {}", text.trim()),
             };
-            if let Some(hint) = elevation_hint(&value).or_else(|| session_hint(&value)).or_else(|| step_up_hint(&value)) {
+            if let Some(hint) = elevation_hint(&value).or_else(|| session_hint(&value)).or_else(|| step_up_hint(&value)).or_else(|| lasting_refusal_hint(&value)) {
                 message.push_str(&hint);
             }
             return Ok(Err(ApiStatus { status, message, code: value["code"].as_str().map(str::to_string) }));

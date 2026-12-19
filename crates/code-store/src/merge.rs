@@ -131,6 +131,70 @@ pub enum RebaseStop {
 }
 
 impl Store {
+    /// A branch squashed (GitHub's "Squash and merge"): one changeset on `base` holding, for every
+    /// path the first-parent chain from `head` touched until it reaches `base`'s own first-parent
+    /// line (a branch that merged main has its merge base on a merge's other side), what `head` has
+    /// there (merges in the line are fine: their files are relative to their first parent too), with
+    /// `author`, `committer` and `message`; the line's other authors go in as `Co-authored-by`
+    /// trailers (GitHub's). Its tree is `head`'s. More than [`REBASE_MAX`] changesets, or no way
+    /// down to `base`'s line, is [`RebaseStop::TooLong`]; nothing changed is `Ok(base)`.
+    pub async fn squash(
+        &self,
+        repo: &str,
+        head: &ChangesetId,
+        base: &ChangesetId,
+        author: crate::model::Signature,
+        committer: &crate::model::Signature,
+        message: String,
+    ) -> anyhow::Result<Result<ChangesetId, RebaseStop>> {
+        let mut paths = std::collections::BTreeSet::new();
+        let mut others: Vec<(String, String)> = Vec::new();
+        let mut cur = *head;
+        let mut walked = 0;
+        while cur != *base && !self.is_fp_ancestor(repo, &cur, base)? {
+            let m = self.meta_or_404(repo, &cur)?;
+            paths.extend(m.cs.files.keys().cloned());
+            let who = (m.cs.author.name(), m.cs.author.email());
+            if who.1 != author.email() && !others.iter().any(|o| o.1 == who.1) {
+                others.push(who);
+            }
+            walked += 1;
+            let Some(p) = m.cs.parents.first().copied() else { return Ok(Err(RebaseStop::TooLong)) };
+            if walked > REBASE_MAX {
+                return Ok(Err(RebaseStop::TooLong));
+            }
+            cur = p;
+        }
+        let overlay = Overlay::default();
+        let (was_root, now_root) = (self.root_tree(repo, base)?, self.root_tree(repo, head)?);
+        let file = |e: Option<TreeEntry>| e.filter(|e| !e.is_tree());
+        let mut edits = Vec::new();
+        for path in paths {
+            let was = file(self.lookup(repo, was_root, &path, &overlay)?);
+            let now = file(self.lookup(repo, now_root, &path, &overlay)?);
+            match now {
+                Some(e) if was.as_ref().is_none_or(|w| w.oid != e.oid || w.mode != e.mode) => {
+                    let mode = Mode::from_git(&e.mode).ok_or_else(|| anyhow::anyhow!("{path}: a mode git doesn't have"))?;
+                    edits.push((path, Edit::Blob { oid: e.oid, mode }));
+                }
+                None if was.is_some() => edits.push((path, Edit::Delete)),
+                _ => {}
+            }
+        }
+        if edits.is_empty() {
+            return Ok(Ok(*base));
+        }
+        let mut message = message;
+        if !others.is_empty() {
+            // Oldest first, after a blank line: git's trailers.
+            message = format!("{}\n\n{}\n", message.trim_end(), others.iter().rev().map(|(n, e)| format!("Co-authored-by: {n} <{e}>")).collect::<Vec<_>>().join("\n"));
+        }
+        let id = self
+            .create_changeset(repo, crate::NewChangeset { base: Some(*base), other_parents: Vec::new(), author, committer: Some(committer.clone()), message, edits })
+            .await?;
+        Ok(Ok(id))
+    }
+
     /// The first-parent chain from `head` down to `base` (an ancestor of `onto`, their merge base)
     /// replayed onto `onto`, as the lander replays a change it lands: each changeset's files
     /// merged 3-way onto the new parent (taken, dropped when it already has them, merged), its

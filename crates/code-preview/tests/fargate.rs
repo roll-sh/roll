@@ -1059,7 +1059,7 @@ async fn a_kept_build_is_what_every_start_of_its_revision_runs_from() {
     let tree = tempfile::tempdir().unwrap();
     std::fs::write(tree.path().join("index.html"), "source\n").unwrap();
     // A revision that isn't a plain key part, as a git host's ref can be.
-    let of = code_preview::BuildRef { change: "pv_1".into(), service: "web".into(), revision: "feat/x@1".into() };
+    let of = code_preview::BuildRef::own("pv_1", "web", "feat/x@1");
     assert_eq!(e.fargate.can().builds, code_preview::Keeps::Tree, "this node and the template's fetch image both say so");
     assert!(!e.fargate.has_build(&of).await);
     // It closes no network: a job that asks for one of its own (a preview held to roll's
@@ -1166,7 +1166,7 @@ async fn a_build_that_fails_or_leaves_too_much_keeps_nothing() {
     let e = env().await;
     let tree = tempfile::tempdir().unwrap();
     std::fs::write(tree.path().join("index.html"), "source\n").unwrap();
-    let of = code_preview::BuildRef { change: "pv_1".into(), service: "web".into(), revision: "cs_1".into() };
+    let of = code_preview::BuildRef::own("pv_1", "web", "cs_1");
     let attach = async |run: &str| {
         let build = service_job("roll-previews-web-build", run, None);
         e.fargate.prepare(&build, tree.path()).await.unwrap();
@@ -1205,6 +1205,43 @@ async fn a_build_that_fails_or_leaves_too_much_keeps_nothing() {
     until("every task to stop", 10, async || e.fake.0.lock().tasks.values().all(|t| t["desiredStatus"] == "STOPPED").then_some(())).await;
 }
 
+/// A build a project's previews share (`BuildRef::shared`) is kept apart from every preview's
+/// own: under `shared.builds/<project>/<key>/…`, listed among all builds as its project's with
+/// its key and never as a preview's, started from as any kept build, and gone by its own key.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_build_a_projects_previews_share_is_kept_apart_from_each_previews_own() {
+    use code_preview::Isolation;
+    let e = env().await;
+    let tree = tempfile::tempdir().unwrap();
+    std::fs::write(tree.path().join("index.html"), "source\n").unwrap();
+    let key = "5f0c2a9d41b7e3886a0d5f0c2a9d41b7e3886a0d";
+    let own = code_preview::BuildRef::own("prj_1", "web", "cs_1");
+    let shared = code_preview::BuildRef { shared: Some(key.into()), ..own.clone() };
+    let build = service_job("roll-previews-web-build", "cp index.html built.html", None);
+    e.fargate.prepare(&build, tree.path()).await.unwrap();
+    let tail = Arc::new(Mutex::new(code_preview::docker::Tail::new(1 << 20)));
+    assert_eq!(e.fargate.attach(&build.name, tail).await.unwrap(), 0);
+    e.fargate.keep_build(&build.name, &shared).await.unwrap();
+    e.fargate.remove(&build.name).await;
+    let keys = e.store.keys("code/builds/").await;
+    assert!(keys.len() == 1 && keys[0].starts_with(&format!("code/builds/shared.builds/prj_1/{key}/web/cs_1/")), "{keys:?}");
+    // The project's, under that key only: no preview's listing has it, and neither a preview's
+    // own build of the revision nor one made for other variables is there.
+    assert!(e.fargate.builds(Some("prj_1")).await.is_empty());
+    let other = code_preview::BuildRef { shared: Some(key.replace('5', "6")), ..own.clone() };
+    assert!(e.fargate.has_build(&shared).await && !e.fargate.has_build(&own).await && !e.fargate.has_build(&other).await);
+    let all = e.fargate.builds(None).await;
+    assert!(all.len() == 1 && all[0].of == shared && all[0].current && all[0].id == keys[0] && all[0].bytes > 0, "{all:?}");
+    // A start runs from it as from any kept build.
+    let start = service_job("roll-previews-web", "httpd -f -p $PORT -h /app", Some(8080));
+    e.fargate.create(&start, &shared).await.unwrap();
+    let addr = e.fargate.start(&start.name, 8080).await.unwrap();
+    assert_eq!(reqwest::get(format!("http://{addr}/built.html")).await.unwrap().text().await.unwrap(), "source\n");
+    e.fargate.remove(&start.name).await;
+    assert!(e.fargate.remove_build(&all[0].id).await && !e.fargate.has_build(&shared).await);
+    until("every task to stop", 10, async || e.fake.0.lock().tasks.values().all(|t| t["desiredStatus"] == "STOPPED").then_some(())).await;
+}
+
 /// A build's job with the cache roll previews' runtime gives it: the package cache of `repo` for
 /// the repo's own code, one that's no repo's (a volume of the preview's own, on Docker) for code
 /// from outside it.
@@ -1219,7 +1256,7 @@ async fn build_and_keep(e: &Env, job: &code_preview::Job, revision: &str) -> (i3
     use code_preview::Isolation;
     let tree = tempfile::tempdir().unwrap();
     std::fs::write(tree.path().join("index.html"), "source\n").unwrap();
-    let of = code_preview::BuildRef { change: "pv_1".into(), service: "web".into(), revision: revision.into() };
+    let of = code_preview::BuildRef::own("pv_1", "web", revision);
     e.fargate.prepare(job, tree.path()).await.unwrap();
     let tail = Arc::new(Mutex::new(code_preview::docker::Tail::new(1 << 20)));
     let code = e.fargate.attach(&job.name, tail.clone()).await.unwrap();
@@ -1279,7 +1316,7 @@ async fn a_second_build_of_a_repo_starts_with_the_cache_the_first_saved() {
     let (code, _, kept) = build_and_keep(&e, &cached_build(Some("acme/web"), &grow(40)), "cs_5").await;
     assert_eq!(code, 0);
     kept.unwrap();
-    let of = code_preview::BuildRef { change: "pv_1".into(), service: "web".into(), revision: "cs_5".into() };
+    let of = code_preview::BuildRef::own("pv_1", "web", "cs_5");
     assert!(e.fargate.has_build(&of).await, "the build still counts");
     assert_eq!(caches().await, Vec::<String>::new());
     let (_, out, kept) = build_and_keep(&e, &cached_build(Some("acme/web"), install), "cs_6").await;

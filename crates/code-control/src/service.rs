@@ -291,6 +291,16 @@ impl Code {
         }
     }
 
+    /// The change of `r` people call `#number`: the one its host's merge request `number` became,
+    /// else the change roll numbered so, when that one isn't a merge request's (which goes by its
+    /// host's number, never by roll's).
+    pub fn change_called(&self, r: &RepoRow, number: u64) -> Result<Option<crate::model::Change>> {
+        if let Some(id) = crate::hosts::ingest::change_by_number(self, &r.id, number)? {
+            return Ok(self.db.change(&id)?);
+        }
+        Ok(self.db.change_by_number(&r.id, number)?.filter(|c| c.github_pr.is_none()))
+    }
+
     pub fn can_read(caller: &Caller, r: &RepoRow) -> bool {
         match caller {
             // A review app reads the repos it's installed on (private ones too).
@@ -349,6 +359,13 @@ impl Code {
     }
 
     pub async fn create_repo(self: &Arc<Self>, caller: &Caller, input: &Value) -> Result<RepoRow> {
+        self.create_repo_with(caller, input, None).await
+    }
+
+    /// [`Code::create_repo`]; a GitHub source is checked with the authorization kept under
+    /// `signin` (a person's own owner: a bot's import their card approved, docs/code/bots.md
+    /// §4.6) instead of the target owner's, and for the admin too.
+    pub(crate) async fn create_repo_with(self: &Arc<Self>, caller: &Caller, input: &Value, signin: Option<&str>) -> Result<RepoRow> {
         let s = |k: &str| input.get(k).and_then(Value::as_str);
         let owner_name = s("owner").ok_or_else(|| Error::Invalid("owner is required".into()))?;
         let owner = self.owner_or_404(owner_name)?;
@@ -357,10 +374,11 @@ impl Code {
         }
         let name = names::repo(s("name").unwrap_or("")).map_err(Error::Unprocessable)?;
         let mut default_branch = names::branch(s("default_branch").unwrap_or("main")).map_err(Error::Invalid)?;
-        let mut visibility = match s("visibility") {
-            None | Some("public") => Visibility::Public,
-            Some("private") => Visibility::Private,
-            Some(v) => return Err(Error::Invalid(format!("visibility must be public or private, not {v}"))),
+        let mut visibility = match input.get("visibility") {
+            None | Some(Value::Null) => Visibility::Public,
+            Some(Value::String(v)) if v == "public" => Visibility::Public,
+            Some(Value::String(v)) if v == "private" => Visibility::Private,
+            Some(v) => return Err(Error::Invalid(format!("visibility must be \"public\" or \"private\", not {v}"))),
         };
         let mut host = None;
         let github = match input.get("source") {
@@ -379,8 +397,11 @@ impl Code {
                 // `api::github_installations`); anyone else only what their own GitHub
                 // authorization reaches (`github::people`).
                 let spec = crate::github::spec(&o["github"])?;
-                if *caller != Caller::Admin {
-                    crate::github::people::check_import(self, caller, &owner.id, &spec).await?;
+                match signin {
+                    Some(person) if Self::manages(caller, &owner.id) => crate::github::people::check_reach(self, person, &spec).await?,
+                    Some(_) => return Err(Error::Forbidden(format!("not allowed to connect repositories for {}", owner.name))),
+                    None if *caller != Caller::Admin => crate::github::people::check_import(self, caller, &owner.id, &spec).await?,
+                    None => {}
                 }
                 Some(crate::github::prepare(self, &spec).await?)
             }
@@ -429,7 +450,12 @@ impl Code {
         };
         self.store.create_repo(&row.id)?;
         match self.db.insert_repo(&row)? {
-            crate::db::NameClaim::Claimed => {}
+            crate::db::NameClaim::Claimed => {
+                // An import starts with it: its card shows it being made until it's done.
+                if row.import.is_some() {
+                    self.import_state(&row.id, "importing", None);
+                }
+            }
             claim => {
                 self.store.delete_repo(&row.id).await?;
                 return Err(Error::Conflict(match claim {
@@ -653,7 +679,7 @@ impl Code {
 
     // ── writing and landing ──
 
-    fn signature(&self, caller: &Caller, author: Option<&Value>) -> Signature {
+    pub(crate) fn signature(&self, caller: &Caller, author: Option<&Value>) -> Signature {
         let (name, email) = match author {
             Some(Value::String(n)) => (Some(n.as_str()), None),
             Some(v) => (v.get("name").and_then(Value::as_str), v.get("email").and_then(Value::as_str)),
@@ -810,6 +836,10 @@ impl Code {
         c.notices.extend(self.unstored_findings(&r, &c, &settings, false, &validity));
         c.notices.extend(crate::hosts::reviews::notices(self, &c));
         c.review = self.review_summary(&r, &c);
+        c.assignee = match &c.assignee_id {
+            Some(id) => crate::bots::ways::work_person(self.db.sql(), id, Some(&r.owner_id))?,
+            None => None,
+        };
         Ok(c)
     }
 
@@ -897,7 +927,7 @@ impl Code {
         self.kick_auto_land(c);
     }
 
-    fn emit_work(&self, w: &WorkItem) {
+    pub(crate) fn emit_work(&self, w: &WorkItem) {
         self.emit(&w.repo_id, "work", serde_json::to_value(w).unwrap_or_default());
         if matches!(w.state, WorkState::Done | WorkState::Closed)
             && let Err(e) = self.blocker_finished(&w.id)
@@ -1097,6 +1127,20 @@ impl Code {
             Some(_) => return Err(Error::Invalid("draft must be true or false".into())),
         };
         let labels = patch.get("labels").filter(|v| !v.is_null()).map(|v| Self::labels(Some(v))).transpose()?;
+        // The person who answers for it (GitHub's assignee): someone who reads the repo, or nobody.
+        let assignee: Option<Option<String>> = match patch.get("assignee") {
+            None => None,
+            Some(Value::Null) => Some(None),
+            Some(Value::String(name)) => {
+                let name = name.trim().trim_start_matches('@');
+                let o = self.db.owner(name)?.filter(|o| o.kind == OwnerKind::User).ok_or_else(|| Error::Invalid(format!("assignee {name:?} isn't a person")))?;
+                if !self.person_caller(&o.id)?.is_some_and(|p| Code::can_read(&p, r)) {
+                    return Err(Error::Invalid(format!("@{} can't see {}", o.name, r.full_name())));
+                }
+                Some(Some(o.id))
+            }
+            Some(_) => return Err(Error::Invalid("assignee is a person's name, or null".into())),
+        };
         if labels.as_ref().is_some_and(|l| l.len() > 20) {
             return Err(Error::Invalid("labels: at most 20".into()));
         }
@@ -1117,7 +1161,19 @@ impl Code {
         {
             return Err(Error::Conflict(format!("change {} does another work item", c.number)));
         }
-        self.db.update_change_meta(&c.id, title.as_deref(), body.as_deref(), draft, labels.as_deref())?;
+        self.db.update_change_meta(&c.id, title.as_deref(), body.as_deref(), draft, labels.as_deref(), by)?;
+        if let Some(to) = assignee.filter(|a| *a != c.assignee_id) {
+            self.db.sql().write(|x| {
+                x.execute("UPDATE changes SET assignee = ?, updated_at = ? WHERE id = ?", code_sql::params![to, crate::db::now(), c.id])?;
+                // Given it by someone else: their inbox says so.
+                if let (Some(to), Some(by)) = (&to, by)
+                    && to != by
+                {
+                    crate::inbox::put(x, to, "assigned", "change", &c.id, &r.id, by, None)?;
+                }
+                Ok::<_, Error>(())
+            })?;
+        }
         if draft == Some(true) && c.state == ChangeState::Queued {
             self.queued_change_moved(r, c, false)?;
             self.db.set_change_state(&c.id, ChangeState::Open, None, None)?;
@@ -1336,9 +1392,11 @@ impl Code {
                 self.audit_review_bypass(r, caller, Some(&c.id), &head)?;
             }
         }
+        // Its commits, or (squashing) its one changeset.
+        let tip = self.land_tip(r, c, &self.signature(caller, None)).await?;
         self.db.set_change_state(&c.id, ChangeState::Queued, None, None)?;
         self.emit_change(&self.change_or_404(&c.id)?);
-        match self.land(r, None, head, Some(&c.id)).await {
+        match self.land(r, None, tip, Some(&c.id)).await {
             Ok(LandOutcome::Landed(l)) => {
                 self.landed_by(self.credit(caller).as_ref(), r, &l);
                 self.mark_landed(c, &l, crate::inbox::person(self, caller)?.as_deref())?;
@@ -1379,6 +1437,10 @@ impl Code {
             if let Some(wi) = self.db.work(wid)? {
                 self.emit_work(&self.work_view(wi)?);
             }
+        }
+        // It landed: an issue it couldn't close says so in the log, never as the landing's error.
+        if let Err(e) = self.close_referenced(&c, by) {
+            tracing::warn!(change = %c.id, error = %e, "closing the issues a landed change names");
         }
         Ok(())
     }
@@ -1786,6 +1848,12 @@ fn meta_events(was: &Change, now: &Change) -> Vec<(&'static str, Value)> {
     }
     for l in was.labels.iter().filter(|l| !now.labels.contains(l)) {
         out.push(("unlabeled", json!({ "label": l })));
+    }
+    if was.assignee_id != now.assignee_id {
+        match &now.assignee {
+            Some(p) => out.push(("assigned", json!({ "to": p.name }))),
+            None => out.push(("unassigned", json!({ "from": was.assignee.as_ref().map(|p| p.name.clone()) }))),
+        }
     }
     out
 }

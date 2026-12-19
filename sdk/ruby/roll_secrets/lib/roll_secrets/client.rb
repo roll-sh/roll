@@ -57,6 +57,11 @@ module RollSecrets
       # One kept connection per thread (see session).
       @sessions = {}
       @sessions_lock = Mutex.new
+      # Read-your-writes across regions (docs/secrets/multi-region.md, 4.8): the newest +X-Roll-Seq+
+      # an answer carried, sent back as +X-Roll-Min-Seq+, so a read region never answers older than
+      # what this client wrote or read.
+      @seq = 0
+      @seq_lock = Mutex.new
     end
 
     # Names the API and the project, never the token.
@@ -576,6 +581,8 @@ module RollSecrets
     # named by its kind only: never the URL or a token.
     def request(method, url, headers, data, wait: 0)
       read = method == "GET"
+      seq = @seq_lock.synchronize { @seq }
+      headers = headers.merge("X-Roll-Min-Seq" => seq.to_s) unless seq.zero?
       attempt = 0
       loop do
         begin
@@ -603,6 +610,7 @@ module RollSecrets
       whole = false
       answer = nil
       http.request(req) do |res|
+        saw(res["X-Roll-Seq"], res["X-Roll-Region"].nil?)
         status = res.code.to_i
         limit = status.between?(200, 299) ? ANSWER_LIMIT : ERROR_LIMIT
         text = String.new
@@ -625,6 +633,21 @@ module RollSecrets
       answer
     ensure
       drop_session(http) if http && !whole
+    end
+
+    # How far behind the kept +X-Roll-Seq+ the home's answer may be (a minute of beats; a home node's
+    # answer may trail another's by a beat or two): further back, its beacon went back.
+    SEQ_BACK = 60
+
+    # Keeps an answer's +X-Roll-Seq+ when it's newer: one decimal number of 1 to 20 digits (at most
+    # 2^64 - 1), as rolld takes it back; anything else is ignored. The home's answer (+home+: no
+    # +X-Roll-Region+) much further back replaces it: the home's beacon went back (a restore, a
+    # reset), and the kept one would send every read home.
+    def saw(header, home = false)
+      return unless header&.match?(/\A[0-9]{1,20}\z/)
+      n = header.to_i
+      return if n >= 2**64
+      @seq_lock.synchronize { @seq = n if n > @seq || (home && n + SEQ_BACK < @seq) }
     end
 
     # This thread's connection to +uri+'s origin, kept between requests (no handshake each time):

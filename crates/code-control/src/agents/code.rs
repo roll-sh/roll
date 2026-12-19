@@ -270,7 +270,10 @@ pub(super) fn mint(code: &Code, m: &MachineRow, g: &Granted, asked: &RepoRef, pu
     let token = format!("{GRANT_PREFIX}{}", hex::encode(b));
     let expires_at = code_sql::now_ms() + GRANT_TTL.as_millis() as i64;
     let push_ref = push.map(code_store::full_ref);
-    store::insert_grant(code.db.sql(), &hash_token(&token), &m.id, &r.id, push_ref.as_deref(), expires_at, bot_id, g.via.as_deref())?;
+    let hash = hash_token(&token);
+    store::insert_grant(code.db.sql(), &hash, &m.id, &r.id, push_ref.as_deref(), expires_at, bot_id, g.via.as_deref())?;
+    // A marked request's grant starts with its marks (docs/mcp.md, "Hand-offs carry the marks").
+    crate::mcp_flow::hand_token(code, &hash)?;
     // A connected repo's GitHub side, for a publish's fallback while roll can't be reached.
     let github = crate::github::link_of(r).filter(|l| l.connected && push.is_some()).map(|l| agent_proto::GrantGithub {
         owner: l.owner.clone(),

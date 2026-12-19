@@ -265,6 +265,11 @@ ranked in the README's [Next](README.md#next), item 37.
   Script fields leave `_source` out unless asked for (search and `top_hits`, which now runs
   its `script_fields`). Pinned by `os_id_fielddata.json` (73 steps) and `es_id_fielddata.json`
   (65 steps, captured from a private Elasticsearch 9.5.5 since they change a cluster setting).
+- A JSON number as a date field's value in a `range`, `term`, `terms` or `match` query (and so
+  in a `_field_caps` `index_filter`): Elasticsearch 9.5.5 reads it as epoch milliseconds
+  whatever the field's format (`date_numeric_query_value.json`), OpenSearch 3.9.0 reads its
+  digits through the field's format, so `gte: 2019` on a default date field is the year 2019
+  and a `yyyy-MM-dd` field refuses `3` (`os_date_numeric_query_value.json`).
 - Index State Management (`_plugins/_ism/*` and `_opendistro/_ism/*`): policy CRUD with the
   plugin's normalized form, sequence-number concurrency and every validation message,
   `ism_template` conflicts and auto-management of new indices and backing indices, and
@@ -766,6 +771,16 @@ see them, so roll writes the same bytes rather than declaring the tests out of s
   - A snapshot keeps only the synthetic `_source`, so a restore derives the entries from it again.
     That can change their order and how arrays of objects group. A reindex does the same in
     Elasticsearch too. Clones, splits and shrinks copy the entries as they are.
+- Smile is answered: `format=smile` and `Accept: application/smile` (or
+  `application/vnd.elasticsearch+smile`) get the answer in Smile, byte for byte as 9.5.5 writes
+  it (shared names, no shared values, no end marker; checked against its bytes for every
+  token class at its length boundaries and for a name table that fills), where roll sent JSON
+  text. What differs: every float is an 8-byte double, where Elasticsearch writes its `float`s
+  (a score) in 5 bytes, and a Smile request body is still refused. An error is answered in the
+  content type `format` names too (YAML, CBOR and Smile), as Elasticsearch answers it; it was
+  JSON whatever `format` said. Reading Elasticsearch's own Smile (a snapshot's metadata), a
+  long name (over 64 bytes, or over 56 with a character outside ASCII) takes its place among
+  the shared names, as its generator gives it one: the names after it were read one place off.
 
 **`index.mapping.use_doc_values_skipper` (decided: accept and report it, no skip index).**
 Elasticsearch 9.5.5 drops the points of a `logsdb` index's `@timestamp` and the terms of its
@@ -1903,9 +1918,13 @@ Checked against Elasticsearch 9.5.5 (captures in
   - `_all` with the cluster action clears every scroll of the cluster on Elasticsearch, and
     the caller's own on roll.
   - A point in time isn't bound to who opened it on Elasticsearch: anyone who may search its
-    indices searches it, and anyone closes it. On roll it's its opener's, as a scroll is. Its
-    searches are authorized as there (`indices:data/read/search` on its indices, by the roles as
-    they are then, so a role that lost the index gets 403 and a raw search action is enough).
+    indices searches it, and anyone closes it. On the Elasticsearch dialect a user or an API
+    key searches one someone else opened, under its own role queries and field security.
+    Closing it stays its opener's (another's close is the 404), and roll's own callers (a
+    per-index route's key, a browser key, a derived key, a linked cluster's request) and every caller on the
+    OpenSearch dialect find only what they opened. Its searches are authorized as there
+    (`indices:data/read/search` on its indices, by the roles as they are then, so a role that
+    lost the index gets 403, naming no index, and a raw search action is enough).
 
   A write an ingest pipeline moves (`_index`, `reroute`; the request's `pipeline` or the
   index's default one) is authorized where it lands as the item it is, as on Elasticsearch
@@ -2540,23 +2559,37 @@ Checked against Elasticsearch 9.5.5 (captures in
     which Elasticsearch keeps apart too. A role that relied on a write entry to lift its read
     entry's query reads less on roll: give the read entry no query, or add `read` to the
     other.
-  - **Term vectors' statistics.** `term_statistics`, `field_statistics` and `filter` are refused
-    (400) for a reader some documents are hidden from, and `field_statistics` is off by default
-    for it. Elasticsearch answers the shard's numbers, which say how many hidden documents hold
-    a term the caller types.
+  - **Term vectors' statistics.** Under a role query the Elasticsearch dialect answers
+    `term_statistics`, `field_statistics` (on by default) and `filter` as 9.5.5 does: the
+    shard's numbers, which count the documents hidden from the reader too (so they say how
+    many hold a term the caller types). They stay refused (400) for a reader a rule of
+    roll's own hides documents from (an alias's filter that bounds it, a browser key or a
+    derived key under a role query) and under either on the OpenSearch dialect, where
+    `field_statistics` is off by default for such a reader. A vector with no positions,
+    offsets or payloads to print has no `tokens`.
   - **`_validate` with `explain`.** It prints the reader's query without its restriction, as
     Elasticsearch does; `rewrite` is refused, with Elasticsearch's message.
   - **Refusals' shape.** `suggest` and `profile` answer Elasticsearch's 400
     `security_exception` (roll answered a validation exception before).
+  - **`suggest_field` in the URL.** `_search` takes `suggest_field` with `suggest_text` (else
+    `q`), `suggest_mode` and `suggest_size`: one term suggestion named after the field, in
+    place of the body's suggesters, refused under a role query like any suggester. As on
+    9.5.5, leaving `suggest_mode` out is its 500 (`null_pointer_exception`), and the others
+    without `suggest_field` are a 400 naming them. A term suggester on a field no mapping has
+    fails the shard (`no mapping found for field`; it answered no entries). The OpenSearch
+    dialect ignores the parameters, as before.
   - **What field level security hides, by every road** (review 6 of #2796). A `flattened`
     field's key is hidden by an exception on it, by name or by pattern (`flat.k`,
     `flat.*`), for queries and aggregations; an exception on the root hides its keys too,
     where 9.5.5 still finds `flat.k`. An alias of a hidden field is hidden with it whatever
     its own name: `_terms_enum` lists no term through it, field caps doesn't list it, and
     ES|QL, SQL and EQL answer `Unknown column`. An `index_filter` (field caps,
-    `_terms_enum`) is rewritten on the fields the reader sees, so a range on a hidden field
-    answers the same wherever the field's values end; for a hidden number roll then lists
-    no index, where 9.5.5 lists it. To a script a hidden field is mapped and no document
+    `_terms_enum`, a point in time) on a hidden field answers the same wherever the field's
+    values end, as 9.5.5 answers it: a range on a hidden date matches no index, and any other
+    query on a hidden field (a range on a number, a term, `exists`) every index. A sort on a
+    hidden field sorts every document as missing, a `collapse` on one makes one group of no
+    value, and a term, phrase or completion suggester on one has no options (each was a 400).
+    To a script a hidden field is mapped and no document
     has a value of it, as on 9.5.5: `doc['hidden'].size()` is 0, `doc.containsKey` is true,
     `.value` is Elasticsearch's 400, and a mapped runtime field whose script reads one has
     no value while the rest of the request answers (roll answered every such read with a
@@ -2589,9 +2622,18 @@ Checked against Elasticsearch 9.5.5 (captures in
   `has_parent`, their inner hits and the `children` and `parent` aggregations don't reach a
   hidden parent or child; a role granting gets alone restricts gets by its query and fields; and
   a role's query or field security granted on a data stream alias applies to the data stream's
-  backing indices. An `index_filter` is decided over what the reader sees: a point in time
-  counts it there, and field caps and `_terms_enum` never leave out an index some documents of
-  are hidden from the reader (Elasticsearch's can-match reads no terms; roll's rewrite would).
+  backing indices. On the Elasticsearch dialect an `index_filter` (field caps, `_terms_enum`,
+  a point in time) leaves a shard out as 9.5.5's can-match does, for every reader: a `range`
+  on a date field is decided on the smallest and largest value the shard holds, a query on a
+  field no mapping has matches nothing, and `bool`, `constant_score` and `boosting` follow
+  their clauses; a numeric range past the field's values, a term or a prefix no document holds
+  and `dis_max` leave nothing out (roll's own rewrite did, and a point in time counted
+  matching documents). Under a role query the shard's dates decide all the same, the hidden
+  documents' too, as on 9.5.5, and nothing else of the shard does; `_terms_enum` reads no
+  shard there and counts none in `_shards`. A reader a rule of roll's own hides documents from
+  (an alias's filter that bounds it, a browser key or a derived key under a role query) never
+  has an index left out of field caps or `_terms_enum`, and its point in time counts over
+  what it sees; so does the OpenSearch dialect for every reader documents are hidden from.
   `_cat/count` counts as a search, so an alias's filter and document level security apply to it
   (it summed the shards' documents before), and it counts a query as Elasticsearch's does: `q`
   with `df`, `analyzer`, `analyze_wildcard`, `lenient` and `default_operator`, or a body's

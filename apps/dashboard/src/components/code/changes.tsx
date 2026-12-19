@@ -5,7 +5,7 @@ import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { Link } from "@/components/link";
 import { confirmAction } from "@/components/confirm-dialog";
 import { useWorkspace } from "@/lib/workspace-store";
-import { codeApi, type Blocker, type Change, type ChangeState, type Compare, type Lane, type LandResult, type Repo, type Status, type Verdict } from "@/lib/code-api";
+import { codeApi, type Blocker, type Change, type ChangeState, type Compare, type Lane, type LandMethod, type LandResult, type Repo, type Status, type Verdict } from "@/lib/code-api";
 import { shortId } from "@/lib/code-names";
 import { checkRows } from "@/lib/ci";
 import { ChangeChecks } from "./ci-runs";
@@ -55,6 +55,7 @@ import { RepoConversation } from "@/components/bots/comments";
 import { MentionTextarea } from "@/components/bots/mention-list";
 import { ReviewTextBox, type ReviewTextProps } from "./review-text";
 import { usePictures } from "./use-pictures";
+import { AssigneePart } from "./assignee-part";
 import { uploading } from "@/lib/comment-pictures";
 import { LinkedIssue } from "./linked-issue";
 import { useReactions } from "@/components/bots/reactions";
@@ -188,6 +189,8 @@ export function CodeChange({ fullName, id }: { fullName: string; id: string }) {
   const [diffError, setDiffError] = useState<string | null>(null);
   const [landed, setLanded] = useState<LandResult | null>(null);
   const [bypassing, setBypassing] = useState(false);
+  // Squash and land (GitHub's "Squash and merge"), as the writer picks it here; else as it was kept.
+  const [squashPick, setSquashPick] = useState<boolean | null>(null);
   const review = useChangeReview(change);
   const ai = useAiJobs(change?.id ?? null, review.reload);
   const { pending, setPending, discard } = usePendingReview(change);
@@ -500,7 +503,10 @@ export function CodeChange({ fullName, id }: { fullName: string; id: string }) {
           setLanded(out.res);
           if (out.res?.status === "conflict" || out.res?.status === "blocked") load();
         };
-        const enqueue = (lane?: Lane) => land(lane === "urgent" ? "enqueue-urgent" : "land", () => codeApi.enqueue(c.id, lane));
+        const squash = squashPick ?? c.land_method === "squash";
+        // Sent only once picked here: an untouched toggle keeps what the pull request had.
+        const method: LandMethod | undefined = squashPick === null ? undefined : squash ? "squash" : "rebase";
+        const enqueue = (lane?: Lane) => land(lane === "urgent" ? "enqueue-urgent" : "land", () => (method ? codeApi.enqueue(c.id, lane, method) : codeApi.enqueue(c.id, lane)));
 
         return (
           <ReviewTextBox.Provider value={mentionBox}>
@@ -536,7 +542,19 @@ export function CodeChange({ fullName, id }: { fullName: string; id: string }) {
                 {/* A writer's (the API refuses anyone else's land or queue). */}
                 {canLand && writer && (
                   <button
-                    onClick={() => (queuePolicy ? enqueue() : land("land", () => codeApi.landChange(c.id)))}
+                    type="button"
+                    aria-pressed={squash}
+                    onClick={() => setSquashPick(!squash)}
+                    disabled={busy !== null}
+                    title="Land it as one commit, its title and number the message"
+                    className={squash ? `${btn} border-accent/50 text-fg` : btn}
+                  >
+                    Squash
+                  </button>
+                )}
+                {canLand && writer && (
+                  <button
+                    onClick={() => (queuePolicy ? enqueue() : land("land", () => (method ? codeApi.landChange(c.id, { method }) : codeApi.landChange(c.id))))}
                     // Landing again conflicts again until a new revision is on top of the branch.
                     disabled={busy !== null || (queuePolicy && blockers.length > 0) || c.state === "conflict"}
                     title={c.state === "conflict" ? "It conflicts: rebase it first" : undefined}
@@ -544,6 +562,8 @@ export function CodeChange({ fullName, id }: { fullName: string; id: string }) {
                   >
                     {busy === "land" ? (
                       <span className="shimmer">{queuePolicy ? "Queueing…" : "Landing…"}</span>
+                    ) : squash && !queuePolicy ? (
+                      "Squash and land"
                     ) : (
                       landVerb(r.land_policy)
                     )}
@@ -774,6 +794,7 @@ export function CodeChange({ fullName, id }: { fullName: string; id: string }) {
                     />
                   </Part>
                 )}
+                <AssigneePart change={c} repo={r.full_name} writer={writer} me={me} onChanged={() => void load()} />
                 <ChecksPart repo={r.full_name} change={c} policy={r.land_policy} required={r.required_checks} writer={writer} onChanged={() => void load()} />
                 <Part title="Review">
                   <div className="space-y-4">

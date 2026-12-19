@@ -81,8 +81,8 @@ macro_rules! no_triggers {
 pub const NO_TRIGGERS: &str = no_triggers!();
 
 /// Forgets the statements `pg_stat_statements` recorded that set a password, when the extension
-/// is in this database: anyone holding `pg_read_all_stats` (a read-only grant, the slow-query
-/// tool) reads their text, and before roll sent SCRAM verifiers a branch's role's `ALTER ROLE …
+/// is in this database: anyone holding `pg_read_all_stats` (roll's read-only query role did, until
+/// 2026-12-18) reads their text, and before roll sent SCRAM verifiers a branch's role's `ALTER ROLE …
 /// PASSWORD` carried the password itself. Only the extension's own reset is called, by its full
 /// signature (its schema may be the app's, where a looser overload could be made): 3 arguments
 /// before 1.11, 4 (`minmax_only`) since. A statement counts when it names a role (or user) and a
@@ -347,67 +347,124 @@ pub const TAKE_BACK: &str = concat!(no_triggers!(), take_back!());
 /// says what was done to one event trigger, trigger or rule.
 pub const TOOK_BACK: &str = "01R0L";
 
-/// Makes (or re-passwords) the role and gives it the app's objects: what the superuser owns,
-/// and what the roles of the project's other branches (`{others}`: an array literal) own in
-/// this branch's copy. Those roles log in here no more (`NOLOGIN`, no password). `{role}` and `{password}` (a SCRAM verifier) are quoted literals.
-/// Extension members, the system schemas, and sequences owned by a column (they follow their
-/// table) are left as they are. Only the catalog's names resolve, and no trigger fires. Changing an owner locks the
-/// object: on a database in use (the root branch's, an app connected) it waits 10 s at most for
-/// each, then fails with nothing changed, never queueing the app's queries behind a long
-/// transaction. It starts by forgetting the statements that set a password
-/// ([`forget_passwords!`]), and by taking back what an older one handed over: event triggers',
-/// and superusers' tables' triggers' and rules' functions ([`take_back!`]); and it ends by
-/// forgetting its own, which holds the role's verifier.
-pub const ROLE_SQL: &str = concat!(
-    no_triggers!(),
-    forget_passwords!(),
-    take_back!(),
-    r#"SET lock_timeout = '10s'; DO $roll$
+/// The roles a writer joins, and whose objects [`READER_SQL`] lets `roll_reader` read: every
+/// role that owns the database or something in the app's schemas, except a predefined one, a
+/// superuser, one that may make roles, databases or replication connections or bypass row
+/// security, and one that is a member (by any path) of a superuser or of any predefined role but
+/// `pg_database_owner` (`pg_read_all_data`, `pg_read_all_stats`, `pg_write_all_data`,
+/// `pg_monitor`, `pg_signal_backend`, the server's files and programs, …). Membership in those
+/// would pass on more than ownership: roll secrets' Postgres link's roles hold
+/// `pg_read_all_data`, and one that ran a migration owns tables.
+macro_rules! owners {
+    () => {
+        r#"SELECT DISTINCT o.rolname FROM (
+    SELECT n.nspowner AS owner FROM pg_namespace n WHERE n.nspname NOT LIKE 'pg\_%' AND n.nspname <> 'information_schema'
+    UNION SELECT c.relowner FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace WHERE n.nspname NOT LIKE 'pg\_%' AND n.nspname <> 'information_schema'
+    UNION SELECT p.proowner FROM pg_proc p JOIN pg_namespace n ON n.oid = p.pronamespace WHERE n.nspname NOT LIKE 'pg\_%' AND n.nspname <> 'information_schema'
+    UNION SELECT t.typowner FROM pg_type t JOIN pg_namespace n ON n.oid = t.typnamespace WHERE n.nspname NOT LIKE 'pg\_%' AND n.nspname <> 'information_schema'
+    UNION SELECT d.datdba FROM pg_database d WHERE d.datname = current_database()
+) x JOIN pg_roles o ON o.oid = x.owner
+WHERE NOT (o.rolsuper OR o.rolcreaterole OR o.rolcreatedb OR o.rolreplication OR o.rolbypassrls)
+  AND o.rolname NOT LIKE 'roll\_wr\_%' AND o.rolname NOT LIKE 'roll\_ro\_%' AND o.rolname <> 'roll_reader'
+  -- Predefined roles take no members (pg_database_owner owns `public`: the database's owner, so
+  -- the writer has it through roll_owner).
+  AND o.rolname NOT LIKE 'pg\_%'
+  AND NOT EXISTS (SELECT 1 FROM pg_roles s WHERE (s.rolsuper OR (s.rolname LIKE 'pg\_%' AND s.rolname <> 'pg_database_owner'))
+                  AND s.oid <> o.oid AND pg_has_role(o.oid, s.oid, 'MEMBER'))"#
+    };
+}
+
+/// `roll_reader` (no login, never a superuser, a member of nothing): what read-only SQL's role
+/// joins and all it joins. It holds `USAGE` on the app's schemas and `SELECT` on the tables,
+/// views and sequences the database's owners ([`owners!`]) own there, and nothing else: no
+/// owner's rights (so row-level security filters it, and it can't signal the app's sessions),
+/// no predefined role (so no catalog credential and no other session's statement).
+///
+/// Each owner's default privileges grant it `SELECT` on what that role makes from then on, and
+/// `USAGE` on its schemas; what's there already is granted once here. Cheap and idempotent: it
+/// grants only what's missing, takes no lock an app's query holds (a `GRANT` locks no table), and
+/// two at once are fine. It runs where roll already sets a database up: a branch's role
+/// ([`ROLE_SQL`]), a write ([`OWNER_SQL`]), and on a read only when the database has no
+/// `roll_reader` yet. A table the superuser still owns (made through its own connection string)
+/// isn't granted: the next write gives it to `roll_owner`, and its run of this grants it.
+macro_rules! reader {
+    () => {
+        concat!(
+        r#"DO $roll_rd$
 DECLARE
   r record;
-  me oid;
-  role text := {role};
-  pw text := {password};
-  others text[] := {others};
+  rr oid;
 BEGIN
-  IF EXISTS (SELECT 1 FROM pg_roles WHERE rolname = role) THEN
-    EXECUTE format('ALTER ROLE %I LOGIN PASSWORD %L NOSUPERUSER NOCREATEDB NOCREATEROLE NOREPLICATION NOBYPASSRLS', role, pw);
-  ELSE
-    EXECUTE format('CREATE ROLE %I LOGIN PASSWORD %L NOSUPERUSER NOCREATEDB NOCREATEROLE NOREPLICATION NOBYPASSRLS', role, pw);
+  IF NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'roll_reader') THEN
+    BEGIN
+      CREATE ROLE roll_reader NOLOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE NOREPLICATION NOBYPASSRLS;
+    EXCEPTION WHEN duplicate_object OR unique_violation THEN
+      NULL; -- a query beside this one made it first
+    END;
   END IF;
-  EXECUTE format('ALTER DATABASE %I OWNER TO %I', current_database(), role);
-  -- What the database's owner role took over (SQL from a token that may only write) stays the
-  -- app's to change: it's a member.
-  IF EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'roll_owner') THEN
-    EXECUTE format('GRANT roll_owner TO %I', role);
-  END IF;
-  -- Another branch's role came with this copy with the password it had at the branch point,
-  -- which no rotation since reaches: nothing logs in here as it.
-  FOR r IN SELECT o.rolname FROM pg_roles o WHERE o.rolname <> role AND o.rolname = ANY (others) AND NOT o.rolsuper AND o.rolcanlogin LOOP
-    EXECUTE format('ALTER ROLE %I NOLOGIN PASSWORD NULL', r.rolname);
+  rr := (SELECT oid FROM pg_roles WHERE rolname = 'roll_reader');
+  FOR r IN SELECT n.nspname FROM pg_namespace n WHERE n.nspname NOT LIKE 'pg\_%' AND n.nspname NOT IN ('information_schema', 'roll_guard')
+             AND NOT has_schema_privilege(rr, n.oid, 'USAGE') LOOP
+    BEGIN
+      EXECUTE format('GRANT USAGE ON SCHEMA %I TO roll_reader', r.nspname);
+    EXCEPTION WHEN internal_error THEN
+      NULL; -- "tuple concurrently updated": a query beside this one granted it
+    END;
   END LOOP;
-  FOR me IN SELECT o.oid FROM pg_roles o WHERE o.rolname <> role AND (o.rolname = current_user OR (o.rolname = ANY (others) AND NOT o.rolsuper)) LOOP
-"#,
-    move_owned!(),
-    "  END LOOP;\nEND\n$roll$; ",
-    forget_passwords!()
-);
+  FOR r IN "#,
+        owners!(),
+        r#" LOOP
+    IF NOT EXISTS (SELECT 1 FROM pg_default_acl d JOIN pg_roles o ON o.oid = d.defaclrole, aclexplode(d.defaclacl) a
+                   WHERE o.rolname = r.rolname AND d.defaclnamespace = 0 AND d.defaclobjtype = 'r' AND a.grantee = rr AND a.privilege_type = 'SELECT') THEN
+      BEGIN
+        EXECUTE format('ALTER DEFAULT PRIVILEGES FOR ROLE %I GRANT SELECT ON TABLES TO roll_reader', r.rolname);
+        EXECUTE format('ALTER DEFAULT PRIVILEGES FOR ROLE %I GRANT SELECT ON SEQUENCES TO roll_reader', r.rolname);
+        EXECUTE format('ALTER DEFAULT PRIVILEGES FOR ROLE %I GRANT USAGE ON SCHEMAS TO roll_reader', r.rolname);
+      EXCEPTION WHEN internal_error OR unique_violation THEN
+        NULL;
+      END;
+    END IF;
+  END LOOP;
+  FOR r IN SELECT c.oid::regclass AS name FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace JOIN pg_roles o ON o.oid = c.relowner
+           WHERE n.nspname NOT LIKE 'pg\_%' AND n.nspname NOT IN ('information_schema', 'roll_guard') AND c.relkind IN ('r', 'p', 'v', 'm', 'S', 'f')
+             AND o.rolname IN ("#,
+        owners!(),
+        r#") AND NOT has_table_privilege(rr, c.oid, 'SELECT') LOOP
+    BEGIN
+      EXECUTE format('GRANT SELECT ON %s TO roll_reader', r.name);
+    EXCEPTION WHEN internal_error THEN
+      NULL;
+    END;
+  END LOOP;
+END
+$roll_rd$; "#
+        )
+    };
+}
 
-/// The database's owner role (`roll_owner`, no login, never a superuser): it takes the
-/// database and the objects the project's superuser owns in the app's schemas, so SQL from a
-/// token that may only write runs as a member of it, never as the superuser (docs/mcp.md,
-/// decision 6). Idempotent and cheap after the first run; run before each such query, it also
-/// takes what was made since through the superuser's own connection string, and replaces the
-/// drop guard's function when its body isn't today's. Two at once are fine. It starts with
-/// [`take_back!`]: an event trigger's function, and one a superuser's table's trigger or rule
-/// calls, is never an owner role's.
-pub const OWNER_SQL: &str = concat!(
-    no_triggers!(),
-    take_back!(),
-    r#"DO $roll$
+/// [`OWNER_SQL`]'s moves, as a macro.
+macro_rules! owner_move {
+    () => {
+        concat!(
+            r#"DO $roll$
 DECLARE
   r record;
   me oid := (SELECT oid FROM pg_roles WHERE rolname = current_user);
+  role text := 'roll_owner';
+BEGIN
+"#,
+            move_owned!(),
+            "END\n$roll$; "
+        )
+    };
+}
+
+/// [`OWNER_SQL`]'s setup, as a macro.
+macro_rules! owner_setup {
+    () => {
+        r#"DO $roll$
+DECLARE
+  r record;
   role text := 'roll_owner';
   -- The event trigger's body. pg_has_role answers true for a superuser and any role, so the
   -- session's own role is looked at first: the project's superuser (the operator's SQL, a grant
@@ -468,30 +525,116 @@ BEGIN
       END IF;
     END;
   END IF;
+END
+$roll$; "#
+    };
+}
+
+/// Makes (or re-passwords) the role and gives it the app's objects: what the superuser owns,
+/// and what the roles of the project's other branches (`{others}`: an array literal) own in
+/// this branch's copy. Those roles log in here no more (`NOLOGIN`, no password). `{role}` and `{password}` (a SCRAM verifier) are quoted literals.
+/// Extension members, the system schemas, and sequences owned by a column (they follow their
+/// table) are left as they are. Only the catalog's names resolve, and no trigger fires. Changing an owner locks the
+/// object: on a database in use (the root branch's, an app connected) it waits 10 s at most for
+/// each, then fails with nothing changed, never queueing the app's queries behind a long
+/// transaction. It starts by forgetting the statements that set a password
+/// ([`forget_passwords!`]), and by taking back what an older one handed over: event triggers',
+/// and superusers' tables' triggers' and rules' functions ([`take_back!`]); and it ends by
+/// forgetting its own, which holds the role's verifier.
+pub const ROLE_SQL: &str = concat!(
+    no_triggers!(),
+    forget_passwords!(),
+    take_back!(),
+    r#"SET lock_timeout = '10s'; DO $roll$
+DECLARE
+  r record;
+  me oid;
+  role text := {role};
+  pw text := {password};
+  others text[] := {others};
+BEGIN
+  IF EXISTS (SELECT 1 FROM pg_roles WHERE rolname = role) THEN
+    EXECUTE format('ALTER ROLE %I LOGIN PASSWORD %L NOSUPERUSER NOCREATEDB NOCREATEROLE NOREPLICATION NOBYPASSRLS', role, pw);
+  ELSE
+    EXECUTE format('CREATE ROLE %I LOGIN PASSWORD %L NOSUPERUSER NOCREATEDB NOCREATEROLE NOREPLICATION NOBYPASSRLS', role, pw);
+  END IF;
+  EXECUTE format('ALTER DATABASE %I OWNER TO %I', current_database(), role);
+  -- What the database's owner role took over (SQL from a token that may only write) stays the
+  -- app's to change: it's a member.
+  IF EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'roll_owner') THEN
+    EXECUTE format('GRANT roll_owner TO %I', role);
+  END IF;
+  -- Another branch's role came with this copy with the password it had at the branch point,
+  -- which no rotation since reaches: nothing logs in here as it.
+  FOR r IN SELECT o.rolname FROM pg_roles o WHERE o.rolname <> role AND o.rolname = ANY (others) AND NOT o.rolsuper AND o.rolcanlogin LOOP
+    EXECUTE format('ALTER ROLE %I NOLOGIN PASSWORD NULL', r.rolname);
+  END LOOP;
+  FOR me IN SELECT o.oid FROM pg_roles o WHERE o.rolname <> role AND (o.rolname = current_user OR (o.rolname = ANY (others) AND NOT o.rolsuper)) LOOP
 "#,
     move_owned!(),
-    "END\n$roll$;"
+    "  END LOOP;\nEND\n$roll$; ",
+    reader!(),
+    forget_passwords!()
 );
 
-/// The roles a writer joins: every role that owns the database or something in the app's schemas,
-/// except a predefined one, a superuser, one that may make roles, databases or replication connections or bypass
-/// row security, and one that is a member (by any path) of a superuser or of the roles that run
-/// programs or read and write the server's files. Membership in those would pass on more than
-/// ownership.
-pub const OWNERS_SQL: &str = r#"SELECT DISTINCT o.rolname FROM (
-    SELECT n.nspowner AS owner FROM pg_namespace n WHERE n.nspname NOT LIKE 'pg\_%' AND n.nspname <> 'information_schema'
-    UNION SELECT c.relowner FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace WHERE n.nspname NOT LIKE 'pg\_%' AND n.nspname <> 'information_schema'
-    UNION SELECT p.proowner FROM pg_proc p JOIN pg_namespace n ON n.oid = p.pronamespace WHERE n.nspname NOT LIKE 'pg\_%' AND n.nspname <> 'information_schema'
-    UNION SELECT t.typowner FROM pg_type t JOIN pg_namespace n ON n.oid = t.typnamespace WHERE n.nspname NOT LIKE 'pg\_%' AND n.nspname <> 'information_schema'
-    UNION SELECT d.datdba FROM pg_database d WHERE d.datname = current_database()
-) x JOIN pg_roles o ON o.oid = x.owner
-WHERE NOT (o.rolsuper OR o.rolcreaterole OR o.rolcreatedb OR o.rolreplication OR o.rolbypassrls)
-  AND o.rolname NOT LIKE 'roll\_wr\_%' AND o.rolname NOT LIKE 'roll\_ro\_%'
-  -- Predefined roles take no members (pg_database_owner owns `public`: the database's owner, so
-  -- the writer has it through roll_owner).
-  AND o.rolname NOT LIKE 'pg\_%'
-  AND NOT EXISTS (SELECT 1 FROM pg_roles s WHERE (s.rolsuper OR s.rolname IN ('pg_execute_server_program', 'pg_read_server_files', 'pg_write_server_files'))
-                  AND s.oid <> o.oid AND pg_has_role(o.oid, s.oid, 'MEMBER'))"#;
+/// The database's owner role (`roll_owner`, no login, never a superuser): it takes the
+/// database and the objects the project's superuser owns in the app's schemas, so SQL from a
+/// token that may only write runs as a member of it, never as the superuser (docs/mcp.md,
+/// decision 6). Idempotent and cheap after the first run; run before each such query, it also
+/// takes what was made since through the superuser's own connection string, and replaces the
+/// drop guard's function when its body isn't today's. Two at once are fine. It starts with
+/// [`take_back!`]: an event trigger's function, and one a superuser's table's trigger or rule
+/// calls, is never an owner role's.
+///
+/// It's [`OWNER_SETUP_SQL`], [`OWNER_MOVE_SQL`] and [`READER_SQL`]: a write runs them one at a
+/// time, the moves under a lock timeout (an `ALTER … OWNER` waits on the app's open
+/// transactions, and the app's queries would queue behind it).
+pub const OWNER_SQL: &str = concat!(no_triggers!(), take_back!(), owner_setup!(), owner_move!(), reader!());
+
+/// [`OWNER_SQL`]'s first part: `roll_owner`, the database's owner, `roll_no_drop` and its guard.
+/// Nothing in it waits on an app's lock.
+pub const OWNER_SETUP_SQL: &str = concat!(no_triggers!(), take_back!(), owner_setup!());
+
+/// [`OWNER_SQL`]'s moves: what the superuser owns in the app's schemas goes to `roll_owner`.
+/// Each `ALTER … OWNER` takes its object's lock.
+pub const OWNER_MOVE_SQL: &str = owner_move!();
+
+/// [`owners!`] as a value.
+pub const OWNERS_SQL: &str = owners!();
+
+/// [`reader!`] on a session of roll's own, after [`no_triggers!`].
+pub const READER_SQL: &str = concat!(no_triggers!(), reader!());
+
+/// SQL (roll's own, as the superuser, after [`READER_SQL`]) that makes `roll_reader` read what
+/// `role` makes from now on, as an owner's default privileges do. `role` is a plain identifier.
+pub fn reader_reads_sql(role: &str) -> String {
+    ["SELECT ON TABLES", "SELECT ON SEQUENCES", "USAGE ON SCHEMAS"].iter().map(|what| format!("ALTER DEFAULT PRIVILEGES FOR ROLE {role} GRANT {what} TO roll_reader; ")).collect()
+}
+
+/// A `DO` block that fails unless `role` (a plain identifier) holds no superuser and no
+/// predefined role but `pg_database_owner`, by any path: what every role roll hands out on a
+/// database is checked against once its grants are made (`pg_read_all_data` reads the catalogs'
+/// credentials, `pg_read_all_stats` every session's statement, `pg_signal_backend` ends them).
+pub fn no_predefined_sql(role: &str) -> String {
+    no_predefined_but_sql(role, &[])
+}
+
+/// [`no_predefined_sql`], allowing exactly the predefined roles in `allowed` (plain names) too:
+/// a data copy's role holds `pg_write_all_data` and nothing else.
+pub fn no_predefined_but_sql(role: &str, allowed: &[&str]) -> String {
+    let allowed: String = allowed.iter().map(|r| format!(", '{r}'")).collect();
+    format!(
+        "DO $roll_np$ DECLARE held text; BEGIN \
+           SELECT pg_catalog.string_agg(r.rolname, ', ') INTO held FROM pg_catalog.pg_roles r \
+            WHERE (r.rolsuper OR (r.rolname LIKE 'pg\\_%' AND r.rolname NOT IN ('pg_database_owner'{allowed}))) AND r.rolname <> '{role}' \
+              AND pg_catalog.pg_has_role('{role}', r.oid, 'MEMBER'); \
+           IF held IS NOT NULL THEN \
+             RAISE EXCEPTION 'the role roll made would hold %, which reads or does more than the app''s own roles: a role it joins is a member of it', held \
+               USING ERRCODE = 'insufficient_privilege'; \
+           END IF; \
+         END $roll_np$; "
+    )
+}
 
 /// The pooler's login lookup (docs/postgres/pooled-url.md, "Phase 2b", "Auth"): PgBouncer's
 /// `auth_query` calls `roll_pooler.lookup($1)` in the `postgres` database as `roll_pooler`, on
@@ -514,8 +657,8 @@ WHERE NOT (o.rolsuper OR o.rolcreaterole OR o.rolcreatedb OR o.rolreplication OR
 ///   no proof matches, the same each time for a name, keyed by `roll_pooler_owner`'s own random
 ///   `rolpassword` (never a login: the role is `NOLOGIN`), so the pooler runs the whole exchange
 ///   and every refusal is the same one. Who may read `pg_authid` (a superuser, `pg_read_all_data`'s
-///   members: roll's read-only and writer query roles, which no tenant logs in as on the fleet) can
-///   tell that key, and so "no such role" from "refused", as they could read every verifier.
+///   members: roll secrets' Postgres link's roles; never roll's read-only and writer query roles,
+///   which tenants' SQL runs as: the reader holds only `roll_reader`, a writer only the app's owners) can tell that key, and so "no such role" from "refused", as they could read every verifier.
 ///   Its iterations are 4,096, Postgres' default: a role a tenant gave another `scram_iterations`
 ///   can be told from a missing one by the count the exchange offers.
 ///

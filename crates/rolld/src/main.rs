@@ -642,6 +642,30 @@ async fn run_with(mut args: Args) -> anyhow::Result<()> {
 
     // Workspace projects: always on (docs/workspace.md); roll apps places its services there.
     let workspace = workspace::open(&args, &home)?;
+    // A Redis branch is at home in its parent's workspace project, as search's are: a copy of the
+    // project's data is the project's (docs/members.md, "The canvas rule"). One that can't be is
+    // undone.
+    if let Some(r) = &redis {
+        let ws = workspace.clone();
+        r.control.on_branch(Box::new(move |parent, branch| {
+            let kind = roll_workspace::Kind::Redis;
+            let home = || -> roll_workspace::Result<()> {
+                // Its home only, not the canvas: previews and environments with data of their own
+                // make branches all day, and the home is what people's rules read.
+                let Some(project) = ws.home_of(kind, &parent.id)? else { return Ok(()) };
+                ws.set_home(&roll_workspace::Actor::operator(), &project, kind, &branch.id, true)?;
+                match ws.home_of(kind, &branch.id)? {
+                    Some(p) if p == project => Ok(()),
+                    other => Err(roll_workspace::Error::Conflict(format!("its home is {other:?}, not {project}"))),
+                }
+            };
+            match tokio::runtime::Handle::try_current().map(|h| h.runtime_flavor()) {
+                Ok(tokio::runtime::RuntimeFlavor::MultiThread) => tokio::task::block_in_place(home),
+                _ => home(),
+            }
+            .map_err(|e| e.to_string())
+        }));
+    }
     // roll apps: services built and run on this host's Docker, each on its lease's holder.
     let apps_secrets = secrets::ForApps::default();
     // The products' routes in process (set once the router is built): roll secrets' links and
@@ -744,8 +768,21 @@ async fn run_with(mut args: Args) -> anyhow::Result<()> {
     auth.sessions(sessions.clone(), &accounts.config().api_url);
     // Billing asks whether an account is an admin's (roll's own, billed nothing).
     billing_orgs.set_accounts(accounts.clone());
+    // roll code emails people what their inbox says (their settings choose), through their account.
+    if let Some(c) = &code {
+        c.code.set_mailbox(std::sync::Arc::new(code::AccountsMail(accounts.clone())));
+    }
     // roll apps emails a project's owner what needs them, through their account.
+    // The workspace's live feed (docs/workspace.md, "The live feed"): its streams ask roll accounts
+    // whether a session still works, and its sequencer, pruning and sweep run on one node.
+    workspace.set_sessions(std::sync::Arc::new(workspace::FeedSessions(accounts.clone())));
+    {
+        let cluster = cluster.clone();
+        workspace.run_feed_jobs(std::sync::Arc::new(move || cluster.singleton("workspace:feed")));
+    }
     if let Some(a) = &apps {
+        let apps_weak = std::sync::Arc::downgrade(&a.apps);
+        workspace.probe(roll_workspace::Kind::Service, std::sync::Arc::new(move |s| apps_weak.upgrade().map_or(roll_workspace::Probe::Unknown, |a| a.provisioning_probe(s))));
         a.apps.set_mailbox(std::sync::Arc::new(apps::AccountsMail(accounts.clone())));
         a.apps.set_visitors(std::sync::Arc::new(apps::AccountsVisitors(accounts.clone())));
         // The SSH listener's people: their keys on their accounts.
@@ -949,6 +986,31 @@ async fn run_with(mut args: Args) -> anyhow::Result<()> {
     workspace.set_org_owners(std::sync::Arc::new(workspace::OrgOwners { code: code.as_ref().map(|c| c.code.clone()), accounts: people.accounts.clone(), packages: packages_slot.clone() }));
     if let Some(c) = &code {
         c.code.set_org_reach(std::sync::Arc::new(workspace::OrgReach { workspace: workspace.clone(), accounts: people.accounts.clone() }));
+        // A repo's import shows on every canvas it's on as it goes (docs/workspace.md,
+        // "Provisioning"): the workspace keeps it and tells the live feed.
+        let ws = workspace.clone();
+        c.code.on_provisioning(std::sync::Arc::new(move |repo, state, error| {
+            let state = match state {
+                "creating" => roll_workspace::Provisioning::Creating,
+                "ready" => roll_workspace::Provisioning::Ready,
+                _ => roll_workspace::Provisioning::Failed,
+            };
+            let go = || {
+                if let Err(e) = ws.provisioning(roll_workspace::Kind::Repo, repo, state, error) {
+                    tracing::warn!(repo, error = %e, "telling the workspace a repo's import");
+                }
+            };
+            // The workspace's database is blocking: off the runtime's worker where there is one.
+            match tokio::runtime::Handle::try_current() {
+                Ok(h) if h.runtime_flavor() == tokio::runtime::RuntimeFlavor::MultiThread => tokio::task::block_in_place(go),
+                _ => go(),
+            }
+        }));
+        // A repo left `creating` (its tell lost) is asked about by the workspace's sweep.
+        let code_weak = std::sync::Arc::downgrade(&c.code);
+        workspace.probe(roll_workspace::Kind::Repo, std::sync::Arc::new(move |r| code_weak.upgrade().map_or(roll_workspace::Probe::Unknown, |c| c.import_probe(r))));
+        // A person's profile secrets (docs/code/bots.md §7.9): their own project, made on first use.
+        c.code.set_profile_secrets(std::sync::Arc::new(secrets::ProfileFor { secrets: code_secrets.clone(), accounts: people.accounts.clone() }));
         // Sandboxes on roll's machines bill their project's namespace, else their owner's
         // (docs/billing.md), held to its plan by roll billing when it's on; a project that moved
         // into an org moves its sandboxes' machines to the org's account at once.
@@ -1040,7 +1102,19 @@ async fn run_with(mut args: Args) -> anyhow::Result<()> {
     // Its tokens are roll-access's: grants for syncs a token made, workload tokens for identities.
     // Gateways into private networks: their links follow leases on the node's cluster.
     let gateways = secrets::gateway::Gateways::new(cluster.clone(), access.clone() as std::sync::Arc<dyn roll_auth::Grants>, args.code_webhook_allow_private.unwrap_or(!auth.enforcing()));
-    let secrets = secrets::open(&args, &home, workspace.clone(), !auth.enforcing(), products_api.clone(), access.clone(), people, gateways.clone(), cluster.clone(), apps.as_ref().map_or_else(|| secrets::AppsAt::Not(cluster.clone()), |a| secrets::AppsAt::Here(a.apps.clone())))?;
+    // A Postgres project in a workspace project (its home, a canvas, a service's link) has
+    // members, and a project admin holds its owner role: the operator's SQL there never runs as
+    // the superuser (docs/members.md). Links are roll apps' to say: on this node it says; on a
+    // fleet node without it nobody here can, which counts as linked; alone, nothing links one.
+    if let Some(pg) = &postgres {
+        let (here, alone) = (apps.as_ref().map(|a| a.apps.clone()), cluster.backend_name() == "memory");
+        pg.control.set_homed(workspace::postgres_homed(workspace.clone(), move |id| match &here {
+            Some(a) => a.store.linking(apps_control::model::LinkKind::Postgres, id).ok().map(|s| !s.is_empty()),
+            None if alone => Some(false),
+            None => None,
+        }));
+    }
+    let secrets = secrets::open(&args, &home, workspace.clone(), !auth.enforcing(), products_api.clone(), access.clone(), people, gateways.clone(), cluster.clone(), apps.as_ref().map_or_else(|| secrets::AppsAt::Not(cluster.clone()), |a| secrets::AppsAt::Here(a.apps.clone())), postgres.as_ref().map(|p| secrets::pg_sql(p.control.clone())))?;
     // What canvases, homes and roll secrets' links kept of search clusters from before is put
     // right (docs/search/architecture.md, "Who sees a cluster"): the canvases first, before the
     // API listens (below), so no request acts on a home from before; then the links, which look
@@ -1124,11 +1198,11 @@ async fn run_with(mut args: Args) -> anyhow::Result<()> {
         access.on_leaked("rlq_", move |token, why| secrets.cancel_leaked_value_request(token, why));
     }
     let mut secrets_router = roll_secrets::router(secrets.clone()).layer(axum::middleware::map_request(secrets::from_roll_mcp));
-    // The home of several regions: each write's answer carries the beacon `seq` after it, so the
-    // caller's reads in a read region wait for it (docs/secrets/multi-region.md, 4.8).
+    // The home of several regions: each write's answer carries the beacon `seq` of the beat after
+    // it, so the caller's reads in a read region wait for it (docs/secrets/multi-region.md, 4.8).
     if regions.as_ref().is_some_and(|r| r.is_home()) {
         let s = secrets.clone();
-        secrets_router = roll_region::stamp(secrets_router, std::sync::Arc::new(move || s.beacon_beat().map_err(|e| e.to_string())), roll_secrets::region::writes);
+        secrets_router = roll_region::stamp(secrets_router, std::sync::Arc::new(move || s.beacon().map_err(|e| e.to_string())), roll_secrets::region::writes);
     }
     router = router.merge(secrets_router).merge(gateways.router());
     // The home of several regions: its beacon, beaten once a second on one node, asked by the
@@ -1186,6 +1260,11 @@ async fn run_with(mut args: Args) -> anyhow::Result<()> {
         let hooks = e.clone();
         access.on_leaked("rlb_", move |secret, _why| hooks.revoke_leaked_hook(secret));
         access.on_leaked("rpb_", move |secret, _why| e.revoke_leaked_bypass(secret));
+    }
+    // What previews writes into roll code for a grant (a bot asked, a note's work item) is the
+    // gate's to decide, as that grant's own request to roll code would be.
+    if let Some(e) = &previews_engine {
+        let _ = e.gate.set(std::sync::Arc::new(access::PreviewsGate(access.clone())));
     }
     // The audit log streamed to SIEMs (it needs ROLL_SECRET_KEY to keep each sink's secret).
     access::sinks(&access, args.deployment_key(), cluster.clone());

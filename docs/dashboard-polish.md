@@ -3030,6 +3030,58 @@ The twenty-second review (of #2723-#2724, and a pass over repo browsing) found, 
   `components/bots/app-ui.tsx`, which brought all 9 KiB of that module onto the pull request page.
   990 → 981 KiB of its 990.
 
+## Email for the inbox (#2981)
+
+- What writes a person's inbox row queues their mail in the same write (`mail.rs`), as their
+  setting chooses: participating until they choose (mentions, review requests, assignments,
+  replies, their pull requests' outcomes), all (subscriptions and releases too) or off. One mail a
+  pull request, issue or release a minute; one node sends, claiming each row first, and only while
+  the person still reads the repo; to their own account's address only (rolld's `AccountsMail`,
+  roll-accounts' `mail_user`). Every mail has a one-click unsubscribe link (RFC 8058) signed for
+  its person.
+- `GET|PUT /v1/code/me/email`; the inbox's bar has an Email menu beside the filter (hidden where no
+  mail goes out).
+
+## Closing keywords (#2986)
+
+- A pull request whose title or body says it closes, fixes or resolves an issue (`#12`, or
+  `owner/repo#12`; words in code don't count) is linked to it from its write on (`closes.rs`,
+  `change_closes`, in the same write as its words): the issue lists it. Landing it closes the
+  issue as done; another repo's only while whoever landed it (else who opened it) writes that repo
+  then.
+
+## Squash and land (#2994)
+
+- A pull request lands as one commit when asked (`method: "squash"` on Land, Add to queue or
+  auto-land; the pull request keeps it as `land_method`): `Store::squash` makes one changeset on its
+  base with its head's files at every path its commits touched, `<title> (#n)` and its description
+  the message, made once a head (`change_squash`) so the queue lands what it tested; the lander
+  rebases it like any change. The page has a Squash toggle beside Land ("Squash and land").
+
+## The thirty-eighth review's fixes: closing keywords, squash, email (#3000)
+
+- An issue lists only its own repo's changes (a private repo's change that said `fixes pub/oss#3`
+  showed its title there). Another repo's issue closes only while both whoever wrote the words
+  (`change_closes.by_id`) and whoever landed it write that repo; words in an HTML comment don't
+  count; only the description counts (GitHub's); `préfixes` isn't `fixes`. A landing whose issues
+  can't be closed still answers that it landed.
+- Auto-land squashes when asked (it landed the commits as they were), and goes off saying why when
+  it can't. A branch that merged main squashes (its merge base is on the merge's other side: the
+  walk stops at the base's line); a squash is made again when its title or description changes;
+  one that changes nothing is a 409; the other commits' authors are `Co-authored-by` trailers.
+- The unsubscribe page's button works signed in (a Public rule at rolld's gate, as apps' and
+  previews'). One mail that can't be read no longer holds the rest; a setting lowered since a mail
+  was queued holds it back.
+
+## Pull request assignees (#3008)
+
+- A pull request has an assignee (GitHub's): `PATCH {assignee}` gives it to someone who reads the
+  repo (or null), a writer's only and never a bot's; someone else's assignment reaches theirs as an
+  `assigned` inbox row, and the timeline says `assigned`/`unassigned`. The list takes `assignee=`
+  (`@me`, `none`; the search box's `assignee:`, `no:assignee`), as does `list_changes`, and
+  `update_change` takes `assignee`. The page's sidebar has an Assignee part (the issue page's person
+  picker, "Assign to me").
+
 ## Next
 
 Ranked by what a person notices first. The top item is in progress.
@@ -3037,10 +3089,9 @@ Ranked by what a person notices first. The top item is in progress.
 1. **What a GitHub or GitLab user misses first** (the thirty-sixth review, ranked):
    - Pull request list: sort (recently updated, most commented); the filters are done.
    - Issue list: sort (newest, recently updated); the filters are done.
-   - Email for notifications, with preferences.
-   - A merge method per pull request or repo (squash, rebase, merge commit): the lander.
-   - Closing keywords ("Fixes #12", across repos).
-   - Assignees on pull requests; milestones; labels with colours from a repo catalogue.
+   - A merge method per repo (which methods a repo allows, and its default); a merge commit (the
+     lander fast-forwards merges only).
+   - Milestones; labels with colours from a repo catalogue.
    - Revert a landed pull request from its page; watch a repo; per-repo collaborators.
    - Resolve conflicts in the browser; a pull request's commits one by one; saved replies.
 2. **What people miss in repo browsing** (the twenty-second review's pass against GitHub and

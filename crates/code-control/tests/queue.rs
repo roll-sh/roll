@@ -231,6 +231,12 @@ async fn batches_land_together_in_fifo_order() {
         let c = change(&a, &format!("change {i}"), json!({ format!("f/{i}"): { "content": format!("{i}\n") } })).await;
         let v = match i {
             4 => a.code.enqueue(&repo, &a.code.change_or_404(&id(&c)).unwrap(), code_control::model::Lane::Normal, &ada).await.unwrap(),
+            // Squashed: the batch tests and lands its one commit.
+            2 => {
+                let (s, v) = a.req("POST", &format!("/v1/code/changes/{}/enqueue", id(&c)), Some(json!({ "lane": "normal", "method": "squash" })), None).await;
+                assert_eq!(s, StatusCode::ACCEPTED, "{v}");
+                v
+            }
             _ => enqueue(&a, &c, "normal").await,
         };
         assert_eq!(v["position"], i + 1);
@@ -252,7 +258,8 @@ async fn batches_land_together_in_fifo_order() {
     // One batch: one test.
     assert_eq!(runner.plans.load(Ordering::SeqCst), 1);
     let log = main_log(&a).await;
-    assert_eq!(&log[1..], ["change 0", "change 1", "change 2", "change 3", "change 4"]);
+    let squashed = format!("change 2 (#{})", a.ok("GET", &format!("/v1/code/changes/{}", ids[2]), None).await["number"]);
+    assert_eq!(&log[1..], ["change 0", "change 1", squashed.as_str(), "change 3", "change 4"]);
     for (i, id) in ids.iter().enumerate() {
         let c = a.wait_change(id, "landed").await;
         assert_eq!(c["queue"]["state"], "landed");
@@ -620,6 +627,7 @@ async fn blockers_keep_changes_out_of_the_queue() {
             rehearsal: None,
             screenshot_url: None,
             expires_at: None,
+            with: Vec::new(),
             earlier: Vec::new(),
             browser_checks: Vec::new(),
             browser_checks_rule: None,
@@ -1640,7 +1648,7 @@ async fn blockers_that_appear_while_waiting_eject_at_the_gate() {
     let gone_entry = a.ok("GET", &format!("/v1/code/changes/{}", cs[0]), None).await["queue"]["id"].clone();
     a.code.db.sql().execute("DELETE FROM changes WHERE id = ?", [&cs[0]]).unwrap();
     a.ok("POST", &format!("/v1/code/changes/{}/checks", cs[1]), Some(json!({ "name": "ci", "status": "failure" }))).await;
-    a.code.db.update_change_meta(&cs[2], None, None, Some(true), None).unwrap();
+    a.code.db.update_change_meta(&cs[2], None, None, Some(true), None, None).unwrap();
     a.code.db.set_change_state(&cs[3], code_control::model::ChangeState::Closed, None, None).unwrap();
     a.code.start_queues().unwrap();
     a.wait_change(&cs[4], "landed").await;
