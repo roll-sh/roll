@@ -916,6 +916,7 @@ async fn a_bots_turn_starts_agents_that_end_with_it() {
         thread: None,
         branch: if lead { String::new() } else { "bot/rev/a1b2c3".into() },
         mcp: BotMcp { name: "roll".into(), url: "http://127.0.0.1:1/v1/code/mcp".into(), headers: Default::default() },
+        more_mcp: Vec::new(),
         isolated: true,
         pool: None,
         gateway: None,

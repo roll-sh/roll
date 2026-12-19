@@ -32,6 +32,7 @@ mod nosql;
 mod intercept;
 mod previews;
 mod packages;
+mod platform;
 mod products;
 mod queues;
 mod storage;
@@ -989,6 +990,8 @@ async fn run_with(mut args: Args) -> anyhow::Result<()> {
     accounts.set_directory(std::sync::Arc::new(workspace::Directory(workspace.clone())));
     // roll apps binds a reference kept before makers were as the person who set it.
     apps_secrets.set_people(accounts.clone(), access.clone());
+    // roll code bots' turns act as their people (crate::platform).
+    let platform_accounts = accounts.clone();
     let people = secrets::People { accounts, code: code.as_ref().map(|c| c.code.clone()), search: search.as_ref().map(|s| s.control.clone()), workspace: std::sync::Arc::downgrade(&workspace) };
     workspace.set_owners(std::sync::Arc::new(people.clone()));
     // Orgs (docs/orgs.md): each has a roll code owner of its name, and roll code reads what a
@@ -1355,6 +1358,7 @@ async fn run_with(mut args: Args) -> anyhow::Result<()> {
             tokio::runtime::Handle::current().block_on(g.person_offboarded(user))
         }));
     }
+    let platform_products = mcp_products.clone();
     let mcp_config = roll_mcp::Config { api_url: access::api_url(&args), web_url: args.web_url.clone(), locked: auth.enforcing(), products: mcp_products, access: Some(access.clone()), inspector: access::mcp_inspector(), gateway };
     let gated = auth.layer(router.clone());
     // roll secrets' links act through the gate as whoever asked (a Postgres link's rotation
@@ -1367,6 +1371,9 @@ async fn run_with(mut args: Args) -> anyhow::Result<()> {
         c.code.set_grant_reach(std::sync::Arc::new(access::CodeReach(access.clone())));
         // Its own MCP server's flow guard decides by roll-access's policy and catalogue.
         c.code.set_flow_policy(std::sync::Arc::new(access::CodeFlow(access.clone())));
+        // Bots' turns reach roll's platform with a grant of their own (docs/code/bots.md §5.14).
+        c.code.set_platform(std::sync::Arc::new(platform::BotPlatform { access: access.clone(), accounts: platform_accounts.clone(), workspace: workspace.clone(), products: platform_products, apps: apps.as_ref().map(|a| a.apps.clone()) }));
+        access.set_grant_events(std::sync::Arc::new(platform::BotGrantEvents(std::sync::Arc::downgrade(&c.code))));
         // Automations (bots' turns among them) start only now: a held turn read before the orgs
         // were plugged in saw its asker reach nothing and was refused.
         c.code.release_automations();

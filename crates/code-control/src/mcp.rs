@@ -135,6 +135,8 @@ impl Mcp {
     /// marks whose hour ended, and tool calls' audit rows past [`AUDIT_DAYS`].
     fn prune(&self, now: i64) -> crate::Result<()> {
         crate::mcp_flow::prune(&self.code)?;
+        // Bots' turns' platform grants whose turn ended without retiring them (docs/code/bots.md §5.14).
+        crate::bots::platform::sweep(&self.code);
         let sql = self.code.db.sql();
         sql.execute("DELETE FROM bot_audit WHERE action = 'mcp.call' AND at < ?", [now - AUDIT_DAYS * 86_400])?;
         sql.execute("DELETE FROM mcp_sessions WHERE last_seen <= ?", [now - SESSION_IDLE_S])?;
