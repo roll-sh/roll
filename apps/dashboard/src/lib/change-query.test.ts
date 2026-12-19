@@ -42,4 +42,14 @@ describe("issue searches", () => {
     // Signed out, @me is nobody.
     expect(workMatches(item({ assignee: { name: "bo" } }), parseWorkQuery("assignee:@me"), null)).toBe(false);
   });
+
+  it("reads a milestone by its number, none or any, and matches on it", () => {
+    expect(parseWorkQuery("milestone:#3 login")).toEqual({ q: "login", milestone: "3" });
+    expect(parseChangeQuery("no:milestone")).toEqual({ milestone: "none" });
+    // A milestone's title isn't something the lists take: it stays words.
+    expect(parseWorkQuery("milestone:v1")).toEqual({ q: "milestone:v1" });
+    expect(workMatches(item({ milestone: { number: 3 } }), parseWorkQuery("milestone:3"), null)).toBe(true);
+    expect(workMatches(item({ milestone: { number: 3 } }), parseWorkQuery("no:milestone"), null)).toBe(false);
+    expect(workMatches(item(), parseWorkQuery("milestone:*"), null)).toBe(false);
+  });
 });

@@ -8,7 +8,7 @@
 //! People are named by their roll code owner (`own_…`) in these tables, as everywhere in roll
 //! code, and by that owner's name in the API.
 
-mod access;
+pub(crate) mod access;
 pub(crate) mod api;
 pub(crate) mod authority;
 pub(crate) mod comments;
@@ -375,7 +375,8 @@ pub(crate) const COLUMNS: &[(&str, &str, &str)] = &[
     ("bot_schedules", "seen_head", "TEXT"),
     // The lead a bot reports to (§5.11): a bot of the same owner that leads, or none.
     ("bots", "reports_to", "TEXT"),
-    // Older bots used explicit grants, including deliberately empty lists. Keep them selected.
+    // Selected repositories (0) or Full access (1). Bots nobody narrowed took Full access
+    // (`access::full_by_default`).
     ("bots", "full_access", "INTEGER NOT NULL DEFAULT 0"),
     // What a goal's person was last told of each issue (§5.11): `{work_id: "done" | "stuck"}`.
     ("bot_goals", "told", "TEXT NOT NULL DEFAULT '{}'"),
@@ -593,10 +594,10 @@ impl Code {
             }
         };
         let owner_user = bot.owner_user.clone();
-        let principal_caller = principal.as_deref().map(|p| self.person_caller(p)).transpose()?.flatten();
+        let principal_caller = principal.as_deref().map(|p| self.bot_person(p)).transpose()?.flatten();
         let person_caller = match (&owner_user, &principal) {
             (Some(u), Some(p)) if u == p => principal_caller.clone(),
-            (Some(u), _) => Some(self.person_caller(u)?.ok_or_else(bot_deleted)?),
+            (Some(u), _) => Some(self.bot_person(u)?.ok_or_else(bot_deleted)?),
             (None, _) => None,
         };
         // The operator (`roll`, an open daemon's caller) has every right: nothing to cap by.
@@ -629,11 +630,21 @@ impl Code {
     /// A person as a caller of their own (`own_…`, a user owner), with what they reach of their
     /// orgs now: `None` when there's no such person.
     pub(crate) fn person_caller(&self, owner_id: &str) -> Result<Option<Caller>> {
+        self.person_with(owner_id, Self::orgs_of_owner)
+    }
+
+    /// [`Code::person_caller`] as a bot's rights cap it (§4.1): roll's admin also owns roll's own
+    /// orgs ([`Code::bot_orgs_of_owner`]). Only a bot's repo access reads it.
+    pub(crate) fn bot_person(&self, owner_id: &str) -> Result<Option<Caller>> {
+        self.person_with(owner_id, Self::bot_orgs_of_owner)
+    }
+
+    fn person_with(&self, owner_id: &str, orgs_of: fn(&Self, &str) -> Result<crate::Orgs>) -> Result<Option<Caller>> {
         let Some(o) = self.db.owner_by_id(owner_id)? else { return Ok(None) };
         if o.kind != OwnerKind::User {
             return Ok(None);
         }
-        let orgs = self.orgs_of_owner(&o.id)?;
+        let orgs = orgs_of(self, &o.id)?;
         Ok(Some(Caller::Owner { id: o.id, name: o.name, token: crate::SESSION_TOKEN_NAME.into(), orgs, bot: None }))
     }
 

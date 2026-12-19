@@ -2580,6 +2580,59 @@ async fn a_project_admins_gateway_token_opens_its_link_through_the_gate() {
     assert!(matches!(after, 401 | 403), "a disabled person's gateway token still opens its link: {after}");
 }
 
+/// Health's `code` check for a person (docs/secrets.md, "Keys no code reads"): with her own private
+/// repository on her project's canvas, her session runs it, and so does a token of hers that reads
+/// roll code (as roll code and the gate would let either read the repository, never her session's
+/// rules, which hold nothing for roll code). With a private repository she can't read placed there
+/// too, both get the 403 that names no repository.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_member_checks_the_code_of_her_own_repository_on_her_canvas() {
+    const DASHBOARD: &str = "https://roll.sh";
+    let home = Arc::new(tempfile::tempdir().unwrap());
+    let outbox = home.path().join("outbox");
+    let r = Rolld::start_in(home, "code,search", false, &[("ROLL_ACCOUNTS_OUTBOX", outbox.to_str().unwrap()), ("ROLL_DASHBOARD_ORIGIN", DASHBOARD)], "/v1/info").await;
+    let cookie = sign_in(&r, &outbox).await;
+    let session = r.http.get(format!("{}/v1/accounts/session", r.api)).header("cookie", &cookie).send().await.unwrap().json::<Value>().await.unwrap();
+    let csrf = session["csrf"].as_str().unwrap().to_string();
+    let as_ada = |method: reqwest::Method, path: &str, body: Option<Value>| {
+        let mut req = r.http.request(method, format!("{}{path}", r.api)).header("cookie", &cookie).header("origin", DASHBOARD).header("x-roll-csrf", &csrf);
+        if let Some(b) = body {
+            req = req.json(&b);
+        }
+        async move {
+            let a = req.send().await.unwrap();
+            (a.status().as_u16(), a.json::<Value>().await.unwrap_or_default())
+        }
+    };
+    let (_, project) = as_ada(reqwest::Method::POST, "/v1/workspace/projects", Some(json!({ "name": "site" }))).await;
+    let project = project["id"].as_str().expect("her project").to_string();
+    r.post("/v1/code/repos", json!({ "owner": "ada", "name": "site", "visibility": "private" })).await;
+    r.call(reqwest::Method::PUT, &format!("/v1/workspace/projects/{project}/resources/repo/ada%2Fsite"), Some(json!({ "x": 0, "y": 0 }))).await;
+    let rules = json!([{ "product": "secrets", "resources": [{ "project": project }], "actions": { "read": "allow" } }, { "product": "code", "resources": "*", "actions": { "read": "allow" } }]);
+    let (status, made) = as_ada(reqwest::Method::POST, "/v1/access/tokens", Some(json!({ "name": "health", "rules": rules }))).await;
+    assert!(status < 300, "{status} {made}");
+    let token = made["token"].as_str().expect("her token").to_string();
+    let health = format!("/v1/secrets/projects/{project}/health?code=true");
+    let by_token = || {
+        let req = r.http.get(format!("{}{health}", r.api)).bearer_auth(&token);
+        async move {
+            let a = req.send().await.unwrap();
+            (a.status().as_u16(), a.json::<Value>().await.unwrap_or_default())
+        }
+    };
+    let (status, body) = as_ada(reqwest::Method::GET, &health, None).await;
+    assert_eq!(status, 200, "her session: {body}");
+    let (status, body) = by_token().await;
+    assert_eq!(status, 200, "her token: {body}");
+
+    r.post("/v1/code/owners", json!({ "name": "acme", "kind": "org" })).await;
+    r.post("/v1/code/repos", json!({ "owner": "acme", "name": "vault", "visibility": "private" })).await;
+    r.call(reqwest::Method::PUT, &format!("/v1/workspace/projects/{project}/resources/repo/acme%2Fvault"), Some(json!({ "x": 0, "y": 0 }))).await;
+    for (who, (status, body)) in [("session", as_ada(reqwest::Method::GET, &health, None).await), ("token", by_token().await)] {
+        assert!(status == 403 && body.to_string().contains("can't read one of them") && !body.to_string().contains("vault"), "her {who}: {status} {body}");
+    }
+}
+
 /// A machine with no platform identity (docs/secrets.md, "On a VM"): a bootstrap token, exchanged
 /// once, becomes a machine credential that logs in and reads a folder; replaced at half its life,
 /// the new one works and the old one stops. A bootstrap token exchanged a second time is a 401 and

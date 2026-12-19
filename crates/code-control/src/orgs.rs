@@ -61,6 +61,13 @@ pub trait OrgReach: Send + Sync {
         Ok(Orgs::default())
     }
 
+    /// [`OrgReach::orgs_of_owner`] for a bot's person cap only (docs/code/bots.md §4.1): roll's
+    /// admin there also owns roll's own orgs, which their session reaches only as the operator.
+    /// Nothing else reads it: every other later act of a person's keeps their memberships alone.
+    fn bot_orgs_of_owner(&self, code_owner: &str) -> std::result::Result<Orgs, String> {
+        self.orgs_of_owner(code_owner)
+    }
+
     /// The orgs the person whose roll code owner is `code_owner` (`own_…`) shows on their profile:
     /// the memberships they made public (docs/orgs.md). Asked on every profile read.
     fn public_orgs(&self, _code_owner: &str) -> std::result::Result<Vec<PublicOrg>, String> {
@@ -143,6 +150,14 @@ impl Code {
         match self.org_reach.get() {
             None => Ok(Orgs::default()),
             Some(r) => r.orgs_of_owner(owner_id).map_err(|e| Error::Unavailable(format!("reading orgs: {e}"))),
+        }
+    }
+
+    /// [`Code::orgs_of_owner`] for a bot's person cap ([`OrgReach::bot_orgs_of_owner`]), now.
+    pub(crate) fn bot_orgs_of_owner(&self, owner_id: &str) -> Result<Orgs> {
+        match self.org_reach.get() {
+            None => Ok(Orgs::default()),
+            Some(r) => r.bot_orgs_of_owner(owner_id).map_err(|e| Error::Unavailable(format!("reading orgs: {e}"))),
         }
     }
 

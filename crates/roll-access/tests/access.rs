@@ -6506,8 +6506,9 @@ async fn a_rotated_key_reseals_what_access_keeps_under_the_new_key() {
     assert!(mine.get("reseal").is_none(), "{mine}");
 }
 
-/// The home as a read region reaches it in these tests: its router in process.
-struct HomeLink(Router, std::sync::atomic::AtomicUsize);
+/// The home as a read region reaches it in these tests: its router in process, and its beacon's
+/// `seq` (at least 1).
+struct HomeLink(Router, std::sync::atomic::AtomicUsize, Arc<std::sync::atomic::AtomicU64>);
 
 #[async_trait::async_trait]
 impl roll_region::Home for HomeLink {
@@ -6518,8 +6519,31 @@ impl roll_region::Home for HomeLink {
     }
 
     async fn beacon(&self, _: &[roll_region::spool::Mark]) -> Result<roll_region::Beacon, String> {
-        Ok(roll_region::Beacon { seq: 1, merged: None })
+        Ok(roll_region::Beacon { seq: self.2.load(std::sync::atomic::Ordering::SeqCst).max(1), merged: None })
     }
+}
+
+/// A read region's replica of the home's access database, as of now (SQLite's backup; on Postgres
+/// the home's schema read-only, a replica that never lags).
+fn access_replica(dir: &std::path::Path) -> code_sql::Db {
+    match std::env::var(code_sql::TEST_DATABASE_ENV).ok().filter(|u| !u.trim().is_empty()) {
+        Some(url) => code_sql::Db::connect_read_only(url.trim(), std::fs::read_to_string(dir.join("access.db.pg-schema")).unwrap().trim(), code_sql::PgOptions { max_connections: 4, ..Default::default() }).unwrap(),
+        None => {
+            replicate_access(dir);
+            code_sql::Db::open_sqlite_read_only(&dir.join("replica.db"), code_sql::SqliteOptions::default()).unwrap()
+        }
+    }
+}
+
+/// The replica catches up with the home (SQLite; on Postgres it always has).
+fn replicate_access(dir: &std::path::Path) {
+    if std::env::var(code_sql::TEST_DATABASE_ENV).is_ok_and(|u| !u.trim().is_empty()) {
+        return;
+    }
+    let from = rusqlite::Connection::open(dir.join("access.db")).unwrap();
+    let mut to = rusqlite::Connection::open(dir.join("replica.db")).unwrap();
+    to.busy_timeout(std::time::Duration::from_secs(5)).unwrap();
+    rusqlite::backup::Backup::new(&from, &mut to).unwrap().run_to_completion(1024, std::time::Duration::ZERO, None).unwrap();
 }
 
 /// A read region's gate (docs/secrets/multi-region.md): a request it can't decide without a write
@@ -6535,16 +6559,7 @@ async fn a_read_region_sends_a_decoys_use_home_where_its_told() {
     // The region: a replica of the home's database (SQLite's backup; on Postgres the home's schema
     // read-only), its own gate, and a spool.
     let dir = d._dir.path();
-    let replica = match std::env::var(code_sql::TEST_DATABASE_ENV).ok().filter(|u| !u.trim().is_empty()) {
-        Some(url) => code_sql::Db::connect_read_only(url.trim(), std::fs::read_to_string(dir.join("access.db.pg-schema")).unwrap().trim(), code_sql::PgOptions { max_connections: 4, ..Default::default() }).unwrap(),
-        None => {
-            let from = rusqlite::Connection::open(dir.join("access.db")).unwrap();
-            let mut to = rusqlite::Connection::open(dir.join("replica.db")).unwrap();
-            rusqlite::backup::Backup::new(&from, &mut to).unwrap().run_to_completion(1024, std::time::Duration::ZERO, None).unwrap();
-            drop(to);
-            code_sql::Db::open_sqlite_read_only(&dir.join("replica.db"), code_sql::SqliteOptions::default()).unwrap()
-        }
-    };
+    let replica = access_replica(dir);
     let region_access = Access::with_db(replica, Config { locked: true, ..Config::default() }, Resolvers::default()).unwrap();
     assert!(region_access.store.db_for_tests().is_read_only());
     let spool: Arc<dyn roll_region::spool::Store> = Arc::new(roll_region::spool::Dir::new(dir.join("spool")).unwrap());
@@ -6554,7 +6569,7 @@ async fn a_read_region_sends_a_decoys_use_home_where_its_told() {
     let gate = roll_auth::Gate::with_sessions(Some(roll_auth::AdminToken::new(OPERATOR).unwrap()), rules, d.people.clone(), roll_auth::Origins::Local, "http://localhost:3000");
     gate.set_authorizer(Arc::new(roll_access::evaluate::Evaluator(region_access.clone())));
     let local = Router::new().route("/v1/workspace/projects", axum::routing::get(|| async { "answered in the region" })).layer(axum::middleware::from_fn_with_state(gate, roll_auth::check));
-    let link = Arc::new(HomeLink(d.router.clone(), Default::default()));
+    let link = Arc::new(HomeLink(d.router.clone(), Default::default(), Default::default()));
     let region = Arc::new(roll_region::Region::new("us-west-2", link.clone(), Arc::new(|| Ok(1))));
     region.poll().await;
     let app = roll_region::layer(local, region, |_, _| roll_region::Served::Local);
@@ -6583,6 +6598,114 @@ async fn a_read_region_sends_a_decoys_use_home_where_its_told() {
     assert!(told.iter().any(|t| t.starts_with("usr_root: A decoy token was used")), "{told:?}");
     let log = d.audit_until("/v1/access/audit?limit=50", |log| log.as_array().is_some_and(|l| l.iter().any(|e| e["source"] == "decoy" && e["grant_id"] == id.as_str()))).await;
     assert!(log.as_array().unwrap().iter().any(|e| e["source"] == "decoy" && e["grant_id"] == id.as_str()), "{log}");
+}
+
+/// Sessions as a read region's replica has them: none of a sign-in it hasn't replayed yet.
+struct ReplicaSessions(Arc<People>, std::sync::atomic::AtomicBool);
+
+impl roll_auth::Sessions for ReplicaSessions {
+    fn cookie(&self) -> &str {
+        roll_auth::Sessions::cookie(&*self.0)
+    }
+    fn resolve<'a>(&'a self, token: &'a str) -> roll_auth::BoxFuture<'a, Result<Option<roll_auth::Session>, String>> {
+        if !self.1.load(std::sync::atomic::Ordering::SeqCst) {
+            return Box::pin(async { Ok(None) });
+        }
+        roll_auth::Sessions::resolve(&*self.0, token)
+    }
+    fn person<'a>(&'a self, user: &'a str) -> roll_auth::BoxFuture<'a, Result<Option<roll_auth::SignedIn>, String>> {
+        roll_auth::Sessions::person(&*self.0, user)
+    }
+    fn replica(&self) -> bool {
+        true
+    }
+}
+
+/// Read-your-writes for writes outside roll secrets (docs/secrets/multi-region.md, 4.8): a token
+/// made at the home carries the `seq` of the beat after it, and used at once in a read region whose
+/// replica lags it's answered as the home would, never a 401: with that `seq`, from the replica
+/// once it has the token; without it, at the home, where an unknown token or session cookie goes.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_token_made_at_the_home_works_at_once_in_a_lagging_read_region() {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    let d = Daemon::new(50);
+    let dir = d._dir.path().to_path_buf();
+    // The home's beacon and the replica's, at beat 1 with nothing made yet.
+    let (home_seq, replica_seq) = (Arc::new(AtomicU64::new(1)), Arc::new(AtomicU64::new(1)));
+    let region_access = Access::with_db(access_replica(&dir), Config { locked: true, ..Config::default() }, Resolvers::default()).unwrap();
+    let spool: Arc<dyn roll_region::spool::Store> = Arc::new(roll_region::spool::Dir::new(dir.join("spool")).unwrap());
+    let keys = roll_region::spool::SpoolKeys::derive(&roll_keyring::DeploymentKeys::new(CHAIN_KEY.to_string().into(), None, None).unwrap());
+    region_access.store.set_spool(Arc::new(roll_region::spool::Writer::start(spool, keys, roll_access::spool::SPOOL_PRODUCT, "us-west-2", "n1").unwrap()));
+    // The home as rolld serves it with regions: a write's answer carries the next beat's seq.
+    let h = home_seq.clone();
+    let stamps: roll_region::Stamps = |m, _| if *m == Method::GET { roll_region::Stamp::Skip } else { roll_region::Stamp::Write };
+    let home = roll_region::stamp(d.router.clone(), Arc::new(move || Ok(h.load(Ordering::SeqCst))), stamps);
+    let made = |name: &str| {
+        let req = Request::post("/v1/access/tokens").header("authorization", format!("Bearer {OPERATOR}")).header("content-type", "application/json");
+        let body = json!({ "name": name, "rules": [{ "product": "workspace", "resources": "*", "actions": { "read": "allow" } }] });
+        let (home, req) = (home.clone(), req.body(Body::from(body.to_string())).unwrap());
+        async move {
+            let r = home.oneshot(req).await.unwrap();
+            let (status, seq) = (r.status(), r.headers().get("x-roll-seq").map(|v| v.to_str().unwrap().to_string()));
+            let v: Value = serde_json::from_slice(&r.into_body().collect().await.unwrap().to_bytes()).unwrap();
+            assert_eq!(status, StatusCode::CREATED, "{v}");
+            (v["token"].as_str().unwrap().to_string(), seq.expect("the write's seq"))
+        }
+    };
+    let (token, seq) = made("ci deploys").await;
+    assert_eq!(seq, "2", "the beat after the write");
+    // The region: its gate on the replica, a route it answers itself.
+    let rules = vec![roll_auth::Rule { route: "/v1/workspace", access: roll_auth::Access::User("a user's own projects") }];
+    let sessions = Arc::new(ReplicaSessions(d.people.clone(), Default::default()));
+    let gate = roll_auth::Gate::with_sessions(Some(roll_auth::AdminToken::new(OPERATOR).unwrap()), rules, sessions.clone(), roll_auth::Origins::Local, "http://localhost:3000");
+    gate.set_authorizer(Arc::new(roll_access::evaluate::Evaluator(region_access.clone())));
+    // JSON, as a product's list is: a person's answer is filtered to what they read.
+    let local = Router::new().route("/v1/workspace/projects", axum::routing::get(|| async { axum::Json(json!([])) })).layer(axum::middleware::from_fn_with_state(gate, roll_auth::check));
+    let link = Arc::new(HomeLink(home.clone(), Default::default(), home_seq.clone()));
+    let r = replica_seq.clone();
+    let region = Arc::new(roll_region::Region::new("us-west-2", link.clone(), Arc::new(move || Ok(r.load(Ordering::SeqCst)))));
+    region.poll().await;
+    let app = roll_region::layer(local, region.clone(), |_, _| roll_region::Served::Local);
+    let get = |headers: Vec<(&'static str, String)>| {
+        let mut req = Request::get("/v1/workspace/projects");
+        for (k, v) in headers {
+            req = req.header(k, v);
+        }
+        let (app, req) = (app.clone(), req.body(Body::empty()).unwrap());
+        async move {
+            let r = app.oneshot(req).await.unwrap();
+            let (status, region) = (r.status(), r.headers().get("x-roll-region").is_some());
+            (status, region, String::from_utf8_lossy(&r.into_body().collect().await.unwrap().to_bytes()).into_owned())
+        }
+    };
+    let forwarded = || link.1.load(Ordering::SeqCst);
+    // With its seq: the region waits for its replica, which replays the token (and the beat after
+    // it) a moment later, and answers itself.
+    let (h, r, at) = (home_seq.clone(), replica_seq.clone(), dir.clone());
+    let catch_up = tokio::spawn(async move {
+        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+        h.store(2, Ordering::SeqCst);
+        tokio::task::spawn_blocking(move || replicate_access(&at)).await.unwrap();
+        r.store(2, Ordering::SeqCst);
+    });
+    let answer = get(vec![("authorization", format!("Bearer {token}")), ("x-roll-min-seq", seq)]).await;
+    catch_up.await.unwrap();
+    assert_eq!((answer.0, answer.1, answer.2.as_str(), forwarded()), (StatusCode::OK, true, "[]", 0), "from the replica, once it had the token");
+    // Without it, a token the replica doesn't have yet goes home, which knows it: a 200, never a
+    // 401 (on Postgres the replica is the home's own schema, never behind).
+    let frozen = std::env::var(code_sql::TEST_DATABASE_ENV).map_or(true, |u| u.trim().is_empty());
+    let (newer, _) = made("ci deploys, again").await;
+    let (status, local, body) = get(vec![("authorization", format!("Bearer {newer}"))]).await;
+    let sent = usize::from(frozen);
+    assert_eq!((status, local, forwarded()), (StatusCode::OK, !frozen, sent), "{body}");
+    // So does a session cookie the replica doesn't know yet (a sign-in a moment ago).
+    d.people.add("usr_ada", "ada");
+    let (status, local, body) = get(vec![("cookie", "roll_session=rls_usr_ada".to_string())]).await;
+    assert_eq!((status, local, forwarded()), (StatusCode::OK, false, sent + 1), "the home's answer: {body}");
+    // Once it has replayed the sign-in, the region decides it itself.
+    sessions.1.store(true, Ordering::SeqCst);
+    let (status, local, body) = get(vec![("cookie", "roll_session=rls_usr_ada".to_string())]).await;
+    assert_eq!((status, local, forwarded()), (StatusCode::OK, true, sent + 1), "{body}");
 }
 
 /// A read region's gate rows (docs/secrets/multi-region.md, 4.4): spooled there, merged at the home

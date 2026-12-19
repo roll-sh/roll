@@ -868,6 +868,8 @@ impl Db {
         // A turn's memory is its repo's, and fenced until an admin confirms it (bots.md §7.8):
         // what turns wrote before that is untrusted.
         sql.migrate("bot_memory_turns_fenced", crate::bots::memory::fence_old_turns)?;
+        // A bot works without a grant (bots.md §4.1): bots nobody narrowed take Full access.
+        sql.migrate("bots_full_access_by_default", crate::bots::access::full_by_default)?;
         sql.migrate("agent_tokens_need_a_bot", |c| {
             c.execute("DELETE FROM owner_tokens WHERE name LIKE 'agent:%' AND bot_id IS NULL", ())?;
             Ok(())

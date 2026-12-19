@@ -1359,8 +1359,21 @@ impl Apps {
         source.check_for(self.roll_registry_host().as_deref())?;
         if let Source::Git { url, .. } = source {
             git_source::check_url(url, self.cfg.allow_private).map_err(Error::BadRequest)?;
+            // roll code's own repository by its Git URL: a second way to deploy it, without roll's
+            // checks and unseen by roll MCP's flow guard (`Store::deploys_publicly` reads
+            // `source.repo`; review 35, finding 2). `source.repo` is the way.
+            if self.is_own_host(url) {
+                return Err(Error::BadRequest("source.url is a repository on roll code here: use source.repo (\"owner/name\"), which deploys each landing and runs the repo's checks".into()));
+            }
         }
         Ok(())
+    }
+
+    /// Whether a URL's host is this roll's own (its API's or its dashboard's public address).
+    fn is_own_host(&self, url: &str) -> bool {
+        let host = |u: &str| url::Url::parse(u).ok().and_then(|u| u.host_str().map(str::to_ascii_lowercase));
+        let Some(h) = host(url) else { return false };
+        [&self.cfg.api_url, &self.cfg.web_url].into_iter().flatten().any(|own| host(own).as_deref() == Some(h.as_str()))
     }
 
     /// `who`: whoever asks, and whether they may deploy production in the project (`deploys`),
@@ -5445,22 +5458,14 @@ impl Apps {
 
     /// Whether a data copy into `env` (or its cutover) writes into production's database, so it
     /// asks [`Self::check_production_code`] (review 34, finding 1): production's own, and any other
-    /// environment without data of its own (`data: "branch"`) on a service that has a production,
-    /// because its copy's target is the linked resource itself, which production uses. A preview
-    /// (ephemeral) is never a copy's target. The one predicate for it; #2967's `env_protected`
-    /// (members' rules) and this should call one another once both are on main.
+    /// environment without data of its own (`data: "branch"`) whose service links data, because
+    /// its copy's target is the linked resource itself, which a production uses (this service's,
+    /// or another's that links it: deleting this one's production changes nothing; review 35,
+    /// finding 1). That is [`store::Store::env_protected`], the one predicate the gate's resolver
+    /// and members' rules ask too. A preview (ephemeral) is never a copy's target.
     pub async fn copy_targets_production(self: &Arc<Self>, service: &str, env: &str) -> Result<bool> {
-        if env == PRODUCTION {
-            return Ok(true);
-        }
         let (sid, e) = (service.to_string(), env.to_string());
-        self.db(move |s| {
-            if s.environment_if(&sid, &e)?.is_some_and(|r| r.ephemeral) {
-                return Ok(false);
-            }
-            Ok(!s.env_data(&sid, &e)? && s.environment_if(&sid, PRODUCTION)?.is_some())
-        })
-        .await
+        self.db(move |s| s.env_protected(&sid, &e)).await
     }
 
     /// [`Self::check_secret_reveal`] where `env` is there already: a deploy that makes it has no
