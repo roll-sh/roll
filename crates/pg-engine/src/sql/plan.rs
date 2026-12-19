@@ -247,7 +247,11 @@ pub struct ScanPlan {
 /// prints the estimates of its one planning (a probe again could find another end: an earlier
 /// probe's LP_DEAD marks, a walk given up). Not part of its Debug text.
 #[derive(Clone, Default)]
-pub struct ProbedEnds(pub Option<Arc<std::collections::HashMap<(u32, usize, bool), Option<crate::types::Value>>>>);
+pub struct ProbedEnds(pub Option<Arc<std::collections::HashMap<EndKey, Option<crate::types::Value>>>>);
+
+/// A column's actual end as a clause read it (`paths::Planner::endpoint`): the table, the
+/// column, its least end or its greatest, and the clause (`costs::Est::endpoint`).
+pub type EndKey = (u32, usize, bool, Box<str>);
 
 impl std::fmt::Debug for ProbedEnds {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {

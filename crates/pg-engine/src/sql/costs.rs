@@ -596,7 +596,10 @@ pub struct Est<'a> {
     pub exprs: &'a [(Expr, VarRef)],
     /// get_actual_variable_range: a column's current minimum (true) or maximum, read from
     /// the data when an index has it as its first column.
-    pub endpoint: Option<&'a dyn Fn(&VarRef, bool) -> Option<Value>>,
+    /// The column's actual end (`min`: its least), read for the clause `clause` names (its
+    /// constant and operator): PostgreSQL reads it once a clause, its selectivity kept with it
+    /// (`RestrictInfo::norm_selec`), so two clauses of a column read it twice.
+    pub endpoint: Option<&'a dyn Fn(&VarRef, bool, &str) -> Option<Value>>,
     /// A column without statistics of a small relation (a CTE's, VALUES'): its distinct
     /// count, the relation's tuples (get_variable_numdistinct).
     pub distinct: Option<&'a dyn Fn(usize) -> Option<f64>>,
@@ -1834,7 +1837,9 @@ impl Est<'_> {
             }
         }
         // The histogram's end values give way to the column's actual ones.
-        let end = |min: bool| self.endpoint.and_then(|f| f(v, min));
+        // (The clause, named for the planner's reads of ends: `endpoint`.)
+        let clause = std::cell::OnceCell::new();
+        let end = |min: bool| self.endpoint.and_then(|f| f(v, min, clause.get_or_init(|| format!("{c:?} {gt} {eq}"))));
         let mut have_end = false;
         if n == 2
             && let (Some(a), Some(b)) = (end(true), end(false))
@@ -2950,7 +2955,7 @@ mod hist_ineq_tests {
         for bounds in [&[][..], &[10][..]] {
             with_histogram(bounds, |base, v, s| {
                 let endpoint =
-                    |_: &VarRef, _: bool| -> Option<Value> { panic!("no usable histogram") };
+                    |_: &VarRef, _: bool, _: &str| -> Option<Value> { panic!("no usable histogram") };
                 let est = Est {
                     endpoint: Some(&endpoint),
                     ..*base
@@ -3011,7 +3016,7 @@ mod hist_ineq_tests {
                 [Some(0), Some(30)],
             ] {
                 let calls = RefCell::new(Vec::new());
-                let endpoint = |_: &VarRef, min: bool| {
+                let endpoint = |_: &VarRef, min: bool, _: &str| {
                     calls.borrow_mut().push(min);
                     ends[usize::from(!min)].map(Value::Int4)
                 };
@@ -3059,7 +3064,7 @@ mod hist_ineq_tests {
                 let cached = slot(s, 2, base.fmt).unwrap().0;
                 for available in [false, true] {
                     let calls = RefCell::new(Vec::new());
-                    let endpoint = |_: &VarRef, min: bool| {
+                    let endpoint = |_: &VarRef, min: bool, _: &str| {
                         calls.borrow_mut().push(min);
                         available.then_some(Value::Int4(if min { 0 } else { (n + 1) * 10 }))
                     };
