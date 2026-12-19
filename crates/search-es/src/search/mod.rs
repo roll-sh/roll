@@ -219,6 +219,38 @@ fn list(s: &str) -> Vec<String> {
 }
 
 /// Assembles the request from the body and URL parameters (`RestSearchAction.parseSearchRequest`).
+/// `suggest_field`, with `suggest_text` (else `q`), `suggest_mode` and `suggest_size`: one term
+/// suggestion named after the field, in place of the body's suggesters
+/// (`RestSearchAction.parseSearchSource`). Without `suggest_mode` Elasticsearch 9.5.5 fails on
+/// the null it resolves (a 500), and so does this; the others without `suggest_field` are
+/// refused by name, in this order.
+fn url_suggestion(ctx: &Ctx) -> EsResult<Option<Map>> {
+    let Some(field) = ctx.query("suggest_field") else {
+        let alone: Vec<&str> = ["suggest_text", "suggest_size", "suggest_mode"].into_iter().filter(|p| ctx.has_query(p)).collect();
+        if alone.is_empty() || crate::opensearch::active() {
+            return Ok(None);
+        }
+        return Err(EsError::illegal_argument(format!("request [{}] contains parameters [{}] but missing 'suggest_field' parameter.", ctx.path, alone.join(", "))));
+    };
+    if crate::opensearch::active() {
+        return Ok(None);
+    }
+    let size = ctx.int_param("suggest_size", 5)?;
+    let mode = match ctx.query("suggest_mode") {
+        None => return Err(EsError::java(500, "null_pointer_exception", "Input string is null")),
+        Some(m) => match m.to_uppercase().as_str() {
+            "MISSING" | "POPULAR" | "ALWAYS" => m.to_lowercase(),
+            other => return Err(EsError::illegal_argument(format!("No enum constant org.elasticsearch.search.suggest.term.TermSuggestionBuilder.SuggestMode.{other}"))),
+        },
+    };
+    let mut suggestion = Map::new();
+    if let Some(text) = ctx.query("suggest_text").or(ctx.query("q")) {
+        suggestion.insert("text".into(), Value::from(text));
+    }
+    suggestion.insert("term".into(), obj! { "field" => field, "size" => size, "suggest_mode" => mode });
+    Ok(Some(Map::from_iter([(field.to_string(), Value::Obj(suggestion))])))
+}
+
 pub fn parse_request(ctx: &Ctx, body: Option<&Value>, raw: Option<&[u8]>) -> EsResult<SearchRequest> {
     let mut source = match body {
         Some(v @ Value::Obj(_)) => SearchSource::parse(v, raw)?,
@@ -255,6 +287,9 @@ pub fn parse_request(ctx: &Ctx, body: Option<&Value>, raw: Option<&[u8]>) -> EsR
     }
     if ctx.has_query("size") {
         source.size = Some(ctx.int_param("size", 10)? as i32);
+    }
+    if let Some(suggest) = url_suggestion(ctx)? {
+        source.suggest = Some(suggest);
     }
     if let Some(s) = ctx.query("sort") {
         source.sort.clear();
@@ -2364,13 +2399,26 @@ fn collapse_field(qctx: &QueryCtx, name: &str) -> EsResult<search_index::collect
             format!("collapse is not supported for the field [{name}] of the type [{ty}]")
         })
     };
-    let Some(f) = qctx.field(name) else {
-        // Metadata fields have a type, just not a collapsible one.
-        const BOTH: &[&str] = &["_id", "_index", "_seq_no", "_version", "_routing", "_ignored", "_source", "_doc_count", "_field_names", "_nested_path", "_data_stream_timestamp"];
-        if BOTH.contains(&name) || (!os && matches!(name, "_tier" | "_index_mode")) {
-            return Err(unsupported(name, name));
+    // A field the reader may not see (field level security) is mapped and no document has a
+    // value of it, as Elasticsearch's reader over the index answers: the hits collapse into
+    // the one group of no value. (`NO_VALUES`: a field number no segment has.)
+    const NO_VALUES: u32 = u32::MAX;
+    let (f, number) = match qctx.field(name) {
+        Some(f) => {
+            let number = f.number;
+            (f, number)
         }
-        return Err(EsError::illegal_argument(format!("no mapping found for `{name}` in order to collapse on")));
+        None => match qctx.table.hidden(name) {
+            Some(hidden) => (hidden.clone(), NO_VALUES),
+            None => {
+                // Metadata fields have a type, just not a collapsible one.
+                const BOTH: &[&str] = &["_id", "_index", "_seq_no", "_version", "_routing", "_ignored", "_source", "_doc_count", "_field_names", "_nested_path", "_data_stream_timestamp"];
+                if BOTH.contains(&name) || (!os && matches!(name, "_tier" | "_index_mode")) {
+                    return Err(unsupported(name, name));
+                }
+                return Err(EsError::illegal_argument(format!("no mapping found for `{name}` in order to collapse on")));
+            }
+        },
     };
     let field = match f.kind {
         _ if f.flattened_key.is_some() && !os => {
@@ -2379,9 +2427,9 @@ fn collapse_field(qctx: &QueryCtx, name: &str) -> EsResult<search_index::collect
             let root = name.strip_suffix(key).and_then(|r| r.strip_suffix('.')).unwrap_or(name);
             return Err(unsupported(&format!("{root}._keyed"), &f.ty));
         }
-        Kind::Keyword => search_index::collector::collapse::CollapseField::Keyword(f.number),
+        Kind::Keyword => search_index::collector::collapse::CollapseField::Keyword(number),
         Kind::Long | Kind::Integer | Kind::Short | Kind::Byte | Kind::UnsignedLong | Kind::Double | Kind::Float | Kind::HalfFloat | Kind::TokenCount => {
-            search_index::collector::collapse::CollapseField::Numeric(f.number)
+            search_index::collector::collapse::CollapseField::Numeric(number)
         }
         _ => return Err(unsupported(name, &f.ty)),
     };

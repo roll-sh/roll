@@ -1511,6 +1511,12 @@ pub struct Change {
     /// number); none: its commits as they are, rebased onto the default branch.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub land_method: Option<String>,
+    /// The person who answers for it (GitHub's assignee): someone who reads its repo.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub assignee: Option<WorkPerson>,
+    /// `assignee` as stored: the person's owner (`own_…`).
+    #[serde(skip)]
+    pub assignee_id: Option<String>,
     /// Its labels (a GitHub pull request's, or set with `PATCH`); roll previews reads
     /// `preview` and `no-preview`.
     #[serde(default)]

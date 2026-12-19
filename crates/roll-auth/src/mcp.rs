@@ -45,12 +45,50 @@ pub struct McpCall {
 }
 
 /// Whether a request came through roll's MCP server: roll-mcp's [`McpCall`] (in process, on the
-/// node that took the call), or [`crate::AgentCall`], which the gate puts on a call it decided as an
-/// agent's, also on the node a forward reaches (where no `McpCall` is). Roll secrets never lets such
-/// a call use a person's approved reveal (docs/secrets.md, "Approved reveals"), so a product asking
-/// secrets on the request's behalf says so (`roll_secrets::Caller::through_mcp`).
+/// node that took the call), [`crate::AgentCall`], which the gate puts on a call it decided as an
+/// agent's, or, on the node a fleet's forward reaches (where no `McpCall` is), what the forward
+/// carried ([`from_hop`]: [`McpHop`], or `AgentCall` again). Roll secrets never lets such a call use
+/// a person's approved reveal (docs/secrets.md, "Approved reveals"), so a product asking secrets on
+/// the request's behalf says so (`roll_secrets::Caller::through_mcp`).
 pub fn through_mcp_server(ext: &axum::http::Extensions) -> bool {
-    ext.get::<McpCall>().is_some() || ext.get::<crate::AgentCall>().is_some()
+    ext.get::<McpCall>().is_some() || ext.get::<crate::AgentCall>().is_some() || ext.get::<McpHop>().is_some()
+}
+
+/// On a request a node of the fleet forwarded here (to a repo's, search cluster's, service's or
+/// storage's owner) that came through roll's MCP server there with no [`crate::AgentCall`]: a
+/// person's session's call, or one nobody decided as an agent's. Only `roll_cluster` puts it there,
+/// from a verified hop's signed mark ([`from_hop`]); a client can't send one. It changes nothing
+/// but [`through_mcp_server`]: the node that took the call decided it, as it does every hop.
+#[derive(Clone, Copy, Debug)]
+pub struct McpHop;
+
+/// A forward's signed mark (`roll_cluster`'s `x-roll-code-mcp`) for a call the gate decided as an
+/// agent's ([`crate::AgentCall`]).
+pub const HOP_AGENT: &str = "agent";
+/// A forward's signed mark for any other call through roll's MCP server ([`McpCall`], [`McpHop`]).
+pub const HOP_MCP: &str = "mcp";
+
+/// What a forward to a resource's owner carries, signed, for a request that came through roll's
+/// MCP server here, a person's session's included: [`HOP_AGENT`], [`HOP_MCP`], or nothing.
+pub fn hop_mark(ext: &axum::http::Extensions) -> Option<&'static str> {
+    if ext.get::<crate::AgentCall>().is_some() {
+        Some(HOP_AGENT)
+    } else if ext.get::<McpCall>().is_some() || ext.get::<McpHop>().is_some() {
+        Some(HOP_MCP)
+    } else {
+        None
+    }
+}
+
+/// On the owner, before anything decides: a verified hop's mark ([`hop_mark`] on the node that sent
+/// it) back on the request. [`HOP_AGENT`] is [`crate::AgentCall`] again; any other mark (a newer
+/// node's too) is [`McpHop`], so a mark this node doesn't know never reads as unmarked.
+pub fn from_hop(ext: &mut axum::http::Extensions, mark: &str) {
+    if mark == HOP_AGENT {
+        ext.insert(crate::AgentCall);
+    } else {
+        ext.insert(McpHop);
+    }
 }
 
 /// The stateless revision.

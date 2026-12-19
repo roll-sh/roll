@@ -283,7 +283,7 @@ pub fn run(cluster: &crate::Cluster, targets: &[Target], suggest: &Map, typed_ke
         }
         let key = |ty: &str| if typed_keys { format!("{ty}#{name}") } else { name.clone() };
         if let Some(Value::Obj(t)) = d.get("term") {
-            out.insert(key("term"), term_suggest(targets, text.as_deref().unwrap_or(""), t)?);
+            out.insert(key("term"), term_suggest(targets, text.as_deref().unwrap_or(""), t, failed)?);
         } else if let Some(Value::Obj(c)) = d.get("completion") {
             let prefix = d.get("prefix").and_then(Value::as_str).or(d.get("text").and_then(Value::as_str)).unwrap_or("");
             // Context errors are raised while each shard builds its query.
@@ -370,15 +370,31 @@ fn spell_opts(t: &Map) -> EsResult<SpellOptions> {
 }
 
 #[allow(clippy::type_complexity)]
-fn term_suggest(targets: &[Target], text: &str, t: &Map) -> EsResult<Value> {
+fn term_suggest(targets: &[Target], text: &str, t: &Map, failed: &mut Vec<ShardFailure>) -> EsResult<Value> {
     let field = t.get("field").and_then(Value::as_str).ok_or_else(|| EsError::illegal_argument("The required field option is missing"))?;
     let size = f(t, "size").unwrap_or(5.0) as usize;
     let shard_size = f(t, "shard_size").map(|v| v as usize).unwrap_or(size.max(5));
     let opts = spell_opts(t)?;
     let mut entries: Vec<(String, u32, u32, Vec<(String, f32, u32)>)> = Vec::new();
-    for tg in targets {
+    for (ti, tg) in targets.iter().enumerate() {
         let table = tg.table();
-        let Some(fi) = table.get(field) else { continue };
+        // A field the reader may not see (field level security) is mapped and holds no term,
+        // as the references' readers over the index answer: the text's tokens, each without
+        // options. A field the shard doesn't map fails it (`TermSuggestionBuilder.build`),
+        // on OpenSearch too.
+        let (fi, hidden) = match (table.get(field), table.hidden(field)) {
+            (Some(fi), _) => (fi, false),
+            (None, Some(fi)) => (fi, true),
+            (None, None) => {
+                if !failed.iter().any(|f| f.0 == ti) {
+                    failed.push((ti, EsError::illegal_argument(format!("no mapping found for field [{field}]")), false));
+                }
+                continue;
+            }
+        };
+        if failed.iter().any(|f| f.0 == ti) {
+            continue;
+        }
         let analyzer = match t.get("analyzer").and_then(Value::as_str) {
             Some(a) => table.analysis.analyzer(a),
             None => fi.query_analyzer().cloned(),
@@ -391,7 +407,10 @@ fn term_suggest(targets: &[Target], text: &str, t: &Map) -> EsResult<Value> {
         // Suggesters read the shard's own statistics, never a DFS search's global ones.
         let searcher = tg.searcher()?.with_global_stats(None);
         for (i, (term, start, end)) in toks.iter().enumerate() {
-            let words = searcher.suggest_similar(fi.number, term, shard_size, &opts).map_err(crate::engine::convert::index_error)?;
+            let words = match hidden {
+                true => Vec::new(),
+                false => searcher.suggest_similar(fi.number, term, shard_size, &opts).map_err(crate::engine::convert::index_error)?,
+            };
             if entries.len() <= i {
                 entries.push((term.clone(), *start, end - start, Vec::new()));
             }
@@ -435,6 +454,11 @@ fn completion_suggest(targets: &[Target], prefix: &str, c: &Map, opts: &super::h
     let mut readers: Vec<Option<(search_index::Searcher, std::sync::Arc<crate::engine::fields::FieldTable>)>> = vec![None; targets.len()];
     for (ti, tg) in targets.iter().enumerate() {
         let table = tg.table();
+        // A completion field the reader may not see (field level security) is mapped and
+        // holds no suggestion, as Elasticsearch's reader over the index answers: no options.
+        if table.get(field).is_none() && table.hidden(field).is_some_and(|h| h.kind == Kind::Completion) {
+            continue;
+        }
         // `CompletionSuggestionBuilder.build` on each shard: an unmapped field fails too.
         let Some(fi) = table.get(field).filter(|fi| fi.kind == Kind::Completion) else {
             if !failed.iter().any(|f| f.0 == ti) {

@@ -195,6 +195,13 @@ impl Tool {
         a["openWorldHint"] == true && a["readOnlyHint"] != true
     }
 
+    /// It can send data out when where it writes is public, which only the gate knows: its row's
+    /// `lands` or `publishes` (a public bucket, a preview's change on a public repo). The flow
+    /// guard may ask about it, so it keeps the `approval` argument.
+    pub fn lands_somewhere(&self) -> bool {
+        PREPARED.get(self.name).is_some_and(|p| p.lands)
+    }
+
     /// What it answers is data that isn't public (the flow guard's private mark): a product's data
     /// ([`answers_data`]) or a revealed value.
     pub fn private(&self) -> bool {
@@ -2186,6 +2193,7 @@ static TOOLS: &[Tool] = &[
             b("browser_checks", Ty::Str, "Production's browser checks on each preview head: report (shown), check (the roll/browser-checks status) or required (also keeps a change from landing)"),
             b("traces", Ty::Bool, "roll.toml services get the OpenTelemetry SDK's variables"),
             bnull("data_at", Ty::Str, "Branch the data as of then: -24h, -30m, -7d or an RFC 3339 time; clear it for now"),
+            bnull("oauth_callback_path", Ty::Str, "Where the app takes an OAuth provider's answer on the preview's own host after roll's stable callback hands it on (a path; clear it for /api/auth/callback/google)"),
         ],
     ),
     t("previews_visitors", "Who opened a preview", "The last 8 people signed in to roll who opened a preview (team access), by handle, latest first. Share links and the CI bypass aren't people and aren't listed.", "previews", "GET", "/v1/previews/{id}/visitors", &[req("id", "Preview id")]),
@@ -2344,6 +2352,8 @@ struct Prepared {
     asks: AskScope,
     open: bool,
     within: bool,
+    /// Its row has `lands` or `publishes` ([`Tool::lands_somewhere`]).
+    lands: bool,
     definition: Value,
 }
 
@@ -2354,7 +2364,8 @@ static PREPARED: std::sync::LazyLock<std::collections::HashMap<&'static str, Pre
             let found = t.route();
             let found = found.as_ref();
             let actions = t.find_actions(found);
-            let p = Prepared { asks: t.find_asks(found), open: t.find_open(found), within: t.find_within(found), definition: t.build_definition(&actions, found), actions };
+            let lands = found.is_some_and(|f| f.row.lands.is_some() || f.row.publishes.is_some());
+            let p = Prepared { asks: t.find_asks(found), open: t.find_open(found), within: t.find_within(found), lands, definition: t.build_definition(&actions, found), actions };
             (t.name, p)
         })
         .collect()

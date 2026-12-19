@@ -3073,6 +3073,33 @@ The twenty-second review (of #2723-#2724, and a pass over repo browsing) found, 
   previews'). One mail that can't be read no longer holds the rest; a setting lowered since a mail
   was queued holds it back.
 
+## Pull request assignees (#3008)
+
+- A pull request has an assignee (GitHub's): `PATCH {assignee}` gives it to someone who reads the
+  repo (or null), a writer's only and never a bot's; someone else's assignment reaches theirs as an
+  `assigned` inbox row, and the timeline says `assigned`/`unassigned`. The list takes `assignee=`
+  (`@me`, `none`; the search box's `assignee:`, `no:assignee`), as does `list_changes`, and
+  `update_change` takes `assignee`. The page's sidebar has an Assignee part (the issue page's person
+  picker, "Assign to me").
+
+## Revert a landed pull request (#3014)
+
+- `POST /changes/{id}/revert` opens a new pull request, the caller's (`Revert "<title>"`, "Reverts
+  #n."), whose one commit (`Store::revert_branch`) sets every file the landed one's commits touched
+  back to its base's, on the landed one's own head: landing it merges 3-way onto what landed since.
+  It's reviewed and landed like any other. A landed pull request's page has a Revert button that
+  opens it. `Store::squash` and `revert_branch` share the branch walk (`branch_paths`) and the tree
+  edits (`tree_edits`).
+
+## Watch a repo (#3020)
+
+- `GET|PUT|DELETE /repos/{owner}/{repo}/watch` (GitHub's Watch): `all` writes a watcher's inbox row
+  (`subscribed`) for every pull request and issue a person opens there (`inbox::opened`, in the
+  write that records who; imports tell nobody), every comment, and every landing or close; `ignore`
+  leaves only mentions (`inbox::put`, as a mute does); participating is the default. A person's own
+  (`not_a_person` otherwise). The repo header has a Watch button (Participating, All activity,
+  Ignore).
+
 ## Next
 
 Ranked by what a person notices first. The top item is in progress.
@@ -3082,8 +3109,9 @@ Ranked by what a person notices first. The top item is in progress.
    - Issue list: sort (newest, recently updated); the filters are done.
    - A merge method per repo (which methods a repo allows, and its default); a merge commit (the
      lander fast-forwards merges only).
-   - Assignees on pull requests; milestones; labels with colours from a repo catalogue.
-   - Revert a landed pull request from its page; watch a repo; per-repo collaborators.
+   - Milestones; labels with colours from a repo catalogue (colours a person picks aren't among
+     AGENTS.md's colour exceptions: the user's call first).
+   - Per-repo collaborators.
    - Resolve conflicts in the browser; a pull request's commits one by one; saved replies.
 2. **What people miss in repo browsing** (the twenty-second review's pass against GitHub and
    GitLab), most often hit first:

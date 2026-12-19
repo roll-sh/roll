@@ -2343,6 +2343,10 @@ environment is a first-class kind, built to be cheap:
 - It carries **labels** (`{"change": "chg_42", "pr": "117"}`, keys and values of `[a-z0-9_.-]`, up
   to 16) and an optional **expiry**. It is deleted when it expires (its leases are revoked first),
   and `DELETE …/environments?label=pr=117` deletes every environment with that label in one call.
+  The `preview` label is roll previews' own (the operator, as its adapter calls the API, or its
+  in-process consumer; never an admin's session): anyone else setting, changing or removing it is
+  403 `forbidden`, since a trusted one reads its base by previews' rules while it has it ("Approved
+  reveals", "Bases").
 - One call creates the environment together with its first secrets and links. roll previews
   writes its branched resources' addresses (the preview's Postgres branch, its Redis branch) as
   plain values: a branch is the preview's own resource, not a link to a parent on the canvas.
@@ -2380,7 +2384,9 @@ environment is a first-class kind, built to be cheap:
 - It is **untrusted** unless made with `"trusted": true` (which needs `admin` on its base): it
   runs a change's code, so reading it never reaches a protected environment (its base, an import, a
   reference), whoever reads it. A preview of a same-repo change in a project that allows it is made
-  trusted; a fork's never is. `Environment.trusted` says which.
+  trusted; a fork's never is. `Environment.trusted` says which. A trusted one on a base that asks
+  for approved reveals is lasting access ("Approved reveals", "Bases"), and reads its base only
+  while something holds that.
 
 #### For roll previews: branches and `followed`
 
@@ -10307,6 +10313,53 @@ reads any key there alone.
   exception is a backup schedule a person set up (or a token of theirs): turning approved reveals
   on pauses it in the same write (`paused_why` says so), until it's set up again with a lasting
   approval in each environment that asks.
+- **Links into it.** A value elsewhere in the project that references it (`${production.db.PASSWORD}`
+  written in `staging`) or a folder that imports one of its folders (`staging:/api` importing
+  `production:/db`) is read by everyone who reads that folder: roll apps' and previews' runtimes,
+  checks, tokens with no person, workload identities' logins, people. So it's lasting access too,
+  for as long as it's there: `lasting: {registration: "value-reference", name: <the key that
+  references it>, environment, paths: [its folder], keys: [its key], to: "<environment>:<folder>"}`
+  (its source), or `{registration: "import", name: "<environment>:<folder>", environment, paths:
+  [the folder imported], to: "<environment>:<folder>"}` (`what`: "DB_URL in staging:/ references
+  production:/db (PASSWORD): everyone who reads staging:/ reads it until the reference is
+  removed"). A person's write that makes one (a set, a move, a rollback, an applied change request,
+  a promote that copies one, a new environment's values) or the imports that add one wait on a
+  lasting approval for exactly it, used in the same write, which records it (no look approval
+  pays for it); the operator and tokens with no person record theirs without one. Writing the same
+  value again, or the same imports, asks nothing; a link the value or the imports no longer have
+  goes with its record. roll's own rotations and renames make none. Personal values aren't
+  links: their person is their only reader, and each of their reads is asked anyway. **The
+  resolver hands a value out through such a link only while it's recorded**, to every reader:
+  without a record it's a problem ("…reaches production, which asks for approved reveals, through
+  a reference with no lasting approval…"), never the value. When approved reveals are turned on,
+  every reference and import into the environment from the project's other environments is
+  recorded as made before it, in the same write, so running services keep reading (counted in the
+  audit row's "registrations made before it keep running", listed with no approval). That includes
+  values from before roll kept a value's references (found by opening the value, which nothing
+  keeps) and values of environments in their recovery window (a recovered one keeps its links).
+  Links into an environment that already asked when roll began recording them were recorded the
+  same way, once, and once more after every node recorded them (`secrets-gated-links-before-2`:
+  links nodes from before wrote during that deploy). A digest leaves out a value no one is handed
+  through a link with no record, so polling it never shows that value's version moving.
+- **Bases.** A trusted ephemeral environment (`"trusted": true`, above) on a base that asks for
+  approved reveals is read by everyone who reads it, so it's lasting access too, for as long as it
+  exists: `lasting: {registration: "base", name: <the ephemeral environment>, environment: <the
+  base>, paths: ["/"], to: <the ephemeral environment>}` (`what`: "pv-7 is a trusted ephemeral
+  environment on production: everyone who reads it reads every value of production until it's
+  deleted"). Making one waits on a lasting approval for exactly it (no look approval pays for it,
+  nor is one asked: the lasting approval stands for reading the base), used in the write that
+  makes it, which records it (`id` `lnk_…` in "Reads as people", whose action deletes the
+  environment); the operator and tokens with no person record theirs without one. roll previews'
+  own (its `preview` label, which only previews sets) make none: its rules hold them (`preview`,
+  above). **A trusted ephemeral environment reads as an untrusted one** (at every read, never
+  cached) when something it reads in an environment that asks isn't held: its base, by its `base`
+  record or (roll previews' own) a rule's record; and each reference in its own values, by its
+  recorded link or a rule's record (in roll previews' own, a link previews itself wrote counts only
+  through its rule, so turning the rule off drops the preview at once, whatever a link says). So a
+  preview whose `preview` label is removed reads as untrusted until it's made again: its base has
+  no `base` record. Turning approved reveals on records a `base` for each trusted ephemeral
+  environment on it that isn't roll previews', as made before it; those that existed when roll
+  began recording bases were recorded once, the same way.
 - **Reviewing lasting access.** `GET …/environments/{env}/lasting-access` (`roll secrets envs
   lasting-access production`; the dashboard's environment settings, "Reads as people" under the
   "Approved reveals" switch) lists every registration that reads the environment later as a
@@ -10315,7 +10368,9 @@ reads any key there alone.
   `lasting.trust`), its keys
   bound to hosts, its folders shared with other projects, the project's gateways and its backup
   schedule (`id` the project's), roll previews' rules recorded here (`id` the rule; saved while it
-  asked, so with their approval, unless an admin's session saved them), and, as what happened, the promotes made out of it under a
+  asked, so with their approval, unless an admin's session saved them), the references and imports
+  into it from the project's other environments and the trusted ephemeral environments on it
+  (`id` `lnk_…`; listed whoever wrote them, `person` empty when no person did), and, as what happened, the promotes made out of it under a
   lasting approval. Each row is the registration as a lasting request names
   it (`lasting`: kind, name, folders and keys, and where values go: a sync's target with its URLs
   by host only, the hosts, the project; never a credential), `what` in roll's words, its maker and
@@ -10328,7 +10383,8 @@ reads any key there alone.
   anyone else. It changes nothing. Its approvers act on a row through the registration's own
   route, audited as always: pause a sync, disable an identity, unbind a key's hosts, unshare a
   folder, remove a gateway, stop the backups, turn previews' `secrets.allow_production` off
-  (previews' own rules route). References a product bound (`roll://`, read as its maker) are that
+  (previews' own rules route), remove an import (`PUT …/imports` of the folder in `lasting.to`), or
+  have the writer change the referencing key (`lasting.name` in `lasting.to`). References a product bound (`roll://`, read as its maker) are that
   product's to list, so they're not here: each read is audited as `secrets.resolve`, naming its
   maker.
 - **Copies out of it.** A person whose reveals wait there can't promote its values into an
@@ -10373,7 +10429,8 @@ reads any key there alone.
      asking roll secrets for such a call (roll code's runners, sandboxes, found credentials and
      `roll://` keys; roll search's repositories and kept passwords; the MCP gateway's upstreams):
      it marks its caller as one (`Caller::through_mcp`) from `roll_auth::mcp::through_mcp_server`,
-     which also reads the gate's `AgentCall` on the node a forward reaches.
+     which also reads, on the node a fleet's forward reaches, the mark the hop carried signed
+     (`AgentCall` or `McpHop`, a person's session's call included; docs/mcp.md, "How it works").
   2. Who may approve the environment's changes is mailed (as for a change request: its approvers,
      or with none named its admins and owners; never the requester; names and the reason, never a
      value; the mail names who asked, through which token if one). One of them approves or denies
