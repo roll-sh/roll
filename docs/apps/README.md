@@ -4060,8 +4060,11 @@ a preview's is roll previews' to branch: both are refused (400)
   full copy, its structure only, or a subset of its rows) and masked with the project's masks
   (their rules, what's masked by default, the project's salt) before anything connects to it:
   roll previews' own `Engine::masked_branch` (rolld's `Resources::branch`), never a second
-  masking in roll apps. Settings that can't be read, a mask that fails, a resource the settings
-  `skip`, or a node without roll previews: no branch, that database left out, never production's.
+  masking in roll apps. Settings that can't be read (roll previews not started yet, or failing),
+  a mask that fails, or a resource the settings `skip`: no branch, that database left out, never
+  production's. On a node without roll previews (no roll code: `ROLL_PRODUCTS=redis,apps`) no
+  project has previews settings, so a branch is what their defaults make: a full copy, nothing
+  masked.
   A branch is recorded for the environment only once it's masked, and until each one is the
   environment is protected for members (`Store::env_protected`), as one sharing production's is;
   then it's a developer's, as a preview is. It's masked once, when it's made: a rule changed later
