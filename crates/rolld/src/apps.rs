@@ -560,6 +560,9 @@ struct RollResources {
     /// roll-access, once rolld has opened it (after roll apps): what decides whether a caller may
     /// rewind a database before a rollback with its data changes anything.
     access: Arc<std::sync::OnceLock<Arc<roll_access::Access>>>,
+    /// roll previews, once rolld has started it (after roll apps): an environment's own data is
+    /// branched as the project's previews say (their data mode and masks per resource).
+    previews: Arc<std::sync::OnceLock<Arc<roll_previews::Engine>>>,
 }
 
 /// A restore point's database: its product's restore route and the body that goes back to it.
@@ -733,6 +736,21 @@ fn follow_conninfo(source: &apps_control::integrations::FollowSource, relay: &pg
         parts.push(("sslrootcert", "system"));
     }
     pg_control::subscriptions::conninfo(&parts).map_err(|e| anyhow::anyhow!(e))
+}
+
+/// A branch of `parent` named `name` in `mode`, masked as `project`'s previews mask it.
+///
+/// TODO(roll previews' `Engine::masked_branch`, its PR pending): replace this with
+/// `engine.masked_branch(project, kind, parent, name, mode)`, which branches (or subsets), masks
+/// with roll previews' effective masks and salt, settles, and deletes the branch on any failure.
+/// Until then it fails closed: a branch is made here only when nothing of the resource is to be
+/// masked (no rules for it: roll previews masks nothing by default then either) and its mode isn't
+/// a subset; anything else is refused, so no branch is made and the environment stays protected.
+async fn masked_branch(_engine: &roll_previews::Engine, b: &dyn roll_previews::ports::Brancher, _project: &str, settings: &roll_previews::settings::Settings, parent: &str, name: &str, mode: roll_previews::Mode) -> anyhow::Result<roll_previews::ports::Branched> {
+    let key = format!("{}:{parent}", b.kind().as_str());
+    anyhow::ensure!(!settings.masking.get(&key).is_some_and(|c| !c.is_empty()), "the project's previews mask {key}, and roll apps masks a branch only through roll previews' own masking, not yet on this node");
+    anyhow::ensure!(mode != roll_previews::Mode::Subset, "the project's previews take a subset of {key}, and roll apps makes one only through roll previews, not yet on this node");
+    b.branch(parent, name, mode).await
 }
 
 /// A roll tasks tenant's API under rolld's (the default tenant's is rolld's own `/v1/tasks`).
@@ -1134,9 +1152,16 @@ impl Resources for RollResources {
         })
     }
 
-    async fn branch(&self, kind: LinkKind, r#ref: &str, name: &str) -> anyhow::Result<Option<Minted>> {
+    /// Made as the project's previews make a preview's (review 36, finding 1): their data mode
+    /// for the resource, and their masks on its rows before anything connects. Without roll
+    /// previews' settings no branch is made, and a resource they leave out gets none.
+    async fn branch(&self, project: &str, kind: LinkKind, r#ref: &str, name: &str) -> anyhow::Result<Option<Minted>> {
         let Some(b) = self.brancher(kind) else { return Ok(None) };
-        let made = b.branch(r#ref, name, roll_previews::Mode::Branch).await?;
+        let engine = self.previews.get().cloned().ok_or_else(|| anyhow::anyhow!("roll previews isn't on this node, and a branch's data mode and masks are the project's previews settings"))?;
+        let (store, p) = (engine.store.clone(), project.to_string());
+        let settings = blocking(move || store.settings(&p).map_err(|e| anyhow::anyhow!("the project's previews settings couldn't be read: {e}"))).await?;
+        let mode = settings.mode_of(b.kind(), r#ref).ok_or_else(|| anyhow::anyhow!("the project's previews leave {} {ref} out, so an environment gets no copy of it", kind.as_str()))?;
+        let made = masked_branch(&engine, &*b, project, &settings, r#ref, name, mode).await?;
         let vars = b.connect(r#ref, &made.r#ref, made.kept.as_deref()).await?;
         let kept = serde_json::json!({ "id": made.r#ref, "name": name, "kept": made.kept }).to_string();
         Ok(Some(Minted { vars, kept }))
@@ -1566,6 +1591,8 @@ pub struct AppsNode {
     ports_host: std::net::IpAddr,
     /// roll-access for roll apps' links, set once rolld opens it.
     pub access: Arc<std::sync::OnceLock<Arc<roll_access::Access>>>,
+    /// roll previews for environments' own data, set once rolld starts it.
+    pub previews: Arc<std::sync::OnceLock<Arc<roll_previews::Engine>>>,
 }
 
 /// The variable-sealing key: the deployment key (`Args::deployment_key`, with a rotation's
@@ -1750,6 +1777,7 @@ pub async fn start(
     // process stopped mid-probe left is removed.
     runtime.check_node().await?;
     let access_slot = Arc::new(std::sync::OnceLock::new());
+    let previews_slot = Arc::new(std::sync::OnceLock::new());
     // Swept for relays out once apps is up.
     let relays_of = postgres.clone();
     let products_for_layers = products.clone();
@@ -1774,6 +1802,7 @@ pub async fn start(
             branches: Some(Arc::new(crate::previews::Api::new(args.api).in_process(branch_routes))),
             search_guard,
             access: access_slot.clone(),
+            previews: previews_slot.clone(),
         }),
         resolver: Arc::new(Doh::new(&a.doh)),
         tls: domain_tls(args, single)?,
@@ -1816,7 +1845,7 @@ pub async fn start(
         warn!("apps: docker isn't reachable, so services can't build or run on this node");
     }
     info!(domain = %apps.cfg.domain, listen = %a.listen, "apps: services answer on <slug>.{}", apps.cfg.domain);
-    Ok(AppsNode { apps, listen: a.listen, ssh_listen: a.ssh_listen, ssh_proxy_from, ports_host: a.ports_host.unwrap_or(a.listen.ip()), access: access_slot })
+    Ok(AppsNode { apps, listen: a.listen, ssh_listen: a.ssh_listen, ssh_proxy_from, ports_host: a.ports_host.unwrap_or(a.listen.ip()), access: access_slot, previews: previews_slot })
 }
 
 impl AppsNode {
@@ -2203,7 +2232,7 @@ mod tests {
         ] });
         let st = http.post(format!("{base}/v1/streams/{sid}/topics/orders/records")).json(&sent).send().await.unwrap().status();
         assert!(st.is_success(), "{st}");
-        let r = RollResources { postgres: None, redis: None, api: (base.clone(), None, http.clone()), products: crate::secrets::Api::default(), branches: None, search_guard: None, access: Default::default() };
+        let r = RollResources { postgres: None, redis: None, api: (base.clone(), None, http.clone()), products: crate::secrets::Api::default(), branches: None, search_guard: None, access: Default::default(), previews: Default::default() };
         let got = r.read_group(&sid, "orders", "web", "c1", 1000, 10).await.unwrap();
         assert_eq!(got.len(), 2, "{got:?}");
         let first = got.iter().find(|x| x.partition == 0).unwrap();
@@ -2251,7 +2280,7 @@ mod tests {
             );
         let products = crate::secrets::Api::default();
         products.set(router);
-        let r = RollResources { postgres: None, redis: None, api: (String::new(), None, reqwest::Client::new()), products, branches: None, search_guard: None, access: Default::default() };
+        let r = RollResources { postgres: None, redis: None, api: (String::new(), None, reqwest::Client::new()), products, branches: None, search_guard: None, access: Default::default(), previews: Default::default() };
         let m = r.link(LinkKind::Bucket, "photos", "svc_a", &Default::default()).await.unwrap().expect("credentials of its own");
         // Only what it issued is kept with the link: the rest is read at each deploy.
         assert_eq!(m.vars.iter().map(|(k, _)| k.as_str()).collect::<Vec<_>>(), ["AWS_ACCESS_KEY_ID", "AWS_SECRET_ACCESS_KEY"]);
@@ -2290,7 +2319,7 @@ mod tests {
             }));
         let products = crate::secrets::Api::default();
         products.set(router);
-        let r = RollResources { postgres: None, redis: None, api: (String::new(), None, reqwest::Client::new()), products, branches: None, search_guard: None, access: Default::default() };
+        let r = RollResources { postgres: None, redis: None, api: (String::new(), None, reqwest::Client::new()), products, branches: None, search_guard: None, access: Default::default(), previews: Default::default() };
         let m = r.link(LinkKind::Queue, "orders", "svc_a", &Default::default()).await.unwrap().expect("a user of its own");
         let url = &m.vars.iter().find(|(k, _)| k == "AMQP_URL").expect("AMQP_URL").1;
         assert!(url.starts_with("amqp://roll-") && url.ends_with("@127.0.0.1:5672/orders") && !url.contains("admin"), "{url}");
@@ -2316,7 +2345,7 @@ mod tests {
             let st = post("/v1/queues/vhosts/orders/publish", serde_json::json!({ "routing_key": "jobs", "body": format!("job {i}") })).await.unwrap().status();
             assert!(st.is_success(), "{st}");
         }
-        let r = RollResources { postgres: None, redis: None, api: (base.clone(), None, http.clone()), products: crate::secrets::Api::default(), branches: None, search_guard: None, access: Default::default() };
+        let r = RollResources { postgres: None, redis: None, api: (base.clone(), None, http.clone()), products: crate::secrets::Api::default(), branches: None, search_guard: None, access: Default::default(), previews: Default::default() };
         assert_eq!(r.depth("orders", "jobs").await.unwrap(), 3);
         assert!(r.depth("orders", "nope").await.is_err(), "no such queue");
     }
@@ -2338,7 +2367,7 @@ mod tests {
         let run = |cmd: serde_json::Value| http.post(format!("{base}/v1/redis/databases/{id}/command")).json(&serde_json::json!({ "command": cmd })).send();
         assert!(run(serde_json::json!(["RPUSH", "queue:default", "a", "b", "c"])).await.unwrap().status().is_success());
         assert!(run(serde_json::json!(["ZADD", "retry", "1", "due", "99999999999", "later"])).await.unwrap().status().is_success());
-        let r = RollResources { postgres: None, redis: None, api: (base.clone(), None, http.clone()), products: crate::secrets::Api::default(), branches: None, search_guard: None, access: Default::default() };
+        let r = RollResources { postgres: None, redis: None, api: (base.clone(), None, http.clone()), products: crate::secrets::Api::default(), branches: None, search_guard: None, access: Default::default(), previews: Default::default() };
         assert_eq!(r.redis_length(&id, &RedisLength::List("queue:default".into())).await.unwrap(), 3);
         assert_eq!(r.redis_length(&id, &RedisLength::List("queue:none".into())).await.unwrap(), 0, "an empty queue");
         assert_eq!(r.redis_length(&id, &RedisLength::Due("retry".into())).await.unwrap(), 1, "only the job whose time has come");
@@ -2375,7 +2404,7 @@ mod tests {
         tokio::spawn(axum::serve(listener, router.clone()).into_future());
         let products = crate::secrets::Api::default();
         products.set(router);
-        let r = RollResources { postgres: None, redis: None, api: (base.clone(), None, reqwest::Client::new()), products, branches: None, search_guard: None, access: Default::default() };
+        let r = RollResources { postgres: None, redis: None, api: (base.clone(), None, reqwest::Client::new()), products, branches: None, search_guard: None, access: Default::default(), previews: Default::default() };
         let m = r.link(LinkKind::Tasks, "shop", "svc_a", &Default::default()).await.unwrap().expect("a key of its own");
         assert_eq!(m.vars, [("ROLL_TASKS_TOKEN".to_string(), "rtk_own".to_string())]);
         let vars: std::collections::BTreeMap<String, String> = r.link_vars_as(LinkKind::Tasks, "shop", &m.vars).await.unwrap().into_iter().collect();

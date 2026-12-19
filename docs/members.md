@@ -155,8 +155,9 @@ data of its own and the service links a resource with data, because production's
 then (its `DATABASE_URL` is production's). One function decides it (`Store::env_protected`,
 `Apps::env_protected`), asked by rolld's resolver and by apps' own second checks alike, so a
 developer works in previews and in environments with data of their own (`data: "branch"`, a new
-environment's default; sharing production's is production's check, docs/apps/README.md "An
-environment's own data"). An environment not made yet is judged as one without data of its own,
+environment's default: a copy of production's, masked and subset as the project's previews are,
+and protected until each branch is made and masked; sharing production's is production's check,
+docs/apps/README.md "An environment's own data"). An environment not made yet is judged as one without data of its own,
 so on a service that links data a developer's rules don't make one. A service itself (its settings, its links, a deploy hook: what production runs at its
 next deploy) is protected once it has a production environment. A copy of variables
 (`copy_from`, `variables_from`) is a reveal where they come from, judged by that environment's

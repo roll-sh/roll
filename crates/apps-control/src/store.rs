@@ -7947,8 +7947,11 @@ impl Store {
     /// don't reach). Production is; a preview (an ephemeral environment) never is; any other is
     /// while it has no data of its own and the service links a resource with data, because then
     /// production's links reach it (`Apps::variables_for`: its `DATABASE_URL` is production's). An
-    /// environment not made yet is judged as one without data of its own. The one function the
-    /// gate's resolver and apps' own second checks ask ([`crate::Apps::env_protected`]).
+    /// environment not made yet is judged as one without data of its own. One with data of its
+    /// own is too until each branch it gets is made: a branch is a copy of production's rows,
+    /// masked and subset as the project's previews are, and it's recorded only once that's done
+    /// (`Resources::branch`), so a copy waiting on its masks is never a developer's. The one
+    /// function the gate's resolver and apps' own second checks ask ([`crate::Apps::env_protected`]).
     pub fn env_protected(&self, service: &str, env: &str) -> Result<bool> {
         if env == crate::model::PRODUCTION {
             return Ok(true);
@@ -7960,7 +7963,15 @@ impl Store {
             Ok(_) | Err(Error::NotFound(_)) => {}
             Err(e) => return Err(e),
         }
-        Ok(!self.env_data(service, env)? && self.links(service)?.iter().any(|(k, _, _)| *k != crate::model::LinkKind::Service))
+        let links = self.links(service)?;
+        if !links.iter().any(|(k, _, _)| *k != crate::model::LinkKind::Service) {
+            return Ok(false);
+        }
+        if !self.env_data(service, env)? {
+            return Ok(true);
+        }
+        let made: Vec<(String, String)> = self.db.query("SELECT kind, ref FROM env_branches WHERE service = ? AND env = ?", [service, env], |r| Ok((r.get(0)?, r.get(1)?)))?;
+        Ok(links.iter().filter(|(k, ..)| k.branches()).any(|(k, r, _)| !made.iter().any(|(mk, mr)| mk == k.as_str() && mr == r)))
     }
 
     pub fn env_data(&self, service: &str, env: &str) -> Result<bool> {

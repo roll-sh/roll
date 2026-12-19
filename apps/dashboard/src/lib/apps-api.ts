@@ -844,7 +844,7 @@ export interface EnvironmentPut {
   preflight?: string[] | null;
   /** false: its schedules don't run (deploys and runs still do). */
   scheduled?: boolean;
-  /** Data of its own: a branch of each database it links (a new environment's default); `"none"` (or null) shares production's, which asks production's check (reveal there, a fresh sign-in). */
+  /** Admin only. Data of its own: a branch of each database it links, masked and subset as the project's previews are (a new environment's default); `"none"` (or null) shares production's, which asks production's check (reveal there, a fresh sign-in). */
   data?: "branch" | "none" | null;
   branch?: string | null;
   /** Its name on the roll domain (`<hostname>.<domain>`): the old one stops answering. */

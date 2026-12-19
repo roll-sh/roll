@@ -4052,8 +4052,23 @@ a preview's is roll previews' to branch: both are refused (400)
   sleeps like any other). A template (MySQL, MongoDB, Redis, RabbitMQ) is a service of its own
   whose every environment already holds its own data, so an app's link to it reaches its
   environment of the same name either way. A branch that can't be made at the create (the product
-  away) leaves that database out, said in the log, never production's, and the next deploy makes
-  it; the create never fails for it.
+  away, its masks failing) leaves that database out, said in the log, never production's, and the
+  next deploy makes it (a deploy whose branch can't be made fails before anything starts); the
+  create never fails for it.
+- **A copy of production's, masked and subset as the project's previews are.** Each branch is
+  made in the mode roll previews' settings give that resource (their `data` and `resources`: a
+  full copy, its structure only, or a subset of its rows) and masked with the project's masks
+  (their rules, what's masked by default, the project's salt) before anything connects to it:
+  roll previews' own `Engine::masked_branch` (rolld's `Resources::branch`), never a second
+  masking in roll apps. Settings that can't be read, a mask that fails, a resource the settings
+  `skip`, or a node without roll previews: no branch, that database left out, never production's.
+  A branch is recorded for the environment only once it's masked, and until each one is the
+  environment is protected for members (`Store::env_protected`), as one sharing production's is;
+  then it's a developer's, as a preview is. It's masked once, when it's made: a rule changed later
+  reaches it when it's made again (`--data none`, then `--data branch`), never by masking under
+  code that's running.
+- **`data` is still an admin's field** at the gate (`admin_if_field`): choosing an environment's
+  data (`"branch"` too) is the admin's; anyone else's new environment takes the default.
 - **A kind that can't be branched keeps sharing.** A service whose linked data is only kinds no
   branch is made of (a roll tasks tenant) shares production's, said by the environment's
   `cannot_branch` and the dashboard's line ("can't have its own yet").
@@ -4061,7 +4076,11 @@ a preview's is roll previews' to branch: both are refused (400)
   turning a branch off, on a service that links data, hands that environment's code production's
   databases: it asks production's check ("Permissions and MCP"), 403 "sharing production's
   database with staging … needs reveal on production as well as deploy" for a token without
-  reveal there, `step_up_required` for a stale session.
+  reveal there, `step_up_required` for a stale session. So does every other way to a lasting
+  environment that shares (review 36): a new one on a service whose linked data can't be branched
+  ("sharing production's tasks tenant with tmp …"), and `ephemeral: false` on an ephemeral
+  environment with no data of its own (keeping it, unless the same `PUT` gives it
+  `data: "branch"`), whose links a preview never got.
 - **Existing environments keep what they have.** One made before this default that shares
   production's data isn't changed behind it: its answer says `shares_production_data: true`, the
   dashboard shows one line on it ("Shares production's database", with "Give it its own data",
@@ -7340,6 +7359,14 @@ app installed and no roll code mirror. `git_source.rs` is the whole of it:
   carries no credentials, and goes through the same public-only client as webhooks and drains
   (`net::client`: every resolved address checked, no redirects, a timeout), plus the
   literal-address check, since an IP literal skips the resolver.
+- **Not a repository on roll code here**: a Git URL on roll's own host (its API's, its
+  dashboard's or roll code's Git address, `Sources::git_base`) is refused on create and on
+  `PATCH` (400: use `repo`), so a private repo never deploys past its checks with a login. Hosts
+  are compared as names (lowercase, IDNA-mapped, a trailing dot dropped: `roll.sh.` is
+  `roll.sh`), without the port: any port of roll's host is roll's. An IP literal of roll's host
+  isn't refused by name; it fails TLS unless the certificate names the address, and `http://` is
+  only allowed where private addresses are. A service made with one before the refusal keeps it
+  as it is (deploys, the hook and the watch don't ask again); changing its source asks.
 - **Private repositories** on GitLab, Bitbucket, Gitea or any smart-HTTP host (Render's,
   Vercel's, Netlify's): the service's own login (`PUT …/git-login`, `git_login` when it's made,
   `roll apps git-login`, Settings' "Private repository": a deploy token, an app password or an

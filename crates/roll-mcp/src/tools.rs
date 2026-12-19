@@ -1667,7 +1667,7 @@ static TOOLS: &[Tool] = &[
         bnull("mirror", Ty::Obj, "{environment, percent (1-100)}: a copy of that share of GET and HEAD requests goes to another environment of this service; clear it to stop"),
         bnull("snippets", Ty::Arr, "At most 5 [{at: head|body_end, html}]: its own HTML put before </head> or </body> of every HTML page (an analytics or chat tag); clear it for none"),
         bnull("split", Ty::Obj, "A split test: {environment, percent (1-99)}: that share of visitors (kept by a cookie roll sets) is served by another environment of this service; clear it to end it"),
-        bnull("data", Ty::Str, "\"branch\" (a new environment's default): data of its own, a branch of each database it links in place of the databases (not production or a preview); \"none\" or clearing it shares production's databases, deleting the branches, which needs reveal on production too and a fresh sign-in"),
+        bnull("data", Ty::Str, "Admin only. \"branch\" (a new environment's default): data of its own, a branch of each database it links in place of the databases, masked and subset as the project's previews are (not production or a preview); \"none\" or clearing it shares production's databases, deleting the branches, which needs reveal on production too and a fresh sign-in"),
     ]),
     t("apps_update_service", "Update a service", "Change a service's name, source, build or run settings (fields given are changed; run takes alerts {memory_pct, error_pct, p95_ms} for metric alerts).", "apps", "PATCH", "/v1/apps/services/{service}", &[
         SERVICE,

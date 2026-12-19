@@ -1369,11 +1369,15 @@ impl Apps {
         Ok(())
     }
 
-    /// Whether a URL's host is this roll's own (its API's or its dashboard's public address).
+    /// Whether a URL's host is this roll's own: its API's, its dashboard's or roll code's Git
+    /// address (`Sources::git_base`). Hosts are compared as names (lowercase, IDNA-mapped by
+    /// `url`, a trailing dot dropped: `roll.sh.` is `roll.sh`), without their ports: any port of
+    /// roll's own host is roll's.
     fn is_own_host(&self, url: &str) -> bool {
-        let host = |u: &str| url::Url::parse(u).ok().and_then(|u| u.host_str().map(str::to_ascii_lowercase));
+        let host = |u: &str| url::Url::parse(u).ok().and_then(|u| u.host_str().map(|h| h.trim_end_matches('.').to_ascii_lowercase()));
         let Some(h) = host(url) else { return false };
-        [&self.cfg.api_url, &self.cfg.web_url].into_iter().flatten().any(|own| host(own).as_deref() == Some(h.as_str()))
+        let git = self.deps.sources.as_ref().and_then(|s| s.git_base());
+        [self.cfg.api_url.as_deref(), self.cfg.web_url.as_deref(), git.as_deref()].into_iter().flatten().any(|own| host(own).as_deref() == Some(h.as_str()))
     }
 
     /// `who`: whoever asks, and whether they may deploy production in the project (`deploys`),
@@ -4284,7 +4288,7 @@ impl Apps {
             // A name nobody can guess: names may be global (Redis'), and one someone made first
             // would be refused, never adopted.
             let name = format!("roll-apps-{}", crate::model::random(12));
-            let made = self.deps.resources.branch(kind, &r, &name).await?.ok_or_else(|| anyhow::anyhow!("{} {r} can't be branched on this node", kind.as_str()))?;
+            let made = self.deps.resources.branch(&svc.project, kind, &r, &name).await?.ok_or_else(|| anyhow::anyhow!("{} {r} can't be branched on this node", kind.as_str()))?;
             let (sid, e, rr) = (svc.id.clone(), env.to_string(), r.clone());
             self.db(move |s| s.put_env_branch(&sid, &e, kind, &rr, &made)).await?;
         }

@@ -155,7 +155,7 @@ function useService(id: string, envName: string | undefined) {
 const NEW_ENV = "\u0000new";
 
 /** A new environment: its name, for a repo the branch that deploys to it on every push, and
- *  the environment whose variables it starts with. */
+ *  the environment whose variables it starts with. Its data is its own by default, said once. */
 function NewEnvironment({
   repo,
   envs,
@@ -215,6 +215,7 @@ function NewEnvironment({
       <button type="button" className={btn} onClick={onCancel}>
         Cancel
       </button>
+      <p className="basis-full text-[12px] text-muted">Each database it links is its own: a copy of production's, masked and subset as the project's previews are.</p>
     </form>
   );
 }

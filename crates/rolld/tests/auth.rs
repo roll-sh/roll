@@ -1835,8 +1835,9 @@ async fn a_member_reaches_the_projects_databases_and_services_as_their_role_allo
     assert_eq!(values(bob, "production").await.0, 403, "production's values are its admins'");
     // An environment sharing production's data (an admin's choice, made before anything was
     // linked) is production's to a developer once the service links a database (its REDIS_URL is
-    // the protected database's); one with data of its own (a new one's default, staging's) stays
-    // theirs.
+    // the protected database's). One with data of its own (a new one's default, staging's) is
+    // theirs once its branch is made: a copy of production's rows, masked as the project's
+    // previews mask them, and protected until then (review 36, finding 1).
     let (s, v) = does(ada, M::PUT, format!("{svc}/environments/shared"), Some(serde_json::json!({ "data": "none" })), None).await;
     assert!(s < 300, "an admin makes shared sharing production's data: {s} {v}");
     let (s, v) = does(ada, M::PUT, format!("{svc}/links/redis/{id}"), Some(serde_json::json!({})), None).await;
@@ -1844,6 +1845,10 @@ async fn a_member_reaches_the_projects_databases_and_services_as_their_role_allo
     let (s, v) = values(bob, "shared").await;
     assert_eq!(s, 403, "shared without data of its own gets production's links: {v}");
     assert_eq!(does(bob, M::POST, format!("{svc}/environments/shared/deploys"), Some(serde_json::json!({})), None).await.0, 403);
+    let (s, v) = values(bob, "staging").await;
+    assert_eq!(s, 403, "staging's branch of the cache isn't made yet: {v}");
+    let (s, v) = does(ada, M::PUT, format!("{svc}/environments/staging"), Some(serde_json::json!({ "data": "branch" })), None).await;
+    assert!(s < 300 && v["data"]["branches"][0]["kind"] == "redis", "its branch made as the project's previews say: {s} {v}");
     let (s, v) = values(bob, "staging").await;
     assert_eq!(s, 200, "a developer reads an environment with data of its own: {v}");
     // Nor copies shared's values into one that's theirs: a copy is a reveal where it comes from.

@@ -2084,27 +2084,46 @@ fn need_fresh(ext: &Extensions, what: &str) -> Result<(), Error> {
 
 /// Whether a `PUT` of environment `env` (`before`: as answered, null while it's new) chooses
 /// production's data for it, which hands its code production's databases (review 34, product
-/// gap 1), so it asks [`Apps::check_production_code`]: `data: "none"` (or null) on a new
-/// environment, or on one with data of its own, of a service that links data. Production's is
-/// the databases themselves, a preview's roll previews' branch: neither is asked. What it does,
-/// for the refusal.
+/// gap 1), so it asks [`Apps::check_production_code`]. Production's is the databases themselves,
+/// a preview's roll previews' branch: neither is asked. What it does, for the refusal. Of a
+/// service that links data:
+/// - `data: "none"` (or null) on a new environment, or on one with data of its own;
+/// - a new preview (`pv-`, or `ephemeral`) made with no `data`: it shares unless roll previews
+///   branches it, and roll previews asks as the operator, whom the check never stops;
+///   `ephemeral` is the caller's to choose, so it isn't let past the check (review of #3046);
+/// - a new environment made with no `data` when nothing it links can be branched (a roll tasks
+///   tenant only): it keeps sharing production's (review 36, finding 3);
+/// - `ephemeral: false` on an ephemeral environment with no data of its own, unless the same
+///   `PUT` gives it its own (`data: "branch"`): it becomes a lasting one sharing production's,
+///   whose links a preview never got (review 36, finding 2).
 async fn shares_production_data(apps: &Arc<Apps>, id: &str, env: &str, put: &Value, before: &Value) -> Result<Option<String>, Error> {
-    let none = matches!(put.get("data"), Some(Value::Null)) || put.get("data").and_then(Value::as_str) == Some("none");
-    // A preview's environment (`pv-`, or ephemeral) has no data of its own: made new without a
-    // `data`, it shares production's too unless roll previews branches it, and roll previews asks
-    // as the operator, whom the check never stops. `ephemeral` is the caller's to choose (a `pv-`
-    // name is roll previews' only), so it isn't let past the check (review of #3046).
-    let preview = env.starts_with("pv-") || put.get("ephemeral") == Some(&Value::Bool(true)) || before.get("ephemeral") == Some(&Value::Bool(true));
-    let shares = match before.is_null() {
-        true => none || (preview && put.get("data").is_none()),
-        false => none && before.get("data").is_some(),
-    };
-    if !shares || env == crate::model::PRODUCTION {
+    use crate::model::LinkKind;
+    if env == crate::model::PRODUCTION {
         return Ok(None);
     }
     let sid = id.to_string();
     let links = apps.db(move |s| s.links(&sid)).await?;
-    Ok(links.iter().any(|(k, _, _)| *k != crate::model::LinkKind::Service).then(|| format!("sharing production's database with {env} (its code writes production's data, a migration too)")))
+    let data: std::collections::BTreeSet<LinkKind> = links.into_iter().map(|(k, _, _)| k).filter(|k| *k != LinkKind::Service).collect();
+    if data.is_empty() {
+        return Ok(None);
+    }
+    let asked = put.get("data");
+    let none = matches!(asked, Some(Value::Null)) || asked.and_then(Value::as_str) == Some("none");
+    let own = asked.and_then(Value::as_str) == Some("branch");
+    let preview = env.starts_with("pv-") || put.get("ephemeral") == Some(&Value::Bool(true)) || before.get("ephemeral") == Some(&Value::Bool(true));
+    let kept = before.get("ephemeral") == Some(&Value::Bool(true)) && put.get("ephemeral") == Some(&Value::Bool(false));
+    let branches = data.iter().any(|k| k.branches());
+    let shares = match before.is_null() {
+        true => none || (asked.is_none() && (preview || !branches)),
+        false => (none && before.get("data").is_some()) || (kept && !own && before.get("data").is_none()),
+    };
+    if !shares {
+        return Ok(None);
+    }
+    Ok(Some(match branches {
+        true => format!("sharing production's database with {env} (its code writes production's data, a migration too)"),
+        false => format!("sharing production's {} with {env} (it can't be branched: its code reads and changes production's own, its tasks too)", data.iter().map(|k| if *k == LinkKind::Tasks { "tasks tenant" } else { k.as_str() }).collect::<Vec<_>>().join(" and ")),
+    }))
 }
 
 /// [`Apps::check_production_code`] for this request: a fresh session, `reveal` on production too
