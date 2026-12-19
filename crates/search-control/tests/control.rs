@@ -2600,6 +2600,38 @@ async fn browsers_search_with_browser_keys() {
             let (s, v) = as_derived(&e, &acme, reqwest::Method::POST, p, None).await;
             assert!(s == 400 && v.to_string().contains("isn't available to a browser key"), "{p}: {s} {v}");
         }
+        // Nor what reads past its filter where a role query's reader is answered as the
+        // references answer: a point in time someone else opened (any other reader of its index
+        // searches it), the shard's term statistics, an `index_filter` decided on the shard.
+        let r = e.post(&format!("{path}/request"), json!({"method": "POST", "path": "/products/_pit?keep_alive=1m", "body": null})).await;
+        let pit = body(&r)["id"].as_str().unwrap_or_default().to_string();
+        assert!(r["status"] == 200 && !pit.is_empty(), "{r}");
+        let derived = |method: reqwest::Method, p: &'static str, b: Option<Value>| {
+            let r = e.http.request(method, format!("{}{p}", e.es)).header("authorization", format!("ApiKey {acme}"));
+            let r = match b {
+                Some(b) => r.json(&b),
+                None => r,
+            };
+            async move {
+                let r = r.send().await.unwrap();
+                (r.status().as_u16(), r.text().await.unwrap())
+            }
+        };
+        for (m, p, b) in [
+            (reqwest::Method::POST, "/_search", Some(json!({"pit": {"id": pit}}))),
+            (reqwest::Method::GET, "/products/_termvectors/1?term_statistics=true&field_statistics=true", None),
+            (reqwest::Method::POST, "/products/_field_caps?fields=*", Some(json!({"index_filter": {"match_all": {}}}))),
+        ] {
+            let (s, t) = derived(m.clone(), p, b).await;
+            assert!(s == 400 && t.contains("isn't available to a browser key"), "{m} {p}: {s} {t}");
+        }
+        // `_terms_enum` is its one API with an `index_filter`: under its filter it reads no
+        // shard, whatever the filter would say of the documents it can't see.
+        for filter in [json!({"match_all": {}}), json!({"term": {"tenant": "nobody"}})] {
+            let (s, t) = derived(reqwest::Method::POST, "/products/_terms_enum", Some(json!({"field": "tenant.keyword", "index_filter": filter}))).await;
+            let v: Value = serde_json::from_str(&t).unwrap_or_default();
+            assert!(s == 200 && v["terms"] == json!([]), "{s} {t}");
+        }
         // Origins narrow the cluster's: a browser on another page is refused.
         let paged = sign(&secret, json!({"key": pid, "cluster": "dshop", "exp": exp, "origins": ["https://Shop.Example.com:443"]}));
         assert_eq!(as_derived(&e, &paged, reqwest::Method::POST, "/products/_search", Some("https://shop.example.com")).await.0, 200);
@@ -3156,6 +3188,11 @@ async fn a_filtered_key_reads_only_its_documents_through_every_lookup() {
         // refusal, or the key's window.
         let (browser, expensive, window) = ("isn't available to a browser key", "'search.allow_expensive_queries' is set to false", "for a browser key");
         let post = reqwest::Method::POST;
+        // A point in time the owner holds open: any reader of its index may search one someone
+        // else opened, never a browser key.
+        let r = e.post("/v1/search/clusters/shop/request", json!({"method": "POST", "path": "/products/_pit?keep_alive=1m", "body": null})).await;
+        let pit = body(&r)["id"].as_str().unwrap_or_default().to_string();
+        assert!(r["status"] == 200 && !pit.is_empty(), "{r}");
         let refused = [
             (post.clone(), "/products/_search?q=title:sh*", None, browser),
             (post.clone(), "/products/_search", Some(json!({"query": {"bool": {"filter": [{"wildcard": {"title": "s*"}}]}}})), expensive),
@@ -3178,8 +3215,11 @@ async fn a_filtered_key_reads_only_its_documents_through_every_lookup() {
             (post.clone(), "/products/_terms_enum", Some(json!({"field": "color.keyword", "size": 1001})), browser),
             (post.clone(), "/products/_search?scroll=1m", Some(json!({})), browser),
             (post.clone(), "/products/_pit?keep_alive=1m", None, browser),
+            (post.clone(), "/_search", Some(json!({"pit": {"id": pit}})), browser),
             (post.clone(), "/products/_async_search?keep_on_completion=true", Some(json!({})), browser),
             (reqwest::Method::GET, "/products/_termvectors/1", None, browser),
+            (reqwest::Method::GET, "/products/_termvectors/1?term_statistics=true&field_statistics=true", None, browser),
+            (post.clone(), "/products/_field_caps?fields=*", Some(json!({"index_filter": {"match_all": {}}})), browser),
             (post.clone(), "/products/_explain/1", Some(json!({"query": {"match_all": {}}})), browser),
         ];
         for (m, p, b, why) in refused {
@@ -5718,9 +5758,7 @@ impl FakeSecrets {
 }
 
 fn refused(r: search_control::secret_refs::Refused) -> String {
-    match r {
-        search_control::secret_refs::Refused::Forbidden(m) | search_control::secret_refs::Refused::Invalid(m) | search_control::secret_refs::Refused::Conflict(m) => m,
-    }
+    r.message().to_string()
 }
 
 #[async_trait::async_trait]
@@ -6581,6 +6619,8 @@ mod cloud_repositories;
 mod grpc;
 #[path = "control/roll_stream.rs"]
 mod roll_stream;
+#[path = "control/roll_postgres.rs"]
+mod roll_postgres;
 use grpc::grpc;
 
 fn gzip(raw: &[u8]) -> Vec<u8> {
@@ -7807,15 +7847,20 @@ async fn results_across_clusters_equal_one_clusters() {
         let (s, v) = e.es(&shrinks, "pass-word-1", Method::POST, "/items/_search", Some(json!({ "pit": { "id": pit } }))).await;
         assert_eq!((s, v["error"]["type"].as_str()), (400, Some("action_request_validation_exception")), "{v}");
 
-        // One cluster's point in time is its opener's too: another user can't search or close it.
+        // One cluster's point in time is searched by whoever holds its id and may read its
+        // index, under their own roles, as Elasticsearch's is (a point in time over linked
+        // clusters stays its opener's: above). Another user still can't close it.
         let (_, v) = e.es(&near, &near_pw, Method::POST, "/items/_pit?keep_alive=1m", None).await;
         let local = v["id"].as_str().unwrap().to_string();
-        let (s, v) = e.es(&other, "pass-word-1", Method::POST, "/_search", Some(json!({ "pit": { "id": local } }))).await;
-        assert!(missing(s, &v), "{s} {v}");
+        let (s, v) = e.es(&near, &near_pw, Method::POST, "/_search", Some(json!({ "pit": { "id": local }, "size": 0 }))).await;
+        let total = v["hits"]["total"]["value"].as_i64();
+        assert!(s == 200 && total.is_some_and(|n| n > 0), "its opener's search: {s} {v}");
+        let (s, v) = e.es(&other, "pass-word-1", Method::POST, "/_search", Some(json!({ "pit": { "id": local }, "size": 0 }))).await;
+        assert_eq!((s, v["hits"]["total"]["value"].as_i64()), (200, total), "another reader of its index: {v}");
         let (s, v) = e.es(&other, "pass-word-1", Method::DELETE, "/_pit", Some(json!({ "id": local }))).await;
         assert_eq!((s, v["num_freed"].as_i64()), (404, Some(0)), "{v}");
         let (s, v) = e.es(&near, &near_pw, Method::POST, "/_search", Some(json!({ "pit": { "id": local }, "size": 0 }))).await;
-        assert_eq!(s, 200, "still its opener's: {v}");
+        assert_eq!(s, 200, "still open: {v}");
     }
 }
 

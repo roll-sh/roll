@@ -96,8 +96,13 @@ fn breadth(path: &str, keys: Option<&[String]>) -> (u8, std::cmp::Reverse<usize>
 
 /// The registrations a lasting-access approval is for (docs/secrets.md, "Approved reveals"). A
 /// `bootstrap` (one more machine logs in as a workload identity) and a `promote` (a gated
-/// environment's values copied into another) are made once; a `backup` schedule is the project's.
-pub const REGISTRATIONS: &[&str] = &["sync", "identity", "reference", "hosts", "export", "gateway", "bootstrap", "backup", "promote"];
+/// environment's values copied into another) are made once; a `backup` schedule is the project's;
+/// a `preview` is one of roll previews' rules that a trusted preview reads the environment by
+/// (`crate::lasting::PreviewRead`); a `value-reference` (a value's `${env.KEY}` into it) and an
+/// `import` (a folder importing one of its folders) let another environment's readers read it, and
+/// a `base` (a trusted ephemeral environment on it) lets that one's readers read all of it
+/// (`crate::gated_links`).
+pub const REGISTRATIONS: &[&str] = &["sync", "identity", "reference", "hosts", "export", "gateway", "bootstrap", "backup", "promote", "preview", "value-reference", "import", "base"];
 
 /// Who may log in as a workload identity (an identity's lasting access, a bootstrap token's): its
 /// kind and what a login must show, as the identity holds them. Public parts only: the pinned keys
@@ -286,6 +291,10 @@ impl Lasting {
             "hosts" => format!("{} in {at} goes to {} through placeholders until it's unbound", self.name, self.to),
             "export" => format!("{at} is shared with {} until it's unshared", self.to),
             "gateway" => format!("gateway {} relays {}'s credentials as you until it's removed", self.name, self.environment),
+            "preview" => format!("{} reads {at}{keys} by its rule {} until it's turned off", self.to, self.name),
+            "value-reference" => format!("{} in {} references {at}{keys}: everyone who reads {} reads it until the reference is removed", self.name, self.to, self.to),
+            "import" => format!("{} imports {at}: everyone who reads {} reads it until the import is removed", self.to, self.to),
+            "base" => format!("{} is a trusted ephemeral environment on {}: everyone who reads it reads every value of {} until it's deleted", self.name, self.environment, self.environment),
             other => format!("{other} {} reads {at}{keys} for {} until it's removed", self.name, self.to),
         }
     }
@@ -621,8 +630,11 @@ impl RevealGate {
     /// [`RevealGate::lasting`] inside the write that makes registration `l` (`l.environment` one
     /// environment): its approval used there, so the registration and every approval it uses
     /// happen together or not at all (a promote's change, or the change request it opens). Only
-    /// the database: the write may run it again.
-    pub(crate) fn lasting_in(&self, c: &Conn<'_>, caller: &Caller, project: &str, l: &Lasting, now: i64) -> Result<()> {
+    /// the database: the write may run it again. A tool call through roll's MCP server is refused
+    /// where an approval would be spent, as [`RevealGate::lasting`] refuses it. Answers the
+    /// approval it used, for the registration's own write to record (none where `l.environment`
+    /// doesn't ask).
+    pub(crate) fn lasting_in(&self, c: &Conn<'_>, caller: &Caller, project: &str, l: &Lasting, now: i64) -> Result<crate::lasting::Lasted> {
         let env_id: Option<String> = c
             .query_row(
                 "SELECT id FROM environments WHERE project_id = ? AND slug = ? AND forgotten_at IS NULL AND protected = 1 AND COALESCE(reveal_approval, 0) = 1",
@@ -630,7 +642,12 @@ impl RevealGate {
                 |r| r.get(0),
             )
             .optional()?;
-        let Some(env_id) = env_id else { return Ok(()) };
+        let Some(env_id) = env_id else { return Ok(Default::default()) };
+        // An approval is the person's to spend, never their agent's: refused here as
+        // [`RevealGate::lasting`] refuses it, whatever its callers checked first.
+        if caller.through_mcp_server() {
+            return Err(mcp_refusal(&format!("this registration ({})", l.what()), &l.environment));
+        }
         let id: Option<String> = c
             .query_row(
                 "SELECT id FROM reveal_requests WHERE env_id = ? AND person = ? AND requested_by = ? AND kind = 'lasting' AND digest = ? AND state = 'approved' AND decided_at > ? ORDER BY decided_at LIMIT 1",
@@ -641,7 +658,8 @@ impl RevealGate {
         let Some(id) = id else { return Err(lasting_refusal(project, l)) };
         let mac = self.keys.as_deref().ok_or_else(|| Error::Unavailable("roll secrets is sealed".into()))?;
         c.execute("UPDATE reveal_requests SET state = 'used', used_at = ? WHERE id = ? AND state = 'approved'", params![now, id])?;
-        audit::record(c, mac, project, caller, "reveal_request.use", Some(&l.environment), Some(&l.folder()), l.keys.as_deref().unwrap_or_default(), &format!("lasting access under {id}: {}", l.what()), now)
+        audit::record(c, mac, project, caller, "reveal_request.use", Some(&l.environment), Some(&l.folder()), l.keys.as_deref().unwrap_or_default(), &format!("lasting access under {id}: {}", l.what()), now)?;
+        Ok(crate::lasting::Lasted::one(env_id, id))
     }
 }
 
@@ -652,8 +670,27 @@ fn lasting_refusal(project: &str, l: &Lasting) -> Error {
         format!(
             "{what}: that's lasting access to {env}, whose protection asks for approved reveals, so it needs another person's approval for exactly this first (a look approval never pays for it): ask for it (POST /v1/secrets/projects/{project}/environments/{env}/reveal-requests {{\"kind\": \"lasting\", \"lasting\": <this answer's lasting>, \"reason\"}}, `roll secrets -e {env} reveal-requests open --lasting '<it>'`, or the dashboard) and make it again once it's approved: an approval is good for this one, once, within an hour, from the session or token that asked"
         ),
-        Box::new(l.clone()),
+        Box::new(LastingAsk { project: project.to_string(), lasting: l.clone() }),
     )
+}
+
+/// What a `lasting_approval_required` refusal hands back: the registration as it is (sent back
+/// whole as a request's `lasting`) and the project whose environment asks, which another product's
+/// refusal doesn't say by its path.
+#[derive(Debug, Clone)]
+pub struct LastingAsk {
+    pub project: String,
+    pub lasting: Lasting,
+}
+
+impl LastingAsk {
+    /// The refusal's fields: `lasting` and `project`.
+    pub fn fields(&self) -> serde_json::Map<String, serde_json::Value> {
+        let mut m = serde_json::Map::new();
+        m.insert("lasting".into(), serde_json::to_value(&self.lasting).unwrap_or_default());
+        m.insert("project".into(), serde_json::Value::String(self.project.clone()));
+        m
+    }
 }
 
 /// Asking to reveal (`POST …/reveal-requests`).

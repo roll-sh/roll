@@ -1,0 +1,4882 @@
+{
+  "description" : "the read side under document and field level security as Elasticsearch answers it: term vectors' statistics under a role query, a point in time searched by a reader who didn't open it, index_filter under a role query and field security (field caps, _terms_enum, a point in time), a sort, collapse or suggester on a hidden field, the suggest URL parameters, and Smile answers",
+  "steps" : [
+    {
+      "req" : "PUT /esm-rp-1",
+      "body" : {
+        "settings" : {
+          "index" : {
+            "number_of_shards" : 1
+          }
+        },
+        "mappings" : {
+          "properties" : {
+            "tenant" : {
+              "type" : "keyword"
+            },
+            "docid" : {
+              "type" : "keyword"
+            },
+            "title" : {
+              "type" : "text",
+              "term_vector" : "with_positions_offsets"
+            },
+            "n" : {
+              "type" : "long"
+            },
+            "when" : {
+              "type" : "date"
+            },
+            "secret" : {
+              "type" : "keyword"
+            },
+            "secret_n" : {
+              "type" : "long"
+            },
+            "sugg" : {
+              "type" : "completion"
+            },
+            "empty_kw" : {
+              "type" : "keyword"
+            }
+          }
+        }
+      },
+      "status" : 200,
+      "response" : {
+        "acknowledged" : true,
+        "shards_acknowledged" : true,
+        "index" : "esm-rp-1"
+      },
+      "response_headers" : {
+        "content-type" : "application/json"
+      }
+    },
+    {
+      "req" : "PUT /esm-rp-2",
+      "body" : {
+        "settings" : {
+          "index" : {
+            "number_of_shards" : 1
+          }
+        },
+        "mappings" : {
+          "properties" : {
+            "tenant" : {
+              "type" : "keyword"
+            },
+            "docid" : {
+              "type" : "keyword"
+            },
+            "title" : {
+              "type" : "text",
+              "term_vector" : "with_positions_offsets"
+            },
+            "n" : {
+              "type" : "long"
+            },
+            "when" : {
+              "type" : "date"
+            },
+            "secret" : {
+              "type" : "keyword"
+            },
+            "secret_n" : {
+              "type" : "long"
+            },
+            "sugg" : {
+              "type" : "completion"
+            },
+            "empty_kw" : {
+              "type" : "keyword"
+            }
+          }
+        }
+      },
+      "status" : 200,
+      "response" : {
+        "acknowledged" : true,
+        "shards_acknowledged" : true,
+        "index" : "esm-rp-2"
+      },
+      "response_headers" : {
+        "content-type" : "application/json"
+      }
+    },
+    {
+      "req" : "PUT /esm-rp-1/_doc/v1?refresh=true",
+      "body" : {
+        "tenant" : "a",
+        "docid" : "v1",
+        "title" : "apple banana",
+        "n" : 1,
+        "when" : "2026-01-01",
+        "secret" : "s1",
+        "secret_n" : 100,
+        "sugg" : "apple"
+      },
+      "status" : 201,
+      "response" : {
+        "_index" : "esm-rp-1",
+        "_id" : "v1",
+        "_version" : 1,
+        "result" : "created",
+        "forced_refresh" : true,
+        "_shards" : {
+          "total" : 2,
+          "successful" : 1,
+          "failed" : 0
+        },
+        "_seq_no" : 0,
+        "_primary_term" : 1
+      },
+      "response_headers" : {
+        "content-type" : "application/json"
+      }
+    },
+    {
+      "req" : "PUT /esm-rp-1/_doc/v2?refresh=true",
+      "body" : {
+        "tenant" : "a",
+        "docid" : "v2",
+        "title" : "apple cherry",
+        "n" : 2,
+        "when" : "2026-01-02",
+        "secret" : "s2",
+        "secret_n" : 200,
+        "sugg" : "apricot"
+      },
+      "status" : 201,
+      "response" : {
+        "_index" : "esm-rp-1",
+        "_id" : "v2",
+        "_version" : 1,
+        "result" : "created",
+        "forced_refresh" : true,
+        "_shards" : {
+          "total" : 2,
+          "successful" : 1,
+          "failed" : 0
+        },
+        "_seq_no" : 1,
+        "_primary_term" : 1
+      },
+      "response_headers" : {
+        "content-type" : "application/json"
+      }
+    },
+    {
+      "req" : "PUT /esm-rp-1/_doc/h1?refresh=true",
+      "body" : {
+        "tenant" : "b",
+        "docid" : "h1",
+        "title" : "apple zebra",
+        "n" : 7,
+        "when" : "2026-02-01",
+        "secret" : "s3",
+        "secret_n" : 900,
+        "sugg" : "zebra"
+      },
+      "status" : 201,
+      "response" : {
+        "_index" : "esm-rp-1",
+        "_id" : "h1",
+        "_version" : 1,
+        "result" : "created",
+        "forced_refresh" : true,
+        "_shards" : {
+          "total" : 2,
+          "successful" : 1,
+          "failed" : 0
+        },
+        "_seq_no" : 2,
+        "_primary_term" : 1
+      },
+      "response_headers" : {
+        "content-type" : "application/json"
+      }
+    },
+    {
+      "req" : "PUT /esm-rp-1/_doc/h2?refresh=true",
+      "body" : {
+        "tenant" : "b",
+        "docid" : "h2",
+        "title" : "zebra zebra",
+        "n" : 8,
+        "when" : "2026-02-02",
+        "secret" : "s3",
+        "secret_n" : 800,
+        "sugg" : "zulu"
+      },
+      "status" : 201,
+      "response" : {
+        "_index" : "esm-rp-1",
+        "_id" : "h2",
+        "_version" : 1,
+        "result" : "created",
+        "forced_refresh" : true,
+        "_shards" : {
+          "total" : 2,
+          "successful" : 1,
+          "failed" : 0
+        },
+        "_seq_no" : 3,
+        "_primary_term" : 1
+      },
+      "response_headers" : {
+        "content-type" : "application/json"
+      }
+    },
+    {
+      "req" : "PUT /esm-rp-2/_doc/w1?refresh=true",
+      "body" : {
+        "tenant" : "a",
+        "docid" : "w1",
+        "title" : "apple walnut",
+        "n" : 50,
+        "when" : "2027-01-01",
+        "secret" : "s9",
+        "secret_n" : 5000,
+        "sugg" : "walnut"
+      },
+      "status" : 201,
+      "response" : {
+        "_index" : "esm-rp-2",
+        "_id" : "w1",
+        "_version" : 1,
+        "result" : "created",
+        "forced_refresh" : true,
+        "_shards" : {
+          "total" : 2,
+          "successful" : 1,
+          "failed" : 0
+        },
+        "_seq_no" : 0,
+        "_primary_term" : 1
+      },
+      "response_headers" : {
+        "content-type" : "application/json"
+      }
+    },
+    {
+      "req" : "PUT /esm-rp-2/_doc/w2?refresh=true",
+      "body" : {
+        "tenant" : "b",
+        "docid" : "w2",
+        "title" : "zebra walnut",
+        "n" : 60,
+        "when" : "2027-06-01",
+        "secret" : "s9",
+        "secret_n" : 6000,
+        "sugg" : "wasabi"
+      },
+      "status" : 201,
+      "response" : {
+        "_index" : "esm-rp-2",
+        "_id" : "w2",
+        "_version" : 1,
+        "result" : "created",
+        "forced_refresh" : true,
+        "_shards" : {
+          "total" : 2,
+          "successful" : 1,
+          "failed" : 0
+        },
+        "_seq_no" : 1,
+        "_primary_term" : 1
+      },
+      "response_headers" : {
+        "content-type" : "application/json"
+      }
+    },
+    {
+      "req" : "PUT /_security/role/esm-rp-dr",
+      "body" : {
+        "indices" : [
+          {
+            "names" : [
+              "esm-rp-*"
+            ],
+            "privileges" : [
+              "read"
+            ],
+            "query" : {
+              "term" : {
+                "tenant" : "a"
+              }
+            }
+          }
+        ]
+      },
+      "status" : 200,
+      "response" : {
+        "role" : {
+          "created" : true
+        }
+      },
+      "response_headers" : {
+        "content-type" : "application/json"
+      }
+    },
+    {
+      "req" : "PUT /_security/user/esm-rp-dr",
+      "body" : {
+        "password" : "esm-rp-password-1",
+        "roles" : [
+          "esm-rp-dr"
+        ]
+      },
+      "status" : 200,
+      "response" : {
+        "created" : true
+      },
+      "response_headers" : {
+        "content-type" : "application/json"
+      }
+    },
+    {
+      "req" : "PUT /_security/role/esm-rp-fr",
+      "body" : {
+        "indices" : [
+          {
+            "names" : [
+              "esm-rp-*"
+            ],
+            "privileges" : [
+              "read"
+            ],
+            "field_security" : {
+              "grant" : [
+                "*"
+              ],
+              "except" : [
+                "secret*",
+                "sugg"
+              ]
+            }
+          }
+        ]
+      },
+      "status" : 200,
+      "response" : {
+        "role" : {
+          "created" : true
+        }
+      },
+      "response_headers" : {
+        "content-type" : "application/json"
+      }
+    },
+    {
+      "req" : "PUT /_security/user/esm-rp-fr",
+      "body" : {
+        "password" : "esm-rp-password-1",
+        "roles" : [
+          "esm-rp-fr"
+        ]
+      },
+      "status" : 200,
+      "response" : {
+        "created" : true
+      },
+      "response_headers" : {
+        "content-type" : "application/json"
+      }
+    },
+    {
+      "req" : "PUT /_security/role/esm-rp-fg",
+      "body" : {
+        "indices" : [
+          {
+            "names" : [
+              "esm-rp-*"
+            ],
+            "privileges" : [
+              "read"
+            ],
+            "field_security" : {
+              "grant" : [
+                "docid",
+                "tenant",
+                "n"
+              ]
+            }
+          }
+        ]
+      },
+      "status" : 200,
+      "response" : {
+        "role" : {
+          "created" : true
+        }
+      },
+      "response_headers" : {
+        "content-type" : "application/json"
+      }
+    },
+    {
+      "req" : "PUT /_security/user/esm-rp-fg",
+      "body" : {
+        "password" : "esm-rp-password-1",
+        "roles" : [
+          "esm-rp-fg"
+        ]
+      },
+      "status" : 200,
+      "response" : {
+        "created" : true
+      },
+      "response_headers" : {
+        "content-type" : "application/json"
+      }
+    },
+    {
+      "req" : "PUT /_security/role/esm-rp-pl",
+      "body" : {
+        "indices" : [
+          {
+            "names" : [
+              "esm-rp-*"
+            ],
+            "privileges" : [
+              "read"
+            ]
+          }
+        ]
+      },
+      "status" : 200,
+      "response" : {
+        "role" : {
+          "created" : true
+        }
+      },
+      "response_headers" : {
+        "content-type" : "application/json"
+      }
+    },
+    {
+      "req" : "PUT /_security/user/esm-rp-pl",
+      "body" : {
+        "password" : "esm-rp-password-1",
+        "roles" : [
+          "esm-rp-pl"
+        ]
+      },
+      "status" : 200,
+      "response" : {
+        "created" : true
+      },
+      "response_headers" : {
+        "content-type" : "application/json"
+      }
+    },
+    {
+      "req" : "PUT /_security/role/esm-rp-none",
+      "body" : {
+        "indices" : [
+          {
+            "names" : [
+              "esm-other-*"
+            ],
+            "privileges" : [
+              "read"
+            ]
+          }
+        ]
+      },
+      "status" : 200,
+      "response" : {
+        "role" : {
+          "created" : true
+        }
+      },
+      "response_headers" : {
+        "content-type" : "application/json"
+      }
+    },
+    {
+      "req" : "PUT /_security/user/esm-rp-none",
+      "body" : {
+        "password" : "esm-rp-password-1",
+        "roles" : [
+          "esm-rp-none"
+        ]
+      },
+      "status" : 200,
+      "response" : {
+        "created" : true
+      },
+      "response_headers" : {
+        "content-type" : "application/json"
+      }
+    },
+    {
+      "req" : "GET /esm-rp-1/_termvectors/v1?fields=title&term_statistics=true&positions=false&offsets=false",
+      "headers" : {
+        "Authorization" : "Basic ZXNtLXJwLWRyOmVzbS1ycC1wYXNzd29yZC0x"
+      },
+      "note" : "term vectors under a role query: term and field statistics are the shard's, hidden documents counted",
+      "mask" : [
+        "took"
+      ],
+      "status" : 200,
+      "response" : {
+        "_index" : "esm-rp-1",
+        "_id" : "v1",
+        "_version" : 1,
+        "found" : true,
+        "took" : 50,
+        "term_vectors" : {
+          "title" : {
+            "field_statistics" : {
+              "sum_doc_freq" : 7,
+              "doc_count" : 4,
+              "sum_ttf" : 8
+            },
+            "terms" : {
+              "apple" : {
+                "doc_freq" : 3,
+                "ttf" : 3,
+                "term_freq" : 1
+              },
+              "banana" : {
+                "doc_freq" : 1,
+                "ttf" : 1,
+                "term_freq" : 1
+              }
+            }
+          }
+        }
+      },
+      "response_headers" : {
+        "content-type" : "application/json"
+      }
+    },
+    {
+      "req" : "GET /esm-rp-1/_termvectors/v1?fields=title&positions=false&offsets=false",
+      "headers" : {
+        "Authorization" : "Basic ZXNtLXJwLWRyOmVzbS1ycC1wYXNzd29yZC0x"
+      },
+      "note" : "field_statistics is on by default under a role query too",
+      "mask" : [
+        "took"
+      ],
+      "status" : 200,
+      "response" : {
+        "_index" : "esm-rp-1",
+        "_id" : "v1",
+        "_version" : 1,
+        "found" : true,
+        "took" : 1,
+        "term_vectors" : {
+          "title" : {
+            "field_statistics" : {
+              "sum_doc_freq" : 7,
+              "doc_count" : 4,
+              "sum_ttf" : 8
+            },
+            "terms" : {
+              "apple" : {
+                "term_freq" : 1
+              },
+              "banana" : {
+                "term_freq" : 1
+              }
+            }
+          }
+        }
+      },
+      "response_headers" : {
+        "content-type" : "application/json"
+      }
+    },
+    {
+      "req" : "POST /esm-rp-1/_termvectors",
+      "headers" : {
+        "Authorization" : "Basic ZXNtLXJwLWRyOmVzbS1ycC1wYXNzd29yZC0x"
+      },
+      "body" : {
+        "doc" : {
+          "title" : "zebra apple"
+        },
+        "term_statistics" : true,
+        "positions" : false,
+        "offsets" : false
+      },
+      "note" : "an artificial document: [zebra] is only in hidden documents, and is counted",
+      "mask" : [
+        "took"
+      ],
+      "status" : 200,
+      "response" : {
+        "_index" : "esm-rp-1",
+        "_version" : 0,
+        "found" : true,
+        "took" : 26,
+        "term_vectors" : {
+          "title" : {
+            "field_statistics" : {
+              "sum_doc_freq" : 7,
+              "doc_count" : 4,
+              "sum_ttf" : 8
+            },
+            "terms" : {
+              "apple" : {
+                "doc_freq" : 3,
+                "ttf" : 3,
+                "term_freq" : 1
+              },
+              "zebra" : {
+                "doc_freq" : 2,
+                "ttf" : 3,
+                "term_freq" : 1
+              }
+            }
+          }
+        }
+      },
+      "response_headers" : {
+        "content-type" : "application/json"
+      }
+    },
+    {
+      "req" : "POST /esm-rp-1/_termvectors/v1",
+      "headers" : {
+        "Authorization" : "Basic ZXNtLXJwLWRyOmVzbS1ycC1wYXNzd29yZC0x"
+      },
+      "body" : {
+        "fields" : [
+          "title"
+        ],
+        "positions" : false,
+        "offsets" : false,
+        "filter" : {
+          "max_num_terms" : 1,
+          "min_doc_freq" : 1
+        }
+      },
+      "note" : "filter keeps and scores terms by the shard's numbers",
+      "mask" : [
+        "took"
+      ],
+      "status" : 200,
+      "response" : {
+        "_index" : "esm-rp-1",
+        "_id" : "v1",
+        "_version" : 1,
+        "found" : true,
+        "took" : 6,
+        "term_vectors" : {
+          "title" : {
+            "field_statistics" : {
+              "sum_doc_freq" : 7,
+              "doc_count" : 4,
+              "sum_ttf" : 8
+            },
+            "terms" : {
+              "banana" : {
+                "term_freq" : 1,
+                "score" : 1.9162908
+              }
+            }
+          }
+        }
+      },
+      "response_headers" : {
+        "content-type" : "application/json"
+      }
+    },
+    {
+      "req" : "GET /esm-rp-1/_termvectors/h1?term_statistics=true",
+      "headers" : {
+        "Authorization" : "Basic ZXNtLXJwLWRyOmVzbS1ycC1wYXNzd29yZC0x"
+      },
+      "note" : "a hidden document is not found",
+      "mask" : [
+        "took"
+      ],
+      "status" : 200,
+      "response" : {
+        "_index" : "esm-rp-1",
+        "_id" : "h1",
+        "_version" : 0,
+        "found" : false,
+        "took" : 1
+      },
+      "response_headers" : {
+        "content-type" : "application/json"
+      }
+    },
+    {
+      "req" : "POST /esm-rp-1/_mtermvectors",
+      "headers" : {
+        "Authorization" : "Basic ZXNtLXJwLWRyOmVzbS1ycC1wYXNzd29yZC0x"
+      },
+      "body" : {
+        "docs" : [
+          {
+            "_id" : "v2",
+            "fields" : [
+              "title"
+            ],
+            "term_statistics" : true,
+            "positions" : false,
+            "offsets" : false
+          },
+          {
+            "_id" : "h2",
+            "term_statistics" : true
+          }
+        ]
+      },
+      "mask" : [
+        "took"
+      ],
+      "status" : 200,
+      "response" : {
+        "docs" : [
+          {
+            "_index" : "esm-rp-1",
+            "_id" : "v2",
+            "_version" : 1,
+            "found" : true,
+            "took" : 1,
+            "term_vectors" : {
+              "title" : {
+                "field_statistics" : {
+                  "sum_doc_freq" : 7,
+                  "doc_count" : 4,
+                  "sum_ttf" : 8
+                },
+                "terms" : {
+                  "apple" : {
+                    "doc_freq" : 3,
+                    "ttf" : 3,
+                    "term_freq" : 1
+                  },
+                  "cherry" : {
+                    "doc_freq" : 1,
+                    "ttf" : 1,
+                    "term_freq" : 1
+                  }
+                }
+              }
+            }
+          },
+          {
+            "_index" : "esm-rp-1",
+            "_id" : "h2",
+            "_version" : 0,
+            "found" : false,
+            "took" : 0
+          }
+        ]
+      },
+      "response_headers" : {
+        "content-type" : "application/json"
+      }
+    },
+    {
+      "req" : "GET /esm-rp-1/_termvectors/v1?fields=title,secret&term_statistics=true&positions=false&offsets=false",
+      "headers" : {
+        "Authorization" : "Basic ZXNtLXJwLWZyOmVzbS1ycC1wYXNzd29yZC0x"
+      },
+      "note" : "field security: a hidden field has no vector",
+      "mask" : [
+        "took"
+      ],
+      "status" : 200,
+      "response" : {
+        "_index" : "esm-rp-1",
+        "_id" : "v1",
+        "_version" : 1,
+        "found" : true,
+        "took" : 10,
+        "term_vectors" : {
+          "title" : {
+            "field_statistics" : {
+              "sum_doc_freq" : 7,
+              "doc_count" : 4,
+              "sum_ttf" : 8
+            },
+            "terms" : {
+              "apple" : {
+                "doc_freq" : 3,
+                "ttf" : 3,
+                "term_freq" : 1
+              },
+              "banana" : {
+                "doc_freq" : 1,
+                "ttf" : 1,
+                "term_freq" : 1
+              }
+            }
+          }
+        }
+      },
+      "response_headers" : {
+        "content-type" : "application/json"
+      }
+    },
+    {
+      "req" : "POST /esm-rp-1/_pit?keep_alive=5m",
+      "headers" : {
+        "Authorization" : "Basic ZXNtLXJwLXBsOmVzbS1ycC1wYXNzd29yZC0x"
+      },
+      "keep" : {
+        "pit" : "id"
+      },
+      "note" : "a point in time opened by a reader of every document",
+      "status" : 200,
+      "response" : {
+        "id" : "3aLBBAEIZXNtLXJwLTEWUE12MmszVHlRYTY3cGJqeWxCMEVTZwABFnc1RUNHZTZqVDVXb3dLbGZReXhrSlEAAQAAAAAAAAABFm1yWXJIZkJKUm9hV0Q0a1hWajJPTXcAARZQTXYyazNUeVFhNjdwYmp5bEIwRVNnAAA=",
+        "_shards" : {
+          "total" : 1,
+          "successful" : 1,
+          "skipped" : 0,
+          "failed" : 0
+        }
+      },
+      "response_headers" : {
+        "content-type" : "application/json"
+      }
+    },
+    {
+      "req" : "POST /_search?filter_path=hits.total,hits.hits._id,hits.hits._source",
+      "headers" : {
+        "Authorization" : "Basic ZXNtLXJwLWRyOmVzbS1ycC1wYXNzd29yZC0x"
+      },
+      "body" : {
+        "pit" : {
+          "id" : "${pit}"
+        },
+        "sort" : [
+          {
+            "docid" : "asc"
+          }
+        ],
+        "_source" : [
+          "tenant",
+          "secret"
+        ]
+      },
+      "note" : "searched by another reader under its own role query",
+      "status" : 200,
+      "response" : {
+        "hits" : {
+          "total" : {
+            "value" : 2,
+            "relation" : "eq"
+          },
+          "hits" : [
+            {
+              "_id" : "v1",
+              "_source" : {
+                "tenant" : "a",
+                "secret" : "s1"
+              }
+            },
+            {
+              "_id" : "v2",
+              "_source" : {
+                "tenant" : "a",
+                "secret" : "s2"
+              }
+            }
+          ]
+        }
+      },
+      "response_headers" : {
+        "content-type" : "application/json"
+      }
+    },
+    {
+      "req" : "POST /_search?filter_path=hits.total,hits.hits._id,hits.hits._source",
+      "headers" : {
+        "Authorization" : "Basic ZXNtLXJwLWZyOmVzbS1ycC1wYXNzd29yZC0x"
+      },
+      "body" : {
+        "pit" : {
+          "id" : "${pit}"
+        },
+        "sort" : [
+          {
+            "docid" : "asc"
+          }
+        ],
+        "_source" : [
+          "tenant",
+          "secret"
+        ]
+      },
+      "note" : "and by one under its own field security",
+      "status" : 200,
+      "response" : {
+        "hits" : {
+          "total" : {
+            "value" : 4,
+            "relation" : "eq"
+          },
+          "hits" : [
+            {
+              "_id" : "h1",
+              "_source" : {
+                "tenant" : "b"
+              }
+            },
+            {
+              "_id" : "h2",
+              "_source" : {
+                "tenant" : "b"
+              }
+            },
+            {
+              "_id" : "v1",
+              "_source" : {
+                "tenant" : "a"
+              }
+            },
+            {
+              "_id" : "v2",
+              "_source" : {
+                "tenant" : "a"
+              }
+            }
+          ]
+        }
+      },
+      "response_headers" : {
+        "content-type" : "application/json"
+      }
+    },
+    {
+      "req" : "POST /_search?filter_path=hits.total,hits.hits._id,hits.hits._source",
+      "headers" : {
+        "Authorization" : "Basic ZXNtLXJwLW5vbmU6ZXNtLXJwLXBhc3N3b3JkLTE="
+      },
+      "body" : {
+        "pit" : {
+          "id" : "${pit}"
+        }
+      },
+      "note" : "a caller who may not read its index is refused",
+      "status" : 403,
+      "response" : {
+        "error" : {
+          "root_cause" : [
+            {
+              "type" : "security_exception",
+              "reason" : "action [indices:data/read/search] is unauthorized for user [esm-rp-none] with effective roles [esm-rp-none], this action is granted by the index privileges [read,all]"
+            }
+          ],
+          "type" : "security_exception",
+          "reason" : "action [indices:data/read/search] is unauthorized for user [esm-rp-none] with effective roles [esm-rp-none], this action is granted by the index privileges [read,all]"
+        },
+        "status" : 403
+      },
+      "response_headers" : {
+        "content-type" : "application/json"
+      }
+    },
+    {
+      "req" : "POST /_msearch?filter_path=responses.hits.total,responses.hits.hits._id,responses.status",
+      "headers" : {
+        "Authorization" : "Basic ZXNtLXJwLWRyOmVzbS1ycC1wYXNzd29yZC0x",
+        "Content-Type" : "application/x-ndjson"
+      },
+      "raw" : "{}\n{\"pit\":{\"id\":\"${pit}\"},\"sort\":[{\"docid\":\"asc\"}]}\n",
+      "status" : 200,
+      "response" : {
+        "responses" : [
+          {
+            "hits" : {
+              "total" : {
+                "value" : 2,
+                "relation" : "eq"
+              },
+              "hits" : [
+                {
+                  "_id" : "v1"
+                },
+                {
+                  "_id" : "v2"
+                }
+              ]
+            },
+            "status" : 200
+          }
+        ]
+      },
+      "response_headers" : {
+        "content-type" : "application/json"
+      }
+    },
+    {
+      "req" : "DELETE /_pit",
+      "headers" : {
+        "Authorization" : "Basic ZXNtLXJwLXBsOmVzbS1ycC1wYXNzd29yZC0x"
+      },
+      "body" : {
+        "id" : "${pit}"
+      },
+      "status" : 200,
+      "response" : {
+        "succeeded" : true,
+        "num_freed" : 1
+      },
+      "response_headers" : {
+        "content-type" : "application/json"
+      }
+    },
+    {
+      "req" : "POST /esm-rp-1/_pit?keep_alive=5m",
+      "headers" : {
+        "Authorization" : "Basic ZXNtLXJwLWRyOmVzbS1ycC1wYXNzd29yZC0x"
+      },
+      "keep" : {
+        "pit2" : "id"
+      },
+      "note" : "one opened under a role query",
+      "status" : 200,
+      "response" : {
+        "id" : "3aLBBAEIZXNtLXJwLTEWUE12MmszVHlRYTY3cGJqeWxCMEVTZwABFnc1RUNHZTZqVDVXb3dLbGZReXhrSlEAAQAAAAAAAAACFm1yWXJIZkJKUm9hV0Q0a1hWajJPTXcAARZQTXYyazNUeVFhNjdwYmp5bEIwRVNnAAA=",
+        "_shards" : {
+          "total" : 1,
+          "successful" : 1,
+          "skipped" : 0,
+          "failed" : 0
+        }
+      },
+      "response_headers" : {
+        "content-type" : "application/json"
+      }
+    },
+    {
+      "req" : "POST /_search?filter_path=hits.total,hits.hits._id,hits.hits._source",
+      "headers" : {
+        "Authorization" : "Basic ZXNtLXJwLXBsOmVzbS1ycC1wYXNzd29yZC0x"
+      },
+      "body" : {
+        "pit" : {
+          "id" : "${pit2}"
+        },
+        "sort" : [
+          {
+            "docid" : "asc"
+          }
+        ],
+        "_source" : false
+      },
+      "note" : "searched by a reader of every document: all four",
+      "status" : 200,
+      "response" : {
+        "hits" : {
+          "total" : {
+            "value" : 4,
+            "relation" : "eq"
+          },
+          "hits" : [
+            {
+              "_id" : "h1"
+            },
+            {
+              "_id" : "h2"
+            },
+            {
+              "_id" : "v1"
+            },
+            {
+              "_id" : "v2"
+            }
+          ]
+        }
+      },
+      "response_headers" : {
+        "content-type" : "application/json"
+      }
+    },
+    {
+      "req" : "POST /_search?filter_path=hits.total,hits.hits._id,hits.hits._source",
+      "body" : {
+        "pit" : {
+          "id" : "${pit2}"
+        },
+        "sort" : [
+          {
+            "docid" : "asc"
+          }
+        ],
+        "_source" : false
+      },
+      "note" : "and by the superuser",
+      "status" : 200,
+      "response" : {
+        "hits" : {
+          "total" : {
+            "value" : 4,
+            "relation" : "eq"
+          },
+          "hits" : [
+            {
+              "_id" : "h1"
+            },
+            {
+              "_id" : "h2"
+            },
+            {
+              "_id" : "v1"
+            },
+            {
+              "_id" : "v2"
+            }
+          ]
+        }
+      },
+      "response_headers" : {
+        "content-type" : "application/json"
+      }
+    },
+    {
+      "req" : "DELETE /_pit",
+      "headers" : {
+        "Authorization" : "Basic ZXNtLXJwLWRyOmVzbS1ycC1wYXNzd29yZC0x"
+      },
+      "body" : {
+        "id" : "${pit2}"
+      },
+      "status" : 200,
+      "response" : {
+        "succeeded" : true,
+        "num_freed" : 1
+      },
+      "response_headers" : {
+        "content-type" : "application/json"
+      }
+    },
+    {
+      "req" : "POST /esm-rp-*/_field_caps?fields=n&filter_path=indices",
+      "headers" : {
+        "Authorization" : "Basic ZXNtLXJwLXBsOmVzbS1ycC1wYXNzd29yZC0x"
+      },
+      "body" : {
+        "index_filter" : {
+          "range" : {
+            "when" : {
+              "gte" : "2026-02-01",
+              "lte" : "2026-02-28"
+            }
+          }
+        }
+      },
+      "note" : "index_filter, a date range, a reader of every document",
+      "status" : 200,
+      "response" : {
+        "indices" : [
+          "esm-rp-1"
+        ]
+      },
+      "response_headers" : {
+        "content-type" : "application/json"
+      }
+    },
+    {
+      "req" : "POST /esm-rp-*/_field_caps?fields=n&filter_path=indices",
+      "headers" : {
+        "Authorization" : "Basic ZXNtLXJwLXBsOmVzbS1ycC1wYXNzd29yZC0x"
+      },
+      "body" : {
+        "index_filter" : {
+          "range" : {
+            "when" : {
+              "gte" : "2028-01-01"
+            }
+          }
+        }
+      },
+      "status" : 200,
+      "response" : {
+        "indices" : [ ]
+      },
+      "response_headers" : {
+        "content-type" : "application/json"
+      }
+    },
+    {
+      "req" : "POST /esm-rp-*/_field_caps?fields=n&filter_path=indices",
+      "headers" : {
+        "Authorization" : "Basic ZXNtLXJwLXBsOmVzbS1ycC1wYXNzd29yZC0x"
+      },
+      "body" : {
+        "index_filter" : {
+          "range" : {
+            "when" : {
+              "gte" : "2027-01-01",
+              "lte" : "2027-01-31"
+            }
+          }
+        }
+      },
+      "status" : 200,
+      "response" : {
+        "indices" : [
+          "esm-rp-2"
+        ]
+      },
+      "response_headers" : {
+        "content-type" : "application/json"
+      }
+    },
+    {
+      "req" : "POST /esm-rp-*/_field_caps?fields=n&filter_path=indices",
+      "headers" : {
+        "Authorization" : "Basic ZXNtLXJwLXBsOmVzbS1ycC1wYXNzd29yZC0x"
+      },
+      "body" : {
+        "index_filter" : {
+          "range" : {
+            "n" : {
+              "gte" : 61
+            }
+          }
+        }
+      },
+      "note" : "a numeric range is never decided on the shard",
+      "status" : 200,
+      "response" : {
+        "indices" : [
+          "esm-rp-1",
+          "esm-rp-2"
+        ]
+      },
+      "response_headers" : {
+        "content-type" : "application/json"
+      }
+    },
+    {
+      "req" : "POST /esm-rp-*/_field_caps?fields=n&filter_path=indices",
+      "headers" : {
+        "Authorization" : "Basic ZXNtLXJwLXBsOmVzbS1ycC1wYXNzd29yZC0x"
+      },
+      "body" : {
+        "index_filter" : {
+          "term" : {
+            "docid" : "zz"
+          }
+        }
+      },
+      "note" : "nor a term",
+      "status" : 200,
+      "response" : {
+        "indices" : [
+          "esm-rp-1",
+          "esm-rp-2"
+        ]
+      },
+      "response_headers" : {
+        "content-type" : "application/json"
+      }
+    },
+    {
+      "req" : "POST /esm-rp-*/_field_caps?fields=n&filter_path=indices",
+      "headers" : {
+        "Authorization" : "Basic ZXNtLXJwLXBsOmVzbS1ycC1wYXNzd29yZC0x"
+      },
+      "body" : {
+        "index_filter" : {
+          "bool" : {
+            "filter" : [
+              {
+                "range" : {
+                  "when" : {
+                    "gte" : "2026-02-01",
+                    "lte" : "2026-02-28"
+                  }
+                }
+              },
+              {
+                "term" : {
+                  "tenant" : "a"
+                }
+              }
+            ]
+          }
+        }
+      },
+      "status" : 200,
+      "response" : {
+        "indices" : [
+          "esm-rp-1"
+        ]
+      },
+      "response_headers" : {
+        "content-type" : "application/json"
+      }
+    },
+    {
+      "req" : "POST /esm-rp-*/_field_caps?fields=n&filter_path=indices",
+      "headers" : {
+        "Authorization" : "Basic ZXNtLXJwLWRyOmVzbS1ycC1wYXNzd29yZC0x"
+      },
+      "body" : {
+        "index_filter" : {
+          "range" : {
+            "when" : {
+              "gte" : "2026-02-01",
+              "lte" : "2026-02-28"
+            }
+          }
+        }
+      },
+      "note" : "index_filter, a date range, under a role query: decided on the shard's bounds all the same (February is only in hidden documents)",
+      "status" : 200,
+      "response" : {
+        "indices" : [
+          "esm-rp-1"
+        ]
+      },
+      "response_headers" : {
+        "content-type" : "application/json"
+      }
+    },
+    {
+      "req" : "POST /esm-rp-*/_field_caps?fields=n&filter_path=indices",
+      "headers" : {
+        "Authorization" : "Basic ZXNtLXJwLWRyOmVzbS1ycC1wYXNzd29yZC0x"
+      },
+      "body" : {
+        "index_filter" : {
+          "range" : {
+            "when" : {
+              "gte" : "2028-01-01"
+            }
+          }
+        }
+      },
+      "status" : 200,
+      "response" : {
+        "indices" : [ ]
+      },
+      "response_headers" : {
+        "content-type" : "application/json"
+      }
+    },
+    {
+      "req" : "POST /esm-rp-*/_field_caps?fields=n&filter_path=indices",
+      "headers" : {
+        "Authorization" : "Basic ZXNtLXJwLWRyOmVzbS1ycC1wYXNzd29yZC0x"
+      },
+      "body" : {
+        "index_filter" : {
+          "range" : {
+            "when" : {
+              "gte" : "2027-01-01",
+              "lte" : "2027-01-31"
+            }
+          }
+        }
+      },
+      "status" : 200,
+      "response" : {
+        "indices" : [
+          "esm-rp-2"
+        ]
+      },
+      "response_headers" : {
+        "content-type" : "application/json"
+      }
+    },
+    {
+      "req" : "POST /esm-rp-*/_field_caps?fields=n&filter_path=indices",
+      "headers" : {
+        "Authorization" : "Basic ZXNtLXJwLWRyOmVzbS1ycC1wYXNzd29yZC0x"
+      },
+      "body" : {
+        "index_filter" : {
+          "range" : {
+            "n" : {
+              "gte" : 61
+            }
+          }
+        }
+      },
+      "note" : "a numeric range is never decided on the shard",
+      "status" : 200,
+      "response" : {
+        "indices" : [
+          "esm-rp-1",
+          "esm-rp-2"
+        ]
+      },
+      "response_headers" : {
+        "content-type" : "application/json"
+      }
+    },
+    {
+      "req" : "POST /esm-rp-*/_field_caps?fields=n&filter_path=indices",
+      "headers" : {
+        "Authorization" : "Basic ZXNtLXJwLWRyOmVzbS1ycC1wYXNzd29yZC0x"
+      },
+      "body" : {
+        "index_filter" : {
+          "term" : {
+            "docid" : "zz"
+          }
+        }
+      },
+      "note" : "nor a term",
+      "status" : 200,
+      "response" : {
+        "indices" : [
+          "esm-rp-1",
+          "esm-rp-2"
+        ]
+      },
+      "response_headers" : {
+        "content-type" : "application/json"
+      }
+    },
+    {
+      "req" : "POST /esm-rp-*/_field_caps?fields=n&filter_path=indices",
+      "headers" : {
+        "Authorization" : "Basic ZXNtLXJwLWRyOmVzbS1ycC1wYXNzd29yZC0x"
+      },
+      "body" : {
+        "index_filter" : {
+          "bool" : {
+            "filter" : [
+              {
+                "range" : {
+                  "when" : {
+                    "gte" : "2026-02-01",
+                    "lte" : "2026-02-28"
+                  }
+                }
+              },
+              {
+                "term" : {
+                  "tenant" : "a"
+                }
+              }
+            ]
+          }
+        }
+      },
+      "status" : 200,
+      "response" : {
+        "indices" : [
+          "esm-rp-1"
+        ]
+      },
+      "response_headers" : {
+        "content-type" : "application/json"
+      }
+    },
+    {
+      "req" : "POST /esm-rp-*/_field_caps?fields=n&filter_path=indices",
+      "headers" : {
+        "Authorization" : "Basic ZXNtLXJwLXBsOmVzbS1ycC1wYXNzd29yZC0x"
+      },
+      "body" : {
+        "index_filter" : {
+          "bool" : {
+            "should" : [
+              {
+                "range" : {
+                  "when" : {
+                    "gte" : "2028-01-01"
+                  }
+                }
+              },
+              {
+                "range" : {
+                  "when" : {
+                    "gte" : "2028-01-01"
+                  }
+                }
+              }
+            ]
+          }
+        }
+      },
+      "note" : "bool: only should clauses, none of which can match",
+      "status" : 200,
+      "response" : {
+        "indices" : [ ]
+      },
+      "response_headers" : {
+        "content-type" : "application/json"
+      }
+    },
+    {
+      "req" : "POST /esm-rp-*/_field_caps?fields=n&filter_path=indices",
+      "headers" : {
+        "Authorization" : "Basic ZXNtLXJwLXBsOmVzbS1ycC1wYXNzd29yZC0x"
+      },
+      "body" : {
+        "index_filter" : {
+          "bool" : {
+            "should" : [
+              {
+                "range" : {
+                  "when" : {
+                    "gte" : "2026-02-01",
+                    "lte" : "2026-02-28"
+                  }
+                }
+              },
+              {
+                "range" : {
+                  "when" : {
+                    "gte" : "2028-01-01"
+                  }
+                }
+              }
+            ]
+          }
+        }
+      },
+      "status" : 200,
+      "response" : {
+        "indices" : [
+          "esm-rp-1"
+        ]
+      },
+      "response_headers" : {
+        "content-type" : "application/json"
+      }
+    },
+    {
+      "req" : "POST /esm-rp-*/_field_caps?fields=n&filter_path=indices",
+      "headers" : {
+        "Authorization" : "Basic ZXNtLXJwLXBsOmVzbS1ycC1wYXNzd29yZC0x"
+      },
+      "body" : {
+        "index_filter" : {
+          "bool" : {
+            "must" : {
+              "match_all" : { }
+            },
+            "should" : [
+              {
+                "range" : {
+                  "when" : {
+                    "gte" : "2028-01-01"
+                  }
+                }
+              }
+            ]
+          }
+        }
+      },
+      "status" : 200,
+      "response" : {
+        "indices" : [
+          "esm-rp-1",
+          "esm-rp-2"
+        ]
+      },
+      "response_headers" : {
+        "content-type" : "application/json"
+      }
+    },
+    {
+      "req" : "POST /esm-rp-*/_field_caps?fields=n&filter_path=indices",
+      "headers" : {
+        "Authorization" : "Basic ZXNtLXJwLXBsOmVzbS1ycC1wYXNzd29yZC0x"
+      },
+      "body" : {
+        "index_filter" : {
+          "bool" : {
+            "must_not" : [
+              {
+                "range" : {
+                  "when" : {
+                    "gte" : "2028-01-01"
+                  }
+                }
+              }
+            ]
+          }
+        }
+      },
+      "status" : 200,
+      "response" : {
+        "indices" : [
+          "esm-rp-1",
+          "esm-rp-2"
+        ]
+      },
+      "response_headers" : {
+        "content-type" : "application/json"
+      }
+    },
+    {
+      "req" : "POST /esm-rp-*/_field_caps?fields=n&filter_path=indices",
+      "headers" : {
+        "Authorization" : "Basic ZXNtLXJwLXBsOmVzbS1ycC1wYXNzd29yZC0x"
+      },
+      "body" : {
+        "index_filter" : {
+          "bool" : {
+            "filter" : [
+              {
+                "bool" : {
+                  "filter" : [
+                    {
+                      "range" : {
+                        "when" : {
+                          "gte" : "2028-01-01"
+                        }
+                      }
+                    }
+                  ]
+                }
+              }
+            ]
+          }
+        }
+      },
+      "status" : 200,
+      "response" : {
+        "indices" : [ ]
+      },
+      "response_headers" : {
+        "content-type" : "application/json"
+      }
+    },
+    {
+      "req" : "POST /esm-rp-*/_field_caps?fields=n&filter_path=indices",
+      "headers" : {
+        "Authorization" : "Basic ZXNtLXJwLXBsOmVzbS1ycC1wYXNzd29yZC0x"
+      },
+      "body" : {
+        "index_filter" : {
+          "constant_score" : {
+            "filter" : {
+              "range" : {
+                "when" : {
+                  "gte" : "2028-01-01"
+                }
+              }
+            }
+          }
+        }
+      },
+      "note" : "constant_score and boosting follow their query; dis_max leaves nothing out",
+      "status" : 200,
+      "response" : {
+        "indices" : [ ]
+      },
+      "response_headers" : {
+        "content-type" : "application/json"
+      }
+    },
+    {
+      "req" : "POST /esm-rp-*/_field_caps?fields=n&filter_path=indices",
+      "headers" : {
+        "Authorization" : "Basic ZXNtLXJwLXBsOmVzbS1ycC1wYXNzd29yZC0x"
+      },
+      "body" : {
+        "index_filter" : {
+          "boosting" : {
+            "positive" : {
+              "range" : {
+                "when" : {
+                  "gte" : "2028-01-01"
+                }
+              }
+            },
+            "negative" : {
+              "match_all" : { }
+            },
+            "negative_boost" : 0.5
+          }
+        }
+      },
+      "status" : 200,
+      "response" : {
+        "indices" : [ ]
+      },
+      "response_headers" : {
+        "content-type" : "application/json"
+      }
+    },
+    {
+      "req" : "POST /esm-rp-*/_field_caps?fields=n&filter_path=indices",
+      "headers" : {
+        "Authorization" : "Basic ZXNtLXJwLXBsOmVzbS1ycC1wYXNzd29yZC0x"
+      },
+      "body" : {
+        "index_filter" : {
+          "dis_max" : {
+            "queries" : [
+              {
+                "range" : {
+                  "when" : {
+                    "gte" : "2028-01-01"
+                  }
+                }
+              }
+            ]
+          }
+        }
+      },
+      "status" : 200,
+      "response" : {
+        "indices" : [
+          "esm-rp-1",
+          "esm-rp-2"
+        ]
+      },
+      "response_headers" : {
+        "content-type" : "application/json"
+      }
+    },
+    {
+      "req" : "POST /esm-rp-*/_field_caps?fields=n&filter_path=indices",
+      "headers" : {
+        "Authorization" : "Basic ZXNtLXJwLXBsOmVzbS1ycC1wYXNzd29yZC0x"
+      },
+      "body" : {
+        "index_filter" : {
+          "term" : {
+            "nosuch" : "x"
+          }
+        }
+      },
+      "note" : "a field no mapping has matches nothing",
+      "status" : 200,
+      "response" : {
+        "indices" : [ ]
+      },
+      "response_headers" : {
+        "content-type" : "application/json"
+      }
+    },
+    {
+      "req" : "POST /esm-rp-*/_field_caps?fields=n&filter_path=indices",
+      "headers" : {
+        "Authorization" : "Basic ZXNtLXJwLXBsOmVzbS1ycC1wYXNzd29yZC0x"
+      },
+      "body" : {
+        "index_filter" : {
+          "exists" : {
+            "field" : "nosuch"
+          }
+        }
+      },
+      "status" : 200,
+      "response" : {
+        "indices" : [ ]
+      },
+      "response_headers" : {
+        "content-type" : "application/json"
+      }
+    },
+    {
+      "req" : "POST /esm-rp-*/_field_caps?fields=n&filter_path=indices",
+      "headers" : {
+        "Authorization" : "Basic ZXNtLXJwLXBsOmVzbS1ycC1wYXNzd29yZC0x"
+      },
+      "body" : {
+        "index_filter" : {
+          "range" : {
+            "nosuch" : {
+              "gte" : 1
+            }
+          }
+        }
+      },
+      "status" : 200,
+      "response" : {
+        "indices" : [ ]
+      },
+      "response_headers" : {
+        "content-type" : "application/json"
+      }
+    },
+    {
+      "req" : "POST /esm-rp-*/_field_caps?fields=n&filter_path=indices",
+      "headers" : {
+        "Authorization" : "Basic ZXNtLXJwLXBsOmVzbS1ycC1wYXNzd29yZC0x"
+      },
+      "body" : {
+        "index_filter" : {
+          "ids" : {
+            "values" : [ ]
+          }
+        }
+      },
+      "note" : "an empty ids or terms matches nothing",
+      "status" : 200,
+      "response" : {
+        "indices" : [ ]
+      },
+      "response_headers" : {
+        "content-type" : "application/json"
+      }
+    },
+    {
+      "req" : "POST /esm-rp-*/_field_caps?fields=n&filter_path=indices",
+      "headers" : {
+        "Authorization" : "Basic ZXNtLXJwLXBsOmVzbS1ycC1wYXNzd29yZC0x"
+      },
+      "body" : {
+        "index_filter" : {
+          "terms" : {
+            "docid" : [ ]
+          }
+        }
+      },
+      "status" : 200,
+      "response" : {
+        "indices" : [ ]
+      },
+      "response_headers" : {
+        "content-type" : "application/json"
+      }
+    },
+    {
+      "req" : "POST /esm-rp-*/_field_caps?fields=n&filter_path=indices",
+      "headers" : {
+        "Authorization" : "Basic ZXNtLXJwLXBsOmVzbS1ycC1wYXNzd29yZC0x"
+      },
+      "body" : {
+        "index_filter" : {
+          "prefix" : {
+            "docid" : "zz"
+          }
+        }
+      },
+      "note" : "a prefix or a keyword range no term matches leaves nothing out",
+      "status" : 200,
+      "response" : {
+        "indices" : [
+          "esm-rp-1",
+          "esm-rp-2"
+        ]
+      },
+      "response_headers" : {
+        "content-type" : "application/json"
+      }
+    },
+    {
+      "req" : "POST /esm-rp-*/_field_caps?fields=n&filter_path=indices",
+      "headers" : {
+        "Authorization" : "Basic ZXNtLXJwLXBsOmVzbS1ycC1wYXNzd29yZC0x"
+      },
+      "body" : {
+        "index_filter" : {
+          "range" : {
+            "docid" : {
+              "gte" : "zz"
+            }
+          }
+        }
+      },
+      "status" : 200,
+      "response" : {
+        "indices" : [
+          "esm-rp-1",
+          "esm-rp-2"
+        ]
+      },
+      "response_headers" : {
+        "content-type" : "application/json"
+      }
+    },
+    {
+      "req" : "POST /esm-rp-*/_field_caps?fields=n&filter_path=indices",
+      "headers" : {
+        "Authorization" : "Basic ZXNtLXJwLXBsOmVzbS1ycC1wYXNzd29yZC0x"
+      },
+      "body" : {
+        "index_filter" : {
+          "exists" : {
+            "field" : "empty_kw"
+          }
+        }
+      },
+      "note" : "what no document holds leaves nothing out: a mapped field without a value, a pattern, a number",
+      "status" : 200,
+      "response" : {
+        "indices" : [
+          "esm-rp-1",
+          "esm-rp-2"
+        ]
+      },
+      "response_headers" : {
+        "content-type" : "application/json"
+      }
+    },
+    {
+      "req" : "POST /esm-rp-*/_field_caps?fields=n&filter_path=indices",
+      "headers" : {
+        "Authorization" : "Basic ZXNtLXJwLXBsOmVzbS1ycC1wYXNzd29yZC0x"
+      },
+      "body" : {
+        "index_filter" : {
+          "wildcard" : {
+            "docid" : "zz*"
+          }
+        }
+      },
+      "status" : 200,
+      "response" : {
+        "indices" : [
+          "esm-rp-1",
+          "esm-rp-2"
+        ]
+      },
+      "response_headers" : {
+        "content-type" : "application/json"
+      }
+    },
+    {
+      "req" : "POST /esm-rp-*/_field_caps?fields=n&filter_path=indices",
+      "headers" : {
+        "Authorization" : "Basic ZXNtLXJwLXBsOmVzbS1ycC1wYXNzd29yZC0x"
+      },
+      "body" : {
+        "index_filter" : {
+          "regexp" : {
+            "docid" : "zz.*"
+          }
+        }
+      },
+      "status" : 200,
+      "response" : {
+        "indices" : [
+          "esm-rp-1",
+          "esm-rp-2"
+        ]
+      },
+      "response_headers" : {
+        "content-type" : "application/json"
+      }
+    },
+    {
+      "req" : "POST /esm-rp-*/_field_caps?fields=n&filter_path=indices",
+      "headers" : {
+        "Authorization" : "Basic ZXNtLXJwLXBsOmVzbS1ycC1wYXNzd29yZC0x"
+      },
+      "body" : {
+        "index_filter" : {
+          "fuzzy" : {
+            "docid" : "zzzzzz"
+          }
+        }
+      },
+      "status" : 200,
+      "response" : {
+        "indices" : [
+          "esm-rp-1",
+          "esm-rp-2"
+        ]
+      },
+      "response_headers" : {
+        "content-type" : "application/json"
+      }
+    },
+    {
+      "req" : "POST /esm-rp-*/_field_caps?fields=n&filter_path=indices",
+      "headers" : {
+        "Authorization" : "Basic ZXNtLXJwLXBsOmVzbS1ycC1wYXNzd29yZC0x"
+      },
+      "body" : {
+        "index_filter" : {
+          "term" : {
+            "n" : 999
+          }
+        }
+      },
+      "status" : 200,
+      "response" : {
+        "indices" : [
+          "esm-rp-1",
+          "esm-rp-2"
+        ]
+      },
+      "response_headers" : {
+        "content-type" : "application/json"
+      }
+    },
+    {
+      "req" : "POST /esm-rp-*/_field_caps?fields=n&filter_path=indices",
+      "headers" : {
+        "Authorization" : "Basic ZXNtLXJwLXBsOmVzbS1ycC1wYXNzd29yZC0x"
+      },
+      "body" : {
+        "index_filter" : {
+          "terms" : {
+            "n" : [
+              998,
+              999
+            ]
+          }
+        }
+      },
+      "status" : 200,
+      "response" : {
+        "indices" : [
+          "esm-rp-1",
+          "esm-rp-2"
+        ]
+      },
+      "response_headers" : {
+        "content-type" : "application/json"
+      }
+    },
+    {
+      "req" : "POST /esm-rp-*/_field_caps?fields=n&filter_path=indices",
+      "headers" : {
+        "Authorization" : "Basic ZXNtLXJwLXBsOmVzbS1ycC1wYXNzd29yZC0x"
+      },
+      "body" : {
+        "index_filter" : {
+          "terms" : {
+            "docid" : [
+              "zy",
+              "zz"
+            ]
+          }
+        }
+      },
+      "status" : 200,
+      "response" : {
+        "indices" : [
+          "esm-rp-1",
+          "esm-rp-2"
+        ]
+      },
+      "response_headers" : {
+        "content-type" : "application/json"
+      }
+    },
+    {
+      "req" : "POST /esm-rp-*/_field_caps?fields=n&filter_path=indices",
+      "headers" : {
+        "Authorization" : "Basic ZXNtLXJwLWRyOmVzbS1ycC1wYXNzd29yZC0x"
+      },
+      "body" : {
+        "index_filter" : {
+          "exists" : {
+            "field" : "empty_kw"
+          }
+        }
+      },
+      "status" : 200,
+      "response" : {
+        "indices" : [
+          "esm-rp-1",
+          "esm-rp-2"
+        ]
+      },
+      "response_headers" : {
+        "content-type" : "application/json"
+      }
+    },
+    {
+      "req" : "POST /esm-rp-*/_field_caps?fields=n&filter_path=indices",
+      "headers" : {
+        "Authorization" : "Basic ZXNtLXJwLWRyOmVzbS1ycC1wYXNzd29yZC0x"
+      },
+      "body" : {
+        "index_filter" : {
+          "wildcard" : {
+            "docid" : "zz*"
+          }
+        }
+      },
+      "status" : 200,
+      "response" : {
+        "indices" : [
+          "esm-rp-1",
+          "esm-rp-2"
+        ]
+      },
+      "response_headers" : {
+        "content-type" : "application/json"
+      }
+    },
+    {
+      "req" : "POST /esm-rp-*/_field_caps?fields=n&filter_path=indices",
+      "headers" : {
+        "Authorization" : "Basic ZXNtLXJwLWRyOmVzbS1ycC1wYXNzd29yZC0x"
+      },
+      "body" : {
+        "index_filter" : {
+          "regexp" : {
+            "docid" : "zz.*"
+          }
+        }
+      },
+      "status" : 200,
+      "response" : {
+        "indices" : [
+          "esm-rp-1",
+          "esm-rp-2"
+        ]
+      },
+      "response_headers" : {
+        "content-type" : "application/json"
+      }
+    },
+    {
+      "req" : "POST /esm-rp-*/_field_caps?fields=n&filter_path=indices",
+      "headers" : {
+        "Authorization" : "Basic ZXNtLXJwLWRyOmVzbS1ycC1wYXNzd29yZC0x"
+      },
+      "body" : {
+        "index_filter" : {
+          "fuzzy" : {
+            "docid" : "zzzzzz"
+          }
+        }
+      },
+      "status" : 200,
+      "response" : {
+        "indices" : [
+          "esm-rp-1",
+          "esm-rp-2"
+        ]
+      },
+      "response_headers" : {
+        "content-type" : "application/json"
+      }
+    },
+    {
+      "req" : "POST /esm-rp-*/_field_caps?fields=n&filter_path=indices",
+      "headers" : {
+        "Authorization" : "Basic ZXNtLXJwLWRyOmVzbS1ycC1wYXNzd29yZC0x"
+      },
+      "body" : {
+        "index_filter" : {
+          "term" : {
+            "n" : 999
+          }
+        }
+      },
+      "status" : 200,
+      "response" : {
+        "indices" : [
+          "esm-rp-1",
+          "esm-rp-2"
+        ]
+      },
+      "response_headers" : {
+        "content-type" : "application/json"
+      }
+    },
+    {
+      "req" : "POST /esm-rp-*/_field_caps?fields=n&filter_path=indices",
+      "headers" : {
+        "Authorization" : "Basic ZXNtLXJwLWRyOmVzbS1ycC1wYXNzd29yZC0x"
+      },
+      "body" : {
+        "index_filter" : {
+          "terms" : {
+            "n" : [
+              998,
+              999
+            ]
+          }
+        }
+      },
+      "status" : 200,
+      "response" : {
+        "indices" : [
+          "esm-rp-1",
+          "esm-rp-2"
+        ]
+      },
+      "response_headers" : {
+        "content-type" : "application/json"
+      }
+    },
+    {
+      "req" : "POST /esm-rp-*/_field_caps?fields=n&filter_path=indices",
+      "headers" : {
+        "Authorization" : "Basic ZXNtLXJwLWRyOmVzbS1ycC1wYXNzd29yZC0x"
+      },
+      "body" : {
+        "index_filter" : {
+          "terms" : {
+            "docid" : [
+              "zy",
+              "zz"
+            ]
+          }
+        }
+      },
+      "status" : 200,
+      "response" : {
+        "indices" : [
+          "esm-rp-1",
+          "esm-rp-2"
+        ]
+      },
+      "response_headers" : {
+        "content-type" : "application/json"
+      }
+    },
+    {
+      "req" : "POST /esm-rp-*/_field_caps?fields=n&filter_path=indices",
+      "headers" : {
+        "Authorization" : "Basic ZXNtLXJwLWRyOmVzbS1ycC1wYXNzd29yZC0x"
+      },
+      "body" : {
+        "index_filter" : {
+          "bool" : {
+            "should" : [
+              {
+                "range" : {
+                  "when" : {
+                    "gte" : "2026-02-01",
+                    "lte" : "2026-02-28"
+                  }
+                }
+              },
+              {
+                "range" : {
+                  "when" : {
+                    "gte" : "2028-01-01"
+                  }
+                }
+              }
+            ]
+          }
+        }
+      },
+      "status" : 200,
+      "response" : {
+        "indices" : [
+          "esm-rp-1"
+        ]
+      },
+      "response_headers" : {
+        "content-type" : "application/json"
+      }
+    },
+    {
+      "req" : "POST /esm-rp-*/_field_caps?fields=n&filter_path=indices",
+      "headers" : {
+        "Authorization" : "Basic ZXNtLXJwLWRyOmVzbS1ycC1wYXNzd29yZC0x"
+      },
+      "body" : {
+        "index_filter" : {
+          "constant_score" : {
+            "filter" : {
+              "range" : {
+                "when" : {
+                  "gte" : "2028-01-01"
+                }
+              }
+            }
+          }
+        }
+      },
+      "status" : 200,
+      "response" : {
+        "indices" : [ ]
+      },
+      "response_headers" : {
+        "content-type" : "application/json"
+      }
+    },
+    {
+      "req" : "POST /esm-rp-*/_field_caps?fields=n&filter_path=indices",
+      "headers" : {
+        "Authorization" : "Basic ZXNtLXJwLWRyOmVzbS1ycC1wYXNzd29yZC0x"
+      },
+      "body" : {
+        "index_filter" : {
+          "term" : {
+            "nosuch" : "x"
+          }
+        }
+      },
+      "status" : 200,
+      "response" : {
+        "indices" : [ ]
+      },
+      "response_headers" : {
+        "content-type" : "application/json"
+      }
+    },
+    {
+      "req" : "POST /esm-rp-*/_field_caps?fields=n&filter_path=indices",
+      "headers" : {
+        "Authorization" : "Basic ZXNtLXJwLWRyOmVzbS1ycC1wYXNzd29yZC0x"
+      },
+      "body" : {
+        "index_filter" : {
+          "prefix" : {
+            "docid" : "zz"
+          }
+        }
+      },
+      "status" : 200,
+      "response" : {
+        "indices" : [
+          "esm-rp-1",
+          "esm-rp-2"
+        ]
+      },
+      "response_headers" : {
+        "content-type" : "application/json"
+      }
+    },
+    {
+      "req" : "POST /esm-rp-*/_field_caps?fields=n&filter_path=indices",
+      "headers" : {
+        "Authorization" : "Basic ZXNtLXJwLWZnOmVzbS1ycC1wYXNzd29yZC0x"
+      },
+      "body" : {
+        "index_filter" : {
+          "range" : {
+            "when" : {
+              "gte" : "2026-02-01",
+              "lte" : "2026-02-28"
+            }
+          }
+        }
+      },
+      "note" : "field security: a range on a hidden date field matches no index, whatever its bounds",
+      "status" : 200,
+      "response" : {
+        "indices" : [ ]
+      },
+      "response_headers" : {
+        "content-type" : "application/json"
+      }
+    },
+    {
+      "req" : "POST /esm-rp-*/_field_caps?fields=n&filter_path=indices",
+      "headers" : {
+        "Authorization" : "Basic ZXNtLXJwLWZnOmVzbS1ycC1wYXNzd29yZC0x"
+      },
+      "body" : {
+        "index_filter" : {
+          "range" : {
+            "when" : {
+              "gte" : "1970-01-01"
+            }
+          }
+        }
+      },
+      "status" : 200,
+      "response" : {
+        "indices" : [ ]
+      },
+      "response_headers" : {
+        "content-type" : "application/json"
+      }
+    },
+    {
+      "req" : "POST /esm-rp-*/_field_caps?fields=n&filter_path=indices",
+      "headers" : {
+        "Authorization" : "Basic ZXNtLXJwLWZnOmVzbS1ycC1wYXNzd29yZC0x"
+      },
+      "body" : {
+        "index_filter" : {
+          "range" : {
+            "secret_n" : {
+              "gte" : 100000
+            }
+          }
+        }
+      },
+      "note" : "a range on a hidden number lists every index, whatever its bounds",
+      "status" : 200,
+      "response" : {
+        "indices" : [
+          "esm-rp-1",
+          "esm-rp-2"
+        ]
+      },
+      "response_headers" : {
+        "content-type" : "application/json"
+      }
+    },
+    {
+      "req" : "POST /esm-rp-*/_field_caps?fields=n&filter_path=indices",
+      "headers" : {
+        "Authorization" : "Basic ZXNtLXJwLWZyOmVzbS1ycC1wYXNzd29yZC0x"
+      },
+      "body" : {
+        "index_filter" : {
+          "range" : {
+            "secret_n" : {
+              "lte" : 0
+            }
+          }
+        }
+      },
+      "status" : 200,
+      "response" : {
+        "indices" : [
+          "esm-rp-1",
+          "esm-rp-2"
+        ]
+      },
+      "response_headers" : {
+        "content-type" : "application/json"
+      }
+    },
+    {
+      "req" : "POST /esm-rp-*/_field_caps?fields=n&filter_path=indices",
+      "headers" : {
+        "Authorization" : "Basic ZXNtLXJwLWZyOmVzbS1ycC1wYXNzd29yZC0x"
+      },
+      "body" : {
+        "index_filter" : {
+          "term" : {
+            "secret" : "nope"
+          }
+        }
+      },
+      "note" : "and so does a term on a hidden keyword",
+      "status" : 200,
+      "response" : {
+        "indices" : [
+          "esm-rp-1",
+          "esm-rp-2"
+        ]
+      },
+      "response_headers" : {
+        "content-type" : "application/json"
+      }
+    },
+    {
+      "req" : "POST /esm-rp-*/_field_caps?fields=n&filter_path=indices",
+      "headers" : {
+        "Authorization" : "Basic ZXNtLXJwLWZyOmVzbS1ycC1wYXNzd29yZC0x"
+      },
+      "body" : {
+        "index_filter" : {
+          "exists" : {
+            "field" : "secret"
+          }
+        }
+      },
+      "status" : 200,
+      "response" : {
+        "indices" : [
+          "esm-rp-1",
+          "esm-rp-2"
+        ]
+      },
+      "response_headers" : {
+        "content-type" : "application/json"
+      }
+    },
+    {
+      "req" : "POST /esm-rp-*/_field_caps?fields=n&filter_path=indices",
+      "headers" : {
+        "Authorization" : "Basic ZXNtLXJwLWZnOmVzbS1ycC1wYXNzd29yZC0x"
+      },
+      "body" : {
+        "index_filter" : {
+          "range" : {
+            "n" : {
+              "gte" : 61
+            }
+          }
+        }
+      },
+      "status" : 200,
+      "response" : {
+        "indices" : [
+          "esm-rp-1",
+          "esm-rp-2"
+        ]
+      },
+      "response_headers" : {
+        "content-type" : "application/json"
+      }
+    },
+    {
+      "req" : "POST /esm-rp-*/_terms_enum",
+      "headers" : {
+        "Authorization" : "Basic ZXNtLXJwLXBsOmVzbS1ycC1wYXNzd29yZC0x"
+      },
+      "body" : {
+        "field" : "docid",
+        "index_filter" : {
+          "range" : {
+            "when" : {
+              "gte" : "2026-02-01",
+              "lte" : "2026-02-28"
+            }
+          }
+        }
+      },
+      "note" : "_terms_enum with an index_filter",
+      "status" : 200,
+      "response" : {
+        "_shards" : {
+          "total" : 1,
+          "successful" : 1,
+          "failed" : 0
+        },
+        "terms" : [
+          "h1",
+          "h2",
+          "v1",
+          "v2"
+        ],
+        "complete" : true
+      },
+      "response_headers" : {
+        "content-type" : "application/json"
+      }
+    },
+    {
+      "req" : "POST /esm-rp-*/_terms_enum",
+      "headers" : {
+        "Authorization" : "Basic ZXNtLXJwLWRyOmVzbS1ycC1wYXNzd29yZC0x"
+      },
+      "body" : {
+        "field" : "docid",
+        "index_filter" : {
+          "range" : {
+            "when" : {
+              "gte" : "2026-02-01",
+              "lte" : "2026-02-28"
+            }
+          }
+        }
+      },
+      "note" : "under a role query _terms_enum reads no shard",
+      "status" : 200,
+      "response" : {
+        "_shards" : {
+          "total" : 0,
+          "successful" : 0,
+          "failed" : 0
+        },
+        "terms" : [ ],
+        "complete" : true
+      },
+      "response_headers" : {
+        "content-type" : "application/json"
+      }
+    },
+    {
+      "req" : "POST /esm-rp-*/_terms_enum",
+      "headers" : {
+        "Authorization" : "Basic ZXNtLXJwLWRyOmVzbS1ycC1wYXNzd29yZC0x"
+      },
+      "body" : {
+        "field" : "docid"
+      },
+      "status" : 200,
+      "response" : {
+        "_shards" : {
+          "total" : 0,
+          "successful" : 0,
+          "failed" : 0
+        },
+        "terms" : [ ],
+        "complete" : true
+      },
+      "response_headers" : {
+        "content-type" : "application/json"
+      }
+    },
+    {
+      "req" : "POST /esm-rp-*/_terms_enum",
+      "headers" : {
+        "Authorization" : "Basic ZXNtLXJwLWZnOmVzbS1ycC1wYXNzd29yZC0x"
+      },
+      "body" : {
+        "field" : "docid",
+        "index_filter" : {
+          "range" : {
+            "when" : {
+              "gte" : "2026-02-01",
+              "lte" : "2026-02-28"
+            }
+          }
+        }
+      },
+      "note" : "field security: a hidden date field's range matches no index",
+      "status" : 200,
+      "response" : {
+        "_shards" : {
+          "total" : 0,
+          "successful" : 0,
+          "failed" : 0
+        },
+        "terms" : [ ],
+        "complete" : true
+      },
+      "response_headers" : {
+        "content-type" : "application/json"
+      }
+    },
+    {
+      "req" : "POST /esm-rp-*/_terms_enum",
+      "headers" : {
+        "Authorization" : "Basic ZXNtLXJwLWZnOmVzbS1ycC1wYXNzd29yZC0x"
+      },
+      "body" : {
+        "field" : "docid",
+        "index_filter" : {
+          "range" : {
+            "secret_n" : {
+              "gte" : 100000
+            }
+          }
+        }
+      },
+      "status" : 200,
+      "response" : {
+        "_shards" : {
+          "total" : 2,
+          "successful" : 2,
+          "failed" : 0
+        },
+        "terms" : [
+          "h1",
+          "h2",
+          "v1",
+          "v2",
+          "w1",
+          "w2"
+        ],
+        "complete" : true
+      },
+      "response_headers" : {
+        "content-type" : "application/json"
+      }
+    },
+    {
+      "req" : "POST /esm-rp-*/_pit?keep_alive=1m&filter_path=id,_shards",
+      "headers" : {
+        "Authorization" : "Basic ZXNtLXJwLWRyOmVzbS1ycC1wYXNzd29yZC0x"
+      },
+      "body" : {
+        "index_filter" : {
+          "range" : {
+            "when" : {
+              "gte" : "2026-02-01",
+              "lte" : "2026-02-28"
+            }
+          }
+        }
+      },
+      "keep" : {
+        "pit3" : "id"
+      },
+      "note" : "a point in time opened with an index_filter under a role query holds the shard its hidden documents match",
+      "status" : 200,
+      "response" : {
+        "id" : "3aLBBAEIZXNtLXJwLTEWUE12MmszVHlRYTY3cGJqeWxCMEVTZwABFnc1RUNHZTZqVDVXb3dLbGZReXhrSlEAAQAAAAAAAAADFm1yWXJIZkJKUm9hV0Q0a1hWajJPTXcAAhZQTXYyazNUeVFhNjdwYmp5bEIwRVNnAAAWYU9RTGQzTUdRRy1ObnpwSG5hYnJpQQAA",
+        "_shards" : {
+          "total" : 2,
+          "successful" : 2,
+          "skipped" : 1,
+          "failed" : 0
+        }
+      },
+      "response_headers" : {
+        "content-type" : "application/json"
+      }
+    },
+    {
+      "req" : "POST /_search?filter_path=hits.total,hits.hits._id,hits.hits._source",
+      "headers" : {
+        "Authorization" : "Basic ZXNtLXJwLWRyOmVzbS1ycC1wYXNzd29yZC0x"
+      },
+      "body" : {
+        "pit" : {
+          "id" : "${pit3}"
+        },
+        "sort" : [
+          {
+            "docid" : "asc"
+          }
+        ],
+        "_source" : false
+      },
+      "status" : 200,
+      "response" : {
+        "hits" : {
+          "total" : {
+            "value" : 2,
+            "relation" : "eq"
+          },
+          "hits" : [
+            {
+              "_id" : "v1"
+            },
+            {
+              "_id" : "v2"
+            }
+          ]
+        }
+      },
+      "response_headers" : {
+        "content-type" : "application/json"
+      }
+    },
+    {
+      "req" : "DELETE /_pit",
+      "headers" : {
+        "Authorization" : "Basic ZXNtLXJwLWRyOmVzbS1ycC1wYXNzd29yZC0x"
+      },
+      "body" : {
+        "id" : "${pit3}"
+      },
+      "status" : 200,
+      "response" : {
+        "succeeded" : true,
+        "num_freed" : 1
+      },
+      "response_headers" : {
+        "content-type" : "application/json"
+      }
+    },
+    {
+      "req" : "POST /esm-rp-*/_pit?keep_alive=1m&filter_path=_shards",
+      "headers" : {
+        "Authorization" : "Basic ZXNtLXJwLWZnOmVzbS1ycC1wYXNzd29yZC0x"
+      },
+      "body" : {
+        "index_filter" : {
+          "range" : {
+            "when" : {
+              "gte" : "2026-02-01",
+              "lte" : "2026-02-28"
+            }
+          }
+        }
+      },
+      "note" : "and under field security hiding the field, none",
+      "status" : 200,
+      "response" : {
+        "_shards" : {
+          "total" : 2,
+          "successful" : 2,
+          "skipped" : 2,
+          "failed" : 0
+        }
+      },
+      "response_headers" : {
+        "content-type" : "application/json"
+      }
+    },
+    {
+      "req" : "POST /esm-rp-1/_search?filter_path=hits.total,hits.hits._id,hits.hits.sort,hits.hits.fields",
+      "headers" : {
+        "Authorization" : "Basic ZXNtLXJwLWZyOmVzbS1ycC1wYXNzd29yZC0x"
+      },
+      "body" : {
+        "sort" : [
+          {
+            "secret_n" : "desc"
+          }
+        ],
+        "_source" : false
+      },
+      "note" : "a sort on a field hidden by field security: every document sorts as missing",
+      "status" : 200,
+      "response" : {
+        "hits" : {
+          "total" : {
+            "value" : 4,
+            "relation" : "eq"
+          },
+          "hits" : [
+            {
+              "_id" : "v1",
+              "sort" : [
+                -9223372036854775808
+              ]
+            },
+            {
+              "_id" : "v2",
+              "sort" : [
+                -9223372036854775808
+              ]
+            },
+            {
+              "_id" : "h1",
+              "sort" : [
+                -9223372036854775808
+              ]
+            },
+            {
+              "_id" : "h2",
+              "sort" : [
+                -9223372036854775808
+              ]
+            }
+          ]
+        }
+      },
+      "response_headers" : {
+        "content-type" : "application/json"
+      }
+    },
+    {
+      "req" : "POST /esm-rp-1/_search?filter_path=hits.total,hits.hits._id,hits.hits.sort,hits.hits.fields",
+      "headers" : {
+        "Authorization" : "Basic ZXNtLXJwLWZyOmVzbS1ycC1wYXNzd29yZC0x"
+      },
+      "body" : {
+        "sort" : [
+          {
+            "secret_n" : {
+              "order" : "asc",
+              "missing" : 5
+            }
+          },
+          {
+            "docid" : "desc"
+          }
+        ],
+        "_source" : false
+      },
+      "status" : 200,
+      "response" : {
+        "hits" : {
+          "total" : {
+            "value" : 4,
+            "relation" : "eq"
+          },
+          "hits" : [
+            {
+              "_id" : "v2",
+              "sort" : [
+                5,
+                "v2"
+              ]
+            },
+            {
+              "_id" : "v1",
+              "sort" : [
+                5,
+                "v1"
+              ]
+            },
+            {
+              "_id" : "h2",
+              "sort" : [
+                5,
+                "h2"
+              ]
+            },
+            {
+              "_id" : "h1",
+              "sort" : [
+                5,
+                "h1"
+              ]
+            }
+          ]
+        }
+      },
+      "response_headers" : {
+        "content-type" : "application/json"
+      }
+    },
+    {
+      "req" : "POST /esm-rp-1/_search?filter_path=hits.total,hits.hits._id,hits.hits.sort,hits.hits.fields",
+      "headers" : {
+        "Authorization" : "Basic ZXNtLXJwLWZyOmVzbS1ycC1wYXNzd29yZC0x"
+      },
+      "body" : {
+        "sort" : [
+          {
+            "secret" : {
+              "order" : "asc",
+              "missing" : "_first"
+            }
+          },
+          {
+            "n" : "desc"
+          }
+        ],
+        "_source" : false
+      },
+      "status" : 200,
+      "response" : {
+        "hits" : {
+          "total" : {
+            "value" : 4,
+            "relation" : "eq"
+          },
+          "hits" : [
+            {
+              "_id" : "h2",
+              "sort" : [
+                null,
+                8
+              ]
+            },
+            {
+              "_id" : "h1",
+              "sort" : [
+                null,
+                7
+              ]
+            },
+            {
+              "_id" : "v2",
+              "sort" : [
+                null,
+                2
+              ]
+            },
+            {
+              "_id" : "v1",
+              "sort" : [
+                null,
+                1
+              ]
+            }
+          ]
+        }
+      },
+      "response_headers" : {
+        "content-type" : "application/json"
+      }
+    },
+    {
+      "req" : "POST /esm-rp-1/_search?filter_path=hits.total,hits.hits._id,hits.hits.sort,hits.hits.fields",
+      "headers" : {
+        "Authorization" : "Basic ZXNtLXJwLWZyOmVzbS1ycC1wYXNzd29yZC0x"
+      },
+      "body" : {
+        "collapse" : {
+          "field" : "secret"
+        },
+        "sort" : [
+          {
+            "n" : "asc"
+          }
+        ],
+        "_source" : false
+      },
+      "note" : "a collapse on one: one group, of no value",
+      "status" : 200,
+      "response" : {
+        "hits" : {
+          "total" : {
+            "value" : 4,
+            "relation" : "eq"
+          },
+          "hits" : [
+            {
+              "_id" : "v1",
+              "sort" : [
+                1
+              ]
+            }
+          ]
+        }
+      },
+      "response_headers" : {
+        "content-type" : "application/json"
+      }
+    },
+    {
+      "req" : "POST /esm-rp-1/_search?filter_path=hits.total,hits.hits._id,hits.hits.sort,hits.hits.fields",
+      "headers" : {
+        "Authorization" : "Basic ZXNtLXJwLWZyOmVzbS1ycC1wYXNzd29yZC0x"
+      },
+      "body" : {
+        "collapse" : {
+          "field" : "secret_n"
+        },
+        "sort" : [
+          {
+            "n" : "desc"
+          }
+        ],
+        "_source" : false
+      },
+      "status" : 200,
+      "response" : {
+        "hits" : {
+          "total" : {
+            "value" : 4,
+            "relation" : "eq"
+          },
+          "hits" : [
+            {
+              "_id" : "h2",
+              "sort" : [
+                8
+              ]
+            }
+          ]
+        }
+      },
+      "response_headers" : {
+        "content-type" : "application/json"
+      }
+    },
+    {
+      "req" : "POST /esm-rp-1/_search?filter_path=suggest",
+      "headers" : {
+        "Authorization" : "Basic ZXNtLXJwLWZyOmVzbS1ycC1wYXNzd29yZC0x"
+      },
+      "body" : {
+        "size" : 0,
+        "suggest" : {
+          "c" : {
+            "prefix" : "ap",
+            "completion" : {
+              "field" : "sugg"
+            }
+          }
+        }
+      },
+      "note" : "suggesters on one: no options",
+      "status" : 200,
+      "response" : {
+        "suggest" : {
+          "c" : [
+            {
+              "text" : "ap",
+              "offset" : 0,
+              "length" : 2,
+              "options" : [ ]
+            }
+          ]
+        }
+      },
+      "response_headers" : {
+        "content-type" : "application/json"
+      }
+    },
+    {
+      "req" : "POST /esm-rp-1/_search?filter_path=suggest",
+      "headers" : {
+        "Authorization" : "Basic ZXNtLXJwLWZyOmVzbS1ycC1wYXNzd29yZC0x"
+      },
+      "body" : {
+        "size" : 0,
+        "suggest" : {
+          "t" : {
+            "text" : "s11",
+            "term" : {
+              "field" : "secret",
+              "suggest_mode" : "always"
+            }
+          }
+        }
+      },
+      "status" : 200,
+      "response" : {
+        "suggest" : {
+          "t" : [
+            {
+              "text" : "s11",
+              "offset" : 0,
+              "length" : 3,
+              "options" : [ ]
+            }
+          ]
+        }
+      },
+      "response_headers" : {
+        "content-type" : "application/json"
+      }
+    },
+    {
+      "req" : "POST /esm-rp-1/_search?filter_path=suggest",
+      "headers" : {
+        "Authorization" : "Basic ZXNtLXJwLWZyOmVzbS1ycC1wYXNzd29yZC0x"
+      },
+      "body" : {
+        "size" : 0,
+        "suggest" : {
+          "p" : {
+            "text" : "s11",
+            "phrase" : {
+              "field" : "secret"
+            }
+          }
+        }
+      },
+      "status" : 200,
+      "response" : {
+        "suggest" : {
+          "p" : [
+            {
+              "text" : "s11",
+              "offset" : 0,
+              "length" : 3,
+              "options" : [ ]
+            }
+          ]
+        }
+      },
+      "response_headers" : {
+        "content-type" : "application/json"
+      }
+    },
+    {
+      "req" : "POST /esm-rp-1/_search?filter_path=suggest",
+      "headers" : {
+        "Authorization" : "Basic ZXNtLXJwLXBsOmVzbS1ycC1wYXNzd29yZC0x"
+      },
+      "body" : {
+        "size" : 0,
+        "suggest" : {
+          "c" : {
+            "prefix" : "ap",
+            "completion" : {
+              "field" : "sugg"
+            }
+          }
+        }
+      },
+      "note" : "the same for a reader who sees the field",
+      "status" : 200,
+      "response" : {
+        "suggest" : {
+          "c" : [
+            {
+              "text" : "ap",
+              "offset" : 0,
+              "length" : 2,
+              "options" : [
+                {
+                  "text" : "apple",
+                  "_index" : "esm-rp-1",
+                  "_id" : "v1",
+                  "_score" : 1.0,
+                  "_source" : {
+                    "tenant" : "a",
+                    "docid" : "v1",
+                    "title" : "apple banana",
+                    "n" : 1,
+                    "when" : "2026-01-01",
+                    "secret" : "s1",
+                    "secret_n" : 100,
+                    "sugg" : "apple"
+                  }
+                },
+                {
+                  "text" : "apricot",
+                  "_index" : "esm-rp-1",
+                  "_id" : "v2",
+                  "_score" : 1.0,
+                  "_source" : {
+                    "tenant" : "a",
+                    "docid" : "v2",
+                    "title" : "apple cherry",
+                    "n" : 2,
+                    "when" : "2026-01-02",
+                    "secret" : "s2",
+                    "secret_n" : 200,
+                    "sugg" : "apricot"
+                  }
+                }
+              ]
+            }
+          ]
+        }
+      },
+      "response_headers" : {
+        "content-type" : "application/json"
+      }
+    },
+    {
+      "req" : "POST /esm-rp-1/_search?filter_path=hits.total,hits.hits._id,hits.hits.sort,hits.hits.fields",
+      "headers" : {
+        "Authorization" : "Basic ZXNtLXJwLWZyOmVzbS1ycC1wYXNzd29yZC0x"
+      },
+      "body" : {
+        "sort" : [
+          {
+            "nosuch" : "desc"
+          }
+        ]
+      },
+      "note" : "a field no mapping has stays an error",
+      "status" : 400,
+      "response" : {
+        "error" : {
+          "root_cause" : [
+            {
+              "type" : "query_shard_exception",
+              "reason" : "No mapping found for [nosuch] in order to sort on",
+              "index_uuid" : "PMv2k3TyQa67pbjylB0ESg",
+              "index" : "esm-rp-1"
+            }
+          ],
+          "type" : "search_phase_execution_exception",
+          "reason" : "all shards failed",
+          "phase" : "query",
+          "grouped" : true,
+          "failed_shards" : [
+            {
+              "shard" : 0,
+              "index" : "esm-rp-1",
+              "node" : "w5ECGe6jT5WowKlfQyxkJQ",
+              "reason" : {
+                "type" : "query_shard_exception",
+                "reason" : "No mapping found for [nosuch] in order to sort on",
+                "index_uuid" : "PMv2k3TyQa67pbjylB0ESg",
+                "index" : "esm-rp-1"
+              }
+            }
+          ]
+        },
+        "status" : 400
+      },
+      "response_headers" : {
+        "content-type" : "application/json"
+      }
+    },
+    {
+      "req" : "POST /esm-rp-1/_search?filter_path=hits.total,hits.hits._id,hits.hits.sort,hits.hits.fields",
+      "headers" : {
+        "Authorization" : "Basic ZXNtLXJwLWZyOmVzbS1ycC1wYXNzd29yZC0x"
+      },
+      "body" : {
+        "collapse" : {
+          "field" : "nosuch"
+        }
+      },
+      "status" : 400,
+      "response" : {
+        "error" : {
+          "root_cause" : [
+            {
+              "type" : "illegal_argument_exception",
+              "reason" : "no mapping found for `nosuch` in order to collapse on"
+            }
+          ],
+          "type" : "search_phase_execution_exception",
+          "reason" : "all shards failed",
+          "phase" : "query",
+          "grouped" : true,
+          "failed_shards" : [
+            {
+              "shard" : 0,
+              "index" : "esm-rp-1",
+              "node" : "w5ECGe6jT5WowKlfQyxkJQ",
+              "reason" : {
+                "type" : "illegal_argument_exception",
+                "reason" : "no mapping found for `nosuch` in order to collapse on"
+              }
+            }
+          ],
+          "caused_by" : {
+            "type" : "illegal_argument_exception",
+            "reason" : "no mapping found for `nosuch` in order to collapse on",
+            "caused_by" : {
+              "type" : "illegal_argument_exception",
+              "reason" : "no mapping found for `nosuch` in order to collapse on"
+            }
+          }
+        },
+        "status" : 400
+      },
+      "response_headers" : {
+        "content-type" : "application/json"
+      }
+    },
+    {
+      "req" : "POST /esm-rp-1/_search?filter_path=suggest",
+      "headers" : {
+        "Authorization" : "Basic ZXNtLXJwLWZyOmVzbS1ycC1wYXNzd29yZC0x"
+      },
+      "body" : {
+        "size" : 0,
+        "suggest" : {
+          "t" : {
+            "text" : "s11",
+            "term" : {
+              "field" : "nosuch"
+            }
+          }
+        }
+      },
+      "status" : 400,
+      "response" : {
+        "error" : {
+          "root_cause" : [
+            {
+              "type" : "illegal_argument_exception",
+              "reason" : "no mapping found for field [nosuch]"
+            }
+          ],
+          "type" : "search_phase_execution_exception",
+          "reason" : "all shards failed",
+          "phase" : "query",
+          "grouped" : true,
+          "failed_shards" : [
+            {
+              "shard" : 0,
+              "index" : "esm-rp-1",
+              "node" : "w5ECGe6jT5WowKlfQyxkJQ",
+              "reason" : {
+                "type" : "illegal_argument_exception",
+                "reason" : "no mapping found for field [nosuch]"
+              }
+            }
+          ],
+          "caused_by" : {
+            "type" : "illegal_argument_exception",
+            "reason" : "no mapping found for field [nosuch]",
+            "caused_by" : {
+              "type" : "illegal_argument_exception",
+              "reason" : "no mapping found for field [nosuch]"
+            }
+          }
+        },
+        "status" : 400
+      },
+      "response_headers" : {
+        "content-type" : "application/json"
+      }
+    },
+    {
+      "req" : "PUT /esm-rpk",
+      "body" : {
+        "settings" : {
+          "index" : {
+            "number_of_shards" : 1
+          }
+        },
+        "mappings" : {
+          "properties" : {
+            "id" : {
+              "type" : "keyword"
+            },
+            "hd" : {
+              "type" : "date"
+            },
+            "hdn" : {
+              "type" : "date_nanos"
+            },
+            "ht" : {
+              "type" : "text"
+            },
+            "hb" : {
+              "type" : "boolean"
+            },
+            "hf" : {
+              "type" : "double"
+            },
+            "hi" : {
+              "type" : "integer"
+            },
+            "hip" : {
+              "type" : "ip"
+            },
+            "hsf" : {
+              "type" : "scaled_float",
+              "scaling_factor" : 100
+            },
+            "hul" : {
+              "type" : "unsigned_long"
+            },
+            "hal" : {
+              "type" : "alias",
+              "path" : "hd"
+            }
+          }
+        }
+      },
+      "status" : 200,
+      "response" : {
+        "acknowledged" : true,
+        "shards_acknowledged" : true,
+        "index" : "esm-rpk"
+      },
+      "response_headers" : {
+        "content-type" : "application/json"
+      }
+    },
+    {
+      "req" : "PUT /esm-rpk/_doc/1?refresh=true",
+      "body" : {
+        "id" : "a",
+        "hd" : "2026-01-01",
+        "hdn" : "2026-01-01",
+        "ht" : "x y",
+        "hb" : true,
+        "hf" : 1.5,
+        "hi" : 3,
+        "hip" : "10.0.0.1",
+        "hsf" : 1.25,
+        "hul" : 5
+      },
+      "status" : 201,
+      "response" : {
+        "_index" : "esm-rpk",
+        "_id" : "1",
+        "_version" : 1,
+        "result" : "created",
+        "forced_refresh" : true,
+        "_shards" : {
+          "total" : 2,
+          "successful" : 1,
+          "failed" : 0
+        },
+        "_seq_no" : 0,
+        "_primary_term" : 1
+      },
+      "response_headers" : {
+        "content-type" : "application/json"
+      }
+    },
+    {
+      "req" : "PUT /_security/role/esm-rp-kr",
+      "body" : {
+        "indices" : [
+          {
+            "names" : [
+              "esm-rpk"
+            ],
+            "privileges" : [
+              "read"
+            ],
+            "field_security" : {
+              "grant" : [
+                "id"
+              ]
+            }
+          }
+        ]
+      },
+      "status" : 200,
+      "response" : {
+        "role" : {
+          "created" : true
+        }
+      },
+      "response_headers" : {
+        "content-type" : "application/json"
+      }
+    },
+    {
+      "req" : "PUT /_security/user/esm-rp-kr",
+      "body" : {
+        "password" : "esm-rp-password-1",
+        "roles" : [
+          "esm-rp-kr"
+        ]
+      },
+      "status" : 200,
+      "response" : {
+        "created" : true
+      },
+      "response_headers" : {
+        "content-type" : "application/json"
+      }
+    },
+    {
+      "req" : "POST /esm-rpk/_search?filter_path=hits.hits.sort,hits.hits._id,suggest,error.root_cause.type,error.root_cause.reason,status",
+      "headers" : {
+        "Authorization" : "Basic ZXNtLXJwLWtyOmVzbS1ycC1wYXNzd29yZC0x"
+      },
+      "body" : {
+        "sort" : [
+          {
+            "hd" : "asc"
+          }
+        ]
+      },
+      "note" : "a sort on a hidden field of each type: its missing value (a text field is still no field to sort on)",
+      "status" : 200,
+      "response" : {
+        "hits" : {
+          "hits" : [
+            {
+              "_id" : "1",
+              "sort" : [
+                9223372036854775807
+              ]
+            }
+          ]
+        }
+      },
+      "response_headers" : {
+        "content-type" : "application/json"
+      }
+    },
+    {
+      "req" : "POST /esm-rpk/_search?filter_path=hits.hits.sort,hits.hits._id,suggest,error.root_cause.type,error.root_cause.reason,status",
+      "headers" : {
+        "Authorization" : "Basic ZXNtLXJwLWtyOmVzbS1ycC1wYXNzd29yZC0x"
+      },
+      "body" : {
+        "sort" : [
+          {
+            "hd" : "desc"
+          }
+        ]
+      },
+      "status" : 200,
+      "response" : {
+        "hits" : {
+          "hits" : [
+            {
+              "_id" : "1",
+              "sort" : [
+                -9223372036854775808
+              ]
+            }
+          ]
+        }
+      },
+      "response_headers" : {
+        "content-type" : "application/json"
+      }
+    },
+    {
+      "req" : "POST /esm-rpk/_search?filter_path=hits.hits.sort,hits.hits._id,suggest,error.root_cause.type,error.root_cause.reason,status",
+      "headers" : {
+        "Authorization" : "Basic ZXNtLXJwLWtyOmVzbS1ycC1wYXNzd29yZC0x"
+      },
+      "body" : {
+        "sort" : [
+          {
+            "hdn" : "asc"
+          }
+        ]
+      },
+      "status" : 200,
+      "response" : {
+        "hits" : {
+          "hits" : [
+            {
+              "_id" : "1",
+              "sort" : [
+                9223372036854775807
+              ]
+            }
+          ]
+        }
+      },
+      "response_headers" : {
+        "content-type" : "application/json"
+      }
+    },
+    {
+      "req" : "POST /esm-rpk/_search?filter_path=hits.hits.sort,hits.hits._id,suggest,error.root_cause.type,error.root_cause.reason,status",
+      "headers" : {
+        "Authorization" : "Basic ZXNtLXJwLWtyOmVzbS1ycC1wYXNzd29yZC0x"
+      },
+      "body" : {
+        "sort" : [
+          {
+            "hdn" : "desc"
+          }
+        ]
+      },
+      "status" : 200,
+      "response" : {
+        "hits" : {
+          "hits" : [
+            {
+              "_id" : "1",
+              "sort" : [
+                0
+              ]
+            }
+          ]
+        }
+      },
+      "response_headers" : {
+        "content-type" : "application/json"
+      }
+    },
+    {
+      "req" : "POST /esm-rpk/_search?filter_path=hits.hits.sort,hits.hits._id,suggest,error.root_cause.type,error.root_cause.reason,status",
+      "headers" : {
+        "Authorization" : "Basic ZXNtLXJwLWtyOmVzbS1ycC1wYXNzd29yZC0x"
+      },
+      "body" : {
+        "sort" : [
+          {
+            "hb" : "asc"
+          }
+        ]
+      },
+      "status" : 200,
+      "response" : {
+        "hits" : {
+          "hits" : [
+            {
+              "_id" : "1",
+              "sort" : [
+                9223372036854775807
+              ]
+            }
+          ]
+        }
+      },
+      "response_headers" : {
+        "content-type" : "application/json"
+      }
+    },
+    {
+      "req" : "POST /esm-rpk/_search?filter_path=hits.hits.sort,hits.hits._id,suggest,error.root_cause.type,error.root_cause.reason,status",
+      "headers" : {
+        "Authorization" : "Basic ZXNtLXJwLWtyOmVzbS1ycC1wYXNzd29yZC0x"
+      },
+      "body" : {
+        "sort" : [
+          {
+            "hb" : "desc"
+          }
+        ]
+      },
+      "status" : 200,
+      "response" : {
+        "hits" : {
+          "hits" : [
+            {
+              "_id" : "1",
+              "sort" : [
+                -9223372036854775808
+              ]
+            }
+          ]
+        }
+      },
+      "response_headers" : {
+        "content-type" : "application/json"
+      }
+    },
+    {
+      "req" : "POST /esm-rpk/_search?filter_path=hits.hits.sort,hits.hits._id,suggest,error.root_cause.type,error.root_cause.reason,status",
+      "headers" : {
+        "Authorization" : "Basic ZXNtLXJwLWtyOmVzbS1ycC1wYXNzd29yZC0x"
+      },
+      "body" : {
+        "sort" : [
+          {
+            "hf" : "asc"
+          }
+        ]
+      },
+      "status" : 200,
+      "response" : {
+        "hits" : {
+          "hits" : [
+            {
+              "_id" : "1",
+              "sort" : [
+                "Infinity"
+              ]
+            }
+          ]
+        }
+      },
+      "response_headers" : {
+        "content-type" : "application/json"
+      }
+    },
+    {
+      "req" : "POST /esm-rpk/_search?filter_path=hits.hits.sort,hits.hits._id,suggest,error.root_cause.type,error.root_cause.reason,status",
+      "headers" : {
+        "Authorization" : "Basic ZXNtLXJwLWtyOmVzbS1ycC1wYXNzd29yZC0x"
+      },
+      "body" : {
+        "sort" : [
+          {
+            "hf" : "desc"
+          }
+        ]
+      },
+      "status" : 200,
+      "response" : {
+        "hits" : {
+          "hits" : [
+            {
+              "_id" : "1",
+              "sort" : [
+                "-Infinity"
+              ]
+            }
+          ]
+        }
+      },
+      "response_headers" : {
+        "content-type" : "application/json"
+      }
+    },
+    {
+      "req" : "POST /esm-rpk/_search?filter_path=hits.hits.sort,hits.hits._id,suggest,error.root_cause.type,error.root_cause.reason,status",
+      "headers" : {
+        "Authorization" : "Basic ZXNtLXJwLWtyOmVzbS1ycC1wYXNzd29yZC0x"
+      },
+      "body" : {
+        "sort" : [
+          {
+            "hi" : "asc"
+          }
+        ]
+      },
+      "status" : 200,
+      "response" : {
+        "hits" : {
+          "hits" : [
+            {
+              "_id" : "1",
+              "sort" : [
+                2147483647
+              ]
+            }
+          ]
+        }
+      },
+      "response_headers" : {
+        "content-type" : "application/json"
+      }
+    },
+    {
+      "req" : "POST /esm-rpk/_search?filter_path=hits.hits.sort,hits.hits._id,suggest,error.root_cause.type,error.root_cause.reason,status",
+      "headers" : {
+        "Authorization" : "Basic ZXNtLXJwLWtyOmVzbS1ycC1wYXNzd29yZC0x"
+      },
+      "body" : {
+        "sort" : [
+          {
+            "hi" : "desc"
+          }
+        ]
+      },
+      "status" : 200,
+      "response" : {
+        "hits" : {
+          "hits" : [
+            {
+              "_id" : "1",
+              "sort" : [
+                -2147483648
+              ]
+            }
+          ]
+        }
+      },
+      "response_headers" : {
+        "content-type" : "application/json"
+      }
+    },
+    {
+      "req" : "POST /esm-rpk/_search?filter_path=hits.hits.sort,hits.hits._id,suggest,error.root_cause.type,error.root_cause.reason,status",
+      "headers" : {
+        "Authorization" : "Basic ZXNtLXJwLWtyOmVzbS1ycC1wYXNzd29yZC0x"
+      },
+      "body" : {
+        "sort" : [
+          {
+            "hip" : "asc"
+          }
+        ]
+      },
+      "status" : 200,
+      "response" : {
+        "hits" : {
+          "hits" : [
+            {
+              "_id" : "1",
+              "sort" : [
+                null
+              ]
+            }
+          ]
+        }
+      },
+      "response_headers" : {
+        "content-type" : "application/json"
+      }
+    },
+    {
+      "req" : "POST /esm-rpk/_search?filter_path=hits.hits.sort,hits.hits._id,suggest,error.root_cause.type,error.root_cause.reason,status",
+      "headers" : {
+        "Authorization" : "Basic ZXNtLXJwLWtyOmVzbS1ycC1wYXNzd29yZC0x"
+      },
+      "body" : {
+        "sort" : [
+          {
+            "hip" : "desc"
+          }
+        ]
+      },
+      "status" : 200,
+      "response" : {
+        "hits" : {
+          "hits" : [
+            {
+              "_id" : "1",
+              "sort" : [
+                null
+              ]
+            }
+          ]
+        }
+      },
+      "response_headers" : {
+        "content-type" : "application/json"
+      }
+    },
+    {
+      "req" : "POST /esm-rpk/_search?filter_path=hits.hits.sort,hits.hits._id,suggest,error.root_cause.type,error.root_cause.reason,status",
+      "headers" : {
+        "Authorization" : "Basic ZXNtLXJwLWtyOmVzbS1ycC1wYXNzd29yZC0x"
+      },
+      "body" : {
+        "sort" : [
+          {
+            "hsf" : "asc"
+          }
+        ]
+      },
+      "status" : 200,
+      "response" : {
+        "hits" : {
+          "hits" : [
+            {
+              "_id" : "1",
+              "sort" : [
+                "Infinity"
+              ]
+            }
+          ]
+        }
+      },
+      "response_headers" : {
+        "content-type" : "application/json"
+      }
+    },
+    {
+      "req" : "POST /esm-rpk/_search?filter_path=hits.hits.sort,hits.hits._id,suggest,error.root_cause.type,error.root_cause.reason,status",
+      "headers" : {
+        "Authorization" : "Basic ZXNtLXJwLWtyOmVzbS1ycC1wYXNzd29yZC0x"
+      },
+      "body" : {
+        "sort" : [
+          {
+            "hsf" : "desc"
+          }
+        ]
+      },
+      "status" : 200,
+      "response" : {
+        "hits" : {
+          "hits" : [
+            {
+              "_id" : "1",
+              "sort" : [
+                "-Infinity"
+              ]
+            }
+          ]
+        }
+      },
+      "response_headers" : {
+        "content-type" : "application/json"
+      }
+    },
+    {
+      "req" : "POST /esm-rpk/_search?filter_path=hits.hits.sort,hits.hits._id,suggest,error.root_cause.type,error.root_cause.reason,status",
+      "headers" : {
+        "Authorization" : "Basic ZXNtLXJwLWtyOmVzbS1ycC1wYXNzd29yZC0x"
+      },
+      "body" : {
+        "sort" : [
+          {
+            "hul" : "asc"
+          }
+        ]
+      },
+      "status" : 200,
+      "response" : {
+        "hits" : {
+          "hits" : [
+            {
+              "_id" : "1",
+              "sort" : [
+                18446744073709551615
+              ]
+            }
+          ]
+        }
+      },
+      "response_headers" : {
+        "content-type" : "application/json"
+      }
+    },
+    {
+      "req" : "POST /esm-rpk/_search?filter_path=hits.hits.sort,hits.hits._id,suggest,error.root_cause.type,error.root_cause.reason,status",
+      "headers" : {
+        "Authorization" : "Basic ZXNtLXJwLWtyOmVzbS1ycC1wYXNzd29yZC0x"
+      },
+      "body" : {
+        "sort" : [
+          {
+            "hul" : "desc"
+          }
+        ]
+      },
+      "status" : 200,
+      "response" : {
+        "hits" : {
+          "hits" : [
+            {
+              "_id" : "1",
+              "sort" : [
+                0
+              ]
+            }
+          ]
+        }
+      },
+      "response_headers" : {
+        "content-type" : "application/json"
+      }
+    },
+    {
+      "req" : "POST /esm-rpk/_search?filter_path=hits.hits.sort,hits.hits._id,suggest,error.root_cause.type,error.root_cause.reason,status",
+      "headers" : {
+        "Authorization" : "Basic ZXNtLXJwLWtyOmVzbS1ycC1wYXNzd29yZC0x"
+      },
+      "body" : {
+        "sort" : [
+          {
+            "hal" : "asc"
+          }
+        ]
+      },
+      "status" : 200,
+      "response" : {
+        "hits" : {
+          "hits" : [
+            {
+              "_id" : "1",
+              "sort" : [
+                9223372036854775807
+              ]
+            }
+          ]
+        }
+      },
+      "response_headers" : {
+        "content-type" : "application/json"
+      }
+    },
+    {
+      "req" : "POST /esm-rpk/_search?filter_path=hits.hits.sort,hits.hits._id,suggest,error.root_cause.type,error.root_cause.reason,status",
+      "headers" : {
+        "Authorization" : "Basic ZXNtLXJwLWtyOmVzbS1ycC1wYXNzd29yZC0x"
+      },
+      "body" : {
+        "sort" : [
+          {
+            "hal" : "desc"
+          }
+        ]
+      },
+      "status" : 200,
+      "response" : {
+        "hits" : {
+          "hits" : [
+            {
+              "_id" : "1",
+              "sort" : [
+                -9223372036854775808
+              ]
+            }
+          ]
+        }
+      },
+      "response_headers" : {
+        "content-type" : "application/json"
+      }
+    },
+    {
+      "req" : "POST /esm-rpk/_search?filter_path=hits.hits.sort,hits.hits._id,suggest,error.root_cause.type,error.root_cause.reason,status",
+      "headers" : {
+        "Authorization" : "Basic ZXNtLXJwLWtyOmVzbS1ycC1wYXNzd29yZC0x"
+      },
+      "body" : {
+        "sort" : [
+          {
+            "ht" : "asc"
+          }
+        ]
+      },
+      "status" : 400,
+      "response" : {
+        "error" : {
+          "root_cause" : [
+            {
+              "type" : "illegal_argument_exception",
+              "reason" : "Fielddata is disabled on [ht] in [esm-rpk]. Text fields are not optimised for operations that require per-document field data like aggregations and sorting, so these operations are disabled by default. Please use a keyword field instead. Alternatively, set fielddata=true on [ht] in order to load field data by uninverting the inverted index. Note that this can use significant memory."
+            }
+          ],
+          "type" : "search_phase_execution_exception",
+          "reason" : "all shards failed",
+          "phase" : "query",
+          "grouped" : true,
+          "failed_shards" : [
+            {
+              "shard" : 0,
+              "index" : "esm-rpk",
+              "node" : "w5ECGe6jT5WowKlfQyxkJQ",
+              "reason" : {
+                "type" : "illegal_argument_exception",
+                "reason" : "Fielddata is disabled on [ht] in [esm-rpk]. Text fields are not optimised for operations that require per-document field data like aggregations and sorting, so these operations are disabled by default. Please use a keyword field instead. Alternatively, set fielddata=true on [ht] in order to load field data by uninverting the inverted index. Note that this can use significant memory."
+              }
+            }
+          ],
+          "caused_by" : {
+            "type" : "illegal_argument_exception",
+            "reason" : "Fielddata is disabled on [ht] in [esm-rpk]. Text fields are not optimised for operations that require per-document field data like aggregations and sorting, so these operations are disabled by default. Please use a keyword field instead. Alternatively, set fielddata=true on [ht] in order to load field data by uninverting the inverted index. Note that this can use significant memory.",
+            "caused_by" : {
+              "type" : "illegal_argument_exception",
+              "reason" : "Fielddata is disabled on [ht] in [esm-rpk]. Text fields are not optimised for operations that require per-document field data like aggregations and sorting, so these operations are disabled by default. Please use a keyword field instead. Alternatively, set fielddata=true on [ht] in order to load field data by uninverting the inverted index. Note that this can use significant memory."
+            }
+          }
+        },
+        "status" : 400
+      },
+      "response_headers" : {
+        "content-type" : "application/json"
+      }
+    },
+    {
+      "req" : "POST /esm-rpk/_search?filter_path=hits.hits.sort,hits.hits._id,suggest,error.root_cause.type,error.root_cause.reason,status",
+      "headers" : {
+        "Authorization" : "Basic ZXNtLXJwLWtyOmVzbS1ycC1wYXNzd29yZC0x"
+      },
+      "body" : {
+        "sort" : [
+          {
+            "ht" : "desc"
+          }
+        ]
+      },
+      "status" : 400,
+      "response" : {
+        "error" : {
+          "root_cause" : [
+            {
+              "type" : "illegal_argument_exception",
+              "reason" : "Fielddata is disabled on [ht] in [esm-rpk]. Text fields are not optimised for operations that require per-document field data like aggregations and sorting, so these operations are disabled by default. Please use a keyword field instead. Alternatively, set fielddata=true on [ht] in order to load field data by uninverting the inverted index. Note that this can use significant memory."
+            }
+          ],
+          "type" : "search_phase_execution_exception",
+          "reason" : "all shards failed",
+          "phase" : "query",
+          "grouped" : true,
+          "failed_shards" : [
+            {
+              "shard" : 0,
+              "index" : "esm-rpk",
+              "node" : "w5ECGe6jT5WowKlfQyxkJQ",
+              "reason" : {
+                "type" : "illegal_argument_exception",
+                "reason" : "Fielddata is disabled on [ht] in [esm-rpk]. Text fields are not optimised for operations that require per-document field data like aggregations and sorting, so these operations are disabled by default. Please use a keyword field instead. Alternatively, set fielddata=true on [ht] in order to load field data by uninverting the inverted index. Note that this can use significant memory."
+              }
+            }
+          ],
+          "caused_by" : {
+            "type" : "illegal_argument_exception",
+            "reason" : "Fielddata is disabled on [ht] in [esm-rpk]. Text fields are not optimised for operations that require per-document field data like aggregations and sorting, so these operations are disabled by default. Please use a keyword field instead. Alternatively, set fielddata=true on [ht] in order to load field data by uninverting the inverted index. Note that this can use significant memory.",
+            "caused_by" : {
+              "type" : "illegal_argument_exception",
+              "reason" : "Fielddata is disabled on [ht] in [esm-rpk]. Text fields are not optimised for operations that require per-document field data like aggregations and sorting, so these operations are disabled by default. Please use a keyword field instead. Alternatively, set fielddata=true on [ht] in order to load field data by uninverting the inverted index. Note that this can use significant memory."
+            }
+          }
+        },
+        "status" : 400
+      },
+      "response_headers" : {
+        "content-type" : "application/json"
+      }
+    },
+    {
+      "req" : "POST /esm-rpk/_search?filter_path=hits.hits.sort,hits.hits._id,suggest,error.root_cause.type,error.root_cause.reason,status",
+      "headers" : {
+        "Authorization" : "Basic ZXNtLXJwLWtyOmVzbS1ycC1wYXNzd29yZC0x"
+      },
+      "body" : {
+        "collapse" : {
+          "field" : "hi"
+        }
+      },
+      "status" : 200,
+      "response" : {
+        "hits" : {
+          "hits" : [
+            {
+              "_id" : "1"
+            }
+          ]
+        }
+      },
+      "response_headers" : {
+        "content-type" : "application/json"
+      }
+    },
+    {
+      "req" : "POST /esm-rpk/_search?filter_path=hits.hits.sort,hits.hits._id,suggest,error.root_cause.type,error.root_cause.reason,status",
+      "headers" : {
+        "Authorization" : "Basic ZXNtLXJwLWtyOmVzbS1ycC1wYXNzd29yZC0x"
+      },
+      "body" : {
+        "collapse" : {
+          "field" : "hd"
+        }
+      },
+      "note" : "what the field's type refuses stays refused",
+      "status" : 400,
+      "response" : {
+        "error" : {
+          "root_cause" : [
+            {
+              "type" : "illegal_argument_exception",
+              "reason" : "collapse is not supported for the field [hd] of the type [date]"
+            }
+          ],
+          "type" : "search_phase_execution_exception",
+          "reason" : "all shards failed",
+          "phase" : "query",
+          "grouped" : true,
+          "failed_shards" : [
+            {
+              "shard" : 0,
+              "index" : "esm-rpk",
+              "node" : "w5ECGe6jT5WowKlfQyxkJQ",
+              "reason" : {
+                "type" : "illegal_argument_exception",
+                "reason" : "collapse is not supported for the field [hd] of the type [date]"
+              }
+            }
+          ],
+          "caused_by" : {
+            "type" : "illegal_argument_exception",
+            "reason" : "collapse is not supported for the field [hd] of the type [date]",
+            "caused_by" : {
+              "type" : "illegal_argument_exception",
+              "reason" : "collapse is not supported for the field [hd] of the type [date]"
+            }
+          }
+        },
+        "status" : 400
+      },
+      "response_headers" : {
+        "content-type" : "application/json"
+      }
+    },
+    {
+      "req" : "POST /esm-rpk/_search?filter_path=hits.hits.sort,hits.hits._id,suggest,error.root_cause.type,error.root_cause.reason,status",
+      "headers" : {
+        "Authorization" : "Basic ZXNtLXJwLWtyOmVzbS1ycC1wYXNzd29yZC0x"
+      },
+      "body" : {
+        "size" : 0,
+        "suggest" : {
+          "c" : {
+            "prefix" : "a",
+            "completion" : {
+              "field" : "ht"
+            }
+          }
+        }
+      },
+      "status" : 400,
+      "response" : {
+        "error" : {
+          "root_cause" : [
+            {
+              "type" : "illegal_argument_exception",
+              "reason" : "Field [ht] is not a completion suggest field"
+            }
+          ],
+          "type" : "search_phase_execution_exception",
+          "reason" : "all shards failed",
+          "phase" : "query",
+          "grouped" : true,
+          "failed_shards" : [
+            {
+              "shard" : 0,
+              "index" : "esm-rpk",
+              "node" : "w5ECGe6jT5WowKlfQyxkJQ",
+              "reason" : {
+                "type" : "illegal_argument_exception",
+                "reason" : "Field [ht] is not a completion suggest field"
+              }
+            }
+          ],
+          "caused_by" : {
+            "type" : "illegal_argument_exception",
+            "reason" : "Field [ht] is not a completion suggest field",
+            "caused_by" : {
+              "type" : "illegal_argument_exception",
+              "reason" : "Field [ht] is not a completion suggest field"
+            }
+          }
+        },
+        "status" : 400
+      },
+      "response_headers" : {
+        "content-type" : "application/json"
+      }
+    },
+    {
+      "req" : "POST /esm-rpk/_search?filter_path=hits.hits.sort,hits.hits._id,suggest,error.root_cause.type,error.root_cause.reason,status",
+      "headers" : {
+        "Authorization" : "Basic ZXNtLXJwLWtyOmVzbS1ycC1wYXNzd29yZC0x"
+      },
+      "body" : {
+        "size" : 0,
+        "suggest" : {
+          "t" : {
+            "text" : "xx yy",
+            "term" : {
+              "field" : "ht"
+            }
+          }
+        }
+      },
+      "note" : "a hidden text field: the text's tokens, without options",
+      "status" : 200,
+      "response" : {
+        "suggest" : {
+          "t" : [
+            {
+              "text" : "xx",
+              "offset" : 0,
+              "length" : 2,
+              "options" : [ ]
+            },
+            {
+              "text" : "yy",
+              "offset" : 3,
+              "length" : 2,
+              "options" : [ ]
+            }
+          ]
+        }
+      },
+      "response_headers" : {
+        "content-type" : "application/json"
+      }
+    },
+    {
+      "req" : "DELETE /_security/user/esm-rp-kr",
+      "status" : 200,
+      "response" : {
+        "found" : true
+      },
+      "response_headers" : {
+        "content-type" : "application/json"
+      }
+    },
+    {
+      "req" : "DELETE /_security/role/esm-rp-kr",
+      "status" : 200,
+      "response" : {
+        "found" : true
+      },
+      "response_headers" : {
+        "content-type" : "application/json"
+      }
+    },
+    {
+      "req" : "DELETE /esm-rpk",
+      "status" : 200,
+      "response" : {
+        "acknowledged" : true
+      },
+      "response_headers" : {
+        "content-type" : "application/json"
+      }
+    },
+    {
+      "req" : "GET /esm-rp-1/_search?size=0&filter_path=suggest,error.type,error.reason,status&suggest_field=title&suggest_text=aple+zebr&suggest_mode=always",
+      "note" : "suggest_field and suggest_text: a term suggestion named after the field",
+      "status" : 200,
+      "response" : {
+        "suggest" : {
+          "title" : [
+            {
+              "text" : "aple",
+              "offset" : 0,
+              "length" : 4,
+              "options" : [
+                {
+                  "text" : "apple",
+                  "score" : 0.75,
+                  "freq" : 3
+                }
+              ]
+            },
+            {
+              "text" : "zebr",
+              "offset" : 5,
+              "length" : 4,
+              "options" : [
+                {
+                  "text" : "zebra",
+                  "score" : 0.75,
+                  "freq" : 2
+                }
+              ]
+            }
+          ]
+        }
+      },
+      "response_headers" : {
+        "content-type" : "application/json"
+      }
+    },
+    {
+      "req" : "GET /esm-rp-1/_search?size=0&filter_path=suggest,error.type,error.reason,status&suggest_field=title&suggest_text=aple&suggest_mode=POPULAR",
+      "status" : 200,
+      "response" : {
+        "suggest" : {
+          "title" : [
+            {
+              "text" : "aple",
+              "offset" : 0,
+              "length" : 4,
+              "options" : [
+                {
+                  "text" : "apple",
+                  "score" : 0.75,
+                  "freq" : 3
+                }
+              ]
+            }
+          ]
+        }
+      },
+      "response_headers" : {
+        "content-type" : "application/json"
+      }
+    },
+    {
+      "req" : "GET /esm-rp-1/_search?size=0&filter_path=suggest,error.type,error.reason,status&suggest_field=title&suggest_text=apple&suggest_mode=missing",
+      "status" : 200,
+      "response" : {
+        "suggest" : {
+          "title" : [
+            {
+              "text" : "apple",
+              "offset" : 0,
+              "length" : 5,
+              "options" : [ ]
+            }
+          ]
+        }
+      },
+      "response_headers" : {
+        "content-type" : "application/json"
+      }
+    },
+    {
+      "req" : "GET /esm-rp-1/_search?size=0&filter_path=suggest,error.type,error.reason,status&suggest_field=title&suggest_text=aple+zebr&suggest_mode=always&suggest_size=1",
+      "status" : 200,
+      "response" : {
+        "suggest" : {
+          "title" : [
+            {
+              "text" : "aple",
+              "offset" : 0,
+              "length" : 4,
+              "options" : [
+                {
+                  "text" : "apple",
+                  "score" : 0.75,
+                  "freq" : 3
+                }
+              ]
+            },
+            {
+              "text" : "zebr",
+              "offset" : 5,
+              "length" : 4,
+              "options" : [
+                {
+                  "text" : "zebra",
+                  "score" : 0.75,
+                  "freq" : 2
+                }
+              ]
+            }
+          ]
+        }
+      },
+      "response_headers" : {
+        "content-type" : "application/json"
+      }
+    },
+    {
+      "req" : "GET /esm-rp-1/_search?size=0&filter_path=suggest,error.type,error.reason,status&q=title:aple&suggest_field=title&suggest_mode=always",
+      "note" : "the text defaults to q",
+      "status" : 200,
+      "response" : {
+        "suggest" : {
+          "title" : [
+            {
+              "text" : "title:aple",
+              "offset" : 0,
+              "length" : 10,
+              "options" : [ ]
+            }
+          ]
+        }
+      },
+      "response_headers" : {
+        "content-type" : "application/json"
+      }
+    },
+    {
+      "req" : "GET /esm-rp-1/_search?size=0&filter_path=suggest,error.type,error.reason,status&suggest_field=title&suggest_mode=always",
+      "note" : "no text and no q",
+      "status" : 400,
+      "response" : {
+        "error" : {
+          "root_cause" : [
+            {
+              "type" : "illegal_argument_exception",
+              "reason" : "The required text option is missing"
+            }
+          ],
+          "type" : "search_phase_execution_exception",
+          "reason" : "all shards failed",
+          "phase" : "query",
+          "grouped" : true,
+          "failed_shards" : [
+            {
+              "shard" : 0,
+              "index" : "esm-rp-1",
+              "node" : "w5ECGe6jT5WowKlfQyxkJQ",
+              "reason" : {
+                "type" : "illegal_argument_exception",
+                "reason" : "The required text option is missing"
+              }
+            }
+          ],
+          "caused_by" : {
+            "type" : "illegal_argument_exception",
+            "reason" : "The required text option is missing",
+            "caused_by" : {
+              "type" : "illegal_argument_exception",
+              "reason" : "The required text option is missing"
+            }
+          }
+        },
+        "status" : 400
+      },
+      "response_headers" : {
+        "content-type" : "application/json"
+      }
+    },
+    {
+      "req" : "GET /esm-rp-1/_search?size=0&filter_path=suggest,error.type,error.reason,status&suggest_field=title&suggest_text=aple",
+      "note" : "without suggest_mode Elasticsearch fails",
+      "status" : 500,
+      "response" : {
+        "error" : {
+          "root_cause" : [
+            {
+              "type" : "null_pointer_exception",
+              "reason" : "Input string is null"
+            }
+          ],
+          "type" : "null_pointer_exception",
+          "reason" : "Input string is null"
+        },
+        "status" : 500
+      },
+      "response_headers" : {
+        "content-type" : "application/json"
+      }
+    },
+    {
+      "req" : "GET /esm-rp-1/_search?size=0&filter_path=suggest,error.type,error.reason,status&suggest_field=title&suggest_text=aple&suggest_mode=bogus",
+      "status" : 400,
+      "response" : {
+        "error" : {
+          "root_cause" : [
+            {
+              "type" : "illegal_argument_exception",
+              "reason" : "No enum constant org.elasticsearch.search.suggest.term.TermSuggestionBuilder.SuggestMode.BOGUS"
+            }
+          ],
+          "type" : "illegal_argument_exception",
+          "reason" : "No enum constant org.elasticsearch.search.suggest.term.TermSuggestionBuilder.SuggestMode.BOGUS"
+        },
+        "status" : 400
+      },
+      "response_headers" : {
+        "content-type" : "application/json"
+      }
+    },
+    {
+      "req" : "GET /esm-rp-1/_search?size=0&filter_path=suggest,error.type,error.reason,status&suggest_field=title&suggest_text=aple&suggest_mode=always&suggest_size=x",
+      "status" : 400,
+      "response" : {
+        "error" : {
+          "root_cause" : [
+            {
+              "type" : "illegal_argument_exception",
+              "reason" : "Failed to parse int parameter [suggest_size] with value [x]"
+            }
+          ],
+          "type" : "illegal_argument_exception",
+          "reason" : "Failed to parse int parameter [suggest_size] with value [x]",
+          "caused_by" : {
+            "type" : "number_format_exception",
+            "reason" : "For input string: \"x\""
+          }
+        },
+        "status" : 400
+      },
+      "response_headers" : {
+        "content-type" : "application/json"
+      }
+    },
+    {
+      "req" : "GET /esm-rp-1/_search?size=0&filter_path=suggest,error.type,error.reason,status&suggest_text=aple",
+      "note" : "suggest_text, suggest_mode or suggest_size without suggest_field",
+      "status" : 400,
+      "response" : {
+        "error" : {
+          "root_cause" : [
+            {
+              "type" : "illegal_argument_exception",
+              "reason" : "request [/esm-rp-1/_search] contains parameters [suggest_text] but missing 'suggest_field' parameter."
+            }
+          ],
+          "type" : "illegal_argument_exception",
+          "reason" : "request [/esm-rp-1/_search] contains parameters [suggest_text] but missing 'suggest_field' parameter."
+        },
+        "status" : 400
+      },
+      "response_headers" : {
+        "content-type" : "application/json"
+      }
+    },
+    {
+      "req" : "GET /esm-rp-1/_search?size=0&filter_path=suggest,error.type,error.reason,status&suggest_mode=always&suggest_size=2&suggest_text=aple",
+      "status" : 400,
+      "response" : {
+        "error" : {
+          "root_cause" : [
+            {
+              "type" : "illegal_argument_exception",
+              "reason" : "request [/esm-rp-1/_search] contains parameters [suggest_text, suggest_size, suggest_mode] but missing 'suggest_field' parameter."
+            }
+          ],
+          "type" : "illegal_argument_exception",
+          "reason" : "request [/esm-rp-1/_search] contains parameters [suggest_text, suggest_size, suggest_mode] but missing 'suggest_field' parameter."
+        },
+        "status" : 400
+      },
+      "response_headers" : {
+        "content-type" : "application/json"
+      }
+    },
+    {
+      "req" : "POST /esm-rp-1/_search?size=0&filter_path=suggest&suggest_field=title&suggest_text=aple&suggest_mode=always",
+      "body" : {
+        "suggest" : {
+          "mine" : {
+            "text" : "zebr",
+            "term" : {
+              "field" : "title"
+            }
+          }
+        }
+      },
+      "note" : "the parameters' suggestion replaces the body's",
+      "status" : 200,
+      "response" : {
+        "suggest" : {
+          "title" : [
+            {
+              "text" : "aple",
+              "offset" : 0,
+              "length" : 4,
+              "options" : [
+                {
+                  "text" : "apple",
+                  "score" : 0.75,
+                  "freq" : 3
+                }
+              ]
+            }
+          ]
+        }
+      },
+      "response_headers" : {
+        "content-type" : "application/json"
+      }
+    },
+    {
+      "req" : "GET /esm-rp-1/_search?size=0&filter_path=suggest,error.type,error.reason,status&suggest_field=title&suggest_text=aple&suggest_mode=always",
+      "headers" : {
+        "Authorization" : "Basic ZXNtLXJwLWRyOmVzbS1ycC1wYXNzd29yZC0x"
+      },
+      "note" : "refused under a role query",
+      "status" : 400,
+      "response" : {
+        "error" : {
+          "root_cause" : [
+            {
+              "type" : "security_exception",
+              "reason" : "Suggest isn't supported if document level security is enabled"
+            }
+          ],
+          "type" : "security_exception",
+          "reason" : "Suggest isn't supported if document level security is enabled"
+        },
+        "status" : 400
+      },
+      "response_headers" : {
+        "content-type" : "application/json"
+      }
+    },
+    {
+      "req" : "GET /esm-rp-1/_search?size=0&filter_path=suggest,error.type,error.reason,status&suggest_field=title&suggest_text=aple&suggest_mode=always",
+      "headers" : {
+        "Authorization" : "Basic ZXNtLXJwLWZyOmVzbS1ycC1wYXNzd29yZC0x"
+      },
+      "note" : "field security: a visible field suggests",
+      "status" : 200,
+      "response" : {
+        "suggest" : {
+          "title" : [
+            {
+              "text" : "aple",
+              "offset" : 0,
+              "length" : 4,
+              "options" : [
+                {
+                  "text" : "apple",
+                  "score" : 0.75,
+                  "freq" : 3
+                }
+              ]
+            }
+          ]
+        }
+      },
+      "response_headers" : {
+        "content-type" : "application/json"
+      }
+    },
+    {
+      "req" : "GET /esm-rp-1/_search?size=0&filter_path=suggest,error.type,error.reason,status&suggest_field=secret&suggest_text=s11&suggest_mode=always",
+      "headers" : {
+        "Authorization" : "Basic ZXNtLXJwLWZyOmVzbS1ycC1wYXNzd29yZC0x"
+      },
+      "note" : "a hidden one has no options",
+      "status" : 200,
+      "response" : {
+        "suggest" : {
+          "secret" : [
+            {
+              "text" : "s11",
+              "offset" : 0,
+              "length" : 3,
+              "options" : [ ]
+            }
+          ]
+        }
+      },
+      "response_headers" : {
+        "content-type" : "application/json"
+      }
+    },
+    {
+      "req" : "GET /esm-rp-1/_count?suggest_field=title&suggest_text=aple&suggest_mode=always",
+      "note" : "only _search takes them",
+      "status" : 400,
+      "response" : {
+        "error" : {
+          "root_cause" : [
+            {
+              "type" : "illegal_argument_exception",
+              "reason" : "request [/esm-rp-1/_count] contains unrecognized parameters: [suggest_field], [suggest_mode], [suggest_text]"
+            }
+          ],
+          "type" : "illegal_argument_exception",
+          "reason" : "request [/esm-rp-1/_count] contains unrecognized parameters: [suggest_field], [suggest_mode], [suggest_text]"
+        },
+        "status" : 400
+      },
+      "response_headers" : {
+        "content-type" : "application/json"
+      }
+    },
+    {
+      "req" : "GET /esm-rp-1/_count?format=smile",
+      "note" : "format=smile answers Smile",
+      "status" : 200,
+      "text" : ":)\n\u0005��countȆ_shards��totalsuccessfulskipped��failed���",
+      "response_headers" : {
+        "content-type" : "application/smile"
+      }
+    },
+    {
+      "req" : "GET /esm-rp-1/_count",
+      "headers" : {
+        "Accept" : "application/smile"
+      },
+      "status" : 200,
+      "text" : ":)\n\u0005��countȆ_shards��totalsuccessfulskipped��failed���",
+      "response_headers" : {
+        "content-type" : "application/smile"
+      }
+    },
+    {
+      "req" : "GET /esm-rp-nosuch/_count?format=smile",
+      "note" : "an error too",
+      "status" : 404,
+      "text" : ":)\n\u0005��error��root_cause���typeXindex_not_found_exception�reason\\no such index [esm-rp-nosuch]�resource.typeMindex_or_alias�resource.idLesm-rp-nosuch�index_uuidC_na_�indexLesm-rp-nosuch��BXindex_not_found_exceptionC\\no such index [esm-rp-nosuch]DMindex_or_aliasELesm-rp-nosuchFC_na_GLesm-rp-nosuch��status$\f��",
+      "response_headers" : {
+        "content-type" : "application/smile"
+      }
+    },
+    {
+      "req" : "GET /esm-rp-nosuch/_count?format=yaml",
+      "note" : "as in every content type format names",
+      "status" : 404,
+      "text" : "---\nerror:\n  root_cause:\n  - type: \"index_not_found_exception\"\n    reason: \"no such index [esm-rp-nosuch]\"\n    resource.type: \"index_or_alias\"\n    resource.id: \"esm-rp-nosuch\"\n    index_uuid: \"_na_\"\n    index: \"esm-rp-nosuch\"\n  type: \"index_not_found_exception\"\n  reason: \"no such index [esm-rp-nosuch]\"\n  resource.type: \"index_or_alias\"\n  resource.id: \"esm-rp-nosuch\"\n  index_uuid: \"_na_\"\n  index: \"esm-rp-nosuch\"\nstatus: 404\n",
+      "response_headers" : {
+        "content-type" : "application/yaml"
+      }
+    },
+    {
+      "req" : "DELETE /_security/user/esm-rp-dr",
+      "status" : 200,
+      "response" : {
+        "found" : true
+      },
+      "response_headers" : {
+        "content-type" : "application/json"
+      }
+    },
+    {
+      "req" : "DELETE /_security/role/esm-rp-dr",
+      "status" : 200,
+      "response" : {
+        "found" : true
+      },
+      "response_headers" : {
+        "content-type" : "application/json"
+      }
+    },
+    {
+      "req" : "DELETE /_security/user/esm-rp-fr",
+      "status" : 200,
+      "response" : {
+        "found" : true
+      },
+      "response_headers" : {
+        "content-type" : "application/json"
+      }
+    },
+    {
+      "req" : "DELETE /_security/role/esm-rp-fr",
+      "status" : 200,
+      "response" : {
+        "found" : true
+      },
+      "response_headers" : {
+        "content-type" : "application/json"
+      }
+    },
+    {
+      "req" : "DELETE /_security/user/esm-rp-fg",
+      "status" : 200,
+      "response" : {
+        "found" : true
+      },
+      "response_headers" : {
+        "content-type" : "application/json"
+      }
+    },
+    {
+      "req" : "DELETE /_security/role/esm-rp-fg",
+      "status" : 200,
+      "response" : {
+        "found" : true
+      },
+      "response_headers" : {
+        "content-type" : "application/json"
+      }
+    },
+    {
+      "req" : "DELETE /_security/user/esm-rp-pl",
+      "status" : 200,
+      "response" : {
+        "found" : true
+      },
+      "response_headers" : {
+        "content-type" : "application/json"
+      }
+    },
+    {
+      "req" : "DELETE /_security/role/esm-rp-pl",
+      "status" : 200,
+      "response" : {
+        "found" : true
+      },
+      "response_headers" : {
+        "content-type" : "application/json"
+      }
+    },
+    {
+      "req" : "DELETE /_security/user/esm-rp-none",
+      "status" : 200,
+      "response" : {
+        "found" : true
+      },
+      "response_headers" : {
+        "content-type" : "application/json"
+      }
+    },
+    {
+      "req" : "DELETE /_security/role/esm-rp-none",
+      "status" : 200,
+      "response" : {
+        "found" : true
+      },
+      "response_headers" : {
+        "content-type" : "application/json"
+      }
+    },
+    {
+      "req" : "DELETE /esm-rp-1",
+      "status" : 200,
+      "response" : {
+        "acknowledged" : true
+      },
+      "response_headers" : {
+        "content-type" : "application/json"
+      }
+    },
+    {
+      "req" : "DELETE /esm-rp-2",
+      "status" : 200,
+      "response" : {
+        "acknowledged" : true
+      },
+      "response_headers" : {
+        "content-type" : "application/json"
+      }
+    }
+  ]
+}

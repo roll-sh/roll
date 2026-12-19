@@ -430,7 +430,7 @@ pub(crate) fn target(access: &Access, row: &Row, path: &str, params: &[(String, 
                 EnvFrom::Body(_) => body_env,
                 EnvFrom::None => None,
             };
-            Target::Create { product, project, environment }
+            Target::Create { product, project, environment, unprotected: row.makes_unprotected }
         }
         Tgt::Product | Tgt::AnyGrant => Target::Product { product },
     }
@@ -806,7 +806,17 @@ async fn decide(access: Arc<Access>, req: Request, next: Next) -> Response {
     );
     if as_user && !reachable {
         ctx.audit(None, None, None, "deny", None, StatusCode::FORBIDDEN);
-        return deny(StatusCode::FORBIDDEN, "operator_only", "a user's token reaches what their account does: roll code, agents, their projects (with their secrets and previews) and their search clusters".into(), json!({}));
+        // Said so an agent can pass it on (a bot's turn acts as its person, docs/code/bots.md §5.14):
+        // which product isn't open to members here, and who can do it instead.
+        let path = req.extensions().get::<axum::extract::OriginalUri>().map_or_else(|| req.uri().path().to_string(), |o| o.0.path().to_string());
+        let product = catalog::find(&ctx.method, &ctx.route, &path).map(|f| f.row.product).filter(|p| !roll_auth::roles::MEMBER_PRODUCTS.contains(p));
+        let text = match product {
+            Some(p) => format!(
+                "{p} isn't open to members on this roll yet: a member's token reaches roll code, agents, their projects (with their secrets, previews, databases and services) and their search clusters. An admin of this roll can do this for you"
+            ),
+            None => "a user's token reaches what their account does: roll code, agents, their projects (with their secrets, previews, databases and services) and their search clusters".into(),
+        };
+        return deny(StatusCode::FORBIDDEN, "operator_only", text, json!({ "product": product }));
     }
     // A person's token acts within their session too (docs/members.md, "Evaluation"): their
     // memberships as they are now, so removing someone stops every token of theirs at once.
@@ -931,6 +941,16 @@ fn refuse_session(scope: &Scope, target: &Target, action: Action, about: &str, n
     }
 }
 
+/// A person refused something a request hands this resource from another ([`lend_outcome`]):
+/// answered as missing, as a stranger's resource is, naming the product and the action.
+fn refuse_lent(product: &str, action: Action) -> Response {
+    let what = match (product, action) {
+        ("code", Action::Read) => "a roll code repository you can't read".to_string(),
+        _ => format!("a {product} resource you may not {action}"),
+    };
+    deny(StatusCode::NOT_FOUND, "not_found", format!("the request names {what} (none, as far as you can see)"), json!({ "needs": { "product": product, "action": action } }))
+}
+
 /// The elevation a refused person could ask for instead (`refuse_session`'s `offer`): only for a
 /// person (never the operator or an admin account), through what an elevation reaches (D19: their
 /// session, `roll login`'s connection), never an agent's call through roll's MCP server.
@@ -974,7 +994,7 @@ async fn judge(mut ctx: Ctx, req: Request, next: Next, j: Judge) -> Response {
         let carried = req.extensions().get::<roll_auth::RouteRules>().map(|r| r.access(row.route));
         if !matches!(carried, Some(roll_auth::Access::Public(_) | roll_auth::Access::Product(_) | roll_auth::Access::User(_))) {
             ctx.audit(None, None, None, "deny", None, StatusCode::FORBIDDEN);
-            return deny(StatusCode::FORBIDDEN, "operator_only", "a user's token reaches what their account does: roll code, agents, their projects (with their secrets and previews) and their search clusters".into(), json!({}));
+            return deny(StatusCode::FORBIDDEN, "operator_only", "a user's token reaches what their account does: roll code, agents, their projects (with their secrets, previews, databases and services) and their search clusters".into(), json!({}));
         }
     }
     // A person's time-boxed elevations do the work, and never decide for others (D16): a row
@@ -1035,8 +1055,8 @@ async fn judge(mut ctx: Ctx, req: Request, next: Next, j: Judge) -> Response {
     // A person's own call (a review of someone else's change request): their session decides it,
     // never a token, whoever holds it (their own, `roll login`'s, an agent's, a workload's), and
     // never a call through roll's MCP server, even on their session: an agent would be acting
-    // through the person's open session.
-    if let Some(only) = row.session_only.filter(|_| !session || parts.extensions.get::<McpCall>().is_some()) {
+    // through the person's open session (on a fleet's owner too, where the hop says so).
+    if let Some(only) = row.session_only.filter(|_| !session || roll_auth::mcp::through_mcp_server(&parts.extensions)) {
         ctx.audit(Some(row), None, None, "deny", None, StatusCode::FORBIDDEN);
         return deny(StatusCode::FORBIDDEN, "needs_session", format!("{} needs your signed-in session", only.what), json!({ "url": only.url(access.web_url(), &params) }));
     }
@@ -1282,7 +1302,11 @@ async fn judge(mut ctx: Ctx, req: Request, next: Next, j: Judge) -> Response {
     let mut lent_also: Option<String> = None;
     let mut lent_also_rule: Option<roll_auth::scope::Rule> = None;
     let mut lent_rules: Vec<roll_auth::scope::Rule> = Vec::new();
-    if let Some(l) = lend_outcome(&access, row, &params, json_body.as_ref(), &target, &scope, as_user, Some(&guard)).await {
+    // A person's session: what it lends of a product people aren't members of is theirs to read
+    // there (`lend_outcome`'s `session_of`). A token's own rules decide for it, and its person is
+    // asked below.
+    let session_of = person.as_ref().filter(|_| session).map(|p| p.user.clone());
+    if let Some(l) = lend_outcome(&access, row, &params, json_body.as_ref(), &target, &scope, as_user, session_of.as_deref(), Some(&guard)).await {
         seconds.extend(l.all.into_iter().map(|(p, a, r, rule)| (p, a, Some(r), rule)));
         // A lend with secrets to hand over decides a tie too: an approval then names the secret,
         // never only the route's own resource while handing the secret over. Its rules go to the
@@ -1336,20 +1360,57 @@ async fn judge(mut ctx: Ctx, req: Request, next: Next, j: Judge) -> Response {
         }
     }
     // What it hands this resource from others (a branch's parent, a remote) its session must
-    // reach too. One it doesn't answers as missing, as a stranger's resource does.
+    // reach too: a member product's by the session's rules, any other's (the repo a service builds
+    // from) by what the person may do there themselves, never by the session's rules, which hold
+    // none for it. One it doesn't answers as missing, as a stranger's resource does.
     if let Some(w) = &within
         && roll_auth::roles::MEMBER_PRODUCTS.contains(&row.product)
-        && let Some(l) = lend_outcome(&access, row, &params, json_body.as_ref(), &target, &w.scope, true, None).await
+        && let Some(l) = lend_outcome(&access, row, &params, json_body.as_ref(), &target, &w.scope, true, ctx.grant.user.as_deref(), None).await
         && l.outcome != Outcome::Allow
     {
         ctx.audit(Some(row), Some(l.action), Some(l.id.clone()), "deny", None, StatusCode::NOT_FOUND);
-        return (StatusCode::NOT_FOUND, axum::Json(json!({ "error": format!("the request names a {} resource you may not {} (none, as far as you can see)", l.product, l.action) }))).into_response();
+        return refuse_lent(l.product, l.action);
+    }
+    // A bot's turn's grant is never wider than the grant that asked the turn (docs/code/bots.md
+    // §5.14): that grant, as it is now, decides too, and the weaker wins; one that ended refuses.
+    if crate::turns::is_turn(&ctx.grant.created_by) && !matches!(row.target, Tgt::AnyGrant) {
+        let (a, g) = (access.clone(), ctx.grant.id.clone());
+        match blocking(move || a.store.asked_within(&g)).await {
+            Ok(None) => {}
+            Ok(Some(asked)) if !asked.live(code_sql::now_ms()) => {
+                ctx.audit(Some(row), Some(action), describe(&target), "deny", None, StatusCode::FORBIDDEN);
+                return deny(StatusCode::FORBIDDEN, "insufficient_scope", "the token that asked this bot's turn has ended: ask again with a token that works".into(), json!({}));
+            }
+            Ok(Some(asked)) => {
+                let (o, a, _) = weakest(&needs, &asked.rules, &target);
+                if rank(o) < rank(outcome) {
+                    (outcome, action) = (o, a);
+                }
+            }
+            Err(_) => return deny(StatusCode::SERVICE_UNAVAILABLE, "unavailable", "access is unavailable; try again".into(), json!({})),
+        }
     }
     // "Ask for anything else": what the rules refuse asks a person instead. Operator-only routes
     // were refused before any rule; a move between projects stays refused.
     let asks_otherwise = outcome == Outcome::Deny && ctx.grant.ask_otherwise && catalog::placement(row, &params).is_none();
     if asks_otherwise {
         outcome = Outcome::Ask;
+    }
+    // A bot's turn's grant asks its person about what's a person's own act, whatever its rules say
+    // (making an org: crate::turns::ASKS).
+    if outcome == Outcome::Allow && crate::turns::is_turn(&ctx.grant.created_by) && crate::turns::ASKS.iter().any(|(m, r)| *m == ctx.method && *r == ctx.route) {
+        outcome = Outcome::Ask;
+    }
+    // A bot's turn works in its space (docs/code/bots.md §4.5, §5.14): a change it'd make in another
+    // asks its person (roll code shows the card as the placement card); reading isn't limited here.
+    let mut crossing: Option<String> = None;
+    if outcome == Outcome::Allow && crate::turns::is_turn(&ctx.grant.created_by) && !matches!(action, Action::Read | Action::Scan) {
+        let (a, g, t, user) = (access.clone(), ctx.grant.id.clone(), target.clone(), ctx.grant.user.clone());
+        let own_create = ctx.method == "POST" && ctx.route == "/v1/workspace/projects";
+        crossing = blocking(move || Ok(a.turn_crossing(&g, &t, user.as_deref(), own_create))).await.ok().flatten();
+        if crossing.is_some() {
+            outcome = Outcome::Ask;
+        }
     }
     // A session never asks (its roles only allow); a list it can't see whole is filtered to what it
     // can (a person in no project sees an empty list); anything else it can't do is refused.
@@ -1359,6 +1420,15 @@ async fn judge(mut ctx: Ctx, req: Request, next: Next, j: Judge) -> Response {
         }
         if outcome == Outcome::Deny && matches!(row.target, Tgt::List { .. }) {
             outcome = Outcome::Allow;
+        } else if outcome == Outcome::Deny
+            && let Some((product, id)) = lent.as_ref().filter(|(p, _)| !roll_auth::roles::MEMBER_PRODUCTS.contains(p))
+        {
+            // A lent resource of a product people aren't members of decided: it's that resource
+            // they can't reach (their role in the project has nothing to do with it), answered as
+            // missing, as that product answers a stranger's.
+            ctx.about = Some(*product);
+            ctx.audit(Some(row), Some(action), Some(id.clone()), "deny", None, StatusCode::NOT_FOUND);
+            return refuse_lent(product, action);
         } else if outcome == Outcome::Deny {
             let offer = elevation_offer(&access, &ctx, person.as_ref(), &target, action, row.product).await;
             let refusal = refuse_session(&scope, &target, action, row.product, named.as_deref(), offer);
@@ -1458,7 +1528,7 @@ async fn judge(mut ctx: Ctx, req: Request, next: Next, j: Judge) -> Response {
         && !decided_before
         && policy.flow_guard != crate::flow::FlowGuard::Off
         && let Some(m) = &ctx.mcp
-        && let Some(why) = flow_held(&access, m, row, pin.as_ref(), &target, &params, action, &needs, json_body.as_ref(), &ctx.grant.taint, policy.flow_guard_acts).await
+        && let Some(why) = flow_held(&access, m, row, pin.as_ref(), &target, &params, action, &needs, json_body.as_ref(), &ctx.grant.taint, flow_acts(&ctx.grant, policy.flow_guard_acts)).await
     {
         let key = format!("{} {}", m.tool, describe(&target).unwrap_or_default());
         let (a, g, k) = (access.clone(), ctx.grant.id.clone(), key.clone());
@@ -1686,10 +1756,16 @@ async fn judge(mut ctx: Ctx, req: Request, next: Next, j: Judge) -> Response {
                 let at = lent_folder.as_ref().map(|(e, f)| format!("{key} in {e}:{f}")).unwrap_or(key);
                 let also = lent_also.as_ref().map(|a| format!(", and {a}")).unwrap_or_default();
                 let via = ctx.mcp.as_ref().map(|m| format!(", tool {}", m.tool)).unwrap_or_default();
+                // A link hands the resource's credentials to a service's variables, which its code
+                // reads: the person approves the lend, and nobody sees the value.
+                if row.product == "apps" && row.route.contains("/links/{kind}/{ref}") && action == Action::Reveal {
+                    let service = resource.as_deref().unwrap_or("the service");
+                    return format!("lend {p} {id}{at} to service {service} (value not shown){also} ({} {}{via})", ctx.method, row.route);
+                }
                 format!("{action} {p} {id}{at}{also} ({} {}{via})", ctx.method, row.route)
             });
             let asked_rule = crate::decided::with_unmet(quota_decided.clone().or_else(|| decided(rule)), &unmet);
-            let asked = Asked { headers: &parts.headers, path: original.path(), query: original.query().filter(|q| !q.is_empty()), path_and_query: original.path_and_query().map_or_else(|| original.path(), |p| p.as_str()), agent, body: &bytes, request_hash, args: asked_args.clone().or_else(|| ctx.args.clone()), environment, scope_path, scope_index, scope_key: lent_key.clone().filter(|_| lent.is_some()), product: about, summary, also: lent_also_rule.clone(), rule: asked_rule.clone(), flow: flow.clone(), unusual: unusual.clone(), quota: over_quota.as_ref().map(|o| (o.words(), o.json(now))), because: crate::decided::AskedBecause::gate(flow.is_some(), unusual.is_some(), agent_asked, over_quota.is_some(), asked_rule) };
+            let asked = Asked { headers: &parts.headers, path: original.path(), query: original.query().filter(|q| !q.is_empty()), path_and_query: original.path_and_query().map_or_else(|| original.path(), |p| p.as_str()), agent, body: &bytes, request_hash, args: asked_args.clone().or_else(|| ctx.args.clone()), environment, scope_path, scope_index, scope_key: lent_key.clone().filter(|_| lent.is_some()), product: about, summary, also: lent_also_rule.clone(), rule: asked_rule.clone(), flow: flow.clone(), unusual: unusual.clone(), quota: over_quota.as_ref().map(|o| (o.words(), o.json(now))), crossing: crossing.clone(), because: crate::decided::AskedBecause::gate(flow.is_some(), unusual.is_some(), agent_asked, over_quota.is_some(), asked_rule) };
             match ask(&ctx, row, action, resource.clone(), asked).await {
                 Ok(a) => {
                     // What the person approved reaches the product too, for this request alone: a
@@ -1865,7 +1941,11 @@ async fn judge(mut ctx: Ctx, req: Request, next: Next, j: Judge) -> Response {
     // A guardrail about the product takes its items out of a list, and its credentials out of an
     // answer, as a narrower rule would.
     let filter_list = matches!(row.target, Tgt::List { .. }) && (quiet_list || narrowed(&scope, row.product, action) || guard.about(row.product, action));
-    let redact_fields = !row.reveals.is_empty() && (scope.outcome(&target, Action::Reveal) != Outcome::Allow || !guard.keeps(&target, Action::Reveal));
+    // A bot's turn's grant never sees a credential in an answer, whatever it may reveal
+    // (crate::turns, docs/code/bots.md §5.14): `reveal` is what lets it lend one to a service in
+    // process (`apps_link`), and the turn's answers are kept in its work log.
+    let turn = crate::turns::is_turn(&ctx.grant.created_by);
+    let redact_fields = !row.reveals.is_empty() && (turn || scope.outcome(&target, Action::Reveal) != Outcome::Allow || !guard.keeps(&target, Action::Reveal));
     // A list's items are each their own resource: a token that may reveal some of them, not all of
     // the product's, sees credentials in only those (redact_fields can't tell, it judges the list).
     let redact_items = !redact_fields
@@ -1892,10 +1972,18 @@ async fn judge(mut ctx: Ctx, req: Request, next: Next, j: Judge) -> Response {
     if let Some(e) = &envelope {
         parts.extensions.insert(e.clone());
     }
+    // What a bot's turn's grant makes is a receipt on its turn (crate::turns): the answer is read
+    // for the new resource's id.
+    let made = match (&row.target, &target) {
+        (Tgt::Create { place, id_field, .. }, Target::Create { project, .. }) if ctx.grant.created_by.starts_with(crate::turns::CREATED_BY) => {
+            Some(Made { kind: place.unwrap_or(row.product), id_field, project: project.clone(), path: parts.uri.path().to_string() })
+        }
+        _ => None,
+    };
     let resp = next.run(Request::from_parts(parts, body)).await;
     let status = resp.status();
-    let resp = if status.is_success() && (filter_list || redact_fields || redact_items || place.is_some()) {
-        post_process(&ctx, row, action, &scope, &guard, resp, filter_list, redact_fields, redact_items, place).await
+    let resp = if status.is_success() && (filter_list || redact_fields || redact_items || place.is_some() || made.is_some()) {
+        post_process(&ctx, row, action, &scope, &guard, resp, filter_list, redact_fields, redact_items, place, made).await
     } else {
         resp
     };
@@ -1986,11 +2074,14 @@ pub(crate) async fn copy_outcome(
     for (src, path) in sources {
         let (a, product, id, s2) = (access.clone(), row.product, id.clone(), src.clone());
         // A lookup that fails decides nothing in the request's favour.
-        let Ok(env) = tokio::task::spawn_blocking(move || a.resolvers.environment(product, &id, &s2)).await else {
+        let Ok((env, protected)) = tokio::task::spawn_blocking(move || (a.resolvers.environment(product, &id, &s2), a.resolvers.protected(product, &id, &s2))).await else {
             return Some((Outcome::Deny, src, path, None));
         };
         let mut from = r.clone();
         from.environment = Some(env.clone());
+        // The source's own protection, never the target's: a copy from a protected environment
+        // into one that isn't (a preview) is a reveal there. Unknown is protected.
+        from.protected = protected;
         // A source's folder as roll secrets spells it; one it would refuse decides nothing in the
         // request's favour (and is never asked about).
         if let Some(p) = path {
@@ -2012,9 +2103,15 @@ pub(crate) async fn copy_outcome(
 
 /// What handing other resources' credentials to this one needs ([`catalog::Lend`]): `reveal` on
 /// each, as a rule places it. The weakest decides; a kind roll doesn't know is refused.
+///
+/// `session_of`: the person (`usr_…`) whose session `scope` is (their own request, or the session
+/// a token of theirs is held within). Their session holds rules for the member products only, so
+/// a lent resource of any other product (a repo roll apps builds from) is what they may do there
+/// themselves: `Access::acting_may` as them on that product's own read route
+/// ([`catalog::lent_read_route`]), never `scope`. Anything but reading such a resource is refused.
 #[allow(clippy::type_complexity)]
 #[allow(clippy::too_many_arguments)]
-pub(crate) async fn lend_outcome(access: &Arc<Access>, row: &'static Row, params: &[(String, String)], body: Option<&Value>, target: &Target, scope: &Scope, person: bool, guard: Option<&crate::guardrails::Guard>) -> Option<Lending> {
+pub(crate) async fn lend_outcome(access: &Arc<Access>, row: &'static Row, params: &[(String, String)], body: Option<&Value>, target: &Target, scope: &Scope, person: bool, session_of: Option<&str>, guard: Option<&crate::guardrails::Guard>) -> Option<Lending> {
     let param = |n: &str| params.iter().find(|(k, _)| k == n).map(|(_, v)| v.clone());
     let lent: Vec<catalog::Lent> = match row.lends? {
         // A route that names them otherwise than its row is refused, never let through.
@@ -2111,6 +2208,14 @@ pub(crate) async fn lend_outcome(access: &Arc<Access>, row: &'static Row, params
         }
         let (found, rule) = match catalog::link_target(&l.kind) {
             None => ((Outcome::Deny, row.product, l.action, format!("{}/{}", l.kind, l.r#ref)), None),
+            Some((product, _)) if let Some(user) = session_of.filter(|_| !roll_auth::roles::MEMBER_PRODUCTS.contains(&product)) => {
+                let may = match catalog::lent_read_route(&l.kind, &l.r#ref).filter(|_| l.action == Action::Read) {
+                    // Boxed: the gate's decision of that read asks this again (it lends nothing).
+                    Some(path) => Box::pin(access.acting_may(user, false, "GET", &path, None)).await,
+                    None => false,
+                };
+                ((if may { Outcome::Allow } else { Outcome::Deny }, product, l.action, l.r#ref.clone()), None)
+            }
             Some((product, rkind)) => {
                 let (a, r2) = (access.clone(), l.r#ref.clone());
                 match tokio::task::spawn_blocking(move || a.resource_as(person, product, rkind, &r2)).await {
@@ -2285,6 +2390,8 @@ struct Asked<'a> {
     rule: Option<crate::decided::Decided>,
     /// Over a daily quota: the quota in words and as JSON (crate::store::Over).
     quota: Option<(String, Value)>,
+    /// A bot's turn's change in another space than its own (crate::turns): that space's namespace.
+    crossing: Option<String>,
     /// Why it asks (kept on the approval).
     because: crate::decided::AskedBecause,
 }
@@ -2304,7 +2411,7 @@ async fn ask(ctx: &Ctx, row: &Row, action: Action, resource: Option<String>, req
     if ctx.mcp.as_ref().is_some_and(|m| m.quiet || m.unattended) {
         return Err(Box::new(deny(StatusCode::FORBIDDEN, "would_ask", "this would ask a person, and roll's own work for a connection never does".into(), json!({}))));
     }
-    let Asked { headers, path, query, path_and_query, agent, body, request_hash, args, environment, scope_path, scope_index, scope_key, product: about, summary: lent_summary, also, rule: req_rule, flow, unusual, quota, because } = req;
+    let Asked { headers, path, query, path_and_query, agent, body, request_hash, args, environment, scope_path, scope_index, scope_key, product: about, summary: lent_summary, also, rule: req_rule, flow, unusual, quota, crossing, because } = req;
     let access = &ctx.access;
     let mut existing = headers.get(APPROVAL_HEADER).and_then(|v| v.to_str().ok()).map(|v| v.trim().to_string());
     // The same request again (a client retrying after the person opened the approval, an agent
@@ -2336,6 +2443,10 @@ async fn ask(ctx: &Ctx, row: &Row, action: Action, resource: Option<String>, req
             let summary = if flow.is_some() { format!("flow guard: {summary}") } else { summary };
             let summary = if quota.is_some() { format!("over quota: {summary}") } else { summary };
             let summary = if unusual.is_some() { format!("unusual: {summary}") } else { summary };
+            let summary = match &crossing {
+                Some(ns) => format!("{} ({ns}): {summary}", crate::turns::CROSSING),
+                None => summary,
+            };
             let why = flow.as_ref().map(|(w, _)| w.clone());
             let unusual_why = unusual.as_ref().map(|(w, _)| w.clone());
             let a = access.clone();
@@ -2481,9 +2592,12 @@ async fn flow_held(access: &Arc<Access>, m: &McpCall, row: &Row, pin: Option<&De
 /// sent leaves roll, whether the tool reads or writes there; one pinned `read` doesn't count only
 /// when all the grant's private data came from that upstream itself, `from`), a write to a public
 /// roll code repo (its comments, work items, changes and settings are anyone's to read), a
-/// request whose body makes a repo or a bot public ([`Row::publishes`]: its `visibility` only;
-/// the body's text is never read for it), or one whose text lands somewhere public
-/// ([`Row::lands`]: a bot session on a public repo, a public bot's profile, a status page).
+/// request whose body makes a repo, a bot or a bucket public ([`Row::publishes`]: `visibility`
+/// and a bucket's access settings only; the body's text is never read for it), or one whose text
+/// lands somewhere public ([`Row::lands`]: a bot session on a public repo, a public bot's profile,
+/// a status page, a public bucket, a preview's change on a public repo). A repo is public to the
+/// guard when anyone reads it in roll code, or what's written to it leaves roll (resolver
+/// `public-repo`: a GitHub mirror, a site roll apps deploys from it).
 #[allow(clippy::too_many_arguments)]
 async fn egress(access: &Arc<Access>, m: &McpCall, row: &Row, pin: Option<&DecidedPin>, target: &Target, params: &[(String, String)], action: Action, body: Option<&Value>, from: &crate::flow::Sources) -> Option<String> {
     let on = describe(target).map(|r| format!(" on {r}")).unwrap_or_default();
@@ -2516,8 +2630,8 @@ async fn egress(access: &Arc<Access>, m: &McpCall, row: &Row, pin: Option<&Decid
         && let Some(repo) = r.id.clone()
     {
         let a = access.clone();
-        let public = tokio::task::spawn_blocking(move || a.resolvers.resolve("public-repo", &repo).is_some()).await.unwrap_or(true);
-        return public.then(|| format!("{}, a write to public repo {}", m.tool, r.id.as_deref().unwrap_or_default()));
+        let place = tokio::task::spawn_blocking(move || a.resolvers.resolve("public-repo", &repo).map(|p| p.id)).await.unwrap_or_else(|_| Some(format!("{} (roll couldn't check it)", r.id.as_deref().unwrap_or_default())));
+        return place.map(|p| format!("{}, a write to {p}", m.tool));
     }
     None
 }
@@ -2529,12 +2643,19 @@ async fn lands_public(access: &Arc<Access>, lands: crate::catalog::Lands, params
     use crate::catalog::Lands;
     let param = |k: &str| params.iter().find(|(n, _)| n == k).map(|(_, v)| v.clone()).unwrap_or_default();
     let (a, body) = (access.clone(), body.cloned().unwrap_or(Value::Null));
-    let (session, bot) = (param("id"), format!("{}/{}", param("owner"), param("handle")));
+    let (session, bot, bucket) = (param("id"), format!("{}/{}", param("owner"), param("handle")), param("name"));
     let found = tokio::task::spawn_blocking(move || {
         let r = &a.resolvers;
-        let public_repo = |repo: Option<crate::Resolved>| repo.and_then(|repo| r.resolve("public-repo", &repo.id)).map(|p| format!("a bot session on public repo {}", p.id));
+        // `public-repo` answers the place in words ("public repo acme/site", or a private one's
+        // way out of roll).
+        let place = |repo: Option<crate::Resolved>| repo.and_then(|repo| r.resolve("public-repo", &repo.id)).map(|p| p.id);
+        let public_repo = |repo: Option<crate::Resolved>| place(repo).map(|p| format!("a bot session on {p}"));
         match lands {
             Lands::Out(what) => Some(what.to_string()),
+            Lands::OutWhen(what, sends) => sends(&body).then(|| what.to_string()),
+            Lands::Bucket => r.resolve("public-bucket", &bucket).map(|b| b.id),
+            Lands::Preview => place(r.resolve("preview-repo", &session)).map(|p| format!("a preview's change on {p}")),
+            Lands::OutIf(sends) => sends(&body),
             Lands::Subject => {
                 let (kind, id) = (body["subject"]["kind"].as_str().unwrap_or_default(), body["subject"]["id"].as_str().unwrap_or_default());
                 public_repo(matches!(kind, "change" | "work").then(|| r.resolve(kind, id)).flatten())
@@ -2607,6 +2728,21 @@ pub async fn wait(access: &Arc<Access>, id: &str, max: std::time::Duration) -> c
     }
 }
 
+/// What the flow guard holds of `grant` while it holds outside text: the policy's acts, and for a
+/// bot's turn's grant every change (crate::turns::FLOW_ACTS).
+fn flow_acts(grant: &Grant, policy: crate::flow::Acts) -> crate::flow::Acts {
+    if crate::turns::is_turn(&grant.created_by) { crate::flow::Acts(policy.0.union(crate::turns::FLOW_ACTS)) } else { policy }
+}
+
+/// A create by a bot's turn's grant, for its receipt: the resource's kind, where its id is in the
+/// answer, and the project the gate made it in.
+struct Made {
+    kind: &'static str,
+    id_field: &'static str,
+    project: Option<String>,
+    path: String,
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn post_process(
     ctx: &Ctx,
@@ -2619,6 +2755,7 @@ async fn post_process(
     redact_fields: bool,
     redact_items: bool,
     place: Option<(&'static str, &'static str, String)>,
+    made: Option<Made>,
 ) -> Response {
     let (mut parts, body) = resp.into_parts();
     let is_json = parts.headers.get(header::CONTENT_TYPE).and_then(|v| v.to_str().ok()).is_some_and(|v| v.starts_with("application/json"));
@@ -2645,6 +2782,22 @@ async fn post_process(
                 o.insert("workspace_error".into(), Value::String(format!("created, but not put in the workspace project: {e}")));
             }
         }
+    }
+    if let Some(m) = made
+        && let Some(id) = v.get(m.id_field).and_then(Value::as_str)
+    {
+        let made = crate::turns::Made {
+            product: row.product.to_string(),
+            kind: m.kind.to_string(),
+            id: id.to_string(),
+            name: v.get("name").and_then(Value::as_str).map(str::to_string),
+            project: m.project,
+            tool: ctx.mcp.as_ref().map(|c| c.tool.to_string()),
+            method: ctx.method.clone(),
+            path: m.path,
+        };
+        let (a, grant) = (ctx.access.clone(), ctx.grant.id.clone());
+        tokio::spawn(async move { a.told_created(&grant, &made) });
     }
     if (filter_list || redact_items) && let Tgt::List { items, id_field, kind } = row.target {
         let (a, s, product, prefix, fields, person, filters_index, g) = (ctx.access.clone(), scope.clone(), row.product, ctx.list_prefix.clone(), row.reveals, ctx.person, row.filters_index, guard.clone());
@@ -2689,7 +2842,9 @@ async fn post_process(
         .await
         .unwrap_or(Value::Null);
     }
-    if redact_fields {
+    if redact_fields && crate::turns::is_turn(&ctx.grant.created_by) {
+        redact::held(&mut v, row.reveals);
+    } else if redact_fields {
         redact::fields(&mut v, row.reveals);
     }
     let out = serde_json::to_vec(&v).unwrap_or_default();

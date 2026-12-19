@@ -232,7 +232,7 @@ impl Code {
         let name = super::super::store::owner_name(self.db.sql(), owner_id)?.ok_or_else(|| crate::Error::NotFound(format!("owner {owner_id}")))?;
         let owner = OwnerRef { id: owner_id.to_string(), name };
         let checked = super::defs::check(self, &owner, &spec)?;
-        match super::defs::create(self, &owner, by, checked).await? {
+        match super::defs::create(self, &owner, by, checked, false).await? {
             super::defs::Saved::Done { row, webhook_secret } => {
                 self.wake_automations(owner_id);
                 Ok(agent_proto::automation::AutomationSaved { automation: super::defs::view(self, &row), webhook_secret })

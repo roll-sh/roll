@@ -56,7 +56,7 @@ async fn a_dockerfile_is_built_on_a_builder_of_its_own_into_the_kept_image() {
         usage_every: Duration::from_secs(1),
     };
     let builders = Builders::new(config("builds"));
-    let of = |revision: &str| code_preview::BuildRef { change: format!("test-{id}"), service: "web".into(), revision: revision.into() };
+    let of = |revision: &str| code_preview::BuildRef::own(&format!("test-{id}"), "web", revision);
     let image = docker::build_image(&of("r1"));
     let body = async {
         // A cache's name: the same for the same repo, a fork's preview's its own, and nothing

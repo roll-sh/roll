@@ -28,6 +28,8 @@ pub struct Products<'a> {
     pub previews: Option<Arc<roll_previews::Engine>>,
     /// roll packages, once it's open (it opens after roll-access).
     pub packages: PackagesSlot,
+    /// roll storage's node: whether a bucket is public, for the flow guard.
+    pub storage: Option<Arc<s3_server::cluster::StorageNode>>,
 }
 
 /// roll packages, set once it's open.
@@ -49,14 +51,21 @@ fn resolvers(p: Products<'_>, workspace: Arc<roll_workspace::Workspace>) -> Reso
     let slot = p.secrets.0;
     r.protected_fn("secrets", move |project, env| slot.get()?.environment(project, env, &roll_secrets::Caller::operator()).ok().map(|e| e.protected));
     if let Some(pg) = p.postgres {
-        // A project by its id; an endpoint is in its project.
+        // A project by its id; an endpoint is in its project. Postgres has no protection mark of
+        // its own yet, and so no resolver for one: only an admin or owner of a database's project
+        // changes it (docs/members.md).
         r.by_fn("endpoint", move |id: &str| pg.endpoint_or_404(id).ok().map(|e| e.project_id));
     }
     if let Some(redis) = p.redis {
         let r2 = redis.clone();
         r.by_fn("database", move |id: &str| r2.get(id).ok().map(|d| d.id));
         // A replica is checked as its database.
-        r.by_fn("replica", move |id: &str| redis.store.replica(id).ok().flatten().map(|r| r.db_id));
+        let r3 = redis.clone();
+        r.by_fn("replica", move |id: &str| r3.store.replica(id).ok().flatten().map(|r| r.db_id));
+        // A database has no environments: a developer's default reaches it whole unless it's
+        // protected (its own mark; unreadable counts as protected), and only an admin or owner
+        // changes one that is (docs/members.md).
+        r.protected_whole("redis", move |id: &str| redis.store.protected_of(id).ok().flatten());
     }
     if let Some(nosql) = p.nosql {
         // NoSQL's `{id}` is "database" too, under its own product: one resolver per product kind.
@@ -84,9 +93,11 @@ fn resolvers(p: Products<'_>, workspace: Arc<roll_workspace::Workspace>) -> Reso
     if let Some(code) = p.code {
         let c = code.clone();
         r.by_fn("default-branch", move |repo: &str| c.default_branch_of(repo));
-        // The flow guard's (roll_access::flow): a write to a public repo sends data out.
+        // The flow guard's (roll_access::flow): a write to a public repo sends data out, and so
+        // does one to a private repo whose writes leave roll (a mirror, a public deploy). It
+        // answers the place in words.
         let c = code.clone();
-        r.by_fn("public-repo", move |repo: &str| c.repo_is_public(repo).then(|| repo.to_string()));
+        r.by_fn("public-repo", move |repo: &str| c.repo_sends_out(repo));
         // Where a bot's text lands (roll_access::catalog::Lands): a session's repo, a public bot.
         let c = code.clone();
         r.by_fn("bot-session", move |id: &str| c.bot_session_repo(id));
@@ -96,6 +107,22 @@ fn resolvers(p: Products<'_>, workspace: Arc<roll_workspace::Workspace>) -> Reso
             let code = code.clone();
             r.by_fn(kind, move |id: &str| code.repo_of(kind, id));
         }
+        // What a person may do with a repo themselves, as roll code decides their own request:
+        // read it (a repo roll apps builds from, `Access::acting_may` as them). roll code isn't a
+        // member product, so their session holds no rule for it. Nothing else is answered here.
+        let c = code.clone();
+        r.person_reach_fn("code", move |person, repo, action| {
+            let Some((owner, name)) = repo.split_once('/') else { return false };
+            action == roll_auth::scope::Action::Read && c.session_caller(person).is_ok_and(|caller| c.readable(&caller, owner, name).is_ok())
+        });
+    }
+    // The flow guard's (roll_access::flow): a write to a bucket anyone reads sends data out. Only
+    // the metadata's owner has the store; elsewhere it can't be checked, so it counts.
+    if let Some(node) = p.storage {
+        r.by_fn("public-bucket", move |name: &str| match node.store() {
+            Some(store) => s3_server::anyone_reads(&store, name).filter(|p| *p).map(|_| format!("public bucket {name}")),
+            None => Some(format!("bucket {name}, which roll couldn't check on this node")),
+        });
     }
     // A package by its full name (`{owner}` and the decoded `{name}`), lowercase; an unknown one
     // is no resource (404).
@@ -103,10 +130,13 @@ fn resolvers(p: Products<'_>, workspace: Arc<roll_workspace::Workspace>) -> Reso
     r.by_fn("package", move |name: &str| pk.get()?.full_name_of(name));
     if let Some(previews) = p.previews {
         // A preview is in its project (it's on no canvas): a member's role there reaches it.
-        r.project_fn("previews", move |id: &str| previews.store.row(id).ok().map(|r| r.project_id));
+        let pv = previews.clone();
+        r.project_fn("previews", move |id: &str| pv.store.row(id).ok().map(|r| r.project_id));
         // A preview's own environment is never protected (docs/members.md): a developer's default
         // reaches it.
         r.protected_fn("previews", |_, _| Some(false));
+        // The flow guard's: a preview's change's repo (its Ask a bot comment, a note's work item).
+        r.by_fn("preview-repo", move |id: &str| previews.store.row(id).ok().map(|r| r.repo));
     }
     if let Some(apps) = p.apps {
         // A preview's own (ephemeral) environment is what rules call `preview`, so the "previews
@@ -118,6 +148,12 @@ fn resolvers(p: Products<'_>, workspace: Arc<roll_workspace::Workspace>) -> Reso
         // the write that moves it. A deleted one stays its project's, for its restore.
         let a = apps.clone();
         r.project_fn("apps", move |id: &str| a.store.service_any(id).ok().map(|(s, _)| s.project));
+        // Whether an environment, or a service as a whole, is protected: roll apps' own answer
+        // (docs/members.md), the one its second checks use too.
+        let a = apps.clone();
+        r.protected_fn("apps", move |id: &str, env: &str| a.env_protected(id, env));
+        let a = apps.clone();
+        r.protected_whole("apps", move |id: &str| a.service_protected(id));
         // A transfer's accept is about the project it's offered to (admin there); its cancel
         // about the service, in the projects on both sides (either side's admin).
         let a = apps.clone();
@@ -663,16 +699,41 @@ impl roll_access::ApprovalChat for ChatCards {
 }
 
 /// roll code's MCP tools, fronted by `/v1/mcp` under product-prefixed names (`code_…`, `agents_…`).
-/// roll-access's answer for roll code's searches across repos: whether the request's grant (and a
-/// person's session grant beside it) may read a repo, resolved as the gate's list filter resolves
-/// each item (`Access::resource` with the product as the kind: the repo's workspace projects too).
+/// roll-access's answer for roll code's searches across repos: which repos the request's grant may
+/// read, decided as the gate's filter of the answer decides each of its items (`post_process`): the
+/// grant's rules as the gate handed them on and the policy's guardrails for this caller, each repo
+/// resolved as `Access::resource` resolves it (the product as the kind: its workspace projects too).
+/// Never the person's session grant beside a token of theirs: the gate holds a token within it only
+/// on a member product, and roll code isn't one (its rules hold none for roll code, so asking it
+/// emptied every search a person's token made).
 pub struct CodeReach(pub Arc<Access>);
 
 impl code_control::GrantReach for CodeReach {
-    fn reads(&self, ext: &axum::http::Extensions, repo: &str) -> bool {
-        let r = self.0.resource("code", "code", repo);
-        let ok = |g: &roll_auth::Grant| g.allows(&r, roll_auth::scope::Action::Read) == roll_auth::scope::Outcome::Allow;
-        roll_auth::Grant::on(ext).is_none_or(ok) && roll_auth::SessionGrant::on(ext).is_none_or(ok)
+    fn reader(&self, ext: &axum::http::Extensions) -> Option<code_control::ext::RepoCheck> {
+        use roll_auth::scope::{Action, Outcome, Target};
+        let grant = roll_auth::Grant::on(ext)?.scope.clone();
+        let policy = self.0.policy_now();
+        let admin = ext.get::<roll_auth::SignedIn>().is_some_and(|p| p.admin);
+        let guard = roll_access::guardrails::Guard::new(&policy, ext.get::<roll_auth::AgentCall>().is_some(), policy.exempt_admins && admin);
+        let access = self.0.clone();
+        Some(Box::new(move |repo: &str| {
+            let t = Target::One(access.resource("code", "code", repo));
+            guard.keeps(&t, Action::Read) && grant.outcome(&t, Action::Read) == Outcome::Allow
+        }))
+    }
+}
+
+/// roll-access's answer for what roll previews writes into roll code for a grant (a bot asked on a
+/// preview's change, a note's work item, a note resolved): whether the gate would let that grant
+/// make roll code's own request for it now (`Access::acting_may`: the grant as it's stored, the
+/// catalogue's row, the repo resolved as the gate resolves it, a person's token held within their
+/// session only where the gate holds it). Never cached.
+pub struct PreviewsGate(pub Arc<Access>);
+
+#[async_trait::async_trait]
+impl roll_previews::ports::Gate for PreviewsGate {
+    async fn may(&self, grant: &str, agent: bool, method: &str, path: &str) -> bool {
+        self.0.acting_may(grant, agent, method, path, None).await
     }
 }
 
@@ -718,17 +779,9 @@ impl code_control::FlowPolicy for CodeFlow {
 /// (`code_control::mcp::call`).
 pub struct CodeTools(pub std::sync::Arc<code_control::Code>);
 
-/// roll code's tool name → the roll-wide one.
+/// roll code's tool name → the roll-wide one (roll-mcp's, which its own checks use too).
 fn rename(name: &str) -> String {
-    if name.contains("_agent_") {
-        return format!("agents_{}", name.replacen("_agent_", "_", 1));
-    }
-    match name {
-        "search_code" => "code_search".into(),
-        // ChatGPT's deep research and company knowledge ask for these two names exactly.
-        "search" | "fetch" => name.into(),
-        n => format!("code_{n}"),
-    }
+    roll_mcp::fronted_name(name)
 }
 
 /// The catalogue's actions a roll code route can be (`roll_access::catalog`): its row's, or, when
@@ -778,7 +831,8 @@ fn code_tool_row(name: &str, f: impl Fn(&roll_access::catalog::Row) -> bool) -> 
 /// roll code's tools as `/v1/mcp` lists them ([`CodeTools`]).
 fn code_tools() -> Vec<Value> {
     code_control::mcp::tools()
-        .into_iter()
+        .iter()
+        .cloned()
         .map(|mut t| {
             use roll_auth::scope::Action;
             let name = t["name"].as_str().unwrap_or_default().to_string();
@@ -818,7 +872,10 @@ impl roll_mcp::ToolSet for CodeTools {
     fn call(&self, api: axum::Router, headers: axum::http::HeaderMap, extensions: axum::http::Extensions, name: String, mut args: Value) -> std::pin::Pin<Box<dyn std::future::Future<Output = Value> + Send>> {
         let code = self.0.clone();
         Box::pin(async move {
-            let Some(original) = code_control::mcp::tools().into_iter().map(|t| t["name"].as_str().unwrap_or_default().to_string()).find(|n| rename(n) == name) else {
+            // Each listed name's roll code tool, named once.
+            static ORIGINAL: std::sync::LazyLock<std::collections::HashMap<String, &'static str>> =
+                std::sync::LazyLock::new(|| code_control::mcp::tools().iter().filter_map(|t| t["name"].as_str()).map(|n| (rename(n), n)).collect());
+            let Some(original) = ORIGINAL.get(&name).map(|n| n.to_string()) else {
                 return serde_json::json!({ "content": [{ "type": "text", "text": format!("unknown tool {name}") }], "isError": true });
             };
             if let Some(o) = args.as_object_mut() {

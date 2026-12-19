@@ -1474,15 +1474,49 @@ layer, table read or background work.
   had reached), `X-Roll-Stale-Ms` (how long ago the home showed the oldest `seq` the replica still
   lacks; `0` when it has them all) and `X-Roll-Region`. A local read that would have to write (a
   project's first touch, a data key resealed during a rotation) goes to the home instead.
-- **Read-your-writes.** A write's answer at the home carries `X-Roll-Seq`: the beacon `seq` the
-  home bumped once the write committed. A read that sends it back as `X-Roll-Min-Seq` is answered
-  from a replica only once the replica has that `seq`. The node waits up to 1 s for it (one waiting
-  read at a time reads the replica, every 50 ms; at most 256 wait), then sends the read to the
-  home. A `seq` more than 2^20 past the newest this node has seen goes home at once, and a header
-  that isn't one number of 1 to 20 digits is 400 `bad_min_seq`. `roll` and the six runtime clients
-  send it by themselves (`roll` remembers it per project for 2 minutes, across commands, so `roll
-  secrets set` then `roll run` reads the new value in any region; a client, for its own life);
-  multi-region.md 4.8 has the rest.
+- **Read-your-writes.** A write's answer at the home carries `X-Roll-Seq`: the `seq` of the
+  beacon's next beat after the write committed (read, never written: nothing more is written per
+  request), and a read's answer the `seq` the beacon is at. A read that sends it back as
+  `X-Roll-Min-Seq` is answered from a replica only once the replica has that `seq`. The node waits
+  up to 1.5 s for it, a beat and the replica's lag (one waiting read at a time reads the replica,
+  every 50 ms; at most 256 wait, 8 of one client: one address, or an IPv6 address's /56), then
+  sends the read to the home. A `seq` more than 2^20 past the newest this node has seen goes home
+  at once, and a header that isn't one number of 1 to 20 digits is 400 `bad_min_seq`. The wait
+  comes before the gate, so the caller's token, session and memberships are read from a replica
+  that has the write too. The /56 can group a mobile carrier's neighbouring subscribers:
+  accepted, it only sends their reads home.
+  - **Writes outside roll secrets.** The beacon is one row of the system database, which a
+    replica replays whole in commit order, so the home stamps every product's write that a read
+    region's reads rest on the same way (rolld's `region::stamps`, one `roll_region::stamp`
+    layer): roll-access (`/v1/access`: a token made, revoked or its rules changed, an OAuth token,
+    a workload identity's grant), roll accounts (`/v1/accounts`: a sign-in, a step-up
+    confirmation), the workspace (`/v1/workspace`: a project, a member added, a role), and the
+    products that write into roll secrets in process (`/v1/apps`: a service's variables;
+    `/v1/search`: a stored password; `/v1/previews`). Their reads, and every other product's
+    answers, carry none: a read region sends them home.
+  - **A credential the replica doesn't have yet.** A token (`rlt_`, `rlo_`) or session cookie the
+    replica doesn't know isn't refused in a read region: it goes to the home as it came, which
+    decides it, with or without `X-Roll-Min-Seq` (a made-up token's checksum fails before any
+    lookup, so only a token roll could have made costs a hop, as any write does). A grant
+    narrowed, or a member removed, the replica hasn't replayed is still allowed there until it
+    has: see "Revocations in a read region" below.
+  - **Who sends it.** `roll` and the six runtime clients send it by themselves (`roll` remembers
+    it per project for 2 minutes, across commands, so `roll secrets set` then `roll run` reads the
+    new value in any region, and a seq from outside roll secrets, such as `roll token create`'s or
+    `roll token narrow`'s, is kept for every project, so `roll run` with the new token reads with
+    it; a client, for its own life). The dashboard keeps the newest per project, and outside any,
+    in memory (`apps/dashboard/src/lib/secrets-seq.ts`), and sends it on every request to roll
+    secrets. A home's answer more than 60 beats behind the kept `seq` replaces it, and every other
+    kept one past it (its beacon went back: a restore); a read region's never does. multi-region.md
+    4.8 has the rest.
+- **Revocations in a read region.** Grants, sessions and memberships are read from the replica
+  on every request, never cached, so a revocation, a sign-out, a narrowed rule or a removed member
+  the replica hasn't replayed yet is still honoured there: for names and metadata while the
+  replica is within 60 s of a live home (past that the region refuses with `region_behind`, and
+  10 s after it last reached the home with `region_isolated`), for values within 5 s (plus a beat
+  and an ask). `X-Roll-Seq` on the revoking answer doesn't help: the holder of the revoked token
+  doesn't send it. The deny ledger (multi-region.md 4.3, phase 3) is what closes it; it isn't
+  built yet.
 - **Reads of values** (phase 2; `Served::Values` in the same table): a reveal, a version's value,
   `…/values` and its exports, `…/values/delta`, `…/resolve` and TOTP codes are answered from the
   replica, each only once its audit row is stored in the region's spool (below). One that would
@@ -2341,6 +2375,15 @@ environment is a first-class kind, built to be cheap:
 - It carries **labels** (`{"change": "chg_42", "pr": "117"}`, keys and values of `[a-z0-9_.-]`, up
   to 16) and an optional **expiry**. It is deleted when it expires (its leases are revoked first),
   and `DELETE …/environments?label=pr=117` deletes every environment with that label in one call.
+  The `preview` label is roll previews' own (the operator, as its adapter calls the API, or its
+  in-process consumer; never an admin's session): anyone else setting, changing or removing it is
+  403 `forbidden`, since a trusted one reads its base by previews' rules while it has it ("Approved
+  reveals", "Bases"); the refusal says to make the environment without it (a trusted one on a base
+  that asks for approved reveals then asks for a `base` lasting approval). Only previews renames an
+  environment with the label or changes its expiry (`PATCH`, or an ensure's `expires_at`): previews
+  deletes its environments by slug, and holds a trusted one's base by its rules only while it has
+  the slug previews gave it (the label's value) and an expiry, so a renamed or lasting copy is never
+  one previews would forget. A restore skips them: previews ensures them again.
 - One call creates the environment together with its first secrets and links. roll previews
   writes its branched resources' addresses (the preview's Postgres branch, its Redis branch) as
   plain values: a branch is the preview's own resource, not a link to a parent on the canvas.
@@ -2378,7 +2421,9 @@ environment is a first-class kind, built to be cheap:
 - It is **untrusted** unless made with `"trusted": true` (which needs `admin` on its base): it
   runs a change's code, so reading it never reaches a protected environment (its base, an import, a
   reference), whoever reads it. A preview of a same-repo change in a project that allows it is made
-  trusted; a fork's never is. `Environment.trusted` says which.
+  trusted; a fork's never is. `Environment.trusted` says which. A trusted one on a base that asks
+  for approved reveals is lasting access ("Approved reveals", "Bases"), and reads its base only
+  while something holds that.
 
 #### For roll previews: branches and `followed`
 
@@ -2474,6 +2519,19 @@ One they may not delete stays, and roll apps says why.
   token deletes the old row (`DELETE …/secrets/{key}?type=personal`, the one thing it may still
   do to one).
 - **Link** (optional): the value comes from a roll resource. See Links.
+
+A person's **own profile** (docs/code/bots.md §7.9: "save this key to my personal profile", asked of
+any bot while they work in an org) keeps secrets in a project of their own, not as personal values:
+a workspace project in their own namespace (docs/workspace.md), made by roll the first time a bot
+asks to keep one (named `profile`, or `profile-2`… when that name's taken; environment `profile`),
+and kept by its id, never found by name. One that has gained another member or owner is never
+written into. A personal value is an override of one key in one project's environment, so in an org's
+project it lasts only while they're in the org and only beside a key that exists there; their own
+project is theirs wherever they work, and no org admin is a member of it. The bot never carries the
+value: its `save_to_profile` opens a card naming the project and the command to set it (`roll
+secrets set NAME --project prj_… --env profile`); the dashboard's card writes the value to that
+project in the person's own session (an ordinary `PUT …/secrets/{key}` of theirs). The card's
+`saved` answer is refused until the key is there.
 
 ### Changes and versions
 
@@ -3014,10 +3072,15 @@ files). A mention anywhere counts, as a case-sensitive substring, so a key that 
 never flagged. It's a search per key and repository (up to 500 keys), so only on request, and any
 repository that can't be searched here (the index not ready, roll code off) makes the check say
 nothing at all rather than guess. Whether a name appears in a repository says something about its contents,
-so the check is only for a caller who may read every repository on the canvas (`Grants::reads_code`:
-with roll-access, the caller's Grant for `code` read on that repository; until then, the operator):
-anyone else gets a 403 that doesn't name it (that would tell a caller who can't see the canvas
-the repository is there). In the
+so the check is only for a caller who may read every repository on the canvas, as a `GET` of it
+on roll code would be decided now: the operator; a token whose own rules read it; a signed-in
+person whom roll code lets read it (their own, their orgs', a public one); a token of roll-access's
+that the gate would let read it (`Access::acting_may` on `GET /v1/code/repos/{owner}/{repo}`, its
+rules and the policy's guardrails, an agent's call held as one), and, a person's, whose person roll
+code lets read it (rolld's `CodeRefs::may_read`, never cached). Never a person's session rules:
+roll code isn't a member product, so they hold nothing for it. Dismissing an `unreferenced`
+finding asks the same. Anyone else gets a 403 that doesn't name the repository (that would tell a
+caller who can't see the canvas it's there). In the
 dashboard each finding fixes where it's listed: a weak key's "New value" (48 random characters
 made in the browser) and an expired or expiring key's new date, each one change, or a change
 request where the environment is protected. "New values for all N in Staging" does every weak key
@@ -3446,14 +3509,28 @@ its network. Every credential of the link is one of two roles:
   roll apps' own rotation of the link changes the same role, so a resolve reads the new one
   either way.
 - **The issued fields** are a role made for the link (`roll_` and 12 letters and digits). It
-  holds `pg_read_all_data`, so it reads every table whoever owns it. With `permission: write`
-  (the default) it also holds `pg_write_all_data` and everything on the schema `public`, and
+  never holds a predefined role (checked when it's made): `pg_read_all_data` would read the
+  catalogs' credentials (a subscription's connection string, user mappings' options,
+  `pg_authid`'s verifiers). With `permission: read` it's a member of `roll_reader` (roll
+  Postgres' reader, [permissions.md](permissions.md), "Postgres SQL"): `SELECT` on the tables,
+  views and sequences the app's own roles own, under their row security, and no owner's
+  rights. With `permission: write` (the default) it has everything on the schema `public`, and
   it's a member of the branch's own role (its rights, not its name: `WITH INHERIT TRUE, SET
-  FALSE`), so a migration can alter and drop the tables the app's role owns, and through that
-  role's membership the ones `roll_owner` took over from a revoked role. Asking for a `write`
+  FALSE`), so it reads and writes the app's tables and a migration can alter and drop the
+  tables the app's role owns, and through that role's membership the ones `roll_owner` took
+  over from a revoked role; `roll_reader` reads what it makes. A link role issued before
+  2026-12-18 keeps the predefined roles it was given until it's issued again.
+- **A data copy's role** (roll apps' `data copy`) is made for one copy, for its TTL, and loads
+  only the dump roll supplies: it's a member of `roll_reader` and of `pg_write_all_data` and
+  of nothing else (checked once it's made), with everything on `public` and `CREATE` on the
+  database. `pg_write_all_data` reads no row, but what it still allows is this: writing to any
+  table on the compute, in every database there, the superuser's and an extension's included,
+  and telling whether a row exists by the unique violation an insert of it meets. That's why
+  it's the copy's alone, ended (its sessions too) when the copy is. Asking for a `write`
   role also asks roll Postgres for the branch's own role (made then, if the branch had none),
   which hands it whatever the superuser made in the app's schemas since. A `read` role asks for
-  nothing: a database linked only to be read keeps its owner.
+  nothing: a database linked only to be read keeps its owner, so a table the superuser still
+  owns there isn't readable until the branch's role, or SQL that writes, takes it over.
 
 **A link from before this change switches by itself.** Live fields are read on every resolve, so
 the next one answers with the branch's own role, and the app connects as the database's owner
@@ -10237,9 +10314,22 @@ reads any key there alone.
   credentials' lifetimes, and the addresses it works from), hosts a
   key is bound to, a folder shared with another project, a gateway, and a backup schedule (every
   value sealed to a key its maker chose: `registration: "backup"`, the key by its fingerprint) (a
-  gateway and a backup schedule in each environment that asks). It answers 403
+  gateway and a backup schedule in each environment that asks), and one of roll previews' rules
+  that the project's trusted previews read the environment by while `secrets.allow_production` is
+  on (its base, or a rule's reference: `registration: "preview"`, `name` the rule, `to` every
+  trusted preview of the project; docs/previews.md, "Secrets"). previews keeps its rules, so what
+  a save passed is recorded here (`preview_reads`: the rule's definition by its digest, who saved
+  it, and its approval in `lasting_approvals`), and a trusted preview reads by a rule only while
+  that record is here and its saver may still reveal there: otherwise it resolves as untrusted
+  (rules saved before the environment asked have none, unlike other registrations, which keep
+  running). It answers 403
   `lasting_approval_required`, carrying the registration as `lasting: {registration, name,
-  environment, paths, keys?, to, trust?, bound?}` (names and places, never a credential).
+  environment, paths, keys?, to, trust?, bound?}` (names and places, never a credential) and the
+  `project` it's in. Another product registering one (a `roll://` key bound into a search
+  cluster's snapshot repository, a roll code reviewer's or agent endpoint's key, an MCP gateway
+  upstream's credential) answers the same 403 with the same `code`, `lasting` and `project`, so
+  the person asks from whichever product refused (the dashboard offers it on the project's secrets
+  page); roll apps' carries a `link` to the environment's requests instead of `project`.
   `trust` is who may log in as an identity: its `kind`, `issuer`, `audience`, `subject`, sorted
   `claims`, `keys` (SHA-256 of the keys it pins) and `allowed_ips`, shown to the approver.
   `bound` is a digest of what the definition holds beyond what's shown: a sync's whole target
@@ -10265,6 +10355,64 @@ reads any key there alone.
   exception is a backup schedule a person set up (or a token of theirs): turning approved reveals
   on pauses it in the same write (`paused_why` says so), until it's set up again with a lasting
   approval in each environment that asks.
+- **Links into it.** A value elsewhere in the project that references it (`${production.db.PASSWORD}`
+  written in `staging`) or a folder that imports one of its folders (`staging:/api` importing
+  `production:/db`) is read by everyone who reads that folder: roll apps' and previews' runtimes,
+  checks, tokens with no person, workload identities' logins, people. So it's lasting access too,
+  for as long as it's there: `lasting: {registration: "value-reference", name: <the key that
+  references it>, environment, paths: [its folder], keys: [its key], to: "<environment>:<folder>"}`
+  (its source), or `{registration: "import", name: "<environment>:<folder>", environment, paths:
+  [the folder imported], to: "<environment>:<folder>"}` (`what`: "DB_URL in staging:/ references
+  production:/db (PASSWORD): everyone who reads staging:/ reads it until the reference is
+  removed"). A person's write that makes one (a set, a move, a rollback, a promote that copies
+  one, a new environment's values) or the imports that add one wait on a lasting approval for
+  exactly it, used in the same write, which records it (no look approval pays for it); the
+  operator and tokens with no person record theirs without one. A change request that adds one is
+  its author's: opening it asks that the author has that approval (unused, so they learn before
+  anyone reviews it), and applying it uses the author's, in the apply's write, whoever applies,
+  and records the link as the author's. An applier never stands in for an author whose reveals
+  wait (a token with no person applying Ada's request still needs hers), nor asks for their own. Writing the same
+  value again, or the same imports, asks nothing; a link the value or the imports no longer have
+  goes with its record. roll's own rotations and renames make none. Personal values aren't
+  links: their person is their only reader, and each of their reads is asked anyway. **The
+  resolver hands a value out through such a link only while it's recorded**, to every reader:
+  without a record it's a problem ("…reaches production, which asks for approved reveals, through
+  a reference with no lasting approval…"), never the value. When approved reveals are turned on,
+  every reference and import into the environment from the project's other environments is
+  recorded as made before it, in the same write, so running services keep reading (counted in the
+  audit row's "registrations made before it keep running", listed with no approval). That includes
+  values from before roll kept a value's references (found by opening the value, which nothing
+  keeps) and values of environments in their recovery window (a recovered one keeps its links).
+  Links into an environment that already asked when roll began recording them were recorded the
+  same way, once more after every node recorded them (`secrets-gated-links-before-2`: links nodes
+  from before wrote during that deploy), project by project, each marked in the write that records
+  it. A project whose data key doesn't open at that start (a sealed start, its customer's KMS
+  refusing) has everything but its values from before references were kept recorded, and only
+  those wait for a start where it opens; no other project waits on it. A digest leaves out what no
+  one is handed through a link with no record (a value through such an import, a reference's
+  target), so polling it never shows that value's version moving.
+- **Bases.** A trusted ephemeral environment (`"trusted": true`, above) on a base that asks for
+  approved reveals is read by everyone who reads it, so it's lasting access too, for as long as it
+  exists: `lasting: {registration: "base", name: <the ephemeral environment>, environment: <the
+  base>, paths: ["/"], to: <the ephemeral environment>}` (`what`: "pv-7 is a trusted ephemeral
+  environment on production: everyone who reads it reads every value of production until it's
+  deleted"). Making one waits on a lasting approval for exactly it (no look approval pays for it,
+  nor is one asked: the lasting approval stands for reading the base), used in the write that
+  makes it, which records it (`id` `lnk_…` in "Reads as people", whose action deletes the
+  environment); the operator and tokens with no person record theirs without one. roll previews'
+  own (its `preview` label, which only previews sets, while it has the slug previews gave it and an
+  expiry) make none: its rules hold them (`preview`, above). **A trusted ephemeral environment reads as an untrusted one** (at every read, never
+  cached) when something it reads in an environment that asks isn't held: its base, by its `base`
+  record or (roll previews' own) a rule's record; and each reference in its own values, by its
+  recorded link or a rule's record (in roll previews' own, a link previews itself wrote counts only
+  through its rule, so turning the rule off drops the preview at once, whatever a link says). So a
+  preview whose `preview` label is removed reads as untrusted until it's made again: its base has
+  no `base` record. A person's or a token's read of its values names why in `problems`, for each
+  key that leaves out (`roll run` stops on it); a runtime's (roll apps, previews) reads it as an
+  untrusted one without failing on what that leaves out. Turning approved reveals on records a
+  `base` for each trusted ephemeral environment on it that isn't roll previews', as made before
+  it, with no maker; those that existed when roll began recording bases were recorded once, the
+  same way.
 - **Reviewing lasting access.** `GET …/environments/{env}/lasting-access` (`roll secrets envs
   lasting-access production`; the dashboard's environment settings, "Reads as people" under the
   "Approved reveals" switch) lists every registration that reads the environment later as a
@@ -10272,7 +10420,11 @@ reads any key there alone.
   identities whose rule reveals there or that log a gateway in (each with who may log in as it,
   `lasting.trust`), its keys
   bound to hosts, its folders shared with other projects, the project's gateways and its backup
-  schedule (`id` the project's), and, as what happened, the promotes made out of it under a
+  schedule (`id` the project's), roll previews' rules recorded here (`id` the rule; saved while it
+  asked, so with their approval, unless an admin's session saved them), the references and imports
+  into it from the project's other environments and the trusted ephemeral environments on it
+  (`id` `lnk_…`; listed whoever wrote them, `person` empty when no person did, and `maker` empty
+  too for one recorded as made before without a maker: shown as "made before"), and, as what happened, the promotes made out of it under a
   lasting approval. Each row is the registration as a lasting request names
   it (`lasting`: kind, name, folders and keys, and where values go: a sync's target with its URLs
   by host only, the hosts, the project; never a credential), `what` in roll's words, its maker and
@@ -10284,7 +10436,9 @@ reads any key there alone.
   people who decide its reveal requests (an elevation doesn't show it), and the operator: 404 to
   anyone else. It changes nothing. Its approvers act on a row through the registration's own
   route, audited as always: pause a sync, disable an identity, unbind a key's hosts, unshare a
-  folder, remove a gateway, stop the backups. References a product bound (`roll://`, read as its maker) are that
+  folder, remove a gateway, stop the backups, turn previews' `secrets.allow_production` off
+  (previews' own rules route), remove an import (`PUT …/imports` of the folder in `lasting.to`), or
+  have the writer change the referencing key (`lasting.name` in `lasting.to`). References a product bound (`roll://`, read as its maker) are that
   product's to list, so they're not here: each read is audited as `secrets.resolve`, naming its
   maker.
 - **Copies out of it.** A person whose reveals wait there can't promote its values into an
@@ -10329,7 +10483,8 @@ reads any key there alone.
      asking roll secrets for such a call (roll code's runners, sandboxes, found credentials and
      `roll://` keys; roll search's repositories and kept passwords; the MCP gateway's upstreams):
      it marks its caller as one (`Caller::through_mcp`) from `roll_auth::mcp::through_mcp_server`,
-     which also reads the gate's `AgentCall` on the node a forward reaches.
+     which also reads, on the node a fleet's forward reaches, the mark the hop carried signed
+     (`AgentCall` or `McpHop`, a person's session's call included; docs/mcp.md, "How it works").
   2. Who may approve the environment's changes is mailed (as for a change request: its approvers,
      or with none named its admins and owners; never the requester; names and the reason, never a
      value; the mail names who asked, through which token if one). One of them approves or denies
@@ -10875,12 +11030,16 @@ In several regions ("In several regions"), two headers give a client its own wri
 region:
 
 - `X-Roll-Seq`, on an answer: the home's beacon `seq` the answer reflects. It's on the home's
-  answer to every successful request that isn't a read (`roll_secrets::region::writes`: a login
-  too), and on a read region's local answers. Nothing sets it with one region.
+  successful answers (to a request that isn't a read, `roll_secrets::region::stamp`, a login too:
+  the next beat's; to a read, the beacon's now), on its successful writes under `/v1/access`,
+  `/v1/accounts`, `/v1/workspace`, `/v1/apps`, `/v1/search` and `/v1/previews` (the next beat's:
+  a read region's reads rest on them), and on a read region's local answers. Nothing sets it with
+  one region. Browsers read it and `X-Roll-Region` (CORS exposes both).
 - `X-Roll-Min-Seq: <seq>`, on a request: the highest `X-Roll-Seq` the client has seen. A read
-  region answers from its replica only once the replica has reached it, waiting up to 1 s, and
-  otherwise sends the request to the home, which is always current. One header of 1 to 20 digits;
-  anything else is 400 `bad_min_seq`.
+  region answers from its replica only once the replica has reached it, waiting up to 1.5 s, and
+  otherwise sends the request to the home, which is always current; the wait comes before the
+  caller's credential is looked up. One header of 1 to 20 digits; anything else is 400
+  `bad_min_seq` (on a route the home stamps; elsewhere it's ignored).
 
 | Route | Body | Answer |
 | --- | --- | --- |
@@ -11180,9 +11339,9 @@ type Environment = {
   branches?: Branch[]; // an ephemeral one's branched resources (absent: none)
   step_up: boolean; reveal_approval: boolean; // a session's recent sign-in asked ("Step-up"); people's reveals wait on an approval ("Approved reveals")
 };
-type Lasting = { registration: "sync" | "identity" | "reference" | "hosts" | "export" | "gateway" | "bootstrap" | "backup" | "promote"; name: string; environment: string; paths: string[]; keys?: string[]; to: string; trust?: LastingTrust; bound?: string /* SHA-256 of what isn't shown */ }; // what a lasting approval is for; never a credential
+type Lasting = { registration: "sync" | "identity" | "reference" | "hosts" | "export" | "gateway" | "bootstrap" | "backup" | "promote" | "preview"; name: string; environment: string; paths: string[]; keys?: string[]; to: string; trust?: LastingTrust; bound?: string /* SHA-256 of what isn't shown */ }; // what a lasting approval is for; never a credential
 type LastingTrust = { kind: "oidc" | "aws" | "machine"; issuer?: string; audience?: string; subject?: string; claims?: Record<string, string>; keys?: string /* SHA-256 of the pinned keys */; allowed_ips?: string[] }; // who may log in as an identity
-type LastingAccess = { id: string /* a sync's, an identity's or a gateway's id; the key's secret id (hosts); <project>:<folder> (export) */; lasting: Lasting; what: string; maker: string /* usr_… or token:<id> */; person: string /* usr_… */; made_at: number; approval?: string /* the lasting reveal request it was made under; absent: made before approved reveals were turned on, or while they were off */; active: boolean };
+type LastingAccess = { id: string /* a sync's, an identity's or a gateway's id; the key's secret id (hosts); <project>:<folder> (export) */; lasting: Lasting; what: string; maker: string /* usr_… or token:<id> */; person: string /* usr_… */; made_at: number; approval?: string /* the lasting reveal request it was made under; absent: made before approved reveals were turned on, or while they were off */; active: boolean; problem?: string /* why it can't be shown in full: a sync whose sealed URLs don't open (its target by host only, no lasting.bound) */ };
 type RevealRequest = { id: string; kind: "look" | "lasting"; environment: string; path: string; keys?: string[] /* absent: every key in the folder and under it */; lasting?: Lasting; what: string /* roll's words for what it lets happen */; reason: string; by: string /* usr_… (their sessions) or token:<id>: the only credential that uses it */; person: string /* usr_… whose reveals use it */; state: "open" | "approved" | "denied" | "used" | "expired"; created_at: number; expires_at: number /* open: until a decision; approved: until its one use */; decided_by?: string; decided_at?: number; note?: string; used_at?: number; yours: boolean; may_decide: boolean };
 type Branch = { kind: string; parent: string }; // a resource a preview branched: links to it aren't followed
 type Linked = { name: string; kind: string; ref: string }; // a linked key and what it links (Values.links)

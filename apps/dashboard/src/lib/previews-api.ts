@@ -6,6 +6,7 @@
 import type { Avatar } from "./bots-api";
 import { withSession } from "./code-token";
 import type { NoteRecording, ReplayData } from "./preview-recording";
+import type { Lasting } from "@roll/secrets/types";
 
 /** The image types a served picture may be (roll's `PICTURE_TYPES`): what a replay lets in as `data:`.
  * Here, not in preview-recording.ts: that module is the player, which the canvas doesn't load. */
@@ -19,7 +20,19 @@ import { myMail, setMyMail } from "./previews-mail";
 export const PREVIEW_STATES = ["queued", "awaiting_approval", "creating", "ready", "sleeping", "updating", "failed", "deleting"] as const;
 export type PreviewState = (typeof PREVIEW_STATES)[number];
 
-export type PreviewKind = "postgres" | "redis" | "bucket" | "nosql" | "stream" | "queue" | "tasks" | "search";
+export type PreviewKind = "postgres" | "redis" | "bucket" | "nosql" | "stream" | "queue" | "tasks" | "search" | "neon";
+
+/**
+ * A preview's database from an outside provider's branch API instead of roll's Postgres (docs/previews.md, "A database
+ * that isn't roll's"): a branch of Neon project `project` from branch `parent` (a `br-…` id; none: its default branch), made
+ * with the API key `key` names in roll secrets (`roll://ENV/KEY`, read as whoever saved it). Refused beside a Postgres mask.
+ */
+export interface PreviewDatabase {
+  provider: "neon";
+  project: string;
+  parent?: string;
+  key: string;
+}
 
 export interface PreviewService {
   name: string;
@@ -926,6 +939,12 @@ export interface PreviewSettings {
   bypass_issuers?: { issuer: string; audience?: string; subject?: string; claims?: Record<string, string> }[];
   /** Feature flags a reviewer sets for their own view from the page's toolbar. */
   flags?: { name: string; options: string[] }[];
+  /** Where the app takes an OAuth provider's answer on the preview's own host, after roll's stable callback hands it on, for a provider `oauth_callback_paths` doesn't name (unset: Auth.js's `/api/auth/callback/<provider>` for a well-known provider, else `/api/auth/callback/google`). */
+  oauth_callback_path?: string | null;
+  /** A provider's authorize host (`github.com`) → the app's callback path for it, over `oauth_callback_path` and the well-known defaults; at most 20. Also the hosts besides the well-known ones that `/_roll/oauth/start` sends a page's sign-in to. Replaced whole by a patch. */
+  oauth_callback_paths?: Record<string, string>;
+  /** roll's, not a rule: the project's stable OAuth redirect URI to register with the provider (docs/previews.md, "OAuth callbacks"); a trusted preview's services get it as `ROLL_OAUTH_REDIRECT_URI`. Ignored when sent back. */
+  oauth_redirect_uri?: string;
   /** Variables for a family of branches: a branch glob → `{name: value}`, over `env`. */
   env_for: Record<string, Record<string, string>>;
   /** Wake the change's services as soon as a new head is deployed (a warm first visit). */
@@ -955,6 +974,8 @@ export interface PreviewSettings {
    * `"search:<ref>"` → `{"index.field": "redact" | "remove" | "email"}`.
    */
   masking: Record<string, Record<string, string>>;
+  /** Where its database comes from when it isn't roll's Postgres (null: roll's own). A patch replaces it whole. */
+  database?: PreviewDatabase | null;
   /** Which rows a `subset` resource keeps: `"postgres:<ref>"` → its rules. A patch replaces the whole map. */
   subset?: Record<string, SubsetRule>;
   /** Keys the database doesn't declare (an ORM's): `"postgres:<ref>"` → its relations, at most 100. Subsets follow them
@@ -1590,7 +1611,8 @@ export const previewsApi = {
   setMyMail,
   settings: (projectId: string) => call<PreviewSettings>("GET", `${project(projectId)}/settings`),
   /** The rules as saved; `warnings` when the patch named a check rule both under `checks` and by its old name under `github` (`checks`'s kept). */
-  putSettings: (projectId: string, patch: SettingsPatch) => call<PreviewSettings & { warnings?: string[] }>("PUT", `${project(projectId)}/settings`, patch),
+  /** 403 `lasting_approval_required` (with `lasting` and `project`, to ask roll secrets with) when the rules let trusted previews read an environment whose reveals wait on approval and no approval for that is waiting; `lasting_needed`: rules saved before that still wait on one (docs/previews.md, "Secrets"). */
+  putSettings: (projectId: string, patch: SettingsPatch) => call<PreviewSettings & { warnings?: string[]; lasting_needed?: Lasting[] }>("PUT", `${project(projectId)}/settings`, patch),
   usage: (projectId: string) => call<PreviewUsage>("GET", `${project(projectId)}/usage`),
   /** Columns of the project's branched data that look like people's data and aren't masked. */
   maskSuggestions: (projectId: string) => call<MaskSuggestions>("GET", `${project(projectId)}/mask-suggestions`),

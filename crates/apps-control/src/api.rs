@@ -689,7 +689,7 @@ async fn create_service(State(apps): S, ext: Extensions, b: Bytes) -> R {
     }
     let mut b = b;
     let site = functions_for(&apps, &ext, &mut b).await?;
-    let deploys = b["project"].as_str().is_some_and(|p| may(&ext, &crate::gate_resource(p, None, crate::model::PRODUCTION, false), roll_auth::scope::Action::Deploy));
+    let deploys = b["project"].as_str().is_some_and(|p| may(&ext, &crate::gate_resource(p, None, crate::model::PRODUCTION, false, Some(true)), roll_auth::scope::Action::Deploy));
     let s = apps.create_service(b, actor(&ext), Some(asker(&ext)), deploys).await?;
     keep_functions_for(&apps, site, &s.id).await?;
     Ok((StatusCode::CREATED, Json(s)).into_response())
@@ -726,7 +726,7 @@ async fn functions_for(apps: &Arc<Apps>, ext: &Extensions, b: &mut Value) -> Res
 async fn keep_functions_for(apps: &Arc<Apps>, site: Option<String>, id: &str) -> Result<(), Error> {
     if let Some(site) = site {
         let id = id.to_string();
-        apps.db(move |s| s.state_or(&crate::store::functions_key(&site), &id)).await?;
+        apps.keep_functions(&site, &id).await?;
     }
     Ok(())
 }
@@ -739,7 +739,7 @@ async fn create_project_service(State(apps): S, Path(project): Path<String>, ext
         return Err(Error::BadRequest("project in the body isn't the path's".into()));
     }
     crate::mcp_env::may_make(&ext, v["name"].as_str().unwrap_or_default())?;
-    let deploys = may(&ext, &crate::gate_resource(&project, None, crate::model::PRODUCTION, false), roll_auth::scope::Action::Deploy);
+    let deploys = may(&ext, &crate::gate_resource(&project, None, crate::model::PRODUCTION, false, Some(true)), roll_auth::scope::Action::Deploy);
     v["project"] = Value::String(project);
     let site = functions_for(&apps, &ext, &mut v).await?;
     let s = apps.create_service(v, actor(&ext), Some(asker(&ext)), deploys).await?;
@@ -1593,7 +1593,7 @@ async fn create_deploy(State(apps): S, Path((id, env)): Path<(String, String)>, 
     } else {
         apps.deploy(&id, &env, with_override(body(&b)?, &headers)?, By { trigger: Trigger::Manual, actor }, None, key).await?
     };
-    apps.note_deploy_person(&d.id, person(&ext)).await;
+    apps.note_deploy_person(&id, &env, &d.id, person(&ext)).await;
     apps.lift_hold(&id, &env).await;
     Ok((StatusCode::ACCEPTED, Json(with_move(&d, moved)?)).into_response())
 }
@@ -2038,7 +2038,7 @@ async fn env_logs(State(apps): S, Path((id, env)): Path<(String, String)>, Query
 /// id, else the operator.
 /// Who asks, for another product's rule (roll secrets' reveal): what rolld's gate put on it.
 fn asker(ext: &Extensions) -> crate::integrations::Asker<'_> {
-    crate::integrations::Asker { operator: roll_auth::Operator::on(ext), user: ext.get::<roll_auth::SignedIn>(), grant: roll_auth::Grant::on(ext), mcp: ext.get::<roll_access::evaluate::McpCall>().is_some() }
+    crate::integrations::Asker { operator: roll_auth::Operator::on(ext), user: ext.get::<roll_auth::SignedIn>(), grant: roll_auth::Grant::on(ext), mcp: roll_auth::mcp::through_mcp_server(ext) }
 }
 
 /// Whether the request may `action` on `on` as well, as rolld's gate decides it: no grant is the
@@ -2265,7 +2265,7 @@ async fn redeploy(State(apps): S, Path((id, env)): Path<(String, String)>, ext: 
     };
     let moved = apps.move_variables(&id, &env, asker(&ext), actor(&ext), true).await?;
     let d = apps.redeploy(&id, &env, with_override(if b.is_empty() { json!({}) } else { body(&b)? }, &headers)?, actor(&ext), key).await?;
-    apps.note_deploy_person(&d.id, person(&ext)).await;
+    apps.note_deploy_person(&id, &env, &d.id, person(&ext)).await;
     apps.lift_hold(&id, &env).await;
     Ok((StatusCode::ACCEPTED, Json(with_move(&d, moved)?)).into_response())
 }
@@ -2460,7 +2460,7 @@ async fn promote(State(apps): S, Path((id, env)): Path<(String, String)>, ext: E
         check_production_code(&apps, &ext, &id, "promoting another environment's image into production").await?;
     }
     let d = apps.promote(&id, &env, o, actor(&ext)).await?;
-    apps.note_deploy_person(&d.id, person(&ext)).await;
+    apps.note_deploy_person(&id, &env, &d.id, person(&ext)).await;
     apps.lift_hold(&id, &env).await;
     Ok((StatusCode::ACCEPTED, Json(d)).into_response())
 }
@@ -2661,7 +2661,7 @@ struct DiffQuery {
 }
 
 async fn env_diff(State(apps): S, Path((id, env)): Path<(String, String)>, Query(q): Query<DiffQuery>, ext: Extensions) -> R {
-    ok(apps.environment_diff(&id, &env, &q.from, roll_auth::Grant::on(&ext)).await?)
+    ok(apps.environment_diff(&id, &env, &q.from, |r, a| may(&ext, r, a)).await?)
 }
 
 async fn change_variables(State(apps): S, Path((id, env)): Path<(String, String)>, ext: Extensions, b: Bytes) -> R {
@@ -2671,6 +2671,11 @@ async fn change_variables(State(apps): S, Path((id, env)): Path<(String, String)
         let Value::String(from) = from else { return Err(Error::BadRequest("copy_from is another environment's name".into())) };
         if from == env {
             return Err(Error::BadRequest("copy_from is another environment".into()));
+        }
+        // Copying values is revealing them there: every grant the request carries must reveal in
+        // `from`, as apps judges its protection (the gate decided the target only).
+        if !apps.allowed_on(&id, &from, |r| may(&ext, r, roll_auth::scope::Action::Reveal)).await? {
+            return Err(Error::Forbidden(format!("copying {from}'s variables needs reveal on {from}")));
         }
         // Copying values is revealing them: production's, or a step-up environment's, ask a
         // fresh session as revealing them there does.
@@ -3261,12 +3266,18 @@ async fn delete_private_network(State(apps): S, Path((id, env)): Path<(String, S
 /// `POST …/data/copy`: a Postgres database copied into the linked one, as a job; see
 /// `crate::data_copy`.
 async fn data_copy(State(apps): S, Path((id, env)): Path<(String, String)>, ext: Extensions, b: Bytes) -> R {
-    let body = body(&b)?;
-    // Into production's database (review 33, finding 2): the source's dump runs as its owner, so
+    let mut body = body(&b)?;
+    // The reference as the copy reads it (review 34, finding 4): trimmed once here, so the check
+    // below and the copy see the same one.
+    if let Some(Value::String(r)) = body.get_mut("from_secret_ref") {
+        *r = r.trim().to_string();
+    }
+    // Into production's database (review 33, finding 2; review 34, finding 1: wherever the copy
+    // starts, when its target is production's database): the source's dump runs as its owner, so
     // it asks what changing production's code asks, and never takes a preview's or an untrusted
     // environment's reference. Production's own source is as before.
-    if env == crate::model::PRODUCTION {
-        check_production_code(&apps, &ext, &id, "copying another database into production's").await?;
+    if apps.copy_targets_production(&id, &env).await? {
+        check_production_code(&apps, &ext, &id, copy_into_production(&env)).await?;
         if let Some(Ok(Some(r))) = body.get("from_secret_ref").and_then(Value::as_str).map(roll_secrets_ref::Reference::parse)
             && r.env != crate::model::PRODUCTION
         {
@@ -3280,6 +3291,15 @@ async fn data_copy(State(apps): S, Path((id, env)): Path<(String, String)>, ext:
     Ok((StatusCode::ACCEPTED, Json(job)).into_response())
 }
 
+/// What a copy into production's database is called in its 403: from production, or from an
+/// environment that has no data of its own (its target is the linked database production uses).
+fn copy_into_production(env: &str) -> &'static str {
+    match env == crate::model::PRODUCTION {
+        true => "copying another database into production's",
+        false => "copying another database into production's database (this environment has no data of its own)",
+    }
+}
+
 /// `GET …/data/copy/{copy}`: a copy that follows its source, and how far behind it the target
 /// is; see `crate::data_follow`.
 async fn data_copy_status(State(apps): S, Path((id, env, copy)): Path<(String, String, String)>) -> R {
@@ -3289,8 +3309,12 @@ async fn data_copy_status(State(apps): S, Path((id, env, copy)): Path<(String, S
 /// `POST …/data/copy/{copy}/cutover`: the environment moved onto the database the copy followed
 /// into, each step's outcome answered.
 async fn data_copy_cutover(State(apps): S, Path((id, env, copy)): Path<(String, String, String)>, ext: Extensions, b: Bytes) -> R {
-    if env == crate::model::PRODUCTION {
-        check_production_code(&apps, &ext, &id, "moving production onto another database").await?;
+    if apps.copy_targets_production(&id, &env).await? {
+        let what = match env == crate::model::PRODUCTION {
+            true => "moving production onto another database",
+            false => "cutting production's database over to another (this environment has no data of its own)",
+        };
+        check_production_code(&apps, &ext, &id, what).await?;
     }
     let out = apps.cut_over(&id, &env, &copy, body(&b)?, actor(&ext)).await?;
     apps.audit("data.copy_cutover", &id, &env, actor(&ext), json!({ "job": copy, "ok": out["ok"], "steps": out["steps"].as_array().map(|s| s.iter().map(|s| json!({ "step": s["step"], "ok": s["ok"] })).collect::<Vec<_>>()) })).await;

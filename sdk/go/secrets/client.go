@@ -256,7 +256,7 @@ func (c *Client) do(req *http.Request) (*http.Response, error) {
 		last := !read || n >= tries
 		res, err := h.Do(req)
 		if err == nil {
-			c.saw(res.Header.Get("X-Roll-Seq"))
+			c.saw(res.Header.Get("X-Roll-Seq"), res.Header.Get("X-Roll-Region") == "")
 		}
 		switch {
 		case err != nil && req.Context().Err() != nil:
@@ -291,9 +291,15 @@ func (c *Client) do(req *http.Request) (*http.Response, error) {
 	}
 }
 
+// seqBack is how far behind the kept `X-Roll-Seq` the home's answer may be (a minute of beats; a
+// home node's answer may trail another's by a beat or two): further back, its beacon went back.
+const seqBack = 60
+
 // saw keeps an answer's `X-Roll-Seq` when it's newer: one decimal number of 1 to 20 digits, as rolld
-// takes it back; anything else is ignored.
-func (c *Client) saw(h string) {
+// takes it back; anything else is ignored. The home's answer (`home`: no `X-Roll-Region`) much
+// further back replaces it: the home's beacon went back (a restore, a reset), and the kept one
+// would send every read home.
+func (c *Client) saw(h string, home bool) {
 	if len(h) == 0 || len(h) > 20 || strings.TrimLeft(h, "0123456789") != "" {
 		return
 	}
@@ -303,7 +309,8 @@ func (c *Client) saw(h string) {
 	}
 	for {
 		old := c.seq.Load()
-		if s <= old || c.seq.CompareAndSwap(old, s) {
+		back := home && s < old && old-s > seqBack
+		if (s <= old && !back) || c.seq.CompareAndSwap(old, s) {
 			return
 		}
 	}

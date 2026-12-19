@@ -163,6 +163,8 @@ struct Member {
     entry: EntryRow,
     change: Change,
     tip: ChangesetId,
+    /// The batch's tip before it: where its range on the default branch starts.
+    onto: Option<ChangesetId>,
 }
 
 impl Code {
@@ -728,7 +730,7 @@ impl Code {
                         let tip = e.landed_as.clone().unwrap_or_default();
                         self.db.finish_entry(&e.id, EntryState::Landed, None, Some(&tip))?;
                         if let Some(c) = self.db.change(&e.change_id)? {
-                            self.mark_landed_as(&c, &tip, None)?;
+                            self.mark_landed_as(&c, &tip, None, None)?;
                         }
                         self.queue_landed(&e);
                         info!(repo = %r.full_name(), change = %e.change_id, "a batch that was landing when roll stopped did land");
@@ -888,7 +890,15 @@ impl Code {
                 self.eject(&r, &e, &c, &format!("can't land: {why}"), None)?;
                 continue;
             }
-            let cs = self.store.resolve_or_404(repo_id, &c.head)?;
+            // Its commits, or (squashing) its one changeset, made once a head.
+            let cs = match self.land_tip(&r, &c, &self.signature(&Caller::Admin, None)).await {
+                Ok(cs) => cs,
+                Err(err @ Error::Coded(409, ..)) => {
+                    self.eject(&r, &e, &c, &format!("can't land: {err}"), None)?;
+                    continue;
+                }
+                Err(err) => return Err(err.into()),
+            };
             ready.push((e, c, cs));
         }
         if ready.is_empty() {
@@ -918,9 +928,9 @@ impl Code {
                 Ok(l) if l.already => {
                     // Already on the default branch (it landed some other way).
                     self.db.finish_entry(&e.id, EntryState::Landed, None, Some(&cs_id(&cs)))?;
-                    self.mark_landed_as(&c, &cs_id(&cs), None)?;
+                    self.mark_landed_as(&c, &cs_id(&cs), None, None)?;
                 }
-                Ok(l) => members.push(Member { entry: e, change: c, tip: l.changeset }),
+                Ok(l) => members.push(Member { entry: e, change: c, tip: l.changeset, onto: l.previous }),
                 Err(LandError::Conflict(k)) => self.eject_conflict(&r, &e, &c, &k)?,
                 Err(LandError::Other(err)) => self.eject(&r, &e, &c, &format!("couldn't be rebased onto {}: {err:#}", r.default_branch), None)?,
             }
@@ -1266,7 +1276,7 @@ impl Code {
             let tip = cs_id(&m.tip);
             self.db.finish_entry(&m.entry.id, EntryState::Landed, None, Some(&tip))?;
             if let Some(c) = self.db.change(&m.change.id)? {
-                self.mark_landed_as(&c, &tip, None)?;
+                self.mark_landed_as(&c, &tip, m.onto.as_ref(), None)?;
             }
             self.queue_landed(&m.entry);
         }

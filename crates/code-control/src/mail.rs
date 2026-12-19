@@ -221,10 +221,13 @@ impl Code {
         })?;
         let mut sent = 0;
         for q in claimed {
-            let went = match self.mail_for(&q)? {
-                Some(m) => mailbox.send(&q.owner, &m.subject, &m.text, &m.unsubscribe).await.map(|()| true),
-                // Nothing to tell any more (the repo or the subject gone, or no longer theirs to read).
-                None => Ok(false),
+            // One row that can't be read (a database hiccup) is tried again; the rest go on.
+            let went = match self.mail_for(&q) {
+                Ok(Some(m)) => mailbox.send(&q.owner, &m.subject, &m.text, &m.unsubscribe).await.map(|()| true),
+                // Nothing to tell any more (the repo or the subject gone, no longer theirs to read,
+                // or their setting doesn't want it now).
+                Ok(None) => Ok(false),
+                Err(e) => Err(anyhow::anyhow!("{e}")),
             };
             match went {
                 Ok(went) => {
@@ -262,12 +265,18 @@ impl Code {
     /// the repo or the subject gone, or the repo no longer theirs to read).
     fn mail_for(&self, q: &Queued) -> Result<Option<Mail>> {
         let Some(person) = self.person_caller(&q.owner)? else { return Ok(None) };
+        // Their setting as it is now (lowered since it was queued: not sent).
+        if !self.level_of(&q.owner)?.wants(&q.reason) {
+            return Ok(None);
+        }
         let Some(r) = self.db.repo_by_id(&q.repo)? else { return Ok(None) };
         if !Code::can_read(&person, &r) {
             return Ok(None);
         }
         let repo = r.full_name();
         let web = self.config.web_url.trim_end_matches('/');
+        // A watcher's row with no comment says how the subject stands: opened, landed or closed.
+        let mut state = String::new();
         let (noun, mark, title, link) = match q.kind.as_str() {
             "release" => {
                 let Some((tag, name)) = self
@@ -283,13 +292,16 @@ impl Code {
             }
             kind => {
                 let (sql, noun, path) = if kind == "work" {
-                    ("SELECT number, title FROM work_items WHERE id = ?", "issue", "work")
+                    ("SELECT number, title, state FROM work_items WHERE id = ?", "issue", "work")
                 } else {
-                    ("SELECT number, title FROM changes WHERE id = ?", "pull request", "changes")
+                    ("SELECT number, title, state FROM changes WHERE id = ?", "pull request", "changes")
                 };
-                let Some((number, title)) = self.db.sql().query_row(sql, [q.subject.as_str()], |x| Ok((x.get::<_, i64>(0)?, x.get::<_, String>(1)?))).optional()? else {
+                let Some((number, title, now)) =
+                    self.db.sql().query_row(sql, [q.subject.as_str()], |x| Ok((x.get::<_, i64>(0)?, x.get::<_, String>(1)?, x.get::<_, String>(2)?))).optional()?
+                else {
                     return Ok(None);
                 };
+                state = now;
                 (noun, format!("#{number}"), title, format!("{web}/{repo}/{path}/{number}"))
             }
         };
@@ -310,7 +322,12 @@ impl Code {
             "failed" => (format!("A check failed on {what}"), "you opened it"),
             "auto_land" => (format!("Auto-land on {what}: it landed, or went off"), "you turned auto-land on"),
             "released" => (format!("{who} published {what}"), "you watch its releases"),
-            _ => (format!("{who} commented on {what}"), "you're subscribed to it"),
+            _ if q.comment.is_some() => (format!("{who} commented on {what}"), "you're subscribed to it"),
+            _ => match state.as_str() {
+                "landed" => (format!("{what} landed"), "you're subscribed to it"),
+                "closed" | "done" => (format!("{who} closed {what}"), "you're subscribed to it"),
+                _ => (format!("{who} opened {what}"), "you watch its repo"),
+            },
         };
         let mut text = format!("{line}: {title}\n");
         if q.events > 1 {

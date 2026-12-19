@@ -168,7 +168,7 @@ pub fn render(v: &Value, ty: XContentType, pretty: bool) -> Vec<u8> {
     let mut out = Vec::with_capacity(256);
     // Pre-rendered JSON (`json::raw`) is read back for the other formats.
     let materialized;
-    let v = if ty != XContentType::Json && ty != XContentType::Smile && json::raw::contains_raw(v) {
+    let v = if ty != XContentType::Json && json::raw::contains_raw(v) {
         let mut c = v.clone();
         json::raw::materialize(&mut c);
         materialized = c;
@@ -177,12 +177,13 @@ pub fn render(v: &Value, ty: XContentType, pretty: bool) -> Vec<u8> {
         v
     };
     match ty {
-        XContentType::Json | XContentType::Smile => {
+        XContentType::Json => {
             json::write::write_json(&mut out, v, pretty);
             if pretty {
                 out.push(b'\n');
             }
         }
+        XContentType::Smile => smile::write_smile(&mut out, v),
         XContentType::Yaml => yaml::write_yaml(&mut out, v),
         XContentType::Cbor => cbor::write_cbor(&mut out, v),
     }

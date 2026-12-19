@@ -351,10 +351,18 @@ public final class RollSecrets {
     }
 
     /**
-     * Keeps an answer's {@code X-Roll-Seq} when it's newer: one decimal number of 1 to 20 digits (at
-     * most 2^64 - 1), as rolld takes it back; anything else is ignored.
+     * How far behind the kept {@code X-Roll-Seq} the home's answer may be (a minute of beats; a home
+     * node's answer may trail another's by a beat or two): further back, its beacon went back.
      */
-    private void saw(String h) {
+    private static final long SEQ_BACK = 60;
+
+    /**
+     * Keeps an answer's {@code X-Roll-Seq} when it's newer: one decimal number of 1 to 20 digits (at
+     * most 2^64 - 1), as rolld takes it back; anything else is ignored. The home's answer
+     * ({@code home}: no {@code X-Roll-Region}) much further back replaces it: the home's beacon went
+     * back (a restore, a reset), and the kept one would send every read home.
+     */
+    private void saw(String h, boolean home) {
         if (!h.matches("[0-9]{1,20}")) {
             return;
         }
@@ -364,7 +372,7 @@ public final class RollSecrets {
         } catch (NumberFormatException tooBig) {
             return;
         }
-        seq.accumulateAndGet(n, (a, b) -> Long.compareUnsigned(a, b) >= 0 ? a : b);
+        seq.accumulateAndGet(n, (a, b) -> home && Long.compareUnsigned(b, a) < 0 && Long.compareUnsigned(a - b, SEQ_BACK) > 0 ? b : Long.compareUnsigned(a, b) >= 0 ? a : b);
     }
 
     private Answer sendOnce(String token, String method, String path, Map<String, Object> body, Map<String, String> headers, Duration wait) {
@@ -405,7 +413,8 @@ public final class RollSecrets {
         } catch (CancellationException e) {
             throw new RollSecretsException(0, "interrupted", "interrupted");
         }
-        res.headers().firstValue("X-Roll-Seq").ifPresent(this::saw);
+        boolean home = res.headers().firstValue("X-Roll-Region").isEmpty();
+        res.headers().firstValue("X-Roll-Seq").ifPresent(h -> saw(h, home));
         if (REDIRECTS.contains(res.statusCode())) {
             try {
                 res.body().close();

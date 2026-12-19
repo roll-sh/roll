@@ -121,6 +121,7 @@ POST /v1/code/changes/{id}/checks
 POST /v1/code/changes/{id}/close
 POST /v1/code/changes/{id}/reopen
 POST /v1/code/changes/{id}/update
+POST /v1/code/changes/{id}/revert
 DELETE /v1/code/changes/{id}/auto-land
 DELETE /v1/code/changes/{id}/enqueue
 DELETE /v1/code/changes/{id}/preview
@@ -177,6 +178,12 @@ POST /v1/code/repos/{owner}/{repo}/releases
 GET /v1/code/repos/{owner}/{repo}/releases/latest
 POST /v1/code/repos/{owner}/{repo}/releases/notes
 GET /v1/code/repos/{owner}/{repo}/releases/watch
+GET /v1/code/repos/{owner}/{repo}/watch
+GET /v1/code/repos/{owner}/{repo}/milestones
+POST /v1/code/repos/{owner}/{repo}/milestones
+GET /v1/code/repos/{owner}/{repo}/milestones/{number}
+PATCH /v1/code/repos/{owner}/{repo}/milestones/{number}
+DELETE /v1/code/repos/{owner}/{repo}/milestones/{number}
 GET /v1/code/repos/{owner}/{repo}/releases/latest/download/{name}
 GET /v1/code/repos/{owner}/{repo}/releases/download/{*path}
 GET /v1/code/repos/{owner}/{repo}/releases/tags/{*tag}
@@ -234,7 +241,6 @@ GET /v1/previews/{id}/notes
 POST /v1/previews/{id}/notes
 POST /v1/previews/{id}/notes/{note}/resolve
 PUT /v1/previews/{id}/notes/{note}/assignment
-POST /v1/previews/{id}/notes/{note}/work
 GET /v1/previews/{id}/ask
 GET /v1/previews/{id}/notes/{note}/crop
 POST /v1/previews/{id}/notes/{note}/screen

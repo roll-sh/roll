@@ -1,5 +1,5 @@
 import { useReducedMotion } from "@roll/brand";
-import { Blocks, Circle, CircleCheck, CircleDot, Eye, FileText, Globe, LoaderCircle, MessageSquare, Pencil, Search, Terminal, Upload, Dot, type LucideIcon } from "lucide-react";
+import { Blocks, Brain, Circle, CircleCheck, CircleDot, Eye, FileText, Globe, LoaderCircle, MessageSquare, MessageSquareText, Pencil, Search, Terminal, Upload, Dot, type LucideIcon } from "lucide-react";
 import { useEffect, useRef, useState, type ReactNode } from "react";
 import { Link } from "@/components/link";
 import type { LiveStep, PlanItem, StepKind, Turn } from "@/lib/bots-api";
@@ -18,6 +18,8 @@ const STEP_ICON: Record<StepKind, LucideIcon> = {
   web: Globe,
   roll: Blocks,
   other: Dot,
+  think: Brain,
+  said: MessageSquareText,
 };
 
 /**
@@ -40,8 +42,8 @@ export function StepRow({ step }: { step: LiveStep }) {
     <li className="bot-arrive flex min-w-0 items-center gap-2.5 py-[5px] text-[13px]">
       <Icon aria-hidden className={`size-3.5 shrink-0 ${running ? "text-fg/70" : "text-subtle"}`} strokeWidth={1.5} />
       <span key={running ? "now" : "then"} className={`flex min-w-0 flex-1 items-baseline gap-1.5 ${settled ? "bot-settle" : ""}`}>
-        <span className={`shrink-0 ${running ? "shimmer" : "text-fg/80"}`}>{line.verb}</span>
-        <span className={`min-w-0 truncate ${line.code ? "font-mono text-[12px]" : ""} text-muted`} title={step.arg}>
+        {line.verb && <span className={`shrink-0 ${running ? "shimmer" : "text-fg/80"}`}>{line.verb}</span>}
+        <span className={`min-w-0 truncate ${line.code ? "font-mono text-[12px]" : ""} ${line.verb ? "text-muted" : "text-fg/75"}`} title={step.arg}>
           {line.arg}
         </span>
       </span>

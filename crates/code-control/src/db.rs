@@ -325,6 +325,8 @@ pub struct WorkFilter<'a> {
     pub assignee: Option<&'a str>,
     /// Assigned to nobody.
     pub unassigned: bool,
+    /// In this milestone (or none, or any).
+    pub milestone: Option<crate::milestones::Narrow>,
     /// Numbered below it: the next page.
     pub before: Option<i64>,
     /// The title holds it, any case.
@@ -346,6 +348,12 @@ pub struct ChangeFilter<'a> {
     pub label: Option<&'a str>,
     /// Waiting on this reviewer (kind, name) at its head.
     pub review_requested: Option<(&'a str, &'a str)>,
+    /// Assigned to this person (a name), any case.
+    pub assignee: Option<&'a str>,
+    /// Assigned to nobody.
+    pub unassigned: bool,
+    /// In this milestone (or none, or any).
+    pub milestone: Option<crate::milestones::Narrow>,
     pub draft: Option<bool>,
 }
 
@@ -353,7 +361,8 @@ const CHANGE_COLS: &str = "id, repo_id, number, title, body, author, state, base
                            github_url, preview, landed_as, conflict, created_at, updated_at, trusted, draft, \
                            (run_approved_head IS NOT NULL AND run_approved_head = head), labels, preview_hold, github_author, host, host_author, ended_at, \
                            (SELECT name FROM owners WHERE owners.id = changes.ended_by), auto_land_by, \
-                           (SELECT name FROM owners WHERE owners.id = changes.auto_land_by), base_branch";
+                           (SELECT name FROM owners WHERE owners.id = changes.auto_land_by), base_branch, land_method, assignee, \
+                           (SELECT number FROM milestones WHERE milestones.id = changes.milestone) AS milestone_number, (SELECT title FROM milestones WHERE milestones.id = changes.milestone) AS milestone_title";
 
 fn change_row(r: &Row<'_>) -> code_sql::Result<Change> {
     Ok(Change {
@@ -393,6 +402,10 @@ fn change_row(r: &Row<'_>) -> code_sql::Result<Change> {
         ended_at: r.get(27)?,
         ended_by: r.get(28)?,
         auto_land_by: r.get(29)?,
+        land_method: r.get(32)?,
+        assignee_id: r.get(33)?,
+        assignee: None,
+        milestone: crate::milestones::of_row(r.get(34)?, r.get(35)?),
         auto_land: r.get::<_, Option<String>>(30)?.map(|by| crate::model::AutoLand { by }),
         queue: None,
         blockers: Vec::new(),
@@ -470,7 +483,8 @@ pub struct RepoQueue {
 }
 
 const WORK_COLS: &str =
-    "id, repo_id, number, title, body, labels, priority, state, source, github_url, claimed_by, lease_until, created_at, updated_at, outside, assignee, delegate, parent_id, acceptance, opened_by, duplicate_of";
+    "id, repo_id, number, title, body, labels, priority, state, source, github_url, claimed_by, lease_until, created_at, updated_at, outside, assignee, delegate, parent_id, acceptance, opened_by, duplicate_of, \
+     (SELECT number FROM milestones WHERE milestones.id = work_items.milestone) AS milestone_number, (SELECT title FROM milestones WHERE milestones.id = work_items.milestone) AS milestone_title";
 
 fn work_row(r: &Row<'_>) -> code_sql::Result<WorkItem> {
     Ok(WorkItem {
@@ -500,6 +514,7 @@ fn work_row(r: &Row<'_>) -> code_sql::Result<WorkItem> {
         author: None,
         opened_by: r.get(19)?,
         duplicate_of: r.get(20)?,
+        milestone: crate::milestones::of_row(r.get(21)?, r.get(22)?),
         blocked: 0,
         assignee_id: r.get(15)?,
         delegate_id: r.get(16)?,
@@ -738,6 +753,22 @@ const COLUMNS: &[(&str, &str, &str)] = &[
     // The branch a host's merge request is into when it isn't the default branch (NULL: the
     // default branch, as every change from before roll kept these is).
     ("changes", "base_branch", "TEXT"),
+    // How landing a change lands it (`squash`; none: its commits, rebased).
+    ("changes", "land_method", "TEXT"),
+    // The person who answers for a change (an owner id; GitHub's assignee).
+    ("changes", "assignee", "TEXT"),
+    // The default branch's head a change landed onto (a changeset id): a revert undoes what's
+    // between it and `landed_as`. NULL for a change that landed before roll kept it.
+    ("changes", "landed_onto", "TEXT"),
+    // A comment's picture something links (`attachments.rs`); those kept before it was counted are.
+    ("attachments", "linked", "INTEGER NOT NULL DEFAULT 1"),
+    // Uploaded by someone who didn't write the repo then: theirs share a small part of it.
+    ("attachments", "outside", "INTEGER NOT NULL DEFAULT 0"),
+    // The milestone a change or an issue is in (a `milestones` row's id; `milestones.rs`).
+    ("changes", "milestone", "TEXT"),
+    ("work_items", "milestone", "TEXT"),
+    // Who wrote the words a change closes an issue by (a person's owner id).
+    ("change_closes", "by_id", "TEXT"),
 ];
 
 /// An owner token as a request resolves it.
@@ -793,13 +824,17 @@ impl Db {
             crate::attachments::SCHEMA,
             crate::mail::SCHEMA,
             crate::closes::SCHEMA,
+            crate::squash::SCHEMA,
             crate::releases::SCHEMA,
+            crate::milestones::SCHEMA,
             crate::bots::SCHEMA,
             crate::bots::pool::SCHEMA,
             crate::bots::gateway::SCHEMA,
             crate::bots::goals::SCHEMA,
             crate::bots::exchanges::SCHEMA,
             crate::bots::manage::SCHEMA,
+            crate::bots::platform::SCHEMA,
+            crate::bots::profile::SCHEMA,
         ] {
             sql.ensure_schema(schema)?;
         }
@@ -813,6 +848,21 @@ impl Db {
         // indexes), or a pull request a host merged by its head.
         sql.migrate("changes_landed_as_index", |c| c.execute_batch("CREATE INDEX IF NOT EXISTS changes_landed_as ON changes (repo_id, landed_as)"))?;
         sql.migrate("changes_head_index", |c| c.execute_batch("CREATE INDEX IF NOT EXISTS changes_head ON changes (repo_id, head)"))?;
+        // A milestone's counts and lists (`milestones.rs`); the columns are newer than the tables.
+        sql.migrate("milestone_indexes", |c| {
+            c.execute_batch(
+                "CREATE INDEX IF NOT EXISTS changes_milestone ON changes (repo_id, milestone) WHERE milestone IS NOT NULL; \
+                 CREATE INDEX IF NOT EXISTS work_milestone ON work_items (repo_id, milestone) WHERE milestone IS NOT NULL",
+            )
+        })?;
+        // The picture sweep looks for links in a repo's own text (`attachments.rs`).
+        sql.migrate("comments_repo_indexes", |c| {
+            c.execute_batch(
+                "CREATE INDEX IF NOT EXISTS comments_repo ON comments (repo_id); \
+                 CREATE INDEX IF NOT EXISTS review_comments_repo ON review_comments (repo_id); \
+                 CREATE INDEX IF NOT EXISTS reviews_repo ON reviews (repo_id)",
+            )
+        })?;
         // A person's own pull requests and issues across repos (`mine.rs`); both columns are newer
         // than their tables.
         sql.migrate("your_work_indexes", |c| {
@@ -835,6 +885,8 @@ impl Db {
         // A turn's memory is its repo's, and fenced until an admin confirms it (bots.md §7.8):
         // what turns wrote before that is untrusted.
         sql.migrate("bot_memory_turns_fenced", crate::bots::memory::fence_old_turns)?;
+        // A bot works without a grant (bots.md §4.1): bots nobody narrowed take Full access.
+        sql.migrate("bots_full_access_by_default", crate::bots::access::full_by_default)?;
         sql.migrate("agent_tokens_need_a_bot", |c| {
             c.execute("DELETE FROM owner_tokens WHERE name LIKE 'agent:%' AND bot_id IS NULL", ())?;
             Ok(())
@@ -988,6 +1040,9 @@ impl Db {
                 c.execute(&format!("DELETE FROM {t} WHERE owner_id = ?"), [id])?;
             }
             c.execute("DELETE FROM follows WHERE follower = ?1 OR followee = ?1", [id])?;
+            // A person's own profile goes with them (docs/code/bots.md §7.9).
+            c.execute("DELETE FROM person_profile WHERE person = ?", [id])?;
+            c.execute("DELETE FROM person_profile_settings WHERE person = ?", [id])?;
             crate::ci_runners::store::forget_owner(c, id)?;
             c.execute("DELETE FROM owners WHERE id = ?", [id])?;
             Ok(true)
@@ -1154,6 +1209,16 @@ impl Db {
             .optional()?)
     }
 
+    /// The repos of `ids` that exist, read 200 to a query.
+    pub fn repos_by_ids(&self, ids: &[String]) -> Result<Vec<RepoRow>> {
+        let mut out = Vec::with_capacity(ids.len());
+        for chunk in ids.chunks(200) {
+            let marks = vec!["?"; chunk.len()].join(", ");
+            out.extend(self.sql.query(&format!("SELECT {REPO_COLS} FROM repos r JOIN owners o ON o.id = r.owner_id WHERE r.id IN ({marks})"), chunk.to_vec(), repo_row)?);
+        }
+        Ok(out)
+    }
+
     pub fn redirect(&self, owner_id: &str, name: &str) -> Result<Option<String>> {
         Ok(self
             .sql
@@ -1293,7 +1358,10 @@ impl Db {
             c.execute("DELETE FROM change_revisions WHERE change_id IN (SELECT id FROM changes WHERE repo_id = ?)", [id])?;
             c.execute("DELETE FROM change_events WHERE change_id IN (SELECT id FROM changes WHERE repo_id = ?)", [id])?;
             c.execute("DELETE FROM viewed_files WHERE change_id IN (SELECT id FROM changes WHERE repo_id = ?)", [id])?;
+            c.execute("DELETE FROM repo_watches WHERE repo_id = ?", [id])?;
+            crate::milestones::forget_repo(c, id)?;
             c.execute("DELETE FROM change_closes WHERE change_id IN (SELECT id FROM changes WHERE repo_id = ?)", [id])?;
+            c.execute("DELETE FROM change_squash WHERE change_id IN (SELECT id FROM changes WHERE repo_id = ?)", [id])?;
             c.execute("DELETE FROM review_requests WHERE change_id IN (SELECT id FROM changes WHERE repo_id = ?)", [id])?;
             c.execute("DELETE FROM changes WHERE repo_id = ?", [id])?;
             c.execute("DELETE FROM ci_results WHERE repo_id = ?", [id])?;
@@ -1342,7 +1410,11 @@ impl Db {
                 params![id, repo_id, number, n.title, n.body, n.author, n.base, n.head, n.work_item, n.branch, n.base_branch, n.trusted, n.draft, n.opened_by, t, t],
             )?;
             c.execute("INSERT INTO change_revisions (change_id, revision, base, head, created_at) VALUES (?, 1, ?, ?, ?)", params![id, n.base, n.head, t])?;
-            crate::closes::sync(c, id, repo_id, n.title, n.body)?;
+            crate::closes::sync(c, id, repo_id, n.body, n.opened_by)?;
+            // Those watching the repo hear a person opened it.
+            if let Some(by) = n.opened_by {
+                crate::inbox::opened(c, "change", id, repo_id, by)?;
+            }
             let mut p = crate::webhooks::Promises::default();
             p.promise(c, repo_id, "change", id, None)?;
             Ok(p)
@@ -1351,8 +1423,15 @@ impl Db {
 
     /// The person who opened a change made without one (a pushed branch's pusher), once.
     pub fn set_opened_by(&self, id: &str, owner_id: &str) -> Result<()> {
-        self.sql.execute("UPDATE changes SET opened_by = ? WHERE id = ? AND opened_by IS NULL", params![owner_id, id])?;
-        Ok(())
+        self.write(|c| {
+            // Once: those watching the repo hear a person opened it.
+            if c.execute("UPDATE changes SET opened_by = ? WHERE id = ? AND opened_by IS NULL", params![owner_id, id])? == 1 {
+                for repo in c.query("SELECT repo_id FROM changes WHERE id = ?", [id], |r| r.get::<_, String>(0))? {
+                    crate::inbox::opened(c, "change", id, &repo, owner_id)?;
+                }
+            }
+            Ok(())
+        })
     }
 
     pub fn change(&self, id: &str) -> Result<Option<Change>> {
@@ -1432,6 +1511,16 @@ impl Db {
                  AND LOWER(rr.reviewer_name) = LOWER(?) AND rr.reviewer_app = '' AND rr.done_at IS NULL AND rr.head = changes.head)",
             );
             args.extend([text(kind), text(name)]);
+        }
+        if let Some(name) = f.assignee {
+            sql.push_str(" AND assignee IN (SELECT id FROM owners WHERE LOWER(name) = LOWER(?))");
+            args.push(text(name));
+        }
+        if f.unassigned {
+            sql.push_str(" AND assignee IS NULL");
+        }
+        if let Some(m) = f.milestone {
+            m.push("changes", &mut sql, &mut args);
         }
         if let Some(draft) = f.draft {
             sql.push_str(" AND draft = ?");
@@ -1978,7 +2067,11 @@ impl Db {
 
     fn with_changes(&self, mut w: WorkItem) -> Result<WorkItem> {
         // The changes that do it, and those that say they close it ("Fixes #12").
-        w.linked = self.sql.query("SELECT id, number, title, state FROM changes WHERE work_item = ?1 OR id IN (SELECT change_id FROM change_closes WHERE work_id = ?1) ORDER BY number", [w.id.as_str()], |r| {
+        // Only its own repo's: another repo's change (a private one's title) isn't the issue's readers' to see.
+        w.linked = self.sql.query(
+            "SELECT id, number, title, state FROM changes WHERE (work_item = ?1 OR id IN (SELECT change_id FROM change_closes WHERE work_id = ?1)) AND repo_id = ?2 ORDER BY number",
+            [w.id.as_str(), w.repo_id.as_str()],
+            |r| {
             Ok(crate::model::LinkedChange { id: r.get(0)?, number: r.get::<_, i64>(1)? as u64, title: r.get(2)?, state: r.get(3)? })
         })?;
         w.changes = w.linked.iter().map(|c| c.id.clone()).collect();
@@ -1997,8 +2090,15 @@ impl Db {
 
     /// The person who opened an issue made through the API (a person's call), once.
     pub fn set_work_opened_by(&self, id: &str, owner_id: &str) -> Result<()> {
-        self.sql.execute("UPDATE work_items SET opened_by = ? WHERE id = ? AND opened_by IS NULL", params![owner_id, id])?;
-        Ok(())
+        self.write(|c| {
+            // Once: those watching the repo hear a person opened it.
+            if c.execute("UPDATE work_items SET opened_by = ? WHERE id = ? AND opened_by IS NULL", params![owner_id, id])? == 1 {
+                for repo in c.query("SELECT repo_id FROM work_items WHERE id = ?", [id], |r| r.get::<_, String>(0))? {
+                    crate::inbox::opened(c, "work", id, &repo, owner_id)?;
+                }
+            }
+            Ok(())
+        })
     }
 
     pub fn work(&self, id: &str) -> Result<Option<WorkItem>> {
@@ -2063,6 +2163,9 @@ impl Db {
         }
         if f.unassigned {
             sql.push_str(" AND assignee IS NULL");
+        }
+        if let Some(m) = f.milestone {
+            m.push("work_items", &mut sql, &mut args);
         }
         if let Some(before) = f.before {
             sql.push_str(" AND number < ?");
@@ -2158,7 +2261,8 @@ impl Db {
 
     // ── change flags ──
 
-    pub fn update_change_meta(&self, id: &str, title: Option<&str>, body: Option<&str>, draft: Option<bool>, labels: Option<&[String]>) -> Result<()> {
+    /// A change's title, body, draft and labels; `by` (a person's owner id) wrote them.
+    pub fn update_change_meta(&self, id: &str, title: Option<&str>, body: Option<&str>, draft: Option<bool>, labels: Option<&[String]>, by: Option<&str>) -> Result<()> {
         let labels = labels.map(|l| serde_json::to_string(l).unwrap_or_else(|_| "[]".into()));
         let t = now();
         self.write(|c| {
@@ -2167,9 +2271,9 @@ impl Db {
                 params![title, body, draft, labels, t, id],
             )?;
             // What it says it closes, as its words read now.
-            if title.is_some() || body.is_some() {
-                for (repo, title, body) in c.query("SELECT repo_id, title, body FROM changes WHERE id = ?", [id], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, String>(2)?)))? {
-                    crate::closes::sync(c, id, &repo, &title, &body)?;
+            if body.is_some() {
+                for (repo, body) in c.query("SELECT repo_id, body FROM changes WHERE id = ?", [id], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))? {
+                    crate::closes::sync(c, id, &repo, &body, by)?;
                 }
             }
             Ok(())

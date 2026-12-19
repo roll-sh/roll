@@ -1507,6 +1507,19 @@ pub struct Change {
     /// Who turned auto-land on, an owner id (whose landing it is).
     #[serde(skip)]
     pub auto_land_by: Option<String>,
+    /// How landing it lands it: `squash` (GitHub's "Squash and merge": one commit, its title and
+    /// number); none: its commits as they are, rebased onto the default branch.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub land_method: Option<String>,
+    /// The person who answers for it (GitHub's assignee): someone who reads its repo.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub assignee: Option<WorkPerson>,
+    /// `assignee` as stored: the person's owner (`own_…`).
+    #[serde(skip)]
+    pub assignee_id: Option<String>,
+    /// The repo's milestone it's in (`milestones.rs`).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub milestone: Option<MilestoneRef>,
     /// Its labels (a GitHub pull request's, or set with `PATCH`); roll previews reads
     /// `preview` and `no-preview`.
     #[serde(default)]
@@ -1611,6 +1624,9 @@ pub struct WorkItem {
     pub opened_by: Option<String>,
     /// The issue (its number, same repo) it was closed as a duplicate of.
     pub duplicate_of: Option<i64>,
+    /// The repo's milestone it's in (`milestones.rs`).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub milestone: Option<MilestoneRef>,
     /// How many of the issues it waits on aren't done or closed (a list's "blocked" mark).
     pub blocked: u32,
     /// `assignee` as stored: the person's owner (`own_…`).
@@ -1637,6 +1653,13 @@ pub struct LinkedChange {
     pub number: u64,
     pub title: String,
     pub state: String,
+}
+
+/// A milestone as an issue or a pull request names it: its number in the repo and its title.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct MilestoneRef {
+    pub number: i64,
+    pub title: String,
 }
 
 /// Who answers for an issue, or does it (`WorkItem.assignee`, `.delegate`): a person by their

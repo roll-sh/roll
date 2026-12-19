@@ -1,6 +1,7 @@
 import { render, screen, waitFor } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { describe, expect, it, vi } from "vitest";
+import { type TableView, viewToSearch } from "@/lib/apps-browse";
 import { askFor, DataTab } from "./data";
 
 const api = vi.hoisted(() => ({ templateTables: vi.fn(), templateQuery: vi.fn(), savedQueries: vi.fn(), templateColumns: vi.fn(), queryHistory: vi.fn(() => Promise.resolve([])) }));
@@ -28,6 +29,42 @@ describe("DataTab", () => {
     await userEvent.click(screen.getByRole("button", { name: "id" }));
     await waitFor(() => expect(api.templateQuery).toHaveBeenLastCalledWith("svc_1", "production", { browse: { table: "users", database: "app", sort: [{ column: "id" }], filters: [], offset: 0 } }, 100));
     expect(onView).toHaveBeenLastCalledWith({ db: "app", table: "users", sort: [{ column: "id" }], filters: [], page: 1 });
+  });
+
+  it("knows the table: a type under each header, the row estimate, and a foreign key's cell opening the row it references", async () => {
+    api.savedQueries.mockResolvedValue([]);
+    api.templateTables.mockResolvedValue({ template: "mysql", cut: false, tables: [{ database: "app", name: "orders", kind: "table", rows: 12400 }, { database: "crm", name: "people", kind: "table", rows: 9 }] });
+    api.templateColumns.mockResolvedValue({
+      template: "mysql",
+      columns: ["id", "user_id"],
+      fields: [
+        { name: "id", type: "int", nullable: false, primary_key: true },
+        { name: "user_id", type: "int", nullable: true, primary_key: false, references: { database: "crm", table: "people", column: "id" } },
+      ],
+      cut: false,
+    });
+    api.templateQuery.mockResolvedValue({ template: "mysql", columns: ["id", "user_id"], rows: [["1", "7"], ["2", null]], cut: "rows", limit: 100, took_ms: 4 });
+    const onView = vi.fn();
+    render(<DataTab service="svc_1" env="production" template="mysql" onView={onView} />);
+    await userEvent.click(await screen.findByRole("button", { name: /orders/ }));
+    expect(await screen.findByText(/rows 1–2 of ~12,400/)).toBeInTheDocument();
+    expect(screen.getAllByText("int")).toHaveLength(2);
+    await userEvent.click(await screen.findByRole("button", { name: "7" }));
+    const to: TableView = { db: "crm", table: "people", sort: [], filters: [{ column: "id", op: "eq", value: "7" }], page: 1 };
+    expect(onView).toHaveBeenLastCalledWith(to);
+    expect(viewToSearch(to)).toEqual({ table: "people", db: "crm", where: "id:eq:7" });
+    expect(screen.getAllByRole("cell")[3].querySelector("button")).toBeNull();
+  });
+
+  it("shows a foreign key into a table the reader can't open as text, not a link", async () => {
+    api.savedQueries.mockResolvedValue([]);
+    api.templateTables.mockResolvedValue({ template: "mysql", cut: false, tables: [{ database: "app", name: "orders", kind: "table", rows: 2 }] });
+    api.templateColumns.mockResolvedValue({ template: "mysql", columns: ["user_id"], fields: [{ name: "user_id", type: "int", nullable: false, primary_key: false, references: { database: "crm", table: "people", column: "id" } }], cut: false });
+    api.templateQuery.mockResolvedValue({ template: "mysql", columns: ["user_id"], rows: [["7"]], cut: null, limit: 100, took_ms: 4 });
+    render(<DataTab service="svc_1" env="production" template="mysql" onView={vi.fn()} />);
+    await userEvent.click(await screen.findByRole("button", { name: /orders/ }));
+    expect(await screen.findByTitle("in crm.people, which this view can't open")).toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: "7" })).toBeNull();
   });
 
   it("completes a table's name as it's typed, and its columns after it", async () => {

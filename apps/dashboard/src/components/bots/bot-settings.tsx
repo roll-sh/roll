@@ -619,8 +619,8 @@ function AccessChoices({ bot: b, settings, onSaved, refresh }: {
         <span className="min-w-0">
           <span className="block text-[13px] font-medium text-fg">Full access</span>
           <span className="mt-1 block wrap-anywhere text-[12.5px] leading-relaxed text-muted">
-            {b.personal ? "Follows your permissions on current and future repositories, including those in organizations that allow personal bots." : <>Covers all current and future repositories in {b.owner}, within each person’s permissions.</>}
-            {full && manage && repos.length > 0 && repos.length <= limit && " Turn it off to edit the current list."}
+            {b.personal ? "Everything its person can reach, now and later, including organizations that allow personal bots." : <>Covers all current and future repositories in {b.owner}, within each person’s permissions.</>}
+            {full && manage && <> On by default: turn it off only to limit @{b.handle} to chosen repositories.</>}
           </span>
         </span>
         <Switch checked={full} onChange={(on) => void changeMode(on)} disabled={s.busy || !manage} aria-label="Full access" />
@@ -885,6 +885,7 @@ const BOT_FIELD: Record<string, string> = {
   home: "where it runs",
   allow: "what it may do",
   fix_checks: "whether failed checks wake it",
+  github_signin: "whether it uses its owner's GitHub connection",
   budget: "its budget",
 };
 

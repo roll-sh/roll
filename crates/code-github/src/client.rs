@@ -197,6 +197,12 @@ impl GitHub {
             .await
     }
 
+    /// One installation of the App (`GET /app/installations/{id}`): its account and whether it's
+    /// suspended. 404 once it's uninstalled.
+    pub async fn installation(&self, installation: u64) -> Result<Installation> {
+        self.get(Who::App, &format!("/app/installations/{installation}")).await
+    }
+
     /// A token for `installation`, from the cache when it has more than 5 minutes left.
     pub async fn installation_token(&self, installation: u64) -> Result<InstallationToken> {
         if let Some(t) = self.auth.cached_token(installation, unix_now()) {

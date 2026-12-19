@@ -1994,6 +1994,7 @@ fn work_a_request_hands_to_another_task_carries_its_callers() {
         ("xpack/ccr.rs", "a message to the leader cluster"),
         ("xpack/entsearch/sync/mod.rs", "a connector's sync job, which runs as its owner (internal::as_principal)"),
         ("xpack/entsearch/sync/postgres.rs", "a connection's driver"),
+        ("xpack/entsearch/sync/roll_postgres.rs", "ending a sync's database login as the sync ends (roll Postgres' own SQL; nothing of the cluster read or changed)"),
         ("xpack/entsearch/sync/crawler/probe.rs", "parsing, off the reactor"),
         ("xpack/entsearch/sync/crawler/mod.rs", "parsing, off the reactor"),
         ("opensearch/alerting/tests.rs", "a test"),

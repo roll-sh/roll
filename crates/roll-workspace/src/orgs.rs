@@ -1351,6 +1351,21 @@ impl Workspace {
         self.db.read(|c| Ok::<_, Error>(c.query_row("SELECT member_machines FROM orgs WHERE code_owner = ?", [code_owner], |r| r.get::<_, i64>(0)).optional()?.map(|on| on != 0)))
     }
 
+    /// The roll code owners of the orgs the operator holds as roll's own: those named one of
+    /// `own_names` (roll's own names) and those the operator's token made (`operator`,
+    /// `token:…`). An org a person made, an admin or not, is never one. Read on every request.
+    pub fn operator_orgs(&self, own_names: &[&str]) -> Result<Vec<String>> {
+        let marks = vec!["?"; own_names.len()].join(",");
+        let names = if own_names.is_empty() { "0".to_string() } else { format!("name IN ({marks})") };
+        self.db.read(|c| {
+            Ok::<_, Error>(c.query(
+                &format!("SELECT code_owner FROM orgs WHERE code_owner IS NOT NULL AND ({names} OR created_by = 'operator' OR created_by LIKE 'token:%') ORDER BY code_owner"),
+                own_names,
+                |r| r.get(0),
+            )?)
+        })
+    }
+
     /// The org whose roll code owner is `code_owner` (the billing seam's answer for a repo).
     pub fn org_of_code_owner(&self, code_owner: &str) -> Result<Option<String>> {
         self.db.read(|c| Ok::<_, Error>(c.query_row("SELECT id FROM orgs WHERE code_owner = ?", [code_owner], |r| r.get(0)).optional()?))
@@ -1404,6 +1419,8 @@ impl Workspace {
                 c.execute("UPDATE resources SET owner = ? WHERE project_id = ?", [org.as_str(), project])?;
                 c.execute("UPDATE projects SET owner = ? WHERE id = ?", [org.as_str(), project])?;
                 record(c, now, "project.transfer", project, &actor, None, json!({ "from": from, "to": org }))?;
+                // The org's people reach it now: the live feed tells them.
+                crate::events::emit(c, project, now, crate::events::Kind::ProjectUpdated, project, &actor.id, json!({ "owner": org }))?;
             }
             let mut p = load(c, project)?;
             if let Some(u) = &user {
@@ -1464,9 +1481,17 @@ impl Workspace {
                 params![project, user, user, now],
             )?;
             record(c, now, "project.transfer", project, &actor, None, json!({ "from": org, "to": user }))?;
+            crate::events::emit(c, project, now, crate::events::Kind::ProjectUpdated, project, &actor.id, json!({ "owner": user }))?;
             for m in &members {
                 record(c, now, "org.lost", &org, &actor, Some(m), json!({ "projects": [project] }))?;
                 crate::shortcuts::forget_project(c, m, project)?;
+                // Out of their reach unless they hold a role on it themselves: the live feed tells
+                // them (docs/workspace.md, "The live feed").
+                let keeps = c.query_row(&format!("SELECT 1 WHERE {}", crate::groups::REACHES), [project, m.as_str()], |r| r.get::<_, i64>(0)).optional()?.is_some();
+                if !keeps {
+                    let data = json!({ "user": m, "handle": m, "role": null, "environments": null, "reason": "org_transfer" });
+                    crate::events::emit(c, project, now, crate::events::Kind::MemberRemoved, m, &actor.id, data)?;
+                }
             }
             let mut p = load(c, project)?;
             p.role = crate::groups::effective_role(c, project, &user)?;

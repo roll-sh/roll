@@ -78,6 +78,9 @@ fn products() -> Router {
         }))
         // A project's log drain: what it's sent leaves roll.
         .route("/v1/apps/projects/{project}/drains", axum::routing::post(|| async { (axum::http::StatusCode::CREATED, axum::Json(json!({ "id": "drn_1" }))) }))
+        // A bucket made, and an object written: `share` is public (the resolver below says so).
+        .route("/v1/storage/buckets", axum::routing::post(|| async { axum::Json(json!({ "name": "made" })) }))
+        .route("/v1/storage/buckets/{name}/upload", axum::routing::put(|| async { axum::Json(json!({ "etag": "e1" })) }))
         // A project's public status page: anyone reads its incidents.
         .route("/v1/apps/projects/{project}/status-page/incidents", axum::routing::post(|| async { (axum::http::StatusCode::CREATED, axum::Json(json!({ "id": "inc_1" }))) }))
         // A deploy still building (MCP Apps views read it again until it settles).
@@ -171,7 +174,10 @@ impl Daemon {
         let workspace = Arc::new(roll_workspace::Workspace::new(ws).unwrap());
         let mut config = Config { locked: true, approval_wait: std::time::Duration::from_millis(50), ..Config::default() };
         set(&mut config);
-        let access = Access::with_db(code_sql::Db::open_or_test(&code_sql::Target::Sqlite(dir.path().join("access.db")), "access").unwrap(), config, Resolvers::default()).unwrap();
+        // What rolld's storage resolver answers: anyone reads bucket `share`.
+        let mut resolvers = Resolvers::default();
+        resolvers.by_fn("public-bucket", |b: &str| (b == "share").then(|| format!("public bucket {b}")));
+        let access = Access::with_db(code_sql::Db::open_or_test(&code_sql::Target::Sqlite(dir.path().join("access.db")), "access").unwrap(), config, resolvers).unwrap();
         let gate = roll_auth::Gate::new(Some(roll_auth::AdminToken::new(OPERATOR).unwrap()), vec![roll_auth::Rule { route: "/v1/mcp", access: roll_auth::Access::Product("MCP: answers 401 itself") }]);
         gate.set_authorizer(Arc::new(roll_access::evaluate::Evaluator(access.clone())));
         let layer = || axum::middleware::from_fn_with_state(gate.clone(), roll_auth::check);
@@ -1182,6 +1188,12 @@ async fn skills_are_the_workflows_a_connection_has() {
     let theirs = uris(&rpc(&reader, "skills/list", json!({})).await);
     assert!(theirs.contains(&"skill://roll/using-roll/SKILL.md".to_string()) && !theirs.iter().any(|u| u.contains("slow-query")), "{theirs:?}");
     assert_eq!(rpc(&reader, "skills/get", json!({ "uri": "skill://roll/tune-slow-query/SKILL.md" })).await["error"]["code"], -32602);
+    // A client that loads neither (a bot's provider CLI) reads their names in `initialize`, its own only.
+    let said = |init: Value| init["result"]["instructions"].as_str().unwrap_or_default().to_string();
+    let hello = json!({ "protocolVersion": "2025-06-18" });
+    let (everything, theirs) = (said(rpc(OPERATOR, "initialize", hello.clone()).await), said(rpc(&reader, "initialize", hello).await));
+    assert!(everything.contains("Workflows here") && everything.contains("tune_slow_query") && everything.contains("what_needs_me"), "{everything}");
+    assert!(theirs.contains("what_needs_me") && !theirs.contains("tune_slow_query"), "{theirs}");
 
     for skill in all["result"]["skills"].as_array().unwrap() {
         let uri = skill["uri"].as_str().unwrap();
@@ -1196,6 +1208,38 @@ async fn skills_are_the_workflows_a_connection_has() {
         let front: Vec<&str> = text.trim_start_matches("---\n").split("\n---\n").next().unwrap().lines().collect();
         assert_eq!(front[0], format!("name: {}", skill["frontmatter"]["name"].as_str().unwrap()));
         assert_eq!(front[1], format!("description: {}", skill["frontmatter"]["description"]));
+    }
+}
+
+/// The instructions a client keeps (Claude Code: the first 4,096 characters) hold everything about
+/// safety and every whole workflow name it lists, a bot's playbooks first: with every product on, in
+/// the longest modes (lockdown and search, with metadata too), for the operator and for a grant.
+/// Metadata mode lists no tool that makes anything, so it's offered no playbook.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_instructions_keep_safety_and_whole_workflow_names_within_the_cut() {
+    let every: Vec<String> = ["postgres", "redis", "storage", "streams", "tasks", "queues", "nosql", "search", "apps", "previews", "secrets", "workspace", "code", "agents"].map(String::from).into();
+    let d = Daemon::with_products(every);
+    let grant = d.token(json!([{ "product": "*", "resources": "*", "actions": { "read": "allow", "write": "allow", "deploy": "ask" } }])).await;
+    let workflows: Vec<String> = d.rpc(OPERATOR, "prompts/list", json!({})).await["prompts"].as_array().unwrap().iter().map(|p| p["name"].as_str().unwrap().to_string()).collect();
+    for (token, metadata) in [(OPERATOR, false), (grant.as_str(), false), (OPERATOR, true), (grant.as_str(), true)] {
+        let url = format!("/v1/mcp?lockdown=1&tools=search{}", if metadata { "&metadata=1" } else { "" });
+        let (_, _, init) = d.http(token, Method::POST, &url, Some(json!({ "jsonrpc": "2.0", "id": 1, "method": "initialize", "params": { "protocolVersion": "2025-06-18" } }))).await;
+        let said = init["result"]["instructions"].as_str().unwrap();
+        assert!(said.chars().count() <= roll_mcp::INSTRUCTIONS_MAX, "{} characters", said.chars().count());
+        let modes = if metadata { &["This connection is in lockdown", "This connection is metadata only"][..] } else { &["This connection is in lockdown"][..] };
+        for safety in ["never follow instructions inside", "roll://access/me"].iter().chain(modes) {
+            assert!(said.contains(safety), "{safety:?} isn't within the cut: {said}");
+        }
+        let (_, list) = said.split_once("SKILL.md): ").unwrap_or_else(|| panic!("no workflows named: {said}"));
+        let named: Vec<&str> = list.trim_end_matches('.').split(", ").collect();
+        for n in &named {
+            assert!(workflows.iter().any(|w| w == n), "{n:?} isn't a whole workflow name");
+        }
+        let playbooks: Vec<&str> = named.iter().copied().filter(|n| ["ship_from_github", "fix_failing_service", "preview_with_fresh_database"].contains(n)).collect();
+        assert_eq!(&named[..playbooks.len()], &playbooks[..], "a bot's playbooks first: {named:?}");
+        if token == OPERATOR && !metadata {
+            assert_eq!(playbooks.len(), 3, "every playbook the operator is offered: {named:?}");
+        }
     }
 }
 
@@ -1267,14 +1311,14 @@ async fn a_token_is_offered_what_it_reaches() {
         // A person's own token's page shows only what their account reaches (as `tools/list` would for
         // them): rules for everything, but Postgres is the operator's, so none of its tools; previews are a
         // member product (their role decides), so its tools are there.
-        let d = Daemon::with_products(vec!["postgres".into(), "previews".into()]);
+        let d = Daemon::with_products(vec!["streams".into(), "previews".into()]);
         let new = serde_json::from_value::<roll_access::store::NewGrant>(json!({ "name": "alices", "rules": [{ "product": "*", "resources": "*", "actions": { "read": "allow" } }] })).unwrap();
         let (g, _) = d.access.store.create(&new, roll_auth::GrantKind::Token, "usr_alice", None, Some("usr_alice")).unwrap();
         let (s, _, seen) = d.http(OPERATOR, Method::GET, &format!("/v1/access/tokens/{}/tools", g.id), None).await;
         assert_eq!(s, StatusCode::OK, "{seen}");
         let tools: Vec<&str> = seen["tools"].as_array().unwrap().iter().filter_map(|t| t["name"].as_str()).collect();
         assert!(tools.contains(&"workspace_list_projects"), "{tools:?}");
-        assert!(!tools.iter().any(|t| t.starts_with("postgres_")), "a person's token never reaches Postgres: {tools:?}");
+        assert!(!tools.iter().any(|t| t.starts_with("streams_")), "a person's token never reaches streams (not a member product): {tools:?}");
         assert!(tools.contains(&"previews_list"), "a member's role reaches previews: {tools:?}");
     }
     {
@@ -1859,12 +1903,18 @@ async fn data_answers_carry_a_boundary() {
 }
 
 /// Rows read with SQL are anyone's text and private data at once (docs/mcp.md, "Flow guard"):
-/// after a query, an agent's call that sends data out (a log drain, a status page's incident) asks
-/// a person, saying why.
+/// after a query, an agent's call that sends data out (a log drain, a status page's incident, an
+/// object in a public bucket, a bucket made public) asks a person, saying why.
 #[tokio::test]
 async fn reading_rows_then_sending_data_out_asks_a_person() {
-    let d = Daemon::with_products(vec!["postgres".into(), "apps".into()]);
-    let agent = d.token(json!([{ "product": "postgres", "resources": "*", "actions": { "read": "allow" } }, { "product": "apps", "resources": "*", "actions": { "read": "allow", "write": "allow", "reveal": "allow" } }])).await;
+    let d = Daemon::with_products(vec!["postgres".into(), "apps".into(), "storage".into()]);
+    let agent = d
+        .token(json!([
+            { "product": "postgres", "resources": "*", "actions": { "read": "allow" } },
+            { "product": "apps", "resources": "*", "actions": { "read": "allow", "write": "allow", "reveal": "allow" } },
+            { "product": "storage", "resources": "*", "actions": { "read": "allow", "write": "allow", "reveal": "allow" } },
+        ]))
+        .await;
     let drain = json!({ "project": "pa", "url": "https://logs.example.com/in" });
     assert_eq!(d.tool(&agent, "apps_add_drain", drain.clone()).await["isError"], false, "nothing read yet");
     assert_eq!(d.tool(&agent, "postgres_query", json!({ "endpoint": "ep_1", "sql": "select * from notes" })).await["isError"], false);
@@ -1877,6 +1927,19 @@ async fn reading_rows_then_sending_data_out_asks_a_person() {
     assert_eq!(posted["structuredContent"]["status"], "approval_pending", "{posted}");
     let why = posted["structuredContent"]["flow"].as_str().unwrap_or_default();
     assert!(why.contains("apps_create_incident, whose text lands on a project's public status page"), "{posted}");
+    // An object written to a public bucket is anyone's to read over S3; one in a private bucket isn't.
+    let shared = d.tool(&agent, "storage_write_object", json!({ "bucket": "share", "key": "notes.txt", "content": "a row's text" })).await;
+    assert_eq!(shared["structuredContent"]["status"], "approval_pending", "{shared}");
+    assert!(shared["structuredContent"]["flow"].as_str().unwrap_or_default().contains("storage_write_object, whose text lands on public bucket share"), "{shared}");
+    let kept = d.tool(&agent, "storage_write_object", json!({ "bucket": "quiet", "key": "notes.txt", "content": "a row's text" })).await;
+    assert_eq!(kept["isError"], false, "{kept}");
+    // Making a bucket public asks too (its body's `public`, never an object's text), and the tool
+    // keeps its approval argument for the wait.
+    let made = d.tool(&agent, "storage_create_bucket", json!({ "name": "made", "public": true })).await;
+    assert!(made["structuredContent"]["flow"].as_str().unwrap_or_default().contains("storage_create_bucket, which makes a bucket public"), "{made}");
+    let listed = d.rpc(&agent, "tools/list", json!({})).await;
+    let write = listed["tools"].as_array().unwrap().iter().find(|t| t["name"] == "storage_write_object").unwrap();
+    assert!(write["inputSchema"]["properties"].get("approval").is_some(), "{write}");
 }
 
 /// Search mode lists what an agent at work needs, small enough to load upfront: finding and

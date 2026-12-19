@@ -44,7 +44,7 @@ pub(crate) const PAGE_RETAKE: &str = "page_retake";
 
 /// When a preview goes, and how long before that it says so: unused since `last_active_at` for
 /// `ttl_hours`, or at `expires_at`, whichever is first, and never before its keep.
-fn goes(last_active_at: i64, expires_at: Option<i64>, kept_until: Option<i64>, ttl_hours: u32) -> (i64, i64) {
+pub(crate) fn goes(last_active_at: i64, expires_at: Option<i64>, kept_until: Option<i64>, ttl_hours: u32) -> (i64, i64) {
     let ttl_ms = ttl_hours as i64 * 3_600_000;
     // It goes once it's past both its keep and its first deadline (the TTL, or a fixed expiry).
     let deadline = expires_at.map_or(last_active_at + ttl_ms, |e| e.min(last_active_at + ttl_ms));
@@ -332,6 +332,13 @@ pub struct Engine {
     /// Who may name another environment's keys in the project's rules (rolld: roll secrets);
     /// unset, a rule's reference to one is refused.
     pub reveal: std::sync::OnceLock<Arc<dyn crate::ports::Reveal>>,
+    /// Neon's API (rolld: Neon's own, or the operator's `ROLL_PREVIEWS_NEON_URL`), for projects
+    /// whose rules take their database from Neon (`settings::Database`); unset, such a branch fails
+    /// saying so.
+    pub neon: std::sync::OnceLock<crate::neon::Api>,
+    /// What rolld's gate would decide for a grant's own request to roll code (rolld: roll-access);
+    /// unset, no grant writes roll code through previews.
+    pub gate: std::sync::OnceLock<Arc<dyn crate::ports::Gate>>,
     /// Open shells in previews' services (`shell.rs`), by id.
     shells: Mutex<HashMap<String, Arc<shell::ShellSession>>>,
     /// Each running service's follower to the drains (`drains.rs`), by preview and service.
@@ -464,12 +471,13 @@ impl Engine {
         leader: Box<dyn Fn() -> bool + Send + Sync>,
     ) -> Arc<Engine> {
         let (shooting, browsing) = (cfg.screenshot_slots.unwrap_or_else(screenshot_slots), cfg.browser_tasks.unwrap_or_else(browser_task_slots));
-        let engine = Arc::new(Engine {
+        let engine = Arc::new_cyclic(|me: &std::sync::Weak<Engine>| Engine {
             cfg,
             store,
             workspace,
             source,
-            branchers: branchers.into_iter().map(|b| (b.kind(), b)).collect(),
+            // An outside provider's branches are the engine's own: their key is read per preview.
+            branchers: branchers.into_iter().chain([Arc::new(crate::neon::Branches::new(me.clone())) as Arc<dyn Brancher>]).map(|b| (b.kind(), b)).collect(),
             apps,
             secrets,
             leader,
@@ -539,6 +547,8 @@ impl Engine {
             kept_from: Mutex::new(HashMap::new()),
             views_unreached: Mutex::new(HashMap::new()),
             reveal: std::sync::OnceLock::new(),
+            neon: std::sync::OnceLock::new(),
+            gate: std::sync::OnceLock::new(),
             forwards: Mutex::new(HashMap::new()),
             forwards_said: Mutex::new(HashMap::new()),
             forwards_end: Mutex::new(HashMap::new()),
@@ -1528,8 +1538,10 @@ mod converge;
 mod discover;
 mod drains;
 mod env;
+pub(crate) use env::shared_build_env;
 mod kept;
 pub mod flows;
+mod lasting;
 mod main_on_change;
 mod masks;
 mod page_review;
@@ -1541,7 +1553,7 @@ pub use seeds::{SeedBaseCheck, SeedBaseRepo, SeedBaseStop};
 pub mod shell;
 pub mod traces;
 pub use masks::ErrorMasks;
-pub use requests::{NoteRecording, NotesFilter, error_span};
+pub use requests::{CodeWrite, NoteRecording, NotesFilter, error_span};
 mod requests;
 mod sessions;
 mod sign_off;

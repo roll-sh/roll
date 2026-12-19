@@ -139,6 +139,8 @@ pub(crate) struct Ask<'a> {
     pub rights: &'a BotCaller,
     /// How many agents the turn may run at once on its home (0: none, and no `agents` server).
     pub agents: i64,
+    /// roll's platform for the turn (`platform` server, §5.14), when it has it.
+    pub platform: Option<&'a super::platform::Plan>,
     /// A chat's person (their name): the turn is part of their one ongoing chat with the bot.
     pub chat_with: Option<&'a str>,
     /// A chat's last exchanges, when its conversation couldn't go on and this turn starts a new
@@ -515,6 +517,18 @@ pub(crate) async fn build(code: &Code, a: &Ask<'_>) -> Result<(String, Value, Op
             n = a.agents,
         ));
     }
+    if let Some(plan) = a.platform {
+        parts.push(super::platform::prompt_block(plan));
+    }
+    // What's this turn's person's, last, after the repo's files and the bot's own (§4.5, §7.9):
+    // where new things go, and in their own chat their preferences (the count, never the text, in
+    // what the turn loaded).
+    if let Some(place) = super::place::prompt_part(code, a.bot, a.turn) {
+        parts.push(place);
+    }
+    let (profile, preferences) = super::profile::prompt_part(code, a.rights, a.owner)?;
+    loaded["preferences"] = json!(preferences);
+    parts.extend(profile);
     parts.push(format!(
         "## When you're done\n\nCall the `report` tool of the `roll` MCP server exactly once, last, with owner \"{owner}\", bot \"{handle}\", session \"{session}\" and \
          {{\"status\": \"done\" | \"failed\" | \"needs_input\", \"summary\": what you did or what you need (markdown, for the people on the thread), \
@@ -523,7 +537,6 @@ pub(crate) async fn build(code: &Code, a: &Ask<'_>) -> Result<(String, Value, Op
         handle = a.bot.handle,
         session = a.session,
     ));
-    let _ = a.turn;
     let message = a.message_untrusted.then(|| format!("{asker}'s message"));
     Ok((parts.join("\n\n"), loaded, started.or(subject).or(comment).or(message).or(noted)))
 }

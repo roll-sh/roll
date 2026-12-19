@@ -237,12 +237,93 @@ pub trait Runner: Send + Sync {
     async fn drop_repo(&self, _repo: &str) {}
 }
 
-/// Whether the grant rolld's gate put on a request (and a person's session grant beside it) may
-/// read a repo, as roll-access decides it, the repo's workspace projects resolved: a request that
-/// reads many repos at once (`GET /v1/code/search`) keeps only those before it cuts to a page, so
-/// the gate's filter afterwards never empties a page that had answers.
+/// Which repos the grant rolld's gate put on a request may read, as the gate's filter of a list's
+/// items decides it (roll-access: the grant's rules and the policy's guardrails, the repo's
+/// workspace projects resolved): a request that reads many repos at once (`GET /v1/code/search`)
+/// keeps only those before it cuts to a page, so the gate's filter afterwards never empties a page
+/// that had answers. roll code isn't a member product, so a person's token is never held within
+/// their session here: its rules decide, and roll code asks the person (the caller) itself.
+/// A request's per-repo read check ([`GrantReach::reader`]), asked by a repo's full name.
+pub type RepoCheck = Box<dyn Fn(&str) -> bool + Send + Sync>;
+
 pub trait GrantReach: Send + Sync {
-    fn reads(&self, ext: &axum::http::Extensions, repo: &str) -> bool;
+    /// The request's decision, made once (the policy read once), asked per repo by its full name.
+    /// `None`: the request has no grant (the operator, a person's session), so every repo the
+    /// caller reaches counts.
+    fn reader(&self, ext: &axum::http::Extensions) -> Option<RepoCheck>;
+}
+
+/// A flow guard mark: when it was set (unix ms) and by what; `None`: not live.
+pub type Marked = Option<(i64, String)>;
+
+/// What a turn's grant is made of ([`Platform::mint`]).
+pub struct TurnGrant<'a> {
+    pub name: &'a str,
+    /// Its rules: a scope's JSON.
+    pub rules: &'a serde_json::Value,
+    /// When it ends (unix ms).
+    pub until: i64,
+    /// The person's own (`usr_…`); `None`: the operator's.
+    pub user: Option<&'a str>,
+    pub bot: &'a str,
+    /// Someone waits on the turn (an unattended one's asks can wait longer).
+    pub attended: bool,
+    /// The workspace namespace of the turn's space (its changes elsewhere ask), empty while it has
+    /// no place, `None` for no limit.
+    pub space: Option<&'a str>,
+    /// The grant that asked the turn (a person's `rlt_`/`rlo_` token or connection), which the
+    /// turn's grant is never wider than; `None`: asked in person or by the operator.
+    pub within: Option<&'a str>,
+}
+
+/// roll's platform for a bot's turn (docs/code/bots.md §5.14): roll-access's grants, the
+/// deployment's products and the workspace, as rolld plugs them in ([`crate::Code::set_platform`]).
+/// Without it, a bot's turn has roll code's MCP server alone.
+#[async_trait]
+pub trait Platform: Send + Sync {
+    /// The products a bot's grant may name that this deployment serves (`roll_auth::scope`'s
+    /// names), sorted.
+    fn products(&self) -> Vec<String>;
+    /// The roll account (`usr_…`) of a person's roll code owner (`own_…`); `None`: none.
+    fn account_of(&self, owner_id: &str) -> Option<String>;
+    /// The roll code owner (`own_…`) of a roll account (`usr_…`); `None`: none.
+    fn owner_of(&self, account: &str) -> Option<String>;
+    /// A turn's grant (roll-access's `Access::mint_turn`): its id and secret.
+    async fn mint(&self, grant: TurnGrant<'_>) -> Result<(String, String), String>;
+    /// The workspace namespace of a roll code owner: a person's `usr_…`, an org's `org_…`.
+    fn namespace_of(&self, owner_id: &str) -> Option<String>;
+    /// The roll code owner of a workspace namespace.
+    fn owner_of_namespace(&self, namespace: &str) -> Option<String>;
+    /// The turn ended: its secret goes, and the grant with it unless a person's approval of it
+    /// waits. `Err`: it couldn't be done now (tried again by the sweep).
+    fn retire(&self, grant: &str) -> Result<(), String>;
+    /// Whether something uses a resource a turn made (a service links it, a project holds
+    /// resources): then its receipt has no Undo. `true` when it can't be told.
+    fn in_use(&self, product: &str, kind: &str, id: &str, name: Option<&str>) -> bool;
+    /// Whether `DELETE path` is `product`'s delete of one resource, as roll's permission catalogue
+    /// classifies it (a receipt's Undo).
+    fn deletes(&self, product: &str, path: &str) -> bool;
+    /// A later turn's grant takes over earlier turns' approvals still waiting or just approved.
+    fn rebind(&self, from: &[String], to: &str) -> Result<usize, String>;
+    /// Its rules now (a scope's JSON): a turn that read outside text loses `reveal`.
+    fn set_rules(&self, grant: &str, rules: &serde_json::Value) -> Result<(), String>;
+    /// The flow guard's marks on the grant: `untrusted` and `private`, each by what.
+    fn mark(&self, grant: &str, untrusted: Option<&str>, private: Option<&str>);
+    /// Its live marks (`untrusted`, `private`).
+    fn marks(&self, grant: &str) -> (Marked, Marked);
+    /// Decide approval `id` as the person `by` (`usr_…`, or `operator`). The approval as roll-access
+    /// answers it, or (status, code, message).
+    fn decide(&self, id: &str, approve: bool, by: &str) -> Result<serde_json::Value, (u16, String, String)>;
+    /// An approval as it is now.
+    fn approval(&self, id: &str) -> Option<serde_json::Value>;
+    /// The workspace project a turn's new resources go in when the bot names none (the
+    /// `X-Roll-Project` of its platform MCP server): its repo's project (`repo`: id and full name),
+    /// for `person` (`usr_…`). `None`: none.
+    fn home_project(&self, repo: Option<(&str, &str)>, person: Option<&str>) -> Option<String>;
+    /// A workspace project's name, for a receipt and the prompt.
+    fn project_name(&self, id: &str) -> Option<String>;
+    /// A workspace project's namespace (`usr_…`, `org_…`).
+    fn project_owner(&self, id: &str) -> Option<String>;
 }
 
 /// The deployment's MCP policy (docs/permissions.md, "MCP policy"; docs/mcp.md, "Flow guard") as
@@ -556,4 +637,17 @@ pub struct StoredCredential {
     pub change: Option<i64>,
     /// The change request opened instead (where the folder needs approval).
     pub request: Option<String>,
+}
+
+/// A person's profile secrets in roll secrets (docs/code/bots.md §7.9): the project they're kept
+/// in, the person's own, and whether a key is there. roll code never reads or writes a value.
+#[async_trait]
+pub trait ProfileSecrets: Send + Sync {
+    /// The roll secrets project of the person's (`own_…`) profile, with its environment
+    /// `environment`: `known` (the one kept for them, by id) while it's still theirs alone; a new
+    /// one in their own namespace when there's none or it's gone. [`Refused`] when `known` has
+    /// another member or owner: it's never written into, and never replaced unasked.
+    async fn ensure_project(&self, person: &str, known: Option<&str>, environment: &str) -> anyhow::Result<String>;
+    /// Whether `key` is set in `environment` of `project`.
+    async fn has_key(&self, project: &str, environment: &str, key: &str) -> anyhow::Result<bool>;
 }

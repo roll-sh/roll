@@ -1,6 +1,8 @@
 //! Images in comments (GitHub's paste, drop or pick into a comment box): a repo's own pictures,
 //! uploaded by anyone who may comment on it and read by anyone who reads it. Each is one object
-//! under the repo's prefix, never rewritten, and goes with the repo. Only pictures a browser shows
+//! under the repo's prefix, never rewritten, and goes with the repo. A picture counts against the
+//! repo once something written there links it; one nothing links a day after it went up is swept
+//! ([`Code::sweep_attachments`]), so a stranger's uploads can't fill a public repo. Only pictures a browser shows
 //! safely: PNG, JPEG, GIF and WebP, told by their bytes (never by what the client says; no SVG,
 //! which can carry script).
 
@@ -33,6 +35,8 @@ CREATE TABLE IF NOT EXISTS attachments (
 CREATE INDEX IF NOT EXISTS attachments_repo ON attachments (repo_id);
 CREATE INDEX IF NOT EXISTS attachments_by ON attachments (by_id, created_ms);
 "#;
+// `linked` (db.rs's migrations): 1 once a comment, a review, a description or release notes in the
+// repo links it (what counts against the repo); 0 until the sweep finds it linked, or drops it.
 
 /// The largest picture (GitHub's is 10 MB).
 pub const MAX_IMAGE: usize = 10 << 20;
@@ -40,8 +44,21 @@ pub const MAX_IMAGE: usize = 10 << 20;
 pub const MAX_DAY_BYTES: i64 = 200 << 20;
 /// How many pictures one person (or bot) uploads in a day: small ones too add up to rows.
 pub const MAX_DAY_COUNT: i64 = 300;
-/// What one repo holds, every picture together.
+/// What one repo holds, every picture something links together.
 pub const MAX_REPO_BYTES: i64 = 2 << 30;
+/// What someone who can't write a repo uploads there in a day (a reader of a public repo).
+pub const MAX_OUTSIDE_DAY_BYTES: i64 = 20 << 20;
+/// How many pictures someone who can't write a repo uploads there in a day.
+pub const MAX_OUTSIDE_DAY_COUNT: i64 = 20;
+/// What someone who doesn't write a repo holds there in pictures, linked or not, everyone together:
+/// strangers never fill [`MAX_REPO_BYTES`].
+pub const MAX_OUTSIDE_REPO_BYTES: i64 = 256 << 20;
+/// How long a picture nothing links is kept (a comment drafted over days keeps its picture).
+pub const KEEP_UNLINKED_MS: i64 = 7 * DAY_MS;
+/// How often the sweep looks for pictures nothing links.
+const SWEEP_EVERY: std::time::Duration = std::time::Duration::from_secs(3600);
+/// Most pictures one sweep looks at.
+const SWEEP_MAX: i64 = 500;
 const MAX_NAME: usize = 200;
 const DAY_MS: i64 = 86_400_000;
 
@@ -84,6 +101,7 @@ struct Named {
 async fn upload(State(code): S, caller: Caller, Path((owner, repo)): Path<(String, String)>, Query(q): Query<Named>, body: axum::body::Body) -> Result<(StatusCode, Json<Value>)> {
     let r = code.readable(&caller, &owner, &repo)?;
     let by = uploader(&code, &caller, &r)?;
+    let outside = !Code::writes(&caller, &r);
     let name: String = q.name.as_deref().unwrap_or("").trim().chars().filter(|c| !c.is_control()).take(MAX_NAME).collect();
     let name = if name.is_empty() { "image".to_string() } else { name };
     // Read whole, at most one byte past the limit: pictures are small, and nothing is stored
@@ -103,7 +121,7 @@ async fn upload(State(code): S, caller: Caller, Path((owner, repo)): Path<(Strin
     code.objects.put(&key, bytes).await.map_err(Error::Internal)?;
     // The quotas and the row in one write: two uploads at once can't both take the last room.
     let kept = code.db.sql().write(|c| {
-        let held: i64 = c.query_row("SELECT COALESCE(SUM(size), 0) FROM attachments WHERE repo_id = ?", params![r.id], |x| x.get(0))?;
+        let held: i64 = c.query_row("SELECT COALESCE(SUM(size), 0) FROM attachments WHERE repo_id = ? AND linked = 1", params![r.id], |x| x.get(0))?;
         if held + size > MAX_REPO_BYTES {
             return Err(Error::Coded(413, "repo_attachments_full", format!("a repo's pictures are at most {} GiB together", MAX_REPO_BYTES >> 30)));
         }
@@ -112,9 +130,27 @@ async fn upload(State(code): S, caller: Caller, Path((owner, repo)): Path<(Strin
         if count >= MAX_DAY_COUNT || today + size > MAX_DAY_BYTES {
             return Err(Error::Coded(413, "attachments_quota", format!("one uploads at most {MAX_DAY_COUNT} pictures, {} MiB, a day", MAX_DAY_BYTES >> 20)));
         }
+        if outside {
+            let (count, today): (i64, i64) = c.query_row(
+                "SELECT COUNT(*), COALESCE(SUM(size), 0) FROM attachments WHERE by_id = ? AND repo_id = ? AND created_ms > ?",
+                params![by, r.id, now - DAY_MS],
+                |x| Ok((x.get(0)?, x.get(1)?)),
+            )?;
+            let outsiders: i64 = c.query_row("SELECT COALESCE(SUM(size), 0) FROM attachments WHERE repo_id = ? AND outside = 1", params![r.id], |x| x.get(0))?;
+            if outsiders + size > MAX_OUTSIDE_REPO_BYTES {
+                return Err(Error::Coded(413, "repo_attachments_full", format!("pictures from people who don't write {} are at most {} MiB there together", r.full_name(), MAX_OUTSIDE_REPO_BYTES >> 20)));
+            }
+            if count >= MAX_OUTSIDE_DAY_COUNT || today + size > MAX_OUTSIDE_DAY_BYTES {
+                return Err(Error::Coded(
+                    413,
+                    "attachments_quota",
+                    format!("someone who doesn't write {} uploads at most {MAX_OUTSIDE_DAY_COUNT} pictures, {} MiB, a day there", r.full_name(), MAX_OUTSIDE_DAY_BYTES >> 20),
+                ));
+            }
+        }
         c.execute(
-            "INSERT INTO attachments (id, repo_id, by_id, name, content_type, size, sha256, created_ms) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
-            params![id, r.id, by, name, content_type, size, sha256, now],
+            "INSERT INTO attachments (id, repo_id, by_id, name, content_type, size, sha256, created_ms, linked, outside) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 0, ?)",
+            params![id, r.id, by, name, content_type, size, sha256, now, outside as i64],
         )?;
         Ok(())
     });
@@ -174,12 +210,25 @@ async fn download(State(code): S, caller: Caller, Path((owner, repo, id)): Path<
 }
 
 /// Whoever may comment on `r` may upload there: a person, or a bot that reads it (as a comment's
-/// author). Nobody signed in is a 401; the operator, an org's token or an app is nobody to post a
-/// picture as (`not_a_person`, as rolld's gate answers first).
-/// Who it counts against: the person, or the bot itself (`bot:<id>`, an org's too).
+/// author) in a turn that works in `r` (403 `bot_picture_elsewhere` otherwise). Nobody signed in is
+/// a 401; the operator, an org's token or an app is nobody to post a picture as (`not_a_person`, as
+/// rolld's gate answers first). Who it counts against: the person, or the bot itself (`bot:<id>`,
+/// an org's too).
 fn uploader(code: &Code, caller: &Caller, r: &crate::model::RepoRow) -> Result<String> {
     code.check_comment(caller, r)?;
     if let Some(b) = caller.bot() {
+        let at: Option<String> = match &b.turn {
+            Some(t) => code
+                .db
+                .sql()
+                .query_row("SELECT s.repo_id FROM bot_turns t JOIN bot_sessions s ON s.id = t.session_id WHERE t.id = ?", [t.as_str()], |x| x.get(0))
+                .optional()?
+                .flatten(),
+            None => None,
+        };
+        if at.as_deref() != Some(r.id.as_str()) {
+            return Err(Error::Coded(403, "bot_picture_elsewhere", "A bot posts pictures only in the repo its turn works in.".into()));
+        }
         return Ok(format!("bot:{}", b.bot.id));
     }
     match caller {
@@ -204,6 +253,72 @@ async fn remove(State(code): S, caller: Caller, Path((owner, repo, id)): Path<(S
         tracing::warn!(picture = %id, error = %e, "removing a picture's bytes");
     }
     Ok(StatusCode::NO_CONTENT)
+}
+
+/// Start the sweep of pictures nothing links, on one node at a time. Needs a Tokio runtime.
+pub(crate) fn start(code: &Arc<Code>) {
+    if tokio::runtime::Handle::try_current().is_err() {
+        return;
+    }
+    let weak = Arc::downgrade(code);
+    tokio::spawn(async move {
+        loop {
+            tokio::time::sleep(SWEEP_EVERY).await;
+            let Some(code) = weak.upgrade() else { return };
+            if code.singleton("attachments-sweep")
+                && let Err(e) = code.sweep_attachments(code_store::now_ms() - KEEP_UNLINKED_MS).await
+            {
+                tracing::warn!(error = %e, "sweeping pictures nothing links");
+            }
+        }
+    });
+}
+
+/// Where a repo's text links a picture: comments, review comments and reviews, descriptions,
+/// release notes and milestones (`%` around its address; an id is `att_` and letters and digits:
+/// its `_` matches itself among the others).
+const LINKS: [&str; 7] = [
+    "SELECT 1 FROM milestones WHERE repo_id = ? AND description LIKE ? LIMIT 1",
+    "SELECT 1 FROM comments WHERE repo_id = ? AND body LIKE ? LIMIT 1",
+    "SELECT 1 FROM review_comments WHERE repo_id = ? AND body LIKE ? LIMIT 1",
+    "SELECT 1 FROM reviews WHERE repo_id = ? AND body LIKE ? LIMIT 1",
+    "SELECT 1 FROM changes WHERE repo_id = ? AND body LIKE ? LIMIT 1",
+    "SELECT 1 FROM work_items WHERE repo_id = ? AND body LIKE ? LIMIT 1",
+    "SELECT 1 FROM releases WHERE repo_id = ? AND body LIKE ? LIMIT 1",
+];
+
+impl Code {
+    /// The pictures uploaded before `before_ms` that nothing linked yet: each one something in its
+    /// repo now links counts from now on; the rest go (their bytes, then the row). Returns how
+    /// many went.
+    pub async fn sweep_attachments(&self, before_ms: i64) -> Result<usize> {
+        let due: Vec<(String, String)> =
+            self.db.sql().query("SELECT id, repo_id FROM attachments WHERE linked = 0 AND created_ms < ? ORDER BY created_ms LIMIT ?", params![before_ms, SWEEP_MAX], |x| Ok((x.get(0)?, x.get(1)?)))?;
+        let mut gone = 0;
+        for (id, repo) in due {
+            let pattern = format!("%/attachments/{id}%");
+            let mut linked = false;
+            for sql in LINKS {
+                if !self.db.sql().query(sql, params![repo, pattern], |x| x.get::<_, i64>(0))?.is_empty() {
+                    linked = true;
+                    break;
+                }
+            }
+            if linked {
+                self.db.sql().execute("UPDATE attachments SET linked = 1 WHERE id = ?", params![id])?;
+                continue;
+            }
+            // The bytes first: a crash between leaves a row the next sweep takes again; one that
+            // can't go now is tried again next time, and the rest still go.
+            if let Err(e) = self.objects.delete(&format!("{}{id}", prefix(&repo))).await {
+                tracing::warn!(picture = %id, error = %e, "sweeping a picture's bytes");
+                continue;
+            }
+            self.db.sql().execute("DELETE FROM attachments WHERE id = ? AND linked = 0", params![id])?;
+            gone += 1;
+        }
+        Ok(gone)
+    }
 }
 
 fn too_large() -> Error {

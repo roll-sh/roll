@@ -650,6 +650,17 @@ pub struct GotDoc {
     pub doc: search_index::StoredDoc,
 }
 
+/// `args` as the get APIs read for `ctx`'s caller. On the OpenSearch dialect a get by a reader
+/// under document or field level security, or masking, isn't realtime: OpenSearch Security
+/// reads the last refreshed copy, and judges and answers on it (3.9.0: a document moved out of
+/// the reader's role query since the refresh is still found as it was, one moved into it or
+/// new isn't found until a refresh, under field security and masking alone too).
+fn reader_args(ctx: &Ctx, idx: &IndexMeta, args: &GetArgs) -> GetArgs {
+    let restricted = ctx.cluster.dialect == crate::cluster::Dialect::OpenSearch
+        && crate::xpack::security::dls::ReadSecurity::of(ctx).is_some_and(|s| s.restricts(crate::xpack::security::read_restricted_as(ctx), &idx.name));
+    GetArgs { realtime: args.realtime && !restricted, ..args.clone() }
+}
+
 /// Reads one document (realtime by default).
 pub fn get_one(ctx: &Ctx, idx: &Arc<IndexMeta>, id: &str, args: &GetArgs) -> EsResult<Option<GotDoc>> {
     write::check_routing(idx, id, args.routing.as_deref())?;
@@ -754,6 +765,14 @@ pub fn render_get(ctx: &Ctx, index: &str, id: &str, got: Option<&GotDoc>, args: 
     if let Some(sf) = &args.stored_fields {
         let mut fields = crate::fetch::stored_fields(&table, &d.fields, sf);
         if let Some(f) = &fls {
+            // What the reader's own table maps, as a search's `stored_fields` reads it: nothing
+            // of a hidden field (by its own name or through an alias), of a masked one
+            // (whose stored form is no value `_source` prints: a number, a date as the field
+            // formats it), or of a stored multi-field or `copy_to` target of a masked field
+            // (the clear value under a name no rule names). A masked field's hash is read
+            // from `_source`, `fields` or its doc values.
+            let reader = table.restricted(f);
+            fields.retain(|name, _| reader.get(name).is_some());
             fields = f.filter_fields(fields);
         }
         if !fields.is_empty() {
@@ -802,7 +821,7 @@ pub fn get(ctx: &Ctx, head: bool) -> EsResult<Reply> {
         }
         return Ok(Reply::Body(200, Value::Obj(m)));
     }
-    let got = get_one(ctx, &idx, &id, &args)?;
+    let got = get_one(ctx, &idx, &id, &reader_args(ctx, &idx, &args))?;
     if head {
         return Ok(Reply::Empty(if got.is_some() { 200 } else { 404 }));
     }
@@ -826,7 +845,7 @@ pub fn get_source(ctx: &Ctx, head: bool) -> EsResult<Reply> {
     }
     args.stored_fields = None;
     let idx = single_index(ctx, expr)?;
-    let got = get_one(ctx, &idx, &id, &args)?;
+    let got = get_one(ctx, &idx, &id, &reader_args(ctx, &idx, &args))?;
     let not_found = || EsError::resource_not_found(format!("Document not found [{}]/[{id}]", idx.name));
     let Some(g) = got else {
         if head {
@@ -973,7 +992,7 @@ pub fn mget(ctx: &Ctx) -> EsResult<Reply> {
             if let Some(e) = denied.get(n).cloned().flatten() {
                 return Err(e);
             }
-            let got = get_one(ctx, &idx, id, a)?;
+            let got = get_one(ctx, &idx, id, &reader_args(ctx, &idx, a))?;
             render_get(ctx, &idx.name, id, got.as_ref(), a)
         });
         match r {

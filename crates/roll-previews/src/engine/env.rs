@@ -85,7 +85,7 @@ impl EnvSource for Engine {
         let mut env = spec.env.clone();
         // A protected base (production) reaches a preview only when the project allows it and
         // the change is trusted; a fork's code never gets it.
-        let untrusted = !(s.secrets.allow_production && r.trusted);
+        let untrusted = !self.secrets_trusted(&r, &s).await?;
         self.refs_still_allowed(&r, &s, !untrusted).await?;
         let (secrets, leases, plain) = self.resolve_secrets(&r, untrusted, true, service).await?;
         self.keep_leases(&r, service, &leases).await?;
@@ -132,6 +132,13 @@ impl EnvSource for Engine {
         // Each web service's URL, to a worker too; a worker has none to give.
         for other in services.iter().filter(|x| !replay && !x.worker) {
             set(&mut env, &format!("ROLL_PREVIEW_URL_{}", env_suffix(&other.name)), other.url.clone());
+        }
+        // The project's stable OAuth callback (docs/previews.md, "OAuth callbacks"), which roll's
+        // proxy hands a provider's answer back from: a trusted preview's web services only, never a
+        // fork's (whatever its roll.toml says) nor a run on a copy of its data.
+        env.retain(|(k, _)| k != "ROLL_OAUTH_REDIRECT_URI");
+        if r.trusted && !spec.worker && !earlier.is_some_and(crate::on_a_copy) {
+            set(&mut env, "ROLL_OAUTH_REDIRECT_URI", self.oauth_redirect_uri(&r.project_id));
         }
         // The key that opens them to it (`x-roll-preview-key`; the runtime's gate): its own
         // preview's only, never a name its repo or rules chose, and out of what the preview shows.
@@ -194,6 +201,11 @@ impl EnvSource for Engine {
 }
 
 impl Engine {
+    /// The project's stable OAuth redirect URI on roll's preview domain ([`crate::oauth`]).
+    pub fn oauth_redirect_uri(&self, project: &str) -> String {
+        crate::oauth::redirect_uri(|h| self.cfg.url(h), project)
+    }
+
     /// The sign-in a browser run takes first (`checks.login`: screenshots, `try`), and why there's
     /// none when the project has one: a fork's preview signs in with nothing (its code would get
     /// what's typed), and one whose variables can't be read is taken signed out.
@@ -249,7 +261,7 @@ impl Engine {
     /// `flows`).
     pub(super) async fn login_vars(&self, r: &Row, purpose: &str) -> anyhow::Result<std::collections::HashMap<String, String>> {
         let s = self.store.settings(&r.project_id)?;
-        let untrusted = !(s.secrets.allow_production && r.trusted);
+        let untrusted = !self.secrets_trusted(r, &s).await?;
         let (secrets, _, _) = self.resolve_secrets(r, untrusted, false, purpose).await?;
         let own = project_env(&s, r.branch.as_deref()).into_iter().chain(self.store.vars(&r.id)?).filter(|(_, v)| !crate::settings::is_reference(v));
         Ok(secrets.into_iter().chain(own).collect())
@@ -277,7 +289,7 @@ impl Engine {
         }
         let Some(reveal) = self.reveal.get().cloned() else { anyhow::bail!("roll:// references need roll secrets on this node") };
         let s = self.store.settings(&r.project_id)?;
-        let untrusted = !(s.secrets.allow_production && r.trusted);
+        let untrusted = !self.secrets_trusted(r, &s).await?;
         let writers = self.store.env_ref_writers(&r.project_id)?;
         let (project, repo) = (r.project_id.clone(), r.repo.clone());
         tokio::task::spawn_blocking(move || {
@@ -320,6 +332,39 @@ impl Engine {
         let _ = self.store.log(preview, &msg);
         self.report(row).await;
     }
+}
+
+/// What a build its project's previews share is given (`roll.toml` `build_env = "project"`;
+/// docs/previews.md, "Builds shared across previews"), in place of the environment of the start
+/// that needed it: only what every preview of the project's own code gets alike at this
+/// revision. Later entries win, as in a start's:
+///
+/// 1. its `roll.toml` `env`;
+/// 2. the project's preview `env` overrides whose value isn't a reference (a `roll://…` is roll
+///    secrets' to read, into a preview's own environment);
+/// 3. `PORT`, `ROLL_REPO`, `ROLL_CHANGESET` and `ROLL_DEPLOYMENT`.
+///
+/// Nothing of one preview: no secrets environment (`pv-<id>`, so no dynamic credential, followed
+/// key or placeholder), no per-branch variable (`env_for`), no variable of the preview's own, no
+/// branch's URL or credential, no mail catcher's, traces' or OIDC variable, and none of
+/// `ROLL_PREVIEW*` and `ROLL_CHANGE` (only a start sets them: `roll.toml` and the project's rules
+/// both refuse a `ROLL_*` name). A mail provider's API key never goes to it either: a start
+/// whose mail is caught gets none, and a build sends no mail.
+pub(crate) fn shared_build_env(spec: &ServiceSpec, s: &Settings, repo: &str, revision: &str) -> Vec<(String, String)> {
+    let mut env = spec.env.clone();
+    for (k, v) in s.env.iter().filter(|(_, v)| !crate::settings::is_reference(v)) {
+        set(&mut env, k, v.clone());
+    }
+    env.retain(|(k, _)| !MAIL_API_KEYS.contains(&k.as_str()));
+    if !spec.worker {
+        set(&mut env, "PORT", spec.port.to_string());
+    }
+    set(&mut env, "ROLL_REPO", repo.to_string());
+    set(&mut env, "ROLL_CHANGESET", revision.to_string());
+    if !revision.is_empty() {
+        set(&mut env, "ROLL_DEPLOYMENT", revision.to_string());
+    }
+    env
 }
 
 /// Mail providers' API keys a preview's code could send real mail with: removed while mail is

@@ -18,7 +18,8 @@
 //! `report` tool. Words in what the person asked script it, so a bot can be seen working (tests
 //! and the local preview only: these providers exist only under `ROLL_AGENT_FAKE=1`):
 //! - [`LONG`] `<steps> <ms>` (`roll:long 12 500`; 12 and 500 when left out): a plan, then that
-//!   many steps that far apart (reading, searching, editing, running the tests, a line of text),
+//!   many steps that far apart (reading, searching, editing, running the tests, a thought and a
+//!   line of text streamed word by word),
 //!   each `running` then done. Between steps it checks it's still the live turn, so a stop ends
 //!   it there with what it did kept, and says each steer that came meanwhile (`Steered: …`).
 //! - [`ASK`] (`roll:ask`): halfway (at once without [`LONG`]) it asks a question with two choices
@@ -42,6 +43,8 @@
 //!   `set_bot_access` to that one repo at that level, which asks the person.
 //! - [`MAKE_LEAD`] `<handle>` (`roll:make-lead docwriter`): `change_bot` with `can_lead`, which
 //!   asks the person.
+//! - [`JOURNEY`] `<workflow> <steps>` (`roll:journey ship_from_github [{"tool": …}]`): a playbook
+//!   read from its `platform` server, then each step called there.
 
 use super::{Item, McpServer, Provider, ProviderConfig, ProviderEvent, RollbackStyle, Session, SessionConfig, TurnEnd, TurnInput};
 use agent_proto::{
@@ -118,6 +121,12 @@ pub const DELETE_BOT: &str = "roll:delete-bot";
 pub const ACCESS: &str = "roll:access";
 /// In what a person asked a bot: `roll:make-lead <handle>`, ask for a bot to lead goals.
 pub const MAKE_LEAD: &str = "roll:make-lead";
+/// In what a person asked a bot: `roll:journey <workflow> <steps>`, a playbook followed
+/// (docs/code/bots.md §7.8, "Playbooks"): its steps read from the `platform` server
+/// (`roll_find_tools` with `{"workflow": …}`), then `<steps>`, a JSON array of `{"tool", "args",
+/// "as"?}` called there in order. A string argument `$<as>.<field>` is that field of an earlier
+/// step's answer. A tool the playbook doesn't name isn't called. One line for each.
+pub const JOURNEY: &str = "roll:journey";
 /// The choices [`ASK`] offers; the second reports at once.
 pub const ASK_CHOICES: [&str; 2] = ["Keep going", "Stop here"];
 /// The most steps and the longest pause a [`LONG`] turn takes.
@@ -793,8 +802,8 @@ impl FakeSession {
     }
 
     /// What a bot's words ask it to do beyond its own work ([`AGENTS`], [`MESSAGE`], [`MAKE_BOT`],
-    /// [`COLOUR`], [`ROUTINE`], [`TAKE`], [`DELETE_BOT`], [`ACCESS`], [`MAKE_LEAD`]), through its
-    /// MCP servers: one line for each.
+    /// [`COLOUR`], [`ROUTINE`], [`TAKE`], [`DELETE_BOT`], [`ACCESS`], [`MAKE_LEAD`], [`JOURNEY`]),
+    /// through its MCP servers: one line for each.
     async fn act(&self, roll: &Mcp, asked: &str, owner: &str, me: &str, generation: u32) -> Vec<String> {
         let text = |key: &str| -> Option<String> {
             let rest = asked.split(key).nth(1)?;
@@ -847,6 +856,53 @@ impl FakeSession {
         if let Some(h) = text(MAKE_LEAD).and_then(|t| t.split_whitespace().next().map(|h| h.trim_start_matches('@').to_string())) {
             let r = self.tool(roll, "change_bot", json!({ "owner": owner, "bot": h, "can_lead": true })).await;
             lines.push(outcome(&format!("@{h} to lead"), r));
+        }
+        if let Some(t) = text(JOURNEY).filter(|t| !t.is_empty()) {
+            lines.extend(self.journey(&t).await);
+        }
+        lines
+    }
+
+    /// [`JOURNEY`]: a playbook read from the `platform` server, then the steps called there.
+    async fn journey(&self, t: &str) -> Vec<String> {
+        let (name, steps) = t.split_once(' ').unwrap_or((t, "[]"));
+        let Ok(Value::Array(steps)) = serde_json::from_str::<Value>(steps) else {
+            return vec![format!("Journey {name}: its steps aren't a JSON array")];
+        };
+        let Some(server) = self.config.mcp.iter().find(|s| s.name == "platform").cloned() else {
+            return vec![format!("Journey {name}: this turn has no platform server")];
+        };
+        let mcp = match Mcp::connect(&server).await {
+            Ok(mcp) => mcp,
+            Err(e) => return vec![format!("Journey {name}: the platform server didn't answer: {e:#}")],
+        };
+        let playbook = match self.tool(&mcp, "roll_find_tools", json!({ "workflow": name })).await {
+            Ok((v, false)) => v["text"].as_str().unwrap_or_default().to_string(),
+            Ok((v, true)) => return vec![format!("Journey {name}: no playbook ({v})")],
+            Err(e) => return vec![format!("Journey {name}: no playbook ({e:#})")],
+        };
+        let mut lines = vec![format!("Journey {name}: read its playbook")];
+        let mut kept = serde_json::Map::new();
+        for step in steps {
+            let tool = step["tool"].as_str().unwrap_or_default();
+            if !playbook.split(|c: char| !(c.is_ascii_alphanumeric() || c == '_')).any(|w| w == tool) {
+                lines.push(format!("{tool}: not in the playbook, not called"));
+                continue;
+            }
+            let args = fill(&step["args"], &kept);
+            let line = match self.tool(&mcp, tool, args).await {
+                Ok((v, false)) if v["approval"].is_object() || v["status"] == "approval_pending" => format!("{tool}: waiting on you ({})", v["approval"]["id"].as_str().or(v["approval"].as_str()).unwrap_or("?")),
+                Ok((v, false)) => {
+                    let id = v["id"].as_str().map(str::to_string);
+                    if let Some(k) = step["as"].as_str() {
+                        kept.insert(k.into(), v);
+                    }
+                    format!("{tool}: done ({})", id.as_deref().unwrap_or("ok"))
+                }
+                Ok((v, true)) => format!("{tool}: refused ({})", v["code"].as_str().or(v["error"].as_str()).unwrap_or("?")),
+                Err(e) => format!("{tool}: failed ({e:#})"),
+            };
+            lines.push(line);
         }
         lines
     }
@@ -962,10 +1018,20 @@ impl FakeSession {
                 (t, None)
             }
             3 => (tool("Bash", ToolKind::Command, "cargo test".into(), json!({ "command": "cargo test" })), Some("test result: ok. 12 passed; 0 failed".to_string())),
+            // A thought, then a line of text streamed word by word as a model writes it.
             _ => {
+                let think = self.next_item();
+                let thought = format!("**Checking step {}**\n\nWhether that part reads right.", n + 1);
+                self.emit(ProviderEvent::Item(Item { id: think, parent: None, status: NodeStatus::Completed, body: NodeBody::Reasoning { text: thought } }));
                 let id = self.next_item();
-                self.emit(self.message(&id, &format!("Step {}: that part reads right; on to the next.", n + 1), NodeStatus::Completed));
-                tokio::time::sleep(every).await;
+                let text = format!("Step {}: that part reads right; on to the next.", n + 1);
+                self.emit(self.message(&id, "", NodeStatus::Running));
+                let words: Vec<&str> = text.split_inclusive(' ').collect();
+                for w in &words {
+                    self.emit(ProviderEvent::TextDelta { item: id.clone(), text: (*w).into() });
+                    tokio::time::sleep(every / words.len() as u32).await;
+                }
+                self.emit(self.message(&id, &text, NodeStatus::Completed));
                 return;
             }
         };
@@ -1041,6 +1107,22 @@ impl FakeSession {
             Err(e) => self.emit(item(NodeStatus::Failed, Some(format!("{e:#}")))),
         }
         called
+    }
+}
+
+/// A [`JOURNEY`] step's arguments with each `$<as>.<field>` string replaced by that field of the
+/// answer kept as `<as>` (left as it is when there's none).
+fn fill(args: &Value, kept: &serde_json::Map<String, Value>) -> Value {
+    match args {
+        Value::String(s) => s
+            .strip_prefix('$')
+            .and_then(|r| r.split_once('.'))
+            .and_then(|(k, path)| path.split('.').try_fold(kept.get(k)?, |v, f| v.get(f)))
+            .cloned()
+            .unwrap_or_else(|| args.clone()),
+        Value::Array(a) => Value::Array(a.iter().map(|v| fill(v, kept)).collect()),
+        Value::Object(o) => Value::Object(o.iter().map(|(k, v)| (k.clone(), fill(v, kept))).collect()),
+        other => other.clone(),
     }
 }
 
@@ -1331,6 +1413,51 @@ mod tests {
         });
         assert!(at.is_some_and(|at| at >= before + 29_000 && at <= now_ms() + 30_000), "{ended:?}");
         assert!(matches!(ended.last(), Some(ProviderEvent::TurnEnded(TurnEnd::Failed(_)))), "{ended:?}");
+    }
+
+    /// `roll:journey`: the playbook is read from the `platform` server, each step it names is
+    /// called there with an earlier answer's id filled in, a step it doesn't name is never called,
+    /// and the report on the `roll` server says each.
+    #[tokio::test]
+    async fn a_journey_follows_its_playbook_on_the_platform_server() {
+        use axum::{Json, Router, extract::State, routing::post};
+        type Seen = Arc<Mutex<Vec<(String, Value)>>>;
+        async fn rpc(State(seen): State<Seen>, Json(m): Json<Value>) -> axum::response::Response {
+            use axum::response::IntoResponse;
+            let Some(id) = m.get("id").cloned() else { return axum::http::StatusCode::ACCEPTED.into_response() };
+            let (name, args) = (m["params"]["name"].as_str().unwrap_or_default().to_string(), m["params"]["arguments"].clone());
+            let content = match (m["method"].as_str(), name.as_str()) {
+                (Some("tools/call"), "roll_find_tools") => json!({ "text": "1. workspace_create_project. 2. redis_create_database with workspace_project." }),
+                (Some("tools/call"), "workspace_create_project") => json!({ "id": "prj_1" }),
+                (Some("tools/call"), "redis_create_database") => json!({ "id": "rdb_1" }),
+                (Some("tools/call"), _) => json!({}),
+                _ => return Json(json!({ "jsonrpc": "2.0", "id": id, "result": {} })).into_response(),
+            };
+            seen.lock().unwrap().push((name, args));
+            Json(json!({ "jsonrpc": "2.0", "id": id, "result": { "structuredContent": content, "isError": false } })).into_response()
+        }
+        let seen: Seen = Arc::default();
+        let app = Router::new().route("/v1/mcp", post(rpc)).route("/v1/code/mcp", post(rpc)).with_state(seen.clone());
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+
+        let dir = tempfile::tempdir().unwrap();
+        let p = FakeProvider::with("fake", Capabilities::default(), Script::Echo);
+        let steps = r#"[{"tool":"workspace_create_project","args":{"name":"shop"},"as":"p"},{"tool":"redis_create_database","args":{"name":"shop","workspace_project":"$p.id"}},{"tool":"postgres_delete_project","args":{"project":"$p.id"}}]"#;
+        let (mut cfg, input) = bot(dir.path(), &format!("{JOURNEY} ship_from_github {steps}"));
+        cfg.mcp = ["roll", "platform"].map(|n| McpServer { name: n.into(), url: format!("http://{addr}/v1/{}mcp", if n == "roll" { "code/" } else { "" }), headers: Default::default() }).into();
+        let (s, mut rx) = p.start(cfg).await.unwrap();
+        s.send(input).await.unwrap();
+        until(&mut rx, |e| matches!(e, ProviderEvent::TurnEnded(_))).await;
+        let seen = seen.lock().unwrap().clone();
+        let called: Vec<&str> = seen.iter().map(|(n, _)| n.as_str()).collect();
+        assert_eq!(called, ["roll_find_tools", "workspace_create_project", "redis_create_database", "report"], "{seen:?}");
+        assert_eq!(seen[2].1["workspace_project"], "prj_1", "the earlier answer's id, filled in");
+        let summary = seen[3].1["summary"].as_str().unwrap_or_default();
+        for line in ["Journey ship_from_github: read its playbook", "workspace_create_project: done (prj_1)", "redis_create_database: done (rdb_1)", "postgres_delete_project: not in the playbook, not called"] {
+            assert!(summary.contains(line), "{line:?} in {summary}");
+        }
     }
 
     #[tokio::test]

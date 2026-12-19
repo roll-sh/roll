@@ -106,6 +106,11 @@ impl Access {
         }
     }
 
+    /// Only `owner`'s repos: a chat picks its checkout within its space (docs/code/bots.md §4.5).
+    pub fn within(&mut self, owner: &str) {
+        self.limit(|o| (o == owner).then_some(RepoPermission::Admin));
+    }
+
     pub fn limit_to(&mut self, person: Option<&Caller>) {
         self.limit(|owner| person.and_then(|c| Code::repo_permission(c, owner)));
     }
@@ -185,4 +190,24 @@ impl BotCaller {
     pub(super) fn permission_on(&self, repo: &RepoRow) -> Option<RepoPermission> {
         self.access.permission(&repo.owner_id, &repo.id)
     }
+}
+
+/// Bots work without a grant (docs/code/bots.md §4.1): every bot nobody narrowed takes Full
+/// access, with a row in its audit saying so. Narrowed is anything someone chose: a selected repo,
+/// a `PUT …/access`, a selection at creation (`"mode":"selected"` in its `created` row, written
+/// since Full access became the default) or being made by a narrowed bot. Only bots from before
+/// that with an empty selection (a `created` row with no mode) count as never set.
+pub(crate) fn full_by_default(c: &code_sql::Conn<'_>) -> code_sql::Result<()> {
+    let bots: Vec<(String, String)> = c.query(
+        "SELECT b.id, b.owner_id FROM bots b WHERE b.full_access = 0 AND NOT EXISTS (SELECT 1 FROM bot_access a WHERE a.bot_id = b.id) \
+         AND NOT EXISTS (SELECT 1 FROM bot_audit u WHERE u.bot_id = b.id AND (u.action = 'access' OR (u.action = 'created' AND u.detail LIKE '%\"mode\":\"selected\"%'))) \
+         AND NOT EXISTS (SELECT 1 FROM bots m WHERE m.id = b.created_by AND m.full_access = 0)",
+        (),
+        |r| Ok((r.get(0)?, r.get(1)?)),
+    )?;
+    for (id, owner) in bots {
+        c.execute("UPDATE bots SET full_access = 1 WHERE id = ?", [id.as_str()])?;
+        super::audit(c, &owner, Some(&id), super::OPERATOR, "access", &json!({ "mode": "full", "why": "default" }))?;
+    }
+    Ok(())
 }

@@ -63,6 +63,9 @@ pub enum Refused {
     /// Not now: a key changed since it was read, or the write would wait for an approval (HTTP
     /// 409).
     Conflict(String),
+    /// It waits on another person's approval (roll secrets' approved reveals; HTTP 403 with the
+    /// approval's `code` and what to ask with).
+    ApprovalRequired(Box<roll_auth::approval::Approval>),
 }
 
 impl Refused {
@@ -70,6 +73,29 @@ impl Refused {
     pub fn message(&self) -> &str {
         match self {
             Refused::Forbidden(m) | Refused::Invalid(m) | Refused::Conflict(m) => m,
+            Refused::ApprovalRequired(a) => &a.why,
+        }
+    }
+
+    /// This refusal with `what` it was about (a reference) in front of its message.
+    pub fn about(self, what: &str) -> Refused {
+        match self {
+            Refused::Forbidden(m) => Refused::Forbidden(format!("{what}: {m}")),
+            Refused::Invalid(m) => Refused::Invalid(format!("{what}: {m}")),
+            Refused::Conflict(m) => Refused::Conflict(format!("{what}: {m}")),
+            Refused::ApprovalRequired(a) => Refused::ApprovalRequired(Box::new(a.about(what))),
+        }
+    }
+}
+
+impl From<Refused> for crate::control::ControlError {
+    fn from(e: Refused) -> Self {
+        use crate::control::ControlError;
+        match e {
+            Refused::Forbidden(m) => ControlError::Forbidden(m),
+            Refused::Invalid(m) => ControlError::Invalid(m),
+            Refused::Conflict(m) => ControlError::Conflict(m),
+            Refused::ApprovalRequired(a) => ControlError::ApprovalRequired(a),
         }
     }
 }

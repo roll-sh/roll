@@ -60,7 +60,9 @@ const CHANGE_EVENTS: [&str; 5] = ["change", "check", "landed", "queue", "review"
 pub struct ApiRouter(pub Router, pub Arc<std::sync::OnceLock<Router>>);
 
 /// What a relayed call carries from the request that caused it: the caller's headers (its token
-/// and agent headers, which the gate decides again) and the client's address the gate saw.
+/// and agent headers, which the gate decides again), the client's address the gate saw, and
+/// whether it came through roll's MCP server (`roll_auth::mcp::hop_mark`, kept as a fleet's
+/// forward keeps it), so roll secrets never lets the relayed call spend a person's approval.
 #[derive(Clone)]
 pub struct Forward {
     pub headers: HeaderMap,
@@ -74,6 +76,9 @@ impl<S: Send + Sync> axum::extract::FromRequestParts<S> for Forward {
         let mut extensions = axum::http::Extensions::new();
         if let Some(ip) = parts.extensions.get::<roll_auth::ClientIp>() {
             extensions.insert(*ip);
+        }
+        if let Some(mark) = roll_auth::mcp::hop_mark(&parts.extensions) {
+            roll_auth::mcp::from_hop(&mut extensions, mark);
         }
         Ok(Forward { headers: parts.headers.clone(), extensions })
     }
@@ -265,7 +270,10 @@ pub(super) fn mint(code: &Code, m: &MachineRow, g: &Granted, asked: &RepoRef, pu
     let token = format!("{GRANT_PREFIX}{}", hex::encode(b));
     let expires_at = code_sql::now_ms() + GRANT_TTL.as_millis() as i64;
     let push_ref = push.map(code_store::full_ref);
-    store::insert_grant(code.db.sql(), &hash_token(&token), &m.id, &r.id, push_ref.as_deref(), expires_at, bot_id, g.via.as_deref())?;
+    let hash = hash_token(&token);
+    store::insert_grant(code.db.sql(), &hash, &m.id, &r.id, push_ref.as_deref(), expires_at, bot_id, g.via.as_deref())?;
+    // A marked request's grant starts with its marks (docs/mcp.md, "Hand-offs carry the marks").
+    crate::mcp_flow::hand_token(code, &hash)?;
     // A connected repo's GitHub side, for a publish's fallback while roll can't be reached.
     let github = crate::github::link_of(r).filter(|l| l.connected && push.is_some()).map(|l| agent_proto::GrantGithub {
         owner: l.owner.clone(),

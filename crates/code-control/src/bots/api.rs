@@ -54,6 +54,8 @@ pub(crate) fn routes() -> Router<Arc<Code>> {
         .merge(super::goals::routes())
         .merge(super::memory::routes())
         .merge(super::pool::routes())
+        .merge(super::profile::routes())
+        .merge(super::github::routes())
         .merge(super::requests::routes())
         .merge(super::schedules::routes())
         .merge(super::settings::routes())
@@ -312,11 +314,12 @@ pub(crate) fn bot_json(code: &Code, b: &BotRow) -> Result<Value> {
         "avatar": avatar_json(&b.avatar), "visibility": b.visibility, "state": b.state, "estop": b.estop, "can_lead": b.can_lead,
         "personal": b.personal(), "owner_user": b.owner_user.as_deref().map(|u| code.owner_name_of(u)), "access_mode": b.access_mode(),
         "provider": b.provider, "model": b.model, "effort": b.effort, "credential": b.credential, "endpoint_id": b.endpoint_id,
-        "teammates": b.teammates, "home": home, "home_online": home_online, "allow": json_list(&b.allow), "fix_checks": b.fix_checks,
+        "teammates": b.teammates, "home": home, "home_online": home_online, "allow": json_list(&b.allow), "fix_checks": b.fix_checks, "github_signin": b.github_signin,
         "budget": budget_json(&b.budget), "instructions_rev": rev, "busy": busy, "display": display,
         "created_by": code.owner_name_of(&b.created_by), "created_at": b.created_at, "updated_at": b.updated_at, "as_of": as_of,
         "usd_month": usd_month(code, &b.id)?, "last_activity": last_activity, "waiting": waiting(code, &b.id)?,
         "reports_to": reports_to_handle(code, b)?, "team": team_of(code, &b.id)?,
+        "platform": super::platform::setting_json(code, b)?,
     }))
 }
 
@@ -597,6 +600,9 @@ fn session_page_json(code: &Code, caller: &Caller, b: &BotRow, s: &SessionRow, p
         v["fresh"] = parse_json(&s.fresh, json!([]));
         v["read_at"] = json!(s.read_at);
         v["summary"] = chat_summary(code, s)?;
+        // Where its things go, once its person said (§4.5).
+        let space: Option<String> = code.db.sql().query_row("SELECT space FROM bot_sessions WHERE id = ?", [s.id.as_str()], |r| r.get(0)).optional()?.flatten();
+        v["space"] = super::place::session_space(code, space.as_deref());
     }
     Ok(Some(v))
 }
@@ -983,12 +989,16 @@ fn allow_input(v: &Value) -> Result<String> {
 }
 
 /// `BotAccess[]` as rows: each repo read by `caller` at no more than their own rights (403
-/// `beyond_your_rights`), and an org bot's only in its org.
+/// `beyond_your_rights`), an org bot's only in its org, and a personal bot's only where its person
+/// reaches now (403 `beyond_your_rights`, `personal_bots_off`): a row its turns would drop is
+/// refused, never saved (§4.1).
 fn access_input(code: &Code, caller: &Caller, o: &Owner, v: &Value) -> Result<Vec<(String, &'static str)>> {
     let list = v.as_array().ok_or_else(|| bad("access is {mode: \"full\"} or a list of {repo, level}"))?;
     if list.len() > MAX_ACCESS {
         return Err(bad(format!("access names at most {MAX_ACCESS} repos")));
     }
+    let person = if o.kind == OwnerKind::User { code.bot_person(&o.id)? } else { None };
+    let reach = person.as_ref().map(|p| super::access::Access::owners(code, &o.id, Some(p))).transpose()?;
     let mut out: Vec<(String, &'static str)> = Vec::new();
     for a in list {
         let (Some(repo), Some(lvl)) = (a["repo"].as_str(), a["level"].as_str().and_then(level)) else {
@@ -1002,6 +1012,17 @@ fn access_input(code: &Code, caller: &Caller, o: &Owner, v: &Value) -> Result<Ve
         if Code::permission_on(caller, &r) < Some(lvl) {
             return Err(Error::Coded(403, "beyond_your_rights", format!("You can't give a bot more than your own access to {}.", r.full_name())));
         }
+        if let (Some(p), Some(reach)) = (&person, &reach)
+            && reach.get(&r.owner_id).copied() < Some(lvl)
+        {
+            let repo = r.full_name();
+            let who = p.identity().unwrap_or_default();
+            return Err(match (reach.get(&r.owner_id), Code::repo_permission(p, &r.owner_id)) {
+                (None, Some(_)) => Error::Coded(403, "personal_bots_off", format!("{} doesn't let members' own bots work in its repos, so @{who}'s bots can't use {repo}.", r.owner)),
+                (None, None) => Error::Coded(403, "beyond_your_rights", format!("@{who} has no access to {repo}, and a personal bot works only within its person's rights.")),
+                (Some(_), _) => Error::Coded(403, "beyond_your_rights", format!("@{who} can only read {repo}, and a personal bot works only within its person's rights.")),
+            });
+        }
         out.retain(|(id, _)| *id != r.id);
         out.push((r.id, level_name(lvl)));
     }
@@ -1012,14 +1033,21 @@ fn access_json(code: &Code, caller: &Caller, bot: &BotRow) -> Result<Vec<Value>>
     if let Some(me) = caller.bot().filter(|me| me.bot.id == bot.id) {
         return me.access.json(code, None);
     }
+    // A selection names repos one by one: only those the caller can read now are listed (a private
+    // repo's name is its readers'; docs/code/bots.md §4.5). Full access is per owner, already
+    // limited to the owners the caller reaches.
+    let readable = |rows: Vec<Value>| -> Vec<Value> {
+        rows.into_iter().filter(|v| v["repo"].as_str().and_then(|n| n.split_once('/')).is_some_and(|(o, r)| code.readable(caller, o, r).is_ok())).collect()
+    };
     if !bot.full_access && Code::manages(caller, &bot.owner_id) {
-        return super::access::Access::selected(code, bot)?.json(code, None);
+        return Ok(readable(super::access::Access::selected(code, bot)?.json(code, None)?));
     }
     let mut access = code.bot_caller_with(bot.clone(), None, None)?.access.clone();
     if caller.bot().is_none() {
         access.limit_to(Some(caller));
     }
-    access.json(code, caller.bot())
+    let rows = access.json(code, caller.bot())?;
+    Ok(if bot.full_access { rows } else { readable(rows) })
 }
 
 enum AccessInput {
@@ -1032,9 +1060,14 @@ impl AccessInput {
         if !v.is_null() {
             return Self::parse(code, caller, o, v);
         }
-        // The gate already checked that a person manages this owner. A bot can pass on
-        // only its current rights for this turn, never a rule covering future repositories.
+        // The gate already checked that a person manages this owner. A bot with Full access makes
+        // its owner's bots with Full access too (each turn still at the least of its own, its
+        // asker's and its person's rights); a narrowed one passes on only its current rights,
+        // never a rule covering future repositories.
         let Some(me) = caller.bot() else { return Ok(Self::Full) };
+        if me.bot.full_access && me.bot.owner_id == o.id {
+            return Ok(Self::Full);
+        }
         let repos = me.access.repos(code)?;
         if repos.len() > MAX_ACCESS {
             return Err(bad(format!("Choose up to {MAX_ACCESS} repositories in access for the new bot, or pass [] for none.")));
@@ -1145,6 +1178,7 @@ async fn create(State(code): S, caller: Caller, Path(owner): Path<String>, Body(
     let credential = one_of(b.get("credential"), "credential", CREDENTIALS)?.unwrap_or_else(|| "inherit".into());
     let endpoint_id = nullable(b.get("endpoint_id"), "endpoint_id")?.flatten();
     let teammates = one_of(b.get("teammates"), "teammates", TEAMMATES)?.unwrap_or_else(|| "ask_owner".into());
+    let github_signin = flag(b.get("github_signin"), "github_signin")?.unwrap_or(true);
     let (home, providers) = home_input(&code, &o, b.get("home").unwrap_or(&Value::Null))?;
     check_model(providers.as_deref(), &provider, model.as_deref())?;
     let instructions = instructions_input(b.get("instructions"))?;
@@ -1172,10 +1206,10 @@ async fn create(State(code): S, caller: Caller, Path(owner): Path<String>, Body(
         let t = now();
         c.execute(
             "INSERT INTO bots (id, owner_id, handle, handle_lower, display_name, role, avatar, visibility, can_lead, provider, model, effort, credential, endpoint_id, teammates, home, \
-             owner_user, budget, created_by, created_at, updated_at, reports_to) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+             owner_user, budget, created_by, created_at, updated_at, reports_to, github_signin) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
             params![
                 id, o.id, handle, handle, display_name, role, avatar, visibility, can_lead as i64, provider, model, effort, credential, endpoint_id, teammates, home, owner_user,
-                budget, actor, t, t, reports_to
+                budget, actor, t, t, reports_to, github_signin as i64
             ],
         )?;
         c.execute("INSERT INTO bot_instructions (bot_id, rev, text, edited_by, created_at) VALUES (?, 1, ?, ?, ?)", params![id, instructions, actor, t])?;
@@ -1252,6 +1286,10 @@ pub(crate) async fn edit(State(code): S, caller: Caller, Path((owner, handle)): 
         b.fix_checks = v;
         changed.push("fix_checks");
     }
+    if let Some(v) = flag(p.get("github_signin"), "github_signin")? {
+        b.github_signin = v;
+        changed.push("github_signin");
+    }
     if let Some(v) = one_of(p.get("credential"), "credential", CREDENTIALS)? {
         b.credential = v;
         changed.push("credential");
@@ -1294,6 +1332,14 @@ pub(crate) async fn edit(State(code): S, caller: Caller, Path((owner, handle)): 
     if p.get("reports_to").is_some() {
         changed.push("reports_to");
     }
+    // Its reach into roll's platform (§5.14): an admin's, never a bot's (not in SELF_FIELDS).
+    let platform = match p.get("platform") {
+        Some(v) => {
+            changed.push("platform");
+            Some(super::platform::input(&super::platform::setting(code.db.sql(), &b.id)?, v)?)
+        }
+        None => None,
+    };
     if changed.iter().any(|c| matches!(*c, "home" | "provider" | "model")) {
         let ps = match providers {
             Some(ps) => ps,
@@ -1331,7 +1377,7 @@ pub(crate) async fn edit(State(code): S, caller: Caller, Path((owner, handle)): 
         }
         c.execute(
             "UPDATE bots SET handle = ?, handle_lower = ?, display_name = ?, role = ?, avatar = ?, visibility = ?, can_lead = ?, provider = ?, model = ?, effort = ?, credential = ?, \
-             endpoint_id = ?, teammates = ?, home = ?, allow = ?, fix_checks = ?, budget = ?, reports_to = ?, updated_at = ? WHERE id = ?",
+             endpoint_id = ?, teammates = ?, home = ?, allow = ?, fix_checks = ?, budget = ?, reports_to = ?, github_signin = ?, updated_at = ? WHERE id = ?",
             params![
                 handle_now,
                 handle_now,
@@ -1351,10 +1397,14 @@ pub(crate) async fn edit(State(code): S, caller: Caller, Path((owner, handle)): 
                 b.fix_checks as i64,
                 b.budget,
                 reports_to,
+                b.github_signin as i64,
                 now(),
                 b.id
             ],
         )?;
+        if let Some(s) = &platform {
+            super::platform::save(c, &b.id, s, &actor)?;
+        }
         audit(c, &o.id, Some(&b.id), &actor, "edited", &json!({ "fields": changed }))?;
         if let Some(a) = &acting {
             let kind = if a.bot.id == b.id { "self.updated" } else { "bot.updated" };
@@ -1408,6 +1458,11 @@ pub(crate) async fn remove(State(code): S, caller: Caller, Path((owner, handle))
 /// now, or as it next connects).
 pub(crate) fn delete_bot(code: &Arc<Code>, b: &BotRow, actor: &str) -> Result<()> {
     let o_id = b.owner_id.clone();
+    // Its turns' grants on roll's platform go with its tokens (§5.14).
+    let turns: Vec<String> = code.db.sql().query("SELECT turn_id FROM bot_platform_grants WHERE bot_id = ? AND retired_at IS NULL", [b.id.as_str()], |r| r.get(0))?;
+    for t in turns {
+        super::platform::end(code, &t);
+    }
     let revoked = code.db.sql().write(|c| {
         let t = now();
         c.execute(
@@ -1421,6 +1476,7 @@ pub(crate) fn delete_bot(code: &Arc<Code>, b: &BotRow, actor: &str) -> Result<()
         c.execute("DELETE FROM bot_memory WHERE bot_id = ?", [b.id.as_str()])?;
         c.execute("DELETE FROM bot_inbox WHERE bot_id = ?", [b.id.as_str()])?;
         c.execute("DELETE FROM bot_reservations WHERE bot_id = ?", [b.id.as_str()])?;
+        c.execute("DELETE FROM bot_platform WHERE bot_id = ?", [b.id.as_str()])?;
         let schedules: Vec<String> = c.query("SELECT id FROM bot_schedules WHERE bot_id = ?", [b.id.as_str()], |r| r.get(0))?;
         for s in schedules {
             super::schedules::drop_on(c, &b.owner_id, &s)?;
@@ -1431,6 +1487,8 @@ pub(crate) fn delete_bot(code: &Arc<Code>, b: &BotRow, actor: &str) -> Result<()
         audit(c, &o_id, Some(&b.id), actor, "deleted", &json!({ "handle": b.handle }))?;
         Ok::<_, Error>(revoked)
     })?;
+    // A turn that started while it was being deleted: its grant goes now.
+    super::platform::sweep(code);
     if revoked {
         code.send_gateway_revokes(&o_id);
     }

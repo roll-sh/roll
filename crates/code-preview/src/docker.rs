@@ -835,8 +835,18 @@ fn dockerfile_quoted(v: &str) -> String {
 }
 
 /// What a kept build's image is labelled ([`LABEL`]), with its preview (`.change`), service,
-/// revision, bytes and when it was made.
+/// revision, bytes and when it was made. One a project's previews share ([`BuildRef::shared`])
+/// has no `.change`: its project (`.project`), its key (`.shared`) and whose code built it
+/// (`.trust`: `repo`, the only code a shared build is ever made from).
 pub const BUILD_KIND: &str = "preview-image";
+
+/// Whose a kept build is, as its image's labels say it ([`build_label`]).
+fn build_owner(of: &BuildRef) -> Vec<(String, String)> {
+    match &of.shared {
+        None => vec![(build_label("change"), of.change.clone())],
+        Some(key) => vec![(build_label("project"), of.change.clone()), (build_label("shared"), key.clone()), (build_label("trust"), "repo".into())],
+    }
+}
 
 fn build_label(k: &str) -> String {
     format!("{LABEL}.{k}")
@@ -861,10 +871,16 @@ fn name_part(s: &str, max: usize) -> String {
     out
 }
 
-/// The image a build is kept as: every one starts with `roll-previews-build-`.
+/// The image a build is kept as: every one starts with `roll-previews-build-`. One a project's
+/// previews share is named for its key, whole (`roll-previews-build-shared-<key>-…`: no
+/// preview's id reads so), never for a preview.
 pub fn build_image(of: &BuildRef) -> String {
     let tag = name_part(&of.revision, 100);
-    format!("roll-previews-build-{}-{}:{}", name_part(&of.change, 40), name_part(&of.service, 40), if tag.is_empty() { "none".into() } else { tag })
+    let whose = match &of.shared {
+        None => name_part(&of.change, 40),
+        Some(key) => format!("shared-{}", name_part(key, 64)),
+    };
+    format!("roll-previews-build-{whose}-{}:{}", name_part(&of.service, 40), if tag.is_empty() { "none".into() } else { tag })
 }
 
 /// A build context past what one may hold ([`copy_context`]).
@@ -968,7 +984,8 @@ impl Isolation for Docker {
             serde_json::from_str::<Option<Vec<String>>>(j).ok().flatten().unwrap_or_default().into_iter().filter_map(|kv| kv.split_once('=').map(|(k, v)| (k.to_string(), v.to_string()))).collect()
         };
         let made = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_millis());
-        let labels = [(LABEL.to_string(), BUILD_KIND.to_string()), (build_label("change"), of.change.clone()), (build_label("service"), of.service.clone()), (build_label("revision"), of.revision.clone())];
+        let mut labels = vec![(LABEL.to_string(), BUILD_KIND.to_string()), (build_label("service"), of.service.clone()), (build_label("revision"), of.revision.clone())];
+        labels.extend(build_owner(of));
         let mut changes: Vec<String> = labels.iter().map(|(k, v)| format!("LABEL {k}={}", dockerfile_quoted(v))).collect();
         changes.push(format!("LABEL {}={made}", build_label("made")));
         changes.push(format!("LABEL {}={}", build_label("bytes"), bytes.trim()));
@@ -992,6 +1009,7 @@ impl Isolation for Docker {
     }
 
     /// This daemon's only: with no home ([`set_home`]) it can't tell whose an image is, so none.
+    /// A preview's are the ones labelled with it: a shared build has no such label.
     async fn builds(&self, change: Option<&str>) -> Vec<KeptBuild> {
         let Some(home) = home_label() else { return Vec::new() };
         let mut args = vec!["image".to_string(), "ls".into(), "-q".into(), "--no-trunc".into(), "--filter".into(), format!("label={LABEL}={BUILD_KIND}"), "--filter".into(), format!("label={home}")];
@@ -1019,7 +1037,8 @@ impl Isolation for Docker {
                 }
                 let labels: std::collections::BTreeMap<String, String> = serde_json::from_str::<Option<_>>(labels).ok().flatten().unwrap_or_default();
                 let of = |k: &str| labels.get(&build_label(k)).cloned().unwrap_or_default();
-                let build = BuildRef { change: of("change"), service: of("service"), revision: of("revision") };
+                let shared = labels.get(&build_label("shared")).cloned();
+                let build = BuildRef { change: of(if shared.is_some() { "project" } else { "change" }), service: of("service"), revision: of("revision"), shared };
                 let name = build_image(&build);
                 Some(KeptBuild {
                     id: id.to_string(),
@@ -1057,12 +1076,12 @@ impl Isolation for Docker {
         // `bytes` isn't a number: the image counts whole ([`Isolation::builds`]).
         let mut labels = vec![
             format!("{LABEL}={BUILD_KIND}"),
-            format!("{}={}", build_label("change"), b.of.change),
             format!("{}={}", build_label("service"), b.of.service),
             format!("{}={}", build_label("revision"), b.of.revision),
             format!("{}={made}", build_label("made")),
             format!("{}=image", build_label("bytes")),
         ];
+        labels.extend(build_owner(b.of).into_iter().map(|(k, v)| format!("{k}={v}")));
         labels.extend(home_label());
         let mut cmd = tenant_cli(&on.config).await;
         cmd.env("BUILDX_NO_DEFAULT_ATTESTATIONS", "1");

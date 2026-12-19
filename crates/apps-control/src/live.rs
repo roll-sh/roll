@@ -60,6 +60,9 @@ pub struct Template {
     /// a template made again for an old deployment holds the credentials current then
     /// (`rotate.rs`).
     pub built: (i64, i64),
+    /// Held for its maker ([`crate::Apps::template_kept`]): its running instances are kept, made
+    /// of none of the environment's variables, and no other starts.
+    pub held: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1040,6 +1043,7 @@ impl EnvLive {
     /// takeover never keeps it as one).
     async fn make_run(&self, tpl: &Template, name: Option<String>) -> anyhow::Result<Arc<Inst>> {
         anyhow::ensure!(!self.closed.load(Ordering::SeqCst), "this environment was torn down");
+        anyhow::ensure!(!tpl.held, "nothing starts here: this environment {}", crate::deploy::PROTECTED_HOLD_WHY);
         let mut spec = tpl.spec.clone();
         spec.name = match name {
             Some(n) => n,
@@ -3231,6 +3235,7 @@ mod tests {
             edge_service: String::new(),
             intercept_hosts: Vec::new(),
             built: (0, 0),
+            held: false,
         })
     }
 

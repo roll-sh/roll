@@ -8,7 +8,9 @@
 //! ([`Apps::template_columns`], [`Apps::pg_columns`]), or it's a 400 before anything else runs.
 //! Names are quoted (MySQL's backticks and Postgres' double quotes, each doubled inside); values
 //! never reach SQL as text: MySQL's are hex literals, Postgres' dollar-quoted constants with a tag
-//! the value doesn't hold, MongoDB's JSON strings (and the number or ObjectId they spell).
+//! the value doesn't hold, MongoDB's JSON strings (and the number or ObjectId they spell). A
+//! `before` or `after` value is a date (or a date and time) the server reads and writes again from
+//! its digits, never the request's text.
 
 use crate::data_source::Source;
 use crate::integrations::Acting;
@@ -56,7 +58,8 @@ pub struct SortBy {
 pub struct Filter {
     pub column: String,
     pub op: Op,
-    /// The value `eq`, `ne`, `lt`, `gt` and `contains` compare with; none for `is_null` and `not_null`.
+    /// The value `eq`, `ne`, `lt`, `gt`, `contains`, `before` and `after` compare with, or the key
+    /// `has_key` looks for; none for `is_null`, `not_null`, `is_true` and `is_false`.
     pub value: Option<String>,
 }
 
@@ -70,12 +73,62 @@ pub enum Op {
     Contains,
     IsNull,
     NotNull,
+    /// A date or timestamp earlier than the value's ([`moment`]).
+    Before,
+    /// A date or timestamp later than the value's.
+    After,
+    IsTrue,
+    IsFalse,
+    /// A JSON object holding the key `value` at its top (Postgres' `?` on an object, MySQL's
+    /// `JSON_CONTAINS_PATH`, MongoDB's `$exists`). An array, a string or a number never has one,
+    /// but on MongoDB, whose path steps into arrays, an array of objects one of which has the key
+    /// does, as an array does for a key of digits (its element there).
+    HasKey,
 }
 
 impl Op {
     fn takes_value(self) -> bool {
-        !matches!(self, Op::IsNull | Op::NotNull)
+        !matches!(self, Op::IsNull | Op::NotNull | Op::IsTrue | Op::IsFalse)
     }
+}
+
+/// A `before` or `after` value as the server writes it again: `YYYY-MM-DD`, or that and a time
+/// (`T` or a space, `HH:MM`, then `:SS` and up to six digits of a fraction, as a browser's date
+/// and datetime-local inputs write them) as `YYYY-MM-DD HH:MM:SS[.ffffff]`. No time zone: the
+/// database's own (MySQL's session's, Postgres' `TimeZone`; MongoDB's UTC). Only digits, `-`,
+/// `:`, `.` and a space come out, so it's safe as SQL text; none for anything else, a day the
+/// month hasn't (`2024-04-31`, `2023-02-29`) too.
+pub(crate) fn moment(v: &str) -> Option<String> {
+    let b = v.as_bytes();
+    let digits = |from: usize, n: usize| b.get(from..from + n).filter(|d| d.iter().all(u8::is_ascii_digit)).map(|d| d.iter().fold(0u32, |a, x| a * 10 + u32::from(x - b'0')));
+    let at = |i: usize, c: u8| b.get(i) == Some(&c);
+    let (year, month, day) = (digits(0, 4)?, digits(5, 2)?, digits(8, 2)?);
+    let days = match month {
+        2 if year % 4 == 0 && (year % 100 != 0 || year % 400 == 0) => 29,
+        2 => 28,
+        4 | 6 | 9 | 11 => 30,
+        _ => 31,
+    };
+    if !at(4, b'-') || !at(7, b'-') || !(1..=12).contains(&month) || !(1..=days).contains(&day) {
+        return None;
+    }
+    if b.len() == 10 {
+        return Some(v.to_string());
+    }
+    let (hour, minute) = (digits(11, 2)?, digits(14, 2)?);
+    if !(at(10, b'T') || at(10, b' ')) || !at(13, b':') || hour > 23 || minute > 59 {
+        return None;
+    }
+    let second = match b.len() {
+        16 => 0,
+        _ if at(16, b':') => digits(17, 2).filter(|s| *s <= 59)?,
+        _ => return None,
+    };
+    let fraction = match &v[16.min(v.len())..] {
+        r if r.len() <= 3 => "",
+        r => r[3..].strip_prefix('.').filter(|f| (1..=6).contains(&f.len()) && f.bytes().all(|d| d.is_ascii_digit()))?,
+    };
+    Some(format!("{} {hour:02}:{minute:02}:{second:02}{}{fraction}", &v[..10], if fraction.is_empty() { "" } else { "." }))
 }
 
 impl Browse {
@@ -102,6 +155,8 @@ impl Browse {
                 (true, None) => return bad(format!("a filter on {} takes a value to compare with", f.column)),
                 (false, Some(_)) => return bad("is_null and not_null take no value".into()),
                 (_, Some(v)) if v.len() > MAX_VALUE || v.contains('\0') => return bad(format!("a filter's value is at most {} KiB with no NUL", MAX_VALUE >> 10)),
+                (_, Some(v)) if matches!(f.op, Op::Before | Op::After) && moment(v).is_none() => return bad(format!("before and after take a date, YYYY-MM-DD, or a date and time, YYYY-MM-DDTHH:MM[:SS[.ffffff]], not {v:?}")),
+                (_, Some(v)) if f.op == Op::HasKey && v.is_empty() => return bad("has_key takes the key to look for".into()),
                 _ => {}
             }
         }
@@ -173,6 +228,17 @@ pub fn mysql(b: &Browse, rows: usize, key: Shape<'_>) -> String {
                 }
                 Op::IsNull => format!("{c} IS NULL"),
                 Op::NotNull => format!("{c} IS NOT NULL"),
+                Op::IsTrue => format!("{c} IS TRUE"),
+                Op::IsFalse => format!("{c} IS FALSE"),
+                // A date alone is a DATE, with a time a DATETIME: either compares with a DATE,
+                // DATETIME or TIMESTAMP column. One that isn't a moment matches nothing (check
+                // refused it already).
+                Op::Before | Op::After => match moment(v) {
+                    Some(m) => format!("{c} {} {}'{m}'", if f.op == Op::Before { "<" } else { ">" }, if m.len() == 10 { "DATE" } else { "TIMESTAMP" }),
+                    None => "FALSE".into(),
+                },
+                // The path `$."<key>"`, the key a JSON string (its `"` and `\` escaped), sent as hex.
+                Op::HasKey => format!("JSON_CONTAINS_PATH({c}, 'one', {})", mysql_value(&format!("$.{}", Value::String(v.to_string())))),
             }
         })
         .collect();
@@ -226,6 +292,17 @@ pub fn postgres(b: &Browse, rows: usize, key: Shape<'_>) -> String {
                 Op::Contains => format!("pg_catalog.strpos({c}::pg_catalog.text, {}) {} 0", pg_value(v), op(">")),
                 Op::IsNull => format!("{c} IS NULL"),
                 Op::NotNull => format!("{c} IS NOT NULL"),
+                Op::IsTrue => format!("{c} IS TRUE"),
+                Op::IsFalse => format!("{c} IS FALSE"),
+                // Untyped, as `lt` and `gt` are: it takes the column's type (a date, a timestamp
+                // in the session's zone).
+                Op::Before | Op::After => match moment(v) {
+                    Some(m) => format!("{c} {} {}", op(if f.op == Op::Before { "<" } else { ">" }), pg_value(&m)),
+                    None => "false".into(),
+                },
+                // `json` and `jsonb` alike (text holding JSON too). An object's key only: `?`
+                // alone also takes a string in a top-level array, or a string (review 34, nit 3).
+                Op::HasKey => format!("(pg_catalog.jsonb_typeof({c}::pg_catalog.jsonb) {} 'object' AND {c}::pg_catalog.jsonb {} {})", op("="), op("?"), pg_value(v)),
             }
         })
         .collect();
@@ -268,7 +345,7 @@ pub fn mongo(b: &Browse, rows: usize) -> Result<String> {
         .map(|f| {
             let v = Browse::value(f);
             let one = |op: &str, x: Value| json!({ f.column.as_str(): { op: x } });
-            match f.op {
+            Ok(match f.op {
                 Op::Eq => one("$in", Value::Array(mongo_values(v))),
                 Op::Ne => one("$nin", Value::Array(mongo_values(v))),
                 Op::Lt | Op::Gt => {
@@ -281,9 +358,22 @@ pub fn mongo(b: &Browse, rows: usize) -> Result<String> {
                 }
                 Op::IsNull => json!({ f.column.as_str(): null }),
                 Op::NotNull => one("$ne", Value::Null),
-            }
+                Op::IsTrue => json!({ f.column.as_str(): true }),
+                Op::IsFalse => json!({ f.column.as_str(): false }),
+                // A BSON date in UTC, to the millisecond (a JavaScript date's own).
+                Op::Before | Op::After => {
+                    let m = moment(v).ok_or_else(|| Error::BadRequest(format!("before and after take a date, not {v:?}")))?;
+                    let at = format!("{}T{}Z", &m[..10], if m.len() == 10 { "00:00:00" } else { &m[11..m.len().min(23)] });
+                    one(if f.op == Op::Before { "$lt" } else { "$gt" }, json!({ "$date": at }))
+                }
+                // `<field>.<key>` is a path: a key with a `.` (or starting with `$`) reads as more.
+                Op::HasKey => match v.contains('.') || v.starts_with('$') {
+                    false => json!({ format!("{}.{v}", f.column): { "$exists": true } }),
+                    true => return Err(Error::BadRequest(format!("has_key on MongoDB takes a key with no . that doesn't start with $, not {v:?}"))),
+                },
+            })
         })
-        .collect();
+        .collect::<Result<_>>()?;
     let mut q = json!({ "find": b.table, "limit": rows });
     if !conds.is_empty() {
         q["filter"] = json!({ "$and": conds });
@@ -416,6 +506,47 @@ mod tests {
         assert!(postgres(&plain, 1, Shape { columns: &all, unique: false, binary: &[] }).contains("ORDER BY \"a\"::pg_catalog.text, \"a`b\"\"c'd\\e%f_g!h$v$i\"::pg_catalog.text LIMIT"));
         let q: Value = serde_json::from_str(&mongo(&plain, 1).unwrap()).unwrap();
         assert_eq!(q["sort"], json!([["_id", 1]]));
+    }
+
+    /// The type-aware operators (README, "Data tab"): a date the server writes again from its
+    /// digits, a boolean, a JSON key sent as hex or dollar-quoted, on each source.
+    #[test]
+    fn dates_booleans_and_json_keys_are_built_by_the_server() {
+        assert_eq!(moment("2024-02-29").as_deref(), Some("2024-02-29"));
+        assert_eq!(moment("2024-02-29T07:05").as_deref(), Some("2024-02-29 07:05:00"));
+        assert_eq!(moment("2024-02-29 07:05:09.123456").as_deref(), Some("2024-02-29 07:05:09.123456"));
+        assert_eq!(moment("2000-02-29").as_deref(), Some("2000-02-29"));
+        assert_eq!(moment("2024-04-30").as_deref(), Some("2024-04-30"));
+        for bad in ["2023-02-29", "2024-04-31", "2024-02-30", "1900-02-29", "2024-11-31T10:00", "2024-13-01", "2024-01-01T24:00", "2024-01-01T10:00Z", "2024-01-01'; DROP TABLE t; --", "2024-01-01 10:00:00.", "２０２４-01-01", "", HOSTILE] {
+            assert_eq!(moment(bad), None, "{bad}");
+            let b = browse(Op::Before, Some(bad));
+            assert!(b.check(&Source::Template).is_err(), "{bad}");
+            assert!(mysql(&b, 1, Shape::default()).contains(" WHERE FALSE ORDER"), "never the request's text");
+            assert!(postgres(&b, 1, Shape::default()).contains(" WHERE false ORDER"));
+            assert!(mongo(&b, 1).is_err());
+        }
+        let c = "`a``b\"c'd\\e%f_g!h$v$i`";
+        let at = |op, v| mysql(&browse(op, Some(v)), 1, Shape::default());
+        assert!(at(Op::Before, "2024-01-02").contains(&format!("WHERE {c} < DATE'2024-01-02' ORDER")), "{}", at(Op::Before, "2024-01-02"));
+        assert!(at(Op::After, "2024-01-02T03:04").contains(&format!("WHERE {c} > TIMESTAMP'2024-01-02 03:04:00' ORDER")));
+        assert!(mysql(&browse(Op::IsTrue, None), 1, Shape::default()).contains(&format!("WHERE {c} IS TRUE ORDER")));
+        // The key a JSON string in the path `$."…"`, all of it hex.
+        let path: String = "$.\"a`b\\\"c'd\\\\e%f_g!h$v$i\"".bytes().map(|b| format!("{b:02x}")).collect();
+        let q = at(Op::HasKey, HOSTILE);
+        assert!(q.contains(&format!("WHERE JSON_CONTAINS_PATH({c}, 'one', _utf8mb4 X'{path}') ORDER")), "{q}");
+        assert!(crate::template_data::mysql_statement(&q).is_ok(), "{q}");
+        let pc = "\"a`b\"\"c'd\\e%f_g!h$v$i\"";
+        assert!(postgres(&browse(Op::After, Some("2024-01-02 03:04:05.5")), 1, Shape::default()).contains(&format!("WHERE {pc} OPERATOR(pg_catalog.>) $v$2024-01-02 03:04:05.5$v$ ORDER")));
+        assert!(postgres(&browse(Op::IsFalse, None), 1, Shape::default()).contains(&format!("WHERE {pc} IS FALSE ORDER")));
+        assert!(postgres(&browse(Op::HasKey, Some(HOSTILE)), 1, Shape::default()).contains(&format!("WHERE (pg_catalog.jsonb_typeof({pc}::pg_catalog.jsonb) OPERATOR(pg_catalog.=) 'object' AND {pc}::pg_catalog.jsonb OPERATOR(pg_catalog.?) $v1${HOSTILE}$v1$) ORDER")));
+        let filter = |op, v: Option<&str>| serde_json::from_str::<Value>(&mongo(&browse(op, v), 1).unwrap()).unwrap()["filter"]["$and"][0].clone();
+        assert_eq!(filter(Op::Before, Some("2024-01-02")), json!({ HOSTILE: { "$lt": { "$date": "2024-01-02T00:00:00Z" } } }));
+        assert_eq!(filter(Op::After, Some("2024-01-02T03:04:05.123456")), json!({ HOSTILE: { "$gt": { "$date": "2024-01-02T03:04:05.123Z" } } }));
+        assert_eq!(filter(Op::IsTrue, None), json!({ HOSTILE: true }));
+        assert_eq!(filter(Op::HasKey, Some("plan")), json!({ format!("{HOSTILE}.plan"): { "$exists": true } }));
+        assert!(mongo(&browse(Op::HasKey, Some("a.b")), 1).is_err() && mongo(&browse(Op::HasKey, Some("$where")), 1).is_err(), "a key is one key");
+        assert!(!browse(Op::IsTrue, Some("x")).check(&Source::Template).is_ok(), "is_true takes no value");
+        assert!(!browse(Op::HasKey, Some("")).check(&Source::Template).is_ok(), "a key to look for");
     }
 
     #[test]

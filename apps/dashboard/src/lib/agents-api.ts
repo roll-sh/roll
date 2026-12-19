@@ -1753,6 +1753,8 @@ export type Command =
       thread?: ThreadId;
       branch: string;
       mcp: BotMcp;
+      /** The turn's other MCP servers: roll's platform MCP with the turn's grant (docs/code/bots.md §5.14). */
+      more_mcp?: BotMcp[];
       isolated?: boolean;
       /** The org's pool for this turn (docs/code/bots.md §6.3). */
       pool?: BotPool;
@@ -2037,7 +2039,9 @@ export type StreamEvent =
   /** A roll bot changed: the whole `Bot` of `bots-api.ts`, kept whole here. No cursor; the newest `updated_at` wins. */
   | { type: "bot"; bot: Record<string, unknown> }
   /** A roll bot's request opened or moved on: `InboxItem` of `bots-api.ts`, upserted by `request.id`. No cursor. */
-  | { type: "bot_request"; item: Record<string, unknown> };
+  | { type: "bot_request"; item: Record<string, unknown> }
+  /** The signed-in person's own profile changed (bots.md §7.9): the whole `Profile` of `bots-api.ts`, only on their own owner's stream. No cursor. */
+  | { type: "profile"; profile: Record<string, unknown> };
 
 /** `GET`/`PUT /v1/code/agents/{owner}/canvas`: the canvas as the owner arranged it (opaque here). */
 export interface SavedCanvas {
@@ -3008,6 +3012,7 @@ export const commandD: Decoder<Command> = tagged("type", {
       thread: optional(str),
       branch: str,
       mcp: obj<BotMcp>({ name: str, url: str, headers: withDefault(map(str), () => ({})) }),
+      more_mcp: optional(array(obj<BotMcp>({ name: str, url: str, headers: withDefault(map(str), () => ({})) }))),
       isolated: optional(bool),
       pool: optional(obj<BotPool>({ base_url: str, client: str, sealed: sealedSecretD })),
       gateway: optional(obj<BotGateway>({ base_url: str, client: str, sealed: optional(sealedSecretD) })),
@@ -3190,6 +3195,7 @@ export const streamEventD: Decoder<StreamEvent> = tagged("type", {
   bot_session: obj<{ session: Record<string, unknown> }>({ session: jsonObjectD }),
   bot: obj<{ bot: Record<string, unknown> }>({ bot: jsonObjectD }),
   bot_request: obj<{ item: Record<string, unknown> }>({ item: jsonObjectD }),
+  profile: obj<{ profile: Record<string, unknown> }>({ profile: jsonObjectD }),
 } satisfies Record<StreamEvent["type"], Decoder<object>>);
 
 /** The canvas document: any JSON object (the canvas parses it), kept whole. */

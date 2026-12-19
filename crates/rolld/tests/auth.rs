@@ -330,8 +330,10 @@ async fn every_control_plane_route_needs_the_operator_token() {
     assert_ne!(upgrade(Some(DASHBOARD), Some(cookie.clone()), None).await, 403, "a session's WebSocket from the dashboard");
     // A public route is public with a session too: a plain form's POST (an unsubscribe page's
     // button, signed in on the API's site) carries no CSRF header and isn't refused for it.
-    let form = http.post(format!("{api}/v1/apps/unsubscribe?t=not-a-token")).header("cookie", &cookie).header("content-type", "application/x-www-form-urlencoded").body("List-Unsubscribe=One-Click").send().await.unwrap();
-    assert_eq!(form.status().as_u16(), 400, "the page for a bad token, not a CSRF refusal");
+    for page in ["/v1/apps/unsubscribe", "/v1/code/email/unsubscribe"] {
+        let form = http.post(format!("{api}{page}?t=not-a-token")).header("cookie", &cookie).header("content-type", "application/x-www-form-urlencoded").body("List-Unsubscribe=One-Click").send().await.unwrap();
+        assert_eq!(form.status().as_u16(), 400, "{page}: the page for a bad token, not a CSRF refusal");
+    }
     // Disabling the account cuts off what the person made in roll code too, not just the session:
     // a token minted with the session stops working at once.
     let session: serde_json::Value = http.get(format!("{api}/v1/accounts/session")).header("cookie", &cookie).send().await.unwrap().json().await.unwrap();
@@ -374,8 +376,8 @@ async fn every_control_plane_route_needs_the_operator_token() {
     let as_ada: serde_json::Value = http.get(format!("{api}/v1/code")).bearer_auth(&adas).send().await.unwrap().json().await.unwrap();
     assert_eq!((as_ada["auth"]["caller"]["kind"].as_str(), as_ada["auth"]["caller"]["owner"].as_str()), (Some("owner"), Some("ada")), "{as_ada}");
     let projects = http.get(format!("{api}/v1/workspace/projects")).bearer_auth(&adas).send().await.unwrap().status();
-    let operators = http.get(format!("{api}/v1/redis/databases")).bearer_auth(&adas).send().await.unwrap().status();
-    assert!(projects.is_success() && operators == 403, "projects {projects}, redis {operators}");
+    let operators = http.get(format!("{api}/v1/streams")).bearer_auth(&adas).send().await.unwrap().status();
+    assert!(projects.is_success() && operators == 403, "projects {projects}, streams {operators}");
     // Members (docs/members.md): a project she isn't a member of doesn't exist for her session,
     // nor for her token; her own (she made it: its owner) answers both.
     let theirs: serde_json::Value = http.post(format!("{api}/v1/workspace/projects")).header("authorization", &operator).json(&serde_json::json!({ "name": "theirs" })).send().await.unwrap().json().await.unwrap();
@@ -1383,6 +1385,139 @@ async fn no_previews_answer_shows_a_credential_to_a_grant_that_cant_reveal() {
     }
 }
 
+/// What roll previews writes into roll code for a person's own token is decided as that token's
+/// own request to roll code would be (MCP gap review 16): Ada's token that writes previews and
+/// the repo's code is listed her repo's bots, asks one about a note (her comment on the change)
+/// and makes the note a work item, where her token that only reads the code is refused each,
+/// saying why. A session's rules hold only its person's projects' products, never roll code, so
+/// on a session roll code decides for the person: Bob, a developer in her project (who writes its
+/// previews) with no rights on `ada/web`, neither resolves her note (a review on the change as
+/// him) nor makes it a work item, and nothing is written; Ada's own session does both.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_persons_token_that_writes_the_repo_asks_a_previews_bot() {
+    let home = tempfile::tempdir().unwrap();
+    let env = vec![
+        ("ROLL_ADMIN_TOKEN", TOKEN.to_string()),
+        ("ROLL_DASHBOARD_ORIGIN", DASHBOARD.to_string()),
+        ("ROLL_PRODUCTS", "code".to_string()),
+        ("ROLL_ACCOUNTS_OUTBOX", home.path().join("outbox").display().to_string()),
+        ("ROLL_SECRET_KEY", "fake-deployment-key-for-the-previews-ask-test".to_string()),
+    ];
+    let mut cmd = rolld(home.path(), &[], &env);
+    let started = common::on_any_port(&mut cmd, common::LISTENERS, home.path());
+    let mut child = cmd.stdout(Stdio::null()).spawn().expect("rolld starts");
+    let api = started.addrs(&mut child).await.url("api");
+    let _d = Rolld(child);
+    let http = reqwest::Client::builder().timeout(Duration::from_secs(60)).build().unwrap();
+    let up = std::time::Instant::now();
+    while !http.get(format!("{api}/v1/info")).bearer_auth(TOKEN).send().await.is_ok_and(|r| r.status().is_success()) {
+        assert!(up.elapsed() < Duration::from_secs(60), "rolld didn't answer:\n{}", started.tail());
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    let cookie = sign_in(&http, &api, &home.path().join("outbox"), "ada@example.com").await;
+    let session: serde_json::Value = http.get(format!("{api}/v1/accounts/session")).header("cookie", &cookie).send().await.unwrap().json().await.unwrap();
+    let csrf = session["csrf"].as_str().unwrap().to_string();
+    // A request with a bearer token (the operator's, one of Ada's), or with her session (`None`).
+    let call = |bearer: Option<&str>, method: reqwest::Method, path: String, body: Option<serde_json::Value>| {
+        let mut req = http.request(method, format!("{api}{path}"));
+        req = match bearer {
+            Some(b) => req.bearer_auth(b),
+            None => req.header("cookie", &cookie).header("origin", DASHBOARD).header("x-roll-csrf", &csrf),
+        };
+        if let Some(b) = body {
+            req = req.json(&b);
+        }
+        async move {
+            let r = req.send().await.unwrap_or_else(|e| panic!("{path}: {e}"));
+            (r.status().as_u16(), r.json::<serde_json::Value>().await.unwrap_or_default())
+        }
+    };
+    let ok = |(status, body): (u16, serde_json::Value)| {
+        assert!(status < 300, "{status} {body}");
+        body
+    };
+    let (get, post, put) = (reqwest::Method::GET, reqwest::Method::POST, reqwest::Method::PUT);
+    // Ada's project with her own repo `ada/web` on its canvas and previews on; her bot `rev`,
+    // which may write the repo; a change, its preview, and her note on it.
+    let project = ok(call(None, post.clone(), "/v1/workspace/projects".into(), Some(serde_json::json!({ "name": "shop" }))).await)["id"].as_str().unwrap().to_string();
+    ok(call(Some(TOKEN), post.clone(), "/v1/code/repos".into(), Some(serde_json::json!({ "owner": "ada", "name": "web" }))).await);
+    ok(call(Some(TOKEN), post.clone(), "/v1/code/repos/ada/web/land".into(), Some(serde_json::json!({ "message": "one", "files": { "index.html": { "content": "one" } } }))).await);
+    ok(call(Some(TOKEN), put.clone(), format!("/v1/workspace/projects/{project}/resources/repo/ada%2Fweb"), Some(serde_json::json!({ "x": 0, "y": 0 }))).await);
+    ok(call(Some(TOKEN), put, format!("/v1/previews/projects/{project}/settings"), Some(serde_json::json!({ "enabled": true }))).await);
+    let bot = serde_json::json!({ "handle": "rev", "display_name": "Rev", "provider": "claude", "home": { "kind": "sandbox" }, "instructions": "Fix what you're asked.", "access": [{ "repo": "ada/web", "level": "write" }] });
+    ok(call(Some(TOKEN), post.clone(), "/v1/code/agents/ada/bots".into(), Some(bot)).await);
+    let change = ok(call(Some(TOKEN), post.clone(), "/v1/code/repos/ada/web/changes".into(), Some(serde_json::json!({ "title": "two", "message": "two", "base": "main", "files": { "index.html": { "content": "two" } } }))).await)["id"].as_str().unwrap().to_string();
+    let preview = ok(call(Some(TOKEN), post.clone(), "/v1/previews".into(), Some(serde_json::json!({ "project": project, "repo": "ada/web", "change": change }))).await)["id"].as_str().unwrap().to_string();
+    let said = "**Feedback on the preview** · `/cart` · `button.pay`\n\nThe Pay button is cut off";
+    let note = ok(call(None, post.clone(), format!("/v1/code/changes/{change}/reviews"), Some(serde_json::json!({ "verdict": "comment", "body": said }))).await)["id"].as_str().unwrap().to_string();
+    // Two tokens of hers, as she'd make them for an agent: both write previews; one writes roll
+    // code, the other only reads it.
+    let mut tokens = Vec::new();
+    for (name, code) in [("reads-code", serde_json::json!({ "read": "allow" })), ("writes-code", serde_json::json!({ "read": "allow", "write": "allow" }))] {
+        let rules = serde_json::json!([
+            { "product": "previews", "resources": "*", "actions": { "read": "allow", "write": "allow" } },
+            { "product": "code", "resources": "*", "actions": code },
+        ]);
+        tokens.push(ok(call(None, post.clone(), "/v1/access/tokens".into(), Some(serde_json::json!({ "name": name, "rules": rules }))).await)["token"].as_str().unwrap().to_string());
+    }
+    let (reads, writes) = (tokens[0].as_str(), tokens[1].as_str());
+    let ask = serde_json::json!({ "bot": "rev", "note": note, "text": "can you fix this?" });
+
+    // The one that only reads the code: told no bots and why, and neither asks nor files.
+    let (s, listed) = call(Some(reads), get.clone(), format!("/v1/previews/{preview}/ask"), None).await;
+    assert!(s == 200 && listed["bots"].as_array().is_some_and(Vec::is_empty) && listed["why"].as_str().is_some_and(|w| w.contains("this grant doesn't")), "{s} {listed}");
+    for (path, body) in [(format!("/v1/previews/{preview}/ask"), Some(ask.clone())), (format!("/v1/previews/{preview}/notes/{note}/work"), None)] {
+        let (s, refused) = call(Some(reads), post.clone(), path.clone(), body).await;
+        assert!(s == 403 && refused["error"].as_str().is_some_and(|e| e.contains("writes ada/web's code: this grant doesn't")), "{path}: {s} {refused}");
+    }
+    // Bob's session, a developer in her project: he writes its previews, but not ada/web's code,
+    // so roll code says no to a review on the change as him and to a work item on the repo.
+    let bobs = sign_in(&http, &api, &home.path().join("outbox"), "bob@example.com").await;
+    let bob_session: serde_json::Value = http.get(format!("{api}/v1/accounts/session")).header("cookie", &bobs).send().await.unwrap().json().await.unwrap();
+    let bob_csrf = bob_session["csrf"].as_str().unwrap().to_string();
+    let bob = |method: reqwest::Method, path: String| {
+        let req = http.request(method, format!("{api}{path}")).header("cookie", &bobs).header("origin", DASHBOARD).header("x-roll-csrf", &bob_csrf);
+        async move {
+            let r = req.send().await.unwrap_or_else(|e| panic!("{path}: {e}"));
+            (r.status().as_u16(), r.json::<serde_json::Value>().await.unwrap_or_default())
+        }
+    };
+    let invite = ok(call(None, post.clone(), format!("/v1/workspace/projects/{project}/invites"), Some(serde_json::json!({ "email": "bob@example.com", "role": "developer" }))).await);
+    let invite = invite["url"].as_str().unwrap().split("token=").nth(1).unwrap().to_string();
+    ok(bob(post.clone(), format!("/v1/workspace/invites/{invite}/accept")).await);
+    ok(bob(get.clone(), format!("/v1/previews/{preview}")).await);
+    let reviews = || call(Some(TOKEN), get.clone(), format!("/v1/code/changes/{change}/reviews"), None);
+    let reviewed = ok(reviews().await);
+    for then in ["resolve", "work"] {
+        let (s, refused) = bob(post.clone(), format!("/v1/previews/{preview}/notes/{note}/{then}")).await;
+        assert!(s == 403 && refused["error"].as_str().is_some_and(|e| e.contains("writes ada/web's code: this grant doesn't")), "{then}: {s} {refused}");
+    }
+    assert_eq!(ok(reviews().await), reviewed, "no review on the change as Bob");
+    let work = || call(Some(TOKEN), get.clone(), "/v1/code/repos/ada/web/work".into(), None);
+    assert!(ok(work().await).as_array().is_some_and(Vec::is_empty), "no work item");
+
+    let conversation = || call(Some(TOKEN), get.clone(), format!("/v1/code/changes/{change}/comments"), None);
+    let before = ok(conversation().await);
+
+    // The one that writes it: roll code's own list of her bots there, and her comment on the
+    // change, mentioning the bot.
+    let (s, listed) = call(Some(writes), get.clone(), format!("/v1/previews/{preview}/ask"), None).await;
+    assert!(s == 200 && listed["bots"][0]["name"] == "rev", "{s} {listed}");
+    let (s, asked) = call(Some(writes), post.clone(), format!("/v1/previews/{preview}/ask"), Some(ask)).await;
+    assert!(s == 201 && asked["bot"] == "rev" && asked["comment"].is_string(), "{s} {asked}");
+    let after = ok(conversation().await);
+    assert!(before.to_string().matches("@rev can you fix this?").count() == 0 && after.to_string().matches("@rev can you fix this?").count() == 1, "one comment, after the token that writes asked: {after}");
+    let (s, made) = call(Some(writes), post.clone(), format!("/v1/previews/{preview}/notes/{note}/work"), None).await;
+    assert!(s == 200 && made["number"].is_u64(), "{s} {made}");
+    // Ada's session: she writes ada/web, so roll code lets her (the same item, once a note), and
+    // her resolve is said on the change as her.
+    let (s, again) = call(None, post.clone(), format!("/v1/previews/{preview}/notes/{note}/work"), None).await;
+    assert!(s == 200 && again["number"] == made["number"], "{s} {again}");
+    ok(call(None, post, format!("/v1/previews/{preview}/notes/{note}/resolve"), None).await);
+    let said = ok(reviews().await);
+    assert!(said.as_array().is_some_and(|r| r.len() > reviewed.as_array().unwrap().len()), "her resolve is said on the change: {said}");
+}
+
 /// A search cluster homed in a project its owner doesn't manage, with no hand-over ever decided for
 /// it (as a person's token could make one before members: a create in someone else's project), is
 /// never handed to that project: at start its home is dropped and the cluster stays its owner's;
@@ -1589,6 +1724,289 @@ async fn a_developer_writes_a_search_cluster_only_while_it_isnt_protected() {
     assert_eq!(does(ada, reqwest::Method::GET, "/v1/search/clusters/stray".into(), None, None).await.0, 404, "nothing was made");
     let (s, v) = does(ada, reqwest::Method::POST, "/v1/search/clusters".into(), Some(serde_json::json!({ "name": "kept", "parent": parent })), Some(&project)).await;
     assert_eq!(s, 200, "a branch named into its parent's project: {v}");
+}
+
+/// Postgres', Redis' and roll apps' routes for a project's members (docs/members.md, the role
+/// tables): a developer makes a database in the project (at home there, theirs to write and
+/// reveal) but never deletes one or makes one protected; a viewer reads it and runs read-only
+/// commands, never sees a credential; once an admin protects it a developer only reads it; a
+/// stranger gets 404, and a database is never a person's own. On a service a developer adds an
+/// environment but not production, a viewer neither, and only an admin deletes.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_member_reaches_the_projects_databases_and_services_as_their_role_allows() {
+    let home = tempfile::tempdir().unwrap();
+    let env = vec![
+        ("ROLL_ADMIN_TOKEN", TOKEN.to_string()),
+        ("ROLL_DASHBOARD_ORIGIN", DASHBOARD.to_string()),
+        ("ROLL_PRODUCTS", "redis,apps".to_string()),
+        ("ROLL_ACCOUNTS_OUTBOX", home.path().join("outbox").display().to_string()),
+    ];
+    let mut cmd = rolld(home.path(), &[], &env);
+    let started = common::on_any_port(&mut cmd, common::LISTENERS, home.path());
+    let mut child = cmd.stdout(Stdio::null()).spawn().expect("rolld starts");
+    let api = started.addrs(&mut child).await.url("api");
+    let _d = Rolld(child);
+    let http = reqwest::Client::builder().timeout(Duration::from_secs(30)).build().unwrap();
+    let up = std::time::Instant::now();
+    while !http.get(format!("{api}/v1/info")).bearer_auth(TOKEN).send().await.is_ok_and(|r| r.status().is_success()) {
+        assert!(up.elapsed() < Duration::from_secs(60), "rolld didn't answer");
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    let mut people = Vec::new();
+    for email in ["ada@example.com", "bob@example.com", "cy@example.com", "dee@example.com"] {
+        let cookie = sign_in(&http, &api, &home.path().join("outbox"), email).await;
+        let session: serde_json::Value = http.get(format!("{api}/v1/accounts/session")).header("cookie", &cookie).send().await.unwrap().json().await.unwrap();
+        people.push((cookie, session["csrf"].as_str().unwrap().to_string()));
+    }
+    let does = |who: usize, method: reqwest::Method, path: String, body: Option<serde_json::Value>, project: Option<&str>| {
+        let (cookie, csrf) = &people[who];
+        let mut req = http.request(method, format!("{api}{path}")).header("cookie", cookie).header("origin", DASHBOARD).header("x-roll-csrf", csrf);
+        if let Some(p) = project {
+            req = req.header("x-roll-project", p);
+        }
+        if let Some(b) = body {
+            req = req.json(&b);
+        }
+        async move {
+            let r = req.send().await.unwrap();
+            let status = r.status().as_u16();
+            (status, r.json::<serde_json::Value>().await.unwrap_or_default())
+        }
+    };
+    use reqwest::Method as M;
+    let (ada, bob, cy, dee) = (0, 1, 2, 3);
+    let (s, p) = does(ada, M::POST, "/v1/workspace/projects".into(), Some(serde_json::json!({ "name": "shop" })), None).await;
+    assert_eq!(s, 201, "{p}");
+    let project = p["id"].as_str().unwrap().to_string();
+    for (who, email, role) in [(bob, "bob@example.com", "developer"), (cy, "cy@example.com", "viewer")] {
+        let (s, inv) = does(ada, M::POST, format!("/v1/workspace/projects/{project}/invites"), Some(serde_json::json!({ "email": email, "role": role })), None).await;
+        assert_eq!(s, 201, "{inv}");
+        let token = inv["url"].as_str().unwrap().split("token=").nth(1).unwrap().to_string();
+        assert_eq!(does(who, M::POST, format!("/v1/workspace/invites/{token}/accept"), None, None).await.0, 200);
+    }
+    // A developer makes a database in the project: unprotected, with its credentials.
+    let (s, db) = does(bob, M::POST, "/v1/redis/databases".into(), Some(serde_json::json!({ "name": "cache" })), Some(&project)).await;
+    assert_eq!((s, db["protected"].as_bool(), db["redis_url"].as_str().is_some_and(|u| u.starts_with("redis"))), (200, Some(false), true), "{db}");
+    let id = db["id"].as_str().unwrap().to_string();
+    let path = format!("/v1/redis/databases/{id}");
+    let command = |who: usize, words: &[&str]| does(who, M::POST, format!("{path}/command"), Some(serde_json::json!({ "command": words })), None);
+    // A viewer reads it and runs what only reads, but holds no credential and writes nothing.
+    let (s, v) = does(cy, M::GET, path.clone(), None, None).await;
+    assert!(s == 200 && v["redis_url"] != db["redis_url"], "a viewer's answer is redacted: {v}");
+    assert_eq!(command(cy, &["DBSIZE"]).await.0, 200);
+    assert_eq!(command(cy, &["SET", "k", "v"]).await.0, 403);
+    assert_eq!(command(bob, &["SET", "k", "v"]).await.0, 200);
+    // A developer never deletes one, changes or asks for the mark, nor gives it a new password.
+    assert_eq!(does(bob, M::DELETE, path.clone(), None, None).await.0, 403);
+    assert_eq!(does(bob, M::POST, "/v1/redis/databases".into(), Some(serde_json::json!({ "name": "locked", "protected": true })), Some(&project)).await.0, 403);
+    assert_eq!(does(bob, M::PATCH, path.clone(), Some(serde_json::json!({ "protected": false })), None).await.0, 403);
+    assert_eq!(does(bob, M::POST, format!("{path}/password"), Some(serde_json::json!({})), None).await.0, 403);
+    // Protected by an admin: the developer reads it, and nothing that writes to it.
+    let (s, v) = does(ada, M::PATCH, path.clone(), Some(serde_json::json!({ "protected": true })), None).await;
+    assert_eq!((s, v["protected"].as_bool()), (200, Some(true)), "{v}");
+    assert_eq!(command(bob, &["SET", "k", "w"]).await.0, 403);
+    let (s, v) = does(bob, M::GET, path.clone(), None, None).await;
+    assert!(s == 200 && v["redis_url"] != db["redis_url"], "a developer's answer is redacted once it's protected: {v}");
+    // A branch of it is at home in its parent's project: the project's members reach it, nobody
+    // else does.
+    let (s, b) = does(ada, M::POST, format!("{path}/branches"), Some(serde_json::json!({ "name": "cache-copy" })), None).await;
+    assert_eq!(s, 200, "{b}");
+    let branch = format!("/v1/redis/databases/{}", b["id"].as_str().unwrap());
+    assert_eq!(does(bob, M::GET, branch.clone(), None, None).await.0, 200, "a branch is at home in its parent's project");
+    assert_eq!(does(dee, M::GET, branch, None, None).await.0, 404);
+    // Outside the project it isn't there; and a database is a project's, never a person's own.
+    assert_eq!(does(dee, M::GET, path.clone(), None, None).await.0, 404);
+    let (s, listed) = does(dee, M::GET, "/v1/redis/databases".into(), None, None).await;
+    assert!(s == 200 && !listed.to_string().contains(&id), "{listed}");
+    assert_eq!(does(bob, M::POST, "/v1/redis/databases".into(), Some(serde_json::json!({ "name": "mine" })), None).await.0, 403);
+    // A service: a developer adds an environment, not production; a viewer neither; a stranger
+    // doesn't see it; only an admin deletes.
+    let (s, svc) = does(ada, M::POST, format!("/v1/apps/projects/{project}/services"), Some(serde_json::json!({ "name": "web", "source": { "kind": "upload" } })), None).await;
+    assert_eq!(s, 201, "{svc}");
+    let svc = format!("/v1/apps/services/{}", svc["id"].as_str().unwrap());
+    assert_eq!(does(bob, M::GET, svc.clone(), None, None).await.0, 200);
+    let (s, v) = does(bob, M::PUT, format!("{svc}/environments/staging"), Some(serde_json::json!({})), None).await;
+    assert!(s < 300, "a developer adds staging: {s} {v}");
+    assert_eq!(does(bob, M::PUT, format!("{svc}/environments/production"), Some(serde_json::json!({})), None).await.0, 403);
+    assert_eq!(does(cy, M::PUT, format!("{svc}/environments/review"), Some(serde_json::json!({})), None).await.0, 403);
+    assert_eq!(does(dee, M::GET, svc.clone(), None, None).await.0, 404);
+    assert_eq!(does(bob, M::DELETE, svc.clone(), None, None).await.0, 403);
+    let values = |who: usize, env: &str| does(who, M::GET, format!("{svc}/environments/{env}/variables/values"), None, None);
+    assert_eq!(values(bob, "production").await.0, 403, "production's values are its admins'");
+    // Once the service links a database, production's links reach every environment without data
+    // of its own: staging is production's to a developer then (its REDIS_URL is the protected
+    // database's), and only an environment with data of its own (a branch) is theirs.
+    let (s, v) = does(ada, M::PUT, format!("{svc}/links/redis/{id}"), Some(serde_json::json!({})), None).await;
+    assert!(s < 300, "{s} {v}");
+    let (s, v) = values(bob, "staging").await;
+    assert_eq!(s, 403, "staging without data of its own gets production's links: {v}");
+    assert_eq!(does(bob, M::POST, format!("{svc}/environments/staging/deploys"), Some(serde_json::json!({})), None).await.0, 403);
+    let (s, v) = does(ada, M::PUT, format!("{svc}/environments/qa"), Some(serde_json::json!({ "data": "branch" })), None).await;
+    assert!(s < 300, "an admin gives qa data of its own: {s} {v}");
+    let (s, v) = values(bob, "qa").await;
+    assert_eq!(s, 200, "a developer reads an environment with data of its own: {v}");
+    // Nor copies staging's values into one that's theirs: a copy is a reveal where it comes from.
+    let (s, v) = does(bob, M::PATCH, format!("{svc}/environments/qa/variables"), Some(serde_json::json!({ "copy_from": "staging", "copy": ["REDIS_URL"] })), None).await;
+    assert_eq!(s, 403, "a copy from staging, which gets production's links, into qa: {v}");
+    // Deletes stay with admins.
+    let (s, scratch) = does(bob, M::POST, "/v1/redis/databases".into(), Some(serde_json::json!({ "name": "scratch" })), Some(&project)).await;
+    assert_eq!(s, 200, "{scratch}");
+    let scratch = format!("/v1/redis/databases/{}", scratch["id"].as_str().unwrap());
+    assert_eq!(does(bob, M::DELETE, scratch.clone(), None, None).await.0, 403);
+    assert_eq!(does(ada, M::DELETE, scratch, None, None).await.0, 200, "deletes stay with admins");
+}
+
+/// A project's owner builds a roll apps service from her own repo, through her session and through
+/// her own token (apps admin and deploy, code read on `*`): roll apps reads the repo for her, and roll code
+/// isn't a member product, so what she may read there is roll code's answer about her, never her
+/// session's rules (which hold none for roll code: they refused her own repo). A repo she can't
+/// read (another person's private one) is refused both ways, as missing, whatever her token's
+/// rules say.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_member_builds_a_service_from_her_own_repo_and_not_from_one_she_cant_read() {
+    let home = tempfile::tempdir().unwrap();
+    let env = vec![
+        ("ROLL_ADMIN_TOKEN", TOKEN.to_string()),
+        ("ROLL_DASHBOARD_ORIGIN", DASHBOARD.to_string()),
+        ("ROLL_PRODUCTS", "code,apps".to_string()),
+        ("ROLL_ACCOUNTS_OUTBOX", home.path().join("outbox").display().to_string()),
+    ];
+    let mut cmd = rolld(home.path(), &[], &env);
+    let started = common::on_any_port(&mut cmd, common::LISTENERS, home.path());
+    let mut child = cmd.stdout(Stdio::null()).spawn().expect("rolld starts");
+    let api = started.addrs(&mut child).await.url("api");
+    let _d = Rolld(child);
+    let http = reqwest::Client::builder().timeout(Duration::from_secs(60)).build().unwrap();
+    let up = std::time::Instant::now();
+    while !http.get(format!("{api}/v1/info")).bearer_auth(TOKEN).send().await.is_ok_and(|r| r.status().is_success()) {
+        assert!(up.elapsed() < Duration::from_secs(60), "rolld didn't answer:\n{}", started.tail());
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    let cookie = sign_in(&http, &api, &home.path().join("outbox"), "alice@example.com").await;
+    // Zed signs up too: his own (private) repo is one Alice can't read.
+    sign_in(&http, &api, &home.path().join("outbox"), "zed@example.com").await;
+    let session: serde_json::Value = http.get(format!("{api}/v1/accounts/session")).header("cookie", &cookie).send().await.unwrap().json().await.unwrap();
+    let csrf = session["csrf"].as_str().unwrap().to_string();
+    // A request with a bearer token (the operator's, one of Alice's), or with her session (`None`).
+    let call = |bearer: Option<&str>, method: reqwest::Method, path: String, body: serde_json::Value| {
+        let req = http.request(method, format!("{api}{path}")).json(&body);
+        let req = match bearer {
+            Some(b) => req.bearer_auth(b),
+            None => req.header("cookie", &cookie).header("origin", DASHBOARD).header("x-roll-csrf", &csrf),
+        };
+        async move {
+            let r = req.send().await.unwrap_or_else(|e| panic!("{path}: {e}"));
+            (r.status().as_u16(), r.json::<serde_json::Value>().await.unwrap_or_default())
+        }
+    };
+    let post = reqwest::Method::POST;
+    for (owner, name) in [("alice", "site"), ("zed", "secret")] {
+        let (s, v) = call(Some(TOKEN), post.clone(), "/v1/code/repos".into(), serde_json::json!({ "owner": owner, "name": name, "visibility": "private" })).await;
+        assert_eq!(s, 201, "{v}");
+        let (s, v) = call(Some(TOKEN), post.clone(), format!("/v1/code/repos/{owner}/{name}/land"), serde_json::json!({ "message": "one", "files": { "index.html": { "content": "one" } } })).await;
+        assert!(s < 300, "{s} {v}");
+    }
+    let (s, p) = call(None, post.clone(), "/v1/workspace/projects".into(), serde_json::json!({ "name": "site" })).await;
+    assert_eq!(s, 201, "{p}");
+    let project = p["id"].as_str().unwrap().to_string();
+    let rules = serde_json::json!([
+        { "product": "apps", "resources": [{ "project": project }], "actions": { "read": "allow", "write": "allow", "deploy": "allow", "admin": "allow" } },
+        { "product": "code", "resources": "*", "actions": { "read": "allow" } },
+    ]);
+    let (s, t) = call(None, post.clone(), "/v1/access/tokens".into(), serde_json::json!({ "name": "apps-agent", "rules": rules })).await;
+    assert!(s < 300, "{s} {t}");
+    let token = t["token"].as_str().unwrap().to_string();
+    let services = format!("/v1/apps/projects/{project}/services");
+    let from = |name: &str, repo: &str| serde_json::json!({ "name": name, "source": { "kind": "repo", "repo": repo } });
+    let (s, v) = call(None, post.clone(), services.clone(), from("web", "alice/site")).await;
+    assert_eq!(s, 201, "her session, her own repo: {v}");
+    let (s, v) = call(Some(&token), post.clone(), services.clone(), from("api", "alice/site")).await;
+    assert_eq!(s, 201, "her token, her own repo: {v}");
+    for (who, bearer) in [("her session", None), ("her token", Some(token.as_str()))] {
+        let (s, v) = call(bearer, post.clone(), services.clone(), from("stolen", "zed/secret")).await;
+        assert_eq!((s, v["code"].as_str()), (404, Some("not_found")), "{who}, a repo she can't read: {v}");
+        assert!(v["error"].as_str().is_some_and(|e| e.contains("a roll code repository you can't read")), "{who}: {v}");
+    }
+}
+
+/// Postgres for a project's members, through the real gate and real computes (Docker: `pnpm
+/// test:pg` runs it): a database made in the project answers its admin no superuser login, a
+/// branch's answer neither; a viewer's and a developer's read-only SQL is held (members' read-only
+/// SQL waits on its fix), and their other SQL is refused; an admin's SQL isn't the superuser's.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "needs Docker"]
+async fn a_member_reaches_the_projects_postgres_as_their_role_allows() {
+    let home = tempfile::tempdir().unwrap();
+    let env = vec![
+        ("ROLL_ADMIN_TOKEN", TOKEN.to_string()),
+        ("ROLL_DASHBOARD_ORIGIN", DASHBOARD.to_string()),
+        ("ROLL_PRODUCTS", "postgres".to_string()),
+        ("ROLL_ACCOUNTS_OUTBOX", home.path().join("outbox").display().to_string()),
+    ];
+    let mut cmd = rolld(home.path(), &[], &env);
+    let started = common::on_any_port(&mut cmd, common::LISTENERS, home.path());
+    let mut child = cmd.stdout(Stdio::null()).spawn().expect("rolld starts");
+    let api = started.addrs(&mut child).await.url("api");
+    let _d = Rolld(child);
+    let http = reqwest::Client::builder().timeout(Duration::from_secs(120)).build().unwrap();
+    let up = std::time::Instant::now();
+    while !http.get(format!("{api}/v1/info")).bearer_auth(TOKEN).send().await.is_ok_and(|r| r.status().is_success()) {
+        assert!(up.elapsed() < Duration::from_secs(60), "rolld didn't answer");
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    let mut people = Vec::new();
+    for email in ["ada@example.com", "bob@example.com", "cy@example.com"] {
+        let cookie = sign_in(&http, &api, &home.path().join("outbox"), email).await;
+        let session: serde_json::Value = http.get(format!("{api}/v1/accounts/session")).header("cookie", &cookie).send().await.unwrap().json().await.unwrap();
+        people.push((cookie, session["csrf"].as_str().unwrap().to_string()));
+    }
+    let does = |who: usize, method: reqwest::Method, path: String, body: Option<serde_json::Value>, project: Option<&str>| {
+        let (cookie, csrf) = &people[who];
+        let mut req = http.request(method, format!("{api}{path}")).header("cookie", cookie).header("origin", DASHBOARD).header("x-roll-csrf", csrf);
+        if let Some(p) = project {
+            req = req.header("x-roll-project", p);
+        }
+        if let Some(b) = body {
+            req = req.json(&b);
+        }
+        async move {
+            let r = req.send().await.unwrap();
+            let status = r.status().as_u16();
+            (status, r.json::<serde_json::Value>().await.unwrap_or_default())
+        }
+    };
+    use reqwest::Method as M;
+    let (ada, bob, cy) = (0, 1, 2);
+    let (s, p) = does(ada, M::POST, "/v1/workspace/projects".into(), Some(serde_json::json!({ "name": "shop" })), None).await;
+    assert_eq!(s, 201, "{p}");
+    let project = p["id"].as_str().unwrap().to_string();
+    for (who, email, role) in [(bob, "bob@example.com", "developer"), (cy, "cy@example.com", "viewer")] {
+        let (s, inv) = does(ada, M::POST, format!("/v1/workspace/projects/{project}/invites"), Some(serde_json::json!({ "email": email, "role": role })), None).await;
+        assert_eq!(s, 201, "{inv}");
+        let token = inv["url"].as_str().unwrap().split("token=").nth(1).unwrap().to_string();
+        assert_eq!(does(who, M::POST, format!("/v1/workspace/invites/{token}/accept"), None, None).await.0, 200);
+    }
+    // Made in the project by its owner: no superuser login or password in the answer.
+    let (s, db) = does(ada, M::POST, "/v1/projects".into(), Some(serde_json::json!({ "name": "orders" })), Some(&project)).await;
+    assert_eq!(s, 201, "{db}");
+    assert!(db["password"].is_null() && db["tenant_superuser"] == false && !db.to_string().contains("://roll:"), "{db}");
+    let id = db["id"].as_str().unwrap().to_string();
+    let ep = db["branches"][0]["endpoint"]["id"].as_str().unwrap_or_else(|| panic!("{db}")).to_string();
+    let sql = |who: usize, sql: &str, read_only: bool| does(who, M::POST, format!("/v1/endpoints/{ep}/query"), Some(serde_json::json!({ "sql": sql, "read_only": read_only })), None);
+    // A viewer's and a developer's read-only SQL is held for now; anything else is refused.
+    for who in [cy, bob] {
+        let (s, v) = sql(who, "SELECT 1", true).await;
+        assert_eq!(s, 403, "{v}");
+        assert_eq!(sql(who, "CREATE TABLE t (id int)", false).await.0, 403);
+    }
+    // An admin's SQL runs as the branch's own role, never the superuser.
+    let (s, v) = sql(ada, "SELECT rolsuper FROM pg_catalog.pg_roles WHERE rolname = current_user", false).await;
+    assert_eq!((s, &v["results"][0]["rows"][0][0]), (200, &serde_json::json!("f")), "{v}");
+    // A branch made by an admin: its answer carries no superuser login either.
+    let (s, b) = does(ada, M::POST, format!("/v1/projects/{id}/branches"), Some(serde_json::json!({ "name": "dev" })), None).await;
+    assert_eq!(s, 201, "{b}");
+    assert!(!b.to_string().contains("://roll:"), "{b}");
+    assert_eq!(does(ada, M::DELETE, format!("/v1/projects/{id}"), None, None).await.0, 204);
 }
 
 /// An org through rolld (docs/orgs.md), its roles reaching roll code on each request: Ada's org
@@ -1805,6 +2223,62 @@ async fn an_orgs_billing_is_read_by_its_members_and_run_by_its_admins() {
     assert_eq!(http.post(format!("{api}/v1/billing/stripe/webhook")).body("{}").send().await.unwrap().status(), 400);
 }
 
+/// docs/code/bots.md §4.1 (a user's report: "my repo access list is still empty"): roll's admin
+/// reaches roll's own org only as the operator, with no membership, so their own bot reached none
+/// of it. Now a bot's person cap gives an admin roll's own orgs: their bot, given nothing, lists
+/// and works in roll's repo, never in a customer's org (even one whose maker becomes an admin),
+/// and stops when they're no longer an admin.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_admins_own_bot_works_in_rolls_own_repos() {
+    let home = tempfile::tempdir().unwrap();
+    let env = vec![
+        ("ROLL_ADMIN_TOKEN", TOKEN.to_string()),
+        ("ROLL_DASHBOARD_ORIGIN", DASHBOARD.to_string()),
+        ("ROLL_PRODUCTS", "code".to_string()),
+        ("ROLL_ACCOUNTS_OUTBOX", home.path().join("outbox").display().to_string()),
+    ];
+    let mut cmd = rolld(home.path(), &[], &env);
+    let started = common::on_any_port(&mut cmd, common::LISTENERS, home.path());
+    let mut child = cmd.stdout(Stdio::null()).spawn().expect("rolld starts");
+    let api = started.addrs(&mut child).await.url("api");
+    let _d = Rolld(child);
+    let http = reqwest::Client::builder().timeout(Duration::from_secs(30)).build().unwrap();
+    let up = std::time::Instant::now();
+    while !http.get(format!("{api}/v1/info")).bearer_auth(TOKEN).send().await.is_ok_and(|r| r.status().is_success()) {
+        assert!(up.elapsed() < Duration::from_secs(60), "rolld didn't answer:\n{}", started.tail());
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    let cookie = sign_in_as(&http, &api, &home.path().join("outbox"), "cy@example.com", true).await;
+    let session: serde_json::Value = http.get(format!("{api}/v1/accounts/session")).header("cookie", &cookie).send().await.unwrap().json().await.unwrap();
+    let csrf = session["csrf"].as_str().unwrap().to_string();
+    let operator = |method: reqwest::Method, path: &str, body: serde_json::Value| http.request(method, format!("{api}{path}")).bearer_auth(TOKEN).json(&body).send();
+    assert_eq!(operator(reqwest::Method::POST, "/v1/orgs", serde_json::json!({ "name": "roll" })).await.unwrap().status(), 201);
+    assert_eq!(operator(reqwest::Method::POST, "/v1/code/repos", serde_json::json!({ "owner": "roll", "name": "site" })).await.unwrap().status(), 201);
+    // Bob's org, a customer's, with a repo; then Bob becomes an admin too.
+    let bob = sign_in(&http, &api, &home.path().join("outbox"), "bob@example.com").await;
+    let bobs: serde_json::Value = http.get(format!("{api}/v1/accounts/session")).header("cookie", &bob).send().await.unwrap().json().await.unwrap();
+    let r = http.post(format!("{api}/v1/orgs")).header("cookie", &bob).header("origin", DASHBOARD).header("x-roll-csrf", bobs["csrf"].as_str().unwrap())
+        .json(&serde_json::json!({ "name": "acme" })).send().await.unwrap();
+    assert_eq!(r.status(), 201, "{}", r.text().await.unwrap());
+    assert_eq!(operator(reqwest::Method::POST, "/v1/code/repos", serde_json::json!({ "owner": "acme", "name": "app", "visibility": "private" })).await.unwrap().status(), 201);
+    let r = operator(reqwest::Method::PATCH, &format!("/v1/accounts/users/{}", bobs["user"]["id"].as_str().unwrap()), serde_json::json!({ "admin": true })).await.unwrap();
+    assert_eq!(r.status(), 200, "{}", r.text().await.unwrap());
+    let r = http.post(format!("{api}/v1/code/agents/cy/bots")).header("cookie", &cookie).header("origin", DASHBOARD).header("x-roll-csrf", &csrf)
+        .json(&serde_json::json!({ "handle": "rollie", "home": { "kind": "sandbox" } })).send().await.unwrap();
+    assert_eq!(r.status(), 201, "{}", r.text().await.unwrap());
+    let r = operator(reqwest::Method::POST, "/v1/code/owners/cy/tokens", serde_json::json!({ "name": "agent:rollie" })).await.unwrap();
+    let token = r.json::<serde_json::Value>().await.unwrap()["token"].as_str().unwrap().to_string();
+    let access = || async { http.get(format!("{api}/v1/code/agents/cy/bots/rollie/access")).bearer_auth(&token).send().await.unwrap().json::<serde_json::Value>().await.unwrap() };
+    assert_eq!(access().await, serde_json::json!([{ "repo": "roll/site", "level": "write" }]), "roll's own, never acme (a person made it)");
+    let r = http.get(format!("{api}/v1/code/repos/acme/app")).bearer_auth(&token).send().await.unwrap();
+    assert_eq!(r.status(), 404, "a customer's private repo");
+    let r = http.post(format!("{api}/v1/code/repos/roll/site/work")).bearer_auth(&token).json(&serde_json::json!({ "title": "from rollie" })).send().await.unwrap();
+    assert_eq!(r.status(), 201, "{}", r.text().await.unwrap());
+    let r = operator(reqwest::Method::PATCH, &format!("/v1/accounts/users/{}", session["user"]["id"].as_str().unwrap()), serde_json::json!({ "admin": false })).await.unwrap();
+    assert_eq!(r.status(), 200, "{}", r.text().await.unwrap());
+    assert_eq!(access().await, serde_json::json!([]), "no longer an admin: roll's own is no longer hers");
+}
+
 /// docs/permissions.md, "Cutting a person off": an admin's cut-off ends the person's roll code
 /// owner tokens and their machines' links (`rlm_`) too, as disabling does, and nobody else's; a
 /// second call ends nothing more.
@@ -1875,6 +2349,78 @@ async fn cutting_a_person_off_ends_their_code_tokens_and_machine_links() {
     // Again: nothing more, still 200.
     let (s, again) = cut().await;
     assert_eq!((s, &again["ended"]["code_tokens"], &again["ended"]["machine_links"]), (200, &serde_json::json!(0), &serde_json::json!(0)), "{again}");
+}
+
+/// roll code's search across repos (`GET /v1/code/search`, roll MCP's `search`) with a person's own
+/// token keeps what the gate's filter would: the repos of hers its rules read. Her token that reads
+/// roll code on `*` finds her change, as her session does; her token that reads only another repo
+/// finds nothing. Her session's rules hold only her projects' products, never roll code: they
+/// don't narrow a token there (they emptied every such search).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_persons_token_that_reads_code_searches_her_repos() {
+    let home = tempfile::tempdir().unwrap();
+    let env = vec![
+        ("ROLL_ADMIN_TOKEN", TOKEN.to_string()),
+        ("ROLL_DASHBOARD_ORIGIN", DASHBOARD.to_string()),
+        ("ROLL_PRODUCTS", "code".to_string()),
+        ("ROLL_ACCOUNTS_OUTBOX", home.path().join("outbox").display().to_string()),
+    ];
+    let mut cmd = rolld(home.path(), &[], &env);
+    let started = common::on_any_port(&mut cmd, common::LISTENERS, home.path());
+    let mut child = cmd.stdout(Stdio::null()).spawn().expect("rolld starts");
+    let api = started.addrs(&mut child).await.url("api");
+    let _d = Rolld(child);
+    let http = reqwest::Client::builder().timeout(Duration::from_secs(60)).build().unwrap();
+    let up = std::time::Instant::now();
+    while !http.get(format!("{api}/v1/info")).bearer_auth(TOKEN).send().await.is_ok_and(|r| r.status().is_success()) {
+        assert!(up.elapsed() < Duration::from_secs(60), "rolld didn't answer:\n{}", started.tail());
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    let cookie = sign_in(&http, &api, &home.path().join("outbox"), "ada@example.com").await;
+    let session: serde_json::Value = http.get(format!("{api}/v1/accounts/session")).header("cookie", &cookie).send().await.unwrap().json().await.unwrap();
+    let csrf = session["csrf"].as_str().unwrap().to_string();
+    // A request with a bearer token (the operator's, one of Ada's), or with her session (`None`).
+    let call = |bearer: Option<&str>, method: reqwest::Method, path: &str, body: Option<serde_json::Value>| {
+        let mut req = http.request(method, format!("{api}{path}"));
+        req = match bearer {
+            Some(b) => req.bearer_auth(b),
+            None => req.header("cookie", &cookie).header("origin", DASHBOARD).header("x-roll-csrf", &csrf),
+        };
+        if let Some(b) = body {
+            req = req.json(&b);
+        }
+        let path = path.to_string();
+        async move {
+            let r = req.send().await.unwrap_or_else(|e| panic!("{path}: {e}"));
+            (r.status().as_u16(), r.json::<serde_json::Value>().await.unwrap_or_default())
+        }
+    };
+    let ok = |(status, body): (u16, serde_json::Value)| {
+        assert!(status < 300, "{status} {body}");
+        body
+    };
+    let (get, post) = (reqwest::Method::GET, reqwest::Method::POST);
+    // Her repos `ada/web` and `ada/docs`, and a change on `ada/web` that mentions the needle.
+    for name in ["web", "docs"] {
+        ok(call(Some(TOKEN), post.clone(), "/v1/code/repos", Some(serde_json::json!({ "owner": "ada", "name": name }))).await);
+        ok(call(Some(TOKEN), post.clone(), &format!("/v1/code/repos/ada/{name}/land"), Some(serde_json::json!({ "message": "one", "files": { "index.html": { "content": "one" } } }))).await);
+    }
+    let change = ok(call(Some(TOKEN), post.clone(), "/v1/code/repos/ada/web/changes", Some(serde_json::json!({ "title": "the haystack's needle", "message": "two", "base": "main", "files": { "index.html": { "content": "two" } } }))).await)["id"].as_str().unwrap().to_string();
+    // Two tokens of hers, as she'd make them for an agent: one reads roll code on `*`, the other
+    // only `ada/docs`.
+    let mut tokens = Vec::new();
+    for (name, resources) in [("reads-code", serde_json::json!("*")), ("reads-docs", serde_json::json!([{ "id": "ada/docs" }]))] {
+        let rules = serde_json::json!([{ "product": "code", "resources": resources, "actions": { "read": "allow" } }]);
+        tokens.push(ok(call(None, post.clone(), "/v1/access/tokens", Some(serde_json::json!({ "name": name, "rules": rules }))).await)["token"].as_str().unwrap().to_string());
+    }
+    let found = |(status, body): (u16, serde_json::Value)| {
+        assert_eq!(status, 200, "{body}");
+        body["results"].as_array().unwrap_or_else(|| panic!("{body}")).iter().map(|r| r["id"].as_str().unwrap_or_default().to_string()).collect::<Vec<_>>()
+    };
+    let search = "/v1/code/search?q=needle";
+    assert_eq!(found(call(None, get.clone(), search, None).await), std::slice::from_ref(&change), "her session");
+    assert_eq!(found(call(Some(&tokens[0]), get.clone(), search, None).await), std::slice::from_ref(&change), "her token that reads roll code");
+    assert!(found(call(Some(&tokens[1]), get.clone(), search, None).await).is_empty(), "her token that reads only ada/docs");
 }
 
 /// The operator's token made roll code owner `meszmate` and worked in it; nobody's account held it

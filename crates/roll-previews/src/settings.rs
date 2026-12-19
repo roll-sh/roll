@@ -159,6 +159,18 @@ pub struct Settings {
     /// fork's preview. At most [`MAX_BYPASS_ISSUERS`]. Empty: none.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub bypass_issuers: Vec<BypassIssuer>,
+    /// Where a trusted preview's app takes a provider's OAuth answer on its own host, after roll's
+    /// stable callback hands it on (docs/previews.md, "OAuth callbacks"), for a provider
+    /// `oauth_callback_paths` doesn't name. None: Auth.js's path for a well-known provider
+    /// ([`crate::oauth::WELL_KNOWN`]), else [`crate::oauth::DEFAULT_APP_PATH`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub oauth_callback_path: Option<String>,
+    /// The app's callback path by the provider's authorize host (`"github.com"` →
+    /// `"/auth/github/callback"`), over `oauth_callback_path` and the well-known defaults, at most
+    /// [`crate::oauth::MAX_APP_PATHS`]. A host named here may also be started from the browser
+    /// ([`crate::oauth::START_PATH`]).
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub oauth_callback_paths: BTreeMap<String, String>,
     /// Wake the change's services as soon as a new head is deployed, so the first visit (often
     /// the pull request comment's link) doesn't wait for a cold start.
     pub warm: bool,
@@ -213,6 +225,65 @@ pub struct Settings {
     /// [`MAX_RELATIONS`]. A subset follows each as it follows a foreign key, and masking carries a
     /// key's rule along each as along a foreign key `ON UPDATE NO ACTION`.
     pub relations: BTreeMap<String, Vec<Relation>>,
+    /// Where a preview's database comes from when it isn't roll's Postgres (docs/previews.md, "A
+    /// database that isn't roll's"): a branch of the project's own Neon project per preview, made
+    /// with its API key in roll secrets. `None`: roll's own Postgres resources only.
+    pub database: Option<Database>,
+}
+
+/// An outside provider's database a preview gets a branch of ([`Settings::database`]).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Database {
+    pub provider: DatabaseProvider,
+    /// The provider's project id (Neon's `project_id`, `wispy-pond-12345678`).
+    pub project: String,
+    /// The branch each preview's is made from (Neon's branch id, `br-…`); none: the project's
+    /// default branch.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parent: Option<String>,
+    /// The provider's API key, as a reference into the project's roll secrets (`roll://ENV/KEY`):
+    /// read by roll as whoever wrote it into the rules, for roll's own calls to the provider only.
+    /// Never a service's variable, a log line or an error.
+    pub key: String,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum DatabaseProvider {
+    Neon,
+}
+
+/// The scope of [`Database::key`] among a project's references (`env_refs`), its name `key`.
+pub const DATABASE_SCOPE: &str = "database";
+
+impl Database {
+    /// The kind its branches are and the parent they're recorded under (`<project>` or
+    /// `<project>/<branch>`).
+    pub fn resource(&self) -> (Kind, String) {
+        let parent = match &self.parent {
+            Some(b) => format!("{}/{b}", self.project),
+            None => self.project.clone(),
+        };
+        (Kind::Neon, parent)
+    }
+
+    fn check(&self) -> std::result::Result<(), String> {
+        // Ids as Neon makes them: they go into the API's paths, so nothing that could change one.
+        let id = |s: &str| (1..=64).contains(&s.len()) && s.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-') && !s.starts_with('-');
+        if !id(&self.project) {
+            return Err(format!("database.project: {:?} isn't a Neon project id (lowercase letters, digits and -)", self.project));
+        }
+        if let Some(b) = &self.parent
+            && !(b.starts_with("br-") && id(b))
+        {
+            return Err(format!("database.parent: {b:?} isn't a Neon branch id (br-…); leave it out for the project's default branch"));
+        }
+        if !is_reference(&self.key) {
+            return Err("database.key: the provider's API key goes in roll secrets: name it as roll://ENV/KEY, never the key itself".into());
+        }
+        check_reference(&self.key).map_err(|e| format!("database.key: {e}"))
+    }
 }
 
 /// A relation the database doesn't declare ([`Settings::relations`]): `from`'s columns hold
@@ -1404,6 +1475,8 @@ impl Default for Settings {
             flags: Vec::new(),
             oidc_audiences: Vec::new(),
             bypass_issuers: Vec::new(),
+            oauth_callback_path: None,
+            oauth_callback_paths: BTreeMap::new(),
             warm: true,
             crons: false,
             seed: None,
@@ -1416,6 +1489,7 @@ impl Default for Settings {
             masking: BTreeMap::new(),
             subset: BTreeMap::new(),
             relations: BTreeMap::new(),
+            database: None,
         }
     }
 }
@@ -1470,14 +1544,34 @@ pub const REPLAY_LOGIN_SCOPE: &str = "replay_login";
 pub const GITHUB_LOGIN_SCOPE: &str = "github.login";
 
 /// The references a project's rules hold: `(scope, name, reference)`, `scope` `env`,
-/// `env_for <glob>` or [`REPLAY_LOGIN_SCOPE`].
+/// `env_for <glob>`, [`REPLAY_LOGIN_SCOPE`] or [`DATABASE_SCOPE`].
 pub fn references(s: &Settings) -> Vec<(String, String, String)> {
     let login = s.replay_login.iter().flat_map(|l| l.body.references()).map(|(at, reference)| (REPLAY_LOGIN_SCOPE.to_string(), at, reference));
     std::iter::once(("env".to_string(), &s.env))
         .chain(s.env_for.iter().map(|(g, v)| (format!("env_for {g}"), v)))
         .flat_map(|(scope, vars)| vars.iter().filter(|(_, v)| is_reference(v)).map(move |(k, v)| (scope.clone(), k.clone(), v.clone())))
         .chain(login)
+        .chain(s.database.iter().map(|d| (DATABASE_SCOPE.to_string(), "key".to_string(), d.key.clone())))
         .collect()
+}
+
+/// What the project's trusted previews read of roll secrets by these rules while
+/// `secrets.allow_production` is on (nothing while it's off: they resolve as untrusted then): the
+/// base they follow, then each reference into another environment (one into the base is the
+/// base's). `place`: a reference's environment and folder as roll secrets reads it (one it can't
+/// place was refused when saved, and isn't read).
+pub fn trusted_reads(s: &Settings, place: impl Fn(&str) -> Option<(String, String)>) -> Vec<crate::ports::Reads> {
+    if !s.secrets.allow_production {
+        return Vec::new();
+    }
+    let base = &s.secrets.base;
+    let mut out = vec![crate::ports::Reads { rule: "secrets.base".into(), env: base.clone(), folder: "/".into(), key: None }];
+    for (scope, name, reference) in references(s) {
+        let Some((env, folder)) = place(&reference).filter(|(env, _)| env != base) else { continue };
+        let key = reference.rsplit('/').next().map(str::to_string);
+        out.push(crate::ports::Reads { rule: format!("{scope}: {name}"), env, folder, key });
+    }
+    out
 }
 
 pub fn is_production(env: &str) -> bool {
@@ -1826,7 +1920,28 @@ impl Settings {
                 }
             }
         }
+        if let Some(d) = &self.database {
+            d.check().map_err(Error::BadRequest)?;
+            // A Neon branch carries the parent's rows as they are (roll masks only its own), so a
+            // fork's preview would get production's rows unmasked: forks stay on structure only.
+            if self.data_forks == DataForks::Same {
+                return bad("data_forks: \"same\" can't be kept with `database` on Neon: a Neon branch carries its parent's rows unmasked, so a fork's preview would get them. Forks get structure only on roll's Postgres; leave data_forks \"schema\"".into());
+            }
+            // A closed network's only way out is the egress proxy, which passes HTTPS and HTTP
+            // only (`egress.js`): a Postgres connection to the branch's endpoint can't go
+            // through it, so the preview would start without its database.
+            if self.egress == EgressRule::Roll {
+                return bad("egress: \"roll\" can't be kept with `database` on Neon: a closed network reaches nothing outside roll but HTTPS through its proxy, and the Neon branch is a Postgres connection. Leave egress \"open\", or keep the database on roll's Postgres".into());
+            }
+        }
         for (key, cols) in &self.masking {
+            // roll masks only its own branches: an outside provider's is its data as it is, and a
+            // Postgres rule beside one would read as if the preview's database were masked.
+            if key.starts_with("neon:") || (self.database.is_some() && key.starts_with("postgres:") && !cols.is_empty()) {
+                return bad(format!(
+                    "masking: {key}: masks can't run on a Neon branch, and with `database` on Neon a preview's database is one: remove the masks, or keep the database on roll's Postgres"
+                ));
+            }
             let of = |k: &str| key.strip_prefix(k).is_some_and(|r| !r.is_empty());
             let (postgres, search) = (of("postgres:"), of("search:"));
             if !postgres && !search && !of("nosql:") {
@@ -1987,6 +2102,16 @@ impl Settings {
         if auds.len() > 5 || auds.iter().enumerate().any(|(i, a)| a.is_empty() || a.len() > 256 || a.chars().any(|c| c.is_control() || c.is_whitespace()) || auds[..i].contains(a)) {
             return bad("oidc_audiences: at most 5 different audiences, each 1-256 characters with no spaces (sts.amazonaws.com)".into());
         }
+        if let Some(p) = &self.oauth_callback_path {
+            crate::oauth::check_app_path(p).map_err(Error::BadRequest)?;
+        }
+        if self.oauth_callback_paths.len() > crate::oauth::MAX_APP_PATHS {
+            return bad(format!("oauth_callback_paths: at most {} provider hosts", crate::oauth::MAX_APP_PATHS));
+        }
+        for (host, p) in &self.oauth_callback_paths {
+            crate::oauth::check_host(host).map_err(Error::BadRequest)?;
+            crate::oauth::check_app_path(p).map_err(|e| Error::BadRequest(format!("oauth_callback_paths[{host}]: {}", e.trim_start_matches("oauth_callback_path: "))))?;
+        }
         for (i, b) in self.bypass_issuers.iter().enumerate() {
             let usage = || format!("bypass_issuers: at most {MAX_BYPASS_ISSUERS}, each an issuer (an https:// URL of at most 512 characters, the token's iss), an audience (1-256 characters, the token's aud; roll-previews by default) and a subject (the token's sub, or a pattern of it with *; left out only for {GITHUB_ACTIONS}, where it's the preview's own repo), each issuer and subject once");
             let url_ok = b.issuer.strip_prefix("https://").is_some_and(|h| !h.is_empty() && !h.ends_with('/')) && b.issuer.len() <= 512 && !b.issuer.chars().any(|c| c.is_control() || c.is_whitespace());
@@ -2051,10 +2176,11 @@ fn merge(into: &mut Value, patch: &Value) {
         (Value::Object(a), Value::Object(b)) => {
             for (k, v) in b {
                 match a.get_mut(k) {
-                    // `resources`, `env`, `env_for`, `masking`, `subset` and `relations` are maps: a patch replaces them
+                    // `resources`, `env`, `env_for`, `masking`, `subset`, `relations` and `oauth_callback_paths` are maps: a patch replaces them
                     // whole, so a key can be removed. `replay_login` is one request: replaced
-                    // whole too, so its body never keeps a field of the one before.
-                    Some(slot) if v.is_object() && !matches!(k.as_str(), "resources" | "env" | "env_for" | "masking" | "subset" | "relations" | "routes" | "replay_login" | "logins") => merge(slot, v),
+                    // whole too, so its body never keeps a field of the one before; so is
+                    // `database` (a parent left out is the default branch, not the last one).
+                    Some(slot) if v.is_object() && !matches!(k.as_str(), "resources" | "env" | "env_for" | "masking" | "subset" | "relations" | "routes" | "replay_login" | "logins" | "database" | "oauth_callback_paths") => merge(slot, v),
                     _ => {
                         a.insert(k.clone(), v.clone());
                     }

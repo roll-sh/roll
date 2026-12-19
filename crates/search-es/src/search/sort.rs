@@ -187,7 +187,7 @@ pub fn build(ctx: &QueryCtx, sorts: &[Sort]) -> EsResult<BuiltSort> {
                     out.formats.push(ValueFormat::Keyword);
                     continue;
                 }
-                if let Some(rf) = ctx.runtime_field(field) {
+                if let Some(rf) = ctx.runtime_field(field).or_else(|| ctx.masked_field(field)) {
                     use super::runtime::{RtType, SortMissing};
                     if rf.ty == RtType::GeoPoint {
                         return Err(EsError::illegal_argument("can't sort on geo_point field without using specific sorting feature, like geo_distance"));
@@ -233,6 +233,17 @@ pub fn build(ctx: &QueryCtx, sorts: &[Sort]) -> EsResult<BuiltSort> {
                             nested: None,
                         }));
                         out.formats.push(ValueFormat::Keyword);
+                        continue;
+                    }
+                    // A field the reader may not see (field level security) is mapped and no
+                    // document has a value of it, as Elasticsearch's reader over the index
+                    // answers: the field's own sort over no values, so every document sorts
+                    // as missing, in the field's type (and a text field is still no field to
+                    // sort on).
+                    if let Some(hidden) = ctx.table.hidden(field).map(|h| without_values(h)).filter(|h| h.kind.is_text() || sort_type(h).is_some()) {
+                        let key = field_key(ctx, &hidden, reverse, missing.as_ref(), mode.as_deref(), numeric_type.as_deref(), nested.as_ref())?;
+                        out.formats.push(field_format(&hidden, format.as_deref(), numeric_type.as_deref())?);
+                        out.keys.push(key);
                         continue;
                     }
                     match unmapped_type {
@@ -317,6 +328,13 @@ pub fn build_is_score_only(sorts: &[Sort]) -> bool {
         [Sort::Score { order }] => *order != SortOrder::Asc,
         _ => false,
     }
+}
+
+/// `f` as a field no segment has a value of: its type and settings, under a field number
+/// nothing is written under (what [`unmapped_key`] sorts on too), and none of the fields kept
+/// beside it.
+fn without_values(f: &FieldInfo) -> FieldInfo {
+    FieldInfo { number: u32::MAX, subfields: Vec::new(), prefix_field: None, phrase_field: None, shingle_fields: Vec::new(), keyed_field: None, ..f.clone() }
 }
 
 fn sort_type(f: &FieldInfo) -> Option<SortType> {

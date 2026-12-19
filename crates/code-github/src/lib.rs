@@ -22,7 +22,7 @@ pub mod webhook;
 pub use auth::{AppAuth, InstallationToken};
 pub use client::{ActionsKey, BranchProtection, OrgVisibility, SecretsAt, ClientOptions, GitCredentials, GitHub, ListPage, RateLimit, impatiently, seal_secret};
 pub use config::AppConfig;
-pub use user::{GitHubUser, UserToken};
+pub use user::{GitHubUser, OrgMembership, UserToken};
 pub use webhook::{Event, verify_signature};
 
 /// Errors from the GitHub API and from App configuration.

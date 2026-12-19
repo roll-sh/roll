@@ -95,9 +95,19 @@ the same rules and for the same hour:
 
 A bot's turn token starts with marks (docs/mcp.md, "Flow guard", "Hand-offs carry the marks"):
 `untrusted` when its turn's prompt holds an outsider's words, and the live marks of the token
-that asked it, messaged it, handed it work or made its routine. So a bot a stranger's issue
-summoned is held once it reads a private repo, and a marked token can't hand what it read to a
-fresh one.
+that asked it, messaged it or handed it work. So a bot a stranger's issue summoned is held once
+it reads a private repo, and a marked token can't hand what it read to a fresh one. Other products that start a turn in process (roll previews' Ask a bot and a note's
+work item) hand on the grant's marks the same way (`mcp_flow::with_marks`).
+
+A routine or an automation made or changed by a token with a live mark keeps which marks for good
+(`mcp_flow_kept`; docs/mcp.md, "Hand-offs carry the marks"): each run starts with them as of its
+own start. A routine's turn token starts marked and its message is fenced as data while it keeps
+`untrusted`; its answer says so (`flow_marks`). An automation's own requests (its steps', and the
+chat answers and steers that act as it) carry them, so the turns and agent grants they start do
+too. A person saving it in their signed-in session clears them.
+
+A note `remember` adds with a token whose `private` mark is live (a person's, an agent's or a
+turn's) is stored private, so it never loads in a public repo's turns (docs/code/bots.md, §7.8).
 
 There are no approvals to wait on here, so what `/v1/mcp` would ask a person about is refused
 (`403 flow_guard`, with the same `flow` text). An agent can't change its own connection, so the
@@ -108,7 +118,9 @@ gives. These calls are refused:
 
 - while both marks are live, a request that sends data out: a tool that reaches outside roll
   (`openWorldHint` and not read-only), a write (`write`, `deploy`, `admin`) to a public repo (its
-  comments, issues, changes and description), and a request whose body makes a repo or a bot
+  comments, issues, changes and description) or to a private repo whose writes leave roll
+  (`Code::sends_out`: it mirrors to GitHub or another host, or roll apps deploys it for anyone on
+  each push), and a request whose body makes a repo or a bot
   public (`create_repo` and `create_agent_project` unless `visibility` is `private`, `make_bot`
   unless it's `members`, or a change to `public`: only `visibility` is read, never the text), and
   a request whose text lands somewhere anyone reads (`mcp_flow::LANDS`, the catalogue's `lands`
@@ -116,7 +128,10 @@ gives. These calls are refused:
   one (anyone who reads the repo reads the session), `change_bot` setting a public bot's `handle`,
   `display_name`, `role` or `avatar` (anyone reads them at `GET /v1/code/owners/{owner}/bots`), and
   a bot turn's `message_teammate` from a session on a public repo (the answer comes back into that
-  session). Only the targets and their visibility are read, never the text;
+  session), and `save_agent_automation` with a step that sends data out of roll (a `webhook`,
+  `agent.publish`, a Slack, Discord, GitHub, Jira or Linear step: it sends on every run of its own
+  trigger, long after the hour; `roll_auth::mcp::automation_sends_out`). Only the targets, their
+  visibility and the steps' kinds are read, never the text;
 - while `untrusted` is live, a request whose action is one of the policy's `flow_guard_acts`
   (`delete` when left out), and a request that changes what a bot is told (`set_bot_instructions`:
   `mcp_flow::HELD`, the catalogue's `flow_holds` rows), whatever the policy's acts.
@@ -184,6 +199,7 @@ Repos are `"owner/repo"`. Changes are `"chg_…"` or `"owner/repo#N"`, and work 
 | `list_comments` | an issue's (`work`) or a pull request's (`change`) conversation, oldest first, 100 a page (`next` is the `after` of the page that follows); each comment `outside` when its author couldn't push when they wrote it or can't now, which lockdown withholds | `GET /changes/{id}/comments`, `GET /work/{id}/comments` |
 | `make_bot` | An admin's new bot defaults to Full access. When a bot makes a teammate, it can pass along only its current permissions. If it has more than 200 repos it must select up to 200 or pass `[]`. | `POST /agents/{owner}/bots` |
 | `get_bot_access`, `set_bot_access` | An admin can set `access` to `{"mode":"full"}` for current and future repositories, or replace the selection with a list. A bot sees only the repos and levels available on this turn and can only propose an explicit list for a person to approve. | `GET`, `PUT /agents/{owner}/bots/{handle}/access` |
+| `list_github_repos`, `import_github_repo` | a bot's turn, through its owner's one GitHub connection (docs/code/bots.md §4.6): the repositories it reaches; ask the person to import one into that owner (write there) and give the bot access, on one yes. No connection (`install_app`: its admins are asked once, the bot is woken) or a repository it doesn't reach (`not_in_connection`) is a status, never an error | `GET`, `POST /agents/{owner}/bots/{handle}/github/repos`, `…/github/import` |
 | `list_bots`, `bot_session` | an owner's bots (its members'); one bot's session on a subject, with its turns | `GET /agents/{owner}/bots`, `GET …/bots/{handle}/sessions/{id}` |
 | `ask_bot`, `message_bot`, `stop_bot_session` | open a session with a bot (a chat, or on a change or an issue the caller may write), message it (a steer while the caller's own turn runs, else a new turn), stop it | `POST …/bots/{handle}/sessions`, `…/sessions/{id}/messages`, `…/sessions/{id}/stop` |
 | `report` | a bot's terminal call, with its turn's own token: the turn's answer (`done`, `failed`, `needs_input`); a turn that ends without it fails (docs/code/bots.md §7.6) | `POST …/sessions/{id}/report` |
@@ -201,6 +217,8 @@ Repos are `"owner/repo"`. Changes are `"chg_…"` or `"owner/repo#N"`, and work 
 | `list_refs` | the repo's branches and tags | `GET /repos/{r}/refs` |
 | `list_releases`, `create_release` | the repo's releases; a release of a tag (made at a target when new) | `GET`/`POST /repos/{r}/releases` |
 | `update_release` | a release's title, notes or prerelease mark, or a draft published | `PATCH /repos/{r}/releases/{id}` |
+| `list_milestones`, `create_milestone` | the repo's milestones with their open and finished counts; a new one | `GET`/`POST /repos/{r}/milestones` |
+| `update_milestone` | a milestone's title, description or due date, or closed or reopened | `PATCH /repos/{r}/milestones/{number}` |
 | `generate_release_notes` | notes as GitHub generates them (what landed since the previous release); marked outside when a fork's title is in them | `POST /repos/{r}/releases/notes` |
 | `create_repo` | a new, empty repository under an owner you manage | `POST /repos` |
 | `request_ai_review` | ask roll's reviewer for a review | `POST /changes/{id}/ai-review` |
@@ -283,6 +301,9 @@ one per request: the tool, the token's name and id (`tok_…`), the outcome (`ok
 `credential`, `invalid_arguments`, …) and `why`. A bot's turn's calls are the bot's rows. Never the
 arguments or the answer. The operator's token, an open daemon's callers and callers with no token
 have no owner and aren't logged here. Rows are kept 90 days (roll-access's audit log's default).
+The one exception: a bot's turn's `save_to_profile` and `forget_from_profile` aren't the owner's
+rows. They write only the turn's own person's profile (docs/code/bots.md §7.9), which is theirs and
+never the org's record; `read_my_profile` is logged, by name, as reading the person's preferences.
 - `claim_work` returns `{work: null}` when nothing matches.
 - Every `/v1/code` route the routers declare is a tool's or has a reason, method by method.
   `ROUTES` in `src/mcp.rs` lists the routes each tool calls; `src/no-tool.txt` lists every other

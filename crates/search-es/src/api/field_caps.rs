@@ -421,9 +421,18 @@ pub(crate) fn can_match(q: &Value, idx: &IndexMeta) -> bool {
 }
 
 /// The shards' `can_match` (`SearchService.canMatch`): an index whose every shard rewrites
-/// the filter to match nothing (ranges outside a field's values, terms it doesn't hold) is
-/// left out. Indices whose engine isn't loaded, or a filter that doesn't convert, may match.
+/// the filter to match nothing is left out. Indices whose engine isn't loaded, or a filter
+/// that doesn't convert, may match.
+///
+/// On the Elasticsearch dialect a shard decides as Elasticsearch's does
+/// ([`rewrites_to_none`]), for a reader a role query hides documents from too: on the shard's
+/// values, whoever may read the documents that hold them. A reader a rule of roll's own hides
+/// documents from ([`ReadSecurity::own_rule_hides`]: an alias's filter, a browser or derived
+/// key) never has an index left out. On the OpenSearch dialect the shard's own
+/// rewrite decides (terms it doesn't hold, ranges outside a field's values), and an index some
+/// documents of are hidden from the caller is never left out.
 pub(crate) fn shards_can_match(ctx: &Ctx, st: &crate::meta::ClusterState, filter: &Value, idx: &IndexMeta) -> bool {
+    use crate::xpack::security::dls::{READ, ReadSecurity};
     // `SearchService.canMatch` rewrites query builders: full-text queries have no rewrite to
     // `match_none`, whatever the shard holds.
     const FULL_TEXT: &[&str] = &["match", "match_phrase", "match_phrase_prefix", "match_bool_prefix", "multi_match", "combined_fields", "query_string", "simple_query_string"];
@@ -435,28 +444,101 @@ pub(crate) fn shards_can_match(ctx: &Ctx, st: &crate::meta::ClusterState, filter
     if idx.is_closed() || text.contains("\"_index_mode\"") || text.contains("\"_tier\"") {
         return true;
     }
-    // The rewrite reads the shard's terms and bounds, whoever's documents hold them (a
-    // `prefix` that finds no term, a range past the largest value): an index some documents of
-    // are hidden from the caller is never left out, so a skip says nothing of them.
-    if crate::xpack::security::dls::ReadSecurity::of(ctx).is_some_and(|s| s.hides_documents(crate::xpack::security::dls::READ, &idx.name)) {
+    let security = ReadSecurity::of(ctx);
+    let elasticsearch = ctx.cluster.dialect == crate::cluster::Dialect::Elasticsearch;
+    let bound_or_hidden = match elasticsearch {
+        true => security.as_ref().is_some_and(|s| s.own_rule_hides(READ, &idx.name)),
+        false => security.as_ref().is_some_and(|s| s.hides_documents(READ, &idx.name)),
+    };
+    if bound_or_hidden {
         return true;
     }
     let Ok((q, _)) = crate::query::parse_query(filter, None, &[]) else { return true };
     let Ok(engine) = ctx.cluster.engine.index(ctx.cluster, st, idx) else { return true };
     // On the fields the reader sees: rewritten on a hidden field's values, a range would say
     // where they end (the index is listed or not by the field's real bounds).
-    let table = match crate::xpack::security::dls::ReadSecurity::of(ctx).and_then(|s| s.fields(crate::xpack::security::dls::READ, &idx.name)) {
+    let table = match security.as_ref().and_then(|s| s.fields(READ, &idx.name)) {
         Some(f) => std::sync::Arc::new(engine.table().restricted(&f)),
         None => engine.table(),
     };
+    let hides_documents = security.as_ref().is_some_and(|s| s.role_queries(READ, &idx.name));
     engine.shards.iter().any(|s| {
         let searcher = s.shard.searcher();
-        let qctx = crate::search::query::QueryCtx::new(ctx.cluster, st, idx, &table, &searcher, ctx.now_ms, crate::search::query::Reader::of(crate::xpack::security::dls::ReadSecurity::of(ctx)));
+        let qctx = crate::search::query::QueryCtx::new(ctx.cluster, st, idx, &table, &searcher, ctx.now_ms, crate::search::query::Reader::of(ReadSecurity::of(ctx)));
+        if elasticsearch {
+            return !rewrites_to_none(&qctx, &q, hides_documents);
+        }
         match qctx.to_filter(&q).and_then(|eq| searcher.rewrite(&eq).map_err(crate::engine::convert::index_error)) {
             Ok(r) => !r.as_any().is::<search_index::query::MatchNoneQuery>(),
             Err(_) => true,
         }
     })
+}
+
+/// Whether `q` rewrites to `match_none` on `qctx`'s shard as Elasticsearch's query builders do:
+/// what `SearchService.canMatch` asks of an `index_filter` (the rewritten builder, never
+/// Lucene's rewrite of the query it would build). Elasticsearch 9.5.5 decides this much on
+/// what a shard holds and no more: a `range` on an indexed date field, against the smallest
+/// and largest value of the shard (`DateFieldType.isFieldWithinQuery`), whoever may read the
+/// documents that hold them. The rest is the mapping's and the query's own: a term-level query
+/// on a field the shard doesn't map, an empty `ids` or `terms`, and `bool` (a `must` or
+/// `filter` clause that matches nothing, or only `should` clauses that all do),
+/// `constant_score` and `boosting` over those. A numeric range past the field's values, a
+/// term or a prefix no document holds and `dis_max` leave no shard out.
+///
+/// Under field level security a hidden field is mapped and no document has a value of it
+/// (Elasticsearch's reader over the index holds none of its points): a range on a hidden date
+/// matches nothing whatever its bounds, and any other query on a hidden field may match,
+/// whatever it asks. Neither says anything of the field's values.
+///
+/// `hides_documents`: a role query hides some of the index's documents from the reader. Then
+/// only the above decides, and by the mapping and the shard's dates alone: roll's own
+/// conversion of any other query is never asked what it knows of the shard, so that a shard
+/// left out says no more than Elasticsearch's does.
+pub(crate) fn rewrites_to_none(qctx: &crate::search::query::QueryCtx, q: &crate::query::Query, hides_documents: bool) -> bool {
+    use crate::engine::fields::Kind;
+    use crate::query::Query;
+    use search_index::query::{BoostQuery, ConstantScoreQuery, MatchNoneQuery};
+    fn is_none(q: &search_index::QueryRef) -> bool {
+        let any = q.as_any();
+        any.is::<MatchNoneQuery>() || any.downcast_ref::<BoostQuery>().is_some_and(|b| is_none(&b.query)) || any.downcast_ref::<ConstantScoreQuery>().is_some_and(|c| is_none(&c.query))
+    }
+    let none = |q: &Query| rewrites_to_none(qctx, q, hides_documents);
+    let built_none = || qctx.to_filter(q).is_ok_and(|r| is_none(&r));
+    // A query on one field: `ranged` when it is a range.
+    let on_field = |field: &str, ranged: bool| -> bool {
+        if let Some(hidden) = qctx.table.hidden(field) {
+            return ranged && hidden.kind.is_date() && hidden.index;
+        }
+        if !hides_documents {
+            return built_none();
+        }
+        match qctx.table.get(field).cloned().or_else(|| qctx.table.keyed(field)) {
+            // The shard's values decide a date's range and nothing else; a constant keyword's
+            // one value is the mapping's.
+            Some(f) => ((ranged && f.kind.is_date()) || f.kind == Kind::ConstantKeyword) && built_none(),
+            // A field no mapping has.
+            None => !field.starts_with('_') && qctx.idx.mapping.lookup(field).is_none() && !qctx.idx.mapping.runtime.contains_key(field),
+        }
+    };
+    match q {
+        Query::MatchNone(_) => true,
+        Query::Bool(b) => b.must.iter().chain(&b.filter).any(none) || (b.must.is_empty() && b.filter.is_empty() && !b.should.is_empty() && b.should.iter().all(none)),
+        Query::ConstantScore(c) => none(&c.filter),
+        Query::Boosting(b) => none(&b.positive),
+        // An empty list of ids or values is the query's own, whatever the field.
+        Query::Ids(i) => i.ids.is_empty(),
+        Query::Terms(t) if t.values.as_ref().is_some_and(Vec::is_empty) => true,
+        Query::Range(r) => on_field(&r.field, true),
+        Query::Term(t) => on_field(&t.field, false),
+        Query::Terms(t) => on_field(&t.field, false),
+        Query::Exists(e) => on_field(&e.field, false),
+        Query::Prefix(p) => on_field(&p.field, false),
+        Query::Wildcard(w) => on_field(&w.field, false),
+        Query::Regexp(r) => on_field(&r.field, false),
+        Query::Fuzzy(f) => on_field(&f.field, false),
+        _ => !hides_documents && built_none(),
+    }
 }
 
 /// The mapped fields some segment of the index holds data of.
@@ -686,8 +768,8 @@ fn respond(
         // Under field level security the fields the reader may not see have no capabilities.
         if let Some(f) = security.as_ref().and_then(|s| s.fields(crate::xpack::security::dls::READ, &idx.name)) {
             // Nor has an alias of one, whatever its own name.
-            let target_hidden = |name: &str| matches!(idx.mapping.lookup(name), Some(crate::mapping::MapperRef::Alias(a)) if !f.allows(&a.path));
-            all.retain(|(name, _)| f.allows(name) && !target_hidden(name));
+            let target_hidden = |name: &str| matches!(idx.mapping.lookup(name), Some(crate::mapping::MapperRef::Alias(a)) if !f.allows_field(&a.path));
+            all.retain(|(name, _)| f.allows_field(name) && !target_hidden(name));
         }
         let fields = select(all, &patterns, &filters, &types);
         let with_values = if include_empty { None } else { Some(fields_with_values(ctx, &st, idx)) };

@@ -67,6 +67,27 @@ pub(crate) struct Active {
 }
 
 impl Active {
+    /// A streamed delta folded into its node, which the next flush re-sends (at most every
+    /// [`super::FLUSH_EVERY`]): the durable record catches up with what streamed
+    /// (docs/code/agents.md, "Deltas"), so a reader of records alone (a bot's chat, the relay's
+    /// own steps) sees the words and output as they come, not only when the item completes.
+    fn grow(&mut self, id: &NodeId, text: &str, output: bool) {
+        let Some(node) = self.nodes.get_mut(id).filter(|n| !is_done(n.status)) else { return };
+        match (&mut node.body, output) {
+            (NodeBody::Message { text: t } | NodeBody::Reasoning { text: t } | NodeBody::Plan { text: t }, false) => t.push_str(text),
+            (NodeBody::Tool(tool), true) => {
+                let out = tool.output.get_or_insert_with(String::new);
+                out.push_str(text);
+                // Cut in steps, not at every delta past the cap.
+                if out.len() > OUTPUT_CAP + OUTPUT_CAP / 4 {
+                    cap_middle(out);
+                }
+            }
+            _ => return,
+        }
+        self.dirty.insert(id.clone());
+    }
+
     fn new(run: Run, thread_usage_before: Usage) -> Active {
         Active {
             run,
@@ -520,7 +541,10 @@ impl Host {
         // (both are `roll`; a bot delegates through roll code, docs/code/bots.md §6), and none of
         // the checkout's own config (§7.1).
         if let Some(bot) = &rt.private.bot {
-            cfg.mcp = vec![crate::provider::McpServer { name: bot.mcp.name.clone(), url: bot.mcp.url.clone(), headers: bot.mcp.headers.clone().into_iter().collect() }];
+            // And its other servers (roll's platform MCP with the turn's grant, §5.14), never a
+            // child's: an agent it starts gets none (below).
+            let server = |m: &BotMcp| crate::provider::McpServer { name: m.name.clone(), url: m.url.clone(), headers: m.headers.clone().into_iter().collect() };
+            cfg.mcp = std::iter::once(&bot.mcp).chain(bot.more_mcp.iter().filter(|m| m.name != bot.mcp.name && m.name != crate::mcp::BOT_SERVER_NAME)).map(server).collect();
             // Agents it may start (docs/code/bots.md, "Agents a bot starts"): this daemon's
             // orchestrator, as `agents` beside roll code's `roll`.
             if bot.agents > 0 {
@@ -750,13 +774,19 @@ impl Host {
             }
             ProviderEvent::Item(item) => self.on_item(rt, item)?,
             ProviderEvent::TextDelta { item, text } => {
-                if let Some(node) = rt.active.as_ref().and_then(|a| a.items.get(&item)) {
-                    self.delta(Delta::Text { thread: thread.clone(), node: node.clone(), text });
+                if let Some(active) = rt.active.as_mut()
+                    && let Some(node) = active.items.get(&item).cloned()
+                {
+                    active.grow(&node, &text, false);
+                    self.delta(Delta::Text { thread: thread.clone(), node, text });
                 }
             }
             ProviderEvent::OutputDelta { item, text } => {
-                if let Some(node) = rt.active.as_ref().and_then(|a| a.items.get(&item)) {
-                    self.delta(Delta::Output { thread: thread.clone(), node: node.clone(), text });
+                if let Some(active) = rt.active.as_mut()
+                    && let Some(node) = active.items.get(&item).cloned()
+                {
+                    active.grow(&node, &text, true);
+                    self.delta(Delta::Output { thread: thread.clone(), node, text });
                 }
             }
             ProviderEvent::Request { id, item, body } => {

@@ -39,8 +39,12 @@ struct Mock {
     review_comments: Mutex<HashMap<u64, Vec<Value>>>,
     /// Refuse APPROVE / REQUEST_CHANGES reviews (as GitHub does for some Apps) while set.
     reject_verdicts: std::sync::atomic::AtomicBool,
-    /// Collaborator permissions by login (anyone else: 404, as GitHub answers for strangers).
+    /// Collaborator permissions by login (anyone else: 404, as GitHub answers for strangers), and
+    /// per repository (`owner/repo`, login), read first.
     perms: Mutex<HashMap<String, String>>,
+    repo_perms: Mutex<HashMap<(String, String), String>>,
+    /// Repositories GitHub has besides acme/app (`owner/repo`; their git under `git/owner/repo.git`).
+    more_repos: Mutex<Vec<String>>,
     /// Review comments that start a thread (REST ids), for GraphQL's `reviewThreads`.
     thread_roots: Mutex<Vec<u64>>,
     /// Pickers: labels made through roll, the list pages read (`path?page=n`), GitHub's rate
@@ -66,8 +70,43 @@ struct Mock {
     read_only: std::sync::atomic::AtomicBool,
     /// The App is installed nowhere the person reaches (`/user/installations` is empty).
     no_installs: std::sync::atomic::AtomicBool,
+    /// GitHub says acme/app is private (`GET /repos/{o}/{r}`) while set.
+    private: std::sync::atomic::AtomicBool,
     /// Tokens revoked through `DELETE /applications/{client_id}/token` (with the client's Basic).
     revoked: Mutex<Vec<String>>,
+    /// The person is a plain member (not an owner) of the acme organisation while set.
+    not_org_admin: std::sync::atomic::AtomicBool,
+    /// The person's installations also include their own account's (`PERSONAL`) while set.
+    personal_install: std::sync::atomic::AtomicBool,
+}
+
+/// An installation of the App on the person's own GitHub account (`ada-gh`, id 42).
+const PERSONAL: u64 = 8;
+
+fn installation_json(id: u64) -> Option<Value> {
+    match id {
+        INSTALLATION => Some(json!({ "id": INSTALLATION, "account": { "login": "acme", "id": 1, "type": "Organization" } })),
+        PERSONAL => Some(json!({ "id": PERSONAL, "account": { "login": "ada-gh", "id": 42, "type": "User" } })),
+        _ => None,
+    }
+}
+
+async fn app_installation(Path(id): Path<u64>) -> Response {
+    match installation_json(id) {
+        Some(v) => Json(v).into_response(),
+        None => (StatusCode::NOT_FOUND, Json(json!({ "message": "Not Found" }))).into_response(),
+    }
+}
+
+async fn me_membership(State(m): S, Path(org): Path<String>, headers: axum::http::HeaderMap) -> Response {
+    if !person(&m, &headers) {
+        return (StatusCode::UNAUTHORIZED, Json(json!({ "message": "Bad credentials" }))).into_response();
+    }
+    if org != "acme" {
+        return (StatusCode::NOT_FOUND, Json(json!({ "message": "Not Found" }))).into_response();
+    }
+    let role = if m.not_org_admin.load(Ordering::SeqCst) { "member" } else { "admin" };
+    Json(json!({ "role": role, "state": "active", "organization": { "login": "acme" } })).into_response()
 }
 
 type S = State<Arc<Mock>>;
@@ -98,9 +137,19 @@ async fn installation_repos(State(m): S) -> Json<Value> {
     Json(json!({ "total_count": 1, "repositories": [repo_json(&m)] }))
 }
 
-async fn repo(State(m): S) -> Json<Value> {
+async fn repo(State(m): S, Path((o, n)): Path<(String, String)>) -> Json<Value> {
     let mut r = repo_json(&m);
+    let full = format!("{o}/{n}");
+    if m.more_repos.lock().contains(&full) {
+        let base = m.base.lock().clone();
+        r["id"] = json!(2 + m.more_repos.lock().iter().position(|x| *x == full).unwrap());
+        r["name"] = json!(n);
+        r["full_name"] = json!(full);
+        r["clone_url"] = json!(format!("{base}/git/{full}.git"));
+        r["html_url"] = json!(format!("{base}/{full}"));
+    }
     r["permissions"] = json!({ "admin": false, "push": !m.read_only.load(Ordering::SeqCst), "pull": true });
+    r["private"] = json!(m.private.load(Ordering::SeqCst));
     Json(r)
 }
 
@@ -149,7 +198,11 @@ async fn me_installations(State(m): S, headers: axum::http::HeaderMap) -> Respon
     if m.no_installs.load(Ordering::SeqCst) {
         return Json(json!({ "total_count": 0, "installations": [] })).into_response();
     }
-    Json(json!({ "total_count": 1, "installations": [{ "id": INSTALLATION, "account": { "login": "acme", "id": 1, "type": "Organization" } }] })).into_response()
+    let mut list = vec![installation_json(INSTALLATION).unwrap()];
+    if m.personal_install.load(Ordering::SeqCst) {
+        list.push(installation_json(PERSONAL).unwrap());
+    }
+    Json(json!({ "total_count": list.len(), "installations": list })).into_response()
 }
 
 async fn me_installation_repos(State(m): S, Path(id): Path<u64>, headers: axum::http::HeaderMap) -> Response {
@@ -350,8 +403,9 @@ async fn reply_pr_comment(State(m): S, Path((o, r, n, cid)): Path<(String, Strin
     Json(json!({ "id": id, "in_reply_to_id": cid, "body": b["body"], "user": { "login": "roll-test[bot]", "type": "Bot" } }))
 }
 
-async fn permission(State(m): S, Path((_o, _r, user)): Path<(String, String, String)>) -> Response {
-    match m.perms.lock().get(&user) {
+async fn permission(State(m): S, Path((o, r, user)): Path<(String, String, String)>) -> Response {
+    let p = m.repo_perms.lock().get(&(format!("{o}/{r}"), user.clone())).cloned();
+    match p.or_else(|| m.perms.lock().get(&user).cloned()) {
         Some(p) => Json(json!({ "permission": p, "user": { "login": user } })).into_response(),
         None => (StatusCode::NOT_FOUND, Json(json!({ "message": "Not Found" }))).into_response(),
     }
@@ -497,6 +551,8 @@ async fn github_mock() -> GitHub {
         .route("/app/hook/deliveries", get(hook_log))
         .route("/app/hook/deliveries/{id}/attempts", post(redeliver))
         .route("/app/installations/{id}/access_tokens", post(token))
+        .route("/app/installations/{id}", get(app_installation))
+        .route("/user/memberships/orgs/{org}", get(me_membership))
         .route("/installation/repositories", get(installation_repos))
         .route("/repos/{o}/{r}", get(repo))
         .route("/repos/{o}/{r}/branches/{b}", get(branch))
@@ -1427,6 +1483,19 @@ async fn roll_commands_from_github_comments() {
     }
     let vouched: Vec<String> = backend.0.lock()[2..].iter().map(|x| x.2.clone()).collect();
     assert_eq!(vouched, ["with acme/app: can_push=true", "with acme/app: can_push=false", "with acme/native: can_push=false", "with acme/nowhere: can_push=false"]);
+    // GitHub is asked about the other repo, never the one the comment is on: a writer of acme/app
+    // who only reads acme/lib can't push there, and can once GitHub says they write there too.
+    g.gh.repo("acme", "lib").await;
+    git(home, &w, &["push", "-q", &format!("{}/git/acme/lib.git", g.base), "main", "feature"]);
+    g.mock.more_repos.lock().push("acme/lib".into());
+    a.ok("POST", "/v1/code/repos", Some(json!({ "owner": "acme", "name": "lib", "source": { "github": { "installation_id": INSTALLATION, "owner": "acme", "repo": "lib" } } }))).await;
+    for (n, perm) in ["read", "write"].into_iter().enumerate() {
+        g.mock.repo_perms.lock().insert(("acme/lib".into(), "octo".into()), perm.into());
+        hook(&a, "issue_comment", &format!("ic-l{n}"), &from(940 + n as u64, "MEMBER", "@roll preview with acme/lib#3"), SECRET).await;
+        until("the pairing reaching the backend", || async { backend.0.lock().len() == 7 + n }).await;
+    }
+    let vouched: Vec<String> = backend.0.lock()[6..].iter().map(|x| x.2.clone()).collect();
+    assert_eq!(vouched, ["with acme/lib: can_push=false", "with acme/lib: can_push=true"]);
     // Learnings from the conversation.
     hook(&a, "issue_comment", "ic-9", &convo("created", 908, "octo", "@roll don't flag TODO comments", &issue), SECRET).await;
     until("the learning", || async { a.ok("GET", "/v1/code/repos/acme/app/learnings", None).await.as_array().unwrap().iter().any(|l| l["text"].as_str().unwrap_or("").contains("TODO")) }).await;
@@ -3172,6 +3241,13 @@ async fn people_connect_github_and_import_their_own_repos() {
     let mut elsewhere = import.clone();
     elsewhere["source"]["github"]["installation_id"] = json!(99);
     assert_eq!(a.req("POST", "/v1/code/repos", Some(elsewhere), ada).await.0, StatusCode::FORBIDDEN, "an installation the person doesn't reach");
+    // One the person reaches, but on another account than the repository's (their own, here): not
+    // how acme/app comes in.
+    g.mock.personal_install.store(true, Ordering::SeqCst);
+    let mut other_account = import.clone();
+    other_account["source"]["github"]["installation_id"] = json!(PERSONAL);
+    assert_eq!(a.req("POST", "/v1/code/repos", Some(other_account), ada).await.0, StatusCode::FORBIDDEN, "an installation on another account");
+    g.mock.personal_install.store(false, Ordering::SeqCst);
     let (s, v) = a.req("POST", "/v1/code/repos", Some(import.clone()), ada).await;
     assert_eq!(s, StatusCode::CREATED, "{v}");
     assert_eq!((v["source"].as_str(), v["github"]["owner"].as_str()), (Some("github"), Some("acme")), "{v}");
@@ -3294,4 +3370,315 @@ async fn people_install_the_app_and_land_back_where_they_left() {
     let with_state = format!("/v1/code/github/callback?code=good&installation_id={INSTALLATION}&setup_action=install&state={state}");
     assert_eq!(back(with_state, Some(browser)).await, format!("https://roll.sh{picker}&github=installed"));
     assert_eq!(me().await, json!(true));
+}
+
+/// Who is in which org: Ada manages acme, Bo writes in acme, Cy manages beta.
+struct Members {
+    acme: String,
+    beta: String,
+    people: HashMap<String, String>,
+}
+
+impl code_control::OrgReach for Members {
+    fn orgs(&self, user: &str) -> Result<code_control::Orgs, String> {
+        use code_control::{OrgAccess, RepoPermission};
+        let orgs = match user {
+            "usr_ada" => vec![(self.acme.clone(), OrgAccess { repos: Some(RepoPermission::Admin), manages: true })],
+            "usr_bo" => vec![(self.acme.clone(), OrgAccess { repos: Some(RepoPermission::Write), manages: false })],
+            "usr_cy" => vec![(self.beta.clone(), OrgAccess { repos: Some(RepoPermission::Admin), manages: true })],
+            _ => vec![],
+        };
+        Ok(code_control::Orgs(Arc::new(orgs.into_iter().collect())))
+    }
+    fn orgs_of_owner(&self, code_owner: &str) -> Result<code_control::Orgs, String> {
+        let user = self.people.iter().find(|(_, id)| *id == code_owner).map(|(u, _)| format!("usr_{u}")).unwrap_or_default();
+        self.orgs(&user)
+    }
+}
+
+/// roll code with roll's GitHub App (and its client id and secret) against the GitHub mock: the
+/// people Ada, Bo and Cy, and the orgs acme and beta ([`Members`]).
+struct Bench {
+    g: GitHub,
+    _tmp: tempfile::TempDir,
+    a: App,
+    ids: HashMap<String, String>,
+}
+
+const BENCH_ADMIN: &str = "admin-secret";
+const SETTINGS: &str = "/dashboard/settings/github";
+
+async fn bench() -> Bench {
+    let g = github_mock().await;
+    let tmp = tempfile::tempdir().unwrap();
+    seed(tmp.path(), &format!("{}/git/acme/app.git", g.base));
+    let a = common::app(Some(BENCH_ADMIN));
+    let mut config = AppConfig::new(1, test_key(), SECRET, "roll-test");
+    config.api_base = format!("{}/api", g.base);
+    config.web_base = format!("{}/git", g.base);
+    config.client_id = Some("Iv1.client".into());
+    config.client_secret = Some("client-secret".into());
+    let client = ClientOptions { max_retries: 1, timeout: Duration::from_secs(10), ..Default::default() };
+    github::enable(&a.code, config, Options { mirror: quiet_mirror(), client, ..Default::default() }).unwrap();
+    for (owner, kind) in [("ada", "user"), ("bo", "user"), ("cy", "user"), ("acme", "org"), ("beta", "org")] {
+        let (s, v) = a.req("POST", "/v1/code/owners", Some(json!({ "name": owner, "kind": kind })), Some(BENCH_ADMIN)).await;
+        assert_eq!(s, StatusCode::CREATED, "{v}");
+    }
+    let ids: HashMap<String, String> = ["ada", "bo", "cy", "acme", "beta"].iter().map(|n| (n.to_string(), a.code.db.owner(n).unwrap().unwrap().id)).collect();
+    let people = ["ada", "bo", "cy"].iter().map(|n| (n.to_string(), ids[*n].clone())).collect();
+    a.code.set_org_reach(Arc::new(Members { acme: ids["acme"].clone(), beta: ids["beta"].clone(), people }));
+    Bench { g, _tmp: tmp, a, ids }
+}
+
+impl Bench {
+    fn signed_in(&self, who: &str) -> roll_auth::SignedIn {
+        roll_auth::SignedIn { user: format!("usr_{who}"), handle: who.into(), admin: false, code_owner: self.ids.get(who).cloned(), fresh_until: 0, session: format!("ses_{who}") }
+    }
+
+    /// A request in `who`'s signed-in session.
+    async fn session(&self, who: &str, method: &str, path: &str, body: Value) -> (StatusCode, Value) {
+        let mut req = axum::http::Request::builder().method(method).uri(path).header("content-type", "application/json").body(axum::body::Body::from(body.to_string())).unwrap();
+        req.extensions_mut().insert(self.signed_in(who));
+        let r = self.a.send(req).await;
+        let s = r.status();
+        (s, serde_json::from_slice::<Value>(&axum::body::to_bytes(r.into_body(), 1 << 20).await.unwrap()).unwrap_or_default())
+    }
+
+    /// `who` connects `owner`'s GitHub from its settings (naming `installation`, or not): GitHub's
+    /// web flow in their browser, back through the callback. Where the browser lands.
+    async fn connect(&self, who: &str, owner: &str, installation: Option<u64>) -> String {
+        let body = json!({ "return_to": SETTINGS, "installation_id": installation });
+        let mut req = axum::http::Request::post(format!("/v1/code/owners/{owner}/github/connect")).header("content-type", "application/json").body(axum::body::Body::from(body.to_string())).unwrap();
+        req.extensions_mut().insert(self.signed_in(who));
+        let r = self.a.send(req).await;
+        assert_eq!(r.status(), StatusCode::OK);
+        let browser = r.headers().get("set-cookie").unwrap().to_str().unwrap().split(';').next().unwrap().to_string();
+        let body: Value = serde_json::from_slice(&axum::body::to_bytes(r.into_body(), 1 << 20).await.unwrap()).unwrap();
+        let url = url::Url::parse(body["url"].as_str().unwrap()).unwrap();
+        assert_eq!(url.path(), "/git/login/oauth/authorize");
+        let state = url.query_pairs().find(|(k, _)| k == "state").unwrap().1.to_string();
+        let r = self.a.send(axum::http::Request::get(format!("/v1/code/github/callback?code=good&state={state}")).header("cookie", browser).body(axum::body::Body::empty()).unwrap()).await;
+        assert_eq!(r.status(), StatusCode::FOUND);
+        r.headers().get("location").unwrap().to_str().unwrap().to_string()
+    }
+
+    /// A turn of `who`'s signed-in chat with `owner/handle`, running as a dispatched one is. Its id
+    /// and the bot's token for it.
+    async fn chat_turn(&self, who: &str, owner: &str, handle: &str, key: &str) -> (String, String) {
+        let (s, t) = self.session(who, "POST", &format!("/v1/code/agents/{owner}/bots/{handle}/chat"), json!({ "message": "bring the app in", "key": key })).await;
+        assert!(s.is_success(), "{s} {t}");
+        let turn = t["id"].as_str().unwrap().to_string();
+        for _ in 0..100 {
+            let state: String = self.a.code.db.sql().query_row("SELECT state FROM bot_turns WHERE id = ?", [turn.as_str()], |r| r.get(0)).unwrap();
+            if !matches!(state.as_str(), "queued" | "dispatching") {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(30)).await;
+        }
+        self.set(&turn, "state = 'running', direct_chat = 1, attended = 1, untrusted = 0, report = NULL, ended_at = NULL");
+        (turn.clone(), self.a.code.mint_turn_token(&turn, i64::MAX).unwrap())
+    }
+
+    fn set(&self, turn: &str, set: &str) {
+        self.a.code.db.sql().execute(&format!("UPDATE bot_turns SET {set} WHERE id = ?"), [turn]).unwrap();
+    }
+
+    fn count(&self, sql: &str) -> i64 {
+        self.a.code.db.sql().query_row(sql, (), |r| r.get(0)).unwrap()
+    }
+
+    async fn answer(&self, who: &str, request: &Value, option: &str) -> (StatusCode, Value) {
+        let owner: String = self
+            .a
+            .code
+            .db
+            .sql()
+            .query_row("SELECT o.name FROM bot_sessions s JOIN bots b ON b.id = s.bot_id JOIN owners o ON o.id = b.owner_id WHERE s.id = ?", [request["session"].as_str().unwrap()], |r| r.get(0))
+            .unwrap();
+        self.session(who, "POST", &format!("/v1/code/agents/{owner}/bots/requests/{}/answer", request["id"].as_str().unwrap()), json!({ "option": option })).await
+    }
+}
+
+/// docs/code/http-api.md "GitHub": one connection per roll account. Binding an installation needs
+/// someone who manages the owner and administers it on GitHub (their token used once, never kept),
+/// and binds it to one owner only; then every member lists and imports through the installation's
+/// own token, nobody else sees its repositories, and several installations are the person's pick.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn one_github_connection_serves_the_whole_account() {
+    let b = bench().await;
+    let (a, g) = (&b.a, &b.g);
+    let import = |owner: &str, name: &str| json!({ "owner": owner, "name": name, "source": { "github": { "installation_id": INSTALLATION, "owner": "acme", "repo": "app" } } });
+
+    // Not connected: members see so; only who manages acme connects it.
+    let v = b.session("bo", "GET", "/v1/code/owners/acme/github", Value::Null).await.1;
+    assert_eq!((&v["connections"], &v["can_manage"], &v["can_import"], &v["connect"]), (&json!([]), &json!(false), &json!(true), &json!(true)), "{v}");
+    assert_eq!(b.session("bo", "POST", "/v1/code/owners/acme/github/connect", json!({ "return_to": SETTINGS })).await.0, StatusCode::FORBIDDEN);
+
+    // A plain member of the GitHub organisation can't bind its installation.
+    g.mock.not_org_admin.store(true, Ordering::SeqCst);
+    assert_eq!(b.connect("ada", "acme", Some(INSTALLATION)).await, format!("https://roll.sh{SETTINGS}?github=error&reason=not_admin"));
+    // Without naming one, they're sent on to install it somewhere they administer.
+    assert!(b.connect("ada", "acme", None).await.contains("/git/apps/roll-test/installations/new?state="));
+    assert_eq!(b.count("SELECT COUNT(*) FROM github_bindings"), 0);
+    g.mock.not_org_admin.store(false, Ordering::SeqCst);
+
+    // An owner of it binds it; the token was used once: never kept, revoked at GitHub.
+    assert_eq!(b.connect("ada", "acme", None).await, format!("https://roll.sh{SETTINGS}?github=connected"));
+    assert_eq!(b.count("SELECT COUNT(*) FROM github_people"), 0, "no person's token is kept");
+    until("the bind's token revoked", || async { !g.mock.revoked.lock().is_empty() }).await;
+    let audit = b.count("SELECT COUNT(*) FROM bot_audit WHERE action = 'github.bound' AND bot_id IS NULL");
+    assert_eq!(audit, 1);
+
+    // Every member sees the one connection, and lists through it with no token of their own.
+    let v = b.session("bo", "GET", "/v1/code/owners/acme/github", Value::Null).await.1;
+    let c = &v["connections"][0];
+    assert_eq!((&c["installation_id"], &c["account"], &c["account_type"], &c["repositories"], &c["bound_by"]), (&json!(INSTALLATION), &json!("acme"), &json!("Organization"), &json!(1), &json!("ada")), "{v}");
+    assert!(c["manage_url"].as_str().unwrap().ends_with("/organizations/acme/settings/installations/7"), "{c}");
+    let (s, list) = b.session("bo", "GET", "/v1/code/owners/acme/github/repos", Value::Null).await;
+    assert_eq!((s, &list["repos"][0]["full_name"], &list["repos"][0]["can_import"]), (StatusCode::OK, &json!("acme/app"), &json!(true)), "{list}");
+    // Nobody outside acme sees it.
+    assert_eq!(b.session("cy", "GET", "/v1/code/owners/acme/github", Value::Null).await.0, StatusCode::NOT_FOUND);
+    assert_eq!(b.session("cy", "GET", "/v1/code/owners/acme/github/repos", Value::Null).await.0, StatusCode::NOT_FOUND);
+    assert_eq!(b.session("cy", "GET", "/v1/code/owners/beta/github/repos", Value::Null).await.1["repos"], json!([]), "beta's own list has none of acme's");
+
+    // Bound to acme: beta can't bind it, nor import through it.
+    assert_eq!(b.connect("cy", "beta", Some(INSTALLATION)).await, format!("https://roll.sh{SETTINGS}?github=error&reason=bound_elsewhere"));
+    let (s, v) = b.session("cy", "POST", "/v1/code/owners/beta/github/bind", json!({ "installation_id": INSTALLATION })).await;
+    assert_eq!((s, v["code"].as_str()), (StatusCode::FORBIDDEN, Some("not_verified")), "{v}");
+    assert_eq!(b.session("cy", "POST", "/v1/code/repos", import("beta", "app")).await.0, StatusCode::FORBIDDEN);
+
+    // A member imports with write on acme; GitHub's private stays private.
+    g.mock.private.store(true, Ordering::SeqCst);
+    let (s, v) = b.session("bo", "POST", "/v1/code/repos", import("acme", "app")).await;
+    assert_eq!((s, v["visibility"].as_str()), (StatusCode::CREATED, Some("private")), "{v}");
+    g.mock.private.store(false, Ordering::SeqCst);
+    until("import", || async { a.req("GET", "/v1/code/repos/acme/app", None, Some(BENCH_ADMIN)).await.1["import"]["state"] == "done" }).await;
+    assert_eq!(b.session("bo", "GET", "/v1/code/owners/acme/github/repos", Value::Null).await.1["repos"][0]["connected_repo"], "acme/app");
+    assert_eq!(b.count("SELECT COUNT(*) FROM github_people"), 0);
+
+    // Several installations the person administers: they pick one; only one their trip verified.
+    g.mock.personal_install.store(true, Ordering::SeqCst);
+    assert_eq!(b.connect("ada", "ada", None).await, format!("https://roll.sh{SETTINGS}?github=pick"));
+    let pending = b.session("ada", "GET", "/v1/code/owners/ada/github", Value::Null).await.1["pending"].clone();
+    assert_eq!(pending.as_array().map(Vec::len), Some(2), "{pending}");
+    let (s, v) = b.session("ada", "POST", "/v1/code/owners/ada/github/bind", json!({ "installation_id": PERSONAL })).await;
+    assert_eq!((s, &v["connections"][0]["account"], &v["connections"][0]["account_type"]), (StatusCode::OK, &json!("ada-gh"), &json!("User")), "{v}");
+    assert_eq!(a.code.db.sql().query_row("SELECT owner_id FROM github_bindings WHERE installation_id = ?", [INSTALLATION as i64], |r| r.get::<_, String>(0)).unwrap(), b.ids["acme"], "acme's stays acme's");
+
+    // Uninstalled on GitHub: the binding goes.
+    let deleted = json!({ "action": "deleted", "installation": { "id": PERSONAL, "account": { "login": "ada-gh", "id": 42, "type": "User" } } });
+    assert!(hook(a, "installation", "d-uninstall", &deleted, SECRET).await.is_success());
+    until("unbound", || async { b.count("SELECT COUNT(*) FROM github_bindings WHERE installation_id = 8") == 0 }).await;
+}
+
+/// docs/code/bots.md §4.6: a bot uses its owner's one connection. An org bot lists in any turn and
+/// asks its person's one yes to import (only they answer, everything read again then); with nothing
+/// bound, its owner gets one ask for its admins, and binding an installation wakes the waiting bot.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_org_bot_uses_its_orgs_github_connection() {
+    let b = bench().await;
+    let (a, g) = (&b.a, &b.g);
+    let (s, v) = a.req("POST", "/v1/code/agents/acme/bots", Some(json!({ "handle": "rev", "provider": "claude", "home": { "kind": "sandbox" }, "access": [] })), Some(BENCH_ADMIN)).await;
+    assert_eq!(s, StatusCode::CREATED, "{v}");
+    let (turn, token) = b.chat_turn("bo", "acme", "rev", "k1").await;
+    let rev = Some(token.as_str());
+    let list = "/v1/code/agents/acme/bots/rev/github/repos";
+    let import = "/v1/code/agents/acme/bots/rev/github/import";
+
+    // Nothing bound: a status, and one ask for acme's admins (not per person, not per bot).
+    let (s, v) = a.req("GET", list, None, rev).await;
+    assert_eq!((s, v["status"].as_str(), v["owner"].as_str()), (StatusCode::OK, Some("install_app"), Some("acme")), "{v}");
+    a.req("GET", list, None, rev).await;
+    let waiting = b.session("ada", "GET", "/v1/code/owners/acme/github", Value::Null).await.1["waiting"].clone();
+    assert_eq!(waiting, json!([{ "bot": "rev", "bot_owner": "acme", "since": waiting[0]["since"] }]));
+    assert_eq!(b.count("SELECT COUNT(*) FROM bot_requests"), 0, "no card in anyone's chat");
+
+    // The operator binds it: the waiting bot is woken in the chat it asked from.
+    let (s, v) = a.req("POST", "/v1/code/owners/acme/github/bind", Some(json!({ "installation_id": INSTALLATION })), Some(BENCH_ADMIN)).await;
+    assert_eq!((s, v["connections"].as_array().map(Vec::len)), (StatusCode::OK, Some(1)), "{v}");
+    assert_eq!(b.count("SELECT COUNT(*) FROM github_install_waits"), 0);
+    let woke: String = a.code.db.sql().query_row("SELECT message FROM bot_turns WHERE key LIKE 'github-bound:%'", (), |r| r.get(0)).unwrap();
+    assert!(woke.contains("acme's GitHub is connected now"), "{woke}");
+
+    // Any turn lists, attended or not; the token never shows.
+    b.set(&turn, "attended = 0, direct_chat = 0");
+    let (s, v) = a.req("GET", list, None, rev).await;
+    assert_eq!((s, v["status"].as_str(), v["repos"][0]["full_name"].as_str()), (StatusCode::OK, Some("ok"), Some("acme/app")), "{v}");
+    assert!(!v.to_string().contains("ghs_"), "{v}");
+    // Only into its own org; an installation that isn't acme's reads as one it doesn't reach.
+    let (s, v) = a.req("POST", import, Some(json!({ "repo": "acme/app", "into": "beta" })), rev).await;
+    assert_eq!((s, v["code"].as_str()), (StatusCode::FORBIDDEN, Some("outside_its_org")), "{v}");
+    let v = a.req("POST", import, Some(json!({ "repo": "acme/app", "installation_id": PERSONAL })), rev).await.1;
+    assert_eq!(v["status"], "not_in_connection", "{v}");
+    let v = a.req("POST", import, Some(json!({ "repo": "acme/app", "visibility": "public" })), rev).await;
+    assert_eq!(v.1["code"], "bad_visibility");
+
+    // One card for the import and the bot's access; only Bo (whose turn it is) says yes.
+    b.set(&turn, "attended = 1, direct_chat = 1");
+    let (s, v) = a.req("POST", import, Some(json!({ "repo": "acme/app" })), rev).await;
+    assert_eq!((s, v["status"].as_str()), (StatusCode::ACCEPTED, Some("awaiting_approval")), "{v}");
+    let card = v["request"].clone();
+    assert_eq!((card["github"]["action"].as_str(), card["github"]["into"].as_str(), card["github"]["visibility"].as_str()), (Some("import"), Some("acme"), Some("public")), "{card}");
+    let (s, v) = b.answer("ada", &card, "approve").await;
+    assert!(matches!(s, StatusCode::FORBIDDEN | StatusCode::NOT_FOUND), "not even an org admin answers for Bo: {s} {v}");
+    let open: String = a.code.db.sql().query_row("SELECT state FROM bot_requests WHERE id = ?", [card["id"].as_str().unwrap()], |r| r.get(0)).unwrap();
+    assert_eq!(open, "open");
+    // Made private on GitHub since: it comes in private, never more open.
+    g.mock.private.store(true, Ordering::SeqCst);
+    let (s, v) = b.answer("bo", &card, "approve").await;
+    assert_eq!((s, &v["answer"]["github"]["repo"], &v["answer"]["github"]["level"]), (StatusCode::OK, &json!("acme/app"), &json!("write")), "{v}");
+    assert_eq!(a.req("GET", "/v1/code/repos/acme/app", None, Some(BENCH_ADMIN)).await.1["visibility"], "private");
+    g.mock.private.store(false, Ordering::SeqCst);
+    until("import", || async { a.req("GET", "/v1/code/repos/acme/app", None, Some(BENCH_ADMIN)).await.1["import"]["state"] == "done" }).await;
+    assert_eq!(a.req("GET", "/v1/code/repos/acme/app", None, rev).await.0, StatusCode::OK, "the bot reaches it");
+    assert_eq!(b.count("SELECT COUNT(*) FROM github_people"), 0, "nobody's own GitHub");
+    let v = a.req("POST", import, Some(json!({ "repo": "acme/app" })), rev).await.1;
+    assert_eq!((v["status"].as_str(), v["repo"].as_str()), (Some("already_imported"), Some("acme/app")), "{v}");
+
+    // The switch off: refused, and the bot can't turn it back on.
+    assert_eq!(a.req("PATCH", "/v1/code/agents/acme/bots/rev", Some(json!({ "github_signin": false })), Some(BENCH_ADMIN)).await.0, StatusCode::OK);
+    assert_eq!(a.req("GET", list, None, rev).await.1["code"], "github_off");
+}
+
+/// Connections from before bindings, bound once at start (docs/code/http-api.md "GitHub"): only an
+/// installation that is provably a person's own (every connected repo theirs, each owned on GitHub
+/// by their GitHub id) binds to their personal owner. One a collaborator imported a repo through,
+/// one the operator imported for an org, and one shared by two owners stay unbound; and an unbind
+/// after the migration survives the next start.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn migration_binds_only_a_persons_own_installation_once() {
+    let b = bench().await;
+    let a = &b.a;
+    let link = |inst: u64, repo: &str, owner_id: u64| {
+        let l = github::Link {
+            installation_id: inst, owner: if owner_id == 42 { "ada-gh".into() } else { "victim".into() }, repo: repo.into(), url: format!("https://github.com/x/{repo}"),
+            default_branch_protected: None, mirror: Default::default(), remote_head: None, connected: true, private: None, repository_id: Some(1000 + inst), repository_owner_id: Some(owner_id),
+        };
+        serde_json::to_string(&l).unwrap()
+    };
+    // Ada's GitHub is 42 (her own sign-in, kept before bindings); Cy's is 77.
+    for (who, gh) in [("ada", 42i64), ("cy", 77)] {
+        a.code.db.sql().execute(
+            "INSERT INTO github_people (owner_id, github_id, login, access_token, created_at, updated_at) VALUES (?, ?, ?, 'sealed', 0, 0)",
+            code_sql::params![b.ids[who], gh, format!("{who}-gh")],
+        ).unwrap();
+    }
+    // 10: Ada's own account's repos (owned by 42) in Ada's owner. 9: Cy, a collaborator, imported
+    // the victim org's repo (owned by 1) through its installation. 12: the operator imported the
+    // org's repos for acme. 11: two owners' repos.
+    for (owner, name, inst, gh_owner) in [("ada", "one", 10u64, 42u64), ("ada", "two", 10, 42), ("cy", "x", 9, 1), ("acme", "y", 12, 1), ("ada", "z", 11, 42), ("bo", "w", 11, 42)] {
+        let (s, v) = a.req("POST", "/v1/code/repos", Some(json!({ "owner": owner, "name": name })), Some(BENCH_ADMIN)).await;
+        assert_eq!(s, StatusCode::CREATED, "{v}");
+        a.code.db.sql().execute("UPDATE repos SET source = 'github', github = ? WHERE id = ?", [link(inst, name, gh_owner), v["id"].as_str().unwrap().to_string()]).unwrap();
+    }
+    // `enable` ran it already, before these repos: the mark is the test's to clear, as a fresh start.
+    a.code.db.sql().execute("DELETE FROM github_marks WHERE key = 'github-bindings-migrated'", ()).unwrap();
+    assert_eq!(github::bindings::migrate(&a.code).unwrap(), 1);
+    let bound: Vec<(i64, String, String)> = a.code.db.sql().query("SELECT installation_id, owner_id, account_type FROM github_bindings ORDER BY installation_id", (), |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?))).unwrap();
+    assert_eq!(bound, vec![(10, b.ids["ada"].clone(), "User".to_string())], "only Ada's own: never the victim's (9), the org's (12) or a shared one (11)");
+    assert_eq!(b.count("SELECT COUNT(*) FROM bot_audit WHERE action = 'github.bound'"), 1);
+    // Ada unbinds it; the next start (the migration again) leaves it unbound.
+    assert_eq!(b.session("ada", "DELETE", "/v1/code/owners/ada/github/10", Value::Null).await.0, StatusCode::NO_CONTENT);
+    assert_eq!(github::bindings::migrate(&a.code).unwrap(), 0);
+    assert_eq!(b.count("SELECT COUNT(*) FROM github_bindings"), 0, "an unbind sticks");
 }

@@ -41,6 +41,10 @@ pub const PREPARE: &str = "bot.prepare";
 pub const REPORT: &str = "bot.report";
 /// The tracking comment is rewritten at most this often while a turn runs.
 const TRACK_EVERY_MS: i64 = 5_000;
+/// While a turn runs, its session is pushed again at most this often for what it writes and
+/// does (a new running step, a plan or an agent goes at once): its chat streams its words and
+/// grows its work log, coalesced.
+const PUSH_EVERY_MS: i64 = 1_000;
 /// A stop that hasn't reached an offline home is given up on after this long (§5.9).
 const ABANDON_MS: i64 = 10 * 60 * 1000;
 /// The origin of the turn that carries on after a plan's limit (§5.8, 2): it runs on the ended
@@ -54,7 +58,7 @@ const FAILS_CLOSE: usize = 3;
 /// The longest a turn runs before roll ends it.
 const TURN_MAX: Duration = Duration::from_secs(6 * 3600);
 /// The ended turn states.
-const ENDED: [&str; 4] = ["done", "failed", "stopped", "refused"];
+pub(crate) const ENDED: [&str; 4] = ["done", "failed", "stopped", "refused"];
 /// A turn ends at its report (§7.6); the provider's run gets this long to end on its own after
 /// it (a closing line), then it's interrupted so the thread is free for the next turn.
 const REPORT_GRACE_MS: i64 = 10_000;
@@ -113,6 +117,7 @@ pub(crate) fn step_info(kind: &str, title: &str, description: &str, output: &[&s
 // ── the turn's records ──
 
 /// A turn's row, as the steps read it.
+#[derive(Clone)]
 pub(crate) struct TurnRow {
     pub id: String,
     pub session: String,
@@ -254,8 +259,8 @@ pub(crate) fn first_line(s: &str, max: usize) -> String {
 
 /// What a work log keeps of a step's output: its tail, at most this many bytes.
 const OUTPUT_TAIL: usize = 16 * 1024;
-/// The steps a work log keeps: the latest.
-const LOG_STEPS: usize = 50;
+/// The steps a work log keeps (its notes too): the latest.
+const LOG_STEPS: usize = 80;
 /// The most of a streaming answer a turn's `reply` carries.
 const REPLY_MAX: usize = 64 * 1024;
 
@@ -419,9 +424,52 @@ fn plan_of(nodes: &[Node]) -> Value {
 /// `Session.live` for a run: the step it's running (null between steps: it's thinking or
 /// writing) and its plan, from the mirror.
 fn live_of_run(code: &Code, machine: &str, thread: &str, run: &str, members: bool) -> Value {
-    let nodes = nodes_of(code, machine, thread, run);
+    live_of_nodes(code, machine, &nodes_of(code, machine, thread, run), members)
+}
+
+fn live_of_nodes(code: &Code, machine: &str, nodes: &[Node], members: bool) -> Value {
     let step = nodes.iter().rev().find_map(|n| step_of(n, members)).filter(|s| s["status"] == "running");
-    json!({ "step": step, "plan": plan_of(&nodes), "agents": agents_of(code, machine, &nodes) })
+    json!({ "step": step, "plan": plan_of(nodes), "agents": agents_of(code, machine, nodes) })
+}
+
+/// A work log's line that isn't a tool call (members only, never `live` or a tracking comment):
+/// what it thought (`think`, the first line of a reasoning summary) and what it said between
+/// steps (`said`, a message that isn't its newest: that one is the turn's `reply`).
+fn note_of(n: &Node, newest_message: Option<u32>) -> Option<Value> {
+    let (kind, text) = match &n.body {
+        NodeBody::Reasoning { text } => ("think", text),
+        NodeBody::Message { text } if Some(n.ordinal) != newest_message => ("said", text),
+        _ => return None,
+    };
+    let line = first_line(&text.replace("**", ""), 200);
+    if line.is_empty() {
+        return None;
+    }
+    let status = if matches!(n.status, NodeStatus::Running | NodeStatus::Waiting) { "running" } else { "done" };
+    let secs = |ms: u64| (ms / 1000) as i64;
+    Some(json!({
+        "id": n.id.as_str(), "kind": kind, "arg": line, "count": null, "result": null, "status": status,
+        "started_at": secs(n.started_at), "ended_at": n.completed_at.map(secs), "output": null, "lines": null,
+    }))
+}
+
+/// What a running turn has shown so far, as a number that moves whenever its chat would read
+/// differently: each top-level node, its status, how much it has said and its thought's line
+/// (a command's output alone moves nothing: the chat doesn't show it while it runs). The
+/// session is pushed again when it moves, at most every [`PUSH_EVERY_MS`].
+fn progress_of(nodes: &[Node]) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    for n in nodes {
+        n.ordinal.hash(&mut h);
+        (n.status as u8).hash(&mut h);
+        match &n.body {
+            NodeBody::Message { text } => text.len().hash(&mut h),
+            NodeBody::Reasoning { text } => text.lines().find(|l| !l.trim().is_empty()).map_or(0, str::len).hash(&mut h),
+            _ => {}
+        }
+    }
+    h.finish()
 }
 
 /// One thing a run said or did, in the order it happened (Slack's agent conversation streams
@@ -528,7 +576,8 @@ const LOG_TURNS: usize = 10;
 
 /// A turn's `WorkLog` from its run's nodes: its plan and its last [`LOG_STEPS`] steps.
 fn work_log(turn: &str, nodes: &[Node]) -> Value {
-    let steps: Vec<Value> = nodes.iter().filter_map(|n| step_of(n, true)).collect();
+    let newest = nodes.iter().rev().find(|n| matches!(n.body, NodeBody::Message { .. })).map(|n| n.ordinal);
+    let steps: Vec<Value> = nodes.iter().filter_map(|n| step_of(n, true).or_else(|| note_of(n, newest))).collect();
     let steps = steps[steps.len().saturating_sub(LOG_STEPS)..].to_vec();
     let activity = nodes.iter().map(|n| n.completed_at.unwrap_or(n.started_at)).max().map(|ms| (ms / 1000) as i64);
     json!({ "turn": turn, "plan": plan_of(nodes), "steps": steps, "activity_at": activity })
@@ -635,6 +684,10 @@ impl Code {
     /// requests, and the bot's record with their `chat` summary. The owner's stream gets the
     /// bot's record without `chat` (each reader's own; absent means keep yours).
     pub(crate) fn push_bot_session(&self, session: &str) {
+        // Marks handed to running turns' tokens reach their grants on roll's platform, and a turn
+        // that ended (a stop, a session that closed) has none left (§5.14).
+        super::platform::flush_marks(self);
+        super::platform::sweep(self);
         let Ok(Some((owner, v))) = super::api::session_value(self, session) else { return };
         let bot = v["bot"].as_str().and_then(|b| bot_by_id(self.db.sql(), b).ok().flatten());
         let person = (v["subject"]["kind"] == "chat").then(|| self.db.sql().query_row("SELECT subject_id FROM bot_sessions WHERE id = ?", [session], |r| r.get::<_, String>(0)).ok()).flatten();
@@ -752,6 +805,8 @@ impl Code {
             )?;
             Ok(Some((kept, promised, moved)))
         })?;
+        // Its grant on roll's platform ends with it (§5.14).
+        super::platform::end(self, &t.id);
         if let Some((kept, mut promised, moved)) = done {
             emit_comments(self, &mut promised, kept);
             super::exchanges::after(self, moved);
@@ -1053,7 +1108,17 @@ async fn prepare(code: &Arc<Code>, ctx: &mut StepContext) -> Step<StepOutcome> {
     // A chat works in the bot's best repo within its asker's rights now, or in none (§2.1).
     let chat = s.subject_kind == "chat";
     if chat {
-        let r = super::sessions::chat_repo(code, &bot, &t.principal).map_err(retry)?.map(|r| r.id);
+        // A turn roll queued for one repo (an import's next turn, §4.6) works there while the bot
+        // reaches it; else the best one.
+        let wanted: Option<String> = code.db.sql().query_row("SELECT repo_id FROM bot_turns WHERE id = ?", [t.id.as_str()], |r| r.get(0)).optional().map_err(retry)?.flatten();
+        let reaches = |id: &str| {
+            let repo = code.db.repo_by_id(id).ok().flatten();
+            repo.is_some_and(|r| code.bot_caller_with(bot.clone(), None, Some(t.principal.clone())).is_ok_and(|b| b.permission_on(&r).is_some()))
+        };
+        let r = match wanted.filter(|w| reaches(w)) {
+            Some(w) => Some(w),
+            None => super::sessions::chat_repo(code, &bot, &t.principal).map_err(retry)?.map(|r| r.id),
+        };
         if s.repo_id != r {
             code.db.sql().execute("UPDATE bot_sessions SET repo_id = ? WHERE id = ?", params![r, s.id]).map_err(retry)?;
             s.repo_id = r;
@@ -1207,8 +1272,11 @@ async fn prepare(code: &Arc<Code>, ctx: &mut StepContext) -> Step<StepOutcome> {
     };
     // 6. The prompt.
     let owner_name = code.owner_name_of(&bot.owner_id);
-    // A scheduled ask's words are its maker's (they still manage the bot: `schedules`), not data.
+    // A scheduled ask's words are its maker's (they still manage the bot: `schedules`), not data,
+    // unless a token that had read outside text made or changed it: then they're data on every
+    // run, until a person saves it in their session (docs/mcp.md, "Hand-offs carry the marks").
     let scheduled = t.origin == "schedule";
+    let maker_says = scheduled && !crate::mcp_flow::keeps_untrusted(code, &t.id).map_err(retry)?;
     let asked_by = match t.asked_by.as_deref() {
         _ if scheduled => Some(code.owner_name_of(&t.principal)),
         Some(a) if a.starts_with("bot_") => Some(bot_by_id(code.db.sql(), a).ok().flatten().map_or_else(|| a.to_string(), |b| b.handle)),
@@ -1228,8 +1296,11 @@ async fn prepare(code: &Arc<Code>, ctx: &mut StepContext) -> Step<StepOutcome> {
     // Agents it may start on its home (docs/code/bots.md, "Agents a bot starts"): the owner's
     // setting, read now. A turn with no checkout starts none.
     let agents = if checkout.is_none() { 0 } else { super::credential::owner_settings(code.db.sql(), &bot.owner_id).map_err(retry)?.agents_per_turn.clamp(0, super::credential::AGENTS_MAX) };
+    // roll's platform for the turn (docs/code/bots.md §5.14), decided before its prompt says so.
+    let platform = super::platform::plan(code, &bot, &t, rights.planning_only(), repo.as_ref()).map_err(retry)?;
     let ask = super::prompt::Ask {
         agents,
+        platform: platform.as_ref(),
         rights: &rights,
         bot: &bot,
         chat_with: chat_with.as_deref(),
@@ -1245,7 +1316,7 @@ async fn prepare(code: &Arc<Code>, ctx: &mut StepContext) -> Step<StepOutcome> {
         asked_by,
         message: &t.message,
         // A carry-on's words are roll's own, and so is the turn that brings a bot its answers.
-        message_untrusted: !t.attended && !scheduled && t.origin != CARRY_ON_ORIGIN && t.origin != super::exchanges::REPLIES_ORIGIN,
+        message_untrusted: !t.attended && !maker_says && t.origin != CARRY_ON_ORIGIN && t.origin != super::exchanges::REPLIES_ORIGIN,
         origin: &t.origin,
         relayed: (t.origin == super::exchanges::EXCHANGE_ORIGIN).then(|| super::exchanges::relayed(code, &t.id)).flatten(),
     };
@@ -1267,7 +1338,8 @@ async fn prepare(code: &Arc<Code>, ctx: &mut StepContext) -> Step<StepOutcome> {
     // `untrusted` when the turn is, `private` for teammates' replies (transcripts, as
     // `teammate_replies` answers them), what the requests that started it handed it, and the
     // marks of the turns it goes on from. A summoned bot that reads a private repo is held then.
-    let token = code.mint_turn_token(&t.id, now() + TURN_MAX.as_secs() as i64 + TURN_TOKEN_GRACE_S).map_err(retry)?;
+    let token_until = now() + TURN_MAX.as_secs() as i64 + TURN_TOKEN_GRACE_S;
+    let token = code.mint_turn_token(&t.id, token_until).map_err(retry)?;
     let untrusted = match held {
         Some(what) => Some(format!("the turn's prompt: {what}")),
         None => {
@@ -1277,6 +1349,11 @@ async fn prepare(code: &Arc<Code>, ctx: &mut StepContext) -> Step<StepOutcome> {
     };
     let replies = (t.origin == super::exchanges::REPLIES_ORIGIN).then_some("the turn's prompt: teammates' replies");
     crate::mcp_flow::start_turn(code, &token, &t.id, &s.id, untrusted.as_deref(), replies, inherits).map_err(retry)?;
+    // Its grant on roll's platform, with the token's marks (§5.14). Never a child's (§5.13).
+    let more_mcp: Vec<BotMcp> = match &platform {
+        Some(p) => super::platform::start(code, p, &bot, &t, &token, token_until).await.into_iter().collect(),
+        None => Vec::new(),
+    };
     let base = continuing.as_deref().map_or(0, |th| runs_of(code, &m.id, th).iter().map(|r| r.ordinal).max().unwrap_or(0));
     let title = match crate::bots::api::subject_of(code, &s.subject_kind, &s.subject_id).ok().flatten() {
         Some((r, v)) => format!("@{} on {}#{}", bot.handle, r.full_name(), v["number"]),
@@ -1295,6 +1372,7 @@ async fn prepare(code: &Arc<Code>, ctx: &mut StepContext) -> Step<StepOutcome> {
         thread: continuing.map(ThreadId),
         branch: branch.clone(),
         mcp: BotMcp { name: "roll".into(), url: format!("{api}/v1/code/mcp"), headers: BTreeMap::from([("Authorization".to_string(), format!("Bearer {token}"))]) },
+        more_mcp,
         isolated: true,
         pool,
         gateway: gateway.map(Box::new),
@@ -1791,12 +1869,27 @@ async fn report(code: &Arc<Code>, ctx: &mut StepContext) -> Step<StepOutcome> {
         code.push_bot_session(&s.id);
     }
     // Live, and the tracking comment at most every TRACK_EVERY_MS.
-    let live = run.as_ref().map_or(json!({ "step": null, "plan": [] }), |r| live_of_run(code, &machine, &thread, r.id.as_str(), true));
+    let nodes = run.as_ref().map(|r| nodes_of(code, &machine, &thread, r.id.as_str())).unwrap_or_default();
+    let live = if run.is_some() { live_of_nodes(code, &machine, &nodes, true) } else { json!({ "step": null, "plan": [] }) };
     let text = tracking_text(&live, waiting);
-    if st["live"] != live {
+    // What it writes and does moves its session too (its words, its work log), at most every
+    // PUSH_EVERY_MS; a run's records wake this step, so the last of them is never left behind.
+    let progress = json!(progress_of(&nodes));
+    let since = at_ms - st["pushed_at"].as_i64().unwrap_or(0);
+    let mut next = Duration::from_secs(5);
+    let moved = st["live"] != live;
+    if moved {
         st["live"] = live;
         super::exchanges::progressed(code, &t.id);
-        code.push_bot_session(&s.id);
+    }
+    if moved || st["progress"] != progress {
+        if moved || since >= PUSH_EVERY_MS {
+            st["progress"] = progress;
+            st["pushed_at"] = json!(at_ms);
+            code.push_bot_session(&s.id);
+        } else {
+            next = Duration::from_millis((PUSH_EVERY_MS - since) as u64);
+        }
     }
     if st["tracked"].as_str() != Some(text.as_str()) && at_ms - st["tracked_at"].as_i64().unwrap_or(0) >= TRACK_EVERY_MS {
         code.set_tracking(&s, &text).map_err(retry)?;
@@ -1805,7 +1898,7 @@ async fn report(code: &Arc<Code>, ctx: &mut StepContext) -> Step<StepOutcome> {
     }
     ctx.set_state(st);
     // The thread's records wake the run sooner (automation_threads); this is the safety net.
-    Ok(StepOutcome::Wait { after: Duration::from_secs(5) })
+    Ok(StepOutcome::Wait { after: next })
 }
 
 /// After a turn ended at its report (§7.6) with its run still going: the run gets
