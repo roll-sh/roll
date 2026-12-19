@@ -865,6 +865,7 @@ impl Code {
         clone_packs::start(&code);
         hosts::start(&code);
         mail::start(&code);
+        attachments::start(&code);
         Ok(code)
     }
 

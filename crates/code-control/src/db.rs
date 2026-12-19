@@ -749,6 +749,8 @@ const COLUMNS: &[(&str, &str, &str)] = &[
     ("changes", "land_method", "TEXT"),
     // The person who answers for a change (an owner id; GitHub's assignee).
     ("changes", "assignee", "TEXT"),
+    // A comment's picture something links (`attachments.rs`); those kept before it was counted are.
+    ("attachments", "linked", "INTEGER NOT NULL DEFAULT 1"),
     // Who wrote the words a change closes an issue by (a person's owner id).
     ("change_closes", "by_id", "TEXT"),
 ];
