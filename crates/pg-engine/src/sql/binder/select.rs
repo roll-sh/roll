@@ -4841,7 +4841,8 @@ impl Binder<'_, '_> {
                         && self.deps.is_none()
                         && self.refs.is_none()
                         && locking.is_none()
-                        && let Some(v) = crate::catalog::system::expanded_view(st) =>
+                        && let Some(v) = crate::catalog::system::expanded_view(st)
+                            .or_else(|| (self.unscanned > 0).then(|| crate::catalog::system::defined_view(st)).flatten()) =>
                 {
                     Relation::View(v)
                 }
@@ -5089,6 +5090,9 @@ impl Binder<'_, '_> {
                             if let Some(n) = &tc.collation {
                                 c.collation = Some(super::Coll::Implicit(n.clone()));
                             }
+                            // (A column of a domain is of the domain here too: pg_typeof
+                            // shows it, a table made from it keeps it.)
+                            c.domain = tc.domain;
                         }
                         let mark = locking.and_then(|l| l.mark_for(&name));
                         let (mark, lock_order) = (mark.map(|(m, w, _)| (m, w)), mark.map_or(0, |(_, _, o)| o));
@@ -5232,6 +5236,11 @@ impl Binder<'_, '_> {
                                 (vc.table, vc.attnum)
                             };
                             c.collation = vc.collation.clone().map(super::Coll::implicit);
+                            // The domain the view's query gives the column (a cast to one, a
+                            // domain column that isn't a plain table column any more): the
+                            // view's column is of it, as a subquery's is (pg_typeof shows
+                            // it, CREATE TABLE AS keeps it; it read as the base type).
+                            (c.domain, c.domain_array) = (vc.domain, vc.domain_array);
                         }
                         plan
                     }
@@ -6404,7 +6413,22 @@ impl Binder<'_, '_> {
         let saved = std::mem::take(&mut self.level().scope);
         let r = (|| -> Result<(Plan, Scope, Vec<Expr>)> {
             self.level().scope = saved.clone();
-            let (lp, lscope, lparams) = self.bind_from_item(j.larg.as_deref().unwrap(), locking)?;
+            // The sides `ON false` / `ON NULL` keeps from being read (`Binder::unscanned`):
+            // the nullable side of an outer join, both of an inner one.
+            let never = j.quals.as_deref().and_then(inner).is_some_and(|q| match q {
+                NodeEnum::AConst(c) => c.isnull || matches!(&c.val, Some(pb::a_const::Val::Boolval(b)) if !b.boolval),
+                _ => false,
+            });
+            let (lnever, rnever) = match kind {
+                JoinKind::Inner => (never, never),
+                JoinKind::Left => (false, never),
+                JoinKind::Right => (never, false),
+                _ => (false, false),
+            };
+            self.unscanned += lnever as u32;
+            let l = self.bind_from_item(j.larg.as_deref().unwrap(), locking);
+            self.unscanned -= lnever as u32;
+            let (lp, lscope, lparams) = l?;
             let mut visible = lscope.clone();
             // (A RIGHT / FULL join's right side can't reference its left one.)
             if matches!(kind, JoinKind::Right | JoinKind::Full) {
@@ -6429,7 +6453,10 @@ impl Binder<'_, '_> {
                 visible.rels.push(r);
             }
             self.level().scope = visible;
-            let (rp, rscope, rparams) = self.bind_from_item(j.rarg.as_deref().unwrap(), locking)?;
+            self.unscanned += rnever as u32;
+            let r = self.bind_from_item(j.rarg.as_deref().unwrap(), locking);
+            self.unscanned -= rnever as u32;
+            let (rp, rscope, rparams) = r?;
             // The right side's references to them: the item's parameters after the left
             // side's, renumbered; with them, the enclosing query's values it reads come
             // through the item's parameters too (the join the item is the right side of
@@ -6565,7 +6592,20 @@ impl Binder<'_, '_> {
                         r.usings.push((n.clone(), (lcol.src, lcol.attnum), (rcol.src, rcol.attnum)));
                     }
                     let (lc, rc) = (lcol.expr, rcol.expr);
-                    let eq = self.binop("=", lc.clone(), rc.clone(), j.rtindex)?;
+                    // (Columns whose `=` is a polymorphic one are compared as what they are
+                    // declared as, an array of a domain: both sides' columns in scope for
+                    // that. With the left side's only, two columns of one such type had no
+                    // `=`: `da1_d[] = character varying[]`. An error of this `=` has no position,
+                    // as PostgreSQL's: the columns aren't written beside an operator.)
+                    let eq = if matches!(lc.ty(), DataType::Array(_) | DataType::Range(_) | DataType::Multirange(_)) {
+                        let both = Scope { rels: lscope.rels.iter().chain(&rscope.rels).cloned().collect() };
+                        let saved = std::mem::replace(&mut self.level().scope, both);
+                        let eq = self.binop("=", lc.clone(), rc.clone(), -1);
+                        self.level().scope = saved;
+                        eq?
+                    } else {
+                        self.binop("=", lc.clone(), rc.clone(), -1)?
+                    };
                     // The sides' implicit collations conflicting, `=` has none: it fails
                     // when it compares (or the join hashes).
                     let eq = match self
@@ -8823,7 +8863,14 @@ impl Binder<'_, '_> {
                 fdef.out_cols
                     .iter()
                     .enumerate()
-                    .map(|(i, (n, t))| OutCol::new(super::expr::out_col_name(n, i), t.clone()))
+                    .map(|(i, (n, t))| {
+                        // (Of the domain the parameter was declared with: pg_typeof shows it, a
+                        // table made from the column keeps it.)
+                        let mut c = OutCol::new(super::expr::out_col_name(n, i), t.clone());
+                        c.domain = fdef.out_domains.get(i).copied().flatten();
+                        c.domain_array = b.domain_array(c.domain);
+                        c
+                    })
                     .collect()
             } else if let DataType::Row(r) = &fdef.ret
                 && r.oid != 0
@@ -9015,7 +9062,14 @@ impl Binder<'_, '_> {
                 fdef.out_cols
                     .iter()
                     .enumerate()
-                    .map(|(i, (n, t))| OutCol::new(super::expr::out_col_name(n, i), t.clone()))
+                    .map(|(i, (n, t))| {
+                        // (Of the domain the parameter was declared with: pg_typeof shows it, a
+                        // table made from the column keeps it.)
+                        let mut c = OutCol::new(super::expr::out_col_name(n, i), t.clone());
+                        c.domain = fdef.out_domains.get(i).copied().flatten();
+                        c.domain_array = b.domain_array(c.domain);
+                        c
+                    })
                     .collect()
             } else if let DataType::Row(r) = &fdef.ret
                 && r.oid != 0

@@ -1722,42 +1722,54 @@ pub fn expanded_view(table: SysTable) -> Option<Arc<super::ViewDef>> {
             .iter()
             .filter_map(|d| {
                 let t = SysTable::by_oid(d.oid).filter(|t| t.is_view() && view_expanded(*t))?;
-                let options = match t.name() {
-                    "pg_stats" | "pg_stats_ext" | "pg_stats_ext_exprs" => vec!["security_barrier=true".to_string()],
-                    _ => Vec::new(),
-                };
-                let columns = t.columns().to_vec();
-                let n = columns.len();
-                Some((
-                    t.oid(),
-                    Arc::new(super::ViewDef {
-                        oid: t.oid(),
-                        schema: t.schema(),
-                        name: t.name().to_string(),
-                        owner: super::BOOTSTRAP_SUPERUSER_OID,
-                        query: d.def.trim().trim_end_matches(';').to_string(),
-                        columns,
-                        materialized: false,
-                        check_option: None,
-                        storage: None,
-                        deps: Vec::new(),
-                        rowtype: 0,
-                        rowarray: 0,
-                        rule: 0,
-                        options,
-                        populated: true,
-                        domains: vec![None; n],
-                        collations: vec![None; n],
-                        defaults: Vec::new(),
-                        default_oids: Vec::new(),
-                        rowtype_cols: Vec::new(),
-                    }),
-                ))
+                Some((t.oid(), Arc::new(view_by_definition(t, d))))
             })
             .collect()
     })
     .get(&table.oid())
     .cloned()
+}
+
+/// System view `table` as its definition, whether or not queries plan it from that
+/// (`expanded_view`): for a view no plan scans (`Binder::unscanned`). None: not a view with
+/// a definition.
+pub fn defined_view(table: SysTable) -> Option<Arc<super::ViewDef>> {
+    if !table.is_view() {
+        return None;
+    }
+    let d = system_view_defs().iter().find(|d| d.oid == table.oid())?;
+    Some(Arc::new(view_by_definition(table, d)))
+}
+
+fn view_by_definition(t: SysTable, d: &SysViewDef) -> super::ViewDef {
+    let options = match t.name() {
+        "pg_stats" | "pg_stats_ext" | "pg_stats_ext_exprs" => vec!["security_barrier=true".to_string()],
+        _ => Vec::new(),
+    };
+    let columns = t.columns().to_vec();
+    let n = columns.len();
+    super::ViewDef {
+        oid: t.oid(),
+        schema: t.schema(),
+        name: t.name().to_string(),
+        owner: super::BOOTSTRAP_SUPERUSER_OID,
+        query: d.def.trim().trim_end_matches(';').to_string(),
+        columns,
+        materialized: false,
+        check_option: None,
+        storage: None,
+        deps: Vec::new(),
+        rowtype: 0,
+        rowarray: 0,
+        rule: 0,
+        options,
+        populated: true,
+        domains: vec![None; n],
+        collations: vec![None; n],
+        defaults: Vec::new(),
+        default_oids: Vec::new(),
+        rowtype_cols: Vec::new(),
+    }
 }
 
 /// A system view's definition as Postgres's pg_get_viewdef prints it (and pretty).

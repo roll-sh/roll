@@ -1495,7 +1495,8 @@ pub fn resolve_prefix(op: &str, t: &DataType) -> Result<Resolved> {
         Err(_) => Err(Error::new(
             code::AMBIGUOUS_FUNCTION,
             format!("operator is not unique: {op} {}", t.without_typmod().display()),
-        )),
+        )
+        .hint("Could not choose a best candidate operator. You might need to add explicit type casts.")),
     }
 }
 

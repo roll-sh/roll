@@ -307,6 +307,13 @@ fn extended_protocol_types() {
         for q in ["SELECT x FROM dt", "SELECT 3::pos"] {
             assert_eq!(c.prepare(q).await.unwrap().columns()[0].type_(), &tokio_postgres::types::Type::INT4);
         }
+        // Their typmods (getBaseTypeAndTypmod): a column of a domain over varchar(7) is described
+        // as varchar(7); one of an array of that domain as the domain's array type, which has none
+        // (it had the base type's); a CASE without an ELSE over a varchar(3) has none either.
+        c.batch_execute("CREATE DOMAIN d7 AS varchar(7); CREATE TABLE dm (d d7, da d7[], v varchar(3))").await.unwrap();
+        let st = c.prepare("SELECT d, da, v, CASE WHEN v IS NOT NULL THEN v END, CASE WHEN v IS NOT NULL THEN v ELSE v END FROM dm").await.unwrap();
+        assert_eq!(st.columns().iter().map(|c| c.type_modifier()).collect::<Vec<_>>(), [11, -1, 7, -1, 7]);
+        assert_eq!(st.columns()[0].type_(), &tokio_postgres::types::Type::VARCHAR);
 
         // An error, then the connection carries on.
         let err = c.query("SELECT 1/0", &[]).await.unwrap_err();

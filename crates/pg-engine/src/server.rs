@@ -2421,7 +2421,9 @@ fn put_row_description(b: &mut BytesMut, cols: &[OutCol], formats: &[i16]) {
             b.put_i16(col.attnum);
             b.put_u32(col.type_oid());
             b.put_i16(col.ty.typlen());
-            b.put_i32(col.ty.catalog_typmod());
+            // (An array of a domain is sent as that array type, whose values have no typmod of
+            // their own: the base type's is the domain's, not the column's.)
+            b.put_i32(if col.domain_array.is_some() { -1 } else { col.ty.catalog_typmod() });
             b.put_i16(result_format(formats, i));
         }
     });

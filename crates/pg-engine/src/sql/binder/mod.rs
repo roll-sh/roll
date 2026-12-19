@@ -873,6 +873,11 @@ pub struct Binder<'b, 'a> {
     /// DATA): what fails only when it's planned or starts (folding a constant call, a merge
     /// join without a collation) doesn't.
     pub unplanned: bool,
+    /// Binding a FROM item that a constant false (or NULL) ON keeps from being read, how
+    /// many such joins deep: the planner's dummy rel. PostgreSQL's plan shows nothing of it
+    /// but its columns' expressions, so a system view there is bound from its definition
+    /// whichever it is (`system::defined_view`): there is no scan of it to pay for.
+    pub unscanned: u32,
     /// Binding the arms of a UNION ALL under a constant LIMIT (the level they are at, the
     /// count and the offset): each arm is planned for the rows it reads
     /// (set_subquery_pathlist passes the tuple_fraction down).
@@ -1099,6 +1104,7 @@ impl<'b, 'a> Binder<'b, 'a> {
             whole_var_ref: false,
             no_params: false,
             unplanned: false,
+            unscanned: 0,
             arm_limit: None,
             from_lens: Vec::new(),
             setop_leaves: None,
@@ -2127,6 +2133,19 @@ impl<'b, 'a> Binder<'b, 'a> {
             // A parameter declared (by Parse) or cast to a domain.
             Expr::Param(i, _) => return self.param_domains.iter().find(|(j, _)| j == i).map(|(_, d)| *d),
             Expr::Col(i, _) => (depth.checked_sub(1)?, *i),
+            // A value of the enclosing level, read through this level's parameters (`lift`):
+            // what it is declared as there. (Its number is the parameter's, not a column's:
+            // read as one, an array of a domain compared with the enclosing query's own
+            // column of it had no `=`, and a LATERAL subquery's output lost the domain.)
+            Expr::Outer(1, i, _)
+                if let Some(p) = depth
+                    .checked_sub(1)
+                    .and_then(|l| self.levels.get(l))
+                    .filter(|l| l.fn_args.is_none())
+                    .and_then(|l| l.params.get(*i)) =>
+            {
+                return self.declared_domain_at(p, depth - 1);
+            }
             Expr::Outer(up, i, _) => (depth.checked_sub(1 + *up)?, *i),
             Expr::Call(f, _, _) if f.oid >= crate::catalog::FIRST_USER_OID => {
                 return self.cat.functions.get(&f.oid)?.ret_domain;
@@ -2154,6 +2173,19 @@ impl<'b, 'a> Binder<'b, 'a> {
                             (_, true) => Some(d),
                             (x, false) => self.cat.domain_array_base(x),
                         }
+                    }
+                    _ => None,
+                };
+            }
+            // lag / lead (without a default: with one they are anycompatible's, a base type)
+            // and first_value / last_value / nth_value return their anyelement argument's type.
+            Expr::Window(i, _) => {
+                use crate::sql::plan::{WinFunc, WinKind};
+                let w = self.levels.get(depth.checked_sub(1)?)?.st.windows.get(*i)?;
+                return match &w.func {
+                    WinFunc::Builtin(WinKind::Lag | WinKind::Lead) if w.args.len() <= 2 => self.declared_domain_at(w.args.first()?, depth),
+                    WinFunc::Builtin(WinKind::FirstValue | WinKind::LastValue | WinKind::NthValue) => {
+                        self.declared_domain_at(w.args.first()?, depth)
                     }
                     _ => None,
                 };

@@ -3901,6 +3901,17 @@ impl Binder<'_, '_> {
             Some(o @ Expr::Const(..)) => Some(o.clone()),
             _ => None,
         };
+        // What the CASE is declared as, where it may fold into one of its results: a domain
+        // only when every result, the ELSE with them, is of it (select_common_type; without
+        // an ELSE the default is a NULL of unknown type and the CASE is of the base type).
+        let may_fold = const_operand.is_some() || conds.iter().any(|c| matches!(c, Expr::Const(..)));
+        let case_dom = match &else_ {
+            Some(e) if may_fold => {
+                let d = self.declared_domain(e);
+                d.filter(|_| results.iter().all(|r| self.declared_domain(r) == d))
+            }
+            _ => None,
+        };
         let mut whens = Vec::new();
         let mut default = None;
         for (cond, res) in conds.into_iter().zip(results) {
@@ -3932,7 +3943,12 @@ impl Binder<'_, '_> {
             },
         };
         if whens.is_empty() {
-            let folded = typed(default);
+            // (The result it folds into may be of a domain the CASE isn't of: the CASE's
+            // base type then, `CASE WHEN true THEN d END`.)
+            let folded = match self.declared_domain(&default) {
+                Some(d) if Some(d) != case_dom && default.ty() == ty => Expr::Relabel(Box::new(default), ty.clone()),
+                _ => typed(default),
+            };
             if let Some(Ok(c)) = case_coll {
                 self.note_coll_of(&folded, c);
             }
@@ -3995,6 +4011,11 @@ impl Binder<'_, '_> {
         if has_else {
             results.rotate_left(1);
         }
+        // Without an ELSE the default is a NULL constant (transformCaseExpr), which has no
+        // typmod: the results don't agree on one, so the CASE has none (select_common_typmod).
+        // `CASE WHEN c THEN v END` over a varchar(10) is a plain varchar: a view's column of
+        // it, and a table made from it, which then takes longer values.
+        let ty = if has_else { ty } else { ty.without_typmod() };
         let else_ = if has_else {
             Some(Box::new(results.pop().unwrap()))
         } else {
@@ -6011,7 +6032,8 @@ impl Binder<'_, '_> {
                                 .collect::<Vec<_>>()
                                 .join(", ")
                         ),
-                    ),
+                    )
+                    .hint("Could not choose a best candidate function. You might need to add explicit type casts."),
                     loc,
                 ));
             }
@@ -6846,7 +6868,10 @@ impl Binder<'_, '_> {
         self.level().st.in_window = true;
         let r = self.window_call(name, f);
         self.level().st.in_window = false;
-        let call = r?;
+        let mut call = r?;
+        // (A window function's result has no typmod, exprTypmod of a WindowFunc: lag(v) over
+        // a varchar(10) is a plain varchar, as max(v) is.)
+        call.ty = call.ty.without_typmod();
         let ty = call.ty.clone();
         let deparse = self.deparse;
         let st = &mut self.level().st;
