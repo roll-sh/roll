@@ -3100,7 +3100,7 @@ The twenty-second review (of #2723-#2724, and a pass over repo browsing) found, 
   (`not_a_person` otherwise). The repo header has a Watch button (Participating, All activity,
   Ignore).
 
-## The thirty-ninth review's fixes: revert, the inbox (#TAG)
+## The thirty-ninth review's fixes: revert, the inbox (#3023)
 
 - A revert undoes what landed, never the pull request's own head: a rebased or squashed landing's
   commits aren't the head's, so a revert of one showed no files, conflicted on a file touched twice
