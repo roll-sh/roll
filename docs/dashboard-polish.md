@@ -3145,7 +3145,7 @@ The twenty-second review (of #2723-#2724, and a pass over repo browsing) found, 
   milestone", "Manage milestones"; the `Dropdown` closes on a pick); the timeline says
   `added this to the v1 milestone`; both lists' search takes `milestone:3`, `no:milestone`.
 
-## The fortieth review's fixes: revert, pictures, milestones (#TAG)
+## The fortieth review's fixes: revert, pictures, milestones (#3045)
 
 - A pull request whose commits were on the branch before it landed (pushed there, or a stack's)
   reverts again: its landing records no `landed_onto` (it added nothing onto anything), so its head
