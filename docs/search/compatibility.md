@@ -3671,9 +3671,11 @@ the rest are skipped by the tests' own prerequisites.
   ES|QL read through them and through `_search`, so `FROM loop:items` and
   `SELECT … FROM "loop:items"` answer the reader's rows, an EQL event's and ES|QL's
   `_index` are `loop:items`, and a field hidden from the reader is no column
-  (`security_remote_loopback.json`). An index the reader may not read is the answer the
-  local name gives: a 403 from `_field_caps`, `_resolve/index` and EQL, `Unknown index`
-  from SQL and ES|QL. Searches merge as `ccs_minimize_roundtrips: true` does whatever the parameter says
+  (`security_remote_loopback.json`). An index the reader may not read is refused
+  as the local name is: a 403 from `_field_caps`, `_resolve/index` and EQL (EQL's local
+  answer is its `Unknown index` 404), `Unknown index` from SQL and ES|QL. roll's per-index
+  route reads no remote name in SQL or ES|QL, a loopback's included (403), as before.
+  Searches merge as `ccs_minimize_roundtrips: true` does whatever the parameter says
   (aggregations from each cluster's partially reduced state, so they equal one cluster's; a
   `geo_centroid` may differ in its last digit, as Elasticsearch's does). A scroll over several
   clusters is a set of per-cluster scrolls under one id, paged as one cluster's would be, where

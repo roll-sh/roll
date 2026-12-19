@@ -3767,9 +3767,17 @@ async fn a_loopback_remote_reads_exactly_as_the_local_request() {
             failures.push(format!("{reader}: {} local answers, {} through the loopback", local.len(), looped.len()));
         }
         for ((what, ls, lt), (_, rs, rt)) in local.iter().zip(&looped) {
-            // The same status, and the same answer when there is one (a refusal names the
-            // request's own expression).
-            if ls != rs || (*ls == 200 && lt != rt) {
+            // An answer is the same answer on both names. A refusal is a refusal on both,
+            // whatever each calls it (EQL's local `Unknown index` is a 403 through the
+            // loopback): never an answer through the loopback to what the local name refuses.
+            let same = ls == rs && (*ls != 200 || lt == rt);
+            let refused_on_both = *ls >= 400 && *rs >= 400;
+            // The per-index route reads no remote name in a query's own grammar, a loopback's
+            // included: less through the loopback, never more.
+            let no_remote_in_a_query = matches!(who, Sender::Scoped(_)) && matches!(what.as_str(), "sql" | "es|ql") && *rs == 403;
+            // (SQL takes no date math in a local table name, a gap of its own: nothing to compare.)
+            let no_local_date_math = *reader == "date math" && what == "sql";
+            if !(same || refused_on_both || no_remote_in_a_query || no_local_date_math) {
                 failures.push(format!("{reader}, {what}: local {ls} {lt}\n  through the loopback {rs} {rt}"));
             }
         }
