@@ -1928,7 +1928,9 @@ fn pit_of(ctx: &Ctx) -> Option<String> {
 /// A search on point in time `id`: allowed when the caller may search every index it holds, on
 /// every search (a role that lost an index loses it here too). One over linked clusters is
 /// checked here for its local part; each remote part is authorized on its own cluster with the
-/// caller's `remote_indices`. An id that names nothing of the caller's is the search's own 404.
+/// caller's `remote_indices`. An id that names nothing the caller finds
+/// (`search::contexts::with_pit`: on the Elasticsearch dialect a point in time someone else
+/// opened is found, and searched only with this check passed) is the search's own 404.
 fn authorize_pit(ctx: &Ctx, p: &Principal, eff: &Effective, action: &str, id: &str) -> EsResult<Option<String>> {
     let owner = crate::search::contexts::owner_of(ctx);
     let local = if crate::remote::contexts::is_ccs(id) {
@@ -1939,11 +1941,16 @@ fn authorize_pit(ctx: &Ctx, p: &Principal, eff: &Effective, action: &str, id: &s
     } else {
         id.to_string()
     };
-    let Some(mut names) = ctx.cluster.contexts.with(&local, &owner, None, |c| c.targets.iter().map(|t| t.idx.name.clone()).collect::<Vec<String>>()) else { return Ok(None) };
+    let Some(mut names) = crate::search::contexts::with_pit(ctx, &local, None, |c| c.targets.iter().map(|t| t.idx.name.clone()).collect::<Vec<String>>()) else { return Ok(None) };
     names.sort();
     names.dedup();
     let denied_on: Vec<String> = names.into_iter().filter(|n| !eff.allows_index(action, n)).collect();
-    if denied_on.is_empty() { Ok(None) } else { Err(denied(p, action, Some(&denied_on))) }
+    if denied_on.is_empty() {
+        return Ok(None);
+    }
+    // The answer names no index: the request named none (they are the point in time's).
+    audit::access_denied(p, action, Some(&denied_on));
+    Err(refusal(p, action, None))
 }
 
 fn narrow(ctx: &Ctx, p: &Principal, eff: &Effective, action: &str) -> EsResult<Option<String>> {
@@ -2335,6 +2342,11 @@ pub fn allows_indices_of(cluster: &crate::Cluster, p: &Principal, action: &str, 
 /// Elasticsearch's 403 for an action the principal's roles don't grant.
 fn denied(p: &Principal, action: &str, indices: Option<&[String]>) -> EsError {
     audit::access_denied(p, action, indices);
+    refusal(p, action, indices)
+}
+
+/// [`denied`]'s answer, naming `indices` when the request did.
+fn refusal(p: &Principal, action: &str, indices: Option<&[String]>) -> EsError {
     if let Some(id) = p.os() {
         return opensearch::denied(p, id, action);
     }

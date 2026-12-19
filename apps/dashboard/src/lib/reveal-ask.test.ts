@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 import type { Lasting } from "@roll/secrets/types";
-import { askOf } from "./reveal-ask";
+import { askOf, lastingLine } from "./reveal-ask";
 
 const lasting: Lasting = { registration: "sync", name: "vercel", environment: "prod", paths: ["/api"], to: "vercel.com" };
 
@@ -23,5 +23,13 @@ describe("askOf", () => {
     expect(askOf("/v1/code/owners/acme/reviewer", unnamed, "p3")).toEqual({ project: "p3", env: "prod", path: "/", lasting });
     expect(askOf("/v1/code/owners/acme/reviewer", unnamed)).toBeNull();
     expect(askOf("/v1/mcp/upstreams", { code: "reveal_approval_required" }, "p3")).toBeNull();
+  });
+
+  it("asks for lasting access from roll previews' rules, in the project of the refusal or its route", () => {
+    const rule: Lasting = { registration: "preview", name: "secrets.base", environment: "production", paths: ["/"], to: "every trusted preview of the project (secrets.allow_production)" };
+    const refused = { error: "secrets.base: …", code: "lasting_approval_required", lasting: rule, project: "p4" };
+    expect(askOf("/v1/previews/projects/p4/settings", refused)).toEqual({ project: "p4", env: "production", path: "/", lasting: rule });
+    expect(askOf("/v1/previews/projects/p4/settings", { code: "lasting_approval_required", lasting: rule })?.project).toBe("p4");
+    expect(lastingLine(rule)).toBe("preview secrets.base: reads production:/ for every trusted preview of the project (secrets.allow_production)");
   });
 });

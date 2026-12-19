@@ -49,14 +49,21 @@ fn resolvers(p: Products<'_>, workspace: Arc<roll_workspace::Workspace>) -> Reso
     let slot = p.secrets.0;
     r.protected_fn("secrets", move |project, env| slot.get()?.environment(project, env, &roll_secrets::Caller::operator()).ok().map(|e| e.protected));
     if let Some(pg) = p.postgres {
-        // A project by its id; an endpoint is in its project.
+        // A project by its id; an endpoint is in its project. Postgres has no protection mark of
+        // its own yet, and so no resolver for one: only an admin or owner of a database's project
+        // changes it (docs/members.md).
         r.by_fn("endpoint", move |id: &str| pg.endpoint_or_404(id).ok().map(|e| e.project_id));
     }
     if let Some(redis) = p.redis {
         let r2 = redis.clone();
         r.by_fn("database", move |id: &str| r2.get(id).ok().map(|d| d.id));
         // A replica is checked as its database.
-        r.by_fn("replica", move |id: &str| redis.store.replica(id).ok().flatten().map(|r| r.db_id));
+        let r3 = redis.clone();
+        r.by_fn("replica", move |id: &str| r3.store.replica(id).ok().flatten().map(|r| r.db_id));
+        // A database has no environments: a developer's default reaches it whole unless it's
+        // protected (its own mark; unreadable counts as protected), and only an admin or owner
+        // changes one that is (docs/members.md).
+        r.protected_whole("redis", move |id: &str| redis.store.protected_of(id).ok().flatten());
     }
     if let Some(nosql) = p.nosql {
         // NoSQL's `{id}` is "database" too, under its own product: one resolver per product kind.
@@ -118,6 +125,12 @@ fn resolvers(p: Products<'_>, workspace: Arc<roll_workspace::Workspace>) -> Reso
         // the write that moves it. A deleted one stays its project's, for its restore.
         let a = apps.clone();
         r.project_fn("apps", move |id: &str| a.store.service_any(id).ok().map(|(s, _)| s.project));
+        // Whether an environment, or a service as a whole, is protected: roll apps' own answer
+        // (docs/members.md), the one its second checks use too.
+        let a = apps.clone();
+        r.protected_fn("apps", move |id: &str, env: &str| a.env_protected(id, env));
+        let a = apps.clone();
+        r.protected_whole("apps", move |id: &str| a.service_protected(id));
         // A transfer's accept is about the project it's offered to (admin there); its cancel
         // about the service, in the projects on both sides (either side's admin).
         let a = apps.clone();
