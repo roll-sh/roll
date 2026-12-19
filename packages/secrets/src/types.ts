@@ -367,12 +367,14 @@ export type RevealRequest = {
   person: string;
   state: RevealRequestState;
   created_at: number;
-  /** Open: until a decision (a day). Approved: until its one use (an hour). */
+  /** Open: until a decision (a day). Approved: until its one use (an hour; an hour from now while `held_by` holds it). */
   expires_at: number;
   decided_by?: string;
   decided_at?: number;
   note?: string;
   used_at?: number;
+  /** A lasting approval held for its person's change request (`req_…`) that adds the link it's for: used when that's applied, whenever that is, and by nothing else meanwhile. */
+  held_by?: string;
   /** The caller asked for it: they never decide it. */
   yours: boolean;
   /** The caller may approve or deny it now. */

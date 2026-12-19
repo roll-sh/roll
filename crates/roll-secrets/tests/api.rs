@@ -11472,11 +11472,13 @@ async fn an_admin_cant_rename_a_previews_environment_or_change_its_expiry() {
 }
 
 /// A change request that adds a reference into an environment that asks for approved reveals makes
-/// it as its author's, under the author's own lasting approval for exactly it: asked when it's
-/// opened, spent when it's applied. Applied by a token with no person (who waits on no one), it
-/// refuses without Ada's approval and lands with it, and the link is listed as hers.
+/// it as its author's, under the author's own lasting approval for exactly it: held for the request
+/// when it's opened, spent when it's applied, however long the review took. Nothing else spends a
+/// held approval (a second request for the same link is refused). Applied by a token with no person
+/// (who waits on no one), with no approval of hers held it's 403
+/// `author_lasting_approval_required` with nothing to ask with; with hers it lands, as her link.
 #[tokio::test]
-async fn an_applied_change_request_makes_its_links_as_its_author_under_her_approval() {
+async fn an_applied_change_request_makes_its_links_as_its_author_under_her_held_approval() {
     let api = Api::new().await;
     api.member("ada", "admin", None).await;
     api.member("bob", "admin", None).await;
@@ -11492,23 +11494,33 @@ async fn an_applied_change_request_makes_its_links_as_its_author_under_her_appro
     let approval = lasting["id"].as_str().unwrap().to_string();
     let (s, v) = api.as_member("bob", Method::POST, &format!("{requests}/{approval}/approve"), None).await;
     assert_eq!(s, StatusCode::OK, "{v}");
-    let (s, r) = api.as_member("ada", Method::POST, "/environments/staging/requests", Some(change)).await;
+    let (s, r) = api.as_member("ada", Method::POST, "/environments/staging/requests", Some(change.clone())).await;
     assert!(s.is_success(), "{r}");
     let id = r["id"].as_str().unwrap().to_string();
+    let held = |a: &str| -> Option<String> { api.db.read(|c| c.query_row("SELECT held_by FROM reveal_requests WHERE id = ?", [a], |r| r.get(0))).unwrap() };
+    assert_eq!(held(&approval).as_deref(), Some(id.as_str()), "held for the request");
+    let (s, v) = api.as_member("ada", Method::POST, "/environments/staging/requests", Some(change)).await;
+    assert_eq!((s, v["code"].as_str()), (StatusCode::FORBIDDEN, Some("lasting_approval_required")), "a held approval holds one request: {v}");
     let (s, r) = api.as_member("bob", Method::POST, &format!("/environments/staging/requests/{id}/review"), Some(json!({ "verdict": "approve" }))).await;
     assert_eq!((s, r["state"].as_str()), (StatusCode::OK, Some("approved")), "{r}");
 
+    // The review took a day: a held approval doesn't wait out its hour.
+    let (a, shift) = (approval.clone(), -24 * 3_600_000_i64);
+    api.db.write(move |c| c.execute("UPDATE reveal_requests SET decided_at = decided_at + ? WHERE id = ?", code_sql::params![shift, a])).unwrap();
+    let (_, shown) = api.as_member("ada", Method::GET, requests, None).await;
+    let row = shown.as_array().or(shown["requests"].as_array()).unwrap().iter().find(|r| r["id"] == approval.as_str()).cloned().unwrap_or_else(|| panic!("{shown}"));
+    assert_eq!((row["state"].as_str(), row["held_by"].as_str()), (Some("approved"), Some(id.as_str())), "{row}");
+
     let ci = api.token(json!({ "name": "ci", "actions": ["read", "write"] }));
     let apply = format!("/environments/staging/requests/{id}/apply");
-    let decided = |shift: i64| {
-        let approval = approval.clone();
-        api.db.write(move |c| c.execute("UPDATE reveal_requests SET decided_at = decided_at + ? WHERE id = ?", code_sql::params![shift, approval])).unwrap();
-    };
-    // Her approval is good within an hour: past it, the token doesn't stand in for her.
-    decided(-2 * 3_600_000);
+    // As a request opened before approvals were held: none of hers is, nor free within the hour.
+    let a = approval.clone();
+    api.db.write(move |c| c.execute("UPDATE reveal_requests SET held_by = NULL WHERE id = ?", [&a])).unwrap();
     let (s, v) = api.req(Method::POST, &apply, None, Some(&ci)).await;
-    assert_eq!((s, v["code"].as_str()), (StatusCode::FORBIDDEN, Some("lasting_approval_required")), "{v}");
-    decided(2 * 3_600_000);
+    assert_eq!((s, v["code"].as_str()), (StatusCode::FORBIDDEN, Some("author_lasting_approval_required")), "{v}");
+    assert!(v.get("lasting").is_none() && v["error"].as_str().unwrap().contains("usr_ada"), "nothing for the applier to ask with: {v}");
+    let (a, r) = (approval.clone(), id.clone());
+    api.db.write(move |c| c.execute("UPDATE reveal_requests SET held_by = ? WHERE id = ?", [&r, &a])).unwrap();
     let (s, r) = api.req(Method::POST, &apply, None, Some(&ci)).await;
     assert_eq!((s, r["state"].as_str()), (StatusCode::OK, Some("applied")), "{r}");
 
@@ -11518,6 +11530,69 @@ async fn an_applied_change_request_makes_its_links_as_its_author_under_her_appro
     let (s, p) = (api.secrets.clone(), api.project.clone());
     let got = tokio::task::spawn_blocking(move || s.values(&p, "staging", "/", true, Some("app:web"), &roll_secrets::Caller::consumer("app:web")).unwrap()).await.unwrap();
     assert_eq!(got.values.get("DB").map(|v| v.expose().to_string()).as_deref(), Some("fake-db-url"), "{:?}", got.problems);
+}
+
+/// A change request that moves a key referencing production (whose reveals wait) into a new folder
+/// makes a new link there, which applying it would make as its author's: so opening it asks for,
+/// and holds, the author's lasting approval for that link, as a set does.
+#[tokio::test]
+async fn a_change_request_moving_a_reference_into_a_new_folder_asks_its_authors_approval() {
+    let api = Api::new().await;
+    api.member("ada", "admin", None).await;
+    api.member("bob", "admin", None).await;
+    api.set("production", "DB_URL", "fake-db-url").await;
+    api.ok(Method::PUT, "/environments/staging/secrets/DB?path=/old", Some(json!({ "value": "${production.DB_URL}" }))).await;
+    api.ok(Method::PUT, "/environments/production/policy", Some(json!({ "protected": true, "approvals": 0, "reveal_approval": true }))).await;
+    api.ok(Method::PUT, "/environments/staging/policy", Some(json!({ "protected": true, "approvals": 1 }))).await;
+    let change = json!({ "path": "/old", "ops": [{ "op": "move", "key": "DB", "to": "/new" }] });
+    let (s, v) = api.as_member("ada", Method::POST, "/environments/staging/requests", Some(change.clone())).await;
+    assert_eq!((s, v["code"].as_str()), (StatusCode::FORBIDDEN, Some("lasting_approval_required")), "asked when it's opened: {v}");
+    assert_eq!((v["lasting"]["name"].as_str(), v["lasting"]["to"].as_str()), (Some("DB"), Some("staging:/new")), "{v}");
+    let requests = "/environments/production/reveal-requests";
+    let (s, lasting) = api.as_member("ada", Method::POST, requests, Some(json!({ "kind": "lasting", "lasting": v["lasting"], "reason": "moving it" }))).await;
+    assert_eq!(s, StatusCode::CREATED, "{lasting}");
+    let (s, v) = api.as_member("bob", Method::POST, &format!("{requests}/{}/approve", lasting["id"].as_str().unwrap()), None).await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    let (s, r) = api.as_member("ada", Method::POST, "/environments/staging/requests", Some(change)).await;
+    assert!(s.is_success(), "{r}");
+    let id = lasting["id"].as_str().unwrap().to_string();
+    let held: Option<String> = api.db.read(|c| c.query_row("SELECT held_by FROM reveal_requests WHERE id = ?", [&id], |r| r.get(0))).unwrap();
+    assert_eq!(held.as_deref(), r["id"].as_str());
+}
+
+/// A change request its author opened with a token of theirs holds that token's lasting approval;
+/// once the token is revoked, applying it would spend an approval for a token that's gone, so the
+/// request goes stale instead.
+#[tokio::test]
+async fn a_change_request_from_a_revoked_token_goes_stale_rather_than_spend_its_approval() {
+    let api = Api::new().await;
+    api.member("ada", "admin", None).await;
+    api.member("bob", "admin", None).await;
+    api.set("production", "DB_URL", "fake-db-url").await;
+    api.ok(Method::PUT, "/environments/production/policy", Some(json!({ "protected": true, "approvals": 0, "reveal_approval": true }))).await;
+    api.ok(Method::PUT, "/environments/staging/policy", Some(json!({ "protected": true, "approvals": 1 }))).await;
+    use roll_secrets::Action::*;
+    let (token, _) = api.gate.grant("ada's laptop", roll_secrets::access::rule(&api.project, None, None, &[Read, Write, Reveal]), Some("usr_ada"));
+    let change = json!({ "ops": [{ "op": "set", "key": "DB", "value": "${production.DB_URL}" }] });
+    let (s, v) = api.req(Method::POST, "/environments/staging/requests", Some(change.clone()), Some(&token)).await;
+    assert_eq!((s, v["code"].as_str()), (StatusCode::FORBIDDEN, Some("lasting_approval_required")), "{v}");
+    let requests = "/environments/production/reveal-requests";
+    let (s, lasting) = api.req(Method::POST, requests, Some(json!({ "kind": "lasting", "lasting": v["lasting"], "reason": "staging reads it" })), Some(&token)).await;
+    assert_eq!(s, StatusCode::CREATED, "{lasting}");
+    let (s, v) = api.as_member("bob", Method::POST, &format!("{requests}/{}/approve", lasting["id"].as_str().unwrap()), None).await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    let (s, r) = api.req(Method::POST, "/environments/staging/requests", Some(change), Some(&token)).await;
+    assert!(s.is_success(), "{r}");
+    let id = r["id"].as_str().unwrap().to_string();
+    let (s, r) = api.as_member("bob", Method::POST, &format!("/environments/staging/requests/{id}/review"), Some(json!({ "verdict": "approve" }))).await;
+    assert_eq!((s, r["state"].as_str()), (StatusCode::OK, Some("approved")), "{r}");
+
+    api.gate.tokens.lock().unwrap().remove(&token);
+    let (s, v) = api.as_member("bob", Method::POST, &format!("/environments/staging/requests/{id}/apply"), None).await;
+    assert_eq!((s, v["code"].as_str()), (StatusCode::CONFLICT, Some("stale")), "{v}");
+    let (_, r) = api.as_member("bob", Method::GET, &format!("/environments/staging/requests/{id}"), None).await;
+    assert_eq!(r["state"].as_str(), Some("stale"), "{r}");
+    assert!(api.values("staging", "/").await["values"].get("DB").is_none());
 }
 
 /// Deleting a folder drops the links from it and the folders under it, and no other's: `/axb/c`

@@ -1221,6 +1221,12 @@ fn authorize_action(ctx: &Ctx) -> EsResult<Option<String>> {
             }
             Ok(None)
         }
+        // `_rank_eval` is authorized on its names as written (Elasticsearch 9.5.5): a remote's
+        // `alias:index` is no index a role grants, linked or loopback, so only a superuser's
+        // request names one.
+        Scope::Index if ctx.api.name() == "rank_eval" && ctx.cluster.dialect == crate::cluster::Dialect::Elasticsearch && !remote_expressions(ctx).is_empty() => {
+            Err(denied(p, &action, Some(&remote_expressions(ctx))))
+        }
         Scope::Index if narrows(p, ctx.api.name()) => narrow(ctx, p, &eff, &action),
         // Composite requests: their items are authorized as they run (`authorize_writes`,
         // `authorize_gets`, each search of an msearch).
@@ -1963,6 +1969,11 @@ fn narrow(ctx: &Ctx, p: &Principal, eff: &Effective, action: &str) -> EsResult<O
     Ok(narrow_exprs(ctx, p, eff, action, crate::api::index_expressions(ctx), &opts, ignore_unavailable)?.map(|v| v.join(",")))
 }
 
+/// The request's index expressions that name a remote cluster, as written.
+fn remote_expressions(ctx: &Ctx) -> Vec<String> {
+    crate::api::index_expressions(ctx).into_iter().filter(|e| matches!(crate::remote::read_expression(ctx.cluster.dialect, e), crate::remote::Expr::Remote(..))).collect()
+}
+
 fn narrow_exprs(
     ctx: &Ctx,
     p: &Principal,
@@ -2004,6 +2015,12 @@ fn narrow_exprs(
 /// linked cluster's user may name none (it would read past the link's ceiling).
 pub fn authorize_loopback(ctx: &Ctx, st: &crate::meta::ClusterState, alias: &str, action: &str, exprs: Vec<String>, opts: &crate::meta::resolve::IndicesOptions) -> EsResult<Vec<String>> {
     let Some(p) = ctx.principal.get().filter(|p| !p.is_superuser()) else { return Ok(exprs) };
+    // A linked cluster's request names no further remote, this cluster's loopback included,
+    // on either dialect and for every API that reads one: it reads by the names its link
+    // sends, under the link's ceiling, never by another alias.
+    if ctx.request.header(crate::remote::links::REMOTE_ACCESS_HEADER).is_some() {
+        return Err(denied(p, action, Some(&[format!("{alias}:")])));
+    }
     let eff = effective(&file_roles(ctx.cluster), st, p);
     if let Some(id) = p.os() {
         if id.link.is_some() {

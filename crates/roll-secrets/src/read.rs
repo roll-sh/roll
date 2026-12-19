@@ -1926,6 +1926,8 @@ impl Secrets {
         // it moves nothing here either.
         let mut targets: HashMap<String, Option<EnvRow>> = HashMap::new();
         let mut unlinked: HashSet<(String, String)> = HashSet::new();
+        // Whether each link is recorded, read once per digest as the resolver reads it.
+        let mut linked: HashMap<crate::gated_links::Link, bool> = HashMap::new();
         let mut todo: Vec<(Rc<Vec<Entry>>, usize, usize)> = (0..entries.len()).map(|i| (entries.clone(), i, 0)).collect();
         while let Some((of, i, depth)) = todo.pop() {
             if depth >= DEPTH {
@@ -1949,7 +1951,15 @@ impl Secrets {
                     }
                     if let Some(to) = targets[&env].as_ref().filter(|t| crate::gated_links::gated(t) && t.id != e.row.env_id) {
                         let link = crate::gated_links::Link { from_env: e.row.env_id.clone(), from_path: e.row.path.clone(), from_key: e.row.key.clone(), to_env: to.id.clone(), to_path: r.path.clone(), to_key: r.key.clone() };
-                        if !self.db.read(|c| crate::gated_links::recorded(c, &link))? {
+                        let ok = match linked.get(&link) {
+                            Some(ok) => *ok,
+                            None => {
+                                let ok = self.db.read(|c| crate::gated_links::recorded(c, &link))?;
+                                linked.insert(link, ok);
+                                ok
+                            }
+                        };
+                        if !ok {
                             unlinked.insert((e.row.id.clone(), display.clone()));
                             continue;
                         }

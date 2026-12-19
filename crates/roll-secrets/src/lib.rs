@@ -397,6 +397,11 @@ pub enum Error {
     /// carries the registration (`lasting`) and its project to open one with.
     #[error("{0}")]
     LastingApprovalRequired(String, Box<reveal_requests::LastingAsk>),
+    /// 403 `author_lasting_approval_required`: applying a change request would add a link into an
+    /// environment that asks for approved reveals, and its author holds no lasting approval for
+    /// it. Only the author asks for one, so it carries nothing to ask with.
+    #[error("{0}")]
+    AuthorLastingApprovalRequired(String),
     #[error("{0}")]
     NotFound(String),
     /// 409 with a code: `conflict`, `approval_required`, `stale`, `last_environment`.
@@ -711,6 +716,9 @@ impl Secrets {
         db.add_column("reveal_requests", "kind", "TEXT")?;
         db.add_column("reveal_requests", "lasting", "TEXT")?;
         db.add_column("reveal_requests", "digest", "TEXT")?;
+        // The change request a lasting approval is held for (reveal_requests.rs, `HELD`): its
+        // author's, used when it's applied, past the hour.
+        db.add_column("reveal_requests", "held_by", "TEXT")?;
         // The lasting approval each registration was made under (lasting.rs).
         db.ensure_schema(lasting::SCHEMA)?;
         // Value references and imports into an environment that asks for approved reveals

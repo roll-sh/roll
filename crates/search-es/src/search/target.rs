@@ -61,12 +61,12 @@ impl Target {
 
 }
 
-/// The action a loopback's expressions are authorized as: `_search/template`'s and
-/// `_rank_eval`'s own (as the request's own check authorizes their local indices), a search
-/// for every other API.
+/// The action a loopback's expressions are authorized as: `_search/template`'s, `_rank_eval`'s
+/// and a point in time's own (as the request's own check authorizes their local indices), a
+/// search for every other API (`_count` is one).
 fn action(ctx: &Ctx) -> String {
     match ctx.api.name() {
-        api @ ("search_template" | "rank_eval") => crate::xpack::security::privileges::action_of(api).1,
+        api @ ("search_template" | "rank_eval" | "open_point_in_time") => crate::xpack::security::privileges::action_of(api).1,
         _ => "indices:data/read/search".to_string(),
     }
 }
@@ -84,6 +84,36 @@ pub(super) fn loopback_targets(ctx: &Ctx, st: &ClusterState, req: &SearchRequest
         t.cluster = Some(alias.clone());
     }
     Ok(out)
+}
+
+/// The shards a planned request reads: its local expressions' and, for each loopback remote,
+/// its expressions' shards, shown as `alias:index` ([`Target::cluster`]). A loopback's
+/// expressions are authorized here, on the state they are planned and resolved with
+/// ([`crate::xpack::security::authorize_loopback`]), so a remote that became a loopback after
+/// the request's own check is checked too.
+pub(super) fn planned_targets(ctx: &Ctx, st: &ClusterState, req: &SearchRequest, plan: &crate::remote::Plan) -> EsResult<Vec<Target>> {
+    let mut out = Vec::new();
+    if let Some(local) = &plan.local {
+        let mut r = req.clone();
+        r.indices = local.clone();
+        out.extend(super::shard_targets(ctx.cluster, st, &r)?);
+    }
+    for (alias, exprs) in &plan.remote {
+        out.extend(loopback_targets(ctx, st, req, alias, exprs)?);
+    }
+    Ok(out)
+}
+
+/// The shards a request that reads as a search does reads (`_count`, a scroll, a point in
+/// time): [`planned_targets`] when its expressions name a remote, the local shards otherwise.
+/// Only loopbacks are read here. A linked remote has its own search ([`crate::remote::links`]),
+/// which these requests don't make: naming one is refused, as naming any remote was.
+pub fn reader_targets(ctx: &Ctx, st: &ClusterState, req: &SearchRequest) -> EsResult<Vec<Target>> {
+    let Some(plan) = crate::remote::plan(ctx.cluster, st, &req.indices)? else {
+        return super::shard_targets(ctx.cluster, st, req);
+    };
+    crate::meta::resolve::reject_remote(&plan.linked_expressions(&req.indices))?;
+    planned_targets(ctx, st, req, &plan)
 }
 
 /// Checks the loopback remotes `req`'s expressions name before they're searched, as the search
