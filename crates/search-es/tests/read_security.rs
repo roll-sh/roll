@@ -3969,7 +3969,8 @@ async fn a_terms_enum_wildcard_lists_only_what_its_reader_may_enumerate() {
         // An index the wildcard reaches and the reader may read, but not enumerate.
         ("a role query on one of two", user("dls"), "te-a*", "tag", 200, &["t-te-a2"], 1),
         ("a role query on one of two", user("dls"), "te-*", "open", 200, &["o-te-a2"], 1),
-        ("the field hidden on one of two", user("fls"), "te-a*", "tag", 200, &["t-te-a2"], 1),
+        // (A shard whose field is hidden is asked, and counted, and has no term of it.)
+        ("the field hidden on one of two", user("fls"), "te-a*", "tag", 200, &["t-te-a2"], 2),
         ("the field hidden on one of two", user("fls"), "te-*", "open", 200, &["o-te-a1", "o-te-a2"], 2),
         // The same through a loopback remote, and under the per-index route.
         ("a reader of one index, through a loopback", user("one"), "loop:te-*", "tag", 200, &["t-te-a1"], 1),
