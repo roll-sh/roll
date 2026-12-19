@@ -31806,6 +31806,32 @@ the output as on a fresh engine). temp.sql alone and in its schedule group (`PGR
 as 18.6. Mutant: the presence check alone fails the test with the flicker's answer. The temp.sql-serial exception in
 363's gate switch can go.
 
+## A parent's ALTER TABLE while a partition's detach is pending; statement_timeout across a CONCURRENTLY command (agent 352)
+
+Correctness, off the hot path; no cells. cand/a352-46, the follow-up of 351's a351-63. 13 kinds of the parent's ALTER
+TABLE, CREATE INDEX and constraint changes run while a partition's detach is pending, each then FINALIZEd, on 18.6 and
+on roll (the partition's columns, constraints, indexes, triggers and the FINALIZE's answer): three differed. (1, 2) A
+parent's SET NOT NULL or ADD CONSTRAINT ... CHECK reaches no partition pending detach on either, and 18.6's FINALIZE
+then fails in RemoveInheritance's match of the parent's CHECK constraints (by name) and not-null ones (by column)
+with the partition's, "N unmatched constraints while removing inheritance from ..." (an internal error, XX000), the
+detach left pending until the parent's go too; roll's completed. Now `partition::detach_unmatched` makes that match
+after `detach_attr_map`. (3) A parent's DROP CONSTRAINT of a foreign key takes the pending partition's copy with it on
+18.6 (pg_depend, not the partition list); roll's scoped dependents walk widened a constraint's scope by
+`Catalog::children`, which a detach-pending view leaves the partition out of, so the copy stayed. Now
+`Catalog::children_with_detached` there. The other ten (DROP COLUMN, DROP NOT NULL, ALTER TYPE, RENAME, SET DEFAULT,
+CREATE INDEX, ALTER CONSTRAINT, ADD FOREIGN KEY, DROP of a CHECK) already matched: the view leaves the partition out of
+every recursion that walks the partition list, as find_inheritance_children does.
+
+Found on the way: `end_txn_midway` gave a CONCURRENTLY command's later transactions (CREATE INDEX, REINDEX, DETACH
+PARTITION; a procedure's COMMIT too) the lock_timeout and nothing else, so statement_timeout stopped counting after the
+first: a CREATE INDEX CONCURRENTLY under a 1 s timeout waited 7 s for an older snapshot, where 18.6's is canceled at
+1 s. Its next transaction now keeps the statement's deadline and deadlock_timeout, and transaction_timeout runs from
+its start (StartTransaction). Tests: spec `roll-detach-pending-recursions` (three permutations; with roll's and 18.6's
+other detach specs 339/339 as 18.6), `backend_lifecycle::statement_timeout_covers_a_concurrent_index_builds_waits`.
+The regression files over partitions, inheritance and constraints: 8264/8265 units, none newly differing. Mutants: no
+unmatched check (2 permutations differ), the view's children in the walk (1), no deadline carried (the test fails).
+Review: agent 351 (DDL, partitions).
+
 ## A LOCK waiting behind CREATE INDEX CONCURRENTLY holds a snapshot (agent 352)
 
 A correctness item off the hot path (a lock wait); no cells. cand/a352-38. In 18.6, a LOCK with no snapshot holds the
