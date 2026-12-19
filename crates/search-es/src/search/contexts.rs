@@ -667,7 +667,7 @@ pub(crate) fn open_pit_for(ctx: &Ctx, mut req: SearchRequest, ka: Duration, inde
     };
     req.source = Default::default();
     let st = ctx.state();
-    let mut targets = super::shard_targets(ctx.cluster, &st, &req)?;
+    let mut targets = super::reader_targets(ctx, &st, &req)?;
     for t in targets.iter_mut() {
         t.searcher = Some(t.searcher()?);
     }

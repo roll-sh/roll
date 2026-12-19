@@ -1188,6 +1188,7 @@ fn info() -> MachineInfo {
         })),
         seal_key: Some("hSDwCYkwp1R0i33ctD73Wg2_Og0mOBr066SpjqqbTmo".into()),
         pool: Some("v8.1.4".into()),
+        features: agent_proto::feature::all(),
     }
 }
 

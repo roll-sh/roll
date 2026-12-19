@@ -171,6 +171,10 @@ pub struct Plan {
     pub local: Option<Vec<String>>,
     /// Loopback remotes and the expressions to search there.
     pub remote: Vec<(String, Vec<String>)>,
+    /// Linked remotes the expressions name. Their expressions are in no group here: a search
+    /// splits them off before it plans ([`links::search`]); anything else that plans refuses
+    /// them.
+    pub linked: Vec<String>,
     /// Remotes skipped because they can't be reached.
     pub skipped: Vec<String>,
     /// The search used a cluster wildcard.
@@ -250,7 +254,72 @@ pub fn plan(cluster: &Cluster, st: &ClusterState, expressions: &[String]) -> EsR
             )));
         }
     }
-    Ok(Some(Plan { local: (!local.is_empty()).then_some(local), remote: remote.into_iter().collect(), skipped, wildcards }))
+    Ok(Some(Plan { local: (!local.is_empty()).then_some(local), remote: remote.into_iter().collect(), linked, skipped, wildcards }))
+}
+
+/// APIs that read a loopback remote's expressions as the local request they are. Each is one
+/// request over the indices its path names and answers no index name, so `loop:items` is
+/// `items`: the request is rewritten before it is authorized, and from there it is the local
+/// request, checked and answered as one (its action on the local names, the reader's document
+/// and field level security, a key's or a route's bounds). Elasticsearch 9.5.5 answers them
+/// over a loopback the same way. Search's own family (`_search`, `_count`, a scroll, a point
+/// in time) isn't here: it shows `alias:index` in its hits, so it plans the loopback's shards
+/// itself ([`crate::search::reader_targets`]).
+const AS_LOCAL: &[&str] = &["terms_enum", "search_mvt", "graph.explore"];
+
+/// The index expressions of a request of [`AS_LOCAL`] with its loopback remotes' expressions
+/// as local ones, when it names any (`None`: the request stays as written). It runs before the
+/// request is authorized, so it answers nothing itself: expressions that don't plan (an
+/// unknown alias, an exclusion of a remote not named) stay as written, for the gate to refuse
+/// first and the handler to report to a caller it let through. A request that names a linked
+/// remote beside the loopback stays as written too and is refused once authorized
+/// ([`refuse_link_beside_loopback`]), and so does a linked cluster's own request (it names no
+/// further remote, a loopback included).
+pub fn loopback_as_local(ctx: &crate::rest::Ctx) -> Option<String> {
+    if !AS_LOCAL.contains(&ctx.api.name()) || ctx.request.header(links::REMOTE_ACCESS_HEADER).is_some() {
+        return None;
+    }
+    let index = ctx.path_param("index")?;
+    let st = ctx.state();
+    let plan = plan(ctx.cluster, &st, &crate::meta::resolve::split_expressions(index)).ok()??;
+    if plan.remote.is_empty() || !plan.linked.is_empty() {
+        return None;
+    }
+    let mut local = plan.local.unwrap_or_default();
+    for e in plan.remote.into_iter().flat_map(|(_, exprs)| exprs) {
+        if !local.contains(&e) {
+            local.push(e);
+        }
+    }
+    Some(local.join(","))
+}
+
+/// A request of [`AS_LOCAL`] that names a linked remote beside a loopback reads neither: these
+/// APIs cross no link, and part of a request is never answered for the whole. Refused here,
+/// after the request was authorized (so a caller the gate refuses gets the gate's answer),
+/// whatever its roles say: nothing downstream is left to decide it.
+pub fn refuse_link_beside_loopback(ctx: &crate::rest::Ctx) -> EsResult<()> {
+    if !AS_LOCAL.contains(&ctx.api.name()) {
+        return Ok(());
+    }
+    let Some(index) = ctx.path_param("index") else { return Ok(()) };
+    let exprs = crate::meta::resolve::split_expressions(index);
+    let st = ctx.state();
+    match plan(ctx.cluster, &st, &exprs) {
+        Ok(Some(plan)) if !plan.remote.is_empty() => crate::meta::resolve::reject_remote(&plan.linked_expressions(&exprs)),
+        _ => Ok(()),
+    }
+}
+
+impl Plan {
+    /// The expressions of `exprs` that name a linked remote of this plan, as written.
+    pub fn linked_expressions(&self, exprs: &[String]) -> Vec<String> {
+        exprs
+            .iter()
+            .filter(|e| split_expression(e).is_some_and(|(pattern, _)| self.linked.iter().any(|a| crate::xcontent::filter::glob_match(pattern, a))))
+            .cloned()
+            .collect()
+    }
 }
 
 /// A `took` series (`ccs._search.took` and per cluster): max, average, 90th percentile.

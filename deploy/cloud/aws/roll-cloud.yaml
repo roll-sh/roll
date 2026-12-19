@@ -199,7 +199,9 @@ Parameters:
     Description: >-
       ROLL_MACHINES_IMAGE, the agent sandbox image (deploy/agent/Dockerfile) pinned by digest
       (registry/repo@sha256:<64 hex>): agent sandboxes run on roll's machines. Put the tenant
-      API key in its Secrets Manager entry first. Empty: sandboxes don't run on machines.
+      API key in its Secrets Manager entry first. Empty: sandboxes don't run on machines. Only the
+      fallback: nodes boot the image agent-image.yml published last (releases/agent-image.json in
+      the data bucket, the same repository), read each minute.
   MachinesUrl:
     Type: String
     Default: https://machines.roll.sh
@@ -557,7 +559,8 @@ Resources:
   # compiles only the crates a commit changed. Nothing in it is needed: an object it lacks is
   # compiled again. Never customer data, so S3's own encryption, not the stack's key.
   # The agent sandbox image (deploy/agent/Dockerfile), public so roll's machines pull it
-  # anonymously; .github/workflows/agent-image.yml pushes it, and MachinesImage pins a digest.
+  # anonymously; .github/workflows/agent-image.yml pushes it and publishes its digest to the nodes
+  # (releases/agent-image.json in DataBucket); MachinesImage pins the fallback.
   AgentImageRepo:
     Type: AWS::ECR::PublicRepository
     Properties:
@@ -2308,7 +2311,7 @@ Outputs:
   BuildCacheBucket:
     Value: !Ref BuildCacheBucket
   AgentImageRepo:
-    Description: The public repository the agent sandbox image is pushed to (agent-image.yml prints the image to put in MachinesImage).
+    Description: The public repository the agent sandbox image is pushed to (agent-image.yml publishes each new one to the nodes; MachinesImage is the fallback).
     Value: !Ref AgentImageRepo
   ClusterTable:
     Value: !Ref ClusterTable

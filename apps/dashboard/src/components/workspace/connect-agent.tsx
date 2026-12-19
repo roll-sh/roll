@@ -1,5 +1,5 @@
 import { Suspense, useEffect, useState } from "react";
-import { ClaudeLogo, CursorLogo, OpenAILogo } from "../agents/provider-logos";
+import { ClaudeLogo, CursorLogo, OpenAILogo } from "../agents/provider-marks";
 import { AgentsLayer } from "../agents/ui/layer";
 import { onDemand } from "../on-demand";
 

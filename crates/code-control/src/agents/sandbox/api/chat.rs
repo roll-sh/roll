@@ -114,7 +114,7 @@ pub(crate) async fn apply(code: &Arc<Code>, caller: &Caller, o: &Owner, data: &V
         }
         Action::Start { id } => lifecycle(code, &o.id, &id, Desired::Running).await?.0,
         Action::Stop { id } => lifecycle(code, &o.id, &id, Desired::Stopped).await?.0,
-        Action::Update { id } => super::update_image(code, &o.id, &id, target_image).await?.0,
+        Action::Update { id } => super::update_image(code, &o.id, &id, target_image.as_deref()).await?.0,
         Action::Delete { id } => {
             let deleted = super::remove(State(code.clone()), caller.clone(), Path((o.name.clone(), id.clone()))).await?.status() == StatusCode::NO_CONTENT;
             return Ok(json!({ "id": id, "status": if deleted { "deleted" } else { "deleting" } }));
