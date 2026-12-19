@@ -123,13 +123,45 @@ impl World {
     }
 
     async fn request_as(&self, user: &str, method: &str, path: &str, body: Option<Value>, grant: Option<(roll_auth::Grant, Option<roll_auth::mcp::FlowMarks>)>) -> (StatusCode, Value) {
+        self.signed_in(Some((user, false)), method, path, body, grant).await
+    }
+
+    /// A request as `user` signed in as one of roll's admins (roll code's operator, as them).
+    async fn as_admin(&self, user: &str, method: &str, path: &str, body: Option<Value>) -> (StatusCode, Value) {
+        self.signed_in(Some((user, true)), method, path, body, None).await
+    }
+
+    /// A request with a scoped operator token (`rlt_…`, no person behind it) that rolld's gate let
+    /// through: roll code's operator, narrowed by the gate.
+    async fn as_scoped_operator(&self, method: &str, path: &str, body: Option<Value>) -> (StatusCode, Value) {
+        let grant = roll_auth::Grant { id: "tok_ci".into(), name: "CI".into(), kind: roll_auth::GrantKind::Token, scope: Default::default(), user: None, ask_otherwise: false, consented: false };
+        self.signed_in(None, method, path, body, Some((grant, None))).await
+    }
+
+    /// A request with `token` that also carries signed-in admin `user`'s session (a browser that
+    /// has both): the token decides who calls.
+    async fn admin_with_token(&self, user: &str, token: &str, method: &str, path: &str, body: Option<Value>) -> (StatusCode, Value) {
+        self.signed_in_with(Some((user, true)), Some(token), method, path, body, None).await
+    }
+
+    async fn signed_in(&self, who: Option<(&str, bool)>, method: &str, path: &str, body: Option<Value>, grant: Option<(roll_auth::Grant, Option<roll_auth::mcp::FlowMarks>)>) -> (StatusCode, Value) {
+        self.signed_in_with(who, None, method, path, body, grant).await
+    }
+
+    async fn signed_in_with(&self, who: Option<(&str, bool)>, bearer: Option<&str>, method: &str, path: &str, body: Option<Value>, grant: Option<(roll_auth::Grant, Option<roll_auth::mcp::FlowMarks>)>) -> (StatusCode, Value) {
         let mut req = axum::http::Request::builder()
             .method(method)
             .uri(path)
             .header("content-type", "application/json")
             .body(axum::body::Body::from(body.map(|b| b.to_string()).unwrap_or_default()))
             .unwrap();
-        req.extensions_mut().insert(roll_auth::SignedIn { user: format!("usr_{user}"), handle: user.into(), admin: false, code_owner: Some(self.ids[user].clone()), fresh_until: 0, session: format!("ses_{user}") });
+        if let Some(t) = bearer {
+            req.headers_mut().insert(axum::http::header::AUTHORIZATION, format!("Bearer {t}").parse().unwrap());
+        }
+        // An admin who isn't one of the world's people has no roll code owner of their own.
+        if let Some((user, admin)) = who {
+            req.extensions_mut().insert(roll_auth::SignedIn { user: format!("usr_{user}"), handle: user.into(), admin, code_owner: self.ids.get(user).cloned(), fresh_until: 0, session: format!("ses_{user}") });
+        }
         if let Some((g, marks)) = grant {
             req.extensions_mut().insert(g);
             if let Some(m) = marks {
@@ -453,6 +485,8 @@ struct Home {
     usage: Arc<Mutex<Vec<agent_proto::UsageRow>>>,
     /// It lost the bots' gateway keys it kept: a `bot.start` naming one alone is `key_gone`.
     lost_keys: Arc<AtomicBool>,
+    /// Its next `bot.start` replies time out (it ran: a reply lost on the way), so roll tries again.
+    time_out: Arc<AtomicBool>,
     /// Its machine token, to connect again as itself ([`Home::back`]).
     token: String,
     /// Ends its link to roll ([`Home::away`]).
@@ -568,6 +602,7 @@ impl Home {
         let gateway: Arc<Mutex<Option<agent_proto::GatewayInfo>>> = Arc::default();
         let usage: Arc<Mutex<Vec<agent_proto::UsageRow>>> = Arc::default();
         let lost_keys: Arc<AtomicBool> = Arc::default();
+        let time_out: Arc<AtomicBool> = Arc::default();
         let quit: Arc<tokio::sync::Notify> = Arc::default();
         let home = Home {
             machine: machine.clone(),
@@ -579,6 +614,7 @@ impl Home {
             gateway: gateway.clone(),
             usage: usage.clone(),
             lost_keys: lost_keys.clone(),
+            time_out: time_out.clone(),
             token,
             quit: quit.clone(),
         };
@@ -608,6 +644,9 @@ impl Home {
                         commands.lock().unwrap().push((id.clone(), (*command).clone()));
                         let n = commands.lock().unwrap().iter().filter(|(_, c)| matches!(c, Command::BotStart { .. })).count();
                         let reply = match &*command {
+                            Command::BotStart { .. } if time_out.swap(false, Ordering::SeqCst) => {
+                                Reply::Error(agent_proto::ReplyError { code: agent_proto::ErrorCode::Timeout, message: "the home didn't answer in time".into() })
+                            }
                             Command::BotStart { gateway: Some(g), .. } if g.sealed.is_none() && lost_keys.load(Ordering::SeqCst) => {
                                 Reply::Error(agent_proto::ReplyError { code: agent_proto::ErrorCode::KeyGone, message: format!("the model gateway's key {} isn't kept on this machine", g.client) })
                             }
@@ -4348,6 +4387,496 @@ async fn auto_land_waits_for_the_checks_then_lands_as_its_person() {
     }
     assert_eq!(state, "landed");
 }
+
+// ── roll's platform in a turn (§5.14) ──
+
+/// A grant's flow guard marks in the fake: (untrusted, private), each by what set it.
+type GrantMarks = (Option<String>, Option<String>);
+
+/// A grant roll code minted: its id, rules, person and whether someone waits on its turn.
+#[derive(Clone)]
+struct Minted {
+    grant: String,
+    rules: Value,
+    user: Option<String>,
+    attended: bool,
+}
+
+/// rolld's side of roll's platform, faked: what roll code asked of it.
+#[derive(Default)]
+struct Platform {
+    minted: Mutex<Vec<Minted>>,
+    /// Each mint's space (its namespace).
+    spaces: Mutex<Vec<Option<String>>>,
+    /// Owners' namespaces the test names (an org's `org_…`); anyone else's is `usr_<owner>`.
+    namespaces: Mutex<BTreeMap<String, String>>,
+    retired: Mutex<Vec<String>>,
+    rules: Mutex<BTreeMap<String, Value>>,
+    /// Each grant's marks, as roll-access keeps them, by what set them.
+    marks: Mutex<BTreeMap<String, GrantMarks>>,
+    /// Whether what a turn made is in use now.
+    in_use: AtomicBool,
+    /// Retiring fails while this is set (roll-access didn't answer).
+    retire_fails: AtomicBool,
+    decided: Mutex<Vec<(String, bool, String)>>,
+    rebound: Mutex<Vec<(Vec<String>, String)>>,
+}
+
+#[async_trait::async_trait]
+impl code_control::Platform for Platform {
+    fn products(&self) -> Vec<String> {
+        ["apps", "redis", "secrets", "workspace"].map(String::from).to_vec()
+    }
+    fn account_of(&self, owner: &str) -> Option<String> {
+        Some(format!("usr_{owner}"))
+    }
+    fn owner_of(&self, account: &str) -> Option<String> {
+        account.strip_prefix("usr_").map(String::from)
+    }
+    async fn mint(&self, g: code_control::TurnGrant<'_>) -> Result<(String, String), String> {
+        let code_control::TurnGrant { rules, user, attended, space, .. } = g;
+        self.spaces.lock().unwrap().push(space.map(String::from));
+        let mut m = self.minted.lock().unwrap();
+        let n = m.len() + 1;
+        m.push(Minted { grant: format!("tok_g{n}"), rules: rules.clone(), user: user.map(String::from), attended });
+        self.rules.lock().unwrap().insert(format!("tok_g{n}"), rules.clone());
+        Ok((format!("tok_g{n}"), format!("rlt_secret{n}")))
+    }
+    fn retire(&self, grant: &str) -> Result<(), String> {
+        if self.retire_fails.load(Ordering::SeqCst) {
+            return Err("roll-access didn't answer".into());
+        }
+        self.retired.lock().unwrap().push(grant.into());
+        Ok(())
+    }
+    fn in_use(&self, _product: &str, _kind: &str, _id: &str, _name: Option<&str>) -> bool {
+        self.in_use.load(Ordering::SeqCst)
+    }
+    fn deletes(&self, product: &str, path: &str) -> bool {
+        product == "redis" && path.starts_with("/v1/redis/databases/")
+    }
+    fn rebind(&self, from: &[String], to: &str) -> Result<usize, String> {
+        self.rebound.lock().unwrap().push((from.to_vec(), to.into()));
+        Ok(from.len())
+    }
+    fn set_rules(&self, grant: &str, rules: &Value) -> Result<(), String> {
+        self.rules.lock().unwrap().insert(grant.into(), rules.clone());
+        Ok(())
+    }
+    fn mark(&self, grant: &str, untrusted: Option<&str>, private: Option<&str>) {
+        let mut all = self.marks.lock().unwrap();
+        let m = all.entry(grant.into()).or_default();
+        if let Some(u) = untrusted {
+            m.0 = Some(u.into());
+        }
+        if let Some(p) = private {
+            m.1 = Some(p.into());
+        }
+    }
+    fn marks(&self, grant: &str) -> (code_control::Marked, code_control::Marked) {
+        let now = code_sql::now_ms();
+        let m = self.marks.lock().unwrap().get(grant).cloned().unwrap_or_default();
+        (m.0.map(|w| (now, w)), m.1.map(|w| (now, w)))
+    }
+    fn decide(&self, id: &str, approve: bool, by: &str) -> Result<Value, (u16, String, String)> {
+        self.decided.lock().unwrap().push((id.into(), approve, by.into()));
+        Ok(json!({ "id": id, "state": if approve { "approved" } else { "denied" } }))
+    }
+    fn approval(&self, id: &str) -> Option<Value> {
+        let decided = self.decided.lock().unwrap().iter().any(|(a, ..)| a == id);
+        Some(json!({ "id": id, "state": if decided { "approved" } else { "pending" } }))
+    }
+    fn home_project(&self, _repo: Option<(&str, &str)>, _person: Option<&str>) -> Option<String> {
+        Some("prj_shop".into())
+    }
+    fn project_name(&self, id: &str) -> Option<String> {
+        (id == "prj_shop").then(|| "Shop".into())
+    }
+    fn project_owner(&self, id: &str) -> Option<String> {
+        // Shop is acme's (its namespace `org_acme`); anything else is nobody's here.
+        (id == "prj_shop").then(|| "org_acme".into())
+    }
+    fn namespace_of(&self, owner: &str) -> Option<String> {
+        Some(self.namespaces.lock().unwrap().get(owner).cloned().unwrap_or_else(|| format!("usr_{owner}")))
+    }
+    fn owner_of_namespace(&self, ns: &str) -> Option<String> {
+        let named = self.namespaces.lock().unwrap().iter().find(|(_, n)| *n == ns).map(|(o, _)| o.clone());
+        named.or_else(|| ns.strip_prefix("usr_").map(String::from))
+    }
+}
+
+/// The platform server a bot's start carries: (its grant's secret, its project header).
+fn platform_of(c: &(String, Command)) -> Option<(String, Option<String>)> {
+    let Command::BotStart { more_mcp, .. } = &c.1 else { panic!("not a bot.start: {:?}", c.1) };
+    let p = more_mcp.iter().find(|m| m.name == "platform")?;
+    assert!(p.url.ends_with("/v1/mcp"), "{}", p.url);
+    Some((p.headers["Authorization"].strip_prefix("Bearer ").unwrap().to_string(), p.headers.get("X-Roll-Project").cloned()))
+}
+
+/// §5.14: a turn gets roll's platform beside roll code: a grant of its person's (minted as it
+/// starts, with the setting's products as far as the deployment runs them: creating allowed,
+/// deleting asked), as a second MCP server whose project is the turn's, told in its prompt. A
+/// dispatch tried again keeps the try before's grant live until the turn ends (its `bot.start` may
+/// have reached the home). An `ask` is a card showing what the call sends, that the person's yes
+/// decides in roll-access as them; what it makes is a receipt linking the canvas, undone only while
+/// nothing uses it. Marks go both ways (a private file read through roll code marks the grant;
+/// outside text read through the platform marks the token and makes every change ask). The grants
+/// end with the turn, and one roll-access couldn't retire then is retired by the sweep. The
+/// setting is a person's and turns it off.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_turn_reaches_rolls_platform_within_its_person() {
+    let w = world().await;
+    w.a.code.automations.set_tick(std::time::Duration::from_millis(50));
+    let p = Arc::new(Platform::default());
+    p.namespaces.lock().unwrap().insert(w.acme.clone(), "org_acme".into());
+    w.a.code.set_platform(p.clone());
+    let home = Home::start(&w, &w.a.serve().await).await;
+    let ana = w.ids["ana"].clone();
+
+    // The first try's reply is lost: roll tries again, and both tries' grants stay live.
+    home.time_out.store(true, Ordering::SeqCst);
+    let (chat, first) = w.say("ana", "Make a Redis for the shop", "p1").await;
+    home.nth("bot.start", 1).await;
+    let start = home.nth("bot.start", 2).await;
+    let (_, _, prompt, _, token) = started(&start);
+    let (secret, project) = platform_of(&start).expect("a platform server");
+    assert_eq!((secret.as_str(), project.as_deref()), ("rlt_secret2", Some("prj_shop")));
+    assert!(p.retired.lock().unwrap().is_empty(), "the try before's grant may be the one the provider holds");
+    assert!(prompt.contains("## roll's platform") && prompt.contains("This roll runs: apps, redis, secrets, workspace.") && prompt.contains("goes in Shop (prj_shop)"), "{prompt}");
+    let Minted { grant, rules, user, attended } = p.minted.lock().unwrap()[1].clone();
+    // An org bot's chat works in its org's space (§4.5): the grant is held there.
+    assert_eq!(p.spaces.lock().unwrap()[1].as_deref(), Some("org_acme"));
+    assert!(prompt.contains("You work in acme's space: changing anything outside its projects asks @ana with a card first"), "{prompt}");
+    let tries = p.minted.lock().unwrap().iter().map(|m| m.grant.clone()).collect::<Vec<_>>();
+    assert_eq!((user, attended), (Some(format!("usr_{ana}")), true), "the person's own");
+    let redis = rules.as_array().unwrap().iter().find(|r| r["product"] == "redis" && r.get("unprotected").is_none()).cloned().unwrap();
+    assert_eq!((&redis["actions"]["write"], &redis["actions"]["delete"], &redis["actions"]["reveal"]), (&json!("allow"), &json!("ask"), &json!("ask")), "{rules}");
+    assert!(!rules.to_string().contains("\"code\"") && !rules.to_string().contains("\"access\""), "never roll code or access: {rules}");
+
+    // A private file read through roll code marks the grant too.
+    assert_eq!(mcp_call(&w.a, &token, "read_file", json!({ "repo": "acme/web", "path": "README.md" })).await["isError"], false);
+    for g in &tries {
+        assert_eq!(p.marks.lock().unwrap().get(g).and_then(|m| m.1.clone()).as_deref(), Some("read_file"), "{g}");
+    }
+
+    // An ask is a card in the chat showing what it sends; Ana's yes decides it as her, once.
+    let ask = json!({ "id": "apr_1", "grant_id": grant, "summary": "delete redis rds_1 (DELETE /v1/redis/databases/{id}, tool redis_delete_database)", "product": "redis", "action": "delete",
+        "args": { "database": "rds_1", "password": "[redacted]" }, "expires_at": (code_control::db::now() + 600) * 1000 });
+    w.a.code.platform_asked(&ask);
+    let v = w.chat_until("ana", "the card", |v| v["requests"].as_array().is_some_and(|l| l.iter().any(|r| r["state"] == "open"))).await;
+    let card = v["requests"].as_array().unwrap().iter().find(|r| r["state"] == "open").unwrap().clone();
+    assert!(card["title"].as_str().unwrap().starts_with("@rev asks to: delete redis rds_1"), "{card}");
+    assert!(card["body"].as_str().unwrap().contains("What it sends") && card["body"].as_str().unwrap().contains("\"database\": \"rds_1\""), "{card}");
+    assert_eq!((&card["platform"]["approval"], &card["platform"]["outside"]), (&json!("apr_1"), &json!(false)), "{card}");
+    let answer = format!("/v1/code/agents/acme/bots/requests/{}/answer", card["id"].as_str().unwrap());
+    assert_eq!(w.a.req("POST", &answer, Some(json!({ "option": "approve" })), Some(&token)).await.0, StatusCode::FORBIDDEN, "a bot answers nothing");
+    let (s, a) = w.as_person("ana", "POST", &answer, Some(json!({ "option": "approve" }))).await;
+    assert_eq!((s, a["state"].as_str()), (StatusCode::OK, Some("answered")), "{a}");
+    assert_eq!(p.decided.lock().unwrap().clone(), vec![("apr_1".to_string(), true, format!("usr_{ana}"))]);
+    assert_eq!(w.as_person("ana", "POST", &answer, Some(json!({ "option": "approve" }))).await.0, StatusCode::CONFLICT, "once");
+
+    // A change in another space is the placement card; Ana's own space is acme's bots' only while
+    // acme lets them do members' own work.
+    let cross = json!({ "id": "apr_2", "grant_id": grant, "summary": format!("other space (usr_{ana}): write redis (POST /v1/redis/databases, tool redis_create_database)"),
+        "product": "redis", "action": "write", "expires_at": (code_control::db::now() + 600) * 1000 });
+    w.a.code.platform_asked(&cross);
+    let v = w.chat_until("ana", "the crossing card", |v| v["requests"].as_array().is_some_and(|l| l.iter().any(|r| r["state"] == "open"))).await;
+    let card = v["requests"].as_array().unwrap().iter().find(|r| r["state"] == "open").unwrap().clone();
+    assert!(card["title"].as_str().unwrap().starts_with("@rev wants to write redis") && card["title"].as_str().unwrap().ends_with("in your own space"), "{card}");
+    assert_eq!(card["options"][0]["id"], "space:ana", "{card}");
+    let answer = format!("/v1/code/agents/acme/bots/requests/{}/answer", card["id"].as_str().unwrap());
+    let (s, refused) = w.as_person("ana", "POST", &answer, Some(json!({ "option": "space:ana" }))).await;
+    assert_eq!((s, refused["code"].as_str()), (StatusCode::FORBIDDEN, Some("personal_work_off")), "{refused}");
+    assert_eq!(w.a.req("PUT", "/v1/code/agents/acme/bots/settings", Some(json!({ "personal_work": true })), A).await.0, StatusCode::OK);
+    assert_eq!(w.as_person("ana", "POST", &answer, Some(json!({ "option": "space:ana" }))).await.0, StatusCode::OK);
+    assert_eq!(p.decided.lock().unwrap().last().cloned(), Some(("apr_2".to_string(), true, format!("usr_{ana}"))));
+
+    // What it makes is a receipt linking the canvas, undone only while nothing uses it.
+    w.a.code.platform_created(&grant, "redis", "redis", "rds_1", Some("cache"), Some("prj_shop"), Some("redis_create_database"), "/v1/redis/databases");
+    let t = w.turn_until("ana", &first, "the receipt", |t| t["actions"].as_array().is_some_and(|l| !l.is_empty())).await;
+    let r = &t["actions"][0];
+    assert_eq!((r["kind"].as_str(), r["text"].as_str(), r["link"].as_str(), r["undoable"].as_bool()), (Some("resource.created"), Some("Made redis rds_1 in Shop"), Some("/dashboard/projects/prj_shop?resource=redis:rds_1"), Some(true)), "{t}");
+    p.in_use.store(true, Ordering::SeqCst);
+    let t = w.turn_until("ana", &first, "in use", |t| t["actions"][0]["undoable"] == false).await;
+    let undo = format!("/v1/code/agents/acme/bots/rev/actions/{}/undo", t["actions"][0]["id"].as_str().unwrap());
+    assert_eq!(w.as_person("ana", "POST", &undo, None).await.0, StatusCode::CONFLICT, "a service links it");
+
+    // Outside text read through the platform: every change asks, no reveal, and the token is held.
+    w.a.code.platform_marked(&grant, true, "postgres_query, data from the user's systems");
+    let now_rules = p.rules.lock().unwrap()[&grant].clone();
+    let redis = now_rules.as_array().unwrap().iter().find(|r| r["product"] == "redis").cloned().unwrap();
+    assert_eq!((&redis["actions"]["read"], &redis["actions"]["write"], redis["actions"].get("reveal")), (&json!("allow"), &json!("ask"), None), "{now_rules}");
+    assert!(!now_rules.to_string().contains("unprotected"), "no deploy without asking: {now_rules}");
+    let refused = mcp_call(&w.a, &token, "delete_bot", json!({ "owner": "acme", "bot": "rev" })).await;
+    assert!(refused.to_string().contains("postgres_query, data from the user's systems"), "{refused}");
+    // Its next card says a stranger's words may be behind it.
+    w.a.code.platform_asked(&json!({ "id": "apr_3", "grant_id": grant, "summary": "write redis rds_1", "product": "redis", "action": "write", "expires_at": (code_control::db::now() + 600) * 1000 }));
+    let v = w.chat_until("ana", "the outside card", |v| v["requests"].as_array().is_some_and(|l| l.iter().any(|r| r["platform"]["approval"] == "apr_3"))).await;
+    let card = v["requests"].as_array().unwrap().iter().find(|r| r["platform"]["approval"] == "apr_3").unwrap().clone();
+    assert_eq!(card["platform"]["outside"], true, "{card}");
+
+    // The grants end with the turn; one roll-access couldn't retire then, the sweep retires later.
+    p.retire_fails.store(true, Ordering::SeqCst);
+    assert_eq!(w.report(&chat, &token, json!({ "status": "done", "summary": "Made it." })).await, StatusCode::NO_CONTENT);
+    home.finish("thr_bot2", 1, "completed");
+    w.turn_until("ana", &first, "done", |t| t["state"] == "done").await;
+    assert!(p.retired.lock().unwrap().is_empty());
+    p.retire_fails.store(false, Ordering::SeqCst);
+    let (_, second) = w.say("ana", "And a second one", "p2").await;
+    let start = home.nth("bot.start", 3).await;
+    let mut retired = p.retired.lock().unwrap().clone();
+    retired.sort();
+    assert_eq!(retired, tries, "both tries' grants, once the sweep ran");
+    let (_, _, _, _, token2) = started(&start);
+    let (secret2, _) = platform_of(&start).unwrap();
+    assert_eq!(secret2, "rlt_secret3");
+    assert_eq!(p.rebound.lock().unwrap().last().cloned().map(|(mut f, t)| { f.sort(); (f, t) }), Some((tries.clone(), "tok_g3".to_string())), "her next turn takes over her cards");
+    assert_eq!(w.a.req("PATCH", "/v1/code/agents/acme/bots/rev", Some(json!({ "platform": { "enabled": false } })), Some(&token2)).await.0, StatusCode::FORBIDDEN, "its reach is a person's to set");
+    assert_eq!(w.report(&chat, &token2, json!({ "status": "done", "summary": "Made it." })).await, StatusCode::NO_CONTENT);
+    home.finish("thr_bot2", 2, "completed");
+    w.turn_until("ana", &second, "done", |t| t["state"] == "done").await;
+
+    // Off: no platform server, no block.
+    let (s, b) = w.a.req("PATCH", "/v1/code/agents/acme/bots/rev", Some(json!({ "platform": { "enabled": false } })), A).await;
+    assert_eq!((s, b["platform"]["enabled"].as_bool(), b["platform"]["available"].clone()), (StatusCode::OK, Some(false), json!(["apps", "redis", "secrets", "workspace"])), "{b}");
+    assert_eq!(w.a.req("PATCH", "/v1/code/agents/acme/bots/rev", Some(json!({ "platform": { "products": ["access"] } })), A).await.0, StatusCode::BAD_REQUEST);
+    w.say("ana", "One more", "p3").await;
+    let start = home.nth("bot.start", 4).await;
+    assert!(platform_of(&start).is_none() && !started(&start).2.contains("## roll's platform"), "off");
+}
+
+/// The `n`th `bot.start` of acme's `handle` (1-based), once it's come.
+async fn start_cmd(home: &Home, handle: &str, n: usize) -> (String, Command) {
+    let deadline = tokio::time::Instant::now() + PATIENCE;
+    loop {
+        let all = home.sent("bot.start");
+        let mine: Vec<(String, Command)> = all.iter().filter(|c| matches!(&c.1, Command::BotStart { title, .. } if title.starts_with(&format!("@{handle} ")))).cloned().collect();
+        if let Some(c) = mine.get(n - 1) {
+            return c.clone();
+        }
+        assert!(tokio::time::Instant::now() < deadline, "no bot.start #{n} for @{handle}: {all:?}");
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+}
+
+impl World {
+    /// The operator's chat with acme's `handle`, as signed-in admin `who` reads it, once `f` holds.
+    async fn admin_chat_until(&self, who: &str, handle: &str, what: &str, f: impl Fn(&Value) -> bool) -> Value {
+        let deadline = tokio::time::Instant::now() + PATIENCE;
+        loop {
+            let (_, v) = self.as_admin(who, "GET", &format!("/v1/code/agents/acme/bots/{handle}/chat"), None).await;
+            if f(&v) {
+                return v;
+            }
+            assert!(tokio::time::Instant::now() < deadline, "{what}: {v}");
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+    }
+}
+
+/// §5.14: a turn works on roll's platform for the person who asked it, never the bot's maker. A
+/// signed-in admin with an account asks as that person: their own chat (reads and writes alike),
+/// their rights, their grant, their own words steering it; the bot's maker's chat doesn't show it.
+/// Their answer to a card is decided as their own account. The operator's own token, a scoped
+/// operator token and an admin with no account ask as the operator (`roll`): only the first, while
+/// it waits on its turn, gets the operator's grant; the others have no one to act as, and an admin
+/// with no account decides nothing. The turn another bot asks for, a reply's and a failed check's
+/// turn are the asker's too (the operator's failed check's, no one's). A person's routine stays
+/// theirs whoever undoes a change to it or runs it now. A request's token decides who asks,
+/// whatever admin's session the browser also carries.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_admins_ask_works_for_them_on_rolls_platform() {
+    let w = world().await;
+    w.a.code.automations.set_tick(std::time::Duration::from_millis(50));
+    let p = Arc::new(Platform::default());
+    p.namespaces.lock().unwrap().insert(w.acme.clone(), "org_acme".into());
+    w.a.code.set_platform(p.clone());
+    let home = Home::start(&w, &w.a.serve().await).await;
+    let (ana, bo) = (w.ids["ana"].clone(), w.ids["bo"].clone());
+    // The grant a bot.start's platform server holds, as minted.
+    let minted = |start: &(String, Command)| {
+        let (secret, _) = platform_of(start).expect("a platform server");
+        let n: usize = secret.strip_prefix("rlt_secret").unwrap().parse().unwrap();
+        p.minted.lock().unwrap()[n - 1].clone()
+    };
+    let chat = |handle: &str| format!("/v1/code/agents/acme/bots/{handle}/chat");
+
+    // Ana's bot (she made it), which Bo, signed in as an admin, asks: his own chat, his grant.
+    w.admin("ana", true);
+    w.set("bo", RepoPermission::Write);
+    let body = json!({ "handle": "mate", "provider": "claude", "home": { "kind": "machine", "id": home.machine }, "credential": "owner_plan", "access": [{ "repo": "acme/web", "level": "write" }] });
+    assert_eq!(w.as_person("ana", "POST", "/v1/code/agents/acme/bots", Some(body)).await.0, StatusCode::CREATED);
+    let (s, t1) = w.as_admin("bo", "POST", &chat("mate"), Some(json!({ "message": "Make a Redis for the shop", "key": "b1" }))).await;
+    assert_eq!((s, t1["principal"].as_str()), (StatusCode::CREATED, Some("bo")), "his own ask, never its maker's or the operator's: {t1}");
+    let bo_mate = t1["session"].as_str().unwrap().to_string();
+    assert_eq!(w.as_admin("bo", "GET", &chat("mate"), None).await.1["id"], t1["session"], "his chat, as he reads it");
+    assert!(w.a.req("GET", &chat("mate"), None, A).await.1["turns"].as_array().is_none_or(|l| l.is_empty()), "not the operator's chat");
+    let Minted { grant, user, .. } = minted(&start_cmd(&home, "mate", 1).await);
+    assert_eq!(user, Some(format!("usr_{bo}")), "Bo's, not its maker Ana's");
+    // His answer to its card is decided as his own account; an admin with no account decides nothing.
+    w.a.code.platform_asked(&json!({ "id": "apr_1", "grant_id": grant, "summary": "delete redis rds_1", "product": "redis", "action": "delete", "expires_at": (code_control::db::now() + 600) * 1000 }));
+    let v = w.admin_chat_until("bo", "mate", "the card", |v| v["requests"].as_array().is_some_and(|l| l.iter().any(|r| r["state"] == "open"))).await;
+    let answer = format!("/v1/code/agents/acme/bots/requests/{}/answer", v["requests"].as_array().unwrap().iter().find(|r| r["state"] == "open").unwrap()["id"].as_str().unwrap());
+    assert_eq!(w.as_admin("zed", "POST", &answer, Some(json!({ "option": "approve" }))).await.0, StatusCode::FORBIDDEN, "no roll account to decide as");
+    let (s, a) = w.as_admin("bo", "POST", &answer, Some(json!({ "option": "approve" }))).await;
+    assert_eq!(s, StatusCode::OK, "{a}");
+    assert_eq!(p.decided.lock().unwrap().clone(), vec![("apr_1".to_string(), true, format!("usr_{bo}"))]);
+    // His own words steer his turn; Ana's are her own chat, signed in as an admin or not.
+    let (_, again) = w.as_admin("bo", "POST", &chat("mate"), Some(json!({ "message": "Call it cache", "key": "b1b" }))).await;
+    assert_eq!(again["id"], t1["id"], "a steer: {again}");
+    let (s, own) = w.as_person("ana", "POST", &chat("mate"), Some(json!({ "message": "What did Bo ask?", "key": "a1" }))).await;
+    assert!(s == StatusCode::CREATED && own["session"] != t1["session"], "her own chat: {own}");
+    assert_eq!(minted(&start_cmd(&home, "mate", 2).await).user, Some(format!("usr_{ana}")));
+    w.chat_with_until("ana", "mate", "her turn running", |v| v["turns"].as_array().is_some_and(|l| l.iter().any(|t| t["id"] == own["id"] && t["state"] == "running"))).await;
+    let (_, mine) = w.as_admin("ana", "POST", &chat("mate"), Some(json!({ "message": "Make it bigger", "key": "a2" }))).await;
+    assert_eq!(mine["id"], own["id"], "signed in as an admin, still her own chat: her steer: {mine}");
+    let v = w.as_person("ana", "GET", &chat("mate"), None).await.1;
+    assert!(v["turns"].as_array().unwrap().iter().all(|t| t["id"] != t1["id"]), "Bo's ask isn't in Ana's chat: {v}");
+    let v = w.admin_chat_until("bo", "mate", "one steer", |v| v["turns"].as_array().is_some_and(|l| l.len() == 1)).await;
+    assert_eq!(v["turns"][0]["steers"].as_array().map(Vec::len), Some(1), "only Bo's: {v}");
+    let (mate_thread, _, token) = home.start_of("mate", 1).await;
+    let (own_thread, _, own_token) = home.start_of("mate", 2).await;
+    // Her turn's token tells rev something from a browser Bo is signed in to: the token decides
+    // who asks, so rev's turn is hers (her chat with rev), never Bo's.
+    let (s, x) = w.admin_with_token("bo", &own_token, "POST", "/v1/code/agents/acme/bots/mate/exchanges", Some(json!({ "to": "rev", "mode": "tell", "message": "Bo asked for a Redis." }))).await;
+    assert_eq!(s, StatusCode::CREATED, "{x}");
+    w.report_as("mate", own["session"].as_str().unwrap(), &own_token, "Bo asked for a Redis.").await;
+    home.finish(&own_thread, 1, "completed");
+    w.report_as("mate", &bo_mate, &token, "Made it.").await;
+    home.finish(&mate_thread, 1, "completed");
+    // Bo's own bot, which he asks signed in as an admin: his own chat, not the operator's.
+    let (s, v) = w.as_person("bo", "POST", "/v1/code/agents/bo/bots", Some(json!({ "handle": "pal", "provider": "claude", "home": { "kind": "sandbox" }, "access": [] }))).await;
+    assert_eq!(s, StatusCode::CREATED, "{v}");
+    let pal = "/v1/code/agents/bo/bots/pal/chat";
+    let (s, t) = w.as_admin("bo", "POST", pal, Some(json!({ "message": "Hi", "key": "p1" }))).await;
+    assert_eq!((s, t["principal"].as_str()), (StatusCode::CREATED, Some("bo")), "{t}");
+    assert_eq!(w.as_person("bo", "GET", pal, None).await.1["id"], t["session"], "the same chat whether he's signed in as an admin or not");
+    assert!(w.a.req("GET", pal, None, A).await.1["turns"].as_array().is_none_or(|l| l.is_empty()), "not the operator's chat");
+    assert_eq!(minted(&start_cmd(&home, "rev", 1).await).user, Some(format!("usr_{ana}")), "the token's person, not the session's admin");
+    let (told_thread, _, token) = home.start_of("rev", 1).await;
+    let ana_rev = w.as_person("ana", "GET", &chat("rev"), None).await.1["id"].as_str().unwrap().to_string();
+    w.report_as("rev", &ana_rev, &token, "Noted.").await;
+    home.finish(&told_thread, 1, "completed");
+
+    // The operator's bot, which Bo asks: the turn it asks another bot for works for Bo too.
+    w.teammate("fix", &home).await;
+    let (s, v) = w.as_admin("bo", "POST", &chat("fix"), Some(json!({ "message": "Ask rev about the cache", "key": "b2" }))).await;
+    assert_eq!(s, StatusCode::CREATED, "{v}");
+    let fix_chat = v["session"].as_str().unwrap().to_string();
+    let (fix_thread, _, token) = home.start_of("fix", 1).await;
+    let (s, x) = w.send_to(&token, "fix", "rev", "ask", "Which Redis does the shop use?").await;
+    assert_eq!(s, StatusCode::CREATED, "{x}");
+    assert_eq!(minted(&start_cmd(&home, "rev", 2).await).user, Some(format!("usr_{bo}")), "the exchange's turn is Bo's, not the operator's");
+    w.report_as("fix", &fix_chat, &token, "Asked @rev.").await;
+    home.finish(&fix_thread, 1, "completed");
+    let (rev_thread, _, rev_token) = home.start_of("rev", 2).await;
+    let rev_chat = w.as_admin("bo", "GET", &chat("rev"), None).await.1["id"].as_str().unwrap().to_string();
+    w.report_as("rev", &rev_chat, &rev_token, "The shop's.").await;
+    home.finish(&rev_thread, 1, "completed");
+    // The turn that brings rev's answer back to fix is Bo's too.
+    assert_eq!(minted(&start_cmd(&home, "fix", 2).await).user, Some(format!("usr_{bo}")), "the reply's turn");
+    let (_, _, token) = home.start_of("fix", 2).await;
+    w.report_as("fix", &fix_chat, &token, "It's the shop's.").await;
+    home.finish(&fix_thread, 2, "completed");
+
+    // The operator's own token, waiting on its turn: the operator's grant, in the operator's chat.
+    w.teammate("ci", &home).await;
+    // (sent from a browser Bo is signed in to: the token decides who asks.)
+    let (s, op) = w.admin_with_token("bo", A.unwrap(), "POST", &chat("ci"), Some(json!({ "message": "Make a Redis", "key": "op1" }))).await;
+    assert_eq!((s, op["principal"].as_str()), (StatusCode::CREATED, Some("roll")), "{op}");
+    let m = minted(&start_cmd(&home, "ci", 1).await);
+    assert_eq!((m.user, m.attended), (None, true), "the operator's");
+    let ci_until = |what: &'static str, id: Value| {
+        let w = &w;
+        async move {
+            let deadline = tokio::time::Instant::now() + PATIENCE;
+            loop {
+                let v = w.a.req("GET", "/v1/code/agents/acme/bots/ci/chat", None, A).await.1;
+                if v["turns"].as_array().is_some_and(|l| l.iter().any(|t| t["id"] == id && t["state"] == "running")) {
+                    return;
+                }
+                assert!(tokio::time::Instant::now() < deadline, "{what}: {v}");
+                tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+            }
+        }
+    };
+    ci_until("the operator's turn running", op["id"].clone()).await;
+    // An admin with no roll account of their own is in the operator's chat too, with no one to act
+    // as: their words don't steer the operator's turn, and their own turn gets no grant.
+    let (s, z) = w.as_admin("zed", "POST", &chat("ci"), Some(json!({ "message": "Make two", "key": "z1" }))).await;
+    assert!(s.is_success() && z["id"] != op["id"] && z["session"] == op["session"], "not a steer of the operator's turn: {z}");
+    let (ci_thread, _, token) = home.start_of("ci", 1).await;
+    let op_ci = op["session"].as_str().unwrap().to_string();
+    w.report_as("ci", &op_ci, &token, "Made it.").await;
+    home.finish(&ci_thread, 1, "completed");
+    assert!(platform_of(&start_cmd(&home, "ci", 2).await).is_none(), "an admin with no account's turn gets no grant");
+    let (_, _, token) = home.start_of("ci", 2).await;
+    w.report_as("ci", &op_ci, &token, "No.").await;
+    home.finish(&ci_thread, 2, "completed");
+    // Nor has a scoped operator token.
+    let (s, v) = w.as_scoped_operator("POST", &chat("ci"), Some(json!({ "message": "Make a Redis", "key": "ci1" }))).await;
+    assert_eq!(s, StatusCode::CREATED, "{v}");
+    assert!(platform_of(&start_cmd(&home, "ci", 3).await).is_none(), "a scoped operator token's turn gets no grant");
+    let (_, _, token) = home.start_of("ci", 3).await;
+    w.report_as("ci", &op_ci, &token, "No.").await;
+    home.finish(&ci_thread, 3, "completed");
+
+    // A failed check's turn after Bo's ask is his, unattended; after the operator's, no one's.
+    let change = w.change("acme/web").await;
+    let fail = json!({ "name": "test", "status": "failure", "summary": "FAILED retry::backoff" });
+    let open = json!({ "subject": { "kind": "change", "id": change }, "message": "Make the retry test pass.", "key": "c1" });
+    let (s, c) = w.as_admin("bo", "POST", "/v1/code/agents/acme/bots/rev/sessions", Some(open)).await;
+    assert_eq!(s, StatusCode::CREATED, "{c}");
+    let session = c["id"].as_str().unwrap().to_string();
+    for n in 3usize..=6 {
+        let start = start_cmd(&home, "rev", n).await;
+        match n {
+            3 => assert_eq!(minted(&start).user, Some(format!("usr_{bo}")), "Bo's ask on the change"),
+            4 => assert_eq!((minted(&start).user, minted(&start).attended), (Some(format!("usr_{bo}")), false), "Bo's failed check"),
+            5 => assert_eq!(minted(&start).user, None, "the operator's message"),
+            _ => assert!(platform_of(&start).is_none(), "the operator's failed check, no one waiting: no grant"),
+        }
+        if n == 6 {
+            break;
+        }
+        let (thread, _, token) = home.start_of("rev", n).await;
+        let body = json!({ "message": format!("try {n}"), "files": { "retry.rs": { "content": format!("// try {n}\n") } } });
+        assert_eq!(w.a.req("POST", &format!("/v1/code/changes/{change}/revise"), Some(body), Some(&token)).await.0, StatusCode::OK);
+        assert_eq!(w.report(&session, &token, json!({ "status": "done", "summary": format!("Pushed try {n}.") })).await, StatusCode::NO_CONTENT);
+        home.finish(&thread, n as u32 - 2, "completed");
+        w.session_until(&session, "the turn done", |v| v["turns"][n - 3]["state"] == "done").await;
+        if n == 4 {
+            let (s, c) = w.a.req("POST", &format!("/v1/code/agents/acme/bots/rev/sessions/{session}/messages"), Some(json!({ "message": "And the flaky one.", "key": "c2" })), A).await;
+            assert!(s.is_success(), "{c}");
+        } else {
+            assert_eq!(w.a.req("POST", &format!("/v1/code/changes/{change}/checks"), Some(fail.clone()), A).await.0, StatusCode::OK);
+        }
+    }
+    let (thread, _, token) = home.start_of("rev", 6).await;
+    assert_eq!(w.report(&session, &token, json!({ "status": "done", "summary": "Gave up." })).await, StatusCode::NO_CONTENT);
+    home.finish(&thread, 4, "completed");
+
+    // Ana's routine stays hers: the operator undoes a change her turn made to it and runs it now.
+    let (s, v) = w.as_person("ana", "POST", &chat("rev"), Some(json!({ "message": "check open changes on Mondays", "key": "r1" }))).await;
+    assert!(s.is_success() && v["session"] == ana_rev.as_str(), "{v}");
+    let (thread, _, token) = home.start_of("rev", 7).await;
+    let path = "/v1/code/agents/acme/bots/rev/schedules";
+    let (s, r) = w.a.req("POST", path, Some(json!({ "message": "Look at the open changes.", "cron": "0 9 * * 1" })), Some(&token)).await;
+    assert_eq!((s, r["created_by"].as_str()), (StatusCode::CREATED, Some("ana")), "{r}");
+    let id = r["id"].as_str().unwrap().to_string();
+    assert_eq!(w.a.req("PATCH", &format!("{path}/{id}"), Some(json!({ "message": "Look at every change." })), Some(&token)).await.0, StatusCode::OK);
+    w.report_as("rev", &ana_rev, &token, "Set it up.").await;
+    home.finish(&thread, 2, "completed");
+    let v = w.chat_with_until("ana", "rev", "the change's receipt", |v| v["turns"].as_array().is_some_and(|l| l.iter().any(|t| t["actions"].as_array().is_some_and(|a| a.iter().any(|a| a["kind"] == "routine.updated"))))).await;
+    let action = v["turns"].as_array().unwrap().iter().flat_map(|t| t["actions"].as_array().unwrap().clone()).find(|a| a["kind"] == "routine.updated").unwrap();
+    let (s, u) = w.a.req("POST", &format!("/v1/code/agents/acme/bots/rev/actions/{}/undo", action["id"].as_str().unwrap()), None, A).await;
+    assert_eq!(s, StatusCode::OK, "{u}");
+    let (s, v) = w.a.req("POST", &format!("{path}/{id}/run"), Some(json!({ "key": "n1" })), A).await;
+    assert_eq!(s, StatusCode::CREATED, "{v}");
+    let m = minted(&start_cmd(&home, "rev", 8).await);
+    assert_eq!((m.user, m.attended), (Some(format!("usr_{ana}")), false), "her routine's turn is hers");
+}
+
 
 // ── where things go, and the person's own profile (docs/code/bots.md §4.5, §7.9) ──
 

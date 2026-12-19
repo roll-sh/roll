@@ -204,9 +204,11 @@ fn postgres() -> Router {
         .route("/v1/storage/buckets/{name}", get(|| async { axum::Json(json!({ "name": "logs" })) }))
         .route("/v1/storage/buckets", get(|| async { axum::Json(json!([{ "name": "logs" }, { "name": "media" }])) }))
         .route("/v1/apps/services", post(|| async { axum::Json(json!({ "id": "svc_new" })) }))
+        .route("/v1/redis/databases", post(|| async { (StatusCode::CREATED, axum::Json(json!({ "id": "rds_new", "password": "fresh", "redis_url": "redis://default:fresh@rds-new:6379" }))) }))
+        .route("/v1/redis/databases/{id}", delete(|ext: axum::http::Extensions| async move { axum::Json(seen(&ext)) }))
         .route("/v1/apps/plan", post(|| async { axum::Json(json!({ "builder": "node" })) }))
         .route("/v1/apps/services/{id}", axum::routing::patch(|| async { axum::Json(json!({ "ok": true })) }))
-        .route("/v1/apps/services/{id}/links/{kind}/{ref}", axum::routing::put(|| async { axum::Json(json!({ "ok": true })) }))
+        .route("/v1/apps/services/{id}/links/{kind}/{ref}", axum::routing::put(|ext: axum::http::Extensions| async move { axum::Json(seen(&ext)) }))
         .route("/v1/apps/services/{id}/environments/{env}", axum::routing::put(|| async { axum::Json(json!({ "ok": true })) }))
         .route("/v1/apps/services/{id}/environments/{env}/redeploy", post(|| async { axum::Json(json!({ "ok": true })) }))
         .route("/v1/apps/services/{id}/environments/{env}/volume/backups/{bid}/restore", post(|| async { axum::Json(json!({ "ok": true })) }))
@@ -6611,4 +6613,158 @@ fn a_read_regions_spooled_rows_merge_onto_the_chain_and_a_missing_batch_is_repor
     let left = store.retire_spool_region("us-west-2", "operator").unwrap();
     assert!(left["retired"] == false && left["why"].as_str().unwrap().contains("merged"), "{left}");
     assert_eq!(store.verify_audit_chain().unwrap().rows, 3, "no spool_retired row");
+}
+
+/// What roll code hears of grants (`roll_access::turns::GrantEvents`), as lines.
+#[derive(Default)]
+struct Heard(std::sync::Mutex<Vec<String>>);
+
+impl roll_access::turns::GrantEvents for Heard {
+    fn asked(&self, a: &roll_access::store::Approval) {
+        self.0.lock().unwrap().push(format!("asked {} {} {}", a.grant_id, a.action, a.resource.as_deref().unwrap_or("-")));
+    }
+    fn created(&self, grant: &str, m: &roll_access::turns::Made) {
+        self.0.lock().unwrap().push(format!("created {grant} {} {} {} {}", m.product, m.id, m.project.as_deref().unwrap_or("-"), m.path));
+    }
+    fn marked(&self, grant: &str, untrusted: bool, what: &str) {
+        self.0.lock().unwrap().push(format!("marked {grant} {untrusted} {what}"));
+    }
+    fn decided(&self, a: &roll_access::store::Approval) {
+        self.0.lock().unwrap().push(format!("decided {} {}", a.id, a.state));
+    }
+}
+
+impl Heard {
+    async fn until(&self, line: &str) {
+        for _ in 0..100 {
+            if self.0.lock().unwrap().iter().any(|l| l.starts_with(line)) {
+                return;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+        panic!("never heard {line:?}: {:?}", self.0.lock().unwrap());
+    }
+}
+
+/// A request roll's MCP server makes for a tool call (its `McpCall`), with `token`, a body and
+/// headers: (status, answer).
+async fn tool_call(d: &Daemon, token: &str, method: Method, path: &str, body: Option<Value>, headers: &[(&str, &str)]) -> (StatusCode, Value) {
+    let mut req = Request::builder().method(method).uri(path).header("authorization", format!("Bearer {token}")).header("content-type", "application/json");
+    for (k, v) in headers {
+        req = req.header(*k, *v);
+    }
+    let mut req = req.body(body.map_or(Body::empty(), |b| Body::from(b.to_string()))).unwrap();
+    req.extensions_mut().insert(roll_access::evaluate::McpCall { tool: "test_tool".into(), args: Arc::new(json!({})), ip: None, elicits: false, client: None, connection: None, quiet: false, unattended: false, egress: false });
+    let resp = d.router.clone().oneshot(req).await.unwrap();
+    let status = resp.status();
+    let bytes = resp.into_body().collect().await.unwrap().to_bytes();
+    (status, serde_json::from_slice(&bytes).unwrap_or(Value::Null))
+}
+
+/// docs/code/bots.md §5.14: a bot's turn's grant is its person's, decided within them now, and
+/// works only through roll's MCP server (on the API directly it's a 401, so no guard of the
+/// server's is stepped around). Ana (an admin) has her bot make a project and a Redis in it (roll
+/// code hears the create, with the project); making an org asks; its delete asks (roll code hears
+/// the ask), and her yes lets it run once, after a later turn of hers took the approval over, while
+/// Bo's turn takes none of her approvals; outside text read through the grant tells roll code and
+/// holds every change; a narrowed grant can't ask to reveal; a retired grant is dead at once. Bo (a
+/// member) gets no further than his own rights: Redis isn't open to members, said so a bot can
+/// pass it on, and Ana's project doesn't exist for him.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_bots_turn_grant_acts_within_its_person_and_ends_with_its_turn() {
+    let d = Daemon::new(200);
+    let heard = Arc::new(Heard::default());
+    d.access.set_grant_events(heard.clone());
+    d.people.add("usr_ana", "ana");
+    d.people.set_admin("usr_ana", true);
+    d.people.add("usr_bo", "bo");
+    let rules = |reveal: bool| {
+        let mut actions = json!({ "read": "allow", "write": "allow", "delete": "ask" });
+        if reveal {
+            actions["reveal"] = json!("ask");
+        }
+        serde_json::from_value::<roll_auth::scope::Scope>(json!(["workspace", "redis", "secrets"].iter().map(|p| json!({ "product": p, "resources": "*", "actions": actions })).collect::<Vec<_>>())).unwrap()
+    };
+    let until = code_sql::now_ms() + 60_000;
+    // Each turn works in its person's own space, unless said otherwise (`mint_in`).
+    let mint_in = |user: &'static str, turn: &str, space: &'static str| {
+        let new = roll_access::store::NewGrant { name: format!("bot @rev · {turn}"), rules: rules(true), ..Default::default() };
+        d.access.mint_turn(new, until, Some(user), "bot_rev", Some(space))
+    };
+    let mint = |user: &'static str, turn: &str| mint_in(user, turn, user);
+    let (g1, t1) = mint("usr_ana", "btn_1").await.unwrap();
+    assert_eq!((g1.kind, g1.user.as_deref()), ("workload", Some("usr_ana")), "a workload, her own");
+    let (_, list) = d.call(OPERATOR, Method::GET, "/v1/access/tokens", None).await;
+    assert!(!list.to_string().contains(&g1.id), "not in the token list: {list}");
+    let (s, direct) = d.call(&t1, Method::POST, "/v1/workspace/projects", Some(json!({ "name": "shop" }))).await;
+    assert_eq!((s, direct["code"].as_str()), (StatusCode::UNAUTHORIZED, Some("invalid_token")), "roll's MCP server's only: {direct}");
+
+    let (s, p) = tool_call(&d, &t1, Method::POST, "/v1/workspace/projects", Some(json!({ "name": "shop" })), &[]).await;
+    assert_eq!(s, StatusCode::CREATED, "{p}");
+    let prj = p["id"].as_str().unwrap().to_string();
+    let (s, r) = tool_call(&d, &t1, Method::POST, "/v1/redis/databases", Some(json!({ "name": "cache" })), &[("x-roll-project", &prj)]).await;
+    assert_eq!((s, r["password"].as_str(), r["redis_url"].as_str()), (StatusCode::CREATED, Some(roll_access::redact::HELD), Some(roll_access::redact::HELD)), "made, its credentials held back: {r}");
+    heard.until(&format!("created {} redis rds_new {prj} /v1/redis/databases", g1.id)).await;
+    // A turn's grant that may reveal still sees no credential in an answer; what reveal is for (a
+    // link lending it to a service, in process) goes through.
+    let lends = serde_json::from_value::<roll_auth::scope::Scope>(json!([
+        { "product": "redis", "resources": "*", "actions": { "read": "allow", "write": "allow", "reveal": "allow" } },
+        { "product": "apps", "resources": "*", "actions": { "read": "allow", "write": "allow" } },
+    ])).unwrap();
+    let new = roll_access::store::NewGrant { name: "bot @rev · btn_l".into(), rules: lends, ..Default::default() };
+    let (gl, tl) = d.access.mint_turn(new, until, Some("usr_ana"), "bot_rev", None).await.unwrap();
+    let (s, r) = tool_call(&d, &tl, Method::POST, "/v1/redis/databases", Some(json!({ "name": "cache2" })), &[("x-roll-project", &prj)]).await;
+    assert_eq!((s, r["password"].as_str(), r["redis_url"].as_str()), (StatusCode::CREATED, Some(roll_access::redact::HELD), Some(roll_access::redact::HELD)), "{r}");
+    assert!(!r.to_string().contains("fresh"), "{r}");
+    let (s, linked) = tool_call(&d, &tl, Method::PUT, "/v1/apps/services/svc_web/links/redis/rds_new", Some(json!({})), &[]).await;
+    assert_eq!((s, linked["grant"].as_str()), (StatusCode::OK, Some(gl.id.as_str())), "the link lends it: {linked}");
+
+    // A turn in another space (an org's) asks before it makes anything in Ana's own.
+    let (_, tx) = mint_in("usr_ana", "btn_x", "org_acme").await.unwrap();
+    let (s, crossed) = tool_call(&d, &tx, Method::POST, "/v1/redis/databases", Some(json!({ "name": "elsewhere" })), &[("x-roll-project", &prj)]).await;
+    assert_eq!((s, crossed["code"].as_str()), (StatusCode::FORBIDDEN, Some("approval_pending")), "{crossed}");
+    let a = d.access.store.approval(crossed["approval"].as_str().unwrap()).unwrap();
+    assert!(a.summary.starts_with("other space (usr_ana): "), "{}", a.summary);
+    let (s, org) = tool_call(&d, &t1, Method::POST, "/v1/orgs", Some(json!({ "name": "acme" })), &[]).await;
+    assert_eq!((s, org["code"].as_str()), (StatusCode::FORBIDDEN, Some("approval_pending")), "an org is its person's to make: {org}");
+
+    // Deleting asks; the turn ends before Ana answers. The grant is dead, its approval isn't.
+    let (s, pending) = tool_call(&d, &t1, Method::DELETE, "/v1/redis/databases/rds_new", None, &[]).await;
+    assert_eq!((s, pending["code"].as_str()), (StatusCode::FORBIDDEN, Some("approval_pending")), "{pending}");
+    heard.until(&format!("asked {} delete rds_new", g1.id)).await;
+    let apr = pending["approval"].as_str().unwrap().to_string();
+    assert!(d.access.store.retire_turn(&g1.id).unwrap());
+    assert_eq!(tool_call(&d, &t1, Method::GET, "/v1/redis/databases/rds_new", None, &[]).await.0, StatusCode::UNAUTHORIZED, "dead at once");
+    d.access.decide(&apr, true, "usr_ana", None, None).unwrap();
+    heard.until(&format!("decided {apr} approved")).await;
+    // Bo's turn takes none of it; her next turn does, and the call sent again runs once, as hers.
+    let (gb, tb) = mint("usr_bo", "btn_b").await.unwrap();
+    assert_eq!(d.access.store.rebind_turn(std::slice::from_ref(&g1.id), &gb.id).unwrap(), 0, "another person's approvals are never a turn's");
+    assert_eq!(tool_call(&d, &tb, Method::DELETE, "/v1/redis/databases/rds_new", None, &[("x-roll-approval", &apr)]).await.0, StatusCode::FORBIDDEN);
+    let (g2, t2) = mint("usr_ana", "btn_2").await.unwrap();
+    assert_eq!(d.access.store.rebind_turn(std::slice::from_ref(&g1.id), &g2.id).unwrap(), 2, "the delete she approved and the org still waiting");
+    let (s, ran) = tool_call(&d, &t2, Method::DELETE, "/v1/redis/databases/rds_new", None, &[("x-roll-approval", &apr)]).await;
+    assert_eq!((s, ran["grant"].as_str(), ran["approved"]["id"].as_str()), (StatusCode::OK, Some(g2.id.as_str()), Some(apr.as_str())), "{ran}");
+    assert_eq!(tool_call(&d, &t2, Method::DELETE, "/v1/redis/databases/rds_new", None, &[("x-roll-approval", &apr)]).await.0, StatusCode::FORBIDDEN, "once");
+
+    // Outside text read through it: roll code hears it, and every change is held while it's live.
+    d.access.mark(&g2.id, roll_access::flow::Mark::Untrusted, "redis_get, text by someone outside").await;
+    heard.until(&format!("marked {} true redis_get", g2.id)).await;
+    let (s, held) = tool_call(&d, &t2, Method::POST, "/v1/redis/databases", Some(json!({ "name": "again" })), &[("x-roll-project", &prj)]).await;
+    assert_eq!((s, held["code"].as_str()), (StatusCode::FORBIDDEN, Some("approval_pending")), "{held}");
+    assert!(held["flow"].as_str().is_some_and(|f| f.contains("redis_get")), "the flow guard holds it: {held}");
+    // A credential isn't its to ask for once narrowed.
+    let value = format!("/v1/secrets/projects/{prj}/environments/development/secrets/STRIPE_KEY/value");
+    d.access.store.narrow_turn(&g2.id, &rules(false)).unwrap();
+    let (s, refused) = tool_call(&d, &t2, Method::GET, &value, None, &[]).await;
+    assert!(s == StatusCode::FORBIDDEN && refused["code"] != "approval_pending", "{refused}");
+    assert!(d.access.store.narrow_turn(&g2.id, &rules(true)).is_err(), "it only narrows");
+
+    // Bo's bot: his rights, whatever its rules say (storage isn't a member product).
+    let (s, refused) = tool_call(&d, &tb, Method::GET, "/v1/storage/buckets", None, &[]).await;
+    assert_eq!((s, refused["code"].as_str(), refused["product"].as_str()), (StatusCode::FORBIDDEN, Some("operator_only"), Some("storage")), "{refused}");
+    assert!(refused["error"].as_str().unwrap().starts_with("storage isn't open to members on this roll yet"), "{refused}");
+    let (s, _) = tool_call(&d, &tb, Method::GET, &format!("/v1/secrets/projects/{prj}/environments/development/secrets"), None, &[]).await;
+    assert_eq!(s, StatusCode::NOT_FOUND, "Ana's project isn't Bo's");
+    assert!(d.access.mint_turn(roll_access::store::NewGrant { name: "x".into(), rules: rules(true), ..Default::default() }, until, Some("usr_gone"), "bot_rev", None).await.is_err(), "nobody to act as");
 }

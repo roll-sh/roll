@@ -385,7 +385,8 @@ pub(crate) fn on_check(c: &Conn<'_>, promised: &mut Promises, change_id: &str, h
             wake.push(owner_id);
             continue;
         }
-        // The principal: whoever asked last (§5.5, 2).
+        // The principal: whoever asked last (§5.5, 2). Unattended, it acts on roll's platform as
+        // them only when that's a person (§5.14): never as the operator.
         let principal: String = c
             .query_row("SELECT principal FROM bot_turns WHERE session_id = ? ORDER BY seq DESC LIMIT 1", [session.as_str()], |r| r.get(0))
             .optional()?

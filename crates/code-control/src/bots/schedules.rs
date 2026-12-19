@@ -209,10 +209,14 @@ fn manager(code: &Code, caller: &Caller, owner: &str, handle: &str) -> Result<(O
     Ok((o, b, a))
 }
 
-/// Who made a schedule: a person (a bot's turn makes it for its person), never a bot.
+/// Who made a schedule: a person (a bot's turn makes it for its person: the one recorded as
+/// asking it, else its principal; §5.14), never a bot or the operator. Its runs act as them.
 fn maker(code: &Code, caller: &Caller, acting: Option<&super::manage::Acting>) -> Result<String> {
     if let Some(a) = acting {
-        return Ok(a.turn.principal.clone());
+        return match turn_person(code, &a.turn)? {
+            p if p != super::OPERATOR => Ok(p),
+            _ => Err(Error::Forbidden("a scheduled ask runs within its maker's rights: ask for it as a person, signed in with your own account".into())),
+        };
     }
     match caller {
         Caller::Owner { id, bot: None, .. } if code.db.owner_by_id(id)?.is_some_and(|o| o.kind == crate::model::OwnerKind::User) => Ok(id.clone()),
@@ -223,12 +227,20 @@ fn maker(code: &Code, caller: &Caller, acting: Option<&super::manage::Acting>) -
     }
 }
 
+/// The person a bot's turn works for: the one recorded as asking it, else its principal.
+fn turn_person(code: &Code, t: &super::turn::TurnRow) -> Result<String> {
+    let row = code.db.sql().read(|c| crate::mcp_flow::person_row(c, &t.id))?;
+    Ok(row.unwrap_or_else(|| t.principal.clone()))
+}
+
 /// The schedule `id` of the bot `owner/handle`, for its admins (404 when it's another bot's).
 fn admin_schedule(code: &Code, caller: &Caller, owner: &str, handle: &str, id: &str) -> Result<(Owner, BotRow, Row, Option<super::manage::Acting>)> {
     let (o, b, a) = manager(code, caller, owner, handle)?;
     let s = one(code.db.sql(), id)?.filter(|s| s.bot_id == b.id).ok_or_else(|| Error::NotFound(format!("schedule {id}")))?;
     // A bot changes only its person's own routines.
-    if a.as_ref().is_some_and(|a| a.turn.principal != s.made_by) {
+    if let Some(a) = &a
+        && turn_person(code, &a.turn)? != s.made_by
+    {
         return Err(Error::NotFound(format!("schedule {id}")));
     }
     Ok((o, b, s, a))
@@ -283,7 +295,7 @@ async fn create(State(code): S, caller: Caller, via: Via, Path((owner, handle)):
         )?;
         // Its turns start with what the token that made it read, for the rest of the hour, and
         // with a marked token's marks on every run (docs/mcp.md, "Hand-offs carry the marks").
-        crate::mcp_flow::hand(c, &id)?;
+        crate::mcp_flow::hand_marks(c, &id)?;
         crate::mcp_flow::keep(c, &id, person)?;
         if let Some(a) = &acting {
             super::manage::receipt(c, a, "routine.created", &id, &routine_text(if once { "Made a one-off routine" } else { "Made a routine" }, &message), &json!({}))?;
@@ -329,7 +341,7 @@ async fn edit(State(code): S, caller: Caller, via: Via, Path((owner, handle, id)
             "UPDATE bot_schedules SET message = ?, made_by = ?, once = ?, only_if = ?, note = CASE WHEN ? THEN NULL ELSE note END, updated_at = ? WHERE id = ?",
             params![message, by, once as i64, only_if, enabled, t, s.id],
         )?;
-        crate::mcp_flow::hand(c, &s.id)?;
+        crate::mcp_flow::hand_marks(c, &s.id)?;
         crate::mcp_flow::keep(c, &s.id, person)?;
         if let Some(a) = &acting {
             let verb = if !enabled && s.enabled { "Paused a routine" } else { "Changed a routine" };
@@ -460,6 +472,8 @@ impl Code {
             message: &s.message,
             model: bot.model.clone(),
             key,
+            // What the routine holds and the person it was made for, in the turn's own write
+            // (crate::mcp_flow::hand_on).
             routine: Some(&s.id),
         };
         let sent = chat_send(self, &ask)?;
@@ -554,7 +568,7 @@ pub(crate) fn undo(code: &Code, kind: &str, id: &str, undo: &Value) -> Result<()
             "UPDATE bot_schedules SET message = ?, once = ?, only_if = ?, updated_at = ? WHERE id = ?",
             params![undo["message"].as_str().unwrap_or(&s.message), undo["once"].as_bool().unwrap_or(s.once) as i64, undo["only_if"].as_str(), now(), s.id],
         )?;
-        crate::mcp_flow::hand(c, &s.id)?;
+        crate::mcp_flow::hand_marks(c, &s.id)?;
         crate::mcp_flow::keep(c, &s.id, false)?;
         c.wake("roll_automations");
         c.execute(
