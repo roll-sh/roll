@@ -8318,17 +8318,23 @@ impl Node for ScanNode {
 
     /// (A sequential scan that reads its chunks on this thread for a reader of every row,
     /// `Computed::whole`, hands them on as they are stored: `ParScan::take_stored`.)
-    /// (A filter, a limit or rows read with their keys say no before anything is asked of
-    /// the scan: a projection that asks for its reader then goes on to ask for its columns,
-    /// `project_columns`, as one never asked.)
-    fn stored_rows(&mut self, picked: bool, ctx: &ExecCtx) -> Result<bool> {
+    fn stored_rows(&mut self, ctx: &ExecCtx) -> Result<bool> {
+        if self.compute_in_workers(super::Computed { whole: true, ..Default::default() }, ctx)?.is_none() {
+            return Ok(false);
+        }
+        Ok(self.plan.filter.is_none() && self.plan.limit.is_none() && self.par.as_mut().is_some_and(|p| p.take_stored()))
+    }
+
+    /// (`stored_rows` for a reader that picks its columns. A filter, a limit or rows read
+    /// with their keys say no before anything is asked of the scan.)
+    fn stored_rows_picked(&mut self, ctx: &ExecCtx) -> Result<bool> {
         if self.plan.filter.is_some() || self.plan.limit.is_some() || self.plan.with_key {
             return Ok(false);
         }
         if self.compute_in_workers(super::Computed { whole: true, ..Default::default() }, ctx)?.is_none() {
             return Ok(false);
         }
-        Ok(self.par.as_mut().is_some_and(|p| p.take_stored(picked)))
+        Ok(self.par.as_mut().is_some_and(|p| p.take_stored_picked()))
     }
 
     /// (A batch counted where `next_par` counts its rows, the scan's end as `next_flat`'s.)

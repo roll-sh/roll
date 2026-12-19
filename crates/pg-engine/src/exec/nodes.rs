@@ -3547,17 +3547,17 @@ impl Node for ProjectNode {
     /// hands its rows on as they are stored: they go up so, each one's columns picked out of
     /// its bytes (`next_stored_batch`), and a Sort above holds them without a value made of
     /// them: a numeric the scan made for the sort to hold, 1M of them, was made again where
-    /// the sort was read. The input is asked as for a reader that picks (`picked`): of the
-    /// columns it reads this node takes those and no other. Not under EXPLAIN ANALYZE,
-    /// which counts each node's rows as they are made.)
-    fn stored_rows(&mut self, _picked: bool, ctx: &ExecCtx) -> Result<bool> {
+    /// the sort was read. The input is asked as for a reader that picks
+    /// (`stored_rows_picked`): of the columns it reads this node takes those and no other.
+    /// Not under EXPLAIN ANALYZE, which counts each node's rows as they are made.)
+    fn stored_rows(&mut self, ctx: &ExecCtx) -> Result<bool> {
         if self.tried || self.topk.is_some() || self.piped || self.computed.is_some() || self.run.is_some() || ctx.instrumented() {
             return Ok(false);
         }
         let Some(pick) = StoredPick::of(&self.exprs) else {
             return Ok(false);
         };
-        if !self.input.stored_rows(true, ctx)? {
+        if !self.input.stored_rows_picked(ctx)? {
             return Ok(false);
         }
         self.tried = true;
@@ -5277,26 +5277,21 @@ impl SortNode {
     /// ran 75 instructions a call for 64, by an exact count: its frame held a sort more.)
     #[inline(never)]
     fn sort_stored(&mut self, input: &mut BoxNode, ctx: &ExecCtx) -> Result<Option<super::extsort::ExtSort>> {
-        // (Asked before a sort is made: a tuple laid out by a target list, keys that don't
-        // pack and rows held narrowed keep the sort of values; so does a sort of one column
-        // among its input's several, the others NULL in its tuple.)
+        // (Asked before a sort is made: a tuple laid out by a target list, a sort of one
+        // column, keys that don't pack and rows held narrowed keep the sort of values.)
         let held = (0..self.types.len()).filter(|&i| self.mask.as_ref().is_none_or(|m| m.get(i).copied().unwrap_or(false))).count();
         if self.target.is_some()
-            || (held < 2 && self.types.len() != 1)
+            || held < 2
             || super::fastsort::Packer::of(&self.keys).is_none()
             || narrow_sort(self.need.as_deref(), self.types.len(), &self.keys).is_some()
         {
             return Ok(None);
         }
         let mut s = super::extsort::ExtSort::new(&self.keys, self.types.clone(), self.mask.clone(), None, false, ctx);
-        if !s.begin_stored() || !input.stored_rows(false, ctx)? {
+        if !s.begin_stored() || !input.stored_rows(ctx)? {
             return Ok(None);
         }
         STORED_SORTS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        if s.is_datum() {
-            sort_stored_datums(&mut s, input, ctx)?;
-            return Ok(Some(s));
-        }
         while let Some(b) = input.next_stored_batch(ctx)? {
             for data in b.rows() {
                 if !s.put_stored(data, ctx)? {
@@ -5308,19 +5303,37 @@ impl SortNode {
     }
 }
 
-/// `SortNode::sort_stored`'s rows put, of a sort of one column's datums
-/// (`ExtSort::put_stored_datum`). (Out of line: the loop of a wider sort's rows stays the
-/// code it was.)
-#[inline(never)]
-fn sort_stored_datums(s: &mut super::extsort::ExtSort, input: &mut BoxNode, ctx: &ExecCtx) -> Result<()> {
-    while let Some(b) = input.next_stored_batch(ctx)? {
-        for data in b.rows() {
-            if !s.put_stored_datum(data, ctx)? {
-                s.put_made(crate::storage::row::decode_row(data)?, ctx)?;
+impl SortNode {
+    /// `sort_stored` of a sort of one column's datums whose input's rows are that column
+    /// alone (`SELECT m FROM t ORDER BY 1`: a projection that hands its scan's stored rows
+    /// up, the column picked): each datum's key packed and its tape bytes counted from its
+    /// bytes (`ExtSort::put_stored_datum`), no value made until it is handed up. None,
+    /// nothing read: any other sort, or an input that doesn't give its rows so.
+    /// (A function of its own: `sort_stored`, whose loop every row of a wider sort goes
+    /// through, is the code it was.)
+    #[inline(never)]
+    fn sort_stored_datums(&mut self, input: &mut BoxNode, ctx: &ExecCtx) -> Result<Option<super::extsort::ExtSort>> {
+        if self.types.len() != 1
+            || self.target.is_some()
+            || self.mask.as_ref().is_some_and(|m| m.first() != Some(&true))
+            || super::fastsort::Packer::of(&self.keys).is_none()
+        {
+            return Ok(None);
+        }
+        let mut s = super::extsort::ExtSort::new(&self.keys, self.types.clone(), self.mask.clone(), None, false, ctx);
+        if !s.is_datum() || !s.begin_stored() || !input.stored_rows(ctx)? {
+            return Ok(None);
+        }
+        STORED_SORTS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        while let Some(b) = input.next_stored_batch(ctx)? {
+            for data in b.rows() {
+                if !s.put_stored_datum(data, ctx)? {
+                    s.put_made(crate::storage::row::decode_row(data)?, ctx)?;
+                }
             }
         }
+        Ok(Some(s))
     }
-    Ok(())
 }
 
 impl SortNode {
@@ -5400,7 +5413,12 @@ impl SortNode {
                         // can: `sort_stored`. Else its rows, the scan's chunks read on this
                         // thread: `read_in_chunks`' two steps.)
                         input.whole_in_order(ctx);
-                        match self.sort_stored(&mut input, ctx)? {
+                        // (A sort of one column's datums first: `sort_stored` takes none.)
+                        let stored = match self.sort_stored_datums(&mut input, ctx)? {
+                            Some(s) => Some(s),
+                            None => self.sort_stored(&mut input, ctx)?,
+                        };
+                        match stored {
                             Some(s) => sort = Some(s),
                             None => {
                                 input.compute_in_workers(super::Computed { whole: true, ..Default::default() }, ctx)?;
