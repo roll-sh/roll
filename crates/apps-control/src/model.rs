@@ -2557,6 +2557,11 @@ pub struct Environment {
     /// person deploys, redeploys or promotes, or resumes them.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub held_after: Option<String>,
+    /// Why its deploys are held when that isn't a person's hold or a rollback's: a link made it
+    /// protected under a deployment its maker may not deploy now (docs/members.md); an admin's
+    /// redeploy lifts it.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub held_why: Option<&'static str>,
     /// When attack mode goes on by itself ([`crate::attack_mode`]).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub attack_mode: Option<crate::attack_mode::AttackMode>,

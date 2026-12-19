@@ -1633,7 +1633,7 @@ both with Elasticsearch 9.5.5's shapes, validation and state machines
   checks the caller manages the cluster and reaches the resource (`Workspace::trusts`, as roll
   secrets' `members` and apps' links do), issues a read-only credential of the connector's own
   through roll secrets' `LinkProvider`s (`rolld` `secrets.rs`: a Postgres role with
-  `pg_read_all_data`, a storage key with `read` on that bucket; never the project's password),
+  `roll_reader` (roll Postgres' reader), a storage key with `read` on that bucket; never the project's password),
   writes host, port, user and the sealed secret into the connector's configuration through the
   cluster's API, and records the link in `connector.roll` (the issued handle, and the exact
   `host:port` it names). Only that `host:port` is then exempt from the private-address rule for

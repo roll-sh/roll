@@ -604,9 +604,11 @@ impl Secrets {
     /// The caller a read of `slug` runs as: an ephemeral environment that isn't trusted never reads
     /// a protected one (its base, an import or a reference), nor a sensitive key, whoever reads it
     /// (roll apps running a fork's preview included), since the code running with it wasn't vetted.
+    /// A trusted preview's whose rules no longer hold a lasting approval for what it reads where
+    /// reveals wait on approval reads the same way ([`Secrets::preview_env_unheld`]).
     pub(crate) fn caller_for(&self, project: &str, slug: &str, caller: &Caller) -> Result<Caller> {
         let env = self.db.read(|c| by_slug(c, project, slug))?;
-        if env.kind == Kind::Ephemeral && !env.trusted { Ok(self.untrusted(project, caller)?.not_runtime()) } else { Ok(caller.clone()) }
+        if env.kind == Kind::Ephemeral && (!env.trusted || self.preview_env_unheld(&env)?) { Ok(self.untrusted(project, caller)?.not_runtime()) } else { Ok(caller.clone()) }
     }
 
     /// `caller` as a consumer running code nobody vetted (a check, a sandbox, a preview): kept out
@@ -928,6 +930,9 @@ impl Secrets {
                 summary.push_str(if reveal_approval { ", reveal approval on" } else { ", reveal approval off" });
                 // Turning it on revokes nothing: what reads here as its maker keeps running.
                 if reveal_approval {
+                    // References and imports into it from the project's other environments keep
+                    // resolving: recorded as made before it (gated_links.rs).
+                    crate::gated_links::record_before(c, &env, now)?;
                     let n = lasting_registrations(c, &env)?;
                     summary.push_str(&format!(" ({n} registration{} made before it keep running", if n == 1 { "" } else { "s" }));
                     if let Some(by) = &person_schedule {
@@ -1116,6 +1121,7 @@ impl Secrets {
                 c.execute("DELETE FROM imports WHERE env_id = ? AND path = ?", [&env.id, f])?;
                 c.execute("DELETE FROM exports WHERE env_id = ? AND path = ?", [&env.id, f])?;
             }
+            crate::gated_links::drop_folder(c, &env.id, &path)?;
             // Its syncs stop rather than mirror an empty folder: the next push would delete at the
             // target every name they pushed (a service's folder going with the service, say).
             // What they pushed stays there; resuming one mirrors the folder as it is then.
@@ -1258,7 +1264,10 @@ impl Secrets {
                 // Another project's folder: shared with this one by its admin (checked in the
                 // write), and taken in by an admin here, since every reader of the folder reads it.
                 Some(_) => caller.need(Action::Admin, &Scope::at(project, slug, &path))?,
-                None => caller.need(Action::Reveal, &Scope::at(project, &i.environment, &i.path))?,
+                // Reveal there, never using a look approval: an import into an environment that
+                // asks for approved reveals is lasting access, asked in the write
+                // (gated_links.rs).
+                None => caller.need_ungated(Action::Reveal, &Scope::at(project, &i.environment, &i.path))?,
             }
             if i.project.is_none() && i.environment == slug && i.path == path {
                 return Err(Error::BadRequest("a folder can't import itself".into()));
@@ -1289,6 +1298,7 @@ impl Secrets {
             // What the folder imports is what it resolves to, as a write of its values is.
             caller.need_fresh_write(c, &env, "changing what a folder imports")?;
             c.execute("DELETE FROM imports WHERE env_id = ? AND path = ?", [&env.id, &path])?;
+            let mut own: Vec<(EnvRow, String)> = vec![];
             for (n, i) in list.iter().enumerate() {
                 // Another project's environment that's missing and one that isn't shared answer
                 // alike: no probing its slugs.
@@ -1304,7 +1314,13 @@ impl Secrets {
                     "INSERT INTO imports (env_id, path, position, from_env_id, from_path, created_by) VALUES (?, ?, ?, ?, ?, ?)",
                     params![env.id, path, n as i64, from.id, i.path, decided],
                 )?;
+                if i.project.is_none() {
+                    own.push((from, i.path.clone()));
+                }
             }
+            // Each import from an environment that asks for approved reveals is lasting access:
+            // a new one needs a lasting approval for exactly it, and is recorded.
+            crate::gated_links::follow_imports(c, self.keys()?, caller, &env, &path, &own, now)?;
             ensure_folders(c, &env.id, &path, now)?;
             let summary = list.iter().map(|i| format!("{}{}:{}", i.project.as_ref().map(|p| format!("{p}/")).unwrap_or_default(), i.environment, i.path)).collect::<Vec<_>>().join(", ");
             audit::record(c, self.keys()?, project, caller, "imports.set", Some(slug), Some(&path), &[], &format!("imports: {}", if summary.is_empty() { "none" } else { &summary }), now)?;
@@ -1359,6 +1375,7 @@ pub(crate) fn drop_env(c: &Conn<'_>, env: &EnvRow) -> Result<()> {
         c.execute(&format!("DELETE FROM {t} WHERE env_id = ?"), [&env.id])?;
     }
     c.execute("DELETE FROM imports WHERE from_env_id = ?", [&env.id])?;
+    crate::gated_links::drop_env(c, &env.id)?;
     c.execute("DELETE FROM changes WHERE env_id = ?", [&env.id])?;
     c.execute("DELETE FROM environments WHERE id = ?", [&env.id])?;
     Ok(())
@@ -1398,8 +1415,9 @@ fn title(slug: &str) -> String {
 /// (they keep running, but a person's backup schedule, which pauses; docs/secrets.md, "Approved
 /// reveals"): its syncs, the workload identities whose rule reveals there, its keys bound to
 /// hosts, its folders shared with other projects, the project's gateways and its backup schedule,
-/// and roll previews' rules recorded here (`lasting::PreviewRead`). References other products
-/// bound are theirs to count.
+/// roll previews' rules recorded here (`lasting::PreviewRead`), and the values and folders of the
+/// project's other environments that reference or import it (`gated_links`). References other
+/// products bound are theirs to count.
 fn lasting_registrations(c: &Conn<'_>, env: &EnvRow) -> Result<i64> {
     let count = |sql: &str, arg: &str| c.query_row(sql, [arg], |r| r.get::<_, i64>(0));
     let identities: Vec<(Option<String>, String)> = c.query("SELECT environments, actions FROM identities WHERE project_id = ? AND disabled_at IS NULL", [&env.project_id], |r| Ok((r.get(0)?, r.get(1)?)))?;
@@ -1413,5 +1431,6 @@ fn lasting_registrations(c: &Conn<'_>, env: &EnvRow) -> Result<i64> {
         + count("SELECT COUNT(DISTINCT path) FROM exports WHERE env_id = ?", &env.id)?
         + count("SELECT COUNT(*) FROM gateways WHERE project_id = ?", &env.project_id)?
         + count("SELECT COUNT(*) FROM backup_schedules WHERE project_id = ?", &env.project_id)?
-        + count("SELECT COUNT(*) FROM preview_reads WHERE env_id = ?", &env.id)?)
+        + count("SELECT COUNT(*) FROM preview_reads WHERE env_id = ?", &env.id)?
+        + crate::gated_links::count_into(c, &env.id)?)
 }

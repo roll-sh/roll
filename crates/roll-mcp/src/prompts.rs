@@ -52,6 +52,7 @@ pub const FRONTED: &[&str] = &[
     "code_enqueue_change",
     "code_create_repo",
     "code_land",
+    "code_save_to_profile",
     "code_list_github_repos",
     "code_import_github_repo",
     "agents_list_machines",

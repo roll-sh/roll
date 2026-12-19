@@ -582,7 +582,7 @@ EntryState = "waiting" | "testing" | "bisecting" | "landing" | "ejected" | "land
 A change in the queue has state "queued". Ejected for a conflict: state "conflict" (with `conflict`);
 for failing checks or a blocker: back to "open", with `queue.state` "ejected" and `queue.error`.
 
-GET  /v1/code/repos/{owner}/{repo}/changes?state=&before=&q=&author=&label=&review_requested=&draft=&limit= → Change[]    newest first; state: one or several, comma-separated (`open,queued,conflict`: what's in flight); before: numbered below it (the next page after one ending there); q: the title holds each of its words, any case (at most 200 bytes, the first 10 words); author: by them, any case (roll's author, the account on its host, or the person who opened it); label: with it, any case; review_requested: waiting on that person's review at its head (unfinished request); `@me` in author or review_requested is the caller (a bot's token: its bot; 400 for one that's neither); draft: true only drafts, false none; author, label and review_requested at most 100 bytes; limit 1–200 (200); 400 for another state or limit
+GET  /v1/code/repos/{owner}/{repo}/changes?state=&before=&q=&author=&label=&review_requested=&draft=&assignee=&limit= → Change[]    newest first; state: one or several, comma-separated (`open,queued,conflict`: what's in flight); before: numbered below it (the next page after one ending there); q: the title holds each of its words, any case (at most 200 bytes, the first 10 words); author: by them, any case (roll's author, the account on its host, or the person who opened it); label: with it, any case; review_requested: waiting on that person's review at its head (unfinished request); `@me` in author or review_requested is the caller (a bot's token: its bot; 400 for one that's neither); draft: true only drafts, false none; assignee: assigned to that person (`@me`: the caller; `none`: to nobody); author, label, review_requested and assignee at most 100 bytes; limit 1–200 (200); 400 for another state or limit
 POST /v1/code/repos/{owner}/{repo}/changes {title, body?, changeset | (base + message + files), work_item?, author?, draft?} → Change
 GET  /v1/code/repos/{owner}/{repo}/changes/{number} → Change
 GET  /v1/code/changes/{id} → Change (404 when missing)
@@ -598,15 +598,20 @@ ChangeEvent = {seq, kind /* labeled | unlabeled | renamed | draft | ready | queu
 ChangeRevision = {revision /* from 1 */, base, head /* changeset ids: base the change built on, head its tip */, created_at,
                   summary /* the first line of head's message; "" when it can't be read */, outside /* a fork's pull request: MCP's lockdown withholds summary */,
                   by?: {name, agent} /* who pushed it: a person by their roll code name, `agent` when their agent did; absent on the first revision, the server's own and older ones */}
-PATCH /v1/code/changes/{id} {title?, body?, draft?, labels?: string[] /* at most 20, 50 characters each */, work_item?} → Change    marking a queued change draft dequeues it; work_item (wi_…, of the change's repo) links it as if it had been opened with it: 409 if it does another item or is landed/closed
+PATCH /v1/code/changes/{id} {title?, body?, draft?, labels?: string[] /* at most 20, 50 characters each */, work_item?, assignee?: string | null} → Change    marking a queued change draft dequeues it; work_item (wi_…, of the change's repo) links it as if it had been opened with it: 409 if it does another item or is landed/closed
+      assignee (GitHub's): a person's name, someone who reads the repo (400 otherwise), or null for nobody; `Change.assignee`
+      {kind: "person", id, name, display_name}; someone else's assignment writes theirs an `assigned` inbox row, and the
+      timeline gets `assigned` {to} / `unassigned` {from}; 403 `cannot_summon` for a bot's token
 POST /v1/code/changes/{id}/approve-run → Change                       writers; recorded in the audit log (`approve_run`, detail {change, head, via}); 409 when the change moved to another head meanwhile. From a host: GitHub's `roll/approve` check run's Approve and run, and `@roll preview approve` (docs/previews.md, "Forks")
 POST /v1/code/changes/{id}/revise {changeset | (base + message + files)} → Change
 POST /v1/code/changes/{id}/land {bypass?, lane?, method?: "rebase" | "squash"} → same bodies as /land (409 if landed or closed; 422 with the `base_branch` blocker for a change into another branch than the default one, `bypass` or not: its host merges it)
       `method` (kept as `Change.land_method` for its later landings, the queue's and auto-land's too; 400 for another word): `squash`
       lands it as one commit on its base (GitHub's "Squash and merge"): its head's files at every path its commits touched,
       `<title> (#<number>)` then its description the message, its last commit's author the author; made once a head, so the
-      queue lands the commit it tested. `rebase`: its commits as they are (the default). 409 `squash_too_long` past 250
-      commits over its base (the queue ejects it saying so)
+      queue lands the commit it tested (made again when its head, base, title or description changes); the other commits'
+      authors are `Co-authored-by` trailers; a branch that merged main squashes to its own changes. `rebase`: its commits
+      as they are (the default). 409 `squash_too_long` past 250 commits over its base, `nothing_to_squash` when they change
+      nothing (the queue ejects it saying so; auto-land goes off saying so)
 POST /v1/code/changes/{id}/enqueue {lane?: "urgent" | "normal", method?: "rebase" | "squash" /* as /land's */} → 202 {status: "queued", position, queue_id, change}    (422 with its blockers, `base_branch` among them for a change into another branch)
      409 if landed or closed; 422 {error, blockers}; enqueueing a queued change returns its entry as it is
 PATCH /v1/code/changes/{id}/enqueue {lane: "urgent" | "normal"} → Change     writers; 400 without a lane, 409 if it isn't queued
@@ -1290,11 +1295,12 @@ WorkItem = {id, repo_id, repo, number /* shares the per-repo counter with change
             author: WorkPerson | null /* the person who opened it through the API; null for an import, a bot's or a token's */,
             duplicate_of: number | null /* the issue of the repo it was closed as a duplicate of */,
             blocked: number /* how many issues it waits on (…/blockers) aren't done or closed */,
-            changes: string[], linked: {id, number, title, state}[] /* the same changes, named: those that do it, and those
-            whose title or body says they close it (GitHub's closing keywords: close, closes, closed, fix, fixes, fixed,
-            resolve, resolves, resolved, then `#12` or `owner/repo#12`, outside code; 20 at most a change). Landing such a
-            change closes the issue as done: one in another repo only while whoever landed it (else who opened it) can
-            write that repo then */,
+            changes: string[], linked: {id, number, title, state}[] /* the same changes, named: those of its own repo that do
+            it, and those whose description says they close it (GitHub's closing keywords: close, closes, closed, fix,
+            fixes, fixed, resolve, resolves, resolved, then `#12` or `owner/repo#12`, outside code and HTML comments; 20 at
+            most a change). Another repo's change never shows here. Landing such a change closes the issue as done: one in
+            another repo only while both whoever wrote those words and whoever landed it (else who opened it) can write
+            that repo then */,
             parent_id: string | null /* the goal it's part of */, acceptance: Acceptance[] /* [] when none */,
             created_at, updated_at}
 WorkPerson = {kind: "person" | "bot", id /* own_… or bot_… */, name /* a person's name; a bot's handle, owner/handle from another owner */, display_name}

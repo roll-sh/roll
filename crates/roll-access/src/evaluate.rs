@@ -430,7 +430,7 @@ pub(crate) fn target(access: &Access, row: &Row, path: &str, params: &[(String, 
                 EnvFrom::Body(_) => body_env,
                 EnvFrom::None => None,
             };
-            Target::Create { product, project, environment }
+            Target::Create { product, project, environment, unprotected: row.makes_unprotected }
         }
         Tgt::Product | Tgt::AnyGrant => Target::Product { product },
     }
@@ -812,9 +812,9 @@ async fn decide(access: Arc<Access>, req: Request, next: Next) -> Response {
         let product = catalog::find(&ctx.method, &ctx.route, &path).map(|f| f.row.product).filter(|p| !roll_auth::roles::MEMBER_PRODUCTS.contains(p));
         let text = match product {
             Some(p) => format!(
-                "{p} isn't open to members on this roll yet: a member's token reaches roll code, agents, their projects (with their secrets and previews) and their search clusters. An admin of this roll can do this for you"
+                "{p} isn't open to members on this roll yet: a member's token reaches roll code, agents, their projects (with their secrets, previews, databases and services) and their search clusters. An admin of this roll can do this for you"
             ),
-            None => "a user's token reaches what their account does: roll code, agents, their projects (with their secrets and previews) and their search clusters".into(),
+            None => "a user's token reaches what their account does: roll code, agents, their projects (with their secrets, previews, databases and services) and their search clusters".into(),
         };
         return deny(StatusCode::FORBIDDEN, "operator_only", text, json!({ "product": product }));
     }
@@ -984,7 +984,7 @@ async fn judge(mut ctx: Ctx, req: Request, next: Next, j: Judge) -> Response {
         let carried = req.extensions().get::<roll_auth::RouteRules>().map(|r| r.access(row.route));
         if !matches!(carried, Some(roll_auth::Access::Public(_) | roll_auth::Access::Product(_) | roll_auth::Access::User(_))) {
             ctx.audit(None, None, None, "deny", None, StatusCode::FORBIDDEN);
-            return deny(StatusCode::FORBIDDEN, "operator_only", "a user's token reaches what their account does: roll code, agents, their projects (with their secrets and previews) and their search clusters".into(), json!({}));
+            return deny(StatusCode::FORBIDDEN, "operator_only", "a user's token reaches what their account does: roll code, agents, their projects (with their secrets, previews, databases and services) and their search clusters".into(), json!({}));
         }
     }
     // A person's time-boxed elevations do the work, and never decide for others (D16): a row
@@ -2030,11 +2030,14 @@ pub(crate) async fn copy_outcome(
     for (src, path) in sources {
         let (a, product, id, s2) = (access.clone(), row.product, id.clone(), src.clone());
         // A lookup that fails decides nothing in the request's favour.
-        let Ok(env) = tokio::task::spawn_blocking(move || a.resolvers.environment(product, &id, &s2)).await else {
+        let Ok((env, protected)) = tokio::task::spawn_blocking(move || (a.resolvers.environment(product, &id, &s2), a.resolvers.protected(product, &id, &s2))).await else {
             return Some((Outcome::Deny, src, path, None));
         };
         let mut from = r.clone();
         from.environment = Some(env.clone());
+        // The source's own protection, never the target's: a copy from a protected environment
+        // into one that isn't (a preview) is a reveal there. Unknown is protected.
+        from.protected = protected;
         // A source's folder as roll secrets spells it; one it would refuse decides nothing in the
         // request's favour (and is never asked about).
         if let Some(p) = path {

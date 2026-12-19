@@ -101,7 +101,7 @@ Rules: [permissions.md, "Evaluation"](../permissions.md#evaluation) and
 | Text | Fix |
 | --- | --- |
 | your account can use roll code, agents, projects, secrets, previews and search; this API is for roll's admins for now | Ask an admin. |
-| a user's token reaches what their account does: roll code, agents, their projects (with their secrets and previews) and their search clusters | A person's token never reaches more than they do. Ask an admin. |
+| a user's token reaches what their account does: roll code, agents, their projects (with their secrets, previews, databases and services) and their search clusters | A person's token never reaches more than they do. Ask an admin. |
 | <METHOD> <route> is the operator's: no token can call it | Only the operator token. |
 
 Rules: [permissions.md, "People's sessions"](../permissions.md#peoples-sessions).
