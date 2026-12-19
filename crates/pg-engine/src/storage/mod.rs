@@ -7854,6 +7854,92 @@ mod tests {
         }
     }
 
+    /// A load's linked run written again (`reclaim_one`, as `unsettled` has the reclaim thread
+    /// do) from the file as it was before the table's rows were updated and deleted, flushed
+    /// and (some rounds) compacted: the rewrite goes in only if the file is still the one it
+    /// read (a compaction that marked or replaced it wins), and every row reads its newest
+    /// version once, while a snapshot from before the writes reads the load's.
+    #[test]
+    fn a_settling_run_meets_writes_to_its_rows() {
+        use crate::types::Value;
+        let key = |i: u64| [&[0u8, 0, 0, 9, 0, 0, 0, 0][..], &i.to_be_bytes()[..]].concat();
+        let value = |i: u64, version: i64| {
+            let mut b = vec![row::ROW_HEADER];
+            sst::put_varint(&mut b, 100 + i);
+            b.extend(row::encode_row(&[Value::Int8(i as i64), Value::Text(format!("row {i}").into()), Value::Int8(version)]));
+            b
+        };
+        let version_of = |v: &[u8]| -> i64 {
+            let mut pos = 1;
+            sst::get_varint(v, &mut pos).unwrap();
+            match row::decode_row(&v[pos..]).unwrap().last() {
+                Some(Value::Int8(g)) => *g,
+                other => panic!("{other:?}"),
+            }
+        };
+        let (lo, hi) = ([0u8, 0, 0, 9, 0, 0, 0, 0].to_vec(), [0u8, 0, 0, 9, 0, 0, 0, 1].to_vec());
+        for round in [0u64, 1, 3, 2] {
+            let dir = tempfile::tempdir().unwrap();
+            let o = || StoreOptions { memtable_bytes: 1 << 16, sync: false, background: false, colblocks: true, target_file_bytes: 256 << 10, ..Default::default() };
+            let s = Store::open(dir.path(), o()).unwrap();
+            let spill = dir.path().join(SPILL_DIR);
+            std::fs::create_dir_all(&spill).unwrap();
+            let mut w = SstWriter::create_run(&spill, 1, true).unwrap();
+            for i in 0..4000 {
+                w.add(&mvcc_key(&key(i), 3), Some(&value(i, 0))).unwrap();
+            }
+            let run = Arc::new(SstReader::open(&spill, w.finish().unwrap(), s.opts.cache.clone()).unwrap());
+            s.commit_sorted(0, &mut std::iter::empty(), |_, _| Ok(()), &|_, _| Ok(()), |_| {}, vec![run]).unwrap();
+            let f = s.view().l1.iter().find(|x| x.meta.first_key.starts_with(&lo)).cloned().unwrap();
+            assert!(s.unsettled(&f));
+            let before = s.visible_ts();
+            let pin = s.pin(before);
+            // (Every 11th row deleted and, in rounds 0 and 1, every 7th updated, in four commits,
+            // each flushed; odd rounds compact them over the run: with updates the run is merged
+            // into a new file, with deletions alone its dead entries are marked in it, same id.)
+            let updates = round < 2;
+            let mut want: Vec<Option<i64>> = vec![Some(0); 4000];
+            for step in 0..4u64 {
+                let mut writes: std::collections::BTreeMap<Vec<u8>, Option<Bytes>> = Default::default();
+                for i in (step..4000).step_by(7 * 4).filter(|_| updates) {
+                    writes.insert(key(i), Some(Bytes::from(value(i, 1 + round as i64))));
+                    want[i as usize] = Some(1 + round as i64);
+                }
+                for i in (step * 11..4000).step_by(11 * 4) {
+                    writes.insert(key(i), None);
+                    want[i as usize] = None;
+                }
+                s.commit(writes.into_iter().collect(), |_| Ok(())).unwrap();
+                s.flush_memtables().unwrap();
+            }
+            // (A snapshot from before the writes reads the load's; then it goes, so the
+            // compaction may drop or mark what it no longer needs.)
+            for i in (0..4000u64).step_by(13) {
+                assert_eq!(s.get(&key(i), before).unwrap().map(|v| version_of(&v)), Some(0), "round {round} row {i} before");
+            }
+            drop(pin);
+            if round % 2 == 1 {
+                s.compact().unwrap();
+                let marked = s.view().l1.iter().any(|x| x.meta.id == f.meta.id && !Arc::ptr_eq(x, &f));
+                assert_eq!(marked, !updates, "round {round}: the run {}", if marked { "marked" } else { "not marked" });
+            }
+            // (The rewrite read `f` before those writes, and goes in after them.)
+            let same = s.view().l1.iter().any(|x| Arc::ptr_eq(x, &f));
+            assert_eq!(s.reclaim_one(&f, None).unwrap(), same, "round {round}");
+            // (What is left unsettled, written again now; then everything merged.)
+            while let Some(u) = s.view().l1.iter().find(|x| s.unsettled(x)).cloned() {
+                s.reclaim_one(&u, None).unwrap();
+            }
+            s.compact().unwrap();
+            let now = s.visible_ts();
+            for i in 0..4000u64 {
+                assert_eq!(s.get(&key(i), now).unwrap().map(|v| version_of(&v)), want[i as usize], "round {round} row {i}");
+            }
+            let n = s.scan(&lo, &hi, now).count();
+            assert_eq!(n, want.iter().filter(|x| x.is_some()).count(), "round {round}: a row twice or lost");
+        }
+    }
+
     /// `keys_changed_since` lists each key of a range with a version newer than `ts` once:
     /// from the memtable (a deletion too), an L0 file, an L1 file and a linked run, not the
     /// versions at or before `ts` nor keys outside the range.

@@ -11227,6 +11227,10 @@ commits, so the 22 still finds its tables in column blocks.
 
 **Test:** `a_linked_run_in_l1_gets_column_blocks_in_the_background` also commits every 100 ms for 2.5 s
 and requires the run as it was meanwhile; the mutant without the quiet condition fails it.
+`a_settling_run_meets_writes_to_its_rows`: a rewrite read from the run before updates and deletions
+goes in only if the file is still the one read. A compaction that merged it (new file) or marked its
+dead entries (same id) wins. Every row then reads its newest version once, and an older snapshot reads
+the load's. The mutant comparing files by id fails it (the marked run's deleted rows come back).
 
 Also (352's post-landing notes on a351-60): `never` doesn't stop it (doc line); linked runs are cut per
 (table, index) segment (`spill::Runs::segs`), so judging by the first key is exact.
