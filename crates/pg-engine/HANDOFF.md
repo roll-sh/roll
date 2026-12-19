@@ -34213,6 +34213,66 @@ and indexing's 615 took 9.1 s (verify build, `\timing`).
   `CREATE TEMP TABLE filenode_mapping AS ... pg_filenode_relation(...)` over all of pg_class is 0.7 s of it (0.05 s
   alone). Other deep-copied catalog fields (`schemas`, `roles`, `acls`, `class_comments`) are small in regress.
 
+
+## An index-only scan's row from its entry where it lies; its projection's columns made by the scan (agent 360)
+
+Handed in as `cand/a360-43`, the coordinator's item for agent 361's parked sorted set-op arms: a full-range ordered Index
+Only Scan of 1,000,000 ints (all-visible, Heap Fetches 0) cost about 3.0 k user instructions a row against a Seq Scan's
+1.6 k (agent 361's `SELECT count(*) FROM (SELECT id FROM a361g_t ORDER BY id OFFSET 0) s`).
+- Profile (verify build, DWARF call graphs). `emit` was 38% inclusive:
+  - the heap model's `row_locations` 10.4%. For a table past the model, every row took the relfiles lock twice and
+    `estimated_all_visible`'s once, only to learn that the heap isn't modelled;
+  - `decode_index_value` 6%;
+  - the row's Vec 4.3%.
+  `fetch_entries` copied every entry three times (the key as a Vec, the data key as a Vec, the key as Bytes): 7%.
+- **plain_ios** (`exec/scan.rs`). Like `plain_rows` for a sequential scan (agent 362's lever B): `next` makes the row of
+  an index-only scan whose `emit` would do nothing but note its fetch, count it and make it from the entry. The test
+  is decided at the first row: `ios_cols`, no filter it doesn't imply, no lock, mark or key, no LP_DEAD marks, no
+  EXPLAIN ANALYZE count, no sample, not a point probe, runs of equal keys in any order. `next_plain_ios` then:
+  - reads the entries where they lie in `erb` (`epos`), a batch at a time (`read_entries`, `ctx.check` once a batch);
+  - decides the fetch as `ios_location` would: none on an all-visible heap; for a table past the model,
+    `!estimated_all_visible`, asked once a batch (`ios_est`); else `ios_location` itself;
+  - notes the fetch on the fetcher, and counts the index tuple, the fetch and the block as `emit` does.
+  If a page stops being all-visible mid-scan, or run-time keys bound at the first read bring LP_DEAD marks, the scan
+  goes on by `emit` (`ios_leave_plain`: the batch's rest owned onto `fetched`, and the marks told of the rows already
+  returned, `Kills::rows_read`; agent 352's review). A rescan and `restart` clear `erb`; `park` and a rescan decide
+  again.
+- **The projection's columns** (`project_columns`, `ios_row`). An index-only scan whose entries hold every column the
+  projection above asks for gives it rows of those columns, decoded up to the last of them: no table-width row, and no
+  projection pass over it. `emit`'s debug checks of implied conjuncts take the whole row from the entry
+  (`index_row`), not `filter_row`, which reads a stored row (a360-38's panic).
+- Measured (verify build, user instructions a run, 4 and 2 runs):
+  | cell | before | plain_ios | + projection |
+  |---|---:|---:|---:|
+  | `count(*)` over the ordered IOS | 4,397 M | 2,240 M | 2,259 M |
+  | `sum(id)` over it | 4,410 M | 2,253 M | 1,732 M |
+  | the Seq Scan controls (count / sum) | 1,939 / 1,270 M | | 1,943 / 1,273 M |
+
+  The count's projection is a NULL (count(*) reads no column), so the second lever doesn't apply to it; the set-op
+  arms read the column. The INTERSECT cell (`yi`) runs on origin as a Sort over Seq Scans: it moves with agent 361's
+  arms.
+- Pair (dist builds; base 659f70827d from the dist cache, new = it + this change; B/N/N/B, tools/lane.sh c, user
+  instructions a run, 3 runs a cell):
+  | cell | B | N | N | B |
+  |---|---:|---:|---:|---:|
+  | count over the ordered IOS | 2,995.8 | 1,480.2 | 1,480.2 | 2,996.2 |
+  | sum(id) over it | 2,979.7 | 1,091.5 | 1,091.5 | 2,977.0 |
+  | Seq Scan count (control) | 1,547.0 | 1,551.1 | 1,554.0 | 1,547.0 |
+  | Seq Scan sum (control) | 1,001.3 | 1,009.3 | 1,009.3 | 1,001.3 |
+
+  The IOS count now costs less than the Seq Scan's. The controls' +0.3% / +0.8% are `next`'s one byte's test for
+  every scan, or the layout (the sum's scan reads chunks, not through `next`); not taken apart. Foreign load on the
+  lane 6.3 cores (instruction counts; the arms' repeats equal).
+- Tests: the golden suite (102 files with Index Only Scans), index_key_format, kept_plans, parallel_scan's index tests,
+  and the checked golden binary; the new test (a table past the model, `with_max_versions`: on a modelled one the
+  scan keeps LP_DEAD marks and takes `emit`) and golden `a360_ios_plain` from 18.6. Mutants: no index tuple counted
+  (`count_returned`) and a rescan keeping its batch fail the test; `ios_row` ignoring the projection fails the golden
+  suite (`a361_index_collation`).
+- Left: an index-only scan's rows read by `next` still pay the pgstat counters one row at a time (about 7%) and
+  `ROWS_FROM_INDEX_ENTRIES`' atomic add. A count(*) over such a projection evaluates its NULL once a row
+  (`ProjectNode`'s `eval_all`, about 16% of that cell). A table the heap model holds (up to 400,000 row versions)
+  keeps `emit`'s path: its scan keeps LP_DEAD marks (`kills`); only the projection lever reaches it.
+
 ## A STABLE function's call runs for every row (agent 360)
 
 Handed in as `cand/a360-37b` (and `cand/a360-40`, below). `exec/mod.rs` (`ExecCtx::subquery_rows_here`), seven lines; `exec/scan.rs` (below). Only user PL/pgSQL STABLE calls
