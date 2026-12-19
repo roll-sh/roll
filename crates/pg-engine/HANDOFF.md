@@ -34268,6 +34268,32 @@ Only Scan of 1,000,000 ints (all-visible, Heap Fetches 0) cost about 3.0 k user 
   scan keeps LP_DEAD marks and takes `emit`) and golden `a360_ios_plain` from 18.6. Mutants: no index tuple counted
   (`count_returned`) and a rescan keeping its batch fail the test; `ios_row` ignoring the projection fails the golden
   suite (`a361_index_collation`).
+- **`cand/a360-43b`**, the coordinator's condition for landing (no other path slower). With a360-43 alone the Seq
+  Scan controls were +0.3% (count) and +0.8% (sum). `next` tested `plain_ios` on every row of every scan, a second
+  test beside its first-row one (`par_tried`). Now one byte decides both: `next_mode` (`NEXT_UNDECIDED`, `NEXT_ROWS`,
+  `NEXT_IOS`). The first row's work (a keyed scan begun, workers started, `plain_ios` decided) is out of line
+  (`next_not_rows`); a `plain_ios` scan's rows go by `next_plain_ios` from behind the test. Any other scan pays the
+  test its first row's was, then goes by today's loop. `park` and a rescan decide again; `ios_leave_plain` goes to `NEXT_ROWS`.
+  Agent 352's review nits:
+  - `ios_row` places the columns by a slot map worked out once (`ios_slots`, made where `proj` or `ios_cols` is
+    set, cleared in `park`), not a search a column a row;
+  - the long guard wrapped;
+  - an unreachable debug arm dropped.
+  Symbol sizes (dist, bytes, base / new):
+  ScanNode::next 3,186 -> 2,677; next_raw_ref 4,627, next_plain 1,831, pass_run_upto 1,415 and full_row 413 unchanged;
+  projected_row 1,054 -> 1,038 (`tracked` inline); emit 15,760 -> 12,846 (`index_row`, `ios_location` out of it).
+  Pair (dist; base 659f70827d from the dist cache, new = it + a360-43 + a360-43b; B/N/N/B, lane c, M user instructions
+  a run, 3 runs a cell):
+  | cell | B | N | N | B |
+  |---|---:|---:|---:|---:|
+  | count over the ordered IOS | 2,998.3 | 1,501.3 | 1,498.8 | 2,998.3 |
+  | sum(id) over it | 2,977.0 | 1,073.6 | 1,073.6 | 2,977.0 |
+  | Seq Scan count (control) | 1,547.0 | 1,525.6 | 1,523.0 | 1,547.0 |
+  | Seq Scan sum (control) | 1,001.3 | 979.3 | 979.3 | 1,001.3 |
+
+  The controls are faster, not level: `sizing::tracked` (`projected_row` asks it for every row a sequential scan
+  makes) had been inlined there, or not, as scan.rs's size went: +0.19% on the sum after `next_mode` alone. Its
+  common answer (no table tracked, one load) is inline now (`#[inline(always)]`, the rest `tracked_in`).
 - Left: an index-only scan's rows read by `next` still pay the pgstat counters one row at a time (about 7%) and
   `ROWS_FROM_INDEX_ENTRIES`' atomic add. A count(*) over such a projection evaluates its NULL once a row
   (`ProjectNode`'s `eval_all`, about 16% of that cell). A table the heap model holds (up to 400,000 row versions)
