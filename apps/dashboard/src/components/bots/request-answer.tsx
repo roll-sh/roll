@@ -3,7 +3,7 @@ import { useState, type KeyboardEvent, type ReactNode } from "react";
 import { Markdown } from "@/components/code/markdown";
 import { ApiError } from "@/lib/code-call";
 import { viewerBots, type BotRequest, type RequestAnswer } from "@/lib/bots-api";
-import { approvalOf, wordsAnswer, wordsPlaceholder } from "@/lib/bot-state";
+import { approvalOf, platformWords, wordsAnswer, wordsPlaceholder } from "@/lib/bot-state";
 import { manageOf, manageTitle } from "@/lib/bot-together";
 import { TeammateHead } from "./chat-together";
 import { errorText } from "@/lib/error-text";
@@ -138,6 +138,15 @@ export function RequestWords({ request: r, handle, owner, size = "card" }: { req
           <p className="mt-1 text-[12px] text-subtle">Nothing changes unless you approve.</p>
         </div>
       </div>
+    );
+  // A call on roll's platform: what it makes or changes, by name, then what it sends.
+  if (r.platform)
+    return (
+      <>
+        <p className={`${head} font-medium text-pretty wrap-anywhere text-fg`}>{platformWords(r.platform)}</p>
+        <p className="mt-0.5 text-[12px] text-subtle">@{handle} asks</p>
+        {r.body && <Markdown source={r.body} className="mt-1 text-[13px] text-muted" />}
+      </>
     );
   const a = approvalOf(r);
   if (!a)

@@ -94,6 +94,17 @@ describe("a bot's one chat", () => {
     expect(bots.say).not.toHaveBeenCalled();
   });
 
+  it("names what a platform card makes, its project and environment", async () => {
+    const r = request({
+      session: "bss_c", turn: "btn_43", kind: "approval", title: "@rev asks to: write redis (POST /v1/redis/databases)", body: "write redis (POST /v1/redis/databases)",
+      options: [{ id: "approve", label: "Approve", primary: true }, { id: "decline", label: "Decline", primary: false }],
+      platform: { approval: "apr_1", tool: "redis_create_database", product: "redis", action: "write", resource: "new in prj_shop", outside: false, creates: true, name: "cache", project: "Shop", environment: "production" },
+    });
+    bots.chat.mockResolvedValue({ ...chat(), requests: [r] });
+    show(true);
+    expect(await screen.findByText("Create Redis cache in project Shop · production")).toBeInTheDocument();
+  });
+
   it("reads as one conversation, with a quiet line where the person started fresh", async () => {
     show();
     const items = await screen.findAllByRole("listitem");

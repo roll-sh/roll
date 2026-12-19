@@ -504,6 +504,13 @@ export interface PlatformAsk {
   resource: string | null;
   /** The turn holds outside text (the flow guard asked, or it read an outsider's words): the card says so, since its words may be a stranger's. */
   outside: boolean;
+  /** The call makes something (its route is a create). */
+  creates?: boolean;
+  /** What it makes: the request's name, at most 64 characters; never a field that holds a value. */
+  name?: string | null;
+  /** The project it goes in, by name. */
+  project?: string | null;
+  environment?: string | null;
 }
 export type RequestKind = "question" | "approval" | "plan" | "approve_run" | "access" | "credential" | "review_ready" | "blocked";
 /**

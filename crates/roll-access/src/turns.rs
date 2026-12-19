@@ -31,6 +31,37 @@ pub fn is_turn(created_by: &str) -> bool {
 /// Reading goes on.
 pub const FLOW_ACTS: crate::Actions = crate::Actions::of(&[Action::Write, Action::Deploy, Action::Admin, Action::Delete]);
 
+/// What a bot's approval card names (docs/code/bots.md §5.14), from what the gate already resolved:
+/// whether the route makes something (its catalogue row's target), the new thing's name (the body's
+/// `name`), the project it goes in and the environment. Never a credential: no field the route's
+/// row hides or that names a secret, and no name that holds one of roll's secrets.
+#[derive(Clone, Debug, Default, PartialEq, Eq, serde::Serialize)]
+pub struct Named {
+    pub creates: bool,
+    pub name: Option<String>,
+    pub project: Option<String>,
+    pub environment: Option<String>,
+}
+
+pub fn named(a: &store::Approval) -> Named {
+    let environment = a.environment.clone();
+    let Some(row) = crate::catalog::find(&a.method, &a.route, &a.path).map(|f| f.row) else { return Named { environment, ..Default::default() } };
+    if !matches!(row.target, crate::catalog::Tgt::Create { .. }) {
+        return Named { environment, ..Default::default() };
+    }
+    let project = a.resource.as_deref().and_then(|r| r.strip_prefix(crate::evaluate::NEW_IN)).map(str::to_string);
+    let name = Some(&a.args)
+        .filter(|_| !row.redacts_body.contains(&"name") && !crate::redact::secret_name("name", row.product))
+        .and_then(|b| b.get("name")?.as_str())
+        .map(str::trim)
+        .filter(|n| !n.is_empty() && !n.starts_with("[redacted") && crate::find_secrets(n).is_empty())
+        .map(|n| n.chars().take(MAX_NAME).collect());
+    Named { creates: true, name, project, environment }
+}
+
+/// The most characters of a name [`named`] keeps (the card cuts it further).
+const MAX_NAME: usize = 200;
+
 /// Routes a turn's grant asks its person about whatever its rules allow: making an org is a new
 /// owner and new billing, a person's own act.
 pub const ASKS: &[(&str, &str)] = &[("POST", "/v1/orgs")];
@@ -299,5 +330,26 @@ mod tests {
         // Not a turn's: left alone.
         let (other, _) = s.create(&new, roll_auth::GrantKind::Token, "operator", None, None).unwrap();
         assert!(!s.retire_turn(&other.id).unwrap());
+    }
+    #[test]
+    fn a_create_card_names_the_thing_never_a_credential() {
+        let a = store::Approval {
+            method: "POST".into(),
+            route: "/v1/redis/databases".into(),
+            path: "/v1/redis/databases".into(),
+            resource: Some("new in prj_shop".into()),
+            environment: Some("production".into()),
+            args: serde_json::json!({ "name": "cache", "password": "[redacted]", "url": "redis://:hunter2@h" }),
+            ..Default::default()
+        };
+        let n = named(&crate::outward(a.clone()));
+        assert_eq!(n, Named { creates: true, name: Some("cache".into()), project: Some("prj_shop".into()), environment: Some("production".into()) });
+        assert!(!serde_json::to_string(&n).unwrap().contains("hunter2"));
+        // A name that is one of roll's secrets is no name.
+        let leaked = store::Approval { args: serde_json::json!({ "name": format!("rlt_{}", "a".repeat(40)) }), ..a.clone() };
+        assert_eq!(named(&leaked).name, None);
+        // A change to something that exists names no new thing.
+        let write = store::Approval { method: "POST".into(), route: "/v1/redis/databases/{id}/command".into(), path: "/v1/redis/databases/rds_1/command".into(), resource: Some("rds_1".into()), args: serde_json::json!({ "name": "x", "command": "SET a b" }), ..a };
+        assert_eq!(named(&write), Named { environment: Some("production".into()), ..Default::default() });
     }
 }
