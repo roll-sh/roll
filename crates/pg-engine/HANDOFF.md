@@ -31724,6 +31724,21 @@ parallel_scan `an_index_runs_rows_are_taken_again`, GROUP BY id over 100,000 row
 (`partial::spans_noted`, the session thread's), the seq scan's rows. Mutant: no rest fails it (100,000 noted). Review:
 agent 362 (partial.rs).
 
+## The planner reads a column's end once a clause (agent 352)
+
+Correctness, off the hot path; no cells. cand/a352-43. 18.6 counted 1-2 more `idx_scan` / `idx_tup_read` than roll on a
+bpchar range (HANDOFF "bpchar ranges bound an index of trimmed keys …", Left): `c BETWEEN 'ab' AND 'ab!'` 3 / 6 against
+2 / 5. Both clauses' bounds fall in the histogram's first bucket, so each reads the column's least end. 18.6 keeps a
+clause's selectivity with the clause (`RestrictInfo::norm_selec`), not a column's end, so it reads the end once a
+clause; roll's `Planner::ends` was keyed by the column. It is keyed by the clause now: `plan::EndKey` (table, column,
+end, the clause's constant and operator), which `costs::Est::endpoint` passes as the clause's name, made only when an
+end is read. A clause estimated again still reads nothing. Golden `a352_bpchar_ranges` (18.6) has the counts; the whole
+suite unchanged. Mutant: the key without the clause fails it. Left: an expression index's ends (`t::char(8) BETWEEN …`:
+18.6 2 / 113, roll 1 / 112): `Planner::endpoint` reads no end for an expression, 18.6's get_actual_variable_range does
+for an index whose first key is that expression. Limits (agent 361): two identical bounds are two clauses in 18.6 (two
+reads) and one key here; and 18.6 reads again for a clause estimated under an outer join's type (`outer_selec`), which a
+column-against-constant inequality isn't in practice. Review: agent 361 (costs.rs, paths.rs, plan.rs).
+
 ## A LOCK waiting behind CREATE INDEX CONCURRENTLY holds a snapshot (agent 352)
 
 A correctness item off the hot path (a lock wait); no cells. cand/a352-38. In 18.6, a LOCK with no snapshot holds the
