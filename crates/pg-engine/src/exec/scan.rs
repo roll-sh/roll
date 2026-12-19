@@ -627,6 +627,49 @@ fn bind_running(b: &IndexBounds, ctx: &ExecCtx) -> Result<(IndexBounds, Vec<(Exp
     Ok((out, done))
 }
 
+/// The STABLE calls among index `ix`'s keys `b` and its conditions `quals` (a GiST or SP-GiST
+/// operator's, not a range's) run once each as the scan binds them (`ExecCtx::bind_call`): its
+/// range and its conditions on each row read their values, not the calls again. A hash index's scan re-checks each of its rows with the condition as written,
+/// as PostgreSQL's (hashgettuple's recheck evaluates indexqualorig), running the call again on
+/// each (`rechecks_every_row`).
+fn bind_key_calls(ix: &Index, b: &IndexBounds, quals: &[crate::sql::plan::IndexQual], ctx: &ExecCtx) -> Result<()> {
+    if rechecks_every_row(ix) {
+        return Ok(());
+    }
+    let mut calls: Vec<crate::sql::expr::Subquery> = Vec::new();
+    let keys = b.eq.iter().chain(b.any.iter()).chain(b.lower.iter().map(|(e, _)| e)).chain(b.upper.iter().map(|(e, _)| e));
+    for e in keys.chain(quals.iter().map(|q| &q.expr)) {
+        e.walk(&mut |x| {
+            if let Expr::Subquery(s) = x
+                && s.func == Some('s')
+                && !calls.iter().any(|c| c.id == s.id)
+            {
+                calls.push((**s).clone());
+            }
+        });
+    }
+    for s in calls {
+        ctx.bind_call(&s)?;
+    }
+    Ok(())
+}
+
+/// An index scan's conditions (`Access::Index`'s quals; none for another access).
+fn index_quals(s: &ScanPlan) -> &[crate::sql::plan::IndexQual] {
+    match &s.access {
+        Access::Index { quals, .. } => quals,
+        _ => &[],
+    }
+}
+
+/// Whether PostgreSQL re-checks every row index `ix`'s scan returns with its conditions as
+/// written: a hash index's (its hash codes collide). (A lossy GiST operator's candidates are
+/// re-checked so too, which roll's scan doesn't model: it checks its own candidates, with the
+/// bound value.)
+fn rechecks_every_row(ix: &Index) -> bool {
+    ix.method == "hash"
+}
+
 /// `e` with each of `keys` (`bind_running`'s) in place as its value.
 fn with_values(e: &Expr, keys: &[(Expr, Expr)]) -> Expr {
     e.clone().rewrite(&mut |x| match keys.iter().find(|(k, _)| k.same_as(&x)) {
@@ -683,7 +726,13 @@ fn open_ranges(s: &ScanPlan, ctx: &ExecCtx) -> Result<Vec<(Vec<u8>, Vec<u8>)>> {
             }
         }
         _ => match &s.index {
-            Some((ix, b)) => ranges(&s.table, ix, b, ctx)?,
+            Some((ix, b)) => {
+                // (A btree or hash scan's keys are bound as it begins: `deferred_keys`.)
+                if !matches!(ix.method.as_str(), "btree" | "hash") {
+                    bind_key_calls(ix, b, index_quals(s), ctx)?;
+                }
+                ranges(&s.table, ix, b, ctx)?
+            }
             None => {
                 let p = index_prefix(s.table.oid, 0);
                 vec![(p.clone(), prefix_end(&p))]
@@ -2181,15 +2230,23 @@ fn bitmap_keys(t: &Arc<Table>, q: &BitmapQual, cols: Option<&[bool]>, kept: &mut
             ..
         } => {
             // (Keys that run something: run once as the index scan begins, the rows checked with
-            // their values, `bind_running`.)
+            // their values, `bind_running`; a hash index's rows with the condition as written,
+            // which runs the key again, as PostgreSQL's Recheck Cond does: `rechecks_every_row`.)
+            // (A GiST or SP-GiST operator's condition, not a range key: its STABLE call bound,
+            // `bind_key_calls`.)
+            bind_key_calls(index, bounds, quals, ctx)?;
             let (bound, bound_quals);
             let (bounds, quals) = if bounds_run(bounds) {
                 let (b, keys) = bind_running(bounds, ctx)?;
                 bound = b;
-                bound_quals = quals
-                    .iter()
-                    .map(|q| crate::sql::plan::IndexQual { expr: with_values(&q.expr, &keys), orig: with_values(&q.orig, &keys), ..q.clone() })
-                    .collect::<Vec<_>>();
+                bound_quals = if !rechecks_every_row(index) {
+                    quals
+                        .iter()
+                        .map(|q| crate::sql::plan::IndexQual { expr: with_values(&q.expr, &keys), orig: with_values(&q.orig, &keys), ..q.clone() })
+                        .collect::<Vec<_>>()
+                } else {
+                    quals.to_vec()
+                };
                 (&bound, &bound_quals[..])
             } else {
                 (&**bounds, &quals[..])
@@ -4367,6 +4424,7 @@ impl ScanNode {
     fn bind_keys(&mut self, ctx: &ExecCtx) -> Result<(Vec<(Vec<u8>, Vec<u8>)>, Begin)> {
         let s: &ScanPlan = &self.plan;
         let Some((ix, b)) = &s.index else { return Err(crate::error::internal("a scan bound without its index")) };
+        bind_key_calls(ix, b, index_quals(s), ctx)?;
         let r = ranges(&s.table, ix, b, ctx)?;
         let bound = bind_scan(s, r, false, s.reverse, None, ctx)?;
         self.kills = bound.kills;
@@ -4400,6 +4458,9 @@ impl ScanNode {
         let taken = match std::mem::replace(&mut self.phase, Phase::Begun(Vec::new())) {
             Phase::Bound { ranges, .. } | Phase::Begun(ranges) => ranges,
         };
+        if bounds_run(b) {
+            bind_key_calls(ix, b, index_quals(s), ctx)?;
+        }
         let r = ranges_again(&s.table, ix, b, taken, ctx)?;
         // (The entries the last scan passed are marked as it goes; its marker starts over.)
         let last = self.kills.take();

@@ -623,6 +623,9 @@ pub struct ExecCtx<'a> {
     /// (`dml::quad_insert_check`): PostgreSQL never joins a split root again, so their later
     /// insertions only check the point.
     pub spgist_split: RefCell<Vec<u32>>,
+    /// STABLE calls a scan's run-time keys ran as it bound them (`bind_call`), by subquery id:
+    /// the value its conditions are checked with on each row until it binds again.
+    bound_calls: RefCell<HashMap<usize, (Vec<Value>, Rc<Vec<Row>>)>>,
     /// A statement only being prepared (PostgreSQL analyzes it, plans nothing): the planner's
     /// calls for its estimates aren't run (`defer_estimates`), and whether one was asked for.
     est_defer: std::cell::Cell<(bool, bool)>,
@@ -1261,6 +1264,7 @@ impl<'a> ExecCtx<'a> {
             case_vals: RefCell::new(Vec::new()),
             subq_cache: RefCell::new(HashMap::default()),
             spgist_split: RefCell::new(Vec::new()),
+            bound_calls: RefCell::new(HashMap::default()),
             est_error: RefCell::new(None),
             est_defer: std::cell::Cell::new((false, false)),
             enclosing_cache: RefCell::new(HashMap::default()),
@@ -1400,6 +1404,7 @@ impl<'a> ExecCtx<'a> {
             case_vals: RefCell::new(Vec::new()),
             subq_cache: RefCell::new(HashMap::default()),
             spgist_split: RefCell::new(Vec::new()),
+            bound_calls: RefCell::new(HashMap::default()),
             est_error: RefCell::new(None),
             est_defer: std::cell::Cell::new((false, false)),
             enclosing_cache: RefCell::new(HashMap::default()),
@@ -1776,6 +1781,17 @@ impl<'a> ExecCtx<'a> {
         row: &[Value],
         limit: Option<usize>,
     ) -> Result<Rc<Vec<Row>>> {
+        // A STABLE call a scan bound as a run-time key (`bind_call`): the value it was run for,
+        // as PostgreSQL's scan key holds it, on each row the scan checks its conditions on.
+        // (Only for the arguments it was run with: the same call evaluated for another outer
+        // row, by the scan before it binds again or by another node, runs.)
+        let bound = if s.func == Some('s') { self.bound_calls.borrow().get(&s.id).cloned() } else { None };
+        if let Some((args, rows)) = bound
+            && args.len() == s.params.len()
+            && s.params.iter().zip(&args).try_fold(true, |same, (p, a)| Ok::<_, Error>(same && eval(p, row, self)? == *a))?
+        {
+            return Ok(rows);
+        }
         // A STABLE function's call with no argument from the row (a call the binder runs as a
         // subquery, `Subquery::func`): run for every row it is evaluated for, as PostgreSQL's
         // FuncExpr is, not once per statement like an uncorrelated sub-select's InitPlan. (A
@@ -1980,6 +1996,18 @@ impl<'a> ExecCtx<'a> {
             self.est_defer.set((true, true));
         }
         on
+    }
+
+    /// A scan's run-time key that is STABLE call `s`, run now as the scan binds its keys
+    /// (ExecIndexEvalRuntimeKeys, at its start and each rescan): its value then stands for it
+    /// wherever the scan evaluates the call again (its range, its conditions checked on each
+    /// row) until it binds again, for the arguments it was run with.
+    pub fn bind_call(&self, s: &Subquery) -> Result<()> {
+        self.bound_calls.borrow_mut().remove(&s.id);
+        let args = s.params.iter().map(|p| eval(p, &[], self)).collect::<Result<Vec<_>>>()?;
+        let rows = self.subquery_rows(s, &[], Some(2))?;
+        self.bound_calls.borrow_mut().insert(s.id, (args, rows));
+        Ok(())
     }
 
     /// The error a user function's call raised while the planner ran it for an estimate

@@ -953,7 +953,11 @@ impl Est<'_> {
         let Expr::Call(d, args, _) = e else {
             return None;
         };
-        if args.len() != 2 {
+        // (addRangeClause takes only the operators scalarltsel, scalarlesel, scalargtsel or
+        // scalargesel estimate: a box's `<=` is areasel's. Asked before a side is estimated,
+        // as clauselist_selectivity asks oprrest first: a user's STABLE call on the other side
+        // of `p <@ f()` isn't run for it, `estimate_call`.)
+        if args.len() != 2 || ineq(d.name).is_none() || crate::sql::func::ineq_rest_unlike_scalar(d.name, d).is_some() {
             return None;
         }
         let (var, c, op) = match (self.var(&args[0]), self.constant(&args[1])) {
@@ -964,11 +968,6 @@ impl Est<'_> {
             },
         };
         let (gt, eq) = ineq(op)?;
-        // (addRangeClause takes only the operators scalarltsel, scalarlesel, scalargtsel or
-        // scalargesel estimate: a box's `<=` is areasel's.)
-        if crate::sql::func::ineq_rest_unlike_scalar(d.name, d).is_some() {
-            return None;
-        }
         let _g = op_coll(d);
         Some((
             var.clone(),
