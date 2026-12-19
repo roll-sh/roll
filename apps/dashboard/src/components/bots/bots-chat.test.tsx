@@ -1,7 +1,7 @@
 import { act, render, renderHook, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import type { BotRow, Chat } from "@/lib/bots-api";
+import type { BotRow, Chat, SessionView } from "@/lib/bots-api";
 import { logOf, request, session, step, T0, turn } from "@/test/bots";
 import { forgetDrafts } from "@/lib/drafts";
 import { applyTeamEvent, chatChanged, putTeamChat, resetTeam, teamRow, useTeam } from "@/lib/bots-team";
@@ -314,7 +314,7 @@ describe("a turn at work", () => {
       step({ id: "st_2", kind: "said", arg: "Let me look.", status: "done", started_at: T0 + 2, ended_at: T0 + 2 }),
       step({ id: "st_3", kind: "roll", arg: "list_repos", status: "running", started_at: T0 + 3 }),
     ];
-    const at = (as_of: number, t: typeof running, s: typeof steps) => ({ ...chat(), id: "bss_c", fresh: [], as_of, turns: [t], logs: [logOf(s)] }) as unknown as Chat;
+    const at = (as_of: number, t: typeof running, s: typeof steps) => ({ ...chat(), id: "bss_c", fresh: [], as_of, turns: [t], logs: [logOf(s)] }) as unknown as Chat & SessionView;
     bots.chat.mockImplementation(async () => at(1000, running, steps.slice(0, 2)));
     const { container } = show();
     const log = await screen.findByRole("list", { name: "What it's doing" });
