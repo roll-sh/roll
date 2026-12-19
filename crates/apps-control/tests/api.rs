@@ -2432,6 +2432,9 @@ async fn variables_are_sealed_masked_and_revealed_only_on_their_route() {
             (resp.status(), serde_json::from_slice::<Value>(&resp.into_body().collect().await.unwrap().to_bytes()).unwrap_or_default())
         }
     };
+    // A database production uses, linked: staging (no data of its own) copies into it.
+    let (st, l) = call(&w.api, "PUT", &format!("/v1/apps/services/{id}/links/postgres/main"), Some(json!({}))).await;
+    assert!(st.is_success(), "{st} {l}");
     for (method, uri, body) in [
         ("PATCH", format!("/v1/apps/services/{id}"), json!({ "run": { "start": "env" } })),
         ("POST", format!("{prod}/promote"), json!({ "from": "staging" })),
@@ -2449,8 +2452,8 @@ async fn variables_are_sealed_masked_and_revealed_only_on_their_route() {
         // a move onto another, its runtime config, a link that sets its variables.
         ("POST", format!("{prod}/data/copy"), json!({ "from_secret_ref": "roll://staging/X" })),
         ("POST", format!("{prod}/data/copy/job_x/cutover"), json!({})),
-        // Review 34: staging has no data of its own, so its copy's target is production's
-        // database too.
+        // Review 34: staging has no data of its own, so its copy's target is the linked database
+        // production uses (review 35: `Store::env_protected`, the one predicate).
         ("POST", format!("{envs}/staging/data/copy"), json!({ "from_var": "X" })),
         ("POST", format!("{envs}/staging/data/copy/job_x/cutover"), json!({})),
         ("PUT", prod.clone(), json!({ "config": { "payments_api": "https://x.example" } })),
@@ -13167,7 +13170,12 @@ async fn a_private_git_url_fetches_with_its_login() {
             Ok(true)
         }
     }
-    let w = world_full(|_| {}, false, |d| d.secrets = Arc::new(Tokens)).await;
+    let w = world_full(|c| c.web_url = Some("https://roll.test".into()), false, |d| d.secrets = Arc::new(Tokens)).await;
+    // roll code's own repository by its Git URL is refused: source.repo is the way (review 35,
+    // finding 2: it deploys a roll repo past roll's checks and the flow guard's `deploys_publicly`).
+    let (st, v) = call(&w.api, "POST", "/v1/apps/services", Some(json!({ "project": w.project, "name": "own", "source": {"kind": "git", "url": "https://ROLL.test/acme/private.git"}, "git_login": {"username": "u", "password": "p"} }))).await;
+    assert_eq!(st, StatusCode::BAD_REQUEST, "{v}");
+    assert!(v["error"].as_str().unwrap_or_default().contains("use source.repo"), "{v}");
     let git = Arc::new(GitHost::default());
     *git.login.lock() = Some(("deploy".into(), "glpat-sekret-token".into()));
     let pkg = ("package.json", r#"{"name":"site","scripts":{"start":"node server.js"}}"#);

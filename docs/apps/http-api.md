@@ -412,7 +412,7 @@ type Source =
   | { kind: "repo"; repo: string /* owner/name in roll code (GitHub repos are mirrored there) */; root?: string }
   | { kind: "image"; image: string /* docker.io/library/nginx:1.27 */ }
   | { kind: "upload"; function?: true } /* `roll up`: each deploy carries its tree, kept only until its build ends. function: a function from the dashboard (README "Functions from the dashboard"): built by the "functions" builder (400 otherwise), each upload at most 20 UTF-8 files of 256 KiB with index.ts or index.js at its root (400 otherwise; never an image, uploaded or named in a deploy's `image`); with `run.type: "cron"` each run calls its handler once (`GET /`, `ROLL_FUNCTION_ONCE=1`) and ends, a 4xx or 5xx failing it */
-  | { kind: "git"; url: string /* a public repository: https://, no credentials, a public address (400 otherwise) */; root?: string } /* each deploy fetches its branch's head shallowly; a new commit deploys within five minutes */;
+  | { kind: "git"; url: string /* a public repository: https://, no credentials, a public address, not a repository on roll code here (use `repo`: 400 otherwise) */; root?: string } /* each deploy fetches its branch's head shallowly; a new commit deploys within five minutes */;
 
 type Build = {
   /** auto: detect (a Dockerfile wins); dockerfile: use `dockerfile`; buildpacks: Cloud Native
