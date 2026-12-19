@@ -101,15 +101,12 @@ pub fn app_path(by_host: &std::collections::BTreeMap<String, String>, default: O
 }
 
 /// An absolute URL's host, lowercase, without its port (`https://B.example:8443/x` is
-/// `b.example`). None: not an absolute http(s) URL whose host is a plain host name, or one with a
-/// user or a `\` before its path, which a browser and this would read as different hosts
+/// `b.example`). None: not an absolute http(s) URL whose host is a plain host name. A user or a
+/// `\` before the path is refused with the rest, since a browser reads a host there differently
 /// (`https://evil.example\@accounts.google.com` is `evil.example` to a browser).
 fn url_host(url: &str) -> Option<String> {
     let rest = url.strip_prefix("https://").or_else(|| url.strip_prefix("http://"))?;
     let authority = rest.split(['/', '?', '#']).next()?;
-    if authority.contains(['@', '\\']) {
-        return None;
-    }
     let host = authority.rsplit_once(':').filter(|(_, p)| p.bytes().all(|b| b.is_ascii_digit())).map_or(authority, |(h, _)| h).to_ascii_lowercase();
     check_host(&host).is_ok().then_some(host)
 }
