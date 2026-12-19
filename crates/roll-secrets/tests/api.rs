@@ -11746,14 +11746,6 @@ async fn a_held_approval_ends_after_14_days_can_be_withdrawn_and_counts_as_its_a
     assert_eq!((s, v["code"].as_str()), (StatusCode::FORBIDDEN, Some("author_lasting_approval_required")), "{v}");
     close(id.clone()).await;
 
-    // Approved by cat, who has left the project since: stale, never spent on her word.
-    let (approval, id) = held("cat").await;
-    assert_eq!(api.call(Method::DELETE, &format!("/v1/workspace/projects/{}/members/usr_cat", api.project), None).await.0, StatusCode::NO_CONTENT);
-    let (s, v) = apply(id.clone()).await;
-    assert!(s == StatusCode::CONFLICT && v["error"].as_str().unwrap().contains(&approval), "{s} {v}");
-    let (_, r) = api.as_member("ada", Method::GET, &format!("/environments/staging/requests/{id}"), None).await;
-    assert_eq!(r["state"].as_str(), Some("stale"), "{r}");
-
     // A rejected request reopened holds nothing: its author asks again.
     let (approval, id) = held("bob").await;
     let (s, r) = api.as_member("bob", Method::POST, &format!("/environments/staging/requests/{id}/review"), Some(json!({ "verdict": "reject" }))).await;
@@ -11763,6 +11755,17 @@ async fn a_held_approval_ends_after_14_days_can_be_withdrawn_and_counts_as_its_a
     let a = approval.clone();
     let holder: Option<String> = api.db.read(move |c| c.query_row("SELECT held_by FROM reveal_requests WHERE id = ?", [&a], |r| r.get(0))).unwrap();
     assert_eq!(holder, None, "let go when it was reopened");
+    close(id.clone()).await;
+    let (s, v) = api.as_member("bob", Method::POST, &format!("{requests}/{approval}/withdraw"), None).await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+
+    // Approved by cat, who has left the project since: stale, never spent on her word.
+    let (approval, id) = held("cat").await;
+    assert_eq!(api.call(Method::DELETE, &format!("/v1/workspace/projects/{}/members/usr_cat", api.project), None).await.0, StatusCode::NO_CONTENT);
+    let (s, v) = apply(id.clone()).await;
+    assert!(s == StatusCode::CONFLICT && v["error"].as_str().unwrap().contains(&approval), "{s} {v}");
+    let (_, r) = api.as_member("ada", Method::GET, &format!("/environments/staging/requests/{id}"), None).await;
+    assert_eq!(r["state"].as_str(), Some("stale"), "{r}");
 }
 
 /// A change request that moves a key referencing production (whose reveals wait) into a new folder

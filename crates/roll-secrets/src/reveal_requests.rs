@@ -1200,7 +1200,8 @@ impl Secrets {
     pub(crate) fn held_approvers_gone(&self, project: &str, request: &str) -> Result<Vec<(String, String)>> {
         let rows: Vec<(String, String, String, Option<String>)> = self.db.read(|c| {
             c.query(
-                &format!("SELECT r.id, e.slug, r.path, r.decided_by FROM reveal_requests r JOIN environments e ON e.id = r.env_id WHERE r.project_id = ? AND r.held_by = ? AND r.state = 'approved' AND {HELD}"),
+                &format!("SELECT reveal_requests.id, e.slug, reveal_requests.path, reveal_requests.decided_by FROM reveal_requests JOIN environments e ON e.id = reveal_requests.env_id
+                  WHERE reveal_requests.project_id = ? AND reveal_requests.held_by = ? AND reveal_requests.state = 'approved' AND {HELD}"),
                 [project, request],
                 |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
             )
