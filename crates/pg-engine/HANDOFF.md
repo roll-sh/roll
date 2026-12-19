@@ -45201,6 +45201,10 @@ its caller's ancestors: inside a marked measurement it does not wait for the ful
 (a batch train it still waits for). tools/test-full.py has the case (the old script fails it:
 "the wrapper's lane.sh waited for the suite's head"). Broken by hand that night: the two marks
 moved out of ~/.cache/pg-engine-measure, no process touched.
+A head held by a marked measurement for 30 minutes (TRAIN_WAIT_LONG) now says so
+(cand/a363-23): a line in the head's measure-waits.log, again every 10 minutes, with each
+marked process, how long ago it was marked and its command, and the same line in
+~/.cache/pg-engine-train/full/held while the wait lasts.
 
 **dist binaries, built once** (cand/a363-20). A measured pair is two dist builds, about 50
 minutes each of fat LTO, and the base arm is one of a few commits (origin's head, a landed

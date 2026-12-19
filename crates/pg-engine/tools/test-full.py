@@ -482,6 +482,21 @@ def check(script):
     assert other.poll() is None and head.poll() is None, 'a measurement of its own started while the suite ran a head'
     head.kill(); head.wait()
     expect(other.wait(timeout=10), 0, 'train-wait.sh --measure after the head')
+    # A head held long by a marked measurement: a line says so, with the process, and
+    # full/held has it while the wait lasts.
+    long_env = dict(lane_env, PG_ENGINE_MEASURE_DIR=str(s.root / 'measure-long'), TRAIN_WAIT_LONG='1')
+    (s.root / 'measure-long').mkdir()
+    meas = subprocess.Popen(['sleep', '3'])
+    (s.root / 'measure-long' / f'running.{meas.pid}').write_text(f"{meas.pid} {open(f'/proc/{meas.pid}/stat').read().rsplit(') ', 1)[1].split()[19]}\n")
+    suite = subprocess.Popen(['sh', str(tools / 'train-wait.sh'), '--measuring'], env=long_env, stdout=subprocess.PIPE, text=True)
+    held = s.bt / 'full/held'
+    deadline = time.time() + 10
+    while not held.exists() and time.time() < deadline:
+        time.sleep(0.05)
+    assert meas.poll() is None and f'pid {meas.pid}' in held.read_text() and 'sleep 3' in held.read_text(), f'full/held while the suite waits: {held.read_text() if held.exists() else None!r}'
+    out, _ = suite.communicate(timeout=20)
+    meas.wait()
+    assert 'the full suite has waited' in out and not held.exists(), f'the line, and full/held gone after the wait: {out!r}'
     s.close()
 
 

@@ -28,7 +28,14 @@
 #                                     crash and power stages, and the second call waited for the
 #                                     head (2026-12-19: head ded6d24d73 and two measurements stood
 #                                     so for 68 minutes). It still waits for a batch train.
-#   tools/train-wait.sh --measuring   (the full suite's) return once no marked measurement runs
+#   tools/train-wait.sh --measuring   (the full suite's) return once no marked measurement runs.
+#                                     After TRAIN_WAIT_LONG seconds of it (default 1800), and
+#                                     every 10 minutes from then on, a line says so, with each
+#                                     marked process, how long it has been marked and its
+#                                     command; the same line is in <full>/held (beside
+#                                     $TRAIN_WAIT_FULL) until the wait ends, for whoever
+#                                     watches the suite: a head held that long is a
+#                                     measurement that hangs, or one waiting for the suite.
 #   tools/train-wait.sh --waiters     exit 0 while a measurement waits
 # Marks: one file per process in $PG_ENGINE_MEASURE_DIR (default ~/.cache/pg-engine-measure),
 # "<pid> <start time>": a dead process's mark counts for nothing. The full suite is running
@@ -54,11 +61,25 @@ full_running() { o=$(cat "${TRAIN_WAIT_FULL:-$HOME/.cache/pg-engine-train/full/r
 case ${1:-} in
   --waiters) marked waiting; exit ;;
   --measuring)
-    n=0
+    n=0 t0=$(date +%s) said=0
+    HELD=$(dirname "${TRAIN_WAIT_FULL:-$HOME/.cache/pg-engine-train/full/running}")/held
     while marked running; do
       [ $((n % 15)) = 0 ] && echo "train-wait: a measurement is running ($MD): waiting"
+      w=$(( $(date +%s) - t0 ))
+      if [ "$w" -ge "${TRAIN_WAIT_LONG:-1800}" ] && { [ "$said" = 0 ] || [ $((w - said)) -ge 600 ]; }; then
+        said=$w
+        who=
+        for f in "$MD"/running.*; do
+          [ -f "$f" ] || continue
+          p=$(cut -d' ' -f1 "$f" 2>/dev/null)
+          who="$who pid $p, marked $(( ($(date +%s) - $(stat -c %Y "$f" 2>/dev/null || date +%s)) / 60 )) min ago: $(tr '\0' ' ' <"/proc/$p/cmdline" 2>/dev/null | cut -c1-120);"
+        done
+        l="train-wait: the full suite has waited $((w / 60)) min for a marked measurement to end ($(date '+%H:%M')):$who"
+        echo "$l"; echo "$l" >"$HELD" 2>/dev/null
+      fi
       n=$((n + 1)); sleep "${TRAIN_WAIT_SECONDS:-20}"
     done
+    [ "$said" = 0 ] || rm -f "$HELD"
     exit 0 ;;
   --measure)
     mkdir -p "$MD"
