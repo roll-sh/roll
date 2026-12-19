@@ -4510,7 +4510,7 @@ impl Ddl<'_, '_> {
     /// Insert rows into a table with no indexes (fresh CTAS / matview storage); `logged`:
     /// into the change stream too (CREATE TABLE AS).
     pub(super) fn write_new_rows(&self, t: &Table, rows: Vec<Row>, logged: bool) -> Result<()> {
-        self.write_rows_as(t, rows, logged, None, true).map(|_| ())
+        self.put_rows(t, rows, logged, None, true, None)
     }
 
     /// `write_new_rows`, each row with its xmin of `xmins` (CLUSTER's copy keeps the old
@@ -4519,9 +4519,19 @@ impl Ddl<'_, '_> {
     /// returns, nor the transaction's buffer for them after: they go in through the sink
     /// (`with_bulk_sink`), under keys never used before (new row ids).
     pub(super) fn write_rows_as(&self, t: &Table, rows: Vec<Row>, logged: bool, xmins: Option<&[u64]>, bulk: bool) -> Result<Vec<Vec<u8>>> {
+        let mut keys = Vec::with_capacity(rows.len());
+        self.put_rows(t, rows, logged, xmins, bulk, Some(&mut keys))?;
+        Ok(keys)
+    }
+
+    /// `write_rows_as`, the keys written pushed onto `keys` where asked for (CREATE TABLE AS's
+    /// and a materialized view's rows don't: no key copied a row). Their row ids taken at once
+    /// (`nextval_by_one_n`: those logged ahead under one lock).
+    fn put_rows(&self, t: &Table, rows: Vec<Row>, logged: bool, xmins: Option<&[u64]>, bulk: bool, mut keys: Option<&mut Vec<Vec<u8>>>) -> Result<()> {
+        let mut ids = Vec::with_capacity(rows.len());
+        self.ctx.sess.db.nextval_by_one_n(t.oid, rows.len(), || rowid_sequence(t), &mut ids)?;
         let mut written = Vec::with_capacity(rows.len());
-        for r in rows {
-            let id = self.ctx.sess.db.nextval_by_one(t.oid, || rowid_sequence(t))?;
+        for (r, id) in rows.into_iter().zip(ids) {
             written.push((data_key(t, &r, Some(id)), r));
         }
         crate::exec::pgstat::count_insert(self.ctx, t.oid, written.len() as i64);
@@ -4531,10 +4541,11 @@ impl Ddl<'_, '_> {
         let frozen = self.cat.views.get(&t.oid).is_some_and(|v| v.materialized);
         let tids = crate::exec::sizing::loaded(t, &written, frozen, self.ctx);
         let xid = self.ctx.txn.borrow_mut().cur_xid();
-        let mut keys = Vec::with_capacity(written.len());
-        let put = |keys: &mut Vec<Vec<u8>>, sink: bool| -> Result<()> {
+        let put = |sink: bool| -> Result<()> {
             for (i, (k, r)) in written.into_iter().enumerate() {
-                keys.push(k.clone());
+                if let Some(keys) = keys.as_deref_mut() {
+                    keys.push(k.clone());
+                }
                 let xid = xmins.and_then(|x| x.get(i).copied()).unwrap_or(xid);
                 let tid = tids.get(i).copied();
                 let mut txn = self.ctx.txn.borrow_mut();
@@ -4552,8 +4563,7 @@ impl Ddl<'_, '_> {
             }
             Ok(())
         };
-        with_bulk_sink(self.ctx, bulk, |sink| put(&mut keys, sink))?;
-        Ok(keys)
+        with_bulk_sink(self.ctx, bulk, put)
     }
 
     // ── ALTER TABLE ──
