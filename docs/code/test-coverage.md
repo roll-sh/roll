@@ -81,6 +81,11 @@ thing but not do it, 404 one who can't see it (docs/code/http-api.md).
 | `PUT /v1/code/repos/{owner}/{repo}/watch` | 200, 400, 403 `not_a_person`, 404 | `bots.rs::watching_a_repo_reaches_the_inbox`, `routes.rs::bad_tokens_are_401_on_every_route` |
 | `DELETE /v1/code/repos/{owner}/{repo}/watch` | 200, 403, 404 | `bots.rs::watching_a_repo_reaches_the_inbox`, `routes.rs::bad_tokens_are_401_on_every_route` |
 | `GET /v1/code/repos/{owner}/{repo}/releases/tags/{*tag}` | 200, 404 | `contract.rs::releases_tag_publish_and_stay_tagged`, `contract.rs::release_notes_list_what_landed_since_the_last_release` (`previous`) |
+| `GET /v1/code/repos/{owner}/{repo}/milestones` | 200, 400, 401, 404 | `api.rs::milestones_gather_issues_and_pull_requests`, `routes.rs::every_repo_route_follows_the_auth_matrix`, `routes.rs::bad_tokens_are_401_on_every_route` |
+| `POST /v1/code/repos/{owner}/{repo}/milestones` | 201, 400, 401, 403, 404, 409, 422 | `api.rs::milestones_gather_issues_and_pull_requests`, `routes.rs::every_repo_route_follows_the_auth_matrix`, `routes.rs::bad_tokens_are_401_on_every_route` |
+| `GET /v1/code/repos/{owner}/{repo}/milestones/{number}` | 200, 401, 404 | `api.rs::milestones_gather_issues_and_pull_requests`, `routes.rs::bad_tokens_are_401_on_every_route` |
+| `PATCH /v1/code/repos/{owner}/{repo}/milestones/{number}` | 200, 400, 401, 403, 404, 409 | `api.rs::milestones_gather_issues_and_pull_requests`, `routes.rs::every_repo_route_follows_the_auth_matrix`, `routes.rs::bad_tokens_are_401_on_every_route` |
+| `DELETE /v1/code/repos/{owner}/{repo}/milestones/{number}` | 204, 401, 403, 404 | `api.rs::milestones_gather_issues_and_pull_requests`, `routes.rs::every_repo_route_follows_the_auth_matrix`, `routes.rs::bad_tokens_are_401_on_every_route` |
 | `PATCH /v1/code/repos/{owner}/{repo}/releases/{id}` | 200, 400, 401, 403, 404 | `contract.rs::releases_tag_publish_and_stay_tagged`, `routes.rs::every_repo_route_follows_the_auth_matrix`, `routes.rs::bad_tokens_are_401_on_every_route` |
 | `DELETE /v1/code/repos/{owner}/{repo}/releases/{id}` | 204, 401, 403, 404 | `contract.rs::releases_tag_publish_and_stay_tagged`, `routes.rs::every_repo_route_follows_the_auth_matrix`, `routes.rs::bad_tokens_are_401_on_every_route` |
 | `POST /v1/code/repos/{owner}/{repo}/releases/{id}/assets` | 201, 400, 401, 403, 404, 409, 413, 422 | `contract.rs::release_assets_upload_download_and_go_with_their_release`, `apps/dashboard/src/components/code/releases.test.tsx` (each file's progress; Cancel stops the rest and keeps what's up), `routes.rs::every_repo_route_follows_the_auth_matrix`, `routes.rs::bad_tokens_are_401_on_every_route` |
@@ -829,6 +834,9 @@ envelope `{event, delivery, webhook, repo{id, full_name, default_branch, visibil
 | `list_releases` | same JSON as `GET /releases`; auth | `mcp.rs::tools_map_onto_their_routes`, `mcp.rs::every_tool_is_authorized_like_its_route` |
 | `create_release` | as `POST /releases`; auth | `mcp.rs::tools_map_onto_their_routes`, `mcp.rs::every_tool_is_authorized_like_its_route` |
 | `update_release` | as `PATCH /releases/{id}` (a draft published); auth | `mcp.rs::tools_map_onto_their_routes`, `mcp.rs::every_tool_is_authorized_like_its_route` |
+| `list_milestones` | same JSON as `GET /milestones`; auth | `mcp.rs::tools_map_onto_their_routes`, `mcp.rs::every_tool_is_authorized_like_its_route` |
+| `create_milestone` | as `POST /milestones`; auth | `mcp.rs::tools_map_onto_their_routes`, `mcp.rs::every_tool_is_authorized_like_its_route` |
+| `update_milestone` | as `PATCH /milestones/{number}`; auth | `mcp.rs::tools_map_onto_their_routes`, `mcp.rs::every_tool_is_authorized_like_its_route` |
 | `generate_release_notes` | as `POST /releases/notes`; auth; outside when a fork's title is quoted | `mcp.rs::tools_map_onto_their_routes`, `mcp.rs::every_tool_is_authorized_like_its_route`, `mcp.rs::every_tool_says_whether_it_holds_an_outsiders_words` |
 | `create_repo` | a new repo, equal to `GET` of it; another owner's or a token-less call is refused as the route refuses it | `mcp.rs::tools_map_onto_their_routes`, `mcp.rs::every_tool_is_authorized_like_its_route` |
 | `request_ai_review` | queued job (mode, full) visible in `GET /ai-jobs`; bad mode, malformed/unknown change; auth | `mcp.rs::tools_map_onto_their_routes`, `mcp.rs::tool_argument_errors`, `mcp.rs::every_tool_is_authorized_like_its_route` |
