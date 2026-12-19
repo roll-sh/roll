@@ -939,8 +939,10 @@ export interface PreviewSettings {
   bypass_issuers?: { issuer: string; audience?: string; subject?: string; claims?: Record<string, string> }[];
   /** Feature flags a reviewer sets for their own view from the page's toolbar. */
   flags?: { name: string; options: string[] }[];
-  /** Where the app takes an OAuth provider's answer on the preview's own host, after roll's stable callback hands it on (unset: `/api/auth/callback/google`). */
+  /** Where the app takes an OAuth provider's answer on the preview's own host, after roll's stable callback hands it on, for a provider `oauth_callback_paths` doesn't name (unset: Auth.js's `/api/auth/callback/<provider>` for a well-known provider, else `/api/auth/callback/google`). */
   oauth_callback_path?: string | null;
+  /** A provider's authorize host (`github.com`) → the app's callback path for it, over `oauth_callback_path` and the well-known defaults; at most 20. Also the hosts besides the well-known ones that `/_roll/oauth/start` sends a page's sign-in to. Replaced whole by a patch. */
+  oauth_callback_paths?: Record<string, string>;
   /** roll's, not a rule: the project's stable OAuth redirect URI to register with the provider (docs/previews.md, "OAuth callbacks"); a trusted preview's services get it as `ROLL_OAUTH_REDIRECT_URI`. Ignored when sent back. */
   oauth_redirect_uri?: string;
   /** Variables for a family of branches: a branch glob → `{name: value}`, over `env`. */

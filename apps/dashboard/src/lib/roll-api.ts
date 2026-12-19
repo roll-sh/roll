@@ -7,6 +7,7 @@ import { withReauth } from "./reauth";
 import { reaching } from "./reach";
 import { noteRefusal } from "./elevation-offer";
 import { noteRevealAsk } from "./reveal-ask";
+import { sawSeq, withMinSeq } from "./secrets-seq";
 
 /** The API as browsers reach it (`VITE_ROLL_API`, built in), and the server's default. */
 export const ROLL_API = import.meta.env?.VITE_ROLL_API ?? "http://127.0.0.1:7070";
@@ -205,7 +206,7 @@ async function answerOnce<T>(method: string, path: string, body?: unknown, heade
       apiUrl(path),
       withSession({
         method,
-        headers: headers ? { ...apiHeaders(body), ...headers } : apiHeaders(body),
+        headers: withMinSeq(path, headers ? { ...apiHeaders(body), ...headers } : apiHeaders(body)),
         body: body === undefined ? undefined : JSON.stringify(body),
         cache: "no-store",
       }),
@@ -213,6 +214,8 @@ async function answerOnce<T>(method: string, path: string, body?: unknown, heade
   } catch (e) {
     throw e instanceof TypeError ? new Unreachable() : e;
   }
+  // A write a read region's reads rest on (a token made, a member added) carries the next beat's.
+  sawSeq(path, res.headers);
   if (!quiet) onApiStatus(res.status);
   const text = await res.text();
   let data = null;

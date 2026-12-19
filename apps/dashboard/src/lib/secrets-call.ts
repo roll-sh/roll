@@ -12,6 +12,7 @@ import { reaching } from "./reach";
 import { noteRevealAsk } from "./reveal-ask";
 import { withReauth } from "./reauth";
 import { apiHeaders, onApiStatus, apiUrl, ROLL_API } from "./roll-api";
+import { sawSeq, withMinSeq } from "./secrets-seq";
 
 /** An answer that isn't 2xx: the API's `error`, its `code` (`approval_required`, `stale`, `conflict`…) and the status. */
 export class SecretsError extends Error {
@@ -62,11 +63,12 @@ export async function send<T>(method: string, path: string, body?: unknown, quie
     apiUrl(path),
     withSession({
       method,
-      headers: apiHeaders(body),
+      headers: withMinSeq(path, apiHeaders(body)),
       body: body === undefined ? undefined : JSON.stringify(body),
       cache: "no-store",
     }),
   ));
+  sawSeq(path, res.headers);
   if (!quiet) onApiStatus(res.status);
   const text = await res.text();
   let data: unknown = null;
