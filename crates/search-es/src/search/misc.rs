@@ -570,12 +570,12 @@ fn termvectors_one(ctx: &Ctx, index: &str, id: Option<&str>, doc: Option<&Value>
     };
     // Statistics are the shard's, over every document: how many hold a term the caller types
     // (an artificial document's too), and `filter` keeps and scores terms by them. Under a
-    // role query Elasticsearch 9.5.5 answers them all the same, the documents hidden from the
-    // reader counted, and so does its dialect here. A reader a rule of roll's own hides
-    // documents from (an alias's filter, a browser or derived key) gets none, and the
-    // OpenSearch dialect none under either.
-    let as_elasticsearch = ctx.cluster.dialect == crate::Dialect::Elasticsearch && !security.as_ref().is_some_and(|s| s.own_rule_hides(restricted_as, &idx.name));
-    let counted = hidden.is_none() || as_elasticsearch;
+    // role query Elasticsearch 9.5.5 and OpenSearch Security 3.9.0 answer them all the same,
+    // the documents hidden from the reader counted, and so do both dialects here. A reader a
+    // rule of roll's own hides documents from (an alias's filter, a browser or derived key)
+    // gets none.
+    let as_reference = !security.as_ref().is_some_and(|s| s.own_rule_hides(restricted_as, &idx.name));
+    let counted = hidden.is_none() || as_reference;
     if !counted {
         let asked = [("term_statistics", term_stats), ("field_statistics", flag("field_statistics", false)), ("filter", opts.contains_key("filter"))];
         if let Some((name, _)) = asked.iter().find(|(_, on)| *on) {
