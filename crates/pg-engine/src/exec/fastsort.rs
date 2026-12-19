@@ -178,33 +178,6 @@ fn numeric_bits_of(v: &Value) -> Option<u128> {
     }
 }
 
-/// `numeric_bits` of a numeric as it is stored, from its tag (`storage::row`: a scale and
-/// the integer's bytes): no value made. None: not a numeric's tag, one stored by its limbs
-/// (over sixteen bytes), or one that doesn't pack.
-#[inline(never)]
-fn numeric_bits_stored(b: &[u8]) -> Option<u128> {
-    use crate::storage::row::tag;
-    match *b.first()? {
-        tag::NUM_NINF => Some(0),
-        tag::NUM_PINF => Some(4 << 80),
-        tag::NUM_NAN => Some(5 << 80),
-        tag::NUMERIC => {
-            let mut pos = 1;
-            let scale = u32::try_from(crate::storage::sst::get_varint(b, &mut pos).ok()?).ok()?;
-            let len = crate::storage::sst::get_varint(b, &mut pos).ok()? as usize;
-            let v = b.get(pos..pos.checked_add(len)?)?;
-            if v.is_empty() || v.len() > 16 {
-                return None;
-            }
-            // (Its bytes sign-extended, as `decode_value` makes its integer.)
-            let mut w = [if v[v.len() - 1] & 0x80 != 0 { 0xFF } else { 0 }; 16];
-            w[..v.len()].copy_from_slice(v);
-            numeric_bits(i128::from_le_bytes(w), scale)
-        }
-        _ => None,
-    }
-}
-
 /// The bytes a non-NULL value of a fixed-width class packs into (`fixed_bits`): `encode`'s,
 /// but an integer's own width, where `encode` gives every integer eight (None: text and
 /// numerics, whose bytes vary).
@@ -280,15 +253,14 @@ fn pack<'a>(i: usize, keys: &[SortKey], fields: &[(u32, bool)], key: &impl Fn(us
 pub struct Packer {
     /// Per key: its column, its values' class and width, DESC, NULLS FIRST.
     fields: Vec<(usize, Class, u32, bool, bool)>,
-    /// A key is a numeric: packed by `key_numeric` / `key_stored_numeric`, functions of
-    /// their own that the fixed-width keys' loops leave for where they gave up (a value of
-    /// no fixed width), so those loops are the code they were. (A test of the class inside
-    /// them cost a sort by two int keys 9 to 13 instructions a row, +0.4% to +0.5%; one
-    /// before them 5 a call, +0.2% to +0.4%.)
+    /// A key is a numeric: `key` and `key_stored` have no key for its rows (a numeric is of
+    /// no fixed width); `key_numeric` packs them, a function of its own that a caller goes
+    /// to where `key` gave None. `key` and `key_stored` are the code they were, and so are
+    /// the loops they are inlined in. (The class tested inside `key`'s loop cost a sort by
+    /// two int keys 9 to 13 instructions a row, +0.4% to +0.5%; a flag tested before it 5 a
+    /// call; `key_numeric` called from the loop's own exit 5 a row still, in the registers
+    /// its callers' loops then kept: an exact count each time, release builds side by side.)
     numeric: bool,
-    /// Where a key is a numeric: per key that isn't, a packer of that key alone
-    /// (`key_stored_numeric`). Empty otherwise.
-    singles: Vec<Option<Packer>>,
 }
 
 impl Packer {
@@ -318,11 +290,12 @@ impl Packer {
             fields.push((*c, class, w, k.desc, k.nulls_first));
         }
         let numeric = fields.iter().any(|f| f.1 == Class::Numeric);
-        let singles = match numeric {
-            true => fields.iter().map(|&f| (f.1 != Class::Numeric).then(|| Packer { fields: vec![f], numeric: false, singles: Vec::new() })).collect(),
-            false => Vec::new(),
-        };
-        (total <= 16 && !fields.is_empty()).then_some(Packer { fields, numeric, singles })
+        (total <= 16 && !fields.is_empty()).then_some(Packer { fields, numeric })
+    }
+
+    /// A key is a numeric: its rows' keys are `key_numeric`'s, where `key` has none.
+    pub(super) fn numeric(&self) -> bool {
+        self.numeric
     }
 
     /// `row`'s keys as one number (None: a key's value isn't of its column's class or is
@@ -352,10 +325,8 @@ impl Packer {
             if v.is_null() {
                 acc = ((acc << 8) | if nulls_first { 0 } else { 2 }) << (8 * w);
             } else {
-                // (A value of no fixed width: a numeric key's, packed whole by `key_numeric`;
-                // else no key. The way out of this loop that costs its other rows nothing.)
                 if class(v) != Some(cl) || fixed_width(v).is_none_or(|vw| vw > w) {
-                    return self.key_numeric(row);
+                    return None;
                 }
                 acc = (((acc << 8) | 1) << (8 * w)) | fixed_bits(v, w, desc) as u128;
             }
@@ -363,11 +334,11 @@ impl Packer {
         Some(acc)
     }
 
-    /// `key` where a key is a numeric (`numeric`; None where none is: the value met was of
-    /// another class than its column's).
+    /// `key` where a key is a numeric (`numeric`; None where none is: the value `key` met
+    /// was of another class than its column's).
     #[cold]
     #[inline(never)]
-    fn key_numeric(&self, row: &[Value]) -> Option<u128> {
+    pub(super) fn key_numeric(&self, row: &[Value]) -> Option<u128> {
         if !self.numeric {
             return None;
         }
@@ -396,22 +367,8 @@ impl Packer {
     /// `cols` over `data`): the same number, from each key column's tag and bytes, no value
     /// made. None where `key` gives None (a value of another class than its column's, or
     /// wider), and for a tag the walk doesn't take.
-    /// (The fixed-width keys' walk, `key_stored_fixed`, then a numeric key's where that has
-    /// none. Two functions: with the numeric walk called from the fixed one's exit that
-    /// function took `self` where it had been given the fields alone, three instructions a
-    /// call more; a merge calls it for every row it reads.)
-    #[inline(always)]
-    pub(super) fn key_stored(&self, data: &[u8], cols: &[super::storedrow::Col]) -> Option<u128> {
-        match self.key_stored_fixed(data, cols) {
-            Some(k) => Some(k),
-            None => self.key_stored_numeric(data, cols),
-        }
-    }
-
-    /// `key_stored` of fixed-width keys. None: a value that isn't one of its column's class
-    /// (a numeric key's among them).
     #[inline]
-    fn key_stored_fixed(&self, data: &[u8], cols: &[super::storedrow::Col]) -> Option<u128> {
+    pub(super) fn key_stored(&self, data: &[u8], cols: &[super::storedrow::Col]) -> Option<u128> {
         use crate::storage::row::tag;
         let mut acc: u128 = 0;
         for &(c, cl, w, desc, nulls_first) in &self.fields {
@@ -421,10 +378,9 @@ impl Packer {
                 continue;
             }
             let b = data.get(col.at as usize..(col.at + col.len) as usize)?;
-            // (A numeric key is eleven bytes wide: its mask is never used, and wraps.)
-            let mask = if w == 8 { u64::MAX } else { 1u64.wrapping_shl(8 * w).wrapping_sub(1) };
+            let mask = if w == 8 { u64::MAX } else { (1u64 << (8 * w)) - 1 };
             // (A signed number's bits with its sign flipped at the key's width: `fixed_bits`.)
-            let signed = |x: i64| (x as u64).wrapping_add(1u64.wrapping_shl(8 * w - 1)) & mask;
+            let signed = |x: i64| (x as u64).wrapping_add(1 << (8 * w - 1)) & mask;
             let bits = match (cl, col.tag) {
                 (Class::Int, tag::INT2) => signed(i16::from_le_bytes(b.try_into().ok()?) as i64),
                 (Class::Int, tag::INT4) if w >= 4 => signed(i32::from_le_bytes(b.try_into().ok()?) as i64),
@@ -449,41 +405,9 @@ impl Packer {
                 (Class::Micros, tag::TIME | tag::TIMESTAMP | tag::TIMESTAMPTZ) if w == 8 => {
                     (i64::from_le_bytes(b.try_into().ok()?) as u64) ^ (1 << 63)
                 }
-                // (No fixed-width value of its column's class: a numeric key's, packed whole
-                // by `key_stored_numeric`; else no key.)
                 _ => return None,
             };
             acc = (((acc << 8) | 1) << (8 * w)) | (if desc { !bits & mask } else { bits }) as u128;
-        }
-        Some(acc)
-    }
-}
-
-impl Packer {
-    /// `key_stored` where a key is a numeric (`numeric`; None where none is): a numeric from
-    /// its whole stored value (`storedrow::Col`: from its tag), any other key as `key_stored`
-    /// packs it, a key at a time.
-    #[cold]
-    #[inline(never)]
-    fn key_stored_numeric(&self, data: &[u8], cols: &[super::storedrow::Col]) -> Option<u128> {
-        use crate::storage::row::tag;
-        if !self.numeric {
-            return None;
-        }
-        let mut acc: u128 = 0;
-        for (&(c, _, w, desc, nulls_first), single) in self.fields.iter().zip(&self.singles) {
-            let col = cols.get(c)?;
-            if col.tag == tag::NULL {
-                acc = ((acc << 8) | if nulls_first { 0 } else { 2 }) << (8 * w);
-            } else if let Some(one) = single {
-                // (Its marker and bits, the low `8 * w + 8` of a packer of that key alone.)
-                acc = (acc << (8 * w + 8)) | one.key_stored_fixed(data, cols)?;
-            } else {
-                let b = data.get(col.at as usize..(col.at + col.len) as usize)?;
-                let bits = numeric_bits_stored(b)?;
-                let mask = (1u128 << (8 * w)) - 1;
-                acc = (((acc << 8) | 1) << (8 * w)) | if desc { !bits & mask } else { bits };
-            }
         }
         Some(acc)
     }
@@ -741,9 +665,9 @@ mod tests {
         }
     }
 
-    /// A numeric's packed key (`numeric_bits`, through `Packer::key`) orders as numeric_cmp
-    /// orders the values, equal for equal values of different scales, from a value and from
-    /// its stored bytes alike; one of more than nineteen significant digits has none.
+    /// A numeric's packed key (`numeric_bits`, through `Packer::key_numeric` where
+    /// `Packer::key` has none) orders as numeric_cmp orders the values, equal for equal
+    /// values of different scales; one of more than nineteen significant digits has none.
     #[test]
     fn numeric_keys_pack_as_their_values_compare() {
         use crate::sql::expr::Expr;
@@ -762,14 +686,16 @@ mod tests {
         for desc in [false, true] {
             for nf in [false, true] {
                 let p = Packer::of(&[SortKey { expr: Expr::Col(0, ty.clone()), desc, nulls_first: nf, using: None }]).unwrap();
-                let key = |v: &Value| p.key(std::slice::from_ref(v));
+                assert!(p.numeric());
+                // (As a merge packs a row: `key`, which has none for a numeric, then `key_numeric`.)
+                let key = |v: &Value| {
+                    let row = std::slice::from_ref(v);
+                    assert_eq!(p.key(row).is_some(), v.is_null(), "{v:?}: the fixed-width walk takes a NULL alone");
+                    p.key(row).or_else(|| p.key_numeric(row))
+                };
                 let mut all = vals.clone();
                 all.push(Value::Null);
                 for a in &all {
-                    // (From its stored bytes: the same number.)
-                    let data = crate::storage::row::encode_row(std::slice::from_ref(a));
-                    let col = super::super::storedrow::Col { tag: data[1], at: 1, len: data.len() as u32 - 1 };
-                    assert_eq!(p.key_stored(&data, &[col]), key(a), "{a:?} stored, desc={desc} nf={nf}");
                     for b in &all {
                         let (Some(x), Some(y)) = (key(a), key(b)) else { continue };
                         assert_eq!(x.cmp(&y), compare(a, b, desc, nf), "{a:?} {b:?} desc={desc} nf={nf}");

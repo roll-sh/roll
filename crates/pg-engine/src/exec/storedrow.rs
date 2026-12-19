@@ -373,14 +373,14 @@ mod tests {
                     if let Some(b) = b {
                         keys.push(key(b, &all[b], flags & 2 != 0, flags & 1 == 0));
                     }
-                    let Some(p) = super::super::fastsort::Packer::of(&keys) else { continue };
+                    // (A packer with a numeric key is no stored sort's: `ExtSort::begin_stored`.)
+                    let Some(p) = super::super::fastsort::Packer::of(&keys).filter(|p| !p.numeric()) else { continue };
                     for rep in 0..40u64 {
                         let row: Vec<Value> = all.iter().enumerate().map(|(i, t)| value(t, rep * 13 + i as u64 * 3 + a as u64)).collect();
                         let data = crate::storage::row::encode_row(&row);
                         assert!(measure(&data, &all, &text, None, ctx, &mut cols).is_some());
                         assert_eq!(p.key_stored(&data, &cols), p.key(&row), "keys {a} {b:?} flags {flags}: {row:?}");
-                        // (A numeric of over nineteen digits has no key, from either.)
-                        assert!(p.key(&row).is_some() || keys.iter().any(|k| matches!(k.expr, Expr::Col(_, T::Numeric(_)))));
+                        assert!(p.key(&row).is_some());
                         n += 1;
                     }
                 }
