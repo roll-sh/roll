@@ -768,8 +768,8 @@ fn respond(
         // Under field level security the fields the reader may not see have no capabilities.
         if let Some(f) = security.as_ref().and_then(|s| s.fields(crate::xpack::security::dls::READ, &idx.name)) {
             // Nor has an alias of one, whatever its own name.
-            let target_hidden = |name: &str| matches!(idx.mapping.lookup(name), Some(crate::mapping::MapperRef::Alias(a)) if !f.allows(&a.path));
-            all.retain(|(name, _)| f.allows(name) && !target_hidden(name));
+            let target_hidden = |name: &str| matches!(idx.mapping.lookup(name), Some(crate::mapping::MapperRef::Alias(a)) if !f.allows_field(&a.path));
+            all.retain(|(name, _)| f.allows_field(name) && !target_hidden(name));
         }
         let fields = select(all, &patterns, &filters, &types);
         let with_values = if include_empty { None } else { Some(fields_with_values(ctx, &st, idx)) };
