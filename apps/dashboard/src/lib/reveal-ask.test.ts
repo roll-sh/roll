@@ -14,6 +14,8 @@ describe("askOf", () => {
     const ask = askOf("/v1/secrets/projects/p1/syncs", { code: "lasting_approval_required", lasting });
     expect(ask).toEqual({ project: "p1", env: "prod", path: "/", lasting });
     expect(askOf("/v1/secrets/projects/p1/syncs", { code: "lasting_approval_required" })).toBeNull();
+    // Applying someone else's change request: only its author can ask, so the applier is offered nothing.
+    expect(askOf("/v1/secrets/projects/p1/environments/staging/requests/req_1/apply", { code: "author_lasting_approval_required", lasting })).toBeNull();
   });
 
   it("asks for lasting access from another product's route, in the project the refusal or the page names", () => {
