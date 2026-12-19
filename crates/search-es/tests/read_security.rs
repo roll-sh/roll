@@ -3146,7 +3146,7 @@ async fn a_masked_field_never_answers_its_clear_value() {
         // One masked field, one hash: an unmapped value in `fields` is the one `_source` prints.
         ("POST", "/m/_search", r#"{"_source":false,"query":{"term":{"docid":"d1"}},"fields":[{"field":"*","include_unmapped":true}]}"#.into(), 200, vec![&pii, &num]),
         // A `flat_object` whose key is masked: nothing of it through the field's root.
-        ("POST", "/m/_search", r#"{"size":0,"suggest":{"a":{"text":"zqxcanaryflax","term":{"field":"flat","suggest_mode":"always"}}}}"#.into(), 200, vec![]),
+        ("POST", "/m/_search", r#"{"size":0,"suggest":{"a":{"text":"zqxcanarzflat","term":{"field":"flat","suggest_mode":"always"}}}}"#.into(), 200, vec![]),
         ("POST", "/m/_search", r#"{"_source":false,"script_fields":{"a":{"script":"doc.containsKey('flat') && doc['flat'].size() > 0 ? doc['flat'] : 'none'"}}}"#.into(), 200, vec![]),
         // The same reads through the other ways a search is sent.
         ("POST", "/m/_msearch", "{}\n{\"sort\":[{\"docid\":\"asc\"}],\"_source\":false,\"docvalue_fields\":[\"pii\"],\"stored_fields\":[\"num\",\"name.kw\"]}\n".into(), 200, vec![&pii]),
