@@ -1,7 +1,7 @@
 /**
  * The pull request and issue lists' search boxes, read as GitHub's: words search titles, and
  * qualifiers narrow (`author:ana label:"needs review" review-requested:@me is:draft`,
- * `assignee:bo no:assignee`, `milestone:3 no:milestone`). What roll code's lists take (`GET …/changes`'s and `GET …/work`'s
+ * `assignee:bo no:assignee`, `milestone:3 no:milestone`, `sort:updated-desc`). What roll code's lists take (`GET …/changes`'s and `GET …/work`'s
  * parameters); `@me` is whoever asks.
  */
 
@@ -16,6 +16,9 @@ export interface ChangeQuery {
   assignee?: string;
   /** A milestone's number, `none` (`no:milestone`) or `*` (in any). */
   milestone?: string;
+  /** GitHub's `sort:updated-desc`: `created`, `updated` or `comments`, and which way. */
+  sort?: SortKey;
+  direction?: "asc" | "desc";
 }
 
 export interface WorkQuery {
@@ -27,6 +30,39 @@ export interface WorkQuery {
   assignee?: string;
   /** A milestone's number, `none` (`no:milestone`) or `*` (in any). */
   milestone?: string;
+  /** GitHub's `sort:updated-desc`: `created`, `updated` or `comments`, and which way. */
+  sort?: SortKey;
+  direction?: "asc" | "desc";
+}
+
+export type SortKey = "created" | "updated" | "comments";
+
+/** A `sort:` value (GitHub's): `updated`, `updated-asc`, `comments-desc`… */
+function sortOf(v: string): { sort: SortKey; direction: "asc" | "desc" } | undefined {
+  const m = /^(created|updated|comments)(?:-(asc|desc))?$/i.exec(v);
+  return m ? { sort: m[1].toLowerCase() as SortKey, direction: (m[2]?.toLowerCase() as "asc" | "desc" | undefined) ?? "desc" } : undefined;
+}
+
+/** The orders the lists' Sort menu offers (GitHub's), as their `sort:` qualifier. */
+export const SORTS: { value: string; label: string }[] = [
+  { value: "created-desc", label: "Newest" },
+  { value: "created-asc", label: "Oldest" },
+  { value: "comments-desc", label: "Most commented" },
+  { value: "comments-asc", label: "Least commented" },
+  { value: "updated-desc", label: "Recently updated" },
+  { value: "updated-asc", label: "Least recently updated" },
+];
+
+/** The search `q` with its `sort:` qualifier replaced (`value` null: none, the list's own order). */
+export function withSort(q: string | undefined, value: string | null): string {
+  const rest = (q ?? "").replace(/(^|\s)sort:\S+/gi, " ").replace(/\s+/g, " ").trim();
+  return [rest, value ? `sort:${value}` : ""].filter(Boolean).join(" ");
+}
+
+/** The `sort:` qualifier a search names (`created-desc` for a bare `sort:created`), if any. */
+export function sortIn(q: string | undefined): string | null {
+  const s = parseChangeQuery(q);
+  return s.sort ? `${s.sort}-${s.direction ?? "desc"}` : null;
 }
 
 /** A `milestone:` value the lists take: a number (`#3` too), `none` or `*`. */
@@ -69,6 +105,7 @@ export function parseChangeQuery(text: string | undefined): ChangeQuery {
     else if (key === "no" && value.toLowerCase() === "assignee") out.assignee = "none";
     else if (key === "milestone" && milestoneOf(value)) out.milestone = milestoneOf(value);
     else if (key === "no" && value.toLowerCase() === "milestone") out.milestone = "none";
+    else if (key === "sort" && sortOf(value)) Object.assign(out, sortOf(value));
     else if (key === "is" && value.toLowerCase() === "draft") out.draft = !not;
     else if (key === "draft" && /^(true|false)$/i.test(value)) out.draft = value.toLowerCase() === "true";
     else return key === "is" && SAID.test(value);
@@ -88,6 +125,7 @@ export function parseWorkQuery(text: string | undefined): WorkQuery {
     else if (key === "no" && value.toLowerCase() === "assignee") out.assignee = "none";
     else if (key === "milestone" && milestoneOf(value)) out.milestone = milestoneOf(value);
     else if (key === "no" && value.toLowerCase() === "milestone") out.milestone = "none";
+    else if (key === "sort" && sortOf(value)) Object.assign(out, sortOf(value));
     else return key === "is" && SAID.test(value);
     return true;
   });
