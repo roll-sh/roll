@@ -4641,7 +4641,7 @@ async fn a_routines_standing_approvals_never_reach_production() {
     // The run's platform grant carries it: not a rule, its person's yes to the service's own deploy.
     let Minted { grant, rules, .. } = p.minted.lock().unwrap()[0].clone();
     let sid = r["standing"][0]["id"].as_str().unwrap();
-    assert_eq!(p.standing.lock().unwrap().get(&grant).cloned(), Some(json!([{ "id": sid, "service": "svc_web", "environment": "staging", "by": w.ids["ana"] }])));
+    assert_eq!(p.standing.lock().unwrap().get(&grant).cloned(), Some(json!([{ "id": sid, "action": "deploy", "service": "svc_web", "environment": "staging", "by": w.ids["ana"] }])));
     assert!(!rules.to_string().contains("staging"), "never a rule: {rules}");
     // Checked again at each run: Ana may no longer deploy there, so the next run carries none.
     apps.deny.lock().unwrap().push("svc_web/staging");
