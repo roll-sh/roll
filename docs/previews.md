@@ -8934,7 +8934,10 @@ answer on to that preview's own host, checking the MAC, the expiry, the project 
 preview is still trusted; never a fork's ("OAuth callbacks"). Then two tests: a pairing
 whose change turns into a fork's, leaves the project's canvas or is deleted is let go of on the
 discovery a roll code event wakes, and a sign-in through the node that doesn't hold the preview
-is wrapped once and its answer comes back through any node.
+is wrapped once and its answer comes back through any node. The second found that a private
+preview's visitor let in by a node that doesn't hold it got a 401 from the holder (its gate ran
+again on a hop the first gate had taken roll's cookies off); the holder now proxies the hop as
+the first node decided, read from the hop's signed mark.
 Then a database that isn't roll's: a project's rules can take its previews' database from Neon
 (`database`), each preview a branch of the project's Neon project made with its own key in roll
 secrets, read as whoever wrote it and never handed to a service, its connection string as
