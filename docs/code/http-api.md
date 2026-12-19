@@ -1032,10 +1032,13 @@ GET|PUT|DELETE /v1/code/changes/{id}/viewed → {[path]: print} | 204    a perso
       DELETE ?path=; theirs alone, at most 5,000 a pull request (400 past it); a token with no person reads {} and gets 403 on a write
 POST  /v1/code/repos/{owner}/{repo}/attachments?name= <the picture's bytes> → 201 {id /* att_… */, name, content_type, size, url, markdown /* ![name](url) */}
       a picture for a comment (GitHub's paste or drop into a comment box): whoever may comment (a person or a bot who reads
-      the repo; 401 for nobody, 403 `not_a_person` for the operator or a token with no person, 404 for a repo they don't read). PNG, JPEG, GIF or WebP, told by its bytes (415
-      `not_an_image` for anything else, SVG too); 413 `image_too_large` past 10 MiB, `attachments_quota` past 300 pictures
-      or 200 MiB a day (a person's, or a bot's own), `repo_attachments_full` past 2 GiB a repo. `url` is absolute (this
-      API's public address)
+      the repo; 401 for nobody, 403 `not_a_person` for the operator or a token with no person, 403 `bot_picture_elsewhere`
+      for a bot's turn token outside the repo its turn works in, 404 for a repo they don't read). PNG, JPEG, GIF or WebP,
+      told by its bytes (415 `not_an_image` for anything else, SVG too); 413 `image_too_large` past 10 MiB,
+      `attachments_quota` past 300 pictures or 200 MiB a day (a person's, or a bot's own; someone who doesn't write the
+      repo: 20 pictures or 20 MiB a day there), `repo_attachments_full` past 2 GiB a repo of pictures something links. A
+      picture nothing in the repo links (a comment, a review, a description, release notes) a day after it went up is
+      deleted. `url` is absolute (this API's public address)
 GET   /v1/code/repos/{owner}/{repo}/attachments/{id} → the picture    for whoever reads the repo (404 otherwise): its own
       type, `X-Content-Type-Options: nosniff`, `Content-Security-Policy: default-src 'none'; sandbox`, cached privately
       for a year (never rewritten; ETag is its SHA-256, 304 for `If-None-Match`). A renamed or moved repo's answer 301

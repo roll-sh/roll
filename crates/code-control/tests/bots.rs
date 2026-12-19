@@ -184,6 +184,12 @@ async fn a_bots_rights_are_the_least_of_its_own_and_its_askers() {
     let t = Some(token.as_str());
     let work = |repo: &str| format!("/v1/code/repos/{repo}/work");
     let new_work = || Some(json!({ "title": "found a flake" }));
+    // A picture only in the repo its turn works in (a stranger's store isn't its to fill).
+    for (repo, want) in [("acme/web", StatusCode::CREATED), ("acme/infra", StatusCode::FORBIDDEN)] {
+        let req = axum::http::Request::builder().method("POST").uri(format!("/v1/code/repos/{repo}/attachments")).header("authorization", format!("Bearer {token}"));
+        let res = w.a.send(req.body(axum::body::Body::from(b"GIF89a..".to_vec())).unwrap()).await;
+        assert_eq!(res.status(), want, "{repo}");
+    }
 
     // Its own access (write web, read infra) within Ana's (write both): write web, read infra.
     assert_eq!(w.a.req("POST", &work("acme/web"), new_work(), t).await.0, StatusCode::CREATED);
