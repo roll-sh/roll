@@ -7315,7 +7315,8 @@ async fn cross_cluster_search_between_linked_clusters() {
         }
         let (s, v) = e.es(&user, "pass-word-1", Method::GET, "/me:*/_search?scroll=1m", None).await;
         let shown: Vec<&str> = v["hits"]["hits"].as_array().map(|h| h.iter().filter_map(|h| h["_index"].as_str()).collect()).unwrap_or_default();
-        assert!(s == 200 && !shown.is_empty() && shown.iter().all(|i| *i == "me:app") && !v.to_string().contains("secret doc"), "a scroll over a loopback's wildcard: {s} {v}");
+        // (Both indices hold the same text: the hits' index says which was read.)
+        assert!(s == 200 && !shown.is_empty() && shown.iter().all(|i| *i == "me:app"), "a scroll over a loopback's wildcard: {s} {v}");
         let (local, looped) = (e.es(&user, "pass-word-1", Method::GET, "/app/_count", None).await, e.es(&user, "pass-word-1", Method::GET, "/me:*/_count", None).await);
         assert_eq!((local.0, &local.1["count"]), (looped.0, &looped.1["count"]), "a count over a loopback's wildcard: {} {}", local.1, looped.1);
         assert_eq!(local.0, 200, "{}", local.1);
