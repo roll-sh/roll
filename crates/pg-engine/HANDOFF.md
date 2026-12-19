@@ -28124,6 +28124,23 @@ expectation's relpartbound) and the three sqlbody goldens above; fixed as descri
 - New suites: Knex 3.3.0 (523, identical) and TypeORM 1.1.2 (3,078: 12 differ, all pgvector
   tests that fail on the reference image, which lacks the extension) are in `compat.sh`'s list.
 
+## A sorted INTERSECT's / EXCEPT's arms in an index's order (agent 361)
+
+cand/a361-45b, the change parked in "A user routine's `=` under IS DISTINCT FROM, NULLIF and IN; and a parked
+change" below, now that an ordered Index Only Scan costs no more a row than a sequential scan (cand/a360-43).
+18.6 feeds a SetOp from Index Only Scans in the operation's order; roll sorted a Seq Scan for every arm.
+`Planner::setop_arms_in_order` (`sql/paths.rs`, called at `plan_ordered_append`) plans the statement both ways,
+the arms as they are and the arms' scans chosen again for the order (by `Planner::rederiving`: no end read or
+counted twice), and keeps the cheaper by the EXPLAIN tree's total; only for arms that are a sequential scan
+through projections of its columns, of types whose equal values are the same value (`setop_arm_plain`).
+`explain.rs` shows the arm without its Sort (`SetOpOrder::presorted`); `SortedSetOpNode` (`exec/nodes.rs`
+`start` / `input`, 360's OK) reads such an input as it comes and merges, holding neither input.
+BENCH "A sorted INTERSECT's / EXCEPT's arms in an index's order": -27% / -33% / -25% instructions, 266 -> 18 /
+27 / 122 MB. Golden `a361_setop_index_arms` (18.6), the golden suite on verify and verify-checked, query_spill
+set_operations, three mutants.
+**Left.** A UNION's arms: for these types the executor hashes and sorts a UNION whatever its arms' order, so
+ordered arms cost +5.3% there; the next candidate merges such a UNION as it reads it (on 362's a362-54).
+
 ## A table's row type with domain columns is checked as a composite type's fields are (agent 361)
 
 cand/a361-53, the first Left item of "A composite type's fields of a domain type are checked" below, and as wide

@@ -4335,6 +4335,37 @@ within 0.2%.
 | `ScanNode::fetch_dense_ref` | 8.8% |
 | libc `__memmove_evex_unaligned_erms` (from the executor, a little from `fill_batch_rows`) | ~3% |
 
+## A sorted INTERSECT's / EXCEPT's arms in an index's order (2026-12-19, agent 361)
+
+cand/a361-45b (HANDOFF, the section of that name): the set operations whose arms are now read from an index in
+the operation's order instead of sorted, a UNION whose arms were left as they are, and one whose form didn't
+change. Plain dist builds of origin d53a67b7fc's sources and of the candidate (2c9aa82279), made alike;
+1,000,000-row arms (`a361g_t (id int, k int, t text, f float8)`, indexes on id and on k, vacuumed), work_mem
+64MB, max_parallel_workers_per_gather 0; lane c, no batch train active. M user instructions a statement
+(origin, the candidate, the candidate, origin):
+
+| statement | form before -> now (PostgreSQL 18.6's) | origin | the candidate | |
+|---|---|---|---|---|
+| INTERSECT of ids (enable_hashagg off) | SetOp over two Sorts of Seq Scans -> SetOp over two Index Only Scans | 3,635.0 3,634.9 | 2,642.1 2,642.3 | -27% |
+| EXCEPT, ids less k (enable_hashagg off) | the same | 3,650.2 3,650.2 | 2,432.5 2,432.6 | -33% |
+| INTERSECT of ids ORDER BY 1 | the same | 4,596.7 4,596.4 | 3,459.5 3,459.9 | -25% |
+| UNION of ids ORDER BY 1 (arms left alone) | hashed, then sorted | 3,845.3 3,845.2 | 3,846.8 3,846.7 | level |
+| INTERSECT of text, no index (form unchanged) | hashed | 4,069.8 4,069.5 | 4,070.0 4,069.8 | level |
+
+Peak anonymous memory over the idle server's, MB, the same builds and statements, one pass:
+
+| statement | origin | the candidate |
+|---|---|---|
+| INTERSECT of ids | 273.2 | 18.3 |
+| EXCEPT | 273.1 | 27.4 |
+| INTERSECT of ids ORDER BY 1 | 268.7 | 127.9 |
+| UNION of ids ORDER BY 1 | 162.3 | 162.3 |
+| INTERSECT of text | 299.1 | 286.8 |
+
+With the UNION's arms ordered too (the first form of this change, on origin dd5f8f8669) the UNION statement was
+3,844.6 -> 4,049.9 (+5.3%): its executor hashes and sorts whatever order the arms come in, so the Index Only
+Scans cost their rows and bought nothing. Left out here; a merged UNION follows.
+
 ## A UNION under a LIMIT in PostgreSQL's form (2026-12-18, agent 361)
 
 cand/a361-38: the statements whose executed form changed with the plan (HANDOFF "A set operation's plan as
