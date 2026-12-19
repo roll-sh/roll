@@ -538,12 +538,14 @@ impl Secrets {
     }
 
     fn unheld(&self, project: &str, reads: &[PreviewRead]) -> Result<Vec<Option<String>>> {
+        // Who saved the rule, if it's kept, and its environment's slug and end if its approval ended.
+        type KeptRule = (Option<String>, Option<(String, i64)>);
         let mut out = Vec::new();
         let now = self.db.now_ms()?;
         for r in reads {
             let digest = r.lasting().digest(project);
             // Its environment if it asks; who saved the rule, if kept; and when its approval ended.
-            let kept: Option<(Option<String>, Option<(String, i64)>)> = self.db.read(|c| {
+            let kept: Option<KeptRule> = self.db.read(|c| {
                 let env: Option<String> = c.query_row(GATED_ENV, [project, r.environment.as_str()], |x| x.get(0)).optional()?;
                 let Some(env) = env else { return Ok(None) };
                 let by: Option<String> =
