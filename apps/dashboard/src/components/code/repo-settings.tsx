@@ -368,7 +368,7 @@ function LandingSettings({ repo, busy, run }: { repo: Repo; busy: string | null;
                       aria-label={`${m.title} by default`}
                       disabled={!on}
                       onClick={() => setByDefault(m.value)}
-                      className={`shrink-0 rounded-md px-2 py-0.5 text-[12px] transition-colors disabled:opacity-40 ${byDefault === m.value ? "bg-fg/[0.08] text-fg" : "text-subtle hover:text-fg"}`}
+                      className={`min-h-6 shrink-0 rounded-md px-2 py-0.5 text-[12px] transition-colors disabled:opacity-40 ${byDefault === m.value ? "bg-fg/[0.08] text-fg" : "text-subtle hover:text-fg"}`}
                     >
                       {byDefault === m.value ? "Default" : "Make default"}
                     </button>
