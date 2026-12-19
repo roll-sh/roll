@@ -43,6 +43,10 @@ fn alone(sql: &str) -> String {
 }
 
 fn engine(dir: &std::path::Path) -> std::sync::Arc<Engine> {
+    engine_with(dir, Vec::new())
+}
+
+fn engine_with(dir: &std::path::Path, settings: Vec<(String, String)>) -> std::sync::Arc<Engine> {
     Engine::open(EngineOptions {
         data_dir: dir.to_path_buf(),
         cache_bytes: 4 << 20,
@@ -58,7 +62,7 @@ fn engine(dir: &std::path::Path) -> std::sync::Arc<Engine> {
         outbound: Vec::new(),
         max_prepared_transactions: 0,
         auth_files: Default::default(),
-        settings: Vec::new(),
+        settings,
     })
     .unwrap()
 }
@@ -469,6 +473,40 @@ EXPLAIN (COSTS OFF) SELECT * FROM t FOR UPDATE;
 EXPLAIN (VERBOSE, COSTS OFF) INSERT INTO rt VALUES (1) RETURNING *;
 EXPLAIN (COSTS OFF) WITH c AS MATERIALIZED (SELECT a FROM t) SELECT * FROM c WHERE a = 1;
 ";
+
+/// A new backend's temporary schema is pending (myTempNamespace) even where a former backend
+/// of its proc slot left `pg_temp_N` in the catalog: asking for the path makes it, so the
+/// transaction can't PREPARE (temp.sql's corner case after `\c -`). It answered "prepared
+/// transactions are disabled" when an earlier session of the group had held the slot.
+#[test]
+fn temp_schema_pending_after_a_former_backend() {
+    const B: &str = "SET search_path TO 'pg_temp'; BEGIN; SELECT current_schema() ~ 'pg_temp' AS is_temp_schema;
+        PREPARE TRANSACTION 'twophase_search'; SELECT current_schema() AS name";
+    let after = |former: bool| {
+        on_thread(move || {
+            let dir = tempfile::tempdir().unwrap();
+            // (One client slot: a backend's slot goes to its free list's tail, so the next
+            // backend takes the former's.)
+            let e = engine_with(dir.path(), vec![("max_connections".into(), "1".into())]);
+            let left = former.then(|| {
+                let mut a = e.connect(2, "postgres", "postgres", "t").unwrap();
+                run(&mut a, "CREATE TEMP TABLE tt (a int); SET search_path TO 'pg_temp'; SELECT current_schema() AS name")
+            });
+            let mut b = e.connect(3, "postgres", "postgres", "t").unwrap();
+            let out = run(&mut b, B);
+            drop(b);
+            e.shutdown();
+            (left, out)
+        })
+    };
+    let (_, want) = after(false);
+    assert!(want.contains("cannot PREPARE a transaction that has operated on temporary objects"), "{want}");
+    let (left, out) = after(true);
+    let name = |o: &str| o.lines().find(|l| l.contains("pg_temp_")).map(str::to_string);
+    // (The former backend's schema is the one the new backend's path names: its slot's.)
+    assert_eq!(name(&left.unwrap()), name(&out), "{out}");
+    assert_eq!(out, want);
+}
 
 /// An engine panic in the middle of a statement (which the server turns into an ERROR, the
 /// session going on) leaves nothing set for the session's next statements: they run as in a

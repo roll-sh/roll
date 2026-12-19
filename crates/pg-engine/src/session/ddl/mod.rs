@@ -400,6 +400,11 @@ impl<'c, 'a> Ddl<'c, 'a> {
             self.ctx.sess.temp_used.set(true);
             self.ctx.sess.temp_ever.set(true);
         }
+        // (Naming `pg_temp` makes or uses the session's own: LookupExplicitNamespace's
+        // AccessTempTableNamespace.)
+        if names_temp {
+            self.ctx.sess.temp_ns.set(true);
+        }
         if !matches!(node, N::CreateStmt(_) | N::ViewStmt(_) | N::CreateSeqStmt(_))
             && names_temp
             && self.cat.schema_by_name("pg_temp").is_none()
@@ -1508,6 +1513,7 @@ impl<'c, 'a> Ddl<'c, 'a> {
     /// its TOAST tables (InitTempTableNamespace).
     fn temp_schema(&mut self) -> Result<u32> {
         let name = self.ctx.sess.temp_schema();
+        self.ctx.sess.temp_ns.set(true);
         let toast = name.replacen("pg_temp_", "pg_toast_temp_", 1);
         let mut found = None;
         for n in [name, toast] {

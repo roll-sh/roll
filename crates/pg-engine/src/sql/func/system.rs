@@ -38,7 +38,7 @@ fn current_schema(_: &[Value], c: &FnCtx) -> Result<Value> {
         .iter()
         .any(|s| s == "pg_temp");
     for s in c.exec.search_path.iter() {
-        if (explicit_temp || !s.starts_with("pg_temp")) && cat.schema_by_name(s).is_some() {
+        if (explicit_temp || !s.starts_with("pg_temp")) && path_schema_exists(s, &cat, c) {
             return Ok(text(s.as_str()));
         }
         // A pending temporary schema named first is made by asking (AccessTempTableNamespace):
@@ -52,6 +52,12 @@ fn current_schema(_: &[Value], c: &FnCtx) -> Result<Value> {
         }
     }
     Ok(Value::Null)
+}
+/// Whether the search path's schema `s` is there for this session: its own temporary schema
+/// only once the session has made or used it (`temp_ns`, myTempNamespace), not where a former
+/// backend of its proc slot left it in the catalog. A new backend's is pending until asked for.
+fn path_schema_exists(s: &str, cat: &Catalog, c: &FnCtx) -> bool {
+    cat.schema_by_name(s).is_some() && (!s.starts_with("pg_temp_") || c.exec.sess.temp_ns.get())
 }
 fn current_schemas(a: &[Value], c: &FnCtx) -> Result<Value> {
     let implicit = a[0].as_bool().unwrap_or(false);
@@ -70,7 +76,7 @@ fn current_schemas(a: &[Value], c: &FnCtx) -> Result<Value> {
                 .exec
                 .search_path
                 .iter()
-                .find(|s| is_temp(s) && cat.schema_by_name(s).is_some())
+                .find(|s| is_temp(s) && path_schema_exists(s, &cat, c))
         {
             out.push(text(t.as_str()));
         }
@@ -82,7 +88,12 @@ fn current_schemas(a: &[Value], c: &FnCtx) -> Result<Value> {
         if is_temp(s) && !explicit_temp {
             continue;
         }
-        if cat.schema_by_name(s).is_some() {
+        if path_schema_exists(s, &cat, c) {
+            out.push(text(s.as_str()));
+        } else if is_temp(s) && c.exec.search_path.first() == Some(s) {
+            // A pending temporary schema named first is made by asking (fetch_search_path,
+            // AccessTempTableNamespace), as `current_schema`'s is.
+            c.exec.sess.temp_used.set(true);
             out.push(text(s.as_str()));
         }
     }

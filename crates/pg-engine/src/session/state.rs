@@ -404,6 +404,10 @@ pub struct SessionState {
     pub temp: Arc<crate::exec::spill::TempUsage>,
     /// The current transaction used temporary objects (XACT_FLAGS_ACCESSEDTEMPNAMESPACE).
     pub temp_used: std::cell::Cell<bool>,
+    /// The session has made or used its temporary schema (myTempNamespace): until then a
+    /// `pg_temp_N` in the catalog is a former backend's, and asking for the path makes it
+    /// again (`current_schema`).
+    pub temp_ns: std::cell::Cell<bool>,
     /// The search path less the schemas a role may not use (`exec::usable_path`), for the
     /// catalog version, role, database owner and path it was worked out for.
     pub usable_path_memo: std::cell::RefCell<Option<UsablePath>>,
@@ -607,6 +611,7 @@ impl SessionState {
             pgstat: RefCell::new(crate::exec::pgstat::Pending::new_session()),
             temp: Arc::default(),
             temp_used: std::cell::Cell::new(false),
+            temp_ns: std::cell::Cell::new(false),
             usable_path_memo: Default::default(),
             commit_on_error: std::cell::Cell::new(false),
             temp_ever: std::cell::Cell::new(false),
