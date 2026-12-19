@@ -9111,13 +9111,13 @@ async fn a_trusted_previews_sign_in_is_wrapped_for_the_projects_callback() {
         }
     };
     let app = "https://accounts.google.com/o/oauth2/v2/auth?client_id=c&state=app-1";
-    let (st, wrapped, body) = ask("pv-ok", "/login", true).await;
+    let (st, wrapped, body) = ask("pv-ok", "/oauth/login", true).await;
     assert_eq!((st, wrapped["location"].to_str().unwrap(), body.as_str()), (StatusCode::FOUND, "https://accounts.google.com/o/oauth2/v2/auth?client_id=c&state=roll1.wrapped", "to the provider"));
-    let (st, fork, body) = ask("pv-fork", "/login", true).await;
+    let (st, fork, body) = ask("pv-fork", "/oauth/login", true).await;
     assert_eq!((st, fork["location"].to_str().unwrap(), body.as_str()), (StatusCode::FOUND, app, "to the provider"), "an untrusted preview's passes as it came");
     let others = |h: &axum::http::HeaderMap| h.iter().filter(|(k, _)| !matches!(k.as_str(), "location" | "date")).map(|(k, v)| (k.to_string(), v.as_bytes().to_vec())).collect::<std::collections::BTreeSet<_>>();
     assert_eq!(others(&wrapped), others(&fork), "only Location changes");
-    let (st, prod, _) = ask("production", "/login", false).await;
+    let (st, prod, _) = ask("production", "/oauth/login", false).await;
     assert_eq!((st, prod["location"].to_str().unwrap()), (StatusCode::FOUND, app), "production's passes as it came");
     assert_eq!(*previews.0.lock(), ["pv-ok", "pv-fork"], "production's never asked about");
     // A page's start: the gate first.
