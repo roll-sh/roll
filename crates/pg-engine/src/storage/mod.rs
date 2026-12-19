@@ -59,6 +59,11 @@ pub static COUNT_COLS: AtomicU64 = AtomicU64::new(0);
 #[cfg(test)]
 static COL_RUN_WITH_STOP: AtomicU64 = AtomicU64::new(0);
 
+/// Column-block runs `Cursor::run_into_cols_ov` took with the other sources' entries as a list
+/// (tests).
+#[cfg(test)]
+static COL_RUN_WITH_OV: AtomicU64 = AtomicU64::new(0);
+
 /// The table a key is of, for `Store::untouched`: its first 4 bytes, a range deletion's
 /// marker's those of the range's start.
 fn key_table(k: &[u8]) -> u32 {
@@ -4601,7 +4606,12 @@ impl Cursor {
         if C && let Cursor::Level { block: Some(b), .. } = self
             && b.is_cols()
         {
-            return self.run_into_cols(ts, bound, batch, max, lazy.expect("a column block's rows"));
+            return match ov {
+                // (With the other sources' entries ahead as a list, `gather`'s: the memtable's newer
+                // versions taken in the column run's loop.)
+                Some(o) => self.run_into_cols_ov(ts, batch, max, lazy.expect("a column block's rows"), o, pushed),
+                None => self.run_into_cols(ts, bound, batch, max, lazy.expect("a column block's rows")),
+            };
         }
         let Cursor::Level { block: Some(b), pos, end, whole, .. } = self else {
             if pushed {
@@ -4701,6 +4711,55 @@ impl Cursor {
             _ if !whole && !end.is_empty() => Self::cols_run_to(b, pos, whole, end, ts, bound, batch, max, lazy, end),
             _ => Self::cols_run::<false>(b, pos, whole, end, ts, bound, batch, max, lazy, &[]),
         }
+    }
+
+    /// `run_into_cols` with the other sources' entries ahead in a list (`gather`'s `ov`): the block's
+    /// rows after the head (`pushed`; else from the block's first entry, a run going on into the
+    /// source's next block) a run at a time that takes the list's entries where they come
+    /// (`Block::run_rows_col_ov`), a row at a time where a run stops, as `run_into`'s row path does
+    /// for a row block. Before, each row the memtable held in a column block's range came through
+    /// the merge alone, and the block's run restarted after it (format 5's range reads over the
+    /// memtable +3.9 / +5.1% against format 4's, whose runs take the list).
+    #[cold]
+    #[inline(never)]
+    fn run_into_cols_ov<O: sst::Ov>(&mut self, ts: u64, batch: &mut batch::RowBatch, max: usize, lazy: &mut batch::LazyRows, ov: &mut O, pushed: bool) -> (usize, u64) {
+        let Cursor::Level { block: Some(b), pos, end, whole, .. } = self else {
+            return (0, 0);
+        };
+        // (On past the head, pushed already: `push_head_col`.)
+        if pushed {
+            b.step(pos);
+        }
+        let (whole, end) = (*whole, end.as_slice());
+        let (mut n, mut last) = (0, 0);
+        let buf = lazy.buf_of(batch, b);
+        while n < max && pos.index() < b.len() {
+            let k = pos.key();
+            if (!whole && !end.is_empty() && k >= end) || ov.stop().is_some_and(|x| k >= x) || k.len() < 8 {
+                break;
+            }
+            let (uk, kts) = (user_key(k), key_ts(k));
+            let prev = batch.last_key().map_or(0, <[u8]>::len);
+            let same = pos.shared() >= prev || (pos.shared() == 0 && batch.last_key() == Some(uk));
+            if kts > ts || same || !b.has_value(pos) {
+                break;
+            }
+            b.push_col(pos, uk, buf, batch, lazy);
+            n += 1;
+            last = kts;
+            if n < max {
+                let (m, ver) = b.run_rows_col_ov(pos, ts, max - n, batch, buf, lazy, ov);
+                #[cfg(test)]
+                COL_RUN_WITH_OV.fetch_add((m > 0) as u64, std::sync::atomic::Ordering::Relaxed);
+                if m > 0 {
+                    n += m;
+                    last = ver;
+                }
+            } else {
+                b.step(pos);
+            }
+        }
+        (n, last)
     }
 
     /// `cols_run` with a stop, out of line: a stop (a slice) live through the loop that runs
@@ -6114,8 +6173,14 @@ impl Scan {
             if !C && !off && self.sides_ok(i) && self.sides(i, resolve, batch, target)? {
                 continue;
             }
+            // (A column block's run with the other sources' entries ahead as a list, `gather`'s: out
+            // of line, the whole of it (`Scan::gathered_cols`). The loop below is then the one a column
+            // block's fill had before column runs took a list.)
+            if C && self.merge.bounded && self.gathered_cols(i, resolve, batch, target, lazy.as_deref_mut())? {
+                continue;
+            }
             // (The other sources' entries ahead in the range, taken in the run's loop.)
-            // (Format 4's only: a column block's run takes no list.)
+            // (A row block's only here: a column block's take them above.)
             let gathered = !C && self.merge.bounded && self.gather(i, resolve, batch)?;
             let mut pushed = true;
             loop {
@@ -6148,7 +6213,7 @@ impl Scan {
                 pushed = false;
             }
             if gathered {
-                self.ungather(i)?;
+                self.ungather::<C>(i)?;
                 continue;
             }
             // (The other source's head the run stopped at: a newer version or a new key, taken
@@ -6270,6 +6335,48 @@ impl Scan {
         (!next_holds).then_some(key)
     }
 
+    /// For a scan with column blocks among its sources: `gather`'s list for source `i`'s block of
+    /// columns, and, where there is one, the block's rows after the head taken with it (`Cursor::
+    /// run_into_cols_ov`), on into the source's next blocks while the list lasts, the sources then
+    /// moved and ranked again (`ungather::<true>`). False, nothing done: no list. Out of line, the
+    /// whole of it: in `fill_batch_in`'s loop it took `gather` out of a row block's fill (format 4's
+    /// code changed) and grew a column block's 1.1 kB (TPC-H q01 +0.12% in format 5).
+    #[cold]
+    #[inline(never)]
+    fn gathered_cols(&mut self, i: usize, resolve: bool, batch: &mut batch::RowBatch, target: usize, mut lazy: Option<&mut batch::LazyRows>) -> Result<bool> {
+        if !self.gather(i, resolve, batch)? {
+            return Ok(false);
+        }
+        let mut pushed = true;
+        loop {
+            let bound = self.merge.bounded.then_some(self.merge.bound.as_slice());
+            let ov = self.ov.as_deref_mut().map(|o| &mut o.0);
+            let (n, last) = self.merge.sources[i].run_into::<true, sst::Overlay>(self.ts, bound, resolve, batch, target - batch.len(), !self.zip_ok, ov, pushed, lazy.as_deref_mut());
+            if pushed || n > 0 {
+                self.zip_ok = n < ZIP_RUN;
+            }
+            if n > 0 {
+                let d = self.decided.get_or_insert_with(Vec::new);
+                d.clear();
+                d.extend_from_slice(batch.last_key().expect("a row"));
+                self.decided_ts = last;
+            }
+            // (The run goes on into the source's next block while the list lasts.)
+            let c = &mut self.merge.sources[i];
+            if batch.len() >= target || !c.block_done() {
+                break;
+            }
+            c.fill()?;
+            // (A column block's head by its key: `head` would make the block's rows.)
+            if c.head_meta().is_none() {
+                break;
+            }
+            pushed = false;
+        }
+        self.ungather::<true>(i)?;
+        Ok(true)
+    }
+
     /// The entries of the sources ranked after `i` from their heads on, read without moving the
     /// sources, into the overlay list the runs of `i`'s blocks take in their loop (`sst::Overlay`),
     /// their values referenced from `batch`. Each source's are read up to the end of what it has
@@ -6279,6 +6386,7 @@ impl Scan {
     /// source's block of rows, or an entry is what a run can't take (a deletion, an out-of-line
     /// value under `resolve`, a derived value, a long key), or range deletions or a dead-range
     /// hint want `position`.
+    #[inline(always)]
     fn gather(&mut self, i: usize, resolve: bool, batch: &mut batch::RowBatch) -> Result<bool> {
         let m = &self.merge;
         // (Only the oldest source's blocks: the others' entries over them are the newer versions
@@ -6341,7 +6449,9 @@ impl Scan {
                     }
                 }
                 Cursor::Level { block: Some(lb), pos, .. } => {
-                    if lb.derived() {
+                    // (A newer source's block of columns has no value bytes to point at: never one
+                    // in a list, L0's files being of plain blocks.)
+                    if lb.derived() || lb.is_cols() {
                         return Ok(false);
                     }
                     if peeked.len() <= np {
@@ -6512,8 +6622,9 @@ impl Scan {
 
     /// After a run with the overlay list (`gather`): each source past its entries the run took
     /// or passed (a file's at the position its block was read to, when it took all it read),
-    /// and the sources ranked again.
-    fn ungather(&mut self, i: usize) -> Result<()> {
+    /// and the sources ranked again. `C`: by their heads' keys (`head_key`: a column block's row
+    /// not made, as `position::<true>` ranks them).
+    fn ungather<const C: bool>(&mut self, i: usize) -> Result<()> {
         let m = &mut self.merge;
         let (list, peeked) = {
             let o = self.ov.as_ref().expect("a list");
@@ -6555,16 +6666,23 @@ impl Scan {
         });
         for j in out {
             m.sources[j].fill()?;
-            if let Some((k, _)) = m.sources[j].head() {
-                let at = rank_of::<false>(&m.sources, &m.rank, k);
+            let k = match C {
+                true => m.sources[j].head_key(),
+                false => m.sources[j].head().map(|(k, _)| k),
+            };
+            if let Some(k) = k {
+                let at = rank_of::<C>(&m.sources, &m.rank, k);
                 m.rank.insert(at, j);
             }
         }
         m.bound.clear();
         m.bounded = m.rank.len() > 1;
         if m.bounded {
-            let (b, _) = m.sources[m.rank[1]].head().expect("a ranked head");
-            m.bound.extend_from_slice(b);
+            let b = match C {
+                true => m.sources[m.rank[1]].head_key(),
+                false => m.sources[m.rank[1]].head().map(|(k, _)| k),
+            };
+            m.bound.extend_from_slice(b.expect("a ranked head"));
         }
         m.cur = m.rank.first().copied();
         Ok(())
@@ -10237,6 +10355,112 @@ mod tests {
         check("the memtable and an L0 file over the blocks", s.visible_ts());
         check("the memtable and an L0 file over the blocks, the snapshot before", t0);
         assert!(COL_RUN_WITH_STOP.load(Ordering::Relaxed) > stopped, "no column-block run stopped at another source's head");
+    }
+
+    /// A scan's fills over a table's column blocks with newer versions over them as a list
+    /// (storage format 5, `Cursor::run_into_cols_ov`: `gather`'s list, updates alone): in the
+    /// memtable, then in an L0 file and the memtable, at keys inside runs, at blocks' first and
+    /// last rows and at keys both newer sources hold. The column runs take the list's rows in
+    /// their loop, the newer version winning, and the rows come out as a plain scan reads them,
+    /// in fills of every size, over the whole table and a range cut inside blocks, at the
+    /// snapshot after the writes and the one before.
+    #[test]
+    fn column_block_runs_take_the_lists_rows() {
+        use crate::types::Value;
+        use std::sync::atomic::Ordering;
+        let key = |i: u32| {
+            let mut k = vec![0, 0, 0, 9, 0, 0, 0, 0];
+            k.extend_from_slice(&(i as u64 * 3).to_be_bytes());
+            k
+        };
+        let row = |i: u32, g: u32| {
+            let vals = vec![Value::Int4(i as i32), Value::Text(format!("row {i} {g}").into()), Value::Int8(i as i64 * 7 + g as i64)];
+            let mut b = vec![row::ROW_HEADER];
+            sst::put_varint(&mut b, 100 + g as u64);
+            b.extend(row::encode_row(&vals));
+            Bytes::from(b)
+        };
+        let n = 6000u32;
+        let dir = tempfile::tempdir().unwrap();
+        let o = StoreOptions { memtable_bytes: 256 << 10, sync: false, background: false, target_file_bytes: 1 << 20, colblocks: true, ..Default::default() };
+        let s = Store::open(dir.path(), o).unwrap();
+        for c in (0..n).collect::<Vec<_>>().chunks(500) {
+            s.commit(c.iter().map(|&i| (key(i), Some(row(i, 0)))).collect(), |_| Ok(())).unwrap();
+        }
+        s.flush_memtables().unwrap();
+        s.compact().unwrap();
+        assert!(s.view().l1.iter().all(|f| f.meta.cols), "the table in column blocks");
+        // (The blocks' last rows and the next blocks' first.)
+        let ends: Vec<u32> = {
+            let v = s.view();
+            let mut e = Vec::new();
+            for f in &v.l1 {
+                for j in 0..f.block_count() {
+                    let uk = user_key(f.block_last_key(j));
+                    if uk.len() == 16 {
+                        let i = (u64::from_be_bytes(uk[8..16].try_into().unwrap()) / 3) as u32;
+                        e.extend([i, i + 1].into_iter().filter(|&x| x < n));
+                    }
+                }
+            }
+            e
+        };
+        assert!(ends.len() > 10, "the table's blocks: {}", ends.len());
+        let t0 = s.visible_ts();
+        let ranges = [(key(0), key(n)), (key(17), key(n - 23))];
+        let check = |what: &str, ts: u64| {
+            for (lo, hi) in &ranges {
+                let plain: Vec<(Vec<u8>, Bytes)> = s.scan(lo, hi, ts).map(|e| e.unwrap()).collect();
+                for max in [1usize, 7, 256, 4096] {
+                    let mut sc = s.scan(lo, hi, ts);
+                    let (mut b, mut lazy) = (batch::RowBatch::default(), batch::LazyRows::default());
+                    let mut got: Vec<(Vec<u8>, Vec<u8>)> = Vec::new();
+                    loop {
+                        b.clear();
+                        lazy.clear();
+                        sc.fill_batch_lazy(&mut b, max, None, &mut lazy).unwrap();
+                        if b.is_empty() {
+                            break;
+                        }
+                        lazy.make_all(&mut b);
+                        for i in 0..b.len() {
+                            let (k, v) = b.get(i);
+                            got.push((k.to_vec(), v.to_vec()));
+                        }
+                    }
+                    assert_eq!(got.len(), plain.len(), "{what}: rows in fills of {max}");
+                    for (g, p) in got.iter().zip(&plain) {
+                        assert_eq!((g.0.as_slice(), g.1.as_slice()), (p.0.as_slice(), &p.1[..]), "{what}: fills of {max}");
+                    }
+                }
+            }
+        };
+        let updates = |keep: &dyn Fn(u32) -> bool, g: u32| -> Vec<(Vec<u8>, Option<Bytes>)> {
+            let mut w: Vec<u32> = (0..n).filter(|&i| keep(i)).collect();
+            w.sort();
+            w.dedup();
+            w.into_iter().map(|i| (key(i), Some(row(i, g)))).collect()
+        };
+        let took = COL_RUN_WITH_OV.load(Ordering::Relaxed);
+        // (The cut range ends inside a block, past its first row.)
+        assert!(!ends.contains(&(n - 23)), "the cut range's end at a block's first row");
+        // The memtable over the first half of the blocks: one row in five, and every block's first
+        // and last. (The cut range ends in a block no entry of the list is in: its run stops at
+        // the list's limit, past which the merge has the range's end.)
+        let ends2 = ends.clone();
+        s.commit(updates(&|i| i < n / 2 && (i % 5 == 2 || ends2.contains(&i)), 1), |_| Ok(())).unwrap();
+        check("the memtable over the blocks", s.visible_ts());
+        check("the memtable over the blocks, the snapshot before", t0);
+        assert!(COL_RUN_WITH_OV.load(Ordering::Relaxed) > took, "no column-block run took the list's rows");
+        // An L0 file of those, and the memtable over both: one row in seven, some at keys the
+        // file holds too.
+        s.flush_memtables().unwrap();
+        assert!(!s.view().l0.is_empty(), "an L0 file over the blocks");
+        let t1 = s.visible_ts();
+        s.commit(updates(&|i| i % 7 == 3 || i % 10 == 2, 2), |_| Ok(())).unwrap();
+        check("the memtable and an L0 file over the blocks", s.visible_ts());
+        check("the memtable and an L0 file over the blocks, the snapshot between", t1);
+        check("the memtable and an L0 file over the blocks, the snapshot before", t0);
     }
 
     /// A bare count over a table's column blocks (storage format 5, `Scan::fill_count_cols`)
