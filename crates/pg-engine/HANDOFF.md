@@ -31631,6 +31631,22 @@ updates are HOT). A prepared statement's PREPARE (and Parse) plans in roll, wher
 more (19 scans for 18 over 7 EXECUTEs): under `ExecCtx::defer_estimates` the probe should count nothing, or not run with
 the binding deferred (agent 361).
 
+## A PREPARE's end probe, an UPDATE's own new entries, and copy_stored_rows' count (agent 352)
+
+Correctness and a test, off the hot path; no cells. cand/a352-41, the Left of "The planner's end probe walks dead
+entries as 18.6's does". (1) roll plans a statement at PREPARE (and Parse) where 18.6 only analyzes. A probe made while
+estimates are deferred (`ExecCtx::estimates_deferred`) counts and marks nothing, and marks the binding deferred, so the
+first EXECUTE plans again and probes there, as in 18.6 (agent 361's design). With a parameter: 18 scans over 7 EXECUTEs;
+without one, the first EXECUTE's 2. (2) An UPDATE through an index whose new versions aren't HOT counted their entries
+in idx_tup_read: the scan's marks walk them after the rows pass. 18.6 copies a leaf page whole and never sees entries
+added to it afterwards (202 for 376 on 200 rows). `Kills` leaves out the scan's own command's new versions
+(`Heap::own_new_version`: its xid and command, `Kills::passed_own`). A key-changing UPDATE's new entry on a later leaf,
+which 18.6 reads, isn't counted either. (3) `big_tables::copy_stored_rows` read a process-wide counter that the tests
+running beside it bumped (5994 for 2994), as did `a_filtered_or_updating_scan_reads_heap_order` (parallel scans started,
+14 for 13): both read the session thread's count now (`dml::stored_copy_rows`, `parscan::started_here`). Golden
+`a352_hot_reads` (18.6); mutants: counting at PREPARE, and counting the own new entries, each fail it. Reviews: 361
+(paths.rs, exec/mod.rs), 351 (heapsim, Kills), 356 (parscan.rs).
+
 ## Where the LIMIT statements' time goes, stacked no-op casts dropped at planning, a window's Sort holds PostgreSQL's tuple (agent 361)
 
 After "A plain run executes the join tree EXPLAIN shows": the profile the coordinator asked for of the
