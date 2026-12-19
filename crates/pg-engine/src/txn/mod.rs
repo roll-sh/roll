@@ -3517,6 +3517,80 @@ impl TxnState {
             .map(|(k, e)| (k.0.clone(), e.v.clone()))
     }
 
+    /// Where a reader of [start, end) in key order (`desc`: from its end back) may cut the
+    /// range so that its first part holds `n` of the buffer's writes: None when the range
+    /// holds no more than `n`. Forward, the part is [start, cut) and the rest [cut, end);
+    /// backward, the part is [cut, end) and the rest [start, cut).
+    ///
+    /// A scan of a range copies the buffer's writes in it when it is made (`mem_in`), however
+    /// few rows are read: the first or the last entry of an index the transaction has put N
+    /// entries in cost N copies, and a transaction reading it after every insert N * N (max(id)
+    /// then INSERT, 8,000 times: 5.7 s). A scan of a range is the scan of a part of it followed
+    /// by the scan of the rest, wherever the cut: the scan node (`ScanNode::seek`) reads a
+    /// range it has written much in by such parts, each the next of them only when it is
+    /// reached. A walk of `n` + 1 of the buffer's keys; nothing is copied.
+    pub fn own_cut(&self, start: &[u8], end: &[u8], n: usize, desc: bool) -> Option<Vec<u8>> {
+        // (The buffer's keys descend: its range read backwards is in key order.)
+        let range = self.writes.range::<WK, _>(wk_range(start, end));
+        if desc {
+            let mut it = range.map(|(k, _)| &k.0);
+            let at = it.nth(n.checked_sub(1)?)?;
+            it.next()?;
+            Some(at.clone())
+        } else {
+            // (The next write's key: the part holds `n` writes, and the cut is a key of the
+            // range, which means the same to the buffer and to the store. Not the `n`-th
+            // write's key and a zero byte: the store's keys carry their version after the
+            // key (`storage::mvcc_key`), so such a bound sorts before every stored version
+            // of that key; the store's side of the rest then gave the key's row, whose
+            // delete was in the first part (a count of 0 came out 2; agent 352).)
+            let mut it = range.rev().map(|(k, _)| &k.0);
+            it.nth(n.checked_sub(1)?)?;
+            Some(it.next()?.clone())
+        }
+    }
+
+    /// The buffer's writes of the first part of [start, end), in key order (`desc`: its last
+    /// part, backwards), `n` of them at most, and with more than `n` in the range the cut
+    /// (`own_cut`'s): one walk of the range, which the scan made of them walked anyway. A
+    /// range of no more than `n` writes costs what it cost.
+    #[allow(clippy::type_complexity)]
+    fn own_part(&self, start: &[u8], end: &[u8], n: usize, desc: bool) -> (Vec<(Vec<u8>, Option<Bytes>)>, Option<Vec<u8>>) {
+        let range = self.writes.range::<WK, _>(wk_range(start, end)).map(|(k, e)| (k.0.clone(), e.v.clone()));
+        let more = n.saturating_add(1);
+        // (The buffer's keys descend: its range read backwards is in key order.)
+        let mut own: Vec<_> = if desc { range.take(more).collect() } else { range.rev().take(more).collect() };
+        if own.len() <= n {
+            return (own, None);
+        }
+        // (Forward the write past the part is the cut, and not the part's; backward the cut
+        // is the part's first key.)
+        let past = own.pop().expect("more than n").0;
+        let cut = if desc { own.last().expect("n writes").0.clone() } else { past };
+        (own, Some(cut))
+    }
+
+    /// Debug builds: the scans of the two parts `own_cut` makes of [start, end) give, one
+    /// after the other, what the scan of the whole range gives (the keys and the values as
+    /// stored), as the snapshot `s` sees it. Ranges of many writes are left out: the check
+    /// copies them whole, which is what the parts are there to avoid.
+    #[cfg(debug_assertions)]
+    pub fn check_cut(&self, start: &[u8], end: &[u8], cut: &[u8], s: &Snap, desc: bool) {
+        if self.writes.range::<WK, _>(wk_range(start, end)).take(2001).count() > 2000 {
+            return;
+        }
+        let all = |a: &[u8], b: &[u8]| -> Option<Vec<(Vec<u8>, Bytes)>> {
+            match desc {
+                true => self.scan_rev(a, b, Some(s)).collect::<Result<Vec<_>>>().ok(),
+                false => self.scan_snap(a, b, s).raw().collect::<Result<Vec<_>>>().ok(),
+            }
+        };
+        let (first, second) = if desc { ((cut, end), (start, cut)) } else { ((start, cut), (cut, end)) };
+        let (Some(whole), Some(mut parts), Some(rest)) = (all(start, end), all(first.0, first.1), all(second.0, second.1)) else { return };
+        parts.extend(rest);
+        assert!(whole == parts, "a range read in two parts at {cut:?} ({start:?}..{end:?}, desc {desc}): {} rows whole, {} in parts", whole.len(), parts.len());
+    }
+
     /// What lies under the buffer in [start, end): the spilled writes as of journal mark
     /// `mark`, over the store at `ts` (rows as stored: `TxnScan` puts their out-of-line
     /// values back).
@@ -3694,22 +3768,34 @@ impl TxnState {
 
     /// Scan [start, end) as of the snapshot `s`.
     pub fn scan_snap(&self, start: &[u8], end: &[u8], s: &Snap) -> TxnScan {
+        self.scan_snap_part(start, end, s, usize::MAX).0
+    }
+
+    /// `scan_snap` of the first part of [start, end) alone when the buffer holds more than
+    /// `n` writes in the range: the scan of [start, cut), and the cut (`own_cut`: the rest is
+    /// [cut, end), for the caller to scan when the part has been read).
+    pub fn scan_snap_part(&self, start: &[u8], end: &[u8], s: &Snap, n: usize) -> (TxnScan, Option<Vec<u8>>) {
         self.catch_up(s);
         let st = s.st.borrow();
         if st.mark < self.journal_base {
             // Taken before the last spill: none of the buffer, the runs as they were.
             let src = self.toast_source(start, end, st.ts, st.mark as u64, OwnVals::Runs);
-            return TxnScan::new(Vec::new(), self.lower(start, end, st.ts, st.mark as u64), src);
+            return (TxnScan::new(Vec::new(), self.lower(start, end, st.ts, st.mark as u64), src), None);
         }
         // (The runs as of the mark, as `snap_get` reads them.)
         let mark = st.mark as u64;
         if st.prev.is_empty() {
+            let (own, cut) = self.own_part(start, end, n, false);
+            let end = cut.as_deref().unwrap_or(end);
             let src = self.toast_source(start, end, st.ts, mark, OwnVals::Now);
-            return TxnScan::new(self.mem_in(start, end).collect(), self.lower(start, end, st.ts, mark), src);
+            return (TxnScan::new(own, self.lower(start, end, st.ts, mark), src), cut);
         }
+        // (The snapshot's own record of the writes since: the cut by a walk of its own.)
+        let cut = if n == usize::MAX { None } else { self.own_cut(start, end, n, false) };
+        let end = cut.as_deref().unwrap_or(end);
         let own = self.snap_own(start, end, &st);
         let src = self.toast_source(start, end, st.ts, mark, OwnVals::Snap(&st));
-        TxnScan::new(own.into_iter().collect(), self.lower(start, end, st.ts, mark), src)
+        (TxnScan::new(own.into_iter().collect(), self.lower(start, end, st.ts, mark), src), cut)
     }
 
     /// `scan_snap` of a range none of our writes can be in, read from a kept hot range
@@ -3800,23 +3886,32 @@ impl TxnState {
     /// deletions of ours, another snapshot): make a new one. `it` keeps reading rows as stored
     /// if it did.
     pub fn reseek_snap(&self, it: &mut TxnScan, start: &[u8], end: &[u8], s: &Snap) -> bool {
+        self.reseek_snap_part(it, start, end, s, usize::MAX).is_some()
+    }
+
+    /// `reseek_snap` over the first part of [start, end) alone when the buffer holds more
+    /// than `n` writes in the range (`scan_snap_part`): Some(the cut, if it was cut); None:
+    /// not such a scan.
+    pub fn reseek_snap_part(&self, it: &mut TxnScan, start: &[u8], end: &[u8], s: &Snap, n: usize) -> Option<Option<Vec<u8>>> {
         self.catch_up(s);
         let st = s.st.borrow();
         if st.mark < self.journal_base || !st.prev.is_empty() || self.runs.is_some() {
-            return false;
+            return None;
         }
         let mark = st.mark as u64;
         if !self.own_excluded(start, end, mark).is_empty() {
-            return false;
+            return None;
         }
         let Lower::Store(store) = &mut it.inner.lower else {
-            return false;
+            return None;
         };
+        let (own, cut) = self.own_part(start, end, n, false);
+        let end = cut.as_deref().unwrap_or(end);
         if !store.reseek(start, end, st.ts) {
-            return false;
+            return None;
         }
         let o = &mut it.inner;
-        o.upper = self.mem_in(start, end).collect::<Vec<_>>().into_iter().map(Ok as BufFn);
+        o.upper = own.into_iter().map(Ok as BufFn);
         o.upper_head = None;
         o.upper_done = false;
         o.lower_head = None;
@@ -3828,33 +3923,50 @@ impl TxnState {
             it.src = self.toast_source(start, end, st.ts, mark, OwnVals::Now);
             it.reader = None;
         }
-        true
+        Some(cut)
     }
 
     /// Scan [start, end) in descending key order, as of the snapshot `s` (None: the
     /// transaction's current one, with all its writes).
     pub fn scan_rev(&self, start: &[u8], end: &[u8], s: Option<&Snap>) -> TxnRevScan {
-        let (ts, own, mark, src) = match s {
+        self.scan_rev_part(start, end, s, usize::MAX).0
+    }
+
+    /// `scan_rev` of the last part of [start, end) alone when the buffer holds more than `n`
+    /// writes in the range, for a scan as of a snapshot: the scan of [cut, end), and the cut
+    /// (`own_cut`: the rest is [start, cut)). The transaction's current view (no snapshot) is
+    /// never cut: its rest, read later, would see later writes.
+    pub fn scan_rev_part(&self, start: &[u8], end: &[u8], s: Option<&Snap>, n: usize) -> (TxnRevScan, Option<Vec<u8>>) {
+        let (ts, own, mark, src, cut) = match s {
             Some(s) => {
                 self.catch_up(s);
                 let st = s.st.borrow();
                 if st.mark < self.journal_base {
                     let src = self.toast_source(start, end, st.ts, st.mark as u64, OwnVals::Runs);
-                    (st.ts, BTreeMap::new(), st.mark as u64, src)
-                } else {
+                    (st.ts, BTreeMap::new(), st.mark as u64, src, None)
+                } else if st.prev.is_empty() {
+                    let (own, cut) = self.own_part(start, end, n, true);
+                    let start = cut.as_deref().unwrap_or(start);
                     let src = self.toast_source(start, end, st.ts, st.mark as u64, OwnVals::Snap(&st));
-                    (st.ts, self.snap_own(start, end, &st), st.mark as u64, src)
+                    (st.ts, own.into_iter().collect(), st.mark as u64, src, cut)
+                } else {
+                    let cut = if n == usize::MAX { None } else { self.own_cut(start, end, n, true) };
+                    let start = cut.as_deref().unwrap_or(start);
+                    let src = self.toast_source(start, end, st.ts, st.mark as u64, OwnVals::Snap(&st));
+                    (st.ts, self.snap_own(start, end, &st), st.mark as u64, src, cut)
                 }
             }
             None => {
                 let src = self.toast_source(start, end, self.snapshot_ts, LATEST, OwnVals::Now);
-                (self.snapshot_ts, self.mem_in(start, end).collect(), LATEST, src)
+                (self.snapshot_ts, self.mem_in(start, end).collect(), LATEST, src, None)
             }
         };
-        TxnRevScan {
-            inner: Overlay::new(own.into_iter().rev().map(Ok as BufFn), self.lower_rev(start, end, ts, mark), true),
+        let from = cut.as_deref().unwrap_or(start);
+        let scan = TxnRevScan {
+            inner: Overlay::new(own.into_iter().rev().map(Ok as BufFn), self.lower_rev(from, end, ts, mark), true),
             src,
-        }
+        };
+        (scan, cut)
     }
 
     /// The store and the time snapshot `s` reads it at, when this transaction has written

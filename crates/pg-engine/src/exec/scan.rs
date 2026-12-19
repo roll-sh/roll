@@ -887,6 +887,8 @@ pub fn open_scan(s: &ScanPlan, shared: Option<&Arc<crate::sql::plan::Plan>>, nee
             streamed: false,
             par: None,
             par_tried: false,
+            range_rest: None,
+            part_writes: PART_WRITES,
             bound: None,
             in_order: None,
             prefilter: None,
@@ -1007,6 +1009,8 @@ pub fn open_scan(s: &ScanPlan, shared: Option<&Arc<crate::sql::plan::Plan>>, nee
             streamed: false,
             par: None,
             par_tried: false,
+            range_rest: None,
+            part_writes: PART_WRITES,
             bound: None,
             in_order: None,
             prefilter: None,
@@ -1115,6 +1119,8 @@ pub fn open_scan(s: &ScanPlan, shared: Option<&Arc<crate::sql::plan::Plan>>, nee
             streamed: false,
             par: None,
             par_tried: false,
+            range_rest: None,
+            part_writes: PART_WRITES,
             bound: None,
             in_order: None,
             prefilter: None,
@@ -1301,6 +1307,8 @@ fn open_scan_as(
         streamed: false,
         par: None,
         par_tried: false,
+            range_rest: None,
+            part_writes: PART_WRITES,
         bound: ctx.scan_bound.get().filter(|b| b.0 == key).map(|b| b.1),
         in_order: None,
         prefilter: None,
@@ -2962,6 +2970,8 @@ fn dense_bitmap_scan(
         streamed: false,
         par: None,
         par_tried: false,
+            range_rest: None,
+            part_writes: PART_WRITES,
         bound: None,
         in_order: None,
         prefilter: None,
@@ -3611,6 +3621,10 @@ struct ScanNode {
     /// Such a scan read by worker threads (`parscan`), once decided (`par_tried`).
     par: Option<super::parscan::ParScan>,
     par_tried: bool,
+    /// What is left to read of the range being read, when it is read in parts (`seek`), and
+    /// how many of the transaction's writes the next part may hold.
+    range_rest: Option<(Vec<u8>, Vec<u8>)>,
+    part_writes: u32,
     /// The rows a LIMIT or a sub-select right above reads of it (`ExecCtx::scan_bound`).
     bound: Option<usize>,
     /// The range is one key of a unique index (`unique_point`): at most one row of it is
@@ -4271,6 +4285,11 @@ fn backward_order(s: &ScanPlan, key: &[u8], run: &mut Vec<(Vec<u8>, bytes::Bytes
     }
 }
 
+/// The transaction's own writes a range's first part holds at most, where a scan reads the
+/// range in parts (`ScanNode::seek`); each further part four times as many, `PART_MAX` at most.
+const PART_WRITES: u32 = 64;
+const PART_MAX: u32 = 1 << 20;
+
 impl ScanNode {
     /// How many ranges it reads (a decision's, before or after it begins: doesn't begin it).
     fn range_count(&self) -> usize {
@@ -4530,6 +4549,7 @@ impl ScanNode {
         self.skip = bound.skip;
         self.stat = bound.stat;
         self.cur_range = 0;
+        self.range_rest = None;
         self.probe = Probe::Not;
         // (The last range's iterator kept: the new one reads on with it, `seek`.)
         self.spare = self.iter.take().or(self.spare.take());
@@ -4556,6 +4576,12 @@ impl ScanNode {
     /// Starts reading the next range (false: none left), in descending key order for a
     /// backward scan.
     fn open_range(&mut self, ctx: &ExecCtx) -> Result<bool> {
+        // (What is left of the range being read, `seek`: its next part.)
+        if let Some((start, end)) = self.range_rest.take() {
+            self.seek(&start, &end, ctx);
+            return Ok(true);
+        }
+        self.part_writes = PART_WRITES;
         let i = self.cur_range;
         let b = self.begin(ctx)?;
         let Some((start, end)) = ranges_of(&self.phase, b).get(i).cloned() else {
@@ -4573,16 +4599,31 @@ impl ScanNode {
     }
 
     /// Reads entries `[start, end)` next, in the scan's direction.
+    ///
+    /// A range the transaction has written much in is read in parts, `range_rest` holding what is
+    /// left of it (`TxnState::own_cut`): a scan copies the transaction's writes in its range
+    /// when it is made, and a reader of a range's first rows (an index's first or last entry,
+    /// a LIMIT's rows) paid for every write in it, each time. The parts' scans one after the
+    /// other are the range's scan: a statement's snapshot sees the same whenever it is read.
+    /// Not a scan without one (the transaction's view as it is now: a later part would see
+    /// later writes), nor a skip scan's ranges (it seeks within them itself).
     fn seek(&mut self, start: &[u8], end: &[u8], ctx: &ExecCtx) {
         debug_assert!(matches!(self.phase, Phase::Begun(_)), "a scan read before it began");
         let txn = ctx.txn.borrow();
         let snap = ctx.snapshot();
+        self.range_rest = None;
+        // (The writes a part may hold: the scans below stop taking the transaction's writes
+        // there and say where, in the walk of them they make anyway.)
+        let part = match (&snap, &self.skip) {
+            (Some(_), None) => self.part_writes as usize,
+            _ => usize::MAX,
+        };
         // (The last range's iterator read on over this one, when it can be: its sources keep
         // their blocks.)
         if !self.rev
             && let Some(s) = snap.as_deref()
             && let Some(StoreIter::Fwd(mut it)) = self.spare.take()
-            && txn.reseek_snap(&mut it, start, end, s)
+            && let Some(cut) = txn.reseek_snap_part(&mut it, start, end, s, part)
         {
             if self.toast.is_some()
                 && let Some(src) = it.source()
@@ -4590,13 +4631,22 @@ impl ScanNode {
                 self.toast = Some(std::cell::RefCell::new(crate::txn::toast::Reader::new(src.clone())));
             }
             self.iter = Some(StoreIter::Fwd(it));
+            drop(txn);
+            self.cut_at(cut, start, end, ctx);
             return;
         }
+        let mut cut = None;
         self.iter = Some(if self.rev {
-            StoreIter::Rev(Box::new(txn.scan_rev(start, end, snap.as_deref())))
+            let (it, c) = txn.scan_rev_part(start, end, snap.as_deref(), part);
+            cut = c;
+            StoreIter::Rev(Box::new(it))
         } else {
             let it = match snap.as_deref() {
-                Some(s) => txn.scan_snap(start, end, s),
+                Some(s) => {
+                    let (it, c) = txn.scan_snap_part(start, end, s, part);
+                    cut = c;
+                    it
+                }
                 None => txn.scan(start, end),
             };
             // A plain scan of a table's rows reads them as stored: the out-of-line values of
@@ -4615,9 +4665,24 @@ impl ScanNode {
                 _ => it,
             }))
         });
+        drop(txn);
+        self.cut_at(cut, start, end, ctx);
         if ctx.sess.db.store.colblocks() {
             self.seek_cols();
         }
+    }
+
+    /// `seek` opened [start, end) as far as `cut` only (None: all of it): what is left of the
+    /// range, for `open_range`, and a part four times the size next.
+    fn cut_at(&mut self, cut: Option<Vec<u8>>, start: &[u8], end: &[u8], ctx: &ExecCtx) {
+        let Some(cut) = cut else { return };
+        #[cfg(debug_assertions)]
+        if let Some(s) = ctx.snapshot().as_deref() {
+            ctx.txn.borrow().check_cut(start, end, &cut, s, self.rev);
+        }
+        let _ = ctx;
+        self.part_writes = (self.part_writes * 4).min(PART_MAX);
+        self.range_rest = Some(if self.rev { (start.to_vec(), cut) } else { (cut, end.to_vec()) });
     }
 
     /// `seek`'s scan of a table's rows in their order, in a store writing column blocks (storage
@@ -4950,6 +5015,7 @@ impl ScanNode {
                 // (The key's first entry names a version the snapshot doesn't see: its range
                 // is read as a scan, that entry again among the rest.)
                 self.cur_range = 0;
+                self.range_rest = None;
                 return Ok(());
             }
         }
@@ -5022,7 +5088,7 @@ impl ScanNode {
                 i += 1;
             }
         }
-        let continues = !distinct && i == n && (self.iter.is_some() || self.cur_range < self.range_count());
+        let continues = !distinct && i == n && (self.iter.is_some() || self.range_rest.is_some() || self.cur_range < self.range_count());
         if more.is_empty() && !continues {
             self.rb.set_pos(self.erow[j] as usize);
             if let Some(k) = &mut self.kills {
@@ -5248,7 +5314,7 @@ impl ScanNode {
                 i += 1;
             }
         }
-        let continues = !distinct && i == n && (self.iter.is_some() || self.cur_range < self.range_count());
+        let continues = !distinct && i == n && (self.iter.is_some() || self.range_rest.is_some() || self.cur_range < self.range_count());
         if more.is_empty() && !continues {
             self.rb.set_pos(self.erow[j] as usize);
             if let Some(k) = &mut self.kills {
@@ -5707,6 +5773,7 @@ impl ScanNode {
     /// The scan's range read again from its start.
     fn restart(&mut self) {
         self.cur_range = 0;
+        self.range_rest = None;
         self.spare = self.iter.take();
         self.rb.clear();
         self.erow.clear();
@@ -8679,6 +8746,8 @@ impl Node for ScanNode {
             owned,
             par,
             par_tried,
+            range_rest,
+            part_writes: _,
             run,
             pending,
             one_run: _,
@@ -8702,6 +8771,7 @@ impl Node for ScanNode {
             Phase::Bound { ranges, .. } | Phase::Begun(ranges) => ranges.truncate(1),
         }
         *cur_range = 0;
+        *range_rest = None;
         *iter = None;
         rb.clear();
         *rb_max = RB_MIN as u32;
@@ -8920,6 +8990,7 @@ impl ScanNode {
     /// name versions the snapshot doesn't see.
     fn end_point_range(&mut self) {
         self.cur_range = self.range_count();
+        self.range_rest = None;
         self.fetched.clear();
         self.erow.clear();
         self.epos = 0;
@@ -10492,6 +10563,8 @@ fn keyed_scan(s: &ScanPlan, plan: ScanPlan, ix: &Index, keys: Keys, lock: Option
         streamed: false,
         par: None,
         par_tried: false,
+            range_rest: None,
+            part_writes: PART_WRITES,
         bound: None,
         in_order: None,
         prefilter: None,

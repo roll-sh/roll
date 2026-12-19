@@ -34064,6 +34064,55 @@ its inner side runs (it was skipped), and (b) a build's error over an empty oute
   binaries, checked 516, regress 51148/51150 (0 newly differing), iso 1647/1648, dump 14609; exec:: lib tests 63.
   Replayed onto `066ea0b2c9` (agent 361's set operations, `nodes.rs`'s set-operation nodes) unchanged.
 
+## A range the transaction has written much in, read in parts (agent 363)
+
+Handed in as `cand/a363-27`. `txn/mod.rs` (`own_part`, `own_cut`, `scan_snap_part`, `reseek_snap_part`,
+`scan_rev_part`, `check_cut`), `exec/scan.rs` (`ScanNode::seek`, `open_range`, `cut_at`; `range_rest`, `part_writes`).
+- A scan copies the transaction's buffered writes in its range when it is made (`mem_in`), whatever is read of
+  it, so a reader of a range's first rows paid for every write in it: a transaction asking for an index's last
+  entry after each of N inserts copied N entries N times. One transaction, a PL/pgSQL loop of 8,000 steps:
+  max(id) then INSERT 5.4 s, ORDER BY id DESC LIMIT 1 8.8 s, a LIMIT 1 over the table 3.5 s, one INSERT of
+  8,000 rows with a row trigger reading max(id) 7.5 s, against 0.1 s for the plain inserts.
+- A scan of a range is the scan of a part of it and then of the rest, wherever the cut. The scan node opens
+  the part holding the range's first 64 buffered writes (its last 64, backwards) and keeps the rest
+  (`range_rest`); `open_range` opens the rest's next part (256 writes, 1,024, ...) before the next range.
+  The constructors find the cut in the walk of the buffer they make anyway (`own_part`: they stop at the
+  part's writes and return the next one's key), so a range holding fewer writes costs what it cost.
+- Only scans as of a snapshot: every part reads the snapshot's view whenever it is opened (`reseek_snap`
+  refuses once the statement has written since, and the scan is made from the snapshot's record; agent 352).
+  The transaction's current view (`txn.scan`) and a skip scan's ranges are read whole. The cut is always a
+  key of the buffer: the store's keys carry their version after the key, so a made-up bound "key + a zero
+  byte" sorts before every stored version of that key, and the first draft gave a deleted row again at each
+  cut (golden a148_delete_cursor: a count of 0 came out 2; found by the debug check).
+- Debug builds compare the two parts' scans with the whole range's at every cut (`check_cut`, ranges of up
+  to 2,000 writes). `tests/own_writes_ends.rs`: random histories (hundreds of the transaction's own rows,
+  deletes, key changes, savepoints rolled back, range deletes, a buffer that spills), whole ordered reads
+  both ways, cursors read in steps while the transaction writes on, statements that write into the range
+  they read (forwards, backwards, keys moved forward), hundreds of committed rows deleted and updated.
+  Mutants, each fails it: the part keeps the write at the cut; a backward cut one write too far; the rest
+  dropped; (first draft) the zero-byte cut. Golden suite and parallel_scan on verify and verify-checked.
+- Pair, dist, lane a (foreign load 5.7 cores: stated, not under the bar; the effect is 6 to 21 times), base
+  659f70827d, 8,000 steps, three runs, ms: max then INSERT 5,408 / 5,278 / 8,871 -> 722 / 725 / 668; min
+  5,142 / 6,306 / 7,044 -> 796 / 897 / 901; ORDER BY DESC LIMIT 1 8,806 / 12,349 / 12,975 -> 875 / 1,004 /
+  889; LIMIT 1 3,478 / 3,348 / 4,294 -> 199 / 220 / 159; the row trigger 7,475 / 10,447 / 10,364 -> 1,044 /
+  1,096 / 1,091. At 32,000 steps: max then INSERT 186.7 s -> 2.8 s, LIMIT 1 132.6 s -> 0.9 s (linear now).
+- Controls by the engine's user instructions (perf stat; two runs agree to four digits; times under that
+  load swing by a third), millions, base -> new: plain INSERT with a primary key and an index 335.4 -> 335.4
+  (0.9999); a foreign key's child 739.9 -> 739.6 (1.0000); a unique secondary index 372.7 -> 372.6 (0.9997);
+  a point probe then INSERT 570.3 -> 571.8 (1.0027); a count over a 10-row range then INSERT 931.3 -> 932.5
+  (1.0014); max then INSERT 14,227 -> 2,406 (0.169).
+- Left: the two controls above 1.000 (+0.27%, +0.14%: about 190 and 150 instructions a loop step) move only
+  inside a transaction that holds buffered writes, the workload the change makes linear; statements without
+  buffered writes don't take the split. The residue is the bookkeeping: the rest's slot taken in
+  `open_range`, the part's counter, the constructors returning (scan, cut), a node 56 bytes larger; the first
+  version, with a walk of its own for the cut, was +1.64% on the point probe. Not trimmed further (the
+  coordinator's call). SP-GiST's count in `quad_insert_check` (`exec/dml.rs`) is a scan of its own and as
+  before: 8,000 single-row inserts 3.4 s, 32,000 128.7 s. `toast_source` still copies a table's own
+  out-of-line values at each part. The four point reads (`first_snap`, `end_snap`, `end_now`,
+  `first_latest`) still leave a range with a write of the transaction's to the scan; the planner's end probe
+  then opens one part (a first version answered them from a first-row scan: no measured gain, not kept;
+  branch work-a363-memin).
+
 ## regress's spgist.sql: an SP-GiST index's split counted once a statement (agent 360)
 
 Handed in as `cand/a360-39`. `exec/dml.rs` (`quad_insert_check`), `exec/mod.rs` (`ExecCtx::spgist_split`).
