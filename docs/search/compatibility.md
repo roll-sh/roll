@@ -582,7 +582,13 @@ backend roles; inside a string they stay the comma-joined text). The
   searched, sorted or aggregated on such a multi-field or target under a mask: the clear
   values answered before, hashes or `No mapping found` now; copying a masked value into
   another field must not be a way around the mask), and a get's or `_mget`'s
-  `stored_fields` answer neither when stored, only the masked field's own hash; a document's several values come in the
+  `stored_fields` answer neither when stored, nor the masked field itself, as a search's
+  `stored_fields` don't (a get answered a masked stored string's hash, a stored date's hash
+  of its stored form, and a stored number or boolean as stored; a masked field's one hash is
+  read from `_source`, `fields` or its doc values); an unmapped value `fields` reads with
+  `include_unmapped` is that hash too (it was a hash of the hash); a mask that names a
+  `flat_object`'s root (`masked_fields: ["flat"]`) unmaps the root and leaves the keys in
+  `_source` as stored, since `_source` is masked by leaf path: mask the keys (`flat.*`); a document's several values come in the
   hashes' order, where OpenSearch's doc value fields keep the clear values' order; term
   vectors of a masked text field are the hash's, with no statistics, where OpenSearch answers
   the stored terms in clear; a suggester finds no term of one (the same there). Left
@@ -2656,8 +2662,10 @@ Checked against Elasticsearch 9.5.5 (captures in
     one): a term suggester listed the hidden values, `doc['flat']` answered them and a `term`
     query on `flat` confirmed a guess. The OpenSearch dialect's `flat_object` the same, for
     an `fls` exclusion and for a mask of a key (`masked_fields: ["flat.secret"]`, `flat.s*`). An alias of a hidden field is hidden with it whatever
-    its own name: `_terms_enum` lists no term through it, field caps doesn't list it, and
-    ES|QL, SQL and EQL answer `Unknown column`. An `index_filter` (field caps,
+    its own name: `_terms_enum` lists no term through it, field caps doesn't list it,
+    ES|QL, SQL and EQL answer `Unknown column`, and a get's or `_mget`'s `stored_fields`
+    answer nothing through it (they answered the hidden field's stored value under the
+    alias's name, on both dialects). An `index_filter` (field caps,
     `_terms_enum`, a point in time) on a hidden field answers the same wherever the field's
     values end, as 9.5.5 answers it: a range on a hidden date matches no index, and any other
     query on a hidden field (a range on a number, a term, `exists`) every index. A sort on a
