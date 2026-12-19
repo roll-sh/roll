@@ -170,6 +170,9 @@ pub struct Database {
     /// (a marked partition missing here was marked before this process opened the
     /// database: every snapshot sees it). `u64::MAX` while that commit is under way.
     pub detach_marks: Mutex<HashMap<u32, u64>>,
+    /// SP-GiST quad_point_ops indexes' root leaf pages as PostgreSQL has them, by index and
+    /// its filenode (`exec::dml::SpgistRoot`): what rollback doesn't undo.
+    pub spgist_roots: Mutex<HashMap<(u32, u32), crate::exec::dml::SpgistRoot>>,
     /// Catalog views leaving out partitions pending detach (`Catalog::detach_view`) made for
     /// the current catalog: (its version, what they leave out, routing_full, the view).
     detach_views: Mutex<Vec<DetachViewEntry>>,
@@ -342,6 +345,7 @@ impl Database {
             pgstat_pruned_at: AtomicU64::new(0),
             sys_rows: Mutex::new(Default::default()),
             detach_marks: Mutex::new(HashMap::new()),
+            spgist_roots: Mutex::new(HashMap::new()),
             detach_views: Mutex::new(Vec::new()),
             pending: Mutex::new(None),
             published_ts: AtomicU64::new(0),

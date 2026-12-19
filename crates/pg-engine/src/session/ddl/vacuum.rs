@@ -1130,6 +1130,10 @@ impl Ddl<'_, '_> {
     }
 
     fn measure_quiet(&mut self, t: &Table, vacuum: bool) -> Result<f64> {
+        if vacuum {
+            // (Its SP-GiST indexes' root leaf pages lose their dead tuples.)
+            crate::exec::dml::spgist_vacuumed(t.oid, &self.ctx.sess.db);
+        }
         // (A lazy VACUUM doesn't compute index expressions; when modelling the indexes
         // would, and that fails, the heap isn't modelled.)
         if vacuum && let Some(mut v) = crate::exec::sizing::vacuum(t, self.ctx).ok().flatten() {

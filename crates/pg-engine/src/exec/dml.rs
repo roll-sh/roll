@@ -1602,20 +1602,60 @@ pub fn quadrant_error() -> Error {
     crate::error::internal("getQuadrant: impossible case")
 }
 
-/// An insertion of `vals` into quad_point_ops index `bix`: a NaN point fails once the index
-/// has more points than its root page holds, and the insertion that splits the root fails
-/// with one on it.
+/// An SP-GiST quad_point_ops index's root leaf page as PostgreSQL has it (`Database::spgist_roots`,
+/// by index and filenode). Each insertion places a tuple on it until it splits, and a tuple stays
+/// there when its insertion aborts or its row is deleted, until VACUUM removes it: the page
+/// fills with those too, and its split fails (getQuadrant) with a NaN point among them, live or
+/// not. Kept while the process runs (a restart starts from the live entries).
+#[derive(Clone, Copy, Debug)]
+pub struct SpgistRoot {
+    /// The index's table (`spgist_vacuumed`).
+    table: u32,
+    /// The tuples on it, dead ones too.
+    tuples: usize,
+    /// Whether one of them is a NaN point.
+    nan: bool,
+    /// Whether it has split: insertions go through its inner tuples since, which a NaN point
+    /// fails (PostgreSQL never joins a split root again).
+    split: bool,
+}
+
+/// An insertion of `vals` into quad_point_ops index `bix`: placed on its root leaf page while
+/// that holds fewer than `SPGIST_ROOT_POINTS`; the insertion that finds it full splits it, and
+/// fails with a NaN point on it or in hand (the page stays full); once split, a NaN point fails.
 fn quad_insert_check(t: &Table, bix: &BoundIndex, vals: Option<&[Value]>, ctx: &ExecCtx) -> Result<()> {
     let Some(v) = vals.and_then(|v| v.first()) else { return Ok(()) };
     if bix.index.method != "spgist" || v.is_null() || !quad_point_index(bix, ctx) {
         return Ok(());
     }
-    // (An index this statement found split already: the point alone. Counting its entries again
-    // for each row read the statement's own buffered writes whole, a 10,000-row INSERT's
-    // quadratic: regress's spgist.sql spent 17 s of its 18 there.)
-    if ctx.spgist_split.borrow().contains(&bix.index.oid) {
-        return if nan_point(v) { Err(quadrant_error()) } else { Ok(()) };
+    let oid = bix.index.oid;
+    let key = (oid, ctx.catalog().filenodes.get(&oid).copied().unwrap_or(oid));
+    let roots = &ctx.sess.db.spgist_roots;
+    let known = roots.lock().get(&key).copied();
+    let mut root = match known {
+        Some(r) => r,
+        None => quad_root_of(t, bix, ctx)?,
+    };
+    let nan = nan_point(v);
+    if root.split {
+        return if nan { Err(quadrant_error()) } else { Ok(()) };
     }
+    let failed = if root.tuples >= SPGIST_ROOT_POINTS {
+        // (Splitting it: picksplit places every tuple on it, and this one, by quadrant.)
+        root.split = !(nan || root.nan);
+        !root.split
+    } else {
+        root.tuples += 1;
+        root.nan |= nan;
+        false
+    };
+    roots.lock().insert(key, root);
+    if failed { Err(quadrant_error()) } else { Ok(()) }
+}
+
+/// Index `bix`'s root leaf page as its live entries make it: its entries counted to one past
+/// what the page holds (more: split), and whether one of them is a NaN point.
+fn quad_root_of(t: &Table, bix: &BoundIndex, ctx: &ExecCtx) -> Result<SpgistRoot> {
     let start = index_prefix(t.oid, bix.index.id);
     let nulls = index_value_prefix(t, &bix.index, &[Value::Null], &bix.colls);
     let mut dkeys = Vec::new();
@@ -1628,28 +1668,24 @@ fn quad_insert_check(t: &Table, bix: &BoundIndex, vals: Option<&[Value]>, ctx: &
             }
         }
     }
-    let split = match dkeys.len() {
-        n if n < SPGIST_ROOT_POINTS => return Ok(()),
-        n if n > SPGIST_ROOT_POINTS => {
-            ctx.spgist_split.borrow_mut().push(bix.index.oid);
-            false
-        }
-        _ => true,
-    };
-    if nan_point(v) {
-        return Err(quadrant_error());
-    }
-    if split {
-        // (The root's points, the new one's centroid with them.)
+    let mut root = SpgistRoot { table: t.oid, tuples: dkeys.len(), nan: false, split: dkeys.len() > SPGIST_ROOT_POINTS };
+    if !root.split {
         for d in &dkeys {
             let Some(bytes) = ctx.txn.borrow().get(d)? else { continue };
             let row = decode_table_row(t, &bytes)?;
             if index_values(bix, &row, ctx)?.as_ref().and_then(|v| v.first()).is_some_and(nan_point) {
-                return Err(quadrant_error());
+                root.nan = true;
+                break;
             }
         }
     }
-    Ok(())
+    Ok(root)
+}
+
+/// VACUUM of table `table`: its indexes' root leaf pages lose their dead tuples (`SpgistRoot`),
+/// counted again from the live entries at their next insertion; a split root stays split.
+pub fn spgist_vacuumed(table: u32, db: &crate::txn::Database) {
+    db.spgist_roots.lock().retain(|_, r| r.table != table || r.split);
 }
 
 /// aminsert for an index of a native access method (`ext::index_am`): whether `bix` is one.

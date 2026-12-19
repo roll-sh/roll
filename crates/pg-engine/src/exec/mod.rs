@@ -619,10 +619,6 @@ pub struct ExecCtx<'a> {
     outer: RefCell<Vec<Rc<Row>>>,
     case_vals: RefCell<Vec<Value>>,
     subq_cache: RefCell<HashMap<usize, Rc<Vec<Row>>>>,
-    /// SP-GiST quad_point_ops indexes this statement found past their root leaf page
-    /// (`dml::quad_insert_check`): PostgreSQL never joins a split root again, so their later
-    /// insertions only check the point.
-    pub spgist_split: RefCell<Vec<u32>>,
     /// STABLE calls a scan's run-time keys ran as it bound them (`bind_call`), by subquery id:
     /// the value its conditions are checked with on each row until it binds again.
     bound_calls: RefCell<HashMap<usize, (Vec<Value>, Rc<Vec<Row>>)>>,
@@ -1263,7 +1259,6 @@ impl<'a> ExecCtx<'a> {
             outer: RefCell::new(Vec::new()),
             case_vals: RefCell::new(Vec::new()),
             subq_cache: RefCell::new(HashMap::default()),
-            spgist_split: RefCell::new(Vec::new()),
             bound_calls: RefCell::new(HashMap::default()),
             est_error: RefCell::new(None),
             est_defer: std::cell::Cell::new((false, false)),
@@ -1403,7 +1398,6 @@ impl<'a> ExecCtx<'a> {
             outer: RefCell::new(Vec::new()),
             case_vals: RefCell::new(Vec::new()),
             subq_cache: RefCell::new(HashMap::default()),
-            spgist_split: RefCell::new(Vec::new()),
             bound_calls: RefCell::new(HashMap::default()),
             est_error: RefCell::new(None),
             est_defer: std::cell::Cell::new((false, false)),
