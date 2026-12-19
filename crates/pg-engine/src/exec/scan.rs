@@ -909,7 +909,8 @@ pub fn open_scan(s: &ScanPlan, shared: Option<&Arc<crate::sql::plan::Plan>>, nee
             dscan: None,
             fmask: None,
             plain: None,
-            plain_ios: None,
+            next_mode: NEXT_UNDECIDED,
+            ios_slots: None,
             ios_est: None,
             #[cfg(debug_assertions)]
             kept_cols: None,
@@ -1033,7 +1034,8 @@ pub fn open_scan(s: &ScanPlan, shared: Option<&Arc<crate::sql::plan::Plan>>, nee
             dscan: None,
             fmask: None,
             plain: None,
-            plain_ios: None,
+            next_mode: NEXT_UNDECIDED,
+            ios_slots: None,
             ios_est: None,
             #[cfg(debug_assertions)]
             kept_cols: None,
@@ -1145,7 +1147,8 @@ pub fn open_scan(s: &ScanPlan, shared: Option<&Arc<crate::sql::plan::Plan>>, nee
             dscan: None,
             fmask: None,
             plain: None,
-            plain_ios: None,
+            next_mode: NEXT_UNDECIDED,
+            ios_slots: None,
             ios_est: None,
             #[cfg(debug_assertions)]
             kept_cols: None,
@@ -1335,7 +1338,8 @@ fn open_scan_as(
         dscan: None,
         fmask: None,
         plain: None,
-        plain_ios: None,
+        next_mode: NEXT_UNDECIDED,
+        ios_slots: None,
         ios_est: None,
         #[cfg(debug_assertions)]
         kept_cols: None,
@@ -3000,7 +3004,8 @@ fn dense_bitmap_scan(
         dscan: None,
         fmask: None,
         plain: None,
-        plain_ios: None,
+        next_mode: NEXT_UNDECIDED,
+        ios_slots: None,
         ios_est: None,
         #[cfg(debug_assertions)]
         kept_cols: None,
@@ -3616,9 +3621,14 @@ struct ScanNode {
     /// Whether `next` makes this scan's rows itself, without `emit` (`plain_rows`), once
     /// worked out.
     plain: Option<bool>,
-    /// Whether `next` makes this index-only scan's rows from its entries where they lie
-    /// (`plain_ios`), once worked out.
-    plain_ios: Option<bool>,
+    /// How `next` makes this scan's rows (`NEXT_UNDECIDED`, `NEXT_ROWS`, `NEXT_IOS`): decided
+    /// at its first row (and again after a rescan or a park), so that a scan of any other kind
+    /// pays one byte's test a row, the one its first-row test was.
+    next_mode: u8,
+    /// An index-only scan's projected columns: for each index column the place in the
+    /// projection's row (`u32::MAX`: not asked for), and how many index columns to decode
+    /// (`ios_slots`; agent 352's review). Made when `proj` or `ios_cols` is set.
+    ios_slots: Option<(Box<[u32]>, usize)>,
     /// A table past the heap model, while `next_plain_ios` reads a batch of entries: whether
     /// its rows are heap fetches (`ios_location`'s answer for every row of such a table).
     ios_est: Option<bool>,
@@ -3689,6 +3699,26 @@ struct ScanNode {
 /// Index scans rescanned in place (`ScanNode::rescan_index`), for tests.
 #[doc(hidden)]
 pub static INDEX_RESCANS: crate::counter::Counter = crate::counter::Counter::new();
+
+/// `ScanNode::next_mode`: not decided yet (its first row, or after a rescan or a park).
+const NEXT_UNDECIDED: u8 = 0;
+/// `ScanNode::next_mode`: rows by `next`'s loop (`next_raw_ref`, `plain_rows`, `emit`).
+const NEXT_ROWS: u8 = 1;
+/// `ScanNode::next_mode`: an index-only scan's rows made from its entries where they lie
+/// (`next_plain_ios`).
+const NEXT_IOS: u8 = 2;
+
+/// An index-only scan's index columns `cols` against the projection's columns `proj`: each
+/// column's place in the projection's row (`u32::MAX`: not asked for), and how many index
+/// columns to decode (up to the last asked for).
+fn ios_slots_of(cols: &[(usize, crate::types::DataType, bool)], proj: &[u32]) -> (Box<[u32]>, usize) {
+    let slots: Box<[u32]> = cols
+        .iter()
+        .map(|c| proj.iter().position(|&p| p as usize == c.0).map_or(u32::MAX, |i| i as u32))
+        .collect();
+    let read = slots.iter().rposition(|&s| s != u32::MAX).map_or(0, |i| i + 1);
+    (slots, read)
+}
 
 /// Rows a sequential scan passed over unmade for an OFFSET (`ScanNode::skip_rows`; tests).
 #[doc(hidden)]
@@ -4593,7 +4623,7 @@ impl ScanNode {
         // (A `plain_ios` scan reads its entries from `erb` itself: the last range's go, and
         // it is decided again at its first row.)
         self.erb.clear();
-        self.plain_ios = None;
+        self.next_mode = NEXT_UNDECIDED;
         self.ios_est = None;
         self.owned = false;
         self.batch = FETCH_BATCH_MIN as u32;
@@ -6803,15 +6833,22 @@ impl ScanNode {
         let Some(proj) = self.proj.as_deref() else {
             return self.index_row(cols, key, entry, ctx);
         };
+        let made;
+        let (slots, read) = match &self.ios_slots {
+            Some((s, r)) => (&s[..], *r),
+            None => {
+                made = ios_slots_of(cols, proj);
+                (&made.0[..], made.1)
+            }
+        };
         let mut row = vec![Value::Null; proj.len()];
         // (Past the table and index ids.)
         let mut pos = 8;
-        let read = cols.iter().rposition(|c| proj.contains(&(c.0 as u32))).map_or(0, |i| i + 1);
-        for (col, ty, desc) in &cols[..read] {
+        for ((_, ty, desc), &slot) in cols[..read].iter().zip(slots) {
             match crate::storage::keys::decode_index_value(entry, &mut pos, ty, *desc) {
                 Some(v) => {
-                    if let Some(i) = proj.iter().position(|&c| c as usize == *col) {
-                        row[i] = v;
+                    if slot != u32::MAX {
+                        row[slot as usize] = v;
                     }
                 }
                 None => return Ok(pick_columns(self.index_row(cols, key, entry, ctx)?, proj)),
@@ -8641,7 +8678,10 @@ impl Node for ScanNode {
             || p.mark.is_some()
             || p.with_key
             || p.sys
-            || self.ios_cols.as_ref().is_some_and(|ic| cols.iter().any(|&c| !ic.iter().any(|x| x.0 == c as usize)))
+            || self
+                .ios_cols
+                .as_ref()
+                .is_some_and(|ic| cols.iter().any(|&c| !ic.iter().any(|x| x.0 == c as usize)))
             || self.ios
             || self.am.is_some()
             || self.keys.is_some()
@@ -8659,6 +8699,7 @@ impl Node for ScanNode {
             IOS_PROJECTED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         }
         self.proj = Some(cols.into());
+        self.ios_slots = self.ios_cols.as_deref().map(|ic| ios_slots_of(ic, cols));
         true
     }
 
@@ -8806,7 +8847,8 @@ impl Node for ScanNode {
             dscan,
             fmask: _,
             plain,
-            plain_ios,
+            next_mode,
+            ios_slots,
             ios_est,
             #[cfg(debug_assertions)]
             kept_cols: _,
@@ -8875,7 +8917,8 @@ impl Node for ScanNode {
         *proj = None;
         // (Decided again at the next execution's first row: the plan may be another, `adopt`.)
         *plain = None;
-        *plain_ios = None;
+        *next_mode = NEXT_UNDECIDED;
+        *ios_slots = None;
         *ios_est = None;
         erb.clear();
         *spare = None;
@@ -8955,6 +8998,10 @@ impl Node for ScanNode {
         }
         self.batch = first_batch(&self.plan) as u32;
         self.ios_cols = if self.secondary { index_only_columns(&self.plan, ctx) } else { None };
+        self.ios_slots = match (&self.ios_cols, &self.proj) {
+            (Some(ic), Some(p)) => Some(ios_slots_of(ic, p)),
+            _ => None,
+        };
         // (As `open_scan_as` decides them, at this execution's snapshot and isolation; what
         // the plan alone decides, once.)
         let (implied, point, rest) = self
@@ -8978,15 +9025,14 @@ impl Node for ScanNode {
         if self.plan.limit.is_some_and(|l| self.emitted >= l) {
             return Ok(None);
         }
-        if !self.par_tried {
-            self.par_tried = true;
-            // (A keyed scan begins at its first read; a bitmap's before its filter is
-            // compiled: it takes out of the filter what the bitmap checked.)
-            if let Some(Keys::Pending(_)) = self.keys {
-                self.begin(ctx)?;
+        // (The one test a row that the first row's was: past it, the rows of any scan but a
+        // `plain_ios` one, by the loop below as before; the first row's work out of line.)
+        if self.next_mode != NEXT_ROWS {
+            if self.next_mode == NEXT_IOS {
+                return self.next_plain_ios(ctx);
             }
-            if self.sorted.is_none() && !self.streamed && !self.point {
-                self.par = self.start_parallel(None, Vec::new(), super::Computed::default(), ctx)?;
+            if let Some(r) = self.next_not_rows(ctx)? {
+                return Ok(r);
             }
         }
         if self.par.is_some() {
@@ -8998,12 +9044,6 @@ impl Node for ScanNode {
                 })),
                 Some(super::pipe::Item::Part(_)) => Err(crate::error::internal("parts from a scan")),
             };
-        }
-        // (An index-only scan that does nothing to a row but count it and make it from its
-        // entry, `plain_ios`: the entries read by reference, none copied, `next_plain_ios`.
-        // Another scan passes on one byte's test.)
-        if self.plain_ios != Some(false) && self.plain_ios_decided(ctx) {
-            return self.next_plain_ios(ctx);
         }
         loop {
             ctx.check()?;
@@ -9241,6 +9281,32 @@ impl ScanNode {
         plain
     }
 
+    /// `next` at a scan's first row (and after a rescan or a park, `NEXT_UNDECIDED`): a keyed
+    /// scan begun, workers started, and how its rows are made: a `plain_ios` scan's first row
+    /// (`Some`), else `None` (by `next`'s loop).
+    #[inline(never)]
+    fn next_not_rows(&mut self, ctx: &ExecCtx) -> Result<Option<Option<Row>>> {
+        if !self.par_tried {
+            self.par_tried = true;
+            // (A keyed scan begins at its first read; a bitmap's before its filter is
+            // compiled: it takes out of the filter what the bitmap checked.)
+            if let Some(Keys::Pending(_)) = self.keys {
+                self.begin(ctx)?;
+            }
+            if self.sorted.is_none() && !self.streamed && !self.point {
+                self.par = self.start_parallel(None, Vec::new(), super::Computed::default(), ctx)?;
+            }
+        }
+        // (An index-only scan that does nothing to a row but count it and make it from its
+        // entry: the entries read by reference, none copied.)
+        if self.par.is_none() && self.plain_ios_decided(ctx) {
+            self.next_mode = NEXT_IOS;
+            return self.next_plain_ios(ctx).map(Some);
+        }
+        self.next_mode = NEXT_ROWS;
+        Ok(None)
+    }
+
     /// `plain_ios`, decided at the scan's first row: an index-only scan of rows made from
     /// its entries (`ios_cols`) whose `emit` would only note its fetch, count it and make it:
     /// no filter it doesn't imply, no lock, mark or key, no LP_DEAD marks, no EXPLAIN ANALYZE
@@ -9249,11 +9315,8 @@ impl ScanNode {
     /// longer holds, `ios_leave_plain`) `next_raw` and `emit`.
     #[inline(never)]
     fn plain_ios_decided(&mut self, ctx: &ExecCtx) -> bool {
-        if self.plain_ios.is_some() {
-            return self.plain_ios == Some(true);
-        }
         let p = &self.plan;
-        let plain = self.ios_cols.is_some()
+        self.ios_cols.is_some()
             && matches!(self.stat, StatTarget::Index(_))
             && matches!(p.access, Access::Index { only: true, .. })
             && self.secondary
@@ -9274,9 +9337,7 @@ impl ScanNode {
             && self.run.is_empty()
             && self.pending.is_none()
             && self.fetched.is_empty()
-            && self.ios_any_order(ctx);
-        self.plain_ios = Some(plain);
-        plain
+            && self.ios_any_order(ctx)
     }
 
     /// `next` of a `plain_ios` scan: its next entry's row, from the entry where it lies in
@@ -9351,7 +9412,7 @@ impl ScanNode {
     /// returned owned onto `fetched`, as `fetch_entries` puts them.
     #[cold]
     fn ios_leave_plain(&mut self) {
-        self.plain_ios = Some(false);
+        self.next_mode = NEXT_ROWS;
         // (The rows it returned weren't passed: the marks' count of entries walked stands
         // against them as against a parallel chunk's, agent 352's review.)
         if let Some(k) = &mut self.kills {
@@ -9904,11 +9965,7 @@ impl ScanNode {
         {
             // (An index-only scan's row is made from its index entry, `bytes` being the entry's:
             // the conjuncts its key range applies read only the index's columns, which it has.)
-            let whole = match &self.ios_cols {
-                Some(cols) if self.proj.is_some() => self.index_row(cols, key, bytes, ctx)?,
-                Some(_) => row.clone(),
-                None => self.filter_row(key, bytes, f, ctx)?,
-            };
+            let whole = if self.ios_cols.is_some() { row.clone() } else { self.filter_row(key, bytes, f, ctx)? };
             for (c, _) in conjuncts(f).into_iter().zip(implied).filter(|&(c, i)| i && !key_runs(c)) {
                 assert!(eval_bool(c, &whole, ctx).unwrap_or(true), "a row outside its index range");
             }
@@ -10793,7 +10850,8 @@ fn keyed_scan(s: &ScanPlan, plan: ScanPlan, ix: &Index, keys: Keys, lock: Option
         dscan: None,
         fmask: None,
         plain: None,
-        plain_ios: None,
+        next_mode: NEXT_UNDECIDED,
+        ios_slots: None,
         ios_est: None,
         #[cfg(debug_assertions)]
         kept_cols: None,

@@ -1228,11 +1228,20 @@ pub fn build_waits_expired() -> u64 {
 
 /// Whether values read from table `t` (of the running statement's database) may be
 /// compressed or out-of-line datums.
+/// (Inline, its common answer, no table tracked, one load: `projected_row` asks it for
+/// every row a sequential scan makes, and its inlining there followed `scan.rs`'s size.)
+#[inline(always)]
 pub(crate) fn tracked(t: u32) -> bool {
     let generation = TRACKED_GEN.load(std::sync::atomic::Ordering::Acquire);
     if generation == 0 {
         return false;
     }
+    tracked_in(t, generation)
+}
+
+/// `tracked` once a table is.
+#[inline(never)]
+fn tracked_in(t: u32, generation: u64) -> bool {
     let db = methods_db();
     TRACKED_LAST.with(|c| {
         let (g, d, tt, b) = c.get();
