@@ -40901,6 +40901,23 @@ unit tests and `parallel_scan`, switch off and on: pass.
 with them (an encoder round, or where the rewrite encodes) is the coordinator's decision. The
 default stays off.
 
+## CREATE TABLE AS through the sink, its row ids at once (`cand/a356-31`, agent 356)
+
+Plain dist **n83** (`b7cb7ccd66`) against **b80** (origin `c7e5e9178b`); BENCH "CREATE TABLE AS through the sink,
+cand/a356-31". With agent 351 (`with_bulk_sink` is theirs, landed with their rewrites).
+- **Where it was:** 1M rows `CREATE TABLE … AS SELECT * FROM t`: 7.84 G against 18.6's 3.16 G (2.5x). Each row went through
+  the write buffer, its record and spill (`write_rows_as` with `put_row`), with a sequence call a row and a key copied a row
+  that CTAS never read. (Measured after an INSERT … SELECT, CTAS read 13.8-14.7 G: that statement's flush in its window.)
+- **What changed** (`session/ddl/table.rs`): `write_new_rows` (CTAS, a materialized view's storage) writes through the sink
+  (`write_rows_as(.., bulk)`, `put_new_row`); row ids from one `nextval_by_one_n`; keys pushed only where asked
+  (`put_rows`). CLUSTER and VACUUM FULL stay off the sink (351 measured CLUSTER through it +6%).
+- **Measured:** CTAS -14.1% (7.843 -> 6.740 G; the sink alone -12.1%, n82); COPY level. Goldens ctas / matview /
+  select_into / cluster / vacuum and txn_spill pass. A mutant giving CLUSTER / VACUUM FULL no keys survived those: their keys
+  feed `hold_for_commit` alone, rows changed after their snapshot (a concurrent session: roll-cluster-snapshot, the full
+  suite's isolation specs).
+- **Left:** CTAS 2.1x 18.6. Its query's rows decoded into a `Vec<Row>` then encoded again (29% of it), the sink's runs zstd
+  compressed (17.5%), the heap model (7%), `data_key` (6%). Next: streaming the rows into the writer.
+
 ## INSERT … SELECT into fresh unique indexes takes COPY's checks and sink (`cand/a356-30`, agent 356)
 
 Plain dist **n81** (`ff7635e040`) against **b80** (origin `c7e5e9178b`); BENCH "INSERT … SELECT into fresh unique indexes,

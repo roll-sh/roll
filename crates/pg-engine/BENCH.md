@@ -12778,6 +12778,18 @@ f5 5 format=2 colblocks=True l1: 0 files; dict (bottom form) 0 = 0.0 MB; no dict
 (format 4 268,503 / 285,894, format 5 290,173 / 280,712); TPC-B-like, all threads (the connection threads'
 exact counts -0.39% / +0.31%).
 
+## CREATE TABLE AS through the sink, cand/a356-31 (2026-12-19, agent 356)
+
+HANDOFF "CREATE TABLE AS through the sink, its row ids at once". Plain dist **b80** (origin `c7e5e9178b`) against **n82**
+(`df2b414095`: the sink alone) and **n83** (`b7cb7ccd66`: with the row ids at once and no unread key copies); `bench/bulkx.sh`
+steps copy_in (1M rows of bulk1m.tsv, the same COPY in every build) and ctas (`CREATE TABLE bulkc AS SELECT * FROM bulk`);
+user instructions of the server's cgroup until quiet; B N N B on lane c (through lane.sh).
+
+| step | 18.6 | b80 | n82 | n82 | b80 | change | b80 | n83 | n83 | b80 | change |
+|---|---|---|---|---|---|---|---|---|---|---|---|
+| copy_in | 6.48 | 6.273 | 6.274 | 6.274 | 6.273 | level | 6.273 | 6.273 | 6.274 | 6.273 | level |
+| ctas | 3.16 | 7.843 | 6.896 | 6.895 | 7.843 | -12.1% | 7.843 | 6.740 | 6.740 | 7.843 | **-14.1%** |
+
 ## INSERT … SELECT into fresh unique indexes, cand/a356-30 (2026-12-19, agent 356)
 
 HANDOFF "INSERT … SELECT into fresh unique indexes takes COPY's checks and sink". Plain dist **b80** (origin `c7e5e9178b`)
