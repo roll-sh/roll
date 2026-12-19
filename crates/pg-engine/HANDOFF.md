@@ -31864,6 +31864,15 @@ checked or shown). Empty and multidimensional arrays and a domain over an array 
 coercion over the array for the last). Golden `a352_array_domain_cast` (18.6): deparse, EXPLAIN, pg_typeof, the
 domain's errors, the view's dependencies. Mutant: the old path fails it. Review: agent 361 (binder).
 
+Follow-up cand/a352-49b (agent 361's review): the elements are bound once (an empty, multidimensional or
+array-element constructor went on to the old path binding them again: a sub-select became two InitPlans); a
+multidimensional constructor's leaves are coerced too (`ARRAY[ARRAY[(x)::d]]`); constants coerced to a domain without
+constraints fold, 18.6's planner making those coercions relabels (`'{1,2}'::d[]`); under `x = ANY (...)` such an
+array's coercion is stripped (`'{1,2}'::integer[]` in the index condition) and an array of a domain's checked elements
+relabeled to the base type and shown so (`(ARRAY[(1)::d, (2)::d])::integer[]`, `strip_free_domains`, ruleutils). The
+golden gains 361's cases (a constraint-less domain under EXPLAIN, `= ANY` over a primary key, both InitPlan shapes).
+Mutant: no constant fold fails it.
+
 ## A LOCK waiting behind CREATE INDEX CONCURRENTLY holds a snapshot (agent 352)
 
 A correctness item off the hot path (a lock wait); no cells. cand/a352-38. In 18.6, a LOCK with no snapshot holds the
