@@ -28124,6 +28124,21 @@ expectation's relpartbound) and the three sqlbody goldens above; fixed as descri
 - New suites: Knex 3.3.0 (523, identical) and TypeORM 1.1.2 (3,078: 12 differ, all pgvector
   tests that fail on the reference image, which lacks the extension) are in `compat.sh`'s list.
 
+## A user routine's `=`: IS DISTINCT FROM, NULLIF and the operator's call as EXPLAIN shows them (agent 361)
+
+cand/a361-48, the Left item of "A user routine's `=` under IS DISTINCT FROM, NULLIF and IN" below. Where a type's `=` is a routine that isn't inlined, a361-46
+writes IS [NOT] DISTINCT FROM and NULLIF out as NULL tests around the operator's call; EXPLAIN showed that
+expansion, and the call as `public.f(a, b)`. Now as 18.6: `(a IS DISTINCT FROM b)`, `NULLIF(a, b)`, `(a = b)`.
+The binder builds the two constructs in one place (`Expr::routine_distinct` / `routine_nullif`, `sql/expr.rs`),
+`explain.rs` `show_calls` reads them back (`as_routine_distinct` / `as_routine_nullif`); a routine operator's
+call carries the operator's name (`FnShow::oper`, set in `user_operator`). Rows too: two constants of the type
+under IS DISTINCT FROM go through its `=` (`distinct_as`); only two ROW constructors as written are compared
+field by field (make_row_distinct_op), under casts too. Golden `a361_user_eq_explain` (18.6: seven plans, three
+row statements); the golden suite on verify; two mutants fail it. Not measured: no hot path (the constructs'
+shape as executed is a361-46's).
+**Left.** An IN list over such a type shows as ORed `(p = ..)` where 18.6 shows `= ANY ('{..}'::t[])`; a
+volatile side under these constructs (evaluated once by 18.6) isn't probed.
+
 ## An expression index's scan is costed with the index's own correlation (agent 361)
 
 cand/a361-47, `sql/paths.rs` `Planner::correlation`: btcostestimate reads the statistics ANALYZE keeps for the
