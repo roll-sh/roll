@@ -3664,8 +3664,16 @@ the rest are skipped by the tests' own prerequisites.
   request naming a remote, linked or loopback, is a 403 for everyone but a superuser (it
   was a 200), whose request is searched there, its hits rated and listed as unrated by the
   index's own name while each hit shows `alias:index` (roll rated by `alias:index`, so a
-  rating never matched). Not over a loopback yet: `_field_caps`, `_resolve`, EQL, ES|QL and SQL
-  (README.md, "Next"). Searches merge as `ccs_minimize_roundtrips: true` does whatever the parameter says
+  rating never matched). `_field_caps` and `_resolve/index` answer a loopback's indices as
+  this cluster's own, named `alias:index` beside the local names (`items,loop:items` lists
+  both), a loopback's group authorized as the request's own action on the local names
+  where it is resolved, and a wildcard there listing what the reader may see. EQL, SQL and
+  ES|QL read through them and through `_search`, so `FROM loop:items` and
+  `SELECT … FROM "loop:items"` answer the reader's rows, an EQL event's and ES|QL's
+  `_index` are `loop:items`, and a field hidden from the reader is no column
+  (`security_remote_loopback.json`). An index the reader may not read is the answer the
+  local name gives: a 403 from `_field_caps`, `_resolve/index` and EQL, `Unknown index`
+  from SQL and ES|QL. Searches merge as `ccs_minimize_roundtrips: true` does whatever the parameter says
   (aggregations from each cluster's partially reduced state, so they equal one cluster's; a
   `geo_centroid` may differ in its last digit, as Elasticsearch's does). A scroll over several
   clusters is a set of per-cluster scrolls under one id, paged as one cluster's would be, where
