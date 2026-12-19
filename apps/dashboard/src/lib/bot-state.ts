@@ -489,6 +489,7 @@ const REASON: Record<string, (handle: string) => string> = {
   estop: () => "Bots are stopped here: an emergency stop is on.",
   bot_stopped: (h) => `@${h} is stopped.`,
   home_offline: (h) => `@${h}'s home is offline. It starts when it's back.`,
+  home_updating: (h) => `@${h}'s sandbox is updating to roll's current version. It starts when it's back.`,
   no_unattended: () => "Nothing is set to pay for work no one is waiting for. An admin can set it in Settings → Bots.",
   no_repo: () => "The repo this was about is gone.",
   no_access: (h) => `@${h} can't work in this repo.`,

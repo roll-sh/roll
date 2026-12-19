@@ -327,7 +327,9 @@ async fn update(State(code): S, caller: Caller, Path((owner, id)): Path<(String,
     Ok(update_image(&code, &o.id, &id, None).await?.into_response())
 }
 
-async fn update_image(code: &Code, owner_id: &str, id: &str, expected: Option<&str>) -> Result<Json<Value>> {
+/// Move the sandbox to the backend's current image (`expected`: only if that's still it). Also a
+/// bot's turn's, for the bot's own sandbox while nothing runs on it (`bots::home_update`).
+pub(crate) async fn update_image(code: &Code, owner_id: &str, id: &str, expected: Option<&str>) -> Result<Json<Value>> {
     let lock = code.sandboxes.lock(id);
     let _one = lock.lock().await;
     let mut s = find(code, owner_id, id)?;

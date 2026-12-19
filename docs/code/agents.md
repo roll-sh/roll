@@ -248,6 +248,12 @@ command, or garbage) is skipped and the link stays up; a command among them gets
 reply. The relay does the same after `hello`: a daemon frame it can't read is skipped, a reply
 among them gives its waiters an `internal` error at once (not the timeout), and an entities batch
 keeps the records that parse. The daemon reconnects with jittered backoff (1 s doubling to 30 s).
+**Features.** A command field a daemon doesn't know is dropped without a word (serde skips it), so a
+field whose loss changes what a run can do is named in `hello`'s `features` (agent-proto `feature`:
+`bot.more_mcp`, `bot.runtime_mode`), and the relay sends it only to a daemon that named it. A new
+such field adds its name there, in `feature::ALL`, and a check before the relay sends it (a bot's
+turn: docs/code/bots.md §5.14, "An older home", which moves the bot's own sandbox to the current
+image and tells a person's machine what to run). `version` is the crate's and says nothing.
 Before a fleet sleep the relay requests a reconnect (1012) so a checkpoint can capture the daemon
 between connections. In the sandbox image the daemon also samples wall time every 200 ms. After
 a gap of at least 3 s it redials immediately, even if the old socket still looks open and the
