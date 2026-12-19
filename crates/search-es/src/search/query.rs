@@ -619,13 +619,22 @@ impl<'a> QueryCtx<'a> {
             self.note_typed_by_restricted(name);
             return scope.as_ref().and_then(|s| s.field(name).cloned());
         }
-        // The shard's scope has them parsed already.
+        // The shard's scope has them parsed already. (It holds the reader's masked fields
+        // too: no query reads those, [`Self::masked_field`].)
         if let Some(scope) = super::runtime::RuntimeScope::ambient()
             && scope.index_name() == self.idx.name
         {
-            return scope.field(name).cloned();
+            return scope.field(name).filter(|_| self.table.mask_spec(name).is_none()).cloned();
         }
         super::runtime::RuntimeFields::of_index(&self.idx.mapping, self.runtime_mappings.as_ref()).ok()?.get(name).cloned()
+    }
+
+    /// The reader's masked keyword field `name` (OpenSearch Security), for what reads its
+    /// values: a sort. Its values are the hashes `_source` prints. A query never gets it
+    /// ([`Self::runtime_field`]): no term, prefix, range or `exists` matches a masked field,
+    /// by its clear value or by its hash, as on OpenSearch 3.9.0.
+    pub fn masked_field(&self, name: &str) -> Option<Arc<super::runtime::RtField>> {
+        self.table.mask_spec(name).filter(|m| m.keyword).map(|_| super::runtime::masked_field(name.to_string()))
     }
 
     /// Runtime fields matching a field pattern, but `geo_point` ones (no text search), sorted.
@@ -633,7 +642,7 @@ impl<'a> QueryCtx<'a> {
         if self.idx.mapping.runtime.is_empty() && self.runtime_mappings.as_ref().is_none_or(|r| r.is_empty()) {
             return Vec::new();
         }
-        let keep = |rt: &super::runtime::RuntimeFields| rt.matching(pattern).into_iter().filter(|n| rt.get(n).is_some_and(|f| f.ty != super::runtime::RtType::GeoPoint)).collect();
+        let keep = |rt: &super::runtime::RuntimeFields| rt.matching(pattern).into_iter().filter(|n| rt.get(n).is_some_and(|f| f.ty != super::runtime::RtType::GeoPoint) && self.table.mask_spec(n).is_none()).collect();
         if let super::runtime::RuntimeSource::Fixed(scope) = &self.runtime_source {
             self.note_runtime_only(pattern, true);
             return scope.as_ref().map(|s| keep(s.fields())).unwrap_or_default();

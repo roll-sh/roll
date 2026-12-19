@@ -548,11 +548,32 @@ backend roles; inside a string they stay the comma-joined text). The
   stays unmapped, where OpenSearch's `terms` aggregation answers `java.lang.Object@…` and
   the clear value; another reader's close of a point in time is a no-op, where OpenSearch
   closes it for anyone. Differences: a DLS query
-  filters without adding OpenSearch's +1.0 to scores; masked fields are unmapped for queries
-  and aggregations, where OpenSearch 3.9.0 answers the field's hash wherever its value is read
-  (`fields`, doc value fields, `terms`, `composite`, a sort, term vectors, SQL and PPL, a
-  script's `doc[...]`), matches no term or prefix query on it, clear value or hash, and
-  matches `exists`; mappings by `hosts` never
+  filters without adding OpenSearch's +1.0 to scores; a masked string field (a keyword, or a text field where it is only fetched) answers
+  its hash wherever its value is read, as OpenSearch 3.9.0 does: `fields`, doc value fields, a
+  sort and `search_after`, `terms` (its `include` reads the hashes), `composite`,
+  `cardinality`, `rare_terms`, `significant_terms`, a script's `doc[...]`, term vectors and
+  PPL (`os_security_masked.json`, 62 steps). The hash is the value `_source` prints for that
+  document, made by the same function (BLAKE2b with the salt, `::SHA-512`, or the regex's
+  replacement); nothing is answered that `_source` doesn't print, so a number in a masked
+  keyword field (printed as it is) has no value elsewhere, where OpenSearch hashes its text.
+  No query matches a masked field, by its clear value, its hash or `exists`, as on 3.9.0 (the
+  field is unmapped to queries); a script comparing `doc[...]` with the hash does. A masked
+  field's values are read from each document's `_source`, so an aggregation or a sort on one
+  costs a stored-fields read a document. **Stricter than OpenSearch on purpose** here too
+  (each checked on 3.9.0; `read_security`'s `a_masked_field_never_answers_its_clear_value`
+  walks every reader of one document and finds no clear value in any answer's bytes): a
+  multi-field of a masked field is masked with it (`name.kw` under a mask of `name`), where
+  OpenSearch answers it in clear to doc value fields, `terms`, scripts and queries; a
+  `copy_to` target of a masked field is unmapped for the reader, where OpenSearch answers
+  the clear values and matches queries on them; a document's several values come in the
+  hashes' order, where OpenSearch's doc value fields keep the clear values' order; term
+  vectors of a masked text field are the hash's, with no statistics, where OpenSearch answers
+  the stored terms in clear; a suggester finds no term of one (the same there). Left
+  unmapped, reading less: a masked number, date, ip or boolean (OpenSearch fails every read
+  of their doc values with a 500), a `collapse` on a masked field (OpenSearch collapses on the
+  hash), a highlight of one (OpenSearch highlights the hash's text), an alias of one, and a
+  masked text field in a sort or an aggregation (an error on both). `_plugins/_sql` isn't
+  served at all. Mappings by `hosts` never
   match (roll doesn't see the client's address); `hash`es given by clients are bcrypt (as the
   plugin's) up to cost 14; a DLS query with a terms lookup (or any query reading another
   document) fails the request, where the plugin's filter-level DLS runs the lookup (roll's DLS

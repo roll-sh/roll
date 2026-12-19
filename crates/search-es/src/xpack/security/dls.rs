@@ -142,6 +142,23 @@ impl FieldFilter {
         self.allows_field(path) && self.mask_of(path).is_some()
     }
 
+    /// Whether any field is masked.
+    pub fn has_masks(&self) -> bool {
+        self.masks.iter().any(|m| !m.is_empty())
+    }
+
+    /// The masking rule that names the field at `path`, whether or not field security shows
+    /// the field: what a multi-field inherits from the field it copies.
+    pub fn mask_rule(&self, path: &str) -> Option<&str> {
+        self.mask_of(path)
+    }
+
+    /// `value` as `_source` prints a string under masking rule `rule`: the one place a
+    /// masked value is made, whoever reads it.
+    pub fn mask(&self, rule: &str, value: &str) -> String {
+        super::opensearch::mask(rule, &self.salt, value)
+    }
+
     /// The masking rule of the field at `path`, when it is masked.
     fn mask_of<'a>(&'a self, path: &str) -> Option<&'a str> {
         if self.masks.is_empty() || METADATA.contains(&path) {
@@ -268,7 +285,7 @@ impl FieldFilter {
             }
             _ if !self.allows(path) => None,
             leaf => Some(match (self.mask_of(path), leaf) {
-                (Some(rule), Value::Str(s)) => Value::Str(super::opensearch::mask(rule, &self.salt, &s)),
+                (Some(rule), Value::Str(s)) => Value::Str(self.mask(rule, &s)),
                 (_, leaf) => leaf,
             }),
         }

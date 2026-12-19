@@ -2028,15 +2028,11 @@ Working order (2026-12-17: what touches security first, then 2026-12-07's order;
     dialects, but another's close of it still closes nothing (both references let anyone
     close one);
   - an enrich policy made by a reader under a role query is a 403 (the invariant);
-  - on the OpenSearch dialect a masked field is unmapped to whatever reads the index: OpenSearch
-    3.9.0 answers its hash in `fields`, doc value fields, `terms`, `composite`, a sort, term
-    vectors, SQL (`SELECT` and `GROUP BY`), PPL (`fields` and `stats`) and a script's
-    `doc[...]`, matches `exists` on it, and matches no term or prefix query, clear value or
-    hash. (This list said OpenSearch answers clear values in `composite`, SQL `GROUP BY` and
-    term vectors; it answers the hash there too.) Its own pull request: a hashed view of the
-    field's doc values for every reader of them. What stays stricter than OpenSearch on
-    purpose is in compatibility.md (`global` and suggesters under `dls`, a masked
-    `flat_object` key);
+  - on the OpenSearch dialect a masked string field answers its hash wherever its value is
+    read; what is left unmapped there (compatibility.md lists it): a `collapse` and a
+    highlight on a masked field, an alias of one, and `_plugins/_sql`, which roll doesn't
+    serve. A masked field's values are read from `_source` a document at a time: an
+    aggregation or a sort on one over a large index is slow, and wasn't measured;
   - the next pull request, the linked and loopback remote rows. Over a linked remote:
     `_search/template` and `_rank_eval` answer 200 with nothing searched, for every reader (Elasticsearch: the hits, or a 403 without remote
     privileges); `_count`, `_terms_enum` and `_mvt` are a 400 or 403; SQL over a
