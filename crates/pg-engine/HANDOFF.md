@@ -45367,6 +45367,15 @@ CREATE ROLE / CREATE USER that works alone, the rest knock-on. It shows the engi
 concurrent sessions' DDL, which nothing else in the pipeline does; ~/.cache/coord-unowned-gaps.md
 has the units.
 
+**Role DDL racing a commit in its database** (cand/a351-67). The grouped run's first differing
+statements above (CREATE USER, CREATE ROLE, ALTER ROLE, DROP ROLE) failed with serde's "invalid
+length 4, expected fewer elements in array": the catalog header's `shared_stamp`, a (version,
+hash) pair, was merged by txn::catmerge as a list when both the committing transaction and the
+current catalog had changed it (another session's role commit), two stamps making four numbers.
+The merge and a prepared transaction's reapply take the newer version's stamp (that commit merged
+the current shared catalogs into its own under the shared lock). tests/catalog_storage.rs
+`racing_role_ddl_commits`; without the fix it fails with that error.
+
 **parallel_scan's big tables, a tenth the size** (cand/a363-18). tests/parallel_scan.rs is the
 gate's longest binary (361 s on one thread: its tests run one at a time, they read process-wide
 counters), and seven of its tests load 420,000 rows. The first two, parallel_scans_match_serial
