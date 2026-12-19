@@ -28124,6 +28124,25 @@ expectation's relpartbound) and the three sqlbody goldens above; fixed as descri
 - New suites: Knex 3.3.0 (523, identical) and TypeORM 1.1.2 (3,078: 12 differ, all pgvector
   tests that fail on the reference image, which lacks the extension) are in `compat.sh`'s list.
 
+## A composite type's fields of a domain type are checked against the domain (agent 361)
+
+cand/a361-51, a data-integrity gap found by probing: with `CREATE DOMAIN d AS int CHECK (VALUE > 0)` and
+`CREATE TYPE ct AS (f d, ..)` nothing checked `f` (json_populate_record apart): `ROW(0, ..)::ct`, `'(0,..)'::ct`,
+INSERT / UPDATE / COPY of a ct column, `SET r.f = 0`, arrays of ct, a NOT NULL domain's NULL field, PL/pgSQL
+variables and a function's composite result all passed, and such rows were stored. As 18.6 now:
+- a ROW() cast coerces each field to its domain (`Binder::coerce_unchecked`, shown `ROW((x)::d, ..)::ct`);
+- any other conversion into the composite (or an array of it) carries its domain fields' checks
+  (`DomainCoerce::fields`, `Binder::composite_coerce`, `coerce_with`): a literal's at analysis, with its position;
+- a field assigned alone is coerced to its domain (`dml.rs`); a column of the type is checked as the row is
+  formed (`TableRules::domain_checks`: COPY, a parameter read off the wire);
+- a PL/pgSQL variable / parameter / OUT parameter of the type checks what it and its fields are assigned
+  (`plpgsql/mod.rs`); a SQL function's composite result coerces each column to its field's domain.
+Golden `a361_composite_domain_checks` (18.6: 29 errors; roll before: 0), `tests/wire.rs` copy_in_and_out, the
+golden suite; eight mutants, one per path. **Left**: a table's row type with domain columns as a cast target
+(`ROW(0)::tablename`); PL/pgSQL's `RETURN ROW(..)` for a composite result names the wrong column in "returned
+record type does not match" (18.6: the domain field first); `ARRAY[x]::d[]` deparses `(ARRAY[x])::d[]` for
+18.6's `ARRAY[(x)::d]`; DROP DOMAIN while a composite field is of it, and `(r).*`'s domains: cand/a361-52.
+
 ## Columns keep the types they are declared as: domains through views, outer references and USING; typmods (agent 361)
 
 cand/a361-50, from probes of pg_typeof, CREATE TABLE AS and Describe against 18.6 (the regression suite's psql
