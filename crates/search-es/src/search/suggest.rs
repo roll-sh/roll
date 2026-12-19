@@ -382,7 +382,8 @@ fn term_suggest(targets: &[Target], text: &str, t: &Map, failed: &mut Vec<ShardF
         // as the references' readers over the index answer: the text's tokens, each without
         // options. A field the shard doesn't map fails it (`TermSuggestionBuilder.build`),
         // on OpenSearch too.
-        let (fi, hidden) = match (table.get(field), table.hidden(field)) {
+        // (A masked field the same: OpenSearch's suggester finds no term of one.)
+        let (fi, hidden) = match (table.get(field), table.hidden(field).or_else(|| table.masked_base(field))) {
             (Some(fi), _) => (fi, false),
             (None, Some(fi)) => (fi, true),
             (None, None) => {
@@ -456,7 +457,7 @@ fn completion_suggest(targets: &[Target], prefix: &str, c: &Map, opts: &super::h
         let table = tg.table();
         // A completion field the reader may not see (field level security) is mapped and
         // holds no suggestion, as Elasticsearch's reader over the index answers: no options.
-        if table.get(field).is_none() && table.hidden(field).is_some_and(|h| h.kind == Kind::Completion) {
+        if table.get(field).is_none() && table.hidden(field).or_else(|| table.masked_base(field)).is_some_and(|h| h.kind == Kind::Completion) {
             continue;
         }
         // `CompletionSuggestionBuilder.build` on each shard: an unmapped field fails too.

@@ -199,6 +199,39 @@ impl Kind {
     }
 }
 
+/// A masked string field as its reader reads it ([`FieldTable::mask_spec`]).
+#[derive(Clone)]
+pub struct MaskSpec {
+    /// The masking rule (`field`, `field::SHA-512`, `field::/regex/::replacement`).
+    pub rule: String,
+    /// Where the field's value is in `_source`: its own path, or its parent's for a multi-field.
+    pub path: String,
+    /// A keyword field: sorted on and aggregated. A text field's hash is only fetched.
+    pub keyword: bool,
+    filter: Arc<crate::xpack::security::dls::FieldFilter>,
+}
+
+impl MaskSpec {
+    /// The field's values of a document's whole `_source` (as stored, unfiltered), each under
+    /// the field's rule: never a clear value. For a field masked by its own name, and for a
+    /// multi-field under its parent's rule, that is the value `_source` prints. A multi-field
+    /// with a rule of its own answers by that rule, whatever its parent's is (the role's
+    /// writer chose what `name.kw` shows; OpenSearch Security reads a sub-field's doc values
+    /// by the sub-field's rule too). A value that isn't a string (a number in a keyword field,
+    /// which `_source` prints as it is) has none.
+    pub fn values(&self, source: &crate::json::Value) -> Vec<String> {
+        let crate::json::Value::Obj(m) = source else { return Vec::new() };
+        let mut raw = Vec::new();
+        crate::engine::source::extract_values(m, &self.path, &mut raw);
+        raw.into_iter()
+            .filter_map(|v| match v {
+                crate::json::Value::Str(s) => Some(self.filter.mask(&self.rule, s)),
+                _ => None,
+            })
+            .collect()
+    }
+}
+
 /// One mapping field as the engine sees it.
 #[derive(Clone)]
 pub struct FieldInfo {
@@ -255,6 +288,11 @@ pub struct FieldInfo {
     pub constant_value: Option<String>,
     /// A multi-field (or subfield) of another field: the parent's path.
     pub parent: Option<String>,
+    /// An internal sub-field of a leaf field (`title._index_prefix`, `title._index_phrase`, a
+    /// `search_as_you_type`'s `._2gram`): no mapping names it, so it has no path of its own and
+    /// follows `parent` wherever a name is judged (field level security, patterns). Told by
+    /// this flag, never by a `._` in a name: `meta._secret` is a field like any other.
+    pub internal: bool,
     /// A `pattern_text`'s `<parent>.template_id`: its values are the template ids of the
     /// parent's messages.
     pub template_id: bool,
@@ -456,15 +494,16 @@ impl FieldTable {
     /// The table a reader under field level security sees (`FieldSubsetReader`): the fields
     /// `visible` refuses are unmapped, and so are aliases to them and their internal
     /// sub-fields (`title._index_prefix` follows `title`, and a `semantic_text` field's hidden
-    /// chunk embeddings `body.inference.chunks.embeddings` follow `body`). Engine field numbers
-    /// are kept.
+    /// chunk embeddings `body.inference.chunks.embeddings` follow `body`). Every other name is
+    /// judged by its own path, whatever it looks like: `meta._secret` is `meta._secret`, never
+    /// `meta` ([`FieldTable::owner`]). Engine field numbers are kept.
     pub fn filtered(&self, visible: impl Fn(&str) -> bool) -> FieldTable {
         let semantic_owner = |k: &str| -> Option<String> {
             let p = k.strip_suffix(".inference.chunks.embeddings")?;
             matches!(self.mapping.lookup(p), Some(crate::mapping::MapperRef::Field(f)) if f.ty == "semantic_text").then(|| p.to_string())
         };
         let shown = |k: &str| {
-            let base = k.split("._").next().unwrap_or(k);
+            let base = self.owner(k);
             match semantic_owner(base) {
                 Some(owner) => visible(&owner),
                 None => visible(base),
@@ -487,12 +526,109 @@ impl FieldTable {
         }
     }
 
-    /// [`FieldTable::filtered`] by a role's field permissions (masked fields are unmapped too),
-    /// which also filter `_source`.
+    /// The path a rule about `name` is asked of: the leaf field an internal sub-field belongs
+    /// to, and `name` itself for everything else (a mapped field, a multi-field, an alias, a
+    /// name the index doesn't map). Decided from the field's own record.
+    pub fn owner<'a>(&'a self, name: &'a str) -> &'a str {
+        match self.fields.get(name) {
+            Some(f) if f.internal => f.parent.as_deref().unwrap_or(name),
+            _ => name,
+        }
+    }
+
+    /// [`FieldTable::filtered`] by a role's field permissions (masked fields are unmapped too,
+    /// and so is a multi-field of one: it holds the same value), which also filter `_source`.
     pub fn restricted(self: &Arc<Self>, f: &crate::xpack::security::dls::FieldFilter) -> FieldTable {
         let base = self.base.clone().unwrap_or_else(|| self.clone());
-        let flat_object = |n: &str| self.fields.get(n).is_some_and(|i| i.ty == "flat_object");
-        FieldTable { source_filter: Some(Arc::new(f.clone())), base: Some(base), ..self.filtered(|n| if flat_object(n) { f.searchable_flat_object(n) } else { f.searchable(n) }) }
+        let masked_above = |n: &str| f.has_masks() && self.fields.get(n).is_some_and(|i| self.mask_rule_of(f, i).is_some() || self.copies_masked(f, i));
+        FieldTable { source_filter: Some(Arc::new(f.clone())), base: Some(base), ..self.filtered(|n| self.shown_to(f, n) && !masked_above(n)) }
+    }
+
+    /// Whether field `info` (or the field it is a multi-field of) is a `copy_to` target of a
+    /// field the reader's role masks: it holds that field's clear values under another name,
+    /// which a mask by name doesn't reach (OpenSearch Security 3.9.0 answers them, and matches
+    /// queries on them). Such a field is unmapped for the reader.
+    fn copies_masked(&self, f: &crate::xpack::security::dls::FieldFilter, info: &FieldInfo) -> bool {
+        let mut root = info;
+        for _ in 0..8 {
+            let Some(parent) = root.parent.as_deref().and_then(|p| self.fields.get(p)) else { break };
+            root = parent;
+        }
+        self.copy_sources.get(&root.name).is_some_and(|sources| sources.iter().any(|s| self.fields.get(s).is_some_and(|i| self.mask_rule_of(f, i).is_some())))
+    }
+
+    /// The masking rule of field `info` under `f` and the path its value has in `_source`:
+    /// its own rule, or the rule of the field it is a multi-field of (`email.keyword` under a
+    /// mask of `email`: the same value, so the same mask, where OpenSearch Security 3.9.0
+    /// answers the sub-field in clear).
+    fn mask_rule_of<'f>(&self, f: &'f crate::xpack::security::dls::FieldFilter, info: &FieldInfo) -> Option<(&'f str, String)> {
+        let mut root = info;
+        let mut rule = f.mask_rule(&info.name);
+        // A multi-field's parent is one level up; walk in case a parent is one too.
+        for _ in 0..8 {
+            let Some(parent) = root.parent.as_deref().and_then(|p| self.fields.get(p)) else { break };
+            root = parent;
+            rule = rule.or_else(|| f.mask_rule(&root.name));
+        }
+        rule.map(|r| (r, root.name.clone()))
+    }
+
+    /// How the reader's masked field `name` is answered where its values are read (doc value
+    /// fields, `fields`, aggregations, sorts, scripts, term vectors): `None` for a field that
+    /// isn't masked, and for a masked one that isn't a string field (a number, a date, an ip:
+    /// OpenSearch Security fails reading their doc values; they stay unmapped here).
+    pub fn mask_spec(&self, name: &str) -> Option<MaskSpec> {
+        let filter = self.source_filter.as_ref().filter(|f| f.has_masks())?;
+        let base = self.base.as_ref()?;
+        let info = base.fields.get(name).filter(|i| filter.allows_field(&i.name))?;
+        let keyword = match info.kind {
+            Kind::Keyword => true,
+            k if k.is_text() => false,
+            _ => return None,
+        };
+        let (rule, path) = base.mask_rule_of(filter, info)?;
+        Some(MaskSpec { rule: rule.to_string(), path, keyword, filter: filter.clone() })
+    }
+
+    /// The field `name` when the reader's role masks it (or the field it is a multi-field
+    /// of), whatever its type: to a suggester it has no terms.
+    pub fn masked_base(&self, name: &str) -> Option<&Arc<FieldInfo>> {
+        let filter = self.source_filter.as_ref().filter(|f| f.has_masks())?;
+        let base = self.base.as_ref()?;
+        base.fields.get(name).filter(|i| filter.allows_field(&i.name) && base.mask_rule_of(filter, i).is_some())
+    }
+
+    /// Whether the reader's role masks fields of the index (OpenSearch Security).
+    pub fn masks_fields(&self) -> bool {
+        self.source_filter.as_ref().is_some_and(|f| f.has_masks())
+    }
+
+    /// The reader's masked string fields ([`FieldTable::mask_spec`]), sorted.
+    pub fn masked_names(&self) -> Vec<String> {
+        let Some(base) = self.base.as_ref().filter(|_| self.source_filter.as_ref().is_some_and(|f| f.has_masks())) else { return Vec::new() };
+        let mut names: Vec<String> = base.fields.iter().filter(|(n, i)| !i.internal && self.mask_spec(n).is_some()).map(|(n, _)| n.clone()).collect();
+        names.sort();
+        names
+    }
+
+    /// Whether a reader under `f` reads this table's field `n`. A `flattened` or `flat_object`
+    /// field's root holds every key's values (its terms, its doc values, what a suggester and a
+    /// script read), whatever the keys are named, so it is the reader's only when no rule may
+    /// hide or mask a key of it ([`crate::xpack::security::dls::FieldFilter::hides_under`]):
+    /// a hidden or masked `flat.secret` is never read through `flat`. The keys the reader may
+    /// see are still read, each by its own path ([`FieldTable::keyed`]). Elasticsearch and
+    /// OpenSearch Security go by the index's field names there and read the root.
+    fn shown_to(&self, f: &crate::xpack::security::dls::FieldFilter, n: &str) -> bool {
+        match self.fields.get(n) {
+            Some(i) if i.kind == Kind::Flattened => self.keys_root_shown(f, i) && !f.hides_under(n),
+            _ => f.searchable(n),
+        }
+    }
+
+    /// Whether a `flattened` or `flat_object` field is visible by its own name (whatever its
+    /// keys are).
+    fn keys_root_shown(&self, f: &crate::xpack::security::dls::FieldFilter, root: &FieldInfo) -> bool {
+        if root.ty == "flat_object" { f.searchable_flat_object(&root.name) } else { f.searchable(&root.name) }
     }
 
     /// The field `name` when the index maps it and this table's reader may not see it (field
@@ -500,14 +636,16 @@ impl FieldTable {
     /// and no document has a value of it, as the references' readers over the index are
     /// (Elasticsearch's `FieldSubsetReader`, 9.5.5: a script's `doc['hidden'].size()` is 0;
     /// OpenSearch Security 3.9.0 answers the same). `None` for a field OpenSearch Security
-    /// masks: that one is visible, hashed, and stays unmapped here.
+    /// masks, or a multi-field of one: that one is read hashed ([`FieldTable::mask_spec`]).
     pub fn hidden(&self, name: &str) -> Option<&Arc<FieldInfo>> {
         let filter = self.source_filter.as_ref()?;
         let base = self.base.as_ref()?;
         // By its own name, or as an alias of a field that is: an alias is hidden with its
         // target, whatever its own name.
         let target = base.aliases.get(name).map(String::as_str).unwrap_or(name);
-        if (filter.searchable(name) && filter.searchable(target)) || filter.masked(name) || filter.masked(target) {
+        let masked = |n: &str| base.fields.get(n).is_some_and(|i| filter.allows_field(&i.name) && base.mask_rule_of(filter, i).is_some());
+        // (A `flattened` root some key of which is hidden is hidden too: `shown_to`.)
+        if (filter.searchable(name) && base.shown_to(filter, target)) || masked(name) || masked(target) {
             return None;
         }
         base.get(name)
@@ -529,8 +667,16 @@ impl FieldTable {
         if self.source_filter.as_ref().is_some_and(|f| !f.searchable(path)) {
             return None;
         }
+        // The root as the reader has it, or one left out only because a rule may hide some
+        // other key of it (`shown_to`): this key is still the reader's, by its own path.
+        let root_of = |p: &str| {
+            self.get(p).or_else(|| {
+                let (filter, base) = (self.source_filter.as_ref()?, self.base.as_ref()?);
+                base.fields.get(p).filter(|f| f.kind == Kind::Flattened && base.keys_root_shown(filter, f))
+            })
+        };
         let (root, key) = path.match_indices('.').rev().find_map(|(i, _)| {
-            let f = self.get(&path[..i])?;
+            let f = root_of(&path[..i])?;
             (f.kind == Kind::Flattened && f.keyed_field.is_some()).then(|| (f.clone(), &path[i + 1..]))
         })?;
         if key.is_empty() {
@@ -553,7 +699,7 @@ impl FieldTable {
         let mut out: Vec<String> = self
             .fields
             .iter()
-            .filter(|(_, f)| !f.name.contains("._") || f.parent.is_none())
+            .filter(|(_, f)| !f.internal)
             .map(|(k, _)| k)
             .chain(self.aliases.keys())
             .filter(|k| crate::xcontent::filter::glob_match(pattern, k))
@@ -780,6 +926,7 @@ impl FieldTable {
             whitespace_analyzer: None,
             constant_value: None,
             parent: parent.map(str::to_string),
+            internal: false,
             template_id: parent.is_some() && std::ptr::eq(f, crate::mapping::template_id_mapper()),
             similarity: f.effective("similarity", ctx).as_str().map(str::to_string),
             subfields: Vec::new(),
@@ -1234,6 +1381,7 @@ impl FieldTable {
         info.store = false;
         info.fielddata = false;
         info.parent = Some(parent.name.clone());
+        info.internal = true;
         let info = Arc::new(info);
         self.by_number.insert(n, info.clone());
         self.fields.insert(name.to_string(), info);

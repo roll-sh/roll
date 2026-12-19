@@ -1351,6 +1351,21 @@ impl Workspace {
         self.db.read(|c| Ok::<_, Error>(c.query_row("SELECT member_machines FROM orgs WHERE code_owner = ?", [code_owner], |r| r.get::<_, i64>(0)).optional()?.map(|on| on != 0)))
     }
 
+    /// The roll code owners of the orgs the operator holds as roll's own: those named one of
+    /// `own_names` (roll's own names) and those the operator's token made (`operator`,
+    /// `token:…`). An org a person made, an admin or not, is never one. Read on every request.
+    pub fn operator_orgs(&self, own_names: &[&str]) -> Result<Vec<String>> {
+        let marks = vec!["?"; own_names.len()].join(",");
+        let names = if own_names.is_empty() { "0".to_string() } else { format!("name IN ({marks})") };
+        self.db.read(|c| {
+            Ok::<_, Error>(c.query(
+                &format!("SELECT code_owner FROM orgs WHERE code_owner IS NOT NULL AND ({names} OR created_by = 'operator' OR created_by LIKE 'token:%') ORDER BY code_owner"),
+                own_names,
+                |r| r.get(0),
+            )?)
+        })
+    }
+
     /// The org whose roll code owner is `code_owner` (the billing seam's answer for a repo).
     pub fn org_of_code_owner(&self, code_owner: &str) -> Result<Option<String>> {
         self.db.read(|c| Ok::<_, Error>(c.query_row("SELECT id FROM orgs WHERE code_owner = ?", [code_owner], |r| r.get(0)).optional()?))

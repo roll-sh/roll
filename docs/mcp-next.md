@@ -353,9 +353,15 @@ outsiders on public repos).
    root: the gate's `Reach`/`OtherIndex`/`IndexScope` hold a token within the session on any
    product (evaluate.rs:1789, :1816, :1838); previews' `mask_suggestions` asks the session about
    nosql (api.rs:2365); packages asks no guardrail about the repo (api.rs:306). Decided 2026-12-19:
-   a lent or checked resource of a non-member product is decided for a person by
-   `Access::acting_may` on that product's read route (their reach in session; the token's rules and
-   guardrails for a token), never the session scope; the within checks skip non-member products;
+   a lent or checked resource of a non-member product is decided for a person by the product that
+   owns it, never the session scope: for a session, the person as roll-accounts builds them, then
+   that product's own check (roll code: `Code::session_caller` + `readable`); for a token,
+   `Access::acting_may` on the read route, then the product as the token's person.
+   Corrected 2026-12-19 (roll secrets): `acting_may` answers no for any session on roll code
+   (session rules hold member products only), so a session never goes through it. Next, once apps'
+   and secrets' fixes land: one shared helper ("may this caller read this repo", in roll code or
+   roll-access) that both use, so products stop re-deriving it. The within checks skip non-member
+   products;
    `Reach` applies the session only on member products. Tests: rolld `tests/auth.rs`' member matrix
    makes a service from the member's own repo and is refused one from a repo they can't read; rolld
    `tests/secrets.rs` reads `health?code=true` as a member.

@@ -2255,17 +2255,36 @@ fn search_parts(k: &Json) -> roll_secrets::Result<BTreeMap<String, Value>> {
 /// roll code for roll secrets' health: whether a repository's default branch mentions each key
 /// (`code` check), from roll code's trigram index, and where a repository is public (roll code's
 /// visibility, or its GitHub mirror's as last seen). Any error (code search off, the index not
-/// ready, the repository not on this node) is "can't tell": nothing gets flagged.
-pub struct CodeRefs(pub Arc<code_control::Code>);
+/// ready, the repository not on this node) is "can't tell": nothing gets flagged. Who may run the
+/// check is roll-access's and roll code's: what a `GET` of each repository would get now.
+pub struct CodeRefs {
+    pub code: Arc<code_control::Code>,
+    pub access: Arc<roll_access::Access>,
+    pub accounts: Arc<roll_accounts::Accounts>,
+}
+
+impl CodeRefs {
+    /// Whether person `user`, as they are now (an account that can sign in), reads `owner/name`
+    /// by roll code's own rule: their own owner and their orgs', or a public repository.
+    fn person_reads(&self, user: &str, owner: &str, name: &str) -> bool {
+        let u = match self.accounts.user(user) {
+            Ok(u) if !u.disabled => u,
+            _ => return false,
+        };
+        let Ok(code_owner) = self.accounts.code_owner_id(user) else { return false };
+        let person = roll_auth::SignedIn { user: u.id, handle: u.handle, admin: u.admin, code_owner, fresh_until: 0, session: String::new() };
+        self.code.session_caller(&person).is_ok_and(|c| self.code.readable(&c, owner, name).is_ok())
+    }
+}
 
 impl roll_secrets::health::CodeRefs for CodeRefs {
     fn referenced(&self, repo: &str, keys: &[String]) -> Option<std::collections::BTreeSet<String>> {
         let (owner, name) = repo.split_once('/')?;
-        let r = self.0.find_repo(owner, name).ok()?;
+        let r = self.code.find_repo(owner, name).ok()?;
         tokio::runtime::Handle::current().block_on(async {
             let mut found = std::collections::BTreeSet::new();
             for k in keys {
-                let v = self.0.search_code(&r, k, false, true, None, 1, None).await.ok()?;
+                let v = self.code.search_code(&r, k, false, true, None, 1, None).await.ok()?;
                 if v["matches"].as_array().is_some_and(|m| !m.is_empty()) {
                     found.insert(k.clone());
                 }
@@ -2278,7 +2297,7 @@ impl roll_secrets::health::CodeRefs for CodeRefs {
     /// node can tell. A database that doesn't answer is said in the log, not taken for private.
     fn public(&self, repo: &str) -> Option<String> {
         let (owner, name) = repo.split_once('/')?;
-        match self.0.find_repo(owner, name) {
+        match self.code.find_repo(owner, name) {
             Ok(r) => code_control::github::public_at(&r),
             Err(code_control::Error::NotFound(_) | code_control::Error::Moved(_)) => None,
             Err(e) => {
@@ -2286,6 +2305,36 @@ impl roll_secrets::health::CodeRefs for CodeRefs {
                 None
             }
         }
+    }
+
+    /// As that request would go: a person's session passes rolld's gate on roll code's routes (not
+    /// a member product) and roll code decides it by the person; a token is decided by the gate
+    /// (`Access::acting_may` on roll code's read of the repository, the catalogue's `code` read
+    /// of it: its rules, standing and the policy's guardrails), then roll code reads it as the
+    /// token's person when it's a person's.
+    fn may_read(&self, acting: &str, agent: bool, repo: &str) -> bool {
+        let Some((owner, name)) = repo.split_once('/') else { return false };
+        if [owner, name].iter().any(|p| p.is_empty() || p.contains(['/', '?', '#', '%'])) {
+            return false;
+        }
+        let person = if acting.starts_with("usr_") {
+            acting.to_string()
+        } else {
+            let path = format!("/v1/code/repos/{owner}/{name}");
+            let held = tokio::runtime::Handle::current().block_on(async {
+                if !self.access.acting_may(acting, agent, "GET", &path, None).await {
+                    return None;
+                }
+                self.access.grant_now(acting, false).await.ok().flatten()
+            });
+            match held {
+                Some((_, Some(user), _)) => user,
+                // The operator's token: the gate's word is roll code's (it acts as the operator).
+                Some((_, None, _)) => return true,
+                None => return false,
+            }
+        };
+        self.person_reads(&person, owner, name)
     }
 }
 

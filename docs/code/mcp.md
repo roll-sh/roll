@@ -217,6 +217,8 @@ Repos are `"owner/repo"`. Changes are `"chg_…"` or `"owner/repo#N"`, and work 
 | `list_refs` | the repo's branches and tags | `GET /repos/{r}/refs` |
 | `list_releases`, `create_release` | the repo's releases; a release of a tag (made at a target when new) | `GET`/`POST /repos/{r}/releases` |
 | `update_release` | a release's title, notes or prerelease mark, or a draft published | `PATCH /repos/{r}/releases/{id}` |
+| `list_milestones`, `create_milestone` | the repo's milestones with their open and finished counts; a new one | `GET`/`POST /repos/{r}/milestones` |
+| `update_milestone` | a milestone's title, description or due date, or closed or reopened | `PATCH /repos/{r}/milestones/{number}` |
 | `generate_release_notes` | notes as GitHub generates them (what landed since the previous release); marked outside when a fork's title is in them | `POST /repos/{r}/releases/notes` |
 | `create_repo` | a new, empty repository under an owner you manage | `POST /repos` |
 | `request_ai_review` | ask roll's reviewer for a review | `POST /changes/{id}/ai-review` |
