@@ -156,7 +156,16 @@ impl Code {
     /// `revert_unknown`. Merged on its host with no landing roll saw: its own head over its base.
     fn landed_range(&self, r: &RepoRow, c: &Change) -> Result<(ChangesetId, ChangesetId)> {
         let head = self.store.resolve_or_404(&r.id, &c.head)?;
-        let Some(landed) = &c.landed_as else { return Ok((head, self.store.resolve_or_404(&r.id, &c.base)?)) };
+        let Some(landed) = &c.landed_as else {
+            // Merged on its host: its head is what landed only when the host fast-forwarded or
+            // merged it as is (the head is in the default branch's history); a squash or a rebase
+            // there made commits roll can't place.
+            let tip = self.store.get_ref(&r.id, &format!("refs/heads/{}", r.default_branch))?;
+            if !tip.is_some_and(|t| self.store.is_ancestor(&r.id, &head, &t).unwrap_or(false)) {
+                return Err(Error::Coded(409, "revert_unknown", format!("change {} was merged on its host in a way roll can't place: revert it there", c.number)));
+            }
+            return Ok((head, self.store.resolve_or_404(&r.id, &c.base)?));
+        };
         let landed = self.store.resolve_or_404(&r.id, landed)?;
         let onto: Option<String> = self.db.sql().query_row("SELECT landed_onto FROM changes WHERE id = ?", code_sql::params![c.id], |x| x.get(0))?;
         if let Some(onto) = onto {
