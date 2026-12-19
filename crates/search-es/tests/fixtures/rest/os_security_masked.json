@@ -1,0 +1,2202 @@
+{
+  "dialect" : "opensearch",
+  "description" : "OpenSearch Security: a masked field answers its hash wherever its value is read (fields, doc value fields, a sort, terms, composite, a script, term vectors and PPL), and no query matches it by its clear value, its hash or exists (OpenSearch 3.9.0; the salt is the reference's plugins.security.compliance.salt)",
+  "node_settings" : {
+    "plugins.security.compliance.salt" : "1cB0nyGn!rA12KoN"
+  },
+  "steps" : [
+    {
+      "req" : "PUT /esm-mk-1",
+      "body" : {
+        "settings" : {
+          "index" : {
+            "number_of_shards" : 1,
+            "refresh_interval" : -1
+          }
+        },
+        "mappings" : {
+          "properties" : {
+            "docid" : {
+              "type" : "keyword"
+            },
+            "tenant" : {
+              "type" : "keyword"
+            },
+            "pii" : {
+              "type" : "keyword"
+            },
+            "name" : {
+              "type" : "text",
+              "fields" : {
+                "kw" : {
+                  "type" : "keyword"
+                }
+              }
+            },
+            "rx" : {
+              "type" : "keyword"
+            },
+            "sha" : {
+              "type" : "keyword"
+            },
+            "tags" : {
+              "type" : "keyword"
+            },
+            "txt" : {
+              "type" : "text"
+            },
+            "num" : {
+              "type" : "long"
+            }
+          }
+        }
+      },
+      "status" : 200,
+      "response" : {
+        "acknowledged" : true,
+        "shards_acknowledged" : true,
+        "index" : "esm-mk-1"
+      },
+      "response_headers" : {
+        "content-type" : "application/json; charset=UTF-8"
+      }
+    },
+    {
+      "req" : "PUT /esm-mk-1/_doc/d1?refresh=true",
+      "body" : {
+        "docid" : "d1",
+        "tenant" : "a",
+        "pii" : "alice",
+        "name" : "Ann Lee",
+        "rx" : "a1b2",
+        "sha" : "s-one",
+        "tags" : [
+          "beta",
+          "gamma"
+        ],
+        "txt" : "Ann Lee alice",
+        "num" : 10
+      },
+      "status" : 201,
+      "response" : {
+        "_index" : "esm-mk-1",
+        "_id" : "d1",
+        "_version" : 1,
+        "result" : "created",
+        "forced_refresh" : true,
+        "_shards" : {
+          "total" : 2,
+          "successful" : 1,
+          "failed" : 0
+        },
+        "_seq_no" : 0,
+        "_primary_term" : 1
+      },
+      "response_headers" : {
+        "content-type" : "application/json; charset=UTF-8"
+      }
+    },
+    {
+      "req" : "PUT /esm-mk-1/_doc/d2?refresh=true",
+      "body" : {
+        "docid" : "d2",
+        "tenant" : "a",
+        "pii" : "bob",
+        "name" : "Bob Ray",
+        "rx" : "c3",
+        "sha" : "s-two",
+        "tags" : [
+          "beta"
+        ],
+        "txt" : "Bob Ray bob",
+        "num" : 20
+      },
+      "status" : 201,
+      "response" : {
+        "_index" : "esm-mk-1",
+        "_id" : "d2",
+        "_version" : 1,
+        "result" : "created",
+        "forced_refresh" : true,
+        "_shards" : {
+          "total" : 2,
+          "successful" : 1,
+          "failed" : 0
+        },
+        "_seq_no" : 1,
+        "_primary_term" : 1
+      },
+      "response_headers" : {
+        "content-type" : "application/json; charset=UTF-8"
+      }
+    },
+    {
+      "req" : "PUT /esm-mk-1/_doc/d3?refresh=true",
+      "body" : {
+        "docid" : "d3",
+        "tenant" : "b",
+        "pii" : "carol",
+        "name" : "Cy Lee",
+        "rx" : "d4e5",
+        "sha" : "s-one",
+        "tags" : [
+          "alpha"
+        ],
+        "txt" : "Cy Lee carol",
+        "num" : 30
+      },
+      "status" : 201,
+      "response" : {
+        "_index" : "esm-mk-1",
+        "_id" : "d3",
+        "_version" : 1,
+        "result" : "created",
+        "forced_refresh" : true,
+        "_shards" : {
+          "total" : 2,
+          "successful" : 1,
+          "failed" : 0
+        },
+        "_seq_no" : 2,
+        "_primary_term" : 1
+      },
+      "response_headers" : {
+        "content-type" : "application/json; charset=UTF-8"
+      }
+    },
+    {
+      "req" : "PUT /esm-mk-1/_doc/d4?refresh=true",
+      "body" : {
+        "docid" : "d4",
+        "tenant" : "b",
+        "pii" : "dave",
+        "name" : "Di Poe",
+        "rx" : "f6",
+        "sha" : "s-three",
+        "tags" : [
+          "gamma"
+        ],
+        "txt" : "Di Poe dave",
+        "num" : 40
+      },
+      "status" : 201,
+      "response" : {
+        "_index" : "esm-mk-1",
+        "_id" : "d4",
+        "_version" : 1,
+        "result" : "created",
+        "forced_refresh" : true,
+        "_shards" : {
+          "total" : 2,
+          "successful" : 1,
+          "failed" : 0
+        },
+        "_seq_no" : 3,
+        "_primary_term" : 1
+      },
+      "response_headers" : {
+        "content-type" : "application/json; charset=UTF-8"
+      }
+    },
+    {
+      "req" : "PUT /_plugins/_security/api/roles/esm-mk-m",
+      "body" : {
+        "cluster_permissions" : [
+          "cluster_composite_ops_ro",
+          "cluster:admin/opensearch/ppl",
+          "cluster:admin/opensearch/sql"
+        ],
+        "index_permissions" : [
+          {
+            "index_patterns" : [
+              "esm-mk-*"
+            ],
+            "masked_fields" : [
+              "pii",
+              "name",
+              "rx::/[0-9]/::X",
+              "sha::SHA-512",
+              "tags",
+              "txt"
+            ],
+            "allowed_actions" : [
+              "read",
+              "indices:admin/mappings/get",
+              "indices:monitor/settings/get"
+            ]
+          }
+        ]
+      },
+      "status" : 201,
+      "response" : {
+        "status" : "CREATED",
+        "message" : "'esm-mk-m' created."
+      },
+      "response_headers" : {
+        "content-type" : "application/json; charset=UTF-8"
+      }
+    },
+    {
+      "req" : "PUT /_plugins/_security/api/internalusers/esm-mk-m",
+      "body" : {
+        "password" : "Esm-pass-1234!",
+        "opendistro_security_roles" : [
+          "esm-mk-m"
+        ]
+      },
+      "status" : 201,
+      "response" : {
+        "status" : "CREATED",
+        "message" : "'esm-mk-m' created."
+      },
+      "response_headers" : {
+        "content-type" : "application/json; charset=UTF-8"
+      }
+    },
+    {
+      "req" : "POST /esm-mk-1/_search?filter_path=hits.total.value,hits.hits._id,hits.hits._source,hits.hits.fields,hits.hits.sort,aggregations,suggest,error.root_cause.type,error.root_cause.reason,status",
+      "headers" : {
+        "Authorization" : "Basic ZXNtLW1rLW06RXNtLXBhc3MtMTIzNCE="
+      },
+      "body" : {
+        "size" : 1,
+        "sort" : [
+          {
+            "docid" : "asc"
+          }
+        ]
+      },
+      "note" : "_source: a masked string prints as its hash (BLAKE2b with the salt, SHA-512, or the regex's replacement); a number isn't masked",
+      "status" : 200,
+      "response" : {
+        "hits" : {
+          "total" : {
+            "value" : 4
+          },
+          "hits" : [
+            {
+              "_id" : "d1",
+              "_source" : {
+                "docid" : "d1",
+                "tenant" : "a",
+                "pii" : "e00b0c3189f08e4aeee59e537fd93c8f4c2926e9808027d00943a7919b5ea8cb",
+                "name" : "c69eea46ea9eff7445dc97ef1cd08adb7abc97248f24222d2583bd7cfaaa0d33",
+                "rx" : "aXbX",
+                "sha" : "bd7d47bf82b3e72e01d66407c676361bcb87e68a2d2541335297f4abfb3bcda1cb4f6927f492f7831052bee58e9bc3b926a61096a0a755479e5e1f20624a4d48",
+                "tags" : [
+                  "0567e2ec9fcedadb29bf323eb6b260971c50fa00ab527ea6c4c95303914bc6ce",
+                  "c7c875fc0e29b5681b44cfd5267c86ad9fbcc0e1b7eae3146067b38e977b178b"
+                ],
+                "txt" : "d9f55aa4c1465e4bde2bae4b7df63df3d1ca73d1315889b93b0c0ffcfaf0227e",
+                "num" : 10
+              },
+              "sort" : [
+                "d1"
+              ]
+            }
+          ]
+        }
+      },
+      "response_headers" : {
+        "content-type" : "application/json; charset=UTF-8"
+      }
+    },
+    {
+      "req" : "POST /esm-mk-1/_search?filter_path=hits.total.value,hits.hits._id,hits.hits._source,hits.hits.fields,hits.hits.sort,aggregations,suggest,error.root_cause.type,error.root_cause.reason,status",
+      "headers" : {
+        "Authorization" : "Basic ZXNtLW1rLW06RXNtLXBhc3MtMTIzNCE="
+      },
+      "body" : {
+        "size" : 1,
+        "sort" : [
+          {
+            "docid" : "asc"
+          }
+        ],
+        "_source" : false,
+        "fields" : [
+          "pii",
+          "name",
+          "name.kw",
+          "rx",
+          "sha",
+          "tags",
+          "txt"
+        ]
+      },
+      "note" : "fields: the hash, for a text field and a multi-field of one too",
+      "status" : 200,
+      "response" : {
+        "hits" : {
+          "total" : {
+            "value" : 4
+          },
+          "hits" : [
+            {
+              "_id" : "d1",
+              "fields" : {
+                "pii" : [
+                  "e00b0c3189f08e4aeee59e537fd93c8f4c2926e9808027d00943a7919b5ea8cb"
+                ],
+                "txt" : [
+                  "d9f55aa4c1465e4bde2bae4b7df63df3d1ca73d1315889b93b0c0ffcfaf0227e"
+                ],
+                "rx" : [
+                  "aXbX"
+                ],
+                "name" : [
+                  "c69eea46ea9eff7445dc97ef1cd08adb7abc97248f24222d2583bd7cfaaa0d33"
+                ],
+                "name.kw" : [
+                  "c69eea46ea9eff7445dc97ef1cd08adb7abc97248f24222d2583bd7cfaaa0d33"
+                ],
+                "sha" : [
+                  "bd7d47bf82b3e72e01d66407c676361bcb87e68a2d2541335297f4abfb3bcda1cb4f6927f492f7831052bee58e9bc3b926a61096a0a755479e5e1f20624a4d48"
+                ],
+                "tags" : [
+                  "0567e2ec9fcedadb29bf323eb6b260971c50fa00ab527ea6c4c95303914bc6ce",
+                  "c7c875fc0e29b5681b44cfd5267c86ad9fbcc0e1b7eae3146067b38e977b178b"
+                ]
+              },
+              "sort" : [
+                "d1"
+              ]
+            }
+          ]
+        }
+      },
+      "response_headers" : {
+        "content-type" : "application/json; charset=UTF-8"
+      }
+    },
+    {
+      "req" : "POST /esm-mk-1/_search?filter_path=hits.total.value,hits.hits._id,hits.hits._source,hits.hits.fields,hits.hits.sort,aggregations,suggest,error.root_cause.type,error.root_cause.reason,status",
+      "headers" : {
+        "Authorization" : "Basic ZXNtLW1rLW06RXNtLXBhc3MtMTIzNCE="
+      },
+      "body" : {
+        "size" : 1,
+        "sort" : [
+          {
+            "docid" : "asc"
+          }
+        ],
+        "_source" : false,
+        "docvalue_fields" : [
+          "pii",
+          "rx",
+          "sha",
+          "tags"
+        ]
+      },
+      "note" : "doc value fields: the hash",
+      "status" : 200,
+      "response" : {
+        "hits" : {
+          "total" : {
+            "value" : 4
+          },
+          "hits" : [
+            {
+              "_id" : "d1",
+              "fields" : {
+                "pii" : [
+                  "e00b0c3189f08e4aeee59e537fd93c8f4c2926e9808027d00943a7919b5ea8cb"
+                ],
+                "rx" : [
+                  "aXbX"
+                ],
+                "sha" : [
+                  "bd7d47bf82b3e72e01d66407c676361bcb87e68a2d2541335297f4abfb3bcda1cb4f6927f492f7831052bee58e9bc3b926a61096a0a755479e5e1f20624a4d48"
+                ],
+                "tags" : [
+                  "0567e2ec9fcedadb29bf323eb6b260971c50fa00ab527ea6c4c95303914bc6ce",
+                  "c7c875fc0e29b5681b44cfd5267c86ad9fbcc0e1b7eae3146067b38e977b178b"
+                ]
+              },
+              "sort" : [
+                "d1"
+              ]
+            }
+          ]
+        }
+      },
+      "response_headers" : {
+        "content-type" : "application/json; charset=UTF-8"
+      }
+    },
+    {
+      "req" : "POST /esm-mk-1/_search?filter_path=hits.total.value,hits.hits._id,hits.hits._source,hits.hits.fields,hits.hits.sort,aggregations,suggest,error.root_cause.type,error.root_cause.reason,status",
+      "headers" : {
+        "Authorization" : "Basic ZXNtLW1rLW06RXNtLXBhc3MtMTIzNCE="
+      },
+      "body" : {
+        "size" : 4,
+        "sort" : [
+          {
+            "pii" : "asc"
+          }
+        ],
+        "_source" : false
+      },
+      "note" : "a sort on a masked keyword: by the hash, which is the sort value",
+      "status" : 200,
+      "response" : {
+        "hits" : {
+          "total" : {
+            "value" : 4
+          },
+          "hits" : [
+            {
+              "_id" : "d3",
+              "sort" : [
+                "7a0d3e5ced2473fed20ad8699b05f9b2a0185e2497c4356b264896f549735431"
+              ]
+            },
+            {
+              "_id" : "d4",
+              "sort" : [
+                "ac05979b45350e2d92889735b7f156628a216a269b4aaab5038def9b02f050bc"
+              ]
+            },
+            {
+              "_id" : "d2",
+              "sort" : [
+                "c99b67d61f4be9ef7aedf2f9ec94a56dd30bd57f83d6d779054e5ec61c256b3f"
+              ]
+            },
+            {
+              "_id" : "d1",
+              "sort" : [
+                "e00b0c3189f08e4aeee59e537fd93c8f4c2926e9808027d00943a7919b5ea8cb"
+              ]
+            }
+          ]
+        }
+      },
+      "response_headers" : {
+        "content-type" : "application/json; charset=UTF-8"
+      }
+    },
+    {
+      "req" : "POST /esm-mk-1/_search?filter_path=hits.total.value,hits.hits._id,hits.hits._source,hits.hits.fields,hits.hits.sort,aggregations,suggest,error.root_cause.type,error.root_cause.reason,status",
+      "headers" : {
+        "Authorization" : "Basic ZXNtLW1rLW06RXNtLXBhc3MtMTIzNCE="
+      },
+      "body" : {
+        "size" : 1,
+        "sort" : [
+          {
+            "pii" : "desc"
+          }
+        ],
+        "_source" : false
+      },
+      "status" : 200,
+      "response" : {
+        "hits" : {
+          "total" : {
+            "value" : 4
+          },
+          "hits" : [
+            {
+              "_id" : "d1",
+              "sort" : [
+                "e00b0c3189f08e4aeee59e537fd93c8f4c2926e9808027d00943a7919b5ea8cb"
+              ]
+            }
+          ]
+        }
+      },
+      "response_headers" : {
+        "content-type" : "application/json; charset=UTF-8"
+      }
+    },
+    {
+      "req" : "POST /esm-mk-1/_search?filter_path=hits.total.value,hits.hits._id,hits.hits._source,hits.hits.fields,hits.hits.sort,aggregations,suggest,error.root_cause.type,error.root_cause.reason,status",
+      "headers" : {
+        "Authorization" : "Basic ZXNtLW1rLW06RXNtLXBhc3MtMTIzNCE="
+      },
+      "body" : {
+        "size" : 1,
+        "sort" : [
+          {
+            "pii" : "asc"
+          }
+        ],
+        "search_after" : [
+          "ac05979b45350e2d92889735b7f156628a216a269b4aaab5038def9b02f050bc"
+        ],
+        "_source" : false
+      },
+      "note" : "search_after takes the hash",
+      "status" : 200,
+      "response" : {
+        "hits" : {
+          "total" : {
+            "value" : 4
+          },
+          "hits" : [
+            {
+              "_id" : "d2",
+              "sort" : [
+                "c99b67d61f4be9ef7aedf2f9ec94a56dd30bd57f83d6d779054e5ec61c256b3f"
+              ]
+            }
+          ]
+        }
+      },
+      "response_headers" : {
+        "content-type" : "application/json; charset=UTF-8"
+      }
+    },
+    {
+      "req" : "POST /esm-mk-1/_search?filter_path=hits.total.value,hits.hits._id,hits.hits._source,hits.hits.fields,hits.hits.sort,aggregations,suggest,error.root_cause.type,error.root_cause.reason,status",
+      "headers" : {
+        "Authorization" : "Basic ZXNtLW1rLW06RXNtLXBhc3MtMTIzNCE="
+      },
+      "body" : {
+        "size" : 4,
+        "sort" : [
+          {
+            "tags" : "asc"
+          },
+          {
+            "docid" : "asc"
+          }
+        ],
+        "_source" : false
+      },
+      "status" : 200,
+      "response" : {
+        "hits" : {
+          "total" : {
+            "value" : 4
+          },
+          "hits" : [
+            {
+              "_id" : "d1",
+              "sort" : [
+                "0567e2ec9fcedadb29bf323eb6b260971c50fa00ab527ea6c4c95303914bc6ce",
+                "d1"
+              ]
+            },
+            {
+              "_id" : "d2",
+              "sort" : [
+                "0567e2ec9fcedadb29bf323eb6b260971c50fa00ab527ea6c4c95303914bc6ce",
+                "d2"
+              ]
+            },
+            {
+              "_id" : "d4",
+              "sort" : [
+                "c7c875fc0e29b5681b44cfd5267c86ad9fbcc0e1b7eae3146067b38e977b178b",
+                "d4"
+              ]
+            },
+            {
+              "_id" : "d3",
+              "sort" : [
+                "f6f39d5620db2d87ba3dd3f062a0fbaf04f7d6a1ecac94514a0c8de884ffea4c",
+                "d3"
+              ]
+            }
+          ]
+        }
+      },
+      "response_headers" : {
+        "content-type" : "application/json; charset=UTF-8"
+      }
+    },
+    {
+      "req" : "POST /esm-mk-1/_search?filter_path=hits.total.value,aggregations.*.buckets.key,aggregations.*.buckets.doc_count,aggregations.*.after_key,aggregations.*.value,aggregations.*.doc_count,aggregations.*.hits.hits._id,aggregations.*.hits.hits.sort,error.root_cause.type,error.root_cause.reason,status",
+      "headers" : {
+        "Authorization" : "Basic ZXNtLW1rLW06RXNtLXBhc3MtMTIzNCE="
+      },
+      "body" : {
+        "size" : 0,
+        "aggs" : {
+          "t" : {
+            "terms" : {
+              "field" : "pii",
+              "order" : {
+                "_key" : "asc"
+              }
+            }
+          }
+        }
+      },
+      "note" : "terms: the hashes are the keys, in the hashes' order",
+      "status" : 200,
+      "response" : {
+        "hits" : {
+          "total" : {
+            "value" : 4
+          }
+        },
+        "aggregations" : {
+          "t" : {
+            "buckets" : [
+              {
+                "key" : "7a0d3e5ced2473fed20ad8699b05f9b2a0185e2497c4356b264896f549735431",
+                "doc_count" : 1
+              },
+              {
+                "key" : "ac05979b45350e2d92889735b7f156628a216a269b4aaab5038def9b02f050bc",
+                "doc_count" : 1
+              },
+              {
+                "key" : "c99b67d61f4be9ef7aedf2f9ec94a56dd30bd57f83d6d779054e5ec61c256b3f",
+                "doc_count" : 1
+              },
+              {
+                "key" : "e00b0c3189f08e4aeee59e537fd93c8f4c2926e9808027d00943a7919b5ea8cb",
+                "doc_count" : 1
+              }
+            ]
+          }
+        }
+      },
+      "response_headers" : {
+        "content-type" : "application/json; charset=UTF-8"
+      }
+    },
+    {
+      "req" : "POST /esm-mk-1/_search?filter_path=hits.total.value,aggregations.*.buckets.key,aggregations.*.buckets.doc_count,aggregations.*.after_key,aggregations.*.value,aggregations.*.doc_count,aggregations.*.hits.hits._id,aggregations.*.hits.hits.sort,error.root_cause.type,error.root_cause.reason,status",
+      "headers" : {
+        "Authorization" : "Basic ZXNtLW1rLW06RXNtLXBhc3MtMTIzNCE="
+      },
+      "body" : {
+        "size" : 0,
+        "aggs" : {
+          "t" : {
+            "terms" : {
+              "field" : "pii",
+              "include" : "al.*"
+            }
+          }
+        }
+      },
+      "note" : "include reads the hashes: a pattern of the clear value keeps none",
+      "status" : 200,
+      "response" : {
+        "hits" : {
+          "total" : {
+            "value" : 4
+          }
+        }
+      },
+      "response_headers" : {
+        "content-type" : "application/json; charset=UTF-8"
+      }
+    },
+    {
+      "req" : "POST /esm-mk-1/_search?filter_path=hits.total.value,aggregations.*.buckets.key,aggregations.*.buckets.doc_count,aggregations.*.after_key,aggregations.*.value,aggregations.*.doc_count,aggregations.*.hits.hits._id,aggregations.*.hits.hits.sort,error.root_cause.type,error.root_cause.reason,status",
+      "headers" : {
+        "Authorization" : "Basic ZXNtLW1rLW06RXNtLXBhc3MtMTIzNCE="
+      },
+      "body" : {
+        "size" : 0,
+        "aggs" : {
+          "t" : {
+            "terms" : {
+              "field" : "pii",
+              "include" : "e00b.*"
+            }
+          }
+        }
+      },
+      "status" : 200,
+      "response" : {
+        "hits" : {
+          "total" : {
+            "value" : 4
+          }
+        },
+        "aggregations" : {
+          "t" : {
+            "buckets" : [
+              {
+                "key" : "e00b0c3189f08e4aeee59e537fd93c8f4c2926e9808027d00943a7919b5ea8cb",
+                "doc_count" : 1
+              }
+            ]
+          }
+        }
+      },
+      "response_headers" : {
+        "content-type" : "application/json; charset=UTF-8"
+      }
+    },
+    {
+      "req" : "POST /esm-mk-1/_search?filter_path=hits.total.value,aggregations.*.buckets.key,aggregations.*.buckets.doc_count,aggregations.*.after_key,aggregations.*.value,aggregations.*.doc_count,aggregations.*.hits.hits._id,aggregations.*.hits.hits.sort,error.root_cause.type,error.root_cause.reason,status",
+      "headers" : {
+        "Authorization" : "Basic ZXNtLW1rLW06RXNtLXBhc3MtMTIzNCE="
+      },
+      "body" : {
+        "size" : 0,
+        "aggs" : {
+          "t" : {
+            "terms" : {
+              "field" : "tags",
+              "order" : {
+                "_key" : "asc"
+              }
+            }
+          },
+          "r" : {
+            "terms" : {
+              "field" : "rx",
+              "order" : {
+                "_key" : "asc"
+              }
+            }
+          },
+          "s" : {
+            "terms" : {
+              "field" : "sha",
+              "order" : {
+                "_key" : "asc"
+              }
+            }
+          }
+        }
+      },
+      "status" : 200,
+      "response" : {
+        "hits" : {
+          "total" : {
+            "value" : 4
+          }
+        },
+        "aggregations" : {
+          "r" : {
+            "buckets" : [
+              {
+                "key" : "aXbX",
+                "doc_count" : 1
+              },
+              {
+                "key" : "cX",
+                "doc_count" : 1
+              },
+              {
+                "key" : "dXeX",
+                "doc_count" : 1
+              },
+              {
+                "key" : "fX",
+                "doc_count" : 1
+              }
+            ]
+          },
+          "s" : {
+            "buckets" : [
+              {
+                "key" : "3da546fa47c27dbeb09220d32d6c3f9730c2e68f4062742d382712ab1479845d4d6f82eac9f995d888a692666afba15b529a243803abbdef33a32ccc5d2ce660",
+                "doc_count" : 1
+              },
+              {
+                "key" : "77b10208aa60924f5f5dabce0b91fa162c64cfbe350defb0053a7275cb1fb1b7f5dc16165abeb82cc96c53dc58f24819d12d4f213bc6fd5d0264b377d007b275",
+                "doc_count" : 1
+              },
+              {
+                "key" : "bd7d47bf82b3e72e01d66407c676361bcb87e68a2d2541335297f4abfb3bcda1cb4f6927f492f7831052bee58e9bc3b926a61096a0a755479e5e1f20624a4d48",
+                "doc_count" : 2
+              }
+            ]
+          },
+          "t" : {
+            "buckets" : [
+              {
+                "key" : "0567e2ec9fcedadb29bf323eb6b260971c50fa00ab527ea6c4c95303914bc6ce",
+                "doc_count" : 2
+              },
+              {
+                "key" : "c7c875fc0e29b5681b44cfd5267c86ad9fbcc0e1b7eae3146067b38e977b178b",
+                "doc_count" : 2
+              },
+              {
+                "key" : "f6f39d5620db2d87ba3dd3f062a0fbaf04f7d6a1ecac94514a0c8de884ffea4c",
+                "doc_count" : 1
+              }
+            ]
+          }
+        }
+      },
+      "response_headers" : {
+        "content-type" : "application/json; charset=UTF-8"
+      }
+    },
+    {
+      "req" : "POST /esm-mk-1/_search?filter_path=hits.total.value,aggregations.*.buckets.key,aggregations.*.buckets.doc_count,aggregations.*.after_key,aggregations.*.value,aggregations.*.doc_count,aggregations.*.hits.hits._id,aggregations.*.hits.hits.sort,error.root_cause.type,error.root_cause.reason,status",
+      "headers" : {
+        "Authorization" : "Basic ZXNtLW1rLW06RXNtLXBhc3MtMTIzNCE="
+      },
+      "body" : {
+        "size" : 0,
+        "aggs" : {
+          "c" : {
+            "cardinality" : {
+              "field" : "pii"
+            }
+          },
+          "v" : {
+            "value_count" : {
+              "field" : "pii"
+            }
+          },
+          "m" : {
+            "missing" : {
+              "field" : "pii"
+            }
+          }
+        }
+      },
+      "status" : 200,
+      "response" : {
+        "hits" : {
+          "total" : {
+            "value" : 4
+          }
+        },
+        "aggregations" : {
+          "c" : {
+            "value" : 4
+          },
+          "v" : {
+            "value" : 4
+          },
+          "m" : {
+            "doc_count" : 0
+          }
+        }
+      },
+      "response_headers" : {
+        "content-type" : "application/json; charset=UTF-8"
+      }
+    },
+    {
+      "req" : "POST /esm-mk-1/_search?filter_path=hits.total.value,aggregations.*.buckets.key,aggregations.*.buckets.doc_count,aggregations.*.after_key,aggregations.*.value,aggregations.*.doc_count,aggregations.*.hits.hits._id,aggregations.*.hits.hits.sort,error.root_cause.type,error.root_cause.reason,status",
+      "headers" : {
+        "Authorization" : "Basic ZXNtLW1rLW06RXNtLXBhc3MtMTIzNCE="
+      },
+      "body" : {
+        "size" : 0,
+        "query" : {
+          "exists" : {
+            "field" : "docid"
+          }
+        },
+        "aggs" : {
+          "c" : {
+            "composite" : {
+              "size" : 2,
+              "sources" : [
+                {
+                  "p" : {
+                    "terms" : {
+                      "field" : "pii"
+                    }
+                  }
+                }
+              ]
+            }
+          }
+        }
+      },
+      "note" : "composite: the hashes",
+      "status" : 200,
+      "response" : {
+        "hits" : {
+          "total" : {
+            "value" : 4
+          }
+        },
+        "aggregations" : {
+          "c" : {
+            "after_key" : {
+              "p" : "ac05979b45350e2d92889735b7f156628a216a269b4aaab5038def9b02f050bc"
+            },
+            "buckets" : [
+              {
+                "key" : {
+                  "p" : "7a0d3e5ced2473fed20ad8699b05f9b2a0185e2497c4356b264896f549735431"
+                },
+                "doc_count" : 1
+              },
+              {
+                "key" : {
+                  "p" : "ac05979b45350e2d92889735b7f156628a216a269b4aaab5038def9b02f050bc"
+                },
+                "doc_count" : 1
+              }
+            ]
+          }
+        }
+      },
+      "response_headers" : {
+        "content-type" : "application/json; charset=UTF-8"
+      }
+    },
+    {
+      "req" : "POST /esm-mk-1/_search?filter_path=hits.total.value,aggregations.*.buckets.key,aggregations.*.buckets.doc_count,aggregations.*.after_key,aggregations.*.value,aggregations.*.doc_count,aggregations.*.hits.hits._id,aggregations.*.hits.hits.sort,error.root_cause.type,error.root_cause.reason,status",
+      "headers" : {
+        "Authorization" : "Basic ZXNtLW1rLW06RXNtLXBhc3MtMTIzNCE="
+      },
+      "body" : {
+        "size" : 0,
+        "aggs" : {
+          "c" : {
+            "composite" : {
+              "size" : 2,
+              "sources" : [
+                {
+                  "t" : {
+                    "terms" : {
+                      "field" : "tenant"
+                    }
+                  }
+                },
+                {
+                  "p" : {
+                    "terms" : {
+                      "field" : "pii"
+                    }
+                  }
+                }
+              ]
+            }
+          }
+        }
+      },
+      "status" : 200,
+      "response" : {
+        "hits" : {
+          "total" : {
+            "value" : 4
+          }
+        },
+        "aggregations" : {
+          "c" : {
+            "after_key" : {
+              "t" : "a",
+              "p" : "e00b0c3189f08e4aeee59e537fd93c8f4c2926e9808027d00943a7919b5ea8cb"
+            },
+            "buckets" : [
+              {
+                "key" : {
+                  "t" : "a",
+                  "p" : "c99b67d61f4be9ef7aedf2f9ec94a56dd30bd57f83d6d779054e5ec61c256b3f"
+                },
+                "doc_count" : 1
+              },
+              {
+                "key" : {
+                  "t" : "a",
+                  "p" : "e00b0c3189f08e4aeee59e537fd93c8f4c2926e9808027d00943a7919b5ea8cb"
+                },
+                "doc_count" : 1
+              }
+            ]
+          }
+        }
+      },
+      "response_headers" : {
+        "content-type" : "application/json; charset=UTF-8"
+      }
+    },
+    {
+      "req" : "POST /esm-mk-1/_search?filter_path=hits.total.value,aggregations.*.buckets.key,aggregations.*.buckets.doc_count,aggregations.*.after_key,aggregations.*.value,aggregations.*.doc_count,aggregations.*.hits.hits._id,aggregations.*.hits.hits.sort,error.root_cause.type,error.root_cause.reason,status",
+      "headers" : {
+        "Authorization" : "Basic ZXNtLW1rLW06RXNtLXBhc3MtMTIzNCE="
+      },
+      "body" : {
+        "size" : 0,
+        "aggs" : {
+          "t" : {
+            "terms" : {
+              "script" : "doc['pii'].value",
+              "size" : 2,
+              "order" : {
+                "_key" : "asc"
+              }
+            }
+          }
+        }
+      },
+      "note" : "a script reads the hash",
+      "status" : 200,
+      "response" : {
+        "hits" : {
+          "total" : {
+            "value" : 4
+          }
+        },
+        "aggregations" : {
+          "t" : {
+            "buckets" : [
+              {
+                "key" : "7a0d3e5ced2473fed20ad8699b05f9b2a0185e2497c4356b264896f549735431",
+                "doc_count" : 1
+              },
+              {
+                "key" : "ac05979b45350e2d92889735b7f156628a216a269b4aaab5038def9b02f050bc",
+                "doc_count" : 1
+              }
+            ]
+          }
+        }
+      },
+      "response_headers" : {
+        "content-type" : "application/json; charset=UTF-8"
+      }
+    },
+    {
+      "req" : "POST /esm-mk-1/_search?filter_path=hits.total.value,aggregations.*.buckets.key,aggregations.*.buckets.doc_count,aggregations.*.after_key,aggregations.*.value,aggregations.*.doc_count,aggregations.*.hits.hits._id,aggregations.*.hits.hits.sort,error.root_cause.type,error.root_cause.reason,status",
+      "headers" : {
+        "Authorization" : "Basic ZXNtLW1rLW06RXNtLXBhc3MtMTIzNCE="
+      },
+      "body" : {
+        "size" : 0,
+        "aggs" : {
+          "t" : {
+            "top_hits" : {
+              "size" : 1,
+              "sort" : [
+                {
+                  "pii" : "desc"
+                }
+              ],
+              "_source" : false
+            }
+          }
+        }
+      },
+      "status" : 200,
+      "response" : {
+        "hits" : {
+          "total" : {
+            "value" : 4
+          }
+        },
+        "aggregations" : {
+          "t" : {
+            "hits" : {
+              "hits" : [
+                {
+                  "_id" : "d1",
+                  "sort" : [
+                    "e00b0c3189f08e4aeee59e537fd93c8f4c2926e9808027d00943a7919b5ea8cb"
+                  ]
+                }
+              ]
+            }
+          }
+        }
+      },
+      "response_headers" : {
+        "content-type" : "application/json; charset=UTF-8"
+      }
+    },
+    {
+      "req" : "POST /esm-mk-1/_search?filter_path=hits.total.value,hits.hits._id,hits.hits._source,hits.hits.fields,hits.hits.sort,aggregations,suggest,error.root_cause.type,error.root_cause.reason,status",
+      "headers" : {
+        "Authorization" : "Basic ZXNtLW1rLW06RXNtLXBhc3MtMTIzNCE="
+      },
+      "body" : {
+        "size" : 1,
+        "sort" : [
+          {
+            "docid" : "asc"
+          }
+        ],
+        "_source" : false,
+        "script_fields" : {
+          "v" : {
+            "script" : "doc['pii'].value"
+          },
+          "n" : {
+            "script" : "doc['pii'].size()"
+          },
+          "s" : {
+            "script" : "params._source.pii"
+          }
+        }
+      },
+      "status" : 200,
+      "response" : {
+        "hits" : {
+          "total" : {
+            "value" : 4
+          },
+          "hits" : [
+            {
+              "_id" : "d1",
+              "fields" : {
+                "s" : [
+                  "e00b0c3189f08e4aeee59e537fd93c8f4c2926e9808027d00943a7919b5ea8cb"
+                ],
+                "v" : [
+                  "e00b0c3189f08e4aeee59e537fd93c8f4c2926e9808027d00943a7919b5ea8cb"
+                ],
+                "n" : [
+                  1
+                ]
+              },
+              "sort" : [
+                "d1"
+              ]
+            }
+          ]
+        }
+      },
+      "response_headers" : {
+        "content-type" : "application/json; charset=UTF-8"
+      }
+    },
+    {
+      "req" : "POST /esm-mk-1/_search?filter_path=hits.total.value,hits.hits._id,hits.hits._source,hits.hits.fields,hits.hits.sort,aggregations,suggest,error.root_cause.type,error.root_cause.reason,status",
+      "headers" : {
+        "Authorization" : "Basic ZXNtLW1rLW06RXNtLXBhc3MtMTIzNCE="
+      },
+      "body" : {
+        "size" : 2,
+        "sort" : {
+          "_script" : {
+            "type" : "string",
+            "script" : "doc['pii'].value"
+          }
+        },
+        "_source" : false
+      },
+      "status" : 200,
+      "response" : {
+        "hits" : {
+          "total" : {
+            "value" : 4
+          },
+          "hits" : [
+            {
+              "_id" : "d3",
+              "sort" : [
+                "7a0d3e5ced2473fed20ad8699b05f9b2a0185e2497c4356b264896f549735431"
+              ]
+            },
+            {
+              "_id" : "d4",
+              "sort" : [
+                "ac05979b45350e2d92889735b7f156628a216a269b4aaab5038def9b02f050bc"
+              ]
+            }
+          ]
+        }
+      },
+      "response_headers" : {
+        "content-type" : "application/json; charset=UTF-8"
+      }
+    },
+    {
+      "req" : "POST /esm-mk-1/_search?filter_path=hits.total.value,error.root_cause.type,error.root_cause.reason,status",
+      "headers" : {
+        "Authorization" : "Basic ZXNtLW1rLW06RXNtLXBhc3MtMTIzNCE="
+      },
+      "body" : {
+        "size" : 0,
+        "query" : {
+          "term" : {
+            "pii" : "alice"
+          }
+        }
+      },
+      "note" : "no query matches a masked field: not its clear value, not its hash, not exists",
+      "status" : 200,
+      "response" : {
+        "hits" : {
+          "total" : {
+            "value" : 0
+          }
+        }
+      },
+      "response_headers" : {
+        "content-type" : "application/json; charset=UTF-8"
+      }
+    },
+    {
+      "req" : "POST /esm-mk-1/_search?filter_path=hits.total.value,error.root_cause.type,error.root_cause.reason,status",
+      "headers" : {
+        "Authorization" : "Basic ZXNtLW1rLW06RXNtLXBhc3MtMTIzNCE="
+      },
+      "body" : {
+        "size" : 0,
+        "query" : {
+          "term" : {
+            "pii" : "e00b0c3189f08e4aeee59e537fd93c8f4c2926e9808027d00943a7919b5ea8cb"
+          }
+        }
+      },
+      "status" : 200,
+      "response" : {
+        "hits" : {
+          "total" : {
+            "value" : 0
+          }
+        }
+      },
+      "response_headers" : {
+        "content-type" : "application/json; charset=UTF-8"
+      }
+    },
+    {
+      "req" : "POST /esm-mk-1/_search?filter_path=hits.total.value,error.root_cause.type,error.root_cause.reason,status",
+      "headers" : {
+        "Authorization" : "Basic ZXNtLW1rLW06RXNtLXBhc3MtMTIzNCE="
+      },
+      "body" : {
+        "size" : 0,
+        "query" : {
+          "terms" : {
+            "pii" : [
+              "alice",
+              "bob"
+            ]
+          }
+        }
+      },
+      "status" : 200,
+      "response" : {
+        "hits" : {
+          "total" : {
+            "value" : 0
+          }
+        }
+      },
+      "response_headers" : {
+        "content-type" : "application/json; charset=UTF-8"
+      }
+    },
+    {
+      "req" : "POST /esm-mk-1/_search?filter_path=hits.total.value,error.root_cause.type,error.root_cause.reason,status",
+      "headers" : {
+        "Authorization" : "Basic ZXNtLW1rLW06RXNtLXBhc3MtMTIzNCE="
+      },
+      "body" : {
+        "size" : 0,
+        "query" : {
+          "prefix" : {
+            "pii" : "al"
+          }
+        }
+      },
+      "status" : 200,
+      "response" : {
+        "hits" : {
+          "total" : {
+            "value" : 0
+          }
+        }
+      },
+      "response_headers" : {
+        "content-type" : "application/json; charset=UTF-8"
+      }
+    },
+    {
+      "req" : "POST /esm-mk-1/_search?filter_path=hits.total.value,error.root_cause.type,error.root_cause.reason,status",
+      "headers" : {
+        "Authorization" : "Basic ZXNtLW1rLW06RXNtLXBhc3MtMTIzNCE="
+      },
+      "body" : {
+        "size" : 0,
+        "query" : {
+          "prefix" : {
+            "pii" : "e00b"
+          }
+        }
+      },
+      "status" : 200,
+      "response" : {
+        "hits" : {
+          "total" : {
+            "value" : 0
+          }
+        }
+      },
+      "response_headers" : {
+        "content-type" : "application/json; charset=UTF-8"
+      }
+    },
+    {
+      "req" : "POST /esm-mk-1/_search?filter_path=hits.total.value,error.root_cause.type,error.root_cause.reason,status",
+      "headers" : {
+        "Authorization" : "Basic ZXNtLW1rLW06RXNtLXBhc3MtMTIzNCE="
+      },
+      "body" : {
+        "size" : 0,
+        "query" : {
+          "wildcard" : {
+            "pii" : "a*"
+          }
+        }
+      },
+      "status" : 200,
+      "response" : {
+        "hits" : {
+          "total" : {
+            "value" : 0
+          }
+        }
+      },
+      "response_headers" : {
+        "content-type" : "application/json; charset=UTF-8"
+      }
+    },
+    {
+      "req" : "POST /esm-mk-1/_search?filter_path=hits.total.value,error.root_cause.type,error.root_cause.reason,status",
+      "headers" : {
+        "Authorization" : "Basic ZXNtLW1rLW06RXNtLXBhc3MtMTIzNCE="
+      },
+      "body" : {
+        "size" : 0,
+        "query" : {
+          "wildcard" : {
+            "pii" : "*"
+          }
+        }
+      },
+      "status" : 200,
+      "response" : {
+        "hits" : {
+          "total" : {
+            "value" : 0
+          }
+        }
+      },
+      "response_headers" : {
+        "content-type" : "application/json; charset=UTF-8"
+      }
+    },
+    {
+      "req" : "POST /esm-mk-1/_search?filter_path=hits.total.value,error.root_cause.type,error.root_cause.reason,status",
+      "headers" : {
+        "Authorization" : "Basic ZXNtLW1rLW06RXNtLXBhc3MtMTIzNCE="
+      },
+      "body" : {
+        "size" : 0,
+        "query" : {
+          "regexp" : {
+            "pii" : "a.*"
+          }
+        }
+      },
+      "status" : 200,
+      "response" : {
+        "hits" : {
+          "total" : {
+            "value" : 0
+          }
+        }
+      },
+      "response_headers" : {
+        "content-type" : "application/json; charset=UTF-8"
+      }
+    },
+    {
+      "req" : "POST /esm-mk-1/_search?filter_path=hits.total.value,error.root_cause.type,error.root_cause.reason,status",
+      "headers" : {
+        "Authorization" : "Basic ZXNtLW1rLW06RXNtLXBhc3MtMTIzNCE="
+      },
+      "body" : {
+        "size" : 0,
+        "query" : {
+          "fuzzy" : {
+            "pii" : "alicf"
+          }
+        }
+      },
+      "status" : 200,
+      "response" : {
+        "hits" : {
+          "total" : {
+            "value" : 0
+          }
+        }
+      },
+      "response_headers" : {
+        "content-type" : "application/json; charset=UTF-8"
+      }
+    },
+    {
+      "req" : "POST /esm-mk-1/_search?filter_path=hits.total.value,error.root_cause.type,error.root_cause.reason,status",
+      "headers" : {
+        "Authorization" : "Basic ZXNtLW1rLW06RXNtLXBhc3MtMTIzNCE="
+      },
+      "body" : {
+        "size" : 0,
+        "query" : {
+          "range" : {
+            "pii" : {
+              "gte" : "a",
+              "lte" : "z"
+            }
+          }
+        }
+      },
+      "status" : 200,
+      "response" : {
+        "hits" : {
+          "total" : {
+            "value" : 0
+          }
+        }
+      },
+      "response_headers" : {
+        "content-type" : "application/json; charset=UTF-8"
+      }
+    },
+    {
+      "req" : "POST /esm-mk-1/_search?filter_path=hits.total.value,error.root_cause.type,error.root_cause.reason,status",
+      "headers" : {
+        "Authorization" : "Basic ZXNtLW1rLW06RXNtLXBhc3MtMTIzNCE="
+      },
+      "body" : {
+        "size" : 0,
+        "query" : {
+          "match" : {
+            "pii" : "alice"
+          }
+        }
+      },
+      "status" : 200,
+      "response" : {
+        "hits" : {
+          "total" : {
+            "value" : 0
+          }
+        }
+      },
+      "response_headers" : {
+        "content-type" : "application/json; charset=UTF-8"
+      }
+    },
+    {
+      "req" : "POST /esm-mk-1/_search?filter_path=hits.total.value,error.root_cause.type,error.root_cause.reason,status",
+      "headers" : {
+        "Authorization" : "Basic ZXNtLW1rLW06RXNtLXBhc3MtMTIzNCE="
+      },
+      "body" : {
+        "size" : 0,
+        "query" : {
+          "exists" : {
+            "field" : "pii"
+          }
+        }
+      },
+      "status" : 200,
+      "response" : {
+        "hits" : {
+          "total" : {
+            "value" : 0
+          }
+        }
+      },
+      "response_headers" : {
+        "content-type" : "application/json; charset=UTF-8"
+      }
+    },
+    {
+      "req" : "POST /esm-mk-1/_search?filter_path=hits.total.value,error.root_cause.type,error.root_cause.reason,status",
+      "headers" : {
+        "Authorization" : "Basic ZXNtLW1rLW06RXNtLXBhc3MtMTIzNCE="
+      },
+      "body" : {
+        "size" : 0,
+        "query" : {
+          "query_string" : {
+            "query" : "pii:alice"
+          }
+        }
+      },
+      "status" : 200,
+      "response" : {
+        "hits" : {
+          "total" : {
+            "value" : 0
+          }
+        }
+      },
+      "response_headers" : {
+        "content-type" : "application/json; charset=UTF-8"
+      }
+    },
+    {
+      "req" : "POST /esm-mk-1/_search?filter_path=hits.total.value,error.root_cause.type,error.root_cause.reason,status",
+      "headers" : {
+        "Authorization" : "Basic ZXNtLW1rLW06RXNtLXBhc3MtMTIzNCE="
+      },
+      "body" : {
+        "size" : 0,
+        "query" : {
+          "query_string" : {
+            "query" : "alice"
+          }
+        }
+      },
+      "status" : 200,
+      "response" : {
+        "hits" : {
+          "total" : {
+            "value" : 0
+          }
+        }
+      },
+      "response_headers" : {
+        "content-type" : "application/json; charset=UTF-8"
+      }
+    },
+    {
+      "req" : "POST /esm-mk-1/_search?filter_path=hits.total.value,error.root_cause.type,error.root_cause.reason,status",
+      "headers" : {
+        "Authorization" : "Basic ZXNtLW1rLW06RXNtLXBhc3MtMTIzNCE="
+      },
+      "body" : {
+        "size" : 0,
+        "query" : {
+          "multi_match" : {
+            "query" : "alice",
+            "fields" : [
+              "pii",
+              "name",
+              "txt",
+              "docid"
+            ]
+          }
+        }
+      },
+      "status" : 200,
+      "response" : {
+        "hits" : {
+          "total" : {
+            "value" : 0
+          }
+        }
+      },
+      "response_headers" : {
+        "content-type" : "application/json; charset=UTF-8"
+      }
+    },
+    {
+      "req" : "POST /esm-mk-1/_search?filter_path=hits.total.value,error.root_cause.type,error.root_cause.reason,status",
+      "headers" : {
+        "Authorization" : "Basic ZXNtLW1rLW06RXNtLXBhc3MtMTIzNCE="
+      },
+      "body" : {
+        "size" : 0,
+        "query" : {
+          "simple_query_string" : {
+            "query" : "alice"
+          }
+        }
+      },
+      "status" : 200,
+      "response" : {
+        "hits" : {
+          "total" : {
+            "value" : 0
+          }
+        }
+      },
+      "response_headers" : {
+        "content-type" : "application/json; charset=UTF-8"
+      }
+    },
+    {
+      "req" : "POST /esm-mk-1/_search?filter_path=hits.total.value,error.root_cause.type,error.root_cause.reason,status",
+      "headers" : {
+        "Authorization" : "Basic ZXNtLW1rLW06RXNtLXBhc3MtMTIzNCE="
+      },
+      "body" : {
+        "size" : 0,
+        "query" : {
+          "match" : {
+            "name" : "ann"
+          }
+        }
+      },
+      "status" : 200,
+      "response" : {
+        "hits" : {
+          "total" : {
+            "value" : 0
+          }
+        }
+      },
+      "response_headers" : {
+        "content-type" : "application/json; charset=UTF-8"
+      }
+    },
+    {
+      "req" : "POST /esm-mk-1/_search?filter_path=hits.total.value,error.root_cause.type,error.root_cause.reason,status",
+      "headers" : {
+        "Authorization" : "Basic ZXNtLW1rLW06RXNtLXBhc3MtMTIzNCE="
+      },
+      "body" : {
+        "size" : 0,
+        "query" : {
+          "match_phrase" : {
+            "txt" : "ann lee"
+          }
+        }
+      },
+      "status" : 200,
+      "response" : {
+        "hits" : {
+          "total" : {
+            "value" : 0
+          }
+        }
+      },
+      "response_headers" : {
+        "content-type" : "application/json; charset=UTF-8"
+      }
+    },
+    {
+      "req" : "POST /esm-mk-1/_search?filter_path=hits.total.value,error.root_cause.type,error.root_cause.reason,status",
+      "headers" : {
+        "Authorization" : "Basic ZXNtLW1rLW06RXNtLXBhc3MtMTIzNCE="
+      },
+      "body" : {
+        "size" : 0,
+        "query" : {
+          "exists" : {
+            "field" : "name"
+          }
+        }
+      },
+      "status" : 200,
+      "response" : {
+        "hits" : {
+          "total" : {
+            "value" : 0
+          }
+        }
+      },
+      "response_headers" : {
+        "content-type" : "application/json; charset=UTF-8"
+      }
+    },
+    {
+      "req" : "POST /esm-mk-1/_search?filter_path=hits.total.value,error.root_cause.type,error.root_cause.reason,status",
+      "headers" : {
+        "Authorization" : "Basic ZXNtLW1rLW06RXNtLXBhc3MtMTIzNCE="
+      },
+      "body" : {
+        "size" : 0,
+        "query" : {
+          "term" : {
+            "rx" : "a1b2"
+          }
+        }
+      },
+      "status" : 200,
+      "response" : {
+        "hits" : {
+          "total" : {
+            "value" : 0
+          }
+        }
+      },
+      "response_headers" : {
+        "content-type" : "application/json; charset=UTF-8"
+      }
+    },
+    {
+      "req" : "POST /esm-mk-1/_search?filter_path=hits.total.value,error.root_cause.type,error.root_cause.reason,status",
+      "headers" : {
+        "Authorization" : "Basic ZXNtLW1rLW06RXNtLXBhc3MtMTIzNCE="
+      },
+      "body" : {
+        "size" : 0,
+        "query" : {
+          "term" : {
+            "rx" : "aXbX"
+          }
+        }
+      },
+      "status" : 200,
+      "response" : {
+        "hits" : {
+          "total" : {
+            "value" : 0
+          }
+        }
+      },
+      "response_headers" : {
+        "content-type" : "application/json; charset=UTF-8"
+      }
+    },
+    {
+      "req" : "POST /esm-mk-1/_search?filter_path=hits.total.value,error.root_cause.type,error.root_cause.reason,status",
+      "headers" : {
+        "Authorization" : "Basic ZXNtLW1rLW06RXNtLXBhc3MtMTIzNCE="
+      },
+      "body" : {
+        "size" : 0,
+        "query" : {
+          "term" : {
+            "tags" : "beta"
+          }
+        }
+      },
+      "status" : 200,
+      "response" : {
+        "hits" : {
+          "total" : {
+            "value" : 0
+          }
+        }
+      },
+      "response_headers" : {
+        "content-type" : "application/json; charset=UTF-8"
+      }
+    },
+    {
+      "req" : "POST /esm-mk-1/_search?filter_path=hits.total.value,error.root_cause.type,error.root_cause.reason,status",
+      "headers" : {
+        "Authorization" : "Basic ZXNtLW1rLW06RXNtLXBhc3MtMTIzNCE="
+      },
+      "body" : {
+        "size" : 0,
+        "query" : {
+          "script" : {
+            "script" : "doc['pii'].size() > 0 && doc['pii'].value == 'alice'"
+          }
+        }
+      },
+      "status" : 200,
+      "response" : {
+        "hits" : {
+          "total" : {
+            "value" : 0
+          }
+        }
+      },
+      "response_headers" : {
+        "content-type" : "application/json; charset=UTF-8"
+      }
+    },
+    {
+      "req" : "POST /esm-mk-1/_search?filter_path=hits.total.value,error.root_cause.type,error.root_cause.reason,status",
+      "headers" : {
+        "Authorization" : "Basic ZXNtLW1rLW06RXNtLXBhc3MtMTIzNCE="
+      },
+      "body" : {
+        "size" : 0,
+        "query" : {
+          "bool" : {
+            "must_not" : {
+              "term" : {
+                "pii" : "alice"
+              }
+            }
+          }
+        }
+      },
+      "status" : 200,
+      "response" : {
+        "hits" : {
+          "total" : {
+            "value" : 4
+          }
+        }
+      },
+      "response_headers" : {
+        "content-type" : "application/json; charset=UTF-8"
+      }
+    },
+    {
+      "req" : "POST /esm-mk-1/_search?filter_path=hits.total.value,error.root_cause.type,error.root_cause.reason,status",
+      "headers" : {
+        "Authorization" : "Basic ZXNtLW1rLW06RXNtLXBhc3MtMTIzNCE="
+      },
+      "body" : {
+        "size" : 0,
+        "query" : {
+          "script" : {
+            "script" : "doc['pii'].size() > 0 && doc['pii'].value == 'e00b0c3189f08e4aeee59e537fd93c8f4c2926e9808027d00943a7919b5ea8cb'"
+          }
+        }
+      },
+      "note" : "a script compares the hash it reads",
+      "status" : 200,
+      "response" : {
+        "hits" : {
+          "total" : {
+            "value" : 1
+          }
+        }
+      },
+      "response_headers" : {
+        "content-type" : "application/json; charset=UTF-8"
+      }
+    },
+    {
+      "req" : "POST /esm-mk-1/_termvectors/d1?filter_path=term_vectors,error.reason",
+      "headers" : {
+        "Authorization" : "Basic ZXNtLW1rLW06RXNtLXBhc3MtMTIzNCE="
+      },
+      "body" : {
+        "fields" : [
+          "pii"
+        ],
+        "positions" : false,
+        "offsets" : false,
+        "term_statistics" : true
+      },
+      "note" : "term vectors: the hash is the term, and no statistic is the index's",
+      "mask" : [
+        "took"
+      ],
+      "status" : 200,
+      "response" : {
+        "term_vectors" : {
+          "pii" : {
+            "field_statistics" : {
+              "sum_doc_freq" : 0,
+              "doc_count" : 0,
+              "sum_ttf" : 0
+            },
+            "terms" : {
+              "e00b0c3189f08e4aeee59e537fd93c8f4c2926e9808027d00943a7919b5ea8cb" : {
+                "term_freq" : 1
+              }
+            }
+          }
+        }
+      },
+      "response_headers" : {
+        "content-type" : "application/json; charset=UTF-8"
+      }
+    },
+    {
+      "req" : "POST /esm-mk-1/_termvectors/d1?filter_path=term_vectors,error.reason",
+      "headers" : {
+        "Authorization" : "Basic ZXNtLW1rLW06RXNtLXBhc3MtMTIzNCE="
+      },
+      "body" : {
+        "fields" : [
+          "name"
+        ],
+        "positions" : false,
+        "offsets" : false,
+        "term_statistics" : true
+      },
+      "mask" : [
+        "took"
+      ],
+      "status" : 200,
+      "response" : {
+        "term_vectors" : {
+          "name" : {
+            "field_statistics" : {
+              "sum_doc_freq" : 0,
+              "doc_count" : 0,
+              "sum_ttf" : 0
+            },
+            "terms" : {
+              "c69eea46ea9eff7445dc97ef1cd08adb7abc97248f24222d2583bd7cfaaa0d33" : {
+                "term_freq" : 1
+              }
+            }
+          }
+        }
+      },
+      "response_headers" : {
+        "content-type" : "application/json; charset=UTF-8"
+      }
+    },
+    {
+      "req" : "POST /esm-mk-1/_termvectors/d1?filter_path=term_vectors,error.reason",
+      "headers" : {
+        "Authorization" : "Basic ZXNtLW1rLW06RXNtLXBhc3MtMTIzNCE="
+      },
+      "body" : {
+        "fields" : [
+          "tags"
+        ],
+        "positions" : false,
+        "offsets" : false,
+        "term_statistics" : true
+      },
+      "mask" : [
+        "took"
+      ],
+      "status" : 200,
+      "response" : {
+        "term_vectors" : {
+          "tags" : {
+            "field_statistics" : {
+              "sum_doc_freq" : 0,
+              "doc_count" : 0,
+              "sum_ttf" : 0
+            },
+            "terms" : {
+              "0567e2ec9fcedadb29bf323eb6b260971c50fa00ab527ea6c4c95303914bc6ce" : {
+                "term_freq" : 1
+              },
+              "c7c875fc0e29b5681b44cfd5267c86ad9fbcc0e1b7eae3146067b38e977b178b" : {
+                "term_freq" : 1
+              }
+            }
+          }
+        }
+      },
+      "response_headers" : {
+        "content-type" : "application/json; charset=UTF-8"
+      }
+    },
+    {
+      "req" : "POST /esm-mk-1/_search?filter_path=hits.total.value,hits.hits._id,hits.hits._source,hits.hits.fields,hits.hits.sort,aggregations,suggest,error.root_cause.type,error.root_cause.reason,status",
+      "headers" : {
+        "Authorization" : "Basic ZXNtLW1rLW06RXNtLXBhc3MtMTIzNCE="
+      },
+      "body" : {
+        "size" : 0,
+        "suggest" : {
+          "t" : {
+            "text" : "alise",
+            "term" : {
+              "field" : "txt",
+              "suggest_mode" : "always"
+            }
+          }
+        }
+      },
+      "note" : "a suggester finds no term of a masked field",
+      "status" : 200,
+      "response" : {
+        "hits" : {
+          "total" : {
+            "value" : 0
+          }
+        },
+        "suggest" : {
+          "t" : [
+            {
+              "text" : "alise",
+              "offset" : 0,
+              "length" : 5,
+              "options" : [ ]
+            }
+          ]
+        }
+      },
+      "response_headers" : {
+        "content-type" : "application/json; charset=UTF-8"
+      }
+    },
+    {
+      "req" : "POST /esm-mk-1/_search?filter_path=hits.total.value,hits.hits._id,hits.hits._source,hits.hits.fields,hits.hits.sort,aggregations,suggest,error.root_cause.type,error.root_cause.reason,status",
+      "headers" : {
+        "Authorization" : "Basic ZXNtLW1rLW06RXNtLXBhc3MtMTIzNCE="
+      },
+      "body" : {
+        "size" : 0,
+        "suggest" : {
+          "t" : {
+            "text" : "alise",
+            "term" : {
+              "field" : "pii",
+              "suggest_mode" : "always"
+            }
+          }
+        }
+      },
+      "status" : 200,
+      "response" : {
+        "hits" : {
+          "total" : {
+            "value" : 0
+          }
+        },
+        "suggest" : {
+          "t" : [
+            {
+              "text" : "alise",
+              "offset" : 0,
+              "length" : 5,
+              "options" : [ ]
+            }
+          ]
+        }
+      },
+      "response_headers" : {
+        "content-type" : "application/json; charset=UTF-8"
+      }
+    },
+    {
+      "req" : "POST /_plugins/_ppl",
+      "headers" : {
+        "Authorization" : "Basic ZXNtLW1rLW06RXNtLXBhc3MtMTIzNCE="
+      },
+      "body" : {
+        "query" : "source=esm-mk-1 | sort docid | fields pii, rx | head 1"
+      },
+      "note" : "PPL: the hash in fields, stats and a sort; a where on the clear value finds nothing",
+      "status" : 200,
+      "response" : {
+        "schema" : [
+          {
+            "name" : "pii",
+            "type" : "string"
+          },
+          {
+            "name" : "rx",
+            "type" : "string"
+          }
+        ],
+        "datarows" : [
+          [
+            "e00b0c3189f08e4aeee59e537fd93c8f4c2926e9808027d00943a7919b5ea8cb",
+            "aXbX"
+          ]
+        ],
+        "total" : 1,
+        "size" : 1
+      },
+      "response_headers" : {
+        "content-type" : "application/json; charset=UTF-8"
+      }
+    },
+    {
+      "req" : "POST /_plugins/_ppl",
+      "headers" : {
+        "Authorization" : "Basic ZXNtLW1rLW06RXNtLXBhc3MtMTIzNCE="
+      },
+      "body" : {
+        "query" : "source=esm-mk-1 | stats count() by pii | sort pii | head 2"
+      },
+      "status" : 200,
+      "response" : {
+        "schema" : [
+          {
+            "name" : "count()",
+            "type" : "bigint"
+          },
+          {
+            "name" : "pii",
+            "type" : "string"
+          }
+        ],
+        "datarows" : [
+          [
+            1,
+            "7a0d3e5ced2473fed20ad8699b05f9b2a0185e2497c4356b264896f549735431"
+          ],
+          [
+            1,
+            "ac05979b45350e2d92889735b7f156628a216a269b4aaab5038def9b02f050bc"
+          ]
+        ],
+        "total" : 2,
+        "size" : 2
+      },
+      "response_headers" : {
+        "content-type" : "application/json; charset=UTF-8"
+      }
+    },
+    {
+      "req" : "POST /_plugins/_ppl",
+      "headers" : {
+        "Authorization" : "Basic ZXNtLW1rLW06RXNtLXBhc3MtMTIzNCE="
+      },
+      "body" : {
+        "query" : "source=esm-mk-1 | where pii = 'alice' | fields docid"
+      },
+      "status" : 200,
+      "response" : {
+        "schema" : [
+          {
+            "name" : "docid",
+            "type" : "string"
+          }
+        ],
+        "datarows" : [ ],
+        "total" : 0,
+        "size" : 0
+      },
+      "response_headers" : {
+        "content-type" : "application/json; charset=UTF-8"
+      }
+    },
+    {
+      "req" : "POST /_plugins/_ppl",
+      "headers" : {
+        "Authorization" : "Basic ZXNtLW1rLW06RXNtLXBhc3MtMTIzNCE="
+      },
+      "body" : {
+        "query" : "source=esm-mk-1 | top 2 pii"
+      },
+      "status" : 200,
+      "response" : {
+        "schema" : [
+          {
+            "name" : "pii",
+            "type" : "string"
+          },
+          {
+            "name" : "count",
+            "type" : "bigint"
+          }
+        ],
+        "datarows" : [
+          [
+            "7a0d3e5ced2473fed20ad8699b05f9b2a0185e2497c4356b264896f549735431",
+            1
+          ],
+          [
+            "ac05979b45350e2d92889735b7f156628a216a269b4aaab5038def9b02f050bc",
+            1
+          ]
+        ],
+        "total" : 2,
+        "size" : 2
+      },
+      "response_headers" : {
+        "content-type" : "application/json; charset=UTF-8"
+      }
+    },
+    {
+      "req" : "DELETE /_plugins/_security/api/internalusers/esm-mk-m",
+      "status" : 200,
+      "response" : {
+        "status" : "OK",
+        "message" : "'esm-mk-m' deleted."
+      },
+      "response_headers" : {
+        "content-type" : "application/json; charset=UTF-8"
+      }
+    },
+    {
+      "req" : "DELETE /_plugins/_security/api/roles/esm-mk-m",
+      "status" : 200,
+      "response" : {
+        "status" : "OK",
+        "message" : "'esm-mk-m' deleted."
+      },
+      "response_headers" : {
+        "content-type" : "application/json; charset=UTF-8"
+      }
+    },
+    {
+      "req" : "DELETE /esm-mk-1",
+      "status" : 200,
+      "response" : {
+        "acknowledged" : true
+      },
+      "response_headers" : {
+        "content-type" : "application/json; charset=UTF-8"
+      }
+    }
+  ]
+}

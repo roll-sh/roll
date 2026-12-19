@@ -599,6 +599,35 @@ export type LandResult =
 /** How a pull request lands: its commits as they are (rebased), or one commit (squash). */
 /** A person watching a repo: what they take part in (the default), all its activity, or only mentions. */
 export type WatchLevel = "participating" | "all" | "ignore";
+
+/** A milestone as an issue or a pull request names it. */
+export interface MilestoneRef {
+  number: number;
+  title: string;
+}
+
+/** A repo's milestone (GitHub's; docs/code/http-api.md, "Milestones"): a numbered goal with an
+ *  optional due day, and how many of its issues and pull requests are open and finished. */
+export interface Milestone extends MilestoneRef {
+  description: string;
+  /** A day, `YYYY-MM-DD`. */
+  due_on: string | null;
+  state: "open" | "closed";
+  open_issues: number;
+  closed_issues: number;
+  open_changes: number;
+  closed_changes: number;
+  created_at: number;
+  updated_at: number;
+  closed_at: number | null;
+}
+
+export interface MilestoneInput {
+  title?: string;
+  description?: string;
+  due_on?: string | null;
+  state?: "open" | "closed";
+}
 export type LandMethod = "rebase" | "squash";
 export type Lane = "urgent" | "normal";
 
@@ -1123,13 +1152,14 @@ export interface PreviewEnvironment {
 export interface ChangeHistoryEvent {
   seq: number;
   /** `retargeted`: its host's merge request is into another branch now (`data.from`, `data.to`: branch names). */
-  kind: "labeled" | "unlabeled" | "renamed" | "draft" | "ready" | "queued" | "dequeued" | "closed" | "reopened" | "retargeted" | "auto_land" | "assigned" | "unassigned";
+  kind: "labeled" | "unlabeled" | "renamed" | "draft" | "ready" | "queued" | "dequeued" | "closed" | "reopened" | "retargeted" | "auto_land" | "assigned" | "unassigned" | "milestoned" | "demilestoned";
   at: number;
   /** Who did it by hand, by name (absent for an agent, the queue, a host). */
   by?: string;
   /** `reason`: why the queue took it out (a failed check, a conflict). */
   /** `on`: auto-land turned on or off (`reason: "conflict"` when it went off by itself). */
-  data: { label?: string; from?: string; to?: string; lane?: string; reason?: string; on?: boolean };
+  /** `milestone`: the milestone's title (`milestoned`, `demilestoned`). */
+  data: { label?: string; from?: string; to?: string; lane?: string; reason?: string; on?: boolean; milestone?: string };
   outside?: boolean;
 }
 
@@ -1207,6 +1237,8 @@ export interface Change {
   land_method?: "squash";
   /** The person who answers for it (GitHub's assignee). */
   assignee?: { kind: "person"; id: string; name: string; display_name: string };
+  /** The repo's milestone it's in. */
+  milestone?: MilestoneRef;
   conflict: { paths: string[]; head: string } | null;
   created_at: number;
   updated_at: number;
@@ -2053,6 +2085,8 @@ export interface WorkItem {
   author?: WorkPerson | null;
   /** The issue (its number, same repo) it was closed as a duplicate of. */
   duplicate_of?: number | null;
+  /** The repo's milestone it's in. */
+  milestone?: MilestoneRef;
   /** How many of the issues it waits on aren't done or closed (a list's "blocked" mark). */
   blocked?: number;
   /** Change ids. */
@@ -2289,6 +2323,12 @@ export function createCodeApi(
     unstar: (repo: string) => call<void>("DELETE", `${rp(repo)}/star`),
     /** What of a repo reaches the person's inbox (GitHub's Watch). */
     watching: (repo: string) => call<{ level: WatchLevel }>("GET", `${rp(repo)}/watch`),
+    /** Open ones soonest due first; `closed` the latest closed first; `all` both. */
+    milestones: (repo: string, state?: "open" | "closed" | "all") => call<Milestone[]>("GET", `${rp(repo)}/milestones${qs({ state })}`),
+    milestone: (repo: string, number: number) => call<Milestone>("GET", `${rp(repo)}/milestones/${number}`),
+    createMilestone: (repo: string, body: MilestoneInput & { title: string }) => call<Milestone>("POST", `${rp(repo)}/milestones`, body),
+    updateMilestone: (repo: string, number: number, patch: MilestoneInput) => call<Milestone>("PATCH", `${rp(repo)}/milestones/${number}`, patch),
+    deleteMilestone: (repo: string, number: number) => call<void>("DELETE", `${rp(repo)}/milestones/${number}`),
     watch: (repo: string, level: WatchLevel) => call<{ level: WatchLevel }>("PUT", `${rp(repo)}/watch`, { level }),
     stargazers: (repo: string) => call<{ items: Owner[] }>("GET", `${rp(repo)}/stargazers`),
 
@@ -2352,7 +2392,7 @@ export function createCodeApi(
     changes: (repo: string, state?: ChangeState | string, page: { before?: number } & ChangeQuery = {}) =>
       call<Change[]>(
         "GET",
-        `${rp(repo)}/changes${qs({ state, before: page.before, q: page.q || undefined, author: page.author, label: page.label, review_requested: page.review_requested, draft: page.draft === undefined ? undefined : String(page.draft), assignee: page.assignee })}`,
+        `${rp(repo)}/changes${qs({ state, before: page.before, q: page.q || undefined, author: page.author, label: page.label, review_requested: page.review_requested, draft: page.draft === undefined ? undefined : String(page.draft), assignee: page.assignee, milestone: page.milestone })}`,
       ),
     createChange: (repo: string, body: ChangeInput) => call<Change>("POST", `${rp(repo)}/changes`, body),
     /** By per-repo number, or by `chg_…` id (landed events and work items carry ids). */
@@ -2364,7 +2404,7 @@ export function createCodeApi(
     /** `bypass` (admin token) lands past the merge queue; it's audited. */
     landChange: (id: string, opts: { bypass?: boolean; lane?: Lane; method?: LandMethod } = {}) =>
       land(`${ch(id)}/land`, opts.bypass || opts.lane || opts.method ? opts : undefined),
-    updateChange: (id: string, patch: { title?: string; body?: string; draft?: boolean; labels?: string[]; work_item?: string; assignee?: string | null }) => call<Change>("PATCH", ch(id), patch),
+    updateChange: (id: string, patch: { title?: string; body?: string; draft?: boolean; labels?: string[]; work_item?: string; assignee?: string | null; milestone?: number | null }) => call<Change>("PATCH", ch(id), patch),
     approveRun: (id: string) => call<Change>("POST", `${ch(id)}/approve-run`),
     /** A new pull request undoing a landed one (GitHub's Revert button): opened, not landed. */
     revertChange: (id: string) => call<Change>("POST", `${ch(id)}/revert`),
@@ -2560,7 +2600,7 @@ export function createCodeApi(
     workItem: (repo: string, number: number) => call<WorkItem>("GET", `${rp(repo)}/work/${number}`),
     /** An issue by its id (`wi_…`): a pull request's linked issue. */
     workById: (id: string) => call<WorkItem>("GET", wk(id)),
-    updateWork: (id: string, patch: Partial<WorkInput> & { state?: WorkState; duplicate_of?: number | null }) => call<WorkItem>("PATCH", wk(id), patch),
+    updateWork: (id: string, patch: Partial<WorkInput> & { state?: WorkState; duplicate_of?: number | null; milestone?: number | null }) => call<WorkItem>("PATCH", wk(id), patch),
     /** Every issue this one waits on, done or not (readers). */
     blockers: (id: string) => call<{ blocked_by: WorkRef[] }>("GET", `${wk(id)}/blockers`),
     /** Writers: the whole list (issues of the same repo by id or number, at most 30; 400 `cycle`). */

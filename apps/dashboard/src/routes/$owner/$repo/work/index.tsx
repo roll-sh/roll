@@ -1,8 +1,8 @@
 import { createFileRoute } from "@tanstack/react-router";
-import { Bot } from "lucide-react";
+import { Bot, Milestone } from "lucide-react";
 import { SourceBadge } from "@/components/code/shared";
 import { Link } from "@/components/link";
-import { changeHref } from "@/components/repo/paths";
+import { changeHref, milestonesHref } from "@/components/repo/paths";
 import { TableSkeleton } from "@/components/repo/table-skeleton";
 import type { WorkItem } from "@/lib/code-api";
 import { repoHead } from "@/lib/code-meta";
@@ -94,9 +94,9 @@ function WorkList() {
             </Link>
           );
         })}
-        <p className="ml-auto text-[12px] text-subtle">
-          Agents claim issues with <span className="font-mono">POST …/work/claim</span>.
-        </p>
+        <Link href={milestonesHref(repo)} className="ml-auto inline-flex items-center gap-1.5 rounded-lg px-2.5 py-1 text-muted transition hover:text-fg">
+          <Milestone className="size-3.5" strokeWidth={1.5} /> Milestones
+        </Link>
       </nav>
       <form method="get" role="search" className="flex items-center gap-2">
         {tab !== "active" && <input type="hidden" name="state" value={tab} />}
@@ -106,7 +106,7 @@ function WorkList() {
           key={q ?? ""}
           placeholder="Search, or author: assignee: label:"
           aria-label="Search issues"
-          title="Words search titles. Narrow with author:name, assignee:name, no:assignee or label:name (quote one with spaces); @me is you."
+          title="Words search titles. Narrow with author:name, assignee:name, no:assignee, milestone:number, no:milestone or label:name (quote one with spaces); @me is you."
           spellCheck={false}
           className={`${input} w-full max-w-sm`}
         />
