@@ -6691,8 +6691,16 @@ async fn a_projects_ca_signs_short_lived_certificates_for_its_names_only() {
 
 /// One EST request (RFC 7030) through the router: HTTP Basic when given, a base64 body.
 async fn est_call(router: &Router, method: Method, path: &str, basic: Option<(&str, &str)>, body: Option<String>) -> (StatusCode, axum::http::HeaderMap, String) {
+    est_call_with(router, method, path, basic, body, &[]).await
+}
+
+/// One EST request with extra headers (a TLS proxy's).
+async fn est_call_with(router: &Router, method: Method, path: &str, basic: Option<(&str, &str)>, body: Option<String>, headers: &[(&str, String)]) -> (StatusCode, axum::http::HeaderMap, String) {
     use base64::Engine;
     let mut req = Request::builder().method(method).uri(path).header("content-type", "application/pkcs10");
+    for (k, v) in headers {
+        req = req.header(*k, v);
+    }
     if let Some((user, password)) = basic {
         req = req.header("authorization", format!("Basic {}", base64::engine::general_purpose::STANDARD.encode(format!("{user}:{password}"))));
     }
@@ -6853,6 +6861,141 @@ async fn a_device_enrols_and_reenrolls_over_est_only_with_a_live_binding() {
     let added: Vec<&Value> = audit.as_array().unwrap().iter().filter(|r| r["action"] == "ca.est.add" && r["summary"].as_str().unwrap().contains("3 one-time EST bindings")).collect();
     assert_eq!(added.len(), 1, "{audit}");
     assert_eq!(api.call(Method::POST, &format!("/cas/{id}/est/bindings"), Some(json!({ "count": 2, "reusable": true }))).await.0, StatusCode::BAD_REQUEST, "a batch is one-time codes");
+}
+
+/// What nginx sends for a client certificate (`$ssl_client_escaped_cert`): its PEM, URL-encoded.
+fn escaped_pem(der: &[u8]) -> String {
+    use base64::Engine;
+    let b64 = base64::engine::general_purpose::STANDARD.encode(der);
+    let lines: Vec<&str> = b64.as_bytes().chunks(64).map(|c| std::str::from_utf8(c).unwrap()).collect();
+    let pem = format!("-----BEGIN CERTIFICATE-----\n{}\n-----END CERTIFICATE-----\n", lines.join("\n"));
+    percent_encoding::utf8_percent_encode(&pem, percent_encoding::NON_ALPHANUMERIC).to_string()
+}
+
+/// A TLS proxy's headers for one EST request, as the docs' nginx snippet makes them: the certificate
+/// (when there is one) and `Roll-EST-Proxy`, an HMAC over the request with `secret`.
+fn proxied(proxy: &str, secret: &str, ca: &str, op: &str, nonce: &str, cert: Option<&[u8]>) -> Vec<(&'static str, String)> {
+    let t = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs().to_string();
+    let value = cert.map(escaped_pem).unwrap_or_default();
+    let msg = roll_secrets::est_proxy::proof_message("POST", ca, op, &t, nonce, &value);
+    let sig: String = roll_crypto::hmac::sha256(secret.as_bytes(), msg.as_bytes()).iter().map(|b| format!("{b:02x}")).collect();
+    let mut h = vec![("roll-est-proxy", format!("id={proxy}, t={t}, n={nonce}, sig={sig}"))];
+    if cert.is_some() {
+        h.push(("roll-est-client-cert", value));
+    }
+    h
+}
+
+#[tokio::test]
+async fn a_reenroll_through_a_trusted_tls_proxy_proves_the_old_key_with_its_certificate() {
+    use base64::Engine;
+    use x509_parser::prelude::*;
+    let api = Api::new().await;
+    api.secrets.set_public_api("https://roll.example".into());
+    let ca = api.ok(Method::POST, "/cas", Some(json!({ "name": "devices", "domains": ["dev.internal"] }))).await;
+    let id = ca["id"].as_str().unwrap().to_string();
+    let base = format!("/v1/secrets/est/{id}");
+    let made = api.ok(Method::POST, &format!("/cas/{id}/est/bindings"), Some(json!({ "label": "fake-floor", "names": ["printers.dev.internal"] }))).await;
+    let me = Some((made["username"].as_str().unwrap(), made["password"].as_str().unwrap()));
+    let csr = |key: &rcgen::KeyPair, name: &str| base64::engine::general_purpose::STANDARD.encode(rcgen::CertificateParams::new(vec![name.to_string()]).unwrap().serialize_request(key).unwrap().der());
+    let device = rcgen::KeyPair::generate().unwrap();
+    let (s, _, body) = est_call(&api.router, Method::POST, &format!("{base}/simpleenroll"), me, Some(csr(&device, "p1.printers.dev.internal"))).await;
+    assert_eq!(s, StatusCode::OK, "{body}");
+    let old = est_certs(&body).remove(0);
+    let rekeyed = rcgen::KeyPair::generate().unwrap();
+    let reenroll = format!("{base}/simplereenroll");
+
+    // A certificate header with no proxy behind it is refused, never read: anyone can write one.
+    let spoofed = [("roll-est-client-cert", escaped_pem(&old))];
+    let (s, _, e) = est_call_with(&api.router, Method::POST, &reenroll, None, Some(csr(&rekeyed, "p1.printers.dev.internal")), &spoofed).await;
+    assert!(s == StatusCode::FORBIDDEN && e.contains("header alone"), "{s} {e}");
+
+    // An admin registers the proxy: its secret is shown once, never listed.
+    let proxy = api.ok(Method::POST, &format!("/cas/{id}/est/proxies"), Some(json!({ "label": "fake-edge" }))).await;
+    let (pid, secret) = (proxy["id"].as_str().unwrap().to_string(), proxy["secret"].as_str().unwrap().to_string());
+    let listed = api.ok(Method::GET, &format!("/cas/{id}/est"), None).await;
+    assert_eq!(listed["proxies"][0]["id"], pid.as_str());
+    assert!(!listed.to_string().contains(&secret), "{listed}");
+    // Still no proof: refused, whatever proxies the CA trusts. A forged proof too.
+    let (s, _, e) = est_call_with(&api.router, Method::POST, &reenroll, None, Some(csr(&rekeyed, "p1.printers.dev.internal")), &spoofed).await;
+    assert!(s == StatusCode::FORBIDDEN && e.contains("header alone"), "{s} {e}");
+    let forged = proxied(&pid, "fake-not-the-secret", &id, "simplereenroll", "fake-nonce-0001", Some(&old));
+    let (s, _, e) = est_call_with(&api.router, Method::POST, &reenroll, None, Some(csr(&rekeyed, "p1.printers.dev.internal")), &forged).await;
+    assert!(s == StatusCode::FORBIDDEN && e.contains("doesn't verify") && !e.contains(&secret), "{s} {e}");
+
+    // Through the proxy, the old certificate proves the old key (the TLS handshake did): no
+    // password, and onto a new key, though the binding renews onto the same key only otherwise.
+    let good = proxied(&pid, &secret, &id, "simplereenroll", "fake-nonce-0002", Some(&old));
+    let (s, _, body) = est_call_with(&api.router, Method::POST, &reenroll, None, Some(csr(&rekeyed, "p1.printers.dev.internal")), &good).await;
+    assert_eq!(s, StatusCode::OK, "{body}");
+    let renewed = est_certs(&body).remove(0);
+    assert_eq!(parse_x509_certificate(&renewed).unwrap().1.public_key().subject_public_key.data.as_ref(), rcgen::PublicKeyData::der_bytes(&rekeyed));
+    let old_serial = parse_x509_certificate(&old).unwrap().1.raw_serial().iter().map(|b| format!("{b:02x}")).collect::<String>();
+    let listed = api.ok(Method::GET, &format!("/cas/{id}/certificates"), None).await;
+    assert!(listed.as_array().unwrap().iter().any(|c| c["serial"] == old_serial.as_str() && c["reason"] == "superseded"), "{listed}");
+    let audit = api.ok(Method::GET, "/audit?action=ca.est.reenroll", None).await;
+    assert!(audit.to_string().contains(&format!("through TLS proxy {pid} (fake-edge), client certificate {old_serial}")), "{audit}");
+    // The same proof again is refused (a copy proves nothing), and so is the renewed certificate.
+    let (s, _, e) = est_call_with(&api.router, Method::POST, &reenroll, None, Some(csr(&rekeyed, "p1.printers.dev.internal")), &good).await;
+    assert!(s == StatusCode::FORBIDDEN && e.contains("used before"), "{s} {e}");
+    let again = proxied(&pid, &secret, &id, "simplereenroll", "fake-nonce-0003", Some(&old));
+    let (s, _, e) = est_call_with(&api.router, Method::POST, &reenroll, None, Some(csr(&rekeyed, "p1.printers.dev.internal")), &again).await;
+    assert!(s == StatusCode::FORBIDDEN && e.contains("renewed before"), "{s} {e}");
+
+    // Removed, the proxy proves nothing more.
+    assert_eq!(api.call(Method::DELETE, &format!("/cas/{id}/est/proxies/{pid}"), None).await.0, StatusCode::NO_CONTENT);
+    let after = proxied(&pid, &secret, &id, "simplereenroll", "fake-nonce-0004", Some(&renewed));
+    let (s, _, e) = est_call_with(&api.router, Method::POST, &reenroll, None, Some(csr(&rekeyed, "p1.printers.dev.internal")), &after).await;
+    assert!(s == StatusCode::FORBIDDEN && e.contains("isn't a TLS proxy this CA trusts"), "{s} {e}");
+}
+
+#[tokio::test]
+async fn an_enrolment_can_require_a_device_certificate_from_a_named_issuer() {
+    use base64::Engine;
+    // Two obviously fake manufacturers' IDevID CAs, and a device certificate from each.
+    let maker = |name: &str| {
+        let key = rcgen::KeyPair::generate().unwrap();
+        let mut p = rcgen::CertificateParams::default();
+        p.distinguished_name.push(rcgen::DnType::CommonName, name);
+        p.is_ca = rcgen::IsCa::Ca(rcgen::BasicConstraints::Unconstrained);
+        p.key_usages = vec![rcgen::KeyUsagePurpose::KeyCertSign];
+        let cert = p.self_signed(&key).unwrap();
+        let mut d = rcgen::CertificateParams::default();
+        d.distinguished_name.push(rcgen::DnType::CommonName, "fake-device-0001");
+        d.key_usages = vec![rcgen::KeyUsagePurpose::DigitalSignature];
+        d.extended_key_usages = vec![rcgen::ExtendedKeyUsagePurpose::ClientAuth];
+        let idevid = d.signed_by(&rcgen::KeyPair::generate().unwrap(), &rcgen::Issuer::from_params(&p, &key)).unwrap();
+        (cert.pem(), idevid.der().to_vec())
+    };
+    let (ours, our_device) = maker("Example Fake Router Maker IDevID CA");
+    let (_, their_device) = maker("Example Fake Other Maker IDevID CA");
+    let api = Api::new().await;
+    api.secrets.set_public_api("https://roll.example".into());
+    let ca = api.ok(Method::POST, "/cas", Some(json!({ "name": "routers", "domains": ["dev.internal"] }))).await;
+    let id = ca["id"].as_str().unwrap().to_string();
+    let enroll = format!("/v1/secrets/est/{id}/simpleenroll");
+    let (s, e) = api.call(Method::POST, &format!("/cas/{id}/est/bindings"), Some(json!({ "client_cert": "required" }))).await;
+    assert_eq!(s, StatusCode::BAD_REQUEST, "an issuer is named: {e}");
+    let made = api.ok(Method::POST, &format!("/cas/{id}/est/bindings"), Some(json!({ "reusable": true, "client_cert": "required", "client_issuer": ours }))).await;
+    assert_eq!((made["client_cert"].as_str(), made["client_issuers"][0].as_str()), (Some("required"), Some("CN=Example Fake Router Maker IDevID CA")), "{made}");
+    let me = Some((made["username"].as_str().unwrap(), made["password"].as_str().unwrap()));
+    let proxy = api.ok(Method::POST, &format!("/cas/{id}/est/proxies"), Some(json!({ "label": "fake-edge" }))).await;
+    let (pid, secret) = (proxy["id"].as_str().unwrap(), proxy["secret"].as_str().unwrap());
+    let csr = |name: &str| base64::engine::general_purpose::STANDARD.encode(rcgen::CertificateParams::new(vec![name.to_string()]).unwrap().serialize_request(&rcgen::KeyPair::generate().unwrap()).unwrap().der());
+
+    // The password alone doesn't enrol: the device presents no certificate.
+    let (s, _, e) = est_call(&api.router, Method::POST, &enroll, me, Some(csr("r1.dev.internal"))).await;
+    assert!(s == StatusCode::FORBIDDEN && e.contains("Example Fake Router Maker IDevID CA"), "{s} {e}");
+    // Another maker's device certificate isn't one.
+    let theirs = proxied(pid, secret, &id, "simpleenroll", "fake-nonce-1001", Some(&their_device));
+    let (s, _, e) = est_call_with(&api.router, Method::POST, &enroll, me, Some(csr("r1.dev.internal")), &theirs).await;
+    assert!(s == StatusCode::FORBIDDEN && e.contains("isn't from this binding's client_issuer"), "{s} {e}");
+    // The named maker's, through the proxy: enrolled, and the audit row names it.
+    let ok = proxied(pid, secret, &id, "simpleenroll", "fake-nonce-1002", Some(&our_device));
+    let (s, _, body) = est_call_with(&api.router, Method::POST, &enroll, me, Some(csr("r1.dev.internal")), &ok).await;
+    assert_eq!(s, StatusCode::OK, "{body}");
+    let audit = api.ok(Method::GET, "/audit?action=ca.est.enroll", None).await;
+    assert!(audit.to_string().contains("from CN=Example Fake Router Maker IDevID CA"), "{audit}");
 }
 
 #[tokio::test]
