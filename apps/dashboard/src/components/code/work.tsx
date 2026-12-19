@@ -1,9 +1,10 @@
-import { Bot, ExternalLink, FileText, GitPullRequest, Plus, X } from "lucide-react";
+import { Bot, ExternalLink, FileText, GitPullRequest, Milestone, Plus, X } from "lucide-react";
 import { useEffect, useId, useRef, useState } from "react";
 import { FIND_FROM } from "@/lib/find";
 import { parseWorkQuery, workMatches } from "@/lib/change-query";
 import { useViewer } from "@/lib/viewer";
 import { Link } from "@/components/link";
+import { milestonesHref } from "@/components/repo/paths";
 import { codeApi, type Repo, type WorkItem, type WorkState } from "@/lib/code-api";
 import { HOSTS, remoteHost } from "@/lib/hosts";
 import { loadIssueTemplates, type IssueTemplate, type IssueTemplates } from "@/lib/repo-templates";
@@ -86,6 +87,10 @@ export function WorkTab({ repo, tick, busy, run }: { repo: Repo; tick: number; b
           expired lease puts the issue back.{" "}
           {repo.remote && HOSTS[repo.remote.kind]?.issues && `Issues on ${remoteHost(repo.remote)} sync in both directions.`}
         </p>
+        <span className="flex items-center gap-2">
+        <Link href={milestonesHref(repo.full_name)} className={btn}>
+          <Milestone className="size-3.5" strokeWidth={1.5} /> Milestones
+        </Link>
         <button
           onClick={() => {
             readTemplates();
@@ -97,6 +102,7 @@ export function WorkTab({ repo, tick, busy, run }: { repo: Repo; tick: number; b
         >
           <Plus className="size-3.5" /> New issue
         </button>
+        </span>
       </div>
 
       {creating && (
@@ -121,7 +127,7 @@ export function WorkTab({ repo, tick, busy, run }: { repo: Repo; tick: number; b
           onChange={(e) => setFind(e.target.value)}
           placeholder="Find an issue, or assignee:@me label: author:"
           aria-label="Find an issue"
-          title="Words find titles, numbers and labels. Narrow with author:name, assignee:name, no:assignee or label:name; @me is you."
+          title="Words find titles, numbers and labels. Narrow with author:name, assignee:name, no:assignee, milestone:number, no:milestone or label:name; @me is you."
           spellCheck={false}
           className={`${input} w-full max-w-sm`}
         />

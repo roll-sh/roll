@@ -58,6 +58,7 @@ import { MentionTextarea } from "@/components/bots/mention-list";
 import { ReviewTextBox, type ReviewTextProps } from "./review-text";
 import { usePictures } from "./use-pictures";
 import { AssigneePart } from "./assignee-part";
+import { MilestoneField } from "./milestone-field";
 import { uploading } from "@/lib/comment-pictures";
 import { LinkedIssue } from "./linked-issue";
 import { useReactions } from "@/components/bots/reactions";
@@ -812,6 +813,9 @@ export function CodeChange({ fullName, id }: { fullName: string; id: string }) {
                   </Part>
                 )}
                 <AssigneePart change={c} repo={r.full_name} writer={writer} me={me} onChanged={() => void load()} />
+                <Part title="Milestone">
+                  <MilestoneField repo={r.full_name} current={c.milestone} writer={writer} onPick={(milestone) => codeApi.updateChange(c.id, { milestone }).then(() => load())} />
+                </Part>
                 <ChecksPart repo={r.full_name} change={c} policy={r.land_policy} required={r.required_checks} writer={writer} onChanged={() => void load()} />
                 <Part title="Review">
                   <div className="space-y-4">
