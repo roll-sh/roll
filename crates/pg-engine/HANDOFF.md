@@ -46013,13 +46013,21 @@ that should have been the fifth custom plan chose with five behind it, compared 
 took the generic plan. PostgreSQL's GetCachedPlan counts an execution once, after
 RevalidateCachedQuery has the locks. `Session::planned_again` takes the earlier count back
 (`PlanUses::counted`: what the statement's latest plan counted) before it chooses and counts
-again; the earlier custom plan's cost stays in total_custom_cost (one plan's cost too many in
-the average, once). tests/kept_plans.rs `an_execution_bound_again_counts_one_plan`: an
+again, and with a custom plan's count what its cost became (cand/a363-34, from agent 361's
+review of the first form, which left the cost: `Counted` says whether the plan's cost is in
+`custom_cost`, an entry of `uncosted` or `first_custom`). Left in the total, five plans'
+average was six plans' costs over five, a fifth more, and a generic plan dearer than the
+custom ones by less than that was taken at the sixth execution and kept: a statement whose
+generic plan costs 13.86 and whose custom plans cost 8.30 (13.30 with planning) read
+generic_plans 2 and custom_plans 5 after seven executions, one of them bound twice, where
+18.6 reads 0 and 7 (both run with two psql sessions; the engine's costs are 18.6's to the
+cent). tests/kept_plans.rs `an_execution_bound_again_counts_one_plan`: an
 EXECUTE that waits for its table's lock while another session's ALTER TABLE holds it, as its
 fourth and fifth execution and under force_generic_plan: 0 and 4, 0 and 5, 1 and 5, 2 and 5,
 which is what 18.6 reads for the same steps (two psql sessions on a private reference, each
-EXECUTE 2.5 s in the lock's queue). Without the fix the test reads 0 and 5 at its first
-check. Left: a portal bound for one statement and run after another statement's plan was
+EXECUTE 2.5 s in the lock's queue), then the statement of the costs above: 0 and 3 after
+its third execution, bound twice, and 0 and 7 after seven. Without the count's take-back the
+test reads 0 and 5 at its first check; without the cost's, 2 and 5 at its last. Left: a portal bound for one statement and run after another statement's plan was
 counted is found by the statement, so that is right; EXPLAIN EXECUTE has no second binding.
 
 **The gate's tests on the measurement lanes' CPUs, a trial** (cand/a363-33; caps line `wide 1`,

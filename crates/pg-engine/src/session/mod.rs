@@ -118,15 +118,25 @@ pub struct Prepared {
     lit: Option<Arc<litplan::LitStmt>>,
 }
 
+/// What a plan counted in its statement's `PlanUses`: the generic plan's use, or a custom
+/// plan's with what its cost became there (`custom_cost` as it would be without it; an entry
+/// of `uncosted`; `first_custom`).
+enum Counted {
+    Generic,
+    Cost { without: f64 },
+    Uncosted,
+    First,
+}
+
 /// How often a prepared statement ran a generic plan and a custom one (bound with its
 /// parameters' values as constants), and the result types of the last custom one.
 #[derive(Default)]
 struct PlanUses {
     generic: u64,
     custom: u64,
-    /// What its latest plan counted, a custom one (true) or the generic one: an execution
-    /// bound again takes it back (`Session::planned_again`).
-    counted: Option<bool>,
+    /// What its latest plan counted: an execution bound again takes it back
+    /// (`Session::planned_again`).
+    counted: Option<Counted>,
     cols: Option<Vec<DataType>>,
     /// The custom plans' costs, planning charged (total_custom_cost).
     custom_cost: f64,
@@ -2313,7 +2323,7 @@ impl Session {
                 if cost < avg {
                     let mut plans = p.plans.lock();
                     plans.generic += 1;
-                    plans.counted = Some(false);
+                    plans.counted = Some(Counted::Generic);
                     return Ok((bq, false));
                 }
                 true
@@ -2332,18 +2342,27 @@ impl Session {
                 }
                 let mut plans = p.plans.lock();
                 plans.custom += 1;
-                plans.counted = Some(true);
-                match cost {
-                    Some(c) => plans.custom_cost += c,
-                    None => plans.uncosted.push((bq.clone(), params.to_vec())),
-                }
+                plans.counted = Some(match cost {
+                    Some(c) => {
+                        let without = plans.custom_cost;
+                        plans.custom_cost += c;
+                        Counted::Cost { without }
+                    }
+                    None => {
+                        plans.uncosted.push((bq.clone(), params.to_vec()));
+                        Counted::Uncosted
+                    }
+                });
                 plans.cols = Some(bq.cols.iter().map(|c| c.ty.clone()).collect());
                 // (Kept few: only an unnamed statement bound again and again has more.)
                 let fold = (plans.uncosted.len() > 4).then(|| std::mem::take(&mut plans.uncosted));
                 drop(plans);
                 for (b, vals) in fold.into_iter().flatten() {
                     let c = self.plan_cost(&b, &vals, true);
-                    p.plans.lock().custom_cost += c;
+                    let mut plans = p.plans.lock();
+                    // (This plan's entry is the last: its cost is in the total from here.)
+                    plans.counted = Some(Counted::Cost { without: plans.custom_cost });
+                    plans.custom_cost += c;
                 }
                 return Ok((bq, true));
             }
@@ -2362,11 +2381,18 @@ impl Session {
             });
             let mut plans = p.plans.lock();
             plans.custom += 1;
-            plans.counted = Some(true);
-            plans.custom_cost += first.unwrap_or(0.0) + cost.unwrap_or(0.0);
-            if cost.is_none() {
-                plans.first_custom = Some((bq.clone(), params.to_vec(), version));
-            }
+            plans.custom_cost += first.unwrap_or(0.0);
+            plans.counted = Some(match cost {
+                Some(c) => {
+                    let without = plans.custom_cost;
+                    plans.custom_cost += c;
+                    Counted::Cost { without }
+                }
+                None => {
+                    plans.first_custom = Some((bq.clone(), params.to_vec(), version));
+                    Counted::First
+                }
+            });
             plans.cols = Some(bq.cols.iter().map(|c| c.ty.clone()).collect());
             drop(plans);
             if let Some(cost) = cost.filter(|_| learns) {
@@ -2377,7 +2403,7 @@ impl Session {
         let bq = self.bound(p, stmt, params)?;
         let mut plans = p.plans.lock();
         plans.generic += 1;
-        plans.counted = Some(false);
+        plans.counted = Some(Counted::Generic);
         drop(plans);
         Ok((bq, false))
     }
@@ -2390,15 +2416,24 @@ impl Session {
     /// the earlier plan's count is taken back before this one is chosen: counted twice, a
     /// fifth execution chose with five custom plans behind it and could take the generic
     /// plan where PostgreSQL makes its fifth custom one (regress's plancache beside other
-    /// sessions' DDL: generic_plans 2 for 1). The earlier custom plan's cost stays in the
-    /// total.
+    /// sessions' DDL: generic_plans 2 for 1). A custom plan's cost goes with its count: left
+    /// in the total, five plans' average was six plans' costs over five, a fifth more, and a
+    /// generic plan up to that much dearer than the custom ones was taken from the sixth
+    /// execution on, where PostgreSQL goes on making custom plans (agent 361).
     fn planned_again(&mut self, p: &Prepared, stmt: &Node, params: &[Value]) -> Result<Arc<BoundQuery>> {
         {
             let mut plans = p.plans.lock();
-            match plans.counted.take() {
-                Some(true) => plans.custom = plans.custom.saturating_sub(1),
-                Some(false) => plans.generic = plans.generic.saturating_sub(1),
+            let counted = plans.counted.take();
+            match counted {
+                Some(Counted::Generic) => plans.generic = plans.generic.saturating_sub(1),
+                Some(_) => plans.custom = plans.custom.saturating_sub(1),
                 None => {}
+            }
+            match counted {
+                Some(Counted::Cost { without }) => plans.custom_cost = without,
+                Some(Counted::Uncosted) => drop(plans.uncosted.pop()),
+                Some(Counted::First) => plans.first_custom = None,
+                Some(Counted::Generic) | None => {}
             }
         }
         Ok(self.planned(p, stmt, params)?.0)

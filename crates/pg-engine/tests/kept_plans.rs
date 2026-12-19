@@ -642,7 +642,12 @@ fn restarted_trees_follow_another_sessions_ddl() {
 /// Counted at both bindings, the fifth execution was a sixth plan: it chose with five custom
 /// plans behind it, took the generic one, and pg_prepared_statements read 1 and 5 where
 /// PostgreSQL reads 0 and 5 (regress's plancache beside other sessions' DDL). The generic
-/// plan's count the same way.
+/// plan's count the same way. And the plan's cost goes with its count: a statement whose
+/// generic plan costs 13.86 and whose custom plans cost 13.30 each (8.30 and planning) makes
+/// custom plans for good in PostgreSQL; with one plan's cost too many in five plans' total
+/// their average read 15.96, and the sixth execution took the generic plan and kept it
+/// (generic_plans 2, custom_plans 5 after seven executions, where PostgreSQL 18.6 reads 0
+/// and 7).
 #[test]
 fn an_execution_bound_again_counts_one_plan() {
     use pg_engine::session::{Session, state::SessionState};
@@ -653,17 +658,18 @@ fn an_execution_bound_again_counts_one_plan() {
     a.query("CREATE INDEX pc_c ON pc (c)").unwrap();
     a.query("ANALYZE pc").unwrap();
     a.query("PREPARE q (int) AS SELECT count(*) FROM pc WHERE c = $1").unwrap();
-    let counts = |s: &mut Session| {
-        let r = s.query("SELECT generic_plans, custom_plans FROM pg_prepared_statements WHERE name = 'q'").unwrap();
+    let counts_of = |s: &mut Session, name: &str| {
+        let r = s.query(&format!("SELECT generic_plans, custom_plans FROM pg_prepared_statements WHERE name = '{name}'")).unwrap();
         let row = &r.last().unwrap().rows[0];
         (row[0].clone(), row[1].clone())
     };
-    // `a` runs `sql` while another transaction, which has changed the table, holds its lock,
+    let counts = |s: &mut Session| counts_of(s, "q");
+    // `a` runs `sql` while another transaction, which has changed `table`, holds its lock,
     // and commits once `a` waits for it.
     let mut step = 0;
-    let mut waits = |a: &mut Session, sql: &str| {
+    let mut waits_on = |a: &mut Session, table: &str, sql: &str| {
         step += 1;
-        let (db, cluster, ddl) = (a.state.db.clone(), a.state.cluster.clone(), format!("ALTER TABLE pc ADD COLUMN z{step} int"));
+        let (db, cluster, ddl) = (a.state.db.clone(), a.state.cluster.clone(), format!("ALTER TABLE {table} ADD COLUMN z{step} int"));
         let (locked, is_locked) = std::sync::mpsc::channel();
         let other = std::thread::spawn(move || {
             let mut b = Session::new(SessionState::new(db, cluster, "postgres", 4250));
@@ -682,6 +688,7 @@ fn an_execution_bound_again_counts_one_plan() {
         other.join().unwrap();
         r
     };
+    let mut waits = |a: &mut Session, sql: &str| waits_on(a, "pc", sql);
     // Four custom plans, the fourth bound twice.
     for _ in 0..3 {
         a.query("EXECUTE q(1)").unwrap();
@@ -698,6 +705,44 @@ fn an_execution_bound_again_counts_one_plan() {
     a.query("EXECUTE q(2)").unwrap();
     assert_eq!(counts(&mut a), (Value::Int8(2), Value::Int8(5)));
     assert_eq!(one(&mut a, "SELECT count(*) FROM pc WHERE c = 1"), Some(Value::Int8(1000)));
+    // The cost with the count. A value one row has (a custom plan's index scan of 1 row,
+    // 8.30) where the column's values have three rows on average (the generic plan's, 13.86):
+    // dearer than the custom plans with their planning (13.30), by less than a fifth.
+    a.query("CREATE TABLE band (id int PRIMARY KEY, c int, pad text)").unwrap();
+    a.query("INSERT INTO band SELECT i, CASE WHEN i % 3 = 0 THEN i / 3 ELSE 0 END, repeat('x', 60) FROM generate_series(1, 3000) i").unwrap();
+    a.query("CREATE INDEX band_c ON band (c)").unwrap();
+    a.query("ANALYZE band").unwrap();
+    a.query("RESET plan_cache_mode").unwrap();
+    a.query("PREPARE b (int) AS SELECT id FROM band WHERE c = $1").unwrap();
+    let cost = |s: &mut Session, mode: &str| {
+        s.query(&format!("SET plan_cache_mode = {mode}")).unwrap();
+        let r = s.query("EXPLAIN EXECUTE b(500)").unwrap();
+        s.query("RESET plan_cache_mode").unwrap();
+        format!("{:?}", r.last().unwrap().rows[0][0])
+    };
+    let mut c = Session::new(SessionState::new(a.state.db.clone(), a.state.cluster.clone(), "postgres", 4251));
+    c.query("PREPARE b (int) AS SELECT id FROM band WHERE c = $1").unwrap();
+    let (custom, generic) = (cost(&mut c, "force_custom_plan"), cost(&mut c, "force_generic_plan"));
+    assert!(custom.contains("(cost=0.28..8.30 rows=1 ") && generic.contains("(cost=0.28..13.86 rows=3 "), "{custom} {generic}");
+    drop(c);
+    for _ in 0..2 {
+        a.query("EXECUTE b(500)").unwrap();
+    }
+    drop(waits);
+    waits_on(&mut a, "band", "EXECUTE b(500)").unwrap();
+    assert_eq!(counts_of(&mut a, "b"), (Value::Int8(0), Value::Int8(3)));
+    for _ in 0..4 {
+        a.query("EXECUTE b(500)").unwrap();
+    }
+    assert_eq!(counts_of(&mut a, "b"), (Value::Int8(0), Value::Int8(7)));
+    // The same when the plan bound twice is the statement's first (its cost not found yet).
+    a.query("PREPARE b1 (int) AS SELECT id FROM band WHERE c = $1").unwrap();
+    waits_on(&mut a, "band", "EXECUTE b1(500)").unwrap();
+    assert_eq!(counts_of(&mut a, "b1"), (Value::Int8(0), Value::Int8(1)));
+    for _ in 0..6 {
+        a.query("EXECUTE b1(500)").unwrap();
+    }
+    assert_eq!(counts_of(&mut a, "b1"), (Value::Int8(0), Value::Int8(7)));
 }
 
 /// The unnamed portal (`session::Portals`' slot): each Bind replaces it, a named portal stays
