@@ -4506,13 +4506,10 @@ impl Ddl<'_, '_> {
     /// it and its table (index_update_stats), where the swapped-in heap had no statistics.
     fn reindexed(&mut self, t: &Table) -> Result<()> {
         self.rewritten_check_xmin(t);
-        // (The primary key's index too: `pkey_index`, apart from `indexes`.)
-        for ixo in t.indexes.iter().chain(t.pkey_index.iter()) {
-            if let Some(ix) = self.cat.index(*ixo).cloned() {
-                self.index_built(t, &ix)?;
-            }
-        }
-        Ok(())
+        // (The primary key's index too: `pkey_index`, apart from `indexes`. Measured in one
+        // pass over the rows, `indexes_built`.)
+        let ixs: Vec<Index> = t.indexes.iter().chain(t.pkey_index.iter()).filter_map(|o| self.cat.index(*o).map(|i| (**i).clone())).collect();
+        self.indexes_built(t, &ixs)
     }
 
     /// pg_index.indcheckxmin after index `oid` of `t` was built (index_build) or rebuilt

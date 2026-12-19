@@ -19,6 +19,9 @@ SELECT ctid, id FROM a351rw WHERE id IN (1, 2, 59999, 60000) ORDER BY id;
 COMMIT;
 SELECT ctid, id FROM a351rw WHERE id IN (1, 2, 59999, 60000) ORDER BY id;
 SELECT pg_relation_size('a351rw') / 8192 AS pages;
+-- What the rewrite's index rebuilds measured (index_update_stats): the table's and each index's.
+SELECT relname, relpages, reltuples FROM pg_class WHERE relname LIKE 'a351rw%' ORDER BY 1;
+SELECT pg_relation_size('a351rw_id') / 8192 AS id_pages, pg_relation_size('a351rw_a') / 8192 AS a_pages;
 -- A rewrite and a fillfactor in one ALTER: the heap laid out at its end with the new one.
 ALTER TABLE a351rw ALTER COLUMN c TYPE float8, SET (fillfactor = 50);
 SELECT pg_relation_size('a351rw') / 8192 AS pages;
