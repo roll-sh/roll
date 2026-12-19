@@ -40674,6 +40674,24 @@ unit tests and `parallel_scan`, switch off and on: pass.
 with them (an encoder round, or where the rewrite encodes) is the coordinator's decision. The
 default stays off.
 
+## INSERT … SELECT into fresh unique indexes takes COPY's checks and sink (`cand/a356-30`, agent 356)
+
+Plain dist **n81** (`ff7635e040`) against **b80** (origin `c7e5e9178b`); BENCH "INSERT … SELECT into fresh unique indexes,
+cand/a356-30". The coordinator's bulk-load item (351's measurements; the table rewrites stay 351's, CTAS is next here).
+- **Where it was:** 1M rows `INSERT INTO t SELECT * FROM src` into a table with indexes on `a` and `id` (unique): 29.9 G
+  against 18.6's 23.1 G (+29%). `select_bulk` required every index to check no rows (`!checks_rows`): a unique index kept
+  the statement off the sink, so each row's check read the index and the transaction's writes (`committed_conflict` 15%),
+  each row and entry went through the write buffer's record and spill (25%), the per-row btree model ran (24%).
+- **What changed** (`exec/dml.rs`): COPY's `FreshUnique` (unique indexes empty as the statement starts: checks answered
+  from the keys it entered, the index read once another transaction has ended) also for an INSERT … SELECT of more than a
+  row that reads only other tables (`deferrable()`); `select_bulk` accepts an index it covers, as COPY's `bulk` does. A
+  target whose unique index holds rows keeps the per-row checks.
+- **Measured:** INSERT … SELECT -26.0% (29.95 -> 22.16 G, under 18.6's 23.09), written 296 -> 52 MB. Test
+  `big_tables::insert_select_into_fresh_unique_index` (a duplicate in the SELECT: 23505 with its key, no row; waits for
+  another transaction's key, fails on its commit, goes in on its rollback); counter `SELECT_FRESH`.
+- **Left:** CTAS 14.2 G against 18.6's 3.2 G: the sink (351's `with_bulk_sink`, -45%) then its rows decoded into a
+  `Vec<Row>` and encoded again; the next candidate.
+
 ## Storage format 5: a column block's runs take the memtable's newer versions in their loop (`cand/a356-29`, agent 356)
 
 Plain dist **n76** (`a11c042c2d`) against **b73** (`303a1925f9`, `cand/a356-28`'s head); BENCH "Column runs take the

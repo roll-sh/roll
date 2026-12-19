@@ -12778,6 +12778,22 @@ f5 5 format=2 colblocks=True l1: 0 files; dict (bottom form) 0 = 0.0 MB; no dict
 (format 4 268,503 / 285,894, format 5 290,173 / 280,712); TPC-B-like, all threads (the connection threads'
 exact counts -0.39% / +0.31%).
 
+## INSERT … SELECT into fresh unique indexes, cand/a356-30 (2026-12-19, agent 356)
+
+HANDOFF "INSERT … SELECT into fresh unique indexes takes COPY's checks and sink". Plain dist **b80** (origin `c7e5e9178b`)
+against **n81** (`ff7635e040`); `bench/bulkx.sh` steps copy_in (1M rows of bulk1m.tsv), is_setup (a table with an index on
+`a` and a unique one on `id`), insert_idx (`INSERT INTO bulki SELECT * FROM bulk`), ctas; user instructions of the server's
+cgroup until quiet; B N N B on lane c. Run 1's window was beside a full-suite head's build stage; runs 2-4 clean. Each
+arm's two runs within 1% (the window takes the flush after the statement).
+
+| step | 18.6 | b80 | n81 | n81 | b80 | change |
+|---|---|---|---|---|---|---|
+| copy_in | 6.48 | 6.273 | 6.273 | 6.274 | 6.273 | level |
+| insert_idx | 23.09 | 30.107 | 22.279 | 22.045 | 29.802 | **-26.0%** |
+| ctas | 3.16 | 13.801 | 11.107 | 11.192 | 14.546 | (-21%: not this change; the flush after insert_idx leaked into b80's window) |
+
+Written by insert_idx: 296 MB (b80) against 52 MB (n81). 18.6's column: one run, `bl80-pg`.
+
 ## Column runs take the list, cand/a356-29 (2026-12-19, agent 356)
 
 HANDOFF "Storage format 5: a column block's runs take the memtable's newer versions in their loop". Plain dist **b73**
