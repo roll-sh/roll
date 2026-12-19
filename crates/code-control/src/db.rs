@@ -327,10 +327,62 @@ pub struct WorkFilter<'a> {
     pub unassigned: bool,
     /// In this milestone (or none, or any).
     pub milestone: Option<crate::milestones::Narrow>,
+    /// In this order (none: the board's, finished ones newest first).
+    pub sort: Option<ListSort>,
+    /// Rows skipped (a sorted list's next page).
+    pub offset: usize,
     /// Numbered below it: the next page.
     pub before: Option<i64>,
     /// The title holds it, any case.
     pub q: Option<&'a str>,
+}
+
+/// What a list of a repo's pull requests or issues is ordered by (`?sort=&direction=`, GitHub's):
+/// when it was opened (its number), last updated, or how many comments its conversation has; the
+/// number breaks ties, in the same direction.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ListSort {
+    pub by: SortBy,
+    pub asc: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SortBy {
+    Created,
+    Updated,
+    Comments,
+}
+
+impl ListSort {
+    /// `sort` (`created`, `updated`, `comments`) and `direction` (`desc`, the default, or `asc`).
+    pub fn parse(sort: Option<&str>, direction: Option<&str>) -> std::result::Result<Option<ListSort>, String> {
+        let asc = match direction {
+            None | Some("desc") => false,
+            Some("asc") => true,
+            Some(d) => return Err(format!("direction is asc or desc, not {d:?}")),
+        };
+        let by = match sort {
+            None if direction.is_none() => return Ok(None),
+            None | Some("created") => SortBy::Created,
+            Some("updated") => SortBy::Updated,
+            Some("comments") => SortBy::Comments,
+            Some(s) => return Err(format!("sort is created, updated or comments, not {s:?}")),
+        };
+        Ok(Some(ListSort { by, asc }))
+    }
+
+    /// The `ORDER BY` clause for `table`'s rows (`kind`: their comments' `subject_kind`).
+    fn order(self, table: &str, kind: &str) -> String {
+        let dir = if self.asc { "ASC" } else { "DESC" };
+        let key = match self.by {
+            SortBy::Created => return format!(" ORDER BY number {dir}"),
+            SortBy::Updated => "updated_at".to_string(),
+            SortBy::Comments => format!(
+                "(SELECT COUNT(*) FROM comments WHERE comments.subject_kind = '{kind}' AND comments.subject_id = {table}.id AND comments.tracking = 0 AND comments.deleted_at IS NULL)"
+            ),
+        };
+        format!(" ORDER BY {key} {dir}, number {dir}")
+    }
 }
 
 /// What a repo's change list narrows to (`GET …/changes`); unset fields don't narrow.
@@ -355,6 +407,10 @@ pub struct ChangeFilter<'a> {
     /// In this milestone (or none, or any).
     pub milestone: Option<crate::milestones::Narrow>,
     pub draft: Option<bool>,
+    /// In this order (none: newest first).
+    pub sort: Option<ListSort>,
+    /// Rows skipped (a sorted list's next page).
+    pub offset: usize,
 }
 
 const CHANGE_COLS: &str = "id, repo_id, number, title, body, author, state, base, head, revision, work_item, branch, github_pr, \
@@ -1526,8 +1582,10 @@ impl Db {
             sql.push_str(" AND draft = ?");
             args.push(code_sql::Value::Int(draft as i64));
         }
-        sql.push_str(" ORDER BY number DESC LIMIT ?");
+        sql.push_str(&f.sort.map_or_else(|| " ORDER BY number DESC".to_string(), |s| s.order("changes", "change")));
+        sql.push_str(" LIMIT ? OFFSET ?");
         args.push(code_sql::Value::Int(crate::db::limit(limit)));
+        args.push(code_sql::Value::Int(f.offset as i64));
         let rows = self.sql.query(&sql, args, change_row)?;
         rows.into_iter().map(|c| self.with_checks(c)).collect()
     }
@@ -2173,13 +2231,14 @@ impl Db {
         }
         title_words(&mut sql, &mut args, f.q);
         let finished = !f.states.is_empty() && f.states.iter().all(|s| matches!(s, WorkState::Done | WorkState::Closed));
-        sql.push_str(if finished {
-            " ORDER BY number DESC"
-        } else {
-            " ORDER BY CASE state WHEN 'claimed' THEN 0 WHEN 'open' THEN 1 WHEN 'review' THEN 2 ELSE 3 END, priority, number"
-        });
-        sql.push_str(" LIMIT ?");
+        match f.sort {
+            Some(s) => sql.push_str(&s.order("work_items", "work")),
+            None if finished => sql.push_str(" ORDER BY number DESC"),
+            None => sql.push_str(" ORDER BY CASE state WHEN 'claimed' THEN 0 WHEN 'open' THEN 1 WHEN 'review' THEN 2 ELSE 3 END, priority, number"),
+        }
+        sql.push_str(" LIMIT ? OFFSET ?");
         args.push(code_sql::Value::Int(crate::db::limit(limit)));
+        args.push(code_sql::Value::Int(f.offset as i64));
         let rows = self.sql.query(&sql, args, work_row)?;
         rows.into_iter().map(|w| self.with_changes(w)).collect()
     }
