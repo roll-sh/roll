@@ -3170,7 +3170,7 @@ The twenty-second review (of #2723-#2724, and a pass over repo browsing) found, 
   recently updated; back to in flight first, or the board's order); a sorted list keeps the
   server's order and pages by number.
 
-## A repo's merge methods (#TAG)
+## A repo's merge methods (#3049)
 
 - A repo says how its pull requests may land (GitHub's "Allow squash merging", "Allow rebase
   merging"): `land_methods` (`rebase`, `squash` or both) and `default_land_method`, on the repo and
