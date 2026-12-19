@@ -35,6 +35,7 @@ pub mod closes;
 pub mod squash;
 pub(crate) mod auto_land;
 pub mod releases;
+pub mod milestones;
 mod secret_leaks;
 mod unstored;
 pub mod mcp;

@@ -111,6 +111,28 @@ impl code_control::OrgReach for OrgReach {
         }
     }
 
+    /// A bot's person cap (docs/code/bots.md §4.1): [`Self::orgs_of_owner`], and for roll's admin
+    /// (now, still signing in) roll's own orgs as their owner: roll's own names and the orgs the
+    /// operator's token made, which their session reaches only as the operator. An org a person
+    /// made, an admin or not, is never one, so a customer's org stays its members'.
+    fn bot_orgs_of_owner(&self, code_owner: &str) -> Result<code_control::Orgs, String> {
+        let Some(user) = self.accounts.user_of_code_owner(code_owner).map_err(|e| e.to_string())? else { return Ok(code_control::Orgs::default()) };
+        let orgs = self.orgs(&user)?;
+        let admin = match self.accounts.user(&user) {
+            Ok(u) => u.admin && !u.disabled,
+            Err(roll_accounts::Error::NotFound(_)) => false,
+            Err(e) => return Err(e.to_string()),
+        };
+        if !admin {
+            return Ok(orgs);
+        }
+        let mut map = (*orgs.0).clone();
+        for owner in self.workspace.operator_orgs(code_control::names::ROLL_OWN).map_err(|e| e.to_string())? {
+            map.insert(owner, code_control::OrgAccess { repos: Some(code_control::RepoPermission::Admin), manages: true });
+        }
+        Ok(code_control::Orgs(Arc::new(map)))
+    }
+
     /// The orgs the person behind a roll code owner shows on their profile: their own choice, per
     /// membership (`PATCH /v1/orgs/{org}/members/me`).
     fn public_orgs(&self, code_owner: &str) -> Result<Vec<code_control::PublicOrg>, String> {

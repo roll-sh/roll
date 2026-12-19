@@ -242,6 +242,8 @@ DELETE /v1/code/repos/{owner}/{repo}/releases/watch                             
 GET /v1/code/repos/{owner}/{repo}/watch                                         a person's own watch of a repo, on its header
 PUT /v1/code/repos/{owner}/{repo}/watch                                         a person choosing what of a repo reaches their inbox: their call
 DELETE /v1/code/repos/{owner}/{repo}/watch                                      a person back to participating in a repo
+GET /v1/code/repos/{owner}/{repo}/milestones/{number}                           one milestone's page; list_milestones answers each one whole
+DELETE /v1/code/repos/{owner}/{repo}/milestones/{number}                        deleting a milestone takes it off every item in it: a person's call
 GET /v1/code/repos/{owner}/{repo}/releases/latest/download/{name}               the latest release's file, a link for a browser or curl
 GET /v1/code/repos/{owner}/{repo}/releases/download/{*path}                     a release's file by tag and name, a link for a browser or curl
 GET /v1/code/repos/{owner}/{repo}/releases/tags/{*tag}                          one release's page, in the dashboard; list_releases has each one whole

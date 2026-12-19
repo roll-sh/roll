@@ -204,6 +204,13 @@ pub trait CodeRefs: Send + Sync {
     /// repository it mirrors, from what roll code already knows (no network call). `None`: private
     /// everywhere, or nothing tells (no such repository, roll code off), so nothing is said.
     fn public(&self, repo: &str) -> Option<String>;
+    /// Whether `acting` ([`crate::access::Grants::acting`]: a person, or a token's grant id) may
+    /// read repository `repo` (`owner/name`) now, as a `GET` of it on roll code would be decided
+    /// (`agent`: an agent's call, through roll's MCP server). Blocking; never cached.
+    fn may_read(&self, acting: &str, agent: bool, repo: &str) -> bool {
+        let _ = (acting, agent, repo);
+        false
+    }
 }
 
 /// The most keys one `code` check looks for.
@@ -516,7 +523,7 @@ impl Secrets {
             // Whether a name appears in a repository says something about its contents: only for
             // a caller who may read every one of them.
             // Never naming it: that would tell a caller who can't see the canvas that it's there.
-            if self.canvas_repos(project).iter().any(|r| !caller.grants.reads_code(project, r)) {
+            if self.canvas_repos(project).iter().any(|r| !self.reads_code(caller, project, r)) {
                 return Err(crate::Error::Forbidden("checking the code needs read on every repository on this project's canvas, and you can't read one of them".into()));
             }
             Arc::new(self.work_out_health(project, true)?)
@@ -548,6 +555,14 @@ impl Secrets {
         let h = Arc::new(self.work_out_health(project, false)?);
         self.health_cache.put(project, state, at, h.clone());
         Ok(h)
+    }
+
+    /// Whether `caller` may read repository `repo` on `project`'s canvas: a rule of their grant
+    /// about it (a token's code rule, the operator), or roll code's read of it as the gate and
+    /// roll code would decide it for whoever acts ([`CodeRefs::may_read`]). Never a person's
+    /// session rules alone: roll code isn't a member product, so they hold nothing for it.
+    fn reads_code(&self, caller: &Caller, project: &str, repo: &str) -> bool {
+        caller.grants.reads_code(project, repo) || caller.grants.acting().zip(self.code_refs.get()).is_some_and(|(acting, refs)| refs.may_read(&acting, caller.through_mcp_server(), repo))
     }
 
     /// The repositories on the project's canvas.

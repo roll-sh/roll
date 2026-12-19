@@ -1587,6 +1587,10 @@ impl roll_auth::Sessions for Resolver {
         self.0.config.session_cookie()
     }
 
+    fn replica(&self) -> bool {
+        self.0.db.is_read_only()
+    }
+
     fn resolve<'a>(&'a self, token: &'a str) -> roll_auth::BoxFuture<'a, Result<Option<roll_auth::Session>, String>> {
         let accounts = self.0.clone();
         let token = zeroize::Zeroizing::new(token.to_string());
