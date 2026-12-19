@@ -1485,6 +1485,7 @@ layer, table read or background work.
   send it by themselves (`roll` remembers it per project for 2 minutes, across commands, so `roll
   secrets set` then `roll run` reads the new value in any region; a client, for its own life);
   multi-region.md 4.8 has the rest.
+  An IPv6 client address counts by its /56, which can group a mobile carrier's neighbouring subscribers: accepted, it only sends their reads home.
 - **Reads of values** (phase 2; `Served::Values` in the same table): a reveal, a version's value,
   `…/values` and its exports, `…/values/delta`, `…/resolve` and TOTP codes are answered from the
   replica, each only once its audit row is stored in the region's spool (below). One that would
@@ -2346,7 +2347,12 @@ environment is a first-class kind, built to be cheap:
   The `preview` label is roll previews' own (the operator, as its adapter calls the API, or its
   in-process consumer; never an admin's session): anyone else setting, changing or removing it is
   403 `forbidden`, since a trusted one reads its base by previews' rules while it has it ("Approved
-  reveals", "Bases").
+  reveals", "Bases"); the refusal says to make the environment without it (a trusted one on a base
+  that asks for approved reveals then asks for a `base` lasting approval). Only previews renames an
+  environment with the label or changes its expiry (`PATCH`, or an ensure's `expires_at`): previews
+  deletes its environments by slug, and holds a trusted one's base by its rules only while it has
+  the slug previews gave it (the label's value) and an expiry, so a renamed or lasting copy is never
+  one previews would forget. A restore skips them: previews ensures them again.
 - One call creates the environment together with its first secrets and links. roll previews
   writes its branched resources' addresses (the preview's Postgres branch, its Redis branch) as
   plain values: a branch is the preview's own resource, not a link to a parent on the canvas.
@@ -10327,10 +10333,14 @@ reads any key there alone.
   (its source), or `{registration: "import", name: "<environment>:<folder>", environment, paths:
   [the folder imported], to: "<environment>:<folder>"}` (`what`: "DB_URL in staging:/ references
   production:/db (PASSWORD): everyone who reads staging:/ reads it until the reference is
-  removed"). A person's write that makes one (a set, a move, a rollback, an applied change request,
-  a promote that copies one, a new environment's values) or the imports that add one wait on a
-  lasting approval for exactly it, used in the same write, which records it (no look approval
-  pays for it); the operator and tokens with no person record theirs without one. Writing the same
+  removed"). A person's write that makes one (a set, a move, a rollback, a promote that copies
+  one, a new environment's values) or the imports that add one wait on a lasting approval for
+  exactly it, used in the same write, which records it (no look approval pays for it); the
+  operator and tokens with no person record theirs without one. A change request that adds one is
+  its author's: opening it asks that the author has that approval (unused, so they learn before
+  anyone reviews it), and applying it uses the author's, in the apply's write, whoever applies,
+  and records the link as the author's. An applier never stands in for an author whose reveals
+  wait (a token with no person applying Ada's request still needs hers), nor asks for their own. Writing the same
   value again, or the same imports, asks nothing; a link the value or the imports no longer have
   goes with its record. roll's own rotations and renames make none. Personal values aren't
   links: their person is their only reader, and each of their reads is asked anyway. **The
@@ -10343,9 +10353,13 @@ reads any key there alone.
   values from before roll kept a value's references (found by opening the value, which nothing
   keeps) and values of environments in their recovery window (a recovered one keeps its links).
   Links into an environment that already asked when roll began recording them were recorded the
-  same way, once, and once more after every node recorded them (`secrets-gated-links-before-2`:
-  links nodes from before wrote during that deploy). A digest leaves out a value no one is handed
-  through a link with no record, so polling it never shows that value's version moving.
+  same way, once more after every node recorded them (`secrets-gated-links-before-2`: links nodes
+  from before wrote during that deploy), project by project, each marked in the write that records
+  it. A project whose data key doesn't open at that start (a sealed start, its customer's KMS
+  refusing) has everything but its values from before references were kept recorded, and only
+  those wait for a start where it opens; no other project waits on it. A digest leaves out what no
+  one is handed through a link with no record (a value through such an import, a reference's
+  target), so polling it never shows that value's version moving.
 - **Bases.** A trusted ephemeral environment (`"trusted": true`, above) on a base that asks for
   approved reveals is read by everyone who reads it, so it's lasting access too, for as long as it
   exists: `lasting: {registration: "base", name: <the ephemeral environment>, environment: <the
@@ -10355,16 +10369,19 @@ reads any key there alone.
   nor is one asked: the lasting approval stands for reading the base), used in the write that
   makes it, which records it (`id` `lnk_…` in "Reads as people", whose action deletes the
   environment); the operator and tokens with no person record theirs without one. roll previews'
-  own (its `preview` label, which only previews sets) make none: its rules hold them (`preview`,
-  above). **A trusted ephemeral environment reads as an untrusted one** (at every read, never
+  own (its `preview` label, which only previews sets, while it has the slug previews gave it and an
+  expiry) make none: its rules hold them (`preview`, above). **A trusted ephemeral environment reads as an untrusted one** (at every read, never
   cached) when something it reads in an environment that asks isn't held: its base, by its `base`
   record or (roll previews' own) a rule's record; and each reference in its own values, by its
   recorded link or a rule's record (in roll previews' own, a link previews itself wrote counts only
   through its rule, so turning the rule off drops the preview at once, whatever a link says). So a
   preview whose `preview` label is removed reads as untrusted until it's made again: its base has
-  no `base` record. Turning approved reveals on records a `base` for each trusted ephemeral
-  environment on it that isn't roll previews', as made before it; those that existed when roll
-  began recording bases were recorded once, the same way.
+  no `base` record. A person's or a token's read of its values names why in `problems`, for each
+  key that leaves out (`roll run` stops on it); a runtime's (roll apps, previews) reads it as an
+  untrusted one without failing on what that leaves out. Turning approved reveals on records a
+  `base` for each trusted ephemeral environment on it that isn't roll previews', as made before
+  it, with no maker; those that existed when roll began recording bases were recorded once, the
+  same way.
 - **Reviewing lasting access.** `GET …/environments/{env}/lasting-access` (`roll secrets envs
   lasting-access production`; the dashboard's environment settings, "Reads as people" under the
   "Approved reveals" switch) lists every registration that reads the environment later as a
@@ -10375,7 +10392,8 @@ reads any key there alone.
   schedule (`id` the project's), roll previews' rules recorded here (`id` the rule; saved while it
   asked, so with their approval, unless an admin's session saved them), the references and imports
   into it from the project's other environments and the trusted ephemeral environments on it
-  (`id` `lnk_…`; listed whoever wrote them, `person` empty when no person did), and, as what happened, the promotes made out of it under a
+  (`id` `lnk_…`; listed whoever wrote them, `person` empty when no person did, and `maker` empty
+  too for one recorded as made before without a maker: shown as "made before"), and, as what happened, the promotes made out of it under a
   lasting approval. Each row is the registration as a lasting request names
   it (`lasting`: kind, name, folders and keys, and where values go: a sync's target with its URLs
   by host only, the hosts, the project; never a credential), `what` in roll's words, its maker and

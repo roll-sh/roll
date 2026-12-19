@@ -20,6 +20,7 @@ code-control.workspace = true
 code-preview.workspace = true
 code-review.workspace = true
 roll-net.workspace = true
+reqwest = { workspace = true, features = ["rustls"] }
 code-sql.workspace = true
 diffy.workspace = true
 flate2.workspace = true
