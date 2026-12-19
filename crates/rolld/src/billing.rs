@@ -39,29 +39,13 @@ impl Orgs {
 
     /// Whether `user` (`usr_…`) is an admin now, and still signs in.
     fn admin(&self, user: &str) -> Result<bool, String> {
-        self.accounts.get().map_or(Ok(false), |a| admin_now(a, user))
+        let Some(a) = self.accounts.get() else { return Ok(false) };
+        match a.user(user) {
+            Ok(u) => Ok(u.admin && !u.disabled),
+            Err(roll_accounts::Error::NotFound(_)) => Ok(false),
+            Err(e) => Err(e.to_string()),
+        }
     }
-}
-
-/// Whether `user` (`usr_…`) is an admin now, and still signs in.
-pub(crate) fn admin_now(accounts: &roll_accounts::Accounts, user: &str) -> Result<bool, String> {
-    match accounts.user(user) {
-        Ok(u) => Ok(u.admin && !u.disabled),
-        Err(roll_accounts::Error::NotFound(_)) => Ok(false),
-        Err(e) => Err(e.to_string()),
-    }
-}
-
-/// Whether `org` is roll's own, and why: it holds roll's own names (`names::ROLL_OWN`), or the
-/// operator made it (its token, or an admin's session: whoever made it an admin now, `admin`).
-/// Billing's answer, and the orgs an admin's person owns in roll code (`workspace::OrgReach`).
-pub(crate) fn roll_own_org(org: &roll_workspace::Org, admin: impl Fn(&str) -> Result<bool, String>) -> Result<Option<Internal>, String> {
-    if code_control::names::ROLL_OWN.contains(&org.name.as_str()) {
-        return Ok(Some(Internal::Roll));
-    }
-    let by = org.created_by.as_str();
-    let operator = by == "operator" || by.starts_with("token:") || (by.starts_with("usr_") && admin(by)?);
-    Ok(operator.then_some(Internal::Operator))
 }
 
 impl roll_billing::Directory for Orgs {
@@ -84,7 +68,12 @@ impl roll_billing::Directory for Orgs {
             Err(roll_workspace::Error::NotFound(_)) => return Ok(None),
             Err(e) => return Err(e.to_string()),
         };
-        roll_own_org(&org, |u| self.admin(u))
+        if code_control::names::ROLL_OWN.contains(&org.name.as_str()) {
+            return Ok(Some(Internal::Roll));
+        }
+        let by = org.created_by.as_str();
+        let operator = by == "operator" || by.starts_with("token:") || (by.starts_with("usr_") && self.admin(by)?);
+        Ok(operator.then_some(Internal::Operator))
     }
 }
 

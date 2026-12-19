@@ -996,7 +996,7 @@ fn access_input(code: &Code, caller: &Caller, o: &Owner, v: &Value) -> Result<Ve
     if list.len() > MAX_ACCESS {
         return Err(bad(format!("access names at most {MAX_ACCESS} repos")));
     }
-    let person = if o.kind == OwnerKind::User { code.person_caller(&o.id)? } else { None };
+    let person = if o.kind == OwnerKind::User { code.bot_person(&o.id)? } else { None };
     let reach = person.as_ref().map(|p| super::access::Access::owners(code, &o.id, Some(p))).transpose()?;
     let mut out: Vec<(String, &'static str)> = Vec::new();
     for a in list {

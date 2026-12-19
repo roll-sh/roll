@@ -103,24 +103,32 @@ impl code_control::OrgReach for OrgReach {
     }
 
     /// The orgs of the person behind a roll code owner (a bot's asker or person, docs/code/bots.md
-    /// §4.1): as [`Self::orgs`] for their account; nothing for an owner that's no one's. An admin
-    /// also owns roll's own orgs (billing's `roll_own_org`: roll's names, the operator's), which
-    /// their session reaches as the operator and no membership names: their own bots work there
-    /// within their rights, as anyone's do in an org they own. Read now, so losing admin ends it.
+    /// §4.1): as [`Self::orgs`] for their account; nothing for an owner that's no one's.
     fn orgs_of_owner(&self, code_owner: &str) -> Result<code_control::Orgs, String> {
+        match self.accounts.user_of_code_owner(code_owner).map_err(|e| e.to_string())? {
+            Some(user) => self.orgs(&user),
+            None => Ok(code_control::Orgs::default()),
+        }
+    }
+
+    /// A bot's person cap (docs/code/bots.md §4.1): [`Self::orgs_of_owner`], and for roll's admin
+    /// (now, still signing in) roll's own orgs as their owner: roll's own names and the orgs the
+    /// operator's token made, which their session reaches only as the operator. An org a person
+    /// made, an admin or not, is never one, so a customer's org stays its members'.
+    fn bot_orgs_of_owner(&self, code_owner: &str) -> Result<code_control::Orgs, String> {
         let Some(user) = self.accounts.user_of_code_owner(code_owner).map_err(|e| e.to_string())? else { return Ok(code_control::Orgs::default()) };
         let orgs = self.orgs(&user)?;
-        let admin = |u: &str| crate::billing::admin_now(&self.accounts, u);
-        if !admin(&user)? {
+        let admin = match self.accounts.user(&user) {
+            Ok(u) => u.admin && !u.disabled,
+            Err(roll_accounts::Error::NotFound(_)) => false,
+            Err(e) => return Err(e.to_string()),
+        };
+        if !admin {
             return Ok(orgs);
         }
         let mut map = (*orgs.0).clone();
-        for org in self.workspace.orgs(roll_workspace::Scope::All).map_err(|e| e.to_string())? {
-            if let Some(owner) = org.code_owner.clone()
-                && crate::billing::roll_own_org(&org, admin)?.is_some()
-            {
-                map.insert(owner, code_control::OrgAccess { repos: Some(code_control::RepoPermission::Admin), manages: true });
-            }
+        for owner in self.workspace.operator_orgs(code_control::names::ROLL_OWN).map_err(|e| e.to_string())? {
+            map.insert(owner, code_control::OrgAccess { repos: Some(code_control::RepoPermission::Admin), manages: true });
         }
         Ok(code_control::Orgs(Arc::new(map)))
     }

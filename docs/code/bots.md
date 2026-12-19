@@ -694,9 +694,11 @@ pub struct BotCaller {
    write. A personal bot also follows its person's orgs. **Selected repositories** uses
    `bot_access.level` for that repo, with no grant for an absent repo,
 2. the principal's permission on the repo (`repo_permission` as that person, with their orgs
-   from `orgs_of_owner`; roll's admin also owns roll's own orgs there, the ones billing counts as
-   roll's: roll's names and the orgs the operator made, which their session reaches only as the
-   operator, read on every request, so losing admin ends it),
+   from `bot_orgs_of_owner`, which is `orgs_of_owner` plus, for roll's admin, roll's own orgs:
+   roll's reserved names and the orgs the operator's token made, which their session reaches only
+   as the operator. An org a person made, an admin or not, is never one, so a customer's org stays
+   its members'. Read on every request, so losing admin ends it. Only a bot's repo access reads
+   it (`Code::bot_person`); every other later act of a person's keeps memberships alone),
 3. for a personal bot, its person's permission on the repo,
 4. for a personal bot in an org's repo, nothing unless that org's
    `owner_bot_settings.personal_bots` is on.
@@ -704,9 +706,11 @@ pub struct BotCaller {
 **A bot works without a grant** (the user's request: "every permission by default so I don't
 have to grant and grant"). Every bot starts with Full access: a new one from a person, the
 dashboard, the CLI, and one a Full-access bot makes in its own owner (a narrowed bot passes on
-only its current repos). Bots from before that nobody narrowed (no selected repo and no
-`PUT …/access` in their audit) took Full access once, with an `access` audit row
-(`access::full_by_default`). Selected repositories are only a way to narrow it, never a step
+only its current repos). Bots from before that nobody narrowed took Full access once, with an
+`access` audit row (`access::full_by_default`): narrowed is a selected repo, a `PUT …/access`, a
+selection at creation (`"mode":"selected"` in the `created` row, since #2961) or being made by a
+narrowed bot; only an empty selection from before #2961 (a `created` row with no mode) counts as
+never set. Selected repositories are only a way to narrow it, never a step
 anyone must take. Full access never exceeds the rules below: each request is still the least
 of the bot's own access, its asker's rights and its person's.
 

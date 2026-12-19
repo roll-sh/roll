@@ -532,7 +532,7 @@ pub(super) fn repo_options(code: &Code, caller: &Caller, o: &Owner) -> Result<Ve
     if let Some(me) = caller.bot() {
         return me.access.json(code, None);
     }
-    let person = if o.kind == OwnerKind::User { code.person_caller(&o.id)? } else { None };
+    let person = if o.kind == OwnerKind::User { code.bot_person(&o.id)? } else { None };
     let mut access = Access::Full(Access::owners(code, &o.id, person.as_ref())?);
     access.limit_to(Some(caller));
     access.json(code, None)

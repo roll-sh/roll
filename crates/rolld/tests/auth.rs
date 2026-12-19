@@ -2152,8 +2152,9 @@ async fn an_orgs_billing_is_read_by_its_members_and_run_by_its_admins() {
 
 /// docs/code/bots.md §4.1 (a user's report: "my repo access list is still empty"): roll's admin
 /// reaches roll's own org only as the operator, with no membership, so their own bot reached none
-/// of it. Now an admin's person owns roll's own orgs: their bot, given nothing, lists and works
-/// in roll's repo, and stops when they're no longer an admin.
+/// of it. Now a bot's person cap gives an admin roll's own orgs: their bot, given nothing, lists
+/// and works in roll's repo, never in a customer's org (even one whose maker becomes an admin),
+/// and stops when they're no longer an admin.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn an_admins_own_bot_works_in_rolls_own_repos() {
     let home = tempfile::tempdir().unwrap();
@@ -2180,13 +2181,24 @@ async fn an_admins_own_bot_works_in_rolls_own_repos() {
     let operator = |method: reqwest::Method, path: &str, body: serde_json::Value| http.request(method, format!("{api}{path}")).bearer_auth(TOKEN).json(&body).send();
     assert_eq!(operator(reqwest::Method::POST, "/v1/orgs", serde_json::json!({ "name": "roll" })).await.unwrap().status(), 201);
     assert_eq!(operator(reqwest::Method::POST, "/v1/code/repos", serde_json::json!({ "owner": "roll", "name": "site" })).await.unwrap().status(), 201);
+    // Bob's org, a customer's, with a repo; then Bob becomes an admin too.
+    let bob = sign_in(&http, &api, &home.path().join("outbox"), "bob@example.com").await;
+    let bobs: serde_json::Value = http.get(format!("{api}/v1/accounts/session")).header("cookie", &bob).send().await.unwrap().json().await.unwrap();
+    let r = http.post(format!("{api}/v1/orgs")).header("cookie", &bob).header("origin", DASHBOARD).header("x-roll-csrf", bobs["csrf"].as_str().unwrap())
+        .json(&serde_json::json!({ "name": "acme" })).send().await.unwrap();
+    assert_eq!(r.status(), 201, "{}", r.text().await.unwrap());
+    assert_eq!(operator(reqwest::Method::POST, "/v1/code/repos", serde_json::json!({ "owner": "acme", "name": "app", "visibility": "private" })).await.unwrap().status(), 201);
+    let r = operator(reqwest::Method::PATCH, &format!("/v1/accounts/users/{}", bobs["user"]["id"].as_str().unwrap()), serde_json::json!({ "admin": true })).await.unwrap();
+    assert_eq!(r.status(), 200, "{}", r.text().await.unwrap());
     let r = http.post(format!("{api}/v1/code/agents/cy/bots")).header("cookie", &cookie).header("origin", DASHBOARD).header("x-roll-csrf", &csrf)
         .json(&serde_json::json!({ "handle": "rollie", "home": { "kind": "sandbox" } })).send().await.unwrap();
     assert_eq!(r.status(), 201, "{}", r.text().await.unwrap());
     let r = operator(reqwest::Method::POST, "/v1/code/owners/cy/tokens", serde_json::json!({ "name": "agent:rollie" })).await.unwrap();
     let token = r.json::<serde_json::Value>().await.unwrap()["token"].as_str().unwrap().to_string();
     let access = || async { http.get(format!("{api}/v1/code/agents/cy/bots/rollie/access")).bearer_auth(&token).send().await.unwrap().json::<serde_json::Value>().await.unwrap() };
-    assert_eq!(access().await, serde_json::json!([{ "repo": "roll/site", "level": "write" }]));
+    assert_eq!(access().await, serde_json::json!([{ "repo": "roll/site", "level": "write" }]), "roll's own, never acme (a person made it)");
+    let r = http.get(format!("{api}/v1/code/repos/acme/app")).bearer_auth(&token).send().await.unwrap();
+    assert_eq!(r.status(), 404, "a customer's private repo");
     let r = http.post(format!("{api}/v1/code/repos/roll/site/work")).bearer_auth(&token).json(&serde_json::json!({ "title": "from rollie" })).send().await.unwrap();
     assert_eq!(r.status(), 201, "{}", r.text().await.unwrap());
     let r = operator(reqwest::Method::PATCH, &format!("/v1/accounts/users/{}", session["user"]["id"].as_str().unwrap()), serde_json::json!({ "admin": false })).await.unwrap();

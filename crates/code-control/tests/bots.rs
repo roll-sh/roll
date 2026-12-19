@@ -290,6 +290,24 @@ async fn a_fresh_bot_works_in_its_persons_repos_without_a_grant() {
     assert_eq!((s, v["code"].as_str()), (StatusCode::FORBIDDEN, Some("beyond_your_rights")), "{v}");
     assert!(v["error"].as_str().is_some_and(|e| e.contains("@dee has no access to ana/notes")), "{v}");
     assert_eq!(w.a.req("GET", &format!("{bot}/access"), None, Some(&narrowed)).await.1, json!([]), "nothing saved");
+
+    // Bots from before take Full access once, unless someone narrowed them: an empty selection
+    // from before Full was the default (a `created` row with no mode) is never set; one chosen at
+    // creation, one with a repo and one a narrowed bot (rev) made stay as they are.
+    for (handle, access) in [("old", json!([])), ("chose", json!([])), ("picked", json!([{ "repo": "acme/web", "level": "read" }])), ("kid", json!([]))] {
+        let (s, v) = w.a.req("POST", "/v1/code/agents/acme/bots", Some(json!({ "handle": handle, "home": { "kind": "sandbox" }, "access": access })), A).await;
+        assert_eq!(s, StatusCode::CREATED, "{v}");
+    }
+    let sql = w.a.code.db.sql();
+    let id = |h: &str| sql.query_row("SELECT id FROM bots WHERE handle = ?", [h], |r| r.get::<_, String>(0)).unwrap();
+    for h in ["old", "kid"] {
+        sql.execute("UPDATE bot_audit SET detail = ? WHERE bot_id = ? AND action = 'created'", code_sql::params![json!({ "handle": h, "repos": 0 }).to_string(), id(h)]).unwrap();
+    }
+    sql.execute("UPDATE bots SET created_by = ? WHERE handle = 'kid'", [id("rev")]).unwrap();
+    sql.execute("DELETE FROM code_migrations WHERE name = 'bots_full_access_by_default'", ()).unwrap();
+    let reopened = common::open_in(w.a.dir.path(), |c| c.admin_token = A.map(str::to_string));
+    let full = |h: &str| reopened.db.sql().query_row("SELECT full_access FROM bots WHERE handle = ?", [h], |r| r.get::<_, i64>(0)).unwrap();
+    assert_eq!(["old", "chose", "picked", "kid"].map(full), [1, 0, 0, 0], "only the bot nobody narrowed");
 }
 
 /// Full access tracks membership, repo creation and the org's opt-out even for existing tokens.
@@ -3532,10 +3550,16 @@ async fn a_bot_changes_bots_within_its_persons_rights() {
     }
     let (_, access) = w.a.req("GET", "/v1/code/agents/acme/bots/ivy/access", None, A).await;
     assert_eq!(access, json!([{ "repo": "acme/infra", "level": "read" }, { "repo": "acme/web", "level": "write" }]), "rev's own, within Ana's");
+    // With Full access, rev makes bots with Full access (§4.1): new repos need no second grant.
+    assert!(w.a.req("PUT", "/v1/code/agents/acme/bots/rev/access", Some(json!({ "mode": "full" })), A).await.0.is_success());
+    let (s, v) = w.a.req("POST", "/v1/code/agents/acme/bots", Some(json!({ "handle": "kit" })), tk).await;
+    assert_eq!((s, v["access_mode"].as_str()), (StatusCode::CREATED, Some("full")), "{v}");
+    let narrowed = json!([{ "repo": "acme/web", "level": "write" }, { "repo": "acme/infra", "level": "read" }]);
+    assert!(w.a.req("PUT", "/v1/code/agents/acme/bots/rev/access", Some(narrowed), A).await.0.is_success());
     // Receipts on the turn; Ana undoes making jay (it never worked) and the new look.
-    let v = w.chat_with_until("ana", "rev", "three receipts", |v| v["turns"][0]["actions"].as_array().is_some_and(|a| a.len() == 3)).await;
+    let v = w.chat_with_until("ana", "rev", "four receipts", |v| v["turns"][0]["actions"].as_array().is_some_and(|a| a.len() == 4)).await;
     let acts = v["turns"][0]["actions"].as_array().unwrap().clone();
-    assert_eq!(acts.iter().map(|a| (a["kind"].as_str().unwrap(), a["text"].as_str().unwrap())).collect::<Vec<_>>(), [("self.updated", "Changed its own look"), ("bot.created", "Made @ivy"), ("bot.created", "Made @jay")]);
+    assert_eq!(acts.iter().map(|a| (a["kind"].as_str().unwrap(), a["text"].as_str().unwrap())).collect::<Vec<_>>(), [("self.updated", "Changed its own look"), ("bot.created", "Made @ivy"), ("bot.created", "Made @jay"), ("bot.created", "Made @kit")]);
     assert_eq!(v["turns"][0]["id"].as_str(), Some(turn.as_str()));
     let undo = |a: &Value| format!("/v1/code/agents/acme/bots/rev/actions/{}/undo", a["id"].as_str().unwrap());
     assert_eq!(w.a.req("POST", &undo(&acts[2]), None, tk).await.0, StatusCode::FORBIDDEN, "a bot undoes nothing");
