@@ -2395,6 +2395,20 @@ impl Store {
         Ok((f.project == site.project && f.build.builder == crate::model::Builder::Functions && f.run.kind == crate::model::RunType::Web).then_some(id))
     }
 
+    /// `id` kept as `site`'s functions service, taking the key over from one [`Self::functions_of`]
+    /// no longer accepts (deleted, rebuilt, moved; review 34, finding 2): only while it still names
+    /// that one, so of two made at the same moment the first stays.
+    pub fn keep_functions(&self, site: &str, id: &str) -> Result<()> {
+        let key = functions_key(site);
+        if let Some(dead) = self.get_state(&key)?
+            && self.functions_of(site)?.is_none()
+        {
+            self.take_state_if(&key, &dead)?;
+        }
+        self.state_or(&key, id)?;
+        Ok(())
+    }
+
     /// The site whose functions `service` runs ([`Self::functions_of`]).
     pub fn site_of_functions(&self, service: &str) -> Result<Option<ServiceRow>> {
         let svc = self.service(service)?;
@@ -3177,6 +3191,8 @@ impl Store {
             c.execute("DELETE FROM deploy_git_tags WHERE deployment IN (SELECT id FROM deployments WHERE service = ?)", [id])?;
             c.execute("DELETE FROM deploy_git WHERE deployment IN (SELECT id FROM deployments WHERE service = ?)", [id])?;
             c.execute("DELETE FROM state WHERE key LIKE ?", [format!("%:{id}/%")])?;
+            // A site's functions service, from either end (review 34, finding 2).
+            c.execute("DELETE FROM state WHERE key = ? OR (substr(key, 1, 13) = 'functions_of:' AND value = ?)", [functions_key(id), id.to_string()])?;
             c.execute("DELETE FROM status_days WHERE key LIKE ?", [format!("%:{id}/%")])?;
             for t in ["environments", "deployments", "env_views", "deploy_keys", "fences", "env_access", "registry_auth", "git_auth", "git_github", "github_events", "trace_ingest", "runtime_config", "oidc_access", "variable_makers", "variable_bind_tries", "variable_runtime_only", "visit_tickets", "visit_sessions", "variable_files", "error_groups", "variables", "env_stores", "move_refusals", "link_keys", "links", "domains", "preview_hosts", "runs", "jobs", "metrics", "usage", "form_submissions", "deploy_scans", "env_data", "env_branches", "udp_ports", "env_unscheduled", "sandboxes", "env_peering", "volume_hours", "env_deploy_tags", "alert_silences", "held_alerts", "csp_reports", "csp_directives", "release_waits", "data_rollbacks", "saved_queries", "saved_query_versions", "query_links", "query_results", "query_history"] {
                 c.execute(&format!("DELETE FROM {t} WHERE service = ?"), [id])?;
@@ -5257,9 +5273,18 @@ impl Store {
 
     /// Make or update a link. A credential the link already has stays (two requests making it
     /// at once both minted one; the first stored wins): whether `minted` is the one it keeps.
-    pub fn put_link(&self, service: &str, kind: LinkKind, r#ref: &str, prefix: &str, minted: Option<&crate::integrations::Minted>, options: &str) -> Result<bool> {
+    /// `seen`: the service's other links (kind, ref, prefix) the caller checked this one's names
+    /// against; a link added or changed since is a 409 to try again, so two links giving one
+    /// name at once can't both pass that check (review 34, nit 1; refused as stale).
+    #[allow(clippy::too_many_arguments)]
+    pub fn put_link(&self, service: &str, kind: LinkKind, r#ref: &str, prefix: &str, minted: Option<&crate::integrations::Minted>, options: &str, seen: &[(LinkKind, String, String)]) -> Result<bool> {
         let sealed = minted.map(|m| self.sealer.seal(&format!("link:{service}:{}:{ref}", kind.as_str()), &serde_json::to_string(m).expect("JSON")));
         self.write(|c| {
+            let now: Vec<(String, String, String)> = c.query("SELECT kind, ref, prefix FROM links WHERE service = ? AND NOT (kind = ? AND ref = ?) ORDER BY kind, ref", [service, kind.as_str(), r#ref], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?;
+            let same = now.len() == seen.len() && now.iter().zip(seen).all(|((k, r, p), (sk, sr, sp))| k == sk.as_str() && r == sr && p == sp);
+            if !same {
+                return Err(Error::Refused(Code::Stale, "another link of this service changed meanwhile: try again".into()));
+            }
             // The options go with the credential the link keeps.
             c.execute(
                 "INSERT INTO links (service, kind, ref, prefix, minted, options) VALUES (?, ?, ?, ?, ?, ?) ON CONFLICT (service, kind, ref) DO UPDATE SET prefix = excluded.prefix, options = CASE WHEN links.minted IS NULL THEN excluded.options ELSE links.options END, minted = COALESCE(links.minted, excluded.minted)",
@@ -6850,6 +6875,22 @@ impl Store {
                 Ok(Access { token_hash: Some(token).filter(|t| !t.is_empty()), bypass_hash: r.get(1)?, signed_in: r.get::<_, i64>(2)? != 0, password_hash: r.get(3)?, sso, preflight, callers, webhooks, key_hash: r.get(8)?, untrusted: r.get::<_, i64>(9)? != 0, bypass_issuers })
             })
             .optional()?)
+    }
+
+    /// Where a roll code repo (`owner/name`) is deployed on each push for anyone to reach, in words,
+    /// when it is: a service built from it with an environment (not a preview) that follows a
+    /// branch and lets anyone in (no `access`). roll code's flow guard counts a write to such a
+    /// repo as sending data out, private or not (`code_control::Code::sends_out`).
+    pub fn deploys_publicly(&self, repo: &str) -> Result<Option<String>> {
+        for svc in self.services(None)?.iter().filter(|s| matches!(&s.source, crate::model::Source::Repo { repo: r, .. } if r.eq_ignore_ascii_case(repo))) {
+            for e in self.environments(&svc.id)? {
+                let Some(branch) = e.branch.as_deref().filter(|_| !e.ephemeral) else { continue };
+                if self.access(&svc.id, &e.name)?.is_none() {
+                    return Ok(Some(format!("roll apps deploys for anyone to reach on each push to {branch} (service {}, {})", svc.name, e.name)));
+                }
+            }
+        }
+        Ok(None)
     }
 
     /// A FIPS build's move of an environment's password to its new hash (`roll_crypto::password`):

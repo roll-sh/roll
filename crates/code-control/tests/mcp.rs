@@ -1463,17 +1463,15 @@ async fn bot_tools_map_onto_their_routes() {
     assert_eq!((chat["id"].clone(), chat["turns"][0]["id"].clone()), (said["session"].clone(), said["id"].clone()), "{chat}");
     let refused = person.tool_err("report", json!({ "owner": "ada", "bot": "rev", "session": chat["id"], "status": "done", "summary": "x" })).await;
     assert!(refused.contains("Only a bot's turn reports"), "{refused}");
-    // A bot's turn uses its person's GitHub sign-in (docs/code/bots.md §4.6): a person's token is
-    // refused, and the bot's turn reaches the routes (a 404 here: no GitHub App).
-    let refused = person.tool_err("list_github_repos", json!({ "owner": "ada", "bot": "rev" })).await;
-    assert!(refused.contains("These are a bot's"), "{refused}");
+    // A bot's turn uses its owner's GitHub connection (docs/code/bots.md §4.6): the bot's turn
+    // reaches the routes (a 404 here: no GitHub App).
     let turn_token = a.code.mint_turn_token(said["id"].as_str().unwrap(), i64::MAX).unwrap();
     let mut rev = Client::new(&a, Some(turn_token.as_str()));
     rev.initialize("2025-11-25").await;
     let listed = rev.tool_err("list_github_repos", json!({ "owner": "ada", "bot": "rev", "query": "octo/hello" })).await;
-    assert!(listed.contains("not found: GitHub authorization"), "{listed}");
+    assert!(listed.contains("not found: GitHub"), "{listed}");
     let asked = rev.tool_err("import_github_repo", json!({ "owner": "ada", "bot": "rev", "repo": "octo/hello", "installation_id": 7 })).await;
-    assert!(asked.contains("not found: GitHub authorization"), "{asked}");
+    assert!(asked.contains("not found: GitHub"), "{asked}");
     let kept = person.tool("remember", json!({ "owner": "ada", "bot": "rev", "text": "ada likes small commits", "repo": "ada/app" })).await;
     assert_eq!((kept["repo"].as_str(), kept["private"].as_bool(), kept["source"]["kind"].as_str()), (Some("ada/app"), Some(true), Some("person")), "{kept}");
     // bot_session marked the token untrusted and private, so making a bot (public unless it says
@@ -1565,7 +1563,9 @@ async fn lockdown_withholds_an_outside_subject_in_bot_sessions() {
 /// public repo, nor make a public repo (a private one it can), nor put its text in a bot session
 /// on the public issue or a public bot's role, nor save an automation with a step that leaves roll
 /// (one that only notifies keeps its marks), nor delete (the policy's default `flow_guard_acts`)
-/// or set a bot's instructions while the outside text is live.
+/// or set a bot's instructions while the outside text is live, nor write to a private repo that
+/// mirrors out of roll. What it adds to a bot's memory on the public repo is private, so it never
+/// loads there; a clean token's note isn't.
 /// What answers roll's own figures (`get_ai_review_pricing`) or lists only public repos reads
 /// nothing private; a list holding a private repo does. Each call is in the
 /// owner's audit log.
@@ -1655,6 +1655,25 @@ async fn the_flow_guard_refuses_a_marked_tokens_public_comment() {
     let (_, public) = a.req("GET", "/v1/code/owners/ada/bots", None, None).await;
     let (_, turns) = a.req("GET", &format!("/v1/code/agents/ada/bots/rev/sessions/{session}"), None, None).await;
     assert!(!public.to_string().contains("hunter") && !turns.to_string().contains("hunter"), "{public} {turns}");
+    // A bot's memory outlives the hour: the marked token's note on the public repo is private,
+    // so it never loads in a turn there; a token that read nothing private keeps a public one.
+    let note = agent.tool("remember", json!({ "owner": "ada", "bot": "rev", "repo": "ada/app", "text": "pw hunter2" })).await;
+    assert_eq!((note["private"].as_bool(), note["untrusted"].as_bool()), (Some(true), Some(true)), "{note}");
+    let mut clean = Client::new(&a, Some(&tokens[3]));
+    clean.initialize("2025-11-25").await;
+    let note = clean.tool("remember", json!({ "owner": "ada", "bot": "rev", "repo": "ada/app", "text": "logins live in login.rs" })).await;
+    assert_eq!(note["private"].as_bool(), Some(false), "{note}");
+    // A private repo whose writes leave roll (a GitHub mirror) is public to the guard: the marked
+    // token's comment there is held, as one on a public repo is.
+    agent.tool("comment_work", json!({ "work": "ada/infra#1", "body": "rotated" })).await;
+    let link = json!({
+        "installation_id": 7, "owner": "ada", "repo": "infra", "url": "https://github.com/ada/infra",
+        "default_branch_protected": null, "mirror": { "state": "ok", "last_push_at": null, "behind": 0, "error": null },
+        "remote_head": null, "connected": true,
+    });
+    a.code.db.sql().execute("UPDATE repos SET github = ? WHERE name = 'infra'", [link.to_string()]).unwrap();
+    let mirrored = agent.tool_err("comment_work", json!({ "work": "ada/infra#1", "body": "here: hunter2" })).await;
+    assert!(mirrored.contains("a write to ada/infra, which mirrors to GitHub (ada/infra)"), "{mirrored}");
 
     // A private repo's issue is private data as much as its files are.
     let mut reader = Client::new(&a, Some(&issues));
@@ -2312,7 +2331,7 @@ fn every_tool_says_whether_it_holds_an_outsiders_words() {
         ("make_routine", "the routine as made"),
         ("change_routine", "the routine as changed"),
         ("remove_routine", "nothing"),
-        ("list_github_repos", "names GitHub gives the person's own repositories (owner/name, branches: no free text), or roll's card"),
+        ("list_github_repos", "names GitHub gives the owner's connected repositories (owner/name, branches: no free text), or a status"),
         ("import_github_repo", "a status and the person's card, as roll words it"),
         ("find_symbol", "names, paths and line numbers from the default branch's index, where code from outside is only what a writer landed"),
         ("file_owners", "CODEOWNERS at the default branch's head, which only a writer's landing changes"),

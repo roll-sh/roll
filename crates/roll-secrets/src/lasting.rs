@@ -435,32 +435,37 @@ impl Secrets {
 }
 
 impl Secrets {
-    /// Whether `env`, a trusted ephemeral environment, reads an environment that asks for approved
-    /// reveals by something nothing holds now. Its base is held by its `base` record
-    /// (`crate::gated_links`, made with it under a lasting approval) or, for roll previews' own (its
-    /// `preview` label), by a rule's record here ([`PreviewRead`]) whose saver may still reveal
+    /// Why `env`, a trusted ephemeral environment, reads an environment that asks for approved
+    /// reveals by something nothing holds now, if it does (names only). Its base is held by its
+    /// `base` record (`crate::gated_links`, made with it under a lasting approval) or, for roll
+    /// previews' own (its `preview` label, while it has the slug previews gave it, the label's
+    /// value, and an expiry), by a rule's record here ([`PreviewRead`]) whose saver may still reveal
     /// there. A reference in its own values is held by its recorded link, or by a rule's record. In
     /// roll previews' own, a link previews wrote (the rules' `roll://`) counts only through its
     /// rule: turning a rule off drops the preview at once. One that isn't held reads as an untrusted
     /// one ([`Secrets::caller_for`]): a preview roll apps wakes from its kept template is never
-    /// ensured again, so this is asked at every read, never cached. Any other environment: false.
-    pub(crate) fn ephemeral_unheld(&self, env: &envs::EnvRow) -> Result<bool> {
+    /// ensured again, so this is asked at every read, never cached. `dek` (the project's data key)
+    /// is needed only for its own values from before references were kept, which without it hold
+    /// nothing. Any other environment: `None`. One read.
+    pub(crate) fn ephemeral_unheld(&self, env: &envs::EnvRow, dek: Option<&crate::crypto::Dek>) -> Result<Option<String>> {
         if env.kind != envs::Kind::Ephemeral || !env.trusted {
-            return Ok(false);
+            return Ok(None);
         }
-        let previews = env.labels.contains_key(envs::PREVIEW_LABEL);
+        let previews = env.labels.get(envs::PREVIEW_LABEL) == Some(&env.slug) && env.expires_at.is_some();
         let project = env.project_id.as_str();
-        let dek = self.project(project)?;
-        // What only a rule can hold (slug, id, folder, key), or `None`: something nothing holds.
+        let untrusted = |why: String| format!("{why}; until then {} reads as an untrusted ephemeral environment", env.slug);
+        // What only a rule can hold (slug, id, folder, key), and the rules kept; or why nothing
+        // holds something.
         type Read = (String, String, String, Option<String>);
-        let reads: Option<Vec<Read>> = self.db.read(|c| {
+        type Kept = Vec<(String, String, String)>;
+        let reads: std::result::Result<(Vec<Read>, Kept), String> = self.db.read(|c| {
             let gated: Vec<(String, String)> = c.query(
                 "SELECT slug, id FROM environments WHERE project_id = ? AND forgotten_at IS NULL AND protected = 1 AND COALESCE(reveal_approval, 0) = 1",
                 [project],
                 |r| Ok((r.get(0)?, r.get(1)?)),
             )?;
             if gated.is_empty() {
-                return Ok::<_, Error>(Some(Vec::new()));
+                return Ok::<_, Error>(Ok((Vec::new(), Vec::new())));
             }
             let mut reads: Vec<Read> = Vec::new();
             let base = gated.iter().find(|(_, id)| env.base_id.as_ref() == Some(id));
@@ -468,13 +473,18 @@ impl Secrets {
                 let record = crate::gated_links::Link { from_env: env.id.clone(), from_path: String::new(), from_key: String::new(), to_env: id.clone(), to_path: "/".into(), to_key: String::new() };
                 if !crate::gated_links::recorded(c, &record)? {
                     if !previews {
-                        return Ok(None);
+                        return Ok(Err(record.unrecorded(&env.slug, slug)));
                     }
                     reads.push((slug.clone(), id.clone(), "/".to_string(), None));
                 }
             }
             for row in crate::read::own_references(c, &env.id)? {
-                for display in row.references(&dek, project) {
+                let displays = match (&row.refs, dek) {
+                    (Some(r), _) => r.clone(),
+                    (None, Some(dek)) => row.references(dek, project),
+                    (None, None) => return Ok(Err(untrusted(format!("{} in {} is from before references were kept, and the project's data key isn't open to read what it references", row.key, env.slug)))),
+                };
+                for display in displays {
                     let Some(r) = crate::refs::refs(&format!("${{{display}}}")).into_iter().next() else { continue };
                     let Some(target) = r.env.as_deref() else { continue };
                     // Its base, held, covers every key of it.
@@ -486,28 +496,30 @@ impl Secrets {
                     match crate::gated_links::made_by(c, &link)? {
                         Some(by) if !(previews && crate::envs::by_roll_previews(&by)) => {}
                         _ if previews => reads.push((slug.clone(), id.clone(), r.path.clone(), Some(r.key.clone()))),
-                        _ => return Ok(None),
+                        _ => return Ok(Err(untrusted(link.unrecorded(&env.slug, slug)))),
                     }
                 }
             }
-            Ok(Some(reads))
+            let kept: Kept = if reads.is_empty() { Vec::new() } else { c.query("SELECT env_id, lasting, made_by FROM preview_reads WHERE project_id = ?", [project], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))? };
+            Ok(Ok((reads, kept)))
         })?;
-        let Some(reads) = reads else { return Ok(true) };
-        if reads.is_empty() {
-            return Ok(false);
-        }
-        let kept: Vec<(String, String, String)> = self.db.read(|c| c.query("SELECT env_id, lasting, made_by FROM preview_reads WHERE project_id = ?", [project], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?))))?;
+        let (reads, kept) = match reads {
+            Ok(r) => r,
+            Err(why) => return Ok(Some(why)),
+        };
         for (slug, id, path, key) in &reads {
             let keys = key.clone().map(|k| vec![k]);
             let held = kept.iter().filter(|(env, ..)| env == id).find_map(|(_, lasting, by)| {
                 serde_json::from_str::<Lasting>(lasting).ok().filter(|l| l.paths.len() == 1 && l.paths[0] == *path && l.keys == keys).map(|_| by)
             });
+            let what = format!("{slug}:{path}{}", key.as_deref().map(|k| format!(" {k}")).unwrap_or_default());
             match held {
                 Some(by) if self.registration_reaches(by, &[(Action::Reveal, Scope::at(project, slug, path))])? => {}
-                _ => return Ok(true),
+                Some(by) => return Ok(Some(untrusted(format!("{by}, who saved roll previews' rule that reads {what}, may no longer reveal there")))),
+                None => return Ok(Some(untrusted(format!("{} is roll previews' own, and no rule of previews' kept here reads {what} ({slug} asks for approved reveals)", env.slug)))),
             }
         }
-        Ok(false)
+        Ok(None)
     }
 }
 

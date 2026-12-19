@@ -8,10 +8,11 @@
 //!   `roll-code-sig-v1\n{node}\n{ts}\n{METHOD}\n{path_and_query}\n{hop}\n{client}`, where `hop`
 //!   and `client` are the values of `x-roll-code-hop` and `x-roll-code-client` (empty when
 //!   absent), followed by `\n{decided}` when `x-roll-code-decided` is set, `\nacting\n{grant}`
-//!   when `x-roll-code-acting` is and `\nmark\n{mark}` when `x-roll-code-mark` is. Signing those
-//!   means a forwarded request's hop count, client address, access decision, the grant roll acts
-//!   for and roll's own caller's mark can't be altered or added in transit (and a request without
-//!   them signs as it always has).
+//!   when `x-roll-code-acting` is, `\nmark\n{mark}` when `x-roll-code-mark` is and `\nmcp\n{via}`
+//!   when `x-roll-code-mcp` is. Signing those means a forwarded request's hop count, client
+//!   address, access decision, the grant roll acts for, roll's own caller's mark and whether it
+//!   came through roll's MCP server can't be altered, added or dropped in transit (and a request
+//!   without them signs as it always has).
 //!
 //! The receiver recomputes the MAC and compares it in constant time, and refuses timestamps
 //! more than [`MAX_SKEW`] away from its own clock, so node clocks must agree to within a minute
@@ -40,12 +41,16 @@ pub const ACTING_HEADER: &str = "x-roll-code-acting";
 /// roll's MCP gateway calling roll apps, `apps_control::mcp_env::MARK`): the owner's product
 /// decides what it stands for there.
 pub const MARK_HEADER: &str = "x-roll-code-mark";
+/// The request came through roll's MCP server on the first node (`roll_auth::mcp::hop_mark`:
+/// `agent` for a call the gate decided as an agent's, `mcp` for any other): the owner marks it so
+/// again (`roll_auth::mcp::from_hop`) before anything decides.
+pub const MCP_HEADER: &str = "x-roll-code-mcp";
 /// Set on a 503 that means "this node can't serve that key right now; route again", as opposed
 /// to a 503 from the application. Forwarders retry on it.
 pub const UNAVAILABLE_HEADER: &str = "x-roll-code-unavailable";
 
 /// Every header this crate owns. A request carrying any of them must be signed.
-pub const HEADERS: [&str; 8] = [NODE_HEADER, TS_HEADER, SIG_HEADER, HOP_HEADER, CLIENT_HEADER, DECIDED_HEADER, ACTING_HEADER, MARK_HEADER];
+pub const HEADERS: [&str; 9] = [NODE_HEADER, TS_HEADER, SIG_HEADER, HOP_HEADER, CLIENT_HEADER, DECIDED_HEADER, ACTING_HEADER, MARK_HEADER, MCP_HEADER];
 
 /// The largest difference between the sender's and the receiver's clocks that's accepted.
 pub const MAX_SKEW: Duration = Duration::from_secs(60);
@@ -63,17 +68,19 @@ pub enum VerifyError {
 }
 
 /// What a forward carries past the first node, signed: the client's address, the grant whose
-/// access decision was made there, the grant roll acts for, and roll's own caller's mark.
+/// access decision was made there, the grant roll acts for, roll's own caller's mark, and whether
+/// it came through roll's MCP server.
 #[derive(Clone, Debug, Default)]
 pub(crate) struct Carried<'a> {
     pub client: Option<&'a str>,
     pub decided: Option<&'a str>,
     pub acting: Option<&'a str>,
     pub mark: Option<&'a str>,
+    pub mcp: Option<&'a str>,
 }
 
 #[allow(clippy::too_many_arguments)]
-fn mac(secret: &[u8], node: &str, ts: i64, method: &Method, path_and_query: &str, hop: &str, client: &str, decided: &str, acting: &str, mark: &str) -> Hmac<Sha256> {
+fn mac(secret: &[u8], node: &str, ts: i64, method: &Method, path_and_query: &str, hop: &str, client: &str, decided: &str, acting: &str, mark: &str, mcp: &str) -> Hmac<Sha256> {
     let mut m = <Hmac<Sha256> as Mac>::new_from_slice(secret).expect("HMAC takes keys of any length");
     for (i, part) in ["roll-code-sig-v1", node, &ts.to_string(), method.as_str(), path_and_query, hop, client].iter().enumerate() {
         if i > 0 {
@@ -94,6 +101,10 @@ fn mac(secret: &[u8], node: &str, ts: i64, method: &Method, path_and_query: &str
         m.update(b"\nmark\n");
         m.update(mark.as_bytes());
     }
+    if !mcp.is_empty() {
+        m.update(b"\nmcp\n");
+        m.update(mcp.as_bytes());
+    }
     m
 }
 
@@ -104,9 +115,9 @@ pub(crate) fn sign(secret: &[u8], node: &str, method: &Method, path_and_query: &
     let hop_s = hop.map(|h| h.to_string()).unwrap_or_default();
     // A value that isn't a valid header value is dropped rather than sent mangled.
     let valid = |v: Option<&'_ str>| v.filter(|c| !c.contains('\n') && HeaderValue::from_str(c).is_ok()).unwrap_or("").to_string();
-    let (client, decided, acting, mark) = (valid(carried.client), valid(carried.decided), valid(carried.acting), valid(carried.mark));
-    let (client, decided, acting, mark) = (client.as_str(), decided.as_str(), acting.as_str(), mark.as_str());
-    let sig = mac(secret, node, ts, method, path_and_query, &hop_s, client, decided, acting, mark).finalize().into_bytes();
+    let (client, decided, acting, mark, mcp) = (valid(carried.client), valid(carried.decided), valid(carried.acting), valid(carried.mark), valid(carried.mcp));
+    let (client, decided, acting, mark, mcp) = (client.as_str(), decided.as_str(), acting.as_str(), mark.as_str(), mcp.as_str());
+    let sig = mac(secret, node, ts, method, path_and_query, &hop_s, client, decided, acting, mark, mcp).finalize().into_bytes();
     let mut h = HeaderMap::new();
     h.insert(NODE_HEADER, HeaderValue::from_str(node).expect("node ids are validated header values"));
     h.insert(TS_HEADER, HeaderValue::from(ts));
@@ -125,6 +136,9 @@ pub(crate) fn sign(secret: &[u8], node: &str, method: &Method, path_and_query: &
     }
     if !mark.is_empty() {
         h.insert(MARK_HEADER, HeaderValue::from_str(mark).expect("checked above"));
+    }
+    if !mcp.is_empty() {
+        h.insert(MCP_HEADER, HeaderValue::from_str(mcp).expect("checked above"));
     }
     h
 }
@@ -148,13 +162,14 @@ pub(crate) fn verify(secret: &[u8], headers: &HeaderMap, method: &Method, path_a
     let decided = one(headers, DECIDED_HEADER)?.unwrap_or("");
     let acting = one(headers, ACTING_HEADER)?.unwrap_or("");
     let mark = one(headers, MARK_HEADER)?.unwrap_or("");
+    let mcp = one(headers, MCP_HEADER)?.unwrap_or("");
     let ts: i64 = ts.parse().map_err(|_| VerifyError::Malformed(TS_HEADER))?;
     if !hop.is_empty() && hop.parse::<u8>().is_err() {
         return Err(VerifyError::Malformed(HOP_HEADER));
     }
     let sig = hex::decode(sig).map_err(|_| VerifyError::Malformed(SIG_HEADER))?;
     // Check the MAC before the clock, so a forged request learns nothing about our clock.
-    mac(secret, node, ts, method, path_and_query, hop, client, decided, acting, mark).verify_slice(&sig).map_err(|_| VerifyError::BadSignature)?;
+    mac(secret, node, ts, method, path_and_query, hop, client, decided, acting, mark, mcp).verify_slice(&sig).map_err(|_| VerifyError::BadSignature)?;
     let off = code_sql::now_ms().saturating_sub(ts);
     if off.unsigned_abs() > MAX_SKEW.as_millis() as u64 {
         return Err(VerifyError::Stale(off));
@@ -169,12 +184,12 @@ mod tests {
     #[test]
     fn round_trip_and_tampering() {
         let s = b"0123456789abcdef0123456789abcdef";
-        let h = sign(s, "n1", &Method::POST, "/a?b=c", Some(1), Carried { client: Some("10.0.0.1"), decided: Some("grt_a"), acting: Some("grt_a"), mark: Some("m") });
+        let h = sign(s, "n1", &Method::POST, "/a?b=c", Some(1), Carried { client: Some("10.0.0.1"), decided: Some("grt_a"), acting: Some("grt_a"), mark: Some("m"), mcp: Some("agent") });
         assert_eq!(verify(s, &h, &Method::POST, "/a?b=c").unwrap(), "n1");
         assert_eq!(verify(s, &h, &Method::GET, "/a?b=c"), Err(VerifyError::BadSignature));
         assert_eq!(verify(s, &h, &Method::POST, "/a?b=d"), Err(VerifyError::BadSignature));
         assert_eq!(verify(b"another secret, same length.....", &h, &Method::POST, "/a?b=c"), Err(VerifyError::BadSignature));
-        for (name, value) in [(HOP_HEADER, "2"), (CLIENT_HEADER, "10.0.0.2"), (DECIDED_HEADER, "grt_b"), (ACTING_HEADER, "grt_b"), (MARK_HEADER, "n"), (NODE_HEADER, "n2"), (TS_HEADER, "1")] {
+        for (name, value) in [(HOP_HEADER, "2"), (CLIENT_HEADER, "10.0.0.2"), (DECIDED_HEADER, "grt_b"), (ACTING_HEADER, "grt_b"), (MARK_HEADER, "n"), (MCP_HEADER, "mcp"), (NODE_HEADER, "n2"), (TS_HEADER, "1")] {
             let mut t = h.clone();
             t.insert(name, HeaderValue::from_static(value));
             assert!(verify(s, &t, &Method::POST, "/a?b=c").is_err(), "{name}");
@@ -209,6 +224,20 @@ mod tests {
         let v = t.remove(ACTING_HEADER).unwrap();
         t.insert(MARK_HEADER, v);
         assert_eq!(verify(s, &t, &Method::GET, "/p"), Err(VerifyError::BadSignature));
+        // Through roll's MCP server: the mark can't be added to a hop, dropped from one, or passed
+        // off as roll's own caller's mark.
+        let mut t = decided.clone();
+        t.insert(MCP_HEADER, HeaderValue::from_static("mcp"));
+        assert_eq!(verify(s, &t, &Method::GET, "/p"), Err(VerifyError::BadSignature));
+        let via = sign(s, "n1", &Method::GET, "/p", Some(1), Carried { mcp: Some("mcp"), ..Carried::default() });
+        assert!(verify(s, &via, &Method::GET, "/p").is_ok());
+        let mut t = via.clone();
+        t.remove(MCP_HEADER);
+        assert_eq!(verify(s, &t, &Method::GET, "/p"), Err(VerifyError::BadSignature));
+        let mut t = via.clone();
+        let v = t.remove(MCP_HEADER).unwrap();
+        t.insert(MARK_HEADER, v);
+        assert_eq!(verify(s, &t, &Method::GET, "/p"), Err(VerifyError::BadSignature));
     }
 
     #[test]
@@ -216,7 +245,7 @@ mod tests {
         let s = b"0123456789abcdef0123456789abcdef";
         for off in [-61_000i64, 61_000] {
             let ts = code_sql::now_ms() + off;
-            let sig = mac(s, "n1", ts, &Method::GET, "/p", "", "", "", "", "").finalize().into_bytes();
+            let sig = mac(s, "n1", ts, &Method::GET, "/p", "", "", "", "", "", "").finalize().into_bytes();
             let mut h = HeaderMap::new();
             h.insert(NODE_HEADER, HeaderValue::from_static("n1"));
             h.insert(TS_HEADER, HeaderValue::from(ts));

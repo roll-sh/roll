@@ -100,6 +100,10 @@ pub fn router(control: Arc<Control>) -> Router {
         .route("/v1/search/clusters/{id}/alerts/{rule}/test", post(test_alert))
         .route("/v1/search/clusters/{id}/alerts/{rule}/deliveries", get(alert_deliveries))
         .route("/v1/search/clusters/{id}/connectors/roll-stream", post(link_stream))
+        .route("/v1/search/clusters/{id}/connectors/roll-postgres", get(postgres_links).post(link_postgres))
+        .route("/v1/search/clusters/{id}/connectors/roll-postgres/{connector}", get(postgres_link).delete(delete_postgres_link))
+        .route("/v1/search/clusters/{id}/connectors/roll-postgres/{connector}/pause", post(pause_postgres_link))
+        .route("/v1/search/clusters/{id}/connectors/roll-postgres/{connector}/resume", post(resume_postgres_link))
         .route("/v1/search/clusters/{id}/export", get(export).put(set_export).delete(delete_export))
         .route("/v1/search/clusters/{id}/export/test", post(test_export))
         .route("/v1/search/clusters/{id}/export/streams/{stream}/skip", post(skip_export))
@@ -1912,6 +1916,39 @@ async fn link_stream(State(c): State<AppState>, caller: Caller, Path(id): Path<S
         _ => None,
     };
     Ok((StatusCode::CREATED, Json(c.link_stream(&id, crate::streams::Linker { maker, acting }, b).await?)))
+}
+
+/// Links a roll Postgres table or query to a new `roll_postgres` connector (`crate::roll_postgres`):
+/// `write` on the cluster and `reveal` on the database at the gate, the maker kept and asked again
+/// on every sync.
+async fn link_postgres(State(c): State<AppState>, caller: Caller, Path(id): Path<String>, ext: Extensions, Json(b): Json<crate::roll_postgres::NewLink>) -> Result<(StatusCode, Json<Value>), ControlError> {
+    let person = caller.user().or_else(|| ext.get::<roll_auth::SignedIn>().map(|s| s.user.as_str()));
+    let maker = match (person, ext.get::<roll_auth::Grant>()) {
+        (Some(u), _) => u.to_string(),
+        (None, Some(g)) => format!("{}{}", crate::alerts::OPERATOR_TOKEN, g.id),
+        (None, None) => crate::remotes::OPERATOR.to_string(),
+    };
+    Ok((StatusCode::CREATED, Json(c.link_postgres(&id, crate::roll_postgres::Linker { maker }, b).await?)))
+}
+
+async fn postgres_links(State(c): State<AppState>, Path(id): Path<String>) -> ApiResult<Value> {
+    Ok(Json(c.postgres_links(&id).await?))
+}
+
+async fn postgres_link(State(c): State<AppState>, Path((id, connector)): Path<(String, String)>) -> ApiResult<Value> {
+    Ok(Json(c.postgres_link(&id, &connector).await?))
+}
+
+async fn pause_postgres_link(State(c): State<AppState>, Path((id, connector)): Path<(String, String)>) -> ApiResult<Value> {
+    Ok(Json(c.pause_postgres_link(&id, &connector, true).await?))
+}
+
+async fn resume_postgres_link(State(c): State<AppState>, Path((id, connector)): Path<(String, String)>) -> ApiResult<Value> {
+    Ok(Json(c.pause_postgres_link(&id, &connector, false).await?))
+}
+
+async fn delete_postgres_link(State(c): State<AppState>, Path((id, connector)): Path<(String, String)>) -> ApiResult<Value> {
+    Ok(Json(c.delete_postgres_link(&id, &connector).await?))
 }
 
 /// Which export target a call is about (`crate::exports`; `default` when none is named). Any

@@ -20,6 +20,7 @@ pub mod crawler;
 pub mod extract;
 pub mod json_scan;
 pub mod postgres;
+pub mod roll_postgres;
 pub mod rules;
 pub mod s3;
 pub mod stream;
@@ -878,6 +879,7 @@ async fn sync(cluster: &Arc<Cluster>, job_id: &str, cid: &str, principal: Option
     let result = match service.as_str() {
         "postgresql" => postgres::sync(&values, &mut sink, full, &cursor, &egress).await,
         stream::SERVICE => stream::sync(cluster, cid, &values, &mut sink, &cursor).await,
+        roll_postgres::SERVICE => roll_postgres::sync(cluster, cid, &values, &mut sink, full, &cursor).await,
         crawler::SERVICE => crawler::sync(cid, &values, &mut sink, full, &cursor, advanced.as_ref(), &egress).await,
         _ => s3::sync(&values, &mut sink, full, &cursor, advanced.as_ref(), &egress).await,
     };

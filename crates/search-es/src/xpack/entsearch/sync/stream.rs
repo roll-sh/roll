@@ -182,8 +182,9 @@ pub fn remember_link(st: &mut crate::meta::ClusterState, id: &str, header: Optio
 
 /// Drops connector `id`'s link: it reads nothing until roll's API links it again.
 pub fn forget_link(st: &mut crate::meta::ClusterState, id: &str, now_ms: i64) -> crate::error::EsResult<()> {
+    // A roll Postgres link is the same kind of grant the cluster's owner didn't give.
     if let Some(Value::Obj(mut rec)) = st.metadata.xpack.get(super::RECORDS, id).cloned()
-        && rec.shift_remove(LINK).is_some()
+        && (rec.shift_remove(LINK).is_some() | rec.shift_remove(super::roll_postgres::LINK).is_some())
     {
         crate::xpack::store::put(st, super::RECORDS, id, Value::Obj(rec), now_ms)?;
     }
@@ -192,7 +193,7 @@ pub fn forget_link(st: &mut crate::meta::ClusterState, id: &str, now_ms: i64) ->
 
 /// Drops every connector's link (a branch's copy of its parent's: `crate::branch::mark_inherited`).
 pub fn forget_links(st: &mut crate::meta::ClusterState, now_ms: i64) -> crate::error::EsResult<()> {
-    let linked: Vec<String> = st.metadata.xpack.iter(super::RECORDS).filter(|(_, r)| r.get(LINK).is_some()).map(|(k, _)| k.clone()).collect();
+    let linked: Vec<String> = st.metadata.xpack.iter(super::RECORDS).filter(|(_, r)| r.get(LINK).is_some() || r.get(super::roll_postgres::LINK).is_some()).map(|(k, _)| k.clone()).collect();
     for id in linked {
         forget_link(st, &id, now_ms)?;
     }

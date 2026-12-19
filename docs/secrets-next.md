@@ -4,6 +4,25 @@ The ranked work list and the log of roll secrets' review rounds. It's internal: 
 
 ## Next
 
+**State, 2026-12-19 04:00 CET.** The ninetieth review is done (#3009 and #3010, read together), and every finding from it is fixed on main. Since #3011:
+- #3017 (SECURITY, the 90th's H1): every trusted ephemeral environment is checked at every read, not only roll previews' labelled ones, and the `preview` label is roll previews' alone (anyone else setting, changing or removing it gets 403). A trusted ephemeral environment on a base that asks for approved reveals is lasting access (kind `base`): creating one needs a lasting approval for exactly that base, never a look, and it's listed for approvers with "Delete environment". Those already there are recorded as made before.
+  - Medium: references in rows from before `refs` was stored are recorded too (opened with the project's key, only the references kept), so they keep resolving. A writer's own approved reference no longer drops a preview to untrusted.
+  - Low:
+    - Deleting a folder matches subfolders exactly, not by `LIKE`.
+    - A recovered environment keeps its references.
+    - Digests leave out unrecorded links.
+    - A second migration catches links old nodes wrote while #3010 deployed.
+    - The waiting-read cap groups IPv6 by /56.
+- Open, roll MCP's: `fix/mcp-mark-fleet-hop`, as below.
+
+Ranked next:
+1. Multi-region phase 3 (the deny ledger) and a second region on roll.sh: **waiting on the operator's answers to multi-region.md §7.**
+2. The ninety-first review (cold, read only): #3017, the every-read check's cost on trusted environments, and what's left by design (a change request a person-less token applies; links made while the protection was off).
+3. Read-your-writes for writes outside secrets' router (a new project token from roll-access, other products' in-process writes) and the dashboard (S).
+4. Bound `roll://` references on the lasting-access list: the products that bind them report their bindings' makers (M).
+5. EST through a trusted TLS-terminating proxy, then SCEP and CMP for Intune and Jamf fleets (L).
+6. Serving reads through a home outage (L, after phase 3).
+
 **State, 2026-12-19 00:20 CET.** The eighty-ninth review is done (#2984 onward, cold, with previews' trust traced end to end). Every finding roll secrets owns is fixed on main; roll MCP's fleet hop is still theirs to land. Since #2999:
 - #3010 (SECURITY, the 89th's H1, pre-existing): a value's reference into an environment that asks for approved reveals (`${production.DB_URL}` written in staging), or a folder importing one of its folders, is lasting access (kinds `value-reference` and `import`). A person's new one needs a lasting approval for exactly that link, never a look, and is recorded in the write that makes it (`gated_links`). The resolver hands a value through such a link only while it's recorded, to every reader: people, runtimes, tokens, identities and the operator. Links already there when the protection is turned on, or on deploy for environments that already ask, are recorded as made before. Approvers see them on the lasting-access list.
 - #3009, the 89th's other findings:

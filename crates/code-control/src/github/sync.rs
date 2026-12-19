@@ -262,7 +262,7 @@ fn repos_for(code: &Code, full_name: &str) -> Result<Vec<(RepoRow, Link)>> {
         .collect())
 }
 
-fn set_connected(code: &Arc<Code>, filter: impl Fn(&Link) -> bool, connected: bool, why: &str) -> Result<()> {
+pub(crate) fn set_connected(code: &Arc<Code>, filter: impl Fn(&Link) -> bool, connected: bool, why: &str) -> Result<()> {
     for r in linked_repos(code)? {
         let Some(l) = link_of(&r) else { continue };
         if !filter(&l) || l.connected == connected {
@@ -346,7 +346,10 @@ fn handle_app(code: &Arc<Code>, event: Event) -> Result<()> {
         Event::Installation { action, installation, .. } => {
             let id = installation.id;
             match action {
-                InstallationAction::Deleted => set_connected(code, |l| l.installation_id == id, false, "the GitHub App was uninstalled"),
+                InstallationAction::Deleted => {
+                    super::bindings::uninstalled(code, id)?;
+                    set_connected(code, |l| l.installation_id == id, false, "the GitHub App was uninstalled")
+                }
                 InstallationAction::Suspend => set_connected(code, |l| l.installation_id == id, false, "the GitHub App was suspended"),
                 InstallationAction::Unsuspend | InstallationAction::Created => set_connected(code, |l| l.installation_id == id, true, ""),
                 InstallationAction::NewPermissionsAccepted => Ok(()),

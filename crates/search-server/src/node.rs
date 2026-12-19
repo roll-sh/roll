@@ -208,6 +208,8 @@ pub struct NodeConfig {
     pub secret_refs: Option<search_es::secret_refs::Resolver>,
     /// roll streams, for clusters' `roll_stream` connectors; `None`: they fail.
     pub streams: Option<search_es::xpack::entsearch::sync::stream::Streams>,
+    /// roll Postgres, for clusters' `roll_postgres` connectors; `None`: they fail.
+    pub roll_postgres: Option<search_es::xpack::entsearch::sync::roll_postgres::Postgres>,
     /// Where branches' states were copied from (`search_es::ClusterConfig::lineage`); `None`:
     /// nowhere readable.
     pub lineages: Option<Arc<dyn Lineages>>,
@@ -259,6 +261,7 @@ impl Default for NodeConfig {
             embedder: None,
             secret_refs: None,
             streams: None,
+            roll_postgres: None,
             lineages: None,
         }
     }
@@ -1858,6 +1861,7 @@ impl Node {
         cfg.owner = spec.owner.clone();
         cfg.secret_refs = self.cfg.secret_refs.clone();
         cfg.streams = self.cfg.streams.clone();
+        cfg.roll_postgres = self.cfg.roll_postgres.clone();
         cfg.branch_of = spec.branch_of.clone();
         cfg.parent = spec.parent.clone();
         cfg.lineage = spec.parent.as_deref().and_then(|p| self.cfg.lineages.as_ref().map(|l| l.of(p)));

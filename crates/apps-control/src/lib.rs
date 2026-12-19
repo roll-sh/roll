@@ -5333,6 +5333,15 @@ impl Apps {
     /// [`store::Store::functions_of`], cached as [`Self::project_service`] is (under a name no
     /// service has, [`FUNCTIONS_OF`]): the site's
     /// functions service, for each request to one of its edge paths.
+    /// `id` kept as `site`'s functions service ([`crate::store::Store::keep_functions`]), its edge paths going
+    /// there at once (not after the last answer kept for 30 s).
+    pub(crate) async fn keep_functions(self: &Arc<Self>, site: &str, id: &str) -> Result<()> {
+        let (s2, i) = (site.to_string(), id.to_string());
+        self.db(move |s| s.keep_functions(&s2, &i)).await?;
+        self.service_names.lock().remove(&(site.to_string(), FUNCTIONS_OF.to_string()));
+        Ok(())
+    }
+
     pub(crate) async fn functions_service(self: &Arc<Self>, site: &str) -> Option<String> {
         let key = (site.to_string(), FUNCTIONS_OF.to_string());
         if let Some((at, id)) = self.service_names.lock().get(&key)
@@ -5432,6 +5441,26 @@ impl Apps {
             return Err(Error::Forbidden(format!("{} needs reveal on production as well as deploy: it can choose what runs there, and that runs with every production value", gate.what)));
         }
         self.check_secret_reveal_if_there(service, PRODUCTION, gate.who).await
+    }
+
+    /// Whether a data copy into `env` (or its cutover) writes into production's database, so it
+    /// asks [`Self::check_production_code`] (review 34, finding 1): production's own, and any other
+    /// environment without data of its own (`data: "branch"`) on a service that has a production,
+    /// because its copy's target is the linked resource itself, which production uses. A preview
+    /// (ephemeral) is never a copy's target. The one predicate for it; #2967's `env_protected`
+    /// (members' rules) and this should call one another once both are on main.
+    pub async fn copy_targets_production(self: &Arc<Self>, service: &str, env: &str) -> Result<bool> {
+        if env == PRODUCTION {
+            return Ok(true);
+        }
+        let (sid, e) = (service.to_string(), env.to_string());
+        self.db(move |s| {
+            if s.environment_if(&sid, &e)?.is_some_and(|r| r.ephemeral) {
+                return Ok(false);
+            }
+            Ok(!s.env_data(&sid, &e)? && s.environment_if(&sid, PRODUCTION)?.is_some())
+        })
+        .await
     }
 
     /// [`Self::check_secret_reveal`] where `env` is there already: a deploy that makes it has no
@@ -5958,14 +5987,20 @@ impl Apps {
         let vars = self.link_listed(&svc, kind, r#ref, minted.clone(), handed_over).await.map_err(|e| Error::BadRequest(e.to_string()))?;
         // One name, one link (review 33, finding 5): where two gave it, the later by `kind, ref`
         // would win at a deploy, so a second is refused, naming both.
-        let clash = match self.link_clash(service, kind, r#ref, &prefix, &vars).await {
-            Ok(None) => Ok(()),
-            Ok(Some(why)) => Err(Error::Conflict(why)),
+        // The other links it's checked against, which the write finds unchanged or refuses.
+        let (sid, r) = (service.to_string(), r#ref.to_string());
+        let seen = self.db(move |s| Ok(s.links(&sid)?.into_iter().filter(|(k, rr, _)| !(*k == kind && *rr == r)).collect::<Vec<_>>())).await;
+        let clash = match seen {
+            Ok(seen) => match self.link_clash(service, kind, r#ref, &prefix, &vars).await {
+                Ok(None) => Ok(seen),
+                Ok(Some(why)) => Err(Error::Conflict(why)),
+                Err(e) => Err(e),
+            },
             Err(e) => Err(e),
         };
         let (sid, r, p, m, o) = (service.to_string(), r#ref.to_string(), prefix.clone(), minted.clone(), opts_text.clone());
         let kept = match clash {
-            Ok(()) => self.db(move |s| s.put_link(&sid, kind, &r, &p, m.as_ref(), &o)).await,
+            Ok(seen) => self.db(move |s| s.put_link(&sid, kind, &r, &p, m.as_ref(), &o, &seen)).await,
             Err(e) => Err(e),
         };
         let vars = match kept {

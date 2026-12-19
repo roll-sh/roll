@@ -237,12 +237,20 @@ pub trait Runner: Send + Sync {
     async fn drop_repo(&self, _repo: &str) {}
 }
 
-/// Whether the grant rolld's gate put on a request (and a person's session grant beside it) may
-/// read a repo, as roll-access decides it, the repo's workspace projects resolved: a request that
-/// reads many repos at once (`GET /v1/code/search`) keeps only those before it cuts to a page, so
-/// the gate's filter afterwards never empties a page that had answers.
+/// Which repos the grant rolld's gate put on a request may read, as the gate's filter of a list's
+/// items decides it (roll-access: the grant's rules and the policy's guardrails, the repo's
+/// workspace projects resolved): a request that reads many repos at once (`GET /v1/code/search`)
+/// keeps only those before it cuts to a page, so the gate's filter afterwards never empties a page
+/// that had answers. roll code isn't a member product, so a person's token is never held within
+/// their session here: its rules decide, and roll code asks the person (the caller) itself.
+/// A request's per-repo read check ([`GrantReach::reader`]), asked by a repo's full name.
+pub type RepoCheck = Box<dyn Fn(&str) -> bool + Send + Sync>;
+
 pub trait GrantReach: Send + Sync {
-    fn reads(&self, ext: &axum::http::Extensions, repo: &str) -> bool;
+    /// The request's decision, made once (the policy read once), asked per repo by its full name.
+    /// `None`: the request has no grant (the operator, a person's session), so every repo the
+    /// caller reaches counts.
+    fn reader(&self, ext: &axum::http::Extensions) -> Option<RepoCheck>;
 }
 
 /// The deployment's MCP policy (docs/permissions.md, "MCP policy"; docs/mcp.md, "Flow guard") as

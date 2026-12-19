@@ -1,0 +1,3349 @@
+{
+  "dialect" : "opensearch",
+  "description" : "OpenSearch Security: the read side as OpenSearch 3.9.0 answers it under dls and fls: term vectors' statistics, a point in time searched by a reader who didn't open it, a get that reads the last refreshed copy, an include list naming an object, and a script, sort, collapse or suggester on a hidden field (the salt is the reference's plugins.security.compliance.salt)",
+  "node_settings" : {
+    "plugins.security.compliance.salt" : "1cB0nyGn!rA12KoN"
+  },
+  "steps" : [
+    {
+      "req" : "PUT /esm-rq-1",
+      "body" : {
+        "settings" : {
+          "index" : {
+            "number_of_shards" : 1,
+            "refresh_interval" : -1
+          }
+        },
+        "mappings" : {
+          "properties" : {
+            "tenant" : {
+              "type" : "keyword"
+            },
+            "docid" : {
+              "type" : "keyword"
+            },
+            "title" : {
+              "type" : "text",
+              "term_vector" : "with_positions_offsets",
+              "fields" : {
+                "kw" : {
+                  "type" : "keyword"
+                }
+              }
+            },
+            "n" : {
+              "type" : "long"
+            },
+            "secret" : {
+              "type" : "keyword"
+            },
+            "name" : {
+              "type" : "keyword"
+            },
+            "addr" : {
+              "properties" : {
+                "city" : {
+                  "type" : "keyword"
+                },
+                "zip" : {
+                  "type" : "keyword"
+                }
+              }
+            },
+            "items" : {
+              "type" : "nested",
+              "properties" : {
+                "name" : {
+                  "type" : "keyword"
+                },
+                "price" : {
+                  "type" : "long"
+                }
+              }
+            },
+            "sugg" : {
+              "type" : "completion"
+            }
+          }
+        }
+      },
+      "status" : 200,
+      "response" : {
+        "acknowledged" : true,
+        "shards_acknowledged" : true,
+        "index" : "esm-rq-1"
+      },
+      "response_headers" : {
+        "content-type" : "application/json; charset=UTF-8"
+      }
+    },
+    {
+      "req" : "PUT /esm-rq-1/_doc/v1?refresh=true",
+      "body" : {
+        "tenant" : "a",
+        "docid" : "v1",
+        "title" : "apple banana",
+        "n" : 1,
+        "secret" : "s1",
+        "name" : "Ann",
+        "addr" : {
+          "city" : "Oslo",
+          "zip" : "0101"
+        },
+        "items" : [
+          {
+            "name" : "i-v1",
+            "price" : 1
+          }
+        ],
+        "sugg" : "Ann"
+      },
+      "status" : 201,
+      "response" : {
+        "_index" : "esm-rq-1",
+        "_id" : "v1",
+        "_version" : 1,
+        "result" : "created",
+        "forced_refresh" : true,
+        "_shards" : {
+          "total" : 2,
+          "successful" : 1,
+          "failed" : 0
+        },
+        "_seq_no" : 0,
+        "_primary_term" : 1
+      },
+      "response_headers" : {
+        "content-type" : "application/json; charset=UTF-8"
+      }
+    },
+    {
+      "req" : "PUT /esm-rq-1/_doc/v2?refresh=true",
+      "body" : {
+        "tenant" : "a",
+        "docid" : "v2",
+        "title" : "apple cherry",
+        "n" : 2,
+        "secret" : "s2",
+        "name" : "Bob",
+        "addr" : {
+          "city" : "Rome",
+          "zip" : "0202"
+        },
+        "items" : [
+          {
+            "name" : "i-v2",
+            "price" : 2
+          }
+        ],
+        "sugg" : "Bob"
+      },
+      "status" : 201,
+      "response" : {
+        "_index" : "esm-rq-1",
+        "_id" : "v2",
+        "_version" : 1,
+        "result" : "created",
+        "forced_refresh" : true,
+        "_shards" : {
+          "total" : 2,
+          "successful" : 1,
+          "failed" : 0
+        },
+        "_seq_no" : 1,
+        "_primary_term" : 1
+      },
+      "response_headers" : {
+        "content-type" : "application/json; charset=UTF-8"
+      }
+    },
+    {
+      "req" : "PUT /esm-rq-1/_doc/h1?refresh=true",
+      "body" : {
+        "tenant" : "b",
+        "docid" : "h1",
+        "title" : "apple zebra",
+        "n" : 7,
+        "secret" : "s3",
+        "name" : "Cy",
+        "addr" : {
+          "city" : "Lima",
+          "zip" : "0303"
+        },
+        "items" : [
+          {
+            "name" : "i-h1",
+            "price" : 7
+          }
+        ],
+        "sugg" : "Cy"
+      },
+      "status" : 201,
+      "response" : {
+        "_index" : "esm-rq-1",
+        "_id" : "h1",
+        "_version" : 1,
+        "result" : "created",
+        "forced_refresh" : true,
+        "_shards" : {
+          "total" : 2,
+          "successful" : 1,
+          "failed" : 0
+        },
+        "_seq_no" : 2,
+        "_primary_term" : 1
+      },
+      "response_headers" : {
+        "content-type" : "application/json; charset=UTF-8"
+      }
+    },
+    {
+      "req" : "PUT /esm-rq-1/_doc/h2?refresh=true",
+      "body" : {
+        "tenant" : "b",
+        "docid" : "h2",
+        "title" : "zebra zebra",
+        "n" : 8,
+        "secret" : "s3",
+        "name" : "Di",
+        "addr" : {
+          "city" : "Lima",
+          "zip" : "0404"
+        },
+        "items" : [
+          {
+            "name" : "i-h2",
+            "price" : 8
+          }
+        ],
+        "sugg" : "Di"
+      },
+      "status" : 201,
+      "response" : {
+        "_index" : "esm-rq-1",
+        "_id" : "h2",
+        "_version" : 1,
+        "result" : "created",
+        "forced_refresh" : true,
+        "_shards" : {
+          "total" : 2,
+          "successful" : 1,
+          "failed" : 0
+        },
+        "_seq_no" : 3,
+        "_primary_term" : 1
+      },
+      "response_headers" : {
+        "content-type" : "application/json; charset=UTF-8"
+      }
+    },
+    {
+      "req" : "PUT /_plugins/_security/api/roles/esm-rq-dr",
+      "body" : {
+        "cluster_permissions" : [
+          "cluster_composite_ops_ro"
+        ],
+        "index_permissions" : [
+          {
+            "index_patterns" : [
+              "esm-rq-*"
+            ],
+            "allowed_actions" : [
+              "read"
+            ],
+            "dls" : "{\"term\":{\"tenant\":\"a\"}}"
+          }
+        ]
+      },
+      "status" : 201,
+      "response" : {
+        "status" : "CREATED",
+        "message" : "'esm-rq-dr' created."
+      },
+      "response_headers" : {
+        "content-type" : "application/json; charset=UTF-8"
+      }
+    },
+    {
+      "req" : "PUT /_plugins/_security/api/internalusers/esm-rq-dr",
+      "body" : {
+        "password" : "Esm-pass-1234!",
+        "opendistro_security_roles" : [
+          "esm-rq-dr"
+        ]
+      },
+      "status" : 201,
+      "response" : {
+        "status" : "CREATED",
+        "message" : "'esm-rq-dr' created."
+      },
+      "response_headers" : {
+        "content-type" : "application/json; charset=UTF-8"
+      }
+    },
+    {
+      "req" : "PUT /_plugins/_security/api/roles/esm-rq-ex",
+      "body" : {
+        "cluster_permissions" : [
+          "cluster_composite_ops_ro"
+        ],
+        "index_permissions" : [
+          {
+            "index_patterns" : [
+              "esm-rq-*"
+            ],
+            "allowed_actions" : [
+              "read"
+            ],
+            "fls" : [
+              "~secret"
+            ]
+          }
+        ]
+      },
+      "status" : 201,
+      "response" : {
+        "status" : "CREATED",
+        "message" : "'esm-rq-ex' created."
+      },
+      "response_headers" : {
+        "content-type" : "application/json; charset=UTF-8"
+      }
+    },
+    {
+      "req" : "PUT /_plugins/_security/api/internalusers/esm-rq-ex",
+      "body" : {
+        "password" : "Esm-pass-1234!",
+        "opendistro_security_roles" : [
+          "esm-rq-ex"
+        ]
+      },
+      "status" : 201,
+      "response" : {
+        "status" : "CREATED",
+        "message" : "'esm-rq-ex' created."
+      },
+      "response_headers" : {
+        "content-type" : "application/json; charset=UTF-8"
+      }
+    },
+    {
+      "req" : "PUT /_plugins/_security/api/roles/esm-rq-ex2",
+      "body" : {
+        "cluster_permissions" : [
+          "cluster_composite_ops_ro"
+        ],
+        "index_permissions" : [
+          {
+            "index_patterns" : [
+              "esm-rq-*"
+            ],
+            "allowed_actions" : [
+              "read"
+            ],
+            "fls" : [
+              "~n",
+              "~sugg",
+              "~title",
+              "~addr"
+            ]
+          }
+        ]
+      },
+      "status" : 201,
+      "response" : {
+        "status" : "CREATED",
+        "message" : "'esm-rq-ex2' created."
+      },
+      "response_headers" : {
+        "content-type" : "application/json; charset=UTF-8"
+      }
+    },
+    {
+      "req" : "PUT /_plugins/_security/api/internalusers/esm-rq-ex2",
+      "body" : {
+        "password" : "Esm-pass-1234!",
+        "opendistro_security_roles" : [
+          "esm-rq-ex2"
+        ]
+      },
+      "status" : 201,
+      "response" : {
+        "status" : "CREATED",
+        "message" : "'esm-rq-ex2' created."
+      },
+      "response_headers" : {
+        "content-type" : "application/json; charset=UTF-8"
+      }
+    },
+    {
+      "req" : "PUT /_plugins/_security/api/roles/esm-rq-inc",
+      "body" : {
+        "cluster_permissions" : [
+          "cluster_composite_ops_ro"
+        ],
+        "index_permissions" : [
+          {
+            "index_patterns" : [
+              "esm-rq-*"
+            ],
+            "allowed_actions" : [
+              "read"
+            ],
+            "fls" : [
+              "name",
+              "addr"
+            ]
+          }
+        ]
+      },
+      "status" : 201,
+      "response" : {
+        "status" : "CREATED",
+        "message" : "'esm-rq-inc' created."
+      },
+      "response_headers" : {
+        "content-type" : "application/json; charset=UTF-8"
+      }
+    },
+    {
+      "req" : "PUT /_plugins/_security/api/internalusers/esm-rq-inc",
+      "body" : {
+        "password" : "Esm-pass-1234!",
+        "opendistro_security_roles" : [
+          "esm-rq-inc"
+        ]
+      },
+      "status" : 201,
+      "response" : {
+        "status" : "CREATED",
+        "message" : "'esm-rq-inc' created."
+      },
+      "response_headers" : {
+        "content-type" : "application/json; charset=UTF-8"
+      }
+    },
+    {
+      "req" : "PUT /_plugins/_security/api/roles/esm-rq-nst",
+      "body" : {
+        "cluster_permissions" : [
+          "cluster_composite_ops_ro"
+        ],
+        "index_permissions" : [
+          {
+            "index_patterns" : [
+              "esm-rq-*"
+            ],
+            "allowed_actions" : [
+              "read"
+            ],
+            "fls" : [
+              "docid",
+              "items"
+            ]
+          }
+        ]
+      },
+      "status" : 201,
+      "response" : {
+        "status" : "CREATED",
+        "message" : "'esm-rq-nst' created."
+      },
+      "response_headers" : {
+        "content-type" : "application/json; charset=UTF-8"
+      }
+    },
+    {
+      "req" : "PUT /_plugins/_security/api/internalusers/esm-rq-nst",
+      "body" : {
+        "password" : "Esm-pass-1234!",
+        "opendistro_security_roles" : [
+          "esm-rq-nst"
+        ]
+      },
+      "status" : 201,
+      "response" : {
+        "status" : "CREATED",
+        "message" : "'esm-rq-nst' created."
+      },
+      "response_headers" : {
+        "content-type" : "application/json; charset=UTF-8"
+      }
+    },
+    {
+      "req" : "PUT /_plugins/_security/api/roles/esm-rq-inc2",
+      "body" : {
+        "cluster_permissions" : [
+          "cluster_composite_ops_ro"
+        ],
+        "index_permissions" : [
+          {
+            "index_patterns" : [
+              "esm-rq-*"
+            ],
+            "allowed_actions" : [
+              "read"
+            ],
+            "fls" : [
+              "title",
+              "addr.city",
+              "items.name"
+            ]
+          }
+        ]
+      },
+      "status" : 201,
+      "response" : {
+        "status" : "CREATED",
+        "message" : "'esm-rq-inc2' created."
+      },
+      "response_headers" : {
+        "content-type" : "application/json; charset=UTF-8"
+      }
+    },
+    {
+      "req" : "PUT /_plugins/_security/api/internalusers/esm-rq-inc2",
+      "body" : {
+        "password" : "Esm-pass-1234!",
+        "opendistro_security_roles" : [
+          "esm-rq-inc2"
+        ]
+      },
+      "status" : 201,
+      "response" : {
+        "status" : "CREATED",
+        "message" : "'esm-rq-inc2' created."
+      },
+      "response_headers" : {
+        "content-type" : "application/json; charset=UTF-8"
+      }
+    },
+    {
+      "req" : "PUT /_plugins/_security/api/roles/esm-rq-mk",
+      "body" : {
+        "cluster_permissions" : [
+          "cluster_composite_ops_ro"
+        ],
+        "index_permissions" : [
+          {
+            "index_patterns" : [
+              "esm-rq-*"
+            ],
+            "allowed_actions" : [
+              "read"
+            ],
+            "masked_fields" : [
+              "secret"
+            ]
+          }
+        ]
+      },
+      "status" : 201,
+      "response" : {
+        "status" : "CREATED",
+        "message" : "'esm-rq-mk' created."
+      },
+      "response_headers" : {
+        "content-type" : "application/json; charset=UTF-8"
+      }
+    },
+    {
+      "req" : "PUT /_plugins/_security/api/internalusers/esm-rq-mk",
+      "body" : {
+        "password" : "Esm-pass-1234!",
+        "opendistro_security_roles" : [
+          "esm-rq-mk"
+        ]
+      },
+      "status" : 201,
+      "response" : {
+        "status" : "CREATED",
+        "message" : "'esm-rq-mk' created."
+      },
+      "response_headers" : {
+        "content-type" : "application/json; charset=UTF-8"
+      }
+    },
+    {
+      "req" : "PUT /_plugins/_security/api/roles/esm-rq-pl",
+      "body" : {
+        "cluster_permissions" : [
+          "cluster_composite_ops_ro"
+        ],
+        "index_permissions" : [
+          {
+            "index_patterns" : [
+              "esm-rq-*"
+            ],
+            "allowed_actions" : [
+              "read"
+            ]
+          }
+        ]
+      },
+      "status" : 201,
+      "response" : {
+        "status" : "CREATED",
+        "message" : "'esm-rq-pl' created."
+      },
+      "response_headers" : {
+        "content-type" : "application/json; charset=UTF-8"
+      }
+    },
+    {
+      "req" : "PUT /_plugins/_security/api/internalusers/esm-rq-pl",
+      "body" : {
+        "password" : "Esm-pass-1234!",
+        "opendistro_security_roles" : [
+          "esm-rq-pl"
+        ]
+      },
+      "status" : 201,
+      "response" : {
+        "status" : "CREATED",
+        "message" : "'esm-rq-pl' created."
+      },
+      "response_headers" : {
+        "content-type" : "application/json; charset=UTF-8"
+      }
+    },
+    {
+      "req" : "PUT /_plugins/_security/api/roles/esm-rq-none",
+      "body" : {
+        "cluster_permissions" : [
+          "cluster_composite_ops_ro"
+        ],
+        "index_permissions" : [
+          {
+            "index_patterns" : [
+              "esm-other-*"
+            ],
+            "allowed_actions" : [
+              "read"
+            ]
+          }
+        ]
+      },
+      "status" : 201,
+      "response" : {
+        "status" : "CREATED",
+        "message" : "'esm-rq-none' created."
+      },
+      "response_headers" : {
+        "content-type" : "application/json; charset=UTF-8"
+      }
+    },
+    {
+      "req" : "PUT /_plugins/_security/api/internalusers/esm-rq-none",
+      "body" : {
+        "password" : "Esm-pass-1234!",
+        "opendistro_security_roles" : [
+          "esm-rq-none"
+        ]
+      },
+      "status" : 201,
+      "response" : {
+        "status" : "CREATED",
+        "message" : "'esm-rq-none' created."
+      },
+      "response_headers" : {
+        "content-type" : "application/json; charset=UTF-8"
+      }
+    },
+    {
+      "req" : "GET /esm-rq-1/_termvectors/v1?fields=title&term_statistics=true&positions=false&offsets=false",
+      "headers" : {
+        "Authorization" : "Basic ZXNtLXJxLWRyOkVzbS1wYXNzLTEyMzQh"
+      },
+      "note" : "term vectors under dls: term and field statistics are the shard's, hidden documents counted",
+      "mask" : [
+        "took"
+      ],
+      "status" : 200,
+      "response" : {
+        "_index" : "esm-rq-1",
+        "_id" : "v1",
+        "_version" : 1,
+        "found" : true,
+        "took" : 2,
+        "term_vectors" : {
+          "title" : {
+            "field_statistics" : {
+              "sum_doc_freq" : 7,
+              "doc_count" : 4,
+              "sum_ttf" : 8
+            },
+            "terms" : {
+              "apple" : {
+                "doc_freq" : 3,
+                "ttf" : 3,
+                "term_freq" : 1
+              },
+              "banana" : {
+                "doc_freq" : 1,
+                "ttf" : 1,
+                "term_freq" : 1
+              }
+            }
+          }
+        }
+      },
+      "response_headers" : {
+        "content-type" : "application/json; charset=UTF-8"
+      }
+    },
+    {
+      "req" : "GET /esm-rq-1/_termvectors/v1?fields=title&positions=false&offsets=false",
+      "headers" : {
+        "Authorization" : "Basic ZXNtLXJxLWRyOkVzbS1wYXNzLTEyMzQh"
+      },
+      "note" : "field_statistics is on by default",
+      "mask" : [
+        "took"
+      ],
+      "status" : 200,
+      "response" : {
+        "_index" : "esm-rq-1",
+        "_id" : "v1",
+        "_version" : 1,
+        "found" : true,
+        "took" : 2,
+        "term_vectors" : {
+          "title" : {
+            "field_statistics" : {
+              "sum_doc_freq" : 7,
+              "doc_count" : 4,
+              "sum_ttf" : 8
+            },
+            "terms" : {
+              "apple" : {
+                "term_freq" : 1
+              },
+              "banana" : {
+                "term_freq" : 1
+              }
+            }
+          }
+        }
+      },
+      "response_headers" : {
+        "content-type" : "application/json; charset=UTF-8"
+      }
+    },
+    {
+      "req" : "POST /esm-rq-1/_termvectors",
+      "headers" : {
+        "Authorization" : "Basic ZXNtLXJxLWRyOkVzbS1wYXNzLTEyMzQh"
+      },
+      "body" : {
+        "doc" : {
+          "title" : "zebra apple"
+        },
+        "fields" : [
+          "title"
+        ],
+        "term_statistics" : true,
+        "positions" : false,
+        "offsets" : false
+      },
+      "note" : "an artificial document: [zebra] is only in hidden documents, and is counted",
+      "mask" : [
+        "took"
+      ],
+      "status" : 200,
+      "response" : {
+        "_index" : "esm-rq-1",
+        "_version" : 0,
+        "found" : true,
+        "took" : 2,
+        "term_vectors" : {
+          "title" : {
+            "field_statistics" : {
+              "sum_doc_freq" : 7,
+              "doc_count" : 4,
+              "sum_ttf" : 8
+            },
+            "terms" : {
+              "apple" : {
+                "doc_freq" : 3,
+                "ttf" : 3,
+                "term_freq" : 1
+              },
+              "zebra" : {
+                "doc_freq" : 2,
+                "ttf" : 3,
+                "term_freq" : 1
+              }
+            }
+          }
+        }
+      },
+      "response_headers" : {
+        "content-type" : "application/json; charset=UTF-8"
+      }
+    },
+    {
+      "req" : "GET /esm-rq-1/_termvectors/h1?term_statistics=true",
+      "headers" : {
+        "Authorization" : "Basic ZXNtLXJxLWRyOkVzbS1wYXNzLTEyMzQh"
+      },
+      "note" : "a hidden document is not found",
+      "mask" : [
+        "took"
+      ],
+      "status" : 200,
+      "response" : {
+        "_index" : "esm-rq-1",
+        "_id" : "h1",
+        "_version" : 0,
+        "found" : false,
+        "took" : 2
+      },
+      "response_headers" : {
+        "content-type" : "application/json; charset=UTF-8"
+      }
+    },
+    {
+      "req" : "POST /esm-rq-1/_search/point_in_time?keep_alive=5m&filter_path=pit_id,_shards",
+      "headers" : {
+        "Authorization" : "Basic ZXNtLXJxLXBsOkVzbS1wYXNzLTEyMzQh"
+      },
+      "keep" : {
+        "pit" : "pit_id"
+      },
+      "note" : "a point in time opened by a reader of every document",
+      "status" : 200,
+      "response" : {
+        "pit_id" : "s828QQEIZXNtLXJxLTEWdm9DRVMzYmhSVW1rdEE0LTg4VlowdwAWX2FKUFEzSVdTMWlFbUFhZnpMcTV1ZwAAAAAAAAAAcBZNeEFhSXphWFJLLWk0Z2JsbnIxN21RARZ2b0NFUzNiaFJVbWt0QTQtODhWWjB3AAA=",
+        "_shards" : {
+          "total" : 1,
+          "successful" : 1,
+          "skipped" : 0,
+          "failed" : 0
+        }
+      },
+      "response_headers" : {
+        "content-type" : "application/json; charset=UTF-8"
+      }
+    },
+    {
+      "req" : "POST /_search?filter_path=hits.total,hits.hits._id,hits.hits._source,error.type,error.reason,status",
+      "headers" : {
+        "Authorization" : "Basic ZXNtLXJxLWRyOkVzbS1wYXNzLTEyMzQh"
+      },
+      "body" : {
+        "pit" : {
+          "id" : "${pit}"
+        },
+        "sort" : [
+          {
+            "docid" : "asc"
+          }
+        ],
+        "_source" : [
+          "secret"
+        ]
+      },
+      "note" : "searched by another reader under its own dls",
+      "status" : 200,
+      "response" : {
+        "hits" : {
+          "total" : {
+            "value" : 2,
+            "relation" : "eq"
+          },
+          "hits" : [
+            {
+              "_id" : "v1",
+              "_source" : {
+                "secret" : "s1"
+              }
+            },
+            {
+              "_id" : "v2",
+              "_source" : {
+                "secret" : "s2"
+              }
+            }
+          ]
+        }
+      },
+      "response_headers" : {
+        "content-type" : "application/json; charset=UTF-8"
+      }
+    },
+    {
+      "req" : "POST /_search?filter_path=hits.total,hits.hits._id,hits.hits._source,error.type,error.reason,status",
+      "headers" : {
+        "Authorization" : "Basic ZXNtLXJxLWV4OkVzbS1wYXNzLTEyMzQh"
+      },
+      "body" : {
+        "pit" : {
+          "id" : "${pit}"
+        },
+        "sort" : [
+          {
+            "docid" : "asc"
+          }
+        ],
+        "_source" : [
+          "tenant",
+          "secret"
+        ]
+      },
+      "note" : "and by one under its own fls",
+      "status" : 200,
+      "response" : {
+        "hits" : {
+          "total" : {
+            "value" : 4,
+            "relation" : "eq"
+          },
+          "hits" : [
+            {
+              "_id" : "h1",
+              "_source" : {
+                "tenant" : "b"
+              }
+            },
+            {
+              "_id" : "h2",
+              "_source" : {
+                "tenant" : "b"
+              }
+            },
+            {
+              "_id" : "v1",
+              "_source" : {
+                "tenant" : "a"
+              }
+            },
+            {
+              "_id" : "v2",
+              "_source" : {
+                "tenant" : "a"
+              }
+            }
+          ]
+        }
+      },
+      "response_headers" : {
+        "content-type" : "application/json; charset=UTF-8"
+      }
+    },
+    {
+      "req" : "POST /_search?filter_path=hits.total,hits.hits._id,hits.hits._source,error.type,error.reason,status",
+      "headers" : {
+        "Authorization" : "Basic ZXNtLXJxLW5vbmU6RXNtLXBhc3MtMTIzNCE="
+      },
+      "body" : {
+        "pit" : {
+          "id" : "${pit}"
+        }
+      },
+      "note" : "a caller who may not read its index is refused",
+      "status" : 403,
+      "response" : {
+        "error" : {
+          "root_cause" : [
+            {
+              "type" : "security_exception",
+              "reason" : "no permissions for [indices:data/read/search] and User [name=esm-rq-none, backend_roles=[], requestedTenant=null]"
+            }
+          ],
+          "type" : "security_exception",
+          "reason" : "no permissions for [indices:data/read/search] and User [name=esm-rq-none, backend_roles=[], requestedTenant=null]"
+        },
+        "status" : 403
+      },
+      "response_headers" : {
+        "content-type" : "application/json; charset=UTF-8"
+      }
+    },
+    {
+      "req" : "DELETE /_search/point_in_time",
+      "headers" : {
+        "Authorization" : "Basic ZXNtLXJxLXBsOkVzbS1wYXNzLTEyMzQh"
+      },
+      "body" : {
+        "pit_id" : [
+          "${pit}"
+        ]
+      },
+      "status" : 200,
+      "response" : {
+        "pits" : [
+          {
+            "successful" : true,
+            "pit_id" : "s828QQEIZXNtLXJxLTEWdm9DRVMzYmhSVW1rdEE0LTg4VlowdwAWX2FKUFEzSVdTMWlFbUFhZnpMcTV1ZwAAAAAAAAAAcBZNeEFhSXphWFJLLWk0Z2JsbnIxN21RARZ2b0NFUzNiaFJVbWt0QTQtODhWWjB3AAA="
+          }
+        ]
+      },
+      "response_headers" : {
+        "content-type" : "application/json; charset=UTF-8"
+      }
+    },
+    {
+      "req" : "PUT /esm-rq-1/_doc/g1?refresh=true",
+      "body" : {
+        "tenant" : "a",
+        "docid" : "g1",
+        "secret" : "old-a"
+      },
+      "status" : 201,
+      "response" : {
+        "_index" : "esm-rq-1",
+        "_id" : "g1",
+        "_version" : 1,
+        "result" : "created",
+        "forced_refresh" : true,
+        "_shards" : {
+          "total" : 2,
+          "successful" : 1,
+          "failed" : 0
+        },
+        "_seq_no" : 4,
+        "_primary_term" : 1
+      },
+      "response_headers" : {
+        "content-type" : "application/json; charset=UTF-8"
+      }
+    },
+    {
+      "req" : "PUT /esm-rq-1/_doc/g1",
+      "body" : {
+        "tenant" : "b",
+        "docid" : "g1",
+        "secret" : "new-b"
+      },
+      "status" : 200,
+      "response" : {
+        "_index" : "esm-rq-1",
+        "_id" : "g1",
+        "_version" : 2,
+        "result" : "updated",
+        "_shards" : {
+          "total" : 2,
+          "successful" : 1,
+          "failed" : 0
+        },
+        "_seq_no" : 5,
+        "_primary_term" : 1
+      },
+      "response_headers" : {
+        "content-type" : "application/json; charset=UTF-8"
+      }
+    },
+    {
+      "req" : "GET /esm-rq-1/_doc/g1?filter_path=found,_source,docs.found,docs._source",
+      "headers" : {
+        "Authorization" : "Basic ZXNtLXJxLWRyOkVzbS1wYXNzLTEyMzQh"
+      },
+      "note" : "moved out of the reader's dls since the refresh: found as it was",
+      "status" : 200,
+      "response" : {
+        "found" : true,
+        "_source" : {
+          "tenant" : "a",
+          "docid" : "g1",
+          "secret" : "old-a"
+        }
+      },
+      "response_headers" : {
+        "content-type" : "application/json; charset=UTF-8"
+      }
+    },
+    {
+      "req" : "GET /esm-rq-1/_doc/g1?realtime=false&filter_path=found,_source,docs.found,docs._source",
+      "headers" : {
+        "Authorization" : "Basic ZXNtLXJxLWRyOkVzbS1wYXNzLTEyMzQh"
+      },
+      "status" : 200,
+      "response" : {
+        "found" : true,
+        "_source" : {
+          "tenant" : "a",
+          "docid" : "g1",
+          "secret" : "old-a"
+        }
+      },
+      "response_headers" : {
+        "content-type" : "application/json; charset=UTF-8"
+      }
+    },
+    {
+      "req" : "POST /esm-rq-1/_mget?filter_path=found,_source,docs.found,docs._source",
+      "headers" : {
+        "Authorization" : "Basic ZXNtLXJxLWRyOkVzbS1wYXNzLTEyMzQh"
+      },
+      "body" : {
+        "ids" : [
+          "g1"
+        ]
+      },
+      "status" : 200,
+      "response" : {
+        "docs" : [
+          {
+            "found" : true,
+            "_source" : {
+              "tenant" : "a",
+              "docid" : "g1",
+              "secret" : "old-a"
+            }
+          }
+        ]
+      },
+      "response_headers" : {
+        "content-type" : "application/json; charset=UTF-8"
+      }
+    },
+    {
+      "req" : "GET /esm-rq-1/_source/g1",
+      "headers" : {
+        "Authorization" : "Basic ZXNtLXJxLWRyOkVzbS1wYXNzLTEyMzQh"
+      },
+      "status" : 200,
+      "response" : {
+        "tenant" : "a",
+        "docid" : "g1",
+        "secret" : "old-a"
+      },
+      "response_headers" : {
+        "content-type" : "application/json; charset=UTF-8"
+      }
+    },
+    {
+      "req" : "PUT /esm-rq-1/_doc/g2?refresh=true",
+      "body" : {
+        "tenant" : "b",
+        "docid" : "g2",
+        "secret" : "old-b"
+      },
+      "status" : 201,
+      "response" : {
+        "_index" : "esm-rq-1",
+        "_id" : "g2",
+        "_version" : 1,
+        "result" : "created",
+        "forced_refresh" : true,
+        "_shards" : {
+          "total" : 2,
+          "successful" : 1,
+          "failed" : 0
+        },
+        "_seq_no" : 6,
+        "_primary_term" : 1
+      },
+      "response_headers" : {
+        "content-type" : "application/json; charset=UTF-8"
+      }
+    },
+    {
+      "req" : "PUT /esm-rq-1/_doc/g2",
+      "body" : {
+        "tenant" : "a",
+        "docid" : "g2",
+        "secret" : "new-a"
+      },
+      "status" : 200,
+      "response" : {
+        "_index" : "esm-rq-1",
+        "_id" : "g2",
+        "_version" : 2,
+        "result" : "updated",
+        "_shards" : {
+          "total" : 2,
+          "successful" : 1,
+          "failed" : 0
+        },
+        "_seq_no" : 7,
+        "_primary_term" : 1
+      },
+      "response_headers" : {
+        "content-type" : "application/json; charset=UTF-8"
+      }
+    },
+    {
+      "req" : "GET /esm-rq-1/_doc/g2?filter_path=found,_source,docs.found,docs._source",
+      "headers" : {
+        "Authorization" : "Basic ZXNtLXJxLWRyOkVzbS1wYXNzLTEyMzQh"
+      },
+      "note" : "moved into it since the refresh: not found",
+      "status" : 404,
+      "response" : {
+        "found" : false
+      },
+      "response_headers" : {
+        "content-type" : "application/json; charset=UTF-8"
+      }
+    },
+    {
+      "req" : "PUT /esm-rq-1/_doc/g3",
+      "body" : {
+        "tenant" : "a",
+        "docid" : "g3",
+        "secret" : "fresh-a"
+      },
+      "status" : 201,
+      "response" : {
+        "_index" : "esm-rq-1",
+        "_id" : "g3",
+        "_version" : 1,
+        "result" : "created",
+        "_shards" : {
+          "total" : 2,
+          "successful" : 1,
+          "failed" : 0
+        },
+        "_seq_no" : 8,
+        "_primary_term" : 1
+      },
+      "response_headers" : {
+        "content-type" : "application/json; charset=UTF-8"
+      }
+    },
+    {
+      "req" : "GET /esm-rq-1/_doc/g3?filter_path=found,_source,docs.found,docs._source",
+      "headers" : {
+        "Authorization" : "Basic ZXNtLXJxLWRyOkVzbS1wYXNzLTEyMzQh"
+      },
+      "note" : "new since the refresh: not found, under dls, fls or masking alike",
+      "status" : 404,
+      "response" : {
+        "found" : false
+      },
+      "response_headers" : {
+        "content-type" : "application/json; charset=UTF-8"
+      }
+    },
+    {
+      "req" : "GET /esm-rq-1/_doc/g3?filter_path=found,_source,docs.found,docs._source",
+      "headers" : {
+        "Authorization" : "Basic ZXNtLXJxLWV4OkVzbS1wYXNzLTEyMzQh"
+      },
+      "status" : 404,
+      "response" : {
+        "found" : false
+      },
+      "response_headers" : {
+        "content-type" : "application/json; charset=UTF-8"
+      }
+    },
+    {
+      "req" : "GET /esm-rq-1/_doc/g3?filter_path=found,_source,docs.found,docs._source",
+      "headers" : {
+        "Authorization" : "Basic ZXNtLXJxLW1rOkVzbS1wYXNzLTEyMzQh"
+      },
+      "status" : 404,
+      "response" : {
+        "found" : false
+      },
+      "response_headers" : {
+        "content-type" : "application/json; charset=UTF-8"
+      }
+    },
+    {
+      "req" : "GET /esm-rq-1/_doc/g3?filter_path=found,_source,docs.found,docs._source",
+      "headers" : {
+        "Authorization" : "Basic ZXNtLXJxLXBsOkVzbS1wYXNzLTEyMzQh"
+      },
+      "note" : "a reader under none of them reads it at once",
+      "status" : 200,
+      "response" : {
+        "found" : true,
+        "_source" : {
+          "tenant" : "a",
+          "docid" : "g3",
+          "secret" : "fresh-a"
+        }
+      },
+      "response_headers" : {
+        "content-type" : "application/json; charset=UTF-8"
+      }
+    },
+    {
+      "req" : "GET /esm-rq-1/_doc/g1?filter_path=found,_source,docs.found,docs._source",
+      "headers" : {
+        "Authorization" : "Basic ZXNtLXJxLXBsOkVzbS1wYXNzLTEyMzQh"
+      },
+      "status" : 200,
+      "response" : {
+        "found" : true,
+        "_source" : {
+          "tenant" : "b",
+          "docid" : "g1",
+          "secret" : "new-b"
+        }
+      },
+      "response_headers" : {
+        "content-type" : "application/json; charset=UTF-8"
+      }
+    },
+    {
+      "req" : "DELETE /esm-rq-1/_doc/g1?refresh=true",
+      "status" : 200,
+      "response" : {
+        "_index" : "esm-rq-1",
+        "_id" : "g1",
+        "_version" : 3,
+        "result" : "deleted",
+        "forced_refresh" : true,
+        "_shards" : {
+          "total" : 2,
+          "successful" : 1,
+          "failed" : 0
+        },
+        "_seq_no" : 9,
+        "_primary_term" : 1
+      },
+      "response_headers" : {
+        "content-type" : "application/json; charset=UTF-8"
+      }
+    },
+    {
+      "req" : "DELETE /esm-rq-1/_doc/g2?refresh=true",
+      "status" : 200,
+      "response" : {
+        "_index" : "esm-rq-1",
+        "_id" : "g2",
+        "_version" : 3,
+        "result" : "deleted",
+        "forced_refresh" : true,
+        "_shards" : {
+          "total" : 2,
+          "successful" : 1,
+          "failed" : 0
+        },
+        "_seq_no" : 10,
+        "_primary_term" : 1
+      },
+      "response_headers" : {
+        "content-type" : "application/json; charset=UTF-8"
+      }
+    },
+    {
+      "req" : "DELETE /esm-rq-1/_doc/g3?refresh=true",
+      "status" : 200,
+      "response" : {
+        "_index" : "esm-rq-1",
+        "_id" : "g3",
+        "_version" : 2,
+        "result" : "deleted",
+        "forced_refresh" : true,
+        "_shards" : {
+          "total" : 2,
+          "successful" : 1,
+          "failed" : 0
+        },
+        "_seq_no" : 11,
+        "_primary_term" : 1
+      },
+      "response_headers" : {
+        "content-type" : "application/json; charset=UTF-8"
+      }
+    },
+    {
+      "req" : "POST /esm-rq-1/_search?filter_path=hits.total.value,hits.hits._id,hits.hits._source,hits.hits.fields,hits.hits.sort,hits.hits.inner_hits.items.hits.hits._source,aggregations.*.buckets.key,aggregations.n,error.root_cause.type,error.root_cause.reason,status",
+      "headers" : {
+        "Authorization" : "Basic ZXNtLXJxLWluYzpFc20tcGFzcy0xMjM0IQ=="
+      },
+      "body" : {
+        "size" : 1,
+        "sort" : [
+          {
+            "name" : "asc"
+          }
+        ],
+        "fields" : [
+          "addr.city",
+          "addr.*",
+          "name",
+          "docid"
+        ]
+      },
+      "note" : "fls [name, addr]: _source prints addr empty, and fields (which read it) have no addr.city",
+      "status" : 200,
+      "response" : {
+        "hits" : {
+          "total" : {
+            "value" : 4
+          },
+          "hits" : [
+            {
+              "_id" : "v1",
+              "_source" : {
+                "name" : "Ann",
+                "addr" : { }
+              },
+              "fields" : {
+                "name" : [
+                  "Ann"
+                ]
+              },
+              "sort" : [
+                "Ann"
+              ]
+            }
+          ]
+        }
+      },
+      "response_headers" : {
+        "content-type" : "application/json; charset=UTF-8"
+      }
+    },
+    {
+      "req" : "POST /esm-rq-1/_search?filter_path=hits.total.value,hits.hits._id,hits.hits._source,hits.hits.fields,hits.hits.sort,hits.hits.inner_hits.items.hits.hits._source,aggregations.*.buckets.key,aggregations.n,error.root_cause.type,error.root_cause.reason,status",
+      "headers" : {
+        "Authorization" : "Basic ZXNtLXJxLWluYzpFc20tcGFzcy0xMjM0IQ=="
+      },
+      "body" : {
+        "size" : 0,
+        "query" : {
+          "term" : {
+            "addr.city" : "Oslo"
+          }
+        }
+      },
+      "note" : "but addr.city is searched, aggregated, sorted on and a doc value field",
+      "status" : 200,
+      "response" : {
+        "hits" : {
+          "total" : {
+            "value" : 1
+          }
+        }
+      },
+      "response_headers" : {
+        "content-type" : "application/json; charset=UTF-8"
+      }
+    },
+    {
+      "req" : "POST /esm-rq-1/_search?filter_path=hits.total.value,hits.hits._id,hits.hits._source,hits.hits.fields,hits.hits.sort,hits.hits.inner_hits.items.hits.hits._source,aggregations.*.buckets.key,aggregations.n,error.root_cause.type,error.root_cause.reason,status",
+      "headers" : {
+        "Authorization" : "Basic ZXNtLXJxLWluYzpFc20tcGFzcy0xMjM0IQ=="
+      },
+      "body" : {
+        "size" : 0,
+        "aggs" : {
+          "c" : {
+            "terms" : {
+              "field" : "addr.city"
+            }
+          },
+          "z" : {
+            "terms" : {
+              "field" : "addr.zip",
+              "size" : 2
+            }
+          }
+        }
+      },
+      "status" : 200,
+      "response" : {
+        "hits" : {
+          "total" : {
+            "value" : 4
+          }
+        },
+        "aggregations" : {
+          "c" : {
+            "buckets" : [
+              {
+                "key" : "Lima"
+              },
+              {
+                "key" : "Oslo"
+              },
+              {
+                "key" : "Rome"
+              }
+            ]
+          },
+          "z" : {
+            "buckets" : [
+              {
+                "key" : "0101"
+              },
+              {
+                "key" : "0202"
+              }
+            ]
+          }
+        }
+      },
+      "response_headers" : {
+        "content-type" : "application/json; charset=UTF-8"
+      }
+    },
+    {
+      "req" : "POST /esm-rq-1/_search?filter_path=hits.total.value,hits.hits._id,hits.hits._source,hits.hits.fields,hits.hits.sort,hits.hits.inner_hits.items.hits.hits._source,aggregations.*.buckets.key,aggregations.n,error.root_cause.type,error.root_cause.reason,status",
+      "headers" : {
+        "Authorization" : "Basic ZXNtLXJxLWluYzpFc20tcGFzcy0xMjM0IQ=="
+      },
+      "body" : {
+        "size" : 1,
+        "sort" : [
+          {
+            "addr.city" : "asc"
+          },
+          {
+            "name" : "asc"
+          }
+        ],
+        "_source" : false,
+        "docvalue_fields" : [
+          "addr.city",
+          "name"
+        ]
+      },
+      "status" : 200,
+      "response" : {
+        "hits" : {
+          "total" : {
+            "value" : 4
+          },
+          "hits" : [
+            {
+              "_id" : "h1",
+              "fields" : {
+                "name" : [
+                  "Cy"
+                ],
+                "addr.city" : [
+                  "Lima"
+                ]
+              },
+              "sort" : [
+                "Lima",
+                "Cy"
+              ]
+            }
+          ]
+        }
+      },
+      "response_headers" : {
+        "content-type" : "application/json; charset=UTF-8"
+      }
+    },
+    {
+      "req" : "POST /esm-rq-1/_search?filter_path=hits.total.value,hits.hits._id,hits.hits._source,hits.hits.fields,hits.hits.sort,hits.hits.inner_hits.items.hits.hits._source,aggregations.*.buckets.key,aggregations.n,error.root_cause.type,error.root_cause.reason,status",
+      "headers" : {
+        "Authorization" : "Basic ZXNtLXJxLWluYzpFc20tcGFzcy0xMjM0IQ=="
+      },
+      "body" : {
+        "size" : 0,
+        "query" : {
+          "exists" : {
+            "field" : "addr"
+          }
+        }
+      },
+      "status" : 200,
+      "response" : {
+        "hits" : {
+          "total" : {
+            "value" : 4
+          }
+        }
+      },
+      "response_headers" : {
+        "content-type" : "application/json; charset=UTF-8"
+      }
+    },
+    {
+      "req" : "POST /esm-rq-1/_search?filter_path=hits.total.value,hits.hits._id,hits.hits._source,hits.hits.fields,hits.hits.sort,hits.hits.inner_hits.items.hits.hits._source,aggregations.*.buckets.key,aggregations.n,error.root_cause.type,error.root_cause.reason,status",
+      "headers" : {
+        "Authorization" : "Basic ZXNtLXJxLWluYzpFc20tcGFzcy0xMjM0IQ=="
+      },
+      "body" : {
+        "size" : 0,
+        "query" : {
+          "term" : {
+            "secret" : "s3"
+          }
+        }
+      },
+      "note" : "a field the list doesn't name stays hidden",
+      "status" : 200,
+      "response" : {
+        "hits" : {
+          "total" : {
+            "value" : 0
+          }
+        }
+      },
+      "response_headers" : {
+        "content-type" : "application/json; charset=UTF-8"
+      }
+    },
+    {
+      "req" : "GET /esm-rq-1/_doc/v1?filter_path=_source",
+      "headers" : {
+        "Authorization" : "Basic ZXNtLXJxLWluYzpFc20tcGFzcy0xMjM0IQ=="
+      },
+      "status" : 200,
+      "response" : {
+        "_source" : {
+          "name" : "Ann",
+          "addr" : { }
+        }
+      },
+      "response_headers" : {
+        "content-type" : "application/json; charset=UTF-8"
+      }
+    },
+    {
+      "req" : "GET /esm-rq-1/_field_caps?fields=a*,n*,d*,t*&filter_path=fields",
+      "headers" : {
+        "Authorization" : "Basic ZXNtLXJxLWluYzpFc20tcGFzcy0xMjM0IQ=="
+      },
+      "status" : 200,
+      "response" : {
+        "fields" : {
+          "addr.zip" : {
+            "keyword" : {
+              "type" : "keyword",
+              "searchable" : true,
+              "aggregatable" : true
+            }
+          },
+          "name" : {
+            "keyword" : {
+              "type" : "keyword",
+              "searchable" : true,
+              "aggregatable" : true
+            }
+          },
+          "addr.city" : {
+            "keyword" : {
+              "type" : "keyword",
+              "searchable" : true,
+              "aggregatable" : true
+            }
+          },
+          "addr" : {
+            "object" : {
+              "type" : "object",
+              "searchable" : false,
+              "aggregatable" : false
+            }
+          }
+        }
+      },
+      "response_headers" : {
+        "content-type" : "application/json; charset=UTF-8"
+      }
+    },
+    {
+      "req" : "POST /esm-rq-1/_search?filter_path=hits.total.value,hits.hits._id,hits.hits._source,hits.hits.fields,hits.hits.sort,hits.hits.inner_hits.items.hits.hits._source,aggregations.*.buckets.key,aggregations.n,error.root_cause.type,error.root_cause.reason,status",
+      "headers" : {
+        "Authorization" : "Basic ZXNtLXJxLW5zdDpFc20tcGFzcy0xMjM0IQ=="
+      },
+      "body" : {
+        "size" : 1,
+        "sort" : [
+          {
+            "docid" : "asc"
+          }
+        ],
+        "fields" : [
+          "items.name",
+          "docid"
+        ]
+      },
+      "note" : "fls [docid, items]: a nested object prints [{}]",
+      "status" : 200,
+      "response" : {
+        "hits" : {
+          "total" : {
+            "value" : 4
+          },
+          "hits" : [
+            {
+              "_id" : "h1",
+              "_source" : {
+                "docid" : "h1",
+                "items" : [
+                  { }
+                ]
+              },
+              "fields" : {
+                "docid" : [
+                  "h1"
+                ]
+              },
+              "sort" : [
+                "h1"
+              ]
+            }
+          ]
+        }
+      },
+      "response_headers" : {
+        "content-type" : "application/json; charset=UTF-8"
+      }
+    },
+    {
+      "req" : "POST /esm-rq-1/_search?filter_path=hits.total.value,hits.hits._id,hits.hits._source,hits.hits.fields,hits.hits.sort,hits.hits.inner_hits.items.hits.hits._source,aggregations.*.buckets.key,aggregations.n,error.root_cause.type,error.root_cause.reason,status",
+      "headers" : {
+        "Authorization" : "Basic ZXNtLXJxLW5zdDpFc20tcGFzcy0xMjM0IQ=="
+      },
+      "body" : {
+        "query" : {
+          "nested" : {
+            "path" : "items",
+            "query" : {
+              "term" : {
+                "items.name" : "i-v1"
+              }
+            },
+            "inner_hits" : { }
+          }
+        },
+        "_source" : [
+          "docid",
+          "items"
+        ]
+      },
+      "note" : "and its leaves are searched and aggregated",
+      "status" : 200,
+      "response" : {
+        "hits" : {
+          "total" : {
+            "value" : 1
+          },
+          "hits" : [
+            {
+              "_id" : "v1",
+              "_source" : {
+                "docid" : "v1",
+                "items" : [
+                  { }
+                ]
+              },
+              "inner_hits" : {
+                "items" : {
+                  "hits" : {
+                    "hits" : [
+                      {
+                        "_source" : { }
+                      }
+                    ]
+                  }
+                }
+              }
+            }
+          ]
+        }
+      },
+      "response_headers" : {
+        "content-type" : "application/json; charset=UTF-8"
+      }
+    },
+    {
+      "req" : "POST /esm-rq-1/_search?filter_path=hits.total.value,hits.hits._id,hits.hits._source,hits.hits.fields,hits.hits.sort,hits.hits.inner_hits.items.hits.hits._source,aggregations.*.buckets.key,aggregations.n,error.root_cause.type,error.root_cause.reason,status",
+      "headers" : {
+        "Authorization" : "Basic ZXNtLXJxLW5zdDpFc20tcGFzcy0xMjM0IQ=="
+      },
+      "body" : {
+        "size" : 0,
+        "aggs" : {
+          "n" : {
+            "nested" : {
+              "path" : "items"
+            },
+            "aggs" : {
+              "t" : {
+                "terms" : {
+                  "field" : "items.name",
+                  "size" : 2
+                }
+              }
+            }
+          }
+        }
+      },
+      "status" : 200,
+      "response" : {
+        "hits" : {
+          "total" : {
+            "value" : 4
+          }
+        },
+        "aggregations" : {
+          "n" : {
+            "doc_count" : 4,
+            "t" : {
+              "doc_count_error_upper_bound" : 0,
+              "sum_other_doc_count" : 2,
+              "buckets" : [
+                {
+                  "key" : "i-h1",
+                  "doc_count" : 1
+                },
+                {
+                  "key" : "i-h2",
+                  "doc_count" : 1
+                }
+              ]
+            }
+          }
+        }
+      },
+      "response_headers" : {
+        "content-type" : "application/json; charset=UTF-8"
+      }
+    },
+    {
+      "req" : "POST /esm-rq-1/_search?filter_path=hits.total.value,hits.hits._id,hits.hits._source,hits.hits.fields,hits.hits.sort,hits.hits.inner_hits.items.hits.hits._source,aggregations.*.buckets.key,aggregations.n,error.root_cause.type,error.root_cause.reason,status",
+      "headers" : {
+        "Authorization" : "Basic ZXNtLXJxLWluYzI6RXNtLXBhc3MtMTIzNCE="
+      },
+      "body" : {
+        "size" : 0,
+        "query" : {
+          "term" : {
+            "title.kw" : "apple banana"
+          }
+        }
+      },
+      "note" : "fls [title, addr.city, items.name]: a multi-field follows its field",
+      "status" : 200,
+      "response" : {
+        "hits" : {
+          "total" : {
+            "value" : 1
+          }
+        }
+      },
+      "response_headers" : {
+        "content-type" : "application/json; charset=UTF-8"
+      }
+    },
+    {
+      "req" : "POST /esm-rq-1/_search?filter_path=hits.total.value,hits.hits._id,hits.hits._source,hits.hits.fields,hits.hits.sort,hits.hits.inner_hits.items.hits.hits._source,aggregations.*.buckets.key,aggregations.n,error.root_cause.type,error.root_cause.reason,status",
+      "headers" : {
+        "Authorization" : "Basic ZXNtLXJxLWluYzI6RXNtLXBhc3MtMTIzNCE="
+      },
+      "body" : {
+        "size" : 0,
+        "aggs" : {
+          "t" : {
+            "terms" : {
+              "field" : "title.kw",
+              "size" : 2
+            }
+          }
+        }
+      },
+      "status" : 200,
+      "response" : {
+        "hits" : {
+          "total" : {
+            "value" : 4
+          }
+        },
+        "aggregations" : {
+          "t" : {
+            "buckets" : [
+              {
+                "key" : "apple banana"
+              },
+              {
+                "key" : "apple cherry"
+              }
+            ]
+          }
+        }
+      },
+      "response_headers" : {
+        "content-type" : "application/json; charset=UTF-8"
+      }
+    },
+    {
+      "req" : "POST /esm-rq-1/_search?filter_path=hits.total.value,hits.hits._id,hits.hits._source,hits.hits.fields,hits.hits.sort,hits.hits.inner_hits.items.hits.hits._source,aggregations.*.buckets.key,aggregations.n,error.root_cause.type,error.root_cause.reason,status",
+      "headers" : {
+        "Authorization" : "Basic ZXNtLXJxLWluYzI6RXNtLXBhc3MtMTIzNCE="
+      },
+      "body" : {
+        "size" : 0,
+        "query" : {
+          "term" : {
+            "addr.zip" : "0101"
+          }
+        }
+      },
+      "note" : "a sibling the list doesn't name stays hidden",
+      "status" : 200,
+      "response" : {
+        "hits" : {
+          "total" : {
+            "value" : 0
+          }
+        }
+      },
+      "response_headers" : {
+        "content-type" : "application/json; charset=UTF-8"
+      }
+    },
+    {
+      "req" : "POST /esm-rq-1/_search?filter_path=hits.total.value,hits.hits._id,hits.hits._source,hits.hits.fields,hits.hits.sort,hits.hits.inner_hits.items.hits.hits._source,aggregations.*.buckets.key,aggregations.n,error.root_cause.type,error.root_cause.reason,status",
+      "headers" : {
+        "Authorization" : "Basic ZXNtLXJxLWluYzI6RXNtLXBhc3MtMTIzNCE="
+      },
+      "body" : {
+        "size" : 1,
+        "sort" : [
+          {
+            "addr.city" : "asc"
+          },
+          {
+            "title.kw" : "asc"
+          }
+        ]
+      },
+      "status" : 200,
+      "response" : {
+        "hits" : {
+          "total" : {
+            "value" : 4
+          },
+          "hits" : [
+            {
+              "_id" : "h1",
+              "_source" : {
+                "title" : "apple zebra",
+                "addr" : {
+                  "city" : "Lima"
+                },
+                "items" : [
+                  {
+                    "name" : "i-h1"
+                  }
+                ]
+              },
+              "sort" : [
+                "Lima",
+                "apple zebra"
+              ]
+            }
+          ]
+        }
+      },
+      "response_headers" : {
+        "content-type" : "application/json; charset=UTF-8"
+      }
+    },
+    {
+      "req" : "POST /esm-rq-1/_search?filter_path=hits.total.value,hits.hits._id,hits.hits._source,hits.hits.fields,hits.hits.sort,hits.hits.inner_hits.items.hits.hits._source,aggregations.*.buckets.key,aggregations.n,error.root_cause.type,error.root_cause.reason,status",
+      "headers" : {
+        "Authorization" : "Basic ZXNtLXJxLWluYzI6RXNtLXBhc3MtMTIzNCE="
+      },
+      "body" : {
+        "size" : 0,
+        "query" : {
+          "nested" : {
+            "path" : "items",
+            "query" : {
+              "term" : {
+                "items.name" : "i-v1"
+              }
+            }
+          }
+        }
+      },
+      "status" : 200,
+      "response" : {
+        "hits" : {
+          "total" : {
+            "value" : 1
+          }
+        }
+      },
+      "response_headers" : {
+        "content-type" : "application/json; charset=UTF-8"
+      }
+    },
+    {
+      "req" : "POST /esm-rq-1/_search?filter_path=hits.total.value,hits.hits._id,hits.hits._source,hits.hits.fields,hits.hits.sort,hits.hits.inner_hits.items.hits.hits._source,aggregations.*.buckets.key,aggregations.n,error.root_cause.type,error.root_cause.reason,status",
+      "headers" : {
+        "Authorization" : "Basic ZXNtLXJxLWluYzI6RXNtLXBhc3MtMTIzNCE="
+      },
+      "body" : {
+        "size" : 0,
+        "query" : {
+          "nested" : {
+            "path" : "items",
+            "query" : {
+              "range" : {
+                "items.price" : {
+                  "gte" : 0
+                }
+              }
+            }
+          }
+        }
+      },
+      "status" : 200,
+      "response" : {
+        "hits" : {
+          "total" : {
+            "value" : 0
+          }
+        }
+      },
+      "response_headers" : {
+        "content-type" : "application/json; charset=UTF-8"
+      }
+    },
+    {
+      "req" : "POST /esm-rq-1/_search?filter_path=hits.total.value,hits.hits._id,hits.hits.sort,hits.hits.fields,suggest,aggregations.t.buckets,error.root_cause.type,error.root_cause.reason,error.failed_shards.reason.caused_by.type,error.failed_shards.reason.caused_by.reason,status",
+      "headers" : {
+        "Authorization" : "Basic ZXNtLXJxLWV4OkVzbS1wYXNzLTEyMzQh"
+      },
+      "body" : {
+        "size" : 1,
+        "sort" : [
+          {
+            "docid" : "asc"
+          }
+        ],
+        "script_fields" : {
+          "x" : {
+            "script" : "doc[\"secret\"].size()"
+          }
+        }
+      },
+      "mask" : [
+        "script_stack"
+      ],
+      "note" : "a script on a hidden field: mapped, no value (the stack's Java frames are each product's own)",
+      "status" : 200,
+      "response" : {
+        "hits" : {
+          "total" : {
+            "value" : 4
+          },
+          "hits" : [
+            {
+              "_id" : "h1",
+              "fields" : {
+                "x" : [
+                  0
+                ]
+              },
+              "sort" : [
+                "h1"
+              ]
+            }
+          ]
+        }
+      },
+      "response_headers" : {
+        "content-type" : "application/json; charset=UTF-8"
+      }
+    },
+    {
+      "req" : "POST /esm-rq-1/_search?filter_path=hits.total.value,hits.hits._id,hits.hits.sort,hits.hits.fields,suggest,aggregations.t.buckets,error.root_cause.type,error.root_cause.reason,error.failed_shards.reason.caused_by.type,error.failed_shards.reason.caused_by.reason,status",
+      "headers" : {
+        "Authorization" : "Basic ZXNtLXJxLWV4OkVzbS1wYXNzLTEyMzQh"
+      },
+      "body" : {
+        "size" : 1,
+        "sort" : [
+          {
+            "docid" : "asc"
+          }
+        ],
+        "script_fields" : {
+          "x" : {
+            "script" : "doc.containsKey(\"secret\")"
+          }
+        }
+      },
+      "mask" : [
+        "script_stack"
+      ],
+      "status" : 200,
+      "response" : {
+        "hits" : {
+          "total" : {
+            "value" : 4
+          },
+          "hits" : [
+            {
+              "_id" : "h1",
+              "fields" : {
+                "x" : [
+                  true
+                ]
+              },
+              "sort" : [
+                "h1"
+              ]
+            }
+          ]
+        }
+      },
+      "response_headers" : {
+        "content-type" : "application/json; charset=UTF-8"
+      }
+    },
+    {
+      "req" : "POST /esm-rq-1/_search?filter_path=hits.total.value,hits.hits._id,hits.hits.sort,hits.hits.fields,suggest,aggregations.t.buckets,error.root_cause.type,error.root_cause.reason,error.failed_shards.reason.caused_by.type,error.failed_shards.reason.caused_by.reason,status",
+      "headers" : {
+        "Authorization" : "Basic ZXNtLXJxLWV4OkVzbS1wYXNzLTEyMzQh"
+      },
+      "body" : {
+        "size" : 1,
+        "sort" : [
+          {
+            "docid" : "asc"
+          }
+        ],
+        "script_fields" : {
+          "x" : {
+            "script" : "params._source.secret"
+          }
+        }
+      },
+      "mask" : [
+        "script_stack"
+      ],
+      "status" : 200,
+      "response" : {
+        "hits" : {
+          "total" : {
+            "value" : 4
+          },
+          "hits" : [
+            {
+              "_id" : "h1",
+              "fields" : {
+                "x" : [
+                  null
+                ]
+              },
+              "sort" : [
+                "h1"
+              ]
+            }
+          ]
+        }
+      },
+      "response_headers" : {
+        "content-type" : "application/json; charset=UTF-8"
+      }
+    },
+    {
+      "req" : "POST /esm-rq-1/_search?filter_path=hits.total.value,hits.hits._id,hits.hits.sort,hits.hits.fields,suggest,aggregations.t.buckets,error.root_cause.type,error.root_cause.reason,error.failed_shards.reason.caused_by.type,error.failed_shards.reason.caused_by.reason,status",
+      "headers" : {
+        "Authorization" : "Basic ZXNtLXJxLWV4OkVzbS1wYXNzLTEyMzQh"
+      },
+      "body" : {
+        "size" : 1,
+        "sort" : [
+          {
+            "docid" : "asc"
+          }
+        ],
+        "script_fields" : {
+          "x" : {
+            "script" : "doc[\"secret\"].value"
+          }
+        }
+      },
+      "mask" : [
+        "script_stack"
+      ],
+      "status" : 400,
+      "response" : {
+        "error" : {
+          "root_cause" : [
+            {
+              "type" : "script_exception",
+              "reason" : "runtime error",
+              "script_stack" : [
+                "org.opensearch.index.fielddata.ScriptDocValues$Strings.get(ScriptDocValues.java:555)",
+                "org.opensearch.index.fielddata.ScriptDocValues$Strings.getValue(ScriptDocValues.java:571)",
+                "doc[\"secret\"].value",
+                "             ^---- HERE"
+              ],
+              "script" : "doc[\"secret\"].value",
+              "lang" : "painless",
+              "position" : {
+                "offset" : 13,
+                "start" : 0,
+                "end" : 19
+              }
+            }
+          ],
+          "type" : "search_phase_execution_exception",
+          "reason" : "all shards failed",
+          "phase" : "query",
+          "grouped" : true,
+          "failed_shards" : [
+            {
+              "shard" : 0,
+              "index" : "esm-rq-1",
+              "node" : "_aJPQ3IWS1iEmAafzLq5ug",
+              "reason" : {
+                "type" : "script_exception",
+                "reason" : "runtime error",
+                "script_stack" : [
+                  "org.opensearch.index.fielddata.ScriptDocValues$Strings.get(ScriptDocValues.java:555)",
+                  "org.opensearch.index.fielddata.ScriptDocValues$Strings.getValue(ScriptDocValues.java:571)",
+                  "doc[\"secret\"].value",
+                  "             ^---- HERE"
+                ],
+                "script" : "doc[\"secret\"].value",
+                "lang" : "painless",
+                "position" : {
+                  "offset" : 13,
+                  "start" : 0,
+                  "end" : 19
+                },
+                "caused_by" : {
+                  "type" : "illegal_state_exception",
+                  "reason" : "A document doesn't have a value for a field! Use doc[<field>].size()==0 to check if a document is missing a field!"
+                }
+              }
+            }
+          ],
+          "caused_by" : {
+            "type" : "script_exception",
+            "reason" : "runtime error",
+            "script_stack" : [
+              "org.opensearch.index.fielddata.ScriptDocValues$Strings.get(ScriptDocValues.java:555)",
+              "org.opensearch.index.fielddata.ScriptDocValues$Strings.getValue(ScriptDocValues.java:571)",
+              "doc[\"secret\"].value",
+              "             ^---- HERE"
+            ],
+            "script" : "doc[\"secret\"].value",
+            "lang" : "painless",
+            "position" : {
+              "offset" : 13,
+              "start" : 0,
+              "end" : 19
+            },
+            "caused_by" : {
+              "type" : "illegal_state_exception",
+              "reason" : "A document doesn't have a value for a field! Use doc[<field>].size()==0 to check if a document is missing a field!"
+            }
+          }
+        },
+        "status" : 400
+      },
+      "response_headers" : {
+        "content-type" : "application/json; charset=UTF-8"
+      }
+    },
+    {
+      "req" : "POST /esm-rq-1/_search?filter_path=hits.total.value,hits.hits._id,hits.hits.sort,hits.hits.fields,suggest,aggregations.t.buckets,error.root_cause.type,error.root_cause.reason,error.failed_shards.reason.caused_by.type,error.failed_shards.reason.caused_by.reason,status",
+      "headers" : {
+        "Authorization" : "Basic ZXNtLXJxLWV4OkVzbS1wYXNzLTEyMzQh"
+      },
+      "body" : {
+        "size" : 0,
+        "query" : {
+          "script" : {
+            "script" : "doc[\"secret\"].size() > 0 && doc[\"secret\"].value == \"s3\""
+          }
+        }
+      },
+      "status" : 200,
+      "response" : {
+        "hits" : {
+          "total" : {
+            "value" : 0
+          }
+        }
+      },
+      "response_headers" : {
+        "content-type" : "application/json; charset=UTF-8"
+      }
+    },
+    {
+      "req" : "POST /esm-rq-1/_search?filter_path=hits.total.value,hits.hits._id,hits.hits.sort,hits.hits.fields,suggest,aggregations.t.buckets,error.root_cause.type,error.root_cause.reason,error.failed_shards.reason.caused_by.type,error.failed_shards.reason.caused_by.reason,status",
+      "headers" : {
+        "Authorization" : "Basic ZXNtLXJxLWV4OkVzbS1wYXNzLTEyMzQh"
+      },
+      "body" : {
+        "size" : 1,
+        "script_fields" : {
+          "x" : {
+            "script" : "doc[\"nosuch\"].size()"
+          }
+        }
+      },
+      "mask" : [
+        "script_stack"
+      ],
+      "note" : "a field no mapping has stays an error",
+      "status" : 400,
+      "response" : {
+        "error" : {
+          "root_cause" : [
+            {
+              "type" : "script_exception",
+              "reason" : "runtime error",
+              "script_stack" : [
+                "org.opensearch.search.lookup.LeafDocLookup.get(LeafDocLookup.java:89)",
+                "org.opensearch.search.lookup.LeafDocLookup.get(LeafDocLookup.java:55)",
+                "doc[\"nosuch\"].size()",
+                "    ^---- HERE"
+              ],
+              "script" : "doc[\"nosuch\"].size()",
+              "lang" : "painless",
+              "position" : {
+                "offset" : 4,
+                "start" : 0,
+                "end" : 20
+              }
+            }
+          ],
+          "type" : "search_phase_execution_exception",
+          "reason" : "all shards failed",
+          "phase" : "query",
+          "grouped" : true,
+          "failed_shards" : [
+            {
+              "shard" : 0,
+              "index" : "esm-rq-1",
+              "node" : "_aJPQ3IWS1iEmAafzLq5ug",
+              "reason" : {
+                "type" : "script_exception",
+                "reason" : "runtime error",
+                "script_stack" : [
+                  "org.opensearch.search.lookup.LeafDocLookup.get(LeafDocLookup.java:89)",
+                  "org.opensearch.search.lookup.LeafDocLookup.get(LeafDocLookup.java:55)",
+                  "doc[\"nosuch\"].size()",
+                  "    ^---- HERE"
+                ],
+                "script" : "doc[\"nosuch\"].size()",
+                "lang" : "painless",
+                "position" : {
+                  "offset" : 4,
+                  "start" : 0,
+                  "end" : 20
+                },
+                "caused_by" : {
+                  "type" : "illegal_argument_exception",
+                  "reason" : "No field found for [nosuch] in mapping"
+                }
+              }
+            }
+          ],
+          "caused_by" : {
+            "type" : "script_exception",
+            "reason" : "runtime error",
+            "script_stack" : [
+              "org.opensearch.search.lookup.LeafDocLookup.get(LeafDocLookup.java:89)",
+              "org.opensearch.search.lookup.LeafDocLookup.get(LeafDocLookup.java:55)",
+              "doc[\"nosuch\"].size()",
+              "    ^---- HERE"
+            ],
+            "script" : "doc[\"nosuch\"].size()",
+            "lang" : "painless",
+            "position" : {
+              "offset" : 4,
+              "start" : 0,
+              "end" : 20
+            },
+            "caused_by" : {
+              "type" : "illegal_argument_exception",
+              "reason" : "No field found for [nosuch] in mapping"
+            }
+          }
+        },
+        "status" : 400
+      },
+      "response_headers" : {
+        "content-type" : "application/json; charset=UTF-8"
+      }
+    },
+    {
+      "req" : "POST /esm-rq-1/_search?filter_path=hits.total.value,hits.hits._id,hits.hits.sort,hits.hits.fields,suggest,aggregations.t.buckets,error.root_cause.type,error.root_cause.reason,error.failed_shards.reason.caused_by.type,error.failed_shards.reason.caused_by.reason,status",
+      "headers" : {
+        "Authorization" : "Basic ZXNtLXJxLWV4MjpFc20tcGFzcy0xMjM0IQ=="
+      },
+      "body" : {
+        "size" : 1,
+        "sort" : [
+          {
+            "docid" : "asc"
+          }
+        ],
+        "script_fields" : {
+          "x" : {
+            "script" : "doc[\"addr.city\"].size()"
+          }
+        }
+      },
+      "note" : "a field under a hidden object",
+      "status" : 200,
+      "response" : {
+        "hits" : {
+          "total" : {
+            "value" : 4
+          },
+          "hits" : [
+            {
+              "_id" : "h1",
+              "fields" : {
+                "x" : [
+                  0
+                ]
+              },
+              "sort" : [
+                "h1"
+              ]
+            }
+          ]
+        }
+      },
+      "response_headers" : {
+        "content-type" : "application/json; charset=UTF-8"
+      }
+    },
+    {
+      "req" : "POST /esm-rq-1/_search?filter_path=hits.total.value,hits.hits._id,hits.hits.sort,hits.hits.fields,suggest,aggregations.t.buckets,error.root_cause.type,error.root_cause.reason,error.failed_shards.reason.caused_by.type,error.failed_shards.reason.caused_by.reason,status",
+      "headers" : {
+        "Authorization" : "Basic ZXNtLXJxLWV4OkVzbS1wYXNzLTEyMzQh"
+      },
+      "body" : {
+        "size" : 2,
+        "sort" : [
+          {
+            "secret" : "desc"
+          },
+          {
+            "docid" : "asc"
+          }
+        ],
+        "_source" : false
+      },
+      "note" : "a sort on a hidden field: every document sorts as missing",
+      "status" : 200,
+      "response" : {
+        "hits" : {
+          "total" : {
+            "value" : 4
+          },
+          "hits" : [
+            {
+              "_id" : "h1",
+              "sort" : [
+                null,
+                "h1"
+              ]
+            },
+            {
+              "_id" : "h2",
+              "sort" : [
+                null,
+                "h2"
+              ]
+            }
+          ]
+        }
+      },
+      "response_headers" : {
+        "content-type" : "application/json; charset=UTF-8"
+      }
+    },
+    {
+      "req" : "POST /esm-rq-1/_search?filter_path=hits.total.value,hits.hits._id,hits.hits.sort,hits.hits.fields,suggest,aggregations.t.buckets,error.root_cause.type,error.root_cause.reason,error.failed_shards.reason.caused_by.type,error.failed_shards.reason.caused_by.reason,status",
+      "headers" : {
+        "Authorization" : "Basic ZXNtLXJxLWV4MjpFc20tcGFzcy0xMjM0IQ=="
+      },
+      "body" : {
+        "size" : 1,
+        "sort" : [
+          {
+            "n" : "asc"
+          },
+          {
+            "docid" : "asc"
+          }
+        ],
+        "_source" : false
+      },
+      "status" : 200,
+      "response" : {
+        "hits" : {
+          "total" : {
+            "value" : 4
+          },
+          "hits" : [
+            {
+              "_id" : "h1",
+              "sort" : [
+                9223372036854775807,
+                "h1"
+              ]
+            }
+          ]
+        }
+      },
+      "response_headers" : {
+        "content-type" : "application/json; charset=UTF-8"
+      }
+    },
+    {
+      "req" : "POST /esm-rq-1/_search?filter_path=hits.total.value,hits.hits._id,hits.hits.sort,hits.hits.fields,suggest,aggregations.t.buckets,error.root_cause.type,error.root_cause.reason,error.failed_shards.reason.caused_by.type,error.failed_shards.reason.caused_by.reason,status",
+      "headers" : {
+        "Authorization" : "Basic ZXNtLXJxLWV4MjpFc20tcGFzcy0xMjM0IQ=="
+      },
+      "body" : {
+        "size" : 1,
+        "sort" : [
+          {
+            "n" : "desc"
+          },
+          {
+            "docid" : "asc"
+          }
+        ],
+        "_source" : false
+      },
+      "status" : 200,
+      "response" : {
+        "hits" : {
+          "total" : {
+            "value" : 4
+          },
+          "hits" : [
+            {
+              "_id" : "h1",
+              "sort" : [
+                -9223372036854775808,
+                "h1"
+              ]
+            }
+          ]
+        }
+      },
+      "response_headers" : {
+        "content-type" : "application/json; charset=UTF-8"
+      }
+    },
+    {
+      "req" : "POST /esm-rq-1/_search?filter_path=hits.total.value,hits.hits._id,hits.hits.sort,hits.hits.fields,suggest,aggregations.t.buckets,error.root_cause.type,error.root_cause.reason,error.failed_shards.reason.caused_by.type,error.failed_shards.reason.caused_by.reason,status",
+      "headers" : {
+        "Authorization" : "Basic ZXNtLXJxLWV4MjpFc20tcGFzcy0xMjM0IQ=="
+      },
+      "body" : {
+        "size" : 1,
+        "sort" : [
+          {
+            "n" : {
+              "order" : "asc",
+              "missing" : 5
+            }
+          },
+          {
+            "docid" : "desc"
+          }
+        ],
+        "_source" : false
+      },
+      "status" : 200,
+      "response" : {
+        "hits" : {
+          "total" : {
+            "value" : 4
+          },
+          "hits" : [
+            {
+              "_id" : "v2",
+              "sort" : [
+                5,
+                "v2"
+              ]
+            }
+          ]
+        }
+      },
+      "response_headers" : {
+        "content-type" : "application/json; charset=UTF-8"
+      }
+    },
+    {
+      "req" : "POST /esm-rq-1/_search?filter_path=hits.total.value,hits.hits._id,hits.hits.sort,hits.hits.fields,suggest,aggregations.t.buckets,error.root_cause.type,error.root_cause.reason,error.failed_shards.reason.caused_by.type,error.failed_shards.reason.caused_by.reason,status",
+      "headers" : {
+        "Authorization" : "Basic ZXNtLXJxLWV4MjpFc20tcGFzcy0xMjM0IQ=="
+      },
+      "body" : {
+        "size" : 1,
+        "sort" : [
+          {
+            "title" : "asc"
+          }
+        ]
+      },
+      "note" : "a text field is still no field to sort on",
+      "status" : 400,
+      "response" : {
+        "error" : {
+          "root_cause" : [
+            {
+              "type" : "illegal_argument_exception",
+              "reason" : "Text fields are not optimised for operations that require per-document field data like aggregations and sorting, so these operations are disabled by default. Please use a keyword field instead. Alternatively, set fielddata=true on [title] in order to load field data by uninverting the inverted index. Note that this can use significant memory."
+            }
+          ],
+          "type" : "search_phase_execution_exception",
+          "reason" : "all shards failed",
+          "phase" : "query",
+          "grouped" : true,
+          "failed_shards" : [
+            {
+              "shard" : 0,
+              "index" : "esm-rq-1",
+              "node" : "_aJPQ3IWS1iEmAafzLq5ug",
+              "reason" : {
+                "type" : "illegal_argument_exception",
+                "reason" : "Text fields are not optimised for operations that require per-document field data like aggregations and sorting, so these operations are disabled by default. Please use a keyword field instead. Alternatively, set fielddata=true on [title] in order to load field data by uninverting the inverted index. Note that this can use significant memory."
+              }
+            }
+          ],
+          "caused_by" : {
+            "type" : "illegal_argument_exception",
+            "reason" : "Text fields are not optimised for operations that require per-document field data like aggregations and sorting, so these operations are disabled by default. Please use a keyword field instead. Alternatively, set fielddata=true on [title] in order to load field data by uninverting the inverted index. Note that this can use significant memory.",
+            "caused_by" : {
+              "type" : "illegal_argument_exception",
+              "reason" : "Text fields are not optimised for operations that require per-document field data like aggregations and sorting, so these operations are disabled by default. Please use a keyword field instead. Alternatively, set fielddata=true on [title] in order to load field data by uninverting the inverted index. Note that this can use significant memory."
+            }
+          }
+        },
+        "status" : 400
+      },
+      "response_headers" : {
+        "content-type" : "application/json; charset=UTF-8"
+      }
+    },
+    {
+      "req" : "POST /esm-rq-1/_search?filter_path=hits.total.value,hits.hits._id,hits.hits.sort,hits.hits.fields,suggest,aggregations.t.buckets,error.root_cause.type,error.root_cause.reason,error.failed_shards.reason.caused_by.type,error.failed_shards.reason.caused_by.reason,status",
+      "headers" : {
+        "Authorization" : "Basic ZXNtLXJxLWV4MjpFc20tcGFzcy0xMjM0IQ=="
+      },
+      "body" : {
+        "size" : 1,
+        "sort" : [
+          {
+            "nosuch" : "asc"
+          }
+        ]
+      },
+      "status" : 400,
+      "response" : {
+        "error" : {
+          "root_cause" : [
+            {
+              "type" : "query_shard_exception",
+              "reason" : "No mapping found for [nosuch] in order to sort on",
+              "index" : "esm-rq-1",
+              "index_uuid" : "voCES3bhRUmktA4-88VZ0w"
+            }
+          ],
+          "type" : "search_phase_execution_exception",
+          "reason" : "all shards failed",
+          "phase" : "query",
+          "grouped" : true,
+          "failed_shards" : [
+            {
+              "shard" : 0,
+              "index" : "esm-rq-1",
+              "node" : "_aJPQ3IWS1iEmAafzLq5ug",
+              "reason" : {
+                "type" : "query_shard_exception",
+                "reason" : "No mapping found for [nosuch] in order to sort on",
+                "index" : "esm-rq-1",
+                "index_uuid" : "voCES3bhRUmktA4-88VZ0w"
+              }
+            }
+          ],
+          "caused_by" : {
+            "type" : "query_shard_exception",
+            "reason" : "No mapping found for [nosuch] in order to sort on",
+            "index" : "esm-rq-1",
+            "index_uuid" : "voCES3bhRUmktA4-88VZ0w"
+          }
+        },
+        "status" : 400
+      },
+      "response_headers" : {
+        "content-type" : "application/json; charset=UTF-8"
+      }
+    },
+    {
+      "req" : "POST /esm-rq-1/_search?filter_path=hits.total.value,hits.hits._id,hits.hits.sort,hits.hits.fields,suggest,aggregations.t.buckets,error.root_cause.type,error.root_cause.reason,error.failed_shards.reason.caused_by.type,error.failed_shards.reason.caused_by.reason,status",
+      "headers" : {
+        "Authorization" : "Basic ZXNtLXJxLWV4OkVzbS1wYXNzLTEyMzQh"
+      },
+      "body" : {
+        "collapse" : {
+          "field" : "secret"
+        },
+        "sort" : [
+          {
+            "n" : "asc"
+          }
+        ],
+        "_source" : false
+      },
+      "note" : "a collapse on one: one group of no value",
+      "status" : 200,
+      "response" : {
+        "hits" : {
+          "total" : {
+            "value" : 4
+          },
+          "hits" : [
+            {
+              "_id" : "v1",
+              "sort" : [
+                1
+              ]
+            }
+          ]
+        }
+      },
+      "response_headers" : {
+        "content-type" : "application/json; charset=UTF-8"
+      }
+    },
+    {
+      "req" : "POST /esm-rq-1/_search?filter_path=hits.total.value,hits.hits._id,hits.hits.sort,hits.hits.fields,suggest,aggregations.t.buckets,error.root_cause.type,error.root_cause.reason,error.failed_shards.reason.caused_by.type,error.failed_shards.reason.caused_by.reason,status",
+      "headers" : {
+        "Authorization" : "Basic ZXNtLXJxLWV4MjpFc20tcGFzcy0xMjM0IQ=="
+      },
+      "body" : {
+        "collapse" : {
+          "field" : "n"
+        },
+        "sort" : [
+          {
+            "docid" : "desc"
+          }
+        ],
+        "_source" : false
+      },
+      "status" : 200,
+      "response" : {
+        "hits" : {
+          "total" : {
+            "value" : 4
+          },
+          "hits" : [
+            {
+              "_id" : "v2",
+              "sort" : [
+                "v2"
+              ]
+            }
+          ]
+        }
+      },
+      "response_headers" : {
+        "content-type" : "application/json; charset=UTF-8"
+      }
+    },
+    {
+      "req" : "POST /esm-rq-1/_search?filter_path=hits.total.value,hits.hits._id,hits.hits.sort,hits.hits.fields,suggest,aggregations.t.buckets,error.root_cause.type,error.root_cause.reason,error.failed_shards.reason.caused_by.type,error.failed_shards.reason.caused_by.reason,status",
+      "headers" : {
+        "Authorization" : "Basic ZXNtLXJxLWV4MjpFc20tcGFzcy0xMjM0IQ=="
+      },
+      "body" : {
+        "collapse" : {
+          "field" : "nosuch"
+        }
+      },
+      "status" : 400,
+      "response" : {
+        "error" : {
+          "root_cause" : [
+            {
+              "type" : "illegal_argument_exception",
+              "reason" : "no mapping found for `nosuch` in order to collapse on"
+            }
+          ],
+          "type" : "search_phase_execution_exception",
+          "reason" : "all shards failed",
+          "phase" : "query",
+          "grouped" : true,
+          "failed_shards" : [
+            {
+              "shard" : 0,
+              "index" : "esm-rq-1",
+              "node" : "_aJPQ3IWS1iEmAafzLq5ug",
+              "reason" : {
+                "type" : "illegal_argument_exception",
+                "reason" : "no mapping found for `nosuch` in order to collapse on"
+              }
+            }
+          ],
+          "caused_by" : {
+            "type" : "illegal_argument_exception",
+            "reason" : "no mapping found for `nosuch` in order to collapse on",
+            "caused_by" : {
+              "type" : "illegal_argument_exception",
+              "reason" : "no mapping found for `nosuch` in order to collapse on"
+            }
+          }
+        },
+        "status" : 400
+      },
+      "response_headers" : {
+        "content-type" : "application/json; charset=UTF-8"
+      }
+    },
+    {
+      "req" : "POST /esm-rq-1/_search?filter_path=hits.total.value,hits.hits._id,hits.hits.sort,hits.hits.fields,suggest,aggregations.t.buckets,error.root_cause.type,error.root_cause.reason,error.failed_shards.reason.caused_by.type,error.failed_shards.reason.caused_by.reason,status",
+      "headers" : {
+        "Authorization" : "Basic ZXNtLXJxLWV4OkVzbS1wYXNzLTEyMzQh"
+      },
+      "body" : {
+        "size" : 0,
+        "suggest" : {
+          "t" : {
+            "text" : "s11",
+            "term" : {
+              "field" : "secret",
+              "suggest_mode" : "always"
+            }
+          }
+        }
+      },
+      "note" : "suggesters on one: no options",
+      "status" : 200,
+      "response" : {
+        "hits" : {
+          "total" : {
+            "value" : 0
+          }
+        },
+        "suggest" : {
+          "t" : [
+            {
+              "text" : "s11",
+              "offset" : 0,
+              "length" : 3,
+              "options" : [ ]
+            }
+          ]
+        }
+      },
+      "response_headers" : {
+        "content-type" : "application/json; charset=UTF-8"
+      }
+    },
+    {
+      "req" : "POST /esm-rq-1/_search?filter_path=hits.total.value,hits.hits._id,hits.hits.sort,hits.hits.fields,suggest,aggregations.t.buckets,error.root_cause.type,error.root_cause.reason,error.failed_shards.reason.caused_by.type,error.failed_shards.reason.caused_by.reason,status",
+      "headers" : {
+        "Authorization" : "Basic ZXNtLXJxLWV4MjpFc20tcGFzcy0xMjM0IQ=="
+      },
+      "body" : {
+        "size" : 0,
+        "suggest" : {
+          "t" : {
+            "text" : "aple zebr",
+            "term" : {
+              "field" : "title"
+            }
+          }
+        }
+      },
+      "status" : 200,
+      "response" : {
+        "hits" : {
+          "total" : {
+            "value" : 0
+          }
+        },
+        "suggest" : {
+          "t" : [
+            {
+              "text" : "aple",
+              "offset" : 0,
+              "length" : 4,
+              "options" : [ ]
+            },
+            {
+              "text" : "zebr",
+              "offset" : 5,
+              "length" : 4,
+              "options" : [ ]
+            }
+          ]
+        }
+      },
+      "response_headers" : {
+        "content-type" : "application/json; charset=UTF-8"
+      }
+    },
+    {
+      "req" : "POST /esm-rq-1/_search?filter_path=hits.total.value,hits.hits._id,hits.hits.sort,hits.hits.fields,suggest,aggregations.t.buckets,error.root_cause.type,error.root_cause.reason,error.failed_shards.reason.caused_by.type,error.failed_shards.reason.caused_by.reason,status",
+      "headers" : {
+        "Authorization" : "Basic ZXNtLXJxLWV4MjpFc20tcGFzcy0xMjM0IQ=="
+      },
+      "body" : {
+        "size" : 0,
+        "suggest" : {
+          "p" : {
+            "text" : "aple",
+            "phrase" : {
+              "field" : "title"
+            }
+          }
+        }
+      },
+      "status" : 200,
+      "response" : {
+        "hits" : {
+          "total" : {
+            "value" : 0
+          }
+        },
+        "suggest" : {
+          "p" : [
+            {
+              "text" : "aple",
+              "offset" : 0,
+              "length" : 4,
+              "options" : [ ]
+            }
+          ]
+        }
+      },
+      "response_headers" : {
+        "content-type" : "application/json; charset=UTF-8"
+      }
+    },
+    {
+      "req" : "POST /esm-rq-1/_search?filter_path=hits.total.value,hits.hits._id,hits.hits.sort,hits.hits.fields,suggest,aggregations.t.buckets,error.root_cause.type,error.root_cause.reason,error.failed_shards.reason.caused_by.type,error.failed_shards.reason.caused_by.reason,status",
+      "headers" : {
+        "Authorization" : "Basic ZXNtLXJxLWV4MjpFc20tcGFzcy0xMjM0IQ=="
+      },
+      "body" : {
+        "size" : 0,
+        "suggest" : {
+          "c" : {
+            "prefix" : "A",
+            "completion" : {
+              "field" : "sugg"
+            }
+          }
+        }
+      },
+      "status" : 200,
+      "response" : {
+        "hits" : {
+          "total" : {
+            "value" : 0
+          }
+        },
+        "suggest" : {
+          "c" : [
+            {
+              "text" : "A",
+              "offset" : 0,
+              "length" : 1,
+              "options" : [ ]
+            }
+          ]
+        }
+      },
+      "response_headers" : {
+        "content-type" : "application/json; charset=UTF-8"
+      }
+    },
+    {
+      "req" : "POST /esm-rq-1/_search?filter_path=hits.total.value,hits.hits._id,hits.hits.sort,hits.hits.fields,suggest,aggregations.t.buckets,error.root_cause.type,error.root_cause.reason,error.failed_shards.reason.caused_by.type,error.failed_shards.reason.caused_by.reason,status",
+      "headers" : {
+        "Authorization" : "Basic ZXNtLXJxLWV4MjpFc20tcGFzcy0xMjM0IQ=="
+      },
+      "body" : {
+        "size" : 0,
+        "suggest" : {
+          "t" : {
+            "text" : "aple",
+            "term" : {
+              "field" : "nosuch"
+            }
+          }
+        }
+      },
+      "note" : "a term suggester on a field no mapping has fails the shard",
+      "status" : 400,
+      "response" : {
+        "error" : {
+          "root_cause" : [
+            {
+              "type" : "illegal_argument_exception",
+              "reason" : "no mapping found for field [nosuch]"
+            }
+          ],
+          "type" : "search_phase_execution_exception",
+          "reason" : "all shards failed",
+          "phase" : "query",
+          "grouped" : true,
+          "failed_shards" : [
+            {
+              "shard" : 0,
+              "index" : "esm-rq-1",
+              "node" : "_aJPQ3IWS1iEmAafzLq5ug",
+              "reason" : {
+                "type" : "illegal_argument_exception",
+                "reason" : "no mapping found for field [nosuch]"
+              }
+            }
+          ],
+          "caused_by" : {
+            "type" : "illegal_argument_exception",
+            "reason" : "no mapping found for field [nosuch]",
+            "caused_by" : {
+              "type" : "illegal_argument_exception",
+              "reason" : "no mapping found for field [nosuch]"
+            }
+          }
+        },
+        "status" : 400
+      },
+      "response_headers" : {
+        "content-type" : "application/json; charset=UTF-8"
+      }
+    },
+    {
+      "req" : "POST /esm-rq-1/_search?filter_path=hits.total.value,hits.hits._id,hits.hits.sort,hits.hits.fields,suggest,aggregations.t.buckets,error.root_cause.type,error.root_cause.reason,error.failed_shards.reason.caused_by.type,error.failed_shards.reason.caused_by.reason,status",
+      "headers" : {
+        "Authorization" : "Basic ZXNtLXJxLWV4OkVzbS1wYXNzLTEyMzQh"
+      },
+      "body" : {
+        "size" : 1,
+        "sort" : [
+          {
+            "docid" : "asc"
+          }
+        ],
+        "_source" : false,
+        "docvalue_fields" : [
+          "secret",
+          "docid"
+        ]
+      },
+      "note" : "and it is no doc value field, matches nothing, has no bucket and no capabilities",
+      "status" : 200,
+      "response" : {
+        "hits" : {
+          "total" : {
+            "value" : 4
+          },
+          "hits" : [
+            {
+              "_id" : "h1",
+              "fields" : {
+                "docid" : [
+                  "h1"
+                ]
+              },
+              "sort" : [
+                "h1"
+              ]
+            }
+          ]
+        }
+      },
+      "response_headers" : {
+        "content-type" : "application/json; charset=UTF-8"
+      }
+    },
+    {
+      "req" : "POST /esm-rq-1/_search?filter_path=hits.total.value,hits.hits._id,hits.hits.sort,hits.hits.fields,suggest,aggregations.t.buckets,error.root_cause.type,error.root_cause.reason,error.failed_shards.reason.caused_by.type,error.failed_shards.reason.caused_by.reason,status",
+      "headers" : {
+        "Authorization" : "Basic ZXNtLXJxLWV4OkVzbS1wYXNzLTEyMzQh"
+      },
+      "body" : {
+        "size" : 0,
+        "query" : {
+          "exists" : {
+            "field" : "secret"
+          }
+        }
+      },
+      "status" : 200,
+      "response" : {
+        "hits" : {
+          "total" : {
+            "value" : 0
+          }
+        }
+      },
+      "response_headers" : {
+        "content-type" : "application/json; charset=UTF-8"
+      }
+    },
+    {
+      "req" : "POST /esm-rq-1/_search?filter_path=hits.total.value,hits.hits._id,hits.hits.sort,hits.hits.fields,suggest,aggregations.t.buckets,error.root_cause.type,error.root_cause.reason,error.failed_shards.reason.caused_by.type,error.failed_shards.reason.caused_by.reason,status",
+      "headers" : {
+        "Authorization" : "Basic ZXNtLXJxLWV4OkVzbS1wYXNzLTEyMzQh"
+      },
+      "body" : {
+        "size" : 0,
+        "aggs" : {
+          "t" : {
+            "terms" : {
+              "field" : "secret"
+            }
+          }
+        }
+      },
+      "status" : 200,
+      "response" : {
+        "hits" : {
+          "total" : {
+            "value" : 4
+          }
+        },
+        "aggregations" : {
+          "t" : {
+            "buckets" : [ ]
+          }
+        }
+      },
+      "response_headers" : {
+        "content-type" : "application/json; charset=UTF-8"
+      }
+    },
+    {
+      "req" : "GET /esm-rq-1/_field_caps?fields=secret,docid&filter_path=fields",
+      "headers" : {
+        "Authorization" : "Basic ZXNtLXJxLWV4OkVzbS1wYXNzLTEyMzQh"
+      },
+      "status" : 200,
+      "response" : {
+        "fields" : {
+          "docid" : {
+            "keyword" : {
+              "type" : "keyword",
+              "searchable" : true,
+              "aggregatable" : true
+            }
+          }
+        }
+      },
+      "response_headers" : {
+        "content-type" : "application/json; charset=UTF-8"
+      }
+    },
+    {
+      "req" : "DELETE /_plugins/_security/api/internalusers/esm-rq-dr",
+      "status" : 200,
+      "response" : {
+        "status" : "OK",
+        "message" : "'esm-rq-dr' deleted."
+      },
+      "response_headers" : {
+        "content-type" : "application/json; charset=UTF-8"
+      }
+    },
+    {
+      "req" : "DELETE /_plugins/_security/api/roles/esm-rq-dr",
+      "status" : 200,
+      "response" : {
+        "status" : "OK",
+        "message" : "'esm-rq-dr' deleted."
+      },
+      "response_headers" : {
+        "content-type" : "application/json; charset=UTF-8"
+      }
+    },
+    {
+      "req" : "DELETE /_plugins/_security/api/internalusers/esm-rq-ex",
+      "status" : 200,
+      "response" : {
+        "status" : "OK",
+        "message" : "'esm-rq-ex' deleted."
+      },
+      "response_headers" : {
+        "content-type" : "application/json; charset=UTF-8"
+      }
+    },
+    {
+      "req" : "DELETE /_plugins/_security/api/roles/esm-rq-ex",
+      "status" : 200,
+      "response" : {
+        "status" : "OK",
+        "message" : "'esm-rq-ex' deleted."
+      },
+      "response_headers" : {
+        "content-type" : "application/json; charset=UTF-8"
+      }
+    },
+    {
+      "req" : "DELETE /_plugins/_security/api/internalusers/esm-rq-ex2",
+      "status" : 200,
+      "response" : {
+        "status" : "OK",
+        "message" : "'esm-rq-ex2' deleted."
+      },
+      "response_headers" : {
+        "content-type" : "application/json; charset=UTF-8"
+      }
+    },
+    {
+      "req" : "DELETE /_plugins/_security/api/roles/esm-rq-ex2",
+      "status" : 200,
+      "response" : {
+        "status" : "OK",
+        "message" : "'esm-rq-ex2' deleted."
+      },
+      "response_headers" : {
+        "content-type" : "application/json; charset=UTF-8"
+      }
+    },
+    {
+      "req" : "DELETE /_plugins/_security/api/internalusers/esm-rq-inc",
+      "status" : 200,
+      "response" : {
+        "status" : "OK",
+        "message" : "'esm-rq-inc' deleted."
+      },
+      "response_headers" : {
+        "content-type" : "application/json; charset=UTF-8"
+      }
+    },
+    {
+      "req" : "DELETE /_plugins/_security/api/roles/esm-rq-inc",
+      "status" : 200,
+      "response" : {
+        "status" : "OK",
+        "message" : "'esm-rq-inc' deleted."
+      },
+      "response_headers" : {
+        "content-type" : "application/json; charset=UTF-8"
+      }
+    },
+    {
+      "req" : "DELETE /_plugins/_security/api/internalusers/esm-rq-nst",
+      "status" : 200,
+      "response" : {
+        "status" : "OK",
+        "message" : "'esm-rq-nst' deleted."
+      },
+      "response_headers" : {
+        "content-type" : "application/json; charset=UTF-8"
+      }
+    },
+    {
+      "req" : "DELETE /_plugins/_security/api/roles/esm-rq-nst",
+      "status" : 200,
+      "response" : {
+        "status" : "OK",
+        "message" : "'esm-rq-nst' deleted."
+      },
+      "response_headers" : {
+        "content-type" : "application/json; charset=UTF-8"
+      }
+    },
+    {
+      "req" : "DELETE /_plugins/_security/api/internalusers/esm-rq-inc2",
+      "status" : 200,
+      "response" : {
+        "status" : "OK",
+        "message" : "'esm-rq-inc2' deleted."
+      },
+      "response_headers" : {
+        "content-type" : "application/json; charset=UTF-8"
+      }
+    },
+    {
+      "req" : "DELETE /_plugins/_security/api/roles/esm-rq-inc2",
+      "status" : 200,
+      "response" : {
+        "status" : "OK",
+        "message" : "'esm-rq-inc2' deleted."
+      },
+      "response_headers" : {
+        "content-type" : "application/json; charset=UTF-8"
+      }
+    },
+    {
+      "req" : "DELETE /_plugins/_security/api/internalusers/esm-rq-mk",
+      "status" : 200,
+      "response" : {
+        "status" : "OK",
+        "message" : "'esm-rq-mk' deleted."
+      },
+      "response_headers" : {
+        "content-type" : "application/json; charset=UTF-8"
+      }
+    },
+    {
+      "req" : "DELETE /_plugins/_security/api/roles/esm-rq-mk",
+      "status" : 200,
+      "response" : {
+        "status" : "OK",
+        "message" : "'esm-rq-mk' deleted."
+      },
+      "response_headers" : {
+        "content-type" : "application/json; charset=UTF-8"
+      }
+    },
+    {
+      "req" : "DELETE /_plugins/_security/api/internalusers/esm-rq-pl",
+      "status" : 200,
+      "response" : {
+        "status" : "OK",
+        "message" : "'esm-rq-pl' deleted."
+      },
+      "response_headers" : {
+        "content-type" : "application/json; charset=UTF-8"
+      }
+    },
+    {
+      "req" : "DELETE /_plugins/_security/api/roles/esm-rq-pl",
+      "status" : 200,
+      "response" : {
+        "status" : "OK",
+        "message" : "'esm-rq-pl' deleted."
+      },
+      "response_headers" : {
+        "content-type" : "application/json; charset=UTF-8"
+      }
+    },
+    {
+      "req" : "DELETE /_plugins/_security/api/internalusers/esm-rq-none",
+      "status" : 200,
+      "response" : {
+        "status" : "OK",
+        "message" : "'esm-rq-none' deleted."
+      },
+      "response_headers" : {
+        "content-type" : "application/json; charset=UTF-8"
+      }
+    },
+    {
+      "req" : "DELETE /_plugins/_security/api/roles/esm-rq-none",
+      "status" : 200,
+      "response" : {
+        "status" : "OK",
+        "message" : "'esm-rq-none' deleted."
+      },
+      "response_headers" : {
+        "content-type" : "application/json; charset=UTF-8"
+      }
+    },
+    {
+      "req" : "DELETE /esm-rq-1",
+      "status" : 200,
+      "response" : {
+        "acknowledged" : true
+      },
+      "response_headers" : {
+        "content-type" : "application/json; charset=UTF-8"
+      }
+    }
+  ]
+}
