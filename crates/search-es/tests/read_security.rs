@@ -3622,14 +3622,14 @@ async fn send(c: &Cluster, method: &str, uri: &str, body: &str, who: &Sender) ->
 }
 
 /// An answer without what differs between two runs of one request (`took`, a context's id) or
-/// says only that a remote was named (`_clusters`), and with the loopback's `loop:items` as the
-/// local `items`.
+/// says only that a remote was named (`_clusters`), and with the loopback's names (`loop:items`)
+/// as the local ones (`items`).
 fn settled(text: &str) -> String {
     fn walk(v: Value) -> Value {
         match v {
             Value::Obj(m) => Value::Obj(m.into_iter().filter(|(k, _)| !matches!(k.as_str(), "took" | "_scroll_id" | "pit_id" | "id" | "_clusters")).map(|(k, v)| (k, walk(v))).collect()),
             Value::Arr(a) => Value::Arr(a.into_iter().map(walk).collect()),
-            Value::Str(s) => Value::Str(s.replace("loop:items", "items")),
+            Value::Str(s) => Value::Str(s.replace("loop:", "")),
             other => other,
         }
     }
@@ -3651,8 +3651,18 @@ async fn reads_of(c: &Cluster, index: &str, who: &Sender) -> Vec<(String, u16, S
         ("terms enum", "POST", "_terms_enum", r#"{"field":"tag"}"#),
         ("graph", "POST", "_graph/explore", r#"{"query":{"match_all":{}},"controls":{"use_significance":false,"sample_size":100},"vertices":[{"field":"tag","min_doc_count":1,"shard_min_doc_count":1}]}"#),
         ("a vector tile", "GET", "_mvt/loc/0/0/0", ""),
+        // What names the index in its answer, or in its own grammar.
+        ("field caps", "GET", "_field_caps?fields=t*,n", ""),
+        ("resolve", "GET", "/_resolve/index/{I}", ""),
+        ("eql events", "POST", "_eql/search", r#"{"query":"any where n > 0","size":10}"#),
+        ("an eql sequence", "POST", "_eql/search", r#"{"query":"sequence [any where n == 1] [any where n == 2]"}"#),
+        ("sql", "POST", "/_sql?format=json", r#"{"query":"SELECT n, tenant FROM \"{I}\" ORDER BY n"}"#),
+        ("es|ql", "POST", "/_query?filter_path=columns,values", r#"{"query":"FROM {I} METADATA _index | KEEP n, tenant, _index | SORT n"}"#),
     ] {
-        let (s, text) = send(c, m, &format!("/{index}/{path}"), body, who).await;
+        // (In a body the expression is as written, not as a path encodes it.)
+        let written = index.replace("%3C", "<").replace("%3E", ">");
+        let uri = if path.starts_with('/') { path.replace("{I}", index) } else { format!("/{index}/{path}") };
+        let (s, text) = send(c, m, &uri, &body.replace("{I}", &written), who).await;
         // A tile is bytes, with its own timings: its hits are counted by the index name each holds.
         let answer = if path.starts_with("_mvt") && s == 200 { format!("{} hits in the tile", text.matches("items").count()) } else { settled(&text) };
         out.push((what.to_string(), s, answer));
@@ -3677,7 +3687,7 @@ async fn reads_of(c: &Cluster, index: &str, who: &Sender) -> Vec<(String, u16, S
 /// A loopback remote is this node's own indices, and reading them through it is the local
 /// read: `loop:items` answers each reader exactly what `items` answers it, for every request
 /// that reads a loopback (`_count`, a search, a scroll, a point in time, `_terms_enum`,
-/// `_graph/explore`, a vector tile). A role query, field level security, the per-index route's
+/// `_graph/explore`, a vector tile, `_field_caps`, `_resolve/index`, EQL, SQL and ES|QL). A role query, field level security, the per-index route's
 /// scope and a browser key's filter each bound it as they bound the local read: a loopback is
 /// never a way around a restriction. `_rank_eval` names no remote unless a superuser asks.
 #[tokio::test]
@@ -3686,11 +3696,11 @@ async fn a_loopback_remote_reads_exactly_as_the_local_request() {
     cfg.unsealed_secrets = true;
     cfg.links = Some(std::sync::Arc::new(FarLink));
     let c = Cluster::open(cfg, std::sync::Arc::new(search_es::MemoryStore::new())).await.unwrap();
-    let mapping = r#"{"settings":{"number_of_shards":1},"mappings":{"properties":{"tenant":{"type":"keyword"},"tag":{"type":"keyword"},"n":{"type":"integer"},"loc":{"type":"geo_point"},"body":{"type":"text"}}}}"#;
+    let mapping = r#"{"settings":{"number_of_shards":1},"mappings":{"properties":{"tenant":{"type":"keyword"},"tag":{"type":"keyword"},"n":{"type":"integer"},"loc":{"type":"geo_point"},"body":{"type":"text"},"@timestamp":{"type":"date"}}}}"#;
     for (m, u, b) in [
         ("PUT", "/items", mapping),
         ("PUT", "/items2", mapping),
-        ("PUT", "/items2/_doc/9?refresh=true", r#"{"tenant":"a","tag":"u9","n":9,"loc":{"lat":1,"lon":1},"body":"quick fox"}"#),
+        ("PUT", "/items2/_doc/9?refresh=true", r#"{"tenant":"a","tag":"u9","n":9,"loc":{"lat":1,"lon":1},"body":"quick fox","@timestamp":"2026-01-09T00:00:00Z"}"#),
         ("PUT", "/other", mapping),
         ("PUT", "/other/_doc/1?refresh=true", r#"{"tenant":"a","tag":"o1","n":1}"#),
         ("POST", "/_aliases", r#"{"actions":[{"add":{"index":"items","alias":"al-a","filter":{"term":{"tenant":"a"}}}}]}"#),
@@ -3705,7 +3715,7 @@ async fn a_loopback_remote_reads_exactly_as_the_local_request() {
         ("PUT", "/_security/user/al", r#"{"password":"al-password-1","roles":["al"]}"#),
         ("PUT", "/_security/role/full", r#"{"indices":[{"names":["items"],"privileges":["read"]}]}"#),
         ("PUT", "/_security/role/dls", r#"{"indices":[{"names":["items"],"privileges":["read"],"query":{"term":{"tenant":"a"}}}]}"#),
-        ("PUT", "/_security/role/fls", r#"{"indices":[{"names":["items"],"privileges":["read"],"field_security":{"grant":["tenant","n","loc","body"]}}]}"#),
+        ("PUT", "/_security/role/fls", r#"{"indices":[{"names":["items"],"privileges":["read"],"field_security":{"grant":["tenant","n","loc","body","@timestamp"]}}]}"#),
         ("PUT", "/_security/user/full", r#"{"password":"full-password-1","roles":["full"]}"#),
         ("PUT", "/_security/user/dls", r#"{"password":"dls-password-1","roles":["dls"]}"#),
         ("PUT", "/_security/user/fls", r#"{"password":"fls-password-1","roles":["fls"]}"#),
@@ -3714,7 +3724,7 @@ async fn a_loopback_remote_reads_exactly_as_the_local_request() {
         assert!(s < 300, "{m} {u}: {s} {}", v.to_json());
     }
     for i in 1..=4 {
-        let doc = format!(r#"{{"tenant":"{}","tag":"t{i}","n":{i},"loc":{{"lat":1,"lon":1}},"body":"quick fox"}}"#, if i <= 2 { "a" } else { "b" });
+        let doc = format!(r#"{{"tenant":"{}","tag":"t{i}","n":{i},"loc":{{"lat":1,"lon":1}},"body":"quick fox","@timestamp":"2026-01-0{i}T00:00:00Z"}}"#, if i <= 2 { "a" } else { "b" });
         assert_eq!(call(&c, "PUT", &format!("/items/_doc/{i}?refresh=true"), &doc, None).await.0, 201);
     }
     let key = r#"{"name":"page","metadata":{"roll_browser":{"limits":{"allow_scripts":true}}},"role_descriptors":{"roll_browser":{"indices":[{"names":["items"],"privileges":["read"],"query":{"term":{"tenant":"a"}}}]}}}"#;
@@ -3834,6 +3844,15 @@ async fn a_loopback_remote_reads_exactly_as_the_local_request() {
             let text = String::from_utf8_lossy(&r.body).into_owned();
             assert!(r.status == 403 && !text.contains("t1") && !text.contains(r#""count""#), "a linked cluster's request naming a loopback, {index}/{path}: {} {text}", r.status);
         }
+    }
+
+    for (m, uri) in [("GET", "/loop:items/_field_caps?fields=tag"), ("GET", "/_resolve/index/loop:items"), ("GET", "/_resolve/index/loop:it*")] {
+        let mut req = EsRequest::new(m, uri);
+        req.headers.push(("Authorization".into(), link_key.clone()));
+        req.headers.push(("x-roll-remote-access".into(), access.to_string()));
+        let r = search_es::handle(&c, req).await;
+        let text = String::from_utf8_lossy(&r.body).into_owned();
+        assert!(r.status == 403 && !text.contains(r#""keyword""#) && !text.contains(r#""name""#), "a linked cluster's request naming a loopback, {uri}: {} {text}", r.status);
     }
 
     // A request the gate refuses is refused by the gate, whatever its expressions would plan
