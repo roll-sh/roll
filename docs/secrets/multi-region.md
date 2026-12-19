@@ -335,8 +335,8 @@ so a client never gets an answer older than one it already had:
 - The node waits up to 1.5 s for it (a write's `seq` is the next beat's, up to a second later,
   plus the replica's lag). One waiting read at a time reads the replica's beacon, every 50 ms; the
   others watch what it reads. A node holds at most 256 waiting reads, and at most 8 from one
-  client address: the wait comes before anyone has said who the caller is, so past those a read
-  goes to the home at once.
+  client (one address, or an IPv6 address's /56: one customer's addresses): the wait comes before
+  anyone has said who the caller is, so past those a read goes to the home at once.
 - If the replica doesn't reach `N` in that time, the read goes to the home as it came, as a read
   the replica can't answer does.
 - A `seq` the home can't have given yet (more than 2^20 past the newest this node has seen) goes
@@ -574,27 +574,51 @@ The spool is roll-region's, so roll-access spools its own grant-use rows the sam
     the write. Nothing is written for it: one more write per request would contend on the
     beacon's one row across the home's nodes and double a single node's fsyncs. A read waits up to
     a beat for it (above). The home does this for every successful request of roll secrets that
-    isn't a read (`roll_secrets::region::writes`: not a `GET`, not a route a region answers
+    isn't a read (`roll_secrets::region::stamp`: not a `GET`, not a route a region answers
     itself, and not a `POST` that changes nothing read back, such as transit's operations or a
     diff). A login is a write: its grant is read back in a region.
+  - A write outside roll secrets that a region's reads rest on, the same way (rolld's
+    `region::stamps`, the same `roll_region::stamp` layer over the whole API): roll-access's
+    (`/v1/access`: a token made or revoked, its rules, an OAuth token, a workload identity's
+    grant), roll accounts' (a sign-in, a step-up confirmation), the workspace's (a project, a
+    member, a role) and those of the products that write into roll secrets in process (roll
+    apps' variables, roll search's stored passwords, previews). The beacon is one row of the
+    system database, which a replica replays whole in order, so a replica that has the beat has
+    the grant, the session or the membership too. Their reads carry nothing: a region sends them
+    home. Roll's MCP server's answers carry nothing either (a tool's route is called in process,
+    and MCP clients keep no `seq`).
   - A read's answer at the home: the `seq` the beacon is at, so a client that moves to a read
     region doesn't read older than the last beat before that read.
   - A local answer in a read region: the `seq` its replica had reached.
 
   Clients send the highest they've seen for a project as `X-Roll-Min-Seq` (4.2), so a write is
-  read back from any region, and a watch never goes backward after a move. Digests and delta
+  read back from any region, and a watch never goes backward after a move. The wait comes before
+  the gate, so the caller's own credential is read from a replica that has it.
+  - **A grant miss.** A token or session cookie a region's replica doesn't know goes to the home
+    as it came, with or without `X-Roll-Min-Seq`: the home decides it, so a token made a moment
+    ago is never a 401 in a region, even used from a machine that never saw its `seq`. It costs a
+    hop only for a token roll could have made (its checksum is checked first) or a session cookie,
+    and a region already forwards any write. A grant narrowed or a member removed that the
+    replica hasn't replayed is still honoured there until it has (4.3's ledger closes that; not
+    built yet). Digests and delta
   stamps are computed from rows, so they agree across regions holding the same rows.
   - `roll` (`roll secrets`, `roll run`, the local agent) keeps the newest per API and project, and
-    a login's outside any project, sent with every one of that project's requests. It keeps them in
-    the process and in `~/.config/roll/seq.json` for 2 minutes (past a minute, any region that
-    answers from its replica has them), so `roll secrets set` then `roll run` in CI reads the new
-    value near any region.
+    outside any project the seq of a login and of every other product's answer (`roll token
+    create`, `roll token narrow`, a member added), sent with every one of that project's requests
+    to roll secrets. It keeps them in the process and in `~/.config/roll/seq.json` for 2 minutes
+    (past a minute, any region that answers from its replica has them), so `roll secrets set` then
+    `roll run` in CI reads the new value near any region, and `roll token create` then `roll run`
+    with the new token reads with it.
+  - The dashboard (`apps/dashboard/src/lib/secrets-seq.ts`) keeps the newest per project, and
+    outside any, in memory, from every answer, and sends it on every request to roll secrets.
   - The runtime clients (`packages/secrets`, Go, Python, Java, .NET and Ruby) keep the newest per
     client, in memory only. Their surfaces don't change: the token is the client's own bookkeeping.
     A header that isn't 1 to 20 digits (at most 2^64 - 1) is ignored, and a smaller one never
-    replaces it.
-  - rolld's CORS exposes `X-Roll-Seq` and allows `X-Roll-Min-Seq`, so a browser client does the
-    same.
+    replaces it, except the home's (no `X-Roll-Region`) more than 60 beats behind: the home's
+    beacon went back (a restore), so it replaces the kept one, and in `roll` and the dashboard
+    every other kept one past it.
+  - rolld's CORS exposes `X-Roll-Seq` and `X-Roll-Region` and allows `X-Roll-Min-Seq`, so a
+    browser client does the same.
 - **Fallback file.** The fallback file is still the last resort, used after every region has
   failed.
 - **Shared test vectors.** The cases go in `sdk/testdata/region-failover.json`, checked by

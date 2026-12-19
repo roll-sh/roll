@@ -53,9 +53,10 @@ pub const ANSWER_MAX: usize = 64 << 20;
 /// Where the home answers its beacon's `seq`, to signed asks only.
 pub const BEACON_PATH: &str = "/internal/region/beacon";
 
-/// On a local answer: the beacon `seq` the replica had reached. On the home's answer to a write:
-/// the `seq` of the first beat after the write committed, so any replica that has it has the
-/// write; to a read, the `seq` the beacon was at (4.8's `X-Roll-Seq`).
+/// On a local answer: the beacon `seq` the replica had reached. On the home's answer to a write
+/// (roll secrets', or another product's a read region's reads rest on: [`Stamp`]): the `seq` of
+/// the first beat after the write committed, so any replica that has it has the write; to a read,
+/// the `seq` the beacon was at (4.8's `X-Roll-Seq`).
 pub const SEQ_HEADER: &str = "x-roll-seq";
 /// On a request: the beacon `seq` its answer must reflect at least (4.8's `X-Roll-Min-Seq`), a
 /// `X-Roll-Seq` the client saw. A read region answers from its replica only once the replica has
@@ -70,8 +71,9 @@ pub const CATCH_UP_EVERY: Duration = Duration::from_millis(50);
 /// Reads that wait on the replica at once on a node; past it, a read the replica can't answer yet
 /// goes home at once.
 pub const MIN_SEQ_WAITERS: usize = 256;
-/// Of those, the most one client address has waiting at once: a `X-Roll-Min-Seq` waits before
-/// anyone has said who the caller is, so past it that client's read goes home at once.
+/// Of those, the most one client (an address, or an IPv6 address's /56) has waiting at once: a
+/// `X-Roll-Min-Seq` waits before anyone has said who the caller is, so past it that client's read
+/// goes home at once.
 pub const MIN_SEQ_WAITERS_PER_CLIENT: usize = 8;
 /// How far past the newest home `seq` this node has seen a `X-Roll-Min-Seq` is still waited for:
 /// the home's beats and writes between two asks, generously. Past it, the `seq` isn't one the home

@@ -6640,7 +6640,8 @@ async fn a_token_made_at_the_home_works_at_once_in_a_lagging_read_region() {
     let sessions = Arc::new(ReplicaSessions(d.people.clone(), Default::default()));
     let gate = roll_auth::Gate::with_sessions(Some(roll_auth::AdminToken::new(OPERATOR).unwrap()), rules, sessions.clone(), roll_auth::Origins::Local, "http://localhost:3000");
     gate.set_authorizer(Arc::new(roll_access::evaluate::Evaluator(region_access.clone())));
-    let local = Router::new().route("/v1/workspace/projects", axum::routing::get(|| async { "answered in the region" })).layer(axum::middleware::from_fn_with_state(gate, roll_auth::check));
+    // JSON, as a product's list is: a person's answer is filtered to what they read.
+    let local = Router::new().route("/v1/workspace/projects", axum::routing::get(|| async { axum::Json(json!([])) })).layer(axum::middleware::from_fn_with_state(gate, roll_auth::check));
     let link = Arc::new(HomeLink(home.clone(), Default::default(), home_seq.clone()));
     let r = replica_seq.clone();
     let region = Arc::new(roll_region::Region::new("us-west-2", link.clone(), Arc::new(move || Ok(r.load(Ordering::SeqCst)))));
@@ -6670,7 +6671,7 @@ async fn a_token_made_at_the_home_works_at_once_in_a_lagging_read_region() {
     });
     let answer = get(vec![("authorization", format!("Bearer {token}")), ("x-roll-min-seq", seq)]).await;
     catch_up.await.unwrap();
-    assert_eq!((answer.0, answer.1, answer.2.as_str(), forwarded()), (StatusCode::OK, true, "answered in the region", 0), "from the replica, once it had the token");
+    assert_eq!((answer.0, answer.1, answer.2.as_str(), forwarded()), (StatusCode::OK, true, "[]", 0), "from the replica, once it had the token");
     // Without it, a token the replica doesn't have yet goes home, which knows it: a 200, never a
     // 401 (on Postgres the replica is the home's own schema, never behind).
     let frozen = std::env::var(code_sql::TEST_DATABASE_ENV).map_or(true, |u| u.trim().is_empty());
@@ -6685,7 +6686,7 @@ async fn a_token_made_at_the_home_works_at_once_in_a_lagging_read_region() {
     // Once it has replayed the sign-in, the region decides it itself.
     sessions.1.store(true, Ordering::SeqCst);
     let (status, local, body) = get(vec![("cookie", "roll_session=rls_usr_ada".to_string())]).await;
-    assert_eq!((status, local, body.as_str(), forwarded()), (StatusCode::OK, true, "answered in the region", sent + 1));
+    assert_eq!((status, local, forwarded()), (StatusCode::OK, true, sent + 1), "{body}");
 }
 
 /// A read region's gate rows (docs/secrets/multi-region.md, 4.4): spooled there, merged at the home
