@@ -31861,6 +31861,13 @@ registers the catalog xmin and takes its own transaction lock (what that wait sl
 none), then waits. Permutation `s2lock s1cicwait s4begin s4lock s2unlock s4commit s1check` in `roll-cic-phases` (agent
 351's spec; reviewed by 351); mutant m1 (neither) makes it differ. `a352_ios_runs` shows its parallel plans again (18.6).
 
+Follow-up cand/a352-48: 18.6's LOCK holds that catalog snapshot only when its name's lookup misses the backend's
+cache. Behind a build: `BEGIN; LOCK t` and any REPEATABLE READ transaction deadlock, but a READ COMMITTED transaction
+that read t before its LOCK resolves the name from the cache, holds no xmin, and just waits (the index ends valid);
+roll deadlocked there too. Now the catalog xmin is registered only when the transaction holds no lock on the
+relation yet (`holds_lock`): the rule as far as one transaction goes. A name cached by an earlier transaction of the
+session (18.6 warm there too) still registers it: not modelled. Permutation `s4read` in `roll-cic-phases`.
+
 **Left.** (1) "idx_tup_read after a HOT update" is the planner's get_actual_variable_range probe, which 18.6 counts in
 pg_stat. Counting it in `scan::column_end_by_index` (branch `work-a352-38-stat`, golden `a352_hot_reads`, reviewed by
 356) matches a plain range but adds 4-10 scans in `a361_join_search`, `a360_nestloop_batches` and
