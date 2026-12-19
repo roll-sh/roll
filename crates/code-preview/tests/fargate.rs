@@ -134,7 +134,7 @@ async fn aws(State(f): State<Fake>, headers: HeaderMap, body: Bytes) -> Response
             e.next += 1;
             let arn = format!("arn:aws:ecs:us-east-1:1:task/roll/t{}", e.next);
             let task = json!({
-                "taskArn": arn, "taskDefinitionArn": req["taskDefinition"], "startedBy": req["startedBy"], "group": req["group"],
+                "taskArn": arn, "taskDefinitionArn": req["taskDefinition"], "startedBy": req["startedBy"], "group": req["group"], "tags": req["tags"],
                 "lastStatus": "PROVISIONING", "desiredStatus": "RUNNING",
                 "containers": [{ "name": "fetch", "lastStatus": "PENDING" }, { "name": "guard", "lastStatus": "PENDING" }, { "name": "run", "lastStatus": "PENDING" }],
             });
@@ -634,6 +634,26 @@ async fn env_as(caches: bool, browser: (bool, bool)) -> Env {
 
 /// `unread`: the preview template can't be read when the node starts (and until the test says).
 async fn env_built(caches: bool, browser: (bool, bool), unread: bool) -> Env {
+    env_full(caches, browser, unread, None).await
+}
+
+/// The fleet's proxy, as a closed task is told of it.
+const PROXY: &str = "http://10.80.1.5:3128";
+
+/// A stack with closed subnets (`PreviewsClosedEgress`), whose open tasks have a public IP as
+/// roll.sh's do.
+async fn env_closed() -> Env {
+    let closed = code_preview::fargate::ClosedEgress {
+        subnets: vec!["subnet-closed-a".into(), "subnet-closed-b".into()],
+        security_group: "sg-closed".into(),
+        proxy: PROXY.into(),
+        mirror: "1.dkr.ecr.us-east-1.amazonaws.com".into(),
+        registries: vec![("docker-hub".into(), "registry-1.docker.io".into()), ("ecr-public".into(), "public.ecr.aws".into())],
+    };
+    env_full(true, (false, false), false, Some(closed)).await
+}
+
+async fn env_full(caches: bool, browser: (bool, bool), unread: bool, closed: Option<code_preview::fargate::ClosedEgress>) -> Env {
     let fake = Fake(Arc::default());
     if unread {
         fake.0.lock().unreadable = Some("roll-preview".into());
@@ -659,13 +679,14 @@ async fn env_built(caches: bool, browser: (bool, bool), unread: bool) -> Env {
     let store = store().await;
     let scratch = tempfile::tempdir().unwrap();
     let cfg = FargateConfig {
+        public_ip: closed.is_some(),
+        closed,
         cluster: "roll-cloud".into(),
         subnets: vec!["subnet-iso-a".into(), "subnet-iso-b".into()],
         security_group: "sg-isolated".into(),
         check_task: "roll-check".into(),
         preview_task: "roll-preview".into(),
         sandbox_task: Some("roll-sandbox".into()),
-        public_ip: false,
         spot: false,
         preview_port,
         bucket: BUCKET.into(),
@@ -1474,4 +1495,85 @@ async fn a_template_not_read_yet_is_no_answer_about_a_browser_and_is_read_again(
 
     let untold = env_built(true, (false, true), true).await;
     assert_eq!(untold.fargate.can().browser, Browser::No, "a node that wasn't told to run one never does");
+}
+
+/// With the stack's closed subnets (`PreviewsClosedEgress`), a preview whose code is held to
+/// roll's products runs: its task has no public IP, in the closed subnets and security group,
+/// its image comes through the stack's mirror (the one registry it reaches), its code is told
+/// the fleet's proxy whatever its own env says, and the task carries its network's name in a tag
+/// the proxy reads back from ECS by the task's address. An open job beside it is as before.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_closed_previews_task_has_no_public_ip_and_reaches_out_only_through_the_fleets_proxy() {
+    use code_preview::Isolation;
+    let e = env_closed().await;
+    assert!(e.fargate.can().closed_egress, "a network closes here");
+    let network = e.fargate.network("pv_1", true).await.unwrap().expect("a closed network");
+    assert_eq!((network.name.as_str(), network.gateway.as_str(), network.closed), ("pv_1", PROXY, true));
+    assert_eq!(e.fargate.network("pv_1", false).await.unwrap(), None, "an open job shares no network");
+    let tree = tempfile::tempdir().unwrap();
+    std::fs::write(tree.path().join("index.html"), "closed\n").unwrap();
+    let mut job = code_preview::Job { keep: false, network: Some(network.clone()), ..service_job("roll-preview-closed", "serve", Some(8080)) };
+    job.env.push(("HTTPS_PROXY".into(), "http://elsewhere.example:3128".into()));
+    e.fargate.prepare(&job, tree.path()).await.unwrap();
+    let addr = e.fargate.start(&job.name, 8080).await.unwrap();
+    assert_eq!(addr.port(), e.preview_port, "nodes reach it on the preview port, as any preview");
+
+    let runs = e.fake.calls("RunTask");
+    assert_eq!(runs.len(), 1, "{runs:?}");
+    let vpc = &runs[0]["networkConfiguration"]["awsvpcConfiguration"];
+    assert_eq!(vpc["assignPublicIp"], "DISABLED", "{vpc}");
+    assert_eq!(vpc["subnets"], json!(["subnet-closed-a", "subnet-closed-b"]), "{vpc}");
+    assert_eq!(vpc["securityGroups"], json!(["sg-closed"]), "{vpc}");
+    assert_eq!(runs[0]["tags"], json!([{ "key": "roll:egress", "value": "pv_1" }]));
+    assert!(!runs[0].to_string().contains("sk-s3cr3t"), "the env stays in the bundle");
+    let family = runs[0]["taskDefinition"].as_str().unwrap().rsplit('/').next().unwrap().split(':').next().unwrap().to_string();
+    let image = e.fake.0.lock().defs[&family]["containerDefinitions"].as_array().unwrap().iter().find(|c| c["name"] == "run").unwrap()["image"].clone();
+    assert_eq!(image, "1.dkr.ecr.us-east-1.amazonaws.com/docker-hub/library/busybox:1.37", "pulled through the mirror");
+    let env = e.fake.0.lock().envs.values().next().cloned().unwrap();
+    for k in ["HTTPS_PROXY", "https_proxy", "HTTP_PROXY", "http_proxy"] {
+        assert!(env.contains(&format!("export {k}='{PROXY}'")), "{k} is the fleet's proxy: {env}");
+    }
+    assert!(!env.contains("elsewhere.example") && env.contains("export SESSION_KEY='sk-s3cr3t'"), "{env}");
+
+    // The proxy knows it by its address, from ECS; no other address is a closed task.
+    let ip: std::net::IpAddr = "127.0.0.1".parse().unwrap();
+    assert_eq!(e.fargate.closed_at(ip).await.as_deref(), Some("pv_1"));
+    assert_eq!(e.fargate.closed_at("10.81.9.9".parse().unwrap()).await, None);
+    assert!(e.fake.calls("DescribeTasks").iter().any(|c| c["include"] == json!(["TAGS"])), "its tags read from ECS");
+
+    // An image of a registry the mirror has no rule for can't be pulled there, and says so.
+    let elsewhere = code_preview::Job { image: "quay.io/acme/api:1".into(), ..job.clone() };
+    let refused = e.fargate.prepare(&elsewhere, tree.path()).await.unwrap_err();
+    let c = refused.downcast_ref::<code_preview::isolation::Couldnt>().expect("a Couldnt");
+    assert_eq!((c.cause, c.about), (Cause::Spec, Some(About::Image)), "{}", c.why);
+    assert!(c.why.contains("quay.io"), "{}", c.why);
+
+    // An open job beside it is as before: the isolated subnets, with a public IP, untagged.
+    let open = code_preview::Job { keep: false, ..service_job("roll-preview-open", "serve", Some(8080)) };
+    e.fargate.prepare(&open, tree.path()).await.unwrap();
+    e.fargate.start(&open.name, 8080).await.unwrap();
+    let runs = e.fake.calls("RunTask");
+    let vpc = &runs[1]["networkConfiguration"]["awsvpcConfiguration"];
+    assert_eq!((vpc["subnets"].clone(), vpc["securityGroups"].clone(), vpc["assignPublicIp"].clone()), (json!(["subnet-iso-a", "subnet-iso-b"]), json!(["sg-isolated"]), json!("ENABLED")));
+    assert!(runs[1]["tags"].is_null(), "{}", runs[1]);
+    e.fargate.remove(&job.name).await;
+    e.fargate.remove(&open.name).await;
+}
+
+/// Without the stack's closed subnets nothing changes: no network closes on Fargate, and a job
+/// that asks for one is refused, never run with the internet. Nothing is made for it.
+#[tokio::test(flavor = "multi_thread")]
+async fn without_the_stacks_closed_subnets_a_closed_network_is_refused() {
+    use code_preview::Isolation;
+    let e = env().await;
+    assert!(!e.fargate.can().closed_egress);
+    assert_eq!(e.fargate.network("pv_1", true).await.unwrap(), None, "no closed network to give");
+    let tree = tempfile::tempdir().unwrap();
+    std::fs::write(tree.path().join("index.html"), "closed\n").unwrap();
+    let network = code_preview::isolation::Network { name: "pv_1".into(), gateway: PROXY.into(), closed: true };
+    let job = code_preview::Job { keep: false, network: Some(network), ..service_job("roll-preview-closed", "serve", Some(8080)) };
+    let refused = e.fargate.prepare(&job, tree.path()).await.unwrap_err().to_string();
+    assert!(refused.contains("no route out") && refused.contains("wasn't started"), "{refused}");
+    assert!(e.fake.calls("RunTask").is_empty() && e.store.keys("code/").await.is_empty(), "nothing was made for it");
+    assert_eq!(e.fargate.closed_at("127.0.0.1".parse().unwrap()).await, None, "and no address is a closed task's");
 }
