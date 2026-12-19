@@ -168,16 +168,6 @@ export function routineWhen(x: Pick<ScheduledAsk, "cron" | "once" | "next_run_at
   return `Every ${m[1].replace(/s$/, "")} at ${at}`;
 }
 
-export const CONDITIONS: Record<Extract<NonNullable<ScheduledAsk["only_if"]>, string>, string> = {
-  default_branch_moved: "only if the default branch moved",
-  open_changes: "only if there are open changes",
-};
-
-/** A routine's check before the model, in words. */
-export function conditionText(c: NonNullable<ScheduledAsk["only_if"]>): string {
-  return typeof c === "string" ? CONDITIONS[c] : `only if ${c.service}'s ${c.environment} is failing`;
-}
-
 // ── a manager's team in the roster ──
 
 export interface Grouped<T> {

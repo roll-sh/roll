@@ -7,7 +7,7 @@ import { Select } from "@/components/agents/ui/select";
 import { Link } from "@/components/link";
 import { Switch } from "@/components/ui";
 import { viewerBots, type BotRow, type RoutineCondition, type ScheduledAsk, type ScheduledAskInput } from "@/lib/bots-api";
-import { conditionText, routineWhen } from "@/lib/bot-together";
+import { routineWhen } from "@/lib/bot-together";
 import { ApiError } from "@/lib/code-call";
 import { botAppHref } from "@/lib/bots-panel";
 import { ago, formatDateTime } from "@/lib/time";
@@ -15,6 +15,16 @@ import { DotLine, Failed, field, ghost, Rows, Section, solid, useLoad } from "./
 import { errorText } from "@/lib/error-text";
 import { useNow } from "./clock";
 import { StateGlyph } from "./state-glyph";
+
+const CONDITIONS: Record<Extract<RoutineCondition, string>, string> = {
+  default_branch_moved: "only if the default branch moved",
+  open_changes: "only if there are open changes",
+};
+
+/** A routine's check before the model, in words. */
+function conditionText(c: RoutineCondition): string {
+  return typeof c === "string" ? CONDITIONS[c] : `only if ${c.service}'s ${c.environment} is failing`;
+}
 
 const localZone = () => {
   try {
