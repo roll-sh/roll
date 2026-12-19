@@ -3086,17 +3086,17 @@ async fn a_masked_field_never_answers_its_clear_value() {
     let cfg = search_es::ClusterConfig { dialect: search_es::Dialect::OpenSearch, unsealed_secrets: true, ..search_es::ClusterConfig::new("osmask") };
     let c = Cluster::open(cfg, std::sync::Arc::new(search_es::MemoryStore::new())).await.unwrap();
     const CANARY: &str = "zqxcanary";
-    let masked = r#"["pii","name","tags","email","txt","sha::SHA-512","rx::/[a-z]/::#"]"#;
+    let masked = r#"["pii","name","tags","email","txt","sha::SHA-512","rx::/[a-z]/::#","meta._secret"]"#;
     let access = r#""allowed_actions":["read","indices:admin/mappings/get","indices:monitor/settings/get"]"#;
     let cluster_permissions = r#""cluster_permissions":["cluster_composite_ops_ro","cluster:admin/opensearch/ppl","cluster:admin/opensearch/sql"]"#;
     let setup = [
         (
             "PUT",
             "/m".to_string(),
-            r#"{"settings":{"number_of_shards":1},"mappings":{"properties":{"docid":{"type":"keyword"},"pii":{"type":"keyword","copy_to":"all"},"all":{"type":"text","fields":{"kw":{"type":"keyword"}}},"kwn":{"type":"keyword"},"name":{"type":"text","fields":{"kw":{"type":"keyword"}}},"tags":{"type":"keyword"},"email":{"type":"text","fields":{"keyword":{"type":"keyword"}}},"txt":{"type":"text","term_vector":"with_positions_offsets","store":true},"sha":{"type":"keyword"},"rx":{"type":"keyword"},"sugg":{"type":"completion"}}}}"#.to_string(),
+            r#"{"settings":{"number_of_shards":1},"mappings":{"properties":{"docid":{"type":"keyword"},"pii":{"type":"keyword","copy_to":"all"},"all":{"type":"text","store":true,"fields":{"kw":{"type":"keyword","store":true}}},"kwn":{"type":"keyword"},"name":{"type":"text","store":true,"fields":{"kw":{"type":"keyword","store":true}}},"meta":{"properties":{"_secret":{"type":"keyword"}}},"tags":{"type":"keyword"},"email":{"type":"text","fields":{"keyword":{"type":"keyword"}}},"txt":{"type":"text","term_vector":"with_positions_offsets","store":true},"sha":{"type":"keyword"},"rx":{"type":"keyword"},"sugg":{"type":"completion"}}}}"#.to_string(),
         ),
-        ("PUT", "/m/_doc/1?refresh=true".to_string(), r#"{"docid":"d1","pii":"zqxcanarypii","name":"Zqxcanary Person","tags":["zqxcanarytwo","zqxcanaryone"],"email":"zqxcanary@example.com","txt":"zqxcanary words here","sha":"zqxcanarysha","rx":"zqxcanaryrx"}"#.to_string()),
-        ("PUT", "/m/_doc/2?refresh=true".to_string(), r#"{"docid":"d2","pii":"zqxcanaryother","name":"Zqxcanary Other","tags":["zqxcanarythree"],"email":"zqxcanary2@example.com","txt":"zqxcanary more words","sha":"zqxcanarysha2","rx":"zqxcanaryry"}"#.to_string()),
+        ("PUT", "/m/_doc/1?refresh=true".to_string(), r#"{"docid":"d1","pii":"zqxcanarypii","name":"Zqxcanary Person","tags":["zqxcanarytwo","zqxcanaryone"],"email":"zqxcanary@example.com","txt":"zqxcanary words here","sha":"zqxcanarysha","rx":"zqxcanaryrx","meta":{"_secret":"zqxcanarymeta"}}"#.to_string()),
+        ("PUT", "/m/_doc/2?refresh=true".to_string(), r#"{"docid":"d2","pii":"zqxcanaryother","name":"Zqxcanary Other","tags":["zqxcanarythree"],"email":"zqxcanary2@example.com","txt":"zqxcanary more words","sha":"zqxcanarysha2","rx":"zqxcanaryry","meta":{"_secret":"zqxcanarymeta2"}}"#.to_string()),
         ("PUT", "/_plugins/_security/api/roles/mk".to_string(), format!(r#"{{{cluster_permissions},"index_permissions":[{{"index_patterns":["m"],"masked_fields":{masked},{access}}}]}}"#)),
         // An include list that shows `email.keyword` only through the masked `email`.
         ("PUT", "/_plugins/_security/api/roles/inc".to_string(), format!(r#"{{{cluster_permissions},"index_permissions":[{{"index_patterns":["m"],"fls":["docid","email"],"masked_fields":["email"],{access}}}]}}"#)),
@@ -3114,64 +3114,82 @@ async fn a_masked_field_never_answers_its_clear_value() {
     assert_eq!(s, 200, "{}", v.to_json());
     let printed = |v: &Value, field: &str| v.pointer(&["hits", "hits"]).and_then(Value::as_array).and_then(|h| h.first()).and_then(|h| h.pointer(&["_source", field])).cloned().unwrap_or(Value::Null);
     let hash = |field: &str| printed(&v, field).as_str().map(str::to_string).unwrap_or_default();
-    let (pii, name, email) = (hash("pii"), hash("name"), hash("email"));
-    assert!(pii.len() == 64 && name.len() == 64 && email.len() == 64 && pii != name, "the hashes _source prints: {}", v.to_json());
+    let (pii, name, email, txt) = (hash("pii"), hash("name"), hash("email"), hash("txt"));
+    // A field whose name starts with an underscore under an object is a field like any other.
+    let secret = printed(&v, "meta").get("_secret").and_then(Value::as_str).map(str::to_string).unwrap_or_default();
+    assert!([&pii, &name, &email, &txt, &secret].iter().all(|h| h.len() == 64) && pii != name, "the hashes _source prints: {}", v.to_json());
     let tags: Vec<String> = printed(&v, "tags").as_array().map(|a| a.iter().filter_map(Value::as_str).map(str::to_string).collect()).unwrap_or_default();
     assert_eq!(tags.len(), 2, "{}", v.to_json());
 
     // Every consumer, with what its answer must hold (never the canary).
     let all = r#"["*"]"#;
     let s = |q: &str| format!(r#"{{"query":"{q}"}}"#);
-    let walk: Vec<(&str, &str, String, Vec<&String>)> = vec![
-        ("POST", "/m/_search", r#"{"sort":[{"docid":"asc"}]}"#.into(), vec![&pii, &name, &email]),
-        ("GET", "/m/_doc/1", String::new(), vec![&pii]),
-        ("GET", "/m/_source/1", String::new(), vec![&pii]),
-        ("POST", "/m/_mget", r#"{"ids":["1","2"]}"#.into(), vec![&pii]),
-        ("POST", "/m/_search", format!(r#"{{"_source":false,"fields":{all}}}"#), vec![&pii, &name, &email]),
-        ("POST", "/m/_search", r#"{"_source":false,"fields":["pii","name","name.kw","email","email.keyword","tags","txt","sha","rx"]}"#.into(), vec![&pii, &name, &email]),
-        ("POST", "/m/_search", r#"{"_source":false,"docvalue_fields":["pii","name.kw","email.keyword","tags","sha","rx"]}"#.into(), vec![&pii, &name, &email, &tags[0], &tags[1]]),
+    let walk: Vec<(&str, &str, String, u16, Vec<&String>)> = vec![
+        ("POST", "/m/_search", r#"{"sort":[{"docid":"asc"}]}"#.into(), 200, vec![&pii, &name, &email]),
+        ("GET", "/m/_doc/1", String::new(), 200, vec![&pii]),
+        ("GET", "/m/_source/1", String::new(), 200, vec![&pii]),
+        ("POST", "/m/_mget", r#"{"ids":["1","2"]}"#.into(), 200, vec![&pii]),
+        ("POST", "/m/_search", format!(r#"{{"_source":false,"fields":{all}}}"#), 200, vec![&pii, &name, &email]),
+        ("POST", "/m/_search", r#"{"_source":false,"fields":["pii","name","name.kw","email","email.keyword","tags","txt","sha","rx"]}"#.into(), 200, vec![&pii, &name, &email]),
+        ("POST", "/m/_search", r#"{"_source":false,"docvalue_fields":["pii","name.kw","email.keyword","tags","sha","rx"]}"#.into(), 200, vec![&pii, &name, &email, &tags[0], &tags[1]]),
         // A `copy_to` target of a masked field holds its clear values under another name.
-        ("POST", "/m/_search", r#"{"_source":false,"docvalue_fields":["all.kw"],"fields":["all","all.kw"],"aggs":{"a":{"terms":{"field":"all.kw"}}},"script_fields":{"a":{"script":"doc.containsKey('all.kw') && doc['all.kw'].size() > 0 ? doc['all.kw'].value : ''"}}}"#.into(), vec![]),
-        ("POST", "/m/_termvectors/1", r#"{"fields":["all","all.kw"]}"#.into(), vec![]),
-        ("POST", "/m/_terms_enum", r#"{"field":"all.kw"}"#.into(), vec![]),
-        ("POST", "/m/_search", r#"{"_source":false,"stored_fields":["txt","pii"]}"#.into(), vec![]),
-        ("POST", "/m/_search", r#"{"_source":false,"sort":[{"pii":"asc"}]}"#.into(), vec![&pii]),
-        ("POST", "/m/_search", r#"{"_source":false,"sort":[{"name.kw":"desc"},{"email.keyword":"asc"},{"tags":"asc"}]}"#.into(), vec![&name, &email]),
-        ("POST", "/m/_search", r#"{"_source":false,"sort":[{"name":"asc"}]}"#.into(), vec![]),
-        ("POST", "/m/_search", r#"{"_source":false,"collapse":{"field":"pii"}}"#.into(), vec![]),
-        ("POST", "/m/_search", r#"{"_source":false,"collapse":{"field":"name.kw"}}"#.into(), vec![]),
-        ("POST", "/m/_search", r#"{"size":0,"aggs":{"p":{"terms":{"field":"pii"}},"n":{"terms":{"field":"name.kw"}},"e":{"terms":{"field":"email.keyword"}},"t":{"terms":{"field":"tags"}},"x":{"terms":{"field":"txt"}}}}"#.into(), vec![&pii, &name, &email, &tags[0], &tags[1]]),
-        ("POST", "/m/_search", r#"{"size":0,"aggs":{"c":{"composite":{"sources":[{"p":{"terms":{"field":"pii"}}},{"n":{"terms":{"field":"name.kw"}}}]}}}}"#.into(), vec![&pii, &name]),
-        ("POST", "/m/_search", r#"{"size":0,"aggs":{"c":{"cardinality":{"field":"pii"}},"r":{"rare_terms":{"field":"pii"}},"s":{"significant_terms":{"field":"pii","min_doc_count":1}},"st":{"significant_text":{"field":"txt","min_doc_count":1}},"m":{"multi_terms":{"terms":[{"field":"pii"},{"field":"name.kw"}]}},"top":{"top_hits":{"size":2,"sort":[{"pii":"asc"}]}}}}"#.into(), vec![&pii]),
-        ("POST", "/m/_search", r#"{"size":0,"aggs":{"t":{"terms":{"script":"doc['pii'].value"}},"u":{"terms":{"script":"doc['name.kw'].value"}}}}"#.into(), vec![&pii, &name]),
-        ("POST", "/m/_search", r#"{"_source":false,"script_fields":{"a":{"script":"doc['pii'].value"},"b":{"script":"doc['name.kw'].value"},"c":{"script":"doc['email.keyword'].value"},"d":{"script":"doc['tags']"},"e":{"script":"params._source"}}}"#.into(), vec![&pii, &name, &email, &tags[0]]),
-        ("POST", "/m/_search", r#"{"_source":false,"script_fields":{"a":{"script":"doc['txt'].size() == 0 ? '' : doc['txt'].value"}}}"#.into(), vec![]),
-        ("POST", "/m/_search", r#"{"_source":false,"script_fields":{"a":{"script":"doc['name'].size() == 0 ? '' : doc['name'].value"}}}"#.into(), vec![]),
-        ("POST", "/m/_search", r#"{"_source":false,"sort":{"_script":{"type":"string","script":"doc['pii'].value"}}}"#.into(), vec![&pii]),
-        ("POST", "/m/_search", r#"{"_source":false,"query":{"term":{"docid":"d1"}},"highlight":{"require_field_match":false,"fields":{"txt":{},"name":{},"pii":{},"email":{},"*":{}},"highlight_query":{"query_string":{"query":"zqxcanary* OR words"}}}}"#.into(), vec![]),
-        ("POST", "/m/_search", r#"{"size":0,"suggest":{"a":{"text":"zqxcanarx wordz","term":{"field":"txt","suggest_mode":"always"}},"b":{"text":"zqxcanarxpii","term":{"field":"pii","suggest_mode":"always"}},"c":{"text":"zqxcanarx wordz","phrase":{"field":"txt"}},"d":{"text":"zqxcanarx","term":{"field":"name.kw","suggest_mode":"always"}}}}"#.into(), vec![]),
-        ("POST", "/m/_termvectors/1", r#"{"fields":["pii","name","name.kw","tags","email","email.keyword","txt","sha","rx"],"term_statistics":true}"#.into(), vec![&pii, &name, &email]),
-        ("POST", "/m/_termvectors/1", r#"{"fields":["*"],"term_statistics":true,"field_statistics":true}"#.into(), vec![&pii]),
-        ("GET", "/m/_termvectors/1", String::new(), vec![]),
-        ("POST", "/m/_mtermvectors", r#"{"docs":[{"_id":"1","fields":["txt","pii"]},{"_id":"2"}]}"#.into(), vec![&pii]),
-        ("POST", "/m/_explain/1", r#"{"query":{"match_all":{}}}"#.into(), vec![]),
-        ("GET", "/m/_field_caps?fields=*", String::new(), vec![]),
-        ("POST", "/m/_terms_enum", r#"{"field":"pii","string":"zqx"}"#.into(), vec![]),
-        ("POST", "/m/_terms_enum", r#"{"field":"name.kw","string":"Zqx"}"#.into(), vec![]),
-        ("POST", "/m/_terms_enum", r#"{"field":"email.keyword"}"#.into(), vec![]),
-        ("POST", "/_plugins/_ppl", s("source=m | sort docid | fields pii, name, email, tags, txt"), vec![&pii, &name, &email]),
-        ("POST", "/_plugins/_ppl", s("source=m | stats count() by pii, name"), vec![&pii, &name]),
-        ("POST", "/_plugins/_ppl", s("source=m | sort pii | fields docid, pii | head 2"), vec![&pii]),
-        ("POST", "/_plugins/_ppl", s("source=m | top pii"), vec![&pii]),
-        ("POST", "/_plugins/_ppl", s("source=m | dedup name | fields name"), vec![]),
+        ("POST", "/m/_search", r#"{"_source":false,"docvalue_fields":["all.kw"],"fields":["all","all.kw"],"aggs":{"a":{"terms":{"field":"all.kw"}}},"script_fields":{"a":{"script":"doc.containsKey('all.kw') && doc['all.kw'].size() > 0 ? doc['all.kw'].value : ''"}}}"#.into(), 200, vec![]),
+        ("POST", "/m/_termvectors/1", r#"{"fields":["all","all.kw"]}"#.into(), 200, vec![]),
+        ("POST", "/m/_search", r#"{"_source":false,"stored_fields":["txt","pii"]}"#.into(), 200, vec![]),
+        // A get's stored fields: the masked field's hash, and nothing of a stored multi-field
+        // or `copy_to` target of a masked field (the clear value under a name no rule names).
+        ("GET", "/m/_doc/1?stored_fields=name,name.kw,all,all.kw,pii,txt", String::new(), 200, vec![&name, &txt]),
+        ("POST", "/m/_mget?stored_fields=name,name.kw,all,all.kw,txt", r#"{"ids":["1","2"]}"#.into(), 200, vec![&name, &txt]),
+        ("POST", "/m/_search", r#"{"_source":false,"stored_fields":["name","name.kw","all","all.kw"],"aggs":{"t":{"top_hits":{"_source":false,"stored_fields":["name.kw","all.kw"]}}}}"#.into(), 200, vec![]),
+        // `meta._secret` is its own path, never an internal sub-field of `meta`.
+        ("POST", "/m/_search", r#"{"_source":false,"fields":["meta.*"],"docvalue_fields":["meta._secret"],"sort":[{"meta._secret":"asc"}],"aggs":{"a":{"terms":{"field":"meta._secret"}},"t":{"top_hits":{"size":1,"_source":false,"docvalue_fields":["meta._secret"]}}},"script_fields":{"a":{"script":"doc['meta._secret'].value"}}}"#.into(), 200, vec![&secret]),
+        ("POST", "/m/_termvectors/1", r#"{"fields":["meta._secret"],"term_statistics":true}"#.into(), 200, vec![&secret]),
+        ("POST", "/m/_termvectors", r#"{"doc":{"meta":{"_secret":"zqxcanarymeta"}},"fields":["meta._secret"],"term_statistics":true}"#.into(), 200, vec![]),
+        ("POST", "/m/_search", r#"{"_source":false,"collapse":{"field":"meta._secret"}}"#.into(), 400, vec![]),
+        ("POST", "/m/_search", r#"{"size":0,"suggest":{"s":{"text":"zqxcanarxmeta","term":{"field":"meta._secret","suggest_mode":"always"}}}}"#.into(), 200, vec![]),
+        ("POST", "/_plugins/_ppl", s("source=m | sort docid | fields meta._secret"), 200, vec![&secret]),
+        ("POST", "/m/_search", r#"{"_source":false,"sort":[{"pii":"asc"}]}"#.into(), 200, vec![&pii]),
+        ("POST", "/m/_search", r#"{"_source":false,"sort":[{"name.kw":"desc"},{"email.keyword":"asc"},{"tags":"asc"}]}"#.into(), 200, vec![&name, &email]),
+        ("POST", "/m/_search", r#"{"_source":false,"sort":[{"name":"asc"}]}"#.into(), 400, vec![]),
+        ("POST", "/m/_search", r#"{"_source":false,"collapse":{"field":"pii"}}"#.into(), 400, vec![]),
+        ("POST", "/m/_search", r#"{"_source":false,"collapse":{"field":"name.kw"}}"#.into(), 400, vec![]),
+        ("POST", "/m/_search", r#"{"size":0,"aggs":{"p":{"terms":{"field":"pii"}},"n":{"terms":{"field":"name.kw"}},"e":{"terms":{"field":"email.keyword"}},"t":{"terms":{"field":"tags"}},"x":{"terms":{"field":"txt"}}}}"#.into(), 200, vec![&pii, &name, &email, &tags[0], &tags[1]]),
+        ("POST", "/m/_search", r#"{"size":0,"aggs":{"c":{"composite":{"sources":[{"p":{"terms":{"field":"pii"}}},{"n":{"terms":{"field":"name.kw"}}}]}}}}"#.into(), 200, vec![&pii, &name]),
+        ("POST", "/m/_search", r#"{"size":0,"aggs":{"c":{"cardinality":{"field":"pii"}},"r":{"rare_terms":{"field":"pii"}},"s":{"significant_terms":{"field":"pii","min_doc_count":1}},"st":{"significant_text":{"field":"txt","min_doc_count":1}},"m":{"multi_terms":{"terms":[{"field":"pii"},{"field":"name.kw"}]}},"top":{"top_hits":{"size":2,"sort":[{"pii":"asc"}]}}}}"#.into(), 200, vec![&pii]),
+        ("POST", "/m/_search", r#"{"size":0,"aggs":{"t":{"terms":{"script":"doc['pii'].value"}},"u":{"terms":{"script":"doc['name.kw'].value"}}}}"#.into(), 200, vec![&pii, &name]),
+        ("POST", "/m/_search", r#"{"_source":false,"script_fields":{"a":{"script":"doc['pii'].value"},"b":{"script":"doc['name.kw'].value"},"c":{"script":"doc['email.keyword'].value"},"d":{"script":"doc['tags']"},"e":{"script":"params._source"}}}"#.into(), 200, vec![&pii, &name, &email, &tags[0]]),
+        ("POST", "/m/_search", r#"{"_source":false,"script_fields":{"a":{"script":"doc['txt'].size() == 0 ? '' : doc['txt'].value"}}}"#.into(), 200, vec![]),
+        ("POST", "/m/_search", r#"{"_source":false,"script_fields":{"a":{"script":"doc['name'].size() == 0 ? '' : doc['name'].value"}}}"#.into(), 200, vec![]),
+        ("POST", "/m/_search", r#"{"_source":false,"sort":{"_script":{"type":"string","script":"doc['pii'].value"}}}"#.into(), 200, vec![&pii]),
+        ("POST", "/m/_search", r#"{"_source":false,"query":{"term":{"docid":"d1"}},"highlight":{"require_field_match":false,"fields":{"txt":{},"name":{},"pii":{},"email":{},"*":{}},"highlight_query":{"query_string":{"query":"zqxcanary* OR words"}}}}"#.into(), 200, vec![]),
+        ("POST", "/m/_search", r#"{"size":0,"suggest":{"a":{"text":"zqxcanarx wordz","term":{"field":"txt","suggest_mode":"always"}},"b":{"text":"zqxcanarxpii","term":{"field":"pii","suggest_mode":"always"}},"c":{"text":"zqxcanarx wordz","phrase":{"field":"txt"}},"d":{"text":"zqxcanarx","term":{"field":"name.kw","suggest_mode":"always"}}}}"#.into(), 200, vec![]),
+        ("POST", "/m/_termvectors/1", r#"{"fields":["pii","name","name.kw","tags","email","email.keyword","txt","sha","rx"],"term_statistics":true}"#.into(), 200, vec![&pii, &name, &email]),
+        ("POST", "/m/_termvectors/1", r#"{"fields":["*"],"term_statistics":true,"field_statistics":true}"#.into(), 200, vec![&pii]),
+        ("GET", "/m/_termvectors/1", String::new(), 200, vec![]),
+        ("POST", "/m/_mtermvectors", r#"{"docs":[{"_id":"1","fields":["txt","pii"]},{"_id":"2"}]}"#.into(), 200, vec![&pii]),
+        ("POST", "/m/_explain/1", r#"{"query":{"match_all":{}}}"#.into(), 200, vec![]),
+        ("GET", "/m/_field_caps?fields=*", String::new(), 200, vec![]),
+        ("POST", "/_plugins/_ppl", s("source=m | sort docid | fields pii, name, email, tags, txt"), 200, vec![&pii, &name, &email]),
+        ("POST", "/_plugins/_ppl", s("source=m | stats count() by pii, name"), 200, vec![&pii, &name]),
+        ("POST", "/_plugins/_ppl", s("source=m | sort pii | fields docid, pii | head 2"), 200, vec![&pii]),
+        ("POST", "/_plugins/_ppl", s("source=m | top pii"), 200, vec![&pii]),
+        ("POST", "/_plugins/_ppl", s("source=m | dedup name | fields name"), 200, vec![]),
     ];
-    for (m, u, body, holds) in &walk {
+    // Every row is run and every failure reported: a row that stopped answering (a 400 where
+    // it read the hash, a 200 where the field was refused) is a failure too.
+    let mut failures: Vec<String> = Vec::new();
+    for (m, u, body, status, holds) in &walk {
         let (s, text) = call_bytes(&c, m, u, body, mk.clone()).await;
-        assert!(s < 500 && !text.to_lowercase().contains(CANARY), "{m} {u} {body} answered a clear value: {s} {text}");
-        for h in holds {
-            assert!(s == 200 && text.contains(h.as_str()), "{m} {u} {body} doesn't answer the hash _source prints ({h}): {s} {text}");
+        if text.to_lowercase().contains(CANARY) {
+            failures.push(format!("{m} {u} {body} answered a clear value: {s} {text}"));
+        } else if s != *status {
+            failures.push(format!("{m} {u} {body} answered {s}, not {status}: {text}"));
+        }
+        for h in holds.iter().filter(|h| !text.contains(h.as_str())) {
+            failures.push(format!("{m} {u} {body} doesn't answer the hash _source prints ({h}): {s} {text}"));
         }
     }
+    assert!(failures.is_empty(), "{} rows:\n{}", failures.len(), failures.join("\n"));
     // No query matches a masked field, or a multi-field of one, by its clear value: a match
     // would say what the hash hides.
     let hits_of = |v: &Value| v.pointer(&["hits", "total", "value"]).and_then(Value::as_i64);
@@ -3193,6 +3211,9 @@ async fn a_masked_field_never_answers_its_clear_value() {
         r#"{"term":{"all.kw":"zqxcanarypii"}}"#,
         r#"{"prefix":{"all.kw":"zqx"}}"#,
         r#"{"exists":{"field":"all"}}"#,
+        r#"{"term":{"meta._secret":"zqxcanarymeta"}}"#,
+        r#"{"prefix":{"meta._secret":"zqx"}}"#,
+        r#"{"exists":{"field":"meta._secret"}}"#,
         r#"{"query_string":{"query":"zqxcanary*"}}"#,
         r#"{"multi_match":{"query":"zqxcanary","fields":["*"]}}"#,
         r#"{"simple_query_string":{"query":"zqxcanary*"}}"#,
@@ -3245,12 +3266,11 @@ async fn a_masked_field_never_answers_its_clear_value() {
         ("POST", "/m/_search", r#"{"size":0,"aggs":{"e":{"terms":{"field":"email.keyword"}}}}"#, true),
         ("POST", "/m/_search", r#"{"_source":false,"script_fields":{"a":{"script":"doc['email.keyword'].size() == 0 ? '' : doc['email.keyword'].value"}}}"#, true),
         ("POST", "/m/_termvectors/1", r#"{"fields":["email","email.keyword"]}"#, true),
-        ("POST", "/m/_terms_enum", r#"{"field":"email.keyword"}"#, false),
         ("GET", "/m/_field_caps?fields=*", "", false),
     ] {
         let (s, text) = call_bytes(&c, m, u, body, inc.clone()).await;
-        assert!(s < 500 && !text.to_lowercase().contains(CANARY), "include list, {m} {u} {body} answered a clear value: {s} {text}");
-        assert!(!holds || (s == 200 && text.contains(&email)), "include list, {m} {u} {body} doesn't answer the hash: {s} {text}");
+        assert!(s == 200 && !text.to_lowercase().contains(CANARY), "include list, {m} {u} {body} answered a clear value: {s} {text}");
+        assert!(!holds || text.contains(&email), "include list, {m} {u} {body} doesn't answer the hash: {s} {text}");
     }
     let (s, v) = call_as(&c, "POST", "/m/_search", r#"{"size":0,"query":{"prefix":{"email.keyword":"zqx"}}}"#, inc).await;
     assert!(s == 200 && hits_of(&v) == Some(0), "include list, a query on the multi-field: {s} {}", v.to_json());

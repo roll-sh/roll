@@ -605,7 +605,7 @@ impl FieldTable {
         // By its own name, or as an alias of a field that is: an alias is hidden with its
         // target, whatever its own name.
         let target = base.aliases.get(name).map(String::as_str).unwrap_or(name);
-        let masked = |n: &str| base.fields.get(n).is_some_and(|i| base.mask_rule_of(filter, i).is_some());
+        let masked = |n: &str| base.fields.get(n).is_some_and(|i| filter.allows_field(&i.name) && base.mask_rule_of(filter, i).is_some());
         if (filter.searchable(name) && filter.searchable(target)) || masked(name) || masked(target) {
             return None;
         }

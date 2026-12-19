@@ -705,6 +705,8 @@ fn termvectors_one(ctx: &Ctx, index: &str, id: Option<&str>, doc: Option<&Value>
             _ => Vec::new(),
         };
         let masked = table.masked_names();
+        // (Only then are the keys sorted: an answer without a masked vector keeps its order.)
+        let mut added = false;
         for name in masked.iter().filter(|n| named.iter().any(|p| if p.contains('*') { crate::xcontent::filter::glob_match(p, n) } else { p == *n })) {
             let (Some(spec), Some(f)) = (table.mask_spec(name), table.masked_base(name)) else { continue };
             let vals = spec.values(src);
@@ -720,8 +722,11 @@ fn termvectors_one(ctx: &Ctx, index: &str, id: Option<&str>, doc: Option<&Value>
             let ftv = searcher.with_stats(NO_TERMS, vector, false, false);
             let (k, v) = render_vector(name, &ftv, positions, offsets, payloads, None, field_stats);
             out.insert(k, v);
+            added = true;
         }
-        out.sort_keys();
+        if added {
+            out.sort_keys();
+        }
     }
     m.insert("term_vectors".into(), Value::Obj(out));
     shard.counters.field_usage.lock().record(&usage.used);

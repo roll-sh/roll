@@ -765,6 +765,12 @@ pub fn render_get(ctx: &Ctx, index: &str, id: &str, got: Option<&GotDoc>, args: 
     if let Some(sf) = &args.stored_fields {
         let mut fields = crate::fetch::stored_fields(&table, &d.fields, sf);
         if let Some(f) = &fls {
+            // What the reader's own table maps, as a search's `stored_fields` reads it, and a
+            // field its role masks by name (hashed below, as `_source` prints it). Nothing
+            // else: a stored multi-field or `copy_to` target of a masked field holds the
+            // clear value under a name no rule names.
+            let reader = table.restricted(f);
+            fields.retain(|name, _| reader.get(name).is_some() || f.masked(name));
             fields = f.filter_fields(fields);
         }
         if !fields.is_empty() {
