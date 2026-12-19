@@ -3652,7 +3652,9 @@ the rest are skipped by the tests' own prerequisites.
   on the local name, where Elasticsearch skips the remote and answers 200 with nothing
   (`skip_unavailable`). `_rank_eval` is authorized on its names as written, as on 9.5.5: a
   request naming a remote, linked or loopback, is a 403 for everyone but a superuser (it
-  was a 200). Not over a loopback yet: `_field_caps`, `_resolve`, EQL, ES|QL and SQL
+  was a 200), whose request is searched there, its hits rated and listed as unrated by the
+  index's own name while each hit shows `alias:index` (roll rated by `alias:index`, so a
+  rating never matched). Not over a loopback yet: `_field_caps`, `_resolve`, EQL, ES|QL and SQL
   (README.md, "Next"). Searches merge as `ccs_minimize_roundtrips: true` does whatever the parameter says
   (aggregations from each cluster's partially reduced state, so they equal one cluster's; a
   `geo_centroid` may differ in its last digit, as Elasticsearch's does). A scroll over several

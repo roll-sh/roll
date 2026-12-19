@@ -3814,5 +3814,7 @@ async fn a_loopback_remote_reads_exactly_as_the_local_request() {
     let (s, text) = send(&c, "POST", "/loop:items/_rank_eval", eval, &Sender::Auth(Some(basic("full")))).await;
     assert!(s == 403 && text.contains("indices:data/read/rank_eval") && text.contains("loop:items"), "_rank_eval over a remote, a reader: {s} {text}");
     assert_eq!(send(&c, "POST", "/items/_rank_eval", eval, &Sender::Auth(Some(basic("full")))).await.0, 200);
-    assert_eq!(send(&c, "POST", "/loop:items/_rank_eval", eval, &Sender::Auth(None)).await.0, 200);
+    // A superuser's is searched, its hits rated by the index's own name (one of four is rated).
+    let (s, text) = send(&c, "POST", "/loop:items/_rank_eval", eval, &Sender::Auth(None)).await;
+    assert!(s == 200 && text.contains(r#""metric_score":0.25"#) && text.contains(r#""_index":"loop:items""#), "_rank_eval over a remote, a superuser: {s} {text}");
 }

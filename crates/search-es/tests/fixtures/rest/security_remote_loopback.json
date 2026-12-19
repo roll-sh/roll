@@ -1,0 +1,728 @@
+{
+ "description": "A loopback remote (the cluster naming itself, `cluster.remote.esmrl.seeds` its own transport address) read under the reader's roles, as two-node-free Elasticsearch 9.5.5 answers it: _count, a search, _terms_enum, _graph/explore, a scroll and a point in time under a plain role, a role query and field level security; _rank_eval over a remote. The one fixture that sets a cluster setting (the remote), on a reference node of its own, and removes it.",
+ "steps": [
+  {
+   "req": "PUT /_cluster/settings?filter_path=acknowledged",
+   "body": {
+    "persistent": {
+     "cluster.remote.esmrl.seeds": [
+      "127.0.0.1:9300"
+     ]
+    }
+   }
+  },
+  {
+   "req": "PUT /esm-rl-items",
+   "body": {
+    "settings": {
+     "index": {
+      "number_of_shards": 1
+     }
+    },
+    "mappings": {
+     "properties": {
+      "tenant": {
+       "type": "keyword"
+      },
+      "tag": {
+       "type": "keyword"
+      },
+      "n": {
+       "type": "integer"
+      },
+      "loc": {
+       "type": "geo_point"
+      },
+      "body": {
+       "type": "text"
+      }
+     }
+    }
+   }
+  },
+  {
+   "req": "PUT /esm-rl-items/_doc/1?refresh=true",
+   "body": {
+    "tenant": "a",
+    "tag": "t1",
+    "n": 1,
+    "loc": {
+     "lat": 1,
+     "lon": 1
+    },
+    "body": "quick fox"
+   }
+  },
+  {
+   "req": "PUT /esm-rl-items/_doc/2?refresh=true",
+   "body": {
+    "tenant": "a",
+    "tag": "t2",
+    "n": 2,
+    "loc": {
+     "lat": 1,
+     "lon": 1
+    },
+    "body": "quick fox"
+   }
+  },
+  {
+   "req": "PUT /esm-rl-items/_doc/3?refresh=true",
+   "body": {
+    "tenant": "b",
+    "tag": "t3",
+    "n": 3,
+    "loc": {
+     "lat": 1,
+     "lon": 1
+    },
+    "body": "quick fox"
+   }
+  },
+  {
+   "req": "PUT /esm-rl-items/_doc/4?refresh=true",
+   "body": {
+    "tenant": "b",
+    "tag": "t4",
+    "n": 4,
+    "loc": {
+     "lat": 1,
+     "lon": 1
+    },
+    "body": "quick fox"
+   }
+  },
+  {
+   "req": "PUT /_security/role/esm-rl-full",
+   "body": {
+    "indices": [
+     {
+      "names": [
+       "esm-rl-items"
+      ],
+      "privileges": [
+       "read"
+      ]
+     }
+    ]
+   }
+  },
+  {
+   "req": "PUT /_security/user/esm-rl-full",
+   "body": {
+    "password": "esm-rl-password-1",
+    "roles": [
+     "esm-rl-full"
+    ]
+   }
+  },
+  {
+   "req": "PUT /_security/role/esm-rl-dls",
+   "body": {
+    "indices": [
+     {
+      "names": [
+       "esm-rl-items"
+      ],
+      "privileges": [
+       "read"
+      ],
+      "query": {
+       "term": {
+        "tenant": "a"
+       }
+      }
+     }
+    ]
+   }
+  },
+  {
+   "req": "PUT /_security/user/esm-rl-dls",
+   "body": {
+    "password": "esm-rl-password-1",
+    "roles": [
+     "esm-rl-dls"
+    ]
+   }
+  },
+  {
+   "req": "PUT /_security/role/esm-rl-fls",
+   "body": {
+    "indices": [
+     {
+      "names": [
+       "esm-rl-items"
+      ],
+      "privileges": [
+       "read"
+      ],
+      "field_security": {
+       "grant": [
+        "tenant",
+        "n",
+        "loc",
+        "body"
+       ]
+      }
+     }
+    ]
+   }
+  },
+  {
+   "req": "PUT /_security/user/esm-rl-fls",
+   "body": {
+    "password": "esm-rl-password-1",
+    "roles": [
+     "esm-rl-fls"
+    ]
+   }
+  },
+  {
+   "req": "POST /esmrl:esm-rl-items/_count?filter_path=count",
+   "headers": {
+    "Authorization": "Basic ZXNtLXJsLWZ1bGw6ZXNtLXJsLXBhc3N3b3JkLTE="
+   },
+   "body": {
+    "query": {
+     "match_all": {}
+    }
+   },
+   "note": "a loopback remote, as full: _count"
+  },
+  {
+   "req": "POST /esmrl:esm-rl-items/_count?filter_path=count",
+   "headers": {
+    "Authorization": "Basic ZXNtLXJsLWZ1bGw6ZXNtLXJsLXBhc3N3b3JkLTE="
+   },
+   "body": {
+    "query": {
+     "term": {
+      "tag": "t1"
+     }
+    }
+   },
+   "note": "a loopback remote, as full: _count by a field field security may hide"
+  },
+  {
+   "req": "POST /esmrl:esm-rl-items/_search?filter_path=hits.total,hits.hits._index,hits.hits._id,hits.hits._source.tenant,hits.hits._source.tag",
+   "headers": {
+    "Authorization": "Basic ZXNtLXJsLWZ1bGw6ZXNtLXJsLXBhc3N3b3JkLTE="
+   },
+   "body": {
+    "sort": [
+     {
+      "n": "asc"
+     }
+    ]
+   },
+   "note": "a loopback remote, as full: a search names the index alias:index"
+  },
+  {
+   "req": "POST /esmrl:esm-rl-items/_terms_enum?filter_path=terms,complete",
+   "headers": {
+    "Authorization": "Basic ZXNtLXJsLWZ1bGw6ZXNtLXJsLXBhc3N3b3JkLTE="
+   },
+   "body": {
+    "field": "tag"
+   },
+   "note": "a loopback remote, as full: _terms_enum"
+  },
+  {
+   "req": "POST /esmrl:esm-rl-items/_graph/explore?filter_path=vertices.term,vertices.field",
+   "headers": {
+    "Authorization": "Basic ZXNtLXJsLWZ1bGw6ZXNtLXJsLXBhc3N3b3JkLTE="
+   },
+   "body": {
+    "query": {
+     "match_all": {}
+    },
+    "controls": {
+     "use_significance": false,
+     "sample_size": 100
+    },
+    "vertices": [
+     {
+      "field": "tag",
+      "min_doc_count": 1,
+      "shard_min_doc_count": 1
+     }
+    ]
+   },
+   "note": "a loopback remote, as full: _graph/explore"
+  },
+  {
+   "req": "POST /esmrl:esm-rl-items/_search?scroll=1m&filter_path=hits.total,hits.hits._index,hits.hits._id,hits.hits._source.tenant,hits.hits._source.tag,_scroll_id",
+   "headers": {
+    "Authorization": "Basic ZXNtLXJsLWZ1bGw6ZXNtLXJsLXBhc3N3b3JkLTE="
+   },
+   "body": {
+    "size": 3,
+    "sort": [
+     {
+      "n": "asc"
+     }
+    ]
+   },
+   "keep": {
+    "scroll_full": "_scroll_id"
+   },
+   "note": "a loopback remote, as full: a scroll"
+  },
+  {
+   "req": "POST /_search/scroll?filter_path=hits.total,hits.hits._index,hits.hits._id,hits.hits._source.tenant,hits.hits._source.tag",
+   "headers": {
+    "Authorization": "Basic ZXNtLXJsLWZ1bGw6ZXNtLXJsLXBhc3N3b3JkLTE="
+   },
+   "body": {
+    "scroll": "1m",
+    "scroll_id": "${scroll_full}"
+   },
+   "note": "a loopback remote, as full: its next page"
+  },
+  {
+   "req": "DELETE /_search/scroll?filter_path=succeeded",
+   "headers": {
+    "Authorization": "Basic ZXNtLXJsLWZ1bGw6ZXNtLXJsLXBhc3N3b3JkLTE="
+   },
+   "body": {
+    "scroll_id": [
+     "${scroll_full}"
+    ]
+   }
+  },
+  {
+   "req": "POST /esmrl:esm-rl-items/_pit?keep_alive=1m&filter_path=id",
+   "headers": {
+    "Authorization": "Basic ZXNtLXJsLWZ1bGw6ZXNtLXJsLXBhc3N3b3JkLTE="
+   },
+   "keep": {
+    "pit_full": "id"
+   },
+   "note": "a loopback remote, as full: a point in time"
+  },
+  {
+   "req": "POST /_search?filter_path=hits.total,hits.hits._index,hits.hits._id,hits.hits._source.tenant,hits.hits._source.tag",
+   "headers": {
+    "Authorization": "Basic ZXNtLXJsLWZ1bGw6ZXNtLXJsLXBhc3N3b3JkLTE="
+   },
+   "body": {
+    "pit": {
+     "id": "${pit_full}"
+    },
+    "sort": [
+     {
+      "n": "asc"
+     }
+    ]
+   },
+   "note": "a loopback remote, as full: its search"
+  },
+  {
+   "req": "DELETE /_pit?filter_path=succeeded",
+   "headers": {
+    "Authorization": "Basic ZXNtLXJsLWZ1bGw6ZXNtLXJsLXBhc3N3b3JkLTE="
+   },
+   "body": {
+    "id": "${pit_full}"
+   }
+  },
+  {
+   "req": "POST /esmrl:esm-rl-items/_count?filter_path=count",
+   "headers": {
+    "Authorization": "Basic ZXNtLXJsLWRsczplc20tcmwtcGFzc3dvcmQtMQ=="
+   },
+   "body": {
+    "query": {
+     "match_all": {}
+    }
+   },
+   "note": "a loopback remote, as dls: _count"
+  },
+  {
+   "req": "POST /esmrl:esm-rl-items/_count?filter_path=count",
+   "headers": {
+    "Authorization": "Basic ZXNtLXJsLWRsczplc20tcmwtcGFzc3dvcmQtMQ=="
+   },
+   "body": {
+    "query": {
+     "term": {
+      "tag": "t1"
+     }
+    }
+   },
+   "note": "a loopback remote, as dls: _count by a field field security may hide"
+  },
+  {
+   "req": "POST /esmrl:esm-rl-items/_search?filter_path=hits.total,hits.hits._index,hits.hits._id,hits.hits._source.tenant,hits.hits._source.tag",
+   "headers": {
+    "Authorization": "Basic ZXNtLXJsLWRsczplc20tcmwtcGFzc3dvcmQtMQ=="
+   },
+   "body": {
+    "sort": [
+     {
+      "n": "asc"
+     }
+    ]
+   },
+   "note": "a loopback remote, as dls: a search names the index alias:index"
+  },
+  {
+   "req": "POST /esmrl:esm-rl-items/_terms_enum?filter_path=terms,complete",
+   "headers": {
+    "Authorization": "Basic ZXNtLXJsLWRsczplc20tcmwtcGFzc3dvcmQtMQ=="
+   },
+   "body": {
+    "field": "tag"
+   },
+   "note": "a loopback remote, as dls: _terms_enum"
+  },
+  {
+   "req": "POST /esmrl:esm-rl-items/_graph/explore?filter_path=vertices.term,vertices.field",
+   "headers": {
+    "Authorization": "Basic ZXNtLXJsLWRsczplc20tcmwtcGFzc3dvcmQtMQ=="
+   },
+   "body": {
+    "query": {
+     "match_all": {}
+    },
+    "controls": {
+     "use_significance": false,
+     "sample_size": 100
+    },
+    "vertices": [
+     {
+      "field": "tag",
+      "min_doc_count": 1,
+      "shard_min_doc_count": 1
+     }
+    ]
+   },
+   "note": "a loopback remote, as dls: _graph/explore"
+  },
+  {
+   "req": "POST /esmrl:esm-rl-items/_search?scroll=1m&filter_path=hits.total,hits.hits._index,hits.hits._id,hits.hits._source.tenant,hits.hits._source.tag,_scroll_id",
+   "headers": {
+    "Authorization": "Basic ZXNtLXJsLWRsczplc20tcmwtcGFzc3dvcmQtMQ=="
+   },
+   "body": {
+    "size": 3,
+    "sort": [
+     {
+      "n": "asc"
+     }
+    ]
+   },
+   "keep": {
+    "scroll_dls": "_scroll_id"
+   },
+   "note": "a loopback remote, as dls: a scroll"
+  },
+  {
+   "req": "POST /_search/scroll?filter_path=hits.total,hits.hits._index,hits.hits._id,hits.hits._source.tenant,hits.hits._source.tag",
+   "headers": {
+    "Authorization": "Basic ZXNtLXJsLWRsczplc20tcmwtcGFzc3dvcmQtMQ=="
+   },
+   "body": {
+    "scroll": "1m",
+    "scroll_id": "${scroll_dls}"
+   },
+   "note": "a loopback remote, as dls: its next page"
+  },
+  {
+   "req": "DELETE /_search/scroll?filter_path=succeeded",
+   "headers": {
+    "Authorization": "Basic ZXNtLXJsLWRsczplc20tcmwtcGFzc3dvcmQtMQ=="
+   },
+   "body": {
+    "scroll_id": [
+     "${scroll_dls}"
+    ]
+   }
+  },
+  {
+   "req": "POST /esmrl:esm-rl-items/_pit?keep_alive=1m&filter_path=id",
+   "headers": {
+    "Authorization": "Basic ZXNtLXJsLWRsczplc20tcmwtcGFzc3dvcmQtMQ=="
+   },
+   "keep": {
+    "pit_dls": "id"
+   },
+   "note": "a loopback remote, as dls: a point in time"
+  },
+  {
+   "req": "POST /_search?filter_path=hits.total,hits.hits._index,hits.hits._id,hits.hits._source.tenant,hits.hits._source.tag",
+   "headers": {
+    "Authorization": "Basic ZXNtLXJsLWRsczplc20tcmwtcGFzc3dvcmQtMQ=="
+   },
+   "body": {
+    "pit": {
+     "id": "${pit_dls}"
+    },
+    "sort": [
+     {
+      "n": "asc"
+     }
+    ]
+   },
+   "note": "a loopback remote, as dls: its search"
+  },
+  {
+   "req": "DELETE /_pit?filter_path=succeeded",
+   "headers": {
+    "Authorization": "Basic ZXNtLXJsLWRsczplc20tcmwtcGFzc3dvcmQtMQ=="
+   },
+   "body": {
+    "id": "${pit_dls}"
+   }
+  },
+  {
+   "req": "POST /esmrl:esm-rl-items/_count?filter_path=count",
+   "headers": {
+    "Authorization": "Basic ZXNtLXJsLWZsczplc20tcmwtcGFzc3dvcmQtMQ=="
+   },
+   "body": {
+    "query": {
+     "match_all": {}
+    }
+   },
+   "note": "a loopback remote, as fls: _count"
+  },
+  {
+   "req": "POST /esmrl:esm-rl-items/_count?filter_path=count",
+   "headers": {
+    "Authorization": "Basic ZXNtLXJsLWZsczplc20tcmwtcGFzc3dvcmQtMQ=="
+   },
+   "body": {
+    "query": {
+     "term": {
+      "tag": "t1"
+     }
+    }
+   },
+   "note": "a loopback remote, as fls: _count by a field field security may hide"
+  },
+  {
+   "req": "POST /esmrl:esm-rl-items/_search?filter_path=hits.total,hits.hits._index,hits.hits._id,hits.hits._source.tenant,hits.hits._source.tag",
+   "headers": {
+    "Authorization": "Basic ZXNtLXJsLWZsczplc20tcmwtcGFzc3dvcmQtMQ=="
+   },
+   "body": {
+    "sort": [
+     {
+      "n": "asc"
+     }
+    ]
+   },
+   "note": "a loopback remote, as fls: a search names the index alias:index"
+  },
+  {
+   "req": "POST /esmrl:esm-rl-items/_terms_enum?filter_path=terms,complete",
+   "headers": {
+    "Authorization": "Basic ZXNtLXJsLWZsczplc20tcmwtcGFzc3dvcmQtMQ=="
+   },
+   "body": {
+    "field": "tag"
+   },
+   "note": "a loopback remote, as fls: _terms_enum"
+  },
+  {
+   "req": "POST /esmrl:esm-rl-items/_graph/explore?filter_path=vertices.term,vertices.field",
+   "headers": {
+    "Authorization": "Basic ZXNtLXJsLWZsczplc20tcmwtcGFzc3dvcmQtMQ=="
+   },
+   "body": {
+    "query": {
+     "match_all": {}
+    },
+    "controls": {
+     "use_significance": false,
+     "sample_size": 100
+    },
+    "vertices": [
+     {
+      "field": "tag",
+      "min_doc_count": 1,
+      "shard_min_doc_count": 1
+     }
+    ]
+   },
+   "note": "a loopback remote, as fls: _graph/explore"
+  },
+  {
+   "req": "POST /esmrl:esm-rl-items/_search?scroll=1m&filter_path=hits.total,hits.hits._index,hits.hits._id,hits.hits._source.tenant,hits.hits._source.tag,_scroll_id",
+   "headers": {
+    "Authorization": "Basic ZXNtLXJsLWZsczplc20tcmwtcGFzc3dvcmQtMQ=="
+   },
+   "body": {
+    "size": 3,
+    "sort": [
+     {
+      "n": "asc"
+     }
+    ]
+   },
+   "keep": {
+    "scroll_fls": "_scroll_id"
+   },
+   "note": "a loopback remote, as fls: a scroll"
+  },
+  {
+   "req": "POST /_search/scroll?filter_path=hits.total,hits.hits._index,hits.hits._id,hits.hits._source.tenant,hits.hits._source.tag",
+   "headers": {
+    "Authorization": "Basic ZXNtLXJsLWZsczplc20tcmwtcGFzc3dvcmQtMQ=="
+   },
+   "body": {
+    "scroll": "1m",
+    "scroll_id": "${scroll_fls}"
+   },
+   "note": "a loopback remote, as fls: its next page"
+  },
+  {
+   "req": "DELETE /_search/scroll?filter_path=succeeded",
+   "headers": {
+    "Authorization": "Basic ZXNtLXJsLWZsczplc20tcmwtcGFzc3dvcmQtMQ=="
+   },
+   "body": {
+    "scroll_id": [
+     "${scroll_fls}"
+    ]
+   }
+  },
+  {
+   "req": "POST /esmrl:esm-rl-items/_pit?keep_alive=1m&filter_path=id",
+   "headers": {
+    "Authorization": "Basic ZXNtLXJsLWZsczplc20tcmwtcGFzc3dvcmQtMQ=="
+   },
+   "keep": {
+    "pit_fls": "id"
+   },
+   "note": "a loopback remote, as fls: a point in time"
+  },
+  {
+   "req": "POST /_search?filter_path=hits.total,hits.hits._index,hits.hits._id,hits.hits._source.tenant,hits.hits._source.tag",
+   "headers": {
+    "Authorization": "Basic ZXNtLXJsLWZsczplc20tcmwtcGFzc3dvcmQtMQ=="
+   },
+   "body": {
+    "pit": {
+     "id": "${pit_fls}"
+    },
+    "sort": [
+     {
+      "n": "asc"
+     }
+    ]
+   },
+   "note": "a loopback remote, as fls: its search"
+  },
+  {
+   "req": "DELETE /_pit?filter_path=succeeded",
+   "headers": {
+    "Authorization": "Basic ZXNtLXJsLWZsczplc20tcmwtcGFzc3dvcmQtMQ=="
+   },
+   "body": {
+    "id": "${pit_fls}"
+   }
+  },
+  {
+   "req": "POST /esm-rl-items,esmrl:esm-rl-items/_count?filter_path=count",
+   "headers": {
+    "Authorization": "Basic ZXNtLXJsLWZ1bGw6ZXNtLXJsLXBhc3N3b3JkLTE="
+   },
+   "body": {
+    "query": {
+     "match_all": {}
+    }
+   },
+   "note": "the local index and the loopback together: each counts"
+  },
+  {
+   "req": "POST /esmrl:esm-rl-items/_rank_eval",
+   "headers": {
+    "Authorization": "Basic ZXNtLXJsLWZ1bGw6ZXNtLXJsLXBhc3N3b3JkLTE="
+   },
+   "body": {
+    "requests": [
+     {
+      "id": "q",
+      "request": {
+       "query": {
+        "match_all": {}
+       }
+      },
+      "ratings": [
+       {
+        "_index": "esm-rl-items",
+        "_id": "1",
+        "rating": 1
+       }
+      ]
+     }
+    ],
+    "metric": {
+     "precision": {
+      "k": 4
+     }
+    }
+   },
+   "note": "_rank_eval is authorized on its names as written: a remote's are no index a role grants"
+  },
+  {
+   "req": "POST /esmrl:esm-rl-items/_rank_eval",
+   "body": {
+    "requests": [
+     {
+      "id": "q",
+      "request": {
+       "query": {
+        "match_all": {}
+       }
+      },
+      "ratings": [
+       {
+        "_index": "esm-rl-items",
+        "_id": "1",
+        "rating": 1
+       }
+      ]
+     }
+    ],
+    "metric": {
+     "precision": {
+      "k": 4
+     }
+    }
+   },
+   "note": "a superuser's is searched: its hits show alias:index and are rated, and listed as unrated, by the index's own name"
+  },
+  {
+   "req": "DELETE /_security/user/esm-rl-full"
+  },
+  {
+   "req": "DELETE /_security/role/esm-rl-full"
+  },
+  {
+   "req": "DELETE /_security/user/esm-rl-dls"
+  },
+  {
+   "req": "DELETE /_security/role/esm-rl-dls"
+  },
+  {
+   "req": "DELETE /_security/user/esm-rl-fls"
+  },
+  {
+   "req": "DELETE /_security/role/esm-rl-fls"
+  },
+  {
+   "req": "DELETE /esm-rl-items"
+  },
+  {
+   "req": "PUT /_cluster/settings?filter_path=acknowledged",
+   "body": {
+    "persistent": {
+     "cluster.remote.esmrl.seeds": null
+    }
+   }
+  }
+ ]
+}

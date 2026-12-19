@@ -2044,8 +2044,9 @@ Working order (2026-12-17: what touches security first, then 2026-12-07's order;
     hits; `_count` is a 400 and `_terms_enum` and `_mvt` a 403, where Elasticsearch answers
     them; and an EQL sequence answers its sequences with each event `"missing": true`, where
     Elasticsearch answers the events with their `_id` and `_index` (`far:items`). This list
-    was wrong in four places: `_rank_eval` never searches a remote on 9.5.5 either (a 403
-    for everyone but a superuser, whose score is 0; roll answers that now); SQL over a
+    was wrong in four places: `_rank_eval` over a remote is a 403 on 9.5.5 for everyone but a
+    superuser (roll answers that now; a superuser's is searched and rated by the index's own
+    name, run over a loopback, to confirm over a link); SQL over a
     multi-valued column is Elasticsearch's own 400, local or remote; a mixed local and
     remote `terms` aggregation on a field that is text locally is a 400 on both (in process
     over a fake link; to confirm on real links); and a reader without remote privileges gets
