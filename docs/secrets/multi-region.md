@@ -341,8 +341,9 @@ so a client never gets an answer older than one it already had:
   the replica can't answer does.
 - A `seq` the home can't have given yet (more than 2^20 past the newest this node has seen) goes
   to the home at once.
-- Anything but one header of 1 to 20 digits is 400 `bad_min_seq`, in a read region and at the
-  home alike.
+- Anything but one header of 1 to 20 digits is 400 `bad_min_seq` on roll secrets' routes, in a
+  read region and at the home alike; every other product's routes ignore it (the home's
+  `Stamp::OtherWrite`).
 
 **Refused.** Each of these is a 5xx, so clients move to another region (4.8):
 
@@ -597,7 +598,8 @@ The spool is roll-region's, so roll-access spools its own grant-use rows the sam
   - **A grant miss.** A token or session cookie a region's replica doesn't know goes to the home
     as it came, with or without `X-Roll-Min-Seq`: the home decides it, so a token made a moment
     ago is never a 401 in a region, even used from a machine that never saw its `seq`. It costs a
-    hop only for a token roll could have made (its checksum is checked first) or a session cookie,
+    hop only for a token roll could have made (its checksum is checked first) or a cookie of a
+    session's shape (`rls_` and 64 lowercase hex digits; anything else is no session, locally),
     and a region already forwards any write. A grant narrowed or a member removed that the
     replica hasn't replayed is still honoured there until it has (4.3's ledger closes that; not
     built yet). Digests and delta
@@ -610,7 +612,8 @@ The spool is roll-region's, so roll-access spools its own grant-use rows the sam
     `roll run` in CI reads the new value near any region, and `roll token create` then `roll run`
     with the new token reads with it.
   - The dashboard (`apps/dashboard/src/lib/secrets-seq.ts`) keeps the newest per project, and
-    outside any, in memory, from every answer, and sends it on every request to roll secrets.
+    outside any, in memory, from every answer, and sends it on every request to roll secrets. It
+    forgets them on sign-out and when the signed-in account changes.
   - The runtime clients (`packages/secrets`, Go, Python, Java, .NET and Ruby) keep the newest per
     client, in memory only. Their surfaces don't change: the token is the client's own bookkeeping.
     A header that isn't 1 to 20 digits (at most 2^64 - 1) is ignored, and a smaller one never
