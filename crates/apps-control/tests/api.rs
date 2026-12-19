@@ -9062,16 +9062,17 @@ async fn a_trusted_previews_sign_in_is_wrapped_for_the_projects_callback() {
     let id = svc["id"].as_str().unwrap().to_string();
     let token = "t".repeat(32);
     let mut hosts = BTreeMap::new();
-    for (env, untrusted) in [("pv-ok", false), ("pv-fork", true)] {
+    for env in ["pv-ok", "pv-fork"] {
         let base = format!("/v1/apps/services/{id}/environments/{env}");
-        let (st, e) = call(&w.api, "PUT", &base, Some(json!({"ephemeral": true, "access": {"token": token}, "untrusted": untrusted}))).await;
+        let (st, e) = call(&w.api, "PUT", &base, Some(json!({"ephemeral": true, "access": {"token": token}}))).await;
         assert_eq!(st, StatusCode::OK, "{e}");
         let (_, d) = call(&w.api, "POST", &format!("{base}/deploys"), Some(json!({}))).await;
         settled(&w, &id, env, d["id"].as_str().unwrap()).await;
         hosts.insert(env, host(&call(&w.api, "GET", &base, None).await.1["url"]));
     }
     hosts.insert("production", host(&call(&w.api, "GET", &format!("/v1/apps/services/{id}/environments/production"), None).await.1["url"]));
-    // roll previews: it wraps what it's asked about but a fork's, and starts a sign-in the same.
+    // roll previews, which says whose code is a fork's (`pv-fork`): it wraps what it's asked about
+    // but a fork's, and starts a sign-in.
     #[derive(Default)]
     struct Previews(Mutex<Vec<String>>);
     #[async_trait]
