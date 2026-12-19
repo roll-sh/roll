@@ -89,6 +89,13 @@ EXPLAIN (COSTS OFF) SELECT id FROM a352r_e WHERE t::char(8) BETWEEN 'e10' AND 'e
 SELECT id FROM a352r_e WHERE t::char(8) BETWEEN 'e10' AND 'e11' ORDER BY id;
 EXPLAIN (COSTS OFF) SELECT id FROM a352r_e WHERE t::bpchar BETWEEN 'e10' AND 'e11';
 SELECT count(*) FROM a352r_e WHERE t::bpchar BETWEEN 'e10' AND 'e11';
+-- A range's counts with the planner's end reads: both bounds below the histogram's second entry, so each clause reads
+-- the column's least end (get_actual_variable_range, once a clause), then the scan reads its entries.
+SELECT pg_stat_force_next_flush();
+CREATE TEMP TABLE a352r_s AS SELECT indexrelname, idx_scan, idx_tup_read FROM pg_stat_user_indexes WHERE relname = 'a352r_t';
+SELECT id FROM a352r_t WHERE c BETWEEN 'ab' AND 'ab!' ORDER BY id;
+SELECT pg_stat_force_next_flush();
+SELECT i.indexrelname, i.idx_scan - s.idx_scan AS scans, i.idx_tup_read - s.idx_tup_read AS reads FROM pg_stat_user_indexes i JOIN a352r_s s USING (indexrelname) ORDER BY 1;
 RESET enable_seqscan;
 RESET enable_bitmapscan;
 RESET max_parallel_workers_per_gather;

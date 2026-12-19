@@ -2182,7 +2182,7 @@ struct Planner<'c, 'a> {
     cat: Arc<crate::catalog::Catalog>,
     g: Gucs,
     /// Columns' actual (min, max), read once (get_actual_variable_range).
-    ends: std::cell::RefCell<std::collections::HashMap<(u32, usize, bool), Option<Value>>>,
+    ends: std::cell::RefCell<std::collections::HashMap<crate::sql::plan::EndKey, Option<Value>>>,
     /// Re-deriving a planned scan's estimates for EXPLAIN's text (`describe_need`,
     /// `parallel::partial_scans`): its end probes count nothing in pg_stat, as PostgreSQL's
     /// planner probes once, planning.
@@ -2323,7 +2323,7 @@ impl<'c, 'a> Planner<'c, 'a> {
     fn rederiving(ctx: &'c ExecCtx<'a>, s: &ScanPlan) -> Self {
         let p = Planner { rederived: true, ..Planner::new(ctx) };
         if let Some(e) = &s.probed.0 {
-            p.ends.borrow_mut().extend(e.iter().map(|(k, v)| (*k, v.clone())));
+            p.ends.borrow_mut().extend(e.iter().map(|(k, v)| (k.clone(), v.clone())));
         }
         p
     }
@@ -2334,11 +2334,13 @@ impl<'c, 'a> Planner<'c, 'a> {
         crate::sql::plan::ProbedEnds((!e.is_empty()).then(|| Arc::new(e.clone())))
     }
 
-    fn endpoint(&self, v: &VarRef, min: bool) -> Option<Value> {
+    /// get_actual_variable_range for the clause `clause` (`costs::Est::endpoint`): read once a
+    /// clause, as PostgreSQL's selectivity of a clause is.
+    fn endpoint(&self, v: &VarRef, min: bool, clause: &str) -> Option<Value> {
         if v.expr.is_some() {
             return None;
         }
-        let key = (v.table.oid, v.col, min);
+        let key = (v.table.oid, v.col, min, Box::<str>::from(clause));
         if let Some(r) = self.ends.borrow().get(&key) {
             return r.clone();
         }
@@ -2453,7 +2455,7 @@ impl Planner<'_, '_> {
             fmt: self.ctx.fmt(),
             vars: &vars,
             exprs: &rel.exprs,
-            endpoint: Some(&|v, min| self.endpoint(v, min)),
+            endpoint: Some(&|v, min, c| self.endpoint(v, min, c)),
             distinct: None,
             user: Some(&costs::UserOps {
                 ctx: self.ctx,

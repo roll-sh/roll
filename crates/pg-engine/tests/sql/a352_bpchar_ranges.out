@@ -1369,6 +1369,34 @@ count:int8
 112
 -- SELECT 1
 
+> SELECT pg_stat_force_next_flush()
+pg_stat_force_next_flush:void
+
+-- SELECT 1
+
+> CREATE TEMP TABLE a352r_s AS SELECT indexrelname, idx_scan, idx_tup_read FROM pg_stat_user_indexes WHERE relname = 'a352r_t'
+-- SELECT 3
+
+> SELECT id FROM a352r_t WHERE c BETWEEN 'ab' AND 'ab!' ORDER BY id
+id:int4
+1
+2
+3
+4
+-- SELECT 4
+
+> SELECT pg_stat_force_next_flush()
+pg_stat_force_next_flush:void
+
+-- SELECT 1
+
+> SELECT i.indexrelname, i.idx_scan - s.idx_scan AS scans, i.idx_tup_read - s.idx_tup_read AS reads FROM pg_stat_user_indexes i JOIN a352r_s s USING (indexrelname) ORDER BY 1
+indexrelname:name | scans:int8 | reads:int8
+a352r_b | 0 | 0
+a352r_c | 3 | 6
+a352r_i | 0 | 0
+-- SELECT 3
+
 > RESET enable_seqscan
 -- RESET
 
