@@ -100,6 +100,11 @@ pub struct RepoRow {
     pub default_branch: String,
     pub land_policy: LandPolicy,
     pub required_checks: Vec<String>,
+    /// How its pull requests may land (GitHub's merge button's methods): `rebase` and `squash`
+    /// (`squash.rs`, `METHODS`), at least one.
+    pub land_methods: Vec<String>,
+    /// The one a pull request lands by unless it chose another of `land_methods`.
+    pub default_land_method: String,
     /// GitHub link (phase 2), as stored.
     pub github: Option<Value>,
     /// Another host's link ([`crate::hosts::Remote`]), as stored.
@@ -172,6 +177,9 @@ pub struct Repo {
     pub created_at: i64,
     pub updated_at: i64,
     pub land_policy: LandPolicy,
+    /// How its pull requests may land, and the one they land by unless they chose another.
+    pub land_methods: Vec<String>,
+    pub default_land_method: String,
     pub required_checks: Vec<String>,
     pub clone_url: String,
     pub web_url: String,

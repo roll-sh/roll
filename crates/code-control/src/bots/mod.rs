@@ -18,6 +18,7 @@ pub(crate) mod exchanges;
 pub(crate) mod gateway;
 pub(crate) mod github;
 pub(crate) mod goals;
+pub(crate) mod home_update;
 pub(crate) mod inbox;
 pub(crate) mod limits;
 pub(crate) mod manage;
