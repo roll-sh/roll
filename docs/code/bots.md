@@ -1577,7 +1577,11 @@ text), and the flow guard's own-deploy rule decides the rest: not production, a 
 `no_traffic`/`no_cache`/`closed`, an environment that follows its repo's default branch, whose
 head roll landed, no preview, and every private source the turn read that same service's. Data
 going out is never answered by one, and everything else a turn holding outside text does still
-asks.
+asks. Nor does it answer what the admin's policy asks (`agents_ask`, an approval rule's approvers,
+`flow_guard: refuse`), what the grant the routine was made with asks or refuses on its own, a
+change in another space, or an admin's override (`X-Roll-Override`, past a freeze: never a
+service's own deploy, and a freeze that's on makes no deploy one). It answers only a plain `write`,
+and it's given only for a deploy its maker may make without asking.
 
 **Unattended writes don't ask by default** (decided 2026-12-18). A trusted unattended turn's
 creates and changes stay `allow`, as an attended one's: the user asked for bots that work without

@@ -2868,6 +2868,10 @@ impl Apps {
         if row.follow_tag {
             return Err(format!("{} follows tags", row.name));
         }
+        // A freeze holds every deploy but an admin's override, which is never a service's own.
+        if row.freeze.as_ref().is_some_and(|f| f.on(code_sql::now_ms())) {
+            return Err(format!("a deploy freeze is on in {}", row.name));
+        }
         let active = row.active.clone().ok_or_else(|| format!("nothing is live in {} yet", row.name))?;
         let a = active.clone();
         let dep = self.db(move |s| s.deployment(&a)).await.map_err(|e| e.to_string())?;

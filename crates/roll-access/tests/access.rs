@@ -6774,7 +6774,7 @@ async fn a_standing_approval_deploys_staging_after_reading_its_logs_never_produc
     let d = Daemon::new(0);
     let rules = json!([{ "product": "apps", "resources": [{ "id": "svc_web" }], "actions": { "write": "ask", "deploy": "ask" } }]);
     let (token, grant) = d.token(rules, json!({})).await;
-    let standing = |env: &str| roll_access::flow::Standing { id: format!("sta_{env}"), service: "svc_web".into(), environment: env.into(), by: "own_ana".into() };
+    let standing = |env: &str| roll_access::flow::Standing { id: format!("sta_{env}"), action: "deploy".into(), service: "svc_web".into(), environment: env.into(), by: "own_ana".into() };
     d.access.store.set_standing(&grant, &[standing("staging"), standing("production")]).unwrap();
     d.access.mark(&grant, roll_access::flow::Mark::Untrusted, "apps_logs, data from the user's systems").await;
     d.access.mark(&grant, roll_access::flow::Mark::Private(&roll_access::flow::service_source("svc_web")), "apps_logs").await;
@@ -7014,13 +7014,15 @@ async fn a_bots_turn_grant_acts_within_its_person_and_ends_with_its_turn() {
 /// once it read outside text: a routine's standing approval answers that hold for exactly the
 /// service's own deploy to staging, and nothing else (a change of staging's settings still asks).
 /// A turn without one asks for the deploy too, and so does one asked within a grant that only asks
-/// for it: a standing approval passes only what the grant that made the routine could do.
+/// for it: a standing approval passes only what the grant that made the routine could do. Nor does
+/// it answer an admin's override, what the policy asks (`agents_ask`, an approval rule's approvers,
+/// `flow_guard: refuse`) or data going out.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_routines_turn_deploys_staging_on_its_standing_approval_only() {
     let d = Daemon::new(0);
     d.people.add("usr_ana", "ana");
     d.people.set_admin("usr_ana", true);
-    let rules = serde_json::from_value::<roll_auth::scope::Scope>(json!([{ "product": "apps", "resources": [{ "id": "svc_web" }], "actions": { "read": "allow", "write": "allow" } }])).unwrap();
+    let rules = serde_json::from_value::<roll_auth::scope::Scope>(json!([{ "product": "apps", "resources": [{ "id": "svc_web" }], "actions": { "read": "allow", "write": "allow", "admin": "ask" } }])).unwrap();
     let until = code_sql::now_ms() + 60_000;
     let mint = |turn: &str| d.access.mint_turn(roll_access::store::NewGrant { name: format!("bot @rev · {turn}"), rules: rules.clone(), ..Default::default() }, until, Some("usr_ana"), "bot_rev", None, None);
     let staging = "/v1/apps/services/svc_web/environments/staging/deploys";
@@ -7031,7 +7033,7 @@ async fn a_routines_turn_deploys_staging_on_its_standing_approval_only() {
     let (asking, _) = d.access.store.create(&roll_access::store::NewGrant { name: "her MCP client".into(), rules: asks, ..Default::default() }, roll_auth::GrantKind::Token, "usr_ana", None, Some("usr_ana")).unwrap();
     let new = roll_access::store::NewGrant { name: "bot @rev · btn_3".into(), rules: rules.clone(), ..Default::default() };
     let (within, t3) = d.access.mint_turn(new, until, Some("usr_ana"), "bot_rev", None, Some(&asking.id)).await.unwrap();
-    let staging_yes = |id: &str| roll_access::flow::Standing { id: id.into(), service: "svc_web".into(), environment: "staging".into(), by: "own_ana".into() };
+    let staging_yes = |id: &str| roll_access::flow::Standing { id: id.into(), action: "deploy".into(), service: "svc_web".into(), environment: "staging".into(), by: "own_ana".into() };
     d.access.store.set_standing(&with.id, &[staging_yes("sta_1")]).unwrap();
     d.access.store.set_standing(&within.id, &[staging_yes("sta_3")]).unwrap();
     for g in [&with.id, &without.id, &within.id] {
@@ -7048,6 +7050,29 @@ async fn a_routines_turn_deploys_staging_on_its_standing_approval_only() {
     assert_eq!((s, v["code"].as_str()), (StatusCode::FORBIDDEN, Some("approval_pending")), "no standing approval: {v}");
     let (s, v) = d.tool_call(&t3, "apps_deploy", true, Method::POST, staging, json!({})).await;
     assert_eq!((s, v["code"].as_str()), (StatusCode::FORBIDDEN, Some("approval_pending")), "what asked the turn asks for it: {v}");
+    // An admin's override (past a freeze) is never the service's own deploy.
+    let redeploy = "/v1/apps/services/svc_web/environments/staging/redeploy";
+    let (s, v) = tool_call(&d, &t1, Method::POST, redeploy, Some(json!({})), &[("x-roll-override", "1")]).await;
+    assert_eq!((s, v["code"].as_str()), (StatusCode::FORBIDDEN, Some("approval_pending")), "an override asks: {v}");
+    // What the policy asks needs its own people, and a refusing flow guard refuses.
+    for (policy, code) in [
+        (json!({ "agents_ask": [{ "product": "apps", "actions": ["write"] }] }), "approval_pending"),
+        (json!({ "approval_rules": [{ "product": "apps", "actions": ["write"], "approvals": 2 }] }), "approval_pending"),
+        (json!({ "flow_guard": "refuse" }), roll_access::flow::REFUSED),
+    ] {
+        assert_eq!(d.call(OPERATOR, Method::PUT, "/v1/access/policy", Some(policy.clone())).await.0, StatusCode::OK, "{policy}");
+        let (s, v) = d.tool_call(&t1, "apps_deploy", true, Method::POST, staging, json!({})).await;
+        assert_eq!((s, v["code"].as_str()), (StatusCode::FORBIDDEN, Some(code)), "{policy}: {v}");
+        let reset = json!({ "agents_ask": [], "approval_rules": [], "flow_guard": "ask" });
+        assert_eq!(d.call(OPERATOR, Method::PUT, "/v1/access/policy", Some(reset)).await.0, StatusCode::OK);
+    }
+    // Data going out: private data from elsewhere, deployed.
+    let (elsewhere, t4) = mint("btn_4").await.unwrap();
+    d.access.store.set_standing(&elsewhere.id, &[staging_yes("sta_4")]).unwrap();
+    d.access.mark(&elsewhere.id, roll_access::flow::Mark::Untrusted, "apps_logs, data from the user's systems").await;
+    d.access.mark(&elsewhere.id, roll_access::flow::Mark::Private(roll_access::flow::ROLL), "postgres_query").await;
+    let (s, v) = d.tool_call(&t4, "apps_deploy", true, Method::POST, staging, json!({})).await;
+    assert_eq!((s, v["code"].as_str()), (StatusCode::FORBIDDEN, Some("approval_pending")), "data going out asks: {v}");
 }
 
 /// docs/mcp.md, "A service's own deploy", on a fleet: roll apps' owner node gets the pin the

@@ -1532,7 +1532,9 @@ async fn judge(mut ctx: Ctx, req: Request, next: Next, j: Judge) -> Response {
     // On the service's owner, a forward from the node that checked carries the pin signed
     // (`roll_cluster::Pin`): roll apps gets it there too, and a client's header never.
     parts.headers.remove(roll_auth::OWN_DEPLOY_HEADER);
-    let own_pin = if row.own_deploy && ctx.mcp.is_some() { own_deploy(&access, &params, json_body.as_ref()).await } else { None };
+    // An admin's override (past a freeze, a hold) is never a service's own deploy.
+    let overriding = row.admin_if.is_some_and(|h| parts.headers.contains_key(h));
+    let own_pin = if row.own_deploy && ctx.mcp.is_some() && !overriding { own_deploy(&access, &params, json_body.as_ref()).await } else { None };
     let hop_pin = parts.extensions.get::<roll_cluster::Forwarded>().filter(|_| row.own_deploy).and_then(|f| f.pin.clone());
     if let Some(pin) = own_pin.clone().or(hop_pin)
         && let Ok(v) = axum::http::HeaderValue::from_str(&pin)
@@ -1540,6 +1542,23 @@ async fn judge(mut ctx: Ctx, req: Request, next: Next, j: Judge) -> Response {
         parts.headers.insert(roll_auth::OWN_DEPLOY_HEADER, v);
         parts.extensions.insert(roll_cluster::Pin(pin));
     }
+    // What a routine's standing approval may answer (docs/code/bots.md §5.12): a plain `write` ask
+    // its asking grant allows on its own, never what the policy asks (`agents_ask`, an approval
+    // rule's approvers, `flow_guard: refuse`), an override's `admin`, or a change in another space.
+    let standing_may = {
+        let env = match &target {
+            Target::One(r) => r.environment.clone(),
+            _ => None,
+        };
+        own_pin.is_some()
+            && asked_allows
+            && action == Action::Write
+            && !overriding
+            && !agent_asked
+            && crossing.is_none()
+            && policy.flow_guard != crate::flow::FlowGuard::Refuse
+            && !policy.gated(about, action.as_str(), env.as_deref())
+    };
     let mut flow: Option<(String, String)> = None;
     let mut passed: Option<roll_auth::Approved> = None;
     if outcome == Outcome::Allow
@@ -1554,10 +1573,7 @@ async fn judge(mut ctx: Ctx, req: Request, next: Next, j: Judge) -> Response {
         // A routine's standing approval answers acting on outside text for exactly the service's
         // own deploy: its person said yes to it ahead, for a run that reads (docs/code/bots.md
         // §5.12). Never data going out.
-        let standing = match (egress, &own_pin) {
-            (false, Some(_)) if asked_allows => standing_approval(&access, &ctx.grant.id, &params).await,
-            _ => None,
-        };
+        let standing = if !egress && standing_may { standing_approval(&access, &ctx.grant.id, &params).await } else { None };
         let found = match standing {
             Some(s) => Ok(Some(s)),
             None => blocking(move || a.store.flow_pass(&g, &k)).await.map(|p| p.map(|(apr, until)| roll_auth::Approved { id: apr.into(), by: Vec::new(), until: Some(until) })),
@@ -1646,7 +1662,7 @@ async fn judge(mut ctx: Ctx, req: Request, next: Next, j: Judge) -> Response {
     // what it would hold, a standing approval never answers.
     // The person asked hears why the guard holds it too.
     let standing = match (outcome, &own_pin, &ctx.mcp) {
-        (Outcome::Ask, Some(_), Some(m)) if asked_allows && !decided_before && flow.is_none() && unusual.is_none() && over_quota.is_none() => {
+        (Outcome::Ask, Some(_), Some(m)) if standing_may && !decided_before && flow.is_none() && unusual.is_none() && over_quota.is_none() => {
             let held = match policy.flow_guard {
                 crate::flow::FlowGuard::Off => None,
                 _ => flow_held(&access, m, row, pin.as_ref(), &target, &params, action, &needs, json_body.as_ref(), true, &ctx.grant.taint, flow_acts(&ctx.grant, policy.flow_guard_acts)).await,
@@ -2512,8 +2528,10 @@ async fn ask(ctx: &Ctx, row: &Row, action: Action, resource: Option<String>, req
             let policy = access.policy_now();
             let wait_ms = policy.approval_wait_ms(&product, action.as_str(), environment.as_deref());
             // An unattended agent's ask is parked (docs/permissions.md, "Parked asks"): it waits a
-            // day for its person, unless an approval rule covering it says otherwise.
+            // day for its person, unless an approval rule covering it, or the policy's own wait,
+            // says less.
             let parked_wait = policy.covering_wait_ms(&product, action.as_str(), environment.as_deref()).unwrap_or(crate::flow::PARKED_WAIT_MS);
+            let parked_wait = policy.approval_wait_minutes.map_or(parked_wait, |m| parked_wait.min(i64::from(m.clamp(1, crate::MAX_WAIT_MINUTES)) * 60_000));
             blocking(move || {
                 let wait_ms = if a.store.parks(&grant.id)? { parked_wait } else { wait_ms };
                 a.store.ask(Ask {
@@ -2730,7 +2748,7 @@ async fn standing_approval(access: &Arc<Access>, grant: &str, params: &[(String,
     let (service, env) = (param("id"), param("env"));
     let (a, g) = (access.clone(), grant.to_string());
     let list = blocking(move || a.store.standing_of(&g)).await.ok()?;
-    let s = list.into_iter().find(|s| s.service == service && s.environment == env && env != roll_auth::scope::PRODUCTION)?;
+    let s = list.into_iter().find(|s| s.action == crate::flow::STANDING_DEPLOY && s.service == service && s.environment == env && env != roll_auth::scope::PRODUCTION)?;
     Some(roll_auth::Approved { id: s.id.into(), by: vec![s.by.into()], until: None })
 }
 

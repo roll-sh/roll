@@ -869,8 +869,11 @@ pub(crate) fn undo(code: &Code, kind: &str, id: &str, undo: &Value) -> Result<()
     let timezone = undo["timezone"].as_str().unwrap_or(&s.timezone).to_string();
     let enabled = undo["enabled"].as_bool().unwrap_or(s.enabled);
     let next = when(&cron, &timezone).ok();
-    // Only the routine as the change left it is put back: one changed since (by anyone) stays.
-    let rev = undo["rev"].as_i64().unwrap_or(s.rev);
+    // Only the routine as the change left it is put back: one changed since (by anyone) stays. A
+    // receipt from before roll kept its revision and maker can't say, so it puts nothing back.
+    let (Some(rev), Some(_)) = (undo["rev"].as_i64(), undo["made_by"].as_str()) else {
+        return Err(Error::Coded(409, "stale", "This change was made before roll kept what Undo needs: change the routine instead.".into()));
+    };
     code.db.sql().write(|c| -> Result<()> {
         let n = c.execute(
             "UPDATE bot_schedules SET message = ?, made_by = ?, once = ?, only_if = ?, repo_id = ?, standing = ?, updated_at = ?, rev = rev + 1 WHERE id = ? AND rev = ?",

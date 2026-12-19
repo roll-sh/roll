@@ -169,7 +169,7 @@ impl Standing {
     /// maker's yes to a rule's ask about exactly the service's own deploy to that environment
     /// (docs/mcp.md, "A service's own deploy"). Nothing else it might do there.
     fn on_grant(&self) -> Value {
-        json!({ "id": self.id, "service": self.service, "environment": self.environment, "by": self.by })
+        json!({ "id": self.id, "action": self.action, "service": self.service, "environment": self.environment, "by": self.by })
     }
 
     fn deploy_path(&self) -> String {
@@ -248,8 +248,10 @@ pub(crate) async fn standing_from(code: &Arc<Code>, person: &str, v: &Value, exi
         }
         let s = Standing { id: new_id("sta"), action, service: id, service_name: name, environment, by: person.to_string(), at: now() };
         match code.access_check(person, &json!([s.rule()]), "POST", &s.deploy_path()).await {
-            Ok(d) if d != "deny" => out.push(s),
-            Ok(_) => return Err(not_standing(format!("@{} may not deploy {} to {}, so they can't approve it in advance.", code.owner_name_of(person), s.service_name, s.environment))),
+            // Only what they may do without asking: a yes in advance never stands in for one an
+            // approval needs.
+            Ok(d) if d == "allow" => out.push(s),
+            Ok(_) => return Err(not_standing(format!("@{} may not deploy {} to {} without asking, so they can't approve it in advance.", code.owner_name_of(person), s.service_name, s.environment))),
             Err(e) => return Err(not_standing(format!("roll couldn't check whether @{} may deploy {} to {}: {e}", code.owner_name_of(person), s.service_name, s.environment))),
         }
     }
@@ -286,8 +288,8 @@ pub async fn standing_for_turn(code: &Arc<Code>, turn: &str) -> Result<Vec<Value
         let why = match why {
             Some(w) => Some(w),
             None => match code.access_check(&principal, &json!([s.rule()]), "POST", &s.deploy_path()).await {
-                Ok(d) if d != "deny" => None,
-                Ok(_) => Some(format!("@{} may no longer deploy it", code.owner_name_of(&principal))),
+                Ok(d) if d == "allow" => None,
+                Ok(_) => Some(format!("@{} may no longer deploy it without asking", code.owner_name_of(&principal))),
                 Err(e) => Some(e),
             },
         };

@@ -967,9 +967,11 @@ settings) or where they send (a bucket's notifications and replication), never f
   - its body has only `no_traffic`, `no_cache` and `closed`. No `revision`, `image` or
     `message`, so it deploys the head of the branch the environment follows, and the agent's
     words go nowhere;
+  - it's no admin's override (no `X-Roll-Override`, which makes it `admin`: past a freeze or a
+    hold is a person's call);
   - rolld's `apps-own-deploy` resolver says:
     - the service deploys a roll code repo, and the environment isn't a preview's, asks for no
-      approvals and follows no tags;
+      approvals, follows no tags and has no deploy freeze on;
     - something is live there, and the environment runs with exactly the settings, variables and
       source its live deployment went live with (its own run overrides and start command, its
       variables, its repo and root, the project's secrets' digest: `Apps::own_deploy_state`;
@@ -1006,9 +1008,11 @@ settings) or where they send (a bucket's notifications and replication), never f
   id in the other, a resolver that fails) is an ordinary deploy, and the flow guard asks.
   Deploying the bot's own branch (`revision`) is agent-written code going live, so the guard
   still asks. For a routine that's a parked card (docs/code/bots.md §5.12). A routine's standing
-  approval answers a rule's ask about exactly this deploy, never the guard, and only while the
-  grant the routine was made with (the one its turns are asked within, §5.14) allows the deploy on
-  its own: what that grant asks or refuses, a standing approval never passes.
+  approval answers a plain `write` ask about exactly this deploy: a rule's, or the guard's hold on
+  acting after outside text, never data going out. And only while the grant the routine was made
+  with (the one its turns are asked within, §5.14) allows the deploy on its own, and the policy
+  asks nothing of its own about it (`agents_ask`, an approval rule, `flow_guard: refuse`): what
+  those ask or refuse needs their people.
 - Not covered: a git push isn't an MCP call (the agent's git does it with the token), so it's the
   API's and isn't guarded.
 

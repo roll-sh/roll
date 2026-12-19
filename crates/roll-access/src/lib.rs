@@ -2520,6 +2520,12 @@ impl Policy {
         i64::from(minutes.clamp(1, MAX_WAIT_MINUTES)) * 60_000
     }
 
+    /// Whether an approval rule covers this request: its ask needs that rule's approvers, never
+    /// a routine's standing approval (docs/code/bots.md §5.12).
+    pub fn gated(&self, product: &str, action: &str, environment: Option<&str>) -> bool {
+        self.approval_rules.iter().any(|r| r.covers_request(product, action, environment))
+    }
+
     /// The shortest wait an approval rule covering this request says, if one does (a parked ask
     /// waits that long instead of a day: docs/permissions.md, "Parked asks").
     pub fn covering_wait_ms(&self, product: &str, action: &str, environment: Option<&str>) -> Option<i64> {

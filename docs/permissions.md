@@ -1853,11 +1853,11 @@ waits longer than a person's. Its person is asleep, not ignoring it. Its grant p
 (`grants.parks`). Only roll sets it, in process, when it mints a turn's grant
 (`Store::set_parks`); no request or token body can.
 
-- **It waits a day** (`flow::PARKED_WAIT_MS`), not the policy's `approval_wait_minutes`: a
-  nightly routine's ask is answered the next working day, and it never outlives the routine's
-  next nightly run, which asks again with what it reads then. An approval rule covering the
-  request that sets its own `wait_minutes` still decides (`Policy::covering_wait_ms`): an admin
-  who said a production ask lapses in 5 minutes meant it.
+- **It waits a day** (`flow::PARKED_WAIT_MS`), not the default 10 minutes: a nightly routine's
+  ask is answered the next working day, and it never outlives the routine's next nightly run,
+  which asks again with what it reads then. A shorter wait the admin set still decides: an
+  approval rule covering the request with its own `wait_minutes` (`Policy::covering_wait_ms`), or
+  the policy's `approval_wait_minutes`. An admin who said an ask lapses in 5 minutes meant it.
 - **Once approved, it runs within an hour** (`flow::PARKED_RUN_MS`), not 10 minutes. The agent
   isn't waiting on the call: roll queues a carry-on turn in the same write that answers the card,
   and it usually starts within seconds. The hour covers a home briefly offline, or a turn of the

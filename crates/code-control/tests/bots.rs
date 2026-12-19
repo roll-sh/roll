@@ -5423,7 +5423,16 @@ async fn an_admins_ask_works_for_them_on_rolls_platform() {
     home.finish(&thread, 2, "completed");
     let v = w.chat_with_until("ana", "rev", "the change's receipt", |v| v["turns"].as_array().is_some_and(|l| l.iter().any(|t| t["actions"].as_array().is_some_and(|a| a.iter().any(|a| a["kind"] == "routine.updated"))))).await;
     let action = v["turns"].as_array().unwrap().iter().flat_map(|t| t["actions"].as_array().unwrap().clone()).find(|a| a["kind"] == "routine.updated").unwrap();
-    let (s, u) = w.a.req("POST", &format!("/v1/code/agents/acme/bots/rev/actions/{}/undo", action["id"].as_str().unwrap()), None, A).await;
+    // A receipt from before roll kept a change's revision and maker puts nothing back.
+    let aid = action["id"].as_str().unwrap().to_string();
+    let kept: String = w.a.code.db.sql().query_row("SELECT undo FROM bot_actions WHERE id = ?", [aid.as_str()], |r| r.get(0)).unwrap();
+    let mut before: Value = serde_json::from_str(&kept).unwrap();
+    before.as_object_mut().unwrap().retain(|k, _| !["rev", "made_by", "within"].contains(&k.as_str()));
+    w.a.code.db.sql().execute("UPDATE bot_actions SET undo = ? WHERE id = ?", code_sql::params![before.to_string(), aid]).unwrap();
+    let (s, u) = w.a.req("POST", &format!("/v1/code/agents/acme/bots/rev/actions/{aid}/undo"), None, A).await;
+    assert_eq!((s, u["code"].as_str()), (StatusCode::CONFLICT, Some("stale")), "{u}");
+    w.a.code.db.sql().execute("UPDATE bot_actions SET undo = ? WHERE id = ?", code_sql::params![kept, aid]).unwrap();
+    let (s, u) = w.a.req("POST", &format!("/v1/code/agents/acme/bots/rev/actions/{aid}/undo"), None, A).await;
     assert_eq!(s, StatusCode::OK, "{u}");
     // Still hers, and (its words written in a conversation that read outside text) waiting for
     // her to confirm them in her session (§5.12).
