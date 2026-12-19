@@ -385,15 +385,12 @@ pub(crate) fn on_check(c: &Conn<'_>, promised: &mut Promises, change_id: &str, h
             wake.push(owner_id);
             continue;
         }
-        // The principal: whoever asked last (§5.5, 2), and the person their turn was recorded for
-        // (§5.14), copied in this write.
-        let last: Option<(String, String)> = c
-            .query_row("SELECT id, principal FROM bot_turns WHERE session_id = ? ORDER BY seq DESC LIMIT 1", [session.as_str()], |r| Ok((r.get(0)?, r.get(1)?)))
-            .optional()?;
-        let (last, principal) = match last {
-            Some((id, p)) => (Some(id), p),
-            None => (None, started_by),
-        };
+        // The principal: whoever asked last (§5.5, 2). Unattended, it acts on roll's platform as
+        // them only when that's a person (§5.14): never as the operator.
+        let principal: String = c
+            .query_row("SELECT principal FROM bot_turns WHERE session_id = ? ORDER BY seq DESC LIMIT 1", [session.as_str()], |r| r.get(0))
+            .optional()?
+            .unwrap_or(started_by);
         let message = format!(
             "The check `{name}` failed on change #{number} at {head} (try {fails} of {CHECK_TRIES}). Push a fix to the same branch. Its output's tail, as the check reported it:\n\n{tail}"
         );
@@ -408,9 +405,6 @@ pub(crate) fn on_check(c: &Conn<'_>, promised: &mut Promises, change_id: &str, h
         )?;
         if n == 0 {
             continue;
-        }
-        if let Some(last) = &last {
-            crate::mcp_flow::copy_person(c, last, &turn)?;
         }
         c.wake("roll_automations");
         c.execute(

@@ -4674,6 +4674,7 @@ async fn an_admins_ask_works_for_them_on_rolls_platform() {
     let (s, own) = w.as_person("ana", "POST", &chat("mate"), Some(json!({ "message": "What did Bo ask?", "key": "a1" }))).await;
     assert!(s == StatusCode::CREATED && own["session"] != t1["session"], "her own chat: {own}");
     assert_eq!(minted(&start_cmd(&home, "mate", 2).await).user, Some(format!("usr_{ana}")));
+    w.chat_with_until("ana", "mate", "her turn running", |v| v["turns"].as_array().is_some_and(|l| l.iter().any(|t| t["id"] == own["id"] && t["state"] == "running"))).await;
     let (_, mine) = w.as_admin("ana", "POST", &chat("mate"), Some(json!({ "message": "Make it bigger", "key": "a2" }))).await;
     assert_eq!(mine["id"], own["id"], "signed in as an admin, still her own chat: her steer: {mine}");
     let v = w.as_person("ana", "GET", &chat("mate"), None).await.1;
@@ -4727,10 +4728,26 @@ async fn an_admins_ask_works_for_them_on_rolls_platform() {
 
     // The operator's own token, waiting on its turn: the operator's grant, in the operator's chat.
     w.teammate("ci", &home).await;
-    let (s, op) = w.a.req("POST", &chat("ci"), Some(json!({ "message": "Make a Redis", "key": "op1" })), A).await;
+    // (sent from a browser Bo is signed in to: the token decides who asks.)
+    let (s, op) = w.admin_with_token("bo", A.unwrap(), "POST", &chat("ci"), Some(json!({ "message": "Make a Redis", "key": "op1" }))).await;
     assert_eq!((s, op["principal"].as_str()), (StatusCode::CREATED, Some("roll")), "{op}");
     let m = minted(&start_cmd(&home, "ci", 1).await);
     assert_eq!((m.user, m.attended), (None, true), "the operator's");
+    let ci_until = |what: &'static str, id: Value| {
+        let w = &w;
+        async move {
+            let deadline = tokio::time::Instant::now() + PATIENCE;
+            loop {
+                let v = w.a.req("GET", "/v1/code/agents/acme/bots/ci/chat", None, A).await.1;
+                if v["turns"].as_array().is_some_and(|l| l.iter().any(|t| t["id"] == id && t["state"] == "running")) {
+                    return;
+                }
+                assert!(tokio::time::Instant::now() < deadline, "{what}: {v}");
+                tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+            }
+        }
+    };
+    ci_until("the operator's turn running", op["id"].clone()).await;
     // A scoped operator token in the same chat has no one to act as: its words don't steer the
     // operator's turn, and its own turn gets no grant.
     let (s, v) = w.as_scoped_operator("POST", &chat("ci"), Some(json!({ "message": "Make two", "key": "ci1" }))).await;
@@ -4786,7 +4803,7 @@ async fn an_admins_ask_works_for_them_on_rolls_platform() {
     assert_eq!(w.report(&session, &token, json!({ "status": "done", "summary": "Gave up." })).await, StatusCode::NO_CONTENT);
     home.finish(&thread, 4, "completed");
 
-    // Ana's routine stays hers: Bo undoes a change her turn made to it and runs it now.
+    // Ana's routine stays hers: the operator undoes a change her turn made to it and runs it now.
     let (s, v) = w.as_person("ana", "POST", &chat("rev"), Some(json!({ "message": "check open changes on Mondays", "key": "r1" }))).await;
     assert!(s.is_success() && v["session"] == ana_rev.as_str(), "{v}");
     let (thread, _, token) = home.start_of("rev", 7).await;
@@ -4799,9 +4816,9 @@ async fn an_admins_ask_works_for_them_on_rolls_platform() {
     home.finish(&thread, 2, "completed");
     let v = w.chat_with_until("ana", "rev", "the change's receipt", |v| v["turns"].as_array().is_some_and(|l| l.iter().any(|t| t["actions"].as_array().is_some_and(|a| a.iter().any(|a| a["kind"] == "routine.updated"))))).await;
     let action = v["turns"].as_array().unwrap().iter().flat_map(|t| t["actions"].as_array().unwrap().clone()).find(|a| a["kind"] == "routine.updated").unwrap();
-    let (s, u) = w.as_admin("bo", "POST", &format!("/v1/code/agents/acme/bots/rev/actions/{}/undo", action["id"].as_str().unwrap()), None).await;
+    let (s, u) = w.a.req("POST", &format!("/v1/code/agents/acme/bots/rev/actions/{}/undo", action["id"].as_str().unwrap()), None, A).await;
     assert_eq!(s, StatusCode::OK, "{u}");
-    let (s, v) = w.as_admin("bo", "POST", &format!("{path}/{id}/run"), Some(json!({ "key": "n1" }))).await;
+    let (s, v) = w.a.req("POST", &format!("{path}/{id}/run"), Some(json!({ "key": "n1" })), A).await;
     assert_eq!(s, StatusCode::CREATED, "{v}");
     let m = minted(&start_cmd(&home, "rev", 8).await);
     assert_eq!((m.user, m.attended), (Some(format!("usr_{ana}")), false), "her routine's turn is hers");

@@ -1373,8 +1373,9 @@ Redis its work needs. Beside roll code's MCP server (`roll`), a turn gets roll's
   `mcp_flow::hand`, when the caller resolved to it with no one signed in:
   `mcp_flow::operator_asks`), which acts only while it waits on the turn (never a failed check's).
   The other two record nothing and get no platform, and an admin with no owner can't answer a card.
-  The row is copied in the same write to an exchange's turn, a reply's, a carry-on's and a failed
-  check's (`mcp_flow::copy_person`, `ways::on_check`); a steer only hands its marks
+  The row is copied in the same write to an exchange's turn, a reply's and a carry-on's
+  (`mcp_flow::copy_person`); a failed check's turn is its last asker's principal, unattended, so
+  never the operator's (`ways::on_check`); a steer only hands its marks
   (`mcp_flow::hand_marks`), and a routine has no row. The grant acts as that row, else as the
   turn's principal when that's a person: a person's ask, and a routine's turn (its `made_by`,
   whoever runs it now or undoes a change to it; a routine a bot's turn makes is for that turn's
