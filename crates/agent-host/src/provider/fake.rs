@@ -18,7 +18,8 @@
 //! `report` tool. Words in what the person asked script it, so a bot can be seen working (tests
 //! and the local preview only: these providers exist only under `ROLL_AGENT_FAKE=1`):
 //! - [`LONG`] `<steps> <ms>` (`roll:long 12 500`; 12 and 500 when left out): a plan, then that
-//!   many steps that far apart (reading, searching, editing, running the tests, a line of text),
+//!   many steps that far apart (reading, searching, editing, running the tests, a thought and a
+//!   line of text streamed word by word),
 //!   each `running` then done. Between steps it checks it's still the live turn, so a stop ends
 //!   it there with what it did kept, and says each steer that came meanwhile (`Steered: …`).
 //! - [`ASK`] (`roll:ask`): halfway (at once without [`LONG`]) it asks a question with two choices
@@ -1017,10 +1018,20 @@ impl FakeSession {
                 (t, None)
             }
             3 => (tool("Bash", ToolKind::Command, "cargo test".into(), json!({ "command": "cargo test" })), Some("test result: ok. 12 passed; 0 failed".to_string())),
+            // A thought, then a line of text streamed word by word as a model writes it.
             _ => {
+                let think = self.next_item();
+                let thought = format!("**Checking step {}**\n\nWhether that part reads right.", n + 1);
+                self.emit(ProviderEvent::Item(Item { id: think, parent: None, status: NodeStatus::Completed, body: NodeBody::Reasoning { text: thought } }));
                 let id = self.next_item();
-                self.emit(self.message(&id, &format!("Step {}: that part reads right; on to the next.", n + 1), NodeStatus::Completed));
-                tokio::time::sleep(every).await;
+                let text = format!("Step {}: that part reads right; on to the next.", n + 1);
+                self.emit(self.message(&id, "", NodeStatus::Running));
+                let words: Vec<&str> = text.split_inclusive(' ').collect();
+                for w in &words {
+                    self.emit(ProviderEvent::TextDelta { item: id.clone(), text: (*w).into() });
+                    tokio::time::sleep(every / words.len() as u32).await;
+                }
+                self.emit(self.message(&id, &text, NodeStatus::Completed));
                 return;
             }
         };

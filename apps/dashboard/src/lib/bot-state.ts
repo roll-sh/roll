@@ -240,7 +240,14 @@ export const VERBS: Record<StepKind, Tense> = {
   web: { present: "Reading", past: "Read" },
   roll: { present: "Using", past: "Used" },
   other: { present: "Working on", past: "Worked on" },
+  think: { present: "Thinking", past: "Thought" },
+  said: { present: "", past: "" },
 };
+
+/** A work log's note (what it thought or said between steps), not a step it took. */
+export const isNote = (s: Pick<LiveStep, "kind">) => s.kind === "think" || s.kind === "said";
+/** A turn's steps without its notes: what it did. */
+export const toolSteps = <T extends Pick<LiveStep, "kind">>(steps: readonly T[]): T[] => steps.filter((s) => !isNote(s));
 
 /** roll's own tools whose line isn't their verb and noun as they're named (`ask_bot` is "Asked"). */
 const ROLL_TOOLS: Record<string, [present: string, past: string]> = {
@@ -357,6 +364,7 @@ const plural = (n: number, unit: string) => `${n} ${unit}${n === 1 ? "" : "s"}`;
  */
 export function stepLine(s: Pick<LiveStep, "kind" | "arg" | "count" | "result" | "status">): { verb: string; arg: string; code: boolean; result: string | null } {
   if (s.kind === "roll") return { verb: rollLine(s.arg, s.status === "running"), arg: "", code: false, result: s.status === "running" ? null : s.result };
+  if (isNote(s)) return { verb: s.status === "running" ? VERBS[s.kind].present : VERBS[s.kind].past, arg: s.arg, code: false, result: null };
   const v = VERBS[s.kind] ?? VERBS.other;
   const verb = s.status === "running" ? v.present : v.past;
   const counted = v.unit && s.count && s.count > 1;
@@ -426,8 +434,9 @@ export function workedLine(turn: Pick<Turn, "state" | "started_at" | "ended_at" 
   return took ? `Worked for ${took}` : "Worked";
 }
 
-/** A finished turn folded to one line: "12 steps · 4m 12s". */
-export function foldLine(turn: Pick<Turn, "started_at" | "ended_at" | "created_at">, steps: number): string {
+/** A finished turn folded to one line: "12 steps · 4m 12s" (its notes aren't steps). */
+export function foldLine(turn: Pick<Turn, "started_at" | "ended_at" | "created_at">, all: readonly Pick<LiveStep, "kind">[]): string {
+  const steps = toolSteps(all).length;
   const took = turn.ended_at != null ? duration(turn.ended_at - (turn.started_at ?? turn.created_at)) : null;
   return [steps ? plural(steps, "step") : "No steps", took].filter(Boolean).join(" · ");
 }

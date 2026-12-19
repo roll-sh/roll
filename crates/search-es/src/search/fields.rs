@@ -107,8 +107,8 @@ fn requested(table: &FieldTable, specs: &[FieldAndFormat]) -> Vec<(String, Optio
         };
         for n in names {
             if let Some(f) = table.get(&n) {
-                // Internal subfields (`._index_prefix`, `._2gram`, `._keyed`) are not fields.
-                if f.parent.is_some() && f.name.rsplit('.').next().is_some_and(|l| l.starts_with('_')) {
+                // Internal subfields (`._index_prefix`, `._2gram`) are not fields.
+                if f.internal {
                     continue;
                 }
                 if f.kind == Kind::Join && n.contains('#') {

@@ -234,6 +234,7 @@ pub fn router(code: Arc<Code>) -> Router {
         .merge(crate::bots::api::routes())
         .merge(crate::chatops::api::routes())
         .merge(crate::inbox::routes())
+        .merge(crate::milestones::routes())
         .merge(crate::mine::routes())
         .merge(crate::reactions::routes())
         .merge(crate::viewed::routes())
@@ -1103,6 +1104,8 @@ struct ChangesQuery {
     draft: Option<bool>,
     /// Assigned to this person (`@me`: the caller), any case; `none`: to nobody.
     assignee: Option<String>,
+    /// In this milestone (its number); `none`: in none; `*`: in any.
+    milestone: Option<String>,
 }
 
 fn is_me(v: Option<&str>) -> bool {
@@ -1169,7 +1172,8 @@ async fn list_changes(
         Some(a) if a.eq_ignore_ascii_case("none") => (None, true),
         a => (a, false),
     };
-    let filter = crate::db::ChangeFilter { states: &states, before: q.before, q: q.q.as_deref(), author, label, review_requested, draft: q.draft, assignee, unassigned };
+    let milestone = crate::milestones::Narrow::parse(q.milestone.as_deref())?;
+    let filter = crate::db::ChangeFilter { states: &states, before: q.before, q: q.q.as_deref(), author, label, review_requested, draft: q.draft, assignee, unassigned, milestone };
     code.settings(&r).await;
     let list = code.db.change_page(&r.id, &filter, limit)?;
     for c in &list {
@@ -1255,6 +1259,9 @@ async fn update_change(State(code): S, caller: Caller, Path(id): Path<String>, B
         return Err(Error::Coded(403, "cannot_summon", "A bot doesn't assign pull requests: a person does.".into()));
     }
     let by = crate::inbox::person(&code, &caller)?;
+    if let Some(m) = b.get("milestone") {
+        crate::milestones::set_on(&code, &r, crate::milestones::Subject::Change(&c.id), m, by.as_deref())?;
+    }
     Ok(Json(code.update_change_by(&r, &c, &b, by.as_deref())?))
 }
 
@@ -1398,6 +1405,8 @@ struct WorkQuery {
     author: Option<String>,
     /// Assigned to this person (`@me`: the caller), any case; `none`: to nobody.
     assignee: Option<String>,
+    /// In this milestone (its number); `none`: in none; `*`: in any.
+    milestone: Option<String>,
 }
 
 async fn list_work(
@@ -1429,7 +1438,8 @@ async fn list_work(
         a => (a, false),
     };
     let label = name_filter(q.label.as_deref())?;
-    let filter = crate::db::WorkFilter { states: &states, label, author, assignee, unassigned, before: q.before, q: q.q.as_deref() };
+    let milestone = crate::milestones::Narrow::parse(q.milestone.as_deref())?;
+    let filter = crate::db::WorkFilter { states: &states, label, author, assignee, unassigned, milestone, before: q.before, q: q.q.as_deref() };
     let list = code.db.work_page(&r.id, &filter, limit)?;
     Ok(Json(list.into_iter().map(|mut w| {
         w.repo = r.full_name();
@@ -1486,6 +1496,9 @@ async fn get_work(State(code): S, caller: Caller, Path(id): Path<String>) -> Res
 
 async fn update_work(State(code): S, caller: Caller, Path(id): Path<String>, Body(b): Body) -> Result<Json<WorkItem>> {
     let (r, w) = code.writable_work(&caller, &id)?;
+    if let Some(m) = b.get("milestone") {
+        crate::milestones::set_on(&code, &r, crate::milestones::Subject::Work(&w.id), m, None)?;
+    }
     if b.get("parent_id").is_some() || b.get("acceptance").is_some() {
         code.set_child(&caller, &r, &w, &b)?;
     }
