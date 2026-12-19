@@ -3091,7 +3091,7 @@ The twenty-second review (of #2723-#2724, and a pass over repo browsing) found, 
   opens it. `Store::squash` and `revert_branch` share the branch walk (`branch_paths`) and the tree
   edits (`tree_edits`).
 
-## Watch a repo (#TAG)
+## Watch a repo (#3020)
 
 - `GET|PUT|DELETE /repos/{owner}/{repo}/watch` (GitHub's Watch): `all` writes a watcher's inbox row
   (`subscribed`) for every pull request and issue a person opens there (`inbox::opened`, in the
