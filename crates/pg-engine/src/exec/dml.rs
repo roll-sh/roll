@@ -1634,7 +1634,17 @@ fn quad_insert_check(t: &Table, bix: &BoundIndex, vals: Option<&[Value]>, ctx: &
     let known = roots.lock().get(&key).copied();
     let mut root = match known {
         Some(r) => r,
-        None => quad_root_of(t, bix, ctx)?,
+        None => {
+            let r = quad_root_of(t, bix, ctx)?;
+            // (A root met split is known from here on, as one that splits below is: counted
+            // again at each insertion, a transaction's single-row inserts into an index built
+            // over more rows than the page holds each read 227 entries and copied the
+            // transaction's own buffered entries, 330 s for 32,000.)
+            if r.split {
+                roots.lock().insert(key, r);
+            }
+            r
+        }
     };
     let nan = nan_point(v);
     if root.split {
@@ -1653,9 +1663,15 @@ fn quad_insert_check(t: &Table, bix: &BoundIndex, vals: Option<&[Value]>, ctx: &
     if failed { Err(quadrant_error()) } else { Ok(()) }
 }
 
+/// Roots counted from their index's entries (`quad_root_of`; tests): once for an index while
+/// the process runs, and again after a VACUUM of an unsplit one.
+#[doc(hidden)]
+pub static SPGIST_ROOT_COUNTS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
 /// Index `bix`'s root leaf page as its live entries make it: its entries counted to one past
 /// what the page holds (more: split), and whether one of them is a NaN point.
 fn quad_root_of(t: &Table, bix: &BoundIndex, ctx: &ExecCtx) -> Result<SpgistRoot> {
+    SPGIST_ROOT_COUNTS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     let start = index_prefix(t.oid, bix.index.id);
     let nulls = index_value_prefix(t, &bix.index, &[Value::Null], &bix.colls);
     let mut dkeys = Vec::new();

@@ -34171,8 +34171,10 @@ Handed in as `cand/a363-27`. `txn/mod.rs` (`own_part`, `own_cut`, `scan_snap_par
   buffered writes don't take the split. The residue is the bookkeeping: the rest's slot taken in
   `open_range`, the part's counter, the constructors returning (scan, cut), a node 56 bytes larger; the first
   version, with a walk of its own for the cut, was +1.64% on the point probe. Not trimmed further (the
-  coordinator's call). SP-GiST's count in `quad_insert_check` (`exec/dml.rs`) is a scan of its own and as
-  before: 8,000 single-row inserts 3.4 s, 32,000 128.7 s. `toast_source` still copies a table's own
+  coordinator's call). SP-GiST single-row inserts read 3.4 s for 8,000 and 128.7 s for 32,000 in this
+  pair, but both arms were built on a base from before `cand/a360-42`, which ended that count for an index
+  met unsplit (linear since); what was left of it, an index met already split, is `cand/a363-30` (the
+  spgist.sql entry below). `toast_source` still copies a table's own
   out-of-line values at each part. The four point reads (`first_snap`, `end_snap`, `end_now`,
   `first_latest`) still leave a range with a write of the transaction's to the scan; the planner's end probe
   then opens one part (a first version answered them from a first-row scan: no measured gain, not kept;
@@ -34214,6 +34216,22 @@ Handed in as `cand/a360-39`. `exec/dml.rs` (`quad_insert_check`), `exec/mod.rs` 
   m66-2 (an unsplit root counted from its live entries each time: the old model) fail it.
 - Left: the state isn't stored, so after a restart a root starts from its live entries (18.6's dead tuples survive
   one). Concurrent sessions' uncommitted entries aren't in the first count.
+- `cand/a363-30` (agent 363): a root the process first met split was counted again at every insertion.
+  `quad_insert_check` put a root into `spgist_roots` when it placed a tuple on it or split it, but returned before
+  that for a root `quad_root_of` found split already: an index built over more rows than its root page holds
+  (CREATE INDEX on a populated table), or one met after a restart. Each row inserted then read 227 entries, through
+  a scan that copies the transaction's own buffered entries in the index's range, so a transaction's single-row
+  inserts and one INSERT … SELECT were both quadratic in their rows. Such a root is now kept as it is met (three
+  lines); an unsplit root, VACUUM, TRUNCATE and REINDEX as before.
+  - Pair, dist, lane a (foreign load 6.9 of 8 cores, stated), an index built over 1,000 points, ms, base -> new:
+    8,000 single-row inserts in one transaction 5,063 / 5,465 / 4,969 -> 83 / 85 / 75; one INSERT … SELECT of
+    8,000 rows 7,177 / 5,666 / 5,874 -> 61 / 44 / 50; 32,000: 165.3 s -> 0.37 s and 165.0 s -> 0.19 s.
+  - Controls, 8,000 single-row inserts, by the engine's user instructions (perf stat, two runs each, equal to four
+    digits), millions: an index created empty 224.3 -> 224.3 (1.0000), an index built over 100 points (met unsplit)
+    228.0 -> 228.0 (0.9999), a btree 238.3 -> 238.3 (1.0001); the built, split index 9,232.9 -> 248.3 (0.027).
+  - `tests/big_tables.rs` `a_split_spgist_root_is_counted_once` (`dml::SPGIST_ROOT_COUNTS`: once for a
+    transaction's 40 inserts, through VACUUM, and once again after a restart; a NaN point still fails); without the
+    fix it counts 40. Golden suite green on verify (`a360_spgist_split`, `a114_spgist_nan`).
 
 
 ## regress's alter_table.sql and indexing.sql: the catalog's statistics shared by its copies (agent 360)
@@ -45890,6 +45908,14 @@ binaries take 1,220 s in all, 305 a slot (323 before: some 15-20 s), checked 2,9
 734 and 1,324 a slot (813 and 1,466: 80-140 s a full suite). A fifth slot would bring the gate
 to about 245 s and checked to golden's time; the caps are the coordinator's. Logs
 tests/<stage>-parallel_scan.<i>.log. tools/test-train.py `check_shards` (four mutants fail it).
+Read after it landed (2026-12-19): at pool 4 the gate's tests stage was 277 / 294 / 298 s, each the
+work over four slots (1,101 / 1,164 / 1,184 s): bound by the work, and no faster than before
+(265 s the one gate with the grouped regress, 322-361 without), since two parallel_scan
+processes at once take 298-365 s together against 265-322 as one. The full suite's checked was
+446 and 666 s (work/4 435 and 651) where it had been 689-1,466 with parallel_scan the whole
+of it. With `pool 5` (the coordinator's trial, same evening): tests 265 / 246 / 286 s (work
+1,292 / 1,206 / 1,413 s: a slot more adds a tenth to the work), checked 319 and 537 s (work
+1,534 and 2,592 s); no flake line in six gates and four full suites.
 
 **regress as pg_regress runs it** (cand/a363-17, an opt-in, not the gate's). `PGREGRESS_GROUPS=1`
 runs each `test:` line's files side by side on both servers. One run beside the schedule's

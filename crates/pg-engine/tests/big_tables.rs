@@ -1792,6 +1792,52 @@ fn copy_into_fresh_unique_index_waits_for_writers() {
     }
 }
 
+/// An SP-GiST point index the process first meets past its root leaf page (built over more
+/// rows than the page holds, or met after a restart) has its root counted once
+/// (`dml::quad_insert_check`, `SPGIST_ROOT_COUNTS`), not at each insertion: counted each time,
+/// a transaction of single-row inserts read 227 entries a row and copied its own buffered
+/// entries with them (8,000 inserts 28.8 s, 32,000 330 s; a btree 0.6 s). A NaN point fails
+/// in a split root as before, and the root stays split through VACUUM. (No other test of
+/// this binary inserts into a quad_point_ops index: the counter is this test's.)
+#[test]
+fn a_split_spgist_root_is_counted_once() {
+    let dir = tempfile::tempdir().unwrap();
+    let counts = || pg_engine::exec::dml::SPGIST_ROOT_COUNTS.load(Ordering::Relaxed);
+    let nan_fails = |s: &mut Session| {
+        let e = s.query("INSERT INTO sr VALUES (0, '(NaN,1)')").map(|_| ()).map_err(|e| format!("{e:?}")).unwrap_err();
+        assert!(e.contains("getQuadrant: impossible case"), "{e}");
+    };
+    {
+        let eng = open(dir.path());
+        let mut s = eng.connect(1, "postgres", "postgres", "t").unwrap();
+        run(&mut s, "CREATE TABLE sr (id int, p point);\nINSERT INTO sr SELECT g, point(g, g) FROM generate_series(1, 300) g;\nCREATE INDEX sr_p ON sr USING spgist (p)");
+        let c0 = counts();
+        run(&mut s, "BEGIN");
+        for i in 0..40 {
+            run(&mut s, &format!("INSERT INTO sr VALUES ({}, point({i}, 1))", 1000 + i));
+        }
+        run(&mut s, "COMMIT");
+        assert_eq!(counts() - c0, 1, "one transaction's inserts into a root met split");
+        nan_fails(&mut s);
+        run(&mut s, "VACUUM sr;\nINSERT INTO sr VALUES (2000, point(7, 7))");
+        nan_fails(&mut s);
+        assert_eq!(counts() - c0, 1, "a split root stays known through VACUUM");
+        assert_eq!(rows(&mut s, "SELECT count(*) FROM sr"), ["[Int8(341)]"]);
+        drop(s);
+        eng.shutdown();
+    }
+    // (A restart: met split again, counted once again.)
+    let eng = open(dir.path());
+    let mut s = eng.connect(1, "postgres", "postgres", "t").unwrap();
+    let c1 = counts();
+    for i in 0..5 {
+        run(&mut s, &format!("INSERT INTO sr VALUES ({}, point({i}, 2))", 3000 + i));
+    }
+    nan_fails(&mut s);
+    assert_eq!(counts() - c1, 1, "single statements' inserts after a restart");
+    assert_eq!(rows(&mut s, "SELECT count(*) FROM sr"), ["[Int8(346)]"]);
+}
+
 /// An INSERT … SELECT from another table into unique indexes empty as it starts takes COPY's
 /// checks (`dml::FreshUnique`, `SELECT_FRESH`) and its sink: a duplicate among its own rows
 /// fails with the key and leaves no row; it waits for another transaction writing one of its
