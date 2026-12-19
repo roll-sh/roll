@@ -28124,6 +28124,21 @@ expectation's relpartbound) and the three sqlbody goldens above; fixed as descri
 - New suites: Knex 3.3.0 (523, identical) and TypeORM 1.1.2 (3,078: 12 differ, all pgvector
   tests that fail on the reference image, which lacks the extension) are in `compat.sh`'s list.
 
+## A table's row type with domain columns is checked as a composite type's fields are (agent 361)
+
+cand/a361-53, the first Left item of "A composite type's fields of a domain type are checked" below, and as wide
+a hole: a table's row type used as a composite (`ROW(0, ..)::tablename`, `'(0,..)'::tablename`, a column of type
+tablename and `SET r.f = 0`, arrays of it, a PL/pgSQL variable, a function returning it) was checked against
+none of its columns' domains (18.6: 13 errors on the golden; roll: 1), and `(r).f` read as the base type.
+`Catalog::row_field_domains(row)` gives a row type's fields' domains by position: a composite type's from
+`composite_domains`, a table's row type's from its live columns (the rowtypes index); the five readers of
+`composite_domains` in the binder (the ROW() coercion, `composite_coerce`, a field's assignment, a SQL
+function's result, `declared_domain_at`) go through it, and the "nothing to check" guard is
+`Catalog::no_field_domains` (no domain in the database). Golden `a361_rowtype_domain_checks` (18.6), the golden
+suite, tests + regress through a quick-check; two mutants. Not measured: one map lookup on a coercion into a
+row or array type where the database has a domain.
+**Left**: a view's row type (`ROW(..)::viewname`) takes its columns' domains from nowhere yet.
+
 ## A composite field's domain: DROP DOMAIN refused, ALTER TYPE keeps it, `(r).*` and unnest() are of it (agent 361)
 
 cand/a361-52, the rest of the composite-field and lost-domain items of the two sections below.
