@@ -573,19 +573,14 @@ pub fn masking_salt(cluster: &Cluster) -> [u8; 16] {
 /// Masks a value of a masked field (`MaskedField`): `field` hashes it (BLAKE2b-256 with the
 /// salt, hex), `field::/regex/::replacement[::/regex/::replacement…]` rewrites it, and
 /// `field::SHA-256` / `field::SHA-512` hash it with that digest.
+///
+/// A rule that can't be run ([`mask_error`]) never leaves the value as stored: it hashes it,
+/// as the plain rule does. The role API refuses such a rule; this is for one stored before it
+/// did, or put in the state some other way.
 pub fn mask(rule: &str, salt: &[u8; 16], value: &str) -> String {
-    use blake2::digest::core_api::{Buffer, OutputSizeUser, UpdateCore, VariableOutputCore};
     let parts: Vec<&str> = rule.split("::").collect();
     match parts.len() {
-        1 => {
-            // Unkeyed BLAKE2b with a salt (the `Mac` wrapper with an empty key isn't that).
-            let mut core = blake2::Blake2bVarCore::new_with_params(salt, &[], 0, 32);
-            let mut buf = Buffer::<blake2::Blake2bVarCore>::default();
-            buf.digest_blocks(value.as_bytes(), |blocks| core.update_blocks(blocks));
-            let mut out = blake2::digest::generic_array::GenericArray::<u8, <blake2::Blake2bVarCore as OutputSizeUser>::OutputSize>::default();
-            core.finalize_variable_core(&mut buf, &mut out);
-            hex(&out[..32])
-        }
+        1 => salted_hash(salt, value),
         2 => {
             use roll_crypto::sha2::Digest;
             match parts[1].to_ascii_uppercase().as_str() {
@@ -594,18 +589,57 @@ pub fn mask(rule: &str, salt: &[u8; 16], value: &str) -> String {
                 _ => hex(&roll_crypto::sha2::Sha256::digest(value.as_bytes())),
             }
         }
-        _ => {
-            let mut out = value.to_string();
-            for pair in parts[1..].chunks(2) {
-                let [re, with] = pair else { break };
-                let re = re.strip_prefix('/').and_then(|r| r.strip_suffix('/')).unwrap_or(re);
-                if let Ok(r) = regex::Regex::new(re) {
-                    out = r.replace_all(&out, regex::NoExpand(with)).into_owned();
+        _ => match replacements(&parts[1..]) {
+            Ok(pairs) => pairs.iter().fold(value.to_string(), |out, (re, with)| re.replace_all(&out, regex::NoExpand(with)).into_owned()),
+            Err(_) => salted_hash(salt, value),
+        },
+    }
+}
+
+/// The plain rule's hash: unkeyed BLAKE2b-256 with the salt, hex.
+fn salted_hash(salt: &[u8; 16], value: &str) -> String {
+    use blake2::digest::core_api::{Buffer, OutputSizeUser, UpdateCore, VariableOutputCore};
+    // Unkeyed BLAKE2b with a salt (the `Mac` wrapper with an empty key isn't that).
+    let mut core = blake2::Blake2bVarCore::new_with_params(salt, &[], 0, 32);
+    let mut buf = Buffer::<blake2::Blake2bVarCore>::default();
+    buf.digest_blocks(value.as_bytes(), |blocks| core.update_blocks(blocks));
+    let mut out = blake2::digest::generic_array::GenericArray::<u8, <blake2::Blake2bVarCore as OutputSizeUser>::OutputSize>::default();
+    core.finalize_variable_core(&mut buf, &mut out);
+    hex(&out[..32])
+}
+
+/// A regex rule's `/regex/`, `replacement` pairs, compiled: every one of them, or why the rule
+/// can't be run. The patterns are the `regex` crate's, which has no look-around, no
+/// backreferences and no atomic groups, where the plugin's are Java's.
+fn replacements<'a>(parts: &[&'a str]) -> Result<Vec<(regex::Regex, &'a str)>, String> {
+    if parts.len() % 2 != 0 {
+        return Err("each pattern needs a replacement (field::/pattern/::replacement, any number of pairs)".into());
+    }
+    parts
+        .chunks(2)
+        .map(|pair| {
+            let re = pair[0].strip_prefix('/').and_then(|r| r.strip_suffix('/')).unwrap_or(pair[0]);
+            match regex::Regex::new(re) {
+                Ok(r) => Ok((r, pair[1])),
+                // The parser's own words for what it met, without its drawing of the pattern.
+                Err(e) => {
+                    let text = e.to_string();
+                    let why = text.lines().rev().find_map(|l| l.trim().strip_prefix("error: ")).unwrap_or(text.trim()).to_string();
+                    Err(format!("pattern [{re}] is not supported: {why}"))
                 }
             }
-            out
-        }
+        })
+        .collect()
+}
+
+/// Why a masked field rule can't be run, for the role API to refuse it: `None` for a rule
+/// [`mask`] applies as written.
+pub fn mask_error(rule: &str) -> Option<String> {
+    let parts: Vec<&str> = rule.split("::").collect();
+    if parts.len() < 3 {
+        return None;
     }
+    replacements(&parts[1..]).err()
 }
 
 /// The field pattern of a masked field rule.
@@ -629,6 +663,13 @@ mod tests {
         assert_eq!(mask("mask", &salt, "m1"), "b2b87666b901e048518156988ae0b8cacae0aa1a24db57ee7d2e634be375dc93");
         assert_eq!(mask("f::/[0-9]/::X", &salt, "a1b2"), "aXbX");
         assert_eq!(mask_field("f::/[0-9]/::X"), "f");
+        // A rule that can't be run hashes, as the plain rule does: never the value as stored.
+        for rule in ["f::/.(?=.{4})/::*", r"f::/(a)\1/::X", "f::/[0-9]/::X::/(?<=a)b/::Y", "f::/a/::b::/c/"] {
+            assert_eq!(mask(rule, &salt, "a1b2"), mask("f", &salt, "a1b2"), "{rule}");
+            assert!(mask_error(rule).is_some(), "{rule}");
+        }
+        assert!(mask_error("f::/.(?=.{4})/::*").unwrap().contains("look-around"));
+        assert!(["f", "f::SHA-512", "f::/[0-9]/::X", "f::/a/::b::/c+/::"].iter().all(|r| mask_error(r).is_none()));
     }
 
     #[test]
