@@ -795,6 +795,10 @@ async fn run_with(mut args: Args) -> anyhow::Result<()> {
         // ops; a press there acts as the person who pressed.
         if let Some(c) = &code {
             apps::chat(&a.apps, &c.code, &accounts);
+            // A repo roll apps deploys for anyone on each push is public to the flow guard
+            // (code_control::Code::sends_out); one it can't check counts.
+            let apps = a.apps.clone();
+            c.code.set_deploys_from(std::sync::Arc::new(move |repo: &str| apps.store.deploys_publicly(repo).unwrap_or_else(|e| Some(format!("roll apps may deploy for anyone (roll couldn't check: {e})")))));
         }
     }
     // roll previews' team access asks the same accounts, and the workspace for who owns what.
@@ -833,6 +837,7 @@ async fn run_with(mut args: Args) -> anyhow::Result<()> {
             apps: apps.as_ref().map(|a| a.apps.clone()),
             previews: previews_engine.clone(),
             packages: packages_slot.clone(),
+            storage: storage_svc.as_ref().map(|s| s.node.clone()),
         },
         workspace.clone(),
     )?;
