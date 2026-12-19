@@ -15,6 +15,7 @@ import { apiHeaders, onApiStatus, apiUrl } from "./roll-api";
 import { startEarly } from "./prefetch";
 import { withReauth } from "./reauth";
 import { earlyKey, req, SecretsError, send } from "./secrets-call";
+import { sawSeq, withMinSeq } from "./secrets-seq";
 
 /** The API's shapes live in the `@roll/secrets` package, shared with services. */
 export type * from "@roll/secrets/types";
@@ -57,7 +58,8 @@ function text(url: string): Promise<string> {
 }
 
 async function textOnce(url: string): Promise<string> {
-  const res = await fetch(apiUrl(url), withSession({ headers: apiHeaders(), cache: "no-store" }));
+  const res = await fetch(apiUrl(url), withSession({ headers: withMinSeq(url, apiHeaders()), cache: "no-store" }));
+  sawSeq(url, res.headers);
   onApiStatus(res.status);
   const body = await res.text();
   if (!res.ok) {

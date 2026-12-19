@@ -1479,13 +1479,44 @@ layer, table read or background work.
   request), and a read's answer the `seq` the beacon is at. A read that sends it back as
   `X-Roll-Min-Seq` is answered from a replica only once the replica has that `seq`. The node waits
   up to 1.5 s for it, a beat and the replica's lag (one waiting read at a time reads the replica,
-  every 50 ms; at most 256 wait, 8 of one client address), then sends the read to the home. A
-  `seq` more than 2^20 past the newest this node has seen goes home at once, and a header that
-  isn't one number of 1 to 20 digits is 400 `bad_min_seq`. `roll` and the six runtime clients
-  send it by themselves (`roll` remembers it per project for 2 minutes, across commands, so `roll
-  secrets set` then `roll run` reads the new value in any region; a client, for its own life);
-  multi-region.md 4.8 has the rest.
-  An IPv6 client address counts by its /56, which can group a mobile carrier's neighbouring subscribers: accepted, it only sends their reads home.
+  every 50 ms; at most 256 wait, 8 of one client: one address, or an IPv6 address's /56), then
+  sends the read to the home. A `seq` more than 2^20 past the newest this node has seen goes home
+  at once, and a header that isn't one number of 1 to 20 digits is 400 `bad_min_seq`. The wait
+  comes before the gate, so the caller's token, session and memberships are read from a replica
+  that has the write too. The /56 can group a mobile carrier's neighbouring subscribers:
+  accepted, it only sends their reads home.
+  - **Writes outside roll secrets.** The beacon is one row of the system database, which a
+    replica replays whole in commit order, so the home stamps every product's write that a read
+    region's reads rest on the same way (rolld's `region::stamps`, one `roll_region::stamp`
+    layer): roll-access (`/v1/access`: a token made, revoked or its rules changed, an OAuth token,
+    a workload identity's grant), roll accounts (`/v1/accounts`: a sign-in, a step-up
+    confirmation), the workspace (`/v1/workspace`: a project, a member added, a role), and the
+    products that write into roll secrets in process (`/v1/apps`: a service's variables;
+    `/v1/search`: a stored password; `/v1/previews`). Their reads, and every other product's
+    answers, carry none: a read region sends them home.
+  - **A credential the replica doesn't have yet.** A token (`rlt_`, `rlo_`) or session cookie the
+    replica doesn't know isn't refused in a read region: it goes to the home as it came, which
+    decides it, with or without `X-Roll-Min-Seq` (a made-up token's checksum fails before any
+    lookup, so only a token roll could have made costs a hop, as any write does). A grant
+    narrowed, or a member removed, the replica hasn't replayed is still allowed there until it
+    has: see "Revocations in a read region" below.
+  - **Who sends it.** `roll` and the six runtime clients send it by themselves (`roll` remembers
+    it per project for 2 minutes, across commands, so `roll secrets set` then `roll run` reads the
+    new value in any region, and a seq from outside roll secrets, such as `roll token create`'s or
+    `roll token narrow`'s, is kept for every project, so `roll run` with the new token reads with
+    it; a client, for its own life). The dashboard keeps the newest per project, and outside any,
+    in memory (`apps/dashboard/src/lib/secrets-seq.ts`), and sends it on every request to roll
+    secrets. A home's answer more than 60 beats behind the kept `seq` replaces it, and every other
+    kept one past it (its beacon went back: a restore); a read region's never does. multi-region.md
+    4.8 has the rest.
+- **Revocations in a read region.** Grants, sessions and memberships are read from the replica
+  on every request, never cached, so a revocation, a sign-out, a narrowed rule or a removed member
+  the replica hasn't replayed yet is still honoured there: for names and metadata while the
+  replica is within 60 s of a live home (past that the region refuses with `region_behind`, and
+  10 s after it last reached the home with `region_isolated`), for values within 5 s (plus a beat
+  and an ask). `X-Roll-Seq` on the revoking answer doesn't help: the holder of the revoked token
+  doesn't send it. The deny ledger (multi-region.md 4.3, phase 3) is what closes it; it isn't
+  built yet.
 - **Reads of values** (phase 2; `Served::Values` in the same table): a reveal, a version's value,
   `…/values` and its exports, `…/values/delta`, `…/resolve` and TOTP codes are answered from the
   replica, each only once its audit row is stored in the region's spool (below). One that would
@@ -10994,13 +11025,16 @@ In several regions ("In several regions"), two headers give a client its own wri
 region:
 
 - `X-Roll-Seq`, on an answer: the home's beacon `seq` the answer reflects. It's on the home's
-  successful answers (to a request that isn't a read, `roll_secrets::region::writes`, a login too:
-  the next beat's; to a read, the beacon's now), and on a read region's local answers. Nothing
-  sets it with one region.
+  successful answers (to a request that isn't a read, `roll_secrets::region::stamp`, a login too:
+  the next beat's; to a read, the beacon's now), on its successful writes under `/v1/access`,
+  `/v1/accounts`, `/v1/workspace`, `/v1/apps`, `/v1/search` and `/v1/previews` (the next beat's:
+  a read region's reads rest on them), and on a read region's local answers. Nothing sets it with
+  one region. Browsers read it and `X-Roll-Region` (CORS exposes both).
 - `X-Roll-Min-Seq: <seq>`, on a request: the highest `X-Roll-Seq` the client has seen. A read
   region answers from its replica only once the replica has reached it, waiting up to 1.5 s, and
-  otherwise sends the request to the home, which is always current. One header of 1 to 20 digits;
-  anything else is 400 `bad_min_seq`.
+  otherwise sends the request to the home, which is always current; the wait comes before the
+  caller's credential is looked up. One header of 1 to 20 digits; anything else is 400
+  `bad_min_seq` (on a route the home stamps; elsewhere it's ignored).
 
 | Route | Body | Answer |
 | --- | --- | --- |

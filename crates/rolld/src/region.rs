@@ -312,10 +312,34 @@ pub fn served(method: &Method, path: &str) -> Served {
     if path == "/internal" || path.starts_with("/internal/") {
         return Served::NotFound;
     }
-    if path.strip_prefix("/v1/secrets").is_some_and(|rest| rest.is_empty() || rest.starts_with('/')) {
+    if under(path, "/v1/secrets") {
         return roll_secrets::region::served(method, path);
     }
     Served::Home
+}
+
+/// Products whose writes at the home a read region's reads rest on, outside roll secrets' own
+/// routes: roll-access's grants and OAuth tokens (a token used at once in a region), roll
+/// accounts' sessions and step-up confirmations, the workspace's projects, members and roles, and
+/// the products that write into roll secrets in process (roll apps' variables, roll search's
+/// stored passwords, previews' environments). Their successful writes carry the `seq` of the
+/// beacon's next beat (`X-Roll-Seq`), as roll secrets' own do.
+const STAMPED: &[&str] = &["/v1/access", "/v1/accounts", "/v1/workspace", "/v1/apps", "/v1/search", "/v1/previews"];
+
+fn under(path: &str, prefix: &str) -> bool {
+    path.strip_prefix(prefix).is_some_and(|rest| rest.is_empty() || rest.starts_with('/'))
+}
+
+/// What the home's successful answer carries (docs/secrets/multi-region.md, 4.8): roll secrets'
+/// by its table ([`roll_secrets::region::stamp`]); a write of a [`STAMPED`] product the next
+/// beat's `seq`; nothing elsewhere (no read region's read rests on it, and its `X-Roll-Min-Seq`
+/// is ignored), nor on those products' reads, which a read region always sends to the home.
+pub fn stamps(method: &Method, path: &str) -> roll_region::Stamp {
+    if under(path, "/v1/secrets") {
+        return roll_secrets::region::stamp(method, path);
+    }
+    let read = matches!(*method, Method::GET | Method::HEAD | Method::OPTIONS);
+    if !read && STAMPED.iter().any(|p| under(path, p)) { roll_region::Stamp::Write } else { roll_region::Stamp::Skip }
 }
 
 /// A read region's way to the home: signed HTTPS to the home's internal URL from the operator's
@@ -654,6 +678,21 @@ mod tests {
         assert_eq!(served(&Method::GET, "/v1/access/tokens"), Served::Home);
         assert_eq!(served(&Method::GET, "/v1/accounts/me"), Served::Home);
         assert_eq!(served(&Method::GET, BEACON_PATH), Served::NotFound, "the home's beacon isn't reached through a read region");
+    }
+
+    /// What the home's answers carry: roll secrets' by its table, and the writes outside it that a
+    /// read region's reads rest on (a token, a session, a member, a service's variables).
+    #[test]
+    fn the_home_stamps_secrets_and_the_writes_a_read_regions_reads_rest_on() {
+        use roll_region::Stamp::{Read, Skip, Write};
+        assert_eq!(stamps(&Method::PUT, "/v1/secrets/projects/p/environments/production/secrets/K"), Write);
+        assert_eq!(stamps(&Method::GET, "/v1/secrets/projects/p/environments"), Read);
+        for (m, p) in [(Method::POST, "/v1/access/tokens"), (Method::DELETE, "/v1/access/tokens/grt_1"), (Method::POST, "/v1/access/oauth/token"), (Method::POST, "/v1/accounts/email/verify"), (Method::PUT, "/v1/workspace/projects/p/members/u"), (Method::PUT, "/v1/apps/services/s/environments/production/variables")] {
+            assert_eq!(stamps(&m, p), Write, "{m} {p}");
+        }
+        assert_eq!(stamps(&Method::GET, "/v1/access/tokens"), Skip, "a read a region sends home anyway");
+        assert_eq!(stamps(&Method::POST, "/v1/streams/s/topics/t/records"), Skip, "nothing a region reads rests on it");
+        assert_eq!(stamps(&Method::POST, "/v1/accessx"), Skip);
     }
 
     /// A hop's signature is checked before its body is read (the body's digest is a signed
