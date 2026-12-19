@@ -3023,11 +3023,12 @@ POST   /v1/code/owners/{owner}/github/connect {return_to, installation_id?} → 
                                  theirs) | github | state. Installed nowhere they administer (none named): on to GitHub's install page, then
                                  back through the setup URL and authorize again with the new installation.
 POST   /v1/code/owners/{owner}/github/bind {installation_id} → the owner's GET answer   the operator binds any installation
-                                 of the App (404 one GitHub doesn't know) and may move one; a manager binds one of their own `pending` (403
+                                 of the App (404 one GitHub doesn't know, 409 `suspended` one suspended there) and may move one; a manager binds one of their own `pending` (403
                                  `not_verified` otherwise). 409 `bound_elsewhere`: bound to another owner, unless the caller manages that one
                                  too (it moves). Audited in the owner's audit log (`github.bound`, `github.moved_away`).
-DELETE /v1/code/owners/{owner}/github/{installation_id} → 204   the binding goes (audited `github.unbound`); repos connected through it
-                                 stay connected, and it no longer lists or imports for the owner. 404 one not bound to this owner.
+DELETE /v1/code/owners/{owner}/github/{installation_id} → 204   the binding goes (audited `github.unbound`), for good (nothing binds
+                                 it again on its own); repos connected through it stay connected, and it no longer lists or imports for the
+                                 owner. 404 one not bound to this owner.
 
 # The fallback for installations no owner is bound to: a person's own GitHub authorization, per
 # roll owner (an owner with a binding needs none of it; bots never use it). The owner's own sign-in
@@ -3074,7 +3075,9 @@ Importing: `POST /v1/code/repos` with `source: {github: {installation_id, owner,
 The fallback, from someone who manages `owner` (not an agent's token) for an unbound installation,
 checks,
 with the owner's stored token, that GitHub shows them the repository with push access (`GET
-/repos/{o}/{r}`) and that `installation_id` is one of their `/user/installations`; otherwise 403
+/repos/{o}/{r}`) and that `installation_id` is one of their `/user/installations`, live and on the
+repository's own account (by GitHub's ids: an installation they reach on another account, say an
+organisation they're an outside collaborator of, isn't how that repository comes in); otherwise 403
 saying to connect GitHub. A 401 at GitHub renews the token once with its refresh token (one renewal
 at a time per node; a refresh token works once), and a second one forgets it (409 as above). The
 rest is the admin's import: the answer is 201 once GitHub confirmed the repository (a few calls to
@@ -3097,9 +3100,15 @@ tenants. An owner's own are its bindings (above).
 Bindings are kept in control.db (`github_bindings`: installation_id → owner_id, account, bound_by,
 bound_at). An `installation` webhook with `deleted` drops the binding. When an installation is
 bound, the owner's repos of its account that lost their installation (uninstalled, then installed
-again under a new id) are connected through the new one. At start, an installation whose connected
-repos all belong to one owner is bound to it (`bound_by: "migration"`); one whose repos belong to
-several owners stays unbound until an admin binds it.
+again under a new id) are connected through that one only. Once (the first start with bindings,
+marked in `github_marks`, so an unbind after it stays), an installation that is provably a person's
+own is bound to their personal owner (`bound_by: "migration"`): every connected repo of it is in
+that owner, and GitHub's id for each repo's owner is the person's GitHub id (their own
+authorization's, `github_people`), so it's on their user account. Nothing else is bound by it: an
+organisation's installation, one someone imported a repo through as an outside collaborator, one
+the operator imported for an owner, and one shared by owners stay unbound until one of the owner's
+admins connects it (`…/github/connect`, which checks they administer it). Their repos' mirrors go
+on through each repo's own installation meanwhile.
 
 ## CORS
 

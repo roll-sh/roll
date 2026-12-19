@@ -177,7 +177,6 @@ fn bound_elsewhere(c: &Candidate) -> Error {
 /// The owner's repos of `c`'s account that lost their installation (uninstalled, then installed
 /// again: a new installation id) are connected through the new one.
 fn relink(code: &Arc<Code>, owner_id: &str, c: &Candidate) -> Result<()> {
-    let mut moved = false;
     for r in super::linked_repos(code)? {
         if r.owner_id != owner_id {
             continue;
@@ -186,11 +185,19 @@ fn relink(code: &Arc<Code>, owner_id: &str, c: &Candidate) -> Result<()> {
         if l.connected || l.installation_id == c.id || !l.owner.eq_ignore_ascii_case(&c.account) {
             continue;
         }
-        super::update_link(code, &r.id, |l| l.installation_id = c.id)?;
-        moved = true;
-    }
-    if moved {
-        super::sync::set_connected(code, |l| l.installation_id == c.id, true, "")?;
+        // This repo only: no other owner's repo on that installation is touched.
+        super::update_link(code, &r.id, |l| {
+            l.installation_id = c.id;
+            l.connected = true;
+            l.mirror.state = "pending".into();
+            l.mirror.error = None;
+        })?;
+        code.lookups_changed(&r.owner_id, "github");
+        if code.cluster().is_some() && !code.owns_repo(&r.id) {
+            code.kick_owner(&r.id);
+        } else {
+            super::mirror::start(code, &r.id);
+        }
     }
     Ok(())
 }
@@ -210,36 +217,64 @@ pub(crate) fn uninstalled(code: &Code, installation: u64) -> Result<()> {
     Ok(())
 }
 
-/// Bindings for what was connected before there were any: an installation whose connected repos
-/// all belong to one owner is bound to it (`bound_by` `migration`). One whose repos belong to
-/// several owners stays unbound: an admin of the right one binds it. Idempotent.
+/// The mark (`github_marks`) that the one-time migration below ran.
+const MIGRATED: &str = "github-bindings-migrated";
+
+/// Bindings for what was connected before there were any, once (`MIGRATED`): an unbind after it
+/// stays. Only an installation that is provably a person's own is bound to that person's own owner:
+/// every connected repo of the installation belongs to one personal owner, and GitHub's id for
+/// each repo's owner (`Link.repository_owner_id`) is that person's GitHub id (their sign-in,
+/// `github_people.github_id`). An installation reaching only an account's own repos is that
+/// account's, so this one is on their user account. Never an organisation's, nor one a person
+/// imported a repo through as an outside collaborator, nor one the operator imported for an owner:
+/// those stay unbound, and the owner's admins connect them (`…/github/connect` checks they
+/// administer the installation). Mirrors go on through each repo's own installation meanwhile.
+/// Its count of bindings made.
 pub fn migrate(code: &Code) -> Result<usize> {
-    use std::collections::{BTreeMap, BTreeSet};
-    let mut owners: BTreeMap<u64, (BTreeSet<String>, String)> = BTreeMap::new();
+    use std::collections::BTreeMap;
+    if super::mark(code, MIGRATED)?.is_some() {
+        return Ok(0);
+    }
+    // Per installation: the owners of its repos, its repos' GitHub owner ids, and the account login.
+    let mut seen: BTreeMap<u64, (Vec<String>, Vec<Option<u64>>, String)> = BTreeMap::new();
     for r in super::linked_repos(code)? {
         let Some(l) = super::link_of(&r) else { continue };
-        let e = owners.entry(l.installation_id).or_insert_with(|| (BTreeSet::new(), l.owner.clone()));
-        e.0.insert(r.owner_id.clone());
+        let e = seen.entry(l.installation_id).or_insert_with(|| (Vec::new(), Vec::new(), l.owner.clone()));
+        e.0.push(r.owner_id.clone());
+        e.1.push(l.repository_owner_id);
     }
     let now = crate::db::now();
-    let mut made = 0;
-    for (inst, (set, account)) in owners {
-        if set.len() != 1 {
-            continue;
+    let mut bind = Vec::new();
+    for (inst, (owners, ids, account)) in seen {
+        let Some(owner) = owners.first().filter(|o| owners.iter().all(|x| x == *o)) else { continue };
+        // A personal owner, and the GitHub id of the person behind it.
+        let personal = code.db.owner_by_id(owner)?.is_some_and(|o| o.kind == crate::model::OwnerKind::User);
+        let person: Option<i64> = code.db.sql().query_row("SELECT github_id FROM github_people WHERE owner_id = ?", [owner.as_str()], |r| r.get(0)).optional()?;
+        let Some(person) = person.filter(|_| personal).and_then(|p| u64::try_from(p).ok()) else { continue };
+        if ids.iter().all(|id| *id == Some(person)) {
+            bind.push((inst, owner.clone(), account));
         }
-        let owner = set.into_iter().next().unwrap_or_default();
-        let n = code.db.write(|db| {
+    }
+    // The closure may run again: it counts from scratch each time.
+    let made = code.db.write(|db| {
+        let mut made = 0;
+        // Once: a second start (or another node) finds the mark and binds nothing.
+        if db.query_row("SELECT 1 FROM github_marks WHERE key = ?", [MIGRATED], |_| Ok(())).optional()?.is_some() {
+            return Ok(0);
+        }
+        for (inst, owner, account) in &bind {
             let n = db.execute(
-                "INSERT INTO github_bindings (installation_id, owner_id, account, account_type, bound_by, bound_at) VALUES (?, ?, ?, NULL, 'migration', ?) ON CONFLICT (installation_id) DO NOTHING",
-                params![inst as i64, owner, account, now],
+                "INSERT INTO github_bindings (installation_id, owner_id, account, account_type, bound_by, bound_at) VALUES (?, ?, ?, 'User', 'migration', ?) ON CONFLICT (installation_id) DO NOTHING",
+                params![*inst as i64, owner, account, now],
             )?;
             if n == 1 {
-                crate::bots::audit(db, &owner, None, "migration", "github.bound", &json!({ "installation_id": inst, "account": account, "migrated": true }))?;
+                crate::bots::audit(db, owner, None, "migration", "github.bound", &json!({ "installation_id": inst, "account": account, "migrated": true }))?;
+                made += 1;
             }
-            Ok(n)
-        })?;
-        made += n;
-    }
+        }
+        super::set_mark_in(db, MIGRATED, "1")?;
+        Ok(made)
+    })?;
     Ok(made)
 }
 
@@ -470,6 +505,9 @@ pub async fn bind_route(code: &Arc<Code>, caller: &Caller, owner: &str, body: &V
     let by = by_of(caller);
     let c = if *caller == Caller::Admin {
         match hub.client.installation(id).await {
+            Ok(i) if i.suspended_at.is_some() => {
+                return Err(Error::Coded(409, "suspended", format!("installation {id} is suspended on GitHub: unsuspend it there first")));
+            }
             Ok(i) => candidate(&i),
             Err(e) if e.is_not_found() => return Err(Error::NotFound(format!("installation {id} of roll's GitHub App"))),
             Err(e) => return Err(gh_error(e)),
@@ -533,6 +571,9 @@ pub(crate) async fn finish(code: &Arc<Code>, hub: &super::Hub, trip: &super::peo
         });
     }
     let back = |outcome: &str, reason: Option<&str>| super::people::back(code, &trip.return_to, outcome, reason);
+    if code.db.owner_by_id(&trip.owner_id)?.is_none() {
+        return Ok(back("error", Some("state")));
+    }
     let (eligible, refused, installed_any) = match outcome {
         Ok(v) => v,
         Err(e) => {

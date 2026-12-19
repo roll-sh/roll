@@ -375,7 +375,12 @@ impl Code {
             None => None,
         };
         let bound_here = bound.as_deref() == Some(owner.id.as_str());
-        let may = Self::owns(caller, &owner.id) || (bound_here && crate::github::bindings::may_import(caller, &owner.id));
+        // A GitHub source is never an agent's or bot's own token's (a bot asks its person, §4.6),
+        // whoever its token names; the owner's bound installation is anyone's with write.
+        let may = match &github_spec {
+            Some(_) => crate::github::bindings::may_import(caller, &owner.id) && (bound_here || Self::owns(caller, &owner.id)),
+            None => Self::owns(caller, &owner.id),
+        };
         if !may {
             return Err(if *caller == Caller::Anonymous { Error::Unauthorized } else { Error::Forbidden(format!("not allowed to create repositories for {}", owner.name)) });
         }

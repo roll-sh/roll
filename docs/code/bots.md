@@ -911,6 +911,10 @@ or not, holding outside text or not: `{status: "ok", owner, installations, repos
 owner's `GET /owners/{owner}/github/repos` with a row's `connected_repo` only when the person reads
 that roll repo.
 
+**What's bound before anyone connects.** Only what the migration could prove is a person's own
+(docs/code/http-api.md "GitHub"): their user account's installation, in their own space. An org's
+installation is never bound for it, so an org's bots ask its admins (below) until one connects it.
+
 **Nothing bound is a status, and one ask per owner.** `{status: "install_app", reason:
 "not_installed", owner, text}`; the bot's chat (or change's, or issue's session) is kept as waiting
 on the owner (`github_install_waits`, one row per owner and session). Its admins see the ask once,

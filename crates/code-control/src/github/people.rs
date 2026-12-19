@@ -624,6 +624,10 @@ pub async fn callback(code: &Arc<Code>, q: Callback, headers: &HeaderMap) -> Res
             return Ok(back(code, &st.return_to, "error", Some("github")));
         }
     };
+    // A bind uses the token once and never keeps it: `finish` revokes it on every path.
+    if st.binds() {
+        return super::bindings::finish(code, hub, &st, &browser, t.access_token).await;
+    }
     let who = match hub.client.user(&t.access_token).await {
         Ok(u) => u,
         Err(e) => {
@@ -633,10 +637,6 @@ pub async fn callback(code: &Arc<Code>, q: Callback, headers: &HeaderMap) -> Res
     };
     if code.db.owner_by_id(&st.owner_id)?.is_none() {
         return Ok(back(code, &st.return_to, "error", Some("state")));
-    }
-    // A bind uses the token once and never keeps it.
-    if st.binds() {
-        return super::bindings::finish(code, hub, &st, &browser, t.access_token).await;
     }
     if let Err(e) = put_tokens(code, &st.owner_id, &t, Some(&who)) {
         tracing::warn!(error = %e, "GitHub authorization: keeping the tokens");
@@ -812,6 +812,15 @@ pub(crate) async fn check_reach(code: &Code, auth_owner: &str, spec: &super::Spe
     }
 }
 
+/// Whether installation account `a` is the account that owns `repo`: by GitHub's ids when both
+/// have one, else by login.
+fn same_account(a: &code_github::model::User, repo: &Repository) -> bool {
+    match repo.owner.as_ref() {
+        Some(o) if o.id != 0 && a.id != 0 => o.id == a.id,
+        _ => a.login.eq_ignore_ascii_case(repo.owner_and_name().0),
+    }
+}
+
 /// What a person's authorization says of a repository to import.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Reach {
@@ -839,7 +848,13 @@ pub(crate) async fn reach(code: &Code, auth_owner: &str, spec: &super::Spec) -> 
             Err(e) => return Err(e),
         };
         let installs = client.user_installations(&token).await?;
-        Ok((repo, installs.items.iter().any(|i| i.id == inst && i.suspended_at.is_none())))
+        // The installation named must be live and on the repository's own account: an installation
+        // the person reaches on another account (an org they're an outside collaborator of, say)
+        // isn't how this repository comes in.
+        let theirs = repo.as_ref().is_some_and(|repo| {
+            installs.items.iter().any(|i| i.id == inst && i.suspended_at.is_none() && i.account.as_ref().is_some_and(|a| same_account(a, repo)))
+        });
+        Ok((repo, theirs))
     })
     .await;
     Ok(match Signin::from(read)? {

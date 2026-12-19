@@ -129,6 +129,8 @@ fn target_of(code: &Code, u: &Using, into: Option<&str>) -> Result<Owner> {
         let person = code.owner_name_of(&u.person);
         return Err(refuse("beyond_your_rights", format!("@{} acts within @{person}'s rights, and @{person} isn't in {}.", u.bot.handle, o.name)));
     }
+    // Whether the bot may work in that space at all (an org that keeps members' own bots out).
+    super::place::may_work_in(code, &u.bot, &o.id)?;
     Ok(o)
 }
 

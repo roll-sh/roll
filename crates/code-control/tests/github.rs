@@ -3241,6 +3241,13 @@ async fn people_connect_github_and_import_their_own_repos() {
     let mut elsewhere = import.clone();
     elsewhere["source"]["github"]["installation_id"] = json!(99);
     assert_eq!(a.req("POST", "/v1/code/repos", Some(elsewhere), ada).await.0, StatusCode::FORBIDDEN, "an installation the person doesn't reach");
+    // One the person reaches, but on another account than the repository's (their own, here): not
+    // how acme/app comes in.
+    g.mock.personal_install.store(true, Ordering::SeqCst);
+    let mut other_account = import.clone();
+    other_account["source"]["github"]["installation_id"] = json!(PERSONAL);
+    assert_eq!(a.req("POST", "/v1/code/repos", Some(other_account), ada).await.0, StatusCode::FORBIDDEN, "an installation on another account");
+    g.mock.personal_install.store(false, Ordering::SeqCst);
     let (s, v) = a.req("POST", "/v1/code/repos", Some(import.clone()), ada).await;
     assert_eq!(s, StatusCode::CREATED, "{v}");
     assert_eq!((v["source"].as_str(), v["github"]["owner"].as_str()), (Some("github"), Some("acme")), "{v}");
@@ -3633,27 +3640,45 @@ async fn an_org_bot_uses_its_orgs_github_connection() {
     assert_eq!(a.req("GET", list, None, rev).await.1["code"], "github_off");
 }
 
-/// Connections from before bindings: an installation whose connected repos all belong to one owner
-/// is bound to it at start (audited); one whose repos belong to several owners stays unbound.
+/// Connections from before bindings, bound once at start (docs/code/http-api.md "GitHub"): only an
+/// installation that is provably a person's own (every connected repo theirs, each owned on GitHub
+/// by their GitHub id) binds to their personal owner. One a collaborator imported a repo through,
+/// one the operator imported for an org, and one shared by two owners stay unbound; and an unbind
+/// after the migration survives the next start.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn connected_repos_bind_their_installation_only_when_unambiguous() {
+async fn migration_binds_only_a_persons_own_installation_once() {
     let b = bench().await;
     let a = &b.a;
-    let link = |inst: u64, repo: &str| {
+    let link = |inst: u64, repo: &str, owner_id: u64| {
         let l = github::Link {
-            installation_id: inst, owner: "acme".into(), repo: repo.into(), url: format!("https://github.com/acme/{repo}"), default_branch_protected: None,
-            mirror: Default::default(), remote_head: None, connected: true, private: None, repository_id: None, repository_owner_id: None,
+            installation_id: inst, owner: if owner_id == 42 { "ada-gh".into() } else { "victim".into() }, repo: repo.into(), url: format!("https://github.com/x/{repo}"),
+            default_branch_protected: None, mirror: Default::default(), remote_head: None, connected: true, private: None, repository_id: Some(1000 + inst), repository_owner_id: Some(owner_id),
         };
         serde_json::to_string(&l).unwrap()
     };
-    for (owner, name, inst) in [("ada", "one", 9u64), ("bo", "two", 9), ("ada", "three", 10), ("ada", "four", 10)] {
+    // Ada's GitHub is 42 (her own sign-in, kept before bindings); Cy's is 77.
+    for (who, gh) in [("ada", 42i64), ("cy", 77)] {
+        a.code.db.sql().execute(
+            "INSERT INTO github_people (owner_id, github_id, login, access_token, created_at, updated_at) VALUES (?, ?, ?, 'sealed', 0, 0)",
+            code_sql::params![b.ids[who], gh, format!("{who}-gh")],
+        ).unwrap();
+    }
+    // 10: Ada's own account's repos (owned by 42) in Ada's owner. 9: Cy, a collaborator, imported
+    // the victim org's repo (owned by 1) through its installation. 12: the operator imported the
+    // org's repos for acme. 11: two owners' repos.
+    for (owner, name, inst, gh_owner) in [("ada", "one", 10u64, 42u64), ("ada", "two", 10, 42), ("cy", "x", 9, 1), ("acme", "y", 12, 1), ("ada", "z", 11, 42), ("bo", "w", 11, 42)] {
         let (s, v) = a.req("POST", "/v1/code/repos", Some(json!({ "owner": owner, "name": name })), Some(BENCH_ADMIN)).await;
         assert_eq!(s, StatusCode::CREATED, "{v}");
-        a.code.db.sql().execute("UPDATE repos SET source = 'github', github = ? WHERE id = ?", [link(inst, name), v["id"].as_str().unwrap().to_string()]).unwrap();
+        a.code.db.sql().execute("UPDATE repos SET source = 'github', github = ? WHERE id = ?", [link(inst, name, gh_owner), v["id"].as_str().unwrap().to_string()]).unwrap();
     }
+    // `enable` ran it already, before these repos: the mark is the test's to clear, as a fresh start.
+    a.code.db.sql().execute("DELETE FROM github_marks WHERE key = 'github-bindings-migrated'", ()).unwrap();
     assert_eq!(github::bindings::migrate(&a.code).unwrap(), 1);
-    let bound: Vec<(i64, String)> = a.code.db.sql().query("SELECT installation_id, owner_id FROM github_bindings ORDER BY installation_id", (), |r| Ok((r.get(0)?, r.get(1)?))).unwrap();
-    assert_eq!(bound, vec![(10, b.ids["ada"].clone())], "9's repos are two owners'");
+    let bound: Vec<(i64, String, String)> = a.code.db.sql().query("SELECT installation_id, owner_id, account_type FROM github_bindings ORDER BY installation_id", (), |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?))).unwrap();
+    assert_eq!(bound, vec![(10, b.ids["ada"].clone(), "User".to_string())], "only Ada's own: never the victim's (9), the org's (12) or a shared one (11)");
     assert_eq!(b.count("SELECT COUNT(*) FROM bot_audit WHERE action = 'github.bound'"), 1);
-    assert_eq!(github::bindings::migrate(&a.code).unwrap(), 0, "idempotent");
+    // Ada unbinds it; the next start (the migration again) leaves it unbound.
+    assert_eq!(b.session("ada", "DELETE", "/v1/code/owners/ada/github/10", Value::Null).await.0, StatusCode::NO_CONTENT);
+    assert_eq!(github::bindings::migrate(&a.code).unwrap(), 0);
+    assert_eq!(b.count("SELECT COUNT(*) FROM github_bindings"), 0, "an unbind sticks");
 }
