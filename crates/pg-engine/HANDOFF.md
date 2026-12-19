@@ -33923,9 +33923,30 @@ Handed in as `cand/a360-39`. `exec/dml.rs` (`quad_insert_check`), `exec/mod.rs` 
   bar, the effect 25x and the arms each within 0.4%).
 - Golden `a360_spgist_split`, recorded from 18.6 (a root split mid-statement, a NaN point after it); `a114_spgist_nan`
   as before. Mutant m57-1 (no NaN check once split) fails it.
-- Left: a NaN point inserted before the split in the same statement: 18.6 fails as the root splits with it on, roll
-  (origin's code too) doesn't. And a transaction of many single-row INSERTs still counts once each: the transaction
-  scan's buffer read would have to stop at what it's asked for.
+- `cand/a360-42` closed both of this entry's Lefts (a NaN point inserted before the split in the same statement; a
+  transaction of single-row INSERTs counted once each). The case it was is wider. 18.6's root leaf page keeps the
+  tuples of aborted insertions and deleted rows until VACUUM, so they fill it and split it too, and a NaN point among
+  them, live or not, fails the split (getQuadrant). The page then stays full, so every later insertion fails the same
+  way until VACUUM.
+  Probed on 18.6:
+  - a 400-row INSERT with a NaN at its 10th row fails, and then a 20-row INSERT fails;
+  - a rolled-back NaN under 200 points fails the next 30-row INSERT, and after VACUUM that INSERT passes;
+  - a deleted NaN row does the same;
+  - 200 rows deleted, then 100 inserted (the dead tuples split the root), then one NaN fails.
+  Roll counted the live entries each time and passed all of these.
+- Now `Database::spgist_roots` holds each quad_point_ops index's root as 18.6 has it, by index oid and filenode (TRUNCATE
+  and REINDEX start afresh): the tuples placed on it, dead ones too; whether one of them is a NaN; and whether it split.
+  It is not transactional. `quad_insert_check`:
+  - places the tuple while the root holds fewer than 226;
+  - on the insertion that finds it full, splits it, or fails with a NaN on it or in hand and leaves it full;
+  - once it has split, fails a NaN point.
+  The state starts from the live entries (`quad_root_of`, once per index while the process runs), and VACUUM forgets
+  an unsplit root (`spgist_vacuumed`). Nothing scans an index's entries per row any more. `ExecCtx::spgist_split` is
+  gone.
+- Golden `a360_spgist_split` has these cases, recorded from 18.6. Mutants m66-1 (VACUUM keeps the dead tuples) and
+  m66-2 (an unsplit root counted from its live entries each time: the old model) fail it.
+- Left: the state isn't stored, so after a restart a root starts from its live entries (18.6's dead tuples survive
+  one). Concurrent sessions' uncommitted entries aren't in the first count.
 
 
 ## regress's alter_table.sql and indexing.sql: the catalog's statistics shared by its copies (agent 360)
