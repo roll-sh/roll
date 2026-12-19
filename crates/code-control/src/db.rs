@@ -820,6 +820,10 @@ const COLUMNS: &[(&str, &str, &str)] = &[
     ("attachments", "linked", "INTEGER NOT NULL DEFAULT 1"),
     // Uploaded by someone who didn't write the repo then: theirs share a small part of it.
     ("attachments", "outside", "INTEGER NOT NULL DEFAULT 0"),
+    // When the sweep last found a picture's link (unix ms), and when it found it gone: an unlinked
+    // picture waits from then, not from its upload.
+    ("attachments", "checked_ms", "INTEGER"),
+    ("attachments", "unlinked_ms", "INTEGER"),
     // The milestone a change or an issue is in (a `milestones` row's id; `milestones.rs`).
     ("changes", "milestone", "TEXT"),
     ("work_items", "milestone", "TEXT"),

@@ -233,6 +233,7 @@ thing but not do it, 404 one who can't see it (docs/code/http-api.md).
 | `PUT /v1/code/changes/{id}/viewed` | 204, 400, 403, 404 | `bots.rs::viewed_marks_follow_a_person`, `routes.rs::bad_tokens_are_401_on_every_route` |
 | `DELETE /v1/code/changes/{id}/viewed` | 204, 403, 404 | `bots.rs::viewed_marks_follow_a_person`, `routes.rs::bad_tokens_are_401_on_every_route` |
 | `POST /v1/code/repos/{owner}/{repo}/attachments` | 201, 401, 403 `not_a_person`, 403 `bot_picture_elsewhere`, 404, 413 (an outsider's daily share), 415; unlinked pictures swept after a day | `api.rs::comment_pictures_are_the_repos_own`, `bots.rs::a_bots_rights_are_the_least_of_its_own_and_its_askers`, `routes.rs::bad_tokens_are_401_on_every_route` |
+| `GET /v1/code/repos/{owner}/{repo}/attachments` | 200 (writers: newest first, who uploaded each, linked or not; the bytes linked and from outside), 400, 401, 403, 404 | `api.rs::comment_pictures_are_the_repos_own`, `routes.rs::bad_tokens_are_401_on_every_route` |
 | `GET /v1/code/repos/{owner}/{repo}/attachments/{id}` | 200, 301 (a renamed repo), 304, 404 | `api.rs::comment_pictures_are_the_repos_own`, `routes.rs::bad_tokens_are_401_on_every_route` |
 | `DELETE /v1/code/repos/{owner}/{repo}/attachments/{id}` | 204, 403, 404 | `api.rs::comment_pictures_are_the_repos_own`, `routes.rs::bad_tokens_are_401_on_every_route` |
 | `GET /v1/code/me/email` | 200 | `bots.rs::email_follows_the_inbox_as_each_person_chooses`, `routes.rs::bad_tokens_are_401_on_every_route` |

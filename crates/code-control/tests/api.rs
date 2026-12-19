@@ -1505,6 +1505,21 @@ async fn comment_pictures_are_the_repos_own() {
     assert_eq!(a.req("GET", &at(&took[0]), None, None).await.0, StatusCode::NOT_FOUND);
     assert_eq!(a.raw("GET", path, None, None).await, (StatusCode::OK, png.clone()));
     assert_eq!(a.code.sweep_attachments(i64::MAX).await.unwrap(), 0, "a linked one stays");
+    // Its writers list the repo's pictures (who uploaded each, linked or not); nobody else does.
+    let list = a.req("GET", "/v1/code/repos/ada/pics/attachments", None, Some(ada)).await.1;
+    let mine = list["items"].as_array().unwrap().iter().find(|i| i["id"] == pic["id"]).cloned().unwrap_or_default();
+    assert_eq!((mine["linked"].as_bool(), mine["by"].as_str(), mine["outside"].as_bool()), (Some(true), Some("bob"), Some(true)), "{list}");
+    assert_eq!(a.req("GET", "/v1/code/repos/ada/pics/attachments", None, Some(bob)).await.0, StatusCode::FORBIDDEN);
+    // Its comment edited away, a picture stops counting at the next look, and waits a week from then.
+    let cid = v["id"].as_str().unwrap();
+    let (s, e) = a.req("PATCH", &format!("/v1/code/work/{}/comments/{cid}", issue["id"].as_str().unwrap()), Some(json!({ "body": "never mind" })), Some(bob)).await;
+    assert_eq!(s, StatusCode::OK, "{e}");
+    assert_eq!(a.code.sweep_attachments_at(code_store::now_ms(), i64::MAX, 0).await.unwrap(), 0, "unlinked, not gone yet");
+    let list = a.req("GET", "/v1/code/repos/ada/pics/attachments", None, Some(ada)).await.1;
+    assert_eq!(list["items"].as_array().unwrap().iter().find(|i| i["id"] == pic["id"]).unwrap()["linked"], false, "{list}");
+    // Linked again before the week is out: it counts again.
+    a.req("PATCH", &format!("/v1/code/work/{}/comments/{cid}", issue["id"].as_str().unwrap()), Some(json!({ "body": pic["markdown"] })), Some(bob)).await;
+    assert_eq!(a.code.sweep_attachments(i64::MAX).await.unwrap(), 0);
     // Renamed, the repo's pictures still answer where comments link them, and a browser's copy
     // is still good.
     a.req("PATCH", "/v1/code/repos/ada/pics", Some(json!({ "name": "photos" })), Some(ada)).await;
