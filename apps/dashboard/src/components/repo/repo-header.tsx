@@ -18,6 +18,7 @@ import { LiveStrip } from "./live";
 import { PAGE, Slash } from "./public-header";
 import { RepoTabs } from "./repo-tabs";
 import { StarButton } from "./star";
+import { WatchButton } from "./watch";
 
 const ConnectDialog = lazy(() => import("./connect-dialog"));
 
@@ -83,6 +84,7 @@ export function RepoBar({ repo }: { repo: Repo }) {
             <NewChange repo={repo} />
           </>
         )}
+        <WatchButton repo={repo} className={raised} />
         <StarButton repo={repo} />
         <Clone repo={repo} />
       </div>

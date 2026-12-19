@@ -1321,6 +1321,7 @@ impl Db {
             c.execute("DELETE FROM change_revisions WHERE change_id IN (SELECT id FROM changes WHERE repo_id = ?)", [id])?;
             c.execute("DELETE FROM change_events WHERE change_id IN (SELECT id FROM changes WHERE repo_id = ?)", [id])?;
             c.execute("DELETE FROM viewed_files WHERE change_id IN (SELECT id FROM changes WHERE repo_id = ?)", [id])?;
+            c.execute("DELETE FROM repo_watches WHERE repo_id = ?", [id])?;
             c.execute("DELETE FROM change_closes WHERE change_id IN (SELECT id FROM changes WHERE repo_id = ?)", [id])?;
             c.execute("DELETE FROM change_squash WHERE change_id IN (SELECT id FROM changes WHERE repo_id = ?)", [id])?;
             c.execute("DELETE FROM review_requests WHERE change_id IN (SELECT id FROM changes WHERE repo_id = ?)", [id])?;
@@ -1372,6 +1373,10 @@ impl Db {
             )?;
             c.execute("INSERT INTO change_revisions (change_id, revision, base, head, created_at) VALUES (?, 1, ?, ?, ?)", params![id, n.base, n.head, t])?;
             crate::closes::sync(c, id, repo_id, n.body, n.opened_by)?;
+            // Those watching the repo hear a person opened it.
+            if let Some(by) = n.opened_by {
+                crate::inbox::opened(c, "change", id, repo_id, by)?;
+            }
             let mut p = crate::webhooks::Promises::default();
             p.promise(c, repo_id, "change", id, None)?;
             Ok(p)
@@ -1380,8 +1385,15 @@ impl Db {
 
     /// The person who opened a change made without one (a pushed branch's pusher), once.
     pub fn set_opened_by(&self, id: &str, owner_id: &str) -> Result<()> {
-        self.sql.execute("UPDATE changes SET opened_by = ? WHERE id = ? AND opened_by IS NULL", params![owner_id, id])?;
-        Ok(())
+        self.write(|c| {
+            // Once: those watching the repo hear a person opened it.
+            if c.execute("UPDATE changes SET opened_by = ? WHERE id = ? AND opened_by IS NULL", params![owner_id, id])? == 1 {
+                for repo in c.query("SELECT repo_id FROM changes WHERE id = ?", [id], |r| r.get::<_, String>(0))? {
+                    crate::inbox::opened(c, "change", id, &repo, owner_id)?;
+                }
+            }
+            Ok(())
+        })
     }
 
     pub fn change(&self, id: &str) -> Result<Option<Change>> {
@@ -2037,8 +2049,15 @@ impl Db {
 
     /// The person who opened an issue made through the API (a person's call), once.
     pub fn set_work_opened_by(&self, id: &str, owner_id: &str) -> Result<()> {
-        self.sql.execute("UPDATE work_items SET opened_by = ? WHERE id = ? AND opened_by IS NULL", params![owner_id, id])?;
-        Ok(())
+        self.write(|c| {
+            // Once: those watching the repo hear a person opened it.
+            if c.execute("UPDATE work_items SET opened_by = ? WHERE id = ? AND opened_by IS NULL", params![owner_id, id])? == 1 {
+                for repo in c.query("SELECT repo_id FROM work_items WHERE id = ?", [id], |r| r.get::<_, String>(0))? {
+                    crate::inbox::opened(c, "work", id, &repo, owner_id)?;
+                }
+            }
+            Ok(())
+        })
     }
 
     pub fn work(&self, id: &str) -> Result<Option<WorkItem>> {
