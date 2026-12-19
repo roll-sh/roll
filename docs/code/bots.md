@@ -1334,8 +1334,8 @@ never reaches a child.
 - **The same credential.** A child runs on the bot's provider (another is refused
   `provider_unavailable`), with the bot's isolation and the same plan, pool endpoint or key as the
   turn: nothing new is minted.
-- **The same runtime mode.** A child inherits the turn's: `full_access` on the bot's own sandbox
-  (§7.3, "Its own sandbox"), `auto_edit` elsewhere; it can only narrow it.
+- **The same runtime mode.** A child inherits the turn's: `full_access` for a trusted turn on the
+  bot's own sandbox (§7.3, "Its own sandbox"), `auto_edit` otherwise; it can only narrow it.
 - **Depth 1, no roll tools.** A child has no MCP servers at all: it reads and edits the checkout and
   reports to the bot, and the bot comments, pushes and opens changes. It can't delegate further.
 - **At most** `agents_per_turn` live at once (an owner setting, 0 to 4, default 2; 0 turns it off;
@@ -1965,16 +1965,24 @@ For sandboxes that are bot homes:
 On a person's own computer nothing changes: the person already trusts their own processes.
 
 **Its own sandbox.** A bot's own sandbox is disposable and its own (the user's request: "every
-permission by default so I don't have to grant and grant"), so a bot's turn there never stops to ask
-before a command:
+permission by default so I don't have to grant and grant"), so a bot's trusted turn there never
+stops to ask before a command:
 - The turn's thread, and every thread it starts there (`thread.create` through the agents API,
   default and asked; the agents it delegates to inherit its mode), run in `full_access`. Anywhere
   else (a person's machine, another bot's sandbox, an org's shared machine, a member's home on
   `asker_plan`) the agent-token limit stays: `auto_edit` by default, `ask` allowed, modes only go
   down.
+- **Only a trusted turn** (`bots::trusted_turn`, from the turn's row): attended, in its person's
+  chat, and holding nothing untrusted (`bot_turns.untrusted`, written before its token is minted).
+  An unattended turn (a routine, a check, a delegation no one waits on) or an untrusted one (a
+  mention, whose prompt fences the change's or issue's text; an outside issue; a conversation that
+  read outside text) stays at `auto_edit` on its own sandbox too: injected words could otherwise
+  run any command there, `curl` the bot's code or credentials out included, and the flow guard
+  covers only roll's own calls.
 - roll decides it from its own records, never from what a daemon says
-  (`bots::own_sandbox`, through `agents::policy::own_sandbox`, the one place the relay's commands
-  route and the turn's `bot.start` both ask): the caller is a bot's turn token; the bot's `home` is
+  (`agents::policy::full_access`: `bots::trusted_turn` and `bots::own_sandbox`, the one place the
+  relay's commands route and the turn's `bot.start` both ask): the caller is a bot's turn token;
+  the turn is trusted; the bot's `home` is
   a sandbox its turns made (`{"kind":"sandbox","machine":…,"sandbox":…}`, written only by the
   turn's home step: no route sets those ids); that sandbox is the bot's owner's, live, and is the
   machine; and no other bot of the owner has the machine as its home. The bot's own

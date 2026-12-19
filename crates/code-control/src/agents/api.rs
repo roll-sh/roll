@@ -719,14 +719,14 @@ async fn command(
 ) -> Result<Response> {
     let o = drivable(&code, &caller, &owner)?;
     let m = live_machine(&code, &o, &machine)?;
-    // A bot's turn on its own sandbox runs its threads in full_access (docs/code/bots.md, "Its own
-    // sandbox"); every other agent caller is held to auto_edit.
-    let own_sandbox = caller.agent().is_some() && super::policy::own_sandbox(&code, &caller, &m)?;
+    // A bot's trusted turn on its own sandbox runs its threads in full_access (docs/code/bots.md,
+    // "Its own sandbox"); every other agent caller is held to auto_edit.
+    let full_access = caller.agent().is_some() && super::policy::full_access(&code, &caller, &m)?;
     // The wire's default for a person is full_access. Give agent callers the most they may have
     // by default, while keeping explicit requests subject to the same policy below.
     let mut b = b;
     if caller.agent().is_some() && b["command"]["type"] == "thread.create" && b["command"].get("runtime_mode").is_none() {
-        b["command"]["runtime_mode"] = json!(super::policy::default_runtime(own_sandbox));
+        b["command"]["runtime_mode"] = json!(super::policy::default_runtime(full_access));
     }
     let mut req: CommandRequest = serde_json::from_value(b).map_err(|e| Error::Invalid(format!("invalid command: {e}")))?;
     if req.id.trim().is_empty() || req.id.len() > 128 {
@@ -744,7 +744,7 @@ async fn command(
             }
             _ => None,
         };
-        super::policy::agent_may(&req.command, current, own_sandbox).map_err(Error::Forbidden)?;
+        super::policy::agent_may(&req.command, current, full_access).map_err(Error::Forbidden)?;
     }
     // Machine settings never carry a credential: refused here, before they reach the machine
     // (the daemon checks again).

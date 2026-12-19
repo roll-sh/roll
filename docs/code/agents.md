@@ -910,11 +910,12 @@ server (`docs/orchestration-v2/orchestrator-mcp-server.md` there), ported in
     (modes only go down: `ask` < `auto_edit` < `full_access`, `plan` < `default`, against the
     thread as the relay mirrors it), fork, message, interrupt, archive and publish them, and read
     their state, diffs, status and files inside a project.
-  - The one exception: a bot's turn on the bot's own sandbox starts threads in `full_access` by
+  - The one exception: a bot's trusted turn (attended, in its person's chat, nothing untrusted in
+    it) on the bot's own sandbox starts threads in `full_access` by
     default and may set any runtime mode there, and its own `bot.start` thread runs in it too
     (docs/code/bots.md, "Its own sandbox"). The relay decides it from its records
-    (`policy::own_sandbox`), never from the daemon; anywhere else, and for every other agent
-    token, the rule above holds.
+    (`policy::full_access`), never from the daemon; anywhere else, for an unattended or untrusted
+    turn, and for every other agent token, the rule above holds.
   - Terminals, files outside a project (`fs.list` without one), writing files (`fs.write`),
     answering a thread's approvals
     and questions (an agent could approve itself), adding, changing (`project.update`,

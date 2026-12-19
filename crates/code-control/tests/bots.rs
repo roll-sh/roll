@@ -1291,7 +1291,8 @@ async fn a_chat_still_works_when_the_org_forbids_a_local_checkout() {
 
 /// The canvas follows a bot's actual sandbox, even while the machine is asleep. On its own sandbox
 /// a bot's turn, and the threads it starts there, run in `full_access` (docs/code/bots.md, "Its own
-/// sandbox"); the same turn on another machine, and the bot's token outside a turn, stay clamped.
+/// sandbox"); the same turn on another machine, the bot's token outside a turn, and an untrusted
+/// turn on its own sandbox (a mention, whose prompt fences the change's text) stay clamped.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_bots_sandbox_is_identified_by_its_machine() {
     use code_control::agents::sandbox::{BackendConfig, ExternalBackend};
@@ -1353,6 +1354,18 @@ async fn a_bots_sandbox_is_identified_by_its_machine() {
     assert_eq!(w.report(&chat, &token, json!({ "status": "done", "summary": "A README." })).await, StatusCode::NO_CONTENT);
     home.finish("thr_bot1", 1, "completed");
     w.turn_until("ana", &first, "answered", |t| t["state"] == "done").await;
+    let (_, session) = w.mention("ana", "@rev the retry test is flaky, can you look?").await;
+    let start = home.nth("bot.start", 2).await;
+    let (_, _, _, _, untrusted) = started(&start);
+    assert!(matches!(start.1, Command::BotStart { runtime_mode: None, .. }), "an untrusted turn asks before commands, even on its own sandbox");
+    let (s, v) = w.a.req("POST", &on(&home.machine), Some(create("mention-1", Some("full_access"))), Some(&untrusted)).await;
+    assert_eq!(s, StatusCode::FORBIDDEN, "an untrusted turn: {v}");
+    let (s, v) = w.a.req("POST", &on(&home.machine), Some(create("mention-2", None)), Some(&untrusted)).await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    assert_eq!(mode(home.nth("thread.create", 2).await), RuntimeMode::AutoEdit);
+    assert_eq!(w.report(&session, &untrusted, json!({ "status": "done", "summary": "Looked." })).await, StatusCode::NO_CONTENT);
+    home.finish("thr_bot2", 1, "completed");
+    w.session_until(&session, "the mention's turn done", |v| v["turns"][0]["state"] == "done").await;
     home.away(&w).await;
     let b = bot().await;
     assert_eq!((b["home"]["id"].as_str(), b["home_online"].as_bool()), (Some(home.machine.as_str()), Some(false)), "{b}");

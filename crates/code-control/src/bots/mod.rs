@@ -542,11 +542,28 @@ pub(crate) fn bot_by_id(db: &code_sql::Db, id: &str) -> code_sql::Result<Option<
     db.query_row(&format!("SELECT {BOT_COLS} FROM bots WHERE id = ?"), [id], bot_row).optional()
 }
 
+/// Whether turn `turn` speaks for its person (docs/code/bots.md, "Its own sandbox"), from its row
+/// now: attended, in that person's chat, and holding nothing untrusted (`bot_turns.untrusted`,
+/// written before its token is minted; unknown counts as untrusted). An unattended turn, a
+/// mention, a check's or an outside issue's is not.
+pub(crate) fn trusted_turn(code: &Code, turn: &str) -> code_sql::Result<bool> {
+    let trusted: Option<bool> = code
+        .db
+        .sql()
+        .query_row(
+            "SELECT t.attended = 1 AND COALESCE(t.untrusted, 1) = 0 AND s.subject_kind = 'chat' FROM bot_turns t JOIN bot_sessions s ON s.id = t.session_id WHERE t.id = ?",
+            [turn],
+            |r| r.get(0),
+        )
+        .optional()?;
+    Ok(trusted.unwrap_or(false))
+}
+
 /// Whether machine `m` is bot `bot_id`'s own sandbox (docs/code/bots.md, "Its own sandbox"), read
 /// from roll's records now, never from what a daemon says: the bot's home is a sandbox its turns
 /// made (`turn::home` keeps its sandbox id; no route sets it), that sandbox is the bot's owner's,
-/// live and running as `m`, and no other bot of the owner has `m` as its home. Its turns' threads
-/// there run in `full_access` (`agents::policy`).
+/// live and running as `m`, and no other bot of the owner has `m` as its home. Its trusted turns'
+/// threads there run in `full_access` (`agents::policy::full_access`).
 pub(crate) fn own_sandbox(code: &Code, bot_id: &str, m: &crate::agents::store::MachineRow) -> code_sql::Result<bool> {
     let Some(bot) = bot_by_id(code.db.sql(), bot_id)? else { return Ok(false) };
     let Some(made) = parse_json(&bot.home, Value::Null)["sandbox"].as_str().map(str::to_string) else { return Ok(false) };

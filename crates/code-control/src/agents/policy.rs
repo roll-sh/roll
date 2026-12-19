@@ -4,8 +4,8 @@
 //! past a thread's own work (a shell, the machine's files outside a project, answering a
 //! thread's approvals, adding, changing or removing projects, rolling files back, deleting) is the owner's,
 //! and an agent never raises a thread's runtime or interaction mode. The one exception is a bot's
-//! turn on its own sandbox (docs/code/bots.md, "Its own sandbox"): its threads there run in
-//! `full_access`, so they never stop to ask before a command ([`own_sandbox`]).
+//! trusted turn on its own sandbox (docs/code/bots.md, "Its own sandbox"): its threads there run in
+//! `full_access`, so they never stop to ask before a command ([`full_access`]).
 //!
 //! The routes and the MCP tools both go through [`agent_may`] (the tools replay the routes).
 
@@ -13,20 +13,25 @@ use crate::agents::store::MachineRow;
 use crate::{Caller, Code};
 use agent_proto::{Command, InteractionMode, RuntimeMode};
 
-/// Whether `caller` is a bot's turn and `m` that bot's own sandbox, from roll's records
-/// (`bots::own_sandbox`): the one place either side decides it. Every other agent token, and the
-/// same turn on any other machine, is `false`.
-pub(crate) fn own_sandbox(code: &Code, caller: &Caller, m: &MachineRow) -> crate::Result<bool> {
+/// Whether `caller`'s threads on `m` may run in `full_access`, from roll's records: it's a bot's
+/// turn whose words are its person's own (`bots::trusted_turn`: attended, in their chat, nothing
+/// untrusted in it) and `m` is that bot's own sandbox (`bots::own_sandbox`). The one place the relay
+/// and the turn's `bot.start` decide it. Every other agent token, an unattended or untrusted turn,
+/// and any turn on another machine are `false`.
+pub(crate) fn full_access(code: &Code, caller: &Caller, m: &MachineRow) -> crate::Result<bool> {
     match caller {
-        Caller::Owner { bot: Some(b), .. } if b.turn.is_some() => Ok(crate::bots::own_sandbox(code, &b.bot.id, m)?),
+        Caller::Owner { bot: Some(b), .. } => match &b.turn {
+            Some(turn) => Ok(crate::bots::trusted_turn(code, turn)? && crate::bots::own_sandbox(code, &b.bot.id, m)?),
+            None => Ok(false),
+        },
         _ => Ok(false),
     }
 }
 
 /// The runtime mode an agent caller's new thread on the machine gets when it names none: what it
-/// may have at most (`full_access` on a bot's own sandbox, else `auto_edit`).
-pub(crate) fn default_runtime(own_sandbox: bool) -> RuntimeMode {
-    if own_sandbox { RuntimeMode::FullAccess } else { RuntimeMode::AutoEdit }
+/// may have at most (`full_access` where [`full_access`] says so, else `auto_edit`).
+pub(crate) fn default_runtime(full_access: bool) -> RuntimeMode {
+    if full_access { RuntimeMode::FullAccess } else { RuntimeMode::AutoEdit }
 }
 
 /// How much a runtime mode lets the agent do without asking.
@@ -47,17 +52,17 @@ fn interaction_rank(m: InteractionMode) -> u8 {
 
 /// Whether an agent caller may send `command`. `current` is the target thread's modes as the
 /// relay mirrors them, for `thread.configure` (unknown: only the narrowest modes may be set).
-/// `own_sandbox`: a bot's turn on its own sandbox ([`own_sandbox`]), whose threads may run in any
-/// runtime mode. The refusal says why, for the 403.
-pub(crate) fn agent_may(command: &Command, current: Option<(RuntimeMode, InteractionMode)>, own_sandbox: bool) -> Result<(), String> {
+/// `full_access`: a bot's trusted turn on its own sandbox ([`full_access`]), whose threads may run
+/// in any runtime mode. The refusal says why, for the 403.
+pub(crate) fn agent_may(command: &Command, current: Option<(RuntimeMode, InteractionMode)>, full_access: bool) -> Result<(), String> {
     let owner_only = |what: &str| Err(format!("agent tokens can't {what}; that needs the owner"));
     match command {
-        Command::ThreadCreate { runtime_mode: RuntimeMode::FullAccess, .. } if !own_sandbox => Err(
-            "agent tokens may start threads in ask or auto_edit only (runtime_mode full_access needs the owner, or a bot's turn on its own sandbox)".into(),
+        Command::ThreadCreate { runtime_mode: RuntimeMode::FullAccess, .. } if !full_access => Err(
+            "agent tokens may start threads in ask or auto_edit only (runtime_mode full_access needs the owner, or a bot's trusted turn on its own sandbox)".into(),
         ),
         Command::ThreadConfigure { runtime_mode, interaction_mode, .. } => {
             let (rt, im) = current.unwrap_or((RuntimeMode::Ask, InteractionMode::Plan));
-            if !own_sandbox && runtime_mode.is_some_and(|m| runtime_rank(m) > runtime_rank(rt)) {
+            if !full_access && runtime_mode.is_some_and(|m| runtime_rank(m) > runtime_rank(rt)) {
                 return Err(format!("agent tokens can only lower a thread's runtime mode (it is {})", runtime_name(rt)));
             }
             if interaction_mode.is_some_and(|m| interaction_rank(m) > interaction_rank(im)) {
