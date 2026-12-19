@@ -3190,7 +3190,7 @@ The twenty-second review (of #2723-#2724, and a pass over repo browsing) found, 
   or not, from outside or not, and the bytes that count), and its settings have a Pictures section
   to take one down.
 
-## Every watcher hears, and only readers (#TAG)
+## Every watcher hears, and only readers (#3063)
 
 - A repo's watchers (`all`) heard only the first 100, in the write of the comment, landing or new
   pull request or issue itself, and one who lost access kept a slot. Now that write queues the
