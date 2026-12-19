@@ -412,6 +412,9 @@ fn record_values(c: &Conn<'_>, dek: Option<&Dek>, env: &EnvRow, unkept_only: boo
     Ok(n)
 }
 
+/// Opens a project's sealed data key (its id, the sealed key).
+pub(crate) type OpenDek<'a> = dyn Fn(&str, String) -> Result<Dek> + 'a;
+
 /// `secrets-gated-links-before-2`, project by project: every environment that asks for approved
 /// reveals now has its links recorded as made before ([`record_before`]), for links nodes from
 /// before this table wrote while a rolling deploy put it on, rows from before references were
@@ -421,7 +424,7 @@ fn record_values(c: &Conn<'_>, dek: Option<&Dek>, env: &EnvRow, unkept_only: boo
 /// their KMS; `None`: the deployment key is sealed); when that doesn't open, everything else of the
 /// project is recorded now and only those values wait (`values_pending`) for a later start: no
 /// other project waits on it. Whether every project is done, so the migration can be marked.
-pub(crate) fn record_before_projects(db: &code_sql::Db, open: Option<&dyn Fn(&str, String) -> Result<Dek>>) -> Result<bool> {
+pub(crate) fn record_before_projects(db: &code_sql::Db, open: Option<&OpenDek<'_>>) -> Result<bool> {
     const GATED: &str = "SELECT id FROM environments WHERE project_id = ? AND forgotten_at IS NULL AND protected = 1 AND COALESCE(reveal_approval, 0) = 1";
     const UNKEPT: &str = "SELECT CASE WHEN EXISTS (SELECT 1 FROM secrets WHERE project_id = ? AND owner = '' AND refs IS NULL) THEN 1 ELSE 0 END";
     let projects: Vec<(String, String)> = db.read(|c| {

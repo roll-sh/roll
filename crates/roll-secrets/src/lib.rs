@@ -1153,7 +1153,7 @@ impl Secrets {
                 let keys = opts.keyring.as_ref().map_err(|e| Error::Unavailable(e.clone()))?;
                 Ok(keys.open_dek(project, &unwrap.inner(project, &sealed)?)?.0)
             };
-            let open: Option<&dyn Fn(&str, String) -> Result<crypto::Dek>> = if opts.keyring.is_ok() { Some(&open) } else { None };
+            let open: Option<&gated_links::OpenDek<'_>> = if opts.keyring.is_ok() { Some(&open) } else { None };
             if gated_links::record_before_projects(&db, open)? {
                 db.migrate(GATED_LINKS_BEFORE, |_| Ok(()))?;
             }
