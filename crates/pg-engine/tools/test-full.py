@@ -496,6 +496,21 @@ def check(script):
     assert other.poll() is None and head.poll() is None, 'a measurement of its own started while the suite ran a head'
     head.kill(); head.wait()
     expect(other.wait(timeout=10), 0, 'train-wait.sh --measure after the head')
+    # A batch train that waits for the running measurements before it starts (batch-train.sh,
+    # its mark in TRAIN_WAIT_YIELD): a call from inside a marked measurement doesn't wait for it
+    # (each would wait for the other); a measurement of its own does.
+    yield_env = dict(lane_env, PG_ENGINE_MEASURE_DIR=str(s.root / 'measure-yield'), TRAIN_WAIT_BUSY='true', TRAIN_WAIT_YIELD=str(s.root / 'yielding'))
+    (s.bt / 'full/running').unlink(missing_ok=True)
+    train = subprocess.Popen(['sleep', '30'])
+    (s.root / 'yielding').write_text(f"{train.pid} {open(f'/proc/{train.pid}/stat').read().rsplit(') ', 1)[1].split()[19]}\n")
+    (s.root / 'measure-yield').mkdir()
+    inside = subprocess.Popen(['sh', '-c', f'echo "$$ $(sed "s/.*) //" /proc/$$/stat | cut -d" " -f20)" >{s.root}/measure-yield/running.$$; '
+                               f'sh {tools}/train-wait.sh --measure; echo done >{s.root}/inside-done; sleep 0.2'], env=yield_env, stdout=subprocess.DEVNULL)
+    expect(inside.wait(timeout=10), 0, 'train-wait.sh --measure inside a marked measurement, beside a train that waits for it')
+    own = subprocess.Popen(['sh', str(tools / 'train-wait.sh'), '--measure'], env=yield_env, stdout=subprocess.DEVNULL)
+    time.sleep(1.0)
+    assert own.poll() is None, 'a measurement of its own started beside a batch train'
+    own.kill(); own.wait(); train.kill(); train.wait()
     # A head held long by a marked measurement: a line says so, with the process, and
     # full/held has it while the wait lasts.
     long_env = dict(lane_env, PG_ENGINE_MEASURE_DIR=str(s.root / 'measure-long'), TRAIN_WAIT_LONG='1')

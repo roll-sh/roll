@@ -184,6 +184,23 @@ if [ -s "$H/unpushed" ] && [ -d "$WT" ]; then
   done
   rm -f "$H/unpushed"
 fi
+# No measurement during a batch train (the user's rule): agents' measurements wait for a train
+# (tools/train-wait.sh --measure), but a train began beside one already running (2026-12-19:
+# two trains started 2 minutes into a lane's pair). A marked running measurement is waited
+# for before the train touches anything, BT_MEASURE_WAIT seconds at most (600): then the train
+# starts beside it and says so. While it waits, $H/yielding names this process: a wrapper
+# inside its own marked measurement is not held by a train that waits for it (train-wait.sh).
+TW="$(dirname "$SELF")/train-wait.sh"
+if "$TW" --running 2>/dev/null; then
+  echo "$$ $(sed 's/.*) //' "/proc/$$/stat" | cut -d' ' -f20)" >"$H/yielding"
+  t0=$(date +%s)
+  log "a measurement runs: the train waits for it, ${BT_MEASURE_WAIT:-600} s at most"
+  while "$TW" --running 2>/dev/null; do
+    [ $(( $(date +%s) - t0 )) -lt "${BT_MEASURE_WAIT:-600}" ] || { log "a measurement still runs after ${BT_MEASURE_WAIT:-600} s: the train starts beside it"; break; }
+    sleep "${BT_MEASURE_STEP:-10}"
+  done
+  rm -f "$H/yielding"
+fi
 git -C "$REPO" fetch -q origin || { res "exit 1 fetch failed"; mv "$RUN/result.part" "$RUN/result"; exit 1; }
 [ -d "$WT" ] || git -C "$REPO" worktree add -q --detach "$WT" "origin/$BRANCH"
 ORIGIN=$(git -C "$WT" rev-parse "origin/$BRANCH")

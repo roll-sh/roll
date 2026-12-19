@@ -63,7 +63,7 @@ def sh(*args, cwd=None, env=None):
     return r.stdout
 
 
-def batch(script, cands, caps='', stages=None):
+def batch(script, cands, caps='', stages=None, measuring=None):
     """Run `script` on candidates {name: [paths its commit adds]}: (result lines, the passes'
     marks, the flake ledger, more: each pass's stages and what else the train saw, the landing's
     record, whether the worktree's build is still there)."""
@@ -126,8 +126,22 @@ def batch(script, cands, caps='', stages=None):
         (root / 'home/.local/bin').mkdir(parents=True)
         (root / 'home/.local/bin/systemctl').write_text('#!/bin/sh\necho "$*" >>"$STUB_ROOT/systemctl"\n[ "$2" = set-property ]\n')
         (root / 'home/.local/bin/systemctl').chmod(0o755)
+        meas = None
+        if measuring:
+            # (A marked measurement that runs `measuring[0]` s more; the train waits `measuring[1]` s at most.)
+            meas = subprocess.Popen(['sleep', str(measuring[0])])
+            md = root / 'home/.cache/pg-engine-measure'
+            md.mkdir(parents=True)
+            (md / f'running.{meas.pid}').write_text(f"{meas.pid} {open(f'/proc/{meas.pid}/stat').read().rsplit(') ', 1)[1].split()[19]}\n")
+            env.update(BT_MEASURE_WAIT=str(measuring[1]), BT_MEASURE_STEP='0.2')
+        import time
+        t0 = time.time()
         r = subprocess.run(['sh', str(tools / 'batch-train.sh')] + [f'cand/{n}' for n in cands], env=env, cwd=co,
                            stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=120)
+        took = time.time() - t0
+        if meas:
+            still = meas.poll() is None
+            meas.kill(); meas.wait()
         assert (run / 'result').exists(), f'no result: {r.stdout}{r.stderr}\n{(run / "log").read_text() if (run / "log").exists() else ""}'
         result = [l.replace(base, 'BASE') for l in (run / 'result').read_text().splitlines()]
         lines = (root / 'passes').read_text().splitlines()
@@ -136,8 +150,23 @@ def batch(script, cands, caps='', stages=None):
         landed = [f.read_text().replace(base, 'BASE').splitlines() for f in sorted((root / 'bt/landed').glob('*'))] if (root / 'bt/landed').exists() else []
         asked = (root / 'systemctl').read_text().splitlines() if (root / 'systemctl').exists() else []
         more = dict(asked=asked, stages=[l.split('|')[1].strip() for l in lines], seen=[l.split('|')[3].strip() for l in lines], landed=landed,
+                    out=r.stdout + r.stderr, took=took, measuring_at_end=bool(meas) and still, yielding=(root / 'bt/yielding').exists(),
                     built=(root / 'bt/wt/target/verify/incremental/pg_engine-1/s-1/dep-graph.bin').exists())
         return result, passes, ledger, more
+
+
+def measured(script):
+    """No measurement during a batch train: a marked measurement that runs is waited for before
+    the train starts; one that runs on past BT_MEASURE_WAIT is not, and the log says so."""
+    result, passes, _, more = batch(script, {'c1': ['crates/pg-engine/tests/alpha.rs']}, measuring=(2, 30))
+    assert more['took'] >= 1.8 and 'a measurement runs: the train waits for it' in more['out'], f"{more['took']:.1f} s: {more['out']}"
+    assert 'starts beside it' not in more['out'] and not more['measuring_at_end'] and not more['yielding'], more['out']
+    expect(verdicts(result)[0], ['candidate cand/c1 green-not-pushed'], 'the batch after the measurement')
+    result, passes, _, more = batch(script, {'c1': ['crates/pg-engine/tests/alpha.rs']}, measuring=(30, 1))
+    assert more['took'] < 20 and 'the train starts beside it' in more['out'] and more['measuring_at_end'], f"{more['took']:.1f} s: {more['out']}"
+    expect((verdicts(result)[0], more['yielding']), (['candidate cand/c1 green-not-pushed'], False), 'the batch beside a long measurement; no yielding mark left')
+    result, passes, _, more = batch(script, {'c1': ['crates/pg-engine/tests/alpha.rs']})
+    assert 'a measurement runs' not in more['out'], more['out']
 
 
 def unpushed(script):
@@ -319,5 +348,6 @@ if __name__ == '__main__':
         other = args[i + 1]
         del args[i:i + 2]
     check(args[0] if args else TOOLS / 'batch-train.sh', other)
+    measured(args[0] if args else TOOLS / 'batch-train.sh')
     unpushed(args[0] if args else TOOLS / 'batch-train.sh')
     print('ok' + (f': the same candidates at fault and landed as {other}' if other else ''))

@@ -45252,6 +45252,17 @@ has changed (and parses), goes on as the new one: the same process, the same loc
 tools/test-full.py: the script edited while a head runs, origin moved: the next head is the
 edited script's, the lock gone at the end (the old script fails it).
 
+**A batch train waits for a running measurement** (cand/a363-26). Measurements wait for a
+train (train-wait.sh --measure), but a train began beside one already running: two trains on
+2026-12-19 started 2 minutes into a lane's pair (agent 356's). batch-train.sh now waits, before
+it fetches or touches the worktree, while a marked measurement runs (train-wait.sh --running),
+10 minutes at most (BT_MEASURE_WAIT), then starts beside it and logs that. While it waits it
+is named in ~/.cache/pg-engine-train/yielding, and a `--measure` call from inside a marked
+measurement (a wrapper's lane.sh) does not wait for such a train: each would wait for the
+other, the case of cand/a363-21 again. tools/test-batch.py (a short measurement waited for, a
+long one not), tools/test-full.py (inside a marked measurement: no wait; a measurement of its
+own: waits).
+
 **dist binaries, built once** (cand/a363-20). A measured pair is two dist builds, about 50
 minutes each of fat LTO, and the base arm is one of a few commits (origin's head, a landed
 candidate) that every agent measuring against it built again. tools/dist.sh keeps each build's

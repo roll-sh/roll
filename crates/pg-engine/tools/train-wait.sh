@@ -37,6 +37,11 @@
 #                                     watches the suite: a head held that long is a
 #                                     measurement that hangs, or one waiting for the suite.
 #   tools/train-wait.sh --waiters     exit 0 while a measurement waits
+#   tools/train-wait.sh --running     exit 0 while a marked measurement runs (the batch train's:
+#                                     it waits for one before it starts, tools/batch-train.sh,
+#                                     and says so in $TRAIN_WAIT_YIELD, default
+#                                     ~/.cache/pg-engine-train/yielding; a caller inside a marked
+#                                     measurement doesn't wait for a train that waits for it)
 # Marks: one file per process in $PG_ENGINE_MEASURE_DIR (default ~/.cache/pg-engine-measure),
 # "<pid> <start time>": a dead process's mark counts for nothing. The full suite is running
 # while the process named in $TRAIN_WAIT_FULL (default ~/.cache/pg-engine-train/full/running)
@@ -58,8 +63,11 @@ marked() {
   return 1
 }
 full_running() { o=$(cat "${TRAIN_WAIT_FULL:-$HOME/.cache/pg-engine-train/full/running}" 2>/dev/null) && [ -n "$o" ] && [ "$(ident "${o%% *}")" = "$o" ]; }
+# A batch train that has not begun: it waits for the running measurements (batch-train.sh).
+train_yielding() { o=$(cat "${TRAIN_WAIT_YIELD:-$HOME/.cache/pg-engine-train/yielding}" 2>/dev/null) && [ -n "$o" ] && [ "$(ident "${o%% *}")" = "$o" ]; }
 case ${1:-} in
   --waiters) marked waiting; exit ;;
+  --running) marked running; exit ;;
   --measuring)
     n=0 t0=$(date +%s) said=0
     HELD=$(dirname "${TRAIN_WAIT_FULL:-$HOME/.cache/pg-engine-train/full/running}")/held
@@ -101,6 +109,8 @@ UNITS='pg-engine-batch-train*'
 N=${TRAIN_WAIT_READINGS:-3} SECS=${TRAIN_WAIT_SECONDS:-40}
 busy() {
   [ -n "${MEASURE:-}" ] && [ -z "${ADMITTED:-}" ] && full_running && return 0
+  # (Inside a marked measurement, and the train waits for that measurement: neither is busy.)
+  [ -n "${ADMITTED:-}" ] && train_yielding && return 1
   if [ -n "${TRAIN_WAIT_BUSY:-}" ]; then sh -c "$TRAIN_WAIT_BUSY"; return; fi
   [ -n "$(systemctl --user list-units --no-legend --state=active $UNITS 2>/dev/null)" ]
 }
