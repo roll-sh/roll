@@ -7,7 +7,7 @@ import { Select } from "@/components/agents/ui/select";
 import { Link } from "@/components/link";
 import { Switch } from "@/components/ui";
 import { viewerBots, type BotRow, type RoutineCondition, type ScheduledAsk, type ScheduledAskInput } from "@/lib/bots-api";
-import { CONDITIONS, routineWhen } from "@/lib/bot-together";
+import { routineWhen } from "@/lib/bot-together";
 import { ApiError } from "@/lib/code-call";
 import { botAppHref } from "@/lib/bots-panel";
 import { ago, formatDateTime } from "@/lib/time";
@@ -15,6 +15,16 @@ import { DotLine, Failed, field, ghost, Rows, Section, solid, useLoad } from "./
 import { errorText } from "@/lib/error-text";
 import { useNow } from "./clock";
 import { StateGlyph } from "./state-glyph";
+
+const CONDITIONS: Record<Extract<RoutineCondition, string>, string> = {
+  default_branch_moved: "only if the default branch moved",
+  open_changes: "only if there are open changes",
+};
+
+/** A routine's check before the model, in words. */
+function conditionText(c: RoutineCondition): string {
+  return typeof c === "string" ? CONDITIONS[c] : `only if ${c.service}'s ${c.environment} is failing`;
+}
 
 const localZone = () => {
   try {
@@ -169,7 +179,7 @@ function ScheduleRow({ bot: b, item: x, now, manage, onSaved, onRemoved }: { bot
               {when}
               {!x.once && x.timezone !== localZone() ? `, ${x.timezone.replace(/_/g, " ")}` : ""}
             </span>
-            {x.only_if && <span>{CONDITIONS[x.only_if]}</span>}
+            {x.only_if && <span>{conditionText(x.only_if)}</span>}
             <span>set up by @{x.created_by}</span>
             {x.enabled && x.next_run_at ? !x.once && <span title={formatDateTime(x.next_run_at)}>next {nextText(x.next_run_at, now)}</span> : <span>{x.once ? "Done" : "Paused"}</span>}
             {x.last && (
@@ -350,13 +360,15 @@ function ScheduleForm({ bot: b, initial, onSaved, onCancel, onRemoved }: { bot: 
         <span className="block text-[12.5px] font-medium">Only if</span>
         <Select
           label="Only if"
-          value={v.only_if ?? "always"}
-          onChange={(c) => setV({ ...v, only_if: c === "always" ? null : (c as RoutineCondition) })}
+          value={typeof v.only_if === "string" ? v.only_if : v.only_if ? "service_failing" : "always"}
+          onChange={(c) => setV({ ...v, only_if: c === "always" ? null : c === "service_failing" ? v.only_if : (c as RoutineCondition) })}
           className="w-[17rem] max-w-full"
           options={[
             { value: "always", label: "Every time" },
             { value: "default_branch_moved", label: "The default branch moved" },
             { value: "open_changes", label: "There are open changes" },
+            // Set by a bot or the API; kept as it is here.
+            ...(v.only_if && typeof v.only_if === "object" ? [{ value: "service_failing", label: conditionText(v.only_if) }] : []),
           ]}
         />
         <p className="text-[11.5px] text-subtle">Checked before it runs: when it fails, nothing runs and the routine says why. Run now skips it.</p>

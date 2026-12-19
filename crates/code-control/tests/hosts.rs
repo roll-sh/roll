@@ -734,10 +734,15 @@ async fn a_landing_is_mirrored_and_reported_through_an_outage() {
     let status = format!("status {} roll/test Success", remote.feature);
     until("the status", || async { host.calls().contains(&status) }).await;
 
+    // What the host's history put on main isn't roll's landing: a service's own deploy (docs/mcp.md)
+    // doesn't take it.
+    let why = a.code.roll_landed_head("acme/app", None).unwrap_err();
+    assert!(why.contains("came from GitLab"), "{why}");
     // Landed in roll: the host's main follows as a fast-forward, and the merge request is
     // commented on and closed, not merged.
     a.ok("POST", &format!("/v1/code/changes/{c5}/land"), None).await;
     let head = a.ok("GET", "/v1/code/repos/acme/app", None).await["head_git"].as_str().unwrap().to_string();
+    assert_eq!(a.code.roll_landed_head("acme/app", None), Ok(head.clone()), "a change roll landed");
     until("the mirror", || async { remote.app.ok("GET", "/v1/code/repos/acme/app", None).await["head_git"] == head }).await;
     until("the close", || async { host.calls().contains(&"close 5".to_string()) }).await;
     assert!(host.calls().contains(&"comment Change(5)".to_string()), "{:?}", host.calls());
