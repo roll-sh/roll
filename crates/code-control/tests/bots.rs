@@ -4621,16 +4621,16 @@ impl World {
     }
 }
 
-/// §5.14: a turn works on roll's platform for the person recorded as asking it, in the write that
-/// made it, never inferred. An admin's ask is the operator's in roll code (its principal is `roll`,
-/// never the bot's maker), and acts on the platform as the admin; their own words steer it, and no
-/// one else's (not the bot's maker in their own chat, nor another admin). Their answer to a card is
-/// decided as their own account; an admin with no roll account of their own gets no grant and
-/// decides nothing. The turn another bot asks for in it, and a failed check's turn after it, are
-/// the admin's too. A scoped operator token has no one to act as; only the operator's own token,
-/// waiting on its turn, gets the operator's grant, and its failed check's turn gets none. A
-/// person's routine stays theirs whoever undoes a change to it or runs it now. A request's token
-/// decides who asks, whatever admin's session the browser also carries.
+/// §5.14: a turn works on roll's platform for the person who asked it, never the bot's maker. A
+/// signed-in admin with an account asks as that person: their own chat (reads and writes alike),
+/// their rights, their grant, their own words steering it; the bot's maker's chat doesn't show it.
+/// Their answer to a card is decided as their own account. The operator's own token, a scoped
+/// operator token and an admin with no account ask as the operator (`roll`): only the first, while
+/// it waits on its turn, gets the operator's grant; the others have no one to act as, and an admin
+/// with no account decides nothing. The turn another bot asks for, a reply's and a failed check's
+/// turn are the asker's too (the operator's failed check's, no one's). A person's routine stays
+/// theirs whoever undoes a change to it or runs it now. A request's token decides who asks,
+/// whatever admin's session the browser also carries.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn an_admins_ask_works_for_them_on_rolls_platform() {
     let w = world().await;
@@ -4648,13 +4648,16 @@ async fn an_admins_ask_works_for_them_on_rolls_platform() {
     };
     let chat = |handle: &str| format!("/v1/code/agents/acme/bots/{handle}/chat");
 
-    // Ana's bot (she made it), which Bo, signed in as an admin, asks: the operator's chat, his grant.
+    // Ana's bot (she made it), which Bo, signed in as an admin, asks: his own chat, his grant.
     w.admin("ana", true);
+    w.set("bo", RepoPermission::Write);
     let body = json!({ "handle": "mate", "provider": "claude", "home": { "kind": "machine", "id": home.machine }, "credential": "owner_plan", "access": [{ "repo": "acme/web", "level": "write" }] });
     assert_eq!(w.as_person("ana", "POST", "/v1/code/agents/acme/bots", Some(body)).await.0, StatusCode::CREATED);
     let (s, t1) = w.as_admin("bo", "POST", &chat("mate"), Some(json!({ "message": "Make a Redis for the shop", "key": "b1" }))).await;
-    assert_eq!((s, t1["principal"].as_str()), (StatusCode::CREATED, Some("roll")), "the operator's ask, never its maker's: {t1}");
-    let op_mate = t1["session"].as_str().unwrap().to_string();
+    assert_eq!((s, t1["principal"].as_str()), (StatusCode::CREATED, Some("bo")), "his own ask, never its maker's or the operator's: {t1}");
+    let bo_mate = t1["session"].as_str().unwrap().to_string();
+    assert_eq!(w.as_admin("bo", "GET", &chat("mate"), None).await.1["id"], t1["session"], "his chat, as he reads it");
+    assert!(w.a.req("GET", &chat("mate"), None, A).await.1["turns"].as_array().is_none_or(|l| l.is_empty()), "not the operator's chat");
     let Minted { grant, user, .. } = minted(&start_cmd(&home, "mate", 1).await);
     assert_eq!(user, Some(format!("usr_{bo}")), "Bo's, not its maker Ana's");
     // His answer to its card is decided as his own account; an admin with no account decides nothing.
@@ -4665,17 +4668,18 @@ async fn an_admins_ask_works_for_them_on_rolls_platform() {
     let (s, a) = w.as_admin("bo", "POST", &answer, Some(json!({ "option": "approve" }))).await;
     assert_eq!(s, StatusCode::OK, "{a}");
     assert_eq!(p.decided.lock().unwrap().clone(), vec![("apr_1".to_string(), true, format!("usr_{bo}"))]);
-    // His own words steer his turn; Ana's, in her own chat or as an admin in the operator's, don't.
+    // His own words steer his turn; Ana's are her own chat, signed in as an admin or not.
     let (_, again) = w.as_admin("bo", "POST", &chat("mate"), Some(json!({ "message": "Call it cache", "key": "b1b" }))).await;
     assert_eq!(again["id"], t1["id"], "a steer: {again}");
     let (s, own) = w.as_person("ana", "POST", &chat("mate"), Some(json!({ "message": "What did Bo ask?", "key": "a1" }))).await;
     assert!(s == StatusCode::CREATED && own["session"] != t1["session"], "her own chat: {own}");
     assert_eq!(minted(&start_cmd(&home, "mate", 2).await).user, Some(format!("usr_{ana}")));
-    let (_, other) = w.as_admin("ana", "POST", &chat("mate"), Some(json!({ "message": "Make it bigger", "key": "a2" }))).await;
-    assert!(other["id"] != t1["id"] && other["session"] == t1["session"], "another admin's words are a turn of their own: {other}");
-    let v = w.admin_chat_until("bo", "mate", "one steer", |v| v["turns"].as_array().is_some_and(|l| l.len() == 2)).await;
-    let steers = v["turns"].as_array().unwrap().iter().find(|t| t["id"] == t1["id"]).unwrap()["steers"].clone();
-    assert_eq!(steers.as_array().map(Vec::len), Some(1), "only Bo's: {v}");
+    let (_, mine) = w.as_admin("ana", "POST", &chat("mate"), Some(json!({ "message": "Make it bigger", "key": "a2" }))).await;
+    assert_eq!(mine["id"], own["id"], "signed in as an admin, still her own chat: her steer: {mine}");
+    let v = w.as_person("ana", "GET", &chat("mate"), None).await.1;
+    assert!(v["turns"].as_array().unwrap().iter().all(|t| t["id"] != t1["id"]), "Bo's ask isn't in Ana's chat: {v}");
+    let v = w.admin_chat_until("bo", "mate", "one steer", |v| v["turns"].as_array().is_some_and(|l| l.len() == 1)).await;
+    assert_eq!(v["turns"][0]["steers"].as_array().map(Vec::len), Some(1), "only Bo's: {v}");
     let (mate_thread, _, token) = home.start_of("mate", 1).await;
     let (own_thread, _, own_token) = home.start_of("mate", 2).await;
     // Her turn's token tells rev something from a browser Bo is signed in to: the token decides
@@ -4684,13 +4688,16 @@ async fn an_admins_ask_works_for_them_on_rolls_platform() {
     assert_eq!(s, StatusCode::CREATED, "{x}");
     w.report_as("mate", own["session"].as_str().unwrap(), &own_token, "Bo asked for a Redis.").await;
     home.finish(&own_thread, 1, "completed");
-    w.report_as("mate", &op_mate, &token, "Made it.").await;
+    w.report_as("mate", &bo_mate, &token, "Made it.").await;
     home.finish(&mate_thread, 1, "completed");
-    // Ana's own ask in the operator's chat is hers.
-    assert_eq!(minted(&start_cmd(&home, "mate", 3).await).user, Some(format!("usr_{ana}")));
-    let (_, _, token) = home.start_of("mate", 3).await;
-    w.report_as("mate", &op_mate, &token, "Bigger.").await;
-    home.finish(&mate_thread, 2, "completed");
+    // Bo's own bot, which he asks signed in as an admin: his own chat, not the operator's.
+    let (s, v) = w.as_person("bo", "POST", "/v1/code/agents/bo/bots", Some(json!({ "handle": "pal", "provider": "claude", "home": { "kind": "sandbox" }, "access": [] }))).await;
+    assert_eq!(s, StatusCode::CREATED, "{v}");
+    let pal = "/v1/code/agents/bo/bots/pal/chat";
+    let (s, t) = w.as_admin("bo", "POST", pal, Some(json!({ "message": "Hi", "key": "p1" }))).await;
+    assert_eq!((s, t["principal"].as_str()), (StatusCode::CREATED, Some("bo")), "{t}");
+    assert_eq!(w.as_person("bo", "GET", pal, None).await.1["id"], t["session"], "the same chat whether he's signed in as an admin or not");
+    assert!(w.a.req("GET", pal, None, A).await.1["turns"].as_array().is_none_or(|l| l.is_empty()), "not the operator's chat");
     assert_eq!(minted(&start_cmd(&home, "rev", 1).await).user, Some(format!("usr_{ana}")), "the token's person, not the session's admin");
     let (told_thread, _, token) = home.start_of("rev", 1).await;
     let ana_rev = w.as_person("ana", "GET", &chat("rev"), None).await.1["id"].as_str().unwrap().to_string();
@@ -4709,7 +4716,7 @@ async fn an_admins_ask_works_for_them_on_rolls_platform() {
     w.report_as("fix", &fix_chat, &token, "Asked @rev.").await;
     home.finish(&fix_thread, 1, "completed");
     let (rev_thread, _, rev_token) = home.start_of("rev", 2).await;
-    let rev_chat = w.a.req("GET", &chat("rev"), None, A).await.1["id"].as_str().unwrap().to_string();
+    let rev_chat = w.as_admin("bo", "GET", &chat("rev"), None).await.1["id"].as_str().unwrap().to_string();
     w.report_as("rev", &rev_chat, &rev_token, "The shop's.").await;
     home.finish(&rev_thread, 1, "completed");
     // The turn that brings rev's answer back to fix is Bo's too.
@@ -4735,14 +4742,14 @@ async fn an_admins_ask_works_for_them_on_rolls_platform() {
     home.finish(&ci_thread, 2, "completed");
     // The operator's own token, waiting on its turn: the operator's grant.
     let (s, v) = w.a.req("POST", &chat("fix"), Some(json!({ "message": "Make a Redis", "key": "op1" })), A).await;
-    assert_eq!(s, StatusCode::CREATED, "{v}");
+    assert!(s == StatusCode::CREATED && v["session"] != fix_chat.as_str(), "the operator's own chat: {v}");
     let m = minted(&start_cmd(&home, "fix", 3).await);
     assert_eq!((m.user, m.attended), (None, true), "the operator's");
-    let (_, _, token) = home.start_of("fix", 3).await;
-    w.report_as("fix", &fix_chat, &token, "Made it.").await;
-    home.finish(&fix_thread, 3, "completed");
+    let (op_thread, _, token) = home.start_of("fix", 3).await;
+    w.report_as("fix", v["session"].as_str().unwrap(), &token, "Made it.").await;
+    home.finish(&op_thread, 1, "completed");
 
-    // A failed check's turn after Bo's mention is his, unattended; after the operator's, no one's.
+    // A failed check's turn after Bo's ask is his, unattended; after the operator's, no one's.
     let change = w.change("acme/web").await;
     let fail = json!({ "name": "test", "status": "failure", "summary": "FAILED retry::backoff" });
     let open = json!({ "subject": { "kind": "change", "id": change }, "message": "Make the retry test pass.", "key": "c1" });

@@ -705,6 +705,19 @@ impl Code {
 /// Who the operator is in a bot's records (`created_by`, a session's `started_by`).
 pub(crate) const OPERATOR: &str = "roll";
 
+/// The person a request by `caller` acts as with bots (docs/code/bots.md §5.14): whose chat it
+/// is, whose turn, whose card answer, whose profile. A person's own owner; for `Caller::Admin`, a
+/// signed-in admin's own owner when their session decided the caller (`mcp_flow::admin_person`),
+/// else the operator (`roll`: its own token, a scoped operator token, an admin with no owner).
+/// `None` for a bot, an app or anyone else. Reads and writes resolve it the same way.
+pub(crate) fn acting_person(caller: &crate::Caller) -> Option<String> {
+    match caller {
+        crate::Caller::Owner { id, bot: None, .. } => Some(id.clone()),
+        crate::Caller::Admin => Some(crate::mcp_flow::admin_person().unwrap_or_else(|| OPERATOR.to_string())),
+        _ => None,
+    }
+}
+
 /// The turn states that haven't ended: a session with one is busy.
 pub(crate) const ACTIVE_TURNS: &str = "'queued', 'dispatching', 'running', 'waiting', 'held', 'stopping'";
 

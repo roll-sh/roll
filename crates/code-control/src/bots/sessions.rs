@@ -51,10 +51,13 @@ pub(crate) fn asker(code: &Code, caller: &Caller, bot: &BotRow) -> Result<Asker>
     }
     match caller {
         Caller::Owner { id, .. } if code.db.owner_by_id(id)?.is_some_and(|o| o.kind == OwnerKind::User) => Ok(Asker { by: id.clone(), principal: id.clone(), attended: true }),
-        // The operator, and a signed-in admin (who is the operator in roll code): the operator's
-        // own chat, within the operator's rights, never the bot's maker's (docs/code/bots.md §5.14).
-        // Which admin asked is recorded in the turn's own write (`mcp_flow::hand`).
-        Caller::Admin => Ok(Asker { by: super::OPERATOR.into(), principal: super::OPERATOR.into(), attended: true }),
+        // A signed-in admin with a roll code owner asks as that person: their own chat, within
+        // their own person's rights. The operator (its own token, a scoped one, an admin with no
+        // owner): the operator's chat. Never the bot's maker's (docs/code/bots.md §5.14).
+        Caller::Admin => {
+            let p = super::acting_person(caller).unwrap_or_else(|| super::OPERATOR.into());
+            Ok(Asker { by: p.clone(), principal: p, attended: true })
+        }
         Caller::Anonymous => Err(Error::Unauthorized),
         _ => Err(cannot_summon("A bot takes work from a person or an allowed bot: use your own token.".into())),
     }

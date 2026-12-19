@@ -241,13 +241,13 @@ tokio::task_local! {
     static ASKING: Asking;
 }
 
-/// Who a write request is, for a bot's turn it starts: the person that turn works for on roll's
-/// platform (docs/code/bots.md §5.14), written in the new turn's own write ([`hand`]).
+/// Who a request is, beyond its `Caller` (docs/code/bots.md §5.14): read by every request to roll
+/// code's API, reads too, so a chat resolves the same way for both ([`crate::bots::acting_person`]).
 struct Asking {
     /// A signed-in admin whose session decided the caller: their own roll code owner (`own_…`),
-    /// `None` for one with no owner. An admin asks as the operator in roll code (`sessions::asker`:
-    /// principal `roll`); a bot's turn they ask for works for them on roll's platform, and a card
-    /// they answer is decided as them.
+    /// `None` for one with no owner. `Caller::Admin` in roll code, they ask bots as their own
+    /// person (`sessions::asker`) and decide a card as their own account; one with no owner asks
+    /// as the operator (`roll`) and decides nothing.
     admin: Option<Option<String>>,
     /// Set once this request's caller turned out to be roll's operator's own token, no one signed
     /// in ([`operator_asks`]).
@@ -274,14 +274,15 @@ pub(crate) fn operator_asks() {
     });
 }
 
-/// The person this request records for a bot's turn it starts (§5.14): a signed-in admin's own
-/// owner, or `roll` for the operator's own token. `None` for anyone else: a person's or a bot's
-/// turn is its principal's, and an ask filed under the operator with no person (an admin with no
-/// owner, a scoped operator token) has no one to act as.
+/// The person this request records for a bot's turn it starts (§5.14): `roll` for the operator's
+/// own token, the one ask filed under the operator that acts on roll's platform. `None` for anyone
+/// else: a person's turn (a signed-in admin's with an owner too) is its principal's, a bot's is
+/// its asker's, and an ask filed under the operator with no person (an admin with no owner, a
+/// scoped operator token) has no one to act as.
 pub(crate) fn asking_person() -> Option<String> {
     ASKING
         .try_with(|a| match &a.admin {
-            Some(own) => own.clone(),
+            Some(_) => None,
             None => a.operator.get().then(|| crate::bots::OPERATOR.to_string()),
         })
         .ok()
@@ -297,14 +298,15 @@ pub(crate) fn person_row(c: &Conn<'_>, id: &str) -> code_sql::Result<Option<Stri
 /// `mcp_flow_marks`, a grant's from rolld's gate: `roll_auth::mcp::FlowMarks`) runs with them at
 /// hand, for [`hand`]. Reads start no turn, so they cost nothing here.
 pub(crate) async fn handing(State(code): State<Arc<Code>>, req: Request, next: Next) -> Response {
-    if matches!(*req.method(), Method::GET | Method::HEAD | Method::OPTIONS) {
-        return next.run(req).await;
-    }
     // A signed-in admin only when their session decided the caller, as `Caller`'s extractor
     // reads it: with a grant rolld's gate decided, or with no credential of the request's own.
     let session = roll_auth::Grant::on(req.extensions()).is_some() || !req.headers().contains_key(axum::http::header::AUTHORIZATION);
     let admin = req.extensions().get::<roll_auth::SignedIn>().filter(|s| session && s.admin).map(|s| s.code_owner.clone());
-    let resp = ASKING.scope(Asking { admin, operator: Default::default() }, handed(code.clone(), req, next)).await;
+    let asking = Asking { admin, operator: Default::default() };
+    if matches!(*req.method(), Method::GET | Method::HEAD | Method::OPTIONS) {
+        return ASKING.scope(asking, next.run(req)).await;
+    }
+    let resp = ASKING.scope(asking, handed(code.clone(), req, next)).await;
     // What it handed a running turn's token reaches the turn's grant now its write is in (§5.14).
     crate::bots::platform::flush_marks(&code);
     resp

@@ -1360,25 +1360,28 @@ Redis its work needs. Beside roll code's MCP server (`roll`), a turn gets roll's
   both, so that turn has roll code alone.
 - **None for a lead planning a goal** (`planning_only`: it makes nothing), when the bot's setting
   is off, when the deployment runs none of its products, or when the person has no roll account.
-- **Always a person's, never the operator's by default.** A signed-in admin is the operator in
-  roll code (`Caller::Admin`), so an admin's ask, like the operator's token's, is filed under the
-  operator: principal `roll`, the operator's chat with the bot, never the bot's maker's
-  (`sessions::asker`). Who asked is recorded in the write that makes the new turn
-  (`bot_turn_people`, `mcp_flow::hand`): a signed-in admin's own owner (read from `SignedIn` only
-  when their session decided the caller, as `Caller`'s extractor does), or `roll` when the caller
-  resolved to the operator's own token with no one signed in (`mcp_flow::operator_asks`). Nothing
-  else writes it: a steer only hands its marks (`mcp_flow::hand_marks`), and a routine has no row.
-  It's copied in the same write to an exchange's turn, a reply's, a carry-on's and a failed check's
-  (`mcp_flow::copy_person`, `ways::on_check`). The grant acts as that row, else as the turn's
-  principal when that's a person: a person's own ask, and a routine's turn (its `made_by`, whoever
-  runs it now or undoes a change to it; a routine a bot's turn makes is for that turn's recorded
-  person, and never the operator's). Its grant is theirs, re-checked on every request (an admin
-  demoted is decided as a member from then on). `roll` acts only while the operator waits on the
-  turn (never a failed check's). With no row, an operator's turn acts as no one: an admin with no
-  roll code owner, and a scoped operator token (`rlt_…` with no person), get no platform, and such
-  an admin can't answer a card. Words steer a running turn only when they're the same person's
-  (`sessions::steer_on`, a mention's steer): the operator's chat is every admin's, and another's
-  message is a turn of its own.
+- **Always a person's, never the operator's by default.** Whoever asks, never the bot's maker
+  (`sessions::asker`). One helper says who a request acts as with bots, for reads and writes
+  alike (`bots::acting_person`: whose chat, turn, card answer and profile it is): a person's own
+  owner, and for `Caller::Admin` a signed-in admin's own owner when their session decided the
+  caller (read as `Caller`'s extractor does: with a gate's grant, or no `Authorization` header;
+  `mcp_flow::handing` puts it in every request's scope). So an admin with a roll code owner asks
+  as that person: their own chat with any bot, their own person's rights, their own grant. The
+  operator's own token, a scoped operator token (`rlt_…` with no person) and an admin with no
+  owner ask as the operator (`roll`): its chat, and the operator's own token alone records `roll`
+  as the turn's person (`bot_turn_people`, written only in the write that makes the new turn,
+  `mcp_flow::hand`, when the caller resolved to it with no one signed in:
+  `mcp_flow::operator_asks`), which acts only while it waits on the turn (never a failed check's).
+  The other two record nothing and get no platform, and an admin with no owner can't answer a card.
+  The row is copied in the same write to an exchange's turn, a reply's, a carry-on's and a failed
+  check's (`mcp_flow::copy_person`, `ways::on_check`); a steer only hands its marks
+  (`mcp_flow::hand_marks`), and a routine has no row. The grant acts as that row, else as the
+  turn's principal when that's a person: a person's ask, and a routine's turn (its `made_by`,
+  whoever runs it now or undoes a change to it; a routine a bot's turn makes is for that turn's
+  person, never the operator's). It's re-checked on every request (an admin demoted is decided as
+  a member from then on). Words steer a running turn only when they record the same person
+  (`sessions::steer_on`, a mention's steer): in the operator's chat, its own token's turn and a
+  scoped token's stay apart.
 - **A workload grant**: out of the token list, the checkup and the tokens' caps (a turn's grant
   isn't a token anyone keeps), it makes no token, exchanges none, asks for no access of its own and
   can't be changed except narrowed by roll code (`Store::narrow_turn`, only ever within what it

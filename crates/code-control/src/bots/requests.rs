@@ -483,13 +483,10 @@ pub(crate) fn by_id(code: &Code, id: &str) -> Result<Option<RequestRow>> {
     Ok(code.db.sql().query_row(&format!("SELECT {COLS} FROM bot_requests WHERE id = ?"), [id], row).optional()?)
 }
 
-/// The caller's own id, for `for_user` and `answered_by`: a person's owner id, or the operator.
+/// The caller's own id, for `for_user` and `answered_by`: the person they act as
+/// (`bots::acting_person`: a signed-in admin's own owner), or the operator.
 fn caller_id(caller: &Caller) -> Option<String> {
-    match caller {
-        Caller::Owner { id, bot: None, .. } => Some(id.clone()),
-        Caller::Admin => Some(super::OPERATOR.into()),
-        _ => None,
-    }
+    super::acting_person(caller)
 }
 
 /// Whether `caller` may answer `r`: the person it's for, or, when it names no one, a writer of
