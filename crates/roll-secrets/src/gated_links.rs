@@ -183,7 +183,7 @@ pub(crate) fn gated(e: &EnvRow) -> bool {
 /// in its write: the caller's lasting approval for exactly that (a `base`) used, or 403
 /// `lasting_approval_required` (none for a caller who waits on no one), and recorded.
 pub(crate) fn make_base(c: &Conn<'_>, mac: &crate::Keyring, caller: &Caller, env: &EnvRow, base: &EnvRow, now: i64) -> Result<()> {
-    make(c, mac, caller, env, base, &Link::base(env, base), now)
+    make(c, mac, caller, &Maker::caller(caller), env, base, &Link::base(env, base), now)
 }
 
 /// What a write of values changes about one shared key's links: its slot, and the references of
@@ -194,31 +194,74 @@ pub(crate) struct Slot<'a> {
     pub refs: Option<Vec<Ref>>,
 }
 
+/// Who makes the links a write adds ([`follow_values`]): the caller, or an applied change
+/// request's author, who chose them.
+pub(crate) struct Maker<'a> {
+    /// Recorded as each link's maker ([`Caller::did`]).
+    pub by: &'a str,
+    /// Whose lasting approval pays for a new link (`None`: one whose reveals wait on no one).
+    pub gate: Option<&'a crate::reveal_requests::RevealGate>,
+    /// The caller is the maker: its session's step-up is asked too.
+    pub present: bool,
+}
+
+impl<'a> Maker<'a> {
+    pub(crate) fn caller(caller: &'a Caller) -> Maker<'a> {
+        Maker { by: caller.did(), gate: caller.reveal_gate(), present: true }
+    }
+}
+
+/// The links into environments that ask for approved reveals `s`'s new value would have, and
+/// `targets` (by slug) filled as they're read.
+fn links_of(c: &Conn<'_>, env: &EnvRow, s: &Slot<'_>, targets: &mut HashMap<String, Option<EnvRow>>) -> Result<BTreeSet<Link>> {
+    let mut out = BTreeSet::new();
+    for r in s.refs.iter().flatten() {
+        let Some(slug) = r.env.as_deref().filter(|e| *e != env.slug) else { continue };
+        if !targets.contains_key(slug) {
+            let t = match envs::by_slug(c, &env.project_id, slug) {
+                Ok(t) => Some(t),
+                Err(Error::NotFound(_)) => None,
+                Err(e) => return Err(e),
+            };
+            targets.insert(slug.to_string(), t);
+        }
+        if let Some(to) = targets[slug].as_ref().filter(|t| gated(t)) {
+            out.insert(Link::reference(env, s.path, s.key, to, r));
+        }
+    }
+    Ok(out)
+}
+
+/// The links a write of `slots` in `env` would add (none recorded yet), each with what its
+/// registration is as a lasting request names it: what a change request asks its author's lasting
+/// approval for when it's opened ([`crate::reveal_requests::RevealGate::lasting_asked`]), so they
+/// learn before anyone reviews it.
+pub(crate) fn added(c: &Conn<'_>, env: &EnvRow, slots: &[Slot<'_>]) -> Result<Vec<Lasting>> {
+    let mut targets: HashMap<String, Option<EnvRow>> = HashMap::new();
+    let mut out = Vec::new();
+    for s in slots {
+        let before = from_slot(c, &env.id, s.path, s.key)?;
+        for l in links_of(c, env, s, &mut targets)?.into_iter().filter(|l| !before.contains(l)) {
+            let to = targets.values().flatten().find(|t| t.id == l.to_env).ok_or_else(|| Error::Internal("a link's environment went missing".into()))?;
+            out.push(l.lasting(&env.slug, &to.slug));
+        }
+    }
+    Ok(out)
+}
+
 /// After a write of values in `env` (in its transaction, as [`crate::write::apply_approved`] runs
 /// it): each slot's links into environments that ask for approved reveals follow its new value.
 /// One it no longer has goes (with the approval it was made under); one it has that isn't recorded
-/// is a new link: `ask` (a change a caller chose, not roll's own rotation or rename) uses the
-/// caller's lasting approval for exactly it, or refuses the write with 403
-/// `lasting_approval_required` (a look approval never pays for it; none for a caller who waits on
-/// no one), and records it. Only the database: the write may run it again.
-pub(crate) fn follow_values(c: &Conn<'_>, mac: &crate::Keyring, caller: &Caller, env: &EnvRow, slots: &[Slot<'_>], ask: bool, now: i64) -> Result<()> {
+/// is a new link: `ask` (a change a caller chose, not roll's own rotation or rename) uses `maker`'s
+/// lasting approval for exactly it (the caller's, or an applied change request's author's), or
+/// refuses the write with 403 `lasting_approval_required` (a look approval never pays for it; none
+/// for a maker who waits on no one), and records it as `maker`'s. Only the database: the write may
+/// run it again.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn follow_values(c: &Conn<'_>, mac: &crate::Keyring, caller: &Caller, maker: &Maker<'_>, env: &EnvRow, slots: &[Slot<'_>], ask: bool, now: i64) -> Result<()> {
     let mut targets: HashMap<String, Option<EnvRow>> = HashMap::new();
     for s in slots {
-        let mut now_links: BTreeSet<Link> = BTreeSet::new();
-        for r in s.refs.iter().flatten() {
-            let Some(slug) = r.env.as_deref().filter(|e| *e != env.slug) else { continue };
-            if !targets.contains_key(slug) {
-                let t = match envs::by_slug(c, &env.project_id, slug) {
-                    Ok(t) => Some(t),
-                    Err(Error::NotFound(_)) => None,
-                    Err(e) => return Err(e),
-                };
-                targets.insert(slug.to_string(), t);
-            }
-            if let Some(to) = targets[slug].as_ref().filter(|t| gated(t)) {
-                now_links.insert(Link::reference(env, s.path, s.key, to, r));
-            }
-        }
+        let now_links = links_of(c, env, s, &mut targets)?;
         let before = from_slot(c, &env.id, s.path, s.key)?;
         for l in before.iter().filter(|l| !now_links.contains(*l)) {
             l.delete(c)?;
@@ -226,7 +269,7 @@ pub(crate) fn follow_values(c: &Conn<'_>, mac: &crate::Keyring, caller: &Caller,
         for l in now_links.iter().filter(|l| !before.contains(*l)) {
             if ask {
                 let to = targets.values().flatten().find(|t| t.id == l.to_env).cloned().ok_or_else(|| Error::Internal("a link's environment went missing".into()))?;
-                make(c, mac, caller, env, &to, l, now)?;
+                make(c, mac, caller, maker, env, &to, l, now)?;
             }
         }
     }
@@ -242,23 +285,26 @@ pub(crate) fn follow_imports(c: &Conn<'_>, mac: &crate::Keyring, caller: &Caller
         l.delete(c)?;
     }
     for (l, to) in now_links.iter().filter(|(l, _)| !before.contains(l)) {
-        make(c, mac, caller, env, to, l, now)?;
+        make(c, mac, caller, &Maker::caller(caller), env, to, l, now)?;
     }
     Ok(())
 }
 
-/// A new link `l` from `from` into `to` (which asks): the caller's lasting approval for exactly it
-/// used, and recorded.
-fn make(c: &Conn<'_>, mac: &crate::Keyring, caller: &Caller, from: &EnvRow, to: &EnvRow, l: &Link, now: i64) -> Result<()> {
+/// A new link `l` from `from` into `to` (which asks): `maker`'s lasting approval for exactly it
+/// used, and recorded as theirs.
+#[allow(clippy::too_many_arguments)]
+fn make(c: &Conn<'_>, mac: &crate::Keyring, caller: &Caller, maker: &Maker<'_>, from: &EnvRow, to: &EnvRow, l: &Link, now: i64) -> Result<()> {
     let lasting = l.lasting(&from.slug, &to.slug);
-    let lasted = match caller.reveal_gate() {
+    let lasted = match maker.gate {
         Some(g) => {
-            caller.need_fresh_write(c, to, "letting another environment's readers read values here")?;
+            if maker.present {
+                caller.need_fresh_write(c, to, "letting another environment's readers read values here")?;
+            }
             g.lasting_in(c, caller, &from.project_id, &lasting, now)?
         }
         None => Lasted::default(),
     };
-    l.insert(c, &from.project_id, caller.did(), now)?;
+    l.insert(c, &from.project_id, maker.by, now)?;
     lasted.record(c, &from.project_id, l.kind(), &l.id(), Some(&to.id), now)?;
     crate::audit::record(c, mac, &from.project_id, caller, "link.record", Some(&to.slug), Some(&l.to_path), &key_of(l), &lasting.what(), now)
 }
