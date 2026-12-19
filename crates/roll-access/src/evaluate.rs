@@ -1460,10 +1460,12 @@ async fn judge(mut ctx: Ctx, req: Request, next: Next, j: Judge) -> Response {
         && let Some(m) = &ctx.mcp
         && let Some(why) = flow_held(&access, m, row, pin.as_ref(), &target, &params, action, &needs, json_body.as_ref(), &ctx.grant.taint, policy.flow_guard_acts).await
     {
-        let key = format!("{} {}", m.tool, describe(&target).unwrap_or_default());
+        // What a yes lets through for the hour: this call (its tool and arguments) to this
+        // destination, never another tool's or other arguments' (docs/mcp.md, "Flow guard").
+        let key = format!("{} {}", m.binding(), describe(&target).unwrap_or_default());
         let (a, g, k) = (access.clone(), ctx.grant.id.clone(), key.clone());
         match blocking(move || a.store.flow_pass(&g, &k)).await {
-            // A person let this destination through for the hour: allowed, their approval named.
+            // A person let this call through for the hour: allowed, their approval named.
             Ok(Some((apr, until))) => {
                 let (a, id) = (access.clone(), apr.clone());
                 let by = blocking(move || a.store.approval(&id)).await.map(|a| approvers(&a)).unwrap_or_default();
@@ -1665,8 +1667,11 @@ async fn judge(mut ctx: Ctx, req: Request, next: Next, j: Judge) -> Response {
                 .chain(row.admin_if)
                 .map(|h| format!("{h}={}", parts.headers.get(h).and_then(|v| v.to_str().ok()).unwrap_or("")))
                 .collect();
+            // A flow guard's ask is bound to the call too, its tool and arguments: a fronted tool's
+            // request is one of several the call makes, and another call can make the same one.
+            let call = flow.as_ref().and(ctx.mcp.as_ref()).map(|m| format!("\ncall {}", m.binding())).unwrap_or_default();
             let request_hash = hash(&format!(
-                "{}\n{}\n{}\n{:?}\n{}",
+                "{}\n{}\n{}\n{:?}\n{}{call}",
                 ctx.method,
                 original.path_and_query().map_or("", |p| p.as_str()),
                 hex::encode(sha2_of(&bytes)),
@@ -2278,8 +2283,8 @@ struct Asked<'a> {
     summary: Option<String>,
     /// The route's own rule a lend's approval covers too.
     also: Option<roll_auth::scope::Rule>,
-    /// The flow guard asks (crate::flow): why, and the destination its approval lets through for
-    /// the guard's hour.
+    /// The flow guard asks (crate::flow): why, and what its approval lets through for the guard's
+    /// hour (the call: its tool, arguments and destination), kept on the approval when it asks.
     flow: Option<(String, String)>,
     /// Unusual for its grant (crate::unusual): why, and what its approval lets through for the
     /// rest of the day.
@@ -2334,12 +2339,25 @@ async fn ask(ctx: &Ctx, row: &Row, action: Action, resource: Option<String>, req
         Some(found) => found,
         None => {
             let args = args.unwrap_or_else(|| redact::body(row, body));
+            // A flow guard's ask is about the call: one whose request carries nothing of it (a
+            // fronted tool's `POST …/enable`) shows the call's arguments, as roll's MCP server kept them.
+            let args = match (&flow, &ctx.mcp) {
+                (Some(_), Some(m)) if args.is_null() => {
+                    let mut kept = (*m.args).clone();
+                    if let Some(o) = kept.as_object_mut() {
+                        o.remove("approval");
+                    }
+                    kept
+                }
+                _ => args,
+            };
             let summary = lent_summary.clone().unwrap_or_else(|| redact::summary(row, action, &ctx.method, resource.as_deref(), ctx.mcp.as_ref().map(|m| &*m.tool)));
             // Every place an approval shows (the page, a chat card, an email) says the guard asked.
             let summary = if flow.is_some() { format!("flow guard: {summary}") } else { summary };
             let summary = if quota.is_some() { format!("over quota: {summary}") } else { summary };
             let summary = if unusual.is_some() { format!("unusual: {summary}") } else { summary };
             let why = flow.as_ref().map(|(w, _)| w.clone());
+            let pass = flow.as_ref().map(|(_, key)| key.clone());
             let unusual_why = unusual.as_ref().map(|(w, _)| w.clone());
             let a = access.clone();
             let grant = ctx.grant.clone();
@@ -2370,6 +2388,7 @@ async fn ask(ctx: &Ctx, row: &Row, action: Action, resource: Option<String>, req
                     wait_ms,
                     also: also.as_ref(),
                     flow: why.as_deref(),
+                    flow_pass: pass.as_deref(),
                     asked_because: because,
                     unusual: unusual_why.as_deref(),
                 })
@@ -2393,14 +2412,11 @@ async fn ask(ctx: &Ctx, row: &Row, action: Action, resource: Option<String>, req
     match decided.state.as_str() {
         "approved" => {
             let (a, id, g, h) = (access.clone(), decided.id.clone(), ctx.grant.id.clone(), decided.request_hash.clone());
-            // A flow guard's yes lets this destination through for the guard's hour too; an unusual
-            // request's lets the same through for the rest of the day.
+            // A flow guard's yes lets the call it was asked for through for the guard's hour too
+            // (kept on the approval when it asked: `consume` reads it there); an unusual request's
+            // lets the same through for the rest of the day.
             let now = code_sql::now_ms();
-            let passes: Vec<(String, i64)> = flow
-                .iter()
-                .map(|(_, key)| (key.clone(), now + crate::flow::WINDOW_MS))
-                .chain(unusual.iter().flat_map(|(_, keys)| keys.iter().map(|k| (k.clone(), crate::store::resets_at(now)))))
-                .collect();
+            let passes: Vec<(String, i64)> = unusual.iter().flat_map(|(_, keys)| keys.iter().map(|k| (k.clone(), crate::store::resets_at(now)))).collect();
             let consumed = blocking(move || {
                 let passes: Vec<(&str, &str, i64)> = passes.iter().map(|(k, u)| (g.as_str(), k.as_str(), *u)).collect();
                 a.store.consume(&id, &g, &h, &passes)
@@ -2508,7 +2524,9 @@ async fn egress(access: &Arc<Access>, m: &McpCall, row: &Row, pin: Option<&Decid
     {
         return Some(roll_auth::mcp::lands_public_call(&m.tool, &place));
     }
-    if m.egress {
+    // The request that sends, not a lookup the tool makes first (a fronted tool resolving a name):
+    // its approval is for what goes out, and the card shows that.
+    if m.egress && action != Action::Read {
         return Some(format!("{}, a tool that reaches outside roll{on}", m.tool));
     }
     if let Some((what, makes)) = row.publishes

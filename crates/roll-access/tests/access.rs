@@ -407,7 +407,7 @@ impl Daemon {
     /// [`Daemon::via_mcp`] with the answer's body.
     async fn via_mcp_body(&self, token: &str, method: Method, path: &str) -> (StatusCode, Value) {
         let mut req = Request::builder().method(method).uri(path).header("authorization", format!("Bearer {token}")).body(Body::empty()).unwrap();
-        req.extensions_mut().insert(roll_access::evaluate::McpCall { tool: "test_tool".into(), args: Arc::new(json!({})), ip: None, elicits: false, client: None, connection: None, quiet: false, unattended: false, egress: false });
+        req.extensions_mut().insert(roll_access::evaluate::McpCall { tool: "test_tool".into(), args: Arc::new(json!({})), ip: None, elicits: false, client: None, connection: None, quiet: false, unattended: false, egress: false, sent: None });
         let resp = self.router.clone().oneshot(req).await.unwrap();
         let status = resp.status();
         let bytes = resp.into_body().collect().await.unwrap().to_bytes();
@@ -417,7 +417,7 @@ impl Daemon {
     /// A request roll's MCP server makes for a tool call (its `McpCall` extension), with `token`.
     async fn via_mcp(&self, token: &str, method: Method, path: &str) -> StatusCode {
         let mut req = Request::builder().method(method).uri(path).header("authorization", format!("Bearer {token}")).body(Body::empty()).unwrap();
-        req.extensions_mut().insert(roll_access::evaluate::McpCall { tool: "test_tool".into(), args: Arc::new(json!({})), ip: None, elicits: false, client: None, connection: None, quiet: false, unattended: false, egress: false });
+        req.extensions_mut().insert(roll_access::evaluate::McpCall { tool: "test_tool".into(), args: Arc::new(json!({})), ip: None, elicits: false, client: None, connection: None, quiet: false, unattended: false, egress: false, sent: None });
         self.router.clone().oneshot(req).await.unwrap().status()
     }
 
@@ -5649,7 +5649,7 @@ async fn an_elevation_is_rules_on_the_session_for_a_while() {
     // Nor through roll's MCP server on her own session: an agent would act through her open session.
     let (cookie, csrf) = ("roll_session=rls_usr_cy".to_string(), roll_auth::csrf_token("rls_usr_cy"));
     let mut req = Request::builder().method(Method::POST).uri(&review).header("content-type", "application/json").header("cookie", &cookie).header("x-roll-csrf", &csrf).body(Body::from(json!({ "verdict": "approve" }).to_string())).unwrap();
-    req.extensions_mut().insert(roll_access::evaluate::McpCall { tool: "secrets_review".into(), args: Arc::new(json!({})), ip: None, elicits: false, client: None, connection: None, quiet: false, unattended: false, egress: false });
+    req.extensions_mut().insert(roll_access::evaluate::McpCall { tool: "secrets_review".into(), args: Arc::new(json!({})), ip: None, elicits: false, client: None, connection: None, quiet: false, unattended: false, egress: false, sent: None });
     let resp = d.router.clone().oneshot(req).await.unwrap();
     let (s, body) = (resp.status(), resp.into_body().collect().await.unwrap().to_bytes());
     let via_mcp: Value = serde_json::from_slice(&body).unwrap_or(Value::Null);
@@ -5977,7 +5977,7 @@ async fn a_simulation_lists_what_a_tokens_new_rules_would_change() {
     assert_eq!(d.call(&token, Method::GET, "/v1/secrets/projects/prj_1/environments/production/secrets", None).await.0, StatusCode::OK);
     // An agent's call: its row keeps its arguments, which no answer repeats.
     let mut req = Request::builder().method(Method::GET).uri("/v1/projects").header("authorization", format!("Bearer {token}")).body(Body::empty()).unwrap();
-    req.extensions_mut().insert(roll_access::evaluate::McpCall { tool: "postgres_list".into(), args: Arc::new(json!({ "note": "hunter2" })), ip: None, elicits: false, client: None, connection: None, quiet: false, unattended: false, egress: false });
+    req.extensions_mut().insert(roll_access::evaluate::McpCall { tool: "postgres_list".into(), args: Arc::new(json!({ "note": "hunter2" })), ip: None, elicits: false, client: None, connection: None, quiet: false, unattended: false, egress: false, sent: None });
     assert_eq!(d.router.clone().oneshot(req).await.unwrap().status(), StatusCode::OK);
     d.audit_until(&format!("/v1/access/audit?grant={grant}"), |l| l.as_array().is_some_and(|l| l.iter().filter(|r| r["method"] != "").count() >= 4)).await;
     let simulate = |rules: Value| d.call(OPERATOR, Method::POST, "/v1/access/simulate", Some(json!({ "token": grant, "rules": rules })));

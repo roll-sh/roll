@@ -208,6 +208,7 @@ impl Api {
                     quiet: false,
                     unattended: true,
                     egress: false,
+                    sent: None,
                 });
             })?,
         };
@@ -4494,7 +4495,7 @@ mod tests {
         let own = super::mark_roll_mcp(req());
         assert!(own.headers().get("x-roll-guard").is_none(), "a caller's own header is dropped");
         assert!(own.extensions().get::<roll_secrets::ThroughMcp>().is_none(), "a caller's own request isn't MCP's");
-        let call = |tool: &str| roll_access::evaluate::McpCall { tool: tool.into(), args: Arc::new(json!({})), ip: None, elicits: false, client: None, connection: None, quiet: false, unattended: false, egress: false };
+        let call = |tool: &str| roll_access::evaluate::McpCall { tool: tool.into(), args: Arc::new(json!({})), ip: None, elicits: false, client: None, connection: None, quiet: false, unattended: false, egress: false, sent: None };
         let mut other = req();
         other.extensions_mut().insert(call("secrets_scan"));
         let other = super::mark_roll_mcp(other);
@@ -5369,7 +5370,7 @@ mod tests {
         let mut hers = axum::http::Extensions::new();
         hers.insert(ada.clone());
         let mut agents = hers.clone();
-        agents.insert(roll_auth::mcp::McpCall { tool: "code_enable_runner".into(), args: Arc::new(json!({})), ip: None, elicits: false, client: None, connection: None, quiet: false, unattended: false, egress: false });
+        agents.insert(roll_auth::mcp::McpCall { tool: "code_enable_runner".into(), args: Arc::new(json!({})), ip: None, elicits: false, client: None, connection: None, quiet: false, unattended: false, egress: false, sent: None });
         // Forwarded to the repo's or cluster's owner on a fleet: her agent's call on her session
         // (no `AgentCall`: a session is a person to the gate), and a call the gate decided as an
         // agent's; her own call arrives unmarked.
