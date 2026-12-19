@@ -272,6 +272,56 @@ fn racing_role_ddl_commits() {
     engine.shutdown();
 }
 
+/// A transaction's DDL on a relation it made or renamed itself while other sessions commit
+/// DDL (pg_regress's join_hash beside its group: CREATE TABLE AS, then ALTER TABLE ... SET in
+/// one transaction). A command looks a relation up again once its lock is held, for one another
+/// transaction dropped or renamed meanwhile: against the committed catalog alone, the
+/// transaction's own new table read as dropped and its renamed one as renamed whenever anything
+/// committed between its lookup and its lock ("relation \"wide\" does not exist").
+#[test]
+fn own_relations_beside_other_commits() {
+    let dir = tempfile::tempdir().unwrap();
+    let engine = open(dir.path());
+    let steps = [("wide", "ALTER TABLE wide SET (parallel_workers = 2)"), ("renamed", "ALTER TABLE renamed SET (parallel_workers = 2)")];
+    let (go, go_rx) = std::sync::mpsc::channel::<()>();
+    let (done_tx, done) = std::sync::mpsc::channel::<Result<(), String>>();
+    let first = {
+        let engine = engine.clone();
+        std::thread::spawn(move || {
+            let mut a = engine.connect(1, "postgres", "postgres", "t").unwrap();
+            run(&mut a, "CREATE TABLE existing (id int)");
+            run(&mut a, "BEGIN;\nCREATE TABLE wide AS SELECT 1 AS id;\nALTER TABLE existing RENAME TO renamed");
+            done_tx.send(Ok(())).unwrap();
+            for (_, sql) in steps {
+                go_rx.recv().unwrap();
+                done_tx.send(a.query(sql).map(|_| ()).map_err(|e| format!("{sql}: {e:?}"))).unwrap();
+            }
+            run(&mut a, "COMMIT");
+        })
+    };
+    let mut b = engine.connect(2, "postgres", "postgres", "t").unwrap();
+    done.recv().unwrap().unwrap();
+    for (n, (table, _)) in steps.into_iter().enumerate() {
+        // (The first session's command held before its lock while this one commits DDL.)
+        pg_engine::engine::hold_for_test(Some(&format!("relation lock {table}")));
+        go.send(()).unwrap();
+        let waited = std::time::Instant::now();
+        while pg_engine::engine::held_for_test() == 0 && waited.elapsed() < Duration::from_secs(30) {
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        assert_eq!(pg_engine::engine::held_for_test(), 1, "{table}: the command held before its lock");
+        run(&mut b, &format!("CREATE TABLE other_{n} (x int)"));
+        pg_engine::engine::hold_for_test(None);
+        done.recv().unwrap().unwrap();
+    }
+    first.join().unwrap();
+    assert_eq!(rows(&mut b, "SELECT relname, reloptions::text FROM pg_class WHERE relname IN ('wide', 'renamed') ORDER BY 1"), [
+        "[Text(\"renamed\"), Text(\"{parallel_workers=2}\")]",
+        "[Text(\"wide\"), Text(\"{parallel_workers=2}\")]",
+    ]);
+    engine.shutdown();
+}
+
 /// DDL commits racing with the WAL fsynced (`Store::commit_grouped`: each appends under the
 /// commit lock, the next one merges onto its catalog before it is published, and one fsync
 /// covers several): every session's tables, indexes and comments are in the catalog every
