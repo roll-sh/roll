@@ -34765,3 +34765,18 @@ cgroup from the statement until quiet 3 s (its flushes and compactions counted),
 (call-graph profile of n118, ADD COLUMN): each index measured by a pass of its own after the rewrite
 (`reindexed`, `measure_rows_with`, ~14 G), compaction and `collect_ranges` over files the rewrite's range
 deletion covers in part (~19 G on the background thread), the rewrite loop itself (~15 G).
+
+## A table rewrite's indexes measured in one pass (2026-12-20, agent 351)
+
+n119 = cand/a351-68's change on origin `f2f89c5d67` (`d897f07ca0`), n120 = this on it (`fc208374eb`). `bench/maint3.sh` as for
+cand/a351-68 (one data dir made by b59, copied afresh per arm and cell), B/N/N/B. Window: the first arm (n119, 23:40:27–23:41:39
+UTC) clean; the full suite began head b87a427ab at 23:41:50 UTC, so the other three arms ran beside its build stage (a waiter
+skipped by its yield, fixed by cand/a363-36). The counts are the server cgroup's user instructions: the n119 arms before and
+after agree to 0.04%.
+
+| cell | n119 | n120 | n120 / n119 |
+|---|---:|---:|---:|
+| ALTER COLUMN c TYPE numeric | 30.860 / 30.871 G | 26.873 / 26.873 G | 0.871 |
+| ADD COLUMN d int DEFAULT (random() * 100)::int | 23.544 / 23.547 G | 19.966 / 19.966 G | 0.848 |
+| CLUSTER m USING m_a | 61.476 / 61.476 G | 61.469 / 61.477 G | 1.000 |
+| VACUUM FULL m | 15.222 / 15.222 G | 15.222 / 15.222 G | 1.000 |

@@ -46119,6 +46119,12 @@ index measured by a pass of its own after the rewrite (`reindexed`, ~14 G); comp
 collect_ranges over files the range deletion covers in part (~19 G). CLUSTER through the sink was
 +6%: not changed. Golden a351_rewrite_sink.
 
+**A rewrite's indexes measured in one pass** (cand/a351-71). reindexed measured each index with
+a pass over the table of its own (index_built each); `Ddl::indexes_built` builds every index's
+model, then one measure_rows of all of them. ALTER TYPE -13%, ADD COLUMN volatile -15% on top of
+cand/a351-68 (BENCH). Left: compaction and collect_ranges over files the rewrite's range deletion
+covers in part (~19 G).
+
 **parallel_scan's big tables, a tenth the size** (cand/a363-18). tests/parallel_scan.rs is the
 gate's longest binary (361 s on one thread: its tests run one at a time, they read process-wide
 counters), and seven of its tests load 420,000 rows. The first two, parallel_scans_match_serial
