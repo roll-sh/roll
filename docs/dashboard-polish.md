@@ -3160,13 +3160,21 @@ The twenty-second review (of #2723-#2724, and a pass over repo browsing) found, 
   sidebar's picker reads the milestones when it opens (it read them as the page loaded); "past
   due" is the viewer's day, not UTC's.
 
+## Sort the pull request and issue lists (#3047)
+
+- Both list routes take `sort=created|updated|comments` and `direction=desc|asc` (GitHub's; the
+  number breaks ties; comments are the conversation's, tracking and deleted ones left out) and
+  `page` (from 1; `before` pages only the newest-first order, 400 otherwise); `list_changes` and
+  `list_work` take them too. The lists' search boxes read GitHub's `sort:updated-desc` qualifier,
+  and a Sort menu beside them sets it (Newest, Oldest, Most and Least commented, Recently and Least
+  recently updated; back to in flight first, or the board's order); a sorted list keeps the
+  server's order and pages by number.
+
 ## Next
 
 Ranked by what a person notices first. The top item is in progress.
 
 1. **What a GitHub or GitLab user misses first** (the thirty-sixth review, ranked):
-   - Pull request list: sort (recently updated, most commented); the filters are done.
-   - Issue list: sort (newest, recently updated); the filters are done.
    - A merge method per repo (which methods a repo allows, and its default); a merge commit (the
      lander fast-forwards merges only).
    - Milestones: a milestone by its title in search (`milestone:"v1"`), a milestone column in the
