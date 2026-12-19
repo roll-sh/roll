@@ -28124,6 +28124,25 @@ expectation's relpartbound) and the three sqlbody goldens above; fixed as descri
 - New suites: Knex 3.3.0 (523, identical) and TypeORM 1.1.2 (3,078: 12 differ, all pgvector
   tests that fail on the reference image, which lacks the extension) are in `compat.sh`'s list.
 
+## DDL beside a session that drops and re-creates a name: no false pg_type unique violation (agent 361)
+
+cand/a361-49. Found from the grouped regress run (`PGREGRESS_GROUPS=1`, 363): select.sql's rows in another order
+were a knock-on of `CREATE INDEX onek2_u1_prtl` failing with `duplicate key value violates unique constraint
+"pg_type_typname_nsp_index"` about create_view.sql's `tt1`; four more files had the same error (gist, merge,
+inherit, without_overlaps), each on a command that builds an index and makes no relation of that name.
+`Ddl::reserve_names` (`session/ddl/mod.rs`) finds the names a command made by diffing `self.cat` from the
+catalog before; it took the statement's catalog for that, which every lock the statement takes moves on
+(`Txn::accept_catalog`). A relation another session dropped after the command had read its catalog was then
+still in `self.cat` and not in the catalog before: a name the command "made", waited for while the other
+session re-created it, and refused once that committed. The diff is now from the catalog the command's edits
+started from (the transaction's own once it has one, else `Ddl::base`). Spec `roll-ddl-beside-recreated-name`
+(two permutations: a view dropped and a table of its name made, and the reverse, beside an index build held
+at a lock) matches 18.6 (20 / 20 steps; with `roll-concurrent-create` and `roll-ddl-after-lock-waits`, 141 /
+141) and fails both permutations without the fix; before it, a loop of 600 CREATE INDEX beside a session
+re-creating one name failed 34 times, 18.6 never. Not run: regress, quick-check (one line of DDL; 351 reviews).
+The same stale diff in `lock_references` and the rest of `save()` ("referenced type was concurrently dropped",
+"concurrent schema change" in that run) is 351's candidate.
+
 ## A user routine's `=`: IS DISTINCT FROM, NULLIF and the operator's call as EXPLAIN shows them (agent 361)
 
 cand/a361-48, the Left item of "A user routine's `=` under IS DISTINCT FROM, NULLIF and IN" below. Where a type's `=` is a routine that isn't inlined, a361-46
