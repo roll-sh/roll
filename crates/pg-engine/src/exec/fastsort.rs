@@ -396,8 +396,22 @@ impl Packer {
     /// `cols` over `data`): the same number, from each key column's tag and bytes, no value
     /// made. None where `key` gives None (a value of another class than its column's, or
     /// wider), and for a tag the walk doesn't take.
-    #[inline]
+    /// (The fixed-width keys' walk, `key_stored_fixed`, then a numeric key's where that has
+    /// none. Two functions: with the numeric walk called from the fixed one's exit that
+    /// function took `self` where it had been given the fields alone, three instructions a
+    /// call more; a merge calls it for every row it reads.)
+    #[inline(always)]
     pub(super) fn key_stored(&self, data: &[u8], cols: &[super::storedrow::Col]) -> Option<u128> {
+        match self.key_stored_fixed(data, cols) {
+            Some(k) => Some(k),
+            None => self.key_stored_numeric(data, cols),
+        }
+    }
+
+    /// `key_stored` of fixed-width keys. None: a value that isn't one of its column's class
+    /// (a numeric key's among them).
+    #[inline]
+    fn key_stored_fixed(&self, data: &[u8], cols: &[super::storedrow::Col]) -> Option<u128> {
         use crate::storage::row::tag;
         let mut acc: u128 = 0;
         for &(c, cl, w, desc, nulls_first) in &self.fields {
@@ -437,7 +451,7 @@ impl Packer {
                 }
                 // (No fixed-width value of its column's class: a numeric key's, packed whole
                 // by `key_stored_numeric`; else no key.)
-                _ => return self.key_stored_numeric(data, cols),
+                _ => return None,
             };
             acc = (((acc << 8) | 1) << (8 * w)) | (if desc { !bits & mask } else { bits }) as u128;
         }
@@ -463,7 +477,7 @@ impl Packer {
                 acc = ((acc << 8) | if nulls_first { 0 } else { 2 }) << (8 * w);
             } else if let Some(one) = single {
                 // (Its marker and bits, the low `8 * w + 8` of a packer of that key alone.)
-                acc = (acc << (8 * w + 8)) | one.key_stored(data, cols)?;
+                acc = (acc << (8 * w + 8)) | one.key_stored_fixed(data, cols)?;
             } else {
                 let b = data.get(col.at as usize..(col.at + col.len) as usize)?;
                 let bits = numeric_bits_stored(b)?;
