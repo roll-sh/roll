@@ -1,0 +1,49 @@
+-- A sorted set operation's arms read in an index's order (agent 361). PostgreSQL 18.6 plans each arm with the
+-- set operation's pathkeys (every column ascending) and takes the arm's cheapest path in that order, an index
+-- path or the cheapest path sorted (generate_union_paths / generate_nonunion_paths): a SetOp over two Index
+-- Only Scans, a UNION's Merge Append of them. roll sorted a Seq Scan for every arm. It takes the index order
+-- now where the form over it costs less, for columns whose equal values are the same value (ints, dates,
+-- text under a deterministic collation); numeric and bpchar arms stay sorted (which of 1.0 and 1.00 is kept
+-- must not follow an index's order among equal keys).
+CREATE TABLE a361z_a (id int PRIMARY KEY, v int, t text, d date, n numeric, c char(4)) WITH (autovacuum_enabled = off);
+CREATE TABLE a361z_b (id int PRIMARY KEY, v int, t text, d date, n numeric, c char(4)) WITH (autovacuum_enabled = off);
+INSERT INTO a361z_a SELECT g, CASE WHEN g % 50 = 0 THEN NULL ELSE g % 300 END, 't' || g % 200, DATE '2026-01-01' + g % 90, (g % 40) + 0.0, 'c' || g % 30 FROM generate_series(1, 3000) g;
+INSERT INTO a361z_b SELECT g, CASE WHEN g % 40 = 0 THEN NULL ELSE g % 250 END, 't' || g % 150, DATE '2026-02-01' + g % 90, (g % 60) + 0.00, 'c' || g % 20 || ' ' FROM generate_series(1, 4000) g;
+CREATE INDEX a361z_av ON a361z_a (v);
+CREATE INDEX a361z_bv ON a361z_b (v DESC);
+CREATE INDEX a361z_at ON a361z_a (t);
+CREATE INDEX a361z_bt ON a361z_b (t);
+CREATE INDEX a361z_ad ON a361z_a (d);
+CREATE INDEX a361z_bd ON a361z_b (d);
+CREATE INDEX a361z_an ON a361z_a (n);
+CREATE INDEX a361z_bn ON a361z_b (n);
+CREATE INDEX a361z_vt ON a361z_a (v, t);
+VACUUM (ANALYZE) a361z_a;
+VACUUM (ANALYZE) a361z_b;
+SET max_parallel_workers_per_gather = 0;
+SET enable_hashagg = off;
+-- INTERSECT and EXCEPT: a SetOp over the arms' index scans; a UNION: their Merge Append.
+EXPLAIN (COSTS OFF) SELECT id FROM a361z_a INTERSECT SELECT id FROM a361z_b;
+EXPLAIN (COSTS OFF) SELECT v FROM a361z_a EXCEPT ALL SELECT v FROM a361z_b;
+EXPLAIN (COSTS OFF) SELECT id FROM a361z_a UNION SELECT v FROM a361z_b ORDER BY 1;
+EXPLAIN (COSTS OFF) SELECT t FROM a361z_a INTERSECT ALL SELECT t FROM a361z_b;
+EXPLAIN (COSTS OFF) SELECT d FROM a361z_a EXCEPT SELECT d FROM a361z_b;
+EXPLAIN (COSTS OFF) SELECT v, t FROM a361z_a INTERSECT SELECT v, t FROM a361z_b;
+EXPLAIN SELECT id FROM a361z_a INTERSECT SELECT id FROM a361z_b;
+EXPLAIN SELECT id FROM a361z_a UNION SELECT id FROM a361z_b;
+-- Rows: NULLs (last in the index's order as in the Sort's) and duplicates.
+SELECT count(*), count(v), sum(v) FROM (SELECT v FROM a361z_a INTERSECT SELECT v FROM a361z_b) s;
+SELECT count(*), count(v), sum(v) FROM (SELECT v FROM a361z_a INTERSECT ALL SELECT v FROM a361z_b) s;
+SELECT count(*), count(v), sum(v) FROM (SELECT v FROM a361z_a EXCEPT ALL SELECT v FROM a361z_b) s;
+SELECT count(*), count(v), sum(v) FROM (SELECT v FROM a361z_b EXCEPT SELECT v FROM a361z_a) s;
+SELECT count(*), sum(id) FROM (SELECT id FROM a361z_a UNION SELECT v FROM a361z_b ORDER BY 1) s;
+SELECT md5(string_agg(t, ',')), count(*) FROM (SELECT t FROM a361z_a INTERSECT ALL SELECT t FROM a361z_b) s;
+SELECT min(d), max(d), count(*) FROM (SELECT d FROM a361z_a EXCEPT SELECT d FROM a361z_b) s;
+SELECT * FROM (SELECT v FROM a361z_a INTERSECT SELECT v FROM a361z_b) s ORDER BY v NULLS FIRST LIMIT 3;
+-- Equal values that differ: the first input's is kept (40.0 against 40.00; 'c5' against 'c5 ').
+SELECT md5(string_agg(n::text, ',' ORDER BY n)), count(*) FROM (SELECT n FROM a361z_a INTERSECT SELECT n FROM a361z_b) s;
+SELECT md5(string_agg(n::text, ',' ORDER BY n)), count(*) FROM (SELECT n FROM a361z_b INTERSECT SELECT n FROM a361z_a) s;
+SELECT md5(string_agg('[' || c || ']', ',' ORDER BY c)), sum(octet_length(c::text)), count(*) FROM (SELECT c FROM a361z_a INTERSECT SELECT c FROM a361z_b) s;
+RESET enable_hashagg;
+-- Hashing on: hashed, the arms as they were.
+EXPLAIN (COSTS OFF) SELECT v FROM a361z_a INTERSECT SELECT v FROM a361z_b;
