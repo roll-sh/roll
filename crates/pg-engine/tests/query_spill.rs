@@ -997,11 +997,13 @@ fn grouping_sets() {
 /// its first within work_mem, the second is counted into the first's groups); a sorted UNION's
 /// arms go into its Sorts. None of them runs an input to its end with every row held
 /// (`exec::collect`), which is what held 300 MB for a million-row INTERSECT.
-/// A sorted UNION's hash phase holds no more than hash_mem (`setop_sorted::read`): the groups'
-/// rows and a number a row, a byte while the groups are few. Past it the rows read so far
-/// go into the form's Sorts and the rest follow. Numerics of 60 values at one scale each (no
-/// two rows of a group differ, so any work_mem gives the same rows): within hash_mem at the
-/// default work_mem, past it at 64kB, with 300 values (two bytes a number) too.
+/// A sorted UNION's hash phase holds no more than hash_mem (`setop_sorted::read`), in
+/// PostgreSQL's bytes: each group's first row as a hashed SetOp's entry, and a number a row, a
+/// byte while the groups are few. Past it the rows read so far go into the form's Sorts and
+/// the rest follow. Numerics of few values at one scale each, and wide bpchars (no two rows
+/// of a group differ, so any work_mem gives the same rows): within hash_mem at a large
+/// work_mem, past it at a small one, by the rows' numbers (one byte each, two with 320
+/// groups) or by the groups' own bytes (3,000 strings of 600 bytes).
 #[test]
 fn a_sorted_unions_hash_phase_stays_within_hash_mem() {
     use pg_engine::exec::nodes::UNIONS_PAST_HASH_MEM;
@@ -1010,27 +1012,29 @@ fn a_sorted_unions_hash_phase_stays_within_hash_mem() {
     let eng = open(dir.path());
     let mut s = eng.connect(1, "postgres", "postgres", "postgres").unwrap();
     for sql in [
-        "CREATE TABLE sh_a (id int, n numeric, m numeric)",
-        "CREATE TABLE sh_b (id int, n numeric, m numeric)",
-        "INSERT INTO sh_a SELECT g, (g % 60)::numeric(10, 2), (g % 300)::numeric(10, 1) FROM generate_series(1, 150000) g",
-        "INSERT INTO sh_b SELECT g, (g % 45 + 30)::numeric(10, 2), (g % 280 + 40)::numeric(10, 1) FROM generate_series(1, 150000) g",
+        "CREATE TABLE sh_a (id int, n numeric, m numeric, w char(600))",
+        "CREATE TABLE sh_b (id int, n numeric, m numeric, w char(600))",
+        "INSERT INTO sh_a SELECT g, (g % 60)::numeric(10, 2), (g % 300)::numeric(10, 1), md5((g % 3000)::text) FROM generate_series(1, 150000) g",
+        "INSERT INTO sh_b SELECT g, (g % 45 + 30)::numeric(10, 2), (g % 280 + 40)::numeric(10, 1), md5((g % 2500 + 1000)::text) FROM generate_series(1, 150000) g",
         "ANALYZE sh_a",
         "ANALYZE sh_b",
         "SET max_parallel_workers_per_gather = 0",
     ] {
         q(&mut s, sql).unwrap();
     }
-    for (col, groups) in [("n", 75), ("m", 320)] {
+    // (the column, its groups, the small work_mem: a hash_mem of 128 kB under 300,000 numbers
+    // of one byte or two; of 1 MB over them, 600 kB, and under 3,500 groups of 600 bytes.)
+    for (col, groups, small) in [("n", 75, "64kB"), ("m", 320, "64kB"), ("w", 3500, "512kB")] {
         let union = format!("SELECT {col} FROM sh_a UNION SELECT {col} FROM sh_b ORDER BY 1");
-        q(&mut s, "SET work_mem = '4MB'").unwrap();
+        q(&mut s, "SET work_mem = '64MB'").unwrap();
         let wide = q(&mut s, &union).unwrap();
         assert_eq!(wide.len(), groups, "{union}");
-        q(&mut s, "SET work_mem = '64kB'").unwrap();
+        q(&mut s, &format!("SET work_mem = '{small}'")).unwrap();
         let before = UNIONS_PAST_HASH_MEM.load(Relaxed);
-        let small = q(&mut s, &union).unwrap();
+        let got = q(&mut s, &union).unwrap();
         // (The count is the process's: it only rises, so only a rise is checked.)
-        assert!(UNIONS_PAST_HASH_MEM.load(Relaxed) > before, "{union}: 300,000 numbers past a hash_mem of 128 kB");
-        assert_eq!(format!("{small:?}"), format!("{wide:?}"), "{union}");
+        assert!(UNIONS_PAST_HASH_MEM.load(Relaxed) > before, "{union} at {small}: its hash phase past hash_mem");
+        assert_eq!(format!("{got:?}"), format!("{wide:?}"), "{union} at {small}");
     }
     drop(s);
     eng.shutdown();

@@ -317,19 +317,17 @@ enum Read {
 /// so far go into the form's Sorts, made again from their groups', and the rest as they come:
 /// the form's own order decides which row of a group is kept. Under EXPLAIN ANALYZE
 /// (`sorts.counted`) every row goes into the Sorts from the start.
-/// What the phase holds is bounded by hash_mem, as nodeAgg's table is (it doesn't spill:
-/// past the limit the rows so far go into the Sorts, which do, and the rest follow): the
-/// groups' first rows (`GROUP_BYTES` a value) and the rows' numbers (`Numbers`: a byte a row
-/// while the groups are few, which is where the phase pays; agent 361's design). A UNION of
-/// numerics of 60 values held four bytes for every row it read, whatever work_mem said.
+/// What the phase holds is bounded by hash_mem, as nodeAgg's table is, in PostgreSQL's bytes
+/// (it doesn't spill: past the limit the rows so far go into the Sorts, which do, and the
+/// rest follow): each group's first row as a hashed SetOp's entry counts it (`group_bytes`,
+/// added once, when the group is made) and the rows' numbers (`Numbers`: a byte a row while
+/// the groups are few, which is where the phase pays). Agent 361's design and review. A UNION
+/// of numerics of 60 values held four bytes for every row it read, whatever work_mem said.
 fn read(arms: &[Arc<Plan>], norms: &[Option<KeyNorm>], mut sorts: Sorts, ctx: &ExecCtx) -> Result<Read> {
-    /// What a group's row is taken to hold a value: the value and its share of the table's
-    /// entry.
-    const GROUP_BYTES: usize = 48;
     let plain = norms.iter().all(Option::is_none);
-    // (At least 4,096 groups' worth: the rows are first looked at after that many.)
-    let group_bytes = GROUP_BYTES * norms.len().max(1);
-    let limit = (super::pghash::hash_mem(ctx) as usize).max(4096 * group_bytes);
+    let limit = super::pghash::hash_mem(ctx) as usize;
+    // (The groups' rows' bytes.)
+    let mut held = 0usize;
     let mut groups: super::fasthash::HashMap<Vec<Value>, u32> = Default::default();
     let mut firsts: Vec<Row> = Vec::new();
     let mut numbers = Numbers::new(arms.len());
@@ -344,7 +342,7 @@ fn read(arms: &[Arc<Plan>], norms: &[Option<KeyNorm>], mut sorts: Sorts, ctx: &E
                     if look {
                         ctx.check()?;
                     }
-                    let fits = firsts.len() * group_bytes + numbers.bytes() < limit;
+                    let fits = held + numbers.bytes() < limit;
                     if !fits {
                         super::nodes::UNIONS_PAST_HASH_MEM.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                     }
@@ -360,6 +358,7 @@ fn read(arms: &[Arc<Plan>], norms: &[Option<KeyNorm>], mut sorts: Sorts, ctx: &E
                             Some(_) => {}
                             None => {
                                 let g = firsts.len() as u32;
+                                held += group_bytes(&r, &sorts.order.types, ctx);
                                 groups.insert(key.into_owned(), g);
                                 firsts.push(r);
                                 numbers.push(arm, g);
@@ -384,29 +383,49 @@ fn read(arms: &[Arc<Plan>], norms: &[Option<KeyNorm>], mut sorts: Sorts, ctx: &E
     Ok(if numbered { Read::Groups(firsts) } else { Read::Sorted(sorts.finish(ctx)?) })
 }
 
+/// What a group's first row counts toward hash_mem in `read`: a hashed SetOp's entry for it,
+/// PostgreSQL's bytes (the entry and its minimal tuple, `pghash`'s `TUPLE_HASH_ENTRY`); a
+/// row that isn't of the form's types (`Slot::Rows`' case), a round figure a value.
+fn group_bytes(r: &Row, types: &[DataType], ctx: &ExecCtx) -> usize {
+    if r.len() != types.len() || types.contains(&DataType::Unknown) {
+        return 16 + 48 * r.len();
+    }
+    16 + super::workmem::maxalign(super::workmem::minimal_tuple_len(r, types, ctx)) as usize
+}
+
 /// The group numbers of the rows a UNION's hash phase read (`read`), an arm's in the order its
 /// rows came: as wide as the groups need, a byte while there are at most 256 of them, two up
 /// to 65,536, four past that (every arm's widened when a number no longer fits).
 struct Numbers {
     width: usize,
     arms: Vec<Vec<u8>>,
+    /// The bytes held, all arms'.
+    total: usize,
 }
 
 impl Numbers {
     fn new(arms: usize) -> Numbers {
-        Numbers { width: 1, arms: vec![Vec::new(); arms] }
+        Numbers { width: 1, arms: vec![Vec::new(); arms], total: 0 }
     }
 
     /// The bytes held.
     fn bytes(&self) -> usize {
-        self.arms.iter().map(Vec::len).sum()
+        self.total
     }
 
+    #[inline]
     fn push(&mut self, arm: usize, g: u32) {
         if self.width < 4 && g >> (8 * self.width) != 0 {
             self.widen(if g >> 16 != 0 { 4 } else { 2 });
         }
-        self.arms[arm].extend_from_slice(&g.to_le_bytes()[..self.width]);
+        let a = &mut self.arms[arm];
+        // (A store of a width known where it is made, not a copy of a length that isn't.)
+        match self.width {
+            1 => a.push(g as u8),
+            2 => a.extend_from_slice(&(g as u16).to_le_bytes()),
+            _ => a.extend_from_slice(&g.to_le_bytes()),
+        }
+        self.total += self.width;
     }
 
     #[cold]
@@ -421,11 +440,13 @@ impl Numbers {
             *a = wide;
         }
         self.width = width;
+        self.total = self.arms.iter().map(Vec::len).sum();
     }
 
     /// An arm's numbers, in order; none are left for it.
     fn take(&mut self, arm: usize) -> impl Iterator<Item = u32> + use<> {
         let (width, bytes) = (self.width, std::mem::take(&mut self.arms[arm]));
+        self.total -= bytes.len();
         (0..bytes.len() / width).map(move |i| {
             let mut g = [0u8; 4];
             g[..width].copy_from_slice(&bytes[i * width..(i + 1) * width]);
