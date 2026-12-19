@@ -6308,9 +6308,13 @@ impl Planner<'_, '_> {
 
     fn order_setop_arms(&self, so: &mut Plan) -> bool {
         use crate::sql::plan::SetOpKind;
-        let Plan::SetOp { kind, all: false, left, right, nondet, .. } = so else {
+        let Plan::SetOp { kind, all, left, right, nondet, .. } = so else {
             return false;
         };
+        // (A UNION ALL is an Append: no order of its own.)
+        if *kind == SetOpKind::Union && *all {
+            return false;
+        }
         let types = analyzejoins::col_types(left);
         if nondet.iter().any(Option::is_some) || types.is_empty() || !types.iter().all(setop_arm_plain) {
             return false;

@@ -96,10 +96,11 @@ pub fn plan_ordered_append(ctx: &ExecCtx, plan: &mut Plan) {
         Plan::Limit { input, .. } => take(input),
         other => other,
     };
+    // (INTERSECT ALL and EXCEPT ALL too; a UNION ALL is an Append, merged above.)
+    let grouped = |x: &Plan| matches!(x, Plan::SetOp { kind, all, .. } if !(*kind == crate::sql::plan::SetOpKind::Union && *all));
     let over_setop = match &*level {
-        Plan::SetOp { all: false, .. } => true,
-        Plan::Sort { input, .. } => matches!(&**input, Plan::SetOp { all: false, .. }),
-        _ => false,
+        Plan::Sort { input, .. } => grouped(input),
+        x => grouped(x),
     };
     if over_setop {
         planner.setop_arms_in_order(level);
