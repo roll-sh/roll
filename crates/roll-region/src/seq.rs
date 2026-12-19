@@ -18,9 +18,21 @@ use std::sync::Arc;
 
 /// The home's beacon `seq` now (a blocking database read).
 pub type BeaconSeq = Arc<dyn Fn() -> Result<u64, String> + Send + Sync>;
-/// A product's say on whether a request (its method and path) is a write whose answer carries the
-/// `seq` after it.
-pub type Writes = fn(&Method, &str) -> bool;
+
+/// What the home's successful answer to a request carries.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Stamp {
+    /// A write (or anything a read region reads back): the `seq` of the beacon's next beat after
+    /// it, so a replica that has that beat has the write.
+    Write,
+    /// A read: the `seq` the beacon is at.
+    Read,
+    /// Nothing, and its `X-Roll-Min-Seq` is ignored: a route nothing a read region serves rests on.
+    Skip,
+}
+
+/// The deployment's say on what a request's (its method and path) answer carries.
+pub type Stamps = fn(&Method, &str) -> Stamp;
 
 /// A `X-Roll-Min-Seq` that isn't one beacon `seq`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -48,14 +60,16 @@ pub(crate) fn bad_min_seq() -> Response {
     r
 }
 
-/// `router` as the home serves it with read regions: each successful write's (`writes`) answer
-/// carries the beacon `seq` of the next beat after it (read once it has answered, so committed),
-/// and each successful read's the `seq` the beacon is at, so a client that moves to a read region
-/// never reads older than the last beat before it; a malformed `X-Roll-Min-Seq` is a 400 here as
-/// in a read region. The home's own reads are always current, so a well-formed one is otherwise
-/// ignored here.
-pub fn stamp(router: Router, beacon: BeaconSeq, writes: Writes) -> Router {
-    router.layer(axum::middleware::from_fn_with_state(Stamp { beacon, writes, last: Default::default() }, stamped))
+/// `router` as the home serves it with read regions, as `stamps` says for each request: each
+/// successful write's answer carries the beacon `seq` of the next beat after it (read once it has
+/// answered, so committed), and each successful read's the `seq` the beacon is at, so a client
+/// that moves to a read region never reads older than the last beat before it; a malformed
+/// `X-Roll-Min-Seq` is a 400 here as in a read region. The home's own reads are always current, so
+/// a well-formed one is otherwise ignored here. One layer for every product: the beacon is one row
+/// of the system database, and a read region's replica replays all of it in commit order, so a
+/// grant, a session or a membership written before the beat is in any replica that has it.
+pub fn stamp(router: Router, beacon: BeaconSeq, stamps: Stamps) -> Router {
+    router.layer(axum::middleware::from_fn_with_state(Stamper { beacon, stamps, last: Default::default() }, stamped))
 }
 
 /// How long a read's answer may carry the beacon's `seq` as last read rather than read anew: a
@@ -64,14 +78,14 @@ pub fn stamp(router: Router, beacon: BeaconSeq, writes: Writes) -> Router {
 const READ_SEQ_FOR: std::time::Duration = std::time::Duration::from_millis(100);
 
 #[derive(Clone)]
-struct Stamp {
+struct Stamper {
     beacon: BeaconSeq,
-    writes: Writes,
+    stamps: Stamps,
     /// The beacon's `seq` as last read, and when that read started.
     last: Arc<std::sync::Mutex<Option<(std::time::Instant, u64)>>>,
 }
 
-impl Stamp {
+impl Stamper {
     /// The beacon's `seq`: read anew for a write, or a read past [`READ_SEQ_FOR`].
     async fn seq(&self, write: bool) -> Result<u64, String> {
         if !write
@@ -91,11 +105,15 @@ impl Stamp {
     }
 }
 
-async fn stamped(State(stamp): State<Stamp>, req: Request, next: Next) -> Response {
+async fn stamped(State(stamp): State<Stamper>, req: Request, next: Next) -> Response {
+    let write = match (stamp.stamps)(req.method(), req.uri().path()) {
+        Stamp::Skip => return next.run(req).await,
+        Stamp::Write => true,
+        Stamp::Read => false,
+    };
     if min_seq(req.headers()).is_err() {
         return bad_min_seq();
     }
-    let write = (stamp.writes)(req.method(), req.uri().path());
     let mut answer = next.run(req).await;
     if !answer.status().is_success() {
         return answer;

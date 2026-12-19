@@ -29,6 +29,8 @@ struct Reach {
     by_user: Mutex<BTreeMap<String, Orgs>>,
     owner_user: Mutex<BTreeMap<String, String>>,
     own_machines_only: AtomicBool,
+    /// roll's admins, by handle: their session is the operator's.
+    admins: Mutex<std::collections::BTreeSet<String>>,
 }
 
 impl OrgReach for Reach {
@@ -129,7 +131,8 @@ impl World {
             .header("content-type", "application/json")
             .body(axum::body::Body::from(body.map(|b| b.to_string()).unwrap_or_default()))
             .unwrap();
-        req.extensions_mut().insert(roll_auth::SignedIn { user: format!("usr_{user}"), handle: user.into(), admin: false, code_owner: Some(self.ids[user].clone()), fresh_until: 0, session: format!("ses_{user}") });
+        let admin = self.reach.admins.lock().unwrap().contains(user);
+        req.extensions_mut().insert(roll_auth::SignedIn { user: format!("usr_{user}"), handle: user.into(), admin, code_owner: Some(self.ids[user].clone()), fresh_until: 0, session: format!("ses_{user}") });
         if let Some((g, marks)) = grant {
             req.extensions_mut().insert(g);
             if let Some(m) = marks {
@@ -184,6 +187,12 @@ async fn a_bots_rights_are_the_least_of_its_own_and_its_askers() {
     let t = Some(token.as_str());
     let work = |repo: &str| format!("/v1/code/repos/{repo}/work");
     let new_work = || Some(json!({ "title": "found a flake" }));
+    // A picture only in the repo its turn works in (a stranger's store isn't its to fill).
+    for (repo, want) in [("acme/web", StatusCode::CREATED), ("acme/infra", StatusCode::FORBIDDEN)] {
+        let req = axum::http::Request::builder().method("POST").uri(format!("/v1/code/repos/{repo}/attachments")).header("authorization", format!("Bearer {token}"));
+        let res = w.a.send(req.body(axum::body::Body::from(b"GIF89a..".to_vec())).unwrap()).await;
+        assert_eq!(res.status(), want, "{repo}");
+    }
 
     // Its own access (write web, read infra) within Ana's (write both): write web, read infra.
     assert_eq!(w.a.req("POST", &work("acme/web"), new_work(), t).await.0, StatusCode::CREATED);
@@ -223,6 +232,88 @@ async fn a_bots_rights_are_the_least_of_its_own_and_its_askers() {
     assert_eq!((s, v["state"].as_str()), (StatusCode::OK, Some("paused")), "{v}");
     let (s, v) = w.as_person("ana", "POST", "/v1/code/agents/ana/bots/scribe/resume", None).await;
     assert_eq!((s, v["state"].as_str()), (StatusCode::OK, Some("active")), "{v}");
+}
+
+/// §4.1, a user's report ("my repo access list is still empty"): a bot works without a grant.
+/// Dee, roll's admin, makes a bot and sets nothing: in her chat its turn lists her repos and the
+/// org her person owns (as rolld gives an admin roll's own orgs, which her session reaches only
+/// as the operator) and pushes its own branch there. Narrowed to nothing it can't; Repository
+/// access offers what her person reaches (not just her own repos, as an admin's session saw it),
+/// and a repo her person can't reach is refused when it's granted, never saved for turns to drop.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_fresh_bot_works_in_its_persons_repos_without_a_grant() {
+    let mut w = world().await;
+    let dee = w.a.code.create_user_owner("dee", "Dee").unwrap().unwrap();
+    w.reach.owner_user.lock().unwrap().insert(dee.clone(), "usr_dee".into());
+    w.reach.admins.lock().unwrap().insert("dee".into());
+    let owns_acme = Orgs(Arc::new(BTreeMap::from([(w.acme.clone(), OrgAccess { repos: Some(RepoPermission::Admin), manages: true })])));
+    w.reach.by_user.lock().unwrap().insert("usr_dee".into(), owns_acme);
+    w.ids.insert("dee", dee);
+    let (s, v) = w.a.req("POST", "/v1/code/repos", Some(json!({ "owner": "dee", "name": "site", "visibility": "private" })), A).await;
+    assert_eq!(s, StatusCode::CREATED, "{v}");
+    let bot = "/v1/code/agents/dee/bots/rollie";
+    let (s, v) = w.as_person("dee", "POST", "/v1/code/agents/dee/bots", Some(json!({ "handle": "rollie", "home": { "kind": "sandbox" } }))).await;
+    assert_eq!((s, v["personal"].as_bool(), v["access_mode"].as_str()), (StatusCode::CREATED, Some(true), Some("full")), "{v}");
+    let turn = |key: &'static str| {
+        let w = &w;
+        async move {
+            let (s, v) = w.as_person("dee", "POST", &format!("{bot}/chat"), Some(json!({ "message": "do you have access to everything?", "key": key }))).await;
+            assert_eq!(s, StatusCode::CREATED, "{v}");
+            w.a.code.mint_turn_token(v["id"].as_str().unwrap(), i64::MAX).unwrap()
+        }
+    };
+    let token = turn("first").await;
+    let everything = json!([
+        { "repo": "acme/infra", "level": "write" }, { "repo": "dee/site", "level": "write" }, { "repo": "acme/web", "level": "write" },
+    ]);
+    assert_eq!(w.a.req("GET", &format!("{bot}/access"), None, Some(&token)).await.1, everything, "get_bot_access");
+    let url = w.a.serve().await;
+    let home = tempfile::tempdir().unwrap();
+    let push = |token: &str| {
+        let remote = format!("{}/git/acme/web.git", url.replace("http://", &format!("http://x:{token}@")));
+        let dir = home.path().join(&token[token.len() - 12..]);
+        if !common::git_raw(home.path(), home.path(), &["clone", "-q", &remote, dir.to_str().unwrap()]).status.success() {
+            return false;
+        }
+        common::write(&dir, "fix.txt", "fixed\n");
+        common::git(home.path(), &dir, &["add", "."]);
+        common::git(home.path(), &dir, &["commit", "-qm", "fix"]);
+        common::git_raw(home.path(), &dir, &["push", "-q", "origin", "HEAD:bot/rollie/fix"]).status.success()
+    };
+    assert!(push(&token), "a fresh bot pushes its own branch in its person's repo");
+
+    // Narrowed to nothing: the next turn lists nothing and can't push.
+    let (s, v) = w.as_person("dee", "PUT", &format!("{bot}/access"), Some(json!([]))).await;
+    assert_eq!((s, &v), (StatusCode::OK, &json!([])), "{v}");
+    let narrowed = turn("narrowed").await;
+    assert_eq!(w.a.req("GET", &format!("{bot}/access"), None, Some(&narrowed)).await.1, json!([]));
+    assert!(!push(&narrowed), "a narrowed bot can't push there");
+    // Narrowing offers what her person reaches, and refuses what it doesn't.
+    let (_, settings) = w.as_person("dee", "GET", &format!("{bot}/access?view=settings"), None).await;
+    let offered: Vec<&str> = settings["available"].as_array().unwrap().iter().filter_map(|r| r["repo"].as_str()).collect();
+    assert_eq!(offered, ["acme/infra", "dee/site", "acme/web"], "{settings}");
+    let (s, v) = w.as_person("dee", "PUT", &format!("{bot}/access"), Some(json!([{ "repo": "ana/notes", "level": "read" }]))).await;
+    assert_eq!((s, v["code"].as_str()), (StatusCode::FORBIDDEN, Some("beyond_your_rights")), "{v}");
+    assert!(v["error"].as_str().is_some_and(|e| e.contains("@dee has no access to ana/notes")), "{v}");
+    assert_eq!(w.a.req("GET", &format!("{bot}/access"), None, Some(&narrowed)).await.1, json!([]), "nothing saved");
+
+    // Bots from before take Full access once, unless someone narrowed them: an empty selection
+    // from before Full was the default (a `created` row with no mode) is never set; one chosen at
+    // creation, one with a repo and one a narrowed bot (rev) made stay as they are.
+    for (handle, access) in [("old", json!([])), ("chose", json!([])), ("picked", json!([{ "repo": "acme/web", "level": "read" }])), ("kid", json!([]))] {
+        let (s, v) = w.a.req("POST", "/v1/code/agents/acme/bots", Some(json!({ "handle": handle, "home": { "kind": "sandbox" }, "access": access })), A).await;
+        assert_eq!(s, StatusCode::CREATED, "{v}");
+    }
+    let sql = w.a.code.db.sql();
+    let id = |h: &str| sql.query_row("SELECT id FROM bots WHERE handle = ?", [h], |r| r.get::<_, String>(0)).unwrap();
+    for h in ["old", "kid"] {
+        sql.execute("UPDATE bot_audit SET detail = ? WHERE bot_id = ? AND action = 'created'", code_sql::params![json!({ "handle": h, "repos": 0 }).to_string(), id(h)]).unwrap();
+    }
+    sql.execute("UPDATE bots SET created_by = ? WHERE handle = 'kid'", [id("rev")]).unwrap();
+    sql.execute("DELETE FROM code_migrations WHERE name = 'bots_full_access_by_default'", ()).unwrap();
+    let reopened = common::open_in(w.a.dir.path(), |c| c.admin_token = A.map(str::to_string));
+    let full = |h: &str| reopened.db.sql().query_row("SELECT full_access FROM bots WHERE handle = ?", [h], |r| r.get::<_, i64>(0)).unwrap();
+    assert_eq!(["old", "chose", "picked", "kid"].map(full), [1, 0, 0, 0], "only the bot nobody narrowed");
 }
 
 /// Full access tracks membership, repo creation and the org's opt-out even for existing tokens.
@@ -1025,6 +1116,53 @@ async fn a_report_ends_the_turn_while_its_run_goes_on() {
     assert_eq!(said[2].0, "thanks!", "{v}");
     assert!(v["as_of"].as_i64().is_some() && v["summary"]["as_of"].as_i64().is_some(), "{v}");
     assert!(v["as_of"].as_i64() >= before["as_of"].as_i64(), "a later read is newer: {v}");
+}
+
+/// §10.2: a chat shows its bot working, as T3 Code's does: while the turn runs, the person's own
+/// stream carries the chat again as the bot thinks, says and does things (its work log's steps
+/// and notes) and as its words grow, not only at the turn's end.
+#[tokio::test]
+async fn a_chats_work_and_words_stream_before_its_turn_ends() {
+    let w = world().await;
+    w.a.code.automations.set_tick(std::time::Duration::from_millis(50));
+    let url = w.a.serve().await;
+    let home = Home::start(&w, &url).await;
+    let (_, turn) = w.say("ana", "do you see my sandboxes?", "l1").await;
+    home.nth("bot.start", 1).await;
+    w.turn_until("ana", &turn, "running", |t| t["state"] == "running").await;
+    let req = axum::http::Request::get("/v1/code/agents/ana/events").header("authorization", "Bearer root").body(axum::body::Body::empty()).unwrap();
+    let mut stream = w.a.send(req).await.into_body().into_data_stream();
+    // The chat as the stream last carried it, once `f` holds of it.
+    let mut buf = String::new();
+    let mut until = async |what: &str, f: &dyn Fn(&Value) -> bool| -> Value {
+        tokio::time::timeout(PATIENCE, async {
+            loop {
+                while let Some(end) = buf.find("\n\n") {
+                    let frame: String = buf.drain(..end + 2).collect();
+                    let Some(data) = frame.lines().find_map(|l| l.strip_prefix("data: ")) else { continue };
+                    let ev: Value = serde_json::from_str(data).unwrap_or_default();
+                    if ev["type"] == "bot_session" && f(&ev["session"]) {
+                        return ev["session"].clone();
+                    }
+                }
+                buf.push_str(&String::from_utf8_lossy(&stream.next().await.expect("the stream ended").unwrap()));
+            }
+        })
+        .await
+        .unwrap_or_else(|_| panic!("the chat's stream never carried {what}"))
+    };
+    let thread = "thr_bot1";
+    home.node(thread, 1, 1, json!({ "type": "reasoning", "text": "**Listing the sandboxes**\n\nThe person wants to know what I can reach." }));
+    home.node(thread, 1, 2, json!({ "type": "message", "text": "Let me look." }));
+    home.node(thread, 1, 3, json!({ "type": "tool", "name": "mcp__roll__list_repos", "kind": "mcp", "title": "roll: list_repos", "input": { "owner": "acme", "repo": "web" } }));
+    home.node(thread, 1, 4, json!({ "type": "message", "text": "Both are" }));
+    let v = until("its work log and words", &|v| v["turns"][0]["reply"] == "Both are" && v["logs"][0]["steps"].as_array().is_some_and(|s| s.len() == 3)).await;
+    let steps: Vec<(&str, &str)> = v["logs"][0]["steps"].as_array().unwrap().iter().map(|s| (s["kind"].as_str().unwrap(), s["arg"].as_str().unwrap())).collect();
+    assert_eq!(steps, [("think", "Listing the sandboxes"), ("said", "Let me look."), ("roll", "list_repos in acme/web")], "{v}");
+    assert_eq!((v["turns"][0]["state"].as_str(), v["live"]["step"]["kind"].as_str()), (Some("running"), Some("roll")), "a note is never the live step: {v}");
+    // Its words as they grow (the home re-sends a streaming message every 500 ms).
+    home.node(thread, 1, 4, json!({ "type": "message", "text": "Both are running at standard size." }));
+    until("its words growing", &|v| v["turns"][0]["reply"] == "Both are running at standard size." && v["turns"][0]["state"] == "running").await;
 }
 
 /// §2.1, §10.6: two people's chats with one bot are two, each its own person's: neither reads the
@@ -3465,10 +3603,16 @@ async fn a_bot_changes_bots_within_its_persons_rights() {
     }
     let (_, access) = w.a.req("GET", "/v1/code/agents/acme/bots/ivy/access", None, A).await;
     assert_eq!(access, json!([{ "repo": "acme/infra", "level": "read" }, { "repo": "acme/web", "level": "write" }]), "rev's own, within Ana's");
+    // With Full access, rev makes bots with Full access (§4.1): new repos need no second grant.
+    assert!(w.a.req("PUT", "/v1/code/agents/acme/bots/rev/access", Some(json!({ "mode": "full" })), A).await.0.is_success());
+    let (s, v) = w.a.req("POST", "/v1/code/agents/acme/bots", Some(json!({ "handle": "kit" })), tk).await;
+    assert_eq!((s, v["access_mode"].as_str()), (StatusCode::CREATED, Some("full")), "{v}");
+    let narrowed = json!([{ "repo": "acme/web", "level": "write" }, { "repo": "acme/infra", "level": "read" }]);
+    assert!(w.a.req("PUT", "/v1/code/agents/acme/bots/rev/access", Some(narrowed), A).await.0.is_success());
     // Receipts on the turn; Ana undoes making jay (it never worked) and the new look.
-    let v = w.chat_with_until("ana", "rev", "three receipts", |v| v["turns"][0]["actions"].as_array().is_some_and(|a| a.len() == 3)).await;
+    let v = w.chat_with_until("ana", "rev", "four receipts", |v| v["turns"][0]["actions"].as_array().is_some_and(|a| a.len() == 4)).await;
     let acts = v["turns"][0]["actions"].as_array().unwrap().clone();
-    assert_eq!(acts.iter().map(|a| (a["kind"].as_str().unwrap(), a["text"].as_str().unwrap())).collect::<Vec<_>>(), [("self.updated", "Changed its own look"), ("bot.created", "Made @ivy"), ("bot.created", "Made @jay")]);
+    assert_eq!(acts.iter().map(|a| (a["kind"].as_str().unwrap(), a["text"].as_str().unwrap())).collect::<Vec<_>>(), [("self.updated", "Changed its own look"), ("bot.created", "Made @ivy"), ("bot.created", "Made @jay"), ("bot.created", "Made @kit")]);
     assert_eq!(v["turns"][0]["id"].as_str(), Some(turn.as_str()));
     let undo = |a: &Value| format!("/v1/code/agents/acme/bots/rev/actions/{}/undo", a["id"].as_str().unwrap());
     assert_eq!(w.a.req("POST", &undo(&acts[2]), None, tk).await.0, StatusCode::FORBIDDEN, "a bot undoes nothing");
@@ -4586,10 +4730,69 @@ async fn a_persons_profile_is_theirs_alone() {
     w.reach.by_user.lock().unwrap().remove("usr_ana");
     let (_, mine) = w.as_person("ana", "GET", "/v1/code/me/profile", None).await;
     assert_eq!(mine["notes"][0]["text"].as_str(), Some("keep me"));
-    // And it's hers to forget.
-    let path = format!("/v1/code/me/profile/{}", mine["notes"][0]["id"].as_str().unwrap());
-    assert_eq!(w.as_person("ana", "DELETE", &path, None).await.0, StatusCode::NO_CONTENT);
+    // And it's hers to forget, from any credential of hers; kept a week, back in her session.
+    let id = mine["notes"][0]["id"].as_str().unwrap();
+    let path = format!("/v1/code/me/profile/{id}");
+    let (s, _) = w.request_as("ana", "DELETE", &path, None, Some((grant.clone(), None))).await;
+    assert_eq!(s, StatusCode::NO_CONTENT, "a token of hers forgets");
     assert_eq!(w.as_person("ana", "DELETE", &path, None).await.0, StatusCode::NOT_FOUND);
+    let (_, mine) = w.as_person("ana", "GET", "/v1/code/me/profile", None).await;
+    assert_eq!((mine["notes"].clone(), mine["forgotten"][0]["id"].as_str(), mine["forgotten"][0]["forgotten_at"].is_i64()), (json!([]), Some(id), true), "{mine}");
+    let restore = format!("{path}/restore");
+    let (s, e) = w.request_as("ana", "POST", &restore, None, Some((grant.clone(), None))).await;
+    assert_eq!((s, e["code"].as_str()), (StatusCode::FORBIDDEN, Some("needs_session")), "{e}");
+    let (s, back) = w.as_person("ana", "POST", &restore, None).await;
+    assert_eq!((s, back["text"].as_str()), (StatusCode::OK, Some("keep me")), "{back}");
+    let (_, mine) = w.as_person("ana", "GET", "/v1/code/me/profile", None).await;
+    assert_eq!((mine["notes"][0]["id"].as_str(), mine["forgotten"].clone()), (Some(id), json!([])), "{mine}");
+    // Past the week it's gone for good.
+    w.as_person("ana", "DELETE", &path, None).await;
+    w.a.code.db.sql().execute("UPDATE person_profile SET forgotten_at = forgotten_at - 8 * 86400 WHERE id = ?", [id]).unwrap();
+    assert_eq!(w.as_person("ana", "POST", &restore, None).await.0, StatusCode::NOT_FOUND);
+    assert_eq!(w.as_person("ana", "GET", "/v1/code/me/profile", None).await.1["forgotten"], json!([]));
+}
+
+/// §7.9: what a turn read that isn't public (its token's live `private` mark) is said on the card,
+/// since a profile leaves an org with its person; an org's bot keeps no note then (`org_private`).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_turn_that_read_private_code_says_so_and_an_orgs_bot_keeps_no_note() {
+    let w = world().await;
+    w.a.code.automations.set_tick(std::time::Duration::from_millis(50));
+    let url = w.a.serve().await;
+    let home = Home::start(&w, &url).await;
+    w.say("ana", "how do we release?", "r1").await;
+    let (_, token) = turn_of(&home, "rev", 1).await;
+    let save = |token: String, bot: &'static str, kind: &'static str| {
+        let w = &w;
+        async move {
+            let owner = if bot == "rev" { "acme" } else { "ana" };
+            w.a.req("POST", &format!("/v1/code/agents/{owner}/bots/{bot}/profile"), Some(json!({ "kind": kind, "text": "Releases go out on Fridays." })), Some(token.as_str())).await
+        }
+    };
+    // Reading her own profile marks the token, but it's hers: a note still goes to her card.
+    turn_tool(&w.a, &token, "read_my_profile", json!({ "owner": "acme", "bot": "rev" })).await;
+    let (s, v) = save(token.clone(), "rev", "note").await;
+    assert!(s == StatusCode::CREATED && !v["approval"]["body"].as_str().unwrap_or_default().contains("private data"), "{v}");
+    let (failed, read) = turn_tool(&w.a, &token, "read_file", json!({ "repo": "acme/web", "path": "README.md" })).await;
+    assert!(!failed, "{read}");
+    turn_tool(&w.a, &token, "read_my_profile", json!({ "owner": "acme", "bot": "rev" })).await;
+    let (s, e) = save(token.clone(), "rev", "note").await;
+    assert_eq!((s, e["code"].as_str()), (StatusCode::FORBIDDEN, Some("org_private")), "reading her profile after doesn't hide it: {e}");
+    assert!(e["error"].as_str().unwrap_or_default().contains("read acme's private data in the last hour (read_file)"), "{e}");
+    let (s, v) = save(token, "rev", "preference").await;
+    let body = v["approval"]["body"].as_str().unwrap_or_default();
+    assert_eq!(s, StatusCode::CREATED, "{v}");
+    assert!(body.contains("read acme's private data (read_file): it leaves acme with you if you keep it"), "{body}");
+    // Her own bot, which reaches acme's repos through her: a card that says so.
+    let ana = w.helper(&url).await;
+    w.as_person("ana", "POST", "/v1/code/agents/ana/bots/helper/chat", Some(json!({ "message": "how do we release?", "key": "h1" }))).await;
+    let (_, token) = turn_of(&ana, "helper", 1).await;
+    let (failed, read) = turn_tool(&w.a, &token, "read_file", json!({ "repo": "acme/web", "path": "README.md" })).await;
+    assert!(!failed, "{read}");
+    let (s, v) = save(token, "helper", "note").await;
+    let body = v["approval"]["body"].as_str().unwrap_or_default();
+    assert_eq!(s, StatusCode::CREATED, "{v}");
+    assert!(body.contains("read private data in the last hour (read_file): if that was an org's, it leaves the org with you"), "{body}");
 }
 
 /// §7.9, §4.5: a turn that read outside text since it started (an outsider's issue, through roll's
@@ -4624,8 +4827,8 @@ async fn a_turn_that_read_outside_text_asks_before_anything_of_its_persons() {
     assert!(!w.repo_exists("acme/yarn-setup"));
 }
 
-/// §7.9: a person's preferences reach only their own chats with bots: their own bot's always, an
-/// org's while they let it (`other_bots`); never a mention (its run is mirrored where others read)
+/// §7.9: a person's preferences and notes reach only their own chats with bots: their own bot's
+/// always, an org's while they let it (`other_bots`); preferences never a mention (its run is mirrored where others read)
 /// and never anyone else's turn. They come after the repo's files, last.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn preferences_reach_their_persons_chats_and_nobody_elses() {
@@ -4636,8 +4839,15 @@ async fn preferences_reach_their_persons_chats_and_nobody_elses() {
     w.set("bo", RepoPermission::Write);
     let (s, v) = w.as_person("ana", "POST", "/v1/code/me/profile", Some(json!({ "kind": "preference", "text": "Use pnpm, never npm." }))).await;
     assert_eq!(s, StatusCode::CREATED, "{v}");
+    w.as_person("ana", "POST", "/v1/code/me/profile", Some(json!({ "kind": "note", "text": "Standup is at ten." }))).await;
+    let read = |owner: &'static str, bot: &'static str, token: String| {
+        let w = &w;
+        async move { turn_tool(&w.a, &token, "read_my_profile", json!({ "owner": owner, "bot": bot })).await.1 }
+    };
     let (chat, _) = w.say("ana", "add the lint step", "a1").await;
     let (prompt, token) = turn_of(&home, "rev", 1).await;
+    let r = read("acme", "rev", token.clone()).await;
+    assert_eq!((r["notes"][0]["text"].as_str(), r["notes_off"].as_bool()), (Some("Standup is at ten."), Some(false)), "{r}");
     let at = prompt.find("## @ana's preferences").unwrap_or_else(|| panic!("{prompt}"));
     assert!(prompt.contains("Use pnpm, never npm.") && at > prompt.find("## AGENTS.md").unwrap_or(0) && at > prompt.find("## Your instructions").unwrap(), "last: {prompt}");
     w.end_turn(&home, &chat, &token, "thr_bot1").await;
@@ -4653,11 +4863,14 @@ async fn preferences_reach_their_persons_chats_and_nobody_elses() {
     assert_eq!((s, v["other_bots"].as_bool()), (StatusCode::OK, Some(false)), "{v}");
     let ana = w.helper(&url).await;
     w.as_person("ana", "POST", "/v1/code/agents/ana/bots/helper/chat", Some(json!({ "message": "which package manager?", "key": "h1" }))).await;
-    let (prompt, _) = turn_of(&ana, "helper", 1).await;
+    let (prompt, token) = turn_of(&ana, "helper", 1).await;
     assert!(prompt.contains("Use pnpm, never npm."), "her own bot: {prompt}");
+    assert_eq!(read("ana", "helper", token).await["notes"][0]["text"].as_str(), Some("Standup is at ten."), "her own bot reads her notes");
     w.say("ana", "and the format step", "a2").await;
-    let (prompt, _) = turn_of(&home, "rev", 4).await;
+    let (prompt, token) = turn_of(&home, "rev", 4).await;
     assert!(!prompt.contains("never npm"), "other_bots off: {prompt}");
+    let r = read("acme", "rev", token).await;
+    assert_eq!((r["notes"].clone(), r["notes_off"].as_bool(), r["preferences_off"].as_bool()), (json!([]), Some(true), Some(true)), "notes follow other_bots: {r}");
 }
 
 /// §7.9: the person's profile goes live only to them in their own session: their own bot's turn
@@ -4836,5 +5049,18 @@ async fn watching_a_repo_reaches_the_inbox() {
     assert!(w.as_person("bo", "GET", "/v1/code/inbox", None).await.1.as_array().unwrap().is_empty());
     w.as_person("ana", "POST", &format!("/v1/code/changes/{cid}/comments"), Some(json!({ "body": "@bo look" }))).await;
     assert_eq!(w.as_person("bo", "GET", "/v1/code/inbox", None).await.1[0]["reason"], "mention");
+    // Given the pull request while ignoring the repo: it's asked of bo by name, so it reaches him,
+    // and a watcher's news or a reply doesn't turn the unread row into a weaker one.
+    let (s, v) = w.as_person("ana", "PATCH", &format!("/v1/code/changes/{cid}"), Some(json!({ "assignee": "bo" }))).await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    assert_eq!(w.as_person("bo", "GET", "/v1/code/inbox", None).await.1[0]["reason"], "assigned");
+    w.as_person("bo", "PUT", at, Some(json!({ "level": "all" }))).await;
+    w.as_person("ana", "POST", &format!("/v1/code/changes/{cid}/comments"), Some(json!({ "body": "still there?" }))).await;
+    let rows = w.as_person("bo", "GET", "/v1/code/inbox", None).await.1;
+    assert_eq!(rows[0]["reason"], "assigned", "{rows}");
+    // Its assignee is in its conversation, watching or not.
     assert_eq!(w.as_person("bo", "DELETE", at, None).await.1, json!({ "level": "participating" }));
+    w.as_person("bo", "POST", "/v1/code/inbox/done", Some(json!({ "ids": [rows[0]["id"].clone()] }))).await;
+    w.as_person("ana", "POST", &format!("/v1/code/changes/{cid}/comments"), Some(json!({ "body": "a reply" }))).await;
+    assert_eq!(w.as_person("bo", "GET", "/v1/code/inbox", None).await.1[0]["reason"], "reply");
 }

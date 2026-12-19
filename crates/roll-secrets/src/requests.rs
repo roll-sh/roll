@@ -800,6 +800,27 @@ impl Secrets {
                 },
             })
             .collect();
+        // A reference it adds into an environment that asks for approved reveals is lasting
+        // access, made as its author's when it's applied, under their lasting approval for
+        // exactly it (spent then, in the apply's write): asked now, unspent, so they learn before
+        // anyone reviews it.
+        if let Some(g) = caller.reveal_gate() {
+            let written: Vec<(&str, &str, Vec<crate::refs::Ref>)> = items
+                .iter()
+                .filter_map(|i| match &i.action {
+                    ItemAction::Set { value: Some(v), .. } => Some((i.path.as_str(), i.key.as_str(), crate::refs::refs(v.expose()))),
+                    _ => None,
+                })
+                .filter(|(.., r)| r.iter().any(|r| r.env.is_some()))
+                .collect();
+            if !written.is_empty() {
+                let slots: Vec<crate::gated_links::Slot<'_>> = written.iter().map(|(path, key, refs)| crate::gated_links::Slot { path, key, refs: Some(refs.clone()) }).collect();
+                let added = self.db.read(|c| crate::gated_links::added(c, &envs::by_slug(c, project, slug)?, &slots))?;
+                for l in &added {
+                    g.lasting_asked(caller, project, l)?;
+                }
+            }
+        }
         let now = self.db.now_ms()?;
         let author = self.approver_of(caller);
         self.db.write(|c| {
@@ -1034,6 +1055,10 @@ impl Secrets {
         // Not with bypass: that's the applier's own admin.
         let admins = if bypass { BTreeMap::new() } else { self.approving_admins(project, slug, &from_json::<Vec<Review>>(&r.reviews), &items) };
         let prepared = self.prepare(project, slug, &items, caller)?;
+        // A link into an environment that asks for approved reveals it adds is its author's: made
+        // under their lasting approval for exactly it, never the applier's (who may wait on no one).
+        let author_gate = self.author_gate(&r);
+        let author = crate::gated_links::Maker { by: &r.by, gate: author_gate.as_deref(), present: false };
         let now = self.db.now_ms()?;
         // One transaction: the request is still in the state it was read in, no key it touches
         // changed since it was opened, the change, and the request marked applied.
@@ -1059,7 +1084,7 @@ impl Secrets {
                     return Err(Error::Conflict("stale", format!("{} changed after {id} was opened: open a new request", i.key)));
                 }
             }
-            let (change, diffs) = crate::write::apply_approved(c, &dek, self.keys()?, &env, &prepared.items, crate::write::Via::Request, &message, caller, now, &admins)?;
+            let (change, diffs) = crate::write::apply_approved(c, &dek, self.keys()?, &env, &prepared.items, crate::write::Via::Request, &message, caller, now, &admins, Some(&author))?;
             let seq = (!diffs.is_empty()).then_some(change.seq);
             c.execute("UPDATE requests SET state = 'applied', applied_seq = ? WHERE id = ? AND state = ?", params![seq, id, r.state])?;
             drop_values(c, id)?;
@@ -1538,6 +1563,15 @@ impl Secrets {
             return false;
         }
         self.maker_reaches(by, &[(Action::Admin, *at)]).unwrap_or(false)
+    }
+
+    /// The reveal gate of `r`'s author, as it was when they opened it: a person's session (`by`
+    /// the person) or a person's own token (`by` the token), whose lasting approvals count only
+    /// from that credential. `None` for an author whose reveals wait on no one (the operator, a
+    /// token with no person, a workload identity's login).
+    fn author_gate(&self, r: &RequestRow) -> Option<std::sync::Arc<crate::reveal_requests::RevealGate>> {
+        let person = r.person.clone().unwrap_or_else(|| self.approver(&r.by));
+        (crate::access::is_person(&person) && (r.by == person || r.by.starts_with("token:"))).then(|| self.reveal_gate(&person, &r.by))
     }
 
     /// Who `caller` counts as on a change request, as its author or a reviewer: who made it

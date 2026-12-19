@@ -165,6 +165,17 @@ impl FieldFilter {
         self.searchable(path) && self.searchable(&format!("{path}._value"))
     }
 
+    /// Whether some path under `root` may be hidden from the reader or masked for it: an
+    /// exclusion or a mask that could name a path there, or a set of entries none of which
+    /// shows everything there. Asked of a `flattened` or `flat_object` field, whose root holds
+    /// every key's values: a reader a key is hidden from doesn't read the root
+    /// ([`crate::engine::fields::FieldTable::restricted`]). In doubt, yes.
+    pub fn hides_under(&self, root: &str) -> bool {
+        let probe = format!("{root}.");
+        self.masks.iter().flatten().any(|r| prefix_may_match(super::opensearch::mask_field(r), &probe, privileges::Raw::Whole))
+            || !self.sets.iter().all(|set| set.iter().any(|e| e.shows_field(root) && !e.except.iter().any(|p| prefix_may_match(p, &probe, e.raw))))
+    }
+
     /// Whether some field under the object at `path` may be visible.
     fn may_allow_under(&self, path: &str) -> bool {
         let probe = format!("{path}.");

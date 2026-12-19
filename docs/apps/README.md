@@ -2329,8 +2329,10 @@ step-up environment; `api::need_fresh_on`):
   give one variable are refused, the second a 409 naming both, rather than the later by `kind,
   ref` winning at a deploy. Review 34 found the copy keyed on the path: an environment without
   data of its own copies into the linked database itself, which is production's, so its copy and
-  cutover ask the same whenever the service has a production (`Apps::copy_targets_production`;
-  one with data of its own copies into its branch and asks nothing more), and a `from_secret_ref`
+  cutover ask the same whenever the service links data (`Apps::copy_targets_production`, which is
+  `Store::env_protected`, members' rule too: another service's production may use that database,
+  so deleting this one's production changes nothing; one with data of its own copies into its
+  branch and asks nothing more), and a `from_secret_ref`
   is checked trimmed, as the copy reads it. What production runs without them is the service's settings as
   someone who could read its values left them, at the head of its branch, or its own image: a
   plain redeploy, or the deploy a landing makes, asks nothing more.
@@ -7737,20 +7739,28 @@ proxy` reaches its management UI.
 - **The table browser.** A table opens on its first 100 rows. A click on a column's header sorts by
   it (ascending, descending, off; with Shift, a second and third column after it), the bar above
   the grid adds filters (every one must match), and the pager moves 100 rows at a time ("rows
-  101–200 of ~12,400", the table's estimate from `…/tables` while nothing filters it). It knows the
+  101–200 of ~12,400", the table's estimate from `…/tables` while nothing filters it; MySQL's read
+  with `information_schema_stats_expiry = 0`, since MySQL otherwise keeps a table's count for a
+  day, review 34, finding 3). It knows the
   table, as Supabase's table editor does: each header shows its column's type under its name (a key
   beside a primary key's), from the columns read's `fields` (MySQL's `column_type`, Postgres'
   `format_type`, the BSON types a collection's first 100 documents hold there). A filter offers what
   its column's type takes: a date or timestamp `before` and `after` (a date input; the server reads
   the date's digits and writes the literal itself, `DATE'…'`/`TIMESTAMP'…'` on MySQL, an untyped
-  constant on Postgres, a BSON date in UTC on MongoDB, and refuses anything else with a 400), a
-  boolean `is true` and `is false`, JSON `has key` (Postgres' `?` on the column as `jsonb`, MySQL's
-  `JSON_CONTAINS_PATH` with the key a JSON string in the path, MongoDB's `$exists`; a key with a
-  `.` or a leading `$` is a 400 there) and contains, text `=`, `≠` and contains, a number `=`, `≠`,
+  constant on Postgres, a BSON date in UTC on MongoDB, and refuses anything else, a day its month
+  hasn't too, with a 400), a boolean `is true` and `is false`, JSON `has key` (a key at the top of
+  a JSON object: Postgres' `?` on the column as `jsonb` when it's an object, MySQL's
+  `JSON_CONTAINS_PATH` with the key a JSON string in the path, MongoDB's `$exists` on
+  `<field>.<key>`, where a key with a `.` or a leading `$` is a 400; an array, a string or a number
+  has no key, except on MongoDB, whose path steps into arrays: an array matches when one of its
+  objects has the key, or for a key of digits when it has that element) and contains, text `=`, `≠` and contains, a number `=`, `≠`,
   `<` and `>`, and a nullable one is null and is not null (a column whose type isn't known, every
   one but the typed ones). A foreign key's cell is a link (`pg_constraint`, `KEY_COLUMN_USAGE`; one
   column of a composite key filters on that column alone) that opens the table it references
-  filtered to that value (`=` on the referenced column), through the same address. The address keeps the table, its sort,
+  filtered to that value (`=` on the referenced column), through the same address; plain text
+  ("in <schema>.<table>, which this view can't open") when that table isn't in the tables list,
+  which holds only those the reader may read (MySQL's `information_schema`; a linked Postgres'
+  `has_table_privilege` and its schema's `USAGE`), unless the list was cut. The address keeps the table, its sort,
   filters and page (`?tab=data&table=…&db=…&sort=…&where=…&page=…`, `pg=<ref>` for a linked
   Postgres), so a view can be sent; Download (CSV or JSON) downloads the view from its first row.
   Pages hold still (review 33, finding 7): every read ends its order with the table's primary
@@ -8913,12 +8923,10 @@ checked untrimmed, a site's functions service that couldn't be replaced once del
 one-name check outside its write; all were fixed ("Permissions and MCP", "Functions in a static
 site"), and it put items 1–3 first.
 
-1. **The table browser's numbers and links are right** (review 34, finding 3 and nits 3–6, on #2962's browser). MySQL's row estimate read fresh (`information_schema_stats_expiry = 0` in the `MYSQL` client line's session; it's up to a day old otherwise, so "of ~100" shows on a table of thousands), `has_key` meaning one thing on every source (Postgres' `?` also matches a string in a top-level array, MongoDB's key `0` an array's first element; MySQL's neither), a foreign key's link only where the reader can open the table (`has_table_privilege` in the columns read; a plain cell otherwise), `moment()` refusing a day its month doesn't have (`2024-02-31` is the database's 400 today), and a `citext` column compared with its own `=` (or this item's wording dropped). *Why:* the first page a user opens, and "of ~100" on a big table is the first thing they'd doubt.
+1. **A `citext` column compares as `citext`** in the table browser (review 34, the last of its finding 3 and nits; the rest landed with the browser's fresh MySQL estimate, real dates, `has_key` per source and FK links it can open). Today a filter on a `citext` column compares with `pg_catalog.=` on text, so it's case-sensitive where the column isn't: compare with the column's own `=` (its type from `fields`), or say so in the filter. *Why:* an email column in `citext` is common, and a lookup that misses by case reads as a missing row.
 2. **Staging gets its own data by default** (Railway's environments, Render's and Northflank's add-ons per environment, Supabase's branches). A new environment other than production and previews, of a service that links data, gets `data: "branch"` unless an admin chooses `none` (said in the dashboard). *Why:* today staging runs on production's database, so a staging migration that drops a column drops production's (review 34, product gap 1); it also takes the shared-database risk out of every door, not only the copy.
 3. **Tidy.**
    - *With roll MCP's owner:* whether an environment's public HTML (`snippets`, `pages`, `maintenance` in `PUT …/environments/{env}`) counts as text that lands outside, as the status page does, by body field like `admin_if_field`, or why it doesn't in docs/mcp.md (review 33, finding 8), and `Store::deploys_publicly(repo)` (a production that follows the repo with no access restriction) for its `public-repo` resolver (docs/mcp-next.md item 7; review 34, finding 5). The drain's `POST` is marked now, as its `PATCH` was.
-   - *With roll access's owner:* `AgentCall` sent on every forward of an MCP call (`McpCall`), a session's and a quiet probe's too, so a fleet's owner never spends a person's approval for one (review 34, nit 2).
-   - *With #2967:* one predicate for "this environment's data is production's": `Apps::copy_targets_production` (the copy's gate) and #2967's `env_protected` (members' rules) call one another.
    - *With roll previews' owner:* one `no_forwarding()` for both. roll previews' (`runtime::no_forwarding`) and roll apps' (`runtime::docker::no_forwarding`, which asks the Docker daemon since review 32) are two copies of one rule: share it through a crate both use, and pass `--ipv6=false` on apps' networks too.
    - Review 31's loose ends. A saved Postgres query of two statements, saved before roll Postgres' `read_only` took one statement a call, fails on every read: mark its links stopped with a third reason (`query`), or say so once in the Data tab. Resolve a production deploy's revision once and deploy the sha `is_branch_head` saw. Name builders and their networks per home, so two rollds on one host with one project never share one. Refuse making a current mirror or split target ephemeral, or check the target at proxy time. `data.link_stopped`'s `maker` says a display name or "a token", never the kept form.
 4. *Decided 2026-12-08 (reversible); phase 3 waits on the user: where roll's compute images are published. Roll apps' thread builds the pooled URL ([docs/postgres/pooled-url.md](../postgres/pooled-url.md), "Decided").* **A pooled `DATABASE_URL`** (Neon's pooler, Supabase's Supavisor, Heroku's Connection Pooling, Render's pooling since 2026-06, Railway's one-click PgBouncer).

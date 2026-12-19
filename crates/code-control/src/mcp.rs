@@ -642,6 +642,9 @@ pub const ROUTES: &[(&str, &str, &str)] = &[
     ("create_release", "POST", "/v1/code/repos/{owner}/{repo}/releases"),
     ("update_release", "PATCH", "/v1/code/repos/{owner}/{repo}/releases/{id}"),
     ("generate_release_notes", "POST", "/v1/code/repos/{owner}/{repo}/releases/notes"),
+    ("list_milestones", "GET", "/v1/code/repos/{owner}/{repo}/milestones"),
+    ("create_milestone", "POST", "/v1/code/repos/{owner}/{repo}/milestones"),
+    ("update_milestone", "PATCH", "/v1/code/repos/{owner}/{repo}/milestones/{number}"),
     ("create_repo", "POST", "/v1/code/repos"),
     ("request_ai_review", "POST", "/v1/code/changes/{id}/ai-review"),
     ("get_change", "GET", "/v1/code/changes/{id}/review-requests"),
@@ -884,8 +887,8 @@ fn every_tool() -> Vec<Value> {
         tool(
             "update_change",
             "Update a change",
-            "Change a change's title, description, labels, work item or assignee, or mark a draft ready for review (ready: true). Only what's given changes. Taking a change out of the queue is dequeue_change's.",
-            json!({ "change": change.clone(), "title": s("New title"), "body": s("New description (markdown)"), "ready": boolean("true: a draft becomes ready for review"), "labels": json!({ "type": "array", "items": { "type": "string" }, "description": "The labels it should have (replaces them; at most 20, 50 characters each)" }), "work_item": s("The work item it does: \"wi_…\" or \"owner/repo#N\" of the change's repo"), "assignee": json!({ "type": ["string", "null"], "description": "The person who answers for it (their name, someone who reads the repo), or null for nobody" }) }),
+            "Change a change's title, description, labels, work item, assignee or milestone, or mark a draft ready for review (ready: true). Only what's given changes. Taking a change out of the queue is dequeue_change's.",
+            json!({ "change": change.clone(), "title": s("New title"), "body": s("New description (markdown)"), "ready": boolean("true: a draft becomes ready for review"), "labels": json!({ "type": "array", "items": { "type": "string" }, "description": "The labels it should have (replaces them; at most 20, 50 characters each)" }), "work_item": s("The work item it does: \"wi_…\" or \"owner/repo#N\" of the change's repo"), "assignee": json!({ "type": ["string", "null"], "description": "The person who answers for it (their name, someone who reads the repo), or null for nobody" }), "milestone": json!({ "type": ["integer", "null"], "description": "The milestone it's in (its number, from list_milestones), or null for none" }) }),
             &["change"],
             false,
         ),
@@ -909,7 +912,7 @@ fn every_tool() -> Vec<Value> {
             "list_changes",
             "List pull requests (changes)",
             "A repository's pull requests (changes), newest first, 200 at most: page on with `before` (the last one's number).",
-            json!({ "repo": repo, "state": s("One state or several, comma-separated: open, queued, landed, conflict, closed (open,queued,conflict: in flight)"), "before": int("Only changes numbered below this: the next page"), "q": s("Only changes whose title holds this, any case"), "author": s("Only changes by this author (@me: you), any case"), "label": s("Only changes with this label, any case"), "review_requested": s("Only changes waiting on this person's review (@me: yours)"), "draft": json!({ "type": "boolean", "description": "true: only drafts; false: no drafts" }), "assignee": s("Only changes assigned to this person (@me: you; none: to nobody)") }),
+            json!({ "repo": repo, "state": s("One state or several, comma-separated: open, queued, landed, conflict, closed (open,queued,conflict: in flight)"), "before": int("Only changes numbered below this: the next page"), "q": s("Only changes whose title holds this, any case"), "author": s("Only changes by this author (@me: you), any case"), "label": s("Only changes with this label, any case"), "review_requested": s("Only changes waiting on this person's review (@me: yours)"), "draft": json!({ "type": "boolean", "description": "true: only drafts; false: no drafts" }), "assignee": s("Only changes assigned to this person (@me: you; none: to nobody)"), "milestone": s("Only changes in this milestone (its number; none: in none; *: in any)") }),
             &["repo"],
             true,
         ),
@@ -928,7 +931,7 @@ fn every_tool() -> Vec<Value> {
             "list_work",
             "List issues (work items)",
             "A repository's issues (work items), 500 at most (finished ones newest first): page on with `before` (the last one's number).",
-            json!({ "repo": repo, "state": s("One state or several, comma-separated: open, claimed, review, done, closed (done,closed: finished, newest first)"), "label": s("Only items with this label, any case"), "before": int("Only items numbered below this: the next page"), "q": s("Only items whose title holds this, any case"), "author": s("Only items this person opened (@me: you)"), "assignee": s("Only items assigned to this person (@me: you; none: to nobody)") }),
+            json!({ "repo": repo, "state": s("One state or several, comma-separated: open, claimed, review, done, closed (done,closed: finished, newest first)"), "label": s("Only items with this label, any case"), "before": int("Only items numbered below this: the next page"), "q": s("Only items whose title holds this, any case"), "author": s("Only items this person opened (@me: you)"), "assignee": s("Only items assigned to this person (@me: you; none: to nobody)"), "milestone": s("Only items in this milestone (its number; none: in none; *: in any)") }),
             &["repo"],
             true,
         ),
@@ -955,7 +958,7 @@ fn every_tool() -> Vec<Value> {
         tool(
             "update_work",
             "Update a work item",
-            "Change a work item's title, body, labels or priority, who answers for it (assignee) or the bot it's delegated to (delegate: the bot starts on it; null stops it). Only what's given changes. Its state moves through claim_work, release_work and complete_work, which hold to who claimed it.",
+            "Change a work item's title, body, labels, priority or milestone, who answers for it (assignee) or the bot it's delegated to (delegate: the bot starts on it; null stops it). Only what's given changes. Its state moves through claim_work, release_work and complete_work, which hold to who claimed it.",
             json!({
                 "work": work.clone(), "title": s("New title"), "body": s("New body (markdown)"),
                 "labels": json!({ "type": "array", "items": { "type": "string" }, "description": "The labels it should have (replaces them)" }), "priority": int("0 (P0, most urgent) to 3"),
@@ -964,6 +967,7 @@ fn every_tool() -> Vec<Value> {
                 "parent_id": json!({ "type": ["string", "null"], "description": "The goal it's part of (its id or #number), or null for none" }),
                 "acceptance": acceptance.clone(),
                 "duplicate_of": json!({ "type": ["integer", "null"], "description": "Close it as a duplicate of another issue of the repo (its number), or null to take the mark off" }),
+                "milestone": json!({ "type": ["integer", "null"], "description": "The milestone it's in (its number, from list_milestones), or null for none" }),
             }),
             &["work"],
             false,
@@ -1436,6 +1440,33 @@ fn every_tool() -> Vec<Value> {
                 "draft": boolean("false publishes a draft; true makes a published one a draft again"), "prerelease": boolean("Mark it not ready for production"),
             }),
             &["repo", "release"],
+            false,
+        ),
+        tool(
+            "list_milestones",
+            "List milestones",
+            "A repository's milestones (GitHub's): each one's number, title, description, due date and state, and how many of its issues and pull requests are open and finished. Open ones soonest due first; `state` closed or all for the rest.",
+            json!({ "repo": repo.clone(), "state": s("open (the default), closed or all") }),
+            &["repo"],
+            true,
+        ),
+        tool(
+            "create_milestone",
+            "Create a milestone",
+            "A new open milestone in a repository, numbered next. Put issues and pull requests in it with update_work or update_change (`milestone`: its number).",
+            json!({ "repo": repo.clone(), "title": s("Title, one per repo (any case)"), "description": s("Description (markdown)"), "due_on": s("Due date, YYYY-MM-DD") }),
+            &["repo", "title"],
+            false,
+        ),
+        tool(
+            "update_milestone",
+            "Update a milestone",
+            "Change a milestone's title, description or due date (null or empty clears it), or close or reopen it (`state`). Only what's given changes.",
+            json!({
+                "repo": repo.clone(), "milestone": int("Its number, from list_milestones"), "title": s("New title"), "description": s("New description (markdown)"),
+                "due_on": json!({ "type": ["string", "null"], "description": "Due date, YYYY-MM-DD, or null for none" }), "state": s("open or closed"),
+            }),
+            &["repo", "milestone"],
             false,
         ),
         tool(
@@ -2364,6 +2395,7 @@ async fn run(c: &Call<'_>, name: &str, args: &Value) -> std::result::Result<Outc
                 ("review_requested", opt(args, "review_requested")),
                 ("draft", opt(args, "draft")),
                 ("assignee", opt(args, "assignee")),
+                ("milestone", opt(args, "milestone")),
             ]))).await)
         }
         "claim_work" => {
@@ -2391,6 +2423,7 @@ async fn run(c: &Call<'_>, name: &str, args: &Value) -> std::result::Result<Outc
                 ("q", opt(args, "q")),
                 ("author", opt(args, "author")),
                 ("assignee", opt(args, "assignee")),
+                ("milestone", opt(args, "milestone")),
             ]))).await)
         }
         "create_work" => {
@@ -2698,6 +2731,19 @@ async fn run(c: &Call<'_>, name: &str, args: &Value) -> std::result::Result<Outc
             let base = c.repo(args)?;
             let id = str_arg(args, "release").ok_or_else(|| fail("release is required (its id, rel_…, from list_releases)"))?;
             pass(c.api(Method::PATCH, &format!("{base}/releases/{}", seg(id)), Some(body_of(args, &["repo", "release"]))).await)
+        }
+        "list_milestones" => {
+            let base = c.repo(args)?;
+            pass(c.get(&format!("{base}/milestones{}", query(&[("state", opt(args, "state"))]))).await)
+        }
+        "create_milestone" => {
+            let base = c.repo(args)?;
+            pass(c.post(&format!("{base}/milestones"), body_of(args, &["repo"])).await)
+        }
+        "update_milestone" => {
+            let base = c.repo(args)?;
+            let n = args.get("milestone").and_then(Value::as_i64).ok_or_else(|| fail("milestone is required (its number, from list_milestones)"))?;
+            pass(c.api(Method::PATCH, &format!("{base}/milestones/{n}"), Some(body_of(args, &["repo", "milestone"]))).await)
         }
         "generate_release_notes" => {
             let base = c.repo(args)?;

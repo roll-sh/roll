@@ -935,6 +935,7 @@ fails saying so).
 | `queue` | A vhost with the parent vhost's definitions (exchanges, queues, bindings, policies), no messages | Delete and branch again | Nothing (a vhost suspends after 5 minutes) | A branch never holds production messages. |
 | `tasks` | A new tenant with no messages and no schedules | Delete and create again | Its own SQLite file | Copied schedules would call production endpoints, so they never are. Its services get the tenant's own URL, token and webhook signing keys (`ROLL_TASKS_SIGNING_KEY`, `ROLL_TASKS_NEXT_SIGNING_KEY`, read at each start), so its deliveries verify; roll apps' `tasks` link (#792) names them. |
 | `search` | `search_control::Control::branch` (zero copy) | Delete and branch again | Segments it wrote | Field masks rewrite the branch's documents, then expunge what they replaced; mapping changes are schema changes. |
+| `neon` | Neon's `POST /projects/{id}/branches` from the rules' parent branch, named `roll-pv-<preview id>`, with a read-write endpoint (not on a canvas: the rules name it, "A database that isn't roll's") | Delete and branch again | Nothing roll counts: Neon bills the project's own account | Copy-on-write on Neon's side. Never masked, never structure-only. |
 
 Safety rules every adapter follows:
 
@@ -948,6 +949,74 @@ Safety rules every adapter follows:
   password reaches the next start. Streams, queues, tasks and bucket keys show their secret only
   once: the adapter keeps it with the branch (`resources.kept`), never returns it from the API,
   and mints a new one if a crash lost it.
+
+### A database that isn't roll's
+
+Where roll's Postgres doesn't run (roll.sh's fleet, until it does), a preview can get its
+database from an outside provider's branch API instead, as Vercel's previews do through Neon's
+integration. Neon is the one provider so far. The project's rules say so:
+
+```json
+"database": { "provider": "neon", "project": "wispy-pond-12345678", "parent": "br-main-123456", "key": "roll://development/NEON_API_KEY" }
+```
+
+- **The branch.** Each preview gets a branch of that Neon project from `parent` (a branch id;
+  left out, the project's default branch), named `roll-pv-<preview id>`, with a read-write compute
+  endpoint (Neon's `POST /api/v2/projects/{project}/branches`). Its connection string is kept with
+  the preview's resources (sealed at rest) and goes to its services as
+  `DATABASE_URL` and the `PG*` names, as a roll branch's does. Beside roll's own Postgres
+  resources it takes `DATABASE_URL`, and theirs add their suffix. It's a resource of kind `neon`
+  (`neon:<project>/<parent>`) on the preview, never on a canvas.
+- **Never the parent's password.** Neon copies the parent's roles into a branch, passwords
+  included, so the connection string a create answers holds production's owner password. Before
+  anything is handed out, roll resets that role's password on the branch alone (Neon's `POST
+  …/branches/{branch}/roles/{role}/reset_password`, waiting for its operations) and builds the
+  string from the new password and the branch's own endpoint host. The owner role is kept, not a
+  new one, so the app's tables are still its own. A reset that fails deletes the branch and fails
+  the start, saying why. On a reset of the preview's data the new branch gets its own again.
+- **It expires by itself.** Each branch is made with Neon's `expires_at`: when the preview is
+  expected to go (its TTL from its last use, its keep) plus two days, never past Neon's 30 days.
+  The project's discovery pushes it back as that moves (used, kept; about once a day at most,
+  `PATCH …/branches/{branch}`). A branch roll can't delete any more (its key rotated, its writer's
+  rights gone) still goes, rather than being billed to the project for good.
+- **One lifecycle.** It's another `Brancher` (`roll_previews::neon`), so the converge and teardown
+  that make, reset and delete roll's branches do Neon's too: made with the preview, made again on a
+  reset (deleted, then branched again: a new id and connection string), deleted when the preview
+  goes (landed, closed, its TTL, the sweep) and when the rules stop naming it. Asleep it stays (Neon
+  suspends its compute itself). `data_at` branches as of then (Neon's `parent_timestamp`). Before a
+  delete roll reads the branch back and deletes it only if it's named for that preview and is a
+  child of the recorded parent; a branch a crash left under the name is found by its name and
+  deleted before a new one is made. roll never deletes a branch it didn't make.
+- **The key** lives in roll secrets, never in the rules: `key` is a `roll://ENV/KEY` reference
+  (a value that isn't one is refused). Saving it needs its writer's reveal there, even on the
+  environment the previews follow, and who wrote it is kept (`env_refs`, scope `database`). At
+  every call roll secrets reads it as them, may now (`Reveal::read`: `resolve_as`, audited there),
+  for the preview's repo, untrusted unless the project trusts its changes with production
+  (`secrets.allow_production`), as a sign-in's references are. A writer who lost the project or
+  its reveal fails the branching, saying so. A branch the rules no longer name is deleted with the
+  reference and writer it was made with (kept beside its connection string).
+- **Only roll calls Neon.** The key goes in no service's environment, log, activity line, error
+  or `Debug`, and isn't stored by previews. The client is roll's guarded one
+  (`roll_net::PublicOnly`, no redirects, IP literals checked, an answer read up to 1 MiB, 30 s a
+  call); its base is Neon's own unless the operator sets `ROLL_PREVIEWS_NEON_URL` (tests and local
+  development, a mock on a private address allowed then), never a tenant's. Neon's project and
+  branch ids are checked as ids (lowercase letters, digits, `-`) before they go in a path.
+- **Masks can't run on it.** roll masks only its own branches: a Neon branch holds its parent's
+  rows as they are. So a `masking` rule for it (`neon:…`) is refused, and so is a Postgres mask
+  rule while `database` names Neon (the preview's database is then the Neon branch, and a mask
+  beside it would read as if it were masked): "masks can't run on a Neon branch". Nor can it be
+  structure-only or a subset, so a fork's preview gets none under the default `data_forks:
+  "schema"` (its key isn't read for it), and `same` is refused while `database` names Neon (it
+  would hand a fork production's rows unmasked; forks get structure only on roll's Postgres).
+- **Not on a closed network.** `egress: "roll"` is refused beside it: a closed network's only way
+  out is the egress proxy, which passes HTTPS and HTTP, and the branch is a Postgres connection to
+  `*.neon.tech`. A fork's preview, closed by `egress_forks`, never gets a Neon branch anyway.
+- **Not yet:** restore points, flows' and replays' copies (a Neon branch isn't copied: they say
+  so), seeded bases, and its cost (Neon bills the project's own account).
+
+Tests: `neon.rs::a_preview_gets_a_neon_branch_that_goes_with_it`,
+`a_neon_branch_is_deleted_with_its_own_key_when_the_rules_move_on`,
+`a_mask_rule_with_a_neon_database_is_refused`, `a_forks_preview_follows_the_fork_rule_for_neon`.
 
 ## Services
 
@@ -1924,22 +1993,46 @@ every app, which only has to read one variable.
   a check gets a plain 400 page saying why, never a `Location`; a `POST` (a provider's
   `response_mode=form_post`) is a 400 too, saying to ask for `query`; any other path there is the
   404 of a host that names nothing.
-- **The app's callback path.** The authorize URL names roll's callback, so it can't say where the
-  app takes the answer. The project's rules do: `oauth_callback_path` (a path on the preview's own
-  host: no query, `#`, `%`, `\`, `..` or `//`; 200 characters at most), `/api/auth/callback/google`
-  (Auth.js's) when unset. It's read when the state is signed and carried in it.
+- **The app's callback path, per provider.** The authorize URL names roll's callback, so it can't
+  say where the app takes the answer. The project's rules do, by the authorize URL's host, read
+  when the state is signed and carried in it. In order:
+  1. `oauth_callback_paths`, a map of provider hosts to paths (`{"github.com":
+     "/auth/github/callback"}`; a lowercase host, no port; 20 at most);
+  2. `oauth_callback_path`, the project's one path, for any provider the map doesn't name;
+  3. Auth.js's `/api/auth/callback/<provider>` for a well-known host: `accounts.google.com`
+     (`google`), `github.com` (`github`), `login.microsoftonline.com` (`microsoft-entra-id`),
+     `gitlab.com` (`gitlab`), `discord.com` (`discord`), `appleid.apple.com` (`apple`),
+     `slack.com` (`slack`), `id.twitch.tv` (`twitch`), `accounts.spotify.com` (`spotify`);
+  4. `/api/auth/callback/google`.
+
+  A path the project set always wins over one roll guesses, so a rule saved before the map
+  keeps working: an Auth.js app with Google and GitHub needs no rule at all, and one with its own
+  paths names each provider in the map (or sets `oauth_callback_path` for its one provider). Every
+  path is a path on the preview's own host: no query, `#`, `%`, `\`, `..` or `//`; 200 characters
+  at most.
+- **A sign-in a page starts.** A single-page app (Supabase's, Firebase's or Clerk's client, or
+  plain code) builds the authorize URL in the browser, so no redirect passes roll's proxy. It sends
+  the browser to `/_roll/oauth/start?to=<the authorize URL, percent-encoded>` on its own host
+  instead. roll's proxy answers it before the app, behind the preview's gate like any of its pages,
+  for a trusted preview only. `to` must be one absolute `https://` URL (also `http://` where roll's
+  previews are plain http, in local development) on a well-known provider's host or one
+  `oauth_callback_paths` names, with exactly one `redirect_uri`, the project's callback. The
+  answer is a 302 to `to` with its `state` wrapped exactly as a service's redirect's is,
+  with `Cache-Control: no-store` and `Referrer-Policy: no-referrer`. Anything else is a plain 400
+  page with no `Location`. It isn't an open redirect: it sends a browser only to a provider host the
+  project named or roll knows, and only with an authorize request whose answer goes to roll's
+  callback, which hands it only to a trusted preview of the project at its own host.
 - **In the app.** Set the OAuth library's redirect URI option to it, which it sends in the
   authorize request and the token exchange alike: Auth.js's `redirectProxyUrl`, Passport's
   `callbackURL`, arctic's `redirectURI`. Outside a preview the variable is unset, and the app's
   usual one applies.
-- **Not yet.** One callback path per project, so an app with several providers on paths of their
-  own (`/api/auth/callback/github` beside Google's) gets only the one the rule names. Only a
-  service's own redirect is wrapped: an authorize URL a page builds in the browser (a single-page
-  app's `window.location`) isn't, and neither is a roll apps service's (roll apps' ingress serves
-  those, not previews' proxy). The callback is on roll's preview domain only, so a project with
-  its own preview domain registers roll's.
+- **Not yet.** Only a service's own redirect and a page's start are wrapped: a roll apps service's
+  isn't (roll apps' ingress serves those, not previews' proxy). The callback is on roll's preview
+  domain only, so a project with its own preview domain registers roll's.
 
 `an_oauth_answer_comes_back_to_the_trusted_preview_that_asked`,
+`each_providers_sign_in_comes_back_to_its_own_path_and_a_page_can_start_one`,
+`an_app_path_is_the_projects_before_roll_guesses`,
 `only_a_trusted_previews_services_get_the_projects_oauth_callback`.
 
 ## Git URL services on roll apps
@@ -2086,8 +2179,11 @@ default) with the project's `env` overrides and the branched resources' URLs on 
   record that still holds for that folder and key, reads as an untrusted environment would, at
   once, whatever previews last decided (a reference a person wrote there under their own lasting
   approval is held by its own record). The `preview` label is previews' alone: roll secrets
-  refuses anyone else setting or removing it, and an environment without it reads its base only
-  by a `base` record (docs/secrets.md, "Bases"), which previews' own never have. A preview's own variable never names the keys of an
+  refuses anyone else setting or removing it, renaming an environment that has it or changing its
+  expiry (previews deletes by slug, and its rules hold a trusted one's base only while it keeps the
+  slug previews gave it and an expiry), and an environment without it reads its base only by a
+  `base` record (docs/secrets.md, "Bases"), which previews' own never have. A restore of a project's
+  backup skips previews' environments: previews ensures them again. A preview's own variable never names the keys of an
   environment that asks (other than the base): only the rules hold a lasting approval, so setting
   one is 403, saying to put it in the rules, and one stored before resolves its preview as
   untrusted the same way. A save that changes `secrets.base` or `allow_production` (an approver's
@@ -2195,7 +2291,7 @@ previews' code may reach:
 - `data_forks`: what a fork's preview's data is. It's `"schema"` by default: its branches hold the
   structure without the rows (Postgres' schema, NoSQL's tables, streams' topics, queues' and
   tasks' definitions), whatever the project's own previews get, and a kind that can't be
-  structure-only (Redis, buckets, search) is left out, its variables blank. A fork's code is
+  structure-only (Redis, buckets, search, a Neon branch) is left out, its variables blank. A fork's code is
   approved to run, not read for what it does with the rows it can see, and masks only hide the
   columns someone named. `"same"` gives it what the project's own previews get, masked the same.
   A fork's seed still fills its structure. Changing it reaches a fork's existing previews at their
@@ -7264,7 +7360,7 @@ type Service = { name: string; repo: string; url: string; share_url: string | nu
                  worker?: true };  // a worker (`roll.toml` `worker = true`): url is "" and share_url null; left out otherwise
 type Resource = { kind: Kind; parent: string; ref: string | null; mode: "branch" | "schema" | "subset";
                   state: "pending" | "ready" | "resetting" | "failed" | "deleting"; error: string | null; bytes: number };
-type Kind = "postgres" | "redis" | "bucket" | "nosql" | "stream" | "queue" | "tasks" | "search";
+type Kind = "postgres" | "redis" | "bucket" | "nosql" | "stream" | "queue" | "tasks" | "search" | "neon"; // neon: a branch from Neon's API ("A database that isn't roll's"), never on a canvas
 type Activity = { at: number; message: string };
 type Job = { image: string; run: string; timeout_s?: number /* 600 */; memory_mb?: number /* 1024 */;
   base?: boolean /* the seed's only: run once into a seeded base previews branch from ("Seeded once, branched many"); false */;
@@ -7311,7 +7407,8 @@ type Settings = {
   note_mail: boolean;                 // mail about notes: a new one to the change's author, a reply to its thread, a resolve to the note's author, either to whom it mentions (true)
   flags?: {name: string; options: string[]}[]; // feature flags a reviewer sets for their own view from that button's toolbar (x-roll-flags)
   oidc_audiences?: string[];          // clouds a trusted preview's own services may have roll's OIDC token for (ROLL_OIDC_URL), at most 5
-  oauth_callback_path?: string;       // where the app takes an OAuth provider's answer on its own host after roll's callback hands it on ("/api/auth/callback/google"; "OAuth callbacks")
+  oauth_callback_path?: string;       // where the app takes an OAuth provider's answer on its own host after roll's callback hands it on, for a provider oauth_callback_paths doesn't name (unset: Auth.js's for a well-known provider, else "/api/auth/callback/google"; "OAuth callbacks")
+  oauth_callback_paths?: Record<string, string>; // a provider's authorize host → the app's callback path for it, over oauth_callback_path and the well-known defaults; at most 20; also the hosts /_roll/oauth/start may send to besides the well-known ones; replaced whole by a patch ("OAuth callbacks")
   bypass_issuers?: { issuer: string; audience?: string /* "roll-previews" */; subject?: string; claims?: Record<string, string> }[]; // CI's OIDC tokens (x-roll-preview-oidc) that open the project's private previews, as the bypass secret does, verified by roll-oidc; at most 5; subject: the token's sub or a pattern of it, naming one tenant of a shared issuer, left out only for GitHub's (https://token.actions.githubusercontent.com): the preview's own repo's mirror; never a fork's preview
   egress: "open" | "roll";            // what its services' code may reach: anything ("open"), or only roll's products on a network with no route out (see "Egress")
   egress_hosts?: string[];            // with "roll" (or egress_forks "roll", for forks): hosts outside roll still reachable through its egress proxy (api.stripe.com, *.sentry.io; at most 20)
@@ -7337,6 +7434,7 @@ type Settings = {
   teardown: Job | null;               // once when the preview goes, before its services and branches
   subset: Record<string, { percent?: number; tables?: Record<string, string>; children?: Record<string, string[]> }>; // "postgres:<ref>" → which rows a subset keeps: percent (10) for a table without a rule; tables "schema.table" → "all" | "none" | "<n>%" | "where <condition>"; children "schema.table" → the tables whose kept rows bring its rows that reference them ("A subset holds every foreign key")
   relations: Record<string, { from: string; to: string }[]>; // "postgres:<ref>" → keys the database doesn't declare, at most 100: from "schema.table(col[, col…])" (the referencing columns) → to "schema.table(col[, col…])" (the key); followed by subsets and carried by masks as foreign keys ("A subset holds every foreign key", "Keys carry their rule")
+  database: { provider: "neon"; project: string; parent?: string; key: string } | null; // a preview's database from Neon instead of roll's Postgres: a branch of Neon project `project` from branch `parent` (a `br-…` id; none: its default branch), made with the API key `key` names in roll secrets (roll://ENV/KEY, read as whoever wrote it); a patch replaces it whole; refused beside a Postgres mask, `data_forks: "same"` or `egress: "roll"` (null: roll's own; "A database that isn't roll's")
   masking: Record<string, Record<string, string>>; // "postgres:<ref>" → {"schema.table.column": "null" | "redact" | "hash" | "email" | "fixed:<value>" | "name" | "first_name" | "last_name" | "phone" | "address" | "street" | "city" | "postcode" | "format" | "keep", "schema.table.column.profile.email": a rule for that path inside a json or jsonb column (keys only, 8 deep at most; arrays on the way are walked); a key's rule is carried to the columns of the foreign keys that reference it, over their own}, "nosql:<ref>" → {"ks.table.column": "mask_default()"}, "search:<ref>" → {"index.field": "redact" | "remove" | "email"} (redact and email only on a text-like field of the parent's: a number, a date or a vector is refused when set, use remove; an index whose name has dots, `logs.2024.user.email`, is split off at the longest name the cluster has)
 };
 ```
@@ -8858,22 +8956,40 @@ preview domain (`oauth--<project>`), registered once with the provider and shown
 rules; a trusted preview's services get it as `ROLL_OAUTH_REDIRECT_URI`, roll's proxy signs the
 `state` of their redirects to an authorize URL naming it, and the callback hands the provider's
 answer on to that preview's own host, checking the MAC, the expiry, the project and that the
-preview is still trusted; never a fork's ("OAuth callbacks").
+preview is still trusted; never a fork's ("OAuth callbacks"). Then two tests: a pairing
+whose change turns into a fork's, leaves the project's canvas or is deleted is let go of on the
+discovery a roll code event wakes, and a sign-in through the node that doesn't hold the preview
+is wrapped once and its answer comes back through any node. The second found that a private
+preview's visitor let in by a node that doesn't hold it got a 401 from the holder (its gate ran
+again on a hop the first gate had taken roll's cookies off); the holder now proxies the hop as
+the first node decided, read from the hop's signed mark.
+Then a database that isn't roll's: a project's rules can take its previews' database from Neon
+(`database`), each preview a branch of the project's Neon project made with its own key in roll
+secrets, read as whoever wrote it and never handed to a service, its connection string as
+`DATABASE_URL` with a password of the branch's own, deleted with the preview (and expiring by
+itself if roll can't); masks, `data_forks: "same"` and `egress: "roll"` refused beside it ("A
+database that isn't roll's").
+Then more than one sign-in provider and sign-ins a page starts: the app's callback path is chosen
+by the authorize URL's host (the project's `oauth_callback_paths`, then its one
+`oauth_callback_path`, then Auth.js's path for a well-known provider), so Google and GitHub each
+come back to their own; and a single-page app sends the browser through `/_roll/oauth/start` on
+its own host, behind its gate, which wraps the `state` of an authorize URL on a provider host the
+project named or roll knows whose one `redirect_uri` is the project's callback, and refuses
+anything else with a 400 ("OAuth callbacks").
 
-1. **A wake on the fleet in seconds**: Fargate has no pause, so every visit after `sleep_after` is a
+1. **Sign-ins for roll apps services**: apps' proxy wraps a `pv-` environment's redirects
+   (self-hosted; roll apps is off on roll.sh).
+2. **A wake on the fleet in seconds**: Fargate has no pause, so every visit after `sleep_after` is a
    cold task start. Measured first, then a change's services kept up through a working window after
    a push or a visit, capped per project and counted in the budget.
-2. **Roll-only egress on the fleet**: a closed preview's task with no public IP, in a subnet whose
+3. **Roll-only egress on the fleet**: a closed preview's task with no public IP, in a subnet whose
    only way out is roll's proxy and the endpoints for images and bundles, so `egress: "roll"` and
    approved forks run on roll.sh (the stack's change is the operator's).
-3. **Flows, `try` and the other browsers on the fleet**: the browser task takes Chromium's pages
+4. **Flows, `try` and the other browsers on the fleet**: the browser task takes Chromium's pages
    only ("Checks on the fleet"). Flows need their copy shut in and a way to it that isn't a
    visitor's (after "Roll-only egress on the fleet"); `try` needs a browser that's up before it's
    asked (a task kept for a working window, or an answer that's fetched later); Firefox, WebKit
    and Storybook's stories need their image where a task can pull it.
-4. **A database that isn't roll's**: until roll's Postgres runs on the fleet, a preview there gets a
-   branch from an outside provider's branch API (Neon's, by the project's own key in roll secrets),
-   as Vercel's previews do through its integration; masks refused there, said so.
 5. **A Dockerfile on the fleet**: a `dockerfile` service built on an isolated builder off the node,
    under the same `dockerfile_ok` rules, into a registry of the project's own, then run as its task
    (Render and Railway build a repo's Dockerfile for every pull request).
@@ -8899,7 +9015,8 @@ Blocked on other threads or unowned:
 
 1. **Postgres and roll apps on roll.sh**: the fleet's `ROLL_PRODUCTS` has neither, so a preview
    there has no copy-on-write Postgres and nothing routed through a `pv-` environment (Compose
-   import, template data); items 4 and 5 above are the previews side's way around it meanwhile.
+   import, template data); a database from Neon ("A database that isn't roll's") and item 4 above
+   are the previews side's way around it meanwhile.
 2. **The event feed waiting for your own events in roll MCP's follower too**: its feeds follow
    `GET /v1/previews/events`.
 3. **Restore points for buckets**: buckets need a put-back on roll storage's side (roll storage
