@@ -2324,6 +2324,51 @@ async fn columns_that_look_like_peoples_data_are_masked_by_default() {
     assert!(!masked.contains_key("logs.status"));
 }
 
+/// roll apps' lasting environments branch through `Engine::masked_branch`: the project's rules and
+/// what looks like people's data with no rule, masked under the project's salt, before it returns.
+#[tokio::test]
+async fn a_masked_branch_is_masked_as_a_previews_is() {
+    let col = |path: &str, ty: &str| roll_previews::mask::Column { path: path.into(), r#type: Some(ty.into()), ..Default::default() };
+    let e = env(json!({ "enabled": true, "masking": { "postgres:prj_db": { "public.users.name": "name" } } }));
+    e.pg.columns.lock().insert("prj_db".into(), Ok(vec![col("public.users.name", "text"), col("public.users.email", "text"), col("public.orders.total", "numeric")]));
+    let made = e.engine.masked_branch(&e.project, Kind::Postgres, "prj_db", "env-staging", roll_previews::Mode::Branch).await.unwrap();
+    assert_eq!(made.r#ref, "prj_db~env-staging");
+    let masks = e.pg.masks.lock().clone();
+    assert_eq!(masks.len(), 1);
+    assert_eq!(masks[0].0, made.r#ref);
+    assert_eq!(masks[0].1.iter().map(|(c, r)| format!("{c}={r}")).collect::<Vec<_>>(), ["public.users.email=email", "public.users.name=name"], "its rule, and the email masked by default");
+    assert_eq!(*e.pg.salts.lock(), [e.engine.store.mask_salt(&e.project).unwrap()], "under the project's salt");
+    assert!(e.pg.branches.lock().contains(&made.r#ref));
+}
+
+/// A masked branch whose columns can't be read (so what's masked by default isn't known), or whose
+/// mask fails, is deleted before the error returns: nothing unmasked is left to hand over.
+#[tokio::test]
+async fn a_masked_branch_that_cant_be_masked_is_deleted() {
+    let e = env(json!({ "enabled": true, "masking": { "postgres:prj_db": { "public.users.email": "email" } } }));
+    e.pg.columns.lock().insert("prj_db".into(), Err(roll_previews::ports::Asleep));
+    let err = e.engine.masked_branch(&e.project, Kind::Postgres, "prj_db", "env-staging", roll_previews::Mode::Branch).await.unwrap_err();
+    assert!(format!("{err:#}").contains("nothing is handed over"), "{err:#}");
+    assert!(e.pg.masks.lock().is_empty());
+    assert_eq!(*e.pg.steps.lock(), ["delete:prj_db~env-staging"]);
+    assert!(e.pg.branches.lock().is_empty(), "the branch is gone");
+    // The mask itself failing the same way.
+    e.pg.columns.lock().insert("prj_db".into(), Ok(Vec::new()));
+    e.pg.fail_masks.store(1, Ordering::SeqCst);
+    let err = e.engine.masked_branch(&e.project, Kind::Postgres, "prj_db", "env-qa", roll_previews::Mode::Branch).await.unwrap_err();
+    assert!(format!("{err:#}").contains("masking postgres:prj_db"), "{err:#}");
+    assert!(e.pg.branches.lock().is_empty(), "the branch is gone");
+}
+
+/// A subset's masked branch is settled after it's masked (Postgres's materialized views are
+/// refreshed from the masked rows only).
+#[tokio::test]
+async fn a_masked_subset_settles_after_masking() {
+    let e = env(json!({ "enabled": true, "masking": { "postgres:prj_db": { "public.users.email": "email" } } }));
+    let made = e.engine.masked_branch(&e.project, Kind::Postgres, "prj_db", "env-staging", roll_previews::Mode::Subset).await.unwrap();
+    assert_eq!(*e.pg.steps.lock(), [format!("subset:{}", made.r#ref), format!("mask:{}", made.r#ref), format!("settle:{}", made.r#ref)]);
+}
+
 /// A restore point: the data saved (Postgres's and Redis's, the products that put a branch back
 /// in place), put back without seeding again, Redis's part gone once a reset makes it a new
 /// database, the point gone when the masking rules change, and with the preview.
