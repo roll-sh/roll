@@ -48,7 +48,7 @@ export function MilestoneField({ repo, current, writer, onPick }: { repo: string
                 </>
               }
             >
-              {(close) => <Choices repo={repo} current={shown?.number ?? null} onPick={(m) => (close(), void pick(m))} />}
+              {(close, open) => open && <Choices repo={repo} current={shown?.number ?? null} onPick={(m) => (close(), void pick(m))} />}
             </Dropdown>
           </span>
         )}
@@ -62,7 +62,7 @@ export function MilestoneField({ repo, current, writer, onPick }: { repo: string
   );
 }
 
-/** The repo's open milestones, read when the picker first opens. */
+/** The repo's open milestones, read each time the picker opens. */
 function Choices({ repo, current, onPick }: { repo: string; current: number | null; onPick: (m: MilestoneRef | null) => void }) {
   const [list, setList] = useState<Milestone[] | null>(null);
   const [failed, setFailed] = useState(false);

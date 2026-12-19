@@ -1580,7 +1580,7 @@ fn every_tool() -> Vec<Value> {
                 "owner": owner.clone(), "machine": machine.clone(), "project": s("Project (prj_…)"), "provider": s("codex, claude or acp:<name>"),
                 "model": s("Model"), "effort": s("Reasoning effort"), "prompt": s("First message"), "title": s("Title"),
                 "worktree": boolean("Run in its own git worktree on a new branch"),
-                "runtime_mode": json!({ "type": "string", "enum": ["full_access", "auto_edit", "ask"], "description": "Defaults to auto_edit for agent tokens (ask is also allowed), full_access for people" }),
+                "runtime_mode": json!({ "type": "string", "enum": ["full_access", "auto_edit", "ask"], "description": "Defaults to auto_edit for agent tokens (ask is also allowed; a bot's turn on its own sandbox defaults to and may use full_access), full_access for people" }),
                 "interaction_mode": json!({ "type": "string", "enum": ["default", "plan"] }),
                 "id": command_id.clone()
             }),
