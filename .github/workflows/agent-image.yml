@@ -1,19 +1,31 @@
-# The agent sandbox image (deploy/agent/Dockerfile): built for roll's machines (linux/amd64) and
-# pushed to the stack's public ECR repository (AgentImageRepo), which machines pull anonymously.
-# The run's summary names the image by digest; production uses it once the stack's MachinesImage
-# is set to it (deploy/cloud/README.md), so a push here changes nothing running.
+# The agent sandbox image (deploy/agent/Dockerfile) for roll's machines, kept current with main:
+#
+# 1. On every change to what it's made of (deploy/agent/inputs.sh: the `roll` binary's crates and
+#    everything they depend on, and deploy/agent/, which pins the proxy release and the provider
+#    CLIs), it's built for linux/amd64 and pushed to the stack's public ECR repository
+#    (AgentImageRepo), which machines pull anonymously. `roll` is built outside Docker with the
+#    fleet deploy's compiler cache (sccache in the stack's build cache bucket) and `fleet` profile.
+#    A commit that changed none of it reuses the image tagged inputs-<hash>, built before.
+# 2. Only then is its digest published to the servers: releases/agent-image.json in the data
+#    bucket, which every rolld reads again each minute (docs/code/agents.md, "The image"). The
+#    stack's MachinesImage (ROLL_MACHINES_IMAGE) stays the fallback; nothing needs a stack update.
+#
+# The fleet's deploy (deploy.yml) doesn't wait for this: the servers move to the new image whenever
+# it's published, and nothing points at an image before it's pushed.
 name: agent image
 
 on:
   workflow_dispatch:
   push:
     branches: [main]
-    paths: [deploy/agent/**, .github/workflows/agent-image.yml]
+    # Everything inputs.sh can read; it decides whether anything in the image changed.
+    paths: [Cargo.toml, Cargo.lock, .cargo/**, crates/**, vendor/**, deploy/agent/**, .github/workflows/agent-image.yml]
 
 permissions:
   contents: read
   id-token: write
 
+# One at a time, in order: a newer merge's run waits, and only the newest waiting one runs.
 concurrency:
   group: agent-image
   cancel-in-progress: false
@@ -23,31 +35,139 @@ jobs:
     if: vars.AWS_DEPLOY_ROLE_ARN != ''
     runs-on: ubuntu-24.04
     environment: production
+    timeout-minutes: 120
+    env:
+      AWS_REGION: us-east-1
+      ROLL_CLOUD_STACK: roll-cloud
+      PIN_KEY: releases/agent-image.json
     steps:
       - uses: actions/checkout@v5
       - uses: aws-actions/configure-aws-credentials@v5
         with:
           role-to-assume: ${{ vars.AWS_DEPLOY_ROLE_ARN }}
           aws-region: us-east-1
-      - name: Registry
-        id: repo
+          role-duration-seconds: 7200
+      - uses: dtolnay/rust-toolchain@stable
+      # The image of these inputs, if one was built before.
+      - name: Plan
+        id: plan
+        shell: bash
         run: |
+          set -euo pipefail
+          key=$(deploy/agent/inputs.sh)
           uri=$(aws ecr-public describe-repositories --repository-names roll-agent --query 'repositories[0].repositoryUri' --output text)
-          echo "uri=$uri" >> "$GITHUB_OUTPUT"
-          aws ecr-public get-login-password | docker login --username AWS --password-stdin public.ecr.aws
+          outputs=$(aws cloudformation describe-stacks --stack-name "$ROLL_CLOUD_STACK" --query 'Stacks[0].Outputs' --output json)
+          bucket=$(jq -r '.[] | select(.OutputKey == "DataBucket") | .OutputValue' <<<"$outputs")
+          cache=$(jq -r '.[] | select(.OutputKey == "BuildCacheBucket") | .OutputValue' <<<"$outputs")
+          [ -n "$bucket" ] || { echo "stack $ROLL_CLOUD_STACK has no DataBucket output" >&2; exit 1; }
+          digest=$(aws ecr-public describe-images --repository-name roll-agent --image-ids "imageTag=inputs-$key" \
+            --query 'imageDetails[0].imageDigest' --output text 2>/dev/null || true)
+          {
+            echo "key=$key"
+            echo "uri=$uri"
+            echo "bucket=$bucket"
+            echo "cache=$cache"
+            if [[ $digest =~ ^sha256:[0-9a-f]{64}$ ]]; then
+              echo "digest=$digest"
+              echo "build=false"
+            else
+              echo "build=true"
+            fi
+          } >>"$GITHUB_OUTPUT"
+          if [[ $digest =~ ^sha256:[0-9a-f]{64}$ ]]; then
+            echo "nothing in the image changed: inputs-$key is $uri@$digest"
+          else
+            echo "no image of inputs-$key: building it"
+          fi
+      # The link takes much of the runner's 16 GB, as rolld's does on the fleet's.
+      - name: Swap
+        if: steps.plan.outputs.build == 'true'
+        run: |
+          free -m
+          if [ "$(swapon --show=SIZE --bytes --noheadings | awk '{s += $1} END {print s + 0}')" -lt 8000000000 ]; then
+            sudo fallocate -l 12G /swapfile.roll
+            sudo chmod 600 /swapfile.roll
+            sudo mkswap /swapfile.roll >/dev/null
+            sudo swapon /swapfile.roll
+          fi
+          free -m
+      - uses: mozilla-actions/sccache-action@v0.0.9
+        if: steps.plan.outputs.build == 'true'
+      - name: Build tools
+        if: steps.plan.outputs.build == 'true'
+        run: sudo apt-get update -q && sudo apt-get install -y -q --no-install-recommends libclang-dev mold
+      # As deploy.sh builds rolld: only the crates that changed, and what depends on them, compile.
+      - name: Build roll
+        if: steps.plan.outputs.build == 'true'
+        shell: bash
+        timeout-minutes: 75
+        env:
+          CACHE: ${{ steps.plan.outputs.cache }}
+        run: |
+          set -euo pipefail
+          if [ -n "$CACHE" ]; then
+            export RUSTC_WRAPPER=sccache SCCACHE_BUCKET=$CACHE SCCACHE_REGION=$AWS_REGION SCCACHE_S3_KEY_PREFIX=sccache/
+            # The cache unreachable: compile without it, never fail the build.
+            export SCCACHE_IGNORE_SERVER_IO_ERROR=1
+            sccache --start-server
+          fi
+          export CARGO_INCREMENTAL=0 RUSTFLAGS="-C link-arg=-fuse-ld=mold"
+          cargo build --locked --profile fleet -p roll-cli --bin roll
+          [ -z "${RUSTC_WRAPPER:-}" ] || sccache --show-stats || true
+          rm -rf deploy/agent/.prebuilt && mkdir -p deploy/agent/.prebuilt
+          cp target/fleet/roll deploy/agent/.prebuilt/roll
+          strip --strip-unneeded deploy/agent/.prebuilt/roll
+          readelf -d deploy/agent/.prebuilt/roll | awk '/NEEDED/ { gsub(/[][]/, "", $5); printf "needs %s\n", $5 }'
+      - name: Registry login
+        if: steps.plan.outputs.build == 'true'
+        run: aws ecr-public get-login-password | docker login --username AWS --password-stdin public.ecr.aws
       - uses: docker/setup-buildx-action@v3
+        if: steps.plan.outputs.build == 'true'
       - name: Build and push
         id: build
+        if: steps.plan.outputs.build == 'true'
         uses: docker/build-push-action@v6
         with:
           context: .
           file: deploy/agent/Dockerfile
           platforms: linux/amd64
+          build-args: ROLL_STAGE=roll-prebuilt
           push: true
-          tags: ${{ steps.repo.outputs.uri }}:${{ github.sha }}
+          tags: |
+            ${{ steps.plan.outputs.uri }}:${{ github.sha }}
+            ${{ steps.plan.outputs.uri }}:inputs-${{ steps.plan.outputs.key }}
           provenance: false
           cache-from: type=gha,scope=agent-image
           cache-to: type=gha,mode=max,scope=agent-image
-      - name: Summary
+      # After the push, never before. A run of an older commit (a re-run) doesn't replace a newer
+      # commit's image.
+      - name: Publish to the servers
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          URI: ${{ steps.plan.outputs.uri }}
+          BUCKET: ${{ steps.plan.outputs.bucket }}
+          KEY: ${{ steps.plan.outputs.key }}
+          DIGEST: ${{ steps.build.outputs.digest || steps.plan.outputs.digest }}
         run: |
-          echo "MachinesImage=${{ steps.repo.outputs.uri }}@${{ steps.build.outputs.digest }}" | tee -a "$GITHUB_STEP_SUMMARY"
+          set -euo pipefail
+          [[ $DIGEST =~ ^sha256:[0-9a-f]{64}$ ]] || { echo "no digest for $URI:inputs-$KEY" >&2; exit 1; }
+          aws ecr-public describe-images --repository-name roll-agent --image-ids "imageDigest=$DIGEST" >/dev/null
+          image="$URI@$DIGEST"
+          echo "MachinesImage=$image" | tee -a "$GITHUB_STEP_SUMMARY"
+          published=$(aws s3 cp --only-show-errors "s3://$BUCKET/$PIN_KEY" - 2>/dev/null || echo '{}')
+          if [ "$(jq -r '.image // ""' <<<"$published")" = "$image" ]; then
+            echo "the servers already have it" | tee -a "$GITHUB_STEP_SUMMARY"
+            exit 0
+          fi
+          commit=$(jq -r '.commit // ""' <<<"$published")
+          if [[ $commit =~ ^[0-9a-f]{40}$ ]] && [ "$commit" != "$GITHUB_SHA" ]; then
+            status=$(gh api "repos/$GITHUB_REPOSITORY/compare/$commit...$GITHUB_SHA" --jq .status)
+            if [ "$status" != ahead ]; then
+              echo "the servers have $commit's image, and $GITHUB_SHA is $status of it: not replacing it" | tee -a "$GITHUB_STEP_SUMMARY"
+              exit 0
+            fi
+          fi
+          jq -nc --arg image "$image" --arg commit "$GITHUB_SHA" --arg inputs "$KEY" '{image: $image, commit: $commit, inputs: $inputs}' |
+            aws s3 cp --only-show-errors --content-type application/json - "s3://$BUCKET/$PIN_KEY"
+          echo "published to s3://$BUCKET/$PIN_KEY: the servers boot it within a minute" | tee -a "$GITHUB_STEP_SUMMARY"

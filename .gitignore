@@ -36,3 +36,4 @@ next-env.d.ts
 !crates/roll-edge/src/cloudflare-origin-pull-ca.pem
 __pycache__/
 deploy/cloud/.prebuilt/
+deploy/agent/.prebuilt/

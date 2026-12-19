@@ -1750,10 +1750,20 @@ from the first time its daemon connects: a sandbox that never reaches roll is ne
     redirects and reads a bounded body. Tests use a mock service.
     - The image: `.github/workflows/agent-image.yml` builds `deploy/agent/Dockerfile` for the
       fleet's architecture (linux/amd64) and pushes it to roll cloud's public ECR repository
-      (`roll-agent`, the stack's `AgentImageRepo`), which machines pull anonymously. It runs on a
-      change to `deploy/agent/` and by hand (`gh workflow run agent-image.yml`); its summary
-      prints `MachinesImage=public.ecr.aws/<alias>/roll-agent@sha256:<digest>`, the value for the
-      stack's `MachinesImage` (`ROLL_MACHINES_IMAGE`). On startup each server checks
+      (`roll-agent`, the stack's `AgentImageRepo`), which machines pull anonymously. It runs on
+      every merge to main that changes what the image is made of (`deploy/agent/inputs.sh`: the
+      `roll` binary's crates and everything they depend on, and `deploy/agent/`, which pins the
+      proxy release and the provider CLIs); a merge that changed none of it reuses the image
+      tagged `inputs-<hash>`. `roll` is built outside Docker with the fleet deploy's compiler
+      cache. Only after the push does it publish the digest to the servers:
+      `releases/agent-image.json` (`{"image": "<repo>@sha256:<digest>", "commit": …}`) in the
+      data bucket, which only the deploy role writes. Every server reads it again each minute
+      (`ROLL_MACHINES_IMAGE_FROM`, by default the fleet's releases, `ROLL_SWAP_SOURCE`) and boots
+      new sandboxes on it, moves updated ones to it and warms the hosts with it; a published
+      image must be pinned by digest and in `ROLL_MACHINES_IMAGE`'s repository. Nothing
+      published (or no source) is `ROLL_MACHINES_IMAGE` (the stack's `MachinesImage`), the
+      fallback, and a pin that can't be read or used keeps the image the server has. No deploy
+      waits for the image, and no stack update is needed for a new one. On startup each server checks
       `GET /v1/images/warm` in the background and sends
       `PUT /v1/images/warm` with the current digest first and the previous one while sandboxes
       still use it. Every host can pull ahead of the first create. Failures retry with exponential
@@ -1771,7 +1781,10 @@ from the first time its daemon connects: a sandbox that never reaches roll is ne
     dropped, memory (no swap), CPU and process limits, an init, a named volume for `/home/roll`, no
     Docker socket, `runsc` (gVisor) when Docker has it (`ROLL_SANDBOX_RUNTIME`). The env goes in
     through a 0600 env file removed after `docker run`. Change `ROLL_SANDBOX_IMAGE` to a new
-    reference to offer an update. The replacement uses the same named home volume and env.
+    reference to offer an update. Nothing publishes one for a self-hosted server: keep the image
+    current by building `deploy/agent/Dockerfile` from the release you run (its `roll` must be as
+    new as the server for bots' features) and setting `ROLL_SANDBOX_IMAGE` to it by digest,
+    then restarting the server. The replacement uses the same named home volume and env.
     Files outside the home volume belong to the old container's writable layer.
     - Network: a bridge of their own, `roll-sandboxes`, made on first use with traffic between
       its containers off (`enable_icc=false`), so sandboxes can't reach each other; or the
