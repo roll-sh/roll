@@ -1315,6 +1315,7 @@ async fn store_unstored(State(code): S, caller: Caller, ext: axum::http::Extensi
 /// `POST /changes/{id}/revert`: a new pull request undoing a landed one (GitHub's Revert button).
 async fn revert_change(State(code): S, caller: Caller, Path(id): Path<String>) -> Result<(StatusCode, Json<Change>)> {
     let (r, c) = code.writable_change(&caller, &id)?;
+    Code::refuse_agent_revert(&caller)?;
     let made = code.revert_change(&r, &caller, &c).await?;
     code.contributed(&caller, &r.id, crate::profile::Contribution::Change, 1);
     Ok((StatusCode::CREATED, Json(made)))

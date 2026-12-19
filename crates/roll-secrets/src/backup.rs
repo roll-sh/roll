@@ -474,7 +474,9 @@ impl Secrets {
         // Standard environments first (bases), then ephemeral ones; each as it was.
         let mut order: Vec<&ArchivedEnvironment> = archive.environments.iter().filter(|e| e.kind == Kind::Standard).collect();
         order.extend(archive.environments.iter().filter(|e| e.kind == Kind::Ephemeral));
-        for e in &order {
+        // roll previews' own (its label) are previews' to make: it ensures them again, and nobody
+        // else may set the label.
+        for e in order.iter().filter(|e| !e.labels.contains_key(envs::PREVIEW_LABEL)) {
             let ensure = crate::Ensure { name: Some(e.name.clone()), kind: Some(e.kind), base: e.base.clone(), labels: Some(e.labels.clone()), expires_at: e.expires_at, trusted: e.trusted, branches: (!e.branches.is_empty()).then(|| e.branches.clone()), ..Default::default() };
             match self.ensure_environment(project, &e.slug, ensure, caller) {
                 Ok(_) => environments += 1,

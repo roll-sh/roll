@@ -2155,8 +2155,11 @@ default) with the project's `env` overrides and the branched resources' URLs on 
   record that still holds for that folder and key, reads as an untrusted environment would, at
   once, whatever previews last decided (a reference a person wrote there under their own lasting
   approval is held by its own record). The `preview` label is previews' alone: roll secrets
-  refuses anyone else setting or removing it, and an environment without it reads its base only
-  by a `base` record (docs/secrets.md, "Bases"), which previews' own never have. A preview's own variable never names the keys of an
+  refuses anyone else setting or removing it, renaming an environment that has it or changing its
+  expiry (previews deletes by slug, and its rules hold a trusted one's base only while it keeps the
+  slug previews gave it and an expiry), and an environment without it reads its base only by a
+  `base` record (docs/secrets.md, "Bases"), which previews' own never have. A restore of a project's
+  backup skips previews' environments: previews ensures them again. A preview's own variable never names the keys of an
   environment that asks (other than the base): only the rules hold a lasting approval, so setting
   one is 403, saying to put it in the rules, and one stored before resolves its preview as
   untrusted the same way. A save that changes `secrets.base` or `allow_production` (an approver's
