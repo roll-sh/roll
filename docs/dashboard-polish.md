@@ -3181,6 +3181,15 @@ The twenty-second review (of #2723-#2724, and a pass over repo browsing) found, 
   (a box each, and which is the default); a pull request's Squash toggle shows only where both are
   allowed.
 
+## A repo's pictures: links looked for again, and a list to take one down (#3059)
+
+- The sweep looks for a linked picture's link again once a day: one whose comment was deleted or
+  edited away (a deleted review comment too, which keeps its text) stops counting against the repo
+  and is deleted a week later unless something links it again (`checked_ms`, `unlinked_ms`). A
+  repo's writers list its pictures (`GET …/attachments`: newest first, who uploaded each, linked
+  or not, from outside or not, and the bytes that count), and its settings have a Pictures section
+  to take one down.
+
 ## Every watcher hears, and only readers (#TAG)
 
 - A repo's watchers (`all`) heard only the first 100, in the write of the comment, landing or new
@@ -3207,9 +3216,7 @@ Ranked by what a person notices first. The top item is in progress.
      one closes it; a branch made empty here would open an empty one.
    - A PDF is a download (see #2831).
    - No fork for a reader of a public repo; clone is HTTPS only.
-3. **The fortieth review's rest** (#3023-#3039): a linked picture stays counted after its comment
-   goes, and writers have no list of a repo's pictures to take one down (mark links when the text
-   is written); a PR merged on its host as a merge commit could record it as `landed_as`; a
+3. **The fortieth review's rest** (#3023-#3039): a PR merged on its host as a merge commit could record it as `landed_as`; a
    recovered queue batch's member has no `landed_onto`; a revert doesn't check `landed_as` is still
    on the branch; milestone events aren't written in the milestone's write, issues get none, and a
    deleted milestone writes none; the milestone page lists 200 PRs and 500 issues without "more";
