@@ -795,11 +795,12 @@ impl<'a> Guard<'a> {
         let untrusted = (data || (!lockdown && outside_record(&result["structuredContent"]))) && due(&self.marks.untrusted);
         // The mark keeps one source. A bot's read of its person's own profile is theirs, not an
         // org's (docs/code/bots.md §7.9), so it never hides another: any other read replaces it at
-        // once, and it replaces no other while that one's live.
-        let due_private = match &self.marks.private {
-            Some((_, what)) if what == PROFILE_READ && self.tool != PROFILE_READ => true,
-            Some((at, what)) if what != PROFILE_READ && self.tool == PROFILE_READ && now - at < WINDOW_MS => false,
-            m => due(m),
+        // once, and while another's is live a profile read keeps that source's name but still
+        // moves the hour on (it is private data too).
+        let (due_private, private_what) = match &self.marks.private {
+            Some((_, what)) if what == PROFILE_READ && self.tool != PROFILE_READ => (true, self.tool),
+            Some((at, what)) if what != PROFILE_READ && self.tool == PROFILE_READ && now - at < WINDOW_MS => (due(&self.marks.private), what.as_str()),
+            m => (due(m), self.tool),
         };
         let private = self.read_only && due_private && reads.private(self.code, self.tool, args, &result["structuredContent"]);
         if !(untrusted || private) || !matches!(self.code.caller(Some(bearer)), Ok(Caller::Owner { .. } | Caller::App { .. })) {
@@ -818,7 +819,7 @@ impl<'a> Guard<'a> {
             sql.execute(
                 "INSERT INTO mcp_flow_marks (token_hash, private_at, private_what) VALUES (?, ?, ?) \
                  ON CONFLICT (token_hash) DO UPDATE SET private_at = excluded.private_at, private_what = excluded.private_what",
-                params![self.token, now, self.tool],
+                params![self.token, now, private_what],
             )?;
         }
         Ok(true)
