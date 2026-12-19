@@ -1,7 +1,7 @@
 import { ArrowDown, ArrowUp, ChevronLeft, ChevronRight, Download, KeyRound, ListFilter, X } from "lucide-react";
 import { useEffect, useRef, useState } from "react";
 import { appsApi, type BrowseFilter, type BrowseOp, type TemplateField, type TemplateQuery } from "@/lib/apps-api";
-import { browseOf, kindOf, MAX_FILTERS, OPS, opsFor, PAGE, referencedView, sortedBy, type TableView, takesValue } from "@/lib/apps-browse";
+import { browseOf, hasKeyHint, kindOf, MAX_FILTERS, OPS, opsFor, PAGE, referencedView, sortedBy, type TableView, takesValue } from "@/lib/apps-browse";
 import { btn, input, panel } from "../ui";
 import { message } from "./shared";
 
@@ -19,9 +19,10 @@ const opLabel = (op: BrowseOp) => OPS.find((o) => o.op === op)?.label ?? op;
  * bar above adds filters that suit each type, a foreign key's cell opens the row it references,
  * and the pager moves 100 rows (of `estimate`, the table's, while nothing filters it). It sends
  * `browse` and roll builds the read; read-only, as the tab is. The view is `view`, kept in the URL
- * by whoever holds it (`onView`).
+ * by whoever holds it (`onView`). A foreign key's cell is plain text when `opens` says its table
+ * isn't one the reader can open (none: every one).
  */
-export function TableBrowser({ service, env, source, view, onView, estimate }: { service: string; env: string; source?: `pg:${string}`; view: TableView; onView: (v: TableView) => void; estimate?: number | null }) {
+export function TableBrowser({ service, env, source, view, onView, estimate, opens }: { service: string; env: string; source?: `pg:${string}`; view: TableView; onView: (v: TableView) => void; estimate?: number | null; opens?: (v: TableView) => boolean }) {
   const [answer, setAnswer] = useState<TemplateQuery | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [loading, setLoading] = useState(true);
@@ -148,12 +149,15 @@ export function TableBrowser({ service, env, source, view, onView, estimate }: {
                   {r.map((v, j) => {
                     const t = cell(v);
                     const ref = fields.get(shown[j])?.references;
+                    const to = ref && t !== null ? referencedView(view, ref, t) : null;
                     return (
                       <td key={j} title={t ?? undefined} className="max-w-[28rem] truncate px-3 py-1.5 align-top">
                         {t === null ? (
                           <span className="text-subtle">NULL</span>
-                        ) : ref ? (
-                          <button type="button" className="max-w-full truncate text-left text-accent hover:underline" title={`Open ${ref.table} where ${ref.column} = ${t}`} onClick={() => onView(referencedView(view, ref, t))}>
+                        ) : ref && to && opens && !opens(to) ? (
+                          <span title={`in ${to.db}.${to.table}, which this view can't open`}>{t}</span>
+                        ) : ref && to ? (
+                          <button type="button" className="max-w-full truncate text-left text-accent hover:underline" title={`Open ${ref.table} where ${ref.column} = ${t}`} onClick={() => onView(to)}>
                             {t}
                           </button>
                         ) : (
@@ -272,6 +276,7 @@ function AddFilter({ columns, fields, template, onAdd }: { columns: string[]; fi
               key={kind === "date" || kind === "timestamp" ? kind : "text"}
               autoFocus
               aria-label={op === "has_key" ? "Key" : "Value"}
+              title={op === "has_key" ? hasKeyHint(template) : undefined}
               type={kind === "date" ? "date" : kind === "timestamp" ? "datetime-local" : "text"}
               step={kind === "timestamp" ? 1 : undefined}
               className={`${input} py-1 font-mono text-[12px]`}

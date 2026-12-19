@@ -93,18 +93,24 @@ const PAGES: usize = 5;
 /// The ids one mark names.
 const IDS_MAX: usize = 200;
 
-/// A row's cause that a newer reply doesn't replace while it's unread: a mention, an issue given to
-/// them or a failed check stays what the row says until it's read (GitHub keeps the stronger reason).
-const KEEP: &str = "inbox.read_at IS NULL AND inbox.done_at IS NULL AND excluded.reason = 'reply' AND inbox.reason IN ('mention', 'assigned', 'review_requested', 'failed')";
+/// A row's cause that a newer reply or watcher's news doesn't replace while it's unread: a mention,
+/// something given to them or a failed check stays what the row says until it's read (GitHub keeps
+/// the stronger reason).
+const KEEP: &str = "inbox.read_at IS NULL AND inbox.done_at IS NULL AND excluded.reason IN ('reply', 'subscribed') AND inbox.reason IN ('mention', 'assigned', 'review_requested', 'failed')";
 
 /// Writes (or brings back as unread) `to`'s row for a subject, inside the write that caused it.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn put(c: &Conn<'_>, to: &str, reason: &str, kind: &str, subject: &str, repo: &str, actor: &str, comment: Option<&str>) -> code_sql::Result<()> {
-    // Muted, or the repo ignored: only a mention still reaches them (GitHub's: unsubscribed, but you were named).
+    // Muted: only a mention still reaches them (GitHub's: unsubscribed, but you were named).
     if reason != "mention" && !c.query("SELECT 1 FROM inbox_mutes WHERE owner_id = ? AND subject_kind = ? AND subject_id = ?", params![to, kind, subject], |r| r.get::<_, i64>(0))?.is_empty() {
         return Ok(());
     }
-    if reason != "mention" && !c.query("SELECT 1 FROM repo_watches WHERE repo_id = ? AND owner_id = ? AND level = 'ignore'", params![repo, to], |r| r.get::<_, i64>(0))?.is_empty() {
+    // The repo ignored: what's asked of them by name still reaches them (a mention, an assignment,
+    // a review request), and so does what they subscribed to themselves.
+    if !matches!(reason, "mention" | "assigned" | "review_requested")
+        && !c.query("SELECT 1 FROM repo_watches WHERE repo_id = ? AND owner_id = ? AND level = 'ignore'", params![repo, to], |r| r.get::<_, i64>(0))?.is_empty()
+        && c.query("SELECT 1 FROM inbox_follows WHERE owner_id = ? AND subject_kind = ? AND subject_id = ?", params![to, kind, subject], |r| r.get::<_, i64>(0))?.is_empty()
+    {
         return Ok(());
     }
     let t = code_store::now_ms();
@@ -153,7 +159,7 @@ pub(crate) fn reader(code: &Code, r: &RepoRow, name: &str) -> Result<Option<Stri
 
 /// Who a new comment on a subject tells, in the comment's own write: the people it mentions, then
 /// whoever opened the issue or pull request, then everyone else in the conversation (the people
-/// who commented, an issue's assignee), then those subscribed to it. Never its author.
+/// who commented, its assignee), then those subscribed to it. Never its author.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn comment(c: &Conn<'_>, kind: &str, subject: &str, repo: &str, author: &str, comment: &str, mentioned: &[String]) -> code_sql::Result<()> {
     let mut told: HashSet<&str> = HashSet::from([author]);
@@ -171,10 +177,7 @@ pub(crate) fn comment(c: &Conn<'_>, kind: &str, subject: &str, repo: &str, autho
         params![kind, subject],
         |r| r.get::<_, String>(0),
     )?);
-    if kind == "work" {
-        let assignee: Option<String> = c.query("SELECT assignee FROM work_items WHERE id = ?", [subject], |r| r.get(0))?.into_iter().next().flatten();
-        people.extend(assignee);
-    }
+    people.extend(c.query(&format!("SELECT assignee FROM {table} WHERE id = ?"), [subject], |r| r.get::<_, Option<String>>(0))?.into_iter().flatten());
     people.extend(followers(c, kind, subject)?);
     let mut n = 0;
     for to in people.iter().filter(|p| p.starts_with("own_")) {
@@ -207,10 +210,12 @@ pub(crate) fn outcome(c: &Conn<'_>, change: &str, repo: &str, reason: &str, by: 
     {
         put(c, to, reason, "change", change, repo, by.unwrap_or("roll"), None)?;
     }
-    // Those subscribed hear it landed or closed (`subscribed`: the row's state says which).
+    // Its assignee and those subscribed hear it landed or closed (`subscribed`: the row's state
+    // says which).
     if matches!(reason, "landed" | "closed") {
         let mut told: HashSet<String> = to.iter().cloned().chain(by.map(str::to_string)).collect();
-        for f in followers(c, "change", change)?.into_iter().take(REPLY_MAX).chain(watchers(c, repo)?) {
+        let assignee: Vec<String> = c.query("SELECT assignee FROM changes WHERE id = ?", [change], |r| r.get::<_, Option<String>>(0))?.into_iter().flatten().collect();
+        for f in assignee.into_iter().chain(followers(c, "change", change)?.into_iter().take(REPLY_MAX)).chain(watchers(c, repo)?) {
             if told.insert(f.clone()) {
                 put(c, &f, "subscribed", "change", change, repo, by.unwrap_or("roll"), None)?;
             }
@@ -297,6 +302,7 @@ pub(crate) fn review_comment(c: &Conn<'_>, thread: &str, repo: &str, author: &Re
         |r| r.get(0),
     )?;
     people.extend(c.query("SELECT opened_by FROM changes WHERE id = ?", [change.as_str()], |r| r.get::<_, Option<String>>(0))?.into_iter().flatten());
+    people.extend(c.query("SELECT assignee FROM changes WHERE id = ?", [change.as_str()], |r| r.get::<_, Option<String>>(0))?.into_iter().flatten());
     // Those subscribed to the pull request: a comment on its diff is a comment there too.
     people.extend(followers(c, "change", &change)?);
     for to in people.iter().filter(|p| p.starts_with("own_")).take(REPLY_MAX) {
