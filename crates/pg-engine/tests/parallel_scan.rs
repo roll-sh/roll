@@ -1840,9 +1840,11 @@ fn parallel_fetches_match_serial_inner() {
         ("SELECT sum(x) FROM big3 WHERE v >= 10", true),
     ] {
         assert!(out(&mut s, &format!("EXPLAIN (COSTS OFF) {q}")).iter().any(|l| l.contains("Index Scan using big3_v")), "{q}");
-        let started = pg_engine::exec::parscan::started();
+        // (This thread's scans, `started_here`: the process's count moves with the tests
+        // running beside this one, which failed it once in three runs of the binary.)
+        let started = pg_engine::exec::parscan::started_here();
         out(&mut s, q);
-        assert_eq!(pg_engine::exec::parscan::started() > started, workers, "{q}");
+        assert_eq!(pg_engine::exec::parscan::started_here() > started, workers, "{q}");
     }
 }
 
@@ -2738,6 +2740,81 @@ fn is_distinct_body() {
     assert_eq!(started(), before, "{q}: a user's `=` is no kernel");
 }
 
+/// A full sort over a list of a sequential scan's columns holds those columns as they are
+/// stored, picked out of the scan's rows (`ProjectNode::stored_rows`), and a sort of one
+/// column holds its datums so (`ExtSort::put_stored_datum`): the same rows in the same order
+/// as the sort of rows made one at a time, in memory and through runs; numerics of several
+/// scales that compare equal, NULLs, a column twice, columns in another order, a key the
+/// list leaves out, a numeric whose key doesn't pack. A filter, a computed column, a bound
+/// and keys that don't pack keep the sort of values.
+#[test]
+fn a_sort_holds_a_projections_columns_as_stored() {
+    on_session_thread(stored_pick_body);
+}
+
+fn stored_pick_body() {
+    use pg_engine::exec::nodes::{STORED_PICKED, STORED_SORTS};
+    use pg_engine::exec::parscan::without_serial_inline;
+    use std::sync::atomic::Ordering::Relaxed;
+    let dir = tempfile::tempdir().unwrap();
+    let engine = open(dir.path());
+    let mut s = engine.connect(1, "postgres", "postgres", "t").unwrap();
+    s.query("CREATE TABLE sp (id int, n numeric, m numeric, t text, k int8, b numeric)").unwrap();
+    for from in [1, 15001] {
+        s.query(&format!(
+            "INSERT INTO sp SELECT i, CASE WHEN i % 13 = 0 THEN NULL ELSE i * 7919 % 4000 - 2000 + CASE i % 3 WHEN 0 THEN 0.0 WHEN 1 THEN 0.50 ELSE 0.500 END END,              (i % 40) + CASE i % 3 WHEN 0 THEN 0.0 WHEN 1 THEN 0.00 ELSE 0.000 END, CASE WHEN i % 23 = 0 THEN NULL ELSE 'v' || i % 977 END,              (i::int8 * 1000003) % 99991 - 50000, CASE WHEN i % 5000 = 7 THEN 12345678901234567890.123456789 ELSE i % 50 END              FROM generate_series({from}, {}) i",
+            from + 14999
+        ))
+        .unwrap();
+        // (With storage format 5, ROLL_COLBLOCKS: rows of column blocks and of row blocks both.)
+        if from == 1 {
+            last_level_only(&s);
+        }
+    }
+    s.state.db.store.flush_memtables().unwrap();
+    let sorts = [
+        "SELECT m FROM sp ORDER BY 1",
+        "SELECT n FROM sp ORDER BY 1 DESC NULLS LAST",
+        "SELECT id FROM sp ORDER BY 1 DESC",
+        "SELECT k FROM sp ORDER BY 1",
+        "SELECT b FROM sp ORDER BY 1",
+        "SELECT id, m FROM sp ORDER BY id",
+        "SELECT m, id FROM sp ORDER BY 2 DESC",
+        "SELECT k, t, id FROM sp ORDER BY 1, 3",
+        "SELECT m, m, id FROM sp ORDER BY 3",
+        "SELECT t, id FROM sp ORDER BY k, id",
+        "SELECT id, n FROM sp ORDER BY id OFFSET 29000",
+        "SELECT x, y FROM (SELECT m AS y, k AS x, id FROM sp) z ORDER BY x",
+    ];
+    for mem in ["64kB", "1GB"] {
+        s.query(&format!("SET work_mem = '{mem}'")).unwrap();
+        for q in sorts {
+            let (before, picked) = (STORED_SORTS.load(Relaxed), STORED_PICKED.load(Relaxed));
+            let stored = out(&mut s, q);
+            assert_eq!(STORED_SORTS.load(Relaxed), before + 1, "{q} at {mem}: its columns held as stored");
+            assert!(STORED_PICKED.load(Relaxed) >= picked + 30_000, "{q} at {mem}: every row's columns picked");
+            let made = without_serial_inline(|| out(&mut s, q));
+            assert_eq!(STORED_SORTS.load(Relaxed), before + 1, "{q}: the serial scan's rows are made");
+            assert_eq!(stored.len(), if q.contains("OFFSET 29000") { 1000 } else { 30_000 }, "{q}");
+            assert_eq!(stored, made, "{q} at {mem}");
+        }
+    }
+    // (Not held so: a filter, a computed column, a key that doesn't pack (a string; a numeric
+    // beside an int4, seventeen bytes with their markers), a bound.)
+    let before = STORED_SORTS.load(Relaxed);
+    for q in [
+        "SELECT id, m FROM sp WHERE id % 7 <> 0 ORDER BY id",
+        "SELECT id, m + 1 FROM sp ORDER BY id",
+        "SELECT m + 1 FROM sp ORDER BY 1",
+        "SELECT t FROM sp ORDER BY 1",
+        "SELECT id, m FROM sp ORDER BY m, id",
+        "SELECT id, m FROM sp ORDER BY id LIMIT 10",
+    ] {
+        assert_eq!(out(&mut s, q), without_serial_inline(|| out(&mut s, q)), "{q}");
+    }
+    assert_eq!(STORED_SORTS.load(Relaxed), before, "sorts that hold rows as values");
+}
+
 /// A full sort over a sequential scan holds the scan's rows as they are stored
 /// (`SortNode::sort_stored`): the same rows in the same order as the sort of rows made one
 /// at a time, in memory and through runs, by one key and two, with NULLs, descending, with
@@ -2802,7 +2879,8 @@ fn stored_sort_body() {
         }
     }
     // (Not held so: a key that doesn't pack, keys of over sixteen bytes with their markers,
-    // a computed key, a filter, a bound, an unread column.)
+    // a computed key, a filter, a bound. A list of some of the columns is held so, picked
+    // out of the stored rows: `a_sort_holds_a_projections_columns_as_stored`.)
     let before = STORED_SORTS.load(Relaxed);
     for q in [
         "SELECT * FROM st ORDER BY t, id",
@@ -2810,12 +2888,6 @@ fn stored_sort_body() {
         "SELECT * FROM st ORDER BY k + 1, id",
         "SELECT * FROM st WHERE id > 5 ORDER BY r, id",
         "SELECT * FROM st ORDER BY r, id LIMIT 10",
-        "SELECT id, r FROM st ORDER BY r, id",
-        // (One column unread, `sm`, by a list that gives the keys out and by one that
-        // doesn't. Neither reaches the scan's own rule for an unread column, `parscan::stores`:
-        // with that rule gone both are sorts of values still. Its unit test holds it.)
-        "SELECT id, k, r, f, d, ts, ok, t FROM st ORDER BY r, id",
-        "SELECT id, k, f, d, ts, ok, t FROM st ORDER BY r, id",
     ] {
         assert_eq!(out(&mut s, q), without_serial_inline(|| out(&mut s, q)), "{q}");
     }
