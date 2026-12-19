@@ -31788,6 +31788,24 @@ counted nothing (`t::char(8) BETWEEN 'e10' AND 'e11'`: 18.6 2 idx_scan / 113 idx
 `a352_bpchar_ranges` (18.6) has the counts; the whole suite unchanged. Mutant: no expression branch fails it. Review:
 agent 361 (paths.rs).
 
+## A new backend's temporary schema is pending though a former backend left it (agent 352)
+
+Correctness, off the hot path; no cells. cand/a352-45, the flicker at temp:163 under the grouped regress run. temp.sql
+reconnects (`\c -`), sets `search_path TO 'pg_temp'`, asks `current_schema()` and PREPAREs: 18.6 answers "cannot
+PREPARE a transaction that has operated on temporary objects", because a new backend's temporary namespace is pending
+(`myTempNamespace` is per backend) and `fetch_search_path` makes it, AccessTempTableNamespace marking the transaction.
+roll took the schema's presence in the catalog for "made": `pg_temp_N` is named by the proc slot, a freed slot goes to
+its free list's tail, so whenever an earlier session of the run had held the slot and used a temporary table, the
+schema was there, `current_schema()` marked nothing, and the PREPARE went on to "prepared transactions are disabled".
+Now the session keeps `temp_ns` (myTempNamespace: set where it makes or names its temporary schema, `Ddl::temp_schema`
+and a statement naming `pg_temp`), and `current_schema` / `current_schemas` count its schema as there only with it
+(`path_schema_exists`; a creation rolled back is pending again, as AtEOXact_Namespace has it). `current_schemas` marks
+the transaction too where the pending schema is first (18.6's same `fetch_search_path`). Test:
+`session_state::temp_schema_pending_after_a_former_backend` (one client slot, so the second backend takes the first's;
+the output as on a fresh engine). temp.sql alone and in its schedule group (`PGREGRESS_GROUPS=1`, three runs): 211/211,
+as 18.6. Mutant: the presence check alone fails the test with the flicker's answer. The temp.sql-serial exception in
+363's gate switch can go.
+
 ## A LOCK waiting behind CREATE INDEX CONCURRENTLY holds a snapshot (agent 352)
 
 A correctness item off the hot path (a lock wait); no cells. cand/a352-38. In 18.6, a LOCK with no snapshot holds the
