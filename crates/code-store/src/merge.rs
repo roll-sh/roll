@@ -119,6 +119,9 @@ impl Store {
 /// Changesets one rebase replays at most (the lander's own limit is of the same kind).
 pub const REBASE_MAX: usize = 250;
 
+/// The paths a branch's commits touched, and their authors (name, email).
+type BranchPaths = (std::collections::BTreeSet<crate::RepoPath>, Vec<(String, String)>);
+
 /// Why a rebase stopped short of a result (nothing it made is referenced).
 #[derive(Debug, PartialEq, Eq)]
 pub enum RebaseStop {
@@ -188,7 +191,7 @@ impl Store {
     /// The paths a branch's first-parent chain from `head` touched until it reaches `base`'s own
     /// first-parent line, and its commits' authors (name, email), newest first, once each. More
     /// than [`REBASE_MAX`] changesets, or no way down, is [`RebaseStop::TooLong`].
-    fn branch_paths(&self, repo: &str, head: &ChangesetId, base: &ChangesetId) -> anyhow::Result<Result<(std::collections::BTreeSet<crate::RepoPath>, Vec<(String, String)>), RebaseStop>> {
+    fn branch_paths(&self, repo: &str, head: &ChangesetId, base: &ChangesetId) -> anyhow::Result<Result<BranchPaths, RebaseStop>> {
         let mut paths = std::collections::BTreeSet::new();
         let mut authors: Vec<(String, String)> = Vec::new();
         let mut cur = *head;
