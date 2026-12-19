@@ -3181,7 +3181,7 @@ The twenty-second review (of #2723-#2724, and a pass over repo browsing) found, 
   (a box each, and which is the default); a pull request's Squash toggle shows only where both are
   allowed.
 
-## A repo's pictures: links looked for again, and a list to take one down (#TAG)
+## A repo's pictures: links looked for again, and a list to take one down (#3059)
 
 - The sweep looks for a linked picture's link again once a day: one whose comment was deleted or
   edited away (a deleted review comment too, which keeps its text) stops counting against the repo
