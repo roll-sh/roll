@@ -45145,6 +45145,17 @@ Before a head the suite now waits for a waiting measurement only while no batch 
 (the measurement waits for that too) and 10 minutes at most (cand/a363-16): it had stood its
 30 minutes for one that back-to-back gates kept out.
 
+**A measurement asked for twice** (cand/a363-21). On 2026-12-19 the full suite's head
+ded6d24d73 stood 37 minutes between its checked tests and its crash stages, and two
+measurements (agents 356's and 360's) 68 minutes: each wrapper had called
+`tools/train-wait.sh --measure` itself and was marked as measuring; then it ran tools/lane.sh,
+which calls it again; a head had begun in between, so that second call waited for the head,
+and the head's crash and power stages waited for the wrapper's mark. `--measure` now looks at
+its caller's ancestors: inside a marked measurement it does not wait for the full suite again
+(a batch train it still waits for). tools/test-full.py has the case (the old script fails it:
+"the wrapper's lane.sh waited for the suite's head"). Broken by hand that night: the two marks
+moved out of ~/.cache/pg-engine-measure, no process touched.
+
 **dist binaries, built once** (cand/a363-20). A measured pair is two dist builds, about 50
 minutes each of fat LTO, and the base arm is one of a few commits (origin's head, a landed
 candidate) that every agent measuring against it built again. tools/dist.sh keeps each build's

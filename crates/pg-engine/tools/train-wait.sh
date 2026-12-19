@@ -21,6 +21,13 @@
 #                                     exits, and a crash or power stage of the full suite waits
 #                                     for it; while it waits here it is marked as waiting, and
 #                                     the full suite lets it go first before its next run
+#                                     A caller inside a marked measurement (a wrapper that asked
+#                                     here itself and then runs tools/lane.sh, which asks again)
+#                                     doesn't wait for the full suite a second time: a head that
+#                                     began in between waits for the wrapper's mark before its
+#                                     crash and power stages, and the second call waited for the
+#                                     head (2026-12-19: head ded6d24d73 and two measurements stood
+#                                     so for 68 minutes). It still waits for a batch train.
 #   tools/train-wait.sh --measuring   (the full suite's) return once no marked measurement runs
 #   tools/train-wait.sh --waiters     exit 0 while a measurement waits
 # Marks: one file per process in $PG_ENGINE_MEASURE_DIR (default ~/.cache/pg-engine-measure),
@@ -55,15 +62,24 @@ case ${1:-} in
     exit 0 ;;
   --measure)
     mkdir -p "$MD"
-    ident $$ >"$MD/waiting.$$"
-    trap 'rm -f "$MD/waiting.$$"' EXIT INT TERM
+    # (The caller and its ancestors: one of them marked as measuring already?)
+    p=$PPID ADMITTED=
+    while [ -n "$p" ] && [ "$p" -gt 1 ]; do
+      o=$(cat "$MD/running.$p" 2>/dev/null)
+      if [ -n "$o" ] && [ "$(ident "$p")" = "$o" ]; then ADMITTED=1; break; fi
+      p=$(sed 's/.*) //' "/proc/$p/stat" 2>/dev/null | awk '{print $2}')
+    done
+    if [ -z "$ADMITTED" ]; then
+      ident $$ >"$MD/waiting.$$"
+      trap 'rm -f "$MD/waiting.$$"' EXIT INT TERM
+    fi
     MEASURE=1 ;;
 esac
 UNITS='pg-engine-batch-train*'
 [ "${1:-}" = -q ] && UNITS="$UNITS coord-queue-*"
 N=${TRAIN_WAIT_READINGS:-3} SECS=${TRAIN_WAIT_SECONDS:-40}
 busy() {
-  [ -n "${MEASURE:-}" ] && full_running && return 0
+  [ -n "${MEASURE:-}" ] && [ -z "${ADMITTED:-}" ] && full_running && return 0
   if [ -n "${TRAIN_WAIT_BUSY:-}" ]; then sh -c "$TRAIN_WAIT_BUSY"; return; fi
   [ -n "$(systemctl --user list-units --no-legend --state=active $UNITS 2>/dev/null)" ]
 }

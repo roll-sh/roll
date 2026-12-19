@@ -414,6 +414,36 @@ def check(script):
     subprocess.run(['sh', str(s.script.with_name('train-wait.sh')), '--measuring'], env=lane_env, capture_output=True, text=True, timeout=30)
     expect(lane.wait(timeout=30), 0, 'lane.sh\'s exit')
     assert time.time() - started >= 1.4, 'train-wait.sh --measuring returned while lane.sh\'s command ran'
+    # A wrapper that asks train-wait.sh --measure itself and then runs tools/lane.sh (which asks
+    # again), with a head of the suite begun in between: the head's crash and power stages wait
+    # for the wrapper's mark, so lane.sh's call must not wait for the head (each stood waiting
+    # for the other, 2026-12-19). Its command starts while the head runs, and the suite's wait
+    # ends when the wrapper does.
+    wrap_env = dict(lane_env, PG_ENGINE_MEASURE_DIR=str(s.root / 'measure-wrap'))
+    (s.bt / 'full/running').unlink()
+    tools = s.script.parent
+    wrapper = subprocess.Popen(['sh', '-c', f'sh {tools}/train-wait.sh --measure && touch {s.root}/wrap-admitted && '
+                                f'while [ ! -e {s.root}/head-began ]; do sleep 0.05; done; '
+                                f'sh {tools}/lane.sh a 30 sh -c "date +%s.%N >{s.root}/wrap-started; sleep 1"'],
+                               env=wrap_env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    while not (s.root / 'wrap-admitted').exists() and wrapper.poll() is None:
+        time.sleep(0.05)
+    head = subprocess.Popen(['sleep', '12'])
+    (s.bt / 'full/running').write_text(f"{head.pid} {open(f'/proc/{head.pid}/stat').read().rsplit(') ', 1)[1].split()[19]}\n")
+    t0 = time.time()
+    (s.root / 'head-began').touch()
+    suite = subprocess.Popen(['sh', str(tools / 'train-wait.sh'), '--measuring'], env=wrap_env, stdout=subprocess.DEVNULL)
+    expect(wrapper.wait(timeout=30), 0, 'the wrapper\'s exit')
+    ended = time.time()
+    assert head.poll() is None, f'the wrapper\'s lane.sh waited for the suite\'s head ({ended - t0:.1f} s)'
+    assert suite.poll() is None or ended - t0 < 0.5, 'the suite did not wait for the wrapper\'s measurement'
+    expect(suite.wait(timeout=10), 0, 'train-wait.sh --measuring')
+    # (Outside a marked measurement the head is waited for, as before.)
+    other = subprocess.Popen(['sh', str(tools / 'train-wait.sh'), '--measure'], env=wrap_env, stdout=subprocess.DEVNULL)
+    time.sleep(1.0)
+    assert other.poll() is None and head.poll() is None, 'a measurement of its own started while the suite ran a head'
+    head.kill(); head.wait()
+    expect(other.wait(timeout=10), 0, 'train-wait.sh --measure after the head')
     s.close()
 
 
