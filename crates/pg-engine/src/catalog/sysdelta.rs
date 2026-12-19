@@ -96,7 +96,7 @@ fn globals_same(a: &Catalog, b: &Catalog) -> bool {
         && a.class_has_subclass == b.class_has_subclass
         && a.class_has_triggers == b.class_has_triggers
         && a.had_triggers == b.had_triggers
-        && a.colstats == b.colstats
+        && same_values(&a.colstats, &b.colstats)
         && a.array_names == b.array_names
         && a.composite_domains == b.composite_domains
         && a.multirange_schemas == b.multirange_schemas

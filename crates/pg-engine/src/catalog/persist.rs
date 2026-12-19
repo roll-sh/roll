@@ -496,7 +496,7 @@ stored_fields! {
         rel_tablespace = 35 by_value,
         subscriptions = 36 by_value,
         publications = 37 by_ptr,
-        colstats = 38 by_value,
+        colstats = 38 by_ptr,
         ts_configs = 39 by_ptr,
         ts_dicts = 40 by_ptr,
         ts_parsers = 41 by_ptr,

@@ -777,7 +777,11 @@ impl Ddl<'_, '_> {
             }
         }
         st.slots = slots;
-        let rows = self.cat.colstats.entry(reloid).or_default();
+        if !self.cat.colstats.contains_key(&reloid) {
+            self.cat.colstats.insert(reloid, Arc::default());
+        }
+        let Some(rows) = self.cat.colstats.get_mut(&reloid) else { unreachable!() };
+        let rows = Arc::make_mut(rows);
         rows.retain(|r| !(r.attnum == attnum && r.inherit == inherited));
         rows.push(st);
         rows.sort_by_key(|r| (r.attnum, r.inherit));
@@ -943,6 +947,7 @@ pub(crate) fn clear_attribute_stats(ctx: &ExecCtx, a: &[Value]) -> Result<()> {
     let attnum = pos as i16 + 1;
     let reloid = target.rel.oid();
     if let Some(rows) = d.cat.colstats.get_mut(&reloid) {
+        let rows = Arc::make_mut(rows);
         let before = rows.len();
         rows.retain(|r| !(r.attnum == attnum && r.inherit == inherited));
         if rows.len() != before {

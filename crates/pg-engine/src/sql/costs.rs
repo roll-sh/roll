@@ -2926,7 +2926,7 @@ mod hist_ineq_tests {
             }],
         };
         let mut cat = Catalog::default();
-        cat.colstats.insert(v.table.oid, vec![s]);
+        cat.colstats.insert(v.table.oid, Arc::new(vec![s]));
         let fmt = FormatCtx::default();
         let est = Est {
             cat: &cat,
@@ -2938,7 +2938,7 @@ mod hist_ineq_tests {
             user: None,
             same_rel: false,
         };
-        test(&est, &v, &cat.colstats[&v.table.oid][0]);
+        test(&est, &v, &cat.colstats.get(&v.table.oid).unwrap()[0]);
     }
 
     fn close(actual: f64, expected: f64) {

@@ -2120,9 +2120,11 @@ pub struct Catalog {
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub publications: BTreeMap<u32, Arc<pubsub::Publication>>,
     /// pg_statistic: ANALYZE's per-column statistics of each relation (a table, or an
-    /// index's expression columns).
+    /// index's expression columns). Shared by the catalog's copies (`PMap`, each relation's
+    /// rows behind an `Arc`): a statement's copy and its commit's comparison don't go through
+    /// every analyzed relation's histograms.
     #[serde(default)]
-    pub colstats: BTreeMap<u32, Vec<ColStats>>,
+    pub colstats: pmap::PMap<Arc<Vec<ColStats>>>,
     /// CREATE TEXT SEARCH CONFIGURATION / DICTIONARY / PARSER / TEMPLATE objects (the
     /// built-in ones aren't stored).
     #[serde(default)]

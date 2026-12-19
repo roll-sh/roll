@@ -147,9 +147,11 @@ fn catalog_survives_restarts_and_rollbacks() {
     let mut s = engine.connect(2, "postgres", "postgres", "t").unwrap();
     assert_eq!(catalog(&mut s), before);
     assert!(rows(&mut s, "SELECT relname FROM pg_class WHERE relname IN ('rolled', 'undone')").is_empty());
-    // And it goes on from there: new objects get new oids, dropped ones stay gone.
-    run(&mut s, "CREATE TABLE s.after (a int);\nDROP TABLE s.kept");
+    // And it goes on from there: new objects get new oids, dropped ones stay gone, a
+    // relation's statistics analyzed again are stored as changed (`colstats`, by pointer).
+    run(&mut s, "CREATE TABLE s.after (a int);\nDROP TABLE s.kept;\nINSERT INTO s.t (m) VALUES ('ok');\nANALYZE s.t");
     let again = catalog(&mut s);
+    assert_ne!(again[15], before[15], "the new row's NULL x changes its stanullfrac");
     drop(s);
     engine.shutdown();
     drop(engine);

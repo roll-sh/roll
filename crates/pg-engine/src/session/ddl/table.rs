@@ -5209,6 +5209,7 @@ impl Ddl<'_, '_> {
                 }
                 for r in rels {
                     if let Some(rows) = self.cat.colstats.get_mut(&r) {
+                        let rows = Arc::make_mut(rows);
                         rows.retain(|s| r != t.oid || s.attnum != idx as i16 + 1);
                         if r != t.oid {
                             rows.clear();

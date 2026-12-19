@@ -1350,6 +1350,7 @@ impl<'c, 'a> Ddl<'c, 'a> {
             .collect();
         for (r, a) in gone {
             if let Some(rows) = cat.colstats.get_mut(&r) {
+                let rows = std::sync::Arc::make_mut(rows);
                 rows.retain(|s| s.attnum != a);
                 if rows.is_empty() {
                     cat.colstats.remove(&r);

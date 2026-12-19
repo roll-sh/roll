@@ -1221,7 +1221,7 @@ fn value_cmp(
 
 /// Replace a relation's statistics rows for these columns (others are kept).
 fn store(
-    all: &mut std::collections::BTreeMap<u32, Vec<ColStats>>,
+    all: &mut crate::catalog::pmap::PMap<std::sync::Arc<Vec<ColStats>>>,
     rel: u32,
     inherit: bool,
     computed: Vec<ColStats>,
@@ -1229,7 +1229,11 @@ fn store(
     if computed.is_empty() {
         return;
     }
-    let rows = all.entry(rel).or_default();
+    if !all.contains_key(&rel) {
+        all.insert(rel, Default::default());
+    }
+    let Some(rows) = all.get_mut(&rel) else { unreachable!() };
+    let rows = std::sync::Arc::make_mut(rows);
     for st in computed {
         rows.retain(|r| !(r.attnum == st.attnum && r.inherit == inherit));
         rows.push(st);

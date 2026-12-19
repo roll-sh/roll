@@ -4619,7 +4619,7 @@ fn generate_raw(table: SysTable, ctx: &ExecCtx, only: Option<u32>, out: &mut Out
                 {
                     continue;
                 }
-                for st in rows {
+                for st in rows.iter() {
                     let Some(att) = names.get(st.attnum as usize - 1).filter(|n| !n.is_empty())
                     else {
                         continue;

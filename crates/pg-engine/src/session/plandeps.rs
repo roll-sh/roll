@@ -21,7 +21,7 @@ struct Rel {
     seq: Option<Arc<Sequence>>,
     stats: Option<RelStats>,
     filenode: Option<u32>,
-    cols: Option<Vec<ColStats>>,
+    cols: Option<std::sync::Arc<Vec<ColStats>>>,
     acl: Vec<ObjAcl>,
     policies: Vec<Arc<Policy>>,
     triggers: Vec<Arc<Trigger>>,
