@@ -762,6 +762,14 @@ impl Source for CodeSource {
         Ok(crate::ports::BotAsked { comment: asked.comment, bot: asked.bot, session: asked.session, turn: asked.turn, url, again: asked.again })
     }
 
+    async fn person_writes(&self, change: &str, person: &roll_auth::SignedIn, what: crate::engine::CodeWrite) -> anyhow::Result<bool> {
+        // Each route takes write on the change's repo: the work item's (`writable`), and the
+        // comment's and review's as previews asks of them (a bot's asker, a grant's `write`).
+        match what {
+            crate::engine::CodeWrite::Comment | crate::engine::CodeWrite::Review | crate::engine::CodeWrite::Work => Ok(self.code.person_writes_change(person, change)?),
+        }
+    }
+
     async fn work_item(&self, change: &str, title: &str, body: &str, labels: &[&str], outside: bool) -> anyhow::Result<Option<(u64, String)>> {
         let Some(c) = self.code.db.change(change)? else { return Ok(None) };
         let Some(r) = self.code.db.repo_by_id(&c.repo_id)? else { return Ok(None) };

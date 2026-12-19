@@ -1389,8 +1389,10 @@ async fn no_previews_answer_shows_a_credential_to_a_grant_that_cant_reveal() {
 /// own request to roll code would be (MCP gap review 16): Ada's token that writes previews and
 /// the repo's code is listed her repo's bots, asks one about a note (her comment on the change)
 /// and makes the note a work item, where her token that only reads the code is refused each,
-/// saying why. Her session's rules hold only her projects' products, never roll code: they
-/// don't decide a write there.
+/// saying why. A session's rules hold only its person's projects' products, never roll code, so
+/// on a session roll code decides for the person: Bob, a developer in her project (who writes its
+/// previews) with no rights on `ada/web`, neither resolves her note (a review on the change as
+/// him) nor makes it a work item, and nothing is written; Ada's own session does both.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_persons_token_that_writes_the_repo_asks_a_previews_bot() {
     let home = tempfile::tempdir().unwrap();
@@ -1468,6 +1470,32 @@ async fn a_persons_token_that_writes_the_repo_asks_a_previews_bot() {
         let (s, refused) = call(Some(reads), post.clone(), path.clone(), body).await;
         assert!(s == 403 && refused["error"].as_str().is_some_and(|e| e.contains("writes ada/web's code: this grant doesn't")), "{path}: {s} {refused}");
     }
+    // Bob's session, a developer in her project: he writes its previews, but not ada/web's code,
+    // so roll code says no to a review on the change as him and to a work item on the repo.
+    let bobs = sign_in(&http, &api, &home.path().join("outbox"), "bob@example.com").await;
+    let bob_session: serde_json::Value = http.get(format!("{api}/v1/accounts/session")).header("cookie", &bobs).send().await.unwrap().json().await.unwrap();
+    let bob_csrf = bob_session["csrf"].as_str().unwrap().to_string();
+    let bob = |method: reqwest::Method, path: String| {
+        let req = http.request(method, format!("{api}{path}")).header("cookie", &bobs).header("origin", DASHBOARD).header("x-roll-csrf", &bob_csrf);
+        async move {
+            let r = req.send().await.unwrap_or_else(|e| panic!("{path}: {e}"));
+            (r.status().as_u16(), r.json::<serde_json::Value>().await.unwrap_or_default())
+        }
+    };
+    let invite = ok(call(None, post.clone(), format!("/v1/workspace/projects/{project}/invites"), Some(serde_json::json!({ "email": "bob@example.com", "role": "developer" }))).await);
+    let invite = invite["url"].as_str().unwrap().split("token=").nth(1).unwrap().to_string();
+    ok(bob(post.clone(), format!("/v1/workspace/invites/{invite}/accept")).await);
+    ok(bob(get.clone(), format!("/v1/previews/{preview}")).await);
+    let reviews = || call(Some(TOKEN), get.clone(), format!("/v1/code/changes/{change}/reviews"), None);
+    let reviewed = ok(reviews().await);
+    for then in ["resolve", "work"] {
+        let (s, refused) = bob(post.clone(), format!("/v1/previews/{preview}/notes/{note}/{then}")).await;
+        assert!(s == 403 && refused["error"].as_str().is_some_and(|e| e.contains("writes ada/web's code: this grant doesn't")), "{then}: {s} {refused}");
+    }
+    assert_eq!(ok(reviews().await), reviewed, "no review on the change as Bob");
+    let work = || call(Some(TOKEN), get.clone(), "/v1/code/repos/ada/web/work".into(), None);
+    assert!(ok(work().await).as_array().is_some_and(Vec::is_empty), "no work item");
+
     let conversation = || call(Some(TOKEN), get.clone(), format!("/v1/code/changes/{change}/comments"), None);
     let before = ok(conversation().await);
 
@@ -1479,8 +1507,15 @@ async fn a_persons_token_that_writes_the_repo_asks_a_previews_bot() {
     assert!(s == 201 && asked["bot"] == "rev" && asked["comment"].is_string(), "{s} {asked}");
     let after = ok(conversation().await);
     assert!(before.to_string().matches("@rev can you fix this?").count() == 0 && after.to_string().matches("@rev can you fix this?").count() == 1, "one comment, after the token that writes asked: {after}");
-    let (s, work) = call(Some(writes), post, format!("/v1/previews/{preview}/notes/{note}/work"), None).await;
-    assert!(s == 200 && work["number"].is_u64(), "{s} {work}");
+    let (s, made) = call(Some(writes), post.clone(), format!("/v1/previews/{preview}/notes/{note}/work"), None).await;
+    assert!(s == 200 && made["number"].is_u64(), "{s} {made}");
+    // Ada's session: she writes ada/web, so roll code lets her (the same item, once a note), and
+    // her resolve is said on the change as her.
+    let (s, again) = call(None, post.clone(), format!("/v1/previews/{preview}/notes/{note}/work"), None).await;
+    assert!(s == 200 && again["number"] == made["number"], "{s} {again}");
+    ok(call(None, post, format!("/v1/previews/{preview}/notes/{note}/resolve"), None).await);
+    let said = ok(reviews().await);
+    assert!(said.as_array().is_some_and(|r| r.len() > reviewed.as_array().unwrap().len()), "her resolve is said on the change: {said}");
 }
 
 /// A search cluster homed in a project its owner doesn't manage, with no hand-over ever decided for
