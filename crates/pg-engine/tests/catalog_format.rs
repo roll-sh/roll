@@ -244,6 +244,10 @@ fn a_format_3_data_directory_opens_and_upgrades() {
     let engine = open(dir.path());
     let mut s = engine.connect(3, "postgres", "postgres", "t").unwrap();
     assert_eq!((read_all(&mut s), rows(&mut s, names)), after);
+    // A plain DETACH of a partition written in format 3 (its parent's column NOT NULL): the
+    // match of the parent's constraints with the partition's (`detach_unmatched`) finds them.
+    run(&mut s, "ALTER TABLE s1.part DETACH PARTITION s1.part1");
+    assert_eq!(rows(&mut s, "SELECT count(*) FROM pg_inherits WHERE inhrelid = 's1.part1'::regclass"), ["[Int8(0)]"]);
     engine.shutdown();
 }
 

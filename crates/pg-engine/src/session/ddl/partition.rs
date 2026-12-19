@@ -2809,10 +2809,12 @@ fn detach_unmatched(parent: &Table, t: &Table) -> Result<()> {
         .iter()
         .filter(|pc| match pc.kind {
             ConstraintKind::Check { .. } => !has(&|k, n| matches!(k, ConstraintKind::Check { .. }) && n == pc.name),
-            ConstraintKind::NotNull { column } => {
-                let col = parent.columns.get(column).and_then(|c| t.column_index(&c.name));
-                !has(&|k, _| matches!(k, ConstraintKind::NotNull { column: c } if Some(*c) == col))
-            }
+            // (A column NOT NULL by its flag alone counts too: a catalog written before not-null
+            // constraints were records has no record behind it, and 18.6's always has one.)
+            ConstraintKind::NotNull { column } => match parent.columns.get(column).and_then(|c| t.column_index(&c.name)) {
+                Some(i) => !t.columns[i].not_null && !has(&|k, _| matches!(k, ConstraintKind::NotNull { column: c } if *c == i)),
+                None => true,
+            },
             _ => false,
         })
         .count();
