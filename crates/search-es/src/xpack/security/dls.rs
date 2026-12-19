@@ -193,7 +193,7 @@ impl FieldFilter {
     /// left empty are dropped.
     pub fn filter_source(&self, v: Value) -> Value {
         match v {
-            Value::Obj(m) => Value::Obj(self.filter_map(m, "")),
+            Value::Obj(m) => Value::Obj(self.filter_map(m, "", true)),
             other => other,
         }
     }
@@ -247,7 +247,15 @@ impl FieldFilter {
     /// A `fields` (or stored fields) response map, keyed by full field paths, without the
     /// hidden fields.
     pub fn filter_fields(&self, m: Map) -> Map {
-        self.filter_map(m, "")
+        self.filter_map(m, "", true)
+    }
+
+    /// [`FieldFilter::filter_fields`] for values read from a `_source` this filter filtered
+    /// already (a hit's `fields`, its unmapped values included): the hidden fields are left
+    /// out and nothing is masked a second time. A mask of a mask is a second hash of one
+    /// value, where a masked field answers the one `_source` prints.
+    pub fn hide_fields(&self, m: Map) -> Map {
+        self.filter_map(m, "", false)
     }
 
     /// A hit's doc value fields, keyed by full field paths, without the fields hidden from what
@@ -256,18 +264,18 @@ impl FieldFilter {
         m.into_iter().filter(|(k, _)| self.allows_field(k)).collect()
     }
 
-    fn filter_map(&self, m: Map, prefix: &str) -> Map {
+    fn filter_map(&self, m: Map, prefix: &str, mask: bool) -> Map {
         let mut out = Map::new();
         for (k, v) in m {
             let path = if prefix.is_empty() { k.clone() } else { format!("{prefix}.{k}") };
-            if let Some(v) = self.filter_value(v, &path) {
+            if let Some(v) = self.filter_value(v, &path, mask) {
                 out.insert(k, v);
             }
         }
         out
     }
 
-    fn filter_value(&self, v: Value, path: &str) -> Option<Value> {
+    fn filter_value(&self, v: Value, path: &str, mask: bool) -> Option<Value> {
         match v {
             Value::Obj(m) => {
                 if !self.may_allow_under(path) {
@@ -276,15 +284,15 @@ impl FieldFilter {
                     // `items` `[{}]` (checked on OpenSearch 3.9.0).
                     return self.keeps_emptied(path).then(|| Value::Obj(Map::new()));
                 }
-                let inner = self.filter_map(m, path);
+                let inner = self.filter_map(m, path, mask);
                 (!inner.is_empty() || self.keeps_emptied(path)).then_some(Value::Obj(inner))
             }
             Value::Arr(a) => {
-                let kept: Vec<Value> = a.into_iter().filter_map(|x| self.filter_value(x, path)).collect();
+                let kept: Vec<Value> = a.into_iter().filter_map(|x| self.filter_value(x, path, mask)).collect();
                 (!kept.is_empty()).then_some(Value::Arr(kept))
             }
             _ if !self.allows(path) => None,
-            leaf => Some(match (self.mask_of(path), leaf) {
+            leaf => Some(match (self.mask_of(path).filter(|_| mask), leaf) {
                 (Some(rule), Value::Str(s)) => Value::Str(self.mask(rule, &s)),
                 (_, leaf) => leaf,
             }),
