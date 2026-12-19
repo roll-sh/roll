@@ -1310,7 +1310,9 @@ person: only when they manage the owner and are attended (§4.4), and only their
 other is a 404). Each is a receipt on the turn with Undo (`routine.created` drops it,
 `routine.updated` puts it back, only while the routine is as that change left it: one changed
 since is a 409 `stale`). A routine runs as its maker, unattended, on the credential §3.4
-decides for unattended work.
+decides for unattended work. A routine acts as whoever wrote its current words: an edit makes
+its editor its maker, within the grant they edited it with, and an Undo puts back the previous
+words with the previous maker and what they were asked within, never the undoer's.
 
 - **Still admins'.** A member doesn't make routines: an unattended run spends the owner's
   unattended credential (§3.4, §6.6), whose use is the admins' to decide, and nothing would cap a

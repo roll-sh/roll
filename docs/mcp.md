@@ -1005,7 +1005,9 @@ settings) or where they send (a bucket's notifications and replication), never f
   id in the other, a resolver that fails) is an ordinary deploy, and the flow guard asks.
   Deploying the bot's own branch (`revision`) is agent-written code going live, so the guard
   still asks. For a routine that's a parked card (docs/code/bots.md §5.12). A routine's standing
-  approval answers a rule's ask about exactly this deploy, never the guard.
+  approval answers a rule's ask about exactly this deploy, never the guard, and only while the
+  grant the routine was made with (the one its turns are asked within, §5.14) allows the deploy on
+  its own: what that grant asks or refuses, a standing approval never passes.
 - Not covered: a git push isn't an MCP call (the agent's git does it with the token), so it's the
   API's and isn't guarded.
 
