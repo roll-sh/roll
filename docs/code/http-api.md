@@ -1087,7 +1087,8 @@ GET|POST /v1/code/email/unsubscribe?t= → a small page    every mail's one-clic
       email off; no session needed. 400 for a link roll didn't sign
 GET|PUT|DELETE /v1/code/repos/{owner}/{repo}/watch → {level: "participating" | "all" | "ignore"}    a person watching a repo
       (GitHub's Watch). `all`: every pull request and issue a person opens there, every comment, and every landing or
-      close writes their row (`subscribed`; imports, which no person opened, tell nobody); `ignore`: only what's asked
+      close writes their row (`subscribed`; imports, which no person opened, tell nobody), every watcher who reads the
+      repo then, a couple of seconds after (queued in the write that caused it, then told a page at a time); `ignore`: only what's asked
       of them by name (a mention, an assignment, a review request) and what they subscribed to themselves; `participating` (no row, the default): what they take part in. PUT {level} (400 for another word), DELETE
       (back to participating): the person's own (403 `not_a_person` for any other token); anyone else reads
       `participating`. Readers of the repo (404 otherwise)

@@ -874,6 +874,7 @@ impl Code {
         hosts::start(&code);
         mail::start(&code);
         attachments::start(&code);
+        inbox::start_fanout(&code);
         Ok(code)
     }
 
