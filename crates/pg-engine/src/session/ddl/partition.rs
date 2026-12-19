@@ -1219,6 +1219,7 @@ impl Ddl<'_, '_> {
         }
         // (DetachPartitionFinalize's map of the parent's columns onto the partition's.)
         detach_attr_map(&self.cat, &parent, t, self.search_path())?;
+        detach_unmatched(&parent, t)?;
         if pending {
             self.fk_ref_detach_remove(&mut parent, t)?;
         } else {
@@ -2792,6 +2793,34 @@ fn detach_attr_map(cat: &crate::catalog::Catalog, parent: &Table, t: &Table, sea
             Some(_) => continue,
         };
         return Err(Error::new(code::DATATYPE_MISMATCH, "could not convert row type").detail(detail));
+    }
+    Ok(())
+}
+
+/// RemoveInheritance's match of the parent's CHECK constraints (by name) and not-null ones (by
+/// column, mapped by name) with the partition's. A concurrent detach's partition can lack one:
+/// a parent's SET NOT NULL or ADD CONSTRAINT between the detach's transactions reaches no
+/// partition pending detach, and its FINALIZE then fails, the detach left pending, as 18.6's
+/// does (an internal error there too).
+fn detach_unmatched(parent: &Table, t: &Table) -> Result<()> {
+    let has = |f: &dyn Fn(&ConstraintKind, &str) -> bool| t.constraints.iter().any(|c| f(&c.kind, &c.name));
+    let unmatched = parent
+        .constraints
+        .iter()
+        .filter(|pc| match pc.kind {
+            ConstraintKind::Check { .. } => !has(&|k, n| matches!(k, ConstraintKind::Check { .. }) && n == pc.name),
+            ConstraintKind::NotNull { column } => {
+                let col = parent.columns.get(column).and_then(|c| t.column_index(&c.name));
+                !has(&|k, _| matches!(k, ConstraintKind::NotNull { column: c } if Some(*c) == col))
+            }
+            _ => false,
+        })
+        .count();
+    if unmatched > 0 {
+        return Err(Error::new(
+            code::INTERNAL_ERROR,
+            format!("{unmatched} unmatched constraints while removing inheritance from \"{}\" to \"{}\"", t.name, parent.name),
+        ));
     }
     Ok(())
 }

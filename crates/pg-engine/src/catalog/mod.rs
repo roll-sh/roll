@@ -4348,6 +4348,17 @@ impl Catalog {
         self.children.get(&oid).map_or(&[], Vec::as_slice)
     }
 
+    /// `children(oid)`, and the partitions of `oid` a detach-pending view leaves out
+    /// (`detach_view`): what pg_depend ties to `oid`'s objects whatever a snapshot sees (a
+    /// partition's copy of a foreign key goes with the parent's, its detach pending or not).
+    pub fn children_with_detached(&self, oid: u32) -> Vec<u32> {
+        let mut out = self.children(oid).to_vec();
+        if let Some(v) = &self.view {
+            out.extend(v.omitted.iter().filter(|(p, _)| *p == oid).map(|(_, c)| *c));
+        }
+        out
+    }
+
     /// Every parent with its direct children (the inheritance index; pg_inherits' rows).
     pub fn inheritance(&self) -> impl Iterator<Item = (&u32, &Vec<u32>)> {
         self.children.iter()

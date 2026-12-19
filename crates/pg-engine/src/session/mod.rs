@@ -4534,6 +4534,15 @@ pub(crate) fn end_txn_midway(ctx: &ExecCtx, commit: bool, chain: bool) -> Result
         next.backend_proc = Some(ctx.sess.proc.clone());
         ctx.sess.proc.set_owner(next.id);
         next.lock_timeout = t.lock_timeout;
+        // (statement_timeout is the statement's, across its transactions: a CONCURRENTLY
+        // command's waits in its later ones time out as 18.6's do. transaction_timeout runs
+        // from each StartTransaction.)
+        next.deadline = t.deadline;
+        next.deadlock_timeout = t.deadlock_timeout;
+        let tt = ctx.sess.settings.borrow().hot().transaction_timeout;
+        if tt > 0 {
+            next.txn_deadline = Some(std::time::Instant::now() + std::time::Duration::from_millis(tt as u64));
+        }
         next.seq_last = t.seq_last.clone();
         next
     };

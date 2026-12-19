@@ -251,3 +251,36 @@ fn same_pid_old_session_end_preserves_new_idle_statistics() {
         e.shutdown();
     });
 }
+
+/// statement_timeout holds for the whole of a CREATE INDEX CONCURRENTLY, the waits of its later
+/// transactions too (`end_txn_midway`): its wait for an older snapshot times out as 18.6's
+/// does, the index left INVALID, where it waited for the snapshot to go.
+#[test]
+fn statement_timeout_covers_a_concurrent_index_builds_waits() {
+    on_thread(|| {
+        let dir = tempfile::tempdir().unwrap();
+        let e = open(dir.path());
+        let mut a = e.connect(1, "postgres", "postgres", "t").unwrap();
+        rows(&mut a, "CREATE TABLE cto (x int); INSERT INTO cto VALUES (1); BEGIN ISOLATION LEVEL REPEATABLE READ; SELECT count(*) FROM cto");
+        let e2 = e.clone();
+        let (done, got) = std::sync::mpsc::channel();
+        std::thread::Builder::new()
+            .stack_size(64 << 20)
+            .spawn(move || {
+                let mut b = e2.connect(2, "postgres", "postgres", "t").unwrap();
+                let mut out = String::new();
+                for stmt in statements("SET statement_timeout = '300ms'; CREATE INDEX CONCURRENTLY cto_x ON cto (x)") {
+                    out.push_str(&render(&stmt, &engine_query(&mut b, &stmt)));
+                }
+                let _ = done.send(out);
+            })
+            .unwrap();
+        let out = got.recv_timeout(Duration::from_secs(20));
+        rows(&mut a, "COMMIT");
+        let out = out.expect("the index build outwaited its statement_timeout");
+        assert!(out.contains("canceling statement due to statement timeout"), "{out}");
+        assert_eq!(rows(&mut a, "SELECT indisvalid FROM pg_index WHERE indexrelid = 'cto_x'::regclass"), ["f"]);
+        drop(a);
+        e.shutdown();
+    });
+}

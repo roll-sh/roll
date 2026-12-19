@@ -678,8 +678,8 @@ impl Wanted {
                 let t = cat.tables.ix().con_owner.get(&oid)?.keys().next()?;
                 self.words.push(cat.tables.get(&t)?.name.clone());
                 self.with_attached(cat, t);
-                for c in cat.children(t) {
-                    self.with_attached(cat, *c);
+                for c in cat.children_with_detached(t) {
+                    self.with_attached(cat, c);
                 }
             }
             TRIGGER => {
