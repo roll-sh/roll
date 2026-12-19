@@ -235,17 +235,24 @@ pub fn migrate(code: &Code) -> Result<usize> {
     if super::mark(code, MIGRATED)?.is_some() {
         return Ok(0);
     }
-    // Per installation: the owners of its repos, its repos' GitHub owner ids, and the account login.
-    let mut seen: BTreeMap<u64, (Vec<String>, Vec<Option<u64>>, String)> = BTreeMap::new();
+    /// One installation's connected repos: their roll owners, GitHub's ids for their owners, and
+    /// the account's login.
+    #[derive(Default)]
+    struct Seen {
+        owners: Vec<String>,
+        ids: Vec<Option<u64>>,
+        account: String,
+    }
+    let mut seen: BTreeMap<u64, Seen> = BTreeMap::new();
     for r in super::linked_repos(code)? {
         let Some(l) = super::link_of(&r) else { continue };
-        let e = seen.entry(l.installation_id).or_insert_with(|| (Vec::new(), Vec::new(), l.owner.clone()));
-        e.0.push(r.owner_id.clone());
-        e.1.push(l.repository_owner_id);
+        let e = seen.entry(l.installation_id).or_insert_with(|| Seen { account: l.owner.clone(), ..Default::default() });
+        e.owners.push(r.owner_id.clone());
+        e.ids.push(l.repository_owner_id);
     }
     let now = crate::db::now();
     let mut bind = Vec::new();
-    for (inst, (owners, ids, account)) in seen {
+    for (inst, Seen { owners, ids, account }) in seen {
         let Some(owner) = owners.first().filter(|o| owners.iter().all(|x| x == *o)) else { continue };
         // A personal owner, and the GitHub id of the person behind it.
         let personal = code.db.owner_by_id(owner)?.is_some_and(|o| o.kind == crate::model::OwnerKind::User);
