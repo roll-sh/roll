@@ -112,6 +112,34 @@ fn sets_branches(caller: &Caller) -> bool {
     caller.principal == "operator" || (caller.runtime && caller.principal == crate::access::PREVIEWS)
 }
 
+/// The label roll previews puts on each environment it ensures (`labels.preview`): its trusted
+/// ones read a base that asks for approved reveals by previews' rules (`crate::lasting::PreviewRead`),
+/// not by a `base` record. roll previews' alone ([`roll_previews`]): nobody else sets, changes or
+/// removes it.
+pub(crate) const PREVIEW_LABEL: &str = "preview";
+
+/// Whether `caller` is roll previews, as rolld calls roll secrets for it: the deployment's own
+/// token (`Api`, rolld's previews/secrets.rs; never an admin's session, whose maker is a person),
+/// or its in-process consumer. Never told by a label.
+pub(crate) fn roll_previews(caller: &Caller) -> bool {
+    (caller.principal == "operator" && caller.maker.is_none()) || (caller.runtime && caller.principal == crate::access::PREVIEWS)
+}
+
+/// Whether what `by` (a record's `made_by`, [`Caller::did`]) made, roll previews made.
+pub(crate) fn by_roll_previews(by: &str) -> bool {
+    by == "operator" || by == crate::access::PREVIEWS
+}
+
+/// 403 unless `caller` is roll previews, when `from` (the labels there) and `to` (the labels
+/// asked for) disagree on [`PREVIEW_LABEL`]: a trusted ephemeral environment that loses it reads
+/// its base only by a `base` record, and one that gains it would read it by previews' rules.
+fn preview_label(caller: &Caller, from: &BTreeMap<String, String>, to: &BTreeMap<String, String>) -> Result<()> {
+    if from.get(PREVIEW_LABEL) != to.get(PREVIEW_LABEL) && !roll_previews(caller) {
+        return Err(Error::Forbidden(format!("the {PREVIEW_LABEL} label is roll previews' own: only previews sets, changes or removes it")));
+    }
+    Ok(())
+}
+
 const ENV_COLUMNS: &str = "id, project_id, slug, name, position, kind, base_id, labels, expires_at, protected, approvals, approvers, created_at";
 /// What reads select: the columns above, and the ones added since.
 const ENV_SELECT: &str = "id, project_id, slug, name, position, kind, base_id, labels, expires_at, protected, approvals, approvers, created_at, max_age_days, notify_host, COALESCE(trusted, 0), branches, approval_ttl_days, bypass, COALESCE(step_up, 0), COALESCE(reveal_approval, 0)";
@@ -536,6 +564,7 @@ impl Secrets {
         }
         if let Some(l) = &e.labels {
             names::labels(l)?;
+            preview_label(caller, &env.labels, l)?;
         }
         if e.branches.is_some() && env.kind != Kind::Ephemeral {
             return Err(Error::BadRequest("branches are an ephemeral environment's (a preview's branched resources)".into()));
@@ -604,11 +633,11 @@ impl Secrets {
     /// The caller a read of `slug` runs as: an ephemeral environment that isn't trusted never reads
     /// a protected one (its base, an import or a reference), nor a sensitive key, whoever reads it
     /// (roll apps running a fork's preview included), since the code running with it wasn't vetted.
-    /// A trusted preview's whose rules no longer hold a lasting approval for what it reads where
-    /// reveals wait on approval reads the same way ([`Secrets::preview_env_unheld`]).
+    /// A trusted one that reads an environment that asks for approved reveals by something nothing
+    /// holds (its base, a reference) reads the same way ([`Secrets::ephemeral_unheld`]).
     pub(crate) fn caller_for(&self, project: &str, slug: &str, caller: &Caller) -> Result<Caller> {
         let env = self.db.read(|c| by_slug(c, project, slug))?;
-        if env.kind == Kind::Ephemeral && (!env.trusted || self.preview_env_unheld(&env)?) { Ok(self.untrusted(project, caller)?.not_runtime()) } else { Ok(caller.clone()) }
+        if env.kind == Kind::Ephemeral && (!env.trusted || self.ephemeral_unheld(&env)?) { Ok(self.untrusted(project, caller)?.not_runtime()) } else { Ok(caller.clone()) }
     }
 
     /// `caller` as a consumer running code nobody vetted (a check, a sandbox, a preview): kept out
@@ -634,6 +663,7 @@ impl Secrets {
         let name = new.name.clone().unwrap_or_else(|| title(&new.slug));
         names::env_name(&name)?;
         names::labels(&new.labels)?;
+        preview_label(caller, &BTreeMap::new(), &new.labels)?;
         let kind = new.kind.unwrap_or(if new.base.is_some() { Kind::Ephemeral } else { Kind::Standard });
         if kind == Kind::Standard && (new.base.is_some() || new.expires_at.is_some() || new.ttl_minutes.is_some() || !new.secrets.is_empty()) {
             return Err(Error::BadRequest("only an ephemeral environment has a base, an expiry or secrets to create it with".into()));
@@ -651,11 +681,14 @@ impl Secrets {
         };
         let path = names::path(new.path.as_deref().unwrap_or("/"))?;
         // An ephemeral environment shows its base's values: whoever makes one must be able to
-        // read them.
+        // read them. A trusted one reads them for as long as it's there: where the base asks for
+        // approved reveals, that's a lasting approval (its `base` record, below), never a look.
         if let Some(b) = &new.base {
-            caller.need(Action::Reveal, &Scope::at(project, b, &path))?;
             if new.trusted {
+                caller.need_ungated(Action::Reveal, &Scope::at(project, b, &path))?;
                 caller.need(Action::Admin, &Scope::at(project, b, &path))?;
+            } else {
+                caller.need(Action::Reveal, &Scope::at(project, b, &path))?;
             }
         }
         if new.trusted && kind != Kind::Ephemeral {
@@ -674,16 +707,17 @@ impl Secrets {
         let items = self.prepare(project, &new.slug, &items, caller)?;
         let env = self.db.write(|c| {
             free(c, project, &new.slug)?;
-            let base = match &new.base {
+            let base_row = match &new.base {
                 Some(b) => {
                     let b = by_slug(c, project, b)?;
                     if b.kind != Kind::Standard {
                         return Err(Error::BadRequest("a base is a standard environment".into()));
                     }
-                    Some(b.id)
+                    Some(b)
                 }
                 None => None,
             };
+            let base = base_row.as_ref().map(|b| b.id.clone());
             let position = match kind {
                 Kind::Standard => c.query_row("SELECT COALESCE(MAX(position), -1) + 1 FROM environments WHERE project_id = ? AND kind = 'standard'", [project], |r| r.get(0))?,
                 Kind::Ephemeral => 1_000_000,
@@ -707,6 +741,14 @@ impl Secrets {
                 env.branches = branched.clone();
             }
             audit::record(c, self.keys()?, project, caller, "environment.create", Some(&env.slug), None, &[], &format!("created {} environment {}", kind.as_str(), env.slug), now)?;
+            // Trusted on a base that asks for approved reveals: everyone who reads it reads every
+            // value of the base, lasting access (a `base`), but roll previews' own, which its
+            // rules hold.
+            if let Some(b) = base_row.as_ref().filter(|b| env.trusted && crate::gated_links::gated(b))
+                && !(roll_previews(caller) && env.labels.contains_key(PREVIEW_LABEL))
+            {
+                crate::gated_links::make_base(c, self.keys()?, caller, &env, b, now)?;
+            }
             if !items.is_empty() {
                 crate::write::apply(c, &dek, self.keys()?, &env, &items.items, crate::write::Via::Write, "created with the environment", caller, now)?;
             }
@@ -932,7 +974,7 @@ impl Secrets {
                 if reveal_approval {
                     // References and imports into it from the project's other environments keep
                     // resolving: recorded as made before it (gated_links.rs).
-                    crate::gated_links::record_before(c, &env, now)?;
+                    crate::gated_links::record_before(c, Some(&dek), &env, now)?;
                     let n = lasting_registrations(c, &env)?;
                     summary.push_str(&format!(" ({n} registration{} made before it keep running", if n == 1 { "" } else { "s" }));
                     if let Some(by) = &person_schedule {

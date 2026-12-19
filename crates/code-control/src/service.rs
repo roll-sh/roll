@@ -358,18 +358,30 @@ impl Code {
         self.db.repo_by_id(id)?.ok_or_else(|| Error::NotFound(format!("repository {id}")))
     }
 
+    /// A new repo. A GitHub source from an installation bound to the owner
+    /// (`github::bindings`) is imported by anyone with write on the owner's repos; otherwise
+    /// creating one is the owner's to manage.
     pub async fn create_repo(self: &Arc<Self>, caller: &Caller, input: &Value) -> Result<RepoRow> {
-        self.create_repo_with(caller, input, None).await
-    }
-
-    /// [`Code::create_repo`]; a GitHub source is checked with the authorization kept under
-    /// `signin` (a person's own owner: a bot's import their card approved, docs/code/bots.md
-    /// §4.6) instead of the target owner's, and for the admin too.
-    pub(crate) async fn create_repo_with(self: &Arc<Self>, caller: &Caller, input: &Value, signin: Option<&str>) -> Result<RepoRow> {
         let s = |k: &str| input.get(k).and_then(Value::as_str);
         let owner_name = s("owner").ok_or_else(|| Error::Invalid("owner is required".into()))?;
         let owner = self.owner_or_404(owner_name)?;
-        if !Self::owns(caller, &owner.id) {
+        let github_spec = match input.get("source") {
+            Some(Value::Object(o)) if o.contains_key("github") => Some(crate::github::spec(&o["github"])?),
+            _ => None,
+        };
+        // The installation's binding, read once: the owner's own, another's, or none.
+        let bound = match &github_spec {
+            Some(spec) => crate::github::bindings::bound_to(self, spec.installation_id)?,
+            None => None,
+        };
+        let bound_here = bound.as_deref() == Some(owner.id.as_str());
+        // A GitHub source is never an agent's or bot's own token's (a bot asks its person, §4.6),
+        // whoever its token names; the owner's bound installation is anyone's with write.
+        let may = match &github_spec {
+            Some(_) => crate::github::bindings::may_import(caller, &owner.id) && (bound_here || Self::owns(caller, &owner.id)),
+            None => Self::owns(caller, &owner.id),
+        };
+        if !may {
             return Err(if *caller == Caller::Anonymous { Error::Unauthorized } else { Error::Forbidden(format!("not allowed to create repositories for {}", owner.name)) });
         }
         let name = names::repo(s("name").unwrap_or("")).map_err(Error::Unprocessable)?;
@@ -393,15 +405,16 @@ impl Code {
                 None
             }
             Some(Value::Object(o)) if o.contains_key("github") => {
-                // Any installation's repositories could be imported with the admin token (see
-                // `api::github_installations`); anyone else only what their own GitHub
-                // authorization reaches (`github::people`).
-                let spec = crate::github::spec(&o["github"])?;
-                match signin {
-                    Some(person) if Self::manages(caller, &owner.id) => crate::github::people::check_reach(self, person, &spec).await?,
-                    Some(_) => return Err(Error::Forbidden(format!("not allowed to connect repositories for {}", owner.name))),
-                    None if *caller != Caller::Admin => crate::github::people::check_import(self, caller, &owner.id, &spec).await?,
-                    None => {}
+                // The owner's own installation: its token decides what's there (`prepare`). Another
+                // owner's: never through this one (the operator excepted). None bound: any
+                // installation's repositories with the admin token; anyone else only what their own
+                // GitHub authorization reaches (`github::people`, the fallback).
+                let spec = github_spec.clone().unwrap_or_else(|| unreachable!("a github source has a spec"));
+                match (&bound, caller) {
+                    _ if bound_here => {}
+                    (_, Caller::Admin) => {}
+                    (Some(_), _) => return Err(Error::Forbidden(format!("installation {} isn't connected to {}: connect GitHub in {}'s settings", spec.installation_id, owner.name, owner.name))),
+                    (None, _) => crate::github::people::check_import(self, caller, &owner.id, &spec).await?,
                 }
                 Some(crate::github::prepare(self, &spec).await?)
             }

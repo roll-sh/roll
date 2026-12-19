@@ -60,7 +60,9 @@ const CHANGE_EVENTS: [&str; 5] = ["change", "check", "landed", "queue", "review"
 pub struct ApiRouter(pub Router, pub Arc<std::sync::OnceLock<Router>>);
 
 /// What a relayed call carries from the request that caused it: the caller's headers (its token
-/// and agent headers, which the gate decides again) and the client's address the gate saw.
+/// and agent headers, which the gate decides again), the client's address the gate saw, and
+/// whether it came through roll's MCP server (`roll_auth::mcp::hop_mark`, kept as a fleet's
+/// forward keeps it), so roll secrets never lets the relayed call spend a person's approval.
 #[derive(Clone)]
 pub struct Forward {
     pub headers: HeaderMap,
@@ -74,6 +76,9 @@ impl<S: Send + Sync> axum::extract::FromRequestParts<S> for Forward {
         let mut extensions = axum::http::Extensions::new();
         if let Some(ip) = parts.extensions.get::<roll_auth::ClientIp>() {
             extensions.insert(*ip);
+        }
+        if let Some(mark) = roll_auth::mcp::hop_mark(&parts.extensions) {
+            roll_auth::mcp::from_hop(&mut extensions, mark);
         }
         Ok(Forward { headers: parts.headers.clone(), extensions })
     }

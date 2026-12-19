@@ -383,7 +383,7 @@ pub(crate) const COLUMNS: &[(&str, &str, &str)] = &[
     ("bot_memory", "untrusted", "INTEGER NOT NULL DEFAULT 0"),
     ("bot_memory", "confirmed_by", "TEXT"),
     ("bot_turns", "untrusted", "INTEGER"),
-    // Whether it may use its person's GitHub sign-in to find and import repositories (§4.6).
+    // Whether it may use its owner's GitHub connection to find and import repositories (§4.6).
     ("bots", "github_signin", "INTEGER NOT NULL DEFAULT 1"),
     // The repo a chat turn works in, when roll queued it for one (an import's next turn, §4.6).
     ("bot_turns", "repo_id", "TEXT"),
@@ -431,7 +431,7 @@ pub struct BotRow {
     pub reports_to: Option<String>,
     /// Full access follows current rights, including on repositories added later.
     pub full_access: bool,
-    /// It may use its person's GitHub sign-in (§4.6): list what it reaches, import from it.
+    /// It may use its owner's GitHub connection (§4.6): list what it reaches, import from it.
     pub github_signin: bool,
 }
 

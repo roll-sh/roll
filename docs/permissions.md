@@ -1482,7 +1482,13 @@ take only signed requests, so nobody outside the cluster can put a path there. O
   has no token to forward, so the hop names the grant (`x-roll-code-acting: <grant id>`,
   `roll_cluster::Acting`, signed with a tag of its own) and the owner's gate acts for it again
   (rolld's `act_as_from_hop`: only from a verified hop, never beside a token), looking the grant up
-  as it is now.
+  as it is now;
+- a call through roll's MCP server stays one (`x-roll-code-mcp`, signed with a tag of its own;
+  docs/mcp.md, "How it works"): `agent` for a call the first node's gate decided as an agent's, and
+  `mcp` for any other, a person's session's included. `accept_forwarded` turns it back into
+  `roll_auth::AgentCall` or `roll_auth::mcp::McpHop` before the gate runs, so the products'
+  `through_mcp_server` holds on the owner, and a route only a person's own session may call
+  refuses it there too. A hop without it is unmarked, and an unsigned one is a 401.
 
 ### People's sessions
 
