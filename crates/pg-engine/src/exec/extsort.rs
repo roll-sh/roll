@@ -94,6 +94,12 @@ pub struct ExtSort {
     /// tuplesort_begin_datum (PostgreSQL's sort input is one column, the one read): that
     /// column; its values aren't counted in memory.
     datum: Option<usize>,
+    /// The one column's values were computed since a tuple was last formed of them (an
+    /// expression's result over the rows below: `made_datum`): tuplesort_putdatum copies such
+    /// a varlena with the four-byte header it has, where one read from a formed tuple has
+    /// the short one when it fits. (A sort of two columns or more forms tuples: every
+    /// varlena that fits is short in them.)
+    datum_made: bool,
     mem: SortMem,
     rows: Vec<Row>,
     /// Once the first run is written, the rows of the next ones packed as they come.
@@ -143,6 +149,32 @@ impl Sorted {
             Sorted::Merge(m) => m.next(ctx),
             Sorted::MergePacked(m) => m.next_packed(ctx),
             Sorted::Stored(s) => s.next(),
+        }
+    }
+}
+
+impl Sorted {
+    /// `next` up to `n` times, the rows thrown away (an OFFSET's, `Node::skip_rows`): how many
+    /// there were. Rows the sort holds in memory are passed over, values dropped and encoded
+    /// rows never made; a merge's are read off its runs as `next` reads them.
+    pub fn skip(&mut self, n: u64, ctx: &ExecCtx) -> Result<u64> {
+        fn pass<T>(it: &mut std::vec::IntoIter<T>, n: u64) -> u64 {
+            let k = (it.len() as u64).min(n);
+            if k > 0 {
+                it.nth(k as usize - 1);
+            }
+            k
+        }
+        match self {
+            Sorted::Mem(it) => Ok(pass(it, n)),
+            Sorted::Stored(s) => Ok(pass(&mut s.order, n)),
+            Sorted::Merge(_) | Sorted::MergePacked(_) => {
+                let mut k = 0;
+                while k < n && self.next(ctx)?.is_some() {
+                    k += 1;
+                }
+                Ok(k)
+            }
         }
     }
 }
@@ -222,6 +254,7 @@ impl ExtSort {
                     .collect();
                 if let [c] = cols[..] { Some(c) } else { None }
             },
+            datum_made: false,
             mask,
             order: None,
             held: Vec::new(),
@@ -326,6 +359,16 @@ impl ExtSort {
     /// PostgreSQL's sort is of one column's datums (`datum`).
     pub(super) fn is_datum(&self) -> bool {
         self.datum.is_some()
+    }
+
+    /// The one column of a sort of datums (`datum`).
+    pub(super) fn datum_col(&self) -> Option<usize> {
+        self.datum
+    }
+
+    /// Before the first row: the sort's one column is an expression's result (`datum_made`).
+    pub(super) fn made_datum(&mut self) {
+        self.datum_made = true;
     }
 
     /// An input row (of the input's columns), narrowed by `narrow` to be held.
@@ -509,7 +552,11 @@ impl ExtSort {
                 8
             } else {
                 let text = |v: &Value, t: &DataType| crate::types::text::format_value(v, t, ctx.fmt());
-                crate::catalog::relsize::datum_width(v, ty, &text) as i64
+                let w = crate::catalog::relsize::datum_width(v, ty, &text) as i64;
+                // (A short varlena is its bytes and one: unpacked, its bytes and four. Only a
+                // varlena has the two headers, and one stored plain has four either way.)
+                let short = w <= 127 && crate::catalog::relsize::typlen(ty) == -1 && !crate::catalog::relsize::plain_storage(ty);
+                if self.datum_made && short { w + 3 } else { w }
             };
             return (0, 4 + n + trail);
         }

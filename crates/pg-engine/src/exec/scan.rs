@@ -8470,7 +8470,7 @@ impl Node for ScanNode {
             }
             k = 1;
         }
-        let unmade = self.par.is_none() && self.plan.limit.is_none() && !self.point && self.plain_rows();
+        let unmade = self.par.is_none() && !self.point && self.plain_rows();
         while k < n {
             if !unmade {
                 if self.next(ctx)?.is_none() {
@@ -8478,6 +8478,12 @@ impl Node for ScanNode {
                 }
                 k += 1;
                 continue;
+            }
+            // (The scan's own bound, a LIMIT's with its OFFSET, `ScanPlan::limit`: no row
+            // past it, as `next` gives none.)
+            let room = self.plan.limit.map_or(usize::MAX, |l| l.saturating_sub(self.emitted));
+            if room == 0 {
+                break;
             }
             ctx.check()?;
             if !self.next_raw_ref(ctx)? {
@@ -8494,7 +8500,7 @@ impl Node for ScanNode {
             self.count_row(ctx);
             // (And the rows after it in the batch that it would hand out next, `pass_run`:
             // their pages pruned as the scan passes them, counted together.)
-            let run = self.pass_run_upto(ctx, true, usize::try_from(n - k - 1).unwrap_or(usize::MAX));
+            let run = self.pass_run_upto(ctx, true, usize::try_from(n - k - 1).unwrap_or(usize::MAX).min(room - 1));
             self.count_rows(ctx, run as u32);
             self.emitted += 1 + run;
             k += 1 + run as u64;

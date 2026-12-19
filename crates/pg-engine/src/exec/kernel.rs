@@ -1072,6 +1072,9 @@ fn compile_node(e: &Expr) -> Option<K> {
         Expr::Or(args) => K::Or(args.iter().map(compile).collect::<Option<_>>()?),
         Expr::Not(a) => K::Not(Box::new(compile(a)?)),
         Expr::IsNull(a, neg) => K::IsNull(Box::new(compile(a)?), *neg),
+        // (`a IS [NOT] DISTINCT FROM b`, the comparison that takes NULLs: by the terms above,
+        // `is_distinct`.)
+        Expr::IsDistinct(a, b, neg, eq) => is_distinct(a, b, *neg, eq)?,
         Expr::Call(def, args, DataType::Float8) if args.len() == 2 && def.strict && !def.spread && let Some(f) = crate::ext::vector::distance_kernel(def.imp) => {
             K::Dist(f, Box::new([compile(&args[0])?, compile(&args[1])?]))
         }
@@ -1184,6 +1187,28 @@ fn compile_node(e: &Expr) -> Option<K> {
         ),
         _ => return None,
     })
+}
+
+/// `a IS [NOT] DISTINCT FROM b` in the kernel's own terms: distinct when one of the two is
+/// NULL and the other isn't, or neither is and `a = b` isn't true; never NULL. Each operand a
+/// column or a constant (it is read more than once), the `=` the operator's own built-in
+/// `=`, and one the kernel compiles as it compiles a filter's own `a = b` (so a comparison it
+/// doesn't take there, a user-defined `=`, one under a collation that isn't bytewise, a row's
+/// or an array's, leaves the filter to the row path as before). A filter with one was no
+/// kernel at all: a scan of column blocks made every row to test it.
+fn is_distinct(a: &Expr, b: &Expr, neg: bool, eq: &std::sync::Arc<crate::sql::func::FuncDef>) -> Option<K> {
+    let simple = |e: &Expr| compile(e).filter(|k| matches!(k, K::Col(_) | K::Const(_)));
+    if eq.name != "=" || eq.oid >= crate::catalog::FIRST_USER_OID || eq.args.len() != 2 || !eq.strict {
+        return None;
+    }
+    let equal = compile(&Expr::Call(eq.clone(), vec![a.clone(), b.clone()], DataType::Bool))?;
+    let null = |e: &Expr, not: bool| Some(K::IsNull(Box::new(simple(e)?), not));
+    let distinct = K::Or(vec![
+        K::And(vec![null(a, false)?, null(b, true)?]),
+        K::And(vec![null(a, true)?, null(b, false)?]),
+        K::And(vec![null(a, true)?, null(b, true)?, K::Not(Box::new(equal))]),
+    ]);
+    Some(if neg { K::Not(Box::new(distinct)) } else { distinct })
 }
 
 /// `x [NOT] IN (…)` as `K::IntIn`: an integer `x`, every item an integer constant (or NULL)

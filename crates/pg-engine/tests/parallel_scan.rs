@@ -2479,9 +2479,8 @@ fn seq_projected_body() {
     use pg_engine::exec::scan::SEQ_SKIPPED;
     for (q, unmade) in [
         ("SELECT * FROM sp OFFSET 19990", 19989),
-        // (A LIMIT with the OFFSET is the scan's own bound, `ScanPlan::limit`: its rows are
-        // made, as before. Left for the next candidate.)
-        ("SELECT id, k FROM sp LIMIT 4 OFFSET 12345", 0),
+        // (A LIMIT with the OFFSET is the scan's own bound too, `ScanPlan::limit`.)
+        ("SELECT id, k FROM sp LIMIT 4 OFFSET 12345", 12344),
         // (A system column is a value the projection makes: its rows are made.)
         ("SELECT ctid, t FROM sp OFFSET 19996", 0),
         ("SELECT k FROM sp OFFSET 30000", 19999),
@@ -2498,6 +2497,29 @@ fn seq_projected_body() {
         assert_eq!(got, out(&mut s, &made), "{q}");
     }
     assert!(out(&mut s, "SELECT 1 / (id - 5) FROM sp OFFSET 100")[0].starts_with("ERROR: division by zero"));
+    // (An OFFSET over a Sort: the sort's rows passed over in what it holds, `SortNode::skip_rows`,
+    // counted by `SORT_SKIPPED`; the rows after them are the sorted rows' tail, in memory and
+    // through runs.)
+    use pg_engine::exec::nodes::SORT_SKIPPED;
+    for mem in ["64kB", "1GB"] {
+        s.query(&format!("SET work_mem = '{mem}'")).unwrap();
+        for (q, off, counted) in [
+            ("SELECT * FROM sp ORDER BY id DESC", 19990, true),
+            ("SELECT k, id FROM sp ORDER BY k, id", 15000, true),
+            ("SELECT id, t FROM sp ORDER BY k NULLS FIRST, id", 19000, true),
+            ("SELECT t FROM sp ORDER BY id", 19995, false),
+            ("SELECT id FROM sp ORDER BY id", 25000, false),
+        ] {
+            let all = out(&mut s, q);
+            let before = SORT_SKIPPED.load(Relaxed);
+            let got = out(&mut s, &format!("{q} OFFSET {off}"));
+            if counted {
+                assert_eq!(SORT_SKIPPED.load(Relaxed) - before, off - 1, "{q} OFFSET {off} at {mem}: rows passed over in the sort");
+            }
+            assert_eq!(got, all[(off as usize).min(all.len())..], "{q} OFFSET {off} at {mem}");
+        }
+    }
+    s.query("RESET work_mem").unwrap();
     // (Under EXPLAIN ANALYZE the scan returns the skipped rows, each counted: none passed
     // over unmade. And a locking statement's OFFSET: the rows it skips are locked with the
     // ones it gives, as PostgreSQL's LockRows under its Limit locks them; the rows it never
@@ -2615,6 +2637,105 @@ fn seq_projected_body() {
     let ids: Vec<i64> = out(&mut s, "SELECT id FROM spd").iter().map(|r| r[6..r.len() - 2].parse().unwrap()).collect();
     assert_eq!(ids.len(), 60000);
     assert!(ids.windows(2).any(|w| w[0] > w[1]), "rows out of their keys' order");
+}
+
+/// `a IS [NOT] DISTINCT FROM b` is a term of a scan's filter kernel (`kernel::is_distinct`): a
+/// filter with one runs in the scan's workers (it ran on the statement's thread a row at a
+/// time, no kernel at all), and keeps the rows the same test spelled with `=`, `<>` and IS
+/// NULL keeps: a column against a constant, a NULL constant and another column, integers,
+/// numerics and strings, NULLs on either side. Where the operands aren't a column or a
+/// constant, or the `=` is a user's, the filter is left to the row path as before.
+#[test]
+fn is_distinct_from_is_a_kernel_term() {
+    on_session_thread(is_distinct_body);
+}
+
+fn is_distinct_body() {
+    let dir = tempfile::tempdir().unwrap();
+    let engine = open(dir.path());
+    let mut s = engine.connect(1, "postgres", "postgres", "t").unwrap();
+    s.query("CREATE TABLE dt (id int, a int, b int, n numeric, t text, big int8)").unwrap();
+    for part in 0..4 {
+        s.query(&format!(
+            "INSERT INTO dt SELECT i, CASE WHEN i % 7 = 0 THEN NULL ELSE i % 5 END, CASE WHEN i % 11 = 0 THEN NULL ELSE i % 3 END, \
+             CASE WHEN i % 13 = 0 THEN NULL ELSE (i % 4) + 0.50 END, CASE WHEN i % 17 = 0 THEN NULL ELSE 'B' || (i % 6) END, i % 5 \
+             FROM generate_series({}, {}) i",
+            1 + part * 20000,
+            (part + 1) * 20000
+        ))
+        .unwrap();
+        if part == 1 {
+            last_level_only(&s);
+        }
+    }
+    s.state.db.store.flush_memtables().unwrap();
+    // (A parallel plan whatever the table's size: the probe is whether the filter is a kernel
+    // the workers can run.)
+    s.query("ANALYZE dt; SET max_parallel_workers_per_gather = 2; SET min_parallel_table_scan_size = 0; SET parallel_setup_cost = 0; SET parallel_tuple_cost = 0").unwrap();
+    // (Chunks read with the filter's kernel, in workers or, a heap under 8 MB, on this
+    // thread: either says the filter is one.)
+    let started = || pg_engine::exec::parscan::started() + pg_engine::exec::parscan::inline_started();
+    // (The probe itself: the same aggregate under a filter that is a kernel today reads the
+    // scan's chunks here.)
+    let before = started();
+    let plan = out(&mut s, "EXPLAIN (COSTS OFF) SELECT count(*) FROM dt WHERE a = 3");
+    out(&mut s, "SELECT count(*) FROM dt WHERE a = 3");
+    assert!(started() > before, "a = 3 reads the scan's chunks: {plan:?}");
+    for (test, same) in [
+        ("a IS DISTINCT FROM 3", "(a <> 3 OR a IS NULL)"),
+        ("a IS NOT DISTINCT FROM 3", "a = 3"),
+        ("a IS DISTINCT FROM NULL", "a IS NOT NULL"),
+        ("a IS NOT DISTINCT FROM NULL", "a IS NULL"),
+        ("a IS DISTINCT FROM b", "(a <> b OR (a IS NULL) <> (b IS NULL))"),
+        ("a IS NOT DISTINCT FROM b", "(a = b OR (a IS NULL AND b IS NULL))"),
+        ("a IS DISTINCT FROM big", "(a <> big OR a IS NULL)"),
+        ("n IS DISTINCT FROM 2.5", "(n <> 2.5 OR n IS NULL)"),
+        ("n IS NOT DISTINCT FROM 2.50", "n = 2.5"),
+        ("t IS DISTINCT FROM 'B5'", "(t <> 'B5' OR t IS NULL)"),
+        ("t IS NOT DISTINCT FROM 'B5'", "t = 'B5'"),
+        ("3 IS DISTINCT FROM b", "(b <> 3 OR b IS NULL)"),
+        ("a IS DISTINCT FROM 3 AND b IS NOT DISTINCT FROM 1", "(a <> 3 OR a IS NULL) AND b = 1"),
+    ] {
+        // (An aggregate straight over the scan: its workers take it only when the filter is
+        // a kernel, `start_parallel`.)
+        let q = |w: &str| format!("SELECT count(*), sum(id::int8), min(id), max(id) FROM dt WHERE {w}");
+        let before = started();
+        let got = out(&mut s, &q(test));
+        assert!(
+            started() > before,
+            "{test}: its filter is a kernel, the scan's chunks read with it: {:?}",
+            out(&mut s, &format!("EXPLAIN (COSTS OFF) {}", q(test)))
+        );
+        assert_eq!(got, out(&mut s, &q(same)), "{test}");
+        assert!(!got[0].starts_with("ERROR") && !got[0].contains("Int8(0)"), "{test}: {got:?}");
+    }
+    // (An operand that is neither a column nor a constant: the row path, as before.)
+    let q = "SELECT count(*), sum(id::int8) FROM dt WHERE a + 1 IS DISTINCT FROM 4";
+    let before = started();
+    let got = out(&mut s, q);
+    assert_eq!(started(), before, "{q}: no kernel");
+    assert_eq!(got, out(&mut s, "SELECT count(*), sum(id::int8) FROM dt WHERE (a + 1 <> 4 OR a IS NULL)"), "{q}");
+    // (A user's `=`, which IS DISTINCT FROM takes by its name: the row path, and its answer.)
+    s.query(
+        "CREATE TYPE dpt AS (x int, y int); \
+         CREATE FUNCTION dpt_same_x(dpt, dpt) RETURNS bool LANGUAGE sql IMMUTABLE AS 'SELECT ($1).x = ($2).x'; \
+         CREATE OPERATOR = (LEFTARG = dpt, RIGHTARG = dpt, FUNCTION = dpt_same_x); \
+         CREATE TABLE du (id int, p dpt); INSERT INTO du SELECT i, ROW(i % 4, i)::dpt FROM generate_series(1, 20000) i",
+    )
+    .unwrap();
+    // (A composite column under the built-in record `=`: the row path too, agent 351's ask.)
+    s.query("CREATE TYPE dq AS (x int, y int); CREATE TABLE dv (id int, p dq)").unwrap();
+    s.query("INSERT INTO dv SELECT i, CASE WHEN i % 5 = 0 THEN NULL ELSE ROW(i % 4, 1)::dq END FROM generate_series(1, 20000) i").unwrap();
+    let q = "SELECT count(*) FROM dv WHERE p IS DISTINCT FROM ROW(2, 1)::dq";
+    let before = started();
+    assert_eq!(out(&mut s, q), ["[Int8(16000)]"], "{q}");
+    assert_eq!(started(), before, "{q}: a record's `=` is no kernel");
+    let q = "SELECT count(*) FROM du WHERE p IS DISTINCT FROM ROW(2, 0)::dpt";
+    // (PostgreSQL 18.6 compares by the user's `=`, x alone: the 15,000 rows whose x isn't 2.
+    // The binder writes it out as the operator's call, agent 361's `routine_eq`.)
+    let before = started();
+    assert_eq!(out(&mut s, q), ["[Int8(15000)]"], "{q}");
+    assert_eq!(started(), before, "{q}: a user's `=` is no kernel");
 }
 
 /// A full sort over a sequential scan holds the scan's rows as they are stored
