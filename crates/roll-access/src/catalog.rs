@@ -3125,6 +3125,8 @@ static ROWS: &[Row] = &[
     row("DELETE", "/v1/code/repos/{owner}/{repo}/star", "code", M, one(REPO, "repo")).refuses_without_person(person_only::FOLLOWING),
     row("PUT", "/v1/code/repos/{owner}/{repo}/releases/watch", "code", M, one(REPO, "repo")).refuses_without_person(person_only::RELEASE_WATCH),
     row("DELETE", "/v1/code/repos/{owner}/{repo}/releases/watch", "code", M, one(REPO, "repo")).refuses_without_person(person_only::RELEASE_WATCH),
+    row("PUT", "/v1/code/repos/{owner}/{repo}/watch", "code", M, one(REPO, "repo")).refuses_without_person(person_only::WATCHING),
+    row("DELETE", "/v1/code/repos/{owner}/{repo}/watch", "code", M, one(REPO, "repo")).refuses_without_person(person_only::WATCHING),
     row("*", "/v1/code/threads/{id}", "code", M, one(PG, "thread")),
     row("*", "/v1/code/threads/{id}/", "code", M, one(PG, "thread")),
     row("*", "/v1/code/work/{id}", "code", M, one(PG, "work")),

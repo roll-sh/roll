@@ -819,6 +819,9 @@ async fn bad_tokens_are_401_on_every_route() {
         ("GET", format!("{R}/releases/watch")),
         ("PUT", format!("{R}/releases/watch")),
         ("DELETE", format!("{R}/releases/watch")),
+        ("GET", format!("{R}/watch")),
+        ("PUT", format!("{R}/watch")),
+        ("DELETE", format!("{R}/watch")),
         ("GET", "/v1/code/owners/acme/ci/usage".into()),
         ("GET", "/v1/code/owners/acme/ci/runners".into()),
     ]);
