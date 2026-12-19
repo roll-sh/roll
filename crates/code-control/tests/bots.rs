@@ -4725,29 +4725,31 @@ async fn an_admins_ask_works_for_them_on_rolls_platform() {
     w.report_as("fix", &fix_chat, &token, "It's the shop's.").await;
     home.finish(&fix_thread, 2, "completed");
 
-    // A scoped operator token has no one to act as: no platform.
+    // The operator's own token, waiting on its turn: the operator's grant, in the operator's chat.
     w.teammate("ci", &home).await;
-    let (s, v) = w.as_scoped_operator("POST", &chat("ci"), Some(json!({ "message": "Make a Redis", "key": "ci1" }))).await;
-    assert_eq!(s, StatusCode::CREATED, "{v}");
-    assert!(platform_of(&start_cmd(&home, "ci", 1).await).is_none(), "a scoped operator token's turn gets no grant");
+    let (s, op) = w.a.req("POST", &chat("ci"), Some(json!({ "message": "Make a Redis", "key": "op1" })), A).await;
+    assert_eq!((s, op["principal"].as_str()), (StatusCode::CREATED, Some("roll")), "{op}");
+    let m = minted(&start_cmd(&home, "ci", 1).await);
+    assert_eq!((m.user, m.attended), (None, true), "the operator's");
+    // A scoped operator token in the same chat has no one to act as: its words don't steer the
+    // operator's turn, and its own turn gets no grant.
+    let (s, v) = w.as_scoped_operator("POST", &chat("ci"), Some(json!({ "message": "Make two", "key": "ci1" }))).await;
+    assert!(s.is_success() && v["id"] != op["id"] && v["session"] == op["session"], "not a steer of the operator's turn: {v}");
     let (ci_thread, _, token) = home.start_of("ci", 1).await;
-    w.report_as("ci", v["session"].as_str().unwrap(), &token, "No.").await;
+    let op_ci = op["session"].as_str().unwrap().to_string();
+    w.report_as("ci", &op_ci, &token, "Made it.").await;
     home.finish(&ci_thread, 1, "completed");
+    assert!(platform_of(&start_cmd(&home, "ci", 2).await).is_none(), "a scoped operator token's turn gets no grant");
+    let (_, _, token) = home.start_of("ci", 2).await;
+    w.report_as("ci", &op_ci, &token, "No.").await;
+    home.finish(&ci_thread, 2, "completed");
     // Nor has an admin with no roll account of their own.
     let (s, z) = w.as_admin("zed", "POST", &chat("ci"), Some(json!({ "message": "Make a Redis", "key": "z1" }))).await;
     assert_eq!(s, StatusCode::CREATED, "{z}");
-    assert!(platform_of(&start_cmd(&home, "ci", 2).await).is_none(), "an admin with no account's turn gets no grant");
-    let (_, _, token) = home.start_of("ci", 2).await;
-    w.report_as("ci", z["session"].as_str().unwrap(), &token, "No.").await;
-    home.finish(&ci_thread, 2, "completed");
-    // The operator's own token, waiting on its turn: the operator's grant.
-    let (s, v) = w.a.req("POST", &chat("fix"), Some(json!({ "message": "Make a Redis", "key": "op1" })), A).await;
-    assert!(s == StatusCode::CREATED && v["session"] != fix_chat.as_str(), "the operator's own chat: {v}");
-    let m = minted(&start_cmd(&home, "fix", 3).await);
-    assert_eq!((m.user, m.attended), (None, true), "the operator's");
-    let (op_thread, _, token) = home.start_of("fix", 3).await;
-    w.report_as("fix", v["session"].as_str().unwrap(), &token, "Made it.").await;
-    home.finish(&op_thread, 1, "completed");
+    assert!(platform_of(&start_cmd(&home, "ci", 3).await).is_none(), "an admin with no account's turn gets no grant");
+    let (_, _, token) = home.start_of("ci", 3).await;
+    w.report_as("ci", &op_ci, &token, "No.").await;
+    home.finish(&ci_thread, 3, "completed");
 
     // A failed check's turn after Bo's ask is his, unattended; after the operator's, no one's.
     let change = w.change("acme/web").await;
