@@ -3160,7 +3160,7 @@ The twenty-second review (of #2723-#2724, and a pass over repo browsing) found, 
   sidebar's picker reads the milestones when it opens (it read them as the page loaded); "past
   due" is the viewer's day, not UTC's.
 
-## Sort the pull request and issue lists (#TAG)
+## Sort the pull request and issue lists (#3047)
 
 - Both list routes take `sort=created|updated|comments` and `direction=desc|asc` (GitHub's; the
   number breaks ties; comments are the conversation's, tracking and deleted ones left out) and
