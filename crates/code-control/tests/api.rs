@@ -1435,6 +1435,27 @@ async fn comment_pictures_are_the_repos_own() {
     assert_eq!(a.req("DELETE", &at(&his), None, Some(bob)).await.0, StatusCode::NO_CONTENT);
     assert_eq!(a.req("DELETE", &at(&hers), None, Some(ada)).await.0, StatusCode::NO_CONTENT);
     assert_eq!(a.req("GET", &at(&hers), None, None).await.0, StatusCode::NOT_FOUND);
+    // Someone who doesn't write the repo has a small share of it a day.
+    let mut took = Vec::new();
+    loop {
+        let (s, v) = upload("ada/pics", Some(bob), png.clone()).await;
+        if s != StatusCode::CREATED {
+            assert_eq!((s, v["code"].as_str()), (StatusCode::PAYLOAD_TOO_LARGE, Some("attachments_quota")), "{v}");
+            break;
+        }
+        took.push(v);
+    }
+    assert_eq!(took.len() as i64 + 1, code_control::attachments::MAX_OUTSIDE_DAY_COUNT, "his first one counts too");
+    assert_eq!(upload("ada/pics", Some(ada), png.clone()).await.0, StatusCode::CREATED, "a writer's share is her own");
+    // A day on, what nothing links goes; what a comment links stays, and counts against the repo.
+    let (_, issue) = a.req("POST", "/v1/code/repos/ada/pics/work", Some(json!({ "title": "look" })), Some(ada)).await;
+    let (s, v) = a.req("POST", &format!("/v1/code/work/{}/comments", issue["id"].as_str().unwrap()), Some(json!({ "body": pic["markdown"] })), Some(bob)).await;
+    assert_eq!(s, StatusCode::CREATED, "{v}");
+    let gone = a.code.sweep_attachments(i64::MAX).await.unwrap();
+    assert_eq!(gone, took.len() + 1, "his unlinked ones and hers");
+    assert_eq!(a.req("GET", &at(&took[0]), None, None).await.0, StatusCode::NOT_FOUND);
+    assert_eq!(a.raw("GET", path, None, None).await, (StatusCode::OK, png.clone()));
+    assert_eq!(a.code.sweep_attachments(i64::MAX).await.unwrap(), 0, "a linked one stays");
     // Renamed, the repo's pictures still answer where comments link them, and a browser's copy
     // is still good.
     a.req("PATCH", "/v1/code/repos/ada/pics", Some(json!({ "name": "photos" })), Some(ada)).await;

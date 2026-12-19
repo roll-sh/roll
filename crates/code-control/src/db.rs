@@ -760,6 +760,8 @@ const COLUMNS: &[(&str, &str, &str)] = &[
     // The default branch's head a change landed onto (a changeset id): a revert undoes what's
     // between it and `landed_as`. NULL for a change that landed before roll kept it.
     ("changes", "landed_onto", "TEXT"),
+    // A comment's picture something links (`attachments.rs`); those kept before it was counted are.
+    ("attachments", "linked", "INTEGER NOT NULL DEFAULT 1"),
     // The milestone a change or an issue is in (a `milestones` row's id; `milestones.rs`).
     ("changes", "milestone", "TEXT"),
     ("work_items", "milestone", "TEXT"),
