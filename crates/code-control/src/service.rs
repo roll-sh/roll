@@ -883,11 +883,36 @@ impl Code {
         self.find_repo(owner, name.trim_end_matches(".git")).ok().map(|r| r.default_branch)
     }
 
-    /// Whether a repo (`owner/name`) is public: what's written to it, anyone reads (roll-access's
-    /// flow guard counts a write there as sending data out).
-    pub fn repo_is_public(&self, full_name: &str) -> bool {
-        let Some((owner, name)) = full_name.split_once('/') else { return false };
-        self.find_repo(owner, name).is_ok_and(|r| Self::is_public(&r))
+    /// Where what's written to a repo (`owner/name`) goes beyond the people who may read it in
+    /// roll code, in words, when it does ([`Code::sends_out`]): both flow guards count a write to
+    /// it as sending data out (roll-access through rolld's `public-repo` resolver).
+    pub fn repo_sends_out(&self, full_name: &str) -> Option<String> {
+        let (owner, name) = full_name.split_once('/')?;
+        self.find_repo(owner, name).ok().and_then(|r| self.sends_out(&r))
+    }
+
+    /// Where what's written to repo `r` goes beyond the people who may read it in roll code, for
+    /// the flow guard only (docs/mcp.md, "Flow guard"): anyone, when it's public; or out of roll,
+    /// when it mirrors to GitHub or another host, or roll apps deploys it where anyone reads it on
+    /// each push ([`crate::DeploysFrom`]). Reading such a private repo is still reading private data.
+    pub fn sends_out(&self, r: &RepoRow) -> Option<String> {
+        let full = r.full_name();
+        if Self::is_public(r) {
+            return Some(format!("public repo {full}"));
+        }
+        if let Some(l) = crate::github::link_of(r).filter(|l| l.connected) {
+            return Some(format!("{full}, which mirrors to GitHub ({})", l.full_name()));
+        }
+        if let Some(m) = crate::hosts::remote_of(r).filter(|m| m.connected) {
+            return Some(format!("{full}, which mirrors to {}", m.web_url));
+        }
+        let deployed = self.deploys_from.get().and_then(|f| f(&full))?;
+        Some(format!("{full}, which {deployed}"))
+    }
+
+    /// What deploys repos where anyone reads them (rolld: roll apps), for [`Code::sends_out`].
+    pub fn set_deploys_from(&self, f: crate::DeploysFrom) {
+        let _ = self.deploys_from.set(f);
     }
 
     /// The repo (`owner/name`) of a bot session's change or issue: what's said in the session is
