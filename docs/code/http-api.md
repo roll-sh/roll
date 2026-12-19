@@ -1049,6 +1049,12 @@ GET|PUT /v1/code/me/email → {level: "off" | "participating" | "all", available
 GET|POST /v1/code/email/unsubscribe?t= → a small page    every mail's one-click link (`List-Unsubscribe`, RFC 8058),
       signed for its person: the GET says what it does and offers the button (it never acts), the POST turns their
       email off; no session needed. 400 for a link roll didn't sign
+GET|PUT|DELETE /v1/code/repos/{owner}/{repo}/watch → {level: "participating" | "all" | "ignore"}    a person watching a repo
+      (GitHub's Watch). `all`: every pull request and issue a person opens there, every comment, and every landing or
+      close writes their row (`subscribed`; imports, which no person opened, tell nobody); `ignore`: only a mention of
+      them; `participating` (no row, the default): what they take part in. PUT {level} (400 for another word), DELETE
+      (back to participating): the person's own (403 `not_a_person` for any other token); anyone else reads
+      `participating`. Readers of the repo (404 otherwise)
 GET|PUT|DELETE /v1/code/{changes|work}/{id}/mute → {muted, subscribed} | 204    a person's own mute of a pull request or
       issue (GitHub's Unsubscribe): while muted only a mention of them writes their row there; their row stays as it was;
       muting unsubscribes. Readers of the repo; anyone else (an agent's token) gets `{muted: false, subscribed: false}`

@@ -59,6 +59,17 @@ CREATE TABLE IF NOT EXISTS inbox_mutes (
 -- The pull requests and issues a person subscribed to without taking part (GitHub's Subscribe):
 -- every comment there, and a pull request landing or closing, writes their row. `at` in unix
 -- seconds.
+-- A person watching a repo (GitHub's Watch): `all` (every pull request and issue opened, comment,
+-- landing and close there writes their row, `subscribed`) or `ignore` (only a mention of them).
+-- No row: participating. `at` in unix seconds.
+CREATE TABLE IF NOT EXISTS repo_watches (
+    repo_id TEXT NOT NULL,
+    owner_id TEXT NOT NULL,
+    level TEXT NOT NULL,
+    at INTEGER NOT NULL,
+    PRIMARY KEY (repo_id, owner_id)
+);
+CREATE INDEX IF NOT EXISTS repo_watches_level ON repo_watches (repo_id, level);
 CREATE TABLE IF NOT EXISTS inbox_follows (
     owner_id TEXT NOT NULL,
     subject_kind TEXT NOT NULL,
@@ -89,8 +100,11 @@ const KEEP: &str = "inbox.read_at IS NULL AND inbox.done_at IS NULL AND excluded
 /// Writes (or brings back as unread) `to`'s row for a subject, inside the write that caused it.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn put(c: &Conn<'_>, to: &str, reason: &str, kind: &str, subject: &str, repo: &str, actor: &str, comment: Option<&str>) -> code_sql::Result<()> {
-    // Muted: only a mention still reaches them (GitHub's: unsubscribed, but you were named).
+    // Muted, or the repo ignored: only a mention still reaches them (GitHub's: unsubscribed, but you were named).
     if reason != "mention" && !c.query("SELECT 1 FROM inbox_mutes WHERE owner_id = ? AND subject_kind = ? AND subject_id = ?", params![to, kind, subject], |r| r.get::<_, i64>(0))?.is_empty() {
+        return Ok(());
+    }
+    if reason != "mention" && !c.query("SELECT 1 FROM repo_watches WHERE repo_id = ? AND owner_id = ? AND level = 'ignore'", params![repo, to], |r| r.get::<_, i64>(0))?.is_empty() {
         return Ok(());
     }
     let t = code_store::now_ms();
@@ -172,6 +186,13 @@ pub(crate) fn comment(c: &Conn<'_>, kind: &str, subject: &str, repo: &str, autho
             n += 1;
         }
     }
+    // Those watching the repo for all its activity, who haven't heard yet.
+    let watching = watchers(c, repo)?;
+    for w in &watching {
+        if told.insert(w.as_str()) {
+            put(c, w, "subscribed", kind, subject, repo, author, Some(comment))?;
+        }
+    }
     Ok(())
 }
 
@@ -188,9 +209,10 @@ pub(crate) fn outcome(c: &Conn<'_>, change: &str, repo: &str, reason: &str, by: 
     }
     // Those subscribed hear it landed or closed (`subscribed`: the row's state says which).
     if matches!(reason, "landed" | "closed") {
-        for f in followers(c, "change", change)?.iter().take(REPLY_MAX) {
-            if Some(f.as_str()) != by && Some(f) != to.as_ref() {
-                put(c, f, "subscribed", "change", change, repo, by.unwrap_or("roll"), None)?;
+        let mut told: HashSet<String> = to.iter().cloned().chain(by.map(str::to_string)).collect();
+        for f in followers(c, "change", change)?.into_iter().take(REPLY_MAX).chain(watchers(c, repo)?) {
+            if told.insert(f.clone()) {
+                put(c, &f, "subscribed", "change", change, repo, by.unwrap_or("roll"), None)?;
             }
         }
     }
@@ -204,6 +226,23 @@ pub(crate) fn auto_land(c: &Conn<'_>, to: &str, change: &str, repo: &str) -> cod
 }
 
 /// The people subscribed to a pull request or issue, earliest first.
+/// The people watching `repo` for all its activity, earliest first.
+fn watchers(c: &Conn<'_>, repo: &str) -> code_sql::Result<Vec<String>> {
+    c.query("SELECT owner_id FROM repo_watches WHERE repo_id = ? AND level = 'all' ORDER BY at, owner_id LIMIT ?", params![repo, REPLY_MAX as i64], |r| r.get(0))
+}
+
+/// A pull request or issue a person opened (in the write that says who): those watching the repo
+/// for all its activity hear of it (`subscribed`), never the person who opened it. Imports (no
+/// person) tell nobody: an import mustn't flood a watcher.
+pub(crate) fn opened(c: &Conn<'_>, kind: &str, subject: &str, repo: &str, by: &str) -> code_sql::Result<()> {
+    for w in watchers(c, repo)? {
+        if w != by {
+            put(c, &w, "subscribed", kind, subject, repo, by, None)?;
+        }
+    }
+    Ok(())
+}
+
 fn followers(c: &Conn<'_>, kind: &str, subject: &str) -> code_sql::Result<Vec<String>> {
     c.query(
         "SELECT owner_id FROM inbox_follows WHERE subject_kind = ? AND subject_id = ? ORDER BY at, owner_id LIMIT ?",
@@ -280,6 +319,50 @@ pub fn routes() -> Router<Arc<Code>> {
         .route("/v1/code/work/{id}/mute", get(muted_work).put(mute_work).delete(unmute_work))
         .route("/v1/code/changes/{id}/subscription", axum::routing::put(subscribe_change).delete(unsubscribe_change))
         .route("/v1/code/work/{id}/subscription", axum::routing::put(subscribe_work).delete(unsubscribe_work))
+        .route("/v1/code/repos/{owner}/{repo}/watch", get(watching).put(watch).delete(unwatch))
+}
+
+/// The levels a person watches a repo at (GitHub's Watch): `participating` (no row), `all`, `ignore`.
+const WATCH_LEVELS: [&str; 3] = ["participating", "all", "ignore"];
+
+/// `GET /repos/{owner}/{repo}/watch` → `{level}`: the caller's (`participating` for anyone who
+/// isn't a person).
+async fn watching(State(code): S, caller: Caller, axum::extract::Path((owner, repo)): axum::extract::Path<(String, String)>) -> Result<Json<Value>> {
+    let r = code.readable(&caller, &owner, &repo)?;
+    let level = match person(&code, &caller)? {
+        Some(me) => code.db.sql().query("SELECT level FROM repo_watches WHERE repo_id = ? AND owner_id = ?", params![r.id, me], |x| x.get::<_, String>(0))?.into_iter().next(),
+        None => None,
+    };
+    Ok(Json(json!({ "level": level.unwrap_or_else(|| "participating".into()) })))
+}
+
+/// `PUT /repos/{owner}/{repo}/watch {level}`: a person's own (`not_a_person` for anyone else).
+async fn watch(State(code): S, caller: Caller, axum::extract::Path((owner, repo)): axum::extract::Path<(String, String)>, crate::api::Body(b): crate::api::Body) -> Result<Json<Value>> {
+    let level = b.get("level").and_then(Value::as_str).filter(|l| WATCH_LEVELS.contains(l)).ok_or_else(|| Error::Invalid("level is participating, all or ignore".into()))?;
+    set_watch(&code, &caller, &owner, &repo, level)
+}
+
+/// `DELETE /repos/{owner}/{repo}/watch`: back to participating.
+async fn unwatch(State(code): S, caller: Caller, axum::extract::Path((owner, repo)): axum::extract::Path<(String, String)>) -> Result<Json<Value>> {
+    set_watch(&code, &caller, &owner, &repo, "participating")
+}
+
+fn set_watch(code: &Code, caller: &Caller, owner: &str, repo: &str, level: &str) -> Result<Json<Value>> {
+    let r = code.readable(caller, owner, repo)?;
+    let me = person(code, caller)?.ok_or_else(|| Error::Coded(403, roll_auth::person_only::CODE, roll_auth::person_only::WATCHING.into()))?;
+    let at = code_store::now_ms() / 1000;
+    code.db.sql().write(|c| {
+        if level == "participating" {
+            c.execute("DELETE FROM repo_watches WHERE repo_id = ? AND owner_id = ?", params![r.id, me])?;
+        } else {
+            c.execute(
+                "INSERT INTO repo_watches (repo_id, owner_id, level, at) VALUES (?, ?, ?, ?) ON CONFLICT (repo_id, owner_id) DO UPDATE SET level = excluded.level, at = excluded.at",
+                params![r.id, me, level, at],
+            )?;
+        }
+        Ok::<_, Error>(())
+    })?;
+    Ok(Json(json!({ "level": level })))
 }
 
 /// The change or issue `id` as `caller` reads it, as the inbox names it.
