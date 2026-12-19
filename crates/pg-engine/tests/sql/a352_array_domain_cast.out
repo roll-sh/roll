@@ -1,0 +1,89 @@
+> CREATE DOMAIN a352ad_d AS int CHECK (VALUE > 0)
+-- CREATE DOMAIN
+
+> CREATE TABLE a352ad_t (id int)
+-- CREATE TABLE
+
+> INSERT INTO a352ad_t VALUES (3)
+-- INSERT 0 1
+
+> CREATE VIEW a352ad_v AS SELECT '{1}'::a352ad_d[] AS a, NULL::a352ad_d[] AS b, ARRAY[1]::a352ad_d[] AS c, '1'::a352ad_d AS d, 1::a352ad_d AS e, NULL::a352ad_d AS f, id::a352ad_d AS g, ARRAY[id]::a352ad_d[] AS h FROM a352ad_t
+-- CREATE VIEW
+
+> SELECT pg_get_viewdef('a352ad_v'::regclass)
+pg_get_viewdef:text
+ SELECT '{1}'::a352ad_d[] AS a,
+    NULL::a352ad_d[] AS b,
+    ARRAY[(1)::a352ad_d] AS c,
+    (1)::a352ad_d AS d,
+    (1)::a352ad_d AS e,
+    (NULL::integer)::a352ad_d AS f,
+    (id)::a352ad_d AS g,
+    ARRAY[(id)::a352ad_d] AS h
+   FROM a352ad_t;
+-- SELECT 1
+
+> EXPLAIN (VERBOSE, COSTS OFF) SELECT '{1}'::a352ad_d[] AS a, NULL::a352ad_d[] AS b, ARRAY[1]::a352ad_d[] AS c, '1'::a352ad_d AS d, 1::a352ad_d AS e, NULL::a352ad_d AS f, id::a352ad_d AS g, ARRAY[id]::a352ad_d[] AS h FROM a352ad_t
+QUERY PLAN:text
+Seq Scan on public.a352ad_t
+  Output: '{1}'::a352ad_d[], NULL::a352ad_d[], ARRAY[(1)::a352ad_d], (1)::a352ad_d, (1)::a352ad_d, (NULL::integer)::a352ad_d, (id)::a352ad_d, ARRAY[(id)::a352ad_d]
+-- EXPLAIN
+
+> SELECT pg_typeof(ARRAY[1]::a352ad_d[]), pg_typeof(ARRAY[id]::a352ad_d[]), ARRAY[id, 2]::a352ad_d[] FROM a352ad_t
+pg_typeof:regtype | pg_typeof:regtype | array:user
+a352ad_d[] | a352ad_d[] | {3,2}
+-- SELECT 1
+
+> SELECT ARRAY[0]::a352ad_d[]
+ERROR 23514: value for domain a352ad_d violates check constraint "a352ad_d_check"
+OBJECTS: schema=public datatype=a352ad_d constraint=a352ad_d_check
+
+> SELECT ARRAY[id, -1]::a352ad_d[] FROM a352ad_t
+ERROR 23514: value for domain a352ad_d violates check constraint "a352ad_d_check"
+OBJECTS: schema=public datatype=a352ad_d constraint=a352ad_d_check
+
+> SELECT ARRAY[NULL]::a352ad_d[], ARRAY[]::a352ad_d[], ARRAY[[1,2],[3,4]]::a352ad_d[]
+array:user | array:user | array:user
+{NULL} | {} | {{1,2},{3,4}}
+-- SELECT 1
+
+> SELECT c, h FROM a352ad_v
+c:user | h:user
+{1} | {3}
+-- SELECT 1
+
+> SELECT refobjid::regtype, deptype FROM pg_depend WHERE classid = 'pg_rewrite'::regclass AND objid = (SELECT oid FROM pg_rewrite WHERE ev_class = 'a352ad_v'::regclass) AND refclassid = 'pg_type'::regclass ORDER BY 1
+refobjid:regtype | deptype:char
+a352ad_d[] | n
+a352ad_d | n
+-- SELECT 2
+
+> CREATE DOMAIN a352ad_da AS int[] CHECK (cardinality(VALUE) > 0)
+-- CREATE DOMAIN
+
+> SELECT pg_typeof(ARRAY[1]::a352ad_da)
+pg_typeof:regtype
+a352ad_da
+-- SELECT 1
+
+> CREATE VIEW a352ad_v2 AS SELECT ARRAY[1]::a352ad_da AS x
+-- CREATE VIEW
+
+> SELECT pg_get_viewdef('a352ad_v2'::regclass)
+pg_get_viewdef:text
+ SELECT (ARRAY[1])::a352ad_da AS x;
+-- SELECT 1
+
+> DROP TABLE a352ad_t CASCADE
+NOTICE 00000: drop cascades to view a352ad_v
+-- DROP TABLE
+
+> DROP VIEW a352ad_v2
+-- DROP VIEW
+
+> DROP DOMAIN a352ad_d
+-- DROP DOMAIN
+
+> DROP DOMAIN a352ad_da
+-- DROP DOMAIN
+

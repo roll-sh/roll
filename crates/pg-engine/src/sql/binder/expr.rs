@@ -1553,6 +1553,24 @@ impl Binder<'_, '_> {
                 format!("array is not a valid {}", ty.display()),
             ));
         }
+        // ARRAY[...]::d[], d a domain: transformArrayExpr coerces each element to d (shown:
+        // `ARRAY[(1)::d]`, not folded) and the array is d[] with nothing over it, only a mark
+        // of its type for pg_typeof. (A domain over an array type is coerced as a whole below,
+        // as 18.6's is.)
+        if let (Some(NodeEnum::AArrayExpr(a)), DataType::Array(elem), Some(d)) = (inner(arg), &ty, domain)
+            && let Some(x) = self.cat.domain_type(d).and_then(|(x, array)| array.then_some(x.oid))
+        {
+            let e = self.bind_array_expr_in(a, Some(elem), Some(x))?;
+            let pushed = matches!(&e, Expr::Array(items, _) if !items.is_empty()
+                && items.iter().all(|i| matches!(i, Expr::CoerceToDomain(_, c) if c.oid == x)));
+            if pushed {
+                let out = self.cast_explicit(e, &ty).map_err(|e| with_pos(e, tc.location))?;
+                return match self.domain_coerce(d)? {
+                    Some(dc) => Ok(Expr::CoerceToDomain(Box::new(out), Arc::new(domain_tag(&dc)))),
+                    None => Ok(out),
+                };
+            }
+        }
         // ARRAY[...]::T[] coerces the elements first (so ARRAY[]::int[] works).
         if let (Some(NodeEnum::AArrayExpr(a)), DataType::Array(elem)) = (inner(arg), &ty) {
             let e = self.bind_array_expr(a, Some(elem))?;
@@ -1857,19 +1875,7 @@ impl Binder<'_, '_> {
         let Some(dc) = self.domain_coerce(d)? else {
             return Ok(e);
         };
-        let dc = crate::sql::expr::DomainCoerce {
-            oid: dc.oid,
-            name: dc.name.clone(),
-            shown: dc.shown.clone(),
-            schema: dc.schema.clone(),
-            array: dc.array,
-            not_null: false,
-            checks: Vec::new(),
-            tag: true,
-            base: None,
-            fields: Vec::new(),
-        };
-        Ok(Expr::CoerceToDomain(Box::new(e), Arc::new(dc)))
+        Ok(Expr::CoerceToDomain(Box::new(e), Arc::new(domain_tag(&dc))))
     }
 
     /// An output value's domain (or array-of-domain) type: a cast to one, or a table column
@@ -4203,6 +4209,17 @@ impl Binder<'_, '_> {
         a: &pb::AArrayExpr,
         elem_hint: Option<&DataType>,
     ) -> Result<Expr> {
+        self.bind_array_expr_in(a, elem_hint, None)
+    }
+
+    /// `bind_array_expr`, the elements of a one-dimensional array coerced to domain
+    /// `elem_domain` too (the element type of `ARRAY[...]::d[]`, transformArrayExpr's).
+    fn bind_array_expr_in(
+        &mut self,
+        a: &pb::AArrayExpr,
+        elem_hint: Option<&DataType>,
+        elem_domain: Option<u32>,
+    ) -> Result<Expr> {
         let mut items = Vec::with_capacity(a.elements.len());
         for el in &a.elements {
             let e = match (inner(el), elem_hint) {
@@ -4255,7 +4272,13 @@ impl Binder<'_, '_> {
                 };
                 let items = items
                     .into_iter()
-                    .map(|i| self.cast_explicit(i, &h))
+                    .map(|i| {
+                        let i = self.cast_explicit(i, &h)?;
+                        match elem_domain {
+                            Some(d) if !multidims => self.domain_check(i, d),
+                            _ => Ok(i),
+                        }
+                    })
                     .collect::<Result<Vec<_>>>()?;
                 (items, h)
             }
@@ -10528,4 +10551,21 @@ fn unorderable(ty: &DataType) -> bool {
 /// One of a user aggregate's support functions (0 when it has no aggregate entry).
 fn spec_fn(u: &crate::catalog::Function, f: impl Fn(&crate::catalog::AggSpec) -> u32) -> u32 {
     u.agg.as_deref().map_or(0, f)
+}
+
+/// A mark of domain (or array-of-domain) type `dc` on a value, checking nothing and shown as
+/// the value alone (`DomainCoerce::tag`).
+fn domain_tag(dc: &crate::sql::expr::DomainCoerce) -> crate::sql::expr::DomainCoerce {
+    crate::sql::expr::DomainCoerce {
+        oid: dc.oid,
+        name: dc.name.clone(),
+        shown: dc.shown.clone(),
+        schema: dc.schema.clone(),
+        array: dc.array,
+        not_null: false,
+        checks: Vec::new(),
+        tag: true,
+        base: None,
+        fields: Vec::new(),
+    }
 }

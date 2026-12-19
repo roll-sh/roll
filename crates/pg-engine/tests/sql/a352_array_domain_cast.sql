@@ -1,0 +1,16 @@
+CREATE DOMAIN a352ad_d AS int CHECK (VALUE > 0);
+CREATE TABLE a352ad_t (id int); INSERT INTO a352ad_t VALUES (3);
+CREATE VIEW a352ad_v AS SELECT '{1}'::a352ad_d[] AS a, NULL::a352ad_d[] AS b, ARRAY[1]::a352ad_d[] AS c, '1'::a352ad_d AS d, 1::a352ad_d AS e, NULL::a352ad_d AS f, id::a352ad_d AS g, ARRAY[id]::a352ad_d[] AS h FROM a352ad_t;
+SELECT pg_get_viewdef('a352ad_v'::regclass);
+EXPLAIN (VERBOSE, COSTS OFF) SELECT '{1}'::a352ad_d[] AS a, NULL::a352ad_d[] AS b, ARRAY[1]::a352ad_d[] AS c, '1'::a352ad_d AS d, 1::a352ad_d AS e, NULL::a352ad_d AS f, id::a352ad_d AS g, ARRAY[id]::a352ad_d[] AS h FROM a352ad_t;
+SELECT pg_typeof(ARRAY[1]::a352ad_d[]), pg_typeof(ARRAY[id]::a352ad_d[]), ARRAY[id, 2]::a352ad_d[] FROM a352ad_t;
+SELECT ARRAY[0]::a352ad_d[];
+SELECT ARRAY[id, -1]::a352ad_d[] FROM a352ad_t;
+SELECT ARRAY[NULL]::a352ad_d[], ARRAY[]::a352ad_d[], ARRAY[[1,2],[3,4]]::a352ad_d[];
+SELECT c, h FROM a352ad_v;
+SELECT refobjid::regtype, deptype FROM pg_depend WHERE classid = 'pg_rewrite'::regclass AND objid = (SELECT oid FROM pg_rewrite WHERE ev_class = 'a352ad_v'::regclass) AND refclassid = 'pg_type'::regclass ORDER BY 1;
+CREATE DOMAIN a352ad_da AS int[] CHECK (cardinality(VALUE) > 0);
+SELECT pg_typeof(ARRAY[1]::a352ad_da);
+CREATE VIEW a352ad_v2 AS SELECT ARRAY[1]::a352ad_da AS x;
+SELECT pg_get_viewdef('a352ad_v2'::regclass);
+DROP TABLE a352ad_t CASCADE; DROP VIEW a352ad_v2; DROP DOMAIN a352ad_d; DROP DOMAIN a352ad_da;
