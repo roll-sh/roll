@@ -362,6 +362,16 @@ pub trait Node {
         Ok(false)
     }
 
+    /// `stored_rows` asked by a reader that takes out of each row the columns this node was
+    /// opened to make and no other (a projection that moves columns,
+    /// `ProjectNode::stored_rows`): a column it wasn't asked for may be there as stored where
+    /// a made row has a NULL. False: nothing was changed but what `Computed::whole` changes,
+    /// and not that where the node can tell before it asks (a scan with a filter or a limit:
+    /// its reader goes on to ask for its columns, `project_columns`, as one that never asked).
+    fn stored_rows_picked(&mut self, _ctx: &ExecCtx) -> Result<bool> {
+        Ok(false)
+    }
+
     /// The next batch of this node's rows as stored; None: the end. Asked only of a node
     /// that said yes to `stored_rows`, and then for every row.
     fn next_stored_batch(&mut self, _ctx: &ExecCtx) -> Result<Option<StoredBatch>> {

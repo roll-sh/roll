@@ -8327,6 +8327,18 @@ impl Node for ScanNode {
         Ok(self.plan.filter.is_none() && self.plan.limit.is_none() && self.par.as_mut().is_some_and(|p| p.take_stored()))
     }
 
+    /// (`stored_rows` for a reader that picks its columns. A filter, a limit or rows read
+    /// with their keys say no before anything is asked of the scan.)
+    fn stored_rows_picked(&mut self, ctx: &ExecCtx) -> Result<bool> {
+        if self.plan.filter.is_some() || self.plan.limit.is_some() || self.plan.with_key {
+            return Ok(false);
+        }
+        if self.compute_in_workers(super::Computed { whole: true, ..Default::default() }, ctx)?.is_none() {
+            return Ok(false);
+        }
+        Ok(self.par.as_mut().is_some_and(|p| p.take_stored_picked()))
+    }
+
     /// (A batch counted where `next_par` counts its rows, the scan's end as `next_flat`'s.)
     fn next_stored_batch(&mut self, ctx: &ExecCtx) -> Result<Option<super::StoredBatch>> {
         ctx.check()?;

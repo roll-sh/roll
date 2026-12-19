@@ -641,6 +641,7 @@ fn open_node(plan: &Arc<Plan>, need: Option<&[bool]>, ctx: &ExecCtx) -> Result<B
                 whole: false,
                 run: None,
                 kernels: None,
+                stored: None,
             })
         }
         Plan::ProjectSet { input, exprs, srfs } => Box::new(ProjectSetNode {
@@ -2852,6 +2853,35 @@ struct ProjectNode {
     run: Option<Vec<Row>>,
     /// The arithmetic among `exprs` as kernels (`arith_kernels`), made at the first row.
     kernels: Option<Box<[Option<super::kernel::K>]>>,
+    /// Its rows go up as they are stored (`Node::stored_rows`): the input's stored rows'
+    /// columns picked, no row made here.
+    stored: Option<Box<StoredPick>>,
+}
+
+/// A projection that only moves columns, over an input that hands its rows on as they are
+/// stored: the input column each output is (`storedrow::PICK_NULL`: a NULL), the highest of
+/// them, and `storedrow::pick`'s scratch.
+struct StoredPick {
+    cols: Box<[u32]>,
+    last: usize,
+    starts: Vec<u32>,
+}
+
+impl StoredPick {
+    /// Of a projection's expressions: each a column of the input or a NULL constant (an
+    /// output nothing above reads), one column at least. None: anything else.
+    fn of(exprs: &[Expr]) -> Option<StoredPick> {
+        let cols = exprs
+            .iter()
+            .map(|e| match e {
+                Expr::Col(c, _) => u32::try_from(*c).ok().filter(|&c| c != super::storedrow::PICK_NULL),
+                Expr::Const(Value::Null, _) => Some(super::storedrow::PICK_NULL),
+                _ => None,
+            })
+            .collect::<Option<Box<[u32]>>>()?;
+        let last = cols.iter().filter(|&&c| c != super::storedrow::PICK_NULL).max().copied()? as usize;
+        Some(StoredPick { cols, last, starts: Vec::new() })
+    }
 }
 
 /// Before `input`'s first row, for a reader of all its rows in their order (a sort, an
@@ -3251,7 +3281,7 @@ mod projection_tests {
             let mut p = ProjectNode {
                 input: Box::new(Items([Item::Part(part), Item::Row(row, 2)].into())),
                 exprs: vec![col(0), col(2)], moves: Some(vec![0, 2].into_boxed_slice()), inplace: None,
-                computed: None, tried: true, topk: None, piped: true, passed: false, plain: None, whole: false, run: None, kernels: None,
+                computed: None, tried: true, topk: None, piped: true, passed: false, plain: None, whole: false, run: None, kernels: None, stored: None,
             };
             match projected_item(&mut p, ctx).unwrap().unwrap() {
                 Item::Part(part) => {
@@ -3502,15 +3532,58 @@ impl Node for ProjectNode {
     /// (What the first row decided stays: the input rescanned is the same node, making the
     /// same columns; not when a parallel scan below computes its expressions.)
     fn rescan(&mut self, ctx: &ExecCtx) -> Result<bool> {
-        // (Nor when the scan's chunks are read for it, `run`.)
-        if self.computed.is_some() || self.piped || self.run.is_some() {
+        // (Nor when the scan's chunks are read for it, `run`, or its rows go up as stored.)
+        if self.computed.is_some() || self.piped || self.run.is_some() || self.stored.is_some() {
             return Ok(false);
         }
         self.input.rescan(ctx)
     }
 
     fn can_rescan(&self) -> bool {
-        self.computed.is_none() && !self.piped && self.run.is_none() && self.input.can_rescan()
+        self.computed.is_none() && !self.piped && self.run.is_none() && self.stored.is_none() && self.input.can_rescan()
+    }
+
+    /// (A projection that only moves columns, before its first row, over an input that
+    /// hands its rows on as they are stored: they go up so, each one's columns picked out of
+    /// its bytes (`next_stored_batch`), and a Sort above holds them without a value made of
+    /// them: a numeric the scan made for the sort to hold, 1M of them, was made again where
+    /// the sort was read. The input is asked as for a reader that picks
+    /// (`stored_rows_picked`): of the columns it reads this node takes those and no other.
+    /// Not under EXPLAIN ANALYZE, which counts each node's rows as they are made.)
+    fn stored_rows(&mut self, ctx: &ExecCtx) -> Result<bool> {
+        if self.tried || self.topk.is_some() || self.piped || self.computed.is_some() || self.run.is_some() || ctx.instrumented() {
+            return Ok(false);
+        }
+        let Some(pick) = StoredPick::of(&self.exprs) else {
+            return Ok(false);
+        };
+        if !self.input.stored_rows_picked(ctx)? {
+            return Ok(false);
+        }
+        self.tried = true;
+        self.stored = Some(Box::new(pick));
+        Ok(true)
+    }
+
+    /// (The input's batch, each row's columns picked: `storedrow::pick`. The input's rows
+    /// are of its columns, every one: a scan makes a row written before a column was added
+    /// whole before it hands it on, `parscan::run_rows_stored`.)
+    fn next_stored_batch(&mut self, ctx: &ExecCtx) -> Result<Option<super::StoredBatch>> {
+        let Some(p) = self.stored.as_deref_mut() else {
+            return Err(crate::error::internal("a projection without stored rows was asked for them"));
+        };
+        let Some(b) = self.input.next_stored_batch(ctx)? else {
+            return Ok(None);
+        };
+        let mut out = super::StoredBatch { bytes: Vec::with_capacity(b.bytes.len()), ends: Vec::with_capacity(b.ends.len()) };
+        for data in b.rows() {
+            if super::storedrow::pick(data, &p.cols, p.last, &mut p.starts, &mut out.bytes).is_none() {
+                return Err(crate::error::internal("a stored row short of the columns a projection reads"));
+            }
+            out.ends.push(out.bytes.len() as u32);
+        }
+        STORED_PICKED.fetch_add(out.ends.len() as u64, std::sync::atomic::Ordering::Relaxed);
+        Ok(Some(out))
     }
 
     /// (Its expressions are its plan's, merged as `merge_moves` merges them again; what the
@@ -3579,10 +3652,11 @@ impl Node for ProjectNode {
     }
 
     fn restart(&mut self, ctx: &ExecCtx) -> Result<()> {
-        let ProjectNode { input, exprs, computed, tried, topk, moves, inplace, piped, passed, plain, whole, run, kernels } = self;
+        let ProjectNode { input, exprs, computed, tried, topk, moves, inplace, piped, passed, plain, whole, run, kernels, stored } = self;
         if let Some(p) = plain.take() {
             *exprs = p;
         }
+        *stored = None;
         *kernels = None;
         *whole = false;
         *run = None;
@@ -5185,6 +5259,9 @@ impl SortNode {
 #[doc(hidden)]
 pub static SORT_SKIPPED: crate::counter::Counter = crate::counter::Counter::new();
 
+/// Rows a projection handed up as stored bytes, its columns picked (`ProjectNode::next_stored_batch`; tests).
+pub static STORED_PICKED: crate::counter::Counter = crate::counter::Counter::new();
+
 /// Sorts that held their input's rows as they are stored (`SortNode::sort_stored`; tests).
 pub static STORED_SORTS: crate::counter::Counter = crate::counter::Counter::new();
 
@@ -5219,6 +5296,40 @@ impl SortNode {
             for data in b.rows() {
                 if !s.put_stored(data, ctx)? {
                     s.put_made(crate::storage::row::decode_row(data)?, ctx)?;
+                }
+            }
+        }
+        Ok(Some(s))
+    }
+}
+
+impl SortNode {
+    /// `sort_stored` of a sort of one column's datums whose input's rows are that column
+    /// alone (`SELECT m FROM t ORDER BY 1`: a projection that hands its scan's stored rows
+    /// up, the column picked): each datum's key packed and its tape bytes counted from its
+    /// bytes (`ExtSort::put_stored_datum`), no value made until it is handed up. None,
+    /// nothing read: any other sort, or an input that doesn't give its rows so.
+    /// (A function of its own: `sort_stored`, whose loop every row of a wider sort goes
+    /// through, is the code it was.)
+    #[inline(never)]
+    fn sort_stored_datums(&mut self, input: &mut BoxNode, ctx: &ExecCtx) -> Result<Option<super::extsort::ExtSort>> {
+        if self.types.len() != 1
+            || self.target.is_some()
+            || self.mask.as_ref().is_some_and(|m| m.first() != Some(&true))
+            || super::fastsort::Packer::of(&self.keys).is_none()
+        {
+            return Ok(None);
+        }
+        let mut s = super::extsort::ExtSort::new(&self.keys, self.types.clone(), self.mask.clone(), None, false, ctx);
+        if !s.begin_stored_datums() || !input.stored_rows(ctx)? {
+            return Ok(None);
+        }
+        STORED_SORTS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let byval = s.datum_byval();
+        while let Some(b) = input.next_stored_batch(ctx)? {
+            for data in b.rows() {
+                if !s.put_stored_datum(data, byval, ctx)? {
+                    s.put_made_datum(crate::storage::row::decode_row(data)?, ctx)?;
                 }
             }
         }
@@ -5303,7 +5414,12 @@ impl SortNode {
                         // can: `sort_stored`. Else its rows, the scan's chunks read on this
                         // thread: `read_in_chunks`' two steps.)
                         input.whole_in_order(ctx);
-                        match self.sort_stored(&mut input, ctx)? {
+                        // (A sort of one column's datums first: `sort_stored` takes none.)
+                        let stored = match self.sort_stored_datums(&mut input, ctx)? {
+                            Some(s) => Some(s),
+                            None => self.sort_stored(&mut input, ctx)?,
+                        };
+                        match stored {
                             Some(s) => sort = Some(s),
                             None => {
                                 input.compute_in_workers(super::Computed { whole: true, ..Default::default() }, ctx)?;

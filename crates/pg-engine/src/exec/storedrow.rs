@@ -135,6 +135,47 @@ fn numeric_len(data: &[u8], start: usize, t: u8, off: usize, ty: &DataType) -> O
     Some(crate::catalog::relsize::datum_len_at(off, ty, Some(2 + 2 * digits)))
 }
 
+/// A column of `pick`'s that is a NULL, not one of the row's.
+pub(super) const PICK_NULL: u32 = u32::MAX;
+
+/// The stored row `data`'s columns `sel` (each a column's place, or `PICK_NULL`), in that
+/// order, appended to `out` as a stored row of those: each value's bytes as they lie, no
+/// value made (a projection that moves columns, over a scan that hands its rows on as they
+/// are stored). `last`: the highest column among `sel`; the row is walked that far, each
+/// value's place into `starts`. None, nothing appended: a row of fewer columns than that
+/// (written before one was added), or a value that doesn't end within it.
+#[inline]
+pub(super) fn pick(data: &[u8], sel: &[u32], last: usize, starts: &mut Vec<u32>, out: &mut Vec<u8>) -> Option<()> {
+    starts.clear();
+    let mut pos = 0;
+    let n = match data.first() {
+        Some(&b) if b < 0x80 => {
+            pos = 1;
+            b as usize
+        }
+        _ => crate::storage::sst::get_varint(data, &mut pos).ok()? as usize,
+    };
+    if n <= last {
+        return None;
+    }
+    for _ in 0..=last {
+        starts.push(pos as u32);
+        crate::storage::row::skip_value_fast(data, &mut pos).ok()?;
+    }
+    if pos > data.len() {
+        return None;
+    }
+    starts.push(pos as u32);
+    crate::storage::sst::put_varint(out, sel.len() as u64);
+    for &c in sel {
+        match c {
+            PICK_NULL => out.push(tag::NULL),
+            c => out.extend_from_slice(&data[starts[c as usize] as usize..starts[c as usize + 1] as usize]),
+        }
+    }
+    Some(())
+}
+
 /// Which of `types` are strings `measure` counts by their bytes.
 pub(super) fn text_cols(types: &[DataType]) -> Vec<bool> {
     use DataType as T;
@@ -349,6 +390,94 @@ mod tests {
                     i += 1;
                 }
                 assert_eq!(i, n);
+            }
+        });
+    }
+
+    /// `pick` of a stored row's columns is the stored row of those values: any columns in any
+    /// order, one twice, NULLs put among them; a row short of the last column read is refused
+    /// and nothing of it appended.
+    #[test]
+    fn picked_columns_are_the_row_of_their_values() {
+        let all = types();
+        let (mut starts, mut n) = (Vec::new(), 0u64);
+        for rep in 0..40u64 {
+            let row: Vec<Value> = all.iter().enumerate().map(|(i, t)| value(t, rep * 13 + i as u64 * 3)).collect();
+            let data = crate::storage::row::encode_row(&row);
+            for width in 1..=6usize {
+                for step in [1usize, 5, 8, 20] {
+                    let sel: Vec<u32> = (0..width)
+                        .map(|j| if (j + rep as usize) % 4 == 3 { PICK_NULL } else { ((rep as usize + j * step) % all.len()) as u32 })
+                        .collect();
+                    let Some(last) = sel.iter().filter(|&&c| c != PICK_NULL).max().map(|&c| c as usize) else { continue };
+                    let want: Vec<Value> = sel.iter().map(|&c| if c == PICK_NULL { Value::Null } else { row[c as usize].clone() }).collect();
+                    let mut out = vec![0xAB];
+                    assert!(pick(&data, &sel, last, &mut starts, &mut out).is_some(), "{sel:?} of {row:?}");
+                    assert_eq!(out[1..], crate::storage::row::encode_row(&want)[..], "{sel:?} of {row:?}");
+                    // (A row written before the last column read was added.)
+                    let short = crate::storage::row::encode_row(&row[..last]);
+                    assert!(pick(&short, &sel, last, &mut starts, &mut out).is_none(), "{sel:?} of {last} columns");
+                    assert_eq!(out.len(), 1 + crate::storage::row::encode_row(&want).len(), "nothing appended of a row refused");
+                    n += 1;
+                }
+            }
+        }
+        assert!(n > 800);
+    }
+
+    /// A sort of one column's datums fed its rows as they are stored
+    /// (`ExtSort::put_stored_datum`) gives what the sort fed the same values gives: the same
+    /// order, method and kB, in memory and through runs, of a type passed by value, of
+    /// numerics and of dates, NULLs among them, and when a value's key doesn't pack (a
+    /// numeric of over nineteen digits: the rest are made values).
+    #[test]
+    fn a_sort_of_stored_datums_is_the_sort_of_their_values() {
+        with_ctx(|ctx| {
+            for (ty, wide) in [(T::Int4, false), (T::NUMERIC, false), (T::NUMERIC, true), (T::Date, false), (T::Int8, false)] {
+                let ts = vec![ty.clone()];
+                for desc in [false, true] {
+                    let keys = vec![SortKey { expr: Expr::Col(0, ty.clone()), desc, nulls_first: desc, using: None }];
+                    for n in [20_000u64, 400_000] {
+                        let datum = |i: u64| -> Value {
+                            match &ty {
+                                _ if i % 29 == 0 => Value::Null,
+                                T::Numeric(_) if wide && i == n / 2 => Value::numeric("-12345678901234567890.123456789".parse().unwrap()),
+                                // (Equal values of different scales: ties between rows whose bytes differ.)
+                                T::Numeric(_) => Value::numeric(format!("{}.{}", i * 7919 % 5000, ["0", "00", "50", "500"][(i % 4) as usize]).parse().unwrap()),
+                                t => value(t, i * 3 + 1),
+                            }
+                        };
+                        let mut a = super::super::extsort::ExtSort::new(&keys, ts.clone(), None, None, false, ctx);
+                        let mut b = super::super::extsort::ExtSort::new(&keys, ts.clone(), None, None, false, ctx);
+                        assert!(a.is_datum() && b.begin_stored_datums() && !a.begin_stored(), "{ty:?}");
+                        let (byval, mut taken) = (b.datum_byval(), 0);
+                        for i in 0..n {
+                            let row = vec![datum(i)];
+                            let data = crate::storage::row::encode_row(&row);
+                            if b.put_stored_datum(&data, byval, ctx).unwrap() {
+                                taken += 1;
+                            } else {
+                                b.put_made_datum(crate::storage::row::decode_row(&data).unwrap(), ctx).unwrap();
+                            }
+                            a.put(row, None, ctx).unwrap();
+                        }
+                        assert_eq!(taken, if wide { n / 2 } else { n }, "{ty:?}: every datum held as stored but after one whose key doesn't pack");
+                        let (mut a, am, akb) = a.finish(ctx).unwrap();
+                        let (mut b, bm, bkb) = b.finish(ctx).unwrap();
+                        assert_eq!((am.name(), akb), (bm.name(), bkb), "{n} of {ty:?}, desc {desc}, wide {wide}");
+                        assert_eq!(am.on_disk(), n > 100_000, "{n} of {ty:?}");
+                        let mut i = 0;
+                        loop {
+                            let (x, y) = (a.next(ctx).unwrap(), b.next(ctx).unwrap());
+                            assert_eq!(format!("{x:?}"), format!("{y:?}"), "row {i} of {n} of {ty:?}, desc {desc}, wide {wide}");
+                            if x.is_none() {
+                                break;
+                            }
+                            i += 1;
+                        }
+                        assert_eq!(i, n);
+                    }
+                }
             }
         });
     }
