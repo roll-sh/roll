@@ -31847,6 +31847,11 @@ The regression files over partitions, inheritance and constraints: 8264/8265 uni
 unmatched check (2 permutations differ), the view's children in the walk (1), no deadline carried (the test fails).
 Review: agent 351 (DDL, partitions).
 
+Follow-up cand/a352-47 (agent 351's review): `detach_unmatched` now runs on every DETACH, so a partition column NOT
+NULL by its flag alone counts as matched too. No load path backfills not-null records for a catalog written without
+them; an 18.6-shaped catalog answers the same. `catalog_format`'s format-3 data directory now ends with a plain DETACH
+(that fixture has the records, so the record-only rule passes it too: the test guards the path, it doesn't show a gap).
+
 ## A LOCK waiting behind CREATE INDEX CONCURRENTLY holds a snapshot (agent 352)
 
 A correctness item off the hot path (a lock wait); no cells. cand/a352-38. In 18.6, a LOCK with no snapshot holds the
