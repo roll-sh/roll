@@ -1924,9 +1924,19 @@ impl Binder<'_, '_> {
                 self.array_op(&opname, l, r, kind == pb::AExprKind::AexprOpAll, loc)
             }
             pb::AExprKind::AexprDistinct | pb::AExprKind::AexprNotDistinct => {
+                // (A ROW constructor as written, under casts too: `ROW(1, 2)::t` is a RowExpr
+                // of the named type.)
+                fn row_written(n: &Node) -> bool {
+                    match inner(n) {
+                        Some(NodeEnum::RowExpr(_)) => true,
+                        Some(NodeEnum::TypeCast(tc)) => tc.arg.as_deref().is_some_and(row_written),
+                        _ => false,
+                    }
+                }
+                let rows = row_written(a.lexpr.as_deref().unwrap()) && row_written(a.rexpr.as_deref().unwrap());
                 let l = self.bind_expr(a.lexpr.as_deref().unwrap())?;
                 let r = self.bind_expr(a.rexpr.as_deref().unwrap())?;
-                self.distinct(l, r, kind == pb::AExprKind::AexprNotDistinct, loc)
+                self.distinct_as(l, r, kind == pb::AExprKind::AexprNotDistinct, !rows, loc)
             }
             pb::AExprKind::AexprNullif => {
                 let l = self.bind_expr(a.lexpr.as_deref().unwrap())?;
@@ -1934,14 +1944,8 @@ impl Binder<'_, '_> {
                 // (A user routine's `=`: ExecEvalNullIf's steps written out. Neither NULL and
                 // the operator true: NULL; else the first value.)
                 if let Some(eq) = self.routine_eq(&l, &r, true, loc)? {
-                    let ty = l.ty();
-                    let both = Expr::Not(Box::new(Expr::Or(vec![Self::datum_is_null(&l), Self::datum_is_null(&r)])));
-                    return Ok(Expr::Case {
-                        operand: None,
-                        whens: vec![(Expr::And(vec![both, eq]), Expr::Const(Value::Null, ty.clone()))],
-                        else_: Some(Box::new(l)),
-                        ty,
-                    });
+                    let (ln, rn) = (Self::datum_is_null(&l), Self::datum_is_null(&r));
+                    return Ok(Expr::routine_nullif(l, ln, rn, eq));
                 }
                 let (def, types) = self.equality_op(&l, &r, loc)?;
                 let l = self.coerce_implicit(l, &types[0])?;
@@ -2402,7 +2406,24 @@ impl Binder<'_, '_> {
                     e => e,
                 }));
             }
-            return self.user_call(f, args, loc).map(Some);
+            // (A routine's call that isn't inlined shows as the operator: an OpExpr.)
+            let call = self.user_call(f, args, loc)?;
+            return Ok(Some(match call {
+                Expr::Subquery(sq) if sq.call.as_ref().is_some_and(|c| !c.inline && c.nargs == 2) => {
+                    let c = sq.call.as_ref().expect("checked");
+                    let shown = crate::sql::expr::FnShow {
+                        def: c.def.clone(),
+                        nargs: c.nargs,
+                        inline: c.inline,
+                        cost: c.cost,
+                        pgss: c.pgss.clone(),
+                        est: Default::default(),
+                        oper: Some(display),
+                    };
+                    Expr::Subquery(Box::new(crate::sql::expr::Subquery { call: Some(Arc::new(shown)), ..(*sq).clone() }))
+                }
+                e => e,
+            }));
         }
         let def =
             func::def_by_oid(o.func).ok_or_else(|| crate::error::internal("operator function"))?;
@@ -2830,6 +2851,14 @@ impl Binder<'_, '_> {
     }
 
     fn distinct(&mut self, l: Expr, r: Expr, not: bool, loc: i32) -> Result<Expr> {
+        self.distinct_as(l, r, not, false, loc)
+    }
+
+    /// `literals`: the two sides aren't both ROW constructors as written (two of those are
+    /// compared field by field, make_row_distinct_op, whatever `=` the row type has; they
+    /// are constants here once folded): two constants are then values of the type, compared
+    /// by its `=` like any others.
+    fn distinct_as(&mut self, l: Expr, r: Expr, not: bool, literals: bool, loc: i32) -> Result<Expr> {
         // An undecorated NULL on one side: a null test of the other
         // (make_nulltest_from_distinct), except on a composite, whose IS NOT NULL would
         // test its fields.
@@ -2861,15 +2890,8 @@ impl Binder<'_, '_> {
         }
         // (A user routine's `=`: ExecEvalDistinct's steps written out. Both NULL: not
         // distinct; one NULL: distinct; else NOT the operator's result.)
-        if let Some(eq) = self.routine_eq(&l, &r, false, loc)? {
-            let (ln, rn) = (Self::datum_is_null(&l), Self::datum_is_null(&r));
-            let b = |v: bool| Expr::Const(Value::Bool(v), DataType::Bool);
-            return Ok(Expr::Case {
-                operand: None,
-                whens: vec![(Expr::And(vec![ln.clone(), rn.clone()]), b(not)), (Expr::Or(vec![ln, rn]), b(!not))],
-                else_: Some(Box::new(if not { eq } else { Expr::Not(Box::new(eq)) })),
-                ty: DataType::Bool,
-            });
+        if let Some(eq) = self.routine_eq(&l, &r, literals, loc)? {
+            return Ok(Expr::routine_distinct(Self::datum_is_null(&l), Self::datum_is_null(&r), not, eq));
         }
         let (def, types) = self.equality_op(&l, &r, loc)?;
         let l = self.coerce_implicit(l, &types[0])?;
@@ -8600,6 +8622,7 @@ impl Binder<'_, '_> {
             func: Some(fdef.volatility),
             call: Some(Arc::new(crate::sql::expr::FnShow {
                 est: Default::default(),
+                oper: None,
                 def: func::display_def(&fdef),
                 nargs,
                 cost: fdef.procost() as f64,

@@ -18891,7 +18891,7 @@ impl Builder<'_, '_> {
 fn has_calls(e: &Expr) -> bool {
     let mut any = false;
     e.walk(&mut |x| {
-        if matches!(x, Expr::Subquery(s) if s.call.is_some()) {
+        if matches!(x, Expr::Subquery(s) if s.call.is_some()) || x.as_routine_distinct().is_some() || x.as_routine_nullif().is_some() {
             any = true;
         }
     });
@@ -18901,6 +18901,17 @@ fn has_calls(e: &Expr) -> bool {
 /// User-defined function calls run as subqueries as the planner leaves them: the call, or
 /// the body inlined in its place (not SubPlans). A STRICT call's NULL check goes with it.
 fn show_calls(e: Expr) -> Expr {
+    // (The constructs a user routine's `=` is called in, written out by the binder: shown as
+    // PostgreSQL has them, a DistinctExpr and a NullIfExpr.)
+    if let Some((l, r, not)) = e.as_routine_distinct() {
+        let def = crate::sql::func::candidate_def(0, Vec::new(), DataType::Bool);
+        return Expr::IsDistinct(Box::new(show_calls(l.clone())), Box::new(show_calls(r.clone())), not, def);
+    }
+    if let Some((l, r)) = e.as_routine_nullif() {
+        let def = crate::sql::func::candidate_def(0, Vec::new(), DataType::Bool);
+        let ty = l.ty();
+        return Expr::NullIf(Box::new(show_calls(l.clone())), Box::new(show_calls(r.clone())), def, ty);
+    }
     match e {
         Expr::Case {
             operand: None,
@@ -18942,7 +18953,12 @@ fn show_calls(e: Expr) -> Expr {
             {
                 return show_calls(body);
             }
-            Expr::Call(c.def.clone(), args, s.ty.clone())
+            // (An operator's function: the operator, as an OpExpr shows.)
+            let def = match c.oper {
+                Some(op) => Arc::new(crate::sql::func::FuncDef { name: op, ..(*c.def).clone() }),
+                None => c.def.clone(),
+            };
+            Expr::Call(def, args, s.ty.clone())
         }
         e => e
             .map_children(&mut |c| Ok(show_calls(c)))

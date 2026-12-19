@@ -86,6 +86,71 @@ pub struct FnShow {
     /// The call's value as the planner ran it for an estimate (`ExecCtx::estimate_call`),
     /// once for the planned statement.
     pub est: std::sync::OnceLock<Option<Value>>,
+    /// The call is a user-defined operator's (its name as shown): EXPLAIN shows `(a op b)`,
+    /// an OpExpr, where the function isn't inlined.
+    pub oper: Option<&'static str>,
+}
+
+/// The constructs a user routine's `=` is called in, written out (it has no function for a
+/// DistinctExpr or a NullIfExpr to call), and read back for display. `ln` / `rn`: whether each
+/// side's value is NULL (`null_tested` reads the side back); `eq`: the operator's call.
+impl Expr {
+    /// `l IS [NOT] DISTINCT FROM r` (ExecEvalDistinct): both NULL: not distinct; one:
+    /// distinct; else NOT the operator's result.
+    pub fn routine_distinct(ln: Expr, rn: Expr, not: bool, eq: Expr) -> Expr {
+        let b = |v: bool| Expr::Const(Value::Bool(v), DataType::Bool);
+        Expr::Case {
+            operand: None,
+            whens: vec![(Expr::And(vec![ln.clone(), rn.clone()]), b(not)), (Expr::Or(vec![ln, rn]), b(!not))],
+            else_: Some(Box::new(if not { eq } else { Expr::Not(Box::new(eq)) })),
+            ty: DataType::Bool,
+        }
+    }
+
+    /// `routine_distinct`'s sides and whether it is IS NOT DISTINCT FROM.
+    pub fn as_routine_distinct(&self) -> Option<(&Expr, &Expr, bool)> {
+        let Expr::Case { operand: None, whens, else_: Some(_), ty: DataType::Bool } = self else { return None };
+        let [(Expr::And(both), Expr::Const(Value::Bool(n1), _)), (Expr::Or(either), Expr::Const(Value::Bool(n2), _))] = &whens[..] else {
+            return None;
+        };
+        let ([ln, rn], [ln2, rn2]) = (&both[..], &either[..]) else { return None };
+        if n1 == n2 || !ln.same_as(ln2) || !rn.same_as(rn2) {
+            return None;
+        }
+        Some((null_tested(ln)?, null_tested(rn)?, *n1))
+    }
+
+    /// `NULLIF(l, r)` (ExecEvalNullIf): neither NULL and the operator true: NULL; else `l`.
+    pub fn routine_nullif(l: Expr, ln: Expr, rn: Expr, eq: Expr) -> Expr {
+        let ty = l.ty();
+        Expr::Case {
+            operand: None,
+            whens: vec![(Expr::And(vec![Expr::Not(Box::new(Expr::Or(vec![ln, rn]))), eq]), Expr::Const(Value::Null, ty.clone()))],
+            else_: Some(Box::new(l)),
+            ty,
+        }
+    }
+
+    /// `routine_nullif`'s sides.
+    pub fn as_routine_nullif(&self) -> Option<(&Expr, &Expr)> {
+        let Expr::Case { operand: None, whens, else_: Some(first), .. } = self else { return None };
+        let [(Expr::And(parts), Expr::Const(Value::Null, _))] = &whens[..] else { return None };
+        let [Expr::Not(nulls), _eq] = &parts[..] else { return None };
+        let Expr::Or(tests) = &**nulls else { return None };
+        let [ln, rn] = &tests[..] else { return None };
+        let l = null_tested(ln)?;
+        l.same_as(first).then_some((l, null_tested(rn)?))
+    }
+}
+
+/// The value a NULL test of the value itself tests: `x IS NOT DISTINCT FROM NULL` (a
+/// composite's) or `x IS NULL`.
+fn null_tested(e: &Expr) -> Option<&Expr> {
+    match e {
+        Expr::IsDistinct(x, n, true, _) if matches!(**n, Expr::Const(Value::Null, _)) => Some(x),
+        Expr::IsNull(x, false) => Some(x),
+        _ => None,
+    }
 }
 
 /// A domain's NOT NULL and CHECK constraints (its ancestors' too), applied when a value is
