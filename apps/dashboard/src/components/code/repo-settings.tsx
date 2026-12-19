@@ -1,6 +1,6 @@
 import { Gauge, GitMerge, MessagesSquare, ScrollText, Server, SlidersHorizontal, Sparkles, Webhook, type LucideIcon } from "lucide-react";
 import { useEffect, useId, useState, type ReactNode } from "react";
-import { codeApi, validRepoName, type AuditEntry, type CodeInfo, type LandPolicy, type Queue, type Repo, type Visibility } from "@/lib/code-api";
+import { codeApi, validRepoName, type AuditEntry, type CodeInfo, type LandMethod, type LandPolicy, type Queue, type Repo, type Visibility } from "@/lib/code-api";
 import { remoteHost } from "@/lib/hosts";
 import { useSiteHost } from "@/lib/site";
 import { managesOrg, orgsApi, type Org } from "@/lib/orgs-api";
@@ -286,17 +286,30 @@ const POLICIES: { value: LandPolicy; title: string; hint: string }[] = [
   },
 ];
 
+const METHODS: { value: LandMethod; title: string; hint: string }[] = [
+  { value: "rebase", title: "Rebase", hint: "its commits, as they are" },
+  { value: "squash", title: "Squash", hint: "one commit, its title the message" },
+];
+
 function LandingSettings({ repo, busy, run }: { repo: Repo; busy: string | null; run: Run }) {
   const [policy, setPolicy] = useState<LandPolicy>(policyOf(repo.land_policy));
   const [parsed, setChecks] = useState<string[]>(repo.required_checks);
+  const keptMethods: LandMethod[] = repo.land_methods ?? ["rebase", "squash"];
+  const keptDefault: LandMethod = repo.default_land_method ?? "rebase";
+  const [methods, setMethods] = useState<LandMethod[]>(keptMethods);
+  const [byDefault, setByDefault] = useState<LandMethod>(keptDefault);
   const reported = useReportedChecks(repo.full_name, repo.default_branch);
-  const dirty = policy !== policyOf(repo.land_policy) || parsed.join(",") !== repo.required_checks.join(",");
+  const dirty =
+    policy !== policyOf(repo.land_policy) ||
+    parsed.join(",") !== repo.required_checks.join(",") ||
+    methods.join(",") !== keptMethods.join(",") ||
+    byDefault !== keptDefault;
   return (
     <Sheet title="Policy">
       <form
         onSubmit={(e) => {
           e.preventDefault();
-          run("settings", () => codeApi.updateRepo(repo.full_name, { land_policy: policy, required_checks: parsed }));
+          run("settings", () => codeApi.updateRepo(repo.full_name, { land_policy: policy, required_checks: parsed, land_methods: methods, default_land_method: byDefault }));
         }}
       >
         <div className="divide-y divide-line">
@@ -325,6 +338,45 @@ function LandingSettings({ repo, busy, run }: { repo: Repo; busy: string | null;
               );
             })}
           </div>
+          <Row label="Merge methods" hint="How pull requests may land. Land uses the default unless a pull request chose the other.">
+            <div className="grid max-w-md gap-1.5">
+              {METHODS.map((m) => {
+                const on = methods.includes(m.value);
+                return (
+                  <div key={m.value} className="flex items-center gap-3 text-[13px]">
+                    <label className="flex min-w-0 flex-1 items-center gap-2">
+                      <input
+                        type="checkbox"
+                        checked={on}
+                        // At least one way stays (the API refuses none); the default moves to the one left.
+                        disabled={on && methods.length === 1}
+                        onChange={() => {
+                          const next = on ? methods.filter((x) => x !== m.value) : (["rebase", "squash"] as LandMethod[]).filter((x) => x === m.value || methods.includes(x));
+                          setMethods(next);
+                          if (!next.includes(byDefault)) setByDefault(next[0]);
+                        }}
+                        className="accent-[var(--accent)]"
+                      />
+                      <span>
+                        {m.title} <span className="text-subtle">· {m.hint}</span>
+                      </span>
+                    </label>
+                    <button
+                      type="button"
+                      role="radio"
+                      aria-checked={byDefault === m.value}
+                      aria-label={`${m.title} by default`}
+                      disabled={!on}
+                      onClick={() => setByDefault(m.value)}
+                      className={`shrink-0 rounded-md px-2 py-0.5 text-[12px] transition-colors disabled:opacity-40 ${byDefault === m.value ? "bg-fg/[0.08] text-fg" : "text-subtle hover:text-fg"}`}
+                    >
+                      {byDefault === m.value ? "Default" : "Make default"}
+                    </button>
+                  </div>
+                );
+              })}
+            </div>
+          </Row>
           <Row
             label="Required checks"
             hint={
@@ -355,6 +407,8 @@ function LandingSettings({ repo, busy, run }: { repo: Repo; busy: string | null;
             onReset={() => {
               setPolicy(policyOf(repo.land_policy));
               setChecks(repo.required_checks);
+              setMethods(keptMethods);
+              setByDefault(keptDefault);
             }}
           />
         </div>
