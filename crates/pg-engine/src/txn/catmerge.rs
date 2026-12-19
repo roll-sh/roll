@@ -47,6 +47,10 @@ pub fn merge(base: &Catalog, mine: &Catalog, cur: &Catalog) -> Result<Catalog> {
             "class_tick" => continue,
             // Counters: the larger.
             "next_oid" => Some(Value::from(mine.next_oid.max(cur.next_oid))),
+            "shared_stamp" => {
+                let field = |c: &Catalog| persist::header_field(c, k);
+                newer_stamp(field(mine)?.as_ref(), field(cur)?.as_ref())
+            }
             // (Comments' ticks: those this transaction set are set again below.)
             "comment_tick" => continue,
             _ => {
@@ -155,6 +159,15 @@ fn max_num(a: Option<&Value>, b: Option<&Value>) -> Value {
     Value::from(n(a).max(n(b)))
 }
 
+/// `shared_stamp`, the (version, hash) of the cluster-wide catalogs a copy holds: one value,
+/// not a list (merged as one, two racing role commits' stamps made a list of four numbers that
+/// no catalog reads). The newer version's: a commit that changed the shared catalogs merged
+/// the current ones into its own first, under the shared lock, so its copy holds both.
+fn newer_stamp(m: Option<&Value>, c: Option<&Value>) -> Option<Value> {
+    let version = |v: Option<&Value>| v.and_then(|v| v.get(0)).and_then(Value::as_u64).unwrap_or(0);
+    if version(m) >= version(c) { m.or(c).cloned() } else { c.cloned() }
+}
+
 /// A prepared transaction's catalog changes, kept in its state record (`hb` / `hm`: the
 /// header fields of the catalog its DDL started from and of its own; `changes`: its records
 /// that differ from that base's, `persist::record_changes`), carried onto `cur` when it is
@@ -175,6 +188,7 @@ pub fn reapply(
         let v = match k.as_str() {
             "version" | "catalog_format" | "class_tick" => continue,
             "next_oid" | "comment_tick" => Some(max_num(mv, cv)),
+            "shared_stamp" => newer_stamp(mv, cv),
             _ => merge_opt(bv, mv, cv)?,
         };
         if let Some(v) = v {

@@ -234,6 +234,42 @@ fn merged_concurrent_ddl_is_stored() {
     engine.shutdown();
 }
 
+/// Role DDL in two sessions of one database, each started before the other committed (as
+/// pg_regress's parallel groups run privileges, rowsecurity and foreign_data): both commit,
+/// their roles are created, altered and dropped as in the schedule's order, after a restart
+/// too. (The second commit carried onto the first's catalog made the shared catalogs' stamp a
+/// list and failed: "invalid length 4, expected fewer elements in array".)
+#[test]
+fn racing_role_ddl_commits() {
+    let dir = tempfile::tempdir().unwrap();
+    let engine = open(dir.path());
+    let mut a = engine.connect(1, "postgres", "postgres", "t").unwrap();
+    let mut b = engine.connect(2, "postgres", "postgres", "t").unwrap();
+    let roles = "SELECT rolname, rolsuper FROM pg_roles WHERE rolname LIKE 'race%' ORDER BY 1";
+    for (sa, sb) in [
+        ("CREATE ROLE race_a", "CREATE USER race_b"),
+        ("ALTER ROLE race_a SUPERUSER", "GRANT race_a TO race_b"),
+        ("CREATE ROLE race_c", "ALTER ROLE race_b NOLOGIN"),
+        ("DROP ROLE race_c", "DROP ROLE race_b"),
+    ] {
+        run(&mut a, &format!("BEGIN;\n{sa}"));
+        run(&mut b, &format!("BEGIN;\n{sb}"));
+        run(&mut a, "COMMIT");
+        run(&mut b, "COMMIT");
+    }
+    let want = vec!["[Text(\"race_a\"), Bool(true)]".to_string()];
+    assert_eq!(rows(&mut a, roles), want);
+    assert_eq!(rows(&mut b, roles), want);
+    run(&mut b, "CREATE TABLE after_roles (z int)");
+    drop((a, b));
+    engine.shutdown();
+    drop(engine);
+    let engine = open(dir.path());
+    let mut s = engine.connect(3, "postgres", "postgres", "t").unwrap();
+    assert_eq!(rows(&mut s, roles), want);
+    engine.shutdown();
+}
+
 /// DDL commits racing with the WAL fsynced (`Store::commit_grouped`: each appends under the
 /// commit lock, the next one merges onto its catalog before it is published, and one fsync
 /// covers several): every session's tables, indexes and comments are in the catalog every
