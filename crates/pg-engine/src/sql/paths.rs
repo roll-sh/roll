@@ -2494,10 +2494,13 @@ impl Planner<'_, '_> {
 
     /// The statistics-based correlation of an index's first column (btcost_correlation).
     fn correlation(&self, rel: &Rel, ii: &IndexInfo) -> f64 {
-        let Some(Expr::Col(c, _)) = ii.keys.first() else {
-            return 0.0;
+        // (An expression: the statistics ANALYZE keeps for the index itself, its first
+        // column's, btcostestimate's "maybe there are stats for the index itself".)
+        let mut corr = match ii.keys.first() {
+            Some(Expr::Col(c, _)) => costs::correlation(&self.cat, rel.table.oid, *c),
+            Some(_) => costs::correlation(&self.cat, ii.ix.oid, 0),
+            None => return 0.0,
         };
-        let mut corr = costs::correlation(&self.cat, rel.table.oid, *c);
         if ii.ix.columns.first().is_some_and(|c| c.desc) {
             corr = -corr;
         }
