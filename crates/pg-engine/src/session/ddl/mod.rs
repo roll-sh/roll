@@ -687,12 +687,25 @@ impl<'c, 'a> Ddl<'c, 'a> {
         false
     }
 
+    /// The catalog `cat` holds this command's edits against, which `save` looks for: the
+    /// transaction's own once it has one (an earlier statement's or this command's last
+    /// save), else the one `cat` was copied from (`base`). Not the catalog the statement reads
+    /// now: a lock taken since (`Txn::accept_catalog`) moved that on to what other sessions
+    /// committed meanwhile, and a relation one of them dropped, still in `cat`, read as this
+    /// command's: its column types locked and found dropped ("referenced type was
+    /// concurrently dropped"), a TOAST table or default privileges given to it, which the
+    /// commit's merge then found changed here and dropped there ("could not serialize access
+    /// due to concurrent schema change"), on DDL of unrelated objects (grouped regress).
+    fn edited_from(&self) -> Arc<Catalog> {
+        self.ctx.txn.borrow().changed_catalog().unwrap_or_else(|| self.base.clone())
+    }
+
     /// Store the edited catalog in the transaction.
     fn save(&mut self) -> Result<()> {
         self.reserve_names()?;
         self.lock_references()?;
         self.prepare_save();
-        let before = self.ctx.catalog();
+        let before = self.edited_from();
         self.cat.dodge_array_type_names_since(&before);
         self.check_new_type_usage()?;
         self.ctx.txn.borrow_mut().set_catalog_from(self.cat.clone(), &self.base)
@@ -811,7 +824,7 @@ impl<'c, 'a> Ddl<'c, 'a> {
     /// objects this command created or changed refer to is locked (AccessShareLock), so a
     /// concurrent DROP of it waits, and checked to be there still once that lock is held.
     fn lock_references(&mut self) -> Result<()> {
-        let before = self.ctx.txn.borrow().catalog();
+        let before = self.edited_from();
         // (What other transactions had committed before this waits.)
         let committed = self.ctx.sess.db.catalog();
         let mut refs: Vec<(u32, u32)> = Vec::new();
@@ -966,7 +979,7 @@ impl<'c, 'a> Ddl<'c, 'a> {
         if self.is_superuser() {
             return Ok(());
         }
-        let before = self.ctx.catalog();
+        let before = self.edited_from();
         let after = Arc::new(self.cat.clone());
         let on_type = |d: &crate::catalog::depend::Depend| {
             d.refobj.0 == TYPE && d.kind == 'n' && d.refobj.1 >= crate::catalog::FIRST_USER_OID
@@ -1043,7 +1056,7 @@ impl<'c, 'a> Ddl<'c, 'a> {
 
     fn prepare_save(&mut self) {
         extension::prune_members(&mut self.cat);
-        let before = self.ctx.catalog();
+        let before = self.edited_from();
         self.qualify_new_exprs(&before);
         self.add_toast_tables(&before);
         self.apply_default_privileges(&before);
