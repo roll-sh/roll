@@ -54,7 +54,7 @@ fn sandbox_summary(code: &Code, s: &SandboxRow) -> Value {
         "desired": s.desired,
         "update_available": update_available,
         "image_pending": s.image_pending(),
-        "image_failed": update_available && s.image_target.as_deref() == backend.and_then(|b| b.image()),
+        "image_failed": update_available && s.image_target.as_deref() == backend.and_then(|b| b.image()).as_deref(),
         "stopped_reason": s.stopped_reason(),
         "error": shown_error(s),
         "created_at": s.created_at,
