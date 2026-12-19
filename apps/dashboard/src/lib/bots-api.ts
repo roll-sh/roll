@@ -99,7 +99,7 @@ export interface Bot {
   allow: string[];
   fix_checks: boolean;
   budget: BotBudget;
-  /** It may use its person's GitHub sign-in to find and import repositories (§4.6; default on). */
+  /** It may use its owner's GitHub connection to find and import repositories (§4.6; default on). */
   github_signin: boolean;
   instructions_rev: number;
   busy: number;
@@ -461,27 +461,22 @@ export interface Report {
  * `approval` (options `accept`, `accept_for_session`, `decline`, `cancel`) or a `question` (one:
  * choices `o0`, `o1`… or words; several: words that answer each), with `thread_request` set.
  */
-export type RequestKind = "question" | "approval" | "plan" | "approve_run" | "access" | "credential" | "review_ready" | "blocked" | "github";
+export type RequestKind = "question" | "approval" | "plan" | "approve_run" | "access" | "credential" | "review_ready" | "blocked";
 /**
- * What a card about the person's GitHub sign-in asks (docs/code/bots.md §4.6). `connect` and
- * `install` (kind `github`): the button is `codeApi.githubAuthorize(owner, returnTo, request.id)`
- * (`githubInstall` for `install`) from the person's browser, `returnTo` the bot's chat; coming back
- * answers the card and wakes the bot. Its options ("done", "decline") answer it from the chat for a
- * sign-in made elsewhere. `import` (kind `approval`): Import / Decline imports and gives the bot
- * access on one yes, with the visibility shown; `answer.github` is what happened. `pick`: an org's
- * bot asks the person to pick one of their own repositories. Only the card's person answers it, in
- * their own signed-in session (§8.7 has the whole contract).
+ * A bot's GitHub import (docs/code/bots.md §4.6, §8.7), through its owner's one GitHub connection:
+ * kind `approval`, Import / Decline imports and gives the bot access on one yes, with the
+ * visibility shown; `answer.github` is what happened. Only the card's person answers it, in their
+ * own signed-in session. There's no connect card: an owner with no connection shows its one ask
+ * (`OwnerGithub.waiting`) to its admins.
  */
 export interface GithubCard {
-  /** `pick` (an org's bot): the person picks one of their own repositories in the dashboard and
-   * answers `{option: "pick", text: "owner/name"}`; the bot never sees their list (§8.7). */
-  action: "connect" | "install" | "import" | "pick";
-  reason: "not_connected" | "expired" | "install" | null;
-  /** Whose sign-in: the person's own owner, the authorize call's `owner`. */
+  action: "import";
+  reason: null;
+  /** The person the bot asked. */
   owner: string;
   /** The GitHub repository, "owner/name". */
   repo: string | null;
-  install_url?: string | null;
+  /** The roll owner it's imported into. */
   into?: string | null;
   name?: string;
   level?: "read" | "write";
@@ -509,7 +504,7 @@ export interface BotRequest {
   profile_secret?: ProfileSecretRequest | null;
   /** A bot's write to the person's profile, pending until they answer `confirm` (or `decline`). */
   profile_confirm?: { entry: string; kind: "preference" | "note"; by: string } | null;
-  /** A card about the person's GitHub sign-in (§4.6); null for every other request. */
+  /** A bot's GitHub import (§4.6); null for every other request. */
   github: GithubCard | null;
   title: string;
   body: string;
@@ -526,8 +521,7 @@ export interface BotRequest {
     /** A placement card's outcome: what was made (`{repo: "owner/name"}`), or why nothing was. */
     place?: { made: { repo?: string } | null } | { error: string; code: string | null } | null;
     /** An import's outcome (§4.6). */
-    /** `request`: a new connect card when the sign-in died before the yes. */
-    github?: { repo: string; level: "read" | "write"; import?: RepoImport | null } | { error: string; code?: string | null; request?: string | null };
+    github?: { repo: string; level: "read" | "write"; import?: RepoImport | null } | { error: string; code?: string | null };
   } | null;
   answered_by: string | null;
   deadline: number | null;

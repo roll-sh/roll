@@ -6,8 +6,10 @@
  */
 
 export type GithubReturn =
-  /** Authorized; or installed, or changed what the App reaches. */
+  /** Authorized or connected; or installed, or changed what the App reaches. */
   | { outcome: "connected" | "installed" }
+  /** Connecting an owner's GitHub found several installations: pick one (`pending`). */
+  | { outcome: "pick" }
   /** An organisation's owners were asked to approve roll's App. */
   | { outcome: "requested" }
   | { outcome: "error"; problem: string };
@@ -17,13 +19,16 @@ const PROBLEMS: Record<string, string> = {
   state: "That GitHub sign-in expired or was started in another tab. Continue again.",
   github: "GitHub didn't finish the sign-in. Continue again.",
   sealing: "roll couldn't keep the authorization. Continue again.",
+  not_admin: "Only an owner of the GitHub account can connect it. Ask one of them, or connect an account you own.",
+  bound_elsewhere: "That GitHub account is connected to another roll account. One of its admins disconnects it there first.",
+  not_installed: "roll's GitHub App isn't installed there for you. Install it, then connect again.",
 };
 
 /** What the last trip came back with (`?github=…&reason=…`), if this page is its way back. */
 export function githubReturn(search: string): GithubReturn | null {
   const q = new URLSearchParams(search);
   const outcome = q.get("github");
-  if (outcome === "connected" || outcome === "installed" || outcome === "requested") return { outcome };
+  if (outcome === "connected" || outcome === "installed" || outcome === "requested" || outcome === "pick") return { outcome };
   if (outcome === "error") return { outcome, problem: PROBLEMS[q.get("reason") ?? ""] ?? "Connecting GitHub didn't finish. Continue again." };
   return null;
 }
