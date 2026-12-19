@@ -715,6 +715,8 @@ pub struct Code {
     pub(crate) chat_accounts: std::sync::OnceLock<chatops::product::ChatAccounts>,
     /// What deploys a repo where anyone reads it (rolld: roll apps), once set ([`DeploysFrom`]).
     pub(crate) deploys_from: std::sync::OnceLock<DeploysFrom>,
+    /// This node's writer of `/v1/code/mcp` calls' audit rows ([`Code::flush_mcp_audit`]).
+    pub(crate) mcp_audit: code_sql::batch::Batcher<mcp::AuditRow>,
 }
 
 /// Where a repo (`owner/name`) is deployed for anyone to read on each push, in words, when it is
@@ -794,6 +796,7 @@ impl Code {
         }
         .budget();
         let sandboxes = agents::sandbox::Sandboxes::new(&config.sandboxes)?;
+        let mcp_audit = mcp::audit_writer(db.sql().clone())?;
         let code = Arc::new_cyclic(|me| Code {
             config,
             store,
@@ -806,6 +809,7 @@ impl Code {
             product_pressers: Default::default(),
             chat_accounts: Default::default(),
             deploys_from: Default::default(),
+            mcp_audit,
             summaries: Default::default(),
             last_changes: Cache::new(4096),
             readmes: Cache::new(1024),
@@ -1028,6 +1032,12 @@ impl Code {
     /// Resolve a bearer token (or git password) to a caller. A review app's token is always
     /// the app, even on an open local daemon: apps are scoped to the repos they're installed on.
     pub fn caller(&self, token: Option<&str>) -> Result<Caller> {
+        self.caller_and_token_id(token).map(|(c, _)| c)
+    }
+
+    /// [`Code::caller`] with the id (`tok_…`) of the owner token it resolved, if it was one: read
+    /// by the same lookup, for what logs the token (`/v1/code/mcp`'s audit rows).
+    pub(crate) fn caller_and_token_id(&self, token: Option<&str>) -> Result<(Caller, Option<String>)> {
         let token = token.map(str::trim).filter(|t| !t.is_empty());
         // Machine grants open only git and the clone snapshot. Those handlers
         // check the repo directly via agents::grant, never as a general Caller.
@@ -1037,12 +1047,12 @@ impl Code {
         // A step's call as its automation (agents/automations): checked before the open
         // daemon's "everyone is admin", so `run_as` narrows it there too.
         if let Some(t) = token.filter(|t| t.starts_with(agents::automations::TOKEN_PREFIX)) {
-            return self.automation_caller(t);
+            return Ok((self.automation_caller(t)?, None));
         }
         if let Some(t) = token
             && let Some(app) = self.app_caller(t)?
         {
-            return Ok(app);
+            return Ok((app, None));
         }
         if !self.config.locked() {
             // A bot's token is the bot's even here, like an automation's (docs/code/bots.md
@@ -1053,24 +1063,24 @@ impl Code {
                 return Ok(c);
             }
             mcp_flow::operator_asks();
-            return Ok(Caller::Admin);
+            return Ok((Caller::Admin, None));
         }
-        let Some(token) = token else { return Ok(Caller::Anonymous) };
+        let Some(token) = token else { return Ok((Caller::Anonymous, None)) };
         if self.config.admin_token.as_ref().is_some_and(|admin| constant_eq(token.as_bytes(), admin.as_bytes())) || self.config.operator_token.as_ref().is_some_and(|op| op.matches(token)) {
             mcp_flow::operator_asks();
-            return Ok(Caller::Admin);
+            return Ok((Caller::Admin, None));
         }
         let c = self.owner_token_caller(token, false)?.ok_or(Error::Unauthorized)?;
         // A person's own roll code token: what it asks a bot has no platform (bots.md §5.14).
-        if matches!(c, Caller::Owner { bot: None, .. }) {
+        if matches!(c.0, Caller::Owner { bot: None, .. }) {
             mcp_flow::code_token_asks();
         }
         Ok(c)
     }
 
-    /// An owner's `rlc_` token as its caller (`None`: no such token; with `bots_only`, also any
-    /// token that isn't a bot's).
-    fn owner_token_caller(&self, token: &str, bots_only: bool) -> Result<Option<Caller>> {
+    /// An owner's `rlc_` token as its caller, with the token's id (`None`: no such token; with
+    /// `bots_only`, also any token that isn't a bot's).
+    fn owner_token_caller(&self, token: &str, bots_only: bool) -> Result<Option<(Caller, Option<String>)>> {
         if !token.starts_with("rlc_") {
             return Ok(None);
         }
@@ -1090,7 +1100,7 @@ impl Code {
             (None, true) => return Err(bots::bot_deleted()),
             (None, false) => None,
         };
-        Ok(Some(Caller::Owner { id: o.id, name: o.name, token: t.name, orgs: Orgs::default(), bot }))
+        Ok(Some((Caller::Owner { id: o.id, name: o.name, token: t.name, orgs: Orgs::default(), bot }, t.id)))
     }
 }
 

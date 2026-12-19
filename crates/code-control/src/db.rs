@@ -774,6 +774,8 @@ const COLUMNS: &[(&str, &str, &str)] = &[
 /// An owner token as a request resolves it.
 #[derive(Clone, Debug)]
 pub struct TokenRow {
+    /// The token's id (`tok_…`), as the dashboard's tokens list shows it.
+    pub id: Option<String>,
     pub owner_id: String,
     pub name: String,
     /// A bot's token (`agent:<handle>`): the bot.
@@ -1115,8 +1117,8 @@ impl Db {
     pub fn token_owner(&self, hash: &str) -> Result<Option<TokenRow>> {
         let found: Option<(TokenRow, Option<i64>)> = self
             .sql
-            .query_row("SELECT owner_id, name, last_used_at, bot_id, turn_id, expires_at FROM owner_tokens WHERE hash = ?", [hash], |r| {
-                Ok((TokenRow { owner_id: r.get(0)?, name: r.get(1)?, bot_id: r.get(3)?, turn_id: r.get(4)?, expires_at: r.get(5)? }, r.get(2)?))
+            .query_row("SELECT owner_id, name, last_used_at, bot_id, turn_id, expires_at, id FROM owner_tokens WHERE hash = ?", [hash], |r| {
+                Ok((TokenRow { id: r.get(6)?, owner_id: r.get(0)?, name: r.get(1)?, bot_id: r.get(3)?, turn_id: r.get(4)?, expires_at: r.get(5)? }, r.get(2)?))
             })
             .optional()?;
         let Some((row, last_used)) = found else { return Ok(None) };

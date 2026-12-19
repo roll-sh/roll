@@ -301,6 +301,9 @@ one per request: the tool, the token's name and id (`tok_…`), the outcome (`ok
 `credential`, `invalid_arguments`, …) and `why`. A bot's turn's calls are the bot's rows. Never the
 arguments or the answer. The operator's token, an open daemon's callers and callers with no token
 have no owner and aren't logged here. Rows are kept 90 days (roll-access's audit log's default).
+A call doesn't wait for its row: the node's writer writes what's queued in one transaction, as
+roll-access's does (`code_sql::batch`), keeps rows the database refuses until it takes them, writes
+what's left at shutdown, and the audit log read on a node shows that node's calls so far.
 The one exception: a bot's turn's `save_to_profile` and `forget_from_profile` aren't the owner's
 rows. They write only the turn's own person's profile (docs/code/bots.md §7.9), which is theirs and
 never the org's record; `read_my_profile` is logged, by name, as reading the person's preferences.
