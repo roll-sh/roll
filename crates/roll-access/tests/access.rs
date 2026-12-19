@@ -6743,10 +6743,10 @@ async fn a_bots_turn_grant_acts_within_its_person_and_ends_with_its_turn() {
     assert!(s == StatusCode::FORBIDDEN && refused["code"] != "approval_pending", "{refused}");
     assert!(d.access.store.narrow_turn(&g2.id, &rules(true)).is_err(), "it only narrows");
 
-    // Bo's bot: his rights, whatever its rules say.
-    let (s, refused) = tool_call(&d, &tb, Method::POST, "/v1/redis/databases", Some(json!({ "name": "x" })), &[("x-roll-project", &prj)]).await;
-    assert_eq!((s, refused["code"].as_str(), refused["product"].as_str()), (StatusCode::FORBIDDEN, Some("operator_only"), Some("redis")), "{refused}");
-    assert!(refused["error"].as_str().unwrap().starts_with("redis isn't open to members on this roll yet"), "{refused}");
+    // Bo's bot: his rights, whatever its rules say (storage isn't a member product).
+    let (s, refused) = tool_call(&d, &tb, Method::GET, "/v1/storage/buckets", None, &[]).await;
+    assert_eq!((s, refused["code"].as_str(), refused["product"].as_str()), (StatusCode::FORBIDDEN, Some("operator_only"), Some("storage")), "{refused}");
+    assert!(refused["error"].as_str().unwrap().starts_with("storage isn't open to members on this roll yet"), "{refused}");
     let (s, _) = tool_call(&d, &tb, Method::GET, &format!("/v1/secrets/projects/{prj}/environments/development/secrets"), None, &[]).await;
     assert_eq!(s, StatusCode::NOT_FOUND, "Ana's project isn't Bo's");
     assert!(d.access.mint_turn(roll_access::store::NewGrant { name: "x".into(), rules: rules(true), ..Default::default() }, until, Some("usr_gone"), "bot_rev", None).await.is_err(), "nobody to act as");
