@@ -565,8 +565,11 @@ export interface Space {
 export interface Profile {
   /** Loaded into every turn they're the principal of (their own bots always; others' while `other_bots`). */
   preferences: ProfileEntry[];
-  /** Read by a bot only in their own chat with it. */
+  /** Read by a bot only in their own chat with it, and only a bot that reads their preferences. */
   notes: ProfileEntry[];
+  /** Forgotten in the last week (by them or a bot): `restoreProfileEntry` brings one back. */
+  forgotten: (ProfileEntry & { forgotten_at: number })[];
+  /** Whether bots that aren't theirs (an org's) read their preferences and notes in their chats. */
   other_bots: boolean;
   /** Their profile's roll secrets project (made on a bot's first secret card), or null. */
   secrets: { project: string; environment: string } | null;
@@ -596,8 +599,9 @@ export interface BotProfileRead {
   in_chat: boolean;
   preferences: ProfileEntry[];
   preferences_off: boolean;
-  /** Null outside the person's own chat. */
+  /** Null outside the person's own chat; empty (`notes_off`) when it doesn't read their profile. */
   notes: ProfileEntry[] | null;
+  notes_off: boolean;
 }
 /** One of its options, or words alone (a request with options takes words too). */
 export interface RequestAnswer {
@@ -883,7 +887,9 @@ export interface Digest {
  * the home's mirror, so it's gone when the mirror forgets the run. Verbs come from `kind`
  * (`bot-state.ts`), never from the server, so present and past tense always agree.
  */
-export type StepKind = "read" | "search" | "edit" | "command" | "test" | "push" | "comment" | "review" | "web" | "roll" | "other";
+export type StepKind = "read" | "search" | "edit" | "command" | "test" | "push" | "comment" | "review" | "web" | "roll" | "other" | NoteKind;
+/** A work log's notes (never `SessionLive.step`): what it thought and what it said between steps, their first lines. */
+export type NoteKind = "think" | "said";
 export interface LiveStep {
   id: string;
   kind: StepKind;
@@ -1223,7 +1229,10 @@ export function createBotsApi(base: string, token?: string | (() => string | und
     profile: () => get<Profile>("/v1/code/me/profile"),
     addProfileEntry: (kind: ProfileEntry["kind"], text: string) => send<ProfileEntry>("POST", "/v1/code/me/profile", { kind, text }),
     editProfileEntry: (id: string, text: string) => send<ProfileEntry>("PATCH", `/v1/code/me/profile/${e(id)}`, { text }),
+    /** Kept a week in `Profile.forgotten`, restorable. */
     forgetProfileEntry: (id: string) => send<null>("DELETE", `/v1/code/me/profile/${e(id)}`),
+    /** Back as it was, within the week (session only). */
+    restoreProfileEntry: (id: string) => send<ProfileEntry>("POST", `/v1/code/me/profile/${e(id)}/restore`, {}),
     /** Keep what a bot wrote for them (session only): it loads from now on. */
     confirmProfileEntry: (id: string) => send<ProfileEntry>("POST", `/v1/code/me/profile/${e(id)}/confirm`, {}),
     setProfileSettings: (settings: { other_bots: boolean }) => send<Profile>("PUT", "/v1/code/me/profile/settings", settings),

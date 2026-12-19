@@ -228,10 +228,13 @@ fn mongo_field((name, types, missing): (String, Vec<String>, bool)) -> Field {
 /// [`mysql_statement`] refuses), in a session that only reads and whose statements end at
 /// [`TIMEOUT`] in the server (set again on a reconnect, which is off anyway). XML keeps a NULL
 /// apart from the string `NULL`. Its character set is utf8mb4 whatever the image's locale (none:
-/// latin1 then, every non-ASCII value, name and table mangled; review 33, finding 6).
+/// latin1 then, every non-ASCII value, name and table mangled; review 33, finding 6). Its
+/// `information_schema` numbers are the server's now (`information_schema_stats_expiry = 0`):
+/// MySQL otherwise keeps a table's `table_rows` for a day, so a table grown from 1 row to 4,096
+/// still read 1 (review 34, finding 3).
 pub(crate) const MYSQL: &str = concat!(
     "r() { MYSQL_PWD=\"$ROLL_READ_PASSWORD\" mysql -uroll_read --default-character-set=utf8mb4 --xml --quick --binary-mode --binary-as-hex --skip-reconnect ",
-    "--init-command='SET SESSION transaction_read_only = ON, max_execution_time = 15000' ${MYSQL_DATABASE:+-D\"$MYSQL_DATABASE\"}; }; ",
+    "--init-command='SET SESSION transaction_read_only = ON, max_execution_time = 15000, information_schema_stats_expiry = 0' ${MYSQL_DATABASE:+-D\"$MYSQL_DATABASE\"}; }; ",
     "{ printf '%b' \"$ROLL_QUERY\" | r; echo \"roll-exit $?\" >&2; } | head -c \"$ROLL_MAX\"",
 );
 

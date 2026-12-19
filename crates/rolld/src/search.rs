@@ -1097,3 +1097,72 @@ mod postgres_for_search_tests {
         assert!(!sql.contains("GRANT pg_read_all_data") && !sql.contains("OWNERS"), "{sql}");
     }
 }
+
+/// Forwards roll search's connector state changes (`search_control::Control::connector_events`) to
+/// the workspace as `resource.changed` events of the cluster (part `connector`; `count` while it
+/// reads, `reason` when it failed). The workspace's database is blocking, so each write runs off the
+/// runtime's workers. A receiver that lagged goes on from the newest event: the dashboard reads the
+/// cluster's status again anyway, and nothing here is the truth.
+pub fn connector_states_to_workspace(mut events: tokio::sync::broadcast::Receiver<search_control::roll_postgres::ConnectorEvent>, ws: Arc<roll_workspace::Workspace>) {
+    use tokio::sync::broadcast::error::RecvError;
+    tokio::spawn(async move {
+        loop {
+            let e = match events.recv().await {
+                Ok(e) => e,
+                Err(RecvError::Lagged(_)) => continue,
+                Err(RecvError::Closed) => return,
+            };
+            let ws = ws.clone();
+            let data = connector_change(&e);
+            let (cluster, connector) = (e.cluster.clone(), e.connector.clone());
+            let told = tokio::task::spawn_blocking(move || ws.resource_changed(roll_workspace::Kind::Search, &cluster, data)).await;
+            if let Ok(Err(err)) = told {
+                tracing::warn!(cluster = e.cluster, connector, error = %err, "telling the workspace a search connector's state");
+            }
+        }
+    });
+}
+
+/// A connector event as the workspace's `resource.changed` data (docs/workspace.md, "Parts of a
+/// resource"): never a credential or a row.
+fn connector_change(e: &search_control::roll_postgres::ConnectorEvent) -> serde_json::Value {
+    let mut data = serde_json::json!({ "part": "connector", "id": e.connector, "state": e.state, "service": e.service });
+    if let Some(n) = e.indexed.filter(|_| matches!(e.state, "copying" | "syncing")) {
+        data["count"] = n.into();
+    }
+    if let Some(r) = &e.error {
+        data["reason"] = r.clone().into();
+    }
+    data
+}
+
+#[cfg(test)]
+mod connector_change_tests {
+    use super::*;
+
+    fn event(state: &'static str, indexed: Option<u64>, error: Option<&str>) -> search_control::roll_postgres::ConnectorEvent {
+        search_control::roll_postgres::ConnectorEvent {
+            kind: "search.connector.state",
+            cluster: "srch_1".into(),
+            connector: "products".into(),
+            service: "roll_postgres",
+            state,
+            previous: None,
+            indexed,
+            error: error.map(str::to_string),
+            last_synced: None,
+            at: 0,
+        }
+    }
+
+    /// A copy's count while it reads, a failure's reason, and the part named by its id.
+    #[test]
+    fn a_connector_state_is_the_workspace_part_contract() {
+        let copying = connector_change(&event("copying", Some(1200), None));
+        assert_eq!(copying, serde_json::json!({ "part": "connector", "id": "products", "state": "copying", "service": "roll_postgres", "count": 1200 }));
+        let synced = connector_change(&event("synced", Some(3), None));
+        assert!(synced.get("count").is_none() && synced["state"] == "synced", "{synced}");
+        let failed = connector_change(&event("failed", None, Some("permission denied for table products")));
+        assert_eq!(failed["reason"], "permission denied for table products");
+    }
+}

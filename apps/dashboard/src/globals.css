@@ -461,7 +461,9 @@ body {
   }
 }
 
-.caret::after {
+.caret::after,
+.caret-tail > :last-child:not(ul, ol, pre, table, div)::after,
+.caret-tail > :is(ul, ol):last-child > li:last-child::after {
   content: "";
   display: inline-block;
   width: 0.55em;
@@ -1096,6 +1098,7 @@ body {
 @media (prefers-reduced-motion: reduce) {
   .shimmer,
   .caret::after,
+  .caret-tail *::after,
   .rise,
   .stagger-in > *,
   .way-in-left,

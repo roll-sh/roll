@@ -547,7 +547,12 @@ backend roles; inside a string they stay the comma-joined text). The
   frequencies (its completion suggester does respect `dls`); a masked key of a `flat_object`
   stays unmapped, where OpenSearch's `terms` aggregation answers `java.lang.Object@…` and
   the clear value; another reader's close of a point in time is a no-op, where OpenSearch
-  closes it for anyone. Differences: a DLS query
+  closes it for anyone; a masked field's `/regex/` is a pattern of Rust's `regex` crate, where
+  the plugin's is Java's: a rule with look-around, a backreference or an atomic group
+  (`pii::/.(?=.{4})/::*`), or a pattern without its replacement, is refused when the role is
+  written (400 `Invalid masked field […]: …`, by PUT and PATCH), where OpenSearch takes it,
+  and one stored before roll refused it hashes the value as the plain rule does (roll skipped
+  such a pattern and printed the value as stored). Differences: a DLS query
   filters without adding OpenSearch's +1.0 to scores; a masked string field (a keyword, or a text field where it is only fetched) answers
   its hash wherever its value is read, as OpenSearch 3.9.0 does: `fields`, doc value fields, a
   sort and `search_after`, `terms` (its `include` reads the hashes), `composite`,
@@ -556,6 +561,11 @@ backend roles; inside a string they stay the comma-joined text). The
   document, made by the same function (BLAKE2b with the salt, `::SHA-512`, or the regex's
   replacement); nothing is answered that `_source` doesn't print, so a number in a masked
   keyword field (printed as it is) has no value elsewhere, where OpenSearch hashes its text.
+  The one value `_source` doesn't print is a multi-field's under a rule of its own: with
+  `masked_fields: ["name", "name.kw::/[aeiou]/::*"]`, `name.kw` answers by its own rule
+  (`Z*xc*n*ry`) while `_source.name` is the hash, as OpenSearch reads a sub-field's doc
+  values by the sub-field's rule; a role that masks a field and gives its sub-field a weaker
+  rule shows what the weaker rule shows.
   No query matches a masked field, by its clear value, its hash or `exists`, as on 3.9.0 (the
   field is unmapped to queries); a script comparing `doc[...]` with the hash does. A masked
   field's values are read from each document's `_source`, so an aggregation or a sort on one
@@ -565,7 +575,11 @@ backend roles; inside a string they stay the comma-joined text). The
   multi-field of a masked field is masked with it (`name.kw` under a mask of `name`), where
   OpenSearch answers it in clear to doc value fields, `terms`, scripts and queries; a
   `copy_to` target of a masked field is unmapped for the reader, where OpenSearch answers
-  the clear values and matches queries on them; a document's several values come in the
+  the clear values and matches queries on them (both are deliberate changes for anyone who
+  searched, sorted or aggregated on such a multi-field or target under a mask: the clear
+  values answered before, hashes or `No mapping found` now; copying a masked value into
+  another field must not be a way around the mask), and a get's or `_mget`'s
+  `stored_fields` answer neither when stored, only the masked field's own hash; a document's several values come in the
   hashes' order, where OpenSearch's doc value fields keep the clear values' order; term
   vectors of a masked text field are the hash's, with no statistics, where OpenSearch answers
   the stored terms in clear; a suggester finds no term of one (the same there). Left
@@ -2646,8 +2660,18 @@ Checked against Elasticsearch 9.5.5 (captures in
     a script, whatever the alias's own name, and an aggregation's script reads as a
     search's does. The OpenSearch dialect reads a hidden field the same way, as OpenSearch
     3.9.0 does (`size()` 0, `containsKey` true, `.value` its script error; a field under an
-    excluded object too). A masked field stays unmapped to a script there, which fails
-    (400), where OpenSearch hands the script the hash.
+    excluded object too). A masked string field's `doc[...]` is its hash there, as on
+    OpenSearch; a field that field security hides and a mask also names stays hidden.
+  - **A rule is asked of the field's own path.** An exception, an exclusion or a mask on
+    `meta._secret` (a field whose name starts with an underscore, under an object) hides or
+    masks `meta._secret`, on both dialects. roll took such a name for an internal sub-field
+    of `meta` and judged it by `meta`, so the rule changed `_source` and nothing else:
+    aggregations, queries, scripts, sorts, doc values, highlights, suggesters and term
+    vectors read the field in clear. Only a leaf field's real internal sub-fields
+    (`title._index_prefix`, `title._index_phrase`, a `search_as_you_type`'s `._2gram`) go
+    with their field, decided from the field's own record. A multi-field named that way
+    (`title._raw`) is now reached by patterns (`fields: ["title.*"]`, a highlight on `*`)
+    like any other.
   - **A bounding alias and field level security.** A restriction is built on the index's
     fields, never on the ones the reader's field level security leaves it, as Elasticsearch
     builds a role query. That holds for the filter of an alias that bounds the reader too: a

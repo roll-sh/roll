@@ -694,13 +694,15 @@ fn change_event(writes: &[Write<'_>], via: Via, seq: i64, row_keys: &[String], a
 
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn apply(c: &Conn<'_>, dek: &Dek, mac: &crate::Keyring, env: &EnvRow, items: &[Item], via: Via, message: &str, caller: &Caller, now: i64) -> Result<(Change, Vec<ItemDiff>)> {
-    apply_approved(c, dek, mac, env, items, via, message, caller, now, &BTreeMap::new())
+    apply_approved(c, dek, mac, env, items, via, message, caller, now, &BTreeMap::new(), None)
 }
 
 /// [`apply`] for an approved change request: `admins` names, by folder, an approver who is an
-/// admin of it now, whose authority opts the folder's keys in or out (`tag_change`).
+/// admin of it now, whose authority opts the folder's keys in or out (`tag_change`); `author`, who
+/// makes the links into environments that ask for approved reveals it adds (its author, under
+/// their own lasting approval; `None`: the caller).
 #[allow(clippy::too_many_arguments)]
-pub(crate) fn apply_approved(c: &Conn<'_>, dek: &Dek, mac: &crate::Keyring, env: &EnvRow, items: &[Item], via: Via, message: &str, caller: &Caller, now: i64, admins: &BTreeMap<String, String>) -> Result<(Change, Vec<ItemDiff>)> {
+pub(crate) fn apply_approved(c: &Conn<'_>, dek: &Dek, mac: &crate::Keyring, env: &EnvRow, items: &[Item], via: Via, message: &str, caller: &Caller, now: i64, admins: &BTreeMap<String, String>, author: Option<&crate::gated_links::Maker<'_>>) -> Result<(Change, Vec<ItemDiff>)> {
     // Every change of values comes through here, so a new write path can't skip step-up. After
     // the caller's own checks, a protected environment's `approval_required` and a request's
     // approvals: only a change that's about to land asks.
@@ -1046,7 +1048,8 @@ pub(crate) fn apply_approved(c: &Conn<'_>, dek: &Dek, mac: &crate::Keyring, env:
         let refs = w.set.then(|| crate::from_json::<Vec<String>>(&w.refs).iter().flat_map(|d| crate::refs::refs(&format!("${{{d}}}"))).collect());
         slots.push(crate::gated_links::Slot { path: &w.item.path, key: &w.item.key, refs });
     }
-    crate::gated_links::follow_values(c, mac, caller, env, &slots, !matches!(via, Via::Rotation | Via::Rename), now)?;
+    let me = crate::gated_links::Maker::caller(caller);
+    crate::gated_links::follow_values(c, mac, caller, author.unwrap_or(&me), env, &slots, !matches!(via, Via::Rotation | Via::Rename), now)?;
     // A managed credential no secret uses any more keeps working for its grace period, then
     // the sweeper revokes it; a delete with `retire_now` makes it due now (revoked once this
     // commits: [`Secrets::revoke_retired_now`]).

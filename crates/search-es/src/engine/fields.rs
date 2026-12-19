@@ -212,10 +212,13 @@ pub struct MaskSpec {
 }
 
 impl MaskSpec {
-    /// The field's values of a document's whole `_source` (as stored, unfiltered), each as
-    /// `_source` prints it under the mask: never a clear value, and never a value `_source`
-    /// doesn't print. A value that isn't a string (a number in a keyword field, which `_source`
-    /// prints as it is) has none.
+    /// The field's values of a document's whole `_source` (as stored, unfiltered), each under
+    /// the field's rule: never a clear value. For a field masked by its own name, and for a
+    /// multi-field under its parent's rule, that is the value `_source` prints. A multi-field
+    /// with a rule of its own answers by that rule, whatever its parent's is (the role's
+    /// writer chose what `name.kw` shows; OpenSearch Security reads a sub-field's doc values
+    /// by the sub-field's rule too). A value that isn't a string (a number in a keyword field,
+    /// which `_source` prints as it is) has none.
     pub fn values(&self, source: &crate::json::Value) -> Vec<String> {
         let crate::json::Value::Obj(m) = source else { return Vec::new() };
         let mut raw = Vec::new();
@@ -285,6 +288,11 @@ pub struct FieldInfo {
     pub constant_value: Option<String>,
     /// A multi-field (or subfield) of another field: the parent's path.
     pub parent: Option<String>,
+    /// An internal sub-field of a leaf field (`title._index_prefix`, `title._index_phrase`, a
+    /// `search_as_you_type`'s `._2gram`): no mapping names it, so it has no path of its own and
+    /// follows `parent` wherever a name is judged (field level security, patterns). Told by
+    /// this flag, never by a `._` in a name: `meta._secret` is a field like any other.
+    pub internal: bool,
     /// A `pattern_text`'s `<parent>.template_id`: its values are the template ids of the
     /// parent's messages.
     pub template_id: bool,
@@ -486,15 +494,16 @@ impl FieldTable {
     /// The table a reader under field level security sees (`FieldSubsetReader`): the fields
     /// `visible` refuses are unmapped, and so are aliases to them and their internal
     /// sub-fields (`title._index_prefix` follows `title`, and a `semantic_text` field's hidden
-    /// chunk embeddings `body.inference.chunks.embeddings` follow `body`). Engine field numbers
-    /// are kept.
+    /// chunk embeddings `body.inference.chunks.embeddings` follow `body`). Every other name is
+    /// judged by its own path, whatever it looks like: `meta._secret` is `meta._secret`, never
+    /// `meta` ([`FieldTable::owner`]). Engine field numbers are kept.
     pub fn filtered(&self, visible: impl Fn(&str) -> bool) -> FieldTable {
         let semantic_owner = |k: &str| -> Option<String> {
             let p = k.strip_suffix(".inference.chunks.embeddings")?;
             matches!(self.mapping.lookup(p), Some(crate::mapping::MapperRef::Field(f)) if f.ty == "semantic_text").then(|| p.to_string())
         };
         let shown = |k: &str| {
-            let base = k.split("._").next().unwrap_or(k);
+            let base = self.owner(k);
             match semantic_owner(base) {
                 Some(owner) => visible(&owner),
                 None => visible(base),
@@ -514,6 +523,16 @@ impl FieldTable {
             copy_sources: self.copy_sources.clone(),
             source_filter: self.source_filter.clone(),
             base: self.base.clone(),
+        }
+    }
+
+    /// The path a rule about `name` is asked of: the leaf field an internal sub-field belongs
+    /// to, and `name` itself for everything else (a mapped field, a multi-field, an alias, a
+    /// name the index doesn't map). Decided from the field's own record.
+    pub fn owner<'a>(&'a self, name: &'a str) -> &'a str {
+        match self.fields.get(name) {
+            Some(f) if f.internal => f.parent.as_deref().unwrap_or(name),
+            _ => name,
         }
     }
 
@@ -588,7 +607,7 @@ impl FieldTable {
     /// The reader's masked string fields ([`FieldTable::mask_spec`]), sorted.
     pub fn masked_names(&self) -> Vec<String> {
         let Some(base) = self.base.as_ref().filter(|_| self.source_filter.as_ref().is_some_and(|f| f.has_masks())) else { return Vec::new() };
-        let mut names: Vec<String> = base.fields.keys().filter(|n| !n.contains("._") && self.mask_spec(n).is_some()).cloned().collect();
+        let mut names: Vec<String> = base.fields.iter().filter(|(n, i)| !i.internal && self.mask_spec(n).is_some()).map(|(n, _)| n.clone()).collect();
         names.sort();
         names
     }
@@ -652,7 +671,7 @@ impl FieldTable {
         let mut out: Vec<String> = self
             .fields
             .iter()
-            .filter(|(_, f)| !f.name.contains("._") || f.parent.is_none())
+            .filter(|(_, f)| !f.internal)
             .map(|(k, _)| k)
             .chain(self.aliases.keys())
             .filter(|k| crate::xcontent::filter::glob_match(pattern, k))
@@ -879,6 +898,7 @@ impl FieldTable {
             whitespace_analyzer: None,
             constant_value: None,
             parent: parent.map(str::to_string),
+            internal: false,
             template_id: parent.is_some() && std::ptr::eq(f, crate::mapping::template_id_mapper()),
             similarity: f.effective("similarity", ctx).as_str().map(str::to_string),
             subfields: Vec::new(),
@@ -1333,6 +1353,7 @@ impl FieldTable {
         info.store = false;
         info.fielddata = false;
         info.parent = Some(parent.name.clone());
+        info.internal = true;
         let info = Arc::new(info);
         self.by_number.insert(n, info.clone());
         self.fields.insert(name.to_string(), info);

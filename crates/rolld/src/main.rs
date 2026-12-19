@@ -213,6 +213,11 @@ struct Args {
     /// "Egress").
     #[arg(long, env = "ROLL_PREVIEWS_NETWORKS", default_value = "10.253.0.0/16")]
     previews_networks: roll_net::subnets::Pool,
+    /// Neon's API for previews whose rules take their database from Neon (docs/previews.md, "A
+    /// database that isn't roll's"): Neon's own unless set. The operator's, for tests and local
+    /// development (a mock of it on a private address is reached then); never a tenant's.
+    #[arg(long, env = "ROLL_PREVIEWS_NEON_URL")]
+    previews_neon_url: Option<String>,
     /// roll code checks running at once from this node on Fargate (each its own task;
     /// `ROLL_CODE_RUNNER`, see `isolation.rs`). On Docker, checks run in containers packed within
     /// `ROLL_CODE_NODE_CPUS` and `ROLL_CODE_NODE_MEMORY_MB` instead (docs/code/ci.md).
@@ -1057,6 +1062,11 @@ async fn run_with(mut args: Args) -> anyhow::Result<()> {
         if let Some(p) = &postgres {
             s.control.set_postgres(std::sync::Arc::new(search::PostgresForSearch { control: p.control.clone(), access: access.clone() }));
         }
+        // What each roll Postgres link is doing reaches every canvas its cluster is on, live
+        // (docs/workspace.md, "Parts of a resource"): the broadcast only triggers the workspace's
+        // durable `resource.changed`, and one it drops under lag is caught by the dashboard's next
+        // read of the cluster, whose `status.connectors` is the truth.
+        search::connector_states_to_workspace(s.control.connector_events(), workspace.clone());
         // Health alerts post to chat through roll code's installs, and send as far as their maker
         // may still read the cluster, as roll-access decides it on every send.
         s.control.set_alert_chat(std::sync::Arc::new(search::AlertChat { accounts: people.accounts.clone(), code: code.as_ref().map(|c| c.code.clone()) }));
@@ -1288,6 +1298,13 @@ async fn run_with(mut args: Args) -> anyhow::Result<()> {
     // …and another site's fonts a preview's session replay shows, fetched when it's kept.
     if let Some(e) = &previews_engine {
         let _ = e.outside.set(secrets::page_fetch(args.code_webhook_allow_private.unwrap_or(!auth.enforcing())));
+        // …and Neon's API, which a project's own key in roll secrets makes its previews' branches on.
+        match roll_previews::neon::Api::new(args.previews_neon_url.as_deref()) {
+            Ok(api) => {
+                let _ = e.neon.set(api);
+            }
+            Err(err) => tracing::warn!(error = %err, "previews: Neon's API is off"),
+        }
     }
     // Approvals can be posted to a Slack channel through roll code's chat ops.
     if let Some(c) = &code {

@@ -1304,7 +1304,7 @@ impl<'a> QueryCtx<'a> {
             // types of their own; a text field's `_index_prefix` / `_index_phrase` aren't.
             for name in self.matching(&pattern) {
                 if let Some(f) = self.field(&name) {
-                    let internal_of_text = f.parent.as_deref().and_then(|p| self.table.get(p)).is_some_and(|p| {
+                    let internal_of_text = f.internal && f.parent.as_deref().and_then(|p| self.table.get(p)).is_some_and(|p| {
                         matches!(p.kind, Kind::Text | Kind::MatchOnlyText) && (name.ends_with("._index_prefix") || name.ends_with("._index_phrase"))
                     });
                     if !internal_of_text {
