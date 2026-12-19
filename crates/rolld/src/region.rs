@@ -332,14 +332,14 @@ fn under(path: &str, prefix: &str) -> bool {
 
 /// What the home's successful answer carries (docs/secrets/multi-region.md, 4.8): roll secrets'
 /// by its table ([`roll_secrets::region::stamp`]); a write of a [`STAMPED`] product the next
-/// beat's `seq`; nothing elsewhere (no read region's read rests on it, and its `X-Roll-Min-Seq`
+/// beat's `seq` (its `X-Roll-Min-Seq` ignored, as everywhere outside roll secrets); nothing elsewhere (no read region's read rests on it, and its `X-Roll-Min-Seq`
 /// is ignored), nor on those products' reads, which a read region always sends to the home.
 pub fn stamps(method: &Method, path: &str) -> roll_region::Stamp {
     if under(path, "/v1/secrets") {
         return roll_secrets::region::stamp(method, path);
     }
     let read = matches!(*method, Method::GET | Method::HEAD | Method::OPTIONS);
-    if !read && STAMPED.iter().any(|p| under(path, p)) { roll_region::Stamp::Write } else { roll_region::Stamp::Skip }
+    if !read && STAMPED.iter().any(|p| under(path, p)) { roll_region::Stamp::OtherWrite } else { roll_region::Stamp::Skip }
 }
 
 /// A read region's way to the home: signed HTTPS to the home's internal URL from the operator's
@@ -684,11 +684,11 @@ mod tests {
     /// read region's reads rest on (a token, a session, a member, a service's variables).
     #[test]
     fn the_home_stamps_secrets_and_the_writes_a_read_regions_reads_rest_on() {
-        use roll_region::Stamp::{Read, Skip, Write};
+        use roll_region::Stamp::{OtherWrite, Read, Skip, Write};
         assert_eq!(stamps(&Method::PUT, "/v1/secrets/projects/p/environments/production/secrets/K"), Write);
         assert_eq!(stamps(&Method::GET, "/v1/secrets/projects/p/environments"), Read);
         for (m, p) in [(Method::POST, "/v1/access/tokens"), (Method::DELETE, "/v1/access/tokens/grt_1"), (Method::POST, "/v1/access/oauth/token"), (Method::POST, "/v1/accounts/email/verify"), (Method::PUT, "/v1/workspace/projects/p/members/u"), (Method::PUT, "/v1/apps/services/s/environments/production/variables")] {
-            assert_eq!(stamps(&m, p), Write, "{m} {p}");
+            assert_eq!(stamps(&m, p), OtherWrite, "{m} {p}");
         }
         assert_eq!(stamps(&Method::GET, "/v1/access/tokens"), Skip, "a read a region sends home anyway");
         assert_eq!(stamps(&Method::POST, "/v1/streams/s/topics/t/records"), Skip, "nothing a region reads rests on it");
