@@ -2159,6 +2159,12 @@ impl Engine {
             self.add_masks(&r.id, vec![key.clone()]);
             set(&mut vars, "ROLL_PREVIEW_KEY", key);
         }
+        // The project's stable OAuth callback, as the runtime's web services get it
+        // (`engine/env.rs`): a trusted preview's only, over any of that name the rules chose.
+        vars.retain(|(k, _)| k != "ROLL_OAUTH_REDIRECT_URI");
+        if r.trusted {
+            set(&mut vars, "ROLL_OAUTH_REDIRECT_URI", self.oauth_redirect_uri(&r.project_id));
+        }
         Ok(vars)
     }
 

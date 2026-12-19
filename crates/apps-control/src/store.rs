@@ -577,6 +577,12 @@ CREATE TABLE IF NOT EXISTS deploy_scans (
 CREATE TABLE IF NOT EXISTS deploy_no_cache (
     deployment TEXT PRIMARY KEY
 ) WITHOUT ROWID;
+-- A service's own deploy (docs/mcp.md, Flow guard): the settings and variables hash roll
+-- checked before it let the deploy through; one that goes live with any other fails.
+CREATE TABLE IF NOT EXISTS deploy_expect (
+    deployment TEXT PRIMARY KEY,
+    vars_hash TEXT NOT NULL
+) WITHOUT ROWID;
 CREATE TABLE IF NOT EXISTS deploy_steps (
     deployment TEXT NOT NULL,
     step TEXT NOT NULL,
@@ -1515,6 +1521,8 @@ pub struct NewDeployment {
     pub no_cache: bool,
     /// The Git checkout it was uploaded from, or the deployment whose it carries.
     pub git: Option<GitOf>,
+    /// The settings' and variables' hash it must go live with, or fail (a service's own deploy).
+    pub expect_vars: Option<String>,
 }
 
 pub enum GitOf {
@@ -4281,6 +4289,9 @@ impl Store {
         if d.no_cache {
             c.execute("INSERT INTO deploy_no_cache (deployment) VALUES (?)", [&id])?;
         }
+        if let Some(h) = &d.expect_vars {
+            c.execute("INSERT INTO deploy_expect (deployment, vars_hash) VALUES (?, ?)", params![id, h])?;
+        }
         match &d.git {
             Some(GitOf::Upload(g)) => c.execute("INSERT INTO deploy_git (deployment, branch, dirty) VALUES (?, ?, ?)", params![id, g.branch, g.dirty as i64])?,
             Some(GitOf::From(of)) => c.execute("INSERT INTO deploy_git (deployment, branch, dirty) SELECT ?, branch, dirty FROM deploy_git WHERE deployment = ?", params![id, of])?,
@@ -4897,6 +4908,11 @@ impl Store {
 
     pub fn secrets_digest(&self, deployment: &str) -> Result<Option<String>> {
         Ok(self.db.query_row("SELECT digest FROM deploy_secrets WHERE deployment = ?", [deployment], |r| r.get(0)).optional()?)
+    }
+
+    /// The settings' and variables' hash a deployment must go live with ([`NewDeployment::expect_vars`]).
+    pub fn expect_vars(&self, id: &str) -> Result<Option<String>> {
+        Ok(self.db.query_row("SELECT vars_hash FROM deploy_expect WHERE deployment = ?", [id], |r| r.get(0)).optional()?)
     }
 
     pub fn no_cache(&self, id: &str) -> Result<bool> {
@@ -9215,7 +9231,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let db = Db::open_sqlite(&dir.path().join("apps.db"), Default::default()).unwrap();
         let s = Store::new(db, Sealer::new(&"k".repeat(32)).unwrap()).unwrap();
-        let at = |sha: &str| NewDeployment { trigger: Trigger::Push, revision: Some(sha.into()), message: String::new(), image: None, plan: None, rollback_of: None, run: Default::default(), upload: None, status: DeployStatus::Queued, actor: None, no_traffic: false, no_cache: false, git: None };
+        let at = |sha: &str| NewDeployment { trigger: Trigger::Push, revision: Some(sha.into()), message: String::new(), image: None, plan: None, rollback_of: None, run: Default::default(), upload: None, status: DeployStatus::Queued, actor: None, no_traffic: false, no_cache: false, git: None, expect_vars: None };
         let x = s.create_deployment("svc_a", "production", at("x"), "", None).unwrap();
         let queue = |key: &str, sha: &str| s.queue_deployment("svc_a", "production", at(sha), "", Some(key), true).map(|(d, made)| (d.id, made)).unwrap();
         assert_eq!(queue("landing:5", "x"), (x.id.clone(), false));

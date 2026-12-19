@@ -468,7 +468,7 @@ impl Apps {
     async fn deploy_template_preview(self: &Arc<Self>, t: &ServiceRow, row: &EnvRow, message: &str, key: Option<String>) -> Result<()> {
         self.refuse_capped(&t.id)?;
         let Source::Image { image } = &t.source else { return Err(Error::Conflict(format!("{} doesn't run an image", t.name))) };
-        let d = NewDeployment { trigger: Trigger::Api, revision: None, message: message.to_string(), image: Some(image.clone()), plan: None, rollback_of: None, run: t.for_env(row)?.run, upload: None, status: DeployStatus::Queued, actor: None, no_traffic: false, no_cache: false, git: None };
+        let d = NewDeployment { trigger: Trigger::Api, revision: None, message: message.to_string(), image: Some(image.clone()), plan: None, rollback_of: None, run: t.for_env(row)?.run, upload: None, status: DeployStatus::Queued, actor: None, no_traffic: false, no_cache: false, git: None, expect_vars: None };
         let (tid, e) = (t.id.clone(), row.name.clone());
         let (dep, _) = self.db(move |s| s.queue_deployment(&tid, &e, d, "", key.as_deref(), false)).await?;
         self.changed(&t.id);

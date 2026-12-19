@@ -234,7 +234,7 @@ route as. "deploy*" means `deploy` when `{env}` is `production`, else `write`.
 | `GET /v1/apps/services/{id}/environments/{env}/template/queries/{q}/links` | | `QueryLink[]`, `{ id, saved, created_at, expires_at, created_by, reads, last_read_at, max_age, stale_from, stopped_at, stopped_reason }`, newest first: the saved query's links that haven't expired, never their tokens; `stale_from` is when the result its last read answered in place of an error was read (null when its last read was fresh); `stopped_at` is since when it reads for nobody because its maker can't any more, `stopped_reason` why (`service`: they may no longer make links to the query; `database`: they may no longer read its linked Postgres), both null while it reads (its maker is told through the project's notifications, `data.link_stopped`, once a day at most) | admin |
 | `POST /v1/apps/services/{id}/environments/{env}/template/queries/{q}/links` | `{ days?, max_age? }` | 201 `QueryLink` and `path`, `/v1/apps/query-links/{id}/{token}` (`rlk_…`, shown once; only its hash is kept): a link that runs this saved query for whoever holds it, for `days` (1–90, default 7), its last result answering its reads for `max_age` seconds (0–86400, default 300; 0 keeps none); audited as `audit.template.query_link_made`. 404 when there's no saved query; 409 `limit_reached` past 10 live links to it | admin, and reveal before it's made (it hands rows to whoever holds it, and is shown once) |
 | `DELETE /v1/apps/services/{id}/environments/{env}/template/queries/{q}/links/{link}` | | 204: the link reads nothing from now; audited as `audit.template.query_link_revoked`. 404 when there's none | admin |
-| `POST /v1/apps/services/{id}/environments/{env}/redeploy` | `{ message?, closed? }` (`closed` as `NewDeploy`'s); `Idempotency-Key` header optional (a retry with it answers the first call's redeploy; a key a deploy of another kind used is a 409) | 202 `Deployment` (trigger `settings`), with `variables_move` as a deploy's | deploy*; admin with `X-Roll-Override: 1` |
+| `POST /v1/apps/services/{id}/environments/{env}/redeploy` | `{ message?, closed?, expect_vars? }` (`closed` and `expect_vars` as `NewDeploy`'s); `Idempotency-Key` header optional (a retry with it answers the first call's redeploy; a key a deploy of another kind used is a 409) | 202 `Deployment` (trigger `settings`), with `variables_move` as a deploy's | deploy*; admin with `X-Roll-Override: 1` |
 | `POST /v1/apps/services/{id}/environments/{env}/promote` | `{ from, message?, expect? }` (`expect`: a deployment id; 409 when `from`'s live deployment isn't it, checked against the read the promotion is made from) | 202 `Deployment` (trigger `promote`: `from`'s live image, no build, with `env`'s variables; `rollback_of` names the promoted deployment) | deploy*; admin with `X-Roll-Override: 1` |
 | `POST /v1/apps/services/{id}/environments/{env}/hook` | | 201 `{ path }`: a new deploy hook, its path shown once (prefix the API's base URL; the token is `rlk_…` with a checksum, so secret scanning finds a leaked one); the old one stops working | admin (a standing credential that deploys); `path` redacted without reveal |
 | `DELETE /v1/apps/services/{id}/environments/{env}/hook` | | 204 | admin |
@@ -958,7 +958,7 @@ type DeployCommits = {
   complete: boolean;         // `since` was reached (false: more than 50, or not in its history: a rollback, another branch)
 };
 
-type NewDeploy = { revision?: string /* a commit, or a branch or tag by name (deployed once: the environment keeps following its branch); a repo service's: a full or short sha or a branch */; image?: string; message?: string; no_traffic?: boolean; no_cache?: boolean /* build from scratch (400 with an image): no cached layer, base images pulled again, the service's cache mounts empty from then on; an upload says it with `X-Roll-No-Cache: 1` */; /* during a freeze, the header X-Roll-Override: 1 (admin; audited): a body `override` is a 400 */ closed?: boolean /* true: 409 unless the environment is built closed (egress `roll` on a node that closes it: its own network, no secret value); a node that predates the field answers 400, so the request fails closed (roll previews sends it for a fork's head) */ };
+type NewDeploy = { revision?: string /* a commit, or a branch or tag by name (deployed once: the environment keeps following its branch); a repo service's: a full or short sha or a branch */; image?: string; message?: string; no_traffic?: boolean; no_cache?: boolean /* build from scratch (400 with an image): no cached layer, base images pulled again, the service's cache mounts empty from then on; an upload says it with `X-Roll-No-Cache: 1` */; /* during a freeze, the header X-Roll-Override: 1 (admin; audited): a body `override` is a 400 */ closed?: boolean /* true: 409 unless the environment is built closed (egress `roll` on a node that closes it: its own network, no secret value); a node that predates the field answers 400, so the request fails closed (roll previews sends it for a fork's head) */; expect_vars?: string /* the settings' and variables' hash it must go live with, or it fails ("its settings or variables changed after roll checked them"): what roll's gate sets for a service's own deploy (docs/mcp.md, "A service's own deploy"), which also pins its revision and refuses (409 `stale`) when the live deployment moved; a client that sends it only narrows */ };
 
 type Deployment = {
   id: string;
@@ -1351,6 +1351,15 @@ deployment empties it, and so does `POST …/cache/purge` (all of it, some paths
 An answer's tags are its `Cache-Tag`, `Netlify-Cache-Tag` and `Vercel-Cache-Tag` (comma-separated)
 and `Surrogate-Key` (space-separated), at most 128, matched in any case; those headers never reach
 a visitor, kept or not.
+
+`GET /_roll/oauth/start?to=<authorize URL>` on a preview's (`pv-…`) own host, after the
+environment's gate (a stranger gets its 401 or sign-in): roll previews' sign-in a page starts
+(docs/previews.md, "OAuth callbacks"): 302 to the authorize URL with its `state` wrapped, else a
+400 page saying why (another method, a deployment's URL, a fork's preview, a `to` roll previews
+refuses), never a `Location`; `Cache-Control: no-store`, `Referrer-Policy: no-referrer`. On any
+other environment it's the app's path. A `pv-` environment's app's 3xx on its own host has its
+`Location` wrapped the same way when it's such an authorize URL of a trusted preview's; nothing
+else in it changes.
 
 `POST /_roll/awake/{id}/{env}/{token}?instance=&for=` on the apps listener (a web service's
 instances' `ROLL_AWAKE_URL`, sealed; the environment's `rlr_` instance token): the instance named

@@ -1707,7 +1707,7 @@ static TOOLS: &[Tool] = &[
         "POST",
         "/v1/apps/services/{service}/environments/{env}/promote",
         &[SERVICE, ENV, breq("from", Ty::Str, "The environment to take it from"), b("message", Ty::Str, "Why"), b("expect", Ty::Str, "The deployment id you expect live in from (409 if it moved: promote what you checked)"), OVERRIDE],
-    ),
+    ).open_world(),
     t("apps_cancel_deploy", "Cancel a deploy", "Stop a deploy that hasn't gone live.", "apps", "POST", "/v1/apps/services/{service}/environments/{env}/deploys/{deploy}/cancel", &[SERVICE, ENV, req("deploy", "Deploy id")]),
     t(
         "apps_rollout",
@@ -1747,7 +1747,7 @@ static TOOLS: &[Tool] = &[
         &[SERVICE, ENV, b("paths", Ty::Arr, "1-100 absolute paths (any query; a trailing * is a prefix)"), b("tags", Ty::Arr, "1-100 cache tags its answers carried (any case)")],
     ),
     t("apps_restart_instance", "Restart one instance", "Replace one instance of a web service (a fresh one answers before this one drains; if it doesn't start, this one keeps serving). Instance names are in apps_get_environment. Production is a \"deploy\" action.", "apps", "POST", "/v1/apps/services/{service}/environments/{env}/instances/{name}/restart", &[SERVICE, ENV, req("name", "Instance id (instances[].id in apps_get_environment)")]),
-    t("apps_redeploy", "Redeploy", "Deploy what's running again with the current settings and variables (production is a \"deploy\" action).", "apps", "POST", "/v1/apps/services/{service}/environments/{env}/redeploy", &[SERVICE, ENV, b("message", Ty::Str, "Why"), b("closed", Ty::Bool, "Refuse (409) unless the environment builds closed"), OVERRIDE]),
+    t("apps_redeploy", "Redeploy", "Deploy what's running again with the current settings and variables (production is a \"deploy\" action).", "apps", "POST", "/v1/apps/services/{service}/environments/{env}/redeploy", &[SERVICE, ENV, b("message", Ty::Str, "Why"), b("closed", Ty::Bool, "Refuse (409) unless the environment builds closed"), OVERRIDE]).open_world(),
     t(
         "apps_run_job",
         "Run a job",
@@ -1993,7 +1993,8 @@ static TOOLS: &[Tool] = &[
     t("apps_delete_form_submission", "Delete a form submission", "Delete one submission for good (someone asked to be forgotten, or spam). Audited.", "apps", "DELETE", "/v1/apps/services/{service}/environments/{env}/forms/{form}/submissions/{submission}", &[SERVICE, ENV, req("form", "Form name"), req("submission", "Submission id")]),
     t("apps_rollback", "Roll back a deployment", "Roll an environment back to an earlier deploy, with the variables it went live with (keep_variables: true keeps today's). With no_traffic and variables: a view of that deploy at its own URL with some of the environment's variables given values of its own (another copy of the data), never put live.", "apps", "POST", "/v1/apps/services/{service}/environments/{env}/deploys/{deploy}/rollback", &[SERVICE, ENV, req("deploy", "Deploy id"), b("keep_variables", Ty::Bool, "Keep the variables as they are now"), b("no_traffic", Ty::Bool, "With variables: a view at its own URL, nothing switches"), b("variables", Ty::Obj, "With no_traffic: {NAME: value} for some of the environment's own variables (sealed, never listed)"), DATA_TOO, DRY_RUN, OVERRIDE])
     // With data it drops what the databases held since (not only because its action is deploy).
-    .destructive(),
+    .destructive()
+    .open_world(),
     t("apps_send_request", "Send a request", "A request of your own to an environment (a function's \"Send a request\", Cloud Run's Testing tab): method (GET by default; POST, PUT, PATCH, DELETE, HEAD, OPTIONS), a path on it with its query, headers and a text body, sent through roll past its sign-in, password or token as apps_fetch reads a page. Only a path is taken, never a host: it reaches nothing but the environment. Answers its status, every header, the body as text (at most 256 KiB, truncated past it) and took_ms. It can change the app's data, as any request to it can.", "apps", "POST", "/v1/apps/services/{service}/environments/{env}/fetch", &[SERVICE, ENV, b("method", Ty::Str, "GET, HEAD, POST, PUT, PATCH, DELETE or OPTIONS (GET by default)"), b("path", Ty::Str, "A path on the environment with its query, / by default"), b("headers", Ty::Obj, "Headers to send, {name: value} (at most 50; not Host, Content-Length, connection headers or x-roll-*)"), b("body", Ty::Str, "The body as text, at most 1 MiB (none with GET or HEAD)")]),
     t("apps_function_code", "A function's code", "A function from the dashboard: the text of its index.ts and the few modules beside it, as the environment's newest version has them ([{path, text}] and that deployment; none before its first deploy). What the dashboard's editor opens. Needs reveal, as a deployment's source does: a key can be typed into its code.", "apps", "GET", "/v1/apps/services/{service}/environments/{env}/function", &[SERVICE, ENV]),
     t("apps_deploy_source", "A deployment's source", "What a folder upload (roll up) deployed, kept until the deployment is pruned: its paths, or with path one's text (UTF-8, at most 1 MiB).", "apps", "GET", "/v1/apps/services/{service}/environments/{env}/deploys/{deploy}/source", &[SERVICE, ENV, req("deploy", "The deployment's id (dep_…)"), q("path", Ty::Str, "One file's path in the source")]),

@@ -208,6 +208,7 @@ export function applyTeamEvent(ev: BotLiveEvent) {
     return updateBot(shown, mergeBot(shown, ev.bot));
   }
   if (ev.type === "bot_request") return putTeamAnswer(ev.item.request, ev.item.bot.id);
+  if (ev.type !== "bot_session") return;
   const s = ev.session;
   const bot = state.bots.find((b) => b.id === s.bot);
   if (!bot) return;
