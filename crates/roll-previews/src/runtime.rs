@@ -5610,6 +5610,11 @@ async fn serve_named(rt: Arc<Runtime>, preview: String, service: String, req: Re
     if rt.store.row(&preview).is_ok_and(|r| r.desired == crate::Desired::Deleted) {
         return no_preview();
     }
+    // Let in by the node that took it, which answers the visitor: proxied here as it decided,
+    // never gated (its gate took roll's cookies off) or wrapped again.
+    if let Some((service, feedback)) = let_in_elsewhere(&req, &preview) {
+        return held(&rt, preview, service, req, feedback).await;
+    }
     let mut resp = serve(rt.clone(), preview.clone(), service.clone(), req).await;
     oauth_wrap(&rt, &preview, &service, &mut resp);
     // Kept out of search engines, whatever the service says (as Vercel's previews are): a public
@@ -5846,19 +5851,7 @@ async fn serve(rt: Arc<Runtime>, preview: String, service: String, mut req: Requ
     }
     let feedback = target.is_some() && req.method() == axum::http::Method::GET && is_page_load(&req);
     let (service, skew_cookie) = rt.skew(&preview, service, &mut req);
-    let resp = match rt.cluster.get().cloned() {
-        Some(cluster) => {
-            let rt2 = rt.clone();
-            cluster
-                .dispatch(&crate::engine::preview_key(&preview.clone()), req, move |req, guard| async move {
-                    let resp = rt2.proxy(&preview, &service, req, feedback).await;
-                    drop(guard);
-                    resp
-                })
-                .await
-        }
-        None => rt.proxy(&preview, &service, req, feedback).await,
-    };
+    let resp = held(&rt, preview, service, req, feedback).await;
     let mut resp = with_skew_cookie(resp, skew_cookie, &rt.host_only(SKEW_COOKIE.into()), rt.cfg.scheme == "https");
     // A visit that started with this page: its id, for the browser's session, on this host only.
     if let Some((id, _)) = started
@@ -5867,6 +5860,41 @@ async fn serve(rt: Arc<Runtime>, preview: String, service: String, mut req: Requ
         resp.headers_mut().append(header::SET_COOKIE, v);
     }
     resp
+}
+
+/// The start of the mark ([`roll_cluster::Mark`]) on a request this node let in through a
+/// preview's gate, for the node that holds the preview: `previews <preview> <service> <0|1>`.
+const LET_IN: &str = "previews";
+
+/// `req`, let in through `preview`'s gate, proxied where the preview is held: here, or forwarded
+/// to its holder marked with what this node decided (the service, an earlier push's by its skew
+/// cookie, and whether pages get the feedback button), signed by the hop. The gate took roll's
+/// cookies off it, so the holder proxies it as decided ([`let_in_elsewhere`]) rather than gating
+/// it again; this node answers the visitor (`serve_named`: the OAuth wrapper, roll's headers).
+async fn held(rt: &Arc<Runtime>, preview: String, service: String, mut req: Request, feedback: bool) -> Response {
+    let Some(cluster) = rt.cluster.get().cloned() else {
+        return rt.proxy(&preview, &service, req, feedback).await;
+    };
+    req.extensions_mut().insert(roll_cluster::Mark(format!("{LET_IN} {preview} {service} {}", u8::from(feedback))));
+    let rt2 = rt.clone();
+    cluster
+        .dispatch(&crate::engine::preview_key(&preview.clone()), req, move |req, guard| async move {
+            let resp = rt2.proxy(&preview, &service, req, feedback).await;
+            drop(guard);
+            resp
+        })
+        .await
+}
+
+/// What another node of the cluster decided for a request it let in through `preview`'s gate
+/// and forwarded here ([`held`]): the service and whether pages get the feedback button. Read
+/// only from a verified hop's signed mark (a client can't send one), and only for the preview
+/// the request's host names.
+fn let_in_elsewhere(req: &Request, preview: &str) -> Option<(String, bool)> {
+    let mark = req.extensions().get::<roll_cluster::Forwarded>()?.mark.as_deref()?;
+    let mut parts = mark.strip_prefix(LET_IN)?.strip_prefix(' ')?.split(' ');
+    let (p, service, feedback) = (parts.next()?, parts.next()?, parts.next()?);
+    (p == preview && !service.is_empty() && parts.next().is_none()).then(|| (service.to_string(), feedback == "1"))
 }
 
 /// Whether `service` is a replay's run on a copy of its preview's data (`<name>@replay-…`).
@@ -6328,6 +6356,115 @@ mod tests {
         rt.store.update(&row.id, |r| r.trusted = false).unwrap();
         let (status, location, out) = ask("web-pr1-shop.preview.test", start(&ok), true).await;
         assert!(status == "400" && location.is_none() && out.contains("from a fork"), "{out}");
+    }
+
+    /// Sign in with Google on a cluster (docs/previews.md, "OAuth callbacks"): a visitor of a
+    /// private preview whose request reaches the node that doesn't hold it gets in (that node's
+    /// gate lets them in and the holder proxies the hop as it decided, never gating it again
+    /// without roll's cookies), and the app's redirect comes back with one roll `state` holding
+    /// the app's own (never wrapped twice, or the callback would hand the app roll's wrapper
+    /// instead of its `state`). The provider's answer can come back to any node: the one that
+    /// doesn't hold the preview sends it on to the preview's own host with the app's `state`.
+    /// (Here, not in `tests/cluster.rs`: a running service is `pretend_running`.)
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_sign_in_through_the_node_that_doesnt_hold_a_private_preview_gets_in_wrapped_once() {
+        use base64::Engine as _;
+        use roll_cluster::{Cluster, ClusterConfig, Memory, MemoryStore};
+        let dir = tempfile::tempdir().unwrap();
+        let store = Arc::new(Store::open(&code_sql::Target::Sqlite(dir.path().join("p.db")), Default::default()).unwrap());
+        let (row, _) = store
+            .create(&crate::store::New {
+                project_id: "prj_1".into(),
+                key: "pr1".into(),
+                project_name: "shop".into(),
+                repo: "acme/web".into(),
+                change_id: Some("chg_1".into()),
+                branch: None,
+                number: Some(1),
+                title: "t".into(),
+                github_pr: Some(1),
+                head: "cs_1".into(),
+                trusted: true,
+                state: crate::State::Ready,
+                expires_at: None,
+                created_by: "roll".into(),
+            })
+            .unwrap();
+        store.want_service(&row.id, "web", "acme/web", "cs_1", 512, &|h| format!("http://{h}.preview.test")).unwrap();
+        let callback = "http%3A%2F%2Foauth--prj-1.preview.test%2F_roll%2Foauth%2Fcallback";
+        let upstream = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let up = upstream.local_addr().unwrap();
+        tokio::spawn(async move {
+            loop {
+                let Ok((mut s, _)) = upstream.accept().await else { return };
+                tokio::spawn(async move {
+                    let mut buf = vec![0u8; 4096];
+                    let _ = s.read(&mut buf).await;
+                    let to = format!("https://accounts.google.com/o/oauth2/v2/auth?client_id=c&redirect_uri={callback}&response_type=code&state=app%2Fstate-1");
+                    let _ = s.write_all(format!("HTTP/1.1 302 Found\r\nLocation: {to}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").as_bytes()).await;
+                });
+            }
+        });
+
+        // Two nodes on one previews database; the preview's lease on its preferred node (where
+        // rebalancing leaves it), whose runtime runs its service.
+        let listeners = [tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap(), tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap()];
+        let backend = MemoryStore::new();
+        let nodes: Vec<Arc<Cluster>> = ["a", "b"]
+            .iter()
+            .zip(&listeners)
+            .map(|(id, l)| Cluster::join(Box::new(Memory::new(backend.clone())), ClusterConfig::for_tests(*id, format!("http://{}", l.local_addr().unwrap()), "0123456789abcdef0123")).unwrap())
+            .collect();
+        let end = Instant::now() + Duration::from_secs(10);
+        while nodes.iter().any(|n| n.nodes().len() < 2) && Instant::now() < end {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        let key = crate::engine::preview_key(&row.id);
+        let preferred = nodes[0].preferred(&key).expect("a preferred node").id;
+        let (holder, other) = if preferred == "a" { (0, 1) } else { (1, 0) };
+        nodes[holder].acquire(&key).unwrap().expect("the holder takes the preview's lease");
+        let mut addrs = Vec::new();
+        for (i, (l, node)) in listeners.into_iter().zip(&nodes).enumerate() {
+            let rt = Runtime::new(RuntimeConfig { domain: "preview.test".into(), ..RuntimeConfig::default() }, Arc::new(code_preview::docker::Docker), Arc::new(NoTrees), store.clone());
+            rt.set_cluster(node.clone());
+            if i == holder {
+                rt.pretend_running(&row.id, "web", up);
+            }
+            let app = axum::Router::new()
+                .fallback(|| async { "api" })
+                .layer(axum::middleware::from_fn_with_state(rt, route))
+                .layer(axum::middleware::from_fn_with_state(node.clone(), roll_cluster::accept_forwarded));
+            addrs.push(l.local_addr().unwrap());
+            tokio::spawn(async move { axum::serve(l, app).await.unwrap() });
+        }
+        let token = store.access(&row.id).unwrap().unwrap().token;
+        let ask = |addr: SocketAddr, host: &'static str, path: String| {
+            let cookie = format!("roll_access_{}={token}", row.id);
+            async move {
+                let mut s = tokio::net::TcpStream::connect(addr).await.unwrap();
+                s.write_all(format!("GET {path} HTTP/1.1\r\nHost: {host}\r\nCookie: {cookie}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").as_bytes()).await.unwrap();
+                let mut out = String::new();
+                s.read_to_string(&mut out).await.unwrap();
+                let location = out.lines().find_map(|l| l.strip_prefix("location: ")).map(str::to_string);
+                (out.split_whitespace().nth(1).unwrap_or("").to_string(), location, out)
+            }
+        };
+
+        // The app's redirect, asked of the node that doesn't hold the preview: one roll state,
+        // holding the app's own.
+        let (status, location, out) = ask(addrs[other], "web-pr1-shop.preview.test", "/login".into()).await;
+        let location = location.unwrap_or_else(|| panic!("{out}"));
+        let prefix = format!("https://accounts.google.com/o/oauth2/v2/auth?client_id=c&redirect_uri={callback}&response_type=code&state=roll1.");
+        assert!(status == "302" && location.starts_with(&prefix), "{location}");
+        let state = location[prefix.len() - "roll1.".len()..].to_string();
+        assert_eq!(location.matches("roll1.").count(), 1, "{location}");
+        let payload = state.strip_prefix("roll1.").and_then(|s| s.split_once('.')).unwrap().0;
+        let wrapped: serde_json::Value = serde_json::from_slice(&base64::engine::general_purpose::URL_SAFE_NO_PAD.decode(payload).unwrap()).unwrap();
+        assert_eq!(wrapped["s"], "app/state-1", "wrapped once: {wrapped}");
+
+        // The provider's answer, to the node that doesn't hold the preview: on to its own host.
+        let (status, location, out) = ask(addrs[other], "oauth--prj-1.preview.test", format!("/_roll/oauth/callback?code=4%2F0Ab&state={state}")).await;
+        assert_eq!((status.as_str(), location.as_deref()), ("302", Some("http://web-pr1-shop.preview.test/api/auth/callback/google?code=4%2F0Ab&state=app%2Fstate-1")), "{out}");
     }
 
     /// An app's own `roll` entries in its `Server-Timing` (another visitor's line's id, echoed)

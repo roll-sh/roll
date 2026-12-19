@@ -8956,7 +8956,13 @@ preview domain (`oauth--<project>`), registered once with the provider and shown
 rules; a trusted preview's services get it as `ROLL_OAUTH_REDIRECT_URI`, roll's proxy signs the
 `state` of their redirects to an authorize URL naming it, and the callback hands the provider's
 answer on to that preview's own host, checking the MAC, the expiry, the project and that the
-preview is still trusted; never a fork's ("OAuth callbacks").
+preview is still trusted; never a fork's ("OAuth callbacks"). Then two tests: a pairing
+whose change turns into a fork's, leaves the project's canvas or is deleted is let go of on the
+discovery a roll code event wakes, and a sign-in through the node that doesn't hold the preview
+is wrapped once and its answer comes back through any node. The second found that a private
+preview's visitor let in by a node that doesn't hold it got a 401 from the holder (its gate ran
+again on a hop the first gate had taken roll's cookies off); the holder now proxies the hop as
+the first node decided, read from the hop's signed mark.
 Then a database that isn't roll's: a project's rules can take its previews' database from Neon
 (`database`), each preview a branch of the project's Neon project made with its own key in roll
 secrets, read as whoever wrote it and never handed to a service, its connection string as
@@ -8971,26 +8977,23 @@ its own host, behind its gate, which wraps the `state` of an authorize URL on a 
 project named or roll knows whose one `redirect_uri` is the project's callback, and refuses
 anything else with a 400 ("OAuth callbacks").
 
-1. **Tests for a pairing that ends**: a followed head that turns into a fork's or leaves the
-   project's repos lets its pairing go (`engine/with.rs`), tested.
-2. **The OAuth callback across nodes**: one two-node test (`tests/cluster.rs`).
-3. **Sign-ins for roll apps services**: apps' proxy wraps a `pv-` environment's redirects
+1. **Sign-ins for roll apps services**: apps' proxy wraps a `pv-` environment's redirects
    (self-hosted; roll apps is off on roll.sh).
-4. **A wake on the fleet in seconds**: Fargate has no pause, so every visit after `sleep_after` is a
+2. **A wake on the fleet in seconds**: Fargate has no pause, so every visit after `sleep_after` is a
    cold task start. Measured first, then a change's services kept up through a working window after
    a push or a visit, capped per project and counted in the budget.
-5. **Roll-only egress on the fleet**: a closed preview's task with no public IP, in a subnet whose
+3. **Roll-only egress on the fleet**: a closed preview's task with no public IP, in a subnet whose
    only way out is roll's proxy and the endpoints for images and bundles, so `egress: "roll"` and
    approved forks run on roll.sh (the stack's change is the operator's).
-6. **Flows, `try` and the other browsers on the fleet**: the browser task takes Chromium's pages
+4. **Flows, `try` and the other browsers on the fleet**: the browser task takes Chromium's pages
    only ("Checks on the fleet"). Flows need their copy shut in and a way to it that isn't a
    visitor's (after "Roll-only egress on the fleet"); `try` needs a browser that's up before it's
    asked (a task kept for a working window, or an answer that's fetched later); Firefox, WebKit
    and Storybook's stories need their image where a task can pull it.
-7. **A Dockerfile on the fleet**: a `dockerfile` service built on an isolated builder off the node,
+5. **A Dockerfile on the fleet**: a `dockerfile` service built on an isolated builder off the node,
    under the same `dockerfile_ok` rules, into a registry of the project's own, then run as its task
    (Render and Railway build a repo's Dockerfile for every pull request).
-8. **What coverage can't yet pick by** ("Flows picked by what a change's code reaches"). Each is
+6. **What coverage can't yet pick by** ("Flows picked by what a change's code reaches"). Each is
    left out because roll can't do it soundly today, so those pushes replay:
     - the server's code. Node's own `NODE_V8_COVERAGE` on main's flows' copies would say what the
       server ran per run, but three things are missing: the copy's process must write it at the
