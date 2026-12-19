@@ -3077,7 +3077,9 @@ repository that can't be searched here (the index not ready, roll code off) make
 nothing at all rather than guess. Whether a name appears in a repository says something about its contents,
 so the check is only for a caller who may read every repository on the canvas, as a `GET` of it
 on roll code would be decided now: the operator; a token whose own rules read it; a signed-in
-person whom roll code lets read it (their own, their orgs', a public one); a token of roll-access's
+person whom roll code lets read it (their own, their orgs', a public one: the gate's
+`Access::acting_may` asks roll code about the person, as it decides their session's request, and
+holds a session to no agent rule, a session being a person); a token of roll-access's
 that the gate would let read it (`Access::acting_may` on `GET /v1/code/repos/{owner}/{repo}`, its
 rules and the policy's guardrails, an agent's call held as one), and, a person's, whose person roll
 code lets read it (rolld's `CodeRefs::may_read`, never cached). Never a person's session rules:
