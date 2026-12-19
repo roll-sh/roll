@@ -429,26 +429,22 @@ impl ExtSort {
 
     /// Before the first row: whether this sort holds its rows as they are stored, a scan's
     /// (`put_stored`): a sort of whole rows by columns whose keys pack into one number
-    /// (`fastsort::Packer`), its tuple the rows' columns as they are. Not a bounded sort,
-    /// one whose tuple is laid out by a target list, or one with a computed key; a sort of
-    /// one column's datums only when its rows are that column alone (`put_stored_datum`
-    /// then, not `put_stored`).
+    /// (`fastsort::Packer`), its tuple the rows' columns as they are. Not a bounded sort, a
+    /// datum sort, one whose tuple is laid out by a target list, or one with a computed key.
     /// (Nor one whose rows are held narrowed: such a sort has `width < full`, a Sort's
     /// `Narrow` leaving four columns out at least, and its caller asks `narrow_sort` first.)
     pub(super) fn begin_stored(&mut self) -> bool {
         let fits = self.appended == 0
             && self.width == self.full
-            && (self.datum.is_none() || self.types.len() == 1)
+            && self.datum.is_none()
             && self.order.is_none()
             && !self.random
             && !self.bounded
             && self.rows.is_empty()
             && self.tapes.is_none();
-        // (Keys of fixed widths: `key_stored` has no key for a numeric, `Packer::numeric`,
-        // and its sort holds values as before; but a sort of one numeric column's datums,
-        // whose key `put_stored_datum` packs by `key_stored_numeric`.)
-        let datums = self.datum.is_some() && self.types.len() == 1;
-        let Some(packer) = fits.then(|| super::fastsort::Packer::of(&self.keys)).flatten().filter(|p| !p.numeric() || datums) else {
+        // (Keys of fixed widths: a numeric key has none from a row's stored bytes,
+        // `Packer::numeric`, and its sort holds values as before.)
+        let Some(packer) = fits.then(|| super::fastsort::Packer::of(&self.keys)).flatten().filter(|p| !p.numeric()) else {
             return false;
         };
         self.stored = Some(Box::new(Stored {
@@ -458,12 +454,48 @@ impl ExtSort {
             packer,
             cols: Vec::new(),
             text: super::storedrow::text_cols(&self.types),
-            byval: self.datum.is_some_and(|c| {
-                let l = crate::catalog::relsize::typlen(&self.types[c]);
-                l > 0 && l <= 8
-            }),
         }));
         true
+    }
+
+    /// `begin_stored` of a sort of one column's datums whose rows are that column alone
+    /// (`put_stored_datum` then, not `put_stored`). A numeric key packs here, from its
+    /// stored bytes (`Packer::key_stored_numeric`).
+    /// (Functions of their own, this and the two below: `begin_stored`, `put_stored` and
+    /// `put_made` have one caller, `SortNode::sort_stored`, which has them inlined; a second
+    /// caller left them out of line and its loop read 17 to 20 instructions a row more, a
+    /// sort of whole rows by int keys +0.6% to +1.2%. An exact count, release builds.)
+    pub(super) fn begin_stored_datums(&mut self) -> bool {
+        let fits = self.appended == 0
+            && self.width == self.full
+            && self.datum.is_some()
+            && self.types.len() == 1
+            && self.order.is_none()
+            && !self.random
+            && !self.bounded
+            && self.rows.is_empty()
+            && self.tapes.is_none();
+        let Some(packer) = fits.then(|| super::fastsort::Packer::of(&self.keys)).flatten() else {
+            return false;
+        };
+        self.stored = Some(Box::new(Stored {
+            bytes: Vec::new(),
+            ends: Vec::new(),
+            keys: Vec::new(),
+            packer,
+            cols: Vec::new(),
+            text: super::storedrow::text_cols(&self.types),
+        }));
+        true
+    }
+
+    /// Whether a sort of one column's datums has them passed by value (8 bytes on tape,
+    /// whatever the type's width: `sizes`).
+    pub(super) fn datum_byval(&self) -> bool {
+        self.datum.is_some_and(|c| {
+            let l = crate::catalog::relsize::typlen(&self.types[c]);
+            l > 0 && l <= 8
+        })
     }
 
     /// `put` of a row as it is stored (`StoredBatch`'s: its encoded values), after
@@ -492,16 +524,14 @@ impl ExtSort {
         Ok(true)
     }
 
-    /// `put_stored` of a sort of one column's datums (`is_datum`, its rows that column
-    /// alone): the datum's key packed from its bytes and its tape bytes counted from them as
-    /// `sizes` counts a datum's (nothing in memory; 8 bytes passed by value, a NULL none,
-    /// any other its datum's own: `storedrow::measure`'s tuple less its header), no value
-    /// made of it until it is handed up. A numeric sorted so was made twice before, by the
-    /// scan and again where the sort was read. False as `put_stored`.
-    /// (A function of its own: `put_stored`, which every row of a wider sort goes through,
-    /// is the code it was.)
+    /// `put_stored` of a sort of one column's datums (`begin_stored_datums`): the datum's
+    /// key packed from its bytes and its tape bytes counted from them as `sizes` counts a
+    /// datum's (nothing in memory; 8 bytes passed by value, `byval`; a NULL none; any other
+    /// its datum's own: `storedrow::measure`'s tuple less its header), no value made of it
+    /// until it is handed up. A numeric sorted so was made twice before, by the scan and
+    /// again where the sort was read. False as `put_stored`.
     #[inline]
-    pub(super) fn put_stored_datum(&mut self, data: &[u8], ctx: &ExecCtx) -> Result<bool> {
+    pub(super) fn put_stored_datum(&mut self, data: &[u8], byval: bool, ctx: &ExecCtx) -> Result<bool> {
         let Some(st) = &mut self.stored else { return Ok(false) };
         let Some(len) = super::storedrow::measure(data, &self.types, &st.text, None, ctx, &mut st.cols) else {
             return Ok(false);
@@ -516,18 +546,31 @@ impl ExtSort {
         // (`measure`'s tuple of one value: its header, 16 bytes, then the datum from offset 0.)
         let n = if st.cols[0].tag == crate::storage::row::tag::NULL {
             0
-        } else if st.byval {
+        } else if byval {
             8
         } else {
             len - 16
         };
         let tape = 4 + n;
-        st.push(tape as u32, key, |b| b.extend_from_slice(data));
+        // (`Stored::push`'s bytes, written here: that function is `put_stored`'s, inlined.)
+        st.bytes.extend_from_slice(&(tape as u32).to_le_bytes());
+        st.bytes.extend_from_slice(&(data.len() as u32).to_le_bytes());
+        st.bytes.extend_from_slice(data);
+        st.ends.push(st.bytes.len());
+        st.keys.push(key);
         self.run_pg += tape;
         if self.mem.put(0) {
             self.dump_held(ctx)?;
         }
         Ok(true)
+    }
+
+    /// `put` of a datum `put_stored_datum` didn't take, made by the caller: the datums held
+    /// so far are made values and the sort goes on as it does without them (`unstore`).
+    #[inline(never)]
+    pub(super) fn put_made_datum(&mut self, row: Row, ctx: &ExecCtx) -> Result<()> {
+        self.unstore()?;
+        self.put(row, None, ctx)
     }
 
     /// `put` of a row `put_stored` didn't take, made by the caller: encoded and held with the
@@ -543,8 +586,6 @@ impl ExtSort {
             st.push(tape as u32, 0, |b| crate::storage::row::encode_row_into(b, &row));
             let data = &st.bytes[at + 8..];
             let key = match super::storedrow::measure(data, &self.types, &st.text, self.mask.as_deref(), ctx, &mut st.cols) {
-                // (A sort of one numeric column's datums: `put_stored_datum`'s key.)
-                Some(_) if st.packer.numeric() => st.packer.key_stored_numeric(data, &st.cols),
                 Some(_) => st.packer.key_stored(data, &st.cols),
                 None => None,
             };
@@ -1228,8 +1269,6 @@ struct Stored {
     /// `storedrow::measure`'s columns of the row being put, and the columns counted as text.
     cols: Vec<super::storedrow::Col>,
     text: Vec<bool>,
-    /// A sort of one column's datums (`ExtSort::put_stored_datum`) of a type passed by value.
-    byval: bool,
 }
 
 impl Stored {

@@ -5321,14 +5321,15 @@ impl SortNode {
             return Ok(None);
         }
         let mut s = super::extsort::ExtSort::new(&self.keys, self.types.clone(), self.mask.clone(), None, false, ctx);
-        if !s.is_datum() || !s.begin_stored() || !input.stored_rows(ctx)? {
+        if !s.begin_stored_datums() || !input.stored_rows(ctx)? {
             return Ok(None);
         }
         STORED_SORTS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let byval = s.datum_byval();
         while let Some(b) = input.next_stored_batch(ctx)? {
             for data in b.rows() {
-                if !s.put_stored_datum(data, ctx)? {
-                    s.put_made(crate::storage::row::decode_row(data)?, ctx)?;
+                if !s.put_stored_datum(data, byval, ctx)? {
+                    s.put_made_datum(crate::storage::row::decode_row(data)?, ctx)?;
                 }
             }
         }

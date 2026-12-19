@@ -168,7 +168,8 @@ fn numeric_special(n: &crate::types::numeric::Numeric) -> Option<u128> {
     })
 }
 
-/// `numeric_bits` of a value (None: not a numeric, or one that doesn't pack).
+/// `numeric_bits` of a value (None: not a numeric, or one that doesn't pack: its integer
+/// past an i128 too, agent 351's review).
 #[inline(never)]
 fn numeric_bits_of(v: &Value) -> Option<u128> {
     let Value::Numeric(n) = v else { return None };

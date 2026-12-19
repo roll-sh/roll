@@ -449,15 +449,15 @@ mod tests {
                         };
                         let mut a = super::super::extsort::ExtSort::new(&keys, ts.clone(), None, None, false, ctx);
                         let mut b = super::super::extsort::ExtSort::new(&keys, ts.clone(), None, None, false, ctx);
-                        assert!(a.is_datum() && b.begin_stored(), "{ty:?}");
-                        let mut taken = 0;
+                        assert!(a.is_datum() && b.begin_stored_datums() && !a.begin_stored(), "{ty:?}");
+                        let (byval, mut taken) = (b.datum_byval(), 0);
                         for i in 0..n {
                             let row = vec![datum(i)];
                             let data = crate::storage::row::encode_row(&row);
-                            if b.put_stored_datum(&data, ctx).unwrap() {
+                            if b.put_stored_datum(&data, byval, ctx).unwrap() {
                                 taken += 1;
                             } else {
-                                b.put_made(crate::storage::row::decode_row(&data).unwrap(), ctx).unwrap();
+                                b.put_made_datum(crate::storage::row::decode_row(&data).unwrap(), ctx).unwrap();
                             }
                             a.put(row, None, ctx).unwrap();
                         }
