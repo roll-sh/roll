@@ -34,6 +34,12 @@ export const OPS: { op: BrowseOp; label: string }[] = [
   { op: "has_key", label: "has key" },
 ];
 
+/** What `has_key` keeps on a source (README "Data tab"): a JSON object's top-level key everywhere, but MongoDB's path steps into arrays. */
+export const hasKeyHint = (template?: string) =>
+  template === "mongodb"
+    ? "A key at the top of the field's object. An array matches too when one of its objects has the key (or, for a key of digits, when it has that element)."
+    : "A key at the top of a JSON object. An array, a string or a number has none.";
+
 /** Whether `op` compares with a value. */
 export const takesValue = (op: BrowseOp) => !["is_null", "not_null", "is_true", "is_false"].includes(op);
 
