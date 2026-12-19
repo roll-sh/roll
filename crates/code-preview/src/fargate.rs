@@ -1475,15 +1475,19 @@ impl Fargate {
     }
 }
 
+/// What [`Fargate::closed_for`] says of a job: its closed network's name (none: it's open), the
+/// image its task pulls, and the env that tells its code of the proxy.
+type ClosedFor = (Option<String>, String, Vec<(String, String)>);
+
 impl Fargate {
     /// The closed network a job asks for ([`Job::network`]), its image and the env its code gets
     /// there. Without the stack's closed subnets ([`FargateConfig::closed`]) a job that asks for
     /// one isn't run: a task has the internet ([`Can::closed_egress`]), and running it open would
     /// be the rule ignored.
-    fn closed_for(&self, job: &Job) -> anyhow::Result<(Option<String>, String, Vec<(String, String)>)> {
+    fn closed_for(&self, job: &Job) -> anyhow::Result<ClosedFor> {
         let Some(n) = &job.network else { return Ok((None, job.image.clone(), Vec::new())) };
         let Some(c) = self.cfg.closed.as_ref().filter(|_| n.closed) else {
-            return Err(Couldnt::roll(format!("{} asks for a network with no route out, which a Fargate task here can't have (the stack has no closed subnets): it wasn't started", job.name)).into());
+            return Err(Couldnt::roll(format!("{} asks for a network with no route out, which a Fargate task can't have without the stack's closed subnets: it wasn't started", job.name)).into());
         };
         let image = closed_image(c, &job.image)?;
         // Its one way out, after the job's own env (a job's value of these never wins).
