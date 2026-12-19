@@ -107,6 +107,14 @@ fn resolvers(p: Products<'_>, workspace: Arc<roll_workspace::Workspace>) -> Reso
             let code = code.clone();
             r.by_fn(kind, move |id: &str| code.repo_of(kind, id));
         }
+        // What a person may do with a repo themselves, as roll code decides their own request:
+        // read it (a repo roll apps builds from, `Access::acting_may` as them). roll code isn't a
+        // member product, so their session holds no rule for it. Nothing else is answered here.
+        let c = code.clone();
+        r.person_reach_fn("code", move |person, repo, action| {
+            let Some((owner, name)) = repo.split_once('/') else { return false };
+            action == roll_auth::scope::Action::Read && c.session_caller(person).is_ok_and(|caller| c.readable(&caller, owner, name).is_ok())
+        });
     }
     // The flow guard's (roll_access::flow): a write to a bucket anyone reads sends data out. Only
     // the metadata's owner has the store; elsewhere it can't be checked, so it counts.

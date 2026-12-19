@@ -941,6 +941,16 @@ fn refuse_session(scope: &Scope, target: &Target, action: Action, about: &str, n
     }
 }
 
+/// A person refused something a request hands this resource from another ([`lend_outcome`]):
+/// answered as missing, as a stranger's resource is, naming the product and the action.
+fn refuse_lent(product: &str, action: Action) -> Response {
+    let what = match (product, action) {
+        ("code", Action::Read) => "a roll code repository you can't read".to_string(),
+        _ => format!("a {product} resource you may not {action}"),
+    };
+    deny(StatusCode::NOT_FOUND, "not_found", format!("the request names {what} (none, as far as you can see)"), json!({ "needs": { "product": product, "action": action } }))
+}
+
 /// The elevation a refused person could ask for instead (`refuse_session`'s `offer`): only for a
 /// person (never the operator or an admin account), through what an elevation reaches (D19: their
 /// session, `roll login`'s connection), never an agent's call through roll's MCP server.
@@ -1293,7 +1303,11 @@ async fn judge(mut ctx: Ctx, req: Request, next: Next, j: Judge) -> Response {
     let mut lent_also: Option<String> = None;
     let mut lent_also_rule: Option<roll_auth::scope::Rule> = None;
     let mut lent_rules: Vec<roll_auth::scope::Rule> = Vec::new();
-    if let Some(l) = lend_outcome(&access, row, &params, json_body.as_ref(), &target, &scope, as_user, Some(&guard)).await {
+    // A person's session: what it lends of a product people aren't members of is theirs to read
+    // there (`lend_outcome`'s `session_of`). A token's own rules decide for it, and its person is
+    // asked below.
+    let session_of = person.as_ref().filter(|_| session).map(|p| p.user.clone());
+    if let Some(l) = lend_outcome(&access, row, &params, json_body.as_ref(), &target, &scope, as_user, session_of.as_deref(), Some(&guard)).await {
         seconds.extend(l.all.into_iter().map(|(p, a, r, rule)| (p, a, Some(r), rule)));
         // A lend with secrets to hand over decides a tie too: an approval then names the secret,
         // never only the route's own resource while handing the secret over. Its rules go to the
@@ -1347,14 +1361,16 @@ async fn judge(mut ctx: Ctx, req: Request, next: Next, j: Judge) -> Response {
         }
     }
     // What it hands this resource from others (a branch's parent, a remote) its session must
-    // reach too. One it doesn't answers as missing, as a stranger's resource does.
+    // reach too: a member product's by the session's rules, any other's (the repo a service builds
+    // from) by what the person may do there themselves, never by the session's rules, which hold
+    // none for it. One it doesn't answers as missing, as a stranger's resource does.
     if let Some(w) = &within
         && roll_auth::roles::MEMBER_PRODUCTS.contains(&row.product)
-        && let Some(l) = lend_outcome(&access, row, &params, json_body.as_ref(), &target, &w.scope, true, None).await
+        && let Some(l) = lend_outcome(&access, row, &params, json_body.as_ref(), &target, &w.scope, true, ctx.grant.user.as_deref(), None).await
         && l.outcome != Outcome::Allow
     {
         ctx.audit(Some(row), Some(l.action), Some(l.id.clone()), "deny", None, StatusCode::NOT_FOUND);
-        return (StatusCode::NOT_FOUND, axum::Json(json!({ "error": format!("the request names a {} resource you may not {} (none, as far as you can see)", l.product, l.action) }))).into_response();
+        return refuse_lent(l.product, l.action);
     }
     // A bot's turn's grant is never wider than the grant that asked the turn (docs/code/bots.md
     // §5.14): that grant, as it is now, decides too, and the weaker wins; one that ended refuses.
@@ -1409,6 +1425,15 @@ async fn judge(mut ctx: Ctx, req: Request, next: Next, j: Judge) -> Response {
         }
         if outcome == Outcome::Deny && matches!(row.target, Tgt::List { .. }) {
             outcome = Outcome::Allow;
+        } else if outcome == Outcome::Deny
+            && let Some((product, id)) = lent.as_ref().filter(|(p, _)| !roll_auth::roles::MEMBER_PRODUCTS.contains(p))
+        {
+            // A lent resource of a product people aren't members of decided: it's that resource
+            // they can't reach (their role in the project has nothing to do with it), answered as
+            // missing, as that product answers a stranger's.
+            ctx.about = Some(*product);
+            ctx.audit(Some(row), Some(action), Some(id.clone()), "deny", None, StatusCode::NOT_FOUND);
+            return refuse_lent(product, action);
         } else if outcome == Outcome::Deny {
             let offer = elevation_offer(&access, &ctx, person.as_ref(), &target, action, row.product).await;
             let refusal = refuse_session(&scope, &target, action, row.product, named.as_deref(), offer);
@@ -2131,9 +2156,15 @@ pub(crate) async fn copy_outcome(
 
 /// What handing other resources' credentials to this one needs ([`catalog::Lend`]): `reveal` on
 /// each, as a rule places it. The weakest decides; a kind roll doesn't know is refused.
+///
+/// `session_of`: the person (`usr_…`) whose session `scope` is (their own request, or the session
+/// a token of theirs is held within). Their session holds rules for the member products only, so
+/// a lent resource of any other product (a repo roll apps builds from) is what they may do there
+/// themselves: `Access::acting_may` as them on that product's own read route
+/// ([`catalog::lent_read_route`]), never `scope`. Anything but reading such a resource is refused.
 #[allow(clippy::type_complexity)]
 #[allow(clippy::too_many_arguments)]
-pub(crate) async fn lend_outcome(access: &Arc<Access>, row: &'static Row, params: &[(String, String)], body: Option<&Value>, target: &Target, scope: &Scope, person: bool, guard: Option<&crate::guardrails::Guard>) -> Option<Lending> {
+pub(crate) async fn lend_outcome(access: &Arc<Access>, row: &'static Row, params: &[(String, String)], body: Option<&Value>, target: &Target, scope: &Scope, person: bool, session_of: Option<&str>, guard: Option<&crate::guardrails::Guard>) -> Option<Lending> {
     let param = |n: &str| params.iter().find(|(k, _)| k == n).map(|(_, v)| v.clone());
     let lent: Vec<catalog::Lent> = match row.lends? {
         // A route that names them otherwise than its row is refused, never let through.
@@ -2230,6 +2261,14 @@ pub(crate) async fn lend_outcome(access: &Arc<Access>, row: &'static Row, params
         }
         let (found, rule) = match catalog::link_target(&l.kind) {
             None => ((Outcome::Deny, row.product, l.action, format!("{}/{}", l.kind, l.r#ref)), None),
+            Some((product, _)) if let Some(user) = session_of.filter(|_| !roll_auth::roles::MEMBER_PRODUCTS.contains(&product)) => {
+                let may = match catalog::lent_read_route(&l.kind, &l.r#ref).filter(|_| l.action == Action::Read) {
+                    // Boxed: the gate's decision of that read asks this again (it lends nothing).
+                    Some(path) => Box::pin(access.acting_may(user, false, "GET", &path, None)).await,
+                    None => false,
+                };
+                ((if may { Outcome::Allow } else { Outcome::Deny }, product, l.action, l.r#ref.clone()), None)
+            }
             Some((product, rkind)) => {
                 let (a, r2) = (access.clone(), l.r#ref.clone());
                 match tokio::task::spawn_blocking(move || a.resource_as(person, product, rkind, &r2)).await {

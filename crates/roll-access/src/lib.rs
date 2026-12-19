@@ -477,7 +477,17 @@ pub struct Resolvers {
     /// `id` is protected as a whole. An `unprotected` rule, a developer's default (docs/members.md,
     /// D3), reaches one only when this says `Some(false)`.
     pub protected_whole: HashMap<&'static str, WholeProtectedFn>,
+    /// Per product people aren't members of (not in `roles::MEMBER_PRODUCTS`: roll code): whether
+    /// a person, as they are now, may `action` its resource `id` themselves, as the product
+    /// decides it for their own request (the gate lets a person's session through to it, and the
+    /// product asks about the person). A person's session holds no rule for such a product, so
+    /// this is their reach there ([`Access::acting_may`] as them, a lent repo).
+    pub person_reach: HashMap<&'static str, PersonReachFn>,
 }
+
+/// Whether person `p` may `action` resource `id` themselves, as its product decides it
+/// ([`Resolvers::person_reach`]). Blocking; never cached.
+pub type PersonReachFn = Arc<dyn Fn(&roll_auth::SignedIn, &str, Action) -> bool + Send + Sync>;
 
 /// Whether resource `id` is protected as a whole (`None`: not known, so no `unprotected` rule
 /// reaches it).
@@ -558,6 +568,12 @@ impl Resolvers {
     /// `f(id)` ([`Resolvers::protected_whole`]).
     pub fn protected_whole(&mut self, product: &'static str, f: impl Fn(&str) -> Option<bool> + Send + Sync + 'static) {
         self.protected_whole.insert(product, Arc::new(f));
+    }
+
+    /// Register what `product` (one people aren't members of) lets a person do themselves with its
+    /// resource `id`: `f(person, id, action)` ([`Resolvers::person_reach`]).
+    pub fn person_reach_fn(&mut self, product: &'static str, f: impl Fn(&roll_auth::SignedIn, &str, Action) -> bool + Send + Sync + 'static) {
+        self.person_reach.insert(product, Arc::new(f));
     }
 
     /// Whether `env` of `product`'s resource `id` is protected, as the product says now.
