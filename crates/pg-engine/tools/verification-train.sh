@@ -65,6 +65,15 @@
 #   TRAIN_MEASURE_YIELD=1  (the full suite) no crash or power stage starts while a measurement
 #                  runs on a lane (tools/train-wait.sh --measuring; tools/lane.sh marks them)
 #   TRAIN_REF_POOL 1: regress, isolation and pg_dump_tap one after another (default: at once)
+#   TRAIN_SHARDS   test binaries run as several processes, each with its share of the tests
+#                  ("name:n ...", default "parallel_scan:2"): a binary whose tests run one at a
+#                  time whatever its threads (parallel_scan's read process-wide counters) was
+#                  the whole of tests and of checked once four binaries ran at once (322 s of
+#                  323 in the gate, 811 of 813 and 1,465 of 1,466 in the full suite,
+#                  2026-12-19). The shares by measured times, tools/test-shard.py and
+#                  tools/test-weights.tsv; logs tests/<stage>-<binary>.<i>.log. A run of named
+#                  tests (TRAIN_TESTS, a second pass's) is one process as before, and a binary
+#                  that cannot list its tests fails as "<binary>:list".
 #   TRAIN_POOL     the test binaries tests and checked each run at once (default 1: one after
 #                  another, as cargo test does). More: the longest first (golden, parallel_scan,
 #                  ...), each with TRAIN_THREADS threads, so a lane has up to TRAIN_POOL x
@@ -101,18 +110,31 @@ P=${TRAIN_PREFIX:?TRAIN_PREFIX: the prefix of your containers}
 STAGES=",${TRAIN_STAGES:-build,clippy,tests,checked,crash,power,regress,iso,dump},"
 THREADS=${TRAIN_THREADS:-${RUST_TEST_THREADS:-6}}
 POOL=${TRAIN_POOL:-1}
+SHARDS=${TRAIN_SHARDS-parallel_scan:2}
 mkdir -p "$D"
 # One test binary of tests or checked (crate_tests below runs this script again for each, through
 # xargs): TRAIN_ONE="<stage> <the stage's built binaries>", $1 the binary. Run from the package's
 # directory, as cargo does; what failed, if anything, to $D/tests/<stage>-<binary>.bad and .fails.
 if [ -n "${TRAIN_ONE:-}" ]; then
-  set -- $TRAIN_ONE "$1"; stage=$1 s=$3
+  set -- $TRAIN_ONE "$1"; stage=$1 s=${3%%%*} o=
+  # ("<binary>%<i>/<n>": shard i of n, TRAIN_SHARDS; its files are <stage>-<binary>.<i>.*)
+  case $3 in *%*) sh=${3#*%}; o=.${sh%/*} ;; esac
   b=$(awk -v n="$s" '$1 == n {print $2}' "$2")
-  [ -n "$b" ] || { echo " $s:not-built" >"$D/tests/$stage-$s.bad"; exit 0; }
+  [ -n "$b" ] || { echo " $s:not-built" >"$D/tests/$stage-$s$o.bad"; exit 0; }
   f=$(filters "$s")
-  (cd crates/pg-engine && RUST_TEST_THREADS=$THREADS "$b" ${f:+--exact $f}) >"$D/tests/$stage-$s.log" 2>&1 || {
-    python3 -I "$TOOLS/train-why.py" libtest "$s" "$D/tests/$stage-$s.log" "$D/tests/$stage-$s.fails"
-    echo " $(grep -E '^test .* FAILED$' "$D/tests/$stage-$s.log" | awk -v s="$s" '{printf "%s::%s ", s, $2}')$(grep -q '^test .* FAILED$' "$D/tests/$stage-$s.log" || echo "$s:exit")" >"$D/tests/$stage-$s.bad"
+  if [ -n "$o" ]; then
+    l=$(cd crates/pg-engine && "$b" --list 2>/dev/null)
+    f=$(echo "$l" | python3 -I "$TOOLS/test-shard.py" "$s" "${sh%/*}" "${sh#*/}" "$TOOLS/test-weights.tsv") || l=
+    # (No list, or no split of it: the binary's failure, never a shard that passes with nothing
+    # run. The second pass then runs the binary whole.)
+    case $l in *': test'*) ;; *) echo " $s:list" >"$D/tests/$stage-$s$o.bad"; exit 0 ;; esac
+    f=$(echo $f)
+    # (A shard without a test: nothing to run.)
+    [ -n "$f" ] || exit 0
+  fi
+  (cd crates/pg-engine && RUST_TEST_THREADS=$THREADS "$b" ${f:+--exact $f}) >"$D/tests/$stage-$s$o.log" 2>&1 || {
+    python3 -I "$TOOLS/train-why.py" libtest "$s" "$D/tests/$stage-$s$o.log" "$D/tests/$stage-$s$o.fails"
+    echo " $(grep -E '^test .* FAILED$' "$D/tests/$stage-$s$o.log" | awk -v s="$s" '{printf "%s::%s ", s, $2}')$(grep -q '^test .* FAILED$' "$D/tests/$stage-$s$o.log" || echo "$s:exit")" >"$D/tests/$stage-$s$o.bad"
   }
   exit 0
 fi
@@ -221,12 +243,22 @@ crate_tests() {
   order=$BINS
   # (A pool takes the longest first, or it ends with golden alone.)
   [ "$POOL" -gt 1 ] && order=$(for s in $LONG $BINS; do for b in $BINS; do [ "$b" = "$s" ] && echo "$s"; done; done | awk '!seen[$0]++')
+  # (A binary of TRAIN_SHARDS, all of its tests asked for: one entry a shard.)
+  order=$(for s in $order; do
+    n=$(for x in $SHARDS; do [ "${x%%:*}" = "$s" ] && echo "${x#*:}"; done | head -1)
+    case $n in ''|*[!0-9]*|0|1) echo "$s"; continue ;; esac
+    [ -z "$(filters "$s")" ] || { echo "$s"; continue; }
+    i=1; while [ "$i" -le "$n" ]; do echo "$s%$i/$n"; i=$((i + 1)); done
+  done)
+  rm -f "$D/tests/$stage"-*.log
   echo $order | tr ' ' '\n' | TRAIN_ONE="$stage $bins" xargs -P "$POOL" -n 1 sh "$0"
   for s in $BINS; do
-    [ -f "$D/tests/$stage-$s.bad" ] || continue
-    bad="$bad$(cat "$D/tests/$stage-$s.bad")"
-    [ -f "$D/tests/$stage-$s.fails" ] && cat "$D/tests/$stage-$s.fails" >>"$D/$stage.fails"
-    rm -f "$D/tests/$stage-$s.bad" "$D/tests/$stage-$s.fails"
+    for f in "$D/tests/$stage-$s.bad" "$D/tests/$stage-$s".*.bad; do
+      [ -f "$f" ] || continue
+      bad="$bad$(cat "$f")"
+      [ -f "${f%.bad}.fails" ] && cat "${f%.bad}.fails" >>"$D/$stage.fails"
+      rm -f "$f" "${f%.bad}.fails"
+    done
   done
   cat "$D/tests/$stage"-*.log >"$D/$stage.log" 2>/dev/null
   st "$stage" "$([ -z "$bad" ] && echo 0 || echo 101) $(( $(date +%s) - t ))s$bad"

@@ -45831,6 +45831,26 @@ the temporary namespace" mark), fixed by agents 351, 361 and 352 between 2026-12
 on 9ef2d229d5 matched the schedule's order unit for unit. A unit that differs only in this
 order is a finding, not noise: it takes the batch's second pass, and when it does not come
 back it is a flake's line in the result and the ledger (the batch held at the third).
+The first gate with it on (20261219-174026): regress 147 s after the build, done two minutes
+before the tests, 51,149/51,150, no flake line; the gate 7 min 8 s.
+
+**parallel_scan in two processes** (cand/a363-29; TRAIN_SHARDS, default `parallel_scan:2`).
+Its tests run one at a time whatever the threads (they read process-wide counters), so with
+four binaries at once it was the whole of the gate's tests stage (322 s of 323, 265 of 265)
+and of the full suite's checked (811 of 813, 1,465 of 1,466, 970 of 971), golden next at
+164-235 and 671-1,265. verification-train.sh gives a binary of TRAIN_SHARDS one pool entry a
+shard; each process asks the binary for its tests (`--list`) and runs its share by name
+(`--exact`): tools/test-shard.py, the heaviest first to the lightest shard, by
+tools/test-weights.tsv (each test alone with the gate's build: 36 tests, 242.5 s, shares of
+121.3 and 121.2). No test changed, none is skipped: a test without a weight takes the median,
+every listed test is in exactly one share, a binary that cannot list its tests fails
+(`<binary>:list`), and named tests (a second pass) run in one process as before. The gate's
+binary through the new script, beside a full suite: 17 and 19 tests green in 101 and 106 s.
+What it buys at pool 4 is bounded by the work, not by the longest binary any more: the gate's
+binaries take 1,220 s in all, 305 a slot (323 before: some 15-20 s), checked 2,934 and 5,297 s,
+734 and 1,324 a slot (813 and 1,466: 80-140 s a full suite). A fifth slot would bring the gate
+to about 245 s and checked to golden's time; the caps are the coordinator's. Logs
+tests/<stage>-parallel_scan.<i>.log. tools/test-train.py `check_shards` (four mutants fail it).
 
 **regress as pg_regress runs it** (cand/a363-17, an opt-in, not the gate's). `PGREGRESS_GROUPS=1`
 runs each `test:` line's files side by side on both servers. One run beside the schedule's

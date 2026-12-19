@@ -144,7 +144,7 @@ def retry(status):
         f = l.split()
         if len(f) < 4 or f[0] not in ('tests', 'checked') or f[1] == '0':
             continue
-        # "<stage> <exit> <seconds>s <binary>::<test> ... <binary>:exit|:not-built ... <time>"
+        # "<stage> <exit> <seconds>s <binary>::<test> ... <binary>:exit|:not-built|:list ... <time>"
         for tok in f[3:]:
             m = re.fullmatch(r'([a-z][a-z_0-9]*)(::\S+|:[a-z-]+)', tok)
             if m:

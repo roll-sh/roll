@@ -23,6 +23,8 @@ failure in every stage:
 - regress, isolation and pg_dump_tap (stand-ins for tools/ref-suites.sh) side by side, one after
   another with TRAIN_REF_POOL=1, and pg_dump_tap after regress when the PostgreSQL sources both
   read are yet to be fetched; their status lines either way;
+- TRAIN_SHARDS: a binary's tests in two processes, every test in exactly one, a failure reported
+  as the binary's; named tests in one process; a binary that lists no tests fails;
 - TRAIN_INCREMENTAL=1: the builds without CARGO_INCREMENTAL=0; TRAIN_MEASURE_YIELD=1: while a
   measurement is marked as running no crash or power stage starts, and the tests do;
 - the builds: verify, verify-checked, clippy, and the power cut build in `--profile verify-power`,
@@ -84,8 +86,14 @@ run = {'build': build, 'bin': name, 'args': args, 'env': env, 'threads': os.envi
 def trace(what):
     with open(os.environ['STUB_ROOT'] + '/trace', 'a') as f:
         f.write(json.dumps(dict(run, what=what, at=time.monotonic())) + '\n')
-trace('start')
 tests = json.loads(os.environ['STUB_TESTS']).get(name, ['t1', 't2'])
+if args == ['--list']:
+    # (As libtest lists them; not a run. "<build>/<binary>::--list" in STUB_FAIL: no list.)
+    if '%s/%s::--list' % (build, name) in os.environ['STUB_FAIL'].split():
+        sys.exit(1)
+    print(''.join('%s: test\n' % t for t in tests) + '\n%d tests, 0 benchmarks' % len(tests))
+    sys.exit(0)
+trace('start')
 if '--exact' in args:
     tests = [t for t in tests if t in args[args.index('--exact') + 1:]]
 elif args:
@@ -126,7 +134,7 @@ REF_SUITES = r'''ref_suite() {
 '''
 
 
-def train(script, fail, pool=None, jobs=None, crash=None, refs=None):
+def train(script, fail, pool=None, jobs=None, crash=None, refs=None, shards=None, named=None):
     """Run `script` in a scratch checkout: its status lines (times out), .fails and runs."""
     with tempfile.TemporaryDirectory(prefix='train-check-') as d:
         root = Path(d)
@@ -176,9 +184,13 @@ def train(script, fail, pool=None, jobs=None, crash=None, refs=None):
             env['TRAIN_STAGES'] = 'build,regress,iso,dump'
             if refs == 'serial':
                 env['TRAIN_REF_POOL'] = '1'
-        for k in ('TRAIN_TESTS', 'TRAIN_THREADS', *(() if pool else ('TRAIN_POOL',)), *(() if jobs else ('TRAIN_JOBS',)), 'TRAIN_ENGINE_BIN', 'TRAIN_PGO_PROFDATA', 'TRAIN_PORTS', 'TRAIN_ISO_REF',
+        for k in ('TRAIN_TESTS', 'TRAIN_SHARDS', 'TRAIN_THREADS', *(() if pool else ('TRAIN_POOL',)), *(() if jobs else ('TRAIN_JOBS',)), 'TRAIN_ENGINE_BIN', 'TRAIN_PGO_PROFDATA', 'TRAIN_PORTS', 'TRAIN_ISO_REF',
                   'TRAIN_PLAN', 'RUST_TEST_THREADS', 'CARGO_TARGET_DIR'):
             env.pop(k, None)
+        if shards is not None:
+            env['TRAIN_SHARDS'] = shards
+        if named:
+            env['TRAIN_TESTS'] = named
         r = subprocess.run(['sh', str(tools / 'verification-train.sh')], env=env, stdin=subprocess.DEVNULL,
                            capture_output=True, text=True, timeout=120)
         td = root / 'train'
@@ -307,6 +319,44 @@ def check_knobs(script):
         expect(status[-1], 'done 0', 'the last status line with a measurement')
 
 
+def check_shards(script):
+    """TRAIN_SHARDS: a binary run as several processes, each with its share of the tests; every
+    test runs exactly once, a failing one is reported as the binary's, and named tests
+    (TRAIN_TESTS, a second pass's) run in one process as before."""
+    tests = ['t%d' % i for i in range(1, 8)]
+    saved = dict(TESTS)
+    TESTS['alpha'] = tests
+    try:
+        for fail in ('', 'verify/alpha::t5'):
+            status, fails, trace, _ = train(script, fail, pool='3', shards='alpha:2 nosuch:3')
+            for build in ('verify', 'verify-checked'):
+                shards = [t['args'] for t in trace if t['what'] == 'start' and t['bin'] == 'alpha' and t['build'] == build]
+                expect(len(shards), 2, f"{build}: alpha's processes")
+                assert all(a[0] == '--exact' for a in shards), shards
+                ran = sorted(x for a in shards for x in a[1:])
+                expect(ran, tests, f'{build}: every test of alpha in exactly one shard')
+                assert all(len(a) > 2 for a in shards), f'{build}: a shard with one test or none: {shards}'
+                others = [t['args'] for t in trace if t['what'] == 'start' and t['bin'] == 'beta' and t['build'] == build]
+                expect(others, [[]], f'{build}: beta, not named in TRAIN_SHARDS, in one process')
+            line = [l for l in status if l.startswith('tests ')][0]
+            expect(line, 'tests 101 Ns alpha::t5' if fail else 'tests 0 Ns', 'the tests stage with a shard failing' if fail else 'the tests stage in shards')
+            expect(fails.get('tests.fails', []), ['alpha::t5'] if fail else [], 'tests.fails')
+        # Named tests: one process, those tests.
+        _, _, trace, _ = train(script, '', pool='3', shards='alpha:2', named='alpha::t2 alpha::t6 beta')
+        shards = [t['args'] for t in trace if t['what'] == 'start' and t['bin'] == 'alpha' and t['build'] == 'verify']
+        expect(shards, [['--exact', 't2', 't6']], "TRAIN_TESTS naming two of alpha's tests: one process")
+        # A binary that cannot list its tests fails; no shard of it passes with nothing run.
+        status, _, trace, _ = train(script, 'verify/alpha::--list', pool='3', shards='alpha:2')
+        expect([l for l in status if l.startswith('tests ')][0], 'tests 101 Ns alpha:list alpha:list', 'the tests stage when alpha lists nothing')
+        expect([t for t in trace if t['what'] == 'start' and t['bin'] == 'alpha' and t['build'] == 'verify'], [], "alpha's runs without a list")
+        # No shards: as before.
+        _, _, trace, _ = train(script, '', pool='3', shards='')
+        expect([t['args'] for t in trace if t['what'] == 'start' and t['bin'] == 'alpha' and t['build'] == 'verify'], [[]], 'TRAIN_SHARDS empty: alpha in one process')
+    finally:
+        TESTS.clear()
+        TESTS.update(saved)
+
+
 def check_refs(script):
     for refs in ('at-once', 'serial', 'no-sources'):
         status, fails, _, at = train(script, '', refs=refs)
@@ -340,6 +390,7 @@ if __name__ == '__main__':
     check(script)
     check_refs(script)
     check_knobs(script)
+    check_shards(script)
     if other:
         same(script, other)
     print('ok' + (f': same runs, status lines and .fails as {other}' if other else ''))
