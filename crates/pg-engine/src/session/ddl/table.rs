@@ -4576,16 +4576,28 @@ impl Ddl<'_, '_> {
     /// Insert rows into a table with no indexes (fresh CTAS / matview storage); `logged`:
     /// into the change stream too (CREATE TABLE AS).
     pub(super) fn write_new_rows(&self, t: &Table, rows: Vec<Row>, logged: bool) -> Result<()> {
-        self.write_rows_as(t, rows, logged, None).map(|_| ())
+        self.put_rows(t, rows, logged, None, true, None)
     }
 
     /// `write_new_rows`, each row with its xmin of `xmins` (CLUSTER's copy keeps the old
     /// rows' headers), else the transaction's.
-    /// (The keys written, in the rows' order.)
-    pub(super) fn write_rows_as(&self, t: &Table, rows: Vec<Row>, logged: bool, xmins: Option<&[u64]>) -> Result<Vec<Vec<u8>>> {
+    /// (The keys written, in the rows' order.) `bulk`: nothing reads the rows before this
+    /// returns, nor the transaction's buffer for them after: they go in through the sink
+    /// (`with_bulk_sink`), under keys never used before (new row ids).
+    pub(super) fn write_rows_as(&self, t: &Table, rows: Vec<Row>, logged: bool, xmins: Option<&[u64]>, bulk: bool) -> Result<Vec<Vec<u8>>> {
+        let mut keys = Vec::with_capacity(rows.len());
+        self.put_rows(t, rows, logged, xmins, bulk, Some(&mut keys))?;
+        Ok(keys)
+    }
+
+    /// `write_rows_as`, the keys written pushed onto `keys` where asked for (CREATE TABLE AS's
+    /// and a materialized view's rows don't: no key copied a row). Their row ids taken at once
+    /// (`nextval_by_one_n`: those logged ahead under one lock).
+    fn put_rows(&self, t: &Table, rows: Vec<Row>, logged: bool, xmins: Option<&[u64]>, bulk: bool, mut keys: Option<&mut Vec<Vec<u8>>>) -> Result<()> {
+        let mut ids = Vec::with_capacity(rows.len());
+        self.ctx.sess.db.nextval_by_one_n(t.oid, rows.len(), || rowid_sequence(t), &mut ids)?;
         let mut written = Vec::with_capacity(rows.len());
-        for r in rows {
-            let id = self.ctx.sess.db.nextval_by_one(t.oid, || rowid_sequence(t))?;
+        for (r, id) in rows.into_iter().zip(ids) {
             written.push((data_key(t, &r, Some(id)), r));
         }
         crate::exec::pgstat::count_insert(self.ctx, t.oid, written.len() as i64);
@@ -4595,18 +4607,29 @@ impl Ddl<'_, '_> {
         let frozen = self.cat.views.get(&t.oid).is_some_and(|v| v.materialized);
         let tids = crate::exec::sizing::loaded(t, &written, frozen, self.ctx);
         let xid = self.ctx.txn.borrow_mut().cur_xid();
-        let mut keys = Vec::with_capacity(written.len());
-        for (i, (k, r)) in written.into_iter().enumerate() {
-            keys.push(k.clone());
-            let xid = xmins.and_then(|x| x.get(i).copied()).unwrap_or(xid);
-            crate::exec::toast::put_row(t, k, &r, xid, tids.get(i).copied(), &mut self.ctx.txn.borrow_mut())?;
-            // (CREATE TABLE AS's rows are logically logged inserts, decoded as any others; a
-            // rewrite's new storage and a materialized view's aren't.)
-            if logged && !frozen {
-                crate::repl::log::insert(t, &r, self.ctx)?;
+        let put = |sink: bool| -> Result<()> {
+            for (i, (k, r)) in written.into_iter().enumerate() {
+                if let Some(keys) = keys.as_deref_mut() {
+                    keys.push(k.clone());
+                }
+                let xid = xmins.and_then(|x| x.get(i).copied()).unwrap_or(xid);
+                let tid = tids.get(i).copied();
+                let mut txn = self.ctx.txn.borrow_mut();
+                if sink {
+                    crate::exec::toast::put_new_row(t, k, &r, xid, tid, &mut txn)?;
+                } else {
+                    crate::exec::toast::put_row(t, k, &r, xid, tid, &mut txn)?;
+                }
+                drop(txn);
+                // (CREATE TABLE AS's rows are logically logged inserts, decoded as any others; a
+                // rewrite's new storage and a materialized view's aren't.)
+                if logged && !frozen {
+                    crate::repl::log::insert(t, &r, self.ctx)?;
+                }
             }
-        }
-        Ok(keys)
+            Ok(())
+        };
+        with_bulk_sink(self.ctx, bulk, put)
     }
 
     // ── ALTER TABLE ──
@@ -10102,7 +10125,6 @@ pub(super) fn type_max(ty: &DataType) -> i64 {
     }
 }
 
-/// The per-table counter behind hidden row ids (keyed by the table's oid).
 /// `f` with the transaction's sink open for its fresh writes when `want` and none is open
 /// already (another load's: not taken over), as a load's (`Txn::open_sink`: sorted runs linked
 /// at commit, not the write buffer, its journal and a compaction over the table's old files);
@@ -10123,6 +10145,7 @@ pub(super) fn with_bulk_sink<T>(ctx: &crate::exec::ExecCtx, want: bool, f: impl 
     r
 }
 
+/// The per-table counter behind hidden row ids (keyed by the table's oid).
 pub(crate) fn rowid_sequence(t: &Table) -> Sequence {
     Sequence {
         oid: t.oid,
