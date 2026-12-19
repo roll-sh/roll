@@ -1929,7 +1929,7 @@ mod tests {
                 rs
             };
             // (Header numbers and the column count two bytes long.)
-            let mut longer = vec![[hdr(i)[0], 0x80 | (5 + i), 0x00].as_slice(), &hdr(i)[2..]].concat();
+            let mut longer = [[hdr(i)[0], 0x80 | (5 + i), 0x00].as_slice(), &hdr(i)[2..]].concat();
             assert!(!back(&with(make(&longer, &[3], &vals(i)))), "xmin tid {tid}");
             if tid {
                 longer = vec![ROW_HEADER_TID, 5 + i, 0x81, 0x00, 2];

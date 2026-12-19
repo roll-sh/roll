@@ -3302,7 +3302,7 @@ impl Block {
     /// of its buffer `cbuf` (`LazyRows::buf_of`). (Never out of line: none of its rows are.)
     pub fn run_rows_col(&self, pos: &mut BlockPos, ts: u64, max: usize, batch: &mut super::batch::RowBatch, cbuf: u32, lazy: &mut super::batch::LazyRows) -> (usize, u64) {
         debug_assert!(self.is_cols());
-        self.run_rows_to::<false, true, Overlay, false>(pos, ts, max, false, batch, &[], None, cbuf, Some(lazy))
+        self.run_rows_to::<false, true, NoOv, false>(pos, ts, max, false, batch, &[], None, cbuf, Some(lazy))
     }
 
     /// `run_rows_col` up to `stop` (another source's head or the range's end, as `run_rows`
@@ -3312,7 +3312,26 @@ impl Block {
     #[allow(clippy::too_many_arguments)]
     pub fn run_rows_col_to(&self, pos: &mut BlockPos, ts: u64, max: usize, batch: &mut super::batch::RowBatch, cbuf: u32, lazy: &mut super::batch::LazyRows, stop: &[u8]) -> (usize, u64) {
         debug_assert!(self.is_cols());
-        self.run_rows_to::<true, true, Overlay, false>(pos, ts, max, false, batch, stop, None, cbuf, Some(lazy))
+        self.run_rows_to::<true, true, NoOv, false>(pos, ts, max, false, batch, stop, None, cbuf, Some(lazy))
+    }
+
+    /// `run_rows_col` taking the other sources' entries ahead (`ov`, a list: the memtable's newer
+    /// versions over the table's blocks) in its loop where they come, as `run_rows` does for a
+    /// row block: the list's rows pushed among the block's (made rows, the block's left unmade,
+    /// `LazyRows::note` a stretch between two of the list's), versions older than a row taken
+    /// passed on both sides, the stop `ov`'s. Called from `Cursor::cols_run_ov`, out of line as
+    /// that is.
+    #[inline(never)]
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn run_rows_col_ov<O: Ov>(&self, pos: &mut BlockPos, ts: u64, max: usize, batch: &mut super::batch::RowBatch, cbuf: u32, lazy: &mut super::batch::LazyRows, ov: &mut O) -> (usize, u64) {
+        debug_assert!(self.is_cols());
+        // (No entry of the list in the block: none stops the run. Its own instance (`O`'s, with no
+        // list), not `run_rows_col`'s: a second caller of that one took it out of `Cursor::
+        // run_into_cols`, where it is inlined (range reads with nothing over the table +0.9%).)
+        match ov.stop().is_none_or(|s| self.last_key().is_some_and(|l| short_cmp(l, s).is_lt())) {
+            true => self.run_rows_to::<false, true, O, false>(pos, ts, max, false, batch, &[], None, cbuf, Some(lazy)),
+            false => self.run_rows_to::<true, true, O, false>(pos, ts, max, false, batch, &[], Some(ov), cbuf, Some(lazy)),
+        }
     }
 
     /// Rows `rows` of a column block (in that order) onto `out`, each one's end pushed onto
@@ -3350,10 +3369,14 @@ impl Block {
         stop: &[u8],
         mut ov: Option<&mut O>,
         cbuf: u32,
-        lazy: Option<&mut super::batch::LazyRows>,
+        mut lazy: Option<&mut super::batch::LazyRows>,
     ) -> (usize, u64) {
         let b = &self.data[..];
         let row0 = pos.i as u32 + 1;
+        // (A column block's rows pushed since the list's rows last went in among them (`ov`): from
+        // block row `seg_row`, the rows of the batch after its first `seg_n0` pushed here. Without a
+        // list, all of them, from `row0`.)
+        let (mut seg_row, mut seg_n0) = (row0, 0usize);
         let (mut p, mut v) = (pos.next as usize, pos.vnext as usize);
         let mut i = pos.i + 1;
         let Some(last) = batch.last_key() else {
@@ -3443,8 +3466,19 @@ impl Block {
                     // (At or past the stop: `ov`'s entries up to the one the run is on.)
                     let took = match ov.as_deref_mut() {
                         Some(o) => {
+                            // (A column block's rows pushed so far noted, before the list's rows
+                            // go in after them: theirs are made rows.)
+                            if COL && n > seg_n0 {
+                                lazy.as_deref_mut().expect("a column block's rows").note(batch, n - seg_n0, seg_row);
+                            }
                             let ever = if ukn == unshared { self.ts } else { b[p + ukn..p + unshared].try_into().unwrap() };
                             let t = o.take(&kb, nk, ever, batch, &mut n, max, &mut rver, &mut stop);
+                            // (The block's next row pushed: this entry's, or the one after a
+                            // passed entry.)
+                            if COL {
+                                seg_n0 = n;
+                                seg_row = i as u32 + matches!(t, Took::Skip) as u32;
+                            }
                             // (The list's next entry past the block: no stop for the rest of it.)
                             if let Some((w, sl, _)) = &stop
                                 && self.last_key().is_some_and(|l| short_cmp(l, &w[..*sl]).is_lt())
@@ -3507,8 +3541,8 @@ impl Block {
             n += 1;
             i += 1;
         }
-        if COL && n > 0 {
-            lazy.expect("a column block's rows").note(batch, n, row0);
+        if COL && n > seg_n0 {
+            lazy.expect("a column block's rows").note(batch, n - seg_n0, seg_row);
         }
         if i > pos.i + 1 {
             // (On the entry stopped at: its key from the last one taken or passed, and its
@@ -3625,6 +3659,22 @@ impl Ov for Overlay {
     #[inline(always)]
     fn take(&mut self, kb: &[u8; ZK], nk: usize, ever: [u8; 8], batch: &mut super::batch::RowBatch, n: &mut usize, max: usize, rver: &mut [u8; 8], stop: &mut Option<([u8; ZK], usize, usize)>) -> Took {
         Overlay::take(self, kb, nk, ever, batch, n, max, rver, stop)
+    }
+}
+
+/// No list (`Ov` of none): the type of a column block's runs that take no other source's entries
+/// (`Block::run_rows_col`, `run_rows_col_to`). It has no value, so their `ov` is always None and
+/// the code that takes a list's entries isn't in them: they stay as they were before a column
+/// run could take a list (`run_rows_col_ov`).
+pub(crate) enum NoOv {}
+
+impl Ov for NoOv {
+    fn stop_w(&self) -> Option<(&[u8; ZK], usize)> {
+        match *self {}
+    }
+
+    fn take(&mut self, _: &[u8; ZK], _: usize, _: [u8; 8], _: &mut super::batch::RowBatch, _: &mut usize, _: usize, _: &mut [u8; 8], _: &mut Option<([u8; ZK], usize, usize)>) -> Took {
+        match *self {}
     }
 }
 
