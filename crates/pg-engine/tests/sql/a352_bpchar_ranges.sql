@@ -96,6 +96,13 @@ CREATE TEMP TABLE a352r_s AS SELECT indexrelname, idx_scan, idx_tup_read FROM pg
 SELECT id FROM a352r_t WHERE c BETWEEN 'ab' AND 'ab!' ORDER BY id;
 SELECT pg_stat_force_next_flush();
 SELECT i.indexrelname, i.idx_scan - s.idx_scan AS scans, i.idx_tup_read - s.idx_tup_read AS reads FROM pg_stat_user_indexes i JOIN a352r_s s USING (indexrelname) ORDER BY 1;
+-- And an expression index's: its end read from the index whose first key is the expression (match_index_to_operand),
+-- once, the upper bound inside the histogram.
+SELECT pg_stat_force_next_flush();
+CREATE TEMP TABLE a352r_s2 AS SELECT indexrelname, idx_scan, idx_tup_read FROM pg_stat_user_indexes WHERE relname = 'a352r_e';
+SELECT id FROM a352r_e WHERE t::char(8) BETWEEN 'e10' AND 'e11' ORDER BY id;
+SELECT pg_stat_force_next_flush();
+SELECT i.indexrelname, i.idx_scan - s.idx_scan AS scans, i.idx_tup_read - s.idx_tup_read AS reads FROM pg_stat_user_indexes i JOIN a352r_s2 s USING (indexrelname) ORDER BY 1;
 RESET enable_seqscan;
 RESET enable_bitmapscan;
 RESET max_parallel_workers_per_gather;

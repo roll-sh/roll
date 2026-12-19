@@ -2337,8 +2337,22 @@ impl<'c, 'a> Planner<'c, 'a> {
     /// get_actual_variable_range for the clause `clause` (`costs::Est::endpoint`): read once a
     /// clause, as PostgreSQL's selectivity of a clause is.
     fn endpoint(&self, v: &VarRef, min: bool, clause: &str) -> Option<Value> {
-        if v.expr.is_some() {
-            return None;
+        // (Counted, and the dead entries passed marked, only for a planning 18.6 does too:
+        // not a re-derivation's, nor a PREPARE's or a Parse's, `estimates_deferred`.)
+        let count = || !self.rederived && !self.ctx.estimates_deferred();
+        // An index expression: read from the index whose first key it is, as
+        // get_actual_variable_range matches it (match_index_to_operand, its column 0).
+        if let Some((ix, icol, ty)) = &v.expr {
+            if *icol != 0 || !self.cat.index(*ix).is_some_and(|i| index_readable(self.ctx, i)) {
+                return None;
+            }
+            let key = (*ix, usize::MAX, min, Box::<str>::from(clause));
+            if let Some(r) = self.ends.borrow().get(&key) {
+                return r.clone();
+            }
+            let r = crate::exec::scan::index_end(&v.table, *ix, ty, min, count(), self.ctx).ok().flatten();
+            self.ends.borrow_mut().insert(key, r.clone());
+            return r;
         }
         let key = (v.table.oid, v.col, min, Box::<str>::from(clause));
         if let Some(r) = self.ends.borrow().get(&key) {
@@ -2368,10 +2382,7 @@ impl<'c, 'a> Planner<'c, 'a> {
         // (A re-derivation's, of a key its planning's relation didn't read (a clause the scan
         // took later, as a join's parameter): counted and marked by nothing, `column_end`.)
         let r = if indexed {
-            // (Counted, and the dead entries passed marked, only for a planning 18.6 does too:
-            // not a re-derivation's, nor a PREPARE's or a Parse's, `estimates_deferred`.)
-            let count = !self.rederived && !self.ctx.estimates_deferred();
-            crate::exec::scan::column_end(t, v.col, min, count, self.ctx).ok().flatten()
+            crate::exec::scan::column_end(t, v.col, min, count(), self.ctx).ok().flatten()
         } else {
             None
         };

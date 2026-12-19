@@ -1872,26 +1872,10 @@ pub fn column_end(t: &Table, col: usize, min: bool, count: bool, ctx: &ExecCtx) 
 /// is read here). None (outer) when no index serves.
 /// `count`: pg_stat counts the probe (not for a planner re-deriving a plan's estimates).
 fn column_end_by_index(t: &Table, col: usize, min: bool, count: bool, ctx: &ExecCtx) -> Result<Option<Option<Value>>> {
-    use crate::types::DataType as T;
     let Some(c) = t.columns.get(col) else {
         return Ok(None);
     };
-    if !matches!(
-        c.ty,
-        T::Int2
-            | T::Int4
-            | T::Int8
-            | T::Oid
-            | T::Float4
-            | T::Float8
-            | T::Numeric(_)
-            | T::Date
-            | T::Timestamp(_)
-            | T::Timestamptz(_)
-            | T::Text
-            | T::Varchar(_)
-            | T::Bpchar(_)
-    ) {
+    if !end_type(&c.ty) {
         return Ok(None);
     }
     let cat = ctx.catalog();
@@ -1913,6 +1897,70 @@ fn column_end_by_index(t: &Table, col: usize, min: bool, count: bool, ctx: &Exec
     else {
         return Ok(None);
     };
+    end_of_index(t, &ix, EndOf::Column(col), min, count, ctx)
+}
+
+/// A type whose end an index's first entries give (`column_end_by_index`, `index_end`).
+fn end_type(ty: &crate::types::DataType) -> bool {
+    use crate::types::DataType as T;
+    matches!(
+        ty,
+        T::Int2
+            | T::Int4
+            | T::Int8
+            | T::Oid
+            | T::Float4
+            | T::Float8
+            | T::Numeric(_)
+            | T::Date
+            | T::Timestamp(_)
+            | T::Timestamptz(_)
+            | T::Text
+            | T::Varchar(_)
+            | T::Bpchar(_)
+    )
+}
+
+/// The end of an index expression (`VarRef::expr`): the first key column of index `ix`, read
+/// from the key of the entry at the end asked for, as get_actual_variable_range reads an index
+/// whose first key is the expression. None: not such an index, no entry, or a key that doesn't
+/// decode (a collation's sort key).
+pub fn index_end(t: &Table, ix: u32, ty: &crate::types::DataType, min: bool, count: bool, ctx: &ExecCtx) -> Result<Option<Value>> {
+    if !end_type(ty) {
+        return Ok(None);
+    }
+    let cat = ctx.catalog();
+    let Some(ix) = cat
+        .table_indexes(t)
+        .iter()
+        .find(|i| {
+            i.oid == ix
+                && i.valid
+                && i.method == "btree"
+                && i.predicate.is_none()
+                && reads_entries(i)
+                && i.columns.first().is_some_and(|c| matches!(c.key, crate::catalog::IndexKey::Expr(_)) && !matches!(c.opclass, 4217..=4219))
+        })
+        .cloned()
+    else {
+        return Ok(None);
+    };
+    let desc = ix.columns[0].desc;
+    Ok(end_of_index(t, &ix, EndOf::Entry(ty.clone(), desc), min, count, ctx)?.flatten())
+}
+
+/// What a planner's end read takes from the entry it stops at (`end_of_index`).
+enum EndOf {
+    /// A column of the table: from the row the entry points at.
+    Column(usize),
+    /// The index's first key column (an expression's value, its type and order): from the
+    /// entry's key.
+    Entry(crate::types::DataType, bool),
+}
+
+/// get_actual_variable_range's read of index `ix`'s end (`min`: its least) for `of`, counted in
+/// pg_stat where `count`. None: answered by every row instead (`column_end`).
+fn end_of_index(t: &Table, ix: &crate::catalog::Index, of: EndOf, min: bool, count: bool, ctx: &ExecCtx) -> Result<Option<Option<Value>>> {
     let first = &ix.columns[0];
     // A NULL's first byte in the entry key (`encode_index_value`); no other value's is.
     let null_byte = if first.nulls_first { 0x00 } else { 0xFF };
@@ -1920,7 +1968,15 @@ fn column_end_by_index(t: &Table, col: usize, min: bool, count: bool, ctx: &Exec
     let end = prefix_end(&prefix);
     let snap = ctx.snapshot();
     // The column's value in the row an entry points at (None: no row, or a NULL).
-    let value = |dkey: &[u8]| -> Result<Option<Value>> {
+    // (An expression's: its entry key's first column, past the table and index ids.)
+    let value = |k: &[u8], dkey: &[u8]| -> Result<Option<Value>> {
+        let col = match &of {
+            EndOf::Column(col) => *col,
+            EndOf::Entry(ty, desc) => {
+                let mut pos = 8;
+                return Ok(crate::storage::keys::decode_index_value(k, &mut pos, ty, *desc).filter(|v| !v.is_null()));
+            }
+        };
         let txn = ctx.txn.borrow();
         let row = match snap.as_deref() {
             Some(s) => txn.get_snap(dkey, s)?,
@@ -1998,9 +2054,9 @@ fn column_end_by_index(t: &Table, col: usize, min: bool, count: bool, ctx: &Exec
             None => ctx.txn.borrow().end_now(&from, &to, rev),
         };
         match found {
-            Some(Some((_, dkey))) => {
+            Some(Some((k, dkey))) => {
                 counted(&dkey);
-                return Ok(value(&dkey)?.map(Some));
+                return Ok(value(&k, &dkey)?.map(Some));
             }
             Some(None) => {
                 none();
@@ -2020,17 +2076,17 @@ fn column_end_by_index(t: &Table, col: usize, min: bool, count: bool, ctx: &Exec
         for e in entries {
             let (k, dkey) = e?;
             if k.get(prefix.len()) != Some(&null_byte) {
-                found = Some(dkey);
+                found = Some((k, dkey));
                 break;
             }
         }
         found
     };
     match dkey {
-        Some(dkey) => {
+        Some((k, dkey)) => {
             counted(&dkey);
             // (None: not the entry's row as expected, every row is read instead.)
-            Ok(value(&dkey)?.map(Some))
+            Ok(value(&k, &dkey)?.map(Some))
         }
         None => {
             none();
