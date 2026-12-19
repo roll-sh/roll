@@ -360,6 +360,9 @@ fn read(arms: &[Arc<Plan>], norms: &[Option<KeyNorm>], same: bool, mut sorts: So
                     groups = Default::default();
                     if same {
                         super::nodes::UNIONS_SORTED_WHOLE.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                        // (No row was numbered: the loop below, which makes rows again from
+                        // their groups', has nothing to do. Agent 361's review.)
+                        debug_assert!(numbers.iter().all(Vec::is_empty));
                         // (One Sort, `union`: each group's first row, once.)
                         for first in std::mem::take(&mut firsts) {
                             sorts.put(0, first, ctx)?;
