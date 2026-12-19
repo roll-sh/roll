@@ -31,7 +31,8 @@ export function dueText(m: Pick<Milestone, "due_on" | "state">, today: string): 
   return { text: `Due by ${shown}`, late: false };
 }
 
-const todayUtc = () => new Date().toISOString().slice(0, 10);
+/** Today where the viewer is, `YYYY-MM-DD` (a milestone due today isn't past due west of UTC). */
+const todayHere = () => new Date().toLocaleDateString("en-CA");
 
 function Progress({ m }: { m: Milestone }) {
   const p = progress(m);
@@ -65,7 +66,7 @@ export function MilestonesList({ repo, closed, writer }: { repo: string; closed:
     );
   }, [repo, closed]);
   useEffect(load, [load]);
-  const today = todayUtc();
+  const today = todayHere();
   const tab = (on: boolean) => `inline-flex items-center gap-1.5 text-[13px] ${on ? "font-medium text-fg" : "text-muted hover:text-fg"}`;
   return (
     <div className="mx-auto max-w-4xl space-y-5">
@@ -282,7 +283,7 @@ export function MilestoneView({ repo, number, writer, editing, onEdit }: { repo:
       </div>
     );
   }
-  const due = dueText(m, todayUtc());
+  const due = dueText(m, todayHere());
   const rows = [
     ...(items?.work ?? []).map((w) => ({ key: w.id, open: w.state !== "done" && w.state !== "closed", kind: "work" as const, w })),
     ...(items?.changes ?? []).map((c) => ({ key: c.id, open: c.state !== "landed" && c.state !== "closed", kind: "change" as const, c })),

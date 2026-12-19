@@ -652,7 +652,7 @@ POST /v1/code/changes/{id}/revert → 201 Change    a landed pull request undone
       it merges 3-way onto what landed since (kept, or a conflict); a revert reverts too. Not landed: it's reviewed and
       landed like any other. Writers, people (403 `person_revert` for a bot or an agent's token); 409 for one that
       hasn't landed, `nothing_to_revert`, `revert_too_long` (more than 250 commits), `revert_unknown` (landed before
-      roll kept where it landed, rebased onto a moved branch)
+      roll kept where it landed, rebased onto a moved branch; or squashed or rebased on its host)
 POST /v1/code/changes/{id}/reopen → Change     writers, people (403 `person_reopen` for a bot or an agent's token); a closed change
      open again at its head, checked in the write that opens it (409 when it isn't closed, landed included; a host's pull
      request, which reopens on the host; its branch gone, or moved on since it closed; another change open for its
@@ -1061,9 +1061,9 @@ POST  /v1/code/repos/{owner}/{repo}/attachments?name= <the picture's bytes> → 
       for a bot's turn token outside the repo its turn works in, 404 for a repo they don't read). PNG, JPEG, GIF or WebP,
       told by its bytes (415 `not_an_image` for anything else, SVG too); 413 `image_too_large` past 10 MiB,
       `attachments_quota` past 300 pictures or 200 MiB a day (a person's, or a bot's own; someone who doesn't write the
-      repo: 20 pictures or 20 MiB a day there), `repo_attachments_full` past 2 GiB a repo of pictures something links. A
-      picture nothing in the repo links (a comment, a review, a description, release notes) a day after it went up is
-      deleted. `url` is absolute (this API's public address)
+      repo: 20 pictures or 20 MiB a day there), `repo_attachments_full` past 2 GiB a repo of pictures something links,
+      or past 256 MiB of pictures from people who don't write it, together. A picture nothing in the repo links (a
+      comment, a review, a description, release notes, a milestone) a week after it went up is deleted. `url` is absolute (this API's public address)
 GET   /v1/code/repos/{owner}/{repo}/attachments/{id} → the picture    for whoever reads the repo (404 otherwise): its own
       type, `X-Content-Type-Options: nosniff`, `Content-Security-Policy: default-src 'none'; sandbox`, cached privately
       for a year (never rewritten; ETag is its SHA-256, 304 for `If-None-Match`). A renamed or moved repo's answer 301
