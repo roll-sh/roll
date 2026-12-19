@@ -5479,39 +5479,28 @@ fn oauth_callback(rt: &Runtime, label: &str, req: &Request) -> Response {
 }
 
 /// A trusted preview's redirect to a provider's authorize URL naming the project's callback: its
-/// `state` swapped for roll's signed wrapper ([`crate::oauth::wrap_location`]). Nothing else in
+/// `state` swapped for roll's signed wrapper ([`crate::oauth::wrap_redirect`]). Nothing else in
 /// the answer changes, and any other answer, or a fork's, passes as it came.
 fn oauth_wrap(rt: &Runtime, preview: &str, service: &str, resp: &mut Response) {
-    if !resp.status().is_redirection() || service.split_once('@').is_some_and(|(_, tag)| crate::on_a_copy(tag)) {
+    if !resp.status().is_redirection() {
         return;
     }
     let Some(location) = resp.headers().get(header::LOCATION).and_then(|l| l.to_str().ok()) else { return };
-    let Ok(row) = rt.store.row(preview) else { return };
-    if !row.trusted || row.desired == crate::Desired::Deleted {
-        return;
-    }
-    let settings = rt.store.settings(&row.project_id).unwrap_or_default();
-    let app_path = |host: &str| crate::oauth::app_path(&settings.oauth_callback_paths, settings.oauth_callback_path.as_deref(), host);
-    if let Some(to) = crate::oauth::wrap_location(&rt.store, &rt.cfg.domain, preview, &row.project_id, service, app_path, location).ok().and_then(|to| HeaderValue::from_str(&to).ok()) {
+    if let Some(to) = crate::oauth::wrap_redirect(&rt.store, &rt.cfg.domain, preview, service, location).and_then(|to| HeaderValue::from_str(&to).ok()) {
         resp.headers_mut().insert(header::LOCATION, to);
     }
 }
 
 /// A sign-in a trusted preview's page starts in the browser (a single-page app's authorize URL):
 /// a 302 to the authorize URL in `?to=`, its `state` wrapped as [`oauth_wrap`] wraps a service's
-/// redirect ([`crate::oauth::start`]), or a plain 400 saying why, never a `Location`. The caller
-/// is through the preview's gate already.
+/// redirect ([`crate::oauth::start_for`]), or a plain 400 saying why, never a `Location`. The
+/// caller is through the preview's gate already.
 fn oauth_start(rt: &Runtime, preview: &str, service: &str, req: &Request) -> Response {
     let answer = (|| {
         if !matches!(req.method(), &axum::http::Method::GET | &axum::http::Method::HEAD) {
             return Err("Send the browser here with a GET.".to_string());
         }
-        let row = rt.store.row(preview).map_err(|_| "This preview is gone.".to_string())?;
-        if !row.trusted || service.split_once('@').is_some_and(|(_, tag)| crate::on_a_copy(tag)) {
-            return Err("This preview runs code from a fork, which never takes a sign-in through the project's callback.".into());
-        }
-        let settings = rt.store.settings(&row.project_id).unwrap_or_default();
-        let to = crate::oauth::start(&rt.store, &rt.cfg.domain, preview, &row.project_id, service, &settings, rt.cfg.scheme == "http", req.uri().query())?;
+        let to = crate::oauth::start_for(&rt.store, &rt.cfg.domain, rt.cfg.scheme == "http", preview, service, req.uri().query())?;
         HeaderValue::from_str(&to).map_err(|_| "to can't be sent on as a URL.".to_string())
     })();
     let mut r = match answer {

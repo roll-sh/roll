@@ -79,6 +79,57 @@ impl Mark<'_> {
 /// The source of private data read from roll's own products (anything that isn't an upstream).
 pub const ROLL: &str = "roll";
 
+/// The source of private data a roll apps tool read about one service (its logs, errors, traces,
+/// deploys: any apps route under `/v1/apps/services/{service}`), named as the call named it. A
+/// service's own deploy ([`OWN_DEPLOY_FIELDS`]) isn't data going out when every source is that
+/// service (docs/mcp.md, "Flow guard", "A service's own deploy").
+pub fn service_source(service: &str) -> String {
+    format!("apps:{service}")
+}
+
+/// The body fields a service's own deploy may carry (docs/mcp.md, "Flow guard", "A service's own
+/// deploy"): none the agent writes words or code into. A `revision`, an `image` or a `message`
+/// makes it an ordinary deploy, which the guard weighs as before.
+pub const OWN_DEPLOY_FIELDS: [&str; 3] = ["no_traffic", "no_cache", "closed"];
+
+/// A routine's standing approval on a bot turn's grant (docs/code/bots.md §5.12): its person's
+/// yes, given in advance, to the service's own deploy (`own_deploy`) to one environment that
+/// isn't protected. Not a rule: it answers only a plain `write` ask about exactly that (the
+/// turn's rules', or the flow guard's hold on acting after outside text), and only while the
+/// deploy is the service's own. Never data going out, an override, what the policy asks
+/// (`agents_ask`, an approval rule, `flow_guard: refuse`) or a change in another space. Set only
+/// in process (`Store::set_standing`).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Standing {
+    pub id: String,
+    /// What it says yes to: `deploy` (the service's own deploy, a `write`), the only one.
+    #[serde(default = "standing_deploy")]
+    pub action: String,
+    pub service: String,
+    pub environment: String,
+    /// Who gave it (roll code's owner id): named as the approver of what it lets through.
+    pub by: String,
+}
+
+fn standing_deploy() -> String {
+    STANDING_DEPLOY.to_string()
+}
+
+/// [`Standing::action`]'s one value: the service's own deploy.
+pub const STANDING_DEPLOY: &str = "deploy";
+
+/// How long an unattended agent's ask waits for its person (docs/permissions.md, "Parked asks"):
+/// a day, so a nightly routine's ask is answered the next working day, and never past the
+/// routine's next nightly run, which asks again with what it reads then. An approval rule's own
+/// shorter wait still wins: an admin who said a production ask lapses in 5 minutes meant it.
+pub const PARKED_WAIT_MS: i64 = 24 * 3_600_000;
+
+/// How long a parked ask, once approved, stays usable (docs/permissions.md, "Parked asks"): the
+/// carry-on turn that makes the call is queued in the write that answers the card and starts in
+/// seconds, so an hour covers a home briefly offline or a plan's turn ahead of it; past that, the
+/// yes is stale and the call asks again.
+pub const PARKED_RUN_MS: i64 = 3_600_000;
+
 /// The most sources a private mark names. Past them every upstream call counts as data going out
 /// ([`Sources::over`]): a token that read from that many places isn't one whose data a read of one
 /// upstream can be shown to stay with, and the column stays small.

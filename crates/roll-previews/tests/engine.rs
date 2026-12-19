@@ -1452,6 +1452,36 @@ async fn only_a_trusted_previews_services_get_the_projects_oauth_callback() {
     assert_eq!(given().await, None, "a fork's preview never gets it");
 }
 
+/// The same on roll apps (docs/previews.md, "OAuth callbacks"): a trusted preview's `pv-`
+/// environment gets `ROLL_OAUTH_REDIRECT_URI` with its other variables, and apps' proxy has its
+/// redirects wrapped and its page's sign-ins started (`Engine::oauth_wrap`, `oauth_start`) as
+/// previews' own proxy has them; a change that turns out a fork's loses all three.
+#[tokio::test]
+async fn a_roll_apps_preview_gets_the_projects_oauth_callback_while_trusted() {
+    let e = env(json!({ "enabled": true, "access": "public", "egress_forks": "open" }));
+    *e.apps.catalog.lock() = Some(vec![roll_previews::ports::CatalogService { name: "web".into(), repo: Some("acme/web".into()), root: String::new(), memory_mb: 512 }]);
+    e.code.open(change("chg_ao", 1));
+    e.engine.pass().await.unwrap();
+    let p = e.engine.store.row_by_change("chg_ao").unwrap().unwrap();
+    let web = (p.id.clone(), "web".to_string());
+    let given = || e.apps.vars.lock()[&web].iter().find(|(n, _)| n == "ROLL_OAUTH_REDIRECT_URI").map(|(_, v)| v.clone());
+    let uri = e.engine.oauth_redirect_uri(&p.project_id);
+    assert_eq!(given(), Some(uri.clone()), "a trusted preview's environment");
+    let authorize = format!("https://accounts.google.com/o/oauth2/v2/auth?client_id=c&redirect_uri={}&state=app-1", roll_previews::oauth::encode(&uri));
+    let wrapped = e.engine.oauth_wrap(&p.id, "web", &authorize).expect("its redirect is wrapped");
+    assert!(wrapped.contains("&state=roll1.") && !wrapped.contains("app-1"), "{wrapped}");
+    let started = e.engine.oauth_start(&p.id, "web", Some(&format!("to={}", roll_previews::oauth::encode(&authorize)))).unwrap();
+    assert!(started.contains("&state=roll1."), "{started}");
+    e.code.edit("chg_ao", |c| {
+        c.trusted = false;
+        c.approved = true;
+    });
+    e.engine.pass().await.unwrap();
+    assert_eq!(given(), None, "a fork's preview never gets it");
+    assert_eq!(e.engine.oauth_wrap(&p.id, "web", &authorize), None, "nor has a redirect wrapped");
+    assert!(e.engine.oauth_start(&p.id, "web", Some(&format!("to={}", roll_previews::oauth::encode(&authorize)))).unwrap_err().contains("fork"));
+}
+
 /// A look at a data branch from the sheet (Neon's Tables): a ready Postgres branch's tables and a
 /// table's rows, through the product as the branch's own role; a kind with no way to show it yet
 /// is a 409, and a data branch the preview doesn't have a 404.

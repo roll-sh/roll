@@ -2157,6 +2157,51 @@ pub(crate) async fn proxy(apps: Arc<Apps>, service: &str, env: &str, deployment:
         let line = crate::integrations::RequestLine { at: code_sql::now_ms(), service: service.to_string(), method, path: raw_path, status: r.status().as_u16(), ms: began.elapsed().as_millis() as u64, id };
         apps.request_log.keep(&hosts.preview_key(env), &visit, line);
     }
+    // The app's redirect to a provider's authorize URL naming the project's OAuth callback, on a
+    // trusted preview's own host: its `state` wrapped by roll previews, which hands the answer
+    // back here (docs/previews.md, "OAuth callbacks"). Only `Location` changes, and only when
+    // roll previews wraps it; roll's own answers, a deployment's URL and any other environment's
+    // pass as they came.
+    if env.starts_with("pv-")
+        && deployment.is_none()
+        && !rolls
+        && r.status().is_redirection()
+        && let Some(location) = r.headers().get(header::LOCATION).and_then(|v| v.to_str().ok()).map(str::to_string)
+        && let Some(previews) = apps.feedback_notes()
+        && let Some(to) = previews.oauth_wrap(service, env, &location).await.and_then(|to| HeaderValue::from_str(&to).ok())
+    {
+        r.headers_mut().insert(header::LOCATION, to);
+    }
+    r
+}
+
+/// Where a preview's page sends the browser with an authorize URL it built
+/// (`/_roll/oauth/start?to=…`), on a `pv-` environment's own host, as on roll previews' own hosts
+/// (roll previews' `oauth::START_PATH`).
+pub const OAUTH_START: &str = "/_roll/oauth/start";
+
+/// [`OAUTH_START`]'s answer, for a visitor the environment's gate let in: a 302 to the authorize
+/// URL roll previews wrapped, or a plain 400 saying why, never a `Location`. Kept out of caches
+/// and of the next page's `Referer` (the app's `state` is in the URL).
+/// `reads`: a GET or HEAD; `query`: the request's.
+async fn oauth_start(apps: &Arc<Apps>, service: &str, env: &str, deployment: Option<&str>, reads: bool, query: Option<&str>) -> Response {
+    let answer = match (reads, deployment, apps.feedback_notes()) {
+        (false, ..) => Err("Send the browser here with a GET.".to_string()),
+        // The provider's answer comes back to the environment's own host, not this deployment's.
+        (true, Some(_), _) => Err("Start the sign-in on the preview's own address, not a deployment's.".to_string()),
+        (true, None, None) => Err("roll previews doesn't start sign-ins here.".to_string()),
+        (true, None, Some(previews)) => previews.oauth_start(service, env, query).await,
+    };
+    let mut r = match answer.and_then(|to| HeaderValue::from_str(&to).map_err(|_| "to can't be sent on as a URL.".to_string())) {
+        Ok(to) => {
+            let mut r = StatusCode::FOUND.into_response();
+            r.headers_mut().insert(header::LOCATION, to);
+            r
+        }
+        Err(why) => page(StatusCode::BAD_REQUEST, "This sign-in can't start", &escape(&why)),
+    };
+    r.headers_mut().insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    r.headers_mut().insert(header::REFERRER_POLICY, HeaderValue::from_static("no-referrer"));
     r
 }
 
@@ -2327,6 +2372,13 @@ async fn proxy_inner(apps: Arc<Apps>, service: &str, env: &str, deployment: Opti
         };
     }
     *passed = true;
+    // A sign-in a preview's page starts in the browser: roll previews' to answer, never the
+    // app's, and only past the gate above (its sign-in, link, share or password), so a stranger
+    // can't have an authorize URL wrapped for a private preview.
+    if env.starts_with("pv-") && req.uri().path() == OAUTH_START {
+        let (reads, query) = (matches!(*req.method(), axum::http::Method::GET | axum::http::Method::HEAD), req.uri().query().map(str::to_string));
+        return by("oauth_start", oauth_start(&apps, service, env, deployment, reads, query.as_deref()).await);
+    }
     // Its own redirects (Vercel's project redirects, any kind of service), before anything wakes:
     // a GET or HEAD, or any method for a 307 or 308 (which keep it).
     let reads = matches!(*req.method(), axum::http::Method::GET | axum::http::Method::HEAD);

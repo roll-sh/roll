@@ -1,7 +1,8 @@
 //! The machines backend: sandboxes are machines on roll's own fleet (the `machines` service,
 //! `https://machines.roll.sh/v1/machines`), the hosted product. A machine runs the agent sandbox
-//! image (`deploy/agent/Dockerfile`, pinned by digest: `ROLL_MACHINES_IMAGE`) with its home disk on
-//! `/home/roll`, so it boots straight into `roll agent up`. Its size's tier says what it runs as:
+//! image (`deploy/agent/Dockerfile`, pinned by digest) with its home disk on `/home/roll`, so it
+//! boots straight into `roll agent up`. The image is the one roll's deploy published last
+//! ([`PIN_KEY`] in the fleet's releases, read again every minute), else `ROLL_MACHINES_IMAGE`. Its size's tier says what it runs as:
 //! `shared` (gVisor) or `vm` (a microVM with its own kernel, where Docker runs natively).
 //!
 //! - The machine's `env` carries the machine token and the owner's provider env (write-only: the
@@ -28,6 +29,7 @@ use super::{BackendError, BackendImage, BackendState, EnvChange, HourlyCost, Pla
 use async_trait::async_trait;
 use reqwest::{Method, StatusCode};
 use serde_json::{Value, json};
+use std::sync::RwLock;
 use std::time::Duration;
 
 /// Bodies read from the service at most: one machine, or the list of them.
@@ -43,8 +45,13 @@ pub struct MachinesConfig {
     pub api_key: String,
     /// `ROLL_MACHINES_URL` (`https://machines.roll.sh`; tests point it at a mock).
     pub url: String,
-    /// `ROLL_MACHINES_IMAGE`: the agent sandbox image, `registry/repo@sha256:<64 hex>`.
+    /// `ROLL_MACHINES_IMAGE`: the agent sandbox image, `registry/repo@sha256:<64 hex>`, until
+    /// roll's deploy publishes a newer one ([`MachinesConfig::image_from`]).
     pub image: String,
+    /// Where roll's deploy publishes the current image ([`PIN_KEY`] there): `s3://<bucket>[/<prefix>]`
+    /// or a directory (`ROLL_MACHINES_IMAGE_FROM`, else the fleet's releases, `ROLL_SWAP_SOURCE`).
+    /// `None`: `image` alone.
+    pub image_from: Option<String>,
     pub timeout: Duration,
 }
 
@@ -53,13 +60,13 @@ impl MachinesConfig {
     /// same bytes, whatever a tag points at later.
     pub fn new(api_key: String, image: String) -> anyhow::Result<MachinesConfig> {
         check_image(&image)?;
-        Ok(MachinesConfig { api_key, url: "https://machines.roll.sh".into(), image, timeout: Duration::from_secs(30) })
+        Ok(MachinesConfig { api_key, url: "https://machines.roll.sh".into(), image, image_from: None, timeout: Duration::from_secs(30) })
     }
 }
 
 impl std::fmt::Debug for MachinesConfig {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("MachinesConfig").field("url", &self.url).field("image", &self.image).finish_non_exhaustive()
+        f.debug_struct("MachinesConfig").field("url", &self.url).field("image", &self.image).field("image_from", &self.image_from).finish_non_exhaustive()
     }
 }
 
@@ -74,6 +81,47 @@ pub fn check_image(image: &str) -> anyhow::Result<()> {
     Ok(())
 }
 
+/// The object `.github/workflows/agent-image.yml` writes after it pushed the image:
+/// `{"image": "<registry/repo>@sha256:<64 hex>", "commit": …, "inputs": …}`. Only roll's deploy
+/// role writes under `releases/` (the data bucket's policy denies the nodes).
+pub const PIN_KEY: &str = "releases/agent-image.json";
+
+/// The image sandboxes boot, from what's published at [`PIN_KEY`] (`None`: nothing is) and
+/// `configured` (`ROLL_MACHINES_IMAGE`): the published one, else the configured one. A published
+/// image must be pinned by digest and in the configured image's repository (a pin moves the
+/// digest; another registry is a stack change). `Err`: what's published is unusable, and the
+/// caller keeps the image it has.
+pub fn pinned_image(configured: &str, published: Option<&[u8]>) -> Result<String, String> {
+    let Some(bytes) = published else { return Ok(configured.to_string()) };
+    let pin: Value = serde_json::from_slice(bytes).map_err(|e| format!("{PIN_KEY} isn't JSON: {e}"))?;
+    let image = pin["image"].as_str().ok_or_else(|| format!("{PIN_KEY} names no image"))?;
+    check_image(image).map_err(|e| format!("{PIN_KEY}: {e}"))?;
+    let repo = |i: &str| i.split_once("@sha256:").map(|(r, _)| r.to_string());
+    if repo(image) != repo(configured) {
+        return Err(format!("{PIN_KEY} names {image}, outside ROLL_MACHINES_IMAGE's repository"));
+    }
+    Ok(image.to_string())
+}
+
+/// The releases source `spec` (`s3://<bucket>[/<prefix>]`, or a directory), as rolld's supervisor
+/// reads it.
+fn releases(spec: &str) -> anyhow::Result<pg_storage::Objects> {
+    let config = match spec.strip_prefix("s3://") {
+        Some(rest) => {
+            let (bucket, prefix) = rest.split_once('/').unwrap_or((rest, ""));
+            let prefix = prefix.trim_matches('/');
+            pg_storage::StorageConfig::S3 {
+                bucket: bucket.to_string(),
+                region: std::env::var("AWS_REGION").ok().filter(|r| !r.is_empty()),
+                endpoint: None,
+                prefix: (!prefix.is_empty()).then(|| prefix.to_string()),
+            }
+        }
+        None => pg_storage::StorageConfig::Local(spec.into()),
+    };
+    pg_storage::Objects::new(&config)
+}
+
 /// An hour of `size` at roll billing's list prices: running (compute and disk) and asleep or
 /// stopped (the disk alone), each rounded once from the month.
 pub fn list_price(size: &Size) -> HourlyCost {
@@ -85,6 +133,11 @@ pub fn list_price(size: &Size) -> HourlyCost {
 pub struct Machines {
     config: MachinesConfig,
     http: reqwest::Client,
+    /// What new machines boot and updates move to ([`pinned_image`]), read again by
+    /// [`SandboxBackend::refresh_image`].
+    image: RwLock<String>,
+    /// [`MachinesConfig::image_from`], opened.
+    published: Option<pg_storage::Objects>,
 }
 
 /// What a call answered: the status, the JSON body (`Null` when empty or not JSON) and
@@ -188,7 +241,12 @@ fn going(machine: &Value) -> bool {
 impl Machines {
     pub fn new(config: MachinesConfig) -> anyhow::Result<Machines> {
         let http = reqwest::Client::builder().connect_timeout(Duration::from_secs(10)).redirect(reqwest::redirect::Policy::none()).build()?;
-        Ok(Machines { config, http })
+        let published = config.image_from.as_deref().map(releases).transpose()?;
+        Ok(Machines { image: RwLock::new(config.image.clone()), config, http, published })
+    }
+
+    fn current(&self) -> String {
+        self.image.read().unwrap_or_else(|e| e.into_inner()).clone()
     }
 
     async fn call(&self, method: Method, path: &str, query: &[(&str, &str)], body: Option<&Value>, cap: usize) -> Result<Answer, BackendError> {
@@ -292,7 +350,7 @@ impl SandboxBackend for Machines {
         roll_billing::machines::check_account(account).map_err(|e| BackendError::Permanent(e.message))?;
         let body = json!({
             "account": account,
-            "image": self.config.image,
+            "image": self.current(),
             "size": { "vcpus": spec.size.cpu, "memory_mb": spec.size.memory_gb as u64 * 1024, "disk_gb": spec.size.disk_gb },
             "tier": spec.size.tier.as_str(),
             "env": spec.env,
@@ -323,8 +381,20 @@ impl SandboxBackend for Machines {
         Ok(self.inspect(backend_id).await?.0)
     }
 
-    fn image(&self) -> Option<&str> {
-        Some(&self.config.image)
+    fn image(&self) -> Option<String> {
+        Some(self.current())
+    }
+
+    async fn refresh_image(&self) -> Result<bool, BackendError> {
+        let Some(published) = &self.published else { return Ok(false) };
+        let bytes = published.get(PIN_KEY).await.map_err(|e| BackendError::Transient(format!("reading {PIN_KEY} in {}: {e:#}", published.description)))?;
+        let next = pinned_image(&self.config.image, bytes.as_deref()).map_err(BackendError::Permanent)?;
+        let mut image = self.image.write().unwrap_or_else(|e| e.into_inner());
+        if *image == next {
+            return Ok(false);
+        }
+        *image = next;
+        Ok(true)
     }
 
     async fn inspect(&self, backend_id: &str) -> Result<(BackendState, Option<BackendImage>), BackendError> {
@@ -334,7 +404,7 @@ impl SandboxBackend for Machines {
 
     async fn update_image(&self, backend_id: &str, _spec: &SandboxSpec, _running: bool) -> Result<BackendImage, BackendError> {
         let path = format!("/v1/machines/{}/image", check_id(backend_id)?);
-        let a = self.call(Method::POST, &path, &[], Some(&json!({ "image": self.config.image })), MAX_BODY).await?;
+        let a = self.call(Method::POST, &path, &[], Some(&json!({ "image": self.current() })), MAX_BODY).await?;
         match a.status {
             StatusCode::OK | StatusCode::ACCEPTED => image_of(&a.body),
             StatusCode::CONFLICT => Err(BackendError::Ours("This sandbox is being deleted.".into())),
@@ -349,7 +419,8 @@ impl SandboxBackend for Machines {
             return Err(a.error());
         }
         let warm = a.body["images"].as_array().ok_or_else(|| BackendError::Transient("missing warm images".into()))?;
-        let current = self.config.image.as_str();
+        let current = self.current();
+        let current = current.as_str();
         // On the first rollout even the oldest sandboxes have an image in the fleet's list.
         // Prefer the previous warm image when it's still used, otherwise the most recent one.
         let machines = self.machines(None).await?;
@@ -453,6 +524,36 @@ mod tests {
         for bad in ["", "../x", "M_1", "a/b", "a?b"] {
             assert!(check_id(bad).is_err(), "{bad}");
         }
+    }
+
+    /// The published image wins over ROLL_MACHINES_IMAGE; nothing published is the configured
+    /// one again; an unusable pin keeps whatever was booting.
+    #[tokio::test]
+    async fn the_published_image_then_the_configured_one() {
+        let (old, new) = ("public.ecr.aws/r/roll-agent@sha256:".to_string() + &"a".repeat(64), "public.ecr.aws/r/roll-agent@sha256:".to_string() + &"b".repeat(64));
+        let dir = tempfile::tempdir().unwrap();
+        let mut config = MachinesConfig::new("mk_x".into(), old.clone()).unwrap();
+        config.image_from = Some(dir.path().to_str().unwrap().into());
+        let m = Machines::new(config).unwrap();
+        let publish = |body: String| {
+            std::fs::create_dir_all(dir.path().join("releases")).unwrap();
+            std::fs::write(dir.path().join(PIN_KEY), body).unwrap();
+        };
+        assert!(!m.refresh_image().await.unwrap());
+        assert_eq!(m.image().unwrap(), old);
+        publish(json!({ "image": new, "commit": "c" }).to_string());
+        assert!(m.refresh_image().await.unwrap());
+        assert_eq!(m.image().unwrap(), new);
+        for bad in [json!({ "image": "public.ecr.aws/r/roll-agent:latest" }).to_string(), json!({ "image": "ghcr.io/x/roll-agent@sha256:".to_string() + &"c".repeat(64) }).to_string(), "{".into()] {
+            publish(bad.clone());
+            assert!(matches!(m.refresh_image().await, Err(BackendError::Permanent(_))), "{bad}");
+            assert_eq!(m.image().unwrap(), new, "{bad}");
+        }
+        std::fs::remove_file(dir.path().join(PIN_KEY)).unwrap();
+        assert!(m.refresh_image().await.unwrap());
+        assert_eq!(m.image().unwrap(), old);
+        // Without a source, ROLL_MACHINES_IMAGE alone.
+        assert!(!Machines::new(MachinesConfig::new("mk_x".into(), old.clone()).unwrap()).unwrap().refresh_image().await.unwrap());
     }
 
     #[test]

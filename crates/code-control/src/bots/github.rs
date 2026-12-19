@@ -418,7 +418,7 @@ fn carry_on(code: &Code, c: &Conn<'_>, promised: &mut Promises, session: &str, k
         }
         // The person's own answer in their signed-in session (`check_answer`, `person_decides`) is
         // their direct chat turn, as an answer's words are (`requests::answer`); a wake-up isn't.
-        let ask = ChatAsk { bot, person, asked_by: Some(person), principal: person, attended: own, direct: own, origin: "chat", message, model: bot.model.clone(), key, routine: None };
+        let ask = ChatAsk { bot, person, asked_by: Some(person), principal: person, attended: own, direct: own, origin: "chat", message, model: bot.model.clone(), key, routine: None, carries: None };
         let (turn, event) = queue_chat_turn(c, promised, session, false, &ask)?;
         if let Some(repo) = works_in {
             c.execute("UPDATE bot_turns SET repo_id = ? WHERE id = ?", params![repo, turn])?;

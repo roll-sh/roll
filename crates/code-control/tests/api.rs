@@ -1386,6 +1386,39 @@ async fn milestones_gather_issues_and_pull_requests() {
     assert_eq!(a.ok("POST", &format!("{p}/milestones"), Some(json!({ "title": "v2" }))).await["number"].as_i64(), Some(3));
 }
 
+// ── merge methods ──
+
+/// A repo's merge methods (GitHub's "Allow squash merging", "Allow rebase merging"): which ways its
+/// pull requests may land, and the one they land by unless they chose another. A pull request
+/// asked to land another way is refused; one that chose a way since taken away lands by the
+/// default.
+#[tokio::test]
+async fn a_repos_merge_methods_decide_how_its_pull_requests_land() {
+    let a = app(None);
+    a.repo("acme", "mm").await;
+    let p = "/v1/code/repos/acme/mm";
+    a.ok("POST", &format!("{p}/land"), Some(json!({ "message": "init", "files": { "README.md": { "content": "hi\n" } } }))).await;
+    let r = a.ok("GET", p, None).await;
+    assert_eq!((&r["land_methods"], r["default_land_method"].as_str()), (&json!(["rebase", "squash"]), Some("rebase")), "{r}");
+    for bad in [json!({ "land_methods": [] }), json!({ "land_methods": ["merge"] }), json!({ "land_methods": ["rebase"], "default_land_method": "squash" })] {
+        assert_eq!(a.req("PATCH", p, Some(bad.clone()), None).await.0, StatusCode::BAD_REQUEST, "{bad}");
+    }
+    // Squash only: the default goes with it.
+    let r = a.ok("PATCH", p, Some(json!({ "land_methods": ["squash"] }))).await;
+    assert_eq!((&r["land_methods"], r["default_land_method"].as_str()), (&json!(["squash"]), Some("squash")), "{r}");
+    let c = a.ok("POST", &format!("{p}/changes"), Some(json!({ "title": "Two", "message": "one", "files": { "a": { "content": "a\n" } } }))).await;
+    let cid = c["id"].as_str().unwrap();
+    assert_eq!(c["land_method"].as_str(), Some("squash"), "it lands by the repo's default: {c}");
+    a.ok("POST", &format!("/v1/code/changes/{cid}/revise"), Some(json!({ "message": "two", "files": { "b": { "content": "b\n" } } }))).await;
+    let (s, v) = a.req("POST", &format!("/v1/code/changes/{cid}/land"), Some(json!({ "method": "rebase" })), None).await;
+    assert_eq!((s, v["code"].as_str()), (StatusCode::BAD_REQUEST, Some("method_not_allowed")), "{v}");
+    a.ok("POST", &format!("/v1/code/changes/{cid}/land"), None).await;
+    let log = a.ok("GET", &format!("{p}/log?limit=3"), None).await;
+    let subjects: Vec<String> = log["items"].as_array().unwrap().iter().map(|c| c["message"].as_str().unwrap_or_default().to_string()).collect();
+    assert!(subjects[0].starts_with("Two (#"), "one squashed commit: {subjects:?}");
+    assert_eq!(subjects[1], "init", "{subjects:?}");
+}
+
 // ── list order ──
 
 /// Lists sort as GitHub's do (`sort=created|updated|comments`, `direction=asc|desc`), the number

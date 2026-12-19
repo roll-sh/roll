@@ -28,14 +28,25 @@ fn message(c: &Change) -> String {
 }
 
 impl Code {
-    /// How `c` lands from now on: `squash`, or `rebase` (its commits as they are; stored as none).
-    pub(crate) fn set_land_method(&self, c: &Change, method: &str) -> Result<()> {
+    /// How `c` lands from now on: `squash`, or `rebase` (its commits as they are), one of the ways
+    /// `r` allows (400 `method_not_allowed` otherwise).
+    pub(crate) fn set_land_method(&self, r: &RepoRow, c: &Change, method: &str) -> Result<()> {
         if !METHODS.contains(&method) {
             return Err(Error::Invalid("method is rebase or squash".into()));
         }
-        let stored = (method == "squash").then_some(method);
-        self.db.sql().execute("UPDATE changes SET land_method = ? WHERE id = ?", params![stored, c.id])?;
+        if !r.land_methods.iter().any(|m| m == method) {
+            return Err(Error::Coded(400, "method_not_allowed", format!("{} lands pull requests by {} only", r.full_name(), r.land_methods.join(" or "))));
+        }
+        self.db.sql().execute("UPDATE changes SET land_method = ? WHERE id = ?", params![method, c.id])?;
         Ok(())
+    }
+
+    /// How `c` lands: its own choice while `r` allows it, else `r`'s default.
+    pub(crate) fn land_method_of(r: &RepoRow, c: &Change) -> String {
+        match &c.land_method {
+            Some(m) if r.land_methods.contains(m) => m.clone(),
+            _ => r.default_land_method.clone(),
+        }
     }
 
     /// What landing `c` lands: its head, or (squashing) its one changeset for that head, base and
@@ -43,7 +54,7 @@ impl Code {
     /// reads, `nothing_to_squash` when its commits change nothing over its base.
     pub(crate) async fn land_tip(&self, r: &RepoRow, c: &Change, committer: &Signature) -> Result<ChangesetId> {
         let head = self.store.resolve_or_404(&r.id, &c.head)?;
-        if c.land_method.as_deref() != Some("squash") {
+        if Self::land_method_of(r, c) != "squash" {
             return Ok(head);
         }
         // What it's made from: a new head, base, title or description makes it again.
