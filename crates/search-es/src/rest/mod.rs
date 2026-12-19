@@ -449,6 +449,8 @@ struct Negotiated {
     accept: Option<MediaType>,
     content: Option<MediaType>,
     compat: Option<u8>,
+    /// The `format` parameter, when it names a content type: an error is answered in it too.
+    format: Option<XContentType>,
 }
 
 fn negotiate(req: &EsRequest) -> Result<Negotiated, EsError> {
@@ -511,7 +513,8 @@ fn negotiate(req: &EsRequest) -> Result<Negotiated, EsError> {
         }
     }
     let compat = av.or(if has_content { cv } else { None });
-    Ok(Negotiated { accept, content, compat })
+    let format = req.uri.split_once('?').and_then(|(_, q)| parse_query(q).into_iter().find(|(k, _)| k == "format")).and_then(|(_, f)| XContentType::from_format(&f));
+    Ok(Negotiated { accept, content, compat, format })
 }
 
 /// Parses `a=1&b=x%20y` leniently (malformed escapes kept), for rendering errors.
@@ -1092,6 +1095,9 @@ fn response_type(ctx_format: Option<&str>, neg: Option<&Negotiated>) -> XContent
         return t;
     }
     if let Some(n) = neg {
+        if let Some(t) = n.format {
+            return t;
+        }
         if let Some(t) = n.accept.as_ref().and_then(|a| a.xcontent()) {
             return t;
         }
@@ -1116,7 +1122,6 @@ fn render_error(e: &EsError, neg: Option<&Negotiated>, pretty: bool, trace: bool
         return EsResponse { status: e.status, headers, body: Bytes::from(text.clone()), head, stream: None };
     }
     let ty = response_type(None, neg);
-    let ty = if ty == XContentType::Smile { XContentType::Json } else { ty };
     let mut v = e.to_body_with(trace, dialect == Dialect::OpenSearch);
     if dialect == Dialect::OpenSearch {
         opensearch_error_order(&mut v);
@@ -1158,7 +1163,6 @@ fn render_reply(ctx: &Ctx, neg: &Negotiated, reply: Reply, pretty: bool, warning
         },
         Reply::Body(status, v) => {
             let ty = response_type(ctx.query("format"), Some(neg));
-            let ty = if ty == XContentType::Smile { XContentType::Json } else { ty };
             let v = match ctx.query("filter_path").map(FilterPath::parse) {
                 Some(Ok(Some(fp))) => {
                     // Filters look inside pre-rendered JSON (`json::raw`).

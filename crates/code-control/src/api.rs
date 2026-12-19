@@ -1087,6 +1087,8 @@ struct ChangesQuery {
     review_requested: Option<String>,
     /// `true`: only drafts; `false`: none.
     draft: Option<bool>,
+    /// Assigned to this person (`@me`: the caller), any case; `none`: to nobody.
+    assignee: Option<String>,
 }
 
 fn is_me(v: Option<&str>) -> bool {
@@ -1149,7 +1151,11 @@ async fn list_changes(
         (Some(agent), Some(_)) if is_me(q.review_requested.as_deref()) => Some((crate::review::ReviewerKind::Agent.as_str(), agent)),
         (_, name) => name.map(|name| (crate::review::ReviewerKind::User.as_str(), name)),
     };
-    let filter = crate::db::ChangeFilter { states: &states, before: q.before, q: q.q.as_deref(), author, label, review_requested, draft: q.draft };
+    let (assignee, unassigned) = match person_filter(&caller, q.assignee.as_deref())? {
+        Some(a) if a.eq_ignore_ascii_case("none") => (None, true),
+        a => (a, false),
+    };
+    let filter = crate::db::ChangeFilter { states: &states, before: q.before, q: q.q.as_deref(), author, label, review_requested, draft: q.draft, assignee, unassigned };
     code.settings(&r).await;
     let list = code.db.change_page(&r.id, &filter, limit)?;
     for c in &list {
@@ -1230,6 +1236,10 @@ async fn change_revisions(State(code): S, caller: Caller, Path(id): Path<String>
 
 async fn update_change(State(code): S, caller: Caller, Path(id): Path<String>, Body(b): Body) -> Result<Json<Change>> {
     let (r, c) = code.writable_change(&caller, &id)?;
+    // A person gives a pull request to someone, never a bot (as an issue's assignee).
+    if b.get("assignee").is_some() && caller.bot().is_some() {
+        return Err(Error::Coded(403, "cannot_summon", "A bot doesn't assign pull requests: a person does.".into()));
+    }
     let by = crate::inbox::person(&code, &caller)?;
     Ok(Json(code.update_change_by(&r, &c, &b, by.as_deref())?))
 }

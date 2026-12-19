@@ -12,6 +12,8 @@ export interface ChangeQuery {
   label?: string;
   review_requested?: string;
   draft?: boolean;
+  /** A name, `@me`, or `none` (GitHub's `no:assignee`). */
+  assignee?: string;
 }
 
 export interface WorkQuery {
@@ -56,6 +58,8 @@ export function parseChangeQuery(text: string | undefined): ChangeQuery {
     if (key === "author") out.author = value;
     else if (key === "label") out.label = value;
     else if (key === "review-requested" || key === "review_requested") out.review_requested = value;
+    else if (key === "assignee") out.assignee = value;
+    else if (key === "no" && value.toLowerCase() === "assignee") out.assignee = "none";
     else if (key === "is" && value.toLowerCase() === "draft") out.draft = !not;
     else if (key === "draft" && /^(true|false)$/i.test(value)) out.draft = value.toLowerCase() === "true";
     else return key === "is" && SAID.test(value);
@@ -86,7 +90,7 @@ const isMe = (v: string | undefined) => v?.toLowerCase() === "@me";
 export function namesViewer(text: string | undefined): boolean {
   const c = parseChangeQuery(text);
   const w = parseWorkQuery(text);
-  return isMe(c.author) || isMe(c.review_requested) || isMe(w.assignee);
+  return isMe(c.author) || isMe(c.review_requested) || isMe(c.assignee) || isMe(w.assignee);
 }
 
 /** A name a list's qualifier asks for, `@me` as the viewer's handle (none: nobody matches). */
