@@ -221,37 +221,20 @@ pub(crate) struct Plan {
     pub space: Option<(String, String)>,
 }
 
-/// Who a turn's platform grant acts as: the person recorded in the turn's own write
-/// (`bot_turn_people`, [`crate::mcp_flow::hand`]), whatever its principal, else its principal when
-/// that's a person. A signed-in admin's ask records them (their principal is the bot's maker, or the
-/// operator: `sessions::asker`); the operator's own token records the operator, which acts only in
-/// an attended turn; an admin with no owner of their own records nobody. A failed check's turn of
-/// the operator's takes the session's latest one. The absence of a row never means the operator.
+/// Who a turn's platform grant acts as: the person recorded in the write that made it
+/// (`bot_turn_people`: [`crate::mcp_flow::hand`] for an admin's or the operator's ask, copied to
+/// an exchange's, a reply's, a carry-on's and a failed check's turn), else its principal when that's
+/// a person. An admin's and the operator's asks are the operator's (principal `roll`,
+/// `sessions::asker`), so only the row tells them apart: the operator's own token records `roll`,
+/// which acts only while it waits on the turn; with no row, the operator's turn acts as no one.
 /// `None`: no person to act as, and no platform.
 fn person_of(code: &Code, t: &super::turn::TurnRow) -> Option<String> {
-    let sql = code.db.sql();
-    let mine: Option<String> = sql.query_row("SELECT person FROM bot_turn_people WHERE id = ?", [t.id.as_str()], |r| r.get(0)).optional().ok().flatten();
-    let found = match mine {
-        Some(p) => Some(p),
-        None if t.principal != super::OPERATOR => return Some(t.principal.clone()),
-        None => (t.origin == "check")
-            .then(|| {
-                sql.query_row(
-                    "SELECT p.person FROM bot_turn_people p JOIN bot_turns e ON e.id = p.id WHERE e.session_id = ? ORDER BY e.seq DESC LIMIT 1",
-                    [t.session.as_str()],
-                    |r| r.get(0),
-                )
-                .optional()
-                .ok()
-                .flatten()
-            })
-            .flatten(),
-    };
-    match found {
-        Some(p) if p == crate::mcp_flow::NOBODY => None,
+    let mine = code.db.sql().read(|c| crate::mcp_flow::person_row(c, &t.id)).ok().flatten();
+    match mine {
         // The operator's own token, waiting on it: the operator's grant, narrowed by the rules.
-        Some(p) if p == super::OPERATOR => (t.attended && !matches!(t.origin.as_str(), "schedule" | "check")).then_some(p),
-        found => found,
+        Some(p) if p == super::OPERATOR => t.attended.then_some(p),
+        Some(p) => Some(p),
+        None => (t.principal != super::OPERATOR).then(|| t.principal.clone()),
     }
 }
 
@@ -536,7 +519,11 @@ pub(crate) fn check_crossing(code: &Code, bot_id: &str, data: &Value) -> Result<
 /// roll code owner, or the operator). 409 `answered` when it's no longer waiting there.
 pub(crate) fn decide(code: &Code, approval: &str, approve: bool, me: &str) -> Result<()> {
     let p = code.platform.get().ok_or_else(|| Error::Coded(409, "answered", "roll's platform isn't on here any more.".into()))?;
-    // A signed-in admin acts as the operator in roll code, but decides as themselves.
+    // A signed-in admin acts as the operator in roll code, but decides as themselves: one with no
+    // roll account of their own can't.
+    if me == super::OPERATOR && crate::mcp_flow::admin_without_owner() {
+        return Err(Error::Forbidden("Your roll account can't decide this: it has no roll code owner of its own.".into()));
+    }
     let me = match crate::mcp_flow::admin_person() {
         Some(a) if me == super::OPERATOR => a,
         _ => me.to_string(),

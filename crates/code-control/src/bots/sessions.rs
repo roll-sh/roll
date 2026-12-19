@@ -51,11 +51,10 @@ pub(crate) fn asker(code: &Code, caller: &Caller, bot: &BotRow) -> Result<Asker>
     }
     match caller {
         Caller::Owner { id, .. } if code.db.owner_by_id(id)?.is_some_and(|o| o.kind == OwnerKind::User) => Ok(Asker { by: id.clone(), principal: id.clone(), attended: true }),
-        // The operator (an open daemon): as whoever made the bot.
-        Caller::Admin => {
-            let p = bot.owner_user.clone().unwrap_or_else(|| bot.created_by.clone());
-            Ok(Asker { by: p.clone(), principal: p, attended: true })
-        }
+        // The operator, and a signed-in admin (who is the operator in roll code): the operator's
+        // own chat, within the operator's rights, never the bot's maker's (docs/code/bots.md §5.14).
+        // Which admin asked is recorded in the turn's own write (`mcp_flow::hand`).
+        Caller::Admin => Ok(Asker { by: super::OPERATOR.into(), principal: super::OPERATOR.into(), attended: true }),
         Caller::Anonymous => Err(Error::Unauthorized),
         _ => Err(cannot_summon("A bot takes work from a person or an allowed bot: use your own token.".into())),
     }
@@ -269,6 +268,11 @@ fn steer_on(c: &code_sql::Conn<'_>, bot: &BotRow, session: &str, by: &str, messa
         )
         .optional()?;
     let Some((turn, steers)) = steering else { return Ok(None) };
+    // Only the same person's words steer it: two admins share the operator's chat, and a turn
+    // works for the person recorded as asking it (§5.14). Another's message is a turn of its own.
+    if crate::mcp_flow::person_row(c, &turn)? != crate::mcp_flow::asking_person() {
+        return Ok(None);
+    }
     let t = now();
     let mut list: Vec<Value> = steers.as_deref().and_then(|s| serde_json::from_str(s).ok()).unwrap_or_default();
     if !list.iter().any(|s| s["key"] == key) {
@@ -286,7 +290,7 @@ fn steer_on(c: &code_sql::Conn<'_>, bot: &BotRow, session: &str, by: &str, messa
         c.execute("UPDATE bot_turns SET steers = ? WHERE id = ?", params![Value::Array(list).to_string(), turn])?;
     }
     // The running turn reads these words now: its token takes the sender's marks.
-    crate::mcp_flow::hand(c, &turn)?;
+    crate::mcp_flow::hand_marks(c, &turn)?;
     c.wake("roll_automations");
     c.execute(
         "INSERT INTO bot_inbox (owner_id, bot_id, key, kind, payload, created_at) VALUES (?, ?, ?, 'steer', ?, ?) ON CONFLICT (key) DO NOTHING",
@@ -438,9 +442,14 @@ pub(crate) fn queue_chat_turn(c: &code_sql::Conn<'_>, promised: &mut Promises, s
         "INSERT INTO bot_turns (id, session_id, seq, key, origin, asked_by, principal, attended, direct_chat, message, model, state, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'queued', ?)",
         params![turn, session, seq, a.key, a.origin, a.asked_by, a.principal, a.attended as i64, a.direct as i64, a.message, a.model, t],
     )?;
-    crate::mcp_flow::hand(c, &turn)?;
-    if let Some(routine) = a.routine {
-        crate::mcp_flow::hand_on(c, routine, &turn)?;
+    match a.routine {
+        // A routine's turn is its maker's (its principal), whoever runs it now: only the marks of
+        // the request, and what the routine holds.
+        Some(routine) => {
+            crate::mcp_flow::hand_marks(c, &turn)?;
+            crate::mcp_flow::hand_on(c, routine, &turn)?;
+        }
+        None => crate::mcp_flow::hand(c, &turn)?,
     }
     c.wake("roll_automations");
     c.execute(

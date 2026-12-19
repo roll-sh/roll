@@ -242,23 +242,26 @@ tokio::task_local! {
 }
 
 /// Who a write request is, for a bot's turn it starts: the person that turn works for on roll's
-/// platform (docs/code/bots.md §5.14), written in the turn's own write ([`hand`]).
+/// platform (docs/code/bots.md §5.14), written in the new turn's own write ([`hand`]).
 struct Asking {
-    /// A signed-in admin: their own roll code owner (`own_…`), `None` for one with no owner. An
-    /// admin acts as the operator in roll code; a bot's turn they ask for works for them on roll's
-    /// platform, and a card they answer is decided as them.
+    /// A signed-in admin whose session decided the caller: their own roll code owner (`own_…`),
+    /// `None` for one with no owner. An admin asks as the operator in roll code (`sessions::asker`:
+    /// principal `roll`); a bot's turn they ask for works for them on roll's platform, and a card
+    /// they answer is decided as them.
     admin: Option<Option<String>>,
     /// Set once this request's caller turned out to be roll's operator's own token, no one signed
     /// in ([`operator_asks`]).
     operator: std::cell::Cell<bool>,
 }
 
-/// A turn's person for a signed-in admin with no roll code owner of their own: nobody to act as.
-pub(crate) const NOBODY: &str = "";
-
 /// The signed-in admin whose request this is ([`Asking::admin`]).
 pub(crate) fn admin_person() -> Option<String> {
     ASKING.try_with(|a| a.admin.clone().flatten()).ok().flatten()
+}
+
+/// A signed-in admin with no roll code owner of their own: they have no account to decide as.
+pub(crate) fn admin_without_owner() -> bool {
+    ASKING.try_with(|a| matches!(a.admin, Some(None))).unwrap_or(false)
 }
 
 /// This request's caller is roll's operator's own token (or an open daemon's anyone), no one signed
@@ -271,6 +274,25 @@ pub(crate) fn operator_asks() {
     });
 }
 
+/// The person this request records for a bot's turn it starts (§5.14): a signed-in admin's own
+/// owner, or `roll` for the operator's own token. `None` for anyone else: a person's or a bot's
+/// turn is its principal's, and an ask filed under the operator with no person (an admin with no
+/// owner, a scoped operator token) has no one to act as.
+pub(crate) fn asking_person() -> Option<String> {
+    ASKING
+        .try_with(|a| match &a.admin {
+            Some(own) => own.clone(),
+            None => a.operator.get().then(|| crate::bots::OPERATOR.to_string()),
+        })
+        .ok()
+        .flatten()
+}
+
+/// The person turn (or routine) `id` was recorded for ([`hand`], [`copy_person`]).
+pub(crate) fn person_row(c: &Conn<'_>, id: &str) -> code_sql::Result<Option<String>> {
+    c.query_row("SELECT person FROM bot_turn_people WHERE id = ?", [id], |r| r.get(0)).optional()
+}
+
 /// Middleware on roll code's API: a write request by a token with live marks (an owner token's in
 /// `mcp_flow_marks`, a grant's from rolld's gate: `roll_auth::mcp::FlowMarks`) runs with them at
 /// hand, for [`hand`]. Reads start no turn, so they cost nothing here.
@@ -278,7 +300,10 @@ pub(crate) async fn handing(State(code): State<Arc<Code>>, req: Request, next: N
     if matches!(*req.method(), Method::GET | Method::HEAD | Method::OPTIONS) {
         return next.run(req).await;
     }
-    let admin = req.extensions().get::<roll_auth::SignedIn>().filter(|s| s.admin).map(|s| s.code_owner.clone());
+    // A signed-in admin only when their session decided the caller, as `Caller`'s extractor
+    // reads it: with a grant rolld's gate decided, or with no credential of the request's own.
+    let session = roll_auth::Grant::on(req.extensions()).is_some() || !req.headers().contains_key(axum::http::header::AUTHORIZATION);
+    let admin = req.extensions().get::<roll_auth::SignedIn>().filter(|s| session && s.admin).map(|s| s.code_owner.clone());
     let resp = ASKING.scope(Asking { admin, operator: Default::default() }, handed(code.clone(), req, next)).await;
     // What it handed a running turn's token reaches the turn's grant now its write is in (§5.14).
     crate::bots::platform::flush_marks(&code);
@@ -300,24 +325,21 @@ async fn handed(code: Arc<Code>, req: Request, next: Next) -> Response {
     HANDED.scope(marks, next.run(req)).await
 }
 
-/// Hand this request's token's live marks ([`handing`]) to `id`, a bot's turn or routine the
-/// request starts or messages (docs/mcp.md, "Flow guard"): kept for the token the turn gets, and
-/// added at once to a token the turn already has (a running turn a message steers). Called in the
-/// write that makes or messages it; a re-run adds the same marks again, which changes nothing.
+/// In the write that makes bot turn `id`, a new one: the person it works for on roll's platform
+/// ([`asking_person`], §5.14), and this request's token's marks ([`hand_marks`]). Never for a turn
+/// that exists already (a steer) or a routine: their person is set where they're made.
 pub(crate) fn hand(c: &Conn<'_>, id: &str) -> code_sql::Result<()> {
-    // Who it's for when the caller is roll's operator, recorded, never inferred (§5.14): a signed-in
-    // admin, whose own rights its platform grant has, nobody for an admin with no owner, or the
-    // operator's own token. Anyone else is the turn's principal.
-    let person = ASKING
-        .try_with(|a| match &a.admin {
-            Some(own) => Some(own.clone().unwrap_or_else(|| NOBODY.to_string())),
-            None => a.operator.get().then(|| crate::bots::OPERATOR.to_string()),
-        })
-        .ok()
-        .flatten();
-    if let Some(person) = person {
+    if let Some(person) = asking_person() {
         c.execute("INSERT INTO bot_turn_people (id, person) VALUES (?, ?) ON CONFLICT (id) DO NOTHING", params![id, person])?;
     }
+    hand_marks(c, id)
+}
+
+/// Hand this request's token's live marks ([`handing`]) to `id`, a bot's turn or routine the
+/// request starts, changes or messages (docs/mcp.md, "Flow guard"): kept for the token the turn
+/// gets, and added at once to a token the turn already has (a running turn a message steers).
+/// Called in that write; a re-run adds the same marks again, which changes nothing.
+pub(crate) fn hand_marks(c: &Conn<'_>, id: &str) -> code_sql::Result<()> {
     match HANDED.try_with(Marks::clone) {
         Ok(m) => give(c, id, &m),
         Err(_) => Ok(()),
