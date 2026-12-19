@@ -28124,6 +28124,28 @@ expectation's relpartbound) and the three sqlbody goldens above; fixed as descri
 - New suites: Knex 3.3.0 (523, identical) and TypeORM 1.1.2 (3,078: 12 differ, all pgvector
   tests that fail on the reference image, which lacks the extension) are in `compat.sh`'s list.
 
+## Columns keep the types they are declared as: domains through views, outer references and USING; typmods (agent 361)
+
+cand/a361-50, from probes of pg_typeof, CREATE TABLE AS and Describe against 18.6 (the regression suite's psql
+output shows none of them). In the binder, but for one line of `server.rs` and two hints in `func/`:
+- a view's / materialized view's columns take the domains of the view's bound query (`select.rs`, the view arm):
+  they were the base type, so a table or a view made from a view lost the domain;
+- `Binder::declared_domain_at` reads an enclosing query's value through the level's parameters (its number was
+  taken for a column's), and JOIN USING resolves its `=` with both sides in scope: an array of a domain compared
+  with the outer query's column, or joined by USING / NATURAL, failed with `operator does not exist: d[] =
+  character varying[]`; lag / first_value .. and a function's TABLE / OUT columns keep their domains;
+- a CASE without ELSE and a window function have no typmod: `CASE WHEN c THEN v END` over varchar(3) made a
+  varchar(3) column refusing longer values (`ELSE NULL::character varying(3)` in pg_get_viewdef and EXPLAIN);
+- RowDescription gives an array-of-domain column no typmod; two "is not unique" errors carry 18.6's hints;
+- a system view under a constant false ON is bound from its definition (`Binder::unscanned`,
+  `system::defined_view`): regress join 368's plan, one of the suite's two differing units.
+Goldens `a361_coltypes_{view_domains,case,domain_arrays}` (each differed before: 66 / 79 / 128 lines), the golden
+suite, `tests/wire.rs` extended_protocol_types, ddl_scaling's expanded-views test; nine mutants, one per fix,
+fail them. Not measured: binder paths, once per statement. **Left** (gap log): composite fields of a domain
+(cand/a361-51, -52); a subquery's column cast from an array of a domain to the base array still counts as the
+column under USING; CREATE TABLE AS takes typmods from the bound query, 18.6 from the planned one; a dummy
+Result under an outer join outputs its relation's expressions where 18.6's outputs the base columns.
+
 ## DDL beside a session that drops and re-creates a name: no false pg_type unique violation (agent 361)
 
 cand/a361-49. Found from the grouped regress run (`PGREGRESS_GROUPS=1`, 363): select.sql's rows in another order
