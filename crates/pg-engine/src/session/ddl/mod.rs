@@ -721,7 +721,13 @@ impl<'c, 'a> Ddl<'c, 'a> {
         const NSPNAME: u32 = 2684;
         const TYPNAME: u32 = 2704;
         const RELNAME: u32 = 2663;
-        let before = self.ctx.txn.borrow().catalog();
+        // The catalog this command's edits started from: the transaction's own once it has
+        // one, else `base`. Not the one the statement reads now: that moves on at every lock
+        // the statement takes (`Txn::accept_catalog`), and a relation another transaction
+        // dropped since `base`, still in `cat`, would read as a name made here (an index
+        // build then failed on pg_type_typname_nsp_index once the other session had made
+        // the name again).
+        let before = self.ctx.txn.borrow().changed_catalog().unwrap_or_else(|| self.base.clone());
         // (index, namespace, name, whether a row type comes with it)
         let mut names: Vec<(u32, u32, String)> = Vec::new();
         for (oid, s) in &self.cat.schemas {
