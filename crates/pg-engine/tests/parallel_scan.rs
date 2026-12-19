@@ -3845,4 +3845,19 @@ fn an_index_runs_rows_are_taken_again_inner() {
     let r0 = ROWS_REPEATED.load(Relaxed);
     assert_eq!(out(&mut s, q).len(), 7);
     assert!(ROWS_REPEATED.load(Relaxed) > r0, "the golden's small scans don't reach the shortcut");
+    // (Every row a group of its own: after 64 spans not repeated in a row the shortcut rests
+    // for 4,096 rows, so 100,000 rows note about 1,500, not one each. Read serially: the count
+    // is of the parts dropped on this thread, a worker's are dropped on the worker.)
+    s.query("CREATE INDEX r_id ON r (id)").unwrap();
+    s.query("VACUUM (ANALYZE) r").unwrap();
+    let q = "SELECT id, count(*) FROM r GROUP BY id ORDER BY id";
+    s.query("SET enable_indexonlyscan = off; SET enable_indexscan = off; SET enable_bitmapscan = off; SET enable_seqscan = on").unwrap();
+    let want = out(&mut s, q);
+    s.query("RESET enable_indexonlyscan; RESET enable_indexscan; SET enable_seqscan = off; SET max_parallel_workers_per_gather = 0").unwrap();
+    let plan = out(&mut s, &format!("EXPLAIN {q}"));
+    assert!(plan.iter().any(|l| l.contains("Index Only Scan using r_id")) && !plan.iter().any(|l| l.contains("Gather")), "{plan:?}");
+    let n0 = pg_engine::exec::partial::spans_noted();
+    assert_eq!(out(&mut s, q), want);
+    let noted = pg_engine::exec::partial::spans_noted() - n0;
+    assert!(noted > 0 && noted < 5_000, "{noted} spans noted for 100,000 groups");
 }

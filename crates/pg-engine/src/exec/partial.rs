@@ -795,6 +795,33 @@ pub struct Partials<'a> {
     wspan: Vec<u8>,
     /// Rows `repeat_last` took in this part (added to `ROWS_REPEATED` by `take`).
     repeated: u64,
+    /// Spans noted in a row that the next row didn't repeat (`note_span`; a repeat resets
+    /// it), and rows left to go without a span once `SPAN_MISSES` of them came in a row:
+    /// where every row starts a group (`GROUP BY id`), the bytes aren't copied and compared
+    /// for nothing, but for a probe of `SPAN_MISSES` rows each `SPAN_REST`.
+    span_misses: u32,
+    span_rest: u32,
+    /// `repeated` when the span was noted: moved on by the time it is let go, a repeat (no
+    /// store on `repeat_last`'s path).
+    span_rep: u64,
+    /// Spans noted (added to `SPANS_NOTED` when the parts are dropped).
+    noted: u64,
+}
+
+/// `Partials::span_misses`: spans not repeated in a row before the shortcut rests.
+const SPAN_MISSES: u32 = 64;
+/// `Partials::span_rest`: rows it rests for.
+const SPAN_REST: u32 = 4096;
+
+thread_local! {
+    /// Spans `Partials::note_span` kept, by the parts this thread dropped (tests: that a scan
+    /// of no repeats rests; the thread's, not the tests' running beside it).
+    static SPANS_NOTED: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+/// `SPANS_NOTED` of this thread.
+pub fn spans_noted() -> u64 {
+    SPANS_NOTED.with(std::cell::Cell::get)
 }
 
 /// Rows a part took again undecoded (`Partials::repeat_last`; tests: that the path runs).
@@ -804,6 +831,9 @@ impl Drop for Partials<'_> {
     /// (Rows taken again in a part `take` never took, a worker's that stopped early, counted
     /// all the same: `ROWS_REPEATED` counts every one, whatever ends the part.)
     fn drop(&mut self) {
+        if self.noted > 0 {
+            SPANS_NOTED.with(|n| n.set(n.get() + self.noted));
+        }
         if self.repeated > 0 {
             ROWS_REPEATED.fetch_add(self.repeated, std::sync::atomic::Ordering::Relaxed);
         }
@@ -968,6 +998,10 @@ impl<'a> Partials<'a> {
                 }),
             wspan: Vec::new(),
             repeated: 0,
+            span_misses: 0,
+            span_rest: 0,
+            span_rep: 0,
+            noted: 0,
         }
     }
 
@@ -984,11 +1018,36 @@ impl<'a> Partials<'a> {
     /// After `row` took a row (true), the bytes it was decoded from: a row decoded from
     /// bytes beginning with them is the same row (`repeats`). After a row it didn't take:
     /// none.
+    /// `SPAN_MISSES` spans in a row not repeated: none for the next `SPAN_REST` rows.
     #[inline]
     pub fn note_span(&mut self, taken: bool, span: &[u8]) {
-        self.wspan.clear();
+        self.drop_span();
+        if self.span_rest > 0 {
+            self.span_rest -= 1;
+            return;
+        }
         if taken && self.repeatable && self.spec.words.is_some() {
             self.wspan.extend_from_slice(span);
+            self.span_rep = self.repeated;
+            self.noted += 1;
+        }
+    }
+
+    /// The span noted for a row let go (`row`, `note_span`: a row decoded after it): a miss
+    /// unless rows repeated it meanwhile; `SPAN_MISSES` misses in a row rest the shortcut.
+    #[inline]
+    fn drop_span(&mut self) {
+        if !self.wspan.is_empty() {
+            self.wspan.clear();
+            if self.repeated != self.span_rep {
+                self.span_misses = 0;
+            } else {
+                self.span_misses += 1;
+                if self.span_misses >= SPAN_MISSES {
+                    self.span_misses = 0;
+                    self.span_rest = SPAN_REST;
+                }
+            }
         }
     }
 
@@ -1075,7 +1134,7 @@ impl<'a> Partials<'a> {
     /// (false; the caller ends the part first: `take`). Its columns are read in place.
     pub fn row<R: Cols + ?Sized>(&mut self, row: &R) -> bool {
         // (Whatever it takes, its row is the last one: `note_span` names its bytes.)
-        self.wspan.clear();
+        self.drop_span();
         if self.spec.words.is_some() {
             return self.row_words(row);
         }
