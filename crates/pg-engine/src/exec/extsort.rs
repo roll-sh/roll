@@ -444,9 +444,11 @@ impl ExtSort {
             && !self.bounded
             && self.rows.is_empty()
             && self.tapes.is_none();
-        // (Keys of fixed widths: a numeric key has none from a row's stored bytes,
-        // `Packer::numeric`, and its sort holds values as before.)
-        let Some(packer) = fits.then(|| super::fastsort::Packer::of(&self.keys)).flatten().filter(|p| !p.numeric()) else {
+        // (Keys of fixed widths: `key_stored` has no key for a numeric, `Packer::numeric`,
+        // and its sort holds values as before; but a sort of one numeric column's datums,
+        // whose key `put_stored_datum` packs by `key_stored_numeric`.)
+        let datums = self.datum.is_some() && self.types.len() == 1;
+        let Some(packer) = fits.then(|| super::fastsort::Packer::of(&self.keys)).flatten().filter(|p| !p.numeric() || datums) else {
             return false;
         };
         self.stored = Some(Box::new(Stored {
@@ -504,7 +506,11 @@ impl ExtSort {
         let Some(len) = super::storedrow::measure(data, &self.types, &st.text, None, ctx, &mut st.cols) else {
             return Ok(false);
         };
-        let Some(key) = st.packer.key_stored(data, &st.cols) else {
+        let key = match st.packer.numeric() {
+            true => st.packer.key_stored_numeric(data, &st.cols),
+            false => st.packer.key_stored(data, &st.cols),
+        };
+        let Some(key) = key else {
             return Ok(false);
         };
         // (`measure`'s tuple of one value: its header, 16 bytes, then the datum from offset 0.)
@@ -537,6 +543,8 @@ impl ExtSort {
             st.push(tape as u32, 0, |b| crate::storage::row::encode_row_into(b, &row));
             let data = &st.bytes[at + 8..];
             let key = match super::storedrow::measure(data, &self.types, &st.text, self.mask.as_deref(), ctx, &mut st.cols) {
+                // (A sort of one numeric column's datums: `put_stored_datum`'s key.)
+                Some(_) if st.packer.numeric() => st.packer.key_stored_numeric(data, &st.cols),
                 Some(_) => st.packer.key_stored(data, &st.cols),
                 None => None,
             };

@@ -178,6 +178,33 @@ fn numeric_bits_of(v: &Value) -> Option<u128> {
     }
 }
 
+/// `numeric_bits` of a numeric as it is stored, from its tag (`storage::row`: a scale and
+/// the integer's bytes): no value made. None: not a numeric's tag, one stored by its limbs
+/// (over sixteen bytes), or one that doesn't pack.
+#[inline(never)]
+fn numeric_bits_stored(b: &[u8]) -> Option<u128> {
+    use crate::storage::row::tag;
+    match *b.first()? {
+        tag::NUM_NINF => Some(0),
+        tag::NUM_PINF => Some(4 << 80),
+        tag::NUM_NAN => Some(5 << 80),
+        tag::NUMERIC => {
+            let mut pos = 1;
+            let scale = u32::try_from(crate::storage::sst::get_varint(b, &mut pos).ok()?).ok()?;
+            let len = crate::storage::sst::get_varint(b, &mut pos).ok()? as usize;
+            let v = b.get(pos..pos.checked_add(len)?)?;
+            if v.is_empty() || v.len() > 16 {
+                return None;
+            }
+            // (Its bytes sign-extended, as `decode_value` makes its integer.)
+            let mut w = [if v[v.len() - 1] & 0x80 != 0 { 0xFF } else { 0 }; 16];
+            w[..v.len()].copy_from_slice(v);
+            numeric_bits(i128::from_le_bytes(w), scale)
+        }
+        _ => None,
+    }
+}
+
 /// The bytes a non-NULL value of a fixed-width class packs into (`fixed_bits`): `encode`'s,
 /// but an integer's own width, where `encode` gives every integer eight (None: text and
 /// numerics, whose bytes vary).
@@ -329,6 +356,30 @@ impl Packer {
                     return None;
                 }
                 acc = (((acc << 8) | 1) << (8 * w)) | fixed_bits(v, w, desc) as u128;
+            }
+        }
+        Some(acc)
+    }
+
+    /// `key_numeric` of a row as it is stored, where every key is a numeric (a sort of one
+    /// numeric column's datums, `ExtSort::put_stored_datum`): each from its whole stored
+    /// value (`storedrow::Col`: from its tag), no value made. None: a key of another class,
+    /// or a numeric that doesn't pack.
+    #[inline(never)]
+    pub(super) fn key_stored_numeric(&self, data: &[u8], cols: &[super::storedrow::Col]) -> Option<u128> {
+        use crate::storage::row::tag;
+        let mut acc: u128 = 0;
+        for &(c, cl, w, desc, nulls_first) in &self.fields {
+            let col = cols.get(c)?;
+            if col.tag == tag::NULL {
+                acc = ((acc << 8) | if nulls_first { 0 } else { 2 }) << (8 * w);
+            } else if cl == Class::Numeric {
+                let b = data.get(col.at as usize..(col.at + col.len) as usize)?;
+                let bits = numeric_bits_stored(b)?;
+                let mask = (1u128 << (8 * w)) - 1;
+                acc = (((acc << 8) | 1) << (8 * w)) | if desc { !bits & mask } else { bits };
+            } else {
+                return None;
             }
         }
         Some(acc)
@@ -696,6 +747,10 @@ mod tests {
                 let mut all = vals.clone();
                 all.push(Value::Null);
                 for a in &all {
+                    // (From its stored bytes, `key_stored_numeric`: the same number.)
+                    let data = crate::storage::row::encode_row(std::slice::from_ref(a));
+                    let col = super::super::storedrow::Col { tag: data[1], at: 1, len: data.len() as u32 - 1 };
+                    assert_eq!(p.key_stored_numeric(&data, &[col]), key(a), "{a:?} stored, desc={desc} nf={nf}");
                     for b in &all {
                         let (Some(x), Some(y)) = (key(a), key(b)) else { continue };
                         assert_eq!(x.cmp(&y), compare(a, b, desc, nf), "{a:?} {b:?} desc={desc} nf={nf}");
