@@ -1455,6 +1455,7 @@ async fn replay(AxState(e): S, Path(id): Path<String>, who: Option<axum::Extensi
 
 /// The note made a work item on its change's repo (the same one when asked again).
 async fn note_work(AxState(e): S, Path((id, note)): Path<(String, String)>, who: Option<axum::Extension<roll_auth::SignedIn>>, grant: Option<axum::Extension<roll_auth::Grant>>, ext: axum::http::Extensions) -> crate::Result<Json<crate::notes::NoteWork>> {
+    let marks = ext.get::<roll_auth::mcp::FlowMarks>().cloned();
     check_id(&id)?;
     writes_code(&e, &e.store.row(&id)?, &ext, CodeWrite::Work, "making a work item").await?;
     let by = match (who, grant) {
@@ -1462,7 +1463,8 @@ async fn note_work(AxState(e): S, Path((id, note)): Path<(String, String)>, who:
         (_, Some(axum::Extension(g))) => format!("token:{}", g.name),
         (None, None) => "operator".into(),
     };
-    e.note_to_work(&id, &note, &by).await.map(Json)
+    // A bot handed the item starts with the grant's flow guard marks, as on roll code's routes.
+    code_control::mcp_flow::with_marks(marks.as_ref(), e.note_to_work(&id, &note, &by)).await.map(Json)
 }
 
 /// `GET …/{id}/ask`: the bots the caller may ask about this preview (roll code's mention list for
@@ -1490,7 +1492,9 @@ async fn ask(AxState(e): S, Path(id): Path<String>, who: Option<axum::Extension<
     let row = e.store.row(&id)?;
     let Some(axum::Extension(asker)) = who else { return Err(Error::Forbidden(roll_auth::person_only::COMMENTS.into())) };
     writes_code(&e, &row, &ext, CodeWrite::Comment, "asking a bot comments on its change, which").await?;
-    let asked = e.ask_bot(&id, &asker, &ask).await?;
+    // The bot's turn starts with the flow guard's marks of the grant that asked (docs/mcp.md,
+    // "Flow guard"), as one asked on roll code's own routes does.
+    let asked = code_control::mcp_flow::with_marks(ext.get::<roll_auth::mcp::FlowMarks>(), e.ask_bot(&id, &asker, &ask)).await?;
     Ok((if asked.again { StatusCode::OK } else { StatusCode::CREATED }, Json(asked)).into_response())
 }
 

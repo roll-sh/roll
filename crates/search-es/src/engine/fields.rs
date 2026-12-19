@@ -496,20 +496,18 @@ impl FieldTable {
     }
 
     /// The field `name` when the index maps it and this table's reader may not see it (field
-    /// level security). To a script such a field is mapped and no document has a value of
-    /// it, as Elasticsearch's reader over the index is (`FieldSubsetReader`; 9.5.5: a
-    /// script's `doc['hidden'].size()` is 0). `None` on the OpenSearch dialect, where it
-    /// wasn't checked: there a hidden field stays unmapped to scripts.
+    /// level security). To a script, a sort, a collapse and a suggester such a field is mapped
+    /// and no document has a value of it, as the references' readers over the index are
+    /// (Elasticsearch's `FieldSubsetReader`, 9.5.5: a script's `doc['hidden'].size()` is 0;
+    /// OpenSearch Security 3.9.0 answers the same). `None` for a field OpenSearch Security
+    /// masks: that one is visible, hashed, and stays unmapped here.
     pub fn hidden(&self, name: &str) -> Option<&Arc<FieldInfo>> {
         let filter = self.source_filter.as_ref()?;
-        if crate::opensearch::active() {
-            return None;
-        }
         let base = self.base.as_ref()?;
         // By its own name, or as an alias of a field that is: an alias is hidden with its
         // target, whatever its own name.
         let target = base.aliases.get(name).map(String::as_str).unwrap_or(name);
-        if filter.searchable(name) && filter.searchable(target) {
+        if (filter.searchable(name) && filter.searchable(target)) || filter.masked(name) || filter.masked(target) {
             return None;
         }
         base.get(name)
