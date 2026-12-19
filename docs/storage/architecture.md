@@ -1681,8 +1681,9 @@ One node at a time owns the deployment's metadata; every node serves the APIs.
 - **Whether a bucket is public, on any node.** roll's flow guard asks before a write whether
   anyone may read the bucket (docs/mcp.md, "Flow guard"; `s3_server::anyone_reads`). A node
   without the store asks the owner over the same signed hop, at `/internal/storage/public?bucket=`
-  (`StorageNode::anyone_reads`), and the owner answers `{"public": bool}` or 404. rolld's gate
-  waits up to 2 s for it, and counts the bucket as public when no answer comes.
+  (`StorageNode::anyone_reads`), and the owner answers `{"public": bool}` (`null` when there's no
+  such bucket). rolld's gate waits up to 2 s for it, and counts the bucket as public when no
+  answer comes, or any other answer (a 404 from a node without the route, mid-deploy).
 - **Riding out a move.** The node a client reached keeps a body of up to 4 MiB and sends the
   request again while the metadata has no owner that can serve it (a handoff, or an owner that
   died and whose lease hasn't run out), for about a lease's length; a bigger body waits until

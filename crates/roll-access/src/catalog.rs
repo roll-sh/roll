@@ -1405,6 +1405,13 @@ fn presigns_a_read(b: &Value) -> bool {
     !b["method"].as_str().is_some_and(|m| m.eq_ignore_ascii_case("PUT"))
 }
 
+/// A bucket rule preset (`s3_server::app::preset_policy`) that lets people outside the grant read
+/// its objects: `public-read` (anyone), `authenticated-read` (anyone signed in to the app, which
+/// anyone may be) ([`Row::publishes`]). Only `preset` is read.
+fn preset_lets_others_read(b: &Value) -> bool {
+    matches!(b["preset"].as_str(), Some("public-read" | "authenticated-read"))
+}
+
 /// A new bucket anyone may read ([`Row::publishes`]).
 fn bucket_made_public(b: &Value) -> bool {
     b["public"] == true
@@ -2025,11 +2032,14 @@ static ROWS: &[Row] = &[
     row("POST", "/v1/storage/buckets/{name}/delete", "storage", D, one(&["name"], "bucket")),
     row("PUT", "/v1/storage/buckets/{name}/upload", "storage", W, one(&["name"], "bucket")).lands(Lands::Bucket),
     // A presigned GET lets whoever holds the link read the object, outside roll; a presigned PUT
-    // is a write to the bucket (public or not, as an upload's).
+    // is a write to the bucket (public or not, as an upload's). An object's URL is always a GET
+    // (presigned on a private bucket), so it's held the same way, whenever a tool calls it.
     row("POST", "/v1/storage/buckets/{name}/presign", "storage", REVEAL, one(&["name"], "bucket")).lands(Lands::BucketOr(PRESIGNED_GET, presigns_a_read)),
-    row("POST", "/v1/storage/buckets/{name}/url", "storage", REVEAL, one(&["name"], "bucket")),
+    row("POST", "/v1/storage/buckets/{name}/url", "storage", REVEAL, one(&["name"], "bucket")).lands(Lands::BucketOr(PRESIGNED_GET, presigns_a_read)),
     row("POST", "/v1/storage/buckets/{name}/trash/restore", "storage", W, one(&["name"], "bucket")).lands(Lands::Bucket),
-    row("POST", "/v1/storage/buckets/{name}/rules", "storage", ADMIN, one(&["name"], "bucket")),
+    // A preset that lets others read (anyone, or any of the app's signed-in users) makes the
+    // bucket public to the flow guard.
+    row("POST", "/v1/storage/buckets/{name}/rules", "storage", ADMIN, one(&["name"], "bucket")).publishes("bucket", preset_lets_others_read),
     row("GET", "/v1/storage/keys", "storage", R, Tgt::Product),
     row("POST", "/v1/storage/keys", "storage", REVEAL, Tgt::Product),
     row("DELETE", "/v1/storage/keys/{id}", "storage", ADMIN, Tgt::Product),
@@ -3527,6 +3537,14 @@ mod tests {
         assert_eq!((f.row.route, f.row.action("POST", &[], None)), ("/v1/tasks/queues/{name}/", Action::Write));
         let f = find("DELETE", "/v1/storage/{*__private__axum_nest_tail_param}", "/v1/storage/buckets/assets/object").unwrap();
         assert_eq!(f.params.unwrap(), vec![("name".to_string(), "assets".to_string())]);
+        // Storage routes with no tool yet are held by the flow guard from the start: an object's
+        // URL is always a link anyone holding it opens, and a preset that lets others read makes
+        // the bucket public (only `preset` read).
+        let url = by_path("POST", "/v1/storage/buckets/assets/url").unwrap().row;
+        assert!(matches!(url.lands, Some(Lands::BucketOr(_, sends)) if sends(&serde_json::json!({ "key": "a.txt" }))));
+        let (_, preset) = by_path("POST", "/v1/storage/buckets/assets/rules").unwrap().row.publishes.unwrap();
+        assert!(preset(&serde_json::json!({ "preset": "public-read" })) && preset(&serde_json::json!({ "preset": "authenticated-read" })));
+        assert!(!preset(&serde_json::json!({ "preset": "owner-only" })) && !preset(&serde_json::json!({ "preset": "user-folders" })));
         assert!(find("GET", "/v1/tasks/{*rest}", "/v1/tasks/nothing/here/at/all").is_none());
         // Static segments beat parameters; production decides deploy.
         let env = find("PUT", "/v1/secrets/projects/{project}/environments/order", "x").unwrap();

@@ -573,14 +573,16 @@ impl StorageNode {
         let q: String = url::form_urlencoded::Serializer::new(String::new()).append_pair("bucket", name).finish();
         let req = Request::get(format!("{PUBLIC_PATH}?{q}")).body(Body::empty()).map_err(|e| e.to_string())?;
         let resp = self.ask_public(req).await;
-        match resp.status() {
-            StatusCode::OK => {
-                let body = axum::body::to_bytes(resp.into_body(), 1024).await.map_err(|e| e.to_string())?;
-                let v: serde_json::Value = serde_json::from_slice(&body).map_err(|e| e.to_string())?;
-                v["public"].as_bool().map(Some).ok_or_else(|| "storage's owner answered no `public`".to_string())
-            }
-            StatusCode::NOT_FOUND => Ok(None),
-            s => Err(format!("storage's owner answered {s}")),
+        // A 404 is a node without this route (a rolling deploy): it couldn't check.
+        if resp.status() != StatusCode::OK {
+            return Err(format!("storage's owner answered {}", resp.status()));
+        }
+        let body = axum::body::to_bytes(resp.into_body(), 1024).await.map_err(|e| e.to_string())?;
+        let v: serde_json::Value = serde_json::from_slice(&body).map_err(|e| e.to_string())?;
+        match &v["public"] {
+            serde_json::Value::Bool(b) => Ok(Some(*b)),
+            serde_json::Value::Null if v.get("public").is_some() => Ok(None),
+            _ => Err("storage's owner answered no `public`".to_string()),
         }
     }
 
@@ -590,15 +592,12 @@ impl StorageNode {
         self.cluster.dispatch(KEY, req, move |req, guard| node.answer_public(req, guard)).await
     }
 
-    /// Answer a [`PUBLIC_PATH`] question as the owner: `{"public": bool}`, or 404 for no bucket.
+    /// Answer a [`PUBLIC_PATH`] question as the owner: `{"public": bool}`, null for no bucket.
     async fn answer_public(self: Arc<Self>, req: Request, guard: Guard) -> Response {
         let Some(t) = self.tenure_for(guard.epoch()).await else { return roll_cluster::unavailable(Duration::from_secs(1)) };
         let Some(_entered) = t.enter() else { return roll_cluster::unavailable(self.cluster.config().sweep_every) };
         let name = url::form_urlencoded::parse(req.uri().query().unwrap_or_default().as_bytes()).find(|(k, _)| k == "bucket").map(|(_, v)| v.into_owned()).unwrap_or_default();
-        match crate::anyone_reads(&t.store, &name) {
-            Some(public) => axum::Json(serde_json::json!({ "public": public })).into_response(),
-            None => StatusCode::NOT_FOUND.into_response(),
-        }
+        axum::Json(serde_json::json!({ "public": crate::anyone_reads(&t.store, &name) })).into_response()
     }
 
     /// Serve a request here, as the owner (`guard` holds the lease while it runs).

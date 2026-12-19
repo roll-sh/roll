@@ -907,7 +907,9 @@ settings) or where they send (a bucket's notifications and replication), never f
 - A storage bucket made public (decided 2026-12-17, gap review 16): `storage_create_bucket` with
   `public: true`, and `storage_update_bucket` that sets `public: true`, a website, a policy allowing
   anyone (`*`), or loosens or removes the bucket's own public access block. Only those fields are
-  read. Only `/v1/storage` and its tools are guarded: the S3 API is S3's own wire, and roll never
+  read. `POST /v1/storage/buckets/{name}/rules` with the `public-read` or `authenticated-read`
+  preset counts too (decided 2026-12-19, gap review 17; it has no tool yet, so a tool added later
+  is held from the start). Only `/v1/storage` and its tools are guarded: the S3 API is S3's own wire, and roll never
   parses it for the guard.
 - A request whose text lands somewhere anyone reads (`Row::lands`, `catalog::Lands`). Only the
   request's targets and their visibility decide, never its text. roll code's own MCP server holds
@@ -929,7 +931,8 @@ settings) or where they send (a bucket's notifications and replication), never f
   - `storage_presign` (`Lands::BucketOr`, decided 2026-12-19): a presigned GET, which is the
     default, gives a link that anyone holding it can open, so it counts whatever the bucket. A
     presigned PUT is a write to its bucket, so it counts only when that bucket is public. Only
-    `method` is read.
+    `method` is read. `POST /v1/storage/buckets/{name}/url`, an object's URL (always a GET,
+    presigned on a private bucket), is held the same way; it has no tool yet (gap review 17).
   - `apps_set_environment` when it sets `snippets`, `pages` or `maintenance` to something that
     holds text (`Lands::OutWhen`, decided 2026-12-19). That HTML or message is on every visitor's
     page, as a status page's incident is. Clearing them, or `maintenance: true` without a message,
