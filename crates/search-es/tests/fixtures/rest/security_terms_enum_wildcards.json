@@ -1,0 +1,469 @@
+{
+ "description": "_terms_enum narrows a wildcard to the indices its reader may enumerate, as Elasticsearch 9.5.5 does: a reader of one index of three and of none, names beside wildcards, exclusions, _all, and an index under a role query or with the field hidden.",
+ "steps": [
+  {
+   "req": "PUT /esm-te-a1",
+   "body": {
+    "settings": {
+     "index": {
+      "number_of_shards": 1
+     }
+    },
+    "mappings": {
+     "properties": {
+      "tag": {
+       "type": "keyword"
+      },
+      "tenant": {
+       "type": "keyword"
+      },
+      "open": {
+       "type": "keyword"
+      }
+     }
+    }
+   }
+  },
+  {
+   "req": "PUT /esm-te-a1/_doc/1?refresh=true",
+   "body": {
+    "tag": "t-esm-te-a1",
+    "tenant": "a",
+    "open": "o-esm-te-a1"
+   }
+  },
+  {
+   "req": "PUT /esm-te-a2",
+   "body": {
+    "settings": {
+     "index": {
+      "number_of_shards": 1
+     }
+    },
+    "mappings": {
+     "properties": {
+      "tag": {
+       "type": "keyword"
+      },
+      "tenant": {
+       "type": "keyword"
+      },
+      "open": {
+       "type": "keyword"
+      }
+     }
+    }
+   }
+  },
+  {
+   "req": "PUT /esm-te-a2/_doc/1?refresh=true",
+   "body": {
+    "tag": "t-esm-te-a2",
+    "tenant": "a",
+    "open": "o-esm-te-a2"
+   }
+  },
+  {
+   "req": "PUT /esm-te-b1",
+   "body": {
+    "settings": {
+     "index": {
+      "number_of_shards": 1
+     }
+    },
+    "mappings": {
+     "properties": {
+      "tag": {
+       "type": "keyword"
+      },
+      "tenant": {
+       "type": "keyword"
+      },
+      "open": {
+       "type": "keyword"
+      }
+     }
+    }
+   }
+  },
+  {
+   "req": "PUT /esm-te-b1/_doc/1?refresh=true",
+   "body": {
+    "tag": "t-esm-te-b1",
+    "tenant": "a",
+    "open": "o-esm-te-b1"
+   }
+  },
+  {
+   "req": "PUT /_security/role/esm-te-one",
+   "body": {
+    "indices": [
+     {
+      "names": [
+       "esm-te-a1"
+      ],
+      "privileges": [
+       "read"
+      ]
+     }
+    ]
+   }
+  },
+  {
+   "req": "PUT /_security/user/esm-te-one",
+   "body": {
+    "password": "esm-te-password-1",
+    "roles": [
+     "esm-te-one"
+    ]
+   }
+  },
+  {
+   "req": "PUT /_security/role/esm-te-none",
+   "body": {
+    "indices": [
+     {
+      "names": [
+       "esm-zz-*"
+      ],
+      "privileges": [
+       "read"
+      ]
+     }
+    ]
+   }
+  },
+  {
+   "req": "PUT /_security/user/esm-te-none",
+   "body": {
+    "password": "esm-te-password-1",
+    "roles": [
+     "esm-te-none"
+    ]
+   }
+  },
+  {
+   "req": "PUT /_security/role/esm-te-dls",
+   "body": {
+    "indices": [
+     {
+      "names": [
+       "esm-te-a1"
+      ],
+      "privileges": [
+       "read"
+      ],
+      "query": {
+       "term": {
+        "tenant": "a"
+       }
+      }
+     },
+     {
+      "names": [
+       "esm-te-a2"
+      ],
+      "privileges": [
+       "read"
+      ]
+     }
+    ]
+   }
+  },
+  {
+   "req": "PUT /_security/user/esm-te-dls",
+   "body": {
+    "password": "esm-te-password-1",
+    "roles": [
+     "esm-te-dls"
+    ]
+   }
+  },
+  {
+   "req": "PUT /_security/role/esm-te-fls",
+   "body": {
+    "indices": [
+     {
+      "names": [
+       "esm-te-a1"
+      ],
+      "privileges": [
+       "read"
+      ],
+      "field_security": {
+       "grant": [
+        "*"
+       ],
+       "except": [
+        "tag"
+       ]
+      }
+     },
+     {
+      "names": [
+       "esm-te-a2"
+      ],
+      "privileges": [
+       "read"
+      ]
+     }
+    ]
+   }
+  },
+  {
+   "req": "PUT /_security/user/esm-te-fls",
+   "body": {
+    "password": "esm-te-password-1",
+    "roles": [
+     "esm-te-fls"
+    ]
+   }
+  },
+  {
+   "req": "POST /esm-te-*/_terms_enum",
+   "headers": {
+    "Authorization": "Basic ZXNtLXRlLW9uZTplc20tdGUtcGFzc3dvcmQtMQ=="
+   },
+   "body": {
+    "field": "tag"
+   },
+   "note": "_terms_enum as a reader of one index: a wildcard is narrowed to what the reader may enumerate"
+  },
+  {
+   "req": "POST /esm-te-a1/_terms_enum",
+   "headers": {
+    "Authorization": "Basic ZXNtLXRlLW9uZTplc20tdGUtcGFzc3dvcmQtMQ=="
+   },
+   "body": {
+    "field": "tag"
+   },
+   "note": "_terms_enum as a reader of one index: a name"
+  },
+  {
+   "req": "POST /esm-te-b1/_terms_enum",
+   "headers": {
+    "Authorization": "Basic ZXNtLXRlLW9uZTplc20tdGUtcGFzc3dvcmQtMQ=="
+   },
+   "body": {
+    "field": "tag"
+   },
+   "note": "_terms_enum as a reader of one index: a name the reader may not read is refused"
+  },
+  {
+   "req": "POST /esm-te-a1,esm-te-b*/_terms_enum",
+   "headers": {
+    "Authorization": "Basic ZXNtLXRlLW9uZTplc20tdGUtcGFzc3dvcmQtMQ=="
+   },
+   "body": {
+    "field": "tag"
+   },
+   "note": "_terms_enum as a reader of one index: a name and a wildcard"
+  },
+  {
+   "req": "POST /esm-te-a*,-esm-te-a2/_terms_enum",
+   "headers": {
+    "Authorization": "Basic ZXNtLXRlLW9uZTplc20tdGUtcGFzc3dvcmQtMQ=="
+   },
+   "body": {
+    "field": "tag"
+   },
+   "note": "_terms_enum as a reader of one index: a wildcard and an exclusion"
+  },
+  {
+   "req": "POST /esm-te-b1,esm-te-a*/_terms_enum",
+   "headers": {
+    "Authorization": "Basic ZXNtLXRlLW9uZTplc20tdGUtcGFzc3dvcmQtMQ=="
+   },
+   "body": {
+    "field": "tag"
+   },
+   "note": "_terms_enum as a reader of one index: a name the reader may not read beside a wildcard is refused"
+  },
+  {
+   "req": "POST /_all/_terms_enum",
+   "headers": {
+    "Authorization": "Basic ZXNtLXRlLW9uZTplc20tdGUtcGFzc3dvcmQtMQ=="
+   },
+   "body": {
+    "field": "tag"
+   },
+   "note": "_terms_enum as a reader of one index: _all"
+  },
+  {
+   "req": "POST /*/_terms_enum",
+   "headers": {
+    "Authorization": "Basic ZXNtLXRlLW9uZTplc20tdGUtcGFzc3dvcmQtMQ=="
+   },
+   "body": {
+    "field": "tag"
+   },
+   "note": "_terms_enum as a reader of one index: every index"
+  },
+  {
+   "req": "POST /esm-te-*/_terms_enum",
+   "headers": {
+    "Authorization": "Basic ZXNtLXRlLW5vbmU6ZXNtLXRlLXBhc3N3b3JkLTE="
+   },
+   "body": {
+    "field": "tag"
+   },
+   "note": "_terms_enum as a reader of none of them: a wildcard is narrowed to what the reader may enumerate"
+  },
+  {
+   "req": "POST /esm-te-a1/_terms_enum",
+   "headers": {
+    "Authorization": "Basic ZXNtLXRlLW5vbmU6ZXNtLXRlLXBhc3N3b3JkLTE="
+   },
+   "body": {
+    "field": "tag"
+   },
+   "note": "_terms_enum as a reader of none of them: a name"
+  },
+  {
+   "req": "POST /esm-te-b1/_terms_enum",
+   "headers": {
+    "Authorization": "Basic ZXNtLXRlLW5vbmU6ZXNtLXRlLXBhc3N3b3JkLTE="
+   },
+   "body": {
+    "field": "tag"
+   },
+   "note": "_terms_enum as a reader of none of them: a name the reader may not read is refused"
+  },
+  {
+   "req": "POST /esm-te-a1,esm-te-b*/_terms_enum",
+   "headers": {
+    "Authorization": "Basic ZXNtLXRlLW5vbmU6ZXNtLXRlLXBhc3N3b3JkLTE="
+   },
+   "body": {
+    "field": "tag"
+   },
+   "note": "_terms_enum as a reader of none of them: a name and a wildcard"
+  },
+  {
+   "req": "POST /esm-te-a*,-esm-te-a2/_terms_enum",
+   "headers": {
+    "Authorization": "Basic ZXNtLXRlLW5vbmU6ZXNtLXRlLXBhc3N3b3JkLTE="
+   },
+   "body": {
+    "field": "tag"
+   },
+   "note": "_terms_enum as a reader of none of them: a wildcard and an exclusion"
+  },
+  {
+   "req": "POST /esm-te-b1,esm-te-a*/_terms_enum",
+   "headers": {
+    "Authorization": "Basic ZXNtLXRlLW5vbmU6ZXNtLXRlLXBhc3N3b3JkLTE="
+   },
+   "body": {
+    "field": "tag"
+   },
+   "note": "_terms_enum as a reader of none of them: a name the reader may not read beside a wildcard is refused"
+  },
+  {
+   "req": "POST /_all/_terms_enum",
+   "headers": {
+    "Authorization": "Basic ZXNtLXRlLW5vbmU6ZXNtLXRlLXBhc3N3b3JkLTE="
+   },
+   "body": {
+    "field": "tag"
+   },
+   "note": "_terms_enum as a reader of none of them: _all"
+  },
+  {
+   "req": "POST /*/_terms_enum",
+   "headers": {
+    "Authorization": "Basic ZXNtLXRlLW5vbmU6ZXNtLXRlLXBhc3N3b3JkLTE="
+   },
+   "body": {
+    "field": "tag"
+   },
+   "note": "_terms_enum as a reader of none of them: every index"
+  },
+  {
+   "req": "POST /esm-te-a*/_terms_enum",
+   "headers": {
+    "Authorization": "Basic ZXNtLXRlLWRsczplc20tdGUtcGFzc3dvcmQtMQ=="
+   },
+   "body": {
+    "field": "tag"
+   },
+   "note": "a wildcard over an index the reader may not enumerate (a role query) and one it may: only the second's terms"
+  },
+  {
+   "req": "POST /esm-te-a*/_terms_enum",
+   "headers": {
+    "Authorization": "Basic ZXNtLXRlLWRsczplc20tdGUtcGFzc3dvcmQtMQ=="
+   },
+   "body": {
+    "field": "open"
+   },
+   "note": "and a field it sees on both"
+  },
+  {
+   "req": "POST /esm-te-a*/_terms_enum",
+   "headers": {
+    "Authorization": "Basic ZXNtLXRlLWZsczplc20tdGUtcGFzc3dvcmQtMQ=="
+   },
+   "body": {
+    "field": "tag"
+   },
+   "note": "a wildcard over an index the reader may not enumerate (the field is hidden) and one it may: only the second's terms"
+  },
+  {
+   "req": "POST /esm-te-a*/_terms_enum",
+   "headers": {
+    "Authorization": "Basic ZXNtLXRlLWZsczplc20tdGUtcGFzc3dvcmQtMQ=="
+   },
+   "body": {
+    "field": "open"
+   },
+   "note": "and a field it sees on both"
+  },
+  {
+   "req": "POST /esm-te-*/_terms_enum",
+   "headers": {
+    "Authorization": "Basic ZXNtLXRlLW9uZTplc20tdGUtcGFzc3dvcmQtMQ=="
+   },
+   "body": {
+    "field": "tag",
+    "index_filter": {
+     "match_all": {}
+    }
+   },
+   "note": "with an index_filter"
+  },
+  {
+   "req": "DELETE /_security/user/esm-te-one"
+  },
+  {
+   "req": "DELETE /_security/role/esm-te-one"
+  },
+  {
+   "req": "DELETE /_security/user/esm-te-none"
+  },
+  {
+   "req": "DELETE /_security/role/esm-te-none"
+  },
+  {
+   "req": "DELETE /_security/user/esm-te-dls"
+  },
+  {
+   "req": "DELETE /_security/role/esm-te-dls"
+  },
+  {
+   "req": "DELETE /_security/user/esm-te-fls"
+  },
+  {
+   "req": "DELETE /_security/role/esm-te-fls"
+  },
+  {
+   "req": "DELETE /esm-te-a1"
+  },
+  {
+   "req": "DELETE /esm-te-a2"
+  },
+  {
+   "req": "DELETE /esm-te-b1"
+  }
+ ]
+}

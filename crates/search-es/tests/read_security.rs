@@ -3798,9 +3798,7 @@ async fn a_loopback_remote_reads_exactly_as_the_local_request() {
         }
         let terms = count(&looped, "terms enum").1;
         match *reader {
-            // (`_terms_enum` narrows no wildcard: a reader of one index is refused `it*` on
-            // both names, which the comparison above holds.)
-            "a wildcard and an exclusion" if terms.contains("u9") || !terms.contains("t1") => failures.push(format!("{reader}: terms through the loopback {terms}")),
+            "a wildcard, a reader of one index" | "a wildcard and an exclusion" if terms.contains("u9") || !terms.contains("t1") => failures.push(format!("{reader}: terms through the loopback {terms}")),
             "a wildcard, a reader of both" if !terms.contains("u9") => failures.push(format!("{reader}: terms through the loopback {terms}")),
             _ => {}
         }
@@ -3924,4 +3922,75 @@ async fn a_loopback_remote_reads_exactly_as_the_local_request() {
     // A superuser's is searched, its hits rated by the index's own name (one of four is rated).
     let (s, text) = send(&c, "POST", "/loop:items/_rank_eval", eval, &Sender::Auth(None)).await;
     assert!(s == 200 && text.contains(r#""metric_score":0.25"#) && text.contains(r#""_index":"loop:items""#), "_rank_eval over a remote, a superuser: {s} {text}");
+}
+
+/// `_terms_enum` narrows a wildcard to the indices its reader may enumerate, as Elasticsearch
+/// 9.5.5 does (roll refused the request, naming the others). What it answers then is only
+/// that: never a term of an index the wildcard reached and the reader may not read, of one
+/// its role query keeps it from enumerating, or of a field hidden from it there. A name the
+/// reader may not read still refuses the request, wherever it stands, and the same holds
+/// through a loopback remote and under roll's per-index route.
+#[tokio::test]
+async fn a_terms_enum_wildcard_lists_only_what_its_reader_may_enumerate() {
+    let c = Cluster::in_memory("tewild").await;
+    let mapping = r#"{"settings":{"number_of_shards":1},"mappings":{"properties":{"tag":{"type":"keyword"},"tenant":{"type":"keyword"},"open":{"type":"keyword"}}}}"#;
+    for i in ["te-a1", "te-a2", "te-b1"] {
+        assert_eq!(call(&c, "PUT", &format!("/{i}"), mapping, None).await.0, 200);
+        assert_eq!(call(&c, "PUT", &format!("/{i}/_doc/1?refresh=true"), &format!(r#"{{"tag":"t-{i}","tenant":"a","open":"o-{i}"}}"#), None).await.0, 201);
+    }
+    for (m, u, b) in [
+        ("PUT", "/_cluster/settings", r#"{"persistent":{"cluster.remote.loop.seeds":["127.0.0.1:9300"]}}"#),
+        ("PUT", "/_security/role/one", r#"{"indices":[{"names":["te-a1"],"privileges":["read"]}]}"#),
+        ("PUT", "/_security/role/none", r#"{"indices":[{"names":["zz-*"],"privileges":["read"]}]}"#),
+        ("PUT", "/_security/role/dls", r#"{"indices":[{"names":["te-a1"],"privileges":["read"],"query":{"term":{"tenant":"a"}}},{"names":["te-a2"],"privileges":["read"]}]}"#),
+        ("PUT", "/_security/role/fls", r#"{"indices":[{"names":["te-a1"],"privileges":["read"],"field_security":{"grant":["*"],"except":["tag"]}},{"names":["te-a2"],"privileges":["read"]}]}"#),
+    ] {
+        let (s, v) = call(&c, m, u, b, None).await;
+        assert!(s < 300, "{m} {u}: {s} {}", v.to_json());
+    }
+    for u in ["one", "none", "dls", "fls"] {
+        assert_eq!(call(&c, "PUT", &format!("/_security/user/{u}"), &format!(r#"{{"password":"{u}-password-1","roles":["{u}"]}}"#), None).await.0, 200);
+    }
+    let user = |u: &str| Sender::Auth(Some(basic(u)));
+    // Reader, expression, field: the status, and the terms and shards of an answer.
+    let rows: Vec<(&str, Sender, &str, &str, u16, &[&str], i64)> = vec![
+        ("a reader of one index", user("one"), "te-*", "tag", 200, &["t-te-a1"], 1),
+        ("a reader of one index", user("one"), "te-a1", "tag", 200, &["t-te-a1"], 1),
+        ("a reader of one index", user("one"), "te-b1", "tag", 403, &[], 0),
+        ("a reader of one index", user("one"), "te-a1,te-b*", "tag", 200, &["t-te-a1"], 1),
+        ("a reader of one index", user("one"), "te-a*,-te-a2", "tag", 200, &["t-te-a1"], 1),
+        ("a reader of one index", user("one"), "te-b1,te-a*", "tag", 403, &[], 0),
+        ("a reader of one index", user("one"), "_all", "tag", 200, &["t-te-a1"], 1),
+        ("a reader of one index", user("one"), "*", "tag", 200, &["t-te-a1"], 1),
+        ("a reader of none", user("none"), "te-*", "tag", 200, &[], 0),
+        ("a reader of none", user("none"), "te-a1", "tag", 403, &[], 0),
+        ("a reader of none", user("none"), "te-a1,te-b*", "tag", 403, &[], 0),
+        ("a reader of none", user("none"), "_all", "tag", 200, &[], 0),
+        // An index the wildcard reaches and the reader may read, but not enumerate.
+        ("a role query on one of two", user("dls"), "te-a*", "tag", 200, &["t-te-a2"], 1),
+        ("a role query on one of two", user("dls"), "te-*", "open", 200, &["o-te-a2"], 1),
+        ("the field hidden on one of two", user("fls"), "te-a*", "tag", 200, &["t-te-a2"], 1),
+        ("the field hidden on one of two", user("fls"), "te-*", "open", 200, &["o-te-a1", "o-te-a2"], 2),
+        // The same through a loopback remote, and under the per-index route.
+        ("a reader of one index, through a loopback", user("one"), "loop:te-*", "tag", 200, &["t-te-a1"], 1),
+        ("a reader of one index, through a loopback", user("one"), "loop:te-b1", "tag", 403, &[], 0),
+        ("a reader of none, through a loopback", user("none"), "loop:te-*", "tag", 200, &[], 0),
+        ("a role query on one of two, through a loopback", user("dls"), "loop:te-a*", "tag", 200, &["t-te-a2"], 1),
+        ("the per-index route", Sender::Scoped("te-a1"), "te-*", "tag", 200, &["t-te-a1"], 1),
+        ("the per-index route", Sender::Scoped("te-a1"), "te-b1", "tag", 403, &[], 0),
+        ("a reader of everything", Sender::Auth(None), "te-*", "tag", 200, &["t-te-a1", "t-te-a2", "t-te-b1"], 3),
+    ];
+    let mut failures: Vec<String> = Vec::new();
+    for (reader, who, index, field, status, terms, shards) in &rows {
+        let (s, text) = send(&c, "POST", &format!("/{index}/_terms_enum"), &format!(r#"{{"field":"{field}"}}"#), who).await;
+        let v = parse(text.as_bytes()).ok().flatten().unwrap_or(Value::Null);
+        let got: Vec<&str> = v.get("terms").and_then(Value::as_array).map(|a| a.iter().filter_map(Value::as_str).collect()).unwrap_or_default();
+        let total = v.pointer(&["_shards", "total"]).and_then(Value::as_i64).unwrap_or(0);
+        // A refusal holds no term at all; an answer holds exactly the expected terms.
+        let right = s == *status && if *status == 200 { got == *terms && total == *shards } else { !text.contains("t-te-") && !text.contains("o-te-") };
+        if !right {
+            failures.push(format!("{reader}, {index} [{field}]: {s} {text}\n  expected {status} {terms:?} over {shards} shards"));
+        }
+    }
+    assert!(failures.is_empty(), "{} rows:\n{}", failures.len(), failures.join("\n"));
 }
