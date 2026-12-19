@@ -184,6 +184,8 @@ pub fn router(s: Arc<Secrets>) -> Router {
         .route(&format!("{P}/cas/{{id}}/est"), get(est_settings))
         .route(&format!("{P}/cas/{{id}}/est/bindings"), post(add_est_binding))
         .route(&format!("{P}/cas/{{id}}/est/bindings/{{binding}}"), axum::routing::delete(revoke_est_binding).patch(edit_est_binding))
+        .route(&format!("{P}/cas/{{id}}/est/proxies"), post(add_est_proxy))
+        .route(&format!("{P}/cas/{{id}}/est/proxies/{{proxy}}"), axum::routing::delete(remove_est_proxy))
         .route("/v1/secrets/crl/{id}", get(crl))
         .route("/v1/secrets/ocsp/{id}", post(ocsp_post).layer(axum::extract::DefaultBodyLimit::max(crate::ocsp::REQUEST_MAX)))
         .route("/v1/secrets/ocsp/{id}/{*request}", get(ocsp_get))
@@ -2232,6 +2234,18 @@ async fn add_est_binding(State(s): S, Who(c): Who, Path((project, id)): Path<(St
 async fn edit_est_binding(State(s): S, Who(c): Who, Path((project, id, binding)): Path<(String, String, String)>, b: Bytes) -> crate::Result<Response> {
     let e: crate::est::EditBinding = body(&b)?;
     Ok(ok(blocking(s, move |s| s.edit_est_binding(&project, &id, &binding, e, &c)).await?))
+}
+
+/// A TLS proxy the CA trusts to pass on a device's certificate: an `hmac` proxy's secret is in
+/// this answer only.
+async fn add_est_proxy(State(s): S, Who(c): Who, Path((project, id)): Path<(String, String)>, b: Bytes) -> crate::Result<Response> {
+    let n: crate::est_proxy::NewProxy = body(&b)?;
+    Ok(secret_response(created(blocking(s, move |s| s.add_est_proxy(&project, &id, n, &c)).await?)))
+}
+
+async fn remove_est_proxy(State(s): S, Who(c): Who, Path((project, id, proxy)): Path<(String, String, String)>) -> crate::Result<Response> {
+    blocking(s, move |s| s.remove_est_proxy(&project, &id, &proxy, &c)).await?;
+    Ok(StatusCode::NO_CONTENT.into_response())
 }
 
 async fn revoke_est_binding(State(s): S, Who(c): Who, Path((project, id, binding)): Path<(String, String, String)>) -> crate::Result<Response> {
