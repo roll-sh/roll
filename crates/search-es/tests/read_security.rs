@@ -3093,7 +3093,7 @@ async fn a_masked_field_never_answers_its_clear_value() {
         (
             "PUT",
             "/m".to_string(),
-            r#"{"settings":{"number_of_shards":1},"mappings":{"runtime":{"rt":{"type":"keyword","script":"emit('rt')"}},"properties":{"docid":{"type":"keyword"},"pii":{"type":"keyword","copy_to":"all"},"all":{"type":"text","fields":{"kw":{"type":"keyword"}}},"kwn":{"type":"keyword"},"name":{"type":"text","fields":{"kw":{"type":"keyword"}}},"tags":{"type":"keyword"},"email":{"type":"text","fields":{"keyword":{"type":"keyword"}}},"txt":{"type":"text","term_vector":"with_positions_offsets","store":true},"sha":{"type":"keyword"},"rx":{"type":"keyword"},"sugg":{"type":"completion"}}}}"#.to_string(),
+            r#"{"settings":{"number_of_shards":1},"mappings":{"properties":{"docid":{"type":"keyword"},"pii":{"type":"keyword","copy_to":"all"},"all":{"type":"text","fields":{"kw":{"type":"keyword"}}},"kwn":{"type":"keyword"},"name":{"type":"text","fields":{"kw":{"type":"keyword"}}},"tags":{"type":"keyword"},"email":{"type":"text","fields":{"keyword":{"type":"keyword"}}},"txt":{"type":"text","term_vector":"with_positions_offsets","store":true},"sha":{"type":"keyword"},"rx":{"type":"keyword"},"sugg":{"type":"completion"}}}}"#.to_string(),
         ),
         ("PUT", "/m/_doc/1?refresh=true".to_string(), r#"{"docid":"d1","pii":"zqxcanarypii","name":"Zqxcanary Person","tags":["zqxcanarytwo","zqxcanaryone"],"email":"zqxcanary@example.com","txt":"zqxcanary words here","sha":"zqxcanarysha","rx":"zqxcanaryrx"}"#.to_string()),
         ("PUT", "/m/_doc/2?refresh=true".to_string(), r#"{"docid":"d2","pii":"zqxcanaryother","name":"Zqxcanary Other","tags":["zqxcanarythree"],"email":"zqxcanary2@example.com","txt":"zqxcanary more words","sha":"zqxcanarysha2","rx":"zqxcanaryry"}"#.to_string()),
@@ -3203,14 +3203,21 @@ async fn a_masked_field_never_answers_its_clear_value() {
         assert!(s == 200 && hits_of(&v) == Some(0), "{q} matched a masked field by its clear value: {s} {}", v.to_json());
     }
     // Nor by its hash, nor `exists`, as on OpenSearch 3.9.0: the hashed values are for what
-    // reads a value, never for a query (the index maps a runtime field, so queries do look
-    // runtime fields up here).
-    for q in [format!(r#"{{"term":{{"pii":"{pii}"}}}}"#), format!(r#"{{"prefix":{{"pii":"{}"}}}}"#, &pii[..6]), r#"{"wildcard":{"pii":"*"}}"#.to_string(), r#"{"exists":{"field":"name.kw"}}"#.to_string()] {
-        let (s, v) = call_as(&c, "POST", "/m/_search", &format!(r#"{{"size":0,"query":{q}}}"#), mk.clone()).await;
-        assert!(s == 200 && hits_of(&v) == Some(0), "{q} matched a masked field: {s} {}", v.to_json());
+    // reads a value, never for a query. With a `derived` field in the request (queries look
+    // the search's computed fields up then) the same, whatever the derived field is named.
+    let derived = r#""derived":{"dv":{"type":"keyword","script":{"source":"emit('dv')"}}}"#;
+    for q in [format!(r#"{{"term":{{"pii":"{pii}"}}}}"#), format!(r#"{{"prefix":{{"pii":"{}"}}}}"#, &pii[..6]), r#"{"wildcard":{"pii":"*"}}"#.to_string(), r#"{"exists":{"field":"pii"}}"#.to_string(), r#"{"exists":{"field":"name.kw"}}"#.to_string(), r#"{"term":{"pii":"zqxcanarypii"}}"#.to_string()] {
+        for body in [format!(r#"{{"size":0,"query":{q}}}"#), format!(r#"{{"size":0,{derived},"query":{q}}}"#)] {
+            let (s, v) = call_as(&c, "POST", "/m/_search", &body, mk.clone()).await;
+            assert!(s == 200 && hits_of(&v) == Some(0), "{body} matched a masked field: {s} {}", v.to_json());
+        }
     }
-    let (s, v) = call_as(&c, "POST", "/m/_search", r#"{"size":0,"query":{"term":{"rt":"rt"}}}"#, mk.clone()).await;
-    assert!(s == 200 && hits_of(&v) == Some(2), "the mapping's own runtime field is still searched: {s} {}", v.to_json());
+    let (s, v) = call_as(&c, "POST", "/m/_search", &format!(r#"{{"size":0,{derived},"query":{{"term":{{"dv":"dv"}}}}}}"#), mk.clone()).await;
+    assert!(s == 200 && hits_of(&v) == Some(2), "the request's own derived field is still searched: {s} {}", v.to_json());
+    // A derived field that reads a masked field, or takes its name, reads the hash.
+    let reads = r#"{"_source":false,"derived":{"dv":{"type":"keyword","script":{"source":"emit(doc['pii'].value)"}},"name":{"type":"keyword","script":{"source":"emit(params._source.name)"}}},"fields":["dv","name"],"aggs":{"a":{"terms":{"field":"dv"}},"b":{"terms":{"field":"name"}}}}"#;
+    let (s, text) = call_bytes(&c, "POST", "/m/_search", reads, mk.clone()).await;
+    assert!(s == 200 && !text.to_lowercase().contains(CANARY) && text.contains(&pii) && text.contains(&name), "derived fields over masked ones: {s} {text}");
     for q in ["source=m | where pii = 'zqxcanarypii' | fields docid", "source=m | where like(pii, 'zqx%') | fields docid"] {
         let (s, v) = call_as(&c, "POST", "/_plugins/_ppl", &format!(r#"{{"query":"{q}"}}"#), mk.clone()).await;
         assert!(s == 200 && v.get("total").and_then(Value::as_i64) == Some(0), "{q}: {s} {}", v.to_json());
