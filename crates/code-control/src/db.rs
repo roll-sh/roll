@@ -229,7 +229,8 @@ pub fn now_ms() -> i64 {
 }
 
 const REPO_COLS: &str = "r.id, r.owner_id, o.name, r.name, r.description, r.visibility, r.source, r.default_branch, \
-                         r.land_policy, r.required_checks, r.github, r.import, r.created_at, r.updated_at, r.preview_rules, r.remote, o.kind";
+                         r.land_policy, r.required_checks, r.github, r.import, r.created_at, r.updated_at, r.preview_rules, r.remote, o.kind, \
+                         r.land_methods, r.default_land_method";
 
 fn repo_row(r: &Row<'_>) -> code_sql::Result<RepoRow> {
     Ok(RepoRow {
@@ -250,6 +251,9 @@ fn repo_row(r: &Row<'_>) -> code_sql::Result<RepoRow> {
         preview_rules: r.get::<_, Option<String>>(14)?.and_then(|s| serde_json::from_str(&s).ok()).unwrap_or_default(),
         remote: r.get::<_, Option<String>>(15)?.and_then(|s| serde_json::from_str(&s).ok()),
         owner_kind: OwnerKind::parse(&r.get::<_, String>(16)?),
+        // None stored: both, rebasing unless chosen (as every repo did before they were kept).
+        land_methods: r.get::<_, Option<String>>(17)?.and_then(|s| serde_json::from_str(&s).ok()).unwrap_or_else(|| vec!["rebase".into(), "squash".into()]),
+        default_land_method: r.get::<_, Option<String>>(18)?.unwrap_or_else(|| "rebase".into()),
     })
 }
 
@@ -813,6 +817,10 @@ const COLUMNS: &[(&str, &str, &str)] = &[
     ("changes", "land_method", "TEXT"),
     // The person who answers for a change (an owner id; GitHub's assignee).
     ("changes", "assignee", "TEXT"),
+    // How a repo's pull requests may land (a JSON list of `squash::METHODS`) and which by default;
+    // none: both, rebasing.
+    ("repos", "land_methods", "TEXT"),
+    ("repos", "default_land_method", "TEXT"),
     // The default branch's head a change landed onto (a changeset id): a revert undoes what's
     // between it and `landed_as`. NULL for a change that landed before roll kept it.
     ("changes", "landed_onto", "TEXT"),
@@ -1369,13 +1377,15 @@ impl Db {
         self.write(|c| {
             c.execute(
                 "UPDATE repos SET description = ?, visibility = ?, default_branch = ?, land_policy = ?, required_checks = ?, \
-                 github = ?, import = ?, updated_at = ? WHERE id = ?",
+                 land_methods = ?, default_land_method = ?, github = ?, import = ?, updated_at = ? WHERE id = ?",
                 params![
                     r.description,
                     r.visibility.as_str(),
                     r.default_branch,
                     r.land_policy.as_str(),
                     json(&r.required_checks),
+                    json(&r.land_methods),
+                    r.default_land_method,
                     r.github.as_ref().map(json),
                     r.import.as_ref().map(json),
                     now(),

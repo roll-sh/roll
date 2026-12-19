@@ -558,7 +558,8 @@ export function CodeChange({ fullName, id }: { fullName: string; id: string }) {
                   </button>
                 )}
                 {/* A writer's (the API refuses anyone else's land or queue). */}
-                {canLand && writer && (
+                {/* Only where the repo allows both ways (its merge methods). */}
+                {canLand && writer && (r.land_methods?.length ?? 2) > 1 && (
                   <button
                     type="button"
                     aria-pressed={squash}

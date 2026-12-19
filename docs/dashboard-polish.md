@@ -3170,13 +3170,23 @@ The twenty-second review (of #2723-#2724, and a pass over repo browsing) found, 
   recently updated; back to in flight first, or the board's order); a sorted list keeps the
   server's order and pages by number.
 
+## A repo's merge methods (#3049)
+
+- A repo says how its pull requests may land (GitHub's "Allow squash merging", "Allow rebase
+  merging"): `land_methods` (`rebase`, `squash` or both) and `default_land_method`, on the repo and
+  through its `PATCH` (a default left out moves to the one left; none is a 400). A land, enqueue or
+  auto-land request for a way the repo doesn't allow is a 400 `method_not_allowed`; a pull request
+  lands by its own choice while the repo allows it, else by the default (`Code::land_method_of`,
+  in `land_tip`), and `Change.land_method` says which. The repo's settings have a Merge methods row
+  (a box each, and which is the default); a pull request's Squash toggle shows only where both are
+  allowed.
+
 ## Next
 
 Ranked by what a person notices first. The top item is in progress.
 
 1. **What a GitHub or GitLab user misses first** (the thirty-sixth review, ranked):
-   - A merge method per repo (which methods a repo allows, and its default); a merge commit (the
-     lander fast-forwards merges only).
+   - A merge commit as a merge method (the lander replays commits; it makes no merge commit).
    - Milestones: a milestone by its title in search (`milestone:"v1"`), a milestone column in the
      lists, `milestone` webhook events; labels with colours from a repo catalogue (colours a person picks aren't among
      AGENTS.md's colour exceptions: the user's call first).
