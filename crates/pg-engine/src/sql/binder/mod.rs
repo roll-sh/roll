@@ -1698,7 +1698,7 @@ impl<'b, 'a> Binder<'b, 'a> {
         // (A value made a composite whose fields are of domains owes them their checks:
         // `with_field_domains`. Nothing to do where no composite type has such a field, or
         // the value is of the type already.)
-        if self.cat.composite_domains.is_empty() || !matches!(to, DataType::Row(_) | DataType::Array(_)) || e.ty() == *to {
+        if self.cat.no_field_domains() || !matches!(to, DataType::Row(_) | DataType::Array(_)) || e.ty() == *to {
             return self.coerce_unchecked(e, to, cc, err);
         }
         // (A ROW() is coerced field by field, each to its domain: nothing more to check. A
@@ -1980,8 +1980,11 @@ impl<'b, 'a> Binder<'b, 'a> {
                 // (The fields of domains: each column is coerced to its field's type, a
                 // domain's with its constraints, coerce_record_to_complex; shown as the
                 // casts they are, `ROW((x)::d, ..)::t`.)
-                let field_domains = to.row_oid().and_then(|o| self.cat.composite_domains.get(&o).cloned());
-                for (i, (fname, ft)) in tf.iter().enumerate() {
+                let field_domains = match to {
+                    DataType::Row(r) => self.cat.row_field_domains(r),
+                    _ => None,
+                };
+                for (i, (_, ft)) in tf.iter().enumerate() {
                     let item = items.next().ok_or_else(|| cannot("few"))?;
                     // (A column that can't be coerced: coerce_record_to_complex's error.)
                     let from_col = item.ty();
@@ -1990,7 +1993,7 @@ impl<'b, 'a> Binder<'b, 'a> {
                             format!("Cannot cast type {} to {} in column {}.", from_col.display(), ft.display(), i + 1),
                         )
                     };
-                    let domain = field_domains.as_ref().and_then(|m| m.get(fname)).copied();
+                    let domain = field_domains.as_ref().and_then(|d| d.get(i).copied().flatten());
                     // (A literal for a field of an array of a domain is read as that array
                     // type, its elements checked now: `literal_domain_check`.)
                     let lit = (domain.is_some() && matches!(item, Expr::Const(Value::Text(_), DataType::Unknown))).then(|| item.clone());
@@ -2228,8 +2231,7 @@ impl<'b, 'a> Binder<'b, 'a> {
             // each column of `(r).*`).
             Expr::Field(base, i, _) => {
                 let DataType::Row(r) = base.ty() else { return None };
-                let (name, _) = r.fields.get(*i)?;
-                return self.cat.composite_domains.get(&r.oid)?.get(name).copied();
+                return self.cat.row_field_domains(&r)?.get(*i).copied().flatten();
             }
             // A set-returning function in the select list: a user function's declared result,
             // a polymorphic built-in's as its arguments fix it (unnest() of an array of a

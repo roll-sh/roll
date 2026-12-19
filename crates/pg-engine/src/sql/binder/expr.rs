@@ -1685,8 +1685,7 @@ impl Binder<'_, '_> {
         // with its constraints.)
         let d = d.or_else(|| match &f.ret {
             DataType::Row(r) if r.oid != 0 && r.fields.len() == n && n > 1 => {
-                let name = r.fields.get(i).map(|(name, _)| name.as_str()).unwrap_or_default();
-                self.cat.composite_domains.get(&r.oid).and_then(|m| m.get(name)).copied()
+                self.cat.row_field_domains(r).and_then(|d| d.get(i).copied().flatten())
             }
             _ => None,
         });
@@ -1782,7 +1781,7 @@ impl Binder<'_, '_> {
     /// its type, a domain's with its constraints. None: no field of a domain at any depth
     /// (and nothing looked up where no composite type has one).
     pub(crate) fn composite_coerce(&mut self, ty: &DataType) -> Result<Option<Arc<crate::sql::expr::DomainCoerce>>> {
-        if self.cat.composite_domains.is_empty() {
+        if self.cat.no_field_domains() {
             return Ok(None);
         }
         let (row, array) = match ty {
@@ -1794,10 +1793,11 @@ impl Binder<'_, '_> {
             _ => return Ok(None),
         };
         crate::stack::check()?;
-        let domains = self.cat.composite_domains.get(&row.oid).cloned();
+        // (A composite type's fields, or a table's row type's: its columns.)
+        let domains = self.cat.row_field_domains(&row);
         let mut fields = Vec::new();
-        for (i, (name, ft)) in row.fields.iter().enumerate() {
-            let c = match domains.as_ref().and_then(|m| m.get(name)).copied() {
+        for (i, (_, ft)) in row.fields.iter().enumerate() {
+            let c = match domains.as_ref().and_then(|d| d.get(i).copied().flatten()) {
                 Some(d) => self.domain_coerce(d)?,
                 None => self.composite_coerce(ft)?,
             };

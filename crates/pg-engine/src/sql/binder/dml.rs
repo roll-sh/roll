@@ -2220,7 +2220,7 @@ impl Binder<'_, '_> {
                 })?;
                 // (A field of a domain: what is assigned to it is coerced to the domain,
                 // constraints and all; a literal for an array of one is read as that type.)
-                match self.cat.composite_domains.get(&fields.oid).and_then(|m| m.get(&field)).copied() {
+                match self.cat.row_field_domains(&fields).and_then(|d| d.get(i).copied().flatten()) {
                     Some(d) => match &lit {
                         Some(l) if self.cat.domain_type(d).is_some_and(|(_, array)| array) => self.literal_domain_check(l, v, Some(d))?,
                         _ => self.domain_check(v, d)?,

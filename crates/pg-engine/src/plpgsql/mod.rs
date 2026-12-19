@@ -1426,7 +1426,7 @@ fn run_routine(
     // (So does one of a composite type whose fields are of domains: `Binder::composite_coerce`.
     // No binder is made where no composite type has such a field.)
     let fields = |ty: &DataType| -> Result<_> {
-        if !matches!(ty, DataType::Row(_) | DataType::Array(_)) || ctx.with_catalog(|c| c.composite_domains.is_empty()) {
+        if !matches!(ty, DataType::Row(_) | DataType::Array(_)) || ctx.with_catalog(|c| c.no_field_domains()) {
             return Ok(None);
         }
         Binder::new(ctx, Vec::new()).composite_coerce(ty)
@@ -2913,7 +2913,7 @@ impl<'c, 'a> Interp<'c, 'a> {
                     // (A composite whose fields are of domains: what is assigned to the
                     // variable, or to one of its fields, is checked against them.)
                     None if matches!(ty, DataType::Row(_) | DataType::Array(_))
-                        && !self.cx().with_catalog(|c| c.composite_domains.is_empty()) =>
+                        && !self.cx().with_catalog(|c| c.no_field_domains()) =>
                     {
                         Binder::new(&self.cx(), Vec::new()).composite_coerce(&ty)?
                     }
