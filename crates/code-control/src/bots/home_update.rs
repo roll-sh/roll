@@ -1,0 +1,134 @@
+//! A turn whose home runs an older roll than the turn needs (docs/code/bots.md, "An older home").
+//!
+//! A daemon names what it does in its hello's `features` (`agent_proto::feature`); an older one
+//! accepts `bot.start` and drops the fields it doesn't know, so a turn would run without its
+//! platform tools or its `full_access` and nobody would know. Before `bot.start`, the turn asks
+//! [`bring_up`] about every feature it would use that the home didn't name:
+//!
+//! - **The bot's own sandbox** moves to the server's current sandbox image, at once when nothing
+//!   runs on it, else once its work is done (never under a running thread). The turn is held
+//!   ("Updating @rollie's sandbox…") until its daemon says hello with the feature.
+//! - **A person's machine** (or another sandbox) is theirs to update: the turn runs without the
+//!   feature and its prompt says, in one line, what to run there.
+//! - **Nothing to move to** (the server's image is that old too), or an update that doesn't come
+//!   back within [`UPDATE_WAIT`]: the turn runs without it and says so, and roll logs it for the
+//!   operator.
+
+use super::BotRow;
+use crate::agents::sandbox::Desired;
+use crate::agents::store::{self as mirror, MachineRow};
+use crate::db::now;
+use crate::{Code, Result};
+use agent_proto::feature;
+use serde_json::{Value, json};
+use std::time::Duration;
+
+/// How long a turn waits for its sandbox's update before it runs without what it needed (s).
+pub(crate) const UPDATE_WAIT: i64 = 10 * 60;
+/// How long after asking for an update the old daemon's hello is still the old one's (s).
+const RESTART_WAIT: i64 = 3 * 60;
+/// The step state's key for what this module asked.
+const STATE: &str = "home_update";
+
+/// What the dispatch does about a home that lacks what the turn needs.
+#[derive(Debug)]
+pub(crate) enum OnHome {
+    /// Held with this line until the home is up to date.
+    Hold { text: String, after: Duration },
+    /// Try again shortly, with nothing new to say (its daemon is reconnecting).
+    Again(Duration),
+    /// Run without the missing features; the line goes in the turn's prompt.
+    Without(String),
+}
+
+/// What of `needs` the home's daemon didn't name in its last hello.
+pub(crate) fn missing(m: &MachineRow, needs: &[&'static str]) -> Vec<&'static str> {
+    needs.iter().copied().filter(|f| !m.info.as_ref().is_some_and(|i| i.has(f))).collect()
+}
+
+/// The features the turn would use: roll's platform, and `full_access` on its own sandbox.
+pub(crate) fn needs(platform: bool, full_access: bool) -> Vec<&'static str> {
+    [platform.then_some(feature::BOT_MORE_MCP), full_access.then_some(feature::BOT_RUNTIME_MODE)].into_iter().flatten().collect()
+}
+
+/// What the person would miss, in words.
+fn what(missing: &[&str]) -> String {
+    let words: Vec<&str> = missing
+        .iter()
+        .map(|f| match *f {
+            feature::BOT_MORE_MCP => "roll's platform tools (databases, Redis, storage and the rest)",
+            feature::BOT_RUNTIME_MODE => "full access on its own sandbox",
+            other => other,
+        })
+        .collect();
+    words.join(" and ")
+}
+
+/// Decide what the turn does about `missing` on `m` (see the module doc). `state` is the dispatch
+/// step's own, kept across its waits.
+pub(crate) async fn bring_up(code: &Code, bot: &BotRow, m: &MachineRow, missing: &[&str], state: &mut Value) -> Result<OnHome> {
+    let handle = &bot.handle;
+    let what = what(missing);
+    if m.sandbox.is_none() {
+        return Ok(OnHome::Without(format!("{}, @{handle}'s home, runs an older roll without {what}: update roll there and run `roll agent up` again.", m.name)));
+    }
+    if !super::own_sandbox(code, &bot.id, m)? {
+        return Ok(OnHome::Without(format!("The sandbox {} runs an older roll without {what}: choose Update in its ⋯ menu.", m.name)));
+    }
+    let db = code.db.sql();
+    let (Some(s), Some(b)) = (crate::agents::sandbox::store::by_machine(db, &m.id)?, code.sandboxes.backend.as_deref()) else {
+        return Ok(OnHome::Without(format!("@{handle}'s sandbox runs an older roll without {what}.")));
+    };
+    let at = now();
+    let since = state[STATE]["since"].as_i64().unwrap_or(at);
+    state[STATE]["since"] = json!(since);
+    let asked = state[STATE]["asked"].as_i64();
+    if at - since > UPDATE_WAIT {
+        tracing::warn!(sandbox = %s.id, bot = %bot.id, "a bot's sandbox didn't come back updated in time; its turn runs without {what}");
+        return Ok(OnHome::Without(format!("@{handle}'s sandbox didn't finish updating in time, so this turn runs without {what}.")));
+    }
+    let updating = OnHome::Hold { text: format!("Updating @{handle}'s sandbox to roll's current version. The turn starts once it's back."), after: Duration::from_secs(3) };
+    let online = code.agents.online(&m.id);
+    if s.update_available(b) && !s.image_pending() {
+        // Never under work: a running thread (another turn's agents, the person's own) or a pool
+        // turn it hosts.
+        let busy = (online && mirror::machine_busy(db, &m.id).unwrap_or(true)) || super::pool::hosts_live_pool(code, &m.id).unwrap_or(true);
+        if busy {
+            return Ok(OnHome::Hold {
+                text: format!("@{handle}'s sandbox updates to roll's current version once the work on it is done. The turn starts then."),
+                after: Duration::from_secs(15),
+            });
+        }
+        let image = b.image().unwrap_or_default().to_string();
+        match crate::agents::sandbox::api::update_image(code, &s.owner_id, &s.id, Some(&image)).await {
+            Ok(_) => {
+                state[STATE]["asked"] = json!(at);
+                tracing::info!(sandbox = %s.id, bot = %bot.id, image, "updating a bot's sandbox for its turn");
+                let detail = json!({ "sandbox": s.id, "image": image, "for": missing });
+                if let Err(e) = db.write(|c| super::audit(c, &bot.owner_id, Some(&bot.id), "roll", "sandbox.updated", &detail)) {
+                    tracing::warn!(error = %e, "auditing a bot's sandbox update");
+                }
+                return Ok(updating);
+            }
+            // Changing state (a stop, a wake): the next look tries again.
+            Err(crate::Error::Conflict(_)) => return Ok(updating),
+            Err(e) => {
+                tracing::warn!(sandbox = %s.id, error = %e, "updating a bot's sandbox for its turn");
+                return Ok(OnHome::Without(format!("@{handle}'s sandbox couldn't update to roll's current version, so this turn runs without {what}.")));
+            }
+        }
+    }
+    // On its way to the new image, or just moved: wait for the new daemon's hello.
+    if s.image_pending() || asked.is_some_and(|a| at - a < RESTART_WAIT) {
+        return Ok(updating);
+    }
+    // Asleep on what may be the new image, with an older hello on record: wake it and look again.
+    if !online && s.desired != Desired::Deleted {
+        if let Err(why) = code.wake_for_stream(m).await {
+            tracing::info!(sandbox = %s.id, why, "waking a bot's sandbox to read its hello");
+        }
+        return Ok(OnHome::Again(Duration::from_secs(1)));
+    }
+    tracing::warn!(sandbox = %s.id, image = b.image().unwrap_or_default(), "the sandbox image's roll is older than this server: its bots run without {what} until a newer image is set");
+    Ok(OnHome::Without(format!("@{handle}'s sandbox runs an older roll without {what}, and roll has no newer sandbox image for it yet.")))
+}

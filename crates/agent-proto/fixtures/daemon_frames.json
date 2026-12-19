@@ -510,7 +510,11 @@
         ]
       },
       "seal_key": "hSDwCYkwp1R0i33ctD73Wg2_Og0mOBr066SpjqqbTmo",
-      "pool": "v8.1.4"
+      "pool": "v8.1.4",
+      "features": [
+        "bot.more_mcp",
+        "bot.runtime_mode"
+      ]
     }
   },
   {
