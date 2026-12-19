@@ -426,10 +426,35 @@ impl Access {
         for m in &more {
             guard.check(target, *m);
         }
+        // A person's session on a product people aren't members of: the gate lets it through, and
+        // the product decides what the person may do themselves (`Resolvers::person_reach`). Their
+        // session holds no rule there; a product that says nothing here stays refused.
+        let reach = match (session, held.user.clone(), self.resolvers.person_reach.get(row.product).cloned(), target) {
+            (true, Some(user), Some(f), Target::One(r)) if !roll_auth::roles::MEMBER_PRODUCTS.contains(&row.product) && r.id.is_some() => {
+                let people = self.people.get().cloned();
+                let Some(p) = (match people {
+                    Some(people) => people.person(&user).await.map_err(Error::Internal)?,
+                    None => None,
+                }) else {
+                    return Ok(Decision::deny("the person can't sign in"));
+                };
+                let (id, needs) = (r.id.clone().unwrap_or_default(), std::iter::once(action).chain(more.iter().copied()).collect::<Vec<_>>());
+                Some(blocking(self, move |_| Ok(needs.into_iter().find(|n| !f(&p, &id, *n)))).await?)
+            }
+            _ => None,
+        };
         // `rule`: the one that decided (its index in `scope`).
-        let (mut outcome, mut rule) = if matches!(row.target, Tgt::AnyGrant) { (Outcome::Allow, None) } else { scope.decide(target, action) };
+        let (mut outcome, mut rule) = match reach {
+            Some(None) => (Outcome::Allow, None),
+            Some(Some(_)) => (Outcome::Deny, None),
+            None if matches!(row.target, Tgt::AnyGrant) => (Outcome::Allow, None),
+            None => scope.decide(target, action),
+        };
+        if let Some(Some(refused)) = reach {
+            action = refused;
+        }
         // What else its body needs, as the gate asks it: the weakest decides.
-        for m in &more {
+        for m in more.iter().filter(|_| reach.is_none()) {
             let (o, r) = scope.decide(target, *m);
             if crate::evaluate::rank(o) < crate::evaluate::rank(outcome) {
                 (outcome, action, rule) = (o, *m, r);
@@ -442,7 +467,8 @@ impl Access {
             {
                 (outcome, action, rule) = (copied, Action::Reveal, r);
             }
-            if let Some(l) = crate::evaluate::lend_outcome(self, row, &loc.params, loc.body, target, &scope, held.person, Some(&guard)).await
+            let session_of = held.user.as_deref().filter(|_| session);
+            if let Some(l) = crate::evaluate::lend_outcome(self, row, &loc.params, loc.body, target, &scope, held.person, session_of, Some(&guard)).await
                 && (crate::evaluate::rank(l.outcome) < crate::evaluate::rank(outcome) || (!l.grants.is_empty() && l.outcome == outcome))
             {
                 (outcome, action, rule) = (l.outcome, l.action, l.rule);
@@ -461,7 +487,7 @@ impl Access {
             let within = self.within_session(&named, u, row.product).await?;
             let own_create = matches!(target, Target::Create { project: None, .. }) && catalog::PERSON_OWN_UNPLACED.iter().any(|(m, r)| *m == loc.method && *r == row.route);
             let reaches = matches!(row.target, Tgt::AnyGrant | Tgt::List { .. } | Tgt::Product) || own_create || within.outcome(target, asked) == Outcome::Allow;
-            let lends = !loc.whole || crate::evaluate::lend_outcome(self, row, &loc.params, loc.body, target, &within, true, None).await.is_none_or(|l| l.outcome == Outcome::Allow);
+            let lends = !loc.whole || crate::evaluate::lend_outcome(self, row, &loc.params, loc.body, target, &within, true, held.user.as_deref(), None).await.is_none_or(|l| l.outcome == Outcome::Allow);
             if !reaches || !lends {
                 return Ok(Decision {
                     product: Some(row.product.to_string()),
