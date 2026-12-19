@@ -45216,6 +45216,15 @@ before it touches the worktree: until origin has moved (the push with a review, 
 worktree as before) or the record is removed (the head given up), 30 minutes at most
 (BT_HELD_WAIT). tools/test-batch.py has both ends (a real refusal by push.sh).
 
+**The full suite takes its own script's changes** (cand/a363-25). The suite is one process
+from head to head for as long as origin keeps moving, and kept running the script it was
+started as: the unit of 2026-12-19 01:27 was still on it at 03:30, after two changes to the
+script had landed, and a caps line of the second would have done nothing until someone stopped
+the unit. Before each head it now compares full-suite.sh with what it read and, when the file
+has changed (and parses), goes on as the new one: the same process, the same lock.
+tools/test-full.py: the script edited while a head runs, origin moved: the next head is the
+edited script's, the lock gone at the end (the old script fails it).
+
 **dist binaries, built once** (cand/a363-20). A measured pair is two dist builds, about 50
 minutes each of fat LTO, and the base arm is one of a few commits (origin's head, a landed
 candidate) that every agent measuring against it built again. tools/dist.sh keeps each build's

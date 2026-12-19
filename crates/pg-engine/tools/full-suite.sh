@@ -82,10 +82,18 @@ fi
 log() { echo "$(date +%T) $*"; }
 LOCK=$F/lock
 if ! mkdir "$LOCK" 2>/dev/null; then
-  if [ -f "$LOCK/pid" ] && ! kill -0 "$(cat "$LOCK/pid")" 2>/dev/null; then rm -rf "$LOCK"; mkdir "$LOCK" || exit 1
+  # (This process's own lock: the script has changed and took over from its older text, below.)
+  if [ "$(cat "$LOCK/pid" 2>/dev/null)" = "$$" ]; then :
+  elif [ -f "$LOCK/pid" ] && ! kill -0 "$(cat "$LOCK/pid")" 2>/dev/null; then rm -rf "$LOCK"; mkdir "$LOCK" || exit 1
   else : >"$F/again"; log "another full suite holds the lock ($(cat "$LOCK/pid" 2>/dev/null)): left word"; exit 0; fi
 fi
 echo $$ >"$LOCK/pid"
+# The suite is one process from head to head for as long as origin keeps moving, hours of it,
+# and went on as the script it was started as: on 2026-12-19 a unit started at 01:27 knew
+# nothing of what landed after (a caps line of cand/a363-22 would have done nothing until it
+# was stopped by hand). Before each head it compares this file with what it read, and a
+# changed one takes over: the same process, the same lock.
+SUM=$(sha256sum "$SELF" 2>/dev/null | cut -c1-16)
 WT=$F/wt TD=$F/train
 LEDGER=$H/flakes.tsv
 trap 'rm -f "$F/running"; rm -rf "$LOCK"' EXIT
@@ -392,6 +400,11 @@ fetch -C "$REPO" fetch -q origin || { log "fetch failed"; exit 1; }
 [ -d "$WT" ] || git -C "$REPO" worktree add -q --detach "$WT" "origin/$BRANCH"
 while :; do
   rm -f "$F/again"
+  if [ -n "$SUM" ] && [ "$(sha256sum "$SELF" 2>/dev/null | cut -c1-16)" != "$SUM" ] && sh -n "$SELF" 2>/dev/null; then
+    log "full-suite.sh has changed: the new one goes on"
+    trap - EXIT
+    exec sh "$SELF"
+  fi
   fetch -C "$WT" fetch -q origin "$BRANCH" || { log "fetch failed"; break; }
   HEAD_O=$(git -C "$WT" rev-parse "origin/$BRANCH")
   if [ "$HEAD_O" = "$(cat "$F/seen" 2>/dev/null)" ]; then

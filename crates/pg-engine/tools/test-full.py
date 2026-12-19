@@ -50,6 +50,8 @@ echo "$(git -C "$WT" rev-parse HEAD) $(ls "$WT/marks" 2>/dev/null | tr '\n' ' ')
 # (What an incremental build leaves: gone after a head unless the suite keeps its build.)
 mkdir -p "$CARGO_TARGET_DIR/verify/incremental/pg_engine-1/s-1"; head -c "${STUB_BUILD_BYTES:-10}" /dev/zero >"$CARGO_TARGET_DIR/verify/incremental/pg_engine-1/s-1/dep-graph.bin"
 [ -e "$STUB_ROOT/move-origin" ] && { rm "$STUB_ROOT/move-origin"; sh "$STUB_ROOT/move.sh"; }
+# (The suite's own script changed while it runs a head, as a tools checkout moving with origin changes it.)
+[ -e "$STUB_ROOT/edit-suite" ] && { f=$(cat "$STUB_ROOT/edit-suite"); rm "$STUB_ROOT/edit-suite"; sed -i 's|^# --- detached.*|&\necho "the edited script runs"|' "$f"; }
 [ -e "$STUB_ROOT/slow" ] && sleep 2
 bad= badcrash=
 [ -e "$WT/marks/bad" ] && bad=1
@@ -385,6 +387,18 @@ def check(script):
     expect(s.marks(new), ['c1', 'later'], 'origin moved: the tree after (the later landing kept, the candidate at fault gone)')
     assert any('origin had moved' in l for r in (s.bt / 'full/reports').glob('*.txt') for l in r.read_text().splitlines()), 'no word of it in the report'
     expect(s.green(), new, 'origin moved: the suite ran on the new head too')
+    s.close()
+
+    # The script changes while the suite runs a head and origin moves: the next head is the
+    # changed script's, in the same process and under the same lock, which is gone at the end.
+    s = Scratch(script, {'c1': [DOCS]})
+    (s.root / 'move.sh').write_text(f'cd {s.co} && mkdir -p marks && echo x >marks/later && git {" ".join(GIT[1:])} add -A && '
+                                    f'git {" ".join(GIT[1:])} commit -q -m "later (agent 309)" && git push -q origin HEAD:refs/heads/{BRANCH}\n')
+    (s.root / 'move-origin').touch()
+    (s.root / 'edit-suite').write_text(str(s.script))
+    expect(s.run(), 0, 'the suite whose script changed: exit')
+    assert 'full-suite.sh has changed: the new one goes on' in s.out and 'the edited script runs' in s.out, s.out
+    expect((len(s.passes()), s.green(), (s.bt / 'full/lock').exists()), (2, s.origin()[0], False), 'both heads judged, the second green; the lock gone')
     s.close()
 
     # One at a time.
