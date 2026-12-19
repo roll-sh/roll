@@ -757,6 +757,9 @@ const COLUMNS: &[(&str, &str, &str)] = &[
     ("changes", "land_method", "TEXT"),
     // The person who answers for a change (an owner id; GitHub's assignee).
     ("changes", "assignee", "TEXT"),
+    // The default branch's head a change landed onto (a changeset id): a revert undoes what's
+    // between it and `landed_as`. NULL for a change that landed before roll kept it.
+    ("changes", "landed_onto", "TEXT"),
     // The milestone a change or an issue is in (a `milestones` row's id; `milestones.rs`).
     ("changes", "milestone", "TEXT"),
     ("work_items", "milestone", "TEXT"),

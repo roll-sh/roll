@@ -2562,6 +2562,13 @@ MCP clients for themselves, as GitHub's fine-grained tokens act for the person w
   before it takes the gate's word), projects are the ones they're a member of, secrets are those
   projects' as their roles allow, search clusters are their own, and every other product answers
   `403 operator_only`, whatever the rules say.
+- roll code isn't a member product, so a person's token reaches it by its own rules alone, and
+  roll code asks the person (their own owner, their repos). Their session's grant holds no rule
+  for roll code and never narrows a token there. Where roll code narrows a list itself before it
+  cuts a page (its search across repos, `GET /v1/code/search`: rolld's `CodeReach`), it keeps
+  each repo as the gate's filter of the answer would: the token's rules and the policy's
+  guardrails. A product that checks another product's resource for a token asks the gate
+  (`Access::acting_may`), never the session's grant.
 - They see and manage only their own tokens, connections, approvals and audit rows, and **they
   decide their own token's approvals** (a token never decides one). The operator sees everyone's.
 - A token or connection made from an admin's session is that admin's too: it acts as the operator

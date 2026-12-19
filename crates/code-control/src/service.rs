@@ -1457,11 +1457,15 @@ impl Code {
     }
 
     pub(crate) fn mark_landed(&self, c: &Change, l: &Landed, by: Option<&str>) -> Result<()> {
-        self.mark_landed_as(c, &cs_id(&l.changeset), by)
+        self.mark_landed_as(c, &cs_id(&l.changeset), l.previous.as_ref(), by)
     }
 
-    /// The change landed as changeset `landed_as`: its work item is done.
-    pub(crate) fn mark_landed_as(&self, c: &Change, landed_as: &str, by: Option<&str>) -> Result<()> {
+    /// The change landed as changeset `landed_as`, onto `onto` (the branch's head before it, when
+    /// known: what a revert undoes back to): its work item is done.
+    pub(crate) fn mark_landed_as(&self, c: &Change, landed_as: &str, onto: Option<&code_store::ChangesetId>, by: Option<&str>) -> Result<()> {
+        if let Some(onto) = onto {
+            self.db.sql().execute("UPDATE changes SET landed_onto = ? WHERE id = ?", code_sql::params![cs_id(onto), c.id])?;
+        }
         let mut promised = self.db.set_change_state_promised(&c.id, ChangeState::Landed, Some(landed_as), None, by)?;
         let c = self.change_or_404(&c.id)?;
         self.emit_change_kept(&mut promised, &c);
