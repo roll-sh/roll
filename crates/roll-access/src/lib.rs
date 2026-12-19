@@ -476,7 +476,14 @@ pub struct Resolvers {
     /// `id` is protected as a whole. An `unprotected` rule, a developer's default (docs/members.md,
     /// D3), reaches one only when this says `Some(false)`.
     pub protected_whole: HashMap<&'static str, WholeProtectedFn>,
+    /// Per kind: an answer that may need another node (whether a bucket is public, asked of
+    /// storage's metadata owner), awaited instead of run on the blocking pool. It bounds its own
+    /// wait.
+    pub checks: HashMap<&'static str, CheckFn>,
 }
+
+/// An answer for `kind` that may need another node ([`Resolvers::checks`]).
+pub type CheckFn = Arc<dyn Fn(String) -> futures::future::BoxFuture<'static, Option<String>> + Send + Sync>;
 
 /// Whether resource `id` is protected as a whole (`None`: not known, so no `unprotected` rule
 /// reaches it).
@@ -511,6 +518,12 @@ impl Resolvers {
     /// id, a replica to its database), or `None` to keep it. One line per product in rolld.
     pub fn by_fn(&mut self, kind: &'static str, f: impl Fn(&str) -> Option<String> + Send + Sync + 'static) {
         self.by_kind.insert(kind, Arc::new(Fns { id: Some(Box::new(f)), env: None }));
+    }
+
+    /// Register a `kind` whose answer may need another node ([`Resolvers::checks`]): `f(id)`,
+    /// awaited where [`Resolvers::by_fn`]'s would run on the blocking pool.
+    pub fn check_fn(&mut self, kind: &'static str, f: impl Fn(String) -> futures::future::BoxFuture<'static, Option<String>> + Send + Sync + 'static) {
+        self.checks.insert(kind, Arc::new(f));
     }
 
     /// Register a `kind` whose id names a resource and the projects it's in: `f(id)` answers the

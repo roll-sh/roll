@@ -81,6 +81,10 @@ fn products() -> Router {
         // A bucket made, and an object written: `share` is public (the resolver below says so).
         .route("/v1/storage/buckets", axum::routing::post(|| async { axum::Json(json!({ "name": "made" })) }))
         .route("/v1/storage/buckets/{name}/upload", axum::routing::put(|| async { axum::Json(json!({ "etag": "e1" })) }))
+        // A presigned link: a GET's is anyone's who holds it.
+        .route("/v1/storage/buckets/{name}/presign", axum::routing::post(|| async { axum::Json(json!({ "url": "https://s3.example/quiet/notes.txt?X-Amz-Signature=0", "method": "GET", "expires_at": 1 })) }))
+        // An environment set up: its snippets and pages are on every visitor's page.
+        .route("/v1/apps/services/{id}/environments/{env}", axum::routing::put(|| async { axum::Json(json!({ "name": "staging" })) }))
         // A project's public status page: anyone reads its incidents.
         .route("/v1/apps/projects/{project}/status-page/incidents", axum::routing::post(|| async { (axum::http::StatusCode::CREATED, axum::Json(json!({ "id": "inc_1" }))) }))
         // A deploy still building (MCP Apps views read it again until it settles).
@@ -1904,7 +1908,8 @@ async fn data_answers_carry_a_boundary() {
 
 /// Rows read with SQL are anyone's text and private data at once (docs/mcp.md, "Flow guard"):
 /// after a query, an agent's call that sends data out (a log drain, a status page's incident, an
-/// object in a public bucket, a bucket made public) asks a person, saying why.
+/// object in a public bucket, a bucket made public, a presigned GET link, an environment's own
+/// public HTML) asks a person, saying why.
 #[tokio::test]
 async fn reading_rows_then_sending_data_out_asks_a_person() {
     let d = Daemon::with_products(vec!["postgres".into(), "apps".into(), "storage".into()]);
@@ -1940,6 +1945,24 @@ async fn reading_rows_then_sending_data_out_asks_a_person() {
     let listed = d.rpc(&agent, "tools/list", json!({})).await;
     let write = listed["tools"].as_array().unwrap().iter().find(|t| t["name"] == "storage_write_object").unwrap();
     assert!(write["inputSchema"]["properties"].get("approval").is_some(), "{write}");
+    // A presigned GET is a link anyone holding it opens, whatever the bucket; a presigned PUT is a
+    // write to its bucket, so a private one's isn't held.
+    let link = d.tool(&agent, "storage_presign", json!({ "bucket": "quiet", "key": "notes.txt" })).await;
+    assert!(link["structuredContent"]["flow"].as_str().unwrap_or_default().contains("storage_presign, whose text lands on a presigned link"), "{link}");
+    let upload = d.tool(&agent, "storage_presign", json!({ "bucket": "quiet", "key": "notes.txt", "method": "PUT" })).await;
+    assert_eq!(upload["isError"], false, "{upload}");
+    let shared_upload = d.tool(&agent, "storage_presign", json!({ "bucket": "share", "key": "notes.txt", "method": "put" })).await;
+    assert!(shared_upload["structuredContent"]["flow"].as_str().unwrap_or_default().contains("public bucket share"), "{shared_upload}");
+    // An environment's own pages are anyone's to read: setting them asks; a change without them doesn't.
+    let env = |extra: Value| {
+        let mut b = json!({ "service": "svc_a", "env": "staging", "branch": "main" });
+        b.as_object_mut().unwrap().extend(extra.as_object().unwrap().clone());
+        b
+    };
+    let paged = d.tool(&agent, "apps_set_environment", env(json!({ "pages": { "error": "<p>a row's text</p>" } }))).await;
+    assert!(paged["structuredContent"]["flow"].as_str().unwrap_or_default().contains("apps_set_environment, whose text lands on an environment's public pages"), "{paged}");
+    let plain = d.tool(&agent, "apps_set_environment", env(json!({ "maintenance": true }))).await;
+    assert_eq!(plain["isError"], false, "{plain}");
 }
 
 /// Search mode lists what an agent at work needs, small enough to load upfront: finding and

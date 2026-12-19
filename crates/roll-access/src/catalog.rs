@@ -222,6 +222,10 @@ pub enum Lands {
     Out(&'static str),
     /// Outside roll when the body says so (where it sends, never its text): in words.
     OutWhen(&'static str, Makes),
+    /// Outside roll when the body says so, as [`Lands::OutWhen`]; otherwise a write to the bucket
+    /// the path's `{name}` names, as [`Lands::Bucket`] (a presigned GET is anyone's who holds the
+    /// link; a presigned PUT writes to the bucket).
+    BucketOr(&'static str, Makes),
     /// Out of roll when the body says so: where, in words (an automation with a step that sends
     /// data out of roll, `roll_auth::mcp::automation_sends_out`). Only the body's targets and kinds
     /// are read, never its text.
@@ -472,7 +476,7 @@ pub type Sources = Vec<(String, Option<String>)>;
 
 impl Row {
     pub fn needs_body(&self) -> bool {
-        self.publishes.is_some() || matches!(self.lands, Some(Lands::Subject | Lands::BotProfile | Lands::OutIf(_) | Lands::OutWhen(..))) || self.admin_if_field.is_some() || self.project_in_body.is_some() || self.path_body.is_some() || matches!(self.env, EnvFrom::Body(_)) || matches!(self.act, Act::Body(_) | Act::Raw(_) | Act::Pinned(_)) || matches!(self.copies_from, Some(CopyFrom::Body(_) | CopyFrom::Each(_))) || matches!(self.lends, Some(Lend::Each(_)))
+        self.publishes.is_some() || matches!(self.lands, Some(Lands::Subject | Lands::BotProfile | Lands::OutIf(_) | Lands::OutWhen(..) | Lands::BucketOr(..))) || self.admin_if_field.is_some() || self.project_in_body.is_some() || self.path_body.is_some() || matches!(self.env, EnvFrom::Body(_)) || matches!(self.act, Act::Body(_) | Act::Raw(_) | Act::Pinned(_)) || matches!(self.copies_from, Some(CopyFrom::Body(_) | CopyFrom::Each(_))) || matches!(self.lends, Some(Lend::Each(_)))
     }
 
     /// Whether a JSON body has the shape this row decides from: an object (an array where the row
@@ -1392,6 +1396,15 @@ const NOTIFIED: &str = "a notification's recipients outside roll";
 /// A storage bucket's notifications or replication ([`Row::lands`]).
 const BUCKET_SENDS: &str = "a bucket's notification or replication targets outside roll";
 
+/// A presigned link that reads an object ([`Row::lands`]).
+const PRESIGNED_GET: &str = "a presigned link anyone holding it can open";
+
+/// A presign for anything but a PUT ([`Row::lands`]): a GET, which is the default (`method` is
+/// read, case aside; one the product refuses counts too).
+fn presigns_a_read(b: &Value) -> bool {
+    !b["method"].as_str().is_some_and(|m| m.eq_ignore_ascii_case("PUT"))
+}
+
 /// A new bucket anyone may read ([`Row::publishes`]).
 fn bucket_made_public(b: &Value) -> bool {
     b["public"] == true
@@ -1431,6 +1444,22 @@ fn bucket_sends_out(b: &Value) -> bool {
     let notifies = b["notifications"]["configurations"].as_array().is_some_and(|c| c.iter().any(|t| !roll_own(t)));
     let replicates = b["replication"]["rules"].as_array().is_some_and(|r| !r.is_empty());
     notifies || replicates
+}
+
+/// An environment's own HTML on the open web ([`Row::lands`]).
+const PUBLIC_HTML: &str = "an environment's public pages (its snippets, error or maintenance pages)";
+
+/// An environment change that puts its own text on every visitor's page ([`Row::lands`]):
+/// `snippets`, `pages` or `maintenance` set to something with text (cleared, `true` or `false`
+/// puts nothing of the request's there). Only whether they hold anything is read, never the text.
+fn sets_public_html(b: &Value) -> bool {
+    let holds = |v: &Value| match v {
+        Value::Null | Value::Bool(_) => false,
+        Value::Array(a) => !a.is_empty(),
+        Value::Object(o) => o.values().any(|v| !v.is_null()),
+        _ => true,
+    };
+    ["snippets", "pages", "maintenance"].iter().any(|f| holds(&b[*f]))
 }
 
 /// An email notification to the project's admins or members (`to`): it mails people, as a chat
@@ -1995,7 +2024,9 @@ static ROWS: &[Row] = &[
     row("DELETE", "/v1/storage/buckets/{name}/object", "storage", D, one(&["name"], "bucket")),
     row("POST", "/v1/storage/buckets/{name}/delete", "storage", D, one(&["name"], "bucket")),
     row("PUT", "/v1/storage/buckets/{name}/upload", "storage", W, one(&["name"], "bucket")).lands(Lands::Bucket),
-    row("POST", "/v1/storage/buckets/{name}/presign", "storage", REVEAL, one(&["name"], "bucket")),
+    // A presigned GET lets whoever holds the link read the object, outside roll; a presigned PUT
+    // is a write to the bucket (public or not, as an upload's).
+    row("POST", "/v1/storage/buckets/{name}/presign", "storage", REVEAL, one(&["name"], "bucket")).lands(Lands::BucketOr(PRESIGNED_GET, presigns_a_read)),
     row("POST", "/v1/storage/buckets/{name}/url", "storage", REVEAL, one(&["name"], "bucket")),
     row("POST", "/v1/storage/buckets/{name}/trash/restore", "storage", W, one(&["name"], "bucket")).lands(Lands::Bucket),
     row("POST", "/v1/storage/buckets/{name}/rules", "storage", ADMIN, one(&["name"], "bucket")),
@@ -2690,7 +2721,9 @@ static ROWS: &[Row] = &[
     // `variables_from` copies another environment's values into this one: reveal there too.
     // A new heartbeat's ping URL (its token) is in the PUT's answer, once: a credential.
     // Setting or lifting a deploy freeze is admin (lifting one would get past it).
-    row("*", "/v1/apps/services/{id}/environments/{env}", "apps", Act::ProductionIf("env"), one(PG, "service")).env(EnvFrom::Param("env")).admin_if_field(&["freeze", "approvals", "closed_by", "data"]).copies_from(CopyFrom::Body("variables_from")).reveals(&["heartbeat_urls"]),
+    // Its snippets, error and maintenance pages are anyone's to read: setting them sends data out
+    // to the flow guard (docs/mcp.md, "Flow guard"), as a status page's incident does.
+    row("*", "/v1/apps/services/{id}/environments/{env}", "apps", Act::ProductionIf("env"), one(PG, "service")).env(EnvFrom::Param("env")).admin_if_field(&["freeze", "approvals", "closed_by", "data"]).copies_from(CopyFrom::Body("variables_from")).reveals(&["heartbeat_urls"]).lands(Lands::OutWhen(PUBLIC_HTML, sets_public_html)),
     row("GET", "/v1/apps/services/{id}/environments/{env}", "apps", R, one(PG, "service")).env(EnvFrom::Param("env")),
     row("DELETE", "/v1/apps/services/{id}/environments/{env}", "apps", D, one(PG, "service")).env(EnvFrom::Param("env")),
     row("GET", "/v1/apps/services/{id}/environments/{env}/", "apps", R, one(PG, "service")).env(EnvFrom::Param("env")),

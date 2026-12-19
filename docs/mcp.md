@@ -923,8 +923,17 @@ settings) or where they send (a bucket's notifications and replication), never f
   - A write to a bucket anyone may read now (`Lands::Bucket`, resolver `public-bucket`: its
     `public` flag, a public policy or a public ACL, a public access block not weighed):
     `storage_write_object`, `storage_restore_object` and `storage_branch_bucket`. Only the node
-    that holds storage's metadata can check, so on any other node such a write counts (fails
-    closed). A private bucket isn't held.
+    that holds storage's metadata has the store, so any other node asks it over a signed hop
+    (`StorageNode::anyone_reads`; decided 2026-12-19). A check that fails or takes longer than 2
+    seconds counts as public (fails closed). A private bucket isn't held on any node.
+  - `storage_presign` (`Lands::BucketOr`, decided 2026-12-19): a presigned GET, which is the
+    default, gives a link that anyone holding it can open, so it counts whatever the bucket. A
+    presigned PUT is a write to its bucket, so it counts only when that bucket is public. Only
+    `method` is read.
+  - `apps_set_environment` when it sets `snippets`, `pages` or `maintenance` to something that
+    holds text (`Lands::OutWhen`, decided 2026-12-19). That HTML or message is on every visitor's
+    page, as a status page's incident is. Clearing them, or `maintenance: true` without a message,
+    isn't held. Only whether the fields hold anything is read, never the text.
   - `storage_update_bucket` with event notifications other than to roll's own queues and
     streams, or replication rules (`Lands::OutWhen`: a rule's roll bucket may be public, and a target
     outside roll is people outside the grant).

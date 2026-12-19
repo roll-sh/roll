@@ -1738,7 +1738,8 @@ type Approval = {
 - The flow guard asks too (docs/mcp.md, "Flow guard"): an agent's call the rules allow, that sends
   data out (including a request whose text lands somewhere anyone reads: a catalogue row's `lands`,
   such as a bot session on a public repo's issue, a public bot's role, a status page's incident,
-  a notification's recipients, an object in a public bucket or a preview's change on a public
+  a notification's recipients, an object in a public bucket, a presigned GET link, an
+  environment's own snippets or error and maintenance pages, or a preview's change on a public
   repo; one whose body makes a repo, a bot or a bucket public, `publishes`; and a write to a repo
   that's public or whose writes leave roll), from a token that read outside text and private data in the last hour, or that needs
   one of the policy's `flow_guard_acts` (`delete` by default), from a token that read outside text

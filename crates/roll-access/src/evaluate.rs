@@ -2536,16 +2536,28 @@ async fn lands_public(access: &Arc<Access>, lands: crate::catalog::Lands, params
     let param = |k: &str| params.iter().find(|(n, _)| n == k).map(|(_, v)| v.clone()).unwrap_or_default();
     let (a, body) = (access.clone(), body.cloned().unwrap_or(Value::Null));
     let (session, bot, bucket) = (param("id"), format!("{}/{}", param("owner"), param("handle")), param("name"));
+    // Whether a bucket is public may need storage's metadata owner on another node: rolld's check
+    // asks it, awaited here (it bounds its wait and fails closed) rather than on the blocking pool.
+    if let Lands::Bucket | Lands::BucketOr(..) = lands
+        && let Some(check) = a.resolvers.checks.get("public-bucket")
+    {
+        return match lands {
+            Lands::BucketOr(what, sends) if sends(&body) => Some(what.to_string()),
+            _ => check(bucket).await,
+        };
+    }
     let found = tokio::task::spawn_blocking(move || {
         let r = &a.resolvers;
+        let out_when = |what: &str, sends: crate::catalog::Makes| sends(&body).then(|| what.to_string());
         // `public-repo` answers the place in words ("public repo acme/site", or a private one's
         // way out of roll).
         let place = |repo: Option<crate::Resolved>| repo.and_then(|repo| r.resolve("public-repo", &repo.id)).map(|p| p.id);
         let public_repo = |repo: Option<crate::Resolved>| place(repo).map(|p| format!("a bot session on {p}"));
         match lands {
             Lands::Out(what) => Some(what.to_string()),
-            Lands::OutWhen(what, sends) => sends(&body).then(|| what.to_string()),
+            Lands::OutWhen(what, sends) => out_when(what, sends),
             Lands::Bucket => r.resolve("public-bucket", &bucket).map(|b| b.id),
+            Lands::BucketOr(what, sends) => out_when(what, sends).or_else(|| r.resolve("public-bucket", &bucket).map(|b| b.id)),
             Lands::Preview => place(r.resolve("preview-repo", &session)).map(|p| format!("a preview's change on {p}")),
             Lands::OutIf(sends) => sends(&body),
             Lands::Subject => {
