@@ -3928,6 +3928,11 @@ async fn a_loopback_remote_reads_exactly_as_the_local_request() {
     assert!(s == 200 && text.contains(r#""metric_score":0.25"#) && text.contains(r#""_index":"loop:items""#), "_rank_eval over a remote, a superuser: {s} {text}");
 }
 
+/// A row of [`a_terms_enum_wildcard_lists_only_what_its_reader_may_enumerate`]: the reader, how
+/// it sends, the expression and the field; then the status, and the terms and shards of an
+/// answer.
+type TermsRow = (&'static str, Sender, &'static str, &'static str, u16, &'static [&'static str], i64);
+
 /// `_terms_enum` narrows a wildcard to the indices its reader may enumerate, as Elasticsearch
 /// 9.5.5 does (roll refused the request, naming the others). What it answers then is only
 /// that: never a term of an index the wildcard reached and the reader may not read, of one
@@ -3956,8 +3961,7 @@ async fn a_terms_enum_wildcard_lists_only_what_its_reader_may_enumerate() {
         assert_eq!(call(&c, "PUT", &format!("/_security/user/{u}"), &format!(r#"{{"password":"{u}-password-1","roles":["{u}"]}}"#), None).await.0, 200);
     }
     let user = |u: &str| Sender::Auth(Some(basic(u)));
-    // Reader, expression, field: the status, and the terms and shards of an answer.
-    let rows: Vec<(&str, Sender, &str, &str, u16, &[&str], i64)> = vec![
+    let rows: Vec<TermsRow> = vec![
         ("a reader of one index", user("one"), "te-*", "tag", 200, &["t-te-a1"], 1),
         ("a reader of one index", user("one"), "te-a1", "tag", 200, &["t-te-a1"], 1),
         ("a reader of one index", user("one"), "te-b1", "tag", 403, &[], 0),
