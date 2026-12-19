@@ -15,7 +15,14 @@ SELECT count(*), sum(id), sum(c) FROM a351rw WHERE a = 7;
 SELECT id, c, length(t) FROM a351rw WHERE id = 59999;
 ALTER TABLE a351rw ADD COLUMN d int DEFAULT (random() * 0)::int + 5;
 SELECT count(*), sum(d) FROM a351rw WHERE id BETWEEN 1000 AND 2000;
+SELECT ctid, id FROM a351rw WHERE id IN (1, 2, 59999, 60000) ORDER BY id;
 COMMIT;
+SELECT ctid, id FROM a351rw WHERE id IN (1, 2, 59999, 60000) ORDER BY id;
+SELECT pg_relation_size('a351rw') / 8192 AS pages;
+-- A rewrite and a fillfactor in one ALTER: the heap laid out at its end with the new one.
+ALTER TABLE a351rw ALTER COLUMN c TYPE float8, SET (fillfactor = 50);
+SELECT pg_relation_size('a351rw') / 8192 AS pages;
+SELECT ctid, id FROM a351rw WHERE id IN (1, 2, 59999, 60000) ORDER BY id;
 SELECT count(*), sum(id), sum(d) FROM a351rw;
 SELECT count(*), sum(id) FROM a351rw WHERE a BETWEEN 10 AND 12;
 -- A rewrite rolled back: the old rows and entries, through the indexes.
@@ -36,6 +43,7 @@ COMMIT;
 CLUSTER a351rw USING a351rw_a;
 SELECT count(*), sum(id) FROM a351rw WHERE a BETWEEN 10 AND 20;
 SELECT id, a FROM a351rw WHERE id = 50001;
+SELECT ctid, id, a FROM a351rw WHERE id IN (1000, 2000) ORDER BY id;
 BEGIN;
 CLUSTER a351rw USING a351rw_id;
 SELECT min(id), max(id), count(*) FROM a351rw WHERE id > 59000;
