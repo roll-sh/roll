@@ -114,6 +114,14 @@ struct Built {
     new: bool,
 }
 
+/// Which build a start of a service with `build` runs from ([`Runtime::build_of`]), and, when
+/// it's one its project's previews share, the only variables that build is given. (No `Debug`:
+/// they're values.)
+struct BuildOf {
+    of: BuildRef,
+    shared_env: Option<Vec<(String, String)>>,
+}
+
 /// How long keeping a finished build may take (its files packed and uploaded, where that's what
 /// keeping is), past [`RuntimeConfig::build_timeout`].
 const KEEP_TIME: Duration = Duration::from_secs(20 * 60);
@@ -526,7 +534,21 @@ pub fn container_name(host: &str) -> String {
 /// `web@<revision>` and a run on a copy `web@flows` share `web`'s).
 pub fn build_ref(preview: &str, service: &str, revision: &str) -> BuildRef {
     let base = service.split('@').next().unwrap_or(service);
-    BuildRef { change: preview.to_string(), service: base.to_string(), revision: revision.to_string() }
+    BuildRef::own(preview, base, revision)
+}
+
+/// The variables that send a job's requests through its preview's egress proxy, the one way out
+/// of a closed network: the same for every preview.
+fn egress_proxy_env() -> Vec<(String, String)> {
+    let proxy = format!("http://{EGRESS_ALIAS}:3128");
+    let mut env: Vec<(String, String)> = ["HTTPS_PROXY", "https_proxy", "HTTP_PROXY", "http_proxy"].into_iter().map(|k| (k.to_string(), proxy.clone())).collect();
+    env.extend(["NO_PROXY", "no_proxy"].into_iter().map(|k| (k.to_string(), "host.docker.internal,localhost,127.0.0.1".to_string())));
+    env
+}
+
+/// A revision as the activity shows it.
+fn short_revision(revision: &str) -> String {
+    revision.strip_prefix("cs_").unwrap_or(revision).chars().take(10).collect()
 }
 
 /// The end of a job's output: its last `n` lines.
@@ -1264,15 +1286,27 @@ impl Runtime {
         if let Some(n) = closed.cloned().filter(|_| !t.egress_hosts.is_empty()) {
             self.egress_proxy(preview, &n.name, &t.egress_hosts).await?;
             self.trust_intercept_ca(preview, &mut job);
-            let proxy = format!("http://{EGRESS_ALIAS}:3128");
-            for k in ["HTTPS_PROXY", "https_proxy", "HTTP_PROXY", "http_proxy"] {
-                job.env.push((k.into(), proxy.clone()));
-            }
-            for k in ["NO_PROXY", "no_proxy"] {
-                job.env.push((k.into(), "host.docker.internal,localhost,127.0.0.1".into()));
-            }
+            job.env.extend(egress_proxy_env());
         }
         Ok((t, job))
+    }
+
+    /// The build a start of `service` runs from: the preview's own, or, for a service whose repo
+    /// says its build reads only the project's variables (`build_env = "project"`), the one
+    /// every preview of the project's own code shares at this revision, keyed by those
+    /// variables ([`Store::shared_build_key`]: a variable changed is another build).
+    ///
+    /// Code from outside the repo (a fork's) never shares, either way: it builds its preview's
+    /// own, as without the key, so nothing it built is what the repo's own previews start from,
+    /// and nothing they built is what it starts from.
+    fn build_of(&self, preview: &str, service: &str, t: &Target) -> anyhow::Result<BuildOf> {
+        let own = build_ref(preview, service, &t.revision);
+        if !t.spec.build_for_project || t.untrusted {
+            return Ok(BuildOf { of: own, shared_env: None });
+        }
+        let env = crate::engine::shared_build_env(&t.spec, &self.store.settings(&t.project)?, &t.repo, &t.revision);
+        let key = self.store.shared_build_key(&t.project, &t.repo, &own.service, t.spec.dir.as_deref(), &env)?;
+        Ok(BuildOf { of: BuildRef { change: t.project.clone(), shared: Some(key), ..own }, shared_env: Some(env) })
     }
 
     /// Make the service's container (from its kept build when there's one, else with the tree
@@ -1338,7 +1372,7 @@ impl Runtime {
     /// the tree and the service doesn't say its build stays there, or this build can't be kept.
     #[allow(clippy::too_many_arguments)]
     async fn built(&self, preview: &str, service: &str, live: &Live, t: &Target, job: &mut Job, build: &str, stops: u64) -> anyhow::Result<Option<Built>> {
-        let of = build_ref(preview, service, &t.revision);
+        let BuildOf { of, shared_env } = self.build_of(preview, service, t)?;
         let never = match self.iso.can().builds {
             Keeps::Nothing => Some("this runtime keeps no build"),
             // Only the tree is kept here: what a build installed anywhere else would be missing
@@ -1358,12 +1392,17 @@ impl Runtime {
                 Some(why) => Ok(Err(why)),
                 None => match self.iso.has_build(&of).await {
                     true => Ok(Ok(false)),
-                    false => self.build(preview, live, t, job, build, &of, stops).await.map(|kept| kept.map(|()| true)),
+                    false => self.build(preview, live, t, job, build, &of, shared_env, stops).await.map(|kept| kept.map(|()| true)),
                 },
             }
         };
         drop(one);
         self.builds.lock().retain(|_, l| Arc::strong_count(l) > 1);
+        // Another preview's build (or an earlier start's): said once, so a preview with no
+        // `build:<service>` job of its own at this revision says where its build is from.
+        if of.shared.is_some() && matches!(made, Ok(Ok(false))) && self.told_rebuilds.lock().insert((preview.to_string(), of.service.clone(), format!("shared:{}", of.revision))) {
+            let _ = self.store.log(preview, &format!("{} runs from the build of {} its project's previews share (roll.toml: build_env = \"project\")", of.service, short_revision(&of.revision)));
+        }
         match made? {
             Ok(new) => Ok(Some(Built { of, new })),
             Err(why) => {
@@ -1386,15 +1425,20 @@ impl Runtime {
     /// and environment) and keep what it left as `of`. Its output is kept as the preview's
     /// `build:<service>` job at the head the start was at, its time counted as a job's.
     ///
+    /// A build its project's previews share gets `shared_env` in place of the start's
+    /// environment, and with it only what the runtime itself adds alike for every preview (the
+    /// way out of a closed network): no value of this preview's is there for it to keep.
+    ///
     /// A build that fails fails the start. One that succeeds and isn't kept doesn't: `Ok(Err(why))`,
     /// and the start builds in its own task as a runtime that keeps nothing would. When it's what
     /// the build left that can't be kept ([`Unkeepable`]), its revision is remembered, so the next
     /// wake doesn't pay for a build task that keeps nothing again.
     #[allow(clippy::too_many_arguments)]
-    async fn build(&self, preview: &str, live: &Live, t: &Target, job: &Job, build: &str, of: &BuildRef, stops: u64) -> anyhow::Result<Result<(), String>> {
+    async fn build(&self, preview: &str, live: &Live, t: &Target, job: &Job, build: &str, of: &BuildRef, shared_env: Option<Vec<(String, String)>>, stops: u64) -> anyhow::Result<Result<(), String>> {
         let engine = self.engine()?;
         let base = of.service.as_str();
-        let b = Job {
+        let shared = shared_env.is_some();
+        let mut b = Job {
             name: format!("{}-build", job.name),
             run: code_preview::config::in_dir(t.spec.dir.as_deref(), build),
             port: None,
@@ -1404,10 +1448,17 @@ impl Runtime {
             deadline: self.cfg.build_timeout + KEEP_TIME,
             ..job.clone()
         };
+        if let Some(env) = shared_env {
+            let reach = |v: &str| reach_local(&self.iso.reach(v), self.iso.name() == "docker");
+            b.env = env.into_iter().map(|(k, v)| (k, reach(&v))).collect();
+            if b.network.as_ref().is_some_and(|n| n.closed) && !t.egress_hosts.is_empty() {
+                b.env.extend(egress_proxy_env());
+            }
+        }
         self.iso.remove(&b.name).await;
         let head = live.head.lock().clone().unwrap_or_else(|| t.revision.clone());
-        let short: String = t.revision.strip_prefix("cs_").unwrap_or(&t.revision).chars().take(10).collect();
-        let _ = self.store.log(preview, &format!("building {base} at {short}: {}", build.lines().next().unwrap_or("")));
+        let short = short_revision(&t.revision);
+        let _ = self.store.log(preview, &format!("building {base} at {short}{}: {}", if shared { " for the project's previews" } else { "" }, build.lines().next().unwrap_or("")));
         let (kept, watch) = engine.build_started(preview, base);
         let started = Instant::now();
         let (ran, out) = self.build_in(&b, t, watch, live, stops).await;
@@ -1618,11 +1669,25 @@ impl Runtime {
     }
 
     /// A preview's kept builds, all of them or one service's (it went, or the preview moved
-    /// away from the node that keeps them).
+    /// away from the node that keeps them). Its own only: one its project's previews share isn't
+    /// a preview's to drop ([`Runtime::drop_shared_builds`], the sweep).
     async fn drop_builds(&self, preview: &str, service: Option<&str>) {
         for b in self.iso.builds(Some(preview)).await {
             if service.is_none_or(|s| b.of.service == s) {
                 self.iso.remove_build(&b.id).await;
+            }
+        }
+    }
+
+    /// `preview`'s `service` goes: the builds of it its project's previews share go too, each
+    /// one only when no other preview of the project still runs its revision or keeps it as an
+    /// earlier push (a store that can't be read keeps it; the sweep looks again).
+    async fn drop_shared_builds(&self, preview: &str, service: &str) {
+        let Ok(project) = self.store.row(preview).map(|r| r.project_id) else { return };
+        for b in self.iso.builds(None).await {
+            if b.of.shared.is_some() && b.of.change == project && b.of.service == service && matches!(self.store.project_runs(&project, service, &b.of.revision, Some(preview)), Ok(false)) {
+                self.iso.remove_build(&b.id).await;
+                self.unkeepable.lock().remove(&b.of);
             }
         }
     }
@@ -1635,13 +1700,34 @@ impl Runtime {
     /// Only what the store says nothing runs from goes (a store that can't be read keeps it), and
     /// an image a container still uses stays (it's never forced).
     ///
+    /// A build a project's previews share ([`BuildRef::shared`]) stays while a preview of the
+    /// project's own code runs its revision or keeps it as an earlier push, and only the newest
+    /// of its service and revision: one made for other variables (they changed since) is what no
+    /// start asks for any more. It counts once, to its project.
+    ///
     /// Repos' package caches the isolation keeps as objects (Fargate) are weighed with them: one
     /// goes when no preview has a service of its repo any more, or a newer save replaced it, and
     /// what's left counts toward the cap as a build of its repo's project would.
     async fn prune_builds(&self) {
         // (project, when it was kept, bytes, id, a cache's).
         let mut left: Vec<(String, u128, u64, String, bool)> = Vec::new();
-        for b in self.iso.builds(None).await {
+        let all = self.iso.builds(None).await;
+        // The newest shared build of each project's service and revision: what starts use.
+        let mut newest: HashMap<(String, String, String), (u128, String)> = HashMap::new();
+        for b in all.iter().filter(|b| b.current && b.of.shared.is_some()) {
+            let at = newest.entry((b.of.change.clone(), b.of.service.clone(), b.of.revision.clone())).or_default();
+            *at = (b.made_ms, b.id.clone()).max(std::mem::take(at));
+        }
+        for b in all {
+            if b.of.shared.is_some() {
+                let (project, service, revision) = (&b.of.change, &b.of.service, &b.of.revision);
+                let kept = b.current && newest.get(&(project.clone(), service.clone(), revision.clone())).is_some_and(|(_, id)| *id == b.id) && !matches!(self.store.project_runs(project, service, revision, None), Ok(false));
+                if !kept && self.iso.remove_build(&b.id).await {
+                    continue;
+                }
+                left.push((project.clone(), b.made_ms, b.bytes, b.id, false));
+                continue;
+            }
             let (preview, service, revision) = (&b.of.change, &b.of.service, &b.of.revision);
             let kept = b.current
                 && match self.store.row(preview) {
@@ -4007,7 +4093,10 @@ impl Apps for Runtime {
         // copy's) with the push it belonged to.
         if self.iso.can().builds != Keeps::Nothing {
             match service.contains('@') {
-                false => self.drop_builds(preview, Some(service)).await,
+                false => {
+                    self.drop_builds(preview, Some(service)).await;
+                    self.drop_shared_builds(preview, service).await;
+                }
                 true => self.prune_builds().await,
             }
         }
@@ -5340,12 +5429,70 @@ fn page_shots<'a>(asked: &[&String], said: &str, pngs: impl Iterator<Item = &'a 
 /// Middleware for the API listener: requests for a preview service's host go to it, the rest
 /// pass through.
 pub async fn route(State(rt): State<Arc<Runtime>>, req: Request, next: Next) -> Response {
+    if let Some(label) = oauth_host(&rt, &req) {
+        return oauth_callback(&rt, &label, &req);
+    }
     match named(&rt, &req) {
         Some((preview, service)) => serve_named(rt, preview, service, req).await,
         None => match gone_host(&rt, &req) {
             Some(g) => gone(&rt, g, req).await,
             None => next.run(req).await,
         },
+    }
+}
+
+/// The label of a project's OAuth callback host under roll's preview domain
+/// (`oauth--<project>`, [`crate::oauth`]) a request names, if it names one.
+fn oauth_host(rt: &Runtime, req: &Request) -> Option<String> {
+    let host = req.headers().get(header::HOST).and_then(|h| h.to_str().ok()).map(str::to_string).or_else(|| req.uri().host().map(str::to_string))?;
+    let host = host.rsplit_once(':').filter(|(_, p)| p.bytes().all(|b| b.is_ascii_digit())).map_or(host.as_str(), |(h, _)| h);
+    let host = host.trim_end_matches('.').to_ascii_lowercase();
+    let label = host.strip_suffix(&rt.cfg.domain)?.strip_suffix('.')?;
+    (label.starts_with(crate::oauth::LABEL_PREFIX) && !label.contains('.')).then(|| label.to_string())
+}
+
+/// A provider's answer on a project's callback host: on to the preview whose redirect started the
+/// sign-in, at its own host (read by the signed preview id, never from the request), or a plain
+/// 400 saying why, never a redirect. Nothing else is served there.
+fn oauth_callback(rt: &Runtime, label: &str, req: &Request) -> Response {
+    if req.uri().path() != crate::oauth::CALLBACK_PATH {
+        return no_preview();
+    }
+    let answer = match req.method() {
+        &axum::http::Method::GET | &axum::http::Method::HEAD => crate::oauth::callback(&rt.store, label, req.uri().query()),
+        _ => Err("roll takes a provider's answer in the URL only: ask the provider for response_mode=query (not form_post).".into()),
+    };
+    let mut r = match answer.map(|to| HeaderValue::from_str(&to)) {
+        Ok(Ok(to)) => {
+            let mut r = StatusCode::FOUND.into_response();
+            r.headers_mut().insert(header::LOCATION, to);
+            r
+        }
+        Ok(Err(_)) => roll_page(StatusCode::BAD_REQUEST, "This sign-in can't go on", "<p>The provider's answer can't be handed on as a URL.</p>"),
+        Err(why) => roll_page(StatusCode::BAD_REQUEST, "This sign-in can't go on", &format!("<p>{}</p>", escape(&why))),
+    };
+    // The provider's code is in the URL: kept out of caches and of the next page's Referer.
+    r.headers_mut().insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    r.headers_mut().insert(header::REFERRER_POLICY, HeaderValue::from_static("no-referrer"));
+    r.headers_mut().insert(header::HeaderName::from_static("x-robots-tag"), header::HeaderValue::from_static("noindex"));
+    r
+}
+
+/// A trusted preview's redirect to a provider's authorize URL naming the project's callback: its
+/// `state` swapped for roll's signed wrapper ([`crate::oauth::wrap_location`]). Nothing else in
+/// the answer changes, and any other answer, or a fork's, passes as it came.
+fn oauth_wrap(rt: &Runtime, preview: &str, service: &str, resp: &mut Response) {
+    if !resp.status().is_redirection() || service.split_once('@').is_some_and(|(_, tag)| crate::on_a_copy(tag)) {
+        return;
+    }
+    let Some(location) = resp.headers().get(header::LOCATION).and_then(|l| l.to_str().ok()) else { return };
+    let Ok(row) = rt.store.row(preview) else { return };
+    if !row.trusted || row.desired == crate::Desired::Deleted {
+        return;
+    }
+    let path = rt.store.settings(&row.project_id).ok().and_then(|s| s.oauth_callback_path).unwrap_or_else(|| crate::oauth::DEFAULT_APP_PATH.to_string());
+    if let Some(to) = crate::oauth::wrap_location(&rt.store, &rt.cfg.domain, preview, &row.project_id, service, &path, location).and_then(|to| HeaderValue::from_str(&to).ok()) {
+        resp.headers_mut().insert(header::LOCATION, to);
     }
 }
 
@@ -5432,7 +5579,8 @@ async fn serve_named(rt: Arc<Runtime>, preview: String, service: String, req: Re
     if rt.store.row(&preview).is_ok_and(|r| r.desired == crate::Desired::Deleted) {
         return no_preview();
     }
-    let mut resp = serve(rt.clone(), preview.clone(), service, req).await;
+    let mut resp = serve(rt.clone(), preview.clone(), service.clone(), req).await;
+    oauth_wrap(&rt, &preview, &service, &mut resp);
     // Kept out of search engines, whatever the service says (as Vercel's previews are): a public
     // preview, a share link or an earlier push's URL is never what a search should land on.
     resp.headers_mut().insert(header::HeaderName::from_static("x-robots-tag"), header::HeaderValue::from_static("noindex"));
@@ -5915,6 +6063,117 @@ mod tests {
         for out in [get("web-pr1-shop.preview.test", String::new()).await, get("roll.test", String::new()).await] {
             assert!(!out.contains("server-timing") && !out.contains("timing-allow-origin"), "{out}");
         }
+    }
+
+    /// Sign in with Google in a preview (docs/previews.md, "OAuth callbacks"): a trusted
+    /// preview's redirect to an authorize URL naming the project's stable callback gets roll's
+    /// signed `state`, and the callback sends the provider's answer on to that preview's own host
+    /// with the app's `state` back. A redirect naming another `redirect_uri` passes untouched. A
+    /// tampered, expired or other project's `state` is a 400 with no `Location`, and so is one
+    /// naming a fork's preview, whose redirects are never wrapped.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn an_oauth_answer_comes_back_to_the_trusted_preview_that_asked() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Arc::new(Store::open(&code_sql::Target::Sqlite(dir.path().join("p.db")), Default::default()).unwrap());
+        let (row, _) = store
+            .create(&crate::store::New {
+                project_id: "prj_1".into(),
+                key: "pr1".into(),
+                project_name: "shop".into(),
+                repo: "acme/web".into(),
+                change_id: Some("chg_1".into()),
+                branch: None,
+                number: Some(1),
+                title: "t".into(),
+                github_pr: Some(1),
+                head: "cs_1".into(),
+                trusted: true,
+                state: crate::State::Ready,
+                expires_at: None,
+                created_by: "roll".into(),
+            })
+            .unwrap();
+        store.want_service(&row.id, "web", "acme/web", "cs_1", 512, &|h| format!("http://{h}.preview.test")).unwrap();
+        let rt = Runtime::new(RuntimeConfig { domain: "preview.test".into(), ..RuntimeConfig::default() }, Arc::new(code_preview::docker::Docker), Arc::new(NoTrees), store);
+        let callback = "http%3A%2F%2Foauth--prj-1.preview.test%3A7070%2F_roll%2Foauth%2Fcallback";
+        let upstream = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let up = upstream.local_addr().unwrap();
+        tokio::spawn(async move {
+            loop {
+                let Ok((mut s, _)) = upstream.accept().await else { return };
+                tokio::spawn(async move {
+                    let mut buf = vec![0u8; 4096];
+                    let n = s.read(&mut buf).await.unwrap_or(0);
+                    let head = String::from_utf8_lossy(&buf[..n]).to_string();
+                    let to = match head.split_whitespace().nth(1).unwrap_or("") {
+                        "/login" => format!("https://accounts.google.com/o/oauth2/v2/auth?client_id=c&redirect_uri={callback}&response_type=code&scope=openid%20email&state=app%2Fstate-1#x"),
+                        _ => "https://accounts.google.com/o/oauth2/v2/auth?client_id=c&redirect_uri=https%3A%2F%2Fshop.example%2Fcb&state=keep".into(),
+                    };
+                    let _ = s.write_all(format!("HTTP/1.1 302 Found\r\nLocation: {to}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").as_bytes()).await;
+                });
+            }
+        });
+        rt.pretend_running(&row.id, "web", up);
+        let app = axum::Router::new().fallback(|| async { "api" }).layer(axum::middleware::from_fn_with_state(rt.clone(), route));
+        let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = l.local_addr().unwrap();
+        tokio::spawn(async move { axum::serve(l, app).await.unwrap() });
+        let token = rt.store.access(&row.id).unwrap().unwrap().token;
+        let ask = |method: &'static str, host: &'static str, path: String| {
+            let cookie = format!("roll_access_{}={token}", row.id);
+            async move {
+                let mut s = tokio::net::TcpStream::connect(addr).await.unwrap();
+                s.write_all(format!("{method} {path} HTTP/1.1\r\nHost: {host}\r\nCookie: {cookie}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").as_bytes()).await.unwrap();
+                let mut out = String::new();
+                s.read_to_string(&mut out).await.unwrap();
+                let location = out.lines().find_map(|l| l.strip_prefix("location: ")).map(str::to_string);
+                (out.split_whitespace().nth(1).unwrap_or("").to_string(), location, out)
+            }
+        };
+        // The app's redirect: everything as it sent it but `state`, which is roll's.
+        let (status, location, out) = ask("GET", "web-pr1-shop.preview.test", "/login".into()).await;
+        let location = location.unwrap_or_else(|| panic!("{out}"));
+        let prefix = format!("https://accounts.google.com/o/oauth2/v2/auth?client_id=c&redirect_uri={callback}&response_type=code&scope=openid%20email&state=roll1.");
+        assert!(status == "302" && location.starts_with(&prefix) && location.ends_with("#x"), "{location}");
+        let state = location[prefix.len() - "roll1.".len()..location.len() - 2].to_string();
+        // The provider's answer: on to the preview's own host, at the app's callback path, its
+        // query as the provider sent it with the app's `state` back.
+        let (status, location, out) = ask("GET", "oauth--prj-1.preview.test:7070", format!("/_roll/oauth/callback?code=4%2F0Ab&state={state}&scope=email")).await;
+        assert_eq!((status.as_str(), location.as_deref()), ("302", Some("http://web-pr1-shop.preview.test/api/auth/callback/google?code=4%2F0Ab&state=app%2Fstate-1&scope=email")), "{out}");
+        // Any other redirect_uri: untouched.
+        let (_, location, _) = ask("GET", "web-pr1-shop.preview.test", "/other".into()).await;
+        assert_eq!(location.as_deref(), Some("https://accounts.google.com/o/oauth2/v2/auth?client_id=c&redirect_uri=https%3A%2F%2Fshop.example%2Fcb&state=keep"));
+        // Refused, never a redirect: a changed state, an expired one, another project's callback
+        // host, a state for another project naming this one's preview, a form post.
+        let now = rt.store.now_ms().unwrap();
+        let mut tampered = state.clone().into_bytes();
+        tampered[10] = if tampered[10] == b'A' { b'B' } else { b'A' };
+        let tampered = String::from_utf8(tampered).unwrap();
+        let expired = crate::oauth::sign(&rt.store, &row.id, "prj_1", "web", "s", now - 1);
+        let theirs = crate::oauth::sign(&rt.store, &row.id, "prj_2", "web", "s", now + 60_000);
+        // A state that reads well (this project, this preview, in time) under another state's MAC.
+        let good = crate::oauth::sign(&rt.store, &row.id, "prj_1", "web", "s", now + 60_000);
+        let forged = format!("{}.{}", good.rsplit_once('.').unwrap().0, expired.rsplit_once('.').unwrap().1);
+        for (host, state, why) in [
+            ("oauth--prj-1.preview.test", tampered.as_str(), "isn't one roll signed"),
+            ("oauth--prj-1.preview.test", forged.as_str(), "isn't one roll signed"),
+            ("oauth--prj-1.preview.test", expired.as_str(), "longer than 10 minutes"),
+            ("oauth--prj-2.preview.test", state.as_str(), "another project"),
+            ("oauth--prj-2.preview.test", theirs.as_str(), "names a preview of another project"),
+        ] {
+            let (status, location, out) = ask("GET", host, format!("/_roll/oauth/callback?code=c&state={state}")).await;
+            assert!(status == "400" && location.is_none() && out.contains(why), "{why}: {out}");
+        }
+        let (status, location, _) = ask("POST", "oauth--prj-1.preview.test", format!("/_roll/oauth/callback?code=c&state={state}")).await;
+        assert!(status == "400" && location.is_none());
+        assert_eq!(ask("GET", "oauth--prj-1.preview.test", "/".into()).await.0, "404", "nothing else on the callback host");
+        // A fork's preview: its redirect passes as the app sent it, and the state signed while it
+        // was trusted no longer takes it there.
+        rt.store.update(&row.id, |r| r.trusted = false).unwrap();
+        let (_, location, _) = ask("GET", "web-pr1-shop.preview.test", "/login".into()).await;
+        assert!(location.as_deref().is_some_and(|l| l.ends_with("&state=app%2Fstate-1#x")), "{location:?}");
+        let (status, location, out) = ask("GET", "oauth--prj-1.preview.test", format!("/_roll/oauth/callback?code=c&state={state}")).await;
+        assert!(status == "400" && location.is_none() && out.contains("from a fork"), "{out}");
     }
 
     /// An app's own `roll` entries in its `Server-Timing` (another visitor's line's id, echoed)

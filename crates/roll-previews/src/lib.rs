@@ -36,6 +36,7 @@ pub mod mail;
 pub mod mask;
 pub mod names;
 pub mod notes;
+pub mod oauth;
 pub mod openapi;
 pub mod page;
 pub mod runtime;
@@ -68,6 +69,10 @@ pub enum Error {
     /// Too many at once (roll code's comments a minute, when a person asks a bot): a 429.
     #[error("{0}")]
     TooMany(String),
+    /// 403 with roll secrets' code (and a lasting approval's registration): what a person asks
+    /// for before saving again (docs/previews.md, "Secrets"). Boxed: the error stays small.
+    #[error("{}", .0.why)]
+    ApprovalRequired(Box<ports::Approval>),
     #[error("previews database: {0}")]
     Db(#[from] code_sql::Error),
     #[error("{0}")]

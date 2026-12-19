@@ -1,6 +1,10 @@
 //! A project's events feed (docs/workspace.md, "Events"): who joined, left or changed role, which
-//! groups hold a role, and invites, in order after a cursor. roll MCP serves it as
+//! groups hold a role, invites, the project itself, and what's on its canvas (placed, taken off, a
+//! resource's provisioning flipping), in order after a cursor. roll MCP serves it as
 //! `workspace.event`, the way roll secrets' feed is `secrets.event`.
+//!
+//! Each event later takes a place in one sequence across every project (`gseq`), given by the
+//! sequencer after the commit ([`crate::feed`], `GET /v1/workspace/feed`, "The live feed").
 //!
 //! An event is written in the change's own write ([`emit`]), so its position is taken there: the
 //! project's head row (`project_event_heads`) incremented under its row lock (on Postgres a second
@@ -32,6 +36,19 @@ CREATE TABLE IF NOT EXISTS project_events (
 CREATE INDEX IF NOT EXISTS project_events_subject ON project_events (project_id, subject, seq);
 ";
 
+/// A resource's provisioning while it isn't ready (docs/workspace.md, "Provisioning"): keyed by the
+/// resource alone, whichever canvases it's on; `ready` deletes the row.
+pub(crate) const PROVISIONING_SCHEMA: &str = "
+CREATE TABLE IF NOT EXISTS provisioning (
+    kind TEXT NOT NULL,
+    ref TEXT NOT NULL,
+    state TEXT NOT NULL,
+    error TEXT,
+    at INTEGER NOT NULL,
+    PRIMARY KEY (kind, ref)
+) WITHOUT ROWID;
+";
+
 /// What happened.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Kind {
@@ -52,6 +69,23 @@ pub enum Kind {
     InviteAccepted,
     /// An invite stopped working before it was used (`reason`).
     InviteRevoked,
+    /// The project was made (`name`, `owner`).
+    ProjectCreated,
+    /// Its name, description or icon changed (`name`, `description`, `icon`: whether it changed).
+    ProjectUpdated,
+    /// It was deleted (kept to be restored a while).
+    ProjectDeleted,
+    /// It came back.
+    ProjectRestored,
+    /// A resource was put on its canvas, moved on it, or moved here from another project (`from`).
+    ResourcePlaced,
+    /// A resource was taken off (`reason`: `removed`, `moved` with `to`, or `deleted` by its product).
+    ResourceRemoved,
+    /// A resource's provisioning flipped (`state`: `creating`, `ready`, `failed` with `error`).
+    ResourceState,
+    /// Part of a resource changed state in its product (a search cluster's connector: `part`,
+    /// `id`, `state`, `count`, `reason`): the product's own status is the truth, this says read it.
+    ResourceChanged,
 }
 
 pub const KINDS: &[Kind] = &[
@@ -64,6 +98,14 @@ pub const KINDS: &[Kind] = &[
     Kind::InviteSent,
     Kind::InviteAccepted,
     Kind::InviteRevoked,
+    Kind::ProjectCreated,
+    Kind::ProjectUpdated,
+    Kind::ProjectDeleted,
+    Kind::ProjectRestored,
+    Kind::ResourcePlaced,
+    Kind::ResourceRemoved,
+    Kind::ResourceState,
+    Kind::ResourceChanged,
 ];
 
 impl Kind {
@@ -78,29 +120,53 @@ impl Kind {
             Kind::InviteSent => "invite.sent",
             Kind::InviteAccepted => "invite.accepted",
             Kind::InviteRevoked => "invite.revoked",
+            Kind::ProjectCreated => "project.created",
+            Kind::ProjectUpdated => "project.updated",
+            Kind::ProjectDeleted => "project.deleted",
+            Kind::ProjectRestored => "project.restored",
+            Kind::ResourcePlaced => "resource.placed",
+            Kind::ResourceRemoved => "resource.removed",
+            Kind::ResourceState => "resource.state",
+            Kind::ResourceChanged => "resource.changed",
+        }
+    }
+}
+
+/// The head row `head` moved on by `n`, under its row lock: its new position.
+pub(crate) fn take(c: &Conn<'_>, head: &str, n: i64) -> Result<i64> {
+    let up = |c: &Conn<'_>| -> Result<Option<i64>> { Ok(c.query("UPDATE project_event_heads SET seq = seq + ? WHERE project_id = ? RETURNING seq", params![n, head], |r| r.get(0))?.pop()) };
+    match up(c)? {
+        Some(s) => Ok(s),
+        None => {
+            c.execute("INSERT INTO project_event_heads (project_id, seq) VALUES (?, 0) ON CONFLICT (project_id) DO NOTHING", [head])?;
+            up(c)?.ok_or_else(|| Error::Internal("the events head vanished".into()))
         }
     }
 }
 
 /// Record `kind` in `project`'s feed, in the caller's write: the next `seq`, taken from the
-/// project's head under its row lock. `subject` is the person, group or invite it's about.
+/// project's head under its row lock. Its place in the live feed (`gseq`) is the sequencer's to
+/// give, after the commit (`feed::Workspace::sequence`): no write holds anything across projects.
+/// `subject` is the person, group, invite or resource (`kind:ref`) it's about.
 pub(crate) fn emit(c: &Conn<'_>, project: &str, at: i64, kind: Kind, subject: &str, actor: &str, data: Value) -> Result<i64> {
     let Value::Object(mut data) = data else { return Err(Error::Internal("an event's data is an object".into())) };
     c.claim(&format!("workspace-events:{project}"))?;
-    let take = |c: &Conn<'_>| -> Result<Option<i64>> { Ok(c.query("UPDATE project_event_heads SET seq = seq + 1 WHERE project_id = ? RETURNING seq", [project], |r| r.get(0))?.pop()) };
-    let seq = match take(c)? {
-        Some(s) => s,
-        None => {
-            c.execute("INSERT INTO project_event_heads (project_id, seq) VALUES (?, 0) ON CONFLICT (project_id) DO NOTHING", [project])?;
-            take(c)?.ok_or_else(|| Error::Internal("the events head vanished".into()))?
-        }
-    };
+    let seq = take(c, project, 1)?;
     data.insert("actor".into(), actor.into());
     c.execute(
         "INSERT INTO project_events (project_id, seq, at, kind, subject, data) VALUES (?, ?, ?, ?, ?, ?)",
         params![project, seq, at, kind.as_str(), subject, Value::Object(data).to_string()],
     )?;
+    c.wake(crate::feed::SEQ_CHANNEL);
     Ok(seq)
+}
+
+/// Who did it, as an event says: the person, or the operator.
+pub(crate) fn actor_of(scope: Scope<'_>) -> &str {
+    match scope {
+        Scope::All => "operator",
+        Scope::Member(user) => user,
+    }
 }
 
 /// A project's events go with it for good (it isn't kept any more).
@@ -215,6 +281,117 @@ impl Workspace {
             })
             .collect();
         Ok(EventPage { events, next })
+    }
+}
+
+/// A resource's provisioning (docs/workspace.md, "Provisioning").
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Provisioning {
+    /// Its product is still making it (a repo importing, a service's first deploy).
+    Creating,
+    /// It's up: nothing is kept of it any more.
+    Ready,
+    /// Its product gave up, with why.
+    Failed,
+}
+
+impl Provisioning {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Provisioning::Creating => "creating",
+            Provisioning::Ready => "ready",
+            Provisioning::Failed => "failed",
+        }
+    }
+}
+
+/// What a project's resource shows while it isn't ready (`Resource::provisioning`).
+#[derive(Clone, Debug, PartialEq, Serialize)]
+pub struct ProvisioningState {
+    pub state: Provisioning,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+    pub at: i64,
+}
+
+/// The longest provisioning error kept, in characters.
+const ERROR_MAX: usize = 500;
+
+pub(crate) fn provisioning_of(c: &Conn<'_>, kind: &str, r#ref: &str) -> Result<Option<ProvisioningState>> {
+    let row: Option<(String, Option<String>, i64)> = c.query_row("SELECT state, error, at FROM provisioning WHERE kind = ? AND ref = ?", [kind, r#ref], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?))).optional()?;
+    Ok(row.map(|(state, error, at)| ProvisioningState { state: if state == "failed" { Provisioning::Failed } else { Provisioning::Creating }, error, at }))
+}
+
+impl Workspace {
+    /// Part of a resource changed state in its product (docs/workspace.md, "Parts of a resource"):
+    /// a `resource.changed` event in every project whose canvas it's on, `data` as the product says
+    /// it (`part` and `id` name the part; never a secret). Nothing is kept here: the product's own
+    /// status is the truth, and a follower reads it again on this event. A product calls it from a
+    /// change it saw (a broadcast is fine as the trigger: what it triggers is durable).
+    pub fn resource_changed(&self, kind: crate::Kind, r#ref: &str, data: Value) -> Result<()> {
+        let Value::Object(mut data) = data else { return Err(Error::Internal("a change's data is an object".into())) };
+        let k = kind.as_str();
+        let on = |c: &Conn<'_>| -> Result<Vec<String>> { Ok(c.query("SELECT DISTINCT project_id FROM resources WHERE kind = ? AND ref = ? ORDER BY project_id", [k, r#ref], |r| r.get(0))?) };
+        // Most resources are on no canvas: nothing to write.
+        if self.db.read(|c| on(c))?.is_empty() {
+            return Ok(());
+        }
+        data.insert("kind".into(), k.into());
+        data.insert("ref".into(), r#ref.into());
+        let now = self.db.now_ms()?;
+        self.db.write(|c| {
+            for p in on(c)? {
+                emit(c, &p, now, Kind::ResourceChanged, &format!("{k}:{ref}"), "roll", Value::Object(data.clone()))?;
+            }
+            Ok(())
+        })
+    }
+
+    /// A resource's provisioning flipped (docs/workspace.md, "Provisioning"): kept while it isn't
+    /// ready, and a `resource.state` event in every project whose canvas it's on, in one write.
+    /// Telling the same state twice changes nothing, so a product may tell it on every step.
+    pub fn provisioning(&self, kind: crate::Kind, r#ref: &str, state: Provisioning, error: Option<&str>) -> Result<()> {
+        let k = kind.as_str();
+        let error: Option<String> = match state {
+            Provisioning::Failed => Some(error.unwrap_or("its product gave no reason").chars().take(ERROR_MAX).collect()),
+            _ => None,
+        };
+        let same = |c: &Conn<'_>| -> Result<bool> {
+            let now = provisioning_of(c, k, r#ref)?;
+            Ok(match (&now, state) {
+                (None, Provisioning::Ready) => true,
+                (Some(p), s) => p.state == s && p.error == error,
+                (None, _) => false,
+            })
+        };
+        // Most tellings are the same as before (a step, a retry): read first, write only a flip.
+        if self.db.read(|c| same(c))? {
+            return Ok(());
+        }
+        let now = self.db.now_ms()?;
+        self.db.write(|c| {
+            if same(c)? {
+                return Ok(());
+            }
+            match state {
+                Provisioning::Ready => {
+                    c.execute("DELETE FROM provisioning WHERE kind = ? AND ref = ?", [k, r#ref])?;
+                }
+                _ => {
+                    c.execute(
+                        "INSERT INTO provisioning (kind, ref, state, error, at) VALUES (?, ?, ?, ?, ?) ON CONFLICT (kind, ref) DO UPDATE SET state = excluded.state, error = excluded.error, at = excluded.at",
+                        params![k, r#ref, state.as_str(), error, now],
+                    )?;
+                }
+            }
+            let projects: Vec<String> = c.query("SELECT DISTINCT project_id FROM resources WHERE kind = ? AND ref = ? ORDER BY project_id", [k, r#ref], |r| r.get(0))?;
+            for p in projects {
+                let data = serde_json::json!({ "kind": k, "ref": r#ref, "state": state.as_str(), "error": error });
+                emit(c, &p, now, Kind::ResourceState, &format!("{k}:{ref}"), "roll", data)?;
+            }
+            Ok(())
+        })
     }
 }
 

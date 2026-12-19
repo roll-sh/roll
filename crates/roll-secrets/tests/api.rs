@@ -11062,6 +11062,216 @@ async fn lasting_access_waits_on_an_approval_for_exactly_that_registration() {
     let (s, made) = api.as_member("ada", Method::POST, "/identities", Some(identity)).await;
     assert!(s.is_success(), "{made}");
     assert_eq!(api.as_member("ada", Method::GET, &format!("{requests}/{look}"), None).await.1["state"], "approved", "a look is never used by lasting access");
+
+    // roll previews' rule that lets the project's trusted previews read production (its base,
+    // with `secrets.allow_production`): saved by her, it waits on its own approval, which is
+    // recorded and listed; until then its previews read as untrusted.
+    let signed = roll_auth::SignedIn { user: "usr_ada".into(), handle: "ada".into(), admin: false, code_owner: None, fresh_until: 0, session: "ses_ada".into() };
+    let ada = api.secrets.caller_of(false, Some(&signed), Some(&api.gate.elevate(session_of(&api.ws, "usr_ada")))).unwrap();
+    let base = roll_secrets::lasting::PreviewRead { rule: "secrets.base".into(), environment: "production".into(), path: "/".into(), key: None };
+    let Err(roll_secrets::Error::LastingApprovalRequired(_, for_preview)) = api.secrets.keep_preview_reads(&ada, &api.project, std::slice::from_ref(&base), &[]) else { panic!("a preview's rule waits on lasting access") };
+    assert_eq!((for_preview.lasting.registration.as_str(), for_preview.lasting.name.as_str()), ("preview", "secrets.base"));
+    assert_eq!(api.secrets.preview_reads_unheld(&api.project, std::slice::from_ref(&base)).unwrap().len(), 1, "its previews read as untrusted");
+    let preview = approved(json!({ "kind": "lasting", "lasting": for_preview.lasting, "reason": "trusted previews follow production" })).await;
+    assert!(api.secrets.keep_preview_reads(&ada, &api.project, std::slice::from_ref(&base), &[]).unwrap().is_empty());
+    assert!(api.secrets.preview_reads_unheld(&api.project, std::slice::from_ref(&base)).unwrap().is_empty(), "held now");
+    let (_, list) = api.as_member("bob", Method::GET, "/environments/production/lasting-access", None).await;
+    let row = list.as_array().unwrap().iter().find(|r| r["lasting"]["registration"] == "preview").unwrap_or_else(|| panic!("{list}"));
+    assert_eq!((row["id"].as_str(), row["approval"].as_str(), row["person"].as_str()), (Some("secrets.base"), Some(preview.as_str()), Some("usr_ada")), "{row}");
+    // A trusted preview's environment reads production while the rule holds.
+    api.ok(Method::PUT, "/environments/pv-1", Some(json!({ "base": "production", "labels": { "preview": "pv-1" }, "trusted": true }))).await;
+    let read = || {
+        let (s, p) = (api.secrets.clone(), api.project.clone());
+        tokio::task::spawn_blocking(move || s.values(&p, "pv-1", "/", true, Some("preview:pv-1/web"), &roll_secrets::Caller::consumer("preview:pv-1/web")).unwrap().values.contains_key("DB_URL"))
+    };
+    assert!(read().await.unwrap(), "held: the preview reads its base");
+    // Saved without it (the rule turned off): dropped, so its previews read as untrusted again,
+    // at once in roll secrets too (a preview roll apps wakes isn't ensured again first).
+    assert!(api.secrets.keep_preview_reads(&ada, &api.project, &[], &[]).unwrap().is_empty());
+    assert_eq!(api.secrets.preview_reads_unheld(&api.project, std::slice::from_ref(&base)).unwrap().len(), 1);
+    assert!(!read().await.unwrap(), "the environment still says trusted, and reads as untrusted");
+}
+
+/// References and imports into an environment that asks for approved reveals (docs/secrets.md,
+/// "Approved reveals", "Links into it"): everyone who reads the folder they're in reads through
+/// them, runtimes and tokens too, so a person's new one is lasting access, which a look approval
+/// never pays for. Those made before production asked keep resolving and are listed. A link with
+/// no record resolves for no reader, runtime or operator, and never hands out production's value.
+#[tokio::test]
+async fn a_reference_or_import_into_production_is_lasting_access_and_resolves_only_while_recorded() {
+    let api = Api::new().await;
+    api.member("ada", "admin", None).await;
+    api.member("bob", "admin", None).await;
+    api.set("production", "DB_URL", "fake-db-url").await;
+    let (s, v) = api.as_member("ada", Method::PUT, "/environments/staging/secrets/BEFORE", Some(json!({ "value": "${production.DB_URL}" }))).await;
+    assert!(s.is_success(), "{v}");
+    api.ok(Method::PUT, "/environments/staging/imports?path=/imp", Some(json!([{ "environment": "production", "path": "/" }]))).await;
+    api.ok(Method::PUT, "/environments/production/policy", Some(json!({ "protected": true, "approvals": 0, "reveal_approval": true }))).await;
+    let runtime = |path: &str| {
+        let (s, p, path) = (api.secrets.clone(), api.project.clone(), path.to_string());
+        tokio::task::spawn_blocking(move || s.values(&p, "staging", &path, true, Some("app:web"), &roll_secrets::Caller::consumer("app:web")).unwrap())
+    };
+    let reads = |got: &roll_secrets::Values, key: &str| got.values.get(key).map(|v| v.expose().to_string());
+
+    // Made before it: they keep resolving, and its approvers see them, with no approval.
+    assert_eq!(reads(&runtime("/").await.unwrap(), "BEFORE").as_deref(), Some("fake-db-url"));
+    assert_eq!(reads(&runtime("/imp").await.unwrap(), "DB_URL").as_deref(), Some("fake-db-url"));
+    let links = || async {
+        let (s, list) = api.as_member("bob", Method::GET, "/environments/production/lasting-access", None).await;
+        assert_eq!(s, StatusCode::OK, "{list}");
+        list.as_array().unwrap().iter().filter(|r| ["value-reference", "import"].contains(&r["lasting"]["registration"].as_str().unwrap())).cloned().collect::<Vec<Value>>()
+    };
+    let before = links().await;
+    let row = |rows: &[Value], name: &str| rows.iter().find(|r| r["lasting"]["name"] == name).cloned().unwrap_or_else(|| panic!("{name}: {rows:?}"));
+    let r = row(&before, "BEFORE");
+    assert_eq!(r["lasting"], json!({ "registration": "value-reference", "name": "BEFORE", "environment": "production", "paths": ["/"], "keys": ["DB_URL"], "to": "staging:/" }));
+    assert_eq!((r["person"].as_str(), r["approval"].is_null()), (Some("usr_ada"), true), "{r}");
+    let r = row(&before, "staging:/imp");
+    assert_eq!((r["lasting"]["registration"].as_str(), r["approval"].is_null()), (Some("import"), true), "{r}");
+
+    let refused = |(s, v): (StatusCode, Value)| {
+        assert_eq!((s, v["code"].as_str()), (StatusCode::FORBIDDEN, Some("lasting_approval_required")), "{v}");
+        assert!(!v.to_string().contains("fake-db-url"), "{v}");
+        v["lasting"].clone()
+    };
+    let requests = "/environments/production/reveal-requests";
+    let api = &api;
+    let approved = |body: Value| async move {
+        let (s, r) = api.as_member("ada", Method::POST, requests, Some(body)).await;
+        assert_eq!(s, StatusCode::CREATED, "{r}");
+        let id = r["id"].as_str().unwrap().to_string();
+        let (s, v) = api.as_member("bob", Method::POST, &format!("{requests}/{id}/approve"), None).await;
+        assert_eq!(s, StatusCode::OK, "{v}");
+        id
+    };
+
+    // A new reference into it: lasting access for exactly that one; a look never pays.
+    let write = |value: &str| api.as_member("ada", Method::PUT, "/environments/staging/secrets/NEW", Some(json!({ "value": value })));
+    let lasting = refused(write("postgres://${production.DB_URL}").await);
+    assert_eq!(lasting, json!({ "registration": "value-reference", "name": "NEW", "environment": "production", "paths": ["/"], "keys": ["DB_URL"], "to": "staging:/" }));
+    approved(json!({ "reason": "a look" })).await;
+    refused(write("postgres://${production.DB_URL}").await);
+    let id = approved(json!({ "kind": "lasting", "lasting": lasting, "reason": "staging uses production's database" })).await;
+    let (s, v) = write("postgres://${production.DB_URL}").await;
+    assert!(s.is_success(), "{v}");
+    assert_eq!(reads(&runtime("/").await.unwrap(), "NEW").as_deref(), Some("postgres://fake-db-url"));
+    assert_eq!(row(&links().await, "NEW")["approval"].as_str(), Some(id.as_str()));
+    // Written again with the same reference: nothing new to ask.
+    let (s, v) = write("postgres://${production.DB_URL}?sslmode=require").await;
+    assert!(s.is_success(), "{v}");
+
+    // An import of it: the same.
+    let import = || api.as_member("ada", Method::PUT, "/environments/staging/imports?path=/api", Some(json!([{ "environment": "production", "path": "/" }])));
+    let lasting = refused(import().await);
+    assert_eq!((lasting["registration"].as_str(), lasting["name"].as_str(), lasting["paths"].clone()), (Some("import"), Some("staging:/api"), json!(["/"])), "{lasting}");
+    approved(json!({ "reason": "another look" })).await;
+    refused(import().await);
+    approved(json!({ "kind": "lasting", "lasting": lasting, "reason": "the API's folder" })).await;
+    let (s, v) = import().await;
+    assert!(s.is_success(), "{v}");
+    assert_eq!(reads(&runtime("/api").await.unwrap(), "DB_URL").as_deref(), Some("fake-db-url"));
+
+    // With no record (one roll never kept), no reader gets production's value through them.
+    api.db.write(|c| c.execute("DELETE FROM gated_links WHERE from_key IN ('BEFORE', '') AND from_path IN ('/', '/imp')", ())).unwrap();
+    let got = runtime("/").await.unwrap();
+    assert_ne!(reads(&got, "BEFORE").as_deref(), Some("fake-db-url"));
+    assert!(got.problems.iter().any(|p| p.key == "BEFORE" && p.problem.contains("asks for approved reveals")), "{:?}", got.problems);
+    let got = runtime("/imp").await.unwrap();
+    assert_ne!(reads(&got, "DB_URL").as_deref(), Some("fake-db-url"));
+    assert!(got.problems.iter().any(|p| p.key == "DB_URL" && p.problem.contains("imports production:/")), "{:?}", got.problems);
+    let by_operator = api.values("staging", "/").await;
+    assert_ne!(by_operator["values"]["BEFORE"], "fake-db-url", "{by_operator}");
+    assert_eq!(reads(&runtime("/").await.unwrap(), "NEW").as_deref(), Some("postgres://fake-db-url?sslmode=require"), "a recorded one still resolves");
+
+    // Gone with the value: deleting it drops its record.
+    api.ok(Method::DELETE, "/environments/staging/secrets/NEW", None).await;
+    assert!(!links().await.iter().any(|r| r["lasting"]["name"] == "NEW"));
+}
+
+/// A trusted ephemeral environment on a base that asks for approved reveals (docs/secrets.md,
+/// "Approved reveals", "Bases"): everyone who reads it reads every value of its base, so it's
+/// lasting access. A person whose reveals wait makes one only under a lasting approval for exactly
+/// it (`base`), recorded and listed; without that it isn't made. The `preview` label is roll
+/// previews' alone, and a preview that loses it reads as untrusted: its base has no record.
+#[tokio::test]
+async fn a_trusted_ephemeral_environment_on_a_gated_base_reads_it_only_while_something_holds_it() {
+    let api = Api::new().await;
+    api.member("ada", "admin", None).await;
+    api.member("bob", "admin", None).await;
+    api.set("production", "DB_URL", "fake-db-url").await;
+    api.ok(Method::PUT, "/environments/production/policy", Some(json!({ "protected": true, "approvals": 0, "reveal_approval": true }))).await;
+    let reads = |slug: &str| {
+        let (s, p, slug) = (api.secrets.clone(), api.project.clone(), slug.to_string());
+        tokio::task::spawn_blocking(move || s.values(&p, &slug, "/", true, Some("app:web"), &roll_secrets::Caller::consumer("app:web")).unwrap().values.get("DB_URL").map(|v| v.expose().to_string()))
+    };
+
+    // Unlabelled, by a person whose reveals wait: refused, carrying the definition; made once a
+    // lasting approval for exactly it is.
+    let new = json!({ "slug": "pv-ada", "base": "production", "trusted": true });
+    let (s, v) = api.as_member("ada", Method::POST, "/environments", Some(new.clone())).await;
+    assert_eq!((s, v["code"].as_str()), (StatusCode::FORBIDDEN, Some("lasting_approval_required")), "{v}");
+    assert!(!v.to_string().contains("fake-db-url"), "{v}");
+    let lasting = v["lasting"].clone();
+    assert_eq!(lasting, json!({ "registration": "base", "name": "pv-ada", "environment": "production", "paths": ["/"], "to": "pv-ada" }));
+    let requests = "/environments/production/reveal-requests";
+    let (s, r) = api.as_member("ada", Method::POST, requests, Some(json!({ "kind": "lasting", "lasting": lasting, "reason": "a vetted branch reads production" }))).await;
+    assert_eq!(s, StatusCode::CREATED, "{r}");
+    let id = r["id"].as_str().unwrap().to_string();
+    let (s, v) = api.as_member("bob", Method::POST, &format!("{requests}/{id}/approve"), None).await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    let (s, v) = api.as_member("ada", Method::POST, "/environments", Some(new)).await;
+    assert_eq!(s, StatusCode::CREATED, "{v}");
+    assert_eq!(reads("pv-ada").await.unwrap().as_deref(), Some("fake-db-url"), "held by its record");
+    let (_, list) = api.as_member("bob", Method::GET, "/environments/production/lasting-access", None).await;
+    let row = list.as_array().unwrap().iter().find(|r| r["lasting"]["registration"] == "base").cloned().unwrap_or_else(|| panic!("{list}"));
+    assert_eq!((row["lasting"]["name"].as_str(), row["approval"].as_str(), row["person"].as_str()), (Some("pv-ada"), Some(id.as_str()), Some("usr_ada")), "{row}");
+
+    // roll previews' own, held by its rule: the label is previews' alone to set or remove.
+    api.ok(Method::PUT, "/environments/pv-1", Some(json!({ "base": "production", "labels": { "preview": "pv-1" }, "trusted": true }))).await;
+    let rule = roll_secrets::lasting::PreviewRead { rule: "secrets.base".into(), environment: "production".into(), path: "/".into(), key: None };
+    assert!(api.secrets.keep_preview_reads(&roll_secrets::Caller::operator(), &api.project, std::slice::from_ref(&rule), &[]).unwrap().is_empty());
+    assert_eq!(reads("pv-1").await.unwrap().as_deref(), Some("fake-db-url"), "held by its rule");
+    let unlabelled = json!({ "base": "production", "labels": {}, "trusted": true });
+    let (s, v) = api.as_member("ada", Method::PUT, "/environments/pv-1", Some(unlabelled.clone())).await;
+    assert_eq!(s, StatusCode::FORBIDDEN, "{v}");
+    let (s, v) = api.as_member("ada", Method::POST, "/environments", Some(json!({ "slug": "pv-2", "base": "production", "labels": { "preview": "pv-2" }, "trusted": true }))).await;
+    assert_eq!(s, StatusCode::FORBIDDEN, "{v}");
+    // Without it, its base has no record: it reads as untrusted, whatever its rule says.
+    api.ok(Method::PUT, "/environments/pv-1", Some(unlabelled)).await;
+    assert_eq!(reads("pv-1").await.unwrap(), None, "unlabelled, nothing holds its base");
+    assert_eq!(reads("pv-ada").await.unwrap().as_deref(), Some("fake-db-url"));
+}
+
+/// A value from before references were kept (`refs` NULL) that references production keeps
+/// resolving when production starts asking for approved reveals: recorded as made before, found
+/// by opening the value, which nothing keeps.
+#[tokio::test]
+async fn a_reference_from_before_references_were_kept_keeps_resolving_when_reveals_wait() {
+    let api = Api::new().await;
+    api.set("production", "DB_URL", "fake-db-url").await;
+    api.set("staging", "OLD", "${production.DB_URL}").await;
+    let project = api.project.clone();
+    api.db.write(move |c| c.execute("UPDATE secrets SET refs = NULL WHERE project_id = ? AND key = 'OLD'", [&project])).unwrap();
+    api.ok(Method::PUT, "/environments/production/policy", Some(json!({ "protected": true, "approvals": 0, "reveal_approval": true }))).await;
+    let (s, p) = (api.secrets.clone(), api.project.clone());
+    let got = tokio::task::spawn_blocking(move || s.values(&p, "staging", "/", true, Some("app:web"), &roll_secrets::Caller::consumer("app:web")).unwrap()).await.unwrap();
+    assert_eq!(got.values.get("OLD").map(|v| v.expose().to_string()).as_deref(), Some("fake-db-url"), "{:?}", got.problems);
+}
+
+/// Deleting a folder drops the links from it and the folders under it, and no other's: `/axb/c`
+/// isn't under `/a_b` (`_` matches nothing but itself).
+#[tokio::test]
+async fn deleting_a_folder_keeps_the_links_of_a_folder_whose_name_it_matches_by_pattern() {
+    let api = Api::new().await;
+    api.set("production", "DB_URL", "fake-db-url").await;
+    for folder in ["/a_b", "/axb/c"] {
+        api.ok(Method::PUT, &format!("/environments/staging/secrets/DB?path={folder}"), Some(json!({ "value": "${production.DB_URL}" }))).await;
+    }
+    api.ok(Method::PUT, "/environments/production/policy", Some(json!({ "protected": true, "approvals": 0, "reveal_approval": true }))).await;
+    api.ok(Method::DELETE, "/environments/staging/folders?path=/a_b", None).await;
+    let (s, p) = (api.secrets.clone(), api.project.clone());
+    let got = tokio::task::spawn_blocking(move || s.values(&p, "staging", "/axb/c", true, Some("app:web"), &roll_secrets::Caller::consumer("app:web")).unwrap()).await.unwrap();
+    assert_eq!(got.values.get("DB").map(|v| v.expose().to_string()).as_deref(), Some("fake-db-url"), "{:?}", got.problems);
 }
 
 /// A promote copies a value where it lives (docs/secrets.md, "Approved reveals", "Copies out of

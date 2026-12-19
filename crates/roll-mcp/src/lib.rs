@@ -152,12 +152,35 @@ const INSPECT_MAX: usize = 256 << 10;
 struct Mcp {
     api: Router,
     config: Arc<Config>,
-    sets: Arc<Vec<Arc<dyn ToolSet>>>,
+    sets: Arc<Vec<Fronted>>,
+}
+
+/// A fronted set and its definitions, read once when the route is made: they're static, and
+/// building roll code's (each renamed, its routes' actions looked up) was most of a fronted call.
+struct Fronted {
+    set: Arc<dyn ToolSet>,
+    tools: Vec<Value>,
+    by_name: std::collections::HashMap<String, usize>,
+}
+
+impl Fronted {
+    fn new(set: Arc<dyn ToolSet>) -> Fronted {
+        let tools = set.tools();
+        let by_name = tools.iter().enumerate().filter_map(|(i, t)| t["name"].as_str().map(|n| (n.to_string(), i))).collect();
+        Fronted { set, tools, by_name }
+    }
+}
+
+impl Mcp {
+    /// A fronted set's tool by the name it's listed as, and its set.
+    fn fronted(&self, name: &str) -> Option<(&Fronted, &Value)> {
+        self.sets.iter().find_map(|f| f.by_name.get(name).map(|i| (f, &f.tools[*i])))
+    }
 }
 
 /// The `/v1/mcp` route. `api` is rolld's gated API router: tool calls go through it.
 pub fn routes(api: Router, config: Config, sets: Vec<Arc<dyn ToolSet>>) -> Router {
-    let state = Mcp { api, config: Arc::new(config), sets: Arc::new(sets) };
+    let state = Mcp { api, config: Arc::new(config), sets: Arc::new(sets.into_iter().map(Fronted::new).collect()) };
     Router::new()
         .route("/v1/mcp", post(handle).get(not_here).delete(not_here))
         .route("/v1/access/tokens/{id}/tools", axum::routing::get(seen_by))
@@ -482,7 +505,7 @@ async fn handle(State(m): State<Mcp>, uri: axum::http::Uri, ext: Extensions, hea
     };
     if pick.picks() {
         let mut known: Vec<String> = tools::all().iter().map(|t| t.name.to_string()).collect();
-        known.extend(m.sets.iter().flat_map(|s| s.tools()).filter_map(|t| t["name"].as_str().map(str::to_string)));
+        known.extend(m.sets.iter().flat_map(|s| s.tools.iter()).filter_map(|t| t["name"].as_str().map(str::to_string)));
         known.extend([find::NAME, search::FIND].map(str::to_string));
         let mut unknown = pick.unknown(&known);
         // An upstream's tool (`<upstream>__<tool>`) is known only once the caller is: picked or
@@ -1045,17 +1068,17 @@ impl Ctx {
         self.may(t.product, &t.actions())
     }
 
-    /// Every tool this caller can use, read in place: roll's own are borrowed (each copy of
-    /// every definition cost ~2 ms a request with every product on), a fronted set's are its own.
-    fn usable_tools(&self) -> Vec<std::borrow::Cow<'static, Value>> {
-        let mut out: Vec<std::borrow::Cow<'static, Value>> = tools::all().iter().filter(|t| self.usable(t)).map(|t| std::borrow::Cow::Borrowed(t.definition_ref())).collect();
+    /// Every tool this caller can use, read in place: roll's own and a fronted set's are borrowed
+    /// (each copy of every definition cost ~2 ms a request with every product on).
+    fn usable_tools(&self) -> Vec<std::borrow::Cow<'_, Value>> {
+        let mut out: Vec<std::borrow::Cow<'_, Value>> = tools::all().iter().filter(|t| self.usable(t)).map(|t| std::borrow::Cow::Borrowed(t.definition_ref())).collect();
         for set in self.m.sets.iter() {
-            for t in set.tools() {
+            for t in &set.tools {
                 let product = t["_meta"]["roll/product"].as_str().unwrap_or("code").to_string();
                 let read_only = t["annotations"]["readOnlyHint"].as_bool() == Some(true);
                 let actions: &[Action] = if read_only { &[Action::Read] } else { &[Action::Write, Action::Deploy, Action::Admin] };
                 if self.may(&product, actions) && t["name"].as_str().is_some_and(|n| self.pick.keeps(n)) {
-                    out.push(std::borrow::Cow::Owned(t));
+                    out.push(std::borrow::Cow::Borrowed(t));
                 }
             }
         }
@@ -1183,7 +1206,7 @@ impl Ctx {
             let asks = match (tools::by_name(name), self.upstream.iter().find(|o| o.name == name)) {
                 (Some(tool), _) => {
                     let actions = &tool.ask_scope().actions;
-                    self.might_ask(tool.product, tool.ask_scope(), policy) || self.guard_asks(tool.egress() || writes_repo(tool.product, actions), actions, policy)
+                    self.might_ask(tool.product, tool.ask_scope(), policy) || self.guard_asks(tool.egress() || tool.lands_somewhere() || writes_repo(tool.product, actions), actions, policy)
                 }
                 // An upstream's tool: an `approval` of its own is its own argument and stays;
                 // roll's is there only where a call of its pinned action can wait.
@@ -1640,19 +1663,19 @@ async fn ask_for_missing(ctx: &Arc<Ctx>, name: &str, args: &mut Value, params: &
         return Some(refused(why));
     }
     // The tool's definition, roll's own or a fronted set's (roll code's take repos and owners).
-    let def: std::borrow::Cow<'static, Value> = match tools::all().iter().find(|t| t.name == name) {
-        Some(t) => std::borrow::Cow::Borrowed(t.definition_ref()),
-        None => std::borrow::Cow::Owned(ctx.m.sets.iter().flat_map(|s| s.tools()).find(|t| t["name"] == name)?),
+    let def: &Value = match tools::all().iter().find(|t| t.name == name) {
+        Some(t) => t.definition_ref(),
+        None => ctx.m.fronted(name)?.1,
     };
     let title = def["title"].as_str().or_else(|| def["annotations"]["title"].as_str()).unwrap_or(name);
     if !tool_names(ctx).iter().any(|n| n == name) {
         return None;
     }
-    if let Some(form) = ask_for_missing_id(ctx, &def, title, args).await {
+    if let Some(form) = ask_for_missing_id(ctx, def, title, args).await {
         return Some(form);
     }
     // Then a fixed set (a role, a rollout's action): no list to read, the set is the tool's own.
-    let (param, values) = ask::missing_choice(&def, args)?;
+    let (param, values) = ask::missing_choice(def, args)?;
     Some(ask::input_required(title, &param, &values, false))
 }
 
@@ -2165,7 +2188,7 @@ async fn call_as(ctx: &Arc<Ctx>, name: &str, args: Value, quiet: Option<&str>, v
         from = AnswerFrom::Upstream(o);
         (run_upstream(ctx, o, &args, ext, via).await, "POST /v1/mcp/upstreams/{id}/tools/{tool}/call".to_string())
     } else {
-        let (set, read_only) = ctx.m.sets.iter().find_map(|s| s.tools().into_iter().find(|t| t["name"] == name).map(|t| (s, t["annotations"]["readOnlyHint"] == true)))?;
+        let (set, read_only) = ctx.m.fronted(name).map(|(f, t)| (&f.set, t["annotations"]["readOnlyHint"] == true))?;
         let headers = forward_headers(&ctx.headers, &args);
         ctx.sent();
         let mut result = set.call(ctx.m.api.clone(), headers, ext, name.to_string(), args.clone()).await;
@@ -2327,7 +2350,7 @@ fn public_read(result: &mut Value) -> bool {
 fn egress(ctx: &Ctx, name: &str) -> bool {
     match tools::all().iter().find(|t| t.name == name) {
         Some(t) => t.egress(),
-        None => ctx.m.sets.iter().flat_map(|s| s.tools()).find(|t| t["name"] == name).is_some_and(|d| d["annotations"]["openWorldHint"] == true && d["annotations"]["readOnlyHint"] != true),
+        None => ctx.m.fronted(name).is_some_and(|(_, d)| d["annotations"]["openWorldHint"] == true && d["annotations"]["readOnlyHint"] != true),
     }
 }
 
@@ -2401,7 +2424,7 @@ fn writes_to(ctx: &Ctx, name: &str) -> Option<(String, bool)> {
         // What a call sends an upstream leaves roll, whether its tool reads or writes there.
         None if ctx.upstream.iter().any(|o| o.name == name) => ("mcp".to_string(), true),
         None => {
-            let def = ctx.m.sets.iter().flat_map(|s| s.tools()).find(|t| t["name"] == name)?;
+            let def = ctx.m.fronted(name)?.1;
             let product = def["_meta"]["roll/product"].as_str().map(str::to_string).unwrap_or_else(|| tool_product(name).to_string());
             (product, def["annotations"]["readOnlyHint"] != true)
         }
@@ -2569,6 +2592,12 @@ async fn read_route_as(ctx: &Arc<Ctx>, route: &str, what: &str, args: Value, una
         let mut data = json!({ "http_status": status.as_u16() });
         if let Some(s) = retry_after {
             data["retry_after"] = json!(s);
+        }
+        // A feed that can't follow the cursor says where to start again (410 `resync`).
+        if status == StatusCode::GONE
+            && let Ok(body) = serde_json::from_slice::<Value>(&bytes)
+        {
+            data["next"] = body["next"].clone();
         }
         return Err((format!("{status}: {}", String::from_utf8_lossy(&bytes).trim()), data));
     }

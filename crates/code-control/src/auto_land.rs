@@ -23,7 +23,7 @@ pub(crate) fn routes() -> Router<Arc<Code>> {
 
 type S = State<Arc<Code>>;
 
-async fn turn_on(State(code): S, caller: Caller, Path(id): Path<String>) -> Result<Json<Change>> {
+async fn turn_on(State(code): S, caller: Caller, Path(id): Path<String>, crate::api::Body(b): crate::api::Body) -> Result<Json<Change>> {
     let (r, c) = code.writable_change(&caller, &id)?;
     Code::refuse_agent_auto_land(&caller)?;
     let by = crate::inbox::person(&code, &caller)?.ok_or_else(|| Error::Forbidden("auto-land is a person's: sign in".into()))?;
@@ -35,6 +35,10 @@ async fn turn_on(State(code): S, caller: Caller, Path(id): Path<String>) -> Resu
     }
     if c.github_pr.is_some() || c.origin.is_some() {
         return Err(Error::Conflict("it's the host's pull request: turn on auto-merge there".into()));
+    }
+    // How it lands once ready (`squash`, or `rebase`), when the request says.
+    if let Some(m) = b.get("method") {
+        code.set_land_method(&c, m.as_str().ok_or_else(|| Error::Invalid("method is rebase or squash".into()))?)?;
     }
     if c.auto_land_by.is_none() {
         code.db.set_auto_land(&c.id, Some(&by))?;
@@ -157,7 +161,19 @@ impl Code {
     }
 
     async fn auto_land_now(&self, r: &RepoRow, c: &Change, by: &str) -> Result<()> {
-        let head = self.store.resolve_or_404(&r.id, &c.head)?;
+        // Its commits, or (squashing) its one commit, as Land would; one it can't make turns it off.
+        let committer = self.signature(&self.person_caller(by)?.unwrap_or(Caller::Admin), None);
+        let head = match self.land_tip(r, c, &committer).await {
+            Ok(tip) => tip,
+            Err(Error::Coded(409, why, _)) => {
+                self.db.set_auto_land(&c.id, None)?;
+                self.db.add_change_events(&c.id, &[("auto_land", json!({ "on": false, "reason": why }))], None)?;
+                self.db.write(|db| crate::inbox::auto_land(db, by, &c.id, &r.id))?;
+                self.emit_change(&self.change_or_404(&c.id)?);
+                return Ok(());
+            }
+            Err(e) => return Err(e),
+        };
         // Only the head it checked, while it's open and auto-land is on (a push, a close or Turn
         // off meanwhile wins): one write claims it.
         if !self.db.claim_auto_land(&c.id, &c.head)? {

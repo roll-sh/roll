@@ -143,8 +143,11 @@ the node item, above).
   the signature (`roll_cluster::accept_forwarded` on the router) and counts anonymous event
   streams against that address. The signature also covers what else a hop carries
   (`crates/roll-cluster/src/sign.rs`): the access decision the first node made, the grant roll's
-  own work acts for, and a mark naming roll's own in-process caller (the MCP gateway's calls to
-  roll apps, docs/mcp.md "stdio servers"); an unsigned one is a 401. A node that isn't the owner never runs a repo's lander, queue,
+  own work acts for, a mark naming roll's own in-process caller (the MCP gateway's calls to
+  roll apps, docs/mcp.md "stdio servers"), and whether the request came through roll's MCP server
+  (`x-roll-code-mcp`, from `roll_auth::mcp::hop_mark`; the owner puts it back with
+  `roll_auth::mcp::from_hop` in `accept_forwarded`, docs/mcp.md "How it works"); an unsigned one
+  is a 401. A node that isn't the owner never runs a repo's lander, queue,
   reviews, index, mirror or containers.
 
   | requests | routed by |
@@ -286,6 +289,9 @@ work through any node, and the cursor order the streams rely on is kept by one w
   or while the owner has sandboxes: their reconciler (docs/code/agents.md, "Sandboxes") runs on
   the holder, starts when it takes the lease, and stops when the lease is gone.
 - Tested by `cluster.rs::an_owners_agents_follow_their_lease`.
+- What a bot's turn or a person's own route pushes to a person's stream (their chats, their profile;
+  docs/code/bots.md §7.9) goes to the hub of the node that made the change: it's live only while
+  that person's `agents:<id>` lease is there, and otherwise read again when their stream reconnects.
 
 ## Work that isn't per repo
 

@@ -721,7 +721,7 @@ async fn escalation_paths_are_shut() {
     // A signed hop from a node that decided it for this grant: no second approval, and the
     // client's address is the one that node saw. A hop that names another grant is decided again.
     let (fleet, grant) = d.token(json!([{ "product": "postgres", "resources": "*", "actions": { "delete": "ask" } }]), json!({ "ip_allow": ["10.1.2.0/24"] })).await;
-    let hop = |decided: &str| Some(roll_cluster::Forwarded { node: "n1".into(), hops: 1, client: Some("10.1.2.3".into()), decided: Some(decided.into()), acting: None, mark: None });
+    let hop = |decided: &str| Some(roll_cluster::Forwarded { node: "n1".into(), hops: 1, client: Some("10.1.2.3".into()), decided: Some(decided.into()), acting: None, mark: None, mcp: None });
     let (s, out) = d.raw(&fleet, Method::DELETE, "/v1/projects/pa", Body::empty(), &[], hop(&grant)).await;
     assert_eq!((s, out["grant"].as_str()), (StatusCode::OK, Some(grant.as_str())), "{out}");
     // A forward says whether the decision was an approval of the `ask` (an owner skipping the ask
@@ -738,7 +738,7 @@ async fn escalation_paths_are_shut() {
     assert_eq!((s, out["decided"].as_str()), (StatusCode::OK, Some(format!("{here_grant}:asked").as_str())), "approved here: {out}");
     let (_, out) = d.raw(&fleet, Method::DELETE, "/v1/projects/pa", Body::empty(), &[], hop("tok_other")).await;
     assert_eq!(out["code"], "approval_pending", "{out}");
-    let stranger = Some(roll_cluster::Forwarded { node: "n1".into(), hops: 1, client: Some("192.0.2.9".into()), decided: Some(grant.clone()), acting: None, mark: None });
+    let stranger = Some(roll_cluster::Forwarded { node: "n1".into(), hops: 1, client: Some("192.0.2.9".into()), decided: Some(grant.clone()), acting: None, mark: None, mcp: None });
     let (_, out) = d.raw(&fleet, Method::DELETE, "/v1/projects/pa", Body::empty(), &[], stranger).await;
     assert_eq!(out["code"], "ip_not_allowed", "{out}");
 
@@ -763,7 +763,7 @@ async fn escalation_paths_are_shut() {
     assert_eq!((s, out["grant"].as_str(), out["acting"].as_str()), (StatusCode::OK, Some(viewer_id.as_str()), Some(viewer_id.as_str())), "{out}");
     let (_, out) = d.raw(&viewer, Method::GET, "/v1/previews/pv1", Body::empty(), &[], None).await;
     assert!(out["grant"].is_string() && out["acting"].is_null(), "{out}");
-    let owner_hop = Some(roll_cluster::Forwarded { node: "n1".into(), hops: 1, client: None, decided: Some(viewer_id.clone()), acting: Some(viewer_id.clone()), mark: None });
+    let owner_hop = Some(roll_cluster::Forwarded { node: "n1".into(), hops: 1, client: None, decided: Some(viewer_id.clone()), acting: Some(viewer_id.clone()), mark: None, mcp: None });
     let (s, out) = acting(viewer_id.clone(), owner_hop).await;
     assert_eq!((s, out["grant"].as_str(), out["acting"].as_str()), (StatusCode::OK, Some(viewer_id.as_str()), Some(viewer_id.as_str())), "on the owner: {out}");
 }
@@ -2748,7 +2748,7 @@ async fn a_persons_token_acts_as_them() {
         d.workspace.create("usr_bob", "bobs", "", None).unwrap();
         let rules = json!([
             { "product": "workspace", "resources": "*", "actions": { "read": "allow", "write": "allow", "delete": "ask" } },
-            { "product": "postgres", "resources": "*", "actions": { "read": "allow" } }
+            { "product": "queues", "resources": "*", "actions": { "read": "allow" } }
         ]);
         let (s, made) = d.as_user("usr_alice", Method::POST, "/v1/access/tokens", Some(json!({ "name": "cursor", "rules": rules }))).await;
         assert_eq!((s, made["grant"]["user"].as_str()), (StatusCode::CREATED, Some("usr_alice")), "{made}");
@@ -2761,12 +2761,12 @@ async fn a_persons_token_acts_as_them() {
         let names: Vec<&str> = list.as_array().unwrap().iter().map(|p| p["name"].as_str().unwrap()).collect();
         assert_eq!(names, vec!["agent-made"]);
         // Never more than her account: an operator's route is refused though the rules name it.
-        let (s, e) = d.call(&token, Method::GET, "/v1/projects", None).await;
+        let (s, e) = d.call(&token, Method::GET, "/v1/queues/overview", None).await;
         assert_eq!((s, e["code"].as_str()), (StatusCode::FORBIDDEN, Some("operator_only")));
         // And it says so when asked what it may do (MCP's roll://access/me reads this).
         let (_, me) = d.call(&token, Method::GET, "/v1/access", None).await;
         assert_eq!((me["as_user"].as_str(), me["reach"].as_array().map(Vec::len)), (Some("alice"), Some(roll_access::USER_REACH.len())), "{me}");
-        assert!(me["reach"].as_array().unwrap().iter().any(|p| p == "previews") && !me["reach"].to_string().contains("postgres"), "{me}");
+        assert!(me["reach"].as_array().unwrap().iter().any(|p| p == "redis") && !me["reach"].to_string().contains("queues"), "{me}");
 
         // She sees and manages only her own tokens; bob can't touch hers.
         let (_, op_id) = d.token(json!([{ "product": "*", "resources": "*", "actions": { "read": "allow" } }]), json!({})).await;

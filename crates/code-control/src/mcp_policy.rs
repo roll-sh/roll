@@ -58,7 +58,7 @@ pub(crate) fn policy(code: &Code) -> &dyn FlowPolicy {
 }
 
 /// What one request on `/v1/code/mcp` is held to.
-#[derive(Clone, Copy, Debug, Default)]
+#[derive(Clone, Debug)]
 pub(crate) struct Conn {
     /// Outsiders' text is withheld: the connection asked (`?lockdown=1`), or the policy says so.
     pub lockdown: bool,
@@ -66,18 +66,25 @@ pub(crate) struct Conn {
     pub read_only: bool,
     /// The policy's `agents_ask` refuses what it covers: anyone but the operator.
     pub agents_ask: bool,
+    /// The request's caller, its token looked up once for the request (never kept past it).
+    pub caller: std::sync::Arc<crate::Result<Caller>>,
 }
 
 impl Conn {
     /// The policy's hold on a request by `caller` that asked for `lockdown`; `Err`: the 401's
     /// message under `mcp_require_grant`.
-    pub(crate) fn of(code: &Code, caller: &crate::Result<Caller>, lockdown: bool) -> Result<Conn, &'static str> {
+    pub(crate) fn of(code: &Code, caller: crate::Result<Caller>, lockdown: bool) -> Result<Conn, &'static str> {
         let p = policy(code);
         if p.require_grant() {
             return Err(REQUIRE_GRANT);
         }
         let held = !matches!(caller, Ok(Caller::Admin));
-        Ok(Conn { lockdown: lockdown || (held && p.lockdown()), read_only: held && p.read_only(), agents_ask: held })
+        Ok(Conn { lockdown: lockdown || (held && p.lockdown()), read_only: held && p.read_only(), agents_ask: held, caller: std::sync::Arc::new(caller) })
+    }
+
+    /// The token didn't resolve: revoked, expired or never valid.
+    pub(crate) fn revoked(&self) -> bool {
+        matches!(*self.caller, Err(crate::Error::Unauthorized))
     }
 }
 

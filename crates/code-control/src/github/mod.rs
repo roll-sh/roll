@@ -13,6 +13,7 @@
 //!   [`catchup`] asks GitHub to redeliver what roll missed, then [`reconcile`] compares branch
 //!   heads and pull requests for anything older.
 
+pub mod bindings;
 mod catchup;
 pub(crate) mod commands;
 pub(crate) mod inbox;
@@ -152,7 +153,7 @@ impl Link {
         self.repository_id.zip(self.repository_owner_id)
     }
 
-    fn matches(&self, full_name: &str) -> bool {
+    pub(crate) fn matches(&self, full_name: &str) -> bool {
         self.full_name().eq_ignore_ascii_case(full_name)
     }
 }
@@ -181,8 +182,9 @@ impl Code {
         })
     }
 
-    /// The App's installation (not suspended) that can see `owner/repo`, if any. Installations
-    /// span tenants: only an operator's call may connect one (as connecting a repo is here).
+    /// The App's installation (not suspended) that can see `owner/repo`, if any. Unbound
+    /// installations span tenants: only an operator's call may connect one (as connecting a repo is
+    /// here); an owner's own are `bindings::of_owner`.
     pub async fn github_installation_for(&self, owner: &str, repo: &str) -> Result<Option<u64>> {
         let Some(hub) = self.github_hub() else { return Ok(None) };
         let gh = |e: code_github::Error| Error::Internal(e.into());
@@ -296,6 +298,16 @@ pub fn enable(code: &Arc<Code>, config: AppConfig, opts: Options) -> anyhow::Res
     code.db.sql().ensure_schema(SCHEMA)?;
     code.db.sql().ensure_schema(inbox::SCHEMA)?;
     code.db.sql().ensure_schema(people::SCHEMA)?;
+    code.db.sql().ensure_schema(bindings::SCHEMA)?;
+    // A bind trip (bindings.rs): newer than the table.
+    code.db.sql().add_column("github_oauth_states", "purpose", "TEXT")?;
+    code.db.sql().add_column("github_oauth_states", "installation_id", "INTEGER")?;
+    code.db.sql().add_column("github_oauth_states", "started_by", "TEXT")?;
+    // What was connected before bindings: an installation whose repos are one owner's is its.
+    let migrated = bindings::migrate(code)?;
+    if migrated > 0 {
+        tracing::info!(bound = migrated, "GitHub: bound installations to the owners of their connected repos");
+    }
     let client = GitHub::with_options(config.clone(), opts.client.clone())?;
     let hub = Arc::new(Hub {
         client,
@@ -423,6 +435,12 @@ pub(crate) fn set_import(code: &Code, repo_id: &str, state: &str, commits: usize
     let v = json!({ "state": state, "commits": commits, "total": total, "error": error });
     if let Err(e) = code.db.set_import(repo_id, Some(&v)) {
         tracing::warn!(repo = repo_id, error = %e, "recording import progress");
+    }
+    // A flip, not each batch's progress: the start (nothing read yet), the end, a failure. A bot's
+    // import (docs/code/bots.md §4.6): its card and receipt follow it live too.
+    if state != "importing" || commits == 0 {
+        code.import_state(repo_id, state, error);
+        crate::bots::github::import_moved(code, repo_id);
     }
 }
 

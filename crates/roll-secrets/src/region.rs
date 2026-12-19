@@ -38,7 +38,8 @@ impl Secrets {
     }
 
     /// One beat at the home: the beacon's `seq` plus one, committed. Only the `secrets:beacon`
-    /// singleton calls it, and only with regions configured.
+    /// singleton calls it, and only with regions configured: answers read [`Secrets::beacon`]
+    /// (`roll_region::stamp`), never beat it.
     pub fn beacon_beat(&self) -> Result<u64> {
         let now = self.db.now_ms()?;
         let seq = self.db.write(|c| {
@@ -73,8 +74,9 @@ pub fn served(method: &Method, path: &str) -> Served {
     best.map_or(Home, |(_, s)| s)
 }
 
-/// Whether the home's answer to a request carries the beacon `seq` after it (`X-Roll-Seq`,
-/// [`roll_region::stamp`]), so the caller's next reads in a read region wait for what it wrote:
+/// Whether the home's answer to a request carries the `seq` of the beacon's next beat after it
+/// (`X-Roll-Seq`, [`roll_region::stamp`]), so the caller's next reads in a read region wait for
+/// what it wrote (a read's carries the `seq` the beacon is at):
 /// every request but a read. A read is a `GET` or `HEAD`, a route a read region answers itself,
 /// or a `POST` that changes nothing a caller reads back ([`POSTED_READS`]).
 pub fn writes(method: &Method, path: &str) -> bool {
@@ -84,8 +86,8 @@ pub fn writes(method: &Method, path: &str) -> bool {
     !(*method == Method::POST && POSTED_READS.iter().any(|p| matches(p, path).is_some()))
 }
 
-/// `POST` routes that change nothing a caller reads back: no beat after them (transit's are
-/// called often, and each beat is a write at the home).
+/// `POST` routes that change nothing a caller reads back: their callers' next reads in a read
+/// region don't wait on the next beat (transit's are called often).
 const POSTED_READS: &[&str] = &[
     "/v1/secrets/ocsp/{id}",
     "/v1/secrets/projects/{project}/backup/verify",

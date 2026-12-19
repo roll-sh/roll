@@ -547,7 +547,7 @@ first, so they can't hide what runs, and anything that makes or changes credenti
 (`CREATE ROLE`, `GRANT`, `SUPERUSER`, …) is `admin`. The routes are:
 
 - Postgres SQL: `{"read_only": true}` is `read`, and the SQL runs as a role made for that one query
-  that holds only `pg_read_all_data`, in a transaction Postgres keeps read-only (on a branch's
+  that reads the app's tables and nothing more (`roll_reader`, below), in a transaction Postgres keeps read-only (on a branch's
   primary; a read replica refuses read-only SQL). The SQL is one statement a call: roll opens
   `BEGIN TRANSACTION READ ONLY` and takes its snapshot first, so `SET TRANSACTION READ WRITE` or
   `BEGIN READ WRITE` can no longer switch it to read-write. Postgres parses the SQL through the
@@ -558,13 +558,77 @@ first, so they can't hide what runs, and anything that makes or changes credenti
   writes are refused. roll doesn't parse the SQL itself. Anything else is `write`, and a grant
   that may not `admin` the endpoint runs it as a role made for that one query too: a member of the
   roles that own the database's objects (its `roll_owner`, which takes what the project's superuser
-  owns there, and a branch's app role) holding `pg_read_all_data` and `pg_write_all_data`. It
+  owns there, and a branch's app role), and nothing else (below). It
   changes rows and schemas, tables the superuser made included, and what it makes stays
   (`roll_owner`'s); it can't make roles, run programs (`COPY … PROGRAM`) or read the server's
   files, however the SQL is written (dynamic SQL in a `DO` block too). The operator's SQL, and a
   grant's that may `admin` the endpoint (the gate's `roll_auth::Capable`, from the row's
   `capable(Admin)`), runs as the superuser on a self-hosted rolld. On a read replica, write SQL from
   such a grant is refused: send it `read_only`.
+  - **Read-only SQL reads the app's tables, write SQL as the database's owners, never more**
+    (decided 2026-12-18; until then both roles held `pg_read_all_data`, and the reader
+    `pg_read_all_stats`). `pg_read_all_data` reads every table, the catalogs too, so a `read`
+    grant read credentials it was never given: a subscription's `pg_subscription.subconninfo`
+    (the upstream's password), user mappings' options in `pg_user_mapping` (a foreign server's
+    password) and `pg_authid`'s verifiers, the superuser's included: a reveal without `reveal`.
+    `pg_read_all_stats` reads every session's statement in flight (`pg_stat_activity`, the
+    operator's literals included) and every role's in `pg_stat_statements`. Taking catalog
+    columns back from `pg_read_all_data` isn't possible: Postgres gives its members `SELECT` on
+    every table whatever a column's grants say, and a list of catalogs to keep from it would miss
+    the next one. So:
+    - **The read-only role** joins `roll_reader` and nothing else (`roles::READER_SQL`):
+      `USAGE` on the app's schemas and `SELECT` on the tables, views and sequences the database's
+      owners own there, no owner's rights and no predefined role. Each owner's default privileges
+      grant `roll_reader` what it makes from then on, and what's there is granted once, where roll
+      already sets a database up: a branch's role (`roles::ROLE_SQL`), every write, and a read on
+      a database that has no `roll_reader` yet. A read changes no owner and takes no lock of the
+      app's. Row-level security filters it as it filters any role that isn't the table's owner
+      (an owner, and a writer through it, reads every row unless the table forces it). It can't
+      cancel or end the app's sessions. A function the database's owner wrote that read-only SQL
+      reaches (by name, through a view, or one shadowing the catalog's by a closer argument
+      type, as `public.to_json(integer)` wins over `pg_catalog.to_json(anyelement)` whatever the
+      `search_path`) runs with these rights, so the session keeps the database's `search_path`
+      (the app's unqualified names resolve). What it doesn't read: a table the superuser still
+      owns (made through the superuser's own connection string, until the next write gives it to
+      `roll_owner` and grants it), one a role outside the owners owns, and other sessions'
+      statements (`postgres_activity` shows them `<insufficient privilege>`; the operator's SQL
+      console still sees them).
+    - **The writer** joins the roles that own the app's objects (`roles::OWNERS_SQL`), on 16 and
+      later their rights and not their name (`SET FALSE`). `OWNERS_SQL` skips a superuser, a role
+      that may make roles, databases or replication connections or bypass row security, and a
+      member (by any path) of a superuser or of any predefined role but `pg_database_owner`: a
+      roll secrets Postgres link's role holds `pg_read_all_data`, and once it ran a migration it
+      owns tables. After the grants, roll checks the role holds no predefined role but
+      `pg_database_owner` and refuses the SQL (409) if it does; it checks the reader holds nothing
+      but `roll_reader`. Before a write, roll's own SQL gives `roll_owner` what the superuser owns
+      in the app's schemas (`roles::OWNER_MOVE_SQL`), each `ALTER … OWNER` waiting a second at most
+      for the app's locks and ten seconds for all of them: past that the write goes on without
+      the moves, so the app's queries never queue behind them.
+    - **`postgres_slow_queries`** is `GET /v1/endpoints/{id}/slow-queries`, and
+      `postgres_activity` and `postgres_health_checks` are `GET /v1/endpoints/{id}/activity`
+      (`read`): roll's own SQL reads `pg_stat_statements` (the extension's own view) and
+      `pg_stat_activity`, since a role without `pg_read_all_stats` sees only its own statements
+      and sessions (the health checks' open transactions would all read as none). Every session
+      is there, with its state, waits and blockers; a statement's text only for the database's
+      own roles (its owners, a role that is a member of one or of `roll_reader`, roll's query
+      roles, and for slow queries a role dropped since: "a dropped role's query"), never the
+      superuser's or another role's, and never one that could hold a password (`password`
+      anywhere in it, any case, or a URI's `user:password@`). Where another role's session
+      connects from and its application name aren't shown either. Those statements are shown
+      as written, so a `read` caller sees the literals in the database's own sessions'
+      statements, values from rows its row security hides included: that text is what makes
+      the view useful, and it's the database's own roles' alone.
+    - **Row security filters direct reads.** A view runs its query as its owner unless it's
+      `security_invoker`, so a view an owner made shows `roll_reader` the rows the owner sees
+      (all of them, unless the table forces row security): row security filters what read-only
+      SQL reads from a table, not from such a view.
+
+    `crates/pg-control/tests/e2e.rs` (`read_only_and_write_sql_read_no_credentials`) checks it:
+    a subscription's and a user mapping's passwords, `pg_authid`'s verifiers and another role's
+    statement in `pg_stat_activity`, directly, through an owner's shadowing function and through
+    an owner that holds `pg_read_all_data`; no predefined role in either query role; a read that
+    can't end the app's session, isn't held up by its lock, and is filtered by row-level security.
+    `slow_queries_and_activity_are_the_databases_own_roles` checks the two routes.
   - **A grant that may only read is told how to read** (decided 2026-12-05, gap review 8): SQL sent
     without `read_only` from a grant that may `read` the endpoint but not `write` it is refused
     with what would pass instead: the message names `roll db sql --read-only`, the
@@ -601,12 +665,23 @@ first, so they can't hide what runs, and anything that makes or changes credenti
   `roll db branch`, `roll db replica` and the dashboard make it and show it). Write-only and read-only grants run as
   above either way. rolld decides it with `ROLL_POSTGRES_TENANT_SUPERUSER`: off by default behind
   the edge (`ROLL_EDGE=1`, roll's hosted fleet), on everywhere else; a self-hosted operator keeps
-  the superuser. `crates/pg-control/tests/e2e.rs` (`tenants_hold_the_superuser_only_where_they_may`)
-  checks both.
+  the superuser. A person who isn't roll's admin never holds it, on either (docs/members.md,
+  "Built-in roles"): with no `Operator` beside their `SignedIn`, an `admin` grant's write SQL runs
+  as the branch's own role and their answers carry no superuser login or password
+  (`"tenant_superuser": false` for them). `crates/pg-control/tests/e2e.rs`
+  (`tenants_hold_the_superuser_only_where_they_may`) checks all three.
 
   Decided 2026-12-02 with roll apps, and why. A self-hosted operator's SQL editor still fires the
   triggers of the app's own tables, because the operator and the app's owner are the same party
-  there. Event triggers can't be planted: making one needs a superuser, and `roles::TAKE_BACK`
+  there. Revised 2026-12-18 for members (docs/members.md): on a project at home in a workspace
+  project they aren't, since a project admin holds the owner role and can plant a database
+  `search_path`, a view over a function of theirs or an `ENABLE ALWAYS` trigger. A project counts
+  when it has a home, sits on any project's canvas or a roll apps service links it, and whenever
+  that can't be told (rolld's `workspace::postgres_homed`, given to `Control::set_homed`). There
+  the operator's and roll admins' SQL runs as the branch's own role (`SqlAs::AppOwner`), as on
+  the hosted fleet, and no opt-in to the superuser is kept; roll's own SQL there (roll secrets'
+  role links: issue, renew, revoke) runs in process as `SqlAs::Internal` (`pg-control/tests/e2e.rs`,
+  `the_operators_sql_on_a_homed_project_runs_nothing_planted_as_the_superuser`). Event triggers can't be planted: making one needs a superuser, and `roles::TAKE_BACK`
   disables any whose function isn't a superuser's before the editor's SQL runs. On the hosted
   fleet nothing a tenant plants runs as the superuser. Nothing grants a role handed to code
   `pg_create_subscription`: a superuser's subscription writes whatever its source publishes,
@@ -1407,7 +1482,13 @@ take only signed requests, so nobody outside the cluster can put a path there. O
   has no token to forward, so the hop names the grant (`x-roll-code-acting: <grant id>`,
   `roll_cluster::Acting`, signed with a tag of its own) and the owner's gate acts for it again
   (rolld's `act_as_from_hop`: only from a verified hop, never beside a token), looking the grant up
-  as it is now.
+  as it is now;
+- a call through roll's MCP server stays one (`x-roll-code-mcp`, signed with a tag of its own;
+  docs/mcp.md, "How it works"): `agent` for a call the first node's gate decided as an agent's, and
+  `mcp` for any other, a person's session's included. `accept_forwarded` turns it back into
+  `roll_auth::AgentCall` or `roll_auth::mcp::McpHop` before the gate runs, so the products'
+  `through_mcp_server` holds on the owner, and a route only a person's own session may call
+  refuses it there too. A hop without it is unmarked, and an unsigned one is a 401.
 
 ### People's sessions
 
@@ -1417,7 +1498,8 @@ A signed-in person who isn't an admin (D9: roll's admin accounts stay the operat
 (`Authorizer::handle_session`), which builds `GrantKind::Session` from their memberships now (one
 indexed read in the workspace, never cached) and, on a **member product's** row (workspace and
 secrets in v1, previews and search in v1.1, `roll_auth::roles::MEMBER_PRODUCTS`), decides it as a
-token's: the row, the resource, the rules. Making a project is the person's own
+token's: the row, the resource, the rules (and, since, the MCP gateway's upstreams, Postgres, Redis
+and roll apps). Making a project is the person's own
 (`catalog::PERSON_OWN`), and so is a search cluster made without `X-Roll-Project`
 (`catalog::PERSON_OWN_UNPLACED`). Every other route goes on as it did.
 
@@ -1426,7 +1508,9 @@ token's: the row, the resource, the rules. Making a project is the person's own
   environment the product says isn't protected (`Resource::protected`: secrets, an environment
   with a protection policy; a resource whose protection isn't known matches no such rule), and
   never an environment named `production`, protected or not. It only narrows, so a token can
-  carry it too.
+  carry it too. A create matches it only where the product makes the new resource unprotected
+  (`catalog::Row::makes_unprotected`: a Redis database, whose `protected` mark starts off; asking
+  for it protected is `admin`), and never in `production`.
 - A project the session's rules don't name is a 404 (as the workspace answers); one they do is a
   403 that names what the role lacks, the weakest role that may (`roles::weakest_allowed`), and
   that a project admin changes roles. A list it can't see whole is filtered; a session never asks,
@@ -1653,8 +1737,10 @@ type Approval = {
   approval as a result the agent can wait on (`access_wait_approval`).
 - The flow guard asks too (docs/mcp.md, "Flow guard"): an agent's call the rules allow, that sends
   data out (including a request whose text lands somewhere anyone reads: a catalogue row's `lands`,
-  such as a bot session on a public repo's issue, a public bot's role, a status page's incident or
-  a notification's recipients), from a token that read outside text and private data in the last hour, or that needs
+  such as a bot session on a public repo's issue, a public bot's role, a status page's incident,
+  a notification's recipients, an object in a public bucket or a preview's change on a public
+  repo; one whose body makes a repo, a bot or a bucket public, `publishes`; and a write to a repo
+  that's public or whose writes leave roll), from a token that read outside text and private data in the last hour, or that needs
   one of the policy's `flow_guard_acts` (`delete` by default), from a token that read outside text
   in the last hour. Its approval
   has `flow` (why), its summary starts "flow guard:", and the audit row's decision is

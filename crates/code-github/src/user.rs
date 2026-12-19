@@ -49,6 +49,22 @@ pub struct GitHubUser {
     pub avatar_url: Option<String>,
 }
 
+/// A person's membership of an organisation.
+#[derive(Clone, Debug, Deserialize, PartialEq, Eq)]
+pub struct OrgMembership {
+    #[serde(default)]
+    pub role: String,
+    #[serde(default)]
+    pub state: String,
+}
+
+impl OrgMembership {
+    /// An active owner of the organisation: who may install the App there.
+    pub fn admin(&self) -> bool {
+        self.role == "admin" && self.state == "active"
+    }
+}
+
 /// GitHub's answer at the token endpoint: tokens, or an `error` (still a 200).
 #[derive(Deserialize)]
 struct Grant {
@@ -123,6 +139,14 @@ impl GitHub {
         let mut v: Value = decode(&body)?;
         let items = serde_json::from_value(v["repositories"].take()).map_err(|e| Error::Decode(format!("repositories: {e}")))?;
         Ok(ListPage { items, next: more.then_some(page + 1) })
+    }
+
+    /// The person's membership of organisation `org` (`GET /user/memberships/orgs/{org}`): its
+    /// `role` (`admin` or `member`) and `state` (`active` or `pending`). 404 or 403 when they
+    /// aren't in it (or the App can't read their memberships).
+    pub async fn user_org_membership(&self, token: &str, org: &str) -> Result<OrgMembership> {
+        let url = format!("{}/user/memberships/orgs/{}", self.config.api_base, percent_encode(org));
+        decode(&self.user_call(As::User(token), Method::GET, &url, None).await?.0)
     }
 
     /// A repository as the person sees it (with their `permissions`); 404 when they can't.

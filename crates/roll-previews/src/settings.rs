@@ -159,6 +159,11 @@ pub struct Settings {
     /// fork's preview. At most [`MAX_BYPASS_ISSUERS`]. Empty: none.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub bypass_issuers: Vec<BypassIssuer>,
+    /// Where a trusted preview's app takes a provider's OAuth answer on its own host, after roll's
+    /// stable callback hands it on (docs/previews.md, "OAuth callbacks"). None:
+    /// [`crate::oauth::DEFAULT_APP_PATH`] (Auth.js's Google callback).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub oauth_callback_path: Option<String>,
     /// Wake the change's services as soon as a new head is deployed, so the first visit (often
     /// the pull request comment's link) doesn't wait for a cold start.
     pub warm: bool,
@@ -1404,6 +1409,7 @@ impl Default for Settings {
             flags: Vec::new(),
             oidc_audiences: Vec::new(),
             bypass_issuers: Vec::new(),
+            oauth_callback_path: None,
             warm: true,
             crons: false,
             seed: None,
@@ -1478,6 +1484,25 @@ pub fn references(s: &Settings) -> Vec<(String, String, String)> {
         .flat_map(|(scope, vars)| vars.iter().filter(|(_, v)| is_reference(v)).map(move |(k, v)| (scope.clone(), k.clone(), v.clone())))
         .chain(login)
         .collect()
+}
+
+/// What the project's trusted previews read of roll secrets by these rules while
+/// `secrets.allow_production` is on (nothing while it's off: they resolve as untrusted then): the
+/// base they follow, then each reference into another environment (one into the base is the
+/// base's). `place`: a reference's environment and folder as roll secrets reads it (one it can't
+/// place was refused when saved, and isn't read).
+pub fn trusted_reads(s: &Settings, place: impl Fn(&str) -> Option<(String, String)>) -> Vec<crate::ports::Reads> {
+    if !s.secrets.allow_production {
+        return Vec::new();
+    }
+    let base = &s.secrets.base;
+    let mut out = vec![crate::ports::Reads { rule: "secrets.base".into(), env: base.clone(), folder: "/".into(), key: None }];
+    for (scope, name, reference) in references(s) {
+        let Some((env, folder)) = place(&reference).filter(|(env, _)| env != base) else { continue };
+        let key = reference.rsplit('/').next().map(str::to_string);
+        out.push(crate::ports::Reads { rule: format!("{scope}: {name}"), env, folder, key });
+    }
+    out
 }
 
 pub fn is_production(env: &str) -> bool {
@@ -1974,6 +1999,9 @@ impl Settings {
         let auds = &self.oidc_audiences;
         if auds.len() > 5 || auds.iter().enumerate().any(|(i, a)| a.is_empty() || a.len() > 256 || a.chars().any(|c| c.is_control() || c.is_whitespace()) || auds[..i].contains(a)) {
             return bad("oidc_audiences: at most 5 different audiences, each 1-256 characters with no spaces (sts.amazonaws.com)".into());
+        }
+        if let Some(p) = &self.oauth_callback_path {
+            crate::oauth::check_app_path(p).map_err(Error::BadRequest)?;
         }
         for (i, b) in self.bypass_issuers.iter().enumerate() {
             let usage = || format!("bypass_issuers: at most {MAX_BYPASS_ISSUERS}, each an issuer (an https:// URL of at most 512 characters, the token's iss), an audience (1-256 characters, the token's aud; roll-previews by default) and a subject (the token's sub, or a pattern of it with *; left out only for {GITHUB_ACTIONS}, where it's the preview's own repo), each issuer and subject once");

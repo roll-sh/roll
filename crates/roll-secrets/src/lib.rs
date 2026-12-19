@@ -86,6 +86,7 @@ mod purge;
 mod requests;
 pub mod reveal_requests;
 pub mod lasting;
+mod gated_links;
 mod required;
 mod shares;
 pub mod value_requests;
@@ -343,6 +344,19 @@ pub const PRODUCTION: &str = roll_auth::scope::PRODUCTION;
 
 pub type Result<T, E = Error> = std::result::Result<T, E>;
 
+impl Error {
+    /// A refusal that waits on another person's approval, as another product answers it (roll
+    /// search, roll code, roll's MCP gateway): its code and, a lasting one's, what to ask with.
+    pub fn approval(&self) -> Option<roll_auth::approval::Approval> {
+        let (code, why, fields) = match self {
+            Error::RevealApprovalRequired(why) => ("reveal_approval_required", why, serde_json::Map::new()),
+            Error::LastingApprovalRequired(why, ask) => ("lasting_approval_required", why, ask.fields()),
+            _ => return None,
+        };
+        Some(roll_auth::approval::Approval { code, why: why.clone(), fields })
+    }
+}
+
 /// Errors name keys, environments and paths, never values.
 #[derive(Debug, thiserror::Error)]
 pub enum Error {
@@ -379,9 +393,9 @@ pub enum Error {
     /// whose protection asks for approved reveals as them later (a sync, a bound reference, an
     /// identity's rule, a key's hosts, a share, a gateway): it needs a `lasting` reveal request
     /// for exactly that registration, approved (docs/secrets.md, "Approved reveals"). The answer
-    /// carries the registration (`lasting`) to open one with.
+    /// carries the registration (`lasting`) and its project to open one with.
     #[error("{0}")]
-    LastingApprovalRequired(String, Box<reveal_requests::Lasting>),
+    LastingApprovalRequired(String, Box<reveal_requests::LastingAsk>),
     #[error("{0}")]
     NotFound(String),
     /// 409 with a code: `conflict`, `approval_required`, `stale`, `last_environment`.
@@ -698,6 +712,9 @@ impl Secrets {
         db.add_column("reveal_requests", "digest", "TEXT")?;
         // The lasting approval each registration was made under (lasting.rs).
         db.ensure_schema(lasting::SCHEMA)?;
+        // Value references and imports into an environment that asks for approved reveals
+        // (gated_links.rs); those already there are recorded below, once every column is.
+        db.ensure_schema(gated_links::SCHEMA)?;
         // Syncs a change marked due (checked_at NULL), found every couple of seconds (syncs.rs).
         db.ensure_schema("CREATE INDEX IF NOT EXISTS syncs_due ON syncs (retry_at) WHERE checked_at IS NULL;")?;
         db.add_column("leases", "path", "TEXT")?;
@@ -1121,6 +1138,22 @@ impl Secrets {
             }
             Ok(())
         })?;
+        // References and imports into an environment that already asked for approved reveals
+        // when roll began recording them are recorded as made before, so they keep resolving.
+        // Values from before references were kept are opened (with their project's data key, opened
+        // first, outside the write) only to find theirs.
+        let before_deks = match &opts.keyring {
+            Ok(keys) if !db.is_read_only() => gated_links::deks_for_before(&db, |project, sealed| Ok(keys.open_dek(project, &unwrap.inner(project, &sealed)?)?.0))?,
+            _ => None,
+        };
+        db.migrate("secrets-gated-links-before", |c| gated_links::record_before_everywhere(c, before_deks.as_ref().unwrap_or(&Default::default())).map_err(|e| code_sql::Error::Other(e.to_string())))?;
+        // Once more: links nodes from before it wrote while a rolling deploy put it on, values from
+        // before references were kept, and trusted ephemeral environments' bases. Only with every
+        // data key it needs open (a sealed start, a customer's KMS refusing for now: a later start).
+        // A read region doesn't wait for its home's: it changes rows, not what a node reads.
+        if before_deks.is_some() {
+            db.migrate("secrets-gated-links-before-2", |c| gated_links::record_before_everywhere(c, before_deks.as_ref().unwrap_or(&Default::default())).map_err(|e| code_sql::Error::Other(e.to_string())))?;
+        }
         if let (Some(c), Ok(keys)) = (&opts.clouds, &opts.keyring) {
             // The issuer's key exists before anyone asks for its public half (the home's, in a
             // read region).

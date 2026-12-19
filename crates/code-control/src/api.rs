@@ -192,6 +192,7 @@ pub fn router(code: Arc<Code>) -> Router {
         .route("/v1/code/changes/{id}/revise", post(revise))
         .route("/v1/code/changes/{id}/land", post(land_change))
         .route("/v1/code/changes/{id}/close", post(close_change))
+        .route("/v1/code/changes/{id}/revert", post(revert_change))
         .route("/v1/code/changes/{id}/reopen", post(reopen_change))
         .route("/v1/code/changes/{id}/update", post(update_branch))
         .route("/v1/code/changes/{id}/checks", post(report_check))
@@ -208,6 +209,11 @@ pub fn router(code: Arc<Code>) -> Router {
         .route("/v1/code/github/me/authorize", post(github_authorize))
         .route("/v1/code/github/me/install", post(github_install))
         .route("/v1/code/github/me/repos", get(github_my_repos))
+        .route("/v1/code/owners/{owner}/github", get(owner_github))
+        .route("/v1/code/owners/{owner}/github/repos", get(owner_github_repos))
+        .route("/v1/code/owners/{owner}/github/connect", post(owner_github_connect))
+        .route("/v1/code/owners/{owner}/github/bind", post(owner_github_bind))
+        .route("/v1/code/owners/{owner}/github/{installation}", axum::routing::delete(owner_github_unbind))
         .route("/v1/code/github/callback", get(github_callback))
         // GitHub sends payloads up to 25 MB (a push with many commits); axum's default is 2 MB.
         .route("/v1/code/github/webhook", post(github_webhook).layer(axum::extract::DefaultBodyLimit::max(25 << 20)))
@@ -505,9 +511,13 @@ async fn list_repos(State(code): S, caller: Caller, Q(q): Q<OwnerQuery>) -> Resu
     Ok(Json(code.repo_views(&caller, &rows).await?))
 }
 
-async fn create_repo(State(code): S, caller: Caller, Body(b): Body) -> Result<(StatusCode, Json<Repo>)> {
+async fn create_repo(State(code): S, caller: Caller, headers: axum::http::HeaderMap, Body(b): Body) -> Result<(StatusCode, Json<Value>)> {
+    // A bot's turn makes it where the turn works, or asks its person (docs/code/bots.md §4.5).
+    if caller.bot().is_some() {
+        return crate::bots::place::create_repo(&code, &caller, &headers, &b).await;
+    }
     let r = code.create_repo(&caller, &b).await?;
-    Ok((StatusCode::CREATED, Json(code.repo_view(&caller, &r).await?)))
+    Ok((StatusCode::CREATED, Json(serde_json::to_value(code.repo_view(&caller, &r).await?).map_err(|e| Error::Internal(e.into()))?)))
 }
 
 async fn get_repo(State(code): S, caller: Caller, Path((owner, repo)): Path<(String, String)>) -> Result<Json<Repo>> {
@@ -1083,6 +1093,8 @@ struct ChangesQuery {
     review_requested: Option<String>,
     /// `true`: only drafts; `false`: none.
     draft: Option<bool>,
+    /// Assigned to this person (`@me`: the caller), any case; `none`: to nobody.
+    assignee: Option<String>,
 }
 
 fn is_me(v: Option<&str>) -> bool {
@@ -1145,7 +1157,11 @@ async fn list_changes(
         (Some(agent), Some(_)) if is_me(q.review_requested.as_deref()) => Some((crate::review::ReviewerKind::Agent.as_str(), agent)),
         (_, name) => name.map(|name| (crate::review::ReviewerKind::User.as_str(), name)),
     };
-    let filter = crate::db::ChangeFilter { states: &states, before: q.before, q: q.q.as_deref(), author, label, review_requested, draft: q.draft };
+    let (assignee, unassigned) = match person_filter(&caller, q.assignee.as_deref())? {
+        Some(a) if a.eq_ignore_ascii_case("none") => (None, true),
+        a => (a, false),
+    };
+    let filter = crate::db::ChangeFilter { states: &states, before: q.before, q: q.q.as_deref(), author, label, review_requested, draft: q.draft, assignee, unassigned };
     code.settings(&r).await;
     let list = code.db.change_page(&r.id, &filter, limit)?;
     for c in &list {
@@ -1226,6 +1242,10 @@ async fn change_revisions(State(code): S, caller: Caller, Path(id): Path<String>
 
 async fn update_change(State(code): S, caller: Caller, Path(id): Path<String>, Body(b): Body) -> Result<Json<Change>> {
     let (r, c) = code.writable_change(&caller, &id)?;
+    // A person gives a pull request to someone, never a bot (as an issue's assignee).
+    if b.get("assignee").is_some() && caller.bot().is_some() {
+        return Err(Error::Coded(403, "cannot_summon", "A bot doesn't assign pull requests: a person does.".into()));
+    }
     let by = crate::inbox::person(&code, &caller)?;
     Ok(Json(code.update_change_by(&r, &c, &b, by.as_deref())?))
 }
@@ -1236,9 +1256,18 @@ async fn approve_run(State(code): S, caller: Caller, Path(id): Path<String>) -> 
     Ok(Json(code.approve_run(&r, &caller, &c)?))
 }
 
+/// A land or enqueue request's `method`: how the change lands from now on (`squash`, or `rebase`:
+/// its commits as they are). The change as it reads after.
+fn land_method(code: &Code, c: Change, b: &Value) -> Result<Change> {
+    let Some(m) = b.get("method") else { return Ok(c) };
+    code.set_land_method(&c, m.as_str().ok_or_else(|| Error::Invalid("method is rebase or squash".into()))?)?;
+    code.change_or_404(&c.id)
+}
+
 async fn enqueue(State(code): S, caller: Caller, Path(id): Path<String>, Body(b): Body) -> Result<(StatusCode, Json<Value>)> {
     let (r, c) = code.writable_change(&caller, &id)?;
     Code::refuse_bot_land(&caller)?;
+    let c = land_method(&code, c, &b)?;
     let lane = lane(&b)?;
     let v = code.enqueue(&r, &c, lane, &caller).await?;
     Ok(landed_or_queued(v))
@@ -1269,6 +1298,7 @@ async fn revise(State(code): S, caller: Caller, Path(id): Path<String>, Body(b):
 async fn land_change(State(code): S, caller: Caller, Path(id): Path<String>, Body(b): Body) -> Result<(StatusCode, Json<Value>)> {
     let (r, c) = code.writable_change(&caller, &id)?;
     Code::refuse_bot_land(&caller)?;
+    let c = land_method(&code, c, &b)?;
     Ok(landed_or_queued(code.land_change(&r, &caller, &c, bypass(&b)?, lane(&b)?).await?))
 }
 
@@ -1280,6 +1310,14 @@ async fn unstored_target(State(code): S, caller: Caller, ext: axum::http::Extens
 
 async fn store_unstored(State(code): S, caller: Caller, ext: axum::http::Extensions, Path((id, fp)): Path<(String, String)>, Body(b): Body) -> Result<Json<Value>> {
     Ok(Json(code.store_unstored(&caller, &crate::SecretsAsker::of(&ext), &id, &fp, &b).await?))
+}
+
+/// `POST /changes/{id}/revert`: a new pull request undoing a landed one (GitHub's Revert button).
+async fn revert_change(State(code): S, caller: Caller, Path(id): Path<String>) -> Result<(StatusCode, Json<Change>)> {
+    let (r, c) = code.writable_change(&caller, &id)?;
+    let made = code.revert_change(&r, &caller, &c).await?;
+    code.contributed(&caller, &r.id, crate::profile::Contribution::Change, 1);
+    Ok((StatusCode::CREATED, Json(made)))
 }
 
 async fn close_change(State(code): S, caller: Caller, Path(id): Path<String>) -> Result<Json<Change>> {
@@ -1632,6 +1670,33 @@ async fn github_authorize(State(code): S, caller: Caller, Body(b): Body) -> Resu
 
 async fn github_install(State(code): S, caller: Caller, Body(b): Body) -> Result<Response> {
     crate::github::people::install(&code, &caller, &b).await
+}
+
+/// An owner's one GitHub connection (`github::bindings`).
+async fn owner_github(State(code): S, caller: Caller, Path(owner): Path<String>) -> Result<Json<Value>> {
+    Ok(Json(crate::github::bindings::show(&code, &caller, &owner).await?))
+}
+
+#[derive(Deserialize)]
+struct OwnerGitHubQuery {
+    q: Option<String>,
+}
+
+async fn owner_github_repos(State(code): S, caller: Caller, Path(owner): Path<String>, Q(q): Q<OwnerGitHubQuery>) -> Result<Json<Value>> {
+    Ok(Json(crate::github::bindings::repos(&code, &caller, &owner, q.q.as_deref()).await?))
+}
+
+async fn owner_github_connect(State(code): S, caller: Caller, Path(owner): Path<String>, Body(b): Body) -> Result<Response> {
+    crate::github::bindings::connect(&code, &caller, &owner, &b).await
+}
+
+async fn owner_github_bind(State(code): S, caller: Caller, Path(owner): Path<String>, Body(b): Body) -> Result<Json<Value>> {
+    Ok(Json(crate::github::bindings::bind_route(&code, &caller, &owner, &b).await?))
+}
+
+async fn owner_github_unbind(State(code): S, caller: Caller, Path((owner, installation)): Path<(String, u64)>) -> Result<StatusCode> {
+    crate::github::bindings::unbind(&code, &caller, &owner, installation).await?;
+    Ok(StatusCode::NO_CONTENT)
 }
 
 async fn github_disconnect(State(code): S, caller: Caller, Q(q): Q<GitHubMeQuery>) -> Result<StatusCode> {

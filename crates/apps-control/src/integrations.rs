@@ -628,6 +628,12 @@ pub trait PreviewShares: Send + Sync {
 #[async_trait]
 pub trait LinkMakers: Send + Sync {
     async fn reaches(&self, maker: &Acting, service: &str, env: &str, saved: &str) -> bool;
+    /// Whether `person` (`usr_…`) may deploy `service` in `env` now, as rolld's gate would decide
+    /// their own deploy there: what a person deployed gets the environment's variables only at
+    /// their rights now (docs/members.md). Default: yes (no one to ask).
+    async fn deploys(&self, _person: &str, _service: &str, _env: &str) -> bool {
+        true
+    }
 }
 
 /// A live share link.
@@ -951,10 +957,9 @@ pub struct Asker<'a> {
     pub operator: bool,
     pub user: Option<&'a roll_auth::SignedIn>,
     pub grant: Option<&'a roll_auth::Grant>,
-    /// A tool call through roll's MCP server (`roll_auth::mcp::through_mcp_server`: `McpCall` on
-    /// the request, or `AgentCall` where a fleet forwarded it to the service's owner): roll secrets
-    /// answers it as its own routes answer one (an approved reveal is a person's to spend, never
-    /// their agent's).
+    /// A tool call through roll's MCP server (`roll_auth::mcp::through_mcp_server`: on the node
+    /// that took it, or on the service's owner after a fleet's forward): roll secrets answers it as
+    /// its own routes answer one (an approved reveal is a person's to spend, never their agent's).
     pub mcp: bool,
 }
 

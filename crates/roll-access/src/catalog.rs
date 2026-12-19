@@ -192,11 +192,16 @@ pub struct Row {
     /// is public (docs/mcp.md, "Flow guard"). roll code's own MCP server finds the same places
     /// (`code_control::mcp_flow`), and roll-mcp marks a tool on an [`Lands::Out`] row open-world.
     pub lands: Option<Lands>,
+    /// A create whose product makes the resource unprotected (a Redis database: its own
+    /// `protected` mark starts off, and a body asking for it is `admin`): a rule limited to
+    /// unprotected resources (a developer's default, docs/members.md) may make it
+    /// (`Target::Create`'s `unprotected`).
+    pub makes_unprotected: bool,
 }
 
 /// Where a request's text lands ([`Row::lands`]). Only targets and visibility are read, never the
 /// body's text.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug)]
 pub enum Lands {
     /// A bot session on the change or issue the body's `subject` (`{kind, id}`) names: public when
     /// its repo is (resolvers `change`/`work`, then `public-repo`).
@@ -207,8 +212,20 @@ pub enum Lands {
     /// The bot the path's `{owner}/{handle}` names, when the body sets what anyone reads of it
     /// (`roll_auth::mcp::PUBLIC_BOT_FIELDS`): public when the bot is (resolver `public-bot`).
     BotProfile,
+    /// The storage bucket the path's `{name}` names, when anyone may read it now (resolver
+    /// `public-bucket`: its `public` flag, a public policy or ACL; one roll can't check counts).
+    Bucket,
+    /// The change of the preview the path's `{id}` names (a comment or a work item on it): public
+    /// when its repo is (resolvers `preview-repo`, then `public-repo`).
+    Preview,
     /// Always somewhere anyone reads, or people outside roll: in words.
     Out(&'static str),
+    /// Outside roll when the body says so (where it sends, never its text): in words.
+    OutWhen(&'static str, Makes),
+    /// Out of roll when the body says so: where, in words (an automation with a step that sends
+    /// data out of roll, `roll_auth::mcp::automation_sends_out`). Only the body's targets and kinds
+    /// are read, never its text.
+    OutIf(fn(&Value) -> Option<String>),
 }
 
 /// Whether a request's JSON body makes something public ([`Row::publishes`]).
@@ -455,7 +472,7 @@ pub type Sources = Vec<(String, Option<String>)>;
 
 impl Row {
     pub fn needs_body(&self) -> bool {
-        self.publishes.is_some() || matches!(self.lands, Some(Lands::Subject | Lands::BotProfile)) || self.admin_if_field.is_some() || self.project_in_body.is_some() || self.path_body.is_some() || matches!(self.env, EnvFrom::Body(_)) || matches!(self.act, Act::Body(_) | Act::Raw(_) | Act::Pinned(_)) || matches!(self.copies_from, Some(CopyFrom::Body(_) | CopyFrom::Each(_))) || matches!(self.lends, Some(Lend::Each(_)))
+        self.publishes.is_some() || matches!(self.lands, Some(Lands::Subject | Lands::BotProfile | Lands::OutIf(_) | Lands::OutWhen(..))) || self.admin_if_field.is_some() || self.project_in_body.is_some() || self.path_body.is_some() || matches!(self.env, EnvFrom::Body(_)) || matches!(self.act, Act::Body(_) | Act::Raw(_) | Act::Pinned(_)) || matches!(self.copies_from, Some(CopyFrom::Body(_) | CopyFrom::Each(_))) || matches!(self.lends, Some(Lend::Each(_)))
     }
 
     /// Whether a JSON body has the shape this row decides from: an object (an array where the row
@@ -494,7 +511,7 @@ impl Row {
 }
 
 const fn row(method: &'static str, route: &'static str, product: &'static str, act: Act, target: Tgt) -> Row {
-    Row { method, route, product, act, target, env: EnvFrom::None, path_query: None, reveals: &[], redacts_body: &[], copies_from: None, index: None, index_prefix: "", lends: None, filters_itself: false, filters_index: false, secret_key: false, filters_keys: false, admin_if: None, admin_if_field: None, capable: &[], project_in_body: None, path_body: None, array_body: false, needs_too: None, standing: false, session_only: None, writes_too: None, never_asks: false, reads_with: None, refuses_without_person: None, publishes: None, flow_holds: None, lands: None }
+    Row { method, route, product, act, target, env: EnvFrom::None, path_query: None, reveals: &[], redacts_body: &[], copies_from: None, index: None, index_prefix: "", lends: None, filters_itself: false, filters_index: false, secret_key: false, filters_keys: false, admin_if: None, admin_if_field: None, capable: &[], project_in_body: None, path_body: None, array_body: false, needs_too: None, standing: false, session_only: None, writes_too: None, never_asks: false, reads_with: None, refuses_without_person: None, publishes: None, flow_holds: None, lands: None, makes_unprotected: false }
 }
 
 const R: Act = Act::Is(Action::Read);
@@ -638,6 +655,11 @@ impl Row {
     }
     const fn standing(mut self) -> Row {
         self.standing = true;
+        self
+    }
+    /// See [`Row::makes_unprotected`].
+    const fn makes_unprotected(mut self) -> Row {
+        self.makes_unprotected = true;
         self
     }
     /// See [`Row::publishes`].
@@ -1124,6 +1146,13 @@ fn nosql_patch_action(b: &Value) -> Action {
     }
 }
 
+/// A Redis database made protected (`"protected": true`) is `admin`: a developer's default reaches
+/// only unprotected ones (docs/members.md), so they never make one they then can't change. The
+/// rest is `write`.
+fn made_protected_action(b: &Value) -> Action {
+    if b.get("protected") == Some(&Value::Bool(true)) { Action::Admin } else { Action::Write }
+}
+
 /// Redis: commands that only read are `read`, flushes `delete`, the rest `write`.
 fn redis_action(b: &Value) -> Action {
     // `{"command": ["SET", "k", "v"]}` (the route's shape), or one string.
@@ -1359,6 +1388,50 @@ const STATUS_PAGE: &str = "a project's public status page";
 /// A notification's target: who it sends to, or whom it mails, is outside the caller's grant
 /// ([`Row::lands`]); changing what it sends, or to whom, sends every later event there.
 const NOTIFIED: &str = "a notification's recipients outside roll";
+
+/// A storage bucket's notifications or replication ([`Row::lands`]).
+const BUCKET_SENDS: &str = "a bucket's notification or replication targets outside roll";
+
+/// A new bucket anyone may read ([`Row::publishes`]).
+fn bucket_made_public(b: &Value) -> bool {
+    b["public"] == true
+}
+
+/// A bucket changed so that anyone may read it ([`Row::publishes`]): `public: true`, a website, a
+/// policy that allows anyone (`*`), or its own public access block loosened or removed. Only
+/// these fields are read, never an object's text.
+fn bucket_set_public(b: &Value) -> bool {
+    let anyone = |p: &Value| match p {
+        Value::String(s) => s == "*",
+        Value::Array(a) => a.iter().any(|p| p == "*"),
+        Value::Object(o) => o.values().any(|p| p == "*" || p.as_array().is_some_and(|a| a.iter().any(|p| p == "*"))),
+        _ => false,
+    };
+    // A policy is an object or its JSON text; one that doesn't parse is the product's to refuse.
+    let policy = match &b["policy"] {
+        Value::String(s) => serde_json::from_str(s).unwrap_or(Value::Null),
+        p => p.clone(),
+    };
+    let statements = match &policy["Statement"] {
+        Value::Array(a) => a.clone(),
+        s @ Value::Object(_) => vec![s.clone()],
+        _ => Vec::new(),
+    };
+    let allows_anyone = statements.iter().any(|s| s["Effect"] == "Allow" && anyone(&s["Principal"]));
+    let block = b.as_object().and_then(|o| o.get("public_access_block"));
+    let loosened = block.is_some_and(|p| p.is_null() || p.as_object().is_some_and(|o| o.values().any(|v| v == false)));
+    b["public"] == true || b["website"].is_object() || allows_anyone || loosened
+}
+
+/// A bucket change that sends its events or copies of its objects on ([`Row::lands`]): event
+/// notifications other than to roll's own queues and streams, or replication rules (a roll
+/// bucket a rule names may be public, and a target outside roll is people outside it).
+fn bucket_sends_out(b: &Value) -> bool {
+    let roll_own = |t: &Value| t["destination"].as_str().is_some_and(|d| d.starts_with("arn:roll:queues:") || d.starts_with("arn:roll:streams:"));
+    let notifies = b["notifications"]["configurations"].as_array().is_some_and(|c| c.iter().any(|t| !roll_own(t)));
+    let replicates = b["replication"]["rules"].as_array().is_some_and(|r| !r.is_empty());
+    notifies || replicates
+}
 
 /// An email notification to the project's admins or members (`to`): it mails people, as a chat
 /// install posts as them, so it's an admin's call.
@@ -1651,6 +1724,10 @@ static ROWS: &[Row] = &[
     // The project's events feed (member, group role and invite changes), for whoever sees its
     // members; an invite's address only for its admins. roll MCP's `workspace.event`.
     row("GET", "/v1/workspace/projects/{id}/events", "workspace", R, one(&["id"], "project")),
+    // The live feed across every project the caller sees (docs/workspace.md, "The live feed"):
+    // the workspace asks of every event whether the caller reaches its project and the grant reads
+    // it (`Actor::allowed`), so it's any grant's; roll MCP's `workspace.change`.
+    row("GET", "/v1/workspace/feed", "workspace", R, Tgt::AnyGrant),
     row("PATCH", "/v1/workspace/projects/{id}/members/{user}", "workspace", ADMIN, one(&["id"], "project")),
     row("DELETE", "/v1/workspace/projects/{id}/members/{user}", "workspace", ADMIN, one(&["id"], "project")),
     // Leaving is the person's own, whatever their role, and only in their signed-in session: a
@@ -1753,12 +1830,20 @@ static ROWS: &[Row] = &[
     // Makes one of roll's short list of extensions that need a superuser (pg_stat_statements), as
     // roll's own SQL: a schema change, never the superuser in the caller's hands.
     row("POST", "/v1/endpoints/{id}/extensions", "postgres", W, one(PG, "endpoint")),
+    // The slowest statements the database's own roles ran, with their text, read as roll's own
+    // SQL (read-only SQL's role can't see others' text in pg_stat_statements).
+    row("GET", "/v1/endpoints/{id}/slow-queries", "postgres", R, one(PG, "endpoint")),
+    // Every session's state, waits and blockers and the health checks, read as roll's own SQL;
+    // statements' text only for the database's own roles, never one that holds a password.
+    row("GET", "/v1/endpoints/{id}/activity", "postgres", R, one(PG, "endpoint")),
     // ── Redis ──
     row("GET", "/v1/redis", "redis", R, Tgt::AnyGrant),
     row("GET", "/v1/redis/databases", "redis", R, list("id")).reveals(REDIS_SECRETS),
-    row("POST", "/v1/redis/databases", "redis", W, create("redis", "id")).reveals(REDIS_SECRETS),
+    // A database starts unprotected, so a developer in the project makes one (docs/members.md);
+    // asking for it protected, or changing the mark, is a project admin's.
+    row("POST", "/v1/redis/databases", "redis", Act::Body(made_protected_action), create("redis", "id")).reveals(REDIS_SECRETS).makes_unprotected(),
     row("GET", "/v1/redis/databases/{id}", "redis", R, one(PG, "database")).reveals(REDIS_SECRETS),
-    row("PATCH", "/v1/redis/databases/{id}", "redis", W, one(PG, "database")).reveals(REDIS_SECRETS),
+    row("PATCH", "/v1/redis/databases/{id}", "redis", W, one(PG, "database")).reveals(REDIS_SECRETS).admin_if_field(&["protected"]),
     row("DELETE", "/v1/redis/databases/{id}", "redis", D, one(PG, "database")),
     row("POST", "/v1/redis/databases/{id}/branches", "redis", W, one(PG, "database")).reveals(REDIS_SECRETS),
     row("POST", "/v1/redis/databases/{id}/restore", "redis", D, one(PG, "database")),
@@ -1898,18 +1983,21 @@ static ROWS: &[Row] = &[
     row("*", "/v1/storage/accounts/{id}", "storage", ADMIN, Tgt::Product),
     row("GET", "/v1/storage/accounts/{id}", "storage", R, Tgt::Product),
     row("GET", "/v1/storage/buckets", "storage", R, list("name")).reveals(STORAGE_SECRETS),
-    row("POST", "/v1/storage/buckets", "storage", W, create("bucket", "name")).reveals(STORAGE_SECRETS),
+    // A public bucket is anyone's to read (over S3, or its website): making one, or writing to one
+    // that is, counts as sending data out to the flow guard (docs/mcp.md, "Flow guard"), and so do
+    // notifications and replication that send its objects' news or copies on.
+    row("POST", "/v1/storage/buckets", "storage", W, create("bucket", "name")).reveals(STORAGE_SECRETS).publishes("bucket", bucket_made_public),
     row("GET", "/v1/storage/buckets/{name}", "storage", R, one(&["name"], "bucket")).reveals(STORAGE_SECRETS),
-    row("PATCH", "/v1/storage/buckets/{name}", "storage", ADMIN, one(&["name"], "bucket")).reveals(STORAGE_SECRETS),
+    row("PATCH", "/v1/storage/buckets/{name}", "storage", ADMIN, one(&["name"], "bucket")).reveals(STORAGE_SECRETS).publishes("bucket", bucket_set_public).lands(Lands::OutWhen(BUCKET_SENDS, bucket_sends_out)),
     row("DELETE", "/v1/storage/buckets/{name}", "storage", D, one(&["name"], "bucket")),
-    row("POST", "/v1/storage/buckets/{name}/branches", "storage", W, one(&["name"], "bucket")).reveals(STORAGE_SECRETS),
+    row("POST", "/v1/storage/buckets/{name}/branches", "storage", W, one(&["name"], "bucket")).reveals(STORAGE_SECRETS).lands(Lands::Bucket),
     row("GET", "/v1/storage/buckets/{name}/", "storage", R, one(&["name"], "bucket")),
     row("DELETE", "/v1/storage/buckets/{name}/object", "storage", D, one(&["name"], "bucket")),
     row("POST", "/v1/storage/buckets/{name}/delete", "storage", D, one(&["name"], "bucket")),
-    row("PUT", "/v1/storage/buckets/{name}/upload", "storage", W, one(&["name"], "bucket")),
+    row("PUT", "/v1/storage/buckets/{name}/upload", "storage", W, one(&["name"], "bucket")).lands(Lands::Bucket),
     row("POST", "/v1/storage/buckets/{name}/presign", "storage", REVEAL, one(&["name"], "bucket")),
     row("POST", "/v1/storage/buckets/{name}/url", "storage", REVEAL, one(&["name"], "bucket")),
-    row("POST", "/v1/storage/buckets/{name}/trash/restore", "storage", W, one(&["name"], "bucket")),
+    row("POST", "/v1/storage/buckets/{name}/trash/restore", "storage", W, one(&["name"], "bucket")).lands(Lands::Bucket),
     row("POST", "/v1/storage/buckets/{name}/rules", "storage", ADMIN, one(&["name"], "bucket")),
     row("GET", "/v1/storage/keys", "storage", R, Tgt::Product),
     row("POST", "/v1/storage/keys", "storage", REVEAL, Tgt::Product),
@@ -2851,7 +2939,10 @@ static ROWS: &[Row] = &[
     // about the grant's own comment on the change), as a note's work item is.
     // Nobody's to make but a person's, as a comment is: a grant with no person behind it is
     // refused first, with roll code's own answer. Who may be asked (`GET`) is read, by the prefix.
-    row("POST", "/v1/previews/{id}/ask", "previews", W, one(PG, "preview")).env(EnvFrom::Fixed("preview")).refuses_without_person(person_only::COMMENTS),
+    // Both land on the preview's change, or its repo's work items: the flow guard counts them as
+    // a write to that repo when it's public (`lands`).
+    row("POST", "/v1/previews/{id}/ask", "previews", W, one(PG, "preview")).env(EnvFrom::Fixed("preview")).refuses_without_person(person_only::COMMENTS).lands(Lands::Preview),
+    row("POST", "/v1/previews/{id}/notes/{note}/work", "previews", W, one(PG, "preview")).env(EnvFrom::Fixed("preview")).lands(Lands::Preview),
     // A share link lets someone outside the team in, its token only in the answer: reveal, as the
     // bypass secret is. Listing (no tokens) is read and revoking one is delete, by the prefix.
     row("POST", "/v1/previews/{id}/shares", "previews", REVEAL, one(PG, "preview")).env(EnvFrom::Fixed("preview")),
@@ -2934,6 +3025,14 @@ static ROWS: &[Row] = &[
     // A person's own pull requests and issues across repos: each by its repo.
     row("GET", "/v1/code/me/changes", "code", R, list("repo")),
     row("GET", "/v1/code/me/work", "code", R, list("repo")),
+    // A person's own profile (bots.md §7.9): theirs, no repo named. What steers their bots (writing
+    // it, who reads it) is their signed-in session's; forgetting is any of their credentials'.
+    row("GET", "/v1/code/me/profile", "code", R, Tgt::Product),
+    row("POST", "/v1/code/me/profile", "code", W, Tgt::Product).session_only("writing your profile", "/dashboard/settings/profile"),
+    row("PUT", "/v1/code/me/profile/settings", "code", W, Tgt::Product).session_only("changing who reads your preferences", "/dashboard/settings/profile"),
+    row("PATCH", "/v1/code/me/profile/{id}", "code", W, Tgt::Product).session_only("writing your profile", "/dashboard/settings/profile"),
+    row("DELETE", "/v1/code/me/profile/{id}", "code", W, Tgt::Product),
+    row("POST", "/v1/code/me/profile/{id}/confirm", "code", W, Tgt::Product).session_only("confirming what a bot saved to your profile", "/dashboard/settings/profile"),
     row("GET", "/v1/code/inbox/count", "code", R, Tgt::Product),
     // A person's email setting: theirs alone (`not_a_person` for a token with no person).
     row("GET", "/v1/code/me/email", "code", R, Tgt::Product),
@@ -3026,6 +3125,8 @@ static ROWS: &[Row] = &[
     row("DELETE", "/v1/code/repos/{owner}/{repo}/star", "code", M, one(REPO, "repo")).refuses_without_person(person_only::FOLLOWING),
     row("PUT", "/v1/code/repos/{owner}/{repo}/releases/watch", "code", M, one(REPO, "repo")).refuses_without_person(person_only::RELEASE_WATCH),
     row("DELETE", "/v1/code/repos/{owner}/{repo}/releases/watch", "code", M, one(REPO, "repo")).refuses_without_person(person_only::RELEASE_WATCH),
+    row("PUT", "/v1/code/repos/{owner}/{repo}/watch", "code", M, one(REPO, "repo")).refuses_without_person(person_only::WATCHING),
+    row("DELETE", "/v1/code/repos/{owner}/{repo}/watch", "code", M, one(REPO, "repo")).refuses_without_person(person_only::WATCHING),
     row("*", "/v1/code/threads/{id}", "code", M, one(PG, "thread")),
     row("*", "/v1/code/threads/{id}/", "code", M, one(PG, "thread")),
     row("*", "/v1/code/work/{id}", "code", M, one(PG, "work")),
@@ -3086,6 +3187,14 @@ static ROWS: &[Row] = &[
     row("POST", "/v1/code/github/me/authorize", "code", ADMIN, Tgt::Product),
     row("POST", "/v1/code/github/me/install", "code", ADMIN, Tgt::Product),
     row("GET", "/v1/code/github/me/repos", "code", R, Tgt::Product),
+    // An owner's one GitHub connection (an installation of roll's App bound to it; roll code checks
+    // who's in the owner): what it is and what it reaches are its members' reads; connecting,
+    // binding and disconnecting it are its admins', and the connect trip is OAuth: admin.
+    row("GET", "/v1/code/owners/{owner}/github", "code", R, Tgt::Product),
+    row("GET", "/v1/code/owners/{owner}/github/repos", "code", R, Tgt::Product),
+    row("POST", "/v1/code/owners/{owner}/github/connect", "code", ADMIN, Tgt::Product),
+    row("POST", "/v1/code/owners/{owner}/github/bind", "code", ADMIN, Tgt::Product),
+    row("DELETE", "/v1/code/owners/{owner}/github/{installation}", "code", ADMIN, Tgt::Product),
     // git smart HTTP with a scoped token (Basic: any user name, the token as password).
     row("GET", "/git/{owner}/{repo}/info/refs", "code", R, one(REPO, "git-repo")),
     row("POST", "/git/{owner}/{repo}/git-upload-pack", "code", R, one(REPO, "git-repo")),
@@ -3149,6 +3258,10 @@ static ROWS: &[Row] = &[
     row("GET", "/v1/code/agents/{owner}/bots/{handle}/audit", "agents", ADMIN, one(&["owner"], "owner")),
     // What a bot used this month: its members read it (no message, no transcript).
     row("GET", "/v1/code/agents/{owner}/bots/{handle}/usage", "agents", R, one(&["owner"], "owner")),
+    // A bot's turn using its person's GitHub sign-in (docs/code/bots.md §4.6): roll code answers
+    // only the bot's own turn token. Importing opens the person's card (their yes imports).
+    row("GET", "/v1/code/agents/{owner}/bots/{handle}/github/repos", "agents", R, one(&["owner"], "owner")),
+    row("POST", "/v1/code/agents/{owner}/bots/{handle}/github/import", "agents", W, one(&["owner"], "owner")),
     // An owner's bot settings (§3): reading them is read; which credential its bots use is its
     // admins'. A member's own plan for bots is theirs to set, in their signed-in session. Seats and
     // the audit log are the admins'. Answering a request a bot made (a credential choice, a
@@ -3194,6 +3307,12 @@ static ROWS: &[Row] = &[
     // grant's caller is a person, refused by the route), and sending is write.
     row("GET", "/v1/code/agents/{owner}/bots/{handle}/exchanges", "agents", R, one(&["owner"], "owner")),
     row("POST", "/v1/code/agents/{owner}/bots/{handle}/exchanges", "agents", W, one(&["owner"], "owner")),
+    // The person's own profile, from a bot's turn for them (docs/code/bots.md §7.9): only the
+    // bot's own turn reaches it (a grant's caller is a person, refused by the route); writes are
+    // write.
+    row("GET", "/v1/code/agents/{owner}/bots/{handle}/profile", "agents", R, one(&["owner"], "owner")),
+    row("POST", "/v1/code/agents/{owner}/bots/{handle}/profile", "agents", W, one(&["owner"], "owner")).flow_holds("changes what a person's bots follow"),
+    row("DELETE", "/v1/code/agents/{owner}/bots/{handle}/profile/{id}", "agents", W, one(&["owner"], "owner")),
     // Undoing what a bot's turn changed (§4.4): the person it worked for, or the owner's admins,
     // as the route decides, in their signed-in session.
     row("POST", "/v1/code/agents/{owner}/bots/{handle}/actions/{id}/undo", "agents", W, one(&["owner"], "owner")).session_only("undoing a bot's action", "/dashboard/bots/{owner}/{handle}"),
@@ -3212,9 +3331,11 @@ static ROWS: &[Row] = &[
     row("*", "/v1/code/agents/{owner}/automations/{id}/secrets/{name}", "agents", ADMIN, one(&["owner"], "owner")),
     row("POST", "/v1/code/agents/{owner}/automations/{id}/webhook/secret", "agents", REVEAL, one(&["owner"], "owner")),
     // Saving an automation with a webhook trigger answers its secret (`rlh_…`) once, as rotating
-    // it above does: redacted unless the grant may reveal.
-    row("POST", "/v1/code/agents/{owner}/automations", "agents", W, one(&["owner"], "owner")).reveals(&["webhook_secret"]),
-    row("PUT", "/v1/code/agents/{owner}/automations/{id}", "agents", W, one(&["owner"], "owner")).reveals(&["webhook_secret"]),
+    // it above does: redacted unless the grant may reveal. One with a step that sends data out of
+    // roll (a webhook, Slack, GitHub…) sends on every run of its own trigger: the flow guard counts
+    // saving it as sending.
+    row("POST", "/v1/code/agents/{owner}/automations", "agents", W, one(&["owner"], "owner")).reveals(&["webhook_secret"]).lands(Lands::OutIf(roll_auth::mcp::automation_sends_out)),
+    row("PUT", "/v1/code/agents/{owner}/automations/{id}", "agents", W, one(&["owner"], "owner")).reveals(&["webhook_secret"]).lands(Lands::OutIf(roll_auth::mcp::automation_sends_out)),
     // roll packages (docs/packages/http-api.md, "Access catalogue"): a package by its full name,
     // `{owner}` and the decoded `{name}` joined (`acme/shop/web`). The registry's token exchange
     // answers only what the presented credential could already do; the registry itself asks

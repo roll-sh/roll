@@ -2137,6 +2137,9 @@ impl Store {
         db.add_column("deployments", "build_key", "TEXT")?;
         // A failed deployment's explanation from a model (`explain::Explanation` as JSON).
         db.add_column("deployments", "explanation", "TEXT")?;
+        // Whether the environment was protected when its person deployed it (none: not known, an
+        // older deployment): only one made before it became protected is ever held for them.
+        db.add_column("deploy_people", "protected_at_deploy", "INTEGER")?;
         // An ECR login's kind and region (`basic` logins have neither).
         db.add_column("registry_auth", "kind", "TEXT")?;
         db.add_column("registry_auth", "region", "TEXT")?;
@@ -6849,6 +6852,22 @@ impl Store {
             .optional()?)
     }
 
+    /// Where a roll code repo (`owner/name`) is deployed on each push for anyone to reach, in words,
+    /// when it is: a service built from it with an environment (not a preview) that follows a
+    /// branch and lets anyone in (no `access`). roll code's flow guard counts a write to such a
+    /// repo as sending data out, private or not (`code_control::Code::sends_out`).
+    pub fn deploys_publicly(&self, repo: &str) -> Result<Option<String>> {
+        for svc in self.services(None)?.iter().filter(|s| matches!(&s.source, crate::model::Source::Repo { repo: r, .. } if r.eq_ignore_ascii_case(repo))) {
+            for e in self.environments(&svc.id)? {
+                let Some(branch) = e.branch.as_deref().filter(|_| !e.ephemeral) else { continue };
+                if self.access(&svc.id, &e.name)?.is_none() {
+                    return Ok(Some(format!("roll apps deploys for anyone to reach on each push to {branch} (service {}, {})", svc.name, e.name)));
+                }
+            }
+        }
+        Ok(None)
+    }
+
     /// A FIPS build's move of an environment's password to its new hash (`roll_crypto::password`):
     /// only while the password is still `old`. Whether it moved.
     /// Moves an environment's password hash from `old` to `new` unless it changed in between, and
@@ -7890,6 +7909,26 @@ impl Store {
     }
 
     /// Whether the environment has data of its own (`data: "branch"`).
+    /// Whether `env` of `service` is protected (docs/members.md: what a developer's default rules
+    /// don't reach). Production is; a preview (an ephemeral environment) never is; any other is
+    /// while it has no data of its own and the service links a resource with data, because then
+    /// production's links reach it (`Apps::variables_for`: its `DATABASE_URL` is production's). An
+    /// environment not made yet is judged as one without data of its own. The one function the
+    /// gate's resolver and apps' own second checks ask ([`crate::Apps::env_protected`]).
+    pub fn env_protected(&self, service: &str, env: &str) -> Result<bool> {
+        if env == crate::model::PRODUCTION {
+            return Ok(true);
+        }
+        // Only a service's environment is judged: anything else is an error (unknown, protected).
+        self.service_any(service)?;
+        match self.environment(service, env) {
+            Ok(e) if e.ephemeral => return Ok(false),
+            Ok(_) | Err(Error::NotFound(_)) => {}
+            Err(e) => return Err(e),
+        }
+        Ok(!self.env_data(service, env)? && self.links(service)?.iter().any(|(k, _, _)| *k != crate::model::LinkKind::Service))
+    }
+
     pub fn env_data(&self, service: &str, env: &str) -> Result<bool> {
         Ok(self.db.query_row("SELECT 1 FROM env_data WHERE service = ? AND env = ?", [service, env], |_| Ok(())).optional()?.is_some())
     }
@@ -7997,9 +8036,17 @@ impl Store {
         Ok(f.and_then(|f| serde_json::from_str(&f).ok()))
     }
 
-    pub fn set_deploy_person(&self, deployment: &str, person: &str) -> Result<()> {
-        self.execute("INSERT INTO deploy_people (deployment, person) VALUES (?, ?) ON CONFLICT (deployment) DO UPDATE SET person = excluded.person", params![deployment, person])?;
+    pub fn set_deploy_person(&self, deployment: &str, person: &str, protected_at_deploy: Option<bool>) -> Result<()> {
+        self.execute(
+            "INSERT INTO deploy_people (deployment, person, protected_at_deploy) VALUES (?, ?, ?) ON CONFLICT (deployment) DO UPDATE SET person = excluded.person, protected_at_deploy = excluded.protected_at_deploy",
+            params![deployment, person, protected_at_deploy],
+        )?;
         Ok(())
+    }
+
+    /// Who deployed `deployment` as a person, and whether its environment was protected then.
+    pub fn deploy_maker(&self, deployment: &str) -> Result<Option<(String, Option<bool>)>> {
+        Ok(self.db.query_row("SELECT person, protected_at_deploy FROM deploy_people WHERE deployment = ?", [deployment], |r| Ok((r.get(0)?, r.get(1)?))).optional()?)
     }
 
     pub fn deploy_person(&self, deployment: &str) -> Result<Option<String>> {

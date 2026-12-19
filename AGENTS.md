@@ -138,7 +138,7 @@ The product should feel alive: dots react to the cursor and the marks "think". E
     and read the addresses from `--addr-file` (`tests/common`). Never pick a port for rolld and let
     it go first: another test binary can take it in between.
   - After touching anything Postgres-related, run `pnpm test:pg` (Docker e2e; it skips itself when nothing relevant changed; it also runs roll previews' masks and subsets on real Postgres, rolld's `previews::data` tests marked `needs Docker`). New Postgres features need an e2e test in `crates/pg-control/tests/e2e.rs`.
-  - A project's database is owned by a role handed to code (a branch's app role, `roll_owner`), which can set its `search_path`. roll's own SQL as the project's superuser resolves only the catalog's names: `SqlAs::Internal` (never `SqlAs::Owner`, which is the operator's SQL), or `roles::catalog_only` at connect (`options=`, `PGOPTIONS`). It fires no trigger of the owner's either (`empty_offline`), nor an event trigger (its function can be the owner's to rewrite): `event_triggers=off` at connect from 17, `roles::NO_TRIGGERS` first in every session (rolld's own `/query` SQL too), which also runs it as the superuser, checked, whatever `role` the database's owner set. Routines a superuser's trigger or event trigger runs are never handed to an owner role (`move_owned!`); an event trigger's function that isn't a superuser's is taken back and its trigger disabled (`roles::TAKE_BACK`), before the operator's SQL too.
+  - A project's database is owned by a role handed to code (a branch's app role, `roll_owner`), which can set its `search_path`. roll's own SQL as the project's superuser resolves only the catalog's names: `SqlAs::Internal` (never `SqlAs::Owner`, which is the operator's SQL), or `roles::catalog_only` at connect (`options=`, `PGOPTIONS`). It fires no trigger of the owner's either (`empty_offline`), nor an event trigger (its function can be the owner's to rewrite): `event_triggers=off` at connect from 17, `roles::NO_TRIGGERS` first in every session (rolld's own `/query` SQL too), which also runs it as the superuser, checked, whatever `role` the database's owner set. Routines a superuser's trigger or event trigger runs are never handed to an owner role (`move_owned!`); an event trigger's function that isn't a superuser's is taken back and its trigger disabled (`roles::TAKE_BACK`), before the operator's SQL too. A project at home in a workspace project has members, and a project admin holds its owner role: there (a home, any canvas, a roll apps link, or in doubt: rolld's `workspace::postgres_homed`) the operator's and roll admins' SQL runs as the branch's own role (`SqlAs::AppOwner`, `Control::is_homed`), never `SqlAs::Owner`, as on the hosted fleet, and roll's own SQL there goes through `SqlAs::Internal` in process (roll secrets' role links: `secrets::PgSql`), never the console's route; and a person who isn't roll's admin never gets the superuser or its login (`api::superuser`).
 - **Streams (Kafka-compatible):**
   - `crates/stream-log` is the partition log. It holds Kafka record batches v2 in segment files, group-commit fsync (the high watermark is the durable end), idempotent producer state and transactions, plus hooks for tiering. It does no network or object-storage I/O.
   - `crates/stream-broker` is the broker:
@@ -213,9 +213,14 @@ The product should feel alive: dots react to the cursor and the marks "think". E
     exists. Read files from a materialized tree with `symlink_metadata` first, as `roll.toml` is.
   - Code from outside the repo (a fork's PR, `trusted: false`) never runs on its own, because
     checks and previews run with the repo's data. A writer approves one head at a time
-    (`approve-run`). GitHub installations span tenants, so listing every installation stays
-    admin-only; a person lists and imports only through their own GitHub authorization
-    (`github/people.rs`: the App's user access token, sealed per owner, checked on every use).
+    (`approve-run`). One GitHub connection per roll account (the user's request): an installation
+    of the App is bound to one roll owner (`github/bindings.rs`), once, by someone who manages it
+    and administers the installation on GitHub (their user token used in that callback only, never
+    kept). Everything in that owner then uses the installation's token: members list and import
+    (write on the owner), bots within their person's rights, mirrors, sync and checks. Listing
+    every installation stays admin-only, and an owner reads only its own bindings: never another
+    owner's installations. A person's own authorization (`github/people.rs`) is only the fallback
+    for an unbound installation; bots never use it.
   - On a `queue` repo, only tested trees land on the default branch. Batches are built on
     `refs/roll/queue` and land with `Store::advance` (one compare-and-swap). Any other way onto
     the default branch is an admin `bypass` and goes in the audit log. Refs under `refs/roll/`
@@ -247,7 +252,13 @@ The product should feel alive: dots react to the cursor and the marks "think". E
     own credential with no MCP, and a chat's threads are its person's alone in the agents mirror
     (`private_to`). A bot reports to at most one lead of its owner (`reports_to`, no cycles): its
     lead may ask it without an allow list (`bots::reports_to`), and a lead takes a goal from a chat
-    only while that person waits (`goals::lead_takes_goal`). Tests:
+    only while that person waits (`goals::lead_takes_goal`). What a bot makes goes in its turn's
+    space (`bots/place.rs`, bots.md §4.5: the subject's owner, the chat's place, a personal bot's
+    person); the other side of the person/org line is the person's card, never the bot's choice, and
+    who pays across it is the org's (`personal_bots`, `personal_work`). A person's own profile
+    (`bots/profile.rs`, §7.9) is keyed by the person, never an owner: a bot writes it only in their
+    own chat, never into an org's audit, and a secret only as a card (the value goes to their own
+    `profile` secrets project, never through the bot). Tests:
     `code-control/tests/bots.rs`, the pool's in `agent-host/tests/pool.rs`. In the dashboard a bot lives in the
     sidebar's Bots section and the teammate panel beside every page (`lib/bots-panel.ts`,
     `lib/bots-team.ts`; docs/code/bots.md §10.2), its head moving with what it's doing
