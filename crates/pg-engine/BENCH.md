@@ -6416,6 +6416,24 @@ instructions an execution, ten counted), lane A, B N N B, and 18.6:
 crng 99.88 / 99.94 -> 99.91 / 99.88 G; cpsel 37.27 / 37.23 -> 37.21 / 37.18 G; psel 6.68 / 6.66 -> 6.75 / 6.70 G (no code
 of the change on its path: layout); TPC-H SF1's 22 65.095 / 65.112 -> 65.119 / 65.123 G, hashes equal.
 
+## The index-only repeat shortcut rests where rows don't repeat: the plain dist pair (2026-12-19, agent 352)
+
+**b142** = origin `64efc2de66`; **n142b** = cand/a352-42's code on it; **n142** = its first form, a store on the repeat
+path (`span_misses = 0` in `repeat_last`). `ios.sh` (300,000 rows; M user instructions an execution, ten counted), lane
+A. b142's three readings are two arms around n142 and one before n142b (the arm after it waited out back-to-back trains
+and full suites).
+
+| cell | b142 | n142b | n142 |
+|---|---:|---:|---:|
+| gm (`SELECT m, count(*) … GROUP BY m`) | 196.5 / 196.4 / 196.5 | 196.5 / 196.5 | 196.8 / 196.8 |
+| gm (`SELECT m, count(*) … GROUP BY m`), 2 workers | 203.2 / 203.2 / 203.3 | 203.2 / 203.2 | 203.5 / 203.6 |
+| dm (`SELECT DISTINCT m`) | 191.0 / 191.0 / 191.0 | 191.0 / 191.0 | 191.3 / 191.3 |
+| dm (`SELECT DISTINCT m`), 2 workers | 197.7 / 197.7 / 197.9 | 197.7 / 197.7 | 198.0 / 198.2 |
+| gn (`SELECT m … GROUP BY m`) | 190.5 / 190.5 / 190.5 | 190.6 / 190.6 | 190.8 / 190.9 |
+| gn (`SELECT m … GROUP BY m`), 2 workers | 197.9 / 197.9 / 198.0 | 197.9 / 197.9 | 198.2 / 198.4 |
+| gi (`GROUP BY id`, a group a row) | 1,130.7 / 1,130.7 / 1,130.7 | 1,116.0 / 1,116.0 | 1,116.4 / 1,116.3 |
+| gi (`GROUP BY id`, a group a row), 2 workers | 1,919.6 / 1,918.9 / 1,919.8 | 1,919.8 / 1,921.1 | 1,919.0 / 1,919.9 |
+
 ## A window's Sort holds PostgreSQL's tuple, stacked casts dropped: the plain dist pair (2026-12-06, agent 361)
 
 HANDOFF "Where the LIMIT statements' time goes, stacked no-op casts dropped at planning, a window's Sort holds

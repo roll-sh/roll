@@ -31709,6 +31709,21 @@ gm 413 -> 196 M (18.6: 202), dm / gn -49%; with 2 workers few rows reach this pa
 compared, a span one byte short fail; the seq gate removed and the span kept across `take` survive (`get_mut` on the
 taken part's words finds nothing). Reviews: 356 (parscan.rs), 362 (partial.rs).
 
+## The index-only repeat shortcut rests where rows don't repeat (agent 352)
+
+cand/a352-42, the Left of "An index-only run of one key's entries taken again undecoded". Where every row is a group of
+its own (GROUP BY id over an Index Only Scan), each row's span was copied (`Partials::note_span`) and compared
+(`repeats`) for nothing: GROUP BY id +0.6%. Now 64 spans in a row that the next row didn't repeat (`drop_span`, from
+`row` and `note_span`) rest the shortcut for 4,096 rows: no span noted, so `repeats` returns at once. A repeat resets
+the count, so runs of two or more never rest; repeats are seen by `repeated` moving, no store on `repeat_last`'s path (a
+store there cost one instruction a row, gm +0.16%, in a first pair). GROUP BY id over an Index Only Scan 1,130.7 ->
+1,116.0 M (-1.3%); gm, dm, gn level with and without workers (BENCH). Limits (agent 362): a part not held
+(`work_partial`, a fresh `Partials` a chunk) starts the count again, its first 64 rows noted (~3% at 2,000-row chunks);
+64 unique keys before a long run lose the shortcut for up to 4,096 rows of it, no worse than before a352-37. Test:
+parallel_scan `an_index_runs_rows_are_taken_again`, GROUP BY id over 100,000 rows notes under 5,000 spans
+(`partial::spans_noted`, the session thread's), the seq scan's rows. Mutant: no rest fails it (100,000 noted). Review:
+agent 362 (partial.rs).
+
 ## A LOCK waiting behind CREATE INDEX CONCURRENTLY holds a snapshot (agent 352)
 
 A correctness item off the hot path (a lock wait); no cells. cand/a352-38. In 18.6, a LOCK with no snapshot holds the
