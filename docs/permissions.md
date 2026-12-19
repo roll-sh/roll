@@ -2569,6 +2569,14 @@ MCP clients for themselves, as GitHub's fine-grained tokens act for the person w
   each repo as the gate's filter of the answer would: the token's rules and the policy's
   guardrails. A product that checks another product's resource for a token asks the gate
   (`Access::acting_may`), never the session's grant.
+- A request that hands a member product another product's resource (the roll code repo a roll
+  apps service builds from) is decided for a person by what they may do with it themselves:
+  `Access::acting_may` as them on that product's read route, which for a person's session is the
+  product's own answer about them (roll code's read check, registered with
+  `Resolvers::person_reach`). Their session's rules never decide it (they hold none for roll code).
+  A person's token needs both its own rules and that answer, so a token reading roll code on `*`
+  still lends only the repos its person reads. A repo they can't read is a 404, as roll code
+  answers it.
 - They see and manage only their own tokens, connections, approvals and audit rows, and **they
   decide their own token's approvals** (a token never decides one). The operator sees everyone's.
 - A token or connection made from an admin's session is that admin's too: it acts as the operator

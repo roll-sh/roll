@@ -463,6 +463,21 @@ pub fn link_target(kind: &str) -> Option<(&'static str, &'static str)> {
     })
 }
 
+/// The route that reads a lent resource of a product people aren't members of (`kind` as
+/// [`link_target`] names it): what `Access::acting_may` asks for a person about it, as their own
+/// request there would be decided. `None`: a kind with no such route here, or a `ref` that isn't
+/// one plain name of it (`owner/name` for a repo), so it can't stand for another path.
+pub fn lent_read_route(kind: &str, r#ref: &str) -> Option<String> {
+    let plain = |s: &str| !s.is_empty() && s.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.')) && s != "." && s != "..";
+    match kind {
+        "repo" => {
+            let (owner, name) = r#ref.split_once('/')?;
+            (plain(owner) && plain(name)).then(|| format!("/v1/code/repos/{owner}/{name}"))
+        }
+        _ => None,
+    }
+}
+
 /// Where a copying request names the environment it copies from.
 #[derive(Clone, Copy, Debug)]
 pub enum CopyFrom {
