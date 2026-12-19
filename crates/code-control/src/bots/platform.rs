@@ -72,6 +72,10 @@ CREATE INDEX IF NOT EXISTS bot_platform_grants_live ON bot_platform_grants (reti
 -- The signed-in admin a turn or routine was asked for (`mcp_flow::hand`): an admin acts as the
 -- operator in roll code, and a turn's platform grant is theirs, never the operator's.
 CREATE TABLE IF NOT EXISTS bot_turn_people (id TEXT PRIMARY KEY, person TEXT NOT NULL);
+-- The grant a turn (or routine) was asked with: a person's token or connection (`tok_…`), which
+-- its platform grant is never wider than, or `code` (a roll code owner token: no platform). None:
+-- asked in person, or by the operator (crate::mcp_flow::hand).
+CREATE TABLE IF NOT EXISTS bot_turn_within (id TEXT PRIMARY KEY, within TEXT NOT NULL);
 -- Turns whose roll code token was handed marks mid-turn, to set on their grant (`flush_marks`).
 CREATE TABLE IF NOT EXISTS bot_platform_marks_out (turn_id TEXT PRIMARY KEY);
 "#;
@@ -219,14 +223,17 @@ pub(crate) struct Plan {
     /// The turn's space (`bots::place`, §4.5): its namespace (empty while it has no place) and how
     /// the prompt names it. `None`: the operator's turn, held by nothing but its rules.
     pub space: Option<(String, String)>,
+    /// The grant that asked the turn (a person's token or connection), which its grant is never
+    /// wider than; `None`: asked in person or by the operator.
+    pub within: Option<String>,
 }
 
 /// Who a turn's platform grant acts as: the person recorded in the write that made it
-/// (`bot_turn_people`: [`crate::mcp_flow::hand`] for an admin's or the operator's ask, copied to
-/// an exchange's, a reply's, a carry-on's and a failed check's turn), else its principal when that's
-/// a person. An admin's and the operator's asks are the operator's (principal `roll`,
-/// `sessions::asker`), so only the row tells them apart: the operator's own token records `roll`,
-/// which acts only while it waits on the turn; with no row, the operator's turn acts as no one.
+/// (`bot_turn_people`: [`crate::mcp_flow::hand`] for the operator's own token's ask, copied to an
+/// exchange's, a reply's and a carry-on's turn), else its principal when that's a person (a
+/// person's ask, a signed-in admin's with an account, a routine's maker's, a failed check's last
+/// asker's). The operator's own token records `roll`, which acts only while it waits on the turn;
+/// with no row, an operator's turn (a scoped token's, an admin's with no account) acts as no one.
 /// `None`: no person to act as, and no platform.
 fn person_of(code: &Code, t: &super::turn::TurnRow) -> Option<String> {
     let mine = code.db.sql().read(|c| crate::mcp_flow::person_row(c, &t.id)).ok().flatten();
@@ -249,6 +256,11 @@ pub(crate) fn plan(code: &Code, bot: &BotRow, t: &super::turn::TurnRow, planning
         return Ok(None);
     }
     let Some(principal) = person_of(code, t) else { return Ok(None) };
+    // Never wider than what asked it (§5.14): a roll code owner token reaches roll code alone.
+    let within = code.db.sql().read(|c| crate::mcp_flow::within_row(c, &t.id))?;
+    if within.as_deref() == Some(crate::mcp_flow::CODE_ONLY) {
+        return Ok(None);
+    }
     if bot.owner_user.as_deref().is_some_and(|u| *u != principal) {
         return Ok(None);
     }
@@ -295,7 +307,7 @@ pub(crate) fn plan(code: &Code, bot: &BotRow, t: &super::turn::TurnRow, planning
     };
     // The home project is the space's: one in another space would make every create ask.
     let home = home.filter(|h| space.as_ref().is_none_or(|(ns, _)| p.project_owner(h).is_some_and(|o| o == *ns)));
-    Ok(Some(Plan { account, person, products, projects, home: home.map(|h| (h.clone(), name(&h))), space }))
+    Ok(Some(Plan { account, person, products, projects, home: home.map(|h| (h.clone(), name(&h))), space, within }))
 }
 
 /// The prompt's block about the platform: the same words for the same plan (it's part of the
@@ -330,6 +342,9 @@ pub(crate) fn prompt_block(plan: &Plan) -> String {
     )
 }
 
+/// What marks a failed check's turn's grant as holding outside text.
+const CHECK_OUTPUT: &str = "a failed check's output, which another writer's push may have made";
+
 /// After the turn's token and its marks exist: mint the turn's grant, with the token's marks and
 /// the earlier turns' approvals it takes over, and the platform server for `bot.start`. `None`
 /// when it couldn't be made (the turn runs with roll code alone; the bot finds no platform tools).
@@ -339,6 +354,9 @@ pub(crate) async fn start(code: &Arc<Code>, plan: &Plan, bot: &BotRow, t: &super
     // A dispatch tried again mints again, and the last try's grant stays until the turn ends: its
     // `bot.start` may have reached the home after all (a timeout), and the provider holds it.
     let (untrusted, private) = crate::mcp_flow::token_marks(code, token);
+    // A failed check's turn reads the check's output, which another writer's push may have made:
+    // outside text from its start, so every change asks (§5.14).
+    let untrusted = untrusted.or_else(|| (t.origin == "check").then(|| (crate::db::now_ms(), CHECK_OUTPUT.to_string())));
     let projects: Option<Vec<String>> = plan.projects.as_ref().map(|l| l.iter().map(|(id, _)| id.clone()).collect());
     // Only rules here: a routine's standing approvals are the grant's own, never rules
     // (feat/bots-unattended-routines, §5.12), so the narrowing after outside text leaves them be.
@@ -352,6 +370,7 @@ pub(crate) async fn start(code: &Arc<Code>, plan: &Plan, bot: &BotRow, t: &super
         bot: &bot.id,
         attended,
         space: plan.space.as_ref().map(|(ns, _)| ns.as_str()),
+        within: plan.within.as_deref(),
     };
     let (grant, secret) = match p.mint(made).await {
         Ok(g) => g,
@@ -489,12 +508,17 @@ pub(crate) fn flush_marks(code: &Code) {
     }
     let turns: Vec<String> = code.db.sql().query("SELECT turn_id FROM bot_platform_marks_out LIMIT 50", (), |r| r.get(0)).unwrap_or_default();
     for t in turns {
+        // Claimed before the marks are read: a mark handed after the read sets the row again, and
+        // the next flush takes it (never read, then deleted with it).
+        match code.db.sql().execute("DELETE FROM bot_platform_marks_out WHERE turn_id = ?", [t.as_str()]) {
+            Ok(n) if n > 0 => {}
+            _ => continue,
+        }
         let tokens: Vec<String> = code.db.sql().query("SELECT hash FROM owner_tokens WHERE turn_id = ?", [t.as_str()], |r| r.get(0)).unwrap_or_default();
         for hash in tokens {
             let (u, pr) = crate::mcp_flow::marks_of_hash(code, &hash);
             token_marked(code, &t, u.as_ref().map(|m| m.1.as_str()), pr.as_ref().map(|m| m.1.as_str()));
         }
-        let _ = code.db.sql().execute("DELETE FROM bot_platform_marks_out WHERE turn_id = ?", [t.as_str()]);
     }
 }
 

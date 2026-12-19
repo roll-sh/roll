@@ -371,7 +371,7 @@ async fn post(code: &Code, caller: &Caller, kind: &'static str, id: &str, b: &Va
                 .optional()?;
             // Only the same person's words steer it (§5.14): another admin's is a turn of its own.
             let steering = match steering {
-                Some((turn, steers)) if crate::mcp_flow::person_row(c, &turn)? == crate::mcp_flow::asking_person() => Some((turn, steers)),
+                Some((turn, steers)) if crate::mcp_flow::person_row(c, &turn)? == crate::mcp_flow::asking_person() && crate::mcp_flow::within_row(c, &turn)? == crate::mcp_flow::asking_within() => Some((turn, steers)),
                 _ => None,
             };
             if let Some((turn, steers)) = steering {

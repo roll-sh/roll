@@ -271,9 +271,10 @@ fn steer_on(c: &code_sql::Conn<'_>, bot: &BotRow, session: &str, by: &str, messa
         )
         .optional()?;
     let Some((turn, steers)) = steering else { return Ok(None) };
-    // Only the same person's words steer it: two admins share the operator's chat, and a turn
-    // works for the person recorded as asking it (§5.14). Another's message is a turn of its own.
-    if crate::mcp_flow::person_row(c, &turn)? != crate::mcp_flow::asking_person() {
+    // Only the same person's words, with the same credential's reach, steer it: the operator's chat
+    // is several askers', a turn works for the person recorded as asking it, and a narrow token's
+    // words never steer a wider turn (§5.14). Another's message is a turn of its own.
+    if crate::mcp_flow::person_row(c, &turn)? != crate::mcp_flow::asking_person() || crate::mcp_flow::within_row(c, &turn)? != crate::mcp_flow::asking_within() {
         return Ok(None);
     }
     let t = now();

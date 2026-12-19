@@ -36,11 +36,11 @@ impl code_control::Platform for BotPlatform {
     }
 
     async fn mint(&self, g: code_control::TurnGrant<'_>) -> Result<(String, String), String> {
-        let code_control::TurnGrant { name, rules, until, user, bot, space, .. } = g;
+        let code_control::TurnGrant { name, rules, until, user, bot, space, within, .. } = g;
         let rules: roll_auth::scope::Scope = serde_json::from_value(rules.clone()).map_err(|e| e.to_string())?;
         let new = roll_access::store::NewGrant { name: name.chars().take(80).collect(), rules, ..Default::default() };
         // An unattended turn's asks wait longer: feat/bots-unattended-routines' `set_parks` plugs in here.
-        let (g, secret) = self.access.mint_turn(new, until, user, bot, space).await.map_err(|e| e.to_string())?;
+        let (g, secret) = self.access.mint_turn(new, until, user, bot, space, within).await.map_err(|e| e.to_string())?;
         Ok((g.id, secret))
     }
 

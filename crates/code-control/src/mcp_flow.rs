@@ -252,6 +252,52 @@ struct Asking {
     /// Set once this request's caller turned out to be roll's operator's own token, no one signed
     /// in ([`operator_asks`]).
     operator: std::cell::Cell<bool>,
+    /// The grant rolld's gate decided this request with, when it isn't a person's session: a
+    /// token's or a connection's (`rlt_`, `rlo_`). A bot's turn it asks is never wider.
+    grant: Option<String>,
+    /// Set once this request's caller turned out to be a person's own roll code token (`rlc_`):
+    /// roll code's only, so a turn it asks has no platform ([`code_token_asks`]).
+    code_token: std::cell::Cell<bool>,
+}
+
+/// A turn asked with a roll code owner token: no platform grant at all ([`asking_within`]).
+pub(crate) const CODE_ONLY: &str = "code";
+
+/// This request's caller is a person's own roll code token (`rlc_`, no bot's): what it asks a bot
+/// gets no platform.
+pub(crate) fn code_token_asks() {
+    let _ = ASKING.try_with(|a| a.code_token.set(true));
+}
+
+/// What a bot's turn this request asks is never wider than (§5.14): the grant it came with (a
+/// token's or a connection's), [`CODE_ONLY`] for a roll code owner token, `None` in person or as
+/// the operator.
+pub(crate) fn asking_within() -> Option<String> {
+    ASKING.try_with(|a| a.grant.clone().or_else(|| a.code_token.get().then(|| CODE_ONLY.to_string()))).ok().flatten()
+}
+
+/// What turn (or routine) `id` was asked within ([`asking_within`]).
+pub(crate) fn within_row(c: &Conn<'_>, id: &str) -> code_sql::Result<Option<String>> {
+    c.query_row("SELECT within FROM bot_turn_within WHERE id = ?", [id], |r| r.get(0)).optional()
+}
+
+/// In the write that makes or changes routine `id`, or a turn this request asks: what it's asked
+/// within, this request's ([`asking_within`]), replacing what it had (an edit makes its editor the
+/// maker).
+pub(crate) fn hand_within(c: &Conn<'_>, id: &str) -> code_sql::Result<()> {
+    c.execute("DELETE FROM bot_turn_within WHERE id = ?", [id])?;
+    if let Some(w) = asking_within() {
+        c.execute("INSERT INTO bot_turn_within (id, within) VALUES (?, ?)", params![id, w])?;
+    }
+    Ok(())
+}
+
+/// Inside a write: `to` is asked within what `from` (a turn, a routine) was, replacing what it had:
+/// a failed check's turn its last asker's, a routine a bot's turn makes its turn's.
+pub(crate) fn copy_within(c: &Conn<'_>, from: &str, to: &str) -> code_sql::Result<()> {
+    c.execute("DELETE FROM bot_turn_within WHERE id = ?", [to])?;
+    c.execute("INSERT INTO bot_turn_within (id, within) SELECT ?, within FROM bot_turn_within WHERE id = ?", params![to, from])?;
+    Ok(())
 }
 
 /// The signed-in admin whose request this is ([`Asking::admin`]).
@@ -302,7 +348,8 @@ pub(crate) async fn handing(State(code): State<Arc<Code>>, req: Request, next: N
     // reads it: with a grant rolld's gate decided, or with no credential of the request's own.
     let session = roll_auth::Grant::on(req.extensions()).is_some() || !req.headers().contains_key(axum::http::header::AUTHORIZATION);
     let admin = req.extensions().get::<roll_auth::SignedIn>().filter(|s| session && s.admin).map(|s| s.code_owner.clone());
-    let asking = Asking { admin, operator: Default::default() };
+    let grant = roll_auth::Grant::on(req.extensions()).filter(|g| g.kind != roll_auth::GrantKind::Session).map(|g| g.id.to_string());
+    let asking = Asking { admin, operator: Default::default(), grant, code_token: Default::default() };
     if matches!(*req.method(), Method::GET | Method::HEAD | Method::OPTIONS) {
         return ASKING.scope(asking, next.run(req)).await;
     }
@@ -355,6 +402,9 @@ pub(crate) fn hand(c: &Conn<'_>, id: &str) -> code_sql::Result<()> {
     if let Some(person) = asking_person() {
         c.execute("INSERT INTO bot_turn_people (id, person) VALUES (?, ?) ON CONFLICT (id) DO NOTHING", params![id, person])?;
     }
+    if let Some(w) = asking_within() {
+        c.execute("INSERT INTO bot_turn_within (id, within) VALUES (?, ?) ON CONFLICT (id) DO NOTHING", params![id, w])?;
+    }
     hand_marks(c, id)
 }
 
@@ -395,10 +445,12 @@ fn give(c: &Conn<'_>, id: &str, m: &Marks) -> code_sql::Result<()> {
     crate::bots::platform::handed(c, id)
 }
 
-/// Inside a write: the person `from` (a turn, a routine) was asked for is `to`'s too (§5.14): a
-/// teammate's turn, a routine's turn, a carry-on works for the same person on roll's platform.
+/// Inside a write: the person `from` (a turn, a routine) was asked for, and what it was asked
+/// within, are `to`'s too (§5.14): a teammate's turn, a reply's, a routine's turn, a carry-on works
+/// for the same person on roll's platform, never wider than what asked.
 pub(crate) fn copy_person(c: &Conn<'_>, from: &str, to: &str) -> code_sql::Result<()> {
     c.execute("INSERT INTO bot_turn_people (id, person) SELECT ?, person FROM bot_turn_people WHERE id = ? ON CONFLICT (id) DO NOTHING", params![to, from])?;
+    c.execute("INSERT INTO bot_turn_within (id, within) SELECT ?, within FROM bot_turn_within WHERE id = ? ON CONFLICT (id) DO NOTHING", params![to, from])?;
     Ok(())
 }
 

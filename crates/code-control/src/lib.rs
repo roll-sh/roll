@@ -1058,7 +1058,12 @@ impl Code {
             mcp_flow::operator_asks();
             return Ok(Caller::Admin);
         }
-        self.owner_token_caller(token, false)?.ok_or(Error::Unauthorized)
+        let c = self.owner_token_caller(token, false)?.ok_or(Error::Unauthorized)?;
+        // A person's own roll code token: what it asks a bot has no platform (bots.md §5.14).
+        if matches!(c, Caller::Owner { bot: None, .. }) {
+            mcp_flow::code_token_asks();
+        }
+        Ok(c)
     }
 
     /// An owner's `rlc_` token as its caller (`None`: no such token; with `bots_only`, also any

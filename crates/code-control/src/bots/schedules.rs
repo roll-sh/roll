@@ -220,6 +220,8 @@ fn maker(code: &Code, caller: &Caller, acting: Option<&super::manage::Acting>) -
     }
     match caller {
         Caller::Owner { id, bot: None, .. } if code.db.owner_by_id(id)?.is_some_and(|o| o.kind == crate::model::OwnerKind::User) => Ok(id.clone()),
+        // A signed-in admin with an account makes it as that person (`bots::acting_person`).
+        Caller::Admin if super::acting_person(caller).is_some_and(|p| p != super::OPERATOR) => Ok(super::acting_person(caller).unwrap_or_default()),
         Caller::Owner { bot: None, .. } | Caller::Admin => {
             Err(Error::Forbidden("a scheduled ask runs within its maker's rights: make it as a person, signed in or with your own token".into()))
         }
@@ -296,6 +298,12 @@ async fn create(State(code): S, caller: Caller, via: Via, Path((owner, handle)):
         // Its turns start with what the token that made it read, for the rest of the hour, and
         // with a marked token's marks on every run (docs/mcp.md, "Hand-offs carry the marks").
         crate::mcp_flow::hand_marks(c, &id)?;
+        // Its turns are never wider than what made it (§5.14): the token its maker used, or the
+        // turn of theirs that made it.
+        match &acting {
+            Some(a) => crate::mcp_flow::copy_within(c, &a.turn.id, &id)?,
+            None => crate::mcp_flow::hand_within(c, &id)?,
+        }
         crate::mcp_flow::keep(c, &id, person)?;
         if let Some(a) = &acting {
             super::manage::receipt(c, a, "routine.created", &id, &routine_text(if once { "Made a one-off routine" } else { "Made a routine" }, &message), &json!({}))?;
@@ -342,6 +350,11 @@ async fn edit(State(code): S, caller: Caller, via: Via, Path((owner, handle, id)
             params![message, by, once as i64, only_if, enabled, t, s.id],
         )?;
         crate::mcp_flow::hand_marks(c, &s.id)?;
+        // Its editor is its maker now: its turns are within what they edited it with.
+        match &acting {
+            Some(a) => crate::mcp_flow::copy_within(c, &a.turn.id, &s.id)?,
+            None => crate::mcp_flow::hand_within(c, &s.id)?,
+        }
         crate::mcp_flow::keep(c, &s.id, person)?;
         if let Some(a) = &acting {
             let verb = if !enabled && s.enabled { "Paused a routine" } else { "Changed a routine" };

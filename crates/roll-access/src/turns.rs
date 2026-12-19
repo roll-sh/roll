@@ -100,19 +100,29 @@ impl Access {
     /// A bot's turn's grant: `new`'s rules until `until` (unix ms), its person's own (`user`, a
     /// `usr_…`; `None`: the operator's turn), made for `bot` (its id), in the turn's space
     /// (`space`: the workspace namespace its things go in, a person's `usr_…` or an org's `org_…`;
-    /// empty while the turn has no place yet; `None`: no limit). The person must be able to sign in
-    /// now. Its secret is returned this once.
-    pub async fn mint_turn(self: &Arc<Self>, new: NewGrant, until: i64, user: Option<&str>, bot: &str, space: Option<&str>) -> Result<(store::Grant, String)> {
+    /// empty while the turn has no place yet; `None`: no limit), within the grant that asked the
+    /// turn (`within`: a person's token or connection; the gate weighs it, as it is then, against
+    /// every request: [`Store::asked_within`]; `None`: asked in person or by the operator). The
+    /// person must be able to sign in now, and the grant that asked must still work. Its secret is
+    /// returned this once.
+    pub async fn mint_turn(self: &Arc<Self>, new: NewGrant, until: i64, user: Option<&str>, bot: &str, space: Option<&str>, within: Option<&str>) -> Result<(store::Grant, String)> {
         // Roll's token policy and products' caps hold for it as for any grant.
         self.meets_policy(&new.rules, Some(until), None)?;
+        if let Some(w) = within {
+            let (a, w) = (self.clone(), w.to_string());
+            let asked = tokio::task::spawn_blocking(move || a.store.get(&w)).await.map_err(|e| Error::Internal(e.to_string()))?;
+            if !asked.is_ok_and(|g| g.live(code_sql::now_ms())) {
+                return Err(Error::Forbidden("the token that asked this turn has ended".into()));
+            }
+        }
         if let Some(u) = user {
             let people = self.people.get().cloned().ok_or_else(|| Error::Forbidden("no accounts here".into()))?;
             if people.person(u).await.map_err(Error::Internal)?.is_none() {
                 return Err(Error::Forbidden("the turn's person can't sign in".into()));
             }
         }
-        let (a, by, user, space) = (self.clone(), format!("{CREATED_BY}{bot}"), user.map(str::to_string), space.map(str::to_string));
-        tokio::task::spawn_blocking(move || a.store.create_turn(&new, until, &by, user.as_deref(), space.as_deref())).await.map_err(|e| Error::Internal(e.to_string()))?
+        let (a, by, user, space, within) = (self.clone(), format!("{CREATED_BY}{bot}"), user.map(str::to_string), space.map(str::to_string), within.map(str::to_string));
+        tokio::task::spawn_blocking(move || a.store.create_turn(&new, until, &by, user.as_deref(), space.as_deref(), within.as_deref())).await.map_err(|e| Error::Internal(e.to_string()))?
     }
 
     /// The other space a turn's grant's change lands in, when it does (its namespace; `""` for the
@@ -149,7 +159,7 @@ pub const CROSSING: &str = "other space";
 
 impl store::Store {
     /// [`Access::mint_turn`]'s write: a workload grant with the turn's own end.
-    pub fn create_turn(&self, new: &NewGrant, until: i64, created_by: &str, user: Option<&str>, space: Option<&str>) -> Result<(store::Grant, String)> {
+    pub fn create_turn(&self, new: &NewGrant, until: i64, created_by: &str, user: Option<&str>, space: Option<&str>, within: Option<&str>) -> Result<(store::Grant, String)> {
         store::check_name(&new.name)?;
         store::check_rules(&new.rules)?;
         let now = code_sql::now_ms();
@@ -161,8 +171,8 @@ impl store::Store {
         let rules = serde_json::to_string(&new.rules).map_err(|e| Error::Internal(e.to_string()))?;
         self.db.write(|c| {
             c.execute(
-                "INSERT INTO grants (id, name, kind, rules, expires_at, ip_allow, created_by, created_at, client_id, rate_per_minute, user_id, ask_otherwise, space) VALUES (?, ?, 'workload', ?, ?, '[]', ?, ?, NULL, NULL, ?, 0, ?)",
-                params![id, new.name.trim(), rules, until, created_by, now, user, space],
+                "INSERT INTO grants (id, name, kind, rules, expires_at, ip_allow, created_by, created_at, client_id, rate_per_minute, user_id, ask_otherwise, space, asked_within) VALUES (?, ?, 'workload', ?, ?, '[]', ?, ?, NULL, NULL, ?, 0, ?, ?)",
+                params![id, new.name.trim(), rules, until, created_by, now, user, space, within],
             )?;
             store::name_rules(c, &id)?;
             // roll's MCP server's only (RFC 8707's audience): its secret on the API directly is a 401,
@@ -178,6 +188,21 @@ impl store::Store {
 
     /// A turn's grant's space ([`Access::mint_turn`]): `None` for any other grant, or one with no
     /// limit.
+    /// The grant a turn's grant `id` was asked within, as it is now (revoked or expired too: the
+    /// gate refuses then). `None`: not a turn's grant, or asked in person or by the operator.
+    pub fn asked_within(&self, id: &str) -> Result<Option<store::Grant>> {
+        let within: Option<String> = self.db.read(|c| c.query_row("SELECT asked_within FROM grants WHERE id = ? AND created_by LIKE 'bot:%'", [id], |r| r.get::<_, Option<String>>(0)).optional())?.flatten();
+        match within {
+            None => Ok(None),
+            Some(w) => match self.get(&w) {
+                Ok(g) => Ok(Some(g)),
+                // Gone altogether: as ended.
+                Err(Error::NotFound(_)) => Ok(Some(store::Grant { id: w, revoked_at: Some(0), ..Default::default() })),
+                Err(e) => Err(e),
+            },
+        }
+    }
+
     pub fn turn_space(&self, id: &str) -> Result<Option<String>> {
         Ok(self.db.read(|c| c.query_row("SELECT space FROM grants WHERE id = ? AND created_by LIKE 'bot:%'", [id], |r| r.get::<_, Option<String>>(0)).optional())?.flatten())
     }
@@ -265,7 +290,7 @@ mod tests {
         let s = store::Store::new(code_sql::Db::open_sqlite(&dir.path().join("a.db"), code_sql::SqliteOptions { readers: 1, cache_kib: 2048 }).unwrap()).unwrap();
         let rules: roll_auth::scope::Scope = serde_json::from_value(serde_json::json!([{ "product": "redis", "resources": "*", "actions": { "write": "allow" } }])).unwrap();
         let new = NewGrant { name: "bot @rev · btn_1".into(), rules, ..Default::default() };
-        let (g, secret) = s.create_turn(&new, code_sql::now_ms() + 60_000, "bot:bot_1", Some("usr_ana"), None).unwrap();
+        let (g, secret) = s.create_turn(&new, code_sql::now_ms() + 60_000, "bot:bot_1", Some("usr_ana"), None, None).unwrap();
         assert_eq!(g.kind, "workload");
         assert!(s.by_secret(&secret).unwrap().is_some());
         assert!(s.retire_turn(&g.id).unwrap());

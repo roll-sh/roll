@@ -6689,7 +6689,7 @@ async fn a_bots_turn_grant_acts_within_its_person_and_ends_with_its_turn() {
     // Each turn works in its person's own space, unless said otherwise (`mint_in`).
     let mint_in = |user: &'static str, turn: &str, space: &'static str| {
         let new = roll_access::store::NewGrant { name: format!("bot @rev · {turn}"), rules: rules(true), ..Default::default() };
-        d.access.mint_turn(new, until, Some(user), "bot_rev", Some(space))
+        d.access.mint_turn(new, until, Some(user), "bot_rev", Some(space), None)
     };
     let mint = |user: &'static str, turn: &str| mint_in(user, turn, user);
     let (g1, t1) = mint("usr_ana", "btn_1").await.unwrap();
@@ -6712,12 +6712,29 @@ async fn a_bots_turn_grant_acts_within_its_person_and_ends_with_its_turn() {
         { "product": "apps", "resources": "*", "actions": { "read": "allow", "write": "allow" } },
     ])).unwrap();
     let new = roll_access::store::NewGrant { name: "bot @rev · btn_l".into(), rules: lends, ..Default::default() };
-    let (gl, tl) = d.access.mint_turn(new, until, Some("usr_ana"), "bot_rev", None).await.unwrap();
+    let (gl, tl) = d.access.mint_turn(new, until, Some("usr_ana"), "bot_rev", None, None).await.unwrap();
     let (s, r) = tool_call(&d, &tl, Method::POST, "/v1/redis/databases", Some(json!({ "name": "cache2" })), &[("x-roll-project", &prj)]).await;
     assert_eq!((s, r["password"].as_str(), r["redis_url"].as_str()), (StatusCode::CREATED, Some(roll_access::redact::HELD), Some(roll_access::redact::HELD)), "{r}");
     assert!(!r.to_string().contains("fresh"), "{r}");
     let (s, linked) = tool_call(&d, &tl, Method::PUT, "/v1/apps/services/svc_web/links/redis/rds_new", Some(json!({})), &[]).await;
     assert_eq!((s, linked["grant"].as_str()), (StatusCode::OK, Some(gl.id.as_str())), "the link lends it: {linked}");
+
+    // Never wider than what asked the turn: Ana (an admin) asks with a token of hers that allows
+    // only roll code. Her turn's grant, whatever its rules, makes no Redis (an admin's token gets
+    // no operator's reach through it), and once that token ends, it does nothing at all.
+    let code_only = serde_json::from_value::<roll_auth::scope::Scope>(json!([{ "product": "code", "resources": "*", "actions": { "read": "allow", "write": "allow" } }])).unwrap();
+    let (narrow, _) = d.access.store.create(&roll_access::store::NewGrant { name: "her MCP client".into(), rules: code_only, ..Default::default() }, roll_auth::GrantKind::Token, "usr_ana", None, Some("usr_ana")).unwrap();
+    let new = roll_access::store::NewGrant { name: "bot @rev · btn_n".into(), rules: rules(true), ..Default::default() };
+    let (_, tn) = d.access.mint_turn(new, until, Some("usr_ana"), "bot_rev", Some("usr_ana"), Some(&narrow.id)).await.unwrap();
+    let (s, refused) = tool_call(&d, &tn, Method::POST, "/v1/redis/databases", Some(json!({ "name": "wide" })), &[("x-roll-project", &prj)]).await;
+    assert!(s == StatusCode::FORBIDDEN && refused["code"] != "approval_pending", "the token that asked allows no Redis: {refused}");
+    let (s, _) = tool_call(&d, &tn, Method::GET, &format!("/v1/workspace/projects/{prj}"), None, &[]).await;
+    assert_eq!(s, StatusCode::FORBIDDEN, "nor reading her project");
+    d.access.store.revoke(&narrow.id).unwrap();
+    let (s, ended) = tool_call(&d, &tn, Method::GET, "/v1/redis/databases", None, &[]).await;
+    assert!(s == StatusCode::FORBIDDEN && ended["error"].as_str().is_some_and(|e| e.contains("has ended")), "{ended}");
+    let new = roll_access::store::NewGrant { name: "bot @rev · btn_m".into(), rules: rules(true), ..Default::default() };
+    assert!(d.access.mint_turn(new, until, Some("usr_ana"), "bot_rev", None, Some(&narrow.id)).await.is_err(), "no turn within a token that ended");
 
     // A turn in another space (an org's) asks before it makes anything in Ana's own.
     let (_, tx) = mint_in("usr_ana", "btn_x", "org_acme").await.unwrap();
@@ -6766,5 +6783,5 @@ async fn a_bots_turn_grant_acts_within_its_person_and_ends_with_its_turn() {
     assert!(refused["error"].as_str().unwrap().starts_with("storage isn't open to members on this roll yet"), "{refused}");
     let (s, _) = tool_call(&d, &tb, Method::GET, &format!("/v1/secrets/projects/{prj}/environments/development/secrets"), None, &[]).await;
     assert_eq!(s, StatusCode::NOT_FOUND, "Ana's project isn't Bo's");
-    assert!(d.access.mint_turn(roll_access::store::NewGrant { name: "x".into(), rules: rules(true), ..Default::default() }, until, Some("usr_gone"), "bot_rev", None).await.is_err(), "nobody to act as");
+    assert!(d.access.mint_turn(roll_access::store::NewGrant { name: "x".into(), rules: rules(true), ..Default::default() }, until, Some("usr_gone"), "bot_rev", None, None).await.is_err(), "nobody to act as");
 }

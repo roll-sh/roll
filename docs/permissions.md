@@ -1638,7 +1638,12 @@ was to audit every grant.
 A roll code bot's turn reaches roll's platform with a grant of its own (docs/code/bots.md §5.14,
 `crates/roll-access/src/turns.rs`): roll code mints it as the turn starts (`Access::mint_turn`),
 its person's own (`user`), so the gate holds it within their session now as it does any person's
-token; it's a workload grant (out of the token list, the checkup and the caps, making no token,
+token, and within the grant that asked the turn (`asked_within`: a person's token or connection,
+`rlt_`/`rlo_`): that grant, read as it is on every request, decides each request too and the weaker
+wins, one that ended refuses (`Store::asked_within`), so a turn is never wider than what asked it
+(an admin's narrow token gets no operator's reach through its turn). A turn asked in person or by
+the operator has none; one asked with a roll code token (`rlc_`) gets no grant at all. It's a
+workload grant (out of the token list, the checkup and the caps, making no token,
 asking for no access, changed only narrowed by roll code: `Store::narrow_turn`), it meets the
 policy as any grant, and its secret has the MCP audience: it works through `/v1/mcp` only, never on
 the API directly. While its `untrusted` mark is live, the flow guard holds every change it asks for
@@ -1653,7 +1658,7 @@ waits, and the same person's next turn in that conversation takes those approval
 (`Store::rebind_turn`, never another person's grant's). roll code hears of grants through `turns::GrantEvents`: an approval made
 (a card in the bot's chat), decided (the card follows), a create's new resource (a receipt), a flow
 guard mark (the turn's roll code token marked the same). A refusal of a person's token on a product
-that isn't open to members names the product (`"redis isn't open to members on this roll yet … An
+that isn't open to members names the product (`"storage isn't open to members on this roll yet … An
 admin of this roll can do this for you"`, `product` in the body), so an agent can pass it on.
 
 ## Grants outside a request

@@ -1355,6 +1355,25 @@ async fn judge(mut ctx: Ctx, req: Request, next: Next, j: Judge) -> Response {
         ctx.audit(Some(row), Some(l.action), Some(l.id.clone()), "deny", None, StatusCode::NOT_FOUND);
         return (StatusCode::NOT_FOUND, axum::Json(json!({ "error": format!("the request names a {} resource you may not {} (none, as far as you can see)", l.product, l.action) }))).into_response();
     }
+    // A bot's turn's grant is never wider than the grant that asked the turn (docs/code/bots.md
+    // §5.14): that grant, as it is now, decides too, and the weaker wins; one that ended refuses.
+    if crate::turns::is_turn(&ctx.grant.created_by) && !matches!(row.target, Tgt::AnyGrant) {
+        let (a, g) = (access.clone(), ctx.grant.id.clone());
+        match blocking(move || a.store.asked_within(&g)).await {
+            Ok(None) => {}
+            Ok(Some(asked)) if !asked.live(code_sql::now_ms()) => {
+                ctx.audit(Some(row), Some(action), describe(&target), "deny", None, StatusCode::FORBIDDEN);
+                return deny(StatusCode::FORBIDDEN, "insufficient_scope", "the token that asked this bot's turn has ended: ask again with a token that works".into(), json!({}));
+            }
+            Ok(Some(asked)) => {
+                let (o, a, _) = weakest(&needs, &asked.rules, &target);
+                if rank(o) < rank(outcome) {
+                    (outcome, action) = (o, a);
+                }
+            }
+            Err(_) => return deny(StatusCode::SERVICE_UNAVAILABLE, "unavailable", "access is unavailable; try again".into(), json!({})),
+        }
+    }
     // "Ask for anything else": what the rules refuse asks a person instead. Operator-only routes
     // were refused before any rule; a move between projects stays refused.
     let asks_otherwise = outcome == Outcome::Deny && ctx.grant.ask_otherwise && catalog::placement(row, &params).is_none();

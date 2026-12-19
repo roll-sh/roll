@@ -495,6 +495,15 @@ fn may_answer(code: &Code, caller: &Caller, r: &RequestRow) -> Result<bool> {
     if caller.bot().is_some() {
         return Ok(false);
     }
+    // A platform card decides in roll-access, as its answerer, about its person's own things
+    // (docs/code/bots.md §5.14): only that person answers it. Any admin only for the operator's.
+    if r.payload["data"]["for"] == "platform" {
+        return Ok(match r.for_user.as_deref() {
+            Some(super::OPERATOR) => matches!(caller, Caller::Admin),
+            Some(u) => caller_id(caller).as_deref() == Some(u),
+            None => false,
+        });
+    }
     if matches!(caller, Caller::Admin) {
         return Ok(true);
     }

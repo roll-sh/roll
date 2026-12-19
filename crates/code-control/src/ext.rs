@@ -271,6 +271,9 @@ pub struct TurnGrant<'a> {
     /// The workspace namespace of the turn's space (its changes elsewhere ask), empty while it has
     /// no place, `None` for no limit.
     pub space: Option<&'a str>,
+    /// The grant that asked the turn (a person's `rlt_`/`rlo_` token or connection), which the
+    /// turn's grant is never wider than; `None`: asked in person or by the operator.
+    pub within: Option<&'a str>,
 }
 
 /// roll's platform for a bot's turn (docs/code/bots.md §5.14): roll-access's grants, the

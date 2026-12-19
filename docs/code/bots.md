@@ -1380,9 +1380,20 @@ Redis its work needs. Beside roll code's MCP server (`roll`), a turn gets roll's
   turn's principal when that's a person: a person's ask, and a routine's turn (its `made_by`,
   whoever runs it now or undoes a change to it; a routine a bot's turn makes is for that turn's
   person, never the operator's). It's re-checked on every request (an admin demoted is decided as
-  a member from then on). Words steer a running turn only when they record the same person
+  a member from then on). **Never wider than what asked it:** the write that makes a turn also
+  records the grant it was asked with (`bot_turn_within`, `mcp_flow::hand`): a person's token or
+  connection (`rlt_`, `rlo_`: any grant but a session), or `code` for their roll code token (`rlc_`).
+  It's copied as the person row is (an exchange's, a reply's and a carry-on's turn), to a failed
+  check's turn from its last asker's, and to a routine from what made or last edited it (its
+  maker's token, or the turn of theirs that made it). The turn's grant is minted within that grant
+  (`TurnGrant::within`, roll-access's `asked_within`: weighed on every request, so a revoked token
+  ends its turns' reach at once); `code` gets no platform; a session's or the operator's ask, none
+  of either. Words steer a running turn only when they record the same person and the same grant
   (`sessions::steer_on`, a mention's steer): in the operator's chat, its own token's turn and a
-  scoped token's stay apart.
+  scoped token's stay apart, and a narrow token's words never steer a turn asked in person. A
+  platform card is decided only by its person (`requests::may_answer`; any admin only for the
+  operator's). A failed check's turn starts with outside text (its check output may be another
+  writer's push): every change it'd make asks.
 - **A workload grant**: out of the token list, the checkup and the tokens' caps (a turn's grant
   isn't a token anyone keeps), it makes no token, exchanges none, asks for no access of its own and
   can't be changed except narrowed by roll code (`Store::narrow_turn`, only ever within what it

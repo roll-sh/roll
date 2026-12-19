@@ -4347,6 +4347,8 @@ struct Minted {
     rules: Value,
     user: Option<String>,
     attended: bool,
+    /// The grant that asked the turn, which it's minted within.
+    within: Option<String>,
 }
 
 /// rolld's side of roll's platform, faked: what roll code asked of it.
@@ -4381,11 +4383,11 @@ impl code_control::Platform for Platform {
         account.strip_prefix("usr_").map(String::from)
     }
     async fn mint(&self, g: code_control::TurnGrant<'_>) -> Result<(String, String), String> {
-        let code_control::TurnGrant { rules, user, attended, space, .. } = g;
+        let code_control::TurnGrant { rules, user, attended, space, within, .. } = g;
         self.spaces.lock().unwrap().push(space.map(String::from));
         let mut m = self.minted.lock().unwrap();
         let n = m.len() + 1;
-        m.push(Minted { grant: format!("tok_g{n}"), rules: rules.clone(), user: user.map(String::from), attended });
+        m.push(Minted { grant: format!("tok_g{n}"), rules: rules.clone(), user: user.map(String::from), attended, within: within.map(String::from) });
         self.rules.lock().unwrap().insert(format!("tok_g{n}"), rules.clone());
         Ok((format!("tok_g{n}"), format!("rlt_secret{n}")))
     }
@@ -4490,7 +4492,7 @@ async fn a_turn_reaches_rolls_platform_within_its_person() {
     assert_eq!((secret.as_str(), project.as_deref()), ("rlt_secret2", Some("prj_shop")));
     assert!(p.retired.lock().unwrap().is_empty(), "the try before's grant may be the one the provider holds");
     assert!(prompt.contains("## roll's platform") && prompt.contains("This roll runs: apps, redis, secrets, workspace.") && prompt.contains("goes in Shop (prj_shop)"), "{prompt}");
-    let Minted { grant, rules, user, attended } = p.minted.lock().unwrap()[1].clone();
+    let Minted { grant, rules, user, attended, .. } = p.minted.lock().unwrap()[1].clone();
     // An org bot's chat works in its org's space (§4.5): the grant is held there.
     assert_eq!(p.spaces.lock().unwrap()[1].as_deref(), Some("org_acme"));
     assert!(prompt.contains("You work in acme's space: changing anything outside its projects asks @ana with a card first"), "{prompt}");
@@ -4638,7 +4640,8 @@ async fn an_admins_ask_works_for_them_on_rolls_platform() {
     let p = Arc::new(Platform::default());
     p.namespaces.lock().unwrap().insert(w.acme.clone(), "org_acme".into());
     w.a.code.set_platform(p.clone());
-    let home = Home::start(&w, &w.a.serve().await).await;
+    let url = w.a.serve().await;
+    let home = Home::start(&w, &url).await;
     let (ana, bo) = (w.ids["ana"].clone(), w.ids["bo"].clone());
     // The grant a bot.start's platform server holds, as minted.
     let minted = |start: &(String, Command)| {
@@ -4664,7 +4667,7 @@ async fn an_admins_ask_works_for_them_on_rolls_platform() {
     w.a.code.platform_asked(&json!({ "id": "apr_1", "grant_id": grant, "summary": "delete redis rds_1", "product": "redis", "action": "delete", "expires_at": (code_control::db::now() + 600) * 1000 }));
     let v = w.admin_chat_until("bo", "mate", "the card", |v| v["requests"].as_array().is_some_and(|l| l.iter().any(|r| r["state"] == "open"))).await;
     let answer = format!("/v1/code/agents/acme/bots/requests/{}/answer", v["requests"].as_array().unwrap().iter().find(|r| r["state"] == "open").unwrap()["id"].as_str().unwrap());
-    assert_eq!(w.as_admin("zed", "POST", &answer, Some(json!({ "option": "approve" }))).await.0, StatusCode::FORBIDDEN, "no roll account to decide as");
+    assert_eq!(w.as_admin("zed", "POST", &answer, Some(json!({ "option": "approve" }))).await.0, StatusCode::NOT_FOUND, "not his card");
     let (s, a) = w.as_admin("bo", "POST", &answer, Some(json!({ "option": "approve" }))).await;
     assert_eq!(s, StatusCode::OK, "{a}");
     assert_eq!(p.decided.lock().unwrap().clone(), vec![("apr_1".to_string(), true, format!("usr_{bo}"))]);
@@ -4673,7 +4676,15 @@ async fn an_admins_ask_works_for_them_on_rolls_platform() {
     assert_eq!(again["id"], t1["id"], "a steer: {again}");
     let (s, own) = w.as_person("ana", "POST", &chat("mate"), Some(json!({ "message": "What did Bo ask?", "key": "a1" }))).await;
     assert!(s == StatusCode::CREATED && own["session"] != t1["session"], "her own chat: {own}");
-    assert_eq!(minted(&start_cmd(&home, "mate", 2).await).user, Some(format!("usr_{ana}")));
+    let hers = minted(&start_cmd(&home, "mate", 2).await);
+    assert_eq!(hers.user, Some(format!("usr_{ana}")));
+    // Her turn's platform card is hers alone to answer: not Bo's, admin or not.
+    w.a.code.platform_asked(&json!({ "id": "apr_2", "grant_id": hers.grant, "summary": "delete redis rds_2", "product": "redis", "action": "delete", "expires_at": (code_control::db::now() + 600) * 1000 }));
+    let v = w.chat_with_until("ana", "mate", "her card", |v| v["requests"].as_array().is_some_and(|l| l.iter().any(|r| r["state"] == "open"))).await;
+    let answer = format!("/v1/code/agents/acme/bots/requests/{}/answer", v["requests"].as_array().unwrap().iter().find(|r| r["state"] == "open").unwrap()["id"].as_str().unwrap());
+    assert_eq!(w.as_admin("bo", "POST", &answer, Some(json!({ "option": "approve" }))).await.0, StatusCode::NOT_FOUND, "an admin doesn't decide another person's platform card");
+    assert_eq!(w.as_person("ana", "POST", &answer, Some(json!({ "option": "approve" }))).await.0, StatusCode::OK);
+    assert_eq!(p.decided.lock().unwrap().last().cloned(), Some(("apr_2".to_string(), true, format!("usr_{ana}"))));
     w.chat_with_until("ana", "mate", "her turn running", |v| v["turns"].as_array().is_some_and(|l| l.iter().any(|t| t["id"] == own["id"] && t["state"] == "running"))).await;
     let (_, mine) = w.as_admin("ana", "POST", &chat("mate"), Some(json!({ "message": "Make it bigger", "key": "a2" }))).await;
     assert_eq!(mine["id"], own["id"], "signed in as an admin, still her own chat: her steer: {mine}");
@@ -4733,6 +4744,21 @@ async fn an_admins_ask_works_for_them_on_rolls_platform() {
     assert_eq!((s, op["principal"].as_str()), (StatusCode::CREATED, Some("roll")), "{op}");
     let m = minted(&start_cmd(&home, "ci", 1).await);
     assert_eq!((m.user, m.attended), (None, true), "the operator's");
+    // Its card is any admin's to answer, but one with no roll account of their own decides nothing.
+    w.a.code.platform_asked(&json!({ "id": "apr_op", "grant_id": m.grant, "summary": "delete redis rds_9", "product": "redis", "action": "delete", "expires_at": (code_control::db::now() + 600) * 1000 }));
+    let deadline = tokio::time::Instant::now() + PATIENCE;
+    let op_card = loop {
+        let v = w.a.req("GET", &chat("ci"), None, A).await.1;
+        if let Some(r) = v["requests"].as_array().and_then(|l| l.iter().find(|r| r["state"] == "open")) {
+            break r["id"].as_str().unwrap().to_string();
+        }
+        assert!(tokio::time::Instant::now() < deadline, "the operator's card: {v}");
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    };
+    let answer = format!("/v1/code/agents/acme/bots/requests/{op_card}/answer");
+    assert_eq!(w.as_admin("zed", "POST", &answer, Some(json!({ "option": "approve" }))).await.0, StatusCode::FORBIDDEN, "no roll account to decide as");
+    assert_eq!(w.a.req("POST", &answer, Some(json!({ "option": "approve" })), A).await.0, StatusCode::OK);
+    assert_eq!(p.decided.lock().unwrap().last().cloned(), Some(("apr_op".to_string(), true, "operator".to_string())));
     let ci_until = |what: &'static str, id: Value| {
         let w = &w;
         async move {
@@ -4779,7 +4805,12 @@ async fn an_admins_ask_works_for_them_on_rolls_platform() {
         let start = start_cmd(&home, "rev", n).await;
         match n {
             3 => assert_eq!(minted(&start).user, Some(format!("usr_{bo}")), "Bo's ask on the change"),
-            4 => assert_eq!((minted(&start).user, minted(&start).attended), (Some(format!("usr_{bo}")), false), "Bo's failed check"),
+            4 => {
+                let m = minted(&start);
+                assert_eq!((m.user, m.attended), (Some(format!("usr_{bo}")), false), "Bo's failed check");
+                let redis = m.rules.as_array().unwrap().iter().find(|r| r["product"] == "redis").cloned().unwrap();
+                assert_eq!(redis["actions"]["write"], "ask", "its check output may be another writer's: every change asks: {}", m.rules);
+            }
             5 => assert_eq!(minted(&start).user, None, "the operator's message"),
             _ => assert!(platform_of(&start).is_none(), "the operator's failed check, no one waiting: no grant"),
         }
@@ -4822,6 +4853,39 @@ async fn an_admins_ask_works_for_them_on_rolls_platform() {
     assert_eq!(s, StatusCode::CREATED, "{v}");
     let m = minted(&start_cmd(&home, "rev", 8).await);
     assert_eq!((m.user, m.attended), (Some(format!("usr_{ana}")), false), "her routine's turn is hers");
+    let (thread, _, token) = home.start_of("rev", 8).await;
+    w.report_as("rev", &ana_rev, &token, "Looked.").await;
+    home.finish(&thread, 3, "completed");
+
+    // A turn is never wider than what asked it: Ana asks in person, then with a token of hers
+    // (an MCP client's): its words don't steer the turn she's in; its own turn is minted within it.
+    // Bo, an admin, the same; Ana's roll code token reaches roll code alone, no platform.
+    let (s, t) = w.as_person("ana", "POST", &chat("fix"), Some(json!({ "message": "Tidy the cache", "key": "w1" }))).await;
+    assert_eq!(s, StatusCode::CREATED, "{t}");
+    assert_eq!(minted(&start_cmd(&home, "fix", 3).await).within, None, "in person");
+    w.chat_with_until("ana", "fix", "her turn running", |v| v["turns"].as_array().is_some_and(|l| l.iter().any(|x| x["id"] == t["id"] && x["state"] == "running"))).await;
+    let (s, narrow) = w.with_token("ana", "POST", &chat("fix"), json!({ "message": "And drop the old one", "key": "w2" }), None).await;
+    assert!(s.is_success() && narrow["id"] != t["id"], "a token's words don't steer a turn asked in person: {narrow}");
+    let (thread, _, token) = home.start_of("fix", 3).await;
+    w.report_as("fix", t["session"].as_str().unwrap(), &token, "Tidied.").await;
+    home.finish(&thread, 1, "completed");
+    assert_eq!(minted(&start_cmd(&home, "fix", 4).await).within.as_deref(), Some("tok_ana"), "within her token");
+    let (_, _, token) = home.start_of("fix", 4).await;
+    w.report_as("fix", t["session"].as_str().unwrap(), &token, "Dropped.").await;
+    home.finish(&thread, 2, "completed");
+    w.teammate("ops", &home).await;
+    let bo_token = roll_auth::Grant { id: "tok_bo".into(), name: "Bo's client".into(), kind: roll_auth::GrantKind::Token, scope: Default::default(), user: Some(format!("usr_{bo}").into()), ask_otherwise: false, consented: false };
+    let (s, v) = w.signed_in_with(Some(("bo", true)), None, "POST", &chat("ops"), Some(json!({ "message": "Make a Redis", "key": "w3" })), Some((bo_token, None))).await;
+    assert_eq!(s, StatusCode::CREATED, "{v}");
+    assert_eq!(minted(&start_cmd(&home, "ops", 1).await).within.as_deref(), Some("tok_bo"), "an admin's narrow token too");
+    let (ops_thread, _, token) = home.start_of("ops", 1).await;
+    w.report_as("ops", v["session"].as_str().unwrap(), &token, "No.").await;
+    home.finish(&ops_thread, 1, "completed");
+    let laptop = w.token("ana", "laptop").await;
+    let ana_home = w.helper(&url).await;
+    let (s, v) = w.a.req("POST", "/v1/code/agents/ana/bots/helper/chat", Some(json!({ "message": "Make a Redis", "key": "w4" })), Some(&laptop)).await;
+    assert_eq!(s, StatusCode::CREATED, "{v}");
+    assert!(platform_of(&start_cmd(&ana_home, "helper", 1).await).is_none(), "a roll code token reaches roll code alone");
 }
 
 
