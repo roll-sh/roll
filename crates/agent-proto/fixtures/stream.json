@@ -704,6 +704,11 @@
         "id": "arn_0a0b0c0d0e0f1011",
         "status": "succeeded",
         "at": 1762000000000
+      },
+      "flow_marks": {
+        "untrusted": "list_comments, text by someone outside",
+        "private": "get_work",
+        "why": "made or changed by a token that had read outside text (list_comments, text by someone outside) and private data (get_work): each run starts with that, until a person saves it in their signed-in session"
       }
     }
   },
