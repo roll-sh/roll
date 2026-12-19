@@ -2044,6 +2044,12 @@ export type StreamEvent =
   | { type: "bot"; bot: Record<string, unknown> }
   /** A roll bot's request opened or moved on: `InboxItem` of `bots-api.ts`, upserted by `request.id`. No cursor. */
   | { type: "bot_request"; item: Record<string, unknown> }
+  /**
+   * A roll bot's routine was made, changed, ran, skipped or waits: the whole `ScheduledAsk` of
+   * `bots-api.ts`, upserted by `id` (`{id, bot, deleted: true}` once removed). No cursor; the newest
+   * `updated_at` wins.
+   */
+  | { type: "bot_routine"; routine: Record<string, unknown> }
   /** The signed-in person's own profile changed (bots.md §7.9): the whole `Profile` of `bots-api.ts`, only on their own owner's stream. No cursor. */
   | { type: "profile"; profile: Record<string, unknown> };
 
@@ -3201,6 +3207,7 @@ export const streamEventD: Decoder<StreamEvent> = tagged("type", {
   bot_session: obj<{ session: Record<string, unknown> }>({ session: jsonObjectD }),
   bot: obj<{ bot: Record<string, unknown> }>({ bot: jsonObjectD }),
   bot_request: obj<{ item: Record<string, unknown> }>({ item: jsonObjectD }),
+  bot_routine: obj<{ routine: Record<string, unknown> }>({ routine: jsonObjectD }),
   profile: obj<{ profile: Record<string, unknown> }>({ profile: jsonObjectD }),
 } satisfies Record<StreamEvent["type"], Decoder<object>>);
 

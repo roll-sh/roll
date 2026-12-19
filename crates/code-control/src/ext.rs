@@ -316,6 +316,16 @@ pub trait Platform: Send + Sync {
     fn decide(&self, id: &str, approve: bool, by: &str) -> Result<serde_json::Value, (u16, String, String)>;
     /// An approval as it is now.
     fn approval(&self, id: &str) -> Option<serde_json::Value>;
+    /// The approvals roll-access holds pending for a grant (docs/code/bots.md §5.12): a turn's
+    /// end gives each its card, whatever roll code was told.
+    fn pending(&self, _grant: &str) -> Vec<serde_json::Value> {
+        Vec::new()
+    }
+    /// A routine's standing approvals on a turn's grant (roll-access's `flow::Standing`, JSON):
+    /// its person's yes to the service's own deploy, never a rule (docs/code/bots.md §5.12).
+    fn set_standing(&self, _grant: &str, _standing: &serde_json::Value) -> Result<(), String> {
+        Ok(())
+    }
     /// The workspace project a turn's new resources go in when the bot names none (the
     /// `X-Roll-Project` of its platform MCP server): its repo's project (`repo`: id and full name),
     /// for `person` (`usr_…`). `None`: none.
@@ -422,6 +432,21 @@ pub struct PushScan {
     pub principal: String,
     pub pusher: Option<String>,
     pub r#ref: String,
+}
+
+/// roll apps and roll-access as a bot's routine reads them (docs/code/bots.md §5.12, "Unattended to
+/// the end"), always as the routine's maker, now. Without one plugged in ([`crate::Code::set_apps_reach`]),
+/// roll asks through rolld's gate as that person ([`crate::Code::as_person`]); tests plug in a fake.
+#[async_trait]
+pub trait AppsReach: Send + Sync {
+    /// `GET /v1/apps/services/{service}/environments/{env}` as `person` (`own_…`): the
+    /// `Environment`, or why they can't read it.
+    async fn environment(&self, person: &str, service: &str, env: &str) -> std::result::Result<serde_json::Value, String>;
+    /// `GET /v1/apps/services/{service}` as `person`: the `Service`, or why they can't read it.
+    async fn service(&self, person: &str, service: &str) -> std::result::Result<serde_json::Value, String>;
+    /// How roll-access decides `rules` for a request of `person`'s (`POST /v1/access/check` with
+    /// those rules, held within their session): `allow`, `ask` or `deny`.
+    async fn check(&self, person: &str, rules: &serde_json::Value, method: &str, path: &str) -> std::result::Result<String, String>;
 }
 
 /// roll previews' way in for a check that runs on its change's preview (`preview = true` in

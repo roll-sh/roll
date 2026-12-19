@@ -2051,13 +2051,11 @@ Working order (2026-12-17: what touches security first, then 2026-12-07's order;
     remote `terms` aggregation on a field that is text locally is a 400 on both (in process
     over a fake link; to confirm on real links); and a reader without remote privileges gets
     a 200 with the remote skipped there, never a 403;
-  - over a loopback remote (the cluster naming itself) `_field_caps`, `_resolve` and EQL are
-    a 400, and ES|QL and SQL `Unknown index`, where Elasticsearch answers under the reader's
-    roles. They print index names (`loop:items`) or name indices in their own grammar, so
-    neither way the others read a loopback fits them as it is. `_count`, a scroll, `_pit`,
-    `_terms_enum`, `_mvt` and `_graph/explore` read one now (compatibility.md), and a reader
-    with no privilege there is a 403, as on the local name, where Elasticsearch answers 200
-    with the remote skipped;
+  - over a loopback remote (the cluster naming itself) a reader with no privilege on the
+    index is refused as on the local name (a 403, or `Unknown index` from SQL and ES|QL),
+    where Elasticsearch answers 200 with the remote skipped; and `_resolve/cluster` over a
+    loopback wasn't compared with 9.5.5. Everything else that reads one answers as 9.5.5
+    does (compatibility.md);
   - `_terms_enum` narrows no wildcard: a reader of one index asking `it*` is a 403 naming
     the others, on the local name and through a loopback alike, where 9.5.5 narrows the
     wildcard to what the reader may enumerate, as it does for a search (200 over the one
