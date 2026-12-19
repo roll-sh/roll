@@ -3792,10 +3792,13 @@ async fn a_loopback_remote_reads_exactly_as_the_local_request() {
         ("GET", "_mvt/loc/0/0/0", ""),
         ("POST", "_count", r#"{"query":{"match_all":{}}}"#),
     ] {
-        for who in [Sender::Auth(Some(basic("full"))), Sender::Auth(None)] {
+        // (A superuser's is the request it always was: nothing bounds it, here or there.)
+        for (reader, who) in [("a reader", Sender::Auth(Some(basic("full")))), ("a role query", Sender::Auth(Some(basic("dls"))))] {
             let (s, text) = send(&c, m, &format!("/loop:items,far:items/{path}"), body, &who).await;
-            assert!(s >= 400 && !text.contains("t1"), "a loopback and a link, {path}: {s} {text}");
+            assert!(s >= 400 && !text.contains("t1"), "a loopback and a link, {reader}, {path}: {s} {text}");
         }
+        let (s, text) = send(&c, m, &format!("/loop:items,far:items/{path}"), body, &Sender::Auth(None)).await;
+        assert!(s < 500, "a loopback and a link, a superuser, {path}: {s} {text}");
         if path != "_count" {
             let mut req = if body.is_empty() { EsRequest::new(m, &format!("/loop:items/{path}")) } else { EsRequest::json(m, &format!("/loop:items/{path}"), body.to_string()) };
             req.headers.push(("Authorization".into(), link_key.clone()));
