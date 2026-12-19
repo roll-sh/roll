@@ -33927,6 +33927,43 @@ Handed in as `cand/a360-39`. `exec/dml.rs` (`quad_insert_check`), `exec/mod.rs` 
   (origin's code too) doesn't. And a transaction of many single-row INSERTs still counts once each: the transaction
   scan's buffer read would have to stop at what it's asked for.
 
+
+## regress's alter_table.sql and indexing.sql: the catalog's statistics shared by its copies (agent 360)
+
+Handed in as `cand/a360-41`. In the gate, alter_table.sql took 22.5 s on the engine against the reference's 2.6 s, and
+indexing.sql 11.9 s against 1.4 s. Each run alone on a fresh database was about 6 s and 2 s of wall time
+(alter_table's 1,677 statements: 3.3 s of statement time). So the cost grew with what the schedule's earlier files left
+in the catalog, not with these files' own work: run in order through indexing, alter_table's statements took 14.3 s
+and indexing's 615 took 9.1 s (verify build, `\timing`).
+- A profile of alter_table in that state (perf, cpu-clock): `_mi_page_malloc` 19% self, `Vec<String>::clone` 30%
+  inclusive, `StatSlot`'s clone and drop. `Catalog::colstats` (pg_statistic: every analyzed relation's histograms and
+  most-common values, as text) was a plain `BTreeMap<u32, Vec<ColStats>>`. Every DDL statement's copy of the catalog
+  deep-copied it, and its commit compared it whole twice: `sysdelta`'s `a.colstats == b.colstats`, and `persist`'s
+  `by_value` diff.
+- Now `colstats` is a `pmap::PMap<Arc<Vec<ColStats>>>`, as `relstats` and `comments` are: a copy shares it, a change
+  copies one chunk of `Arc`s (`Arc::make_mut` where a relation's rows change: ANALYZE's `store`, stats import, a dropped
+  or retyped column, `prune_colstats`), and both comparisons skip the chunks the two catalogs share (`same_values`;
+  persist's `by_ptr`). The stored form is the same (a map; an `Arc` serializes as its value). Plan dependencies hold
+  the rows' `Arc` (`plandeps::Rel::cols`).
+- In order through indexing (verify build): alter_table 17.5 -> 10.7 s wall (statements 14.3 -> 6.9 s), indexing
+  10.6 -> 4.1 s (9.1 -> 2.4 s). The 201 files before them that both runs timed took 216.5 -> 163.5 s; privileges
+  10.5 -> 4.8, foreign_key 8.7 -> 3.3, publication 7.6 -> 3.4, plpgsql 7.5 -> 3.6, partition_join 8.0 -> 2.9.
+- Pair (dist builds, base af490272f6 from the dist cache, new = it + this change; regress's schedule from test_setup
+  through indexing, serially, a fresh data directory each run, the engine on lane c's server CPUs, B/N/N/B, tools/lane.sh):
+  B 195.7 / N 149.6 / N 158.4 / B 235.1 s for the whole run; alter_table 13.3 / 8.9 / 7.9 / 17.7 s; indexing
+  8.6 / 3.7 / 3.2 / 10.1 s. Foreign load on the lane was 5.4 cores (over the gates' 1.0: the B arms differ by 20%); the
+  effect is past that spread in every run.
+- Tests: catalog_storage's restart test now re-analyzes a table (a NULL makes its stanullfrac change) and checks the
+  statistics after the restart, so a changed entry is stored (`by_ptr`). The golden suite unchanged. Mutant m65-1 (the
+  stored comparison says equal: the new statistics aren't written) fails it. m65-2 (`sysdelta::globals_same` ignores
+  `colstats`) survives it and the test as it was: pg_statistic is generated from `colstats` directly, and an ANALYZE
+  changes `relstats` too, which regenerates the spliced catalogs anyway. That comparison was there before (as `==`,
+  now `same_values`); nothing pins it.
+- Left: alter_table's statements still take 6.9 s in that state against 3.3 s alone. Its profile is flat now: malloc
+  7%, `static_rows::oid_at` 3%, iterating `schemas` (a `BTreeMap` walked per lookup) 2%, `select_candidate` 1.7%.
+  `CREATE TEMP TABLE filenode_mapping AS ... pg_filenode_relation(...)` over all of pg_class is 0.7 s of it (0.05 s
+  alone). Other deep-copied catalog fields (`schemas`, `roles`, `acls`, `class_comments`) are small in regress.
+
 ## A STABLE function's call runs for every row (agent 360)
 
 Handed in as `cand/a360-37b` (and `cand/a360-40`, below). `exec/mod.rs` (`ExecCtx::subquery_rows_here`), seven lines; `exec/scan.rs` (below). Only user PL/pgSQL STABLE calls
