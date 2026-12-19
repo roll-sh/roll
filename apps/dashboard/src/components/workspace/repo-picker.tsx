@@ -87,7 +87,7 @@ export function RepoPicker({
   const [q, setQ] = useState("");
   const { repos, error } = useRollRepos();
   const { hub, reload } = useGithub(owner, q);
-  const trip = useGithubTrip(owner, returnTo, onLeave);
+  const trip = useGithubTrip(owner, returnTo, onLeave, hub);
   // Connecting a repository from another host, in the list's own box.
   const [hosts, setHosts] = useState(false);
   const input = useRef<HTMLInputElement>(null);
@@ -135,10 +135,16 @@ export function RepoPicker({
                   ? hub.login && hub.installations === 0
                     ? `Connected as ${hub.login}: install roll's App on the repositories it should reach`
                     : `Connected${hub.login ? ` as ${hub.login}` : ""}: its repositories are in the list`
+                  : hub.at === "disconnected" && hub.bind
+                    ? hub.canManage === false
+                      ? `Only ${owner}'s admins connect its GitHub: ask one of them`
+                      : "Install roll's GitHub App once: everyone here imports from it"
                   : hub.at === "disconnected"
                     ? owner
                       ? "Continue with GitHub: pick from the repositories you can push to"
                       : "Start a repository on roll first: it gives you a name here"
+                    : hub.at === "pick"
+                      ? "Pick which GitHub account is this owner's"
                     : hub.at === "failed"
                       ? "GitHub didn't answer: try again"
                       : hub.at === "loading"
@@ -147,9 +153,9 @@ export function RepoPicker({
                           ? "Nothing on GitHub for you to list here"
                           : "Not set up on this roll yet: its operator adds roll's GitHub App"
               }
-              disabled={hub.at === "loading" || hub.at === "none" || trip.leaving || (hub.at === "disconnected" && !owner)}
+              disabled={hub.at === "loading" || hub.at === "none" || trip.leaving || (hub.at === "disconnected" && (!owner || hub.canManage === false))}
               done={false}
-              onClick={() => (hub.at === "listed" && !(hub.login && hub.installations === 0) ? setHosts(false) : githubStep())}
+              onClick={() => ((hub.at === "listed" && !(hub.login && hub.installations === 0)) || hub.at === "pick" ? setHosts(false) : githubStep())}
             />
             {trip.problem && <p className="px-2 py-2 text-[11.5px] text-danger">{trip.problem}</p>}
           </>

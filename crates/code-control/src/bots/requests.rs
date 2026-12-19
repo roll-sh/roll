@@ -562,7 +562,7 @@ async fn answer(State(code): State<Arc<Code>>, caller: Caller, via: Via, Path((o
             _ => return Err(Error::Coded(400, "bad_option", "Choose the sandbox action or decline it.".into())),
         }
     }
-    // A card about a person's GitHub sign-in is theirs alone to answer (§4.6).
+    // A bot's GitHub import card is its person's alone to answer (§4.6).
     super::github::check_answer(&code, &caller, &r, option.as_deref(), text.as_deref())?;
     if text.as_ref().is_some_and(|t| t.len() > 16 << 10) {
         return Err(Error::Coded(413, "too_large", "An answer is at most 16 KiB.".into()));
@@ -688,9 +688,9 @@ async fn answer(State(code): State<Arc<Code>>, caller: Caller, via: Via, Path((o
             // A placement card (§4.6) is applied after this write; one for a GitHub import (§4.6)
             // that the person declined is the bot's next turn now.
             ("approval", "place") if super::github::import_data(&cur.payload["data"]).is_none() => {}
-            // Using the person's GitHub sign-in (§4.6): a declined import, or a connect card's
-            // answer, is the bot's next turn now; an approved import's comes once it's done.
-            ("approval", "github_import" | "place") | ("github", _) => kept.extend(super::github::answered_on(&code, c, &mut promised, &cur, repo.as_ref(), option.as_deref(), text.as_deref())?),
+            // A GitHub import (§4.6): a declined one is the bot's next turn now; an approved
+            // one's comes once it's done.
+            ("approval", "github_import" | "place") => kept.extend(super::github::answered_on(&code, c, &mut promised, &cur, repo.as_ref(), option.as_deref(), text.as_deref())?),
             // A question, or a bot that's stuck: the answer's words are the session's next turn.
             _ => {
                 let words = text.clone().or(option.clone()).unwrap_or_default();

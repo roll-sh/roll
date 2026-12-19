@@ -2,8 +2,9 @@
 //! access"): every registration that reads it later as its maker, where that maker is a person or a
 //! token of theirs. Syncs, workload identities whose rule reveals there or that log a gateway in
 //! (with who may log in as each), keys bound to hosts, folders shared with other projects, the
-//! project's gateways, its backup schedule, and the values and folders of the project's other
-//! environments that reference or import it (`crate::gated_links`). Each is listed with the lasting approval it was
+//! project's gateways, its backup schedule, the values and folders of the project's other
+//! environments that reference or import it, and the trusted ephemeral environments on it
+//! (`crate::gated_links`). Each is listed with the lasting approval it was
 //! made under, or none: made before approved reveals were turned on there, or while they were off. Turning the protection on
 //! revokes nothing (but pauses a person's backup schedule), so this list is what its approvers
 //! review. They act on a row through that registration's own route (pause a sync, disable an
@@ -100,7 +101,8 @@ pub struct LastingAccess {
     /// takes `lasting.paths[0]` and `lasting.name`); `<project>:<folder>` (export: the project
     /// it's shared with is `lasting.to`); roll previews' rule (preview: `lasting.name` too); a
     /// link's `lnk_…` (value-reference: the key `lasting.name` in the folder `lasting.to`,
-    /// `<environment>:<folder>`, references it; import: that folder imports it).
+    /// `<environment>:<folder>`, references it; import: that folder imports it; base: the trusted
+    /// ephemeral environment `lasting.name` is on it).
     pub id: String,
     /// What it is, as a lasting request names it: its kind, name, folders and keys, and where the
     /// values go (a sync's target by host, the hosts, the project) or what it may do.
@@ -109,7 +111,7 @@ pub struct LastingAccess {
     pub what: String,
     /// Who made it: `usr_…` or a token of theirs (`token:<id>`).
     pub maker: String,
-    /// The person it reads as (`usr_…`); empty for a reference or an import a person didn't
+    /// The person it reads as (`usr_…`); empty for a reference, an import or a base a person didn't
     /// write (the operator, a token with no person, an import set where nobody had to decide it).
     pub person: String,
     pub made_at: i64,
@@ -205,7 +207,7 @@ impl Secrets {
             }
             // A link from another environment is read by everyone who reads it, whoever wrote it:
             // listed whatever its maker (`person` empty when it isn't a person's).
-            let link = [crate::gated_links::VALUE_REFERENCE, crate::gated_links::IMPORT].contains(&f.lasting.registration.as_str());
+            let link = [crate::gated_links::VALUE_REFERENCE, crate::gated_links::IMPORT, crate::gated_links::BASE].contains(&f.lasting.registration.as_str());
             let Some(person) = makers[&f.by].clone().or_else(|| link.then(String::new)) else { continue };
             let approval = f.approval.clone().or_else(|| approvals.get(&(f.lasting.registration.clone(), f.id.clone())).cloned());
             out.push(LastingAccess { what: f.lasting.what(), id: f.id, lasting: f.lasting, maker: f.by, person, made_at: f.made_at, approval, active: f.active, problem: f.problem });
@@ -403,7 +405,7 @@ impl Secrets {
     /// saved exactly that rule here since (rules from before it was asked, or dropped), or whoever
     /// saved it may no longer reveal there. Its trusted previews then resolve as untrusted. Asked
     /// by previews at every start and converge, never cached (and by roll secrets at every read of
-    /// a preview's environment, [`Secrets::preview_env_unheld`]). Names only.
+    /// a preview's environment, [`Secrets::ephemeral_unheld`]). Names only.
     pub fn preview_reads_unheld(&self, project: &str, reads: &[PreviewRead]) -> Result<Vec<String>> {
         Ok(self.unheld(project, reads)?.into_iter().flatten().collect())
     }
@@ -432,55 +434,69 @@ impl Secrets {
     }
 }
 
-/// The label roll previews puts on each environment it ensures (`labels.preview`).
-const PREVIEW_LABEL: &str = "preview";
-
 impl Secrets {
-    /// Whether `env`, a trusted ephemeral environment of roll previews (its `preview` label), reads
-    /// an environment that asks for approved reveals by something no rule holds now: its base, or a
-    /// reference of its own keys (the rules' `roll://`, as previews writes them), with no record
-    /// here for that folder and key, or one whose maker may no longer reveal there. It then reads
-    /// as an untrusted one ([`Secrets::caller_for`]) at once, whatever previews last decided: a
-    /// preview roll apps wakes from its kept template is never re-ensured, so this is asked at every
-    /// read, never cached. Any other environment: false.
-    pub(crate) fn preview_env_unheld(&self, env: &envs::EnvRow) -> Result<bool> {
-        if env.kind != envs::Kind::Ephemeral || !env.trusted || !env.labels.contains_key(PREVIEW_LABEL) {
+    /// Whether `env`, a trusted ephemeral environment, reads an environment that asks for approved
+    /// reveals by something nothing holds now. Its base is held by its `base` record
+    /// (`crate::gated_links`, made with it under a lasting approval) or, for roll previews' own (its
+    /// `preview` label), by a rule's record here ([`PreviewRead`]) whose saver may still reveal
+    /// there. A reference in its own values is held by its recorded link, or by a rule's record. In
+    /// roll previews' own, a link previews wrote (the rules' `roll://`) counts only through its
+    /// rule: turning a rule off drops the preview at once. One that isn't held reads as an untrusted
+    /// one ([`Secrets::caller_for`]): a preview roll apps wakes from its kept template is never
+    /// ensured again, so this is asked at every read, never cached. Any other environment: false.
+    pub(crate) fn ephemeral_unheld(&self, env: &envs::EnvRow) -> Result<bool> {
+        if env.kind != envs::Kind::Ephemeral || !env.trusted {
             return Ok(false);
         }
+        let previews = env.labels.contains_key(envs::PREVIEW_LABEL);
         let project = env.project_id.as_str();
         let dek = self.project(project)?;
-        // What it reads where reveals wait on approval (slug, id, folder, key), and what's kept.
+        // What only a rule can hold (slug, id, folder, key), or `None`: something nothing holds.
         type Read = (String, String, String, Option<String>);
-        let (reads, kept) = self.db.read(|c| {
+        let reads: Option<Vec<Read>> = self.db.read(|c| {
             let gated: Vec<(String, String)> = c.query(
                 "SELECT slug, id FROM environments WHERE project_id = ? AND forgotten_at IS NULL AND protected = 1 AND COALESCE(reveal_approval, 0) = 1",
                 [project],
                 |r| Ok((r.get(0)?, r.get(1)?)),
             )?;
             if gated.is_empty() {
-                return Ok::<_, Error>((Vec::new(), Vec::new()));
+                return Ok::<_, Error>(Some(Vec::new()));
             }
+            let mut reads: Vec<Read> = Vec::new();
             let base = gated.iter().find(|(_, id)| env.base_id.as_ref() == Some(id));
-            let mut reads: Vec<Read> = base.map(|(slug, id)| (slug.clone(), id.clone(), "/".to_string(), None)).into_iter().collect();
+            if let Some((slug, id)) = base {
+                let record = crate::gated_links::Link { from_env: env.id.clone(), from_path: String::new(), from_key: String::new(), to_env: id.clone(), to_path: "/".into(), to_key: String::new() };
+                if !crate::gated_links::recorded(c, &record)? {
+                    if !previews {
+                        return Ok(None);
+                    }
+                    reads.push((slug.clone(), id.clone(), "/".to_string(), None));
+                }
+            }
             for row in crate::read::own_references(c, &env.id)? {
                 for display in row.references(&dek, project) {
                     let Some(r) = crate::refs::refs(&format!("${{{display}}}")).into_iter().next() else { continue };
                     let Some(target) = r.env.as_deref() else { continue };
-                    // The base's rule covers every key of it.
+                    // Its base, held, covers every key of it.
                     if base.is_some_and(|(slug, _)| slug == target) {
                         continue;
                     }
-                    if let Some((slug, id)) = gated.iter().find(|(slug, _)| slug == target) {
-                        reads.push((slug.clone(), id.clone(), r.path.clone(), Some(r.key.clone())));
+                    let Some((slug, id)) = gated.iter().find(|(slug, _)| slug == target) else { continue };
+                    let link = crate::gated_links::Link { from_env: env.id.clone(), from_path: row.path.clone(), from_key: row.key.clone(), to_env: id.clone(), to_path: r.path.clone(), to_key: r.key.clone() };
+                    match crate::gated_links::made_by(c, &link)? {
+                        Some(by) if !(previews && crate::envs::by_roll_previews(&by)) => {}
+                        _ if previews => reads.push((slug.clone(), id.clone(), r.path.clone(), Some(r.key.clone()))),
+                        _ => return Ok(None),
                     }
                 }
             }
-            if reads.is_empty() {
-                return Ok((reads, Vec::new()));
-            }
-            let kept: Vec<(String, String, String)> = c.query("SELECT env_id, lasting, made_by FROM preview_reads WHERE project_id = ?", [project], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?;
-            Ok((reads, kept))
+            Ok(Some(reads))
         })?;
+        let Some(reads) = reads else { return Ok(true) };
+        if reads.is_empty() {
+            return Ok(false);
+        }
+        let kept: Vec<(String, String, String)> = self.db.read(|c| c.query("SELECT env_id, lasting, made_by FROM preview_reads WHERE project_id = ?", [project], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?))))?;
         for (slug, id, path, key) in &reads {
             let keys = key.clone().map(|k| vec![k]);
             let held = kept.iter().filter(|(env, ..)| env == id).find_map(|(_, lasting, by)| {

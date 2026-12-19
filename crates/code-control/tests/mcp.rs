@@ -1463,17 +1463,15 @@ async fn bot_tools_map_onto_their_routes() {
     assert_eq!((chat["id"].clone(), chat["turns"][0]["id"].clone()), (said["session"].clone(), said["id"].clone()), "{chat}");
     let refused = person.tool_err("report", json!({ "owner": "ada", "bot": "rev", "session": chat["id"], "status": "done", "summary": "x" })).await;
     assert!(refused.contains("Only a bot's turn reports"), "{refused}");
-    // A bot's turn uses its person's GitHub sign-in (docs/code/bots.md §4.6): a person's token is
-    // refused, and the bot's turn reaches the routes (a 404 here: no GitHub App).
-    let refused = person.tool_err("list_github_repos", json!({ "owner": "ada", "bot": "rev" })).await;
-    assert!(refused.contains("These are a bot's"), "{refused}");
+    // A bot's turn uses its owner's GitHub connection (docs/code/bots.md §4.6): the bot's turn
+    // reaches the routes (a 404 here: no GitHub App).
     let turn_token = a.code.mint_turn_token(said["id"].as_str().unwrap(), i64::MAX).unwrap();
     let mut rev = Client::new(&a, Some(turn_token.as_str()));
     rev.initialize("2025-11-25").await;
     let listed = rev.tool_err("list_github_repos", json!({ "owner": "ada", "bot": "rev", "query": "octo/hello" })).await;
-    assert!(listed.contains("not found: GitHub authorization"), "{listed}");
+    assert!(listed.contains("not found: GitHub"), "{listed}");
     let asked = rev.tool_err("import_github_repo", json!({ "owner": "ada", "bot": "rev", "repo": "octo/hello", "installation_id": 7 })).await;
-    assert!(asked.contains("not found: GitHub authorization"), "{asked}");
+    assert!(asked.contains("not found: GitHub"), "{asked}");
     let kept = person.tool("remember", json!({ "owner": "ada", "bot": "rev", "text": "ada likes small commits", "repo": "ada/app" })).await;
     assert_eq!((kept["repo"].as_str(), kept["private"].as_bool(), kept["source"]["kind"].as_str()), (Some("ada/app"), Some(true), Some("person")), "{kept}");
     // bot_session marked the token untrusted and private, so making a bot (public unless it says
@@ -2312,7 +2310,7 @@ fn every_tool_says_whether_it_holds_an_outsiders_words() {
         ("make_routine", "the routine as made"),
         ("change_routine", "the routine as changed"),
         ("remove_routine", "nothing"),
-        ("list_github_repos", "names GitHub gives the person's own repositories (owner/name, branches: no free text), or roll's card"),
+        ("list_github_repos", "names GitHub gives the owner's connected repositories (owner/name, branches: no free text), or a status"),
         ("import_github_repo", "a status and the person's card, as roll words it"),
         ("find_symbol", "names, paths and line numbers from the default branch's index, where code from outside is only what a writer landed"),
         ("file_owners", "CODEOWNERS at the default branch's head, which only a writer's landing changes"),
