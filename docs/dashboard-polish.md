@@ -3135,6 +3135,16 @@ The twenty-second review (of #2723-#2724, and a pass over repo browsing) found, 
   `none`, `*`). MCP: `list_milestones`, `create_milestone`, `update_milestone`, and `milestone` on
   `update_work`, `update_change`, `list_work` and `list_changes`. The dashboard is next.
 
+## Milestones in the dashboard (#TAG)
+
+- A repo's Milestones page (`/{owner}/{repo}/milestones`, linked from the issues list): open and
+  closed tabs, each milestone's due date (past due in red), description and progress (finished
+  over all of its issues and pull requests); its writers make one (`/milestones/new`), edit, close,
+  reopen and delete it. A milestone's own page shows its issues and pull requests, open ones first.
+  An issue's and a pull request's sidebar has a Milestone part (a picker of the open ones, "No
+  milestone", "Manage milestones"; the `Dropdown` closes on a pick); the timeline says
+  `added this to the v1 milestone`; both lists' search takes `milestone:3`, `no:milestone`.
+
 ## Next
 
 Ranked by what a person notices first. The top item is in progress.
@@ -3144,8 +3154,8 @@ Ranked by what a person notices first. The top item is in progress.
    - Issue list: sort (newest, recently updated); the filters are done.
    - A merge method per repo (which methods a repo allows, and its default); a merge commit (the
      lander fast-forwards merges only).
-   - Milestones in the dashboard (the API is #3031: a Milestones page, the sidebar part on issues and
-     pull requests, the lists' `milestone:` filter); labels with colours from a repo catalogue (colours a person picks aren't among
+   - Milestones: a milestone by its title in search (`milestone:"v1"`), a milestone column in the
+     lists, `milestone` webhook events; labels with colours from a repo catalogue (colours a person picks aren't among
      AGENTS.md's colour exceptions: the user's call first).
    - Per-repo collaborators.
    - Resolve conflicts in the browser; a pull request's commits one by one; saved replies.
