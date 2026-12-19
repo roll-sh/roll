@@ -368,6 +368,29 @@ FileDiff = {path, old_path: string | null /* a renamed file's old name */, chang
             additions, deletions, patch: string | null /* unified diff */}
 ```
 
+## Milestones
+
+Paths under `/v1/code/repos/{owner}/{repo}`. A milestone (GitHub's) is a repo's named goal, with an
+optional due date, that issues and pull requests are put in (`PATCH /work/{id}` and
+`PATCH /changes/{id}` `milestone`: its number). Anyone who reads the repo reads them; its writers make,
+change, close and delete them. Numbers count up in the repo and aren't given again. MCP:
+`list_milestones`, `create_milestone`, `update_milestone`.
+
+```
+Milestone {number, title, description, due_on: "YYYY-MM-DD" | null, state: "open" | "closed",
+           open_issues, closed_issues /* done or closed */, open_changes, closed_changes /* landed or closed */,
+           created_at, updated_at, closed_at: number | null /* unix seconds */}
+GET    /milestones?state= → Milestone[]    open (the default): soonest due first, undated last; closed: the latest
+       closed first; all: open, then closed; 400 for another state
+POST   /milestones {title, description?, due_on?} → 201 Milestone    open, numbered next; a title 1-255 characters, one
+       per repo in any case (409 `milestone_exists`); a description at most 10,000 characters; due_on a real day (400
+       otherwise; a time after it is dropped); 422 `too_many_milestones` past 500 a repo
+GET    /milestones/{number} → Milestone
+PATCH  /milestones/{number} {title?, description?, due_on?: string | null, state?: "open" | "closed"} → Milestone
+       read and written in one write; closing dates it (`closed_at`), reopening clears that
+DELETE /milestones/{number} → 204    its issues and pull requests are in none after
+```
+
 ## Releases
 
 Paths under `/v1/code/repos/{owner}/{repo}`. A release (GitHub's) is a tag with a title and notes;
@@ -582,7 +605,7 @@ EntryState = "waiting" | "testing" | "bisecting" | "landing" | "ejected" | "land
 A change in the queue has state "queued". Ejected for a conflict: state "conflict" (with `conflict`);
 for failing checks or a blocker: back to "open", with `queue.state` "ejected" and `queue.error`.
 
-GET  /v1/code/repos/{owner}/{repo}/changes?state=&before=&q=&author=&label=&review_requested=&draft=&assignee=&limit= → Change[]    newest first; state: one or several, comma-separated (`open,queued,conflict`: what's in flight); before: numbered below it (the next page after one ending there); q: the title holds each of its words, any case (at most 200 bytes, the first 10 words); author: by them, any case (roll's author, the account on its host, or the person who opened it); label: with it, any case; review_requested: waiting on that person's review at its head (unfinished request); `@me` in author or review_requested is the caller (a bot's token: its bot; 400 for one that's neither); draft: true only drafts, false none; assignee: assigned to that person (`@me`: the caller; `none`: to nobody); author, label, review_requested and assignee at most 100 bytes; limit 1–200 (200); 400 for another state or limit
+GET  /v1/code/repos/{owner}/{repo}/changes?state=&before=&q=&author=&label=&review_requested=&draft=&assignee=&milestone=&limit= → Change[]    newest first; milestone: in that one (its number; `none`: in none; `*`: in any); state: one or several, comma-separated (`open,queued,conflict`: what's in flight); before: numbered below it (the next page after one ending there); q: the title holds each of its words, any case (at most 200 bytes, the first 10 words); author: by them, any case (roll's author, the account on its host, or the person who opened it); label: with it, any case; review_requested: waiting on that person's review at its head (unfinished request); `@me` in author or review_requested is the caller (a bot's token: its bot; 400 for one that's neither); draft: true only drafts, false none; assignee: assigned to that person (`@me`: the caller; `none`: to nobody); author, label, review_requested and assignee at most 100 bytes; limit 1–200 (200); 400 for another state or limit
 POST /v1/code/repos/{owner}/{repo}/changes {title, body?, changeset | (base + message + files), work_item?, author?, draft?} → Change
 GET  /v1/code/repos/{owner}/{repo}/changes/{number} → Change
 GET  /v1/code/changes/{id} → Change (404 when missing)
@@ -598,10 +621,12 @@ ChangeEvent = {seq, kind /* labeled | unlabeled | renamed | draft | ready | queu
 ChangeRevision = {revision /* from 1 */, base, head /* changeset ids: base the change built on, head its tip */, created_at,
                   summary /* the first line of head's message; "" when it can't be read */, outside /* a fork's pull request: MCP's lockdown withholds summary */,
                   by?: {name, agent} /* who pushed it: a person by their roll code name, `agent` when their agent did; absent on the first revision, the server's own and older ones */}
-PATCH /v1/code/changes/{id} {title?, body?, draft?, labels?: string[] /* at most 20, 50 characters each */, work_item?, assignee?: string | null} → Change    marking a queued change draft dequeues it; work_item (wi_…, of the change's repo) links it as if it had been opened with it: 409 if it does another item or is landed/closed
+PATCH /v1/code/changes/{id} {title?, body?, draft?, labels?: string[] /* at most 20, 50 characters each */, work_item?, assignee?: string | null, milestone?: number | null} → Change    marking a queued change draft dequeues it; work_item (wi_…, of the change's repo) links it as if it had been opened with it: 409 if it does another item or is landed/closed
       assignee (GitHub's): a person's name, someone who reads the repo (400 otherwise), or null for nobody; `Change.assignee`
       {kind: "person", id, name, display_name}; someone else's assignment writes theirs an `assigned` inbox row, and the
       timeline gets `assigned` {to} / `unassigned` {from}; 403 `cannot_summon` for a bot's token
+      milestone: one of the repo's milestones (its number, open or closed; 400 for none), or null; `Change.milestone`
+      {number, title}; the timeline gets `demilestoned` / `milestoned` {milestone: its title}
 POST /v1/code/changes/{id}/approve-run → Change                       writers; recorded in the audit log (`approve_run`, detail {change, head, via}); 409 when the change moved to another head meanwhile. From a host: GitHub's `roll/approve` check run's Approve and run, and `@roll preview approve` (docs/previews.md, "Forks")
 POST /v1/code/changes/{id}/revise {changeset | (base + message + files)} → Change
 POST /v1/code/changes/{id}/land {bypass?, lane?, method?: "rebase" | "squash"} → same bodies as /land (409 if landed or closed; 422 with the `base_branch` blocker for a change into another branch than the default one, `bypass` or not: its host merges it)
@@ -1032,10 +1057,13 @@ GET|PUT|DELETE /v1/code/changes/{id}/viewed → {[path]: print} | 204    a perso
       DELETE ?path=; theirs alone, at most 5,000 a pull request (400 past it); a token with no person reads {} and gets 403 on a write
 POST  /v1/code/repos/{owner}/{repo}/attachments?name= <the picture's bytes> → 201 {id /* att_… */, name, content_type, size, url, markdown /* ![name](url) */}
       a picture for a comment (GitHub's paste or drop into a comment box): whoever may comment (a person or a bot who reads
-      the repo; 401 for nobody, 403 `not_a_person` for the operator or a token with no person, 404 for a repo they don't read). PNG, JPEG, GIF or WebP, told by its bytes (415
-      `not_an_image` for anything else, SVG too); 413 `image_too_large` past 10 MiB, `attachments_quota` past 300 pictures
-      or 200 MiB a day (a person's, or a bot's own), `repo_attachments_full` past 2 GiB a repo. `url` is absolute (this
-      API's public address)
+      the repo; 401 for nobody, 403 `not_a_person` for the operator or a token with no person, 403 `bot_picture_elsewhere`
+      for a bot's turn token outside the repo its turn works in, 404 for a repo they don't read). PNG, JPEG, GIF or WebP,
+      told by its bytes (415 `not_an_image` for anything else, SVG too); 413 `image_too_large` past 10 MiB,
+      `attachments_quota` past 300 pictures or 200 MiB a day (a person's, or a bot's own; someone who doesn't write the
+      repo: 20 pictures or 20 MiB a day there), `repo_attachments_full` past 2 GiB a repo of pictures something links. A
+      picture nothing in the repo links (a comment, a review, a description, release notes) a day after it went up is
+      deleted. `url` is absolute (this API's public address)
 GET   /v1/code/repos/{owner}/{repo}/attachments/{id} → the picture    for whoever reads the repo (404 otherwise): its own
       type, `X-Content-Type-Options: nosniff`, `Content-Security-Policy: default-src 'none'; sandbox`, cached privately
       for a year (never rewritten; ETag is its SHA-256, 304 for `If-None-Match`). A renamed or moved repo's answer 301
@@ -1308,6 +1336,7 @@ WorkItem = {id, repo_id, repo, number /* shares the per-repo counter with change
             assignee: WorkPerson | null /* the person who answers for it */, delegate: WorkPerson | null /* the bot doing it */,
             author: WorkPerson | null /* the person who opened it through the API; null for an import, a bot's or a token's */,
             duplicate_of: number | null /* the issue of the repo it was closed as a duplicate of */,
+            milestone?: {number, title} /* the repo's milestone it's in (Milestones) */,
             blocked: number /* how many issues it waits on (…/blockers) aren't done or closed */,
             changes: string[], linked: {id, number, title, state}[] /* the same changes, named: those of its own repo that do
             it, and those whose description says they close it (GitHub's closing keywords: close, closes, closed, fix,
@@ -1319,14 +1348,14 @@ WorkItem = {id, repo_id, repo, number /* shares the per-repo counter with change
             created_at, updated_at}
 WorkPerson = {kind: "person" | "bot", id /* own_… or bot_… */, name /* a person's name; a bot's handle, owner/handle from another owner */, display_name}
 
-GET   /v1/code/repos/{owner}/{repo}/work?state=&label=&author=&assignee=&before=&q=&limit= → WorkItem[]    state: one or several, comma-separated; label: with it, any case; author: opened by that person, assignee: assigned to them (names, any case; `@me` is the caller, 400 for one that's no person or bot; assignee `none`: to nobody); label, author and assignee at most 100 bytes; before: numbered below it (the next page); q: the title holds each of its words, any case (at most 200 bytes, the first 10 words); limit 1–500 (500); finished items only (done, closed) come newest first, anything else in the board's order (claimed, open, review; then priority, number); 400 for another state or limit
+GET   /v1/code/repos/{owner}/{repo}/work?state=&label=&author=&assignee=&milestone=&before=&q=&limit= → WorkItem[]    state: one or several, comma-separated; milestone: in that one (its number; `none`: in none; `*`: in any); label: with it, any case; author: opened by that person, assignee: assigned to them (names, any case; `@me` is the caller, 400 for one that's no person or bot; assignee `none`: to nobody); label, author and assignee at most 100 bytes; before: numbered below it (the next page); q: the title holds each of its words, any case (at most 200 bytes, the first 10 words); limit 1–500 (500); finished items only (done, closed) come newest first, anything else in the board's order (claimed, open, review; then priority, number); 400 for another state or limit
 POST  /v1/code/repos/{owner}/{repo}/work {title, body?, labels?, priority?, parent_id?, acceptance?} → WorkItem
       parent_id: the goal it's part of (its id or number, same repo); acceptance: Acceptance[] (Goals).
 POST  /v1/code/repos/{owner}/{repo}/work/claim {agent, labels?, lease_s?} → WorkItem | 204
 GET   /v1/code/repos/{owner}/{repo}/work/{number} → WorkItem
 GET   /v1/code/work/{id} → WorkItem · PATCH {title?, body?, labels?, priority?, state?, assignee?, delegate?, parent_id?, acceptance?,
-      duplicate_of?: number | null} → WorkItem    `duplicate_of`: another issue of the repo (closes this one unless `state` is given;
-      reopening drops it).
+      duplicate_of?: number | null, milestone?: number | null} → WorkItem    `duplicate_of`: another issue of the repo (closes this one unless `state` is given;
+      reopening drops it). `milestone`: one of the repo's milestones (its number, open or closed; 400 for none), or null.
       assignee: a person's name who can read the repo, or null (400 otherwise). delegate: a bot (its id,
       handle or owner/handle; 400 `not_a_bot`), or null. Delegating asks the bot as the caller (Bots): in the
       same write its session on the issue and a `delegate` turn, and the caller answers for it when nobody
@@ -1516,15 +1545,16 @@ POST   /v1/code/agents/{owner}/bots/{handle}/actions/{id}/undo → BotAction
 GET    /v1/code/agents/{owner}/bots/{handle}/profile → BotProfileRead
        the bot's own turn only, for the person it works for (403 `not_a_turn` for anyone else: its admins, another bot, the
        person's own token; 404 a turn for no person). In their own signed-in chat with it (`in_chat`): their confirmed
-       `preferences` (empty, `preferences_off: true`, when they keep them from bots that aren't theirs, or it's another
-       person's own bot) and `notes`; elsewhere nothing (`preferences: []`, `notes: null`). bots.md §7.9
+       `preferences` and `notes` (both empty, `preferences_off` and `notes_off` true, when they keep them from bots that
+       aren't theirs, or it's another person's own bot); elsewhere nothing (`preferences: []`, `notes: null`). bots.md §7.9
 POST   /v1/code/agents/{owner}/bots/{handle}/profile {kind: "preference" | "note", text} → 201 {status: "waiting_on_person", entry: ProfileEntry (pending), action, approval: BotRequest}
        the entry loads nowhere until the person answers its card (`profile_confirm`) `confirm`, or confirms it on their page.
        {kind: "secret", name} → 202 {status: "waiting_on_person", approval: BotRequest}: a card (`profile_secret: {name, project,
        environment, command}`) naming the person's own profile project (made on first use, kept by id); its `saved` answer is a
        409 `not_saved` until the key is there. A body with `text` or `value`, or a name past 64, is a 400. Only in the person's
        own chat (403 `not_your_chat`), from a turn that holds nothing untrusted, by its row or its token's live flow-guard mark
-       (403 `untrusted_turn`; the flow guard holds it too: `flow_guard`). 409 `no_secrets` (no roll secrets), `profile_project`
+       (403 `untrusted_turn`; the flow guard holds it too: `flow_guard`). After the turn read private data (its token's
+       live `private` mark) the card says it may carry an org's code out, and an org's bot's note is a 403 `org_private`. 409 `no_secrets` (no roll secrets), `profile_project`
        (their project has another member). 413 `too_large` (2 KiB), 429 `too_many_pending` (20 of a bot's waiting for the
        person; their own entries keep their 200, `profile_full`), 429 `too_many_cards` (10 profile cards open). A receipt
        with Undo, and no row in the owner's audit log unless it was refused.
@@ -1534,7 +1564,10 @@ GET    /v1/code/me/profile → Profile                                  the pers
        agent's; the operator: 404, it isn't a person; an org's token: 403)
 POST   /v1/code/me/profile {kind: "preference" | "note", text} → 201 ProfileEntry   the person, in their session (403 `needs_session`)
 PATCH  /v1/code/me/profile/{id} {text} → ProfileEntry                the person, in their session; the source becomes them
-DELETE /v1/code/me/profile/{id} → 204                                 the person (any credential of theirs)
+DELETE /v1/code/me/profile/{id} → 204                                 the person (any credential of theirs); kept 7 days in
+       `Profile.forgotten` (each with `forgotten_at`), then deleted
+POST   /v1/code/me/profile/{id}/restore → ProfileEntry                the person, in their session: an entry forgotten in the last
+       7 days (by them or a bot) back as it was (a pending one still waits for their yes); 404 otherwise
 PUT    /v1/code/me/profile/settings {other_bots: boolean} → Profile   the person, in their session
 POST   /v1/code/me/profile/{id}/confirm → ProfileEntry                the person, in their session: a bot's pending write kept (it loads
        from now on), its card withdrawn
@@ -1653,14 +1686,17 @@ TurnCredential = {mode: "owner_plan" | "asker_plan" | "endpoint" | "pool" | null
                  /* recorded on the turn whatever it decided, held and refused turns too */
 Report  = {status: "done" | "failed" | "needs_input", summary /* at most 64 KiB */, changed: {branch, commits, pushed} | null, left: string[] /* at most 50 */}
           /* a stopped turn that didn't report gets one: status "failed", the stop's words, and what it kept (pushed work; its commits are the bot's among the branch's latest 100) */
-LiveStep = {id, kind: "read" | "search" | "edit" | "command" | "test" | "push" | "comment" | "review" | "web" | "roll" | "other", arg, count: number | null,
+LiveStep = {id, kind: "read" | "search" | "edit" | "command" | "test" | "push" | "comment" | "review" | "web" | "roll" | "other" | "think" | "said", arg, count: number | null,
             /* "roll": one of roll's own MCP tools, `arg` the tool and what it was about ("get_change #12", "ask_bot @rev", "list_changes in acme/web"),
-               worded by the dashboard; loading deferred tools (Claude Code's ToolSearch) and the `report` call are never steps */
+               worded by the dashboard; loading deferred tools (Claude Code's ToolSearch) and the `report` call are never steps.
+               "think" and "said" are a work log's notes, never `SessionLive.step`: the first line of what it thought (a reasoning summary)
+               and of what it said between steps (a message that isn't its newest, which is the turn's `reply`), at most 200 characters */
             result: string | null /* "exit 1" */, status: "running" | "done" | "failed", started_at, ended_at: number | null,
             output: string | null /* a command's output, its last 16 KiB; members only */, lines: {added, removed} | null /* an edit with diffs */}
 SessionLive = {step: LiveStep | null /* the step it's running; null while it thinks or writes */, plan: {text, status}[],
                agents: {thread /* thr_… */, title, state: "running" | "waiting" | "done" | "failed" | "stopped"}[] /* the agents its turn started (bots.md §5.13) */}
-WorkLog  = {turn, plan: {text, status}[], steps: LiveStep[] /* its last 50, oldest first */, activity_at: number | null}
+WorkLog  = {turn, plan: {text, status}[], steps: LiveStep[] /* its last 80, notes too, oldest first */, activity_at: number | null}
+           /* while a turn runs, its session's `bot_session` event comes again as it writes and works (its `reply` and work log), at most every second */
 ```
 
 A turn runs on the bot's home (docs/code/bots.md §5.2): the owner's agents node takes the bot's
@@ -3022,6 +3058,10 @@ GET  /v1/code/github/setup?installation_id&setup_action&state   no caller: the A
 # or an org; github/bindings.rs). Once bound, everything in that owner uses the installation's own
 # token: its members list and import, its bots (docs/code/bots.md §4.6), mirrors, sync, webhooks and
 # checks. Nobody connects GitHub as themselves. An installation binds to at most one owner.
+# Its reach is the owner's (decided, review 17): everyone who can write here can list and import any
+# repository the installation reaches, private ones included, even one they can't read on GitHub.
+# The connect card and the connection's row say so, and suggest "Only selected repositories" in the
+# installation's settings on GitHub to keep it to the repositories meant for roll.
 # Reads: anyone in the owner (Code::repo_permission: its members, its managers, the operator), 404
 # to anyone else, 401 anonymous. Writes: who manages the owner (Code::manages), 403 otherwise.
 GitHubConnection = {installation_id, account /* the GitHub user or organisation */, account_type: "User" | "Organization" | null,

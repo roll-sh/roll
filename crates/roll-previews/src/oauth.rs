@@ -82,7 +82,8 @@ pub fn wrap_location(store: &Store, domain: &str, preview: &str, project: &str, 
     if states.len() > 1 {
         return None;
     }
-    // Already roll's (the hop from the preview's holder came back through this node's proxy too).
+    // Already roll's: never wrapped twice (only the node a visitor's request came in on wraps its
+    // redirect, `runtime::held`; this keeps it so whatever passes a Location on).
     if states.first().is_some_and(|s| s.starts_with(STATE_PREFIX)) {
         return None;
     }

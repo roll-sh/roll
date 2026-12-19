@@ -255,6 +255,11 @@ pub struct FieldInfo {
     pub constant_value: Option<String>,
     /// A multi-field (or subfield) of another field: the parent's path.
     pub parent: Option<String>,
+    /// An internal sub-field of a leaf field (`title._index_prefix`, `title._index_phrase`, a
+    /// `search_as_you_type`'s `._2gram`): no mapping names it, so it has no path of its own and
+    /// follows `parent` wherever a name is judged (field level security, patterns). Told by
+    /// this flag, never by a `._` in a name: `meta._secret` is a field like any other.
+    pub internal: bool,
     /// A `pattern_text`'s `<parent>.template_id`: its values are the template ids of the
     /// parent's messages.
     pub template_id: bool,
@@ -456,15 +461,16 @@ impl FieldTable {
     /// The table a reader under field level security sees (`FieldSubsetReader`): the fields
     /// `visible` refuses are unmapped, and so are aliases to them and their internal
     /// sub-fields (`title._index_prefix` follows `title`, and a `semantic_text` field's hidden
-    /// chunk embeddings `body.inference.chunks.embeddings` follow `body`). Engine field numbers
-    /// are kept.
+    /// chunk embeddings `body.inference.chunks.embeddings` follow `body`). Every other name is
+    /// judged by its own path, whatever it looks like: `meta._secret` is `meta._secret`, never
+    /// `meta` ([`FieldTable::owner`]). Engine field numbers are kept.
     pub fn filtered(&self, visible: impl Fn(&str) -> bool) -> FieldTable {
         let semantic_owner = |k: &str| -> Option<String> {
             let p = k.strip_suffix(".inference.chunks.embeddings")?;
             matches!(self.mapping.lookup(p), Some(crate::mapping::MapperRef::Field(f)) if f.ty == "semantic_text").then(|| p.to_string())
         };
         let shown = |k: &str| {
-            let base = k.split("._").next().unwrap_or(k);
+            let base = self.owner(k);
             match semantic_owner(base) {
                 Some(owner) => visible(&owner),
                 None => visible(base),
@@ -487,12 +493,41 @@ impl FieldTable {
         }
     }
 
+    /// The path a rule about `name` is asked of: the leaf field an internal sub-field belongs
+    /// to, and `name` itself for everything else (a mapped field, a multi-field, an alias, a
+    /// name the index doesn't map). Decided from the field's own record.
+    pub fn owner<'a>(&'a self, name: &'a str) -> &'a str {
+        match self.fields.get(name) {
+            Some(f) if f.internal => f.parent.as_deref().unwrap_or(name),
+            _ => name,
+        }
+    }
+
     /// [`FieldTable::filtered`] by a role's field permissions (masked fields are unmapped too),
     /// which also filter `_source`.
     pub fn restricted(self: &Arc<Self>, f: &crate::xpack::security::dls::FieldFilter) -> FieldTable {
         let base = self.base.clone().unwrap_or_else(|| self.clone());
-        let flat_object = |n: &str| self.fields.get(n).is_some_and(|i| i.ty == "flat_object");
-        FieldTable { source_filter: Some(Arc::new(f.clone())), base: Some(base), ..self.filtered(|n| if flat_object(n) { f.searchable_flat_object(n) } else { f.searchable(n) }) }
+        FieldTable { source_filter: Some(Arc::new(f.clone())), base: Some(base), ..self.filtered(|n| self.shown_to(f, n)) }
+    }
+
+    /// Whether a reader under `f` reads this table's field `n`. A `flattened` or `flat_object`
+    /// field's root holds every key's values (its terms, its doc values, what a suggester and a
+    /// script read), whatever the keys are named, so it is the reader's only when no rule may
+    /// hide or mask a key of it ([`crate::xpack::security::dls::FieldFilter::hides_under`]):
+    /// a hidden or masked `flat.secret` is never read through `flat`. The keys the reader may
+    /// see are still read, each by its own path ([`FieldTable::keyed`]). Elasticsearch and
+    /// OpenSearch Security go by the index's field names there and read the root.
+    fn shown_to(&self, f: &crate::xpack::security::dls::FieldFilter, n: &str) -> bool {
+        match self.fields.get(n) {
+            Some(i) if i.kind == Kind::Flattened => self.keys_root_shown(f, i) && !f.hides_under(n),
+            _ => f.searchable(n),
+        }
+    }
+
+    /// Whether a `flattened` or `flat_object` field is visible by its own name (whatever its
+    /// keys are).
+    fn keys_root_shown(&self, f: &crate::xpack::security::dls::FieldFilter, root: &FieldInfo) -> bool {
+        if root.ty == "flat_object" { f.searchable_flat_object(&root.name) } else { f.searchable(&root.name) }
     }
 
     /// The field `name` when the index maps it and this table's reader may not see it (field
@@ -507,7 +542,8 @@ impl FieldTable {
         // By its own name, or as an alias of a field that is: an alias is hidden with its
         // target, whatever its own name.
         let target = base.aliases.get(name).map(String::as_str).unwrap_or(name);
-        if (filter.searchable(name) && filter.searchable(target)) || filter.masked(name) || filter.masked(target) {
+        // (A `flattened` root some key of which is hidden is hidden too: `shown_to`.)
+        if (filter.searchable(name) && base.shown_to(filter, target)) || filter.masked(name) || filter.masked(target) {
             return None;
         }
         base.get(name)
@@ -529,8 +565,16 @@ impl FieldTable {
         if self.source_filter.as_ref().is_some_and(|f| !f.searchable(path)) {
             return None;
         }
+        // The root as the reader has it, or one left out only because a rule may hide some
+        // other key of it (`shown_to`): this key is still the reader's, by its own path.
+        let root_of = |p: &str| {
+            self.get(p).or_else(|| {
+                let (filter, base) = (self.source_filter.as_ref()?, self.base.as_ref()?);
+                base.fields.get(p).filter(|f| f.kind == Kind::Flattened && base.keys_root_shown(filter, f))
+            })
+        };
         let (root, key) = path.match_indices('.').rev().find_map(|(i, _)| {
-            let f = self.get(&path[..i])?;
+            let f = root_of(&path[..i])?;
             (f.kind == Kind::Flattened && f.keyed_field.is_some()).then(|| (f.clone(), &path[i + 1..]))
         })?;
         if key.is_empty() {
@@ -553,7 +597,7 @@ impl FieldTable {
         let mut out: Vec<String> = self
             .fields
             .iter()
-            .filter(|(_, f)| !f.name.contains("._") || f.parent.is_none())
+            .filter(|(_, f)| !f.internal)
             .map(|(k, _)| k)
             .chain(self.aliases.keys())
             .filter(|k| crate::xcontent::filter::glob_match(pattern, k))
@@ -780,6 +824,7 @@ impl FieldTable {
             whitespace_analyzer: None,
             constant_value: None,
             parent: parent.map(str::to_string),
+            internal: false,
             template_id: parent.is_some() && std::ptr::eq(f, crate::mapping::template_id_mapper()),
             similarity: f.effective("similarity", ctx).as_str().map(str::to_string),
             subfields: Vec::new(),
@@ -1234,6 +1279,7 @@ impl FieldTable {
         info.store = false;
         info.fielddata = false;
         info.parent = Some(parent.name.clone());
+        info.internal = true;
         let info = Arc::new(info);
         self.by_number.insert(n, info.clone());
         self.fields.insert(name.to_string(), info);

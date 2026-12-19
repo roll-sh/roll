@@ -41,6 +41,10 @@ pub const PREPARE: &str = "bot.prepare";
 pub const REPORT: &str = "bot.report";
 /// The tracking comment is rewritten at most this often while a turn runs.
 const TRACK_EVERY_MS: i64 = 5_000;
+/// While a turn runs, its session is pushed again at most this often for what it writes and
+/// does (a new running step, a plan or an agent goes at once): its chat streams its words and
+/// grows its work log, coalesced.
+const PUSH_EVERY_MS: i64 = 1_000;
 /// A stop that hasn't reached an offline home is given up on after this long (§5.9).
 const ABANDON_MS: i64 = 10 * 60 * 1000;
 /// The origin of the turn that carries on after a plan's limit (§5.8, 2): it runs on the ended
@@ -255,8 +259,8 @@ pub(crate) fn first_line(s: &str, max: usize) -> String {
 
 /// What a work log keeps of a step's output: its tail, at most this many bytes.
 const OUTPUT_TAIL: usize = 16 * 1024;
-/// The steps a work log keeps: the latest.
-const LOG_STEPS: usize = 50;
+/// The steps a work log keeps (its notes too): the latest.
+const LOG_STEPS: usize = 80;
 /// The most of a streaming answer a turn's `reply` carries.
 const REPLY_MAX: usize = 64 * 1024;
 
@@ -420,9 +424,52 @@ fn plan_of(nodes: &[Node]) -> Value {
 /// `Session.live` for a run: the step it's running (null between steps: it's thinking or
 /// writing) and its plan, from the mirror.
 fn live_of_run(code: &Code, machine: &str, thread: &str, run: &str, members: bool) -> Value {
-    let nodes = nodes_of(code, machine, thread, run);
+    live_of_nodes(code, machine, &nodes_of(code, machine, thread, run), members)
+}
+
+fn live_of_nodes(code: &Code, machine: &str, nodes: &[Node], members: bool) -> Value {
     let step = nodes.iter().rev().find_map(|n| step_of(n, members)).filter(|s| s["status"] == "running");
-    json!({ "step": step, "plan": plan_of(&nodes), "agents": agents_of(code, machine, &nodes) })
+    json!({ "step": step, "plan": plan_of(nodes), "agents": agents_of(code, machine, nodes) })
+}
+
+/// A work log's line that isn't a tool call (members only, never `live` or a tracking comment):
+/// what it thought (`think`, the first line of a reasoning summary) and what it said between
+/// steps (`said`, a message that isn't its newest: that one is the turn's `reply`).
+fn note_of(n: &Node, newest_message: Option<u32>) -> Option<Value> {
+    let (kind, text) = match &n.body {
+        NodeBody::Reasoning { text } => ("think", text),
+        NodeBody::Message { text } if Some(n.ordinal) != newest_message => ("said", text),
+        _ => return None,
+    };
+    let line = first_line(&text.replace("**", ""), 200);
+    if line.is_empty() {
+        return None;
+    }
+    let status = if matches!(n.status, NodeStatus::Running | NodeStatus::Waiting) { "running" } else { "done" };
+    let secs = |ms: u64| (ms / 1000) as i64;
+    Some(json!({
+        "id": n.id.as_str(), "kind": kind, "arg": line, "count": null, "result": null, "status": status,
+        "started_at": secs(n.started_at), "ended_at": n.completed_at.map(secs), "output": null, "lines": null,
+    }))
+}
+
+/// What a running turn has shown so far, as a number that moves whenever its chat would read
+/// differently: each top-level node, its status, how much it has said and its thought's line
+/// (a command's output alone moves nothing: the chat doesn't show it while it runs). The
+/// session is pushed again when it moves, at most every [`PUSH_EVERY_MS`].
+fn progress_of(nodes: &[Node]) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    for n in nodes {
+        n.ordinal.hash(&mut h);
+        (n.status as u8).hash(&mut h);
+        match &n.body {
+            NodeBody::Message { text } => text.len().hash(&mut h),
+            NodeBody::Reasoning { text } => text.lines().find(|l| !l.trim().is_empty()).map_or(0, str::len).hash(&mut h),
+            _ => {}
+        }
+    }
+    h.finish()
 }
 
 /// One thing a run said or did, in the order it happened (Slack's agent conversation streams
@@ -529,7 +576,8 @@ const LOG_TURNS: usize = 10;
 
 /// A turn's `WorkLog` from its run's nodes: its plan and its last [`LOG_STEPS`] steps.
 fn work_log(turn: &str, nodes: &[Node]) -> Value {
-    let steps: Vec<Value> = nodes.iter().filter_map(|n| step_of(n, true)).collect();
+    let newest = nodes.iter().rev().find(|n| matches!(n.body, NodeBody::Message { .. })).map(|n| n.ordinal);
+    let steps: Vec<Value> = nodes.iter().filter_map(|n| step_of(n, true).or_else(|| note_of(n, newest))).collect();
     let steps = steps[steps.len().saturating_sub(LOG_STEPS)..].to_vec();
     let activity = nodes.iter().map(|n| n.completed_at.unwrap_or(n.started_at)).max().map(|ms| (ms / 1000) as i64);
     json!({ "turn": turn, "plan": plan_of(nodes), "steps": steps, "activity_at": activity })
@@ -1821,12 +1869,27 @@ async fn report(code: &Arc<Code>, ctx: &mut StepContext) -> Step<StepOutcome> {
         code.push_bot_session(&s.id);
     }
     // Live, and the tracking comment at most every TRACK_EVERY_MS.
-    let live = run.as_ref().map_or(json!({ "step": null, "plan": [] }), |r| live_of_run(code, &machine, &thread, r.id.as_str(), true));
+    let nodes = run.as_ref().map(|r| nodes_of(code, &machine, &thread, r.id.as_str())).unwrap_or_default();
+    let live = if run.is_some() { live_of_nodes(code, &machine, &nodes, true) } else { json!({ "step": null, "plan": [] }) };
     let text = tracking_text(&live, waiting);
-    if st["live"] != live {
+    // What it writes and does moves its session too (its words, its work log), at most every
+    // PUSH_EVERY_MS; a run's records wake this step, so the last of them is never left behind.
+    let progress = json!(progress_of(&nodes));
+    let since = at_ms - st["pushed_at"].as_i64().unwrap_or(0);
+    let mut next = Duration::from_secs(5);
+    let moved = st["live"] != live;
+    if moved {
         st["live"] = live;
         super::exchanges::progressed(code, &t.id);
-        code.push_bot_session(&s.id);
+    }
+    if moved || st["progress"] != progress {
+        if moved || since >= PUSH_EVERY_MS {
+            st["progress"] = progress;
+            st["pushed_at"] = json!(at_ms);
+            code.push_bot_session(&s.id);
+        } else {
+            next = Duration::from_millis((PUSH_EVERY_MS - since) as u64);
+        }
     }
     if st["tracked"].as_str() != Some(text.as_str()) && at_ms - st["tracked_at"].as_i64().unwrap_or(0) >= TRACK_EVERY_MS {
         code.set_tracking(&s, &text).map_err(retry)?;
@@ -1835,7 +1898,7 @@ async fn report(code: &Arc<Code>, ctx: &mut StepContext) -> Step<StepOutcome> {
     }
     ctx.set_state(st);
     // The thread's records wake the run sooner (automation_threads); this is the safety net.
-    Ok(StepOutcome::Wait { after: Duration::from_secs(5) })
+    Ok(StepOutcome::Wait { after: next })
 }
 
 /// After a turn ended at its report (§7.6) with its run still going: the run gets

@@ -644,6 +644,17 @@ pub(crate) fn untrusted_now(code: &Code, bearer: &str) -> crate::Result<Option<S
     Ok(live(&marks.untrusted, crate::db::now_ms()).map(|(what, _)| what.to_string()))
 }
 
+/// The tool a bot's turn reads its person's own profile with: its `private` mark never hides
+/// another's ([`Guard::mark`]).
+pub(crate) const PROFILE_READ: &str = "read_my_profile";
+
+/// What a token read that isn't public in the last hour (its live `private` mark), if it did: a
+/// person's profile asks before a bot's turn carries it there (docs/code/bots.md §7.9).
+pub(crate) fn private_now(code: &Code, bearer: &str) -> crate::Result<Option<String>> {
+    let marks = code.db.sql().read(|c| Marks::read(c, Table::Token, &crate::hash_token(bearer)))?;
+    Ok(live(&marks.private, crate::db::now_ms()).map(|(what, _)| what.to_string()))
+}
+
 fn live(m: &Option<(i64, String)>, now: i64) -> Option<(&str, i64)> {
     m.as_ref().filter(|(at, _)| now - at < WINDOW_MS).map(|(at, what)| (what.as_str(), at + WINDOW_MS))
 }
@@ -972,7 +983,16 @@ impl<'a> Guard<'a> {
         let due = |m: &Option<(i64, String)>| m.as_ref().is_none_or(|(at, _)| now - at >= REWRITE_MS);
         let data = TRANSCRIPTS.contains(&self.tool);
         let untrusted = (data || (!lockdown && outside_record(&result["structuredContent"]))) && due(&self.marks.untrusted);
-        let private = self.read_only && due(&self.marks.private) && reads.private(self.code, self.tool, args, &result["structuredContent"]);
+        // The mark keeps one source. A bot's read of its person's own profile is theirs, not an
+        // org's (docs/code/bots.md §7.9), so it never hides another: any other read replaces it at
+        // once, and while another's is live a profile read keeps that source's name but still
+        // moves the hour on (it is private data too).
+        let (due_private, private_what) = match &self.marks.private {
+            Some((_, what)) if what == PROFILE_READ && self.tool != PROFILE_READ => (true, self.tool),
+            Some((at, what)) if what != PROFILE_READ && self.tool == PROFILE_READ && now - at < WINDOW_MS => (due(&self.marks.private), what.as_str()),
+            m => (due(m), self.tool),
+        };
+        let private = self.read_only && due_private && reads.private(self.code, self.tool, args, &result["structuredContent"]);
         if !(untrusted || private) || !matches!(self.code.caller(Some(bearer)), Ok(Caller::Owner { .. } | Caller::App { .. })) {
             return Ok(false);
         }
@@ -989,7 +1009,7 @@ impl<'a> Guard<'a> {
             sql.execute(
                 "INSERT INTO mcp_flow_marks (token_hash, private_at, private_what) VALUES (?, ?, ?) \
                  ON CONFLICT (token_hash) DO UPDATE SET private_at = excluded.private_at, private_what = excluded.private_what",
-                params![self.token, now, self.tool],
+                params![self.token, now, private_what],
             )?;
         }
         // A bot's turn: its grant on roll's platform is marked the same (docs/code/bots.md §5.14).

@@ -35,6 +35,7 @@ pub mod closes;
 pub mod squash;
 pub(crate) mod auto_land;
 pub mod releases;
+pub mod milestones;
 mod secret_leaks;
 mod unstored;
 pub mod mcp;
@@ -868,6 +869,7 @@ impl Code {
         clone_packs::start(&code);
         hosts::start(&code);
         mail::start(&code);
+        attachments::start(&code);
         Ok(code)
     }
 
