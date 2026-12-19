@@ -914,7 +914,7 @@ fn every_tool() -> Vec<Value> {
             "list_changes",
             "List pull requests (changes)",
             "A repository's pull requests (changes), newest first, 200 at most: page on with `before` (the last one's number).",
-            json!({ "repo": repo, "state": s("One state or several, comma-separated: open, queued, landed, conflict, closed (open,queued,conflict: in flight)"), "before": int("Only changes numbered below this: the next page"), "q": s("Only changes whose title holds this, any case"), "author": s("Only changes by this author (@me: you), any case"), "label": s("Only changes with this label, any case"), "review_requested": s("Only changes waiting on this person's review (@me: yours)"), "draft": json!({ "type": "boolean", "description": "true: only drafts; false: no drafts" }), "assignee": s("Only changes assigned to this person (@me: you; none: to nobody)"), "milestone": s("Only changes in this milestone (its number; none: in none; *: in any)") }),
+            json!({ "repo": repo, "state": s("One state or several, comma-separated: open, queued, landed, conflict, closed (open,queued,conflict: in flight)"), "before": int("Only changes numbered below this: the next page"), "q": s("Only changes whose title holds this, any case"), "author": s("Only changes by this author (@me: you), any case"), "label": s("Only changes with this label, any case"), "review_requested": s("Only changes waiting on this person's review (@me: yours)"), "draft": json!({ "type": "boolean", "description": "true: only drafts; false: no drafts" }), "assignee": s("Only changes assigned to this person (@me: you; none: to nobody)"), "milestone": s("Only changes in this milestone (its number; none: in none; *: in any)"), "sort": s("created (the default), updated or comments"), "direction": s("desc (the default) or asc"), "page": int("A sorted list's page, from 1 (before pages only the default order)") }),
             &["repo"],
             true,
         ),
@@ -933,7 +933,7 @@ fn every_tool() -> Vec<Value> {
             "list_work",
             "List issues (work items)",
             "A repository's issues (work items), 500 at most (finished ones newest first): page on with `before` (the last one's number).",
-            json!({ "repo": repo, "state": s("One state or several, comma-separated: open, claimed, review, done, closed (done,closed: finished, newest first)"), "label": s("Only items with this label, any case"), "before": int("Only items numbered below this: the next page"), "q": s("Only items whose title holds this, any case"), "author": s("Only items this person opened (@me: you)"), "assignee": s("Only items assigned to this person (@me: you; none: to nobody)"), "milestone": s("Only items in this milestone (its number; none: in none; *: in any)") }),
+            json!({ "repo": repo, "state": s("One state or several, comma-separated: open, claimed, review, done, closed (done,closed: finished, newest first)"), "label": s("Only items with this label, any case"), "before": int("Only items numbered below this: the next page"), "q": s("Only items whose title holds this, any case"), "author": s("Only items this person opened (@me: you)"), "assignee": s("Only items assigned to this person (@me: you; none: to nobody)"), "milestone": s("Only items in this milestone (its number; none: in none; *: in any)"), "sort": s("created, updated or comments (none: the board's order, finished ones newest first)"), "direction": s("desc (the default) or asc"), "page": int("A sorted list's page, from 1") }),
             &["repo"],
             true,
         ),
@@ -2398,6 +2398,9 @@ async fn run(c: &Call<'_>, name: &str, args: &Value) -> std::result::Result<Outc
                 ("draft", opt(args, "draft")),
                 ("assignee", opt(args, "assignee")),
                 ("milestone", opt(args, "milestone")),
+                ("sort", opt(args, "sort")),
+                ("direction", opt(args, "direction")),
+                ("page", opt(args, "page")),
             ]))).await)
         }
         "claim_work" => {
@@ -2426,6 +2429,9 @@ async fn run(c: &Call<'_>, name: &str, args: &Value) -> std::result::Result<Outc
                 ("author", opt(args, "author")),
                 ("assignee", opt(args, "assignee")),
                 ("milestone", opt(args, "milestone")),
+                ("sort", opt(args, "sort")),
+                ("direction", opt(args, "direction")),
+                ("page", opt(args, "page")),
             ]))).await)
         }
         "create_work" => {

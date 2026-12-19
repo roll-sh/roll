@@ -248,6 +248,7 @@ pub fn status_of(e: &Error) -> (StatusCode, Option<&'static str>) {
         Error::StepUpRequired(_) => (StatusCode::FORBIDDEN, Some("step_up_required")),
         Error::RevealApprovalRequired(_) => (StatusCode::FORBIDDEN, Some("reveal_approval_required")),
         Error::LastingApprovalRequired(..) => (StatusCode::FORBIDDEN, Some("lasting_approval_required")),
+        Error::AuthorLastingApprovalRequired(_) => (StatusCode::FORBIDDEN, Some("author_lasting_approval_required")),
         Error::NotFound(_) => (StatusCode::NOT_FOUND, None),
         Error::Gone(_) => (StatusCode::GONE, Some("gone")),
         Error::Conflict(code, _) => (StatusCode::CONFLICT, Some(*code)),
