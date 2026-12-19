@@ -692,6 +692,42 @@ fn termvectors_one(ctx: &Ctx, index: &str, id: Option<&str>, doc: Option<&Value>
         let (k, v) = render_vector(&name, &ftv, positions, offsets, payloads, scores.as_deref(), field_stats);
         out.insert(k, v);
     }
+    // A masked field (OpenSearch Security) that the request names: the vector of what
+    // `_source` prints for it, the hash, analyzed as the field analyzes. Never the vectors the
+    // document stored (OpenSearch 3.9.0 answers a masked text field's stored terms in clear),
+    // no statistics, and nothing for a document the request brings.
+    if doc.is_none()
+        && let Some(src) = &source
+    {
+        let named: Vec<String> = match opts.get("fields") {
+            Some(Value::Arr(a)) => a.iter().map(Value::to_es_string).collect(),
+            Some(Value::Str(s)) => s.split(',').map(|p| p.trim().to_string()).collect(),
+            _ => Vec::new(),
+        };
+        let masked = table.masked_names();
+        // (Only then are the keys sorted: an answer without a masked vector keeps its order.)
+        let mut added = false;
+        for name in masked.iter().filter(|n| named.iter().any(|p| if p.contains('*') { crate::xcontent::filter::glob_match(p, n) } else { p == *n })) {
+            let (Some(spec), Some(f)) = (table.mask_spec(name), table.masked_base(name)) else { continue };
+            let vals = spec.values(src);
+            if vals.is_empty() {
+                continue;
+            }
+            let vector = computed_vector(f, &vals, positions, offsets);
+            if vector.terms.is_empty() {
+                continue;
+            }
+            // (`NO_TERMS`: a field number no segment has, so no statistic is the index's.)
+            const NO_TERMS: u32 = u32::MAX;
+            let ftv = searcher.with_stats(NO_TERMS, vector, false, false);
+            let (k, v) = render_vector(name, &ftv, positions, offsets, payloads, None, field_stats);
+            out.insert(k, v);
+            added = true;
+        }
+        if added {
+            out.sort_keys();
+        }
+    }
     m.insert("term_vectors".into(), Value::Obj(out));
     shard.counters.field_usage.lock().record(&usage.used);
     Ok(Value::Obj(m))

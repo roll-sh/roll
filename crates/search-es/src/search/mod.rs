@@ -125,6 +125,12 @@ impl Target {
         query::Reader::of(self.security.clone())
     }
 
+    /// Whether the reader's role masks fields of the target's index (OpenSearch Security):
+    /// asked without building the reader's field table.
+    pub fn masks_fields(&self) -> bool {
+        self.security.as_ref().and_then(|s| s.fields(crate::xpack::security::dls::READ, &self.idx.name)).is_some_and(|f| f.has_masks())
+    }
+
     /// The fields the target's reader sees: under field level security, the fields it may not
     /// read are unmapped (queries, aggregations, sorts and `fields` don't find them).
     pub fn table(&self) -> Arc<crate::engine::fields::FieldTable> {
@@ -2832,7 +2838,7 @@ fn execute_targets(cluster: &Cluster, req: &SearchRequest, targets: &[Target]) -
     let agg_req = match &src.aggs {
         Some(a) => {
             // Aggregations over runtime fields run their scripts.
-            let any_runtime = src.runtime_mappings.is_some() || targets.iter().any(|t| !t.idx.mapping.runtime.is_empty());
+            let any_runtime = src.runtime_mappings.is_some() || targets.iter().any(|t| !t.idx.mapping.runtime.is_empty() || t.masks_fields());
             if any_runtime {
                 let orig = a;
                 let mut a = a.clone();
@@ -2845,7 +2851,10 @@ fn execute_targets(cluster: &Cluster, req: &SearchRequest, targets: &[Target]) -
                     if !requested && targets.iter().all(|t| t.table().get(name).is_some() && !runtime_in(t)) {
                         return None;
                     }
-                    let mut d = targets.iter().find_map(|t| runtime::definition(&t.idx.mapping, src.runtime_mappings.as_ref(), name))?;
+                    // A masked keyword field (OpenSearch Security) is aggregated as a field
+                    // without a script: over the hashes `_source` prints.
+                    let masked = || targets.iter().any(|t| t.table().mask_spec(name).is_some_and(|m| m.keyword)).then(|| obj! { "type" => "keyword" });
+                    let mut d = targets.iter().find_map(|t| runtime::definition(&t.idx.mapping, src.runtime_mappings.as_ref(), name)).or_else(masked)?;
                     if requested && let Value::Obj(m) = &mut d {
                         m.insert(runtime::REQUEST_MARKER.into(), Value::Bool(true));
                     }
@@ -3484,7 +3493,7 @@ fn render_hit(cluster: &Cluster, st: &ClusterState, req: &SearchRequest, t: &Tar
     }
     let score = if h.sort.is_empty() || src.track_scores || src.sort.iter().any(|s| matches!(s, Sort::Score { .. })) { Some(h.score) } else { None };
     hits::render_doc_stored(&table, Some(&t.idx), &r.searcher, h.doc, &stored, opts, &mut m, score, req.now_ms)?;
-    if (!src.fields.is_empty() || !src.docvalue_fields.is_empty()) && (src.runtime_mappings.is_some() || !t.idx.mapping.runtime.is_empty() || (!src.fields.is_empty() && index_time::has_scripts(&t.idx.mapping))) {
+    if (!src.fields.is_empty() || !src.docvalue_fields.is_empty()) && (src.runtime_mappings.is_some() || !t.idx.mapping.runtime.is_empty() || table.masks_fields() || (!src.fields.is_empty() && index_time::has_scripts(&t.idx.mapping))) {
         runtime_fields_of_hit(cluster, st, src, t, &table, &r.searcher, h.doc, &mut m)?;
     }
     if !src.script_fields.is_empty() {
@@ -3743,7 +3752,7 @@ fn complete_top_hit(cluster: &Cluster, st: &ClusterState, req: &SearchRequest, t
     let table = t.table();
     let src = &req.source;
     let nested = m.contains_key("_nested");
-    if !nested && mk.get("parent_fields").is_some() && !src.fields.is_empty() && (src.runtime_mappings.is_some() || !t.idx.mapping.runtime.is_empty() || index_time::has_scripts(&t.idx.mapping)) {
+    if !nested && mk.get("parent_fields").is_some() && !src.fields.is_empty() && (src.runtime_mappings.is_some() || !t.idx.mapping.runtime.is_empty() || table.masks_fields() || index_time::has_scripts(&t.idx.mapping)) {
         runtime_fields_of_hit(cluster, st, src, t, &table, &r.searcher, doc, m)?;
     }
     if let Some(Value::Obj(spec)) = mk.get("script_fields") {
