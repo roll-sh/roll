@@ -679,7 +679,9 @@ The examples use a CA named `devices` for `dev.internal`, whose id is `ca_exampl
    ```
 
    For devices that make a new key on every renewal, make the binding with `--allow-new-key`; the
-   password is then the only proof that a renewal comes from the device.
+   password is then the only proof that a renewal comes from the device. Or put your own mutual-TLS
+   proxy in front: the device then renews with its certificate, onto any key
+   ([Behind your own TLS proxy](../secrets.md#est)).
 
 4. Delete `floor-3.csv` once the devices have enrolled. Keep the bindings: a spent code enrols
    nothing more, but its device renews with it. If a password leaks, revoke its binding:
