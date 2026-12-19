@@ -4,6 +4,37 @@ The ranked work list and the log of roll secrets' review rounds. It's internal: 
 
 ## Next
 
+**State, 2026-12-19 21:30 CET.** The ninety-second review is done (#3024, #3037 and #3038, read together; no High), and every finding from it is fixed on main. EST through a trusted TLS proxy is built. Since #3040:
+- #3050 (SECURITY), the 92nd's fixes:
+  - Medium:
+    - A change request holds its author's lasting approval while it's open or approved (`held_by`), instead of losing it after an hour. Applying uses it, or refuses with `author_lasting_approval_required`, which names the author and offers the applier no Ask.
+    - A request that moves a referencing key asks for the author's approval when it's opened.
+    - A request opened by a token that has since been revoked goes stale.
+  - Low:
+    - Opening such a request asks the author's step-up on the target.
+    - Audit rows name the author.
+    - A region forwards home only cookies shaped like sessions.
+    - Writes outside roll secrets ignore a malformed `X-Roll-Min-Seq`.
+    - The dashboard forgets its seqs on sign-out.
+    - Digests memoize link lookups.
+    - The links migration includes projects in their recovery window.
+    - Health's code check asks `acting_may` for a session too, through roll apps' `person_reach` (#3034).
+  - Not done: roll-access applies no agent rules to a session, so a session's MCP call isn't held to them anywhere. That would be roll-access's policy change.
+- #3055: EST through a trusted TLS-terminating proxy.
+  - A CA's proxies (HMAC with a one-time nonce, or a source-address allowlist where rolld isn't behind a CDN) pass the device's verified client certificate. The certificate comes as nginx's escaped PEM or Envoy's XFCC.
+  - A certificate header with no valid proof is refused.
+  - A proxied reenroll proves the old key with the certificate itself.
+  - A binding may require a device certificate from named issuers (IDevID / 802.1AR) at enrol.
+  - nginx and Envoy snippets are in the docs.
+
+Ranked next:
+1. Multi-region phase 3 (the deny ledger, which also closes revocations in a read region) and a second region on roll.sh: **waiting on the operator's answers to multi-region.md §7.**
+2. The ninety-third review (cold, read only): #3050 and #3055. In EST, whether the proxy's HMAC should cover the body (a CSR swapped between the proxy and roll), and the proxied rekey.
+3. In progress: lasting access that expires and is re-approved (`lasting_days`), with each lasting-access row's last use, and unused ones flagged (M).
+4. SCEP and CMP for Intune and Jamf fleets, on EST's proxies and bindings (L).
+5. Bound `roll://` references on the lasting-access list: the products that bind them report their bindings' makers (M).
+6. Serving reads through a home outage (L, after phase 3).
+
 **State, 2026-12-19 14:00 CET.** The ninety-first review is done (#3017, with approved reveals traced end to end again), and every finding from it is fixed on main. roll MCP's fleet hop landed (#3016), which closes the 88th's H1 and the 89th's H2. Since #3018:
 - #3024 (SECURITY), the 91st's fixes:
   - High: the migration that records links made before roll recorded them now runs project by project. A project whose key won't open defers only itself, and once it's done no start opens every project's key again.

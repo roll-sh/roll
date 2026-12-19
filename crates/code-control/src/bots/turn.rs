@@ -1233,6 +1233,34 @@ async fn prepare(code: &Arc<Code>, ctx: &mut StepContext) -> Step<StepOutcome> {
             super::gateway::OnGateway::Again(after) => return Ok(StepOutcome::Wait { after }),
         }
     }
+    // roll's platform for the turn (docs/code/bots.md §5.14), decided before its prompt says so.
+    let mut platform = super::platform::plan(code, &bot, &t, rights.planning_only(), repo.as_ref()).map_err(retry)?;
+    // What it uses that its home's roll may be too old for ("An older home"): its own sandbox
+    // moves to the current image first; anywhere else it runs without, and says so.
+    // `full_access` is decided below, once the turn's `untrusted` is written; an attended chat on
+    // its own sandbox may get it, and that's enough to bring the sandbox up to date for.
+    let wants_full = t.attended && chat && super::own_sandbox(code, &bot.id, &m).map_err(retry)?;
+    let lacking = super::home_update::missing(&m, &super::home_update::needs(platform.is_some(), wants_full));
+    let mut outdated = None;
+    if !lacking.is_empty() {
+        let mut st = ctx.state().clone();
+        let on = super::home_update::bring_up(code, &bot, &m, &lacking, &mut st).await.map_err(retry)?;
+        ctx.set_state(st);
+        match on {
+            super::home_update::OnHome::Hold { text, after } => {
+                code.hold_turn(&t, &s, "home_updating", &text).map_err(retry)?;
+                return Ok(StepOutcome::Wait { after });
+            }
+            super::home_update::OnHome::Again(after) => return Ok(StepOutcome::Wait { after }),
+            super::home_update::OnHome::Without(line) => {
+                if lacking.contains(&agent_proto::feature::BOT_MORE_MCP) {
+                    platform = None;
+                }
+                outdated = Some(line);
+            }
+        }
+    }
+    let no_full = !m.info.as_ref().is_some_and(|i| i.has(agent_proto::feature::BOT_RUNTIME_MODE));
     if t.state == "held" {
         code.db.sql().execute("UPDATE bot_turns SET state = 'dispatching', reason = NULL, reason_text = NULL, resume_at = NULL WHERE id = ? AND state = 'held'", [t.id.as_str()]).map_err(retry)?;
     }
@@ -1296,11 +1324,10 @@ async fn prepare(code: &Arc<Code>, ctx: &mut StepContext) -> Step<StepOutcome> {
     // Agents it may start on its home (docs/code/bots.md, "Agents a bot starts"): the owner's
     // setting, read now. A turn with no checkout starts none.
     let agents = if checkout.is_none() { 0 } else { super::credential::owner_settings(code.db.sql(), &bot.owner_id).map_err(retry)?.agents_per_turn.clamp(0, super::credential::AGENTS_MAX) };
-    // roll's platform for the turn (docs/code/bots.md §5.14), decided before its prompt says so.
-    let platform = super::platform::plan(code, &bot, &t, rights.planning_only(), repo.as_ref()).map_err(retry)?;
     let ask = super::prompt::Ask {
         agents,
         platform: platform.as_ref(),
+        outdated: outdated.as_deref(),
         rights: &rights,
         bot: &bot,
         chat_with: chat_with.as_deref(),
@@ -1365,7 +1392,8 @@ async fn prepare(code: &Arc<Code>, ctx: &mut StepContext) -> Step<StepOutcome> {
     // A trusted turn on its own sandbox: its thread, and the agents it starts, never stop to ask
     // before a command (docs/code/bots.md, "Its own sandbox"); anything else, auto_edit. After the
     // turn's `untrusted` is written above.
-    let full_access = crate::agents::policy::full_access(code, &caller, Some(&token), &m).map_err(retry)?;
+    // A home that can't take it (`no_full`) never gets it.
+    let full_access = !no_full && crate::agents::policy::full_access(code, &caller, Some(&token), &m).map_err(retry)?;
     let cmd = Command::BotStart {
         project,
         provider: ProviderId(bot.provider.clone()),
