@@ -1186,8 +1186,11 @@ pub trait Resources: Send + Sync {
     /// project's previews make a preview's (their data mode for the resource, `branch`, `schema`
     /// or `subset`, and their masks), with credentials of its own (never the resource's own
     /// login), its variables as the link's (`DATABASE_URL`…) and `kept` what
-    /// [`Resources::unbranch`] deletes. It returns only once the copy is masked: anything that
-    /// can't be (the project's settings unread, a mask failing) is an error and leaves no branch.
+    /// [`Resources::unbranch`] deletes. It returns only once the copy is masked (roll previews'
+    /// `Engine::masked_branch`): anything that can't be (the project's settings unread, a mask
+    /// failing) is an error and leaves no branch. `kept` is JSON, and says `"masked": true` only
+    /// when that masking ran; a branch without it (a node with no roll previews: a full copy)
+    /// keeps its environment protected for members (`Store::env_protected`).
     /// None: this kind has no branches.
     async fn branch(&self, _project: &str, _kind: LinkKind, _ref: &str, _name: &str) -> anyhow::Result<Option<Minted>> {
         Ok(None)

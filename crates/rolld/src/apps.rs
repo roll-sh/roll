@@ -564,7 +564,8 @@ struct RollResources {
     /// branched as the project's previews say (their data mode and masks per resource).
     previews: Arc<std::sync::OnceLock<Arc<roll_previews::Engine>>>,
     /// Whether roll previews runs on this node (it does wherever roll code does): with it, a
-    /// branch waits for its settings; without it no project has any here.
+    /// branch waits for its settings and masks; without it a branch is a full copy, unmasked and
+    /// recorded so (protected for members).
     previews_here: bool,
 }
 
@@ -739,21 +740,6 @@ fn follow_conninfo(source: &apps_control::integrations::FollowSource, relay: &pg
         parts.push(("sslrootcert", "system"));
     }
     pg_control::subscriptions::conninfo(&parts).map_err(|e| anyhow::anyhow!(e))
-}
-
-/// A branch of `parent` named `name` in `mode`, masked as `project`'s previews mask it.
-///
-/// TODO(roll previews' `Engine::masked_branch`, its PR pending): replace this with
-/// `engine.masked_branch(project, kind, parent, name, mode)`, which branches (or subsets), masks
-/// with roll previews' effective masks and salt, settles, and deletes the branch on any failure.
-/// Until then it fails closed: a branch is made here only when nothing of the resource is to be
-/// masked (no rules for it: roll previews masks nothing by default then either) and its mode isn't
-/// a subset; anything else is refused, so no branch is made and the environment stays protected.
-async fn masked_branch(_engine: &roll_previews::Engine, b: &dyn roll_previews::ports::Brancher, _project: &str, settings: &roll_previews::settings::Settings, parent: &str, name: &str, mode: roll_previews::Mode) -> anyhow::Result<roll_previews::ports::Branched> {
-    let key = format!("{}:{parent}", b.kind().as_str());
-    anyhow::ensure!(!settings.masking.get(&key).is_some_and(|c| !c.is_empty()), "the project's previews mask {key}, and roll apps masks a branch only through roll previews' own masking, not yet on this node");
-    anyhow::ensure!(mode != roll_previews::Mode::Subset, "the project's previews take a subset of {key}, and roll apps makes one only through roll previews, not yet on this node");
-    b.branch(parent, name, mode).await
 }
 
 /// A roll tasks tenant's API under rolld's (the default tenant's is rolld's own `/v1/tasks`).
@@ -1156,24 +1142,40 @@ impl Resources for RollResources {
     }
 
     /// Made as the project's previews make a preview's (review 36, finding 1): their data mode
-    /// for the resource, and their masks on its rows before anything connects. Settings that
-    /// can't be read (roll previews not started yet, or failing): no branch, and a resource they
-    /// leave out gets none. On a node without roll previews (no roll code) no project has
-    /// previews settings, so a branch is what their defaults make: a full copy, nothing masked.
+    /// for the resource, then roll previews' own [`roll_previews::Engine::masked_branch`] (branched
+    /// or subset, masked by the project's rules and what looks like people's data, settled; deleted
+    /// on any failure), before anything connects. Settings that can't be read (roll previews not
+    /// started yet, or failing): no branch, and a resource they leave out gets none. On a node
+    /// without roll previews (no roll code) nothing masks a copy: the branch is a full one, and its
+    /// record says so (no `"masked": true`), so the environment stays protected for members
+    /// (`Store::env_protected`): an admin's copy, never a developer's.
     async fn branch(&self, project: &str, kind: LinkKind, r#ref: &str, name: &str) -> anyhow::Result<Option<Minted>> {
         let Some(b) = self.brancher(kind) else { return Ok(None) };
-        let made = match self.previews.get().cloned() {
+        let (made, masked) = match self.previews.get().cloned() {
             Some(engine) => {
                 let (store, p) = (engine.store.clone(), project.to_string());
                 let settings = blocking(move || store.settings(&p).map_err(|e| anyhow::anyhow!("the project's previews settings couldn't be read: {e}"))).await?;
                 let mode = settings.mode_of(b.kind(), r#ref).ok_or_else(|| anyhow::anyhow!("the project's previews leave {} {ref} out, so an environment gets no copy of it", kind.as_str()))?;
-                masked_branch(&engine, &*b, project, &settings, r#ref, name, mode).await?
+                (engine.masked_branch(project, b.kind(), r#ref, name, mode).await?, true)
             }
             None if self.previews_here => anyhow::bail!("roll previews hasn't started yet, and a branch's data mode and masks are the project's previews settings"),
-            None => b.branch(r#ref, name, roll_previews::Mode::Branch).await?,
+            None => (b.branch(r#ref, name, roll_previews::Mode::Branch).await?, false),
         };
-        let vars = b.connect(r#ref, &made.r#ref, made.kept.as_deref()).await?;
-        let kept = serde_json::json!({ "id": made.r#ref, "name": name, "kept": made.kept }).to_string();
+        let vars = match b.connect(r#ref, &made.r#ref, made.kept.as_deref()).await {
+            Ok(vars) => vars,
+            // Made but never recorded: nothing would delete it later.
+            Err(e) => {
+                let gone = async {
+                    b.retire(r#ref, &made.r#ref, made.kept.as_deref()).await?;
+                    b.delete(r#ref, &made.r#ref, name).await
+                };
+                if let Err(d) = gone.await {
+                    warn!(kind = kind.as_str(), r#ref, branch = %made.r#ref, error = %format!("{d:#}"), "apps: a branch that couldn't be connected to couldn't be deleted either");
+                }
+                return Err(e);
+            }
+        };
+        let kept = serde_json::json!({ "id": made.r#ref, "name": name, "kept": made.kept, "masked": masked }).to_string();
         Ok(Some(Minted { vars, kept }))
     }
 

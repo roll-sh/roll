@@ -1738,7 +1738,8 @@ async fn a_member_reaches_the_projects_databases_and_services_as_their_role_allo
     let env = vec![
         ("ROLL_ADMIN_TOKEN", TOKEN.to_string()),
         ("ROLL_DASHBOARD_ORIGIN", DASHBOARD.to_string()),
-        ("ROLL_PRODUCTS", "redis,apps".to_string()),
+        // roll code for roll previews: an environment's own data is its masked branch.
+        ("ROLL_PRODUCTS", "redis,apps,code".to_string()),
         ("ROLL_ACCOUNTS_OUTBOX", home.path().join("outbox").display().to_string()),
     ];
     let mut cmd = rolld(home.path(), &[], &env);
@@ -1848,7 +1849,7 @@ async fn a_member_reaches_the_projects_databases_and_services_as_their_role_allo
     let (s, v) = values(bob, "staging").await;
     assert_eq!(s, 403, "staging's branch of the cache isn't made yet: {v}");
     let (s, v) = does(ada, M::PUT, format!("{svc}/environments/staging"), Some(serde_json::json!({ "data": "branch" })), None).await;
-    assert!(s < 300 && v["data"]["branches"][0]["kind"] == "redis", "its branch made as the project's previews say: {s} {v}");
+    assert!(s < 300 && v["data"]["branches"][0]["kind"] == "redis", "its branch made through roll previews' masked_branch: {s} {v}");
     let (s, v) = values(bob, "staging").await;
     assert_eq!(s, 200, "a developer reads an environment with data of its own: {v}");
     // Nor copies shared's values into one that's theirs: a copy is a reveal where it comes from.

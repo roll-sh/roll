@@ -199,7 +199,11 @@ static FOLLOWS: Mutex<Vec<String>> = Mutex::new(Vec::new());
 const COPY_IMAGE: &str = "postgres:17.11-alpine@sha256:eee6c6e1b0894fa4fe0075eb054af9fd1cf39a35321c2d4110626cfe506411fb";
 /// What the fake branched and deleted for environments' own data, in order.
 static BRANCHED: Mutex<Vec<String>> = Mutex::new(Vec::new());
+/// A project whose branches the fake can't mask (rolld's: its masks failing): no branch is made.
 static UNMASKED: Mutex<Option<String>> = Mutex::new(None);
+/// A project whose branches the fake makes as a node without roll previews does: a full copy,
+/// recorded without `"masked": true`.
+static UNMASKED_COPY: Mutex<Option<String>> = Mutex::new(None);
 /// What the fake made and revoked for `logs` links, in order.
 static MINTED: Mutex<Vec<String>> = Mutex::new(Vec::new());
 /// While set, a `logs` link waits (a while at most) for a second one to reach the provider too,
@@ -440,7 +444,7 @@ impl apps_control::integrations::Resources for FakeResources {
             anyhow::bail!("the project's masks couldn't be applied");
         }
         BRANCHED.lock().push(format!("branch {ref} {name}"));
-        Ok(Some(apps_control::integrations::Minted { vars: vec![("DATABASE_URL".into(), format!("postgres://branch:own@db.roll.test:5432/{ref}?branch={name}"))], kept: json!({"id": format!("br_{name}"), "name": name, "kept": "pw"}).to_string() }))
+        Ok(Some(apps_control::integrations::Minted { vars: vec![("DATABASE_URL".into(), format!("postgres://branch:own@db.roll.test:5432/{ref}?branch={name}"))], kept: json!({"id": format!("br_{name}"), "name": name, "kept": "pw", "masked": !UNMASKED_COPY.lock().as_deref().is_some_and(|p| p == project)}).to_string() }))
     }
 
     async fn unbranch(&self, _kind: apps_control::model::LinkKind, _ref: &str, kept: &str) -> anyhow::Result<()> {
@@ -4262,9 +4266,23 @@ async fn a_new_environment_gets_its_own_data_unless_it_shares_production() {
     assert_eq!(w.apps.env_protected(&id, "later"), Some(true));
     let (_, v) = call(&w.api, "GET", &format!("{base}/later/variables/values"), None).await;
     assert!(v.get("DATABASE_URL").is_none(), "{v}");
+    // Nor does anything start there until the branch is masked: a deploy fails before it runs.
+    *UNMASKED.lock() = Some(w.project.clone());
+    let (_, d) = call(&w.api, "POST", &format!("{base}/later/deploys"), Some(json!({}))).await;
+    let d = settled(&w, &id, "later", d["id"].as_str().unwrap()).await;
+    *UNMASKED.lock() = None;
+    assert!(d["status"] == "failed" && d["error"].as_str().unwrap_or_default().contains("masks couldn't be applied"), "{d}");
+    assert!(!w.fake.instances(&id).iter().any(|(_, dep, _)| *dep == d["id"]), "no instance of it");
     let (st, e) = call(&w.api, "PUT", &format!("{base}/later"), Some(json!({"data": "branch"}))).await;
     assert!(st == StatusCode::OK && e["data"]["branches"][0]["ref"] == "orders", "{st} {e}");
     assert_eq!(w.apps.env_protected(&id, "later"), Some(false));
+    // A node without roll previews masks nothing: its branch is a full copy, the admin's, and the
+    // environment stays protected for members.
+    *UNMASKED_COPY.lock() = Some(w.project.clone());
+    let (st, e) = call(&w.api, "PUT", &format!("{base}/plain"), Some(json!({}))).await;
+    *UNMASKED_COPY.lock() = None;
+    assert!(st == StatusCode::OK && e["data"]["branches"][0]["ref"] == "orders", "{st} {e}");
+    assert_eq!(w.apps.env_protected(&id, "plain"), Some(true), "an unmasked copy is never a developer's");
 }
 
 /// Requests that pile up past an instance's concurrency start more instances, up to
