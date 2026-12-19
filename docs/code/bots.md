@@ -1979,10 +1979,15 @@ stops to ask before a command:
   read outside text) stays at `auto_edit` on its own sandbox too: injected words could otherwise
   run any command there, `curl` the bot's code or credentials out included, and the flow guard
   covers only roll's own calls.
+- **Reading outside text narrows later threads.** Once a trusted turn's token reads outside text
+  through roll (the flow guard's live `untrusted` mark, docs/mcp.md), every thread it makes after
+  that runs in `auto_edit`. The turn's own first thread keeps the mode it started with: it isn't
+  interrupted or lowered.
 - roll decides it from its own records, never from what a daemon says
-  (`agents::policy::full_access`: `bots::trusted_turn` and `bots::own_sandbox`, the one place the
-  relay's commands route and the turn's `bot.start` both ask): the caller is a bot's turn token;
-  the turn is trusted; the bot's `home` is
+  (`agents::policy::full_access`: `bots::trusted_turn`, `mcp_flow::untrusted_now` and
+  `bots::own_sandbox`, the one place the relay's commands route and the turn's `bot.start` both
+  ask): the caller is a bot's turn token; the turn is trusted and its token unmarked; the bot's
+  `home` is
   a sandbox its turns made (`{"kind":"sandbox","machine":…,"sandbox":…}`, written only by the
   turn's home step: no route sets those ids); that sandbox is the bot's owner's, live, and is the
   machine; and no other bot of the owner has the machine as its home. The bot's own

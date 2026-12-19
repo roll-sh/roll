@@ -714,6 +714,7 @@ async fn command(
     fwd: super::code::Forward,
     api: Option<Extension<ApiRouter>>,
     ext: axum::http::Extensions,
+    headers: axum::http::HeaderMap,
     Path((owner, machine)): Path<(String, String)>,
     Body(b): Body,
 ) -> Result<Response> {
@@ -721,7 +722,7 @@ async fn command(
     let m = live_machine(&code, &o, &machine)?;
     // A bot's trusted turn on its own sandbox runs its threads in full_access (docs/code/bots.md,
     // "Its own sandbox"); every other agent caller is held to auto_edit.
-    let full_access = caller.agent().is_some() && super::policy::full_access(&code, &caller, &m)?;
+    let full_access = caller.agent().is_some() && super::policy::full_access(&code, &caller, crate::mcp::bearer(&headers).as_deref(), &m)?;
     // The wire's default for a person is full_access. Give agent callers the most they may have
     // by default, while keeping explicit requests subject to the same policy below.
     let mut b = b;

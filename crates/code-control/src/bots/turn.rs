@@ -1350,7 +1350,7 @@ async fn prepare(code: &Arc<Code>, ctx: &mut StepContext) -> Step<StepOutcome> {
     // A trusted turn on its own sandbox: its thread, and the agents it starts, never stop to ask
     // before a command (docs/code/bots.md, "Its own sandbox"); anything else, auto_edit. After the
     // turn's `untrusted` is written above.
-    let full_access = crate::agents::policy::full_access(code, &caller, &m).map_err(retry)?;
+    let full_access = crate::agents::policy::full_access(code, &caller, Some(&token), &m).map_err(retry)?;
     let cmd = Command::BotStart {
         project,
         provider: ProviderId(bot.provider.clone()),
