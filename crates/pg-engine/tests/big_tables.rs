@@ -1891,6 +1891,53 @@ fn a_split_spgist_root_is_counted_once() {
     assert_eq!(rows(&mut s, "SELECT count(*) FROM sr"), ["[Int8(346)]"]);
 }
 
+/// CREATE TABLE AS writes its rows as its query returns them (`stream_new_rows`, its heap
+/// places from `sizing::Loading`): the same ctids and size as the same rows loaded at once (a
+/// materialized view's, `sizing::loaded`), modelled and past the model, as stored bytes from a
+/// source laid out alike and decoded from a projection. Rows that can't go in as stored go in
+/// decoded: of a source with a dropped column, with a value stored out of line, with a value of
+/// 128 bytes or more. A CTAS that fails past the model leaves the size model as it was, and the
+/// same CTAS then goes in.
+#[test]
+fn create_table_as_streams_its_rows() {
+    let dir = tempfile::tempdir().unwrap();
+    let eng = open(dir.path());
+    let stored = || pg_engine::exec::dml::CTAS_STORED_ROWS.load(Ordering::Relaxed);
+    with_max_versions(1000, || {
+        let mut s = eng.connect(1, "postgres", "postgres", "t").unwrap();
+        for n in [800, 1500] {
+            run(&mut s, &format!("CREATE TABLE src{n} (id int, v text, c float8);\nINSERT INTO src{n} SELECT g, 'v' || g, g / 7.0 FROM generate_series(1, {n}) g"));
+            let s0 = stored();
+            run(&mut s, &format!("CREATE TABLE c{n} AS SELECT * FROM src{n};\nCREATE TABLE d{n} AS SELECT id, v || '' AS v, c FROM src{n};\nCREATE MATERIALIZED VIEW m{n} AS SELECT * FROM src{n}"));
+            assert_eq!(stored() - s0, n as u64, "{n}: c{n}'s rows went in as stored, d{n}'s decoded");
+            let want = rows(&mut s, &format!("SELECT ctid, id, v, c FROM m{n} ORDER BY ctid"));
+            assert_eq!(want.len(), n);
+            for t in ["c", "d"] {
+                assert_eq!(rows(&mut s, &format!("SELECT ctid, id, v, c FROM {t}{n} ORDER BY ctid")), want, "{t}{n}");
+                assert_eq!(rows(&mut s, &format!("SELECT pg_relation_size('{t}{n}') = pg_relation_size('m{n}')")), ["[Bool(true)]"], "{t}{n}");
+            }
+        }
+        // (Fallbacks: a dropped column; a value out of line; a value of 128 bytes or more.)
+        run(&mut s, "CREATE TABLE fd (id int, gone int, v text);\nINSERT INTO fd SELECT g, g, 'v' || g FROM generate_series(1, 50) g;\nALTER TABLE fd DROP COLUMN gone;
+             CREATE TABLE fo (id int, v text);\nALTER TABLE fo ALTER COLUMN v SET STORAGE EXTERNAL;\nINSERT INTO fo SELECT g, repeat('x', 3000) || g FROM generate_series(1, 20) g;
+             CREATE TABLE fl (id int, v text);\nINSERT INTO fl SELECT g, repeat('y', 200) || g FROM generate_series(1, 20) g");
+        for (t, n) in [("fd", 50), ("fo", 20), ("fl", 20)] {
+            let s0 = stored();
+            run(&mut s, &format!("CREATE TABLE {t}_c AS SELECT * FROM {t}"));
+            assert_eq!(stored(), s0, "{t}: no row went in as stored");
+            assert_eq!(rows(&mut s, &format!("SELECT count(*) FROM {t}_c")), [format!("[Int8({n})]")]);
+            assert_eq!(rows(&mut s, &format!("SELECT * FROM {t}_c ORDER BY id")), rows(&mut s, &format!("SELECT * FROM {t} ORDER BY id")), "{t}");
+        }
+        // (A CTAS failing past the model: nothing of it in the size model.)
+        let before = rows(&mut s, "SELECT pg_relation_size('src800'), pg_relation_size('c1500')");
+        let e = s.query("CREATE TABLE f AS SELECT g, 1 / (g - 1200) AS x FROM generate_series(1, 1500) g").map(|_| ()).map_err(|e| format!("{e:?}")).unwrap_err();
+        assert!(e.contains("division by zero"), "{e}");
+        assert_eq!(rows(&mut s, "SELECT pg_relation_size('src800'), pg_relation_size('c1500')"), before);
+        run(&mut s, "CREATE TABLE f AS SELECT * FROM src1500");
+        assert_eq!(rows(&mut s, "SELECT pg_relation_size('f') = pg_relation_size('m1500'), count(*) FROM f"), ["[Bool(true), Int8(1500)]"]);
+    });
+}
+
 /// An INSERT … SELECT from another table into unique indexes empty as it starts takes COPY's
 /// checks (`dml::FreshUnique`, `SELECT_FRESH`) and its sink: a duplicate among its own rows
 /// fails with the key and leaves no row; it waits for another transaction writing one of its

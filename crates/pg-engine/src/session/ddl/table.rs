@@ -4443,7 +4443,10 @@ impl Ddl<'_, '_> {
             crate::sql::binder::perms::lock_relations(&bq.perms, self.ctx)?;
             self.ctx.txn.borrow_mut().refresh_read_committed_snapshot();
         }
-        let rows = if into.skip_data {
+        // (A plain CREATE TABLE AS writes its rows as its query returns them, once the table
+        // is made: `stream_new_rows`. A materialized view's, and one WITH NO DATA, as before.)
+        let stream = !into.skip_data && !matview;
+        let rows = if into.skip_data || stream {
             Vec::new()
         } else if matview {
             // (A security-restricted operation: RestrictSearchPath.)
@@ -4454,8 +4457,8 @@ impl Ddl<'_, '_> {
         } else {
             self.run_query(&bq)?
         };
-        let n = rows.len();
-        let tag = if into.skip_data && !s.is_select_into {
+        let mut n = rows.len();
+        let tag = |n: usize| if into.skip_data && !s.is_select_into {
             if matview {
                 "CREATE MATERIALIZED VIEW".to_string()
             } else {
@@ -4502,8 +4505,11 @@ impl Ddl<'_, '_> {
             self.cat.put_table(t.clone());
         }
         self.save()?;
-        self.write_new_rows(&t, rows, true)?;
-        Ok(tag)
+        match stream {
+            true => n = self.stream_new_rows(&t, &bq)? as usize,
+            false => self.write_new_rows(&t, rows, true)?,
+        }
+        Ok(tag(n))
     }
 
     /// ATRewriteTable: the rows copied into a new heap in the order a sequential scan of
@@ -4583,6 +4589,114 @@ impl Ddl<'_, '_> {
 
     /// Insert rows into a table with no indexes (fresh CTAS / matview storage); `logged`:
     /// into the change stream too (CREATE TABLE AS).
+    /// CREATE TABLE AS's rows written as its query returns them (`exec::run_each_stored`), not
+    /// collected first: through the transaction's sink, their heap places taken as they come
+    /// (`sizing::Loading`: `loaded`'s decisions, a row waiting for its TID only while the load
+    /// may still be modelled). A row of a source table laid out as the new one is, byte for byte
+    /// (a scan's stored rows: the same columns, types and typmods in the same order, none dropped,
+    /// virtual or generated), whose values are all in line and short (`TOAST_THRESHOLD`, each
+    /// under 128 bytes: as `dml::StoredInsert` takes one), goes in as its stored values under a
+    /// new header, not decoded and encoded again; any other row, decoded, as `write_rows_as`
+    /// writes it. No row goes in as stored where a change stream logs the table's inserts. How
+    /// many rows.
+    fn stream_new_rows(&mut self, t: &Table, bq: &crate::sql::binder::BoundQuery) -> Result<u64> {
+        use crate::exec::Stored;
+        use std::collections::VecDeque;
+        let alone = self.ctx.sess.settings.borrow().workers_alone();
+        let mut workers = 0i64;
+        let _launched = crate::exec::parallel_part::start(&bq.plan, &bq.perms.locks, self.ctx, false, alone, &mut workers, &bq.gathers, &bq.found);
+        let ctx = self.ctx;
+        let logged = crate::repl::log::logs_inserts(t, ctx);
+        let types: Vec<crate::types::DataType> = t.columns.iter().map(|c| c.ty.clone()).collect();
+        let stored_ok = !logged && !ctx.txn.borrow().serializable_tracked() && same_stored_layout(&bq.plan, t);
+        let none = vec![false; types.len()];
+        enum Pend {
+            Row(Row),
+            Data(Vec<u8>),
+        }
+        let mut pending: VecDeque<(Vec<u8>, Pend)> = VecDeque::new();
+        let mut ids: VecDeque<i64> = VecDeque::new();
+        let mut n = 0u64;
+        let mut load = crate::exec::sizing::Loading::start(t, false, true);
+        let xid = ctx.txn.borrow_mut().cur_xid();
+        // (A row's place known: it goes in, the oldest waiting first.)
+        let put = |pending: &mut VecDeque<(Vec<u8>, Pend)>, tids: Vec<crate::catalog::heapsim::Tid>| -> Result<()> {
+            for tid in tids {
+                let (key, p) = pending.pop_front().expect("a row waiting for its place");
+                match p {
+                    Pend::Row(r) => {
+                        crate::exec::toast::put_new_row(t, key, &r, xid, Some(tid), &mut ctx.txn.borrow_mut())?;
+                        crate::repl::log::insert(t, &r, ctx)?;
+                    }
+                    Pend::Data(data) => {
+                        let mut row = Vec::with_capacity(data.len() + 31);
+                        row.push(crate::storage::row::ROW_HEADER_TID);
+                        crate::storage::sst::put_varint(&mut row, xid);
+                        crate::storage::sst::put_varint(&mut row, tid.0 as u64);
+                        crate::storage::sst::put_varint(&mut row, tid.1 as u64);
+                        row.extend_from_slice(&data);
+                        ctx.txn.borrow_mut().put_fresh(key, row)?;
+                    }
+                }
+            }
+            Ok(())
+        };
+        let next_key = |ids: &mut VecDeque<i64>| -> Result<Vec<u8>> {
+            if ids.is_empty() {
+                let mut v = Vec::with_capacity(1024);
+                ctx.sess.db.nextval_by_one_n(t.oid, 1024, || rowid_sequence(t), &mut v)?;
+                ids.extend(v);
+            }
+            Ok(data_key(t, &[], ids.pop_front()))
+        };
+        with_bulk_sink(ctx, true, |_| {
+            crate::exec::run_each_stored(&bq.plan, ctx, &mut |st| {
+                match st {
+                    Stored::Bytes(b) if stored_ok && !crate::storage::toast::has_external(b) => {
+                        let data = crate::exec::scan::row_data(b)?;
+                        let mut pos = 0;
+                        if crate::storage::sst::get_varint(data, &mut pos)? as usize != types.len() {
+                            return Ok(false);
+                        }
+                        let fits = |_: usize, _: u8, bytes: usize| bytes < 128;
+                        let Some(len) = crate::storage::row::stored_tuple_len_with(data, &types, &none, fits) else {
+                            return Ok(false);
+                        };
+                        if len > crate::exec::sizing::TOAST_THRESHOLD {
+                            return Ok(false);
+                        }
+                        #[cfg(debug_assertions)]
+                        {
+                            let vals = crate::storage::row::decode_row(data)?;
+                            debug_assert_eq!(crate::exec::sizing::layout(t, &vals, ctx, &Default::default()).0, len, "a stored row's length");
+                        }
+                        let key = next_key(&mut ids)?;
+                        let tids = load.add_stored(&key, len, ctx);
+                        pending.push_back((key, Pend::Data(data.to_vec())));
+                        crate::exec::dml::CTAS_STORED_ROWS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                        n += 1;
+                        put(&mut pending, tids)?;
+                        Ok(true)
+                    }
+                    Stored::Bytes(_) | Stored::Cols(..) => Ok(false),
+                    Stored::Row(r) => {
+                        let key = next_key(&mut ids)?;
+                        let tids = load.add_row(&key, &r, ctx);
+                        pending.push_back((key, Pend::Row(r)));
+                        n += 1;
+                        put(&mut pending, tids)?;
+                        Ok(true)
+                    }
+                }
+            })?;
+            let tids = std::mem::replace(&mut load, crate::exec::sizing::Loading::start(t, false, true)).finish(ctx);
+            put(&mut pending, tids)
+        })?;
+        crate::exec::pgstat::count_insert(ctx, t.oid, n as i64);
+        crate::exec::pgstat::io_insert(ctx, t, n as i64, "bulkwrite");
+        Ok(n)
+    }
+
     pub(super) fn write_new_rows(&self, t: &Table, rows: Vec<Row>, logged: bool) -> Result<()> {
         self.put_rows(t, rows, logged, None, true, false, None).map(|_| ())
     }
@@ -10161,6 +10275,20 @@ pub(super) fn with_bulk_sink<T>(ctx: &crate::exec::ExecCtx, want: bool, f: impl 
         ctx.txn.borrow_mut().close_sink()?;
     }
     r
+}
+
+/// Whether query `plan` hands its rows out as a table's stored rows laid out as `t`'s are, byte
+/// for byte (`stream_new_rows`): a plain scan of a table whose columns, all stored (none
+/// dropped, virtual or generated), are `t`'s, of the same types and typmods, in the same order.
+/// Anything else: false (its rows go in decoded).
+fn same_stored_layout(plan: &crate::sql::plan::Plan, t: &Table) -> bool {
+    let crate::sql::plan::Plan::Scan(s) = plan else { return false };
+    let src = &s.table;
+    let plain = |c: &crate::catalog::Column| !c.dropped && !c.virtual_gen && c.generated.is_none();
+    src.columns.len() == t.columns.len()
+        && src.columns.iter().all(plain)
+        && t.columns.iter().all(plain)
+        && src.columns.iter().zip(&t.columns).all(|(a, b)| a.ty == b.ty)
 }
 
 /// The per-table counter behind hidden row ids (keyed by the table's oid).

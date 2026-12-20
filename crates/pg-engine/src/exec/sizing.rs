@@ -5841,81 +5841,162 @@ pub fn forget_own_target(table: u32, db: &Database) {
 /// A new heap written in one go (CREATE TABLE AS, a refresh, a table rewrite): rows go in
 /// through a bulk insert that skips the free space map (`frozen`: REFRESH MATERIALIZED
 /// VIEW's all-visible pages). The indexes are rebuilt afterwards. Returns the rows' heap
-/// TIDs (the estimate's when the table is too big to model).
+/// TIDs (the estimate's when the table is too big to model). (`Loading` fed every row at
+/// once: the same decisions as a load streamed into it.)
 pub fn loaded(
     t: &Table,
     rows: &[(Vec<u8>, Vec<Value>)],
     frozen: bool,
     ctx: &ExecCtx,
 ) -> Vec<Tid> {
+    let mut load = Loading::start(t, frozen, rows.is_sorted_by(|a, b| a.0 < b.0));
+    let mut tids = Vec::with_capacity(rows.len());
     for (k, r) in rows {
-        note_compression(t, r, Some(k), ctx);
+        tids.extend(load.add_row(k, r, ctx));
     }
-    if rows.len() > max_versions() {
+    tids.extend(load.finish(ctx));
+    tids
+}
+
+/// A new heap's rows taken as they come (`loaded`'s, streamed: CREATE TABLE AS writing each
+/// row as its query returns it). Its rows are kept (key, length, values going out of line)
+/// until their number passes `max_versions`: then the estimate places them all, and each row
+/// after as it comes; a load that ends first is modelled. Exactly `loaded`'s decisions, which
+/// are taken this way. Nothing is installed in the relation's files until `finish` (a load that
+/// fails partway leaves them as they were; the new relation is invisible to others meanwhile).
+/// (Agent 351's review.)
+pub struct Loading<'t> {
+    t: &'t Table,
+    frozen: bool,
+    in_order: bool,
+    /// The rows not placed yet: (key, tuple length, values going out of line).
+    buf: Vec<(Vec<u8>, usize, Vec<NewExt>)>,
+    /// Past `max_versions`: the estimate placing the rows, the bulk insert it models.
+    est: Option<(EstHeap, FastMap<(u32, u64), Bulk>, u64)>,
+    /// The last key added (`in_order`'s check).
+    #[cfg(debug_assertions)]
+    last: Option<Vec<u8>>,
+}
+
+impl<'t> Loading<'t> {
+    /// `in_order`: every key added is above the one before (fresh row ids: CREATE TABLE AS, a
+    /// materialized view's storage). Decided once, as `loaded`'s check over all the rows: the
+    /// estimate records a page's first key under it (`EstOrder::InOrder`).
+    pub fn start(t: &'t Table, frozen: bool, in_order: bool) -> Loading<'t> {
+        Loading {
+            t,
+            frozen,
+            in_order,
+            buf: Vec::new(),
+            est: None,
+            #[cfg(debug_assertions)]
+            last: None,
+        }
+    }
+
+    /// A row of values under `key`: its compression noted, its layout taken. The TIDs placed
+    /// now, of the rows added before it still unplaced and of this one (none while the load
+    /// may still be modelled).
+    pub fn add_row(&mut self, key: &[u8], row: &[Value], ctx: &ExecCtx) -> Vec<Tid> {
+        note_compression(self.t, row, Some(key), ctx);
+        let (len, exts) = layout(self.t, row, ctx, &HashSet::new());
+        self.add(key, len, exts, ctx)
+    }
+
+    /// A row stored as it was (no value out of line, its tuple of `len` bytes, at most
+    /// `TOAST_THRESHOLD`: nothing compressed or noted, as `inserted_stored` takes it).
+    pub fn add_stored(&mut self, key: &[u8], len: usize, ctx: &ExecCtx) -> Vec<Tid> {
+        debug_assert!(len <= TOAST_THRESHOLD);
+        self.add(key, len, Vec::new(), ctx)
+    }
+
+    fn add(&mut self, key: &[u8], len: usize, exts: Vec<NewExt>, ctx: &ExecCtx) -> Vec<Tid> {
+        #[cfg(debug_assertions)]
+        {
+            if self.in_order {
+                debug_assert!(self.last.as_deref().is_none_or(|l| l < key), "a load said in order isn't");
+            }
+            self.last = Some(key.to_vec());
+        }
+        if let Some((est, bulk, txn)) = &mut self.est {
+            let tid = est.add_in(len, heap_fillfactor(self.t), Some((bulk, (self.t.oid, *txn))), Put::Row(Some(key)));
+            est.writes += 1;
+            return vec![tid.expect("a fresh heap places every row")];
+        }
+        self.buf.push((key.to_vec(), len, exts));
+        if self.buf.len() <= max_versions() {
+            return Vec::new();
+        }
         // Too big to model: each row's TID as the estimate places it, for the caller to
         // store with it (as a modelled heap's), so its ctid and heap order are PostgreSQL's
         // whatever the table's key. Rows in key order are as stored.
         // (A bulk insert skipping the free space map, as the modelled heap's: its
         // extensions' pages past the last row stay new.)
-        let ff = heap_fillfactor(t);
+        let ff = heap_fillfactor(self.t);
         let mut est = EstHeap {
-            order: if rows.is_sorted_by(|a, b| a.0 < b.0) { EstOrder::InOrder } else { EstOrder::Placed },
+            order: if self.in_order { EstOrder::InOrder } else { EstOrder::Placed },
             ..EstHeap::default()
         };
         // (Its last page stays the transaction's target: its own writes go on there.)
         let txn = ctx.txn.borrow().id;
         let mut bulk: FastMap<(u32, u64), Bulk> = FastMap::default();
-        bulk.insert((t.oid, txn), Bulk { mode: InsertMode::bulk().with_fillfactor(heap_fillfactor(t)), defer: None });
-        let tids = rows
-            .iter()
-            .map(|(k, r)| {
-                let len = layout(t, r, ctx, &HashSet::new()).0;
-                let tid = est.add_in(len, ff, Some((&mut bulk, (t.oid, txn))), Put::Row(Some(k)));
+        bulk.insert((self.t.oid, txn), Bulk { mode: InsertMode::bulk().with_fillfactor(ff), defer: None });
+        let tids = std::mem::take(&mut self.buf)
+            .into_iter()
+            .map(|(k, len, _)| {
+                let tid = est.add_in(len, ff, Some((&mut bulk, (self.t.oid, txn))), Put::Row(Some(&k)));
                 est.writes += 1;
                 tid.expect("a fresh heap places every row")
             })
             .collect();
-        est.skip_fsm = true;
-        untrack(&ctx.sess.db, t, Some(est));
-        return tids;
+        self.est = Some((est, bulk, txn));
+        tids
     }
-    let xid = if rows.is_empty() {
-        0
-    } else {
-        ctx.txn.borrow_mut().cur_xid()
-    };
-    let layouts: Vec<(usize, Vec<NewExt>)> = rows
-        .iter()
-        .map(|(_, r)| layout(t, r, ctx, &HashSet::new()))
-        .collect();
-    let xids = ctx.sess.db.xids();
-    let mut rf = ctx.sess.db.relfiles.of(t.oid).write();
-    rf.untracked.remove(&t.oid);
-    if rf.estimated.remove(&t.oid).is_some() {
-        estkeep::gone(&ctx.sess.db, &mut rf, t.oid);
-        ctx.sess.db.relfiles.pages.lock().forget(t.oid);
-    }
-    forget(&mut rf, t);
-    let RelFiles {
-        heaps,
-        btrees,
-        toast,
-        ..
-    } = &mut *rf;
-    let mut h = Heap::new(heap_fillfactor(t));
-    let mut mode = InsertMode::bulk().with_fillfactor(heap_fillfactor(t));
-    mode.frozen = frozen;
-    let tt = toast.entry(t.oid).or_default();
-    let mut tids = Vec::with_capacity(rows.len());
-    for ((k, _), (len, exts)) in rows.iter().zip(layouts) {
-        if !exts.is_empty() {
-            let saved = save_toast(heaps, btrees, tt, &Vis::new(xids).with_multis(&ctx.sess.db.multis), t.toast, exts, xid, false);
-            tt.rows.insert(k.clone(), saved);
+
+    /// The load's end: an estimated heap's estimate installed; else the rows modelled, their
+    /// TIDs returned.
+    pub fn finish(self, ctx: &ExecCtx) -> Vec<Tid> {
+        let t = self.t;
+        if let Some((mut est, _, _)) = self.est {
+            est.skip_fsm = true;
+            untrack(&ctx.sess.db, t, Some(est));
+            return Vec::new();
         }
-        tids.push(h.insert(k, len, xid, 0, &mut mode));
+        let rows = self.buf;
+        let xid = if rows.is_empty() {
+            0
+        } else {
+            ctx.txn.borrow_mut().cur_xid()
+        };
+        let xids = ctx.sess.db.xids();
+        let mut rf = ctx.sess.db.relfiles.of(t.oid).write();
+        rf.untracked.remove(&t.oid);
+        if rf.estimated.remove(&t.oid).is_some() {
+            estkeep::gone(&ctx.sess.db, &mut rf, t.oid);
+            ctx.sess.db.relfiles.pages.lock().forget(t.oid);
+        }
+        forget(&mut rf, t);
+        let RelFiles {
+            heaps,
+            btrees,
+            toast,
+            ..
+        } = &mut *rf;
+        let mut h = Heap::new(heap_fillfactor(t));
+        let mut mode = InsertMode::bulk().with_fillfactor(heap_fillfactor(t));
+        mode.frozen = self.frozen;
+        let tt = toast.entry(t.oid).or_default();
+        let mut tids = Vec::with_capacity(rows.len());
+        for (k, len, exts) in rows {
+            if !exts.is_empty() {
+                let saved = save_toast(heaps, btrees, tt, &Vis::new(xids).with_multis(&ctx.sess.db.multis), t.toast, exts, xid, false);
+                tt.rows.insert(k.clone(), saved);
+            }
+            tids.push(h.insert(&k, len, xid, 0, &mut mode));
+        }
+        heaps.insert(t.oid, h);
+        tids
     }
-    heaps.insert(t.oid, h);
-    tids
 }
 
 /// Rows (by data key) in the order of their heap TIDs where the table's heap is modelled
