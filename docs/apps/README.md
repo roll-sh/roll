@@ -9043,6 +9043,14 @@ feature/roll-search 7f92c2f28, the held apps work being wip/roll-apps-next (pair
 
 ## Next
 
+**State, 2026-12-20: paused at the user's word.** Nothing is being worked on and nothing is in
+flight. The last landings were an environment's own data by default, made and masked as roll
+previews makes a preview's (#3046, with roll previews' #3054, #3067 and #3076); members reaching
+an environment's own data only once every copy is known to be masked under today's rules, a
+skipped resource leaving the environment deployable, and one copy per environment and resource
+(#3082); and an environment's region and outbound IPs, the contract and a self-hosted node's
+answer (#3081). The list below is where to pick up.
+
 Ranked; the top item not marked *waiting* is what's being worked on. Reviews on
 2026-11-13 and 2026-11-14 (a second product review of the experience, a product review of what one engineer can close here now, bugs and security in the newest work, the product against Railway, Render, Fly,
 Vercel, Cloud Run and Heroku, and integration with the other branches' heads) set this order;
