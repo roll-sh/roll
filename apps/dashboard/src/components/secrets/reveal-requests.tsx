@@ -127,7 +127,7 @@ function RevealRow({ env, request: r, onChanged }: { env: Environment; request: 
   const { dir, me } = usePeople();
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
-  const decide = async (verdict: "approve" | "deny") => {
+  const decide = async (verdict: "approve" | "deny" | "withdraw") => {
     setBusy(true);
     setError(null);
     try {
@@ -152,7 +152,7 @@ function RevealRow({ env, request: r, onChanged }: { env: Environment; request: 
         <span className={r.kind === "lasting" ? "" : "font-mono"}>{r.what}</span>
         <span className="text-muted"> · {r.reason}</span>
       </span>
-      <span className={r.state === "approved" ? "text-accent" : "text-muted"}>{r.state === "approved" ? (r.yours ? (r.kind === "lasting" ? "approved: make it once" : "approved: reveal it once") : "approved") : r.yours ? "waiting for another person" : r.state}</span>
+      <span className={r.state === "approved" ? "text-accent" : "text-muted"}>{r.state === "approved" ? (r.yours ? (r.kind === "lasting" ? "approved: make it once" : "approved: reveal it once") : "approved") : r.yours && r.state === "open" ? "waiting for another person" : r.state}</span>
       <span className="text-[11.5px] text-subtle">{ago(r.created_at)}</span>
       {r.may_decide && (
         <>
@@ -163,6 +163,11 @@ function RevealRow({ env, request: r, onChanged }: { env: Environment; request: 
             Deny
           </button>
         </>
+      )}
+      {r.may_withdraw && (
+        <button type="button" className={dangerButton} disabled={busy} onClick={() => void decide("withdraw")} title="Take the approval back before it's used">
+          Withdraw
+        </button>
       )}
       {error && (
         <span role="alert" className="w-full text-[11.5px] text-danger">

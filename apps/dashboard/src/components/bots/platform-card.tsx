@@ -9,7 +9,7 @@ import type { Answering } from "./request-answer";
 
 /**
  * A bot's call on roll's platform that asks its person (docs/code/bots.md §5.14): one line saying
- * what and where ("Create Redis cache in project Shop"), Yes and No. The call's route and tool are
+ * what and where ("Create Redis cache in project Shop · production"), Yes and No. The call's route and tool are
  * the line's tooltip, never on the surface; a lend says the value isn't shown, to the bot or here.
  * Its arguments are on the approvals page, linked when it matters: the bot read something from
  * outside first, or deciding it takes a fresh second factor.
@@ -67,6 +67,7 @@ export function AskWords({ line: a, className = "" }: { line: AskLine; className
             {" "}in project <span className="font-medium text-fg">{a.project}</span>
           </>
         )}
+        {a.environment && <span className="text-muted"> · {a.environment}</span>}
         {a.hidden && <span className="text-subtle"> · value not shown</span>}
       </span>
     </p>
