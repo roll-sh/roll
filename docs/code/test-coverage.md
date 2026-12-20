@@ -7,10 +7,14 @@ roll's reviewer. `pnpm test:code` runs them (about 640 Rust tests across the cod
 side by side in about 20 s warm, and about 630 vitest tests for the dashboard); `--docker` adds Postgres,
 real Docker previews and the cluster of real `rolld` containers, `--stress` the throughput runs.
 
-GitHub Actions uses `.github/workflows/ci.yml` for pull requests and merge groups. Its merge
-gate finishes in under a minute: Rust smoke tests, TypeScript checks (TypeScript 7), the dashboard's
+GitHub Actions uses `.github/workflows/ci.yml` for pull requests and merge groups. Its smoke jobs
+finish in under a minute: Rust smoke tests, TypeScript checks (TypeScript 7), the dashboard's
 vitest suite in three shards, its node tests, the desktop app's tests, and script/workflow validation,
-each job in parallel with a two-minute timeout. It does not run the full feature map before merging.
+each job in parallel with a two-minute timeout. Its `server` jobs build the server the smoke tests
+don't: `cargo check --tests` of code-control, rolld, agent-host, roll-mcp and roll-access, rolld's
+own tests with this map's `coverage_map`, and roll-mcp's lib tests with roll-access's `access`
+suite. They start from main's build of roll's crates (`scripts/ci-workspace-cache.sh`) and take
+about 8 minutes when code-control changed, 2 to 4 otherwise. It does not run the full feature map before merging.
 The full code suite remains available manually in `.github/workflows/code.yml`; the other
 service workflows are also manual. Docker matrices, conformance and stress tests run there.
 
