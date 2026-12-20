@@ -925,7 +925,7 @@ impl Db {
         ] {
             sql.ensure_schema(schema)?;
         }
-        for (table, column, decl) in COLUMNS.iter().chain(crate::bots::COLUMNS) {
+        for (table, column, decl) in COLUMNS.iter().chain(crate::bots::COLUMNS).chain(crate::bots::platform::COLUMNS) {
             sql.add_column(table, column, decl)?;
         }
         // A goal's children are read by their parent (bots.md §5.7); the column is newer than

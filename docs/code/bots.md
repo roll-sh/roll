@@ -1593,7 +1593,19 @@ Products are `DEFAULT_PRODUCTS` (apps, nosql, observability, postgres, previews,
 search, secrets, storage, streams, tasks, workspace) as far as the deployment runs them. Never
 `code` and `agents` (they're the `roll` server's, under their own policy), `access` (a bot would
 make tokens and decide approvals), `mcp` (the gateway's upstreams hold people's own sign-ins) or
-`packages` (the registry decides its own callers). Projects are every project the person reaches,
+`packages` (the registry decides its own callers). The one exception is the person's own
+connections, below.
+
+**The person's own connections** (their Linear, their Notion: docs/mcp.md, "A person's own
+connections"; decided 2026-12-20). A personal bot's turn acting as its own person (`acting_person`,
+the grant's user) gets a rule for the gateway's upstreams they're connected to now (their own, and
+the deployment's that take a person's sign-in; never a project's): `read` and `write` allowed,
+`delete` asked, and `write` asked too once the turn holds outside text (`platform::rules`,
+`bot_platform_grants.connections`). None for a turn whose prompt held outside text, an org's bot, or
+the bot asked by anyone else; in an org's space their own bot still works as them, with their
+connections. The gateway asks roll code on every call whether the turn's bot is its person's own
+(`Code::personal_bot_of`, never cached), so a rule alone never carries anyone's sign-in to another
+bot. The prompt names them (`linear__…` on the `platform` server), never a token. Projects are every project the person reaches,
 and new ones (`"*"`), unless the setting names some: then only those, and no new project.
 A routine's turn gets its routine's standing approvals (§5.12, `unattended::standing_for_turn`,
 checked again as the grant is made, still within the person) on the grant itself
@@ -2623,6 +2635,16 @@ bot (whose home is that person's machine). The turn records how many it loaded
 (`loaded.preferences`), never the text. The per-person parts of the prompt come last, after the
 repo's files.
 
+**Connections.** `save_to_profile` with `{kind: "connection", service}` (a known server: `linear`)
+or `{kind: "connection", url, name?}` makes a card in the person's own chat ("Connect your Linear",
+`profile_connect: {service, url, name, shown}`), only from their own bot (403 `not_personal` for an
+org's), in their own chat, from a turn that holds nothing untrusted (as every profile write). The card's
+Sign in starts their sign-in in their session (`POST /v1/mcp/me/connections`) and lands back in the
+chat, where it's answered `connected` (409 `not_connected` until they are). The connection itself is
+the gateway's (docs/mcp.md, "A person's own connections"), listed with Disconnect as "Your
+connections" on their profile page. The bot never sees a token: from its next turn it finds the
+tools.
+
 **Bot tools** (one route each, §9.3): `save_to_profile` (`POST …/bots/{handle}/profile`),
 `read_my_profile` (`GET`), `forget_from_profile` (`DELETE …/profile/{id}`). They act for the
 turn's principal only; anyone else (the bot's admins, another bot, the person's own token) is a
@@ -2773,7 +2795,7 @@ its own catalogue row: today the prefix row `/v1/code/agents/{owner}/` decides b
 | `POST …/bots/{handle}/actions/{id}/undo` | the turn's person, an admin; in their session (§4.2) | → `BotAction` | 403 for a bot, `needs_session` for any other token; 404; 409 `undone`, `in_use`, `not_undoable` | W, session only |
 | `POST …/bots/requests/{id}/answer` | the request's person, or any writer when it names none; in their session (§4.2) | `{option, text}` → `BotRequest` | 403 `needs_session` (a token), `not_your_card` (a GitHub import card, §4.6, answered by anyone but its person); 409 `answered`, 410 `expired` | W, session only |
 | `GET …/bots/{handle}/profile` | bot (its turn, for its person only) | → `BotProfileRead` (notes only in the person's own chat, and only while it reads their preferences) | 403 `not_a_turn` | R |
-| `POST …/bots/{handle}/profile` | bot, in its person's own chat, from a turn that holds nothing untrusted (row or live mark) | `{kind: "preference" \| "note", text}` → 201 `{status: "waiting_on_person", entry (pending), action, approval}`; `{kind: "secret", name}` → 202 `{status: "waiting_on_person", approval}` | 400 (a value sent, a name past 64), 403 `not_your_chat`, `untrusted_turn`, `not_a_turn`, `flow_guard`; 409 `no_secrets`, `profile_project`; 413; 429 `too_many_pending` (20 waiting), `too_many_cards` (10 open) | W, `flow_holds` |
+| `POST …/bots/{handle}/profile` | bot, in its person's own chat, from a turn that holds nothing untrusted (row or live mark) | `{kind: "preference" \| "note", text}` → 201 `{status: "waiting_on_person", entry (pending), action, approval}`; `{kind: "secret", name}` → 202 `{status: "waiting_on_person", approval}`; `{kind: "connection", service \| url, name?}` (their own bot only) → 202 `{status: "waiting_on_person", approval}`, the connection's card | 400 (a value sent, a name past 64, neither or both of service and url), 403 `not_your_chat`, `untrusted_turn`, `not_a_turn`, `not_personal`, `flow_guard`; 409 `no_secrets`, `profile_project`, `no_platform`; 413; 429 `too_many_pending` (20 waiting), `too_many_cards` (10 open) | W, `flow_holds` |
 | `DELETE …/bots/{handle}/profile/{id}` | as above | → `{status: "forgotten", action}` | 403, 404 | W |
 | `GET …/bots/{handle}/github/repos?q=&into=` | bot (its own turn, any turn, §4.6) | → `{status: "ok", owner, installations, repos, install_url, truncated}`, `{status: "install_app", reason: "not_installed", owner, text}` or `{status: "unavailable"}` | 403 `not_a_bot`, `not_yours`, `not_a_turn`, `github_off`, `no_person`, `outside_its_org`, `beyond_your_rights`; 404 without roll's GitHub App | R |
 | `POST …/bots/{handle}/github/import` | bot (its own turn, §4.6) | `{repo, installation_id?, into?, name?, level?, visibility?}` → 202 `{status: "awaiting_approval", request}`, 200 `{status: "install_app" \| "not_in_connection" \| "already_imported" \| "unavailable", …}` | as above, and 403 `personal_bots_off`, `personal_work_off`, `not_your_space`; 400 `bad_visibility`; 409 `name_taken` | W |
