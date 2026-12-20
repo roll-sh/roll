@@ -1028,13 +1028,14 @@ fn a_sorted_unions_hash_phase_stays_within_hash_mem() {
     // (the UNION's first arm's column, its groups, the small work_mem, whether the numbers
     // are written out there and whether the phase is left for the groups' bytes. A hash_mem
     // of 128 kB is under 300,000 numbers of one byte or two; one of 1 MB is over them and
-    // under 3,500 groups of 600 bytes; 60 wide values in the first arm's 150,000 rows fill
-    // it with numbers before the second arm's 2,500 fill it with groups.)
+    // under 3,500 groups of 600 bytes; 65 wide values in the first arm's 150,000 rows fill
+    // it with numbers before the second arm's 2,500 fill it with groups, and 60 of them come
+    // only in rows whose numbers are in the file by then: read back wrong, they'd be gone.)
     for (a, col, groups, small, writes, leaves) in [
         ("n", "n", 75, "64kB", true, false),
         ("m", "m", 320, "64kB", true, false),
         ("w", "w", 3500, "512kB", false, true),
-        ("md5((id % 60)::text)::char(600)", "w", 2560, "64kB", true, true),
+        ("md5((CASE WHEN id <= 50000 THEN id % 60 ELSE 60 + id % 5 END)::text)::char(600)", "w", 2565, "64kB", true, true),
     ] {
         let union = format!("SELECT {a} FROM sh_a UNION SELECT {col} FROM sh_b ORDER BY 1");
         q(&mut s, "SET work_mem = '64MB'").unwrap();
