@@ -1,6 +1,7 @@
-import { FolderInput, KeyRound, UserRound } from "lucide-react";
-import { useState, type CSSProperties } from "react";
-import type { BotRequest, ProfileSecretRequest } from "@/lib/bots-api";
+import { FolderInput, KeyRound, Plug, UserRound } from "lucide-react";
+import { useEffect, useRef, useState, type CSSProperties } from "react";
+import type { BotRequest, ProfileConnectRequest, ProfileSecretRequest } from "@/lib/bots-api";
+import { authorizeHref, connectLanding, leave, myConnectionsApi, withoutLanding } from "@/lib/my-connections";
 import { errorText } from "@/lib/error-text";
 import { Busy } from "./session-parts";
 import { submitAnswer, type Answering } from "./request-answer";
@@ -175,6 +176,72 @@ export function ConfirmCard({ request: r, handle, answering: x }: { request: Bot
       {x.error && (
         <p role="alert" className="mt-1.5 pl-[22px] text-[12px] text-danger">
           {x.error}
+        </p>
+      )}
+    </div>
+  );
+}
+
+/**
+ * A connection's card (docs/mcp.md, "A person's own connections"): "Connect your Linear", one
+ * press that signs them in at the service itself and lands back here, where it's answered
+ * `connected` so the bot finds its tools from its next turn. "Not now" declines.
+ */
+export function ConnectCard({ request: r, handle, answering: x }: { request: BotRequest & { profile_connect: ProfileConnectRequest }; handle: string; answering: Answering }) {
+  const c = r.profile_connect;
+  const [leaving, setLeaving] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+  // Back from the sign-in, on this page: the card says how it went, once, and the address is tidied.
+  const landed = useRef(false);
+  useEffect(() => {
+    if (landed.current || r.state !== "open") return;
+    const l = connectLanding(window.location.search);
+    if (!l || l.upstream !== c.name) return;
+    landed.current = true;
+    window.history.replaceState(window.history.state, "", window.location.pathname + withoutLanding(window.location.search) + window.location.hash);
+    if (l.outcome === "connected") void x.answer("connected", "Connected");
+    else setError(l.outcome === "denied" ? `You didn't allow roll at ${c.shown}, so nothing was connected.` : `The sign-in to ${c.shown} didn't finish. Try again.`);
+  }, [r.state, c.name, c.shown, x]);
+  const signIn = async () => {
+    setLeaving(true);
+    setError(null);
+    try {
+      const started = await myConnectionsApi.start(c, window.location.pathname + withoutLanding(window.location.search));
+      if (started.connected) {
+        setLeaving(false);
+        return void x.answer("connected", "Connected");
+      }
+      const to = started.authorize_url ? authorizeHref(started.authorize_url) : null;
+      if (!to) throw new Error(`${c.shown} gave no page to sign in on.`);
+      leave.to(to);
+    } catch (e) {
+      setError(errorText(e));
+      setLeaving(false);
+    }
+  };
+  const shown = error ?? x.error;
+  return (
+    <div role="group" aria-label={`@${handle} asks: ${r.title}`} style={rising} className={card}>
+      <div className="flex flex-wrap items-center gap-x-3 gap-y-2">
+        <p className="flex min-w-0 flex-1 basis-60 items-baseline gap-2 text-[13.5px] text-fg/90">
+          <Plug aria-hidden strokeWidth={1.5} className="size-3.5 shrink-0 translate-y-[2px] text-subtle" />
+          <span className="min-w-0 text-pretty">{r.title}</span>
+        </p>
+        <div className="ml-auto flex shrink-0 flex-wrap items-center gap-1.5">
+          <button type="button" disabled={x.busy !== null || leaving} onClick={() => void x.answer("decline", "Not now")} className={`${button} border border-line text-fg/85 hover:border-line-2 hover:text-fg`}>
+            {x.busy === "decline" ? <Busy on>Not now</Busy> : "Not now"}
+          </button>
+          <button type="button" disabled={x.busy !== null || leaving} onClick={() => void signIn()} className={`${button} bg-fg text-bg hover:opacity-90`}>
+            {leaving || x.busy === "connected" ? <Busy on>Signing in</Busy> : `Sign in to ${c.shown}`}
+          </button>
+        </div>
+      </div>
+      <p className="mt-1 pl-[22px] text-[12px] text-subtle">
+        You sign in at {c.shown} itself. It&apos;s yours and your own bots&apos; alone, as you: no org&apos;s bots, admins or members use it. Disconnect it in your profile.
+      </p>
+      {shown && (
+        <p role="alert" className="mt-1.5 pl-[22px] text-[12px] text-danger">
+          {shown}
         </p>
       )}
     </div>
