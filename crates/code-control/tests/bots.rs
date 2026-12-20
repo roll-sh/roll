@@ -702,7 +702,9 @@ impl Home {
         let lost_keys: Arc<AtomicBool> = Arc::default();
         let time_out: Arc<AtomicBool> = Arc::default();
         let quit: Arc<tokio::sync::Notify> = Arc::default();
-        let (stall, stalled, answered): (Arc<AtomicBool>, Arc<Mutex<Vec<String>>>, Arc<Mutex<Vec<String>>>) = Default::default();
+        let stall: Arc<AtomicBool> = Arc::default();
+        let stalled: Arc<Mutex<Vec<String>>> = Arc::default();
+        let answered: Arc<Mutex<Vec<String>>> = Arc::default();
         let home = Home {
             machine: machine.clone(),
             commands: commands.clone(),
