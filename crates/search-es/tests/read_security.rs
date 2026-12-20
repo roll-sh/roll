@@ -3881,7 +3881,11 @@ async fn a_loopback_remote_reads_exactly_as_the_local_request() {
                     };
                     assert!(s == 200 && tags(&text) == expected, "a loopback and a link that is skipped, {reader}, {index}/{path}: {s} {text}");
                 } else {
-                    assert!((400..500).contains(&s) && !text.contains("t1") && !text.contains(r#""count""#), "a loopback and a link, {reader}, {index}/{path}: {s} {text}");
+                    // The gate's own refusal by the names as written for a reader it can
+                    // refuse (a 403); a role on every name and a superuser pass it and are
+                    // refused after it (a 400).
+                    let refused = if matches!(reader, "a reader" | "a role query") { 403 } else { 400 };
+                    assert!(s == refused && !text.contains("t1") && !text.contains(r#""count""#), "a loopback and a link, {reader}, {index}/{path}: {s} {text}");
                 }
             }
         }
