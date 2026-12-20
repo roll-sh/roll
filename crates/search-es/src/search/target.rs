@@ -104,8 +104,20 @@ pub(super) fn planned_targets(ctx: &Ctx, st: &ClusterState, req: &SearchRequest,
     Ok(out)
 }
 
-/// The shards a request that reads as a search does reads (`_count`, a scroll, a point in
-/// time): [`planned_targets`] when its expressions name a remote, the local shards otherwise.
+/// The shards a count reads on this node, which are a search's: [`planned_targets`] when its
+/// expressions name a remote, the local shards otherwise. A linked remote's own expressions
+/// were counted there before this ([`crate::remote::links::search`]); a pattern a link shares
+/// with a loopback (`*:items`) is authorized locally, whole, and reads the loopback only, as
+/// a search of it does.
+pub fn counted_targets(ctx: &Ctx, st: &ClusterState, req: &SearchRequest) -> EsResult<Vec<Target>> {
+    match crate::remote::plan(ctx.cluster, st, &req.indices)? {
+        Some(plan) => planned_targets(ctx, st, req, &plan),
+        None => super::shard_targets(ctx.cluster, st, req),
+    }
+}
+
+/// The shards a scroll or a point in time opened here reads:
+/// [`planned_targets`] when its expressions name a remote, the local shards otherwise.
 /// Only loopbacks are read here. A linked remote has its own search ([`crate::remote::links`]),
 /// which these requests don't make: naming one is refused, as naming any remote was.
 pub fn reader_targets(ctx: &Ctx, st: &ClusterState, req: &SearchRequest) -> EsResult<Vec<Target>> {

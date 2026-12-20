@@ -3693,7 +3693,13 @@ the rest are skipped by the tests' own prerequisites.
   field level security) before any cluster searches, as on 9.5.5: a remote is sent the
   values, and a name that isn't there is a 404 whatever the remote holds (roll sent the
   remote the name, which it resolved against its own indices). On the OpenSearch dialect a
-  remote is still sent the query as written. Not across clusters yet: suggesters.
+  remote is still sent the query as written. `_search/template` and `_count` cross a link as
+  the searches they are, as on 9.5.5 (run on two linked nodes): the remote's part is read
+  under the reader's `remote_indices` there, their role query and field security too; a
+  reader with none is a 200 with the remote skipped (`_clusters.skipped: 1`, a count of 0
+  over 0 shards), never a 403; an index the remote lacks is its part skipped; a count's
+  `q`, `min_score` and `terminate_after` go with it. roll answered a template with nothing
+  searched there and a count with a 400. Not across clusters yet: suggesters.
 - ES|QL across clusters (README.md, "Cross-cluster search") differs from Elasticsearch 9.5.5
   where roll plans per cluster rather than sending one physical plan: a field mapped with
   different types on different clusters is unsupported (null) in every cluster's part, where
