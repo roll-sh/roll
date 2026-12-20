@@ -232,6 +232,64 @@ a363c_of | 4 | d | integer | f
 > DROP TABLE a363c_t
 -- DROP TABLE
 
+> CREATE TYPE a363c_t1 AS (a int, b int)
+-- CREATE TYPE
+
+> CREATE TABLE a363c_h (c a363c_t1)
+-- CREATE TABLE
+
+> INSERT INTO a363c_h VALUES (ROW(7, 8))
+-- INSERT 0 1
+
+> CREATE VIEW a363c_v AS SELECT (c).a AS a FROM a363c_h
+-- CREATE VIEW
+
+> CREATE TYPE a363c_t3 AS (f int, g a363c_v, k int)
+-- CREATE TYPE
+
+> CREATE TABLE a363c_u (r a363c_t3)
+-- CREATE TABLE
+
+> INSERT INTO a363c_u VALUES (ROW(1, ROW(2), 4))
+-- INSERT 0 1
+
+> ALTER TYPE a363c_t1 DROP ATTRIBUTE a
+ERROR 2BP01: cannot drop column a of composite type a363c_t1 because other objects depend on it
+DETAIL: view a363c_v depends on column a of composite type a363c_t1
+DETAIL: column g of composite type a363c_t3 depends on type a363c_v
+HINT: Use DROP ... CASCADE to drop the dependent objects too.
+
+> ALTER TYPE a363c_t1 DROP ATTRIBUTE a CASCADE
+NOTICE 00000: drop cascades to 2 other objects
+DETAIL: drop cascades to view a363c_v
+DETAIL: drop cascades to column g of composite type a363c_t3
+-- ALTER TYPE
+
+> SELECT r, (r).k FROM a363c_u
+r:user | k:int4
+(1,4) | 4
+-- SELECT 1
+
+> SELECT c FROM a363c_h
+c:user
+(8)
+-- SELECT 1
+
+> SELECT attrelid::regclass, attnum, attname, atttypid::regtype, attisdropped FROM pg_attribute WHERE attrelid IN ('a363c_t1'::regclass, 'a363c_t3'::regclass) AND attnum > 0 ORDER BY 1, 2
+attrelid:regclass | attnum:int2 | attname:name | atttypid:regtype | attisdropped:bool
+a363c_t1 | 1 | ........pg.dropped.1........ | - | t
+a363c_t1 | 2 | b | integer | f
+a363c_t3 | 1 | f | integer | f
+a363c_t3 | 2 | ........pg.dropped.2........ | - | t
+a363c_t3 | 3 | k | integer | f
+-- SELECT 5
+
+> DROP TABLE a363c_u, a363c_h
+-- DROP TABLE
+
+> DROP TYPE a363c_t3, a363c_t1
+-- DROP TYPE
+
 > DROP TYPE a363c_ty, a363c_ct, a363c_in
 -- DROP TYPE
 

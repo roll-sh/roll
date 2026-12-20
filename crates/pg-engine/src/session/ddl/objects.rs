@@ -6218,7 +6218,7 @@ impl Ddl<'_, '_> {
                             self.cat.drop_comment(c.relid, c.attnum(i));
                             let layout: super::composite::Layout = (0..c.fields.len()).filter(|k| *k != i).map(Some).collect();
                             c.drop_field(i);
-                            if self.altering_attributes {
+                            if self.altering_attributes == Some(ty) {
                                 self.cat.composites.insert(ty, Arc::new(c));
                             } else {
                                 self.retype_composite(c, layout)?;

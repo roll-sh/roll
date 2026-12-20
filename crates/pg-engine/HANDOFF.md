@@ -28189,6 +28189,11 @@ the comments, which are kept by number and so moved to the next attribute.
   comment stayed in pg_description after ALTER TYPE ... DROP ATTRIBUTE; and DROP TYPE ... CASCADE that takes an
   attribute with it left the stored rows of the type as they were, the dropped attribute's value still in them
   (`(1,x,3)` where 18.6 shows `(1,3)`; it goes through `retype_composite` now, as DROP ATTRIBUTE does).
+  ALTER TYPE ... DROP ATTRIBUTE reaches the same code and rewrites the rows once itself, so it says which type
+  it alters (`Ddl::altering_attributes`, that type's oid) and only that type's attributes are left to it
+  (cand/a363-38b, agent 361's review: as a plain flag it also left alone an attribute of another type the same
+  cascade reached, a view's row type's with the view reading the dropped attribute, and that type's stored rows
+  kept the field: `(1,"(2)",4)` for 18.6's `(1,4)`; the golden has the case).
 - Golden `a363_composite_dropped_attribute` (18.6): pg_attribute and relnatts through drops, an add after a
   drop, several commands in one statement, a rename and a new type, pg_depend, pg_describe_object,
   pg_identify_object, information_schema.attributes, pg_description, values through it all, a cascade's drop,

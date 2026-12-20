@@ -101,12 +101,12 @@ impl Ddl<'_, '_> {
                             .and_then(|c| c.fields.iter().position(|(n, _)| *n == cmd.name));
                         match at {
                             Some(a) => {
-                                self.altering_attributes = true;
+                                self.altering_attributes = Some(comp.oid);
                                 let r = self.drop_objects(
                                     &[(crate::catalog::depend::REL, comp.relid, comp.attnum(a))],
                                     cascade,
                                 );
-                                self.altering_attributes = false;
+                                self.altering_attributes = None;
                                 r?
                             }
                             None => self.drop_attribute_dependents(&comp, layout[i].unwrap_or(i), cascade)?,

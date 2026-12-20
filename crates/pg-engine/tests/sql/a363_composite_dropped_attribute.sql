@@ -53,5 +53,21 @@ ALTER TYPE a363c_ty ADD ATTRIBUTE d int CASCADE;
 SELECT attrelid::regclass, attnum, attname, atttypid::regtype, attisdropped FROM pg_attribute WHERE attrelid IN ('a363c_ty'::regclass, 'a363c_of'::regclass) AND attnum > 0 ORDER BY 1, 2;
 DROP TABLE a363c_of;
 DROP TABLE a363c_t;
+-- ALTER TYPE ... DROP ATTRIBUTE CASCADE that reaches an attribute of another type (of a view's row type, the view
+-- reading the dropped attribute; agent 361's review): that type's stored rows lose the field too.
+CREATE TYPE a363c_t1 AS (a int, b int);
+CREATE TABLE a363c_h (c a363c_t1);
+INSERT INTO a363c_h VALUES (ROW(7, 8));
+CREATE VIEW a363c_v AS SELECT (c).a AS a FROM a363c_h;
+CREATE TYPE a363c_t3 AS (f int, g a363c_v, k int);
+CREATE TABLE a363c_u (r a363c_t3);
+INSERT INTO a363c_u VALUES (ROW(1, ROW(2), 4));
+ALTER TYPE a363c_t1 DROP ATTRIBUTE a;
+ALTER TYPE a363c_t1 DROP ATTRIBUTE a CASCADE;
+SELECT r, (r).k FROM a363c_u;
+SELECT c FROM a363c_h;
+SELECT attrelid::regclass, attnum, attname, atttypid::regtype, attisdropped FROM pg_attribute WHERE attrelid IN ('a363c_t1'::regclass, 'a363c_t3'::regclass) AND attnum > 0 ORDER BY 1, 2;
+DROP TABLE a363c_u, a363c_h;
+DROP TYPE a363c_t3, a363c_t1;
 DROP TYPE a363c_ty, a363c_ct, a363c_in;
 DROP DOMAIN a363c_d;
