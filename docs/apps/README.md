@@ -4079,11 +4079,11 @@ a preview's is roll previews' to branch: both are refused (400)
   or a mask that fails or refuses (a schema past roll previews' column cap): no branch, that
   database left out, never production's, its answer's `data.failed` and its log saying why in
   roll previews' words, and a deploy fails with that reason before anything starts. A resource
-  the settings leave out (`skip`, or a data mode its kind hasn't, such as `schema` for Redis) is left out of the environment for good (review 37,
-  finding 2): it gets no copy of it, never production's, its answer's `data.left_out` and its
-  deploy's log say why, the deploy goes on without it, and each deploy asks the settings again.
-  On a node without roll previews (no roll code: `ROLL_PRODUCTS=postgres,apps`)
-  nothing masks a copy: a branch is a full one, its record says it isn't masked, and the
+  the settings leave out (`skip`, or a data mode its kind hasn't, such as `schema` for Redis) is
+  left out of the environment for good (review 37, finding 2): it gets no copy of it, never
+  production's, its answer's `data.left_out` and its deploy's log say why, the deploy goes on
+  without it, and each deploy asks the settings again. On a node without roll previews (no roll
+  code: `ROLL_PRODUCTS=postgres,apps`) nothing masks a copy: a branch is a full one, its record says it isn't masked, and the
   environment stays protected for members as one sharing production's is (an admin's copy, never a
   developer's). Its branch is made again, masked, only by `--data none` then `--data branch` once
   roll previews runs there.
