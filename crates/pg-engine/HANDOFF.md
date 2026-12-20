@@ -46304,6 +46304,21 @@ test-full.py's older checks asked this process, just after a wrapper's exit, whe
 suite's wait still ran, and lost to the wait's next reading on a loaded machine: it compares
 the two ends' own timestamps now.
 
+**A measurement takes its lane before it asks for a quiet moment** (cand/a363-41; agent 356
+found it). tools/lane.sh asked `train-wait.sh --measure` first and queued for its lane after:
+a measurement behind a long holder was admitted and marked as running while it only queued,
+so nothing was marked as waiting, the full suite began its next head, and the measurement
+started in the middle of that head when the lane came free (a356-32's readings were
+overlapped so); a batch train meanwhile waited its ten minutes for a measurement that had not
+started. Now the lane first: with it in hand the script waits for the train and the suite,
+marked as waiting (the suite lets it go before its next head, a train that has not begun lets
+it in, cand/a363-36), and is a marked measurement from there to its end. A holder that waits
+says so in the lane's holder file ("has the lane; waits for the batch train and the full
+suite"); whoever queues behind it would wait for the same train. The cost: a measurement
+that gets its lane during a head waits that head out, where it used to run overlapped.
+tools/test-full.py: a lane.sh queued behind its lane's holder, a head begun while it queues;
+the old order fails it (marked running, its command started under the head).
+
 **regress as pg_regress runs it** (cand/a363-17, an opt-in, not the gate's). `PGREGRESS_GROUPS=1`
 runs each `test:` line's files side by side on both servers. One run beside the schedule's
 order, same build: 265 s against 466 s, and 1,283 units newly differing in 38 files

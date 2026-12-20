@@ -129,11 +129,17 @@ cleanup() {
 }
 trap cleanup EXIT
 trap '[ -n "$CPID" ] && kill -TERM "-$CPID" 2>/dev/null; exit 130' INT TERM
-# No measurement under the batch train's or the full suite's load: wait for both before the
-# lane is taken (nobody waits behind a parked holder). From then until this script ends it is
-# marked as a measurement, and the full suite's crash and power stages wait for it
-# (tools/train-wait.sh --measure). LANE_NO_TRAIN_WAIT=1: neither.
-[ -n "${LANE_NO_TRAIN_WAIT:-}" ] || "$(dirname "$0")/train-wait.sh" --measure
+# The lane first, then the quiet moment. No measurement runs under the batch train's or the
+# full suite's load: with the lane in hand this waits for both (tools/train-wait.sh --measure),
+# marked as waiting meanwhile, so that the suite lets it go before its next head and a train
+# that has not begun lets it in; from then until this script ends it is marked as a
+# measurement, and the full suite's crash and power stages wait for it. The other way round
+# (until 2026-12-20: "nobody waits behind a parked holder") a measurement was admitted, and
+# marked as running, before it queued for its lane: behind a long holder it started whenever
+# the lane came free, in the middle of a head of the suite that had begun meanwhile (nothing
+# was marked as waiting, so the suite did not hold back), and trains waited their ten minutes
+# for a measurement that had not started. A holder that waits says so in the holder file;
+# whoever is behind it would wait for the same train. LANE_NO_TRAIN_WAIT=1: no wait for either.
 exec 8>>"$L.lock"
 if ! flock -n 8; then
   show
@@ -141,6 +147,10 @@ if ! flock -n 8; then
   flock 8
 fi
 rm -f "$L.queue/$$"
+if [ -z "${LANE_NO_TRAIN_WAIT:-}" ]; then
+  echo "$$ $(now) $WHO $max (has the lane; waits for the batch train and the full suite) $*" >"$L.holder"
+  "$(dirname "$0")/train-wait.sh" --measure 8>&-
+fi
 START=$(now)
 echo "$$ $START $WHO $max $*" >"$L.holder"
 echo "lane $x: taken by $WHO for at most ${max}s"

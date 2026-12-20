@@ -472,6 +472,36 @@ def check(script):
     subprocess.run(['sh', str(s.script.with_name('train-wait.sh')), '--measuring'], env=lane_env, capture_output=True, text=True, timeout=30)
     expect(lane.wait(timeout=30), 0, 'lane.sh\'s exit')
     assert time.time() - started >= 1.4, 'train-wait.sh --measuring returned while lane.sh\'s command ran'
+    # The lane first, then the quiet moment: a measurement queued behind its lane's holder is
+    # not admitted yet, so a head of the suite that begins while it queues is waited for when
+    # the lane comes free (admitted before it queued, it started in the middle of that head),
+    # marked as waiting meanwhile, for the suite to let it go before its next head.
+    q_env = dict(lane_env, PG_ENGINE_MEASURE_DIR=str(s.root / 'measure-queue'))
+    lock = Path(s.env['HOME']) / '.cache/lane-a.lock'
+    lock.parent.mkdir(parents=True, exist_ok=True)
+    holder = subprocess.Popen(['flock', str(lock), 'sleep', '3'])
+    time.sleep(0.5)
+    t0 = time.time()
+    lane = subprocess.Popen(['sh', str(s.script.with_name('lane.sh')), 'a', '30', 'sh', '-c', f'date +%s.%N >{s.root}/queued-started; sleep 0.5'],
+                            env=q_env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    time.sleep(1.0)
+    busy = subprocess.Popen(['sleep', '6'])
+    (s.bt / 'full/running').write_text(f"{busy.pid} {open(f'/proc/{busy.pid}/stat').read().rsplit(') ', 1)[1].split()[19]}\n")
+    holder.wait()
+    time.sleep(1.5)
+    waiting = sorted(p.name.split('.')[0] for p in (s.root / 'measure-queue').iterdir()) if (s.root / 'measure-queue').exists() else []
+    if busy.poll() is not None or waiting != ['waiting']:
+        # (Its own processes go with it: lane.sh's command in its group, then lane.sh.)
+        lane.terminate(); lane.wait(); busy.kill(); busy.wait()
+        raise AssertionError(f'with the lane, under a head of the suite: marked {waiting}')
+    busy.wait()
+    try:
+        expect(lane.wait(timeout=30), 0, 'the queued lane.sh\'s exit')
+    except subprocess.TimeoutExpired:
+        lane.kill(); lane.wait()
+        raise AssertionError('the queued lane.sh did not end')
+    started = float((s.root / 'queued-started').read_text())
+    assert started - t0 >= 6.4, f'a measurement queued for its lane ran its command {started - t0:.1f} s in, under a head of the suite begun while it queued'
     # A wrapper that asks train-wait.sh --measure itself and then runs tools/lane.sh (which asks
     # again), with a head of the suite begun in between: the head's crash and power stages wait
     # for the wrapper's mark, so lane.sh's call must not wait for the head (each stood waiting
