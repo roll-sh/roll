@@ -3,12 +3,29 @@
 use super::*;
 use crate::ports::Branched;
 
-/// What [`Engine::mask_branch`] masked: how many columns, and those masked by default (column,
-/// why).
+/// What [`Engine::mask_branch`] masked: the columns (by rules or by default; never `keep`), and
+/// those masked by default (column, why).
 #[derive(Default)]
 pub(super) struct Masked {
-    pub(super) columns: usize,
+    pub(super) columns: Vec<String>,
     pub(super) by_default: Vec<(String, String)>,
+}
+
+/// A branch [`Engine::masked_branch`] made, and what it masked there. Column (or field) names
+/// only, never a value or a credential.
+#[derive(Debug, Clone)]
+pub struct MaskedBranch {
+    /// The branch, as the product made it.
+    pub branched: Branched,
+    /// The columns or fields masked, by the project's rules and by default (never a `keep`
+    /// one). Empty means nothing was masked, whatever the reason: a product that can't mask
+    /// (Redis, buckets, streams, queues…), structure only with no rules, or every column `keep`.
+    pub masked: Vec<String>,
+    /// Those of `masked` that no rule named: masked because they look like people's data.
+    pub by_default: Vec<String>,
+    /// [`Engine::mask_digest`] for the branch's parent as it was masked: when it differs from
+    /// what `mask_digest` says now, the project's rules moved, and a fresh branch is due.
+    pub digest: String,
 }
 
 /// A service kept on its earlier build at a head (`roll.toml` `watch`): the head, and the
@@ -2417,7 +2434,7 @@ impl Engine {
                 let made = async {
                     let made = b.make_base(&res.parent, &base).await?;
                     let masked = self.mask_branch(b, &r.project_id, key, &res.parent, &made, res.mode, s).await?.unwrap_or_default();
-                    anyhow::Ok((made, masked.columns, masked.by_default))
+                    anyhow::Ok((made, masked.columns.len(), masked.by_default))
                 }
                 .await;
                 match made {
@@ -2495,7 +2512,7 @@ impl Engine {
             let salt = self.store.mask_salt(project)?;
             b.mask(parent, &branch.r#ref, branch.kept.as_deref(), &cols, s.relations_of(key), &salt).await.map_err(|e| anyhow::anyhow!("masking {key}: {e:#}"))?;
         }
-        Ok(Some(Masked { columns: cols.len(), by_default }))
+        Ok(Some(Masked { columns: cols.into_keys().collect(), by_default }))
     }
 
     /// A branch of `project`'s `kind` parent `parent`, named `name`, made in `mode` and masked
@@ -2511,11 +2528,14 @@ impl Engine {
     /// branch is deleted before the error returns (its error says if that failed too), and the
     /// error never holds the branch's credentials. A change of the project's rules means
     /// calling this again on a fresh branch, never masking a branch in place: code that ran on
-    /// it may have left what a rewrite would run.
-    pub async fn masked_branch(&self, project: &str, kind: Kind, parent: &str, name: &str, mode: Mode) -> anyhow::Result<Branched> {
+    /// it may have left what a rewrite would run. The answer says what was masked (names only)
+    /// and the rules' digest it was masked by ([`Self::mask_digest`] then): once `mask_digest`
+    /// says otherwise, that's due.
+    pub async fn masked_branch(&self, project: &str, kind: Kind, parent: &str, name: &str, mode: Mode) -> anyhow::Result<MaskedBranch> {
         let b = self.brancher(kind)?.clone();
         let s = self.store.settings(project)?;
         let key = format!("{}:{parent}", kind.as_str());
+        let digest = rules_digest(&s, &key);
         let made = match self.make_branch(&b, &s, &key, parent, name, mode).await {
             Ok(made) => made,
             Err(e) => {
@@ -2531,7 +2551,14 @@ impl Engine {
                 });
             }
         };
-        let Err(e) = self.finish_branch(&b, project, &key, parent, &made, mode, &s).await else { return Ok(made) };
+        let e = match self.finish_branch(&b, project, &key, parent, &made, mode, &s).await {
+            Ok(masked) => {
+                let Masked { columns: masked, by_default } = masked.unwrap_or_default();
+                let by_default = by_default.into_iter().map(|(c, _)| c).collect();
+                return Ok(MaskedBranch { branched: made, masked, by_default, digest });
+            }
+            Err(e) => e,
+        };
         // Never handed over unmasked: the branch goes (its credentials first, where they outlive
         // it), and its credentials leave the error.
         let hide: Vec<String> = made.kept.iter().cloned().collect();
@@ -2547,6 +2574,18 @@ impl Engine {
             Ok(()) => anyhow::bail!("{why} (the branch {} was deleted)", made.r#ref),
             Err(d) => anyhow::bail!("{why}; and the branch {} couldn't be deleted: {}", made.r#ref, hidden(&d)),
         }
+    }
+
+    /// The digest of what decides how a branch of `project`'s `kind` parent `parent` is masked
+    /// (and, a subset, which rows it holds): the project's rules for it (but what `keep` hands
+    /// over too), whether it's masked by default with no rules ([`Settings::masks`], under the
+    /// project's data mode for it, `resources`), its subset's rules where that mode is `subset`,
+    /// and its relations. The one previews' own branches are made again by when it moves
+    /// ([`rules_digest`]); [`MaskedBranch::digest`] is this as a branch was masked. A settings
+    /// read and a hash: no product is asked. Empty: nothing masks such a branch.
+    pub fn mask_digest(&self, project: &str, kind: Kind, parent: &str) -> anyhow::Result<String> {
+        let s = self.store.settings(project)?;
+        Ok(rules_digest(&s, &format!("{}:{parent}", kind.as_str())))
     }
 
     /// A preview's mask of `key` with its bookkeeping: [`Self::mask_branch`] on `branch` (its
@@ -2567,8 +2606,8 @@ impl Engine {
         let (kind, parent) = key.split_once(':').unwrap_or((key, ""));
         let kind = Kind::parse(kind)?;
         if let Some(m) = masked {
-            if m.columns > 0 {
-                self.store.log(id, &format!("masked {} column(s) of {key}", m.columns))?;
+            if !m.columns.is_empty() {
+                self.store.log(id, &format!("masked {} column(s) of {key}", m.columns.len()))?;
             }
             self.said_masked_by_default(id, key, m.by_default)?;
         }
