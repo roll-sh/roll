@@ -1450,8 +1450,14 @@ async fn prepare(code: &Arc<Code>, ctx: &mut StepContext) -> Step<StepOutcome> {
         // No checkout: the daemon's `lead` turn (an empty directory of its own, no agents).
         lead: checkout.is_none(),
         agents: agents as u8,
-        // A person's chat is theirs alone, and so are the agents it starts.
-        private_to: (s.subject_kind == "chat").then(|| s.subject_id.clone()),
+        // A person's chat is theirs alone, and so are the agents it starts; so is anything a
+        // person's own bot does that isn't public (§4.7: on an org's pool host, its thread would
+        // otherwise be in the org's mirror).
+        private_to: if s.subject_kind == "chat" {
+            Some(s.subject_id.clone())
+        } else {
+            (bot.personal() && bot.visibility != "public").then(|| bot.owner_id.clone())
+        },
         runtime_mode: full_access.then_some(agent_proto::RuntimeMode::FullAccess),
     };
     let grant = match crate::agents::grant_for(code, &caller, &m, &cmd).await {
@@ -1493,6 +1499,12 @@ async fn prepare(code: &Arc<Code>, ctx: &mut StepContext) -> Step<StepOutcome> {
             let mut kept: Vec<Kept> = Vec::new();
             if starting {
                 kept.extend(super::events::turn(c, &mut promised, &s.id, "turn.started", Some(&t.id))?);
+                // A person's own bot working in an org's repo: a row in the org's audit log, never
+                // what it was asked (§4.7).
+                if let Some(r) = repo.as_ref() {
+                    let detail = json!({ "repo": r.full_name(), "subject": s.subject_kind, "turn": t.id });
+                    super::assistant::audit_in(c, &bot, &r.owner_id, &t.principal, "turn", &detail)?;
+                }
             }
             if let Some(tc) = &s.tracking {
                 kept.extend(edit_tracking(code, c, &mut promised, tc, "Thinking…")?);

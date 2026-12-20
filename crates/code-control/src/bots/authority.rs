@@ -160,6 +160,9 @@ impl Code {
         if let Err(e) = done {
             tracing::warn!(repo = repo_id, error = %e, "bots: noting a bot's changeset");
         }
+        // A person's own bot writing in an org's repo is in the org's audit log (§4.7).
+        let repo = self.db.repo_by_id(repo_id).ok().flatten().map(|r| r.full_name());
+        super::assistant::audit_repo(self, bot_id, repo_id, None, "pushed", serde_json::json!({ "repo": repo, "changeset": changeset }));
     }
 
     /// The bot that wrote a changeset between `c`'s base and head, first-parent from its head.
@@ -200,7 +203,11 @@ impl Code {
             return None;
         }
         let bot_id = self.bot_in(r, c)?;
-        let handle = super::bot_by_id(self.db.sql(), &bot_id).ok().flatten().map_or_else(|| "a bot".to_string(), |b| format!("@{}", b.handle));
+        // A person's own bot in an org's repo is "@ana's bot" there (§4.7).
+        let handle = super::bot_by_id(self.db.sql(), &bot_id).ok().flatten().map_or_else(
+            || "a bot".to_string(),
+            |b| if super::assistant::masked_in(&b, &r.owner_id) { super::assistant::label(self, &b) } else { format!("@{}", b.handle) },
+        );
         // Who asked for it: the newest turn of the bot's session on this change, for second_person.
         let asker: Option<String> = self
             .db

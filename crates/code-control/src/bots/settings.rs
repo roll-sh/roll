@@ -326,12 +326,26 @@ async fn seats(State(code): S, caller: Caller, Path(owner): Path<String>, Q(q): 
     let (from, to) = month_bounds(q.month.as_deref())?;
     // (asked_by, credential, started_at, ended_at, usage, handle)
     type SeatRow = (Option<String>, Option<String>, Option<i64>, Option<i64>, String, String);
-    let rows: Vec<SeatRow> = code.db.sql().query(
-        "SELECT t.asked_by, t.credential, t.started_at, t.ended_at, t.usage, b.handle FROM bot_turns t JOIN bot_sessions s ON s.id = t.session_id \
-         JOIN bots b ON b.id = s.bot_id LEFT JOIN repos r ON r.id = s.repo_id WHERE (b.owner_id = ? OR r.owner_id = ?) AND t.created_at >= ? AND t.created_at < ?",
-        params![o.id, o.id, from, to],
-        |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?)),
-    )?;
+    // A member's own bot is "ana's bot" here (shown "@ana's bot"), never its handle (§4.7).
+    let rows: Vec<SeatRow> = code
+        .db
+        .sql()
+        .query(
+            "SELECT t.asked_by, t.credential, t.started_at, t.ended_at, t.usage, s.bot_id FROM bot_turns t JOIN bot_sessions s ON s.id = t.session_id \
+             JOIN bots b ON b.id = s.bot_id LEFT JOIN repos r ON r.id = s.repo_id WHERE (b.owner_id = ? OR r.owner_id = ?) AND t.created_at >= ? AND t.created_at < ?",
+            params![o.id, o.id, from, to],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?)),
+        )?
+        .into_iter()
+        .map(|(a, c, s, e, u, bot): SeatRow| {
+            let shown = match super::bot_by_id(code.db.sql(), &bot).ok().flatten() {
+                Some(b) if super::assistant::masked_in(&b, &o.id) => format!("{}'s bot", code.owner_name_of(&b.owner_id)),
+                Some(b) => b.handle,
+                None => String::new(),
+            };
+            (a, c, s, e, u, shown)
+        })
+        .collect();
     let mut seats: BTreeMap<String, Seat> = BTreeMap::new();
     if let Some(reach) = code.org_reach.get()
         && o.kind == OwnerKind::Org
@@ -392,7 +406,10 @@ fn audit_rows(code: &Code, column: &str, id: &str, before: Option<i64>) -> Resul
         params![id, before, AUDIT_PAGE],
         |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?)),
     )?;
-    let handle = |bot: &str| super::bot_by_id(code.db.sql(), bot).ok().flatten().map(|b| format!("@{}", b.handle));
+    // A member's own bot in an org's log is "@ana's bot" (§4.7): its person and what it did.
+    let handle = |bot: &str| {
+        super::bot_by_id(code.db.sql(), bot).ok().flatten().map(|b| if column == "owner_id" && super::assistant::masked_in(&b, id) { super::assistant::label(code, &b) } else { format!("@{}", b.handle) })
+    };
     Ok(rows
         .into_iter()
         .map(|(id, bot, actor, action, detail, at)| {

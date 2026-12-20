@@ -31,6 +31,8 @@ struct Reach {
     own_machines_only: AtomicBool,
     /// roll's admins, by handle: their session is the operator's.
     admins: Mutex<std::collections::BTreeSet<String>>,
+    /// roll code, for the orgs a person's yes makes (rolld's workspace makes their code owner).
+    code: std::sync::OnceLock<std::sync::Weak<code_control::Code>>,
 }
 
 impl OrgReach for Reach {
@@ -43,6 +45,18 @@ impl OrgReach for Reach {
     fn orgs_of_owner(&self, code_owner: &str) -> Result<Orgs, String> {
         let user = self.owner_user.lock().unwrap().get(code_owner).cloned();
         user.map_or(Ok(Orgs::default()), |u| self.orgs(&u))
+    }
+    /// As rolld's: the org's roll code owner, made with the person its owner (they manage it).
+    fn make_org(&self, code_owner: &str, name: &str, display_name: &str) -> Result<code_control::MadeOrg, code_control::OrgRefusal> {
+        let refuse = |status, m: String| code_control::OrgRefusal { status, code: "refused".into(), message: m };
+        let user = self.owner_user.lock().unwrap().get(code_owner).cloned().ok_or_else(|| refuse(404, "no account".into()))?;
+        let code = self.code.get().and_then(std::sync::Weak::upgrade).ok_or_else(|| refuse(503, "no roll code".into()))?;
+        let owner = code.create_org_owner(name, display_name, false).map_err(|e| refuse(409, e.to_string()))?;
+        let mut by_user = self.by_user.lock().unwrap();
+        let mut map = by_user.get(&user).map(|o| (*o.0).clone()).unwrap_or_default();
+        map.insert(owner.clone(), OrgAccess { repos: Some(RepoPermission::Admin), manages: true });
+        by_user.insert(user, Orgs(Arc::new(map)));
+        Ok(code_control::MadeOrg { id: format!("org_{name}"), name: name.into(), display_name: display_name.into(), code_owner: Some(owner) })
     }
     fn people(&self, code_owner: &str, _all: bool, _limit: usize) -> Result<OrgPeople, String> {
         let by_user = self.by_user.lock().unwrap();
@@ -82,6 +96,7 @@ async fn world_in(a: App) -> World {
         ids.insert(name, id);
     }
     a.code.set_org_reach(reach.clone());
+    let _ = reach.code.set(Arc::downgrade(&a.code));
     let w = World { a, reach, acme, ids };
     w.set("ana", RepoPermission::Write);
     w.set("bo", RepoPermission::Read);
@@ -2303,7 +2318,8 @@ async fn a_teammate_on_a_personal_bot_asks_its_person() {
     let url = w.a.serve().await;
     w.set("bo", RepoPermission::Write);
     let ana = Home::connect(&w, &url, "ana").await;
-    let body = json!({ "handle": "helper", "provider": "claude", "home": { "kind": "machine", "id": ana.machine }, "access": [{ "repo": "acme/web", "level": "write" }] });
+    // Public: a private personal bot answers only its person in acme's repos (§4.7).
+    let body = json!({ "handle": "helper", "provider": "claude", "home": { "kind": "machine", "id": ana.machine }, "access": [{ "repo": "acme/web", "level": "write" }], "visibility": "public" });
     let (s, v) = w.as_person("ana", "POST", "/v1/code/agents/ana/bots", Some(body)).await;
     assert_eq!((s, v["personal"].as_bool(), v["teammates"].as_str()), (StatusCode::CREATED, Some(true), Some("ask_owner")), "{v}");
     let bot = "ana/helper";
@@ -5889,6 +5905,95 @@ async fn crossing_into_another_space_is_the_persons_yes() {
     let (s, v) = w.answer("ana", "acme", &late["approval"]["id"], "space:ana").await;
     assert_eq!((s, v["answer"]["place"]["made"]["repo"].as_str()), (StatusCode::OK, Some("ana/late")), "{v}");
     assert_eq!(chat_space().await, Value::Null, "answered after a fresh start: no place");
+}
+
+/// §4.7: in a person's own chat with their own bot, "make an org for my company" is one card; only
+/// their yes in their session makes it (as them, with the handle they chose), and the bot is woken
+/// with it. Their bot then works in the org's repos as their assistant: a member of the org sees
+/// that a bot made its change ("@ana's bot", blocked for a person's approval) and nothing else of
+/// it (no bot in the org's lists, no session, no handle, no mention), while the org's admins see it
+/// in the org's audit log. Taken out of the org, the person's bot stops there at once.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_persons_own_bot_makes_their_org_and_works_there_unseen() {
+    let w = world().await;
+    w.a.code.automations.set_tick(std::time::Duration::from_millis(50));
+    let url = w.a.serve().await;
+    let ana = w.helper(&url).await;
+    let (_, said) = w.as_person("ana", "POST", "/v1/code/agents/ana/bots/helper/chat", Some(json!({ "message": "make an org for Initech, where I work", "key": "o1" }))).await;
+    let session = said["session"].as_str().unwrap().to_string();
+    let (_, token) = turn_of(&ana, "helper", 1).await;
+    // Her home's first thread (the fake home names a new thread after its start).
+    let thread = "thr_bot1";
+    let ask = json!({ "owner": "ana", "bot": "helper", "display_name": "Initech Inc." });
+    let (failed, v) = turn_tool(&w.a, &token, "make_org", ask).await;
+    let card = v["request"].clone();
+    assert!(!failed && v["status"] == "awaiting_approval" && card["org"]["name"] == "initech-inc", "{v}");
+    assert_eq!(card["title"], "Create org initech-inc (Initech Inc.) with you as its admin");
+    assert!(w.a.code.db.owner("initech").unwrap().is_none() && w.a.code.db.owner("initech-inc").unwrap().is_none(), "nothing until Ana says so");
+    // Hers alone, in her session: not Bo's, not a token of hers.
+    let answer = format!("/v1/code/agents/ana/bots/requests/{}/answer", card["id"].as_str().unwrap());
+    assert_eq!(w.as_person("bo", "POST", &answer, Some(json!({ "option": "create" }))).await.0, StatusCode::NOT_FOUND);
+    let (s, _) = w.with_token("ana", "POST", &answer, json!({ "option": "create" }), None).await;
+    assert!(!s.is_success() && w.a.code.db.owner("initech-inc").unwrap().is_none(), "a token makes no org: {s}");
+    let (s, v) = w.as_person("ana", "POST", &answer, Some(json!({ "option": "create", "name": "initech" }))).await;
+    assert_eq!((s, v["answer"]["org"]["name"].as_str()), (StatusCode::OK, Some("initech")), "{v}");
+    let org = w.a.code.db.owner("initech").unwrap().expect("made with the handle she chose");
+    let (s, v) = w.a.req("POST", &format!("/v1/code/agents/ana/bots/helper/sessions/{session}/report"), Some(json!({ "status": "done", "summary": "Asked." })), Some(token.as_str())).await;
+    assert_eq!(s, StatusCode::NO_CONTENT, "{v}");
+    ana.finish(thread, 1, "completed");
+    let (prompt, token) = turn_of(&ana, "helper", 2).await;
+    assert!(prompt.contains("I created the org initech (Initech Inc.)"), "woken with it: {prompt}");
+    // Bo joins it; its repo; Ana's bot opens a change there.
+    let both = |me: RepoPermission| Orgs(Arc::new(BTreeMap::from([(w.acme.clone(), OrgAccess { repos: Some(RepoPermission::Read), manages: false }), (org.id.clone(), OrgAccess { repos: Some(me), manages: false })])));
+    w.reach.by_user.lock().unwrap().insert("usr_bo".into(), both(RepoPermission::Write));
+    let (s, v) = w.as_person("ana", "POST", "/v1/code/repos", Some(json!({ "owner": "initech", "name": "app", "visibility": "private" }))).await;
+    assert_eq!(s, StatusCode::CREATED, "{v}");
+    let made = json!({ "title": "Fix the build", "message": "fix", "files": { "ci.yml": { "content": "on: push\n" } } });
+    let (s, change) = w.a.req("POST", "/v1/code/repos/initech/app/changes", Some(made), Some(token.as_str())).await;
+    assert_eq!(s, StatusCode::CREATED, "{change}");
+    let id = change["id"].as_str().unwrap().to_string();
+    w.as_person("ana", "POST", &format!("/v1/code/changes/{id}/comments"), Some(json!({ "body": "@ana/helper add a test too" }))).await;
+    // Bo mentioning it summons nothing: it isn't his to know of.
+    let (_, said) = w.as_person("bo", "POST", &format!("/v1/code/changes/{id}/comments"), Some(json!({ "body": "@ana/helper what is this?" }))).await;
+    assert_eq!(said["acks"], json!([]), "{said}");
+    // What Bo sees of it: that a bot made the change, as Ana's, and nothing to open.
+    let (_, c) = w.as_person("bo", "GET", &format!("/v1/code/changes/{id}"), None).await;
+    assert_eq!(c["bot"], json!({ "via": "ana" }), "{c}");
+    assert!(c["blockers"].as_array().unwrap().iter().any(|b| b["kind"] == "bot_authored" && b["message"].as_str().unwrap().contains("@ana's bot")), "{c}");
+    let helper = w.a.req("GET", "/v1/code/agents/ana/bots/helper", None, A).await.1["id"].as_str().unwrap().to_string();
+    let mut seen = vec![c];
+    for path in [
+        "/v1/code/agents/initech/bots".to_string(),
+        "/v1/code/owners/initech/bots".to_string(),
+        format!("/v1/code/changes/{id}/bot-sessions"),
+        format!("/v1/code/changes/{id}/comments"),
+        "/v1/code/repos/initech/app/mentionable?q=".to_string(),
+    ] {
+        let (s, v) = w.as_person("bo", "GET", &path, None).await;
+        assert_eq!(s, StatusCode::OK, "{path}: {v}");
+        seen.push(v);
+    }
+    assert_eq!(seen[3], json!([]), "no session of it");
+    // People's own words may name it (they typed it); nothing roll answers does.
+    for c in seen[4].as_array_mut().unwrap() {
+        c["body"] = json!("");
+    }
+    let all = json!(seen).to_string();
+    assert!(!all.contains("helper") && !all.contains(&helper), "no trace of @helper for Bo: {all}");
+    assert!(seen[4].to_string().contains(r#""via":"ana""#), "its ack is Ana's bot's: {}", seen[4]);
+    // Ana sees her own bot's session there.
+    let (_, mine) = w.as_person("ana", "GET", &format!("/v1/code/changes/{id}/bot-sessions"), None).await;
+    assert_eq!(mine[0]["handle"], "helper", "{mine}");
+    // The org's admins see that it acted (who, what, when); Bo isn't one.
+    assert_eq!(w.as_person("bo", "GET", "/v1/code/agents/initech/bots/audit", None).await.0, StatusCode::FORBIDDEN);
+    let (_, log) = w.as_person("ana", "GET", "/v1/code/agents/initech/bots/audit", None).await;
+    let row = log.as_array().unwrap().iter().find(|r| r["action"] == "personal_bot.change_opened").unwrap_or_else(|| panic!("{log}"));
+    assert_eq!((row["bot"].as_str(), row["actor"].as_str(), row["detail"]["repo"].as_str()), (Some("@ana's bot"), Some("ana"), Some("initech/app")), "{row}");
+    // Ana out of the org: her bot stops there at once.
+    w.reach.by_user.lock().unwrap().remove("usr_ana");
+    let again = json!({ "title": "Again", "message": "again", "files": { "b.txt": { "content": "b\n" } } });
+    let (s, _) = w.a.req("POST", "/v1/code/repos/initech/app/changes", Some(again), Some(token.as_str())).await;
+    assert_eq!(s, StatusCode::NOT_FOUND, "out of the org, out of its repos");
 }
 
 /// §7.9: a person's profile is theirs: their bot's writes wait for their yes on a card naming the

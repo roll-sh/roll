@@ -305,8 +305,10 @@ impl Code {
                 (noun, format!("#{number}"), title, format!("{web}/{repo}/{path}/{number}"))
             }
         };
-        let actor = crate::bots::comments::author_json(self, &q.actor);
+        // No space known here: a person's own bot is "@ana's bot" (§4.7).
+        let actor = crate::bots::comments::author_json(self, &q.actor, None);
         let who = match actor["kind"].as_str() {
+            Some("bot") if actor["via"].is_string() => format!("@{}'s bot", actor["via"].as_str().unwrap_or_default()),
             Some("bot") => format!("@{}", actor["handle"].as_str().filter(|h| !h.is_empty()).unwrap_or("a bot")),
             _ => actor["name"].as_str().unwrap_or("someone").to_string(),
         };

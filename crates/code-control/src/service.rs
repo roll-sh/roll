@@ -1139,6 +1139,10 @@ impl Code {
                 announced_by: caller.bot().map(|b| b.bot.id.as_str()),
             },
         )?;
+        if let Some(b) = caller.bot() {
+            let number = self.db.change(&id)?.map(|c| c.number);
+            crate::bots::assistant::audit_repo(self, &b.bot.id, &r.id, b.principal.as_deref(), "change_opened", json!({ "repo": r.full_name(), "change": number }));
+        }
         if let Some(mut wi) = work
             && start_work
             && matches!(wi.state, WorkState::Open | WorkState::Claimed)
