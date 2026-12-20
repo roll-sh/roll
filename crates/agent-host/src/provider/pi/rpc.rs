@@ -202,6 +202,7 @@ pub fn spawn(spec: Spawn<'_>) -> anyhow::Result<(Arc<Rpc>, mpsc::UnboundedReceiv
     }
     #[cfg(unix)]
     cmd.process_group(0);
+    crate::user::confine_tokio(&mut cmd);
     let mut child = cmd.spawn().with_context(|| format!("starting {}", spec.binary.display()))?;
     let pgid = child.id().map(|id| id as i32);
     let stdin = child.stdin.take().context("pi stdin")?;

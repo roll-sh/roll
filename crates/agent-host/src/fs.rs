@@ -5,11 +5,12 @@
 //! leaves it, by `..` or through a symlink. Reads stop at 1 MiB; binary files and bigger ones
 //! answer with `text: None` and their size. A write (T3's `projects.writeFile`, for "Save to
 //! workspace") makes the folders it needs inside the root and replaces a regular file, never
-//! a symlink or a folder.
+//! a symlink or a folder. Where agents run as their own user (`crate::user`), a write is made
+//! with that user's file system identity, so the kernel refuses what the checks here could race.
 
 use agent_proto::{FileContent, FsEntry};
 use std::path::{Component, Path, PathBuf};
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::io::AsyncReadExt;
 
 /// Files bigger than this come back without text.
 pub const READ_CAP: u64 = 1 << 20;
@@ -128,7 +129,7 @@ pub async fn write(root: &Path, rel: &str, text: &str) -> Result<String, FsError
         }
     }
     let dir = root.join(parent);
-    tokio::fs::create_dir_all(&dir).await?;
+    crate::user::create_dir_all(&dir).await?;
     let dir = tokio::fs::canonicalize(&dir).await?;
     if !dir.starts_with(&root) {
         return Err(FsError::Escapes);
@@ -141,9 +142,15 @@ pub async fn write(root: &Path, rel: &str, text: &str) -> Result<String, FsError
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
         Err(e) => return Err(e.into()),
     }
-    let mut file = tokio::fs::OpenOptions::new().write(true).create(true).truncate(true).custom_flags(libc::O_NOFOLLOW).open(&path).await?;
-    file.write_all(text.as_bytes()).await?;
-    file.flush().await?;
+    let text = text.to_owned();
+    crate::user::as_agent_blocking(move || {
+        use std::io::Write;
+        use std::os::unix::fs::OpenOptionsExt;
+        let mut file = std::fs::OpenOptions::new().write(true).create(true).truncate(true).custom_flags(libc::O_NOFOLLOW).open(&path)?;
+        file.write_all(text.as_bytes())?;
+        file.flush()
+    })
+    .await?;
     Ok(lexical.to_string_lossy().into_owned())
 }
 

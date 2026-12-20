@@ -2422,16 +2422,20 @@ it.
 | The turn's API token (`agent:<handle>`, `turn_id`) | the provider process's MCP config | roll code's API, at the bot's ∩ the person's rights | new; works until 10 minutes after the turn's end (its report), deleted a day later |
 | The turn's platform grant (`rlt_…`, a workload grant, §5.14) | the provider process's MCP config (`platform`), never a child's config | roll's `/v1/mcp` only (its audience), at the bot's setting ∩ the person's session now | new; its secret deleted at the turn's end |
 
-**What changes for bots' sandboxes.** Today providers, terminals and the daemon run as one
-user in a sandbox (docs/code/agents.md:1522-1523). A prompt-injected agent can then read:
-- the daemon's `rlm_` (its config and its memory),
-- an `rlg_` grant from a git process's environment (`/proc/<pid>/environ` of the same user).
-
-For sandboxes that are bot homes:
-- providers and terminals run as a second user (`agent`), and the daemon stays `roll`;
-- the daemon runs `git push` itself, as `roll`, so grants never enter the agent user's
-  processes;
-- `/proc` is mounted `hidepid=2`.
+**Two users on sandboxes** (docs/code/agents.md, "Two users"). On roll's sandbox image the daemon
+is `roll` and providers, terminals, everything they start and git are `agent`. The daemon's data
+(`agent.db` with the seal key and the endpoint keys sealed to it, the lowered modes of bots'
+turns, `config.toml`) is `roll`'s, 0700, so an injected command or an `auto_edit` edit can't read
+or change it, and can't read the daemon's `/proc` (its memory holds the `rlm_`). Every child goes
+through `user::confine` (the agent's ids, no capabilities, no `ROLL_*` variables); the daemon keeps
+only CAP_SETUID, CAP_SETGID and CAP_KILL to start them. Still open from the first design:
+- an `rlg_` grant is in the environment of the git process that uses it, which runs as `agent`
+  (it works in the agent's repository), so another of the agent's processes can read it there
+  for that git's few seconds. Moving `git push` to the daemon's own user needs the repository
+  readable by `roll` without `safe.directory` trusting the agent's config and hooks; until then
+  a grant stays one repo, one ref, ten minutes;
+- `/proc` isn't mounted `hidepid=2`: the agent's processes see the daemon's command lines (which
+  hold no credential), never its environment or memory.
 
 On a person's own computer nothing changes: the person already trusts their own processes.
 

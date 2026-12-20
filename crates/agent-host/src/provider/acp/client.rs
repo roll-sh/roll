@@ -204,15 +204,13 @@ impl Client {
         if live >= MAX_LIVE {
             return Err(refused(format!("more than {MAX_LIVE} running terminals")));
         }
-        let mut cmd = if args.is_empty() && command.contains(char::is_whitespace) {
-            let mut sh = tokio::process::Command::new("/bin/sh");
-            sh.arg("-c").arg(&command);
-            sh
+        let (program, argv) = if args.is_empty() && command.contains(char::is_whitespace) {
+            ("/bin/sh", vec!["-c".to_string(), command.to_string()])
         } else {
-            let mut cmd = tokio::process::Command::new(&command);
-            cmd.args(&args);
-            cmd
+            (&*command, args.iter().map(|a| a.to_string()).collect())
         };
+        let mut cmd = tokio::process::Command::new(program);
+        cmd.args(&argv);
         cmd.current_dir(&cwd).stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped()).kill_on_drop(true);
         for (k, v) in &self.env {
             cmd.env(k, v);
@@ -224,6 +222,7 @@ impl Client {
         }
         #[cfg(unix)]
         cmd.process_group(0);
+        crate::user::confine_tokio(&mut cmd);
         let mut child = cmd.spawn().map_err(|e| refused(format!("couldn't start {command}: {e}")))?;
         let pgid = child.id().map(|id| id as i32);
         terminals.next += 1;

@@ -911,6 +911,8 @@ async fn the_sandbox_image_comes_online_with_its_token() {
     let env = [("ROLL_API_URL", url.as_str()), ("ROLL_AGENT_TOKEN", &token), ("ROLL_AGENT_MACHINE", &machine), ("ROLL_AGENT_OWNER", "acme"), ("ROLL_AGENT_NAME", "image")];
     let mut cmd = std::process::Command::new("docker");
     cmd.args(["run", "-d", "--name", &name, "--network", "host", "--init", "--cap-drop", "ALL", "--security-opt", "no-new-privileges", "--pids-limit", "1024"]);
+    // What the daemon keeps to run agents as their own user (docs/code/agents.md, "Two users").
+    cmd.args(["--cap-add", "SETUID", "--cap-add", "SETGID", "--cap-add", "KILL"]);
     for (k, v) in env {
         cmd.env(k, v).args(["-e", k]);
     }
@@ -931,7 +933,7 @@ async fn the_sandbox_image_comes_online_with_its_token() {
         tokio::time::sleep(Duration::from_millis(250)).await;
     };
     let _ = std::process::Command::new("docker").args(["rm", "-fv", &name]).output();
-    assert_eq!((online["info"]["home"].as_str(), online["info"]["hostname"].is_string()), (Some("/home/roll"), true), "{online}");
+    assert_eq!((online["info"]["home"].as_str(), online["info"]["hostname"].is_string()), (Some("/home/roll/agent"), true), "the agent user's home: {online}");
     assert!(online["info"]["pool"].as_str().is_some_and(|v| v.starts_with('v')), "it carries the pool's proxy: {online}");
     let providers = online["info"]["providers"].as_array().unwrap();
     for p in ["codex", "claude"] {

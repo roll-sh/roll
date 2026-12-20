@@ -24,6 +24,7 @@ pub mod relay;
 pub mod store;
 pub mod terminal;
 pub mod tunnel;
+pub mod user;
 
 pub use orchestrator::Host;
 

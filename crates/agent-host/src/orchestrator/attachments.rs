@@ -160,6 +160,8 @@ fn prepare(mut input: TurnInput, images: bool, pdf: bool) -> anyhow::Result<(Tur
         } else {
             // A name supplied by the client never determines where the daemon writes.
             let mut tmp = tempfile::Builder::new().prefix("roll-attachment-").tempfile()?;
+            // The provider reads it, as the agent user on roll's sandboxes.
+            crate::user::share(tmp.as_file())?;
             tmp.write_all(&bytes)?;
             let path = tmp.into_temp_path();
             files.push(json!({ "ref": label, "name": file.name, "path": path.to_string_lossy(), "type": file.mime }));

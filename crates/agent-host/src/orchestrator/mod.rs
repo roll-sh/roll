@@ -335,6 +335,14 @@ impl Host {
     /// terminals `exited`) and gathers machine info.
     pub async fn open(config: Config, providers: Vec<Arc<dyn Provider>>) -> anyhow::Result<Arc<Host>> {
         std::fs::create_dir_all(&config.home)?;
+        if crate::user::agent().is_some() {
+            // Agents run as their own user: the daemon's data is its alone, and what they work in
+            // is theirs (docs/code/agents.md, "Two users").
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&config.home, std::fs::Permissions::from_mode(0o700))?;
+            let work = config.work_dir();
+            crate::user::as_agent(|| std::fs::create_dir_all(&work))?;
+        }
         let store = Store::open(&config.db_path())?;
         store.prune_receipts(now().saturating_sub(RECEIPT_DAYS * 86_400_000))?;
         let providers: BTreeMap<_, _> = providers.into_iter().map(|p| (p.id(), p)).collect();

@@ -165,7 +165,7 @@ impl Host {
         let (project, path, worktree) = if lead {
             let project = self.leads_project().await?;
             let dir = Path::new(&project.path).join(id.as_str());
-            tokio::fs::create_dir_all(&dir).await.map_err(|e| Fail::Internal(anyhow::anyhow!("making {}: {e}", dir.display())))?;
+            crate::user::create_dir_all(&dir).await.map_err(|e| Fail::Internal(anyhow::anyhow!("making {}: {e}", dir.display())))?;
             let path = dir.to_str().ok_or_else(|| Fail::Invalid("the data directory is not UTF-8".into()))?.to_string();
             (project, path, None)
         } else {
@@ -245,8 +245,8 @@ impl Host {
     /// The project leads' turns run under: `<home>/leads`, made the first time, never a
     /// repository (a lead writes no code, docs/code/bots.md §7.5).
     async fn leads_project(&self) -> Res<Project> {
-        let dir = self.config.home.join("leads");
-        tokio::fs::create_dir_all(&dir).await.map_err(|e| Fail::Internal(anyhow::anyhow!("making {}: {e}", dir.display())))?;
+        let dir = self.config.work_dir().join("leads");
+        crate::user::create_dir_all(&dir).await.map_err(|e| Fail::Internal(anyhow::anyhow!("making {}: {e}", dir.display())))?;
         let dir = dir.to_str().ok_or_else(|| Fail::Invalid("the data directory is not UTF-8".into()))?.to_string();
         let id = match self.project_add(dir, Some("Bots' leads".into()), None, None).await? {
             Reply::Created { id } => ProjectId(id),

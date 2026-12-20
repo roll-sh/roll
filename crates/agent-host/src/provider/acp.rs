@@ -154,6 +154,7 @@ impl Acp {
         let mut cmd = tokio::process::Command::new(binary);
         cmd.args(cursor::STATUS_ARGS).envs(cfg.env.iter().map(|(k, v)| (k, v))).stdin(std::process::Stdio::null());
         cmd.stdout(std::process::Stdio::piped()).stderr(std::process::Stdio::null()).kill_on_drop(true);
+        crate::user::confine_tokio(&mut cmd);
         let mut child = cmd.spawn().ok()?;
         let mut out = Vec::new();
         let mut stdout = child.stdout.take()?.take(STATUS_MAX);

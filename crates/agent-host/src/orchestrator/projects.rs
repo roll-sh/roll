@@ -44,7 +44,7 @@ impl Host {
         let path = self.clone_target(&path, &repo)?;
         let parent = path.parent().filter(|_| path.is_absolute()).ok_or_else(|| Fail::Invalid("the path must be absolute".into()))?;
         let leaf = path.file_name().and_then(|s| s.to_str()).ok_or_else(|| Fail::Invalid("invalid project path".into()))?;
-        tokio::fs::create_dir_all(parent).await.map_err(|e| Fail::Invalid(e.to_string()))?;
+        crate::user::create_dir_all(parent).await.map_err(|e| Fail::Invalid(e.to_string()))?;
         let dest = tokio::fs::canonicalize(parent).await.map_err(|e| Fail::Invalid(e.to_string()))?.join(leaf);
         let path = dest.to_str().ok_or_else(|| Fail::Invalid("the path is not UTF-8".into()))?.to_string();
         let guard = self.projects.lock().await;

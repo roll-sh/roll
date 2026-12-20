@@ -221,12 +221,14 @@ pub fn default_home() -> anyhow::Result<PathBuf> {
     if let Some(home) = std::env::var_os("ROLL_AGENT_HOME").filter(|h| !h.is_empty()) {
         return Ok(PathBuf::from(home));
     }
-    let home = user_home().context("no home directory (set ROLL_AGENT_HOME)")?;
+    // The daemon's own home, never the agent user's ([`crate::user`]).
+    let home = std::env::var_os("HOME").filter(|h| !h.is_empty()).map(PathBuf::from).context("no home directory (set ROLL_AGENT_HOME)")?;
     Ok(home.join(".local/share/roll/agent"))
 }
 
+/// The home agents see: the agent user's on roll's sandboxes ([`crate::user`]), else `$HOME`.
 pub fn user_home() -> Option<PathBuf> {
-    std::env::var_os("HOME").filter(|h| !h.is_empty()).map(PathBuf::from)
+    crate::user::home()
 }
 
 impl Config {
@@ -366,8 +368,34 @@ impl Config {
         self.home.join("agent.db")
     }
 
+    /// Where the daemon keeps what agents work in and write (worktrees, the leads' folders): the
+    /// data directory, or, when agents run as their own user ([`crate::user`]), the
+    /// same place under that user's home, theirs to write, while the data directory stays the
+    /// daemon's alone.
+    pub fn work_dir(&self) -> PathBuf {
+        match crate::user::agent() {
+            Some(a) => a.home.join(".local/share/roll/agent"),
+            None => self.home.clone(),
+        }
+    }
+
+    /// What the daemon installs for agents to run (registry agents, Pi's extension): the data
+    /// directory, or, when agents run as their own user, `agent-tools` beside it, the daemon's,
+    /// which agents can read and run but not change.
+    pub fn tools_dir(&self) -> PathBuf {
+        match (crate::user::agent(), self.home.parent()) {
+            (Some(_), Some(parent)) => parent.join("agent-tools"),
+            _ => self.home.clone(),
+        }
+    }
+
+    /// Where ACP agents from the registry are installed.
+    pub fn acp_dir(&self) -> PathBuf {
+        self.tools_dir().join("acp")
+    }
+
     pub fn worktrees(&self) -> PathBuf {
-        self.home.join("worktrees")
+        self.work_dir().join("worktrees")
     }
 
     pub fn worktree_path(&self, project: &str, thread: &str) -> PathBuf {

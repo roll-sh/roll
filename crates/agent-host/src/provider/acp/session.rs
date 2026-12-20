@@ -270,9 +270,9 @@ fn agent_name(init: &Initialize) -> &str {
     if init.name.is_empty() { "the agent" } else { &init.name }
 }
 
-/// The home directory the agent sees: the session's `HOME`, else the daemon's.
+/// The home directory the agent sees: the session's `HOME`, else the agent user's or the daemon's.
 fn home(env: &[(String, String)]) -> Option<std::path::PathBuf> {
-    env.iter().rev().find(|(k, _)| k == "HOME").map(|(_, v)| v.into()).or_else(|| std::env::var_os("HOME").map(Into::into))
+    env.iter().rev().find(|(k, _)| k == "HOME").map(|(_, v)| v.into()).or_else(crate::user::home)
 }
 
 /// Move queued events to the session's channel, in order, until `Exited`.

@@ -129,7 +129,7 @@ fn origin(url: &reqwest::Url) -> String {
 
 impl Registry {
     pub fn new(config: &Config) -> Registry {
-        let dir = config.home.join("acp");
+        let dir = config.acp_dir();
         let url = config.registry_url.clone().unwrap_or_else(|| DEFAULT_URL.into());
         let insecure = reqwest::Url::parse(&url).ok().filter(|u| u.scheme() == "http").map(|u| origin(&u));
         let allowed = insecure.clone();
@@ -431,9 +431,9 @@ fn load_installed(dir: &Path) -> Vec<Installed> {
     out
 }
 
-/// The agents the daemon installed in `config.home`.
+/// The agents the daemon installed in its ACP directory ([`Config::acp_dir`]).
 pub fn installed_agents(config: &Config) -> Vec<Installed> {
-    load_installed(&config.home.join("acp"))
+    load_installed(&config.acp_dir())
 }
 
 /// The ACP providers a daemon offers, in order: `config.toml`'s `[[acp]]`, then the agents it

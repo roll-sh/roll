@@ -167,6 +167,8 @@ impl Git<'_> {
         }
         cmd.stdin(if self.stdin.is_some() { Stdio::piped() } else { Stdio::null() });
         cmd.stdout(Stdio::piped()).stderr(Stdio::piped()).kill_on_drop(true);
+        // As the agent user on roll's sandboxes: the repository and its config are the agent's.
+        crate::user::confine_tokio(&mut cmd);
         // Its own process group, so giving up also stops the transport helpers it started.
         cmd.process_group(0);
         let what = || format!("git {}", self.args.iter().map(|a| a.to_string_lossy()).collect::<Vec<_>>().join(" "));
@@ -421,7 +423,7 @@ pub fn slug(text: &str) -> String {
 /// A new worktree at `path` on a new `branch` starting at `base`.
 pub async fn worktree_add(repo: &Path, path: &Path, branch: &str, base: &str) -> anyhow::Result<()> {
     if let Some(parent) = path.parent() {
-        tokio::fs::create_dir_all(parent).await?;
+        crate::user::create_dir_all(parent).await?;
     }
     git(repo, &["-c", "checkout.workers=0", "worktree", "add", "--quiet", "-b", branch]).arg(path).arg(base).run().await?;
     Ok(())
@@ -431,7 +433,7 @@ pub async fn worktree_add(repo: &Path, path: &Path, branch: &str, base: &str) ->
 pub async fn worktree_remove(repo: &Path, path: &Path) -> anyhow::Result<()> {
     let removed = git(repo, &["worktree", "remove", "--force", "--force"]).arg(path).try_run().await?;
     if removed.is_none() && tokio::fs::try_exists(path).await.unwrap_or(false) {
-        tokio::fs::remove_dir_all(path).await.with_context(|| format!("removing {}", path.display()))?;
+        crate::user::remove_dir_all(path).await.with_context(|| format!("removing {}", path.display()))?;
     }
     git(repo, &["worktree", "prune"]).try_run().await?;
     Ok(())
@@ -449,7 +451,7 @@ pub async fn worktree_remove_clean(repo: &Path, path: &Path) -> anyhow::Result<(
 /// Puts a removed worktree back at `path` on its existing `branch`.
 pub async fn worktree_checkout(repo: &Path, path: &Path, branch: &str) -> anyhow::Result<()> {
     if let Some(parent) = path.parent() {
-        tokio::fs::create_dir_all(parent).await?;
+        crate::user::create_dir_all(parent).await?;
     }
     git(repo, &["worktree", "prune"]).try_run().await?;
     git(repo, &["-c", "checkout.workers=0", "worktree", "add", "--quiet"]).arg(path).arg(branch).run().await?;
@@ -505,8 +507,12 @@ struct PrivateIndex {
 
 impl Drop for PrivateIndex {
     fn drop(&mut self) {
-        let _ = std::fs::remove_file(&self.path);
-        let _ = std::fs::remove_file(self.path.with_extension("lock"));
+        // In the repository's git directory: the agent user's on roll's sandboxes.
+        let _ = crate::user::as_agent(|| {
+            let _ = std::fs::remove_file(&self.path);
+            let _ = std::fs::remove_file(self.path.with_extension("lock"));
+            Ok(())
+        });
     }
 }
 
@@ -539,17 +545,18 @@ impl PrivateIndex {
 
 async fn copy_keeping_mtime(from: &Path, to: &Path) -> anyhow::Result<bool> {
     let (from, to) = (from.to_path_buf(), to.to_path_buf());
-    tokio::task::spawn_blocking(move || {
+    // Into the repository's git directory, as its user ([`crate::user`]).
+    Ok(crate::user::as_agent_blocking(move || {
         let meta = match std::fs::metadata(&from) {
             Ok(meta) => meta,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(false),
-            Err(e) => return Err(e.into()),
+            Err(e) => return Err(e),
         };
         std::fs::copy(&from, &to)?;
         std::fs::File::options().write(true).open(&to)?.set_modified(meta.modified()?)?;
         Ok(true)
     })
-    .await?
+    .await?)
 }
 
 /// The working tree's tree object right now (nothing is committed or referenced).
@@ -886,7 +893,7 @@ pub(crate) async fn clone_checkout(
     }
     let parent = dir.parent().context("can't clone into the root directory")?;
     let name = dir.file_name().context("can't clone into the root directory")?.to_string_lossy();
-    tokio::fs::create_dir_all(parent).await.with_context(|| format!("creating {}", parent.display()))?;
+    crate::user::create_dir_all(parent).await.with_context(|| format!("creating {}", parent.display()))?;
     if let Ok(url) = url::Url::parse(&grant.url)
         && matches!(url.scheme(), "http" | "https")
         && let Ok(client) = reqwest::Client::builder().redirect(reqwest::redirect::Policy::none()).build()
@@ -915,11 +922,11 @@ pub(crate) async fn clone_checkout(
             .map_err(|e| anyhow::Error::new(Network(e)))?;
         git(&temp, &["config", "--local", CLONED_KEY, "true"]).run().await?;
         // Over `dir` when it is an empty directory (rename replaces one), else to a new name.
-        tokio::fs::rename(&temp, dir).await.with_context(|| format!("moving the clone to {}", dir.display()))
+        crate::user::rename(&temp, dir).await.with_context(|| format!("moving the clone to {}", dir.display()))
     };
     let made = made.await;
     if made.is_err() {
-        let _ = tokio::fs::remove_dir_all(&temp).await;
+        let _ = crate::user::remove_dir_all(&temp).await;
     }
     made
 }

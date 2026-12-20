@@ -1,8 +1,13 @@
 # The roll code agents sandbox: a machine roll hosts for an owner (docs/code/agents.md,
-# "Sandboxes"). It runs `roll agent up` as the non-root user `roll` with the machine token roll
-# gives it in its environment (ROLL_API_URL, ROLL_AGENT_TOKEN, ROLL_AGENT_MACHINE, …), and carries
+# "Sandboxes"). It runs `roll agent up` with the machine token roll gives it in its environment
+# (ROLL_API_URL, ROLL_AGENT_TOKEN, ROLL_AGENT_MACHINE, …), as two users (docs/code/agents.md,
+# "Two users"): the daemon is `roll`, and providers, terminals, git and everything they start are
+# `agent` (home /home/roll/agent), which can't read the daemon's data. The container starts as
+# root only for the daemon to drop to `roll` at once, keeping CAP_SETUID, CAP_SETGID and CAP_KILL
+# (the docker backend adds exactly those three back), and carries
 # git, node, ripgrep and the Codex and Claude Code CLIs at pinned versions. Providers are logged in
-# by the owner, in a terminal on the canvas (`claude /login`, `codex login --device-auth`), or
+# by the owner, in a terminal on the canvas (`claude /login`, `codex login --device-auth`: as
+# `agent`, so the logins are in its home), or
 # get API keys through the sandbox's env. It also carries a pinned CLIProxyAPI release, so the
 # sandbox can host an org's pool (docs/code/bots.md §6.3).
 #
@@ -79,21 +84,27 @@ RUN apt-get update \
  && npm install -g --omit=dev "@openai/codex@${CODEX_VERSION}" "@anthropic-ai/claude-code@${CLAUDE_CODE_VERSION}" \
  && npm cache clean --force \
  && git config --system init.defaultBranch main \
- && useradd --create-home --uid 10001 --shell /bin/bash roll
+ && useradd --create-home --uid 10001 --shell /bin/bash roll \
+ && useradd --no-create-home --home-dir /home/roll/agent --uid 10002 --user-group --shell /bin/bash agent \
+ && usermod -aG agent roll
 # machined fetches layers one at a time. Keep the pinned proxy and its metadata
 # together, and the frequently changing daemon last.
 COPY --from=cliproxyapi /out/ /
 COPY --from=roll-bin /usr/local/bin/roll /usr/local/bin/roll
-USER roll
+# No USER: root, which `roll agent up` leaves for `roll` before anything else
+# (ROLL_AGENT_RUN_AS; agent_host::user). The daemon makes /home/roll/agent (roll's, group agent,
+# 2770) on the disk, which can be an old one where everything is roll's.
 WORKDIR /home/roll
 # IS_SANDBOX: Claude Code allows full access in a sandbox it's told about (it refuses as root
-# otherwise; this runs as `roll` anyway). The CLIs are pinned in the image: they don't update
-# themselves into the home volume. ROLL_AGENT_POOL: the pool's proxy, as above.
+# otherwise; it runs as `agent` anyway). The CLIs are pinned in the image: they don't update
+# themselves into the home volume. ROLL_AGENT_POOL: the pool's proxy, as above. ROLL_AGENT_RUN_AS:
+# agents run as `agent`; a daemon that can't switch to it refuses to start.
 ENV IS_SANDBOX=1 \
     SHELL=/bin/bash \
     LANG=en_US.UTF-8 \
     TERM=xterm-256color \
     DISABLE_AUTOUPDATER=1 \
-    ROLL_AGENT_POOL=/etc/roll/pool.toml
+    ROLL_AGENT_POOL=/etc/roll/pool.toml \
+    ROLL_AGENT_RUN_AS=agent
 ENTRYPOINT ["/usr/bin/tini", "-s", "--"]
 CMD ["roll", "agent", "up"]

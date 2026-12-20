@@ -65,6 +65,7 @@ impl Claude {
         cmd.env_remove("CLAUDECODE").env("CLAUDE_CODE_ENTRYPOINT", "sdk-ts");
         cmd.envs(self.cfg.get().env.iter().cloned()).envs(env.iter().cloned());
         cmd.stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped()).kill_on_drop(true);
+        crate::user::confine_tokio(&mut cmd);
         cmd
     }
 }
@@ -226,7 +227,7 @@ impl Claude {
         cmd.args(["--output-format", "stream-json", "--verbose", "--input-format", "stream-json", "--no-session-persistence"]);
         cmd.args(["--setting-sources", "user,project,local", "--settings", r#"{"disableAllHooks":true}"#]);
         cmd.args(["--strict-mcp-config", "--mcp-config", r#"{"mcpServers":{}}"#]);
-        if let Some(home) = std::env::var_os("HOME") {
+        if let Some(home) = crate::user::home() {
             cmd.current_dir(home);
         }
         let mut child = cmd.stderr(Stdio::null()).spawn().context("starting claude")?;
@@ -501,6 +502,7 @@ impl Shared {
         cmd.stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped()).kill_on_drop(true);
         // Its own process group, so closing the session also stops the MCP servers and shells it started.
         cmd.process_group(0);
+        crate::user::confine_tokio(&mut cmd);
         let mut child = cmd.spawn().with_context(|| format!("starting {}", l.binary.display()))?;
         let generation = self.generation.fetch_add(1, Ordering::SeqCst) + 1;
         let stdin = child.stdin.take().context("claude stdin")?;
