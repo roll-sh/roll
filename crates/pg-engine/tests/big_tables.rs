@@ -607,6 +607,30 @@ fn integer_key_builds_read_stored_rows() {
     });
 }
 
+/// Compare generated numeric values with the numeric_out / float8in path,
+/// including display zeros and values past exact binary64 operands.
+#[test]
+fn generated_load_expressions() {
+    let dir = tempfile::tempdir().unwrap();
+    let eng = open(dir.path());
+    let mut s = eng.connect(1, "postgres", "postgres", "t").unwrap();
+    run(&mut s, "CREATE TABLE gen (i int, x float8, y numeric(12,2), h text);
+        INSERT INTO gen SELECT i, (i::bigint * 2654435761 % 1000003) / 1000.0,
+            i::bigint / 8.0, md5(i::text) FROM generate_series(-100, 100) i");
+    assert_eq!(rows(&mut s, "SELECT count(*) FROM gen
+        WHERE x = ((i::bigint * 2654435761 % 1000003) / 1000.0)::text::float8
+          AND y = round(i::numeric / 8.0, 2)
+          AND length(h) = 32 AND h = encode(decode(h, 'hex'), 'hex')"), ["[Int8(201)]"]);
+    assert_eq!(rows(&mut s, "SELECT count(*) FROM gen WHERE i = 1 AND h = 'c4ca4238a0b923820dcc509a6f75849b'"), ["[Int8(1)]"]);
+    assert_eq!(rows(&mut s, "SELECT count(*) FROM (VALUES (900719925474099.3), (-900719925474099.2),
+        (0.00000000000000000000001), (0.0000000000000000000001), (12.12500000000000000000)) v(n)
+        WHERE n::float8 = n::text::float8"), ["[Int8(5)]"]);
+    let err = s.query("INSERT INTO gen (x) SELECT 3.0 / i FROM generate_series(-2, 1) i").unwrap_err();
+    assert_eq!(err.code, "22012");
+    let err = s.query("SELECT (i + 1)::bigint * 2 FROM generate_series(2147483646,2147483647) i").unwrap_err();
+    assert_eq!(err.code, "22003");
+}
+
 #[test]
 fn analyze_after_load_counts_indexes_without_cleanup() {
     let dir = tempfile::tempdir().unwrap();
