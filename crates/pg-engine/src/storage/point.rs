@@ -769,12 +769,23 @@ fn file_first(
         }
         return Ok(());
     }
-    let first_file = ssts.partition_point(|s| s.meta.last_key.as_slice() < from);
+    // Most files end in another relation or index. Compare that fixed
+    // prefix first, leaving only ties and short keys to the full comparison.
+    let first_file = match from.first_chunk::<8>() {
+        Some(prefix) => ssts.partition_point(|s| {
+            let last = s.meta.last_key.as_slice();
+            match last.first_chunk::<8>() {
+                Some(p) if p != prefix => p < prefix,
+                _ => last < from,
+            }
+        }),
+        None => ssts.partition_point(|s| s.meta.last_key.as_slice() < from),
+    };
     for sst in &ssts[first_file.min(ssts.len())..] {
         let first = sst.find_block(from);
         for b in first..sst.block_count() {
             let block = sst.block(b)?;
-            block.seek(from, pos);
+            block.seek_prefix(from, pos);
             if pos.index() >= block.len() {
                 continue;
             }
@@ -782,7 +793,12 @@ fn file_first(
             if b == first
                 && let Some(slot) = held
             {
-                slot.keep(block, from, pos);
+                // The caller has consumed this position. Keep it for the next
+                // probe and reuse the previous position's buffers as scratch.
+                slot.block = Some(block);
+                slot.from.clear();
+                slot.from.extend_from_slice(from);
+                std::mem::swap(&mut slot.pos, pos);
             }
             return Ok(());
         }
