@@ -8,7 +8,7 @@
 //! certificates from the edge (`ROLL_APPS_TLS`: Cloudflare for SaaS, or the active domains
 //! handed to the edge's HTTP-01 orders and their state handed back).
 
-use apps_control::integrations::{DomainTls, Doh, EdgeTls, Landing, Minted, NoTls, Resources, Revision, Sources};
+use apps_control::integrations::{Branch, DomainTls, Doh, EdgeTls, Landing, Minted, NoTls, Resources, Revision, Sources};
 use apps_control::model::{LinkKind, RestorePoint, TlsStatus};
 use apps_control::store::{Sealer, Store};
 use apps_control::{Apps, AppsConfig, Deps};
@@ -1145,21 +1145,32 @@ impl Resources for RollResources {
     /// for the resource, then roll previews' own [`roll_previews::Engine::masked_branch`] (branched
     /// or subset, masked by the project's rules and what looks like people's data, settled; deleted
     /// on any failure), before anything connects. Settings that can't be read (roll previews not
-    /// started yet, or failing): no branch, and a resource they leave out gets none. On a node
-    /// without roll previews (no roll code) nothing masks a copy: the branch is a full one, and its
-    /// record says so (no `"masked": true`), so the environment stays protected for members
-    /// (`Store::env_protected`): an admin's copy, never a developer's.
-    async fn branch(&self, project: &str, kind: LinkKind, r#ref: &str, name: &str) -> anyhow::Result<Option<Minted>> {
+    /// started yet, or failing): no branch. A resource they leave out (`skip`, or a data mode its
+    /// kind hasn't) is left out of the environment (review 37, finding 2), never a failure.
+    ///
+    /// The record counts as masked only by what roll previews reports (review 37, finding 1):
+    /// `"masked": {"fields": <n>, "rules": "<digest>"}` (what `masked_branch` masked, counted, and
+    /// the digest of the rules it masked under), read against [`Self::mask_digest`] now. A kind
+    /// nothing masks (Redis, buckets, streams, queues) reports no fields, so it never counts, and
+    /// a rule changed since makes it count as unmasked (`Store::env_protected`). On a node without
+    /// roll previews (no roll code) nothing masks a copy: the record says nothing, a full copy, an
+    /// admin's.
+    async fn branch(&self, project: &str, kind: LinkKind, r#ref: &str, name: &str) -> anyhow::Result<Option<Branch>> {
         let Some(b) = self.brancher(kind) else { return Ok(None) };
-        let (made, masked) = match self.previews.get().cloned() {
+        let (made, masked): (_, Option<serde_json::Value>) = match self.previews.get().cloned() {
             Some(engine) => {
                 let (store, p) = (engine.store.clone(), project.to_string());
                 let settings = blocking(move || store.settings(&p).map_err(|e| anyhow::anyhow!("the project's previews settings couldn't be read: {e}"))).await?;
-                let mode = settings.mode_of(b.kind(), r#ref).ok_or_else(|| anyhow::anyhow!("the project's previews leave {} {ref} out, so an environment gets no copy of it", kind.as_str()))?;
-                (engine.masked_branch(project, b.kind(), r#ref, name, mode).await?.branched, true)
+                let Some(mode) = settings.mode_of(b.kind(), r#ref) else {
+                    return Ok(Some(Branch::LeftOut(format!("the project's previews leave {} {ref} out (a skip, or a data mode a {} hasn't), so the environment gets no copy of it", kind.as_str(), kind.as_str()))));
+                };
+                // What roll previews masked in it (names only, counted) and under which rules:
+                // what `Store::env_protected` reads against `Self::mask_digest` now.
+                let m = engine.masked_branch(project, b.kind(), r#ref, name, mode).await?;
+                (m.branched, Some(serde_json::json!({ "fields": m.masked.len(), "rules": m.digest })))
             }
             None if self.previews_here => anyhow::bail!("roll previews hasn't started yet, and a branch's data mode and masks are the project's previews settings"),
-            None => (b.branch(r#ref, name, roll_previews::Mode::Branch).await?, false),
+            None => (b.branch(r#ref, name, roll_previews::Mode::Branch).await?, None),
         };
         let vars = match b.connect(r#ref, &made.r#ref, made.kept.as_deref()).await {
             Ok(vars) => vars,
@@ -1175,15 +1186,35 @@ impl Resources for RollResources {
                 return Err(e);
             }
         };
-        let kept = serde_json::json!({ "id": made.r#ref, "name": name, "kept": made.kept, "masked": masked }).to_string();
-        Ok(Some(Minted { vars, kept }))
+        let mut kept = serde_json::json!({ "id": made.r#ref, "name": name, "kept": made.kept });
+        if let Some(m) = masked {
+            kept["masked"] = m;
+        }
+        Ok(Some(Branch::Made(Minted { vars, kept: kept.to_string() })))
+    }
+
+    /// The digest of the rules a branch of the resource is masked under now: roll previews' own
+    /// [`roll_previews::Engine::mask_digest`]. None (roll previews away, its settings unread, or
+    /// an empty digest: nothing masks such a branch) means no branch of it counts as masked.
+    fn mask_digest(&self, project: &str, kind: LinkKind, r#ref: &str) -> Option<String> {
+        let engine = self.previews.get()?;
+        let k = self.brancher(kind)?.kind();
+        engine.mask_digest(project, k, r#ref).ok().filter(|d| !d.is_empty())
     }
 
     async fn unbranch(&self, kind: LinkKind, r#ref: &str, kept: &str) -> anyhow::Result<()> {
         let Some(b) = self.brancher(kind) else { return Ok(()) };
         let k: serde_json::Value = serde_json::from_str(kept)?;
         let (id, name) = (k["id"].as_str().unwrap_or_default(), k["name"].as_str().unwrap_or_default());
-        anyhow::ensure!(!id.is_empty() && !name.is_empty(), "a branch's record names no branch");
+        anyhow::ensure!(!name.is_empty(), "a branch's record names no branch");
+        if id.is_empty() {
+            // A claim whose maker stopped (review 37, finding 3): the branch of its name, if it
+            // got that far.
+            return match b.find(r#ref, name).await? {
+                Some(left) if left != r#ref => b.delete(r#ref, &left, name).await,
+                _ => Ok(()),
+            };
+        }
         // What it handed out goes first (a kind that keeps a deleted branch restorable revokes
         // it here), as roll previews' deletes do.
         b.retire(r#ref, id, k["kept"].as_str()).await?;
@@ -1373,6 +1404,13 @@ impl Resources for RollResources {
         c.ensure_app_role(&main.project_id, &main.id).await.map(drop).map_err(|e| {
             anyhow::anyhow!("its owner role couldn't take what was made as the superuser ({e}), so a migration that changes those objects fails; the next deploy tries again, and so does POST /v1/projects/{}/branches/{}/app-role", main.project_id, main.id)
         })
+    }
+
+    /// A Postgres project's `region`, from roll postgres' own records (nothing wakes).
+    async fn region(&self, kind: LinkKind, r#ref: &str) -> Option<String> {
+        let c = self.postgres.clone().filter(|_| kind == LinkKind::Postgres)?;
+        let r = r#ref.to_string();
+        blocking(move || Ok(c.store.project(&r)?.map(|p| p.region))).await.ok().flatten()
     }
 
     async fn link_vars(&self, kind: LinkKind, r#ref: &str) -> anyhow::Result<Vec<(String, String)>> {
@@ -1704,6 +1742,15 @@ pub async fn start(
     if let Some(n) = std::env::var("ROLL_APPS_TEMPLATE_PREVIEWS_NODE").ok().and_then(|v| v.parse::<usize>().ok()) {
         cfg.template_previews_node = n;
     }
+    // Where services run: `ROLL_APPS_REGION`, else the edge's region, else `local` ("This
+    // server"). `ROLL_APPS_REGION_ANY=1` (development only) takes any region as a label.
+    let env_region = |k: &str| std::env::var(k).ok().map(|v| v.trim().to_string()).filter(|v| !v.is_empty());
+    cfg.regions.here = env_region("ROLL_APPS_REGION").or_else(|| env_region("ROLL_EDGE_REGION")).or_else(|| args.edge.enabled.then(|| args.edge.region.clone())).unwrap_or_else(|| apps_control::region::LOCAL.into());
+    anyhow::ensure!(apps_control::region::well_formed(&cfg.regions.here), "ROLL_APPS_REGION: {:?} isn't a region's id (1-32 of a-z, 0-9 and -)", cfg.regions.here);
+    cfg.regions.any = std::env::var("ROLL_APPS_REGION_ANY").is_ok_and(|v| v == "1" || v == "true");
+    // The addresses services' outbound connections leave from, as the operator names them
+    // (never guessed by asking an outside service).
+    cfg.egress_ips = apps_control::egress_ips::parse(&std::env::var("ROLL_APPS_EGRESS_IPS").unwrap_or_default()).map_err(|e| anyhow::anyhow!("ROLL_APPS_EGRESS_IPS: {e}"))?;
     let edge = crate::edge::Public::of(args);
     cfg.domain = a.domain.clone().unwrap_or_else(|| if edge.is_some() { format!("up.{}", args.edge.site_domain) } else { "apps.localhost".into() });
     if edge.is_some() {

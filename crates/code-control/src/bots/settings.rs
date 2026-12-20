@@ -397,10 +397,12 @@ struct Before {
 /// A page of the audit log: who did it (a person's name, `@handle` for a bot, `roll`), the bot
 /// it's about (`@handle`; null for the owner's own rows), and the detail, with the repos an
 /// `access` row names by their names now (a deleted repo keeps its id).
-fn audit_rows(code: &Code, column: &str, id: &str, before: Option<i64>) -> Result<Vec<Value>> {
+async fn audit_rows(code: &Arc<Code>, column: &str, id: &str, before: Option<i64>) -> Result<Vec<Value>> {
     // The MCP calls this node made so far are in what it reads (their rows are written off the
-    // calls' path: crate::mcp's writer, which takes a millisecond or so).
-    code.flush_mcp_audit(std::time::Duration::from_secs(2));
+    // calls' path: crate::mcp's writer, which takes a millisecond or so). The wait is on the
+    // blocking pool: while the database is down it lasts the whole 2 s.
+    let c = code.clone();
+    let _ = tokio::task::spawn_blocking(move || c.flush_mcp_audit(std::time::Duration::from_secs(2))).await;
     let rows: Vec<(i64, Option<String>, String, String, String, i64)> = code.db.sql().query(
         &format!("SELECT id, bot_id, actor, action, detail, at FROM bot_audit WHERE {column} = ?1 AND (CAST(?2 AS BIGINT) IS NULL OR id < ?2) ORDER BY id DESC LIMIT ?3"),
         params![id, before, AUDIT_PAGE],
@@ -433,13 +435,13 @@ fn audit_rows(code: &Code, column: &str, id: &str, before: Option<i64>) -> Resul
 
 async fn owner_audit(State(code): S, caller: Caller, Path(owner): Path<String>, Q(q): Q<Before>) -> Result<Json<Vec<Value>>> {
     let o = admin_owner(&code, &caller, &owner)?;
-    Ok(Json(audit_rows(&code, "owner_id", &o.id, q.before)?))
+    Ok(Json(audit_rows(&code, "owner_id", &o.id, q.before).await?))
 }
 
 async fn bot_audit(State(code): S, caller: Caller, Path((owner, handle)): Path<(String, String)>, Q(q): Q<Before>) -> Result<Json<Vec<Value>>> {
     let o = admin_owner(&code, &caller, &owner)?;
     let b = bot_or_404(&code, &o, &handle)?;
-    Ok(Json(audit_rows(&code, "bot_id", &b.id, q.before)?))
+    Ok(Json(audit_rows(&code, "bot_id", &b.id, q.before).await?))
 }
 
 /// `GET …/bots/{handle}/usage?month=` (members) → `BotUsage`: the month's turns that ran (they

@@ -217,7 +217,11 @@ Read the reason. Change what you asked, then ask again.
 
 > <apr_…> was asked for another request
 
-An approval runs exactly one request, once. Send the request again; it asks again.
+> <apr_…> was asked for <tool> with other arguments: make that same call again, or ask for a new approval
+
+An approval runs exactly one request, once. Send the request again; it asks again. A flow guard's
+approval is bound to an MCP call, its tool and arguments: make the very same call, or send this one
+without the approval to ask for a new one.
 
 ### `would_ask`
 
