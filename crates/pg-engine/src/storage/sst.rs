@@ -1365,6 +1365,7 @@ impl SstWriter {
     /// builds +1%.)
     #[inline(always)]
     fn put2(&mut self, key: &[u8], value: Option<&[u8]>) {
+        let restart = self.restart_at(index_entry(user_key(key)));
         let b = &mut self.b2;
         let klen = key.len();
         let ts = *b.ts.get_or_insert_with(|| <[u8; 8]>::try_from(&key[klen.saturating_sub(8)..]).unwrap_or([0xFF; 8]));
@@ -1379,7 +1380,6 @@ impl SstWriter {
             flags |= F_DERIVED;
             b.derived = true;
         }
-        let restart = self.restart_at(index_entry(user_key(key)));
         let common = if restart { 0 } else { common_prefix(&self.prev_key, key) };
         let vl = value.map_or(0, |v| v.len() + 1);
         // (Format 1's entry: its three lengths, the key's bytes past the shared ones, the value.)
