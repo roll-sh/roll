@@ -600,7 +600,7 @@ pub struct Fargate {
     /// Closed tasks other than this process's by address, as last read from ECS
     /// ([`Fargate::closed_at`]): the task's ARN and network's name (none: no closed task there),
     /// and when it was read.
-    closed_seen: Mutex<HashMap<IpAddr, (Option<(String, String)>, Instant)>>,
+    closed_seen: Mutex<HashMap<IpAddr, (Option<ClosedTask>, Instant)>>,
     /// Held by the one reading ECS for [`Fargate::closed_at`]: an address it already knows
     /// never waits for it.
     closed_reading: tokio::sync::Mutex<()>,
@@ -1519,6 +1519,9 @@ impl Fargate {
         Ok((code, read??))
     }
 }
+
+/// A closed task as read from ECS: its ARN and its network's name.
+type ClosedTask = (String, String);
 
 /// The private addresses of a task's network interfaces.
 fn task_addresses(t: &Task) -> impl Iterator<Item = IpAddr> + '_ {
