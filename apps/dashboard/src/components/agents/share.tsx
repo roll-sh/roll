@@ -12,6 +12,7 @@ import { btn, Connecting, CopyButton, ErrorNote, LoadError, Panel, primary, useC
 import { formatBytes } from "@/lib/roll-api";
 import { openSettings } from "./provider-setup";
 import { useAgents } from "./use-agents";
+import { shownOwner } from "./use-connection";
 
 /** The public page of a share, on this web app. */
 export function shareHref(id: string) {
@@ -171,9 +172,7 @@ export function ShareButton({ thread }: { thread: Thread }) {
   );
 }
 
-const LAST_OWNER = "roll:agents:owner";
-
-/** `?owner=`, else the signed-in owner, else the last one the canvas showed, else the first. */
+/** `?owner=`, else the owner the canvas shows this account (`shownOwner`: never another account's pick). */
 function useShareOwner(param: string | undefined) {
   const [owner, setOwner] = useState<string | null>(param ?? null);
   const [error, setError] = useState<string | null>(null);
@@ -184,9 +183,8 @@ function useShareOwner(param: string | undefined) {
       try {
         const info = await codeApi.info();
         let o = info.auth?.caller.kind === "owner" ? info.auth.caller.owner : null;
-        if (!o) o = localStorage.getItem(LAST_OWNER);
-        if (!o) o = (await codeApi.owners())[0]?.name ?? null;
-        if (live) (o ? setOwner(o) : setError("No roll code owner yet."));
+        if (!o) o = await shownOwner();
+        if (live) (o ? setOwner(o) : setError("Open the agents first to pick whose to share."));
       } catch (e) {
         if (live) setError(e instanceof Error ? e.message : String(e));
       }

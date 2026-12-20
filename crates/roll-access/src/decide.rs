@@ -468,7 +468,7 @@ impl Access {
                 (outcome, action, rule) = (copied, Action::Reveal, r);
             }
             let session_of = held.user.as_deref().filter(|_| session);
-            if let Some(l) = crate::evaluate::lend_outcome(self, row, &loc.params, loc.body, target, &scope, held.person, session_of, Some(&guard)).await
+            if let Some(l) = crate::evaluate::lend_outcome(self, row, &loc.params, loc.body, target, &scope, held.person, session_of, Some(&guard), None).await
                 && (crate::evaluate::rank(l.outcome) < crate::evaluate::rank(outcome) || (!l.grants.is_empty() && l.outcome == outcome))
             {
                 (outcome, action, rule) = (l.outcome, l.action, l.rule);
@@ -487,7 +487,7 @@ impl Access {
             let within = self.within_session(&named, u, row.product).await?;
             let own_create = matches!(target, Target::Create { project: None, .. }) && catalog::PERSON_OWN_UNPLACED.iter().any(|(m, r)| *m == loc.method && *r == row.route);
             let reaches = matches!(row.target, Tgt::AnyGrant | Tgt::List { .. } | Tgt::Product) || own_create || within.outcome(target, asked) == Outcome::Allow;
-            let lends = !loc.whole || crate::evaluate::lend_outcome(self, row, &loc.params, loc.body, target, &within, true, held.user.as_deref(), None).await.is_none_or(|l| l.outcome == Outcome::Allow);
+            let lends = !loc.whole || crate::evaluate::lend_outcome(self, row, &loc.params, loc.body, target, &within, true, held.user.as_deref(), None, None).await.is_none_or(|l| l.outcome == Outcome::Allow);
             if !reaches || !lends {
                 return Ok(Decision {
                     product: Some(row.product.to_string()),

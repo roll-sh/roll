@@ -727,6 +727,13 @@ fn connection_card(code: &Code, me: &BotCaller, person: &str, turn: &str, b: &Va
         (None, Some(u), None) => url::Url::parse(u).ok().and_then(|u| u.host_str().map(|h| h.split('.').find(|l| !matches!(*l, "mcp" | "www" | "api")).unwrap_or(h).to_string())).unwrap_or_default(),
         _ => String::new(),
     };
+    // A service roll knows by name, never one a bot made up (its card would send the person
+    // nowhere, or to whatever a later catalogue names so).
+    if let (Some(s), None) = (&service, url)
+        && !code.platform.get().is_some_and(|p| p.known_service(s))
+    {
+        return Err(Error::Coded(400, "unknown_service", format!("roll doesn't know a service named {s}: name one roll knows, or give its MCP server's https URL")));
+    }
     match (&service, url) {
         (Some(s), None) if name_shaped(s) => {}
         (None, Some(u)) if u.len() <= 2048 && url::Url::parse(u).is_ok_and(|x| x.scheme() == "https" && x.host_str().is_some() && x.username().is_empty() && x.password().is_none()) => {}

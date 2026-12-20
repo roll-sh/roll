@@ -23,11 +23,10 @@
 //!   writing allowed, deleting asked; once it holds outside text, writing asks too). Never an
 //!   org's bot's turn, nor a turn for anyone else: the gateway asks roll code again on every call
 //!   ([`Code::personal_bot_of`]).
-//! - **The repos it builds from**: a service made from a repo lends the repo to roll apps, which
-//!   the gate decides on the grant's own rules. The grant reads roll code only for the repos the
-//!   bot reads in this turn ([`repos_rule`]: its access within its person, and any repo it makes in
-//!   the turn, [`repo_made`]), never more, and roll code's tools stay off the platform server
-//!   (`toolsets`): the bot works code through its own server.
+//! - **The repos it builds from**: a service made from a repo lends the repo to roll apps. A
+//!   turn's grant holds no rule for roll code: the gate asks roll code, on every request, whether
+//!   the bot may read that repo now ([`Code::turn_reads_repo`]: its access within its person and
+//!   asker, as roll code decides the bot's own requests).
 
 use super::BotRow;
 use crate::db::now;
@@ -55,12 +54,7 @@ pub(crate) const COLUMNS: &[(&str, &str, &str)] = &[
     // The MCP gateway's upstreams a turn's grant reaches as its person (their own connections),
     // as a JSON list of ids; NULL: none.
     ("bot_platform_grants", "connections", "TEXT"),
-    // The repos (`owner/name`) its grant reads, a service built from one lending it ([`repos_rule`]),
-    // as a JSON list; NULL: none.
-    ("bot_platform_grants", "repos", "TEXT"),
 ];
-/// The most repos a turn's grant names: past it, the first ones by name.
-const MAX_REPOS: usize = 500;
 
 pub(crate) const SCHEMA: &str = r#"
 -- A bot's reach into roll's platform (bots.md §5.14); no row: the defaults.
@@ -240,68 +234,19 @@ pub fn rules(products: &[String], projects: Option<&[String]>, trusted: bool, co
     Value::Array(out)
 }
 
-/// [`rules`] and, when the turn reads repos, the rule that reads them: only `read`, so a service
-/// made from one of them can lend it to roll apps ([`repos_rule`]).
-fn turn_rules(products: &[String], projects: Option<&[String]>, trusted: bool, connections: &[String], repos: &[String]) -> Value {
-    let mut out = rules(products, projects, trusted, connections);
-    if let (Some(list), Some(rule)) = (out.as_array_mut(), repos_rule(repos)) {
-        list.push(rule);
-    }
-    out
-}
-
-/// Reading exactly `repos` (`owner/name`) in roll code: what a repo a service builds from needs
-/// (`apps_repo`'s lend), and nothing else. The gate also asks roll code whether the person reads
-/// each one now. `None`: no repos.
-pub(crate) fn repos_rule(repos: &[String]) -> Option<Value> {
-    (!repos.is_empty()).then(|| json!({ "product": "code", "resources": repos.iter().map(|r| json!({ "id": r })).collect::<Vec<_>>(), "actions": { "read": "allow" } }))
-}
-
-/// The repos `bot` reads in turn `t` (its access within its person's rights now), by name.
-fn turn_repos(code: &Code, bot: &BotRow, t: &super::turn::TurnRow) -> Vec<String> {
-    let me = match code.bot_caller_with(bot.clone(), Some(t.id.clone()), None) {
-        Ok(me) => me,
-        Err(e) => {
-            tracing::warn!(error = %e, turn = %t.id, "a turn's repos for its platform grant");
-            return Vec::new();
+impl Code {
+    /// Whether the bot of turn grant `grant` may read repo `repo` (`owner/name`) now: the gate's
+    /// answer for a repo the grant lends (a service built from it, a plan of it). Only a live turn's
+    /// grant, as roll code decides the bot's own request in that turn (its access, its person's and
+    /// asker's rights, an org's `personal_bots`), read now.
+    pub fn turn_reads_repo(&self, bot_id: &str, grant: &str, repo: &str) -> bool {
+        let Some((turn, _, bot, _)) = turn_of(self, grant) else { return false };
+        if bot != bot_id {
+            return false;
         }
-    };
-    let mut names: Vec<String> = me.access.repos(code).unwrap_or_default().into_iter().map(|g| g.name).collect();
-    names.sort();
-    names.dedup();
-    names.truncate(MAX_REPOS);
-    names
-}
-
-/// The bot made `repo` (`owner/name`) in `turn`: its live grants read it too, so it can build a
-/// service from it in the same turn.
-pub(crate) fn repo_made(code: &Code, turn: &str, repo: &str) {
-    let Some(p) = code.platform.get() else { return };
-    let rows: Vec<(String, String, Option<String>, Option<String>, Option<String>, bool)> = code
-        .db
-        .sql()
-        .query(
-            "SELECT grant_id, products, projects, connections, repos, untrusted FROM bot_platform_grants WHERE turn_id = ? AND retired_at IS NULL",
-            [turn],
-            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get::<_, i64>(5)? != 0)),
-        )
-        .unwrap_or_default();
-    for (grant, products, projects, connections, repos, untrusted) in rows {
-        let mut repos: Vec<String> = repos.and_then(|r| serde_json::from_str(&r).ok()).unwrap_or_default();
-        if repos.iter().any(|r| r == repo) {
-            continue;
-        }
-        repos.push(repo.to_string());
-        let products: Vec<String> = serde_json::from_str(&products).unwrap_or_default();
-        let projects: Option<Vec<String>> = projects.and_then(|p| serde_json::from_str(&p).ok());
-        let connections: Vec<String> = connections.and_then(|c| serde_json::from_str(&c).ok()).unwrap_or_default();
-        let rules = turn_rules(&products, projects.as_deref(), !untrusted, &connections, &repos);
-        match p.set_rules(&grant, &rules) {
-            Ok(()) => {
-                let _ = code.db.sql().execute("UPDATE bot_platform_grants SET repos = ? WHERE grant_id = ?", params![json!(repos).to_string(), grant]);
-            }
-            Err(e) => tracing::warn!(error = %e, grant, "a repo the bot made, on its turn's grant"),
-        }
+        let Some((owner, name)) = repo.split_once('/') else { return false };
+        let (Ok(Some(b)), Ok(r)) = (super::bot_by_id(self.db.sql(), &bot), self.find_repo(owner, name)) else { return false };
+        self.bot_caller_with(b, Some(turn), None).is_ok_and(|me| me.permission_on(&r).is_some())
     }
 }
 
@@ -325,9 +270,6 @@ pub(crate) struct Plan {
     /// The person's own connections (the MCP gateway's upstreams, id and name) a personal bot's
     /// turn as its own person may use: empty for any other turn.
     pub connections: Vec<(String, String)>,
-    /// The repos (`owner/name`) the bot reads in this turn, which its grant reads too
-    /// ([`repos_rule`]).
-    pub repos: Vec<String>,
 }
 
 /// Who a turn's platform grant acts as: the person recorded in the write that made it
@@ -415,8 +357,7 @@ pub(crate) fn plan(code: &Code, bot: &BotRow, t: &super::turn::TurnRow, planning
         (Some(a), Some(u)) if u == principal => p.connections(a),
         _ => Vec::new(),
     };
-    let repos = turn_repos(code, bot, t);
-    Ok(Some(Plan { account, person, products, projects, home: home.map(|h| (h.clone(), name(&h))), space, within, connections, repos }))
+    Ok(Some(Plan { account, person, products, projects, home: home.map(|h| (h.clone(), name(&h))), space, within, connections }))
 }
 
 /// The prompt's block about the platform: the same words for the same plan (it's part of the
@@ -476,7 +417,7 @@ pub(crate) async fn start(code: &Arc<Code>, plan: &Plan, bot: &BotRow, t: &super
     // The person's own connections only for a turn that holds no outside text as it starts: words
     // a stranger put in its prompt never reach their Linear.
     let connections: Vec<String> = if untrusted.is_none() { plan.connections.iter().map(|(id, _)| id.clone()).collect() } else { Vec::new() };
-    let rules = turn_rules(&plan.products, projects.as_deref(), untrusted.is_none(), &connections, &plan.repos);
+    let rules = rules(&plan.products, projects.as_deref(), untrusted.is_none(), &connections);
     // A routine's standing approvals (§5.12): its maker's yes, given in advance, to the service's
     // own deploy only, still within them. Never rules: set on the grant once it's made.
     let standing = super::unattended::standing_for_turn(code, turn).await.unwrap_or_else(|e| {
@@ -514,8 +455,8 @@ pub(crate) async fn start(code: &Arc<Code>, plan: &Plan, bot: &BotRow, t: &super
     }
     .unwrap_or_default();
     let recorded = code.db.sql().execute(
-        "INSERT INTO bot_platform_grants (grant_id, turn_id, session_id, bot_id, account, products, projects, untrusted, project, created_at, connections, repos) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
-        params![grant, turn, session, bot.id, plan.account, json!(plan.products).to_string(), projects.as_ref().map(|l| json!(l).to_string()), untrusted.is_some() as i64, plan.home.as_ref().map(|h| h.0.clone()), now(), (!connections.is_empty()).then(|| json!(connections).to_string()), (!plan.repos.is_empty()).then(|| json!(plan.repos).to_string())],
+        "INSERT INTO bot_platform_grants (grant_id, turn_id, session_id, bot_id, account, products, projects, untrusted, project, created_at, connections) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+        params![grant, turn, session, bot.id, plan.account, json!(plan.products).to_string(), projects.as_ref().map(|l| json!(l).to_string()), untrusted.is_some() as i64, plan.home.as_ref().map(|h| h.0.clone()), now(), (!connections.is_empty()).then(|| json!(connections).to_string())],
     );
     if let Err(e) = recorded {
         tracing::warn!(error = %e, turn, "keeping a turn's platform grant");
@@ -533,13 +474,7 @@ pub(crate) async fn start(code: &Arc<Code>, plan: &Plan, bot: &BotRow, t: &super
     if let Some((home, _)) = &plan.home {
         headers.insert("X-Roll-Project".to_string(), home.clone());
     }
-    // Only its products' tools (and its person's connections'): the repos its grant reads are for
-    // what it builds, and roll code's tools are its own server's.
-    let mut toolsets = plan.products.clone();
-    if !connections.is_empty() {
-        toolsets.push("mcp".into());
-    }
-    Some(agent_proto::BotMcp { name: SERVER.into(), url: format!("{api}/v1/mcp?toolsets={}", toolsets.join(",")), headers })
+    Some(agent_proto::BotMcp { name: SERVER.into(), url: format!("{api}/v1/mcp"), headers })
 }
 
 /// The turn ended or stopped: its grants' secrets go at once (and each grant, unless a card of it
@@ -603,19 +538,18 @@ fn distrust(code: &Code, grant: &str) {
         tracing::warn!(error = %e, grant, "keeping that a turn read outside text");
     }
     let Some(p) = code.platform.get() else { return };
-    let row: Option<(String, Option<String>, Option<String>, Option<String>)> = code
+    let row: Option<(String, Option<String>, Option<String>)> = code
         .db
         .sql()
-        .query_row("SELECT products, projects, connections, repos FROM bot_platform_grants WHERE grant_id = ? AND untrusted = 0", [grant], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))
+        .query_row("SELECT products, projects, connections FROM bot_platform_grants WHERE grant_id = ? AND untrusted = 0", [grant], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
         .optional()
         .ok()
         .flatten();
-    let Some((products, projects, connections, repos)) = row else { return };
+    let Some((products, projects, connections)) = row else { return };
     let products: Vec<String> = serde_json::from_str(&products).unwrap_or_default();
     let projects: Option<Vec<String>> = projects.and_then(|p| serde_json::from_str(&p).ok());
     let connections: Vec<String> = connections.and_then(|c| serde_json::from_str(&c).ok()).unwrap_or_default();
-    let repos: Vec<String> = repos.and_then(|r| serde_json::from_str(&r).ok()).unwrap_or_default();
-    let rules = turn_rules(&products, projects.as_deref(), false, &connections, &repos);
+    let rules = rules(&products, projects.as_deref(), false, &connections);
     match p.set_rules(grant, &rules) {
         Ok(()) => {
             let _ = code.db.sql().execute("UPDATE bot_platform_grants SET untrusted = 1 WHERE grant_id = ?", [grant]);

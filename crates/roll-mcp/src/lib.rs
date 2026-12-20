@@ -2158,7 +2158,7 @@ async fn call_as(ctx: &Arc<Ctx>, name: &str, args: Value, quiet: Option<&str>, v
     };
     // A lookup's answer still reaches the person or the model: the policy's `agents_ask` holds it
     // as it holds the agent's own calls, and refuses rather than asks (`unattended`).
-    on_connection(ctx, &mut ext, McpCall { tool, args: Arc::new(redacted), ip: ctx.ip, elicits: ctx.url_elicitation, client: ctx.client.clone(), connection: None, quiet, unattended: quiet, egress: egress(ctx, name), sent: Some(roll_auth::mcp::args_digest(&args)) });
+    on_connection(ctx, &mut ext, McpCall { tool, args: Arc::new(redacted), ip: ctx.ip, elicits: ctx.url_elicitation, client: ctx.client.clone(), connection: None, quiet, unattended: quiet, egress: egress(ctx, name) || tools::fetches_url(name, &args), sent: Some(roll_auth::mcp::args_digest(&args)) });
     // The operator's row is written here, after the call: named now, so the route can say which
     // row is its call's (a gateway recording's `audit`). A grant's is the gate's to name.
     let row = operator_row(ctx);

@@ -32,7 +32,8 @@ impl BotCaller {
         if branch == r.default_branch {
             return false;
         }
-        if branch.strip_prefix(&format!("bot/{}/", self.bot.handle)).is_some_and(|rest| !rest.is_empty()) {
+        // Its own: `bot/<handle>/…`, or where it's masked (a person's bot in an org) `bot/<id>/…`.
+        if branch.strip_prefix(&format!("bot/{}/", super::assistant::branch_who(&self.bot, &r.owner_id))).is_some_and(|rest| !rest.is_empty()) {
             return true;
         }
         let Some(turn) = &self.turn else { return false };

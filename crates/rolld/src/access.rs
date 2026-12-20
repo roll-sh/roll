@@ -118,6 +118,10 @@ fn resolvers(p: Products<'_>, workspace: Arc<roll_workspace::Workspace>) -> Reso
             let Some((owner, name)) = repo.split_once('/') else { return false };
             action == roll_auth::scope::Action::Read && c.session_caller(person).is_ok_and(|caller| c.readable(&caller, owner, name).is_ok())
         });
+        // What a bot's turn may read of roll code (a repo its turn's grant lends: a service built
+        // from it): what roll code lets the bot read now, never a list on the grant.
+        let c = code.clone();
+        r.turn_reach_fn("code", move |bot, grant, repo, action| action == roll_auth::scope::Action::Read && c.turn_reads_repo(bot, grant, repo));
     }
     // The flow guard's (roll_access::flow): a write to a bucket anyone outside its own storage
     // account reads sends data out, and so does a policy that would let them. Only the

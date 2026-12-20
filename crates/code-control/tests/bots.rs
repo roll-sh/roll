@@ -331,6 +331,9 @@ async fn a_fresh_bot_works_in_its_persons_repos_without_a_grant() {
     assert_eq!(w.a.req("GET", &format!("{bot}/access"), None, Some(&token)).await.1, everything, "get_bot_access");
     let url = w.a.serve().await;
     let home = tempfile::tempdir().unwrap();
+    // A person's bot is masked in an org's repo (§4.7): its own branches there carry its id.
+    let rollie: String = w.a.code.db.sql().query_row("SELECT id FROM bots WHERE handle = 'rollie'", (), |r| r.get(0)).unwrap();
+    let own = format!("HEAD:bot/{rollie}/fix");
     let push = |token: &str| {
         let remote = format!("{}/git/acme/web.git", url.replace("http://", &format!("http://x:{token}@")));
         let dir = home.path().join(&token[token.len() - 12..]);
@@ -340,7 +343,7 @@ async fn a_fresh_bot_works_in_its_persons_repos_without_a_grant() {
         common::write(&dir, "fix.txt", "fixed\n");
         common::git(home.path(), &dir, &["add", "."]);
         common::git(home.path(), &dir, &["commit", "-qm", "fix"]);
-        common::git_raw(home.path(), &dir, &["push", "-q", "origin", "HEAD:bot/rollie/fix"]).status.success()
+        common::git_raw(home.path(), &dir, &["push", "-q", "origin", &own]).status.success()
     };
     assert!(push(&token), "a fresh bot pushes its own branch in its person's repo");
 
@@ -5102,6 +5105,9 @@ impl code_control::Platform for Platform {
     fn connected(&self, account: &str, name: &str) -> bool {
         self.connected.lock().unwrap().iter().any(|(a, _, n)| a == account && n == name)
     }
+    fn known_service(&self, name: &str) -> bool {
+        ["github", "linear", "sentry", "notion"].contains(&name)
+    }
     fn products(&self) -> Vec<String> {
         ["apps", "redis", "secrets", "workspace"].map(String::from).to_vec()
     }
@@ -5137,7 +5143,15 @@ impl code_control::Platform for Platform {
         self.rebound.lock().unwrap().push((from.to_vec(), to.into()));
         Ok(from.len())
     }
+    /// As roll-access's `narrow_turn`: a turn's grant only ever narrows.
     fn set_rules(&self, grant: &str, rules: &Value) -> Result<(), String> {
+        let now = self.rules.lock().unwrap().get(grant).cloned().or_else(|| self.minted.lock().unwrap().iter().find(|m| m.grant == grant).map(|m| m.rules.clone()));
+        if let Some(now) = now {
+            let (now, new): (roll_auth::scope::Scope, roll_auth::scope::Scope) = (serde_json::from_value(now).map_err(|e| e.to_string())?, serde_json::from_value(rules.clone()).map_err(|e| e.to_string())?);
+            if !now.covers(&new) {
+                return Err("a turn's grant only narrows".into());
+            }
+        }
         self.rules.lock().unwrap().insert(grant.into(), rules.clone());
         Ok(())
     }
@@ -5215,8 +5229,7 @@ impl code_control::Platform for Platform {
 fn platform_of(c: &(String, Command)) -> Option<(String, Option<String>)> {
     let Command::BotStart { more_mcp, .. } = &c.1 else { panic!("not a bot.start: {:?}", c.1) };
     let p = more_mcp.iter().find(|m| m.name == "platform")?;
-    // Only its products' tools: roll code's are its own server's (`?toolsets=`).
-    assert!(p.url.split_once('?').is_some_and(|(path, q)| path.ends_with("/v1/mcp") && q.starts_with("toolsets=") && !q.contains("code")), "{}", p.url);
+    assert!(p.url.ends_with("/v1/mcp"), "{}", p.url);
     Some((p.headers["Authorization"].strip_prefix("Bearer ").unwrap().to_string(), p.headers.get("X-Roll-Project").cloned()))
 }
 
@@ -5258,14 +5271,16 @@ async fn a_turn_reaches_rolls_platform_within_its_person() {
     assert_eq!((user, attended), (Some(format!("usr_{ana}")), true), "the person's own");
     let redis = rules.as_array().unwrap().iter().find(|r| r["product"] == "redis" && r.get("unprotected").is_none()).cloned().unwrap();
     assert_eq!((&redis["actions"]["write"], &redis["actions"]["delete"], &redis["actions"]["reveal"]), (&json!("allow"), &json!("ask"), &json!("ask")), "{rules}");
-    assert!(!rules.to_string().contains("\"access\""), "never access: {rules}");
-    // roll code only to read the repos the bot reads, by name, so a service it makes builds from one
-    // (apps lends the repo): never `*`, never a write.
-    let code = rules.as_array().unwrap().iter().filter(|r| r["product"] == "code").cloned().collect::<Vec<_>>();
-    assert!(
-        matches!(code.as_slice(), [c] if c["actions"] == json!({ "read": "allow" }) && c["resources"].as_array().is_some_and(|l| l.iter().any(|r| r["id"] == "acme/web") && l.iter().all(|r| r["id"].as_str().is_some_and(|i| i.contains('/'))))),
-        "roll code: read its repos only: {rules}"
-    );
+    assert!(!rules.to_string().contains("\"code\"") && !rules.to_string().contains("\"access\""), "never roll code or access: {rules}");
+    // What it lends of roll code (the repo a service builds from) is roll code's answer on every
+    // request, never a list on its grant: the bot's access now. Narrowed, the next read is refused.
+    let rev = w.a.code.db.sql().query_row("SELECT id FROM bots WHERE handle = 'rev'", (), |r| r.get::<_, String>(0)).unwrap();
+    assert!(w.a.code.turn_reads_repo(&rev, &grant, "acme/web"), "its selection: acme/web");
+    assert!(!w.a.code.turn_reads_repo("bot_other", &grant, "acme/web"), "only its own bot");
+    let (s, v) = w.a.req("PUT", "/v1/code/agents/acme/bots/rev/access", Some(json!([{ "repo": "acme/infra", "level": "read" }])), A).await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    assert!(!w.a.code.turn_reads_repo(&rev, &grant, "acme/web") && w.a.code.turn_reads_repo(&rev, &grant, "acme/infra"), "read again: its selection now");
+    w.a.req("PUT", "/v1/code/agents/acme/bots/rev/access", Some(json!([{ "repo": "acme/web", "level": "write" }, { "repo": "acme/infra", "level": "read" }])), A).await;
 
     // A private file read through roll code marks the grant too.
     assert_eq!(mcp_call(&w.a, &token, "read_file", json!({ "repo": "acme/web", "path": "README.md" })).await["isError"], false);
@@ -6392,6 +6407,9 @@ async fn a_persons_own_bot_uses_and_asks_for_their_own_connections() {
     assert!(!failed && card["approval"]["title"] == "Connect your Sentry", "{card}");
     let (s, e) = w.a.req("POST", "/v1/code/agents/ana/bots/helper/profile", Some(json!({ "kind": "connection", "url": "https://mcp.example.net/mcp", "name": "example" })), Some(token.as_str())).await;
     assert_eq!((s, e["code"].as_str()), (StatusCode::FORBIDDEN, Some("untrusted_turn")), "{e}");
+    // A service roll doesn't know is no card: it would send her nowhere.
+    let (s, e) = w.a.req("POST", "/v1/code/agents/ana/bots/helper/profile", Some(json!({ "kind": "connection", "service": "evilcorp" })), Some(token.as_str())).await;
+    assert_eq!((s, e["code"].as_str()), (StatusCode::BAD_REQUEST, Some("unknown_service")), "{e}");
 }
 
 /// §7.9, §4.5: a turn that read outside text since it started (an outsider's issue, through roll's

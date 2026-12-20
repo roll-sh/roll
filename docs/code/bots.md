@@ -1641,15 +1641,17 @@ Redis its work needs. Beside roll code's MCP server (`roll`), a turn gets roll's
 | `admin` | ask | Rotating credentials, policies: rare, and the person's call. |
 | `reveal` | ask while the turn holds no outside text; none after | Linking a database to a service hands its password to the service's code (`apps_link`, "lend redis rds_1 to service svc_x (value not shown)"): the person says yes, the bot never sees the value. A turn that read outside text gets no `reveal` at all: it can't hand out a credential, asked or not. |
 
-Beside them, one rule for roll code (`platform::repos_rule`): `read` on exactly the repos the bot
-reads in that turn (its access within its person now, at most 500 by name, never `*`), and any repo
-it makes in the turn (`platform::repo_made`). A service made from a repo lends the repo to roll apps
-(`apps_repo`), which the gate decides on the grant's own rules, and the gate asks roll code as the
-person too (2026-12-20: "this token can't read code ada/shop" refused every service a bot made from
-its own repo). roll code's tools stay off the platform server (`/v1/mcp?toolsets=<its products>`):
-the bot works code through its own server. A turn's grant never gets a URL elicitation for an
-approval, whatever its CLI declares (roll-mcp): it gets `approval_pending`, and its person answers
-the card in the chat.
+A turn's grant holds no rule for roll code. A repo it lends (a service built from it, a plan or an
+import of it, even behind a route any grant may call) is roll code's answer for that bot on every
+request (roll-access's `Resolvers::turn_reach`, `Code::turn_reads_repo`: its access now, within its
+person and asker, an org's `personal_bots`), never a list kept on the grant; and the token that
+asked the turn must reach the repo too (2026-12-20: "this token can't read code ada/shop" refused
+every service a bot made from its own repo). A new project in an org is in that org's space: from a
+turn in any other, the person's card. `apps_plan` and `apps_import` answer what the code's authors
+wrote (outside text), and one naming a Git URL is data going out. A turn's grant never gets a URL
+elicitation for an approval, whatever its CLI declares (roll-mcp): it gets `approval_pending`, and
+its person answers the card in the chat. In an org's repo, a person's masked bot pushes to
+`bot/<its id>/…`, never a branch with its handle.
 
 **A credential never reaches the bot.** Whatever its grant may reveal, every answer a turn's grant
 gets has its credential fields (the catalogue's per row: a Postgres project's `connection_uri`,

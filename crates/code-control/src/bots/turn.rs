@@ -1358,7 +1358,9 @@ async fn prepare(code: &Arc<Code>, ctx: &mut StepContext) -> Step<StepOutcome> {
     let continuing = continuing_thread(code, &s, &bot, &m, project.as_ref()).map_err(retry)?;
     // 5. The branch: the session's, the change's when the bot may push it, else its own. A chat's
     // new conversation gets one of its own (`…-<turn>`): the last one's worktree keeps its branch.
-    let own = format!("bot/{}/{}", bot.handle, s.id.trim_start_matches("bss_").chars().take(8).collect::<String>());
+    // A person's bot in an org's repo is masked there: its branch carries its id, not its handle.
+    let who = checkout.as_ref().map_or_else(|| bot.handle.clone(), |r| super::assistant::branch_who(&bot, &r.owner_id));
+    let own = format!("bot/{who}/{}", s.id.trim_start_matches("bss_").chars().take(8).collect::<String>());
     // A planning turn and a chat with no repo had none (an empty one).
     let branch = match (checkout, s.branch.as_deref()) {
         (None, _) => String::new(),

@@ -6,9 +6,13 @@ import { signedInHandle } from "@/lib/accounts-session";
 import { clientFor, DEMO_OWNER, type AgentsClient } from "@/lib/agents-client";
 import { httpServices, type AgentsServices } from "@/lib/agents-services";
 
-const LAST_OWNER = "roll:agents:owner";
-/** The owner a person picked themselves (`chooseOwner`), as opposed to the one shown by default. */
+/** The owner a person picked themselves (`chooseOwner`), kept per account (`picked(who)`): one
+ *  browser can be used by several people, and an admin's pick is never another's default. */
 const PICKED = "roll:agents:owner-picked";
+const picked = (who: string) => `${PICKED}:${who}`;
+/** Who picks here: the signed-in account's handle, read as the owner is resolved; null when the
+ *  dashboard can't tell who it is (an operator's pasted token, an open server). */
+let identity: string | null = null;
 
 /**
  * The demo's in-memory owner, shared by its client and its services (loaded only when asked for).
@@ -32,9 +36,13 @@ function loadDemo() {
 }
 
 /** Who the dashboard shows: an owner, or what's missing before there is one. */
-type Resolved = { owner: string; admin: boolean } | { need: "sign-in" | "owner"; admin: boolean };
+type Resolved = { owner: string; admin: boolean } | { need: "sign-in" | "owner" | "pick"; admin: boolean };
 
-/** Which owner's agents to show: the signed-in owner, else the last one used here, else the first the server lists (admin and open servers). */
+/**
+ * Which owner's agents to show: the signed-in owner's; for someone who sees every owner (an admin,
+ * an open server), what that account picked here, else their own owner. Never another account's
+ * pick, nor the first owner on the list: with no way to tell who it is, they pick.
+ */
 async function resolveOwner(): Promise<Resolved> {
   const { auth } = await codeShell.info();
   const admin = auth?.caller.kind === "admin";
@@ -42,20 +50,22 @@ async function resolveOwner(): Promise<Resolved> {
   // Signed out on a server that wants tokens: asking for anything would pop the sign-in on every page.
   if (auth?.required && !admin) return { need: "sign-in", admin };
   const owners = await codeShell.owners();
-  const last = localStorage.getItem(LAST_OWNER);
-  // A signed-in admin lists every owner: their own, unless they picked another ("Work as"), never
-  // the first person's on the list (which was kept as if picked, before PICKED).
-  const own = admin ? await signedInHandle().catch(() => null) : null;
-  const mine = own && owners.some((o) => o.name === own) ? own : null;
-  const picked = last && owners.some((o) => o.name === last) && (!mine || localStorage.getItem(PICKED) === last) ? last : null;
-  const owner = picked ?? mine ?? owners[0]?.name;
-  return owner ? { owner, admin } : { need: "owner", admin };
+  if (!owners.length) return { need: "owner", admin };
+  identity = await signedInHandle().catch(() => null);
+  const known = (name: string | null) => (name && owners.some((o) => o.name === name) ? name : null);
+  const owner = known(localStorage.getItem(picked(identity ?? "anonymous"))) ?? known(identity);
+  return owner ? { owner, admin } : { need: "pick", admin };
 }
 
 // One resolution for every caller (the header's owner and the agents), until the token or the chosen owner changes.
 let resolving: { key: string; p: Promise<Resolved> } | null = null;
+// Someone else signed in (or out), or a token changed: who picks, and what, is asked again.
+subscribeToken(() => {
+  resolving = null;
+  identity = null;
+});
 function resolved(): Promise<Resolved> {
-  const key = `${getToken() ?? ""}|${localStorage.getItem(LAST_OWNER) ?? ""}`;
+  const key = `${getToken() ?? ""}|${localStorage.getItem(picked(identity ?? "anonymous")) ?? ""}`;
   if (resolving?.key !== key) {
     const p = resolveOwner();
     resolving = { key, p };
@@ -77,8 +87,7 @@ const CHOSEN = "roll:agents:owner-chosen";
 
 /** Show `owner` from now on (an admin's pick, a new owner): the agents and the header follow. */
 export function chooseOwner(owner: string) {
-  localStorage.setItem(LAST_OWNER, owner);
-  localStorage.setItem(PICKED, owner);
+  localStorage.setItem(picked(identity ?? "anonymous"), owner);
   resolving = null;
   window.dispatchEvent(new Event(CHOSEN));
 }
@@ -120,7 +129,7 @@ export interface AgentsConnection {
   /** Why there's no client (signed out, no owner yet, the server is down). */
   error: string | null;
   /** What would give it one: signing in, or an owner to work as (none exists yet). */
-  need?: "sign-in" | "owner";
+  need?: "sign-in" | "owner" | "pick";
   /** Signed in as admin: any owner can be shown (the owner switcher). */
   admin?: boolean;
   /** The lookup failed or hasn't answered: ask again (the note's Retry). */
@@ -164,10 +173,14 @@ export function useAgentsConnection({ owner: param, demo: isDemo = false }: { ow
             client: null,
             services: null,
             need: r.need,
-            error: r.need === "sign-in" ? "Sign in to roll code to see your agents." : "There's no owner on this roll yet. Agents, machines and repos belong to one: you, or a team.",
+            error:
+              r.need === "sign-in"
+                ? "Sign in to roll code to see your agents."
+                : r.need === "pick"
+                  ? "Pick whose agents to show."
+                  : "There's no owner on this roll yet. Agents, machines and repos belong to one: you, or a team.",
           });
         const o = r.owner;
-        localStorage.setItem(LAST_OWNER, o);
         setConn({ client: clientFor(o), services: (http ??= httpServices()), error: null, admin: r.admin });
       } catch (e) {
         settled = true;

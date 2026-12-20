@@ -487,6 +487,11 @@ pub struct Resolvers {
     /// product asks about the person). A person's session holds no rule for such a product, so
     /// this is their reach there ([`Access::acting_may`] as them, a lent repo).
     pub person_reach: HashMap<&'static str, PersonReachFn>,
+    /// Per product people aren't members of (roll code): whether a bot's turn (the bot's id and
+    /// its turn's grant) may `action` its resource `id` now, as the product decides it for the bot
+    /// (its own access within its person and asker, read on every request). A turn's grant holds no
+    /// rule for such a product: what it lends there (the repo a service builds from) is this.
+    pub turn_reach: HashMap<&'static str, TurnReachFn>,
 }
 
 /// An answer for `kind` that may need another node ([`Resolvers::checks`]).
@@ -495,6 +500,8 @@ pub type CheckFn = Arc<dyn Fn(String) -> futures::future::BoxFuture<'static, Opt
 /// Whether person `p` may `action` resource `id` themselves, as its product decides it
 /// ([`Resolvers::person_reach`]). Blocking; never cached.
 pub type PersonReachFn = Arc<dyn Fn(&roll_auth::SignedIn, &str, Action) -> bool + Send + Sync>;
+/// Whether bot `bot`'s turn (its grant `grant`) may `action` resource `id` now ([`Resolvers::turn_reach`]).
+pub type TurnReachFn = Arc<dyn Fn(&str, &str, &str, Action) -> bool + Send + Sync>;
 
 /// Whether resource `id` is protected as a whole (`None`: not known, so no `unprotected` rule
 /// reaches it).
@@ -587,6 +594,12 @@ impl Resolvers {
     /// resource `id`: `f(person, id, action)` ([`Resolvers::person_reach`]).
     pub fn person_reach_fn(&mut self, product: &'static str, f: impl Fn(&roll_auth::SignedIn, &str, Action) -> bool + Send + Sync + 'static) {
         self.person_reach.insert(product, Arc::new(f));
+    }
+
+    /// Register what `product` (one people aren't members of) lets a bot's turn do with its
+    /// resource `id`: `f(bot, grant, id, action)` ([`Resolvers::turn_reach`]).
+    pub fn turn_reach_fn(&mut self, product: &'static str, f: impl Fn(&str, &str, &str, Action) -> bool + Send + Sync + 'static) {
+        self.turn_reach.insert(product, Arc::new(f));
     }
 
     /// Whether `env` of `product`'s resource `id` is protected, as the product says now.

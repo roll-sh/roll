@@ -2272,6 +2272,13 @@ const PKG_OWNER: P = req("owner", "The package's owner: a person's handle or an 
 const PKG_NAME: P = req("name", "The package's name after its owner (`shop/web` for acme/shop/web); slashes are fine");
 const PKG_DIGEST: P = req("digest", "A version's digest (sha256:…)");
 
+/// A call that fetches a URL its caller chose (a public Git repository a plan or an import reads):
+/// what's in the URL reaches whoever serves it, so the flow guard weighs it as data going out
+/// (`egress`), as it does any tool that reaches outside roll. A call naming a roll repo doesn't.
+pub fn fetches_url(name: &str, args: &Value) -> bool {
+    matches!(name, "apps_plan" | "apps_import") && args.get("git").is_some_and(|g| !g.is_null())
+}
+
 /// Read-only tools whose answer is what customers stored or what their code and visitors wrote
 /// (rows, values, objects, documents, messages and payloads, logs and error samples, pages, mail and
 /// pictures of pages, visitors and what they sent or searched, source): a metadata-only connection
@@ -2280,7 +2287,7 @@ const PKG_DIGEST: P = req("digest", "A version's digest (sha256:…)");
 /// [`CODE_DATA`]. A test keeps every read-only tool whose name reads like data here or explained.
 pub const DATA: &[&str] = &[
     "apps_analytics", "apps_check_screenshot", "apps_cron_run_logs", "apps_csp_reports", "apps_deploy_commits", "apps_deploy_logs", "apps_deploy_output", "apps_deploy_source", "apps_errors", "apps_events",
-    "apps_explain_deploy", "apps_fetch", "apps_function_code",
+    "apps_explain_deploy", "apps_fetch", "apps_function_code", "apps_import", "apps_plan",
     "apps_form_submissions", "apps_get_trace", "apps_job_logs", "apps_logs", "apps_template_queries", "apps_template_query", "apps_template_query_version", "apps_template_tables", "apps_visitors", "apps_wait_cron_run",
     "nosql_diff",
     "postgres_query",

@@ -11,7 +11,7 @@ use std::collections::BTreeMap;
 pub(super) struct Grant {
     pub id: String,
     owner: String,
-    pub name: String,
+    name: String,
     pub permission: RepoPermission,
 }
 
