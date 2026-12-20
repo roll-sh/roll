@@ -28167,6 +28167,30 @@ set_operations, three mutants.
 **Left.** A UNION's arms: for these types the executor hashed and sorted a UNION whatever its arms' order, so
 ordered arms cost +5.3% there. Done in cand/a361-54, the section above: such a UNION is merged as it is read.
 
+## PL/pgSQL RETURN of a row: the mismatch names the domain's column (agent 363)
+
+cand/a363-39 (agent 361's probe cf5.sql). `RETURN ROW(i, 'a', '{1}', 'x')` in a function returning a composite
+whose first field is of a domain: 18.6 says "Returned type integer does not match expected type cf5_d in column
+\"f\" (position 1)", roll said "Returned type unknown does not match expected type character varying(3) in column
+\"g\" (position 2)". convert_tuples_by_position compares the types as declared, so a value of the base type
+differs from a field of a domain; roll's check (`plpgsql/mod.rs`, the function's exit) compared the expected
+fields' base types and so passed over that column.
+- The interpreter now finds the domains of the returned row's fields where it can (`returned_row_domains`: a
+  named row type's as the catalog declares them, `Catalog::row_field_domains`; a ROW(...)'s from its arguments,
+  `Binder::declared_domain`, so a cast to the domain counts and anything else is its base type), only when the
+  result type has a field of a domain. When the rows differ by base type somewhere, the detail names the first
+  column that differs as declared, and shows a domain by its name. Nothing that returned before fails now.
+- Golden `a363_plpgsql_return_row_domain` (18.6): the probe's function, the same with its fields cast to their
+  domains one after another (the next column is named each time, then the row is the result and the domain's
+  check runs), a field of another type before and after the domain's.
+- **Left**, both where roll takes what 18.6 refuses, and mine after the EXPLAIN item:
+  - a row that differs from the result type in nothing but a domain (`RETURN ROW(1, 2)` for fields (d, int) of
+    the same base types) is returned, its domain checked, where 18.6 raises the mismatch;
+  - `RETURN NEXT ROW(...)` is not compared with the result row at all (18.6: the same mismatch, "line N at
+    RETURN NEXT"); the probe's cf5_set fails on the domain's check instead.
+  Both need the returned row's fields' domains kept with the value through the interpreter (a record from a
+  call or a query has none today), which is the design to propose.
+
 ## A composite type's dropped attribute keeps its row and the others their numbers (agent 363)
 
 cand/a363-38 (361's probe cf3.sql: 15 pg_attribute rows on 18.6, 12 on roll). PostgreSQL keeps a dropped

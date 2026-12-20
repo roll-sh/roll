@@ -1528,20 +1528,36 @@ fn run_routine(
                     want.fields.len()
                 )));
             }
-            for (i, ((name, w), (_, g))) in want.fields.iter().zip(&got.fields).enumerate() {
-                let same = if w.typmod() >= 0 {
-                    w == g
-                } else {
-                    w.without_typmod() == g.without_typmod()
+            // (The expected fields' domains: PostgreSQL compares the types as declared, so a
+            // value of the base type differs from a field of a domain. Where the returned
+            // row's fields' domains are known (`returned_row_domains`), the detail names the
+            // first column that differs so; a row that differs in nothing but a domain is
+            // still taken, as it was: HANDOFF, Left.)
+            let want_domains = ctx.catalog().row_field_domains(want);
+            let got_domains = it.ret_row_domains.take();
+            let base_differs = |w: &DataType, g: &DataType| {
+                if w.typmod() >= 0 { w != g } else { w.without_typmod() != g.without_typmod() }
+            };
+            if let Some(at) = want.fields.iter().zip(&got.fields).position(|((_, w), (_, g))| base_differs(w, g)) {
+                let domain_at = |d: &Option<Vec<Option<u32>>>, i: usize| d.as_ref().and_then(|d| d.get(i).copied().flatten());
+                let i = match &got_domains {
+                    Some(_) => (0..at)
+                        .find(|i| domain_at(&want_domains, *i).is_some() && domain_at(&got_domains, *i) != domain_at(&want_domains, *i))
+                        .unwrap_or(at),
+                    None => at,
                 };
-                if !same {
-                    return Err(mismatch(format!(
-                        "Returned type {} does not match expected type {} in column \"{name}\" (position {}).",
-                        g.display(),
-                        w.display(),
-                        i + 1
-                    )));
-                }
+                let (name, w) = &want.fields[i];
+                let g = &got.fields[i].1;
+                let shown = |t: &DataType, d: Option<u32>| match d {
+                    Some(d) => ctx.catalog().format_type(t, Some(d), &ctx.search_path),
+                    None => t.display(),
+                };
+                return Err(mismatch(format!(
+                    "Returned type {} does not match expected type {} in column \"{name}\" (position {}).",
+                    shown(g, domain_at(&got_domains, i)),
+                    shown(w, domain_at(&want_domains, i)),
+                    i + 1
+                )));
             }
         } else if !matches!(f.ret, DataType::Row(_)) {
             // Function results have no typmod.
@@ -1972,6 +1988,9 @@ struct Interp<'c, 'a> {
     ret_val: Option<Value>,
     /// The type RETURN's value has, when it still needs the cast to the return type.
     ret_ty: Option<DataType>,
+    /// The domains the fields of RETURN's row are of, where they are known and the result
+    /// type has a field of one (`returned_row_domains`), for the mismatch's detail.
+    ret_row_domains: Option<Vec<Option<u32>>>,
     /// Errors being handled (innermost last), for RAISE; and GET STACKED DIAGNOSTICS.
     errors: Vec<Error>,
     savepoints: usize,
@@ -2128,6 +2147,7 @@ impl<'c, 'a> Interp<'c, 'a> {
             strict_multi,
             ret_val: None,
             ret_ty: None,
+            ret_row_domains: None,
             errors: Vec::new(),
             savepoints: 0,
             atomic: true,
@@ -2765,6 +2785,28 @@ impl<'c, 'a> Interp<'c, 'a> {
     }
 
     /// Evaluate an expression to one value (coerced to `target` when given).
+    /// The domains the fields of the row `e` gave (of type `ty`) are of, when the function's
+    /// result type has a field of a domain (nothing asks otherwise): a named row type's as
+    /// the catalog declares them, a ROW(...)'s as its arguments are (a cast to a domain;
+    /// anything else counts as its base type). None: not known (a record from a call or a
+    /// query), and the fields are compared by their base types as before.
+    fn returned_row_domains(&self, e: &PlExpr, ty: &DataType) -> Option<Vec<Option<u32>>> {
+        let (DataType::Row(want), DataType::Row(got)) = (&self.ret, ty) else { return None };
+        let cx = self.cx();
+        let cat = cx.catalog();
+        if cat.no_field_domains() || cat.row_field_domains(want).is_none() {
+            return None;
+        }
+        if got.oid != 0 {
+            return Some(cat.row_field_domains(got).unwrap_or_else(|| vec![None; got.fields.len()]));
+        }
+        let c = self.compile(e, false, None).ok()?;
+        let Compiled::Query { simple: Some(exprs), .. } = &*c else { return None };
+        let [Expr::Row(args, _)] = &exprs[..] else { return None };
+        let b = Binder::new(self.ctx, Vec::new());
+        Some(args.iter().map(|a| b.declared_domain(a)).collect())
+    }
+
     fn eval(&mut self, e: &PlExpr, target: Option<&DataType>) -> Result<(Value, DataType)> {
         self.eval_as(e, target, "PL/pgSQL expression", &e.text)
     }
@@ -3727,6 +3769,7 @@ impl<'c, 'a> Interp<'c, 'a> {
                                 "cannot return non-composite value from function returning composite type",
                             ));
                         }
+                        self.ret_row_domains = self.returned_row_domains(e, &ty);
                         self.ret_val = Some(v);
                         self.ret_ty = Some(ty);
                     } else {
