@@ -34464,6 +34464,31 @@ and indexing's 615 took 9.1 s (verify build, `\timing`).
   alone). Other deep-copied catalog fields (`schemas`, `roles`, `acls`, `class_comments`) are small in regress.
 
 
+## A point read's L1 file found by a gallop past two steps (agent 360)
+
+Handed in as `cand/a360-45`. TPC-H q20's correlated SubPlan (`0.5 * sum(l_quantity)` over lineitem by
+`(l_partkey, l_suppkey)`) runs 8,332 times, each one `Lookup::batch` of one outer row and a `multi_get` of about 7 keys.
+`PointReader::get_sorted_in` found each key's L1 file by walking from file 0 on every call: over SF1's 59 lineitem files,
+6.8% of `multi_get`'s self samples in q20 (point.rs, the walk).
+- **Now.** `get_sorted_in` takes the walk's first two steps itself, as before (files f and f+1), and past them calls
+  `l1_from`: a gallop (files f+2, f+4, f+8, f+16, ..., then a binary search in the last stretch). A batch's sorted keys
+  mostly stay in their file or go to the next, which costs what the walk cost.
+- **Why not simpler.** Measured, B N N B, the 22 with hashes equal:
+  - `partition_point` from f on every key: q20 -1.23%, but q02 +2.43%, q11 +3.03%, q07 +1.94%, q08 / q09 +1.6-1.8%.
+    A batch's next key takes one or two compares in the walk and about six in the search.
+  - The gallop on every key, out of line: q20 -0.80%, q02 +0.64%, q11 +1.24% (a call per key, a third compare for the
+    next file).
+- **Measured** (o70 = dd5f8f8669, c74b = it plus this change, plain dist, SF1 format 4, lane c, B N N B): q20 -1.27%
+  (0.5366 / 0.5367 -> 0.5297 / 0.5300 G), q02 -0.03%, q11 +0.19% (o70's own two passes 0.4762 / 0.4782 G), nothing else
+  past +0.07%; the 22 65.111 -> 65.092 G (-0.03%), hashes equal.
+- Tests: the golden suite (ALL) green; `lib storage::point` green. Mutants: m74-1 (the gallop stops at the stretch's
+  first file) fails it (1 golden file); m74-2 (the walk stops after its two steps) fails it (1 golden file).
+- Left: q20's SubPlan is still ~86% the lookup, its remaining gap `multi_get`'s self time spread over sst.rs's block
+  seek (`seek_from`, `restart`, `head_word`) and prefetch (profile lines: agent 356 has them). The executor around it is
+  small: `AggNode::run` 1.4%, `eval_here` 1.2%, `subplan_rows` 0.9%, `Lookup::batch`'s own sort and keys 1.1%;
+  `StoredCmps::passes_with` 6.9% is mostly the walk over l_shipdate's preceding columns, numerics among them, which
+  18.6's deform walks too.
+
 ## A hash join's outer keys evaluated once a row, and its hash clauses again for each candidate (agent 360)
 
 Handed in as `cand/a360-44`. TPC-H q02's hash join hashes `(p_partkey, (SubPlan 1))` on its outer side, where the SubPlan

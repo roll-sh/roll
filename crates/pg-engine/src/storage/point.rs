@@ -87,6 +87,28 @@ impl Drop for PointReader {
     }
 }
 
+/// The first of L1's files from `f` whose last key is >= `k` (`l1.len()`: none), by a gallop
+/// from `f`. L1's files are sorted and don't overlap, so the test holds for a prefix of them.
+/// (`get_sorted_in` walks the first two steps itself, where a batch's sorted keys mostly go,
+/// and calls this past them: a SubPlan's lookup of a few keys a call walked from the first file
+/// on each call, TPC-H q20's over SF1's 59 files. A binary search on every key cost the
+/// batches: q02 +2.4%, q11 +3.0%.)
+fn l1_from(l1: &[Arc<SstReader>], f: usize, k: &[u8]) -> usize {
+    let before = |s: &Arc<SstReader>| user_key(&s.meta.last_key) < k;
+    // (Every file before `lo` is before `k`.)
+    let (mut lo, mut step) = (f, 1);
+    loop {
+        let hi = (lo + step).min(l1.len());
+        if hi == lo {
+            return lo;
+        }
+        if !before(&l1[hi - 1]) {
+            return lo + l1[lo..hi - 1].partition_point(before);
+        }
+        (lo, step) = (hi, step * 2);
+    }
+}
+
 impl PointReader {
     pub(super) fn new(view: Arc<View>, ts: u64, bloom_last: bool, cols: bool) -> PointReader {
         let mut bufs = SPARE.try_with(|s| s.try_borrow_mut().map(|mut s| std::mem::take(&mut *s)).unwrap_or_default()).unwrap_or_default();
@@ -383,8 +405,14 @@ impl PointReader {
             } else if held.get_mut(slot).is_some_and(|h| h.holding(sk).is_some()) {
                 L1::Held
             } else {
-                while f < l1.len() && user_key(&l1[f].meta.last_key) < k {
+                // (The walk's first two steps here, as a batch's sorted keys mostly take them;
+                // further on, a gallop.)
+                let before = |f: usize| l1.get(f).is_some_and(|s| user_key(&s.meta.last_key) < k);
+                if before(f) {
                     f += 1;
+                    if before(f) {
+                        f = l1_from(l1, f + 1, k);
+                    }
                 }
                 match l1.get(f) {
                     Some(sst) if k >= user_key(&sst.meta.first_key) => {
