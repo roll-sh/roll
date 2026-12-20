@@ -4915,7 +4915,7 @@ async fn an_ask_parks_and_resumes_on_yes() {
     let Minted { grant, attended, .. } = p.minted.lock().unwrap()[0].clone();
     assert!(!attended, "an unattended turn's grant");
     // Its deploy asked: a card for Ana, as long as the parked approval waits.
-    w.a.code.platform_asked(&json!({ "id": "apr_test", "grant_id": grant, "summary": "deploy web to staging", "product": "apps", "action": "write", "expires_at": (code_control::db::now() + 86_400) * 1000 }));
+    w.a.code.platform_asked(&json!({ "id": "apr_test", "grant_id": grant, "summary": "deploy web to staging", "tool": "apps_deploy", "product": "apps", "action": "write", "expires_at": (code_control::db::now() + 86_400) * 1000 }));
     let v = w.chat_until("ana", "the card", |v| v["requests"].as_array().is_some_and(|l| l.iter().any(|r| r["state"] == "open"))).await;
     let card = v["requests"].as_array().unwrap().iter().find(|r| r["state"] == "open").unwrap()["id"].as_str().unwrap().to_string();
     assert_eq!(w.report(&chat, &token, json!({ "status": "done", "summary": "Waiting for Ana's yes to deploy staging." })).await, StatusCode::NO_CONTENT);
@@ -4933,7 +4933,9 @@ async fn an_ask_parks_and_resumes_on_yes() {
     assert_eq!(inbox, 1, "its wake-up is durable");
     let (_, start) = home.nth("bot.start", 2).await;
     let Command::BotStart { prompt, thread, .. } = &start else { panic!("{start:?}") };
-    assert!(prompt.contains("approval apr_test") && prompt.contains("@ana approved"), "{prompt}");
+    assert!(prompt.contains("@ana approved"), "{prompt}");
+    // Its approval is bound to the call's arguments: the very same call again, never a reworded one.
+    assert!(prompt.contains("Make the apps_deploy call again now with exactly the same arguments as before and approval apr_test"), "{prompt}");
     assert_eq!(thread.as_ref().map(|t| t.0.as_str()), Some("thr_bot1"), "it goes on in the parked turn's conversation");
     let v = w.chat_until("ana", "the carry-on", |v| v["turns"].as_array().unwrap().iter().any(|t| t["id"] == next.as_str() && t["origin"] == "carry_on")).await;
     assert!(v["turns"].as_array().unwrap().iter().any(|t| t["id"] == next.as_str() && t["attended"] == false), "{v}");

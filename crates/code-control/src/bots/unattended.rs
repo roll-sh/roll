@@ -411,13 +411,15 @@ fn declined(c: &Conn<'_>, code: &Code, turn: &str, p: &Value, by: &str) -> code_
     Ok(())
 }
 
-/// The words a carry-on after a parked card's yes starts with: roll's, not the person's.
-pub(crate) fn resume_text(who: &str, what: &str, approval: Option<&str>) -> String {
+/// The words a carry-on after a parked card's yes starts with: roll's, not the person's. A flow
+/// guard's approval is bound to the call's arguments, so the agent makes the very same call (`tool`).
+pub(crate) fn resume_text(who: &str, what: &str, approval: Option<&str>, tool: Option<&str>) -> String {
+    let call = tool.map_or("that call".to_string(), |t| format!("the {t} call"));
     match approval {
         Some(a) => format!(
-            "@{who} approved what you were waiting for: {what} (approval {a}). Make that call again now with approval {a}, then finish the task and report."
+            "@{who} approved what you were waiting for: {what} (approval {a}). Make {call} again now with exactly the same arguments as before and approval {a}, then finish the task and report."
         ),
-        None => format!("@{who} approved what you were waiting for: {what}. Make that call again now, then finish the task and report."),
+        None => format!("@{who} approved what you were waiting for: {what}. Make {call} again now with exactly the same arguments as before, then finish the task and report."),
     }
 }
 
@@ -439,7 +441,7 @@ fn resume(c: &Conn<'_>, code: &Code, promised: &mut Promises, bot: &BotRow, t: &
     }
     let routine: Option<String> = c.query_row("SELECT routine FROM bot_turns WHERE id = ?", [t.id.as_str()], |r| r.get(0))?;
     let what = card_what(p["title"].as_str().unwrap_or("its ask"));
-    let message = resume_text(&code.owner_name_of(by), &what, p["data"]["approval"].as_str());
+    let message = resume_text(&code.owner_name_of(by), &what, p["data"]["approval"].as_str(), p["data"]["tool"].as_str());
     let ask = ChatAsk {
         bot,
         person: &person,

@@ -247,7 +247,15 @@ async fn accounts_buckets_and_cross_account_access() {
          "Condition": {"StringEquals": {"aws:PrincipalAccount": alt.id, "aws:ResourceAccount": main.id, "s3:ResourceAccount": main.id}}},
         {"Effect": "Allow", "Principal": {"AWS": alt.id}, "Action": "s3:ListBucket", "Resource": "arn:aws:s3:::shared"},
     ]});
+    // roll's flow guard counts that as data going out (another account is another tenant), asked
+    // before the policy is put and of the bucket after; the account's own principals don't count.
+    use s3_server::Readers;
+    assert_eq!(s3_server::readers(&t.store, "shared"), Some(Readers::Account));
+    let own = json!({"Version": "2012-10-17", "Statement": [{"Effect": "Allow", "Principal": {"AWS": [main.id.clone(), format!("arn:aws:iam::{}:root", main.id)], "CanonicalUser": main.canonical}, "Action": "s3:GetObject", "Resource": "arn:aws:s3:::shared/*"}]});
+    assert_eq!(s3_server::policy_lets_others_read(&t.store, "shared", &own.to_string()), Some(false));
+    assert_eq!(s3_server::policy_lets_others_read(&t.store, "shared", &policy.to_string()), Some(true));
     t.client.put_bucket_policy().bucket("shared").policy(policy.to_string()).send().await.unwrap();
+    assert_eq!(s3_server::readers(&t.store, "shared"), Some(Readers::Others));
     get(&altc, "shared", "doc.txt").await.unwrap();
     altc.list_objects_v2().bucket("shared").send().await.unwrap();
     // x-amz-expected-bucket-owner is the bucket owner's account id.

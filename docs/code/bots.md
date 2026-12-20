@@ -1437,7 +1437,9 @@ staging" has to finish without anyone there. Five things make that work.
     and then deploy them. So a standing approval is set on each run's platform grant as what it
     is (`Store::set_standing`, roll-access's `flow::Standing`). It answers a rule's ask about
     exactly the service's own deploy (docs/mcp.md, "A service's own deploy"), and nothing else
-    the run might do there. It never answers the flow guard, unusual behaviour or a quota. The
+    the run might do there. For the service's own deploy it also answers the flow guard's hold on
+    acting after outside text (the run read an issue, then deploys people's code with people's
+    settings). It never answers data going out, unusual behaviour or a quota. The
     grant still acts within the maker's rights, decided again on every request (docs/permissions.md,
     "Within").
   - **A person's yes, in their session.** Only its person, signed in, adds one (403
@@ -1489,7 +1491,9 @@ staging" has to finish without anyone there. Five things make that work.
      its `bot_inbox` row: the durable wake-up, never the broadcast channel. That happens in the
      write that answers the card, or in the one that follows a decision made elsewhere (the
      approvals page, chat, the CLI). Its words are roll's: "@ana approved <what> (approval apr_…).
-     Make that call again now with approval apr_…, then finish the task and report." It continues
+     Make the <tool> call again now with exactly the same arguments as before and approval apr_…,
+     then finish the task and report." A flow guard's approval is bound to the call's arguments,
+     so a reworded call (another comment's text) gets `approval_mismatch` and asks again. It continues
      the parked turn's conversation (same thread, same checkout, same routine), and carries its
      flow marks.
   4. A yes that came while the turn still ran, and that the turn never used (roll-access still

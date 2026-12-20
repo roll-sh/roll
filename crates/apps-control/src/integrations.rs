@@ -1132,6 +1132,12 @@ pub trait Resources: Send + Sync {
     /// The variables a link to this resource injects, under their unprefixed names
     /// (`DATABASE_URL`, `REDIS_URL`, …). An error when the resource doesn't exist.
     async fn link_vars(&self, kind: LinkKind, r#ref: &str) -> anyhow::Result<Vec<(String, String)>>;
+    /// Where a linked resource is, when its product says (a Postgres project's `region`): the
+    /// environment's `databases_in`. Read from the product's own records, never waking it. By
+    /// default none.
+    async fn region(&self, _kind: LinkKind, _ref: &str) -> Option<String> {
+        None
+    }
     /// What a link sets, read with the credentials it made for itself (`minted`'s variables):
     /// what only its own key may read (a tasks tenant's signing keys). By default
     /// [`Resources::link_vars`].
