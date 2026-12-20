@@ -319,6 +319,13 @@ CREATE TABLE IF NOT EXISTS bot_schedules (
     updated_at INTEGER NOT NULL
 );
 CREATE INDEX IF NOT EXISTS bot_schedules_bot ON bot_schedules (bot_id, created_at);
+-- The sandboxes a bot's turns made for it ("Its own sandbox"): only one of these is ever its home
+-- or its own, never one that merely has its name.
+CREATE TABLE IF NOT EXISTS bot_sandboxes (
+    sandbox_id TEXT PRIMARY KEY,
+    bot_id TEXT NOT NULL,
+    created_at INTEGER NOT NULL
+);
 "#;
 
 /// The columns bots add to tables: which bot and turn an owner token belongs to, and when a
@@ -593,6 +600,11 @@ pub(crate) fn trusted_turn(code: &Code, turn: &str) -> code_sql::Result<bool> {
 pub(crate) fn own_sandbox(code: &Code, bot_id: &str, m: &crate::agents::store::MachineRow) -> code_sql::Result<bool> {
     let Some(bot) = bot_by_id(code.db.sql(), bot_id)? else { return Ok(false) };
     let Some(made) = parse_json(&bot.home, Value::Null)["sandbox"].as_str().map(str::to_string) else { return Ok(false) };
+    // One its turns made: a sandbox someone else made (a person's, with their secrets) never counts.
+    let ours: bool = code.db.sql().query_row("SELECT 1 FROM bot_sandboxes WHERE sandbox_id = ? AND bot_id = ?", params![made, bot.id], |_| Ok(())).optional()?.is_some();
+    if !ours {
+        return Ok(false);
+    }
     let sandbox = crate::agents::sandbox::store::by_machine(code.db.sql(), &m.id)?;
     if m.revoked || m.owner_id != bot.owner_id || !sandbox.is_some_and(|s| s.id == made && s.owner_id == bot.owner_id) {
         return Ok(false);

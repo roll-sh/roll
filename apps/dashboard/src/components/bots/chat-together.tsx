@@ -140,6 +140,7 @@ const ACTION_ICON: Record<BotAction["kind"], typeof BotIcon> = {
   "profile.saved": UserRound,
   "profile.forgotten": UserRound,
   "turn.lowered": ShieldAlert,
+  "steer.held": ShieldAlert,
 };
 
 /**
@@ -168,7 +169,7 @@ function Receipt({ owner, handle, a, onChanged }: { owner: string; handle: strin
   // What it made on roll's platform: its Undo deletes it, as the person pressing it, so it asks first.
   const thing = madeLine(a);
   // Anything else it made on a canvas: the receipt opens its card there (it arrives on the live feed).
-  const card = useCardLink(!made && !gone && !thing && a.kind !== "turn.lowered" ? a.target : null);
+  const card = useCardLink(!made && !gone && !thing && a.kind !== "turn.lowered" && a.kind !== "steer.held" ? a.target : null);
   const Icon = ACTION_ICON[a.kind] ?? BotIcon;
   const undo = async () => {
     if (thing && !(await confirmAction(`Delete ${thing.thing} ${thing.id}? @${handle} made it in this chat.`, { action: "Delete", danger: true, keep: "Keep it" }))) return;

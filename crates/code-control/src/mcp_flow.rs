@@ -712,12 +712,13 @@ pub(crate) fn refusal(why: &str, until: i64) -> String {
 }
 
 /// One tool call's guard: the caller's token and its marks as the call started.
-pub(crate) struct Guard<'a> {
-    code: &'a Code,
-    bearer: &'a str,
+#[derive(Clone)]
+pub(crate) struct Guard {
+    code: Arc<Code>,
+    bearer: String,
     /// sha256 of the bearer token.
     token: String,
-    tool: &'a str,
+    tool: String,
     /// The tool reaches outside roll and isn't read-only.
     egress: bool,
     /// The tool is read-only (`readOnlyHint`): what it answers is what it read.
@@ -913,9 +914,9 @@ fn repo_of(code: &Code, path: &str) -> Option<crate::model::RepoRow> {
     code.repo_named_by(path).and_then(|id| code.db.repo_by_id(&id).ok().flatten())
 }
 
-impl<'a> Guard<'a> {
+impl Guard {
     /// The guard of a call of `tool` with `bearer` (one read of its marks).
-    pub(crate) fn start(code: &'a Code, bearer: &'a str, tool: &'a str, definition: Option<&Value>) -> crate::Result<Guard<'a>> {
+    pub(crate) fn start(code: &Arc<Code>, bearer: &str, tool: &str, definition: Option<&Value>) -> crate::Result<Guard> {
         let token = crate::hash_token(bearer);
         let mut marks = code.db.sql().read(|c| Marks::read(c, Table::Token, &token))?;
         // A bot's turn: what its platform calls read too.
@@ -923,11 +924,11 @@ impl<'a> Guard<'a> {
         let a = definition.map(|d| &d["annotations"]);
         let egress = a.is_some_and(|a| a["openWorldHint"] == true && a["readOnlyHint"] != true);
         let read_only = a.is_some_and(|a| a["readOnlyHint"] == true);
-        Ok(Guard { code, bearer, token, tool, egress, read_only, marks })
+        Ok(Guard { code: code.clone(), bearer: bearer.to_string(), token, tool: tool.to_string(), egress, read_only, marks })
     }
 
     fn policy(&self) -> &dyn FlowPolicy {
-        crate::mcp_policy::policy(self.code)
+        crate::mcp_policy::policy(&self.code)
     }
 
     /// Why a request the call makes is refused, if it is, and until when (unix ms).
@@ -944,14 +945,14 @@ impl<'a> Guard<'a> {
             Method::DELETE => Action::Delete,
             _ => Action::Write,
         });
-        let repo = || repo_of(self.code, path);
+        let repo = || repo_of(&self.code, path);
         if let Some((private, private_until)) = live(&self.marks.private, now) {
             let call = if self.egress {
                 Some(format!("{}, a tool that reaches outside roll", self.tool))
             } else if let Some(what) = publishes(method, path, body) {
-                Some(roll_auth::mcp::makes_public_call(self.tool, what))
+                Some(roll_auth::mcp::makes_public_call(&self.tool, what))
             } else if let Some(place) = self.lands(method, path, body) {
-                Some(roll_auth::mcp::lands_public_call(self.tool, &place))
+                Some(roll_auth::mcp::lands_public_call(&self.tool, &place))
             } else if matches!(action, Action::Write | Action::Deploy | Action::Admin) {
                 repo().and_then(|r| self.code.sends_out(&r)).map(|p| format!("{}, a write to {p}", self.tool))
             } else {
@@ -976,7 +977,7 @@ impl<'a> Guard<'a> {
         let body = body.unwrap_or(&Value::Null);
         let (place, params) = LANDS.iter().find_map(|(m, route, place)| matched(m, route, method, path).map(|p| (*place, p)))?;
         let param = |k: &str| params.iter().find(|(n, _)| *n == k).map(|(_, v)| *v).unwrap_or_default();
-        let code = self.code;
+        let code = &self.code;
         let public_repo = |repo: Option<String>| repo.and_then(|r| code.repo_sends_out(&r)).map(|p| format!("a bot session on {p}"));
         match place {
             Place::Subject => {
@@ -991,7 +992,7 @@ impl<'a> Guard<'a> {
             }
             Place::Steps => roll_auth::mcp::automation_sends_out(body),
             Place::Turn => {
-                let caller = code.caller(Some(self.bearer)).ok()?;
+                let caller = code.caller(Some(&self.bearer)).ok()?;
                 let turn = caller.bot()?.turn.as_deref()?;
                 let session = crate::bots::turn::turn_by_id(code.db.sql(), turn).ok()??.session;
                 public_repo(code.bot_session_repo(&session))
@@ -1005,7 +1006,7 @@ impl<'a> Guard<'a> {
     /// Whether `result` brings outside text (what [`Guard::mark`] marks `untrusted`, however recently
     /// the mark was written): a bot turn's answer waits for its threads to ask first.
     pub(crate) fn brings_outside(&self, result: &Value, lockdown: bool) -> bool {
-        result["isError"] != true && (TRANSCRIPTS.contains(&self.tool) || (!lockdown && outside_record(&result["structuredContent"])))
+        result["isError"] != true && (TRANSCRIPTS.contains(&self.tool.as_str()) || (!lockdown && outside_record(&result["structuredContent"])))
     }
 
     /// sha256 of the call's token.
@@ -1020,18 +1021,18 @@ impl<'a> Guard<'a> {
         let now = crate::db::now_ms();
         // A mark is written the first time, then at most once a minute.
         let due = |m: &Option<(i64, String)>| m.as_ref().is_none_or(|(at, _)| now - at >= REWRITE_MS);
-        let data = TRANSCRIPTS.contains(&self.tool);
+        let data = TRANSCRIPTS.contains(&self.tool.as_str());
         let untrusted = (data || (!lockdown && outside_record(&result["structuredContent"]))) && due(&self.marks.untrusted);
         // The mark keeps one source. A bot's read of its person's own profile is theirs, not an
         // org's (docs/code/bots.md §7.9), so it never hides another: any other read replaces it at
         // once, and while another's is live a profile read keeps that source's name but still
         // moves the hour on (it is private data too).
         let (due_private, private_what) = match &self.marks.private {
-            Some((_, what)) if what == PROFILE_READ && self.tool != PROFILE_READ => (true, self.tool),
+            Some((_, what)) if what == PROFILE_READ && self.tool != PROFILE_READ => (true, self.tool.as_str()),
             Some((at, what)) if what != PROFILE_READ && self.tool == PROFILE_READ && now - at < WINDOW_MS => (due(&self.marks.private), what.as_str()),
-            m => (due(m), self.tool),
+            m => (due(m), self.tool.as_str()),
         };
-        let private = self.read_only && due_private && reads.private(self.code, self.tool, args, &result["structuredContent"]);
+        let private = self.read_only && due_private && reads.private(&self.code, &self.tool, args, &result["structuredContent"]);
         if !(untrusted || private) {
             return Ok(false);
         }
@@ -1067,8 +1068,8 @@ impl<'a> Guard<'a> {
         // A bot's turn: its grant on roll's platform is marked the same (docs/code/bots.md §5.14).
         let turn: Option<String> = sql.query_row("SELECT turn_id FROM owner_tokens WHERE hash = ? AND turn_id IS NOT NULL", [self.token.as_str()], |r| r.get(0)).optional()?;
         if let Some(turn) = turn {
-            let what = if TRANSCRIPTS.contains(&self.tool) { format!("{}, data from the user's systems", self.tool) } else { format!("{}, text by someone outside", self.tool) };
-            crate::bots::platform::token_marked(self.code, &turn, untrusted.then_some(what.as_str()), private.then_some(self.tool));
+            let what = if TRANSCRIPTS.contains(&self.tool.as_str()) { format!("{}, data from the user's systems", self.tool) } else { format!("{}, text by someone outside", self.tool) };
+            crate::bots::platform::token_marked(&self.code, &turn, untrusted.then_some(what.as_str()), private.then_some(self.tool.as_str()));
         }
         Ok(true)
     }

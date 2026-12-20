@@ -472,6 +472,7 @@ async fn forks_at_a_turn_work_after_a_restart() {
         text: text.into(),
         attachments: Vec::new(),
         mode: SendMode::Queue,
+        bot_turn: None,
     };
     let Reply::Created { id } = run(&host, Command::ThreadFork { thread: thread.clone(), at: Some(runs[0].id.clone()), worktree: false, runtime_mode: None, bot_turn: None }).await else {
         panic!()
@@ -1601,4 +1602,40 @@ async fn a_leads_turn_gets_no_checkout() {
     let Some(Entity::Project(p)) = state.live.get(&(EntityKind::Project, t.project.0.clone())) else { panic!("its project") };
     assert!(p.repo.is_none() && p.path == cwd.parent().unwrap().to_str().unwrap(), "{p:?}");
     assert_eq!(claude.session(0).await.config.cwd, t.cwd);
+}
+
+/// A roll bot's turn's words go only to its own threads (`message.send`'s `bot_turn`, which roll's
+/// relay sets): never into another turn's thread, nor one that's no turn's (docs/code/bots.md, "Its
+/// own sandbox").
+#[tokio::test]
+async fn a_bots_turn_messages_only_its_own_threads() {
+    let fake = manual("codex", Capabilities::default());
+    let w = World::new(vec![fake.clone()]).await;
+    let create = |turn: Option<&str>| Command::ThreadCreate {
+        project: w.project.clone(),
+        provider: ProviderId::codex(),
+        model: None,
+        effort: None,
+        options: Default::default(),
+        runtime_mode: RuntimeMode::AutoEdit,
+        interaction_mode: InteractionMode::Default,
+        worktree: false,
+        title: None,
+        prompt: None,
+        attachments: Vec::new(),
+        orchestrator: false,
+        bot_turn: turn.map(String::from),
+    };
+    let made = |r: Reply| match r {
+        Reply::Created { id } => ThreadId(id),
+        r => panic!("{r:?}"),
+    };
+    let mine = made(w.run(create(Some("btn_1"))).await);
+    let earlier = made(w.run(create(Some("btn_0"))).await);
+    let persons = made(w.run(create(None)).await);
+    let send = |thread: &ThreadId| Command::MessageSend { thread: thread.clone(), text: "go".into(), attachments: Vec::new(), mode: SendMode::Queue, bot_turn: Some("btn_1".into()) };
+    assert!(matches!(w.run(send(&mine)).await, Reply::Created { .. }));
+    for other in [&earlier, &persons] {
+        assert!(is_err(&w.run(send(other)).await, ErrorCode::Invalid), "{other}");
+    }
 }

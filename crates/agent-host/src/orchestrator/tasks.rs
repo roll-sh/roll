@@ -728,7 +728,7 @@ impl Host {
         let child = self.task_child(caller, id)?;
         // New work: its result reaches the parent again, even after a cancel.
         self.tasks.cancel(&child, false);
-        self.message_send(&child, message, Vec::new(), mode).await?;
+        self.message_send(&child, message, Vec::new(), mode, None).await?;
         self.view(&child).await
     }
 

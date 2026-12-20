@@ -7103,3 +7103,13 @@ async fn an_own_deploys_pin_reaches_the_owner_only_through_a_signed_hop() {
     let (s, v) = d.raw(&token, Method::POST, path, Body::from("{}"), &forged, hop(None)).await;
     assert_eq!((s, v["pin"].clone()), (StatusCode::ACCEPTED, Value::Null), "a client's pin never reaches roll apps: {v}");
 }
+
+/// An answer bringing outside text waits for roll code's word on bots' turns; with nobody listening
+/// it's held (fail closed: rolld always installs a listener, one that says yes without roll code).
+#[tokio::test]
+async fn outside_text_is_held_while_nobody_listens_for_bots_turns() {
+    let d = Daemon::new(200);
+    assert!(!d.access.before_outside("rlt_any").await, "nobody listening: held");
+    d.access.set_grant_events(Arc::new(Heard::default()));
+    assert!(d.access.before_outside("rlt_any").await, "a listener with nothing to wait for: goes out");
+}

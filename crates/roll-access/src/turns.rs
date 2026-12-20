@@ -129,11 +129,12 @@ impl Access {
     }
 
     /// Whether an answer bringing outside text may reach `grant`'s holder now
-    /// ([`GrantEvents::before_outside`]; nobody listening: yes).
+    /// ([`GrantEvents::before_outside`]). Nobody listening is no: fail closed (rolld always installs
+    /// a listener, one that says yes where no bot's turn can exist).
     pub async fn before_outside(&self, grant: &str) -> bool {
         match self.grant_events.get() {
             Some(e) => e.before_outside(grant).await,
-            None => true,
+            None => false,
         }
     }
 

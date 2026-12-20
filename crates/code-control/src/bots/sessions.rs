@@ -290,7 +290,11 @@ fn steer_on(c: &code_sql::Conn<'_>, bot: &BotRow, session: &str, by: &str, messa
         if asking {
             return Err(Error::Coded(409, "answer_required", format!("@{} just asked a question. Check it before sending your reply.", bot.handle)));
         }
-        list.push(json!({ "text": message, "by": by, "at": t, "key": key }));
+        // Words from a token that read outside text are outside text: they reach the turn only once
+        // its threads in full_access ask before a command (`lower::before_outside`, docs/code/bots.md
+        // "Its own sandbox").
+        let outside = crate::mcp_flow::handed_untrusted().is_some();
+        list.push(json!({ "text": message, "by": by, "at": t, "key": key, "outside": outside }));
         c.execute("UPDATE bot_turns SET steers = ? WHERE id = ?", params![Value::Array(list).to_string(), turn])?;
     }
     // The running turn reads these words now: its token takes the sender's marks.

@@ -1163,3 +1163,37 @@ async fn an_execution_left_running_stops_before_the_next_turn() {
     assert_eq!(messages(&events), ["gone"]);
     assert!(!events.iter().any(|e| matches!(e, ProviderEvent::Request { .. })));
 }
+
+/// Stopping a session (roll lowering a bot's turn, docs/code/bots.md "Its own sandbox") stops its
+/// turn on the server sessions share first, and answers only once OpenCode says it ended: closing
+/// alone would leave the turn running there.
+#[tokio::test]
+async fn stopping_a_session_stops_its_turn_on_the_shared_server_first() {
+    let dir = tempfile::tempdir().unwrap();
+    let work = dir.path().join("work");
+    std::fs::create_dir(&work).unwrap();
+    let mut entries = opening();
+    entries.extend([
+        expect("session.create", json!("<any>")),
+        answer("session.create", json!({ "data": { "id": "ses_1", "model": { "providerID": "opencode", "id": "big-pickle" } } })),
+        expect("session.instructions.entry.put", json!({ "sessionID": "ses_1", "key": "roll" })),
+        answer("session.instructions.entry.put", Value::Null),
+        expect("session.prompt", json!({ "sessionID": "ses_1", "id": "msg_first", "text": "first" })),
+        answer("session.prompt", json!({ "data": { "id": "msg_first" } })),
+        event("session.execution.started", json!({ "sessionID": "ses_1" })),
+        event("session.text.ended", json!({ "sessionID": "ses_1", "assistantMessageID": "msg_a", "ordinal": 0, "text": "working" })),
+        expect("session.interrupt", json!({ "sessionID": "ses_1" })),
+        answer("session.interrupt", json!({ "interrupted": true })),
+        event("session.execution.interrupted", json!({ "sessionID": "ses_1" })),
+        exit_ok(),
+    ]);
+    let transcript = synthetic(dir.path(), "stop", &entries);
+    let provider = OpenCode::new(fake_config(Path::new(&transcript), &dir.path().join("log.ndjson"), &work, "2.0.18"));
+    let (session, rx) = provider.start(session_config(&work)).await.expect("start");
+    let mut h = Harness { dir, provider, session, rx, events: Vec::new() };
+    h.session.send(TurnInput { text: "first".into(), attachments: Vec::new() }).await.unwrap();
+    h.until("the turn running", |e| matches!(e, ProviderEvent::Item(_))).await;
+    h.session.stop().await.expect("stopped once OpenCode said so");
+    assert_eq!(sent(&ops(&h.log()), "session.interrupt").len(), 1, "its turn was stopped on the server");
+    h.finish().await;
+}

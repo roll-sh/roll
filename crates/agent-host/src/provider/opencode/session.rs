@@ -656,6 +656,18 @@ impl Session for OpenCodeSession {
         Ok(())
     }
 
+    /// The turn runs on a server other sessions share, which closing leaves running: it's
+    /// interrupted, and seen idle, before the session closes; else this fails.
+    async fn stop(&self) -> anyhow::Result<()> {
+        let children = self.inner.state.lock().unwrap().tr.interrupting();
+        for child in children {
+            let _ = tokio::time::timeout(INTERRUPT_TIMEOUT, self.inner.client().send(reqwest::Method::POST, &session_path(&child, "/interrupt"), None)).await;
+        }
+        let stopped = self.inner.settle_stray().await;
+        self.close().await;
+        stopped
+    }
+
     async fn close(&self) {
         let inner = &self.inner;
         {

@@ -326,4 +326,13 @@ pub trait Session: Send + Sync {
 
     /// End the session and its process.
     async fn close(&self);
+
+    /// End the session so that nothing of its turn runs on afterwards: `Ok` only once that's
+    /// certain (roll's lowering answers Ok on it, docs/code/bots.md "Its own sandbox"). The default
+    /// is [`Session::close`], which ends the provider's own process; a provider whose turn runs on
+    /// a shared server (OpenCode) stops the turn there first.
+    async fn stop(&self) -> anyhow::Result<()> {
+        self.close().await;
+        Ok(())
+    }
 }

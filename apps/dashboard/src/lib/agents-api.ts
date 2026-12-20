@@ -1801,7 +1801,8 @@ export type Command =
   | { type: "thread.visit"; thread: ThreadId }
   | { type: "thread.auto_settle"; thread: ThreadId; enabled: boolean }
   | { type: "thread.change_ended"; thread: ThreadId; landed: boolean }
-  | { type: "message.send"; thread: ThreadId; text: string; attachments?: Attachment[]; mode?: SendMode }
+  /** `bot_turn`: the roll bot's turn whose token sends it (the relay sets it): only that turn's threads take it. */
+  | { type: "message.send"; thread: ThreadId; text: string; attachments?: Attachment[]; mode?: SendMode; bot_turn?: string }
   | { type: "message.unqueue"; thread: ThreadId; message: string }
   /** T3's queue edit: `attachments` replaces the files when given. */
   | { type: "message.edit"; thread: ThreadId; message: string; text: string; attachments?: Attachment[] }
@@ -3066,7 +3067,7 @@ export const commandD: Decoder<Command> = tagged("type", {
   "thread.auto_settle": cmd<"thread.auto_settle">(obj({ thread: str, enabled: bool })),
   "thread.change_ended": cmd<"thread.change_ended">(obj({ thread: str, landed: bool })),
   "message.send": cmd<"message.send">(
-    obj({ thread: str, text: str, attachments: optional(array(attachmentD)), mode: optional(literal("queue", "steer")) }),
+    obj({ thread: str, text: str, attachments: optional(array(attachmentD)), mode: optional(literal("queue", "steer")), bot_turn: optional(str) }),
   ),
   "message.unqueue": cmd<"message.unqueue">(obj({ thread: str, message: str })),
   "message.edit": cmd<"message.edit">(obj({ thread: str, message: str, text: str, attachments: optional(array(attachmentD)) })),

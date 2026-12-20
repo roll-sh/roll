@@ -567,7 +567,7 @@ impl StepKind for MessageAgent {
             let c: AgentMessage = ctx.config().map_err(StepOutcome::Fail)?;
             let (machine, t) = thread_of(ctx, c.thread.as_deref())?;
             let text = rendered(ctx, &c.text)?;
-            let reply = ctx.command(&machine, "message", Command::MessageSend { thread: t.id.clone(), text, attachments: vec![], mode: c.mode }).await?;
+            let reply = ctx.command(&machine, "message", Command::MessageSend { thread: t.id.clone(), text, attachments: vec![], mode: c.mode, bot_turn: None }).await?;
             let run = match reply {
                 Reply::Created { id } => Some(id),
                 _ => None,

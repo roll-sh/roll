@@ -26,7 +26,7 @@ pub(crate) const RECEIPT: &str = "read outside text: commands ask from now on";
 
 /// How long an answer that brings outside text waits for its turn's threads to ask first: the
 /// whole of it, the database and the daemon's answer included.
-pub(crate) const WAIT: Duration = Duration::from_secs(5);
+pub(crate) const WAIT: Duration = roll_auth::lockdown::HELD_WAIT;
 
 /// The receipt's kind (`bot_actions.kind`).
 const KIND: &str = "turn.lowered";
@@ -50,6 +50,8 @@ pub(crate) fn may_run_full(code: &Code, turn: &str, machine: &str) -> crate::Res
 pub(crate) enum Holder {
     Token(String),
     Grant(String),
+    /// The turn itself (a steer bringing outside text into it).
+    Turn(String),
 }
 
 /// What the barrier found, in one read.
@@ -74,10 +76,15 @@ pub(crate) async fn before_outside(code: &Arc<Code>, holder: Holder) -> bool {
             return Ok(false);
         }
         let (db, turn) = (code2.clone(), f.turn.clone());
-        let session = tokio::task::spawn_blocking(move || lowered(&db, &turn)).await.map_err(|e| crate::Error::Internal(e.into()))??;
-        if let Some(s) = session {
-            code2.push_bot_session(&s);
-        }
+        // The receipt and the chat's push, off the runtime: the push reads the session again.
+        tokio::task::spawn_blocking(move || -> crate::Result<()> {
+            if let Some(s) = lowered(&db, &turn)? {
+                db.push_bot_session(&s);
+            }
+            Ok(())
+        })
+        .await
+        .map_err(|e| crate::Error::Internal(e.into()))??;
         Ok(true)
     };
     match tokio::time::timeout(WAIT, lowered).await {
@@ -103,6 +110,7 @@ fn find(code: &Code, holder: &Holder) -> crate::Result<Option<Found>> {
     let turn: Option<String> = match holder {
         Holder::Token(hash) => sql.query_row("SELECT turn_id FROM owner_tokens WHERE hash = ? AND turn_id IS NOT NULL", [hash.as_str()], |r| r.get(0)).optional()?,
         Holder::Grant(grant) => sql.query_row("SELECT turn_id FROM bot_platform_grants WHERE grant_id = ?", [grant.as_str()], |r| r.get(0)).optional()?,
+        Holder::Turn(turn) => Some(turn.clone()),
     };
     let Some(turn) = turn else { return Ok(None) };
     let row = sql.write(|c| -> code_sql::Result<Option<TurnRow>> {
@@ -176,6 +184,34 @@ fn lowered(code: &Code, turn: &str) -> crate::Result<Option<String>> {
         super::audit(c, &owner, Some(&bot), &bot, KIND, &json!({ "person": principal, "turn": turn }))?;
         Ok(Some(session))
     })?)
+}
+
+/// What the chat says when a message bringing outside text into the running turn is held.
+pub(crate) const STEER_HELD: &str = "held a message that brings outside text: commands on the sandbox couldn't be made to ask first yet; it goes on once they can";
+
+/// A steer bringing outside text into `turn` was held ([`before_outside`]): its chat says so.
+pub(crate) fn steer_held(code: &Code, turn: &str) -> crate::Result<()> {
+    let session: Option<String> = code.db.sql().write(|c| -> code_sql::Result<Option<String>> {
+        let row: Option<(String, String, String, String)> = c
+            .query_row(
+                "SELECT t.principal, s.bot_id, b.owner_id, t.session_id FROM bot_turns t JOIN bot_sessions s ON s.id = t.session_id JOIN bots b ON b.id = s.bot_id WHERE t.id = ?",
+                [turn],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+            )
+            .optional()?;
+        let Some((principal, bot, owner, session)) = row else { return Ok(None) };
+        let root = super::exchanges::chain_of(c, turn)?.0;
+        c.execute(
+            "INSERT INTO bot_actions (id, owner_id, bot_id, turn_id, seq, root_turn, principal, kind, target, text, undo, at) \
+             VALUES (?, ?, ?, ?, (SELECT COUNT(*) + 1 FROM bot_actions WHERE turn_id = ?), ?, ?, 'steer.held', ?, ?, '{}', ?)",
+            params![crate::new_id("bac"), owner, bot, turn, turn, root, principal, turn, STEER_HELD, now()],
+        )?;
+        Ok(Some(session))
+    })?;
+    if let Some(s) = session {
+        code.push_bot_session(&s);
+    }
+    Ok(())
 }
 
 impl Code {

@@ -2472,10 +2472,14 @@ stops to ask before a command:
   resumes and forks at `auto_edit` at most (every session start caps it), and raising one is
   refused; a fork takes the stricter of its source's mode and the caller's most (`thread.fork`'s
   `runtime_mode`, the relay's for an agent). roll's `full_access` decision is only an upper bound.
-- **Stated limits.** A daemon whose link is down keeps running until the link is back (the answer
-  that would lower its turn is held meanwhile). Words a message hands a running turn (marks a
-  marked token's request hands it) make the turn hold outside text for good, but lower its threads
-  only when it next reads outside text through roll.
+- **Every way in waits.** An error answer from outside (an upstream's, a database's about customer
+  data) is outside text too; a message from a token that read outside text steers a running turn
+  only once the same barrier passed, else it waits and the chat says so ("held a message that
+  brings outside text …"); roll's platform holds an answer when nothing listens for bots' turns.
+  A turn's words go only to its own threads (`message.send`'s `bot_turn`, checked by the relay and
+  the daemon), never into another turn's.
+- **Stated limit.** A daemon whose link is down keeps running until the link is back (the answer
+  that would lower its turn is held meanwhile).
 - **Only a daemon that lowers a running thread** gets `full_access` (hello's `bot.lower`, with
   `bot.runtime_mode`; "An older home"). On an older one the turn
   starts in `auto_edit`, and its own sandbox moves to the current image first.
@@ -2489,7 +2493,8 @@ stops to ask before a command:
   token unmarked; the machine's daemon named `bot.lower`; the bot's
   `home` is
   a sandbox its turns made (`{"kind":"sandbox","machine":…,"sandbox":…}`, written only by the
-  turn's home step: no route sets those ids); that sandbox is the bot's owner's, live, and is the
+  turn's home step: no route sets those ids; and `bot_sandboxes` records that its turn made it:
+  a sandbox someone else named `bot-<handle>` is never adopted, the bot's own gets a suffix); that sandbox is the bot's owner's, live, and is the
   machine; and no other bot of the owner has the machine as its home. The bot's own
   `agent:<handle>` token outside a turn, and every other agent token, stay clamped.
 - `bot.start` carries the mode (`runtime_mode`; unset is `auto_edit`). The daemon applies it to a

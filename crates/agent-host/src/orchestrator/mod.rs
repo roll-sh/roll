@@ -751,8 +751,8 @@ impl Host {
             Command::ThreadVisit { thread } => self.thread_visit(&thread).await,
             Command::ThreadAutoSettle { thread, enabled } => self.thread_auto_settle(&thread, enabled).await,
             Command::ThreadChangeEnded { thread, landed } => self.thread_change_ended(&thread, landed).await,
-            Command::MessageSend { thread, text, attachments, mode } => {
-                self.message_send(&thread, text, attachments, mode).await
+            Command::MessageSend { thread, text, attachments, mode, bot_turn } => {
+                self.message_send(&thread, text, attachments, mode, bot_turn.as_deref()).await
             }
             Command::MessageUnqueue { thread, message } => self.message_unqueue(&thread, &message).await,
             Command::MessageEdit { thread, message, text, attachments } => {

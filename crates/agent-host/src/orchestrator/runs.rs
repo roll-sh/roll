@@ -222,11 +222,19 @@ impl Host {
         text: String,
         attachments: Vec<Attachment>,
         mode: SendMode,
+        bot_turn: Option<&str>,
     ) -> Res<Reply> {
         if text.trim().is_empty() && attachments.is_empty() {
             return Err(Fail::Invalid("the message is empty".into()));
         }
         let mut rt = self.lock(thread).await?;
+        // A bot turn's words go only to its own threads: never into another turn's (one that may
+        // run in full_access, or a lowered one's: docs/code/bots.md, "Its own sandbox").
+        if let Some(turn) = bot_turn
+            && rt.private.bot_turn.as_deref() != Some(turn)
+        {
+            return Err(Fail::Invalid("a bot's turn sends messages only to its own threads".into()));
+        }
         // A message brings the thread back: off the settled shelf, out of its snooze (T3).
         let inbox = &mut rt.thread.inbox;
         if inbox.settle.is_some() || inbox.snooze.is_some() {
@@ -1275,11 +1283,17 @@ impl Host {
             return Ok(());
         }
         let active = rt.active.as_mut().expect("checked");
-        // A stop was asked: it ends here.
+        // A stop was asked: it ends here, for certain.
         if active.interrupting {
-            self.close_session(rt).await;
+            let stopped = match rt.live.take() {
+                Some(live) => {
+                    rt.generation += 1;
+                    live.session.stop().await
+                }
+                None => Ok(()),
+            };
             self.finish_run(rt, RunStatus::Interrupted, None).await?;
-            return Ok(());
+            return stopped.map_err(|e| Fail::Provider(format!("the provider's turn couldn't be stopped to lower its mode: {e:#}")));
         }
         let note = format!(
             "roll lowered this thread's runtime mode to {}: from now on commands ask before they run. Go on with the task where you left off.",
@@ -1292,9 +1306,28 @@ impl Host {
         };
         let batch = self.cancel_requests(rt);
         self.put(batch)?;
-        self.close_session(rt).await;
+        // Nothing of the turn may run on: a provider whose turn could outlive its session's end
+        // (OpenCode's shared server) has to say it stopped, or this fails and nothing answers Ok.
+        if let Some(live) = rt.live.take() {
+            rt.generation += 1;
+            if let Err(e) = live.session.stop().await {
+                self.finish_run(rt, RunStatus::Failed, Some(format!("{e:#}"))).await?;
+                return Err(Fail::Provider(format!("the provider's turn couldn't be stopped to lower its mode: {e:#}")));
+            }
+        }
+        let provider = rt.thread.provider.0.clone();
+        let mut fresh = false;
         let sent = async {
             self.ensure_session(rt).await?;
+            let mut input = input;
+            // Its conversation couldn't be resumed: the new one gets the thread so far and what
+            // this run was asked, before the note (as a run's start hands a conversation over).
+            if !rt.private.native.contains_key(&provider) {
+                fresh = true;
+                let handoff = self.handoff_for(rt)?;
+                let asked = rt.active.as_ref().map(|a| a.run.steers.iter().fold(format!("What you were asked in this run: {}", a.run.prompt), |t, s| format!("{t}\n\nThen: {s}"))).unwrap_or_default();
+                input.text = handoff::prepend(handoff, format!("{asked}\n\n{}", input.text));
+            }
             let session = rt.live.as_ref().map(|l| l.session.clone()).ok_or_else(|| Fail::Provider("the provider session ended".into()))?;
             session.send(input).await.map_err(|e| Fail::Provider(format!("{e:#}")))
         }
@@ -1304,6 +1337,9 @@ impl Host {
                 let ordinal = rt.active.as_ref().map(|a| a.run.ordinal);
                 if let Some(o) = ordinal {
                     *rt.private.turns.entry(o).or_default() += 1;
+                    if fresh {
+                        rt.private.seen.insert(provider, o);
+                    }
                     self.save_private(rt)?;
                 }
             }

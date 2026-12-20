@@ -1472,6 +1472,16 @@ async fn a_bots_sandbox_is_identified_by_its_machine() {
     // The daemon lowers the turn's threads (its running one too) before the answer brings the
     // issue's words: while the home doesn't answer `bot.lower`, the words are held back.
     home.stall.store(true, Ordering::SeqCst);
+    // A message from a token that read outside text, waiting to steer the turn: held too, and the
+    // chat says so.
+    let steer = json!([{ "text": "from a stranger", "by": "own_x", "at": 1, "key": "k_out", "outside": true }]).to_string();
+    w.a.code.db.sql().execute("UPDATE bot_turns SET steers = ? WHERE id = ?", [steer.as_str(), first.as_str()]).unwrap();
+    w.chat_with_until("ana", "rev", "the steer is held", |v| {
+        v["turns"].as_array().into_iter().flatten().flat_map(|t| t["actions"].as_array().into_iter().flatten()).any(|a| a["kind"] == "steer.held")
+    })
+    .await;
+    let steered = |h: &Home| h.sent("message.send").iter().any(|(_, c)| matches!(c, Command::MessageSend { text, .. } if text == "from a stranger"));
+    assert!(!steered(&home), "not before its threads ask");
     let held = mcp_call(&w.a, &token, "get_work", json!({ "work": item })).await;
     let text = held["content"][0]["text"].as_str().unwrap_or_default();
     assert!(held["isError"] == true && text == "held: commands on your sandbox couldn't be made to ask first; try again", "{held}");
@@ -1483,6 +1493,12 @@ async fn a_bots_sandbox_is_identified_by_its_machine() {
     let answered = home.answered("bot.lower");
     assert!(!answered.is_empty() && answered.iter().all(|(_, c)| matches!(c, Command::BotLower { turn } if *turn == first)), "{answered:?}");
     assert!(other.sent("bot.lower").is_empty());
+    // The held message goes on now.
+    let deadline = tokio::time::Instant::now() + PATIENCE;
+    while !steered(&home) {
+        assert!(tokio::time::Instant::now() < deadline, "the held steer never went on");
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
     let receipt = w
         .chat_with_until("ana", "rev", "the turn says it was lowered", |v| {
             v["turns"].as_array().into_iter().flatten().flat_map(|t| t["actions"].as_array().into_iter().flatten()).any(|a| a["kind"] == "turn.lowered")
@@ -1518,6 +1534,41 @@ async fn a_bots_sandbox_is_identified_by_its_machine() {
     assert_eq!((b["home"]["id"].as_str(), b["home_online"].as_bool()), (Some(home.machine.as_str()), Some(false)), "{b}");
     let (_, public) = w.as_person("ana", "GET", "/v1/code/owners/acme/bots/rev", None).await;
     assert!(public["home"]["kind"] == "sandbox" && public["home"].get("id").is_none());
+}
+
+/// A bot's own sandbox is one its turns made (`bot_sandboxes`), never one that merely has its name:
+/// a person's sandbox named `bot-rev` (theirs, with their secrets) isn't adopted, and the bot's own
+/// gets a name of its own (docs/code/bots.md, "Its own sandbox").
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_bot_never_adopts_a_sandbox_it_didnt_make() {
+    use code_control::agents::sandbox::{BackendConfig, ExternalBackend};
+    use std::time::Duration;
+
+    let instances = Arc::new(Instances::default());
+    let w = world_in(common::app_with(|c| {
+        c.admin_token = A.map(String::from);
+        c.sandboxes.backend = Some(BackendConfig::External(ExternalBackend(instances.clone())));
+        c.sandboxes.reconcile_every = Duration::from_millis(100);
+    })).await;
+    w.a.code.start_sandboxes();
+    w.a.code.automations.set_tick(Duration::from_millis(50));
+    let (s, theirs) = w.a.req("POST", "/v1/code/agents/acme/sandboxes", Some(json!({ "name": "bot-rev" })), A).await;
+    assert!(s.is_success(), "{theirs}");
+    let theirs = theirs["sandbox"]["id"].as_str().unwrap().to_string();
+    let (_chat, _first) = w.say("ana", "What's in web?", "first").await;
+    let deadline = tokio::time::Instant::now() + PATIENCE;
+    let (_, list) = loop {
+        let (s, list) = w.a.req("GET", "/v1/code/agents/acme/sandboxes", None, A).await;
+        if list["sandboxes"].as_array().is_some_and(|l| l.len() == 2) {
+            break (s, list);
+        }
+        assert!(tokio::time::Instant::now() < deadline, "the bot never made a sandbox of its own: {list}");
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    };
+    let mine = list["sandboxes"].as_array().unwrap().iter().find(|s| s["id"] != theirs.as_str()).unwrap().clone();
+    assert!(mine["name"].as_str().unwrap().starts_with("bot-rev-"), "{list}");
+    let (_, b) = w.as_person("ana", "GET", "/v1/code/agents/acme/bots/rev", None).await;
+    assert_eq!(b["home"]["id"].as_str(), mine["machine"].as_str(), "{b}");
 }
 
 /// A daemon's hello names what it does (`features`); an older one takes `bot.start` and drops what

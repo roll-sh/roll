@@ -815,12 +815,24 @@ async fn command(
     // the agent may have at most.
     let turn = caller.bot().and_then(|b| b.turn.clone());
     match &mut req.command {
-        agent_proto::Command::ThreadCreate { bot_turn, .. } => *bot_turn = turn.clone(),
+        agent_proto::Command::ThreadCreate { bot_turn, .. } | agent_proto::Command::MessageSend { bot_turn, .. } => *bot_turn = turn.clone(),
         agent_proto::Command::ThreadFork { bot_turn, runtime_mode, .. } => {
             *bot_turn = turn.clone();
             *runtime_mode = caller.agent().is_some().then(|| super::policy::default_runtime(full_access));
         }
         _ => {}
+    }
+    // Nor into another turn's thread (its daemon checks too): a turn's words go to its own threads.
+    if let Some(turn) = &turn
+        && let agent_proto::Command::MessageSend { thread, .. }
+        | agent_proto::Command::MessageEdit { thread, .. }
+        | agent_proto::Command::MessagePromote { thread, .. }
+        | agent_proto::Command::MessageReorder { thread, .. } = &req.command
+    {
+        let ran: Option<String> = code.db.sql().query_row("SELECT id FROM bot_turns WHERE thread_id = ? ORDER BY created_at DESC LIMIT 1", [thread.as_str()], |r| r.get(0)).optional()?;
+        if ran.is_some_and(|r| r != *turn) {
+            return Err(Error::Forbidden("a bot's turn sends messages only to its own threads".into()));
+        }
     }
     if let (true, Some(turn)) = (full_access, &turn) {
         // Before any of its threads can run so: outside text it reads waits for `bot.lower`.

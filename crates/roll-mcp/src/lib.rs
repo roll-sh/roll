@@ -2367,14 +2367,17 @@ fn egress(ctx: &Ctx, name: &str) -> bool {
 /// upstream answered, the last three unless lockdown keeps them from the model) and data that isn't public (a product's data, a
 /// revealed value, any answer of an upstream that roll signs in to, whatever its tool was pinned
 /// as), with where it came from (roll, or the upstream). A person's session is a person, and the
-/// operator holds no grant: neither is marked. Refusals mark nothing. `true`: the answer brings
-/// outside text a bot's turn's threads couldn't be made to ask first for (roll code says,
-/// `Access::before_outside`), so it's withheld.
+/// operator holds no grant: neither is marked. An error marks only outside text it carries (an
+/// upstream's error, a database's error about customer data), never private data. `true`: the
+/// answer brings outside text a bot's turn's threads couldn't be made to ask first for (roll code
+/// says, `Access::before_outside`), so it's withheld; the mark and that wait share one bound
+/// ([`lockdown::HELD_WAIT`]).
 async fn mark_flow(ctx: &Ctx, name: &str, args: &Value, result: &Value, outside: &[&str], from: AnswerFrom<'_>) -> bool {
     let (Principal::Grant(g), Some(access)) = (&ctx.principal, &ctx.m.config.access) else { return false };
-    if g.kind == roll_auth::GrantKind::Session || result["isError"] == true || result["structuredContent"]["status"] == "approval_pending" {
+    if g.kind == roll_auth::GrantKind::Session || result["structuredContent"]["status"] == "approval_pending" {
         return false;
     }
+    let error = result["isError"] == true;
     let s = &result["structuredContent"];
     // Customer data is anyone's text (a row a stranger stored, what a bot's turn read), and lockdown
     // doesn't withhold it.
@@ -2385,28 +2388,35 @@ async fn mark_flow(ctx: &Ctx, name: &str, args: &Value, result: &Value, outside:
                 AnswerFrom::Upstream(_) => true,
                 _ => lockdown::holds_outside(s) || (!outside.is_empty() && has_field(s, outside)),
             });
-    let private = match from {
-        AnswerFrom::Roll(t) => t.private(),
-        AnswerFrom::Upstream(o) => o.private,
-        // What a read-only tool read is private unless the set showed it public: a private repo's
-        // issue as much as its files. A public repo's was anyone's to read already: it can't leak.
-        AnswerFrom::Fronted { read_only, public } => read_only && !public,
-    };
+    let private = !error
+        && match from {
+            AnswerFrom::Roll(t) => t.private(),
+            AnswerFrom::Upstream(o) => o.private,
+            // What a read-only tool read is private unless the set showed it public: a private repo's
+            // issue as much as its files. A public repo's was anyone's to read already: it can't leak.
+            AnswerFrom::Fronted { read_only, public } => read_only && !public,
+        };
     // An upstream's answer the gateway found sensitive data in is private data, whoever may call
     // the upstream (docs/mcp.md, "Sensitive data in the gateway"): the flow guard decides from there.
     let sensitive = match from {
-        AnswerFrom::Upstream(_) => sensitive_read(name, s.get("sensitive")),
+        AnswerFrom::Upstream(_) if !error => sensitive_read(name, s.get("sensitive")),
         _ => None,
     };
+    let mut held = false;
     if untrusted {
         let what = match from {
             AnswerFrom::Upstream(_) => format!("{name}, an upstream MCP server's answer"),
             _ if data => format!("{name}, data from the user's systems"),
             _ => format!("{name}, text by someone outside"),
         };
-        access.mark(&g.id, roll_access::flow::Mark::Untrusted, &what).await;
+        // The mark and the wait for a bot's turn's threads to ask first: one bound for both.
+        held = !tokio::time::timeout(lockdown::HELD_WAIT, async {
+            access.mark(&g.id, roll_access::flow::Mark::Untrusted, &what).await;
+            access.before_outside(&g.id).await
+        })
+        .await
+        .unwrap_or(false);
     }
-    let held = untrusted && !access.before_outside(&g.id).await;
     // What roll apps answered about one service is that service's (docs/mcp.md, "Flow guard", "A
     // service's own deploy"): its own deploy can go on after reading it.
     let service = match from {

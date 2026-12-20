@@ -253,7 +253,9 @@ export type BotActionKind =
   /** What it made on roll's platform (§5.14). */
   | "resource.created"
   /** The turn read outside text and its threads in full access dropped to auto_edit ("Its own sandbox"): `target` is the turn; not undoable. */
-  | "turn.lowered";
+  | "turn.lowered"
+  /** A message bringing outside text into the running turn waits until its threads ask before a command ("Its own sandbox"): `target` is the turn; not undoable. */
+  | "steer.held";
 export interface BotAction {
   id: string;
   kind: BotActionKind;

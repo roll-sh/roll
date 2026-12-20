@@ -2455,6 +2455,10 @@ pub enum Command {
         attachments: Vec<Attachment>,
         #[serde(default)]
         mode: SendMode,
+        /// The roll bot's turn whose token sends it (the relay sets it, never the caller): a turn's
+        /// words go only to its own threads (`bot.lower`'s), never to another turn's.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        bot_turn: Option<String>,
     },
     /// Drop a queued message.
     #[serde(rename = "message.unqueue")]

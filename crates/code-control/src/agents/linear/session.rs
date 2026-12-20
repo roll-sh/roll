@@ -451,7 +451,7 @@ impl StepKind for AgentSession {
                 if !busy {
                     st.expect_runs = st.expect_runs.max(t.as_ref().map(|t| t.run_count + 1).unwrap_or(1));
                 }
-                let cmd = Command::MessageSend { thread: agent_proto::ThreadId(thread.clone()), text: format!("{who} (in Linear): {asked}"), attachments: vec![], mode: if busy { SendMode::Steer } else { SendMode::Queue } };
+                let cmd = Command::MessageSend { thread: agent_proto::ThreadId(thread.clone()), text: format!("{who} (in Linear): {asked}"), attachments: vec![], mode: if busy { SendMode::Steer } else { SendMode::Queue }, bot_turn: None };
                 if let Err(o) = Self::command(ctx, &machine, "opened", cmd).await {
                     ctx.set_state(serde_json::to_value(&st).unwrap_or_default());
                     return o;
@@ -499,7 +499,7 @@ impl StepKind for AgentSession {
                 }
                 st.responded = None;
                 let text = format!("{} (in Linear): {}", p.user_name, p.body);
-                Self::command(ctx, &machine, &format!("prompt_{}", p.seq), Command::MessageSend { thread: thread_id, text, attachments: vec![], mode: if busy { SendMode::Steer } else { SendMode::Queue } }).await
+                Self::command(ctx, &machine, &format!("prompt_{}", p.seq), Command::MessageSend { thread: thread_id, text, attachments: vec![], mode: if busy { SendMode::Steer } else { SendMode::Queue }, bot_turn: None }).await
             };
             if let Err(o) = sent {
                 ctx.set_state(serde_json::to_value(&st).unwrap_or_default());

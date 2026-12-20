@@ -1916,7 +1916,7 @@ struct Call<'a> {
 /// policy's `agents_ask` (`crate::mcp_policy`) for anyone but the operator.
 struct Held<'a> {
     code: &'a Code,
-    guard: Option<&'a crate::mcp_flow::Guard<'a>>,
+    guard: Option<&'a crate::mcp_flow::Guard>,
     agents_ask: bool,
 }
 
@@ -2214,22 +2214,31 @@ async fn answer(m: &Mcp, headers: &HeaderMap, name: &str, args: &Value, conn: &c
     let lockdown = conn.lockdown;
     if let (Some(g), Some(b)) = (&guard, &bearer) {
         let outside = g.brings_outside(&result, lockdown);
-        let unmarked = match g.mark(b, args, &reads, &result, lockdown) {
-            Ok(true) => {
-                m.maybe_prune(crate::db::now());
-                false
-            }
-            Ok(false) => false,
-            Err(e) => {
-                tracing::warn!(tool = %name, error = %e, "the flow guard's marks weren't written");
-                true
-            }
+        // The marks (in the database: off the runtime), and for an answer bringing outside text, the
+        // wait for its bot turn's threads in full_access to ask before a command (docs/code/bots.md,
+        // "Its own sandbox"): one bound for all of it. Not marked, not lowered in time, or unknown:
+        // withheld.
+        let (g2, b2, args2, result2) = (g.clone(), b.clone(), args.clone(), result.clone());
+        let work = async move {
+            let marked = match tokio::task::spawn_blocking(move || g2.mark(&b2, &args2, &reads, &result2, lockdown)).await {
+                Ok(Ok(true)) => {
+                    m.maybe_prune(crate::db::now());
+                    true
+                }
+                Ok(Ok(false)) => true,
+                Ok(Err(e)) => {
+                    tracing::warn!(tool = %name, error = %e, "the flow guard's marks weren't written");
+                    false
+                }
+                Err(e) => {
+                    tracing::warn!(tool = %name, error = %e, "the flow guard's marks weren't written");
+                    false
+                }
+            };
+            !outside || (marked && crate::bots::lower::before_outside(&m.code, crate::bots::lower::Holder::Token(g.token_hash().to_string())).await)
         };
-        // Outside text reaches a bot's turn only once its threads in full_access ask before a
-        // command (docs/code/bots.md, "Its own sandbox"): the daemon's Ok to `bot.lower`, a few
-        // seconds at most. Not marked, not lowered in time, or unknown: withheld.
-        let held = outside && (unmarked || !crate::bots::lower::before_outside(&m.code, crate::bots::lower::Holder::Token(g.token_hash().to_string())).await);
-        if held {
+        let release = if outside { tokio::time::timeout(roll_auth::lockdown::HELD_WAIT, work).await.unwrap_or(false) } else { work.await };
+        if !release {
             let text = roll_auth::lockdown::HELD;
             result = json!({ "content": [{ "type": "text", "text": text }], "structuredContent": { "held": true, "error": text }, "isError": true });
         }

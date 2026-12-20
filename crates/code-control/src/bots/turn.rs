@@ -1650,10 +1650,18 @@ async fn home(code: &Code, ctx: &mut StepContext, bot: &BotRow, t: &TurnRow, mem
                 return Err(refused(code, t, "no_home", text).unwrap_or_else(|o| o));
             }
             let size = h["size"].as_str();
-            let name = format!("bot-{}", bot.handle);
+            let mut name = format!("bot-{}", bot.handle);
             let base = format!("/v1/code/agents/{}/sandboxes", ctx.owner().name);
             let list = ctx.api(Method::GET, &base, None).await;
-            let existing = list.body["sandboxes"].as_array().and_then(|l| l.iter().find(|s| s["name"] == name.as_str() && s["status"] != "deleting").cloned());
+            // Only a sandbox its own turns made is the bot's, never one that merely has its name (a
+            // person's, holding their secrets): "Its own sandbox".
+            let mine: Vec<String> = code.db.sql().query("SELECT sandbox_id FROM bot_sandboxes WHERE bot_id = ?", [bot.id.as_str()], |r| r.get(0)).map_err(retry)?;
+            let live = |s: &&Value| s["status"] != "deleting";
+            let sandboxes: Vec<Value> = list.body["sandboxes"].as_array().cloned().unwrap_or_default();
+            let existing = sandboxes.iter().filter(live).find(|s| s["id"].as_str().is_some_and(|id| mine.iter().any(|m| m == id))).cloned();
+            if existing.is_none() && sandboxes.iter().filter(live).any(|s| s["name"] == name.as_str()) {
+                name = format!("bot-{}-{}", bot.handle, t.id.chars().rev().take(6).collect::<String>());
+            }
             let made = match existing {
                 Some(s) => s,
                 None => {
@@ -1664,6 +1672,12 @@ async fn home(code: &Code, ctx: &mut StepContext, bot: &BotRow, t: &TurnRow, mem
                         }
                         let text = format!("@{}'s sandbox couldn't be made: {}", bot.handle, a.error());
                         return Err(refused(code, t, "no_home", text).unwrap_or_else(|o| o));
+                    }
+                    if let Some(id) = a.body["sandbox"]["id"].as_str() {
+                        code.db
+                            .sql()
+                            .execute("INSERT INTO bot_sandboxes (sandbox_id, bot_id, created_at) VALUES (?, ?, ?) ON CONFLICT (sandbox_id) DO NOTHING", params![id, bot.id, now()])
+                            .map_err(retry)?;
                     }
                     a.body["sandbox"].clone()
                 }
@@ -1821,7 +1835,18 @@ async fn report(code: &Arc<Code>, ctx: &mut StepContext) -> Step<StepOutcome> {
         let steers: Vec<Value> = t.steers.as_deref().and_then(|s| serde_json::from_str(s).ok()).unwrap_or_default();
         let mut sent = st["steered"].as_u64().unwrap_or(0) as usize;
         for (i, steer) in steers.iter().enumerate().skip(sent) {
-            let cmd = Command::MessageSend { thread: ThreadId(thread.clone()), text: steer["text"].as_str().unwrap_or_default().to_string(), attachments: vec![], mode: SendMode::Steer };
+            // Outside text waits for the turn's threads to ask first; held, it says so once and goes
+            // on later (docs/code/bots.md, "Its own sandbox").
+            if steer["outside"] == true && !super::lower::before_outside(code, super::lower::Holder::Turn(t.id.clone())).await {
+                if st["held_steer"].as_u64() != Some(i as u64) {
+                    st["held_steer"] = json!(i);
+                    if let Err(e) = super::lower::steer_held(code, &t.id) {
+                        tracing::warn!(turn = %t.id, error = %e, "saying a steer was held");
+                    }
+                }
+                break;
+            }
+            let cmd = Command::MessageSend { thread: ThreadId(thread.clone()), text: steer["text"].as_str().unwrap_or_default().to_string(), attachments: vec![], mode: SendMode::Steer, bot_turn: None };
             match code.machine_command(m, format!("bot_{}_steer_{i}", t.id), "roll".into(), cmd, None).await {
                 Reply::Error(e) if matches!(e.code, ErrorCode::MachineOffline | ErrorCode::Timeout | ErrorCode::Internal) => break,
                 Reply::Error(e) => tracing::info!(turn = %t.id, error = %e.message, "bots: a steer was refused"),

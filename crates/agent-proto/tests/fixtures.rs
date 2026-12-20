@@ -526,7 +526,7 @@ fn commands() -> Vec<Command> {
         Command::ThreadVisit { thread: thr() },
         Command::ThreadAutoSettle { thread: thr(), enabled: false },
         Command::ThreadChangeEnded { thread: thr(), landed: true },
-        Command::MessageSend { thread: thr(), text: "also update the docs".into(), attachments: vec![], mode: SendMode::Steer },
+        Command::MessageSend { thread: thr(), text: "also update the docs".into(), attachments: vec![], mode: SendMode::Steer, bot_turn: None },
         Command::MessageUnqueue { thread: thr(), message: "q1".into() },
         Command::MessageEdit { thread: thr(), message: "q1".into(), text: "and the changelog".into(), attachments: None },
         Command::MessageEdit { thread: thr(), message: "q1".into(), text: "no images".into(), attachments: Some(vec![]) },

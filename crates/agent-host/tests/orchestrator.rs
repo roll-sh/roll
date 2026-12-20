@@ -71,7 +71,7 @@ async fn files_reach_the_provider_without_becoming_part_of_the_saved_prompt_or_c
     let thread = w.thread("codex", None, false).await;
     let note = Attachment { name: "README.md".into(), mime: "text/markdown".into(), data: STANDARD.encode("private notes\n"), text_offset: None };
     let binary = Attachment { name: "../../README.md".into(), mime: "application/octet-stream".into(), data: STANDARD.encode([0, 255, 7]), text_offset: None };
-    let send = |text: &str, attachments| Command::MessageSend { thread: thread.clone(), text: text.into(), attachments, mode: SendMode::Steer };
+    let send = |text: &str, attachments| Command::MessageSend { thread: thread.clone(), text: text.into(), attachments, mode: SendMode::Steer, bot_turn: None };
     let bad = Attachment { data: "%%%".into(), ..note.clone() };
     assert!(matches!(w.run(send("", vec![bad])).await, Reply::Error(ReplyError { code: ErrorCode::Invalid, .. })));
     assert!(matches!(w.run(send("", vec![note.clone()])).await, Reply::Created { .. }));
@@ -643,6 +643,7 @@ async fn a_restart_interrupts_running_runs_and_resumes_the_native_thread() {
         text: "carry on".into(),
         attachments: Vec::new(),
         mode: SendMode::Queue,
+        bot_turn: None,
     })
     .await;
     assert!(matches!(reply, Reply::Created { .. }), "{reply:?}");
@@ -952,7 +953,7 @@ async fn accepting_a_plan_leaves_plan_mode() {
     w.wait_thread(&thread, |t| t.status == ThreadStatus::Idle).await;
 
     // The next run reuses the session as is: it already left plan mode on its own.
-    w.run(Command::MessageSend { thread: thread.clone(), text: "go".into(), attachments: Vec::new(), mode: SendMode::Queue }).await;
+    w.run(Command::MessageSend { thread: thread.clone(), text: "go".into(), attachments: Vec::new(), mode: SendMode::Queue, bot_turn: None }).await;
     let calls = session.wait_calls(|c| sends(c).len() == 2).await;
     assert!(!calls.iter().any(|c| matches!(c, Call::SetModes(..))), "{calls:?}");
     assert_eq!(fake.sessions().len(), 1);
@@ -998,7 +999,7 @@ async fn a_completed_plan_is_ready_until_the_next_run() {
     assert!(t.plan_ready);
 
     // The next run (Refine, or Implement) retires it; a run without a plan doesn't bring it back.
-    w.run(Command::MessageSend { thread: thread.clone(), text: "shorter".into(), attachments: Vec::new(), mode: SendMode::Queue }).await;
+    w.run(Command::MessageSend { thread: thread.clone(), text: "shorter".into(), attachments: Vec::new(), mode: SendMode::Queue, bot_turn: None }).await;
     let t = w.wait_thread(&thread, |t| t.status == ThreadStatus::Running).await;
     assert!(!t.plan_ready);
     session.emit(ProviderEvent::TurnEnded(TurnEnd::Completed));
