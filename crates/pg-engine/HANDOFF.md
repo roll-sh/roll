@@ -26,6 +26,47 @@ performance superiority over PostgreSQL.
 Everything a new agent needs to continue the PostgreSQL 18.6 parity work on another machine.
 Read this file, `../../AGENTS.md`, and `tests/regress/STATUS.md` before changing anything.
 
+## Where things stand (2026-12-20, end of the coordinated run)
+
+The coordinated agents (351, 352, 356, 360, 361, 362, 363) stopped on 2026-12-20 on the
+user's call. Nothing of theirs is running; every handed-in candidate has landed. Start here,
+then read each agent's own "Open" section further down.
+
+- **Regression suite:** 51,149/51,150 units match (the train's full run for `95bd7f3bd5`,
+  release build, 2026-12-20). Only `partition_prune` 410 differs; `join` 368 now matches.
+  STATUS.md's generated blocks still show the 2026-11-01 run until the next full run rewrites them.
+- **TPC-H SF1 against 18.6, instructions:** only q02, q11, q20 and q08 are above 18.6
+  (about 1.32, 1.26, 1.23 and 1.08 before a360-45 and a360-46, which took q20 down 1.27% and
+  q02 down 1.08%).
+  The rest of q20 / q02's gap is `multi_get`'s self time in sst.rs (356's open item below).
+- **Maintenance statements against 18.6, G instructions:** ALTER COLUMN TYPE 23.5 vs 11.6,
+  ADD COLUMN volatile 17.0 vs 8.3, CLUSTER 32.8 vs 8.9, CREATE TABLE AS 5.29 vs 3.16.
+- **Storage format 5** stays off by default. The flip needs the user's decision on the measured
+  table (q17 -56%, q12 -37%, q01 -33%, q10 -24%; peak 1,316 vs 1,620 MB) and a 22 / load pair
+  on the current origin.
+
+Open items, each written up by its owner in this file (search the heading):
+- "Open after agent 351": wip/a351-75 (CLUSTER's write check and xmins, ~27% of CLUSTER, needs
+  its pair); CLUSTER's per-index builds (~44%; check VACUUM FULL and ALTER rewrites too); the
+  debug-build stack overflow in `big_tables::insert_select_from_stored_rows`
+  (`explain::Builder::convert` ~306 KB a frame; route it through `crate::stack::grow`); the
+  CONCURRENTLY transaction-block check for a partitioned table or index, untraced.
+- 352's "Newer versions on format 5 cost less than a row": the L0 compaction trigger one file
+  higher; merging L0 only when it holds repeat keys (ratio 2 -> 1 measured, no gain).
+- "OPEN: a whole key every 8 entries for multi_get's seeks" (356): -0.81% on the 22, but q17
+  +1.28%; an index-blocks-only variant was never tried.
+- 361's gap-log entries: the mixed-arm UNION (patch kept, revisit on a362-55's rule); set
+  operations over records with columns of unlike types; INTERSECT's input order on
+  never-analysed tables.
+- 362: the larger UNION lever on `wip/a362-52`; the early refusals and contract comment for
+  `ScanNode::stored_rows_picked`.
+- 360's "Open items from the TPC-H q02 / q11 / q20 profiles": compile q11's `expr_num` once
+  (est. 2-3% of q11); the shared multi_get seek cost above; a merged UNION whose keys need
+  normalizing falls to the hashed-and-sorted path (correct, unmerged) and `key_norms` runs twice.
+- "Open when agent 363 stopped": the `wire::protocol_cases` / `ssl_extra` flake (likely the 400 ms
+  read window on the startup's replies); PL/pgSQL `RETURN (SELECT ROW(...))` and RETURN NEXT in a
+  SETOF record function called with a column definition list; smaller tool items.
+
 ## Goal
 
 `pg-engine` is roll's in-process PostgreSQL engine. The goal is **1:1 behaviour with

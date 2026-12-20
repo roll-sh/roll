@@ -8,6 +8,11 @@ file sees the catalogs the files before it left, as `pg_regress` gives them. The
 them (HANDOFF.md, "Regression suite"): edit only the prose by hand. `REPORT.md` and
 `results.tsv` next to this file are that run's report.
 
+Latest full run (2026-12-20, the verification train's run for `95bd7f3bd5`, release build,
+private reference `bt-rref`): 51,149/51,150 units match; only `partition_prune` 410 differs, and
+`join` 368 now matches. The generated blocks below are from the 2026-11-01 run until the next
+full run here rewrites them (HANDOFF.md, "Where things stand").
+
 Release performance verification (2026-11-02, tested source `5b32046d`): the
 histogram-borrowing change passes build, all crate tests (430 passed, 18 ignored,
 zero failed), Clippy, and PostgreSQL units. The full release run matches
