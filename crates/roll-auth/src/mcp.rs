@@ -42,6 +42,31 @@ pub struct McpCall {
     /// The tool sends data where people or systems outside the grant read it (MCP's
     /// `openWorldHint` on a tool that isn't read-only): the flow guard weighs it (roll-access's `flow`).
     pub egress: bool,
+    /// The call's arguments as the agent sent them, as a digest ([`args_digest`]), when `args`
+    /// holds them redacted: a flow guard's ask is bound to the call (its tool and this), so only
+    /// the very call a person approved spends their yes. None: `args` are the call's as sent.
+    pub sent: Option<Arc<str>>,
+}
+
+impl McpCall {
+    /// What a flow guard's ask binds of the call besides its request: the tool, and a digest of
+    /// the arguments it was called with ([`McpCall::sent`], or `args`).
+    pub fn binding(&self) -> String {
+        let sent = self.sent.clone().unwrap_or_else(|| args_digest(&self.args));
+        format!("{} {sent}", self.tool)
+    }
+}
+
+/// A call's arguments as a SHA-256 in hex, its `approval` left out (a retry carries one; it's the
+/// same call), keys sorted as serde_json keeps them.
+pub fn args_digest(args: &Value) -> Arc<str> {
+    use roll_crypto::sha2::Digest;
+    let mut args = args.clone();
+    if let Some(o) = args.as_object_mut() {
+        o.remove("approval");
+    }
+    let h = roll_crypto::sha2::Sha256::digest(serde_json::to_string(&args).unwrap_or_default().as_bytes());
+    h.iter().map(|b| format!("{b:02x}")).collect::<String>().into()
 }
 
 /// Whether a request came through roll's MCP server: roll-mcp's [`McpCall`] (in process, on the
