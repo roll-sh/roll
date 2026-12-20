@@ -208,7 +208,7 @@ impl FargateSandboxes {
         let containers = vec![container_override(FETCH, Fargate::fetch_command(&url, "/roll/tree", Some(SANDBOX_UID)))];
         let launched = self
             .fargate
-            .launch(Launch { name: &name, group: GROUP, task_def: &self.template, spot: false, cpu, memory, disk_gib: disk, containers })
+            .launch(Launch { name: &name, group: GROUP, task_def: &self.template, spot: false, cpu, memory, disk_gib: disk, containers, closed: None })
             .await;
         let arn = match launched {
             Ok(arn) => arn,
