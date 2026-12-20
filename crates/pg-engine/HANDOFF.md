@@ -13903,6 +13903,18 @@ the merge 0.08, the duplicate check 0.08.
 tuple (0.07 G); `Runs::write_fresh`'s index entries (a load's sink: COPY into an indexed table, 1M
 entries an index) could take the same append: its entries come as (key, [table, tail]) too.
 
+## Plain text COPY of dates, decimals and character fields (agent 367, cand/a367-2, 2026-12-20)
+
+Stored COPY lines now encode valid four-digit ISO dates, short decimals already at
+their target scale, fitting varchar and padded char directly. Other values use the
+same input functions, including year zero, rounding, overflow and space truncation.
+The test compares escaped lines, CTIDs and full errors with PostgreSQL 18.6 SQLSTATEs.
+BENCH has both orders. At SF 0.05 the full load fell from 21.47 to 17.23 G user
+instructions. All eight tables and all 23 relation counts matched 18.6. Peak RSS
+through COPY averaged 134 MiB on both. The full-load peaks still vary during index
+builds. Next reduce temporary row-key copies and reuse the merge order there.
+OLTP and analytic generated rows and pgbench init remain separate work.
+
 ## Modelled integer and date index builds (agent 367, cand/a367, 2026-12-20)
 
 Bulk 100k was below the parallel threshold. On modelled row-id heaps from 128 pages,

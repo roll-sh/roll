@@ -3424,6 +3424,25 @@ cores on the lane (`lane.sh`), 2.5-3.9 on the server CPUs: instruction counts on
 `cand/a362-4` reads CREATE UNIQUE INDEX 2.527 -> 1.652 G (-34.6%) and CREATE INDEX 2.868 -> 2.245
 G (-21.7%).
 
+## Direct encoding for plain text COPY (cand/a367-2, 2026-12-20)
+
+| TPC-H SF 0.05, plain dist, format 4, lane A | Baseline | Candidate | Candidate | Baseline | Mean change |
+|---|---:|---:|---:|---:|---:|
+| Schema and COPY, approximate G user instructions | 10.772 | 6.528 | 6.528 | 10.772 | -39.4% |
+| Full load, G user instructions | 21.465 | 17.232 | 17.224 | 21.470 | -19.7% |
+| Full load, G user cycles | 11.232 | 9.264 | 8.993 | 10.612 | -16.4% |
+| Peak RSS through COPY, MiB | 136.4 | 133.4 | 134.3 | 131.9 | |
+| Peak RSS through load, MiB | 238.7 | 225.6 | 239.0 | 216.4 | |
+| Peak anonymous memory and shmem, MiB | 200.4 | 189.6 | 199.4 | 180.5 | |
+
+| Conditions | Reading |
+|---|---|
+| Versions | 69cb241121 and 843c6ddc7a before replay onto d776d967d3. Fresh servers, 2 GiB cache, synchronous commit, default maintenance settings. |
+| Gate | 1.56 and 1.33 foreign cores. Server cgroup instructions decide both pairs. Cycles only indicative. No timing or PGO claim. |
+| Windows | perf stat every 20 ms, split at the last COPY report. RSS and cgroup samples every 10 ms. Every full-load peak fell during index builds, 0.49–0.65 s after COPY. Peak differences changed sign. |
+| PostgreSQL 18.6 | Same SF and generator. COPY TO output of all eight tables matched byte for byte by digest. All 23 table and index relpages and reltuples matched in every arm. Reference lane 1.28 foreign cores. |
+| Remaining gap | Earlier PostgreSQL 18.6 profile at period 4000003 and 6.42 foreign cores sampled ~6.46 G for schema and COPY, ~4.20 G for indexes and ~15.08 G total. Candidate index windows still ~6.46–6.58 G. |
+
 ## Modelled integer and date index builds (cand/a367, 2026-12-20)
 
 | Plain dist, format 4, lane A, G server user instructions | 9c550d698d | candidate | candidate | 9c550d698d | mean change |
