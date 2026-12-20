@@ -318,17 +318,20 @@ enum Read {
 /// so far go into the form's Sorts, made again from their groups', and the rest as they come:
 /// the form's own order decides which row of a group is kept. Under EXPLAIN ANALYZE
 /// (`sorts.counted`) every row goes into the Sorts from the start.
-/// What the phase holds is bounded by hash_mem, as nodeAgg's table is, in PostgreSQL's bytes
-/// (it doesn't spill: past the limit the rows so far go into the Sorts, which do, and the
-/// rest follow): each group's first row as a hashed SetOp's entry counts it (`group_bytes`,
-/// added once, when the group is made) and the rows' numbers (`Numbers`: a byte a row while
-/// the groups are few, which is where the phase pays). Agent 361's design and review. A UNION
-/// of numerics of 60 values held four bytes for every row it read, whatever work_mem said.
+/// What the phase holds is bounded by hash_mem, as nodeAgg's table is, in PostgreSQL's bytes:
+/// each group's first row as a hashed SetOp's entry counts it (`group_bytes`, added once,
+/// when the group is made) and the rows' numbers (`Numbers`: a byte a row while the groups
+/// are few, which is where the phase pays). When the two pass the limit the numbers are
+/// written to a temporary file (`Numbers::spill`: appended in order, read back in order, and
+/// only if the phase is left), so the groups' rows are all that is held; when those alone
+/// pass it the phase is left (the table doesn't spill: the rows so far go into the Sorts,
+/// which do, and the rest follow). Agent 361's design and review. A UNION of numerics of 60
+/// values held four bytes for every row it read, whatever work_mem said.
 fn read(arms: &[Arc<Plan>], norms: &[Option<KeyNorm>], mut sorts: Sorts, ctx: &ExecCtx) -> Result<Read> {
     let plain = norms.iter().all(Option::is_none);
     let limit = super::pghash::hash_mem(ctx) as usize;
-    // (The groups' rows' bytes.)
-    let mut held = 0usize;
+    // (The groups' rows' bytes, and whether they alone have passed the limit.)
+    let (mut held, mut over) = (0usize, false);
     let mut groups: super::fasthash::HashMap<Vec<Value>, u32> = Default::default();
     let mut firsts: Vec<Row> = Vec::new();
     let mut numbers = Numbers::new(arms.len());
@@ -343,15 +346,19 @@ fn read(arms: &[Arc<Plan>], norms: &[Option<KeyNorm>], mut sorts: Sorts, ctx: &E
                     if tick {
                         ctx.check()?;
                     }
-                    // (Mostly distinct, by more than a prefix: `FIRST_LOOK`.)
-                    let distinct = tick && seen >= FIRST_LOOK && groups.len() * 2 > seen;
-                    let fits = held + numbers.bytes() < limit;
-                    if !fits {
+                    // (Every 4,096 rows: are they mostly distinct, `mostly_distinct`; and the
+                    // numbers' share of hash_mem, written out when the groups and they pass
+                    // it. The common row, one of a group already there, does none of this.)
+                    let distinct = tick && mostly_distinct(groups.len(), seen);
+                    if tick && !over && held + numbers.bytes() >= limit {
+                        numbers.spill(ctx)?;
+                    }
+                    if over {
                         super::nodes::UNIONS_PAST_HASH_MEM.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                     } else if distinct {
                         LEFT_AS_DISTINCT.with(|n| n.set(n.get() + 1));
                     }
-                    if !distinct && fits {
+                    if !distinct && !over {
                         // (A row is its own key where equality needs no norm: nothing is copied
                         // for a row of a group already there.)
                         let key = if plain { std::borrow::Cow::Borrowed(&r[..]) } else { std::borrow::Cow::Owned(group_key(&r, norms)) };
@@ -363,7 +370,9 @@ fn read(arms: &[Arc<Plan>], norms: &[Option<KeyNorm>], mut sorts: Sorts, ctx: &E
                             Some(_) => {}
                             None => {
                                 let g = firsts.len() as u32;
+                                // (The groups' rows alone past hash_mem: the next row leaves.)
                                 held += group_bytes(&r, &sorts.order.types, ctx);
+                                over = held >= limit;
                                 groups.insert(key.into_owned(), g);
                                 firsts.push(r);
                                 numbers.push(arm, g);
@@ -374,9 +383,7 @@ fn read(arms: &[Arc<Plan>], norms: &[Option<KeyNorm>], mut sorts: Sorts, ctx: &E
                     numbered = false;
                     groups = Default::default();
                     for before in 0..=arm {
-                        for g in numbers.take(before) {
-                            sorts.put(before, firsts[g as usize].clone(), ctx)?;
-                        }
+                        numbers.replay(before, &mut |g| sorts.put(before, firsts[g as usize].clone(), ctx))?;
                     }
                     firsts = Vec::new();
                 }
@@ -388,12 +395,18 @@ fn read(arms: &[Arc<Plan>], norms: &[Option<KeyNorm>], mut sorts: Sorts, ctx: &E
     Ok(if numbered { Read::Groups(firsts) } else { Read::Sorted(sorts.finish(ctx)?) })
 }
 
-/// The rows `read` has seen before it first asks whether they are mostly distinct. A few
-/// thousand values all come once before any comes twice: looked at after 4,096 rows, a UNION
-/// of 2,000,000 numerics of 3,000 values left its hash phase at once and sorted them all,
-/// 19.7 G instructions where one of 60 values took 6.4. Rows that really are distinct are
-/// hashed for nothing this far and no further.
-const FIRST_LOOK: usize = 1 << 16;
+/// Whether the `seen` rows of a UNION's hash phase, in `groups` groups, are mostly distinct
+/// (`read`: sorting them all then costs no more than the table), asked every 4,096 rows: more
+/// than half of them, once 65,536 were seen; before that seven in eight. A few thousand
+/// values all come once before any comes twice: by half at row 4,096, a UNION of 2,000,000
+/// numerics of 3,000 values left its hash phase at once and sorted them all, 19.7 G
+/// instructions where one of 60 values took 6.4. Rows that are all distinct still leave at
+/// row 4,096 (asked first at row 65,536, a million distinct numerics cost 1.4% to 1.8% more:
+/// 1,800 instructions a row of the phase).
+fn mostly_distinct(groups: usize, seen: usize) -> bool {
+    const HALF_FROM: usize = 1 << 16;
+    if seen >= HALF_FROM { groups * 2 > seen } else { groups * 8 > seen * 7 }
+}
 
 thread_local! {
     /// UNIONs on this thread whose hash phase was left because their rows were mostly distinct
@@ -419,63 +432,113 @@ fn group_bytes(r: &Row, types: &[DataType], ctx: &ExecCtx) -> usize {
 
 /// The group numbers of the rows a UNION's hash phase read (`read`), an arm's in the order its
 /// rows came: as wide as the groups need, a byte while there are at most 256 of them, two up
-/// to 65,536, four past that (every arm's widened when a number no longer fits).
+/// to 65,536, four past that. Kept in chunks of one width; `spill` writes those in memory to
+/// a temporary file, and `replay` gives an arm's back, from the file and from memory.
 struct Numbers {
     width: usize,
-    arms: Vec<Vec<u8>>,
-    /// The bytes held, all arms'.
-    total: usize,
+    /// The highest number `width` holds.
+    max: u32,
+    /// Per arm: the numbers being added, of `width`.
+    open: Vec<Vec<u8>>,
+    /// Per arm: the chunks before them, in order.
+    closed: Vec<Vec<Chunk>>,
+    file: Option<super::spill::TempFile>,
 }
+
+/// Numbers of one width: in memory, or the range of `Numbers::file` they were written to.
+struct Chunk {
+    width: usize,
+    bytes: Vec<u8>,
+    at: Option<(u64, u64)>,
+}
+
+/// UNIONs whose rows' numbers were written to a temporary file (`Numbers::spill`; tests).
+pub static NUMBERS_SPILLED: crate::counter::Counter = crate::counter::Counter::new();
 
 impl Numbers {
     fn new(arms: usize) -> Numbers {
-        Numbers { width: 1, arms: vec![Vec::new(); arms], total: 0 }
+        Numbers { width: 1, max: 0xff, open: vec![Vec::new(); arms], closed: (0..arms).map(|_| Vec::new()).collect(), file: None }
     }
 
-    /// The bytes held.
+    /// The bytes held in memory.
     fn bytes(&self) -> usize {
-        self.total
+        self.open.iter().map(Vec::len).sum::<usize>() + self.closed.iter().flatten().map(|c| c.bytes.len()).sum::<usize>()
     }
 
     #[inline]
     fn push(&mut self, arm: usize, g: u32) {
-        if self.width < 4 && g >> (8 * self.width) != 0 {
-            self.widen(if g >> 16 != 0 { 4 } else { 2 });
+        if g > self.max {
+            self.widen(if g > 0xffff { 4 } else { 2 });
         }
-        let a = &mut self.arms[arm];
+        let a = &mut self.open[arm];
         // (A store of a width known where it is made, not a copy of a length that isn't.)
         match self.width {
             1 => a.push(g as u8),
             2 => a.extend_from_slice(&(g as u16).to_le_bytes()),
             _ => a.extend_from_slice(&g.to_le_bytes()),
         }
-        self.total += self.width;
+    }
+
+    /// The numbers being added become chunks of their width.
+    fn close(&mut self) {
+        for (open, closed) in self.open.iter_mut().zip(&mut self.closed) {
+            if !open.is_empty() {
+                closed.push(Chunk { width: self.width, bytes: std::mem::take(open), at: None });
+            }
+        }
     }
 
     #[cold]
     fn widen(&mut self, width: usize) {
-        for a in &mut self.arms {
-            let mut wide = Vec::with_capacity(a.len() / self.width * width);
-            for n in a.chunks_exact(self.width) {
-                let mut g = [0u8; 4];
-                g[..self.width].copy_from_slice(n);
-                wide.extend_from_slice(&g[..width]);
-            }
-            *a = wide;
-        }
-        self.width = width;
-        self.total = self.arms.iter().map(Vec::len).sum();
+        self.close();
+        (self.width, self.max) = (width, if width == 2 { 0xffff } else { u32::MAX });
     }
 
-    /// An arm's numbers, in order; none are left for it.
-    fn take(&mut self, arm: usize) -> impl Iterator<Item = u32> + use<> {
-        let (width, bytes) = (self.width, std::mem::take(&mut self.arms[arm]));
-        self.total -= bytes.len();
-        (0..bytes.len() / width).map(move |i| {
-            let mut g = [0u8; 4];
-            g[..width].copy_from_slice(&bytes[i * width..(i + 1) * width]);
-            u32::from_le_bytes(g)
-        })
+    /// The numbers in memory written to the temporary file, each chunk where it lies.
+    #[cold]
+    fn spill(&mut self, ctx: &ExecCtx) -> Result<()> {
+        self.close();
+        if self.file.is_none() {
+            // (A file of the engine's own: it stands for none of PostgreSQL's.)
+            self.file = Some(super::spill::TempFile::create_raw(ctx)?);
+            NUMBERS_SPILLED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        }
+        let file = self.file.as_mut().expect("made above");
+        for c in self.closed.iter_mut().flatten().filter(|c| c.at.is_none()) {
+            c.at = Some(file.append(&c.bytes)?);
+            c.bytes = Vec::new();
+        }
+        Ok(())
+    }
+
+    /// An arm's numbers given to `f` in the order they came; none are left for it.
+    fn replay(&mut self, arm: usize, f: &mut dyn FnMut(u32) -> Result<()>) -> Result<()> {
+        fn each(width: usize, bytes: &[u8], f: &mut dyn FnMut(u32) -> Result<()>) -> Result<()> {
+            for n in bytes.chunks_exact(width) {
+                let mut g = [0u8; 4];
+                g[..width].copy_from_slice(n);
+                f(u32::from_le_bytes(g))?;
+            }
+            Ok(())
+        }
+        self.close();
+        for c in std::mem::take(&mut self.closed[arm]) {
+            match c.at {
+                None => each(c.width, &c.bytes, f)?,
+                Some((start, end)) => {
+                    let mut rd = self.file.as_mut().expect("a chunk written to it").reader(start, end)?;
+                    let mut left = (end - start) as usize;
+                    while left > 0 {
+                        // (A whole number of them at a time: 65,536 is a multiple of every width.)
+                        let n = left.min(1 << 16);
+                        let bytes = rd.read_bytes(n)?.ok_or_else(|| crate::error::internal("a UNION's numbers end before their chunk"))?;
+                        each(c.width, bytes, f)?;
+                        left -= n;
+                    }
+                }
+            }
+        }
+        Ok(())
     }
 }
 
@@ -672,11 +735,27 @@ mod tests {
                 _ => assert_eq!(n.width, 4),
             }
         }
-        assert_eq!(n.bytes(), 200_000 * 4);
+        // (255 numbers of one byte in the first arm, then two bytes to 65,535, then four.)
+        assert!(n.bytes() > 200_000 * 2 && n.bytes() < 200_000 * 4, "{}", n.bytes());
         for (arm, w) in want.iter().enumerate() {
-            assert_eq!(&n.take(arm).collect::<Vec<_>>(), w, "arm {arm}");
+            let mut got = Vec::new();
+            n.replay(arm, &mut |g| {
+                got.push(g);
+                Ok(())
+            })
+            .unwrap();
+            assert_eq!(&got, w, "arm {arm}");
         }
         assert_eq!(n.bytes(), 0);
+    }
+
+    #[test]
+    fn the_rows_are_mostly_distinct() {
+        use super::mostly_distinct;
+        // (All distinct at the first look; 3,000 values not; half only from 65,536 rows.)
+        assert!(mostly_distinct(4096, 4096));
+        assert!(!mostly_distinct(3000, 4096) && !mostly_distinct(3584, 4096) && mostly_distinct(3585, 4096));
+        assert!(!mostly_distinct(40_000, 61_440) && mostly_distinct(40_000, 65_536) && !mostly_distinct(32_768, 65_536));
     }
 
     #[test]

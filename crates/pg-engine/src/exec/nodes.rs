@@ -5272,6 +5272,12 @@ pub fn unions_left_as_distinct_here() -> u64 {
     super::setop_sorted::left_as_distinct_here()
 }
 
+/// `setop_sorted::NUMBERS_SPILLED` (tests).
+#[doc(hidden)]
+pub fn union_numbers_spilled() -> u64 {
+    super::setop_sorted::NUMBERS_SPILLED.load(std::sync::atomic::Ordering::Relaxed)
+}
+
 /// Sorts that held their input's rows as they are stored (`SortNode::sort_stored`; tests).
 pub static STORED_SORTS: crate::counter::Counter = crate::counter::Counter::new();
 

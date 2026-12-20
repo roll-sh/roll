@@ -999,15 +999,17 @@ fn grouping_sets() {
 /// (`exec::collect`), which is what held 300 MB for a million-row INTERSECT.
 /// A sorted UNION's hash phase holds no more than hash_mem (`setop_sorted::read`), in
 /// PostgreSQL's bytes: each group's first row as a hashed SetOp's entry, and a number a row, a
-/// byte while the groups are few. Past it the rows read so far go into the form's Sorts and
-/// the rest follow. Numerics of few values at one scale each, and wide bpchars (no two rows
-/// of a group differ, so any work_mem gives the same rows): within hash_mem at a large
-/// work_mem, past it at a small one, by the rows' numbers (one byte each, two with 320
-/// groups) or by the groups' own bytes (3,000 strings of 600 bytes). And the phase is left
-/// for rows that are mostly distinct only once 65,536 of them were seen (`FIRST_LOOK`).
+/// byte while the groups are few. Past it the numbers go to a temporary file and the phase
+/// goes on; when the groups' rows alone pass it, the rows read so far go into the form's
+/// Sorts (the numbers read back) and the rest follow. Numerics of few values at one scale
+/// each and wide bpchars (no two rows of a group differ, so any work_mem gives the same rows):
+/// the numbers written out (one byte each, two with 320 groups), the phase left for the
+/// groups' own bytes (3,500 strings of 600 bytes), and both, the numbers read back from the
+/// file. And the phase is left for rows that are mostly distinct at the first look only when
+/// seven in eight are (`mostly_distinct`).
 #[test]
 fn a_sorted_unions_hash_phase_stays_within_hash_mem() {
-    use pg_engine::exec::nodes::UNIONS_PAST_HASH_MEM;
+    use pg_engine::exec::nodes::{UNIONS_PAST_HASH_MEM, union_numbers_spilled as spilled};
     use std::sync::atomic::Ordering::Relaxed;
     let dir = tempfile::tempdir().unwrap();
     let eng = open(dir.path());
@@ -1023,22 +1025,36 @@ fn a_sorted_unions_hash_phase_stays_within_hash_mem() {
     ] {
         q(&mut s, sql).unwrap();
     }
-    // (the column, its groups, the small work_mem: a hash_mem of 128 kB under 300,000 numbers
-    // of one byte or two; of 1 MB over them, 600 kB, and under 3,500 groups of 600 bytes.)
-    for (col, groups, small) in [("n", 75, "64kB"), ("m", 320, "64kB"), ("w", 3500, "512kB")] {
-        let union = format!("SELECT {col} FROM sh_a UNION SELECT {col} FROM sh_b ORDER BY 1");
+    // (the UNION's first arm's column, its groups, the small work_mem, whether the numbers
+    // are written out there and whether the phase is left for the groups' bytes. A hash_mem
+    // of 128 kB is under 300,000 numbers of one byte or two; one of 1 MB is over them and
+    // under 3,500 groups of 600 bytes; 60 wide values in the first arm's 150,000 rows fill
+    // it with numbers before the second arm's 2,500 fill it with groups.)
+    for (a, col, groups, small, writes, leaves) in [
+        ("n", "n", 75, "64kB", true, false),
+        ("m", "m", 320, "64kB", true, false),
+        ("w", "w", 3500, "512kB", false, true),
+        ("md5((id % 60)::text)::char(600)", "w", 2560, "64kB", true, true),
+    ] {
+        let union = format!("SELECT {a} FROM sh_a UNION SELECT {col} FROM sh_b ORDER BY 1");
         q(&mut s, "SET work_mem = '64MB'").unwrap();
         let wide = q(&mut s, &union).unwrap();
         assert_eq!(wide.len(), groups, "{union}");
         q(&mut s, &format!("SET work_mem = '{small}'")).unwrap();
-        let before = UNIONS_PAST_HASH_MEM.load(Relaxed);
+        let (written, left) = (spilled(), UNIONS_PAST_HASH_MEM.load(Relaxed));
         let got = q(&mut s, &union).unwrap();
-        // (The count is the process's: it only rises, so only a rise is checked.)
-        assert!(UNIONS_PAST_HASH_MEM.load(Relaxed) > before, "{union} at {small}: its hash phase past hash_mem");
+        // (The counts are the process's: they only rise, so only a rise is checked.)
+        if writes {
+            assert!(spilled() > written, "{union} at {small}: its numbers written out");
+        }
+        if leaves {
+            assert!(UNIONS_PAST_HASH_MEM.load(Relaxed) > left, "{union} at {small}: its groups past hash_mem");
+        }
         assert_eq!(format!("{got:?}"), format!("{wide:?}"), "{union} at {small}");
+        assert_eq!(temp_files(dir.path()), 0, "{union} at {small}: no temporary file left");
     }
-    // (Mostly distinct is asked from the 65,536th row on: 3,000 values, each once before any
-    // comes twice, are not; 150,000 distinct numerics are. This thread's own count.)
+    // (Mostly distinct, at the first look: 3,000 values, each once before any comes twice,
+    // are not; 150,000 distinct numerics are. This thread's own count.)
     q(&mut s, "SET work_mem = '64MB'").unwrap();
     let left = pg_engine::exec::nodes::unions_left_as_distinct_here;
     let before = left();
