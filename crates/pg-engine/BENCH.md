@@ -34780,3 +34780,19 @@ after agree to 0.04%.
 | ADD COLUMN d int DEFAULT (random() * 100)::int | 23.544 / 23.547 G | 19.966 / 19.966 G | 0.848 |
 | CLUSTER m USING m_a | 61.476 / 61.476 G | 61.469 / 61.477 G | 1.000 |
 | VACUUM FULL m | 15.222 / 15.222 G | 15.222 / 15.222 G | 1.000 |
+
+## A table rewrite's measure taken from the rows it wrote (2026-12-20, agent 351)
+
+b61 = origin `af6b1d2560`, n121 = this on it (`628309b085`). `bench/maint3.sh` as for cand/a351-68 (one data dir made by b61,
+copied afresh per arm and cell), B/N/N/B. Window: the full suite yielded at 03:01:11 UTC and began its next head at 03:07:51,
+after the last arm (03:06:42); a batch train began at 03:04:04, beside the last two and a half arms. The counts are the server
+cgroup's user instructions: the b61 arms before and after it agree to 0.03%.
+
+| cell | b61 | n121 | n121 / b61 |
+|---|---:|---:|---:|
+| ALTER COLUMN c TYPE numeric | 26.828 / 26.821 G | 23.527 / 23.527 G | 0.877 |
+| ADD COLUMN d int DEFAULT (random() * 100)::int | 19.948 / 19.944 G | 16.949 / 16.952 G | 0.850 |
+| CLUSTER m USING m_a | 57.921 / 57.916 G | 57.911 / 57.913 G | 1.000 |
+| VACUUM FULL m | 15.202 / 15.202 G | 15.198 / 15.202 G | 1.000 |
+
+Since cand/a351-68 (53.23 / 46.40 G): ALTER COLUMN TYPE 23.53 G (18.6: 11.6), ADD COLUMN volatile 16.95 G (18.6: 8.3).
