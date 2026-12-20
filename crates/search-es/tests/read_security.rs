@@ -3704,7 +3704,7 @@ async fn a_loopback_remote_reads_exactly_as_the_local_request() {
         ("PUT", "/other", mapping),
         ("PUT", "/other/_doc/1?refresh=true", r#"{"tenant":"a","tag":"o1","n":1}"#),
         ("POST", "/_aliases", r#"{"actions":[{"add":{"index":"items","alias":"al-a","filter":{"term":{"tenant":"a"}}}}]}"#),
-        ("PUT", "/_cluster/settings", r#"{"persistent":{"cluster.remote.loop.seeds":["127.0.0.1:9300"],"cluster.remote.far.seeds":["far"]}}"#),
+        ("PUT", "/_cluster/settings", r#"{"persistent":{"cluster.remote.loop.seeds":["127.0.0.1:9300"],"cluster.remote.far.seeds":["far"],"cluster.remote.dead.seeds":["10.255.255.1:9300"]}}"#),
         ("PUT", "/_security/role/two", r#"{"indices":[{"names":["items","items2"],"privileges":["read"]}]}"#),
         ("PUT", "/_security/role/rem", r#"{"remote_indices":[{"clusters":["loop"],"names":["items"],"privileges":["read"]}]}"#),
         ("PUT", "/_security/role/runner", r#"{"run_as":["dls"]}"#),
@@ -3887,6 +3887,13 @@ async fn a_loopback_remote_reads_exactly_as_the_local_request() {
             let (s, text) = send(&c, "POST", &format!("/{index}/_count"), r#"{"query":{"match_all":{}}}"#, &who).await;
             assert!(s == 200 && text.contains(&format!(r#""count":{n},"#)), "a count over a loopback and a link that is skipped, {reader}, {index}: {s} {text}");
         }
+    }
+
+    // A remote that is neither a link nor this node (nothing roll can reach) is no index of
+    // anyone's: `_terms_enum` and a tile naming one are refused by its name, as before.
+    for (m, path, body) in [("POST", "_terms_enum", r#"{"field":"tag"}"#), ("GET", "_mvt/loc/0/0/0", "")] {
+        let (s, text) = send(&c, m, &format!("/dead:items/{path}"), body, &Sender::Auth(Some(basic("full")))).await;
+        assert!(s == 403 && text.contains("dead:items"), "{path} over a remote that is no link, a reader: {s} {text}");
     }
 
     // `_terms_enum` over a link alone, by a reader with no privilege on that remote: the
