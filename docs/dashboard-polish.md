@@ -3232,7 +3232,7 @@ The twenty-second review (of #2723-#2724, and a pass over repo browsing) found, 
   page). Folded under its count, open at once for two or three; past 250, it says it shows the
   newest only. From the compare the page already reads: no new request.
 
-## Saved replies (#TAG)
+## Saved replies (#3090)
 
 - A person's own canned comments (GitHub's saved replies; `saved_replies.rs`,
   `/v1/code/me/saved-replies`, in their own session only): a conversation's comment box has a
