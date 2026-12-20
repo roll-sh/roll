@@ -3225,6 +3225,13 @@ The twenty-second review (of #2723-#2724, and a pass over repo browsing) found, 
   the repo at once). The inbox has an Invitations strip above everything else: who invited you
   to which repo at which level, Accept (then a link to the repo) or Decline.
 
+## A pull request's commits one by one (#3088)
+
+- Above its files, a pull request lists its commits (GitHub's Commits tab), oldest first: each
+  one's subject, author, age and id, a link to the commit with its own diff (the changeset
+  page). Folded under its count, open at once for two or three; past 250, it says it shows the
+  newest only. From the compare the page already reads: no new request.
+
 ## Next
 
 Ranked by what a person notices first. The top item is in progress.
@@ -3236,7 +3243,7 @@ Ranked by what a person notices first. The top item is in progress.
      AGENTS.md's colour exceptions: the user's call first).
    - Repo collaborators: an inbox row and mail for an invitation; a collaborator's own bots; an
      open event stream ends when its reader is taken off.
-   - Resolve conflicts in the browser; a pull request's commits one by one; saved replies.
+   - Resolve conflicts in the browser; saved replies.
 2. **What people miss in repo browsing** (the twenty-second review's pass against GitHub and
    GitLab), most often hit first:
    - Search shows at most 500 matches.

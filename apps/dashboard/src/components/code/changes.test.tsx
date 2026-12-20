@@ -224,6 +224,20 @@ describe("CodeChange: landing and the merge queue", () => {
     await waitFor(() => expect(api.updateChange).toHaveBeenLastCalledWith("chg_1", { assignee: null }));
   });
 
+  it("lists its commits one by one, each a link to its own diff", async () => {
+    const cs = (id: string, message: string, time: number) => ({ id, git_commit: null, generation: 1, parents: [], author: { name: "ana", email: "a@x", time }, message, files_changed: 1 });
+    api.compare.mockResolvedValue({
+      base: "cs_base000000", head: "cs_head000000", merge_base: "cs_base000000", merge_base_missing: null, behind: 0,
+      changesets: [cs("cs_two", "second step\n\nmore", 2), cs("cs_one", "first step", 1)], changesets_truncated: false, files: [fileDiff()], files_total: 1, files_truncated: false,
+    });
+    await openChange();
+    const commits = screen.getByRole("button", { name: /2 commits/ });
+    expect(commits).toHaveAttribute("aria-expanded", "true");
+    const links = within(screen.getByRole("region", { name: "Commits" })).getAllByRole("link");
+    expect(links.map((l) => l.getAttribute("href"))).toEqual(["/acme/web/changeset/cs_one", "/acme/web/changeset/cs_two"]);
+    expect(links[1]).toHaveTextContent("second step");
+  });
+
   it("squash and land: the toggle says so and the land request carries it", async () => {
     api.repo.mockResolvedValue(repo({ land_policy: "post_merge" }));
     api.landChange.mockResolvedValue({ status: "landed", changeset: "cs_landed0000", git_commit: null, ref: "main", generation: 4 });
