@@ -182,6 +182,7 @@ impl Access {
             wait_ms: WAIT_MS,
             also: None,
             flow: None,
+            flow_pass: None,
             asked_because: crate::decided::AskedBecause::only(crate::decided::AskKind::ClientChanged),
             unusual: None,
         })?;

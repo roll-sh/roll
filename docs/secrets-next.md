@@ -4,6 +4,26 @@ The ranked work list and the log of roll secrets' review rounds. It's internal: 
 
 ## Next
 
+**State, 2026-12-20 10:20 CET.** The ninety-fourth review is done (#3062, with EST and approvals traced end to end; no High), and every finding from it is fixed on main. Lasting access can now expire. Since #3065:
+- #3075: lasting access that expires and is renewed.
+  - A protected environment that asks for approved reveals can set `lasting_days`. Every lasting approval there then ends, checked through one helper (`lasting::lapsed`) that every kind's check calls.
+  - The row's person renews it under a new approval (`POST …/lasting-access/{registration}/{id}/renew`, `roll secrets envs renew-lasting`). Approvers and the person are mailed a week before the end.
+  - Each lasting-access row shows its last use (from existing records, or `lasting_uses`, written at most hourly), and `unused` after `unused_after_days`.
+- #3083 (SECURITY), the 94th's fixes:
+  - Medium:
+    - EST bindings can be proxy-only. That's set by the binding's first proxied use, or by an admin, and refuses direct requests. Every new-key reenroll through a proxy needs a v2 proof.
+    - Address proxies are single hosts, and a new key through one also needs the password.
+  - Low: withdraw checks that the approval is live and mails the requester; spending an approval must update its row; every approval is checked against its approver's standing at use (`stand.rs`); the dashboard shows which request holds an approval.
+  - `-3` is narrowed. Rows it wrongly recorded on roll.sh can't be picked out exactly; the comment on `-3` says how to find candidates to read.
+
+Ranked next:
+1. Multi-region phase 3 (the deny ledger, which also closes revocations in a read region) and a second region on roll.sh: **waiting on the operator's answers to multi-region.md §7.**
+2. The ninety-fifth review (cold, read only): #3075 and #3083, with lasting access end to end (every kind's end, renewals, uses) and `stand.rs`.
+3. In progress: SCEP for Intune and Jamf fleets, on EST's CAs, bindings and proxies (L); CMP after it.
+4. A dashboard control for `lasting_days` and `unused_after_days` (S).
+5. Bound `roll://` references on the lasting-access list: the products that bind them report their bindings' makers (M).
+6. Serving reads through a home outage (L, after phase 3).
+
 **State, 2026-12-20 02:00 CET.** The ninety-third review is done (#3050 and #3055), and every finding from it is fixed on main. Since #3057:
 - #3060: main's red roll-access test. #3050's session-shaped rule refused the test's fake cookie; the test now makes a session-shaped one. Lesson: a change to roll-auth's gate runs `cargo test -p roll-access --test access`, which main's CI doesn't.
 - #3062 (SECURITY), the 93rd's fixes:

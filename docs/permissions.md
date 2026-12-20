@@ -1773,8 +1773,10 @@ type Approval = {
   one of the policy's `flow_guard_acts` (`delete` by default), from a token that read outside text
   in the last hour. Its approval
   has `flow` (why), its summary starts "flow guard:", and the audit row's decision is
-  `ask (flow guard)`. Approving lets that destination through for the hour; it can't be
-  remembered as a rule (the rules allow it already).
+  `ask (flow guard)`. Its approval is bound to the call (the tool and its arguments, not only the
+  request), so another tool or other arguments can't spend it. Approving lets that same call (tool,
+  arguments and resource) through for the hour, and nothing else; it can't be remembered as a rule
+  (the rules allow it already).
 - With the policy's `unusual: "ask"`, a request that's unusual for its token asks too ("Unusual
   behaviour"): its approval has `unusual` (why), its summary starts "unusual:", and the audit row's
   decision is `ask (unusual)`. Approving lets the same through for the rest of the day; it can't be
