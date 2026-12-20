@@ -34321,6 +34321,41 @@ and indexing's 615 took 9.1 s (verify build, `\timing`).
   alone). Other deep-copied catalog fields (`schemas`, `roles`, `acls`, `class_comments`) are small in regress.
 
 
+## A hash join's outer keys evaluated once a row, and its hash clauses again for each candidate (agent 360)
+
+Handed in as `cand/a360-44`. TPC-H q02's hash join hashes `(p_partkey, (SubPlan 1))` on its outer side, where the SubPlan
+is the correlated `min(ps_supplycost)` aggregate over nested loops of index scans. Under EXPLAIN ANALYZE 18.6 ran it
+1,309 times, roll 2,118.
+- **18.6's rule.** ExecHashGetHashValue evaluates an outer row's hash keys once, for its hash and its batch. A row of a
+  later batch is saved with its hash value (ExecHashJoinSaveTuple) and never evaluated again. ExecScanHashBucket then
+  evaluates the hash clauses (ExecQual of hjclauses, the outer expressions included) for each inner tuple of the bucket
+  with that hash value. That is 809 outer rows plus 500 candidates.
+- **What roll did.** The batched path evaluated the keys in `next_outer` for the batch, and the probe evaluated them
+  again; EXPLAIN ANALYZE's outer tuples (`outer_tuples`) a third time. Nothing ran per candidate, because roll matches
+  on the keys' values.
+  Measured with a NOTICE-raising function in the sub-select (golden `a360_hash_key_evals`): 18.6 calls it 80 times
+  (16 runs) in one batch and in two, plain and explained. Roll called it 40 times in one batch, 80 in two, and 120
+  under EXPLAIN ANALYZE.
+- **Now** (`exec/nodes.rs`, `HashJoinNode`):
+  - `next_outer` evaluates a row's keys once, for its hash, its batch and the outer tuples, and hands them to the probe
+    (`okeys`);
+  - a row of a later batch is saved with its keys' values after its columns, when some key isn't a column
+    (`store_keys`), and they are split off as it is read back;
+  - the probe takes them, else evaluates the keys once;
+  - for each candidate inner row of a hash join (not a merge join), the outer keys that run something (a sub-select, a
+    volatile or user function, `key_reruns`) are evaluated again, as the hash clauses are in 18.6.
+  q02's SubPlan now shows loops=1309 under EXPLAIN ANALYZE, as in 18.6.
+- Golden `a360_hash_key_evals`, from 18.6: an inner and a left join (an outer row without a match), in one batch and
+  in two, plain and under EXPLAIN ANALYZE (loops=17); the NOTICEs in 18.6's order. Mutants: m71-1 (no per-candidate
+  evaluation) and m71-2 (the probe evaluating `next_outer`'s keys again) fail it. The golden suite passes.
+- Pair (dist; base dd5f8f8669, new = it + this change; the 22, B N N B, lane c, G user instructions a run): level.
+  This is a parity change (evaluation counts and what EXPLAIN ANALYZE shows), not a speed one: unexplained, q02's
+  batched join evaluated about as many times before as now.
+  q02 1.5377 / 1.5368 -> 1.5364 / 1.5371 G, the 22 65.125 -> 65.124 G (-0.00%; none past +/-0.08%), hashes equal (foreign
+  load 5.5-7.0 cores; instruction counts).
+- Left: a merge join's keys follow its own rules (not touched). A key that is a plain column is still evaluated in the
+  probe for a later batch's rows (cheap, nothing seen).
+
 ## An index-only scan's row from its entry where it lies; its projection's columns made by the scan (agent 360)
 
 Handed in as `cand/a360-43`, the coordinator's item for agent 361's parked sorted set-op arms: a full-range ordered Index
