@@ -6196,6 +6196,35 @@ fn install_rewritten_estimate(t: &Table, mut est: EstHeap, ctx: &ExecCtx) {
     full_next(&ctx.sess.db, &mut rf, t.oid);
 }
 
+/// A CLUSTER copy past the modelling limit. The row count already decides that
+/// `loaded` would install an in-order estimate and `rewritten_given` would replace
+/// it. Build the final estimate directly, packing the live tuples for the index
+/// builds from the same lengths.
+pub fn clustered_estimate(t: &Table, rows: &[(Vec<u8>, Vec<Value>)], ctx: &ExecCtx) -> Result<Option<(Vec<Tid>, i32)>> {
+    if rows.len() <= max_versions() || t.columns.iter().any(|c| c.dropped || c.virtual_gen) {
+        return Ok(None);
+    }
+    debug_assert!(rows.is_sorted_by(|a, b| a.0 < b.0));
+    let ff = heap_fillfactor(t);
+    let mut est = EstHeap { order: EstOrder::InOrder, ..EstHeap::default() };
+    let mut tids = Vec::with_capacity(rows.len());
+    let mut packer = relsize::HeapPacker::default();
+    let pinned = HashSet::new();
+    let text = |v: &Value, ty: &DataType| crate::types::text::format_value(v, ty, ctx.fmt());
+    for (k, r) in rows {
+        ctx.check()?;
+        let raw = row_len(t, r, &text);
+        note_compression_len(t, r, Some(k), ctx, Some(raw));
+        let len = layout_len(t, r, ctx, &pinned, Some(raw)).0;
+        packer.push(relsize::heap_tuple_of_len(len));
+        est.writes += 1;
+        tids.push(est.add_in(len, ff, None, Put::Row(Some(k)))
+            .ok_or_else(|| crate::error::internal("a rewritten heap places every row"))?);
+    }
+    untrack(&ctx.sess.db, t, Some(est));
+    Ok(Some((tids, packer.pages())))
+}
+
 /// `rewritten` (no `order`: storage order) of a heap whose rows aren't stored yet, `rows` in
 /// storage order, just placed by `loaded` (CLUSTER's copy, each row then stored once): the
 /// TIDs `rewritten` would stamp the stored rows with, the model or estimate laid out as it
@@ -6404,6 +6433,13 @@ pub struct Detached {
     heap: Option<Heap>,
     btrees: Vec<(u32, Btree)>,
     toast: Option<Toast>,
+}
+
+impl Detached {
+    /// Only a modelled heap uses the old-to-new key map in `reattach`.
+    pub(crate) fn needs_rekey(&self) -> bool {
+        self.heap.is_some()
+    }
 }
 
 /// Take a table's models out (its rows are about to be stored under new keys).

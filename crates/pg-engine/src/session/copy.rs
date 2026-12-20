@@ -2058,6 +2058,41 @@ impl<'a> PlainKind<'a> {
     }
 }
 
+/// A four-digit year first fixes the field order under every DateStyle.
+/// Leave year zero, invalid dates and other spellings to date_in.
+fn iso_date(s: &[u8]) -> Option<i32> {
+    let &[y0, y1, y2, y3, b'-', m0, m1, b'-', d0, d1] = s else { return None };
+    let pair = |x: u8, y: u8| {
+        if !x.is_ascii_digit() || !y.is_ascii_digit() {
+            return None;
+        }
+        Some(10 * (x - b'0') as u32 + (y - b'0') as u32)
+    };
+    let year = 100 * pair(y0, y1)? + pair(y2, y3)?;
+    if year == 0 {
+        return None;
+    }
+    crate::types::datetime::ymd_to_date(year as i32, pair(m0, m1)?, pair(d0, d1)?)
+}
+
+/// A short decimal that needs neither rounding nor a scale change. The
+/// unsigned text length bounds the precision, even counting the point.
+fn stored_decimal(s: &str, typmod: i32) -> Option<(i64, u32)> {
+    let b = s.as_bytes();
+    let (digits, neg) = match b.strip_prefix(b"-") {
+        Some(rest) => (rest, true),
+        None => (b, false),
+    };
+    let (v, scale) = crate::types::numeric::plain_decimal(digits, neg)?;
+    if typmod >= 4 {
+        let (p, target) = crate::types::numeric_typmod_parts(typmod);
+        if scale as i32 != target || digits.len() > p as usize {
+            return None;
+        }
+    }
+    Some((v, scale))
+}
+
 impl PlainKind<'_> {
     /// `parse` of `s` encoded onto `out` as `storage::row::encode_value` encodes the value.
     #[inline]
@@ -2083,6 +2118,25 @@ impl PlainKind<'_> {
             PlainKind::Float8 if let Some(v) = crate::types::text::float_fast(s.as_bytes()) => {
                 out.push(tag::FLOAT8);
                 out.extend_from_slice(&v.to_le_bytes());
+            }
+            PlainKind::Other(DataType::Date) if let Some(date) = iso_date(s.as_bytes()) => {
+                out.push(tag::DATE);
+                out.extend_from_slice(&date.to_le_bytes());
+            }
+            PlainKind::Other(DataType::Numeric(m)) if let Some((v, scale)) = stored_decimal(s, *m) => {
+                crate::storage::row::put_numeric(out, v as i128, scale);
+            }
+            PlainKind::Other(DataType::Bpchar(m)) if *m >= 4
+                && let Some(pad) = ((*m - 4) as usize).checked_sub(crate::types::text::char_len(s)) =>
+            {
+                out.push(tag::TEXT);
+                crate::storage::sst::put_varint(out, (s.len() + pad) as u64);
+                out.extend_from_slice(s.as_bytes());
+                out.resize(out.len() + pad, b' ');
+            }
+            PlainKind::Other(DataType::Varchar(m)) if *m < 4 || s.len() <= (*m - 4) as usize => {
+                out.push(tag::TEXT);
+                crate::storage::row::put_bytes(out, s.as_bytes());
             }
             PlainKind::Text => {
                 out.push(tag::TEXT);

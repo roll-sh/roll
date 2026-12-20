@@ -225,8 +225,49 @@ fn rewrite_past_the_model_measured_from_its_rows() {
     });
 }
 
+/// A partial expression index skips rows between full entries. Check the row
+/// each entry points to after a volatile default and a type conversion, and
+/// that a failed conversion leaves the rebuilt indexes usable.
+#[test]
+fn rewrite_entries_and_constraints() {
+    for limit in [500, 5000] {
+        let dir = tempfile::tempdir().unwrap();
+        let eng = open(dir.path());
+        with_max_versions(limit, || {
+            let mut s = eng.connect(1, "postgres", "postgres", "t").unwrap();
+            run(&mut s, "CREATE SEQUENCE seq;
+                CREATE TABLE rw (id int NOT NULL, a int CHECK (a > 0), b text);
+                INSERT INTO rw SELECT i, i, CASE WHEN i % 2 = 0 THEN 'X' || i END FROM generate_series(1, 1200) i;
+                CREATE INDEX rw_lower ON rw (lower(b)) WHERE b IS NOT NULL;
+                CREATE UNIQUE INDEX rw_id ON rw (id DESC);
+                CREATE UNIQUE INDEX rw_b ON rw (b);
+                ALTER TABLE rw ADD COLUMN n bigint DEFAULT nextval('seq');
+                BEGIN;
+                SAVEPOINT p;
+                ALTER TABLE rw ALTER COLUMN a TYPE bigint USING a + 1;
+                COMMIT");
+            assert_eq!(rows(&mut s, "SELECT count(*) FROM rw WHERE n = id AND a = id + 1"), ["[Int8(1200)]"]);
+            let e = s.query("ALTER TABLE rw ALTER COLUMN a TYPE int USING -a").unwrap_err();
+            assert_eq!(e.code, "23514");
+            assert_eq!(e.message, r#"check constraint "rw_a_check" of relation "rw" is violated by some row"#);
+            assert_eq!(e.detail, None);
+            assert_eq!(e.objects.as_ref().unwrap().constraint.as_deref(), Some("rw_a_check"));
+            assert_eq!(pg_engine::error_location::location(&e), ("tablecmds.c", "6502".into(), "ATRewriteTable"));
+            let e = s.query("ALTER TABLE rw ALTER COLUMN id TYPE bigint USING id % 10, ALTER COLUMN a TYPE int").unwrap_err();
+            assert_eq!(e.code, "23505");
+            assert_eq!(e.detail.as_deref(), Some("Key (id)=(1) is duplicated."));
+            assert_eq!(pg_engine::error_location::location(&e).2, "comparetup_index_btree_tiebreak");
+            run(&mut s, "SET enable_seqscan = off;\nSET enable_bitmapscan = off");
+            let q = "SELECT n, a FROM rw WHERE b IS NOT NULL AND lower(b) = 'x100'";
+            assert!(rows(&mut s, &format!("EXPLAIN (COSTS OFF) {q}")).join("").contains("rw_lower"));
+            assert_eq!(rows(&mut s, q), ["[Int8(100), Int8(101)]"]);
+            assert_eq!(rows(&mut s, "SELECT n, a FROM rw WHERE id = 99"), ["[Int8(99), Int8(100)]"]);
+        });
+    }
+}
+
 /// CLUSTER of a table past the model, some of its values out of line: its rows stored once,
-/// with the places the rewritten heap gives them (`sizing::rewritten_given`); debug builds lay
+/// with the places the rewritten heap gives them (`sizing::clustered_estimate`); debug builds lay
 /// the heap out again after it and check that no row moves (`measure_rewritten_laid`). The rows
 /// come back in the index's order and through either index alike.
 #[test]
@@ -250,7 +291,8 @@ fn cluster_past_the_model() {
             ["[Int8(2), Int8(5400)]"]
         );
         run(&mut s, "COMMIT");
-        assert_eq!(rows(&mut s, "SELECT count(*) FROM (SELECT a, lag(a) OVER (ORDER BY ctid) AS p FROM cl) x WHERE p > a"), ["[Int8(0)]"], "heap in the index's order");
+        let expected = rows(&mut s, "SELECT id FROM cl ORDER BY a, id");
+        assert_eq!(rows(&mut s, "SELECT id FROM cl ORDER BY ctid"), expected, "equal keys in row id order");
         assert_eq!(rows(&mut s, "SELECT count(*), sum(length(b)) FROM cl"), rows(&mut s, "SELECT 2700::int8, sum(length(b)) FROM cl WHERE id > 0"));
         // (Through each index: nothing is all-visible after CLUSTER, so as index scans.)
         let kept = || (1..=3000i64).filter(|i| i % 10 != 3);
@@ -260,6 +302,28 @@ fn cluster_past_the_model() {
         assert_eq!(rows(&mut s, "SELECT count(*) FROM cl WHERE a = 7"), [format!("[Int8({at7})]")]);
         assert_eq!(rows(&mut s, "SELECT sum(id) FROM cl WHERE id > 100"), [format!("[Int8({past100})]")]);
     });
+}
+
+/// Keys whose first 16 bytes tie, with NULLs and mixed directions. The index-order
+/// copy past the model must give each row the same TID as the modelled heap sort.
+#[test]
+fn cluster_long_keys_and_fillfactor() {
+    let copy = |limit, scan| with_max_versions(limit, || {
+        let dir = tempfile::tempdir().unwrap();
+        let eng = open(dir.path());
+        let mut s = eng.connect(1, "postgres", "postgres", "t").unwrap();
+        run(&mut s, "CREATE TABLE cl (id int, k text, a int) WITH (fillfactor=65)");
+        run(&mut s, "INSERT INTO cl SELECT i, CASE WHEN i % 13 <> 0 THEN repeat('x', 32) || (i % 7)::text END, i % 11 FROM generate_series(1, 1200) i");
+        run(&mut s, "CREATE INDEX cl_k ON cl (k DESC NULLS LAST, a, id DESC)");
+        run(&mut s, &format!("SET enable_indexscan = {scan};\nCLUSTER cl USING cl_k"));
+        rows(&mut s, "SELECT id, ctid FROM cl ORDER BY ctid")
+    });
+    let expected = copy(5000, "off");
+    let actual = copy(500, "on");
+    assert_eq!(actual.len(), 1200);
+    for (a, e) in actual.iter().zip(&expected) {
+        assert_eq!(a, e);
+    }
 }
 
 /// A COPY whose rows past its first few wait for its end (or, its rows held, their index
@@ -1630,6 +1694,54 @@ fn copy_stored_rows() {
         assert!(e.contains("invalid input syntax for type double precision: \\\"x1\\\"") && e.contains("COPY cst, line 2, column c: \\\"x1\\\""), "{e}");
         assert_eq!(rows(&mut s, "SELECT count(*) FROM cst"), ["[Int8(3000)]"]);
     });
+}
+
+/// Plain fields stored directly and the same fields through COPY's escape
+/// decoder. Include values that need the input function even on plain lines.
+#[test]
+fn copy_stored_dates_decimals_and_chars() {
+    use pg_engine::exec::dml::stored_copy_rows;
+    let dir = tempfile::tempdir().unwrap();
+    let eng = open(dir.path());
+    let mut s = eng.connect(1, "postgres", "postgres", "t").unwrap();
+    run(&mut s, "SET datestyle = 'ISO, DMY';
+        CREATE TABLE direct (id int, d date, n numeric(6,2), u numeric, c char(3), v varchar(3));
+        CREATE TABLE decoded (LIKE direct)");
+    let data = "1\t0001-01-02\t-0.00\t-999999999999999999\t界\téa\n\
+                2\t2000-02-29\t-12.34\t.005\tabc\t界界界\n\
+                3\t9999-12-31\t9999.99\t1234567890123456789\tabc  \ta   \n\
+                4\t28/02/1900\t1.235\t1e3\t\t\n\
+                5\t0044-03-15 BC\t2\tNaN\té界x\txt\n\
+                6\t1996-07-14\t-37.25\t-0.007\ta\tab\n";
+    let before = stored_copy_rows();
+    s.query_copy("COPY direct FROM STDIN", data.as_bytes()).unwrap();
+    // The heap sizes the three rows with non-ASCII text after decoding.
+    let stored = stored_copy_rows() - before;
+    assert_eq!(stored, 3);
+    let escaped = data.lines().map(|line| format!("\\x3{line}\n")).collect::<String>();
+    s.query_copy("COPY decoded FROM STDIN", escaped.as_bytes()).unwrap();
+    assert_eq!(stored_copy_rows() - before, stored);
+    let select = |s: &mut Session, t: &str| rows(s, &format!("SELECT ctid, *, octet_length(c) FROM {t} ORDER BY id"));
+    assert_eq!(select(&mut s, "direct"), select(&mut s, "decoded"));
+    // SQLSTATEs from PostgreSQL 18.6, full errors from the general path.
+    for (col, value, code) in [
+        (0, "0000-01-01", "22008"),
+        (0, "1900-02-29", "22008"),
+        (0, "2024-0x-12", "22007"),
+        (1, "10000.00", "22003"),
+        (3, "éabc", "22001"),
+        (4, "abcd", "22001"),
+    ] {
+        let copy = |s: &mut Session, id: &str| {
+            let mut fields = ["2000-01-01", "1.00", "1", "abc", "abc"];
+            fields[col] = value;
+            let input = format!("{id}\t{}\n", fields.join("\t"));
+            s.query_copy("COPY direct FROM STDIN", input.as_bytes()).unwrap_err()
+        };
+        let (a, b) = (copy(&mut s, "1"), copy(&mut s, "\\x31"));
+        assert_eq!(a.code, code, "{value}");
+        assert_eq!(a, b, "{value}");
+    }
 }
 
 /// Rewrites of a table too big to model (VACUUM FULL, CLUSTER, ALTER TABLE's rewrite, a
