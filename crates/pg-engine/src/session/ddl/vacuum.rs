@@ -1581,21 +1581,6 @@ impl Ddl<'_, '_> {
             .iter()
             .find(|b| b.index.oid == ix.oid)
             .ok_or_else(|| crate::error::internal("index not found"))?;
-        // A transaction whose snapshot misses changes copies both sets of versions.
-        // Otherwise read each xmin with its row, before the range deletion hides it.
-        let rows = if t.has_rowid() && self.adopt_latest(t)? {
-            self.snapshot_and_latest(t)?
-        } else {
-            let start = crate::storage::keys::index_prefix(t.oid, 0);
-            let mut rows = Vec::new();
-            for entry in self.ctx.txn.borrow().scan(&start, &crate::storage::keys::prefix_end(&start)) {
-                self.ctx.check()?;
-                let (key, bytes) = entry?;
-                let row = crate::exec::scan::decode_table_row(t, &bytes)?;
-                rows.push((key, row, Copied::Both(crate::exec::scan::row_xmin(&bytes)?)));
-            }
-            rows
-        };
         // plan_cluster_use_sort: with index scans disabled, a sequential scan feeds a sort
         // on the index key (tuplesort_begin_cluster), whose quicksort leaves equal keys in
         // the order it does; else the rows come in index order.
@@ -1606,6 +1591,134 @@ impl Ddl<'_, '_> {
             .borrow()
             .get_raw("enable_indexscan")
             .is_some_and(|v| crate::types::text::parse_bool(&v).is_ok_and(|b| !b));
+        let both = t.has_rowid() && self.adopt_latest(t)?;
+        let mut laid = false;
+        let mut measured = None;
+        let mut order = None;
+        if t.has_rowid() {
+            let plain: Option<Vec<_>> = bix.keys.iter().map(|k| match k {
+                crate::sql::expr::Expr::Col(i, _) if *i < t.columns.len() => Some(*i),
+                _ => None,
+            }).collect();
+            let (rows, kept, copied) = if !both && !sort && bix.predicate.is_none() && ix.method == "btree"
+                && let Some(cols) = plain
+            {
+                let (rows, kept) = self.cluster_index_order(t, bix, &cols)?;
+                (rows, kept, Vec::new())
+            } else {
+                let items = self.cluster_items(t, bix, sort, both)?;
+                let mut copied = Vec::with_capacity(items.len());
+                let (rows, kept) = items.into_iter().map(|(_, (_, r, c))| {
+                    let x = match c {
+                        Copied::Both(x) | Copied::Newer(x) | Copied::Older(x, _) => x,
+                    };
+                    copied.push(c);
+                    (r, x)
+                }).unzip();
+                (rows, kept, copied)
+            };
+            // New row ids put the rows in index order. reform_and_rewrite_tuple keeps each
+            // version's xmin, including versions held for the commit.
+            crate::exec::dml::truncate(t, self.ctx)?;
+            let newer: Vec<crate::exec::Row> =
+                rows.iter().zip(&copied).filter(|(_, c)| matches!(c, Copied::Newer(_))).map(|(r, _)| r.clone()).collect();
+            // (Rows copied as the snapshot and the newest version alike: nothing reads them back
+            // from the buffer, `hold_for_commit`, so they go in through the sink, each once with
+            // its place in the rewritten heap.)
+            let bulk = copied.iter().all(|c| matches!(c, Copied::Both(_)));
+            let (written, live);
+            (written, laid, live) = self.write_rows_clustered(t, rows, &kept, bulk)?;
+            let held = self.hold_for_commit(&written, &copied, newer)?;
+            drop((kept, copied));
+            let given = match live {
+                Some(live) if self.builds_from_copy(t, &bixs)? => Some(super::parbuild::ClusterRows { rows: written, live }),
+                _ => None,
+            };
+            measured = given.as_ref().map(|g| RowMeasure::new(g.rows.len(), g.live, Vec::new()));
+            for b in &bixs {
+                let built = self.build_index_from(t, &b.index, given.as_ref())?;
+                match (&mut measured, built) {
+                    (Some(m), Some(ix)) => m.indexes.extend(ix.indexes),
+                    _ => measured = None,
+                }
+            }
+            if let Some((gone, puts)) = held {
+                self.ctx.txn.borrow_mut().add_rewrite_view(t.oid, gone, puts);
+            }
+        } else {
+            let items = self.cluster_items(t, bix, sort, both)?;
+            order = Some(items.into_iter().map(|(k, _)| k).collect::<Vec<_>>());
+        }
+        let n = self.measure_rewritten_laid(t, order.as_deref(), laid, measured)?;
+        if let Some((pages, dead, began)) = before {
+            self.send_rewrite_end(t, pages, dead, n, &began);
+        }
+        Ok(())
+    }
+
+    /// Current versions in a plain btree's order. Sort only key prefixes and
+    /// offsets. Ties compare the complete entry keys, including the old row id.
+    /// The rows and their xmins stay together until the final permutation.
+    fn cluster_index_order(
+        &self,
+        t: &Table,
+        bix: &crate::sql::plan::BoundIndex,
+        cols: &[usize],
+    ) -> Result<(Vec<crate::exec::Row>, Vec<u64>)> {
+        let start = crate::storage::keys::index_prefix(t.oid, 0);
+        let mut scan = self.ctx.txn.borrow().scan(&start, &crate::storage::keys::prefix_end(&start));
+        let mut batch = crate::storage::batch::RowBatch::default();
+        let mut rows = Vec::new();
+        let mut order = Vec::new();
+        let mut keys = Vec::new();
+        loop {
+            batch.clear();
+            scan.fill_batch(&mut batch, 256)?;
+            if batch.is_empty() {
+                break;
+            }
+            for i in 0..batch.len() {
+                self.ctx.check()?;
+                let (k, bytes) = batch.get(i);
+                let row = crate::exec::scan::decode_table_row(t, bytes)?;
+                let xmin = crate::exec::scan::row_xmin(bytes)?;
+                let at = keys.len();
+                crate::exec::scan::index_entry_key_of(&mut keys, t, &bix.index, cols.iter().map(|&i| &row[i]), k, &bix.colls);
+                let prefix = crate::exec::sizing::btest::key_prefix(&keys[at + 8..]);
+                order.push(([(prefix >> 64) as u64, prefix as u64], rows.len()));
+                rows.push((row, xmin, at..keys.len()));
+            }
+        }
+        let key = |i: usize| &keys[rows[i].2.clone()];
+        crate::sort::radix_sort_by(&mut order, |e| e.0, |a, b| a.0.cmp(&b.0).then_with(|| key(a.1).cmp(key(b.1))));
+        Ok(order.into_iter().map(|(_, i)| (std::mem::take(&mut rows[i].0), rows[i].1)).unzip())
+    }
+
+    /// The general copy also handles expressions, heap-order sorting, primary-key
+    /// storage and a snapshot with multiple versions of one row.
+    fn cluster_items(
+        &self,
+        t: &Table,
+        bix: &crate::sql::plan::BoundIndex,
+        sort: bool,
+        both: bool,
+    ) -> Result<Vec<(Vec<u8>, (Vec<u8>, crate::exec::Row, Copied))>> {
+        // A transaction whose snapshot misses changes copies both sets of versions.
+        // Otherwise read each xmin with its row, before the range deletion hides it.
+        let rows = if both {
+            self.snapshot_and_latest(t)?
+        } else {
+            let start = crate::storage::keys::index_prefix(t.oid, 0);
+            let mut rows = Vec::new();
+            let scan = self.ctx.txn.borrow().scan(&start, &crate::storage::keys::prefix_end(&start));
+            for entry in scan {
+                self.ctx.check()?;
+                let (key, bytes) = entry?;
+                let row = crate::exec::scan::decode_table_row(t, &bytes)?;
+                rows.push((key, row, Copied::Both(crate::exec::scan::row_xmin(&bytes)?)));
+            }
+            rows
+        };
         let mut items = Vec::with_capacity(rows.len());
         for (k, r, c) in rows {
             let vals = super::table::index_values(bix, &r, self)?.unwrap_or_default();
@@ -1647,87 +1760,16 @@ impl Ddl<'_, '_> {
             out.extend(waiting.into_values());
             items = out;
         }
-        let mut order = None;
-        let mut laid = false;
-        let mut measured = None;
-        if t.has_rowid() {
-            // New row ids put the rows in index order. reform_and_rewrite_tuple keeps each
-            // version's xmin, including versions held for the commit.
-            crate::exec::dml::truncate(t, self.ctx)?;
-            let mut copied = Vec::with_capacity(items.len());
-            let (rows, kept): (Vec<crate::exec::Row>, Vec<u64>) = items
-                .into_iter()
-                .map(|(_, (_, r, c))| {
-                    let x = match c {
-                        Copied::Both(x) | Copied::Newer(x) | Copied::Older(x, _) => x,
-                    };
-                    copied.push(c);
-                    (r, x)
-                })
-                .unzip();
-            let newer: Vec<crate::exec::Row> =
-                rows.iter().zip(&copied).filter(|(_, c)| matches!(c, Copied::Newer(_))).map(|(r, _)| r.clone()).collect();
-            // (Rows copied as the snapshot and the newest version alike: nothing reads them back
-            // from the buffer, `hold_for_commit`, so they go in through the sink, each once with
-            // its place in the rewritten heap.)
-            let bulk = copied.iter().all(|c| matches!(c, Copied::Both(_)));
-            let written;
-            (written, laid) = self.write_rows_clustered(t, rows, &kept, bulk)?;
-            let held = self.hold_for_commit(&written, &copied, newer)?;
-            drop((kept, copied));
-            let given = if bulk && laid {
-                self.cluster_rows(t, &bixs, written)?
-            } else {
-                None
-            };
-            measured = given.as_ref().map(|g| RowMeasure::new(g.rows.len(), g.live, Vec::new()));
-            for b in &bixs {
-                let built = self.build_index_from(t, &b.index, given.as_ref())?;
-                match (&mut measured, built) {
-                    (Some(m), Some(ix)) => m.indexes.extend(ix.indexes),
-                    _ => measured = None,
-                }
-            }
-            if let Some((gone, puts)) = held {
-                self.ctx.txn.borrow_mut().add_rewrite_view(t.oid, gone, puts);
-            }
-        } else {
-            order = Some(items.into_iter().map(|(k, _)| k).collect::<Vec<_>>());
-        }
-        let n = self.measure_rewritten_laid(t, order.as_deref(), laid, measured)?;
-        if let Some((pages, dead, began)) = before {
-            self.send_rewrite_end(t, pages, dead, n, &began);
-        }
-        Ok(())
+        Ok(items)
     }
 
-    /// A CLUSTER that copied just the current versions, in storage order, with only
-    /// plain btrees. Give the workers these rows and size the heap once across all the
-    /// builds. An expression or other access method could run user code between builds.
-    fn cluster_rows(
-        &self,
-        t: &Table,
-        indexes: &[crate::sql::plan::BoundIndex],
-        mut rows: Vec<(Vec<u8>, crate::exec::Row)>,
-    ) -> Result<Option<super::parbuild::ClusterRows>> {
-        if rows.is_empty()
-            || !crate::exec::sizing::is_estimated(t.oid, &self.ctx.sess.db)
-            || t.columns.iter().any(|c| c.virtual_gen || c.dropped)
-            || !indexes.iter().all(|b| {
-                b.index.method == "btree" && self.measures_in_build(t, &b.index)
-                    && b.predicate.is_none() && b.keys.iter().all(|k| matches!(k, crate::sql::expr::Expr::Col(..)))
-            })
-            || super::parbuild::index_workers(self, t, crate::exec::sizing::heap_blocks_for_build(t, self.ctx)?.unwrap_or(0)) == 0
-        {
-            return Ok(None);
-        }
-        let types: Vec<_> = t.columns.iter().map(|c| c.ty.clone()).collect();
-        let mut packer = relsize::HeapPacker::default();
-        for (_, row) in &mut rows {
-            self.ctx.check()?;
-            packer.push(self.row_tuple_size(t, &types, &[], row));
-        }
-        Ok(Some(super::parbuild::ClusterRows { rows, live: packer.pages() }))
+    /// Rebuild plain btrees from a CLUSTER copy in storage order. An expression
+    /// or other access method could run user code between builds.
+    fn builds_from_copy(&self, t: &Table, indexes: &[crate::sql::plan::BoundIndex]) -> Result<bool> {
+        Ok(indexes.iter().all(|b| {
+            b.index.method == "btree" && self.measures_in_build(t, &b.index)
+                && b.predicate.is_none() && b.keys.iter().all(|k| matches!(k, crate::sql::expr::Expr::Col(..)))
+        }) && super::parbuild::index_workers(self, t, crate::exec::sizing::heap_blocks_for_build(t, self.ctx)?.unwrap_or(0)) > 0)
     }
 
     /// The rows CLUSTER copies in a snapshot transaction whose snapshot misses changes to

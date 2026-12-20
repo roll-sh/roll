@@ -888,17 +888,7 @@ impl Plan<'_> {
             let Some((n, mut chunk)) = next else { break };
             let mut part = Part::default();
             let mut i = 0usize;
-            loop {
-                let input = match &mut chunk {
-                    BuildChunk::Scan(rows) => match rows.next()? {
-                        Some((k, v)) => BuildRow::Stored(k, v),
-                        None => break,
-                    },
-                    BuildChunk::Cluster(rows) => match rows.next() {
-                        Some((k, r)) => BuildRow::Cluster(k, r),
-                        None => break,
-                    },
-                };
+            while let Some(input) = chunk.next()? {
                 if i.is_multiple_of(SPILL_CHECK) {
                     if stop.load(Ordering::Relaxed) {
                         return Ok(g);
@@ -946,6 +936,15 @@ enum BuildChunk<'a> {
 enum BuildRow<'a> {
     Stored(&'a [u8], &'a [u8]),
     Cluster(&'a [u8], &'a [Value]),
+}
+
+impl BuildChunk<'_> {
+    fn next(&mut self) -> Result<Option<BuildRow<'_>>> {
+        Ok(match self {
+            Self::Scan(rows) => rows.next()?.map(|(k, v)| BuildRow::Stored(k, v)),
+            Self::Cluster(rows) => rows.next().map(|(k, r)| BuildRow::Cluster(k, r)),
+        })
+    }
 }
 
 /// A chunk's rows (data key, stored row) a batch at a time, by reference: no key or value

@@ -41342,6 +41342,21 @@ unit tests and `parallel_scan`, switch off and on: pass.
 with them (an encoder round, or where the rewrite encodes) is the coordinator's decision. The
 default stays off.
 
+## Batched row seeks by integer key (agent 365, cand/a365, 2026-12-20)
+
+On the first lookup in a block, try the position consecutive row IDs would give, counting back
+from the block's last key. Inside a restart interval, verify the prefix and final byte, a single
+visible version and simple stored lengths. This also proves the preceding key is smaller. At a
+restart an earlier visible version can be in the previous interval. Use ordinary seek there and
+on every failed check. No change to files, the block cache, scan paths or durability.
+
+BENCH "Batched row seeks by integer key" has the 22, format 4, plain dist. Both holds exceeded
+1.0 foreign core (5.50 / 6.37). Diagnostic user instructions fell 0.895% / 0.903% overall,
+4.1–5.8% on q02, q08, q11 and q20. Largest mean increase was q14 (+0.036%, opposite signs).
+All 22 hashes match. The four results and EXPLAIN (COSTS OFF) match 18.6 byte for byte.
+Costed plans are unchanged from base and still differ from 18.6. All four still need work,
+including q08's unique probes and q11's numeric argument. No restart interval change (q17 below).
+
 ## OPEN: a whole key every 8 entries for multi_get's seeks (agent 356, 2026-12-20; not handed in)
 
 Wind-down left it open (the coordinator: hand in only past the bar). BENCH "Restart interval 8 (rlog 3), open".
@@ -46693,6 +46708,18 @@ more measuring scan (`measure_rewritten`).
   MB in 99 frames, `explain::Builder::convert` ~306 KB a frame x5 (1.53 MB: its ~4,900-line match),
   `catalog::system::generate_raw` ~122 KB x2. Likely fix: `convert` through `crate::stack::grow`
   (RED_ZONE is 1 MiB in debug, over one frame), or its arms split out.
+
+**CLUSTER reuses its rows for parallel btree builds** (cand/a364, 2026-12-20).
+Read xmin with each row and make only the chosen sort key. On estimated heaps copied in
+storage order with only current versions and plain parallel btrees, give workers the keyed
+rows and measure the heap once. Reuse the index measures at the swap. This bypasses the
+write map without changing transactions or replication as in wip/a351-75. Other builds
+still scan. The 18.6 golden checks xmins and zero inserts for a copy. big_tables forces
+two builds to spill and checks seq_tup_read. Checked builds compare against a fresh scan.
+BENCH has both orders. Plain dist went from 32.983 / 44.582 to 11.387 / 11.390 G user
+instructions, peak 595–597 to 372–377 MiB. Diagnostic only at 7.11 foreign cores.
+Still 2.49 G above 18.6's 8.9 G. Next look at duplicate layout and sorting. ALTER TYPE,
+ADD COLUMN volatile and CTAS remain open (baseline 23.715 / 17.137 / 4.774 G).
 
 **parallel_scan's big tables, a tenth the size** (cand/a363-18). tests/parallel_scan.rs is the
 gate's longest binary (361 s on one thread: its tests run one at a time, they read process-wide
