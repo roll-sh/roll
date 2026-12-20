@@ -2944,7 +2944,8 @@ impl Apps {
     /// resources with. `None` when it can't be read (no rule limited to unprotected resources
     /// reaches it then).
     pub fn env_protected(&self, service: &str, env: &str) -> Option<bool> {
-        self.store.env_protected(service, env).ok()
+        let resources = &self.deps.resources;
+        self.store.env_protected(service, env, &|p, k, r| resources.mask_digest(p, k, r)).ok()
     }
 
     /// Whether `service` as a whole (its settings, its links: what production runs at its next
@@ -3021,7 +3022,7 @@ impl Apps {
             }
         };
         let (sid, e) = (r.service.clone(), r.name.clone());
-        let (own, branches, linked) = self.db(move |s| Ok((s.env_data(&sid, &e)?, s.env_branches(&sid, &e)?, s.links(&sid)?.into_iter().map(|(k, _, _)| k).collect::<Vec<_>>()))).await?;
+        let (own, branches, left_out, linked) = self.db(move |s| Ok((s.env_data(&sid, &e)?, s.env_branches(&sid, &e)?, s.env_left_out(&sid, &e)?, s.links(&sid)?.into_iter().map(|(k, _, _)| k).collect::<Vec<_>>()))).await?;
         // A lasting environment's data: its own, or production's ([`Store::env_protected`]'s
         // reading of it; a preview's is roll previews' and production's is the databases).
         let lasting = r.name != PRODUCTION && !r.ephemeral;
@@ -3033,16 +3034,19 @@ impl Apps {
         };
         let data = match (own, branches) {
             // Each branch's id and name (never what it hands out): where the Data tab opens it.
+            // `masked`: what [`Store::env_protected`] reads of it (review 37, nit 1); false is a
+            // copy of production's data in the clear, an admin's.
             (true, branches) => Some(serde_json::json!({ "mode": "branch", "branches": branches.iter().map(|(k, rr, m)| {
                 let kept: Value = serde_json::from_str(&m.kept).unwrap_or_default();
-                let mut b = serde_json::json!({ "kind": k.as_str(), "ref": rr });
+                let masked = store::branch_masked(&m.kept, self.deps.resources.mask_digest(&svc.project, *k, rr).as_deref());
+                let mut b = serde_json::json!({ "kind": k.as_str(), "ref": rr, "masked": masked });
                 for f in ["id", "name"] {
                     if let Some(v) = kept.get(f).and_then(Value::as_str) {
                         b[if f == "id" { "branch" } else { "name" }] = Value::from(v);
                     }
                 }
                 b
-            }).collect::<Vec<_>>() })),
+            }).collect::<Vec<_>>(), "left_out": left_out.iter().map(|(k, rr, why)| serde_json::json!({ "kind": k.as_str(), "ref": rr, "why": why })).collect::<Vec<_>>() })),
             (false, _) => None,
         };
         let (sid, e) = (r.service.clone(), r.name.clone());
@@ -4290,7 +4294,10 @@ impl Apps {
                 true => {
                     let sid = service.to_string();
                     let svc = self.db(move |s| s.service(&sid)).await?;
-                    self.ensure_branches(&svc, env).await.map_err(|e| Error::BadRequest(format!("data: {e:#}")))?;
+                    let log = self.logs.sink(format!("env:{service}/{env}"), crate::logs::Stream::System);
+                    for line in self.ensure_branches(&svc, env).await.map_err(|e| Error::BadRequest(format!("data: {e:#}")))? {
+                        log.line(line);
+                    }
                 }
                 false => self.drop_branches(service, env, None).await,
             }
@@ -4313,10 +4320,12 @@ impl Apps {
     /// A new environment's data, when its `PUT` didn't say (Railway's, Render's and Supabase's
     /// default): its own, unless it's production (the databases themselves), a preview (roll
     /// previews' to branch: ephemeral, or a `pv-` one) or its service links only data that can't
-    /// be branched (a tasks tenant: it keeps sharing, its answer's `cannot_branch` says so). A
-    /// link made later gets its branch at the next deploy. A branch that can't be made now never
-    /// fails the create: that database is left out until a deploy makes one, said in its log,
-    /// never production's.
+    /// be branched (a tasks tenant: it keeps sharing, its answer's `cannot_branch` says so). Its
+    /// branches are made in the background (review 37, nit 2: a mask can take minutes), and the
+    /// environment stays protected for members until each is recorded; a deploy waits for them
+    /// (`ensure_branches` waits on the claim). A link made later gets its branch at the next
+    /// deploy. A branch that can't be made now never fails the create: that database is left out
+    /// until a deploy makes one, said in its log, never production's.
     async fn own_data_by_default(self: &Arc<Self>, service: &str, env: &str) -> Result<()> {
         if env == PRODUCTION || env.starts_with("pv-") {
             return Ok(());
@@ -4329,11 +4338,19 @@ impl Apps {
         }
         let (sid, e) = (service.to_string(), env.to_string());
         self.db(move |s| s.set_env_data(&sid, &e, true)).await?;
-        if let Err(err) = self.ensure_branches(&svc, env).await {
-            tracing::warn!(service, env, error = %format!("{err:#}"), "apps: a new environment's own data isn't all made yet");
-            self.logs.sink(format!("env:{service}/{env}"), crate::logs::Stream::System).line(format!("its own data: {err:#}; that database is left out (never production's) until a deploy makes its branch"));
-        }
         self.settings_changed();
+        let (this, env) = (self.clone(), env.to_string());
+        tokio::spawn(async move {
+            let log = this.logs.sink(format!("env:{}/{env}", svc.id), crate::logs::Stream::System);
+            match this.ensure_branches(&svc, &env).await {
+                Ok(left_out) => left_out.into_iter().for_each(|l| log.line(l)),
+                Err(err) => {
+                    tracing::warn!(service = %svc.id, env, error = %format!("{err:#}"), "apps: a new environment's own data isn't all made yet");
+                    log.line(format!("its own data: {err:#}; that database is left out (never production's) until a deploy makes its branch"));
+                }
+            }
+            this.settings_changed();
+        });
         Ok(())
     }
 
@@ -4357,30 +4374,88 @@ impl Apps {
     }
 
     /// An environment with data of its own: a branch of each database it links that has none
-    /// yet (a link made since, or the first time), made by the resource's product.
-    pub(crate) async fn ensure_branches(self: &Arc<Self>, svc: &ServiceRow, env: &str) -> anyhow::Result<()> {
+    /// yet (a link made since, or the first time), made by the resource's product. One per
+    /// project, environment and resource (review 37, finding 3): claimed before it's made, so a
+    /// request that finds another making it waits for that one and shares it. A resource the
+    /// project's previews leave out is left out of the environment (recorded, asked again at the
+    /// next deploy), never a failure: what's returned is a line each for the log.
+    pub(crate) async fn ensure_branches(self: &Arc<Self>, svc: &ServiceRow, env: &str) -> anyhow::Result<Vec<String>> {
         let (sid, e) = (svc.id.clone(), env.to_string());
         let (on, links, have) = self.db(move |s| Ok((s.env_data(&sid, &e)?, s.links_minted(&sid)?, s.env_branches(&sid, &e)?))).await?;
+        let mut left_out = Vec::new();
         if !on {
-            return Ok(());
+            return Ok(left_out);
         }
         for (kind, r, _, _) in links.into_iter().filter(|(k, ..)| k.branches()) {
             if have.iter().any(|(k, rr, _)| *k == kind && *rr == r) {
                 continue;
             }
-            // Another service of the project made it for this environment: theirs is ours.
-            let (sid, p, e, rr) = (svc.id.clone(), svc.project.clone(), env.to_string(), r.clone());
-            if self.db(move |s| s.share_env_branch(&sid, &p, &e, kind, &rr)).await? {
-                continue;
+            if let Some(why) = self.ensure_branch(svc, env, kind, &r).await? {
+                left_out.push(format!("{} {r} is left out of {env}: {why}", kind.as_str()));
             }
+        }
+        Ok(left_out)
+    }
+
+    /// [`Self::ensure_branches`] for one link: made, shared or waited for. `Some(why)`: the
+    /// project's previews leave it out.
+    async fn ensure_branch(self: &Arc<Self>, svc: &ServiceRow, env: &str, kind: LinkKind, r: &str) -> anyhow::Result<Option<String>> {
+        /// How long a request waits for another's branch (each mask has a 600 s budget).
+        const WAIT: Duration = Duration::from_secs(30 * 60);
+        let started = tokio::time::Instant::now();
+        loop {
             // A name nobody can guess: names may be global (Redis'), and one someone made first
             // would be refused, never adopted.
             let name = format!("roll-apps-{}", crate::model::random(12));
-            let made = self.deps.resources.branch(&svc.project, kind, &r, &name).await?.ok_or_else(|| anyhow::anyhow!("{} {r} can't be branched on this node", kind.as_str()))?;
-            let (sid, e, rr) = (svc.id.clone(), env.to_string(), r.clone());
-            self.db(move |s| s.put_env_branch(&sid, &e, kind, &rr, &made)).await?;
+            let (sid, p, e, rr, n) = (svc.id.clone(), svc.project.clone(), env.to_string(), r.to_string(), name.clone());
+            match self.db(move |s| s.claim_env_branch(&sid, &p, &e, kind, &rr, &n, s.now()?)).await? {
+                store::BranchClaim::Have => return Ok(None),
+                store::BranchClaim::Waiting if started.elapsed() < WAIT => {
+                    tokio::time::sleep(Duration::from_millis(500)).await;
+                    continue;
+                }
+                store::BranchClaim::Waiting => anyhow::bail!("{} {r}'s branch for {env} is still being made by another request", kind.as_str()),
+                store::BranchClaim::Mine => {}
+            }
+            // Kept fresh while it's made: a claim left stale is a stopped maker's.
+            let beat = async {
+                loop {
+                    tokio::time::sleep(store::BRANCH_CLAIM_BEAT).await;
+                    let (p, e, rr, n) = (svc.project.clone(), env.to_string(), r.to_string(), name.clone());
+                    let _ = self.db(move |s| s.touch_branch_claim(&p, &e, kind, &rr, &n, s.now()?)).await;
+                }
+            };
+            let made = tokio::select! {
+                made = self.deps.resources.branch(&svc.project, kind, r, &name) => made,
+                _ = beat => unreachable!("it beats until the branch is made"),
+            };
+            let release = |why: Option<String>| {
+                let (sid, p, e, rr, n) = (svc.id.clone(), svc.project.clone(), env.to_string(), r.to_string(), name.clone());
+                self.db(move |s| s.release_branch_claim(&sid, &p, &e, kind, &rr, &n, why.as_deref()))
+            };
+            let minted = match made {
+                Ok(Some(integrations::Branch::Made(m))) => m,
+                Ok(Some(integrations::Branch::LeftOut(why))) => {
+                    release(Some(why.clone())).await?;
+                    return Ok(Some(why));
+                }
+                Ok(None) => {
+                    release(None).await?;
+                    anyhow::bail!("{} {r} can't be branched on this node", kind.as_str());
+                }
+                Err(err) => {
+                    release(None).await?;
+                    return Err(err);
+                }
+            };
+            let (sid, p, e, rr, n) = (svc.id.clone(), svc.project.clone(), env.to_string(), r.to_string(), name.clone());
+            if self.db(move |s| s.put_env_branch(&sid, &p, &e, kind, &rr, &n, &minted, s.now()?)).await? {
+                return Ok(None);
+            }
+            // Its claim was taken over (this one looked stopped): this branch is an orphan, the
+            // other's is the environment's.
+            tracing::warn!(service = %svc.id, env, kind = kind.as_str(), r#ref = r, "apps: a branch made under a claim taken over is deleted; the environment shares the other");
         }
-        Ok(())
     }
 
     /// The environment's branches taken off it (one link's with `only`), each deleted once no
@@ -4404,6 +4479,11 @@ impl Apps {
     /// Branches whose delete failed (the product away, a fleet's owner moving), tried again:
     /// each one deleted is forgotten, the rest wait for the next minute.
     pub(crate) async fn retry_orphan_branches(self: &Arc<Self>) {
+        // A claim whose maker stopped (a crash between a branch made and recorded): its branch,
+        // by name, among them.
+        if let Err(e) = self.db(|s| s.sweep_branch_claims(s.now()?)).await {
+            tracing::warn!(error = %e, "apps: stale branch claims couldn't be swept");
+        }
         let Ok(orphans) = self.db(|s| s.orphan_branches(50)).await else { return };
         for (kind, r, kept) in orphans {
             if self.deps.resources.unbranch(kind, &r, &kept).await.is_ok() {
@@ -4832,7 +4912,7 @@ impl Apps {
             }
         }
         let (sid, e) = (svc.id.clone(), env.name.clone());
-        let (links, own_data, branches, wrote, handed) = self.db(move |s| Ok((s.links_minted(&sid)?, s.env_data(&sid, &e)?, s.env_branches(&sid, &e)?, s.link_keys(&sid, &e)?, s.links_handed_over(&sid)?))).await?;
+        let (links, own_data, branches, left_out, wrote, handed) = self.db(move |s| Ok((s.links_minted(&sid)?, s.env_data(&sid, &e)?, s.env_branches(&sid, &e)?, s.env_left_out(&sid, &e)?, s.link_keys(&sid, &e)?, s.links_handed_over(&sid)?))).await?;
         // A closed environment's keys bound to hosts come as placeholders its egress proxy swaps.
         let mut secret_notice = None;
         let resolved = match env.egress.closed() {
@@ -4889,7 +4969,10 @@ impl Apps {
                 match branches.iter().find(|(k, rr, _)| *k == kind && *rr == r) {
                     Some((_, _, m)) => Ok(m.vars.clone()),
                     None => {
-                        branch_notices.push(format!("{} {r} has no branch for {} yet: its variables are left out until a deploy makes one", kind.as_str(), env.name));
+                        branch_notices.push(match left_out.iter().find(|(k, rr, _)| *k == kind && *rr == r) {
+                            Some((_, _, why)) => format!("{} {r} is left out of {}: {why}", kind.as_str(), env.name),
+                            None => format!("{} {r} has no branch for {} yet: its variables are left out until a deploy makes one", kind.as_str(), env.name),
+                        });
                         continue;
                     }
                 }
@@ -5599,8 +5682,8 @@ impl Apps {
     /// finding 1). That is [`store::Store::env_protected`], the one predicate the gate's resolver
     /// and members' rules ask too. A preview (ephemeral) is never a copy's target.
     pub async fn copy_targets_production(self: &Arc<Self>, service: &str, env: &str) -> Result<bool> {
-        let (sid, e) = (service.to_string(), env.to_string());
-        self.db(move |s| s.env_protected(&sid, &e)).await
+        let (sid, e, resources) = (service.to_string(), env.to_string(), self.deps.resources.clone());
+        self.db(move |s| s.env_protected(&sid, &e, &|p, k, r| resources.mask_digest(p, k, r))).await
     }
 
     /// [`Self::check_secret_reveal`] where `env` is there already: a deploy that makes it has no

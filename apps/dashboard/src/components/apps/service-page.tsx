@@ -391,6 +391,12 @@ function Conditions({ service, env, runner, go }: { service: Service; env: Envir
         </button>
       ),
     });
+  const unmasked = env.data?.branches.filter((b) => !b.masked) ?? [];
+  if (unmasked.length)
+    lines.push({
+      key: "unmasked-data",
+      text: `A copy of production's data, not masked (${unmasked.map((b) => `${b.kind} ${b.ref}`).join(", ")}): only admins reach it.`,
+    });
   if (env.paused)
     lines.push({
       key: "paused",

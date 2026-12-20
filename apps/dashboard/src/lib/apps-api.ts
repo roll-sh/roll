@@ -1061,7 +1061,20 @@ export interface Environment extends EnvironmentSummary {
   /** Who a closed environment's placeholders are made by; null: no one (its bound keys withheld). */
   closed_by?: string | null;
   /** Data of its own: a branch of each Postgres and Redis database it links. */
-  data?: { mode: "branch"; branches: { kind: "postgres" | "redis"; ref: string; /** Its id: a Postgres branch's, a Redis database's. */ branch?: string; name?: string }[] };
+  data?: {
+    mode: "branch";
+    branches: {
+      kind: LinkKind;
+      ref: string;
+      /** Its id: a Postgres branch's, a Redis database's. */
+      branch?: string;
+      name?: string;
+      /** Known to be masked under its resource's rules now; false: a copy of production's data in the clear, which keeps the environment an admin's. */
+      masked: boolean;
+    }[];
+    /** Links the project's previews leave out: no copy of them here, never production's. */
+    left_out: { kind: LinkKind; ref: string; why: string }[];
+  };
   /** Its links reach production's own data (no data of its own, on a service that links some): what it runs writes production's database. */
   shares_production_data?: true;
   /** With `shares_production_data`: what it links, none of which can have its own yet (a tasks tenant), so it keeps sharing. */

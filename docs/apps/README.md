@@ -4031,9 +4031,15 @@ rolld's own API, so on a fleet each reaches the resource's owner):
   branch.
 - **An unguessable name:** `roll-apps-<random>`. Redis' names are global, and a name someone
   made first is refused, never adopted (the adapters check it's the parent's branch).
-- **Shared:** an environment's services share one branch per resource. The second service takes
-  the first's in the same write that checks it's still there, so a delete running beside it
-  sees the new user and keeps it.
+- **Shared:** an environment's services share one branch per resource (review 37, finding 3).
+  Making it is claimed first (`branch_claims`, one `db` write per project, environment and
+  resource, holding the name it's made as), so two requests at once (two services' first
+  deploys, a create still masking while a deploy starts) never make two: the second waits for
+  the first's and takes it in the same write that checks it's still there, so a delete running
+  beside it sees the new user and keeps it. The maker keeps its claim fresh while it works; a
+  claim left stale for 5 minutes (a crash between a branch made and recorded) is taken over, and
+  the branch of its name goes to the minute's orphan retry
+  (`api.rs::two_services_making_one_environments_branch_at_once_share_one`).
 
 A linked kind that can't be branched (another service's URLs, a tasks queue) is left out of such
 an environment, said in its log. Branches are made by the products when it's set, and at each deploy for a link
@@ -4058,7 +4064,9 @@ a preview's is roll previews' to branch: both are refused (400)
   production's in between. A roll Postgres branch costs nothing while it's idle (its compute
   sleeps like any other). A template (MySQL, MongoDB, Redis, RabbitMQ) is a service of its own
   whose every environment already holds its own data, so an app's link to it reaches its
-  environment of the same name either way. A branch that can't be made at the create (the product
+  environment of the same name either way. The create answers at once: its branches are made in
+  the background (a mask can take minutes), the environment protected until they're recorded,
+  and a deploy into it waits for them. A branch that can't be made at the create (the product
   away, its masks failing) leaves that database out, said in the log, never production's, and the
   next deploy makes it (a deploy whose branch can't be made fails before anything starts); the
   create never fails for it.
@@ -4068,17 +4076,30 @@ a preview's is roll previews' to branch: both are refused (400)
   (their rules, what's masked by default, the project's salt) before anything connects to it:
   roll previews' own `Engine::masked_branch` (rolld's `Resources::branch`), never a second
   masking in roll apps. Settings that can't be read (roll previews not started yet, or failing),
-  a mask that fails, or a resource the settings `skip`: no branch, that database left out, never
-  production's. On a node without roll previews (no roll code: `ROLL_PRODUCTS=postgres,apps`)
+  or a mask that fails: no branch, that database left out, never production's, and a deploy
+  fails before anything starts. A resource the settings leave out (`skip`, or a data mode its
+  kind hasn't, such as `schema` for Redis) is left out of the environment for good (review 37,
+  finding 2): it gets no copy of it, never production's, its answer's `data.left_out` and its
+  deploy's log say why, the deploy goes on without it, and each deploy asks the settings again.
+  On a node without roll previews (no roll code: `ROLL_PRODUCTS=postgres,apps`)
   nothing masks a copy: a branch is a full one, its record says it isn't masked, and the
   environment stays protected for members as one sharing production's is (an admin's copy, never a
   developer's). Its branch is made again, masked, only by `--data none` then `--data branch` once
   roll previews runs there.
-  A branch is recorded for the environment only once it's masked, and until each one is the
-  environment is protected for members (`Store::env_protected`), as one sharing production's is;
-  then it's a developer's, as a preview is. It's masked once, when it's made: a rule changed later
-  reaches it when it's made again (`--data none`, then `--data branch`), never by masking under
-  code that's running.
+  A branch is recorded for the environment only once it's masked. **Members reach an
+  environment's own data only once its every copy is known to be masked** (review 37, finding 1):
+  a branch counts as masked only when its record says what roll previews masked in it and under
+  which rules (`"masked": {"fields": <n>, "rules": "<digest>"}`, `n` above 0), and those rules
+  are the ones its resource is masked under now (`Resources::mask_digest`, asked on every
+  check). Until then the environment is protected for members (`Store::env_protected`), as one
+  sharing production's is; then it's a developer's, as a preview is. A Redis, bucket, stream or
+  queue branch is never masked (nothing masks those kinds), and neither is a record from before
+  roll previews reported what it masked (`"masked": true`): those stay an admin's. Today
+  `masked_branch` doesn't report it yet, so rolld records nothing and every environment with a
+  copy stays protected; the environment's answer says per branch `masked: true|false`, and the
+  dashboard says "a copy of production's data, not masked" on such an environment. A branch is
+  masked once, when it's made: a rule changed later makes it count as unmasked until it's made
+  again (`--data none`, then `--data branch`), never masked under code that's running.
 - **`data` is still an admin's field** at the gate (`admin_if_field`): choosing an environment's
   data (`"branch"` too) is the admin's; anyone else's new environment takes the default.
 - **A kind that can't be branched keeps sharing.** A service whose linked data is only kinds no
