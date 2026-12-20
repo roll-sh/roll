@@ -522,7 +522,9 @@ impl RevealGate {
         let mut approved = self.approved.lock().unwrap_or_else(|e| e.into_inner());
         if !approved.contains_key(&env_id) {
             let now = self.db.now_ms()?;
-            let rows: Vec<(String, String, Option<String>, String, Option<String>)> = self.db.read(|c| {
+            // (id, path, keys, state, decided_by)
+            type Look = (String, String, Option<String>, String, Option<String>);
+            let rows: Vec<Look> = self.db.read(|c| {
                 c.query(
                     "SELECT id, path, keys, state, decided_by FROM reveal_requests WHERE env_id = ? AND person = ? AND requested_by = ? AND COALESCE(kind, 'look') = 'look' AND state IN ('approved', 'used') AND decided_at > ? ORDER BY decided_at",
                     params![env_id, self.person, self.credential, now - USE_MS],
