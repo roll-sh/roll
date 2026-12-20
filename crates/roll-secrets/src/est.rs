@@ -29,7 +29,10 @@
 //!   for new bindings): the CSR must carry the key of the certificate it renews (kept as a hash in
 //!   `est_certs.key_hash`), and its self-signature, checked by `pki::read_csr`, proves the device
 //!   holds it. A binding that allows a new key (made before, or set so by an admin) has only its
-//!   password as the proof. Either way a renewal ends what it renews, in the write that issues the
+//!   password as the proof. Through a TLS proxy (est_proxy.rs) the certificate the device presented
+//!   is the one renewed, under the same rule: onto a new key only where the binding allows one, and
+//!   only with a proof that covers the body (`v=2`), so nothing that ends TLS on the way swaps the
+//!   CSR. An enrolment that rests on a device certificate (`client_cert`) takes `v=2` too. Either way a renewal ends what it renews, in the write that issues the
 //!   new one: the old certificate is marked renewed (a second reenroll of it is refused) and
 //!   revoked, `superseded`, as EJBCA does. A lineage has one live certificate, a leaked password
 //!   renews it at most once, and the device whose certificate was taken over notices. A binding
@@ -237,11 +240,13 @@ fn key_bits_hash(bits: &[u8]) -> String {
     roll_crypto::sha2::Sha256::digest(bits).iter().map(|b| format!("{b:02x}")).collect()
 }
 
-/// The certificate a proxied reenroll renews: the one the device presented.
+/// The certificate a proxied reenroll renews: the one the device presented, and its key's hash.
 struct Presented {
     serial: String,
     binding: String,
     names: String,
+    /// Its key's hash, as [`key_hash`] keeps a CSR's.
+    key: String,
 }
 
 /// Whether a binding's `names` take `name`: an IP address exactly, a DNS name if it is one of
@@ -513,7 +518,17 @@ impl Secrets {
             (None, None) => None,
             (None, Some(_)) => return Err(Error::BadRequest("client_issuer goes with client_cert: required or optional".into())),
             (Some(_), None) => return Err(Error::BadRequest("client_cert needs client_issuer: the PEM of the CA certificates a device's certificate is from".into())),
-            (Some(_), Some(pem)) => Some(crate::est_proxy::check_issuer(pem, now).map_err(Error::BadRequest)?),
+            (Some(_), Some(pem)) => {
+                // This CA's own certificates (and what's above them, its older roots' and their
+                // cross-signed ones) chain every certificate it issued: never a device's issuer.
+                let own: Vec<Vec<u8>> = self.db.read(|c| {
+                    let mut pems: Vec<String> = c.query("SELECT certificate FROM cas WHERE id = ?", [ca], |r| r.get(0))?;
+                    pems.extend(c.query("SELECT certificate FROM ca_previous WHERE ca_id = ?", [ca], |r| r.get::<_, String>(0))?);
+                    pems.extend(c.query("SELECT cross_signed FROM ca_previous WHERE ca_id = ? AND cross_signed IS NOT NULL", [ca], |r| r.get::<_, String>(0))?);
+                    Ok::<_, Error>(pems)
+                })?.iter().flat_map(|p| ders(p)).collect();
+                Some(crate::est_proxy::check_issuer(pem, now, &own).map_err(Error::BadRequest)?)
+            }
         };
         let client_cert = n.client_cert;
         let client_issuer = n.client_issuer;
@@ -737,7 +752,7 @@ impl Secrets {
         if key.is_some_and(|k| k != bits) {
             return Err(Refusal::new(403, format!("the client certificate ({serial}) doesn't carry the key roll issued it for")));
         }
-        Ok(Presented { serial, binding, names })
+        Ok(Presented { serial, binding, names, key: bits })
     }
 
     /// `POST …/simpleenroll` or `…/simplereenroll`: the proxy it came through (if any), the
@@ -746,7 +761,18 @@ impl Secrets {
     pub(crate) fn est_enroll(&self, ca: &str, op: Op, parts: &axum::http::request::Parts, body: &[u8], ip: Option<String>) -> Est<Vec<u8>> {
         self.est_ca(None, ca)?;
         let authorization = parts.headers.get(header::AUTHORIZATION).and_then(|v| v.to_str().ok());
-        let forwarded = self.est_forwarded(ca, op.path(), parts)?;
+        let forwarded = self.est_forwarded(ca, op.path(), parts, body)?;
+        // A proof that doesn't cover the body (v1) lets whatever ends TLS between the proxy and
+        // rolld swap the CSR: taken only where that gains nothing.
+        let body_proven = || -> Est<()> {
+            match &forwarded {
+                Some(f) if !f.covers_body => Err(Refusal::new(
+                    403,
+                    format!("TLS proxy {}'s proof doesn't cover the request's body (v1), and this request rests on the certificate it passed on: sign with v2 (Roll-EST-Proxy: v=2, …, the body's SHA-256 in the HMAC; docs/secrets.md \"Behind your own TLS proxy\")", f.proxy),
+                )),
+                _ => Ok(()),
+            }
+        };
         let device = forwarded.as_ref().and_then(|f| f.cert.as_ref());
         let now = self.db.now_ms()?;
         // A proxied reenroll renews the certificate the device presented: the TLS handshake with
@@ -775,6 +801,7 @@ impl Secrets {
             match device {
                 Some(cert) => {
                     crate::est_proxy::verify_chain(cert, &ders(issuer), now, "this binding's client_issuer").map_err(|m| Refusal::new(403, m))?;
+                    body_proven()?;
                     verified = true;
                 }
                 None if mode == crate::est_proxy::ClientCert::Required => {
@@ -796,12 +823,20 @@ impl Secrets {
             Op::Enroll => None,
             Op::Reenroll => {
                 let found = match &presented {
-                    // The certificate presented, onto any key: its key was proven in TLS, so the
-                    // same-key rule (a stand-in for that proof) isn't needed.
+                    // The certificate presented: its key was proven in TLS to the proxy, not to
+                    // rolld, so the binding's same-key rule holds as on a direct reenroll; onto a
+                    // new key only where the binding allows one, and only with a proof that covers
+                    // the CSR (v2), or whatever ends TLS on the way could put its own key there.
                     Some(old) => {
                         if old.names != names_json {
                             let had: Vec<String> = serde_json::from_str(&old.names).unwrap_or_default();
                             return Err(Refusal::new(403, format!("a reenroll renews the certificate presented with exactly its names ({}); this CSR has {}", had.join(", "), names.join(", "))));
+                        }
+                        if old.key != key {
+                            if live.renew_same_key {
+                                return Err(Refusal::new(403, format!("this EST binding renews onto the same key only, and the CSR's key isn't the one in {}: reenroll with that key, or enrol a new key with simpleenroll", old.serial)));
+                            }
+                            body_proven()?;
                         }
                         old.serial.clone()
                     }
