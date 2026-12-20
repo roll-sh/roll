@@ -35143,6 +35143,20 @@ the later arms; the counts are the server cgroup's user instructions, and the n1
 | Lane B foreign cores | 1.35 / 1.26, instruction comparison only |
 | Earlier PostgreSQL 18.6 references | ALTER TYPE 11.6 G, ADD volatile 8.3 G (`maint.sh`, CTAS setup) |
 
+## Direct float-to-numeric conversion in ALTER (cand/a364-4, 2026-12-20)
+
+| Plain dist, format 4 | Pair | G user instructions B/N/N/B | Peak anon + shmem MiB B/N/N/B | VmHWM MiB B/N/N/B |
+|---|---:|---|---|---|
+| `ALTER COLUMN c TYPE numeric` | 1 | 17.2982 / 14.3671 / 14.3671 / 17.2983 | 491.3 / 492.6 / 491.4 / 492.5 | 523.1 / 523.1 / 523.6 / 522.9 |
+| `ALTER COLUMN c TYPE numeric` | 2 | 17.2981 / 14.3673 / 14.3672 / 17.2982 | 491.4 / 493.2 / 491.4 / 492.6 | 523.4 / 523.4 / 523.4 / 523.4 |
+
+| Conditions | Reading |
+|---|---|
+| Builds | `tools/dist.sh`, previous measured base `a7ee5cddd4`, new `5e5484a471` (same delta as `956b3b3527`) |
+| Method | maint3, fresh copy per arm and cell, 900k live rows after DELETE, two indexes, server cgroup through 3 quiet seconds, 200 ms memory sampling |
+| Lane B foreign cores | 2.25 / 2.58, instruction comparison only |
+| Earlier PostgreSQL 18.6 reference | ALTER TYPE 11.6 G (`maint.sh`, CTAS setup) |
+
 ## Static result types: the TPC-H 22 (2026-12-20, agent 352)
 
 b50 = origin `b87a427ab4`, n50 = `7a466b5102` (cand/a352-50 on it). TPC-H SF1 on lane C (362's `tpch.sh`, copied to
