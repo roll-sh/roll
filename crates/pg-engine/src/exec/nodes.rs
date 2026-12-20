@@ -8961,6 +8961,31 @@ struct HashJoinNode {
     carried: Vec<usize>,
     left_plan: Arc<Plan>,
     batching: Option<Box<Batching>>,
+    /// The outer keys' values (as evaluated, not normalized) of the outer row `next_outer`
+    /// returned, evaluated there (its hash, its batch) or carried in its batch file: the
+    /// probe takes them, not evaluating them again (ExecHashJoin evaluates an outer row's hash
+    /// keys once, `ExecHashGetHashValue`).
+    okeys: Option<Vec<Value>>,
+    /// Whether some outer key isn't a column: an outer row of a later batch is saved with its
+    /// keys' values after its columns (`okeys`), as ExecHashJoinSaveTuple saves its hash
+    /// value. Decided at the first batched row.
+    store_keys: Option<bool>,
+    /// The outer keys that run something (a sub-select, a volatile or user function):
+    /// evaluated again for each candidate inner row of a hash join, as ExecScanHashBucket's
+    /// ExecQual of the hash clauses evaluates them (`key_reruns`).
+    rerun: Box<[usize]>,
+}
+
+/// Whether evaluating outer key `e` can be seen beside its value: it runs a sub-select, a
+/// volatile function or a user's (a NOTICE).
+fn key_reruns(e: &Expr) -> bool {
+    let mut v = false;
+    e.walk(&mut |x| match x {
+        Expr::Subquery(_) => v = true,
+        Expr::Call(d, ..) if d.volatility == 'v' || d.oid >= crate::catalog::FIRST_USER_OID => v = true,
+        _ => {}
+    });
+    v
 }
 
 /// The column a hash join's one outer key is, if any (create_hashjoin_plan's skew column:
@@ -9135,6 +9160,7 @@ impl HashJoinNode {
         need: Option<&[bool]>,
     ) -> Self {
         let (lnorm, rnorm) = super::pipe::norms(&lkeys, &rkeys);
+        let rerun: Box<[usize]> = lkeys.iter().enumerate().filter(|(_, e)| key_reruns(e)).map(|(i, _)| i).collect();
         let keep = join_keep(need, cond.as_ref(), nleft + nright);
         HashJoinNode {
             none: reads_none(keep.as_deref()),
@@ -9171,6 +9197,9 @@ impl HashJoinNode {
             outer_tuples: None,
             rare: meta.method == Some(crate::sql::plan::JoinMethod::Merge),
             spare: Vec::new(),
+            okeys: None,
+            store_keys: None,
+            rerun,
             merge_ended: false,
             inner_est: meta.hash_inner.filter(|_| meta.method != Some(crate::sql::plan::JoinMethod::Merge)),
             msim: (meta.method == Some(crate::sql::plan::JoinMethod::Merge)
@@ -9853,7 +9882,7 @@ impl HashJoinNode {
         };
         let fill_outer = matches!(self.kind, JoinKind::Left | JoinKind::Full | JoinKind::Anti);
         loop {
-            let (row, hash, tlen) = if b.hj.curbatch == 0 {
+            let (row, hash, tlen, keys) = if b.hj.curbatch == 0 {
                 let r = match self.first.take() {
                     Some(r) => r,
                     None => match self.left.next(ctx)? {
@@ -9868,38 +9897,47 @@ impl HashJoinNode {
                         }
                     },
                 };
-                if let Some(t) = &mut self.outer_tuples {
-                    t.push(&eval_all(&self.lkeys, &r, ctx)?, &r, ctx);
-                }
-                // (One key that is a column: hashed where it is, no vector made for it.)
-                let h = match &self.lkeys[..] {
+                // (One key that is a column: hashed where it is, no vector made for it. Others
+                // evaluated once, here: the probe takes them, `okeys`.)
+                let (h, keys) = match &self.lkeys[..] {
                     [Expr::Col(c, _)] if *c < r.len() => {
+                        if let Some(t) = &mut self.outer_tuples {
+                            t.push(std::slice::from_ref(&r[*c]), &r, ctx);
+                        }
                         if !fill_outer && r[*c].is_null() {
                             continue;
                         }
-                        super::pghash::combine(std::slice::from_ref(&r[*c]), &b.oktypes, Some(&b.cat))
+                        (super::pghash::combine(std::slice::from_ref(&r[*c]), &b.oktypes, Some(&b.cat)), None)
                     }
                     _ => {
                         let k = eval_all(&self.lkeys, &r, ctx)?;
+                        if let Some(t) = &mut self.outer_tuples {
+                            t.push(&k, &r, ctx);
+                        }
                         if !fill_outer && k.iter().any(Value::is_null) {
                             continue;
                         }
-                        super::pghash::combine(&k, &b.oktypes, Some(&b.cat))
+                        (super::pghash::combine(&k, &b.oktypes, Some(&b.cat)), Some(k))
                     }
                 };
-                (r, h, None)
+                (r, h, None, keys)
             } else {
                 let Some(rd) = b.outer.as_mut() else { return Ok(None) };
                 // (Into the vector of the outer row the probe finished, `spare`.)
                 let mut r = std::mem::take(&mut self.spare);
                 match b.hj.read_into(rd, &mut r)? {
-                    Some((h, len)) => (r, h, Some(len as i64)),
+                    Some((h, len)) => {
+                        // (Its keys' values after its columns, when it was saved with them.)
+                        let keys = (self.store_keys == Some(true)).then(|| r.split_off(r.len() - self.lkeys.len()));
+                        (r, h, Some(len as i64), keys)
+                    }
                     None => return Ok(None),
                 }
             };
             let batch = b.hj.batch_of(hash);
             // (A skew bucket's outer rows are batch 0's, whatever their batch.)
             if batch == b.hj.curbatch || b.hj.skew_bucket(hash).is_some() {
+                self.okeys = keys;
                 return Ok(Some(row));
             }
             ctx.check()?;
@@ -9927,6 +9965,12 @@ impl HashJoinNode {
                     }
                 },
             };
+            // (Saved with its keys' values when some key isn't a column: ExecHashJoinSaveTuple
+            // saves the hash value, and nothing evaluates the keys again.)
+            let store = *self.store_keys.get_or_insert_with(|| self.lkeys.iter().any(|e| !matches!(e, Expr::Col(..))));
+            if store && let Some(k) = keys {
+                row.extend(k);
+            }
             b.hj.save_outer(batch, hash, &row, tlen, ctx)?;
         }
     }
@@ -10175,22 +10219,30 @@ impl HashJoinNode {
                 match next {
                     Some(l) => {
                         ctx.check()?;
-                        // (The probe's key in one vector for all rows.)
+                        // (The probe's key in one vector for all rows: the values `next_outer`
+                        // evaluated (`okeys`), else evaluated here, once.)
                         let mut k = std::mem::take(&mut self.kbuf);
                         k.clear();
-                        for (e, n) in self.lkeys.iter().zip(&self.lnorm) {
-                            k.push(super::pipe::norm(eval(e, &l, ctx)?, *n));
+                        match self.okeys.take() {
+                            Some(raw) => k.extend(raw.into_iter().zip(&self.lnorm).map(|(v, n)| super::pipe::norm(v, *n))),
+                            None if self.rare && !batched && self.outer_tuples.is_some() => {
+                                let raw = eval_all(&self.lkeys, &l, ctx)?;
+                                if let Some(t) = &mut self.outer_tuples {
+                                    t.push(&raw, &l, ctx);
+                                }
+                                k.extend(raw.into_iter().zip(&self.lnorm).map(|(v, n)| super::pipe::norm(v, *n)));
+                            }
+                            None => {
+                                for (e, n) in self.lkeys.iter().zip(&self.lnorm) {
+                                    k.push(super::pipe::norm(eval(e, &l, ctx)?, *n));
+                                }
+                            }
                         }
-                        // (EXPLAIN ANALYZE's per-row work, a merge join's walk or the outer
-                        // rows' tuples (`next_outer` has them when batched): one test a row
-                        // otherwise.)
-                        if self.rare {
-                            if !batched && let Some(t) = &mut self.outer_tuples {
-                                t.push(&eval_all(&self.lkeys, &l, ctx)?, &l, ctx);
-                            }
-                            if self.msim.is_some() {
-                                self.merge_reads(Some(&k), Some(&l[..]), ctx)?;
-                            }
+                        // (EXPLAIN ANALYZE's per-row work, a merge join's walk (the outer rows'
+                        // tuples are pushed above, or by `next_outer` when batched): one test a
+                        // row otherwise.)
+                        if self.rare && self.msim.is_some() {
+                            self.merge_reads(Some(&k), Some(&l[..]), ctx)?;
                         }
                         if self.merge
                             && matches!(self.kind, JoinKind::Inner | JoinKind::Semi)
@@ -10240,9 +10292,17 @@ impl HashJoinNode {
             // (Only a right or full join reads which inner rows matched, for its NULL-extended
             // ones: a store a candidate otherwise, 0.8% of agent 361's chain of twelve joins.)
             let track = matches!(self.kind, JoinKind::Right | JoinKind::Full);
+            // (A hash join's outer keys that run something: evaluated for each candidate, as
+            // ExecScanHashBucket evaluates the hash clauses, `rerun`.)
+            let rerun = !self.merge && !self.rerun.is_empty();
             while *i < span.1 {
                 let j = t.cand(*span, *i);
                 *i += 1;
+                if rerun {
+                    for &x in self.rerun.iter() {
+                        eval(&self.lkeys[x], l, ctx)?;
+                    }
+                }
                 // (Nothing above reads the joined row: one of no columns, `reads_none`.)
                 let combined = match none {
                     true => Vec::new(),
