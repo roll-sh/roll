@@ -238,6 +238,40 @@ Index Only Scan using a352dr_dd_i on public.a352dr
   Index Cond: (a352dr.dd = 7)
 -- EXPLAIN
 
+> EXPLAIN (VERBOSE, COSTS OFF) SELECT coalesce(dd, d2), coalesce(d0, d0), CASE WHEN x > 1 THEN dd ELSE d0 END, greatest(dd, d2) FROM a352dr WHERE x = 5
+QUERY PLAN:text
+Seq Scan on public.a352dr
+  Output: COALESCE((dd)::integer, (d2)::integer), COALESCE(d0, d0), CASE WHEN (x > 1) THEN (dd)::integer ELSE (d0)::integer END, GREATEST((dd)::integer, (d2)::integer)
+  Filter: (a352dr.x = 5)
+-- EXPLAIN
+
+> EXPLAIN (VERBOSE, COSTS OFF) SELECT x FROM a352dr a WHERE x < 3 AND EXISTS (SELECT 1 FROM a352dr b WHERE b.d0 = a.dd + b.x)
+QUERY PLAN:text
+Nested Loop Semi Join
+  Output: a.x
+  Join Filter: ((b.d0)::integer = ((a.dd)::integer + b.x))
+  ->  Seq Scan on public.a352dr a
+        Output: a.x, a.dd, a.d0, a.tt, a.d2, a.da
+        Filter: (a.x < 3)
+  ->  Materialize
+        Output: b.d0, b.x
+        ->  Seq Scan on public.a352dr b
+              Output: b.d0, b.x
+-- EXPLAIN
+
+> EXPLAIN (VERBOSE, COSTS OFF) SELECT x, (SELECT max(b.x) FROM a352dr b WHERE b.dd > a.d0) FROM a352dr a WHERE x < 3
+QUERY PLAN:text
+Seq Scan on public.a352dr a
+  Output: a.x, (SubPlan 1)
+  Filter: (a.x < 3)
+  SubPlan 1
+    ->  Aggregate
+          Output: max(b.x)
+          ->  Index Scan using a352dr_dd_i on public.a352dr b
+                Output: b.x, b.dd, b.d0, b.tt, b.d2, b.da
+                Index Cond: ((b.dd)::integer > (a.d0)::integer)
+-- EXPLAIN
+
 > DROP VIEW a352dr_v
 -- DROP VIEW
 
