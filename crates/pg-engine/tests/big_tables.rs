@@ -498,6 +498,48 @@ fn integer_key_builds_read_stored_rows() {
     });
 }
 
+/// A savepoint forces the row-at-a-time build. Compare its entire btree image
+/// (prefix sizes, postings and TIDs included) with both sorted-run builds.
+#[test]
+fn modelled_integer_builds_match_the_serial_tree() {
+    let dir = tempfile::tempdir().unwrap();
+    let eng = open(dir.path());
+    let mut s = eng.connect(1, "postgres", "postgres", "t").unwrap();
+    run(&mut s, "CREATE TABLE mi (id int, a smallint, b bigint, d date, pad text) WITH (autovacuum_enabled = off);
+         INSERT INTO mi SELECT i, CASE WHEN i % 53 <> 0 THEN (i % 23 - 11)::smallint END,
+            (i::bigint - 3000) * 5000000000, date '1990-01-01' + i % 31, repeat('x', 200)
+            FROM generate_series(1, 6000) i;
+         ALTER TABLE mi ADD COLUMN late int DEFAULT 7;
+         UPDATE mi SET late = -1 WHERE id % 17 = 0;
+         SET min_parallel_table_scan_size = 0");
+    let table = table_oid(&mut s, "mi");
+    let mut reference = None;
+    for (workers, savepoint) in [(0, true), (0, false), (2, false)] {
+        run(&mut s, &format!("SET max_parallel_maintenance_workers = {workers}"));
+        if savepoint {
+            run(&mut s, "BEGIN;\nSAVEPOINT build");
+        }
+        run(&mut s, "CREATE INDEX mi_ad ON mi (a, d);
+             CREATE UNIQUE INDEX mi_ab ON mi (a, b);
+             CREATE INDEX mi_late ON mi (id, late)");
+        if savepoint {
+            run(&mut s, "COMMIT");
+        }
+        let mut image = Vec::new();
+        for name in ["mi_ad", "mi_ab", "mi_late"] {
+            let index = table_oid(&mut s, name);
+            pg_engine::exec::sizing::with_btree(table, index, &s.state.db, |b| b.write_image(&mut image)).unwrap();
+        }
+        run(&mut s, "SET enable_seqscan = off");
+        let matches = rows(&mut s, "SELECT id, late FROM mi WHERE id BETWEEN 10 AND 35 ORDER BY id");
+        run(&mut s, "RESET enable_seqscan");
+        let e = s.query("CREATE UNIQUE INDEX mi_bad ON mi (a, d) NULLS NOT DISTINCT").unwrap_err();
+        let result = (image, matches, e.code, e.detail.clone());
+        assert!(reference.get_or_insert_with(|| result.clone()) == &result, "{workers} workers");
+        run(&mut s, "DROP INDEX mi_ad, mi_ab, mi_late");
+    }
+}
+
 /// What bulk statements leave in the heap model when their rows past the first few are
 /// modelled at the end (`sizing::with_defer_after`): the same TIDs and sizes as modelled row
 /// by row, for COPY and INSERT … SELECT, a failed COPY, and loads past the model's size
