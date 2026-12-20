@@ -46749,6 +46749,18 @@ instructions, peak 595–597 to 372–377 MiB. Diagnostic only at 7.11 foreign c
 Still 2.49 G above 18.6's 8.9 G. Next look at duplicate layout and sorting. ALTER TYPE,
 ADD COLUMN volatile and CTAS remain open (baseline 23.715 / 17.137 / 4.774 G).
 
+**CLUSTER batch scan, radix sort and single heap layout** (cand/a364-2, 2026-12-20).
+Read current versions for a plain btree in batches. Sort entry prefixes and row positions,
+breaking ties with the full entry including row id. Keep the general path for heap sorts,
+expressions, primary-key storage and older snapshots. Above the model limit the copy now
+places each tuple directly in its final estimate, sharing lengths with the live heap packer.
+Index builds and storage format are unchanged. big_tables compares all 1,200 TIDs against a
+modelled heap sort at fillfactor 65 with NULLs and long mixed-direction keys. Breaking prefix
+ties by input order fails on row one. Checked builds still verify placement and measures.
+Two plain dist pairs on lane B (3.74 / 3.67 foreign cores) averaged 11.390 to 8.243 G user
+instructions, below the 18.6 reference of 8.9 G. Peak anon + shmem averaged 400 to 365 MiB.
+No timing claim. Next are ALTER TYPE, ADD COLUMN volatile and CREATE TABLE AS.
+
 **parallel_scan's big tables, a tenth the size** (cand/a363-18). tests/parallel_scan.rs is the
 gate's longest binary (361 s on one thread: its tests run one at a time, they read process-wide
 counters), and seven of its tests load 420,000 rows. The first two, parallel_scans_match_serial
