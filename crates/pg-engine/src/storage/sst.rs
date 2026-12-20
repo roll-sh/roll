@@ -795,7 +795,7 @@ impl SstWriter {
             v2,
             zc: None,
             b2: Block2::default(),
-            rlog: RLOG,
+            rlog: WRITE_RLOG,
             block_target: None,
             raw1: 0,
             hashes: Vec::new(),
@@ -1744,6 +1744,10 @@ pub(super) const KEY: usize = 32;
 /// (Format 2 records its interval in each block, `Block::rlog`: this is what it writes.)
 const RLOG: u8 = 4;
 const RESTART: usize = 1 << RLOG;
+/// The restart interval's log format 2's blocks are written with (recorded in each block,
+/// `Block::rlog`; `RLOG` stays what older formats' blocks are decoded with). EXPERIMENT (agent
+/// 356): 3, a whole key every 8 entries, so a point read's seek walks half as many.
+const WRITE_RLOG: u8 = 3;
 
 /// A block as the cache holds it: its entries in a compact form of the file's (values are
 /// slices of them), a whole key every `RESTART` entries, and where those entries start.
