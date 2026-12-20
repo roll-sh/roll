@@ -725,6 +725,16 @@ async fn command(
     // A bot's trusted turn on its own sandbox runs its threads in full_access (docs/code/bots.md,
     // "Its own sandbox"); every other agent caller is held to auto_edit. The daemon holds a lowered
     // turn's threads at auto_edit whatever this says.
+    // A bot's turn reaches this route before it's lowered for `TURN_COMMANDS` only (their replies
+    // are an id or Ok): any other command lowers it first, or is held (`bots::lower`).
+    let kind = b["command"]["type"].as_str().unwrap_or_default().to_string();
+    if caller.bot().is_some_and(|b| b.turn.is_some())
+        && !crate::bots::lower::TURN_COMMANDS.contains(&kind.as_str())
+        && let Some(bearer) = crate::mcp::bearer(&headers)
+        && !crate::bots::lower::before_outside(&code, crate::bots::lower::Holder::Token(crate::hash_token(&bearer))).await
+    {
+        return Ok(crate::bots::lower::held());
+    }
     let full_access = caller.agent().is_some() && super::policy::full_access(&code, &caller, crate::mcp::bearer(&headers).as_deref(), &m)?;
     // The wire's default for a person is full_access. Give agent callers the most they may have
     // by default, while keeping explicit requests subject to the same policy below.
@@ -814,8 +824,20 @@ async fn command(
     // turn's threads and forks are its (`bot.lower` reaches them), and an agent's fork runs in what
     // the agent may have at most.
     let turn = caller.bot().and_then(|b| b.turn.clone());
+    // A turn's threads and words go only to a daemon that keeps them the turn's (hello's
+    // `bot.lower`): an older one drops the tag, and with it every check of it.
+    if turn.is_some()
+        && matches!(kind.as_str(), "thread.create" | "thread.fork" | "message.send" | "message.edit" | "message.promote" | "message.reorder")
+        && !m.info.as_ref().is_some_and(|i| i.has(agent_proto::feature::BOT_LOWER))
+    {
+        return Err(Error::Conflict(format!("{} runs an older roll that can't keep a bot's turn's threads apart: update roll there", m.name)));
+    }
     match &mut req.command {
-        agent_proto::Command::ThreadCreate { bot_turn, .. } | agent_proto::Command::MessageSend { bot_turn, .. } => *bot_turn = turn.clone(),
+        agent_proto::Command::ThreadCreate { bot_turn, .. }
+        | agent_proto::Command::MessageSend { bot_turn, .. }
+        | agent_proto::Command::MessageEdit { bot_turn, .. }
+        | agent_proto::Command::MessagePromote { bot_turn, .. }
+        | agent_proto::Command::MessageReorder { bot_turn, .. } => *bot_turn = turn.clone(),
         agent_proto::Command::ThreadFork { bot_turn, runtime_mode, .. } => {
             *bot_turn = turn.clone();
             *runtime_mode = caller.agent().is_some().then(|| super::policy::default_runtime(full_access));

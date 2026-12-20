@@ -1635,7 +1635,15 @@ async fn a_bots_turn_messages_only_its_own_threads() {
     let persons = made(w.run(create(None)).await);
     let send = |thread: &ThreadId| Command::MessageSend { thread: thread.clone(), text: "go".into(), attachments: Vec::new(), mode: SendMode::Queue, bot_turn: Some("btn_1".into()) };
     assert!(matches!(w.run(send(&mine)).await, Reply::Created { .. }));
+    let turn = || Some("btn_1".to_string());
     for other in [&earlier, &persons] {
         assert!(is_err(&w.run(send(other)).await, ErrorCode::Invalid), "{other}");
+        // Nor by changing, moving or sending now a message queued there.
+        let edit = Command::MessageEdit { thread: other.clone(), message: "msg_x".into(), text: "now this".into(), attachments: None, bot_turn: turn() };
+        let promote = Command::MessagePromote { thread: other.clone(), message: "msg_x".into(), bot_turn: turn() };
+        let reorder = Command::MessageReorder { thread: other.clone(), message: "msg_x".into(), before: None, bot_turn: turn() };
+        for c in [edit, promote, reorder] {
+            assert!(matches!(w.run(c).await, Reply::Error(ReplyError { code: ErrorCode::Invalid, ref message }) if message.contains("only to its own threads")), "{other}");
+        }
     }
 }

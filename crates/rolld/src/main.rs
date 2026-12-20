@@ -1391,9 +1391,6 @@ async fn run_with(mut args: Args) -> anyhow::Result<()> {
         // Automations (bots' turns among them) start only now: a held turn read before the orgs
         // were plugged in saw its asker reach nothing and was refused.
         c.code.release_automations();
-    } else {
-        // No roll code, so no bot's turn holds a grant: nothing to wait for before outside text.
-        access.set_grant_events(std::sync::Arc::new(platform::NoBots));
     }
     // A press on one of roll apps' cards in chat is a request through the gate as that person.
     if let Some(a) = &apps {

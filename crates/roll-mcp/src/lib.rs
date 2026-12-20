@@ -1253,6 +1253,21 @@ async fn process(ctx: &Arc<Ctx>, messages: Vec<Value>) -> Vec<Value> {
         }
         let (Some(method), Some(id)) = (msg.get("method").and_then(Value::as_str), msg.get("id").cloned()) else { continue };
         let params = msg.get("params").cloned().unwrap_or(Value::Null);
+        // A bot's turn's grant: anything past the handshake and the list of tools (an upstream's
+        // resources, prompts and completions too) waits for roll code to lower its turn, so its
+        // threads in full_access ask before a command (docs/code/bots.md, "Its own sandbox").
+        if let (Principal::Grant(g), Some(access)) = (&ctx.principal, &ctx.m.config.access)
+            && g.kind != roll_auth::GrantKind::Session
+            && !matches!(method, "initialize" | "ping" | "server/discover" | "tools/list")
+            && !access.before_serving(&g.id).await
+        {
+            responses.push(if method == "tools/call" {
+                rpc_result(id, json!({ "content": [{ "type": "text", "text": lockdown::HELD }], "structuredContent": { "held": true, "error": lockdown::HELD }, "isError": true }))
+            } else {
+                rpc_error(id, -32000, lockdown::HELD.to_string())
+            });
+            continue;
+        }
         // The tags it sends back for an experimental ETag, checked before anything is read.
         let asked = match (ctx.etags && early::TAGGED.contains(&method)).then(|| early::asked(&ctx.headers, &params)) {
             Some(Err(why)) => {
@@ -2369,9 +2384,7 @@ fn egress(ctx: &Ctx, name: &str) -> bool {
 /// as), with where it came from (roll, or the upstream). A person's session is a person, and the
 /// operator holds no grant: neither is marked. An error marks only outside text it carries (an
 /// upstream's error, a database's error about customer data), never private data. `true`: the
-/// answer brings outside text a bot's turn's threads couldn't be made to ask first for (roll code
-/// says, `Access::before_outside`), so it's withheld; the mark and that wait share one bound
-/// ([`lockdown::HELD_WAIT`]).
+/// `untrusted` mark couldn't be written in time ([`lockdown::HELD_WAIT`]), so the answer is held.
 async fn mark_flow(ctx: &Ctx, name: &str, args: &Value, result: &Value, outside: &[&str], from: AnswerFrom<'_>) -> bool {
     let (Principal::Grant(g), Some(access)) = (&ctx.principal, &ctx.m.config.access) else { return false };
     if g.kind == roll_auth::GrantKind::Session || result["structuredContent"]["status"] == "approval_pending" {
@@ -2409,13 +2422,9 @@ async fn mark_flow(ctx: &Ctx, name: &str, args: &Value, result: &Value, outside:
             _ if data => format!("{name}, data from the user's systems"),
             _ => format!("{name}, text by someone outside"),
         };
-        // The mark and the wait for a bot's turn's threads to ask first: one bound for both.
-        held = !tokio::time::timeout(lockdown::HELD_WAIT, async {
-            access.mark(&g.id, roll_access::flow::Mark::Untrusted, &what).await;
-            access.before_outside(&g.id).await
-        })
-        .await
-        .unwrap_or(false);
+        // A mark that isn't in holds the answer (a bot's turn was lowered before it got here:
+        // `Access::before_serving`, by method, never by what an answer holds).
+        held = !tokio::time::timeout(lockdown::HELD_WAIT, access.mark(&g.id, roll_access::flow::Mark::Untrusted, &what)).await.unwrap_or(false);
     }
     // What roll apps answered about one service is that service's (docs/mcp.md, "Flow guard", "A
     // service's own deploy"): its own deploy can go on after reading it.

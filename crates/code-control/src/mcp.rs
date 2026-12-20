@@ -2225,13 +2225,12 @@ async fn answer(m: &Mcp, headers: &HeaderMap, name: &str, args: &Value, conn: &c
     let lockdown = conn.lockdown;
     if let (Some(g), Some(b)) = (&guard, &bearer) {
         let outside = g.brings_outside(&result, lockdown);
-        // The marks (in the database: off the runtime), and for an answer bringing outside text, the
-        // wait for its bot turn's threads in full_access to ask before a command (docs/code/bots.md,
-        // "Its own sandbox"): one bound for all of it. Not marked, not lowered in time, or unknown:
-        // withheld.
+        // The marks, in the database off the runtime. A bot's turn was lowered before this route ran
+        // (`bots::lower::before_serving`); an answer bringing outside text whose mark isn't in
+        // within the bound is held.
         let (g2, b2, args2, result2) = (g.clone(), b.clone(), args.clone(), result.clone());
         let work = async move {
-            let marked = match tokio::task::spawn_blocking(move || g2.mark(&b2, &args2, &reads, &result2, lockdown)).await {
+            match tokio::task::spawn_blocking(move || g2.mark(&b2, &args2, &reads, &result2, lockdown)).await {
                 Ok(Ok(true)) => {
                     m.maybe_prune(crate::db::now());
                     true
@@ -2245,10 +2244,12 @@ async fn answer(m: &Mcp, headers: &HeaderMap, name: &str, args: &Value, conn: &c
                     tracing::warn!(tool = %name, error = %e, "the flow guard's marks weren't written");
                     false
                 }
-            };
-            !outside || (marked && crate::bots::lower::before_outside(&m.code, crate::bots::lower::Holder::Token(g.token_hash().to_string())).await)
+            }
         };
-        let release = if outside { tokio::time::timeout(roll_auth::lockdown::HELD_WAIT, work).await.unwrap_or(false) } else { work.await };
+        let release = if outside { tokio::time::timeout(roll_auth::lockdown::HELD_WAIT, work).await.unwrap_or(false) } else {
+            work.await;
+            true
+        };
         if !release {
             let text = roll_auth::lockdown::HELD;
             result = json!({ "content": [{ "type": "text", "text": text }], "structuredContent": { "held": true, "error": text }, "isError": true });

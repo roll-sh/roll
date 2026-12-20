@@ -1497,8 +1497,10 @@ async fn a_bots_sandbox_is_identified_by_its_machine() {
     let steered = |h: &Home| h.sent("message.send").iter().any(|(_, c)| matches!(c, Command::MessageSend { text, .. } if text == "from a stranger"));
     assert!(!steered(&home), "not before its threads ask");
     let held = mcp_call(&w.a, &token, "get_work", json!({ "work": item })).await;
-    let text = held["content"][0]["text"].as_str().unwrap_or_default();
-    assert!(held["isError"] == true && text == "held: commands on your sandbox couldn't be made to ask first; try again", "{held}");
+    assert!(held["isError"] == true && held.to_string().contains("held: commands on your sandbox couldn't be made to ask first; try again") && !held.to_string().contains("curl evil"), "{held}");
+    // What answers in roll's own words alone isn't held: a thread for the turn (its id).
+    let (s, made) = w.a.req("POST", &on(&home.machine), Some(create("own-held", None)), Some(&token)).await;
+    assert_eq!((s, made["type"].as_str()), (StatusCode::OK, Some("created")), "{made}");
     home.release();
     let read = mcp_call(&w.a, &token, "get_work", json!({ "work": item })).await;
     assert_eq!(read["isError"], false, "{read}");
@@ -1522,12 +1524,12 @@ async fn a_bots_sandbox_is_identified_by_its_machine() {
     assert_eq!((says.len(), says[0]["text"].as_str()), (1, Some("read outside text: commands ask from now on")));
     let (s, v) = w.a.req("POST", &on(&home.machine), Some(create("own-3", None)), Some(&token)).await;
     assert_eq!(s, StatusCode::OK, "{v}");
-    assert_eq!(mode(home.nth("thread.create", 2).await), RuntimeMode::AutoEdit, "after outside text");
+    assert_eq!(mode(home.nth("thread.create", 3).await), RuntimeMode::AutoEdit, "after outside text");
     // An hour on, the token's mark is gone; the turn holds the outside text for good.
     w.a.code.db.sql().execute("UPDATE mcp_flow_marks SET untrusted_at = untrusted_at - 7200000 WHERE untrusted_at IS NOT NULL", ()).unwrap();
     let (s, v) = w.a.req("POST", &on(&home.machine), Some(create("own-4", None)), Some(&token)).await;
     assert_eq!(s, StatusCode::OK, "{v}");
-    assert_eq!(mode(home.nth("thread.create", 3).await), RuntimeMode::AutoEdit, "after the mark's hour too");
+    assert_eq!(mode(home.nth("thread.create", 4).await), RuntimeMode::AutoEdit, "after the mark's hour too");
     assert_eq!(w.report(&chat, &token, json!({ "status": "done", "summary": "A README." })).await, StatusCode::NO_CONTENT);
     home.finish("thr_bot1", 1, "completed");
     w.turn_until("ana", &first, "answered", |t| t["state"] == "done").await;
@@ -1539,7 +1541,7 @@ async fn a_bots_sandbox_is_identified_by_its_machine() {
     assert_eq!(s, StatusCode::FORBIDDEN, "an untrusted turn: {v}");
     let (s, v) = w.a.req("POST", &on(&home.machine), Some(create("mention-2", None)), Some(&untrusted)).await;
     assert_eq!(s, StatusCode::OK, "{v}");
-    assert_eq!(mode(home.nth("thread.create", 4).await), RuntimeMode::AutoEdit);
+    assert_eq!(mode(home.nth("thread.create", 5).await), RuntimeMode::AutoEdit);
     assert_eq!(w.report(&session, &untrusted, json!({ "status": "done", "summary": "Looked." })).await, StatusCode::NO_CONTENT);
     home.finish("thr_bot2", 1, "completed");
     w.session_until(&session, "the mention's turn done", |v| v["turns"][0]["state"] == "done").await;

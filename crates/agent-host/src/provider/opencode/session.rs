@@ -351,6 +351,45 @@ impl Inner {
         session_path(&self.session, rest)
     }
 
+    /// Stop everything this session runs on the shared server, for certain ([`Session::stop`]).
+    async fn stop_everything(&self) -> anyhow::Result<()> {
+        let (children, running) = {
+            let mut s = self.state.lock().unwrap();
+            let running = !s.tr.quiet();
+            (s.tr.interrupting(), running)
+        };
+        for child in children {
+            match tokio::time::timeout(INTERRUPT_TIMEOUT, self.client().send(reqwest::Method::POST, &session_path(&child, "/interrupt"), None)).await {
+                Ok(Ok(())) => {}
+                Ok(Err(e)) => bail!("its agent {child} couldn't be interrupted: {e}"),
+                Err(_) => bail!("its agent {child} didn't answer the interrupt"),
+            }
+        }
+        if !running {
+            return Ok(());
+        }
+        match tokio::time::timeout(INTERRUPT_TIMEOUT, self.client().send(reqwest::Method::POST, &self.path("/interrupt"), None)).await {
+            Ok(Ok(())) => {}
+            Ok(Err(e)) => bail!("its turn couldn't be interrupted: {e}"),
+            Err(_) => bail!("its turn didn't answer the interrupt"),
+        }
+        let deadline = tokio::time::Instant::now() + STRAY_WAIT;
+        loop {
+            let changed = self.changed.notified();
+            tokio::pin!(changed);
+            changed.as_mut().enable();
+            if self.state.lock().unwrap().tr.quiet() {
+                return Ok(());
+            }
+            if tokio::time::timeout_at(deadline, changed).await.is_err() {
+                if self.state.lock().unwrap().tr.quiet() {
+                    return Ok(());
+                }
+                bail!(STILL_STOPPING);
+            }
+        }
+    }
+
     /// An execution OpenCode started by itself (a report after an interrupted turn) must stop
     /// before a new turn, or its end would end the new one.
     async fn settle_stray(&self) -> anyhow::Result<()> {
@@ -656,16 +695,14 @@ impl Session for OpenCodeSession {
         Ok(())
     }
 
-    /// The turn runs on a server other sessions share, which closing leaves running: it's
-    /// interrupted, and seen idle, before the session closes; else this fails.
+    /// The turn runs on a server other sessions share, which closing leaves running: every agent's
+    /// execution and the session's own are interrupted, each interrupt answered, and the session
+    /// seen quiet (no execution, no turn open: a prompt sent but not started counts) before it
+    /// closes. Anything short of that fails, and the session stays as it was.
     async fn stop(&self) -> anyhow::Result<()> {
-        let children = self.inner.state.lock().unwrap().tr.interrupting();
-        for child in children {
-            let _ = tokio::time::timeout(INTERRUPT_TIMEOUT, self.inner.client().send(reqwest::Method::POST, &session_path(&child, "/interrupt"), None)).await;
-        }
-        let stopped = self.inner.settle_stray().await;
+        self.inner.stop_everything().await?;
         self.close().await;
-        stopped
+        Ok(())
     }
 
     async fn close(&self) {

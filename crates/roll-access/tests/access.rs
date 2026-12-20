@@ -7113,3 +7113,39 @@ async fn outside_text_is_held_while_nobody_listens_for_bots_turns() {
     d.access.set_grant_events(Arc::new(Heard::default()));
     assert!(d.access.before_outside("rlt_any").await, "a listener with nothing to wait for: goes out");
 }
+
+/// roll code, holding a turn's requests while it can't lower the turn (`before_outside`).
+#[derive(Default)]
+struct Lowering(std::sync::atomic::AtomicBool);
+
+impl roll_access::turns::GrantEvents for Lowering {
+    fn asked(&self, _: &roll_access::store::Approval) {}
+    fn created(&self, _: &str, _: &roll_access::turns::Made) {}
+    fn marked(&self, _: &str, _: bool, _: &str) {}
+    fn decided(&self, _: &roll_access::store::Approval) {}
+    fn before_outside(&self, _: &str) -> std::pin::Pin<Box<dyn std::future::Future<Output = bool> + Send + 'static>> {
+        let held = self.0.load(std::sync::atomic::Ordering::SeqCst);
+        Box::pin(async move { !held })
+    }
+}
+
+/// A bot's turn's grant reaches no product before roll code lowered its turn (docs/code/bots.md,
+/// "Its own sandbox"): while roll code can't, every route is refused "held" before the product
+/// runs, whatever it would answer; once it can, the route runs.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_turns_grant_is_held_until_its_turn_is_lowered() {
+    let d = Daemon::new(200);
+    let lowering = Arc::new(Lowering::default());
+    d.access.set_grant_events(lowering.clone());
+    d.people.add("usr_ana", "ana");
+    d.people.set_admin("usr_ana", true);
+    let rules = serde_json::from_value::<roll_auth::scope::Scope>(json!([{ "product": "workspace", "resources": "*", "actions": { "read": "allow", "write": "allow" } }])).unwrap();
+    let new = roll_access::store::NewGrant { name: "bot @rev · btn_1".into(), rules, ..Default::default() };
+    let (_, token) = d.access.mint_turn(new, code_sql::now_ms() + 60_000, Some("usr_ana"), "bot_rev", Some("usr_ana"), None).await.unwrap();
+    lowering.0.store(true, std::sync::atomic::Ordering::SeqCst);
+    let (s, held) = tool_call(&d, &token, Method::POST, "/v1/workspace/projects", Some(json!({ "name": "shop" })), &[]).await;
+    assert_eq!((s, held["code"].as_str()), (StatusCode::CONFLICT, Some("held")), "{held}");
+    lowering.0.store(false, std::sync::atomic::Ordering::SeqCst);
+    let (s, made) = tool_call(&d, &token, Method::POST, "/v1/workspace/projects", Some(json!({ "name": "shop" })), &[]).await;
+    assert_eq!(s, StatusCode::CREATED, "{made}");
+}

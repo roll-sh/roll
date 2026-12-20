@@ -31,6 +31,18 @@ pub(crate) const WAIT: Duration = roll_auth::lockdown::HELD_WAIT;
 /// The receipt's kind (`bot_actions.kind`).
 const KIND: &str = "turn.lowered";
 
+/// Once, at the upgrade: turns that had started and not ended (any of them may run threads in
+/// `full_access`) get `full_on`, the machine they run on, so they're lowered like any other before
+/// they're served anything ([`before_outside`]), never taken as having nothing to lower.
+pub(crate) fn legacy_turns(c: &Conn<'_>) -> code_sql::Result<()> {
+    c.execute(
+        "UPDATE bot_turns SET full_on = (SELECT s.machine_id FROM bot_sessions s WHERE s.id = bot_turns.session_id) \
+         WHERE full_on IS NULL AND lowered_at IS NULL AND started_at IS NOT NULL AND ended_at IS NULL",
+        (),
+    )?;
+    Ok(())
+}
+
 /// Inside a write: turn `turn` read outside text. It holds it for good: `trusted_turn` is `false`
 /// from now on (after the mark's hour too), and its chat's later turns that go on from it inherit
 /// it.
@@ -114,13 +126,19 @@ fn find(code: &Code, holder: &Holder) -> crate::Result<Option<Found>> {
     };
     let Some(turn) = turn else { return Ok(None) };
     let row = sql.write(|c| -> code_sql::Result<Option<TurnRow>> {
-        mark(c, &turn)?;
-        c.query_row(
-            "SELECT t.full_on, t.lowered_at IS NOT NULL, m.owner_id FROM bot_turns t LEFT JOIN agent_machines m ON m.id = t.full_on WHERE t.id = ?",
-            [turn.as_str()],
-            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
-        )
-        .optional()
+        let row: Option<TurnRow> = c
+            .query_row(
+                "SELECT t.full_on, t.lowered_at IS NOT NULL, m.owner_id FROM bot_turns t LEFT JOIN agent_machines m ON m.id = t.full_on WHERE t.id = ?",
+                [turn.as_str()],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+            .optional()?;
+        // A turn that may run threads in full_access, about to be lowered: it holds outside text
+        // for good from here (never full_access again, after the mark's hour too).
+        if row.as_ref().is_some_and(|(full_on, lowered, _)| full_on.is_some() && !lowered) {
+            mark(c, &turn)?;
+        }
+        Ok(row)
     })?;
     let lower = match row {
         Some((Some(machine), false, Some(owner))) => Some((machine, owner)),
@@ -186,6 +204,47 @@ fn lowered(code: &Code, turn: &str) -> crate::Result<Option<String>> {
     })?)
 }
 
+/// The routes a bot's turn's token reaches before its turn is lowered: those whose answer is only
+/// roll's own words. Its report (an empty 204), and the agents' command route for
+/// [`TURN_COMMANDS`] (answered with an id or Ok; its handler lowers first for any other command).
+/// Every other route waits for the lowering ([`before_serving`]), by route, never by what an answer
+/// holds.
+pub(crate) const SERVES_ROLLS_OWN: &[(&str, &str)] = &[
+    ("POST", "/v1/code/agents/{owner}/bots/{handle}/sessions/{id}/report"),
+    ("POST", "/v1/code/agents/{owner}/machines/{machine}/commands"),
+];
+
+/// The commands a turn sends before it's lowered (their replies are an id or Ok).
+pub(crate) const TURN_COMMANDS: &[&str] = &["thread.create", "thread.fork", "thread.configure", "message.send", "run.interrupt"];
+
+/// What a held request answers.
+pub(crate) fn held() -> axum::response::Response {
+    use axum::response::IntoResponse;
+    (axum::http::StatusCode::CONFLICT, axum::Json(json!({ "error": roll_auth::lockdown::HELD, "code": "held" }))).into_response()
+}
+
+/// Before roll code serves a bot's turn's token anything but [`SERVES_ROLLS_OWN`]: the turn holds
+/// outside text for good, and a turn that may run threads in full_access is lowered on its
+/// daemon first ([`before_outside`]); no word in time: held, before the route runs.
+pub(crate) async fn before_serving(axum::extract::State(code): axum::extract::State<Arc<Code>>, req: axum::extract::Request, next: axum::middleware::Next) -> axum::response::Response {
+    let route = req.extensions().get::<axum::extract::MatchedPath>().map(|m| m.as_str().to_string()).unwrap_or_default();
+    if SERVES_ROLLS_OWN.iter().any(|(m, r)| *m == req.method().as_str() && *r == route) {
+        return next.run(req).await;
+    }
+    let Some(bearer) = crate::mcp::bearer(req.headers()) else { return next.run(req).await };
+    let hash = crate::hash_token(&bearer);
+    // Only a turn's token waits (one indexed read, as resolving the caller does); unknown holds.
+    match code.db.sql().query_row("SELECT 1 FROM owner_tokens WHERE hash = ? AND turn_id IS NOT NULL", [hash.as_str()], |_| Ok(())).optional() {
+        Ok(None) => return next.run(req).await,
+        Ok(Some(())) => {}
+        Err(_) => return held(),
+    }
+    if !before_outside(&code, Holder::Token(hash)).await {
+        return held();
+    }
+    next.run(req).await
+}
+
 /// What the chat says when a message bringing outside text into the running turn is held.
 pub(crate) const STEER_HELD: &str = "held a message that brings outside text: commands on the sandbox couldn't be made to ask first yet; it goes on once they can";
 
@@ -219,5 +278,32 @@ impl Code {
     /// turn's threads ask first, docs/code/bots.md "Its own sandbox"); `false` withholds it.
     pub async fn platform_before_outside(self: &Arc<Self>, grant: &str) -> bool {
         before_outside(self, Holder::Grant(grant.to_string())).await
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    /// Turns running at the upgrade are lowered like any other before they're served anything:
+    /// each gets the machine it runs on; one that never started, one that ended and one already
+    /// lowered keep what they had.
+    #[test]
+    fn running_turns_at_the_upgrade_get_their_machine() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = code_sql::Db::open_or_test(&code_sql::Target::Sqlite(dir.path().join("control.db")), "legacy").unwrap();
+        db.write(|c| -> code_sql::Result<()> {
+            c.execute_batch(
+                "CREATE TABLE bot_sessions (id TEXT PRIMARY KEY, machine_id TEXT);
+                 CREATE TABLE bot_turns (id TEXT PRIMARY KEY, session_id TEXT NOT NULL, started_at INTEGER, ended_at INTEGER, lowered_at INTEGER, full_on TEXT);
+                 INSERT INTO bot_sessions VALUES ('s1', 'mch_1');
+                 INSERT INTO bot_turns VALUES ('running', 's1', 10, NULL, NULL, NULL), ('waiting', 's1', NULL, NULL, NULL, NULL),
+                     ('ended', 's1', 10, 20, NULL, NULL), ('lowered', 's1', 10, NULL, 15, NULL);",
+            )?;
+            super::legacy_turns(c)
+        })
+        .unwrap();
+        let rows: Vec<(String, Option<String>)> = db.query("SELECT id, full_on FROM bot_turns ORDER BY id", (), |r| Ok((r.get(0)?, r.get(1)?))).unwrap();
+        let on = |id: &str| rows.iter().find(|(t, _)| t == id).unwrap().1.clone();
+        assert_eq!(on("running").as_deref(), Some("mch_1"));
+        assert_eq!((on("waiting"), on("ended"), on("lowered")), (None, None, None));
     }
 }

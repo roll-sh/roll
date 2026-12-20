@@ -325,11 +325,11 @@ async fn queued_messages_are_edited_reordered_and_sent_now() {
         let Reply::Created { id } = w.send(&thread, text, SendMode::Queue).await else { panic!() };
         ids.push(id);
     }
-    let edit = |message: &str, text: &str| Command::MessageEdit { thread: thread.clone(), message: message.into(), text: text.into(), attachments: None };
+    let edit = |message: &str, text: &str| Command::MessageEdit { thread: thread.clone(), message: message.into(), text: text.into(), attachments: None, bot_turn: None };
     assert_eq!(w.run(edit(&ids[0], "two, edited")).await, Reply::Ok);
     let empty = w.run(edit(&ids[0], "  ")).await;
     assert!(matches!(empty, Reply::Error(ReplyError { code: ErrorCode::Invalid, .. })), "{empty:?}");
-    let reorder = |message: &str, before: Option<&str>| Command::MessageReorder { thread: thread.clone(), message: message.into(), before: before.map(Into::into) };
+    let reorder = |message: &str, before: Option<&str>| Command::MessageReorder { thread: thread.clone(), message: message.into(), before: before.map(Into::into), bot_turn: None };
     assert_eq!(w.run(reorder(&ids[2], Some(&ids[0]))).await, Reply::Ok);
     let t = w.wait_thread(&thread, |t| t.queued.first().is_some_and(|m| m.text == "four")).await;
     assert_eq!(queued_texts(&t), ["four", "two, edited", "three"]);
@@ -340,7 +340,7 @@ async fn queued_messages_are_edited_reordered_and_sent_now() {
     assert!(matches!(unknown, Reply::Error(ReplyError { code: ErrorCode::NotFound, .. })), "{unknown:?}");
 
     // Send now, while the run goes: it steers the run and leaves the queue.
-    let promote = |message: &str| Command::MessagePromote { thread: thread.clone(), message: message.into() };
+    let promote = |message: &str| Command::MessagePromote { thread: thread.clone(), message: message.into(), bot_turn: None };
     assert_eq!(w.run(promote(&ids[1])).await, Reply::Ok);
     assert_eq!(session.wait_calls(|c| c.len() == 2).await[1], Call::Steer("three".into()));
     let t = w.wait_thread(&thread, |t| t.queued.len() == 2).await;
@@ -379,7 +379,7 @@ async fn compact_runs_as_a_compaction_and_steering_it_queues() {
     w.wait_thread(&thread, |t| t.status == ThreadStatus::Running).await;
     // Steering a compaction queues the message instead; Send now refuses and keeps its place.
     let Reply::Created { id } = w.send(&thread, "then this", SendMode::Steer).await else { panic!("queued") };
-    let refused = w.run(Command::MessagePromote { thread: thread.clone(), message: id }).await;
+    let refused = w.run(Command::MessagePromote { thread: thread.clone(), message: id, bot_turn: None }).await;
     assert!(matches!(refused, Reply::Error(ReplyError { code: ErrorCode::Conflict, .. })), "{refused:?}");
     assert_eq!(w.wait_thread(&thread, |t| t.queued.len() == 1).await.queued[0].text, "then this");
 

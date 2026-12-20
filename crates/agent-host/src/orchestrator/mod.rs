@@ -755,13 +755,18 @@ impl Host {
                 self.message_send(&thread, text, attachments, mode, bot_turn.as_deref()).await
             }
             Command::MessageUnqueue { thread, message } => self.message_unqueue(&thread, &message).await,
-            Command::MessageEdit { thread, message, text, attachments } => {
+            Command::MessageEdit { thread, message, text, attachments, bot_turn } => {
+                self.own_turn(&thread, bot_turn.as_deref())?;
                 self.message_edit(&thread, &message, text, attachments).await
             }
-            Command::MessageReorder { thread, message, before } => {
+            Command::MessageReorder { thread, message, before, bot_turn } => {
+                self.own_turn(&thread, bot_turn.as_deref())?;
                 self.message_reorder(&thread, &message, before.as_deref()).await
             }
-            Command::MessagePromote { thread, message } => self.message_promote(&thread, &message).await,
+            Command::MessagePromote { thread, message, bot_turn } => {
+                self.own_turn(&thread, bot_turn.as_deref())?;
+                self.message_promote(&thread, &message).await
+            }
             Command::RunInterrupt { thread, run } => {
                 // A person's Stop still tries to stop every child even if the parent is gone.
                 // Cleanup for a particular run needs a match before it can touch the children.

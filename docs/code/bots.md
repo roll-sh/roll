@@ -2451,42 +2451,47 @@ stops to ask before a command:
   read outside text) stays at `auto_edit` on its own sandbox too: injected words could otherwise
   run any command there, `curl` the bot's code or credentials out included, and the flow guard
   covers only roll's own calls.
-- **Reading outside text lowers the turn, its first thread too** (MCP gap review 18, item 1: an
-  issue's words ran a command with no ask in the thread that read them). The daemon is the truth
-  of which threads are a turn's: `bot.start` carries the turn (`turn`), the relay stamps the turn
-  of the token on `thread.create` and `thread.fork` (`bot_turn`, never the caller's to say), and an
-  agent a thread delegates to and a fork of it inherit it. Before an answer that brings outside
-  text reaches a turn, through roll code's MCP server or roll's platform MCP alike
-  (`bots::lower::before_outside`, one function), the turn holds outside text for good
-  (`bot_turns.untrusted`: it stays untrusted after the mark's hour, and its chat's later turns
-  that go on from it inherit that), and a turn that may run threads in `full_access`
-  (`bot_turns.full_on`, written before `bot.start` or the command that could give it) sends
-  `bot.lower {turn}` to that machine, through the node holding its link. The answer goes out only
-  on the daemon's Ok, within five seconds for all of it (the database too); a timeout, an error,
-  no link or anything unknown withholds it: "held: commands on your sandbox couldn't be made to ask
-  first; try again" (an error result, so the agent tries again). Once Ok, roll asks no more
-  (`bot_turns.lowered_at`) and the chat shows a receipt: "read outside text: commands ask from now
-  on".
+- **A turn is lowered before it's served anything but roll's own words** (MCP gap review 18,
+  item 1: an issue's words ran a command with no ask in the thread that read them; and three
+  reviews found answers that carried outside text past a per-answer check). The daemon is the
+  truth of which threads are a turn's: `bot.start` carries the turn (`turn`), the relay stamps the
+  turn of the token on `thread.create`, `thread.fork` and `message.*` (`bot_turn`, never the
+  caller's to say), and an agent a thread delegates to and a fork of it inherit it. Deny by
+  default, by route, never by what an answer holds: at the two places every request of a turn
+  passes, rolld's gate for a turn's grant (`roll_access::turns::SERVES_ROLLS_OWN`, none yet) plus
+  roll's MCP server for its methods past the handshake and the tools' list, and roll code's
+  routes for a turn's token (`bots::lower::SERVES_ROLLS_OWN`: its report, and the agents' command
+  route for `thread.create`, `thread.fork`, `thread.configure`, `message.send` and
+  `run.interrupt`, answered with an id or Ok), any other request of a turn that may run threads
+  in `full_access` (`bot_turns.full_on`, written before `bot.start` or the command that could give
+  it; turns running at the upgrade got the machine they run on) first makes it hold outside text
+  for good (`bot_turns.untrusted`) and sends `bot.lower {turn}` to that machine, through the node
+  holding its link, all within five seconds (the database too). Only the daemon's Ok lets the
+  request run; a timeout, an error, no link, a node without roll code (nobody to ask) or anything
+  unknown refuses it, 409 `held`: "held: commands on your sandbox couldn't be made to ask first;
+  try again". A steer bringing words from a token that read outside text waits the same before
+  it's forwarded (the chat says it's held; marks that can't be read count as outside text). Once
+  Ok, roll asks no more (`bot_turns.lowered_at`) and the chat shows a receipt: "read outside text:
+  commands ask from now on". A turn's words go only to its own threads (checked by the relay and
+  the daemon), and only to a daemon that names `bot.lower`.
 - **The daemon lowers it** (`agent-host` `orchestrator/lower.rs`). `bot.lower` keeps the turn
   lowered for good in `agent.db`, then lowers every thread of the turn and every agent of one to
   `auto_edit` at most, and answers Ok only once each holds: in place where the provider takes a
   mode in its running turn (Claude Code's `set_permission_mode`, acknowledged; an ACP agent only
-  once a recorded transcript shows it does, none yet), else the provider's process ends there and
-  the same run goes on in a new session under `auto_edit` (Codex and OpenCode take their policy per
-  turn, ACP agents may run a command in their own mode, Muse and Pi take modes at start). What it
+  once a recorded transcript shows it does, none yet), else the provider stops for certain (its
+  process ends; OpenCode's turn on its shared server is interrupted, every agent's too, each
+  interrupt answered, and seen quiet, a prompt sent but not started counting as running) and the
+  same run goes on in a new session under `auto_edit` (Codex and OpenCode take their policy per
+  turn, ACP agents may run a command in their own mode, Muse and Pi take modes at start). A stop
+  that can't be confirmed leaves the session as it was, unresolved: no Ok, and the next
+  `bot.lower` tries again. What it
   compares is the live session's mode, never the stored one, so a replay checks again. From then
   on any thread of the turn, or a thread once lowered whichever turn goes on in it, starts,
   resumes and forks at `auto_edit` at most (every session start caps it), and raising one is
   refused; a fork takes the stricter of its source's mode and the caller's most (`thread.fork`'s
   `runtime_mode`, the relay's for an agent). roll's `full_access` decision is only an upper bound.
-- **Every way in waits.** An error answer from outside (an upstream's, a database's about customer
-  data) is outside text too; a message from a token that read outside text steers a running turn
-  only once the same barrier passed, else it waits and the chat says so ("held a message that
-  brings outside text …"); roll's platform holds an answer when nothing listens for bots' turns.
-  A turn's words go only to its own threads (`message.send`'s `bot_turn`, checked by the relay and
-  the daemon), never into another turn's.
-- **Stated limit.** A daemon whose link is down keeps running until the link is back (the answer
-  that would lower its turn is held meanwhile).
+- **Stated limit.** A daemon whose link is down keeps running until the link is back (every
+  request that would lower its turn is held meanwhile).
 - **Only a daemon that lowers a running thread** gets `full_access` (hello's `bot.lower`, with
   `bot.runtime_mode`; "An older home"). On an older one the turn
   starts in `auto_edit`, and its own sandbox moves to the current image first.

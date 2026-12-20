@@ -1068,3 +1068,38 @@ async fn bot_lower_lowers_every_thread_of_the_turn_before_it_answers() {
     };
     assert!(matches!(w.run(raise).await, Reply::Error(ReplyError { code: ErrorCode::Invalid, .. })));
 }
+
+/// A stop the provider couldn't confirm leaves the thread as it was, unresolved: `bot.lower` answers
+/// no Ok then, and the next one tries again until it holds (docs/code/bots.md, "Its own sandbox").
+#[tokio::test]
+async fn a_failed_stop_blocks_the_lowering_until_a_retry_holds() {
+    let codex = manual("codex");
+    let w = world(vec![codex.clone()], "").await;
+    let create = Command::ThreadCreate {
+        project: w.project.clone(),
+        provider: ProviderId::codex(),
+        model: None,
+        effort: None,
+        options: Default::default(),
+        runtime_mode: RuntimeMode::FullAccess,
+        interaction_mode: InteractionMode::Default,
+        worktree: false,
+        title: None,
+        prompt: Some("work".into()),
+        attachments: Vec::new(),
+        orchestrator: false,
+        bot_turn: Some("btn_1".into()),
+    };
+    let Reply::Created { id } = w.run(create).await else { panic!() };
+    let thread = ThreadId(id);
+    w.wait_thread(&thread, |t| t.status == ThreadStatus::Running).await;
+    let first = codex.session(0).await;
+    codex.fail_stops(1);
+    let lower = || Command::BotLower { turn: "btn_1".into() };
+    assert!(matches!(w.run(lower()).await, Reply::Error(_)), "no Ok while its turn may still run");
+    assert!(!first.calls().contains(&Call::Close), "the session stays, unresolved");
+    assert_eq!(w.run(lower()).await, Reply::Ok);
+    assert!(first.calls().contains(&Call::Close));
+    let next = codex.session(1).await;
+    assert_eq!(next.config.runtime_mode, RuntimeMode::AutoEdit);
+}

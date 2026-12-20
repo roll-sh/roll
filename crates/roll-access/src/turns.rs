@@ -25,6 +25,19 @@ pub fn is_turn(created_by: &str) -> bool {
     created_by.starts_with(CREATED_BY)
 }
 
+/// The routes a bot's turn's grant reaches before roll code lowered its turn (docs/code/bots.md,
+/// "Its own sandbox"): only routes whose answer is roll's own words, never a customer's data or
+/// anyone's text. Every other route waits for the lowering ([`Access::before_outside`]). Only roll's
+/// MCP server's own route: it lets the handshake and the tools' list through and holds every other
+/// method itself (`Access::before_serving`), and what its tools call comes back through this gate.
+/// Nothing a turn makes on roll's platform: it answers with names the turn may have read.
+pub const SERVES_ROLLS_OWN: &[(&str, &str)] = &[("POST", "/v1/mcp")];
+
+/// Whether `method route` is one of [`SERVES_ROLLS_OWN`].
+pub fn serves_rolls_own(method: &str, route: &str) -> bool {
+    SERVES_ROLLS_OWN.iter().any(|(m, r)| *m == method && *r == route)
+}
+
 /// What the flow guard holds of a turn's grant while it holds outside text, besides the policy's
 /// `flow_guard_acts`: every change, so words a turn just read never make, change, ship or remove
 /// anything without its person (an outsider's issue repointing staging's image and deploying it).
@@ -133,8 +146,20 @@ impl Access {
     /// a listener, one that says yes where no bot's turn can exist).
     pub async fn before_outside(&self, grant: &str) -> bool {
         match self.grant_events.get() {
-            Some(e) => e.before_outside(grant).await,
+            Some(e) => tokio::time::timeout(roll_auth::lockdown::HELD_WAIT, e.before_outside(grant)).await.unwrap_or(false),
             None => false,
+        }
+    }
+
+    /// [`Access::before_outside`] for a grant known by id only (roll's MCP server): a turn's grant
+    /// waits for its lowering, any other goes on. A lookup that fails holds.
+    pub async fn before_serving(self: &Arc<Self>, grant: &str) -> bool {
+        let (a, id) = (self.clone(), grant.to_string());
+        let turn = tokio::time::timeout(roll_auth::lockdown::HELD_WAIT, tokio::task::spawn_blocking(move || a.store.get(&id).map(|g| is_turn(&g.created_by)))).await;
+        match turn {
+            Ok(Ok(Ok(false))) => true,
+            Ok(Ok(Ok(true))) => self.before_outside(grant).await,
+            _ => false,
         }
     }
 

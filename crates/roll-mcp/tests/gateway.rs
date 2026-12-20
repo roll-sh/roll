@@ -341,8 +341,8 @@ impl Daemon {
         let access = Access::with_db(code_sql::Db::open_or_test(&code_sql::Target::Sqlite(dir.path().join("access.db")), "access").unwrap(), config, Resolvers::default()).unwrap();
         let people: Arc<People> = Default::default();
         let _ = access.people.set(people.clone());
-        // As rolld wires roll code: no bot's turn here, so outside text waits for nothing.
-        access.set_grant_events(Arc::new(NoTurns));
+        // roll code, as rolld wires it: a bot's turn is lowered before it's served (at once here).
+        access.set_grant_events(Arc::new(Lowered));
         // Projects, whose members reach the upstreams at home in them.
         let workspace = Arc::new(roll_workspace::Workspace::new(code_sql::Db::open_or_test(&code_sql::Target::Sqlite(dir.path().join("workspace.db")), "workspace").unwrap()).unwrap());
         workspace.set_people(Arc::new(Addresses(people.clone())));
@@ -4027,11 +4027,10 @@ async fn the_registry_never_asks_and_lists_only_what_a_grant_is_allowed_outright
     assert_eq!(d.http(OPERATOR, Method::GET, "/v1/access/approvals", None).await.1, json!([]));
 }
 
-/// roll code hearing of grants, with no bot's turn among them (`Access::before_outside` holds an
-/// answer bringing outside text while nobody listens).
-struct NoTurns;
+/// roll code hearing of grants, lowering a bot's turn at once whenever it's asked to.
+struct Lowered;
 
-impl roll_access::turns::GrantEvents for NoTurns {
+impl roll_access::turns::GrantEvents for Lowered {
     fn asked(&self, _: &roll_access::store::Approval) {}
     fn created(&self, _: &str, _: &roll_access::turns::Made) {}
     fn marked(&self, _: &str, _: bool, _: &str) {}

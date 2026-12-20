@@ -374,7 +374,11 @@ async fn handed(code: Arc<Code>, req: Request, next: Next) -> Response {
     if let Some(bearer) = crate::mcp::bearer(req.headers()) {
         match code.db.sql().read(|c| Marks::read(c, Table::Token, &crate::hash_token(&bearer))) {
             Ok(m) => marks.merge(&m),
-            Err(e) => tracing::warn!(error = %e, "reading a token's flow guard marks"),
+            // Unknown is outside text: what it hands a bot's turn waits for its lowering.
+            Err(e) => {
+                tracing::warn!(error = %e, "reading a token's flow guard marks");
+                marks.merge(&Marks { untrusted: Some((crate::db::now_ms(), "the token's marks couldn't be read".into())), private: None });
+            }
         }
     }
     let marks = marks.live(crate::db::now_ms());
@@ -1007,11 +1011,6 @@ impl Guard {
     /// the mark was written): a bot turn's answer waits for its threads to ask first.
     pub(crate) fn brings_outside(&self, result: &Value, lockdown: bool) -> bool {
         result["isError"] != true && (TRANSCRIPTS.contains(&self.tool.as_str()) || (!lockdown && outside_record(&result["structuredContent"])))
-    }
-
-    /// sha256 of the call's token.
-    pub(crate) fn token_hash(&self) -> &str {
-        &self.token
     }
 
     pub(crate) fn mark(&self, bearer: &str, args: &Value, reads: &Reads, result: &Value, lockdown: bool) -> crate::Result<bool> {

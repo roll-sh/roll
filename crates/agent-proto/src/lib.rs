@@ -2472,6 +2472,10 @@ pub enum Command {
         text: String,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         attachments: Option<Vec<Attachment>>,
+        /// The roll bot's turn whose token sends it (the relay sets it, never the caller): only that
+        /// turn's threads take it, as `message.send`.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        bot_turn: Option<String>,
     },
     /// Move a queued message in front of `before`, or to the end when unset (T3's
     /// `queued-run.reorder`).
@@ -2481,13 +2485,24 @@ pub enum Command {
         message: String,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         before: Option<String>,
+        /// The roll bot's turn whose token sends it (the relay sets it, never the caller): only that
+        /// turn's threads take it, as `message.send`.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        bot_turn: Option<String>,
     },
     /// Send a queued message now (T3's "Send now"): into the active run as a steer (T3's
     /// `queued-message.promote-to-steer`), or, on a thread whose queue is held (it was stopped,
     /// or the run failed), as the next run, after which the rest of the queue drains (T3's
     /// `queued-run.start`).
     #[serde(rename = "message.promote")]
-    MessagePromote { thread: ThreadId, message: String },
+    MessagePromote {
+        thread: ThreadId,
+        message: String,
+        /// The roll bot's turn whose token sends it (the relay sets it, never the caller): only that
+        /// turn's threads take it, as `message.send`.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        bot_turn: Option<String>,
+    },
     #[serde(rename = "run.interrupt")]
     RunInterrupt {
         thread: ThreadId,

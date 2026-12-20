@@ -253,14 +253,3 @@ impl roll_access::turns::GrantEvents for BotGrantEvents {
         tokio::task::spawn_blocking(move || code.platform_marked(&grant, untrusted, &what));
     }
 }
-
-/// What hears of grants when roll code isn't running: no bot's turn holds a grant, so an answer
-/// bringing outside text waits for nothing (`Access::before_outside` holds it with no listener).
-pub(crate) struct NoBots;
-
-impl roll_access::turns::GrantEvents for NoBots {
-    fn asked(&self, _: &roll_access::store::Approval) {}
-    fn created(&self, _: &str, _: &roll_access::turns::Made) {}
-    fn marked(&self, _: &str, _: bool, _: &str) {}
-    fn decided(&self, _: &roll_access::store::Approval) {}
-}

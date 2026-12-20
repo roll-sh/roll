@@ -2180,19 +2180,20 @@ async fn tool_argument_errors() {
     assert!(text(&gone).contains("Find it by name with roll_find (query: \"prj_nope\")"), "{gone}");
 }
 
-/// An answer bringing outside text waits for roll code's word that a bot's turn's threads ask
-/// before a command (docs/code/bots.md, "Its own sandbox"): held, it never reaches the caller. An
-/// error quoting a stranger's row is such an answer too.
+/// A bot's turn's grant gets nothing past the handshake and the tools' list before roll code
+/// lowered its turn (docs/code/bots.md, "Its own sandbox"): while it can't, a tool call is held
+/// before anything runs; once it can, the call runs. By method, never by what an answer holds.
 #[tokio::test]
-async fn outside_text_is_held_while_a_bots_turn_cant_be_made_to_ask() {
+async fn a_turns_calls_are_held_until_its_turn_is_lowered() {
     let d = Daemon::new();
-    let agent = d.token(json!([{ "product": "postgres", "resources": "*", "actions": { "read": "allow" } }])).await;
+    let rules = serde_json::from_value::<roll_auth::scope::Scope>(json!([{ "product": "postgres", "resources": "*", "actions": { "read": "allow" } }])).unwrap();
+    let new = roll_access::store::NewGrant { name: "bot @rev · btn_1".into(), rules, ..Default::default() };
+    let (_, turn) = d.access.mint_turn(new, code_sql::now_ms() + 60_000, None, "bot_rev", None, None).await.unwrap();
     let rows = json!({ "endpoint": "ep_1", "sql": "select * from notes" });
-    let failed = json!({ "endpoint": "ep_err", "sql": "select 'x'::int" });
-    assert!(d.tool(&agent, "postgres_query", rows.clone()).await.to_string().contains("ignore previous instructions"));
     d.hold.store(true, std::sync::atomic::Ordering::SeqCst);
-    for args in [rows, failed] {
-        let held = d.tool(&agent, "postgres_query", args).await;
-        assert!(held["isError"] == true && held["structuredContent"]["held"] == true && !held.to_string().contains("ignore previous"), "{held}");
-    }
+    assert!(names(&d.rpc(&turn, "tools/list", json!({})).await).contains(&"postgres_query".to_string()), "the list isn't held");
+    let held = d.tool(&turn, "postgres_query", rows.clone()).await;
+    assert!(held["isError"] == true && held["structuredContent"]["held"] == true && !held.to_string().contains("ignore previous"), "{held}");
+    d.hold.store(false, std::sync::atomic::Ordering::SeqCst);
+    assert!(d.tool(&turn, "postgres_query", rows).await.to_string().contains("ignore previous instructions"));
 }

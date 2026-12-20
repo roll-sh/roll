@@ -50,6 +50,17 @@ impl Host {
         Ok(())
     }
 
+    /// A roll bot's turn's words go only to its own threads (`message.*`'s `bot_turn`, the relay's):
+    /// never into another turn's thread, or one that's no turn's.
+    pub(crate) fn own_turn(&self, thread: &ThreadId, bot_turn: Option<&str>) -> Res<()> {
+        let Some(turn) = bot_turn else { return Ok(()) };
+        let theirs = self.store.thread_state::<Private>(thread)?.and_then(|p| p.bot_turn);
+        if theirs.as_deref() != Some(turn) {
+            return Err(Fail::Invalid("a bot's turn sends messages only to its own threads".into()));
+        }
+        Ok(())
+    }
+
     /// `bot.lower`: the turn is lowered for good, and every thread of it (and every agent of one)
     /// runs in `auto_edit` at most before this answers Ok, a running one in its live session.
     pub(crate) async fn bot_lower(&self, turn: &str) -> Res<Reply> {

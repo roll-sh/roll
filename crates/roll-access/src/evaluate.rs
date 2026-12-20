@@ -694,6 +694,13 @@ async fn decide(access: Arc<Access>, req: Request, next: Next) -> Response {
     }
     let ip = client_ip(&req, &access.config);
     let route = req.extensions().get::<MatchedPath>().map_or_else(|| "unmatched".to_string(), |m| m.as_str().to_string());
+    // A bot's turn's grant: before anything is served, roll code lowers its turn, so its threads in
+    // full_access ask before a command (docs/code/bots.md, "Its own sandbox"). No word in time,
+    // nobody to ask, or anything unknown: held, before any product runs. By route, never by what
+    // an answer holds.
+    if crate::turns::is_turn(&grant.created_by) && !crate::turns::serves_rolls_own(req.method().as_str(), &route) && !access.before_outside(&grant.id).await {
+        return deny(StatusCode::CONFLICT, "held", roll_auth::lockdown::HELD.to_string(), json!({}));
+    }
     // A secret a rotation left working for a while (it may have leaked: that's why one rotates)
     // keeps calling products, but manages no tokens: it can't rotate, change or make one that
     // outlives its grace.

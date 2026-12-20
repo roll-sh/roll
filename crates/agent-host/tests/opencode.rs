@@ -1197,3 +1197,32 @@ async fn stopping_a_session_stops_its_turn_on_the_shared_server_first() {
     assert_eq!(sent(&ops(&h.log()), "session.interrupt").len(), 1, "its turn was stopped on the server");
     h.finish().await;
 }
+
+/// A prompt sent but not started yet counts as running: a stop that can't see it end (OpenCode
+/// says nothing was running, and nothing follows) fails, and the session stays.
+#[tokio::test]
+async fn a_stop_that_cant_see_a_sent_prompt_end_fails() {
+    let dir = tempfile::tempdir().unwrap();
+    let work = dir.path().join("work");
+    std::fs::create_dir(&work).unwrap();
+    let mut entries = opening();
+    entries.extend([
+        expect("session.create", json!("<any>")),
+        answer("session.create", json!({ "data": { "id": "ses_1", "model": { "providerID": "opencode", "id": "big-pickle" } } })),
+        expect("session.instructions.entry.put", json!({ "sessionID": "ses_1", "key": "roll" })),
+        answer("session.instructions.entry.put", Value::Null),
+        expect("session.prompt", json!({ "sessionID": "ses_1", "id": "msg_first", "text": "first" })),
+        answer("session.prompt", json!({ "data": { "id": "msg_first" } })),
+        expect("session.interrupt", json!({ "sessionID": "ses_1" })),
+        answer("session.interrupt", json!({ "interrupted": false })),
+        exit_ok(),
+    ]);
+    let transcript = synthetic(dir.path(), "unstarted", &entries);
+    let provider = OpenCode::new(fake_config(Path::new(&transcript), &dir.path().join("log.ndjson"), &work, "2.0.18"));
+    let (session, rx) = provider.start(session_config(&work)).await.expect("start");
+    let mut h = Harness { dir, provider, session, rx, events: Vec::new() };
+    h.session.send(TurnInput { text: "first".into(), attachments: Vec::new() }).await.unwrap();
+    assert!(h.session.stop().await.is_err(), "it can't be sure the prompt won't run");
+    assert_eq!(sent(&ops(&h.log()), "session.interrupt").len(), 1);
+    h.finish().await;
+}

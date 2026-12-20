@@ -227,14 +227,10 @@ impl Host {
         if text.trim().is_empty() && attachments.is_empty() {
             return Err(Fail::Invalid("the message is empty".into()));
         }
-        let mut rt = self.lock(thread).await?;
         // A bot turn's words go only to its own threads: never into another turn's (one that may
         // run in full_access, or a lowered one's: docs/code/bots.md, "Its own sandbox").
-        if let Some(turn) = bot_turn
-            && rt.private.bot_turn.as_deref() != Some(turn)
-        {
-            return Err(Fail::Invalid("a bot's turn sends messages only to its own threads".into()));
-        }
+        self.own_turn(thread, bot_turn)?;
+        let mut rt = self.lock(thread).await?;
         // A message brings the thread back: off the settled shelf, out of its snooze (T3).
         let inbox = &mut rt.thread.inbox;
         if inbox.settle.is_some() || inbox.snooze.is_some() {
@@ -1285,36 +1281,31 @@ impl Host {
         let active = rt.active.as_mut().expect("checked");
         // A stop was asked: it ends here, for certain.
         if active.interrupting {
-            let stopped = match rt.live.take() {
-                Some(live) => {
-                    rt.generation += 1;
-                    live.session.stop().await
-                }
-                None => Ok(()),
-            };
+            self.stop_live(rt).await?;
             self.finish_run(rt, RunStatus::Interrupted, None).await?;
-            return stopped.map_err(|e| Fail::Provider(format!("the provider's turn couldn't be stopped to lower its mode: {e:#}")));
+            return Ok(());
         }
         let note = format!(
             "roll lowered this thread's runtime mode to {}: from now on commands ask before they run. Go on with the task where you left off.",
             super::tasks::name(&runtime)
         );
         // A steer waiting for the turn to end goes with it.
-        let input = match active.restart_with.take() {
-            Some(steer) => TurnInput { text: format!("{note}\n\n{}", steer.text), attachments: steer.attachments },
+        let steer = active.restart_with.take();
+        let input = match &steer {
+            Some(s) => TurnInput { text: format!("{note}\n\n{}", s.text), attachments: s.attachments.clone() },
             None => TurnInput { text: note, attachments: Vec::new() },
         };
-        let batch = self.cancel_requests(rt);
-        self.put(batch)?;
         // Nothing of the turn may run on: a provider whose turn could outlive its session's end
         // (OpenCode's shared server) has to say it stopped, or this fails and nothing answers Ok.
-        if let Some(live) = rt.live.take() {
-            rt.generation += 1;
-            if let Err(e) = live.session.stop().await {
-                self.finish_run(rt, RunStatus::Failed, Some(format!("{e:#}"))).await?;
-                return Err(Fail::Provider(format!("the provider's turn couldn't be stopped to lower its mode: {e:#}")));
+        if let Err(e) = self.stop_live(rt).await {
+            // Still the live session, still unresolved: the next lowering tries again.
+            if let Some(a) = rt.active.as_mut() {
+                a.restart_with = steer;
             }
+            return Err(e);
         }
+        let batch = self.cancel_requests(rt);
+        self.put(batch)?;
         let provider = rt.thread.provider.0.clone();
         let mut fresh = false;
         let sent = async {
@@ -1352,6 +1343,17 @@ impl Host {
                 self.finish_run(rt, RunStatus::Failed, Some(message)).await?;
             }
         }
+        Ok(())
+    }
+
+    /// End the live session for certain ([`crate::provider::Session::stop`]). On failure it stays
+    /// the live session, unresolved: whatever it runs is still counted, and a later lowering tries
+    /// again (it compares the live session's mode, which didn't change).
+    async fn stop_live(&self, rt: &mut Rt) -> Res<()> {
+        let Some(session) = rt.live.as_ref().map(|l| l.session.clone()) else { return Ok(()) };
+        session.stop().await.map_err(|e| Fail::Provider(format!("the provider's turn couldn't be stopped to lower its mode: {e:#}")))?;
+        rt.live = None;
+        rt.generation += 1;
         Ok(())
     }
 
