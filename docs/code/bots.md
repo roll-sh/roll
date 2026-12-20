@@ -1810,7 +1810,7 @@ the platform that asks (a crossing between spaces too), and a change to bots tha
    again with its `approval` in the same turn.
 2. **One report.** The turn ends with one message: what it did, what waits on the yes (each card by
    what it asks, linked by its approval's `url`), and what it'll do once they answer. In the write
-   that ends it, every card of it still open (`data.for` `platform` or `manage`) is marked
+   that ends it, every card of it still open (`data.for` `platform`, `manage` or `place`) is marked
    `parked` and the turn ends `done`, reason `parked`, "Waiting on @ana: <what>; <what>." The cards
    are the existing cards, still open in the chat and in Needs you; under the report, the chat
    links each ("Waits on your yes: …"). An attended turn parks only in a chat: on a change or an
@@ -1823,7 +1823,9 @@ the platform that asks (a crossing between spaces too), and a change to bots tha
    queued in the chat with its `bot_inbox` row: in the write that answers a platform card, or in
    the one that follows a decision made elsewhere; for a change to bots, in **the change's own
    write** (`parked::ride_along` in each route's write: deleting, access, leading, a routine's),
-   with the card's outcome (`data.change`). A change that can't be made (its bot or routine gone:
+   with the card's outcome (`data.change`); for a placement card (§4.5: a repo it makes in the other
+   space), right after roll made it as the person on their yes, the line naming what was made ("…,
+   and roll made the repo acme/site as them") or why it couldn't be. A change that can't be made (its bot or routine gone:
    409 `gone`; the person's rights changed) says why on the card and in the follow-up ("…, but it
    didn't happen: …"), and to the person. Its words are roll's, a line per card: the platform call
    again with its approval, or "roll made that change as them", then "Then finish what depended on

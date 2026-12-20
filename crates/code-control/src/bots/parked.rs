@@ -26,6 +26,9 @@ pub const PARKED: &str = "parked";
 pub const PLATFORM: &str = "platform";
 /// A card's purpose: a change to bots that waits for the person (§4.4).
 pub const MANAGE: &str = "manage";
+/// A placement card (`bots::place`, §4.5): where something a bot makes goes, made as the person on
+/// their yes.
+pub const PLACE: &str = "place";
 
 /// What a card asks, in words: its title without the "@rev asks to: " or "@rev wants to " it
 /// leads with.
@@ -48,7 +51,7 @@ fn open_cards(c: &Conn<'_>, turn: &str) -> code_sql::Result<Vec<(String, String)
         .into_iter()
         .filter_map(|(id, p)| {
             let p: Value = serde_json::from_str(&p).unwrap_or_default();
-            [PLATFORM, MANAGE].contains(&p["data"]["for"].as_str().unwrap_or_default()).then(|| (id, card_what(p["title"].as_str().unwrap_or("its ask"))))
+            [PLATFORM, MANAGE, PLACE].contains(&p["data"]["for"].as_str().unwrap_or_default()).then(|| (id, card_what(p["title"].as_str().unwrap_or("its ask"))))
         })
         .collect())
 }
@@ -162,14 +165,14 @@ pub(crate) fn carry_on(c: &Conn<'_>, code: &Code, promised: &mut Promises, bot: 
 /// (a routine's note says so), and a withdrawn or expired card is never answered. Queued once in
 /// its chat with its `bot_inbox` row, carrying what `t` read.
 fn follow_up(c: &Conn<'_>, code: &Code, promised: &mut Promises, bot: &BotRow, t: &super::turn::TurnRow, states: Option<&HashMap<String, String>>) -> code_sql::Result<Vec<Kept>> {
-    let rows: Vec<(String, String, Option<String>)> = c.query(
-        "SELECT id, payload, answered_by FROM bot_requests WHERE turn_id = ? AND kind = 'approval' AND state = 'answered' ORDER BY created_at, id",
+    let rows: Vec<(String, String, Option<String>, Option<String>)> = c.query(
+        "SELECT id, payload, answered_by, answer FROM bot_requests WHERE turn_id = ? AND kind = 'approval' AND state = 'answered' ORDER BY created_at, id",
         [t.id.as_str()],
-        |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
     )?;
     let mut lines = Vec::new();
     let mut took = Vec::new();
-    for (id, payload, by) in rows {
+    for (id, payload, by, answer) in rows {
         let p: Value = serde_json::from_str(&payload).unwrap_or_default();
         if !p["data"]["resumed"].is_null() {
             continue;
@@ -191,6 +194,18 @@ fn follow_up(c: &Conn<'_>, code: &Code, promised: &mut Promises, bot: &BotRow, t
                 }
             }
             Some(MANAGE) if p["data"]["change"].is_object() => {}
+            // Where it goes: once roll made it as them (or couldn't), never on a no.
+            Some(PLACE) => {
+                let answer: Value = answer.as_deref().and_then(|a| serde_json::from_str(a).ok()).unwrap_or_default();
+                let who = code.owner_name_of(&by);
+                match (answer["place"]["made"]["repo"].as_str(), answer["place"]["error"].as_str()) {
+                    (Some(repo), _) => lines.push(format!("@{who} said yes to {what}, and roll made the repo {repo} as them")),
+                    (None, Some(e)) => lines.push(format!("@{who} said yes to {what}, but it couldn't be made: {e}")),
+                    _ => continue,
+                }
+                took.push(id);
+                continue;
+            }
             _ => continue,
         }
         lines.push(resume_line(&code.owner_name_of(&by), &what, &p["data"]));

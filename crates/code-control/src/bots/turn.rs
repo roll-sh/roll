@@ -798,6 +798,20 @@ impl Code {
                 [t.id.as_str()],
                 |r| r.get::<_, bool>(0),
             )?;
+            // In a chat, an earlier turn's question this turn came after is behind the conversation
+            // now (the person said something since, or answered a card): it no longer waits on them.
+            if s.subject_kind == "chat" {
+                let stale: Vec<String> = c.query(
+                    "SELECT q.id FROM bot_requests q JOIN bot_turns e ON e.id = q.turn_id JOIN bot_turns t ON t.id = ? \
+                     WHERE q.session_id = t.session_id AND q.kind = 'question' AND q.state = 'open' AND q.key LIKE 'question:%' AND e.seq < t.seq",
+                    [t.id.as_str()],
+                    |r| r.get(0),
+                )?;
+                kept.extend(super::events::requests(c, &mut promised, &stale, "withdrawn")?);
+                for id in &stale {
+                    c.execute("UPDATE bot_requests SET state = 'withdrawn' WHERE id = ? AND state = 'open'", [id.as_str()])?;
+                }
+            }
             if end.reason.as_deref() == Some("needs_input") && !went_on && !carded {
                 let started_by: String = c.query_row("SELECT started_by FROM bot_sessions WHERE id = ?", [s.id.as_str()], |r| r.get(0))?;
                 let who = t.asked_by.clone().filter(|a| !a.starts_with("bot_") && a != super::OPERATOR).unwrap_or(started_by);

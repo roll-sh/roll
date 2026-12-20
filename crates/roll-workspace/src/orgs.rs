@@ -1381,7 +1381,9 @@ impl Workspace {
     pub fn org_for_new_project(&self, actor: &Actor, r: &str) -> Result<String> {
         let actor = self.with_session(actor.clone())?;
         let id = self.db.read(|c| org_for(c, actor.scope(), r))?;
-        if !actor.allowed(&id, Action::Admin) {
+        // The person's org role decides (owners and admins); a token or a bot's turn in front of
+        // them needs only what making is (`write`), as rolld's gate decided the route.
+        if !actor.allowed_split(&id, Action::Write, Action::Admin) {
             return Err(Error::Forbidden("only the org's owners and admins make projects in it".into()));
         }
         Ok(id)

@@ -6058,6 +6058,40 @@ async fn crossing_into_another_space_is_the_persons_yes() {
     assert_eq!(chat_space().await, Value::Null, "answered after a fresh start: no place");
 }
 
+/// §4.5, §5.14 "Parked steps": a turn that ends with a placement card open parks on it (no second
+/// card asking again), and the person's yes, once roll made the thing as them, wakes the bot with
+/// what was made, to finish what depended on it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_placement_cards_yes_wakes_the_bot_with_what_was_made() {
+    let w = world().await;
+    w.a.code.automations.set_tick(std::time::Duration::from_millis(50));
+    let url = w.a.serve().await;
+    w.admin("ana", true);
+    let ana = w.helper(&url).await;
+    let (_, said) = w.as_person("ana", "POST", "/v1/code/agents/ana/bots/helper/chat", Some(json!({ "message": "make a site repo in acme and open an issue there", "key": "s1" }))).await;
+    let session = said["session"].as_str().unwrap().to_string();
+    let (_, token) = turn_of(&ana, "helper", 1).await;
+    let (_, card) = turn_tool(&w.a, &token, "create_repo", json!({ "owner": "acme", "name": "site" })).await;
+    let id = card["approval"]["id"].clone();
+    let (s, _) = w.a.req("POST", &format!("/v1/code/agents/ana/bots/helper/sessions/{session}/report"), Some(json!({ "status": "needs_input", "summary": "Waiting on your yes for the repo." })), Some(token.as_str())).await;
+    assert_eq!(s, StatusCode::NO_CONTENT);
+    ana.finish("thr_bot1", 1, "completed");
+    let mut v = Value::Null;
+    for _ in 0..250 {
+        v = w.as_person("ana", "GET", "/v1/code/agents/ana/bots/helper/chat", None).await.1;
+        if v["turns"].as_array().is_some_and(|l| l.iter().any(|t| t["ended_at"].is_i64())) {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+    let open: Vec<&str> = v["requests"].as_array().unwrap().iter().filter(|r| r["state"] == "open").map(|r| r["kind"].as_str().unwrap()).collect();
+    assert_eq!(open, ["approval"], "the card is the question: {v}");
+    let (s, v) = w.answer("ana", "ana", &id, "space:acme").await;
+    assert_eq!((s, v["answer"]["place"]["made"]["repo"].as_str()), (StatusCode::OK, Some("acme/site")), "{v}");
+    let (prompt, _) = turn_of(&ana, "helper", 2).await;
+    assert!(prompt.contains("roll made the repo acme/site as them") && prompt.contains("finish what depended on it"), "woken with it: {prompt}");
+}
+
 /// §4.7: in a person's own chat with their own bot, "make an org for my company" is one card; only
 /// their yes in their session makes it (as them, with the handle they chose), and the bot is woken
 /// with it. Their bot then works in the org's repos as their assistant: a member of the org sees
