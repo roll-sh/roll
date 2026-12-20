@@ -6832,12 +6832,15 @@ async fn production_is_never_a_services_own_deploy() {
 /// approved it runs within the hour its carry-on needs, not 10 minutes.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_parked_ask_waits_a_day_and_runs_within_the_hour() {
-    let d = Daemon::new(0);
+    let d = Daemon::new(3_000);
     let rules = json!([{ "product": "postgres", "resources": "*", "actions": { "read": "allow", "delete": "ask" } }]);
     let (token, grant) = d.token(rules, json!({})).await;
     d.access.store.set_parks(&grant).unwrap();
+    // Nor is the call held on it: the bot goes on with its other steps (bots.md §5.14).
+    let started = std::time::Instant::now();
     let (s, pending) = d.via_mcp_body(&token, Method::DELETE, "/v1/projects/pa").await;
     assert_eq!((s, pending["code"].as_str()), (StatusCode::FORBIDDEN, Some("approval_pending")), "{pending}");
+    assert!(started.elapsed() < std::time::Duration::from_millis(2_500), "answered at once: {:?}", started.elapsed());
     let id = pending["approval"].as_str().unwrap().to_string();
     let (_, asked) = d.call(OPERATOR, Method::GET, &format!("/v1/access/approvals/{id}"), None).await;
     assert_eq!(asked["expires_at"].as_i64().unwrap() - asked["created_at"].as_i64().unwrap(), roll_access::flow::PARKED_WAIT_MS, "{asked}");

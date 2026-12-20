@@ -764,6 +764,32 @@ CREATE TABLE IF NOT EXISTS env_branches (
     vars TEXT NOT NULL,
     PRIMARY KEY (service, env, kind, ref)
 ) WITHOUT ROWID;
+-- A branch being made for an environment's link (one per project, environment and resource,
+-- whichever of its services asks): claimed, with the name it's made as, before it's made, so two
+-- requests never make two. Its maker keeps `at` fresh; a claim left longer than
+-- `BRANCH_CLAIM_STALE_MS` is a stopped maker's, and the branch of its name an orphan.
+CREATE TABLE IF NOT EXISTS branch_claims (
+    project TEXT NOT NULL,
+    env TEXT NOT NULL,
+    kind TEXT NOT NULL,
+    ref TEXT NOT NULL,
+    name TEXT NOT NULL,
+    at INTEGER NOT NULL,
+    PRIMARY KEY (project, env, kind, ref)
+) WITHOUT ROWID;
+-- An environment with data of its own: the links it has no copy of, and why. `failed = 0`: the
+-- project's previews leave it out (`skip`, or a data mode the kind hasn't); 1: its branch failed
+-- (a mask failing or refusing, the product away), in roll previews' words, until one is made.
+-- Asked again at each deploy.
+CREATE TABLE IF NOT EXISTS env_left_out (
+    service TEXT NOT NULL,
+    env TEXT NOT NULL,
+    kind TEXT NOT NULL,
+    ref TEXT NOT NULL,
+    why TEXT NOT NULL,
+    failed INTEGER NOT NULL DEFAULT 0,
+    PRIMARY KEY (service, env, kind, ref)
+) WITHOUT ROWID;
 -- A deployment's edge settings from its tree's roll.toml (`EdgeFile`, every block), copied to a
 -- promotion or a rollback of it: they travel with the image.
 CREATE TABLE IF NOT EXISTS deploy_edge (
@@ -1666,6 +1692,50 @@ const DEPLOY_COLS: &str = "id, service, env, status, cause, revision, message, i
 
 fn json<T: serde::de::DeserializeOwned>(s: &str) -> code_sql::Result<T> {
     serde_json::from_str(s).map_err(|e| code_sql::Error::Conversion(e.to_string()))
+}
+
+/// How long a branch's claim lasts without its maker keeping it fresh (every
+/// `BRANCH_CLAIM_BEAT`): past it, the maker stopped, and what it made is an orphan.
+pub const BRANCH_CLAIM_STALE_MS: i64 = 5 * 60_000;
+/// How often a branch's maker keeps its claim fresh.
+pub const BRANCH_CLAIM_BEAT: std::time::Duration = std::time::Duration::from_secs(30);
+
+/// What [`Store::claim_env_branch`] found.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum BranchClaim {
+    /// The environment has the branch (its own, or now another service's it shares).
+    Have,
+    /// Another request is making it: wait, then ask again.
+    Waiting,
+    /// This request makes it.
+    Mine,
+}
+
+/// A link an environment with data of its own has no copy of ([`Store::env_left_out`]).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct NoCopy {
+    pub kind: LinkKind,
+    pub r#ref: String,
+    /// Why, for its answer and log: never a credential.
+    pub why: String,
+    /// Its branch failed (made again at the next deploy, which fails until it is); else the
+    /// project's previews leave it out (the deploy goes on without it).
+    pub failed: bool,
+}
+
+/// Whether a branch's record (`kept`) says roll previews masked something in it under the rules
+/// its resource is masked under now (`now`: [`crate::integrations::Resources::mask_digest`]).
+/// `"masked": true`, written before previews said what it masked, never counts.
+pub fn branch_masked(kept: &str, now: Option<&str>) -> bool {
+    let Ok(k) = serde_json::from_str::<serde_json::Value>(kept) else { return false };
+    let m = &k["masked"];
+    m["fields"].as_u64().is_some_and(|n| n > 0) && m["rules"].as_str().is_some_and(|r| !r.is_empty() && Some(r) == now)
+}
+
+/// A branch nothing will record, for the minute's retry to delete.
+fn orphan_branch(c: &code_sql::Conn<'_>, kind: &str, r#ref: &str, kept: &str, now: i64) -> Result<()> {
+    c.execute("INSERT INTO orphan_branches (kind, ref, kept, at) VALUES (?, ?, ?, ?) ON CONFLICT (kind, ref, kept) DO NOTHING", params![kind, r#ref, kept, now])?;
+    Ok(())
 }
 
 /// A service leaving project `from`: the link keys roll apps still records in its folders there
@@ -3202,7 +3272,7 @@ impl Store {
             // A site's functions service, from either end (review 34, finding 2).
             c.execute("DELETE FROM state WHERE key = ? OR (substr(key, 1, 13) = 'functions_of:' AND value = ?)", [functions_key(id), id.to_string()])?;
             c.execute("DELETE FROM status_days WHERE key LIKE ?", [format!("%:{id}/%")])?;
-            for t in ["environments", "deployments", "env_views", "deploy_keys", "fences", "env_access", "registry_auth", "git_auth", "git_github", "github_events", "trace_ingest", "runtime_config", "oidc_access", "variable_makers", "variable_bind_tries", "variable_runtime_only", "visit_tickets", "visit_sessions", "variable_files", "error_groups", "variables", "env_stores", "move_refusals", "link_keys", "links", "domains", "preview_hosts", "runs", "jobs", "metrics", "usage", "form_submissions", "deploy_scans", "env_data", "env_branches", "udp_ports", "env_unscheduled", "sandboxes", "env_peering", "volume_hours", "env_deploy_tags", "alert_silences", "held_alerts", "csp_reports", "csp_directives", "release_waits", "data_rollbacks", "saved_queries", "saved_query_versions", "query_links", "query_results", "query_history"] {
+            for t in ["environments", "deployments", "env_views", "deploy_keys", "fences", "env_access", "registry_auth", "git_auth", "git_github", "github_events", "trace_ingest", "runtime_config", "oidc_access", "variable_makers", "variable_bind_tries", "variable_runtime_only", "visit_tickets", "visit_sessions", "variable_files", "error_groups", "variables", "env_stores", "move_refusals", "link_keys", "links", "domains", "preview_hosts", "runs", "jobs", "metrics", "usage", "form_submissions", "deploy_scans", "env_data", "env_branches", "env_left_out", "udp_ports", "env_unscheduled", "sandboxes", "env_peering", "volume_hours", "env_deploy_tags", "alert_silences", "held_alerts", "csp_reports", "csp_directives", "release_waits", "data_rollbacks", "saved_queries", "saved_query_versions", "query_links", "query_results", "query_history"] {
                 c.execute(&format!("DELETE FROM {t} WHERE service = ?"), [id])?;
             }
             match c.execute("DELETE FROM services WHERE id = ?", [id])? {
@@ -3439,7 +3509,7 @@ impl Store {
             if n == 0 {
                 return Err(Error::NotFound(format!("service {service} has no environment {env}")));
             }
-            for t in ["variables", "env_stores", "move_refusals", "link_keys", "variable_files", "error_groups", "domains", "preview_hosts", "runs", "jobs", "metrics", "deploy_keys", "env_access", "trace_ingest", "runtime_config", "oidc_access", "variable_makers", "variable_bind_tries", "variable_runtime_only", "visit_tickets", "visit_sessions", "form_submissions", "env_data", "udp_ports", "env_unscheduled", "sandboxes", "env_peering", "env_deploy_tags", "alert_silences", "held_alerts", "csp_reports", "csp_directives", "saved_queries", "saved_query_versions", "query_links", "query_results", "query_history"] {
+            for t in ["variables", "env_stores", "move_refusals", "link_keys", "variable_files", "error_groups", "domains", "preview_hosts", "runs", "jobs", "metrics", "deploy_keys", "env_access", "trace_ingest", "runtime_config", "oidc_access", "variable_makers", "variable_bind_tries", "variable_runtime_only", "visit_tickets", "visit_sessions", "form_submissions", "env_data", "env_left_out", "udp_ports", "env_unscheduled", "sandboxes", "env_peering", "env_deploy_tags", "alert_silences", "held_alerts", "csp_reports", "csp_directives", "saved_queries", "saved_query_versions", "query_links", "query_results", "query_history"] {
                 c.execute(&format!("DELETE FROM {t} WHERE service = ? AND env = ?"), [service, env])?;
             }
             // Its schedules', challenge's and base images' state goes with it.
@@ -7981,24 +8051,26 @@ impl Store {
         Ok(())
     }
 
-    /// Whether the environment has data of its own (`data: "branch"`).
     /// Whether `env` of `service` is protected (docs/members.md: what a developer's default rules
     /// don't reach). Production is; a preview (an ephemeral environment) never is; any other is
     /// while it has no data of its own and the service links a resource with data, because then
     /// production's links reach it (`Apps::variables_for`: its `DATABASE_URL` is production's). An
     /// environment not made yet is judged as one without data of its own. One with data of its
-    /// own is too until each branch it gets is made and masked: a branch is a copy of production's
-    /// rows, masked and subset as the project's previews are, and it's recorded only once that's
-    /// done (`Resources::branch`), so a copy waiting on its masks is never a developer's. A branch
-    /// whose record doesn't say `"masked": true` (a node without roll previews, or one made before
-    /// masks applied) is production's rows in the clear: it keeps the environment protected. The one
-    /// function the gate's resolver and apps' own second checks ask ([`crate::Apps::env_protected`]).
-    pub fn env_protected(&self, service: &str, env: &str) -> Result<bool> {
+    /// own is too until each branch it gets is made and known to be masked (review 37, finding 1):
+    /// a branch is a copy of production's rows, and it counts as masked only when its record says
+    /// what roll previews masked (`"masked": {"fields": <n>, "rules": "<digest>"}`, `n` above 0)
+    /// under the rules its resource is masked under now (`digest`: [`crate::integrations::Resources::mask_digest`]).
+    /// Anything else (a node without roll previews, a kind nothing masks, a record from before
+    /// previews said so: `"masked": true`, rules changed since) is production's rows in the clear
+    /// and keeps the environment protected. A link the project's previews leave out holds no data
+    /// there. The one function the gate's resolver and apps' own second checks ask
+    /// ([`crate::Apps::env_protected`]).
+    pub fn env_protected(&self, service: &str, env: &str, digest: &dyn Fn(&str, LinkKind, &str) -> Option<String>) -> Result<bool> {
         if env == crate::model::PRODUCTION {
             return Ok(true);
         }
         // Only a service's environment is judged: anything else is an error (unknown, protected).
-        self.service_any(service)?;
+        let (svc, _) = self.service_any(service)?;
         match self.environment(service, env) {
             Ok(e) if e.ephemeral => return Ok(false),
             Ok(_) | Err(Error::NotFound(_)) => {}
@@ -8012,10 +8084,13 @@ impl Store {
             return Ok(true);
         }
         let made: Vec<(String, String, String)> = self.db.query("SELECT kind, ref, kept FROM env_branches WHERE service = ? AND env = ?", [service, env], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?;
-        let masked = |kept: &str| serde_json::from_str::<serde_json::Value>(kept).ok().and_then(|v| v.get("masked").and_then(serde_json::Value::as_bool)).unwrap_or(false);
-        Ok(links.iter().filter(|(k, ..)| k.branches()).any(|(k, r, _)| !made.iter().any(|(mk, mr, kept)| mk == k.as_str() && mr == r && masked(kept))))
+        let left_out = self.env_left_out(service, env)?;
+        Ok(links.iter().filter(|(k, ..)| k.branches()).any(|(k, r, _)| {
+            !left_out.iter().any(|n| !n.failed && n.kind == *k && n.r#ref == *r) && !made.iter().any(|(mk, mr, kept)| mk == k.as_str() && mr == r && branch_masked(kept, digest(&svc.project, *k, r).as_deref()))
+        }))
     }
 
+    /// Whether the environment has data of its own (`data: "branch"`).
     pub fn env_data(&self, service: &str, env: &str) -> Result<bool> {
         Ok(self.db.query_row("SELECT 1 FROM env_data WHERE service = ? AND env = ?", [service, env], |_| Ok(())).optional()?.is_some())
     }
@@ -8063,32 +8138,124 @@ impl Store {
         )?)
     }
 
-    /// A branch made for the environment, kept sealed; one already there (two deploys at once)
-    /// stays.
-    pub fn put_env_branch(&self, service: &str, env: &str, kind: LinkKind, r#ref: &str, m: &crate::integrations::Minted) -> Result<()> {
-        let sealed = self.sealer.seal(&format!("branch:{service}:{env}:{}:{}", kind.as_str(), r#ref), &to_json(&m.vars));
-        self.execute("INSERT INTO env_branches (service, env, kind, ref, kept, vars) VALUES (?, ?, ?, ?, ?, ?) ON CONFLICT (service, env, kind, ref) DO NOTHING", params![service, env, kind.as_str(), r#ref, m.kept, sealed])?;
-        Ok(())
-    }
-
-    /// The branch another service of `project` made for the same environment of the same
-    /// resource, kept for `service` too (an environment's services share one), in one write:
-    /// whether there was one. A drop running beside it sees this row and keeps the branch.
-    pub fn share_env_branch(&self, service: &str, project: &str, env: &str, kind: LinkKind, r#ref: &str) -> Result<bool> {
+    /// One branch per project, environment and resource (review 37, finding 3), claimed in one
+    /// write before it's made: [`BranchClaim::Have`] when `service`'s environment has it already
+    /// or another service's of the project made it (kept for `service` too: an environment's
+    /// services share one, and a drop running beside it sees this row and keeps the branch);
+    /// [`BranchClaim::Waiting`] while another request makes it; else [`BranchClaim::Mine`], to make
+    /// as `name` and record with [`Self::put_env_branch`] (or let go with
+    /// [`Self::release_branch_claim`]). A claim its maker stopped keeping fresh is taken over, the
+    /// branch it may have made an orphan.
+    #[allow(clippy::too_many_arguments)]
+    pub fn claim_env_branch(&self, service: &str, project: &str, env: &str, kind: LinkKind, r#ref: &str, name: &str, now: i64) -> Result<BranchClaim> {
+        let k = kind.as_str();
         self.write(|c| {
+            if c.query_row("SELECT 1 FROM env_branches WHERE service = ? AND env = ? AND kind = ? AND ref = ?", params![service, env, k, r#ref], |_| Ok(())).optional()?.is_some() {
+                return Ok(BranchClaim::Have);
+            }
             let row: Option<(String, String, String)> = c
                 .query_row(
                     "SELECT b.service, b.kept, b.vars FROM env_branches b JOIN services s ON s.id = b.service WHERE s.project = ? AND b.env = ? AND b.kind = ? AND b.ref = ? AND b.service <> ? LIMIT 1",
-                    params![project, env, kind.as_str(), r#ref, service],
+                    params![project, env, k, r#ref, service],
                     |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
                 )
                 .optional()?;
-            let Some((other, kept, sealed)) = row else { return Ok(false) };
-            let vars = self.sealer.open(&format!("branch:{other}:{env}:{}:{}", kind.as_str(), r#ref), &sealed)?;
-            let mine = self.sealer.seal(&format!("branch:{service}:{env}:{}:{}", kind.as_str(), r#ref), &vars);
-            c.execute("INSERT INTO env_branches (service, env, kind, ref, kept, vars) VALUES (?, ?, ?, ?, ?, ?) ON CONFLICT (service, env, kind, ref) DO NOTHING", params![service, env, kind.as_str(), r#ref, kept, mine])?;
+            if let Some((other, kept, sealed)) = row {
+                let vars = self.sealer.open(&format!("branch:{other}:{env}:{k}:{}", r#ref), &sealed)?;
+                let mine = self.sealer.seal(&format!("branch:{service}:{env}:{k}:{}", r#ref), &vars);
+                c.execute("INSERT INTO env_branches (service, env, kind, ref, kept, vars) VALUES (?, ?, ?, ?, ?, ?) ON CONFLICT (service, env, kind, ref) DO NOTHING", params![service, env, k, r#ref, kept, mine])?;
+                c.execute("DELETE FROM env_left_out WHERE service = ? AND env = ? AND kind = ? AND ref = ?", params![service, env, k, r#ref])?;
+                return Ok(BranchClaim::Have);
+            }
+            let held: Option<(String, i64)> = c.query_row("SELECT name, at FROM branch_claims WHERE project = ? AND env = ? AND kind = ? AND ref = ?", params![project, env, k, r#ref], |r| Ok((r.get(0)?, r.get(1)?))).optional()?;
+            match held {
+                Some((_, at)) if at > now - BRANCH_CLAIM_STALE_MS => return Ok(BranchClaim::Waiting),
+                Some((left, _)) => {
+                    orphan_branch(c, k, r#ref, &serde_json::json!({ "name": left }).to_string(), now)?;
+                    c.execute("DELETE FROM branch_claims WHERE project = ? AND env = ? AND kind = ? AND ref = ? AND name = ?", params![project, env, k, r#ref, left])?;
+                }
+                None => {}
+            }
+            Ok(match c.execute("INSERT INTO branch_claims (project, env, kind, ref, name, at) VALUES (?, ?, ?, ?, ?, ?) ON CONFLICT (project, env, kind, ref) DO NOTHING", params![project, env, k, r#ref, name, now])? {
+                0 => BranchClaim::Waiting,
+                _ => BranchClaim::Mine,
+            })
+        })
+    }
+
+    /// A claim from [`Self::claim_env_branch`] kept fresh while its branch is made.
+    pub fn touch_branch_claim(&self, project: &str, env: &str, kind: LinkKind, r#ref: &str, name: &str, now: i64) -> Result<()> {
+        self.execute("UPDATE branch_claims SET at = ? WHERE project = ? AND env = ? AND kind = ? AND ref = ? AND name = ?", params![now, project, env, kind.as_str(), r#ref, name])?;
+        Ok(())
+    }
+
+    /// A claim let go with nothing made, and why `service`'s environment has no copy: the
+    /// project's previews leave the resource out, or the branch failed (it deleted itself; `why`
+    /// in roll previews' words, which never hold a credential).
+    #[allow(clippy::too_many_arguments)]
+    pub fn release_branch_claim(&self, service: &str, project: &str, env: &str, kind: LinkKind, r#ref: &str, name: &str, why: &str, failed: bool) -> Result<()> {
+        let k = kind.as_str();
+        // Bounded: an error can be long (a product's answer quoted).
+        let why: String = why.chars().take(1000).collect();
+        self.write(|c| {
+            c.execute("DELETE FROM branch_claims WHERE project = ? AND env = ? AND kind = ? AND ref = ? AND name = ?", params![project, env, k, r#ref, name])?;
+            c.execute("INSERT INTO env_left_out (service, env, kind, ref, why, failed) VALUES (?, ?, ?, ?, ?, ?) ON CONFLICT (service, env, kind, ref) DO UPDATE SET why = excluded.why, failed = excluded.failed", params![service, env, k, r#ref, why, failed])?;
+            Ok::<_, Error>(())
+        })
+    }
+
+    /// The branch made under a claim, kept sealed, in one write with the claim's end: false when
+    /// another is the environment's. A claim taken over meanwhile (its maker looked stopped), or a
+    /// branch recorded some other way, keeps theirs, and this one is an orphan (deleted by the
+    /// minute's retry); so is one for an environment that no longer has data of its own (deleted,
+    /// or turned to production's meanwhile), with nothing more to make (true).
+    #[allow(clippy::too_many_arguments)]
+    pub fn put_env_branch(&self, service: &str, project: &str, env: &str, kind: LinkKind, r#ref: &str, name: &str, m: &crate::integrations::Minted, now: i64) -> Result<bool> {
+        let k = kind.as_str();
+        let sealed = self.sealer.seal(&format!("branch:{service}:{env}:{k}:{}", r#ref), &to_json(&m.vars));
+        self.write(|c| {
+            let claimed = c.execute("DELETE FROM branch_claims WHERE project = ? AND env = ? AND kind = ? AND ref = ? AND name = ?", params![project, env, k, r#ref, name])? > 0;
+            let taken = c
+                .query_row("SELECT 1 FROM env_branches b JOIN services s ON s.id = b.service WHERE s.project = ? AND b.env = ? AND b.kind = ? AND b.ref = ? LIMIT 1", params![project, env, k, r#ref], |_| Ok(()))
+                .optional()?
+                .is_some();
+            if !claimed || taken {
+                orphan_branch(c, k, r#ref, &m.kept, now)?;
+                return Ok(false);
+            }
+            if c.query_row("SELECT 1 FROM env_data WHERE service = ? AND env = ?", params![service, env], |_| Ok(())).optional()?.is_none() {
+                orphan_branch(c, k, r#ref, &m.kept, now)?;
+                return Ok(true);
+            }
+            c.execute("INSERT INTO env_branches (service, env, kind, ref, kept, vars) VALUES (?, ?, ?, ?, ?, ?)", params![service, env, k, r#ref, m.kept, sealed])?;
+            c.execute("DELETE FROM env_left_out WHERE service = ? AND env = ? AND kind = ? AND ref = ?", params![service, env, k, r#ref])?;
             Ok::<_, Error>(true)
         })
+    }
+
+    /// Claims whose maker stopped (not kept fresh since `now - BRANCH_CLAIM_STALE_MS`) let go,
+    /// each in its own write, the branch of its name an orphan: what a crash between a branch
+    /// made and recorded leaves.
+    pub fn sweep_branch_claims(&self, now: i64) -> Result<usize> {
+        let stale: Vec<(String, String, String, String, String)> = self.db.query("SELECT project, env, kind, ref, name FROM branch_claims WHERE at <= ?", [now - BRANCH_CLAIM_STALE_MS], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)))?;
+        let mut swept = 0;
+        for (p, e, k, r, name) in stale {
+            swept += self.write(|c| {
+                // Kept fresh since it was read: still its maker's.
+                if c.execute("DELETE FROM branch_claims WHERE project = ? AND env = ? AND kind = ? AND ref = ? AND name = ? AND at <= ?", params![p, e, k, r, name, now - BRANCH_CLAIM_STALE_MS])? == 0 {
+                    return Ok::<_, Error>(0);
+                }
+                orphan_branch(c, &k, &r, &serde_json::json!({ "name": name }).to_string(), now)?;
+                Ok(1)
+            })?;
+        }
+        Ok(swept)
+    }
+
+    /// The environment's links it has no copy of, and why ([`NoCopy`]).
+    pub fn env_left_out(&self, service: &str, env: &str) -> Result<Vec<NoCopy>> {
+        let rows: Vec<(String, String, String, bool)> = self.db.query("SELECT kind, ref, why, failed FROM env_left_out WHERE service = ? AND env = ? ORDER BY kind, ref", [service, env], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))?;
+        rows.into_iter().map(|(k, r, why, failed)| Ok(NoCopy { kind: LinkKind::parse(&k)?, r#ref: r, why, failed })).collect()
     }
 
     /// The environment's branches taken off it (one link's, with `only`), in one write: each,
@@ -8103,6 +8270,10 @@ impl Store {
                 let used = c.query_row("SELECT 1 FROM env_branches WHERE kind = ? AND ref = ? AND kept = ?", params![k, r, kept], |_| Ok(())).optional()?.is_some();
                 out.push((k, r, kept, used));
             }
+            match &only {
+                Some((k, r)) => c.execute("DELETE FROM env_left_out WHERE service = ? AND env = ? AND kind = ? AND ref = ?", params![service, env, k, r])?,
+                None => c.execute("DELETE FROM env_left_out WHERE service = ? AND env = ?", params![service, env])?,
+            };
             Ok::<_, Error>(out)
         })?;
         taken.into_iter().map(|(k, r, kept, used)| Ok((LinkKind::parse(&k)?, r, kept, used))).collect()
@@ -9187,6 +9358,37 @@ mod tests {
         assert_eq!(now.open("v:a", &before).unwrap(), "value");
         let after = now.seal("v:a", "value");
         assert!(own.open("v:a", &after).is_err() && Sealer::with_keys(&keys).unwrap().open("v:a", &after).is_ok());
+    }
+
+    /// An environment with data of its own is a developer's only once each branch is known to be
+    /// masked under the rules its resource is masked under now (review 37, finding 1): a record
+    /// from before roll previews reported it (`"masked": true`), one with nothing masked, one
+    /// masked under rules since changed and one saying nothing all keep it protected; a link
+    /// the project's previews leave out holds no data there.
+    #[test]
+    fn only_a_branch_known_masked_under_todays_rules_opens_an_environment() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = Db::open_sqlite(&dir.path().join("apps.db"), Default::default()).unwrap();
+        let s = Store::new(db, Sealer::new(&"k".repeat(32)).unwrap()).unwrap();
+        s.execute("INSERT INTO services (id, project, name, source, build, run, created_at) VALUES ('svc_a', 'prj_a', 'api', '{\"kind\": \"upload\"}', '{}', '{}', 0)", params![]).unwrap();
+        s.execute("INSERT INTO links (service, kind, ref, prefix) VALUES ('svc_a', 'postgres', 'db', '')", params![]).unwrap();
+        s.set_env_data("svc_a", "staging", true).unwrap();
+        let rules = |_: &str, _: LinkKind, _: &str| Some("rules-v2".to_string());
+        let with = |kept: serde_json::Value| {
+            s.execute("DELETE FROM env_branches", params![]).unwrap();
+            s.execute("INSERT INTO env_branches (service, env, kind, ref, kept, vars) VALUES ('svc_a', 'staging', 'postgres', 'db', ?, '')", params![kept.to_string()]).unwrap();
+            s.env_protected("svc_a", "staging", &rules).unwrap()
+        };
+        assert!(with(serde_json::json!({ "id": "br_1", "name": "n", "masked": true })), "a record from before the report");
+        assert!(with(serde_json::json!({ "id": "br_1", "name": "n" })), "nothing said");
+        assert!(with(serde_json::json!({ "id": "br_1", "name": "n", "masked": { "fields": 0, "rules": "rules-v2" } })), "nothing masked");
+        assert!(with(serde_json::json!({ "id": "br_1", "name": "n", "masked": { "fields": 3, "rules": "rules-v1" } })), "rules changed since");
+        assert!(!with(serde_json::json!({ "id": "br_1", "name": "n", "masked": { "fields": 3, "rules": "rules-v2" } })), "masked under today's rules");
+        assert!(s.env_protected("svc_a", "staging", &|_, _, _| None).unwrap(), "roll previews not saying");
+        s.execute("DELETE FROM env_branches", params![]).unwrap();
+        assert!(s.env_protected("svc_a", "staging", &rules).unwrap(), "no branch yet");
+        s.execute("INSERT INTO env_left_out (service, env, kind, ref, why) VALUES ('svc_a', 'staging', 'postgres', 'db', 'skip')", params![]).unwrap();
+        assert!(!s.env_protected("svc_a", "staging", &rules).unwrap(), "left out: no data there");
     }
 
     /// A move's left link keys outlive the service's purge (their record goes only once they're

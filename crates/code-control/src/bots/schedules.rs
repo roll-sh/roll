@@ -550,6 +550,8 @@ async fn edit(State(code): S, caller: Caller, via: Via, Path((owner, handle, id)
             None => crate::mcp_flow::hand_within(c, &s.id)?,
         }
         crate::mcp_flow::keep(c, &s.id, person)?;
+        // A person's yes to a bot's card made this: its follow-up, in this write (§5.14).
+        super::parked::ride_along(c)?;
         if let Some(a) = &acting {
             let verb = if !enabled && s.enabled { "Paused a routine" } else { "Changed a routine" };
             let mut text = routine_text(verb, &message);
@@ -588,7 +590,7 @@ async fn edit(State(code): S, caller: Caller, via: Via, Path((owner, handle, id)
 /// the change, through `PATCH` in their session. A standing approval it adds is a receipt on the
 /// turn that asked, with Undo.
 pub(crate) async fn card_approved(code: &Arc<Code>, caller: &Caller, bot: &BotRow, action: &str, body: &Value) -> Result<()> {
-    let Some(id) = body["routine"].as_str() else { return Ok(()) };
+    let Some(id) = body["routine"].as_str() else { return Err(Error::Coded(409, "gone", "That routine is gone: nothing changed.".into())) };
     let owner = code.owner_name_of(&bot.owner_id);
     let before = one(code.db.sql(), id)?.map(|s| s.standing).unwrap_or_default();
     let patch = match action {

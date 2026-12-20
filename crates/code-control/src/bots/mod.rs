@@ -26,6 +26,7 @@ pub(crate) mod lower;
 pub(crate) mod manage;
 pub(crate) mod orgs;
 pub(crate) mod memory;
+pub(crate) mod parked;
 pub(crate) mod platform;
 pub(crate) mod place;
 pub(crate) mod pool;
@@ -423,6 +424,9 @@ pub(crate) const COLUMNS: &[(&str, &str, &str)] = &[
     ("bots", "github_signin", "INTEGER NOT NULL DEFAULT 1"),
     // The repo a chat turn works in, when roll queued it for one (an import's next turn, §4.6).
     ("bot_turns", "repo_id", "TEXT"),
+    // A follow-up of a parked turn (§5.14, "Parked steps"): no one waits on it, and it's paid as
+    // the turn it follows was, attended or not.
+    ("bot_turns", "pays_attended", "INTEGER NOT NULL DEFAULT 0"),
 ];
 
 /// The longest instructions are (16 KiB).

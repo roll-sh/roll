@@ -596,11 +596,25 @@ const LIMITS: ReadonlySet<string> = new Set(["plan_limit", "pool_limited"]);
 /** A turn that stopped at a plan's limit: not a failure to worry about, it carries on when the limit resets. */
 export const hitLimit = (t: Pick<Turn, "reason">) => !!t.reason && LIMITS.has(t.reason);
 
-/** The turn roll starts once a plan's limit resets: its message is roll's instruction to the bot, not a person's words. */
+/** The turn roll starts once a plan's limit resets, or once a person said yes to a parked step: its message is roll's instruction to the bot, not a person's words. */
 export const carriesOn = (t: Pick<Turn, "origin">) => t.origin === "carry_on";
 
+/** Who said yes to a parked step (§5.14, "Parked steps"), from roll's words that start the carry-on. */
+const yesOf = (message: string) => /^@(\S+) approved what you were waiting for/.exec(message)?.[1] ?? null;
+
 /** How a carry-on turn reads where a person's message would be. */
-export const carryOnLine = (t: Pick<Turn, "started_at">) => (t.started_at == null ? "It carries on once the limit resets" : "It carried on once the limit reset");
+export function carryOnLine(t: Pick<Turn, "started_at" | "message">): string {
+  const yes = yesOf(t.message);
+  if (yes) return t.started_at == null ? `@${yes} said yes: it carries on` : `It carried on after @${yes}'s yes`;
+  return t.started_at == null ? "It carries on once the limit resets" : "It carried on once the limit reset";
+}
+
+/** What a card asks, without the "@rev asks to: " or "@rev wants to " it leads with. */
+export const cardWhat = (title: string) => title.replace(/^@\S+ (asks to: |wants to )/, "");
+
+/** A turn that ended parked (§5.14, "Parked steps"): its cards still waiting on a yes, oldest first. */
+export const parkedCards = (t: Pick<Turn, "id" | "state" | "reason">, requests: readonly BotRequest[]) =>
+  t.state === "done" && t.reason === "parked" ? requests.filter((r) => r.turn === t.id && r.state === "open") : [];
 
 /** "at 14:05" in the viewer's own time; another day, "Mon 14:05"; further, "Dec 14". */
 export function clockAt(at: number, now: number): string {
