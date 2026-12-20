@@ -698,15 +698,17 @@ impl Code {
             return Ok(None);
         }
         let orgs = orgs_of(self, &o.id)?;
-        Ok(Some(Caller::Owner { id: o.id, name: o.name, token: crate::SESSION_TOKEN_NAME.into(), orgs, bot: None }))
+        let repos = crate::collaborators::grants_of(self, &o.id)?;
+        Ok(Some(Caller::Owner { id: o.id, name: o.name, token: crate::SESSION_TOKEN_NAME.into(), orgs, bot: None, repos }))
     }
 
-    /// What `caller` may do in repo `r`: a bot's own worked-out rights there, else
-    /// [`Code::repo_permission`] on its owner.
+    /// What `caller` may do in repo `r`: a bot's own worked-out rights there, else the higher of
+    /// [`Code::repo_permission`] on its owner and the caller's collaboration on `r`
+    /// (docs/code/collaborators.md): the one check every repo read, write and setting goes through.
     pub fn permission_on(caller: &Caller, r: &RepoRow) -> Option<RepoPermission> {
         match caller.bot() {
             Some(b) => b.permission_on(r),
-            None => Self::repo_permission(caller, &r.owner_id),
+            None => Self::repo_permission(caller, &r.owner_id).max(caller.repo_grant(&r.id)),
         }
     }
 

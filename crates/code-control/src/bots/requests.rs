@@ -521,7 +521,7 @@ fn may_answer(code: &Code, caller: &Caller, r: &RequestRow) -> Result<bool> {
                 return Ok(me.as_deref() == Some(subject.as_str()));
             }
             Ok(match repo.and_then(|id| code.db.repo_by_id(&id).ok().flatten()) {
-                Some(repo) => Code::writes(caller, &repo),
+                Some(repo) => Code::team_writes(caller, &repo),
                 None => false,
             })
         }
@@ -635,7 +635,7 @@ async fn answer(State(code): State<Arc<Code>>, caller: Caller, via: Via, Path((o
         "plan" => {
             let repo = repo.as_ref().ok_or_else(not_found)?;
             let work = r.payload["data"]["work"].as_str().and_then(|w| code.db.work(w).ok().flatten()).ok_or_else(not_found)?;
-            if !Code::writes(&caller, repo) {
+            if !Code::team_writes(&caller, repo) {
                 return Err(Error::Coded(403, "not_a_writer", "A person who writes the repo approves a plan or asks for changes.".into()));
             }
             Some((repo, work))

@@ -312,7 +312,7 @@ impl packages_control::Owners for RollOwners {
             // Resolved on this request (a registry token's handle re-resolved): an owner token
             // reaches only its own owner, as roll code's do (no orgs).
             Subject::OwnerToken { owner_id: own, owner, token } => {
-                perm_of(&code_control::Caller::Owner { id: own.clone(), name: owner.clone(), token: token.clone(), orgs: code_control::Orgs::default(), bot: None }, owner_id)
+                perm_of(&code_control::Caller::Owner { id: own.clone(), name: owner.clone(), token: token.clone(), orgs: code_control::Orgs::default(), bot: None, repos: Default::default() }, owner_id)
             }
             // A pull login reads; a push login (`apps-push:`) writes, its token naming the
             // service's own package only.
