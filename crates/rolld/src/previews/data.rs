@@ -2335,15 +2335,21 @@ mod tests {
                ('ann@corp.example', '123-45-6789', '123456789', '{555}', '{555}', '[1990-01-01,1990-01-02)', 'Ann', 'Lee', '12345', 1, '555', '1990-01-01'),
                ('bob@corp.example', '987-65-4321', NULL, '{}', NULL, NULL, 'Bob', 'Ray', NULL, 2, NULL, '1980-02-02');
              INSERT INTO contacts VALUES (1, 'ann@corp.example', 1, NULL), (2, NULL, 2, '07700');
-             INSERT INTO visits VALUES (1, '10.0.0.1', '2001-01-01', '1 Main St'), (2, '10.0.0.2', '2002-01-01', NULL);",
+             INSERT INTO visits VALUES (1, '10.0.0.1', '2001-01-01', '1 Main St'), (2, '10.0.0.2', '2002-01-01', NULL);
+             CREATE TABLE \"crm.people\" (id int, email text);
+             CREATE TABLE notes (id int, \"contact.email\" text);",
         )
         .await
         .unwrap();
 
         let rows = pg.simple_query(&super::columns_sql(1000)).await.unwrap();
         let columns: Vec<_> = rows.iter().filter_map(|m| if let tokio_postgres::SimpleQueryMessage::Row(r) = m { super::column(r.get(0)?) } else { None }).collect();
+        // A name with a dot no rule can name: read, said dotted (its dots as `_`), never left out.
+        let dotted: Vec<&str> = columns.iter().filter(|c| c.dotted).map(|c| c.path.as_str()).collect();
+        assert_eq!(dotted, ["public.crm_people.id", "public.crm_people.email", "public.notes.contact_email"]);
+        assert!(columns.iter().filter(|c| c.dotted && c.path.ends_with("email")).all(|c| roll_previews::mask::suggest(roll_previews::Kind::Postgres, c).is_some()), "they look like people's data");
         let suggested: std::collections::BTreeMap<String, String> =
-            columns.iter().filter_map(|c| roll_previews::mask::suggest(roll_previews::Kind::Postgres, c).map(|x| (c.path.clone(), x.rule))).collect();
+            columns.iter().filter(|c| !c.dotted).filter_map(|c| roll_previews::mask::suggest(roll_previews::Kind::Postgres, c).map(|x| (c.path.clone(), x.rule))).collect();
         let rule = |path: &str| suggested.get(path).map(String::as_str);
         // What it found and offered (so masking below isn't trivially all nulls).
         assert_eq!(rule("public.users.email"), Some("email"));

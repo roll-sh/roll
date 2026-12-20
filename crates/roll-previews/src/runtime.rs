@@ -6125,14 +6125,15 @@ mod tests {
             keep: false,
             own_image: false,
         };
-        let proxy = || docker(&["inspect", "-f", "{{.State.Running}}", &egress_name(&preview)]);
+        let proxy_name = egress_name(&preview);
+        let running = ["inspect", "-f", "{{.State.Running}}", proxy_name.as_str()];
         let made = rt.egress_proxy(&preview, &net.name, &["api.stripe.com".to_string()]).await;
         let mut copy = job("copy");
         let copys = rt.egress_way_out(&preview, true, &[], &mut copy).await;
-        let after_copy = proxy().await;
+        let after_copy = docker(&running).await;
         let mut own = job("own");
         let owns = rt.egress_way_out(&preview, false, &[], &mut own).await;
-        let after_own = proxy().await;
+        let after_own = docker(&running).await;
         rt.drop_network(&preview).await;
         made.unwrap();
         copys.unwrap();
