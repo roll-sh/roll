@@ -41251,6 +41251,27 @@ unit tests and `parallel_scan`, switch off and on: pass.
 with them (an encoder round, or where the rewrite encodes) is the coordinator's decision. The
 default stays off.
 
+## OPEN: a whole key every 8 entries for multi_get's seeks (agent 356, 2026-12-20; not handed in)
+
+Wind-down left it open (the coordinator: hand in only past the bar). BENCH "Restart interval 8 (rlog 3), open".
+- **Where the time is:** multi_get's self cost, 19.8% of TPC-H q20 and 14.1% of q02 (360's profile, by stage of
+  `get_sorted_in`): `Block::seek_from`'s walk 43% of it (~600 instructions a key in q02: 8 entries a seek on average at
+  RLOG 4), `restart_for` 9-11%, the L1 file walk 8% in q20 (360's cand/a360-45), the seek keys / find_block / Step
+  bookkeeping ~10%, Lookup's sort ~7-10%. The walk is already tight; a map per block was ruled out.
+- **The lever:** the writer's restart interval (format 2 records it per block, `t[18] >> 4`, so no format bump: readers
+  take any value, old files read as before). `RLOG` / `RESTART` must stay 4 / 16: format 1's writer, its decode and
+  relink use them (352). Branches: `wip/a356-33-rlog3` (every block: `WRITE_RLOG`), `wip/a356-33-rlog3b` (blocks of rows
+  only, chosen per block at its first entry, `SstWriter::restart_at`; with the two layout tests fixed; storage lib
+  tests 92/92).
+- **Measured** (each arm on TPC-H loaded by its own build; two b33 loads agree to 0.02% on the 22; the base binary on the
+  new data equals the new build: the effect is the files'): every block −0.81% on the 22 (q02 −2.2%, q20 −2.0%, q04 /
+  q15 −5.2%), data +2.0%; rows only −0.59% (q02 −2.2%, q20 −1.9%), data +0.9%. Both: q17 +1.28%, q12 +0.30-0.36%,
+  q13 +0.25-0.46% (its noise), so neither clears the bar.
+- **Next:** q17's +1.3% is in blocks of rows (index blocks at 16 didn't move it): find whose walk pays for the extra
+  whole keys (a scan's `read` copies a restart's key whole), e.g. an interval of 8 for files a point read probes and
+  16 for the rest, or a restart that shares the block's `common` prefix. Not measured: COPY / load (one load each: 445
+  G against b33's 452 / 463 G, inside the loads' spread) and the point cell.
+
 ## CREATE TABLE AS writes its rows as its query returns them (`cand/a356-32`, agent 356)
 
 Plain dist **n86** (`cbe9c5386f`) against **b86** (origin `38a70e46d5`); BENCH "CREATE TABLE AS streamed, cand/a356-32".

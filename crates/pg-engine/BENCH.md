@@ -12952,6 +12952,27 @@ f5 5 format=2 colblocks=True l1: 0 files; dict (bottom form) 0 = 0.0 MB; no dict
 (format 4 268,503 / 285,894, format 5 290,173 / 280,712); TPC-B-like, all threads (the connection threads'
 exact counts -0.39% / +0.31%).
 
+## Restart interval 8 (rlog 3), open (2026-12-20, agent 356)
+
+HANDOFF "OPEN: a whole key every 8 entries for multi_get's seeks". Plain dists **b33** (origin `b76e5e5e58`), **n33**
+(`e2e0343d2f`: every block written at rlog 3) and **n34** (`714f9e6923`: blocks of rows at 3, index entries' at 4). Each
+arm on TPC-H SF1 loaded by its own build (format 4), the 22 both orders on lane a; instructions (M), hashes equal.
+
+| query | n33 (every block) | n34 (rows only) |
+|---|---|---|
+| q01 / q02 / q03 / q04 | +0.15 / -2.16 / -1.13 / -5.22% | +0.16 / -2.20 / -0.52 / -4.25% |
+| q05 / q06 / q07 / q08 | -2.08 / -2.90 / -2.76 / -2.50% | -1.70 / -2.99 / -1.83 / -1.72% |
+| q09 / q10 / q11 / q12 | -2.44 / -0.53 / -1.79 / +0.30% | -1.56 / -0.22 / -2.73 / +0.36% |
+| q13 / q14 / q15 / q16 | +0.25 / -0.80 / -5.19 / +0.14% | +0.46 / -0.82 / -5.27 / +0.05% |
+| q17 / q18 / q19 / q20 | **+1.28** / +0.30 / -0.64 / -1.98% | **+1.28** / +0.15 / -0.64 / -1.94% |
+| q21 / q22 | -0.69 / -0.91% | -0.13 / -0.32% |
+| the 22 | 65.145 -> 64.616 G (-0.81%) | 65.133 -> 64.747 G (-0.59%) |
+| data dir | 611.8 -> 624.3 MB (+2.0%) | 611.8 -> 617.1 MB (+0.9%) |
+
+Controls: b33's data loaded twice (611,843,364 / 611,837,559 bytes), the 22 on each: 65.170 / 65.155 G (q02 +0.8%,
+q11 +0.6%, q13 -0.8%: their noise; every other query within 0.1%). b33's binary on n33's data against n33: within 0.06%
+but q11 / q13 (the readers are the same code; the effect is the files').
+
 ## CREATE TABLE AS streamed, cand/a356-32 (2026-12-20, agent 356)
 
 HANDOFF "CREATE TABLE AS writes its rows as its query returns them". Plain dist **b86** (origin `38a70e46d5`) against **n86**
