@@ -64,7 +64,7 @@ def sh(*args, cwd=None, env=None):
     return r.stdout
 
 
-def batch(script, cands, caps='', stages=None, measuring=None):
+def batch(script, cands, caps='', stages=None, measuring=None, waiting=None, full_head=False):
     """Run `script` on candidates {name: [paths its commit adds]}: (result lines, the passes'
     marks, the flake ledger, more: each pass's stages and what else the train saw, the landing's
     record, whether the worktree's build is still there)."""
@@ -135,6 +135,19 @@ def batch(script, cands, caps='', stages=None, measuring=None):
             md.mkdir(parents=True)
             (md / f'running.{meas.pid}').write_text(f"{meas.pid} {open(f'/proc/{meas.pid}/stat').read().rsplit(') ', 1)[1].split()[19]}\n")
             env.update(BT_MEASURE_WAIT=str(measuring[1]), BT_MEASURE_STEP='0.2')
+        waiter = head = None
+        if waiting:
+            # (A measurement marked as waiting for `waiting[0]` s more; `full_head`: while the
+            # full suite runs a head.)
+            waiter = subprocess.Popen(['sleep', str(waiting[0])])
+            md = root / 'home/.cache/pg-engine-measure'
+            md.mkdir(parents=True, exist_ok=True)
+            (md / f'waiting.{waiter.pid}').write_text(f"{waiter.pid} {open(f'/proc/{waiter.pid}/stat').read().rsplit(') ', 1)[1].split()[19]}\n")
+            env.update(BT_MEASURE_WAIT=str(waiting[1]), BT_MEASURE_STEP='0.2')
+            if full_head:
+                head = subprocess.Popen(['sleep', '60'])
+                (root / 'bt/full').mkdir(parents=True, exist_ok=True)
+                (root / 'bt/full/running').write_text(f"{head.pid} {open(f'/proc/{head.pid}/stat').read().rsplit(') ', 1)[1].split()[19]}\n")
         import time
         t0 = time.time()
         r = subprocess.run(['sh', str(tools / 'batch-train.sh')] + [f'cand/{n}' for n in cands], env=env, cwd=co,
@@ -143,6 +156,9 @@ def batch(script, cands, caps='', stages=None, measuring=None):
         if meas:
             still = meas.poll() is None
             meas.kill(); meas.wait()
+        for p in (waiter, head):
+            if p:
+                p.kill(); p.wait()
         assert (run / 'result').exists(), f'no result: {r.stdout}{r.stderr}\n{(run / "log").read_text() if (run / "log").exists() else ""}'
         result = [l.replace(base, 'BASE') for l in (run / 'result').read_text().splitlines()]
         lines = (root / 'passes').read_text().splitlines()
@@ -185,6 +201,15 @@ def measured(script):
     expect((verdicts(result)[0], more['yielding']), (['candidate cand/c1 green-not-pushed'], False), 'the batch beside a long measurement; no yielding mark left')
     result, passes, _, more = batch(script, {'c1': ['crates/pg-engine/tests/alpha.rs']})
     assert 'a measurement runs' not in more['out'], more['out']
+    # A measurement that waits is let in first (the train waits while it is marked), within
+    # the same limit; not while the full suite runs a head, which it waits for too.
+    result, passes, _, more = batch(script, {'c1': ['crates/pg-engine/tests/alpha.rs']}, waiting=(2, 30))
+    assert more['took'] >= 1.8 and 'a measurement waits: the train lets it start' in more['out'], f"{more['took']:.1f} s: {more['out']}"
+    expect((verdicts(result)[0], more['yielding']), (['candidate cand/c1 green-not-pushed'], False), 'the batch after a waiting measurement; no yielding mark left')
+    result, passes, _, more = batch(script, {'c1': ['crates/pg-engine/tests/alpha.rs']}, waiting=(30, 1))
+    assert more['took'] < 20 and 'the train starts beside it' in more['out'], f"{more['took']:.1f} s: {more['out']}"
+    result, passes, _, more = batch(script, {'c1': ['crates/pg-engine/tests/alpha.rs']}, waiting=(30, 30), full_head=True)
+    assert more['took'] < 20 and 'a measurement waits' not in more['out'], f"a waiter beside a full-suite head: {more['took']:.1f} s: {more['out']}"
 
 
 def unpushed(script):

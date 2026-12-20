@@ -39,9 +39,12 @@
 # such stage the train waits for marked measurements to end (TRAIN_MEASURE_YIELD; tools/lane.sh
 # marks them through tools/train-wait.sh --measure, which also keeps a measurement from starting
 # while this suite runs a head: $BT_HOME/full/running), and before each head it lets waiting
-# measurements go first: while none of them could start anyway (a batch train runs: they wait
-# for it too) the suite does not wait, and it waits FS_YIELD_MAX seconds at most (600). It
-# stood 30 minutes a head for a measurement that the gates, one after another, kept out.
+# measurements go first, FS_YIELD_MAX seconds at most (600): it had stood 30 minutes a head
+# for a measurement that the gates, one after another, kept out. Also while a batch train
+# runs: that ends within minutes, and the measurement starts then, with the suite still
+# holding back. (It did not wait beside a train until 2026-12-20, when a head ended in a
+# gate's last seconds, the next began at once, and two measurements had waited 45 and 25
+# minutes through two heads.)
 #
 # Environment: BT_HOME (default ~/.cache/pg-engine-train; its caps file's jobs, threads, pool,
 # crash and refs lines apply), FS_PREFIX (containers, default btf), FS_CPUS (default the build
@@ -413,13 +416,8 @@ while :; do
   fi
   # Waiting measurements first; and disk.
   y=0 Y0=$(date +%s)
-  # (FS_GATE_BUSY: a command that succeeds while a batch train runs, in place of the units: tests.)
-  gate() {
-    if [ -n "${FS_GATE_BUSY:-}" ]; then sh -c "$FS_GATE_BUSY"; return; fi
-    [ -n "$(systemctl --user list-units --no-legend --state=active 'pg-engine-batch-train*' 2>/dev/null)" ]
-  }
-  while "$TOOLS/train-wait.sh" --waiters && ! gate && [ $(( $(date +%s) - Y0 )) -lt "${FS_YIELD_MAX:-600}" ]; do
-    [ "$y" = 0 ] && log "a measurement waits and no batch train runs: it goes first"
+  while "$TOOLS/train-wait.sh" --waiters && [ $(( $(date +%s) - Y0 )) -lt "${FS_YIELD_MAX:-600}" ]; do
+    [ "$y" = 0 ] && log "a measurement waits: it goes first"
     y=1; sleep "${FS_YIELD_STEP:-20}"
   done
   while [ "$(df -B1M --output=avail "$F" | tail -1)" -lt "${FS_MIN_FREE_MB:-76800}" ]; do log "under ${FS_MIN_FREE_MB:-76800} MB free: waiting"; sleep 120; done

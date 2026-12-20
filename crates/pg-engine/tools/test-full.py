@@ -25,8 +25,8 @@ checked once only while marks/flaky is.
 - origin moves while the suite runs: the revert is made again on the new head and pushed;
 - one at a time: with the lock held by a live process it leaves word and goes;
 - measurements: the train is told to wait for them before crash and power stages
-  (TRAIN_MEASURE_YIELD), a waiting one goes before the suite's next head (not while a batch
-  train runs, and not for longer than FS_YIELD_MAX), and none starts
+  (TRAIN_MEASURE_YIELD), a waiting one goes before the suite's next head (also while a batch
+  train runs; not for longer than FS_YIELD_MAX), and none starts
   (tools/train-wait.sh --measure) while the suite runs a head.
 About a minute.
 """
@@ -408,18 +408,23 @@ def check(script):
     expect((s.run(), s.passes(), (s.bt / 'full/again').exists()), (0, [], True), 'the lock held: exit, no pass, word left')
     s.close()
 
-    # A measurement waits but a batch train runs (it could not start anyway), or it waits past
-    # the limit: the suite starts its head.
-    for env, why in ((dict(FS_GATE_BUSY='true'), 'a batch train runs'), (dict(FS_YIELD_MAX='1'), 'the limit of 1 s')):
+    # A measurement waits while a batch train runs: the suite holds its head back all the same
+    # (the train ends, the measurement starts; a suite that began beside a train's last seconds
+    # kept two measurements out for an hour). Past the limit it starts.
+    # (FS_GATE_BUSY: how a script that asked whether a train runs was told one does.)
+    for env, why, waits in ((dict(FS_GATE_BUSY='true'), 'a batch train runs', True), (dict(FS_YIELD_MAX='1'), 'the limit of 1 s', False)):
         s = Scratch(script, {'c1': [DOCS]})
         (s.root / 'measure').mkdir()
-        waiter = subprocess.Popen(['sleep', '5'])
+        waiter = subprocess.Popen(['sleep', '3' if waits else '5'])
         (s.root / 'measure' / f'waiting.{waiter.pid}').write_text(f"{waiter.pid} {open(f'/proc/{waiter.pid}/stat').read().rsplit(') ', 1)[1].split()[19]}\n")
         t0 = time.time()
         s.run(**env)
         began = float(s.passes()[0][3].split()[-1])
         waiter.kill(); waiter.wait()
-        assert began - t0 < 3.5, f'{why}: the suite still waited {began - t0:.1f} s for the measurement'
+        if waits:
+            assert began - t0 >= 2.5, f'{why}: the suite began its head {began - t0:.1f} s in, while a measurement waited'
+        else:
+            assert began - t0 < 3.5, f'{why}: the suite still waited {began - t0:.1f} s for the measurement'
         s.close()
 
     # Measurements: a waiting one goes first; none starts while the suite runs a head.
@@ -450,7 +455,8 @@ def check(script):
     # tools/lane.sh: its command starts only when the suite's head is done, and while the command
     # runs it is a marked measurement (the suite's crash and power stages would wait for it).
     # (Marks of its own: the check above left this process marked as measuring.)
-    lane_env = dict(s.env, PG_ENGINE_MEASURE_DIR=str(s.root / 'measure-lane'), LANE_CPUS=s.env['FS_CPUS'].split(',')[0], LANE_WHO='test')
+    lane_env = dict(s.env, PG_ENGINE_MEASURE_DIR=str(s.root / 'measure-lane'), LANE_CPUS=s.env['FS_CPUS'].split(',')[0], LANE_WHO='test',
+                    TRAIN_WAIT_YIELD=str(s.root / 'no-train-yields'))
     # (lane.sh itself samples the lane for 2 s before its command: the head lasts longer.)
     busy = subprocess.Popen(['sleep', '6'])
     (s.bt / 'full/running').write_text(f"{busy.pid} {open(f'/proc/{busy.pid}/stat').read().rsplit(') ', 1)[1].split()[19]}\n")
@@ -484,21 +490,27 @@ def check(script):
     (s.bt / 'full/running').write_text(f"{head.pid} {open(f'/proc/{head.pid}/stat').read().rsplit(') ', 1)[1].split()[19]}\n")
     t0 = time.time()
     (s.root / 'head-began').touch()
-    suite = subprocess.Popen(['sh', str(tools / 'train-wait.sh'), '--measuring'], env=wrap_env, stdout=subprocess.DEVNULL)
+    # (When the suite's wait ended, by its own clock: the wrapper's command has run its second
+    # by then. Asking this process whether the wait still ran just after the wrapper's exit
+    # lost to the wait's next reading now and then on a loaded machine.)
+    suite = subprocess.Popen(['sh', '-c', f'sh {tools}/train-wait.sh --measuring; rc=$?; date +%s.%N >{s.root}/suite-ended; exit $rc'],
+                             env=wrap_env, stdout=subprocess.DEVNULL)
     expect(wrapper.wait(timeout=30), 0, 'the wrapper\'s exit')
     ended = time.time()
     assert head.poll() is None, f'the wrapper\'s lane.sh waited for the suite\'s head ({ended - t0:.1f} s)'
-    assert suite.poll() is None or ended - t0 < 0.5, 'the suite did not wait for the wrapper\'s measurement'
     expect(suite.wait(timeout=10), 0, 'train-wait.sh --measuring')
+    began, over = float((s.root / 'wrap-started').read_text()), float((s.root / 'suite-ended').read_text())
+    assert over - began >= 0.95, f'the suite\'s wait ended {over - began:.2f} s into the wrapper\'s measurement of 1 s'
     # (Outside a marked measurement the head is waited for, as before.)
     other = subprocess.Popen(['sh', str(tools / 'train-wait.sh'), '--measure'], env=wrap_env, stdout=subprocess.DEVNULL)
     time.sleep(1.0)
     assert other.poll() is None and head.poll() is None, 'a measurement of its own started while the suite ran a head'
     head.kill(); head.wait()
     expect(other.wait(timeout=10), 0, 'train-wait.sh --measure after the head')
-    # A batch train that waits for the running measurements before it starts (batch-train.sh,
-    # its mark in TRAIN_WAIT_YIELD): a call from inside a marked measurement doesn't wait for it
-    # (each would wait for the other); a measurement of its own does.
+    # A batch train that waits for the measurements before it starts (batch-train.sh, its mark
+    # in TRAIN_WAIT_YIELD): a call from inside a marked measurement doesn't wait for it (each
+    # would wait for the other), nor does a measurement of its own (the train lets a waiting
+    # one in first); once the train has begun (no mark), a measurement waits for it.
     yield_env = dict(lane_env, PG_ENGINE_MEASURE_DIR=str(s.root / 'measure-yield'), TRAIN_WAIT_BUSY='true', TRAIN_WAIT_YIELD=str(s.root / 'yielding'))
     (s.bt / 'full/running').unlink(missing_ok=True)
     train = subprocess.Popen(['sleep', '30'])
@@ -508,8 +520,16 @@ def check(script):
                                f'sh {tools}/train-wait.sh --measure; echo done >{s.root}/inside-done; sleep 0.2'], env=yield_env, stdout=subprocess.DEVNULL)
     expect(inside.wait(timeout=10), 0, 'train-wait.sh --measure inside a marked measurement, beside a train that waits for it')
     own = subprocess.Popen(['sh', str(tools / 'train-wait.sh'), '--measure'], env=yield_env, stdout=subprocess.DEVNULL)
+    try:
+        expect(own.wait(timeout=10), 0, 'train-wait.sh --measure of a measurement of its own, beside a train that has not begun and waits')
+    except subprocess.TimeoutExpired:
+        # (SIGKILL: train-wait.sh's trap on TERM tidies its mark and waits on.)
+        own.kill(); own.wait(); train.kill(); train.wait()
+        raise AssertionError('a measurement of its own waited for a batch train that has not begun and waits for the measurements')
+    (s.root / 'yielding').unlink()
+    own = subprocess.Popen(['sh', str(tools / 'train-wait.sh'), '--measure'], env=yield_env, stdout=subprocess.DEVNULL)
     time.sleep(1.0)
-    assert own.poll() is None, 'a measurement of its own started beside a batch train'
+    assert own.poll() is None, 'a measurement of its own started beside a batch train that has begun'
     own.kill(); own.wait(); train.kill(); train.wait()
     # A head held long by a marked measurement: a line says so, with the process, and
     # full/held has it while the wait lasts.

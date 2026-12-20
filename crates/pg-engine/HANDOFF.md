@@ -46075,6 +46075,28 @@ train's own (two more mutants: the wide pool beside a measurement, and none). Al
 tools and HANDOFF alone (a363-29) compiled pg-engine for 59 s in its gate, where the same
 kind of change leaves it fresh in 1.5 s in an agent's target.
 
+**A waiting measurement gets in** (cand/a363-36; agent 351 found it). On 2026-12-20 two
+measurements were marked as waiting from 23:35 and 23:53 until about 00:55. A measurement
+starts when neither a batch train nor a full-suite head runs. The suite let a waiting one go
+before its next head only while no batch train ran: its head ended at 00:17:45 in a gate's
+last twenty seconds (the push), so it began the next at 00:17:47, another 40 minutes; and
+three gates one after another (23:33 to 23:52) had left a wait that reads the units every
+40 s no moment before that. Two changes. full-suite.sh holds its next head back for a waiting
+measurement whether or not a train runs, FS_YIELD_MAX (600 s) at most: the train ends within
+minutes and the measurement starts with the suite still waiting. batch-train.sh, before a
+train begins, lets marked waiters in as it waited for running ones (its `yielding` mark,
+BT_MEASURE_WAIT, 600 s at most; then it starts beside them, and that tests stage keeps to the
+train's CPUs), unless the full suite runs a head, which the measurement waits for too; and
+train-wait.sh no longer counts a train that has not begun and waits (the mark) as busy for a
+measurement that waits, where it did so only for a call from inside a marked one
+(`--full`: whether the suite runs a head). The cost is up to ten minutes on a gate's start
+when somebody waits. tools/test-full.py (the suite beside a train; a measurement of its own
+beside a train that waits and one that has begun) and tools/test-batch.py (a waiter let in,
+the limit, a waiter beside a full-suite head); the three old rules each fail them. One of
+test-full.py's older checks asked this process, just after a wrapper's exit, whether the
+suite's wait still ran, and lost to the wait's next reading on a loaded machine: it compares
+the two ends' own timestamps now.
+
 **regress as pg_regress runs it** (cand/a363-17, an opt-in, not the gate's). `PGREGRESS_GROUPS=1`
 runs each `test:` line's files side by side on both servers. One run beside the schedule's
 order, same build: 265 s against 466 s, and 1,283 units newly differing in 38 files

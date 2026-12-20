@@ -207,12 +207,18 @@ fi
 # for before the train touches anything, BT_MEASURE_WAIT seconds at most (600): then the train
 # starts beside it and says so. While it waits, $H/yielding names this process: a wrapper
 # inside its own marked measurement is not held by a train that waits for it (train-wait.sh).
+# A measurement that waits is let in first the same way, within the same limit: trains one
+# after another left a waiting one no moment to start in (its wait reads the units every 40 s),
+# and on 2026-12-20 two had waited 45 and 25 minutes. Not while the full suite runs a head:
+# the measurement waits for that too, and the train would wait for nothing.
 TW="$(dirname "$SELF")/train-wait.sh"
-if "$TW" --running 2>/dev/null; then
+measured() { "$TW" --running 2>/dev/null || { "$TW" --waiters 2>/dev/null && ! TRAIN_WAIT_FULL="$H/full/running" "$TW" --full 2>/dev/null; }; }
+if measured; then
   echo "$$ $(sed 's/.*) //' "/proc/$$/stat" | cut -d' ' -f20)" >"$H/yielding"
   t0=$(date +%s)
-  log "a measurement runs: the train waits for it, ${BT_MEASURE_WAIT:-600} s at most"
-  while "$TW" --running 2>/dev/null; do
+  if "$TW" --running 2>/dev/null; then log "a measurement runs: the train waits for it, ${BT_MEASURE_WAIT:-600} s at most"
+  else log "a measurement waits: the train lets it start and waits for it, ${BT_MEASURE_WAIT:-600} s at most"; fi
+  while measured; do
     [ $(( $(date +%s) - t0 )) -lt "${BT_MEASURE_WAIT:-600}" ] || { log "a measurement still runs after ${BT_MEASURE_WAIT:-600} s: the train starts beside it"; break; }
     sleep "${BT_MEASURE_STEP:-10}"
   done
