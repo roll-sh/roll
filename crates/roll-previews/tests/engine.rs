@@ -2401,7 +2401,7 @@ async fn a_masked_branch_with_no_rules_is_masked_by_default() {
     e.pg.columns.lock().insert("prj_db".into(), Ok(vec![col("public.users.email", "text"), col("public.orders.total", "numeric")]));
     let made = e.engine.masked_branch(&e.project, Kind::Postgres, "prj_db", "env-staging", roll_previews::Mode::Branch).await.unwrap();
     let masks = e.pg.masks.lock().clone();
-    assert_eq!(masks.iter().map(|(b, c)| (b.clone(), c.keys().cloned().collect::<Vec<_>>())).collect::<Vec<_>>(), [(made.r#ref, vec!["public.users.email".to_string()])]);
+    assert_eq!(masks.iter().map(|(b, c)| (b.clone(), c.keys().cloned().collect::<Vec<_>>())).collect::<Vec<_>>(), [(made.branched.r#ref, vec!["public.users.email".to_string()])]);
 }
 
 /// roll apps' lasting environments branch through `Engine::masked_branch`: the project's rules and
@@ -2412,13 +2412,39 @@ async fn a_masked_branch_is_masked_as_a_previews_is() {
     let e = env(json!({ "enabled": true, "masking": { "postgres:prj_db": { "public.users.name": "name" } } }));
     e.pg.columns.lock().insert("prj_db".into(), Ok(vec![col("public.users.name", "text"), col("public.users.email", "text"), col("public.orders.total", "numeric")]));
     let made = e.engine.masked_branch(&e.project, Kind::Postgres, "prj_db", "env-staging", roll_previews::Mode::Branch).await.unwrap();
-    assert_eq!(made.r#ref, "prj_db~env-staging");
+    assert_eq!(made.branched.r#ref, "prj_db~env-staging");
+    // What it says it masked (names only), and which of those no rule named.
+    assert_eq!((made.masked.clone(), made.by_default.clone()), (vec!["public.users.email".to_string(), "public.users.name".into()], vec!["public.users.email".to_string()]));
     let masks = e.pg.masks.lock().clone();
     assert_eq!(masks.len(), 1);
-    assert_eq!(masks[0].0, made.r#ref);
+    assert_eq!(masks[0].0, made.branched.r#ref);
     assert_eq!(masks[0].1.iter().map(|(c, r)| format!("{c}={r}")).collect::<Vec<_>>(), ["public.users.email=email", "public.users.name=name"], "its rule, and the email masked by default");
     assert_eq!(*e.pg.salts.lock(), [e.engine.store.mask_salt(&e.project).unwrap()], "under the project's salt");
-    assert!(e.pg.branches.lock().contains(&made.r#ref));
+    assert!(e.pg.branches.lock().contains(&made.branched.r#ref));
+}
+
+/// A branch of a product that can't mask says it masked nothing: roll apps reads an empty
+/// `masked` as unmasked without knowing kinds.
+#[tokio::test]
+async fn a_masked_branch_of_redis_masks_nothing() {
+    let e = env(json!({ "enabled": true }));
+    // Even with something that would look like people's data on a product that masks.
+    let col = roll_previews::mask::Column { path: "users.email".into(), r#type: Some("text".into()), ..Default::default() };
+    e.redis.columns.lock().insert("rdb_cache".into(), Ok(vec![col]));
+    let made = e.engine.masked_branch(&e.project, Kind::Redis, "rdb_cache", "env-staging", roll_previews::Mode::Branch).await.unwrap();
+    assert!(made.masked.is_empty() && made.by_default.is_empty(), "{made:?}");
+}
+
+/// A masked branch carries the rules' digest it was masked by, which is `mask_digest` until the
+/// project's rules for its parent change.
+#[tokio::test]
+async fn a_masked_branchs_digest_moves_with_the_rules() {
+    let e = env(json!({ "enabled": true, "masking": { "postgres:prj_db": { "public.users.name": "name" } } }));
+    let made = e.engine.masked_branch(&e.project, Kind::Postgres, "prj_db", "env-staging", roll_previews::Mode::Branch).await.unwrap();
+    assert_eq!(made.digest, e.engine.mask_digest(&e.project, Kind::Postgres, "prj_db").unwrap());
+    let moved = roll_previews::Settings::default().patched(&json!({ "enabled": true, "masking": { "postgres:prj_db": { "public.users.name": "redact" } } })).unwrap();
+    e.engine.store.put_settings(&e.project, &moved).unwrap();
+    assert_ne!(made.digest, e.engine.mask_digest(&e.project, Kind::Postgres, "prj_db").unwrap());
 }
 
 /// A masked branch whose columns can't be read (so what's masked by default isn't known), or whose
@@ -2446,7 +2472,7 @@ async fn a_masked_branch_that_cant_be_masked_is_deleted() {
 async fn a_masked_subset_settles_after_masking() {
     let e = env(json!({ "enabled": true, "masking": { "postgres:prj_db": { "public.users.email": "email" } } }));
     let made = e.engine.masked_branch(&e.project, Kind::Postgres, "prj_db", "env-staging", roll_previews::Mode::Subset).await.unwrap();
-    assert_eq!(*e.pg.steps.lock(), [format!("subset:{}", made.r#ref), format!("mask:{}", made.r#ref), format!("settle:{}", made.r#ref)]);
+    assert_eq!(*e.pg.steps.lock(), [format!("subset:{}", made.branched.r#ref), format!("mask:{}", made.branched.r#ref), format!("settle:{}", made.branched.r#ref)]);
 }
 
 /// A restore point: the data saved (Postgres's and Redis's, the products that put a branch back
