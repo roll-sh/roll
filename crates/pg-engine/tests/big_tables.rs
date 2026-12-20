@@ -226,7 +226,7 @@ fn rewrite_past_the_model_measured_from_its_rows() {
 }
 
 /// CLUSTER of a table past the model, some of its values out of line: its rows stored once,
-/// with the places the rewritten heap gives them (`sizing::rewritten_given`); debug builds lay
+/// with the places the rewritten heap gives them (`sizing::clustered_estimate`); debug builds lay
 /// the heap out again after it and check that no row moves (`measure_rewritten_laid`). The rows
 /// come back in the index's order and through either index alike.
 #[test]
@@ -250,7 +250,8 @@ fn cluster_past_the_model() {
             ["[Int8(2), Int8(5400)]"]
         );
         run(&mut s, "COMMIT");
-        assert_eq!(rows(&mut s, "SELECT count(*) FROM (SELECT a, lag(a) OVER (ORDER BY ctid) AS p FROM cl) x WHERE p > a"), ["[Int8(0)]"], "heap in the index's order");
+        let expected = rows(&mut s, "SELECT id FROM cl ORDER BY a, id");
+        assert_eq!(rows(&mut s, "SELECT id FROM cl ORDER BY ctid"), expected, "equal keys in row id order");
         assert_eq!(rows(&mut s, "SELECT count(*), sum(length(b)) FROM cl"), rows(&mut s, "SELECT 2700::int8, sum(length(b)) FROM cl WHERE id > 0"));
         // (Through each index: nothing is all-visible after CLUSTER, so as index scans.)
         let kept = || (1..=3000i64).filter(|i| i % 10 != 3);
@@ -260,6 +261,28 @@ fn cluster_past_the_model() {
         assert_eq!(rows(&mut s, "SELECT count(*) FROM cl WHERE a = 7"), [format!("[Int8({at7})]")]);
         assert_eq!(rows(&mut s, "SELECT sum(id) FROM cl WHERE id > 100"), [format!("[Int8({past100})]")]);
     });
+}
+
+/// Keys whose first 16 bytes tie, with NULLs and mixed directions. The index-order
+/// copy past the model must give each row the same TID as the modelled heap sort.
+#[test]
+fn cluster_long_keys_and_fillfactor() {
+    let copy = |limit, scan| with_max_versions(limit, || {
+        let dir = tempfile::tempdir().unwrap();
+        let eng = open(dir.path());
+        let mut s = eng.connect(1, "postgres", "postgres", "t").unwrap();
+        run(&mut s, "CREATE TABLE cl (id int, k text, a int) WITH (fillfactor=65)");
+        run(&mut s, "INSERT INTO cl SELECT i, CASE WHEN i % 13 <> 0 THEN repeat('x', 32) || (i % 7)::text END, i % 11 FROM generate_series(1, 1200) i");
+        run(&mut s, "CREATE INDEX cl_k ON cl (k DESC NULLS LAST, a, id DESC)");
+        run(&mut s, &format!("SET enable_indexscan = {scan};\nCLUSTER cl USING cl_k"));
+        rows(&mut s, "SELECT id, ctid FROM cl ORDER BY ctid")
+    });
+    let expected = copy(5000, "off");
+    let actual = copy(500, "on");
+    assert_eq!(actual.len(), 1200);
+    for (a, e) in actual.iter().zip(&expected) {
+        assert_eq!(a, e);
+    }
 }
 
 /// A COPY whose rows past its first few wait for its end (or, its rows held, their index
