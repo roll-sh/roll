@@ -544,7 +544,11 @@ pub struct SstWriter {
     /// Format 2's block being made (`put2`, `body2`), with a whole key every 1 << `rlog`
     /// entries.
     b2: Block2,
+    /// The restart interval's log of blocks of rows (`WRITE_RLOG`) and of index entries
+    /// (`RLOG`), and the block's being made (chosen at its first entry, `restart_at`).
     rlog: u8,
+    rlog_index: u8,
+    blk_rlog: u8,
     /// Where a block ends: past this many bytes as format 1 counts them (`raw1`); none:
     /// `BLOCK_TARGET` for format 1, `ROW_BLOCK` or `INDEX_BLOCK` for format 2.
     block_target: Option<usize>,
@@ -735,7 +739,17 @@ impl SstWriter {
     #[cfg(test)]
     pub(crate) fn restart_log(&mut self, rlog: u8) {
         assert!(self.entries == 0 && (1..=8).contains(&rlog));
-        self.rlog = rlog;
+        (self.rlog, self.rlog_index, self.blk_rlog) = (rlog, rlog, rlog);
+    }
+
+    /// Whether the entry going in now is at a restart of the block being made, whose interval
+    /// is chosen at its first entry by its kind (`index`: index entries).
+    #[inline(always)]
+    fn restart_at(&mut self, index: bool) -> bool {
+        if self.block_entries == 0 {
+            self.blk_rlog = if index { self.rlog_index } else { self.rlog };
+        }
+        self.block_entries.is_multiple_of(1 << self.blk_rlog)
     }
 
     /// End blocks past `n` bytes as format 1 counts them (by default `BLOCK_TARGET` for format
@@ -796,6 +810,8 @@ impl SstWriter {
             zc: None,
             b2: Block2::default(),
             rlog: WRITE_RLOG,
+            rlog_index: RLOG,
+            blk_rlog: WRITE_RLOG,
             block_target: None,
             raw1: 0,
             hashes: Vec::new(),
@@ -1043,7 +1059,7 @@ impl SstWriter {
     /// tagged or format 1 writer) goes through `add`.
     pub fn add_index_entry(&mut self, ukey: &[u8], version: &[u8; 8], table: &[u8], tail: usize) -> Result<()> {
         let ulen = ukey.len();
-        let restart = self.block_entries.is_multiple_of(1 << self.rlog);
+        let restart = self.restart_at(true);
         // (The bytes shared with the key before: found inside both user keys, they are the
         // whole keys' shared bytes too.)
         let common = if restart {
@@ -1158,7 +1174,7 @@ impl SstWriter {
             }
         }
         // (`put2`'s entry: its version the block's, `F_TS`; no derived value.)
-        let restart = self.block_entries.is_multiple_of(1 << self.rlog);
+        let restart = self.restart_at(index_entry(ukey));
         let common = if restart { 0 } else { common_prefix(&self.prev_key[..ul], ukey) };
         debug_assert!(common < ul, "rows in key order, each key once");
         let vl = value.len() + 1;
@@ -1261,7 +1277,7 @@ impl SstWriter {
                 false => put_varint(out, v as u64),
             }
         }
-        let restart = self.block_entries.is_multiple_of(1 << self.rlog);
+        let restart = self.restart_at(index_entry(ukey));
         let common = if restart { 0 } else { prefix(&self.prev_key[..ul], ukey) };
         debug_assert!(common < ul, "deletions in key order, each key once");
         self.raw1 += varint_len(common) + varint_len(klen - common) + 1 + klen - common;
@@ -1363,7 +1379,7 @@ impl SstWriter {
             flags |= F_DERIVED;
             b.derived = true;
         }
-        let restart = self.block_entries.is_multiple_of(1 << self.rlog);
+        let restart = self.restart_at(index_entry(user_key(key)));
         let common = if restart { 0 } else { common_prefix(&self.prev_key, key) };
         let vl = value.map_or(0, |v| v.len() + 1);
         // (Format 1's entry: its three lengths, the key's bytes past the shared ones, the value.)
@@ -1431,7 +1447,7 @@ impl SstWriter {
         raw.extend_from_slice(&(self.block_entries as u32).to_le_bytes());
         raw.extend_from_slice(&(nr as u32).to_le_bytes());
         raw.extend_from_slice(&(common as u16).to_le_bytes());
-        raw.push(b.derived as u8 | (cols as u8) << 1 | self.rlog << 4);
+        raw.push(b.derived as u8 | (cols as u8) << 1 | self.blk_rlog << 4);
         b.clear();
         raw
     }
@@ -1744,9 +1760,10 @@ pub(super) const KEY: usize = 32;
 /// (Format 2 records its interval in each block, `Block::rlog`: this is what it writes.)
 const RLOG: u8 = 4;
 const RESTART: usize = 1 << RLOG;
-/// The restart interval's log format 2's blocks are written with (recorded in each block,
-/// `Block::rlog`; `RLOG` stays what older formats' blocks are decoded with). EXPERIMENT (agent
-/// 356): 3, a whole key every 8 entries, so a point read's seek walks half as many.
+/// The restart interval's log format 2's blocks of a table's rows are written with (recorded
+/// in each block, `Block::rlog`; `RLOG` stays what older formats' blocks are decoded with, and
+/// what blocks of index entries are written with). EXPERIMENT (agent 356): 3, a whole key every
+/// 8 entries, so a point read's seek walks half as many.
 const WRITE_RLOG: u8 = 3;
 
 /// A block as the cache holds it: its entries in a compact form of the file's (values are
