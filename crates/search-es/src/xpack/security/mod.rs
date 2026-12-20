@@ -887,6 +887,8 @@ const NARROWED: &[&str] = &[
     // `TermsEnumRequest` too (9.5.5): a wildcard enumerates the indices its reader may, and a
     // name it may not read refuses the request wherever it stands.
     "terms_enum",
+    // A vector tile is a search of its indices.
+    "search_mvt",
 ];
 
 /// The read APIs the OpenSearch plugin checks over every index their wildcards reach, refusing
@@ -1230,9 +1232,10 @@ fn authorize_action(ctx: &Ctx) -> EsResult<Option<String>> {
         Scope::Index if ctx.api.name() == "rank_eval" && ctx.cluster.dialect == crate::cluster::Dialect::Elasticsearch && !remote_expressions(ctx).is_empty() => {
             Err(denied(p, &action, Some(&remote_expressions(ctx))))
         }
-        // (`_terms_enum` crosses no remote: expressions that still name one, a loopback's
-        // having been made local before this, take the check by name below, as before.)
-        Scope::Index if narrows(p, ctx.api.name()) && !(ctx.api.name() == "terms_enum" && names_a_remote(ctx)) => narrow(ctx, p, &eff, &action),
+        // (`_terms_enum` and a vector tile cross links, whose expressions are authorized on
+        // the remote, and read a loopback as local names, made so before this. Anything else
+        // that still names a remote takes the check by name below, as before.)
+        Scope::Index if narrows(p, ctx.api.name()) && !(matches!(ctx.api.name(), "terms_enum" | "search_mvt") && names_other_than_a_link(ctx)) => narrow(ctx, p, &eff, &action),
         // Composite requests: their items are authorized as they run (`authorize_writes`,
         // `authorize_gets`, each search of an msearch).
         Scope::Index if COMPOSITE.contains(&ctx.api.name()) => {
@@ -1986,10 +1989,11 @@ fn narrow(ctx: &Ctx, p: &Principal, eff: &Effective, action: &str) -> EsResult<O
     Ok(narrow_exprs(ctx, p, eff, action, crate::api::index_expressions(ctx), &opts, ignore_unavailable)?.map(|v| v.join(",")))
 }
 
-/// Whether any of the request's index expressions isn't a local one (a remote's, or an
-/// exclusion of a remote).
-fn names_a_remote(ctx: &Ctx) -> bool {
-    crate::api::index_expressions(ctx).iter().any(|e| !matches!(crate::remote::read_expression(ctx.cluster.dialect, e), crate::remote::Expr::Local(_)))
+/// Whether any of the request's index expressions is neither a local one nor one that names
+/// only linked remotes (a loopback's or an unreachable remote's left as written, a pattern
+/// naming several kinds, an exclusion of a remote).
+fn names_other_than_a_link(ctx: &Ctx) -> bool {
+    crate::api::index_expressions(ctx).iter().any(|e| !matches!(crate::remote::read_expression(ctx.cluster.dialect, e), crate::remote::Expr::Local(_)) && !crate::remote::links::names_link(ctx, e))
 }
 
 /// The request's index expressions that name a remote cluster, as written.

@@ -416,23 +416,87 @@ pub async fn terms_enum(ctx: &Ctx<'_>) -> EsResult<Reply> {
     let after = body.get("search_after").map(Value::to_es_string);
     let index = ctx.path_param("index").unwrap_or("_all").to_string();
     let shards = |total: i64| obj! { "total" => total, "successful" => total, "failed" => 0 };
-    // Which indices take part (`index_filter` selects indices, not documents) and the field's type.
+    // Expressions that name linked remote clusters are enumerated there, each by its own
+    // `_terms_enum` with this request's body: the remote authorizes
+    // `indices:data/read/xpack/termsenum/list` under the link's ceiling (its key's access and
+    // the reader's `remote_indices`, both), narrows the leg's wildcards to that, and applies
+    // its own document and field level security (a role query keeps a shard out, a hidden
+    // field has no term). The local part runs here meanwhile, and the lists merge in term
+    // order. A remote that can't be asked (unreachable, or no `remote_indices` there for the
+    // reader) is left out when its `skip_unavailable` says so, as a search leaves it out.
+    use crate::remote::links;
+    let exprs = crate::meta::resolve::split_expressions(&index);
+    let split = links::split(ctx, &exprs)?.filter(|s| !s.legs.is_empty());
+    let mut legs = Vec::new();
+    if let Some(s) = &split {
+        let qs = links::query_string(ctx, &["index", "pretty", "human", "error_trace", "filter_path"], &[]);
+        for (r, target, remote_exprs) in &s.legs {
+            let uri = format!("/{}/_terms_enum{qs}", links::path_segment(remote_exprs));
+            let rq = links::request(ctx, &r.alias, "POST", &uri, Some(Value::Obj(body.clone())));
+            legs.push((r.clone(), links::leg(ctx, r, target.clone(), rq)));
+        }
+    }
+    let local = match &split {
+        Some(s) => s.local.join(","),
+        None => index.clone(),
+    };
+    // The field's type, over every cluster the request names (`_field_caps` crosses the links).
     let caps_uri = format!("/{}/_field_caps?fields={}&include_unmapped=false", enc(&index), enc(&field));
     let caps = internal::call(ctx.cluster, "GET", &caps_uri, None).await?;
-    // `_shards` counts the shards of every target index, mapped or not.
-    let mut total_shards = shard_count(ctx, &index).await?;
     let ty = caps.pointer(&["fields", field.as_str()]).and_then(Value::as_object).and_then(|m| m.keys().next().cloned());
-    // Flattened subfields (and fields field_caps doesn't list) are resolved per index below.
-    if ty.as_deref().is_some_and(|t| t != "flattened" && !ENUMERABLE.contains(&t)) {
-        return Reply::ok(obj! { "_shards" => shards(total_shards), "terms" => Value::Arr(vec![]), "complete" => true });
+    let started = std::time::Instant::now();
+    let clock = Clock::new(started + std::time::Duration::from_millis(timeout_ms.max(0) as u64));
+    let m = Matcher { prefix: &prefix, ci, after_text: after.as_deref(), after: None, size: size as usize, clock: &clock };
+    let (mut out, mut total_shards) = match split.is_some() && local.is_empty() {
+        true => (Vec::new(), 0),
+        false => local_terms(ctx, &local, &body, &field, ty.as_deref(), &m, size).await?,
+    };
+    let mut complete = !clock.timed_out() && (started.elapsed().as_millis() as i64) < timeout_ms;
+    // A remote's terms come as text: their place in the merge is the field's own term order.
+    let key_of = |text: &str| -> Vec<u8> {
+        match ty.as_deref() {
+            Some("ip") => ip_bytes(text).unwrap_or_else(|| text.as_bytes().to_vec()),
+            Some("version") => search_aggs::version_string::encode(text).unwrap_or_else(|_| text.as_bytes().to_vec()),
+            _ => text.as_bytes().to_vec(),
+        }
+    };
+    for (r, h) in legs {
+        match links::join(&r.alias, h).await {
+            links::Answer::Ok(v) => {
+                out.extend(v.get("terms").and_then(Value::as_array).into_iter().flatten().filter_map(Value::as_str).map(|t| (key_of(t), t.to_string())));
+                total_shards += v.pointer(&["_shards", "total"]).and_then(Value::as_i64).unwrap_or(0);
+                complete &= v.get("complete").and_then(Value::as_bool) != Some(false);
+            }
+            links::Answer::Failed(e) | links::Answer::Unavailable(e) => {
+                if !r.skip_unavailable {
+                    return Err(e);
+                }
+            }
+        }
     }
-    let mut targets = index.clone();
+    out.sort_unstable_by(|a, b| a.0.cmp(&b.0));
+    out.dedup_by(|a, b| a.0 == b.0);
+    out.truncate(size as usize);
+    Reply::ok(obj! { "_shards" => shards(total_shards), "terms" => Value::Arr(out.into_iter().map(|(_, t)| Value::from(t)).collect()), "complete" => complete })
+}
+
+/// The terms of `field` over the local expressions `index`, unsorted, and the shards they were
+/// asked of (every target index's, mapped or not, less those the reader may not enumerate).
+async fn local_terms(ctx: &Ctx<'_>, index: &str, body: &crate::json::Map, field: &str, ty: Option<&str>, m: &Matcher<'_>, size: i64) -> EsResult<(Vec<Found>, i64)> {
+    // `_shards` counts the shards of every target index, mapped or not.
+    let mut total_shards = shard_count(ctx, index).await?;
+    // Flattened subfields (and fields field_caps doesn't list) are resolved per index below.
+    if ty.is_some_and(|t| t != "flattened" && !ENUMERABLE.contains(&t)) {
+        return Ok((Vec::new(), total_shards));
+    }
+    let mut targets = index.to_string();
     if let Some(f) = body.get("index_filter") {
         // `canMatchShard`: the shards whose `can_match` rewrites the filter to `match_none`
         // drop out (as field_caps decides it), whether or not any document matches.
         let names: Vec<String> = {
-            let resolved = crate::api::resolve_indices(ctx, crate::meta::resolve::IndicesOptions::STRICT_EXPAND_OPEN)?;
             let st = ctx.state();
+            let opts = ctx.indices_options(crate::meta::resolve::IndicesOptions::STRICT_EXPAND_OPEN)?;
+            let resolved = crate::meta::resolve::resolve(&st, &crate::meta::resolve::split_expressions(index), &opts, ctx.now_ms)?;
             resolved
                 .into_iter()
                 .filter(|n| {
@@ -441,25 +505,17 @@ pub async fn terms_enum(ctx: &Ctx<'_>) -> EsResult<Reply> {
                 .collect()
         };
         if names.is_empty() {
-            return Reply::ok(obj! { "_shards" => shards(0), "terms" => Value::Arr(vec![]), "complete" => true });
+            return Ok((Vec::new(), 0));
         }
         targets = names.join(",");
         total_shards = shard_count(ctx, &targets).await?;
     }
-    let started = std::time::Instant::now();
     let security = crate::xpack::security::dls::ReadSecurity::of(ctx);
-    let clock = Clock::new(started + std::time::Duration::from_millis(timeout_ms.max(0) as u64));
-    let m = Matcher { prefix: &prefix, ci, after_text: after.as_deref(), after: None, size: size as usize, clock: &clock };
-    let (mut out, by_aggregation, unread) = enumerate(ctx.cluster, security.as_ref(), &targets, &field, &m)?;
-    let total_shards = total_shards - unread;
-    if !by_aggregation.is_empty() && !clock.up() {
-        out.extend(aggregated(ctx, &by_aggregation.join(","), &field, &prefix, ci, after.as_deref(), size, &clock).await?.into_iter().map(|t| (t.clone().into_bytes(), t)));
+    let (mut out, by_aggregation, unread) = enumerate(ctx.cluster, security.as_ref(), &targets, field, m)?;
+    if !by_aggregation.is_empty() && !m.clock.up() {
+        out.extend(aggregated(ctx, &by_aggregation.join(","), field, m.prefix, m.ci, m.after_text, size, m.clock).await?.into_iter().map(|t| (t.clone().into_bytes(), t)));
     }
-    out.sort_unstable_by(|a, b| a.0.cmp(&b.0));
-    out.dedup_by(|a, b| a.0 == b.0);
-    out.truncate(size as usize);
-    let complete = !clock.timed_out() && (started.elapsed().as_millis() as i64) < timeout_ms;
-    Reply::ok(obj! { "_shards" => shards(total_shards), "terms" => Value::Arr(out.into_iter().map(|(_, t)| Value::from(t)).collect()), "complete" => complete })
+    Ok((out, total_shards - unread))
 }
 
 /// The terms of a `constant_keyword` or `wildcard` field: a terms aggregation in key order (a

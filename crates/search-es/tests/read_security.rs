@@ -3838,7 +3838,17 @@ async fn a_loopback_remote_reads_exactly_as_the_local_request() {
         ] {
             for index in ["loop:items,far:items", "*:items"] {
                 let (s, text) = send(&c, m, &format!("/{index}/{path}"), body, &who).await;
-                assert!((400..500).contains(&s) && !text.contains("t1") && !text.contains(r#""count""#), "a loopback and a link, {reader}, {index}/{path}: {s} {text}");
+                // `_terms_enum` and a tile cross a link: beside one that can't be reached
+                // (skipped, the default) the loopback's part is read as the local name is, a
+                // role query keeping its index from being enumerated. `_graph/explore`
+                // crosses none, and one pattern naming a link and the loopback at once is no
+                // expression of either: refused, with nothing of the index.
+                if path != "_graph/explore" && index == "loop:items,far:items" {
+                    let terms_right = path != "_terms_enum" || text.contains("t1") == (reader != "a role query");
+                    assert!(s == 200 && terms_right, "a loopback and a link that is skipped, {reader}, {index}/{path}: {s} {text}");
+                } else {
+                    assert!((400..500).contains(&s) && !text.contains("t1") && !text.contains(r#""count""#), "a loopback and a link, {reader}, {index}/{path}: {s} {text}");
+                }
             }
         }
         for index in ["loop:items", "loop:other"] {
@@ -3879,9 +3889,10 @@ async fn a_loopback_remote_reads_exactly_as_the_local_request() {
         }
     }
 
-    // `_terms_enum` crosses no remote: a link named alone is refused by name, as it was.
+    // `_terms_enum` over a link alone, by a reader with no privilege on that remote: the
+    // remote is skipped, as a search skips it (no terms over no shards, as on 9.5.5).
     let (s, text) = send(&c, "POST", "/far:items/_terms_enum", r#"{"field":"tag"}"#, &Sender::Auth(Some(basic("full")))).await;
-    assert!(s == 403 && text.contains("far:items"), "_terms_enum over a link, a reader: {s} {text}");
+    assert!(s == 200 && text.contains(r#""terms":[]"#) && text.contains(r#""total":0"#), "_terms_enum over a link, a reader without remote privileges: {s} {text}");
 
     // A request the gate refuses is refused by the gate, whatever its expressions would plan
     // to: no list of the cluster's remotes, and the same answer for an alias that exists and

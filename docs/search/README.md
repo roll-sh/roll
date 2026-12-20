@@ -729,7 +729,9 @@ one flavor (Elasticsearch and OpenSearch clusters don't link to each other, as o
   hits by score or sort values, totals, shards and failures, a `_clusters` section; remotes'
   answers are held on the request circuit breaker while they merge), `_search/template` (the
   search it renders to, rendered here) and `_count` (a search for no hits and an exact total
-  on each remote: its count and shards added up), `_field_caps` (each remote
+  on each remote: its count and shards added up), `_terms_enum` (each remote enumerates its
+  own part under the link's ceiling and its own document and field level security; the lists
+  merge in term order), `_mvt` (its own search crosses as any search), `_field_caps` (each remote
   index's capabilities merged as local ones are), `_resolve/index`, `_resolve/cluster` and
   `_remote/info`. An expression is authorized on the remotes only when every remote its alias
   pattern matches is a link; `*:index` over a link and a loopback remote is authorized locally,
@@ -2041,15 +2043,14 @@ Working order (2026-12-17: what touches security first, then 2026-12-07's order;
     highlight on a masked field, an alias of one, and `_plugins/_sql`, which roll doesn't
     serve. A masked field's values are read from `_source` a document at a time: an
     aggregation or a sort on one over a large index is slow, and wasn't measured;
-  - over a linked remote, each run on two linked Elasticsearch 9.5.5 nodes: `_terms_enum`
-    and `_mvt` are a 403, where Elasticsearch answers them; an EQL sequence answers its
+  - over a linked remote, each run on two linked Elasticsearch 9.5.5 nodes: an EQL sequence answers its
     sequences with each event `"missing": true`, where Elasticsearch answers the events
     with their `_id` and `_index` (`far:items`), because `_index` over a link matches the
     bare name here and `alias:index` there; a superuser's `_rank_eval` over a link is to
     confirm (searched and rated by the index's own name over a loopback); and a mixed local
     and remote `terms` aggregation on a field that is text locally is a 400 on both in
-    process over a fake link, to confirm on real links. `_search/template` and `_count`
-    cross a link now (compatibility.md);
+    process over a fake link, to confirm on real links. `_search/template`, `_count`,
+    `_terms_enum` and `_mvt` cross a link now (compatibility.md); `_graph/explore` doesn't;
   - search-server's `an_idle_node_runs_nothing` counts unloads against a 100 ms idle timer
     and fails under load (3 unloads where it expects 2, seen at load 87): a count that
     tolerates timing, or a paused clock;

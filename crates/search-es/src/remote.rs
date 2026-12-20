@@ -267,35 +267,80 @@ pub fn plan(cluster: &Cluster, st: &ClusterState, expressions: &[String]) -> EsR
 /// itself ([`crate::search::reader_targets`]).
 const AS_LOCAL: &[&str] = &["terms_enum", "search_mvt", "graph.explore"];
 
+/// Of [`AS_LOCAL`], the APIs that cross a link too: `_terms_enum` asks each linked remote
+/// itself, and a vector tile's own search crosses as any search does. For them a link's
+/// expressions stay as written beside the loopback's made local, to be authorized on the
+/// remote; `_graph/explore` crosses none.
+const CROSS_LINKS: &[&str] = &["terms_enum", "search_mvt"];
+
 /// The index expressions of a request of [`AS_LOCAL`] with its loopback remotes' expressions
 /// as local ones, when it names any (`None`: the request stays as written). It runs before the
 /// request is authorized, so it answers nothing itself: expressions that don't plan (an
 /// unknown alias, an exclusion of a remote not named) stay as written, for the gate to refuse
-/// first and the handler to report to a caller it let through. A request that names a linked
-/// remote beside the loopback stays as written too and is refused once authorized
-/// ([`refuse_link_beside_loopback`]), and so does a linked cluster's own request (it names no
-/// further remote, a loopback included).
+/// first and the handler to report to a caller it let through. A link's expressions beside
+/// the loopback's stay as written for an API that crosses links ([`CROSS_LINKS`]); for one that
+/// doesn't, or when one pattern names a link and a loopback at once, the whole request stays
+/// as written and is refused once authorized ([`refuse_link_beside_loopback`]). So does a
+/// linked cluster's own request (it names no further remote, a loopback included).
 pub fn loopback_as_local(ctx: &crate::rest::Ctx) -> Option<String> {
     if !AS_LOCAL.contains(&ctx.api.name()) || ctx.request.header(links::REMOTE_ACCESS_HEADER).is_some() {
         return None;
     }
     let index = ctx.path_param("index")?;
+    let exprs = crate::meta::resolve::split_expressions(index);
     let st = ctx.state();
-    let plan = plan(ctx.cluster, &st, &crate::meta::resolve::split_expressions(index)).ok()??;
-    if plan.remote.is_empty() || !plan.linked.is_empty() {
+    let plan = plan(ctx.cluster, &st, &exprs).ok()??;
+    if plan.remote.is_empty() {
         return None;
     }
-    let mut local = plan.local.unwrap_or_default();
-    for e in plan.remote.into_iter().flat_map(|(_, exprs)| exprs) {
-        if !local.contains(&e) {
-            local.push(e);
+    let crosses = CROSS_LINKS.contains(&ctx.api.name());
+    let configured = remotes_in(ctx.cluster.dialect, &st);
+    // What a remote expression's alias pattern matches: only this node (made local), only
+    // links (left as written, for an API that crosses them), or anything else (the request
+    // stays as written, whole).
+    enum Names {
+        Loopbacks,
+        Links,
+        Other,
+    }
+    let names = |pattern: &str| {
+        let matched: Vec<&Remote> = configured.iter().filter(|r| crate::xcontent::filter::glob_match(pattern, &r.alias)).collect();
+        if matched.is_empty() {
+            Names::Other
+        } else if matched.iter().all(|r| !links::is_link(ctx.cluster, r) && r.is_loopback(ctx.cluster)) {
+            Names::Loopbacks
+        } else if matched.iter().all(|r| links::is_link(ctx.cluster, r)) {
+            Names::Links
+        } else {
+            Names::Other
+        }
+    };
+    let mut out: Vec<String> = Vec::new();
+    for e in &exprs {
+        let rewritten = match read_expression(ctx.cluster.dialect, e) {
+            Expr::Local(_) => e.clone(),
+            Expr::Remote(pattern, index) => match names(pattern) {
+                Names::Loopbacks => index.to_string(),
+                Names::Links if crosses => e.clone(),
+                _ => return None,
+            },
+            // An exclusion of an index there excludes the local name; one of the remote
+            // itself isn't an expression of this node's.
+            Expr::Exclude(pattern, index) => match names(pattern) {
+                Names::Loopbacks if index != "*" => format!("-{index}"),
+                _ => return None,
+            },
+        };
+        if !out.contains(&rewritten) {
+            out.push(rewritten);
         }
     }
-    Some(local.join(","))
+    Some(out.join(","))
 }
 
-/// A request of [`AS_LOCAL`] that names a linked remote beside a loopback reads neither: these
-/// APIs cross no link, and part of a request is never answered for the whole. Refused here,
+/// A request of [`AS_LOCAL`] that still names a loopback beside a linked remote reads neither
+/// (one that crosses no link, or a pattern naming both at once: [`loopback_as_local`] left it
+/// as written): part of a request is never answered for the whole. Refused here,
 /// after the request was authorized (so a caller the gate refuses gets the gate's answer),
 /// whatever its roles say: nothing downstream is left to decide it.
 pub fn refuse_link_beside_loopback(ctx: &crate::rest::Ctx) -> EsResult<()> {

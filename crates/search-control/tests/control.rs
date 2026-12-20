@@ -7280,11 +7280,11 @@ async fn cross_cluster_search_between_linked_clusters() {
         let e = &e;
         let (near, near_pw) = creds(&e.post("/v1/search/clusters", json!({ "name": "tc-near" })).await);
         let (far, far_pw) = creds(&e.post("/v1/search/clusters", json!({ "name": "tc-far" })).await);
-        let mapping = json!({ "settings": { "number_of_shards": 1 }, "mappings": { "properties": { "tenant": { "type": "keyword" }, "tag": { "type": "keyword" }, "n": { "type": "integer" }, "body": { "type": "text" } } } });
+        let mapping = json!({ "settings": { "number_of_shards": 1 }, "mappings": { "properties": { "tenant": { "type": "keyword" }, "tag": { "type": "keyword" }, "n": { "type": "integer" }, "body": { "type": "text" }, "loc": { "type": "geo_point" } } } });
         for (c, pw, who) in [(&far, &far_pw, "far"), (&near, &near_pw, "near")] {
             assert_eq!(e.es(c, pw, Method::PUT, "/items", Some(mapping.clone())).await.0, 200);
             for i in 1..=4 {
-                let doc = json!({ "tenant": if i <= 2 { "a" } else { "b" }, "tag": format!("{who}{i}"), "n": if who == "far" { i } else { 10 + i }, "body": format!("quick {who} fox") });
+                let doc = json!({ "tenant": if i <= 2 { "a" } else { "b" }, "tag": format!("{who}{i}"), "n": if who == "far" { i } else { 10 + i }, "body": format!("quick {who} fox"), "loc": { "lat": 1, "lon": 1 } });
                 assert_eq!(e.es(c, pw, Method::PUT, &format!("/items/_doc/{}{i}?refresh=true", &who[..1]), Some(doc)).await.0, 201);
             }
         }
@@ -7305,7 +7305,7 @@ async fn cross_cluster_search_between_linked_clusters() {
         let roles = [
             ("full", far_too(&read(json!({})))),
             ("dls", far_too(&read(json!({ "query": { "term": { "tenant": "a" } } })))),
-            ("fls", far_too(&read(json!({ "field_security": { "grant": ["tenant", "n", "body"] } })))),
+            ("fls", far_too(&read(json!({ "field_security": { "grant": ["tenant", "n", "body", "loc"] } })))),
             ("norem", json!({ "indices": [read(json!({}))] })),
         ];
         for (name, role) in roles {
@@ -7348,6 +7348,85 @@ async fn cross_cluster_search_between_linked_clusters() {
         // An index the remote doesn't have is its part skipped, as on Elasticsearch.
         let (s, v) = as_user("full", Method::POST, "/far:nosuch/_count", Some(json!({}))).await;
         assert_eq!((s, v["count"].as_i64(), v["_shards"]["total"].as_i64()), (200, Some(0), Some(0)), "a count of an index the remote lacks: {v}");
+
+        // `_terms_enum` asks each linked remote itself, and the lists merge in term order, as
+        // on the two linked nodes. The remote decides what its part holds: under the reader's
+        // role query there its shard isn't enumerated at all (no term of a document it
+        // hides, and none in `_shards`); with the field hidden there the shard is asked and
+        // has no term of it; with no `remote_indices` the remote is skipped, not refused.
+        let far_terms = ["far1", "far2", "far3", "far4"];
+        let near_terms = ["near1", "near2", "near3", "near4"];
+        let all_terms: Vec<&str> = far_terms.iter().chain(&near_terms).copied().collect();
+        let enumerate = |user: &'static str, path: &'static str, body: Value| async move {
+            let (s, v) = as_user(user, Method::POST, path, Some(body)).await;
+            let terms: Vec<String> = v["terms"].as_array().map(|a| a.iter().filter_map(|t| t.as_str().map(str::to_string)).collect()).unwrap_or_default();
+            (s, terms, v["_shards"]["total"].as_i64(), v)
+        };
+        let tag = || json!({ "field": "tag", "size": 20 });
+        for (user, remote, remote_shards, both, both_shards) in [
+            ("full", &far_terms[..], 1, &all_terms[..], 2),
+            ("dls", &[][..], 0, &[][..], 0),
+            ("fls", &[][..], 1, &[][..], 2),
+            ("norem", &[][..], 0, &near_terms[..], 1),
+        ] {
+            for path in ["/far:items/_terms_enum", "/far:it*/_terms_enum"] {
+                let (s, terms, shards, v) = enumerate(user, path, tag()).await;
+                assert_eq!((s, terms.iter().map(String::as_str).collect::<Vec<_>>(), shards), (200, remote.to_vec(), Some(remote_shards)), "{user}, {path}: {v}");
+            }
+            let (s, terms, shards, v) = enumerate(user, "/items,far:items/_terms_enum", tag()).await;
+            assert_eq!((s, terms.iter().map(String::as_str).collect::<Vec<_>>(), shards), (200, both.to_vec(), Some(both_shards)), "{user}, the local index and the link: {v}");
+        }
+        // The merge is one list: `size` cuts it, `search_after` and `string` hold on both sides.
+        for (body, want) in [
+            (json!({ "field": "tag", "size": 3 }), vec!["far1", "far2", "far3"]),
+            (json!({ "field": "tag", "size": 3, "search_after": "far3" }), vec!["far4", "near1", "near2"]),
+            (json!({ "field": "tag", "string": "nea" }), near_terms.to_vec()),
+        ] {
+            let (s, terms, _, v) = enumerate("full", "/items,far:items/_terms_enum", body).await;
+            assert_eq!((s, terms.iter().map(String::as_str).collect::<Vec<_>>()), (200, want), "{v}");
+        }
+        let (s, terms, shards, v) = enumerate("full", "/far:nosuch/_terms_enum", tag()).await;
+        assert_eq!((s, terms.len(), shards), (200, 0, Some(0)), "terms of an index the remote lacks: {v}");
+        // The link's own ceiling bounds it too: a second link to the same cluster whose key's
+        // access carries a role query enumerates nothing there, and counts only what the
+        // query shows.
+        let (s, v) = e.call(Method::PUT, "/v1/search/clusters/tc-near/remotes/farq", Some(json!({ "cluster": "tc-far", "access": { "search": [{ "names": ["items*"], "query": { "term": { "tenant": "a" } } }] } }))).await;
+        assert_eq!(s, 200, "{v}");
+        let through_farq = json!({ "indices": [], "remote_indices": [{ "clusters": ["farq"], "names": ["items"], "privileges": ["read"] }] });
+        assert_eq!(e.es(&near, &near_pw, Method::PUT, "/_security/role/farq", Some(through_farq)).await.0, 200);
+        assert_eq!(e.es(&near, &near_pw, Method::PUT, "/_security/user/farq", Some(json!({ "password": "pass-word-9", "roles": ["farq"] }))).await.0, 200);
+        let (s, terms, shards, v) = enumerate("farq", "/farq:items/_terms_enum", tag()).await;
+        assert_eq!((s, terms.len(), shards), (200, 0, Some(0)), "terms through a link whose key has a role query: {v}");
+        let (s, v) = as_user("farq", Method::POST, "/farq:items/_count", Some(json!({}))).await;
+        assert_eq!((s, v["count"].as_i64()), (200, Some(2)), "a count through that link: {v}");
+
+        // A vector tile is a search of its indices, across a link too: the remote's hits are
+        // in it for a reader with `remote_indices` there, and nothing of the remote for one
+        // without (its internal calls are that reader's own requests).
+        let tile = |user: &'static str, path: &'static str| {
+            let req = e.http.get(format!("{}{path}", e.es)).basic_auth(format!("{user}@{near}"), Some("pass-word-9"));
+            async move {
+                let r = req.send().await.unwrap();
+                (r.status().as_u16(), String::from_utf8_lossy(&r.bytes().await.unwrap()).into_owned())
+            }
+        };
+        let (s, bytes) = tile("full", "/far:items/_mvt/loc/0/0/0").await;
+        assert!(s == 200 && bytes.contains("far:items"), "a tile over the link, a reader there: {s}, {} bytes", bytes.len());
+        let (s, bytes) = tile("full", "/items,far:items/_mvt/loc/0/0/0").await;
+        assert!(s == 200 && bytes.contains("far:items") && bytes.contains("items"), "a tile over both: {s}, {} bytes", bytes.len());
+        for user in ["norem", "farq"] {
+            let (s, bytes) = tile(user, "/far:items/_mvt/loc/0/0/0").await;
+            assert!(s == 200 && !bytes.contains("far:items") && !bytes.contains("far1"), "a tile over a link the reader has no privilege on, {user}: {s}, {} bytes", bytes.len());
+        }
+
+        // A remote that can't be reached follows `skip_unavailable`: left out (the default),
+        // or the request's failure when it may not be.
+        assert_eq!(e.call(Method::DELETE, "/v1/search/clusters/tc-far", None).await.0, 200);
+        let (s, terms, shards, v) = enumerate("full", "/items,far:items/_terms_enum", tag()).await;
+        assert_eq!((s, terms.iter().map(String::as_str).collect::<Vec<_>>(), shards), (200, near_terms.to_vec(), Some(1)), "terms beside a link that is gone: {v}");
+        assert_eq!(e.es(&near, &near_pw, Method::PUT, "/_cluster/settings", Some(json!({ "persistent": { "cluster.remote.far.skip_unavailable": false } }))).await.0, 200);
+        let (s, _, _, v) = enumerate("full", "/items,far:items/_terms_enum", tag()).await;
+        assert_eq!((s, v["error"]["type"].as_str()), (500, Some("connect_transport_exception")), "terms beside a link that may not be skipped: {v}");
     }
 
     // An alias pattern matching a link and a loopback remote (whose seed is the node's own address,

@@ -3699,7 +3699,18 @@ the rest are skipped by the tests' own prerequisites.
   reader with none is a 200 with the remote skipped (`_clusters.skipped: 1`, a count of 0
   over 0 shards), never a 403; an index the remote lacks is its part skipped; a count's
   `q`, `min_score` and `terminate_after` go with it. roll answered a template with nothing
-  searched there and a count with a 400. Not across clusters yet: suggesters.
+  searched there and a count with a 400. `_terms_enum` asks each linked remote for its part
+  (the remote authorizes `indices:data/read/xpack/termsenum/list` under the link's key and
+  the reader's `remote_indices`, both) and merges the lists in term order, `size`,
+  `search_after` and `string` holding across them; as on 9.5.5, a role query there keeps the
+  remote's shard out of the request and of `_shards`, a field hidden there leaves the shard
+  counted with no term of it, and a reader with no `remote_indices` gets the remote skipped
+  (no terms over 0 shards, or the local terms alone), not a refusal. A vector tile is a
+  search of its indices, a link's too: nothing of the remote is in it for a reader with no
+  privilege there. Both were a 403. Beside a loopback each part is read by its own rule
+  (`loop:items,far:items`), where #3044 refused the pair; one pattern naming a link and a
+  loopback at once (`*:items`) is still refused for these two, and `_graph/explore` crosses
+  no link. Not across clusters yet: suggesters.
 - ES|QL across clusters (README.md, "Cross-cluster search") differs from Elasticsearch 9.5.5
   where roll plans per cluster rather than sending one physical plan: a field mapped with
   different types on different clusters is unsupported (null) in every cluster's part, where
