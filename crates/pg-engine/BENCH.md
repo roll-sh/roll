@@ -13013,6 +13013,33 @@ f5 5 format=2 colblocks=True l1: 0 files; dict (bottom form) 0 = 0.0 MB; no dict
 (format 4 268,503 / 285,894, format 5 290,173 / 280,712); TPC-B-like, all threads (the connection threads'
 exact counts -0.39% / +0.31%).
 
+## Reusing outer rows in batched hash builds (cand/a365-4, 2026-12-21)
+
+| SF1 format 4, lane C, plain dist | 63da3f8121 G user instructions | n4 G user instructions | B/N % | N/B % | both % | cycles % | wall ms B | wall ms N | wall % |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| q02 | 1.39401 | 1.16280 | -16.602 | -16.570 | -16.586 | -14.31 | 279.25 | 240.00 | -14.06 |
+| q08 | 0.91806 | 0.91851 | +0.019 | +0.078 | +0.048 | -13.08 | 190.85 | 189.05 | -0.94 |
+| q11 | 0.42523 | 0.42536 | +0.009 | +0.049 | +0.029 | -26.04 | 143.40 | 118.65 | -17.26 |
+| q16 | 1.96491 | 1.96505 | +0.002 | +0.013 | +0.007 | -4.38 | 205.50 | 193.85 | -5.67 |
+| q17 | 1.31576 | 1.31477 | -0.116 | -0.035 | -0.076 | -9.96 | 149.00 | 132.50 | -11.07 |
+| q20 | 0.49577 | 0.49580 | +0.019 | -0.008 | +0.005 | -13.75 | 164.15 | 158.45 | -3.47 |
+| all | 63.82340 | 63.56156 | -0.438 | -0.382 | -0.410 | -4.24 | 6623.80 | 6539.10 | -1.28 |
+
+| Conditions | Reading |
+|---|---|
+| Build and data | n4 = source of `63b13a4310`, same SF1 snapshot, 2 GiB cache, parallel workers 2 per Gather / 8 max |
+| Passes | Fresh server and copy per arm, warm all 22, then one server cgroup perf window per query, equal hashes and row counts |
+| Lane C foreign cores | 0.69 / 0.90. Cycles and elapsed time vary with load. |
+| Peak anon + shmem (MiB), B/N and N/B | 1617.7 / 1618.2 / 1618.5 / 1620.3 |
+| VmHWM (MiB), B/N and N/B | 1658.1 / 1658.7 / 1658.8 / 1657.7 |
+| Other queries, combined instruction deltas | q01 -0.005%, q03 -0.032%, q04 -0.011%, q05 +0.059%, q06 -0.002%, q07 -0.074% |
+| Other queries, combined instruction deltas | q09 +0.027%, q10 -0.161%, q12 +0.017%, q13 -0.604%, q14 -0.137%, q15 +0.006% |
+| Other queries, combined instruction deltas | q18 -0.016%, q19 -0.034%, q21 +0.013%, q22 +0.024% |
+| Candidate / 18.6 instructions (reference at 1.24 foreign cores) | q02 1.0011, q08 0.9928, q11 1.1245, q20 1.1327 |
+| Wall time follow-up, lane C | 0.98 / 0.48 foreign cores, only the queries up in both passes and q16/q17, warm each then 5 runs per arm, medians B/N and N/B |
+| Wall time changes across the two pairs of medians | q05 −3.58%, q07 −0.99%, q15 +0.40%, q16 −1.68%, q17 +2.45%, q22 +1.02% |
+| q16 and q17 wall time by order | All 22 runs q16 −18.70 / +13.24%, q17 −23.11 / +6.21%. Follow-up q16 +17.24 / −17.11%, q17 +1.66 / +3.25%. |
+
 ## Row decoding in index lookups (cand/a365-3, 2026-12-20)
 
 | SF1 format 4, lane C, plain dist | 6d17919c5f G user instructions | n3 G user instructions | B/N % | N/B % | both % | cycles % |
