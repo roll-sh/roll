@@ -1674,7 +1674,7 @@ async fn judge(mut ctx: Ctx, req: Request, next: Next, j: Judge) -> Response {
             };
             match held {
                 Some((why, true)) => {
-                    flow = Some((why, format!("{} {}", m.tool, describe(&target).unwrap_or_default())));
+                    flow = Some((why, format!("{} {}", m.binding(), describe(&target).unwrap_or_default())));
                     None
                 }
                 None | Some((_, false)) => standing_approval(&access, &ctx.grant.id, &params).await,
