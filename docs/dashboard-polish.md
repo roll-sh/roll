@@ -3206,6 +3206,32 @@ The twenty-second review (of #2723-#2724, and a pass over repo browsing) found, 
 - An assignment, its timeline event and the assignee's inbox row are one write
   (`db::change_events_in`); a token that's no person's tells the assignee too (from roll).
 
+## Repo collaborators: the access layer (#3078)
+
+- A person given read, write or admin on one repo once they accept its admins' invitation
+  (docs/code/collaborators.md; GitHub's outside collaborators): `repo_collaborators`, carried by a
+  signed-in person's caller (`Caller::Owner.repos`, read on the request as their orgs are; never
+  an owner token's, a bot's or an agent's), and `Code::permission_on` takes the higher of the
+  owner-level permission and the grant, so reads, writes, settings, lists and search follow. It
+  never reaches the owner (tokens, billing, bots, packages). Routes: the repo's
+  `collaborators` (list, invite or change a level, remove or leave, accept, decline; audited) and
+  `GET /v1/code/me/invitations`. The dashboard (a settings section, an invitation strip, an inbox
+  row and mail) is next.
+
+## Repo collaborators in the dashboard (#3085)
+
+- A repo's settings have a Collaborators section for its admins: invite a person by their roll
+  username at read or write, change a level, withdraw an invitation or remove someone (they lose
+  the repo at once). The inbox has an Invitations strip above everything else: who invited you
+  to which repo at which level, Accept (then a link to the repo) or Decline.
+
+## A pull request's commits one by one (#3088)
+
+- Above its files, a pull request lists its commits (GitHub's Commits tab), oldest first: each
+  one's subject, author, age and id, a link to the commit with its own diff (the changeset
+  page). Folded under its count, open at once for two or three; past 250, it says it shows the
+  newest only. From the compare the page already reads: no new request.
+
 ## Next
 
 Ranked by what a person notices first. The top item is in progress.
@@ -3215,8 +3241,9 @@ Ranked by what a person notices first. The top item is in progress.
    - Milestones: a milestone by its title in search (`milestone:"v1"`), a milestone column in the
      lists, `milestone` webhook events; labels with colours from a repo catalogue (colours a person picks aren't among
      AGENTS.md's colour exceptions: the user's call first).
-   - Per-repo collaborators.
-   - Resolve conflicts in the browser; a pull request's commits one by one; saved replies.
+   - Repo collaborators: an inbox row and mail for an invitation; a collaborator's own bots; an
+     open event stream ends when its reader is taken off.
+   - Resolve conflicts in the browser; saved replies.
 2. **What people miss in repo browsing** (the twenty-second review's pass against GitHub and
    GitLab), most often hit first:
    - Search shows at most 500 matches.

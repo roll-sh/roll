@@ -119,7 +119,7 @@ impl Code {
             }
             None => None,
         };
-        Ok(Caller::Owner { id: o.id, name: o.name, token: name, orgs: Default::default(), bot })
+        Ok(Caller::Owner { id: o.id, name: o.name, token: name, orgs: Default::default(), bot, repos: Default::default() })
     }
 
     fn automation_client(&self) -> std::result::Result<reqwest::Client, HttpError> {
