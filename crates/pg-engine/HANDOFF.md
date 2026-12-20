@@ -46365,6 +46365,12 @@ failed with "relation does not exist" (grouped regress's join_hash). It compares
 catalog with the transaction's base. Test hold point "relation lock <name>"; test
 `own_relations_beside_other_commits`.
 
+**Maintenance beside a drop** (cand/a351-74). VACUUM / ANALYZE / REINDEX SCHEMA|DATABASE over
+many relations failed on one another session dropped while its lock was waited for: note_lock's
+look again errored before their skip. `Ddl::note_lock_ok` gives false there; VACUUM/ANALYZE skip
+(a warning where named, vacuum_open_relation), REINDEX of many skips (REINDEXOPT_MISSING_OK).
+The test hold point is "relation lock <name> <mode>". Test `maintenance_beside_a_drop`.
+
 **A table rewrite laid out as it is written** (cand/a351-68). An ALTER that rewrites a table
 (rewrite_later) wrote every row in its old place, then at its end read every row again and
 restamped it with its new heap TID (rewrite_heap_rows): twice the writes, the second through the
