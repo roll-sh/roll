@@ -58,7 +58,7 @@ pub(super) fn person(ext: &Extensions) -> Option<&roll_auth::SignedIn> {
 }
 
 /// The person in their own session: what starts, finishes and ends a connection.
-fn in_session(ext: &Extensions) -> Result<roll_auth::SignedIn, Box<Response>> {
+pub(super) fn in_session(ext: &Extensions) -> Result<roll_auth::SignedIn, Box<Response>> {
     if roll_auth::Grant::on(ext).is_some() {
         return Err(Box::new(refuse(StatusCode::FORBIDDEN, "session_only", "a token never signs a person in to an upstream, or out: they do it signed in to roll")));
     }
@@ -91,60 +91,74 @@ async fn start(State(g): G, Path(id): Path<String>, ext: Extensions, body: axum:
     if let Some(k) = fields.keys().find(|k| k.as_str() != "return_to") {
         return Err(Error::BadRequest(format!("unknown field {k:?}: a sign-in takes return_to")));
     }
-    let return_to = match fields.get("return_to") {
-        None | Some(Value::Null) => LANDING.to_string(),
-        Some(Value::String(p)) if landing_ok(p) => p.clone(),
-        Some(_) => return Err(Error::BadRequest("return_to is a path on roll's dashboard (/app/…)".into())),
-    };
+    let return_to = return_to(fields)?;
     let up = g.oauth_upstream(&id).await?;
     g.must_reach(&up, &who.user).await?;
-    let Some(seal) = g.settings.seal.clone() else { return Err(Error::BadRequest("people's connections aren't on this server (they need ROLL_SECRET_KEY)".into())) };
-    let unreachable = |why: String| refuse(StatusCode::BAD_GATEWAY, "upstream_unreachable", format!("{}'s sign-in couldn't be started: {why}", up.name));
-    let protected = match g.protected_resource(&up).await {
-        Ok(p) => p,
-        Err(why) => return Ok(unreachable(why)),
-    };
-    // The authorization server is the upstream's first word on it, kept: one it names later
-    // gets nobody's sign-in until the operator registers the upstream again.
-    let wanted = up.oauth.as_ref().and_then(|o| o.issuer.clone()).unwrap_or_else(|| protected.issuers[0].clone());
-    let (a, uid, w) = (g.access.clone(), up.id.clone(), wanted);
-    let issuer = blocking(move || a.pin_issuer(&uid, &w)).await?;
-    if !protected.issuers.contains(&issuer) {
-        return Ok(refuse(StatusCode::CONFLICT, "issuer_changed", format!("{} no longer names the authorization server it was registered with: an operator registers it again", up.name)));
+    g.begin(&up, &who, return_to).await
+}
+
+/// A sign-in's `return_to`: a path on the dashboard, or the access page.
+pub(super) fn return_to(fields: &serde_json::Map<String, Value>) -> Result<String, Error> {
+    match fields.get("return_to") {
+        None | Some(Value::Null) => Ok(LANDING.to_string()),
+        Some(Value::String(p)) if landing_ok(p) => Ok(p.clone()),
+        Some(_) => Err(Error::BadRequest("return_to is a path on roll's dashboard (/app/…)".into())),
     }
-    let server = match g.authorization_server(&issuer).await {
-        Ok(s) => s,
-        Err(why) => return Ok(unreachable(why)),
-    };
-    let client = match g.client_at(&up, &server).await {
-        Ok(c) => c,
-        Err(r) => return Ok(*r),
-    };
-    let scopes = up.oauth.as_ref().and_then(|o| o.scopes.clone()).or(protected.scopes);
-    // A step-up's: what the connection had and what the upstream asked for, besides.
-    let scopes = match g.connection(&up, &who.user).await.ok().flatten().and_then(|c| c.wanted_scopes) {
-        Some(wanted) => upstreams::scope_union(scopes.as_deref(), &wanted).or(Some(wanted)),
-        None => scopes,
-    };
-    let (state, verifier) = (upstreams::new_state(), Secret(upstreams::new_state()));
-    let authorize_url = match g.authorize_url(&server, &client.id, &g.redirect(&up.id), &state, &verifier.0, &protected.resource, scopes.as_deref()) {
-        Ok(u) => u,
-        Err(why) => return Ok(unreachable(why)),
-    };
-    let pending = Connect {
-        upstream_id: up.id.clone(),
-        user_id: who.user.clone(),
-        session_id: who.session.clone(),
-        issuer,
-        resource: protected.resource,
-        client_id: client.id,
-        verifier_sealed: seal.seal(&verifier_bound(&up.id, &who.user), &verifier.0).map_err(Error::Internal)?,
-        scopes,
-        return_to,
-    };
-    let a = g.access.clone();
-    blocking(move || a.begin_connect(&state, &pending)).await?;
-    Ok(Json(json!({ "authorize_url": authorize_url, "expires_in": upstreams::CONNECT_FOR_MS / 1000 })).into_response())
+}
+
+impl Gateway {
+    /// Start `who`'s sign-in to `up` (which they may reach): `{authorize_url, expires_in}`, or the
+    /// refusal that says why not.
+    pub(super) async fn begin(&self, up: &Upstream, who: &roll_auth::SignedIn, return_to: String) -> Result<Response, Error> {
+        let g = self;
+        let Some(seal) = g.settings.seal.clone() else { return Err(Error::BadRequest("people's connections aren't on this server (they need ROLL_SECRET_KEY)".into())) };
+        let unreachable = |why: String| refuse(StatusCode::BAD_GATEWAY, "upstream_unreachable", format!("{}'s sign-in couldn't be started: {why}", up.name));
+        let protected = match g.protected_resource(up).await {
+            Ok(p) => p,
+            Err(why) => return Ok(unreachable(why)),
+        };
+        // The authorization server is the upstream's first word on it, kept: one it names later
+        // gets nobody's sign-in until the operator registers the upstream again.
+        let wanted = up.oauth.as_ref().and_then(|o| o.issuer.clone()).unwrap_or_else(|| protected.issuers[0].clone());
+        let (a, uid, w) = (g.access.clone(), up.id.clone(), wanted);
+        let issuer = blocking(move || a.pin_issuer(&uid, &w)).await?;
+        if !protected.issuers.contains(&issuer) {
+            return Ok(refuse(StatusCode::CONFLICT, "issuer_changed", format!("{} no longer names the authorization server it was registered with: an operator registers it again", up.name)));
+        }
+        let server = match g.authorization_server(&issuer).await {
+            Ok(s) => s,
+            Err(why) => return Ok(unreachable(why)),
+        };
+        let client = match g.client_at(up, &server).await {
+            Ok(c) => c,
+            Err(r) => return Ok(*r),
+        };
+        let scopes = up.oauth.as_ref().and_then(|o| o.scopes.clone()).or(protected.scopes);
+        // A step-up's: what the connection had and what the upstream asked for, besides.
+        let scopes = match g.connection(up, &who.user).await.ok().flatten().and_then(|c| c.wanted_scopes) {
+            Some(wanted) => upstreams::scope_union(scopes.as_deref(), &wanted).or(Some(wanted)),
+            None => scopes,
+        };
+        let (state, verifier) = (upstreams::new_state(), Secret(upstreams::new_state()));
+        let authorize_url = match g.authorize_url(&server, &client.id, &g.redirect(&up.id), &state, &verifier.0, &protected.resource, scopes.as_deref()) {
+            Ok(u) => u,
+            Err(why) => return Ok(unreachable(why)),
+        };
+        let pending = Connect {
+            upstream_id: up.id.clone(),
+            user_id: who.user.clone(),
+            session_id: who.session.clone(),
+            issuer,
+            resource: protected.resource,
+            client_id: client.id,
+            verifier_sealed: seal.seal(&verifier_bound(&up.id, &who.user), &verifier.0).map_err(Error::Internal)?,
+            scopes,
+            return_to,
+        };
+        let a = g.access.clone();
+        blocking(move || a.begin_connect(&state, &pending)).await?;
+        Ok(Json(json!({ "authorize_url": authorize_url, "expires_in": upstreams::CONNECT_FOR_MS / 1000 })).into_response())
+    }
 }
 
 /// `GET /v1/mcp/upstreams/{id}/connect/callback?code=&state=`: the authorization server sent the
@@ -219,6 +233,12 @@ async fn callback(State(g): G, Path(id): Path<String>, ext: Extensions, axum::ex
     }
     g.forget_lane(&Lane::of(&up, &who.user));
     tracing::info!(upstream = %up.id, user = %who.user, "a person connected their account to an upstream MCP server");
+    // A person's own is reviewed by them as they connect: what it lists to them is pinned now.
+    if up.personal_to(&who.user)
+        && let Err(why) = g.pin_own(&up, &who.user).await
+    {
+        tracing::info!(upstream = %up.id, "a person's own upstream couldn't be read as they connected: {why}");
+    }
     Ok(done("connected"))
 }
 
@@ -248,6 +268,13 @@ async fn disconnect(State(g): G, Path(id): Path<String>, ext: Extensions) -> Res
         Err(r) => return Ok(*r),
     };
     let up = g.oauth_upstream(&id).await?;
+    if up.person.is_some() {
+        if !up.personal_to(&who.user) {
+            return Err(Error::NotFound(format!("no upstream {id} that takes a sign-in")));
+        }
+        // A person's own goes with their connection to it: nothing of it is left behind.
+        return g.forget_own(&up, &who.user, "disconnect").await.map(|()| StatusCode::NO_CONTENT.into_response());
+    }
     g.end(&up, &who.user, "disconnect", &who.user).await?;
     Ok(StatusCode::NO_CONTENT.into_response())
 }
@@ -311,8 +338,11 @@ impl Gateway {
     /// is now: these routes have no catalogue row, so the gate decided nothing). Anyone else is
     /// told there's no such upstream.
     async fn must_reach(&self, up: &Upstream, user: &str) -> Result<(), Error> {
-        if up.deployment_wide() {
+        if up.deployment_wide() || up.personal_to(user) {
             return Ok(());
+        }
+        if up.person.is_some() {
+            return Err(Error::NotFound(format!("no upstream {} that takes a sign-in", up.name)));
         }
         let (a, u, id) = (self.access.clone(), user.to_string(), up.id.clone());
         let reaches = blocking(move || Ok(a.person_reaches(&u, "mcp", upstreams::KIND, &id, Action::Read))).await?;
@@ -567,9 +597,17 @@ impl Gateway {
     /// tokens are done with. How many ended; one already gone isn't counted.
     pub async fn drop_person(self: &Arc<Self>, user: &str, by: &str) -> Result<usize, String> {
         let (a, u) = (self.access.clone(), user.to_string());
-        let theirs = blocking(move || a.connections_of(&u)).await.map_err(|e| e.to_string())?;
+        let (theirs, own) = blocking(move || Ok((a.connections_of(&u)?, a.personal_upstreams(&u)?))).await.map_err(|e| e.to_string())?;
         let mut n = 0;
-        for c in theirs {
+        // Their own upstreams go with them, connection and all.
+        for up in &own {
+            match self.forget_own(up, user, if by == "offboarding" { "offboarding" } else { "drop" }).await {
+                Ok(()) => n += 1,
+                Err(Error::NotFound(_)) => {}
+                Err(e) => return Err(e.to_string()),
+            }
+        }
+        for c in theirs.into_iter().filter(|c| !own.iter().any(|u| u.id == c.upstream)) {
             match self.read(&c.upstream).await {
                 Ok((up, _)) => match self.end(&up, user, "drop", by).await {
                     Ok(()) => n += 1,
@@ -587,7 +625,7 @@ impl Gateway {
     /// End a person's connection (`what`: their own `disconnect`, the operator's `drop`): the row
     /// goes, the audit log says who did it, and the authorization server is told the tokens are
     /// done with, where it takes that.
-    async fn end(self: &Arc<Self>, up: &Upstream, user: &str, what: &'static str, by: &str) -> Result<(), Error> {
+    pub(super) async fn end(self: &Arc<Self>, up: &Upstream, user: &str, what: &'static str, by: &str) -> Result<(), Error> {
         let (a, id, u, by) = (self.access.clone(), up.id.clone(), user.to_string(), by.to_string());
         let was = blocking(move || {
             let was = a.disconnect(&id, &u)?;

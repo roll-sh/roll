@@ -218,7 +218,7 @@ impl Secrets {
                 return Err(Error::TooMany(format!("a project has at most {GATEWAYS_MAX} gateways")));
             }
             c.execute("INSERT INTO gateways (id, project_id, name, created_at, created_by) VALUES (?, ?, ?, ?, ?)", params![id, project, n.name, now, caller.did()])?;
-            lasted.record(c, project, "gateway", &id, None, now)?;
+            lasted.record(c, &crate::lasting::Recording { project, caller, mac: self.keys()?, now }, "gateway", &id, None)?;
             audit::record(c, self.keys()?, project, caller, "gateway.add", None, None, &[], &format!("added gateway {} ({id})", n.name), now)
         })?;
         // Issued outside the transaction; a failure takes the record back out.
@@ -237,7 +237,10 @@ impl Secrets {
                     secret = Some(m.secret);
                 }
                 Err(e) => {
-                    let _ = self.db.write(|c| c.execute("DELETE FROM gateways WHERE id = ?", [&id]));
+                    let _ = self.db.write(|c| {
+                        c.execute("DELETE FROM gateways WHERE id = ?", [&id])?;
+                        crate::lasting::forget(c, "gateway", &id, None)
+                    });
                     return Err(e);
                 }
             }
@@ -264,6 +267,7 @@ impl Secrets {
                 return Err(Error::Conflict("in_use", format!("{name} is used by {}: delete those first", users.join(", "))));
             }
             c.execute("DELETE FROM gateways WHERE id = ?", [id])?;
+            crate::lasting::forget(c, "gateway", id, None)?;
             audit::record(c, self.keys()?, project, caller, "gateway.delete", None, None, &[], &format!("deleted gateway {name} ({id})"), now)?;
             Ok::<_, Error>(token)
         })?;

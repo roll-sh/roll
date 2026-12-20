@@ -1433,12 +1433,12 @@ async fn a_bots_sandbox_is_identified_by_its_machine() {
 /// A daemon's hello names what it does (`features`); an older one takes `bot.start` and drops what
 /// it doesn't know. So a turn never sends roll's platform to a home that didn't name it (bots.md
 /// §5.14, "An older home"): its own sandbox moves to the server's current image while nothing runs
-/// on it, the turn held as "Updating…", and starts with the platform once the new daemon says it
-/// has it; with no newer image, or on a person's machine, it runs without and its prompt says the
+/// on it (woken if it's asleep), the turn held as "Updating…", and starts with the platform once
+/// the new daemon says it has it; with no newer image, or on a person's machine, it runs without and its prompt says the
 /// one line to pass on.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn an_older_home_is_brought_up_to_date_before_its_turn() {
-    use code_control::agents::sandbox::{BackendConfig, ExternalBackend};
+    use code_control::agents::sandbox::{BackendConfig, BackendState, ExternalBackend};
     use std::time::Duration;
 
     let instances = Arc::new(Instances::default());
@@ -1492,6 +1492,35 @@ async fn an_older_home_is_brought_up_to_date_before_its_turn() {
     assert_eq!(w.report(&chat, &turn_token, json!({ "status": "done", "summary": "Platform's here." })).await, StatusCode::NO_CONTENT);
     home.finish("thr_bot1", 2, "completed");
     w.turn_until("ana", &second, "answered", |t| t["state"] == "done").await;
+
+    // Asleep on an older daemon when a newer image comes: the update moves it (to boot at its next
+    // start, as roll's machines do) and wakes it, as a command would; nothing else would, so the
+    // turn would wait for a hello that never comes.
+    home.away(&w).await;
+    let home = Home::link_saying(&w, &url, "acme", home.machine.clone(), env["ROLL_AGENT_TOKEN"].clone(), older()).await;
+    w.a.code.db.sql().execute("UPDATE agent_sandboxes SET desired = 'asleep'", [] as [&str; 0]).unwrap();
+    let state = || instances.0.lock().values().next().map(|i| (i.0.clone(), i.2.clone())).unwrap();
+    let until = async |what: &str, want: (BackendState, &str)| {
+        tokio::time::timeout(PATIENCE, async {
+            while state() != (want.0.clone(), want.1.to_string()) {
+                tokio::time::sleep(Duration::from_millis(25)).await;
+            }
+        }).await.unwrap_or_else(|_| panic!("{what}: {:?}", state()));
+    };
+    until("asleep", (BackendState::Stopped, "image-v2")).await;
+    home.away(&w).await;
+    instances.1.store(2, Ordering::Relaxed);
+    let (_, third) = w.say("ana", "Still there?", "old-4").await;
+    let held = w.turn_until("ana", &third, "held while its sandbox updates", |t| t["state"] == "held").await;
+    assert_eq!(held["reason"].as_str(), Some("home_updating"), "{held}");
+    until("woken on the new image", (BackendState::Running, "image-v3")).await;
+    let woken = Home::link(&w, &url, "acme", home.machine.clone(), env["ROLL_AGENT_TOKEN"].clone()).await;
+    let start = woken.nth("bot.start", 1).await;
+    let (_, _, prompt, _, turn_token) = started(&start);
+    assert!(has_platform(&start) && !prompt.contains("## Not on your home"), "{prompt}");
+    assert_eq!(w.report(&chat, &turn_token, json!({ "status": "done", "summary": "Awake." })).await, StatusCode::NO_CONTENT);
+    woken.finish("thr_bot1", 3, "completed");
+    w.turn_until("ana", &third, "answered", |t| t["state"] == "done").await;
 
     // A person's machine is theirs to update: one line says what to run there.
     let theirs = Home::connect(&w, &url, "acme").await;
@@ -1628,6 +1657,31 @@ async fn sandbox_changes_in_chat_are_the_persons_decision() {
     let (s, v) = decide(&delete).await;
     assert_eq!((s, v["answer"]["sandbox"]["status"].as_str()), (StatusCode::OK, Some("deleted")), "{v}");
     assert!(instances.0.lock().is_empty());
+}
+
+/// A chat turn that ends by asking, when the person already said something after it (their next
+/// turn waits): that turn goes on in the same conversation, so no card asks again what the reply
+/// already says, and the chat doesn't wait for a reply it has.
+#[tokio::test]
+async fn a_question_the_person_already_went_past_opens_no_card() {
+    let w = world().await;
+    w.a.code.automations.set_tick(std::time::Duration::from_millis(50));
+    let url = w.a.serve().await;
+    let home = Home::start(&w, &url).await;
+    home.away(&w).await;
+    let (chat, first) = w.say("ana", "Make a work bot", "ask").await;
+    w.turn_until("ana", &first, "held while its home is away", |t| t["state"] == "held").await;
+    let (_, second) = w.say("ana", "How long do I have to wait?", "again").await;
+    assert_ne!(second, first, "a turn of its own, not a steer");
+    let home = home.back(&w, &url).await;
+    let (_, _, _, _, token) = started(&home.nth("bot.start", 1).await);
+    assert_eq!(w.report(&chat, &token, json!({ "status": "needs_input", "summary": "Make the org first, then tell me." })).await, StatusCode::NO_CONTENT);
+    home.finish("thr_bot1", 1, "completed");
+    let (_, thread, ..) = started(&home.nth("bot.start", 2).await);
+    assert_eq!(thread.as_deref(), Some("thr_bot1"), "it goes on in the same conversation");
+    let (_, v) = w.as_person("ana", "GET", "/v1/code/agents/acme/bots/rev/chat", None).await;
+    assert_eq!(v["requests"], json!([]), "{v}");
+    assert_ne!(v["summary"]["display"], "needs_you", "{v}");
 }
 
 /// A report asking for input ends the run. Answering its question starts exactly one more
@@ -4886,10 +4940,18 @@ struct Platform {
     /// landing between a turn's end's read and its write).
     yes_after_a_read: Mutex<Vec<String>>,
     reads: Mutex<BTreeMap<String, usize>>,
+    /// Each person's own connections, as the MCP gateway keeps them: (account, upstream id, name).
+    connected: Mutex<Vec<(String, String, String)>>,
 }
 
 #[async_trait::async_trait]
 impl code_control::Platform for Platform {
+    fn connections(&self, account: &str) -> Vec<(String, String)> {
+        self.connected.lock().unwrap().iter().filter(|(a, ..)| a == account).map(|(_, id, name)| (id.clone(), name.clone())).collect()
+    }
+    fn connected(&self, account: &str, name: &str) -> bool {
+        self.connected.lock().unwrap().iter().any(|(a, _, n)| a == account && n == name)
+    }
     fn products(&self) -> Vec<String> {
         ["apps", "redis", "secrets", "workspace"].map(String::from).to_vec()
     }
@@ -5995,6 +6057,44 @@ async fn a_turn_that_read_private_code_says_so_and_an_orgs_bot_keeps_no_note() {
     assert!(body.contains("read private data in the last hour (read_file): if that was an org's, it leaves the org with you"), "{body}");
 }
 
+/// §7.9, docs/mcp.md "A person's own connections": her own bot's turn's grant reaches her own
+/// connections (reads and writes, deletes asked) and its prompt names them; "connect my Notion" in
+/// her own chat is a card for her to sign in there herself, answered `connected` only once she is.
+/// An org's bot's turn for her gets no rule for them, and never asks for one.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_persons_own_bot_uses_and_asks_for_their_own_connections() {
+    let w = world().await;
+    w.a.code.automations.set_tick(std::time::Duration::from_millis(50));
+    let p = Arc::new(Platform::default());
+    w.a.code.set_platform(p.clone());
+    let account = format!("usr_{}", w.ids["ana"]);
+    p.connected.lock().unwrap().push((account.clone(), "mcpu_linear".into(), "linear".into()));
+    let url = w.a.serve().await;
+    let home = Home::start(&w, &url).await;
+    let mcp_rule = |rules: &Value| rules.as_array().unwrap().iter().find(|r| r["product"] == "mcp").cloned();
+    // acme's bot, asked by her: no rule for her connections, and it doesn't ask for her sign-ins.
+    w.say("ana", "connect my Linear", "c1").await;
+    let (_, token) = turn_of(&home, "rev", 1).await;
+    let rev = p.minted.lock().unwrap().last().map(|m| m.rules.clone()).unwrap();
+    assert_eq!(mcp_rule(&rev), None, "{rev}");
+    let (s, e) = w.a.req("POST", "/v1/code/agents/acme/bots/rev/profile", Some(json!({ "kind": "connection", "service": "linear" })), Some(token.as_str())).await;
+    assert_eq!((s, e["code"].as_str()), (StatusCode::FORBIDDEN, Some("not_personal")), "{e}");
+    // Her own bot, as her: her Linear, named in its prompt and reached by its grant.
+    let ana = w.helper(&url).await;
+    w.as_person("ana", "POST", "/v1/code/agents/ana/bots/helper/chat", Some(json!({ "message": "connect my Notion too", "key": "h1" }))).await;
+    let (prompt, token) = turn_of(&ana, "helper", 1).await;
+    assert!(prompt.contains("own connections are on the `platform` server too") && prompt.contains("`linear__…`") && prompt.contains("kind \"connection\""), "{prompt}");
+    let mine = p.minted.lock().unwrap().last().map(|m| m.rules.clone()).unwrap();
+    assert_eq!(mcp_rule(&mine), Some(json!({ "product": "mcp", "resources": [{ "id": "mcpu_linear" }], "actions": { "read": "allow", "write": "allow", "delete": "ask" } })), "{mine}");
+    // Notion: a card for her to sign in there herself; `connected` only once she is.
+    let (s, card) = w.a.req("POST", "/v1/code/agents/ana/bots/helper/profile", Some(json!({ "kind": "connection", "service": "notion" })), Some(token.as_str())).await;
+    assert_eq!((s, card["approval"]["title"].as_str(), card["approval"]["profile_connect"]["name"].as_str()), (StatusCode::ACCEPTED, Some("Connect your Notion"), Some("notion")), "{card}");
+    let (s, e) = w.answer("ana", "ana", &card["approval"]["id"], "connected").await;
+    assert_eq!((s, e["code"].as_str()), (StatusCode::CONFLICT, Some("not_connected")), "{e}");
+    p.connected.lock().unwrap().push((account, "mcpu_notion".into(), "notion".into()));
+    assert_eq!(w.answer("ana", "ana", &card["approval"]["id"], "connected").await.0, StatusCode::OK);
+}
+
 /// §7.9, §4.5: a turn that read outside text since it started (an outsider's issue, through roll's
 /// tools) writes nothing of its person's (the flow guard holds `save_to_profile`, the route refuses
 /// it `untrusted_turn`), and every make of it is a card, even in its own space.
@@ -6395,4 +6495,27 @@ async fn a_collaborator_is_no_team_member_to_the_owners_bots() {
     assert_eq!(s, StatusCode::CREATED, "{v}");
     assert_eq!((v["outside"].as_bool(), v["acks"].as_array().map(Vec::len)), (Some(true), Some(0)), "an outsider's words, and no bot asked: {v}");
     assert!(w.sessions(change).await.is_empty(), "the bot wasn't summoned");
+}
+
+/// Saved replies (GitHub's): a person's own canned comments, made, changed and deleted in their
+/// own session; nobody else's sees them, and a token can't keep them.
+#[tokio::test]
+async fn saved_replies_are_a_persons_own() {
+    let w = world().await;
+    let at = "/v1/code/me/saved-replies";
+    let (s, r) = w.as_person("ana", "POST", at, Some(json!({ "title": "Thanks", "body": "Thanks for this! Landing it now." }))).await;
+    assert_eq!(s, StatusCode::CREATED, "{r}");
+    let id = r["id"].as_str().unwrap();
+    assert_eq!(w.as_person("ana", "POST", at, Some(json!({ "title": " ", "body": "x" }))).await.0, StatusCode::BAD_REQUEST);
+    assert_eq!(w.as_person("ana", "GET", at, None).await.1[0]["title"], "Thanks");
+    // Bo's are his: none, and hers isn't his to change.
+    assert!(w.as_person("bo", "GET", at, None).await.1.as_array().unwrap().is_empty());
+    assert_eq!(w.as_person("bo", "PATCH", &format!("{at}/{id}"), Some(json!({ "title": "mine" }))).await.0, StatusCode::NOT_FOUND);
+    let (s, r) = w.as_person("ana", "PATCH", &format!("{at}/{id}"), Some(json!({ "title": "Thank you" }))).await;
+    assert_eq!((s, r["title"].as_str(), r["body"].as_str()), (StatusCode::OK, Some("Thank you"), Some("Thanks for this! Landing it now.")), "{r}");
+    // A token with no person keeps none.
+    let (s, v) = w.a.req("POST", at, Some(json!({ "title": "t", "body": "b" })), A).await;
+    assert_eq!((s, v["code"].as_str()), (StatusCode::FORBIDDEN, Some("not_a_person")), "{v}");
+    assert_eq!(w.as_person("ana", "DELETE", &format!("{at}/{id}"), None).await.0, StatusCode::NO_CONTENT);
+    assert!(w.as_person("ana", "GET", at, None).await.1.as_array().unwrap().is_empty());
 }

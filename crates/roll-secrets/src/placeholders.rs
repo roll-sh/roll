@@ -379,8 +379,9 @@ impl Secrets {
     /// Whether whoever bound `secret_id` to hosts may still manage its folder, asked now as
     /// everything a person made is: a demoted or removed member's binding swaps nothing more. It
     /// still counts as a binding everywhere else (a read gets a placeholder, never the value), so
-    /// it fails closed until an admin binds the key again or clears it.
-    fn binder_reaches(&self, secret_id: &str) -> Result<bool> {
+    /// it fails closed until an admin binds the key again or clears it. `swap`: asked for an actual
+    /// swap, which is the key's hosts' use (lasting.rs, "Last use"), not a CA listing its hosts.
+    fn binder_reaches(&self, secret_id: &str, swap: bool) -> Result<bool> {
         let row: Option<(String, String, String, String)> = self.db.read(|c| {
             c.query_row(
                 "SELECT h.set_by, h.project_id, e.slug, s.path FROM key_hosts h JOIN secrets s ON s.id = h.secret_id JOIN environments e ON e.id = s.env_id WHERE h.secret_id = ?",
@@ -396,7 +397,10 @@ impl Secrets {
             return Ok(false);
         }
         let reaches = self.registration_reaches(&by, &[(Action::Admin, Scope::at(&project, &slug, &path))])?;
-        if reaches && let Some(env) = &env_id {
+        if reaches
+            && swap
+            && let Some(env) = &env_id
+        {
             self.note_lasting_use("hosts", secret_id, env, &project);
         }
         Ok(reaches)
@@ -433,7 +437,7 @@ impl Secrets {
                 "INSERT INTO key_hosts (secret_id, project_id, binding, set_by, set_at) VALUES (?, ?, ?, ?, ?) ON CONFLICT (secret_id) DO UPDATE SET binding = excluded.binding, set_by = excluded.set_by, set_at = excluded.set_at",
                 params![id, project, json(&hosts), caller.made_by().to_string(), now],
             )?;
-            lasted.record(c, project, "hosts", &id, Some(&env.id), now)?;
+            lasted.record(c, &crate::lasting::Recording { project, caller, mac: self.keys()?, now }, "hosts", &id, Some(&env.id))?;
             holders(c, &id)
         })?;
         self.audit_now(project, caller, "secrets.hosts", Some(slug), Some(&path), &[key.to_string()], &format!("bound {key} to {}", hosts.describe()));
@@ -451,6 +455,7 @@ impl Secrets {
             let env = envs::by_slug(c, project, slug)?;
             let secret: Option<String> = c.query_row("SELECT id FROM secrets WHERE env_id = ? AND path = ? AND key = ? AND owner = ''", params![env.id, path, key], |r| r.get(0)).optional()?;
             let Some(secret) = secret else { return Ok::<_, Error>((0, vec![])) };
+            crate::lasting::forget(c, "hosts", &secret, None)?;
             Ok((c.execute("DELETE FROM key_hosts WHERE secret_id = ?", [&secret])?, holders(c, &secret)?))
         })?;
         if gone == 0 {
@@ -657,7 +662,7 @@ impl Secrets {
         }
         let e = self.entry_for(project, &slug, path, key, &reader)?;
         let hosts = self.binding(&e.row.id).map_err(failed)?.ok_or_else(|| Refusal::Unusable(format!("{key} isn't bound to hosts any more")))?;
-        if !self.binder_reaches(&e.row.id).map_err(failed)? {
+        if !self.binder_reaches(&e.row.id, true).map_err(failed)? {
             return Err(Refusal::MakerUnreachable(format!("whoever bound {key} to its hosts can no longer manage {slug}:{path} or can no longer sign in")));
         }
         if !hosts.allows(host) {
@@ -940,6 +945,10 @@ impl Secrets {
         self.db.write(|c| {
             c.execute("DELETE FROM placeholders WHERE expires_at < ? OR revoked_at < ?", params![now - DAY, now - DAY])?;
             c.execute("DELETE FROM key_hosts WHERE NOT EXISTS (SELECT 1 FROM secrets s WHERE s.id = key_hosts.secret_id)", ())?;
+            // A deleted key's hosts went with it: their lasting approval and uses too.
+            for t in ["lasting_approvals", "lasting_uses"] {
+                c.execute(&format!("DELETE FROM {t} WHERE registration = 'hosts' AND NOT EXISTS (SELECT 1 FROM key_hosts h WHERE h.secret_id = {t}.registration_id)"), ())?;
+            }
             Ok::<_, Error>(())
         })
     }
@@ -968,7 +977,7 @@ impl crate::intercept::BoundHosts for Secrets {
         })?;
         let mut out: std::collections::BTreeMap<String, std::collections::BTreeSet<String>> = Default::default();
         for (project, secret, binding) in rows {
-            if !self.binder_reaches(&secret)? {
+            if !self.binder_reaches(&secret, false)? {
                 continue;
             }
             let b: Hosts = serde_json::from_str(&binding).map_err(|e| Error::Internal(format!("a key's hosts: {e}")))?;

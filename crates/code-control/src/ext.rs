@@ -334,6 +334,17 @@ pub trait Platform: Send + Sync {
     fn project_name(&self, id: &str) -> Option<String>;
     /// A workspace project's namespace (`usr_…`, `org_…`).
     fn project_owner(&self, id: &str) -> Option<String>;
+    /// The MCP gateway's upstreams person `account`'s own bots may use as them (docs/mcp.md, "A
+    /// person's own connections"): `(id, name)`, each while they're connected to it. None by
+    /// default.
+    fn connections(&self, _account: &str) -> Vec<(String, String)> {
+        Vec::new()
+    }
+    /// Whether person `account` is connected now to the upstream they reach by `name` (their own,
+    /// or the deployment's).
+    fn connected(&self, _account: &str, _name: &str) -> bool {
+        false
+    }
 }
 
 /// The deployment's MCP policy (docs/permissions.md, "MCP policy"; docs/mcp.md, "Flow guard") as

@@ -2,6 +2,17 @@
 
 ## Deploy status
 
+- **Where it stands** (2026-12-20, when the deploy-pipeline thread wound down). Every merge to
+  main deploys on its own: every deploy since #2909 (2026-12-16) went green or was superseded by a
+  newer one, and a failure opens the "Production deploys are failing" issue, which the next green
+  deploy closes. Left for the user, each in its entry below:
+  - the Cloudflare cache rule (#2593) applied with `apply.mjs`, and a purge of roll.sh and
+    api.roll.sh (a token with Cache Rules Edit and Cache Purge, or an AWS sign-in for the fleet's);
+  - room in the system database for a swap plus one more node: `SystemDbConnections=6` (a stack
+    update) or a larger `max_connections` at PlanetScale;
+  - the fleet builder (#2808) publishing no image within the 12 minutes a build waits, so builds
+    run on GitHub's runners (slower; no longer on Docker Hub): its machine needs a look, which
+    takes access to roll's machines or AWS.
 - **Pending stack update: closed previews on the fleet** (2026-12-19, docs/previews.md, "Roll-only
   egress on the fleet"). Until it's run, a preview whose code is held to roll's products
   (`egress: "roll"`, and approved forks' by default) doesn't start on roll.sh. Once a node image

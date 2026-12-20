@@ -914,6 +914,7 @@ impl Db {
             crate::releases::SCHEMA,
             crate::milestones::SCHEMA,
             crate::collaborators::SCHEMA,
+            crate::saved_replies::SCHEMA,
             crate::bots::SCHEMA,
             crate::bots::pool::SCHEMA,
             crate::bots::gateway::SCHEMA,
@@ -925,7 +926,7 @@ impl Db {
         ] {
             sql.ensure_schema(schema)?;
         }
-        for (table, column, decl) in COLUMNS.iter().chain(crate::bots::COLUMNS) {
+        for (table, column, decl) in COLUMNS.iter().chain(crate::bots::COLUMNS).chain(crate::bots::platform::COLUMNS) {
             sql.add_column(table, column, decl)?;
         }
         // A goal's children are read by their parent (bots.md §5.7); the column is newer than
@@ -1132,6 +1133,7 @@ impl Db {
             c.execute("DELETE FROM person_profile_settings WHERE person = ?", [id])?;
             crate::ci_runners::store::forget_owner(c, id)?;
             crate::collaborators::forget_person(c, id)?;
+            crate::saved_replies::forget_person(c, id)?;
             c.execute("DELETE FROM owners WHERE id = ?", [id])?;
             Ok(true)
         })

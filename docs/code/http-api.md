@@ -371,6 +371,18 @@ FileDiff = {path, old_path: string | null /* a renamed file's old name */, chang
             additions, deletions, patch: string | null /* unified diff */}
 ```
 
+## Saved replies
+
+A person's own canned comments (GitHub's saved replies), picked into any comment box: theirs alone,
+in their own session (403 `not_a_person` for any token).
+
+```
+GET    /v1/code/me/saved-replies → {id, title, body, created_at, updated_at}[]    by title
+POST   /v1/code/me/saved-replies {title /* 1-100 */, body /* 1-10,000 */} → 201 {…}    422 past 100
+PATCH  /v1/code/me/saved-replies/{id} {title?, body?} → {…}    404 for one that isn't theirs
+DELETE /v1/code/me/saved-replies/{id} → 204
+```
+
 ## Collaborators
 
 Paths under `/v1/code/repos/{owner}/{repo}` (docs/code/collaborators.md). A collaborator is a
@@ -1594,6 +1606,11 @@ POST   /v1/code/agents/{owner}/bots/{handle}/profile {kind: "preference" | "note
        (their project has another member). 413 `too_large` (2 KiB), 429 `too_many_pending` (20 of a bot's waiting for the
        person; their own entries keep their 200, `profile_full`), 429 `too_many_cards` (10 profile cards open). A receipt
        with Undo, and no row in the owner's audit log unless it was refused.
+       {kind: "connection", service} or {kind: "connection", url, name?} → 202 {status: "waiting_on_person", approval: BotRequest}:
+       a card (`profile_connect: {service, url, name, shown}`, options `connected` and `decline`) for the person to sign in to
+       their own Linear (or any MCP server's https URL) themselves, through `POST /v1/mcp/me/connections` (docs/mcp.md, "A
+       person's own connections"); `connected` is a 409 `not_connected` until they are. Only their own bot (403 `not_personal`),
+       as above otherwise; 409 `no_platform` without roll's platform. bots.md §7.9
 DELETE /v1/code/agents/{owner}/bots/{handle}/profile/{id} → {status: "forgotten", action}
        as POST: forgotten, undoable for 7 days. 404 not the person's.
 GET    /v1/code/me/profile → Profile                                  the person (any credential of theirs that isn't a bot's or an

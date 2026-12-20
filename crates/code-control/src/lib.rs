@@ -37,6 +37,7 @@ pub(crate) mod auto_land;
 pub mod releases;
 pub mod milestones;
 pub mod collaborators;
+pub mod saved_replies;
 mod secret_leaks;
 mod unstored;
 pub mod mcp;
@@ -61,6 +62,8 @@ pub mod webhooks;
 pub use ext::{About, AppsReach, Asker, Billing, JobEnd, Warmth, Cause, CredentialValue, FlowPolicy, FoundLeak, GrantReach, Marked, Platform, PreviewBackend, PreviewKeys, ProfileSecrets, TurnGrant, PushScan, Ran, RanOn, Refused, Reread, Revealed, RunOutcome, Runner, SecretEnv, SecretsAsker, Stage, StoreCredential, StoreTarget, StoredCredential, Timings, Tree};
 pub use orgs::{OrgAccess, OrgPeople, OrgPerson, OrgReach, Orgs, PublicOrg, RepoPermission};
 pub use service::{FileWrite, LandOutcome, WriteFiles};
+/// A bot's turn's platform grant's rules (docs/code/bots.md §5.14), for tests that mint one as roll code would.
+pub use bots::platform::rules as turn_rules;
 
 use axum::Json;
 use axum::http::{HeaderValue, StatusCode, header};

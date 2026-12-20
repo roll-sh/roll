@@ -18,6 +18,7 @@ import { LiveBotAvatar } from "./live-avatar";
 import { BotChip } from "./bot-chip";
 import { MentionTextarea } from "./mention-list";
 import { usePictures } from "@/components/code/use-pictures";
+import { SavedReplies } from "@/components/code/saved-replies";
 import { uploading } from "@/lib/comment-pictures";
 import { ReactionBar, useReactions, type Reactions } from "./reactions";
 import { TrackingComment, type ViewerSeat } from "./tracking-comment";
@@ -372,12 +373,15 @@ export function Composer({
           </button>
         ))}
         </div>
+        <span className="ml-auto">
+          <SavedReplies body={body} onPick={(text) => setBody((b) => (b.trim() ? `${b.replace(/\s+$/, "")}\n\n${text}` : text))} />
+        </span>
         <button
           type="button"
           onClick={() => pick.current?.click()}
           title="Attach a picture (or paste or drop one)"
           aria-label="Attach a picture"
-          className="ml-auto inline-flex size-6 items-center justify-center rounded-md text-muted transition-colors hover:bg-fg/[0.06] hover:text-fg"
+          className="inline-flex size-6 items-center justify-center rounded-md text-muted transition-colors hover:bg-fg/[0.06] hover:text-fg"
         >
           <ImagePlus className="size-3.5" strokeWidth={1.5} />
         </button>
