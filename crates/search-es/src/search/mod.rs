@@ -13,7 +13,7 @@ pub mod agg_scripts;
 mod target;
 
 pub use target::Target;
-pub use target::{check_loopbacks, reader_targets};
+pub use target::{check_loopbacks, counted_targets, reader_targets};
 pub mod aggregate_metric;
 pub mod aggs;
 pub mod computed_sort;
@@ -5213,7 +5213,7 @@ pub fn count(ctx: &Ctx) -> EsResult<Reply> {
     let body = ctx.body()?;
     let req = count_request(ctx, body.as_ref())?;
     let st = ctx.state();
-    let targets = reader_targets(ctx, &st, &req)?;
+    let targets = counted_targets(ctx, &st, &req)?;
     let mut total = 0u64;
     let mut failures = Vec::new();
     let mut terminated_early = false;
