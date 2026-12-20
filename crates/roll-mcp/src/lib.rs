@@ -238,6 +238,7 @@ async fn seen_by(State(m): State<Mcp>, axum::extract::Path(id): axum::extract::P
         m,
         upstream,
         items,
+        upstream_held: Default::default(),
         held,
         fronts: false,
         headers: HeaderMap::new(),
@@ -293,7 +294,7 @@ async fn toolset_costs(State(m): State<Mcp>, ext: Extensions) -> Response {
     }
     let person = ext.get::<roll_auth::SignedIn>();
     let (upstream, items, held) = offered(&m, &Wants::All, roll_auth::Grant::on(&ext), person.map(|p| p.user.as_str()), person.and_then(gateway::request_session)).await;
-    let ctx = Ctx { m, upstream, items, held, fronts: false, headers: HeaderMap::new(), principal: Principal::Operator, ip: None, session: None, url_elicitation: false, form_elicitation: false, links: false, modern: false, toolsets: None, readonly: None, metadata: false, search: false, lockdown: false, pick: Default::default(), tasks: false, etags: false, resolve: false, ui: false, client: None, connection: None, as_user: false, names: Default::default(), envelope: None };
+    let ctx = Ctx { m, upstream, items, held, upstream_held: Default::default(), fronts: false, headers: HeaderMap::new(), principal: Principal::Operator, ip: None, session: None, url_elicitation: false, form_elicitation: false, links: false, modern: false, toolsets: None, readonly: None, metadata: false, search: false, lockdown: false, pick: Default::default(), tasks: false, etags: false, resolve: false, ui: false, client: None, connection: None, as_user: false, names: Default::default(), envelope: None };
     let mut by: std::collections::BTreeMap<String, (usize, usize, usize)> = Default::default();
     for t in ctx.tools() {
         let e = by.entry(t["_meta"]["roll/product"].as_str().unwrap_or("code").to_string()).or_default();
@@ -644,7 +645,7 @@ async fn handle(State(m): State<Mcp>, uri: axum::http::Uri, ext: Extensions, hea
     if let Some(e) = &envelope {
         e.take();
     }
-    let ctx = Arc::new(Ctx { m, upstream, items, held, fronts, headers, principal, ip, as_user, session, url_elicitation, form_elicitation, links, modern, toolsets, readonly, metadata, search, lockdown, pick, tasks, etags, resolve, ui, client, connection: Some(connection.clone()), names: Default::default(), envelope });
+    let ctx = Arc::new(Ctx { m, upstream, items, held, upstream_held: Default::default(), fronts, headers, principal, ip, as_user, session, url_elicitation, form_elicitation, links, modern, toolsets, readonly, metadata, search, lockdown, pick, tasks, etags, resolve, ui, client, connection: Some(connection.clone()), names: Default::default(), envelope });
     // A call that asked for progress, from a client that takes a stream: answered as one, with
     // progress until the answer (MCP's `notifications/progress`).
     // 2026-07-28's long-lived channel for list changes (SEP-2575): an open stream of its own.
@@ -891,6 +892,10 @@ struct Ctx {
     items: Arc<Vec<gateway::OfferedItem>>,
     /// Their pinned tools held since a change (never listed): a call or a search says so.
     held: Arc<Vec<gateway::Held>>,
+    /// A bot's turn's grant whose turn wasn't lowered when its `tools/list` was answered: an
+    /// upstream's tools (their descriptions are the upstream's words) aren't listed in this
+    /// request, roll's own are (`Access::before_serving`).
+    upstream_held: std::sync::atomic::AtomicBool,
     /// The gateway fronts at least one reviewed upstream: the instructions say what its tools are.
     fronts: bool,
     headers: HeaderMap,
@@ -958,6 +963,7 @@ impl Ctx {
             upstream: self.upstream.clone(),
             items: self.items.clone(),
             held: self.held.clone(),
+            upstream_held: Default::default(),
             fronts: self.fronts,
             headers: self.headers.clone(),
             principal: Principal::Grant(g),
@@ -1088,7 +1094,8 @@ impl Ctx {
         // An upstream's tools, each by the action it was pinned with on that upstream: listed for
         // a grant only where a rule of its reaches that tool (the upstream as a whole, or the
         // tool by name), or it asks for anything else.
-        for o in self.upstream.iter().filter(|o| self.reaches_upstream(o)) {
+        let shown = !self.upstream_held.load(std::sync::atomic::Ordering::Relaxed);
+        for o in self.upstream.iter().filter(|o| shown && self.reaches_upstream(o)) {
             let mut listed = o.definition.clone();
             // A grant that reaches it for some values only of its resource argument is told
             // which, in roll's words: a model needn't find out by being refused.
@@ -1256,8 +1263,21 @@ async fn process(ctx: &Arc<Ctx>, messages: Vec<Value>) -> Vec<Value> {
         // A bot's turn's grant: anything past the handshake and the list of tools (an upstream's
         // resources, prompts and completions too) waits for roll code to lower its turn, so its
         // threads in full_access ask before a command (docs/code/bots.md, "Its own sandbox").
+        // Roll's tools whose answers are roll's own words (`catalog::TURN_TOOLS`) go on, and the
+        // tools' list lists roll's own: an upstream's tools (their descriptions are its words) only
+        // once the turn is lowered.
+        let rolls_tool = method == "tools/call" && params["name"].as_str().is_some_and(|n| roll_access::catalog::TURN_TOOLS.contains(&n));
         if let (Principal::Grant(g), Some(access)) = (&ctx.principal, &ctx.m.config.access)
             && g.kind != roll_auth::GrantKind::Session
+            && method == "tools/list"
+            && !ctx.upstream.is_empty()
+            && !access.before_serving(&g.id).await
+        {
+            ctx.upstream_held.store(true, std::sync::atomic::Ordering::Relaxed);
+        }
+        if let (Principal::Grant(g), Some(access)) = (&ctx.principal, &ctx.m.config.access)
+            && g.kind != roll_auth::GrantKind::Session
+            && !rolls_tool
             && !matches!(method, "initialize" | "ping" | "server/discover" | "tools/list")
             && !access.before_serving(&g.id).await
         {

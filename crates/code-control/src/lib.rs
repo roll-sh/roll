@@ -1202,6 +1202,25 @@ fn sqlite_or_test_db(dir: &std::path::Path) -> anyhow::Result<code_sql::Db> {
     Ok(code_sql::Db::open_or_test(&code_sql::Target::Sqlite(dir.join("control.db")), "control")?)
 }
 
+/// A request's own credential, whatever form it takes: `Authorization: Bearer <token>`, or the
+/// password of `Authorization: Basic …` (git's, and any client's that sends one). The one reader
+/// of it: the caller (`Caller`), the flow guard and a bot's turn's barrier (`bots::lower`) all
+/// see the same token, so no form of it is a way around either.
+pub(crate) fn credential(h: &axum::http::HeaderMap) -> Option<String> {
+    use base64::Engine;
+    let v = h.get(axum::http::header::AUTHORIZATION)?.to_str().ok()?;
+    let (scheme, value) = v.split_once(' ')?;
+    if scheme.eq_ignore_ascii_case("bearer") {
+        Some(value.trim().to_string())
+    } else if scheme.eq_ignore_ascii_case("basic") {
+        let decoded = base64::engine::general_purpose::STANDARD.decode(value.trim()).ok()?;
+        let s = String::from_utf8(decoded).ok()?;
+        s.split_once(':').map(|(_, p)| p.to_string())
+    } else {
+        None
+    }
+}
+
 pub(crate) fn hash_token(token: &str) -> String {
     use roll_crypto::sha2::Digest;
     hex::encode(roll_crypto::sha2::Sha256::digest(token.as_bytes()))

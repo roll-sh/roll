@@ -327,6 +327,12 @@ CREATE TABLE IF NOT EXISTS bot_sandboxes (
     bot_id TEXT NOT NULL,
     created_at INTEGER NOT NULL
 );
+-- The threads a bot's turn made or forked on a machine (its daemon tags them too): the relay finds
+-- a thread's turn here (`bots::lower::turn_of_thread`), for messages and settings sent into it.
+CREATE TABLE IF NOT EXISTS bot_turn_threads (
+    thread_id TEXT PRIMARY KEY,
+    turn_id TEXT NOT NULL
+);
 "#;
 
 /// The columns bots add to tables: which bot and turn an owner token belongs to, and when a
@@ -623,37 +629,6 @@ pub(crate) fn own_sandbox(code: &Code, bot_id: &str, m: &crate::agents::store::M
     Ok(!others.iter().any(names_m))
 }
 
-/// Once, for bots' homes made before `bot_sandboxes` recorded who made a sandbox: a sandbox counts
-/// as a bot's own when the earliest turn of the bot that ran on its machine (`bot_turns.home`) was
-/// asked before the sandbox was made and started after: the home step runs inside a turn's
-/// dispatch, so that's the sandbox that turn made, never one someone had made before it under the
-/// bot's name. Turn times are seconds, a sandbox's milliseconds: compared by whole seconds. A
-/// sandbox without such a turn (none recorded, never started) gets no row, and its bot runs in
-/// `auto_edit` there until roll makes it a sandbox of its own (docs/code/bots.md, "Its own sandbox").
-pub(crate) fn backfill_sandboxes(c: &Conn<'_>) -> code_sql::Result<()> {
-    let turns: Vec<(String, String, i64, i64)> = c.query(
-        "SELECT s.bot_id, t.home, t.created_at, t.started_at FROM bot_turns t JOIN bot_sessions s ON s.id = t.session_id \
-         WHERE t.home IS NOT NULL AND t.started_at IS NOT NULL ORDER BY t.created_at, t.id",
-        (),
-        |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
-    )?;
-    // The earliest turn of each bot on each machine.
-    let mut first: std::collections::BTreeMap<(String, String), (i64, i64)> = std::collections::BTreeMap::new();
-    for (bot, home, created, started) in turns {
-        if let Some(machine) = parse_json(&home, Value::Null)["id"].as_str() {
-            first.entry((bot, machine.to_string())).or_insert((created, started));
-        }
-    }
-    let sandboxes: Vec<(String, String, i64)> = c.query("SELECT id, machine_id, created_at FROM agent_sandboxes", (), |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?;
-    for ((bot, machine), (created, started)) in first {
-        let made = sandboxes.iter().find(|(_, m, at)| *m == machine && created * 1000 <= *at && *at < (started + 1) * 1000);
-        if let Some((id, _, at)) = made {
-            c.execute("INSERT INTO bot_sandboxes (sandbox_id, bot_id, created_at) VALUES (?, ?, ?) ON CONFLICT (sandbox_id) DO NOTHING", params![id, bot, at / 1000])?;
-        }
-    }
-    Ok(())
-}
-
 /// One row of `bot_audit`, inside a write.
 pub(crate) fn audit(c: &Conn<'_>, owner_id: &str, bot_id: Option<&str>, actor: &str, action: &str, detail: &Value) -> code_sql::Result<()> {
     c.execute("INSERT INTO bot_audit (owner_id, bot_id, actor, action, detail, at) VALUES (?, ?, ?, ?, ?, ?)", params![owner_id, bot_id, actor, action, detail.to_string(), now()])?;
@@ -852,39 +827,3 @@ pub(crate) fn json_list(s: &str) -> Vec<String> {
     serde_json::from_str(s).unwrap_or_default()
 }
 
-#[cfg(test)]
-mod backfill_tests {
-    use super::backfill_sandboxes;
-
-    /// A bot's sandbox made before `bot_sandboxes` counts as its own only when its first turn on
-    /// that machine made it: asked before the sandbox, started after. One someone had made before
-    /// (adopted by its name), and one whose turn never started, stay out.
-    #[test]
-    fn only_a_sandbox_the_bots_first_turn_made_is_backfilled() {
-        let dir = tempfile::tempdir().unwrap();
-        let db = code_sql::Db::open_or_test(&code_sql::Target::Sqlite(dir.path().join("control.db")), "backfill").unwrap();
-        db.write(|c| -> code_sql::Result<()> {
-            c.execute_batch(
-                "CREATE TABLE bot_sessions (id TEXT PRIMARY KEY, bot_id TEXT NOT NULL);
-                 CREATE TABLE bot_turns (id TEXT PRIMARY KEY, session_id TEXT NOT NULL, home TEXT, created_at INTEGER NOT NULL, started_at INTEGER);
-                 CREATE TABLE agent_sandboxes (id TEXT PRIMARY KEY, machine_id TEXT NOT NULL, created_at INTEGER NOT NULL);
-                 CREATE TABLE bot_sandboxes (sandbox_id TEXT PRIMARY KEY, bot_id TEXT NOT NULL, created_at INTEGER NOT NULL);
-                 INSERT INTO bot_sessions VALUES ('s_made', 'bot_made'), ('s_adopted', 'bot_adopted'), ('s_never', 'bot_never');
-                 -- Made by its first turn (asked at 100 s, started at 105 s), in the same second as asked.
-                 INSERT INTO agent_sandboxes VALUES ('sbx_made', 'mch_made', 100400);
-                 INSERT INTO bot_turns VALUES ('t1', 's_made', '{\"kind\":\"sandbox\",\"id\":\"mch_made\"}', 100, 105);
-                 INSERT INTO bot_turns VALUES ('t2', 's_made', '{\"kind\":\"sandbox\",\"id\":\"mch_made\"}', 500, 501);
-                 -- Someone's sandbox named after the bot, made long before its first turn there.
-                 INSERT INTO agent_sandboxes VALUES ('sbx_theirs', 'mch_theirs', 50000);
-                 INSERT INTO bot_turns VALUES ('t3', 's_adopted', '{\"kind\":\"sandbox\",\"id\":\"mch_theirs\"}', 100, 105);
-                 -- A turn that never started.
-                 INSERT INTO agent_sandboxes VALUES ('sbx_never', 'mch_never', 100400);
-                 INSERT INTO bot_turns VALUES ('t4', 's_never', '{\"kind\":\"sandbox\",\"id\":\"mch_never\"}', 100, NULL);",
-            )?;
-            backfill_sandboxes(c)
-        })
-        .unwrap();
-        let rows: Vec<(String, String)> = db.query("SELECT sandbox_id, bot_id FROM bot_sandboxes ORDER BY sandbox_id", (), |r| Ok((r.get(0)?, r.get(1)?))).unwrap();
-        assert_eq!(rows, [("sbx_made".to_string(), "bot_made".to_string())]);
-    }
-}

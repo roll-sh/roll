@@ -698,7 +698,17 @@ async fn decide(access: Arc<Access>, req: Request, next: Next) -> Response {
     // full_access ask before a command (docs/code/bots.md, "Its own sandbox"). No word in time,
     // nobody to ask, or anything unknown: held, before any product runs. By route, never by what
     // an answer holds.
-    if crate::turns::is_turn(&grant.created_by) && !crate::turns::serves_rolls_own(req.method().as_str(), &route) && !access.before_outside(&grant.id).await {
+    // One of roll's own tools that answer in roll's words (`catalog::TURN_TOOLS`, roll's MCP
+    // server's call: a client can't send its `McpCall`) goes on, and so does a hop the node that
+    // took it decided (that node held it or let it through already).
+    let rolls_tool = req.extensions().get::<McpCall>().is_some_and(|c| crate::catalog::TURN_TOOLS.contains(&&*c.tool));
+    let hop_decided = decided_for(req.extensions().get::<roll_cluster::Forwarded>().and_then(|f| f.decided.as_deref()), &grant.id).0;
+    if crate::turns::is_turn(&grant.created_by)
+        && !rolls_tool
+        && !hop_decided
+        && !crate::turns::serves_rolls_own(req.method().as_str(), &route)
+        && !access.before_outside(&grant.id).await
+    {
         return deny(StatusCode::CONFLICT, "held", roll_auth::lockdown::HELD.to_string(), json!({}));
     }
     // A secret a rotation left working for a while (it may have leaked: that's why one rotates)

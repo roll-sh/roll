@@ -58,9 +58,9 @@ pub(crate) fn may_run_full(code: &Code, turn: &str, machine: &str) -> crate::Res
     Ok(())
 }
 
-/// Whose answer it is: a roll code token's (its hash) or a grant's on roll's platform.
+/// Whose answer it is: a turn's grant on roll's platform, or the turn's own (its token, a command
+/// it sends, a message into its threads).
 pub(crate) enum Holder {
-    Token(String),
     Grant(String),
     /// The turn itself (a steer bringing outside text into it).
     Turn(String),
@@ -76,14 +76,13 @@ struct Found {
 
 /// Whether an answer bringing outside text may reach `holder` now. A bot turn's: once its threads
 /// ask first (`bot.lower` answered Ok), at most [`WAIT`]; anything else is `false` and the answer
-/// is withheld. Not a turn's: `true`.
+/// is withheld.
 pub(crate) async fn before_outside(code: &Arc<Code>, holder: Holder) -> bool {
     let code2 = code.clone();
     let lowered = async move {
         let db = code2.clone();
-        let found = tokio::task::spawn_blocking(move || find(&db, &holder)).await.map_err(|e| crate::Error::Internal(e.into()))??;
-        let Some(f) = found else { return Ok::<bool, crate::Error>(true) };
-        let Some((machine, owner)) = f.lower else { return Ok(true) };
+        let f = tokio::task::spawn_blocking(move || find(&db, &holder)).await.map_err(|e| crate::Error::Internal(e.into()))??;
+        let Some((machine, owner)) = f.lower else { return Ok::<bool, crate::Error>(true) };
         if !lower(&code2, &owner, &machine, &f.turn).await {
             return Ok(false);
         }
@@ -116,15 +115,19 @@ pub(crate) async fn before_outside(code: &Arc<Code>, holder: Holder) -> bool {
 /// lowered, and that machine's owner.
 type TurnRow = (Option<String>, bool, Option<String>);
 
-/// The turn `holder` belongs to (none: not a turn's), now holding outside text; and what to lower.
-fn find(code: &Code, holder: &Holder) -> crate::Result<Option<Found>> {
+/// The turn `holder` belongs to, now holding outside text; and what to lower. A turn's grant with
+/// no turn, a turn that isn't there, or one whose machine's link can't be read is an error (held),
+/// never "nothing to lower".
+fn find(code: &Code, holder: &Holder) -> crate::Result<Found> {
     let sql = code.db.sql();
-    let turn: Option<String> = match holder {
-        Holder::Token(hash) => sql.query_row("SELECT turn_id FROM owner_tokens WHERE hash = ? AND turn_id IS NOT NULL", [hash.as_str()], |r| r.get(0)).optional()?,
-        Holder::Grant(grant) => sql.query_row("SELECT turn_id FROM bot_platform_grants WHERE grant_id = ?", [grant.as_str()], |r| r.get(0)).optional()?,
-        Holder::Turn(turn) => Some(turn.clone()),
+    let turn: String = match holder {
+        // Only a turn's grant is asked about (roll-access's `is_turn`): one with no turn is held.
+        Holder::Grant(grant) => sql
+            .query_row("SELECT turn_id FROM bot_platform_grants WHERE grant_id = ?", [grant.as_str()], |r| r.get(0))
+            .optional()?
+            .ok_or_else(|| crate::Error::Internal(anyhow::anyhow!("a bot turn's grant {grant} has no turn")))?,
+        Holder::Turn(turn) => turn.clone(),
     };
-    let Some(turn) = turn else { return Ok(None) };
     let row = sql.write(|c| -> code_sql::Result<Option<TurnRow>> {
         let row: Option<TurnRow> = c
             .query_row(
@@ -141,11 +144,14 @@ fn find(code: &Code, holder: &Holder) -> crate::Result<Option<Found>> {
         Ok(row)
     })?;
     let lower = match row {
+        None => return Err(crate::Error::Internal(anyhow::anyhow!("bot turn {turn} isn't there"))),
         Some((Some(machine), false, Some(owner))) => Some((machine, owner)),
-        // A machine that's gone has no threads to lower.
-        _ => None,
+        // Where it may run threads in full_access, with no machine to say so to: held.
+        Some((Some(machine), false, None)) => return Err(crate::Error::Internal(anyhow::anyhow!("bot turn {turn}'s machine {machine} isn't there"))),
+        // Never could, or lowered already.
+        Some(_) => None,
     };
-    Ok(Some(Found { turn, lower }))
+    Ok(Found { turn, lower })
 }
 
 /// `bot.lower {turn}` to `machine`, from the node holding its link (`agents:<owner>`): whether its
@@ -185,23 +191,37 @@ fn lowered(code: &Code, turn: &str) -> crate::Result<Option<String>> {
         if c.execute("UPDATE bot_turns SET lowered_at = ? WHERE id = ? AND lowered_at IS NULL", params![now_ms(), turn])? == 0 {
             return Ok(None);
         }
-        let row: Option<(String, String, String, String)> = c
-            .query_row(
-                "SELECT t.principal, s.bot_id, b.owner_id, t.session_id FROM bot_turns t JOIN bot_sessions s ON s.id = t.session_id JOIN bots b ON b.id = s.bot_id WHERE t.id = ?",
-                [turn],
-                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
-            )
-            .optional()?;
-        let Some((principal, bot, owner, session)) = row else { return Ok(None) };
-        let root = super::exchanges::chain_of(c, turn)?.0;
-        c.execute(
-            "INSERT INTO bot_actions (id, owner_id, bot_id, turn_id, seq, root_turn, principal, kind, target, text, undo, at) \
-             VALUES (?, ?, ?, ?, (SELECT COUNT(*) + 1 FROM bot_actions WHERE turn_id = ?), ?, ?, ?, ?, ?, '{}', ?)",
-            params![crate::new_id("bac"), owner, bot, turn, turn, root, principal, KIND, turn, RECEIPT, now()],
-        )?;
-        super::audit(c, &owner, Some(&bot), &bot, KIND, &json!({ "person": principal, "turn": turn }))?;
-        Ok(Some(session))
+        note(c, turn, KIND, RECEIPT)
     })?)
+}
+
+/// The kind of the chat's word that a bot moved to a sandbox of its own.
+pub(crate) const MOVED: &str = "home.moved";
+
+/// What the chat says once a bot moved from a home sandbox roll has no record of it making.
+pub(crate) fn moved_text(old: &str) -> String {
+    format!("moved to a sandbox of its own: roll can't tell who made {old}, so commands there would ask first. {old} is left as it was, and can be deleted")
+}
+
+/// Inside a write: a line of roll's in turn `turn`'s chat (`bot_actions`, of `kind`), audited.
+/// Its session, for the chat to show it after the write.
+pub(crate) fn note(c: &Conn<'_>, turn: &str, kind: &str, text: &str) -> code_sql::Result<Option<String>> {
+    let row: Option<(String, String, String, String)> = c
+        .query_row(
+            "SELECT t.principal, s.bot_id, b.owner_id, t.session_id FROM bot_turns t JOIN bot_sessions s ON s.id = t.session_id JOIN bots b ON b.id = s.bot_id WHERE t.id = ?",
+            [turn],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+        )
+        .optional()?;
+    let Some((principal, bot, owner, session)) = row else { return Ok(None) };
+    let root = super::exchanges::chain_of(c, turn)?.0;
+    c.execute(
+        "INSERT INTO bot_actions (id, owner_id, bot_id, turn_id, seq, root_turn, principal, kind, target, text, undo, at) \
+         VALUES (?, ?, ?, ?, (SELECT COUNT(*) + 1 FROM bot_actions WHERE turn_id = ?), ?, ?, ?, ?, ?, '{}', ?)",
+        params![crate::new_id("bac"), owner, bot, turn, turn, root, principal, kind, turn, text, now()],
+    )?;
+    super::audit(c, &owner, Some(&bot), &bot, kind, &json!({ "person": principal, "turn": turn }))?;
+    Ok(Some(session))
 }
 
 /// The routes a bot's turn's token reaches before its turn is lowered: those whose answer is only
@@ -217,32 +237,99 @@ pub(crate) const SERVES_ROLLS_OWN: &[(&str, &str)] = &[
 /// The commands a turn sends before it's lowered (their replies are an id or Ok).
 pub(crate) const TURN_COMMANDS: &[&str] = &["thread.create", "thread.fork", "thread.configure", "message.send", "run.interrupt"];
 
+/// What a turn's command in [`TURN_COMMANDS`] answers, before its turn is lowered: roll's own
+/// words only. A daemon's error (a provider's text can be in it) is said again in roll's; any
+/// answer but an id or Ok is one.
+pub(crate) fn rolls_words(reply: Reply) -> Reply {
+    let said = |code: agent_proto::ErrorCode| {
+        let what = match code {
+            agent_proto::ErrorCode::NotFound => "the thread or project isn't there",
+            agent_proto::ErrorCode::Invalid => "the machine refused the command as given",
+            agent_proto::ErrorCode::Conflict => "the thread is busy",
+            agent_proto::ErrorCode::Provider => "the thread's provider couldn't run it",
+            agent_proto::ErrorCode::MachineOffline => "the machine isn't connected",
+            agent_proto::ErrorCode::Timeout => "the machine didn't answer in time",
+            agent_proto::ErrorCode::Internal | agent_proto::ErrorCode::KeyGone => "the machine couldn't run it",
+        };
+        Reply::Error(agent_proto::ReplyError { code, message: format!("{what} (its own words wait until the turn's commands ask first)") })
+    };
+    match reply {
+        Reply::Ok | Reply::Created { .. } => reply,
+        Reply::Error(e) => said(e.code),
+        _ => said(agent_proto::ErrorCode::Internal),
+    }
+}
+
+/// The bot turn whose thread `thread` is, as the relay knows it: the turn's own (`bot_turns`), one
+/// a turn made or forked (`bot_turn_threads`), or one an agent of either delegated to (the mirror's
+/// lineage root). `None`: no bot turn's.
+pub(crate) fn turn_of_thread(code: &Code, owner: &str, thread: &str) -> crate::Result<Option<String>> {
+    let sql = code.db.sql();
+    let of = |t: &str| -> crate::Result<Option<String>> {
+        let own: Option<String> = sql.query_row("SELECT id FROM bot_turns WHERE thread_id = ? ORDER BY created_at DESC LIMIT 1", [t], |r| r.get(0)).optional()?;
+        if own.is_some() {
+            return Ok(own);
+        }
+        Ok(sql.query_row("SELECT turn_id FROM bot_turn_threads WHERE thread_id = ?", [t], |r| r.get(0)).optional()?)
+    };
+    if let Some(t) = of(thread)? {
+        return Ok(Some(t));
+    }
+    let root = crate::agents::store::thread_of(sql, owner, thread)?.and_then(|(_, t)| t.lineage.map(|l| l.root.0));
+    match root {
+        Some(r) if r != thread => of(&r),
+        _ => Ok(None),
+    }
+}
+
+/// A turn made or forked `thread` (`thread.create`, `thread.fork` with its tag): the relay knows it's
+/// the turn's ([`turn_of_thread`]).
+pub(crate) fn made_thread(code: &Code, turn: &str, thread: &str) -> crate::Result<()> {
+    code.db.sql().execute("INSERT INTO bot_turn_threads (thread_id, turn_id) VALUES (?, ?) ON CONFLICT (thread_id) DO NOTHING", params![thread, turn])?;
+    Ok(())
+}
+
+/// Whether a bot turn's thread may be raised past `auto_edit` now: not once its turn read outside
+/// text or was lowered, whoever asks.
+pub(crate) fn may_raise(code: &Code, turn: &str) -> crate::Result<bool> {
+    let row: Option<(bool, bool)> = code
+        .db
+        .sql()
+        .query_row("SELECT COALESCE(untrusted, 0) != 0, lowered_at IS NOT NULL FROM bot_turns WHERE id = ?", [turn], |r| Ok((r.get(0)?, r.get(1)?)))
+        .optional()?;
+    Ok(matches!(row, Some((false, false))))
+}
+
 /// What a held request answers.
 pub(crate) fn held() -> axum::response::Response {
     use axum::response::IntoResponse;
     (axum::http::StatusCode::CONFLICT, axum::Json(json!({ "error": roll_auth::lockdown::HELD, "code": "held" }))).into_response()
 }
 
-/// Before roll code serves a bot's turn's token anything but [`SERVES_ROLLS_OWN`]: the turn holds
+/// Before roll code serves a bot's turn's token anything but [`SERVES_ROLLS_OWN`] (or one of
+/// roll code's tools whose answers are roll's own words, `mcp::ROLLS_OWN_TOOLS`): the turn holds
 /// outside text for good, and a turn that may run threads in full_access is lowered on its
-/// daemon first ([`before_outside`]); no word in time: held, before the route runs.
+/// daemon first ([`before_outside`]); no word in time: held, before the route runs. Whatever form
+/// the token comes in ([`crate::credential`]: a header's Bearer or Basic, git's too).
 pub(crate) async fn before_serving(axum::extract::State(code): axum::extract::State<Arc<Code>>, req: axum::extract::Request, next: axum::middleware::Next) -> axum::response::Response {
     let route = req.extensions().get::<axum::extract::MatchedPath>().map(|m| m.as_str().to_string()).unwrap_or_default();
     if SERVES_ROLLS_OWN.iter().any(|(m, r)| *m == req.method().as_str() && *r == route) {
         return next.run(req).await;
     }
-    let Some(bearer) = crate::mcp::bearer(req.headers()) else { return next.run(req).await };
-    let hash = crate::hash_token(&bearer);
+    // One of roll code's own tools (in process: a client can't send this), on the node it was
+    // called on: those routes are never a repo's owner's (`mcp::tests`).
+    if req.extensions().get::<roll_auth::mcp::McpCall>().is_some_and(|c| crate::mcp::ROLLS_OWN_TOOLS.contains(&&*c.tool)) {
+        return next.run(req).await;
+    }
+    let Some(token) = crate::credential(req.headers()) else { return next.run(req).await };
+    let hash = crate::hash_token(&token);
     // Only a turn's token waits (one indexed read, as resolving the caller does); unknown holds.
-    match code.db.sql().query_row("SELECT 1 FROM owner_tokens WHERE hash = ? AND turn_id IS NOT NULL", [hash.as_str()], |_| Ok(())).optional() {
+    let turn: String = match code.db.sql().query_row("SELECT turn_id FROM owner_tokens WHERE hash = ? AND turn_id IS NOT NULL", [hash.as_str()], |r| r.get(0)).optional() {
         Ok(None) => return next.run(req).await,
-        Ok(Some(())) => {}
+        Ok(Some(t)) => t,
         Err(_) => return held(),
-    }
-    if !before_outside(&code, Holder::Token(hash)).await {
-        return held();
-    }
-    next.run(req).await
+    };
+    if before_outside(&code, Holder::Turn(turn)).await { next.run(req).await } else { held() }
 }
 
 /// What the chat says when a message bringing outside text into the running turn is held.
@@ -250,23 +337,7 @@ pub(crate) const STEER_HELD: &str = "held a message that brings outside text: co
 
 /// A steer bringing outside text into `turn` was held ([`before_outside`]): its chat says so.
 pub(crate) fn steer_held(code: &Code, turn: &str) -> crate::Result<()> {
-    let session: Option<String> = code.db.sql().write(|c| -> code_sql::Result<Option<String>> {
-        let row: Option<(String, String, String, String)> = c
-            .query_row(
-                "SELECT t.principal, s.bot_id, b.owner_id, t.session_id FROM bot_turns t JOIN bot_sessions s ON s.id = t.session_id JOIN bots b ON b.id = s.bot_id WHERE t.id = ?",
-                [turn],
-                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
-            )
-            .optional()?;
-        let Some((principal, bot, owner, session)) = row else { return Ok(None) };
-        let root = super::exchanges::chain_of(c, turn)?.0;
-        c.execute(
-            "INSERT INTO bot_actions (id, owner_id, bot_id, turn_id, seq, root_turn, principal, kind, target, text, undo, at) \
-             VALUES (?, ?, ?, ?, (SELECT COUNT(*) + 1 FROM bot_actions WHERE turn_id = ?), ?, ?, 'steer.held', ?, ?, '{}', ?)",
-            params![crate::new_id("bac"), owner, bot, turn, turn, root, principal, turn, STEER_HELD, now()],
-        )?;
-        Ok(Some(session))
-    })?;
+    let session = code.db.sql().write(|c| note(c, turn, "steer.held", STEER_HELD))?;
     if let Some(s) = session {
         code.push_bot_session(&s);
     }

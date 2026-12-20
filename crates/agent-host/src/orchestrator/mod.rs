@@ -222,6 +222,11 @@ pub(crate) struct Private {
     /// turn goes on in it, and its agents and forks too.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub(crate) lowered: bool,
+    /// Its session was to stop for certain (`bot.lower`) and its provider hasn't said its turn
+    /// (and every agent of it) stopped: kept until it does ([`Host::lower_running`] asks again),
+    /// and `bot.lower` never answers Ok while a thread of the turn has it.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub(crate) unresolved_stop: bool,
 }
 
 /// What an agent a bot started keeps from the bot: how its provider runs, never a token.
@@ -733,7 +738,8 @@ impl Host {
                 };
                 self.bot_start(spec, prompt, thread, branch, BotPrivate { mcp: *mcp, more_mcp, isolated, pool, gateway: gateway.map(|g| *g), agents }, lead, private_to, grant).await
             }
-            Command::ThreadConfigure { thread, title, provider, model, effort, options, runtime_mode, interaction_mode } => {
+            Command::ThreadConfigure { thread, title, provider, model, effort, options, runtime_mode, interaction_mode, bot_turn } => {
+                self.own_turn(&thread, bot_turn.as_deref())?;
                 self.thread_configure(&thread, title, provider, model, effort, options, runtime_mode, interaction_mode).await
             }
             Command::ThreadFork { thread, at, worktree, runtime_mode, bot_turn } => self.thread_fork(&thread, at, worktree, runtime_mode, bot_turn).await,

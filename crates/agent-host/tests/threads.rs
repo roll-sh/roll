@@ -179,6 +179,7 @@ async fn switching_providers_hands_over_what_the_new_one_has_not_seen() {
             options: Default::default(),
             runtime_mode: None,
             interaction_mode: None,
+            bot_turn: None,
         })
         .await;
     assert!(is_err(&busy, ErrorCode::Invalid));
@@ -191,6 +192,7 @@ async fn switching_providers_hands_over_what_the_new_one_has_not_seen() {
         options: Default::default(),
         runtime_mode: None,
         interaction_mode: None,
+        bot_turn: None,
     };
     assert_eq!(w.run(switch("claude")).await, Reply::Ok);
     w.send(&thread, "second question", SendMode::Queue).await;
@@ -232,6 +234,7 @@ async fn mode_changes_switch_live_or_restart_with_resume() {
             options: Default::default(),
             runtime_mode: Some(RuntimeMode::Ask),
             interaction_mode: Some(InteractionMode::Plan),
+            bot_turn: None,
         })
         .await;
         w.send(&thread, "two", SendMode::Queue).await;
@@ -270,6 +273,7 @@ async fn a_lower_mode_reaches_a_running_turn_before_its_next_tool_call() {
         options: Default::default(),
         runtime_mode: Some(RuntimeMode::AutoEdit),
         interaction_mode: None,
+        bot_turn: None,
     };
     let lowered = |c: &Call| matches!(c, Call::Send(t) if t.starts_with("roll lowered this thread's runtime mode to auto_edit"));
     for (provider, fake) in [("claude", &live), ("codex", &per_turn), ("pi", &restarts)] {
@@ -443,6 +447,7 @@ async fn forks_hand_a_summary_over_when_a_native_fork_cant_be_had() {
         options: Default::default(),
         runtime_mode: None,
         interaction_mode: None,
+        bot_turn: None,
     };
     assert_eq!(w.run(to_claude).await, Reply::Ok);
     exchange(&w, &switched, "four").await;
@@ -618,6 +623,7 @@ async fn rollback_without_a_kept_turn_ref_hands_the_later_runs_over() {
         options: Default::default(),
         runtime_mode: None,
         interaction_mode: None,
+        bot_turn: None,
     };
     // Run 2 on codex, run 3 back on claude (with run 2 handed over in its prompt).
     assert_eq!(w.run(switch("codex")).await, Reply::Ok);
@@ -697,6 +703,7 @@ async fn busy_threads_refuse_rollback_publish_archive_and_provider_switches() {
             options: Default::default(),
             runtime_mode: None,
             interaction_mode: None,
+            bot_turn: None,
         },
     ] {
         let reply = w.run(command.clone()).await;
@@ -955,6 +962,7 @@ async fn the_context_window_follows_the_conversation() {
         options: Default::default(),
         runtime_mode: None,
         interaction_mode: None,
+        bot_turn: None,
     };
     assert_eq!(w.run(switch("claude")).await, Reply::Ok);
     assert_eq!(w.state().await.thread(&thread).unwrap().context, None);
@@ -1201,6 +1209,7 @@ async fn model_options_reach_the_session_and_follow_the_model() {
         options,
         runtime_mode: None,
         interaction_mode: None,
+        bot_turn: None,
     };
     let reply = w
         .run(Command::ThreadCreate {
@@ -1642,7 +1651,19 @@ async fn a_bots_turn_messages_only_its_own_threads() {
         let edit = Command::MessageEdit { thread: other.clone(), message: "msg_x".into(), text: "now this".into(), attachments: None, bot_turn: turn() };
         let promote = Command::MessagePromote { thread: other.clone(), message: "msg_x".into(), bot_turn: turn() };
         let reorder = Command::MessageReorder { thread: other.clone(), message: "msg_x".into(), before: None, bot_turn: turn() };
-        for c in [edit, promote, reorder] {
+        // Nor its settings (a raise of another turn's thread).
+        let configure = Command::ThreadConfigure {
+            thread: other.clone(),
+            title: None,
+            provider: None,
+            model: None,
+            effort: None,
+            options: None,
+            runtime_mode: Some(RuntimeMode::FullAccess),
+            interaction_mode: None,
+            bot_turn: turn(),
+        };
+        for c in [edit, promote, reorder, configure] {
             assert!(matches!(w.run(c).await, Reply::Error(ReplyError { code: ErrorCode::Invalid, ref message }) if message.contains("only to its own threads")), "{other}");
         }
     }

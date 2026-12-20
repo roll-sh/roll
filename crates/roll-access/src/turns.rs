@@ -153,14 +153,20 @@ impl Access {
 
     /// [`Access::before_outside`] for a grant known by id only (roll's MCP server): a turn's grant
     /// waits for its lowering, any other goes on. A lookup that fails holds.
+    /// The lookup and the lowering share one bound ([`roll_auth::lockdown::HELD_WAIT`]).
     pub async fn before_serving(self: &Arc<Self>, grant: &str) -> bool {
         let (a, id) = (self.clone(), grant.to_string());
-        let turn = tokio::time::timeout(roll_auth::lockdown::HELD_WAIT, tokio::task::spawn_blocking(move || a.store.get(&id).map(|g| is_turn(&g.created_by)))).await;
-        match turn {
-            Ok(Ok(Ok(false))) => true,
-            Ok(Ok(Ok(true))) => self.before_outside(grant).await,
-            _ => false,
-        }
+        let decided = async {
+            match tokio::task::spawn_blocking(move || a.store.get(&id).map(|g| is_turn(&g.created_by))).await {
+                Ok(Ok(false)) => true,
+                Ok(Ok(true)) => match self.grant_events.get() {
+                    Some(e) => e.before_outside(grant).await,
+                    None => false,
+                },
+                _ => false,
+            }
+        };
+        tokio::time::timeout(roll_auth::lockdown::HELD_WAIT, decided).await.unwrap_or(false)
     }
 
     pub(crate) fn told_marked(&self, grant: &str, untrusted: bool, what: &str) {

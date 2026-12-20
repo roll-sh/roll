@@ -646,6 +646,13 @@ impl Host {
     pub(crate) async fn close_session(&self, rt: &mut Rt) {
         if let Some(live) = rt.live.take() {
             rt.generation += 1;
+            // A stop its provider owes still: asked once more, and kept if it doesn't say so.
+            if rt.private.unresolved_stop && live.session.stop().await.is_ok() {
+                rt.private.unresolved_stop = false;
+                if let Err(e) = self.save_private(rt) {
+                    tracing::warn!("keeping that a session stopped: {e:?}");
+                }
+            }
             live.session.close().await;
         }
     }
@@ -1265,18 +1272,33 @@ impl Host {
     /// turn starts a session with the thread's modes.
     pub(crate) async fn lower_running(&self, rt: &mut Rt) -> Res<()> {
         let (runtime, interaction) = (rt.thread.runtime_mode, rt.thread.interaction_mode);
-        let Some(active) = rt.active.as_ref() else { return Ok(()) };
-        if active.parked || active.compacting {
-            return Ok(());
+        let unresolved = rt.private.unresolved_stop;
+        // A stop its provider never confirmed, and its session gone meanwhile: a session on the
+        // same conversation (under the lower mode) asks the provider again.
+        if unresolved && rt.live.is_none() {
+            self.ensure_session(rt).await?;
+            return self.stop_live(rt).await;
         }
         let Some(live) = rt.live.as_mut() else { return Ok(()) };
-        if super::tasks::runtime_rank(live.runtime) <= super::tasks::runtime_rank(runtime) {
+        if !unresolved && super::tasks::runtime_rank(live.runtime) <= super::tasks::runtime_rank(runtime) {
             return Ok(());
         }
-        if live.capabilities.mode_switch && live.session.modes_reach_running_turn() && live.session.set_modes(runtime, interaction).await.is_ok() {
+        let running = rt.active.as_ref().map(|a| !(a.parked || a.compacting));
+        // A parked run and a compaction run no tools: their next turn starts a session with the
+        // thread's modes.
+        if running == Some(false) && !unresolved {
+            return Ok(());
+        }
+        if !unresolved && live.capabilities.mode_switch && live.session.modes_reach_running_turn() && live.session.set_modes(runtime, interaction).await.is_ok() {
             live.runtime = runtime;
             live.interaction = interaction;
             return Ok(());
+        }
+        // No run on it (or one that runs no tools): it ends for certain, whatever an agent of it
+        // still does (OpenCode's children on its shared server); the next run starts a session
+        // with the thread's modes.
+        if running != Some(true) {
+            return self.stop_live(rt).await;
         }
         let active = rt.active.as_mut().expect("checked");
         // A stop was asked: it ends here, for certain.
@@ -1351,9 +1373,20 @@ impl Host {
     /// again (it compares the live session's mode, which didn't change).
     async fn stop_live(&self, rt: &mut Rt) -> Res<()> {
         let Some(session) = rt.live.as_ref().map(|l| l.session.clone()) else { return Ok(()) };
-        session.stop().await.map_err(|e| Fail::Provider(format!("the provider's turn couldn't be stopped to lower its mode: {e:#}")))?;
+        if let Err(e) = session.stop().await {
+            // Kept, durably, until the provider says it stopped.
+            if !rt.private.unresolved_stop {
+                rt.private.unresolved_stop = true;
+                self.save_private(rt)?;
+            }
+            return Err(Fail::Provider(format!("the provider's turn couldn't be stopped to lower its mode: {e:#}")));
+        }
         rt.live = None;
         rt.generation += 1;
+        if rt.private.unresolved_stop {
+            rt.private.unresolved_stop = false;
+            self.save_private(rt)?;
+        }
         Ok(())
     }
 

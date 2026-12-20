@@ -1788,6 +1788,8 @@ export type Command =
       options?: ModelOptions;
       runtime_mode?: RuntimeMode;
       interaction_mode?: InteractionMode;
+      /** The roll bot's turn whose token sends it (the relay sets it): only that turn's threads take it. */
+      bot_turn?: string;
     }
   | { type: "thread.fork"; thread: ThreadId; at?: RunId; worktree?: boolean; runtime_mode?: RuntimeMode; bot_turn?: string }
   | { type: "thread.archive"; thread: ThreadId }
@@ -3053,6 +3055,7 @@ export const commandD: Decoder<Command> = tagged("type", {
       options: optional(map(optionValueD)),
       runtime_mode: optional(runtimeModeD),
       interaction_mode: optional(interactionModeD),
+      bot_turn: optional(str),
     }),
   ),
   "thread.fork": cmd<"thread.fork">(obj({ thread: str, at: optional(str), worktree: optional(bool), runtime_mode: optional(runtimeModeD), bot_turn: optional(str) })),

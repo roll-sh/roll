@@ -1655,11 +1655,19 @@ async fn home(code: &Code, ctx: &mut StepContext, bot: &BotRow, t: &TurnRow, mem
             }
         }
         _ => {
-            if let Some(m) = h["machine"].as_str()
+            // Only a sandbox its own turns made is the bot's, never one that merely has its name (a
+            // person's, holding their secrets): "Its own sandbox".
+            let mine: Vec<String> = code.db.sql().query("SELECT sandbox_id FROM bot_sandboxes WHERE bot_id = ?", [bot.id.as_str()], |r| r.get(0)).map_err(retry)?;
+            let ours = h["sandbox"].as_str().is_some_and(|s| mine.iter().any(|m| m == s));
+            if ours
+                && let Some(m) = h["machine"].as_str()
                 && let Some(m) = machine(m)?
             {
                 return Ok(Some(m));
             }
+            // A home sandbox roll has no record of the bot making (from before roll kept one): the
+            // bot moves to a new one of its own, and the old one is left as it is.
+            let old = h["sandbox"].as_str().filter(|_| !ours).map(str::to_string);
             if code.sandboxes.backend.is_none() {
                 let text = format!("@{}'s home is a sandbox, and this server has none: {} can give it a machine as its home.", bot.handle, code.fixer(&bot.owner_id, false));
                 return Err(refused(code, t, "no_home", text).unwrap_or_else(|o| o));
@@ -1668,9 +1676,6 @@ async fn home(code: &Code, ctx: &mut StepContext, bot: &BotRow, t: &TurnRow, mem
             let mut name = format!("bot-{}", bot.handle);
             let base = format!("/v1/code/agents/{}/sandboxes", ctx.owner().name);
             let list = ctx.api(Method::GET, &base, None).await;
-            // Only a sandbox its own turns made is the bot's, never one that merely has its name (a
-            // person's, holding their secrets): "Its own sandbox".
-            let mine: Vec<String> = code.db.sql().query("SELECT sandbox_id FROM bot_sandboxes WHERE bot_id = ?", [bot.id.as_str()], |r| r.get(0)).map_err(retry)?;
             let live = |s: &&Value| s["status"] != "deleting";
             let sandboxes: Vec<Value> = list.body["sandboxes"].as_array().cloned().unwrap_or_default();
             let existing = sandboxes.iter().filter(live).find(|s| s["id"].as_str().is_some_and(|id| mine.iter().any(|m| m == id))).cloned();
@@ -1695,17 +1700,31 @@ async fn home(code: &Code, ctx: &mut StepContext, bot: &BotRow, t: &TurnRow, mem
             };
             let (Some(sbx), Some(mid)) = (made["id"].as_str(), made["machine"].as_str()) else { return Err(StepOutcome::Retry("the sandbox route answered without an id".into())) };
             let stored = json!({ "kind": "sandbox", "size": size, "machine": mid, "sandbox": sbx });
-            // The home, and that this turn made the sandbox (`bot_sandboxes`), in one write.
-            code.db
+            // The home, that this turn made the sandbox (`bot_sandboxes`) and, when it moved there
+            // from one roll didn't record it made, the chat's word of it, in one write.
+            let old_name = old.as_ref().and_then(|o| sandboxes.iter().find(|s| s["id"] == o.as_str())).and_then(|s| s["name"].as_str()).map(str::to_string);
+            let said = code
+                .db
                 .sql()
-                .write(|c| -> code_sql::Result<()> {
+                .write(|c| -> code_sql::Result<Option<String>> {
                     if created {
                         c.execute("INSERT INTO bot_sandboxes (sandbox_id, bot_id, created_at) VALUES (?, ?, ?) ON CONFLICT (sandbox_id) DO NOTHING", params![sbx, bot.id, now()])?;
                     }
-                    c.execute("UPDATE bots SET home = ? WHERE id = ? AND home = ?", params![stored.to_string(), bot.id, bot.home])?;
-                    Ok(())
+                    if c.execute("UPDATE bots SET home = ? WHERE id = ? AND home = ?", params![stored.to_string(), bot.id, bot.home])? == 0 {
+                        return Ok(None);
+                    }
+                    match (&old, created) {
+                        (Some(o), true) => {
+                            let text = super::lower::moved_text(old_name.as_deref().unwrap_or(o));
+                            super::lower::note(c, &t.id, super::lower::MOVED, &text)
+                        }
+                        _ => Ok(None),
+                    }
                 })
                 .map_err(retry)?;
+            if let Some(session) = said {
+                code.push_bot_session(&session);
+            }
             machine(mid)
         }
     }

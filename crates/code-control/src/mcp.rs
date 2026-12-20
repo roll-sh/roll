@@ -177,10 +177,9 @@ fn header_str<'a>(h: &'a HeaderMap, name: &str) -> Option<&'a str> {
     h.get(name).and_then(|v| v.to_str().ok()).map(str::trim).filter(|v| !v.is_empty())
 }
 
+/// The request's token, in whichever form it came ([`crate::credential`]).
 pub(crate) fn bearer(h: &HeaderMap) -> Option<String> {
-    let v = header_str(h, "authorization")?;
-    let (scheme, t) = v.split_once(' ')?;
-    scheme.eq_ignore_ascii_case("bearer").then(|| t.trim().to_string())
+    crate::credential(h)
 }
 
 fn token_key(h: &HeaderMap) -> String {
@@ -576,6 +575,13 @@ const OPEN_WORLD: [&str; 11] = [
     "list_github_repos",
     "import_github_repo",
 ];
+
+/// roll code's tools a bot's turn calls before its turn is lowered (docs/code/bots.md, "Its own
+/// sandbox"; roll's platform's are `roll_access::catalog::TURN_TOOLS`): their answers are only
+/// roll's own words, and their routes run on the node the call came to, never a repo's, change's
+/// or bot's owner (a forward carries no tool's name, and the owner would hold it). Every other tool
+/// waits for the lowering (`bots::lower::before_serving`). `tests` checks both.
+pub const ROLLS_OWN_TOOLS: &[&str] = &["get_ai_review_pricing"];
 
 /// The routes each tool calls, as `(tool, method, route)` in the router's pattern: a lookup it
 /// makes on the way (a repo's default branch, `owner/repo#N`, a machine's or automation's name) is
@@ -3230,6 +3236,37 @@ fn read_file_outcome(r: &Api, path: &str, rev: &str, args: &Value) -> Outcome {
 
 #[cfg(test)]
 mod tests {
+
+    /// roll code's tools a bot's turn calls before it's lowered run where they're called (no
+    /// owner's route), and answer only roll's own words: every string in the answer is roll's.
+    #[test]
+    fn a_turns_tools_answer_in_rolls_words_where_they_are_called() {
+        for tool in super::ROLLS_OWN_TOOLS {
+            let routes: Vec<_> = super::ROUTES.iter().filter(|r| r.0 == *tool).collect();
+            assert!(!routes.is_empty(), "{tool} calls no route");
+            for (_, _, route) in routes {
+                let path = route.replace('{', "x").replace('}', "");
+                assert!(crate::cluster::classify(&path).is_none(), "{tool}'s {route} runs on an owner: a forward loses the tool's name");
+            }
+        }
+        // get_ai_review_pricing: roll's rates and its own notes, built from nothing a caller sent.
+        assert_eq!(super::ROLLS_OWN_TOOLS, &["get_ai_review_pricing"], "a new tool here needs its answer checked below");
+        let answer = code_review::pricing::pricing_view(&code_review::pricing::Rates::default());
+        let mut strings = Vec::new();
+        fn walk(v: &serde_json::Value, out: &mut Vec<String>) {
+            match v {
+                serde_json::Value::String(s) => out.push(s.clone()),
+                serde_json::Value::Array(a) => a.iter().for_each(|v| walk(v, out)),
+                serde_json::Value::Object(o) => o.values().for_each(|v| walk(v, out)),
+                _ => {}
+            }
+        }
+        walk(&answer, &mut strings);
+        let rolls = ["USD", "pause", "byok_fallback", "standard_only", "Greptile Pro", "CodeRabbit Essentials", "a person never pays more than this per month for hosted standard reviews; agents pay per review"];
+        for s in strings {
+            assert!(rolls.contains(&s.as_str()), "get_ai_review_pricing answers {s:?}: is it roll's own words?");
+        }
+    }
     use super::*;
 
     #[test]

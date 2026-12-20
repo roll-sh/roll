@@ -980,7 +980,6 @@ impl Db {
         // A bot works without a grant (bots.md §4.1): bots nobody narrowed take Full access.
         sql.migrate("bots_full_access_by_default", crate::bots::access::full_by_default)?;
         // Who made a bot's sandbox, for homes made before that was recorded ("Its own sandbox").
-        sql.migrate("bot_sandboxes_backfill", crate::bots::backfill_sandboxes)?;
         // Turns running when roll began to lower turns: each is lowered like any other before it's
         // served what isn't roll's own words (crate::bots::lower), on the machine it runs on.
         sql.migrate("bot_turns_running_full_on", crate::bots::lower::legacy_turns)?;

@@ -986,6 +986,7 @@ async fn lowering_a_thread_lowers_the_agents_it_delegated_to() {
         options: Default::default(),
         runtime_mode: Some(RuntimeMode::AutoEdit),
         interaction_mode: None,
+        bot_turn: None,
     };
     assert_eq!(w.run(lower).await, Reply::Ok);
     let t = w.wait_thread(&child, |_| true).await;
@@ -1065,6 +1066,7 @@ async fn bot_lower_lowers_every_thread_of_the_turn_before_it_answers() {
         options: Default::default(),
         runtime_mode: Some(RuntimeMode::FullAccess),
         interaction_mode: None,
+        bot_turn: None,
     };
     assert!(matches!(w.run(raise).await, Reply::Error(ReplyError { code: ErrorCode::Invalid, .. })));
 }
@@ -1090,7 +1092,7 @@ async fn a_failed_stop_blocks_the_lowering_until_a_retry_holds() {
         orchestrator: false,
         bot_turn: Some("btn_1".into()),
     };
-    let Reply::Created { id } = w.run(create).await else { panic!() };
+    let Reply::Created { id } = w.run(create.clone()).await else { panic!() };
     let thread = ThreadId(id);
     w.wait_thread(&thread, |t| t.status == ThreadStatus::Running).await;
     let first = codex.session(0).await;
@@ -1102,4 +1104,23 @@ async fn a_failed_stop_blocks_the_lowering_until_a_retry_holds() {
     assert!(first.calls().contains(&Call::Close));
     let next = codex.session(1).await;
     assert_eq!(next.config.runtime_mode, RuntimeMode::AutoEdit);
+
+    // A turn whose run ended, its session still live in full_access (an agent of it may still run
+    // there): it stops for certain too, and no Ok comes before its provider says it did.
+    let mut again = create;
+    if let Command::ThreadCreate { bot_turn, .. } = &mut again {
+        *bot_turn = Some("btn_2".into());
+    }
+    let Reply::Created { id } = w.run(again).await else { panic!() };
+    let quiet = ThreadId(id);
+    w.wait_thread(&quiet, |t| t.status == ThreadStatus::Running).await;
+    let live = codex.session(2).await;
+    live.emit(ProviderEvent::TurnEnded(TurnEnd::Completed));
+    w.wait_thread(&quiet, |t| t.status != ThreadStatus::Running).await;
+    codex.fail_stops(1);
+    let lower = || Command::BotLower { turn: "btn_2".into() };
+    assert!(matches!(w.run(lower()).await, Reply::Error(_)), "no Ok while a session of the turn hasn't stopped");
+    assert!(!live.calls().contains(&Call::Close), "the session stays, unresolved");
+    assert_eq!(w.run(lower()).await, Reply::Ok);
+    assert!(live.calls().contains(&Call::Close));
 }

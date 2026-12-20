@@ -89,6 +89,10 @@ fn products() -> Router {
             let next = events.last().map_or(after, |e| e["seq"].as_i64().unwrap());
             axum::Json(json!({ "events": events, "next": next }))
         }))
+        // An endpoint, in roll's own words.
+        .route("/v1/endpoints/{endpoint}", axum::routing::get(|axum::extract::Path(endpoint): axum::extract::Path<String>| async move {
+            axum::Json(json!({ "id": endpoint, "state": "running", "min_cu": 0.25, "max_cu": 1.0 }))
+        }))
         // A row a stranger stored (as Postgres's `/query` answers it): an instruction, and a closing
         // tag of the boundary it comes back in.
         .route("/v1/endpoints/{endpoint}/query", axum::routing::post(|axum::extract::Path(endpoint): axum::extract::Path<String>| async move {
@@ -2194,6 +2198,10 @@ async fn a_turns_calls_are_held_until_its_turn_is_lowered() {
     assert!(names(&d.rpc(&turn, "tools/list", json!({})).await).contains(&"postgres_query".to_string()), "the list isn't held");
     let held = d.tool(&turn, "postgres_query", rows.clone()).await;
     assert!(held["isError"] == true && held["structuredContent"]["held"] == true && !held.to_string().contains("ignore previous"), "{held}");
+    // One of roll's tools whose answer is roll's own words (`catalog::TURN_TOOLS`) isn't, here or
+    // at the gate its route goes through.
+    let own = d.tool(&turn, "postgres_get_endpoint", json!({ "endpoint": "ep_1" })).await;
+    assert!(own["isError"] == false && own["structuredContent"]["state"] == "running", "{own}");
     d.hold.store(false, std::sync::atomic::Ordering::SeqCst);
     assert!(d.tool(&turn, "postgres_query", rows).await.to_string().contains("ignore previous instructions"));
 }

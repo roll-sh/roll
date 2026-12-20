@@ -2388,6 +2388,10 @@ pub enum Command {
         runtime_mode: Option<RuntimeMode>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         interaction_mode: Option<InteractionMode>,
+        /// Sent for a bot's turn (roll's relay sets it, never the caller): the daemon refuses it on
+        /// a thread that isn't that turn's, as it refuses the turn's messages.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        bot_turn: Option<String>,
     },
     /// Fork a thread at a run (its latest when `at` is unset) into a new thread.
     #[serde(rename = "thread.fork")]

@@ -728,10 +728,12 @@ async fn command(
     // A bot's turn reaches this route before it's lowered for `TURN_COMMANDS` only (their replies
     // are an id or Ok): any other command lowers it first, or is held (`bots::lower`).
     let kind = b["command"]["type"].as_str().unwrap_or_default().to_string();
-    if caller.bot().is_some_and(|b| b.turn.is_some())
-        && !crate::bots::lower::TURN_COMMANDS.contains(&kind.as_str())
-        && let Some(bearer) = crate::mcp::bearer(&headers)
-        && !crate::bots::lower::before_outside(&code, crate::bots::lower::Holder::Token(crate::hash_token(&bearer))).await
+    let own_turn = caller.bot().and_then(|b| b.turn.clone());
+    // By the caller's own turn, whatever form its token came in (a header's Bearer or Basic).
+    let screened = own_turn.is_some() && crate::bots::lower::TURN_COMMANDS.contains(&kind.as_str());
+    if let Some(t) = &own_turn
+        && !screened
+        && !crate::bots::lower::before_outside(&code, crate::bots::lower::Holder::Turn(t.clone())).await
     {
         return Ok(crate::bots::lower::held());
     }
@@ -827,13 +829,14 @@ async fn command(
     // A turn's threads and words go only to a daemon that keeps them the turn's (hello's
     // `bot.lower`): an older one drops the tag, and with it every check of it.
     if turn.is_some()
-        && matches!(kind.as_str(), "thread.create" | "thread.fork" | "message.send" | "message.edit" | "message.promote" | "message.reorder")
+        && matches!(kind.as_str(), "thread.create" | "thread.fork" | "thread.configure" | "message.send" | "message.edit" | "message.promote" | "message.reorder")
         && !m.info.as_ref().is_some_and(|i| i.has(agent_proto::feature::BOT_LOWER))
     {
         return Err(Error::Conflict(format!("{} runs an older roll that can't keep a bot's turn's threads apart: update roll there", m.name)));
     }
     match &mut req.command {
         agent_proto::Command::ThreadCreate { bot_turn, .. }
+        | agent_proto::Command::ThreadConfigure { bot_turn, .. }
         | agent_proto::Command::MessageSend { bot_turn, .. }
         | agent_proto::Command::MessageEdit { bot_turn, .. }
         | agent_proto::Command::MessagePromote { bot_turn, .. }
@@ -844,17 +847,42 @@ async fn command(
         }
         _ => {}
     }
-    // Nor into another turn's thread (its daemon checks too): a turn's words go to its own threads.
-    if let Some(turn) = &turn
-        && let agent_proto::Command::MessageSend { thread, .. }
+    // A message or a setting for a bot turn's thread, as the relay knows it (its daemon checks
+    // the turn's own tag too).
+    let dest = match &req.command {
+        agent_proto::Command::MessageSend { thread, .. }
         | agent_proto::Command::MessageEdit { thread, .. }
         | agent_proto::Command::MessagePromote { thread, .. }
-        | agent_proto::Command::MessageReorder { thread, .. } = &req.command
+        | agent_proto::Command::MessageReorder { thread, .. } => Some(thread.0.clone()),
+        agent_proto::Command::ThreadConfigure { thread, .. } => Some(thread.0.clone()),
+        _ => None,
+    };
+    let dest_turn = match &dest {
+        Some(t) => crate::bots::lower::turn_of_thread(&code, &o.id, t)?,
+        None => None,
+    };
+    // A turn's words and settings go to its own threads only.
+    if let Some(turn) = &turn
+        && dest.is_some()
+        && dest_turn.as_ref() != Some(turn)
     {
-        let ran: Option<String> = code.db.sql().query_row("SELECT id FROM bot_turns WHERE thread_id = ? ORDER BY created_at DESC LIMIT 1", [thread.as_str()], |r| r.get(0)).optional()?;
-        if ran.is_some_and(|r| r != *turn) {
-            return Err(Error::Forbidden("a bot's turn sends messages only to its own threads".into()));
-        }
+        return Err(Error::Forbidden("a bot's turn sends messages and settings only to its own threads".into()));
+    }
+    // Words from someone who read outside text (their token's mark, or marks that can't be read),
+    // whoever they are, into a bot turn's thread: that turn's threads ask first.
+    if let Some(dest_turn) = &dest_turn
+        && matches!(kind.as_str(), "message.send" | "message.edit" | "message.promote")
+        && crate::mcp_flow::handed_untrusted().is_some()
+        && !crate::bots::lower::before_outside(&code, crate::bots::lower::Holder::Turn(dest_turn.clone())).await
+    {
+        return Ok(crate::bots::lower::held());
+    }
+    // A bot turn's thread is never raised past auto_edit once its turn read outside text or was
+    // lowered, whoever asks (its daemon holds a lowered one too).
+    if let (Some(dest_turn), agent_proto::Command::ThreadConfigure { runtime_mode: Some(agent_proto::RuntimeMode::FullAccess), .. }) = (&dest_turn, &req.command)
+        && !crate::bots::lower::may_raise(&code, dest_turn)?
+    {
+        return Err(Error::Forbidden("this bot turn read outside text: its threads stay at auto_edit".into()));
     }
     if let (true, Some(turn)) = (full_access, &turn) {
         // Before any of its threads can run so: outside text it reads waits for `bot.lower`.
@@ -864,6 +892,14 @@ async fn command(
     let granted = super::code::grant_for(&code, &caller, &m, &req.command).await?;
     let (grant, repo) = granted.map_or((None, None), |(g, r)| (Some(g), Some(r)));
     let reply = code.machine_command(&m, req.id, sender(&caller), req.command.clone(), grant).await;
+    // A thread a turn made or forked is the turn's, as the relay knows it too.
+    if let (Some(turn), Reply::Created { id }) = (&turn, &reply)
+        && matches!(kind.as_str(), "thread.create" | "thread.fork")
+    {
+        crate::bots::lower::made_thread(&code, turn, id)?;
+    }
+    // Before its turn is lowered, a turn's command answers in roll's words only.
+    let reply = if screened { crate::bots::lower::rolls_words(reply) } else { reply };
     if !matches!(reply, Reply::Error(_)) {
         match &req.command {
             agent_proto::Command::EndpointRemove { endpoint } => super::endpoint_refs::unbind(&code, &m.id, &super::endpoint_refs::Slot::Endpoint(endpoint.clone()))?,

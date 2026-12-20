@@ -56,7 +56,7 @@ impl Host {
         let Some(turn) = bot_turn else { return Ok(()) };
         let theirs = self.store.thread_state::<Private>(thread)?.and_then(|p| p.bot_turn);
         if theirs.as_deref() != Some(turn) {
-            return Err(Fail::Invalid("a bot's turn sends messages only to its own threads".into()));
+            return Err(Fail::Invalid("a bot's turn sends messages and settings only to its own threads".into()));
         }
         Ok(())
     }
@@ -85,6 +85,10 @@ impl Host {
             rt.private.lowered = true;
             self.hold_lowered(&mut rt)?;
             self.lower_running(&mut rt).await?;
+            // A session whose stop its provider never confirmed: no Ok until it does.
+            if rt.private.unresolved_stop {
+                return Err(Fail::Provider("a session of the turn hasn't said it stopped yet".into()));
+            }
             drop(rt);
             todo.extend(self.children_of(&id)?.into_iter().map(|c| c.id));
         }

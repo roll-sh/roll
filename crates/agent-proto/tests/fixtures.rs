@@ -513,6 +513,7 @@ fn commands() -> Vec<Command> {
             options: Some(ModelOptions::from([("thinking".into(), OptionValue::Flag(false))])),
             runtime_mode: Some(RuntimeMode::Ask),
             interaction_mode: None,
+            bot_turn: None,
         },
         Command::ThreadFork { thread: thr(), at: Some(run()), worktree: true, runtime_mode: Some(RuntimeMode::AutoEdit), bot_turn: Some("btn_0123456789abcdef".into()) },
         Command::ThreadArchive { thread: thr() },

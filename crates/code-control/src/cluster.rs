@@ -614,7 +614,7 @@ impl Code {
 
 /// What a repo-scoped route names.
 #[derive(Debug, PartialEq, Eq)]
-enum Target {
+pub(crate) enum Target {
     Repo(String, String),
     Change(String),
     Thread(String),
@@ -632,7 +632,7 @@ fn decode(s: &str) -> String {
 }
 
 /// Which repo-scoped thing a path names, if any.
-fn classify(path: &str) -> Option<Target> {
+pub(crate) fn classify(path: &str) -> Option<Target> {
     let segs: Vec<&str> = path.trim_start_matches('/').split('/').collect();
     let t = match segs.as_slice() {
         ["v1", "code", "repos" | "clone-files", owner, repo, ..] => Target::Repo(decode(owner), decode(repo)),

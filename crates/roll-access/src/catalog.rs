@@ -748,6 +748,35 @@ pub fn workspace_kind(product: &str) -> Option<&'static str> {
     })
 }
 
+/// roll's MCP tools a bot's turn calls before its turn is lowered (docs/code/bots.md, "Its own
+/// sandbox"): what makes, changes, sizes, starts, stops and removes a turn's databases, whose
+/// answers are only roll's own words (ids, states, numbers, times, connection URLs roll made, and
+/// names: one the turn chose, or a Redis name, an identifier of letters, digits, `-` and `_`).
+/// Never one whose answer holds text anyone else wrote (a description, a commit message, an
+/// issue's text, a log, a query's rows, a file, an upstream's answer); roll-mcp's tests check each
+/// against its answer's fields (`src/rolls-own.json`). Every other tool, and every route a token
+/// calls itself, waits for the lowering. Called through roll's MCP server only (its `McpCall`, which
+/// no client can send).
+pub const TURN_TOOLS: &[&str] = &[
+    "postgres_create_project",
+    "postgres_delete_branch",
+    "postgres_delete_endpoint",
+    "postgres_delete_project",
+    "postgres_get_endpoint",
+    "postgres_start_endpoint",
+    "postgres_suspend_endpoint",
+    "postgres_update_endpoint",
+    "redis_create_branch",
+    "redis_create_database",
+    "redis_create_replica",
+    "redis_delete_database",
+    "redis_delete_replica",
+    "redis_get_database",
+    "redis_list_databases",
+    "redis_list_replicas",
+    "redis_update_database",
+];
+
 /// Routes only the operator may call, on purpose (no grant ever, whatever its rules): they hand
 /// out power the evaluator can't narrow.
 pub const OPERATOR_ONLY: &[(&str, &str)] = &[
