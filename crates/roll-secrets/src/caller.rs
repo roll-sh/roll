@@ -219,21 +219,13 @@ impl Secrets {
     /// roll-access read that didn't answer for a moment is never "they reach nothing", which
     /// would end what they made (a secret request, a share) for good.
     pub(crate) fn session_grants_now(&self, user: &str) -> Result<crate::access::GrantGrants> {
-        let found = match &self.grants {
-            Some(g) => g.try_session(user).map_err(|e| Error::Internal(format!("looking up a person's session grant: {e}")))?,
-            None => None,
-        };
-        Ok(found.map_or_else(|| self.no_session(user), |g| crate::access::GrantGrants(g, self.protected())))
+        self.stand.session_grants_now(user)
     }
 
     /// As [`Secrets::session_grants_now`], with `user`'s standing rules only: never a time-boxed
     /// elevation (docs/members-v1-1.md, D16), for what decides for others.
     pub(crate) fn standing_grants_now(&self, user: &str) -> Result<crate::access::GrantGrants> {
-        let found = match &self.grants {
-            Some(g) => g.try_standing(user).map_err(|e| Error::Internal(format!("looking up a person's session grant: {e}")))?,
-            None => None,
-        };
-        Ok(found.map_or_else(|| self.no_session(user), |g| crate::access::GrantGrants(g, self.protected())))
+        self.stand.standing_grants_now(user)
     }
 
     /// Whether `caller` may `action` at `at` on its person's standing rules too (D16): an
@@ -301,18 +293,14 @@ impl Secrets {
 
     /// The session grant of someone who reaches nothing.
     fn no_session(&self, user: &str) -> crate::access::GrantGrants {
-        let g = roll_auth::Grant { id: format!("session:{user}").into(), name: "session".into(), kind: roll_auth::GrantKind::Session, scope: Arc::new(roll_auth::scope::Scope(vec![])), user: Some(user.into()), ask_otherwise: false, consented: false };
-        crate::access::GrantGrants(g, self.protected())
+        self.stand.no_session(user)
     }
 
     /// roll-access's grant `id` as it is now: `Ok(None)` once it's gone (revoked, expired, its
     /// person unable to sign in) or there's no roll-access here, an error (500, logged) when it
     /// couldn't be looked up, as [`Secrets::session_grants_now`].
     pub(crate) fn grant_now(&self, id: &str) -> Result<Option<roll_auth::Grant>> {
-        match &self.grants {
-            Some(g) => g.try_grant(id).map_err(|e| Error::Internal(format!("looking up a token: {e}"))),
-            None => Ok(None),
-        }
+        self.stand.grant_now(id)
     }
 
     /// Which environments ask a person's session for a recent proof (docs/secrets.md, "Step-up"):
@@ -375,10 +363,7 @@ impl Secrets {
 
     /// Which environments are protected (a protection policy), for rules that leave them out.
     pub(crate) fn protected(&self) -> crate::access::Protected {
-        let db = self.db.clone();
-        crate::access::Protected::of(move |project, env| {
-            db.read(|c| c.query_row("SELECT protected FROM environments WHERE project_id = ? AND slug = ?", [project, env], |r| r.get::<_, i64>(0)).optional()).ok().flatten().map(|p| p != 0)
-        })
+        self.stand.protected()
     }
 
     /// The client's address: as rolld's gate saw it (`roll_auth::ClientIp`, which requests made on
@@ -415,10 +400,7 @@ impl Secrets {
 
     /// `user`'s account as it is now: `None` once it's gone or disabled (or nothing tells).
     pub(crate) fn person(&self, user: &str) -> Result<Option<crate::access::Person>> {
-        match &self.people {
-            Some(p) => p.person(user).map_err(|e| Error::Internal(format!("looking up a person's account: {e}"))),
-            None => Ok(None),
-        }
+        self.stand.person(user)
     }
 
     /// Whether `project`'s secrets may reach repository `repo` (`owner/name`) through roll code
@@ -445,18 +427,7 @@ impl Secrets {
     }
 
     fn maker_reaches_as(&self, by: &str, needs: &[(Action, Scope<'_>)], standing: bool) -> Result<bool> {
-        match self.maker(by)? {
-            Origin::Gone => Ok(false),
-            Origin::Operator => Ok(true),
-            Origin::Person(user) => {
-                let Some(p) = self.person(&user)? else { return Ok(false) };
-                if p.admin {
-                    return Ok(true);
-                }
-                let session = if standing { self.standing_grants_now(&user)? } else { self.session_grants_now(&user)? };
-                Ok(!needs.is_empty() && needs.iter().all(|(a, at)| crate::access::Grants::allows(&session, *a, at)))
-            }
-        }
+        self.stand.maker_reaches_as(by, needs, standing)
     }
 
     /// As [`Secrets::maker_reaches`], for something registered (a rotator, an outside database, a
@@ -625,32 +596,7 @@ impl Secrets {
     /// someone acts as them), up the chain. A token that's gone (revoked, expired, its person
     /// unable to sign in) or an identity that's gone ends it.
     pub(crate) fn maker(&self, by: &str) -> Result<Origin> {
-        let mut by = by.to_string();
-        for _ in 0..16 {
-            if crate::access::is_person(&by) {
-                return Ok(Origin::Person(by));
-            }
-            let parent: Option<String> = if let Some(id) = by.strip_prefix("token:") {
-                match &self.grants {
-                    // roll-access as it answers now: a person's token continues with them.
-                    Some(_) => match self.grant_now(id)? {
-                        None => return Ok(Origin::Gone),
-                        Some(g) => match &g.user {
-                            Some(user) => Some(user.to_string()),
-                            None => return Ok(Origin::Operator),
-                        },
-                    },
-                    None => return Ok(Origin::Operator),
-                }
-            } else if let Some(i) = by.strip_prefix("identity:") {
-                self.db.read(|c| c.query_row("SELECT created_by FROM identities WHERE id = ?", [i], |r| r.get::<_, String>(0)).optional())?
-            } else {
-                return Ok(Origin::Operator);
-            };
-            let Some(parent) = parent else { return Ok(Origin::Gone) };
-            by = parent;
-        }
-        Ok(Origin::Gone)
+        self.stand.maker(by)
     }
 
     /// Who the caller is, for `roll secrets` to find its project, and whether it can own personal

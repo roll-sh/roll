@@ -211,8 +211,14 @@ pub fn is_link(cluster: &crate::cluster::Cluster, r: &Remote) -> bool {
 /// cluster's own indices) stays the local authorization's, whole: [`split`] never searches part
 /// of an expression the local check skipped.
 pub fn names_link(ctx: &Ctx, e: &str) -> bool {
+    split_expression(e).is_some_and(|(pattern, _)| link_pattern(ctx, pattern))
+}
+
+/// Whether the cluster alias `pattern` matches configured remotes that are all links (and at
+/// least one): what [`names_link`] asks of an expression, and the gate of an exclusion's
+/// (`-far:secret`, whose alias a plain split reads as `-far`).
+pub fn link_pattern(ctx: &Ctx, pattern: &str) -> bool {
     let Some(links) = ctx.cluster.config.links.as_deref() else { return false };
-    let Some((pattern, _)) = split_expression(e) else { return false };
     let configured = crate::remote::remotes_in(ctx.cluster.dialect, &ctx.state());
     let mut matched = configured.iter().filter(|r| glob_match(pattern, &r.alias)).peekable();
     matched.peek().is_some() && matched.all(|r| r.link(links).is_some())

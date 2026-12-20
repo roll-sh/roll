@@ -417,39 +417,77 @@ pub async fn terms_enum(ctx: &Ctx<'_>) -> EsResult<Reply> {
     let after = body.get("search_after").map(Value::to_es_string);
     let index = ctx.path_param("index").unwrap_or("_all").to_string();
     let shards = |total: i64| obj! { "total" => total, "successful" => total, "failed" => 0 };
-    // The field's type, over every cluster the request names (`_field_caps` crosses the links).
-    // First: a request that fails here has sent no remote work whose answer would be dropped.
-    let caps_uri = format!("/{}/_field_caps?fields={}&include_unmapped=false", enc(&index), enc(&field));
-    let caps = internal::call(ctx.cluster, "GET", &caps_uri, None).await?;
-    let ty = caps.pointer(&["fields", field.as_str()]).and_then(Value::as_object).and_then(|m| m.keys().next().cloned());
     // Expressions that name linked remote clusters are enumerated there, each by its own
     // `_terms_enum` with this request's body: the remote authorizes
     // `indices:data/read/xpack/termsenum/list` under the link's ceiling (its key's access and
     // the reader's `remote_indices`, both), narrows the leg's wildcards to that, and applies
     // its own document and field level security (a role query keeps a shard out, a hidden
     // field has no term). The local part runs here meanwhile, and the lists merge in term
-    // order. A remote that can't be asked (unreachable, or no `remote_indices` there for the
-    // reader) is left out when its `skip_unavailable` says so, as a search leaves it out.
-    use crate::remote::links;
+    // order. A remote that can't be asked or refuses its leg (unreachable, no `remote_indices`
+    // there for the reader, one name of the leg it may not read) is left out and the answer
+    // says nothing of it, whatever its `skip_unavailable`: Elasticsearch 9.5.5's answer.
+    use crate::remote::{Expr, links, read_expression};
     let exprs = crate::meta::resolve::split_expressions(&index);
-    let split = links::split(ctx, &exprs)?.filter(|s| !s.legs.is_empty());
+    let dialect = ctx.cluster.dialect;
+    // A link's own expressions and exclusions (`far:items`, `-far:secret`, `-far:*`).
+    let of_link = |e: &String| match read_expression(dialect, e) {
+        Expr::Local(_) => false,
+        Expr::Remote(pattern, _) | Expr::Exclude(pattern, _) => links::link_pattern(ctx, pattern),
+    };
+    let split = links::split(ctx, &exprs)?;
+    // The local part: a link's exclusions were applied to its leg, and are none of this node's.
+    let local: Vec<String> = match &split {
+        Some(s) => s.local.iter().filter(|e| !of_link(e)).cloned().collect(),
+        None => exprs.iter().filter(|e| !of_link(e)).cloned().collect(),
+    };
+    let leg_count = split.as_ref().map_or(0, |s| s.legs.len());
+    // Elasticsearch refuses (a 403 that names no index, the superuser's too) a request whose
+    // exclusions take out a whole linked cluster that nothing before them named, and one
+    // they leave nothing of. Decided before anything is sent.
+    let configured = crate::remote::remotes_in(dialect, &ctx.state());
+    let glob = crate::xcontent::filter::glob_match;
+    let mut included: Vec<&str> = Vec::new();
+    for e in &exprs {
+        match read_expression(dialect, e) {
+            Expr::Remote(pattern, _) if links::link_pattern(ctx, pattern) => included.push(pattern),
+            Expr::Exclude(pattern, "*") if links::link_pattern(ctx, pattern) && !configured.iter().any(|r| glob(pattern, &r.alias) && included.iter().any(|p| glob(p, &r.alias))) => {
+                return Err(excluded_link(ctx));
+            }
+            _ => {}
+        }
+    }
+    if leg_count == 0 && local.is_empty() && exprs.iter().any(of_link) {
+        return Err(excluded_link(ctx));
+    }
+    let local = local.join(",");
+    // The field's type, over every cluster the request names (`_field_caps` crosses the links),
+    // before any leg is sent: a request this node refuses reaches no remote. A link that
+    // can't answer the lookup doesn't fail the request (it will have no terms either): the
+    // type is then the local part's.
+    let ty = match field_type(ctx, &index, &field).await {
+        Ok(ty) => ty,
+        Err(e) if leg_count == 0 => return Err(e),
+        Err(_) if local.is_empty() => None,
+        Err(_) => field_type(ctx, &local, &field).await?,
+    };
     let mut legs = Vec::new();
     if let Some(s) = &split {
+        // A browser key's walk ends within its 5 seconds on every cluster it reaches.
+        let mut leg_body = body.clone();
+        if crate::xpack::security::browser::policy(ctx).is_some() {
+            leg_body.insert("timeout".into(), Value::from(format!("{timeout_ms}ms")));
+        }
         let qs = links::query_string(ctx, &["index", "pretty", "human", "error_trace", "filter_path"], &[]);
         for (r, target, remote_exprs) in &s.legs {
             let uri = format!("/{}/_terms_enum{qs}", links::path_segment(remote_exprs));
-            let rq = links::request(ctx, &r.alias, "POST", &uri, Some(Value::Obj(body.clone())));
+            let rq = links::request(ctx, &r.alias, "POST", &uri, Some(Value::Obj(leg_body.clone())));
             legs.push((r.clone(), links::leg(ctx, r, target.clone(), rq)));
         }
     }
-    let local = match &split {
-        Some(s) => s.local.join(","),
-        None => index.clone(),
-    };
     let started = std::time::Instant::now();
     let clock = Clock::new(started + std::time::Duration::from_millis(timeout_ms.max(0) as u64));
     let m = Matcher { prefix: &prefix, ci, after_text: after.as_deref(), after: None, size: size as usize, clock: &clock };
-    let (mut out, mut total_shards) = match split.is_some() && local.is_empty() {
+    let (mut out, mut total_shards) = match leg_count > 0 && local.is_empty() {
         true => (Vec::new(), 0),
         false => local_terms(ctx, &local, &body, &field, ty.as_deref(), &m, size).await?,
     };
@@ -462,24 +500,43 @@ pub async fn terms_enum(ctx: &Ctx<'_>) -> EsResult<Reply> {
             _ => text.as_bytes().to_vec(),
         }
     };
+    // Remotes' answers are held on the request breaker until the merged list is built.
+    let mut held = crate::breaker::Reservation::new(ctx.cluster.breakers.request(ctx.cluster, &ctx.state()));
+    // One remote's list alone is in the field's own order already: the order to keep when no
+    // cluster this node could ask told the field's type.
+    let local_terms = !out.is_empty();
+    let mut lists = 0;
     for (r, h) in legs {
-        match links::join(&r.alias, h).await {
-            links::Answer::Ok(v) => {
-                out.extend(v.get("terms").and_then(Value::as_array).into_iter().flatten().filter_map(Value::as_str).map(|t| (key_of(t), t.to_string())));
-                total_shards += v.pointer(&["_shards", "total"]).and_then(Value::as_i64).unwrap_or(0);
-                complete &= v.get("complete").and_then(Value::as_bool) != Some(false);
-            }
-            links::Answer::Failed(e) | links::Answer::Unavailable(e) => {
-                if !r.skip_unavailable {
-                    return Err(e);
-                }
-            }
-        }
+        // A leg that failed, whole or for one of its names, has no part in the answer.
+        let links::Answer::Ok(v) = links::join(&r.alias, h).await else { continue };
+        let terms = v.get("terms").and_then(Value::as_array).map(Vec::as_slice).unwrap_or_default();
+        held.add(terms.iter().filter_map(Value::as_str).map(|t| 2 * t.len() as u64 + 64).sum(), "<remote_cluster_response>")?;
+        lists += usize::from(!terms.is_empty());
+        out.extend(terms.iter().filter_map(Value::as_str).map(|t| (key_of(t), t.to_string())));
+        total_shards += v.pointer(&["_shards", "total"]).and_then(Value::as_i64).unwrap_or(0);
+        complete &= v.get("complete").and_then(Value::as_bool) != Some(false);
     }
-    out.sort_unstable_by(|a, b| a.0.cmp(&b.0));
-    out.dedup_by(|a, b| a.0 == b.0);
+    if local_terms || lists > 1 || ty.is_some() {
+        out.sort_unstable_by(|a, b| a.0.cmp(&b.0));
+        out.dedup_by(|a, b| a.0 == b.0);
+    }
     out.truncate(size as usize);
     Reply::ok(obj! { "_shards" => shards(total_shards), "terms" => Value::Arr(out.into_iter().map(|(_, t)| Value::from(t)).collect()), "complete" => complete })
+}
+
+/// The type `_field_caps` gives `field` over `index` (the first, when indices disagree), asked
+/// as the caller.
+async fn field_type(ctx: &Ctx<'_>, index: &str, field: &str) -> EsResult<Option<String>> {
+    let caps_uri = format!("/{}/_field_caps?fields={}&include_unmapped=false", enc(index), enc(field));
+    let caps = internal::call(ctx.cluster, "GET", &caps_uri, None).await?;
+    Ok(caps.pointer(&["fields", field]).and_then(Value::as_object).and_then(|m| m.keys().next().cloned()))
+}
+
+/// Elasticsearch's answer to an exclusion that takes a whole linked cluster out of a request
+/// that named nothing of it (or leaves the request nothing): its security layer's 403 with no
+/// index named, whoever asks, the superuser too.
+fn excluded_link(ctx: &Ctx<'_>) -> EsError {
+    crate::xpack::security::deny_request(ctx, None)
 }
 
 /// The terms of `field` over the local expressions `index`, unsorted, and the shards they were

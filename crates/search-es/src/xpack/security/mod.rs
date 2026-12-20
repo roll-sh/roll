@@ -1989,11 +1989,16 @@ fn narrow(ctx: &Ctx, p: &Principal, eff: &Effective, action: &str) -> EsResult<O
     Ok(narrow_exprs(ctx, p, eff, action, crate::api::index_expressions(ctx), &opts, ignore_unavailable)?.map(|v| v.join(",")))
 }
 
-/// Whether any of the request's index expressions is neither a local one nor one that names
-/// only linked remotes (a loopback's or an unreachable remote's left as written, a pattern
-/// naming several kinds, an exclusion of a remote).
+/// Whether any of the request's index expressions is neither a local one nor a linked remote's
+/// own (an expression or an exclusion whose alias pattern names only links, which the remote
+/// authorizes): a loopback's or an unreachable remote's left as written, or a pattern naming
+/// several kinds.
 fn names_other_than_a_link(ctx: &Ctx) -> bool {
-    crate::api::index_expressions(ctx).iter().any(|e| !matches!(crate::remote::read_expression(ctx.cluster.dialect, e), crate::remote::Expr::Local(_)) && !crate::remote::links::names_link(ctx, e))
+    use crate::remote::Expr;
+    crate::api::index_expressions(ctx).iter().any(|e| match crate::remote::read_expression(ctx.cluster.dialect, e) {
+        Expr::Local(_) => false,
+        Expr::Remote(pattern, _) | Expr::Exclude(pattern, _) => !crate::remote::links::link_pattern(ctx, pattern),
+    })
 }
 
 /// The request's index expressions that name a remote cluster, as written.
@@ -2391,6 +2396,12 @@ pub fn allows_indices_of(cluster: &crate::Cluster, p: &Principal, action: &str, 
 fn denied(p: &Principal, action: &str, indices: Option<&[String]>) -> EsError {
     audit::access_denied(p, action, indices);
     refusal(p, action, indices)
+}
+
+/// The request's own action refused to its caller, on `indices` when it names them: for a
+/// handler that decides what the gate could not (a remote expression only it reads).
+pub(crate) fn deny_request(ctx: &Ctx, indices: Option<&[String]>) -> EsError {
+    denied(principal(ctx), &privileges::action_of(ctx.api.name()).1, indices)
 }
 
 /// [`denied`]'s answer, naming `indices` when the request did.
