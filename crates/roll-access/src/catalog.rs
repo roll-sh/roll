@@ -3155,6 +3155,7 @@ static ROWS: &[Row] = &[
     // their credentials' (kept a week).
     row("GET", "/v1/code/me/profile", "code", R, Tgt::Product),
     row("POST", "/v1/code/me/profile", "code", W, Tgt::Product).session_only("writing your profile", "/dashboard/settings/profile"),
+    row("DELETE", "/v1/code/me/profile", "code", W, Tgt::Product).session_only("forgetting everything your bots learned", "/dashboard/settings/profile"),
     row("PUT", "/v1/code/me/profile/settings", "code", W, Tgt::Product).session_only("changing who reads your preferences and notes", "/dashboard/settings/profile"),
     row("PATCH", "/v1/code/me/profile/{id}", "code", W, Tgt::Product).session_only("writing your profile", "/dashboard/settings/profile"),
     row("DELETE", "/v1/code/me/profile/{id}", "code", W, Tgt::Product),

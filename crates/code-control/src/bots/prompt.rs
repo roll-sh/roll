@@ -547,8 +547,11 @@ pub(crate) async fn build(code: &Code, a: &Ask<'_>) -> Result<(String, Value, Op
     if let Some(place) = super::place::prompt_part(code, a.bot, a.turn) {
         parts.push(place);
     }
-    let (profile, preferences) = super::profile::prompt_part(code, a.rights, a.owner)?;
+    // What their own bot learned about their setup loads only into a prompt with no outside text.
+    let outside = started.is_some() || subject.is_some() || comment.is_some() || a.message_untrusted || noted.is_some();
+    let (profile, preferences, facts) = super::profile::prompt_part(code, a.rights, a.owner, outside)?;
     loaded["preferences"] = json!(preferences);
+    loaded["facts"] = json!(facts);
     parts.extend(profile);
     parts.push(format!(
         "## When you're done\n\nCall the `report` tool of the `roll` MCP server exactly once, last, with owner \"{owner}\", bot \"{handle}\", session \"{session}\" and \

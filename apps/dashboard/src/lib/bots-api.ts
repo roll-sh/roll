@@ -424,6 +424,8 @@ export interface Loaded {
   skipped: { what: string; why: "private" | "size" }[];
   /** How many of the turn's person's preferences it loaded (§7.9): a count, never the text. */
   preferences?: number;
+  /** How many facts its person's own bot learned about their setup it loaded (§7.9). */
+  facts?: number;
 }
 export interface Turn {
   id: string;
@@ -641,6 +643,8 @@ export interface Profile {
   preferences: ProfileEntry[];
   /** Read by a bot only in their own chat with it, and only a bot that reads their preferences. */
   notes: ProfileEntry[];
+  /** What their own bots learned about their setup, newest learned first: kept with no card, at most 40. */
+  facts: ProfileEntry[];
   /** Forgotten in the last week (by them or a bot): `restoreProfileEntry` brings one back. */
   forgotten: (ProfileEntry & { forgotten_at: number })[];
   /** Whether bots that aren't theirs (an org's) read their preferences and notes in their chats. */
@@ -650,7 +654,7 @@ export interface Profile {
 }
 export interface ProfileEntry {
   id: string;
-  kind: "preference" | "note";
+  kind: "preference" | "note" | "fact";
   text: string;
   /** Who wrote it: the person, or a bot's turn in their chat (`bot` "owner/handle", null once deleted). */
   source: { kind: "person" } | { kind: "bot"; bot: string | null; turn: string };
@@ -659,13 +663,8 @@ export interface ProfileEntry {
   created_at: number;
   updated_at: number;
 }
-/** `POST …/bots/{handle}/profile`'s answer: always waiting on the person (a card to confirm, or to set a secret). */
-export interface ProfileSaved {
-  status: "waiting_on_person";
-  entry?: ProfileEntry;
-  action?: string;
-  approval: BotRequest;
-}
+/** `POST …/bots/{handle}/profile`'s answer: waiting on the person (a card to confirm, or to set a secret), or a fact learned at once. */
+export type ProfileSaved = { status: "waiting_on_person"; entry?: ProfileEntry; action?: string; approval: BotRequest } | { status: "learned"; entry: ProfileEntry };
 /** What a bot's turn reads of its person's profile (`GET …/bots/{handle}/profile`). */
 export interface BotProfileRead {
   person: string;
@@ -676,6 +675,9 @@ export interface BotProfileRead {
   /** Null outside the person's own chat; empty (`notes_off`) when it doesn't read their profile. */
   notes: ProfileEntry[] | null;
   notes_off: boolean;
+  /** Only to the person's own bot, in a run that's theirs alone and holds nothing untrusted. */
+  facts: ProfileEntry[];
+  facts_off: boolean;
 }
 /** One of its options, or words alone (a request with options takes words too). */
 export interface RequestAnswer {
@@ -1355,6 +1357,8 @@ export function createBotsApi(base: string, token?: string | (() => string | und
     editProfileEntry: (id: string, text: string) => send<ProfileEntry>("PATCH", `/v1/code/me/profile/${e(id)}`, { text }),
     /** Kept a week in `Profile.forgotten`, restorable. */
     forgetProfileEntry: (id: string) => send<null>("DELETE", `/v1/code/me/profile/${e(id)}`),
+    /** Every fact their bots learned, gone for good (their session). */
+    forgetProfileFacts: () => send<null>("DELETE", "/v1/code/me/profile?kind=fact"),
     /** Back as it was, within the week (session only). */
     restoreProfileEntry: (id: string) => send<ProfileEntry>("POST", `/v1/code/me/profile/${e(id)}/restore`, {}),
     /** Keep what a bot wrote for them (session only): it loads from now on. */

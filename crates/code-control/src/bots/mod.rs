@@ -332,6 +332,8 @@ pub(crate) const COLUMNS: &[(&str, &str, &str)] = &[
     // A person's profile (§7.9): a bot's write pending their yes, and their secrets' project.
     ("person_profile", "pending", "INTEGER NOT NULL DEFAULT 0"),
     ("person_profile", "confirmed_at", "INTEGER"),
+    // A fact's place in its person's learning order (§7.9): the lowest goes first past the cap.
+    ("person_profile", "learned_seq", "INTEGER"),
     ("person_profile_settings", "secrets_project", "TEXT"),
     ("person_profile_settings", "secrets_claim", "TEXT"),
     ("person_profile_settings", "secrets_claim_at", "INTEGER"),
