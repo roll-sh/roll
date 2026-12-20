@@ -560,6 +560,12 @@ impl RowReader {
         Ok(Some(row))
     }
 
+    /// The next `n` bytes as they were written (`TempFile::append` of bytes that aren't
+    /// rows); None: fewer are left.
+    pub fn read_bytes(&mut self, n: usize) -> Result<Option<&[u8]>> {
+        self.take(n)
+    }
+
     /// The next `n` bytes, refilling the buffer as needed.
     fn take(&mut self, n: usize) -> Result<Option<&[u8]>> {
         if self.at + n > self.buf.len() {
