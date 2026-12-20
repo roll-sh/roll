@@ -461,6 +461,10 @@ async fn serve(spec: InstanceSpec, listener: tokio::net::TcpListener, log: LogSi
             if req.uri().path() == "/timed" {
                 return ([("server-timing", "db;dur=3"), ("timing-allow-origin", "https://partner.example")], "timed").into_response();
             }
+            // `/oauth/login`: a sign-in's redirect to a provider, with a header and a body of its own.
+            if req.uri().path() == "/oauth/login" {
+                return (axum::http::StatusCode::FOUND, [(axum::http::header::LOCATION, "https://accounts.google.com/o/oauth2/v2/auth?client_id=c&state=app-1"), (axum::http::header::HeaderName::from_static("x-app"), "kept")], "to the provider").into_response();
+            }
             answered.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
             if missing.as_deref().is_some_and(|m| req.uri().path().starts_with(m)) {
                 return (axum::http::StatusCode::NOT_FOUND, axum::Json(serde_json::json!({ "path": req.uri().path() }))).into_response();

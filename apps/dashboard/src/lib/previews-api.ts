@@ -91,13 +91,16 @@ export interface PreviewResource {
 
 /**
  * What to tell someone about a resource whose previews would get its data as it is (the
- * server's `data: "real"`, from the settings), with the way out; `null` when they wouldn't.
+ * server's `data: "real"`), with the way out; `null` when they wouldn't. `masks` is what a
+ * Postgres, NoSQL or search branch would have masked (its rules but `keep`, plus the columns that
+ * look like people's data and have no rule, masked by default with no rules too), `null` while
+ * its columns haven't been looked at: masked by default, so no note.
  */
-export function unmaskedNote(kind: string, mode: ResourceRule, masks: number): string | null {
+export function unmaskedNote(kind: string, mode: ResourceRule, masks: number | null): string | null {
   // Queues and tasks never copy messages; a repo or a service holds no data to branch.
   if ((mode !== "branch" && mode !== "subset") || ["queue", "tasks", "repo", "service"].includes(kind)) return null;
   if (kind === "postgres" || kind === "nosql" || kind === "search")
-    return masks > 0 ? null : "Previews get its data as it is: mask what holds people's data, or use Schema only.";
+    return masks === null || masks > 0 ? null : "Nothing in it looks like people's data or has a mask, so previews get its data as it is: mask what holds people's data, or use Schema only.";
   if (kind === "stream") return "Previews get its messages as they are (they can't be masked): use Schema only, or skip it.";
   return "Previews get its data as it is (it can't be masked): a seed can replace it with made-up data, or skip it.";
 }

@@ -60,6 +60,7 @@ pub const FRONTED: &[&str] = &[
     "agents_create_thread",
     "agents_claim_work",
     "agents_publish_thread",
+    "code_save_to_profile",
 ];
 
 /// Tools a workflow names that another branch is adding, with that branch and the day the entry was

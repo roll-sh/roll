@@ -884,6 +884,9 @@ const NARROWED: &[&str] = &[
     "cat.count",
     // `RankEvalRequest` is replaceable: its searches run on the indices it was narrowed to.
     "rank_eval",
+    // `TermsEnumRequest` too (9.5.5): a wildcard enumerates the indices its reader may, and a
+    // name it may not read refuses the request wherever it stands.
+    "terms_enum",
 ];
 
 /// The read APIs the OpenSearch plugin checks over every index their wildcards reach, refusing
@@ -1221,7 +1224,15 @@ fn authorize_action(ctx: &Ctx) -> EsResult<Option<String>> {
             }
             Ok(None)
         }
-        Scope::Index if narrows(p, ctx.api.name()) => narrow(ctx, p, &eff, &action),
+        // `_rank_eval` is authorized on its names as written (Elasticsearch 9.5.5): a remote's
+        // `alias:index` is no index a role grants, linked or loopback, so only a superuser's
+        // request names one.
+        Scope::Index if ctx.api.name() == "rank_eval" && ctx.cluster.dialect == crate::cluster::Dialect::Elasticsearch && !remote_expressions(ctx).is_empty() => {
+            Err(denied(p, &action, Some(&remote_expressions(ctx))))
+        }
+        // (`_terms_enum` crosses no remote: expressions that still name one, a loopback's
+        // having been made local before this, take the check by name below, as before.)
+        Scope::Index if narrows(p, ctx.api.name()) && !(ctx.api.name() == "terms_enum" && names_a_remote(ctx)) => narrow(ctx, p, &eff, &action),
         // Composite requests: their items are authorized as they run (`authorize_writes`,
         // `authorize_gets`, each search of an msearch).
         Scope::Index if COMPOSITE.contains(&ctx.api.name()) => {
@@ -1258,7 +1269,19 @@ fn authorize_action(ctx: &Ctx) -> EsResult<Option<String>> {
             Err(denied(p, &action, Some(&target_expressions(ctx))))
         }
         Scope::Index if DATA_STREAM_LISTS.contains(&ctx.api.name()) || ctx.api.name() == "indices.resolve_index" => {
-            let explicit = target_expressions(ctx).into_iter().filter(|e| !e.contains('*') && e != "_all" && !e.starts_with('-'));
+            // `_resolve/index` lists a loopback remote's names as this cluster's own
+            // (`alias:name`): an explicit one is asked as the local name it is, never as the
+            // literal `alias:name` a role pattern could match.
+            let exprs = target_expressions(ctx);
+            let loopbacks: Vec<String> = match ctx.api.name() {
+                "indices.resolve_index" => crate::remote::plan(ctx.cluster, &ctx.state(), &exprs).ok().flatten().map(|p| p.remote.into_iter().map(|(alias, _)| alias).collect()).unwrap_or_default(),
+                _ => Vec::new(),
+            };
+            let local_name = |e: String| match crate::remote::split_expression(&e) {
+                Some((alias, index)) if loopbacks.iter().any(|a| a == alias) => index.to_string(),
+                _ => e,
+            };
+            let explicit = exprs.into_iter().map(local_name).filter(|e| !e.contains('*') && e != "_all" && !e.starts_with('-'));
             let denied_on: Vec<String> = explicit.map(|e| authz_name(&e, ctx.now_ms)).filter(|n| !eff.allows_index(&action, n)).collect();
             if denied_on.is_empty() { Ok(None) } else { Err(denied(p, &action, Some(&denied_on))) }
         }
@@ -1963,6 +1986,17 @@ fn narrow(ctx: &Ctx, p: &Principal, eff: &Effective, action: &str) -> EsResult<O
     Ok(narrow_exprs(ctx, p, eff, action, crate::api::index_expressions(ctx), &opts, ignore_unavailable)?.map(|v| v.join(",")))
 }
 
+/// Whether any of the request's index expressions isn't a local one (a remote's, or an
+/// exclusion of a remote).
+fn names_a_remote(ctx: &Ctx) -> bool {
+    crate::api::index_expressions(ctx).iter().any(|e| !matches!(crate::remote::read_expression(ctx.cluster.dialect, e), crate::remote::Expr::Local(_)))
+}
+
+/// The request's index expressions that name a remote cluster, as written.
+fn remote_expressions(ctx: &Ctx) -> Vec<String> {
+    crate::api::index_expressions(ctx).into_iter().filter(|e| matches!(crate::remote::read_expression(ctx.cluster.dialect, e), crate::remote::Expr::Remote(..))).collect()
+}
+
 fn narrow_exprs(
     ctx: &Ctx,
     p: &Principal,
@@ -2003,6 +2037,16 @@ fn narrow_exprs(
 /// what they may read, as [`narrow`] narrows a request; OpenSearch's must be allowed every index they name ([`check_all`]), and a
 /// linked cluster's user may name none (it would read past the link's ceiling).
 pub fn authorize_loopback(ctx: &Ctx, st: &crate::meta::ClusterState, alias: &str, action: &str, exprs: Vec<String>, opts: &crate::meta::resolve::IndicesOptions) -> EsResult<Vec<String>> {
+    // A linked cluster's request names no further remote, this cluster's loopback included,
+    // on either dialect and for every API that reads one: it reads by the names its link
+    // sends, under the link's ceiling, never by another alias. Asked first, whoever the
+    // request resolved to.
+    if ctx.request.header(crate::remote::links::REMOTE_ACCESS_HEADER).is_some() {
+        return Err(match ctx.principal.get() {
+            Some(p) => denied(p, action, Some(&[format!("{alias}:")])),
+            None => EsError::security(403, format!("action [{action}] is unauthorized for a linked cluster's request on indices [{alias}:]")),
+        });
+    }
     let Some(p) = ctx.principal.get().filter(|p| !p.is_superuser()) else { return Ok(exprs) };
     let eff = effective(&file_roles(ctx.cluster), st, p);
     if let Some(id) = p.os() {
@@ -2702,4 +2746,29 @@ mod tests {
         assert!(!verify_password("weWE6egxQm6d0os3l6Ce6B", hash));
     }
 
+    /// A linked cluster's request reads no loopback, whoever it resolves to: asked before the
+    /// superuser's pass. No request makes a linked superuser today (a link's principal has no
+    /// roles of its own); this holds the order should that change.
+    #[tokio::test]
+    async fn a_linked_clusters_request_reads_no_loopback_whoever_it_resolves_to() {
+        let c = crate::cluster::Cluster::in_memory("linkedfirst").await;
+        let opts = crate::meta::resolve::IndicesOptions::STRICT_EXPAND_OPEN;
+        let ask = |linked: bool, principal: Option<Principal>| {
+            let mut req = crate::rest::EsRequest::new("POST", "/loop:items/_count");
+            if linked {
+                req.headers.push((crate::remote::links::REMOTE_ACCESS_HEADER.into(), "{}".into()));
+            }
+            crate::rest::with_ctx(&c, &req, |ctx| {
+                if let Some(p) = principal {
+                    let _ = ctx.principal.set(p);
+                }
+                authorize_loopback(ctx, &ctx.state(), "loop", "indices:data/read/search", vec!["items".into()], &opts).map_err(|e| e.status)
+            })
+            .expect("the request routes")
+        };
+        assert!(Principal::owner().is_superuser());
+        assert_eq!(ask(true, Some(Principal::owner())), Err(403), "a linked request that resolved to a superuser");
+        assert_eq!(ask(true, None), Err(403), "a linked request with no principal");
+        assert_eq!(ask(false, Some(Principal::owner())), Ok(vec!["items".to_string()]), "a superuser's own request");
+    }
 }

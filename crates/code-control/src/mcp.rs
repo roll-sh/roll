@@ -135,6 +135,8 @@ impl Mcp {
     /// marks whose hour ended, and tool calls' audit rows past [`AUDIT_DAYS`].
     fn prune(&self, now: i64) -> crate::Result<()> {
         crate::mcp_flow::prune(&self.code)?;
+        // Bots' turns' platform grants whose turn ended without retiring them (docs/code/bots.md §5.14).
+        crate::bots::platform::sweep(&self.code);
         let sql = self.code.db.sql();
         sql.execute("DELETE FROM bot_audit WHERE action = 'mcp.call' AND at < ?", [now - AUDIT_DAYS * 86_400])?;
         sql.execute("DELETE FROM mcp_sessions WHERE last_seen <= ?", [now - SESSION_IDLE_S])?;
@@ -221,7 +223,7 @@ async fn handle(State(m): State<Mcp>, ext: axum::http::Extensions, uri: axum::ht
     };
     // The deployment's MCP policy holds this server as it holds roll's own /v1/mcp
     // (crate::mcp_policy): every caller but the operator's token, re-read on every request.
-    let conn = match crate::mcp_policy::Conn::of(&m.code, m.code.caller(bearer(&headers).as_deref()), lockdown) {
+    let conn = match crate::mcp_policy::Conn::of(&m.code, m.code.caller_and_token_id(bearer(&headers).as_deref()), lockdown) {
         Ok(c) => c,
         Err(why) => return http_error(StatusCode::UNAUTHORIZED, why),
     };
@@ -498,6 +500,22 @@ fn int(desc: &str) -> Value {
 
 fn boolean(desc: &str) -> Value {
     json!({ "type": "boolean", "description": desc })
+}
+
+/// A routine's `only_if` (docs/code/bots.md §5.12).
+fn routine_only_if() -> Value {
+    json!({ "oneOf": [
+        { "type": ["string", "null"], "enum": ["default_branch_moved", "open_changes", null] },
+        { "type": "object", "properties": { "kind": { "type": "string", "enum": ["service_failing"] }, "service": { "type": "string" }, "environment": { "type": "string" } }, "required": ["kind", "service", "environment"], "additionalProperties": false }
+    ] })
+}
+
+/// A routine's standing approvals (docs/code/bots.md §5.12).
+fn routine_standing() -> Value {
+    json!({ "type": "array", "maxItems": 5, "description": "Its maker's yes in advance: a service's deploy to an environment that isn't production or protected; replaces the list", "items": {
+        "type": "object", "properties": { "action": { "type": "string", "enum": ["deploy"] }, "service": { "type": "string" }, "environment": { "type": "string" } },
+        "required": ["action", "service", "environment"], "additionalProperties": false
+    } })
 }
 
 fn tool(name: &str, title: &str, description: &str, props: Value, required: &[&str], read_only: bool) -> Value {
@@ -912,7 +930,7 @@ fn every_tool() -> Vec<Value> {
             "list_changes",
             "List pull requests (changes)",
             "A repository's pull requests (changes), newest first, 200 at most: page on with `before` (the last one's number).",
-            json!({ "repo": repo, "state": s("One state or several, comma-separated: open, queued, landed, conflict, closed (open,queued,conflict: in flight)"), "before": int("Only changes numbered below this: the next page"), "q": s("Only changes whose title holds this, any case"), "author": s("Only changes by this author (@me: you), any case"), "label": s("Only changes with this label, any case"), "review_requested": s("Only changes waiting on this person's review (@me: yours)"), "draft": json!({ "type": "boolean", "description": "true: only drafts; false: no drafts" }), "assignee": s("Only changes assigned to this person (@me: you; none: to nobody)"), "milestone": s("Only changes in this milestone (its number; none: in none; *: in any)") }),
+            json!({ "repo": repo, "state": s("One state or several, comma-separated: open, queued, landed, conflict, closed (open,queued,conflict: in flight)"), "before": int("Only changes numbered below this: the next page"), "q": s("Only changes whose title holds this, any case"), "author": s("Only changes by this author (@me: you), any case"), "label": s("Only changes with this label, any case"), "review_requested": s("Only changes waiting on this person's review (@me: yours)"), "draft": json!({ "type": "boolean", "description": "true: only drafts; false: no drafts" }), "assignee": s("Only changes assigned to this person (@me: you; none: to nobody)"), "milestone": s("Only changes in this milestone (its number; none: in none; *: in any)"), "sort": s("created (the default), updated or comments"), "direction": s("desc (the default) or asc"), "page": int("A sorted list's page, from 1 (before pages only the default order)") }),
             &["repo"],
             true,
         ),
@@ -931,7 +949,7 @@ fn every_tool() -> Vec<Value> {
             "list_work",
             "List issues (work items)",
             "A repository's issues (work items), 500 at most (finished ones newest first): page on with `before` (the last one's number).",
-            json!({ "repo": repo, "state": s("One state or several, comma-separated: open, claimed, review, done, closed (done,closed: finished, newest first)"), "label": s("Only items with this label, any case"), "before": int("Only items numbered below this: the next page"), "q": s("Only items whose title holds this, any case"), "author": s("Only items this person opened (@me: you)"), "assignee": s("Only items assigned to this person (@me: you; none: to nobody)"), "milestone": s("Only items in this milestone (its number; none: in none; *: in any)") }),
+            json!({ "repo": repo, "state": s("One state or several, comma-separated: open, claimed, review, done, closed (done,closed: finished, newest first)"), "label": s("Only items with this label, any case"), "before": int("Only items numbered below this: the next page"), "q": s("Only items whose title holds this, any case"), "author": s("Only items this person opened (@me: you)"), "assignee": s("Only items assigned to this person (@me: you; none: to nobody)"), "milestone": s("Only items in this milestone (its number; none: in none; *: in any)"), "sort": s("created, updated or comments (none: the board's order, finished ones newest first)"), "direction": s("desc (the default) or asc"), "page": int("A sorted list's page, from 1") }),
             &["repo"],
             true,
         ),
@@ -1276,11 +1294,12 @@ fn every_tool() -> Vec<Value> {
         tool(
             "make_routine",
             "Make a routine",
-            "Have a bot ask itself something on a schedule, unattended, within its maker's rights. Its admins make one; a bot's turn makes one for the person waiting on it when they manage the owner's bots (at most 5 of theirs on one bot, 20 in all; never more often than every 15 minutes). cron repeats (with timezone); at (Unix seconds) runs once then turns itself off. only_if skips a firing without asking the model: default_branch_moved (since its last run) or open_changes (in the bot's repo).",
+            "Have a bot ask itself something on a schedule, unattended, within its maker's rights. Its admins make one; a bot's turn makes one for the person waiting on it when they manage the owner's bots (at most 5 of theirs on one bot, 20 in all; never more often than every 15 minutes). cron repeats (with timezone); at (Unix seconds) runs once then turns itself off. only_if skips a firing without asking the model: default_branch_moved (since its last run), open_changes (in its repo), or {kind: service_failing, service, environment} (that roll apps environment has a crash loop or a failed deploy, read as its maker). repo pins the repo its turns check out. standing is its maker's yes given in advance, only to a service's deploy to an environment that isn't production or protected (each a receipt they can undo; never added after reading outside text).",
             json!({
                 "owner": s("Owner of the bot"), "bot": s("The bot's handle"), "message": s("What it asks (markdown)"),
                 "cron": s("When it repeats (five fields)"), "timezone": s("IANA timezone for cron (default UTC)"), "at": json!({ "type": "integer", "description": "Once, at this time (Unix seconds)" }),
-                "only_if": json!({ "type": ["string", "null"], "enum": ["default_branch_moved", "open_changes", null] }),
+                "only_if": routine_only_if(), "repo": s("The repo its turns check out (owner/name); the bot must reach it for the routine's maker. null clears it"),
+                "standing": routine_standing(),
             }),
             &["owner", "bot", "message"],
             false,
@@ -1288,11 +1307,12 @@ fn every_tool() -> Vec<Value> {
         tool(
             "change_routine",
             "Change a routine",
-            "Change a bot's routine (message, cron, timezone, at, only_if, enabled). A bot's turn changes only its person's own routines; a receipt they can undo.",
+            "Change a bot's routine (message, cron, timezone, at, only_if, repo, standing, enabled; standing replaces the list). A bot's turn changes only its person's own routines; a receipt they can undo.",
             json!({
                 "owner": s("Owner of the bot"), "bot": s("The bot's handle"), "id": s("The routine's id"), "message": s("What it asks"),
                 "cron": s("When it repeats"), "timezone": s("IANA timezone"), "at": json!({ "type": "integer", "description": "Once, at this time (Unix seconds)" }),
-                "only_if": json!({ "type": ["string", "null"], "enum": ["default_branch_moved", "open_changes", null] }), "enabled": json!({ "type": "boolean" }),
+                "only_if": routine_only_if(), "repo": s("The repo its turns check out (owner/name); the bot must reach it for the routine's maker. null clears it"),
+                "standing": routine_standing(), "enabled": json!({ "type": "boolean" }),
             }),
             &["owner", "bot", "id"],
             false,
@@ -1578,7 +1598,7 @@ fn every_tool() -> Vec<Value> {
                 "owner": owner.clone(), "machine": machine.clone(), "project": s("Project (prj_…)"), "provider": s("codex, claude or acp:<name>"),
                 "model": s("Model"), "effort": s("Reasoning effort"), "prompt": s("First message"), "title": s("Title"),
                 "worktree": boolean("Run in its own git worktree on a new branch"),
-                "runtime_mode": json!({ "type": "string", "enum": ["full_access", "auto_edit", "ask"], "description": "Defaults to auto_edit for agent tokens (ask is also allowed), full_access for people" }),
+                "runtime_mode": json!({ "type": "string", "enum": ["full_access", "auto_edit", "ask"], "description": "Defaults to auto_edit for agent tokens (ask is also allowed; a bot's turn on its own sandbox defaults to and may use full_access), full_access for people" }),
                 "interaction_mode": json!({ "type": "string", "enum": ["default", "plan"] }),
                 "id": command_id.clone()
             }),
@@ -2048,18 +2068,17 @@ fn body_of(args: &Value, drop: &[&str]) -> Value {
 
 async fn call_tool(m: &Mcp, headers: &HeaderMap, name: &str, args: &Value, conn: &crate::mcp_policy::Conn) -> Value {
     let result = answer(m, headers, name, args, conn).await;
-    audit_call(&m.code, headers, &conn.caller, name, &result);
+    audit_call(&m.code, conn, name, &result);
     result
 }
 
 /// One row of the caller's owner's audit log per tool call (`bot_audit`, `mcp.call`; docs/code/mcp.md,
 /// "Audit"), as roll's own /v1/mcp's gate writes one per request: the tool, the token, the outcome,
 /// and a refusal's code and why. Never the arguments or the answer. The operator and no token have
-/// no owner to log it for.
-fn audit_call(code: &Code, headers: &HeaderMap, caller: &crate::Result<Caller>, name: &str, result: &Value) {
-    let Some(bearer) = bearer(headers) else { return };
-    let Ok(caller) = caller else { return };
-    let (owner, bot, token) = match &caller {
+/// no owner to log it for. The row goes to this node's writer ([`AuditRow`]), off the call's path.
+fn audit_call(code: &Code, conn: &crate::mcp_policy::Conn, name: &str, result: &Value) {
+    let Ok(caller) = conn.caller.as_ref() else { return };
+    let (owner, bot, token) = match caller {
         Caller::Owner { id, token, .. } => (id.clone(), caller.bot().map(|b| b.bot.id.clone()), token.clone()),
         Caller::App { owner_id, name: app, .. } => (owner_id.clone(), None, format!("app:{app}")),
         _ => return,
@@ -2082,8 +2101,7 @@ fn audit_call(code: &Code, headers: &HeaderMap, caller: &crate::Result<Caller>, 
     };
     let mut detail = json!({ "tool": name, "token": token, "outcome": outcome });
     // The token's id (`tok_…`), as the dashboard's tokens list shows it; the name alone for an app.
-    let id: Option<String> = code.db.sql().query_row("SELECT id FROM owner_tokens WHERE hash = ?", [crate::hash_token(&bearer)], |r| r.get(0)).optional().ok().flatten().flatten();
-    if let Some(id) = id {
+    if let Some(id) = &conn.token_id {
         detail["token_id"] = json!(id);
     }
     if let Some(c) = s["code"].as_str().or(s["refused"].as_str()) {
@@ -2095,8 +2113,58 @@ fn audit_call(code: &Code, headers: &HeaderMap, caller: &crate::Result<Caller>, 
     if let Some(status) = s["http_status"].as_u64() {
         detail["status"] = json!(status);
     }
-    if let Err(e) = code.db.sql().write(|c| crate::bots::audit(c, &owner, bot.as_deref(), &actor, "mcp.call", &detail)) {
-        tracing::warn!(tool = %name, error = %e, "an MCP call's audit row wasn't written");
+    let row = AuditRow { owner, bot, actor, detail: detail.to_string(), at: crate::db::now() };
+    if let Some(row) = code.mcp_audit.queue(row)
+        && !write_audit(code.db.sql(), std::slice::from_ref(&row))
+    {
+        // The queue is full and the database refused the row too: wait for room (never dropped).
+        if code.mcp_audit.send(row).is_err() {
+            tracing::error!(tool = %name, "an MCP call's audit row wasn't written: the writer is gone");
+        }
+    }
+}
+
+/// Audit rows queued at most, and written per transaction at most.
+const AUDIT_QUEUE: usize = 4_096;
+const AUDIT_BATCH: usize = 512;
+
+/// One tool call's `mcp.call` row of `bot_audit`, waiting for this node's writer (a write per call
+/// held every call, reads included, on the database's writer).
+pub(crate) struct AuditRow {
+    owner: String,
+    bot: Option<String>,
+    actor: String,
+    detail: String,
+    /// When the call was made, not when the row is written.
+    at: i64,
+}
+
+/// This node's writer of tool calls' audit rows (code_sql::batch): what's queued goes in one
+/// transaction. [`Code::flush_mcp_audit`] at shutdown, and before the audit log is read.
+pub(crate) fn audit_writer(db: code_sql::Db) -> std::io::Result<code_sql::batch::Batcher<AuditRow>> {
+    code_sql::batch::Batcher::spawn("roll-code-mcp-audit", AUDIT_QUEUE, AUDIT_BATCH, move |rows| if write_audit(&db, rows) { Vec::new() } else { (0..rows.len()).collect() })
+}
+
+/// Write `rows` in one transaction: all or none (nothing in a row is the database's to refuse on
+/// its own, so a refusal is the database's state, and every row waits).
+fn write_audit(db: &code_sql::Db, rows: &[AuditRow]) -> bool {
+    let written = db.write(|c| {
+        c.execute_many(
+            "INSERT INTO bot_audit (owner_id, bot_id, actor, action, detail, at) VALUES (?, ?, ?, 'mcp.call', ?, ?)",
+            rows.iter().map(|r| [&r.owner as &dyn code_sql::ToValue, &r.bot, &r.actor, &r.detail, &r.at]),
+        )
+    });
+    if let Err(e) = &written {
+        tracing::warn!(rows = rows.len(), error = %e, "writing MCP calls' audit rows");
+    }
+    written.is_ok()
+}
+
+impl Code {
+    /// Wait (at most `max`) for the MCP calls' audit rows queued on this node so far to be
+    /// written: at shutdown (a rolling restart keeps them), and before the audit log is read.
+    pub fn flush_mcp_audit(&self, max: std::time::Duration) -> bool {
+        self.mcp_audit.flush(max)
     }
 }
 
@@ -2396,6 +2464,9 @@ async fn run(c: &Call<'_>, name: &str, args: &Value) -> std::result::Result<Outc
                 ("draft", opt(args, "draft")),
                 ("assignee", opt(args, "assignee")),
                 ("milestone", opt(args, "milestone")),
+                ("sort", opt(args, "sort")),
+                ("direction", opt(args, "direction")),
+                ("page", opt(args, "page")),
             ]))).await)
         }
         "claim_work" => {
@@ -2424,6 +2495,9 @@ async fn run(c: &Call<'_>, name: &str, args: &Value) -> std::result::Result<Outc
                 ("author", opt(args, "author")),
                 ("assignee", opt(args, "assignee")),
                 ("milestone", opt(args, "milestone")),
+                ("sort", opt(args, "sort")),
+                ("direction", opt(args, "direction")),
+                ("page", opt(args, "page")),
             ]))).await)
         }
         "create_work" => {

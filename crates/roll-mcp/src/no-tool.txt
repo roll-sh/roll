@@ -188,6 +188,8 @@ POST /v1/secrets/projects/{project}/cas/{id}/acme/devices/remove               a
 POST /v1/secrets/projects/{project}/cas/{id}/est/bindings                      an outside integration's setup: an admin's, with its credentials
 DELETE /v1/secrets/projects/{project}/cas/{id}/est/bindings/{binding}          an outside integration's setup: an admin's, with its credentials
 PATCH /v1/secrets/projects/{project}/cas/{id}/est/bindings/{binding}           an outside integration's setup: an admin's, with its credentials
+POST /v1/secrets/projects/{project}/cas/{id}/est/proxies                       an outside integration's setup: an admin's, with its credentials
+DELETE /v1/secrets/projects/{project}/cas/{id}/est/proxies/{proxy}             an outside integration's setup: an admin's, with its credentials
 PUT /v1/secrets/projects/{project}/cas/{id}/chain                              a person's call: installing a CA chain
 POST /v1/secrets/projects/{project}/cas/{id}/renew                             a person's call: renewing a root CA (clients that trust it move to the new one)
 POST /v1/secrets/projects/{project}/cas/{id}/revoke                            answers no credential: revokes a certificate of an outside integration's CA
@@ -216,6 +218,7 @@ POST /v1/secrets/projects/{project}/environments/{env}/reveal-requests          
 GET /v1/secrets/projects/{project}/environments/{env}/reveal-requests/{id}      a person's call (a reveal request is its person's and its approvers')
 POST /v1/secrets/projects/{project}/environments/{env}/reveal-requests/{id}/approve a person's call (approving, accepting, cutting off): only their signed-in session, every token gets needs_session
 POST /v1/secrets/projects/{project}/environments/{env}/reveal-requests/{id}/deny a person's call (approving, accepting, cutting off): only their signed-in session, every token gets needs_session
+POST /v1/secrets/projects/{project}/environments/{env}/reveal-requests/{id}/withdraw a person's call (approving, accepting, cutting off): only their signed-in session, every token gets needs_session
 DELETE /v1/secrets/projects/{project}/environments/{env}/secrets/{name}/hosts  a person's call: the hosts a key's value may go to through a placeholder (#520)
 PUT /v1/secrets/projects/{project}/environments/{env}/secrets/{name}/hosts     a person's call: the hosts a key's value may go to through a placeholder (#520)
 POST /v1/secrets/projects/{project}/environments/{env}/secrets/{name}/purge    a person's call (a secret's history gone for good)

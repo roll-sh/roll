@@ -230,6 +230,10 @@ pub(crate) struct BotChild {
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub(crate) struct BotPrivate {
     pub mcp: BotMcp,
+    /// The turn's other MCP servers (`bot.start`'s `more_mcp`: roll's platform MCP with the turn's
+    /// grant, docs/code/bots.md §5.14), each with its own credential, kept here as `mcp` is.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub more_mcp: Vec<BotMcp>,
     pub isolated: bool,
     /// The org's pool for this turn (§6.3): its client key stays sealed to this daemon here and
     /// is opened only as the provider's session starts. `Debug` never prints the box.
@@ -360,6 +364,7 @@ impl Host {
                 settings: None,
                 seal_key: None,
                 pool: None,
+                features: agent_proto::feature::all(),
             }),
             probes,
             publishing: AsyncMutex::new(()),
@@ -699,7 +704,7 @@ impl Host {
                 };
                 self.thread_create(spec, prompt, attachments, grant).await
             }
-            Command::BotStart { project, provider, model, effort, title, prompt, thread, branch, mcp, isolated, pool, gateway, lead, agents, private_to } => {
+            Command::BotStart { project, provider, model, effort, title, prompt, thread, branch, mcp, more_mcp, isolated, pool, gateway, lead, agents, private_to, runtime_mode } => {
                 let spec = threads::NewThread {
                     // A turn with no checkout (`lead`) runs in a directory of its own (`bot_start`); a worker's needs its repo's.
                     project: project.unwrap_or_else(|| ProjectId(String::new())),
@@ -707,13 +712,14 @@ impl Host {
                     model,
                     effort,
                     options: ModelOptions::new(),
-                    runtime_mode: RuntimeMode::AutoEdit,
+                    // The relay's to decide (`full_access` on the bot's own sandbox); its agents inherit it.
+                    runtime_mode: runtime_mode.unwrap_or(RuntimeMode::AutoEdit),
                     interaction_mode: InteractionMode::Default,
                     worktree: true,
                     title: Some(title),
                     orchestrator: false,
                 };
-                self.bot_start(spec, prompt, thread, branch, BotPrivate { mcp, isolated, pool, gateway: gateway.map(|g| *g), agents }, lead, private_to, grant).await
+                self.bot_start(spec, prompt, thread, branch, BotPrivate { mcp, more_mcp, isolated, pool, gateway: gateway.map(|g| *g), agents }, lead, private_to, grant).await
             }
             Command::ThreadConfigure { thread, title, provider, model, effort, options, runtime_mode, interaction_mode } => {
                 self.thread_configure(&thread, title, provider, model, effort, options, runtime_mode, interaction_mode).await

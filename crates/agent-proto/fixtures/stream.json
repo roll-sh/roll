@@ -606,7 +606,11 @@
           ]
         },
         "seal_key": "hSDwCYkwp1R0i33ctD73Wg2_Og0mOBr066SpjqqbTmo",
-        "pool": "v8.1.4"
+        "pool": "v8.1.4",
+        "features": [
+          "bot.more_mcp",
+          "bot.runtime_mode"
+        ]
       },
       "sandbox": {
         "size": "2cpu-4gb",
@@ -704,6 +708,11 @@
         "id": "arn_0a0b0c0d0e0f1011",
         "status": "succeeded",
         "at": 1762000000000
+      },
+      "flow_marks": {
+        "untrusted": "list_comments, text by someone outside",
+        "private": "get_work",
+        "why": "made or changed by a token that had read outside text (list_comments, text by someone outside) and private data (get_work): each run starts with that, until a person saves it in their signed-in session"
       }
     }
   },
@@ -900,6 +909,15 @@
         "id": "bss_1",
         "kind": "chat"
       }
+    }
+  },
+  {
+    "type": "bot_routine",
+    "routine": {
+      "bot": "bot_1",
+      "id": "bsc_1",
+      "note": "Skipped: web's staging is healthy.",
+      "updated_at": 1700000000
     }
   },
   {

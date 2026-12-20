@@ -32,6 +32,7 @@ mod nosql;
 mod intercept;
 mod previews;
 mod packages;
+mod platform;
 mod products;
 mod queues;
 mod storage;
@@ -203,6 +204,11 @@ struct Args {
     /// people in its data. A port that's taken leaves it off, and previews' mail fails.
     #[arg(long, env = "ROLL_PREVIEWS_SMTP", default_value = "0.0.0.0:2525")]
     previews_smtp: std::net::SocketAddr,
+    /// roll previews' egress proxy on the fleet (docs/previews.md, "Roll-only egress on the
+    /// fleet"): a closed preview's Fargate task reaches the outside only through it, and only the
+    /// hosts its project lists. Unset: off (on Docker each closed preview has a proxy of its own).
+    #[arg(long, env = "ROLL_PREVIEWS_EGRESS")]
+    previews_egress: Option<std::net::SocketAddr>,
     /// How often (seconds) previews are compared with main's preview (routes from their traces,
     /// errors from their output); unset, every minute for routes and five for errors. Tests set
     /// it low.
@@ -758,6 +764,10 @@ async fn run_with(mut args: Args) -> anyhow::Result<()> {
             let p = previews::start(&args, &home, c, workspace.clone(), cluster.clone(), on_products, apps.as_ref().map(|a| a.apps.clone()))?;
             router = router.merge(roll_previews::api::router(p.engine.clone()));
             previews_engine = Some(p.engine.clone());
+            // roll apps branches an environment's own data as the project's previews say.
+            if let Some(a) = &apps {
+                let _ = a.previews.set(p.engine.clone());
+            }
             check_keys.set(p.engine.store.clone());
             if let Some(internal) = p.internal {
                 router = router.merge(internal);
@@ -989,6 +999,8 @@ async fn run_with(mut args: Args) -> anyhow::Result<()> {
     accounts.set_directory(std::sync::Arc::new(workspace::Directory(workspace.clone())));
     // roll apps binds a reference kept before makers were as the person who set it.
     apps_secrets.set_people(accounts.clone(), access.clone());
+    // roll code bots' turns act as their people (crate::platform).
+    let platform_accounts = accounts.clone();
     let people = secrets::People { accounts, code: code.as_ref().map(|c| c.code.clone()), search: search.as_ref().map(|s| s.control.clone()), workspace: std::sync::Arc::downgrade(&workspace) };
     workspace.set_owners(std::sync::Arc::new(people.clone()));
     // Orgs (docs/orgs.md): each has a roll code owner of its name, and roll code reads what a
@@ -1355,6 +1367,7 @@ async fn run_with(mut args: Args) -> anyhow::Result<()> {
             tokio::runtime::Handle::current().block_on(g.person_offboarded(user))
         }));
     }
+    let platform_products = mcp_products.clone();
     let mcp_config = roll_mcp::Config { api_url: access::api_url(&args), web_url: args.web_url.clone(), locked: auth.enforcing(), products: mcp_products, access: Some(access.clone()), inspector: access::mcp_inspector(), gateway };
     let gated = auth.layer(router.clone());
     // roll secrets' links act through the gate as whoever asked (a Postgres link's rotation
@@ -1367,6 +1380,9 @@ async fn run_with(mut args: Args) -> anyhow::Result<()> {
         c.code.set_grant_reach(std::sync::Arc::new(access::CodeReach(access.clone())));
         // Its own MCP server's flow guard decides by roll-access's policy and catalogue.
         c.code.set_flow_policy(std::sync::Arc::new(access::CodeFlow(access.clone())));
+        // Bots' turns reach roll's platform with a grant of their own (docs/code/bots.md §5.14).
+        c.code.set_platform(std::sync::Arc::new(platform::BotPlatform { access: access.clone(), accounts: platform_accounts.clone(), workspace: workspace.clone(), products: platform_products, apps: apps.as_ref().map(|a| a.apps.clone()) }));
+        access.set_grant_events(std::sync::Arc::new(platform::BotGrantEvents(std::sync::Arc::downgrade(&c.code))));
         // Automations (bots' turns among them) start only now: a held turn read before the orgs
         // were plugged in saw its asker reach nothing and was refused.
         c.code.release_automations();
@@ -1663,6 +1679,12 @@ async fn run_with(mut args: Args) -> anyhow::Result<()> {
     let a = access.clone();
     if !tokio::task::spawn_blocking(move || a.store.flush_audit(std::time::Duration::from_secs(5))).await.unwrap_or(false) {
         tracing::warn!("some audit rows weren't written before shutdown");
+    }
+    if let Some(c) = &code {
+        let c = c.code.clone();
+        if !tokio::task::spawn_blocking(move || c.flush_mcp_audit(std::time::Duration::from_secs(5))).await.unwrap_or(false) {
+            tracing::warn!("some roll code MCP calls' audit rows weren't written before shutdown");
+        }
     }
     info!("shut down");
     Ok(())

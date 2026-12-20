@@ -1,6 +1,15 @@
 //! Bringing one preview to its desired state, and deleting one.
 
 use super::*;
+use crate::ports::Branched;
+
+/// What [`Engine::mask_branch`] masked: how many columns, and those masked by default (column,
+/// why).
+#[derive(Default)]
+pub(super) struct Masked {
+    pub(super) columns: usize,
+    pub(super) by_default: Vec<(String, String)>,
+}
 
 /// A service kept on its earlier build at a head (`roll.toml` `watch`): the head, and the
 /// revision it runs.
@@ -118,7 +127,8 @@ impl Engine {
         for (key, columns) in &new.masking {
             let Some((kind, parent)) = key.strip_prefix("nosql:").map(|p| (Kind::Nosql, p)).or_else(|| key.strip_prefix("search:").map(|p| (Kind::Search, p))) else { continue };
             let added: std::collections::BTreeMap<String, String> =
-                columns.iter().filter(|(c, f)| old.masking.get(key).and_then(|o| o.get(*c)) != Some(f)).map(|(c, f)| (c.clone(), f.clone())).collect();
+                // `keep` isn't a mask: nothing for the product to refuse.
+                columns.iter().filter(|(c, f)| f.trim() != crate::mask::KEEP && old.masking.get(key).and_then(|o| o.get(*c)) != Some(f)).map(|(c, f)| (c.clone(), f.clone())).collect();
             if added.is_empty() {
                 continue;
             }
@@ -300,10 +310,25 @@ impl Engine {
 
     /// No browser runs beside a preview where `r`'s project's code runs (`can`): nothing is
     /// taken at its head, and its activity says what that leaves out, once.
-    fn say_no_browser(&self, r: &Row, can: &crate::ports::Can) {
-        let required = self.store.settings(&r.project_id).is_ok_and(|s| s.visual_review == crate::settings::VisualReviewRule::Required);
-        let held = if required { "; visual_review: \"required\" holds no change here" } else { "" };
-        let said = format!("no screenshots: this server's runtime ({}) runs no browser beside a preview, so its pages aren't compared with main's, its flows aren't replayed and its notes get no crop{held}", can.runtime);
+    /// `closed`: a browser runs here, as a task of its own with the internet, which never loads
+    /// the pages of code held to roll's products.
+    /// A fork's preview there under `egress_forks: "roll"`, when the project's own previews are
+    /// compared: a required review still holds its change (the project's rule, never its
+    /// author's runtime, lets go of one).
+    fn say_no_browser(&self, r: &Row, can: &crate::ports::Can, closed: bool) {
+        let s = self.store.settings(&r.project_id).ok();
+        let required = s.as_ref().is_some_and(|s| s.visual_review == crate::settings::VisualReviewRule::Required);
+        let holds = s.as_ref().is_some_and(|s| s.browser_for(can, true));
+        let held = match (required, holds) {
+            (false, _) => "",
+            (true, false) => "; visual_review: \"required\" holds no change here",
+            (true, true) => "; visual_review: \"required\" still holds this change, as the project's own previews are compared: with egress_forks \"open\" its pages are taken, or an admin's bypass lands it",
+        };
+        let why = match closed {
+            true => format!("its code is held to roll's products, and this server's runtime ({}) runs its browser as a task of its own, with the internet", can.runtime),
+            false => format!("this server's runtime ({}) runs no browser beside a preview", can.runtime),
+        };
+        let said = format!("no screenshots: {why}, so its pages aren't compared with main's, its flows aren't replayed and its notes get no crop{held}");
         if self.store.set_runtime_fact(&r.id, NO_BROWSER, Some(&said)).unwrap_or(false) {
             let _ = self.store.log(&r.id, &said);
         }
@@ -369,12 +394,7 @@ impl Engine {
                 let from_base = based.is_some();
                 let made = match past.or(based) {
                     Some(m) => m,
-                    // Its structure, then the rows its rules choose (masked below, as a full copy is).
-                    None if res.mode == Mode::Subset => {
-                        let rules = s.subset.get(&key).cloned().unwrap_or_default();
-                        b.subset(&res.parent, name, &rules, s.relations_of(&key)).await.map_err(|e| anyhow::anyhow!("making {key}'s subset: {e:#}"))?
-                    }
-                    None => b.branch(&res.parent, name, res.mode).await.map_err(|e| anyhow::anyhow!("branching {key}: {e:#}"))?,
+                    None => self.make_branch(&b, s, &key, &res.parent, name, res.mode).await?,
                 };
                 // Recorded at once (a crash mustn't lose it), Ready only once it's masked.
                 self.store.set_resource(&r.id, res.kind, &res.parent, |x| {
@@ -388,13 +408,13 @@ impl Engine {
                 self.store.set_seed_needed(&r.id, true)?;
                 if from_base {
                     // Its base was masked by these rules (a seeded one made on its masked base, or
-                    // on a parent with none): nothing to rewrite here.
+                    // on a parent that isn't masked): nothing to rewrite here.
                     self.store.set_mask_digest(&r.id, res.kind, &res.parent, &rules_digest(s, &key))?;
                 } else {
-                    self.mask(&r.id, &b, &key, &made.r#ref, s).await?;
-                }
-                if res.mode == Mode::Subset && !from_base {
-                    b.settle(&res.parent, &made.r#ref).await.map_err(|e| anyhow::anyhow!("settling {key}'s subset: {e:#}"))?;
+                    // Masked, then settled (a subset), as every other branch of the project's is
+                    // ([`Self::masked_branch`]); the preview's own bookkeeping after.
+                    let masked = self.finish_branch(&b, &r.project_id, &key, &res.parent, &made, res.mode, s).await?;
+                    self.said_masked(&r.id, &key, s, masked)?;
                 }
                 self.keep_base(&r.id, &b, &res, &made.r#ref, s).await?;
                 self.store.set_resource(&r.id, res.kind, &res.parent, |x| x.state = ResourceState::Ready)?;
@@ -525,6 +545,13 @@ impl Engine {
             if let Some(why) = s.unkept_at_start(r.trusted, &can) {
                 return self.refuse_unkept(r, &why).await;
             }
+            if !can.closed_products {
+                let project = self.workspace.get(roll_workspace::Scope::All, &r.project_id)?;
+                let kinds: Vec<Kind> = data_wanted(&project, &s, r.trusted).into_iter().map(|(k, _, _)| k).collect();
+                if let Some(why) = s.unkept_products(r.trusted, &can, &kinds) {
+                    return self.refuse_unkept(r, &why).await;
+                }
+            }
         }
         if self.store.runtime_fact::<String>(&r.id, UNKEPT)?.is_some() {
             self.store.set_runtime_fact::<String>(&r.id, UNKEPT, None)?;
@@ -592,7 +619,7 @@ impl Engine {
         // seeded base rather than being seeded again (`seeds.rs`).
         let seeded_base = s.seed.as_ref().is_some_and(|x| x.base);
         for res in self.store.resources(&r.id)? {
-            let masked = mask_digest(&s, &res) != mask_digest(&Settings::default(), &res);
+            let masked = s.masks(res.kind, &res.parent, res.mode);
             let rules_moved = res.r#ref.is_some() && res.state == ResourceState::Ready && self.store.mask_digest(&r.id, res.kind, &res.parent)?.unwrap_or_default() != mask_digest(&s, &res);
             if rules_moved {
                 // Restore points masked by the old rules go: never put back less masked than the
@@ -1490,8 +1517,10 @@ impl Engine {
                 return false;
             }
         };
-        if !can.browser {
-            self.say_no_browser(r, &can);
+        // A browser task of its own never loads the pages of code held to roll's products.
+        let held = can.browser && self.store.settings(&r.project_id).is_ok_and(|s| !s.browser_for(&can, r.trusted));
+        if !can.browser || held {
+            self.say_no_browser(r, &can, held);
             let _ = self.store.set_screenshot_tried(&r.id, r.build());
             return false;
         }
@@ -2155,11 +2184,17 @@ impl Engine {
             self.add_masks(&r.id, vec![key.clone()]);
             set(&mut vars, "ROLL_PREVIEW_KEY", key);
         }
+        // The project's stable OAuth callback, as the runtime's web services get it
+        // (`engine/env.rs`): a trusted preview's only, over any of that name the rules chose.
+        vars.retain(|(k, _)| k != "ROLL_OAUTH_REDIRECT_URI");
+        if r.trusted {
+            set(&mut vars, "ROLL_OAUTH_REDIRECT_URI", self.oauth_redirect_uri(&r.project_id));
+        }
         Ok(vars)
     }
 
     /// The release once more, on fresh branches of the preview's Postgres parents as they are now
-    /// (masked by the project's rules before anything connects), in place of its own branches'
+    /// (masked by the project's rules and by default before anything connects), in place of its own branches'
     /// variables; the branches go after, whatever happened. Its outcome is recorded (a failed
     /// release is said, never the converge's failure).
     async fn rehearse_release(&self, r: &Row, s: &Settings, vars: &[(String, String)], release: &crate::settings::Seed, asked: crate::Rehearsal) -> anyhow::Result<()> {
@@ -2177,12 +2212,7 @@ impl Engine {
                 let fresh = b.branch(&res.parent, &name, Mode::Branch).await?;
                 made.push((b.clone(), res.parent.clone(), fresh.r#ref.clone()));
                 let key = format!("{}:{}", res.kind.as_str(), res.parent);
-                if let Some(rules) = s.masking.get(&key).filter(|c| !c.is_empty()) {
-                    let (cols, _) = self.effective_masks(&b, res.kind, &res.parent, (&fresh.r#ref, fresh.kept.as_deref()), rules).await?;
-                    if !cols.is_empty() {
-                        b.mask(&res.parent, &fresh.r#ref, fresh.kept.as_deref(), &cols, s.relations_of(&key), &self.store.mask_salt(&r.project_id)?).await?;
-                    }
-                }
+                self.mask_branch(&b, &r.project_id, &key, &res.parent, &fresh, Mode::Branch, s).await?;
                 // Its variables in place of the preview's branch's: the same names, wherever their
                 // values went (a suffixed name too), by value (a branch's URL holds its own role's
                 // password, so it's that branch's alone), and the ones roll makes from them
@@ -2377,10 +2407,11 @@ impl Engine {
     /// [`Self::branch_from_mask_base`]). `None` when the resource isn't masked, the product
     /// can't, bases are off, another converge is still making it, or it couldn't be made.
     pub(super) async fn mask_base(&self, r: &Row, s: &Settings, key: &str, res: &ResourceRow, b: &Arc<dyn Brancher>) -> anyhow::Result<Option<String>> {
-        let Some(rules) = s.masking.get(key).filter(|c| !c.is_empty()) else { return Ok(None) };
-        if !b.branches_from_base() || res.mode != Mode::Branch || self.cfg.mask_base_for.is_zero() {
+        if !s.masks(res.kind, &res.parent, res.mode) || !b.branches_from_base() || res.mode != Mode::Branch || self.cfg.mask_base_for.is_zero() {
             return Ok(None);
         }
+        // No rules is masked too (what's masked by default): its base is keyed by the project.
+        let rules = &s.masking.get(key).cloned().unwrap_or_default();
         let digest = super::mask_base_digest(&r.project_id, rules, s.relations_of(key));
         let fresh_since = self.store.now_ms()? - self.cfg.mask_base_for.as_millis() as i64;
         // Another converge making it: waited for (as long as masking a copy would take), then
@@ -2409,9 +2440,8 @@ impl Engine {
                 // columns can't be read isn't made.
                 let made = async {
                     let made = b.make_base(&res.parent, &base).await?;
-                    let (cols, by_default) = self.effective_masks(b, res.kind, &res.parent, (&made.r#ref, made.kept.as_deref()), rules).await?;
-                    b.mask(&res.parent, &made.r#ref, made.kept.as_deref(), &cols, s.relations_of(key), &self.store.mask_salt(&r.project_id)?).await?;
-                    anyhow::Ok((made, cols.len(), by_default))
+                    let masked = self.mask_branch(b, &r.project_id, key, &res.parent, &made, res.mode, s).await?.unwrap_or_default();
+                    anyhow::Ok((made, masked.columns, masked.by_default))
                 }
                 .await;
                 match made {
@@ -2448,21 +2478,125 @@ impl Engine {
         }
     }
 
+    /// Branch `parent` (`key` is `kind:parent`) as `name` in `mode`: a [`Mode::Subset`] holds
+    /// its structure and the rows `s`'s subset rules choose, every other mode is the product's
+    /// own branch. Not masked yet: [`Self::finish_branch`] is.
+    async fn make_branch(&self, b: &Arc<dyn Brancher>, s: &Settings, key: &str, parent: &str, name: &str, mode: Mode) -> anyhow::Result<Branched> {
+        if mode == Mode::Subset {
+            let rules = s.subset.get(key).cloned().unwrap_or_default();
+            return b.subset(parent, name, &rules, s.relations_of(key)).await.map_err(|e| anyhow::anyhow!("making {key}'s subset: {e:#}"));
+        }
+        b.branch(parent, name, mode).await.map_err(|e| anyhow::anyhow!("branching {key}: {e:#}"))
+    }
+
+    /// A branch just made by [`Self::make_branch`] brought to what nothing but masked data is:
+    /// masked by `project`'s rules ([`Self::mask_branch`]), then, a subset, settled (what the
+    /// product derives from rows made from the masked rows only). What was masked (`None`: the
+    /// rules mask nothing there), for its caller's bookkeeping.
+    #[allow(clippy::too_many_arguments)]
+    async fn finish_branch(&self, b: &Arc<dyn Brancher>, project: &str, key: &str, parent: &str, made: &Branched, mode: Mode, s: &Settings) -> anyhow::Result<Option<Masked>> {
+        let masked = self.mask_branch(b, project, key, parent, made, mode, s).await?;
+        if mode == Mode::Subset {
+            b.settle(parent, &made.r#ref).await.map_err(|e| anyhow::anyhow!("settling {key}'s subset: {e:#}"))?;
+        }
+        Ok(masked)
+    }
+
+    /// Mask `branch` of `key` (`kind:parent`, made in `mode`) by `project`'s rules `s`: what
+    /// [`Self::effective_masks`] says (the rules but `keep`, and what's masked by default; failing
+    /// closed when the branch's columns can't be read), under the project's salt. `None` where
+    /// the branch isn't masked ([`Settings::masks`]: a product that can't, or structure only with
+    /// no rules); a branch with rows is masked by default with no rules at all.
+    #[allow(clippy::too_many_arguments)]
+    async fn mask_branch(&self, b: &Arc<dyn Brancher>, project: &str, key: &str, parent: &str, branch: &Branched, mode: Mode, s: &Settings) -> anyhow::Result<Option<Masked>> {
+        let kind = Kind::parse(key.split_once(':').map_or(key, |(k, _)| k))?;
+        if !s.masks(kind, parent, mode) {
+            return Ok(None);
+        }
+        let rules = s.masking.get(key).cloned().unwrap_or_default();
+        let (cols, by_default) = self.effective_masks(b, kind, parent, (&branch.r#ref, branch.kept.as_deref()), &rules).await?;
+        if !cols.is_empty() {
+            let salt = self.store.mask_salt(project)?;
+            b.mask(parent, &branch.r#ref, branch.kept.as_deref(), &cols, s.relations_of(key), &salt).await.map_err(|e| anyhow::anyhow!("masking {key}: {e:#}"))?;
+        }
+        Ok(Some(Masked { columns: cols.len(), by_default }))
+    }
+
+    /// A branch of `project`'s `kind` parent `parent`, named `name`, made in `mode` and masked
+    /// exactly as a preview's is (docs/previews.md, "Masked columns"): branched, masked by the
+    /// project's rules for `kind:parent` (but `keep`) and every column that looks like people's
+    /// data with no rule, with no rules at all too (failing closed when the branch's columns
+    /// can't be read in time), under
+    /// the project's salt, then, a [`Mode::Subset`], settled. roll apps' lasting environments
+    /// branch the project's databases through this.
+    ///
+    /// Callers must start no code on the branch and hand out no credential for it until this
+    /// returns `Ok`: until then it may hold the parent's data in the clear. On any failure the
+    /// branch is deleted before the error returns (its error says if that failed too), and the
+    /// error never holds the branch's credentials. A change of the project's rules means
+    /// calling this again on a fresh branch, never masking a branch in place: code that ran on
+    /// it may have left what a rewrite would run.
+    pub async fn masked_branch(&self, project: &str, kind: Kind, parent: &str, name: &str, mode: Mode) -> anyhow::Result<Branched> {
+        let b = self.brancher(kind)?.clone();
+        let s = self.store.settings(project)?;
+        let key = format!("{}:{parent}", kind.as_str());
+        let made = match self.make_branch(&b, &s, &key, parent, name, mode).await {
+            Ok(made) => made,
+            Err(e) => {
+                // Half made (a subset half copied) holds the parent's rows in the clear: gone too.
+                let gone = match b.find(parent, name).await {
+                    Ok(Some(left)) if left != parent => b.delete(parent, &left, name).await,
+                    Ok(_) => Ok(()),
+                    Err(f) => Err(f),
+                };
+                return Err(match gone {
+                    Ok(()) => e,
+                    Err(d) => anyhow::anyhow!("{e:#}; and what it may have left of {name} couldn't be deleted: {d:#}"),
+                });
+            }
+        };
+        let Err(e) = self.finish_branch(&b, project, &key, parent, &made, mode, &s).await else { return Ok(made) };
+        // Never handed over unmasked: the branch goes (its credentials first, where they outlive
+        // it), and its credentials leave the error.
+        let hide: Vec<String> = made.kept.iter().cloned().collect();
+        let hidden = |e: &anyhow::Error| code_control::ci::mask(&format!("{e:#}"), &hide);
+        let why = hidden(&e);
+        let gone = async {
+            anyhow::ensure!(made.r#ref != parent, "it's its parent");
+            b.retire(parent, &made.r#ref, made.kept.as_deref()).await?;
+            b.delete(parent, &made.r#ref, name).await
+        }
+        .await;
+        match gone {
+            Ok(()) => anyhow::bail!("{why} (the branch {} was deleted)", made.r#ref),
+            Err(d) => anyhow::bail!("{why}; and the branch {} couldn't be deleted: {}", made.r#ref, hidden(&d)),
+        }
+    }
+
+    /// A preview's mask of `key` with its bookkeeping: [`Self::mask_branch`] on `branch` (its
+    /// credentials as the preview keeps them), then [`Self::said_masked`].
     pub(super) async fn mask(&self, id: &str, b: &Arc<dyn Brancher>, key: &str, branch: &str, s: &Settings) -> anyhow::Result<()> {
         let (kind, parent) = key.split_once(':').unwrap_or((key, ""));
         let kind = Kind::parse(kind)?;
-        let digest = rules_digest(s, key);
-        if let Some(rules) = s.masking.get(key).filter(|c| !c.is_empty()) {
-            let kept = self.store.resources(id)?.into_iter().find(|x| x.kind == kind && x.parent == parent).and_then(|x| x.kept);
-            let (cols, by_default) = self.effective_masks(b, kind, parent, (branch, kept.as_deref()), rules).await?;
-            if !cols.is_empty() {
-                let salt = self.store.mask_salt(&self.store.row(id)?.project_id)?;
-                b.mask(parent, branch, kept.as_deref(), &cols, s.relations_of(key), &salt).await.map_err(|e| anyhow::anyhow!("masking {key}: {e:#}"))?;
-                self.store.log(id, &format!("masked {} column(s) of {key}", cols.len()))?;
+        let res = self.store.resources(id)?.into_iter().find(|x| x.kind == kind && x.parent == parent);
+        let (kept, mode) = res.map_or((None, Mode::Branch), |x| (x.kept, x.mode));
+        let project = self.store.row(id)?.project_id;
+        let masked = self.mask_branch(b, &project, key, parent, &Branched { r#ref: branch.to_string(), kept }, mode, s).await?;
+        self.said_masked(id, key, s, masked)
+    }
+
+    /// What a preview's branch of `key` was masked with, said on the preview: its activity, what
+    /// was masked by default, and the rules' digest (masked by these rules).
+    fn said_masked(&self, id: &str, key: &str, s: &Settings, masked: Option<Masked>) -> anyhow::Result<()> {
+        let (kind, parent) = key.split_once(':').unwrap_or((key, ""));
+        let kind = Kind::parse(kind)?;
+        if let Some(m) = masked {
+            if m.columns > 0 {
+                self.store.log(id, &format!("masked {} column(s) of {key}", m.columns))?;
             }
-            self.said_masked_by_default(id, key, by_default)?;
+            self.said_masked_by_default(id, key, m.by_default)?;
         }
-        self.store.set_mask_digest(id, kind, parent, &digest)?;
+        self.store.set_mask_digest(id, kind, parent, &rules_digest(s, key))?;
         Ok(())
     }
 
@@ -2471,15 +2605,16 @@ impl Engine {
     /// that looks like people's data ([`crate::mask::suggest`]) and has no rule, with the rule
     /// suggested for it: masked until someone says otherwise (Tonic flags new sensitive columns,
     /// Neosync needs a rule for each), so a column production gains doesn't reach a preview in
-    /// the clear. Only where the project has rules for the parent (one that masks nothing hands
-    /// over its data as it says). Second, those masked by default: (column, why). The columns are
+    /// the clear. With no rules at all too: a project that never wrote one gets them, as one that
+    /// did (only `keep` hands a column over as it is). Second, those masked by default: (column,
+    /// why). The columns are
     /// read on `at` (a branch just made from the parent, and its `kept`), so a parent that sleeps
     /// isn't woken; ones that can't be read (or not within [`SUGGEST_READ_FOR`]) fail it, as
     /// Neosync's and Tonic's do: what's masked by default isn't known, so nothing is handed over.
     pub(super) async fn effective_masks(&self, b: &Arc<dyn Brancher>, kind: Kind, parent: &str, at: (&str, Option<&str>), rules: &BTreeMap<String, String>) -> anyhow::Result<(BTreeMap<String, String>, Vec<(String, String)>)> {
         let mut cols: BTreeMap<String, String> = rules.iter().filter(|(_, r)| r.trim() != crate::mask::KEEP).map(|(c, r)| (c.clone(), r.clone())).collect();
         let mut by_default = Vec::new();
-        if !matches!(kind, Kind::Postgres | Kind::Nosql | Kind::Search) || rules.is_empty() {
+        if !matches!(kind, Kind::Postgres | Kind::Nosql | Kind::Search) {
             return Ok((cols, by_default));
         }
         let columns = match tokio::time::timeout(SUGGEST_READ_FOR, b.branch_columns(parent, at.0, at.1, crate::mask::SUGGEST_COLUMNS_MAX)).await {
@@ -2766,10 +2901,13 @@ impl Engine {
         self.ask_sign_off(&row, &s).await;
         if let Ok(mut p) = self.store.view(row) {
             // A review kept from where a browser ran (the deployment's runtime changed since) is
-            // required of no change where none runs now: no new head could be compared.
+            // required of no change where none runs now: no new head could be compared. Where the
+            // project's own previews are compared it still is of a fork's that isn't (its code
+            // held to roll's products, which a browser task never loads): the project's rule
+            // holds it, as `rules_held` tells roll code, never where its author's code runs.
             if p.visual_review.as_ref().is_some_and(|v| v.required)
                 && let Ok(can) = self.apps.can(&p.project).await
-                && !can.browser
+                && !s.browser_for(&can, true)
                 && let Some(v) = p.visual_review.as_mut()
             {
                 v.required = false;

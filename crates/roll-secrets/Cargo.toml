@@ -22,6 +22,12 @@ base64.workspace = true
 bytes.workspace = true
 code-sql.workspace = true
 ipnet.workspace = true
+# EST's client certificates (est_proxy.rs): URL-encoded PEM, and their chains checked with webpki,
+# on the FIPS provider's algorithms in a FIPS build.
+percent-encoding.workspace = true
+rustls-pki-types.workspace = true
+rustls-webpki.workspace = true
+roll-tls.workspace = true
 memchr.workspace = true
 rand.workspace = true
 regex.workspace = true
@@ -73,6 +79,3 @@ tower.workspace = true
 # Each test's database starts as a copy of one made once (`VACUUM INTO`, tests/api.rs).
 # `backup`: a read region's frozen replica (tests/nodes.rs).
 rusqlite = { workspace = true, features = ["backup"] }
-# The interception CA's name constraints, as a TLS client checks them (intercept.rs).
-rustls-pki-types.workspace = true
-rustls-webpki.workspace = true

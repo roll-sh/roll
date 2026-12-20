@@ -2236,7 +2236,7 @@
         "tags": [
           "services"
         ],
-        "x-roll-action": "deploy*; with `variables_from` also reveal in that environment (it copies its values)"
+        "x-roll-action": "deploy*; with `variables_from` also reveal in that environment (it copies its values); sharing production's data (`data: \"none\"` or null on a new environment, or on one with data of its own, of a service that links data) is production's check: reveal on production too, a fresh session and roll secrets' reveal rule there (403 \"sharing production's database with {env} … needs reveal on production as well as deploy\", or `step_up_required`)"
       }
     },
     "/v1/apps/services/{id}/environments/{env}/advice": {
@@ -5232,7 +5232,7 @@
               }
             }
           },
-          "description": "`{ message?, closed? }` (`closed` as `NewDeploy`'s); `Idempotency-Key` header optional (a retry with it answers the first call's redeploy; a key a deploy of another kind used is a 409)"
+          "description": "`{ message?, closed?, expect_vars? }` (`closed` and `expect_vars` as `NewDeploy`'s); `Idempotency-Key` header optional (a retry with it answers the first call's redeploy; a key a deploy of another kind used is a 409)"
         },
         "responses": {
           "202": {

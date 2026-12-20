@@ -281,7 +281,7 @@ fn feed(name: &str) -> Option<&'static Feed> {
 }
 
 fn tool(f: &Feed) -> Option<&'static tools::Tool> {
-    tools::all().iter().find(|t| t.name == f.tool)
+    tools::by_name(f.tool)
 }
 
 /// Whether this connection has the feed's tool (roll's own, or a fronted set's it's offered): a

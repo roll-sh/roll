@@ -17,6 +17,7 @@ import { BotAvatar } from "./bot-avatar";
 import { BotsCrumb, ShrinkButton } from "./expanded";
 import { useNow } from "./clock";
 import { DenialNote, RequestChoices, RequestWords, RequestWordsBox, useAnswer } from "./request-answer";
+import { ProfileSecretForm } from "./space-cards";
 
 /** Each kind's label. A bot's GitHub import is an `approval` (docs/code/bots.md §4.6): an owner's
  * one GitHub connection needs no card of its own in anyone's chat. */
@@ -229,13 +230,14 @@ export function InboxCard({ item, now, onAnswered, here = false }: { item: Inbox
             <span className="text-muted">{subjectWord}</span>
           )}
         </span>
-        <Tag>{KIND[r.kind]}</Tag>
+        <Tag>{KIND[r.kind] ?? "Request"}</Tag>
         <time dateTime={new Date(r.created_at * 1000).toISOString()} title={formatDateTime(r.created_at)} className="hidden shrink-0 text-[11.5px] text-subtle tabular-nums sm:inline">
           {ago(r.created_at, now)}
         </time>
       </header>
       <div className="px-4 pt-3.5 pb-4">
         <RequestWords request={r} handle={item.bot.handle} owner={item.owner} />
+        {r.profile_secret && <ProfileSecretForm request={{ ...r, profile_secret: r.profile_secret }} owner={item.owner} onSaved={() => onAnswered(item, "Saved to your own secrets")} />}
         {!here && item.subject.title && subject && <p className="mt-2 truncate text-[12px] text-subtle">On “{item.subject.title}”</p>}
         {r.deadline && (
           <p className="mt-2 text-[12px] text-subtle">

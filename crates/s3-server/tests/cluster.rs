@@ -1,5 +1,6 @@
 //! roll storage on several nodes in one process (docs/storage/architecture.md, "Many nodes"):
-//! requests through any node reach the metadata's owner, a standby takes over from a killed
+//! requests through any node reach the metadata's owner (and so does the flow guard's question
+//! whether a bucket is public), a standby takes over from a killed
 //! owner with every acknowledged write, a drain hands the metadata off without failing a
 //! request, a deposed owner can't commit, and events recorded before a crash reach their
 //! destination from the next owner. Each runs on roll-cluster's memory backend and on DynamoDB
@@ -85,6 +86,16 @@ async fn requests_through_any_node_reach_the_owner(kind: Kind) {
     }
     let listed = c.list_objects_v2().bucket("route").send().await.unwrap();
     assert_eq!(listed.contents().iter().filter_map(|o| o.key()).collect::<Vec<_>>(), ["big", "multi", "small"]);
+    // Whether anyone reads a bucket (roll's flow guard asks before a write) is answered on a node
+    // without the metadata too, by its owner: so a private bucket's write isn't held there.
+    let asks = &f.nodes[via].storage;
+    assert!(asks.store().is_none(), "asked away from the metadata");
+    assert_eq!(asks.anyone_reads("route").await, Ok(Some(false)));
+    assert_eq!(asks.anyone_reads("nobody-made-this").await, Ok(None));
+    let policy = serde_json::json!({"Version": "2012-10-17", "Statement": [{"Effect": "Allow", "Principal": "*", "Action": "s3:GetObject", "Resource": "arn:aws:s3:::route/*"}]});
+    c.put_bucket_policy().bucket("route").policy(policy.to_string()).send().await.unwrap();
+    assert_eq!(asks.anyone_reads("route").await, Ok(Some(true)));
+    c.delete_bucket_policy().bucket("route").send().await.unwrap();
     // The metadata never moved meanwhile; a standby's copy keeps up with the log.
     assert_eq!(f.tenures(), tenures);
     let seq = f.store().stats().unwrap().log.seq;

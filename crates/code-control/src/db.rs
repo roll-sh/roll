@@ -229,7 +229,8 @@ pub fn now_ms() -> i64 {
 }
 
 const REPO_COLS: &str = "r.id, r.owner_id, o.name, r.name, r.description, r.visibility, r.source, r.default_branch, \
-                         r.land_policy, r.required_checks, r.github, r.import, r.created_at, r.updated_at, r.preview_rules, r.remote, o.kind";
+                         r.land_policy, r.required_checks, r.github, r.import, r.created_at, r.updated_at, r.preview_rules, r.remote, o.kind, \
+                         r.land_methods, r.default_land_method";
 
 fn repo_row(r: &Row<'_>) -> code_sql::Result<RepoRow> {
     Ok(RepoRow {
@@ -250,6 +251,9 @@ fn repo_row(r: &Row<'_>) -> code_sql::Result<RepoRow> {
         preview_rules: r.get::<_, Option<String>>(14)?.and_then(|s| serde_json::from_str(&s).ok()).unwrap_or_default(),
         remote: r.get::<_, Option<String>>(15)?.and_then(|s| serde_json::from_str(&s).ok()),
         owner_kind: OwnerKind::parse(&r.get::<_, String>(16)?),
+        // None stored: both, rebasing unless chosen (as every repo did before they were kept).
+        land_methods: r.get::<_, Option<String>>(17)?.and_then(|s| serde_json::from_str(&s).ok()).unwrap_or_else(|| vec!["rebase".into(), "squash".into()]),
+        default_land_method: r.get::<_, Option<String>>(18)?.unwrap_or_else(|| "rebase".into()),
     })
 }
 
@@ -327,10 +331,62 @@ pub struct WorkFilter<'a> {
     pub unassigned: bool,
     /// In this milestone (or none, or any).
     pub milestone: Option<crate::milestones::Narrow>,
+    /// In this order (none: the board's, finished ones newest first).
+    pub sort: Option<ListSort>,
+    /// Rows skipped (a sorted list's next page).
+    pub offset: usize,
     /// Numbered below it: the next page.
     pub before: Option<i64>,
     /// The title holds it, any case.
     pub q: Option<&'a str>,
+}
+
+/// What a list of a repo's pull requests or issues is ordered by (`?sort=&direction=`, GitHub's):
+/// when it was opened (its number), last updated, or how many comments its conversation has; the
+/// number breaks ties, in the same direction.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ListSort {
+    pub by: SortBy,
+    pub asc: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SortBy {
+    Created,
+    Updated,
+    Comments,
+}
+
+impl ListSort {
+    /// `sort` (`created`, `updated`, `comments`) and `direction` (`desc`, the default, or `asc`).
+    pub fn parse(sort: Option<&str>, direction: Option<&str>) -> std::result::Result<Option<ListSort>, String> {
+        let asc = match direction {
+            None | Some("desc") => false,
+            Some("asc") => true,
+            Some(d) => return Err(format!("direction is asc or desc, not {d:?}")),
+        };
+        let by = match sort {
+            None if direction.is_none() => return Ok(None),
+            None | Some("created") => SortBy::Created,
+            Some("updated") => SortBy::Updated,
+            Some("comments") => SortBy::Comments,
+            Some(s) => return Err(format!("sort is created, updated or comments, not {s:?}")),
+        };
+        Ok(Some(ListSort { by, asc }))
+    }
+
+    /// The `ORDER BY` clause for `table`'s rows (`kind`: their comments' `subject_kind`).
+    fn order(self, table: &str, kind: &str) -> String {
+        let dir = if self.asc { "ASC" } else { "DESC" };
+        let key = match self.by {
+            SortBy::Created => return format!(" ORDER BY number {dir}"),
+            SortBy::Updated => "updated_at".to_string(),
+            SortBy::Comments => format!(
+                "(SELECT COUNT(*) FROM comments WHERE comments.subject_kind = '{kind}' AND comments.subject_id = {table}.id AND comments.tracking = 0 AND comments.deleted_at IS NULL)"
+            ),
+        };
+        format!(" ORDER BY {key} {dir}, number {dir}")
+    }
 }
 
 /// What a repo's change list narrows to (`GET …/changes`); unset fields don't narrow.
@@ -355,6 +411,10 @@ pub struct ChangeFilter<'a> {
     /// In this milestone (or none, or any).
     pub milestone: Option<crate::milestones::Narrow>,
     pub draft: Option<bool>,
+    /// In this order (none: newest first).
+    pub sort: Option<ListSort>,
+    /// Rows skipped (a sorted list's next page).
+    pub offset: usize,
 }
 
 const CHANGE_COLS: &str = "id, repo_id, number, title, body, author, state, base, head, revision, work_item, branch, github_pr, \
@@ -576,6 +636,22 @@ pub struct NewChange<'a> {
     /// The person who opened it (a user owner's id), told of how it ends (the inbox); none when a
     /// push or a token without a person made it (a push sets it after, `set_opened_by`).
     pub opened_by: Option<&'a str>,
+    /// Who the repo's watchers hear opened it when no person did: a bot (its id, as its comments
+    /// name it). Never the opener's own outcome: that's `opened_by`'s.
+    pub announced_by: Option<&'a str>,
+}
+
+/// [`Db::add_change_events`] inside a write that's already open (the events go with what they say).
+pub(crate) fn change_events_in(c: &code_sql::Conn<'_>, change_id: &str, events: &[(&str, Value)], by: Option<&str>) -> code_sql::Result<()> {
+    let last: i64 = c.query_row("SELECT COALESCE(MAX(seq), 0) FROM change_events WHERE change_id = ?", [change_id], |r| r.get(0))?;
+    let t = now();
+    for (k, (kind, data)) in events.iter().enumerate() {
+        c.execute(
+            "INSERT INTO change_events (change_id, seq, kind, at, by_id, data) VALUES (?, ?, ?, ?, ?, ?)",
+            params![change_id, last + 1 + k as i64, kind, t, by, data.to_string()],
+        )?;
+    }
+    Ok(())
 }
 
 /// Columns added after their table first shipped: `(table, column, declaration)`. Added on open
@@ -757,11 +833,21 @@ const COLUMNS: &[(&str, &str, &str)] = &[
     ("changes", "land_method", "TEXT"),
     // The person who answers for a change (an owner id; GitHub's assignee).
     ("changes", "assignee", "TEXT"),
+    // How a repo's pull requests may land (a JSON list of `squash::METHODS`) and which by default;
+    // none: both, rebasing.
+    ("repos", "land_methods", "TEXT"),
+    ("repos", "default_land_method", "TEXT"),
     // The default branch's head a change landed onto (a changeset id): a revert undoes what's
     // between it and `landed_as`. NULL for a change that landed before roll kept it.
     ("changes", "landed_onto", "TEXT"),
     // A comment's picture something links (`attachments.rs`); those kept before it was counted are.
     ("attachments", "linked", "INTEGER NOT NULL DEFAULT 1"),
+    // Uploaded by someone who didn't write the repo then: theirs share a small part of it.
+    ("attachments", "outside", "INTEGER NOT NULL DEFAULT 0"),
+    // When the sweep last found a picture's link (unix ms), and when it found it gone: an unlinked
+    // picture waits from then, not from its upload.
+    ("attachments", "checked_ms", "INTEGER"),
+    ("attachments", "unlinked_ms", "INTEGER"),
     // The milestone a change or an issue is in (a `milestones` row's id; `milestones.rs`).
     ("changes", "milestone", "TEXT"),
     ("work_items", "milestone", "TEXT"),
@@ -772,6 +858,8 @@ const COLUMNS: &[(&str, &str, &str)] = &[
 /// An owner token as a request resolves it.
 #[derive(Clone, Debug)]
 pub struct TokenRow {
+    /// The token's id (`tok_…`), as the dashboard's tokens list shows it.
+    pub id: Option<String>,
     pub owner_id: String,
     pub name: String,
     /// A bot's token (`agent:<handle>`): the bot.
@@ -831,6 +919,7 @@ impl Db {
             crate::bots::goals::SCHEMA,
             crate::bots::exchanges::SCHEMA,
             crate::bots::manage::SCHEMA,
+            crate::bots::platform::SCHEMA,
             crate::bots::profile::SCHEMA,
         ] {
             sql.ensure_schema(schema)?;
@@ -845,6 +934,21 @@ impl Db {
         // indexes), or a pull request a host merged by its head.
         sql.migrate("changes_landed_as_index", |c| c.execute_batch("CREATE INDEX IF NOT EXISTS changes_landed_as ON changes (repo_id, landed_as)"))?;
         sql.migrate("changes_head_index", |c| c.execute_batch("CREATE INDEX IF NOT EXISTS changes_head ON changes (repo_id, head)"))?;
+        // A milestone's counts and lists (`milestones.rs`); the columns are newer than the tables.
+        sql.migrate("milestone_indexes", |c| {
+            c.execute_batch(
+                "CREATE INDEX IF NOT EXISTS changes_milestone ON changes (repo_id, milestone) WHERE milestone IS NOT NULL; \
+                 CREATE INDEX IF NOT EXISTS work_milestone ON work_items (repo_id, milestone) WHERE milestone IS NOT NULL",
+            )
+        })?;
+        // The picture sweep looks for links in a repo's own text (`attachments.rs`).
+        sql.migrate("comments_repo_indexes", |c| {
+            c.execute_batch(
+                "CREATE INDEX IF NOT EXISTS comments_repo ON comments (repo_id); \
+                 CREATE INDEX IF NOT EXISTS review_comments_repo ON review_comments (repo_id); \
+                 CREATE INDEX IF NOT EXISTS reviews_repo ON reviews (repo_id)",
+            )
+        })?;
         // A person's own pull requests and issues across repos (`mine.rs`); both columns are newer
         // than their tables.
         sql.migrate("your_work_indexes", |c| {
@@ -1097,8 +1201,8 @@ impl Db {
     pub fn token_owner(&self, hash: &str) -> Result<Option<TokenRow>> {
         let found: Option<(TokenRow, Option<i64>)> = self
             .sql
-            .query_row("SELECT owner_id, name, last_used_at, bot_id, turn_id, expires_at FROM owner_tokens WHERE hash = ?", [hash], |r| {
-                Ok((TokenRow { owner_id: r.get(0)?, name: r.get(1)?, bot_id: r.get(3)?, turn_id: r.get(4)?, expires_at: r.get(5)? }, r.get(2)?))
+            .query_row("SELECT owner_id, name, last_used_at, bot_id, turn_id, expires_at, id FROM owner_tokens WHERE hash = ?", [hash], |r| {
+                Ok((TokenRow { id: r.get(6)?, owner_id: r.get(0)?, name: r.get(1)?, bot_id: r.get(3)?, turn_id: r.get(4)?, expires_at: r.get(5)? }, r.get(2)?))
             })
             .optional()?;
         let Some((row, last_used)) = found else { return Ok(None) };
@@ -1291,13 +1395,15 @@ impl Db {
         self.write(|c| {
             c.execute(
                 "UPDATE repos SET description = ?, visibility = ?, default_branch = ?, land_policy = ?, required_checks = ?, \
-                 github = ?, import = ?, updated_at = ? WHERE id = ?",
+                 land_methods = ?, default_land_method = ?, github = ?, import = ?, updated_at = ? WHERE id = ?",
                 params![
                     r.description,
                     r.visibility.as_str(),
                     r.default_branch,
                     r.land_policy.as_str(),
                     json(&r.required_checks),
+                    json(&r.land_methods),
+                    r.default_land_method,
                     r.github.as_ref().map(json),
                     r.import.as_ref().map(json),
                     now(),
@@ -1341,6 +1447,7 @@ impl Db {
             c.execute("DELETE FROM change_events WHERE change_id IN (SELECT id FROM changes WHERE repo_id = ?)", [id])?;
             c.execute("DELETE FROM viewed_files WHERE change_id IN (SELECT id FROM changes WHERE repo_id = ?)", [id])?;
             c.execute("DELETE FROM repo_watches WHERE repo_id = ?", [id])?;
+            c.execute("DELETE FROM inbox_fanout WHERE repo_id = ?", [id])?;
             crate::milestones::forget_repo(c, id)?;
             c.execute("DELETE FROM change_closes WHERE change_id IN (SELECT id FROM changes WHERE repo_id = ?)", [id])?;
             c.execute("DELETE FROM change_squash WHERE change_id IN (SELECT id FROM changes WHERE repo_id = ?)", [id])?;
@@ -1393,8 +1500,8 @@ impl Db {
             )?;
             c.execute("INSERT INTO change_revisions (change_id, revision, base, head, created_at) VALUES (?, 1, ?, ?, ?)", params![id, n.base, n.head, t])?;
             crate::closes::sync(c, id, repo_id, n.body, n.opened_by)?;
-            // Those watching the repo hear a person opened it.
-            if let Some(by) = n.opened_by {
+            // Those watching the repo hear a person (or a bot) opened it.
+            if let Some(by) = n.opened_by.or(n.announced_by) {
                 crate::inbox::opened(c, "change", id, repo_id, by)?;
             }
             let mut p = crate::webhooks::Promises::default();
@@ -1508,8 +1615,10 @@ impl Db {
             sql.push_str(" AND draft = ?");
             args.push(code_sql::Value::Int(draft as i64));
         }
-        sql.push_str(" ORDER BY number DESC LIMIT ?");
+        sql.push_str(&f.sort.map_or_else(|| " ORDER BY number DESC".to_string(), |s| s.order("changes", "change")));
+        sql.push_str(" LIMIT ? OFFSET ?");
         args.push(code_sql::Value::Int(crate::db::limit(limit)));
+        args.push(code_sql::Value::Int(f.offset as i64));
         let rows = self.sql.query(&sql, args, change_row)?;
         rows.into_iter().map(|c| self.with_checks(c)).collect()
     }
@@ -1547,17 +1656,7 @@ impl Db {
         if events.is_empty() {
             return Ok(());
         }
-        self.write(|c| {
-            let last: i64 = c.query_row("SELECT COALESCE(MAX(seq), 0) FROM change_events WHERE change_id = ?", [change_id], |r| r.get(0))?;
-            let t = now();
-            for (k, (kind, data)) in events.iter().enumerate() {
-                c.execute(
-                    "INSERT INTO change_events (change_id, seq, kind, at, by_id, data) VALUES (?, ?, ?, ?, ?, ?)",
-                    params![change_id, last + 1 + k as i64, kind, t, by, data.to_string()],
-                )?;
-            }
-            Ok(())
-        })
+        self.write(|c| change_events_in(c, change_id, events, by))
     }
 
     /// A change's events, oldest first: `limit` of them, after `after` (a seq) when given, each with
@@ -2155,13 +2254,14 @@ impl Db {
         }
         title_words(&mut sql, &mut args, f.q);
         let finished = !f.states.is_empty() && f.states.iter().all(|s| matches!(s, WorkState::Done | WorkState::Closed));
-        sql.push_str(if finished {
-            " ORDER BY number DESC"
-        } else {
-            " ORDER BY CASE state WHEN 'claimed' THEN 0 WHEN 'open' THEN 1 WHEN 'review' THEN 2 ELSE 3 END, priority, number"
-        });
-        sql.push_str(" LIMIT ?");
+        match f.sort {
+            Some(s) => sql.push_str(&s.order("work_items", "work")),
+            None if finished => sql.push_str(" ORDER BY number DESC"),
+            None => sql.push_str(" ORDER BY CASE state WHEN 'claimed' THEN 0 WHEN 'open' THEN 1 WHEN 'review' THEN 2 ELSE 3 END, priority, number"),
+        }
+        sql.push_str(" LIMIT ? OFFSET ?");
         args.push(code_sql::Value::Int(crate::db::limit(limit)));
+        args.push(code_sql::Value::Int(f.offset as i64));
         let rows = self.sql.query(&sql, args, work_row)?;
         rows.into_iter().map(|w| self.with_changes(w)).collect()
     }

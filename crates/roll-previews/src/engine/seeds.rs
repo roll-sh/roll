@@ -157,7 +157,7 @@ impl Engine {
         if mode != Mode::Branch {
             return Some(SeedBaseStop::new("mode", format!("{key} is branched as {}, not in full", mode.as_str())).resource(&key));
         }
-        if self.cfg.mask_base_for.is_zero() && s.masking.get(&key).is_some_and(|c| !c.is_empty()) {
+        if self.cfg.mask_base_for.is_zero() && s.masks(kind, parent, mode) {
             return Some(SeedBaseStop::new("no_masked_base", format!("{key} is masked and its masked base isn't there to seed on")).resource(&key));
         }
         None
@@ -297,11 +297,12 @@ impl Engine {
                 return own("this head's seed inputs aren't the default branch's".into());
             }
         }
-        // Made on each masked resource's masked base, on the parent itself where it has no rules.
+        // Made on each masked resource's masked base (rules or not: what's masked by default),
+        // on the parent itself where it isn't masked.
         let mut branches = Vec::new();
         for res in &resources {
             let key = format!("{}:{}", res.kind.as_str(), res.parent);
-            let from = if s.masking.get(&key).is_some_and(|c| !c.is_empty()) {
+            let from = if s.masks(res.kind, &res.parent, res.mode) {
                 let b = self.brancher(res.kind)?.clone();
                 match self.mask_base(r, s, &key, res, &b).await? {
                     Some(base) => base,

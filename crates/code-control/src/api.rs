@@ -1098,6 +1098,11 @@ struct ChangesQuery {
     assignee: Option<String>,
     /// In this milestone (its number); `none`: in none; `*`: in any.
     milestone: Option<String>,
+    /// `created` (its number), `updated` or `comments`; `direction` `desc` (the default) or `asc`.
+    sort: Option<String>,
+    direction: Option<String>,
+    /// A sorted list's page, from 1 (`limit` rows each); `before` pages only the default order.
+    page: Option<usize>,
 }
 
 fn is_me(v: Option<&str>) -> bool {
@@ -1128,6 +1133,20 @@ fn person_filter<'a>(caller: &'a Caller, v: Option<&'a str>) -> Result<Option<&'
 /// The open changes waiting on the caller's review, across the repos they read.
 async fn my_review_requests(State(code): S, caller: Caller) -> Result<Json<Vec<serde_json::Value>>> {
     Ok(Json(code.review_requests_for(&caller)?))
+}
+
+/// A list's order and how many rows its page skips: `sort` and `direction` (GitHub's), `page` from
+/// 1. `before` (a number) pages only the default order, newest first.
+fn list_order(sort: Option<&str>, direction: Option<&str>, page: Option<usize>, before: Option<i64>, limit: usize) -> Result<(Option<crate::db::ListSort>, usize)> {
+    let sort = crate::db::ListSort::parse(sort, direction).map_err(Error::Invalid)?;
+    if before.is_some() && sort.is_some_and(|s| s != crate::db::ListSort { by: crate::db::SortBy::Created, asc: false }) {
+        return Err(Error::Invalid("before pages only the newest-first order: use page".into()));
+    }
+    let page = page.unwrap_or(1);
+    if !(1..=1000).contains(&page) {
+        return Err(Error::Invalid("page is 1-1000".into()));
+    }
+    Ok((sort, (page - 1) * limit))
 }
 
 async fn list_changes(
@@ -1165,7 +1184,8 @@ async fn list_changes(
         a => (a, false),
     };
     let milestone = crate::milestones::Narrow::parse(q.milestone.as_deref())?;
-    let filter = crate::db::ChangeFilter { states: &states, before: q.before, q: q.q.as_deref(), author, label, review_requested, draft: q.draft, assignee, unassigned, milestone };
+    let (sort, offset) = list_order(q.sort.as_deref(), q.direction.as_deref(), q.page, q.before, limit)?;
+    let filter = crate::db::ChangeFilter { states: &states, before: q.before, q: q.q.as_deref(), author, label, review_requested, draft: q.draft, assignee, unassigned, milestone, sort, offset };
     code.settings(&r).await;
     let list = code.db.change_page(&r.id, &filter, limit)?;
     for c in &list {
@@ -1251,10 +1271,14 @@ async fn update_change(State(code): S, caller: Caller, Path(id): Path<String>, B
         return Err(Error::Coded(403, "cannot_summon", "A bot doesn't assign pull requests: a person does.".into()));
     }
     let by = crate::inbox::person(&code, &caller)?;
-    if let Some(m) = b.get("milestone") {
-        crate::milestones::set_on(&code, &r, crate::milestones::Subject::Change(&c.id), m, by.as_deref())?;
+    // The other fields first: one that's refused leaves the milestone as it was.
+    let updated = code.update_change_by(&r, &c, &b, by.as_deref())?;
+    if let Some(m) = b.get("milestone")
+        && crate::milestones::set_on(&code, &r, crate::milestones::Subject::Change(&c.id), m, by.as_deref())?
+    {
+        return Ok(Json(code.change_view(code.change_or_404(&c.id)?)?));
     }
-    Ok(Json(code.update_change_by(&r, &c, &b, by.as_deref())?))
+    Ok(Json(updated))
 }
 
 async fn approve_run(State(code): S, caller: Caller, Path(id): Path<String>) -> Result<Json<Change>> {
@@ -1265,16 +1289,16 @@ async fn approve_run(State(code): S, caller: Caller, Path(id): Path<String>) -> 
 
 /// A land or enqueue request's `method`: how the change lands from now on (`squash`, or `rebase`:
 /// its commits as they are). The change as it reads after.
-fn land_method(code: &Code, c: Change, b: &Value) -> Result<Change> {
+fn land_method(code: &Code, r: &crate::model::RepoRow, c: Change, b: &Value) -> Result<Change> {
     let Some(m) = b.get("method") else { return Ok(c) };
-    code.set_land_method(&c, m.as_str().ok_or_else(|| Error::Invalid("method is rebase or squash".into()))?)?;
+    code.set_land_method(r, &c, m.as_str().ok_or_else(|| Error::Invalid("method is rebase or squash".into()))?)?;
     code.change_or_404(&c.id)
 }
 
 async fn enqueue(State(code): S, caller: Caller, Path(id): Path<String>, Body(b): Body) -> Result<(StatusCode, Json<Value>)> {
     let (r, c) = code.writable_change(&caller, &id)?;
     Code::refuse_bot_land(&caller)?;
-    let c = land_method(&code, c, &b)?;
+    let c = land_method(&code, &r, c, &b)?;
     let lane = lane(&b)?;
     let v = code.enqueue(&r, &c, lane, &caller).await?;
     Ok(landed_or_queued(v))
@@ -1305,7 +1329,7 @@ async fn revise(State(code): S, caller: Caller, Path(id): Path<String>, Body(b):
 async fn land_change(State(code): S, caller: Caller, Path(id): Path<String>, Body(b): Body) -> Result<(StatusCode, Json<Value>)> {
     let (r, c) = code.writable_change(&caller, &id)?;
     Code::refuse_bot_land(&caller)?;
-    let c = land_method(&code, c, &b)?;
+    let c = land_method(&code, &r, c, &b)?;
     Ok(landed_or_queued(code.land_change(&r, &caller, &c, bypass(&b)?, lane(&b)?).await?))
 }
 
@@ -1399,6 +1423,11 @@ struct WorkQuery {
     assignee: Option<String>,
     /// In this milestone (its number); `none`: in none; `*`: in any.
     milestone: Option<String>,
+    /// `created` (its number), `updated` or `comments`; `direction` `desc` (the default) or `asc`.
+    sort: Option<String>,
+    direction: Option<String>,
+    /// A sorted list's page, from 1 (`limit` rows each); `before` pages only the default order.
+    page: Option<usize>,
 }
 
 async fn list_work(
@@ -1431,7 +1460,8 @@ async fn list_work(
     };
     let label = name_filter(q.label.as_deref())?;
     let milestone = crate::milestones::Narrow::parse(q.milestone.as_deref())?;
-    let filter = crate::db::WorkFilter { states: &states, label, author, assignee, unassigned, milestone, before: q.before, q: q.q.as_deref() };
+    let (sort, offset) = list_order(q.sort.as_deref(), q.direction.as_deref(), q.page, q.before, limit)?;
+    let filter = crate::db::WorkFilter { states: &states, label, author, assignee, unassigned, milestone, sort, offset, before: q.before, q: q.q.as_deref() };
     let list = code.db.work_page(&r.id, &filter, limit)?;
     Ok(Json(list.into_iter().map(|mut w| {
         w.repo = r.full_name();
@@ -1488,8 +1518,9 @@ async fn get_work(State(code): S, caller: Caller, Path(id): Path<String>) -> Res
 
 async fn update_work(State(code): S, caller: Caller, Path(id): Path<String>, Body(b): Body) -> Result<Json<WorkItem>> {
     let (r, w) = code.writable_work(&caller, &id)?;
+    // A milestone that isn't the repo's is refused before anything else is written.
     if let Some(m) = b.get("milestone") {
-        crate::milestones::set_on(&code, &r, crate::milestones::Subject::Work(&w.id), m, None)?;
+        crate::milestones::check(&code, &r, m)?;
     }
     if b.get("parent_id").is_some() || b.get("acceptance").is_some() {
         code.set_child(&caller, &r, &w, &b)?;
@@ -1497,7 +1528,13 @@ async fn update_work(State(code): S, caller: Caller, Path(id): Path<String>, Bod
     if b.get("assignee").is_some() || b.get("delegate").is_some() {
         code.assign_work(&caller, &r, &w, &b).await?;
     }
-    Ok(Json(code.update_work(&w, &b)?))
+    let updated = code.update_work(&w, &b)?;
+    if let Some(m) = b.get("milestone")
+        && crate::milestones::set_on(&code, &r, crate::milestones::Subject::Work(&w.id), m, None)?
+    {
+        return Ok(Json(code.work_or_404(&w.id)?));
+    }
+    Ok(Json(updated))
 }
 
 async fn heartbeat(State(code): S, caller: Caller, Path(id): Path<String>, Body(b): Body) -> Result<Json<WorkItem>> {

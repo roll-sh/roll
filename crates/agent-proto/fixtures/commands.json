@@ -103,6 +103,16 @@
         "Authorization": "Bearer rlo_example"
       }
     },
+    "more_mcp": [
+      {
+        "name": "platform",
+        "url": "https://roll.sh/v1/mcp",
+        "headers": {
+          "Authorization": "Bearer rlt_example",
+          "X-Roll-Project": "prj_shop"
+        }
+      }
+    ],
     "isolated": true,
     "pool": {
       "base_url": "http://10.0.0.5:8317",
@@ -115,7 +125,8 @@
       }
     },
     "agents": 2,
-    "private_to": "own_ana"
+    "private_to": "own_ana",
+    "runtime_mode": "full_access"
   },
   {
     "type": "bot.start",

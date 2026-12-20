@@ -340,6 +340,10 @@ export interface Repo {
   created_at: number;
   updated_at: number;
   land_policy: LandPolicy;
+  /** How its pull requests may land (GitHub's merge methods), and the one they land by unless
+   *  they chose another. Absent from an API before they were kept: both, rebasing. */
+  land_methods?: LandMethod[];
+  default_land_method?: LandMethod;
   /** Checks every change must have passed before it's queued (any source). */
   required_checks: string[];
   /** https://roll.sh/owner/name.git */
@@ -386,6 +390,8 @@ export interface RepoSettings {
   default_branch?: string;
   /** Replaces the repo's topics: at most 20, each `a-z0-9-`. */
   topics?: string[];
+  land_methods?: LandMethod[];
+  default_land_method?: LandMethod;
 }
 
 export interface Ref {
@@ -620,6 +626,22 @@ export interface Milestone extends MilestoneRef {
   created_at: number;
   updated_at: number;
   closed_at: number | null;
+}
+
+/** A repo's comment picture as its writers list them (`GET …/attachments`). */
+export interface RepoPicture {
+  id: string;
+  name: string;
+  content_type: string;
+  size: number;
+  /** Who uploaded it: a person's name, or `bot:<id>`. */
+  by: string | null;
+  /** Something in the repo links it: it counts against the repo's 2 GiB. */
+  linked: boolean;
+  /** Uploaded by someone who didn't write the repo. */
+  outside: boolean;
+  created_at: number;
+  url: string;
 }
 
 export interface MilestoneInput {
@@ -1232,9 +1254,10 @@ export interface Change {
   ended_by?: string;
   /** Auto-land on (GitHub's auto-merge): who turned it on; it lands as theirs once its checks pass. */
   auto_land?: { by: string };
-  /** `squash`: it lands as one commit, its title and number the message (GitHub's "Squash and
-   *  merge"); absent: its commits as they are. */
-  land_method?: "squash";
+  /** How it lands: `squash`, one commit, its title and number the message (GitHub's "Squash and
+   *  merge"); `rebase` (or absent, from an older API), its commits as they are. Its own choice
+   *  while the repo allows it, else the repo's default. */
+  land_method?: LandMethod;
   /** The person who answers for it (GitHub's assignee). */
   assignee?: { kind: "person"; id: string; name: string; display_name: string };
   /** The repo's milestone it's in. */
@@ -2324,6 +2347,9 @@ export function createCodeApi(
     /** What of a repo reaches the person's inbox (GitHub's Watch). */
     watching: (repo: string) => call<{ level: WatchLevel }>("GET", `${rp(repo)}/watch`),
     /** Open ones soonest due first; `closed` the latest closed first; `all` both. */
+    /** The repo's pictures, newest first (writers); `before`: the last one's id. */
+    pictures: (repo: string, before?: string) => call<{ items: RepoPicture[]; linked_bytes: number; outside_bytes: number }>("GET", `${rp(repo)}/attachments${qs({ before })}`),
+    deletePicture: (repo: string, id: string) => call<void>("DELETE", `${rp(repo)}/attachments/${enc(id)}`),
     milestones: (repo: string, state?: "open" | "closed" | "all") => call<Milestone[]>("GET", `${rp(repo)}/milestones${qs({ state })}`),
     milestone: (repo: string, number: number) => call<Milestone>("GET", `${rp(repo)}/milestones/${number}`),
     createMilestone: (repo: string, body: MilestoneInput & { title: string }) => call<Milestone>("POST", `${rp(repo)}/milestones`, body),
@@ -2389,10 +2415,10 @@ export function createCodeApi(
     /** Newest first, 200 at most. `state`: one or several, comma-separated; `before`: numbered
      *  below it (the next page); `q`: the title holds it, any case. */
     /** A page of a repo's pull requests: `before` a number, narrowed as `ChangeQuery` says (`@me`: the caller). */
-    changes: (repo: string, state?: ChangeState | string, page: { before?: number } & ChangeQuery = {}) =>
+    changes: (repo: string, state?: ChangeState | string, page: { before?: number; page?: number } & ChangeQuery = {}) =>
       call<Change[]>(
         "GET",
-        `${rp(repo)}/changes${qs({ state, before: page.before, q: page.q || undefined, author: page.author, label: page.label, review_requested: page.review_requested, draft: page.draft === undefined ? undefined : String(page.draft), assignee: page.assignee, milestone: page.milestone })}`,
+        `${rp(repo)}/changes${qs({ state, before: page.before, q: page.q || undefined, author: page.author, label: page.label, review_requested: page.review_requested, draft: page.draft === undefined ? undefined : String(page.draft), assignee: page.assignee, milestone: page.milestone, sort: page.sort, direction: page.direction, page: page.page })}`,
       ),
     createChange: (repo: string, body: ChangeInput) => call<Change>("POST", `${rp(repo)}/changes`, body),
     /** By per-repo number, or by `chg_…` id (landed events and work items carry ids). */
@@ -2592,7 +2618,7 @@ export function createCodeApi(
 
     /** `state`: one or several, comma-separated (finished ones come newest first); `before`: numbered below it (the next page); `q`: the title holds it. */
     /** A page of a repo's issues, narrowed as `WorkQuery` says (`@me`: the caller; assignee `none`: nobody). */
-    work: (repo: string, q: { state?: WorkState | string; before?: number; limit?: number } & WorkQuery = {}) => call<WorkItem[]>("GET", `${rp(repo)}/work${qs({ ...q, q: q.q || undefined })}`),
+    work: (repo: string, q: { state?: WorkState | string; before?: number; page?: number; limit?: number } & WorkQuery = {}) => call<WorkItem[]>("GET", `${rp(repo)}/work${qs({ ...q, q: q.q || undefined })}`),
     createWork: (repo: string, body: WorkInput) => call<WorkItem>("POST", `${rp(repo)}/work`, body),
     /** The highest-priority open item, leased to `agent`; null when there's nothing to do. */
     claim: (repo: string, agent: string, opts: { labels?: string[]; lease_s?: number } = {}) =>

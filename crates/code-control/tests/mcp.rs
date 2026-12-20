@@ -1630,6 +1630,15 @@ async fn the_flow_guard_refuses_a_marked_tokens_public_comment() {
     let aut = saved["automation"]["id"].as_str().unwrap().to_string();
     let kept: (Option<String>, Option<String>) = a.code.db.sql().query_row("SELECT untrusted_what, private_what FROM mcp_flow_kept WHERE id = ?", [aut.as_str()], |r| Ok((r.get(0)?, r.get(1)?))).unwrap();
     assert_eq!(kept, (Some("list_comments, text by someone outside".into()), Some("read_file".into())));
+    // Its answer says so, as a routine's does; saved again by a person (the operator's own
+    // token, not through MCP), it keeps nothing.
+    let marks = &saved["automation"]["flow_marks"];
+    assert_eq!((marks["untrusted"].as_str(), marks["private"].as_str()), (Some("list_comments, text by someone outside"), Some("read_file")), "{saved}");
+    assert!(marks["why"].as_str().unwrap().contains("until a person saves it in their signed-in session"), "{marks}");
+    let mut again = told.clone();
+    again["revision"] = json!(1);
+    let (s, mine) = a.req("PUT", &format!("/v1/code/agents/ada/automations/{aut}"), Some(again), root).await;
+    assert_eq!((s, mine["automation"].get("flow_marks")), (StatusCode::OK, None), "{mine}");
     let (_, autos) = a.req("GET", "/v1/code/agents/ada/automations", None, root).await;
     assert!(!autos.to_string().contains("nightly"), "{autos}");
     // Each call is a row of ada's audit log, as /v1/mcp's gate writes one: the tool, the token,

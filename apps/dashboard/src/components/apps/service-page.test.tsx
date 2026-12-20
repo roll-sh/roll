@@ -52,7 +52,7 @@ const deploy: Deployment = {
 const later = <T,>() => new Promise<T>(() => {});
 
 // What the next read of deployments does: the real list, or a failure.
-const reads = vi.hoisted(() => ({ deploys: async (): Promise<unknown> => [], alerts: async (): Promise<unknown> => [], acked: [] as string[] }));
+const reads = vi.hoisted(() => ({ deploys: async (): Promise<unknown> => [], alerts: async (): Promise<unknown> => [], acked: [] as string[], env: null as unknown, put: [] as unknown[][] }));
 
 vi.mock("@/lib/apps-api", async (orig) => {
   const real = await orig<typeof import("@/lib/apps-api")>();
@@ -60,7 +60,11 @@ vi.mock("@/lib/apps-api", async (orig) => {
     get: (_, key) =>
       ({
         service: async () => service,
-        environment: async () => env,
+        environment: async () => reads.env ?? env,
+        putEnvironment: async (...a: unknown[]) => {
+          reads.put.push(a);
+          return reads.env ?? env;
+        },
         deploys: () => reads.deploys(),
         alerts: () => reads.alerts(),
         ackAlert: async (_: string, id: string) => {
@@ -153,5 +157,22 @@ describe("ServicePage", () => {
     expect(await screen.findByText(/acknowledged by ada/)).toBeInTheDocument();
     expect(reads.acked).toEqual(["alr_1"]);
     expect(screen.queryByRole("button", { name: "Acknowledge" })).not.toBeInTheDocument();
+  });
+
+  // An environment made before its own data was the default shares production's database: one
+  // quiet line says so, and its action gives it a branch (review 34, product gap 1).
+  it("says an environment shares production's database and gives it its own data", async () => {
+    reads.deploys = async () => [deploy];
+    reads.alerts = async () => [];
+    reads.env = { ...env, name: "staging", shares_production_data: true };
+    render(
+      <MarkStateProvider>
+        <ServicePage id="svc_1" env="staging" />
+      </MarkStateProvider>,
+    );
+    expect(await screen.findByText(/Shares production's database/)).toBeInTheDocument();
+    fireEvent.click(screen.getByRole("button", { name: "Give it its own data" }));
+    expect(reads.put).toEqual([["svc_1", "staging", { data: "branch" }]]);
+    reads.env = null;
   });
 });
