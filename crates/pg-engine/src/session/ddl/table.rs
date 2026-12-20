@@ -299,6 +299,14 @@ fn fk_action(s: &str) -> FkAction {
     }
 }
 
+/// A rewrite waits for every row to pass before storing any. Keep the entries
+/// in insertion order, with the number in each row (a partial index can skip it).
+struct RewriteEntries {
+    data: Vec<u8>,
+    ends: Vec<usize>,
+    counts: Vec<usize>,
+}
+
 impl Ddl<'_, '_> {
     // ── CREATE TABLE ──
 
@@ -3786,7 +3794,9 @@ impl Ddl<'_, '_> {
         let writes = (ix.method == "btree").then(|| crate::exec::sizing::heap_writes(t.oid, &ctx.sess.db)).flatten();
         let parallel = match ((measures && ix.method == "btree") || (writes.is_some() && ix.id != 0)) && !quad {
             true => match super::parbuild::index_workers(self, t, blocks.unwrap_or(0)) {
-                0 => None,
+                // A modelled row-id heap of at least 1 MiB can amortize a linked
+                // run even below the worker threshold. Keep small builds buffered.
+                0 if measures || !t.has_rowid() || blocks.unwrap_or(0) < 128 => None,
                 w => self.build_index_parallel(t, ix, &bix, w, &progress, !measures, given)?,
             },
             false => None,
@@ -3931,6 +3941,26 @@ impl Ddl<'_, '_> {
         .constraint(name)
     }
 
+    /// The same snapshot and TOAST resolution as table_rows, taking a batch of
+    /// stored rows at a time before any rewrite expressions run.
+    fn rewrite_input(&self, t: &Table) -> Result<Vec<(Vec<u8>, Row)>> {
+        let mut scan = self.scan_rows(t).scan;
+        let mut batch = crate::storage::batch::RowBatch::default();
+        let mut rows = Vec::new();
+        loop {
+            batch.clear();
+            scan.fill_batch(&mut batch, 256)?;
+            if batch.is_empty() {
+                return Ok(rows);
+            }
+            for i in 0..batch.len() {
+                self.ctx.check()?;
+                let (key, bytes) = batch.get(i);
+                rows.push((key.to_vec(), crate::exec::scan::decode_table_row(t, bytes)?));
+            }
+        }
+    }
+
     /// Rewrite every row of `old` into the layout of `new` (re-keying and rebuilding all
     /// indexes). `f` maps an old row to a new one.
     pub(super) fn rewrite(
@@ -3944,7 +3974,7 @@ impl Ddl<'_, '_> {
         if new.oid != old.oid {
             self.adopt_latest(new)?;
         }
-        let mut rows = self.table_rows(old)?;
+        let mut rows = self.rewrite_input(old)?;
         // The rows keep their places in the heap: the rewrite PostgreSQL does too happens at
         // the end of the ALTER TABLE (ATRewriteTables), which lays the heap out afresh from
         // them. When this ALTER will (`rewrite_later`), they are laid out so here, as they are
@@ -3966,9 +3996,7 @@ impl Ddl<'_, '_> {
         b.cat = Arc::new(cat2);
         let nt = Arc::new(new.clone());
         let bixs = b.bound_indexes(&nt)?;
-        let mut seen: Vec<HashSet<Vec<u8>>> = vec![HashSet::new(); bixs.len()];
-        let rowid_seq = rowid_sequence(new);
-        let mut written = Vec::with_capacity(rows.len());
+        let mut written = saved.needs_rekey().then(|| Vec::with_capacity(rows.len()));
         // A NOT VALID not-null isn't checked by a rewrite.
         let invalid_nn: Vec<usize> = new
             .constraints
@@ -3981,33 +4009,42 @@ impl Ddl<'_, '_> {
             .collect();
         // (With new row ids every key written is new, a row's and its entries': through the
         // sink, `with_bulk_sink`.)
-        let out = self.rewrite_rows(new, rows, &f, &bixs, &rowid_seq, &invalid_nn, &mut seen, &mut written)?;
-        crate::exec::sizing::reattach(new, saved, &written, &self.ctx.sess.db);
+        let entries = self.rewrite_rows(new, &mut rows, &f, &bixs, &invalid_nn, written.as_mut())?;
+        crate::exec::sizing::reattach(new, saved, written.as_deref().unwrap_or_default(), &self.ctx.sess.db);
+        drop(written);
         // (The end of the ALTER's layout: `rewrite_heap_rows`.)
-        let (tids, kept) = if fresh {
-            let rows: Vec<(Vec<u8>, Row)> = out.iter().map(|r| (r.0.clone(), r.1.clone())).collect();
-            // (Kept for the end of the ALTER's measure where the keys are row ids: in heap order.)
-            (crate::exec::sizing::loaded(new, &rows, false, self.ctx), new.has_rowid().then_some(rows))
+        let tids = if fresh {
+            crate::exec::sizing::loaded(new, &rows, false, self.ctx)
         } else {
-            (Vec::new(), None)
+            Vec::new()
         };
+        let keep = fresh && new.has_rowid();
         let ctx = self.ctx;
         with_bulk_sink(ctx, new.has_rowid(), |sink| {
             let xid = ctx.txn.borrow_mut().cur_xid();
-            for (i, (dkey, nr, entries)) in out.into_iter().enumerate() {
+            let mut start = 0;
+            let mut ends = entries.ends.into_iter();
+            for (i, ((dkey, nr), count)) in rows.iter_mut().zip(entries.counts).enumerate() {
                 let mut txn = ctx.txn.borrow_mut();
-                for k in entries {
+                for _ in 0..count {
+                    let end = ends.next().expect("an entry for this row");
+                    let key = &entries.data[start..end];
                     if sink {
-                        txn.put_fresh(k, dkey.clone())?;
+                        txn.put_fresh_parts(key, dkey, &[])?;
                     } else {
-                        txn.put(k, dkey.clone())?;
+                        txn.put(key.to_vec(), dkey.clone())?;
                     }
+                    start = end;
                 }
+                let dkey = if keep { dkey.clone() } else { std::mem::take(dkey) };
                 let tid = tids.get(i).copied();
                 if sink {
-                    crate::exec::toast::put_new_row(new, dkey, &nr, xid, tid, &mut txn)?;
+                    crate::exec::toast::put_new_row(new, dkey, nr, xid, tid, &mut txn)?;
                 } else {
-                    crate::exec::toast::put_row(new, dkey, &nr, xid, tid, &mut txn)?;
+                    crate::exec::toast::put_row(new, dkey, nr, xid, tid, &mut txn)?;
+                }
+                if !keep {
+                    *nr = Vec::new();
                 }
             }
             Ok(())
@@ -4015,30 +4052,42 @@ impl Ddl<'_, '_> {
         if fresh {
             self.laid_out.push((new.oid, Arc::new(new.clone())));
         }
-        if let Some(rows) = kept {
+        if keep {
             self.laid_out_rows.push((new.oid, rows));
         }
         Ok(())
     }
 
-    /// `rewrite`'s rows: each mapped by `f`, checked, given its key (`written`: old key, new
-    /// key) and its index entries' keys, in `rows`' order; written by the caller once every
-    /// row has passed (data key, row, entry keys).
-    #[allow(clippy::too_many_arguments, clippy::type_complexity)]
+    /// Map the rows in place and collect their index entries. The caller only
+    /// stores them once every row has passed. A modelled heap also needs the
+    /// old-to-new keys to move its existing rows and TOAST records.
     fn rewrite_rows(
         &mut self,
         new: &Table,
-        rows: Vec<(Vec<u8>, Row)>,
+        rows: &mut [(Vec<u8>, Row)],
         f: &impl Fn(Row) -> Result<Row>,
         bixs: &[BoundIndex],
-        rowid_seq: &Sequence,
         invalid_nn: &[usize],
-        seen: &mut [HashSet<Vec<u8>>],
-        written: &mut Vec<(Vec<u8>, Vec<u8>)>,
-    ) -> Result<Vec<(Vec<u8>, Row, Vec<Vec<u8>>)>> {
-        let mut out = Vec::with_capacity(rows.len());
+        mut written: Option<&mut Vec<(Vec<u8>, Vec<u8>)>>,
+    ) -> Result<RewriteEntries> {
+        let rowid_seq = rowid_sequence(new);
+        let mut entries = RewriteEntries { data: Vec::new(), ends: Vec::new(), counts: Vec::with_capacity(rows.len()) };
+        let mut indexes: Vec<_> = bixs.iter().map(|b| {
+            let stores = crate::exec::scan::stores_entries(b) && !crate::ext::index_am::is_native(&self.cat, &b.index.method);
+            let columns = if stores && b.predicate.is_none() {
+                b.keys.iter().map(|k| match k {
+                    Expr::Col(i, _) if *i < new.columns.len() => Some(*i),
+                    _ => None,
+                }).collect::<Option<Vec<_>>>()
+            } else {
+                None
+            };
+            let dup = b.index.unique.then(|| dup_colls(&self.cat, new, b));
+            let capacity = if b.index.unique && b.predicate.is_none() { rows.len() } else { 0 };
+            (b, stores, columns, dup, hashbrown::HashSet::with_capacity(capacity))
+        }).collect();
         for (okey, row) in rows {
-            let mut nr = f(row)?;
+            let mut nr = f(std::mem::take(row))?;
             nr.resize(new.columns.len(), Value::Null);
             for (i, c) in new.columns.iter().enumerate() {
                 if c.not_null && !c.dropped && !invalid_nn.contains(&i) && nr[i].is_null() {
@@ -4054,32 +4103,53 @@ impl Ddl<'_, '_> {
                 }
             }
             let rowid = if new.has_rowid() {
-                Some(self.ctx.sess.db.nextval(rowid_seq)?)
+                Some(self.ctx.sess.db.nextval(&rowid_seq)?)
             } else {
                 None
             };
             let dkey = data_key(new, &nr, rowid);
-            let mut entries = Vec::new();
-            for (n, bix) in bixs.iter().enumerate() {
+            let before = entries.ends.len();
+            for (bix, stores, columns, dup, seen) in &mut indexes {
+                let ix = &bix.index;
+                if let Some(cols) = columns {
+                    // A stored index has a nonzero id, so its unique key has the
+                    // entry's collations and ends just before the data key suffix.
+                    let start = entries.data.len();
+                    let vals = || cols.iter().map(|&i| &nr[i]);
+                    crate::exec::scan::index_entry_key_of(&mut entries.data, new, ix, vals(), &dkey, &bix.colls);
+                    let end = entries.data.len();
+                    if ix.unique && (ix.nulls_not_distinct || !vals().any(Value::is_null))
+                        && !seen.insert(entries.data[start..end - (dkey.len() - 8)].to_vec())
+                    {
+                        let values: Vec<_> = vals().cloned().collect();
+                        return Err(self.duplicate_key(new, bix, &values, &ix.name));
+                    }
+                    entries.ends.push(end);
+                    continue;
+                }
                 let Some(vals) = index_values(bix, &nr, self)? else {
                     continue;
                 };
-                if bix.index.unique
-                    && (bix.index.nulls_not_distinct || !vals.iter().any(Value::is_null))
-                    && !seen[n].insert(index_value_prefix(new, &bix.index, &vals, &dup_colls(&self.cat, new, bix)))
+                if let Some(colls) = dup
+                    && (ix.nulls_not_distinct || !vals.iter().any(Value::is_null))
+                    && !seen.insert(index_value_prefix(new, ix, &vals, colls))
                 {
-                    return Err(self.duplicate_key(new, bix, &vals, &bix.index.name));
+                    return Err(self.duplicate_key(new, bix, &vals, &ix.name));
                 }
-                // (A native method's index is built again after the statement.)
-                if crate::exec::scan::stores_entries(bix) && !crate::ext::index_am::is_native(&self.cat, &bix.index.method) {
-                    entries.push(index_entry_key(new, &bix.index, &vals, &dkey, &bix.colls));
+                if *stores {
+                    crate::exec::scan::index_entry_key_into(&mut entries.data, new, ix, &vals, &dkey, &bix.colls);
+                    entries.ends.push(entries.data.len());
                 }
             }
             crate::repl::log::rewrite_insert(new, &nr, self.ctx)?;
-            written.push((okey, dkey.clone()));
-            out.push((dkey, nr, entries));
+            if let Some(keys) = written.as_deref_mut() {
+                keys.push((std::mem::take(okey), dkey.clone()));
+            }
+            *okey = dkey;
+            *row = nr;
+            entries.counts.push(entries.ends.len() - before);
         }
-        Ok(out)
+        Ok(entries)
     }
 
     /// Store `new`'s rows under the keys its layout gives them: by its primary key's
@@ -6903,29 +6973,7 @@ impl Ddl<'_, '_> {
         }
         // Re-validate constraints with the new type (made anew from their text: errors
         // carry no position).
-        let nt = Arc::new(t.clone());
-        let rules = crate::sql::binder::table_rules(&nt, self.ctx)
-            .map_err(|e| e.without_position())?;
-        for (_, row) in self.table_rows(&t)? {
-            crate::exec::dml::check_row(&rules, &row, self.ctx).map_err(|e| {
-                if e.code == code::CHECK_VIOLATION {
-                    with_failing_row(
-                        Error::new(
-                            code::CHECK_VIOLATION,
-                            format!(
-                                "check constraint of relation \"{}\" is violated by some row",
-                                t.name
-                            ),
-                        ),
-                        &t,
-                        &row,
-                        self.ctx,
-                    )
-                } else {
-                    e
-                }
-            })?;
-        }
+        self.check_rewritten_rows(&t)?;
         Ok(t)
     }
 
@@ -6954,9 +7002,22 @@ impl Ddl<'_, '_> {
             }
             Ok(out)
         })?;
+        self.check_rewritten_rows(t)
+    }
+
+    /// Check the constraints bound over the new types after the rewrite.
+    fn check_rewritten_rows(&self, t: &Table) -> Result<()> {
         let nt = Arc::new(t.clone());
         let rules = crate::sql::binder::table_rules(&nt, self.ctx)
             .map_err(|e| e.without_position())?;
+        // rewrite_rows checked each valid NOT NULL already. Keep the scan when
+        // there is anything else to recheck, including an unvalidated NOT NULL.
+        if rules.rls_checks.is_empty() && rules.checks.is_empty() && rules.view_checks.is_empty()
+            && rules.domain_checks.iter().all(Option::is_none)
+            && !t.constraints.iter().any(|c| !c.validated && matches!(c.kind, ConstraintKind::NotNull { .. }))
+        {
+            return Ok(());
+        }
         for (_, row) in self.table_rows(t)? {
             crate::exec::dml::check_row(&rules, &row, self.ctx).map_err(|e| {
                 if e.code == code::CHECK_VIOLATION {

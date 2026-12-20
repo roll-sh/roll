@@ -13903,6 +13903,19 @@ the merge 0.08, the duplicate check 0.08.
 tuple (0.07 G); `Runs::write_fresh`'s index entries (a load's sink: COPY into an indexed table, 1M
 entries an index) could take the same append: its entries come as (key, [table, tail]) too.
 
+## Modelled integer and date index builds (agent 367, cand/a367, 2026-12-20)
+
+Bulk 100k was below the parallel threshold. On modelled row-id heaps from 128 pages,
+eligible serial builds now use the same linked sorted run with no workers, including the
+serial scan's own writes and its row count on a duplicate. Savepoints keep the old path.
+Both builds reuse the stored integer/date encodings with each prefix's tuple size for
+the model. NULLs and missing columns still use decoded values. The heap supplies TIDs as
+before (stored TIDs can be stale and keymap was under 0.14 G across both loads).
+BENCH has both orders. Lane A was busy, so the -49.6% / -64.5% bulk index and -14.5%
+TPC-H load instruction readings are diagnostic. Full model images match the savepoint path.
+Bulk peak RSS fell. TPC-H peak RSS moved both ways and still needs work.
+The model's second sort, TPC-H COPY (date parsing), generated INSERTs and pgbench init remain.
+
 ## Bulk writes, round 33: index builds' integer keys from the stored rows, the write pass by the entries' sort words; the unowned rows behind, ranked (agent 362)
 
 `cand/a362-2`: one code commit on origin's `994a7bb2b5` and this section, measured on `02ea0b529c`
@@ -46720,6 +46733,18 @@ BENCH has both orders. Plain dist went from 32.983 / 44.582 to 11.387 / 11.390 G
 instructions, peak 595–597 to 372–377 MiB. Diagnostic only at 7.11 foreign cores.
 Still 2.49 G above 18.6's 8.9 G. Next look at duplicate layout and sorting. ALTER TYPE,
 ADD COLUMN volatile and CTAS remain open (baseline 23.715 / 17.137 / 4.774 G).
+
+**CLUSTER batch scan, radix sort and single heap layout** (cand/a364-2, 2026-12-20).
+Read current versions for a plain btree in batches. Sort entry prefixes and row positions,
+breaking ties with the full entry including row id. Keep the general path for heap sorts,
+expressions, primary-key storage and older snapshots. Above the model limit the copy now
+places each tuple directly in its final estimate, sharing lengths with the live heap packer.
+Index builds and storage format are unchanged. big_tables compares all 1,200 TIDs against a
+modelled heap sort at fillfactor 65 with NULLs and long mixed-direction keys. Breaking prefix
+ties by input order fails on row one. Checked builds still verify placement and measures.
+Two plain dist pairs on lane B (3.74 / 3.67 foreign cores) averaged 11.390 to 8.243 G user
+instructions, below the 18.6 reference of 8.9 G. Peak anon + shmem averaged 400 to 365 MiB.
+No timing claim. Next are ALTER TYPE, ADD COLUMN volatile and CREATE TABLE AS.
 
 **parallel_scan's big tables, a tenth the size** (cand/a363-18). tests/parallel_scan.rs is the
 gate's longest binary (361 s on one thread: its tests run one at a time, they read process-wide

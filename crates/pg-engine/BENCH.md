@@ -3424,6 +3424,25 @@ cores on the lane (`lane.sh`), 2.5-3.9 on the server CPUs: instruction counts on
 `cand/a362-4` reads CREATE UNIQUE INDEX 2.527 -> 1.652 G (-34.6%) and CREATE INDEX 2.868 -> 2.245
 G (-21.7%).
 
+## Modelled integer and date index builds (cand/a367, 2026-12-20)
+
+| Plain dist, format 4, lane A, G server user instructions | 9c550d698d | candidate | candidate | 9c550d698d | mean change |
+|---|---:|---:|---:|---:|---:|
+| Bulk 100k CREATE INDEX | 1.139 | 0.574 | 0.574 | 1.139 | -49.6% |
+| Bulk 100k CREATE UNIQUE INDEX | 0.812 | 0.288 | 0.288 | 0.812 | -64.5% |
+| TPC-H SF 0.05 indexes, approximate | 9.797 | 6.536 | 6.436 | 9.804 | -33.8% |
+| TPC-H SF 0.05 load | 25.076 | 21.431 | 21.455 | 25.094 | -14.5% |
+
+| Conditions | Reading |
+|---|---|
+| Foreign cores | 6.97 / 4.10 in the two orders. Above the 1.0 limit, diagnostic counts only. |
+| Versions | Plain dist 9c550d698d and 2c15e4d161 (wip/a367) before replay onto 151a9285f8. No PGO measurement. |
+| Windows | Fresh server per arm, 2 GiB cache, synchronous commit. Server cgroup perf stat per bulk step and TPC-H load. Index split from 20 ms samples and client timings. |
+| Peak RSS through bulk builds / through TPC-H (MiB), in run order | 116.2 then 80.2 then 84.2 then 121.1 / 213.6 then 212.3 then 246.6 then 219.9 |
+| TPC-H alone, B / N, 3.17 foreign cores | Anon + shmem sampled every 20 ms, 84.7 / 93.8 MiB entering the builds, 184.9 / 190.5 peak, 141.8 / 129.4 after. Peak RSS 215.4 / 222.6 MiB. Peak memory remains unsettled. |
+| Checks | Bulk range counts and sums, both index sizes (2,260,992 bytes each), lineitem index pages (376, 262, 828) and 301,216 tuples agreed in all four runs. |
+| PostgreSQL 18.6 profile, same inputs | About 0.44 / 0.41 G on the two bulk indexes, 4.20 G on TPC-H indexes, 15.08 G on load. Sampled instructions at period 4000003, 6.42 foreign cores. |
+
 ## Bulk writes, round 33: index builds' integer keys from the stored rows, the write pass by sort words (2026-12-02, agent 362)
 
 HANDOFF "Bulk writes, round 33" has what changed and why. Lane C, `~/.cache/a362/bench` (agent
@@ -34999,6 +35018,24 @@ the later arms; the counts are the server cgroup's user instructions, and the n1
 | Input | `maint3.sh`, 1M rows COPY, indexes on a and id, 10% deleted, CHECKPOINT, fresh copy per arm |
 | Lane B | 7.11 foreign cores, over 1.0 limit. Diagnostic instruction counts only. Second base high for unknown reason. First base agrees with profiled 32.988 G. |
 | PostgreSQL 18.6 | 8.9 G earlier reference, 9.031 G here at 2.07 foreign cores |
+
+## CLUSTER batch scan, radix sort and single heap layout (cand/a364-2, 2026-12-20)
+
+| Plain dist, format 4, `CLUSTER m USING m_a` | Base 1 | New 1 | New 2 | Base 2 |
+|---|---:|---:|---:|---:|
+| Server cgroup G user instructions, pair 1 | 11.3892 | 8.2436 | 8.2437 | 11.3900 |
+| Server cgroup G user instructions, pair 2 | 11.3900 | 8.2438 | 8.2389 | 11.3900 |
+| Peak anon + shmem MiB, pair 1 | 418.8 | 363.9 | 365.3 | 404.4 |
+| Peak anon + shmem MiB, pair 2 | 407.4 | 365.4 | 366.5 | 369.0 |
+| VmHWM MiB, pair 1 | 445.7 | 393.9 | 401.4 | 434.9 |
+| VmHWM MiB, pair 2 | 434.8 | 402.1 | 401.5 | 433.5 |
+
+| Conditions | Reading |
+|---|---|
+| Builds | `tools/dist.sh`, previous measured base `0d2083266b`, new `12f9ad37ab` with the same delta as `e08ef201fb` |
+| Method | Same maint3 input and window as cand/a364, fresh base copy per arm, 900k live rows, two indexes, 200 ms memory sampling |
+| Lane B foreign cores | 3.74 / 3.67, instruction comparison only |
+| Mean G user instructions | 11.390 to 8.243 (−27.63%), 7.39% below the earlier 8.9 G PostgreSQL 18.6 reference |
 
 ## Static result types: the TPC-H 22 (2026-12-20, agent 352)
 

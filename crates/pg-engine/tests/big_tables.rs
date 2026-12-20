@@ -225,6 +225,41 @@ fn rewrite_past_the_model_measured_from_its_rows() {
     });
 }
 
+/// A partial expression index skips rows between full entries. Check the row
+/// each entry points to after a volatile default and a type conversion, and
+/// that a failed conversion leaves the rebuilt indexes usable.
+#[test]
+fn rewrite_entries_and_constraints() {
+    for limit in [500, 5000] {
+        let dir = tempfile::tempdir().unwrap();
+        let eng = open(dir.path());
+        with_max_versions(limit, || {
+            let mut s = eng.connect(1, "postgres", "postgres", "t").unwrap();
+            run(&mut s, "CREATE SEQUENCE seq;
+                CREATE TABLE rw (id int NOT NULL, a int CHECK (a > 0), b text);
+                INSERT INTO rw SELECT i, i, CASE WHEN i % 2 = 0 THEN 'X' || i END FROM generate_series(1, 1200) i;
+                CREATE INDEX rw_lower ON rw (lower(b)) WHERE b IS NOT NULL;
+                CREATE UNIQUE INDEX rw_id ON rw (id DESC);
+                CREATE UNIQUE INDEX rw_b ON rw (b);
+                ALTER TABLE rw ADD COLUMN n bigint DEFAULT nextval('seq');
+                BEGIN;
+                SAVEPOINT p;
+                ALTER TABLE rw ALTER COLUMN a TYPE bigint USING a + 1;
+                COMMIT");
+            assert_eq!(rows(&mut s, "SELECT count(*) FROM rw WHERE n = id AND a = id + 1"), ["[Int8(1200)]"]);
+            let e = s.query("ALTER TABLE rw ALTER COLUMN a TYPE int USING -a").unwrap_err();
+            assert_eq!(e.code, "23514");
+            let e = s.query("ALTER TABLE rw ALTER COLUMN id TYPE bigint USING id % 10, ALTER COLUMN a TYPE int").unwrap_err();
+            assert_eq!(e.code, "23505");
+            run(&mut s, "SET enable_seqscan = off;\nSET enable_bitmapscan = off");
+            let q = "SELECT n, a FROM rw WHERE b IS NOT NULL AND lower(b) = 'x100'";
+            assert!(rows(&mut s, &format!("EXPLAIN (COSTS OFF) {q}")).join("").contains("rw_lower"));
+            assert_eq!(rows(&mut s, q), ["[Int8(100), Int8(101)]"]);
+            assert_eq!(rows(&mut s, "SELECT n, a FROM rw WHERE id = 99"), ["[Int8(99), Int8(100)]"]);
+        });
+    }
+}
+
 /// CLUSTER of a table past the model, some of its values out of line: its rows stored once,
 /// with the places the rewritten heap gives them (`sizing::clustered_estimate`); debug builds lay
 /// the heap out again after it and check that no row moves (`measure_rewritten_laid`). The rows
@@ -519,6 +554,48 @@ fn integer_key_builds_read_stored_rows() {
         assert_eq!(stats[0], stats[1]);
         assert_eq!(stats[0], stats[2]);
     });
+}
+
+/// A savepoint forces the row-at-a-time build. Compare its entire btree image
+/// (prefix sizes, postings and TIDs included) with both sorted-run builds.
+#[test]
+fn modelled_integer_builds_match_the_serial_tree() {
+    let dir = tempfile::tempdir().unwrap();
+    let eng = open(dir.path());
+    let mut s = eng.connect(1, "postgres", "postgres", "t").unwrap();
+    run(&mut s, "CREATE TABLE mi (id int, a smallint, b bigint, d date, pad text) WITH (autovacuum_enabled = off);
+         INSERT INTO mi SELECT i, CASE WHEN i % 53 <> 0 THEN (i % 23 - 11)::smallint END,
+            (i::bigint - 3000) * 5000000000, date '1990-01-01' + i % 31, repeat('x', 200)
+            FROM generate_series(1, 6000) i;
+         ALTER TABLE mi ADD COLUMN late int DEFAULT 7;
+         UPDATE mi SET late = -1 WHERE id % 17 = 0;
+         SET min_parallel_table_scan_size = 0");
+    let table = table_oid(&mut s, "mi");
+    let mut reference = None;
+    for (workers, savepoint) in [(0, true), (0, false), (2, false)] {
+        run(&mut s, &format!("SET max_parallel_maintenance_workers = {workers}"));
+        if savepoint {
+            run(&mut s, "BEGIN;\nSAVEPOINT build");
+        }
+        run(&mut s, "CREATE INDEX mi_ad ON mi (a, d);
+             CREATE UNIQUE INDEX mi_ab ON mi (a, b);
+             CREATE INDEX mi_late ON mi (id, late)");
+        if savepoint {
+            run(&mut s, "COMMIT");
+        }
+        let mut image = Vec::new();
+        for name in ["mi_ad", "mi_ab", "mi_late"] {
+            let index = table_oid(&mut s, name);
+            pg_engine::exec::sizing::with_btree(table, index, &s.state.db, |b| b.write_image(&mut image)).unwrap();
+        }
+        run(&mut s, "SET enable_seqscan = off");
+        let matches = rows(&mut s, "SELECT id, late FROM mi WHERE id BETWEEN 10 AND 35 ORDER BY id");
+        run(&mut s, "RESET enable_seqscan");
+        let e = s.query("CREATE UNIQUE INDEX mi_bad ON mi (a, d) NULLS NOT DISTINCT").unwrap_err();
+        let result = (image, matches, e.code, e.detail.clone());
+        assert!(reference.get_or_insert_with(|| result.clone()) == &result, "{workers} workers");
+        run(&mut s, "DROP INDEX mi_ad, mi_ab, mi_late");
+    }
 }
 
 /// What bulk statements leave in the heap model when their rows past the first few are

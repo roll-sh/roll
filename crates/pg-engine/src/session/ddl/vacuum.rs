@@ -1689,8 +1689,10 @@ impl Ddl<'_, '_> {
                 rows.push((row, xmin, at..keys.len()));
             }
         }
+        drop((scan, batch));
         let key = |i: usize| &keys[rows[i].2.clone()];
         crate::sort::radix_sort_by(&mut order, |e| e.0, |a, b| a.0.cmp(&b.0).then_with(|| key(a.1).cmp(key(b.1))));
+        drop(keys);
         Ok(order.into_iter().map(|(_, i)| (std::mem::take(&mut rows[i].0), rows[i].1)).unzip())
     }
 
