@@ -1,3 +1,4 @@
+// MEASURING: a change to code-control (reverted before landing).
 //! roll code control plane: owners and repos, changes, work items, checks, previews, the event
 //! feed and the HTTP API (`/v1/code`, `/git`). Code itself lives in code-store; the git wire
 //! protocol is code-git. See docs/code/architecture.md and docs/code/http-api.md.
