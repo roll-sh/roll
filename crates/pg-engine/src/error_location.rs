@@ -142,6 +142,8 @@ const KNOWN: &[(&str, &str, &str, &str, &str, u32)] = &[
     ("42804", "", " cannot be matched", "select_common_type", "parse_coerce.c", 1417),
     ("42601", "VALUES lists must all be the same length", "", "transformValuesClause", "analyze.c", 1600),
     ("42P01", "relation \"", "\" does not exist", "regclassin", "regproc.c", 911),
+    ("23514", "check constraint \"", " is violated by some row", "ATRewriteTable", "tablecmds.c", 6502),
+    ("23505", "could not create unique index \"", "", "comparetup_index_btree_tiebreak", "tuplesortvariants.c", 1686),
     ("23505", "duplicate key value violates unique constraint", "", "_bt_check_unique", "nbtinsert.c", 666),
     ("23502", "null value in column", "violates not-null constraint", "ReportNotNullViolationError", "execMain.c", 2213),
     ("23503", "insert or update on table", "", "ri_ReportViolation", "ri_triggers.c", 2772),
