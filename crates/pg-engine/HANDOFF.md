@@ -28124,6 +28124,30 @@ expectation's relpartbound) and the three sqlbody goldens above; fixed as descri
 - New suites: Knex 3.3.0 (523, identical) and TypeORM 1.1.2 (3,078: 12 differ, all pgvector
   tests that fail on the reference image, which lacks the extension) are in `compat.sh`'s list.
 
+## A set operation's ORDER BY, WITH TIES and INTO; select_common_type's error (agent 361)
+
+cand/a361-56, from a probe of set operations against 18.6 (`~/.cache/a361/so1.sql`, `so2.sql`, `so3.sql`). All
+in the binder (`sql/binder/select.rs` `finish_over_output`, `bind_set_op`, the recursive UNION; `mod.rs`
+`unify`, `unmatched_at`; `expr.rs`) and one message in `types/cast.rs`.
+- `FETCH FIRST n ROWS WITH TIES` over a set operation or a VALUES list failed whatever its ORDER BY ("cannot be
+  specified without ORDER BY clause"): `apply_limit` got no sort keys there; it gets the clause's.
+- A set operation's ORDER BY took any expression over its result columns; 18.6 takes result columns by name or
+  position and refuses the rest once the clause is analyzed ("invalid UNION/INTERSECT/EXCEPT ORDER BY clause",
+  detail, hint, at the first such expression). A VALUES list still sorts by expressions. A position out of
+  range has its position.
+- "UNION types numeric(6,2) and boolean cannot be matched" named the types with their typmods;
+  select_common_type names them alone, in CASE, COALESCE, GREATEST, ARRAY and VALUES too, and there now points
+  at the expression that could not be matched with those before it (a CASE's ELSE counts first).
+- An INTO in an arm that is not the first: 18.6's message. A recursive UNION whose terms' types cannot be
+  matched at all: the UNION's own error at the recursive term's column. `lag` / `lead` with a default of no
+  common type with the value: "function lag(integer, integer, boolean) does not exist".
+- Verbose locations for the four messages (`error_location.rs`).
+Golden `a361_setop_rules` (18.6: 40 errors), the golden suite, three mutants.
+**Left** (gap log): a set operation, ORDER BY or DISTINCT over anonymous records whose columns are of unlike
+types (18.6: "cannot compare dissimilar column types"; roll compares); an INTERSECT's input order on tables
+never analyzed (18.6 goes by each input's estimated groups, roll by rows: the value kept of equal ones that
+differ is then the other input's).
+
 ## A merged UNION's own merge (agent 361)
 
 cand/a361-55, on "A sorted UNION's arms in an index's order, merged as they are read" below. A profile of the
