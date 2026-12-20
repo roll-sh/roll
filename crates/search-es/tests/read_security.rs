@@ -4039,3 +4039,98 @@ async fn a_terms_enum_wildcard_lists_only_what_its_reader_may_enumerate() {
     }
     assert!(failures.is_empty(), "{} rows:\n{}", failures.len(), failures.join("\n"));
 }
+
+/// The alias a linking cluster says it reaches this one by decides how its request's own
+/// `_index` reads here (`alias:index`, as on an Elasticsearch remote's shard), and nothing
+/// else. A bound that reads `_index` (a role query the linked reader carries, the link's
+/// key's access query, the filter of an alias that is all the reader may read) matches the
+/// index's own name whatever alias the linking cluster names: none, its own, another
+/// cluster's, a local index's name, or something that is no alias at all.
+#[tokio::test]
+async fn a_linking_clusters_alias_never_moves_a_bound() {
+    let c = Cluster::in_memory("linkalias").await;
+    for (m, u, b) in [
+        ("PUT", "/items", r#"{"settings":{"number_of_shards":1},"mappings":{"properties":{"tenant":{"type":"keyword"},"n":{"type":"integer"}}}}"#),
+        ("POST", "/_aliases", r#"{"actions":[{"add":{"index":"items","alias":"only-is","filter":{"term":{"_index":"items"}}}},{"add":{"index":"items","alias":"only-not","filter":{"bool":{"must_not":{"term":{"_index":"items"}}}}}}]}"#),
+    ] {
+        let (s, v) = call(&c, m, u, b, None).await;
+        assert!(s < 300, "{m} {u}: {s} {}", v.to_json());
+    }
+    for i in 1..=4 {
+        let doc = format!(r#"{{"tenant":"{}","n":{i}}}"#, if i <= 2 { "a" } else { "b" });
+        assert_eq!(call(&c, "PUT", &format!("/items/_doc/{i}?refresh=true"), &doc, None).await.0, 201);
+    }
+    let key = |access: &str| {
+        let c = &c;
+        let body = format!(r#"{{"name":"link","access":{{"search":[{access}]}}}}"#);
+        async move {
+            let (s, k) = call(c, "POST", "/_security/cross_cluster/api_key", &body, None).await;
+            assert_eq!(s, 200, "{}", k.to_json());
+            format!("ApiKey {}", k.get("encoded").and_then(Value::as_str).unwrap_or_default())
+        }
+    };
+    let plain = key(r#"{"names":["items","only-*"]}"#).await;
+    let by_index = key(r#"{"names":["items"],"query":{"term":{"_index":"items"}}}"#).await;
+    let by_other = key(r#"{"names":["items"],"query":{"term":{"_index":"far:items"}}}"#).await;
+    // A linked cluster's count of `index` for a reader with these role descriptor entries,
+    // naming `alias` (a JSON value: null for none).
+    let count = |key: &str, alias: &str, entry: &str, index: &str, query: &str| {
+        let c = &c;
+        let access = format!(r#"{{"cluster":"home","who":"user [a]","owner":"native:a","alias":{alias},"roles":[{{"r0":{{"cluster":[],"indices":[{entry}]}}}}]}}"#);
+        let mut req = EsRequest::json("POST", &format!("/{index}/_count"), format!(r#"{{"query":{query}}}"#));
+        req.headers.push(("Authorization".into(), key.to_string()));
+        req.headers.push(("x-roll-remote-access".into(), access));
+        async move {
+            let r = search_es::handle(c, req).await;
+            let v = parse(&r.body).ok().flatten().unwrap_or(Value::Null);
+            (r.status, v.get("count").and_then(Value::as_i64), String::from_utf8_lossy(&r.body).into_owned())
+        }
+    };
+    let all = r#"{"match_all":{}}"#;
+    let read = r#"{"names":["items"],"privileges":["read"]}"#;
+    let long = format!("\"{}\"", "a".repeat(300));
+    let aliases = ["null", r#""far""#, r#""other""#, r#""items""#, r#""a:b""#, long.as_str()];
+    let mut failures: Vec<String> = Vec::new();
+    for alias in aliases {
+        // Bounds, each with the count it shows whatever the alias: the reader's role query on
+        // the index's own name and on a qualified one, the key's access query the same, and
+        // the filters of aliases that are all the reader may read.
+        for (what, key, entry, index, want) in [
+            ("a role query on the index's name", &plain, r#"{"names":["items"],"privileges":["read"],"query":{"term":{"_index":"items"}}}"#, "items", 4),
+            ("a role query on a qualified name", &plain, r#"{"names":["items"],"privileges":["read"],"query":{"term":{"_index":"far:items"}}}"#, "items", 0),
+            ("the key's query on the index's name", &by_index, read, "items", 4),
+            ("the key's query on a qualified name", &by_other, read, "items", 0),
+            ("a bounding alias filtered on the index's name", &plain, r#"{"names":["only-is"],"privileges":["read"]}"#, "only-is", 4),
+            ("a bounding alias filtered on not the index's name", &plain, r#"{"names":["only-not"],"privileges":["read"]}"#, "only-not", 0),
+        ] {
+            let (s, n, text) = count(key, alias, entry, index, all).await;
+            if (s, n) != (200, Some(want)) {
+                failures.push(format!("alias {alias}, {what}: {s} {text}, expected {want}"));
+            }
+        }
+        // The request's own `_index`: the name this cluster is reached by, when it is one.
+        let named = match alias {
+            r#""far""# => Some("far"),
+            r#""other""# => Some("other"),
+            r#""items""# => Some("items"),
+            _ => None,
+        };
+        for (pattern, want) in [
+            ("items".to_string(), if named.is_some() { 0 } else { 4 }),
+            ("far:items".to_string(), if named == Some("far") { 4 } else { 0 }),
+            (format!("{}:items", named.unwrap_or("nothing")), if named.is_some() { 4 } else { 0 }),
+        ] {
+            let query = format!(r#"{{"term":{{"_index":"{pattern}"}}}}"#);
+            let (s, n, text) = count(&plain, alias, read, "items", &query).await;
+            if (s, n) != (200, Some(want)) {
+                failures.push(format!("alias {alias}, the request's own _index [{pattern}]: {s} {text}, expected {want}"));
+            }
+        }
+    }
+    assert!(failures.is_empty(), "{} rows:\n{}", failures.len(), failures.join("\n"));
+    // Only a linked cluster's request names an alias: the header without the link's key is
+    // no request of anyone's.
+    let mut req = EsRequest::json("POST", "/items/_count", r#"{"query":{"term":{"_index":"far:items"}}}"#.to_string());
+    req.headers.push(("x-roll-remote-access".into(), r#"{"cluster":"home","alias":"far","roles":[]}"#.to_string()));
+    assert_eq!(search_es::handle(&c, req).await.status, 401);
+}

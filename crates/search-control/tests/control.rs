@@ -7280,11 +7280,11 @@ async fn cross_cluster_search_between_linked_clusters() {
         let e = &e;
         let (near, near_pw) = creds(&e.post("/v1/search/clusters", json!({ "name": "tc-near" })).await);
         let (far, far_pw) = creds(&e.post("/v1/search/clusters", json!({ "name": "tc-far" })).await);
-        let mapping = json!({ "settings": { "number_of_shards": 1 }, "mappings": { "properties": { "tenant": { "type": "keyword" }, "tag": { "type": "keyword" }, "n": { "type": "integer" }, "body": { "type": "text" }, "loc": { "type": "geo_point" } } } });
+        let mapping = json!({ "settings": { "number_of_shards": 1 }, "mappings": { "properties": { "tenant": { "type": "keyword" }, "tag": { "type": "keyword" }, "n": { "type": "integer" }, "body": { "type": "text" }, "loc": { "type": "geo_point" }, "@timestamp": { "type": "date" } } } });
         for (c, pw, who) in [(&far, &far_pw, "far"), (&near, &near_pw, "near")] {
             assert_eq!(e.es(c, pw, Method::PUT, "/items", Some(mapping.clone())).await.0, 200);
             for i in 1..=4 {
-                let doc = json!({ "tenant": if i <= 2 { "a" } else { "b" }, "tag": format!("{who}{i}"), "n": if who == "far" { i } else { 10 + i }, "body": format!("quick {who} fox"), "loc": { "lat": 1, "lon": 1 } });
+                let doc = json!({ "tenant": if i <= 2 { "a" } else { "b" }, "tag": format!("{who}{i}"), "n": if who == "far" { i } else { 10 + i }, "body": format!("quick {who} fox"), "loc": { "lat": 1, "lon": 1 }, "@timestamp": format!("2026-01-0{i}T00:00:00Z") });
                 assert_eq!(e.es(c, pw, Method::PUT, &format!("/items/_doc/{}{i}?refresh=true", &who[..1]), Some(doc)).await.0, 201);
             }
         }
@@ -7417,6 +7417,61 @@ async fn cross_cluster_search_between_linked_clusters() {
         for user in ["norem", "farq"] {
             let (s, bytes) = tile(user, "/far:items/_mvt/loc/0/0/0").await;
             assert!(s == 200 && !bytes.contains("far:items") && !bytes.contains("far1"), "a tile over a link the reader has no privilege on, {user}: {s}, {} bytes", bytes.len());
+        }
+
+        // `_index` over a link reads `alias:index` on the remote's shards, as on Elasticsearch
+        // (run on the two linked nodes): the bare name matches nothing there, the qualified
+        // one and a pattern of it do, and a sort, an aggregation key and a script see the
+        // same name the hit shows.
+        let total = |v: &Value| v["hits"]["total"]["value"].as_i64();
+        for (index, query, want) in [
+            ("far:items", json!({ "term": { "_index": "items" } }), 0),
+            ("far:items", json!({ "term": { "_index": "far:items" } }), 4),
+            ("far:items", json!({ "wildcard": { "_index": "f*:it*" } }), 4),
+            ("far:items", json!({ "terms": { "_index": ["other:items", "items"] } }), 0),
+            ("items,far:items", json!({ "term": { "_index": "far:items" } }), 4),
+            ("items,far:items", json!({ "term": { "_index": "items" } }), 4),
+        ] {
+            let path: &'static str = if index == "far:items" { "/far:items/_search" } else { "/items,far:items/_search" };
+            let (s, v) = as_user("full", Method::POST, path, Some(json!({ "query": query.clone(), "sort": [{ "n": "asc" }] }))).await;
+            assert_eq!((s, total(&v)), (200, Some(want)), "{index} {query}: {v}");
+            // Each side's own documents: the qualified name is the remote's, the bare the local's.
+            if index == "items,far:items" {
+                let side = if query["term"]["_index"] == "far:items" { "f" } else { "n" };
+                assert!(ids(&v).iter().all(|i| i.starts_with(side)), "{query}: {v}");
+            }
+        }
+        let (s, v) = as_user("full", Method::POST, "/items,far:items/_search", Some(json!({ "size": 3, "sort": [{ "_index": "desc" }, { "n": "asc" }], "aggs": { "i": { "terms": { "field": "_index" } } } }))).await;
+        assert_eq!((s, &v["aggregations"]["i"]["buckets"]), (200, &json!([{ "key": "far:items", "doc_count": 4 }, { "key": "items", "doc_count": 4 }])), "aggregation keys: {v}");
+        assert_eq!(v["hits"]["hits"].as_array().map(|h| h.iter().map(|x| (x["_index"].clone(), x["sort"].clone())).collect::<Vec<_>>()), Some(vec![(json!("items"), json!(["items", 11])), (json!("items"), json!(["items", 12])), (json!("items"), json!(["items", 13]))]), "a sort on _index: {v}");
+        let (s, v) = as_user("full", Method::POST, "/far:items/_search", Some(json!({ "size": 1, "sort": [{ "n": "asc" }], "_source": false, "fields": ["_index"], "script_fields": { "i": { "script": "doc['_index'].value" } } }))).await;
+        assert_eq!((s, &v["hits"]["hits"][0]["fields"]), (200, &json!({ "_index": ["far:items"], "i": ["far:items"] })), "a script and a field read of _index: {v}");
+        // An EQL sequence finds its events there (they were "missing": its fetch names them by
+        // `far:items`).
+        let (s, v) = as_user("full", Method::POST, "/far:items/_eql/search", Some(json!({ "query": "sequence [any where n == 1] [any where n == 2]" }))).await;
+        let events: Vec<(String, String)> = v["hits"]["sequences"][0]["events"].as_array().map(|a| a.iter().map(|x| (x["_index"].as_str().unwrap_or_default().to_string(), x["_id"].as_str().unwrap_or_default().to_string())).collect()).unwrap_or_default();
+        assert_eq!((s, events), (200, vec![("far:items".to_string(), "f1".to_string()), ("far:items".to_string(), "f2".to_string())]), "an EQL sequence over the link: {v}");
+        // A restriction that reads `_index` is the index's own, on the remote as here: a role
+        // query in `remote_indices` on the bare name shows its documents, one on the
+        // qualified name none (as on Elasticsearch).
+        for (name, on, want) in [("idxq", "items", 4), ("idxqq", "far:items", 0)] {
+            let role = json!({ "indices": [], "remote_indices": [{ "clusters": ["far"], "names": ["items"], "privileges": ["read"], "query": { "term": { "_index": on } } }] });
+            assert_eq!(e.es(&near, &near_pw, Method::PUT, &format!("/_security/role/{name}"), Some(role)).await.0, 200);
+            assert_eq!(e.es(&near, &near_pw, Method::PUT, &format!("/_security/user/{name}"), Some(json!({ "password": "pass-word-9", "roles": [name] }))).await.0, 200);
+            let who = format!("{name}@{near}");
+            let (s, v) = e.es(&who, "pass-word-9", Method::POST, "/far:items/_search", Some(json!({}))).await;
+            assert_eq!((s, total(&v)), (200, Some(want)), "a role query on _index [{on}]: {v}");
+        }
+        // An alias's filter on the remote that reads `_index` is the request's reading too,
+        // as on Elasticsearch: `alias:index` on the remote's shard.
+        let aliases = json!({ "actions": [
+            { "add": { "index": "items", "alias": "items-is", "filter": { "term": { "_index": "items" } } } },
+            { "add": { "index": "items", "alias": "items-not", "filter": { "bool": { "must_not": { "term": { "_index": "items" } } } } } },
+        ] });
+        assert_eq!(e.es(&far, &far_pw, Method::POST, "/_aliases", Some(aliases)).await.0, 200);
+        for (alias, want) in [("/far:items-is/_search", 0), ("/far:items-not/_search", 4)] {
+            let (s, v) = e.es(&near, &near_pw, Method::POST, alias, Some(json!({}))).await;
+            assert_eq!((s, total(&v)), (200, Some(want)), "{alias}, the owner: {v}");
         }
 
         // A leg the remote refuses follows `skip_unavailable` as one it can't reach does: a
