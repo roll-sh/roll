@@ -266,6 +266,51 @@ fn rewrite_entries_and_constraints() {
     }
 }
 
+/// After ALTER, the same btree built with an always-true predicate under
+/// a savepoint goes through the general write and measure paths. Compare
+/// its pages, TIDs, duplicate keys and included NULLs after a restart.
+#[test]
+fn rewrite_index_pages_and_entries() {
+    let rewritten = |general| with_max_versions(500, || {
+        let dir = tempfile::tempdir().unwrap();
+        let eng = with_txn_spill_bytes(1 << 16, || open(dir.path()));
+        let mut s = eng.connect(1, "postgres", "postgres", "t").unwrap();
+        run(&mut s, "CREATE TABLE rw (id int NOT NULL, k text, b text, payload text) WITH (fillfactor=60, autovacuum_enabled=off);
+            INSERT INTO rw SELECT i, CASE WHEN i % 11 <> 0 THEN repeat('x', 32) || (i % 7)::text END,
+                CASE WHEN i % 3 <> 0 THEN repeat('b', i % 180) END,
+                repeat('v', CASE WHEN i % 91 = 0 THEN 5000 ELSE i % 100 END) FROM generate_series(1, 1500) i;
+            CREATE UNIQUE INDEX rw_id ON rw (id DESC)");
+        let predicate = if general { "WHERE id > 0" } else { "" };
+        run(&mut s, &format!("CREATE INDEX rw_k ON rw (k DESC NULLS LAST) INCLUDE (b) {predicate}"));
+        run(&mut s, "BEGIN");
+        if general {
+            run(&mut s, "SAVEPOINT p");
+        }
+        run(&mut s, "ALTER TABLE rw ALTER COLUMN id TYPE bigint USING 1501 - id;
+            COMMIT");
+        let stats = rows(&mut s, "SELECT relname, relpages, reltuples FROM pg_class WHERE relname IN ('rw', 'rw_k', 'rw_id') ORDER BY 1");
+        drop(s);
+        eng.shutdown();
+        let eng = open(dir.path());
+        let mut s = eng.connect(1, "postgres", "postgres", "t").unwrap();
+        run(&mut s, "SET enable_seqscan = off;
+            SET enable_bitmapscan = off");
+        let q = "SELECT id, ctid, length(b), length(payload) FROM rw WHERE id > 0 AND k = 'xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx2'";
+        assert!(rows(&mut s, &format!("EXPLAIN (COSTS OFF) {q}")).join("").contains("rw_k"));
+        let mut by_index = rows(&mut s, q);
+        by_index.sort();
+        run(&mut s, "RESET enable_seqscan;
+            SET enable_indexscan = off;
+            SET enable_indexonlyscan = off");
+        let mut by_heap = rows(&mut s, q);
+        by_heap.sort();
+        assert_eq!(by_index, by_heap);
+        assert!(by_index.len() > 100);
+        (stats, by_index)
+    });
+    assert_eq!(rewritten(false), rewritten(true));
+}
+
 /// CLUSTER of a table past the model, some of its values out of line: its rows stored once,
 /// with the places the rewritten heap gives them (`sizing::clustered_estimate`); debug builds lay
 /// the heap out again after it and check that no row moves (`measure_rewritten_laid`). The rows

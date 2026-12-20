@@ -5858,6 +5858,31 @@ pub fn loaded(
     tids
 }
 
+/// Placement for ALTER when the row count already decides that the heap
+/// will be estimated. The same tuple length also gives the live pages that
+/// `measure_rows_from` packs for its index statistics. A dropped or virtual
+/// column may be sized differently by that pass.
+pub(crate) fn loaded_rewrite(t: &Table, rows: &[(Vec<u8>, Vec<Value>)], ctx: &ExecCtx) -> (Vec<Tid>, Option<i32>) {
+    if rows.len() <= max_versions() || (t.indexes.is_empty() && t.pkey_index.is_none()) || t.columns.iter().any(|c| c.dropped || c.virtual_gen) {
+        return (loaded(t, rows, false, ctx), None);
+    }
+    let mut load = Loading::start(t, false, rows.is_sorted_by(|a, b| a.0 < b.0));
+    load.begin_estimate(ctx);
+    let mut tids = Vec::with_capacity(rows.len());
+    let mut packer = relsize::HeapPacker::default();
+    let pinned = HashSet::new();
+    let text = |v: &Value, ty: &DataType| crate::types::text::format_value(v, ty, ctx.fmt());
+    for (key, row) in rows {
+        let raw = row_len(t, row, &text);
+        note_compression_len(t, row, Some(key), ctx, Some(raw));
+        let len = layout_len(t, row, ctx, &pinned, Some(raw)).0;
+        packer.push(relsize::heap_tuple_of_len(len));
+        tids.push(load.place(key, len));
+    }
+    load.finish(ctx);
+    (tids, Some(packer.pages()))
+}
+
 /// A new heap's rows taken as they come (`loaded`'s, streamed: CREATE TABLE AS writing each
 /// row as its query returns it). Its rows are kept (key, length, values going out of line)
 /// until their number passes `max_versions`: then the estimate places them all, and each row
@@ -5918,22 +5943,32 @@ impl<'t> Loading<'t> {
             }
             self.last = Some(key.to_vec());
         }
-        if let Some((est, bulk, txn)) = &mut self.est {
-            let tid = est.add_in(len, heap_fillfactor(self.t), Some((bulk, (self.t.oid, *txn))), Put::Row(Some(key)));
-            est.writes += 1;
-            return vec![tid.expect("a fresh heap places every row")];
+        if self.est.is_some() {
+            return vec![self.place(key, len)];
         }
         self.buf.push((key.to_vec(), len, exts));
         if self.buf.len() <= max_versions() {
             return Vec::new();
         }
+        self.begin_estimate(ctx);
+        std::mem::take(&mut self.buf).into_iter().map(|(k, len, _)| self.place(&k, len)).collect()
+    }
+
+    fn place(&mut self, key: &[u8], len: usize) -> Tid {
+        let (est, bulk, txn) = self.est.as_mut().expect("loading into an estimate");
+        let tid = est.add_in(len, heap_fillfactor(self.t), Some((bulk, (self.t.oid, *txn))), Put::Row(Some(key)));
+        est.writes += 1;
+        tid.expect("a fresh heap places every row")
+    }
+
+    fn begin_estimate(&mut self, ctx: &ExecCtx) {
         // Too big to model: each row's TID as the estimate places it, for the caller to
         // store with it (as a modelled heap's), so its ctid and heap order are PostgreSQL's
         // whatever the table's key. Rows in key order are as stored.
         // (A bulk insert skipping the free space map, as the modelled heap's: its
         // extensions' pages past the last row stay new.)
         let ff = heap_fillfactor(self.t);
-        let mut est = EstHeap {
+        let est = EstHeap {
             order: if self.in_order { EstOrder::InOrder } else { EstOrder::Placed },
             ..EstHeap::default()
         };
@@ -5941,16 +5976,7 @@ impl<'t> Loading<'t> {
         let txn = ctx.txn.borrow().id;
         let mut bulk: FastMap<(u32, u64), Bulk> = FastMap::default();
         bulk.insert((self.t.oid, txn), Bulk { mode: InsertMode::bulk().with_fillfactor(ff), defer: None });
-        let tids = std::mem::take(&mut self.buf)
-            .into_iter()
-            .map(|(k, len, _)| {
-                let tid = est.add_in(len, ff, Some((&mut bulk, (self.t.oid, txn))), Put::Row(Some(&k)));
-                est.writes += 1;
-                tid.expect("a fresh heap places every row")
-            })
-            .collect();
         self.est = Some((est, bulk, txn));
-        tids
     }
 
     /// The load's end: an estimated heap's estimate installed; else the rows modelled, their

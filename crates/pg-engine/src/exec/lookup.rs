@@ -350,6 +350,18 @@ enum Add {
     Bad,
 }
 
+/// The stored values for both a lookup's filter and its decoder. When
+/// values_at finds the header end within ten bytes of varints, none can
+/// overflow get_varint. Leave longer headers, external values and rows
+/// without a header to the regular reader.
+#[inline]
+fn lookup_data(bytes: &[u8]) -> crate::error::Result<&[u8]> {
+    if let Some(at) = crate::storage::cols::values_at(&bytes[..bytes.len().min(11)]) {
+        return Ok(&bytes[at..]);
+    }
+    super::scan::row_data(bytes)
+}
+
 /// One nested loop's inner index scans.
 pub struct Lookup {
     store: Arc<Store>,
@@ -953,38 +965,44 @@ impl Lookup {
     /// Stored row `bytes` appended to `out` as `Decode::row` makes it: the table's columns,
     /// those not needed NULL (Err: it didn't decode; nothing appended).
     fn decode_into(&self, bytes: &[u8], out: &mut Vec<Value>) -> crate::error::Result<()> {
-        use crate::storage::row::{decode_value, skip_value_fast};
+        self.decode_data(lookup_data(bytes)?, out)
+    }
+
+    fn decode_data(&self, data: &[u8], out: &mut Vec<Value>) -> crate::error::Result<()> {
+        Self::append_values(data, self.last, self.decode.need.as_deref(), &self.decode.missing, out)
+    }
+
+    fn append_values(data: &[u8], last: usize, need: Option<&[bool]>, missing: &[Option<Value>], out: &mut Vec<Value>) -> crate::error::Result<()> {
         use super::pipe::put;
-        let data = super::scan::row_data(bytes)?;
+        use crate::storage::cols::{decode_value_fast, skip};
         let base = out.len();
         // (The row's values NULL, then those decoded put in their places: no push a value.)
-        super::pipe::nulls(out, self.width);
+        super::pipe::nulls(out, missing.len());
         let r = (|| {
             let row = &mut out[base..];
             let mut pos = 0;
             let n = crate::storage::sst::get_varint(data, &mut pos)? as usize;
-            let walk = self.last.min(n);
-            match self.decode.need.as_deref() {
+            let walk = last.min(n);
+            match need {
                 Some(need) => {
                     for (i, &want) in need[..walk].iter().enumerate() {
                         if want {
-                            put(row, i, decode_value(data, &mut pos)?);
+                            put(row, i, decode_value_fast(data, &mut pos)?);
                         } else {
-                            skip_value_fast(data, &mut pos)?;
+                            skip(data, &mut pos)?;
                         }
                     }
                 }
                 None => {
                     for i in 0..walk {
-                        put(row, i, decode_value(data, &mut pos)?);
+                        put(row, i, decode_value_fast(data, &mut pos)?);
                     }
                 }
             }
             // (The columns past the walk NULL; one added since the row was stored, and
             // needed, its value.)
-            for i in n.min(self.width)..self.width {
-                let needed = self.decode.need.as_deref().is_none_or(|nd| nd[i]);
-                if let Some(v) = self.decode.missing[i].as_ref().filter(|_| needed) {
+            for (i, default) in missing.iter().enumerate().skip(n) {
+                if let Some(v) = default.as_ref().filter(|_| need.is_none_or(|nd| nd[i])) {
                     put(row, i, v.clone());
                 }
             }
@@ -996,15 +1014,16 @@ impl Lookup {
         r
     }
 
-    /// Stored row `bytes` appended to `out` (`decode_into`) when it passes the inner scan's
+    /// Stored row `bytes` appended to `out` when it passes the inner scan's
     /// filter and the join condition with outer row `l`: over the stored values first
     /// (`stored`: a row turned away there isn't decoded; a row stored without a header too,
     /// as a bulk load writes them), else over the row.
     fn add(&self, l: &[Value], bytes: &[u8], out: &mut Vec<Value>) -> Add {
+        let Ok(data) = lookup_data(bytes) else { return Add::Bad };
         let mut checked = false;
         if let Some((c, whole)) = &self.stored
             && !crate::storage::toast::has_external(bytes)
-            && let Some(pass) = super::scan::row_data(bytes).ok().and_then(|d| c.passes_with(d, l))
+            && let Some(pass) = c.passes_with(data, l)
         {
             if !pass {
                 return Add::Out;
@@ -1012,7 +1031,7 @@ impl Lookup {
             checked = *whole;
         }
         let base = out.len();
-        if self.decode_into(bytes, out).is_err() {
+        if self.decode_data(data, out).is_err() {
             return Add::Bad;
         }
         let got = {
@@ -2243,6 +2262,65 @@ fn plain_index_scan(s: &ScanPlan, ctx: &super::ExecCtx) -> bool {
 mod tests {
     use crate::storage::{Store, StoreOptions};
     use bytes::Bytes;
+
+    /// Compare encoded results to check both value and scale, with and
+    /// without a projection, and roll back partial rows on truncation.
+    #[test]
+    fn lookup_reads_stored_values() {
+        use crate::storage::row::{self, ROW_HEADER, ROW_HEADER_TID};
+        use crate::storage::sst::put_varint;
+        use crate::types::Value;
+        let mut row = vec![Value::Int4(-1), Value::Int8(i64::MIN), Value::Date(42), Value::Null, Value::text("misc")];
+        for s in ["-3.00", "0.000", "127", "128", "-32769", "-9223372036854775808", "9223372036854775808",
+            "-170141183460469231731687303715884105728", "170141183460469231731687303715884105728", "NaN"] {
+            row.push(Value::numeric(s.parse().unwrap()));
+        }
+        row.push(Value::numeric(format!("0.{}1", "0".repeat(130)).parse().unwrap()));
+        row.push(Value::numeric("-128".parse().unwrap()));
+        let data = row::encode_row(&row);
+        for mut b in [vec![], vec![ROW_HEADER], vec![ROW_HEADER_TID], vec![row::ROW_HEADER_EXT]] {
+            if !b.is_empty() {
+                put_varint(&mut b, 32768);
+                if b[0] == ROW_HEADER_TID {
+                    put_varint(&mut b, 129);
+                    put_varint(&mut b, 7);
+                }
+            }
+            b.extend_from_slice(&data);
+            assert_eq!(super::lookup_data(&b).unwrap(), data);
+        }
+        let mut long = vec![ROW_HEADER_TID];
+        for v in [u64::MAX, 129, 1] {
+            put_varint(&mut long, v);
+        }
+        long.extend_from_slice(&data);
+        assert_eq!(super::lookup_data(&long).unwrap(), data);
+        let mut invalid = vec![ROW_HEADER];
+        invalid.extend_from_slice(&[0x80; 10]);
+        invalid.push(0);
+        assert!(super::lookup_data(&invalid).is_err());
+        let mut missing = vec![None; row.len()];
+        missing.push(Some(Value::Int4(7)));
+        let need: Vec<_> = (0..missing.len()).map(|i| i % 3 != 2).collect();
+        for mask in [None, Some(need.as_slice())] {
+            let mut got = vec![Value::Int4(123)];
+            let mut want = got.clone();
+            let last = mask.map_or(missing.len(), |m| m.iter().rposition(|&x| x).unwrap() + 1);
+            let mut decoded = match mask {
+                None => row::decode_row(&data).unwrap(),
+                Some(m) => row::decode_row_need(&data, m).unwrap(),
+            };
+            want.append(&mut decoded);
+            want.push(if mask.is_none_or(|m| m[row.len()]) { Value::Int4(7) } else { Value::Null });
+            super::Lookup::append_values(&data, last, mask, &missing, &mut got).unwrap();
+            assert_eq!(row::encode_row(&got), row::encode_row(&want));
+        }
+        let mut out = vec![Value::Int4(123)];
+        for end in 0..data.len() {
+            assert!(super::Lookup::append_values(&data[..end], missing.len(), None, &missing, &mut out).is_err());
+            assert!(matches!(&out[..], [Value::Int4(123)]));
+        }
+    }
 
     /// A unique key's probe whose first visible entry names a row the snapshot doesn't see
     /// reads the range as a scan: a later entry under the key, whose row the snapshot sees,

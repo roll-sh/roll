@@ -297,6 +297,34 @@ fn put_typed(col: &mut Col, r: usize, own: &mut Vec<u8>, data: &[u8], pos: &mut 
     true
 }
 
+/// Read the common fixed-width values and short decimals in the column
+/// walk. As in row::decode_value, the numeric is signed and keeps its scale.
+#[inline(always)]
+pub(crate) fn decode_value_fast(data: &[u8], pos: &mut usize) -> Result<Value> {
+    let p = *pos;
+    match data.get(p) {
+        Some(&(tag::INT4 | tag::DATE)) if p + 5 <= data.len() => {
+            let v = i32::from_le_bytes(data[p + 1..p + 5].try_into().unwrap());
+            *pos = p + 5;
+            return Ok(if data[p] == tag::INT4 { Value::Int4(v) } else { Value::Date(v) });
+        }
+        Some(&tag::INT8) if p + 9 <= data.len() => {
+            let v = i64::from_le_bytes(data[p + 1..p + 9].try_into().unwrap());
+            *pos = p + 9;
+            return Ok(Value::Int8(v));
+        }
+        Some(&tag::NUMERIC) if p + 3 <= data.len() && data[p + 1] < 128 && data[p + 2] <= 16 => {
+            let n = data[p + 2] as usize;
+            if let Some(v) = num_bytes(data, p + 3, n) {
+                *pos = p + 3 + n;
+                return Ok(Value::numeric(crate::types::Numeric::from_parts(v.into(), data[p + 1] as u32)));
+            }
+        }
+        _ => {}
+    }
+    super::row::decode_value(data, pos)
+}
+
 /// `row::skip_value_fast` with numerics and short strings stepped over in place too.
 #[inline(always)]
 pub(crate) fn skip(data: &[u8], pos: &mut usize) -> Result<()> {

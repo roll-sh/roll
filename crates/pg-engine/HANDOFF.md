@@ -41367,6 +41367,20 @@ unit tests and `parallel_scan`, switch off and on: pass.
 with them (an encoder round, or where the rewrite encodes) is the coordinator's decision. The
 default stays off.
 
+## Row decoding in index lookups (agent 365, cand/a365-3, 2026-12-20)
+
+The SF1 profiles put filtering and decoding in Lookup::add at 13% of q02 and 17% of q11,
+about 1,190 instructions per partsupp row in each. Finding its block cost 230. Deferred
+interpolation to tackle the larger cost. Share the start of the row's values between
+filter and decoder. Use cols::values_at within the varint limit and read integers, dates
+and short numerics in the column walk. Other headers and values use the general reader.
+BENCH "Row decoding in index lookups" has the plain dist pairs at 0.57 / 0.67 foreign cores.
+q02 −4.00%, q11 −5.25%, q20 −1.44%, q08 −2.32% (0.993× 18.6), the 22 −0.90%.
+All 22 hashes matched. The four results and EXPLAIN (COSTS OFF) match 18.6. Costed plans
+equal the base and differ from 18.6 as before. Cycles varied (+1.93% on the 22).
+q02 still needs ~1,476 instructions per build row, q11 ~740 per lookup. Next try keeping
+the outer values in place when a nested loop feeds a hash build or an aggregate.
+
 ## Index prefix probes (agent 365, cand/a365-2, 2026-12-20)
 
 In the q08 profile 155/1,737 samples went through `file_first`, 74 to `Block::seek`.
@@ -46786,6 +46800,19 @@ Two lane B plain dist pairs at 1.35 / 1.26 foreign cores averaged 23.719 to 17.2
 instructions for TYPE and 17.137 to 14.394 G for volatile ADD. Peak anon + shmem fell from
 857 to 492 and 909 to 602 MiB. No timing claim. Still 5.70 / 6.09 G over the 18.6 references.
 Next are float8 to numeric conversion, heap placement and CREATE TABLE AS.
+
+**Direct float-to-numeric conversion in ALTER** (cand/a364-4, 2026-12-20).
+For finite magnitudes in [1, 10^15) for float8 and [1, 10^6) for float4, use the
+binary significand and powers of five to round exactly to DBL_DIG or FLT_DIG
+significant digits, ties to even. Keep the existing fallback outside these ranges.
+The rounding test covers carries, ties and powers of ten and rejects rounding ties up.
+All-targets check, 338 library tests and the whole golden suite passed.
+On lane B at 2.25 / 2.58 foreign cores, plain dist ALTER TYPE averaged 17.298 to
+14.367 G user instructions (-16.9%), peak anon + shmem 491.95 to 492.15 MiB.
+No timing claim. Still 2.77 G above the 18.6 reference. Volatile ADD is unchanged.
+Before this change the fresh write path used about 5.7 / 5.5 G on TYPE / ADD,
+including 2.2 / 2.1 G compressing rows and new entries (sampled, approximate).
+Keep fresh keys and compression. Next reuse placement work in the final measure.
 
 **parallel_scan's big tables, a tenth the size** (cand/a363-18). tests/parallel_scan.rs is the
 gate's longest binary (361 s on one thread: its tests run one at a time, they read process-wide
