@@ -186,6 +186,12 @@ pub struct Row {
     /// guard counts the request as a write to something public (docs/mcp.md, "Flow guard").
     /// Only `visibility` is read, never the body's text.
     pub publishes: Option<(&'static str, Makes)>,
+    /// A storage bucket's change whose body may set its bucket policy (`policy`): the flow guard
+    /// asks storage (rolld's `bucket-policy` check) whether that policy would let anyone outside
+    /// the bucket's own account read it, and counts the request as sending data out when it would
+    /// (another account on the same roll is another tenant). A policy allowing anyone is
+    /// [`Row::publishes`]' already, from the body alone. Fails closed.
+    pub bucket_policy: bool,
     /// Where its request's text lands when that can be somewhere anyone reads whatever the body's
     /// `visibility` (a bot session on a public repo's issue, a public bot's profile, a status page,
     /// people outside roll): the flow guard counts the request as sending data out when the place
@@ -217,8 +223,9 @@ pub enum Lands {
     /// The bot the path's `{owner}/{handle}` names, when the body sets what anyone reads of it
     /// (`roll_auth::mcp::PUBLIC_BOT_FIELDS`): public when the bot is (resolver `public-bot`).
     BotProfile,
-    /// The storage bucket the path's `{name}` names, when anyone may read it now (resolver
-    /// `public-bucket`: its `public` flag, a public policy or ACL; one roll can't check counts).
+    /// The storage bucket the path's `{name}` names, when anyone outside its own storage account
+    /// may read it now (resolver `public-bucket`: its `public` flag, a policy or ACL that names
+    /// anyone or another account; one roll can't check counts).
     Bucket,
     /// The change of the preview the path's `{id}` names (a comment or a work item on it): public
     /// when its repo is (resolvers `preview-repo`, then `public-repo`).
@@ -542,7 +549,7 @@ impl Row {
 }
 
 const fn row(method: &'static str, route: &'static str, product: &'static str, act: Act, target: Tgt) -> Row {
-    Row { method, route, product, act, target, env: EnvFrom::None, path_query: None, reveals: &[], redacts_body: &[], copies_from: None, index: None, index_prefix: "", lends: None, filters_itself: false, filters_index: false, secret_key: false, filters_keys: false, admin_if: None, admin_if_field: None, capable: &[], project_in_body: None, path_body: None, array_body: false, needs_too: None, standing: false, session_only: None, writes_too: None, never_asks: false, reads_with: None, refuses_without_person: None, publishes: None, flow_holds: None, lands: None, own_deploy: false, makes_unprotected: false }
+    Row { method, route, product, act, target, env: EnvFrom::None, path_query: None, reveals: &[], redacts_body: &[], copies_from: None, index: None, index_prefix: "", lends: None, filters_itself: false, filters_index: false, secret_key: false, filters_keys: false, admin_if: None, admin_if_field: None, capable: &[], project_in_body: None, path_body: None, array_body: false, needs_too: None, standing: false, session_only: None, writes_too: None, never_asks: false, reads_with: None, refuses_without_person: None, publishes: None, bucket_policy: false, flow_holds: None, lands: None, own_deploy: false, makes_unprotected: false }
 }
 
 const R: Act = Act::Is(Action::Read);
@@ -696,6 +703,11 @@ impl Row {
     /// See [`Row::publishes`].
     const fn publishes(mut self, what: &'static str, f: Makes) -> Row {
         self.publishes = Some((what, f));
+        self
+    }
+    /// See [`Row::bucket_policy`].
+    const fn bucket_policy(mut self) -> Row {
+        self.bucket_policy = true;
         self
     }
     const fn session_only(mut self, what: &'static str, page: &'static str) -> Row {
@@ -1451,7 +1463,8 @@ fn bucket_made_public(b: &Value) -> bool {
 
 /// A bucket changed so that anyone may read it ([`Row::publishes`]): `public: true`, a website, a
 /// policy that allows anyone (`*`), or its own public access block loosened or removed. Only
-/// these fields are read, never an object's text.
+/// these fields are read, never an object's text. A policy naming another storage account is
+/// storage's to judge ([`Row::bucket_policy`]): only it knows the bucket's own account.
 fn bucket_set_public(b: &Value) -> bool {
     let anyone = |p: &Value| match p {
         Value::String(s) => s == "*",
@@ -2056,7 +2069,7 @@ static ROWS: &[Row] = &[
     // notifications and replication that send its objects' news or copies on.
     row("POST", "/v1/storage/buckets", "storage", W, create("bucket", "name")).reveals(STORAGE_SECRETS).publishes("bucket", bucket_made_public),
     row("GET", "/v1/storage/buckets/{name}", "storage", R, one(&["name"], "bucket")).reveals(STORAGE_SECRETS),
-    row("PATCH", "/v1/storage/buckets/{name}", "storage", ADMIN, one(&["name"], "bucket")).reveals(STORAGE_SECRETS).publishes("bucket", bucket_set_public).lands(Lands::OutWhen(BUCKET_SENDS, bucket_sends_out)),
+    row("PATCH", "/v1/storage/buckets/{name}", "storage", ADMIN, one(&["name"], "bucket")).reveals(STORAGE_SECRETS).publishes("bucket", bucket_set_public).bucket_policy().lands(Lands::OutWhen(BUCKET_SENDS, bucket_sends_out)),
     row("DELETE", "/v1/storage/buckets/{name}", "storage", D, one(&["name"], "bucket")),
     row("POST", "/v1/storage/buckets/{name}/branches", "storage", W, one(&["name"], "bucket")).reveals(STORAGE_SECRETS).lands(Lands::Bucket),
     row("GET", "/v1/storage/buckets/{name}/", "storage", R, one(&["name"], "bucket")),

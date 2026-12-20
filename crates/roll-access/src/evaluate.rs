@@ -2709,6 +2709,20 @@ async fn egress(access: &Arc<Access>, m: &McpCall, row: &Row, pin: Option<&Decid
     {
         return Some(roll_auth::mcp::makes_public_call(&m.tool, what));
     }
+    // A bucket policy naming another storage account: only storage knows the bucket's own
+    // (rolld's check, which bounds its wait and fails closed; none here counts).
+    if row.bucket_policy
+        && let Some(policy) = body.and_then(|b| b.get("policy")).filter(|p| !p.is_null())
+    {
+        let bucket = params.iter().find(|(n, _)| n == "name").map(|(_, v)| v.as_str()).unwrap_or_default();
+        let place = match access.resolvers.checks.get("bucket-policy") {
+            Some(check) => check(json!({ "bucket": bucket, "policy": policy }).to_string()).await,
+            None => Some(format!("which sets bucket {bucket}'s policy, which roll couldn't check")),
+        };
+        if let Some(place) = place {
+            return Some(format!("{}, {place}", m.tool));
+        }
+    }
     if row.product == "code"
         && matches!(action, Action::Write | Action::Deploy | Action::Admin)
         && let Target::One(r) = target

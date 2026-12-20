@@ -49,7 +49,8 @@ const URI_HEADER: &str = "x-roll-storage-uri";
 /// one, an empty body above all).
 const LENGTH_HEADER: &str = "x-roll-storage-content-length";
 
-/// Whether anyone reads a bucket, asked of the metadata's owner (`?bucket=`; roll's flow guard).
+/// Who reads a bucket, or whether a policy would let others, asked of the metadata's owner
+/// (`?bucket=`; roll's flow guard).
 const PUBLIC_PATH: &str = "/internal/storage/public";
 
 /// Request bodies up to this size are kept so the request can be sent again while the metadata
@@ -562,28 +563,43 @@ impl StorageNode {
         false
     }
 
-    /// Whether anyone may read bucket `name` now ([`crate::anyone_reads`]), on any node: from the
-    /// store here, or asked of the metadata's owner through roll-cluster (one signed hop, its
-    /// answer a few bytes). `Ok(None)`: no such bucket. `Err` when the owner couldn't answer
-    /// (moving, unreachable); the caller bounds the wait and fails closed.
-    pub async fn anyone_reads(self: &Arc<Self>, name: &str) -> Result<Option<bool>, String> {
+    /// Who may read bucket `name` now ([`crate::readers`]), on any node: from the store here, or
+    /// asked of the metadata's owner through roll-cluster (one signed hop, its answer a few
+    /// bytes). `Ok(None)`: no such bucket. `Err` when the owner couldn't answer (moving,
+    /// unreachable, or a node from before `readers`); the caller bounds the wait and fails closed.
+    pub async fn readers(self: &Arc<Self>, name: &str) -> Result<Option<crate::Readers>, String> {
         if let Some(store) = self.store() {
-            return Ok(crate::anyone_reads(&store, name));
+            return Ok(crate::readers(&store, name));
         }
+        let v = self.ask_owner(name, None).await?;
+        serde_json::from_value(v.get("readers").cloned().ok_or("storage's owner answered no `readers`")?).map_err(|e| e.to_string())
+    }
+
+    /// Whether bucket policy `doc` would let another account read bucket `name`
+    /// ([`crate::policy_lets_others_read`]), on any node, as [`StorageNode::readers`] is asked.
+    pub async fn policy_lets_others_read(self: &Arc<Self>, name: &str, doc: &str) -> Result<Option<bool>, String> {
+        if let Some(store) = self.store() {
+            return Ok(crate::policy_lets_others_read(&store, name, doc));
+        }
+        let v = self.ask_owner(name, Some(doc)).await?;
+        serde_json::from_value(v.get("others").cloned().ok_or("storage's owner answered no `others`")?).map_err(|e| e.to_string())
+    }
+
+    /// Ask the metadata's owner a [`PUBLIC_PATH`] question about bucket `name`: who reads it, or
+    /// with a policy (the body), whether that policy would let others read it.
+    async fn ask_owner(self: &Arc<Self>, name: &str, policy: Option<&str>) -> Result<serde_json::Value, String> {
         let q: String = url::form_urlencoded::Serializer::new(String::new()).append_pair("bucket", name).finish();
-        let req = Request::get(format!("{PUBLIC_PATH}?{q}")).body(Body::empty()).map_err(|e| e.to_string())?;
-        let resp = self.ask_public(req).await;
+        let req = match policy {
+            None => Request::get(format!("{PUBLIC_PATH}?{q}")).body(Body::empty()),
+            Some(doc) => Request::post(format!("{PUBLIC_PATH}?{q}")).body(Body::from(doc.to_string())),
+        };
+        let resp = self.ask_public(req.map_err(|e| e.to_string())?).await;
         // A 404 is a node without this route (a rolling deploy): it couldn't check.
         if resp.status() != StatusCode::OK {
             return Err(format!("storage's owner answered {}", resp.status()));
         }
         let body = axum::body::to_bytes(resp.into_body(), 1024).await.map_err(|e| e.to_string())?;
-        let v: serde_json::Value = serde_json::from_slice(&body).map_err(|e| e.to_string())?;
-        match &v["public"] {
-            serde_json::Value::Bool(b) => Ok(Some(*b)),
-            serde_json::Value::Null if v.get("public").is_some() => Ok(None),
-            _ => Err("storage's owner answered no `public`".to_string()),
-        }
+        serde_json::from_slice(&body).map_err(|e| e.to_string())
     }
 
     /// Run a [`PUBLIC_PATH`] question where the metadata is.
@@ -592,12 +608,24 @@ impl StorageNode {
         self.cluster.dispatch(KEY, req, move |req, guard| node.answer_public(req, guard)).await
     }
 
-    /// Answer a [`PUBLIC_PATH`] question as the owner: `{"public": bool}`, null for no bucket.
+    /// Answer a [`PUBLIC_PATH`] question as the owner, null for no bucket: a `GET`, who reads the
+    /// bucket (`{"readers": …, "public": bool}`, `public` for nodes from before `readers`); a
+    /// `POST` of a policy, whether it would let others read it (`{"others": bool}`; a node from
+    /// before answers no `others`, which the asker counts as couldn't check).
     async fn answer_public(self: Arc<Self>, req: Request, guard: Guard) -> Response {
         let Some(t) = self.tenure_for(guard.epoch()).await else { return roll_cluster::unavailable(Duration::from_secs(1)) };
         let Some(_entered) = t.enter() else { return roll_cluster::unavailable(self.cluster.config().sweep_every) };
         let name = url::form_urlencoded::parse(req.uri().query().unwrap_or_default().as_bytes()).find(|(k, _)| k == "bucket").map(|(_, v)| v.into_owned()).unwrap_or_default();
-        axum::Json(serde_json::json!({ "public": crate::anyone_reads(&t.store, &name) })).into_response()
+        if req.method() == axum::http::Method::POST {
+            // A policy is at most 20 KiB; anything longer is refused by the product, and counts.
+            let others = match axum::body::to_bytes(req.into_body(), crate::policy::MAX_POLICY_BYTES).await.ok().and_then(|b| String::from_utf8(b.to_vec()).ok()) {
+                Some(doc) => crate::policy_lets_others_read(&t.store, &name, &doc),
+                None => Some(true),
+            };
+            return axum::Json(serde_json::json!({ "others": others })).into_response();
+        }
+        let readers = crate::readers(&t.store, &name);
+        axum::Json(serde_json::json!({ "readers": readers, "public": readers.map(|r| r != crate::Readers::Account) })).into_response()
     }
 
     /// Serve a request here, as the owner (`guard` holds the lease while it runs).

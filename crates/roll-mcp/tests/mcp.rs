@@ -80,6 +80,7 @@ fn products() -> Router {
         .route("/v1/apps/projects/{project}/drains", axum::routing::post(|| async { (axum::http::StatusCode::CREATED, axum::Json(json!({ "id": "drn_1" }))) }))
         // A bucket made, and an object written: `share` is public (the resolver below says so).
         .route("/v1/storage/buckets", axum::routing::post(|| async { axum::Json(json!({ "name": "made" })) }))
+        .route("/v1/storage/buckets/{name}", axum::routing::patch(|| async { axum::Json(json!({ "name": "quiet" })) }))
         .route("/v1/storage/buckets/{name}/upload", axum::routing::put(|| async { axum::Json(json!({ "etag": "e1" })) }))
         // A presigned link: a GET's is anyone's who holds it.
         .route("/v1/storage/buckets/{name}/presign", axum::routing::post(|| async { axum::Json(json!({ "url": "https://s3.example/quiet/notes.txt?X-Amz-Signature=0", "method": "GET", "expires_at": 1 })) }))
@@ -181,6 +182,16 @@ impl Daemon {
         // What rolld's storage resolver answers: anyone reads bucket `share`.
         let mut resolvers = Resolvers::default();
         resolvers.by_fn("public-bucket", |b: &str| (b == "share").then(|| format!("public bucket {b}")));
+        // And whether a bucket policy lets another storage account read it: every bucket here is
+        // account 111111111111's.
+        resolvers.check_fn("bucket-policy", |asked: String| {
+            Box::pin(async move {
+                let v: Value = serde_json::from_str(&asked).unwrap();
+                let named = |p: &Value| p.as_array().cloned().unwrap_or_else(|| vec![p.clone()]);
+                let others = v["policy"]["Statement"].as_array().into_iter().flatten().flat_map(|s| named(&s["Principal"]["AWS"])).any(|a| !a.as_str().unwrap_or_default().contains("111111111111"));
+                others.then(|| format!("whose policy lets another storage account read bucket {}", v["bucket"].as_str().unwrap()))
+            })
+        });
         let access = Access::with_db(code_sql::Db::open_or_test(&code_sql::Target::Sqlite(dir.path().join("access.db")), "access").unwrap(), config, resolvers).unwrap();
         let gate = roll_auth::Gate::new(Some(roll_auth::AdminToken::new(OPERATOR).unwrap()), vec![roll_auth::Rule { route: "/v1/mcp", access: roll_auth::Access::Product("MCP: answers 401 itself") }]);
         gate.set_authorizer(Arc::new(roll_access::evaluate::Evaluator(access.clone())));
@@ -1917,7 +1928,7 @@ async fn reading_rows_then_sending_data_out_asks_a_person() {
         .token(json!([
             { "product": "postgres", "resources": "*", "actions": { "read": "allow" } },
             { "product": "apps", "resources": "*", "actions": { "read": "allow", "write": "allow", "reveal": "allow" } },
-            { "product": "storage", "resources": "*", "actions": { "read": "allow", "write": "allow", "reveal": "allow" } },
+            { "product": "storage", "resources": "*", "actions": { "read": "allow", "write": "allow", "reveal": "allow", "admin": "allow" } },
         ]))
         .await;
     let drain = json!({ "project": "pa", "url": "https://logs.example.com/in" });
@@ -1942,6 +1953,17 @@ async fn reading_rows_then_sending_data_out_asks_a_person() {
     // keeps its approval argument for the wait.
     let made = d.tool(&agent, "storage_create_bucket", json!({ "name": "made", "public": true })).await;
     assert!(made["structuredContent"]["flow"].as_str().unwrap_or_default().contains("storage_create_bucket, which makes a bucket public"), "{made}");
+    // So does a bucket policy letting anyone read (the body alone says so), or another storage
+    // account, which on a shared roll is another tenant (storage says so: only it knows the
+    // bucket's own account). One naming the bucket's own account doesn't.
+    let policy = |aws: Value| json!({ "bucket": "quiet", "policy": { "Version": "2012-10-17", "Statement": [{ "Effect": "Allow", "Principal": { "AWS": aws }, "Action": "s3:GetObject", "Resource": "arn:aws:s3:::quiet/*" }] } });
+    let anyone = d.tool(&agent, "storage_update_bucket", policy(json!(["*"]))).await;
+    assert!(anyone["structuredContent"]["flow"].as_str().unwrap_or_default().contains("storage_update_bucket, which makes a bucket public"), "{anyone}");
+    let other = d.tool(&agent, "storage_update_bucket", policy(json!("arn:aws:iam::222222222222:root"))).await;
+    assert_eq!(other["structuredContent"]["status"], "approval_pending", "{other}");
+    assert!(other["structuredContent"]["flow"].as_str().unwrap_or_default().contains("storage_update_bucket, whose policy lets another storage account read bucket quiet"), "{other}");
+    let own = d.tool(&agent, "storage_update_bucket", policy(json!(["111111111111", "arn:aws:iam::111111111111:user/ci"]))).await;
+    assert_eq!(own["isError"], false, "{own}");
     let listed = d.rpc(&agent, "tools/list", json!({})).await;
     let write = listed["tools"].as_array().unwrap().iter().find(|t| t["name"] == "storage_write_object").unwrap();
     assert!(write["inputSchema"]["properties"].get("approval").is_some(), "{write}");
