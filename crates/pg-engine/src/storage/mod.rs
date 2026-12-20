@@ -3273,7 +3273,10 @@ impl Store {
         }
         let (_, _, l1, _) = Self::l1_inputs(&inputs, &view.l1)?;
         let l1_bytes: u64 = l1.iter().map(|s| s.meta.size).sum();
-        if l1_bytes < target / 8 || l0_bytes.saturating_mul(L0_MERGE_RATIO) >= l1_bytes {
+        // (Measuring build only: A352_L0_RATIO in place of L0_MERGE_RATIO.)
+        static RATIO: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+        let ratio = *RATIO.get_or_init(|| std::env::var("A352_L0_RATIO").ok().and_then(|v| v.parse().ok()).unwrap_or(L0_MERGE_RATIO));
+        if l1_bytes < target / 8 || l0_bytes.saturating_mul(ratio) >= l1_bytes {
             return Ok(false);
         }
         let horizon = self.gc_horizon();
