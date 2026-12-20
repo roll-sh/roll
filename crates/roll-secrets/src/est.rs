@@ -34,7 +34,7 @@
 //!   only with a proof that covers the body (`v=2`), so nothing that ends TLS on the way swaps the
 //!   CSR. An enrolment that rests on a device certificate (`client_cert`) takes `v=2` too. A
 //!   binding's first request through a proxy makes it proxy-only (`proxied_only`, or an admin sets
-//!   it): what ends TLS between the proxy and rolld could otherwise strip the proxy's headers and
+//!   it), unless an admin turned that off (NULL undecided, 0 an admin's off, 1 on): what ends TLS between the proxy and rolld could otherwise strip the proxy's headers and
 //!   pass a request on as a direct one, whose proof is only the password the device sends along. Either way a renewal ends what it renews, in the write that issues the
 //!   new one: the old certificate is marked renewed (a second reenroll of it is refused) and
 //!   revoked, `superseded`, as EJBCA does. A lineage has one live certificate, a leaked password
@@ -127,7 +127,8 @@ pub struct Binding {
     /// the device holds it). Off: a new key, with the password as the only proof.
     pub renew_same_key: bool,
     /// It enrols and reenrolls only through a TLS proxy the CA trusts, with that proxy's proof:
-    /// on from its first enrolment through one, or an admin's choice; off only by an admin.
+    /// on from its first enrolment through one, or an admin's choice; off only by an admin, and
+    /// then it stays off (a later request through a proxy doesn't turn it on again).
     pub proxied_only: bool,
     pub created_at: i64,
     pub created_by: String,
@@ -166,7 +167,8 @@ pub struct NewBinding {
     /// Reenrolls renew onto the same key only (none: yes).
     #[serde(default)]
     pub renew_same_key: Option<bool>,
-    /// Only through a TLS proxy the CA trusts (none: no, until its first enrolment through one).
+    /// Only through a TLS proxy the CA trusts (none: no, until its first enrolment through one;
+    /// `false`: no, and it doesn't turn on by itself).
     #[serde(default)]
     pub proxied_only: Option<bool>,
     /// An enrolment needs (`required`) or checks when presented (`optional`) a device certificate
@@ -529,6 +531,9 @@ impl Secrets {
         let batch = n.count.map(|_| names::new_id("estb", 20));
         let renew_same_key = n.renew_same_key.unwrap_or(true);
         let proxied_only = n.proxied_only.unwrap_or(false);
+        // Stored as asked: NULL undecided (on at its first request through a proxy), 0 an admin's
+        // off, 1 on.
+        let proxied_stored = n.proxied_only.map(i64::from);
         let client_issuers = match (n.client_cert, &n.client_issuer) {
             (None, None) => None,
             (None, Some(_)) => return Err(Error::BadRequest("client_issuer goes with client_cert: required or optional".into())),
@@ -575,7 +580,7 @@ impl Secrets {
             for (id, _, sealed) in &made {
                 c.execute(
                     "INSERT INTO est_bindings (id, ca_id, project_id, secret, label, names, expires_at, max_uses, uses, created_at, created_by, failures, failures_from, renew_same_key, batch, client_cert, client_issuer, proxied_only) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?, 0, 0, ?, ?, ?, ?, ?)",
-                    params![id, ca, project, sealed, label, names_json, expires_at, max_uses, now, caller.did(), i64::from(renew_same_key), batch, client_cert.map(|c| c.word()), client_issuer, i64::from(proxied_only)],
+                    params![id, ca, project, sealed, label, names_json, expires_at, max_uses, now, caller.did(), i64::from(renew_same_key), batch, client_cert.map(|c| c.word()), client_issuer, proxied_stored],
                 )?;
             }
             let scope = names.as_ref().map_or_else(|| "the CA's whole policy".to_string(), |n| n.join(", "));
@@ -628,8 +633,9 @@ impl Secrets {
 
     /// Change a binding (admin, audited, a row per change): whether its reenrolls renew onto the
     /// same key only, and whether it takes requests only through a TLS proxy the CA trusts
-    /// (turning that off is the admin's explicit act: it turned on by itself, or was chosen). Its
-    /// next request follows it.
+    /// (turning that off is the admin's explicit act, from their signed-in session with a recent
+    /// sign-in where the project asks: it turned on by itself, or was chosen; and it stays off, a
+    /// request through a proxy never turning it on again). Its next request follows it.
     pub fn edit_est_binding(&self, project: &str, ca: &str, id: &str, e: EditBinding, caller: &Caller) -> Result<Binding> {
         caller.need(Action::Admin, &Scope::project(project))?;
         if e.renew_same_key.is_none() && e.proxied_only.is_none() {
@@ -637,9 +643,16 @@ impl Secrets {
         }
         self.project(project)?;
         let (_, ca_name, _) = self.est_ca(Some(project), ca)?;
+        if e.proxied_only == Some(false) {
+            let what = "letting an EST binding take requests straight to roll, with its password as the only proof";
+            self.needs_session_at(caller, &format!("/dashboard/projects/{project}/secrets?tab=credentials"), what)?;
+            caller.need_fresh(project, None, what)?;
+        }
         let now = self.db.now_ms()?;
         self.db.write(|c| {
-            let was: Option<(i64, i64)> = c.query_row("SELECT renew_same_key, COALESCE(proxied_only, 0) FROM est_bindings WHERE id = ? AND ca_id = ?", [id, ca], |r| Ok((r.get(0)?, r.get(1)?))).optional()?;
+            // `proxied_only`: NULL undecided (it turns on at its first request through a proxy), 0
+            // an admin's off (it stays off), 1 on.
+            let was: Option<(i64, Option<i64>)> = c.query_row("SELECT renew_same_key, proxied_only FROM est_bindings WHERE id = ? AND ca_id = ?", [id, ca], |r| Ok((r.get(0)?, r.get(1)?))).optional()?;
             let (same_key, proxied) = was.ok_or_else(|| Error::NotFound(format!("{ca_name} has no EST binding {id}")))?;
             if let Some(on) = e.renew_same_key
                 && (same_key != 0) != on
@@ -649,13 +662,13 @@ impl Secrets {
                 audit::record(c, self.keys()?, project, caller, "ca.est.edit", None, None, &[], &format!("{ca_name}: EST binding {id} {what}"), now)?;
             }
             if let Some(on) = e.proxied_only
-                && (proxied != 0) != on
+                && proxied != Some(i64::from(on))
             {
                 c.execute("UPDATE est_bindings SET proxied_only = ? WHERE id = ?", params![i64::from(on), id])?;
-                let what = if on {
-                    "takes enrolments and reenrolls only through a TLS proxy the CA trusts".to_string()
-                } else {
-                    "is no longer proxy-only: a request straight to roll, with the binding's password, enrols and reenrolls again".to_string()
+                let what = match (on, proxied) {
+                    (true, _) => "takes enrolments and reenrolls only through a TLS proxy the CA trusts",
+                    (false, Some(1)) => "is no longer proxy-only: a request straight to roll, with the binding's password, enrols and reenrolls again, and a request through a proxy doesn't turn that back on",
+                    (false, _) => "stays off proxy-only: a request through a TLS proxy no longer turns it on",
                 };
                 audit::record(c, self.keys()?, project, caller, "ca.est.edit", None, None, &[], &format!("{ca_name}: EST binding {id} {what}"), now)?;
             }
@@ -928,18 +941,20 @@ impl Secrets {
         let principal = caller.principal.clone();
         let label = if live.label.is_empty() { String::new() } else { format!(" {}", live.label) };
         let signed = self.sign_read(&live.project, ca, csr, names, None, "est", &principal, |c, s, at| {
-            // Revoked or spent since it was read: nothing is issued.
+            // Revoked or spent since it was read, or (a request straight to roll) turned proxy-only
+            // by a request through a proxy meanwhile: nothing is issued.
+            let direct = if forwarded.is_none() { " AND COALESCE(proxied_only, 0) <> 1" } else { "" };
             let took = match op {
-                Op::Enroll => c.execute("UPDATE est_bindings SET uses = uses + 1, used_at = ? WHERE id = ? AND revoked_at IS NULL AND (max_uses IS NULL OR uses < max_uses)", params![at, live.id])?,
-                Op::Reenroll => c.execute("UPDATE est_bindings SET used_at = ? WHERE id = ? AND revoked_at IS NULL", params![at, live.id])?,
+                Op::Enroll => c.execute(&format!("UPDATE est_bindings SET uses = uses + 1, used_at = ? WHERE id = ? AND revoked_at IS NULL AND (max_uses IS NULL OR uses < max_uses){direct}"), params![at, live.id])?,
+                Op::Reenroll => c.execute(&format!("UPDATE est_bindings SET used_at = ? WHERE id = ? AND revoked_at IS NULL{direct}"), params![at, live.id])?,
             };
             if took == 0 {
-                return Err(Error::Forbidden("this EST binding was revoked, or made all its enrolments, meanwhile".into()));
+                return Err(Error::Forbidden("this EST binding was revoked, made all its enrolments, or turned proxy-only meanwhile".into()));
             }
             // Its first request through a TLS proxy makes it proxy-only, in this write: from now on
             // a request that comes straight to roll (or whose proxy headers were stripped on the
-            // way) is refused, until an admin turns that off.
-            let became = forwarded.is_some() && !live.proxied_only && c.execute("UPDATE est_bindings SET proxied_only = 1 WHERE id = ? AND COALESCE(proxied_only, 0) = 0", [&live.id])? == 1;
+            // way) is refused. Only while it's undecided (NULL): an admin's off stays off.
+            let became = forwarded.is_some() && !live.proxied_only && c.execute("UPDATE est_bindings SET proxied_only = 1 WHERE id = ? AND proxied_only IS NULL", [&live.id])? == 1;
             let became = if became { "; the binding is proxy-only from now on (its first request through a TLS proxy): a request straight to roll is refused until an admin turns that off" } else { "" };
             // What it renews ends here: renewed once (a racing reenroll of it issues nothing), and
             // revoked as superseded.

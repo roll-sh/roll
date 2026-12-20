@@ -782,7 +782,7 @@ async fn list(State(code): S, caller: Caller, Query(q): Query<ListQuery>) -> Res
                 "cursor": row.at,
                 "repo": r.full_name(),
                 "subject": { "kind": row.kind, "id": row.subject, "number": number, "title": title, "state": state, "tag": tag, "outside": outside },
-                "actor": crate::bots::comments::author_json(&code, &row.actor),
+                "actor": crate::bots::comments::author_json(&code, &row.actor, Some(&r.owner_id)),
                 "comment": row.comment,
                 "excerpt": excerpt,
                 "muted": !code.db.sql().query("SELECT 1 FROM inbox_mutes WHERE owner_id = ? AND subject_kind = ? AND subject_id = ?", params![me, row.kind, row.subject], |r| r.get::<_, i64>(0))?.is_empty(),

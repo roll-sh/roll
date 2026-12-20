@@ -2482,6 +2482,17 @@ pub(crate) fn bad_folder(row: &Row, query: Option<&str>) -> Option<String> {
     catalog::secret_path(&p).is_none().then(|| format!("?{name}= is / or /folder/… with up to {} folders of A-Z, a-z, 0-9, _ and -", roll_secrets_ref::DEPTH_MAX))
 }
 
+/// What `approval_mismatch` says when `id` (`found`) was asked for another request than this one
+/// (by `grant`, calling `tool`). A flow guard's approval is bound to its call, so it names the call's
+/// tool, never its arguments, and only to the grant that asked; any other says only that.
+fn mismatch(id: &str, found: &crate::store::Approval, grant: &str, tool: Option<&str>) -> String {
+    match found.tool.as_deref().filter(|_| found.flow.is_some() && found.grant_id == grant) {
+        Some(t) if tool == Some(t) => format!("{id} was asked for {t} with other arguments: make that same call again, or ask for a new approval"),
+        Some(t) => format!("{id} was asked for {t}, not this tool: make that call with exactly the same arguments, or ask for a new approval"),
+        None => format!("{id} was asked for another request"),
+    }
+}
+
 /// Wait for a person: an approval sent with the request (`X-Roll-Approval`), or a new one.
 async fn ask(ctx: &Ctx, row: &Row, action: Action, resource: Option<String>, req: Asked<'_>) -> Result<crate::store::Approval, Box<Response>> {
     // A completion never asks a person, nor waits on (or uses up) an approval an agent's call opened.
@@ -2503,7 +2514,7 @@ async fn ask(ctx: &Ctx, row: &Row, action: Action, resource: Option<String>, req
             let id2 = id.clone();
             let found = blocking(move || a.store.approval(&id2)).await.map_err(|e| Box::new(e.into_response()))?;
             if found.grant_id != ctx.grant.id || found.request_hash != request_hash {
-                return Err(Box::new(deny(StatusCode::FORBIDDEN, "approval_mismatch", format!("{id} was asked for another request"), json!({}))));
+                return Err(Box::new(deny(StatusCode::FORBIDDEN, "approval_mismatch", mismatch(&id, &found, &ctx.grant.id, ctx.mcp.as_ref().map(|m| &*m.tool)), json!({}))));
             }
             Some(found)
         }

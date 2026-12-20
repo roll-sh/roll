@@ -2,12 +2,25 @@
 
 ## Deploy status
 
+- **Where it stands** (2026-12-20, when the deploy-pipeline thread wound down). Every merge to
+  main deploys on its own: every deploy since #2909 (2026-12-16) went green or was superseded by a
+  newer one, and a failure opens the "Production deploys are failing" issue, which the next green
+  deploy closes. Left for the user, each in its entry below:
+  - the Cloudflare cache rule (#2593) applied with `apply.mjs`, and a purge of roll.sh and
+    api.roll.sh (a token with Cache Rules Edit and Cache Purge, or an AWS sign-in for the fleet's);
+  - room in the system database for a swap plus one more node: `SystemDbConnections=6` (a stack
+    update) or a larger `max_connections` at PlanetScale;
+  - the fleet builder (#2808) publishing no image within the 12 minutes a build waits, so builds
+    run on GitHub's runners (slower; no longer on Docker Hub): its machine needs a look, which
+    takes access to roll's machines or AWS.
 - **Pending stack update: closed previews on the fleet** (2026-12-19, docs/previews.md, "Roll-only
   egress on the fleet"). Until it's run, a preview whose code is held to roll's products
   (`egress: "roll"`, and approved forks' by default) doesn't start on roll.sh. Once a node image
   with this change is live: optionally put a Docker Hub login (`username`, `accessToken`) in a
   Secrets Manager secret named `ecr-pullthroughcache/docker-hub` and a ghcr.io one in
-  `ecr-pullthroughcache/github`, then update the stack with `PreviewsClosedEgress=true` (and those
+  `ecr-pullthroughcache/github` (each an account made for this that can see no private image:
+  every closed preview pulls through them, so an image only that login reads reaches any preview
+  that names it), then update the stack with `PreviewsClosedEgress=true` (and those
   secrets' ARNs in `PreviewsMirrorDockerHubSecret` and `PreviewsMirrorGitHubSecret`). It adds the
   closed VPC (`10.81.0.0/16`), its peering with the fleet's VPC and a route to it in the fleet's
   route table, ECR's and CloudWatch Logs' interface endpoints (about 70 USD a month), S3's gateway
@@ -346,7 +359,8 @@ Every later `aws cloudformation deploy` of the stack takes the same `--s3-bucket
   (previews' screenshots from a browser task, off unless `true`: docs/previews.md, "Checks on the
   fleet"), `PreviewsClosedEgress` (a closed network for previews held to roll's products, off
   unless `true`, with `PreviewsMirrorDockerHubSecret` and `PreviewsMirrorGitHubSecret` for their
-  images: docs/previews.md, "Roll-only egress on the fleet") and `SandboxImage`
+  images, logins of accounts that can see no private image: docs/previews.md, "Roll-only egress
+  on the fleet") and `SandboxImage`
   (the agent sandbox image, `deploy/agent/Dockerfile` built for arm64 and pushed where Fargate can
   pull it, for a stack without roll's machines; empty runs no Fargate sandboxes), or
   `MachinesImage` for sandboxes on roll's machines instead: the same Dockerfile's image pinned by

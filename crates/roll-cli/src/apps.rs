@@ -924,6 +924,11 @@ pub enum AppsCmd {
     /// The SSH listener's host key as a `known_hosts` line, to pin before the first `ssh`:
     /// `roll apps ssh-keyscan >> ~/.ssh/known_hosts`.
     SshKeyscan,
+    /// Where services may run here (`roll apps env <env> --region <id>` picks one).
+    Regions,
+    /// The addresses services' outbound connections leave from, for a partner's or a database's
+    /// allowlist (`--json` for a script).
+    EgressIps,
     /// After a deployment key's rotation: whether everything roll apps keeps sealed opens with the
     /// current key (`resealed: all`), so `ROLL_SECRET_KEY_PREVIOUS` can go.
     Health,
@@ -1931,6 +1936,9 @@ pub enum AppsCmd {
         /// `sleep_after_s`); `field=` goes back to the service's. Repeatable.
         #[arg(long = "run", value_name = "FIELD=VALUE")]
         run: Vec<String>,
+        /// Where it runs, one of `roll apps regions` (`--region ""` goes back to the service's).
+        #[arg(long)]
+        region: Option<String>,
         /// An image service: deploy when its tag points at a new image (`true`), or not.
         #[arg(long)]
         follow_tag: Option<bool>,
@@ -4289,7 +4297,24 @@ fn print_service(v: &Value) {
         let url = if kind == "web" { s(&e["url"]) } else { String::new() };
         // A static site's live deployment has no instance: `none` with one live is its files.
         let state = if s(&e["state"]) == "none" && !e["active"].is_null() { "serving files".to_string() } else { state_word(&s(&e["state"]), &kind) };
-        println!("  {:<12} {:<13} {url}{latest}", s(&e["name"]), state);
+        println!("  {:<12} {:<13} {:<12} {url}{latest}", s(&e["name"]), state, s(&e["region"]));
+    }
+}
+
+/// Where an environment runs and the addresses it connects out from.
+fn print_place(e: &Value) {
+    let from = match e["region_from"].as_str() {
+        Some("environment") => " (its own)",
+        Some("service") => " (the service's)",
+        _ => " (the default)",
+    };
+    let data: Vec<String> = e["databases_in"].as_array().into_iter().flatten().map(|d| format!("{} {} in {}", s(&d["kind"]), s(&d["ref"]), s(&d["region"]))).collect();
+    let data = if data.is_empty() { String::new() } else { format!(" · {}", data.join(", ")) };
+    println!("region: {}{from}{data}", s(&e["region"]));
+    let ips: Vec<&str> = e["egress_ips"].as_array().into_iter().flatten().filter_map(Value::as_str).collect();
+    match (ips.is_empty(), e["egress_source"] == "proxy") {
+        (true, _) => println!("outbound IPs: not configured on this server (ROLL_APPS_EGRESS_IPS)"),
+        (false, proxy) => println!("outbound IPs: {}{}{}", ips.join(", "), if e["egress_stable"] == true { " (stable)" } else { "" }, if proxy { ", through its egress proxy" } else { "" }),
     }
 }
 
@@ -6257,6 +6282,36 @@ pub async fn run(api: &Api, json_out: bool, cmd: AppsCmd) -> anyhow::Result<()> 
             }
             return Ok(());
         }
+        AppsCmd::Regions => {
+            let v = api.get("/v1/apps/regions").await?;
+            if json_out {
+                v
+            } else {
+                println!("{:<16} {:<24} {:<8} AVAILABLE", "REGION", "NAME", "DEFAULT");
+                for r in v.as_array().into_iter().flatten() {
+                    println!("{:<16} {:<24} {:<8} {}", s(&r["id"]), s(&r["name"]), if r["default"] == true { "yes" } else { "" }, if r["available"] == true { "yes" } else { "no" });
+                }
+                return Ok(());
+            }
+        }
+        AppsCmd::EgressIps => {
+            let v = api.get("/v1/apps/egress-ips").await?;
+            if json_out {
+                v
+            } else {
+                let ips = v["ips"].as_array().cloned().unwrap_or_default();
+                if ips.is_empty() {
+                    println!("{}", v["note"].as_str().unwrap_or("no outbound addresses are named here"));
+                }
+                for ip in &ips {
+                    println!("{:<40} {:<5} {}", s(&ip["address"]), s(&ip["family"]), s(&ip["region"]));
+                }
+                if !ips.is_empty() {
+                    eprintln!("{}", if v["stable"] == true { "stable: a change is announced (apps.egress_ips.changed)" } else { "not promised to stay" });
+                }
+                return Ok(());
+            }
+        }
         AppsCmd::SshKeyscan => {
             let info = api.get("/v1/apps/ssh").await?;
             let Some(line) = info["known_hosts"].as_str() else { bail!("this roll has no SSH listener (ROLL_APPS_SSH_LISTEN)") };
@@ -7776,7 +7831,7 @@ pub async fn run(api: &Api, json_out: bool, cmd: AppsCmd) -> anyhow::Result<()> 
             }
             v
         }
-        AppsCmd::Env { target, all_services, branch, no_branch, variables_from, data, wait_for_ci, run, follow_tag, deploy_tags, redeploy_on_secrets, vitals, csp_reports, hsts, egress, egress_host, private, open, signed_in, sso, maintenance, serve, pause, resume, resume_deploys, hold, allow_ip, allow_any, rate_limit, no_rate_limit, firewall, no_firewall, header, no_headers, route, no_routes, redirects, no_redirects, error_page, maintenance_page, roll_pages, freeze, unfreeze, rotate_config, set } => {
+        AppsCmd::Env { target, all_services, branch, no_branch, variables_from, data, wait_for_ci, run, region, follow_tag, deploy_tags, redeploy_on_secrets, vitals, csp_reports, hsts, egress, egress_host, private, open, signed_in, sso, maintenance, serve, pause, resume, resume_deploys, hold, allow_ip, allow_any, rate_limit, no_rate_limit, firewall, no_firewall, header, no_headers, route, no_routes, redirects, no_redirects, error_page, maintenance_page, roll_pages, freeze, unfreeze, rotate_config, set } => {
             let svc = service(api, &target).await?;
             if rotate_config {
                 let e = api.post(&format!("{}/config/rotate", env_path(&svc, &target.env)), json!({})).await?;
@@ -7914,8 +7969,11 @@ pub async fn run(api: &Api, json_out: bool, cmd: AppsCmd) -> anyhow::Result<()> 
             } else if open {
                 body.insert("access".into(), Value::Null);
             }
-            if !run.is_empty() {
+            if !run.is_empty() || region.is_some() {
                 let mut r = serde_json::Map::new();
+                if let Some(reg) = &region {
+                    r.insert("region".into(), if reg.is_empty() { Value::Null } else { json!(reg) });
+                }
                 for kv in &run {
                     let (k, v) = kv.split_once('=').ok_or_else(|| anyhow::anyhow!("--run is field=value, like min_instances=1"))?;
                     let v = match v.trim() {
@@ -7960,6 +8018,7 @@ pub async fn run(api: &Api, json_out: bool, cmd: AppsCmd) -> anyhow::Result<()> 
             let e = api.call(reqwest::Method::PUT, &env_path(&svc, &target.env), Some(Value::Object(body))).await?;
             if !json_out {
                 shares_production_data(&target.env, &e);
+                print_place(&e);
             }
             if let (Some(t), Some(url)) = (&token, e["url"].as_str()) {
                 println!("{url}/?roll_access={t}");

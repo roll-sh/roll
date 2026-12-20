@@ -3218,18 +3218,49 @@ The twenty-second review (of #2723-#2724, and a pass over repo browsing) found, 
   `GET /v1/code/me/invitations`. The dashboard (a settings section, an invitation strip, an inbox
   row and mail) is next.
 
+## Repo collaborators in the dashboard (#3085)
+
+- A repo's settings have a Collaborators section for its admins: invite a person by their roll
+  username at read or write, change a level, withdraw an invitation or remove someone (they lose
+  the repo at once). The inbox has an Invitations strip above everything else: who invited you
+  to which repo at which level, Accept (then a link to the repo) or Decline.
+
+## A pull request's commits one by one (#3088)
+
+- Above its files, a pull request lists its commits (GitHub's Commits tab), oldest first: each
+  one's subject, author, age and id, a link to the commit with its own diff (the changeset
+  page). Folded under its count, open at once for two or three; past 250, it says it shows the
+  newest only. From the compare the page already reads: no new request.
+
+## Saved replies (#3090)
+
+- A person's own canned comments (GitHub's saved replies; `saved_replies.rs`,
+  `/v1/code/me/saved-replies`, in their own session only): a conversation's comment box has a
+  Saved replies menu beside the picture button (read when it opens) that puts one in the box
+  (after what's written), saves what's written as a new one under a title, and deletes one. At
+  most 100 a person; they go with the person.
+
 ## Next
 
-Ranked by what a person notices first. The top item is in progress.
+Ranked by what a person notices first.
+
+**State (2026-12-20): wound down on the user's word.** Nothing is in progress and no pull request
+is open; everything above landed (through #3090). What's left is this list. The ones with a
+known shape: an inbox row and mail for a collaborator's invitation (the inbox shows only rows of
+repos its reader reads, so an invitation's row needs its own rule first), an open event or CI-log
+stream ending when its reader is taken off a repo, saved replies in review comments' boxes, a
+merge commit as a merge method (the lander refuses a merge in the line it replays today), and
+resolving conflicts in the browser. Label colours wait on the user's word (AGENTS.md's colour
+exceptions).
 
 1. **What a GitHub or GitLab user misses first** (the thirty-sixth review, ranked):
    - A merge commit as a merge method (the lander replays commits; it makes no merge commit).
    - Milestones: a milestone by its title in search (`milestone:"v1"`), a milestone column in the
      lists, `milestone` webhook events; labels with colours from a repo catalogue (colours a person picks aren't among
      AGENTS.md's colour exceptions: the user's call first).
-   - Repo collaborators in the dashboard (the access layer is #3078): a settings section, an
-     invitation strip, an inbox row and mail; a collaborator's own bots.
-   - Resolve conflicts in the browser; a pull request's commits one by one; saved replies.
+   - Repo collaborators: an inbox row and mail for an invitation; a collaborator's own bots; an
+     open event stream ends when its reader is taken off.
+   - Resolve conflicts in the browser; saved replies in review comments' boxes too.
 2. **What people miss in repo browsing** (the twenty-second review's pass against GitHub and
    GitLab), most often hit first:
    - Search shows at most 500 matches.

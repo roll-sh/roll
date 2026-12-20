@@ -1,7 +1,8 @@
 # Repo collaborators
 
 Status: the access layer and its routes are built (`crates/code-control/src/collaborators.rs`;
-the fortieth-first review's fixes in); the dashboard and invitation mail are next. GitHub's "outside collaborators": a person given read or write on one
+the forty-first review's fixes in); the dashboard's settings section and the inbox's
+Invitations strip are built; an inbox row and mail for an invitation are next. GitHub's "outside collaborators": a person given read or write on one
 repo without being in its owner's org, or on a person's own repo (a personal repo today has
 exactly one person who can write it, its owner). Ranked first among the gaps a GitHub user misses
 (docs/dashboard-polish.md, "Next").

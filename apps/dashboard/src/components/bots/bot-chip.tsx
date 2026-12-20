@@ -12,3 +12,16 @@ export function BotChip({ className = "" }: { className?: string }) {
     </span>
   );
 }
+
+/**
+ * A person's own bot outside their own space (docs/code/bots.md §4.7), as everyone there sees it:
+ * "@ana's bot" with the chip, never its handle or face, and nothing to open.
+ */
+export function ViaBot({ via, className = "" }: { via: string; className?: string }) {
+  return (
+    <span className={`inline-flex min-w-0 items-center gap-1.5 ${className}`}>
+      <span className="truncate font-medium text-fg">@{via}&rsquo;s bot</span>
+      <BotChip />
+    </span>
+  );
+}

@@ -4,7 +4,7 @@ import { Switch } from "@/components/ui";
 import { viewerBots, type Profile, type ProfileEntry } from "@/lib/bots-api";
 import { onProfile } from "@/lib/bots-events";
 import { useBotStream, usePollWhenDown } from "@/lib/bots-live";
-import { ago } from "@/lib/time";
+import { ago, agoMs } from "@/lib/time";
 import { errorText } from "@/lib/error-text";
 import { Failed, Rows, useLoad, useWho } from "./app-ui";
 
@@ -122,6 +122,7 @@ function Kept({ profile: p, rev, onChanged }: { profile: Profile; rev: number; o
       <Entries title="Preferences" hint="Every bot working for you reads these." empty="None yet. Tell a bot “remember I prefer pnpm”." list={p.preferences} busy={busy} onForget={forget} onKeep={keep} />
       <Entries title="Notes" hint="A bot reads these only when you ask, in your own chat with it." empty="None yet." list={p.notes} busy={busy} onForget={forget} onKeep={keep} />
       {p.secrets && <Secrets at={p.secrets} rev={rev} />}
+      <Connections />
       <div className="flex items-center gap-4">
         <div className="min-w-0 flex-1">
           <p className="text-[13px]">Your org&apos;s bots read your preferences</p>
@@ -227,6 +228,64 @@ function Secrets({ at, rev }: { at: { project: string; environment: string }; re
       {(error ?? names.error) && (
         <p role="alert" className="mt-1.5 text-[12px] text-danger">
           {error ?? names.error}
+        </p>
+      )}
+    </div>
+  );
+}
+
+/**
+ * Their own connections (docs/mcp.md, "A person's own connections"): Linear, Notion and the rest,
+ * which their own bots use as them and nobody else does. Disconnecting one of their own removes it.
+ */
+function Connections() {
+  const list = useLoad(async () => (await import("@/lib/my-connections")).myConnectionsApi.list(), []);
+  const [error, setError] = useState<string | null>(null);
+  const [busy, setBusy] = useState<string | null>(null);
+  const disconnect = async (upstream: string, name: string) => {
+    if (busy || !(await confirmAction(`Disconnect ${name}? Your bots stop using it from their next turn.`, { action: "Disconnect", danger: true, keep: "Keep it" }))) return;
+    setBusy(upstream);
+    setError(null);
+    try {
+      await (await import("@/lib/my-connections")).myConnectionsApi.disconnect(upstream);
+      list.set((list.data ?? []).filter((c) => c.upstream !== upstream));
+    } catch (e) {
+      setError(errorText(e));
+    } finally {
+      setBusy(null);
+    }
+  };
+  if (list.status === "absent") return null;
+  return (
+    <div>
+      <p className="mb-2 flex items-baseline gap-2 text-[12.5px]">
+        <span className="font-medium">Your connections</span>
+        <span className="text-[12px] text-subtle">Your own bots use these as you. No org, admin or other member does.</span>
+      </p>
+      {list.status === "loading" ? (
+        <Rows n={1} />
+      ) : list.data?.length ? (
+        <ul className="divide-y divide-line rounded-lg border border-line" aria-label="Your connections">
+          {list.data.map((c) => (
+            <li key={c.upstream} className="flex items-center gap-3 px-3 py-2">
+              <span className="min-w-0 flex-1 truncate text-[13px]">
+                <span className="font-mono text-[12.5px]">{c.name}</span>
+                <span className="ml-2 text-[12px] text-subtle">
+                  {c.connection?.state === "connected" ? `${c.tools} ${c.tools === 1 ? "tool" : "tools"} · connected ${agoMs(c.connection.connected_at)}` : c.connection ? "Sign in again: it stopped working" : "Not signed in"}
+                </span>
+              </span>
+              <button type="button" disabled={busy !== null} onClick={() => void disconnect(c.upstream, c.name)} className="shrink-0 rounded px-1 text-[12px] text-muted transition-colors hover:text-fg disabled:opacity-50">
+                {busy === c.upstream ? "Disconnecting…" : "Disconnect"}
+              </button>
+            </li>
+          ))}
+        </ul>
+      ) : (
+        <p className="text-[12.5px] text-subtle">None yet. Ask your own bot “connect my Linear”.</p>
+      )}
+      {(error ?? list.error) && (
+        <p role="alert" className="mt-1.5 text-[12px] text-danger">
+          {error ?? list.error}
         </p>
       )}
     </div>
