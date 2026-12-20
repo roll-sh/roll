@@ -426,9 +426,17 @@ async fn a_device_enrols_and_renews_over_scep_only_with_a_live_challenge() {
     let to_old = Message { message_type: "19", csr: other.csr(&["edge.dev.internal"], more["challenge"].as_str()), ra: &ra, signer: &other_first, key: &other.pkcs8, aes_len: 16, ber: false };
     assert!(matches!(s.operation(&url, &to_old, &other).await, Answer::Success(_)));
 
+    // A PKCSReq with no challenge, signed by the current certificate (sscep's renewal) renews it
+    // as a RenewalReq does.
+    let as_pkcsreq = Message { message_type: "19", csr: renewed_key.csr(&["l1.laptops.dev.internal"], None), ra: &ra, signer: &renewed, key: &renewed_key.pkcs8, aes_len: 16, ber: false };
+    let third = match s.operation(&url, &as_pkcsreq, &renewed_key).await {
+        Answer::Success(c) => c,
+        a => panic!("{a:?}"),
+    };
+
     // Revoked: its renewals stop too.
     assert_eq!(s.call(Method::DELETE, &format!("/cas/{id}/scep/bindings/{}", made["id"].as_str().unwrap()), None).await.0, StatusCode::NO_CONTENT);
-    let (_, _, rep) = s.scep(Method::POST, &format!("{url}?operation=PKIOperation"), Some(renew(renewed_key.csr(&["l1.laptops.dev.internal"], None), &renewed, &renewed_key.pkcs8))).await;
+    let (_, _, rep) = s.scep(Method::POST, &format!("{url}?operation=PKIOperation"), Some(renew(renewed_key.csr(&["l1.laptops.dev.internal"], None), &third, &renewed_key.pkcs8))).await;
     failed(&answer(&rep, &ra, &device), "2", "revoked");
 }
 

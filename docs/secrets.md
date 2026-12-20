@@ -5913,7 +5913,8 @@ ls NAME`; the dashboard's SCEP panel on the CA), at which clients add `?operatio
   policy and the binding's names; the CA's usages and lifetime; `source: "scep"`, `issued_by:
   "scep:<binding>"`, one use taken in the write that records it (`ca.scep.enroll`), and the CA's
   CRL and OCSP. It counts against the CA's cap of certificates from CSRs.
-- **Renewing** (RenewalReq) needs no challenge: the request is signed by the certificate it renews,
+- **Renewing** (RenewalReq, or a PKCSReq with no challenge signed by a certificate that isn't
+  self-signed, as sscep and network gear send it) needs no challenge: the request is signed by the certificate it renews,
   with its key, which proves the device holds it (what EST lacks without TLS client
   authentication). That certificate must be this CA's, enrolled over SCEP, valid, unrevoked and not
   renewed before; its binding live; the CSR's names exactly its names. A new key is taken unless

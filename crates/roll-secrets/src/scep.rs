@@ -28,7 +28,8 @@
 //!   subjectAltName names (DNS names, IP addresses), within the CA's policy and the binding's
 //!   names; the CA's usages and lifetime; `source: "scep"`, a use taken in the write that records
 //!   it, audited.
-//! - A renewal (RenewalReq) is signed by the certificate it renews, with its key: that's the proof
+//! - A renewal (RenewalReq, or a PKCSReq with no challenge signed by a certificate that isn't
+//!   self-signed, as sscep and network gear send it) is signed by the certificate it renews, with its key: that's the proof
 //!   of the old key EST lacks without TLS client authentication, so a binding renews onto a new
 //!   key too unless its admin made it same-key (`renew_same_key`). The certificate must be this
 //!   CA's (its key now, or a rekeyed root's older one), enrolled over SCEP, valid, unrevoked, not
@@ -773,10 +774,10 @@ impl Secrets {
         let opened = cms::open(&signed.envelope, &keys)?;
         *used = opened.ra;
         let csr = read_csr(&opened.content)?;
-        let issued = match signed.kind {
-            Kind::Enrol => self.scep_enrol(ca, named, echo, &csr, ip)?,
-            Kind::Renew => self.scep_renew(ca, named, &signed.signer, &csr, ip)?,
-        };
+        // A PKCSReq with no challenge, signed by a certificate that isn't its own (sscep's and
+        // network gear's renewal, from before RenewalReq) is a renewal, under the same rules.
+        let renewal = signed.kind == Kind::Renew || (csr.challenge.is_none() && !self_signed(&signed.signer));
+        let issued = if renewal { self.scep_renew(ca, named, &signed.signer, &csr, ip)? } else { self.scep_enrol(ca, named, echo, &csr, ip)? };
         Ok(Status::Success { issued, to: signed.signer, key_len: opened.key_len })
     }
 
@@ -1013,6 +1014,12 @@ impl Secrets {
             Ok::<_, Error>(())
         })
     }
+}
+
+/// Whether a certificate (DER) names itself as its issuer: a device's first request is signed by
+/// one it made itself.
+fn self_signed(cert: &[u8]) -> bool {
+    x509_parser::parse_x509_certificate(cert).is_ok_and(|(_, c)| c.issuer().as_raw() == c.subject().as_raw())
 }
 
 /// SCEP's rows for a CA, when the CA goes.
