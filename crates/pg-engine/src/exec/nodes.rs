@@ -3237,6 +3237,17 @@ mod projection_tests {
                     assert_eq!(lens.of(r, &types, &order, ctx), minimal_tuple_len_order(r, &types, &order, ctx), "row {} from {start}", start + i);
                 }
             }
+            // (Past 8 columns a NULL's bitmap lengthens the header: a tracked leading column's
+            // NULL, outer row 2's comment, counts there too.)
+            let wide_types: Vec<DataType> = types.iter().cloned().chain(std::iter::repeat_n(DataType::Int4, 4)).collect();
+            let wide_order: Vec<usize> = order.iter().copied().chain(6..10).collect();
+            let wide: Vec<Row> = rows.iter().map(|r| r.iter().cloned().chain((0..4).map(Value::Int4)).collect()).collect();
+            for start in [0, 3, 28] {
+                let mut lens = OrderLen::default();
+                for (i, r) in wide[start..].iter().enumerate() {
+                    assert_eq!(lens.of(r, &wide_types, &wide_order, ctx), minimal_tuple_len_order(r, &wide_types, &wide_order, ctx), "wide row {} from {start}", start + i);
+                }
+            }
         });
     }
 

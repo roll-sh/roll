@@ -111,6 +111,10 @@ pub struct OrderLen {
     vals: Vec<Value>,
     /// The tuple's data bytes after each tracked value.
     offs: Vec<i64>,
+    /// Whether a tracked value is NULL: the row's are the same, so only the columns after
+    /// them are looked at for one (TPC-H q02's build: the NULL test of every column was 22%
+    /// of `of`).
+    null: bool,
     miss: usize,
     started: bool,
     fixed: FixedLen,
@@ -143,6 +147,7 @@ impl OrderLen {
             if m == self.miss {
                 self.vals.truncate(m);
                 self.offs.truncate(m);
+                self.null = self.vals.iter().any(Value::is_null);
             } else {
                 self.miss = m;
                 self.track(m, row, types, order, ctx);
@@ -151,7 +156,7 @@ impl OrderLen {
             self.miss = usize::MAX;
         }
         let k = self.vals.len();
-        let has_null = order.iter().any(|&i| row[i].is_null());
+        let has_null = self.null || order[k..].iter().any(|&i| row[i].is_null());
         let bitmap = if has_null { order.len().div_ceil(8) as i64 } else { 0 };
         let hoff = maxalign(15 + bitmap + 8) - 8;
         let off = self.offs.last().copied().unwrap_or(0);
@@ -167,6 +172,7 @@ impl OrderLen {
             off = data_len_from(off, std::iter::once((&row[i], &types[i])), ctx);
             *o = off;
         }
+        self.null = self.vals.iter().any(Value::is_null);
     }
 }
 

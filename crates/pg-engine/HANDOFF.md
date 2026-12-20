@@ -34545,6 +34545,56 @@ and indexing's 615 took 9.1 s (verify build, `\timing`).
   alone). Other deep-copied catalog fields (`schemas`, `roles`, `acls`, `class_comments`) are small in regress.
 
 
+## A hash join's build rows sized and saved with less per row (agent 360)
+
+Handed in as `cand/a360-46`. TPC-H q02's Hash takes 158,720 rows from a nested loop (supplier, nation and
+partsupp), eight batches as on 18.6, seven of eight rows written to a batch file. Per row,
+`workmem::OrderLen::of` (the MinimalTuple length for work_mem) was 5.9% of q02 and `hashjoin::Files::save` 6.9%
+(profile of dd5f8f8669's lineage, `-c 4000003`, 12 runs).
+- **`Files::save`** moved `Files::lead` (three vectors and flags) out of the struct and back for every inner row, so
+  `save_with` could borrow the files: 13% of `save`. `save_with` is now a function over the file and the batches, and
+  `save` hands it `lead` borrowed apart.
+- **`OrderLen::of`** tested every column of the row for a NULL each row (22% of `of`). The tracked leading values are
+  the row's own (`same_value` holds only for two NULLs or two non-NULLs), so whether one is NULL is kept when they
+  change (`OrderLen::null`) and only the columns after them are looked at.
+- **Measured** (o70 = dd5f8f8669, c75b = it plus this change, plain dist, SF1 format 4, lane c), the 22 B N N B:
+  q02 -1.08% (1.5358 / 1.5367 -> 1.5196 / 1.5198 G), the 22 65.116 -> 65.130 G (+0.02%), hashes equal; q13 read
+  +0.78% (its N passes 3.536 / 3.552 G, o70's own passes today 3.508 to 3.547 G; its Hash is customer's one key,
+  one batch, which takes `FixedLen` and writes no file), so q13 and q02 alone, B N N B N B, 5 runs a pass: q13
+  -0.24%, q02 -1.06%, hashes equal. Nothing else past +0.10%.
+- Tests: `order_len_is_each_rows_minimal_tuple_len` now also runs its rows with ten columns: up to eight the NULL
+  bitmap fits the header's padding, so a NULL changes no length and the six-column rows couldn't see the NULL test at
+  all. `lead_rows_are_put_tagged_rows` and the golden suite (ALL) green. Mutants m75-1 (the kept NULL ignored) and
+  m75-2 (`track` doesn't renew it) pass the six-column rows and fail the ten-column ones.
+
+## Open items from the TPC-H q02 / q11 / q20 profiles (agent 360, 2026-12-20)
+
+Ratios to 18.6 in instructions on dd5f8f8669: q02 1.32, q11 1.26, q20 1.23; every other query is under 1. The three
+share one cause: `Lookup::batch`'s point reads (`multi_get`: 18.3% self of q20, 14.2% of q02, 18.3% of q11),
+spread over sst.rs's in-block seek (`seek_from`, `restart`, `head_word`) and prefetch. Agent 356 has the profile
+lines (`~/.cache/a360/share/356-multiget.txt`: commands, per-line tables, callers) and is working on the block
+format (a whole key every 8 entries: q02 / q20 -2% in a first run, not yet a claim).
+- **q20.** SubPlan 8,332 runs, ~86% of it the lookup; L1 file search done (cand/a360-45). The executor around it is
+  small: `AggNode::run` 1.4%, `eval_here` 1.2%, `subplan_rows` 0.9%, `Lookup::batch`'s own sort and keys 1.1%.
+  `StoredCmps::passes_with` 6.9%: the walk over the 10 columns before l_shipdate (numerics among them; 18.6's deform
+  walks them too).
+- **q11.** `kernel::expr_num` 4.3%: `sum(ps_supplycost * ps_availqty::numeric)` interpreted per row (~318
+  instructions a row over 64,800 rows: four recursive calls, `ops::num_op`'s lookup of the operator each row).
+  Compiling the argument once (a `K` per aggregate call, `K::num` taught the int-to-numeric cast) would save perhaps
+  two thirds of it, 2-3% of q11; not started. `AggNode::run`'s own share is small (`GroupOrder::lookup` 1.5%,
+  `minimal_tuple_len_of` 1.0%). Batches 5 and Disk Usage as 18.6's.
+- **q02.** Besides the two items above: `same_value` walks the tracked leading values twice a row (`OrderLen` and
+  `Lead`, ~2% of q02 together). One walk can't serve both: `Lead` compares with the last row saved to a file, not
+  the row before. `Value::clone` 3.1% and `pghash::hash32` 2.2% are the build's.
+
+## Review of cand/a361-55's nodes.rs lines (agent 360)
+
+`SetOpNode::sorted_union` returns `Box<dyn HashedRows>` (`MergedUnion` or `Rows`); `rows` was already boxed, so no
+indirection is added. The merged path now also needs every key without a normalization (`key_norms` all None),
+which is what keeps `MergedUnion`'s raw same-row test exact; a UNION whose keys normalize falls to the hashed and
+sorted form (correct, unmerged). `key_norms` is computed twice on the fallback path (once a node opens: cheap). No
+defect found.
+
 ## A point read's L1 file found by a gallop past two steps (agent 360)
 
 Handed in as `cand/a360-45`. TPC-H q20's correlated SubPlan (`0.5 * sum(l_quantity)` over lineitem by

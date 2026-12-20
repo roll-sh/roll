@@ -158,47 +158,19 @@ impl Files {
 
     /// ExecHashJoinSaveTuple: the file made at its first tuple.
     fn save(&mut self, batch: usize, side: usize, hash: u32, row: &[Value], tlen: i64, ctx: &ExecCtx) -> Result<()> {
+        let Files { file, batches, lead } = self;
         if side != INNER {
-            return self.save_with(batch, side, tlen, ctx, |buf| put_tagged_row(buf, [hash, tlen as u32], row));
+            return save_with(file, batches, batch, side, tlen, ctx, |buf| put_tagged_row(buf, [hash, tlen as u32], row));
         }
-        // (An inner row: its leading values' bytes copied when the row before had them.)
-        let mut lead = std::mem::take(&mut self.lead);
-        let r = self.save_with(batch, side, tlen, ctx, |buf| lead.put(buf, [hash, tlen as u32], row));
-        self.lead = lead;
-        r
+        // (An inner row: its leading values' bytes copied when the row before had them. `lead`
+        // borrowed apart from the files, not moved out and back each row: 13% of `save` in
+        // TPC-H q02's build.)
+        save_with(file, batches, batch, side, tlen, ctx, |buf| lead.put(buf, [hash, tlen as u32], row))
     }
 
     /// `save` of a row as its file had it (`RowReader::read_tagged_raw`).
     fn save_raw(&mut self, batch: usize, side: usize, hash: u32, enc: &[u8], tlen: i64, ctx: &ExecCtx) -> Result<()> {
-        self.save_with(batch, side, tlen, ctx, |buf| put_tagged_raw(buf, [hash, tlen as u32], enc))
-    }
-
-    fn save_with(&mut self, batch: usize, side: usize, tlen: i64, ctx: &ExecCtx, put: impl FnOnce(&mut Vec<u8>)) -> Result<()> {
-        if self.batches.len() <= batch {
-            self.batches.resize_with(batch + 1, Default::default);
-        }
-        let f = self.batches[batch][side].get_or_insert_with(|| BatchFile {
-            chunks: Vec::new(),
-            buf: Vec::new(),
-            acct: Some(TempAcct::new(ctx)),
-            cleanup: ctx.temp_cleanup.clone(),
-            bytes: 0,
-            rows: 0,
-        });
-        put(&mut f.buf);
-        f.rows += 1;
-        f.bytes += 4 + tlen as u64;
-        // (BufFile writes its buffer out a block at a time.)
-        f.acct.as_ref().unwrap().pg_size(f.bytes / BLCKSZ as u64 * BLCKSZ as u64)?;
-        if f.buf.len() >= FILE_BUF {
-            let file = match &mut self.file {
-                Some(file) => file,
-                None => self.file.insert(TempFile::create_raw(ctx)?),
-            };
-            push_chunk(&mut f.chunks, file.append(&f.buf)?);
-            f.buf.clear();
-        }
-        Ok(())
+        save_with(&mut self.file, &mut self.batches, batch, side, tlen, ctx, |buf| put_tagged_raw(buf, [hash, tlen as u32], enc))
     }
 
     /// A batch's file of `side`, rewound to be read (BufFileSeek flushes its buffer).
@@ -255,6 +227,36 @@ impl Files {
         }
         Ok(())
     }
+}
+
+/// `Files::save`'s writing of a row (`put` encodes it) to batch `batch`'s file of `side`: the
+/// file made at its first tuple (ExecHashJoinSaveTuple).
+fn save_with(file: &mut Option<TempFile>, batches: &mut Vec<[Option<BatchFile>; 2]>, batch: usize, side: usize, tlen: i64, ctx: &ExecCtx, put: impl FnOnce(&mut Vec<u8>)) -> Result<()> {
+    if batches.len() <= batch {
+        batches.resize_with(batch + 1, Default::default);
+    }
+    let f = batches[batch][side].get_or_insert_with(|| BatchFile {
+        chunks: Vec::new(),
+        buf: Vec::new(),
+        acct: Some(TempAcct::new(ctx)),
+        cleanup: ctx.temp_cleanup.clone(),
+        bytes: 0,
+        rows: 0,
+    });
+    put(&mut f.buf);
+    f.rows += 1;
+    f.bytes += 4 + tlen as u64;
+    // (BufFile writes its buffer out a block at a time.)
+    f.acct.as_ref().unwrap().pg_size(f.bytes / BLCKSZ as u64 * BLCKSZ as u64)?;
+    if f.buf.len() >= FILE_BUF {
+        let tf = match &mut *file {
+            Some(tf) => tf,
+            None => file.insert(TempFile::create_raw(ctx)?),
+        };
+        push_chunk(&mut f.chunks, tf.append(&f.buf)?);
+        f.buf.clear();
+    }
+    Ok(())
 }
 
 fn push_chunk(chunks: &mut Vec<(u64, u64)>, (s, e): (u64, u64)) {
