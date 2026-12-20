@@ -104,7 +104,8 @@ A routine or an automation made or changed by a token with a live mark keeps whi
 own start. A routine's turn token starts marked and its message is fenced as data while it keeps
 `untrusted`; its answer says so (`flow_marks`). An automation's own requests (its steps', and the
 chat answers and steers that act as it) carry them, so the turns and agent grants they start do
-too. A person saving it in their signed-in session clears them.
+too, and its answer says so as a routine's does (`flow_marks`; the dashboard's automation builder
+shows it). A person saving it in their signed-in session clears them.
 
 A note `remember` adds with a token whose `private` mark is live (a person's, an agent's or a
 turn's) is stored private, so it never loads in a public repo's turns (docs/code/bots.md, §7.8).
@@ -301,6 +302,9 @@ one per request: the tool, the token's name and id (`tok_…`), the outcome (`ok
 `credential`, `invalid_arguments`, …) and `why`. A bot's turn's calls are the bot's rows. Never the
 arguments or the answer. The operator's token, an open daemon's callers and callers with no token
 have no owner and aren't logged here. Rows are kept 90 days (roll-access's audit log's default).
+A call doesn't wait for its row: the node's writer writes what's queued in one transaction, as
+roll-access's does (`code_sql::batch`), keeps rows the database refuses until it takes them, writes
+what's left at shutdown, and the audit log read on a node shows that node's calls so far.
 The one exception: a bot's turn's `save_to_profile` and `forget_from_profile` aren't the owner's
 rows. They write only the turn's own person's profile (docs/code/bots.md §7.9), which is theirs and
 never the org's record; `read_my_profile` is logged, by name, as reading the person's preferences.

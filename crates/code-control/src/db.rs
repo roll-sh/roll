@@ -636,6 +636,22 @@ pub struct NewChange<'a> {
     /// The person who opened it (a user owner's id), told of how it ends (the inbox); none when a
     /// push or a token without a person made it (a push sets it after, `set_opened_by`).
     pub opened_by: Option<&'a str>,
+    /// Who the repo's watchers hear opened it when no person did: a bot (its id, as its comments
+    /// name it). Never the opener's own outcome: that's `opened_by`'s.
+    pub announced_by: Option<&'a str>,
+}
+
+/// [`Db::add_change_events`] inside a write that's already open (the events go with what they say).
+pub(crate) fn change_events_in(c: &code_sql::Conn<'_>, change_id: &str, events: &[(&str, Value)], by: Option<&str>) -> code_sql::Result<()> {
+    let last: i64 = c.query_row("SELECT COALESCE(MAX(seq), 0) FROM change_events WHERE change_id = ?", [change_id], |r| r.get(0))?;
+    let t = now();
+    for (k, (kind, data)) in events.iter().enumerate() {
+        c.execute(
+            "INSERT INTO change_events (change_id, seq, kind, at, by_id, data) VALUES (?, ?, ?, ?, ?, ?)",
+            params![change_id, last + 1 + k as i64, kind, t, by, data.to_string()],
+        )?;
+    }
+    Ok(())
 }
 
 /// Columns added after their table first shipped: `(table, column, declaration)`. Added on open
@@ -842,6 +858,8 @@ const COLUMNS: &[(&str, &str, &str)] = &[
 /// An owner token as a request resolves it.
 #[derive(Clone, Debug)]
 pub struct TokenRow {
+    /// The token's id (`tok_…`), as the dashboard's tokens list shows it.
+    pub id: Option<String>,
     pub owner_id: String,
     pub name: String,
     /// A bot's token (`agent:<handle>`): the bot.
@@ -1184,8 +1202,8 @@ impl Db {
     pub fn token_owner(&self, hash: &str) -> Result<Option<TokenRow>> {
         let found: Option<(TokenRow, Option<i64>)> = self
             .sql
-            .query_row("SELECT owner_id, name, last_used_at, bot_id, turn_id, expires_at FROM owner_tokens WHERE hash = ?", [hash], |r| {
-                Ok((TokenRow { owner_id: r.get(0)?, name: r.get(1)?, bot_id: r.get(3)?, turn_id: r.get(4)?, expires_at: r.get(5)? }, r.get(2)?))
+            .query_row("SELECT owner_id, name, last_used_at, bot_id, turn_id, expires_at, id FROM owner_tokens WHERE hash = ?", [hash], |r| {
+                Ok((TokenRow { id: r.get(6)?, owner_id: r.get(0)?, name: r.get(1)?, bot_id: r.get(3)?, turn_id: r.get(4)?, expires_at: r.get(5)? }, r.get(2)?))
             })
             .optional()?;
         let Some((row, last_used)) = found else { return Ok(None) };
@@ -1484,8 +1502,8 @@ impl Db {
             )?;
             c.execute("INSERT INTO change_revisions (change_id, revision, base, head, created_at) VALUES (?, 1, ?, ?, ?)", params![id, n.base, n.head, t])?;
             crate::closes::sync(c, id, repo_id, n.body, n.opened_by)?;
-            // Those watching the repo hear a person opened it.
-            if let Some(by) = n.opened_by {
+            // Those watching the repo hear a person (or a bot) opened it.
+            if let Some(by) = n.opened_by.or(n.announced_by) {
                 crate::inbox::opened(c, "change", id, repo_id, by)?;
             }
             let mut p = crate::webhooks::Promises::default();
@@ -1640,17 +1658,7 @@ impl Db {
         if events.is_empty() {
             return Ok(());
         }
-        self.write(|c| {
-            let last: i64 = c.query_row("SELECT COALESCE(MAX(seq), 0) FROM change_events WHERE change_id = ?", [change_id], |r| r.get(0))?;
-            let t = now();
-            for (k, (kind, data)) in events.iter().enumerate() {
-                c.execute(
-                    "INSERT INTO change_events (change_id, seq, kind, at, by_id, data) VALUES (?, ?, ?, ?, ?, ?)",
-                    params![change_id, last + 1 + k as i64, kind, t, by, data.to_string()],
-                )?;
-            }
-            Ok(())
-        })
+        self.write(|c| change_events_in(c, change_id, events, by))
     }
 
     /// A change's events, oldest first: `limit` of them, after `after` (a seq) when given, each with

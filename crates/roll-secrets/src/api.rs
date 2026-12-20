@@ -95,6 +95,7 @@ pub fn router(s: Arc<Secrets>) -> Router {
         // Approved reveals (docs/secrets.md, "Approved reveals").
         .route(&format!("{E}/reveal-requests"), get(reveal_requests).post(open_reveal_request))
         .route(&format!("{E}/lasting-access"), get(lasting_access))
+        .route(&format!("{E}/lasting-access/{{registration}}/{{id}}/renew"), post(renew_lasting))
         .route(&format!("{E}/reveal-requests/{{id}}"), get(reveal_request))
         .route(&format!("{E}/reveal-requests/{{id}}/approve"), post(approve_reveal_request))
         .route(&format!("{E}/reveal-requests/{{id}}/deny"), post(deny_reveal_request))
@@ -1358,6 +1359,10 @@ async fn reveal_requests(State(s): S, Who(c): Who, Path((project, env)): Path<(S
 
 async fn lasting_access(State(s): S, Who(c): Who, Path((project, env)): Path<(String, String)>) -> crate::Result<Response> {
     Ok(ok(blocking(s, move |s| s.lasting_access(&project, &env, &c)).await?))
+}
+
+async fn renew_lasting(State(s): S, Who(c): Who, Path((project, env, registration, id)): Path<(String, String, String, String)>) -> crate::Result<Response> {
+    Ok(ok(blocking(s, move |s| s.renew_lasting(&project, &env, &registration, &id, &c)).await?))
 }
 
 async fn open_reveal_request(State(s): S, Who(c): Who, Path((project, env)): Path<(String, String)>, b: Bytes) -> crate::Result<Response> {
