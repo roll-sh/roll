@@ -1484,6 +1484,9 @@ mod tests {
             } else {
                 drop(pin);
                 let before: Vec<u64> = s.view().l1.iter().map(|f| f.meta.id).collect();
+                // (The other tables' files: tables 8 and 10 a file each, table 11's rows one or
+                // more, as their bytes fall.)
+                let around: Vec<u64> = s.view().l1.iter().filter(|f| !user_key(&f.meta.first_key).starts_with(&start)).map(|f| f.meta.id).collect();
                 {
                     let _g = s.bg.lock();
                     s.install_rewrites().unwrap();
@@ -1495,7 +1498,8 @@ mod tests {
                 let table: Vec<_> = v.l1.iter().filter(|f| user_key(&f.meta.first_key).starts_with(&start)).collect();
                 assert_eq!(table.len(), 1, "{what}");
                 assert_eq!((table[0].meta.entries, table[0].meta.deletes, table[0].meta.max_ts), (n as u64 * 3 / 4, 0, snap), "{what}");
-                assert_eq!(v.l1.iter().filter(|f| before.contains(&f.meta.id)).count(), 2 + cols as usize, "{what}");
+                assert!(around.len() > 2 || (around.len() == 2 && !cols), "{what}: {} files around", around.len());
+                assert_eq!(v.l1.iter().filter(|f| before.contains(&f.meta.id)).map(|f| f.meta.id).collect::<Vec<_>>(), around, "{what}");
                 // (Its blocks LZ4's, every one: `Store::rewrite_writer`; with `cols` too, blocks
                 // of rows, in a file without a dictionary: the table's first column encode is the
                 // next compaction's.)

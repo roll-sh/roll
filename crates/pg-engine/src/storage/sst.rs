@@ -6783,8 +6783,10 @@ mod tests {
         let cache = BlockCache::new(64 << 20);
         let write = |id: u64, codec: Codec, v2: bool| {
             let mut w = SstWriter::create_with(dir.path(), id, codec, v2).unwrap();
-            // (Format 1's block ends: `ROW_BLOCK` and `INDEX_BLOCK` end format 2's sooner.)
+            // (Format 1's block ends: `ROW_BLOCK` and `INDEX_BLOCK` end format 2's sooner; and
+            // its restarts, every `RESTART`th entry: format 2 writes blocks of rows with fewer.)
             w.set_block_target(BLOCK_TARGET);
+            w.restart_log(RLOG);
             for (k, v) in &ents {
                 w.add(k, v.as_deref()).unwrap();
             }
