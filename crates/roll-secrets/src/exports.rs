@@ -161,6 +161,7 @@ impl Secrets {
             let have = shared(c, &env.id, &path)?;
             for p in have.iter().filter(|p| !to.contains(*p)) {
                 c.execute("DELETE FROM exports WHERE env_id = ? AND path = ? AND to_project = ?", [&env.id, &path, p])?;
+                crate::lasting::forget(c, "export", &crate::lasting::export_id(p, &path), Some(&env.id))?;
             }
             let added: Vec<&String> = to.iter().filter(|p| !have.contains(*p)).collect();
             if !added.is_empty() {
@@ -170,7 +171,7 @@ impl Secrets {
                 }
                 for p in added {
                     c.execute("INSERT INTO exports (env_id, path, to_project, created_at, created_by) VALUES (?, ?, ?, ?, ?)", params![env.id, path, p, now, by])?;
-                    lasted.record(c, project, "export", &crate::lasting::export_id(p, &path), Some(&env.id), now)?;
+                    lasted.record(c, &crate::lasting::Recording { project, caller, mac: self.keys()?, now }, "export", &crate::lasting::export_id(p, &path), Some(&env.id))?;
                 }
             }
             let summary = if to.is_empty() { "shared with no project".to_string() } else { format!("shared with {}", to.join(", ")) };

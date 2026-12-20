@@ -16,29 +16,40 @@ const ICONS: Record<LastingAccess["lasting"]["registration"], LucideIcon> = { sy
  * environment later as the person who made it, with the lasting approval each was made under or
  * none (made before approved reveals were turned on), its last use (flagged unused past the
  * environment's `unused_after_days`), and its end where lasting approvals end ("Lasting access
- * that ends"). Its standing admins see it, under the environment's switches; a row is acted on
- * through its registration's own route, and its own person renews it.
+ * that ends"). Its standing admins see all of it, under the environment's switches, act on a row
+ * through its registration's own route, and renew any row; anyone else sees what reads as them
+ * ("mine"), to renew it before it ends.
  */
 export function LastingAccessList({ env }: { env: Environment }) {
   const { api } = useSecrets();
-  // 404: not a standing admin here, so nothing to show.
-  const list = useLoad(() => api.lastingAccess(env.slug).catch((e) => (e instanceof SecretsError && e.status === 404 ? null : Promise.reject(e))), [api, env.slug]);
+  // 404 for the whole list: not a standing admin here, so only what reads as them (404 again:
+  // they don't read the environment, nothing to show).
+  const missing = (e: unknown) => (e instanceof SecretsError && e.status === 404 ? null : Promise.reject(e));
+  const list = useLoad(
+    () =>
+      api.lastingAccess(env.slug).then(
+        (rows) => ({ rows, mine: false }),
+        (e) => (e instanceof SecretsError && e.status === 404 ? api.lastingAccess(env.slug, true).then((rows) => ({ rows, mine: true }), missing) : Promise.reject(e)),
+      ),
+    [api, env.slug],
+  );
   const [open, setOpen] = useState(false);
-  const rows = list.data;
+  const rows = list.data?.rows;
+  const mine = list.data?.mine ?? false;
   if (!rows?.length) return list.error ? <ErrorNote error={list.error} className="mt-2 ml-12" /> : null;
   const before = rows.filter((r) => !r.approval).length;
   return (
     <div className="mt-2 pl-12">
       <button type="button" className={ghost} aria-expanded={open} onClick={() => setOpen((o) => !o)}>
         <ChevronRight className={`size-3.5 transition-transform duration-150 ${open ? "rotate-90" : ""}`} strokeWidth={1.5} />
-        Reads as people
+        {mine ? "Reads as you" : "Reads as people"}
         <span className="font-mono text-subtle">{rows.length}</span>
-        {before > 0 && <span className="text-subtle">· {before} without an approval</span>}
+        {before > 0 && !mine && <span className="text-subtle">· {before} without an approval</span>}
       </button>
       {open && (
         <ul className="rise mt-1 divide-y divide-line rounded-lg border border-line">
           {rows.map((r) => (
-            <Row key={`${r.lasting.registration}:${r.id}`} env={env} row={r} onDone={list.reload} />
+            <Row key={`${r.lasting.registration}:${r.id}`} env={env} row={r} mine={mine} onDone={list.reload} />
           ))}
         </ul>
       )}
@@ -46,14 +57,15 @@ export function LastingAccessList({ env }: { env: Environment }) {
   );
 }
 
-function Row({ env, row: r, onDone }: { env: Environment; row: LastingAccess; onDone: () => void }) {
+function Row({ env, row: r, mine, onDone }: { env: Environment; row: LastingAccess; mine: boolean; onDone: () => void }) {
   const { api, project } = useSecrets();
   const { dir, me } = usePeople();
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const notes = lastingNotes(r);
-  // Its own person renews it (a refusal for want of a lasting approval offers to ask for one).
-  const renewable = r.expires_at != null && r.active && (!r.person || r.person === me);
+  // Its own person renews it (a refusal for want of a lasting approval offers to ask for one); a
+  // standing admin (the whole list) renews anyone's, from their session, with no approval.
+  const renewable = r.expires_at != null && r.active && (!mine || r.person === me);
   // A reference or an import no person wrote (the operator, a token with no person) has no
   // person; one recorded as made before approved reveals were turned on may have no maker either.
   const who = r.person || r.maker ? actorLabel(r.person || r.maker, dir, me) : { text: "made before", title: "Made before approved reveals were turned on here: who made it wasn't recorded" };
@@ -62,6 +74,8 @@ function Row({ env, row: r, onDone }: { env: Environment; row: LastingAccess; on
   const Icon = ICONS[r.lasting.registration];
   const path = r.lasting.paths[0] ?? "/";
   const action = ((): { label: string; ask: string; run: () => Promise<unknown> } | null => {
+    // Stopping a row is its approvers' (the whole list); "mine" only renews.
+    if (mine) return null;
     switch (r.lasting.registration) {
       case "sync":
         return r.active ? { label: "Pause", ask: `Pause this ${r.lasting.name} sync? Resuming it asks for a lasting approval here.`, run: () => api.setSyncPaused(r.id, true) } : null;
@@ -172,7 +186,13 @@ function Row({ env, row: r, onDone }: { env: Environment; row: LastingAccess; on
           {r.problem && <div className="text-[11.5px] text-danger">{r.problem}</div>}
         </div>
         {renewable && (
-          <button type="button" className={ghost} disabled={busy} onClick={renew} title="Renew its lasting approval: it spends a new lasting approval for exactly this">
+          <button
+            type="button"
+            className={ghost}
+            disabled={busy}
+            onClick={renew}
+            title={r.person === me ? "Renew its lasting approval: it spends a new lasting approval for exactly this" : "Renew its lasting approval for its maker: an admin's renewal spends none, and keeps the approval it was made under"}
+          >
             Renew
           </button>
         )}

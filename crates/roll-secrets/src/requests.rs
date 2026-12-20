@@ -801,6 +801,9 @@ impl Secrets {
             })
             .collect();
         let now = self.db.now_ms()?;
+        // A link or a base the write makes spends the caller's lasting approval: whose approvers
+        // stand is looked up first, outside the write.
+        caller.prime_lasting(project)?;
         let author = self.approver_of(caller);
         self.db.write(|c| {
             let env = envs::by_slug(c, project, slug)?;
@@ -974,7 +977,7 @@ impl Secrets {
     }
 
     /// [`Secrets::needs_session`], pointing at dashboard page `page` (`/app/…`).
-    fn needs_session_at(&self, caller: &Caller, page: &str, what: &str) -> Result<()> {
+    pub(crate) fn needs_session_at(&self, caller: &Caller, page: &str, what: &str) -> Result<()> {
         if caller.in_session() {
             return Ok(());
         }
@@ -1084,6 +1087,11 @@ impl Secrets {
             _ => false,
         };
         let author = crate::gated_links::Maker { by: &r.by, gate: author_gate.as_deref(), present: false, held: Some(id), gone };
+        // A link the request adds spends its author's lasting approval: whose approvers stand is
+        // looked up first, outside the write.
+        if let Some(g) = author_gate.as_deref() {
+            g.prime_lasting(project)?;
+        }
         let now = self.db.now_ms()?;
         // One transaction: the request is still in the state it was read in, no key it touches
         // changed since it was opened, the change, and the request marked applied.
