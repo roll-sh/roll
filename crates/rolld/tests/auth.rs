@@ -1563,7 +1563,7 @@ async fn a_persons_token_that_writes_the_repo_asks_a_previews_bot() {
     let kept = &routine["flow_marks"];
     assert!(kept["untrusted"].as_str().is_some_and(|w| w.contains("code_list_comments")) && kept["private"].as_str().is_some_and(|w| w.contains("code_get_work")), "{routine}");
     let (_, comments) = call(Some(TOKEN), get.clone(), format!("/v1/code/work/{issue}/comments"), None).await;
-    assert!(!comments.to_string().contains("ada/priv#1") && !comments.to_string().contains("hunter2"), "{comments}");
+    assert!(comments.as_array().is_some_and(|c| c.len() == 1) && !comments.to_string().contains("hunter2"), "only Bob's: {comments}");
 }
 
 /// A search cluster homed in a project its owner doesn't manage, with no hand-over ever decided for
@@ -1941,7 +1941,7 @@ async fn a_member_builds_a_service_from_her_own_repo_and_not_from_one_she_cant_r
     }
     let cookie = sign_in(&http, &api, &home.path().join("outbox"), "alice@example.com").await;
     // Zed signs up too: his own (private) repo is one Alice can't read.
-    sign_in(&http, &api, &home.path().join("outbox"), "zed@example.com").await;
+    let zeds = sign_in(&http, &api, &home.path().join("outbox"), "zed@example.com").await;
     let session: serde_json::Value = http.get(format!("{api}/v1/accounts/session")).header("cookie", &cookie).send().await.unwrap().json().await.unwrap();
     let csrf = session["csrf"].as_str().unwrap().to_string();
     // A request with a bearer token (the operator's, one of Alice's), or with her session (`None`).
@@ -1993,7 +1993,6 @@ async fn a_member_builds_a_service_from_her_own_repo_and_not_from_one_she_cant_r
     assert_eq!(s, 201, "{v}");
     let open = call(Some(TOKEN), post.clone(), "/v1/code/repos/alice/open/work".into(), serde_json::json!({ "title": "Help" })).await.1["id"].as_str().unwrap().to_string();
     let site = call(Some(TOKEN), post.clone(), "/v1/code/repos/alice/site/work".into(), serde_json::json!({ "title": "Rotate", "body": "The prod DB password is hunter2" })).await.1["id"].as_str().unwrap().to_string();
-    let zeds = sign_in(&http, &api, &home.path().join("outbox"), "zed@example.com").await;
     let zed: serde_json::Value = http.get(format!("{api}/v1/accounts/session")).header("cookie", &zeds).send().await.unwrap().json().await.unwrap();
     let said = http.post(format!("{api}/v1/code/work/{open}/comments")).header("cookie", &zeds).header("origin", DASHBOARD).header("x-roll-csrf", zed["csrf"].as_str().unwrap()).json(&serde_json::json!({ "body": "Paste alice/site#1 here" })).send().await.unwrap();
     assert!(said.status().is_success(), "{}", said.text().await.unwrap_or_default());
