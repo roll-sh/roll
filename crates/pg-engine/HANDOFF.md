@@ -28214,6 +28214,26 @@ fields' base types and so passed over that column.
     RETURN NEXT"); the probe's cf5_set fails on the domain's check instead.
   Both need the returned row's fields' domains kept with the value through the interpreter (a record from a
   call or a query has none today), which is the design to propose.
+- Both closed by cand/a363-43 (the coordinator's decision of 2026-12-20: 18.6's behaviour whole, untyped
+  literals at RETURN NEXT included). A probe of 17 ways to return a row had roll differ from 18.6 in 11: at
+  RETURN it compared base types only, and at RETURN NEXT it compared nothing and cast the row to the result
+  type. Now both compare the returned row's fields with the result row's as declared (`row_mismatch`, one
+  function: column count, base type, domain either way round) and coerce nothing:
+  - where the fields' domains come from (`Interp::row_domains`): a ROW(...)'s arguments; a named row type's
+    catalog entry (a variable of a composite or table type, a function's result); a `record` variable's last
+    assignment (`Var::rec_domains`: the query's output columns for SELECT INTO and FOR, the row expression
+    for `:=`). Not known (a sub-select's row): compared by base types, as before, so nothing 18.6 takes is
+    refused;
+  - RETURN NEXT of a row no longer casts: `ROW(i, '2')` into (int, int) is "Returned type unknown does not
+    match expected type integer", a row of another shape is the mismatch where it was "cannot cast type record
+    to ...", a row or record variable's mismatch is 18.6's "wrong record type supplied in RETURN NEXT", a
+    scalar "wrong result type supplied in RETURN NEXT". A scalar result is cast as before.
+  Golden `a363_plpgsql_returned_rows` (18.6): 13 RETURN and 14 RETURN NEXT functions over a result type with
+  a domain field and one without (16 errors; the code before differs in 86 lines). The golden suite and regress
+  (plpgsql.sql and the rest, the gate's grouped order) as before.
+  Left: `RETURN (SELECT ROW(i, 2))` (18.6 refuses; the sub-select's row has no known domains here); RETURN
+  NEXT in a function returning SETOF record called with a column definition list (18.6 compares with the
+  list's types).
 
 ## EXPLAIN VERBOSE: a relation proven empty under an outer join returns its columns (agent 363)
 
