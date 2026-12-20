@@ -1,9 +1,10 @@
 name: ci
 
-# The merge gate: smoke checks that finish in under a minute, and the server (`server`: code-control,
-# rolld and the crates around them built with their tests, and the suites that guard their
-# contracts) in about 7 minutes when code-control changed. Docker, compatibility and stress suites
-# remain available through the individual workflows' manual triggers.
+# The merge gate: smoke checks that finish in under a minute, and the server (`server`:
+# code-control, rolld and the crates around them built with their tests, and the suites that guard
+# their contracts) in about 8 minutes when code-control changed and 2 to 4 otherwise. Docker,
+# compatibility and stress suites remain available through the individual workflows' manual
+# triggers.
 on:
   pull_request:
   merge_group:
@@ -82,8 +83,9 @@ jobs:
   # depends on it.
   server:
     runs-on: ubuntu-latest
-    # A cold cache (a new Rust or a cache GitHub dropped) builds everything: about 15 minutes.
-    timeout-minutes: 25
+    # Warm, about 8 minutes when code-control changed (rolld) and 2 to 4 otherwise. A cold cache
+    # (a new Rust, a changed cargo command, a cache GitHub dropped) builds everything: up to 21.
+    timeout-minutes: 30
     strategy:
       fail-fast: false
       matrix:
@@ -105,8 +107,8 @@ jobs:
       CARGO_PROFILE_TEST_DEBUG: '0'
       CARGO_INCREMENTAL: '0'
       CARGO_TERM_COLOR: always
-      # MEASURING (remove before landing): this branch saves like main.
-      SAVE: ${{ github.ref == 'refs/heads/main' || github.head_ref == 'ci/server-build-gates' }}
+      # Only main saves; pull requests and merge groups restore.
+      SAVE: ${{ github.ref == 'refs/heads/main' }}
     steps:
       - run: (cd ~/.rustup/toolchains/stable-* && cat bin/cargo bin/rustc lib/*.so* lib/rustlib/x86_64-unknown-linux-gnu/{lib/*,bin/rust-lld}) > /dev/null 2>&1 < /dev/null &
       - uses: actions/checkout@v5

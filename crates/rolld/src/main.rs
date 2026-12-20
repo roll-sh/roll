@@ -1,4 +1,3 @@
-// MEASURING: a change to rolld only (reverted before landing).
 use clap::Parser;
 use pg_control::{Config, Control, api, reconciler};
 use pg_proxy::{Proxy, ProxyConfig};

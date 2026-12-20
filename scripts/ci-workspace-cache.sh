@@ -18,6 +18,13 @@
 #     actions/cache/save.
 set -euo pipefail
 
+# A runner's checkout only: it redates every file, and a --depth fetch makes a full clone shallow
+# (in a worktree, every worktree's repository).
+if [ "${GITHUB_ACTIONS:-}" != true ]; then
+  echo "$0 runs in GitHub Actions only" >&2
+  exit 2
+fi
+
 build=target/debug/build
 old=200001010000 # touch -t: before any artifact
 

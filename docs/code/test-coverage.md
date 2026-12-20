@@ -14,7 +14,7 @@ each job in parallel with a two-minute timeout. Its `server` jobs build the serv
 don't: `cargo check --tests` of code-control, rolld, agent-host, roll-mcp and roll-access, rolld's
 own tests with this map's `coverage_map`, and roll-mcp's lib tests with roll-access's `access`
 suite. They start from main's build of roll's crates (`scripts/ci-workspace-cache.sh`) and take
-about 7 minutes when code-control changed. It does not run the full feature map before merging.
+about 8 minutes when code-control changed, 2 to 4 otherwise. It does not run the full feature map before merging.
 The full code suite remains available manually in `.github/workflows/code.yml`; the other
 service workflows are also manual. Docker matrices, conformance and stress tests run there.
 
