@@ -8153,6 +8153,7 @@ impl Store {
 
     /// A claim let go with nothing made: the branch failed (it deleted itself), or the project's
     /// previews leave the resource out (`left_out`: why, recorded for `service`'s environment).
+    #[allow(clippy::too_many_arguments)]
     pub fn release_branch_claim(&self, service: &str, project: &str, env: &str, kind: LinkKind, r#ref: &str, name: &str, left_out: Option<&str>) -> Result<()> {
         let k = kind.as_str();
         self.write(|c| {
