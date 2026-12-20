@@ -1245,22 +1245,22 @@ impl Ddl<'_, '_> {
     /// A rewritten table (VACUUM FULL, CLUSTER): heap and every index measured afresh,
     /// nothing all-visible yet.
     fn measure_rewritten(&mut self, t: &Table, order: Option<&[Vec<u8>]>) -> Result<f64> {
-        self.measure_rewritten_laid(t, order, false)
+        self.measure_rewritten_laid(t, order, false, None)
     }
 
     /// `measure_rewritten`, the heap laid out already where `laid` (CLUSTER's rows stored with
     /// their places in it: `write_rows_clustered`).
-    fn measure_rewritten_laid(&mut self, t: &Table, order: Option<&[Vec<u8>]>, laid: bool) -> Result<f64> {
+    fn measure_rewritten_laid(&mut self, t: &Table, order: Option<&[Vec<u8>]>, laid: bool, measured: Option<RowMeasure>) -> Result<f64> {
         self.rewritten_check_xmin(t);
         let hold = self.ctx.sess.hold_notices();
         let quiet = self.ctx.notices.borrow().len();
-        let r = self.measure_rewritten_quiet(t, order, laid);
+        let r = self.measure_rewritten_quiet(t, order, laid, measured);
         self.ctx.notices.borrow_mut().truncate(quiet);
         drop(hold);
         r
     }
 
-    fn measure_rewritten_quiet(&mut self, t: &Table, order: Option<&[Vec<u8>]>, laid: bool) -> Result<f64> {
+    fn measure_rewritten_quiet(&mut self, t: &Table, order: Option<&[Vec<u8>]>, laid: bool, measured: Option<RowMeasure>) -> Result<f64> {
         // The new heap and index files take oids (the TOAST table's contents are swapped,
         // so it keeps its oid).
         if let Some(st) = self.cat.index_table(t.oid) {
@@ -1277,7 +1277,15 @@ impl Ddl<'_, '_> {
             let moved = crate::exec::sizing::rewritten(t, order, self.ctx)?;
             assert!(!laid || moved == 0, "{moved} rows of {} moved by laying out again what CLUSTER laid out", t.name);
         }
-        let m = self.measure_rows(t, Some(None))?;
+        let m = match measured {
+            Some(m) => {
+                if cfg!(debug_assertions) {
+                    assert_eq!(m, self.measure_rows(t, Some(None))?, "CLUSTER measures of {}", t.name);
+                }
+                m
+            }
+            None => self.measure_rows(t, Some(None))?,
+        };
         let pages = self.heap_pages(t, &m);
         let tuples = m.rows as f64;
         self.cat.relstats.insert(
@@ -1573,23 +1581,22 @@ impl Ddl<'_, '_> {
             .iter()
             .find(|b| b.index.oid == ix.oid)
             .ok_or_else(|| crate::error::internal("index not found"))?;
-        // A snapshot transaction whose snapshot misses changes to the rows copies what
-        // PostgreSQL's copy keeps (`Txn::RewriteView`): the rows its snapshot sees and the
-        // newer ones, each with its xmin; else the newest rows (with the xmins `latest_xmins`
-        // reads).
-        let both = if t.has_rowid() && self.adopt_latest(t)? { Some(self.snapshot_and_latest(t)?) } else { None };
-        let rows: Vec<(Vec<u8>, crate::exec::Row, Copied)> = match both {
-            Some(rows) => rows,
-            None => self.table_rows(t)?.into_iter().map(|(k, r)| (k, r, Copied::Both(None))).collect(),
+        // A transaction whose snapshot misses changes copies both sets of versions.
+        // Otherwise read each xmin with its row, before the range deletion hides it.
+        let rows = if t.has_rowid() && self.adopt_latest(t)? {
+            self.snapshot_and_latest(t)?
+        } else {
+            let start = crate::storage::keys::index_prefix(t.oid, 0);
+            let mut rows = Vec::new();
+            let scan = self.ctx.txn.borrow().scan(&start, &crate::storage::keys::prefix_end(&start));
+            for entry in scan {
+                self.ctx.check()?;
+                let (key, bytes) = entry?;
+                let row = crate::exec::scan::decode_table_row(t, &bytes)?;
+                rows.push((key, row, Copied::Both(crate::exec::scan::row_xmin(&bytes)?)));
+            }
+            rows
         };
-        // (data key, (index entry key, the index key alone, row, which of the two it is)).
-        let mut items: Vec<(Vec<u8>, (Vec<u8>, Vec<u8>, crate::exec::Row, Copied))> = Vec::new();
-        for (k, r, c) in rows {
-            let vals = super::table::index_values(bix, &r, self)?.unwrap_or_default();
-            let ik = crate::exec::scan::index_entry_key(t, &bix.index, &vals, &k, &bix.colls);
-            let key = crate::exec::scan::index_value_prefix(t, &bix.index, &vals, &bix.colls);
-            items.push((k, (ik, key, r, c)));
-        }
         // plan_cluster_use_sort: with index scans disabled, a sequential scan feeds a sort
         // on the index key (tuplesort_begin_cluster), whose quicksort leaves equal keys in
         // the order it does; else the rows come in index order.
@@ -1600,20 +1607,30 @@ impl Ddl<'_, '_> {
             .borrow()
             .get_raw("enable_indexscan")
             .is_some_and(|v| crate::types::text::parse_bool(&v).is_ok_and(|b| !b));
+        let mut items = Vec::with_capacity(rows.len());
+        for (k, r, c) in rows {
+            let vals = super::table::index_values(bix, &r, self)?.unwrap_or_default();
+            let key = if sort {
+                crate::exec::scan::index_value_prefix(t, &bix.index, &vals, &bix.colls)
+            } else {
+                crate::exec::scan::index_entry_key(t, &bix.index, &vals, &k, &bix.colls)
+            };
+            items.push((k, (key, r, c)));
+        }
         if sort {
             crate::exec::sizing::in_heap_order(t, &mut items, self.ctx);
-            crate::sort::pg_qsort(&mut items, |a, b| a.1.1.cmp(&b.1.1));
+            crate::sort::pg_qsort(&mut items, |a, b| a.1.0.cmp(&b.1.0));
         } else {
             items.sort_by(|a, b| a.1.0.cmp(&b.1.0));
         }
         // rewrite_heap_tuple writes a version an update replaced only once the newer one it
         // points to is written: one whose newer version sorts after it goes right after that.
-        if items.iter().any(|i| matches!(i.1.3, Copied::Older(_, true))) {
+        if items.iter().any(|i| matches!(i.1.2, Copied::Older(_, true))) {
             let mut waiting = std::collections::HashMap::new();
             let mut written = std::collections::HashSet::new();
             let mut out = Vec::with_capacity(items.len());
             for it in items {
-                match it.1.3 {
+                match it.1.2 {
                     Copied::Older(_, true) if !written.contains(&it.0) => {
                         waiting.insert(it.0.clone(), it);
                     }
@@ -1631,23 +1648,19 @@ impl Ddl<'_, '_> {
             out.extend(waiting.into_values());
             items = out;
         }
-        let order: Vec<Vec<u8>> = items.iter().map(|(k, _)| k.clone()).collect();
+        let mut order = None;
         let mut laid = false;
+        let mut measured = None;
         if t.has_rowid() {
-            // Rows are stored by rowid: new rowids in index order put them in that order.
-            // (reform_and_rewrite_tuple copies each row's header: its xmin stays; what the
-            // copy froze is the new relfrozenxid's, `measure_rewritten`.)
-            let xmins = if items.iter().any(|i| matches!(i.1.3, Copied::Both(None))) { self.latest_xmins(t)? } else { Default::default() };
-            // (Its range deletion hides every row the transaction's snapshot saw.)
+            // New row ids put the rows in index order. reform_and_rewrite_tuple keeps each
+            // version's xmin, including versions held for the commit.
             crate::exec::dml::truncate(t, self.ctx)?;
-            let xid = self.ctx.txn.borrow_mut().cur_xid();
             let mut copied = Vec::with_capacity(items.len());
             let (rows, kept): (Vec<crate::exec::Row>, Vec<u64>) = items
                 .into_iter()
-                .map(|(k, (_, _, r, c))| {
+                .map(|(_, (_, r, c))| {
                     let x = match c {
-                        Copied::Both(Some(x)) | Copied::Newer(x) | Copied::Older(x, _) => x,
-                        Copied::Both(None) => xmins.get(&k).copied().unwrap_or(xid),
+                        Copied::Both(x) | Copied::Newer(x) | Copied::Older(x, _) => x,
                     };
                     copied.push(c);
                     (r, x)
@@ -1659,34 +1672,63 @@ impl Ddl<'_, '_> {
             // from the buffer, `hold_for_commit`, so they go in through the sink, each once with
             // its place in the rewritten heap.)
             let bulk = copied.iter().all(|c| matches!(c, Copied::Both(_)));
-            let keys;
-            (keys, laid) = self.write_rows_clustered(t, rows, &kept, bulk)?;
-            let held = self.hold_for_commit(&keys, &copied, newer)?;
-            let built: Vec<Index> = bixs.iter().map(|b| (*b.index).clone()).collect();
-            for i in &built {
-                self.build_index(t, i)?;
+            let written;
+            (written, laid) = self.write_rows_clustered(t, rows, &kept, bulk)?;
+            let held = self.hold_for_commit(&written, &copied, newer)?;
+            drop((kept, copied));
+            let given = if bulk && laid {
+                self.cluster_rows(t, &bixs, written)?
+            } else {
+                None
+            };
+            measured = given.as_ref().map(|g| RowMeasure::new(g.rows.len(), g.live, Vec::new()));
+            for b in &bixs {
+                let built = self.build_index_from(t, &b.index, given.as_ref())?;
+                match (&mut measured, built) {
+                    (Some(m), Some(ix)) => m.indexes.extend(ix.indexes),
+                    _ => measured = None,
+                }
             }
             if let Some((gone, puts)) = held {
                 self.ctx.txn.borrow_mut().add_rewrite_view(t.oid, gone, puts);
             }
+        } else {
+            order = Some(items.into_iter().map(|(k, _)| k).collect::<Vec<_>>());
         }
-        // Rows re-stored under new keys are in index order already.
-        let order = t.storage_pkey().is_some().then_some(order.as_slice());
-        let n = self.measure_rewritten_laid(t, order, laid)?;
+        let n = self.measure_rewritten_laid(t, order.as_deref(), laid, measured)?;
         if let Some((pages, dead, began)) = before {
             self.send_rewrite_end(t, pages, dead, n, &began);
         }
         Ok(())
     }
 
-    /// The xmins of `t`'s rows as the statement reads them (the newest ones).
-    fn latest_xmins(&self, t: &Table) -> Result<std::collections::HashMap<Vec<u8>, u64>> {
-        let start = crate::storage::keys::index_prefix(t.oid, 0);
-        let end = crate::storage::keys::prefix_end(&start);
-        let txn = self.ctx.txn.borrow();
-        txn.scan(&start, &end)
-            .map(|r| r.and_then(|(k, v)| Ok((k, crate::exec::scan::row_xmin(&v)?))))
-            .collect()
+    /// A CLUSTER that copied just the current versions, in storage order, with only
+    /// plain btrees. Give the workers these rows and size the heap once across all the
+    /// builds. An expression or other access method could run user code between builds.
+    fn cluster_rows(
+        &self,
+        t: &Table,
+        indexes: &[crate::sql::plan::BoundIndex],
+        mut rows: Vec<(Vec<u8>, crate::exec::Row)>,
+    ) -> Result<Option<super::parbuild::ClusterRows>> {
+        if rows.is_empty()
+            || !crate::exec::sizing::is_estimated(t.oid, &self.ctx.sess.db)
+            || t.columns.iter().any(|c| c.virtual_gen || c.dropped)
+            || !indexes.iter().all(|b| {
+                b.index.method == "btree" && self.measures_in_build(t, &b.index)
+                    && b.predicate.is_none() && b.keys.iter().all(|k| matches!(k, crate::sql::expr::Expr::Col(..)))
+            })
+            || super::parbuild::index_workers(self, t, crate::exec::sizing::heap_blocks_for_build(t, self.ctx)?.unwrap_or(0)) == 0
+        {
+            return Ok(None);
+        }
+        let types: Vec<_> = t.columns.iter().map(|c| c.ty.clone()).collect();
+        let mut packer = relsize::HeapPacker::default();
+        for (_, row) in &mut rows {
+            self.ctx.check()?;
+            packer.push(self.row_tuple_size(t, &types, &[], row));
+        }
+        Ok(Some(super::parbuild::ClusterRows { rows, live: packer.pages() }))
     }
 
     /// The rows CLUSTER copies in a snapshot transaction whose snapshot misses changes to
@@ -1725,7 +1767,7 @@ impl Ddl<'_, '_> {
             match newer.next_if(|(nk, _)| *nk == k) {
                 Some((_, nv)) if nv == v => {
                     let (r, x) = decode(v)?;
-                    out.push((k.clone(), r, Copied::Both(Some(x))));
+                    out.push((k.clone(), r, Copied::Both(x)));
                 }
                 Some((_, nv)) => {
                     let (r, x) = decode(v)?;
@@ -1746,14 +1788,14 @@ impl Ddl<'_, '_> {
         Ok(out)
     }
 
-    /// After CLUSTER wrote its copy under `keys` (`snapshot_and_latest`'s rows, in the new
+    /// After CLUSTER wrote `written` (`snapshot_and_latest`'s rows, in the new
     /// order): the newer rows' writes taken out of the transaction's (they go in at the
     /// commit), and the new keys of the rows only its snapshot sees, for
     /// `Txn::add_rewrite_view`. None: the snapshot misses nothing here.
     #[allow(clippy::type_complexity)]
     fn hold_for_commit(
         &self,
-        keys: &[Vec<u8>],
+        written: &[(Vec<u8>, crate::exec::Row)],
         copied: &[Copied],
         mut newer: Vec<crate::exec::Row>,
     ) -> Result<Option<(std::collections::HashMap<Vec<u8>, bool>, Vec<crate::txn::RewritePut>)>> {
@@ -1764,7 +1806,7 @@ impl Ddl<'_, '_> {
         let mut puts = Vec::new();
         newer.reverse();
         let mut txn = self.ctx.txn.borrow_mut();
-        for (k, c) in keys.iter().zip(copied) {
+        for ((k, _), c) in written.iter().zip(copied) {
             match c {
                 Copied::Both(_) => {}
                 Copied::Older(_, updated) => {
@@ -2483,7 +2525,7 @@ pub(super) const SIZED_SAMPLE: usize = 256;
 pub static MEASURED_FROM_ROWS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 /// What `measure_rows` found.
-#[derive(Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq)]
 pub(super) struct RowMeasure {
     rows: usize,
     /// The heap's modelled pages (None: too big to model), else the live rows' tuples
@@ -2714,9 +2756,8 @@ fn builtin_toast_index(rv: &pb::RangeVar, index: &str) -> bool {
 /// Which rows a CLUSTER copy holds a row as (`Ddl::snapshot_and_latest`), with its xmin.
 #[derive(Clone, Copy)]
 enum Copied {
-    /// The newest version, the one the transaction sees too (its xmin; None: as the newest
-    /// rows are read, `latest_xmins`).
-    Both(Option<u64>),
+    /// The newest version, the one the transaction sees too.
+    Both(u64),
     /// Committed after the transaction's snapshot: it doesn't see it, the commit keeps it.
     Newer(u64),
     /// Only the transaction's snapshot sees it: true, changed since; false, deleted since.

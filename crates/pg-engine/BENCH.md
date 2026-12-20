@@ -12952,6 +12952,29 @@ f5 5 format=2 colblocks=True l1: 0 files; dict (bottom form) 0 = 0.0 MB; no dict
 (format 4 268,503 / 285,894, format 5 290,173 / 280,712); TPC-B-like, all threads (the connection threads'
 exact counts -0.39% / +0.31%).
 
+## Index prefix probes (cand/a365-2, 2026-12-20)
+
+| SF1 format 4, lane C, plain dist | 88f91b6e09 G user instructions | n2 G user instructions | B/N % | N/B % | both % | cycles % |
+|---|---:|---:|---:|---:|---:|---:|
+| q02 | 1.45498 | 1.45395 | -0.039 | -0.102 | -0.071 | +6.28 |
+| q08 | 0.95602 | 0.94072 | -1.600 | -1.600 | -1.600 | +1.54 |
+| q09 | 6.51795 | 6.39602 | -1.856 | -1.885 | -1.871 | +8.85 |
+| q11 | 0.45060 | 0.44917 | -0.208 | -0.426 | -0.317 | +4.21 |
+| q20 | 0.50311 | 0.50319 | +0.014 | +0.017 | +0.015 | -6.94 |
+| all | 64.49604 | 64.37420 | -0.191 | -0.187 | -0.189 | +0.91 |
+
+| Conditions | Reading |
+|---|---|
+| Build and data | n2 = source of `ca7ab260da`, same SF1 snapshot, 2 GiB cache, parallel workers 2 per Gather / 8 max |
+| Passes | Fresh server and copy per arm, warm all 22, then one server cgroup perf window per query, equal hashes and row counts |
+| Lane C foreign cores | B/N 2.04, N/B 2.30. N/B ran first. Use instructions only, as load affected cycles. Excluded an earlier B/N (1.67) that overlapped the full suite. |
+| Peak anon + shmem (MiB), B/N and N/B | 1618.7 / 1621.0 / 1618.3 / 1618.8 |
+| VmHWM (MiB), B/N and N/B | 1659.1 / 1658.2 / 1657.6 / 1657.5 |
+| Other queries, combined instruction deltas | q01 -0.004%, q03 +0.033%, q04 +0.003%, q05 -0.009%, q06 -0.002%, q07 +0.002% |
+| Other queries, combined instruction deltas | q10 -0.043%, q12 +0.042%, q13 +0.119%, q14 +0.049%, q15 +0.107%, q16 +0.036% |
+| Other queries, combined instruction deltas | q17 +0.078%, q18 +0.064%, q19 -0.020%, q21 +0.003%, q22 +0.015% |
+| Candidate / 18.6 instructions (reference at 1.24 foreign cores) | q02 1.2517, q08 1.0168, q11 1.1874, q20 1.1496 |
+
 ## Batched row seeks by integer key (cand/a365, 2026-12-20)
 
 | SF1 format 4, lane C, plain dist | 9c550d698d G user instructions | n1 G user instructions | B/N % | N/B % | both % | cycles % |
@@ -34984,6 +35007,21 @@ the later arms; the counts are the server cgroup's user instructions, and the n1
 | VACUUM FULL m | 15.202 / 15.198 G | 15.193 / 15.192 G | 0.999 |
 
 18.6: CLUSTER 8.9 G (`bench/maint.sh`).
+
+## CLUSTER reuses its rows for parallel btree builds (cand/a364, 2026-12-20)
+
+| Plain dist, format 4, `CLUSTER m USING m_a` | Base 1 | New 1 | New 2 | Base 2 |
+|---|---:|---:|---:|---:|
+| Server cgroup G user instructions through 3 quiet seconds | 32.983 | 11.387 | 11.390 | 44.582 |
+| Peak anon + shmem, MiB sampled every 200 ms | 594.9 | 377.0 | 372.4 | 596.7 |
+| VmHWM, MiB | 629.6 | 416.0 | 416.5 | 628.7 |
+
+| Conditions | Reading |
+|---|---|
+| Builds | `tools/dist.sh`, base `9c550d698d`, new `0d2083266b` before clean replay as `267bf91478` |
+| Input | `maint3.sh`, 1M rows COPY, indexes on a and id, 10% deleted, CHECKPOINT, fresh copy per arm |
+| Lane B | 7.11 foreign cores, over 1.0 limit. Diagnostic instruction counts only. Second base high for unknown reason. First base agrees with profiled 32.988 G. |
+| PostgreSQL 18.6 | 8.9 G earlier reference, 9.031 G here at 2.07 foreign cores |
 
 ## Static result types: the TPC-H 22 (2026-12-20, agent 352)
 
