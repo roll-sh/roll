@@ -159,7 +159,7 @@ pub(crate) fn grant(code: &Code, token: &str) -> Result<Option<store::GrantRow>>
             let principal = if operator { Some(crate::bots::OPERATOR.to_string()) } else { g.via.clone() };
             let (id, handle) = (bot.owner_id.clone(), bot.handle.clone());
             let b = code.bot_caller_with(bot, None, principal)?;
-            Some(Caller::Owner { name: code.owner_name_of(&id), id, token: format!("agent:{handle}"), orgs: Default::default(), bot: Some(b) })
+            Some(Caller::Owner { name: code.owner_name_of(&id), id, token: format!("agent:{handle}"), orgs: Default::default(), bot: Some(b), repos: Default::default() })
         }
         None if !foreign || operator => None,
         None => match &g.via {

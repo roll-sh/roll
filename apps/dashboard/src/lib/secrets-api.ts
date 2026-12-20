@@ -212,7 +212,8 @@ export function secretsApi(project: string) {
     /** Approve or deny someone else's reveal request (a standing admin's own session). */
     decideReveal: (env: string, id: string, verdict: "approve" | "deny" | "withdraw", note?: string) => req<RevealRequest>("POST", `${E(env)}/reveal-requests/${enc(id)}/${verdict}`, { note }),
     /** What reads the environment as people, with the lasting approval each was made under (its standing admins'; 404 to anyone else). */
-    lastingAccess: (env: string) => req<LastingAccess[]>("GET", `${E(env)}/lasting-access`),
+    /** `mine`: only what reads as the caller (anyone who reads the environment; the whole list is its standing admins'). */
+    lastingAccess: (env: string, mine = false) => req<LastingAccess[]>("GET", `${E(env)}/lasting-access${mine ? "?mine=true" : ""}`),
     renewLasting: (env: string, registration: string, id: string) => req<RenewedLasting>("POST", `${E(env)}/lasting-access/${enc(registration)}/${enc(id)}/renew`),
 
     links: () => req<LinkTarget[]>("GET", `${P}/links`),

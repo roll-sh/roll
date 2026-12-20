@@ -766,6 +766,7 @@ pub const OPERATOR_ONLY: &[(&str, &str)] = &[
     ("/v1/code/github/callback", "a person's GitHub authorization ends in the browser that started it (its cookie and the state), never with a token"),
     ("/v1/mcp/upstreams/{id}/connect/callback", "a sign-in to an upstream MCP server ends in the browser session that started it, never with a token"),
     ("/v1/mcp/upstreams/{id}/connection", "a token never ends a person's connection to an upstream MCP server: the person does, signed in, or the operator drops it"),
+    ("/v1/mcp/me/connections", "a person's own connections are theirs, in their session: a token never signs them in to a service, nor reads which they connected"),
     ("/v1/access/audit/sinks/{id}", "where the audit log is sent is the operator's choice"),
     ("/v1/access/audit/sinks/{id}/retry", "where the audit log is sent is the operator's choice"),
     ("/v1/access/audit/sinks/{id}/skip", "what the audit log's receivers never get is the operator's choice"),
@@ -2540,8 +2541,9 @@ static ROWS: &[Row] = &[
     row("POST", "/v1/secrets/projects/{project}/environments/{env}/reveal-requests", "secrets", R, one(&["project"], "project")).env(EnvFrom::Param("env")),
     row("GET", "/v1/secrets/projects/{project}/environments/{env}/reveal-requests/{id}", "secrets", R, one(&["project"], "project")).env(EnvFrom::Param("env")),
     // What reads an environment as people, with the lasting approval each was made under: its
-    // standing admins' review, who decide its reveal requests (names and hosts, never a value).
-    row("GET", "/v1/secrets/projects/{project}/environments/{env}/lasting-access", "secrets", ADMIN, one(&["project"], "project")).env(EnvFrom::Param("env")).standing(),
+    // standing admins' review, who decide its reveal requests (names and hosts, never a value;
+    // roll secrets decides that), and what reads as anyone else who reads it ("mine"), to renew.
+    row("GET", "/v1/secrets/projects/{project}/environments/{env}/lasting-access", "secrets", R, one(&["project"], "project")).env(EnvFrom::Param("env")),
     row("POST", "/v1/secrets/projects/{project}/environments/{env}/lasting-access/{registration}/{id}/renew", "secrets", REVEAL, one(&["project"], "project")).env(EnvFrom::Param("env")),
     row("POST", "/v1/secrets/projects/{project}/environments/{env}/reveal-requests/{id}/approve", "secrets", ADMIN, one(&["project"], "project")).env(EnvFrom::Param("env")).standing().session_only("approving a reveal request", "/dashboard/projects/{project}/secrets?env={env}&tab=requests"),
     row("POST", "/v1/secrets/projects/{project}/environments/{env}/reveal-requests/{id}/deny", "secrets", ADMIN, one(&["project"], "project")).env(EnvFrom::Param("env")).standing().session_only("denying a reveal request", "/dashboard/projects/{project}/secrets?env={env}&tab=requests"),
@@ -3117,6 +3119,11 @@ static ROWS: &[Row] = &[
     // A person's own pull requests and issues across repos: each by its repo.
     row("GET", "/v1/code/me/changes", "code", R, list("repo")),
     row("GET", "/v1/code/me/work", "code", R, list("repo")),
+    row("GET", "/v1/code/me/invitations", "code", R, Tgt::Product),
+    row("GET", "/v1/code/me/saved-replies", "code", R, Tgt::Product),
+    row("POST", "/v1/code/me/saved-replies", "code", W, Tgt::Product).refuses_without_person(person_only::SAVED_REPLIES),
+    row("PATCH", "/v1/code/me/saved-replies/{id}", "code", W, Tgt::Product).refuses_without_person(person_only::SAVED_REPLIES),
+    row("DELETE", "/v1/code/me/saved-replies/{id}", "code", W, Tgt::Product).refuses_without_person(person_only::SAVED_REPLIES),
     // A person's own profile (bots.md §7.9): theirs, no repo named. What steers their bots (writing
     // it, who reads it, restoring a forgotten entry) is their signed-in session's; forgetting is any of
     // their credentials' (kept a week).
@@ -3145,6 +3152,12 @@ static ROWS: &[Row] = &[
     // A repo moves to another owner (docs/orgs.md, "Transfer"): the repo's admin, and roll code
     // checks the caller manages the new owner too.
     row("POST", "/v1/code/repos/{owner}/{repo}/transfer", "code", ADMIN, one(REPO, "repo")),
+    // A repo's collaborators (docs/code/collaborators.md): its admins invite and take them off;
+    // the invited person answers themselves.
+    row("PUT", "/v1/code/repos/{owner}/{repo}/collaborators/{name}", "code", ADMIN, one(REPO, "repo")).refuses_without_person(person_only::COLLABORATION),
+    row("DELETE", "/v1/code/repos/{owner}/{repo}/collaborators/{name}", "code", ADMIN, one(REPO, "repo")).refuses_without_person(person_only::COLLABORATION),
+    row("POST", "/v1/code/repos/{owner}/{repo}/collaborators/{name}/accept", "code", W, one(REPO, "repo")).refuses_without_person(person_only::COLLABORATION),
+    row("POST", "/v1/code/repos/{owner}/{repo}/collaborators/{name}/decline", "code", W, one(REPO, "repo")).refuses_without_person(person_only::COLLABORATION),
     row("*", "/v1/code/repos/{owner}/{repo}/", "code", M, one(REPO, "repo")),
     // Where a repo's committed secrets are (key, environment, path, line; never the value): it
     // tells a reader which line holds production's key, so it's the repo's managers' (roll code
@@ -3356,6 +3369,7 @@ static ROWS: &[Row] = &[
     // only the bot's own turn token. Importing opens the person's card (their yes imports).
     row("GET", "/v1/code/agents/{owner}/bots/{handle}/github/repos", "agents", R, one(&["owner"], "owner")),
     row("POST", "/v1/code/agents/{owner}/bots/{handle}/github/import", "agents", W, one(&["owner"], "owner")),
+    row("POST", "/v1/code/agents/{owner}/bots/{handle}/orgs", "agents", W, one(&["owner"], "owner")),
     // An owner's bot settings (§3): reading them is read; which credential its bots use is its
     // admins'. A member's own plan for bots is theirs to set, in their signed-in session. Seats and
     // the audit log are the admins'. Answering a request a bot made (a credential choice, a

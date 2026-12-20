@@ -184,11 +184,14 @@ pub struct ClosedEgress {
     pub registries: Vec<(String, String)>,
 }
 
-/// The image a closed job's task pulls for `image`: through the stack's ECR pull-through cache,
-/// the only registry a closed task reaches. An image of that registry's own is pulled as it is;
-/// one of a registry it has no rule for can't be pulled, and says so.
-pub fn closed_image(c: &ClosedEgress, image: &str) -> Result<String, Couldnt> {
-    let image = image.trim();
+/// Whether Docker Hub goes by `registry` (it has three names).
+fn hub(registry: &str) -> bool {
+    matches!(registry, "docker.io" | "index.docker.io" | "registry-1.docker.io")
+}
+
+/// `image`'s registry (lowercase; Docker Hub's as `docker.io`) and its path there (Docker Hub's
+/// single names under `library/`).
+fn registry_of(image: &str) -> Result<(String, String), Couldnt> {
     // `[registry/]path[:tag][@digest]`: a first part that has a `.` or `:`, or is `localhost`,
     // names a registry; Docker Hub's otherwise, its single names under `library/`.
     let (registry, mut path) = match image.split_once('/') {
@@ -199,12 +202,46 @@ pub fn closed_image(c: &ClosedEgress, image: &str) -> Result<String, Couldnt> {
     if image.is_empty() || path.is_empty() {
         return Err(Couldnt::spec(About::Image, format!("{image:?} isn't an image")));
     }
-    // Docker Hub has three names, and its single names are under `library/` by any of them.
-    let hub = |r: &str| matches!(r, "docker.io" | "index.docker.io" | "registry-1.docker.io");
     let registry = if hub(&registry) { "docker.io".to_string() } else { registry };
     if registry == "docker.io" && !path.contains('/') {
         path = format!("library/{path}");
     }
+    Ok((registry, path))
+}
+
+/// Whether `registry` (a host, lowercase) is a private ECR registry: `<account>.dkr.ecr.<region>…`
+/// (its FIPS name `dkr.ecr-fips` too) or `<account>.dkr-ecr.<region>.on.aws`.
+fn private_ecr(registry: &str) -> bool {
+    let mut parts = registry.split('.');
+    let account = parts.next().unwrap_or_default();
+    let (a, b) = (parts.next(), parts.next());
+    !account.is_empty() && account.bytes().all(|c| c.is_ascii_digit()) && (a == Some("dkr") && b.is_some_and(|b| b.starts_with("ecr")) || a == Some("dkr-ecr"))
+}
+
+/// The image an open job's task pulls for `image`: as it is, but never one of a private ECR
+/// registry (this account's own: roll's fleet image, the mirror's `roll-*` copies pulled with
+/// the stack's own registry logins; or another account's that let roll's in). The task pulls
+/// with roll's execution role, which reads any of the account's repositories: an image there
+/// is roll's to run, never a job's to name (`mirror`: the stack's ECR, refused whatever its
+/// name looks like).
+pub fn open_image(mirror: Option<&str>, image: &str) -> Result<String, Couldnt> {
+    let image = image.trim();
+    let (registry, _) = registry_of(image)?;
+    if private_ecr(&registry) || mirror.is_some_and(|m| m.eq_ignore_ascii_case(&registry)) {
+        return Err(Couldnt::spec(
+            About::Image,
+            format!("{image} is in a private ECR registry, which a preview's task would pull as roll, not as you: use an image of a public registry (Docker Hub, ECR Public, ghcr.io, Quay)"),
+        ));
+    }
+    Ok(image.to_string())
+}
+
+/// The image a closed job's task pulls for `image`: through the stack's ECR pull-through cache,
+/// the only registry a closed task reaches. An image of that registry's own is pulled as it is;
+/// one of a registry it has no rule for can't be pulled, and says so.
+pub fn closed_image(c: &ClosedEgress, image: &str) -> Result<String, Couldnt> {
+    let image = image.trim();
+    let (registry, path) = registry_of(image)?;
     // The mirror's own images: only those its pull-through rules made, never another of this
     // account's repositories.
     if registry == c.mirror.to_ascii_lowercase() {
@@ -1538,7 +1575,7 @@ impl Fargate {
     /// one isn't run: a task has the internet ([`Can::closed_egress`]), and running it open would
     /// be the rule ignored.
     fn closed_for(&self, job: &Job) -> anyhow::Result<ClosedFor> {
-        let Some(n) = &job.network else { return Ok((None, job.image.clone(), Vec::new())) };
+        let Some(n) = &job.network else { return Ok((None, open_image(self.cfg.closed.as_ref().map(|c| c.mirror.as_str()), &job.image)?, Vec::new())) };
         let Some(c) = self.cfg.closed.as_ref().filter(|_| n.closed) else {
             return Err(Couldnt::roll(format!("{} asks for a network with no route out, which a Fargate task can't have without the stack's closed subnets: it wasn't started", job.name)).into());
         };

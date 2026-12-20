@@ -6,8 +6,9 @@
 //! [`bring_up`] about every feature it would use that the home didn't name:
 //!
 //! - **The bot's own sandbox** moves to the server's current sandbox image, at once when nothing
-//!   runs on it, else once its work is done (never under a running thread). The turn is held
-//!   ("Updating @rollie's sandbox…") until its daemon says hello with the feature.
+//!   runs on it, else once its work is done (never under a running thread). An asleep one is woken
+//!   as a command wakes it (it never says hello on its own). The turn is held ("Updating @rollie's
+//!   sandbox…") until its daemon says hello with the feature.
 //! - **A person's machine** (or another sandbox) is theirs to update: the turn runs without the
 //!   feature and its prompt says, in one line, what to run there.
 //! - **Nothing to move to** (the server's image is that old too), or an update that doesn't come
@@ -108,6 +109,7 @@ pub(crate) async fn bring_up(code: &Code, bot: &BotRow, m: &MachineRow, missing:
                 if let Err(e) = db.write(|c| super::audit(c, &bot.owner_id, Some(&bot.id), "roll", "sandbox.updated", &detail)) {
                     tracing::warn!(error = %e, "auditing a bot's sandbox update");
                 }
+                // Held first, so the person sees why; the next look wakes it if it's asleep.
                 return Ok(updating);
             }
             // Changing state (a stop, a wake): the next look tries again.
@@ -118,17 +120,29 @@ pub(crate) async fn bring_up(code: &Code, bot: &BotRow, m: &MachineRow, missing:
             }
         }
     }
-    // On its way to the new image, or just moved: wait for the new daemon's hello.
+    // On its way to the new image, or just moved: wait for the new daemon's hello. An asleep one
+    // boots the new image only once something wakes it.
     if s.image_pending() || asked.is_some_and(|a| at - a < RESTART_WAIT) {
+        wake(code, &s.id, m, online).await;
         return Ok(updating);
     }
     // Asleep on what may be the new image, with an older hello on record: wake it and look again.
     if !online && s.desired != Desired::Deleted {
-        if let Err(why) = code.wake_for_stream(m).await {
-            tracing::info!(sandbox = %s.id, why, "waking a bot's sandbox to read its hello");
-        }
+        wake(code, &s.id, m, online).await;
         return Ok(OnHome::Again(Duration::from_secs(1)));
     }
     tracing::warn!(sandbox = %s.id, image = b.image().unwrap_or_default(), "the sandbox image's roll is older than this server: its bots run without {what} until a newer image is set");
     Ok(OnHome::Without(format!("@{handle}'s sandbox runs an older roll without {what}, and roll has no newer sandbox image for it yet.")))
+}
+
+/// Wake the sandbox when it isn't connected (asleep, or stopped), through the path a command to it
+/// takes (`sandbox/wake.rs`), and wait for its daemon's link: an asleep sandbox never says hello
+/// on its own, whatever image it was moved to.
+async fn wake(code: &Code, sandbox: &str, m: &MachineRow, online: bool) {
+    if online {
+        return;
+    }
+    if let Err(why) = code.wake_for_stream(m).await {
+        tracing::info!(sandbox, why, "waking a bot's sandbox to read its hello");
+    }
 }

@@ -36,6 +36,8 @@ pub mod squash;
 pub(crate) mod auto_land;
 pub mod releases;
 pub mod milestones;
+pub mod collaborators;
+pub mod saved_replies;
 mod secret_leaks;
 mod unstored;
 pub mod mcp;
@@ -58,8 +60,10 @@ pub mod trackers;
 pub mod webhooks;
 
 pub use ext::{About, AppsReach, Asker, Billing, JobEnd, Warmth, Cause, CredentialValue, FlowPolicy, FoundLeak, GrantReach, Marked, Platform, PreviewBackend, PreviewKeys, ProfileSecrets, TurnGrant, PushScan, Ran, RanOn, Refused, Reread, Revealed, RunOutcome, Runner, SecretEnv, SecretsAsker, Stage, StoreCredential, StoreTarget, StoredCredential, Timings, Tree};
-pub use orgs::{OrgAccess, OrgPeople, OrgPerson, OrgReach, Orgs, PublicOrg, RepoPermission};
+pub use orgs::{MadeOrg, OrgAccess, OrgPeople, OrgPerson, OrgReach, OrgRefusal, Orgs, PublicOrg, RepoPermission};
 pub use service::{FileWrite, LandOutcome, WriteFiles};
+/// A bot's turn's platform grant's rules (docs/code/bots.md §5.14), for tests that mint one as roll code would.
+pub use bots::platform::rules as turn_rules;
 
 use axum::Json;
 use axum::http::{HeaderValue, StatusCode, header};
@@ -523,7 +527,9 @@ pub enum Caller {
     /// on the request; an owner token (`rlc_…`) is its owner's alone. A bot's token
     /// (`agent:<handle>`, docs/code/bots.md §4.1) carries the bot and its rights, read on the
     /// request: it owns and manages nothing.
-    Owner { id: String, name: String, token: String, orgs: Orgs, bot: Option<Arc<bots::BotCaller>> },
+    /// `repos`: a signed-in person's accepted collaborations (docs/code/collaborators.md), by repo
+    /// id, read on the request as their orgs are; none for any other token.
+    Owner { id: String, name: String, token: String, orgs: Orgs, bot: Option<Arc<bots::BotCaller>>, repos: collaborators::RepoGrants },
     /// A review app's token: it reads the repos it's installed on (`repos`; empty: all of its
     /// owner's) and reviews their changes, nothing else.
     App { id: String, owner_id: String, name: String, repos: Arc<Vec<String>> },
@@ -1111,7 +1117,7 @@ impl Code {
             (None, true) => return Err(bots::bot_deleted()),
             (None, false) => None,
         };
-        Ok(Some((Caller::Owner { id: o.id, name: o.name, token: t.name, orgs: Orgs::default(), bot }, t.id)))
+        Ok(Some((Caller::Owner { id: o.id, name: o.name, token: t.name, orgs: Orgs::default(), bot, repos: Default::default() }, t.id)))
     }
 }
 
@@ -1125,7 +1131,10 @@ impl Code {
         }
         let Some(id) = &user.code_owner else { return Ok(Caller::Anonymous) };
         Ok(match self.db.owner_by_id(id)? {
-            Some(o) => Caller::Owner { id: o.id, name: o.name, token: SESSION_TOKEN_NAME.into(), orgs: self.orgs_of(&user.user)?, bot: None },
+            Some(o) => {
+                let repos = collaborators::grants_of(self, &o.id)?;
+                Caller::Owner { id: o.id, name: o.name, token: SESSION_TOKEN_NAME.into(), orgs: self.orgs_of(&user.user)?, bot: None, repos }
+            }
             None => Caller::Anonymous,
         })
     }

@@ -576,7 +576,7 @@ async fn a_required_rule_holds_a_change_whose_preview_goes() {
     assert!(blockers[1].message.starts_with("1 open note on its preview: resolve them there; it has no preview: wait for its preview, take `[skip preview]` out of its title"), "{}", blockers[1].message);
 
     // Only an admin lands over the rules, and nothing else does.
-    let writer = code_control::Caller::Owner { id: repo.owner_id.clone(), name: "acme".into(), token: "t".into(), orgs: Default::default(), bot: None };
+    let writer = code_control::Caller::Owner { id: repo.owner_id.clone(), name: "acme".into(), token: "t".into(), orgs: Default::default(), bot: None, repos: Default::default() };
     let refused = code.land_change(&repo, &writer, &now, true, code_control::model::Lane::Normal).await.unwrap_err();
     assert!(matches!(refused, code_control::Error::Forbidden(_)), "{refused:?}");
     code.land_change(&repo, &admin, &code.change_or_404(&never.id).unwrap(), true, code_control::model::Lane::Normal).await.expect("an admin lands it over the rules");
@@ -2464,6 +2464,41 @@ async fn a_masked_branch_that_cant_be_masked_is_deleted() {
     let err = e.engine.masked_branch(&e.project, Kind::Postgres, "prj_db", "env-qa", roll_previews::Mode::Branch).await.unwrap_err();
     assert!(format!("{err:#}").contains("masking postgres:prj_db"), "{err:#}");
     assert!(e.pg.branches.lock().is_empty(), "the branch is gone");
+}
+
+/// A parent with more columns than are read (`SUGGEST_COLUMNS_MAX`), or one that looks like
+/// people's data under a name with a dot (no mask can name it), fails what's masked by default
+/// closed, as columns that can't be read do: a preview fails saying why, and a lasting
+/// environment's branch isn't handed over.
+#[tokio::test]
+async fn columns_past_the_most_read_or_under_a_dotted_name_fail_closed() {
+    let col = |path: String, dotted: bool| roll_previews::mask::Column { path, r#type: Some("text".into()), dotted, ..Default::default() };
+    let max = roll_previews::mask::SUGGEST_COLUMNS_MAX;
+    // ~260 tables of filler, then `users.email` past the most read.
+    let mut many: Vec<_> = (0..max).map(|i| col(format!("public.t{:03}.c{}", i / 8, i % 8), false)).collect();
+    many.push(col("public.users.email".into(), false));
+    let e = env(json!({ "enabled": true }));
+    e.pg.columns.lock().insert("prj_db".into(), Ok(many));
+    e.code.open(change("chg_many", 1));
+    e.engine.pass().await.unwrap();
+    let p = e.engine.store.row_by_change("chg_many").unwrap().unwrap();
+    let why = format!("more than {max} columns");
+    assert!(p.state == State::Failed && p.error.as_deref().is_some_and(|x| x.contains(&why) && x.contains("nothing is handed over")), "{:?} {:?}", p.state, p.error);
+    assert!(e.engine.store.activity(&p.id).unwrap().iter().any(|a| a.message.contains(&why)), "the activity says why");
+    assert!(e.engine.connections(&p.id).await.unwrap().iter().all(|c| c.kind != Kind::Postgres), "no unmasked branch handed over");
+    let err = e.engine.masked_branch(&e.project, Kind::Postgres, "prj_db", "env-staging", roll_previews::Mode::Branch).await.unwrap_err();
+    assert!(format!("{err:#}").contains(&why), "{err:#}");
+    assert!(!e.pg.branches.lock().iter().any(|b| b.ends_with("env-staging")), "the lasting environment's branch is gone");
+    // Exactly the most read is read whole.
+    e.pg.columns.lock().insert("prj_db".into(), Ok((0..max).map(|i| col(format!("public.t{i}.c"), false)).collect()));
+    e.engine.masked_branch(&e.project, Kind::Postgres, "prj_db", "env-qa", roll_previews::Mode::Branch).await.unwrap();
+    // A name with a dot: one that looks like people's data fails it, one that doesn't is left be.
+    e.pg.columns.lock().insert("prj_db".into(), Ok(vec![col("public.users.e_mail".into(), true), col("public.users.total".into(), false)]));
+    let err = e.engine.masked_branch(&e.project, Kind::Postgres, "prj_db", "env-dot", roll_previews::Mode::Branch).await.unwrap_err();
+    assert!(format!("{err:#}").contains("public.users.e_mail"), "{err:#}");
+    e.pg.columns.lock().insert("prj_db".into(), Ok(vec![col("public.audit.v_1".into(), true)]));
+    let made = e.engine.masked_branch(&e.project, Kind::Postgres, "prj_db", "env-dot2", roll_previews::Mode::Branch).await.unwrap();
+    assert!(made.masked.is_empty(), "{made:?}");
 }
 
 /// A subset's masked branch is settled after it's masked (Postgres's materialized views are

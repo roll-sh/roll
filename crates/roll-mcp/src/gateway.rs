@@ -66,6 +66,7 @@ mod ema;
 mod health;
 mod hook;
 mod oauth;
+pub mod personal;
 mod recording;
 mod registry;
 mod scan;
@@ -160,6 +161,14 @@ pub trait SecretRefs: Send + Sync + 'static {
     fn resolve(&self, upstream: &str, project: &str, reference: &str, maker: &str) -> Result<Secret, String>;
 }
 
+/// roll code's bots, for a bot's turn's grant (docs/code/bots.md §5.14): whether bot `bot` (its
+/// id) is `user`'s own personal bot now. Asked on every request a turn's grant makes of an upstream
+/// that takes a person's own sign-in, never cached: only a person's own bots, acting as them, use
+/// their sign-ins (docs/mcp.md, "A person's own connections"). Called on blocking threads.
+pub trait TurnBots: Send + Sync + 'static {
+    fn personal_bot_of(&self, bot: &str, user: &str) -> bool;
+}
+
 /// Who a request is, as roll secrets reads a caller (`Secrets::caller_of`).
 #[derive(Clone)]
 pub struct Who {
@@ -223,6 +232,9 @@ pub struct Gateway {
     /// When a person's enterprise sign-in last got no token at an upstream, by lane: not asked
     /// again for a while (`ema::RETRY`), so they get the Connect prompt and the provider no flood.
     ema_refused: Mutex<HashMap<String, Instant>>,
+    /// roll code's bots, once rolld sets it ([`TurnBots`]): without it, no bot's turn uses anyone's
+    /// sign-in.
+    bots: std::sync::OnceLock<Arc<dyn TurnBots>>,
 }
 
 /// Whose requests to an upstream these are: everyone's (a `shared` upstream, with the operator's
@@ -370,7 +382,8 @@ impl Failure {
     fn refusal(&self) -> Option<Response> {
         match self {
             Failure::Credential(message) => Some(refuse(StatusCode::CONFLICT, "credential_unavailable", message.clone())),
-            Failure::Person { code: code @ "no_person", message } => Some(refuse(StatusCode::FORBIDDEN, code, message.clone())),
+            Failure::Person { code: code @ ("no_person" | "not_personal"), message } => Some(refuse(StatusCode::FORBIDDEN, code, message.clone())),
+            Failure::Person { code: code @ "not_found", message } => Some(refuse(StatusCode::NOT_FOUND, code, message.clone())),
             Failure::Person { code, message } => Some(refuse(StatusCode::CONFLICT, code, message.clone())),
             // The upstream's words are an outside record's: lockdown withholds them.
             Failure::StepUp { message, asked } => Some((StatusCode::CONFLICT, Json(json!({ "error": message, "code": "step_up", "wanted_scopes": { "outside": true, "upstream_text": asked } }))).into_response()),
@@ -405,6 +418,8 @@ pub struct Offered {
     /// Its upstream is the deployment's (no project): a person reaches only one that takes their
     /// own sign-in.
     pub deployment_wide: bool,
+    /// Its upstream is the person's own it's offered to (docs/mcp.md, "A person's own connections").
+    pub personal: bool,
 }
 
 /// One of an upstream's prompts or resources (or resource templates) as `/v1/mcp` offers it:
@@ -429,6 +444,7 @@ pub struct OfferedItem {
     pub private: bool,
     pub project: Option<String>,
     pub deployment_wide: bool,
+    pub personal: bool,
 }
 
 impl OfferedItem {
@@ -628,6 +644,7 @@ pub fn routes(gateway: Arc<Gateway>) -> Router {
         .route("/v1/mcp/upstreams/{id}/resources/{resource}/curation", put(curate_resource))
         .route("/v1/mcp/projects/{project}/services", get(service::project_services))
         .merge(connect::routes())
+        .merge(personal::routes())
         .merge(registry::routes())
         .with_state(gateway)
 }
@@ -656,6 +673,7 @@ async fn list(State(g): G, ext: Extensions, Query(q): Query<HashMap<String, Stri
         let mut out = Vec::new();
         for up in a.upstreams()?.into_iter().filter(|u| reach.shows(u) && project.as_ref().is_none_or(|p| u.project.as_ref() == Some(p))) {
             let mut v = json!(up);
+            v["personal"] = json!(up.person.is_some());
             if up.auth == Auth::Oauth && who.is_some() {
                 v["connection"] = mine.iter().find(|c| c.upstream == up.id).map_or(Value::Null, connect::own_view);
             }
@@ -690,6 +708,8 @@ async fn list(State(g): G, ext: Extensions, Query(q): Query<HashMap<String, Stri
 /// their session too (the gate holds lists to the token's rules alone).
 struct Reach {
     operator: bool,
+    /// The person the request acts for: the only one a person's own upstream is shown to.
+    person: Option<String>,
     grant: Option<roll_auth::Grant>,
     session: Option<roll_auth::Grant>,
     /// Only what the grant is allowed outright ([`allows_tool`]): the private registry's, which
@@ -699,7 +719,7 @@ struct Reach {
 
 impl Reach {
     fn of(g: &Gateway, ext: &Extensions) -> Reach {
-        Reach { operator: g.operator(ext), grant: roll_auth::Grant::on(ext).cloned(), session: roll_auth::SessionGrant::on(ext).cloned(), outright: false }
+        Reach { operator: g.operator(ext), person: connect::person(ext).map(|p| p.user.clone()), grant: roll_auth::Grant::on(ext).cloned(), session: roll_auth::SessionGrant::on(ext).cloned(), outright: false }
     }
 
     /// What a grant may use without anyone being asked.
@@ -716,7 +736,11 @@ impl Reach {
     /// upstreams that take their own sign-in, and those of projects (the gate keeps the ones their
     /// roles reach), and for a person's token only what their session reaches of them too.
     fn shows(&self, u: &Upstream) -> bool {
-        let shown = self.operator || u.project.is_some() || (u.auth == Auth::Oauth && u.deployment_wide());
+        // A person's own: to them alone, never the operator.
+        let shown = match &u.person {
+            Some(p) => self.person.as_deref() == Some(p),
+            None => self.operator || u.project.is_some() || (u.auth == Auth::Oauth && u.deployment_wide()),
+        };
         let r = roll_auth::scope::Resource { filters_index: true, ..resource(&u.id, u.project.as_deref()) };
         shown && self.session.as_ref().is_none_or(|s| s.allows(&r, Action::Read) != roll_auth::scope::Outcome::Deny)
     }
@@ -771,7 +795,7 @@ async fn create(State(g): G, ext: Extensions, body: axum::body::Bytes) -> Result
         let secret = g.stdio_checks(fields, auth, project.as_deref(), &server, &ext)?;
         let (a, who, limits) = (g.access.clone(), by(&ext), limits);
         let pending = stdio::pending();
-        let up = blocking(move || a.create_upstream(&name, &pending, None, None, limits, upstreams::Registration { project: project.as_deref(), by: &who })).await?;
+        let up = blocking(move || a.create_upstream(&name, &pending, None, None, limits, upstreams::Registration { project: project.as_deref(), person: None, by: &who })).await?;
         let up = g.stdio_create(up, server, secret).await?;
         tracing::info!(upstream = %up.id, name = %up.name, url = %up.url, project = up.project.as_deref().unwrap_or("-"), "a stdio MCP server was registered on roll apps");
         return Ok((StatusCode::CREATED, Json(json!(up))).into_response());
@@ -821,7 +845,7 @@ async fn create(State(g): G, ext: Extensions, body: axum::body::Bytes) -> Result
         });
         let secret = oauth.as_ref().and_then(|o| o.secret.as_ref()).map(|s| sealer(connect::client_bound, s.0.clone()));
         let oauth = oauth.as_ref().map(|o| upstreams::NewOauth { issuer: o.issuer.clone(), client_id: o.client_id.clone(), secret: secret.as_ref().map(|f| f as upstreams::SealFn<'_>), scopes: o.scopes.clone() });
-        a.create_upstream(&name, &url, credential, oauth, limits, upstreams::Registration { project: project.as_deref(), by: &who })
+        a.create_upstream(&name, &url, credential, oauth, limits, upstreams::Registration { project: project.as_deref(), person: None, by: &who })
     })
     .await?;
     tracing::info!(upstream = %up.id, name = %up.name, host = %host(&up.url), auth = ?up.auth, project = up.project.as_deref().unwrap_or("-"), "an upstream MCP server was registered");
@@ -869,9 +893,13 @@ fn host(url: &str) -> String {
 async fn one(State(g): G, Path(id): Path<String>, ext: Extensions) -> Result<Json<Value>, Error> {
     let (up, pins) = g.read(&id).await?;
     let (_, items) = g.read_items(&up.id).await?;
+    // A person's own is theirs alone to read (never the operator's: it's there for nobody else).
+    if up.person.is_some() && !g.own_upstream(&ext, &up) {
+        return Err(Error::NotFound(format!("no upstream {id}")));
+    }
     // The deployment's upstreams' pinned definitions are the operator's to read (a person calls
     // an `oauth` one's tools, and reads the list); a project's are its members'.
-    if !g.operator(&ext) && up.project.is_none() {
+    if !g.operator(&ext) && up.project.is_none() && up.person.is_none() {
         return Err(Error::Forbidden("reading an upstream of the whole deployment is the operator's".into()));
     }
     // An `oauth` upstream is read as whoever asks: it lists to each person what it lists to them.
@@ -1820,7 +1848,7 @@ impl Gateway {
         let client = build(Duration::from_secs(5), CALL_TIMEOUT)?;
         let hook_client = build(hook::TIMEOUT, hook::TIMEOUT)?;
         let own = own_hosts(&settings);
-        Ok(Arc::new(Gateway { access, client, hook_client, settings, live: Default::default(), sessions: Default::default(), servers: Default::default(), refreshing: Default::default(), listing: Default::default(), health: Default::default(), ids: Default::default(), enterprise: Default::default(), ema_refused: Default::default(), own }))
+        Ok(Arc::new(Gateway { access, client, hook_client, settings, live: Default::default(), sessions: Default::default(), servers: Default::default(), refreshing: Default::default(), listing: Default::default(), health: Default::default(), ids: Default::default(), enterprise: Default::default(), ema_refused: Default::default(), bots: Default::default(), own }))
     }
 
     /// Every upstream's calls on this node since it started, by upstream id: what rolld's metrics
@@ -1881,6 +1909,10 @@ impl Gateway {
     /// connected): the operator, a token of its with `admin` on it, or, for an upstream of a
     /// project, a person whose role there is admin (the gate decided it; this asks again).
     fn manages(&self, ext: &Extensions, up: &Upstream) -> bool {
+        // A person's own: theirs, signed in (never a token, never the operator).
+        if up.person.is_some() {
+            return self.own_upstream(ext, up) && roll_auth::Grant::on(ext).is_none_or(|g| g.kind == roll_auth::GrantKind::Session);
+        }
         match roll_auth::Grant::on(ext) {
             None => self.operator(ext),
             Some(_) => (self.operator(ext) || up.project.is_some()) && grant_allows(ext, up, Action::Admin),
@@ -1890,6 +1922,9 @@ impl Gateway {
     /// The upstream `id`, if the request may manage it ([`Gateway::manages`]); 403 otherwise.
     pub(crate) async fn must_manage(&self, id: &str, ext: &Extensions) -> Result<Upstream, Error> {
         let (up, _) = self.read(id).await?;
+        if up.person.is_some() && !self.own_upstream(ext, &up) {
+            return Err(Error::NotFound(format!("no upstream {id}")));
+        }
         if !self.manages(ext, &up) {
             return Err(Error::Forbidden(match &up.project {
                 Some(p) => format!("managing {} takes being an admin of project {p}", up.name),
@@ -1935,6 +1970,12 @@ impl Gateway {
                         message: format!("{} takes each person's own sign-in, and this caller acts for no person (the operator's token, or a machine client's): nobody else's authorization is sent for it", up.name),
                     });
                 };
+                // A person's own upstream is there for them alone.
+                if up.person.as_ref().is_some_and(|p| *p != who.user) {
+                    return Err(Failure::Person { code: "not_found", message: format!("no upstream {}", up.name) });
+                }
+                // A bot's turn uses a person's sign-in only as that person's own bot (asked now).
+                self.turn_may_use(up, ext, &who.user).await?;
                 let lane = Lane::of(up, &who.user).in_session(ema::session_of(who));
                 let conn = self.current_connection(up, &lane, &who.user).await?;
                 match self.unusable(up, conn.as_ref()) {
@@ -2935,7 +2976,17 @@ impl Gateway {
                 Some(user) => a.connections_of(user)?,
                 None => Vec::new(),
             };
-            let ups: Vec<Upstream> = a.upstreams()?.into_iter().filter(|u| only.as_ref().is_none_or(|o| o.contains(&u.name))).collect();
+            let all: Vec<Upstream> = a.upstreams()?.into_iter().filter(|u| only.as_ref().is_none_or(|o| o.contains(&u.name))).collect();
+            // A person's own upstreams are offered to them alone, and one named as one of
+            // everyone's isn't offered beside it (the deployment's keeps its name).
+            let ups: Vec<Upstream> = all
+                .iter()
+                .filter(|u| match &u.person {
+                    Some(p) => who.as_deref() == Some(p.as_str()) && !all.iter().any(|o| o.person.is_none() && o.name == u.name),
+                    None => true,
+                })
+                .cloned()
+                .collect();
             // A few named ones read their own; every upstream's are one read each, grouped.
             let (mut all_pins, mut all_items) = match &only {
                 Some(_) => (HashMap::new(), HashMap::new()),
@@ -3004,6 +3055,7 @@ impl Gateway {
                     private: up.auth == Auth::Oauth || up.credential.is_some(),
                     project: up.project.clone(),
                     deployment_wide: up.deployment_wide(),
+                    personal: up.person.is_some(),
                 });
             }
             for p in pins.iter().filter(|p| !p.curation.hidden) {
@@ -3020,6 +3072,7 @@ impl Gateway {
                     resource_arg: p.curation.resource_arg.clone(),
                     project: up.project.clone(),
                     deployment_wide: up.deployment_wide(),
+                    personal: up.person.is_some(),
                 };
                 match now.get(&p.name) {
                     Some(h) if *h == p.hash => out.tools.push(offered),
@@ -3036,6 +3089,11 @@ impl Gateway {
 /// signed-in person lists those), so nothing tells a project's admin what another project has;
 /// for the deployment's, every one.
 fn near(me: &Upstream, other: &Upstream) -> bool {
+    // A person's own: beside the deployment's `oauth` ones and their own others, and nobody
+    // else's knows of it.
+    if me.person.is_some() || other.person.is_some() {
+        return me.person == other.person || (other.person.is_none() && other.deployment_wide() && other.auth == Auth::Oauth);
+    }
     me.project.is_none() || other.project == me.project || (other.project.is_none() && other.auth == Auth::Oauth)
 }
 

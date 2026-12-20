@@ -48,6 +48,7 @@ pub const RULES: &[Rule] = &[
     Rule { route: "/v1/mcp/upstreams/{id}/connect", access: Access::User("the MCP gateway: a person signs in to an upstream with their own account") },
     Rule { route: "/v1/mcp/upstreams/{id}/connect/client", access: Access::Public("the MCP gateway's client metadata document, which an upstream's authorization server fetches: who roll is and where a code may be sent") },
     Rule { route: "/v1/mcp/upstreams/{id}/connection", access: Access::User("the MCP gateway: a person ends their own connection to an upstream") },
+    Rule { route: "/v1/mcp/me/connections", access: Access::User("the MCP gateway: a person's own connections (their Linear, their Notion), started and listed in their session") },
     Rule { route: "/v1/mcp/upstreams/{id}/tools/{tool}/call", access: Access::User("the MCP gateway: a call of an upstream's tool, as the person it acts for") },
     Rule { route: "/v1/mcp/upstreams/{id}/prompts/{prompt}/get", access: Access::User("the MCP gateway: an upstream's prompt, read as the person it acts for") },
     Rule { route: "/v1/mcp/upstreams/{id}/prompts/{prompt}/complete", access: Access::User("the MCP gateway: completing an upstream's prompt's argument, as the person it acts for") },

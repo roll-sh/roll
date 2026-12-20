@@ -1231,7 +1231,9 @@ name one by its id or its name. A rule names a whole upstream, or some of its to
 | `POST /v1/mcp/upstreams/{id}/connect` | a person, in their session | `{return_to?}` → `{authorize_url, expires_in}`: where their browser goes to authorize roll at the upstream. `return_to` is a path on the dashboard (`/dashboard/access` without one). 403 for a token (the gate's `operator_only`: these routes have no catalogue row), 403 `no_person` for the operator's token, 404 unless the upstream is `oauth`, 409 `issuer_changed` or `no_client`, 502 `upstream_unreachable` |
 | `GET /v1/mcp/upstreams/{id}/connect/callback` | the same person's browser | `?code=&state=` (and `iss`) → 303 to the dashboard page, with `?mcp_connect=connected` (or `denied`, `failed`, `expired`, `mismatch`) and `mcp_upstream=<name>` |
 | `GET /v1/mcp/upstreams/{id}/connect/client` | public | roll's Client ID Metadata Document for this upstream's authorization server |
-| `DELETE /v1/mcp/upstreams/{id}/connection` | a person, in their session | end their own connection → 204 |
+| `DELETE /v1/mcp/upstreams/{id}/connection` | a person, in their session | end their own connection → 204; one of [their own](#a-persons-own-connections) is removed with it |
+| `POST /v1/mcp/me/connections` | a person, in their session | `{service}` (a [known server](#known-servers)'s id: `linear`) or `{url, name?}` (any MCP server's https URL on a public address), with `return_to?` → 201 `{upstream, name, personal, connected: false, authorize_url, expires_in}`, or 200 `{…, connected: true}` when they're connected already: [their own connection](#a-persons-own-connections), on the deployment's upstream for that server when there is one, else on one of their own made now. 400 for a service roll doesn't know, a URL that isn't https on a public address, or a name that isn't one; 403 for a token (`operator_only`); 409 for a name of theirs already at another server, or past their 20; then as `…/connect` |
+| `GET /v1/mcp/me/connections` | a person, in their session | `[{upstream, name, origin, personal, connection, tools}]`: their own upstreams and the deployment's they're connected to, each with their connection (as the list's `connection`) and how many tools it offers them; never a token |
 | `GET /v1/mcp/upstreams/{id}/connections` | mcp admin; a project admin, for its upstream | who is connected: `[{upstream, user, handle, issuer, state, why, scopes, wanted_scopes, expires_at, connected_at, refreshed_at}]`, never a token |
 | `DELETE /v1/mcp/upstreams/{id}/connections/{user}` | mcp admin; a project admin, for its upstream | drop one person's connection → 204 |
 | `PUT /v1/mcp/upstreams/{id}/recording` | mcp admin, and only the operator or a project admin in their own session (403 for a token) | `{retention_days?}` (1 to 365, 30 when left out) → the upstream, with `recording: {retention_days, set_at, set_by}`: its calls are recorded from the next one ([Recording an upstream's calls](#recording-an-upstreams-calls)). 400 without `ROLL_SECRET_KEY` |
@@ -2261,6 +2263,57 @@ disconnect, drop, `reconnect` and `step_up` is in the audit log (`source=gateway
 the person, and who did it.
 
 People's connections need accounts (someone to sign in) and `ROLL_SECRET_KEY`.
+
+### A person's own connections
+
+A person connects their own Linear, Notion or any MCP server that takes their own sign-in, for
+themselves and their own bots, without anyone registering it first (docs/code/bots.md §7.9: "connect
+my Linear" in their own chat). Decided 2026-12-20, at the user's request ("as easy as possible"):
+
+- **One step.** `POST /v1/mcp/me/connections {service}` (or `{url, name?}`), in their session, is
+  what the card in their chat presses: it finds the deployment's `oauth` upstream for that server
+  (by URL, or by name for a known server) when an operator registered one, and uses it (its client,
+  pins and curation are the operator's); else it makes the person's own upstream (`auth: "oauth"`,
+  `person`: theirs) and starts their sign-in at once ([A person's own sign-in](#a-persons-own-sign-in):
+  discovery, roll's client there, PKCE, RFC 8707's `resource`, the pinned issuer, all the same). A URL
+  is checked as any upstream's is ([Outbound](#outbound): https, a public address, no credentials
+  in it, `roll_net::PublicOnly` and no redirects on every request). GitHub's server takes no client
+  registration: it works through the deployment's GitHub upstream, whose operator registered roll's
+  app there (409 `no_client` otherwise).
+- **Reviewed by them, as they connect.** When their browser comes back connected, what their own
+  upstream lists to them is pinned, as a review pins it ([Pinned definitions](#pinned-definitions)):
+  every tool whose definition [the scan](#scanned-before-pinning) finds nothing in, and its prompts and
+  resources. A tool with findings isn't pinned. Connecting again reads it again; a change in between
+  holds a tool as any pin's change does, and the held alert goes to them alone.
+- **Theirs alone.** A person's own upstream is answered to nobody else: not in anyone else's list,
+  registry or offer, 404 to anyone else's read or call, the operator's included, and managed (its
+  hook, recording, limits) by nobody but them, in their session. Its name is theirs: by name, routes
+  find only the deployment's and projects' upstreams (theirs by id), and the deployment's of the
+  same name is the one offered beside it. Their session's own rule reaches it (`Access::own_rule`,
+  as the deployment's `oauth` ones), so their own tokens reach it within their session, and nobody
+  else's grant does. Its connection is sealed to them, the upstream and the issuer, as every
+  connection is, never answered, logged or put in a prompt. It goes with their connection to it
+  (`DELETE …/connection`) and with them (offboarding, or an admin cutting them off: `drop_person`).
+- **Their own bots, as them, nobody else's** (docs/code/bots.md §5.14). A bot's turn's grant reaches
+  a person's connections (their own upstreams and the deployment's `oauth` ones they're connected
+  to, never a project's) only when roll code gave it a rule for them: a personal bot's turn acting
+  as its own person, holding no outside text as it starts. Its rule is `read` and `write` allowed,
+  `delete` asked; once the turn holds outside text (an upstream's answer is), `write` asks too. On
+  top of the rule, every request a turn's grant makes of an upstream that takes a person's sign-in
+  asks roll code whether the bot is that person's own now (`TurnBots`, never cached): an org's bot,
+  another person's bot, or this bot acting for someone else is offered none of those tools, and a
+  call is 403 `not_personal` with nothing sent. That holds in an org's space too: a person's own
+  bot working there as them uses their connections; the org's bots never do.
+- **Their private data.** What it answers is outside text and their private data to the [flow
+  guard](#flow-guard) (an `oauth` upstream's answers are marked `private`, with the upstream as their
+  source), so carrying it into something public asks, as any private read does; its calls go through
+  [hooks](#hooks) and [masking](#sensitive-data-in-the-gateway) like any upstream's.
+
+Personal connections are the gateway's first kind; a later non-MCP integration takes the same
+place (a person's own, sealed, offered to their own bots as them).
+
+Its test: `crates/roll-mcp/tests/gateway.rs`
+(`a_persons_own_connection_is_theirs_and_their_own_bots_alone`).
 
 ### Through a person's enterprise sign-in
 

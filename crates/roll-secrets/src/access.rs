@@ -1199,6 +1199,17 @@ impl Caller {
         }
     }
 
+    /// Before a write that may spend this caller's lasting approval in `project` (a link a value
+    /// write adds, an import, a base): whose approvers still stand is looked up here, outside it
+    /// ([`crate::reveal_requests::RevealGate::prime_lasting`]). Nothing for a caller who waits on
+    /// no one.
+    pub(crate) fn prime_lasting(&self, project: &str) -> crate::Result<()> {
+        match &self.reveal_gate {
+            Some(g) => g.prime_lasting(project),
+            None => Ok(()),
+        }
+    }
+
     /// [`Caller::need_lasting`] that only asks that the approval is there, using none: a plan of
     /// what the registration would do.
     pub(crate) fn need_lasting_unspent(&self, at: &Scope<'_>, what: &str, l: crate::reveal_requests::Lasting) -> crate::Result<()> {

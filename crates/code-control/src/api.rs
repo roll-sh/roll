@@ -227,6 +227,8 @@ pub fn router(code: Arc<Code>) -> Router {
         .merge(crate::chatops::api::routes())
         .merge(crate::inbox::routes())
         .merge(crate::milestones::routes())
+        .merge(crate::collaborators::routes())
+        .merge(crate::saved_replies::routes())
         .merge(crate::mine::routes())
         .merge(crate::reactions::routes())
         .merge(crate::viewed::routes())

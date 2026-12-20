@@ -78,7 +78,7 @@ fn subject_for(code: &Code, caller: &Caller, bot: &BotRow, a: &Asker, v: Option<
         "change" => code.readable_change(caller, id).map(|(r, c)| (r, c.id))?,
         _ => code.readable_work(caller, id).map(|(r, w)| (r, w.id))?,
     };
-    if !Code::writes(caller, &r) {
+    if !Code::team_writes(caller, &r) {
         return Err(cannot_summon(format!("Asking @{} on {} takes write access to it.", bot.handle, r.full_name())));
     }
     if rights.permission_on(&r).is_none() {
@@ -201,7 +201,7 @@ pub(crate) fn open_session(code: &Code, o: &Opening<'_>) -> Result<(String, bool
             params![tracking, kind, sid, r.id, bot.id, QUEUED, t],
         )?;
         c.execute("UPDATE bot_sessions SET tracking = ? WHERE id = ?", params![tracking, session])?;
-        let v = comment_value(&tracking, kind, sid, &repo, bot_author(code, bot), QUEUED, true, json!([]), t, None);
+        let v = comment_value(&tracking, kind, sid, &repo, bot_author(code, bot, Some(&r.owner_id)), QUEUED, true, json!([]), t, None);
         let e = event("created", &v);
         promised.promise(c, &r.id, "comment", &tracking, Some(&e))?;
         kept.push(Kept::Comment(r.id.clone(), e));
@@ -310,7 +310,7 @@ pub(crate) async fn message(State(code): S, caller: Caller, Path((owner, handle,
     let (bot, s, repo) = visible_session(&code, &caller, &owner, &handle, &id)?;
     let a = asker(&code, &caller, &bot)?;
     if let Some(r) = &repo
-        && !Code::writes(&caller, r)
+        && !Code::team_writes(&caller, r)
     {
         return Err(cannot_summon(format!("Asking @{} on {} takes write access to it.", bot.handle, r.full_name())));
     }
@@ -606,7 +606,7 @@ pub(crate) async fn stop(State(code): S, caller: Caller, Path((owner, handle, id
     let (bot, s, repo) = visible_session(&code, &caller, &owner, &handle, &id)?;
     let by = code.bot_actor(&caller);
     let asked: bool = code.db.sql().query_row("SELECT EXISTS (SELECT 1 FROM bot_turns WHERE session_id = ? AND asked_by = ?)", params![s.id, by], |r| r.get(0))?;
-    let writer = repo.as_ref().is_some_and(|r| Code::writes(&caller, r));
+    let writer = repo.as_ref().is_some_and(|r| Code::team_writes(&caller, r));
     if !(Code::bot_member(&caller, &bot.owner_id) || writer || asked) {
         return Err(Error::Forbidden(format!("Stopping @{} here takes write access, or being one of its owner's people.", bot.handle)));
     }

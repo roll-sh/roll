@@ -1458,6 +1458,19 @@ pub struct RevisionBy {
     pub agent: bool,
 }
 
+/// The bot that opened a change (docs/code/bots.md §4.3, §4.7): its handle and owner, or for a
+/// person's own bot outside their own space only `via`, its person's name ("@ana's bot", nothing to
+/// open). All three empty: a bot deleted since.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ChangeBot {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub handle: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub owner: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub via: Option<String>,
+}
+
 /// Auto-land on a change: who turned it on (it lands as theirs once nothing holds it and its
 /// checks pass).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -1509,6 +1522,12 @@ pub struct Change {
     /// Who landed or closed it, by name (a person's hand; none for an agent, the queue or the server).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub ended_by: Option<String>,
+    /// A bot opened it: which, as its repo's readers may see it ([`ChangeBot`]).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bot: Option<ChangeBot>,
+    /// `bot` as stored: the bot's id.
+    #[serde(skip)]
+    pub bot_id: Option<String>,
     /// Auto-land on (`auto_land.rs`): who turned it on, by name.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub auto_land: Option<AutoLand>,

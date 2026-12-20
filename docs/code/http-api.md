@@ -371,6 +371,44 @@ FileDiff = {path, old_path: string | null /* a renamed file's old name */, chang
             additions, deletions, patch: string | null /* unified diff */}
 ```
 
+## Saved replies
+
+A person's own canned comments (GitHub's saved replies), picked into any comment box: theirs alone,
+in their own session (403 `not_a_person` for any token).
+
+```
+GET    /v1/code/me/saved-replies → {id, title, body, created_at, updated_at}[]    by title
+POST   /v1/code/me/saved-replies {title /* 1-100 */, body /* 1-10,000 */} → 201 {…}    422 past 100
+PATCH  /v1/code/me/saved-replies/{id} {title?, body?} → {…}    404 for one that isn't theirs
+DELETE /v1/code/me/saved-replies/{id} → 204
+```
+
+## Collaborators
+
+Paths under `/v1/code/repos/{owner}/{repo}` (docs/code/collaborators.md). A collaborator is a
+person given `read` or `write` (never admin: the repo's settings stay its owner's) on one repo once
+they accept its admins' invitation;
+it's carried by their signed-in session (never an owner token, a bot's or an agent's), looked up
+on every request, and taken back at once. It never reaches the owner (tokens, billing, bots,
+packages).
+
+```
+GET    /collaborators → {name, display_name, permission, state: "invited" | "accepted", invited_by, created_at,
+       accepted_at}[]    whoever writes the repo; an invitation a week old is left out
+PUT    /collaborators/{name} {permission?: "read" | "write" /* write */} → {name, permission, state}
+       the repo's admins in their own session (403 otherwise; `not_a_person` for any token); a person (400 for an
+       org, a bot, nobody, or its owner); invites them, or changes an accepted one's level; audited; 409
+       `recently_declined` (30 days), 422 past 1,000 a repo, 429 `too_many_invitations` (50 waiting for one person,
+       50 sent a day)
+DELETE /collaborators/{name} → 204    an admin takes them (or the invitation) off, or the person leaves (their own
+       session; any miss is the 404 of a repo they can't see); audited
+POST   /collaborators/{name}/accept → {repo, permission, state}    the invited person themselves (403 `not_a_person`
+       for a token with no person, 404 for anyone else and for no invitation or one a week old)
+POST   /collaborators/{name}/decline → 204    the same; the repo doesn't ask them again for 30 days
+GET    /v1/code/me/invitations → {repo, permission, invited_by, created_at, expires_at}[]    the signed-in person's
+       pending invitations, newest first ([] for anyone else)
+```
+
 ## Milestones
 
 Paths under `/v1/code/repos/{owner}/{repo}`. A milestone (GitHub's) is a repo's named goal, with an
@@ -551,6 +589,8 @@ Preview = {state: "creating" | "running" | "sleeping" | "failed", url: string | 
                           visual_review?: {state: 'unchanged' | 'changed' | 'accepted' | 'refused' /* refused: by is who, reason why; roll/visual fails */, branch, percent, by: string | null, required, head?, pages?: {path /* '': the first page; 'stories:untaken': the stories below */, percent, by: string | null, failed? /* a flow's checkpoint under review because its flow failed there where main's same steps didn't: "step 4: click #pay: nothing matched" */}[] /* each page that differs, accepted per page */, untaken? /* stories the change touched its preview's run didn't take: under review until accepted as not taken */, flows?: {name, engine? /* 'firefox' | 'webkit' | 'webkit-phone': its replay in that engine (checks.flow_browsers; webkit-phone is WebKit at a phone's size), a result of its own; none: Chromium's */, state: 'passed' | 'failed' | 'broken_on_main' | 'needs_sign_in' /* stops at a sign-in the same way on main, its service's flows signed out (checks.logins): holds nothing */ | 'stopped' | 'flaky', step?, why?, sign_in? /* needs_sign_in: the service */, quarantined? /* [flaky, runs]: in quarantine in its engine, flaky on main lately; it runs and reports, never held */, retried? /* its first try failed on timing and it was replayed once more: "step 3: its 20 s were up" */, steady_on_main? /* flaky here where main never was: how many of main's runs of its steps there are (5 or more), none flaky; said, never held */, kept_from? /* not replayed at this head (nothing its run starts from changed since it passed there): the head whose result it keeps */, kept_why? /* 'unchanged': nothing its run starts from changed; 'not_its_code': its service was rebuilt, but none of the files the push touches is one its run's flows ran on main (docs/previews.md, "Flows picked by what a change's code reaches") */}[] /* each of the project's flows replayed at its head (docs/previews.md, "A failed flow is its own result"); broken_on_main and flaky (passed on its second try) hold nothing */, engines_missed?: {engine, why: 'copies' | 'broke' | 'out_of_time' | 'nothing_back' | 'own_data'}[] /* the other engines the flows didn't replay in at its head ("Best effort"): said on the comment, never a blocker */} /* the roll/visual status (the project's visual_review; required: a visual blocker too) */,
                           notes?: {path, note, by, crop_url?}[] /* the preview page's open notes, newest first, at most 10; untrusted text; crop_url: a public preview's signed picture of the note's element */, issues?: string[] /* the Linear issues the change names: `ENG-123` in its title, or at the start of its branch's last part (`ada/eng-123-fix`); at most 3 */} /* roll previews (docs/previews.md) */}
 Change  = {id, repo_id, repo /* full name */, number /* per-repo, from 1 */, title, body, author,
+           bot?: {handle, owner} | {via} | {} /* a bot opened it (docs/code/bots.md §4.3): its handle and owner; a person's own bot
+                                                 outside their own space only `via`, its person ("@ana's bot", §4.7); {}: a bot deleted since */,
            state: "open" | "queued" | "landed" | "conflict" | "closed",
            base, head, revision, work_item: string | null, branch: string | null /* git branch it was pushed as */,
            base_branch?: string /* the branch its host's merge request is into, when that isn't the repo's default branch (a stack's
@@ -1503,6 +1543,13 @@ POST   /v1/code/agents/{owner}/bots/{handle}/github/import {repo: "owner/name", 
        (`place`, options `space:<owner>`). Nothing is imported before the person's yes, and everything is checked again at
        it. 403 `beyond_your_rights`, `outside_its_org`, `not_your_space`, `personal_bots_off`, `personal_work_off`; 409
        `name_taken`
+POST   /v1/code/agents/{owner}/bots/{handle}/orgs {display_name, name?}
+       → 202 {status: "awaiting_approval", request: BotRequest /* its `org`: {name, display_name} */}
+       a personal bot's own turn in its person's own chat (docs/code/bots.md §4.7): offer to make an org for them. The handle is
+       `name` or the name's, else the first free one like it. Nothing is made before the person answers the card `create`
+       (`{option: "create", name?}`: another handle, 400 `bad_name`, 409 `name_taken` with the card still open) in their signed-in
+       session; it's made as them (their own `POST /v1/orgs`), and `answer.org` is `{name, display_name}` or `{error, code}`.
+       403 `not_a_bot`, `not_yours`, `not_a_turn`, `not_your_chat`; 400 `bad_name`; 409 `name_taken`
 GET    /v1/code/agents/{owner}/bots/{handle}/instructions → Instructions              member
 GET    /v1/code/agents/{owner}/bots/{handle}/instructions/{rev} → InstructionsRevision member; 404 no such revision
 PUT    /v1/code/agents/{owner}/bots/{handle}/instructions {text, base_rev} → Instructions
@@ -1568,6 +1615,11 @@ POST   /v1/code/agents/{owner}/bots/{handle}/profile {kind: "preference" | "note
        (their project has another member). 413 `too_large` (2 KiB), 429 `too_many_pending` (20 of a bot's waiting for the
        person; their own entries keep their 200, `profile_full`), 429 `too_many_cards` (10 profile cards open). A receipt
        with Undo, and no row in the owner's audit log unless it was refused.
+       {kind: "connection", service} or {kind: "connection", url, name?} → 202 {status: "waiting_on_person", approval: BotRequest}:
+       a card (`profile_connect: {service, url, name, shown}`, options `connected` and `decline`) for the person to sign in to
+       their own Linear (or any MCP server's https URL) themselves, through `POST /v1/mcp/me/connections` (docs/mcp.md, "A
+       person's own connections"); `connected` is a 409 `not_connected` until they are. Only their own bot (403 `not_personal`),
+       as above otherwise; 409 `no_platform` without roll's platform. bots.md §7.9
 DELETE /v1/code/agents/{owner}/bots/{handle}/profile/{id} → {status: "forgotten", action}
        as POST: forgotten, undoable for 7 days. 404 not the person's.
 GET    /v1/code/me/profile → Profile                                  the person (any credential of theirs that isn't a bot's or an
@@ -1956,9 +2008,11 @@ stars, follows, reactions and release watches.
 
 ```
 Comment = {id /* cmt_… */, subject: {kind: "change" | "work", id, repo /* "owner/name" */},
-           author: {kind: "person", user, name} | {kind: "bot", bot, handle, owner},
+           author: {kind: "person", user, name} | {kind: "bot", bot, handle, owner}
+                   | {kind: "bot", bot: "", handle: "", owner: "", via} /* a person's own bot outside their own space (docs/code/bots.md §4.7) */,
            body /* "" once deleted */, tracking /* a bot's tracking comment: one a session */,
-           acks: {bot, handle, session, turn, at}[] /* the bots this comment started, with the session and turn it started */,
+           acks: {bot, handle, session, turn, at, via?}[] /* the bots this comment started, with the session and turn it started; a
+                   person's own bot outside their own space: `via`, its person, with no bot, handle, session or turn (§4.7) */,
            created_at, edited_at: number | null,
            outside /* reads, a post's answer and `comment` events: its author couldn't push to the repo when they wrote it (kept with it) or can't
                       now (a person or a bot without write, or gone); MCP's lockdown withholds its body */}

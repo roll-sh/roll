@@ -286,6 +286,16 @@ PUT /v1/code/changes/{id}/viewed                                                
 DELETE /v1/code/changes/{id}/viewed                                             a person unmarking a file, in the dashboard
 POST /v1/code/repos/{owner}/{repo}/attachments                                  a picture for a comment (a body of bytes), pasted or dropped in the dashboard
 GET /v1/code/repos/{owner}/{repo}/attachments                                   a repo's pictures for its writers to take one down, on its settings page
+GET /v1/code/repos/{owner}/{repo}/collaborators                                 a repo's collaborators, on its settings page
+PUT /v1/code/repos/{owner}/{repo}/collaborators/{name}                          granting a person a repo: an admin's call, never an agent's
+DELETE /v1/code/repos/{owner}/{repo}/collaborators/{name}                       taking a person off a repo: an admin's call, or the person leaving
+POST /v1/code/repos/{owner}/{repo}/collaborators/{name}/accept                  a person accepting an invitation: their own
+POST /v1/code/repos/{owner}/{repo}/collaborators/{name}/decline                 a person declining an invitation: their own
+GET /v1/code/me/invitations                                                     a person's pending invitations, on their dashboard
+GET /v1/code/me/saved-replies                                                   a person's own saved replies, in the dashboard's comment boxes
+POST /v1/code/me/saved-replies                                                  a person saving a reply: their own
+PATCH /v1/code/me/saved-replies/{id}                                            a person changing a saved reply: their own
+DELETE /v1/code/me/saved-replies/{id}                                           a person deleting a saved reply: their own
 GET /v1/code/repos/{owner}/{repo}/attachments/{id}                              a comment's picture (its bytes), shown by the dashboard
 DELETE /v1/code/repos/{owner}/{repo}/attachments/{id}                           a comment's picture taken down by whoever uploaded it or a writer, in the dashboard or with curl
 GET /v1/code/me/email                                                           a person's own email setting, read by the dashboard's inbox

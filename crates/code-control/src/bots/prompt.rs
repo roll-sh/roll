@@ -569,7 +569,7 @@ fn history(code: &Code, a: &Ask<'_>) -> Result<(Vec<String>, Option<String>)> {
         } else {
             format!("@{}", code.owner_name_of(&author))
         };
-        let writer = !author.starts_with("bot_") && code.person_caller(&author)?.is_some_and(|c| a.repo.is_some_and(|r| Code::writes(&c, r)));
+        let writer = !author.starts_with("bot_") && code.person_caller(&author)?.is_some_and(|c| a.repo.is_some_and(|r| Code::team_writes(&c, r)));
         if writer {
             out.push(format!("{name} (write access) said:\n{body}"));
         } else {
