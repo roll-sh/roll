@@ -1800,7 +1800,7 @@ impl Ddl<'_, '_> {
     /// table once an index. What each stores is what `index_built` one after the other
     /// stores: an index's measure reads its own model and the heap's, and the table's
     /// statistics are the same pass's each time.
-    pub(super) fn indexes_built(&mut self, t: &Table, indexes: &[crate::catalog::Index]) -> Result<()> {
+    pub(super) fn indexes_built(&mut self, t: &Table, indexes: &[crate::catalog::Index], rows: Option<Vec<(Vec<u8>, crate::exec::Row)>>) -> Result<()> {
         if indexes.is_empty() {
             return Ok(());
         }
@@ -1811,7 +1811,13 @@ impl Ddl<'_, '_> {
             for index in indexes {
                 crate::exec::sizing::index_built(t, index.oid, crate::exec::sizing::models_build(&index.method), None, self.ctx)?;
             }
-            let m = self.measure_rows(t, Some(None))?;
+            let given = rows.is_some();
+            let m = self.measure_rows_from(t, Some(None), None, rows)?.expect("a measure");
+            // (Debug builds measure the rows as stored too: the given rows' measure is the scan's.)
+            if cfg!(debug_assertions) && given {
+                let scanned = self.measure_rows(t, Some(None))?;
+                assert_eq!(scanned, m, "the measure of {}'s rows as given and as stored", t.name);
+            }
             self.store_table_measure(t, m)
         })();
         self.ctx.notices.borrow_mut().truncate(quiet);
@@ -1908,7 +1914,22 @@ impl Ddl<'_, '_> {
         &self,
         t: &Table,
         indexes: Option<Option<u32>>,
+        each: Option<&mut dyn FnMut(&[u8], &[Value], &[Value]) -> Result<()>>,
+    ) -> Result<Option<RowMeasure>> {
+        self.measure_rows_from(t, indexes, each, None)
+    }
+
+    /// `measure_rows_with`, its rows given (`rows`: data key and row, in key order, which is
+    /// heap order) when a rewrite just wrote them, laid out as it wrote them
+    /// (`Ddl::laid_out_rows`): measured as they are instead of read and decoded again. Only
+    /// for a pass that sizes every row and reads nothing else of them (not a VACUUM's, nor
+    /// with `each`, a kept or an estimated heap); else they are read as always.
+    pub(super) fn measure_rows_from(
+        &self,
+        t: &Table,
+        indexes: Option<Option<u32>>,
         mut each: Option<&mut dyn FnMut(&[u8], &[Value], &[Value]) -> Result<()>>,
+        rows_in: Option<Vec<(Vec<u8>, crate::exec::Row)>>,
     ) -> Result<Option<RowMeasure>> {
         let db = &self.ctx.sess.db;
         let blocks = crate::exec::sizing::heap_blocks(t, self.ctx);
@@ -2084,6 +2105,55 @@ impl Ddl<'_, '_> {
         let (mut lz, mut lens) = (crate::storage::batch::LazyRows::default(), Vec::<Option<usize>>::new());
         // (`decode_table_row_need_block`'s buffer for a value it decodes through its bytes.)
         let mut scratch = Vec::new();
+        // (A row's index entries measured: the scan's loop's and the given rows'.)
+        macro_rules! measure_indexes {
+            ($dkey:expr, $row:expr, $tid:expr) => {
+                for ix in &mut ixs {
+                    let Some(mut vals) = super::table::index_values(&ix.bix, &$row, self)? else {
+                        continue;
+                    };
+                    if let Some(f) = each.as_mut() {
+                        f($dkey, &vals, &$row)?;
+                    }
+                    ix.tuples += 1;
+                    if let Some(own) = &mut ix.own {
+                        own.row(&vals, $tid);
+                    } else if let Some(keys) = &mut ix.btree_keys {
+                        keys.push((crate::exec::sizing::btree_key(t, &ix.bix, vals, &$row, self.ctx), $dkey.to_vec()));
+                    } else if let Some(big) = &mut ix.big {
+                        big.add(&vals);
+                    } else if ix.modelled.is_none() {
+                        let sort = super::table::key_bytes(&vals);
+                        vals.extend(ix.bix.index.include.iter().map(|&i| $row[i].clone()));
+                        ix.keys.push(measure_key(&sort, relsize::index_tuple(&ix.types, &vals, &text)));
+                    }
+                }
+            };
+        }
+        // (Rows given: each sized as the scan sizes a row it reads, `row_tuple_size` being what
+        // its stored length gives below TOAST_TUPLE_THRESHOLD and its layout above; virtual
+        // columns null, as stored.)
+        let rows_in = rows_in.filter(|_| frozen.is_none() && each.is_none() && kept_live.is_none() && estimated.is_none() && progress.is_none());
+        let given_done = rows_in.is_some();
+        if let Some(given) = rows_in {
+            for (dkey, mut row) in given {
+                self.ctx.check()?;
+                rows += 1;
+                for &i in &virt {
+                    if let Some(v) = row.get_mut(i) {
+                        *v = Value::Null;
+                    }
+                }
+                let mut tid = (0, 0);
+                if modelled.is_none() {
+                    let size = self.row_tuple_size(t, &types, &virt, &mut row);
+                    packer.push(size);
+                    sample_bytes += size;
+                    tid = packer.last();
+                }
+                measure_indexes!(&dkey[..], row, tid);
+            }
+        }
         // (The loop twice: for a scan with column blocks whose rows it decodes from them
         // (`fast`, storage format 5) and for one without, format 4's, in which every format 5
         // branch folds away and its code is as it was.)
@@ -2237,32 +2307,14 @@ impl Ddl<'_, '_> {
                             }
                         }
                     }
-                    for ix in &mut ixs {
-                        let Some(mut vals) = super::table::index_values(&ix.bix, &row, self)? else {
-                            continue;
-                        };
-                        if let Some(f) = each.as_mut() {
-                            f(dkey, &vals, &row)?;
-                        }
-                        ix.tuples += 1;
-                        if let Some(own) = &mut ix.own {
-                            own.row(&vals, tid);
-                        } else if let Some(keys) = &mut ix.btree_keys {
-                            keys.push((crate::exec::sizing::btree_key(t, &ix.bix, vals, &row, self.ctx), dkey.to_vec()));
-                        } else if let Some(big) = &mut ix.big {
-                            big.add(&vals);
-                        } else if ix.modelled.is_none() {
-                            let sort = super::table::key_bytes(&vals);
-                            vals.extend(ix.bix.index.include.iter().map(|&i| row[i].clone()));
-                            ix.keys.push(measure_key(&sort, relsize::index_tuple(&ix.types, &vals, &text)));
-                        }
-                    }
+                    measure_indexes!(dkey, row, tid);
                 }
             };
         }
-        match fast {
-            true => measure_loop!(true),
-            false => measure_loop!(false),
+        match (given_done, fast) {
+            (true, _) => {}
+            (false, true) => measure_loop!(true),
+            (false, false) => measure_loop!(false),
         }
         if let Some(old) = frozen {
             self.measured_xmin.set(Some((t.oid, old, oldest_xmin, toast_frozen.map(|f| (f, oldest_toast)))));
@@ -2400,6 +2452,7 @@ impl Ddl<'_, '_> {
 pub(super) const SIZED_SAMPLE: usize = 256;
 
 /// What `measure_rows` found.
+#[derive(Debug, PartialEq)]
 pub(super) struct RowMeasure {
     rows: usize,
     /// The heap's modelled pages (None: too big to model), else the live rows' tuples
