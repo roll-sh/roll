@@ -3631,7 +3631,8 @@ impl Catalog {
     /// The domain a type oid names, or the domain an array type `_d` holds: (domain, array).
     /// The domains (or arrays of one) the fields of row type `row` are declared as, by
     /// position: a composite type's as CREATE / ALTER TYPE recorded them (`composite_domains`),
-    /// a table's row type's its live columns'. None: no field of a domain.
+    /// a table's row type's its live columns', a view's (a materialized view's too) its
+    /// columns' (`ViewDef::domains`). None: no field of a domain.
     pub fn row_field_domains(&self, row: &crate::types::RowType) -> Option<Vec<Option<u32>>> {
         if row.oid == 0 {
             return None;
@@ -3639,8 +3640,13 @@ impl Catalog {
         if let Some(m) = self.composite_domains.get(&row.oid) {
             return Some(row.fields.iter().map(|(n, _)| m.get(n).copied()).collect());
         }
-        let t = self.tables.ix().rowtypes.get(&row.oid).filter(|r| !r.1).and_then(|r| self.tables.get(&r.0))?;
-        let d: Vec<Option<u32>> = t.live_columns().map(|(_, c)| c.domain).collect();
+        let d: Vec<Option<u32>> = match self.tables.ix().rowtypes.get(&row.oid).filter(|r| !r.1).and_then(|r| self.tables.get(&r.0)) {
+            Some(t) => t.live_columns().map(|(_, c)| c.domain).collect(),
+            None => {
+                let v = self.views.ix().rowtypes.get(&row.oid).filter(|r| !r.1).and_then(|r| self.views.get(&r.0))?;
+                v.domains.clone()
+            }
+        };
         (d.len() == row.fields.len() && d.iter().any(Option::is_some)).then_some(d)
     }
 

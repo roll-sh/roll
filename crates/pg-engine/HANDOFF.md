@@ -28155,6 +28155,12 @@ function's result, `declared_domain_at`) go through it, and the "nothing to chec
 suite, tests + regress through a quick-check; two mutants. Not measured: one map lookup on a coercion into a
 row or array type where the database has a domain.
 **Left**: a view's row type (`ROW(..)::viewname`) takes its columns' domains from nowhere yet.
+- That Left, closed (cand/a363-37, agent 363): `row_field_domains` gives a view's row type its columns' domains
+  (`ViewDef::domains`, which CREATE VIEW, CREATE OR REPLACE VIEW and CREATE MATERIALIZED VIEW already keep), so
+  the same five readers check `ROW(..)::viewname`, `'(..)'::viewname`, a column of a view's row type and its
+  arrays, a field assigned alone, a PL/pgSQL variable and a function's result, and `(r).f` reads as the domain.
+  Golden `a363_viewtype_domain_checks` (recorded from 18.6: 19 errors; the code before raised none of them), a
+  materialized view and a view replaced with one more column among its cases; the golden suite green.
 
 ## A composite field's domain: DROP DOMAIN refused, ALTER TYPE keeps it, `(r).*` and unnest() are of it (agent 361)
 
