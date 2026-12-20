@@ -12990,6 +12990,31 @@ f5 5 format=2 colblocks=True l1: 0 files; dict (bottom form) 0 = 0.0 MB; no dict
 (format 4 268,503 / 285,894, format 5 290,173 / 280,712); TPC-B-like, all threads (the connection threads'
 exact counts -0.39% / +0.31%).
 
+## Row decoding in index lookups (cand/a365-3, 2026-12-20)
+
+| SF1 format 4, lane C, plain dist | 6d17919c5f G user instructions | n3 G user instructions | B/N % | N/B % | both % | cycles % |
+|---|---:|---:|---:|---:|---:|---:|
+| q02 | 1.45397 | 1.39583 | -3.988 | -4.009 | -3.999 | -3.80 |
+| q08 | 0.94030 | 0.91846 | -2.245 | -2.399 | -2.322 | +2.47 |
+| q09 | 6.39538 | 6.11796 | -4.299 | -4.377 | -4.338 | +1.01 |
+| q11 | 0.44980 | 0.42620 | -4.846 | -5.647 | -5.247 | -3.08 |
+| q20 | 0.50302 | 0.49580 | -1.424 | -1.449 | -1.437 | +4.89 |
+| all | 64.35880 | 63.78201 | -0.893 | -0.899 | -0.896 | +1.93 |
+
+| Conditions | Reading |
+|---|---|
+| Build and data | n3 = source of `622171886d`, same SF1 snapshot, 2 GiB cache, parallel workers 2 per Gather / 8 max |
+| Passes | Fresh server and copy per arm, warm all 22, then one server cgroup perf window per query, equal hashes and row counts |
+| Lane C foreign cores | 0.57 / 0.67, instructions only. Cycles sensitive to load. |
+| Peak anon + shmem (MiB), B/N and N/B | 1614.9 / 1618.8 / 1618.1 / 1620.5 |
+| VmHWM (MiB), B/N and N/B | 1659.8 / 1660.1 / 1658.6 / 1657.9 |
+| Other queries, combined instruction deltas | q01 -0.001%, q03 -1.385%, q04 -2.575%, q05 -0.177%, q06 +0.002%, q07 -1.532% |
+| Other queries, combined instruction deltas | q10 +0.038%, q12 +0.028%, q13 -0.008%, q14 +0.028%, q15 +0.013%, q16 -0.030% |
+| Other queries, combined instruction deltas | q17 +0.007%, q18 -0.070%, q19 -1.998%, q21 -1.476%, q22 -0.673% |
+| Candidate / 18.6 instructions (reference at 1.24 foreign cores) | q02 1.2017, q08 0.9928, q11 1.1267, q20 1.1327 |
+| Cycles, both full passes combined | q21 +12.95%, q15 +8.33%. The 22 moved +0.28% in B/N and +3.64% in N/B. |
+| Cycles, q21 and q15 only, five warm runs per window, same builds | q21 −0.45% / −5.65%, q15 −6.89% / −4.07%. At 2.17 / 1.51 foreign cores this is diagnostic only. |
+
 ## Index prefix probes (cand/a365-2, 2026-12-20)
 
 | SF1 format 4, lane C, plain dist | 88f91b6e09 G user instructions | n2 G user instructions | B/N % | N/B % | both % | cycles % |

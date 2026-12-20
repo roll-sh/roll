@@ -41367,6 +41367,20 @@ unit tests and `parallel_scan`, switch off and on: pass.
 with them (an encoder round, or where the rewrite encodes) is the coordinator's decision. The
 default stays off.
 
+## Row decoding in index lookups (agent 365, cand/a365-3, 2026-12-20)
+
+The SF1 profiles put filtering and decoding in Lookup::add at 13% of q02 and 17% of q11,
+about 1,190 instructions per partsupp row in each. Finding its block cost 230. Deferred
+interpolation to tackle the larger cost. Share the start of the row's values between
+filter and decoder. Use cols::values_at within the varint limit and read integers, dates
+and short numerics in the column walk. Other headers and values use the general reader.
+BENCH "Row decoding in index lookups" has the plain dist pairs at 0.57 / 0.67 foreign cores.
+q02 −4.00%, q11 −5.25%, q20 −1.44%, q08 −2.32% (0.993× 18.6), the 22 −0.90%.
+All 22 hashes matched. The four results and EXPLAIN (COSTS OFF) match 18.6. Costed plans
+equal the base and differ from 18.6 as before. Cycles varied (+1.93% on the 22).
+q02 still needs ~1,476 instructions per build row, q11 ~740 per lookup. Next try keeping
+the outer values in place when a nested loop feeds a hash build or an aggregate.
+
 ## Index prefix probes (agent 365, cand/a365-2, 2026-12-20)
 
 In the q08 profile 155/1,737 samples went through `file_first`, 74 to `Block::seek`.
