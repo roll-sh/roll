@@ -2723,7 +2723,12 @@ Checked against Elasticsearch 9.5.5 (captures in
   and `dis_max` leave nothing out (roll's own rewrite did, and a point in time counted
   matching documents). Under a role query the shard's dates decide all the same, the hidden
   documents' too, as on 9.5.5, and nothing else of the shard does; `_terms_enum` reads no
-  shard there and counts none in `_shards`. A reader a rule of roll's own hides documents from
+  shard there and counts none in `_shards`. Its wildcards (`_all` and `*` too) are narrowed
+  to the indices the reader may read, as a search's are and as on 9.5.5: a reader of one
+  index of three enumerates that one, a reader of none gets no terms over 0 shards, and a
+  name it may not read refuses the request wherever it stands (roll refused every wildcard
+  that reached an index the reader couldn't read; `security_terms_enum_wildcards.json`).
+  A reader a rule of roll's own hides documents from
   (an alias's filter that bounds it, a browser key or a derived key under a role query) never
   has an index left out of field caps or `_terms_enum`, and its point in time counts over
   what it sees; so does the OpenSearch dialect for every reader documents are hidden from.

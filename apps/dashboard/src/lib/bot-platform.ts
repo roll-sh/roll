@@ -41,6 +41,8 @@ export interface AskLine {
   to: string | null;
   /** The project it goes in, for a make. */
   project: string | null;
+  /** The environment it acts in ("production"), when the call names one. */
+  environment: string | null;
   /** The value it hands on is never shown, to the bot or here. */
   hidden: boolean;
   /** The call itself, for a tooltip: "DELETE /v1/redis/databases/{id}, tool redis_delete_database". */
@@ -64,14 +66,16 @@ export function askLine(r: Pick<BotRequest, "title" | "body"> & { platform: Plat
   const summary = (r.body.split("\n")[0] || r.title.replace(/^@\S+ asks to: /, "")).trim();
   const call = CALL.exec(summary);
   const method = call?.[2] ?? null;
-  const base = { name: p.resource, to: null, project: null, hidden: false, call: call?.[1] ?? null, outside: p.outside === true, danger: p.action === "delete" || p.action === "reveal" };
+  const base = { name: p.resource, to: null, project: null, environment: p.environment ?? null, hidden: false, call: call?.[1] ?? null, outside: p.outside === true, danger: p.action === "delete" || p.action === "reveal" };
   const lend = LEND.exec(summary);
   if (lend) return { ...base, verb: "Lend", thing: thing(lend[1]), name: lend[2], to: `to service ${lend[3]}`, hidden: true };
   const bot = /^@(\S+) asks to:/.exec(r.title)?.[1];
   const what = thing(p.product);
   switch (p.action) {
     case "write":
-      return method === "POST" && !p.resource ? { ...base, verb: "Create", thing: what } : { ...base, verb: "Change", thing: what };
+      // A make names what it makes and where (the server's `creates`, `name`, `project`); an older
+      // server's says only that it's a POST with no resource.
+      return p.creates || (method === "POST" && !p.resource) ? { ...base, verb: "Create", thing: what, name: p.name ?? null, project: p.project ?? null } : { ...base, verb: "Change", thing: what };
     case "delete":
       return { ...base, verb: "Delete", thing: what };
     case "deploy":
@@ -93,7 +97,7 @@ export function askLine(r: Pick<BotRequest, "title" | "body"> & { platform: Plat
 
 /** The line as one string ("Lend Redis rds_1 to service svc_web, value not shown"), for a label or a record. */
 export function askText(a: AskLine): string {
-  return [a.verb, a.thing || null, a.name, a.to, a.project && `in project ${a.project}`].filter(Boolean).join(" ") + (a.hidden ? ", value not shown" : "");
+  return [a.verb, a.thing || null, a.name, a.to, a.project && `in project ${a.project}`].filter(Boolean).join(" ") + (a.environment ? ` · ${a.environment}` : "") + (a.hidden ? ", value not shown" : "");
 }
 
 /** How an answered card ends, in the chat where it was. */

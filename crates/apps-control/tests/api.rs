@@ -199,6 +199,11 @@ static FOLLOWS: Mutex<Vec<String>> = Mutex::new(Vec::new());
 const COPY_IMAGE: &str = "postgres:17.11-alpine@sha256:eee6c6e1b0894fa4fe0075eb054af9fd1cf39a35321c2d4110626cfe506411fb";
 /// What the fake branched and deleted for environments' own data, in order.
 static BRANCHED: Mutex<Vec<String>> = Mutex::new(Vec::new());
+/// A project whose branches the fake can't mask (rolld's: its masks failing): no branch is made.
+static UNMASKED: Mutex<Option<String>> = Mutex::new(None);
+/// A project whose branches the fake makes as a node without roll previews does: a full copy,
+/// recorded without `"masked": true`.
+static UNMASKED_COPY: Mutex<Option<String>> = Mutex::new(None);
 /// What the fake made and revoked for `logs` links, in order.
 static MINTED: Mutex<Vec<String>> = Mutex::new(Vec::new());
 /// While set, a `logs` link waits (a while at most) for a second one to reach the provider too,
@@ -307,6 +312,7 @@ impl apps_control::integrations::Resources for FakeResources {
             ("postgres", "main") => Ok(vec![("DATABASE_URL".into(), "postgres://app:pw@db.roll.test:5432/main".into())]),
             ("postgres", "orders") => Ok(vec![("DATABASE_URL".into(), format!("postgres://app:{}@db.roll.test:5432/orders", orders_pw()))]),
             ("redis", "cache") => Ok(vec![("REDIS_URL".into(), "redis://default:rd-pw-cache@redis.roll.test:6379".into())]),
+            ("tasks", "jobs") => Ok(vec![("ROLL_TASKS_URL".into(), "https://tasks.roll.test/t/jobs".into())]),
             _ => anyhow::bail!("no {} {ref}", kind.as_str()),
         }
     }
@@ -429,12 +435,16 @@ impl apps_control::integrations::Resources for FakeResources {
     }
 
     /// A Postgres project's branch named `name`, with a login of its own.
-    async fn branch(&self, kind: apps_control::model::LinkKind, r#ref: &str, name: &str) -> anyhow::Result<Option<apps_control::integrations::Minted>> {
+    async fn branch(&self, project: &str, kind: apps_control::model::LinkKind, r#ref: &str, name: &str) -> anyhow::Result<Option<apps_control::integrations::Minted>> {
         if kind != apps_control::model::LinkKind::Postgres {
             return Ok(None);
         }
+        // As rolld's: the project's previews masks unread or failing, no branch is made.
+        if UNMASKED.lock().as_deref() == Some(project) {
+            anyhow::bail!("the project's masks couldn't be applied");
+        }
         BRANCHED.lock().push(format!("branch {ref} {name}"));
-        Ok(Some(apps_control::integrations::Minted { vars: vec![("DATABASE_URL".into(), format!("postgres://branch:own@db.roll.test:5432/{ref}?branch={name}"))], kept: json!({"id": format!("br_{name}"), "name": name, "kept": "pw"}).to_string() }))
+        Ok(Some(apps_control::integrations::Minted { vars: vec![("DATABASE_URL".into(), format!("postgres://branch:own@db.roll.test:5432/{ref}?branch={name}"))], kept: json!({"id": format!("br_{name}"), "name": name, "kept": "pw", "masked": !UNMASKED_COPY.lock().as_deref().is_some_and(|p| p == project)}).to_string() }))
     }
 
     async fn unbranch(&self, _kind: apps_control::model::LinkKind, _ref: &str, kept: &str) -> anyhow::Result<()> {
@@ -2401,7 +2411,8 @@ async fn variables_are_sealed_masked_and_revealed_only_on_their_route() {
     }
     // Nor copied out into another environment, run with in a job, or opened by its firewall.
     let envs = format!("/v1/apps/services/{id}/environments");
-    assert_eq!(call(&w.api, "PUT", &format!("{envs}/staging"), Some(json!({}))).await.0, StatusCode::OK);
+    // Sharing production's data (made before its data was linked, as the operator).
+    assert_eq!(call(&w.api, "PUT", &format!("{envs}/staging"), Some(json!({ "data": "none" }))).await.0, StatusCode::OK);
     for (method, uri, body) in [
         ("PATCH", format!("{envs}/staging/variables"), json!({ "copy_from": "production", "copy": ["API_KEY"] })),
         ("PUT", format!("{envs}/tmp"), json!({ "variables_from": "production" })),
@@ -2435,6 +2446,17 @@ async fn variables_are_sealed_masked_and_revealed_only_on_their_route() {
     // A database production uses, linked: staging (no data of its own) copies into it.
     let (st, l) = call(&w.api, "PUT", &format!("/v1/apps/services/{id}/links/postgres/main"), Some(json!({}))).await;
     assert!(st.is_success(), "{st} {l}");
+    // An environment with data of its own (a new one's default).
+    let (st, own) = call(&w.api, "PUT", &format!("{envs}/qa"), Some(json!({}))).await;
+    assert!(st == StatusCode::OK && own["data"]["mode"] == "branch", "{st} {own}");
+    // An ephemeral environment with no data of its own, as the operator (roll previews) makes
+    // one, and a service whose only data is a tasks tenant, which can't be branched (review 36,
+    // findings 2 and 3).
+    assert_eq!(call(&w.api, "PUT", &format!("{envs}/eph-kept"), Some(json!({ "ephemeral": true }))).await.0, StatusCode::OK);
+    let (worker, _) = image_service(&w, "worker", json!({"port": 80})).await;
+    let worker = format!("/v1/apps/services/{}", worker["id"].as_str().unwrap());
+    let (st, l) = call(&w.api, "PUT", &format!("{worker}/links/tasks/jobs"), Some(json!({}))).await;
+    assert!(st.is_success(), "{st} {l}");
     for (method, uri, body) in [
         ("PATCH", format!("/v1/apps/services/{id}"), json!({ "run": { "start": "env" } })),
         ("POST", format!("{prod}/promote"), json!({ "from": "staging" })),
@@ -2458,11 +2480,25 @@ async fn variables_are_sealed_masked_and_revealed_only_on_their_route() {
         ("POST", format!("{envs}/staging/data/copy/job_x/cutover"), json!({})),
         ("PUT", prod.clone(), json!({ "config": { "payments_api": "https://x.example" } })),
         ("PUT", format!("/v1/apps/services/{id}/links/service/svc_other"), json!({ "prefix": "" })),
+        // Sharing production's database with another environment hands its code production's
+        // data: a new one made so, or one with its own turned off (review 34, product gap 1).
+        ("PUT", format!("{envs}/next"), json!({ "data": "none" })),
+        // `ephemeral` is the caller's to choose (a `pv-` name is roll previews' own): new and
+        // without its own data, it shares production's too.
+        ("PUT", format!("{envs}/eph"), json!({ "ephemeral": true })),
+        ("PUT", format!("{envs}/qa"), json!({ "data": null })),
+        // Kept: a lasting environment sharing production's, whose links a preview never got.
+        ("PUT", format!("{envs}/eph-kept"), json!({ "ephemeral": false })),
+        // Nothing it links can have data of its own: a new environment shares production's.
+        ("PUT", format!("{worker}/environments/tmp"), json!({})),
     ] {
         let (st, stale) = as_ada_with(method, uri.clone(), code_sql::now_ms() - 1, Some(body.clone())).await;
         assert_eq!((st, stale["code"].as_str()), (StatusCode::FORBIDDEN, Some("step_up_required")), "{method} {uri}: {stale}");
         let (st, e) = as_deployer(method, uri.clone(), body).await;
         assert!(st == StatusCode::FORBIDDEN && e["error"].as_str().is_some_and(|m| m.contains("needs reveal on production as well as deploy")), "{method} {uri} with deploy but not reveal: {st} {e}");
+        if uri.starts_with(&worker) {
+            assert!(e["error"].as_str().is_some_and(|m| m.contains("sharing production's tasks tenant with tmp")), "{e}");
+        }
     }
     // A reference is checked as the copy reads it, trimmed (review 34, finding 4).
     let (st, e) = call(&w.api, "POST", &format!("{prod}/data/copy"), Some(json!({ "from_secret_ref": " roll://pv-1/X " }))).await;
@@ -3928,7 +3964,8 @@ async fn a_link_puts_its_variables_in_the_instances() {
     let old = key_of(MINTED.lock().iter().rev().find(|l| l.starts_with(&format!("link {rid} "))).unwrap());
     let revoked = |k: &str| MINTED.lock().contains(&format!("unlink {k}"));
     let rbase = format!("/v1/apps/services/{rid}/environments");
-    call(&w.api, "PUT", &format!("{rbase}/staging"), Some(json!({}))).await;
+    // Sharing production's link (data of its own would be a branch of the cluster, with keys of its own).
+    call(&w.api, "PUT", &format!("{rbase}/staging"), Some(json!({"data": "none"}))).await;
     let (_, sd) = call(&w.api, "POST", &format!("{rbase}/staging/deploys"), Some(json!({}))).await;
     let staged = settled(&w, &rid, "staging", sd["id"].as_str().unwrap()).await;
     assert_eq!(staged["status"], "active", "{staged}");
@@ -4181,6 +4218,71 @@ async fn an_environment_with_its_own_data_gets_a_branch_of_each_database() {
     assert_eq!(ours(), [format!("branch main {name}")]);
     assert_eq!(call(&w.api, "DELETE", &format!("/v1/apps/services/{oid}/environments/staging"), None).await.0, StatusCode::NO_CONTENT);
     assert_eq!(ours(), [format!("branch main {name}"), format!("unbranch {name}")]);
+}
+
+/// A new environment's data is its own unless sharing production's is asked for (Railway's,
+/// Render's, Supabase's default; review 34, product gap 1: a staging migration that drops a
+/// column dropped production's). A service with no data linked makes one with no branch; the
+/// operator may make one that shares, which says so; one that shares stays so until it's given
+/// its own. Asking for sharing as a token or a stale session is in
+/// `variables_are_sealed_masked_and_revealed_only_on_their_route`'s production-code list.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_new_environment_gets_its_own_data_unless_it_shares_production() {
+    let w = world().await;
+    let (svc, _) = image_service(&w, "orders", json!({"port": 80})).await;
+    let id = svc["id"].as_str().unwrap().to_string();
+    let base = format!("/v1/apps/services/{id}/environments");
+    let ours = |id: &str| BRANCHED.lock().iter().filter(|l| l.starts_with(&format!("branch {id} "))).count();
+    // Nothing linked: no branch, nothing shared.
+    let (st, e) = call(&w.api, "PUT", &format!("{base}/early"), Some(json!({}))).await;
+    assert!(st == StatusCode::OK && e["data"]["branches"] == json!([]) && e.get("shares_production_data").is_none(), "{st} {e}");
+    assert_eq!(call(&w.api, "PUT", &format!("/v1/apps/services/{id}/links/postgres/orders"), Some(json!({}))).await.0, StatusCode::OK);
+    // Linked: a new staging gets a branch of its own, its DATABASE_URL the branch's.
+    let (st, e) = call(&w.api, "PUT", &format!("{base}/staging"), Some(json!({}))).await;
+    assert!(st == StatusCode::OK && e["data"]["branches"][0]["ref"] == "orders" && e.get("shares_production_data").is_none(), "{st} {e}");
+    assert_eq!(ours("orders"), 1);
+    let (_, v) = call(&w.api, "GET", &format!("{base}/staging/variables/values"), None).await;
+    assert!(v["DATABASE_URL"].as_str().is_some_and(|u| u.contains("?branch=roll-apps-")), "{v}");
+    // The operator shares production's: said, with no branch made.
+    let (st, e) = call(&w.api, "PUT", &format!("{base}/shared"), Some(json!({"data": "none"}))).await;
+    assert!(st == StatusCode::OK && e["shares_production_data"] == true && e["data"].is_null() && e.get("cannot_branch").is_none(), "{st} {e}");
+    assert_eq!(ours("orders"), 1);
+    // Changed otherwise, it keeps sharing: nothing turns a branch on behind it.
+    let (st, e) = call(&w.api, "PUT", &format!("{base}/shared"), Some(json!({"traces": true}))).await;
+    assert!(st == StatusCode::OK && e["shares_production_data"] == true && e["data"].is_null(), "{st} {e}");
+    let (_, v) = call(&w.api, "GET", &format!("{base}/shared/variables/values"), None).await;
+    assert!(v["DATABASE_URL"].as_str().is_some_and(|u| !u.contains("branch=")), "production's: {v}");
+    // Given its own (the dashboard's action): a branch, and it no longer shares.
+    let (st, e) = call(&w.api, "PUT", &format!("{base}/shared"), Some(json!({"data": "branch"}))).await;
+    assert!(st == StatusCode::OK && e["data"]["branches"][0]["ref"] == "orders" && e.get("shares_production_data").is_none(), "{st} {e}");
+    assert_eq!(w.apps.env_protected(&id, "staging"), Some(false), "its masked branch made: a developer's");
+    // The project's masks can't be applied (review 36, finding 1): the environment is made with
+    // no branch and nothing of that database (never production's), and it's protected for
+    // members until its branch is made, masked, and given to it.
+    *UNMASKED.lock() = Some(w.project.clone());
+    let (st, e) = call(&w.api, "PUT", &format!("{base}/later"), Some(json!({}))).await;
+    *UNMASKED.lock() = None;
+    assert!(st == StatusCode::OK && e["data"]["branches"] == json!([]), "{st} {e}");
+    assert_eq!(w.apps.env_protected(&id, "later"), Some(true));
+    let (_, v) = call(&w.api, "GET", &format!("{base}/later/variables/values"), None).await;
+    assert!(v.get("DATABASE_URL").is_none(), "{v}");
+    // Nor does anything start there until the branch is masked: a deploy fails before it runs.
+    *UNMASKED.lock() = Some(w.project.clone());
+    let (_, d) = call(&w.api, "POST", &format!("{base}/later/deploys"), Some(json!({}))).await;
+    let d = settled(&w, &id, "later", d["id"].as_str().unwrap()).await;
+    *UNMASKED.lock() = None;
+    assert!(d["status"] == "failed" && d["error"].as_str().unwrap_or_default().contains("masks couldn't be applied"), "{d}");
+    assert!(!w.fake.instances(&id).iter().any(|(_, dep, _)| *dep == d["id"]), "no instance of it");
+    let (st, e) = call(&w.api, "PUT", &format!("{base}/later"), Some(json!({"data": "branch"}))).await;
+    assert!(st == StatusCode::OK && e["data"]["branches"][0]["ref"] == "orders", "{st} {e}");
+    assert_eq!(w.apps.env_protected(&id, "later"), Some(false));
+    // A node without roll previews masks nothing: its branch is a full copy, the admin's, and the
+    // environment stays protected for members.
+    *UNMASKED_COPY.lock() = Some(w.project.clone());
+    let (st, e) = call(&w.api, "PUT", &format!("{base}/plain"), Some(json!({}))).await;
+    *UNMASKED_COPY.lock() = None;
+    assert!(st == StatusCode::OK && e["data"]["branches"][0]["ref"] == "orders", "{st} {e}");
+    assert_eq!(w.apps.env_protected(&id, "plain"), Some(true), "an unmasked copy is never a developer's");
 }
 
 /// Requests that pile up past an instance's concurrency start more instances, up to
@@ -13257,9 +13359,13 @@ async fn a_private_git_url_fetches_with_its_login() {
     let w = world_full(|c| c.web_url = Some("https://roll.test".into()), false, |d| d.secrets = Arc::new(Tokens)).await;
     // roll code's own repository by its Git URL is refused: source.repo is the way (review 35,
     // finding 2: it deploys a roll repo past roll's checks and the flow guard's `deploys_publicly`).
-    let (st, v) = call(&w.api, "POST", "/v1/apps/services", Some(json!({ "project": w.project, "name": "own", "source": {"kind": "git", "url": "https://ROLL.test/acme/private.git"}, "git_login": {"username": "u", "password": "p"} }))).await;
-    assert_eq!(st, StatusCode::BAD_REQUEST, "{v}");
-    assert!(v["error"].as_str().unwrap_or_default().contains("use source.repo"), "{v}");
+    // Its host as a name (a trailing dot is the same host), and roll code's own Git address
+    // (`Sources::git_base`, here not the dashboard's) at any port (review 36, finding 4).
+    for own in ["https://ROLL.test/acme/private.git", "https://roll.test./acme/private.git", "https://CODE.test:8443/git/acme/private.git"] {
+        let (st, v) = call(&w.api, "POST", "/v1/apps/services", Some(json!({ "project": w.project, "name": "own", "source": {"kind": "git", "url": own}, "git_login": {"username": "u", "password": "p"} }))).await;
+        assert_eq!(st, StatusCode::BAD_REQUEST, "{own}: {v}");
+        assert!(v["error"].as_str().unwrap_or_default().contains("use source.repo"), "{own}: {v}");
+    }
     let git = Arc::new(GitHost::default());
     *git.login.lock() = Some(("deploy".into(), "glpat-sekret-token".into()));
     let pkg = ("package.json", r#"{"name":"site","scripts":{"start":"node server.js"}}"#);
@@ -15502,7 +15608,8 @@ async fn a_developers_deployment_is_held_once_a_link_makes_its_environment_prote
     let (svc, _) = image_service(&w, "api", json!({"port": 80, "min_instances": 1})).await;
     let id = svc["id"].as_str().unwrap().to_string();
     let staging = format!("/v1/apps/services/{id}/environments/staging");
-    assert_eq!(call(&w.api, "PUT", &staging, Some(json!({}))).await.0, StatusCode::OK);
+    // Sharing production's data (made so by the operator; a new one's own is the default).
+    assert_eq!(call(&w.api, "PUT", &staging, Some(json!({"data": "none"}))).await.0, StatusCode::OK);
     let d = person_deploys(&w, &id, "staging", "usr_dev").await;
     let fake = w.fake.clone();
     let running = || fake.instances(&id).into_iter().filter(|(_, dep, st)| *dep == d && *st == FakeState::Running).map(|(n, _, _)| n).collect::<Vec<_>>();

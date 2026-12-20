@@ -5065,6 +5065,26 @@ async fn a_turn_reaches_rolls_platform_within_its_person() {
     assert_eq!(p.decided.lock().unwrap().clone(), vec![("apr_1".to_string(), true, format!("usr_{ana}"))]);
     assert_eq!(w.as_person("ana", "POST", &answer, Some(json!({ "option": "approve" }))).await.0, StatusCode::CONFLICT, "once");
 
+    // A create card names what it makes, where (by the project's name) and the environment; a
+    // credential the request carries never reaches it, and a long name is cut.
+    let long = "c".repeat(300);
+    w.a.code.platform_asked(&json!({ "id": "apr_5", "grant_id": grant, "summary": "write redis new in prj_shop (POST /v1/redis/databases, tool redis_create_database)", "product": "redis", "action": "write",
+        "resource": "new in prj_shop", "args": { "name": "cache", "password": "[redacted]" }, "named": { "creates": true, "name": "cache", "project": "prj_shop", "environment": "production" },
+        "expires_at": (code_control::db::now() + 600) * 1000 }));
+    w.a.code.platform_asked(&json!({ "id": "apr_6", "grant_id": grant, "summary": "write redis", "product": "redis", "action": "write", "named": { "creates": true, "name": long, "project": null, "environment": null },
+        "expires_at": (code_control::db::now() + 600) * 1000 }));
+    let v = w.chat_until("ana", "the create cards", |v| v["requests"].as_array().is_some_and(|l| l.iter().filter(|r| r["state"] == "open").count() == 2)).await;
+    let of = |id: &str| v["requests"].as_array().unwrap().iter().find(|r| r["platform"]["approval"] == id).unwrap()["platform"].clone();
+    let made = of("apr_5");
+    assert_eq!((&made["creates"], &made["name"], &made["project"], &made["environment"]), (&json!(true), &json!("cache"), &json!("Shop"), &json!("production")), "{made}");
+    assert!(!made.to_string().contains("password") && !made.to_string().contains("[redacted"), "no value on the card's data: {made}");
+    let cut = of("apr_6");
+    assert_eq!((cut["name"].as_str().map(|n| n.chars().count()), &cut["project"]), (Some(64), &Value::Null), "{cut}");
+    for id in ["apr_5", "apr_6"] {
+        w.a.code.platform_decided(id, "denied", Some(&format!("usr_{ana}")));
+    }
+    w.chat_until("ana", "the create cards answered", |v| v["requests"].as_array().is_some_and(|l| l.iter().all(|r| r["state"] != "open"))).await;
+
     // A change in another space is the placement card; Ana's own space is acme's bots' only while
     // acme lets them do members' own work.
     let cross = json!({ "id": "apr_2", "grant_id": grant, "summary": format!("other space (usr_{ana}): write redis (POST /v1/redis/databases, tool redis_create_database)"),
