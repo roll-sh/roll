@@ -28217,6 +28217,12 @@ computed the expressions in the Result, the join referring to them (`((n)::text)
 - Left: `FULL JOIN ... ON false` is no dummy rel in 18.6 (Merge Full Join over a Materialize of the scan, which
   returns the table's columns while the join computes the view's expressions); roll's scan under the
   Materialize computes them. A LATERAL subquery over an empty relation is not pulled up here.
+- cand/a363-40b (agent 361's review): the layout tells the Result's own columns from what it evaluates by their
+  text, and a constant that shows as a bare word (`true`, `false`) passed for a column and was sorted among them
+  (`Output: false, z, x` for 18.6's `z, x, false`; right before a363-40). Those words are values now; the golden
+  has `false`, an untyped NULL (`NULL::text`) and a number. Still by text: a quoted column name holding a space
+  or a dot counts as a value and is not reordered. Seen beside it and older: a Hash over such a Result shows
+  `Output: a, true` where 18.6 shows `a, (true)`.
 
 ## A composite type's dropped attribute keeps its row and the others their numbers (agent 363)
 

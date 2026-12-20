@@ -15,6 +15,10 @@ EXPLAIN (VERBOSE, COSTS OFF) SELECT t.x, u.c, u.y FROM a363e_t t LEFT JOIN a363e
 -- What needs a PlaceHolderVar stays in the Result: a constant, a COALESCE.
 EXPLAIN (VERBOSE, COSTS OFF) SELECT t.x, u.c, u.k FROM a363e_t t LEFT JOIN (SELECT (n)::text AS c, 7 AS k FROM a363e_t) u ON false;
 EXPLAIN (VERBOSE, COSTS OFF) SELECT t.x, u.y, u.c FROM a363e_t t LEFT JOIN (SELECT coalesce(x, 0) AS y, (n)::text AS c FROM a363e_t) u ON false;
+-- A constant that reads as a bare word stays after the columns too (agent 361's review).
+EXPLAIN (VERBOSE, COSTS OFF) SELECT u.f, u.z, u.x FROM a363e_t t LEFT JOIN (SELECT false AS f, x, z FROM a363e_t) u ON false;
+EXPLAIN (VERBOSE, COSTS OFF) SELECT u.f, u.z, u.x FROM a363e_t t LEFT JOIN (SELECT NULL AS f, x, z FROM a363e_t) u ON false;
+EXPLAIN (VERBOSE, COSTS OFF) SELECT u.f, u.z, u.x FROM a363e_t t LEFT JOIN (SELECT 12 AS f, x, z FROM a363e_t) u ON false;
 -- The other side, an inner join, and the rows.
 EXPLAIN (VERBOSE, COSTS OFF) SELECT t.x, u.c, u.y FROM a363e_v u RIGHT JOIN a363e_t t ON false;
 EXPLAIN (VERBOSE, COSTS OFF) SELECT t.x, u.c, u.y FROM a363e_t t JOIN a363e_v u ON false;

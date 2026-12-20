@@ -2971,7 +2971,11 @@ fn tlist_layout_at(top: &mut ExNode, locked: bool) {
             && n.details.iter().any(|d| matches!(d, Detail::Text("One-Time Filter", f) if f == "false"))
         {
             let (mut vars, values): (Vec<String>, Vec<String>) =
-                std::mem::take(&mut n.output).into_iter().partition(|o| !o.contains(['(', ' ', '\'', ':', '.']) && o.parse::<f64>().is_err());
+                std::mem::take(&mut n.output).into_iter().partition(|o| {
+                    // (A bare constant is a value it evaluates: `true`, `false`, a number; a
+                    // column of such a name shows quoted. Agent 361's review.)
+                    !o.contains(['(', ' ', '\'', ':', '.']) && o.parse::<f64>().is_err() && !matches!(o.as_str(), "true" | "false" | "NULL")
+                });
             vars.sort_by_key(|o| rank(o));
             n.output = vars.into_iter().chain(values).collect();
             return;

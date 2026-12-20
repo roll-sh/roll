@@ -108,6 +108,42 @@ Nested Loop Left Join
         One-Time Filter: false
 -- EXPLAIN
 
+> EXPLAIN (VERBOSE, COSTS OFF) SELECT u.f, u.z, u.x FROM a363e_t t LEFT JOIN (SELECT false AS f, x, z FROM a363e_t) u ON false
+QUERY PLAN:text
+Nested Loop Left Join
+  Output: (false), z, x
+  Join Filter: false
+  ->  Seq Scan on public.a363e_t t
+        Output: t.x, t.n, t.z
+  ->  Result
+        Output: z, x, false
+        One-Time Filter: false
+-- EXPLAIN
+
+> EXPLAIN (VERBOSE, COSTS OFF) SELECT u.f, u.z, u.x FROM a363e_t t LEFT JOIN (SELECT NULL AS f, x, z FROM a363e_t) u ON false
+QUERY PLAN:text
+Nested Loop Left Join
+  Output: (NULL::text), z, x
+  Join Filter: false
+  ->  Seq Scan on public.a363e_t t
+        Output: t.x, t.n, t.z
+  ->  Result
+        Output: z, x, NULL::text
+        One-Time Filter: false
+-- EXPLAIN
+
+> EXPLAIN (VERBOSE, COSTS OFF) SELECT u.f, u.z, u.x FROM a363e_t t LEFT JOIN (SELECT 12 AS f, x, z FROM a363e_t) u ON false
+QUERY PLAN:text
+Nested Loop Left Join
+  Output: (12), z, x
+  Join Filter: false
+  ->  Seq Scan on public.a363e_t t
+        Output: t.x, t.n, t.z
+  ->  Result
+        Output: z, x, 12
+        One-Time Filter: false
+-- EXPLAIN
+
 > EXPLAIN (VERBOSE, COSTS OFF) SELECT t.x, u.c, u.y FROM a363e_v u RIGHT JOIN a363e_t t ON false
 QUERY PLAN:text
 Nested Loop Left Join
