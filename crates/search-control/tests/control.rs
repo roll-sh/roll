@@ -7419,6 +7419,19 @@ async fn cross_cluster_search_between_linked_clusters() {
             assert!(s == 200 && !bytes.contains("far:items") && !bytes.contains("far1"), "a tile over a link the reader has no privilege on, {user}: {s}, {} bytes", bytes.len());
         }
 
+        // A leg the remote refuses follows `skip_unavailable` as one it can't reach does: a
+        // reader who may see the index's metadata there, and not enumerate it, has the remote
+        // left out (the default), or gets the remote's own refusal when it may not be skipped.
+        let metadata_only = json!({ "indices": [read(json!({}))], "remote_indices": [{ "clusters": ["far"], "names": ["items"], "privileges": ["view_index_metadata"] }] });
+        assert_eq!(e.es(&near, &near_pw, Method::PUT, "/_security/role/meta", Some(metadata_only)).await.0, 200);
+        assert_eq!(e.es(&near, &near_pw, Method::PUT, "/_security/user/meta", Some(json!({ "password": "pass-word-9", "roles": ["meta"] }))).await.0, 200);
+        let (s, terms, shards, v) = enumerate("meta", "/items,far:items/_terms_enum", tag()).await;
+        assert_eq!((s, terms.iter().map(String::as_str).collect::<Vec<_>>(), shards), (200, near_terms.to_vec(), Some(1)), "terms beside a remote that refuses the leg: {v}");
+        assert_eq!(e.es(&near, &near_pw, Method::PUT, "/_cluster/settings", Some(json!({ "persistent": { "cluster.remote.far.skip_unavailable": false } }))).await.0, 200);
+        let (s, terms, _, v) = enumerate("meta", "/items,far:items/_terms_enum", tag()).await;
+        assert!(s == 403 && terms.is_empty() && v["error"]["type"] == "security_exception", "terms beside a remote that refuses the leg and may not be skipped: {s} {v}");
+        assert_eq!(e.es(&near, &near_pw, Method::PUT, "/_cluster/settings", Some(json!({ "persistent": { "cluster.remote.far.skip_unavailable": null } }))).await.0, 200);
+
         // A remote that can't be reached follows `skip_unavailable`: left out (the default),
         // or the request's failure when it may not be.
         assert_eq!(e.call(Method::DELETE, "/v1/search/clusters/tc-far", None).await.0, 200);
