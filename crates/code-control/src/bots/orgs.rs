@@ -148,7 +148,8 @@ pub(crate) fn check_answer(code: &Code, caller: &Caller, r: &RequestRow, option:
         return Ok(None);
     }
     let person = data["person"].as_str().unwrap_or_default();
-    if !matches!(caller, Caller::Owner { id, bot: None, .. } if id == person) {
+    // The person as themselves: their own session, or a signed-in roll admin's own (`acting_person`).
+    if super::acting_person(caller).as_deref() != Some(person) {
         return Err(refuse("not_your_card", format!("Only @{} answers this: the org would be theirs.", code.owner_name_of(person))));
     }
     if option != Some("create") {
