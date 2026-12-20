@@ -859,7 +859,7 @@ into the list in the same transaction (on the whole family).
   What runs later as its maker keeps its maker's marks for good (decided 2026-12-17, gap review
   16): a routine (`make_routine`, `change_routine`) or an automation (`save_agent_automation`)
   made or changed by a token with a live mark keeps which marks, and what set them, with no time
-  (`mcp_flow_kept`, `mcp_flow::keep`). A routine answers them as `flow_marks` ("made or changed by
+  (`mcp_flow_kept`, `mcp_flow::keep`). A routine and an automation answer them as `flow_marks` ("made or changed by
   a token that had read outside text (…) and private data (…)"). Each run starts with them as of
   its own start, a fresh hour per run:
   - a routine's turn: its token starts with them, and its message is fenced as data, not its
@@ -914,7 +914,9 @@ settings) or where they send (a bucket's notifications and replication), never f
 - A storage bucket made public (decided 2026-12-17, gap review 16): `storage_create_bucket` with
   `public: true`, and `storage_update_bucket` that sets `public: true`, a website, a policy allowing
   anyone (`*`), or loosens or removes the bucket's own public access block. Only those fields are
-  read. Only `/v1/storage` and its tools are guarded: the S3 API is S3's own wire, and roll never
+  read. `POST /v1/storage/buckets/{name}/rules` with the `public-read` or `authenticated-read`
+  preset counts too (decided 2026-12-19, gap review 17; it has no tool yet, so a tool added later
+  is held from the start). Only `/v1/storage` and its tools are guarded: the S3 API is S3's own wire, and roll never
   parses it for the guard.
 - A request whose text lands somewhere anyone reads (`Row::lands`, `catalog::Lands`). Only the
   request's targets and their visibility decide, never its text. roll code's own MCP server holds
@@ -930,8 +932,18 @@ settings) or where they send (a bucket's notifications and replication), never f
   - A write to a bucket anyone may read now (`Lands::Bucket`, resolver `public-bucket`: its
     `public` flag, a public policy or a public ACL, a public access block not weighed):
     `storage_write_object`, `storage_restore_object` and `storage_branch_bucket`. Only the node
-    that holds storage's metadata can check, so on any other node such a write counts (fails
-    closed). A private bucket isn't held.
+    that holds storage's metadata has the store, so any other node asks it over a signed hop
+    (`StorageNode::anyone_reads`; decided 2026-12-19). A check that fails or takes longer than 2
+    seconds counts as public (fails closed). A private bucket isn't held on any node.
+  - `storage_presign` (`Lands::BucketOr`, decided 2026-12-19): a presigned GET, which is the
+    default, gives a link that anyone holding it can open, so it counts whatever the bucket. A
+    presigned PUT is a write to its bucket, so it counts only when that bucket is public. Only
+    `method` is read. `POST /v1/storage/buckets/{name}/url`, an object's URL (always a GET,
+    presigned on a private bucket), is held the same way; it has no tool yet (gap review 17).
+  - `apps_set_environment` when it sets `snippets`, `pages` or `maintenance` to something that
+    holds text (`Lands::OutWhen`, decided 2026-12-19). That HTML or message is on every visitor's
+    page, as a status page's incident is. Clearing them, or `maintenance: true` without a message,
+    isn't held. Only whether the fields hold anything is read, never the text.
   - `storage_update_bucket` with event notifications other than to roll's own queues and
     streams, or replication rules (`Lands::OutWhen`: a rule's roll bucket may be public, and a target
     outside roll is people outside the grant).
