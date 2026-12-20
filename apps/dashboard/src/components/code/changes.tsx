@@ -609,7 +609,7 @@ export function CodeChange({ fullName, id }: { fullName: string; id: string }) {
                 {c.draft && <span className="rounded-full border border-line px-2 py-0.5 text-[12px] text-subtle">draft</span>}
                 <span>
                   <ChangeAuthor change={c} className="font-medium text-fg" />{" "}
-                  {c.state === "landed" ? "landed this on" : c.state === "closed" ? "wanted to land this on" : "wants to land this on"}{" "}
+                  {c.state === "landed" ? (c.bot ? "wrote this, landed on" : "landed this on") : c.state === "closed" ? "wanted to land this on" : "wants to land this on"}{" "}
                   <span className="rounded-md border border-line-2 bg-raised px-1.5 py-0.5 font-mono text-[11.5px] text-fg">{c.base_branch ?? r.default_branch}</span>
                   {c.branch && (
                     <>

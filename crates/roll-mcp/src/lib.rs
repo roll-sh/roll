@@ -597,6 +597,10 @@ async fn handle(State(m): State<Mcp>, uri: axum::http::Uri, ext: Extensions, hea
         ui_declared.unwrap_or_else(|| headers.get("mcp-session-id").and_then(|v| v.to_str().ok()).is_some_and(|v| session_rest(v).is_some_and(|r| r.starts_with(ui::SESSION_FLAG))))
     };
     let url_elicitation = if modern { modern_url } else { declared.unwrap_or_else(|| headers.get("mcp-session-id").and_then(|v| v.to_str().ok()).is_some_and(|v| v.starts_with(SESSION_URL))) };
+    // A bot's turn is no one at a screen, whatever its CLI declares: its person answers the card in
+    // the bot's chat, so it gets `approval_pending` to wait on (docs/code/bots.md §5.14), never a
+    // page to open (Claude Code took one, sent the call again and gave up after ten rounds).
+    let url_elicitation = url_elicitation && !turn_grant(&m, roll_auth::Grant::on(&ext)).await;
     // Who's calling, as it named itself in `initialize` (carried in the session id after), for
     // the audit log: a hint, never a proof.
     let named = messages.iter().find(|m| m["method"] == "initialize").and_then(|m| {
@@ -859,6 +863,13 @@ impl Wants {
             Wants::Named(_) => Wants::Nothing,
         }
     }
+}
+
+/// Whether `grant` is a bot's turn's (roll-access's `created_by`, read now).
+async fn turn_grant(m: &Mcp, grant: Option<&roll_auth::Grant>) -> bool {
+    let (Some(access), Some(g)) = (m.config.access.clone(), grant.filter(|g| g.kind == roll_auth::GrantKind::Token)) else { return false };
+    let id = g.id.to_string();
+    tokio::task::spawn_blocking(move || access.store.get(&id).is_ok_and(|g| roll_access::turns::is_turn(&g.created_by))).await.unwrap_or(false)
 }
 
 /// An upstream's tools offered now, its prompts and resources, and the pinned tools held.

@@ -384,7 +384,7 @@ export function ReviewTimeline({
               {r.decides === false && r.verdict !== "comment" ? (
                 <p className="text-[11px] text-subtle">Shown for information: reviews on {hostName(r.source)} don&apos;t count toward landing here. Approve or request changes in roll.</p>
               ) : (
-                r.verdict === "approve" && note && !note.counted && !r.dismissed && <p className="text-[11px] text-subtle">Doesn&apos;t count{note.reason ? `: ${note.reason}` : ""}</p>
+                r.verdict === "approve" && note && !note.counted && !r.dismissed && ((status?.required ?? 0) > 0 || !!status?.codeowners.length) && <p className="text-[11px] text-subtle">Doesn&apos;t count{note.reason ? `: ${note.reason}` : ""}</p>
               )}
               {r.ai && <AiReviewHeader ai={r.ai} />}
               {reply ? (

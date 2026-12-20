@@ -5106,7 +5106,8 @@ impl code_control::Platform for Platform {
 fn platform_of(c: &(String, Command)) -> Option<(String, Option<String>)> {
     let Command::BotStart { more_mcp, .. } = &c.1 else { panic!("not a bot.start: {:?}", c.1) };
     let p = more_mcp.iter().find(|m| m.name == "platform")?;
-    assert!(p.url.ends_with("/v1/mcp"), "{}", p.url);
+    // Only its products' tools: roll code's are its own server's (`?toolsets=`).
+    assert!(p.url.split_once('?').is_some_and(|(path, q)| path.ends_with("/v1/mcp") && q.starts_with("toolsets=") && !q.contains("code")), "{}", p.url);
     Some((p.headers["Authorization"].strip_prefix("Bearer ").unwrap().to_string(), p.headers.get("X-Roll-Project").cloned()))
 }
 
@@ -5148,7 +5149,14 @@ async fn a_turn_reaches_rolls_platform_within_its_person() {
     assert_eq!((user, attended), (Some(format!("usr_{ana}")), true), "the person's own");
     let redis = rules.as_array().unwrap().iter().find(|r| r["product"] == "redis" && r.get("unprotected").is_none()).cloned().unwrap();
     assert_eq!((&redis["actions"]["write"], &redis["actions"]["delete"], &redis["actions"]["reveal"]), (&json!("allow"), &json!("ask"), &json!("ask")), "{rules}");
-    assert!(!rules.to_string().contains("\"code\"") && !rules.to_string().contains("\"access\""), "never roll code or access: {rules}");
+    assert!(!rules.to_string().contains("\"access\""), "never access: {rules}");
+    // roll code only to read the repos the bot reads, by name, so a service it makes builds from one
+    // (apps lends the repo): never `*`, never a write.
+    let code = rules.as_array().unwrap().iter().filter(|r| r["product"] == "code").cloned().collect::<Vec<_>>();
+    assert!(
+        matches!(code.as_slice(), [c] if c["actions"] == json!({ "read": "allow" }) && c["resources"].as_array().is_some_and(|l| l.iter().any(|r| r["id"] == "acme/web") && l.iter().all(|r| r["id"].as_str().is_some_and(|i| i.contains('/'))))),
+        "roll code: read its repos only: {rules}"
+    );
 
     // A private file read through roll code marks the grant too.
     assert_eq!(mcp_call(&w.a, &token, "read_file", json!({ "repo": "acme/web", "path": "README.md" })).await["isError"], false);
@@ -6227,6 +6235,13 @@ async fn a_persons_own_bot_uses_and_asks_for_their_own_connections() {
     assert_eq!((s, e["code"].as_str()), (StatusCode::CONFLICT, Some("not_connected")), "{e}");
     p.connected.lock().unwrap().push((account, "mcpu_notion".into(), "notion".into()));
     assert_eq!(w.answer("ana", "ana", &card["approval"]["id"], "connected").await.0, StatusCode::OK);
+    // A turn that holds outside words still offers the card for a service roll knows by name (it
+    // writes nothing: she signs in there herself), through roll's tool too; never one for a URL.
+    w.a.code.db.sql().execute("UPDATE bot_turns SET untrusted = 1 WHERE session_id IN (SELECT s.id FROM bot_sessions s JOIN bots b ON b.id = s.bot_id WHERE b.handle = 'helper')", ()).unwrap();
+    let (failed, card) = turn_tool(&w.a, &token, "save_to_profile", json!({ "owner": "ana", "bot": "helper", "kind": "connection", "service": "sentry" })).await;
+    assert!(!failed && card["approval"]["title"] == "Connect your Sentry", "{card}");
+    let (s, e) = w.a.req("POST", "/v1/code/agents/ana/bots/helper/profile", Some(json!({ "kind": "connection", "url": "https://mcp.example.net/mcp", "name": "example" })), Some(token.as_str())).await;
+    assert_eq!((s, e["code"].as_str()), (StatusCode::FORBIDDEN, Some("untrusted_turn")), "{e}");
 }
 
 /// §7.9, §4.5: a turn that read outside text since it started (an outsider's issue, through roll's

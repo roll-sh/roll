@@ -777,7 +777,14 @@ impl Code {
                     [t.id.as_str()],
                     |r| r.get::<_, bool>(0),
                 )?;
-            if end.reason.as_deref() == Some("needs_input") && !went_on {
+            // A card of this turn still waiting (make the org, approve the deploy, where it goes) is
+            // what it needs: its answer wakes the bot, and a second card would ask again.
+            let carded = c.query_row(
+                "SELECT EXISTS (SELECT 1 FROM bot_requests WHERE turn_id = ? AND state = 'open' AND kind <> 'question')",
+                [t.id.as_str()],
+                |r| r.get::<_, bool>(0),
+            )?;
+            if end.reason.as_deref() == Some("needs_input") && !went_on && !carded {
                 let started_by: String = c.query_row("SELECT started_by FROM bot_sessions WHERE id = ?", [s.id.as_str()], |r| r.get(0))?;
                 let who = t.asked_by.clone().filter(|a| !a.starts_with("bot_") && a != super::OPERATOR).unwrap_or(started_by);
                 let payload = json!({ "title": format!("@{} needs your answer", bot.handle), "body": end.answer.clone().unwrap_or_default(), "options": [], "data": {} });

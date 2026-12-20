@@ -483,9 +483,20 @@ async fn bot_read(State(code): S, caller: Caller, Path((owner, handle)): Path<(S
 /// (202, the same status).
 async fn bot_save(State(code): S, caller: Caller, headers: HeaderMap, Path((owner, handle)): Path<(String, String)>, Body(b): Body) -> Result<(StatusCode, Json<Value>)> {
     let (me, p) = turn_person(&code, &caller, &owner, &handle)?;
-    may_write(&code, me, &p, &headers)?;
     let kind = body_kind(&b, &["preference", "note", "secret", "connection"])?;
     let turn = me.turn.clone().unwrap_or_default();
+    // A card to connect a service roll knows by name ("linear") writes nothing: the person signs in
+    // there themselves, from the card. Words a turn read can't steer that anywhere, so it's offered
+    // after outside text too (the turn's earlier reads mark it for an hour). An MCP server's URL
+    // could come from those words: it stays a turn's that read none.
+    if kind == "connection" && b.get("url").is_none_or(Value::is_null) {
+        if me.chat.is_none() {
+            let name = code.owner_name_of(&p);
+            return Err(Error::Coded(403, "not_your_chat", format!("@{} writes @{name}'s profile only in @{name}'s own chat with it: ask them to tell you there.", me.bot.handle)));
+        }
+        return connection_card(&code, me, &p, &turn, &b);
+    }
+    may_write(&code, me, &p, &headers)?;
     if kind == "secret" {
         return secret_card(&code, me, &p, &turn, &b).await;
     }

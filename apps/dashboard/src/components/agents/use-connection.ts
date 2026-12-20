@@ -2,10 +2,13 @@ import { useEffect, useState } from "react";
 import { codeShell } from "@/lib/code-shell";
 import { apiHost, loadError, STUCK_MS } from "@/lib/agents-load";
 import { getToken, subscribeToken } from "@/lib/code-token";
+import { signedInHandle } from "@/lib/accounts-session";
 import { clientFor, DEMO_OWNER, type AgentsClient } from "@/lib/agents-client";
 import { httpServices, type AgentsServices } from "@/lib/agents-services";
 
 const LAST_OWNER = "roll:agents:owner";
+/** The owner a person picked themselves (`chooseOwner`), as opposed to the one shown by default. */
+const PICKED = "roll:agents:owner-picked";
 
 /**
  * The demo's in-memory owner, shared by its client and its services (loaded only when asked for).
@@ -40,7 +43,12 @@ async function resolveOwner(): Promise<Resolved> {
   if (auth?.required && !admin) return { need: "sign-in", admin };
   const owners = await codeShell.owners();
   const last = localStorage.getItem(LAST_OWNER);
-  const owner = (last && owners.some((o) => o.name === last) ? last : null) ?? owners[0]?.name;
+  // A signed-in admin lists every owner: their own, unless they picked another ("Work as"), never
+  // the first person's on the list (which was kept as if picked, before PICKED).
+  const own = admin ? await signedInHandle().catch(() => null) : null;
+  const mine = own && owners.some((o) => o.name === own) ? own : null;
+  const picked = last && owners.some((o) => o.name === last) && (!mine || localStorage.getItem(PICKED) === last) ? last : null;
+  const owner = picked ?? mine ?? owners[0]?.name;
   return owner ? { owner, admin } : { need: "owner", admin };
 }
 
@@ -70,6 +78,7 @@ const CHOSEN = "roll:agents:owner-chosen";
 /** Show `owner` from now on (an admin's pick, a new owner): the agents and the header follow. */
 export function chooseOwner(owner: string) {
   localStorage.setItem(LAST_OWNER, owner);
+  localStorage.setItem(PICKED, owner);
   resolving = null;
   window.dispatchEvent(new Event(CHOSEN));
 }

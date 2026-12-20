@@ -1168,12 +1168,14 @@ fn every_tool() -> Vec<Value> {
         tool(
             "save_to_profile",
             "Save to your person's profile",
-            "For a bot, with its turn's own token, in its person's own chat with it: keep a preference (\"I prefer pnpm\") or a note in that person's own profile, which is theirs whatever org they work in, never the bot's owner's. A preference loads into every turn they ask for; a note only in their chat. For a key, token or password, kind secret with only its name: roll asks the person for the value in a card (status waiting_on_person); never send a value. A receipt on the turn they can undo. Refused outside their chat (not_your_chat) and from a turn that read outside words (untrusted_turn).",
+            "For a bot, with its turn's own token, in its person's own chat with it: keep a preference (\"I prefer pnpm\") or a note in that person's own profile, which is theirs whatever org they work in, never the bot's owner's. A preference loads into every turn they ask for; a note only in their chat. For a key, token or password, kind secret with only its name: roll asks the person for the value in a card (status waiting_on_person); never send a value. A receipt on the turn they can undo. To use their own Linear, Notion or another service as them, kind connection with service (\"linear\"), or url (an MCP server's https URL) and a name: a card where they sign in there themselves (status waiting_on_person). Refused outside their chat (not_your_chat), and from a turn that read outside words (untrusted_turn), except a connection named by service.",
             json!({
                 "owner": s("Owner of the bot (you)"), "bot": s("Your handle"),
-                "kind": json!({ "type": "string", "enum": ["preference", "note", "secret"] }),
-                "text": s("The preference or note (at most 2 KiB); not for kind secret"),
-                "name": s("kind secret only: the key's name (letters, digits, _), never its value"),
+                "kind": json!({ "type": "string", "enum": ["preference", "note", "secret", "connection"] }),
+                "text": s("The preference or note (at most 2 KiB); not for kind secret or connection"),
+                "name": s("kind secret: the key's name (letters, digits, _), never its value; kind connection: what to call it (lowercase, digits, -), by default the service's"),
+                "service": s("kind connection: a service roll knows, by name (\"linear\", \"notion\")"),
+                "url": s("kind connection: or an MCP server's https URL, with a name"),
             }),
             &["owner", "bot", "kind"],
             false,
@@ -2210,7 +2212,7 @@ async fn answer(m: &Mcp, headers: &HeaderMap, name: &str, args: &Value, conn: &c
     // approval, here or on the repo's owner, where a forward carries the mark signed.
     let mut marked = axum::http::Extensions::new();
     marked.insert(roll_auth::mcp::McpCall { tool: name.into(), args: Arc::new(json!({})), ip: None, elicits: false, client: None, connection: None, quiet: false, unattended: false, egress: false, sent: None });
-    let mut result = guarded(&m.api, headers, Some(&marked), Some(&held), &reads, name, args).await;
+    let mut result = guarded(&m.api, headers, Some(&marked), Some(&held), &reads, &m.code.config.web_url, name, args).await;
     let lockdown = conn.lockdown;
     if let (Some(g), Some(b)) = (&guard, &bearer) {
         match g.mark(b, args, &reads, &result, lockdown) {
@@ -2279,14 +2281,15 @@ fn lockdown_asked(uri: &axum::http::Uri, headers: &HeaderMap) -> std::result::Re
 /// private either; roll-mcp takes it out before the answer leaves roll.
 pub async fn call(code: &Code, api: &Router, headers: &HeaderMap, extensions: Option<&axum::http::Extensions>, name: &str, args: &Value) -> Value {
     let reads = crate::mcp_flow::Reads::default();
-    let mut result = guarded(api, headers, extensions, None, &reads, name, args).await;
+    let mut result = guarded(api, headers, extensions, None, &reads, &code.config.web_url, name, args).await;
     if result["isError"] != true && read_only(name) && !reads.private(code, name, args, &result["structuredContent"]) {
         result["_meta"][roll_auth::mcp::PUBLIC_READ] = Value::Bool(true);
     }
     result
 }
 
-async fn guarded(api: &Router, headers: &HeaderMap, extensions: Option<&axum::http::Extensions>, held: Option<&Held<'_>>, reads: &crate::mcp_flow::Reads, name: &str, args: &Value) -> Value {
+#[allow(clippy::too_many_arguments)]
+async fn guarded(api: &Router, headers: &HeaderMap, extensions: Option<&axum::http::Extensions>, held: Option<&Held<'_>>, reads: &crate::mcp_flow::Reads, web: &str, name: &str, args: &Value) -> Value {
     let c = Call { api, headers, extensions, held, reads, tool: name };
     // An argument the tool doesn't take is refused, not dropped, and a value of the wrong type says
     // so, rather than "is required" (roll_auth::mcp, as roll's own /v1/mcp does).
@@ -2298,6 +2301,10 @@ async fn guarded(api: &Router, headers: &HeaderMap, extensions: Option<&axum::ht
             Ok(o) | Err(o) => o,
         },
     };
+    let mut outcome = outcome;
+    if outcome.ok {
+        web_links(web, name, &mut outcome.data);
+    }
     // At most what a client takes in one answer (roll_auth::lockdown::cut, as roll's /v1/mcp does:
     // Claude Code moves a longer one to a file); the structured content stays whole.
     // Compact JSON: indentation costs a model tokens and reads no better to it.
@@ -2308,6 +2315,42 @@ async fn guarded(api: &Router, headers: &HeaderMap, extensions: Option<&axum::ht
         "structuredContent": structured,
         "isError": !outcome.ok,
     })
+}
+
+/// The dashboard's page of what a tool made or read (`web_url`): a change, a work item, a repo. A
+/// model links what it reports, and with no address it guesses one.
+fn web_links(web: &str, tool: &str, data: &mut Value) {
+    let web = web.trim_end_matches('/');
+    let set = |v: &mut Value, path: &str| {
+        if let Some(o) = v.as_object_mut() {
+            o.insert("web_url".into(), json!(format!("{web}/{path}")));
+        }
+    };
+    let numbered = |v: &Value| v["repo"].as_str().filter(|r| r.contains('/')).zip(v["number"].as_u64()).map(|(r, n)| (r.to_string(), n));
+    match tool {
+        "create_change" | "revise_change" => {
+            if let Some((r, n)) = numbered(data) {
+                set(data, &format!("{r}/changes/{n}"));
+            }
+        }
+        "get_change" => {
+            if let Some((r, n)) = numbered(&data["change"]) {
+                set(&mut data["change"], &format!("{r}/changes/{n}"));
+            }
+        }
+        "create_work" | "get_work" => {
+            let item = if data.get("work").is_some_and(Value::is_object) { &mut data["work"] } else { data };
+            if let Some((r, n)) = numbered(item) {
+                set(item, &format!("{r}/work/{n}"));
+            }
+        }
+        "create_repo" | "get_repo" => {
+            if let Some(full) = data["full_name"].as_str().filter(|f| f.contains('/')).map(str::to_string) {
+                set(data, &full);
+            }
+        }
+        _ => {}
+    }
 }
 
 /// A list answer's objects with only `keys`, each a line of a list (get_change and get_work read

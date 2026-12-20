@@ -1878,9 +1878,22 @@ impl Access {
             let name = mail_name(&a.grant_name);
             let because = a.asked_because.as_ref().map(|b| format!(" It asked because {}.", b.kind.words())).unwrap_or_default();
             let url = format!("{}/dashboard/access/approvals?id={}", me.web_url(), a.id);
+            // A bot's turn's grant ("bot @rollie · btn_…"): its person asked the bot, which asks on a
+            // card in their chat with it. Not a token of theirs to revoke.
+            let (m, g) = (me.clone(), a.grant_id.clone());
+            let turn = tokio::task::spawn_blocking(move || m.store.get(&g).is_ok_and(|g| turns::is_turn(&g.created_by))).await.unwrap_or(false);
+            let bot = turn.then(|| mail_name(a.grant_name.strip_prefix("bot @").and_then(|r| r.split_whitespace().next()).unwrap_or("bot")));
             for to in deciders(&gates, user.as_deref(), &admins) {
                 let own = user.as_deref() == Some(to.as_str());
-                let (subject, text) = if own {
+                let (subject, text) = if let (true, Some(bot)) = (own, &bot) {
+                    (
+                        format!("@{bot} waits on your yes"),
+                        format!(
+                            "@{bot} asks to {} in {}.{because} Its card is in your chat with @{bot}; you can also see what it asks and approve or deny it at {url}. It waits until it expires.\n",
+                            a.action, a.product,
+                        ),
+                    )
+                } else if own {
                     (
                         format!("Your roll token \"{name}\" waits on your approval"),
                         format!(

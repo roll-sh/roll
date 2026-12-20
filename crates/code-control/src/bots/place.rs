@@ -265,6 +265,9 @@ pub(crate) async fn create_repo(code: &Arc<Code>, caller: &Caller, headers: &axu
                 }
                 Ok(())
             })?;
+            if keeps {
+                super::platform::repo_made(code, turn, &repo.full_name());
+            }
             if let Ok(Some(t)) = super::turn::turn_by_id(code.db.sql(), turn) {
                 code.push_bot_session(&t.session);
             }

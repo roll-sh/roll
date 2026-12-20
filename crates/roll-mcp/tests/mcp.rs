@@ -996,6 +996,16 @@ async fn a_2026_client_is_served_without_initialize() {
     retry["inputResponses"] = json!({ "approval": { "action": "accept" } });
     let (_, _, out) = send(&asker, 9, "tools/call", retry, std_headers("tools/call", Some("postgres_delete_project"))).await;
     assert_eq!((out["result"]["resultType"].as_str(), out["result"]["isError"].as_bool()), (Some("complete"), Some(false)), "{out}");
+    // A bot's turn is no one at a screen whatever its CLI declares: approval_pending to wait on (its
+    // person answers the card in the bot's chat), never a page to open (Claude Code took one and
+    // sent the call again ten times).
+    let rules = serde_json::from_value(json!([{ "product": "postgres", "resources": "*", "actions": { "delete": "ask" } }])).unwrap();
+    let new = roll_access::store::NewGrant { name: "bot @rev · btn_1".into(), rules, ..Default::default() };
+    let turn = d.access.mint_turn(new, code_sql::now_ms() + 600_000, None, "bot_rev", None, None).await.unwrap().1;
+    let gone = json!({ "name": "postgres_delete_project", "arguments": { "project": "pd" } });
+    let (_, _, out) = send(&turn, 10, "tools/call", gone, std_headers("tools/call", Some("postgres_delete_project"))).await;
+    assert_ne!(out["result"]["resultType"], "input_required", "{out}");
+    assert_eq!(out["result"]["structuredContent"]["status"], "approval_pending", "{out}");
 }
 
 /// A 2026-07-28 request to `/v1/mcp` declaring `caps`, with its headers (and `extra` ones).
