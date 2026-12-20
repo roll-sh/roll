@@ -904,7 +904,7 @@ impl Code {
         if !t.attended {
             return Err(Error::Coded(403, "beyond_your_rights", format!("@{} takes a goal only while @{person} waits on it: ask them first.", me.bot.handle)));
         }
-        if !self.person_caller(&t.principal)?.is_some_and(|p| Code::writes(&p, r)) {
+        if !self.person_caller(&t.principal)?.is_some_and(|p| Code::team_writes(&p, r)) {
             return Err(Error::Coded(403, "cannot_summon", format!("@{person} can't hand out work in {}, so @{} can't take #{} for them.", r.full_name(), me.bot.handle, w.number)));
         }
         if let Some(other) = w.delegate_id.as_deref().filter(|d| *d != me.bot.id) {
