@@ -6044,24 +6044,19 @@ pub fn stamp_tids(keys: &[Vec<u8>], tids: &[Tid], ctx: &ExecCtx) -> Result<()> {
 /// A heap rewritten by VACUUM FULL or CLUSTER: live rows copied in order (physical order,
 /// or the clustering index's when `order` gives the keys), pages filled to the fillfactor.
 /// The indexes are rebuilt afterwards.
-pub fn rewritten(t: &Table, order: Option<&[Vec<u8>]>, ctx: &ExecCtx) -> Result<()> {
+pub fn rewritten(t: &Table, order: Option<&[Vec<u8>]>, ctx: &ExecCtx) -> Result<usize> {
     let indexes = crate::sql::binder::bound_indexes(&Arc::new(t.clone()), ctx)?;
     if !ensure(t, &indexes, ctx)? {
         // Too big to model: the live rows packed afresh (`rewritten_estimated`).
-        let mut est = rewritten_estimated(t, order, ctx)?;
-        est.limit = max_limit();
-        estlocks::loaded(&ctx.sess.db, t.oid, &mut est);
-        let mut rf = ctx.sess.db.relfiles.of(t.oid).write();
-        rf.estimated.insert(t.oid, est);
-        ctx.sess.db.relfiles.pages.lock().forget(t.oid);
-        full_next(&ctx.sess.db, &mut rf, t.oid);
-        return Ok(());
+        let (est, stamped) = rewritten_estimated(t, order, ctx)?;
+        install_rewritten_estimate(t, est, ctx);
+        return Ok(stamped);
     }
     let db = &ctx.sess.db;
     let xids = db.xids();
     let mut rf = db.relfiles.of(t.oid).write();
     let Some(heap) = rf.heaps.get_mut(&t.oid) else {
-        return Ok(());
+        return Ok(0);
     };
     let v = Vis::new(xids).with_multis(&ctx.sess.db.multis);
     let mut live = heap.live_rows(&v);
@@ -6096,6 +6091,7 @@ pub fn rewritten(t: &Table, order: Option<&[Vec<u8>]>, ctx: &ExecCtx) -> Result<
     rebuild_toast(&mut rf, t, exts);
     drop(rf);
     // The rows' stored TIDs follow them to their new places.
+    let mut stamped = 0;
     for (k, tid) in keys.into_iter().zip(tids) {
         let cur = ctx.txn.borrow().get_raw(&k)?;
         if let Some(bytes) = cur
@@ -6103,9 +6099,88 @@ pub fn rewritten(t: &Table, order: Option<&[Vec<u8>]>, ctx: &ExecCtx) -> Result<
         {
             let b = super::scan::with_tid(&bytes, tid)?;
             ctx.txn.borrow_mut().put(k, b)?;
+            stamped += 1;
         }
     }
-    Ok(())
+    Ok(stamped)
+}
+
+/// `rewritten`'s estimate of a table too big to model put in place.
+fn install_rewritten_estimate(t: &Table, mut est: EstHeap, ctx: &ExecCtx) {
+    est.limit = max_limit();
+    estlocks::loaded(&ctx.sess.db, t.oid, &mut est);
+    let mut rf = ctx.sess.db.relfiles.of(t.oid).write();
+    rf.estimated.insert(t.oid, est);
+    ctx.sess.db.relfiles.pages.lock().forget(t.oid);
+    full_next(&ctx.sess.db, &mut rf, t.oid);
+}
+
+/// `rewritten` (no `order`: storage order) of a heap whose rows aren't stored yet, `rows` in
+/// storage order, just placed by `loaded` (CLUSTER's copy, each row then stored once): the
+/// TIDs `rewritten` would stamp the stored rows with, the model or estimate laid out as it
+/// lays it out. None where that reads the stored rows another way (an estimate not in storage
+/// order, a heap not modelled): the caller stores them and calls `rewritten`.
+pub fn rewritten_given(t: &Table, rows: &[(Vec<u8>, Vec<Value>)], ctx: &ExecCtx) -> Result<Option<Vec<Tid>>> {
+    debug_assert!(rows.is_sorted_by(|a, b| a.0 < b.0), "rows in storage order");
+    let indexes = crate::sql::binder::bound_indexes(&Arc::new(t.clone()), ctx)?;
+    if !ensure(t, &indexes, ctx)? {
+        // (`rewritten_estimated` of an estimate in storage order: every row placed, in turn.)
+        let db = &ctx.sess.db;
+        let was = db.relfiles.of(t.oid).read().estimated.get(&t.oid).map(|e| e.order);
+        if was != Some(EstOrder::InOrder) {
+            return Ok(None);
+        }
+        let ff = heap_fillfactor(t);
+        let mut est = EstHeap { order: EstOrder::InOrder, ..EstHeap::default() };
+        let mut tids = Vec::with_capacity(rows.len());
+        for (k, r) in rows {
+            let len = layout(t, r, ctx, &HashSet::new()).0;
+            est.writes += 1;
+            match est.add_in(len, ff, None, Put::Row(Some(k))) {
+                Some(tid) => tids.push(tid),
+                None => return Err(crate::error::internal("a rewritten heap places every row")),
+            }
+        }
+        install_rewritten_estimate(t, est, ctx);
+        return Ok(Some(tids));
+    }
+    let db = &ctx.sess.db;
+    let xids = db.xids();
+    let mut rf = db.relfiles.of(t.oid).write();
+    let Some(heap) = rf.heaps.get_mut(&t.oid) else {
+        return Ok(None);
+    };
+    let v = Vis::new(xids).with_multis(&ctx.sess.db.multis);
+    let live = heap.live_rows(&v);
+    let old_toast = rf.toast.remove(&t.oid).unwrap_or_default();
+    let exts: Vec<(Vec<u8>, Vec<NewExt>)> = live
+        .iter()
+        .map(|(k, _)| {
+            let e = old_toast.rows.get(k).map_or_else(Vec::new, |v| {
+                v.iter()
+                    .map(|x| NewExt {
+                        col: x.col,
+                        bytes: x.bytes,
+                        sig: x.sig,
+                    })
+                    .collect()
+            });
+            (k.clone(), e)
+        })
+        .collect();
+    let keys: Vec<Vec<u8>> = live.iter().map(|(k, _)| k.clone()).collect();
+    let (h, placed) = heapsim::rewritten(heap_fillfactor(t), live);
+    forget(&mut rf, t);
+    rf.heaps.insert(t.oid, h);
+    rebuild_toast(&mut rf, t, exts);
+    drop(rf);
+    // (Each row's place; one the model doesn't hold keeps `loaded`'s: the caller's.)
+    let at: HashMap<Vec<u8>, Tid> = keys.into_iter().zip(placed).collect();
+    let loaded_at = |k: &[u8]| at.get(k).copied();
+    if rows.iter().any(|(k, _)| loaded_at(k).is_none()) {
+        return Err(crate::error::internal("a rewritten heap's row the model doesn't hold"));
+    }
+    Ok(Some(rows.iter().map(|(k, _)| at[k]).collect()))
 }
 
 /// `rewritten` of a table too big to model: its live rows packed afresh in the order they
@@ -6114,7 +6189,7 @@ pub fn rewritten(t: &Table, order: Option<&[Vec<u8>]>, ctx: &ExecCtx) -> Result<
 /// estimate places every row (as stored, `EstOrder::InOrder`, or `Placed`: the rows out of
 /// storage order taken apart and merged in by their places). Else the rows keep the TIDs
 /// they had, not their places now.
-fn rewritten_estimated(t: &Table, order: Option<&[Vec<u8>]>, ctx: &ExecCtx) -> Result<EstHeap> {
+fn rewritten_estimated(t: &Table, order: Option<&[Vec<u8>]>, ctx: &ExecCtx) -> Result<(EstHeap, usize)> {
     use super::heaporder::{displaced, is_set};
     let db = &ctx.sess.db;
     let ff = heap_fillfactor(t);
@@ -6156,6 +6231,7 @@ fn rewritten_estimated(t: &Table, order: Option<&[Vec<u8>]>, ctx: &ExecCtx) -> R
         est.writes += 1;
         Ok(est.add_in(len, ff, None, Put::Row(Some(k))))
     };
+    let stamped = std::cell::Cell::new(0usize);
     let stamp = |k: &[u8], tid: Tid| -> Result<()> {
         let cur = ctx.txn.borrow().get_raw(k)?;
         if let Some(bytes) = cur
@@ -6163,6 +6239,7 @@ fn rewritten_estimated(t: &Table, order: Option<&[Vec<u8>]>, ctx: &ExecCtx) -> R
         {
             let b = super::scan::with_tid(&bytes, tid)?;
             ctx.txn.borrow_mut().put(k.to_vec(), b)?;
+            stamped.set(stamped.get() + 1);
         }
         Ok(())
     };
@@ -6173,7 +6250,7 @@ fn rewritten_estimated(t: &Table, order: Option<&[Vec<u8>]>, ctx: &ExecCtx) -> R
                 stamp(k, tid)?;
             }
         }
-        return Ok(est);
+        return Ok((est, stamped.get()));
     }
     // The rows out of storage order (outside the longest run of rising places), by place:
     // each copied before the first row of the run placed after it.
@@ -6236,7 +6313,7 @@ fn rewritten_estimated(t: &Table, order: Option<&[Vec<u8>]>, ctx: &ExecCtx) -> R
                 k.push(0);
                 from = k;
             }
-            None => return Ok(est),
+            None => return Ok((est, stamped.get())),
         }
     }
 }
