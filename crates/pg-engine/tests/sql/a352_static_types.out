@@ -98,6 +98,23 @@ a352st_p2 | {integer} | {integer,text,integer,a352st_d}
 a352st_p3 | {} | {a352st_d[],integer}
 -- SELECT 3
 
+> EXECUTE a352st_p1(1)
+x:int4 | dd:int4
+1 | 1
+-- SELECT 1
+
+> EXECUTE a352st_p1(2)
+x:int4 | dd:int4
+2 | 2
+-- SELECT 1
+
+> SELECT name, parameter_types, result_types FROM pg_prepared_statements WHERE name LIKE 'a352st%' ORDER BY name
+name:text | parameter_types:2211 | result_types:2211
+a352st_p1 | {integer} | {integer,a352st_d}
+a352st_p2 | {integer} | {integer,text,integer,a352st_d}
+a352st_p3 | {} | {a352st_d[],integer}
+-- SELECT 3
+
 > DEALLOCATE a352st_p1
 -- DEALLOCATE
 
