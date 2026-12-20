@@ -8,7 +8,6 @@ use crate::catalog::{
     Relation, Sequence, Table, ViewDef, quote_ident,
 };
 use crate::error::{Error, Result, code};
-use crate::exec::dml::with_failing_row;
 use crate::exec::scan::{data_key, index_entry_key, index_value_prefix};
 use crate::exec::{Row, collect};
 use crate::sql::binder::ast::{self, inner, names, with_pos};
@@ -2922,17 +2921,20 @@ impl Ddl<'_, '_> {
         for r in self.scan_rows(t) {
             self.ctx.check()?;
             let (_, row) = r?;
-            if eval(e, &row, self.ctx)? == Value::Bool(false) {
-                return Err(Error::new(
-                    code::CHECK_VIOLATION,
-                    format!(
-                        "check constraint \"{name}\" of relation \"{}\" is violated by some row",
-                        t.name
-                    ),
-                )
-                .table(self.cat.schema_name(t.schema), &t.name)
-                .constraint(name));
-            }
+            self.check_existing_row(t, &row, name, e)?;
+        }
+        Ok(())
+    }
+
+    /// ATRewriteTable reports the constraint name without the failing row.
+    fn check_existing_row(&self, t: &Table, row: &[Value], name: &str, e: &Expr) -> Result<()> {
+        if eval(e, row, self.ctx)? == Value::Bool(false) {
+            return Err(Error::new(
+                code::CHECK_VIOLATION,
+                format!("check constraint \"{name}\" of relation \"{}\" is violated by some row", t.name),
+            )
+            .table(self.cat.schema_name(t.schema), &t.name)
+            .constraint(name));
         }
         Ok(())
     }
@@ -7012,7 +7014,7 @@ impl Ddl<'_, '_> {
     /// Check the constraints bound over the new types after the rewrite.
     fn check_rewritten_rows(&self, t: &Table) -> Result<()> {
         let nt = Arc::new(t.clone());
-        let rules = crate::sql::binder::table_rules(&nt, self.ctx)
+        let mut rules = crate::sql::binder::table_rules(&nt, self.ctx)
             .map_err(|e| e.without_position())?;
         // rewrite_rows checked each valid NOT NULL already. Keep the scan when
         // there is anything else to recheck, including an unvalidated NOT NULL.
@@ -7022,25 +7024,16 @@ impl Ddl<'_, '_> {
         {
             return Ok(());
         }
+        // Keep domain, RLS and NOT NULL errors as they are. Table CHECKs
+        // run last, with the same diagnostics as VALIDATE CONSTRAINT.
+        let checks = std::mem::take(&mut rules.checks);
         for (_, row) in self.table_rows(t)? {
-            crate::exec::dml::check_row(&rules, &row, self.ctx).map_err(|e| {
-                if e.code == code::CHECK_VIOLATION {
-                    with_failing_row(
-                        Error::new(
-                            code::CHECK_VIOLATION,
-                            format!(
-                                "check constraint of relation \"{}\" is violated by some row",
-                                t.name
-                            ),
-                        ),
-                        t,
-                        &row,
-                        self.ctx,
-                    )
-                } else {
-                    e
+            crate::exec::dml::check_row(&rules, &row, self.ctx)?;
+            if t.foreign.is_none() {
+                for (name, expr) in &checks {
+                    self.check_existing_row(t, &row, name, expr)?;
                 }
-            })?;
+            }
         }
         Ok(())
     }

@@ -249,8 +249,14 @@ fn rewrite_entries_and_constraints() {
             assert_eq!(rows(&mut s, "SELECT count(*) FROM rw WHERE n = id AND a = id + 1"), ["[Int8(1200)]"]);
             let e = s.query("ALTER TABLE rw ALTER COLUMN a TYPE int USING -a").unwrap_err();
             assert_eq!(e.code, "23514");
+            assert_eq!(e.message, r#"check constraint "rw_a_check" of relation "rw" is violated by some row"#);
+            assert_eq!(e.detail, None);
+            assert_eq!(e.objects.as_ref().unwrap().constraint.as_deref(), Some("rw_a_check"));
+            assert_eq!(pg_engine::error_location::location(&e), ("tablecmds.c", "6502".into(), "ATRewriteTable"));
             let e = s.query("ALTER TABLE rw ALTER COLUMN id TYPE bigint USING id % 10, ALTER COLUMN a TYPE int").unwrap_err();
             assert_eq!(e.code, "23505");
+            assert_eq!(e.detail.as_deref(), Some("Key (id)=(1) is duplicated."));
+            assert_eq!(pg_engine::error_location::location(&e).2, "comparetup_index_btree_tiebreak");
             run(&mut s, "SET enable_seqscan = off;\nSET enable_bitmapscan = off");
             let q = "SELECT n, a FROM rw WHERE b IS NOT NULL AND lower(b) = 'x100'";
             assert!(rows(&mut s, &format!("EXPLAIN (COSTS OFF) {q}")).join("").contains("rw_lower"));
