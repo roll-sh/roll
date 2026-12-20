@@ -46429,6 +46429,31 @@ systemd-run): the unit is asked for only when the marked measurement has ended, 
 is done, and no mark is seen while the launcher waits; three mutants (no wait, the unit not
 told, the mark written) fail it.
 
+**Open when agent 363 stopped (2026-12-20), none started:**
+- `wire::protocol_cases`, case `ssl_extra`, in the full suite's checked build: "pg: N R0 S:... / roll: N
+  quiet" on 53b1ce047 (2026-12-20 13:38Z); flakes.tsv has the test twice before (11-22, its case not looked
+  up; 12-19, which was `cancel_32`, fixed in cand/a363-31). Not investigated. By reading only: the case
+  (`protocol::byte_replies`) sends an SSLRequest with four bytes more, takes the 'N', then sends the startup
+  packet and reads its replies with `Conn::startup()`, whose reads wait QUIET (400 ms) unless the recording
+  says a message comes (`expecting` / `window`: `said` is None here, so QUIET); a loaded machine's checked build
+  answers a startup later than that (agent 350 measured up to 195 ms at load 42, and gave `Conn::keyed` the
+  ANSWER window for the same reason). The same change for `byte_replies`' startup is the likely fix; to prove,
+  the case under load on a checked build.
+- PL/pgSQL returned rows (cand/a363-43's Left): `RETURN (SELECT ROW(i, 2))` and `RETURN NEXT (SELECT ROW(..))`
+  with a base-typed value where the result's field is of a domain are taken when the value meets the domain
+  (18.6 refuses on type: a sub-select's row has no known field domains in the interpreter; a binder answer for
+  a sub-select's output row would give them); RETURN NEXT in a function returning SETOF record called with a
+  column definition list is compared with nothing (18.6: with the list's types; the interpreter is not given
+  the list).
+- Tools: gates of tools-and-HANDOFF-only candidates still compile pg-engine for about a minute (58-64 s builds
+  on a363-29, -33, -35, -36) though the same change leaves it fresh in an agent's target; a wrapper that calls
+  `train-wait.sh --measure` itself before `lane.sh` is admitted before it queues for its lane (call lane.sh
+  directly); agents' harnesses ask systemd for a train where `train-wait.sh` could answer for them.
+- Engine, smaller: 352's indentation nit in exec/scan.rs (`range_rest: None, part_writes: PART_WRITES,` four
+  columns too deep in open_scan_as, dense_bitmap_scan, keyed_scan); parallel_scan's two lookups tests still at
+  full size (branch work-a363-lookups has a split); a Hash over a dummy Result prints `Output: a, true` for
+  18.6's `a, (true)`.
+
 **regress as pg_regress runs it** (cand/a363-17, an opt-in, not the gate's). `PGREGRESS_GROUPS=1`
 runs each `test:` line's files side by side on both servers. One run beside the schedule's
 order, same build: 265 s against 466 s, and 1,283 units newly differing in 38 files
