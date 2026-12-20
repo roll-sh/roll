@@ -3786,7 +3786,9 @@ impl Ddl<'_, '_> {
         let writes = (ix.method == "btree").then(|| crate::exec::sizing::heap_writes(t.oid, &ctx.sess.db)).flatten();
         let parallel = match ((measures && ix.method == "btree") || (writes.is_some() && ix.id != 0)) && !quad {
             true => match super::parbuild::index_workers(self, t, blocks.unwrap_or(0)) {
-                0 => None,
+                // A modelled row-id heap of at least 1 MiB can amortize a linked
+                // run even below the worker threshold. Keep small builds buffered.
+                0 if measures || !t.has_rowid() || blocks.unwrap_or(0) < 128 => None,
                 w => self.build_index_parallel(t, ix, &bix, w, &progress, !measures, given)?,
             },
             false => None,

@@ -13903,6 +13903,19 @@ the merge 0.08, the duplicate check 0.08.
 tuple (0.07 G); `Runs::write_fresh`'s index entries (a load's sink: COPY into an indexed table, 1M
 entries an index) could take the same append: its entries come as (key, [table, tail]) too.
 
+## Modelled integer and date index builds (agent 367, cand/a367, 2026-12-20)
+
+Bulk 100k was below the parallel threshold. On modelled row-id heaps from 128 pages,
+eligible serial builds now use the same linked sorted run with no workers, including the
+serial scan's own writes and its row count on a duplicate. Savepoints keep the old path.
+Both builds reuse the stored integer/date encodings with each prefix's tuple size for
+the model. NULLs and missing columns still use decoded values. The heap supplies TIDs as
+before (stored TIDs can be stale and keymap was under 0.14 G across both loads).
+BENCH has both orders. Lane A was busy, so the -49.6% / -64.5% bulk index and -14.5%
+TPC-H load instruction readings are diagnostic. Full model images match the savepoint path.
+Bulk peak RSS fell. TPC-H peak RSS moved both ways and still needs work.
+The model's second sort, TPC-H COPY (date parsing), generated INSERTs and pgbench init remain.
+
 ## Bulk writes, round 33: index builds' integer keys from the stored rows, the write pass by the entries' sort words; the unowned rows behind, ranked (agent 362)
 
 `cand/a362-2`: one code commit on origin's `994a7bb2b5` and this section, measured on `02ea0b529c`
