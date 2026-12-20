@@ -35079,6 +35079,22 @@ the later arms; the counts are the server cgroup's user instructions, and the n1
 | Lane B foreign cores | 3.74 / 3.67, instruction comparison only |
 | Mean G user instructions | 11.390 to 8.243 (−27.63%), 7.39% below the earlier 8.9 G PostgreSQL 18.6 reference |
 
+## ALTER reuses converted rows and encoded keys (cand/a364-3, 2026-12-20)
+
+| Plain dist, format 4 | Pair | G user instructions B/N/N/B | Peak anon + shmem MiB B/N/N/B | VmHWM MiB B/N/N/B |
+|---|---:|---|---|---|
+| `ALTER COLUMN c TYPE numeric` | 1 | 23.7187 / 17.2958 / 17.2981 / 23.7187 | 856.7 / 492.6 / 492.5 / 855.6 | 900.6 / 523.2 / 522.5 / 900.3 |
+| `ALTER COLUMN c TYPE numeric` | 2 | 23.7187 / 17.2982 / 17.2981 / 23.7186 | 858.0 / 491.3 / 491.9 / 858.3 | 898.9 / 523.1 / 523.3 / 900.0 |
+| `ADD COLUMN d int DEFAULT (random() * 100)::int` | 1 | 17.1375 / 14.3935 / 14.3934 / 17.1374 | 906.9 / 602.7 / 601.1 / 914.0 | 947.3 / 633.8 / 634.4 / 946.2 |
+| `ADD COLUMN d int DEFAULT (random() * 100)::int` | 2 | 17.1376 / 14.3935 / 14.3937 / 17.1374 | 907.9 / 603.7 / 601.4 / 907.6 | 946.6 / 633.6 / 631.8 / 946.7 |
+
+| Conditions | Reading |
+|---|---|
+| Builds | `tools/dist.sh`, previous measured base `12f9ad37ab`, new `a7ee5cddd4` (same delta as `b63d87b9aa`) |
+| Method | maint3, fresh copy per arm and cell, 900k live rows after DELETE, two indexes, server cgroup through 3 quiet seconds, 200 ms memory sampling |
+| Lane B foreign cores | 1.35 / 1.26, instruction comparison only |
+| Earlier PostgreSQL 18.6 references | ALTER TYPE 11.6 G, ADD volatile 8.3 G (`maint.sh`, CTAS setup) |
+
 ## Static result types: the TPC-H 22 (2026-12-20, agent 352)
 
 b50 = origin `b87a427ab4`, n50 = `7a466b5102` (cand/a352-50 on it). TPC-H SF1 on lane C (362's `tpch.sh`, copied to
