@@ -60,6 +60,11 @@ v:int4
 ERROR 23514: value for domain a352pd_d violates check constraint "a352pd_d_check"
 OBJECTS: schema=public datatype=a352pd_d constraint=a352pd_d_check
 
+> EXECUTE a352pd_1(2)
+v:int4
+2
+-- SELECT 1
+
 > EXECUTE a352pd_2(1, 2, 'a')
 -- INSERT 0 1
 
@@ -88,6 +93,11 @@ a:user | b:int4
 ERROR 23514: value for domain a352pd_d violates check constraint "a352pd_d_check" (at 18)
 OBJECTS: schema=public datatype=a352pd_d constraint=a352pd_d_check
 
+> EXECUTE a352pd_5('{3,4}')
+a:user | b:int4
+{3,4} | 3
+-- SELECT 1
+
 > EXECUTE a352pd_6(3, 4)
 a:int4 | b:text
 7 | 3
@@ -107,6 +117,11 @@ OBJECTS: schema=public datatype=a352pd_d constraint=a352pd_d_check
 > EXECUTE a352pd_8('q')
 a:text | b:text
 qx | q
+-- SELECT 1
+
+> EXECUTE a352pd_8('r')
+a:text | b:text
+rx | r
 -- SELECT 1
 
 > EXECUTE a352pd_9(0)
