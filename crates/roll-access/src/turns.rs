@@ -50,9 +50,8 @@ pub fn named(a: &store::Approval) -> Named {
         return Named { environment, ..Default::default() };
     }
     let project = a.resource.as_deref().and_then(|r| r.strip_prefix(crate::evaluate::NEW_IN)).map(str::to_string);
-    let name = Some(&a.args)
-        .filter(|_| !row.redacts_body.contains(&"name") && !crate::redact::secret_name("name", row.product))
-        .and_then(|b| b.get("name")?.as_str())
+    let hidden = row.redacts_body.contains(&"name") || crate::redact::secret_name("name", row.product);
+    let name = a.args.get("name").and_then(serde_json::Value::as_str).filter(|_| !hidden)
         .map(str::trim)
         .filter(|n| !n.is_empty() && !n.starts_with("[redacted") && crate::find_secrets(n).is_empty())
         .map(|n| n.chars().take(MAX_NAME).collect());
@@ -346,7 +345,7 @@ mod tests {
         assert_eq!(n, Named { creates: true, name: Some("cache".into()), project: Some("prj_shop".into()), environment: Some("production".into()) });
         assert!(!serde_json::to_string(&n).unwrap().contains("hunter2"));
         // A name that is one of roll's secrets is no name.
-        let leaked = store::Approval { args: serde_json::json!({ "name": format!("rlt_{}", "a".repeat(40)) }), ..a.clone() };
+        let leaked = store::Approval { args: serde_json::json!({ "name": format!("db {}", crate::new_secret("rlt_")) }), ..a.clone() };
         assert_eq!(named(&leaked).name, None);
         // A change to something that exists names no new thing.
         let write = store::Approval { method: "POST".into(), route: "/v1/redis/databases/{id}/command".into(), path: "/v1/redis/databases/rds_1/command".into(), resource: Some("rds_1".into()), args: serde_json::json!({ "name": "x", "command": "SET a b" }), ..a };
