@@ -1,0 +1,258 @@
+> CREATE DOMAIN a352dr_d AS int CHECK (VALUE > 0)
+-- CREATE DOMAIN
+
+> CREATE DOMAIN a352dr_d0 AS int
+-- CREATE DOMAIN
+
+> CREATE DOMAIN a352dr_t AS text
+-- CREATE DOMAIN
+
+> CREATE DOMAIN a352dr_dd AS a352dr_d
+-- CREATE DOMAIN
+
+> CREATE TABLE a352dr (x int, dd a352dr_d, d0 a352dr_d0, tt a352dr_t, d2 a352dr_dd, da a352dr_d[])
+-- CREATE TABLE
+
+> INSERT INTO a352dr SELECT g, g, g, g::text, g, ARRAY[g] FROM generate_series(1, 3000) g
+-- INSERT 0 3000
+
+> CREATE INDEX a352dr_dd_i ON a352dr (dd)
+-- CREATE INDEX
+
+> CREATE INDEX a352dr_tt_i ON a352dr (tt)
+-- CREATE INDEX
+
+> ANALYZE a352dr
+-- ANALYZE
+
+> CREATE VIEW a352dr_v AS SELECT dd + 1 AS a, abs(dd) AS b, dd::text AS c, tt || 'x' AS e, length(tt) AS f FROM a352dr WHERE dd = 1 AND d0 < 2 AND tt = 'a' AND dd IN (1, 2) AND d0 IS NULL AND d2 > 3 AND x = dd ORDER BY dd
+-- CREATE VIEW
+
+> SELECT pg_get_viewdef('a352dr_v'::regclass)
+pg_get_viewdef:text
+ SELECT ((dd)::integer + 1) AS a,
+    abs((dd)::integer) AS b,
+    (dd)::text AS c,
+    ((tt)::text || 'x'::text) AS e,
+    length((tt)::text) AS f
+   FROM a352dr
+  WHERE (((dd)::integer = 1) AND ((d0)::integer < 2) AND ((tt)::text = 'a'::text) AND ((dd)::integer = ANY (ARRAY[1, 2])) AND (d0 IS NULL) AND ((d2)::integer > 3) AND (x = (dd)::integer))
+  ORDER BY dd;
+-- SELECT 1
+
+> EXPLAIN (VERBOSE, COSTS OFF) SELECT dd + 1, abs(dd), tt || 'x', length(tt), dd::text FROM a352dr WHERE d0 < 2 AND dd IN (1, 2) AND d0 IS NULL AND d2 > 3 AND x = dd ORDER BY dd
+QUERY PLAN:text
+Sort
+  Output: (((dd)::integer + 1)), (abs((dd)::integer)), (((tt)::text || 'x'::text)), (length((tt)::text)), ((dd)::text)
+  Sort Key: ((a352dr.dd)::text)
+  ->  Index Scan using a352dr_dd_i on public.a352dr
+        Output: ((dd)::integer + 1), abs((dd)::integer), ((tt)::text || 'x'::text), length((tt)::text), (dd)::text
+        Index Cond: ((a352dr.dd)::integer = ANY ('{1,2}'::integer[]))
+        Filter: ((a352dr.d0 IS NULL) AND ((a352dr.d0)::integer < 2) AND ((a352dr.d2)::integer > 3) AND (a352dr.x = (a352dr.dd)::integer))
+-- EXPLAIN
+
+> EXPLAIN (VERBOSE, COSTS OFF) SELECT x FROM a352dr WHERE tt = 'a'
+QUERY PLAN:text
+Index Scan using a352dr_tt_i on public.a352dr
+  Output: x
+  Index Cond: ((a352dr.tt)::text = 'a'::text)
+-- EXPLAIN
+
+> EXPLAIN (VERBOSE, COSTS OFF) SELECT dd, count(*) FROM a352dr GROUP BY dd HAVING max(dd) > 2990
+QUERY PLAN:text
+HashAggregate
+  Output: dd, count(*)
+  Group Key: a352dr.dd
+  Filter: (max((a352dr.dd)::integer) > 2990)
+  ->  Seq Scan on public.a352dr
+        Output: x, dd, d0, tt, d2, da
+-- EXPLAIN
+
+> EXPLAIN (VERBOSE, COSTS OFF) SELECT x FROM a352dr WHERE dd = 7
+QUERY PLAN:text
+Index Scan using a352dr_dd_i on public.a352dr
+  Output: x
+  Index Cond: ((a352dr.dd)::integer = 7)
+-- EXPLAIN
+
+> EXPLAIN (VERBOSE, COSTS OFF) SELECT x FROM a352dr WHERE dd BETWEEN 7 AND 9
+QUERY PLAN:text
+Index Scan using a352dr_dd_i on public.a352dr
+  Output: x
+  Index Cond: (((a352dr.dd)::integer >= 7) AND ((a352dr.dd)::integer <= 9))
+-- EXPLAIN
+
+> EXPLAIN (VERBOSE, COSTS OFF) SELECT x FROM a352dr WHERE dd = ANY ('{7,8}')
+QUERY PLAN:text
+Index Scan using a352dr_dd_i on public.a352dr
+  Output: x
+  Index Cond: ((a352dr.dd)::integer = ANY ('{7,8}'::integer[]))
+-- EXPLAIN
+
+> EXPLAIN (VERBOSE, COSTS OFF) SELECT a.x FROM a352dr a JOIN a352dr b ON a.dd = b.dd WHERE b.x = 3
+QUERY PLAN:text
+Nested Loop
+  Output: a.x
+  ->  Seq Scan on public.a352dr b
+        Output: b.x, b.dd, b.d0, b.tt, b.d2, b.da
+        Filter: (b.x = 3)
+  ->  Index Scan using a352dr_dd_i on public.a352dr a
+        Output: a.x, a.dd, a.d0, a.tt, a.d2, a.da
+        Index Cond: ((a.dd)::integer = (b.dd)::integer)
+-- EXPLAIN
+
+> EXPLAIN (VERBOSE, COSTS OFF) SELECT a.x FROM a352dr a JOIN a352dr b ON a.dd = b.dd AND a.tt = b.tt
+QUERY PLAN:text
+Hash Join
+  Output: a.x
+  Hash Cond: (((a.dd)::integer = (b.dd)::integer) AND ((a.tt)::text = (b.tt)::text))
+  ->  Seq Scan on public.a352dr a
+        Output: a.x, a.dd, a.d0, a.tt, a.d2, a.da
+  ->  Hash
+        Output: b.dd, b.tt
+        ->  Seq Scan on public.a352dr b
+              Output: b.dd, b.tt
+-- EXPLAIN
+
+> EXPLAIN (VERBOSE, COSTS OFF) SELECT x FROM a352dr ORDER BY dd LIMIT 2
+QUERY PLAN:text
+Limit
+  Output: x, dd
+  ->  Index Scan using a352dr_dd_i on public.a352dr
+        Output: x, dd
+-- EXPLAIN
+
+> EXPLAIN (VERBOSE, COSTS OFF) SELECT coalesce(dd, 1), coalesce(dd, dd), pg_typeof(dd), array_append(da, dd), tt LIKE 'a%', CASE WHEN dd > 2 THEN tt END, dd IS DISTINCT FROM 3 FROM a352dr WHERE x = 5
+QUERY PLAN:text
+Seq Scan on public.a352dr
+  Output: COALESCE((dd)::integer, 1), COALESCE(dd, dd), pg_typeof(dd), array_append(da, dd), ((tt)::text ~~ 'a%'::text), CASE WHEN ((dd)::integer > 2) THEN (tt)::text ELSE NULL::text END, ((dd)::integer IS DISTINCT FROM 3)
+  Filter: (a352dr.x = 5)
+-- EXPLAIN
+
+> EXPLAIN (VERBOSE, COSTS OFF) SELECT s.dd FROM (SELECT dd FROM a352dr OFFSET 0) s WHERE s.dd = 1
+QUERY PLAN:text
+Subquery Scan on s
+  Output: s.dd
+  Filter: ((s.dd)::integer = 1)
+  ->  Seq Scan on public.a352dr
+        Output: a352dr.dd
+-- EXPLAIN
+
+> EXPLAIN (VERBOSE, COSTS OFF) WITH c AS MATERIALIZED (SELECT dd, tt FROM a352dr) SELECT * FROM c WHERE dd < 3 AND tt = 'x'
+QUERY PLAN:text
+CTE Scan on c
+  Output: c.dd, c.tt
+  Filter: (((c.dd)::integer < 3) AND ((c.tt)::text = 'x'::text))
+  CTE c
+    ->  Seq Scan on public.a352dr
+          Output: a352dr.dd, a352dr.tt
+-- EXPLAIN
+
+> EXPLAIN (VERBOSE, COSTS OFF) SELECT sum(dd) OVER (ORDER BY x), rank() OVER (PARTITION BY dd ORDER BY tt) FROM a352dr WHERE x < 3
+QUERY PLAN:text
+WindowAgg
+  Output: sum((dd)::integer) OVER w2, (rank() OVER w1), x, tt, dd
+  Window: w2 AS (ORDER BY a352dr.x)
+  ->  Sort
+        Output: x, tt, dd, (rank() OVER w1)
+        Sort Key: a352dr.x
+        ->  WindowAgg
+              Output: x, tt, dd, rank() OVER w1
+              Window: w1 AS (PARTITION BY a352dr.dd ORDER BY a352dr.tt ROWS UNBOUNDED PRECEDING)
+              ->  Sort
+                    Output: x, tt, dd
+                    Sort Key: a352dr.dd, a352dr.tt
+                    ->  Seq Scan on public.a352dr
+                          Output: x, tt, dd
+                          Filter: (a352dr.x < 3)
+-- EXPLAIN
+
+> SELECT x, dd + 1, coalesce(dd, 1) FROM a352dr WHERE dd = 7
+x:int4 | ?column?:int4 | coalesce:int4
+7 | 8 | 7
+-- SELECT 1
+
+> EXPLAIN (VERBOSE, COSTS OFF) SELECT dd FROM a352dr WHERE dd IN (SELECT x FROM a352dr WHERE x < 3)
+QUERY PLAN:text
+Nested Loop
+  Output: a352dr.dd
+  ->  Unique
+        Output: a352dr_1.x
+        ->  Sort
+              Output: a352dr_1.x
+              Sort Key: a352dr_1.x
+              ->  Seq Scan on public.a352dr a352dr_1
+                    Output: a352dr_1.x
+                    Filter: (a352dr_1.x < 3)
+  ->  Index Only Scan using a352dr_dd_i on public.a352dr
+        Output: a352dr.dd
+        Index Cond: (a352dr.dd = a352dr_1.x)
+-- EXPLAIN
+
+> EXPLAIN (VERBOSE, COSTS OFF) SELECT dd FROM a352dr WHERE dd IN (SELECT x FROM a352dr WHERE x < 2000)
+QUERY PLAN:text
+Hash Semi Join
+  Output: a352dr.dd
+  Hash Cond: ((a352dr.dd)::integer = a352dr_1.x)
+  ->  Seq Scan on public.a352dr
+        Output: a352dr.x, a352dr.dd, a352dr.d0, a352dr.tt, a352dr.d2, a352dr.da
+  ->  Hash
+        Output: a352dr_1.x
+        ->  Seq Scan on public.a352dr a352dr_1
+              Output: a352dr_1.x
+              Filter: (a352dr_1.x < 2000)
+-- EXPLAIN
+
+> EXPLAIN (VERBOSE, COSTS OFF) SELECT dd FROM a352dr WHERE dd = ANY (ARRAY(SELECT x FROM a352dr WHERE x < 3))
+QUERY PLAN:text
+Index Only Scan using a352dr_dd_i on public.a352dr
+  Output: a352dr.dd
+  Index Cond: (a352dr.dd = ANY ((InitPlan 1).col1))
+  InitPlan 1
+    ->  Seq Scan on public.a352dr a352dr_1
+          Output: a352dr_1.x
+          Filter: (a352dr_1.x < 3)
+-- EXPLAIN
+
+> EXPLAIN (VERBOSE, COSTS OFF) SELECT a.dd FROM a352dr a WHERE EXISTS (SELECT 1 FROM a352dr b WHERE b.x = a.dd AND b.x < 3)
+QUERY PLAN:text
+Nested Loop
+  Output: a.dd
+  ->  Unique
+        Output: b.x
+        ->  Sort
+              Output: b.x
+              Sort Key: b.x
+              ->  Seq Scan on public.a352dr b
+                    Output: b.x
+                    Filter: (b.x < 3)
+  ->  Index Only Scan using a352dr_dd_i on public.a352dr a
+        Output: a.dd
+        Index Cond: (a.dd = b.x)
+-- EXPLAIN
+
+> EXPLAIN (VERBOSE, COSTS OFF) SELECT dd FROM a352dr WHERE dd = 7
+QUERY PLAN:text
+Index Only Scan using a352dr_dd_i on public.a352dr
+  Output: dd
+  Index Cond: (a352dr.dd = 7)
+-- EXPLAIN
+
+> DROP VIEW a352dr_v
+-- DROP VIEW
+
+> DROP TABLE a352dr
+-- DROP TABLE
+
+> DROP DOMAIN a352dr_dd
+-- DROP DOMAIN
+
+> DROP DOMAIN a352dr_d
+-- DROP DOMAIN
+
+> DROP DOMAIN a352dr_d0
+-- DROP DOMAIN
+
+> DROP DOMAIN a352dr_t
+-- DROP DOMAIN
+
