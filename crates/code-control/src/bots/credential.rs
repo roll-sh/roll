@@ -221,8 +221,9 @@ pub(crate) fn decide(code: &Code, bot: &BotRow, t: &TurnRow, repo: Option<&RepoR
             _ => mode(code, bot, t, repo, "owner_plan", &by, None, None)?,
         });
     }
-    // 3. Unattended: no one is waiting (§6.4). Never on an asker's plan.
-    if !t.attended {
+    // 3. Unattended: no one is waiting (§6.4). Never on an asker's plan. A parked turn's follow-up
+    // is paid as the turn it follows was (§5.14).
+    if !t.paid_as_attended() {
         let by = "owner.unattended";
         let unattended_pool = owner.unattended == "pool" || (owner.unattended == "auto" && has_pool(db, &bot.owner_id));
         if unattended_pool {
@@ -366,8 +367,8 @@ fn mode(code: &Code, bot: &BotRow, t: &TurnRow, repo: Option<&RepoRow>, mode: &s
             ),
         },
         "asker_plan" => {
-            let Some(a) = asker.filter(|_| t.attended) else {
-                if !t.attended {
+            let Some(a) = asker.filter(|_| t.paid_as_attended()) else {
+                if !t.paid_as_attended() {
                     return Ok(Decision::Hold {
                         credential: None,
                         reason: "no_unattended",

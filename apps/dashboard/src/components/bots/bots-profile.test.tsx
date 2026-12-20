@@ -3,12 +3,14 @@ import userEvent from "@testing-library/user-event";
 import { beforeEach, expect, it, vi } from "vitest";
 import { request, T0 } from "@/test/bots";
 
-const bots = vi.hoisted(() => ({ answer: vi.fn(), profile: vi.fn(), forgetProfileEntry: vi.fn(), confirmProfileEntry: vi.fn(), setProfileSettings: vi.fn() }));
+const bots = vi.hoisted(() => ({ answer: vi.fn(), profile: vi.fn(), forgetProfileEntry: vi.fn(), confirmProfileEntry: vi.fn(), setProfileSettings: vi.fn(), editProfileEntry: vi.fn(), forgetProfileFacts: vi.fn() }));
 vi.mock("@/lib/bots-api", async (orig) => ({ ...(await orig()), viewerBots: bots }));
 vi.mock("@/lib/bots-live", async (orig) => ({ ...(await orig()), useBotStream: () => true }));
 const secret = vi.hoisted(() => ({ saveProfileSecret: vi.fn() }));
 vi.mock("@/lib/profile-secret", () => secret);
 const conns = vi.hoisted(() => ({ api: { list: vi.fn(), start: vi.fn(), disconnect: vi.fn() }, leave: { to: vi.fn() } }));
+const confirm = vi.hoisted(() => ({ confirmAction: vi.fn() }));
+vi.mock("@/components/confirm-dialog", () => confirm);
 vi.mock("@/lib/my-connections", async (orig) => ({ ...(await orig()), myConnectionsApi: conns.api, leave: conns.leave }));
 
 const { ConnectCard, ProfileSecretForm } = await import("./space-cards");
@@ -81,4 +83,24 @@ it("keeps what a bot asked to remember only when the person says so", async () =
   await userEvent.click(within(prefs).getByRole("button", { name: "Keep" }));
   expect(bots.confirmProfileEntry).toHaveBeenCalledExactlyOnceWith("ppf_2");
   await waitFor(() => expect(within(prefs).queryByText(/Waiting for you/)).toBeNull());
+});
+
+it("edits what the person's own bot learned about their setup, and forgets it all at once", async () => {
+  const repo = { id: "ppf_3", kind: "fact" as const, text: "acme/api is the backend", source: { kind: "bot" as const, bot: "ada/pal", turn: "btn_1" }, pending: false, created_at: T0, updated_at: T0 };
+  bots.profile.mockResolvedValue({ preferences: [], notes: [], facts: [repo], forgotten: [], other_bots: true, secrets: null });
+  bots.editProfileEntry.mockImplementation(async (id: string, text: string) => ({ ...repo, id, text, source: { kind: "person" } }));
+  bots.forgetProfileFacts.mockResolvedValue(null);
+  confirm.confirmAction.mockResolvedValue(true);
+  render(<BotsKeep handle="ada" />);
+  const facts = await screen.findByRole("list", { name: "What they know about your setup" });
+  expect(within(facts).getByText("Learned by @pal", { exact: false })).toBeInTheDocument();
+  await userEvent.click(within(facts).getByRole("button", { name: "Edit" }));
+  const box = within(facts).getByLabelText("Edit: acme/api is the backend");
+  await userEvent.clear(box);
+  await userEvent.type(box, "acme/api is the Go backend{Enter}");
+  expect(bots.editProfileEntry).toHaveBeenCalledExactlyOnceWith("ppf_3", "acme/api is the Go backend");
+  expect(await within(facts).findByText("acme/api is the Go backend")).toBeInTheDocument();
+  await userEvent.click(screen.getByRole("button", { name: "Forget everything" }));
+  expect(bots.forgetProfileFacts).toHaveBeenCalledOnce();
+  await waitFor(() => expect(screen.queryByRole("list", { name: "What they know about your setup" })).toBeNull());
 });

@@ -266,7 +266,7 @@ pub struct TurnGrant<'a> {
     /// The person's own (`usr_…`); `None`: the operator's.
     pub user: Option<&'a str>,
     pub bot: &'a str,
-    /// Someone waits on the turn (an unattended one's asks can wait longer).
+    /// Someone waits on the turn. Its asks park either way (bots.md §5.14, "Parked steps").
     pub attended: bool,
     /// The workspace namespace of the turn's space (its changes elsewhere ask), empty while it has
     /// no place, `None` for no limit.

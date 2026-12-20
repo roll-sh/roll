@@ -202,8 +202,18 @@ static BRANCHED: Mutex<Vec<String>> = Mutex::new(Vec::new());
 /// A project whose branches the fake can't mask (rolld's: its masks failing): no branch is made.
 static UNMASKED: Mutex<Option<String>> = Mutex::new(None);
 /// A project whose branches the fake makes as a node without roll previews does: a full copy,
-/// recorded without `"masked": true`.
+/// recorded without what was masked.
 static UNMASKED_COPY: Mutex<Option<String>> = Mutex::new(None);
+/// A project whose previews settings leave every resource out (`skip`).
+static LEFT_OUT: Mutex<Option<String>> = Mutex::new(None);
+/// A project whose branches take a while to make (two requests overlap).
+static SLOW_BRANCH: Mutex<Option<String>> = Mutex::new(None);
+/// Each branch call's project and what came of it (`made`, `failed`, `left out`), in order.
+static BRANCH_CALLS: Mutex<Vec<String>> = Mutex::new(Vec::new());
+/// The rules the fake's Postgres branches are masked under (`Resources::mask_digest`).
+const MASK_RULES: &str = "rules-v1";
+/// A project whose masking rules changed since its branches were made (the digest it answers now).
+static RULES_NOW: Mutex<Option<(String, String)>> = Mutex::new(None);
 /// What the fake made and revoked for `logs` links, in order.
 static MINTED: Mutex<Vec<String>> = Mutex::new(Vec::new());
 /// While set, a `logs` link waits (a while at most) for a second one to reach the provider too,
@@ -434,17 +444,39 @@ impl apps_control::integrations::Resources for FakeResources {
         Ok(())
     }
 
-    /// A Postgres project's branch named `name`, with a login of its own.
-    async fn branch(&self, project: &str, kind: apps_control::model::LinkKind, r#ref: &str, name: &str) -> anyhow::Result<Option<apps_control::integrations::Minted>> {
+    /// A Postgres project's branch named `name`, with a login of its own, masked (as roll previews
+    /// will report it) under `MASK_RULES`.
+    async fn branch(&self, project: &str, kind: apps_control::model::LinkKind, r#ref: &str, name: &str) -> anyhow::Result<Option<apps_control::integrations::Branch>> {
         if kind != apps_control::model::LinkKind::Postgres {
             return Ok(None);
         }
+        let mine = |p: &Mutex<Option<String>>| p.lock().as_deref() == Some(project);
+        if mine(&LEFT_OUT) {
+            BRANCH_CALLS.lock().push(format!("{project} left out"));
+            return Ok(Some(apps_control::integrations::Branch::LeftOut(format!("the project's previews leave postgres {ref} out"))));
+        }
         // As rolld's: the project's previews masks unread or failing, no branch is made.
-        if UNMASKED.lock().as_deref() == Some(project) {
+        if mine(&UNMASKED) {
+            BRANCH_CALLS.lock().push(format!("{project} failed"));
             anyhow::bail!("the project's masks couldn't be applied");
         }
+        if mine(&SLOW_BRANCH) {
+            tokio::time::sleep(Duration::from_millis(400)).await;
+        }
         BRANCHED.lock().push(format!("branch {ref} {name}"));
-        Ok(Some(apps_control::integrations::Minted { vars: vec![("DATABASE_URL".into(), format!("postgres://branch:own@db.roll.test:5432/{ref}?branch={name}"))], kept: json!({"id": format!("br_{name}"), "name": name, "kept": "pw", "masked": !UNMASKED_COPY.lock().as_deref().is_some_and(|p| p == project)}).to_string() }))
+        BRANCH_CALLS.lock().push(format!("{project} made"));
+        let mut kept = json!({"id": format!("br_{name}"), "name": name, "kept": "pw"});
+        if !mine(&UNMASKED_COPY) {
+            kept["masked"] = json!({"fields": 2, "rules": MASK_RULES});
+        }
+        Ok(Some(apps_control::integrations::Branch::Made(apps_control::integrations::Minted { vars: vec![("DATABASE_URL".into(), format!("postgres://branch:own@db.roll.test:5432/{ref}?branch={name}"))], kept: kept.to_string() })))
+    }
+
+    fn mask_digest(&self, project: &str, kind: apps_control::model::LinkKind, _ref: &str) -> Option<String> {
+        if let Some((_, now)) = RULES_NOW.lock().as_ref().filter(|(p, _)| p == project) {
+            return Some(now.clone());
+        }
+        (kind == apps_control::model::LinkKind::Postgres).then(|| MASK_RULES.to_string())
     }
 
     async fn unbranch(&self, _kind: apps_control::model::LinkKind, _ref: &str, kept: &str) -> anyhow::Result<()> {
@@ -4177,7 +4209,7 @@ async fn an_environment_with_its_own_data_gets_a_branch_of_each_database() {
     assert_eq!(st, StatusCode::OK, "{e}");
     // Named by its id and name (where the Data tab opens it), never what it hands out.
     let made = &e["data"]["branches"][0];
-    assert!(e["data"]["mode"] == "branch" && made["kind"] == "postgres" && made["ref"] == "main" && made["branch"].as_str().is_some_and(|b| b.starts_with("br_")) && made["name"].as_str().is_some() && made.as_object().map(|o| o.len()) == Some(4), "{e}");
+    assert!(e["data"]["mode"] == "branch" && made["kind"] == "postgres" && made["ref"] == "main" && made["branch"].as_str().is_some_and(|b| b.starts_with("br_")) && made["name"].as_str().is_some() && made["masked"] == true && made.as_object().map(|o| o.len()) == Some(5), "{e}");
     let (_, v) = call(&w.api, "GET", &format!("{base}/staging/variables/values"), None).await;
     let url = v["DATABASE_URL"].as_str().unwrap_or_default().to_string();
     assert!(url.starts_with("postgres://branch:own@db.roll.test:5432/main?branch=roll-apps-"), "its branch's own login: {v}");
@@ -4237,9 +4269,12 @@ async fn a_new_environment_gets_its_own_data_unless_it_shares_production() {
     let (st, e) = call(&w.api, "PUT", &format!("{base}/early"), Some(json!({}))).await;
     assert!(st == StatusCode::OK && e["data"]["branches"] == json!([]) && e.get("shares_production_data").is_none(), "{st} {e}");
     assert_eq!(call(&w.api, "PUT", &format!("/v1/apps/services/{id}/links/postgres/orders"), Some(json!({}))).await.0, StatusCode::OK);
-    // Linked: a new staging gets a branch of its own, its DATABASE_URL the branch's.
+    // Linked: a new staging gets a branch of its own, made in the background (protected until
+    // then), its DATABASE_URL the branch's.
     let (st, e) = call(&w.api, "PUT", &format!("{base}/staging"), Some(json!({}))).await;
-    assert!(st == StatusCode::OK && e["data"]["branches"][0]["ref"] == "orders" && e.get("shares_production_data").is_none(), "{st} {e}");
+    assert!(st == StatusCode::OK && e["data"]["mode"] == "branch" && e.get("shares_production_data").is_none(), "{st} {e}");
+    let e = own_data_made(&w, &id, "staging").await;
+    assert!(e["data"]["branches"][0]["ref"] == "orders" && e["data"]["branches"][0]["masked"] == true, "{e}");
     assert_eq!(ours("orders"), 1);
     let (_, v) = call(&w.api, "GET", &format!("{base}/staging/variables/values"), None).await;
     assert!(v["DATABASE_URL"].as_str().is_some_and(|u| u.contains("?branch=roll-apps-")), "{v}");
@@ -4256,16 +4291,36 @@ async fn a_new_environment_gets_its_own_data_unless_it_shares_production() {
     let (st, e) = call(&w.api, "PUT", &format!("{base}/shared"), Some(json!({"data": "branch"}))).await;
     assert!(st == StatusCode::OK && e["data"]["branches"][0]["ref"] == "orders" && e.get("shares_production_data").is_none(), "{st} {e}");
     assert_eq!(w.apps.env_protected(&id, "staging"), Some(false), "its masked branch made: a developer's");
+    // The project's masking rules change: staging's branch was masked under the old ones, so it's
+    // protected again (and says it isn't masked) until it's made again.
+    *RULES_NOW.lock() = Some((w.project.clone(), "rules-v2".into()));
+    let protected = w.apps.env_protected(&id, "staging");
+    let (_, e) = call(&w.api, "GET", &format!("{base}/staging"), None).await;
+    *RULES_NOW.lock() = None;
+    assert_eq!(protected, Some(true), "masked under rules since changed");
+    assert_eq!(e["data"]["branches"][0]["masked"], false, "{e}");
     // The project's masks can't be applied (review 36, finding 1): the environment is made with
     // no branch and nothing of that database (never production's), and it's protected for
     // members until its branch is made, masked, and given to it.
     *UNMASKED.lock() = Some(w.project.clone());
+    let calls = branch_calls(&w);
     let (st, e) = call(&w.api, "PUT", &format!("{base}/later"), Some(json!({}))).await;
+    until(|| branch_calls(&w) > calls).await;
     *UNMASKED.lock() = None;
     assert!(st == StatusCode::OK && e["data"]["branches"] == json!([]), "{st} {e}");
     assert_eq!(w.apps.env_protected(&id, "later"), Some(true));
     let (_, v) = call(&w.api, "GET", &format!("{base}/later/variables/values"), None).await;
     assert!(v.get("DATABASE_URL").is_none(), "{v}");
+    // Its answer says why it has no copy, in roll previews' words.
+    let mut e = Value::Null;
+    for _ in 0..400 {
+        e = call(&w.api, "GET", &format!("{base}/later"), None).await.1;
+        if e["data"]["failed"].as_array().is_some_and(|f| !f.is_empty()) {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    assert!(e["data"]["failed"][0]["ref"] == "orders" && e["data"]["failed"][0]["error"].as_str().is_some_and(|m| m.contains("masks couldn't be applied")), "{e}");
     // Nor does anything start there until the branch is masked: a deploy fails before it runs.
     *UNMASKED.lock() = Some(w.project.clone());
     let (_, d) = call(&w.api, "POST", &format!("{base}/later/deploys"), Some(json!({}))).await;
@@ -4279,10 +4334,79 @@ async fn a_new_environment_gets_its_own_data_unless_it_shares_production() {
     // A node without roll previews masks nothing: its branch is a full copy, the admin's, and the
     // environment stays protected for members.
     *UNMASKED_COPY.lock() = Some(w.project.clone());
-    let (st, e) = call(&w.api, "PUT", &format!("{base}/plain"), Some(json!({}))).await;
+    assert_eq!(call(&w.api, "PUT", &format!("{base}/plain"), Some(json!({}))).await.0, StatusCode::OK);
+    let e = own_data_made(&w, &id, "plain").await;
     *UNMASKED_COPY.lock() = None;
-    assert!(st == StatusCode::OK && e["data"]["branches"][0]["ref"] == "orders", "{st} {e}");
+    assert!(e["data"]["branches"][0]["ref"] == "orders" && e["data"]["branches"][0]["masked"] == false, "{e}");
     assert_eq!(w.apps.env_protected(&id, "plain"), Some(true), "an unmasked copy is never a developer's");
+    // A resource the project's previews leave out (`skip`) is left out of the environment, said
+    // in its answer and its deploy's log, and never fails the deploy (review 37, finding 2).
+    *LEFT_OUT.lock() = Some(w.project.clone());
+    let (st, e) = call(&w.api, "PUT", &format!("{base}/skipped"), Some(json!({"data": "branch"}))).await;
+    assert!(st == StatusCode::OK && e["data"]["branches"] == json!([]) && e["data"]["left_out"][0]["ref"] == "orders", "{st} {e}");
+    let (_, d) = call(&w.api, "POST", &format!("{base}/skipped/deploys"), Some(json!({}))).await;
+    let d = settled(&w, &id, "skipped", d["id"].as_str().unwrap()).await;
+    *LEFT_OUT.lock() = None;
+    assert_eq!(d["status"], "active", "{d}");
+    let (_, v) = call(&w.api, "GET", &format!("{base}/skipped/variables/values"), None).await;
+    assert!(v.get("DATABASE_URL").is_none(), "neither a copy nor production's: {v}");
+    assert_eq!(w.apps.env_protected(&id, "skipped"), Some(false), "a left-out link holds no data there");
+}
+
+/// One branch per environment and resource (review 37, finding 3): two services' new staging,
+/// made at once, end with one branch, which both use.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn two_services_making_one_environments_branch_at_once_share_one() {
+    let w = world().await;
+    let mut ids = Vec::new();
+    for name in ["web", "worker"] {
+        let (svc, _) = image_service(&w, name, json!({"port": 80})).await;
+        let id = svc["id"].as_str().unwrap().to_string();
+        assert_eq!(call(&w.api, "PUT", &format!("/v1/apps/services/{id}/links/postgres/orders"), Some(json!({}))).await.0, StatusCode::OK);
+        ids.push(id);
+    }
+    *SLOW_BRANCH.lock() = Some(w.project.clone());
+    let paths: Vec<String> = ids.iter().map(|id| format!("/v1/apps/services/{id}/environments/staging")).collect();
+    let puts = paths.iter().map(|p| call(&w.api, "PUT", p, Some(json!({}))));
+    assert!(futures::future::join_all(puts).await.iter().all(|(st, _)| *st == StatusCode::OK));
+    let mut urls = Vec::new();
+    for id in &ids {
+        own_data_made(&w, id, "staging").await;
+        let (_, v) = call(&w.api, "GET", &format!("/v1/apps/services/{id}/environments/staging/variables/values"), None).await;
+        urls.push(v["DATABASE_URL"].as_str().unwrap_or_default().to_string());
+    }
+    *SLOW_BRANCH.lock() = None;
+    assert!(urls[0].contains("?branch=roll-apps-") && urls[0] == urls[1], "one branch: {urls:?}");
+    assert_eq!(BRANCH_CALLS.lock().iter().filter(|c| **c == format!("{} made", w.project)).count(), 1, "made once");
+}
+
+/// The environment once its own data's branches are made in the background (its `PUT` answers
+/// at once).
+async fn own_data_made(w: &World, id: &str, env: &str) -> Value {
+    let path = format!("/v1/apps/services/{id}/environments/{env}");
+    for _ in 0..400 {
+        let (_, e) = call(&w.api, "GET", &path, None).await;
+        if e["data"]["branches"].as_array().is_some_and(|b| !b.is_empty()) {
+            return e;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    panic!("{env}'s branches were never made");
+}
+
+/// How many branch calls the fake has had for the world's project.
+fn branch_calls(w: &World) -> usize {
+    BRANCH_CALLS.lock().iter().filter(|c| c.starts_with(&format!("{} ", w.project))).count()
+}
+
+async fn until(done: impl Fn() -> bool) {
+    for _ in 0..400 {
+        if done() {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    panic!("never happened");
 }
 
 /// Requests that pile up past an instance's concurrency start more instances, up to

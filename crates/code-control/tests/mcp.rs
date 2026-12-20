@@ -34,7 +34,7 @@ const TOOLS: [&str; 133] = [
 /// The agents tools (not repo-scoped: `agent_tools_drive_a_machine_like_their_routes`,
 /// `agent_tools_work_in_roll_code_like_their_routes`, `automation_tools_map_onto_their_routes` and
 /// `bot_tools_map_onto_their_routes`).
-const AGENT_TOOLS: usize = 57;
+const AGENT_TOOLS: usize = 58;
 /// The ones that only read (`readOnlyHint`).
 const READ_ONLY: [&str; 53] = [
     "list_repos", "search", "fetch", "search_code", "find_symbol", "file_owners", "read_file", "list_tree", "log", "blame", "get_changeset", "compare", "get_change", "list_changes", "list_work", "queue_status", "list_refs",
@@ -1635,6 +1635,15 @@ async fn the_flow_guard_refuses_a_marked_tokens_public_comment() {
     let marks = &saved["automation"]["flow_marks"];
     assert_eq!((marks["untrusted"].as_str(), marks["private"].as_str()), (Some("list_comments, text by someone outside"), Some("read_file")), "{saved}");
     assert!(marks["why"].as_str().unwrap().contains("Save it yourself to clear that."), "{marks}");
+    // Its runs' own requests carry what it keeps (`Code::automation_api`, as its steps and chat
+    // answers make them): a bot session one opens starts its turn with those marks.
+    let (_, docs) = a.req("POST", "/v1/code/repos/ada/app/work", Some(json!({ "title": "Docs" })), root).await;
+    let owner = code_control::agents::automations::OwnerRef { id: a.code.db.owner("ada").unwrap().unwrap().id, name: "ada".into() };
+    let ask = json!({ "subject": { "kind": "work", "id": docs["id"] }, "message": "look", "key": "aut-1" });
+    let run = a.code.automation_api(&owner, &agent_proto::automation::AutomationId(aut.clone()), None, axum::http::Method::POST, "/v1/code/agents/ada/bots/rev/sessions", Some(ask)).await;
+    assert_eq!(run.status, StatusCode::CREATED, "{}", run.body);
+    let handed: (Option<String>, Option<String>) = a.code.db.sql().query_row("SELECT h.untrusted_what, h.private_what FROM mcp_flow_handed h JOIN bot_turns t ON t.id = h.id WHERE t.session_id = ?", [run.body["id"].as_str().unwrap()], |r| Ok((r.get(0)?, r.get(1)?))).unwrap();
+    assert_eq!(handed, kept, "the run's turn starts with what the automation keeps");
     let mut again = told.clone();
     again["revision"] = json!(1);
     let (s, mine) = a.req("PUT", &format!("/v1/code/agents/ada/automations/{aut}"), Some(again), root).await;

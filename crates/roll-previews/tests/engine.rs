@@ -7435,6 +7435,12 @@ impl Asking {
     /// them), behind a token of theirs that writes previews only (`token`: no gate here says it
     /// writes the repo's code, as rolld's says of one with no rule for it), or the operator (none).
     async fn send(&self, method: &str, who: Option<&roll_auth::SignedIn>, token: bool, body: Option<serde_json::Value>) -> (u16, serde_json::Value) {
+        self.send_marked(method, who, token, body, None).await
+    }
+
+    /// [`Asking::send`] from a grant with the flow guard's live marks, as rolld's gate puts them
+    /// on its request (`roll_auth::mcp::FlowMarks`).
+    async fn send_marked(&self, method: &str, who: Option<&roll_auth::SignedIn>, token: bool, body: Option<serde_json::Value>, marks: Option<roll_auth::mcp::FlowMarks>) -> (u16, serde_json::Value) {
         use tower::ServiceExt;
         let mut req = axum::http::Request::builder()
             .method(method)
@@ -7446,6 +7452,9 @@ impl Asking {
             req.extensions_mut().insert(who.clone());
             let kind = if token { roll_auth::GrantKind::Token } else { roll_auth::GrantKind::Session };
             req.extensions_mut().insert(roll_auth::Grant { id: "g".into(), name: "g".into(), kind, scope: Arc::new(roll_auth::scope::Scope(Vec::new())), user: Some(who.user.as_str().into()), ask_otherwise: false, consented: false });
+        }
+        if let Some(m) = marks {
+            req.extensions_mut().insert(m);
         }
         let resp = roll_previews::api::router(self.engine.clone()).oneshot(req).await.unwrap();
         let status = resp.status().as_u16();
@@ -7480,7 +7489,8 @@ impl Asking {
 /// the preview's change through roll code, mentioning the bot, which wakes it through its durable
 /// inbox as a mention typed there does. The comment quotes a team member's note with its page and
 /// links to what the preview serves; an outsider's words are never quoted; a failed preview's
-/// last lines go in masked as its logs are; the same key again posts nothing new.
+/// last lines go in masked as its logs are; the same key again posts nothing new. A grant with
+/// the flow guard's marks hands them to the turn it queues (`code_control::mcp_flow::with_marks`).
 #[tokio::test]
 async fn asking_a_bot_from_a_note_posts_the_comment_that_wakes_it() {
     let a = Asking::new().await;
@@ -7513,9 +7523,16 @@ async fn asking_a_bot_from_a_note_posts_the_comment_that_wakes_it() {
     let (status, again) = a.ask(Some(&a.ana), json!({ "bot": "rev", "note": a.note, "text": "can you fix this?", "key": "k1" })).await;
     assert_eq!((status, &again["comment"], a.comments().len(), a.woken()), (200, &asked["comment"], 1, 1));
 
-    // A guest's note: none of its words reach the bot, only what the asker says.
+    // A guest's note: none of its words reach the bot, only what the asker says. Asked by a grant
+    // the flow guard marked (docs/mcp.md, "Flow guard"), the turn it queues starts with its marks.
     assert_eq!(a.ask(Some(&a.ana), json!({ "bot": "rev", "note": a.guest })).await.0, 400, "nothing of hers to say");
-    assert_eq!(a.ask(Some(&a.ana), json!({ "bot": "rev", "note": a.guest, "text": "the checkout needs a look" })).await.0, 201);
+    let now = code_sql::now_ms();
+    let marks = roll_auth::mcp::FlowMarks { untrusted: Some((now, "code_list_comments, text by someone outside".into())), private: Some((now, "code_get_work".into())) };
+    let (status, marked) = a.send_marked("POST", Some(&a.ana), false, Some(json!({ "bot": "rev", "note": a.guest, "text": "the checkout needs a look" })), Some(marks)).await;
+    assert_eq!(status, 201, "{marked}");
+    let turn = marked["turn"].as_str().unwrap_or_else(|| panic!("{marked}"));
+    let handed: (Option<String>, Option<String>) = a.code.db.sql().query_row("SELECT untrusted_what, private_what FROM mcp_flow_handed WHERE id = ?", code_sql::params![turn], |r| Ok((r.get(0)?, r.get(1)?))).unwrap();
+    assert_eq!(handed, (Some("code_list_comments, text by someone outside".into()), Some("code_get_work".into())), "the turn starts with the asking grant's marks");
     let said = a.comments();
     let body = &said.last().unwrap().1;
     assert!(body.starts_with("@rev the checkout needs a look") && body.contains("outside the team"), "{body}");
