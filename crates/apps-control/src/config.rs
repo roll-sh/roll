@@ -153,6 +153,7 @@ mod tests {
             push: vec![crate::model::Push { stream: "st_aaaaaaaaaaaa".into(), topic: "t".into(), group: "g".into(), path: "/e".into(), environment: None, dead_letter: None, max_attempts: None, timeout_s: None, max_in_flight: None, auth: None }],
             sidecars: vec![crate::model::Sidecar { name: "a".into(), image: "x".into(), command: None, env: Default::default(), variables: vec![], cpu: 0.25, memory_mb: 128 }],
             block_on: Some(crate::model::Severity::Critical),
+            region: Some("local".into()),
             slo: Some(crate::model::Slo { objective: 99.9, latency_ms: None, window_days: 28, routes: Vec::new() }),
             metrics: Some(crate::model::Scrape { port: Some(9091), path: "/metrics".into() }),
             log_metrics: vec![crate::model::LogMetric { name: "payments_failed".into(), pattern: "payment failed".into() }],

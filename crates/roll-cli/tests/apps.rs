@@ -301,6 +301,16 @@ async fn settings_through_the_cli() {
     assert!(code != Some(0) && err.contains("FIELD=JSON"), "{err}");
     let env = t.json(&["env", "-s", "site", "-p", "acme", "--unfreeze"]).await;
     assert!(env["frozen"] != true && env["freeze"].is_null(), "{env}");
+    // Where it runs and what it connects out from: the list's region column, the environment's
+    // lines, a region this deployment doesn't run refused, and the lists.
+    let list = t.ok(&["list", "-p", "acme"]).await;
+    assert!(list.lines().any(|l| l.trim_start().starts_with("production") && l.split_whitespace().any(|w| w == "local")), "{list}");
+    let out = t.ok(&["env", "-s", "site", "-p", "acme", "--region", "local"]).await;
+    assert!(out.contains("region: local (its own)") && out.contains("outbound IPs: not configured on this server (ROLL_APPS_EGRESS_IPS)"), "{out}");
+    let (code, _, err) = t.run(&["env", "-s", "site", "-p", "acme", "--region", "us-east-1"]).await;
+    assert!(code != Some(0) && err.contains("only local runs services here"), "{err}");
+    assert!(t.ok(&["regions"]).await.lines().any(|l| l.starts_with("local") && l.contains("This server")));
+    assert_eq!(t.json(&["egress-ips"]).await["ips"], serde_json::json!([]));
 }
 
 /// `roll apps seed --follow`: a preview's failed seed run again, its job's output printed to its

@@ -32,6 +32,7 @@ impl IntoResponse for Error {
         let status = match &self {
             Error::BadRequest(_) => StatusCode::BAD_REQUEST,
             Error::NotFound(_) => StatusCode::NOT_FOUND,
+            Error::Refused(crate::Code::RegionUnavailable, _) => StatusCode::BAD_REQUEST,
             Error::Conflict(_) | Error::Refused(..) => StatusCode::CONFLICT,
             Error::TooLarge(_) => StatusCode::PAYLOAD_TOO_LARGE,
             Error::Forbidden(_) | Error::StepUpRequired(_) | Error::NotAPerson(_) | Error::ApprovalRequired(..) => StatusCode::FORBIDDEN,
@@ -249,6 +250,8 @@ pub fn router(apps: Arc<Apps>) -> Router {
         .route("/v1/apps/plan", post(plan))
         .route("/v1/apps/quote", post(quote))
         .route("/v1/apps/ssh", get(ssh_info))
+        .route("/v1/apps/regions", get(regions))
+        .route("/v1/apps/egress-ips", get(egress_ips))
         .route("/v1/apps/health", get(health))
         .route("/v1/apps/import", post(import))
         // A mail's one-click unsubscribe link: public (rolld's gate lets it through), its signed
@@ -3043,6 +3046,17 @@ async fn health(State(apps): S) -> R {
 async fn ssh_info(State(apps): S) -> R {
     let key = apps.ssh_host_key().await?;
     ok(crate::ssh::info(&apps, &key))
+}
+
+/// `GET /v1/apps/regions`: where services may run ([`crate::region`]).
+async fn regions(State(apps): S) -> R {
+    ok(apps.cfg.regions.list())
+}
+
+/// `GET /v1/apps/egress-ips`: the addresses services' outbound connections leave from
+/// ([`crate::egress_ips`]).
+async fn egress_ips(State(apps): S) -> R {
+    ok(apps.egress_ips())
 }
 
 #[derive(Deserialize)]

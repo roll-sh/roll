@@ -4071,6 +4071,29 @@ impl Store {
         })?)
     }
 
+    /// The node's outbound IPs as this start reads them (`ips`), against the last start's under
+    /// `key`: when they differ, `apps.egress_ips.changed` for every project with services, in the
+    /// same write as the new value (once across nodes). How many projects were told. None stored
+    /// reads as none named.
+    pub fn egress_ips_changed(&self, key: &str, ips: &[String]) -> Result<usize> {
+        let now = self.now()?;
+        let value = serde_json::to_string(ips).expect("JSON");
+        Ok(self.write(|c| {
+            let was: Option<String> = c.query_row("SELECT value FROM state WHERE key = ?", [key], |r| r.get(0)).optional()?;
+            let was: Vec<String> = was.as_deref().and_then(|w| serde_json::from_str(w).ok()).unwrap_or_default();
+            if was == ips {
+                return Ok(0);
+            }
+            let projects: Vec<String> = c.query("SELECT DISTINCT project FROM services ORDER BY project", (), |r| r.get(0))?;
+            for p in &projects {
+                insert_event_of(c, now, "apps.egress_ips.changed", Some(p), "", "", None, &serde_json::json!({ "project": p, "ips": ips, "was": was }))?;
+            }
+            c.execute("DELETE FROM state WHERE key = ?", [key])?;
+            c.execute("INSERT INTO state (key, value) VALUES (?, ?)", [key, value.as_str()])?;
+            Ok::<_, code_sql::Error>(projects.len())
+        })?)
+    }
+
     /// An audit entry for a project's own change (no service: signing, drains, limits, targets).
     pub fn add_project_event(&self, kind: &str, project: &str, data: &serde_json::Value) -> Result<()> {
         let now = self.now()?;
