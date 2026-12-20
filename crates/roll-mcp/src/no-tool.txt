@@ -214,6 +214,7 @@ POST /v1/secrets/projects/{project}/environments/{env}/reach/cut-off           a
 POST /v1/secrets/projects/{project}/environments/{env}/requests/{id}/review    a person's call (reviewing what someone sent): only their signed-in session, every token gets needs_session
 GET /v1/secrets/projects/{project}/environments/{env}/requests/{id}/values     answers or sets a credential (a request's values)
 POST /v1/secrets/projects/{project}/environments/{env}/resolve                 answers or sets a credential (resolved values)
+POST /v1/secrets/projects/{project}/environments/{env}/lasting-access/{registration}/{id}/renew a person's call (renewing lasting access spends the person's own approved lasting request, never a call through roll MCP)
 GET /v1/secrets/projects/{project}/environments/{env}/lasting-access            a person's call (approvers reviewing what reads an environment as people, beside the reveal requests they decide; they act through each registration's own route)
 GET /v1/secrets/projects/{project}/environments/{env}/reveal-requests           a person's call (asking another person to let them read an environment's values, and who decides; an approval is spent only by what opened it, never a call through roll MCP)
 POST /v1/secrets/projects/{project}/environments/{env}/reveal-requests          a person's call (asking another person to let them read an environment's values: a reveal there waits on a person, and roll MCP's reveals there are refused)

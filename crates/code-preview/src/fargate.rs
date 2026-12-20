@@ -79,6 +79,16 @@
 //! answer is [`Browser::Unknown`], never "no": a node that said "no" at its start would let go
 //! of every rule a browser keeps (a required visual review) until something read the template.
 //! The read is tried again, with backoff, until it's in ([`Fargate::read_template`]).
+//!
+//! A closed network (docs/previews.md, "Roll-only egress on the fleet"; [`Can::closed_egress`])
+//! is the stack's, when it has one ([`ClosedEgress`]): a job on a network with no route out
+//! runs in subnets of a VPC of their own, with no public IP, in a security group that reaches
+//! only roll's egress proxy (on the nodes) and the endpoints a task needs to start, its names
+//! resolved by a DNS firewall that answers only those endpoints'. Its image comes through the
+//! stack's ECR pull-through cache ([`closed_image`]), its code is told the proxy
+//! (`HTTPS_PROXY`), and its task carries the network's name in a tag ([`EGRESS_TAG`]) that the
+//! proxy reads back from ECS by the task's address ([`Fargate::closed_at`]): the task can't
+//! write its own tags, nor send from an address that isn't its own.
 
 use crate::docker::Tail;
 use crate::isolation::{BROWSE_OUT, Browse, Browsed, Browser, BuildRef, CACHE_DIR, CACHE_ENV, Cache, Can, Couldnt, Isolation, Job, Keeps, KeptBuild, KeptCache, Kind, Unkeepable};
@@ -149,6 +159,76 @@ const CACHES: &str = "repo.caches";
 /// key starts with, as [`CACHES`] is.
 const SHARED: &str = "shared.builds";
 
+/// The tag a closed job's task carries ([`ClosedEgress`]): its network's name, which roll's
+/// egress proxy reads back from ECS by the task's address ([`Fargate::closed_at`]).
+pub const EGRESS_TAG: &str = "roll:egress";
+/// How long [`Fargate::closed_at`] trusts what it read of an address. An address a stopped
+/// task let go of reaches another task only once that one has made its network interface and
+/// pulled its image, which takes longer than this.
+const CLOSED_SEEN_FOR: Duration = Duration::from_secs(10);
+/// How long [`Fargate::closed_at`] waits for ECS: past it the connection gets no list.
+const CLOSED_READ_WITHIN: Duration = Duration::from_secs(5);
+
+/// Where a job on a closed network runs (docs/previews.md, "Roll-only egress on the fleet"): the
+/// stack's closed subnets and security group, and roll's egress proxy, its only way out.
+#[derive(Clone, Debug)]
+pub struct ClosedEgress {
+    pub subnets: Vec<String>,
+    /// Out only to the proxy's port and the endpoints; in only from nodes on the preview port.
+    pub security_group: String,
+    /// What a closed job's code is told its proxy is (`HTTPS_PROXY`): `http://<node>:<port>`.
+    pub proxy: String,
+    /// The registry closed tasks pull from (the stack's ECR: `<account>.dkr.ecr.<region>.amazonaws.com`).
+    pub mirror: String,
+    /// Its pull-through cache rules: (its repositories' prefix, the registry it pulls from).
+    pub registries: Vec<(String, String)>,
+}
+
+/// The image a closed job's task pulls for `image`: through the stack's ECR pull-through cache,
+/// the only registry a closed task reaches. An image of that registry's own is pulled as it is;
+/// one of a registry it has no rule for can't be pulled, and says so.
+pub fn closed_image(c: &ClosedEgress, image: &str) -> Result<String, Couldnt> {
+    let image = image.trim();
+    // `[registry/]path[:tag][@digest]`: a first part that has a `.` or `:`, or is `localhost`,
+    // names a registry; Docker Hub's otherwise, its single names under `library/`.
+    let (registry, mut path) = match image.split_once('/') {
+        Some((first, rest)) if first.contains(['.', ':']) || first == "localhost" => (first.to_ascii_lowercase(), rest.to_string()),
+        Some(_) => ("docker.io".to_string(), image.to_string()),
+        None => ("docker.io".to_string(), format!("library/{image}")),
+    };
+    if image.is_empty() || path.is_empty() {
+        return Err(Couldnt::spec(About::Image, format!("{image:?} isn't an image")));
+    }
+    // Docker Hub has three names, and its single names are under `library/` by any of them.
+    let hub = |r: &str| matches!(r, "docker.io" | "index.docker.io" | "registry-1.docker.io");
+    let registry = if hub(&registry) { "docker.io".to_string() } else { registry };
+    if registry == "docker.io" && !path.contains('/') {
+        path = format!("library/{path}");
+    }
+    // The mirror's own images: only those its pull-through rules made, never another of this
+    // account's repositories.
+    if registry == c.mirror.to_ascii_lowercase() {
+        return match c.registries.iter().any(|(prefix, _)| path.strip_prefix(prefix.as_str()).is_some_and(|rest| rest.starts_with('/') && rest.len() > 1)) {
+            true => Ok(image.to_string()),
+            false => Err(Couldnt::spec(About::Image, format!("{image} is in roll's mirror outside what it mirrors, and a preview whose code is held to roll's products pulls only the mirror's copies of other registries' images"))),
+        };
+    }
+    let same = |up: &str| {
+        let up = up.to_ascii_lowercase();
+        up == registry || (registry == "docker.io" && hub(&up))
+    };
+    match c.registries.iter().find(|(_, up)| same(up)) {
+        Some((prefix, _)) => Ok(format!("{}/{prefix}/{path}", c.mirror)),
+        None => {
+            let have: Vec<&str> = c.registries.iter().map(|(_, up)| up.as_str()).collect();
+            Err(Couldnt::spec(
+                About::Image,
+                format!("{image} is on {registry}, and a preview whose code is held to roll's products pulls its images through roll's mirror only, which has {}", if have.is_empty() { "no registry".to_string() } else { have.join(", ") }),
+            ))
+        }
+    }
+}
+
 /// Keys for an endpoint of its own (tests, MinIO). `Debug` doesn't show them.
 #[derive(Clone)]
 pub struct Credentials {
@@ -217,6 +297,9 @@ pub struct FargateConfig {
     /// `ROLL_CODE_FARGATE_BROWSER=1`). The preview template has to say its tasks can too
     /// ([`FETCH_BROWSER_LABEL`]): a browser runs only when both do.
     pub browser: bool,
+    /// Where a job on a closed network runs, when the stack has one (`PreviewsClosedEgress`):
+    /// [`Can::closed_egress`] says yes only then.
+    pub closed: Option<ClosedEgress>,
 }
 
 /// What `ROLL_PREVIEWS_BUILD_MAX_GB` is without one, and at most: a task's 20 GiB of storage
@@ -236,7 +319,11 @@ impl FargateConfig {
     /// (default `ROLL_S3_BUCKET`), `_PREFIX` (`code/runs/`), `_BUILDS` (`1`: keep previews' builds),
     /// `_BUILDS_PREFIX` (`code/builds/`), `ROLL_PREVIEWS_BUILD_MAX_GB` (4, at most 6),
     /// `ROLL_PREVIEWS_CACHE_MAX_GB` (2, at most 4; 0: no package cache), `_BROWSER` (`1`: a
-    /// preview's browser as a task of its own) and `AWS_REGION`.
+    /// preview's browser as a task of its own), `AWS_REGION`, and a closed network's
+    /// (docs/previews.md, "Roll-only egress on the fleet"): `_CLOSED_SUBNETS`,
+    /// `_CLOSED_SECURITY_GROUP`, `_CLOSED_MIRROR` and `_CLOSED_REGISTRIES`
+    /// (`<prefix>=<registry>,…`), all or none, and `_CLOSED_PROXY`, else this node's own
+    /// (`ROLL_ADVERTISE_URL`'s host and `ROLL_PREVIEWS_EGRESS`'s port).
     pub fn from_lookup(get: impl Fn(&str) -> Option<String>, scratch: PathBuf) -> anyhow::Result<Option<FargateConfig>> {
         match get("ROLL_CODE_RUNNER").as_deref().map(str::trim) {
             None | Some("") | Some("docker") => return Ok(None),
@@ -271,6 +358,7 @@ impl FargateConfig {
             Some(v) => v.trim().parse::<u64>().ok().filter(|n| *n <= CACHE_MAX_GB_MOST).ok_or_else(|| anyhow!("ROLL_PREVIEWS_CACHE_MAX_GB is 0 to {CACHE_MAX_GB_MOST}"))?,
             None => CACHE_MAX_GB,
         };
+        let closed = closed_from(&get)?;
         Ok(Some(FargateConfig {
             cluster: need("ROLL_CODE_FARGATE_CLUSTER")?,
             subnets,
@@ -296,8 +384,49 @@ impl FargateConfig {
             build_max_bytes: build_max_gb << 30,
             cache_max_bytes: cache_max_gb << 30,
             browser: flag("ROLL_CODE_FARGATE_BROWSER"),
+            closed,
         }))
     }
+}
+
+/// A closed network's settings ([`FargateConfig::from_lookup`]): none without its subnets, and
+/// an error for a half-set one (it would answer that a network closes where none does).
+fn closed_from(get: &impl Fn(&str) -> Option<String>) -> anyhow::Result<Option<ClosedEgress>> {
+    let val = |k: &str| get(k).map(|v| v.trim().to_string()).filter(|v| !v.is_empty());
+    let Some(subnets) = val("ROLL_CODE_FARGATE_CLOSED_SUBNETS") else {
+        if let Some(k) = ["ROLL_CODE_FARGATE_CLOSED_SECURITY_GROUP", "ROLL_CODE_FARGATE_CLOSED_MIRROR", "ROLL_CODE_FARGATE_CLOSED_PROXY"].into_iter().find(|k| val(k).is_some()) {
+            bail!("{k} is set without ROLL_CODE_FARGATE_CLOSED_SUBNETS");
+        }
+        return Ok(None);
+    };
+    let need = |k: &str| val(k).ok_or_else(|| anyhow!("ROLL_CODE_FARGATE_CLOSED_SUBNETS needs {k}"));
+    let subnets: Vec<String> = subnets.split(',').map(|s| s.trim().to_string()).filter(|s| !s.is_empty()).collect();
+    let proxy = match val("ROLL_CODE_FARGATE_CLOSED_PROXY") {
+        Some(p) => p,
+        None => {
+            // `http://<host>:<port>[/…]`: its host.
+            let host = val("ROLL_ADVERTISE_URL").and_then(|u| {
+                let authority = u.split_once("://").map_or(u.as_str(), |(_, rest)| rest).split('/').next()?.to_string();
+                let host = match authority.strip_prefix('[') {
+                    Some(v6) => format!("[{}]", v6.split(']').next()?),
+                    None => authority.rsplit_once(':').map_or(authority.as_str(), |(h, _)| h).to_string(),
+                };
+                (!host.is_empty()).then_some(host)
+            });
+            let port = val("ROLL_PREVIEWS_EGRESS").and_then(|a| a.parse::<SocketAddr>().ok()).map(|a| a.port());
+            match (host, port) {
+                (Some(h), Some(p)) => format!("http://{h}:{p}"),
+                _ => bail!("ROLL_CODE_FARGATE_CLOSED_SUBNETS needs ROLL_CODE_FARGATE_CLOSED_PROXY, or ROLL_ADVERTISE_URL and ROLL_PREVIEWS_EGRESS (this node's proxy)"),
+            }
+        }
+    };
+    let registries = need("ROLL_CODE_FARGATE_CLOSED_REGISTRIES")?
+        .split(',')
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|r| r.split_once('=').map(|(p, up)| (p.trim().to_string(), up.trim().to_string())).filter(|(p, up)| !p.is_empty() && !up.is_empty()).ok_or_else(|| anyhow!("ROLL_CODE_FARGATE_CLOSED_REGISTRIES: {r:?} isn't <prefix>=<registry>")))
+        .collect::<anyhow::Result<_>>()?;
+    Ok(Some(ClosedEgress { subnets, security_group: need("ROLL_CODE_FARGATE_CLOSED_SECURITY_GROUP")?, proxy, mirror: need("ROLL_CODE_FARGATE_CLOSED_MIRROR")?.trim_end_matches('/').to_string(), registries }))
 }
 
 /// The smallest Fargate size with at least `cpus` and `memory_mb`: (CPU units, MiB).
@@ -361,6 +490,8 @@ struct Prepared {
     /// The repo whose package cache a build's task has: restored into it, and saved from it.
     /// None for any other task, and for a build of code from outside the repo.
     cache: Option<String>,
+    /// The closed network it's on ([`ClosedEgress`]): its name, which its task's tag carries.
+    closed: Option<String>,
 }
 
 /// A task this node started for a job.
@@ -378,6 +509,9 @@ struct Started {
     cache: Option<String>,
     /// A browser's task: where its results are put, which goes with its bundle.
     out: Option<ObjPath>,
+    /// A closed job's task ([`Prepared::closed`]): its network's name, and its address and when
+    /// it was last read RUNNING at it ([`Fargate::closed_at`]).
+    closed: Option<(String, Option<(IpAddr, Instant)>)>,
 }
 
 /// Which copy of a template a job runs from.
@@ -439,6 +573,9 @@ pub(crate) struct Launch<'a> {
     pub memory: u32,
     pub disk_gib: Option<i32>,
     pub containers: Vec<ContainerOverride>,
+    /// On a closed network ([`ClosedEgress`]), its name: the closed subnets and group, no
+    /// public IP, and the name in the task's [`EGRESS_TAG`].
+    pub closed: Option<&'a str>,
 }
 
 pub struct Fargate {
@@ -460,6 +597,13 @@ pub struct Fargate {
     template_browser: std::sync::atomic::AtomicBool,
     /// Whether the preview template has been read at all: until then what it says isn't known.
     template_read: std::sync::atomic::AtomicBool,
+    /// Closed tasks other than this process's by address, as last read from ECS
+    /// ([`Fargate::closed_at`]): the task's ARN and network's name (none: no closed task there),
+    /// and when it was read.
+    closed_seen: Mutex<HashMap<IpAddr, (Option<ClosedTask>, Instant)>>,
+    /// Held by the one reading ECS for [`Fargate::closed_at`]: an address it already knows
+    /// never waits for it.
+    closed_reading: tokio::sync::Mutex<()>,
 }
 
 /// A connection to a build's guard, a line at a time.
@@ -555,6 +699,8 @@ impl Fargate {
             template_caches: Default::default(),
             template_browser: Default::default(),
             template_read: Default::default(),
+            closed_seen: Default::default(),
+            closed_reading: Default::default(),
         });
         // What the preview template says of its `fetch` image, before the first start asks. One
         // that can't be read yet keeps no build until it can (every later read says again).
@@ -770,11 +916,22 @@ impl Fargate {
 
     /// Start one task: its ARN.
     pub(crate) async fn launch(&self, l: Launch<'_>) -> anyhow::Result<String> {
+        // A closed job's task: the closed subnets and group, and no public IP, whatever open
+        // tasks get.
+        let closed = match l.closed {
+            Some(name) => Some((name, self.cfg.closed.as_ref().ok_or_else(|| anyhow!("{} is on a closed network, and this node has none", l.name))?)),
+            None => None,
+        };
+        let (subnets, group, public) = match closed {
+            Some((_, c)) => (c.subnets.clone(), c.security_group.as_str(), false),
+            None => (self.cfg.subnets.clone(), self.cfg.security_group.as_str(), self.cfg.public_ip),
+        };
         let vpc = AwsVpcConfiguration::builder()
-            .set_subnets(Some(self.cfg.subnets.clone()))
-            .security_groups(&self.cfg.security_group)
-            .assign_public_ip(if self.cfg.public_ip { AssignPublicIp::Enabled } else { AssignPublicIp::Disabled })
+            .set_subnets(Some(subnets))
+            .security_groups(group)
+            .assign_public_ip(if public { AssignPublicIp::Enabled } else { AssignPublicIp::Disabled })
             .build()?;
+        let tags = closed.map(|(name, _)| vec![aws_sdk_ecs::types::Tag::builder().key(EGRESS_TAG).value(name).build()]);
         let provider = if l.spot { "FARGATE_SPOT" } else { "FARGATE" };
         let mut overrides = TaskOverride::builder().cpu(l.cpu.to_string()).memory(l.memory.to_string()).set_container_overrides(Some(l.containers));
         if let Some(gib) = l.disk_gib {
@@ -791,6 +948,7 @@ impl Fargate {
             .capacity_provider_strategy(CapacityProviderStrategyItem::builder().capacity_provider(provider).weight(1).build()?)
             .network_configuration(NetworkConfiguration::builder().awsvpc_configuration(vpc).build())
             .overrides(overrides.build())
+            .set_tags(tags)
             .send()
             .await
             .context("RunTask")?;
@@ -839,6 +997,8 @@ impl Fargate {
     }
 
     pub(crate) async fn stop_task(&self, arn: &str, reason: &str) {
+        // Its address is nobody's from now on, whatever ECS said of it a moment ago.
+        self.closed_seen.lock().retain(|_, (t, _)| t.as_ref().is_none_or(|(a, _)| a != arn));
         if let Err(e) = self.ecs.stop_task().cluster(&self.cfg.cluster).task(arn).reason(reason).send().await {
             warn!(task = arn, error = %e, "StopTask");
         }
@@ -992,13 +1152,14 @@ impl Fargate {
             container_override(RUN, vec![RUN_SCRIPT.to_string(), p.run.clone()]),
         ];
         let group = format!("roll-{}", p.kind.as_str());
-        let arn = self.launch(Launch { name, group: &group, task_def: &p.task_def, spot, cpu: p.cpu, memory: p.memory, disk_gib: None, containers }).await?;
-        self.started.lock().insert(name.to_string(), Started { arn: arn.clone(), bundle: p.bundle.clone(), template: p.template.clone(), seen: None, build: token.map(|t| (t, None)), cache: p.cache.clone(), out: None });
+        let arn = self.launch(Launch { name, group: &group, task_def: &p.task_def, spot, cpu: p.cpu, memory: p.memory, disk_gib: None, containers, closed: p.closed.as_deref() }).await?;
+        let closed = p.closed.clone().map(|n| (n, None));
+        self.started.lock().insert(name.to_string(), Started { arn: arn.clone(), bundle: p.bundle.clone(), template: p.template.clone(), seen: None, build: token.map(|t| (t, None)), cache: p.cache.clone(), out: None, closed });
         Ok(arn)
     }
 
-    /// The template, task definition and size a job runs with.
-    async fn sized(&self, job: &Job, variant: Variant) -> anyhow::Result<(Arc<Template>, String, u32, u32)> {
+    /// The template, task definition and size a job runs with, its image `image`.
+    async fn sized(&self, job: &Job, image: &str, variant: Variant) -> anyhow::Result<(Arc<Template>, String, u32, u32)> {
         if job.kind == Kind::Preview && job.port == Some(self.cfg.preview_port) {
             bail!("port {} is roll's own in a preview task; use another", self.cfg.preview_port);
         }
@@ -1011,7 +1172,7 @@ impl Fargate {
             return Err(Couldnt::spec(About::Size, why).into());
         }
         let template = self.template(family).await?;
-        let task_def = self.task_def(&template, &job.image, variant).await?;
+        let task_def = self.task_def(&template, image, variant).await?;
         let (cpu, memory) = fargate_size(job.cpus, job.memory_mb);
         Ok((template, task_def, cpu, memory))
     }
@@ -1297,7 +1458,7 @@ impl Fargate {
             container_override(GUARD, guard),
             container_override(RUN, vec![RUN_SCRIPT.to_string(), b.run.clone()]),
         ];
-        let arn = self.launch(Launch { name: &b.name, group: BROWSER_GROUP, task_def, spot: false, cpu, memory, disk_gib: None, containers }).await?;
+        let arn = self.launch(Launch { name: &b.name, group: BROWSER_GROUP, task_def, spot: false, cpu, memory, disk_gib: None, containers, closed: None }).await?;
         if let Some(s) = self.started.lock().get_mut(&b.name) {
             s.arn = arn.clone();
         }
@@ -1359,12 +1520,127 @@ impl Fargate {
     }
 }
 
-/// A job that asks for a network with no route out ([`Job::network`]) isn't run here: a task has
-/// the internet ([`Can::closed_egress`]), and running it open would be the rule ignored.
-fn closed_refused(job: &Job) -> anyhow::Result<()> {
-    match &job.network {
-        Some(_) => Err(Couldnt::roll(format!("{} asks for a network with no route out, which a Fargate task can't have: it wasn't started", job.name)).into()),
-        None => Ok(()),
+/// A closed task as read from ECS: its ARN and its network's name.
+type ClosedTask = (String, String);
+
+/// The private addresses of a task's network interfaces.
+fn task_addresses(t: &Task) -> impl Iterator<Item = IpAddr> + '_ {
+    t.containers().iter().flat_map(|c| c.network_interfaces()).filter_map(|n| n.private_ipv4_address()?.parse::<IpAddr>().ok())
+}
+
+/// What [`Fargate::closed_for`] says of a job: its closed network's name (none: it's open), the
+/// image its task pulls, and the env that tells its code of the proxy.
+type ClosedFor = (Option<String>, String, Vec<(String, String)>);
+
+impl Fargate {
+    /// The closed network a job asks for ([`Job::network`]), its image and the env its code gets
+    /// there. Without the stack's closed subnets ([`FargateConfig::closed`]) a job that asks for
+    /// one isn't run: a task has the internet ([`Can::closed_egress`]), and running it open would
+    /// be the rule ignored.
+    fn closed_for(&self, job: &Job) -> anyhow::Result<ClosedFor> {
+        let Some(n) = &job.network else { return Ok((None, job.image.clone(), Vec::new())) };
+        let Some(c) = self.cfg.closed.as_ref().filter(|_| n.closed) else {
+            return Err(Couldnt::roll(format!("{} asks for a network with no route out, which a Fargate task can't have without the stack's closed subnets: it wasn't started", job.name)).into());
+        };
+        let image = closed_image(c, &job.image)?;
+        // Its one way out, after the job's own env (a job's value of these never wins).
+        let mut env: Vec<(String, String)> = ["HTTPS_PROXY", "https_proxy", "HTTP_PROXY", "http_proxy"].map(|k| (k.to_string(), c.proxy.clone())).to_vec();
+        env.extend(["NO_PROXY", "no_proxy"].map(|k| (k.to_string(), "localhost,127.0.0.1".to_string())));
+        Ok((Some(n.name.clone()), image, env))
+    }
+
+    /// The closed network of the task at `ip` ([`Isolation::closed_at`]). A task is told its own
+    /// node's proxy, so first among this process's closed tasks ([`Started::closed`]): the one
+    /// read RUNNING at that address within [`CLOSED_SEEN_FOR`]; past it, or for an address none
+    /// of them has, all of them are read again (one stopped or removed has none, so an address a
+    /// task let go of is never another's list). Then, for a task a previous process on this node
+    /// started (a swap), what its [`EGRESS_TAG`] says, read from ECS for a running task of the
+    /// cluster with that address, at most once a poll for an address nothing answered for.
+    /// ECS is read under [`CLOSED_READ_WITHIN`], by one caller at a time, with no lock held that
+    /// an address already known waits for.
+    async fn closed_lookup(&self, ip: IpAddr) -> Option<String> {
+        self.cfg.closed.as_ref()?;
+        if let Some(own) = self.own_closed_at(ip) {
+            return Some(own);
+        }
+        let _reading = self.closed_reading.lock().await;
+        if let Some(own) = self.own_closed_at(ip) {
+            return Some(own);
+        }
+        self.read_own_closed().await;
+        if let Some(own) = self.own_closed_at(ip) {
+            return Some(own);
+        }
+        if let Some((t, at)) = self.closed_seen.lock().get(&ip)
+            && at.elapsed() < if t.is_some() { CLOSED_SEEN_FOR } else { self.cfg.poll }
+        {
+            return t.as_ref().map(|(_, name)| name.clone());
+        }
+        let read = async {
+            let arns = self.list(None).await?;
+            self.describe_tagged(&arns).await
+        };
+        let tasks = match tokio::time::timeout(CLOSED_READ_WITHIN, read).await {
+            Ok(Ok(t)) => t,
+            Ok(Err(e)) => {
+                warn!(error = %format!("{e:#}"), "reading which closed task an address is");
+                return None;
+            }
+            Err(_) => {
+                warn!("reading which closed task an address is: ECS didn't answer in time");
+                return None;
+            }
+        };
+        let own: Vec<String> = self.started.lock().values().filter(|s| s.closed.is_some()).map(|s| s.arn.clone()).collect();
+        let now = Instant::now();
+        let mut seen = self.closed_seen.lock();
+        // What this read says replaces every address it could have answered for.
+        seen.retain(|_, (t, at)| t.is_none() && at.elapsed() < self.cfg.poll);
+        for t in tasks.iter().filter(|t| t.last_status() == Some("RUNNING")) {
+            let Some(arn) = t.task_arn().filter(|a| !own.iter().any(|o| o == a)) else { continue };
+            let Some(name) = t.tags().iter().find(|g| g.key() == Some(EGRESS_TAG)).and_then(|g| g.value()) else { continue };
+            for a in task_addresses(t) {
+                seen.insert(a, (Some((arn.to_string(), name.to_string())), now));
+            }
+        }
+        seen.entry(ip).or_insert((None, now)).0.as_ref().map(|(_, name)| name.clone())
+    }
+
+    /// The network of this process's closed task read RUNNING at `ip` within [`CLOSED_SEEN_FOR`].
+    fn own_closed_at(&self, ip: IpAddr) -> Option<String> {
+        let started = self.started.lock();
+        started.values().filter_map(|s| s.closed.as_ref()).find(|(_, at)| at.is_some_and(|(a, read)| a == ip && read.elapsed() < CLOSED_SEEN_FOR)).map(|(name, _)| name.clone())
+    }
+
+    /// Read this process's closed tasks' addresses from ECS: a task not RUNNING has none.
+    async fn read_own_closed(&self) {
+        let arns: Vec<String> = self.started.lock().values().filter(|s| s.closed.is_some() && !s.arn.is_empty()).map(|s| s.arn.clone()).collect();
+        if arns.is_empty() {
+            return;
+        }
+        let tasks = match tokio::time::timeout(CLOSED_READ_WITHIN, self.describe_all(&arns)).await {
+            Ok(Ok(t)) => t,
+            Ok(Err(e)) => return warn!(error = %format!("{e:#}"), "reading this node's closed tasks' addresses"),
+            Err(_) => return warn!("reading this node's closed tasks' addresses: ECS didn't answer in time"),
+        };
+        let now = Instant::now();
+        let mut started = self.started.lock();
+        for s in started.values_mut().filter(|s| arns.contains(&s.arn)) {
+            let Some((_, addr)) = s.closed.as_mut() else { continue };
+            // RUNNING at its address; anything else (not yet, stopped, not in ECS's answer) at none.
+            let task = tasks.iter().find(|t| t.task_arn() == Some(s.arn.as_str()) && t.last_status() == Some("RUNNING"));
+            *addr = task.and_then(|t| task_addresses(t).next()).map(|a| (a, now));
+        }
+    }
+
+    /// [`Fargate::describe_all`] with each task's tags.
+    async fn describe_tagged(&self, arns: &[String]) -> anyhow::Result<Vec<Task>> {
+        let mut out = Vec::new();
+        for chunk in arns.chunks(100) {
+            let r = self.ecs.describe_tasks().cluster(&self.cfg.cluster).set_tasks(Some(chunk.to_vec())).include(aws_sdk_ecs::types::TaskField::Tags).send().await.context("DescribeTasks")?;
+            out.extend(r.tasks.unwrap_or_default());
+        }
+        Ok(out)
     }
 }
 
@@ -1375,10 +1651,10 @@ impl Isolation for Fargate {
     }
 
     async fn prepare(&self, job: &Job, tree: &Path) -> anyhow::Result<()> {
-        closed_refused(job)?;
+        let (closed, image, way_out) = self.closed_for(job)?;
         // A build is kept only from a preview's own task, and only where builds are kept.
         let keep = job.keep && job.kind == Kind::Preview && self.can().builds == Keeps::Tree;
-        let (template, task_def, cpu, memory) = self.sized(job, if keep { Variant::Build } else { Variant::Run }).await?;
+        let (template, task_def, cpu, memory) = self.sized(job, &image, if keep { Variant::Build } else { Variant::Run }).await?;
         // The repo's package cache is a build's task's, and only a job that has the repo's
         // (`Cache::repo`: the repo's own code) gets one here: restored before `build`, saved
         // after a green one. Code from outside the repo builds with none.
@@ -1386,19 +1662,21 @@ impl Isolation for Fargate {
         // The cache's variables first: the job's own env wins.
         let mut env: BTreeMap<String, String> = cache.iter().flat_map(|_| CACHE_ENV).map(|(k, v)| (k.to_string(), v.to_string())).collect();
         env.extend(job.env.iter().cloned());
+        env.extend(way_out);
         let from = match &cache {
             Some(repo) => self.cache_files(repo).await,
             None => None,
         };
         let bundle = format!("{}-{}", job.name, crate::docker::random_suffix());
         self.upload(&bundle, env, Some(tree), from).await?;
-        let p = Prepared { kind: job.kind, bundle, template, task_def, run: job.run.clone(), cpu, memory, deadline: job.deadline, keep, files: None, cache };
+        let p = Prepared { kind: job.kind, bundle, template, task_def, run: job.run.clone(), cpu, memory, deadline: job.deadline, keep, files: None, cache, closed };
         self.set_prepared(&job.name, p).await;
         Ok(())
     }
 
     /// A task is on the isolated subnets with the internet (docs/cloud/README.md, "Isolated
-    /// work"): no network of a job's own, no browser beside it, no image built. A build's
+    /// work"), or on the closed ones where the stack has them ([`ClosedEgress`]): no network a
+    /// job shares, no browser beside it, no image built. A build's
     /// working directory's files are kept when this node and the template's `fetch` image both
     /// can; a browser runs as a task of its own when this node and the template both say so.
     fn can(&self) -> Can {
@@ -1411,7 +1689,21 @@ impl Isolation for Fargate {
             (true, false, _) => Browser::Unknown,
             (true, true, true) => Browser::Apart,
         };
-        Can { builds, browser, ..Can::NOTHING }
+        Can { builds, browser, closed_egress: self.cfg.closed.is_some(), ..Can::NOTHING }
+    }
+
+    /// A closed network is the stack's, one for every job that asks: its name is `of` (what
+    /// the job's task is tagged with), its gateway the proxy its code is told of. An open job has
+    /// none: a task shares no network.
+    async fn network(&self, of: &str, closed: bool) -> anyhow::Result<Option<crate::isolation::Network>> {
+        Ok(match &self.cfg.closed {
+            Some(c) if closed => Some(crate::isolation::Network { name: of.to_string(), gateway: c.proxy.clone(), closed: true }),
+            _ => None,
+        })
+    }
+
+    async fn closed_at(&self, ip: IpAddr) -> Option<String> {
+        self.closed_lookup(ip).await
     }
 
     async fn browse(&self, b: &Browse) -> anyhow::Result<Browsed> {
@@ -1448,7 +1740,7 @@ impl Isolation for Fargate {
         uploaded?;
         let out = ObjPath::from(format!("{}{bundle}.out.tgz", self.cfg.prefix));
         // From here on what's made for it goes with `release`, whoever calls it.
-        self.started.lock().insert(b.name.clone(), Started { arn: String::new(), bundle: bundle.clone(), template: template.clone(), seen: None, build: None, cache: None, out: Some(out.clone()) });
+        self.started.lock().insert(b.name.clone(), Started { arn: String::new(), bundle: bundle.clone(), template: template.clone(), seen: None, build: None, cache: None, out: Some(out.clone()), closed: None });
         let began = Instant::now();
         let ran = self.browsed(b, &template, &task_def, &bundle, &out, (cpu, memory)).await;
         self.release(&b.name).await;
@@ -1463,14 +1755,14 @@ impl Isolation for Fargate {
     /// The job's task takes its tree from the build's files: its own bundle carries the env and
     /// where they are (a presigned GET, there with the env's values and never in `RunTask`).
     async fn create(&self, job: &Job, from: &BuildRef) -> anyhow::Result<()> {
-        closed_refused(job)?;
+        let (closed, image, way_out) = self.closed_for(job)?;
         let files = self.build_key(from).await.context("the build isn't kept any more")?;
-        let (template, task_def, cpu, memory) = self.sized(job, Variant::Run).await?;
-        let env: BTreeMap<String, String> = job.env.iter().cloned().collect();
+        let (template, task_def, cpu, memory) = self.sized(job, &image, Variant::Run).await?;
+        let env: BTreeMap<String, String> = job.env.iter().cloned().chain(way_out).collect();
         let bundle = format!("{}-{}", job.name, crate::docker::random_suffix());
         let url = self.s3.signed_url(Method::GET, &files, self.cfg.url_expiry).await.context("signing the build's URL")?.to_string();
         self.upload_from_build(&bundle, env, roll_fetch::BuildFiles { url, max_bytes: self.cfg.build_max_bytes }).await?;
-        let p = Prepared { kind: job.kind, bundle, template, task_def, run: job.run.clone(), cpu, memory, deadline: job.deadline, keep: false, files: Some(files), cache: None };
+        let p = Prepared { kind: job.kind, bundle, template, task_def, run: job.run.clone(), cpu, memory, deadline: job.deadline, keep: false, files: Some(files), cache: None, closed };
         self.set_prepared(&job.name, p).await;
         Ok(())
     }

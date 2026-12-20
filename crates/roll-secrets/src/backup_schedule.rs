@@ -209,6 +209,10 @@ impl Secrets {
         if !self.maker_reaches(&by, &[(Action::Admin, Scope::whole(project)), (Action::Reveal, Scope::whole(project))])? {
             return Err(Error::Forbidden(format!("{by} set this schedule up and may no longer manage and read the whole project: an admin sets it up again")));
         }
+        // Its lasting approval in an environment that asks ended (lasting.rs).
+        if let Some(why) = self.lasting_lapsed("backup", project, None)? {
+            return Err(Error::Forbidden(why));
+        }
         // The bucket may have left the project since.
         if !self.members(project)?.contains(&("bucket".to_string(), bucket.clone())) {
             return Err(Error::BadRequest(self.not_linkable(project, "bucket", &bucket)));

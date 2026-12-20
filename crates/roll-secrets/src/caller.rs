@@ -509,9 +509,12 @@ impl Secrets {
                 |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?)),
             )
         })?;
-        let mut dead = crate::exports::Dead::default();
+        let mut dead = crate::exports::Dead { uses: Some(self.lasting_uses_handle()), ..Default::default() };
+        let now = self.db.now_ms()?;
         for (env, path, to, by, project, slug) in rows {
-            if !self.maker_stands(&by, &[(Action::Admin, Scope::at(&project, &slug, &path))])? {
+            // Its lasting approval ended (lasting.rs): it counts for nothing until it's renewed.
+            let lapsed = self.db.read(|c| crate::lasting::lapsed(c, "export", &crate::lasting::export_id(&to, &path), Some(&env), now))?.is_some();
+            if lapsed || !self.maker_stands(&by, &[(Action::Admin, Scope::at(&project, &slug, &path))])? {
                 dead.exports.insert((env, path, to));
             }
         }

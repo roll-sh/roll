@@ -1388,6 +1388,13 @@ pub(super) fn mask_digest(s: &Settings, res: &ResourceRow) -> String {
 pub(super) fn rules_digest(s: &Settings, key: &str) -> String {
     let subset = key.strip_prefix("postgres:").is_some_and(|parent| s.mode_of(Kind::Postgres, parent) == Some(Mode::Subset));
     let mut all = s.masking.get(key).cloned().unwrap_or_default();
+    // Masked with no rules (what's masked by default, docs/previews.md "Safe by default"): a
+    // digest of its own, so a branch made before that was the default (handed over as it was) is
+    // made again, masked.
+    let by_default = key.split_once(':').and_then(|(k, parent)| Some((Kind::parse(k).ok()?, parent))).is_some_and(|(kind, parent)| s.mode_of(kind, parent).is_some_and(|mode| s.masks(kind, parent, mode)));
+    if all.is_empty() && by_default {
+        all.insert("\0by_default".into(), String::new());
+    }
     if subset {
         all.insert("\0subset".into(), serde_json::to_string(&s.subset.get(key).cloned().unwrap_or_default()).unwrap_or_default());
     }

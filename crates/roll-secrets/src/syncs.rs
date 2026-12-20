@@ -1569,6 +1569,11 @@ impl Secrets {
         if let Err(Error::Forbidden(why)) = &caller {
             self.note_unreachable(&r.project, &r.info.environment, &r.info.path, &r.info.created_by, &format!("sync:{}", r.info.id), why);
         }
+        // Its lasting approval ended (lasting.rs): it pushes nothing until its maker renews it.
+        let caller = caller.and_then(|c| match self.lasting_lapsed("sync", &r.info.id, None)? {
+            Some(why) => Err(Error::Forbidden(why)),
+            None => Ok(c),
+        });
         // What the sync made at its target (its stamps' names for one from before the record), and
         // what a deleted sync of this project made at exactly the same place (same kind, folder
         // and target) in the last TOMBSTONE_DAYS: a sync made again (a stopped one's remedy, a

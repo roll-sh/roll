@@ -3829,7 +3829,6 @@ async fn a_loopback_remote_reads_exactly_as_the_local_request() {
         ("POST", "_terms_enum", r#"{"field":"tag"}"#),
         ("POST", "_graph/explore", r#"{"query":{"match_all":{}},"controls":{"use_significance":false,"sample_size":100},"vertices":[{"field":"tag","min_doc_count":1,"shard_min_doc_count":1}]}"#),
         ("GET", "_mvt/loc/0/0/0", ""),
-        ("POST", "_count", r#"{"query":{"match_all":{}}}"#),
     ] {
         for (reader, who) in [
             ("a reader", Sender::Auth(Some(basic("full")))),
@@ -3859,6 +3858,25 @@ async fn a_loopback_remote_reads_exactly_as_the_local_request() {
         let r = search_es::handle(&c, req).await;
         let text = String::from_utf8_lossy(&r.body).into_owned();
         assert!(r.status == 403 && !text.contains(r#""keyword""#) && !text.contains(r#""name""#), "a linked cluster's request naming a loopback, {uri}: {} {text}", r.status);
+    }
+
+    // (A count too: the search family reads no loopback for a linked cluster's request.)
+    for index in ["loop:items", "loop:other"] {
+        let mut req = EsRequest::json("POST", &format!("/{index}/_count"), r#"{"query":{"match_all":{}}}"#.to_string());
+        req.headers.push(("Authorization".into(), link_key.clone()));
+        req.headers.push(("x-roll-remote-access".into(), access.to_string()));
+        let r = search_es::handle(&c, req).await;
+        let text = String::from_utf8_lossy(&r.body).into_owned();
+        assert!(r.status == 403 && !text.contains(r#""count""#), "a linked cluster's count naming a loopback, {index}: {} {text}", r.status);
+    }
+
+    // A count crosses a link as a search does: beside one that can't be reached (skipped, the
+    // default) the loopback's part is counted, under the reader's own role query.
+    for (reader, who, n) in [("a reader", Sender::Auth(Some(basic("full"))), 4), ("a role query", Sender::Auth(Some(basic("dls"))), 2)] {
+        for index in ["loop:items,far:items", "*:items"] {
+            let (s, text) = send(&c, "POST", &format!("/{index}/_count"), r#"{"query":{"match_all":{}}}"#, &who).await;
+            assert!(s == 200 && text.contains(&format!(r#""count":{n},"#)), "a count over a loopback and a link that is skipped, {reader}, {index}: {s} {text}");
+        }
     }
 
     // `_terms_enum` crosses no remote: a link named alone is refused by name, as it was.
