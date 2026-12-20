@@ -677,6 +677,16 @@ impl Host {
             | Command::MessageEdit { attachments: Some(attachments), .. } => attachments::check(attachments)?,
             _ => {}
         }
+        // An agent's command (`agent:<name>`) never runs a turn above `auto_edit`, whoever's
+        // thread it reaches (agent_proto::feature::AGENT_CEILING): a fork of a `full_access`
+        // thread gets `auto_edit`, and a message or an edit to one lowers it first.
+        let agent_sender = by.starts_with("agent:");
+        if agent_sender
+            && let Command::MessageSend { thread, .. } | Command::MessageEdit { thread, .. } = &command
+            && self.stored_thread(thread)?.runtime_mode == RuntimeMode::FullAccess
+        {
+            self.thread_configure(thread, None, None, None, None, None, Some(RuntimeMode::AutoEdit), None).await?;
+        }
         match command {
             Command::ProjectAdd { background: true, path, name, clone: Some(repo) } => self.start_clone(path, name, repo, grant).await,
             Command::ProjectAdd { path, name, clone, .. } => self.project_add(path, name, clone, grant).await,
@@ -720,8 +730,12 @@ impl Host {
                     model,
                     effort,
                     options: ModelOptions::new(),
-                    // The relay's to decide (`full_access` on the bot's own sandbox); its agents inherit it.
-                    runtime_mode: runtime_mode.unwrap_or(RuntimeMode::AutoEdit),
+                    // The relay's to decide (`full_access` on the bot's own sandbox); its agents
+                    // inherit it. Never `full_access` where agents run as this daemon's own user.
+                    runtime_mode: match runtime_mode.unwrap_or(RuntimeMode::AutoEdit) {
+                        RuntimeMode::FullAccess if crate::user::agent().is_none() => RuntimeMode::AutoEdit,
+                        mode => mode,
+                    },
                     interaction_mode: InteractionMode::Default,
                     worktree: true,
                     title: Some(title),
@@ -732,7 +746,7 @@ impl Host {
             Command::ThreadConfigure { thread, title, provider, model, effort, options, runtime_mode, interaction_mode } => {
                 self.thread_configure(&thread, title, provider, model, effort, options, runtime_mode, interaction_mode).await
             }
-            Command::ThreadFork { thread, at, worktree } => self.thread_fork(&thread, at, worktree).await,
+            Command::ThreadFork { thread, at, worktree } => self.thread_fork(&thread, at, worktree, agent_sender).await,
             Command::ThreadArchive { thread } => self.thread_archive(&thread, true).await,
             Command::ThreadUnarchive { thread } => self.thread_archive(&thread, false).await,
             Command::ThreadDelete { thread } => {

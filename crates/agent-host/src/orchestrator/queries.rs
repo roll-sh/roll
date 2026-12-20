@@ -89,7 +89,7 @@ impl Host {
     pub(crate) async fn fs_read(&self, project: &ProjectId, path: &str) -> Res<Reply> {
         let root = PathBuf::from(&self.project(project)?.path);
         let file = fs::resolve(&root, path).await?;
-        Ok(Reply::File(fs::read(&file, path.to_string()).await?))
+        Ok(Reply::File(fs::read(&root, &file, path.to_string()).await?))
     }
 
     /// `fs.write`: a text file in the thread's workspace (T3's `projects.writeFile`).

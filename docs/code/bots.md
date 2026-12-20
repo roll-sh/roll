@@ -2476,22 +2476,37 @@ it.
 | The turn's API token (`agent:<handle>`, `turn_id`) | the provider process's MCP config | roll code's API, at the bot's ∩ the person's rights | new; works until 10 minutes after the turn's end (its report), deleted a day later |
 | The turn's platform grant (`rlt_…`, a workload grant, §5.14) | the provider process's MCP config (`platform`), never a child's config | roll's `/v1/mcp` only (its audience), at the bot's setting ∩ the person's session now | new; its secret deleted at the turn's end |
 
-**Two users on sandboxes** (docs/code/agents.md, "Two users"). On roll's sandbox image the daemon
-is `roll` and providers, terminals, everything they start and git are `agent`. The daemon's data
-(`agent.db` with the seal key and the endpoint keys sealed to it, the lowered modes of bots'
-turns, `config.toml`) is `roll`'s, 0700, so an injected command or an `auto_edit` edit can't read
-or change it, and can't read the daemon's `/proc` (its memory holds the `rlm_`). Every child goes
-through `user::confine` (the agent's ids, no capabilities, no `ROLL_*` variables); the daemon keeps
-only CAP_SETUID, CAP_SETGID and CAP_KILL to start them. A daemon that couldn't switch users runs
-as one user and doesn't name the `isolated` feature, and a bot's turn gets `full_access` only on a
-daemon that named it. Still open from the first design (accepted for now):
+**Two users on sandboxes** (docs/code/agents.md, "Two users"). On roll's sandbox image, a home
+the daemon lays out itself runs the daemon as `roll` and providers, terminals, everything they
+start and git as `agent`. The daemon's data (`agent.db` with the seal key and the endpoint keys
+sealed to it, the lowered modes of bots' turns, `config.toml`) is `roll`'s, 0700, so an injected
+command or an `auto_edit` edit can't read or change it, and can't read the daemon's `/proc` (its
+memory holds the `rlm_`). Every child goes through `user::confine` (the agent's ids, no
+capabilities, no `ROLL_*` variables); the daemon keeps only CAP_SETUID, CAP_SETGID and CAP_KILL
+to start them. A home an older image laid out stays one user, as does a daemon that couldn't
+switch users: as `roll` with no capability, never root, and without the `isolated` feature. A
+bot's turn gets `full_access` only on a daemon that named it, and such a daemon never runs a
+`bot.start` in `full_access`. An agent's fork, message or edit never runs a turn above
+`auto_edit` (`feature::AGENT_CEILING`), whoever's thread it reaches. The container's env (the
+owner's keys, copied secrets) reaches only what agents run, never names that make programs load
+code.
+
+Accepted for now:
 - an `rlg_` grant is in the environment of the git process that uses it, which runs as `agent`
   (it works in the agent's repository), so another of the agent's processes can read it there
-  for that git's few seconds. Moving `git push` to the daemon's own user needs the repository
-  readable by `roll` without `safe.directory` trusting the agent's config and hooks; until then
-  a grant stays one repo, one ref, ten minutes;
+  for that git's few seconds. It's the same trust as the agent, and a grant is one repo, one ref,
+  ten minutes;
 - `/proc` isn't mounted `hidepid=2`: the agent's processes see the daemon's command lines (which
   hold no credential: `roll-cli/tests/agent.rs` checks), never its environment or memory.
+
+Open before full access is turned on (#3086):
+- the relay's ceiling on its command frame, so a bot's trusted turn can fork and message its
+  own `full_access` threads; until then the daemon holds every agent sender to `auto_edit`
+  (#3116);
+- registry installs as the agent user in a staging directory, then published by the daemon
+  after a check: today their scripts run as `roll` (#3114);
+- the org pool's management API over a socket only `roll` can reach, or an endpoint that
+  authenticates the daemon: today it's loopback TCP behind the management key (#3115).
 
 On a person's own computer nothing changes: the person already trusts their own processes.
 

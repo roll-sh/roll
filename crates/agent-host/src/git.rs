@@ -1014,7 +1014,7 @@ async fn try_fast_forward(dir: &Path, grant: Option<&CodeGrant>) -> anyhow::Resu
         None => {
             let mut fetch = git(dir, &["fetch", "--progress", "--no-tags", "--", &remote]);
             // Never wait on a passphrase or a host key: there is nobody to answer.
-            if std::env::var_os("GIT_SSH_COMMAND").is_none() && config_value(dir, "core.sshCommand").await?.is_none() {
+            if crate::user::env_var_os("GIT_SSH_COMMAND").is_none() && config_value(dir, "core.sshCommand").await?.is_none() {
                 fetch = fetch.env("GIT_SSH_COMMAND", "ssh -o BatchMode=yes");
             }
             fetch

@@ -1,27 +1,35 @@
 //! Two users on roll's sandboxes (docs/code/agents.md, "Two users"; docs/code/bots.md §7.3).
 //!
 //! roll's sandbox image runs the daemon as `roll` and everything an agent can make run as a
-//! second user, `agent`: providers and what they start (shells, MCP servers), terminals, git and
-//! package installs. The daemon's data directory (`agent.db`, `config.toml`, the seal key and the
-//! endpoint keys sealed to it) is `roll`'s, 0700, so nothing a provider runs (an `auto_edit`
-//! edit, an injected command) can read or change it. What an agent works in (worktrees, clones,
-//! its own home with its provider logins) is `agent`'s.
+//! second user, `agent`: providers and what they start (shells, MCP servers), terminals and git.
+//! The daemon's data directory (`agent.db`, `config.toml`, the seal key and the endpoint keys
+//! sealed to it) is `roll`'s, 0700, so nothing a provider runs (an `auto_edit` edit, an injected
+//! command) can read or change it. What an agent works in (worktrees, clones, its own home with
+//! its provider logins) is `agent`'s.
+//!
+//! Only a fresh home gets two users: one whose data directory the daemon makes itself, marking it
+//! with a layout file ([`LAYOUT_FILE`]). A home an older image laid out for one user stays as it
+//! is (nothing in it moves or changes owner) and runs as `roll` alone; its `hello` doesn't name
+//! [`agent_proto::feature::ISOLATED`], so a bot's turn never gets full access there.
 //!
 //! The image sets `ROLL_AGENT_RUN_AS=agent` and starts `roll agent up` as root; [`enter`], first
-//! thing, drops it to `roll` keeping only CAP_SETUID and CAP_SETGID (to start children as
-//! `agent`) and CAP_KILL (to stop them), and moves the provider logins an older image left in
-//! `roll`'s home to the agent's, once. Where it can't switch users (the container took the
-//! capabilities away), the daemon runs as before, one user, says so once, and its `hello` doesn't
-//! name [`agent_proto::feature::ISOLATED`]: availability never depends on the capabilities. Every child the daemon starts for an agent goes through
-//! [`confine`]: the agent's uid and gid, no supplementary groups, no capabilities, no new
-//! privileges, and the daemon's environment without roll's own variables (`ROLL_*`: the machine
-//! token among them). A file the daemon itself makes or removes where an agent works goes
+//! thing, drops it to `roll`. With two users it keeps only CAP_SETUID and CAP_SETGID (to start
+//! children as `agent`) and CAP_KILL (to stop them); with one, nothing. Whatever goes wrong on
+//! the way ends as `roll` with every capability cleared and no new privileges, or not at all:
+//! never root. The container's env is the tenant's (the owner's provider keys, copied secrets):
+//! the root step hands it over in a memfd and starts the daemon again with a fixed env of its own
+//! and roll's `ROLL_*` variables; the tenant's goes only to what agents run ([`confine`]).
+//!
+//! Every child the daemon starts for an agent goes through [`confine`]: the agent's uid and gid,
+//! no supplementary groups, no capabilities, no new privileges, the tenant's env and none of
+//! roll's own variables. A file the daemon itself makes or opens where an agent works goes
 //! through [`as_agent`], with the agent's file system identity, so a symlink an agent planted
-//! can't lead the daemon's write into its own data.
+//! can't lead the daemon into its own data.
 //!
 //! Without `ROLL_AGENT_RUN_AS` (a person's own `roll agent up`) nothing here does anything: one
 //! user, as before.
 
+use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 
@@ -29,6 +37,15 @@ use std::sync::OnceLock;
 pub const RUN_AS: &str = "ROLL_AGENT_RUN_AS";
 /// The daemon's own user (`roll` when unset), which [`enter`] drops to from root.
 pub const DAEMON_USER: &str = "ROLL_AGENT_DAEMON_USER";
+/// The memfd that carries the tenant's env from the root step to the daemon.
+pub const TENANT_FD: &str = "ROLL_AGENT_TENANT_FD";
+/// The file in the daemon's data directory that says the home was laid out for two users.
+pub const LAYOUT_FILE: &str = "layout";
+const LAYOUT: &str = "two-users 1\n";
+/// The daemon's own `PATH` on the image.
+const DAEMON_PATH: &str = "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin";
+/// Who and where a process is: set by the daemon for itself and its children, never the tenant's.
+const IDENTITY: &[&str] = &["HOME", "USER", "LOGNAME", "SHELL", "MAIL", "PWD", "OLDPWD", "SHLVL", "_"];
 
 /// The user agents run as.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -42,6 +59,52 @@ pub struct Agent {
 }
 
 static AGENT: OnceLock<Agent> = OnceLock::new();
+/// The tenant's env, once [`enter`] took it from the container's (image only).
+static TENANT: OnceLock<Vec<(OsString, OsString)>> = OnceLock::new();
+/// The memfd it came in, kept (close-on-exec) for the daemon's own start again.
+static TENANT_MEMFD: OnceLock<i32> = OnceLock::new();
+
+/// A variable of the tenant's env (on the image), else of this process's.
+pub fn env_var_os(name: &str) -> Option<OsString> {
+    if let Some(t) = TENANT.get()
+        && let Some((_, v)) = t.iter().rev().find(|(k, _)| k == name)
+    {
+        return Some(v.clone());
+    }
+    std::env::var_os(name)
+}
+
+/// [`env_var_os`] as UTF-8.
+pub fn env_var(name: &str) -> Option<String> {
+    env_var_os(name).and_then(|v| v.into_string().ok())
+}
+
+/// Gives a child the daemon runs for itself (1Password's `op`, a registry install) the tenant's
+/// env, under what the caller set. A no-op off the image.
+pub fn tenant_env(cmd: &mut std::process::Command) {
+    if let Some(t) = TENANT.get() {
+        let set: Vec<OsString> = cmd.get_envs().map(|(k, _)| k.to_os_string()).collect();
+        for (k, v) in t {
+            if !set.contains(k) {
+                cmd.env(k, v);
+            }
+        }
+    }
+}
+
+/// The tenant's env from the container's: everything but roll's own variables, who and where
+/// the process is, and names that make programs load code (said by name, never value).
+fn tenant_of(vars: impl Iterator<Item = (OsString, OsString)>) -> Vec<(OsString, OsString)> {
+    vars.filter(|(k, _)| {
+        let name = k.to_string_lossy();
+        if agent_proto::sandbox_env_injects(&name) {
+            eprintln!("roll agent: {name} is left out of what agents run: it makes programs load code");
+            return false;
+        }
+        !name.starts_with("ROLL_") && !IDENTITY.contains(&name.as_ref())
+    })
+    .collect()
+}
 
 /// The agent user, when this daemon runs agents as one.
 pub fn agent() -> Option<&'static Agent> {
@@ -78,12 +141,20 @@ pub fn install(agent: Agent) -> anyhow::Result<()> {
 /// Makes `cmd` start as the agent user (a no-op without one). Call it on every child the daemon
 /// starts for an agent; it keeps what the caller set in the child's environment.
 pub fn confine(cmd: &mut std::process::Command) {
+    if TENANT.get().is_some() {
+        // On the image: none of roll's own variables, and the tenant's env under the caller's.
+        let set: Vec<OsString> = cmd.get_envs().map(|(k, _)| k.to_os_string()).collect();
+        for (k, _) in std::env::vars_os() {
+            if k.to_string_lossy().starts_with("ROLL_") && !set.contains(&k) {
+                cmd.env_remove(&k);
+            }
+        }
+        tenant_env(cmd);
+    }
     #[cfg(target_os = "linux")]
     if let Some(a) = agent() {
         linux::confine(cmd, a);
     }
-    #[cfg(not(target_os = "linux"))]
-    let _ = cmd;
 }
 
 /// [`confine`] for a tokio command.
@@ -149,50 +220,57 @@ pub async fn rename(from: &Path, to: &Path) -> std::io::Result<()> {
 }
 
 /// At the start of `roll agent up`, before any other thread exists. Without
-/// `ROLL_AGENT_RUN_AS` it does nothing. As root it drops to the daemon's user keeping the three
-/// capabilities and starts this program again (which comes back here as that user); as that
-/// user it keeps those three and no more, installs the agent user, makes its home and moves an
-/// older image's logins into it. When it can't (no capabilities, no such user) the daemon runs
-/// as one user, as before: it says so on stderr and goes on ([`enter_as`]).
-pub fn enter() {
+/// `ROLL_AGENT_RUN_AS` it does nothing. As root it drops to the daemon's user and starts this
+/// program again with a fixed env (the tenant's in a memfd), which comes back here as that user:
+/// on a fresh home it keeps the three capabilities, installs the agent user and makes its home;
+/// anywhere else it runs as one user with nothing. An error only when the process couldn't end
+/// as the daemon's user with no capability: it mustn't start then.
+pub fn enter() -> anyhow::Result<()> {
+    take_tenant();
     let Some(name) = std::env::var(RUN_AS).ok().filter(|n| !n.trim().is_empty()) else {
-        return;
+        return Ok(());
     };
     let daemon = std::env::var(DAEMON_USER).ok().filter(|n| !n.trim().is_empty()).unwrap_or_else(|| "roll".into());
-    if !enter_as(name.trim(), daemon.trim()) {
-        // SAFETY: before any other thread exists (`roll`'s main calls this first). A start again
-        // (the login's handover) then doesn't try, or say it, a second time.
-        unsafe { std::env::remove_var(RUN_AS) };
+    #[cfg(target_os = "linux")]
+    {
+        linux::enter(name.trim(), daemon.trim())
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        eprintln!("roll agent: {RUN_AS}={name} needs Linux: agents run as this daemon's own user");
+        Ok(())
     }
 }
 
-/// [`enter`] for `agent` and `daemon`: whether agents now run as `agent`. `false` leaves the
-/// process as it found it (one user, its own `HOME`) and says why on stderr. A container left as
-/// root without capabilities can't even read `roll`'s home: it runs in root's.
-pub fn enter_as(agent: &str, daemon: &str) -> bool {
+/// The tenant's env from the root step's memfd ([`TENANT_FD`]), when there is one: read whole,
+/// then kept close-on-exec so nothing the daemon starts inherits it.
+fn take_tenant() {
     #[cfg(target_os = "linux")]
-    let tried = linux::enter(agent, daemon);
-    #[cfg(not(target_os = "linux"))]
-    let tried: anyhow::Result<()> = Err(anyhow::anyhow!("that needs Linux"));
-    match tried {
-        Ok(()) => true,
-        Err(e) => {
-            eprintln!(
-                "roll agent: agents run as this daemon's own user, not {agent} ({e:#}). Running them as {agent} needs `roll agent up` started as root with CAP_SETUID, CAP_SETGID and CAP_KILL; until then a bot's turn here never gets full access"
-            );
-            false
+    if let Some(fd) = std::env::var(TENANT_FD).ok().and_then(|v| v.parse::<i32>().ok()).filter(|fd| *fd > 2) {
+        match linux::read_memfd(fd) {
+            Ok(vars) => {
+                let _ = TENANT.set(vars);
+                let _ = TENANT_MEMFD.set(fd);
+            }
+            Err(e) => eprintln!("roll agent: the container's env didn't come through ({e}): agents run without it"),
         }
     }
 }
 
 /// Before the daemon execs itself again (`roll agent up` handing its login over without
-/// `ROLL_AGENT_TOKEN`): keeps the three capabilities across that one exec, on this thread, the
-/// one that execs. The new process comes back through [`enter`], which drops them from what it
-/// starts again. A no-op without an agent user.
+/// `ROLL_AGENT_TOKEN`): the tenant's memfd stays open across that exec, and with two users the
+/// three capabilities too, on this thread, the one that execs. The new process comes back
+/// through [`enter`].
 pub fn keep_across_exec() -> anyhow::Result<()> {
     #[cfg(target_os = "linux")]
-    if agent().is_some() {
-        return linux::keep_across_exec();
+    {
+        if let Some(fd) = TENANT_MEMFD.get() {
+            // SAFETY: fcntl on the memfd this process holds.
+            unsafe { libc::fcntl(*fd, libc::F_SETFD, 0) };
+        }
+        if agent().is_some() {
+            return linux::keep(linux::KEEP);
+        }
     }
     Ok(())
 }
@@ -201,40 +279,19 @@ pub fn keep_across_exec() -> anyhow::Result<()> {
 mod linux {
     use super::Agent;
     use anyhow::{Context, bail, ensure};
-    use std::ffi::{CStr, CString, OsStr};
+    use std::ffi::{CStr, CString, OsStr, OsString};
+    use std::io::Write;
+    use std::os::fd::FromRawFd;
     use std::os::unix::ffi::OsStrExt;
-    use std::os::unix::fs::{MetadataExt, PermissionsExt};
+    use std::os::unix::fs::{DirBuilderExt, FileExt, MetadataExt, OpenOptionsExt, PermissionsExt};
     use std::os::unix::process::CommandExt;
     use std::path::{Path, PathBuf};
 
-    const CAP_CHOWN: u32 = 0;
     const CAP_KILL: u32 = 5;
     const CAP_SETGID: u32 = 6;
     const CAP_SETUID: u32 = 7;
-    /// What the daemon keeps.
-    const KEEP: u64 = (1 << CAP_KILL) | (1 << CAP_SETGID) | (1 << CAP_SETUID);
-    /// Kept only until an older image's logins are the agent's ([`move_logins`]), when the
-    /// container has it.
-    const CHOWN: u64 = 1 << CAP_CHOWN;
-
-    /// What providers keep in the home (their logins, settings and sessions), and git's identity.
-    /// An older image ran agents as `roll`, so they're in `roll`'s home.
-    const LOGINS: &[&str] = &[
-        ".claude",
-        ".claude.json",
-        ".codex",
-        ".config/opencode",
-        ".local/share/opencode",
-        ".local/state/opencode",
-        ".pi",
-        ".muse",
-        ".config/muse",
-        ".gemini",
-        ".cursor",
-        ".agents",
-        ".gitconfig",
-        ".config/git",
-    ];
+    /// What the daemon keeps with two users.
+    pub(super) const KEEP: u64 = (1 << CAP_KILL) | (1 << CAP_SETGID) | (1 << CAP_SETUID);
 
     fn cvt(ret: libc::c_long) -> std::io::Result<libc::c_long> {
         if ret < 0 { Err(std::io::Error::last_os_error()) } else { Ok(ret) }
@@ -257,7 +314,7 @@ mod linux {
     const CAP_V3: u32 = 0x2008_0522;
 
     /// This thread's capabilities: (effective, permitted, inheritable).
-    fn capget() -> std::io::Result<(u64, u64, u64)> {
+    pub(super) fn capget() -> std::io::Result<(u64, u64, u64)> {
         let mut header = CapHeader { version: CAP_V3, pid: 0 };
         let mut data = [CapData::default(); 2];
         // SAFETY: a v3 header and the two data structs v3 reads into.
@@ -278,10 +335,19 @@ mod linux {
         Ok(())
     }
 
-    fn prctl(option: libc::c_int, arg: libc::c_ulong) -> std::io::Result<()> {
+    fn prctl(option: libc::c_int, arg: libc::c_ulong) -> std::io::Result<libc::c_long> {
         // SAFETY: prctl with integer arguments.
-        cvt(unsafe { libc::prctl(option, arg, 0 as libc::c_ulong, 0 as libc::c_ulong, 0 as libc::c_ulong) }.into())?;
-        Ok(())
+        cvt(unsafe { libc::prctl(option, arg, 0 as libc::c_ulong, 0 as libc::c_ulong, 0 as libc::c_ulong) }.into())
+    }
+
+    fn ambient(op: libc::c_int, cap: u32) -> std::io::Result<libc::c_long> {
+        // SAFETY: prctl with integer arguments.
+        cvt(unsafe { libc::prctl(libc::PR_CAP_AMBIENT, op as libc::c_ulong, cap as libc::c_ulong, 0 as libc::c_ulong, 0 as libc::c_ulong) }.into())
+    }
+
+    fn root() -> bool {
+        // SAFETY: plain getters.
+        unsafe { libc::geteuid() == 0 || libc::getuid() == 0 }
     }
 
     /// A user from the system's user database.
@@ -301,145 +367,269 @@ mod linux {
         Ok(Agent { name: name.into(), uid: pwd.pw_uid, gid: pwd.pw_gid, home: text(pwd.pw_dir), shell: text(pwd.pw_shell) })
     }
 
+    fn say(agent: &str, why: &anyhow::Error) {
+        eprintln!("roll agent: agents run as this daemon's own user, not {agent}: {why:#}. A bot's turn here never gets full access.");
+    }
+
     pub(super) fn enter(name: &str, daemon_name: &str) -> anyhow::Result<()> {
+        if root() {
+            let daemon = lookup(daemon_name).with_context(|| format!("`roll agent up` started as root drops to {daemon_name}"))?;
+            ensure!(daemon.uid != 0, "{daemon_name} is root");
+            let agent = match ready_to_isolate(name, &daemon) {
+                Ok(a) => Some(a),
+                Err(e) => {
+                    say(name, &e);
+                    None
+                }
+            };
+            let failed = become_daemon(&daemon, agent.as_ref());
+            // It stopped part-way: whatever this process is now, it ends as the daemon's user
+            // with nothing, or doesn't start.
+            say(name, &failed);
+            lockdown(Some(&daemon)).context("dropping to the daemon's user")?;
+            return Ok(());
+        }
+        // After the drop (or started as the daemon's user): the tenant's env came in the memfd,
+        // else it's this process's own (no root step to keep it from).
+        if super::TENANT.get().is_none() {
+            let _ = super::TENANT.set(super::tenant_of(std::env::vars_os()));
+        }
+        match isolate(name, daemon_name) {
+            Ok(()) => Ok(()),
+            Err(e) => {
+                say(name, &e);
+                lockdown(None).context("dropping every capability")
+            }
+        }
+    }
+
+    /// What the root step can check before it drops: the users, and that it can keep the three.
+    fn ready_to_isolate(name: &str, daemon: &Agent) -> anyhow::Result<Agent> {
         let agent = lookup(name)?;
+        ensure!(agent.uid != 0 && agent.uid != daemon.uid, "{} can't be both or root", agent.name);
+        let (_, permitted, _) = capget()?;
+        ensure!(permitted & KEEP == KEEP, "the container doesn't allow CAP_SETUID, CAP_SETGID and CAP_KILL");
+        Ok(agent)
+    }
+
+    /// From root to the daemon's user (keeping the three across one exec, ambient, when `agent`
+    /// is set; nothing otherwise), started again with a fixed env and the tenant's in a memfd.
+    /// Returns only when something failed.
+    fn become_daemon(daemon: &Agent, agent: Option<&Agent>) -> anyhow::Error {
+        let run = || -> anyhow::Result<std::convert::Infallible> {
+            let keep = if agent.is_some() { KEEP } else { 0 };
+            let tenant = write_memfd(&super::tenant_of(std::env::vars_os())).context("handing the container's env over")?;
+            // The bounding set too, where the container lets this process (CAP_SETPCAP).
+            for cap in (0..64).filter(|c| keep & (1 << c) == 0) {
+                let _ = prctl(libc::PR_CAPBSET_DROP, cap);
+            }
+            let groups = [agent.map_or(daemon.gid, |a| a.gid)];
+            // SAFETY: syscalls on this, the only, thread (`enter` runs before the runtime starts);
+            // glibc applies the id changes to every thread anyway.
+            unsafe {
+                prctl(libc::PR_SET_KEEPCAPS, u64::from(keep != 0) as libc::c_ulong)?;
+                cvt(libc::setgroups(1, groups.as_ptr()).into()).context("setgroups")?;
+                cvt(libc::setresgid(daemon.gid, daemon.gid, daemon.gid).into()).context("setresgid")?;
+                cvt(libc::setresuid(daemon.uid, daemon.uid, daemon.uid).into()).context("setresuid")?;
+            }
+            if keep != 0 {
+                self::keep(keep)?;
+            } else {
+                clear()?;
+            }
+            prctl(libc::PR_SET_NO_NEW_PRIVS, 1)?;
+            let mut cmd = std::process::Command::new("/proc/self/exe");
+            cmd.args(std::env::args_os().skip(1)).env_clear();
+            for (k, v) in std::env::vars_os().filter(|(k, _)| k.to_string_lossy().starts_with("ROLL_")) {
+                cmd.env(k, v);
+            }
+            if agent.is_none() {
+                // One user: the start again doesn't try (or say it) a second time.
+                cmd.env_remove(super::RUN_AS);
+            }
+            cmd.env("PATH", super::DAEMON_PATH)
+                .env("LANG", "C.UTF-8")
+                .env("HOME", &daemon.home)
+                .env("USER", &daemon.name)
+                .env("LOGNAME", &daemon.name)
+                .env("SHELL", &daemon.shell)
+                .env(super::TENANT_FD, tenant.to_string());
+            if let Some(arg0) = std::env::args_os().next() {
+                cmd.arg0(arg0);
+            }
+            Err(anyhow::Error::new(cmd.exec()).context("starting roll again as the daemon's user"))
+        };
+        match run() {
+            Ok(never) => match never {},
+            Err(e) => e,
+        }
+    }
+
+    /// The tenant's env in a memfd (`NAME=value\0` each), at its start, open across exec.
+    fn write_memfd(vars: &[(OsString, OsString)]) -> std::io::Result<i32> {
+        let mut blob = Vec::new();
+        for (k, v) in vars {
+            blob.extend_from_slice(k.as_bytes());
+            blob.push(b'=');
+            blob.extend_from_slice(v.as_bytes());
+            blob.push(0);
+        }
+        // SAFETY: a NUL-terminated name and no flags (not close-on-exec: the daemon's start again reads it).
+        let fd = cvt(unsafe { libc::memfd_create(c"roll-tenant-env".as_ptr(), 0) }.into())? as i32;
+        // SAFETY: the memfd we just made; nothing else owns it until the exec.
+        let mut f = std::mem::ManuallyDrop::new(unsafe { std::fs::File::from_raw_fd(fd) });
+        f.write_all(&blob)?;
+        Ok(fd)
+    }
+
+    /// The tenant's env from the memfd `fd` (read from its start, at most 4 MiB), which goes
+    /// close-on-exec and stays open for [`super::keep_across_exec`].
+    pub(super) fn read_memfd(fd: i32) -> std::io::Result<Vec<(OsString, OsString)>> {
+        // SAFETY: the memfd the root step made for this process; kept open (ManuallyDrop).
+        let f = std::mem::ManuallyDrop::new(unsafe { std::fs::File::from_raw_fd(fd) });
+        let mut blob = Vec::new();
+        let mut at = 0u64;
+        let mut chunk = vec![0u8; 64 << 10];
+        loop {
+            let n = f.read_at(&mut chunk, at)?;
+            if n == 0 {
+                break;
+            }
+            at += n as u64;
+            if at > 4 << 20 {
+                return Err(std::io::Error::other("more than 4 MiB"));
+            }
+            blob.extend_from_slice(&chunk[..n]);
+        }
+        // SAFETY: fcntl on that descriptor.
+        cvt(unsafe { libc::fcntl(fd, libc::F_SETFD, libc::FD_CLOEXEC) }.into())?;
+        Ok(blob
+            .split(|b| *b == 0)
+            .filter_map(|kv| {
+                let at = kv.iter().position(|b| *b == b'=')?;
+                Some((OsStr::from_bytes(&kv[..at]).to_os_string(), OsStr::from_bytes(&kv[at + 1..]).to_os_string()))
+            })
+            .filter(|(k, _)| !k.is_empty())
+            .collect())
+    }
+
+    /// As the daemon's user after the drop: two users on a fresh home ([`layout`]), keeping the
+    /// three capabilities; an error leaves the caller to [`lockdown`].
+    fn isolate(name: &str, daemon_name: &str) -> anyhow::Result<()> {
         let daemon = lookup(daemon_name)?;
-        ensure!(agent.uid != 0 && daemon.uid != 0, "neither the daemon nor agents run as root");
-        ensure!(agent.uid != daemon.uid, "{} and {} are the same user: agents would reach the daemon's data", agent.name, daemon.name);
+        let agent = lookup(name)?;
+        ensure!(agent.uid != 0 && daemon.uid != 0 && agent.uid != daemon.uid, "{} and {} must be two users, neither root", agent.name, daemon.name);
         // SAFETY: plain getters.
         let (euid, uid) = unsafe { (libc::geteuid(), libc::getuid()) };
-        // Everything is checked before anything changes: a refusal leaves the process as it was.
+        ensure!(euid == daemon.uid && uid == daemon.uid, "it runs as neither root nor {}", daemon.name);
         let (_, permitted, _) = capget()?;
         ensure!(permitted & KEEP == KEEP, "this process lacks CAP_SETUID, CAP_SETGID or CAP_KILL");
-        if euid == 0 || uid == 0 {
-            become_daemon(&daemon, &agent, permitted & CHOWN)?;
-        }
-        ensure!(euid == daemon.uid && uid == daemon.uid, "it runs as neither root nor {}", daemon.name);
+        let data = crate::config::default_home()?;
+        let fresh = match layout(&data)? {
+            Layout::Fresh => true,
+            Layout::TwoUsers => false,
+            Layout::OneUser => bail!("{} was laid out for one user by an older image, and stays so (a new sandbox gets two)", data.display()),
+        };
         // The daemon reads what agents make (file browsing, logos) through the agent's group.
-        // SAFETY: getgroups into a buffer of its length.
-        let mut groups = vec![0 as libc::gid_t; 256];
-        let n = cvt(unsafe { libc::getgroups(groups.len() as libc::c_int, groups.as_mut_ptr()) }.into())? as usize;
-        if !groups[..n].contains(&agent.gid) {
-            let set = [agent.gid];
-            // SAFETY: one gid; nothing but this thread exists yet.
-            cvt(unsafe { libc::setgroups(1, set.as_ptr()) }.into())?;
-        }
+        let groups = [agent.gid];
+        // SAFETY: one gid; nothing but this thread exists yet.
+        cvt(unsafe { libc::setgroups(1, groups.as_ptr()) }.into())?;
         make_home(&daemon, &agent)?;
-        let (effective, _, _) = capget()?;
-        move_logins(&daemon, &agent, effective & CHOWN != 0);
+        if fresh {
+            write_layout(&data)?;
+        }
         // Keep the three, not across exec: nothing the daemon starts inherits them.
-        prctl(libc::PR_CAP_AMBIENT, libc::PR_CAP_AMBIENT_CLEAR_ALL as libc::c_ulong)?;
+        let _ = prctl(libc::PR_CAP_AMBIENT, libc::PR_CAP_AMBIENT_CLEAR_ALL as libc::c_ulong);
         capset(KEEP, KEEP, 0)?;
+        prctl(libc::PR_SET_NO_NEW_PRIVS, 1)?;
         super::install(agent)
     }
 
-    /// From root to the daemon's user, keeping the three capabilities (and `chown`, when the
-    /// container has it, for [`move_logins`]) across one exec of this program (ambient), which
-    /// then lands in [`enter`] again.
-    fn become_daemon(daemon: &Agent, agent: &Agent, chown: u64) -> anyhow::Result<()> {
-        let set = [agent.gid];
-        // SAFETY: syscalls on this, the only, thread (`enter` runs before the runtime starts);
-        // glibc applies the id changes to every thread anyway.
-        unsafe {
-            prctl(libc::PR_SET_KEEPCAPS, 1)?;
-            cvt(libc::setgroups(1, set.as_ptr()).into()).context("setgroups")?;
-            cvt(libc::setresgid(daemon.gid, daemon.gid, daemon.gid).into()).context("setresgid")?;
-            cvt(libc::setresuid(daemon.uid, daemon.uid, daemon.uid).into()).context("setresuid")?;
-        }
-        keep(KEEP | chown)?;
-        let mut cmd = std::process::Command::new("/proc/self/exe");
-        cmd.args(std::env::args_os().skip(1))
-            .env("HOME", &daemon.home)
-            .env("USER", &daemon.name)
-            .env("LOGNAME", &daemon.name)
-            .env("SHELL", &daemon.shell);
-        if let Some(arg0) = std::env::args_os().next() {
-            cmd.arg0(arg0);
-        }
-        Err(cmd.exec()).context("starting roll again as the daemon's user")
+    #[derive(Debug, PartialEq, Eq)]
+    pub(super) enum Layout {
+        /// No data directory yet: the daemon lays it out, for two users.
+        Fresh,
+        TwoUsers,
+        /// An older image's: one user, left as it is.
+        OneUser,
     }
 
-    /// The three in this thread's inheritable and ambient sets, so they survive its exec.
-    pub(super) fn keep_across_exec() -> anyhow::Result<()> {
-        keep(KEEP)
+    pub(super) fn layout(data: &Path) -> std::io::Result<Layout> {
+        match std::fs::symlink_metadata(data) {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Layout::Fresh),
+            Err(e) => Err(e),
+            Ok(m) if !m.is_dir() => Ok(Layout::OneUser),
+            Ok(_) => Ok(match std::fs::read_to_string(data.join(super::LAYOUT_FILE)) {
+                Ok(text) if text == super::LAYOUT => Layout::TwoUsers,
+                _ => Layout::OneUser,
+            }),
+        }
     }
 
-    fn keep(caps: u64) -> anyhow::Result<()> {
-        capset(caps, caps, caps)?;
-        for cap in (0..64).filter(|c| caps & (1 << c) != 0) {
-            // SAFETY: prctl with integer arguments.
-            cvt(unsafe { libc::prctl(libc::PR_CAP_AMBIENT, libc::PR_CAP_AMBIENT_RAISE as libc::c_ulong, cap as libc::c_ulong, 0 as libc::c_ulong, 0 as libc::c_ulong) }.into())
-                .context("raising the ambient capabilities")?;
-        }
+    /// The data directory, made with its layout file in a sibling and renamed into place, so a
+    /// stop half-way never leaves a data directory without one.
+    fn write_layout(data: &Path) -> anyhow::Result<()> {
+        let parent = data.parent().context("the data directory has no parent")?;
+        std::fs::create_dir_all(parent)?;
+        let staged = parent.join(format!(".roll-agent-layout-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&staged);
+        std::fs::DirBuilder::new().mode(0o700).create(&staged)?;
+        std::fs::OpenOptions::new().write(true).create_new(true).mode(0o600).open(staged.join(super::LAYOUT_FILE))?.write_all(super::LAYOUT.as_bytes())?;
+        std::fs::rename(&staged, data).with_context(|| format!("making {}", data.display()))?;
         Ok(())
     }
 
-    /// An older image's provider logins ([`LOGINS`]), from `roll`'s home into the agent's, once:
-    /// an entry the agent already has stays where it is, and one moved is gone from `roll`'s
-    /// home. Each goes through a staging name in the agent's home (`roll`'s, group agent), is
-    /// handed to the agent (chowned, or, without CAP_CHOWN, its group's and group-writable),
-    /// and the agent renames it into place; a start that stopped half-way carries on from the
-    /// staging name. Nothing in the daemon's data directory moves, and a file with another hard
-    /// link (which could be the daemon's) is never handed over. A failure is said, not fatal.
-    fn move_logins(daemon: &Agent, agent: &Agent, chown: bool) {
-        let data = crate::config::default_home().ok();
-        for rel in LOGINS {
-            let from = daemon.home.join(rel);
-            let to = agent.home.join(rel);
-            let staged = agent.home.join(format!(".roll-moving{}", rel.replace('/', "_")));
-            if data.as_ref().is_some_and(|d| from.starts_with(d) || d.starts_with(&from)) || from.starts_with(&agent.home) {
-                continue;
+    /// Ends as the daemon's user (from root: `daemon`) with no capability in any set where it can
+    /// (the bounding set needs CAP_SETPCAP), no supplementary group but its own and no new
+    /// privileges, checked; an error when that isn't so. Agents then run as that user.
+    pub(super) fn lockdown(daemon: Option<&Agent>) -> anyhow::Result<()> {
+        // SAFETY: before any other thread exists ([`super::enter`]).
+        unsafe { std::env::remove_var(super::RUN_AS) };
+        if root() {
+            let d = daemon.context("no user to drop to")?;
+            for cap in 0..64 {
+                let _ = prctl(libc::PR_CAPBSET_DROP, cap);
             }
-            let moved = (|| -> anyhow::Result<bool> {
-                if std::fs::symlink_metadata(&staged).is_err() {
-                    match std::fs::symlink_metadata(&from) {
-                        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(false),
-                        Err(e) => return Err(e.into()),
-                        Ok(_) if std::fs::symlink_metadata(&to).is_ok() => return Ok(false),
-                        Ok(_) => std::fs::rename(&from, &staged)?,
-                    }
-                }
-                hand_over(&staged, agent, chown)?;
-                let _as = FsIdentity::switch(agent.uid, agent.gid)?;
-                if let Some(parent) = to.parent() {
-                    std::fs::create_dir_all(parent)?;
-                }
-                std::fs::rename(&staged, &to)?;
-                Ok(true)
-            })();
-            match moved {
-                Ok(true) => eprintln!("roll agent: moved {} to {}", from.display(), to.display()),
-                Ok(false) => {}
-                Err(e) => eprintln!("roll agent: couldn't move {} to {}: {e:#}", from.display(), to.display()),
+            let groups = [d.gid];
+            // SAFETY: as in `become_daemon`. Without keep-caps a uid change from 0 clears them all.
+            unsafe {
+                let _ = prctl(libc::PR_SET_KEEPCAPS, 0);
+                cvt(libc::setgroups(1, groups.as_ptr()).into()).context("setgroups")?;
+                cvt(libc::setresgid(d.gid, d.gid, d.gid).into()).context("setresgid")?;
+                cvt(libc::setresuid(d.uid, d.uid, d.uid).into()).context("setresuid")?;
+                std::env::set_var("HOME", &d.home);
+                std::env::set_var("USER", &d.name);
+                std::env::set_var("LOGNAME", &d.name);
+                std::env::set_var("SHELL", &d.shell);
             }
+        } else {
+            // Only its own group (the agent's went in at the drop); possible while it has CAP_SETGID.
+            // SAFETY: a plain getter, and one gid.
+            let gid = unsafe { libc::getgid() };
+            let _ = cvt(unsafe { libc::setgroups(1, [gid].as_ptr()) }.into());
         }
+        clear()?;
+        prctl(libc::PR_SET_NO_NEW_PRIVS, 1)?;
+        ensure!(!root(), "still root");
+        ensure!(capget()? == (0, 0, 0), "capabilities left");
+        for cap in 0..64 {
+            ensure!(!matches!(ambient(libc::PR_CAP_AMBIENT_IS_SET, cap), Ok(1)), "an ambient capability left");
+        }
+        ensure!(prctl(libc::PR_GET_NO_NEW_PRIVS, 0)? == 1, "no new privileges isn't set");
+        Ok(())
     }
 
-    /// `path` and everything under it (never through a symlink) to the agent, children first so
-    /// the daemon can still walk a folder it hands over.
-    fn hand_over(path: &Path, agent: &Agent, chown: bool) -> anyhow::Result<()> {
-        let meta = std::fs::symlink_metadata(path)?;
-        if meta.is_dir() {
-            for entry in std::fs::read_dir(path)? {
-                hand_over(&entry?.path(), agent, chown)?;
-            }
-        } else if meta.is_file() && meta.nlink() > 1 {
-            eprintln!("roll agent: {} has another hard link: left as it is", path.display());
-            return Ok(());
-        }
-        let c = CString::new(path.as_os_str().as_bytes())?;
-        if chown {
-            // SAFETY: a NUL-terminated path; lchown never follows a symlink.
-            cvt(unsafe { libc::lchown(c.as_ptr(), agent.uid, agent.gid) }.into()).with_context(|| format!("chown {}", path.display()))?;
-        } else {
-            // SAFETY: as above; -1 keeps the owner. The daemon is in the agent's group.
-            cvt(unsafe { libc::lchown(c.as_ptr(), u32::MAX, agent.gid) }.into()).with_context(|| format!("chgrp {}", path.display()))?;
-            if !meta.is_symlink() {
-                let mode = meta.mode() & 0o7777;
-                let group = (mode & 0o700) >> 3;
-                let setgid = if meta.is_dir() { 0o2000 } else { 0 };
-                std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode | group | setgid))?;
-            }
+    /// Every capability out of this thread's effective, permitted, inheritable and ambient sets.
+    fn clear() -> std::io::Result<()> {
+        let _ = prctl(libc::PR_CAP_AMBIENT, libc::PR_CAP_AMBIENT_CLEAR_ALL as libc::c_ulong);
+        capset(0, 0, 0)
+    }
+
+    /// `caps` in this thread's sets, inheritable and ambient too, so they survive its exec.
+    pub(super) fn keep(caps: u64) -> anyhow::Result<()> {
+        capset(caps, caps, caps)?;
+        for cap in (0..64).filter(|c| caps & (1 << c) != 0) {
+            ambient(libc::PR_CAP_AMBIENT_RAISE, cap).context("raising the ambient capabilities")?;
         }
         Ok(())
     }
@@ -534,20 +724,20 @@ mod linux {
 
     #[cfg(test)]
     mod tests {
-        /// Where the daemon can't switch users (not root, no capabilities) it starts as one user,
-        /// as before, and doesn't say it's isolated.
+        /// Only a home the daemon lays out itself gets two users; an older image's stays one.
         #[test]
-        fn without_capabilities_the_daemon_runs_as_one_user() {
-            // SAFETY: a plain getter.
-            let me = unsafe { libc::geteuid() };
-            if me == 0 {
-                return;
-            }
-            // SAFETY: getpwuid's answer is read before anything else calls it.
-            let name = unsafe { std::ffi::CStr::from_ptr((*libc::getpwuid(me)).pw_name) }.to_string_lossy().into_owned();
-            assert!(!super::super::enter_as("nobody", &name));
-            assert!(super::super::agent().is_none());
-            assert!(!super::super::features().iter().any(|f| f == agent_proto::feature::ISOLATED));
+        fn a_home_is_fresh_two_users_or_one() {
+            let dir = tempfile::tempdir().unwrap();
+            let data = dir.path().join("share/roll/agent");
+            assert_eq!(super::layout(&data).unwrap(), super::Layout::Fresh);
+            super::write_layout(&data).unwrap();
+            assert_eq!(super::layout(&data).unwrap(), super::Layout::TwoUsers);
+            let old = dir.path().join("old");
+            std::fs::create_dir(&old).unwrap();
+            std::fs::write(old.join("agent.db"), "").unwrap();
+            assert_eq!(super::layout(&old).unwrap(), super::Layout::OneUser);
+            std::fs::write(old.join(super::super::LAYOUT_FILE), "something else").unwrap();
+            assert_eq!(super::layout(&old).unwrap(), super::Layout::OneUser);
         }
 
         #[test]
@@ -573,8 +763,6 @@ mod tests {
             // ACP agents the owner installs from the registry, into the daemon's directory that agents
             // can run but not change (`Config::acp_dir`).
             ("registry/packages.rs", "the owner's registry installs"),
-            // `roll code`'s GitHub fallback runs in the CLI, never in the daemon.
-            ("github.rs", "the CLI's GitHub fallback"),
         ];
         let src = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
         let mut stack = vec![src.clone()];

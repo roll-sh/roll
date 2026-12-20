@@ -1,12 +1,13 @@
 # The roll code agents sandbox: a machine roll hosts for an owner (docs/code/agents.md,
 # "Sandboxes"). It runs `roll agent up` with the machine token roll gives it in its environment
 # (ROLL_API_URL, ROLL_AGENT_TOKEN, ROLL_AGENT_MACHINE, …), as two users (docs/code/agents.md,
-# "Two users"): the daemon is `roll`, and providers, terminals, git and everything they start are
-# `agent` (home /home/roll/agent), which can't read the daemon's data. The container starts as
-# root only for the daemon to drop to `roll` at once, keeping CAP_SETUID, CAP_SETGID and CAP_KILL
-# (and CAP_CHOWN until an older image's logins in /home/roll are moved to agent's home, once);
-# the docker backend adds exactly those back. Without them it runs as one user, as before, and
-# a bot's turn there never gets full access. It carries
+# "Two users"): on a fresh home the daemon is `roll`, and providers, terminals, git and everything
+# they start are `agent` (home /home/roll/agent), which can't read the daemon's data. The
+# container starts as root only for the daemon to drop to `roll` at once, keeping CAP_SETUID,
+# CAP_SETGID and CAP_KILL (the docker backend adds exactly those back), and starting again with a
+# fixed env (the container's goes only to what agents run). An older image's home, or a container
+# without those capabilities, runs as `roll` alone with none, as before, and a bot's turn there
+# never gets full access; root that can't drop doesn't start. It carries
 # git, node, ripgrep and the Codex and Claude Code CLIs at pinned versions. Providers are logged in
 # by the owner, in a terminal on the canvas (`claude /login`, `codex login --device-auth`: as
 # `agent`, so the logins are in its home), or
@@ -94,8 +95,8 @@ RUN apt-get update \
 COPY --from=cliproxyapi /out/ /
 COPY --from=roll-bin /usr/local/bin/roll /usr/local/bin/roll
 # No USER: root, which `roll agent up` leaves for `roll` before anything else
-# (ROLL_AGENT_RUN_AS; agent_host::user). The daemon makes /home/roll/agent (roll's, group agent,
-# 2770) on the disk, which can be an old one where everything is roll's.
+# (ROLL_AGENT_RUN_AS; agent_host::user). On a fresh home the daemon makes /home/roll/agent (roll's,
+# group agent, 2770); an older image's home is left as it is.
 WORKDIR /home/roll
 # IS_SANDBOX: Claude Code allows full access in a sandbox it's told about (it refuses as root
 # otherwise; it runs as `agent` anyway). The CLIs are pinned in the image: they don't update

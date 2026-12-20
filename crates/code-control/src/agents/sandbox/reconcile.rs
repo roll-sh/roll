@@ -48,7 +48,8 @@ fn fresh(keys: &[String], read: crate::Reread) -> (EnvChange, Option<String>) {
     let unresolved = (!unresolved.is_empty()).then(|| format!("left unset, as they don't resolve for whoever copied them: {}", unresolved.join("; ")));
     let mut set = BTreeMap::new();
     for (k, v) in read.values {
-        if !keys.contains(&k) {
+        // A name an older roll let in that makes programs load code is taken out (`unset`).
+        if !keys.contains(&k) || agent_proto::sandbox_env_injects(&k) {
             continue;
         }
         if v.chars().count() > 4096 || v.contains(['\n', '\r', '\0']) {

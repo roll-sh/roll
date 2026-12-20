@@ -1545,3 +1545,27 @@ async fn a_leads_turn_gets_no_checkout() {
     assert!(p.repo.is_none() && p.path == cwd.parent().unwrap().to_str().unwrap(), "{p:?}");
     assert_eq!(claude.session(0).await.config.cwd, t.cwd);
 }
+
+/// An agent's command never runs a turn above `auto_edit` on a person's `full_access` thread: its
+/// fork gets `auto_edit`, and its message lowers the thread first (agent_proto
+/// `feature::AGENT_CEILING`). A person's own fork keeps the mode.
+#[tokio::test]
+async fn an_agents_fork_or_message_runs_at_auto_edit_at_most() {
+    use agent_host::Daemon;
+    let w = World::new(vec![FakeProvider::new("codex")]).await;
+    let thread = w.thread("codex", None, false).await;
+    assert_eq!(w.state().await.thread(&thread).unwrap().runtime_mode, RuntimeMode::FullAccess);
+    let as_agent = |id: &str, command: Command| w.host.run(id.into(), "agent:helper".into(), command);
+    let fork = |reply: Reply| match reply {
+        Reply::Created { id } => ThreadId(id),
+        other => panic!("{other:?}"),
+    };
+    let mine = fork(w.run(Command::ThreadFork { thread: thread.clone(), at: None, worktree: false }).await);
+    let theirs = fork(as_agent("ceiling-1", Command::ThreadFork { thread: thread.clone(), at: None, worktree: false }).await);
+    let s = w.state().await;
+    assert_eq!(s.thread(&mine).unwrap().runtime_mode, RuntimeMode::FullAccess);
+    assert_eq!(s.thread(&theirs).unwrap().runtime_mode, RuntimeMode::AutoEdit);
+    let sent = as_agent("ceiling-2", Command::MessageSend { thread: thread.clone(), text: "hi".into(), attachments: Vec::new(), mode: SendMode::Queue }).await;
+    assert!(!matches!(sent, Reply::Error(_)), "{sent:?}");
+    assert_eq!(w.state().await.thread(&thread).unwrap().runtime_mode, RuntimeMode::AutoEdit);
+}

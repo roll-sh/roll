@@ -117,3 +117,105 @@ async fn agents_cant_read_the_daemons_data_and_still_work_in_their_worktree() {
     agent_host::fs::write(&worktree, "notes/plan.md", "# plan\n").await.unwrap();
     assert_eq!(std::fs::metadata(worktree.join("notes/plan.md")).unwrap().uid(), AGENT);
 }
+
+/// `user::enter` in a process of its own: this binary again, running only [`enter_child`], which
+/// says what it became. The root step execs this program again (it lands in `enter_child` too).
+fn enter_in_child(env: &[(&str, &str)], drop_setuid: bool) -> String {
+    let mut cmd = std::process::Command::new(std::env::current_exe().unwrap());
+    cmd.args(["--exact", "enter_child", "--nocapture", "--test-threads", "1"]).env("ROLL_USERS_TEST_CHILD", "1").env_remove("ROLL_AGENT_RUN_AS");
+    if drop_setuid {
+        cmd.env("USERS_TEST_DROP_SETUID", "1");
+    }
+    let out = cmd.envs(env.iter().copied()).output().unwrap();
+    format!("{}{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr))
+}
+
+/// Only as [`enter_in_child`]'s process: `user::enter`, then what this process is.
+#[test]
+fn enter_child() {
+    if std::env::var_os("ROLL_USERS_TEST_CHILD").is_none() {
+        return;
+    }
+    if std::env::var_os("USERS_TEST_DROP_SETUID").is_some() {
+        // A root without CAP_SETUID and CAP_SETGID (a container that took them away), the whole
+        // process: out of the bounding set (needs CAP_SETPCAP), then this program again.
+        for cap in [6, 7] {
+            // SAFETY: prctl with integer arguments.
+            assert_eq!(unsafe { libc::prctl(libc::PR_CAPBSET_DROP, cap as libc::c_ulong, 0 as libc::c_ulong, 0 as libc::c_ulong, 0 as libc::c_ulong) }, 0, "the test container needs CAP_SETPCAP");
+        }
+        use std::os::unix::process::CommandExt;
+        let e = std::process::Command::new(std::env::current_exe().unwrap()).args(std::env::args_os().skip(1)).env_remove("USERS_TEST_DROP_SETUID").exec();
+        panic!("{e}");
+    }
+    match user::enter() {
+        Err(e) => println!("REFUSED {e:#}"),
+        Ok(()) => {
+            // This thread's: libtest's main thread isn't where `enter` ran (in `roll` it's the only one).
+            let status = std::fs::read_to_string("/proc/thread-self/status").unwrap();
+            for line in status.lines().filter(|l| ["Uid:", "CapInh:", "CapPrm:", "CapEff:", "CapAmb:", "NoNewPrivs:"].iter().any(|p| l.starts_with(p))) {
+                println!("{}", line.split_whitespace().take(2).collect::<Vec<_>>().join(" "));
+            }
+            println!("ISOLATED {}", user::features().iter().any(|f| f == feature::ISOLATED));
+            println!("TENANT {:?} OWN {:?}", user::env_var("USERS_TEST_TENANT"), std::env::var("USERS_TEST_TENANT").ok());
+        }
+    }
+}
+
+fn useradd(args: &[&str]) {
+    let out = std::process::Command::new("useradd").args(args).output().unwrap();
+    assert!(out.status.success() || String::from_utf8_lossy(&out.stderr).contains("already exists"), "{}", String::from_utf8_lossy(&out.stderr));
+}
+
+/// Whatever goes wrong, `roll agent up` ends as the daemon's user with no capability, or
+/// doesn't start; never root. Two users only on a home it lays out itself; an older one stays
+/// one user. The container's env reaches agents, not the daemon.
+#[test]
+fn the_daemon_drops_to_its_user_and_only_a_fresh_home_gets_two() {
+    // SAFETY: a plain getter.
+    if unsafe { libc::geteuid() } != 0 || std::env::var_os("ROLL_USERS_TEST_CHILD").is_some() {
+        eprintln!("skipped: switching users needs root (run it in a container)");
+        return;
+    }
+    // No such agent user: the daemon's user (`nobody` here), nothing kept, no new privileges.
+    let out = enter_in_child(&[("ROLL_AGENT_RUN_AS", "no-such-user-roll"), ("ROLL_AGENT_DAEMON_USER", "nobody"), ("USERS_TEST_TENANT", "t")], false);
+    for want in ["Uid: 65534", "CapInh: 0000000000000000", "CapPrm: 0000000000000000", "CapEff: 0000000000000000", "CapAmb: 0000000000000000", "NoNewPrivs: 1", "ISOLATED false", "TENANT Some(\"t\") OWN None"] {
+        assert!(out.contains(want), "{want} in {out}");
+    }
+    // Root that can't drop: it doesn't start.
+    let out = enter_in_child(&[("ROLL_AGENT_RUN_AS", "nobody"), ("ROLL_AGENT_DAEMON_USER", "nobody")], true);
+    assert!(out.contains("REFUSED") && !out.contains("Uid:"), "{out}");
+
+    // Real users only in a throwaway container (it writes /etc/passwd).
+    if std::env::var_os("ROLL_USERS_TEST_CONTAINER").is_none() {
+        eprintln!("skipped the layouts: set ROLL_USERS_TEST_CONTAINER=1 in a throwaway container");
+        return;
+    }
+    let base = tempfile::tempdir().unwrap();
+    std::fs::set_permissions(base.path(), std::fs::Permissions::from_mode(0o755)).unwrap();
+    let home = base.path().join("rolltest");
+    useradd(&["-m", "-d", home.to_str().unwrap(), "-u", "61010", "-U", "rolltest"]);
+    useradd(&["-M", "-d", home.join("agent").to_str().unwrap(), "-u", "61011", "-U", "agenttest"]);
+    let run = |data: &Path| {
+        enter_in_child(&[("ROLL_AGENT_RUN_AS", "agenttest"), ("ROLL_AGENT_DAEMON_USER", "rolltest"), ("ROLL_AGENT_HOME", data.to_str().unwrap()), ("USERS_TEST_TENANT", "t")], false)
+    };
+    // A fresh home: two users, the three capabilities (KILL, SETGID, SETUID) and no more.
+    let fresh = home.join("fresh");
+    let out = run(&fresh);
+    for want in ["Uid: 61010", "CapInh: 0000000000000000", "CapPrm: 00000000000000e0", "CapEff: 00000000000000e0", "CapAmb: 0000000000000000", "NoNewPrivs: 1", "ISOLATED true", "TENANT Some(\"t\") OWN None"] {
+        assert!(out.contains(want), "{want} in {out}");
+    }
+    assert!(fresh.join(user::LAYOUT_FILE).is_file());
+    assert_eq!(std::fs::metadata(&fresh).unwrap().mode() & 0o777, 0o700);
+    // And it stays two users.
+    assert!(run(&fresh).contains("ISOLATED true"));
+    // An older image's home: one user, nothing kept, nothing in it changed.
+    let old = home.join("old");
+    std::fs::create_dir(&old).unwrap();
+    std::fs::write(old.join("agent.db"), "").unwrap();
+    chown_r(&old, 61010);
+    let out = run(&old);
+    for want in ["Uid: 61010", "CapPrm: 0000000000000000", "CapEff: 0000000000000000", "CapAmb: 0000000000000000", "NoNewPrivs: 1", "ISOLATED false"] {
+        assert!(out.contains(want), "{want} in {out}");
+    }
+    assert!(!old.join(user::LAYOUT_FILE).exists());
+}

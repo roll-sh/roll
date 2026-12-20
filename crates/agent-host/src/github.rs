@@ -12,7 +12,7 @@ use std::process::Stdio;
 /// credential helper. Held in memory by the caller for one command.
 pub async fn token(host: &str) -> anyhow::Result<String> {
     for var in ["GH_TOKEN", "GITHUB_TOKEN"] {
-        if let Ok(t) = std::env::var(var)
+        if let Some(t) = crate::user::env_var(var)
             && !t.trim().is_empty()
         {
             return Ok(t.trim().to_string());
@@ -20,14 +20,19 @@ pub async fn token(host: &str) -> anyhow::Result<String> {
     }
     let host = host.to_string();
     tokio::task::spawn_blocking(move || {
-        if let Ok(out) = std::process::Command::new("gh").args(["auth", "token", "--hostname", &host]).stdin(Stdio::null()).stderr(Stdio::null()).output()
+        // As the agent user on roll's sandboxes: its logins (gh's, git's helper) are in its home.
+        let mut gh = std::process::Command::new("gh");
+        crate::user::confine(&mut gh);
+        if let Ok(out) = gh.args(["auth", "token", "--hostname", &host]).stdin(Stdio::null()).stderr(Stdio::null()).output()
             && out.status.success()
             && let Ok(t) = String::from_utf8(out.stdout)
             && !t.trim().is_empty()
         {
             return Ok(t.trim().to_string());
         }
-        let mut child = std::process::Command::new("git")
+        let mut git = std::process::Command::new("git");
+        crate::user::confine(&mut git);
+        let mut child = git
             .args(["credential", "fill"])
             .env("GIT_TERMINAL_PROMPT", "0")
             .stdin(Stdio::piped())

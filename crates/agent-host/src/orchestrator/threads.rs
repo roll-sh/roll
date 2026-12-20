@@ -335,7 +335,8 @@ impl Host {
         Ok(Reply::Ok)
     }
 
-    pub(crate) async fn thread_fork(&self, source: &ThreadId, at: Option<RunId>, worktree: bool) -> Res<Reply> {
+    /// `agent_sender`: an agent asked, so the fork runs at `auto_edit` at most.
+    pub(crate) async fn thread_fork(&self, source: &ThreadId, at: Option<RunId>, worktree: bool, agent_sender: bool) -> Res<Reply> {
         let mut src = self.lock(source).await?;
         if !worktree {
             // The fork works in its parent's folder: a cleaned-up worktree comes back for it.
@@ -400,7 +401,10 @@ impl Host {
             model: s.model.clone(),
             effort: s.effort.clone(),
             options: s.options.clone(),
-            runtime_mode: s.runtime_mode,
+            runtime_mode: match s.runtime_mode {
+                RuntimeMode::FullAccess if agent_sender => RuntimeMode::AutoEdit,
+                mode => mode,
+            },
             interaction_mode: s.interaction_mode,
             cwd: worktree.as_ref().map_or(s.cwd.clone(), |w| w.path.clone()),
             worktree,

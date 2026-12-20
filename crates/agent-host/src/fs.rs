@@ -5,12 +5,16 @@
 //! leaves it, by `..` or through a symlink. Reads stop at 1 MiB; binary files and bigger ones
 //! answer with `text: None` and their size. A write (T3's `projects.writeFile`, for "Save to
 //! workspace") makes the folders it needs inside the root and replaces a regular file, never
-//! a symlink or a folder. Where agents run as their own user (`crate::user`), a write is made
-//! with that user's file system identity, so the kernel refuses what the checks here could race.
+//! a symlink or a folder.
+//!
+//! The checks find the path; the open itself is [`open_beneath`]: with the agent user's file
+//! system identity (`crate::user`, on roll's sandboxes), and on Linux through `openat2` from the
+//! root's directory with `RESOLVE_BENEATH`, so a symlink swapped in after the checks can't lead
+//! it out of the root, and nothing reaches what the agent user can't (the daemon's data).
+//! Listings are made as the agent user too.
 
 use agent_proto::{FileContent, FsEntry};
 use std::path::{Component, Path, PathBuf};
-use tokio::io::AsyncReadExt;
 
 /// Files bigger than this come back without text.
 pub const READ_CAP: u64 = 1 << 20;
@@ -61,46 +65,110 @@ pub async fn resolve(root: &Path, rel: &str) -> Result<PathBuf, FsError> {
     Ok(real)
 }
 
-/// A directory's entries: directories first, then by name; at most [`LIST_CAP`].
+/// A directory's entries: directories first, then by name; at most [`LIST_CAP`]. Read as the
+/// agent user.
 pub async fn list(dir: &Path) -> Result<Vec<FsEntry>, FsError> {
-    let mut read = tokio::fs::read_dir(dir).await?;
-    let mut entries = Vec::new();
-    while let Some(entry) = read.next_entry().await? {
-        if entries.len() >= LIST_CAP {
-            break;
+    let dir = dir.to_path_buf();
+    let mut entries = crate::user::as_agent_blocking(move || {
+        let mut entries = Vec::new();
+        for entry in std::fs::read_dir(&dir)? {
+            let entry = entry?;
+            if entries.len() >= LIST_CAP {
+                break;
+            }
+            // Follow symlinks for the kind and size; a dangling one is listed as a file.
+            let meta = std::fs::metadata(entry.path()).ok().or_else(|| entry.metadata().ok());
+            let dir = meta.as_ref().is_some_and(|m| m.is_dir());
+            entries.push(FsEntry {
+                name: entry.file_name().to_string_lossy().into_owned(),
+                dir,
+                size: if dir { 0 } else { meta.map_or(0, |m| m.len()) },
+            });
         }
-        // Follow symlinks for the kind and size; a dangling one is listed as a file.
-        let meta = match tokio::fs::metadata(entry.path()).await {
-            Ok(meta) => Some(meta),
-            Err(_) => entry.metadata().await.ok(),
-        };
-        let dir = meta.as_ref().is_some_and(|m| m.is_dir());
-        entries.push(FsEntry {
-            name: entry.file_name().to_string_lossy().into_owned(),
-            dir,
-            size: if dir { 0 } else { meta.map_or(0, |m| m.len()) },
-        });
-    }
+        Ok(entries)
+    })
+    .await?;
     entries.sort_by(|a, b| b.dir.cmp(&a.dir).then_with(|| a.name.cmp(&b.name)));
     Ok(entries)
 }
 
-/// A file's text (UTF-8, at most [`READ_CAP`]), or just its size.
-pub async fn read(path: &Path, shown_as: String) -> Result<FileContent, FsError> {
-    let meta = tokio::fs::metadata(path).await?;
-    if meta.is_dir() {
-        return Err(FsError::Other("that's a directory".into()));
-    }
-    let size = meta.len();
-    let mut text = None;
-    if size <= READ_CAP {
-        let mut buf = Vec::new();
-        tokio::fs::File::open(path).await?.take(READ_CAP + 1).read_to_end(&mut buf).await?;
-        if buf.len() as u64 <= READ_CAP && !buf.contains(&0) {
-            text = String::from_utf8(buf).ok();
+/// The text of `file` (a path [`resolve`] answered inside `root`): UTF-8, at most [`READ_CAP`],
+/// or just its size. Opened beneath `root` as the agent user ([`open_beneath`]).
+pub async fn read(root: &Path, file: &Path, shown_as: String) -> Result<FileContent, FsError> {
+    let root = tokio::fs::canonicalize(root).await?;
+    let rel = file.strip_prefix(&root).map_err(|_| FsError::Escapes)?.to_path_buf();
+    let (text, size) = tokio::task::spawn_blocking(move || -> std::io::Result<_> {
+        let file = open_beneath(&root, &rel, libc::O_RDONLY, 0)?;
+        let meta = file.metadata()?;
+        if meta.is_dir() {
+            return Err(std::io::Error::other("that's a directory"));
         }
-    }
+        let size = meta.len();
+        let mut text = None;
+        if size <= READ_CAP {
+            let mut buf = Vec::new();
+            std::io::Read::read_to_end(&mut std::io::Read::take(file, READ_CAP + 1), &mut buf)?;
+            if buf.len() as u64 <= READ_CAP && !buf.contains(&0) {
+                text = String::from_utf8(buf).ok();
+            }
+        }
+        Ok((text, size))
+    })
+    .await
+    .map_err(|e| FsError::Other(e.to_string()))??;
     Ok(FileContent { path: shown_as, text, size })
+}
+
+/// Opens `rel` (relative) beneath the directory `root` with `flags` (`O_*`) and `mode`, as the
+/// agent user on roll's sandboxes. On Linux it's `openat2` from `root`'s descriptor with
+/// `RESOLVE_BENEATH | RESOLVE_NO_MAGICLINKS`: the kernel refuses any step out of `root` (`..`, an
+/// absolute or escaping symlink) at the moment of the open. A kernel without `openat2` (older
+/// than 5.6, or a sandbox runtime that lacks it) opens `root/rel` after the callers' checks, still
+/// as the agent user. Blocking: call it off the async runtime.
+pub fn open_beneath(root: &Path, rel: &Path, flags: libc::c_int, mode: u32) -> std::io::Result<std::fs::File> {
+    if rel.is_absolute() {
+        return Err(std::io::Error::other("not a relative path"));
+    }
+    crate::user::as_agent(|| {
+        #[cfg(target_os = "linux")]
+        {
+            use std::os::fd::{AsRawFd, FromRawFd};
+            use std::os::unix::ffi::OsStrExt;
+            use std::os::unix::fs::OpenOptionsExt;
+            let dir = std::fs::OpenOptions::new().read(true).custom_flags(libc::O_PATH | libc::O_DIRECTORY | libc::O_CLOEXEC).open(root)?;
+            let name = std::ffi::CString::new(if rel.as_os_str().is_empty() { b".".as_slice() } else { rel.as_os_str().as_bytes() })?;
+            // libc's open_how is non-exhaustive: the kernel's three u64s, in order.
+            #[repr(C)]
+            struct OpenHow {
+                flags: u64,
+                mode: u64,
+                resolve: u64,
+            }
+            // openat2 refuses a mode without O_CREAT.
+            let mode = if flags & libc::O_CREAT != 0 { u64::from(mode) } else { 0 };
+            let how = OpenHow { flags: (flags | libc::O_CLOEXEC) as u64, mode, resolve: libc::RESOLVE_BENEATH | libc::RESOLVE_NO_MAGICLINKS };
+            // SAFETY: a directory descriptor we hold, a NUL-terminated path, and an open_how of its size.
+            let fd = unsafe { libc::syscall(libc::SYS_openat2, dir.as_raw_fd(), name.as_ptr(), &how, std::mem::size_of::<OpenHow>()) };
+            if fd >= 0 {
+                // SAFETY: openat2 just made it.
+                return Ok(unsafe { std::fs::File::from_raw_fd(fd as i32) });
+            }
+            let e = std::io::Error::last_os_error();
+            if e.raw_os_error() != Some(libc::ENOSYS) {
+                return Err(e);
+            }
+        }
+        use std::os::unix::fs::OpenOptionsExt;
+        let mut o = std::fs::OpenOptions::new();
+        o.custom_flags(flags & !(libc::O_ACCMODE | libc::O_CREAT | libc::O_TRUNC)).mode(mode);
+        match flags & libc::O_ACCMODE {
+            libc::O_WRONLY => o.write(true),
+            libc::O_RDWR => o.read(true).write(true),
+            _ => o.read(true),
+        };
+        o.create(flags & libc::O_CREAT != 0).truncate(flags & libc::O_TRUNC != 0);
+        o.open(root.join(rel))
+    })
 }
 
 /// Writes `text` to `rel` inside `root` and answers the path written, relative to `root`. The
@@ -134,6 +202,7 @@ pub async fn write(root: &Path, rel: &str, text: &str) -> Result<String, FsError
     if !dir.starts_with(&root) {
         return Err(FsError::Escapes);
     }
+    let rel = dir.strip_prefix(&root).map_err(|_| FsError::Escapes)?.join(name);
     let path = dir.join(name);
     match tokio::fs::symlink_metadata(&path).await {
         Ok(meta) if meta.is_file() => {}
@@ -143,14 +212,14 @@ pub async fn write(root: &Path, rel: &str, text: &str) -> Result<String, FsError
         Err(e) => return Err(e.into()),
     }
     let text = text.to_owned();
-    crate::user::as_agent_blocking(move || {
+    tokio::task::spawn_blocking(move || {
         use std::io::Write;
-        use std::os::unix::fs::OpenOptionsExt;
-        let mut file = std::fs::OpenOptions::new().write(true).create(true).truncate(true).custom_flags(libc::O_NOFOLLOW).open(&path)?;
+        let mut file = open_beneath(&root, &rel, libc::O_WRONLY | libc::O_CREAT | libc::O_TRUNC | libc::O_NOFOLLOW, 0o644)?;
         file.write_all(text.as_bytes())?;
         file.flush()
     })
-    .await?;
+    .await
+    .map_err(|e| FsError::Other(e.to_string()))??;
     Ok(lexical.to_string_lossy().into_owned())
 }
 

@@ -1298,8 +1298,13 @@ pub mod feature {
     pub const BOT_MORE_MCP: &str = "bot.more_mcp";
     /// `bot.start`'s `runtime_mode`: a trusted turn's `full_access` on its own sandbox.
     pub const BOT_RUNTIME_MODE: &str = "bot.runtime_mode";
+    /// An agent's command (`by` is `agent:<name>`) never runs a turn above `auto_edit`: a fork
+    /// of a `full_access` thread gets `auto_edit`, and a message or an edit to one lowers it
+    /// first. The relay sends an agent's fork, message or edit of a `full_access` thread only to a
+    /// daemon that names it.
+    pub const AGENT_CEILING: &str = "thread.agent_ceiling";
     /// Every feature this build's daemon has.
-    pub const ALL: &[&str] = &[BOT_MORE_MCP, BOT_RUNTIME_MODE];
+    pub const ALL: &[&str] = &[BOT_MORE_MCP, BOT_RUNTIME_MODE, AGENT_CEILING];
     /// Not a field: this daemon runs agents as a user of their own that can't read its data
     /// (docs/code/agents.md, "Two users"). Only a daemon that switched users names it, so it isn't
     /// in [`ALL`]; the relay lets a bot's turn run in `full_access` only where it's named.
@@ -3174,6 +3179,22 @@ pub struct Machine {
     pub created_at: Millis,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_seen: Option<Millis>,
+}
+
+/// Environment variable names a sandbox's env never carries (docs/code/agents.md, "Two users"):
+/// they make the dynamic loader or a language runtime load code, and the sandbox's entrypoint
+/// starts as root. A trailing `*` is a prefix.
+pub const SANDBOX_ENV_INJECTION: &[&str] = &[
+    "LD_*", "DYLD_*", "GCONV_PATH", "GLIBC_TUNABLES", "LOCPATH", "NLSPATH", "HOSTALIASES", "MALLOC_*", "BASH_ENV", "ENV",
+    "NODE_OPTIONS", "PERL5OPT", "RUBYOPT", "PYTHONSTARTUP", "JAVA_TOOL_OPTIONS", "_JAVA_OPTIONS",
+];
+
+/// Whether `name` is one of [`SANDBOX_ENV_INJECTION`].
+pub fn sandbox_env_injects(name: &str) -> bool {
+    SANDBOX_ENV_INJECTION.iter().any(|p| match p.strip_suffix('*') {
+        Some(prefix) => name.starts_with(prefix),
+        None => name == *p,
+    })
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]

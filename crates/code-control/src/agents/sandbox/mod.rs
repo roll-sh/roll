@@ -523,7 +523,8 @@ pub struct EnvChange {
 impl EnvChange {
     /// `env` with the change made.
     pub fn apply(&self, env: &mut BTreeMap<String, String>) {
-        env.retain(|k, _| !self.unset.contains(k));
+        // Nor one that makes programs load code, kept from before roll refused them.
+        env.retain(|k, _| !self.unset.contains(k) && !agent_proto::sandbox_env_injects(k));
         env.extend(self.set.iter().map(|(k, v)| (k.clone(), v.clone())));
     }
 }

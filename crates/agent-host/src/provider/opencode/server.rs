@@ -187,7 +187,7 @@ impl Server {
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .kill_on_drop(true);
-        if !spec.env.iter().any(|(k, _)| k == "OPENCODE_CONFIG_CONTENT") && std::env::var_os("OPENCODE_CONFIG_CONTENT").is_none() {
+        if !spec.env.iter().any(|(k, _)| k == "OPENCODE_CONFIG_CONTENT") && crate::user::env_var_os("OPENCODE_CONFIG_CONTENT").is_none() {
             cmd.env("OPENCODE_CONFIG_CONTENT", "{}");
         }
         // roll's own password is the only one (`OPENCODE_PASSWORD` overrides a 1.x

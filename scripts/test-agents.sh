@@ -62,8 +62,8 @@ if stale "$TARGET/.test-agents-rust.hash" "$rust_hash"; then
   if docker info >/dev/null 2>&1; then
     users=$(cargo test --no-run --message-format=json "${PKGS[@]}" --test users 2>/dev/null |
       jq -r 'select(.reason == "compiler-artifact" and .executable != null and .target.name == "users") | .executable' | tail -1)
-    docker run --rm --init --security-opt no-new-privileges --cap-drop ALL \
-      --cap-add SETUID --cap-add SETGID --cap-add KILL --cap-add CHOWN --cap-add DAC_OVERRIDE --cap-add FOWNER \
+    docker run --rm --init --security-opt no-new-privileges --cap-drop ALL -e ROLL_USERS_TEST_CONTAINER=1 \
+      --cap-add SETUID --cap-add SETGID --cap-add KILL --cap-add CHOWN --cap-add DAC_OVERRIDE --cap-add FOWNER --cap-add SETPCAP \
       -v "$(realpath "$users"):/users:ro" buildpack-deps:trixie-scm /users
   else
     echo "agents: no Docker; agent-host's two-users test ran only as this user (it skips itself)"

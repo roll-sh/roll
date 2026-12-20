@@ -108,6 +108,10 @@ fn parse_env(v: Option<&Value>) -> Result<BTreeMap<String, String>> {
         if k.starts_with("ROLL_") || ["HOME", "USER", "PATH", "SHELL", "IS_SANDBOX"].contains(&k.as_str()) {
             return Err(Error::Invalid(format!("env name {k} is reserved")));
         }
+        // The sandbox's entrypoint starts as root: nothing that makes a loader or a runtime load code.
+        if agent_proto::sandbox_env_injects(k) {
+            return Err(Error::Invalid(format!("env name {k} isn't allowed in a sandbox: it makes programs load code")));
+        }
         let Some(v) = v.as_str() else { return Err(Error::Invalid(format!("env {k} must be a string"))) };
         if v.chars().count() > MAX_ENV_VALUE || v.contains(['\n', '\r', '\0']) {
             return Err(Error::Invalid(format!("env {k}: one line of at most {MAX_ENV_VALUE} characters")));
@@ -460,6 +464,9 @@ mod tests {
             json!({ "1X": "x" }),
             json!({ "ROLL_AGENT_TOKEN": "x" }),
             json!({ "PATH": "/x" }),
+            json!({ "LD_PRELOAD": "/home/roll/x.so" }),
+            json!({ "GCONV_PATH": "/x" }),
+            json!({ "NODE_OPTIONS": "--require /x" }),
             json!({ "A": 1 }),
             json!({ "A": "two\nlines" }),
             json!({ "A": "x".repeat(MAX_ENV_VALUE + 1) }),
