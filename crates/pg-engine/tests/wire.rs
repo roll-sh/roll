@@ -2035,7 +2035,8 @@ fn idle_hook_runs_and_the_connection_goes_on() {
 /// and what it writes after them (a query, a Terminate) still goes out. (A socket closed with
 /// input unread is reset, as is one with its reading side shut that gets input after its FIN:
 /// the writes failed with "Broken pipe", and under load a client could read "connection
-/// reset" before the FATAL.)
+/// reset" before the FATAL.) The server keeps its end open for those writes for a time after
+/// its FIN (`server::CLOSE_WAIT`): the test writes when the FIN is here.
 #[test]
 fn server_ends_a_session_with_input_unread() {
     let s = server(AuthMethod::Trust);
@@ -2052,11 +2053,20 @@ fn server_ends_a_session_with_input_unread() {
         if set.is_empty() {
             assert_eq!(admin.query(&format!("SELECT pg_terminate_backend({})", c.key.0)), ["T pg_terminate_backend:16/-1", "D t", "C SELECT 1"]);
         }
-        // (Past the session's end and its FIN, while the client reads nothing.)
-        std::thread::sleep(Duration::from_millis(450));
+        // (Past the session's end and its FIN, while the client reads nothing: once the FIN
+        // is here, not a fixed time after. The server holds its end open for the client's
+        // writes for `CLOSE_WAIT`, 500 ms from its FIN; this slept 450 ms from before the
+        // session's end, and a loaded machine's sleep ran over the 50 ms left: the second
+        // write failed with "Broken pipe" in a full suite, 2026-12-20.)
+        assert!(c.end_sent(Duration::from_secs(30)), "{end}: the server never ended the connection");
+        let fin = Instant::now();
         // (A RowDescription may come first: PostgreSQL sends it as the statement starts.)
-        let got = c.finish();
-        assert!(got.as_ref().is_ok_and(|m| m.last() == Some(&format!("E FATAL {end}"))), "{end}: {got:?}");
+        let (wrote, got) = c.finish();
+        assert_eq!(got.last(), Some(&format!("E FATAL {end}")), "{end}: {got:?} (writes: {wrote:?})");
+        // (The writes go out while the server holds its end open; a client that got to write
+        // only after that, this thread starved for half a second, is told so by the kernel,
+        // as PostgreSQL's would be at once.)
+        assert!(wrote.is_ok() || fin.elapsed() >= Duration::from_millis(500), "{end}: {wrote:?} {:?} after the server's FIN", fin.elapsed());
     }
     s.engine.shutdown();
 }

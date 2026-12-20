@@ -153,11 +153,18 @@ impl Raw {
     /// next query and then a Terminate written (tokio-postgres's query, then its drop), then
     /// what the server sent up to the end of the connection ("E FATAL 25P04"), or the error a
     /// step failed with.
-    pub fn finish(mut self) -> std::io::Result<Vec<String>> {
-        self.s.write_all(b"Q\0\0\0\x0dSELECT 3\0")?;
-        self.s.write_all(&[b'X', 0, 0, 0, 4])?;
+    /// (The writes' outcome apart from what was read: when a write fails, what the server had
+    /// sent is still read, up to the end of the connection or its reset.)
+    pub fn finish(mut self) -> (std::io::Result<()>, Vec<String>) {
+        let wrote = self.s.write_all(b"Q\0\0\0\x0dSELECT 3\0").and_then(|()| self.s.write_all(&[b'X', 0, 0, 0, 4]));
         let mut all = Vec::new();
-        self.s.read_to_end(&mut all)?;
+        let mut buf = [0u8; 4096];
+        loop {
+            match self.s.read(&mut buf) {
+                Ok(0) | Err(_) => break,
+                Ok(n) => all.extend_from_slice(&buf[..n]),
+            }
+        }
         let (mut out, mut at) = (Vec::new(), 0);
         while at + 5 <= all.len() {
             let n = i32::from_be_bytes(all[at + 1..at + 5].try_into().unwrap()) as usize;
@@ -174,7 +181,17 @@ impl Raw {
             });
             at += 1 + n;
         }
-        Ok(out)
+        (wrote, out)
+    }
+
+    /// Wait until the server has ended its side of the connection (its FIN is here: POLLRDHUP,
+    /// whatever is still unread), `within` at most; whether it has.
+    pub fn end_sent(&self, within: std::time::Duration) -> bool {
+        use std::os::fd::AsRawFd;
+        let mut p = libc::pollfd { fd: self.s.as_raw_fd(), events: libc::POLLRDHUP, revents: 0 };
+        // SAFETY: one pollfd, live for the call.
+        let n = unsafe { libc::poll(&mut p, 1, within.as_millis().min(i32::MAX as u128) as i32) };
+        n > 0 && p.revents & (libc::POLLRDHUP | libc::POLLHUP | libc::POLLERR) != 0
     }
 
     pub fn read(&mut self) -> Vec<String> {

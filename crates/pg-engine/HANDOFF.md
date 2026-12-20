@@ -46319,6 +46319,18 @@ that gets its lane during a head waits that head out, where it used to run overl
 tools/test-full.py: a lane.sh queued behind its lane's holder, a head begun while it queues;
 the old order fails it (marked running, its command started under the head).
 
+**wire::server_ends_a_session_with_input_unread waits for the FIN, not for 450 ms**
+(cand/a363-42; a test's flake, full suite on 34adb27eb8: "57P01: Broken pipe"). The server
+holds an ended session's socket open for the client's writes for `server::CLOSE_WAIT`,
+500 ms from its FIN. The test wrote after a sleep of 450 ms begun before the session's end,
+which left 50 ms; a loaded machine's sleep ran over them, the server had closed, and the
+client's second write failed. The test now waits until the FIN is at the client
+(`Raw::end_sent`: poll for POLLRDHUP, whatever is unread) and writes then; `Raw::finish`
+gives the writes' outcome apart from what was read, so the FATAL is read and checked either
+way, and a failed write is an error only within those 500 ms of the FIN. The server is
+unchanged. 40 runs of 40, the wire binary's 77 tests; with CLOSE_WAIT 0 (the server closes
+at once: the mutant) the test fails 10 runs of 10, "Broken pipe" 0.1 ms after the FIN.
+
 **regress as pg_regress runs it** (cand/a363-17, an opt-in, not the gate's). `PGREGRESS_GROUPS=1`
 runs each `test:` line's files side by side on both servers. One run beside the schedule's
 order, same build: 265 s against 466 s, and 1,283 units newly differing in 38 files
