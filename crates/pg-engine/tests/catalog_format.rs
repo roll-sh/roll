@@ -251,6 +251,62 @@ fn a_format_3_data_directory_opens_and_upgrades() {
     engine.shutdown();
 }
 
+/// A composite type's attribute numbers and its dropped attributes (`CompositeType::attnums`,
+/// `dropped`; agent 363): a type a format-3 build stored, which has neither, reads 1 to n as
+/// before; an attribute dropped and one added, pg_attribute shows the dropped one under its
+/// number, the others keep theirs and the new one takes the next, and the catalog, the comment
+/// of the attribute that stayed and the values of the type's users read the same once the
+/// database is opened again.
+#[test]
+fn composite_attribute_numbers_are_kept_across_opens() {
+    let dir = tempfile::tempdir().unwrap();
+    let tgz = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/data/catalog_format3.tar.gz");
+    let st = std::process::Command::new("tar").arg("xzf").arg(tgz).arg("-C").arg(dir.path()).status().unwrap();
+    assert!(st.success());
+    let reads = [
+        "SELECT attnum, attname, atttypid::regtype::text, attisdropped, col_description(attrelid, attnum) FROM pg_attribute WHERE attrelid = 's1.pair'::regclass ORDER BY attnum",
+        "SELECT relnatts FROM pg_class WHERE oid = 's1.pair'::regclass",
+        "SELECT objsubid, refobjid::regtype::text FROM pg_depend WHERE classid = 'pg_class'::regclass AND objid = 's1.pair'::regclass AND objsubid > 0 ORDER BY 1",
+        "SELECT p::text, ps::text FROM s1.uses ORDER BY 1",
+    ];
+    let read_all = |s: &mut Session| reads.iter().map(|q| rows(s, q)).collect::<Vec<_>>();
+    let engine = open(dir.path());
+    let mut s = engine.connect(1, "postgres", "postgres", "t").unwrap();
+    let stored = read_all(&mut s);
+    assert_eq!(
+        stored[0],
+        [r#"[Int2(1), Text("a"), Text("integer"), Bool(false), Null]"#, r#"[Int2(2), Text("b"), Text("text"), Bool(false), Null]"#],
+        "a type stored without numbers"
+    );
+    assert_eq!(stored[1], ["[Int2(2)]"]);
+    run(
+        &mut s,
+        "COMMENT ON COLUMN s1.pair.b IS 'the b';\nCREATE DOMAIN s1.dn AS int;\nALTER TYPE s1.pair DROP ATTRIBUTE a;\nALTER TYPE s1.pair ADD ATTRIBUTE c s1.dn;\nINSERT INTO s1.uses VALUES (ROW('new', 7), ARRAY[ROW('x', 8)::s1.pair])",
+    );
+    let changed = read_all(&mut s);
+    assert_eq!(
+        changed[0],
+        [
+            r#"[Int2(1), Text("........pg.dropped.1........"), Text("-"), Bool(true), Null]"#,
+            r#"[Int2(2), Text("b"), Text("text"), Bool(false), Text("the b")]"#,
+            r#"[Int2(3), Text("c"), Text("s1.dn"), Bool(false), Null]"#,
+        ]
+    );
+    assert_eq!((&changed[1], &changed[2]), (&vec!["[Int2(3)]".to_string()], &vec![r#"[Int4(3), Text("s1.dn")]"#.to_string()]));
+    assert!(changed[3].iter().any(|r| r.contains("(new,7)") && r.contains("(x,8)")), "{:?}", changed[3]);
+    drop(s);
+    engine.shutdown();
+    drop(engine);
+    let engine = open(dir.path());
+    let mut s = engine.connect(2, "postgres", "postgres", "t").unwrap();
+    assert_eq!(read_all(&mut s), changed, "after the database is opened again");
+    // (And the numbering goes on from there.)
+    run(&mut s, "ALTER TYPE s1.pair ADD ATTRIBUTE d int");
+    assert_eq!(rows(&mut s, "SELECT attnum FROM pg_attribute WHERE attrelid = 's1.pair'::regclass AND attname = 'd'"), ["[Int2(4)]"]);
+    drop(s);
+    engine.shutdown();
+}
+
 /// The one text value `sql` returns.
 fn text(s: &mut Session, sql: &str) -> String {
     let r = s.query(sql).unwrap_or_else(|e| panic!("{sql}: {e:?}"));

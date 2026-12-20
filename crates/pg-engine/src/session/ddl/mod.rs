@@ -300,6 +300,11 @@ pub(crate) struct Ddl<'c, 'a> {
     /// Changing a typed table as part of ALTER TYPE ... CASCADE (its own column changes are
     /// refused otherwise).
     pub typed_cascade: bool,
+    /// ALTER TYPE ... DROP ATTRIBUTE is dropping what depends on the attribute
+    /// (`drop_objects`): it installs the type's new fields and rewrites the stored rows
+    /// itself, once, when all its commands are done, so the attribute's own removal
+    /// (`Dep::Attribute`) leaves the rows alone.
+    pub altering_attributes: bool,
     /// OIDs taken ahead for the sequences of the table being created (Postgres creates them
     /// before the table).
     pub seq_oids: std::collections::VecDeque<u32>,
@@ -361,6 +366,7 @@ impl<'c, 'a> Ddl<'c, 'a> {
             base,
             sql,
             typed_cascade: false,
+            altering_attributes: false,
             seq_oids: Default::default(),
             only: false,
             rewrites: Vec::new(),

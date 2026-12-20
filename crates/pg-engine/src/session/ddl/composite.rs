@@ -15,7 +15,7 @@ use std::collections::HashMap;
 use std::sync::Arc;
 
 /// For each field of a changed composite, the old field it comes from (`None`: added).
-type Layout = Vec<Option<usize>>;
+pub(super) type Layout = Vec<Option<usize>>;
 
 impl Ddl<'_, '_> {
     /// The composite type an ALTER TYPE names.
@@ -100,13 +100,21 @@ impl Ddl<'_, '_> {
                         let at = (self.cat.composites.get(&comp.oid))
                             .and_then(|c| c.fields.iter().position(|(n, _)| *n == cmd.name));
                         match at {
-                            Some(a) => self.drop_objects(
-                                &[(crate::catalog::depend::REL, comp.relid, a as i32 + 1)],
-                                cascade,
-                            )?,
+                            Some(a) => {
+                                self.altering_attributes = true;
+                                let r = self.drop_objects(
+                                    &[(crate::catalog::depend::REL, comp.relid, comp.attnum(a))],
+                                    cascade,
+                                );
+                                self.altering_attributes = false;
+                                r?
+                            }
                             None => self.drop_attribute_dependents(&comp, layout[i].unwrap_or(i), cascade)?,
                         }
-                        dims.dims.remove(&fields[i].0);
+                        // (Its number stays, a dropped attribute's (`dims` is the type as it
+                        // becomes: its fields follow `fields`); its comment goes with it.)
+                        self.cat.drop_comment(comp.relid, dims.attnum(i));
+                        dims.drop_field(i);
                         field_domains.remove(&fields[i].0);
                         fields.remove(i);
                         layout.remove(i);
@@ -133,6 +141,7 @@ impl Ddl<'_, '_> {
                         }
                         let (ty, dom) = resolve_type_name(&self.cat, self.search_path(), tn)?;
                         self.require_type_usage(&ty, dom)?;
+                        dims.fields[i].1 = ty.clone();
                         fields[i].1 = ty;
                         match dom {
                             Some(d) => field_domains.insert(fields[i].0.clone(), d),
@@ -172,6 +181,7 @@ impl Ddl<'_, '_> {
                         if let Some(d) = dom {
                             field_domains.insert(cd.colname.clone(), d);
                         }
+                        dims.add_field(cd.colname.clone(), ty.clone());
                         fields.push((cd.colname.clone(), ty));
                         layout.push(None);
                     }
@@ -279,6 +289,9 @@ impl Ddl<'_, '_> {
             CompositeType {
                 fields,
                 dims: dims.dims,
+                collations: dims.collations,
+                attnums: dims.attnums,
+                dropped: dims.dropped,
                 ..(*comp).clone()
             },
             layout,
@@ -569,7 +582,7 @@ impl Ddl<'_, '_> {
 
     /// Install `comp`'s new fields: in the catalog's composites, in every type, column and
     /// signature embedding it, and in stored rows. `layout` maps its new fields to the old.
-    fn retype_composite(&mut self, comp: CompositeType, layout: Layout) -> Result<()> {
+    pub(super) fn retype_composite(&mut self, comp: CompositeType, layout: Layout) -> Result<()> {
         let mut types: HashMap<u32, Arc<RowType>> = HashMap::new();
         let mut layouts: HashMap<u32, Layout> = HashMap::new();
         let DataType::Row(rt) = comp.data_type() else {

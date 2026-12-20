@@ -1354,7 +1354,7 @@ fn relations_of(cat: &Catalog, only: Option<u32>) -> Vec<RelInfo<'_>> {
             name: ct.name.clone(),
             schema: ct.schema,
             kind: 'c',
-            natts: ct.fields.len(),
+            natts: ct.natts(),
             hasindex: false,
             checks: 0,
             am: 0,
@@ -1497,12 +1497,22 @@ fn rel_columns(
             .collect();
     }
     if let Some(ct) = cat.composite_of_rel(oid) {
-        return ct
-            .fields
-            .iter()
-            .enumerate()
-            .map(|(i, (n, t))| (i + 1, n.clone(), t.clone(), None))
-            .collect();
+        // (Each field under its attribute number, and the dropped attributes under theirs,
+        // as a table's dropped columns are: `........pg.dropped.N........`, no type, the
+        // length, alignment, dimensions and collation they had.)
+        let mut atts: Vec<(usize, String, DataType, Option<super::Column>)> =
+            ct.fields.iter().enumerate().map(|(i, (n, t))| (ct.attnum(i) as usize, n.clone(), t.clone(), None)).collect();
+        for d in &ct.dropped {
+            let col = super::Column {
+                dropped: true,
+                ndims: Some(d.dims),
+                collation: d.collation.clone(),
+                ..super::Column::new("", d.ty.clone())
+            };
+            atts.push((d.num as usize, String::new(), d.ty.clone(), Some(col)));
+        }
+        atts.sort_by_key(|a| a.0);
+        return atts;
     }
     if let Some(st) = SysTable::by_oid(oid) {
         return st
@@ -2186,7 +2196,7 @@ pub fn row_count(table: SysTable, ctx: &ExecCtx) -> Option<usize> {
         PgAttribute => {
             present().map(|b| b.2).sum::<usize>()
                 + sum(|r| r.attribute)
-                + cat.composites.values().map(|c| c.fields.len()).sum::<usize>()
+                + cat.composites.values().map(|c| c.fields.len() + c.dropped.len()).sum::<usize>()
         }
         PgAttrdef => sum(|r| r.attrdef),
         PgIndex => super::static_rows::rows(PgIndex).len() + sum(|r| r.index),
@@ -3630,7 +3640,7 @@ fn generate_raw(table: SysTable, ctx: &ExecCtx, only: Option<u32>, out: &mut Out
                     };
                     out.push(vec![
                         o(r.oid),
-                        nm(name),
+                        nm(name.as_str()),
                         o(tyoid),
                         i2(ty.typlen() as i64),
                         i2(num as i64),
@@ -3685,6 +3695,8 @@ fn generate_raw(table: SysTable, ctx: &ExecCtx, only: Option<u32>, out: &mut Out
                                 .views
                                 .get(&r.oid)
                                 .and_then(|v| v.collations.get(num - 1).cloned().flatten())
+                                // (A composite type's attribute declared with COLLATE.)
+                                .or_else(|| cat.composite_of_rel(r.oid)?.collations.get(&name).cloned())
                                 .and_then(|c| collation_oid_in(cat, &c))
                                 .or_else(|| {
                                     cat.indexes

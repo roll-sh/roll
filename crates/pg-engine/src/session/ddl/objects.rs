@@ -2709,6 +2709,8 @@ impl Ddl<'_, '_> {
             fields,
             dims: Default::default(),
             collations,
+            attnums: Vec::new(),
+            dropped: Vec::new(),
         };
         for (n, ty, d) in declared {
             ct.set_dims(&n, &ty, d);
@@ -4937,7 +4939,7 @@ impl Ddl<'_, '_> {
                     if !self.is_superuser() {
                         self.require_owner(c.owner, "type", &c.name)?;
                     }
-                    let (oid, sub) = (c.relid, i as i32 + 1);
+                    let (oid, sub) = (c.relid, c.attnum(i));
                     self.cat.drop_comment(oid, sub);
                     if !s.comment.is_empty() {
                         self.cat.set_comment(oid, sub, s.comment.clone());
@@ -6207,8 +6209,21 @@ impl Ddl<'_, '_> {
                 Dep::Attribute { ty, field } => {
                     if let Some(c) = self.cat.composites.get(&ty).cloned() {
                         let mut c = (*c).clone();
-                        c.fields.retain(|(n, _)| *n != field);
-                        self.cat.composites.insert(ty, Arc::new(c));
+                        // (Its number stays, a dropped attribute's; its comment goes; and the
+                        // values stored of the type lose the field, as ALTER TYPE ... DROP
+                        // ATTRIBUTE's do: a cascade that took an attribute (its type's DROP)
+                        // left its value in the stored rows, `(1,x,3)` for 18.6's `(1,3)`.
+                        // ALTER TYPE itself rewrites them once for all its commands.)
+                        if let Some(i) = c.fields.iter().position(|(n, _)| *n == field) {
+                            self.cat.drop_comment(c.relid, c.attnum(i));
+                            let layout: super::composite::Layout = (0..c.fields.len()).filter(|k| *k != i).map(Some).collect();
+                            c.drop_field(i);
+                            if self.altering_attributes {
+                                self.cat.composites.insert(ty, Arc::new(c));
+                            } else {
+                                self.retype_composite(c, layout)?;
+                            }
+                        }
                     }
                     // (The domain it was declared as goes with it.)
                     if let Some(m) = self.cat.composite_domains.get_mut(&ty) {
@@ -6405,9 +6420,9 @@ impl Ddl<'_, '_> {
                 self.note_lock(t.toast + 1, super::table::lockmode::ACCESS_EXCLUSIVE)?;
             }
         }
-        // (A composite type's attributes are found by their positions, which move as its
-        // attributes go: each is named before any is removed. Two fields of one type dropped
-        // by one cascade left the second in place.)
+        // (A composite type's attributes are found by their numbers (`CompositeType::field_at`)
+        // and named before any is removed, as their positions move when attributes go. Two
+        // fields of one type dropped by one cascade left the second in place.)
         let attributes: Vec<Option<(u32, String)>> = targets
             .iter()
             .map(|t| match t.obj {
@@ -6416,7 +6431,7 @@ impl Ddl<'_, '_> {
                     .composites
                     .values()
                     .find(|c| c.relid == oid)
-                    .and_then(|c| Some((c.oid, c.fields.get(sub as usize - 1)?.0.clone()))),
+                    .and_then(|c| Some((c.oid, c.fields.get(c.field_at(sub)?)?.0.clone()))),
                 _ => None,
             })
             .collect();
@@ -6459,7 +6474,7 @@ impl Ddl<'_, '_> {
                     .find(|c| c.relid == oid)
                     .cloned()
                     && !gone(TYPE, c.oid)
-                    && let Some((field, _)) = c.fields.get(sub as usize - 1)
+                    && let Some((field, _)) = c.field_at(sub).and_then(|i| c.fields.get(i))
                 {
                     self.apply_deps(vec![Dep::Attribute {
                         ty: c.oid,

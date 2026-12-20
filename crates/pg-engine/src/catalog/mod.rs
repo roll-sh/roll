@@ -1400,9 +1400,83 @@ pub struct CompositeType {
     /// Fields declared with a COLLATE.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub collations: BTreeMap<String, String>,
+    /// The attribute numbers of `fields`, in their order, once an attribute has been dropped
+    /// (empty: 1..=n). PostgreSQL keeps a dropped attribute's pg_attribute row and number, as
+    /// a table's dropped column's: the attributes after it are not renumbered, and one added
+    /// later takes the next number (`attnum`, `field_at`, `natts`). Rows of the type hold
+    /// the live fields only, by position, as before.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub attnums: Vec<i16>,
+    /// The dropped attributes, by number.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub dropped: Vec<DroppedAttribute>,
+}
+
+/// A composite type's dropped attribute, as pg_attribute goes on showing it: its number, and
+/// the type (attlen, attalign, attbyval, attstorage, atttypmod), declared dimensions and
+/// collation it had.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct DroppedAttribute {
+    pub num: i16,
+    pub ty: DataType,
+    #[serde(default)]
+    pub dims: i16,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub collation: Option<String>,
 }
 
 impl CompositeType {
+    /// The attribute number of field `i`.
+    pub fn attnum(&self, i: usize) -> i32 {
+        self.attnums.get(i).map_or(i as i32 + 1, |n| *n as i32)
+    }
+
+    /// The field attribute number `num` names (None: none, or a dropped one).
+    pub fn field_at(&self, num: i32) -> Option<usize> {
+        if self.attnums.is_empty() {
+            return (num >= 1 && num as usize <= self.fields.len()).then(|| num as usize - 1);
+        }
+        self.attnums.iter().position(|n| *n as i32 == num)
+    }
+
+    /// The highest attribute number given (pg_class.relnatts): dropped ones count.
+    pub fn natts(&self) -> usize {
+        let live = self.attnums.last().map_or(self.fields.len(), |n| *n as usize);
+        live.max(self.dropped.iter().map(|d| d.num as usize).max().unwrap_or(0))
+    }
+
+    /// The name pg_attribute gives attribute number `num`: a field's, or a dropped one's
+    /// `........pg.dropped.N........`.
+    pub fn attname(&self, num: i32) -> Option<String> {
+        match self.field_at(num) {
+            Some(i) => Some(self.fields[i].0.clone()),
+            None => self.dropped.iter().any(|d| d.num as i32 == num).then(|| format!("........pg.dropped.{num}........")),
+        }
+    }
+
+    /// Field `i` dropped: its number is kept as a dropped attribute's, and the fields after
+    /// it keep theirs.
+    pub fn drop_field(&mut self, i: usize) {
+        if self.attnums.is_empty() {
+            self.attnums = (1..=self.fields.len() as i16).collect();
+        }
+        let (name, ty) = self.fields.remove(i);
+        let num = self.attnums.remove(i);
+        let dims = self.attndims(&name, &ty);
+        self.dims.remove(&name);
+        let collation = self.collations.remove(&name);
+        self.dropped.push(DroppedAttribute { num, ty, dims, collation });
+        self.dropped.sort_by_key(|d| d.num);
+    }
+
+    /// A field added at the end: the next number.
+    pub fn add_field(&mut self, name: String, ty: DataType) {
+        if !self.attnums.is_empty() {
+            self.attnums.push(self.natts() as i16 + 1);
+        }
+        self.fields.push((name, ty));
+    }
+
     /// attndims of field `name` of type `ty`.
     pub fn attndims(&self, name: &str, ty: &DataType) -> i16 {
         self.dims

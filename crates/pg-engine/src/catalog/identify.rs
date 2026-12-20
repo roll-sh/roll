@@ -177,7 +177,7 @@ fn column(cat: &Catalog, rel: u32, attnum: i32) -> Option<String> {
         return v.columns.get(i).map(|c| c.0.clone());
     }
     if let Some(c) = cat.composite_of_rel(rel) {
-        return c.fields.get(i).map(|f| f.0.clone());
+        return c.attname(attnum);
     }
     if let Some((_, index)) = cat.toast_owner(rel) {
         return super::TOAST_COLUMNS[..if index { 2 } else { 3 }]

@@ -945,7 +945,7 @@ fn derived_depends(ctx: &ExecCtx, cat: &Arc<Catalog>, scope: Option<&Scope>) -> 
             // refused while a composite type has such a field. Its type alone is the base
             // type, and the domain went, leaving the field of a type that no longer was.)
             let domain = cat.composite_domains.get(&c.oid).and_then(|m| m.get(f)).copied();
-            out.ty(cat, (REL, c.relid, i as i32 + 1), t, domain, 'n');
+            out.ty(cat, (REL, c.relid, c.attnum(i)), t, domain, 'n');
         }
     }
     for r in cat.ranges.values() {
@@ -1524,7 +1524,7 @@ fn collation_depends(cat: &Catalog, scope: Option<&Scope>, out: &mut Out) {
     for c in cat.composites.values() {
         for (i, (f, _)) in c.fields.iter().enumerate() {
             if let Some(oid) = user(&c.collations.get(f).cloned()) {
-                out.add((REL, c.relid, i as i32 + 1), (COLLATION, oid, 0), 'n');
+                out.add((REL, c.relid, c.attnum(i)), (COLLATION, oid, 0), 'n');
             }
         }
     }
@@ -1900,7 +1900,8 @@ fn column_name(cat: &Catalog, rel: u32, attnum: i32) -> Option<String> {
         return super::system::index_att_names(&t, ix).get(i).cloned();
     }
     if let Some(c) = cat.composite_of_rel(rel) {
-        return c.fields.get(i).map(|f| f.0.clone());
+        // (By its number: a dropped attribute's `........pg.dropped.N........`, as 18.6 says.)
+        return c.attname(attnum);
     }
     if let Some((_, index)) = cat.toast_owner(rel) {
         return super::TOAST_COLUMNS[..if index { 2 } else { 3 }]

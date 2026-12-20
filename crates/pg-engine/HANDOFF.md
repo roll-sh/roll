@@ -28141,6 +28141,38 @@ set_operations, three mutants.
 **Left.** A UNION's arms: for these types the executor hashes and sorts a UNION whatever its arms' order, so
 ordered arms cost +5.3% there; the next candidate merges such a UNION as it reads it (on 362's a362-54).
 
+## A composite type's dropped attribute keeps its row and the others their numbers (agent 363)
+
+cand/a363-38 (361's probe cf3.sql: 15 pg_attribute rows on 18.6, 12 on roll). PostgreSQL keeps a dropped
+attribute of a composite type as it keeps a table's dropped column: `........pg.dropped.N........`, attisdropped,
+no type, the length, alignment, typmod, dimensions and collation it had; the attributes after it keep their
+numbers and one added later takes the next. roll held the live fields only and numbered them by position, so
+every drop renumbered the rest: pg_attribute, pg_depend's objsubid, information_schema's ordinal_position, and
+the comments, which are kept by number and so moved to the next attribute.
+- `CompositeType::attnums` (the fields' numbers, once one has been dropped; empty: 1 to n, which is how every
+  stored catalog reads) and `dropped` (`DroppedAttribute`: number, type, dimensions, collation), kept by
+  `drop_field` / `add_field`; `attnum(i)`, `field_at(num)`, `natts()`, `attname(num)` read them. Rows of the
+  type, `RowType` and record input, output, send and receive are untouched: they hold the live fields by
+  position, and 18.6 leaves dropped attributes out of all four as well.
+- Readers moved to the number: `system::rel_columns` (pg_attribute's rows, a dropped attribute through the
+  builder a table's dropped column takes; relnatts), `depend.rs` (an attribute's type, domain and collation
+  dependencies; `column_name`), `identify.rs` (`column`: pg_describe_object and pg_identify_object name a dropped
+  one as 18.6 does), ALTER TYPE's DROP / ADD / ALTER ATTRIBUTE, COMMENT ON COLUMN type.attr, and the two places
+  DROP ... CASCADE finds the attribute a dependency names (`field_at`, where it was position).
+- Found on the way, same golden: a live attribute's COLLATE showed as "default" in pg_attribute; an attribute's
+  comment stayed in pg_description after ALTER TYPE ... DROP ATTRIBUTE; and DROP TYPE ... CASCADE that takes an
+  attribute with it left the stored rows of the type as they were, the dropped attribute's value still in them
+  (`(1,x,3)` where 18.6 shows `(1,3)`; it goes through `retype_composite` now, as DROP ATTRIBUTE does).
+- Golden `a363_composite_dropped_attribute` (18.6): pg_attribute and relnatts through drops, an add after a
+  drop, several commands in one statement, a rename and a new type, pg_depend, pg_describe_object,
+  pg_identify_object, information_schema.attributes, pg_description, values through it all, a cascade's drop,
+  a typed table beside its type. tests/catalog_format.rs `composite_attribute_numbers_are_kept_across_opens`:
+  the type of a format-3 data directory reads 1 to n; a drop and an add later, catalog, comment and values read
+  the same after the database is opened again.
+- Left: a dropped attribute that was of a domain over a type with a typmod shows the base type's typmod where
+  18.6 shows -1 (a table's dropped column does the same here); comments stored by position on a type that lost
+  an attribute before this change are where the old numbering left them.
+
 ## A table's row type with domain columns is checked as a composite type's fields are (agent 361)
 
 cand/a361-53, the first Left item of "A composite type's fields of a domain type are checked" below, and as wide
