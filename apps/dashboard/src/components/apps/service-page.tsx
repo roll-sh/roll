@@ -155,7 +155,7 @@ function useService(id: string, envName: string | undefined) {
 const NEW_ENV = "\u0000new";
 
 /** A new environment: its name, for a repo the branch that deploys to it on every push, and
- *  the environment whose variables it starts with. */
+ *  the environment whose variables it starts with. Its data is its own by default, said once. */
 function NewEnvironment({
   repo,
   envs,
@@ -215,6 +215,7 @@ function NewEnvironment({
       <button type="button" className={btn} onClick={onCancel}>
         Cancel
       </button>
+      <p className="basis-full text-[12px] text-muted">Each database it links is its own: a copy of production's, masked and subset as the project's previews are.</p>
     </form>
   );
 }
@@ -377,6 +378,16 @@ function Conditions({ service, env, runner, go }: { service: Service; env: Envir
       action: (
         <button type="button" className={btn} disabled={runner.busy !== null} onClick={() => runner.run("resume-deploys", () => appsApi.putEnvironment(service.id, env.name, { held: false }))}>
           Resume deploys
+        </button>
+      ),
+    });
+  if (env.shares_production_data)
+    lines.push({
+      key: "shares-data",
+      text: env.cannot_branch?.length ? `Shares production's data: ${env.cannot_branch.join(", ")} can't have its own yet.` : "Shares production's database: what it runs, a migration too, writes production's data.",
+      action: env.cannot_branch?.length ? undefined : (
+        <button type="button" className={btn} disabled={runner.busy !== null} onClick={() => runner.run("own-data", () => appsApi.putEnvironment(service.id, env.name, { data: "branch" }))}>
+          Give it its own data
         </button>
       ),
     });

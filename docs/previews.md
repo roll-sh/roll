@@ -3511,6 +3511,11 @@ rotation"), `unopened` how many no key here opens.
       preview's code planted (a `public.format`, a database-wide `search_path`, a view's function)
       never run with the superuser's rights. Measured: a planted `public.format` that would
       make the role a superuser leaves it as it was.
+    - **roll apps' lasting environments** (staging and the like) branch the project's databases
+      through the same call (`Engine::masked_branch`): branched, masked by these rules and what's
+      masked by default under the project's salt, then settled (a subset), and deleted if any of
+      that fails, before roll apps starts code on it or hands out its credentials. New rules mean
+      a fresh branch through it again, never a mask in place.
     - A mask that fails (a rule a column's type can't take) fails the preview and is retried;
       nothing serves the branch meanwhile. Large tables can take long: a mask request has the
       adapter's 600 s budget.

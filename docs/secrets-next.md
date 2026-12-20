@@ -4,6 +4,25 @@ The ranked work list and the log of roll secrets' review rounds. It's internal: 
 
 ## Next
 
+**State, 2026-12-20 02:00 CET.** The ninety-third review is done (#3050 and #3055), and every finding from it is fixed on main. Since #3057:
+- #3060: main's red roll-access test. #3050's session-shaped rule refused the test's fake cookie; the test now makes a session-shaped one. Lesson: a change to roll-auth's gate runs `cargo test -p roll-access --test access`, which main's CI doesn't.
+- #3062 (SECURITY), the 93rd's fixes:
+  - High: a proxied EST reenroll follows the binding's `renew_same_key`. A `v=2` proxy proof covers a SHA-256 of the body, and it's required for an enrolment that checks a device certificate and for a proxied reenroll onto a new key. v1 still works elsewhere.
+  - Medium:
+    - Whether anything is in front of rolld is decided by roll-access's `edge()`, so address proxies are refused on roll.sh; loopback and link-local are refused everywhere.
+    - The nginx snippet verifies roll and sends SNI.
+    - A held approval lasts 14 days, its decider can withdraw it, and its approver is checked again when it's spent.
+    - Migration `-3` records links for projects that were deleted when `-2` ran.
+  - Low: XFCC escapes and repeated keys; the CA's own certificates refused as `client_issuer`; docs on what an IDevID proves.
+
+Ranked next:
+1. Multi-region phase 3 (the deny ledger, which also closes revocations in a read region) and a second region on roll.sh: **waiting on the operator's answers to multi-region.md §7.**
+2. The ninety-fourth review (cold, read only): #3062, with EST end to end (direct, proxied v1 and v2, IDevID enrolment) and approvals end to end (look, lasting, held, withdrawn).
+3. In progress: lasting access that expires and is re-approved (`lasting_days`), with each lasting-access row's last use, and unused ones flagged (M).
+4. SCEP and CMP for Intune and Jamf fleets, on EST's proxies and bindings (L).
+5. Bound `roll://` references on the lasting-access list: the products that bind them report their bindings' makers (M).
+6. Serving reads through a home outage (L, after phase 3).
+
 **State, 2026-12-19 21:30 CET.** The ninety-second review is done (#3024, #3037 and #3038, read together; no High), and every finding from it is fixed on main. EST through a trusted TLS proxy is built. Since #3040:
 - #3050 (SECURITY), the 92nd's fixes:
   - Medium:

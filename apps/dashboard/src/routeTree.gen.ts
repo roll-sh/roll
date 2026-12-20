@@ -80,7 +80,7 @@ import { Route as DashboardRedisIndexRouteImport } from './routes/dashboard/redi
 import { Route as DashboardRedisIdRouteImport } from './routes/dashboard/redis/$id'
 import { Route as DashboardSearchIndexRouteImport } from './routes/dashboard/search/index'
 import { Route as DashboardSearchIdRouteImport } from './routes/dashboard/search/$id'
-import { Route as DashboardSettingsBillingRouteImport } from './routes/dashboard/settings/billing'
+import { Route as DashboardSettingsPageRouteImport } from './routes/dashboard/settings/$page'
 import { Route as DashboardStorageIndexRouteImport } from './routes/dashboard/storage/index'
 import { Route as DashboardStorageBucketRouteImport } from './routes/dashboard/storage/$bucket'
 import { Route as PackagesOwnerSplatRouteImport } from './routes/packages/$owner/$'
@@ -480,12 +480,11 @@ const DashboardSearchIdRoute = DashboardSearchIdRouteImport.update({
   path: '/dashboard/search/$id',
   getParentRoute: () => rootRouteImport,
 } as any)
-const DashboardSettingsBillingRoute =
-  DashboardSettingsBillingRouteImport.update({
-    id: '/dashboard/settings/billing',
-    path: '/dashboard/settings/billing',
-    getParentRoute: () => rootRouteImport,
-  } as any)
+const DashboardSettingsPageRoute = DashboardSettingsPageRouteImport.update({
+  id: '/dashboard/settings/$page',
+  path: '/dashboard/settings/$page',
+  getParentRoute: () => rootRouteImport,
+} as any)
 const DashboardStorageIndexRoute = DashboardStorageIndexRouteImport.update({
   id: '/dashboard/storage/',
   path: '/dashboard/storage/',
@@ -760,7 +759,7 @@ export interface FileRoutesByFullPath {
   '/dashboard/queues/vhosts': typeof DashboardQueuesVhostsRoute
   '/dashboard/redis/$id': typeof DashboardRedisIdRoute
   '/dashboard/search/$id': typeof DashboardSearchIdRoute
-  '/dashboard/settings/billing': typeof DashboardSettingsBillingRoute
+  '/dashboard/settings/$page': typeof DashboardSettingsPageRoute
   '/dashboard/storage/$bucket': typeof DashboardStorageBucketRoute
   '/packages/$owner/$': typeof PackagesOwnerSplatRoute
   '/$owner/$repo/': typeof OwnerRepoIndexRoute
@@ -872,7 +871,7 @@ export interface FileRoutesByTo {
   '/dashboard/queues/vhosts': typeof DashboardQueuesVhostsRoute
   '/dashboard/redis/$id': typeof DashboardRedisIdRoute
   '/dashboard/search/$id': typeof DashboardSearchIdRoute
-  '/dashboard/settings/billing': typeof DashboardSettingsBillingRoute
+  '/dashboard/settings/$page': typeof DashboardSettingsPageRoute
   '/dashboard/storage/$bucket': typeof DashboardStorageBucketRoute
   '/packages/$owner/$': typeof PackagesOwnerSplatRoute
   '/$owner/$repo': typeof OwnerRepoIndexRoute
@@ -986,7 +985,7 @@ export interface FileRoutesById {
   '/dashboard/queues/vhosts': typeof DashboardQueuesVhostsRoute
   '/dashboard/redis/$id': typeof DashboardRedisIdRoute
   '/dashboard/search/$id': typeof DashboardSearchIdRoute
-  '/dashboard/settings/billing': typeof DashboardSettingsBillingRoute
+  '/dashboard/settings/$page': typeof DashboardSettingsPageRoute
   '/dashboard/storage/$bucket': typeof DashboardStorageBucketRoute
   '/packages/$owner/$': typeof PackagesOwnerSplatRoute
   '/$owner/$repo/': typeof OwnerRepoIndexRoute
@@ -1101,7 +1100,7 @@ export interface FileRouteTypes {
     | '/dashboard/queues/vhosts'
     | '/dashboard/redis/$id'
     | '/dashboard/search/$id'
-    | '/dashboard/settings/billing'
+    | '/dashboard/settings/$page'
     | '/dashboard/storage/$bucket'
     | '/packages/$owner/$'
     | '/$owner/$repo/'
@@ -1213,7 +1212,7 @@ export interface FileRouteTypes {
     | '/dashboard/queues/vhosts'
     | '/dashboard/redis/$id'
     | '/dashboard/search/$id'
-    | '/dashboard/settings/billing'
+    | '/dashboard/settings/$page'
     | '/dashboard/storage/$bucket'
     | '/packages/$owner/$'
     | '/$owner/$repo'
@@ -1326,7 +1325,7 @@ export interface FileRouteTypes {
     | '/dashboard/queues/vhosts'
     | '/dashboard/redis/$id'
     | '/dashboard/search/$id'
-    | '/dashboard/settings/billing'
+    | '/dashboard/settings/$page'
     | '/dashboard/storage/$bucket'
     | '/packages/$owner/$'
     | '/$owner/$repo/'
@@ -1432,7 +1431,7 @@ export interface RootRouteChildren {
   DashboardQueuesVhostsRoute: typeof DashboardQueuesVhostsRoute
   DashboardRedisIdRoute: typeof DashboardRedisIdRoute
   DashboardSearchIdRoute: typeof DashboardSearchIdRoute
-  DashboardSettingsBillingRoute: typeof DashboardSettingsBillingRoute
+  DashboardSettingsPageRoute: typeof DashboardSettingsPageRoute
   DashboardStorageBucketRoute: typeof DashboardStorageBucketRoute
   PackagesOwnerSplatRoute: typeof PackagesOwnerSplatRoute
   OwnerAtChar123handleChar125IndexRoute: typeof OwnerAtChar123handleChar125IndexRoute
@@ -1960,11 +1959,11 @@ declare module '@tanstack/react-router' {
       preLoaderRoute: typeof DashboardSearchIdRouteImport
       parentRoute: typeof rootRouteImport
     }
-    '/dashboard/settings/billing': {
-      id: '/dashboard/settings/billing'
-      path: '/dashboard/settings/billing'
-      fullPath: '/dashboard/settings/billing'
-      preLoaderRoute: typeof DashboardSettingsBillingRouteImport
+    '/dashboard/settings/$page': {
+      id: '/dashboard/settings/$page'
+      path: '/dashboard/settings/$page'
+      fullPath: '/dashboard/settings/$page'
+      preLoaderRoute: typeof DashboardSettingsPageRouteImport
       parentRoute: typeof rootRouteImport
     }
     '/dashboard/storage/': {
@@ -2401,7 +2400,7 @@ const rootRouteChildren: RootRouteChildren = {
   DashboardQueuesVhostsRoute: DashboardQueuesVhostsRoute,
   DashboardRedisIdRoute: DashboardRedisIdRoute,
   DashboardSearchIdRoute: DashboardSearchIdRoute,
-  DashboardSettingsBillingRoute: DashboardSettingsBillingRoute,
+  DashboardSettingsPageRoute: DashboardSettingsPageRoute,
   DashboardStorageBucketRoute: DashboardStorageBucketRoute,
   PackagesOwnerSplatRoute: PackagesOwnerSplatRoute,
   OwnerAtChar123handleChar125IndexRoute: OwnerAtChar123handleChar125IndexRoute,

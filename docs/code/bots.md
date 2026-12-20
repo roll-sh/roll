@@ -1653,7 +1653,11 @@ why the flow guard asked (when it did), and the request's body as an approval le
 (`roll_access::outward`, as a chat card's: secrets redacted, and a field that can hold a value only
 as its length), fenced as the bot's words. `data.outside` (`BotRequest.platform.outside`) says
 the turn holds outside text (the approval's `flow`, a narrowed grant, or its live `untrusted`
-mark), so the card can say a stranger's words may be behind the ask. roll-access tells roll code of every new approval
+mark), so the card can say a stranger's words may be behind the ask. It names what the call makes or
+changes, from what the gate resolved (`roll_access::turns::named`): `creates` (the route's catalogue
+row makes something), `name` (the body's `name`, never a field the row hides or that names a
+secret, nor a name holding one of roll's secrets; at most 64 characters), `project` (by name) and
+`environment`, so the dashboard reads "Create Redis cache in project Shop · production". roll-access tells roll code of every new approval
 (`GrantEvents::asked`, beside the mail and the chat post); the one whose grant is a turn's opens a
 request in the turn's session (`bot_requests`, kind `approval`, `data.for = "platform"`,
 `data.approval = "apr_…"`, for the turn's person, its deadline the approval's own, `decline` on
@@ -3865,12 +3869,22 @@ while words arrive, and both go the moment the turn ends. No bot screen drives t
   `bot-defaults.ts` (what a new bot gets), `bot-blocker.ts` (why it can't run), `bot-together.ts`
   (who started a turn, exchanges, manage approvals, routines in words, teams in the roster; pure),
   `bot-motion.ts` and `bot-head.ts`.
+- Bots that do the work without their person (§4.5, §4.6, §5.12, §5.14, §7.9), each a card or a
+  receipt in the chat, one line with its answers, arriving with `pop-in`:
+  `components/bots/platform-card.tsx` (a call on roll's platform that asks: Yes and No, shown only to
+  the card's own person), `space-cards.tsx` (where a thing goes; a profile secret typed straight into
+  the person's own roll secrets, `lib/profile-secret.ts`; Keep or Discard what a bot asked to
+  remember), `github-cards.tsx` (Import, with its live progress, `import-progress.tsx`),
+  `platform-settings.tsx` (the profile's "What it can use": the GitHub connection, products,
+  projects), `my-profile.tsx` (`/dashboard/settings/profile`, the person's own). `lib/bot-platform.ts`
+  and `lib/bot-reach.ts` word them (pure): never a route, tool or rule name on the surface.
 - Routes:
   - `routes/$owner/@{$handle}.tsx` (TanStack's prefixed parameter; a static prefix outranks the
     bare `$repo`, which is to be confirmed when the route tree is generated),
   - `routes/dashboard/bots/new.tsx`, `inbox.tsx`, `settings.tsx`, `$owner/$handle/index.tsx`,
     `$owner/$handle/sessions/$id.tsx`, `$owner/$handle/goals/$work.tsx` (no index: the
-    sidebar's section is the list).
+    sidebar's section is the list),
+  - `routes/dashboard/settings/$page.tsx` (`profile`, what a person's bots keep for them, beside `billing` on one route).
 
 No new top-level route and no file in `public/`, so no new reserved owner name
 (`names.rs`, `reserved-names.ts`).

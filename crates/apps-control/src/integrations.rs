@@ -1193,12 +1193,19 @@ pub trait Resources: Send + Sync {
     async fn unrotate(&self, _kind: LinkKind, _ref: &str, _undo: &str) -> anyhow::Result<Option<String>> {
         Ok(None)
     }
-    /// A branch of the linked resource for one environment (`data: "branch"`; Railway's
-    /// environments' own databases), named `name` (apps' own, unguessable): its own copy of the
-    /// resource's data with credentials of its own (never the resource's own login), its
-    /// variables as the link's (`DATABASE_URL`…) and `kept` what [`Resources::unbranch`] deletes.
+    /// A branch of the linked resource for one environment of a service in workspace project
+    /// `project` (an environment's own data; Railway's environments' own databases), named
+    /// `name` (apps' own, unguessable): its own copy of the resource's data, made as the
+    /// project's previews make a preview's (their data mode for the resource, `branch`, `schema`
+    /// or `subset`, and their masks), with credentials of its own (never the resource's own
+    /// login), its variables as the link's (`DATABASE_URL`…) and `kept` what
+    /// [`Resources::unbranch`] deletes. It returns only once the copy is masked (roll previews'
+    /// `Engine::masked_branch`): anything that can't be (the project's settings unread, a mask
+    /// failing) is an error and leaves no branch. `kept` is JSON, and says `"masked": true` only
+    /// when that masking ran; a branch without it (a node with no roll previews: a full copy)
+    /// keeps its environment protected for members (`Store::env_protected`).
     /// None: this kind has no branches.
-    async fn branch(&self, _kind: LinkKind, _ref: &str, _name: &str) -> anyhow::Result<Option<Minted>> {
+    async fn branch(&self, _project: &str, _kind: LinkKind, _ref: &str, _name: &str) -> anyhow::Result<Option<Minted>> {
         Ok(None)
     }
     /// Delete what [`Resources::branch`] made, once no environment uses it.

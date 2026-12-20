@@ -17,6 +17,10 @@ import { useFollowEnd } from "./follow";
 import { answerText, confirmedAnswer, DenialNote, RequestChoices, RequestWords, RequestWordsBox, sandboxOutcome, useAnswer } from "./request-answer";
 import { Busy, PlanList, StepRow, TurnWhy } from "./session-parts";
 import { Clock } from "./clock";
+import { AskWords, isPlatformAsk, PlatformCard } from "./platform-card";
+import { ConfirmCard, PlaceCard, ProfileSecretCard } from "./space-cards";
+import { GithubImportCard, ImportOutcome } from "./github-cards";
+import { askLine, askOutcome } from "@/lib/bot-platform";
 
 /**
  * The viewer's one conversation with a bot (docs/code/bots.md §10.2), as a messenger shows it: what
@@ -218,6 +222,20 @@ function TurnLines({ turn: t, ctx }: { turn: Turn; ctx: ChatContext }) {
         ))}
       {/* A yes or a no to its change to bots: no turn follows, so the line is the record. */}
       {requests.map(manageOutcome).map((line, i) => line && <Quiet key={i}>{line}</Quiet>)}
+      {/* A platform call it asked about: the line, and how it was answered. */}
+      {requests.map((r) => {
+        const said = isPlatformAsk(r) ? askOutcome(r) : null;
+        return (
+          said &&
+          isPlatformAsk(r) && (
+            <div key={r.id} role="status" className="bot-arrive ml-9 space-y-0.5 border-l-2 border-line-2 pl-3 text-[13px]">
+              <AskWords line={askLine(r)} className="text-muted" />
+              <p className="pl-[22px] text-[12px] text-subtle">{said}</p>
+            </div>
+          )
+        );
+      })}
+      {requests.map((r) => r.github && <ImportOutcome key={r.id} request={{ ...r, github: r.github }} />)}
       {requests.map((r) => {
         const outcome = sandboxOutcome(r);
         return outcome && (
@@ -257,6 +275,12 @@ function ChatAsk({ request: r, ctx, reply }: { request: BotRequest; ctx: ChatCon
       </div>
     );
   }
+  if (isPlatformAsk(r)) return <PlatformCard request={r} handle={handle} answering={x} />;
+  if (r.profile_confirm) return <ConfirmCard request={r} handle={handle} answering={x} />;
+  if (r.place) return <PlaceCard request={r} handle={handle} answering={x} />;
+  // A GitHub import; anything else GitHub sends that this dashboard doesn't know is the generic card below.
+  if (r.github?.action === "import") return <GithubImportCard request={{ ...r, github: r.github }} handle={handle} answering={x} />;
+  if (r.profile_secret) return <ProfileSecretCard request={{ ...r, profile_secret: r.profile_secret }} handle={handle} owner={owner} answering={x} onSaved={(saved) => (onAnswered ? onAnswered(saved) : onChanged?.())} />;
   return (
     <div role="group" aria-label={`@${handle} asks`} className="bot-arrive ml-9 rounded-xl border border-line bg-fg/[0.02] px-3.5 py-3">
       <RequestWords request={r} handle={handle} owner={owner} size="inline" />
