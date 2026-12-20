@@ -165,7 +165,7 @@ impl Message<'_> {
         let encrypted = if self.ber { indefinite(0xa0, &ct.chunks(100).flat_map(|c| tlv(0x04, c)).collect::<Vec<_>>()) } else { tlv(0x80, &ct) };
         let eci = seq(&[&tlv(0x06, DATA), &seq(&[&tlv(0x06, cbc), &tlv(0x04, &iv)]), &encrypted]);
         let env = seq(&[&tlv(0x06, ENVELOPED_DATA), &tlv(0xa0, &seq(&[&[0x02, 0x01, 0x00], &tlv(0x31, &recipient), &eci]))]);
-        let mut attrs = vec![
+        let mut attrs = [
             attr(CONTENT_TYPE, tlv(0x06, DATA)),
             attr(MESSAGE_DIGEST, tlv(0x04, &Sha256::digest(&env))),
             attr(&scep_attr(2), tlv(0x13, self.message_type.as_bytes())),
@@ -235,10 +235,13 @@ fn answer(der: &[u8], ra: &[u8], device: &Device) -> Answer {
 
 // ── the server ──
 
+/// A webhook request: its headers and JSON body.
+type Sent = (Vec<(String, String)>, Value);
+
 /// A challenge webhook at [`HOOK`]: what it was sent, and whether it allows.
 #[derive(Default)]
 struct Hook {
-    sent: Mutex<Vec<(Vec<(String, String)>, Value)>>,
+    sent: Mutex<Vec<Sent>>,
     /// `allow`, `deny` (403) or `other` (200, but for another request's id).
     mode: Mutex<String>,
 }
