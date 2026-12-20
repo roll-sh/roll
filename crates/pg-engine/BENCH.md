@@ -12952,6 +12952,29 @@ f5 5 format=2 colblocks=True l1: 0 files; dict (bottom form) 0 = 0.0 MB; no dict
 (format 4 268,503 / 285,894, format 5 290,173 / 280,712); TPC-B-like, all threads (the connection threads'
 exact counts -0.39% / +0.31%).
 
+## Batched row seeks by integer key (cand/a365, 2026-12-20)
+
+| SF1 format 4, lane C, plain dist | 9c550d698d G user instructions | n1 G user instructions | B/N % | N/B % | both % | cycles % |
+|---|---:|---:|---:|---:|---:|---:|
+| q02 | 1.52186 | 1.45477 | -4.389 | -4.429 | -4.409 | -11.97 |
+| q07 | 2.16511 | 2.06953 | -4.422 | -4.407 | -4.414 | -11.77 |
+| q08 | 0.99586 | 0.95538 | -4.054 | -4.077 | -4.066 | -10.64 |
+| q09 | 6.78475 | 6.51979 | -3.896 | -3.914 | -3.905 | -12.02 |
+| q11 | 0.47764 | 0.44971 | -5.530 | -6.162 | -5.847 | -22.69 |
+| q17 | 1.31817 | 1.31550 | -0.200 | -0.204 | -0.202 | +3.95 |
+| q20 | 0.52977 | 0.50347 | -5.002 | -4.925 | -4.964 | -16.98 |
+| all | 65.11044 | 64.52520 | -0.895 | -0.903 | -0.899 | -5.30 |
+
+| Conditions | Reading |
+|---|---|
+| Build and data | n1 = source of `c83eb4fef0`, same SF1 snapshot, 2 GiB cache, parallel workers 2 per Gather / 8 max |
+| Passes | Fresh server and copy per arm, warm all 22, then one server cgroup perf window per query, equal hashes and row counts |
+| Lane C foreign cores | 5.50 / 6.37, neither hold qualified under the 1.0 limit. Instruction counts are diagnostic, cycles too noisy to judge. |
+| Peak anon + shmem (MiB), B/N/N/B | 1612.7 / 1619.4 / 1612.8 / 1621.9 |
+| VmHWM (MiB), B/N/N/B | 1659.5 / 1658.8 / 1657.2 / 1659.7 |
+| Other queries, combined instruction deltas | q01 -0.002%, q03 -0.893%, q04 +0.000%, q05 -1.198%, q06 +0.005%, q10 -0.012%, q12 -0.027%, q13 +0.010%, q14 +0.036%, q15 -0.011%, q16 +0.031%, q18 +0.015%, q19 -1.925%, q21 -0.098%, q22 -0.005% |
+| Candidate / 18.6 instructions, diagnostic (reference at 1.24 foreign cores) | q02 1.252, q08 1.033, q11 1.189, q20 1.150 |
+
 ## Restart interval 8 (rlog 3), open (2026-12-20, agent 356)
 
 HANDOFF "OPEN: a whole key every 8 entries for multi_get's seeks". Plain dists **b33** (origin `b76e5e5e58`), **n33**
