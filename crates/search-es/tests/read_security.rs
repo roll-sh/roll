@@ -3946,12 +3946,33 @@ async fn a_loopback_remote_reads_exactly_as_the_local_request() {
         }
     }
 
-    // A remote that is neither a link nor this node (nothing roll can reach) is no index of
-    // anyone's: `_terms_enum` and a tile naming one are refused by its name, as before.
-    for (m, path, body) in [("POST", "_terms_enum", r#"{"field":"tag"}"#), ("GET", "_mvt/loc/0/0/0", "")] {
-        let (s, text) = send(&c, m, &format!("/dead:items/{path}"), body, &Sender::Auth(Some(basic("full")))).await;
-        assert!(s == 403 && text.contains("dead:items"), "{path} over a remote that is no link, a reader: {s} {text}");
+    // A remote that is neither a link nor this node (nothing roll can reach) is skipped, as a
+    // search skips it: a request that names only such remotes reads nothing, an empty answer
+    // over no shards for whoever asks (never the empty list of names, which is every index);
+    // beside the local index it is the local request. (`_graph/explore` refuses a request
+    // that names no index, as it refuses a wildcard that matches none: its 404, for everyone.)
+    for (m, path, body, _) in as_local {
+        for who in [Sender::Auth(Some(basic("full"))), Sender::Auth(Some(basic("star"))), Sender::Auth(None)] {
+            for index in ["dead:items", "lonely:items", "lon*:items", "lonely:items,-lonely:x", "dead:items,lonely:*"] {
+                let (s, text) = send(&c, m, &format!("/{index}/{path}"), body, &who).await;
+                let nothing = tags(&text) == [false; 5] && !text.contains("u9") && (path != "_terms_enum" || (text.contains(r#""terms":[]"#) && text.contains(r#""total":0"#)));
+                let status = if path == "_graph/explore" { 404 } else { 200 };
+                assert!(s == status && nothing && (s == 200 || text.contains("index_not_found_exception")), "only remotes that are skipped, {index}/{path}: {s} {text}");
+            }
+        }
+        let who = Sender::Auth(Some(basic("full")));
+        let (ls, local) = send(&c, m, &format!("/items/{path}"), body, &who).await;
+        let (rs, beside) = send(&c, m, &format!("/items,lonely:items/{path}"), body, &who).await;
+        let same = if path.starts_with("_mvt") { tags(&local) == tags(&beside) } else { settled(&local) == settled(&beside) };
+        assert!(ls == 200 && rs == 200 && same && tags(&beside)[0], "the local index beside a skipped remote, {path}: local {ls} {local}\n  beside it {rs} {beside}");
     }
+    let (ls, local) = send(&c, "POST", "/nomatch*/_graph/explore", as_local[1].2, &Sender::Auth(None)).await;
+    assert!(ls == 404 && local.contains("index_not_found_exception"), "_graph/explore over a wildcard that matches no index: {ls} {local}");
+    // (`loop:` is every index of the loopback the reader may read: the local `_all`.)
+    let who = Sender::Auth(Some(basic("full")));
+    let (ls, local) = send(&c, "POST", "/_all/_terms_enum", r#"{"field":"tag"}"#, &who).await;
+    let (rs, looped) = send(&c, "POST", "/loop:/_terms_enum", r#"{"field":"tag"}"#, &who).await;
+    assert!(ls == 200 && rs == 200 && local == looped && tags(&looped) == [true, true, true, true, false], "every index of the loopback: local {ls} {local}\n  through it {rs} {looped}");
 
     // `_terms_enum` over a link alone, by a reader with no privilege on that remote: the
     // remote is skipped, as a search skips it (no terms over no shards, as on 9.5.5).
@@ -3971,6 +3992,9 @@ async fn a_loopback_remote_reads_exactly_as_the_local_request() {
     let (s, text) = send(&c, "POST", "/loop:items,far:items/_terms_enum", r#"{"field":"tag"}"#, &remfar).await;
     assert!(s == 200 && listed(&text) == ["f1", "t1", "t2", "t3", "t4"] && text.contains(r#""total":2"#), "a loopback's terms and a link's, merged: {s} {text}");
     assert!(last_leg().0.starts_with("/items/_terms_enum"), "the link's leg: {:?}", last_leg());
+    // (A skipped remote beside the link is left out; the link's part is read.)
+    let (s, text) = send(&c, "POST", "/lonely:items,far:items/_terms_enum", r#"{"field":"tag"}"#, &remfar).await;
+    assert!(s == 200 && listed(&text) == ["f1", "t2"], "a link beside a skipped remote: {s} {text}");
     // An exclusion on the link is the link's, for a reader and a superuser alike.
     for who in [&remfar, &Sender::Auth(None)] {
         let (s, text) = send(&c, "POST", "/far:items,-far:secret/_terms_enum", r#"{"field":"tag"}"#, who).await;

@@ -273,8 +273,10 @@ const AS_LOCAL: &[&str] = &["terms_enum", "search_mvt", "graph.explore"];
 /// remote; `_graph/explore` crosses none.
 const CROSS_LINKS: &[&str] = &["terms_enum", "search_mvt"];
 
-/// The index expressions of a request of [`AS_LOCAL`] with its loopback remotes' expressions
-/// as local ones, when it names any (`None`: the request stays as written). It runs before the
+/// The index expressions of a request of [`AS_LOCAL`] as this node reads them, when that
+/// differs from how they are written (`None`: the request stays as written): its loopback
+/// remotes' expressions as local ones, and those of unreachable remotes that are skipped left
+/// out, as a search plans them (all of them skipped: no index at all). It runs before the
 /// request is authorized, so it answers nothing itself: expressions that don't plan (an
 /// unknown alias, an exclusion of a remote not named) stay as written, for the gate to refuse
 /// first and the handler to report to a caller it let through. A link's expressions beside
@@ -289,10 +291,9 @@ pub fn loopback_as_local(ctx: &crate::rest::Ctx) -> Option<String> {
     let index = ctx.path_param("index")?;
     let exprs = crate::meta::resolve::split_expressions(index);
     let st = ctx.state();
-    let plan = plan(ctx.cluster, &st, &exprs).ok()??;
-    if plan.remote.is_empty() {
-        return None;
-    }
+    // (Only a request that names a remote, and plans: an unknown alias, an exclusion of a
+    // remote not named and an unreachable remote that may not be skipped stay as written.)
+    plan(ctx.cluster, &st, &exprs).ok()??;
     let crosses = CROSS_LINKS.contains(&ctx.api.name());
     let configured = remotes_in(ctx.cluster.dialect, &st);
     // What a remote expression's alias pattern names, as `plan` reads it: this node (made
@@ -324,6 +325,8 @@ pub fn loopback_as_local(ctx: &crate::rest::Ctx) -> Option<String> {
         let rewritten = match read_expression(ctx.cluster.dialect, e) {
             Expr::Local(_) => e.clone(),
             Expr::Remote(pattern, index) => match names(pattern) {
+                // (`loop:` is every index there, as `far:` is on a link: never an empty name.)
+                Names::Loopback if index.is_empty() => "_all".to_string(),
                 Names::Loopback => index.to_string(),
                 Names::Links if crosses => e.clone(),
                 Names::Skipped => continue,
@@ -342,7 +345,14 @@ pub fn loopback_as_local(ctx: &crate::rest::Ctx) -> Option<String> {
             out.push(rewritten);
         }
     }
-    Some(out.join(","))
+    // Every expression named a remote that is skipped: nothing is read, as a search of them
+    // reads nothing (an empty answer over no shards; `_graph/explore` refuses a request that
+    // names no index, with its 404). Never an empty list, which would read as every index;
+    // `-*` is how the gate writes "no index" too.
+    if out.is_empty() {
+        return Some("-*".to_string());
+    }
+    (out != exprs).then(|| out.join(","))
 }
 
 /// What the gate can't refuse for an API of [`AS_LOCAL`], refused here after the request was

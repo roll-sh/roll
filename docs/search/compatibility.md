@@ -3713,7 +3713,11 @@ the rest are skipped by the tests' own prerequisites.
   on 9.5.5, where only a search fails on such a remote). An exclusion on a link
   (`far:items*,-far:items`) is the link's own; one of a whole link that nothing before it
   named (`items,-far:*`), or that leaves the request nothing, is 9.5.5's 403 with no index
-  named, the superuser's too. A browser key's five seconds go with each leg. A vector tile
+  named, the superuser's too. A remote that is neither a link nor this cluster (nothing roll can reach) is skipped as a
+  search skips it, for `_terms_enum`, a tile and `_graph/explore`: named alone it reads
+  nothing (no terms over 0 shards, as on 9.5.5; an empty tile; `_graph/explore`'s 404 for a
+  request that names no index), beside the local index it is the local request; one that may not be skipped (`skip_unavailable: false`) refuses the request,
+  where 9.5.5's `_terms_enum` leaves it out too. A browser key's five seconds go with each leg. A vector tile
   is a search of its indices, a link's too, so it follows `_search` (it fails on a remote
   that may not be skipped): nothing of the remote is in it for a reader with no privilege
   there. Both were a 403. Beside a loopback each part is read by its own rule
