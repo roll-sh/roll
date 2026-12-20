@@ -406,7 +406,7 @@ export function secretsApi(project: string) {
     /** `count` one-time bindings made together (one batch): their passwords are in this answer only. */
     addEstBindings: (id: string, b: Omit<NewEstBinding, "max_uses" | "reusable"> & { count: number }) => req<NewEstKey[]>("POST", `${P}/cas/${enc(id)}/est/bindings`, b),
     /** Whether its reenrolls renew onto the same key only; its next reenroll follows it. */
-    editEstBinding: (id: string, binding: string, b: { renew_same_key: boolean }) => req<EstBinding>("PATCH", `${P}/cas/${enc(id)}/est/bindings/${enc(binding)}`, b),
+    editEstBinding: (id: string, binding: string, b: { renew_same_key?: boolean; proxied_only?: boolean }) => req<EstBinding>("PATCH", `${P}/cas/${enc(id)}/est/bindings/${enc(binding)}`, b),
     /** Its next request is refused. */
     revokeEstBinding: (id: string, binding: string) => req<null>("DELETE", `${P}/cas/${enc(id)}/est/bindings/${enc(binding)}`),
     /** A TLS proxy the CA trusts to pass on a device's certificate: an `hmac` proxy's secret is in this answer only. */

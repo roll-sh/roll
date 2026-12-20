@@ -2209,7 +2209,7 @@ async fn answer(m: &Mcp, headers: &HeaderMap, name: &str, args: &Value, conn: &c
     // marks its tool calls; its arguments stay out): roll secrets never lets it spend a person's
     // approval, here or on the repo's owner, where a forward carries the mark signed.
     let mut marked = axum::http::Extensions::new();
-    marked.insert(roll_auth::mcp::McpCall { tool: name.into(), args: Arc::new(json!({})), ip: None, elicits: false, client: None, connection: None, quiet: false, unattended: false, egress: false });
+    marked.insert(roll_auth::mcp::McpCall { tool: name.into(), args: Arc::new(json!({})), ip: None, elicits: false, client: None, connection: None, quiet: false, unattended: false, egress: false, sent: None });
     let mut result = guarded(&m.api, headers, Some(&marked), Some(&held), &reads, name, args).await;
     let lockdown = conn.lockdown;
     if let (Some(g), Some(b)) = (&guard, &bearer) {

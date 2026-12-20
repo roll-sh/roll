@@ -1688,4 +1688,16 @@ impl Code {
     pub(crate) fn writes(caller: &Caller, r: &RepoRow) -> bool {
         Self::permission_on(caller, r) >= Some(RepoPermission::Write)
     }
+
+    /// Whether `caller` writes `r` as one of its owner's team (its owner, a member of its org with
+    /// write, or a bot's own rights there), never through a collaboration on the repo alone
+    /// (docs/code/collaborators.md). What the owner's bots trust: whose words go in a prompt
+    /// unfenced, who asks, steers, stops and answers them, who approves a lead's plan. A
+    /// collaborator's text is an outsider's to them.
+    pub(crate) fn team_writes(caller: &Caller, r: &RepoRow) -> bool {
+        match caller.bot() {
+            Some(b) => b.permission_on(r) >= Some(RepoPermission::Write),
+            None => Self::repo_permission(caller, &r.owner_id) >= Some(RepoPermission::Write),
+        }
+    }
 }
