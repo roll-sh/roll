@@ -442,6 +442,8 @@ struct Numbers {
     open: Vec<Vec<u8>>,
     /// Per arm: the chunks before them, in order.
     closed: Vec<Vec<Chunk>>,
+    /// The bytes of the chunks in memory.
+    closed_mem: usize,
     file: Option<super::spill::TempFile>,
 }
 
@@ -457,12 +459,12 @@ pub static NUMBERS_SPILLED: crate::counter::Counter = crate::counter::Counter::n
 
 impl Numbers {
     fn new(arms: usize) -> Numbers {
-        Numbers { width: 1, max: 0xff, open: vec![Vec::new(); arms], closed: (0..arms).map(|_| Vec::new()).collect(), file: None }
+        Numbers { width: 1, max: 0xff, open: vec![Vec::new(); arms], closed: (0..arms).map(|_| Vec::new()).collect(), closed_mem: 0, file: None }
     }
 
     /// The bytes held in memory.
     fn bytes(&self) -> usize {
-        self.open.iter().map(Vec::len).sum::<usize>() + self.closed.iter().flatten().map(|c| c.bytes.len()).sum::<usize>()
+        self.closed_mem + self.open.iter().map(Vec::len).sum::<usize>()
     }
 
     #[inline]
@@ -483,6 +485,7 @@ impl Numbers {
     fn close(&mut self) {
         for (open, closed) in self.open.iter_mut().zip(&mut self.closed) {
             if !open.is_empty() {
+                self.closed_mem += open.len();
                 closed.push(Chunk { width: self.width, bytes: std::mem::take(open), at: None });
             }
         }
@@ -504,10 +507,36 @@ impl Numbers {
             NUMBERS_SPILLED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         }
         let file = self.file.as_mut().expect("made above");
-        for c in self.closed.iter_mut().flatten().filter(|c| c.at.is_none()) {
-            c.at = Some(file.append(&c.bytes)?);
-            c.bytes = Vec::new();
+        for arm in &mut self.closed {
+            let mut i = 0;
+            while i < arm.len() {
+                if arm[i].at.is_some() {
+                    i += 1;
+                    continue;
+                }
+                // (In pieces: `append` copies what it is given into its buffer, which keeps
+                // what it grew to. A chunk whole would be in memory twice, and stay once.
+                // Agent 361's review.)
+                let bytes = std::mem::take(&mut arm[i].bytes);
+                let start = file.pos();
+                for piece in bytes.chunks(1 << 16) {
+                    file.append(piece)?;
+                }
+                let end = file.pos();
+                // (Written right after this arm's last chunk, of its width: one range.)
+                match i.checked_sub(1).map(|j| (arm[j].width, arm[j].at)) {
+                    Some((w, Some((s, e)))) if w == arm[i].width && e == start => {
+                        arm[i - 1].at = Some((s, end));
+                        arm.remove(i);
+                    }
+                    _ => {
+                        arm[i].at = Some((start, end));
+                        i += 1;
+                    }
+                }
+            }
         }
+        self.closed_mem = 0;
         Ok(())
     }
 
@@ -524,7 +553,10 @@ impl Numbers {
         self.close();
         for c in std::mem::take(&mut self.closed[arm]) {
             match c.at {
-                None => each(c.width, &c.bytes, f)?,
+                None => {
+                    self.closed_mem -= c.bytes.len();
+                    each(c.width, &c.bytes, f)?
+                }
                 Some((start, end)) => {
                     let mut rd = self.file.as_mut().expect("a chunk written to it").reader(start, end)?;
                     let mut left = (end - start) as usize;
