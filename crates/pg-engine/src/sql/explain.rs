@@ -344,9 +344,9 @@ pub fn options_with(list: &[pb::Node], overexplain: bool) -> Result<Options> {
 struct Name {
     plain: String,
     full: String,
-    /// A table column of a domain type: passed to an operator or a function as its base
-    /// type, 18.6 shows it relabeled (`show_domain_relabels`).
-    domain: bool,
+    /// A table column of a domain type, the domain's oid (0: none): passed to an operator or a
+    /// function as its base type, 18.6 shows it relabeled (`show_domain_relabels`).
+    domain: u32,
 }
 
 impl Name {
@@ -354,7 +354,7 @@ impl Name {
         Name {
             plain: quote_ident(col),
             full: format!("{}.{}", quote_ident(rel), quote_ident(col)),
-            domain: false,
+            domain: 0,
         }
     }
 
@@ -363,7 +363,7 @@ impl Name {
         Name {
             plain: s.clone(),
             full: s,
-            domain: false,
+            domain: 0,
         }
     }
 
@@ -373,7 +373,7 @@ impl Name {
         Name {
             plain: format!("({})", self.plain),
             full: format!("({})", self.full),
-            domain: false,
+            domain: 0,
         }
     }
 }
@@ -760,9 +760,10 @@ struct Builder<'c, 'a> {
     /// Column names of enclosing queries' rows (`Outer(1)` first), always qualified.
     outer: Vec<Vec<String>>,
     /// Which of `outer`'s values are domain-typed table columns (`Name::domain`).
-    outer_domains: Vec<Vec<bool>>,
-    /// Inside `name`'s second pass over an expression its domain relabels were put in.
-    no_relabel: bool,
+    outer_domains: Vec<Vec<u32>>,
+    /// A domain-typed table column was named (`table_names`): before one, `name` puts in no
+    /// relabels and looks for none.
+    has_domains: std::cell::Cell<bool>,
     /// The query level (`depth`) each of `outer`'s rows was pushed at: a lateral join's
     /// row is its level's own, a subquery's parameters the enclosing level's.
     outer_depth: Vec<usize>,
@@ -5233,30 +5234,38 @@ impl Builder<'_, '_> {
         if let Some(x) = self.inline_sub_params(e) {
             return self.name(&x, cols, aggs);
         }
-        // (A domain column passed as its base type, shown relabeled as 18.6's is.)
-        if !self.no_relabel && (cols.iter().any(|n| n.domain) || self.outer_domains.iter().flatten().any(|&d| d)) {
+        // (A domain column passed as its base type, shown relabeled as 18.6's is: only a
+        // plan naming one pays more than this branch, and only an expression reading one is
+        // rebuilt.)
+        if self.has_domains.get() {
             let outer_domains = &self.outer_domains;
             let dom = |a: &Expr| match a {
-                Expr::Col(i, _) => cols.get(*i).is_some_and(|n| n.domain),
-                Expr::Outer(l, i, _) => outer_domains.get(l.wrapping_sub(1)).and_then(|v| v.get(*i)).copied().unwrap_or(false),
-                _ => false,
+                Expr::Col(i, _) => cols.get(*i).map_or(0, |n| n.domain),
+                Expr::Outer(l, i, _) => outer_domains.get(l.wrapping_sub(1)).and_then(|v| v.get(*i)).copied().unwrap_or(0),
+                _ => 0,
             };
-            let shown_e = show_domain_relabels(e, &dom);
-            let shown_aggs: Vec<AggCall> = aggs
-                .iter()
-                .map(|a| {
-                    let mut a = a.clone();
-                    a.args = relabeled_args(a.args, &a.def.sig, &dom);
-                    a
-                })
-                .collect();
-            if shown_e.is_some() || shown_aggs.iter().zip(aggs).any(|(x, y)| !x.args.iter().zip(&y.args).all(|(p, q)| p.same_as(q))) {
-                self.no_relabel = true;
-                let n = self.name(shown_e.as_ref().unwrap_or(e), cols, &shown_aggs);
-                self.no_relabel = false;
-                return n;
+            let mut reads = false;
+            e.walk(&mut |x| reads |= dom(x) != 0);
+            let shown_e = if reads { show_domain_relabels(e, &dom) } else { None };
+            let shown_aggs: Option<Vec<AggCall>> = aggs.iter().any(|a| a.args.iter().any(|x| dom(x) != 0)).then(|| {
+                aggs.iter()
+                    .map(|a| {
+                        let mut a = a.clone();
+                        a.args = relabeled_args(a.args, &a.def.sig, &dom);
+                        a
+                    })
+                    .collect()
+            });
+            if shown_e.is_some() || shown_aggs.is_some() {
+                let e = shown_e.as_ref().unwrap_or(e);
+                return self.name_inner(e, cols, shown_aggs.as_deref().unwrap_or(aggs));
             }
         }
+        self.name_inner(e, cols, aggs)
+    }
+
+    /// `name` of an expression its relabels were put in (or that needs none).
+    fn name_inner(&mut self, e: &Expr, cols: &[Name], aggs: &[AggCall]) -> Name {
         // (A record column of a FROM subquery never planned: its fields `f1`, `f2`, ….)
         if !self.unplanned_cols.is_empty() {
             let unknown = |x: &Expr| {
@@ -5486,7 +5495,7 @@ impl Builder<'_, '_> {
                     more.push(Name {
                         plain: format!("GROUPING({})", list(&|n| &n.plain)),
                         full: format!("GROUPING({})", list(&|n| &n.full)),
-                        domain: false,
+                        domain: 0,
                     });
                     Ok(Expr::Col(more.len() - 1, DataType::Int4))
                 })
@@ -5567,7 +5576,7 @@ impl Builder<'_, '_> {
         Name {
             plain: d(&plain),
             full: d(&full),
-            domain: false,
+            domain: 0,
         }
     }
 
@@ -5784,7 +5793,7 @@ impl Builder<'_, '_> {
             own
         });
         if framed {
-            let doms = s.params.iter().map(|p| matches!(p, Expr::Col(i, _) if cols.get(*i).is_some_and(|n| n.domain))).collect();
+            let doms = s.params.iter().map(|p| match p { Expr::Col(i, _) => cols.get(*i).map_or(0, |n| n.domain), _ => 0 }).collect();
             self.outer.insert(0, params);
             self.outer_domains.insert(0, doms);
             self.outer_depth.insert(0, self.depth);
@@ -6631,7 +6640,7 @@ impl Builder<'_, '_> {
                     .iter()
                     .enumerate()
                     .map(|(i, col)| Name {
-                        domain: map.get(i).and_then(|&j| c.exported.get(j)).is_some_and(|n| n.domain),
+                        domain: map.get(i).and_then(|&j| c.exported.get(j)).map_or(0, |n| n.domain),
                         ..Name::col(alias, col)
                     })
                     .collect();
@@ -6748,7 +6757,7 @@ impl Builder<'_, '_> {
                                 Some(r) => Name {
                                     plain: x.clone(),
                                     full: format!("{}.{}", quote_ident(&r), x),
-                                    domain: false,
+                                    domain: 0,
                                 },
                                 None => Name::same(x.clone()),
                             })
@@ -7449,7 +7458,7 @@ impl Builder<'_, '_> {
                     && !(exprs.len() == c.exported.len()
                         && exprs.iter().enumerate().all(|(i, e)| matches!(e, Expr::Col(j, _) if *j == i)))
                 {
-                    let names: Vec<Name> = info.1.iter().enumerate().map(|(i, col)| Name { domain: c.exported.get(i).is_some_and(|n| n.domain), ..Name::col(&info.0, col) }).collect();
+                    let names: Vec<Name> = info.1.iter().enumerate().map(|(i, col)| Name { domain: c.exported.get(i).map_or(0, |n| n.domain), ..Name::col(&info.0, col) }).collect();
                     let map: Vec<usize> = (0..c.exported.len()).collect();
                     let bneeded = self.needed.get(&addr(input)).cloned();
                     let order = self.subquery_order(&c, &map, &names, barrier_sorted, bneeded.as_ref());
@@ -7653,7 +7662,7 @@ impl Builder<'_, '_> {
                                 return Name {
                                     plain: format!("{} {over}", n.plain),
                                     full: format!("{} {over}", n.full),
-                                    domain: false,
+                                    domain: 0,
                                 };
                             }
                         }
@@ -8069,7 +8078,7 @@ impl Builder<'_, '_> {
                     }
                     // (Above its scan the columns are the subquery's own, by its alias: the
                     // order its rows come in too, convert_subquery_pathkeys.)
-                    let names: Vec<Name> = info.1.iter().enumerate().map(|(i, col)| Name { domain: built.exported.get(i).is_some_and(|n| n.domain), ..Name::col(&info.0, col) }).collect();
+                    let names: Vec<Name> = info.1.iter().enumerate().map(|(i, col)| Name { domain: built.exported.get(i).map_or(0, |n| n.domain), ..Name::col(&info.0, col) }).collect();
                     let renamed = names.len() == built.exported.len();
                     let needed = self.needed.get(&addr(p)).cloned();
                     let order = renamed.then(|| {
@@ -10301,7 +10310,7 @@ impl Builder<'_, '_> {
                     return self.node(right);
                 }
                 let names: Vec<String> = params.iter().map(|e| self.name(e, &[], &[]).full).collect();
-                self.outer_domains.insert(0, vec![false; names.len()]);
+                self.outer_domains.insert(0, vec![0; names.len()]);
                 self.outer.insert(0, names);
                 self.outer_depth.insert(0, self.depth);
                 let b = self.node(right);
@@ -10489,7 +10498,7 @@ impl Builder<'_, '_> {
                 let names: Vec<Name> = cols
                     .iter()
                     .enumerate()
-                    .map(|(i, c)| Name { domain: cte_cols.get(i).is_some_and(var_domain), ..Name::col(&refname, c) })
+                    .map(|(i, c)| Name { domain: cte_cols.get(i).map_or(0, var_domain), ..Name::col(&refname, c) })
                     .collect();
                 self.whole_vars.insert(quote_ident(&refname), cols.len());
                 if matches!(&**p, Plan::CteScan { .. }) {
@@ -10700,7 +10709,7 @@ impl Builder<'_, '_> {
                     let names: Vec<Name> = cols
                         .iter()
                         .enumerate()
-                        .map(|(i, col)| Name { domain: c.exported.get(i).is_some_and(|n| n.domain), ..Name::col(alias, col) })
+                        .map(|(i, col)| Name { domain: c.exported.get(i).map_or(0, |n| n.domain), ..Name::col(alias, col) })
                         .collect();
                     let saved = self.sub_alias.replace(Arc::new((alias.clone(), cols.clone())));
                     c = self.subquery_scan(c, addr(&ip.source));
@@ -11393,7 +11402,12 @@ impl Builder<'_, '_> {
     fn table_names(&self, t: &crate::catalog::Table, refname: &str) -> Vec<Name> {
         t.columns
             .iter()
-            .map(|c| Name { domain: c.domain.is_some(), ..Name::col(refname, &c.name) })
+            .map(|c| {
+                if c.domain.is_some() {
+                    self.has_domains.set(true);
+                }
+                Name { domain: c.domain.unwrap_or(0), ..Name::col(refname, &c.name) }
+            })
             .collect()
     }
 
@@ -13073,7 +13087,7 @@ impl Builder<'_, '_> {
             // (A foreign table's row mark copies its whole row, ROW_MARK_COPY's `t.*`.)
             if s.fdw.as_ref().is_some_and(|f| f.copy_mark) {
                 let q = format!("{}.*", quote_ident(&refname));
-                names.push(Name { plain: q.clone(), full: q, domain: false });
+                names.push(Name { plain: q.clone(), full: q, domain: 0 });
             } else {
                 names.push(Name::col(&refname, "ctid"));
             }
@@ -13924,7 +13938,7 @@ impl Builder<'_, '_> {
             // (An index-only scan shows its fixed index quals, the index's own column standing
             // where the relabeled one was: no relabel on the scan's columns, only on a value
             // from outside.)
-            let ios_names: Vec<Name> = if only { names.iter().map(|n| Name { domain: false, ..n.clone() }).collect() } else { Vec::new() };
+            let ios_names: Vec<Name> = if only { names.iter().map(|n| Name { domain: 0, ..n.clone() }).collect() } else { Vec::new() };
             let qual_names: &[Name] = if only { &ios_names } else { names };
             let texts = d
                 .index_conds
@@ -14826,7 +14840,7 @@ impl Builder<'_, '_> {
                 let sub = self.sub_alias.clone();
                 let names: Vec<Name> = match &sub {
                     Some(info) if info.1.len() == c.exported.len() => {
-                        info.1.iter().enumerate().map(|(i, col)| Name { domain: c.exported.get(i).is_some_and(|n| n.domain), ..Name::col(&info.0, col) }).collect()
+                        info.1.iter().enumerate().map(|(i, col)| Name { domain: c.exported.get(i).map_or(0, |n| n.domain), ..Name::col(&info.0, col) }).collect()
                     }
                     _ => c.exported.clone(),
                 };
@@ -15185,7 +15199,7 @@ impl Builder<'_, '_> {
             Some(Name {
                 plain: format!("({})::{ty}", n.plain),
                 full: format!("({})::{ty}", n.full),
-                domain: false,
+                domain: 0,
             })
         };
         let mut relabeled: Vec<bool> = Vec::new();
@@ -16961,7 +16975,7 @@ impl Builder<'_, '_> {
                             Name {
                                 plain: bare(n.plain),
                                 full: bare(n.full),
-                                domain: false,
+                                domain: 0,
                             }
                         })
                         .collect();
@@ -16974,7 +16988,7 @@ impl Builder<'_, '_> {
                     Name {
                         plain: format!("{}({})", win_name(*k), list(false)),
                         full: format!("{}({})", win_name(*k), list(true)),
-                        domain: false,
+                        domain: 0,
                     }
                 }
                 WinFunc::Agg(a) => {
@@ -16988,7 +17002,7 @@ impl Builder<'_, '_> {
             cnames.push(Name {
                 plain: format!("{} OVER {}", f.plain, name_of[*i]),
                 full: format!("{} OVER {}", f.full, name_of[*i]),
-                domain: false,
+                domain: 0,
             });
         }
         // (The top WindowAgg computes its own calls; those of the ones below it it reads.)
@@ -17374,9 +17388,9 @@ impl Builder<'_, '_> {
                 .map(|e| self.name(e, &l.exported, &[]).full)
                 .collect();
             self.detach = saved;
-            let mut doms: Vec<bool> = params
+            let mut doms: Vec<u32> = params
                 .iter()
-                .map(|e| matches!(e, Expr::Col(i, _) if l.exported.get(*i).is_some_and(|n| n.domain)))
+                .map(|e| match e { Expr::Col(i, _) => l.exported.get(*i).map_or(0, |n| n.domain), _ => 0 })
                 .collect();
             if sub_frame {
                 let base = names.len();
@@ -18377,7 +18391,7 @@ impl Builder<'_, '_> {
             };
             // (A domain column, the `=` taking its base type: relabeled, `(a.dd)::integer`.)
             let domain_side = |this: &Self, k: &Expr, names: &[Name], t: String| match strip_widening(k) {
-                Expr::Col(i, ty) if names.get(*i).is_some_and(|n| n.domain) => {
+                Expr::Col(i, ty) if names.get(*i).is_some_and(|n| n.domain != 0) => {
                     format!("({t})::{}", this.ctx.catalog().format_type(ty, None, &this.ctx.search_path))
                 }
                 _ => t,
@@ -21373,7 +21387,7 @@ fn estimate_builder<'c, 'a>(plan: &Arc<Plan>, ctx: &'c ExecCtx<'a>, o: &'c Optio
         plan_ids: 0,
         outer: Vec::new(),
         outer_domains: Vec::new(),
-        no_relabel: false,
+        has_domains: Default::default(),
         outer_depth: Vec::new(),
         depth: 0,
         pending: Vec::new(),
@@ -22007,7 +22021,7 @@ pub fn setop_shape(left: &Arc<Plan>, right: &Arc<Plan>, intersect: bool, ctx: &E
             plan_ids: 0,
             outer: Vec::new(),
             outer_domains: Vec::new(),
-            no_relabel: false,
+            has_domains: Default::default(),
             outer_depth: Vec::new(),
             depth: 0,
             pending: Vec::new(),
@@ -22114,7 +22128,7 @@ pub fn set_group_estimates(
         plan_ids: 0,
         outer: Vec::new(),
         outer_domains: Vec::new(),
-        no_relabel: false,
+        has_domains: Default::default(),
         outer_depth: Vec::new(),
         depth: 0,
         pending: Vec::new(),
@@ -22299,7 +22313,7 @@ pub fn agg_redundant_keys(
         plan_ids: 0,
         outer: Vec::new(),
         outer_domains: Vec::new(),
-        no_relabel: false,
+        has_domains: Default::default(),
         outer_depth: Vec::new(),
         depth: 0,
         pending: Vec::new(),
@@ -22395,7 +22409,7 @@ pub fn sets_sorted(plan: &Arc<Plan>, ctx: &ExecCtx) -> bool {
         plan_ids: 0,
         outer: Vec::new(),
         outer_domains: Vec::new(),
-        no_relabel: false,
+        has_domains: Default::default(),
         outer_depth: Vec::new(),
         depth: 0,
         pending: Vec::new(),
@@ -22610,7 +22624,7 @@ fn level_node(plan: &Arc<Plan>, ctx: &ExecCtx) -> ExNode {
         plan_ids: 0,
         outer: Vec::new(),
         outer_domains: Vec::new(),
-        no_relabel: false,
+        has_domains: Default::default(),
         outer_depth: Vec::new(),
         depth: 0,
         pending: Vec::new(),
@@ -23504,7 +23518,7 @@ fn split_qualified(s: &str) -> Name {
         Some(i) => Name {
             plain: s[i + 1..].to_string(),
             full: s.to_string(),
-            domain: false,
+            domain: 0,
         },
         None => Name::same(s),
     }
@@ -24079,7 +24093,7 @@ fn explained_tree(plan: &Arc<Plan>, hidden_rtes: usize, o: &Options, ctx: &ExecC
         plan_ids: 0,
         outer: Vec::new(),
         outer_domains: Vec::new(),
-        no_relabel: false,
+        has_domains: Default::default(),
         outer_depth: Vec::new(),
         depth: 0,
         pending: Vec::new(),
@@ -24442,45 +24456,57 @@ fn cte_grouped(p: &Plan) -> bool {
 /// index condition, a merge clause); roll's planned tree has nothing there (its types are the
 /// base ones), so the relabel is put in for showing alone. A polymorphic or "any" parameter
 /// takes the domain as it is. None: none such.
-fn show_domain_relabels(e: &Expr, dom: &dyn Fn(&Expr) -> bool) -> Option<Expr> {
+fn show_domain_relabels(e: &Expr, dom: &dyn Fn(&Expr) -> u32) -> Option<Expr> {
+    let is = |a: &Expr| dom(a) != 0;
+    // (select_common_type keeps a domain only when every input is of that one domain exactly:
+    // otherwise each domain column is coerced to the base type.)
+    let common = |items: &mut dyn Iterator<Item = &Expr>| -> bool {
+        let mut first = None;
+        for a in items {
+            let d = dom(a);
+            if d == 0 || first.is_some_and(|f| f != d) {
+                return false;
+            }
+            first = Some(d);
+        }
+        true
+    };
     let mut changed = false;
     let out = e
         .clone()
         .transform(&mut |x| {
             Ok(match x {
-                Expr::Call(d, args, ty) if d.oid < crate::catalog::FIRST_USER_OID && args.iter().any(|a| dom(a)) => {
+                Expr::Call(d, args, ty) if d.oid < crate::catalog::FIRST_USER_OID && args.iter().any(is) => {
                     changed = true;
                     Expr::Call(d.clone(), relabeled_args(args, &d, dom), ty)
                 }
-                Expr::ArrayOp { left, right, op, all } if dom(&left) => {
+                Expr::ArrayOp { left, right, op, all } if is(&left) => {
                     changed = true;
                     Expr::ArrayOp { left: Box::new(relabeled(*left)), right, op, all }
                 }
-                Expr::InList(l, items, neg) if dom(&l) => {
+                Expr::InList(l, items, neg) if is(&l) => {
                     changed = true;
                     Expr::InList(Box::new(relabeled(*l)), items, neg)
                 }
-                Expr::IsDistinct(a, b, n, f) if dom(&a) || dom(&b) => {
+                Expr::IsDistinct(a, b, n, f) if is(&a) || is(&b) => {
                     changed = true;
                     let mut ab = relabeled_args(vec![*a, *b], &f, dom).into_iter();
                     Expr::IsDistinct(Box::new(ab.next().expect("two")), Box::new(ab.next().expect("two")), n, f)
                 }
-                // (select_common_type keeps a domain only when every input is of it exactly:
-                // otherwise its columns are coerced to the base type.)
-                Expr::Coalesce(args, ty) if args.iter().any(|a| dom(a)) && !args.iter().all(|a| dom(a)) => {
+                Expr::Coalesce(args, ty) if args.iter().any(is) && !common(&mut args.iter()) => {
                     changed = true;
-                    Expr::Coalesce(args.into_iter().map(|a| if dom(&a) { relabeled(a) } else { a }).collect(), ty)
+                    Expr::Coalesce(args.into_iter().map(|a| if is(&a) { relabeled(a) } else { a }).collect(), ty)
                 }
-                Expr::MinMax(args, max, ty, f) if args.iter().any(|a| dom(a)) && !args.iter().all(|a| dom(a)) => {
+                Expr::MinMax(args, max, ty, f) if args.iter().any(is) && !common(&mut args.iter()) => {
                     changed = true;
-                    Expr::MinMax(args.into_iter().map(|a| if dom(&a) { relabeled(a) } else { a }).collect(), max, ty, f)
+                    Expr::MinMax(args.into_iter().map(|a| if is(&a) { relabeled(a) } else { a }).collect(), max, ty, f)
                 }
                 Expr::Case { operand, whens, else_, ty }
-                    if whens.iter().map(|w| &w.1).chain(else_.as_deref()).any(|a| dom(a))
-                        && (else_.is_none() || !whens.iter().map(|w| &w.1).chain(else_.as_deref()).all(|a| dom(a))) =>
+                    if whens.iter().map(|w| &w.1).chain(else_.as_deref()).any(is)
+                        && (else_.is_none() || !common(&mut whens.iter().map(|w| &w.1).chain(else_.as_deref()))) =>
                 {
                     changed = true;
-                    let r = |a: Expr| if dom(&a) { relabeled(a) } else { a };
+                    let r = |a: Expr| if is(&a) { relabeled(a) } else { a };
                     Expr::Case {
                         operand,
                         whens: whens.into_iter().map(|(c, v)| (c, r(v))).collect(),
@@ -24496,12 +24522,12 @@ fn show_domain_relabels(e: &Expr, dom: &dyn Fn(&Expr) -> bool) -> Option<Expr> {
 }
 
 /// `args` with each domain column (`dom`) a parameter of a fixed type takes relabeled.
-fn relabeled_args(args: Vec<Expr>, d: &crate::sql::func::FuncDef, dom: &dyn Fn(&Expr) -> bool) -> Vec<Expr> {
+fn relabeled_args(args: Vec<Expr>, d: &crate::sql::func::FuncDef, dom: &dyn Fn(&Expr) -> u32) -> Vec<Expr> {
     args.into_iter()
         .enumerate()
         .map(|(i, a)| {
             let param = d.args.get(i).or(d.args.last());
-            if dom(&a) && param.is_some_and(|t| !t.is_polymorphic() && !matches!(t, DataType::Any)) {
+            if dom(&a) != 0 && param.is_some_and(|t| !t.is_polymorphic() && !matches!(t, DataType::Any)) {
                 relabeled(a)
             } else {
                 a
@@ -24516,7 +24542,8 @@ fn relabeled(a: Expr) -> Expr {
     Expr::Cast(Box::new(a), t.clone(), t, true)
 }
 
-/// Whether a column a node passes on is a domain-typed table column (its statistics' Var).
-fn var_domain(c: &ColInfo) -> bool {
-    c.var.as_ref().is_some_and(|v| v.expr.is_none() && v.table.columns.get(v.col).is_some_and(|x| x.domain.is_some()))
+/// The domain of a column a node passes on that is a domain-typed table column (its statistics'
+/// Var; 0: none).
+fn var_domain(c: &ColInfo) -> u32 {
+    c.var.as_ref().filter(|v| v.expr.is_none()).and_then(|v| v.table.columns.get(v.col)?.domain).unwrap_or(0)
 }
