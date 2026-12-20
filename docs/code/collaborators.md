@@ -1,15 +1,18 @@
 # Repo collaborators
 
-Status: the access layer and its routes are built (`crates/code-control/src/collaborators.rs`);
-the dashboard and invitation mail are next. GitHub's "outside collaborators": a person given read, write or admin
-on one repo without being in its owner's org, or on a person's own repo (a personal repo today has
+Status: the access layer and its routes are built (`crates/code-control/src/collaborators.rs`;
+the fortieth-first review's fixes in); the dashboard and invitation mail are next. GitHub's "outside collaborators": a person given read or write on one
+repo without being in its owner's org, or on a person's own repo (a personal repo today has
 exactly one person who can write it, its owner). Ranked first among the gaps a GitHub user misses
 (docs/dashboard-polish.md, "Next").
 
 ## What a person sees
 
 - A repo's settings have a **Collaborators** section (its admins): a person picker (anyone with a
-  roll account), a level (read, write, admin), and the people with their levels, each removable.
+  roll account), a level (read or write), and the people with their levels, each removable.
+  Never admin: a grant never passes `check_manage`, so the repo's settings, visibility, rename,
+  transfer, delete, webhooks, runners, host bindings and approving a fork's run stay the owner's
+  team's (GitHub gives a personal repo's collaborators no admin either).
 - Adding someone sends them an **invitation**, listed at `GET /v1/code/me/invitations` (the
   dashboard's strip; an inbox row and mail come with the dashboard). They accept or decline it
   themselves. Access starts when they accept (GitHub's way: nobody is put into a repo, or its
@@ -44,6 +47,11 @@ roll code decides its own callers (rolld's gate passes `/v1/code` and `/git` thr
   later acts at their rights now). A grant never reaches the owner: `owns`, `manages`, tokens,
   billing, bots of the owner, packages (`rolld/src/packages.rs` stays owner-level) and the GitHub
   bindings keep asking `repo_permission(caller, owner_id)`.
+- **The owner's bots** don't count a collaborator as one of the team (`Code::team_writes`:
+  owner-level write, or a bot's own rights): their comments are fenced as an outsider's in a
+  prompt and kept `outside`, and they don't ask, steer, stop or answer the bots, or approve a
+  lead's plan. Before collaborators, "writes the repo" meant "one of its owner's people"; every
+  bot-trust check asks that question explicitly now.
 - **Bots** act at the least of their own access, their asker's rights and their person's
   (`BotCaller`, docs/code/bots.md §4.1), worked out over owners' repos (`bots/access.rs`): a
   collaboration doesn't reach a bot, a personal one included (first version; a person's bot
@@ -69,8 +77,19 @@ matrix (`routes.rs`), and its section in docs/code/http-api.md with `code-api.ts
 
 ## Security notes
 
-- Granting is an admin's, never a bot's or an agent token's (`refuses_without_person`), and every
-  grant and removal goes in the repo's audit log.
+- Granting, removing, accepting, declining and leaving are a person's in their own session
+  (`not_a_person` for any token: an owner token, an agent's, a bot's, the operator's; the
+  catalogue's `refuses_without_person` too), and every one goes in the repo's audit log in the
+  same write.
+- Invitations are bounded: 1,000 a repo, 50 waiting per person, 50 sent a day per person; a
+  declined person isn't asked again by that repo for 30 days.
+- Leaving answers only a person with a row; any other miss (no repo, moved, not on it) is the one
+  404 a repo they can't see answers.
+- A write collaborator's branch is a trusted change: the repo's checks, previews and their
+  environments run its code, as GitHub's run a collaborator's. They read the audit log and the
+  collaborator list too.
+- Not yet: an open event or CI-log stream checks read access when it starts, so a removed
+  collaborator keeps an open stream until it closes (as an org member who leaves does today).
 - A grant is to a person (a user owner), never an org or a bot.
 - Reads re-check on every request; nothing caches a grant.
 - `person_caller`'s re-checks (what a person made acts later only at their rights now: AGENTS.md)

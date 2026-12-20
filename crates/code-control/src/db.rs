@@ -1131,6 +1131,7 @@ impl Db {
             c.execute("DELETE FROM person_profile WHERE person = ?", [id])?;
             c.execute("DELETE FROM person_profile_settings WHERE person = ?", [id])?;
             crate::ci_runners::store::forget_owner(c, id)?;
+            crate::collaborators::forget_person(c, id)?;
             c.execute("DELETE FROM owners WHERE id = ?", [id])?;
             Ok(true)
         })

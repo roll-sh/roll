@@ -3145,8 +3145,8 @@ static ROWS: &[Row] = &[
     row("POST", "/v1/code/repos/{owner}/{repo}/transfer", "code", ADMIN, one(REPO, "repo")),
     // A repo's collaborators (docs/code/collaborators.md): its admins invite and take them off;
     // the invited person answers themselves.
-    row("PUT", "/v1/code/repos/{owner}/{repo}/collaborators/{name}", "code", ADMIN, one(REPO, "repo")),
-    row("DELETE", "/v1/code/repos/{owner}/{repo}/collaborators/{name}", "code", ADMIN, one(REPO, "repo")),
+    row("PUT", "/v1/code/repos/{owner}/{repo}/collaborators/{name}", "code", ADMIN, one(REPO, "repo")).refuses_without_person(person_only::COLLABORATION),
+    row("DELETE", "/v1/code/repos/{owner}/{repo}/collaborators/{name}", "code", ADMIN, one(REPO, "repo")).refuses_without_person(person_only::COLLABORATION),
     row("POST", "/v1/code/repos/{owner}/{repo}/collaborators/{name}/accept", "code", W, one(REPO, "repo")).refuses_without_person(person_only::COLLABORATION),
     row("POST", "/v1/code/repos/{owner}/{repo}/collaborators/{name}/decline", "code", W, one(REPO, "repo")).refuses_without_person(person_only::COLLABORATION),
     row("*", "/v1/code/repos/{owner}/{repo}/", "code", M, one(REPO, "repo")),

@@ -1,5 +1,8 @@
 //! Repo collaborators (docs/code/collaborators.md; GitHub's outside collaborators): a person given
-//! read, write or admin on one repo once they accept its admins' invitation. Every repo check goes
+//! read or write on one repo once they accept its admins' invitation. Never admin: a grant never
+//! passes `check_manage` (the repo's settings, transfer, delete, webhooks, runners stay the
+//! owner's), and the owner's bots never trust a collaborator as one of the team
+//! (`Code::team_writes`). Every repo check goes
 //! through `Code::permission_on`, which takes the higher of a caller's owner-level permission and
 //! their grant here; the grants ride on a signed-in person's caller, read on the request.
 
@@ -18,9 +21,10 @@ use std::sync::Arc;
 type S = State<Arc<Code>>;
 
 pub(crate) const SCHEMA: &str = r#"
--- A repo's collaborators: a person (`owner_id`, a user owner) with `permission` (read, write,
--- admin) on one repo once they accept (`state` invited | accepted). `invited_by`: the owner id of
--- the admin who asked. Times in unix seconds; an invitation older than a week is gone.
+-- A repo's collaborators: a person (`owner_id`, a user owner) with `permission` (read, write)
+-- on one repo once they accept (`state` invited | accepted | declined: a declined one is kept a
+-- while so they aren't asked again at once). `invited_by`: the owner id of the admin who asked.
+-- Times in unix seconds (`created_at`: when asked, or declined); an invitation a week old is gone.
 CREATE TABLE IF NOT EXISTS repo_collaborators (
     repo_id TEXT NOT NULL,
     owner_id TEXT NOT NULL,
@@ -36,8 +40,14 @@ CREATE INDEX IF NOT EXISTS repo_collaborators_person ON repo_collaborators (owne
 
 /// How long an invitation waits for its answer (GitHub's: 7 days).
 pub const INVITATION_TTL_S: i64 = 7 * 86_400;
-/// The most collaborators (and invitations) one repo holds.
+/// The most collaborators (and live invitations) one repo holds.
 const MAX_PER_REPO: i64 = 1000;
+/// The most live invitations one person holds, every repo together.
+const MAX_PENDING_PER_PERSON: i64 = 50;
+/// The most invitations one person sends a day.
+const MAX_SENT_PER_DAY: i64 = 50;
+/// How long a declined person isn't asked again by the same repo.
+pub const DECLINED_COOLDOWN_S: i64 = 30 * 86_400;
 
 /// A person's accepted collaborations, by repo id.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -53,7 +63,6 @@ fn level(s: &str) -> Option<RepoPermission> {
     match s {
         "read" => Some(RepoPermission::Read),
         "write" => Some(RepoPermission::Write),
-        "admin" => Some(RepoPermission::Admin),
         _ => None,
     }
 }
@@ -71,6 +80,18 @@ pub(crate) fn forget_repo(c: &code_sql::Conn<'_>, repo: &str) -> code_sql::Resul
     Ok(())
 }
 
+/// A person deleted: their collaborations and invitations go with them.
+pub(crate) fn forget_person(c: &code_sql::Conn<'_>, owner_id: &str) -> code_sql::Result<()> {
+    c.execute("DELETE FROM repo_collaborators WHERE owner_id = ?", [owner_id])?;
+    Ok(())
+}
+
+/// An audit row in the write that did it (a crash never keeps one without the other).
+fn audit(c: &code_sql::Conn<'_>, repo: &str, actor: &str, action: &str, detail: &Value) -> code_sql::Result<()> {
+    c.execute("INSERT INTO audit (repo_id, at, actor, action, detail) VALUES (?, ?, ?, ?, ?)", params![repo, now(), actor, action, detail.to_string()])?;
+    Ok(())
+}
+
 pub fn routes() -> Router<Arc<Code>> {
     Router::new()
         .route("/v1/code/repos/{owner}/{repo}/collaborators", get(list))
@@ -80,12 +101,17 @@ pub fn routes() -> Router<Arc<Code>> {
         .route("/v1/code/me/invitations", get(invitations))
 }
 
-/// The signed-in person (only a person collaborates).
+/// The signed-in person, in their own session (a person's token, a bot's, an agent's or the
+/// operator's never grants, accepts or leaves a repo: 403 `not_a_person`).
 fn me(code: &Code, caller: &Caller) -> Result<String> {
     if matches!(caller, Caller::Anonymous) {
         return Err(Error::Unauthorized);
     }
-    crate::inbox::person(code, caller)?.ok_or_else(|| Error::Coded(403, roll_auth::person_only::CODE, roll_auth::person_only::COLLABORATION.into()))
+    let session = matches!(caller, Caller::Owner { token, bot: None, .. } if token == crate::SESSION_TOKEN_NAME);
+    match crate::inbox::person(code, caller)? {
+        Some(me) if session => Ok(me),
+        _ => Err(Error::Coded(403, roll_auth::person_only::CODE, roll_auth::person_only::COLLABORATION.into())),
+    }
 }
 
 /// The person named `name` (a user owner), else 400.
@@ -104,7 +130,7 @@ async fn list(State(code): S, caller: Caller, Path((owner, repo)): Path<(String,
     let r = code.writable(&caller, &owner, &repo)?;
     let rows: Vec<Value> = code.db.sql().query(
         "SELECT o.name, o.display_name, c.permission, c.state, (SELECT name FROM owners WHERE id = c.invited_by), c.created_at, c.accepted_at \
-         FROM repo_collaborators c JOIN owners o ON o.id = c.owner_id WHERE c.repo_id = ? AND (c.state = 'accepted' OR c.created_at > ?) ORDER BY o.name",
+         FROM repo_collaborators c JOIN owners o ON o.id = c.owner_id WHERE c.repo_id = ? AND (c.state = 'accepted' OR (c.state = 'invited' AND c.created_at > ?)) ORDER BY o.name",
         params![r.id, now() - INVITATION_TTL_S],
         |x| {
             Ok(json!({
@@ -118,23 +144,27 @@ async fn list(State(code): S, caller: Caller, Path((owner, repo)): Path<(String,
 }
 
 /// `PUT /repos/{owner}/{repo}/collaborators/{name} {permission}`: invite a person (or change an
-/// accepted one's level). The repo's admins, never an agent's token (`check_manage`); not its
-/// owner, not an org. Audited.
+/// accepted one's level). The repo's admins in their own session (`check_manage`, then `me`);
+/// a person, not its owner; not one who declined it lately (409 `recently_declined`). Bounded per
+/// repo, per invitee and per inviter. Audited in the same write.
 async fn invite(State(code): S, caller: Caller, Path((owner, repo, name)): Path<(String, String, String)>, Body(b): Body) -> Result<Json<Value>> {
     let r = code.writable(&caller, &owner, &repo)?;
     code.check_manage(&caller, &r)?;
+    let by = me(&code, &caller)?;
     let p = b.get("permission").and_then(Value::as_str).unwrap_or("write");
     if level(p).is_none() {
-        return Err(Error::Invalid("permission is read, write or admin".into()));
+        return Err(Error::Invalid("permission is read or write".into()));
     }
     let who = person(&code, &name)?;
     if who.id == r.owner_id {
         return Err(Error::Invalid(format!("{} owns {}", who.name, r.full_name())));
     }
-    let by = code.credit(&caller).map(|c| c.owner_id);
+    let actor = caller.identity().unwrap_or_default();
     let t = now();
+    let live = t - INVITATION_TTL_S;
     let state = code.db.sql().write(|c| {
-        let held: i64 = c.query_row("SELECT COUNT(*) FROM repo_collaborators WHERE repo_id = ?", [r.id.as_str()], |x| x.get(0))?;
+        // What a week left behind goes first: it holds no place.
+        c.execute("DELETE FROM repo_collaborators WHERE repo_id = ? AND state = 'invited' AND created_at <= ?", params![r.id, live])?;
         let was: Option<(String, i64)> =
             c.query_row("SELECT state, created_at FROM repo_collaborators WHERE repo_id = ? AND owner_id = ?", params![r.id, who.id], |x| Ok((x.get(0)?, x.get(1)?))).optional()?;
         let state = match &was {
@@ -143,89 +173,145 @@ async fn invite(State(code): S, caller: Caller, Path((owner, repo, name)): Path<
                 c.execute("UPDATE repo_collaborators SET permission = ? WHERE repo_id = ? AND owner_id = ?", params![p, r.id, who.id])?;
                 "accepted"
             }
-            // Pending (or expired): asked again, from now.
-            Some(_) => {
-                c.execute(
-                    "UPDATE repo_collaborators SET permission = ?, invited_by = ?, created_at = ? WHERE repo_id = ? AND owner_id = ?",
-                    params![p, by, t, r.id, who.id],
-                )?;
-                "invited"
+            Some((s, at)) if s == "declined" && *at > t - DECLINED_COOLDOWN_S => {
+                return Err(Error::Coded(409, "recently_declined", format!("{} declined {} lately", who.name, r.full_name())));
             }
-            None => {
-                if held >= MAX_PER_REPO {
+            _ => {
+                let held: i64 = c.query_row("SELECT COUNT(*) FROM repo_collaborators WHERE repo_id = ? AND state <> 'declined'", [r.id.as_str()], |x| x.get(0))?;
+                let pending: i64 =
+                    c.query_row("SELECT COUNT(*) FROM repo_collaborators WHERE owner_id = ? AND state = 'invited' AND created_at > ?", params![who.id, live], |x| x.get(0))?;
+                let sent: i64 =
+                    c.query_row("SELECT COUNT(*) FROM repo_collaborators WHERE invited_by = ? AND created_at > ?", params![by, t - 86_400], |x| x.get(0))?;
+                if was.is_none() && held >= MAX_PER_REPO {
                     return Err(Error::Coded(422, "too_many_collaborators", format!("a repo has at most {MAX_PER_REPO} collaborators")));
                 }
+                if pending >= MAX_PENDING_PER_PERSON {
+                    return Err(Error::Coded(429, "too_many_invitations", format!("{} has {MAX_PENDING_PER_PERSON} invitations waiting already", who.name)));
+                }
+                if sent >= MAX_SENT_PER_DAY {
+                    return Err(Error::Coded(429, "too_many_invitations", format!("one sends at most {MAX_SENT_PER_DAY} invitations a day")));
+                }
                 c.execute(
-                    "INSERT INTO repo_collaborators (repo_id, owner_id, permission, state, invited_by, created_at) VALUES (?, ?, ?, 'invited', ?, ?)",
+                    "INSERT INTO repo_collaborators (repo_id, owner_id, permission, state, invited_by, created_at) VALUES (?, ?, ?, 'invited', ?, ?) \
+                     ON CONFLICT (repo_id, owner_id) DO UPDATE SET permission = excluded.permission, state = 'invited', invited_by = excluded.invited_by, created_at = excluded.created_at, accepted_at = NULL",
                     params![r.id, who.id, p, by, t],
                 )?;
                 "invited"
             }
         };
+        audit(c, &r.id, &actor, "collaborator", &json!({ "person": who.name, "permission": p, "state": state }))?;
         Ok::<_, Error>(state)
     })?;
-    code.db.audit(&r.id, &caller.identity().unwrap_or_default(), "collaborator", &json!({ "person": who.name, "permission": p, "state": state }))?;
     Ok(Json(json!({ "name": who.name, "permission": p, "state": state })))
 }
 
 /// `DELETE /repos/{owner}/{repo}/collaborators/{name}`: an admin takes a collaborator (or an
-/// invitation) off, or the person leaves. At once: their next request reads the repo as anyone.
+/// invitation) off, or the person leaves (their own session, only where they have a row: anyone
+/// else gets the same 404 a repo they can't see answers). At once: their next request reads the
+/// repo as anyone. Audited in the same write.
 async fn remove(State(code): S, caller: Caller, Path((owner, repo, name)): Path<(String, String, String)>) -> Result<StatusCode> {
     let named = code.db.owner(name.trim().trim_start_matches('@'))?.filter(|o| o.kind == OwnerKind::User);
-    let leaving = named.as_ref().is_some_and(|o| crate::inbox::person(&code, &caller).ok().flatten().as_deref() == Some(o.id.as_str()));
-    // One leaving needn't read it any more (a pending invitation's person never did); anyone else
-    // is the repo's admin, asked before the name is.
-    let r = if leaving { code.find_repo(&owner, &repo)? } else { code.writable(&caller, &owner, &repo)? };
-    if !leaving {
-        code.check_manage(&caller, &r)?;
-    }
+    let mine = me(&code, &caller).ok();
+    let missing = || Error::NotFound(format!("repository {owner}/{repo}"));
+    // Leaving: the person's own row, found without reading the repo; any miss is one 404.
+    let leaving = match (&named, &mine) {
+        (Some(o), Some(me)) if o.id == *me => {
+            let r = code.find_repo(&owner, &repo).map_err(|_| missing())?;
+            let has: bool = code
+                .db
+                .sql()
+                .query_row("SELECT 1 FROM repo_collaborators WHERE repo_id = ? AND owner_id = ? AND state <> 'declined'", params![r.id, me], |x| x.get::<_, i64>(0))
+                .optional()?
+                .is_some();
+            if !has {
+                return Err(missing());
+            }
+            Some(r)
+        }
+        _ => None,
+    };
+    let r = match leaving {
+        Some(r) => r,
+        None => {
+            let r = code.writable(&caller, &owner, &repo)?;
+            code.check_manage(&caller, &r)?;
+            me(&code, &caller)?;
+            r
+        }
+    };
+    let left = mine.is_some() && named.as_ref().is_some_and(|o| Some(&o.id) == mine.as_ref());
     let who = named.ok_or_else(|| Error::NotFound(format!("{name} isn't a collaborator on {}", r.full_name())))?;
-    let gone = code.db.sql().write(|c| Ok::<_, Error>(c.execute("DELETE FROM repo_collaborators WHERE repo_id = ? AND owner_id = ?", params![r.id, who.id])?))?;
+    let actor = caller.identity().unwrap_or_default();
+    let gone = code.db.sql().write(|c| {
+        let n = c.execute("DELETE FROM repo_collaborators WHERE repo_id = ? AND owner_id = ? AND state <> 'declined'", params![r.id, who.id])?;
+        if n > 0 {
+            audit(c, &r.id, &actor, "collaborator_removed", &json!({ "person": who.name, "left": left }))?;
+        }
+        Ok::<_, Error>(n)
+    })?;
     if gone == 0 {
         return Err(Error::NotFound(format!("{} isn't a collaborator on {}", who.name, r.full_name())));
     }
-    code.db.audit(&r.id, &caller.identity().unwrap_or_default(), "collaborator_removed", &json!({ "person": who.name, "left": leaving }))?;
     Ok(StatusCode::NO_CONTENT)
 }
 
-/// The invitation of `name` to `owner/repo` for the signed-in person who is `name`: the repo
-/// (found whether or not they read it yet) and their owner id. A 404 for anyone else, and for an
-/// invitation that isn't there (or a week old): nothing about the repo is said to them.
+/// The invitation of `name` to `owner/repo` for the signed-in person who is `name`, in their own
+/// session: the repo (found whether or not they read it yet) and their owner id. One 404 for
+/// anyone else, a repo that isn't there or moved, and an invitation that isn't there: nothing
+/// about the repo is said to them.
 fn invitation(code: &Code, caller: &Caller, owner: &str, repo: &str, name: &str) -> Result<(RepoRow, String)> {
     let mine = me(code, caller)?;
-    let who = person(code, name)?;
     let missing = || Error::NotFound(format!("an invitation to {owner}/{repo}"));
+    let who = code.db.owner(name.trim().trim_start_matches('@'))?.filter(|o| o.kind == OwnerKind::User).ok_or_else(missing)?;
     if who.id != mine {
         return Err(missing());
     }
     let r = code.find_repo(owner, repo).map_err(|_| missing())?;
-    let pending: Option<i64> = code
-        .db
-        .sql()
-        .query_row("SELECT created_at FROM repo_collaborators WHERE repo_id = ? AND owner_id = ? AND state = 'invited'", params![r.id, mine], |x| x.get(0))
-        .optional()?;
-    match pending {
-        Some(at) if at > now() - INVITATION_TTL_S => Ok((r, mine)),
-        _ => Err(missing()),
-    }
+    Ok((r, mine))
 }
 
 /// `POST /repos/{owner}/{repo}/collaborators/{name}/accept`: the invited person says yes, and
-/// collaborates from their next request.
+/// collaborates from their next request. The invitation is read, checked live and taken in one
+/// write.
 async fn accept(State(code): S, caller: Caller, Path((owner, repo, name)): Path<(String, String, String)>) -> Result<Json<Value>> {
     let (r, mine) = invitation(&code, &caller, &owner, &repo, &name)?;
-    let p: String = code.db.sql().write(|c| {
-        c.execute("UPDATE repo_collaborators SET state = 'accepted', accepted_at = ? WHERE repo_id = ? AND owner_id = ? AND state = 'invited'", params![now(), r.id, mine])?;
-        Ok::<_, Error>(c.query_row("SELECT permission FROM repo_collaborators WHERE repo_id = ? AND owner_id = ?", params![r.id, mine], |x| x.get(0))?)
+    let actor = caller.identity().unwrap_or_default();
+    let p: Option<String> = code.db.sql().write(|c| {
+        let t = now();
+        let n = c.execute(
+            "UPDATE repo_collaborators SET state = 'accepted', accepted_at = ? WHERE repo_id = ? AND owner_id = ? AND state = 'invited' AND created_at > ?",
+            params![t, r.id, mine, t - INVITATION_TTL_S],
+        )?;
+        if n == 0 {
+            return Ok::<_, Error>(None);
+        }
+        let p: String = c.query_row("SELECT permission FROM repo_collaborators WHERE repo_id = ? AND owner_id = ?", params![r.id, mine], |x| x.get(0))?;
+        audit(c, &r.id, &actor, "collaborator_accepted", &json!({ "permission": p }))?;
+        Ok(Some(p))
     })?;
-    code.db.audit(&r.id, &caller.identity().unwrap_or_default(), "collaborator_accepted", &json!({ "permission": p }))?;
+    let p = p.ok_or_else(|| Error::NotFound(format!("an invitation to {owner}/{repo}")))?;
     Ok(Json(json!({ "repo": r.full_name(), "permission": p, "state": "accepted" })))
 }
 
-/// `POST /repos/{owner}/{repo}/collaborators/{name}/decline`: the invited person says no.
+/// `POST /repos/{owner}/{repo}/collaborators/{name}/decline`: the invited person says no. Kept a
+/// while (`declined`), so the repo doesn't ask again at once. Audited.
 async fn decline(State(code): S, caller: Caller, Path((owner, repo, name)): Path<(String, String, String)>) -> Result<StatusCode> {
     let (r, mine) = invitation(&code, &caller, &owner, &repo, &name)?;
-    code.db.sql().write(|c| Ok::<_, Error>(c.execute("DELETE FROM repo_collaborators WHERE repo_id = ? AND owner_id = ? AND state = 'invited'", params![r.id, mine])?))?;
+    let actor = caller.identity().unwrap_or_default();
+    let n = code.db.sql().write(|c| {
+        let t = now();
+        let n = c.execute(
+            "UPDATE repo_collaborators SET state = 'declined', created_at = ? WHERE repo_id = ? AND owner_id = ? AND state = 'invited' AND created_at > ?",
+            params![t, r.id, mine, t - INVITATION_TTL_S],
+        )?;
+        if n > 0 {
+            audit(c, &r.id, &actor, "collaborator_declined", &json!({}))?;
+        }
+        Ok::<_, Error>(n)
+    })?;
+    if n == 0 {
+        return Err(Error::NotFound(format!("an invitation to {owner}/{repo}")));
+    }
     Ok(StatusCode::NO_CONTENT)
 }
 
