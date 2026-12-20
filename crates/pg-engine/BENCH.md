@@ -3424,6 +3424,25 @@ cores on the lane (`lane.sh`), 2.5-3.9 on the server CPUs: instruction counts on
 `cand/a362-4` reads CREATE UNIQUE INDEX 2.527 -> 1.652 G (-34.6%) and CREATE INDEX 2.868 -> 2.245
 G (-21.7%).
 
+## Modelled integer and date index builds (cand/a367, 2026-12-20)
+
+| Plain dist, format 4, lane A, G server user instructions | 9c550d698d | candidate | candidate | 9c550d698d | mean change |
+|---|---:|---:|---:|---:|---:|
+| Bulk 100k CREATE INDEX | 1.139 | 0.574 | 0.574 | 1.139 | -49.6% |
+| Bulk 100k CREATE UNIQUE INDEX | 0.812 | 0.288 | 0.288 | 0.812 | -64.5% |
+| TPC-H SF 0.05 indexes, approximate | 9.797 | 6.536 | 6.436 | 9.804 | -33.8% |
+| TPC-H SF 0.05 load | 25.076 | 21.431 | 21.455 | 25.094 | -14.5% |
+
+| Conditions | Reading |
+|---|---|
+| Foreign cores | 6.97 / 4.10 in the two orders. Above the 1.0 limit, diagnostic counts only. |
+| Versions | Plain dist 9c550d698d and 2c15e4d161 (wip/a367) before replay onto 151a9285f8. No PGO measurement. |
+| Windows | Fresh server per arm, 2 GiB cache, synchronous commit. Server cgroup perf stat per bulk step and TPC-H load. Index split from 20 ms samples and client timings. |
+| Peak RSS through bulk builds / through TPC-H (MiB), in run order | 116.2 then 80.2 then 84.2 then 121.1 / 213.6 then 212.3 then 246.6 then 219.9 |
+| TPC-H alone, B / N, 3.17 foreign cores | Anon + shmem sampled every 20 ms, 84.7 / 93.8 MiB entering the builds, 184.9 / 190.5 peak, 141.8 / 129.4 after. Peak RSS 215.4 / 222.6 MiB. Peak memory remains unsettled. |
+| Checks | Bulk range counts and sums, both index sizes (2,260,992 bytes each), lineitem index pages (376, 262, 828) and 301,216 tuples agreed in all four runs. |
+| PostgreSQL 18.6 profile, same inputs | About 0.44 / 0.41 G on the two bulk indexes, 4.20 G on TPC-H indexes, 15.08 G on load. Sampled instructions at period 4000003, 6.42 foreign cores. |
+
 ## Bulk writes, round 33: index builds' integer keys from the stored rows, the write pass by sort words (2026-12-02, agent 362)
 
 HANDOFF "Bulk writes, round 33" has what changed and why. Lane C, `~/.cache/a362/bench` (agent
@@ -12951,6 +12970,29 @@ f5 5 format=2 colblocks=True l1: 0 files; dict (bottom form) 0 = 0.0 MB; no dict
 / 38,953; the second format 5 run at 15,780 tps against 35,919); pgbench_accounts' 100-row range read
 (format 4 268,503 / 285,894, format 5 290,173 / 280,712); TPC-B-like, all threads (the connection threads'
 exact counts -0.39% / +0.31%).
+
+## Batched row seeks by integer key (cand/a365, 2026-12-20)
+
+| SF1 format 4, lane C, plain dist | 9c550d698d G user instructions | n1 G user instructions | B/N % | N/B % | both % | cycles % |
+|---|---:|---:|---:|---:|---:|---:|
+| q02 | 1.52186 | 1.45477 | -4.389 | -4.429 | -4.409 | -11.97 |
+| q07 | 2.16511 | 2.06953 | -4.422 | -4.407 | -4.414 | -11.77 |
+| q08 | 0.99586 | 0.95538 | -4.054 | -4.077 | -4.066 | -10.64 |
+| q09 | 6.78475 | 6.51979 | -3.896 | -3.914 | -3.905 | -12.02 |
+| q11 | 0.47764 | 0.44971 | -5.530 | -6.162 | -5.847 | -22.69 |
+| q17 | 1.31817 | 1.31550 | -0.200 | -0.204 | -0.202 | +3.95 |
+| q20 | 0.52977 | 0.50347 | -5.002 | -4.925 | -4.964 | -16.98 |
+| all | 65.11044 | 64.52520 | -0.895 | -0.903 | -0.899 | -5.30 |
+
+| Conditions | Reading |
+|---|---|
+| Build and data | n1 = source of `c83eb4fef0`, same SF1 snapshot, 2 GiB cache, parallel workers 2 per Gather / 8 max |
+| Passes | Fresh server and copy per arm, warm all 22, then one server cgroup perf window per query, equal hashes and row counts |
+| Lane C foreign cores | 5.50 / 6.37, neither hold qualified under the 1.0 limit. Instruction counts are diagnostic, cycles too noisy to judge. |
+| Peak anon + shmem (MiB), B/N/N/B | 1612.7 / 1619.4 / 1612.8 / 1621.9 |
+| VmHWM (MiB), B/N/N/B | 1659.5 / 1658.8 / 1657.2 / 1659.7 |
+| Other queries, combined instruction deltas | q01 -0.002%, q03 -0.893%, q04 +0.000%, q05 -1.198%, q06 +0.005%, q10 -0.012%, q12 -0.027%, q13 +0.010%, q14 +0.036%, q15 -0.011%, q16 +0.031%, q18 +0.015%, q19 -1.925%, q21 -0.098%, q22 -0.005% |
+| Candidate / 18.6 instructions, diagnostic (reference at 1.24 foreign cores) | q02 1.252, q08 1.033, q11 1.189, q20 1.150 |
 
 ## Restart interval 8 (rlog 3), open (2026-12-20, agent 356)
 
@@ -34961,6 +35003,21 @@ the later arms; the counts are the server cgroup's user instructions, and the n1
 | VACUUM FULL m | 15.202 / 15.198 G | 15.193 / 15.192 G | 0.999 |
 
 18.6: CLUSTER 8.9 G (`bench/maint.sh`).
+
+## CLUSTER reuses its rows for parallel btree builds (cand/a364, 2026-12-20)
+
+| Plain dist, format 4, `CLUSTER m USING m_a` | Base 1 | New 1 | New 2 | Base 2 |
+|---|---:|---:|---:|---:|
+| Server cgroup G user instructions through 3 quiet seconds | 32.983 | 11.387 | 11.390 | 44.582 |
+| Peak anon + shmem, MiB sampled every 200 ms | 594.9 | 377.0 | 372.4 | 596.7 |
+| VmHWM, MiB | 629.6 | 416.0 | 416.5 | 628.7 |
+
+| Conditions | Reading |
+|---|---|
+| Builds | `tools/dist.sh`, base `9c550d698d`, new `0d2083266b` before clean replay as `267bf91478` |
+| Input | `maint3.sh`, 1M rows COPY, indexes on a and id, 10% deleted, CHECKPOINT, fresh copy per arm |
+| Lane B | 7.11 foreign cores, over 1.0 limit. Diagnostic instruction counts only. Second base high for unknown reason. First base agrees with profiled 32.988 G. |
+| PostgreSQL 18.6 | 8.9 G earlier reference, 9.031 G here at 2.07 foreign cores |
 
 ## Static result types: the TPC-H 22 (2026-12-20, agent 352)
 

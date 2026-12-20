@@ -3663,6 +3663,18 @@ impl Ddl<'_, '_> {
 
     /// Fill a new index from the table's rows, checking uniqueness.
     pub(super) fn build_index(&mut self, t: &Table, ix: &Index) -> Result<()> {
+        self.build_index_from(t, ix, None).map(|_| ())
+    }
+
+    /// The same build from a CLUSTER's rows when the parallel btree build can take
+    /// them. Only then return its measure for the heap swap, else CLUSTER measures
+    /// the stored rows as usual.
+    pub(super) fn build_index_from(
+        &mut self,
+        t: &Table,
+        ix: &Index,
+        given: Option<&super::parbuild::ClusterRows>,
+    ) -> Result<Option<super::vacuum::RowMeasure>> {
         // (The build reads the table with a sequential scan: pg_stat_*_tables' seq_scan,
         // last_seq_scan and seq_tup_read count it, as heapam_index_build_range_scan's.)
         crate::exec::pgstat::count_seqscan(self.ctx, t.oid);
@@ -3687,7 +3699,8 @@ impl Ddl<'_, '_> {
         if let Some(r) = crate::ext::index_am::routine_by_name(&self.cat, &ix.method) {
             progress.scanning();
             self.build_am_index(r, t, ix, &bix)?;
-            return self.note_index_built(t, ix);
+            self.note_index_built(t, ix)?;
+            return Ok(None);
         }
         // (The rows scanned that have entries: the blocks done, then the tuples sorted.)
         let mut entries = 0u64;
@@ -3773,10 +3786,10 @@ impl Ddl<'_, '_> {
         let writes = (ix.method == "btree").then(|| crate::exec::sizing::heap_writes(t.oid, &ctx.sess.db)).flatten();
         let parallel = match ((measures && ix.method == "btree") || (writes.is_some() && ix.id != 0)) && !quad {
             true => match super::parbuild::index_workers(self, t, blocks.unwrap_or(0)) {
-                // A modelled heap of at least 1 MiB can amortize a linked run even
-                // below the worker threshold. Keep small builds in the write buffer.
+                // A modelled row-id heap of at least 1 MiB can amortize a linked
+                // run even below the worker threshold. Keep small builds buffered.
                 0 if measures || !t.has_rowid() || blocks.unwrap_or(0) < 128 => None,
-                w => self.build_index_parallel(t, ix, &bix, w, &progress, !measures)?,
+                w => self.build_index_parallel(t, ix, &bix, w, &progress, !measures, given)?,
             },
             false => None,
         };
@@ -3792,8 +3805,15 @@ impl Ddl<'_, '_> {
         let serial = parallel.is_none();
         let mut model_keys = writes.map(|w| (w, Vec::new()));
         let mut par_counted = None;
+        let mut clustered = None;
         let measured = match parallel {
-            Some(super::parbuild::ParBuilt::Measured(m)) => Some(m),
+            Some(super::parbuild::ParBuilt::Measured(m)) => {
+                if let Some(g) = given {
+                    crate::exec::pgstat::count_returned(self.ctx, t.oid, g.rows.len() as i64);
+                    clustered = Some(m.clone());
+                }
+                Some(m)
+            }
             Some(super::parbuild::ParBuilt::Modelled { rows, tuples, keys }) => {
                 par_counted = Some((rows, tuples));
                 model_keys = model_keys.map(|(w, _)| (w, keys));
@@ -3853,7 +3873,8 @@ impl Ddl<'_, '_> {
         let counted = par_counted.or_else(|| measured.is_none().then_some((rows, entries as usize)));
         let prebuilt = model_keys.and_then(|(w, keys)| crate::exec::sizing::btree_from_build(t, &bix, keys, w, &ctx.sess.db));
         self.note_index_built(t, ix)?;
-        self.index_built_from(t, ix, measured, counted, prebuilt)
+        self.index_built_from(t, ix, measured, counted, prebuilt)?;
+        Ok(clustered)
     }
 
     /// An index's entries were made from the rows the statement reads (the newest ones:
@@ -4708,34 +4729,41 @@ impl Ddl<'_, '_> {
     }
 
     pub(super) fn write_new_rows(&self, t: &Table, rows: Vec<Row>, logged: bool) -> Result<()> {
-        self.put_rows(t, rows, logged, None, true, false, None).map(|_| ())
+        self.put_rows(t, rows, logged, None, true).map(|_| ())
     }
 
-    /// CLUSTER's copy (`write_new_rows` of its rows, each with its xmin of `xmins`: the copy
-    /// keeps the old rows' headers), the keys written in the rows' order: the new heap laid out
-    /// as `sizing::rewritten` lays a rewritten one out, and each row stored once with the TID
-    /// that gives it, where that can be had from the rows before they are stored
-    /// (`sizing::rewritten_given`); true then, and `measure_rewritten` lays out nothing again.
-    /// `bulk`: nothing reads the rows before this returns, nor the transaction's buffer for
-    /// them after: they go in through the sink (`with_bulk_sink`), under new row ids.
-    pub(super) fn write_rows_clustered(&self, t: &Table, rows: Vec<Row>, xmins: &[u64], bulk: bool) -> Result<(Vec<Vec<u8>>, bool)> {
-        let mut keys = Vec::with_capacity(rows.len());
-        let laid = self.put_rows(t, rows, false, Some(xmins), bulk, true, Some(&mut keys))?;
-        Ok((keys, laid))
+    /// CLUSTER's copy keeps the rows' xmins and returns the rows with their new keys,
+    /// in storage order. Only a copy with no versions held for commit can use the sink.
+    pub(super) fn write_rows_clustered(
+        &self,
+        t: &Table,
+        rows: Vec<Row>,
+        xmins: &[u64],
+        bulk: bool,
+    ) -> Result<(Vec<(Vec<u8>, Row)>, bool)> {
+        self.put_rows(t, rows, false, Some(xmins), bulk)
     }
 
-    /// `write_new_rows` and `write_rows_clustered`, the keys written pushed onto `keys` where asked for (CREATE TABLE AS's
-    /// and a materialized view's rows don't: no key copied a row). Their row ids taken at once
-    /// (`nextval_by_one_n`: those logged ahead under one lock).
-    #[allow(clippy::too_many_arguments)]
-    fn put_rows(&self, t: &Table, rows: Vec<Row>, logged: bool, xmins: Option<&[u64]>, bulk: bool, relay: bool, mut keys: Option<&mut Vec<Vec<u8>>>) -> Result<bool> {
+    /// The heap's row ids taken at once. For CLUSTER (`xmins`), lay the heap out
+    /// before writing where possible (`rewritten_given`), returning true then.
+    fn put_rows(
+        &self,
+        t: &Table,
+        rows: Vec<Row>,
+        logged: bool,
+        xmins: Option<&[u64]>,
+        bulk: bool,
+    ) -> Result<(Vec<(Vec<u8>, Row)>, bool)> {
         let mut ids = Vec::with_capacity(rows.len());
         self.ctx.sess.db.nextval_by_one_n(t.oid, rows.len(), || rowid_sequence(t), &mut ids)?;
         let mut written = Vec::with_capacity(rows.len());
         for (r, id) in rows.into_iter().zip(ids) {
             written.push((data_key(t, &r, Some(id)), r));
         }
-        crate::exec::pgstat::count_insert(self.ctx, t.oid, written.len() as i64);
+        // A heap swap copies existing versions. Only the other callers insert rows.
+        if xmins.is_none() {
+            crate::exec::pgstat::count_insert(self.ctx, t.oid, written.len() as i64);
+        }
         crate::exec::pgstat::io_insert(self.ctx, t, written.len() as i64, "bulkwrite");
         // A bulk insert into the new heap; a materialized view's rows are frozen. Each row
         // records the heap TID it got (its ctid).
@@ -4743,35 +4771,37 @@ impl Ddl<'_, '_> {
         let mut tids = crate::exec::sizing::loaded(t, &written, frozen, self.ctx);
         // (CLUSTER: its rewrite's places, `write_rows_clustered`.)
         let mut laid = false;
-        if relay && let Some(at) = crate::exec::sizing::rewritten_given(t, &written, self.ctx)? {
+        if xmins.is_some() && let Some(at) = crate::exec::sizing::rewritten_given(t, &written, self.ctx)? {
             tids = at;
             laid = true;
         }
         let xid = self.ctx.txn.borrow_mut().cur_xid();
-        let put = |sink: bool| -> Result<()> {
-            for (i, (k, r)) in written.into_iter().enumerate() {
-                if let Some(keys) = keys.as_deref_mut() {
-                    keys.push(k.clone());
-                }
-                let xid = xmins.and_then(|x| x.get(i).copied()).unwrap_or(xid);
+        with_bulk_sink(self.ctx, bulk, |sink| {
+            let store = |i: usize, k: Vec<u8>, r: &Row, xmin: u64| {
                 let tid = tids.get(i).copied();
                 let mut txn = self.ctx.txn.borrow_mut();
                 if sink {
-                    crate::exec::toast::put_new_row(t, k, &r, xid, tid, &mut txn)?;
+                    crate::exec::toast::put_new_row(t, k, r, xmin, tid, &mut txn)
                 } else {
-                    crate::exec::toast::put_row(t, k, &r, xid, tid, &mut txn)?;
+                    crate::exec::toast::put_row(t, k, r, xmin, tid, &mut txn)
                 }
-                drop(txn);
-                // (CREATE TABLE AS's rows are logically logged inserts, decoded as any others; a
-                // rewrite's new storage and a materialized view's aren't.)
-                if logged && !frozen {
-                    crate::repl::log::insert(t, &r, self.ctx)?;
+            };
+            if let Some(xmins) = xmins {
+                for (i, (k, r)) in written.iter().enumerate() {
+                    store(i, k.clone(), r, xmins[i])?;
+                }
+            } else {
+                for (i, (k, r)) in written.drain(..).enumerate() {
+                    store(i, k, &r, xid)?;
+                    // CREATE TABLE AS logs its inserts. A refresh copies frozen rows.
+                    if logged && !frozen {
+                        crate::repl::log::insert(t, &r, self.ctx)?;
+                    }
                 }
             }
             Ok(())
-        };
-        with_bulk_sink(self.ctx, bulk, put)?;
-        Ok(laid)
+        })?;
+        Ok((written, laid))
     }
 
     // ── ALTER TABLE ──

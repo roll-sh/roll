@@ -239,7 +239,17 @@ fn cluster_past_the_model() {
         let data: String = (1..=3000).map(|i| format!("{i}\t{}\t{}\n", (i * 7919) % 97, "y".repeat(if i % 50 == 0 { 4000 } else { i % 40 }))).collect();
         s.query_copy("COPY cl FROM STDIN", data.as_bytes()).unwrap();
         run(&mut s, "DELETE FROM cl WHERE id % 10 = 3");
-        run(&mut s, "CLUSTER cl USING cl_a");
+        run(&mut s, "BEGIN;\nSET LOCAL min_parallel_table_scan_size = 0;\nSET LOCAL max_parallel_maintenance_workers = 1;\nCREATE TEMP TABLE before_cl AS SELECT seq_scan, seq_tup_read FROM pg_stat_xact_user_tables WHERE relname = 'cl'");
+        let builds = pg_engine::exec::parscan::index_builds();
+        let spills = pg_engine::exec::parscan::index_build_spills();
+        pg_engine::exec::parscan::with_build_spill_bytes(4096, || run(&mut s, "CLUSTER cl USING cl_a"));
+        assert_eq!(pg_engine::exec::parscan::index_builds() - builds, 2);
+        assert!(pg_engine::exec::parscan::index_build_spills() > spills);
+        assert_eq!(
+            rows(&mut s, "SELECT t.seq_scan - b.seq_scan, t.seq_tup_read - b.seq_tup_read FROM pg_stat_xact_user_tables t, before_cl b WHERE relname = 'cl'"),
+            ["[Int8(2), Int8(5400)]"]
+        );
+        run(&mut s, "COMMIT");
         assert_eq!(rows(&mut s, "SELECT count(*) FROM (SELECT a, lag(a) OVER (ORDER BY ctid) AS p FROM cl) x WHERE p > a"), ["[Int8(0)]"], "heap in the index's order");
         assert_eq!(rows(&mut s, "SELECT count(*), sum(length(b)) FROM cl"), rows(&mut s, "SELECT 2700::int8, sum(length(b)) FROM cl WHERE id > 0"));
         // (Through each index: nothing is all-visible after CLUSTER, so as index scans.)
@@ -1620,6 +1630,51 @@ fn copy_stored_rows() {
         assert!(e.contains("invalid input syntax for type double precision: \\\"x1\\\"") && e.contains("COPY cst, line 2, column c: \\\"x1\\\""), "{e}");
         assert_eq!(rows(&mut s, "SELECT count(*) FROM cst"), ["[Int8(3000)]"]);
     });
+}
+
+/// Plain fields stored directly and the same fields through COPY's escape
+/// decoder. Include values that need the input function even on plain lines.
+#[test]
+fn copy_stored_dates_decimals_and_chars() {
+    use pg_engine::exec::dml::stored_copy_rows;
+    let dir = tempfile::tempdir().unwrap();
+    let eng = open(dir.path());
+    let mut s = eng.connect(1, "postgres", "postgres", "t").unwrap();
+    run(&mut s, "SET datestyle = 'ISO, DMY';
+        CREATE TABLE direct (id int, d date, n numeric(6,2), u numeric, c char(3), v varchar(3));
+        CREATE TABLE decoded (LIKE direct)");
+    let data = "1\t0001-01-02\t-0.00\t-999999999999999999\t界\téa\n\
+                2\t2000-02-29\t-12.34\t.005\tabc\t界界界\n\
+                3\t9999-12-31\t9999.99\t1234567890123456789\tabc  \ta   \n\
+                4\t28/02/1900\t1.235\t1e3\t\t\n\
+                5\t0044-03-15 BC\t2\tNaN\té界x\txt\n";
+    let before = stored_copy_rows();
+    s.query_copy("COPY direct FROM STDIN", data.as_bytes()).unwrap();
+    assert_eq!(stored_copy_rows() - before, 5);
+    let escaped = data.lines().map(|line| format!("\\x3{line}\n")).collect::<String>();
+    s.query_copy("COPY decoded FROM STDIN", escaped.as_bytes()).unwrap();
+    assert_eq!(stored_copy_rows() - before, 5);
+    let select = |s: &mut Session, t: &str| rows(s, &format!("SELECT ctid, *, octet_length(c) FROM {t} ORDER BY id"));
+    assert_eq!(select(&mut s, "direct"), select(&mut s, "decoded"));
+    // SQLSTATEs from PostgreSQL 18.6, full errors from the general path.
+    for (col, value, code) in [
+        (0, "0000-01-01", "22008"),
+        (0, "1900-02-29", "22008"),
+        (0, "2024-0x-12", "22007"),
+        (1, "10000.00", "22003"),
+        (3, "éabc", "22001"),
+        (4, "abcd", "22001"),
+    ] {
+        let copy = |s: &mut Session, id: &str| {
+            let mut fields = ["2000-01-01", "1.00", "1", "abc", "abc"];
+            fields[col] = value;
+            let input = format!("{id}\t{}\n", fields.join("\t"));
+            s.query_copy("COPY direct FROM STDIN", input.as_bytes()).unwrap_err()
+        };
+        let (a, b) = (copy(&mut s, "1"), copy(&mut s, "\\x31"));
+        assert_eq!(a.code, code, "{value}");
+        assert_eq!(a, b, "{value}");
+    }
 }
 
 /// Rewrites of a table too big to model (VACUUM FULL, CLUSTER, ALTER TABLE's rewrite, a

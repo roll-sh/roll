@@ -1465,12 +1465,9 @@ impl std::str::FromStr for Numeric {
     }
 }
 
-/// numeric_in's grammar (set_var_from_str / set_var_from_non_decimal_integer_str). Err(true)
-/// is "value overflows numeric format", Err(false) a syntax error. Limits beyond the exponent
-/// are checked by `checked`.
 /// `parse_numeric` of `[digits][.digits]` (at least one digit, at most 18, nothing else
 /// after): the value at its scale, as the general parse makes it. None: not that form.
-fn plain_decimal(b: &[u8], neg: bool) -> Option<Numeric> {
+pub(crate) fn plain_decimal(b: &[u8], neg: bool) -> Option<(i64, u32)> {
     let mut v: i64 = 0;
     let (mut ndig, mut scale) = (0u32, 0u32);
     let mut dp = false;
@@ -1489,9 +1486,12 @@ fn plain_decimal(b: &[u8], neg: bool) -> Option<Numeric> {
     if ndig == 0 {
         return None;
     }
-    Some(Numeric::Finite { int: DecInt::from(if neg { -v } else { v }), scale })
+    Some((if neg { -v } else { v }, scale))
 }
 
+/// numeric_in's grammar (set_var_from_str / set_var_from_non_decimal_integer_str). Err(true)
+/// is "value overflows numeric format", Err(false) a syntax error. Limits beyond the exponent
+/// are checked by `checked`.
 fn parse_numeric(s: &str) -> std::result::Result<Numeric, bool> {
     let b = s.as_bytes();
     let isspace = |c: u8| matches!(c, b' ' | b'\t' | b'\n' | b'\r' | 0x0b | 0x0c);
@@ -1573,8 +1573,8 @@ fn parse_numeric(s: &str) -> std::result::Result<Numeric, bool> {
     }
     // Decimal: plain digits with at most one point and up to 18 of them, the commonest
     // input (and what servers send), taken as an i64 at its scale.
-    if let Some(n) = plain_decimal(&b[i..], neg) {
-        return Ok(n);
+    if let Some((v, scale)) = plain_decimal(&b[i..], neg) {
+        return Ok(Numeric::Finite { int: DecInt::from(v), scale });
     }
     let mut have_dp = false;
     if b[i] == b'.' {
