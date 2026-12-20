@@ -1,6 +1,6 @@
-import { Gauge, GitMerge, Image, MessagesSquare, ScrollText, Server, SlidersHorizontal, Sparkles, Webhook, type LucideIcon } from "lucide-react";
+import { Gauge, GitMerge, Image, MessagesSquare, ScrollText, Server, SlidersHorizontal, Sparkles, Users, Webhook, type LucideIcon } from "lucide-react";
 import { useEffect, useId, useState, type ReactNode } from "react";
-import { codeApi, validRepoName, type AuditEntry, type CodeInfo, type LandMethod, type LandPolicy, type Queue, type Repo, type RepoPicture, type Visibility } from "@/lib/code-api";
+import { codeApi, validRepoName, type AuditEntry, type CodeInfo, type LandMethod, type Collaborator, type LandPolicy, type Queue, type Repo, type RepoPicture, type Visibility } from "@/lib/code-api";
 import { remoteHost } from "@/lib/hosts";
 import { useSiteHost } from "@/lib/site";
 import { managesOrg, orgsApi, type Org } from "@/lib/orgs-api";
@@ -27,6 +27,7 @@ import { CiStatusesPanel, WebhooksPanel } from "./webhooks";
 
 const SECTIONS = [
   { id: "general", label: "General", icon: SlidersHorizontal, about: "Its name, who can read it and where it's kept." },
+  { id: "collaborators", label: "Collaborators", icon: Users, about: "People outside its owner given read or write on this repository, once they accept." },
   { id: "landing", label: "Landing", icon: GitMerge, about: "How a pull request gets onto the default branch." },
   { id: "reviews", label: "Reviews", icon: MessagesSquare, about: "Who has to approve a pull request before it lands." },
   { id: "reviewer", label: "roll reviewer", icon: Sparkles, about: "roll's own review of each pull request, and what it has learned here." },
@@ -61,7 +62,7 @@ export function SettingsTab({
 }) {
   // Settings are its managers': its owner, or an org's members with admin on its repos.
   const writer = canManageRepo(info, repo);
-  const sections = SECTIONS.filter((s) => (s.id !== "audit" && s.id !== "usage" && s.id !== "pictures") || writer);
+  const sections = SECTIONS.filter((s) => (s.id !== "audit" && s.id !== "usage" && s.id !== "pictures" && s.id !== "collaborators") || writer);
   const [section, setSectionRaw] = useState<Section>("general");
   useEffect(() => {
     const h = window.location.hash.slice(1);
@@ -144,6 +145,11 @@ export function SettingsTab({
           </div>
         )}
         {writer && (
+          <div {...shown("collaborators")}>
+            {open.id === "collaborators" && <CollaboratorsPanel repo={repo.full_name} />}
+          </div>
+        )}
+        {writer && (
           <div {...shown("pictures")}>
             {open.id === "pictures" && <PicturesPanel repo={repo.full_name} />}
           </div>
@@ -155,6 +161,104 @@ export function SettingsTab({
         )}
       </div>
     </div>
+  );
+}
+
+/** A repo's collaborators (docs/code/collaborators.md): people outside its owner given read or
+ *  write once they accept, and the invitations waiting. Its admins invite by name, change a level
+ *  and take someone off; read once the section opens. */
+export function CollaboratorsPanel({ repo }: { repo: string }) {
+  const [list, setList] = useState<Collaborator[] | null>(null);
+  const [error, setError] = useState<string | null>(null);
+  const [name, setName] = useState("");
+  const [level, setLevel] = useState<"read" | "write">("write");
+  const [busy, setBusy] = useState<string | null>(null);
+  const load = () =>
+    codeApi.collaborators(repo).then(
+      (l) => (setList(l), setError(null)),
+      (e) => setError(e instanceof Error ? e.message : String(e)),
+    );
+  useEffect(() => {
+    void load();
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [repo]);
+  const act = async (key: string, f: () => Promise<unknown>) => {
+    setBusy(key);
+    setError(null);
+    try {
+      await f();
+      await load();
+      return true;
+    } catch (e) {
+      setError(e instanceof Error ? e.message : String(e));
+      return false;
+    } finally {
+      setBusy(null);
+    }
+  };
+  const remove = async (c: Collaborator) => {
+    const what = c.state === "invited" ? `Withdraw ${c.name}'s invitation?` : `Remove ${c.name}? They lose access to ${repo} at once.`;
+    if (await confirmAction(what, { action: c.state === "invited" ? "Withdraw" : "Remove", danger: true })) await act(`remove:${c.name}`, () => codeApi.removeCollaborator(repo, c.name));
+  };
+  if (!list && !error) return <Connecting shape="lines" rows={3} label="Loading collaborators…" />;
+  return (
+    <Sheet title="Collaborators">
+      <form
+        className="flex flex-wrap items-center gap-2 px-5 pt-4"
+        onSubmit={async (e) => {
+          e.preventDefault();
+          const who = name.trim().replace(/^@/, "");
+          if (who && (await act("invite", () => codeApi.inviteCollaborator(repo, who, level)))) setName("");
+        }}
+      >
+        <input value={name} onChange={(e) => setName(e.target.value)} placeholder="Their roll username" aria-label="Username to invite" spellCheck={false} className={`${input} w-56 font-mono text-[12.5px]`} />
+        <Segmented
+          value={level}
+          onChange={(v) => setLevel(v as "read" | "write")}
+          options={[
+            { value: "write", label: "Write" },
+            { value: "read", label: "Read" },
+          ]}
+        />
+        <button type="submit" disabled={busy !== null || !name.trim()} className={btn}>
+          {busy === "invite" ? <span className="shimmer">Inviting…</span> : "Invite"}
+        </button>
+      </form>
+      <p className="px-5 pt-2 text-[12px] text-subtle">They get the repo once they accept (from their inbox); an invitation lasts a week. Collaborators never change its settings.</p>
+      {error && (
+        <p role="alert" className="px-5 pt-2 text-[12px] text-danger">
+          {error}
+        </p>
+      )}
+      {list && list.length === 0 ? (
+        <p className="px-5 py-8 text-center text-[13px] text-subtle">No collaborators yet.</p>
+      ) : (
+        <ul className="mt-3 divide-y divide-line border-t border-line">
+          {(list ?? []).map((c) => (
+            <li key={c.name} className="flex min-w-0 items-center gap-3 px-5 py-2.5 text-[13px]">
+              <Portrait name={c.name} size={24} />
+              <div className="min-w-0 flex-1">
+                <p className="truncate text-fg">{c.display_name || c.name}</p>
+                <p className="truncate text-[12px] text-subtle">
+                  <span className="font-mono">{c.name}</span> · {c.state === "invited" ? `invited${c.invited_by ? ` by ${c.invited_by}` : ""} ${ago(c.created_at)}` : `since ${ago(c.accepted_at ?? c.created_at)}`}
+                </p>
+              </div>
+              <Segmented
+                value={c.permission}
+                onChange={(v) => void act(`level:${c.name}`, () => codeApi.inviteCollaborator(repo, c.name, v as "read" | "write"))}
+                options={[
+                  { value: "write", label: "Write" },
+                  { value: "read", label: "Read" },
+                ]}
+              />
+              <button type="button" disabled={busy !== null} onClick={() => void remove(c)} className={`${btn} min-h-6 hover:text-danger`}>
+                {c.state === "invited" ? "Withdraw" : "Remove"}
+              </button>
+            </li>
+          ))}
+        </ul>
+      )}
+    </Sheet>
   );
 }
 
