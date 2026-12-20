@@ -3118,6 +3118,7 @@ static ROWS: &[Row] = &[
     // A person's own pull requests and issues across repos: each by its repo.
     row("GET", "/v1/code/me/changes", "code", R, list("repo")),
     row("GET", "/v1/code/me/work", "code", R, list("repo")),
+    row("GET", "/v1/code/me/invitations", "code", R, Tgt::Product),
     // A person's own profile (bots.md §7.9): theirs, no repo named. What steers their bots (writing
     // it, who reads it, restoring a forgotten entry) is their signed-in session's; forgetting is any of
     // their credentials' (kept a week).
@@ -3146,6 +3147,12 @@ static ROWS: &[Row] = &[
     // A repo moves to another owner (docs/orgs.md, "Transfer"): the repo's admin, and roll code
     // checks the caller manages the new owner too.
     row("POST", "/v1/code/repos/{owner}/{repo}/transfer", "code", ADMIN, one(REPO, "repo")),
+    // A repo's collaborators (docs/code/collaborators.md): its admins invite and take them off;
+    // the invited person answers themselves.
+    row("PUT", "/v1/code/repos/{owner}/{repo}/collaborators/{name}", "code", ADMIN, one(REPO, "repo")).refuses_without_person(person_only::COLLABORATION),
+    row("DELETE", "/v1/code/repos/{owner}/{repo}/collaborators/{name}", "code", ADMIN, one(REPO, "repo")).refuses_without_person(person_only::COLLABORATION),
+    row("POST", "/v1/code/repos/{owner}/{repo}/collaborators/{name}/accept", "code", W, one(REPO, "repo")).refuses_without_person(person_only::COLLABORATION),
+    row("POST", "/v1/code/repos/{owner}/{repo}/collaborators/{name}/decline", "code", W, one(REPO, "repo")).refuses_without_person(person_only::COLLABORATION),
     row("*", "/v1/code/repos/{owner}/{repo}/", "code", M, one(REPO, "repo")),
     // Where a repo's committed secrets are (key, environment, path, line; never the value): it
     // tells a reader which line holds production's key, so it's the repo's managers' (roll code

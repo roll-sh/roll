@@ -11,8 +11,10 @@
 //!   (`v=2`) the SHA-256 of the request's body, so nothing that ends TLS between the proxy and
 //!   rolld (a CDN, a load balancer) can swap the CSR. A `v1` proof (no `v=`) covers no body: est.rs
 //!   takes it only where a swapped CSR gains nothing (a reenroll onto the same key).
-//!   `address`: the TCP peer is in the proxy's addresses; only where nothing is in front of rolld
-//!   ([`Secrets::set_behind_proxy`]), refused at registration and at use otherwise.
+//!   `address`: the TCP peer is one of the proxy's addresses, each a single host (never a range,
+//!   where a general load balancer of the self-hoster's could pass anyone's header on); only where
+//!   nothing is in front of rolld ([`Secrets::set_behind_proxy`]), refused at registration and at
+//!   use otherwise. A reenroll onto a new key through one takes the binding's password too.
 //! - **Spoofing.** A request carrying a certificate header (`Roll-EST-Client-Cert` or
 //!   `X-Forwarded-Client-Cert`) that no registered proxy of this CA proves is refused, never read
 //!   and never ignored; so is one carrying the header the proxy doesn't send. With no proxy at all,
@@ -143,6 +145,10 @@ pub struct Proxy {
     pub header: CertHeader,
     /// `address`: where it connects from.
     pub addresses: Option<Vec<String>>,
+    /// Addresses it was registered with that are ranges, from before an address proxy took single
+    /// hosts only: they match nothing now. Register the proxy again with its hosts.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub too_wide: Vec<String>,
     pub created_at: i64,
     pub created_by: String,
 }
@@ -158,7 +164,7 @@ pub struct NewProxy {
     /// `pem` by default.
     #[serde(default)]
     pub header: Option<CertHeader>,
-    /// `address`'s: IP addresses or networks (IPv4 /24 or narrower, IPv6 /64 or narrower).
+    /// `address`'s: IP addresses of single hosts (an IPv4 /32 or IPv6 /128 at most).
     #[serde(default)]
     pub addresses: Option<Vec<String>>,
 }
@@ -224,6 +230,9 @@ pub(crate) struct Forwarded {
     /// The proof covers the body too (a `v2` HMAC, or an address proxy, whose connection is
     /// rolld's own with nothing between): a CSR the proxy passed on is the device's.
     pub covers_body: bool,
+    /// An address proxy: recognised only by where it connects from, so a reenroll onto a new key
+    /// through it takes the binding's password too.
+    pub by_address: bool,
 }
 
 impl Forwarded {
@@ -245,12 +254,14 @@ const PROXY_COLUMNS: &str = "id, label, proof, header, addresses, created_at, cr
 fn proxy_row(r: &code_sql::Row<'_>) -> code_sql::Result<Proxy> {
     let proof: String = r.get(2)?;
     let header: String = r.get(3)?;
+    let addresses: Option<Vec<String>> = r.get::<_, Option<String>>(4)?.and_then(|a| serde_json::from_str(&a).ok());
     Ok(Proxy {
+        too_wide: addresses.iter().flatten().filter(|a| address(a).is_err()).cloned().collect(),
         id: r.get(0)?,
         label: r.get(1)?,
         proof: if proof == "address" { Proof::Address } else { Proof::Hmac },
         header: if header == "xfcc" { CertHeader::Xfcc } else { CertHeader::Pem },
-        addresses: r.get::<_, Option<String>>(4)?.and_then(|a| serde_json::from_str(&a).ok()),
+        addresses,
         created_at: r.get(5)?,
         created_by: r.get(6)?,
     })
@@ -268,11 +279,13 @@ pub(crate) fn forget_ca(c: &code_sql::Conn<'_>, ca: &str) -> Result<()> {
     Ok(())
 }
 
-/// An address or network a proxy connects from: a bare address is itself; a network is no wider
-/// than an IPv4 /24 or an IPv6 /64 (a proxy is a host or a few, never a whole range). Never
+/// An address a proxy connects from: one host, a bare address or an IPv4 /32 or IPv6 /128. Never a
+/// range: anything else in it (a self-hoster's general load balancer or nginx that passes client
+/// headers through) would pass a device certificate header of anyone's as the proxy's. Never
 /// loopback, unspecified or link-local: a proxy on rolld's own host, or anything that reaches it
 /// there (a sidecar, another tenant's process), isn't one proven by where it connects from. An
-/// IPv4-mapped IPv6 address is its IPv4 one.
+/// IPv4-mapped IPv6 address is its IPv4 one. An entry stored as a range before this (no longer
+/// read: [`Proxy::too_wide`]) matches nothing.
 fn address(s: &str) -> std::result::Result<ipnet::IpNet, String> {
     let s = s.trim();
     let net = match s.parse::<std::net::IpAddr>() {
@@ -293,12 +306,8 @@ fn address(s: &str) -> std::result::Result<ipnet::IpNet, String> {
     if local {
         return Err(format!("{s} is a loopback, unspecified or link-local address: anything on rolld's own host or link connects from there, so it proves no proxy (use proof hmac)"));
     }
-    let narrow = match net {
-        ipnet::IpNet::V4(n) => n.prefix_len() >= 24,
-        ipnet::IpNet::V6(n) => n.prefix_len() >= 64,
-    };
-    if !narrow {
-        return Err(format!("{s} is too wide: a proxy's addresses are hosts or networks no wider than an IPv4 /24 or an IPv6 /64"));
+    if net.prefix_len() != net.max_prefix_len() {
+        return Err(format!("{s} is a range: an address proxy's addresses are single hosts (an IPv4 /32 or IPv6 /128), since anything else in a range that connects to rolld could pass a device's certificate header as the proxy"));
     }
     Ok(net.trunc())
 }
@@ -601,7 +610,7 @@ impl Secrets {
             let label = if label.is_empty() { String::new() } else { format!(" ({label})") };
             audit::record(c, self.keys()?, project, caller, "ca.est.proxy.add", None, None, &[], &format!("{ca_name}: trusts TLS proxy {id}{label}, recognised {how}, passing client certificates in {}", header.name()), now)
         })?;
-        let proxy = Proxy { id, label, proof, header, addresses, created_at: now, created_by: caller.did().to_string() };
+        let proxy = Proxy { id, label, proof, header, addresses, too_wide: vec![], created_at: now, created_by: caller.did().to_string() };
         Ok(NewProxyKey { proxy, proof_header: secret.is_some().then_some(PROOF_HEADER), secret, cert_header: header.name() })
     }
 
@@ -682,6 +691,7 @@ impl Secrets {
         let value = mine.first().copied().unwrap_or("");
         // An address proxy's connection is rolld's own, nothing between: what it sent is the body.
         let covers_body = proof.as_ref().is_none_or(|f| f.v2);
+        let by_address = proof.is_none();
         if let Some(ProofFields { v2, t, n: nonce, sig, .. }) = proof {
             let secret = match sealed {
                 Some(s) => self.project(&project)?.open(&secret_aad(&project, &id), &s)?,
@@ -718,7 +728,7 @@ impl Secrets {
             }
             (v, CertHeader::Xfcc) => xfcc(v).map_err(Error::BadRequest)?,
         };
-        Ok(Some(Forwarded { proxy: id, label, cert, covers_body }))
+        Ok(Some(Forwarded { proxy: id, label, cert, covers_body, by_address }))
     }
 
     /// Old proofs' nonces, past when their proof could still be taken.

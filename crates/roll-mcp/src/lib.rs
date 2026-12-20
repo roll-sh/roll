@@ -2142,7 +2142,7 @@ async fn call_as(ctx: &Arc<Ctx>, name: &str, args: Value, quiet: Option<&str>, v
     };
     // A lookup's answer still reaches the person or the model: the policy's `agents_ask` holds it
     // as it holds the agent's own calls, and refuses rather than asks (`unattended`).
-    on_connection(ctx, &mut ext, McpCall { tool, args: Arc::new(redacted), ip: ctx.ip, elicits: ctx.url_elicitation, client: ctx.client.clone(), connection: None, quiet, unattended: quiet, egress: egress(ctx, name) });
+    on_connection(ctx, &mut ext, McpCall { tool, args: Arc::new(redacted), ip: ctx.ip, elicits: ctx.url_elicitation, client: ctx.client.clone(), connection: None, quiet, unattended: quiet, egress: egress(ctx, name), sent: Some(roll_auth::mcp::args_digest(&args)) });
     // The operator's row is written here, after the call: named now, so the route can say which
     // row is its call's (a gateway recording's `audit`). A grant's is the gate's to name.
     let row = operator_row(ctx);
@@ -2522,7 +2522,7 @@ async fn guard_route(ctx: &Arc<Ctx>, method: &str, route: &str, body: Option<Val
     let mut req = req.body(body.map_or(Body::empty(), |b| Body::from(b.to_string()))).map_err(|e| e.to_string())?;
     // rolld keeps `X-Roll-Guard` on roll secrets' routes only for an in-process call carrying this
     // extension with tool "guard" (secrets' #169): keep both if this ever changes.
-    on_connection(ctx, req.extensions_mut(), McpCall { tool: "guard".into(), args: Arc::new(json!({ "route": route })), ip: ctx.ip, elicits: false, client: ctx.client.clone(), connection: None, quiet: true, unattended: false, egress: false });
+    on_connection(ctx, req.extensions_mut(), McpCall { tool: "guard".into(), args: Arc::new(json!({ "route": route })), ip: ctx.ip, elicits: false, client: ctx.client.clone(), connection: None, quiet: true, unattended: false, egress: false, sent: None });
     let resp = match ctx.m.api.clone().oneshot(req).await {
         Ok(r) => r,
         Err(e) => match e {},
@@ -2594,7 +2594,7 @@ async fn read_route_as(ctx: &Arc<Ctx>, route: &str, what: &str, args: Value, una
         req = req.header(k, v);
     }
     let mut req = req.body(Body::empty()).map_err(|e| fail(e.to_string()))?;
-    on_connection(ctx, req.extensions_mut(), McpCall { tool: what.into(), args: Arc::new(args), ip: ctx.ip, elicits: false, client: ctx.client.clone(), connection: None, quiet: false, unattended, egress: false });
+    on_connection(ctx, req.extensions_mut(), McpCall { tool: what.into(), args: Arc::new(args), ip: ctx.ip, elicits: false, client: ctx.client.clone(), connection: None, quiet: false, unattended, egress: false, sent: None });
     let resp = match ctx.m.api.clone().oneshot(req).await {
         Ok(r) => r,
         Err(e) => match e {},
@@ -2854,7 +2854,7 @@ async fn upstream_read(ctx: &Arc<Ctx>, label: &str, (route, path): (&str, String
     }
     let mut req = req.body(Body::from(body.to_string())).map_err(|e| fail(e.to_string()))?;
     let redacted = roll_access::redact::value(&body, "mcp");
-    on_connection(ctx, req.extensions_mut(), McpCall { tool: label.into(), args: Arc::new(redacted.clone()), ip: ctx.ip, elicits: false, client: ctx.client.clone(), connection: None, quiet, unattended: quiet, egress: false });
+    on_connection(ctx, req.extensions_mut(), McpCall { tool: label.into(), args: Arc::new(redacted.clone()), ip: ctx.ip, elicits: false, client: ctx.client.clone(), connection: None, quiet, unattended: quiet, egress: false, sent: None });
     let row = operator_row(ctx);
     if let Some(id) = &row {
         req.extensions_mut().insert(roll_auth::AuditRow(id.clone()));

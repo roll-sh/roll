@@ -1156,7 +1156,7 @@ impl Resources for RollResources {
                 let (store, p) = (engine.store.clone(), project.to_string());
                 let settings = blocking(move || store.settings(&p).map_err(|e| anyhow::anyhow!("the project's previews settings couldn't be read: {e}"))).await?;
                 let mode = settings.mode_of(b.kind(), r#ref).ok_or_else(|| anyhow::anyhow!("the project's previews leave {} {ref} out, so an environment gets no copy of it", kind.as_str()))?;
-                (engine.masked_branch(project, b.kind(), r#ref, name, mode).await?, true)
+                (engine.masked_branch(project, b.kind(), r#ref, name, mode).await?.branched, true)
             }
             None if self.previews_here => anyhow::bail!("roll previews hasn't started yet, and a branch's data mode and masks are the project's previews settings"),
             None => (b.branch(r#ref, name, roll_previews::Mode::Branch).await?, false),
