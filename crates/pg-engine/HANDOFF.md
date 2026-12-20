@@ -46486,6 +46486,23 @@ out from the rows before they are stored; `write_rows_clustered` stores each onc
 (profile): each index built by a scan of its own (`build_index`, ~1/4 before this), then one
 more measuring scan (`measure_rewritten`).
 
+**Open after agent 351 (wind-down 2026-12-20).**
+- wip/a351-75 (8aa74df9af, on origin b1a3441726): `Txn::wrote_in` (stops at the first write;
+  `kept_live`, parbuild and repl/log only ask whether any) and CLUSTER reading each row's xmin with
+  it (`table_rows_xmin`, `Copied::Both(Some(x))`; `latest_xmins` read the table again). Profile of
+  CLUSTER after cand/a351-73 (~33 G): `writes_in` ~20% (kept_live built every written row into a
+  map to test emptiness), `latest_xmins` ~6.6%. check --all-targets clean; cluster, vacuum, alter,
+  a351_rewrite_sink goldens pass. Not yet: its B/N pair (maint3, base cand/a351-73's change).
+- CLUSTER's index builds: each index a scan of its own (`build_index_parallel` ~21% plus its
+  build thread ~8%) and one more measuring scan (`measure_rows_from` ~15%) though CLUSTER holds every
+  row; building and measuring them from those rows must keep build_index's per-index seq_scan
+  count (18.6's index build counts one), progress, unique checks and other methods' paths.
+- Debug stack overflow: big_tables::insert_select_from_stored_rows overflows its 2 MiB test thread
+  in debug builds (since 38a70e46d5..8e6dcbd0d7). gdb (debian:trixie container, rsp per frame): 2.09
+  MB in 99 frames, `explain::Builder::convert` ~306 KB a frame x5 (1.53 MB: its ~4,900-line match),
+  `catalog::system::generate_raw` ~122 KB x2. Likely fix: `convert` through `crate::stack::grow`
+  (RED_ZONE is 1 MiB in debug, over one frame), or its arms split out.
+
 **parallel_scan's big tables, a tenth the size** (cand/a363-18). tests/parallel_scan.rs is the
 gate's longest binary (361 s on one thread: its tests run one at a time, they read process-wide
 counters), and seven of its tests load 420,000 rows. The first two, parallel_scans_match_serial
