@@ -209,6 +209,7 @@ fn attribute(o: &Oid, value: &[u8]) -> Vec<u8> {
 
 /// RFC 8894's failInfo.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[allow(clippy::enum_variant_names)] // the RFC's names
 pub(crate) enum FailInfo {
     BadAlg = 0,
     BadMessageCheck = 1,

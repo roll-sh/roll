@@ -345,6 +345,9 @@ struct Ra {
     key: Zeroizing<Vec<u8>>,
 }
 
+/// A new RA: its id, certificate (DER), serial, sealed key and end.
+type MadeRa = (String, Vec<u8>, String, Vec<u8>, i64);
+
 /// A CSR read for SCEP: checked, its key, its names and its challenge.
 struct Csr {
     der: Vec<u8>,
@@ -431,7 +434,6 @@ struct Live {
     policy: Policy,
     ca_name: String,
     renew_same_key: bool,
-    challenge_hash: Option<String>,
     /// Its webhook's URL and secret, opened.
     webhook: Option<(Value, Value)>,
 }
@@ -455,8 +457,8 @@ impl Live {
 enum Find<'a> {
     /// Its challenge, at the CA's URL: a static binding's, by hash.
     Challenge(&'a str),
-    /// The binding's own URL.
-    Named(&'a str),
+    /// The binding's own URL, and the enrolment's challenge (a static binding's must match it).
+    Named(&'a str, &'a str),
     /// A renewal: the binding that enrolled the certificate it renews.
     Enrolled(&'a str),
 }
@@ -703,7 +705,7 @@ impl Secrets {
 
     /// A new RA: an RSA-2048 key, sealed, and its certificate from the CA (key and data
     /// encipherment, digital signature; a year, never past the CA's own end).
-    fn make_ra(&self, ca: &str, project: &str, ca_name: &str) -> Result<(String, Vec<u8>, String, Vec<u8>, i64)> {
+    fn make_ra(&self, ca: &str, project: &str, ca_name: &str) -> Result<MadeRa> {
         use rsa::pkcs8::{DecodePrivateKey as _, EncodePublicKey as _};
         let opened = self.pki()?.open(ca)?;
         let pkcs8 = roll_crypto::rsa::generate_pkcs8(2048).map_err(Error::Internal)?;
@@ -788,11 +790,18 @@ impl Secrets {
         let get = |r: &code_sql::Row<'_>| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?, r.get(6)?, r.get(7)?, r.get(8)?, r.get(9)?, r.get(10)?, r.get(11)?, r.get(12)?, r.get(13)?, r.get(14)?, r.get(15)?));
         let (by, key) = match find {
             Find::Challenge(challenge) => ("b.challenge_hash", challenge_hash(ca, challenge)),
-            Find::Named(id) | Find::Enrolled(id) => ("b.id", id.to_string()),
+            Find::Named(id, _) | Find::Enrolled(id) => ("b.id", id.to_string()),
         };
         let row: Option<Row> = self.db.read(|c| c.query_row(&format!("SELECT {COLUMNS} FROM scep_bindings b JOIN cas a ON a.id = b.ca_id WHERE {by} = ? AND b.ca_id = ?"), [key.as_str(), ca], get).optional())?;
         let unknown = || refuse("the challenge password isn't one of this CA's SCEP bindings");
         let (id, project, label, names, expires_at, revoked_at, created_by, max_uses, uses, policy, ca_name, live, renew_same_key, hash, url, secret) = row.ok_or_else(unknown)?;
+        // A static binding's challenge at its own URL, before anything about the binding is said:
+        // its hash, compared in constant time.
+        if let (Find::Named(_, challenge), Some(hash)) = (&find, &hash)
+            && !same(hash, &challenge_hash(ca, challenge))
+        {
+            return Err(unknown());
+        }
         if live == 0 {
             return Err(refuse("the CA's project was deleted"));
         }
@@ -817,7 +826,7 @@ impl Secrets {
             _ => None,
         };
         let policy = serde_json::from_str(&policy).map_err(|_| Error::Internal("a CA's policy isn't JSON".into()))?;
-        Ok(Live { id, project, label, names: names.and_then(|n| serde_json::from_str(&n).ok()), created_by, policy, ca_name, renew_same_key: renew_same_key != 0, challenge_hash: hash, webhook })
+        Ok(Live { id, project, label, names: names.and_then(|n| serde_json::from_str(&n).ok()), created_by, policy, ca_name, renew_same_key: renew_same_key != 0, webhook })
     }
 
     /// A PKCSReq: the binding its challenge (or URL) names, its names, the webhook where it has
@@ -826,16 +835,7 @@ impl Secrets {
         let challenge = csr.challenge.as_deref().filter(|c| !c.is_empty()).ok_or_else(|| refuse("an enrolment's CSR carries its binding's challenge password (challengePassword)"))?;
         let live = match named {
             None => self.scep_live(ca, Find::Challenge(challenge), Kind::Enrol)?,
-            Some(id) => {
-                let live = self.scep_live(ca, Find::Named(id), Kind::Enrol)?;
-                // A static binding's challenge at its own URL: its hash, compared in constant time.
-                if let Some(hash) = &live.challenge_hash
-                    && !same(hash, &challenge_hash(ca, challenge))
-                {
-                    return Err(refuse("the challenge password isn't one of this CA's SCEP bindings"));
-                }
-                live
-            }
+            Some(id) => self.scep_live(ca, Find::Named(id, challenge), Kind::Enrol)?,
         };
         for n in &csr.names {
             live.takes(n).map_err(refuse)?;
