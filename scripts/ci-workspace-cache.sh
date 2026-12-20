@@ -13,7 +13,7 @@
 #
 #   ci-workspace-cache.sh keep '<cargo args>'...
 #     After a green build on main: asks cargo (again, now all fresh) which units each command used,
-#     deletes the workspace's other units (they were built from an older commit, and dating the
+#     deletes roll's other units (they were built from an older commit, and dating the
 #     tree to this one would make them look current), and packs the rest with this commit as
 #     their base into ws-cache/units.tar for actions/cache/save.
 set -euo pipefail
@@ -21,7 +21,8 @@ set -euo pipefail
 build=target/debug/build
 old=200001010000 # touch -t: before any artifact
 
-members() { cargo metadata --no-deps --format-version 1 --locked | jq -r '.packages[].name'; }
+# roll's own packages: the workspace's and the vendored ones (vendor/), everything not from a registry.
+local_packages() { cargo metadata --format-version 1 --locked | jq -r '.packages[] | select(.source == null) | .name'; }
 
 case "${1:-}" in
 restore)
@@ -79,7 +80,7 @@ keep)
       u=${u%/}
       if grep -qxF "$u" "$used"; then units+=("$u"); else rm -rf "$u"; fi
     done
-  done < <(members)
+  done < <(local_packages)
   echo "$GITHUB_SHA" > target/ws-base
   mkdir -p ws-cache
   tar -cf ws-cache/units.tar target/ws-base "${units[@]}"

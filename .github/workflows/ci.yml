@@ -111,9 +111,15 @@ jobs:
         with:
           persist-credentials: false
           show-progress: false
+      # The key holds the cargo command: rust-cache's own follows only dependencies, and a changed
+      # command (other packages, other features) would otherwise keep restoring the old one's.
+      - id: command
+        env:
+          COMMAND: ${{ matrix.cargo }}
+        run: echo "hash=$(printf %s "$COMMAND" | sha1sum | cut -c1-8)" >> "$GITHUB_OUTPUT"
       - uses: Swatinem/rust-cache@v2
         with:
-          key: ${{ matrix.name }}
+          key: ${{ matrix.name }}-${{ steps.command.outputs.hash }}
           cache-on-failure: true
           save-if: ${{ env.SAVE == 'true' }}
       - id: units
