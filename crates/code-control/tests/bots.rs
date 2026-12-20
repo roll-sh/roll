@@ -6442,3 +6442,26 @@ async fn a_collaborator_is_no_team_member_to_the_owners_bots() {
     assert_eq!((v["outside"].as_bool(), v["acks"].as_array().map(Vec::len)), (Some(true), Some(0)), "an outsider's words, and no bot asked: {v}");
     assert!(w.sessions(change).await.is_empty(), "the bot wasn't summoned");
 }
+
+/// Saved replies (GitHub's): a person's own canned comments, made, changed and deleted in their
+/// own session; nobody else's sees them, and a token can't keep them.
+#[tokio::test]
+async fn saved_replies_are_a_persons_own() {
+    let w = world().await;
+    let at = "/v1/code/me/saved-replies";
+    let (s, r) = w.as_person("ana", "POST", at, Some(json!({ "title": "Thanks", "body": "Thanks for this! Landing it now." }))).await;
+    assert_eq!(s, StatusCode::CREATED, "{r}");
+    let id = r["id"].as_str().unwrap();
+    assert_eq!(w.as_person("ana", "POST", at, Some(json!({ "title": " ", "body": "x" }))).await.0, StatusCode::BAD_REQUEST);
+    assert_eq!(w.as_person("ana", "GET", at, None).await.1[0]["title"], "Thanks");
+    // Bo's are his: none, and hers isn't his to change.
+    assert!(w.as_person("bo", "GET", at, None).await.1.as_array().unwrap().is_empty());
+    assert_eq!(w.as_person("bo", "PATCH", &format!("{at}/{id}"), Some(json!({ "title": "mine" }))).await.0, StatusCode::NOT_FOUND);
+    let (s, r) = w.as_person("ana", "PATCH", &format!("{at}/{id}"), Some(json!({ "title": "Thank you" }))).await;
+    assert_eq!((s, r["title"].as_str(), r["body"].as_str()), (StatusCode::OK, Some("Thank you"), Some("Thanks for this! Landing it now.")), "{r}");
+    // A token with no person keeps none.
+    let (s, v) = w.a.req("POST", at, Some(json!({ "title": "t", "body": "b" })), A).await;
+    assert_eq!((s, v["code"].as_str()), (StatusCode::FORBIDDEN, Some("not_a_person")), "{v}");
+    assert_eq!(w.as_person("ana", "DELETE", &format!("{at}/{id}"), None).await.0, StatusCode::NO_CONTENT);
+    assert!(w.as_person("ana", "GET", at, None).await.1.as_array().unwrap().is_empty());
+}

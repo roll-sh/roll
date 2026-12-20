@@ -371,6 +371,18 @@ FileDiff = {path, old_path: string | null /* a renamed file's old name */, chang
             additions, deletions, patch: string | null /* unified diff */}
 ```
 
+## Saved replies
+
+A person's own canned comments (GitHub's saved replies), picked into any comment box: theirs alone,
+in their own session (403 `not_a_person` for any token).
+
+```
+GET    /v1/code/me/saved-replies → {id, title, body, created_at, updated_at}[]    by title
+POST   /v1/code/me/saved-replies {title /* 1-100 */, body /* 1-10,000 */} → 201 {…}    422 past 100
+PATCH  /v1/code/me/saved-replies/{id} {title?, body?} → {…}    404 for one that isn't theirs
+DELETE /v1/code/me/saved-replies/{id} → 204
+```
+
 ## Collaborators
 
 Paths under `/v1/code/repos/{owner}/{repo}` (docs/code/collaborators.md). A collaborator is a

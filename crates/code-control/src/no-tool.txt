@@ -292,6 +292,10 @@ DELETE /v1/code/repos/{owner}/{repo}/collaborators/{name}                       
 POST /v1/code/repos/{owner}/{repo}/collaborators/{name}/accept                  a person accepting an invitation: their own
 POST /v1/code/repos/{owner}/{repo}/collaborators/{name}/decline                 a person declining an invitation: their own
 GET /v1/code/me/invitations                                                     a person's pending invitations, on their dashboard
+GET /v1/code/me/saved-replies                                                   a person's own saved replies, in the dashboard's comment boxes
+POST /v1/code/me/saved-replies                                                  a person saving a reply: their own
+PATCH /v1/code/me/saved-replies/{id}                                            a person changing a saved reply: their own
+DELETE /v1/code/me/saved-replies/{id}                                           a person deleting a saved reply: their own
 GET /v1/code/repos/{owner}/{repo}/attachments/{id}                              a comment's picture (its bytes), shown by the dashboard
 DELETE /v1/code/repos/{owner}/{repo}/attachments/{id}                           a comment's picture taken down by whoever uploaded it or a writer, in the dashboard or with curl
 GET /v1/code/me/email                                                           a person's own email setting, read by the dashboard's inbox
