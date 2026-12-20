@@ -1654,7 +1654,7 @@ impl Db {
         if events.is_empty() {
             return Ok(());
         }
-        self.write(|c| Ok(change_events_in(c, change_id, events, by)?))
+        self.write(|c| change_events_in(c, change_id, events, by))
     }
 
     /// A change's events, oldest first: `limit` of them, after `after` (a seq) when given, each with
