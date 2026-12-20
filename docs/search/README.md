@@ -2043,10 +2043,7 @@ Working order (2026-12-17: what touches security first, then 2026-12-07's order;
     highlight on a masked field, an alias of one, and `_plugins/_sql`, which roll doesn't
     serve. A masked field's values are read from `_source` a document at a time: an
     aggregation or a sort on one over a large index is slow, and wasn't measured;
-  - over a linked remote, each run on two linked Elasticsearch 9.5.5 nodes: an EQL sequence answers its
-    sequences with each event `"missing": true`, where Elasticsearch answers the events
-    with their `_id` and `_index` (`far:items`), because `_index` over a link matches the
-    bare name here and `alias:index` there; a superuser's `_rank_eval` over a link is to
+  - over a linked remote: a superuser's `_rank_eval` over a link is to
     confirm (searched and rated by the index's own name over a loopback); and a mixed local
     and remote `terms` aggregation on a field that is text locally is a 400 on both in
     process over a fake link, to confirm on real links. `_search/template`, `_count`,

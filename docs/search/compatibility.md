@@ -3644,7 +3644,25 @@ the rest are skipped by the tests' own prerequisites.
   keystore. Exclusions are Elasticsearch's: `-alias:*` leaves a remote out, `-alias:index`
   excludes `index` there, with its errors for a remote not included before and for excluding
   everything; an alias holding `:` isn't a setting. On a loopback, `_index` in a query, sort or
-  aggregation is `alias:index`, as on Elasticsearch's remote shards. A loopback's indices
+  aggregation is `alias:index`, as on Elasticsearch's remote shards. Over a link too (run on
+  two linked 9.5.5 nodes): the linking cluster names the alias it reaches the remote by on
+  its authenticated request, and the remote reads the request's own `_index` as
+  `alias:index` on its shards: `{"term": {"_index": "far:items"}}` and `f*:it*` match
+  there, the bare `items` matches nothing there (and the local index beside it), a sort's
+  values, an aggregation's keys, a script's `doc['_index']` and `fields: ["_index"]` say
+  `far:items`, and an EQL sequence over a link finds its events (each was
+  `"missing": true`). **This changes an answer:** roll matched the bare name on a linked
+  remote and never the qualified one, so a search over a link that filtered on
+  `_index: "items"` matched before and doesn't now; write `far:items`, or a pattern. The
+  alias is the linking cluster's word and moves no bound: a restriction that reads `_index`
+  (the reader's role query in `remote_indices`, the link's key's access query) matches the
+  index's own name whatever alias is named, as on 9.5.5 (`read_security`'s
+  `a_linking_clusters_alias_never_moves_a_bound`). Different on purpose: the filter of an
+  alias that is all the reader may read there (a bounding alias) is such a restriction on
+  roll and reads the index's own name, where 9.5.5 reads `alias:index` in it too (an alias
+  filtered on `must_not _index: items` shows that reader everything there; on roll,
+  nothing). An alias's filter for a reader who may read the index itself is the request's
+  reading, as there. A loopback's indices
   are read under the reader's own roles by `_search`, `_search/template`, `_count`, a scroll,
   a point in time (opened over `loop:items`, its searches' hits name `loop:items`),
   `_terms_enum`, `_mvt` and `_graph/explore`, as 9.5.5 reads a remote that is itself: the
