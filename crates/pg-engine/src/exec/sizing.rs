@@ -6437,6 +6437,13 @@ pub struct Detached {
     toast: Option<Toast>,
 }
 
+impl Detached {
+    /// Only a modelled heap uses the old-to-new key map in `reattach`.
+    pub(crate) fn needs_rekey(&self) -> bool {
+        self.heap.is_some()
+    }
+}
+
 /// Take a table's models out (its rows are about to be stored under new keys).
 pub fn detach(t: &Table, db: &Database) -> Detached {
     let mut rf = db.relfiles.of(t.oid).write();

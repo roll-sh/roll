@@ -2958,16 +2958,21 @@ fn projected_item(p: &mut ProjectNode, ctx: &ExecCtx) -> Result<Option<super::pi
 }
 
 /// The arithmetic among `exprs` as kernels (`kernel::K::Int`, `K::Num`: integer + − × % and
-/// numeric + − × computed as numbers), for a node that evaluates its expressions a row at a
+/// numeric + − × computed as numbers, numeric division by its pure call),
+/// for a node that evaluates its expressions a row at a
 /// time (a projection's outputs, a grouping's keys, a sort's keys that aren't columns);
 /// None: there is none. `eval` of `a % 1000` made a value of each operand, checked the
 /// call's strictness and called the function through its definition, about 600
 /// instructions; the kernel reads the column's number and makes the result.
 pub(super) fn arith_kernels<'a>(exprs: impl Iterator<Item = &'a Expr>) -> Option<Box<[Option<super::kernel::K>]>> {
     use super::kernel::K;
+    let arithmetic = |k: &K| matches!(k, K::Int { .. } | K::Num { .. } | K::Call { ret: crate::types::DataType::Numeric(_), .. });
     let ks: Box<[Option<K>]> = exprs
         .map(|e| match e {
-            Expr::Call(..) => super::kernel::compile(e).filter(|k| matches!(k, K::Int { .. } | K::Num { .. })),
+            Expr::Call(..) => super::kernel::compile(e).filter(arithmetic),
+            // An assignment cast around an arithmetic result, e.g. INSERT ... SELECT.
+            Expr::Cast(a, ..) if matches!(a.as_ref(), Expr::Call(..)) => super::kernel::compile(e)
+                .filter(|k| matches!(k, K::Cast(a, ..) if arithmetic(a))),
             _ => None,
         })
         .collect();

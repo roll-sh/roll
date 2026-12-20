@@ -551,8 +551,8 @@ fn num_sub(a: &[Value], c: &FnCtx) -> Result<Value> {
 fn num_mul(a: &[Value], c: &FnCtx) -> Result<Value> {
     p_num_mul(&a[0], &a[1], c.ret)
 }
-fn num_div(a: &[Value], _: &FnCtx) -> Result<Value> {
-    Ok(Value::numeric(n(&a[0]).div(&n(&a[1]))?.checked()?))
+fn num_div(a: &[Value], c: &FnCtx) -> Result<Value> {
+    p_num_div(&a[0], &a[1], c.ret)
 }
 fn num_mod(a: &[Value], _: &FnCtx) -> Result<Value> {
     Ok(Value::numeric(n(&a[0]).rem(&n(&a[1]))?))
@@ -1463,6 +1463,9 @@ fn p_num_add(x: &Value, y: &Value, _: &T) -> Result<Value> {
 fn p_num_sub(x: &Value, y: &Value, _: &T) -> Result<Value> {
     Ok(Value::numeric(nr(x).sub(&nr(y)).checked()?))
 }
+fn p_num_div(x: &Value, y: &Value, _: &T) -> Result<Value> {
+    Ok(Value::numeric(nr(x).div(&nr(y))?.checked()?))
+}
 fn p_num_mul(x: &Value, y: &Value, _: &T) -> Result<Value> {
     Ok(Value::numeric(nr(x).mul(&nr(y)).checked()?))
 }
@@ -1580,7 +1583,7 @@ pub fn str_eq_op(imp: super::FnImpl) -> bool {
 
 /// The pure implementation of built-in `imp`, when it has one.
 pub fn pure(imp: super::FnImpl) -> Option<PureFn> {
-    let table: [(super::FnImpl, PureFn); 28] = [
+    let table: [(super::FnImpl, PureFn); 29] = [
         (dt_eq, p_dt_eq),
         (dt_ne, p_dt_ne),
         (dt_lt, p_dt_lt),
@@ -1609,6 +1612,7 @@ pub fn pure(imp: super::FnImpl) -> Option<PureFn> {
         (num_add, p_num_add),
         (num_sub, p_num_sub),
         (num_mul, p_num_mul),
+        (num_div, p_num_div),
     ];
     table
         .iter()
