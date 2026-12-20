@@ -4,7 +4,8 @@
 //! entries; the sorted entries go in merged, as one linked run (`Txn::put_index_run`), and a unique
 //! index's duplicates are found merging them, the one reported the serial build's (the key
 //! whose second row comes first in the table's order). Only for an index of plain columns
-//! without a predicate on a table too big to model (`Ddl::measures_in_build`).
+//! without a predicate. A modelled table keeps its btree keys too. For integer keys the
+//! leader can use the same sorted run on its own, without starting parallel workers.
 //!
 //! BRIN and GIN builds of such a table measure it the same way (`Ddl::measure_am_parallel`:
 //! no entries to write, each participant's part of the access method's measure merged).
@@ -675,12 +676,15 @@ struct Plan<'a> {
     /// Each index tuple's size when its key and INCLUDE values have no null, all of them
     /// of fixed length (`relsize::fixed_index_tuple`): not worked out a row at a time.
     fixed: Option<usize>,
-    /// A fused build whose key columns are integers or dates, in the table's column order:
+    /// An ascending build of integer or date keys in the table's column order:
     /// a row's entry is made from its stored bytes (`int_entry`: no value decoded, cloned or
     /// dropped), each tuple of this size (`fixed`'s, one that fits a btree page). A row that
     /// isn't stored so (a NULL, a value of another kind, a column added since) goes `row`'s
     /// way.
     ints: Option<u16>,
+    /// For modelled integer keys, each prefix's tuple size without NULLs. A page split
+    /// can truncate the pivot at any attribute, even when the full key has fixed size.
+    int_prefix_sizes: Vec<usize>,
     /// The entries' first 8 bytes: the table's and the index's ids (`index_entry_key_into`).
     prefix: [u8; 8],
 }
@@ -708,6 +712,11 @@ impl Plan<'_> {
         let text = |v: &Value, ty: &DataType| crate::types::text::format_value(v, ty, &self.fmt);
         part.rows += 1;
         if self.model {
+            if let Some(size) = self.ints
+                && self.int_entry(g, dkey, bytes, size)
+            {
+                return Ok(());
+            }
             let row = crate::exec::scan::decode_table_row_need(self.t, bytes, &self.need)?;
             let mut vals: Vec<Value> = self.cols.iter().map(|&i| row[i].clone()).collect();
             let k = crate::exec::scan::index_entry_key(self.t, self.ix, &vals, dkey, self.colls);
@@ -820,7 +829,7 @@ impl Plan<'_> {
     /// `row`'s entry of a row whose key columns are stored as integers or dates (`ints`),
     /// from its stored bytes: the key `index_entry_key_into` makes of the decoded values
     /// (`keys::put_int_key` is `encode_value`'s of each), checked (no NULL), and the tuple's
-    /// size after it. False, nothing appended: a row stored another way.
+    /// model key or tuple size. False, nothing appended: a row stored another way.
     #[inline]
     fn int_entry(&self, g: &mut Gathered, dkey: &[u8], bytes: &[u8], size: u16) -> bool {
         use crate::storage::row::tag;
@@ -858,9 +867,20 @@ impl Plan<'_> {
                 }
             }
         }
+        if self.model {
+            // put_int_key encodes each non-null value as its tag and eight bytes.
+            let values = &g.entries.data[at + self.prefix.len()..];
+            let key = Key::build_in(&mut g.sort, self.cols.len(), |i, buf| {
+                buf.extend_from_slice(&values[i * 9..(i + 1) * 9]);
+                self.int_prefix_sizes[i]
+            });
+            g.model.push((key, dkey.to_vec()));
+        }
         g.entries.data.extend_from_slice(&dkey[8..]);
         g.entries.push_at(at, dkey.len().saturating_sub(8), true);
-        g.entries.data.extend_from_slice(&size.to_le_bytes());
+        if self.fused {
+            g.entries.data.extend_from_slice(&size.to_le_bytes());
+        }
         true
     }
 
@@ -1072,13 +1092,6 @@ impl Ddl<'_, '_> {
         if !self.ctx.txn.borrow().index_runs_direct(&range_start, &range_end)? {
             return Ok(None);
         }
-        let pool = self.ctx.sess.settings.borrow().get_str("max_parallel_workers").and_then(|v| v.trim().parse().ok()).unwrap_or(8);
-        let release = Release(crate::exec::parscan::reserve_workers(workers, pool));
-        crate::exec::parscan::count_index_build();
-        let got = release.0;
-        let Some(chunks) = self.build_chunks(t, got)? else {
-            return Ok(None);
-        };
         let virt: Vec<usize> = t.columns.iter().enumerate().filter(|(_, c)| c.virtual_gen).map(|(i, _)| i).collect();
         let mut read: Vec<u32> = cols.iter().chain(&ix.include).map(|&i| i as u32).collect();
         read.sort_unstable();
@@ -1098,28 +1111,49 @@ impl Ddl<'_, '_> {
         let snap = self.ctx.txn.borrow().snapshot_ts();
         let kept = (!model).then(|| self.kept_live(t, layout, snap)).flatten();
         let mwm_kb = self.ctx.sess.settings.borrow().get_str("maintenance_work_mem").and_then(|v| v.trim().parse::<usize>().ok()).unwrap_or(65536);
+        let fixed = relsize::fixed_index_tuple(&ix_types);
+        let simple = ix.include.is_empty()
+            && bix.keys.iter().all(|k| relsize::equal_image(&k.ty()))
+            // (A bpchar key without its trailing spaces is keyed by its bytes: `KeyColl::trims_only`.)
+            && ix.columns.iter().enumerate().all(|(i, c)| {
+                !c.desc && !c.nulls_first && bix.colls.get(i).is_none_or(|k| k.as_ref().is_none_or(crate::storage::keys::KeyColl::trims_only))
+            });
+        let fused = !model && simple;
+        let ints = fixed
+            .filter(|&size| {
+                simple
+                    && size <= crate::exec::rowsize::BT_MAX_ITEM
+                    && cols.is_sorted_by(|a, b| a < b)
+                    && ix_types.iter().all(|ty| matches!(ty, DataType::Int2 | DataType::Int4 | DataType::Int8 | DataType::Date))
+            })
+            .map(|size| size as u16);
+        let int_prefix_sizes = if model && ints.is_some() {
+            (1..=cols.len()).map(|n| relsize::fixed_index_tuple(&ix_types[..n]).unwrap()).collect()
+        } else {
+            Vec::new()
+        };
+        if workers == 0 && ints.is_none() {
+            return Ok(None);
+        }
+        let pool = self.ctx.sess.settings.borrow().get_str("max_parallel_workers").and_then(|v| v.trim().parse().ok()).unwrap_or(8);
+        let release = Release(crate::exec::parscan::reserve_workers(workers, pool));
+        let got = release.0;
+        let chunks = if workers == 0 {
+            // As scan_rows_need: the serial statement's own writes too.
+            let end = crate::storage::keys::prefix_end(&start);
+            let scan = self.ctx.txn.borrow().scan(&start, &end);
+            VecDeque::from([(0, Rows::new(scan, false))])
+        } else {
+            crate::exec::parscan::count_index_build();
+            let Some(chunks) = self.build_chunks(t, got)? else { return Ok(None) };
+            chunks
+        };
         let spill = (!model).then(|| {
             let dir = self.ctx.sess.db.store.spill_dir().join(format!("build-{}", RUN_SEQ.fetch_add(1, Ordering::Relaxed)));
             let budget = crate::exec::parscan::build_spill_bytes().unwrap_or(((mwm_kb << 10) / (got + 1)).max(MIN_SPILL));
             (dir, budget)
         });
         let _spill_dir = spill.as_ref().map(|(d, _)| SpillDir(d.clone()));
-        let fixed = relsize::fixed_index_tuple(&ix_types);
-        let fused = !model
-            && ix.include.is_empty()
-            && bix.keys.iter().all(|k| relsize::equal_image(&k.ty()))
-            // (A bpchar key without its trailing spaces is keyed by its bytes: `KeyColl::trims_only`.)
-            && ix.columns.iter().enumerate().all(|(i, c)| {
-                !c.desc && !c.nulls_first && bix.colls.get(i).is_none_or(|k| k.as_ref().is_none_or(crate::storage::keys::KeyColl::trims_only))
-            });
-        let ints = fixed
-            .filter(|&size| {
-                fused
-                    && size <= crate::exec::rowsize::BT_MAX_ITEM
-                    && cols.is_sorted_by(|a, b| a < b)
-                    && ix_types.iter().all(|ty| matches!(ty, DataType::Int2 | DataType::Int4 | DataType::Int8 | DataType::Date))
-            })
-            .map(|size| size as u16);
         let mut prefix = [0u8; 8];
         prefix[..4].copy_from_slice(&t.oid.to_be_bytes());
         prefix[4..].copy_from_slice(&ix.id.to_be_bytes());
@@ -1143,6 +1177,7 @@ impl Ddl<'_, '_> {
             at,
             fixed,
             ints,
+            int_prefix_sizes,
             prefix,
         };
         let chunks = Mutex::new(chunks);
@@ -1196,6 +1231,10 @@ impl Ddl<'_, '_> {
         // (A fused unique build's duplicates are looked for as its entries are written; first
         // where an oversized key is reported. A modelled table's build counts the rows it read
         // before its write, so its duplicate check stays first, as it was.)
+        if workers == 0 {
+            // The serial scan counts its rows even when the unique check fails.
+            crate::exec::pgstat::count_returned(self.ctx, t.oid, model_keys.len() as i64);
+        }
         let fold = ix.unique && oversized.is_none() && plan.fused;
         if ix.unique && !fold {
             self.unique_check(t, bix, ix, &sorted, &runs)?;
@@ -1209,7 +1248,9 @@ impl Ddl<'_, '_> {
         if model {
             let tuples = model_keys.len();
             // (The serial build's count of the rows it read, as heap_getnext's.)
-            crate::exec::pgstat::count_returned(self.ctx, t.oid, tuples as i64);
+            if workers != 0 {
+                crate::exec::pgstat::count_returned(self.ctx, t.oid, tuples as i64);
+            }
             progress.scanned_all(tuples as u64);
             self.put_runs(&start, &sorted, &runs, None, &mut ())?;
             progress.loaded(tuples as u64);
