@@ -384,6 +384,9 @@ struct Before {
 /// it's about (`@handle`; null for the owner's own rows), and the detail, with the repos an
 /// `access` row names by their names now (a deleted repo keeps its id).
 fn audit_rows(code: &Code, column: &str, id: &str, before: Option<i64>) -> Result<Vec<Value>> {
+    // The MCP calls this node made so far are in what it reads (their rows are written off the
+    // calls' path: crate::mcp's writer, which takes a millisecond or so).
+    code.flush_mcp_audit(std::time::Duration::from_secs(2));
     let rows: Vec<(i64, Option<String>, String, String, String, i64)> = code.db.sql().query(
         &format!("SELECT id, bot_id, actor, action, detail, at FROM bot_audit WHERE {column} = ?1 AND (CAST(?2 AS BIGINT) IS NULL OR id < ?2) ORDER BY id DESC LIMIT ?3"),
         params![id, before, AUDIT_PAGE],

@@ -318,9 +318,13 @@ impl Secrets {
         if let Some(caller) = caller {
             caller.need(Action::Admin, &Scope::project(&project)).map_err(|_| denied())?;
         }
-        // A gateway is the project admin's: it works while its maker still is one.
+        // A gateway is the project admin's: it works while its maker still is one, and while its
+        // lasting approvals haven't ended (lasting.rs).
         if !self.maker_reaches(&created_by, &[(Action::Admin, Scope::whole(&project))])? {
             return Err(denied());
+        }
+        if let Some(why) = self.lasting_lapsed("gateway", id, None)? {
+            return Err(Error::Forbidden(why));
         }
         Ok(LinkOf { project, name })
     }
@@ -342,6 +346,10 @@ impl Secrets {
 
     /// A link is still up (every 30 s). False when the gateway is gone, or another link took over.
     pub fn gateway_seen(&self, id: &str, conn: &str) -> Result<bool> {
+        // Its lasting approval ended (lasting.rs): the link drops, and doesn't connect again.
+        if self.lasting_lapsed("gateway", id, None)?.is_some() {
+            return Ok(false);
+        }
         let now = self.db.now_ms()?;
         Ok(self.db.write(|c| c.execute("UPDATE gateways SET last_seen_at = ? WHERE id = ? AND conn = ?", params![now, id, conn]))? > 0)
     }

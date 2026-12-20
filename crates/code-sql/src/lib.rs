@@ -31,6 +31,7 @@
 //! was). Postgres connections are driven by a runtime of their own, so a caller blocking on one
 //! never stalls the runtime that called it.
 
+pub mod batch;
 mod durable;
 mod pg;
 mod sqlite;

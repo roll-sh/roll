@@ -43,10 +43,23 @@ pub struct Export {
 /// longer manage what they share (`Secrets::dead_exports`: `(env_id, path, to_project)`), and a
 /// protected folder's imports whose maker may no longer decide them (`Secrets::dead`:
 /// `(env_id, path)`).
+/// Exports whose lasting approval ended (`crate::lasting::lapsed`) are among the dead. What a read
+/// crosses that's lasting access (a share, an import into an environment that asks) is noted as
+/// used through `uses` (`crate::lasting::Uses`).
 #[derive(Default)]
 pub(crate) struct Dead {
     pub exports: std::collections::HashSet<(String, String, String)>,
     pub imports: std::collections::HashSet<(String, String)>,
+    pub uses: Option<std::sync::Arc<crate::lasting::Uses>>,
+}
+
+impl Dead {
+    /// Registration `id` of `project` read `env_id` ([`crate::lasting::Uses::note`]).
+    pub(crate) fn used(&self, registration: &str, id: &str, env_id: &str, project: &str) {
+        if let Some(u) = &self.uses {
+            u.note(registration, id, env_id, project);
+        }
+    }
 }
 
 /// Whether `from_env_id`'s `path` is shared with `to_project` (inside a read or a write), and its

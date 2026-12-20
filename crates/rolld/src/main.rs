@@ -1680,6 +1680,12 @@ async fn run_with(mut args: Args) -> anyhow::Result<()> {
     if !tokio::task::spawn_blocking(move || a.store.flush_audit(std::time::Duration::from_secs(5))).await.unwrap_or(false) {
         tracing::warn!("some audit rows weren't written before shutdown");
     }
+    if let Some(c) = &code {
+        let c = c.code.clone();
+        if !tokio::task::spawn_blocking(move || c.flush_mcp_audit(std::time::Duration::from_secs(5))).await.unwrap_or(false) {
+            tracing::warn!("some roll code MCP calls' audit rows weren't written before shutdown");
+        }
+    }
     info!("shut down");
     Ok(())
 }
