@@ -1647,13 +1647,16 @@ fn copy_stored_dates_decimals_and_chars() {
                 2\t2000-02-29\t-12.34\t.005\tabc\t界界界\n\
                 3\t9999-12-31\t9999.99\t1234567890123456789\tabc  \ta   \n\
                 4\t28/02/1900\t1.235\t1e3\t\t\n\
-                5\t0044-03-15 BC\t2\tNaN\té界x\txt\n";
+                5\t0044-03-15 BC\t2\tNaN\té界x\txt\n\
+                6\t1996-07-14\t-37.25\t-0.007\ta\tab\n";
     let before = stored_copy_rows();
     s.query_copy("COPY direct FROM STDIN", data.as_bytes()).unwrap();
-    assert_eq!(stored_copy_rows() - before, 5);
+    // The heap sizes the three rows with non-ASCII text after decoding.
+    let stored = stored_copy_rows() - before;
+    assert_eq!(stored, 3);
     let escaped = data.lines().map(|line| format!("\\x3{line}\n")).collect::<String>();
     s.query_copy("COPY decoded FROM STDIN", escaped.as_bytes()).unwrap();
-    assert_eq!(stored_copy_rows() - before, 5);
+    assert_eq!(stored_copy_rows() - before, stored);
     let select = |s: &mut Session, t: &str| rows(s, &format!("SELECT ctid, *, octet_length(c) FROM {t} ORDER BY id"));
     assert_eq!(select(&mut s, "direct"), select(&mut s, "decoded"));
     // SQLSTATEs from PostgreSQL 18.6, full errors from the general path.
