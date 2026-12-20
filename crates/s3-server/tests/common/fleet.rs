@@ -49,6 +49,26 @@ impl Node {
     }
 }
 
+/// What rolld's gate and roll's MCP server put on a tool call, in its place: a request with
+/// `x-test-mcp: mcp` (or `agent`, an agent's) reached at a node's S3 listener is a call through
+/// roll's MCP server. One the owner serves for another node answers `x-test-hop` with the mark it
+/// carries there (`roll_auth::mcp::hop_mark`; `none`).
+async fn mcp_mark(mut req: axum::extract::Request, next: axum::middleware::Next) -> axum::response::Response {
+    let forwarded = req.extensions().get::<roll_cluster::Forwarded>().is_some();
+    if !forwarded && let Some(kind) = req.headers().get("x-test-mcp").and_then(|v| v.to_str().ok()).map(str::to_string) {
+        req.extensions_mut().insert(roll_auth::mcp::McpCall { tool: "storage_list_objects".into(), args: Arc::new(serde_json::json!({})), ip: None, elicits: false, client: None, connection: None, quiet: false, unattended: false, egress: false, sent: None });
+        if kind == "agent" {
+            req.extensions_mut().insert(roll_auth::AgentCall);
+        }
+    }
+    let seen = roll_auth::mcp::hop_mark(req.extensions()).unwrap_or("none");
+    let mut resp = next.run(req).await;
+    if forwarded {
+        resp.headers_mut().insert("x-test-hop", axum::http::HeaderValue::from_static(seen));
+    }
+    resp
+}
+
 /// Called with each new owner's node id and server (to set an event sink, say).
 pub type OnOwner = Arc<dyn Fn(&str, Arc<Server>) + Send + Sync>;
 
@@ -142,14 +162,14 @@ impl Fleet {
                 if let Some(d) = deliver {
                     d(&me, server.clone());
                 }
-                Ok(Services { s3: s3_server::router(server), api: None, control: None })
+                Ok(Services { s3: s3_server::router(server).layer(axum::middleware::from_fn(mcp_mark)), api: None, control: None })
             })
         });
         let storage = StorageNode::start(cluster.clone(), self.backend.clone(), ncfg, open).await.unwrap();
         let internal = storage.internal_routes().merge(cluster.router());
         let s3 = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let port = s3.local_addr().unwrap().port();
-        let front = storage.router(Surface::S3);
+        let front = storage.router(Surface::S3).layer(axum::middleware::from_fn(mcp_mark));
         let tasks = vec![
             tokio::spawn(async move { axum::serve(api, internal.into_make_service_with_connect_info::<std::net::SocketAddr>()).await.unwrap() }),
             tokio::spawn(async move { axum::serve(s3, front.into_make_service_with_connect_info::<std::net::SocketAddr>()).await.unwrap() }),

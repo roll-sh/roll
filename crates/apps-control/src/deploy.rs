@@ -1622,8 +1622,11 @@ impl Apps {
         if let Ok(stored) = self.db(move |s| s.deployment(&did)).await {
             dep.plan = stored.plan;
         }
-        // An environment with data of its own: a branch of each database linked since.
-        self.ensure_branches(&svc, &env.name).await.map_err(|e| anyhow::anyhow!("data: {e:#}"))?;
+        // An environment with data of its own: a branch of each database linked since (one
+        // another request is making waited for); one the project's previews leave out, said.
+        for line in self.ensure_branches(&svc, &env.name).await.map_err(|e| anyhow::anyhow!("data: {e:#}"))? {
+            log.stream(Stream::System).line(line);
+        }
         // What it links as it is gets ready for this deploy (a database's owner role takes the
         // objects made since as the superuser).
         for line in self.ready_links(&svc, &env).await {
@@ -2305,6 +2308,7 @@ impl Apps {
         let (mut build_cfg, mut run) = match &file {
             Some(app) => {
                 let (b, r, said) = app.apply(&svc.build, &svc.run, Some(scope)).map_err(|e| anyhow::anyhow!("{e}"))?;
+                self.cfg.regions.check(&r).map_err(|e| anyhow::anyhow!("roll.toml [app.run]: {e}"))?;
                 for l in said {
                     log.line(l);
                 }
@@ -3005,6 +3009,12 @@ impl Apps {
         tokio::spawn(async move { this.spender().await });
         let this = self.clone();
         tokio::spawn(async move { this.drainer().await });
+        let this = self.clone();
+        tokio::spawn(async move {
+            if let Err(e) = this.announce_egress_ips().await {
+                tracing::warn!(error = %e, "apps: whether the outbound IPs changed couldn't be read; asked again at the next start");
+            }
+        });
     }
 
     /// Start and stop a service's work as its lease comes and goes.

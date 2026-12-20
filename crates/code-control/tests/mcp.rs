@@ -34,7 +34,7 @@ const TOOLS: [&str; 133] = [
 /// The agents tools (not repo-scoped: `agent_tools_drive_a_machine_like_their_routes`,
 /// `agent_tools_work_in_roll_code_like_their_routes`, `automation_tools_map_onto_their_routes` and
 /// `bot_tools_map_onto_their_routes`).
-const AGENT_TOOLS: usize = 57;
+const AGENT_TOOLS: usize = 58;
 /// The ones that only read (`readOnlyHint`).
 const READ_ONLY: [&str; 53] = [
     "list_repos", "search", "fetch", "search_code", "find_symbol", "file_owners", "read_file", "list_tree", "log", "blame", "get_changeset", "compare", "get_change", "list_changes", "list_work", "queue_status", "list_refs",
@@ -1634,7 +1634,16 @@ async fn the_flow_guard_refuses_a_marked_tokens_public_comment() {
     // token, not through MCP), it keeps nothing.
     let marks = &saved["automation"]["flow_marks"];
     assert_eq!((marks["untrusted"].as_str(), marks["private"].as_str()), (Some("list_comments, text by someone outside"), Some("read_file")), "{saved}");
-    assert!(marks["why"].as_str().unwrap().contains("until a person saves it in their signed-in session"), "{marks}");
+    assert!(marks["why"].as_str().unwrap().contains("Save it yourself to clear that."), "{marks}");
+    // Its runs' own requests carry what it keeps (`Code::automation_api`, as its steps and chat
+    // answers make them): a bot session one opens starts its turn with those marks.
+    let (_, docs) = a.req("POST", "/v1/code/repos/ada/app/work", Some(json!({ "title": "Docs" })), root).await;
+    let owner = code_control::agents::automations::OwnerRef { id: a.code.db.owner("ada").unwrap().unwrap().id, name: "ada".into() };
+    let ask = json!({ "subject": { "kind": "work", "id": docs["id"] }, "message": "look", "key": "aut-1" });
+    let run = a.code.automation_api(&owner, &agent_proto::automation::AutomationId(aut.clone()), None, axum::http::Method::POST, "/v1/code/agents/ada/bots/rev/sessions", Some(ask)).await;
+    assert_eq!(run.status, StatusCode::CREATED, "{}", run.body);
+    let handed: (Option<String>, Option<String>) = a.code.db.sql().query_row("SELECT h.untrusted_what, h.private_what FROM mcp_flow_handed h JOIN bot_turns t ON t.id = h.id WHERE t.session_id = ?", [run.body["id"].as_str().unwrap()], |r| Ok((r.get(0)?, r.get(1)?))).unwrap();
+    assert_eq!(handed, kept, "the run's turn starts with what the automation keeps");
     let mut again = told.clone();
     again["revision"] = json!(1);
     let (s, mine) = a.req("PUT", &format!("/v1/code/agents/ada/automations/{aut}"), Some(again), root).await;
@@ -1642,13 +1651,18 @@ async fn the_flow_guard_refuses_a_marked_tokens_public_comment() {
     let (_, autos) = a.req("GET", "/v1/code/agents/ada/automations", None, root).await;
     assert!(!autos.to_string().contains("nightly"), "{autos}");
     // Each call is a row of ada's audit log, as /v1/mcp's gate writes one: the tool, the token,
-    // the outcome and a refusal's why; never the arguments.
+    // the outcome and a refusal's why; never the arguments. A name the server doesn't have too,
+    // cut short: an agent probing for tools leaves a trace.
+    let probe = agent.call(&format!("export_{}", "x".repeat(100)), json!({ "what": "hunter2" })).await;
+    assert_eq!(probe["structuredContent"]["code"].as_str(), Some("unknown_tool"), "{probe}");
     let (_, log) = a.req("GET", "/v1/code/agents/ada/bots/audit", None, root).await;
     let calls: Vec<&Value> = log.as_array().unwrap().iter().filter(|r| r["action"] == "mcp.call" && r["detail"]["token"] == "laptop").collect();
     let row = calls.iter().find(|r| r["detail"]["tool"] == "comment_work").expect("the refused comment");
     assert_eq!((row["actor"].as_str(), row["detail"]["outcome"].as_str(), row["detail"]["code"].as_str()), (Some("ada"), Some("refused"), Some("flow_guard")), "{row}");
     assert!(row["detail"]["why"].as_str().unwrap().contains("a write to public repo ada/app") && row["detail"]["token_id"].as_str().unwrap().starts_with("tok_"), "{row}");
     assert!(calls.iter().any(|r| r["detail"]["tool"] == "read_file" && r["detail"]["outcome"] == "ok"), "{calls:?}");
+    let probed = format!("export_{}", "x".repeat(57));
+    assert!(calls.iter().any(|r| r["detail"]["tool"] == probed.as_str() && r["detail"]["outcome"] == "unknown_tool"), "{calls:?}");
     assert!(!log.to_string().contains("hunter2"), "{log}");
     // Text that lands where anyone reads is a write there: a bot session on the public issue (its
     // turns' messages), and a public bot's name or role. A members-only bot's role isn't public.

@@ -34,6 +34,8 @@ POST /v1/apps/services/{id}/environments/{env}/deploys/{dep}/approve           a
 POST /v1/apps/services/{id}/environments/{env}/data/reset                      previews_reset resets a preview (this is its route: roll previews resets the preview's data through it; write, as any writer may delete the environment)
 POST /v1/apps/transfers/{tid}/accept                                           a person's call (approving, accepting, cutting off): taking another owner's service in gives it this project's secrets of its names, its network and its bill
 GET /v1/apps/ssh                                                               the dashboard's and `roll apps ssh-keyscan` (the SSH listener's address and host key, for a person's own known_hosts)
+GET /v1/apps/regions                                                           the region is in each environment's answer (region, region_from) that apps' tools return; this lists the deployment's choices for the dashboard and `roll apps regions`
+GET /v1/apps/egress-ips                                                        the addresses are in each environment's answer (egress_ips, egress_stable) that apps' tools return; this is the deployment's list for the dashboard and `roll apps egress-ips`
 GET /v1/apps/health                                                            the operator's (health, migrations, process control; what this roll apps can do: views)
 * /v1/apps/services/{id}/environments/{env}/views/{name}                       operator plumbing for roll previews' flows (the operator's alone: a view runs a preview's code on copies of its data)
 GET /v1/apps/services/{id}/changes                                             the dashboard's (a server-sent change stream)

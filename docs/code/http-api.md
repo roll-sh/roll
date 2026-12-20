@@ -1603,7 +1603,9 @@ GET    /v1/code/agents/{owner}/bots/{handle}/profile → BotProfileRead
        the bot's own turn only, for the person it works for (403 `not_a_turn` for anyone else: its admins, another bot, the
        person's own token; 404 a turn for no person). In their own signed-in chat with it (`in_chat`): their confirmed
        `preferences` and `notes` (both empty, `preferences_off` and `notes_off` true, when they keep them from bots that
-       aren't theirs, or it's another person's own bot); elsewhere nothing (`preferences: []`, `notes: null`). bots.md §7.9
+       aren't theirs, or it's another person's own bot); elsewhere nothing (`preferences: []`, `notes: null`). `facts` (what
+       their own bot learned about their setup) only to their own bot's turn for them whose run is theirs alone (their chat, or a
+       bot that isn't public) and that holds nothing untrusted; otherwise `[]` and `facts_off`. bots.md §7.9
 POST   /v1/code/agents/{owner}/bots/{handle}/profile {kind: "preference" | "note", text} → 201 {status: "waiting_on_person", entry: ProfileEntry (pending), action, approval: BotRequest}
        the entry loads nowhere until the person answers its card (`profile_confirm`) `confirm`, or confirms it on their page.
        {kind: "secret", name} → 202 {status: "waiting_on_person", approval: BotRequest}: a card (`profile_secret: {name, project,
@@ -1620,11 +1622,18 @@ POST   /v1/code/agents/{owner}/bots/{handle}/profile {kind: "preference" | "note
        their own Linear (or any MCP server's https URL) themselves, through `POST /v1/mcp/me/connections` (docs/mcp.md, "A
        person's own connections"); `connected` is a 409 `not_connected` until they are. Only their own bot (403 `not_personal`),
        as above otherwise; 409 `no_platform` without roll's platform. bots.md §7.9
+       {kind: "fact", text} → 201 {status: "learned", entry: ProfileEntry} (200 when the same words were kept already: learned
+       again): one line about the person's setup, kept at once with no card and no receipt. Only their own bot working for
+       them (403 `not_personal`), in any of its turns for them, from a turn that holds nothing untrusted (403 `untrusted_turn`).
+       400 `looks_secret` (a credential's shape), 413 `too_large` (280 bytes). Past 40 facts the one learned longest ago goes.
 DELETE /v1/code/agents/{owner}/bots/{handle}/profile/{id} → {status: "forgotten", action}
-       as POST: forgotten, undoable for 7 days. 404 not the person's.
-GET    /v1/code/me/profile → Profile                                  the person (any credential of theirs that isn't a bot's or an
+       as POST: forgotten, undoable for 7 days. 404 not the person's. A fact: as a fact's POST, `{status: "forgotten"}`, no
+       receipt (it's in `Profile.forgotten` a week).
+GET    /v1/code/me/profile → Profile (`facts`: what their own bots learned, newest learned first)   the person (any credential of theirs that isn't a bot's or an
        agent's; the operator: 404, it isn't a person; an org's token: 403)
 POST   /v1/code/me/profile {kind: "preference" | "note", text} → 201 ProfileEntry   the person, in their session (403 `needs_session`)
+DELETE /v1/code/me/profile?kind=fact → 204                           the person, in their session: every fact their bots learned, gone
+       for good at once ("Forget everything"); 400 without `kind=fact`
 PATCH  /v1/code/me/profile/{id} {text} → ProfileEntry                the person, in their session; the source becomes them
 DELETE /v1/code/me/profile/{id} → 204                                 the person (any credential of theirs); kept 7 days in
        `Profile.forgotten` (each with `forgotten_at`), then deleted

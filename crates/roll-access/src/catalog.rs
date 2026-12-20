@@ -186,6 +186,12 @@ pub struct Row {
     /// guard counts the request as a write to something public (docs/mcp.md, "Flow guard").
     /// Only `visibility` is read, never the body's text.
     pub publishes: Option<(&'static str, Makes)>,
+    /// A storage bucket's change whose body may set its bucket policy (`policy`): the flow guard
+    /// asks storage (rolld's `bucket-policy` check) whether that policy would let anyone outside
+    /// the bucket's own account read it, and counts the request as sending data out when it would
+    /// (another account on the same roll is another tenant). A policy allowing anyone is
+    /// [`Row::publishes`]' already, from the body alone. Fails closed.
+    pub bucket_policy: bool,
     /// Where its request's text lands when that can be somewhere anyone reads whatever the body's
     /// `visibility` (a bot session on a public repo's issue, a public bot's profile, a status page,
     /// people outside roll): the flow guard counts the request as sending data out when the place
@@ -217,8 +223,9 @@ pub enum Lands {
     /// The bot the path's `{owner}/{handle}` names, when the body sets what anyone reads of it
     /// (`roll_auth::mcp::PUBLIC_BOT_FIELDS`): public when the bot is (resolver `public-bot`).
     BotProfile,
-    /// The storage bucket the path's `{name}` names, when anyone may read it now (resolver
-    /// `public-bucket`: its `public` flag, a public policy or ACL; one roll can't check counts).
+    /// The storage bucket the path's `{name}` names, when anyone outside its own storage account
+    /// may read it now (resolver `public-bucket`: its `public` flag, a policy or ACL that names
+    /// anyone or another account; one roll can't check counts).
     Bucket,
     /// The change of the preview the path's `{id}` names (a comment or a work item on it): public
     /// when its repo is (resolvers `preview-repo`, then `public-repo`).
@@ -542,7 +549,7 @@ impl Row {
 }
 
 const fn row(method: &'static str, route: &'static str, product: &'static str, act: Act, target: Tgt) -> Row {
-    Row { method, route, product, act, target, env: EnvFrom::None, path_query: None, reveals: &[], redacts_body: &[], copies_from: None, index: None, index_prefix: "", lends: None, filters_itself: false, filters_index: false, secret_key: false, filters_keys: false, admin_if: None, admin_if_field: None, capable: &[], project_in_body: None, path_body: None, array_body: false, needs_too: None, standing: false, session_only: None, writes_too: None, never_asks: false, reads_with: None, refuses_without_person: None, publishes: None, flow_holds: None, lands: None, own_deploy: false, makes_unprotected: false }
+    Row { method, route, product, act, target, env: EnvFrom::None, path_query: None, reveals: &[], redacts_body: &[], copies_from: None, index: None, index_prefix: "", lends: None, filters_itself: false, filters_index: false, secret_key: false, filters_keys: false, admin_if: None, admin_if_field: None, capable: &[], project_in_body: None, path_body: None, array_body: false, needs_too: None, standing: false, session_only: None, writes_too: None, never_asks: false, reads_with: None, refuses_without_person: None, publishes: None, bucket_policy: false, flow_holds: None, lands: None, own_deploy: false, makes_unprotected: false }
 }
 
 const R: Act = Act::Is(Action::Read);
@@ -696,6 +703,11 @@ impl Row {
     /// See [`Row::publishes`].
     const fn publishes(mut self, what: &'static str, f: Makes) -> Row {
         self.publishes = Some((what, f));
+        self
+    }
+    /// See [`Row::bucket_policy`].
+    const fn bucket_policy(mut self) -> Row {
+        self.bucket_policy = true;
         self
     }
     const fn session_only(mut self, what: &'static str, page: &'static str) -> Row {
@@ -1452,7 +1464,8 @@ fn bucket_made_public(b: &Value) -> bool {
 
 /// A bucket changed so that anyone may read it ([`Row::publishes`]): `public: true`, a website, a
 /// policy that allows anyone (`*`), or its own public access block loosened or removed. Only
-/// these fields are read, never an object's text.
+/// these fields are read, never an object's text. A policy naming another storage account is
+/// storage's to judge ([`Row::bucket_policy`]): only it knows the bucket's own account.
 fn bucket_set_public(b: &Value) -> bool {
     let anyone = |p: &Value| match p {
         Value::String(s) => s == "*",
@@ -1474,6 +1487,17 @@ fn bucket_set_public(b: &Value) -> bool {
     let block = b.as_object().and_then(|o| o.get("public_access_block"));
     let loosened = block.is_some_and(|p| p.is_null() || p.as_object().is_some_and(|o| o.values().any(|v| v == false)));
     b["public"] == true || b["website"].is_object() || allows_anyone || loosened
+}
+
+/// A project's preview settings that send data out of roll ([`Row::publishes`]): `access:
+/// "public"` (every preview's pages are anyone's), or a masking rule set to `keep` (a column of a
+/// branch handed out unmasked: since #3067 what looks like people's data is masked by default, and
+/// `keep` is the only way to unmask it). Only `access` and the masking rules are read, case aside;
+/// a body that sets neither, or lowers them, isn't held.
+fn previews_settings_send_out(b: &Value) -> bool {
+    let public = b["access"].as_str().is_some_and(|a| a.trim().eq_ignore_ascii_case("public"));
+    let keeps = b["masking"].as_object().is_some_and(|m| m.values().filter_map(Value::as_object).flat_map(|rules| rules.values()).any(|r| r.as_str().is_some_and(|r| r.trim().eq_ignore_ascii_case("keep"))));
+    public || keeps
 }
 
 /// A bucket change that sends its events or copies of its objects on ([`Row::lands`]): event
@@ -2057,7 +2081,7 @@ static ROWS: &[Row] = &[
     // notifications and replication that send its objects' news or copies on.
     row("POST", "/v1/storage/buckets", "storage", W, create("bucket", "name")).reveals(STORAGE_SECRETS).publishes("bucket", bucket_made_public),
     row("GET", "/v1/storage/buckets/{name}", "storage", R, one(&["name"], "bucket")).reveals(STORAGE_SECRETS),
-    row("PATCH", "/v1/storage/buckets/{name}", "storage", ADMIN, one(&["name"], "bucket")).reveals(STORAGE_SECRETS).publishes("bucket", bucket_set_public).lands(Lands::OutWhen(BUCKET_SENDS, bucket_sends_out)),
+    row("PATCH", "/v1/storage/buckets/{name}", "storage", ADMIN, one(&["name"], "bucket")).reveals(STORAGE_SECRETS).publishes("bucket", bucket_set_public).bucket_policy().lands(Lands::OutWhen(BUCKET_SENDS, bucket_sends_out)),
     row("DELETE", "/v1/storage/buckets/{name}", "storage", D, one(&["name"], "bucket")),
     row("POST", "/v1/storage/buckets/{name}/branches", "storage", W, one(&["name"], "bucket")).reveals(STORAGE_SECRETS).lands(Lands::Bucket),
     row("GET", "/v1/storage/buckets/{name}/", "storage", R, one(&["name"], "bucket")),
@@ -2890,6 +2914,10 @@ static ROWS: &[Row] = &[
     row("POST", "/v1/apps/quote", "apps", R, Tgt::AnyGrant),
     // The SSH listener's address and host key: public, for anyone's known_hosts.
     row("GET", "/v1/apps/ssh", "apps", R, Tgt::AnyGrant),
+    // Where services may run, and the addresses their outbound connections leave from: the
+    // deployment's, the same for every caller, never a credential.
+    row("GET", "/v1/apps/regions", "apps", R, Tgt::AnyGrant),
+    row("GET", "/v1/apps/egress-ips", "apps", R, Tgt::AnyGrant),
     row("POST", "/v1/apps/import", "apps", R, Tgt::AnyGrant).lends(Lend::Each(apps_repo)),
     row("GET", "/v1/apps/projects/{project}/services", "apps", R, one(&["project"], "project")),
     row("GET", "/v1/apps/services/{id}/environments/{env}/variables/values", "apps", REVEAL, one(PG, "service")).env(EnvFrom::Param("env")),
@@ -2961,7 +2989,8 @@ static ROWS: &[Row] = &[
     // adds it is roll code's, as the person.
     row("GET", "/v1/previews/projects/{project}/suggest", "previews", R, one(&["project"], "project")),
     // Setting them answers them all, values too: admin, hidden as reading them is.
-    row("PUT", "/v1/previews/projects/{project}/settings", "previews", ADMIN, one(&["project"], "project")).reveals(&["env", "env_for"]),
+    // Making every preview public, or keeping a column unmasked, sends data out (the flow guard).
+    row("PUT", "/v1/previews/projects/{project}/settings", "previews", ADMIN, one(&["project"], "project")).reveals(&["env", "env_for"]).publishes("project's previews", previews_settings_send_out),
     // A subset's size before it runs, under draft rules: admin, as saving them is (a draft's
     // `where` is SQL the parent's planner reads, as a role that can only read). The handler also
     // asks the grant for read on the Postgres resource it estimates.
@@ -3126,6 +3155,7 @@ static ROWS: &[Row] = &[
     // their credentials' (kept a week).
     row("GET", "/v1/code/me/profile", "code", R, Tgt::Product),
     row("POST", "/v1/code/me/profile", "code", W, Tgt::Product).session_only("writing your profile", "/dashboard/settings/profile"),
+    row("DELETE", "/v1/code/me/profile", "code", W, Tgt::Product).session_only("forgetting everything your bots learned", "/dashboard/settings/profile"),
     row("PUT", "/v1/code/me/profile/settings", "code", W, Tgt::Product).session_only("changing who reads your preferences and notes", "/dashboard/settings/profile"),
     row("PATCH", "/v1/code/me/profile/{id}", "code", W, Tgt::Product).session_only("writing your profile", "/dashboard/settings/profile"),
     row("DELETE", "/v1/code/me/profile/{id}", "code", W, Tgt::Product),
@@ -3609,6 +3639,14 @@ mod tests {
         let (_, preset) = by_path("POST", "/v1/storage/buckets/assets/rules").unwrap().row.publishes.unwrap();
         assert!(preset(&serde_json::json!({ "preset": "public-read" })) && preset(&serde_json::json!({ "preset": "authenticated-read" })));
         assert!(!preset(&serde_json::json!({ "preset": "owner-only" })) && !preset(&serde_json::json!({ "preset": "user-folders" })));
+        // A project's previews made public, or a column kept unmasked, sends data out; settings
+        // that set neither, or lower them, don't (neither is a tool's argument yet: a tool added
+        // later is held from the start).
+        let (_, previews) = by_path("PUT", "/v1/previews/projects/prj_1/settings").unwrap().row.publishes.unwrap();
+        assert!(previews(&serde_json::json!({ "access": "public" })) && previews(&serde_json::json!({ "masking": { "postgres:p1": { "public.users.email": "email", "public.users.name": "keep" } } })));
+        for quiet in [serde_json::json!({ "access": "team", "ttl_hours": 24 }), serde_json::json!({ "masking": { "postgres:p1": { "public.users.email": "redact" } } }), serde_json::json!({ "masking": {} })] {
+            assert!(!previews(&quiet), "{quiet}");
+        }
         assert!(find("GET", "/v1/tasks/{*rest}", "/v1/tasks/nothing/here/at/all").is_none());
         // Static segments beat parameters; production decides deploy.
         let env = find("PUT", "/v1/secrets/projects/{project}/environments/order", "x").unwrap();

@@ -450,9 +450,8 @@ pub(crate) fn prompt_block(plan: &Plan) -> String {
         "## roll's platform\n\nBeside roll code, the `platform` MCP server is roll's platform, within {who}'s rights now: make and change projects and resources \
          (databases, Redis, storage, services and the rest). This roll runs: {products}. Anything else isn't on here: say so rather than look for it. {projects} {home}\n\n\
          Making and changing things runs at once. Deleting, administering, deploying to production or a protected environment, and showing or handing out a \
-         credential ask {who} first: the call answers `approval_pending`, and {who} gets a card in this chat. If they're waiting on you, wait with \
-         `access_wait_approval` and call the tool again with its `approval`; if no one is, say in your report what waits on their yes and stop there. A card \
-         is pending, not done: report it so, and never ask for a second yes. A refusal (`not allowed`, a product that isn't open to members) is final for this \
+         credential ask {who} first: the call answers `approval_pending` at once, and {who} gets a card in this chat. Park that step and go on with the \
+         rest, as \"Steps that wait on a yes\" says. A refusal (`not allowed`, a product that isn't open to members) is final for this \
          turn: say what you couldn't do and who can. One product failing (\"Postgres isn't available here yet\") stops only that step: say so in \
          words the person can act on, and go on with the rest. Once you've read text from outside (logs, a page, an issue), the tools that \
          show a credential or send data out go away and every change asks: the rest stay, so carry on with them.\n\nFor the usual jobs, follow roll's playbooks: ship a service, debug a failing service, review a preview.{connections}",
@@ -598,6 +597,11 @@ fn turn_of(code: &Code, grant: &str) -> Option<(String, String, String, bool)> {
 /// The turn's grant read outside text (either credential did): every change asks its person from
 /// now on, and it can't show or hand out a credential at all.
 fn distrust(code: &Code, grant: &str) {
+    // The turn holds outside text for good (`bot_turns.untrusted`), not only while a mark lives:
+    // whatever follows it (a parked turn's follow-up, §5.14) starts with its restrictions.
+    if let Err(e) = code.db.sql().execute("UPDATE bot_turns SET untrusted = 1 WHERE id = (SELECT turn_id FROM bot_platform_grants WHERE grant_id = ?)", [grant]) {
+        tracing::warn!(error = %e, grant, "keeping that a turn read outside text");
+    }
     let Some(p) = code.platform.get() else { return };
     let row: Option<(String, Option<String>, Option<String>, Option<String>)> = code
         .db
@@ -623,6 +627,12 @@ fn distrust(code: &Code, grant: &str) {
 /// roll code's token of a turn was marked (its own MCP server's guard): the turn's grant is marked
 /// the same.
 pub(crate) fn token_marked(code: &Code, turn: &str, untrusted: Option<&str>, private: Option<&str>) {
+    // Kept for good on the turn, as [`distrust`] keeps it, grant or not.
+    if untrusted.is_some()
+        && let Err(e) = code.db.sql().execute("UPDATE bot_turns SET untrusted = 1 WHERE id = ?", [turn])
+    {
+        tracing::warn!(error = %e, turn, "keeping that a turn read outside text");
+    }
     let Some(p) = code.platform.get() else { return };
     let grants: Vec<String> = code.db.sql().query("SELECT grant_id FROM bot_platform_grants WHERE turn_id = ? AND retired_at IS NULL", [turn], |r| r.get(0)).unwrap_or_default();
     for g in grants {
@@ -802,10 +812,12 @@ impl Code {
         };
         let by = by.and_then(|u| self.platform.get()?.owner_of(u)).unwrap_or_else(|| super::OPERATOR.to_string());
         let key = format!("platform:{approval}");
-        // Any state: a card answered yes here while roll-access waited for a second person's yes
-        // carries its turn on when that yes comes (§5.12, "Parked asks").
-        let card = self.db.sql().query_row("SELECT id FROM bot_requests WHERE key = ?", [key.as_str()], |r| r.get::<_, String>(0)).optional().ok().flatten();
-        let card = card.and_then(|id| super::requests::by_id(self, &id).ok().flatten());
+        // Open, or answered yes here while roll-access waited for a second person's yes (which
+        // carries its turn on when that yes comes, §5.12). A withdrawn card (its turn stopped) or
+        // an expired one is no one's to decide any more: nothing follows (§5.14).
+        let card = self.db.sql().query_row("SELECT id FROM bot_requests WHERE key = ? AND state IN ('open', 'answered')", [key.as_str()], |r| r.get::<_, String>(0)).optional().ok().flatten();
+        let Some(card) = card.and_then(|id| super::requests::by_id(self, &id).ok().flatten()) else { return };
+        let card = Some(card);
         let bot = card.as_ref().and_then(|r| r.turn.as_deref()).and_then(|t| super::turn::turn_by_id(self.db.sql(), t).ok().flatten()).and_then(|t| {
             self.db.sql().query_row("SELECT bot_id FROM bot_sessions WHERE id = ?", [t.session.as_str()], |r| r.get::<_, String>(0)).ok()
         });
@@ -822,7 +834,7 @@ impl Code {
             // A turn that ended on the card carries on once it's approved, as a yes here does
             // (§5.12); a no says so on its routine.
             if let (Some(card), Some(bot)) = (&card, &bot) {
-                kept.extend(super::unattended::answered(c, self, p, bot, card, state, &by)?);
+                kept.extend(super::parked::answered(c, self, p, bot, card)?);
             }
             Ok(kept)
         });

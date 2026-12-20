@@ -119,17 +119,40 @@ fn resolvers(p: Products<'_>, workspace: Arc<roll_workspace::Workspace>) -> Reso
             action == roll_auth::scope::Action::Read && c.session_caller(person).is_ok_and(|caller| c.readable(&caller, owner, name).is_ok())
         });
     }
-    // The flow guard's (roll_access::flow): a write to a bucket anyone reads sends data out. Only
-    // the metadata's owner has the store, so another node asks it (one signed hop); an answer
-    // that doesn't come in time counts as public.
+    // The flow guard's (roll_access::flow): a write to a bucket anyone outside its own storage
+    // account reads sends data out, and so does a policy that would let them. Only the
+    // metadata's owner has the store, so another node asks it (one signed hop); an answer that
+    // doesn't come in time counts.
     if let Some(node) = p.storage {
+        let n = node.clone();
         r.check_fn("public-bucket", move |name: String| {
-            let node = node.clone();
+            let node = n.clone();
             Box::pin(async move {
-                match tokio::time::timeout(PUBLIC_BUCKET_WAIT, node.anyone_reads(&name)).await {
-                    Ok(Ok(public)) => public.filter(|p| *p).map(|_| format!("public bucket {name}")),
+                match tokio::time::timeout(PUBLIC_BUCKET_WAIT, node.readers(&name)).await {
+                    Ok(Ok(Some(s3_server::Readers::Anyone))) => Some(format!("public bucket {name}")),
+                    Ok(Ok(Some(s3_server::Readers::Others))) => Some(format!("bucket {name}, which another storage account reads")),
+                    Ok(Ok(Some(s3_server::Readers::Account) | None)) => None,
                     Ok(Err(e)) => Some(format!("bucket {name}, which roll couldn't check ({e})")),
                     Err(_) => Some(format!("bucket {name}, which roll couldn't check in time")),
+                }
+            })
+        });
+        // `{"bucket", "policy"}` (roll_access::catalog::Row::bucket_policy): the answer completes
+        // "<tool>, …".
+        r.check_fn("bucket-policy", move |asked: String| {
+            let node = node.clone();
+            Box::pin(async move {
+                let v: serde_json::Value = serde_json::from_str(&asked).unwrap_or_default();
+                let name = v["bucket"].as_str().unwrap_or_default().to_string();
+                let doc = match &v["policy"] {
+                    serde_json::Value::String(s) => s.clone(),
+                    p => p.to_string(),
+                };
+                match tokio::time::timeout(PUBLIC_BUCKET_WAIT, node.policy_lets_others_read(&name, &doc)).await {
+                    Ok(Ok(Some(true))) => Some(format!("whose policy lets another storage account read bucket {name}: what's written there is theirs to read")),
+                    Ok(Ok(Some(false) | None)) => None,
+                    Ok(Err(e)) => Some(format!("which sets bucket {name}'s policy, which roll couldn't check ({e})")),
+                    Err(_) => Some(format!("which sets bucket {name}'s policy, which roll couldn't check in time")),
                 }
             })
         });
