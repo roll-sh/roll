@@ -130,7 +130,7 @@
 //! answer is sent again. The receiving side runs
 //! [`accept_forwarded`]: requests carrying `x-roll-code-*` headers must verify (else 401), and
 //! get a [`Forwarded`] extension with the sender, hop count, client address, decision, grant acted
-//! for and mark.
+//! for and mark, in place of those headers (taken off, so nothing behind it can replay them).
 //!
 //! # Blocking
 //!
