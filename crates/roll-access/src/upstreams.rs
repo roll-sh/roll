@@ -128,6 +128,8 @@ pub const ID_PREFIX: &str = "mcpu";
 /// Between an upstream's name and its tool's in the name `/v1/mcp` lists (`github__search`).
 pub const SEPARATOR: &str = "__";
 pub const UPSTREAMS_MAX: i64 = 50;
+/// A person's own upstreams, at most (docs/mcp.md, "A person's own connections").
+pub const PERSONAL_MAX: i64 = 20;
 /// A stdio server's `url`: `apps://<service>/<environment>`, never one a caller can register.
 pub const STDIO_SCHEME: &str = "apps://";
 /// A Streamable-HTTP MCP server deployed as one of its project's roll apps services (docs/mcp.md,
@@ -235,7 +237,10 @@ pub(crate) fn migrate(db: &code_sql::Db) -> code_sql::Result<()> {
     db.add_column("mcp_upstreams", "rec_by", "TEXT")?;
     // The kinds of sensitive data masked in its answers (docs/mcp.md, "Sensitive data in the
     // gateway"), comma-separated: NULL masks none.
-    db.add_column("mcp_upstreams", "sensitive_mask", "TEXT")
+    db.add_column("mcp_upstreams", "sensitive_mask", "TEXT")?;
+    // A person's own upstream (docs/mcp.md, "A person's own connections"): their `usr_…`. Only
+    // they reach it, and only their own bots' turns that act as them.
+    db.add_column("mcp_upstreams", "person", "TEXT")
 }
 
 /// How an upstream takes its callers.
@@ -317,6 +322,8 @@ pub struct NewOauth<'a> {
 #[derive(Clone, Copy)]
 pub struct Registration<'a> {
     pub project: Option<&'a str>,
+    /// A person's own (`usr_…`): never in a project, and named apart from everyone else's.
+    pub person: Option<&'a str>,
     /// A grant's id, a person's (`usr_…`), or `operator`.
     pub by: &'a str,
 }
@@ -476,6 +483,11 @@ pub struct Upstream {
     /// "Sensitive data in the gateway"): `[]` masks none, and every kind is still found and marked.
     #[serde(serialize_with = "kinds")]
     pub mask: Vec<roll_auth::sensitive::Kind>,
+    /// A person's own upstream (`usr_…`; docs/mcp.md, "A person's own connections"): nobody else
+    /// sees it, not the operator, and only they (and their own bots' turns as them) reach it.
+    /// Answered only as `personal`, to that person.
+    #[serde(skip)]
+    pub person: Option<String>,
 }
 
 fn kinds<S: serde::Serializer>(k: &[roll_auth::sensitive::Kind], s: S) -> std::result::Result<S::Ok, S::Error> {
@@ -524,7 +536,12 @@ impl Upstream {
     /// one's credential is the operator's alone. One registered in a project whose project went is
     /// neither: only the operator's rules reach it.
     pub fn deployment_wide(&self) -> bool {
-        !self.in_project && self.project.is_none()
+        !self.in_project && self.project.is_none() && self.person.is_none()
+    }
+
+    /// Whether it's `user`'s own ([`Upstream::person`]).
+    pub fn personal_to(&self, user: &str) -> bool {
+        self.person.as_deref() == Some(user)
     }
 }
 
@@ -998,7 +1015,7 @@ fn curation_at(r: &code_sql::Row<'_>, from: usize) -> code_sql::Result<Curation>
     })
 }
 
-const COLUMNS: &str = "id, name, url, cred_header, cred_scheme, protocol, reviewed_at, reviewed_by, created_at, created_by, auth, oauth_issuer, oauth_client_id, oauth_client_how, oauth_scopes, calls_per_minute, per_caller_per_minute, in_project, cred_ref, stdio, ema_connection, ema_issuer, hook_url, hook_at, hook_by, rec_days, rec_at, rec_by, sensitive_mask";
+const COLUMNS: &str = "id, name, url, cred_header, cred_scheme, protocol, reviewed_at, reviewed_by, created_at, created_by, auth, oauth_issuer, oauth_client_id, oauth_client_how, oauth_scopes, calls_per_minute, per_caller_per_minute, in_project, cred_ref, stdio, ema_connection, ema_issuer, hook_url, hook_at, hook_by, rec_days, rec_at, rec_by, sensitive_mask, person";
 
 fn upstream_row(r: &code_sql::Row<'_>) -> code_sql::Result<Upstream> {
     let header: Option<String> = r.get(3)?;
@@ -1044,6 +1061,7 @@ fn upstream_row(r: &code_sql::Row<'_>) -> code_sql::Result<Upstream> {
             _ => None,
         },
         mask: r.get::<_, Option<String>>(28)?.map(|m| mask_kinds(&m)).unwrap_or_default(),
+        person: r.get(29)?,
     })
 }
 
@@ -1206,8 +1224,22 @@ impl Access {
 
     /// An upstream by its id or its name, with the project it's at home in.
     pub fn upstream(&self, id_or_name: &str) -> Result<Option<Upstream>> {
-        let up = self.store.db.read(|c| c.query_row(&format!("SELECT {COLUMNS} FROM mcp_upstreams WHERE id = ? OR name = ?"), params![id_or_name, id_or_name], upstream_row).optional())?;
+        // By name, never a person's own: theirs are named apart from everyone's, and found by id.
+        let up = self.store.db.read(|c| c.query_row(&format!("SELECT {COLUMNS} FROM mcp_upstreams WHERE id = ? OR (name = ? AND person IS NULL)"), params![id_or_name, id_or_name], upstream_row).optional())?;
         up.map(|u| Ok(Upstream { project: self.upstream_home(&u.id)?, ..u })).transpose()
+    }
+
+    /// `user`'s own upstreams (docs/mcp.md, "A person's own connections"), by name.
+    pub fn personal_upstreams(&self, user: &str) -> Result<Vec<Upstream>> {
+        Ok(self.store.db.read(|c| c.query(&format!("SELECT {COLUMNS} FROM mcp_upstreams WHERE person = ? ORDER BY name"), [user], upstream_row))?)
+    }
+
+    /// The upstreams `user`'s own bots may use as them (docs/code/bots.md §5.14): their own, and
+    /// the deployment's that take a person's sign-in, each while they're connected to it now.
+    /// Never one of a project's: that's its members', not something a person carries with them.
+    pub fn connected_for_bots(&self, user: &str) -> Result<Vec<Upstream>> {
+        let mine: Vec<String> = self.connections_of(user)?.into_iter().filter(Connection::connected).map(|c| c.upstream).collect();
+        Ok(self.upstreams()?.into_iter().filter(|u| mine.contains(&u.id) && u.auth == Auth::Oauth && (u.personal_to(user) || u.deployment_wide())).collect())
     }
 
     /// The workspace project upstream `id` is at home in (`Workspace::home_of`): where the gate
@@ -1223,7 +1255,7 @@ impl Access {
 
     /// The id rules name an upstream by, from its id or its name.
     pub fn upstream_id(&self, id_or_name: &str) -> Result<Option<String>> {
-        Ok(self.store.db.read(|c| c.query_row("SELECT id FROM mcp_upstreams WHERE id = ? OR name = ?", params![id_or_name, id_or_name], |r| r.get(0)).optional())?)
+        Ok(self.store.db.read(|c| c.query_row("SELECT id FROM mcp_upstreams WHERE id = ? OR (name = ? AND person IS NULL)", params![id_or_name, id_or_name], |r| r.get(0)).optional())?)
     }
 
     /// A new upstream. A literal credential is sealed to the new id (rolld's key); what's stored
@@ -1237,9 +1269,12 @@ impl Access {
     /// secrets reads a reference for the project holding the resource), and a refusal leaves
     /// nothing registered either.
     pub fn create_upstream(&self, name: &str, url: &str, credential: Option<NewCredential<'_>>, oauth: Option<NewOauth<'_>>, limits: Limits, at: Registration<'_>) -> Result<Upstream> {
-        let Registration { project, by: created_by } = at;
+        let Registration { project, person, by: created_by } = at;
         if let Some(why) = name_problem(name).or_else(|| limits.problem()) {
             return Err(Error::BadRequest(why));
+        }
+        if person.is_some() && (project.is_some() || credential.is_some() || oauth.is_none()) {
+            return Err(Error::BadRequest("a person's own upstream takes their own sign-in (oauth), in no project".into()));
         }
         let ws = match project {
             Some(p) => {
@@ -1275,16 +1310,29 @@ impl Access {
         let reference = credential.as_ref().filter(|_| bind.is_some()).and_then(|c| c.view.reference.clone());
         let now = code_sql::now_ms();
         let up = self.store.db.write(|c| {
-            if c.query_row("SELECT 1 FROM mcp_upstreams WHERE name = ?", [name], |_| Ok(())).optional()?.is_some() {
+            // A name is one upstream's among everyone's, and among each person's own: a person's
+            // `linear` and the deployment's never meet in one list (the gateway's offer keeps the
+            // deployment's), and nobody learns another person's names.
+            let taken = match person {
+                None => c.query_row("SELECT 1 FROM mcp_upstreams WHERE name = ? AND person IS NULL", [name], |_| Ok(())).optional()?,
+                Some(p) => c.query_row("SELECT 1 FROM mcp_upstreams WHERE name = ? AND person = ?", params![name, p], |_| Ok(())).optional()?,
+            };
+            if taken.is_some() {
                 return Err(Error::Conflict(format!("an upstream is named {name} already")));
             }
-            let count: i64 = c.query_row("SELECT COUNT(*) FROM mcp_upstreams", (), |r| r.get(0))?;
-            if count >= UPSTREAMS_MAX {
-                return Err(Error::Conflict(format!("at most {UPSTREAMS_MAX} upstreams")));
+            let (count, max): (i64, i64) = match person {
+                None => (c.query_row("SELECT COUNT(*) FROM mcp_upstreams WHERE person IS NULL", (), |r| r.get(0))?, UPSTREAMS_MAX),
+                Some(p) => (c.query_row("SELECT COUNT(*) FROM mcp_upstreams WHERE person = ?", [p], |r| r.get(0))?, PERSONAL_MAX),
+            };
+            if count >= max {
+                return Err(Error::Conflict(match person {
+                    None => format!("at most {UPSTREAMS_MAX} upstreams"),
+                    Some(_) => format!("at most {PERSONAL_MAX} connections of your own: disconnect one first"),
+                }));
             }
             c.execute(
-                "INSERT INTO mcp_upstreams (id, name, url, cred_header, cred_scheme, cred_sealed, cred_ref, protocol, reviewed_at, reviewed_by, created_at, created_by, auth, oauth_issuer, oauth_client_id, oauth_client_how, oauth_client_sealed, oauth_scopes, calls_per_minute, per_caller_per_minute, in_project) VALUES (?, ?, ?, ?, ?, ?, ?, NULL, NULL, NULL, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
-                params![id, name, url, header, scheme, sealed, reference, now, created_by, auth.as_str(), issuer, client_id, how, client_sealed, scopes, limits.calls_per_minute.map(i64::from), limits.per_caller_per_minute.map(i64::from), i64::from(ws.is_some())],
+                "INSERT INTO mcp_upstreams (id, name, url, cred_header, cred_scheme, cred_sealed, cred_ref, protocol, reviewed_at, reviewed_by, created_at, created_by, auth, oauth_issuer, oauth_client_id, oauth_client_how, oauth_client_sealed, oauth_scopes, calls_per_minute, per_caller_per_minute, in_project, person) VALUES (?, ?, ?, ?, ?, ?, ?, NULL, NULL, NULL, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                params![id, name, url, header, scheme, sealed, reference, now, created_by, auth.as_str(), issuer, client_id, how, client_sealed, scopes, limits.calls_per_minute.map(i64::from), limits.per_caller_per_minute.map(i64::from), i64::from(ws.is_some()), person],
             )?;
             Ok::<_, Error>(c.query_row(&format!("SELECT {COLUMNS} FROM mcp_upstreams WHERE id = ?"), [&id], upstream_row)?)
         })?;
@@ -2018,6 +2066,10 @@ impl Access {
         let mut data = serde_json::json!({ "upstream": up.id, "server": up.name, "project": up.project, "items": items.iter().take(CHANGES_MAX).collect::<Vec<_>>(), "count": items.len() });
         if let Some(by) = by {
             data["by"] = serde_json::json!({ "upstream": by.id, "server": by.name });
+        }
+        // A person's own is told to them alone: nobody else knows it's there.
+        if let Some(person) = &up.person {
+            return self.alert_for(CHANGED_ALERT, data, Some(person));
         }
         let admins: Vec<String> = match (&up.project, self.workspace.get()) {
             (Some(p), Some(ws)) => match ws.members(roll_workspace::Scope::All, p, false) {

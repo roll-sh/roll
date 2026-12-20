@@ -1647,6 +1647,9 @@ impl Secrets {
         }
         let prepared = self.prepare(project, env_slug, &items, caller)?;
         let dek = self.project(project)?;
+        // A link the write adds spends the caller's lasting approval: whose approvers stand is
+        // looked up first, outside the write.
+        caller.prime_lasting(project)?;
         let now = self.db.now_ms()?;
         let res = self.db.write(|c| {
             let env = envs::by_slug(c, project, env_slug)?;

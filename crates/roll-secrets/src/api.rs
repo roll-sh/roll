@@ -1357,8 +1357,9 @@ async fn reveal_requests(State(s): S, Who(c): Who, Path((project, env)): Path<(S
     Ok(ok(blocking(s, move |s| s.reveal_requests(&project, &env, q.get("state").map(String::as_str), &c)).await?))
 }
 
-async fn lasting_access(State(s): S, Who(c): Who, Path((project, env)): Path<(String, String)>) -> crate::Result<Response> {
-    Ok(ok(blocking(s, move |s| s.lasting_access(&project, &env, &c)).await?))
+async fn lasting_access(State(s): S, Who(c): Who, Path((project, env)): Path<(String, String)>, Query(q): Q) -> crate::Result<Response> {
+    let mine = flag(&q, "mine", false);
+    Ok(ok(blocking(s, move |s| s.lasting_access(&project, &env, mine, &c)).await?))
 }
 
 async fn renew_lasting(State(s): S, Who(c): Who, Path((project, env, registration, id)): Path<(String, String, String, String)>) -> crate::Result<Response> {

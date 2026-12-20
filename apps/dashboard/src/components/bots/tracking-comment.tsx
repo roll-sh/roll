@@ -8,7 +8,7 @@ import { activeTurn, answersRequest, carriesOn, duration, foldLine, latestTurn, 
 import { ago } from "@/lib/time";
 import { activityOf } from "@/lib/bot-activity";
 import { BotAvatar } from "./bot-avatar";
-import { BotChip } from "./bot-chip";
+import { BotChip, ViaBot } from "./bot-chip";
 import { Clock, useNow } from "./clock";
 import { RunsOn } from "./runs-on";
 import { DenialNote, RequestChoices, RequestWords, RequestWordsBox, useAnswer } from "./request-answer";
@@ -99,7 +99,7 @@ export function TrackingComment({
   if (!s || s.turns.length === 0) {
     return (
       <article id={comment?.id} className="rounded-xl border border-line bg-panel">
-        <Head owner={owner} handle={handle} state={s?.display ?? "done"} sub={comment ? ago(comment.edited_at ?? comment.created_at, now) : null} teamHref={teamHref} />
+        <Head owner={owner} handle={handle} via={s ? undefined : author?.via} state={s?.display ?? "done"} sub={comment ? ago(comment.edited_at ?? comment.created_at, now) : null} teamHref={teamHref} />
         {comment?.body.trim() && <Markdown source={teamHref ? belowCard(comment.body) : comment.body} className="border-t border-line px-4 py-3" />}
       </article>
     );
@@ -176,13 +176,20 @@ export function TrackingComment({
   );
 }
 
-function Head({ owner, handle, state, sub, teamHref }: { owner: string; handle: string; state: SessionView["display"]; sub: string | null; teamHref?: string }) {
+function Head({ owner, handle, via, state, sub, teamHref }: { owner: string; handle: string; via?: string; state: SessionView["display"]; sub: string | null; teamHref?: string }) {
   return (
     <div className="flex items-center gap-2.5 px-4 py-2.5 text-[13px]">
-      <BotAvatar owner={owner} handle={handle} size={20} state={state} />
-      <span className="font-medium">@{handle}</span>
-      <BotChip />
-      <StateGlyph state={state} className="text-[12.5px]" />
+      {via ? (
+        // A person's own bot in an org (§4.7): their assistant, with nothing of its own to show.
+        <ViaBot via={via} />
+      ) : (
+        <>
+          <BotAvatar owner={owner} handle={handle} size={20} state={state} />
+          <span className="font-medium">@{handle}</span>
+          <BotChip />
+          <StateGlyph state={state} className="text-[12.5px]" />
+        </>
+      )}
       <span className="ml-auto flex items-center gap-3">
         {teamHref && (
           <Link href={teamHref} className="text-[12px] text-accent outline-none hover:underline focus-visible:underline">

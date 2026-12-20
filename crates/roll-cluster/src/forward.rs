@@ -100,6 +100,34 @@ impl Carry {
     fn signed(&self) -> Carried<'_> {
         Carried { client: self.client.as_deref(), decided: self.decided.as_deref(), acting: self.acting.as_deref(), mark: self.mark.as_deref(), mcp: self.mcp.as_deref(), pin: self.pin.as_deref() }
     }
+
+    /// Put back on a request, so that [`Carry::of`] it is this again.
+    fn onto(self, ext: &mut axum::http::Extensions) {
+        if let Some(c) = self.client {
+            ext.insert(ClientAddr(c));
+        }
+        if let Some(d) = self.decided {
+            ext.insert(Decided(d));
+        }
+        if let Some(a) = self.acting {
+            ext.insert(Acting(a));
+        }
+        if let Some(m) = self.mark {
+            ext.insert(Mark(m));
+        }
+        if let Some(via) = self.mcp {
+            roll_auth::mcp::from_hop(ext, &via);
+        }
+    }
+}
+
+/// What [`Cluster::forward`] carries past this node, read from `from` (the request this node took)
+/// and put on `to` (a request built afresh to forward in its place, as a product does that
+/// forwards from its handler): the client's address, the access decision, the grant roll acts for,
+/// roll's own caller's mark and whether it came through roll's MCP server. Without it the owner
+/// decides the request again as a plain one, and an MCP-only grant is refused there.
+pub fn carry(from: &axum::http::Extensions, to: &mut axum::http::Extensions) {
+    Carry::of(from).onto(to);
 }
 
 /// The client address to pass on when forwarding, if the application knows better than the TCP
@@ -663,7 +691,8 @@ fn verify_request(cluster: &Cluster, req: &Request) -> std::result::Result<Forwa
 /// Middleware for the API router (`axum::middleware::from_fn_with_state(cluster,
 /// accept_forwarded)`): a request carrying any `x-roll-code-*` header must be signed by a node
 /// of this cluster, else 401; a verified one gets a [`Forwarded`] extension (node, hop count,
-/// client address). Requests without those headers pass through untouched.
+/// client address) and loses those headers (read the extension, never the headers). Requests
+/// without them pass through untouched.
 ///
 /// A hop that came through roll's MCP server on the node that sent it ([`Forwarded::mcp`]) is
 /// marked so here before anything below decides (`roll_auth::mcp::from_hop`), a person's session
@@ -693,8 +722,13 @@ pub async fn require_signed(State(cluster): State<Arc<Cluster>>, mut req: Reques
     next.run(req).await
 }
 
-/// A verified hop: what it carries goes on the request.
+/// A verified hop: what it carries goes on the request, as [`Forwarded`], and its headers come
+/// off. A signature is good for a minute on any node: whatever this request reaches next (a
+/// preview's or an app's own code, behind a proxy) never holds one to replay.
 fn accept(req: &mut Request, f: Forwarded) {
+    for h in HEADERS {
+        req.headers_mut().remove(h);
+    }
     if let Some(via) = &f.mcp {
         roll_auth::mcp::from_hop(req.extensions_mut(), via);
     }

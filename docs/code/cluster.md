@@ -147,7 +147,9 @@ the node item, above).
   roll apps, docs/mcp.md "stdio servers"), and whether the request came through roll's MCP server
   (`x-roll-code-mcp`, from `roll_auth::mcp::hop_mark`; the owner puts it back with
   `roll_auth::mcp::from_hop` in `accept_forwarded`, docs/mcp.md "How it works"); an unsigned one
-  is a 401. A node that isn't the owner never runs a repo's lander, queue,
+  is a 401. A product that builds a new request to forward (roll search's API, roll tasks) puts all
+  of this on it first with `roll_cluster::carry`, which reads the request it took as
+  `Cluster::forward` does. A node that isn't the owner never runs a repo's lander, queue,
   reviews, index, mirror or containers.
 
   | requests | routed by |
