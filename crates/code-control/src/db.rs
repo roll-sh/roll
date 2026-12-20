@@ -828,6 +828,10 @@ const COLUMNS: &[(&str, &str, &str)] = &[
     ("attachments", "linked", "INTEGER NOT NULL DEFAULT 1"),
     // Uploaded by someone who didn't write the repo then: theirs share a small part of it.
     ("attachments", "outside", "INTEGER NOT NULL DEFAULT 0"),
+    // When the sweep last found a picture's link (unix ms), and when it found it gone: an unlinked
+    // picture waits from then, not from its upload.
+    ("attachments", "checked_ms", "INTEGER"),
+    ("attachments", "unlinked_ms", "INTEGER"),
     // The milestone a change or an issue is in (a `milestones` row's id; `milestones.rs`).
     ("changes", "milestone", "TEXT"),
     ("work_items", "milestone", "TEXT"),
@@ -1425,6 +1429,7 @@ impl Db {
             c.execute("DELETE FROM change_events WHERE change_id IN (SELECT id FROM changes WHERE repo_id = ?)", [id])?;
             c.execute("DELETE FROM viewed_files WHERE change_id IN (SELECT id FROM changes WHERE repo_id = ?)", [id])?;
             c.execute("DELETE FROM repo_watches WHERE repo_id = ?", [id])?;
+            c.execute("DELETE FROM inbox_fanout WHERE repo_id = ?", [id])?;
             crate::milestones::forget_repo(c, id)?;
             c.execute("DELETE FROM change_closes WHERE change_id IN (SELECT id FROM changes WHERE repo_id = ?)", [id])?;
             c.execute("DELETE FROM change_squash WHERE change_id IN (SELECT id FROM changes WHERE repo_id = ?)", [id])?;

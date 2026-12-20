@@ -5065,6 +5065,26 @@ async fn a_turn_reaches_rolls_platform_within_its_person() {
     assert_eq!(p.decided.lock().unwrap().clone(), vec![("apr_1".to_string(), true, format!("usr_{ana}"))]);
     assert_eq!(w.as_person("ana", "POST", &answer, Some(json!({ "option": "approve" }))).await.0, StatusCode::CONFLICT, "once");
 
+    // A create card names what it makes, where (by the project's name) and the environment; a
+    // credential the request carries never reaches it, and a long name is cut.
+    let long = "c".repeat(300);
+    w.a.code.platform_asked(&json!({ "id": "apr_5", "grant_id": grant, "summary": "write redis new in prj_shop (POST /v1/redis/databases, tool redis_create_database)", "product": "redis", "action": "write",
+        "resource": "new in prj_shop", "args": { "name": "cache", "password": "[redacted]" }, "named": { "creates": true, "name": "cache", "project": "prj_shop", "environment": "production" },
+        "expires_at": (code_control::db::now() + 600) * 1000 }));
+    w.a.code.platform_asked(&json!({ "id": "apr_6", "grant_id": grant, "summary": "write redis", "product": "redis", "action": "write", "named": { "creates": true, "name": long, "project": null, "environment": null },
+        "expires_at": (code_control::db::now() + 600) * 1000 }));
+    let v = w.chat_until("ana", "the create cards", |v| v["requests"].as_array().is_some_and(|l| l.iter().filter(|r| r["state"] == "open").count() == 2)).await;
+    let of = |id: &str| v["requests"].as_array().unwrap().iter().find(|r| r["platform"]["approval"] == id).unwrap()["platform"].clone();
+    let made = of("apr_5");
+    assert_eq!((&made["creates"], &made["name"], &made["project"], &made["environment"]), (&json!(true), &json!("cache"), &json!("Shop"), &json!("production")), "{made}");
+    assert!(!made.to_string().contains("password") && !made.to_string().contains("[redacted"), "no value on the card's data: {made}");
+    let cut = of("apr_6");
+    assert_eq!((cut["name"].as_str().map(|n| n.chars().count()), &cut["project"]), (Some(64), &Value::Null), "{cut}");
+    for id in ["apr_5", "apr_6"] {
+        w.a.code.platform_decided(id, "denied", Some(&format!("usr_{ana}")));
+    }
+    w.chat_until("ana", "the create cards answered", |v| v["requests"].as_array().is_some_and(|l| l.iter().all(|r| r["state"] != "open"))).await;
+
     // A change in another space is the placement card; Ana's own space is acme's bots' only while
     // acme lets them do members' own work.
     let cross = json!({ "id": "apr_2", "grant_id": grant, "summary": format!("other space (usr_{ana}): write redis (POST /v1/redis/databases, tool redis_create_database)"),
@@ -6214,6 +6234,8 @@ async fn watching_a_repo_reaches_the_inbox() {
     assert_eq!(s, StatusCode::CREATED, "{c}");
     let (s, i) = w.as_person("ana", "POST", "/v1/code/repos/acme/web/work", Some(json!({ "title": "watched issue" }))).await;
     assert_eq!(s, StatusCode::CREATED, "{i}");
+    // Watchers hear after the write (`inbox_fanout`), every one of them.
+    w.a.code.fan_out_watchers().unwrap();
     let rows = w.as_person("bo", "GET", "/v1/code/inbox", None).await.1;
     let mut seen: Vec<(String, String)> = rows.as_array().unwrap().iter().map(|r| (r["reason"].as_str().unwrap().to_string(), r["subject"]["title"].as_str().unwrap().to_string())).collect();
     seen.sort();
@@ -6224,6 +6246,7 @@ async fn watching_a_repo_reaches_the_inbox() {
     w.as_person("bo", "PUT", at, Some(json!({ "level": "ignore" }))).await;
     let cid = c["id"].as_str().unwrap();
     w.as_person("ana", "POST", &format!("/v1/code/changes/{cid}/comments"), Some(json!({ "body": "a note" }))).await;
+    w.a.code.fan_out_watchers().unwrap();
     assert!(w.as_person("bo", "GET", "/v1/code/inbox", None).await.1.as_array().unwrap().is_empty());
     w.as_person("ana", "POST", &format!("/v1/code/changes/{cid}/comments"), Some(json!({ "body": "@bo look" }))).await;
     assert_eq!(w.as_person("bo", "GET", "/v1/code/inbox", None).await.1[0]["reason"], "mention");
@@ -6234,6 +6257,7 @@ async fn watching_a_repo_reaches_the_inbox() {
     assert_eq!(w.as_person("bo", "GET", "/v1/code/inbox", None).await.1[0]["reason"], "assigned");
     w.as_person("bo", "PUT", at, Some(json!({ "level": "all" }))).await;
     w.as_person("ana", "POST", &format!("/v1/code/changes/{cid}/comments"), Some(json!({ "body": "still there?" }))).await;
+    w.a.code.fan_out_watchers().unwrap();
     let rows = w.as_person("bo", "GET", "/v1/code/inbox", None).await.1;
     assert_eq!(rows[0]["reason"], "assigned", "{rows}");
     // Its assignee is in its conversation, watching or not.
@@ -6241,4 +6265,32 @@ async fn watching_a_repo_reaches_the_inbox() {
     w.as_person("bo", "POST", "/v1/code/inbox/done", Some(json!({ "ids": [rows[0]["id"].clone()] }))).await;
     w.as_person("ana", "POST", &format!("/v1/code/changes/{cid}/comments"), Some(json!({ "body": "a reply" }))).await;
     assert_eq!(w.as_person("bo", "GET", "/v1/code/inbox", None).await.1[0]["reason"], "reply");
+}
+
+/// A repo's watchers all hear of what happens there, however many (a page of them a write, after
+/// the write that caused it), but only those who read it now: one who lost access gets nothing.
+#[tokio::test]
+async fn every_watcher_hears_past_a_page_and_only_readers() {
+    let mut w = world().await;
+    let mut people = Vec::new();
+    for n in 1..=5 {
+        let name = format!("p{n}");
+        let id = w.a.code.create_user_owner(&name, &name).unwrap().unwrap();
+        w.reach.owner_user.lock().unwrap().insert(id.clone(), format!("usr_{name}"));
+        w.ids.insert(Box::leak(name.clone().into_boxed_str()), id);
+        w.set(&name, RepoPermission::Read);
+        let (s, v) = w.as_person(&name, "PUT", "/v1/code/repos/acme/web/watch", Some(json!({ "level": "all" }))).await;
+        assert_eq!(s, StatusCode::OK, "{v}");
+        people.push(name);
+    }
+    // p5 can't read acme/web any more.
+    w.reach.by_user.lock().unwrap().remove("usr_p5");
+    let (s, v) = w.as_person("ana", "POST", "/v1/code/repos/acme/web/work", Some(json!({ "title": "for everyone" }))).await;
+    assert_eq!(s, StatusCode::CREATED, "{v}");
+    assert_eq!(w.a.code.fan_out_watchers_paged(2).unwrap(), 4, "three pages, p5 left out");
+    for p in &people[..4] {
+        let rows = w.as_person(p, "GET", "/v1/code/inbox", None).await.1;
+        assert_eq!(rows[0]["subject"]["title"], "for everyone", "{p}: {rows}");
+    }
+    assert_eq!(w.a.code.fan_out_watchers().unwrap(), 0, "nothing left queued");
 }

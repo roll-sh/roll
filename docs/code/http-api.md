@@ -1069,6 +1069,10 @@ POST  /v1/code/repos/{owner}/{repo}/attachments?name= <the picture's bytes> → 
       repo: 20 pictures or 20 MiB a day there), `repo_attachments_full` past 2 GiB a repo of pictures something links,
       or past 256 MiB of pictures from people who don't write it, together. A picture nothing in the repo links (a
       comment, a review, a description, release notes, a milestone) a week after it went up is deleted. `url` is absolute (this API's public address)
+GET   /v1/code/repos/{owner}/{repo}/attachments?before= → {items: {id, name, content_type, size, by /* who uploaded it */,
+      linked, outside, created_at, url}[], linked_bytes, outside_bytes}    the repo's pictures, newest first (100 a page;
+      before: the last one's id), for its writers (403 otherwise) to find one to take down. A linked picture's link is
+      looked for again daily: one nothing links any more stops counting and is deleted a week later
 GET   /v1/code/repos/{owner}/{repo}/attachments/{id} → the picture    for whoever reads the repo (404 otherwise): its own
       type, `X-Content-Type-Options: nosniff`, `Content-Security-Policy: default-src 'none'; sandbox`, cached privately
       for a year (never rewritten; ETag is its SHA-256, 304 for `If-None-Match`). A renamed or moved repo's answer 301
@@ -1087,7 +1091,8 @@ GET|POST /v1/code/email/unsubscribe?t= → a small page    every mail's one-clic
       email off; no session needed. 400 for a link roll didn't sign
 GET|PUT|DELETE /v1/code/repos/{owner}/{repo}/watch → {level: "participating" | "all" | "ignore"}    a person watching a repo
       (GitHub's Watch). `all`: every pull request and issue a person opens there, every comment, and every landing or
-      close writes their row (`subscribed`; imports, which no person opened, tell nobody); `ignore`: only what's asked
+      close writes their row (`subscribed`; imports, which no person opened, tell nobody), every watcher who reads the
+      repo then, a couple of seconds after (queued in the write that caused it, then told a page at a time); `ignore`: only what's asked
       of them by name (a mention, an assignment, a review request) and what they subscribed to themselves; `participating` (no row, the default): what they take part in. PUT {level} (400 for another word), DELETE
       (back to participating): the person's own (403 `not_a_person` for any other token); anyone else reads
       `participating`. Readers of the repo (404 otherwise)
@@ -1776,7 +1781,10 @@ BotRequest  = {id /* brq_… */, session, turn: string | null, kind: "question" 
                thread_request: string | null /* the provider's own request on the bot's thread (req_…) this one is: answering it answers the thread */,
                sandbox: "create" | "start" | "stop" | "update" | "delete" | null /* sandbox approval below */,
                platform: {approval /* apr_… */, tool, product, action, resource, outside: boolean /* the turn holds outside
-                         text: the flow guard asked, or it read an outsider's words */} | null /* a call on roll's platform that asked its
+                         text: the flow guard asked, or it read an outsider's words */,
+                         creates: boolean /* the call makes something */, name: string | null /* what it makes: the body's
+                         name, at most 64 characters; never a field that holds a value */, project: string | null /* the
+                         project it goes in, by name */, environment: string | null} | null /* a call on roll's platform that asked its
                          person (bots.md §5.14): approve or decline decides the approval in roll-access as them */,
                manage: {action: "delete" | "access" | "can_lead", bot: string | null /* the bot it would change: its handle (the one it
                         was asked with, once that bot is gone) */, by: string | null /* the bot that asks */,
