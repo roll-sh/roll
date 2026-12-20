@@ -239,7 +239,17 @@ fn cluster_past_the_model() {
         let data: String = (1..=3000).map(|i| format!("{i}\t{}\t{}\n", (i * 7919) % 97, "y".repeat(if i % 50 == 0 { 4000 } else { i % 40 }))).collect();
         s.query_copy("COPY cl FROM STDIN", data.as_bytes()).unwrap();
         run(&mut s, "DELETE FROM cl WHERE id % 10 = 3");
-        run(&mut s, "CLUSTER cl USING cl_a");
+        run(&mut s, "BEGIN;\nSET LOCAL min_parallel_table_scan_size = 0;\nSET LOCAL max_parallel_maintenance_workers = 1;\nCREATE TEMP TABLE before_cl AS SELECT seq_scan, seq_tup_read FROM pg_stat_xact_user_tables WHERE relname = 'cl'");
+        let builds = pg_engine::exec::parscan::index_builds();
+        let spills = pg_engine::exec::parscan::index_build_spills();
+        pg_engine::exec::parscan::with_build_spill_bytes(4096, || run(&mut s, "CLUSTER cl USING cl_a"));
+        assert_eq!(pg_engine::exec::parscan::index_builds() - builds, 2);
+        assert!(pg_engine::exec::parscan::index_build_spills() > spills);
+        assert_eq!(
+            rows(&mut s, "SELECT t.seq_scan - b.seq_scan, t.seq_tup_read - b.seq_tup_read FROM pg_stat_xact_user_tables t, before_cl b WHERE relname = 'cl'"),
+            ["[Int8(2), Int8(5400)]"]
+        );
+        run(&mut s, "COMMIT");
         assert_eq!(rows(&mut s, "SELECT count(*) FROM (SELECT a, lag(a) OVER (ORDER BY ctid) AS p FROM cl) x WHERE p > a"), ["[Int8(0)]"], "heap in the index's order");
         assert_eq!(rows(&mut s, "SELECT count(*), sum(length(b)) FROM cl"), rows(&mut s, "SELECT 2700::int8, sum(length(b)) FROM cl WHERE id > 0"));
         // (Through each index: nothing is all-visible after CLUSTER, so as index scans.)

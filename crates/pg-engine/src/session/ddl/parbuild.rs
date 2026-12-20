@@ -764,6 +764,28 @@ impl Plan<'_> {
             Some(r) => r[i].clone(),
             None => read[self.at[n]].clone(),
         };
+        self.entry(g, dkey, value)?;
+        g.read = read;
+        match (stored, row) {
+            (None, _) => {}
+            (Some(Some(len)), _) => part.sizes.push(relsize::heap_tuple_of_len(len) as u32),
+            (Some(None), None) => unreachable!("a row sized from its values is decoded whole"),
+            (Some(None), Some(mut row)) => {
+                for &i in &self.virt {
+                    if i < row.len() {
+                        row[i] = Value::Null;
+                    }
+                }
+                part.sizes.push(relsize::heap_tuple(&self.types, &row, &text) as u32);
+            }
+        }
+        Ok(())
+    }
+
+    /// One entry from the decoded key and INCLUDE columns. A rewrite already has
+    /// the whole row. A scan may have decoded just the selected columns.
+    fn entry(&self, g: &mut Gathered, dkey: &[u8], value: impl Fn(usize, usize) -> Value) -> Result<()> {
+        let text = |v: &Value, ty: &DataType| crate::types::text::format_value(v, ty, &self.fmt);
         let mut vals = std::mem::take(&mut g.vals);
         vals.clear();
         vals.extend(self.cols.iter().enumerate().map(|(n, &i)| value(n, i)));
@@ -800,20 +822,6 @@ impl Plan<'_> {
             }
         }
         g.vals = vals;
-        g.read = read;
-        match (stored, row) {
-            (None, _) => {}
-            (Some(Some(len)), _) => part.sizes.push(relsize::heap_tuple_of_len(len) as u32),
-            (Some(None), None) => unreachable!("a row sized from its values is decoded whole"),
-            (Some(None), Some(mut row)) => {
-                for &i in &self.virt {
-                    if i < row.len() {
-                        row[i] = Value::Null;
-                    }
-                }
-                part.sizes.push(relsize::heap_tuple(&self.types, &row, &text) as u32);
-            }
-        }
         Ok(())
     }
 
@@ -868,7 +876,7 @@ impl Plan<'_> {
     /// (the leader's cancel checks), stopping early once `stop` is set (another failed).
     fn run(
         &self,
-        chunks: &Mutex<VecDeque<(usize, Rows)>>,
+        chunks: &Mutex<VecDeque<(usize, BuildChunk<'_>)>>,
         stop: &AtomicBool,
         check: &dyn Fn() -> Result<()>,
         progress: (&IndexProgress, &AtomicU64),
@@ -880,7 +888,17 @@ impl Plan<'_> {
             let Some((n, mut chunk)) = next else { break };
             let mut part = Part::default();
             let mut i = 0usize;
-            while let Some((dkey, bytes)) = chunk.next()? {
+            loop {
+                let input = match &mut chunk {
+                    BuildChunk::Scan(rows) => match rows.next()? {
+                        Some((k, v)) => BuildRow::Stored(k, v),
+                        None => break,
+                    },
+                    BuildChunk::Cluster(rows) => match rows.next() {
+                        Some((k, r)) => BuildRow::Cluster(k, r),
+                        None => break,
+                    },
+                };
                 if i.is_multiple_of(SPILL_CHECK) {
                     if stop.load(Ordering::Relaxed) {
                         return Ok(g);
@@ -897,7 +915,13 @@ impl Plan<'_> {
                     }
                 }
                 i += 1;
-                self.row(&mut g, &mut part, dkey, bytes)?;
+                match input {
+                    BuildRow::Stored(k, bytes) => self.row(&mut g, &mut part, k, bytes)?,
+                    BuildRow::Cluster(k, row) => {
+                        part.rows += 1;
+                        self.entry(&mut g, k, |_, i| row[i].clone())?;
+                    }
+                }
             }
             g.parts.push((n, part));
         }
@@ -906,6 +930,22 @@ impl Plan<'_> {
         super::vacuum::sort_measure_keys(&mut g.keys);
         Ok(g)
     }
+}
+
+/// CLUSTER's current versions under their new keys, and their packed heap pages.
+pub(super) struct ClusterRows {
+    pub rows: Vec<(Vec<u8>, crate::exec::Row)>,
+    pub live: i32,
+}
+
+enum BuildChunk<'a> {
+    Scan(Box<Rows>),
+    Cluster(std::slice::Iter<'a, (Vec<u8>, crate::exec::Row)>),
+}
+
+enum BuildRow<'a> {
+    Stored(&'a [u8], &'a [u8]),
+    Cluster(&'a [u8], &'a [Value]),
 }
 
 /// A chunk's rows (data key, stored row) a batch at a time, by reference: no key or value
@@ -1061,6 +1101,7 @@ impl Ddl<'_, '_> {
         workers: usize,
         progress: &IndexProgress,
         model: bool,
+        given: Option<&ClusterRows>,
     ) -> Result<Option<ParBuilt>> {
         let cols: Option<Vec<usize>> = bix.keys.iter().map(|k| if let Expr::Col(i, _) = k { Some(*i) } else { None }).collect();
         let (Some(cols), None) = (cols, &bix.predicate) else {
@@ -1076,8 +1117,15 @@ impl Ddl<'_, '_> {
         let release = Release(crate::exec::parscan::reserve_workers(workers, pool));
         crate::exec::parscan::count_index_build();
         let got = release.0;
-        let Some(chunks) = self.build_chunks(t, got)? else {
-            return Ok(None);
+        let chunks = match given {
+            Some(g) => {
+                let size = g.rows.len().div_ceil((got + 1) * 8);
+                g.rows.chunks(size).enumerate().map(|(i, rows)| (i, BuildChunk::Cluster(rows.iter()))).collect()
+            }
+            None => {
+                let Some(chunks) = self.build_chunks(t, got)? else { return Ok(None) };
+                chunks.into_iter().map(|(i, rows)| (i, BuildChunk::Scan(Box::new(rows)))).collect()
+            }
         };
         let virt: Vec<usize> = t.columns.iter().enumerate().filter(|(_, c)| c.virtual_gen).map(|(i, _)| i).collect();
         let mut read: Vec<u32> = cols.iter().chain(&ix.include).map(|&i| i as u32).collect();
@@ -1096,7 +1144,10 @@ impl Ddl<'_, '_> {
         let virt_mask: Vec<bool> = (0..t.columns.len()).map(|i| virt.contains(&i)).collect();
         let layout = crate::txn::unchanged::layout_of(&types, &virt_mask);
         let snap = self.ctx.txn.borrow().snapshot_ts();
-        let kept = (!model).then(|| self.kept_live(t, layout, snap)).flatten();
+        let kept = match given {
+            Some(g) => Some((g.live, g.rows.len())),
+            None => (!model).then(|| self.kept_live(t, layout, snap)).flatten(),
+        };
         let mwm_kb = self.ctx.sess.settings.borrow().get_str("maintenance_work_mem").and_then(|v| v.trim().parse::<usize>().ok()).unwrap_or(65536);
         let spill = (!model).then(|| {
             let dir = self.ctx.sess.db.store.spill_dir().join(format!("build-{}", RUN_SEQ.fetch_add(1, Ordering::Relaxed)));

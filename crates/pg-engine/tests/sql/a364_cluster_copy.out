@@ -1,0 +1,48 @@
+> CREATE TABLE cl_copy (id int NOT NULL, k int)
+-- CREATE TABLE
+
+> INSERT INTO cl_copy SELECT i, i FROM generate_series(1, 3000) i
+-- INSERT 0 3000
+
+> CREATE UNIQUE INDEX cl_copy_id ON cl_copy (id)
+-- CREATE INDEX
+
+> CREATE INDEX cl_copy_k ON cl_copy (k)
+-- CREATE INDEX
+
+> BEGIN
+-- BEGIN
+
+> SET LOCAL max_parallel_maintenance_workers = 0
+-- SET
+
+> INSERT INTO cl_copy VALUES (3001, 0)
+-- INSERT 0 1
+
+> CREATE TEMP TABLE saved_versions AS SELECT id, xmin AS old_xmin FROM cl_copy
+-- SELECT 3001
+
+> CREATE TEMP TABLE saved_counts AS SELECT seq_scan, seq_tup_read, n_tup_ins FROM pg_stat_xact_user_tables WHERE relname = 'cl_copy'
+-- SELECT 1
+
+> CLUSTER cl_copy USING cl_copy_k
+-- CLUSTER
+
+> SELECT t.seq_scan - s.seq_scan AS scans, t.seq_tup_read - s.seq_tup_read AS tuples,
+>        t.n_tup_ins - s.n_tup_ins AS inserts
+> FROM pg_stat_xact_user_tables t, saved_counts s WHERE relname = 'cl_copy'
+scans:int8 | tuples:int8 | inserts:int8
+2 | 6002 | 0
+-- SELECT 1
+
+> SELECT c.id, c.xmin = s.old_xmin AS kept FROM cl_copy c JOIN saved_versions s USING (id) WHERE c.id IN (1, 2, 3000, 3001) ORDER BY c.ctid
+id:int4 | kept:bool
+3001 | t
+1 | t
+2 | t
+3000 | t
+-- SELECT 4
+
+> ROLLBACK
+-- ROLLBACK
+
