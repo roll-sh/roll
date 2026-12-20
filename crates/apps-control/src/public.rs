@@ -2183,10 +2183,11 @@ pub const OAUTH_START: &str = "/_roll/oauth/start";
 /// [`OAUTH_START`]'s answer, for a visitor the environment's gate let in: a 302 to the authorize
 /// URL roll previews wrapped, or a plain 400 saying why, never a `Location`. Kept out of caches
 /// and of the next page's `Referer` (the app's `state` is in the URL).
-/// `reads`: a GET or HEAD; `query`: the request's.
-async fn oauth_start(apps: &Arc<Apps>, service: &str, env: &str, deployment: Option<&str>, reads: bool, query: Option<&str>) -> Response {
+/// `reads`: a GET or HEAD; `own_page`: [`from_own_page`]; `query`: the request's.
+async fn oauth_start(apps: &Arc<Apps>, service: &str, env: &str, deployment: Option<&str>, reads: bool, own_page: bool, query: Option<&str>) -> Response {
     let answer = match (reads, deployment, apps.feedback_notes()) {
         (false, ..) => Err("Send the browser here with a GET.".to_string()),
+        _ if !own_page => Err("Start the sign-in from the preview's own page.".to_string()),
         // The provider's answer comes back to the environment's own host, not this deployment's.
         (true, Some(_), _) => Err("Start the sign-in on the preview's own address, not a deployment's.".to_string()),
         (true, None, None) => Err("roll previews doesn't start sign-ins here.".to_string()),
@@ -2203,6 +2204,19 @@ async fn oauth_start(apps: &Arc<Apps>, service: &str, env: &str, deployment: Opt
     r.headers_mut().insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
     r.headers_mut().insert(header::REFERRER_POLICY, HeaderValue::from_static("no-referrer"));
     r
+}
+
+/// Whether a request to [`OAUTH_START`] came from the preview's own page, or a URL its visitor
+/// typed: `Sec-Fetch-Site` `same-origin` or `none`, or, from a browser that sends none, a
+/// `Referer` on the request's own host. Anything else is another site sending a visitor through
+/// roll to a provider. The same rule as roll previews' own proxy (`oauth::from_own_page`).
+fn from_own_page(headers: &axum::http::HeaderMap) -> bool {
+    let said = |name: &str| headers.get(name).and_then(|v| v.to_str().ok());
+    if let Some(site) = said("sec-fetch-site") {
+        return site.eq_ignore_ascii_case("same-origin") || site.eq_ignore_ascii_case("none");
+    }
+    let referred = said("referer").and_then(|r| r.split_once("://")).and_then(|(_, rest)| rest.split(['/', '?', '#']).next());
+    matches!((referred, said("host")), (Some(r), Some(h)) if !h.is_empty() && r.eq_ignore_ascii_case(h))
 }
 
 /// Headers the live deployment's roll.toml never puts on an answer roll gives itself: they'd send
@@ -2376,8 +2390,8 @@ async fn proxy_inner(apps: Arc<Apps>, service: &str, env: &str, deployment: Opti
     // app's, and only past the gate above (its sign-in, link, share or password), so a stranger
     // can't have an authorize URL wrapped for a private preview.
     if env.starts_with("pv-") && req.uri().path() == OAUTH_START {
-        let (reads, query) = (matches!(*req.method(), axum::http::Method::GET | axum::http::Method::HEAD), req.uri().query().map(str::to_string));
-        return by("oauth_start", oauth_start(&apps, service, env, deployment, reads, query.as_deref()).await);
+        let (reads, own_page, query) = (matches!(*req.method(), axum::http::Method::GET | axum::http::Method::HEAD), from_own_page(req.headers()), req.uri().query().map(str::to_string));
+        return by("oauth_start", oauth_start(&apps, service, env, deployment, reads, own_page, query.as_deref()).await);
     }
     // Its own redirects (Vercel's project redirects, any kind of service), before anything wakes:
     // a GET or HEAD, or any method for a 307 or 308 (which keep it).
