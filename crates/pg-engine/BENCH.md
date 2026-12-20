@@ -35019,6 +35019,24 @@ the later arms; the counts are the server cgroup's user instructions, and the n1
 | Lane B | 7.11 foreign cores, over 1.0 limit. Diagnostic instruction counts only. Second base high for unknown reason. First base agrees with profiled 32.988 G. |
 | PostgreSQL 18.6 | 8.9 G earlier reference, 9.031 G here at 2.07 foreign cores |
 
+## CLUSTER batch scan, radix sort and single heap layout (cand/a364-2, 2026-12-20)
+
+| Plain dist, format 4, `CLUSTER m USING m_a` | Base 1 | New 1 | New 2 | Base 2 |
+|---|---:|---:|---:|---:|
+| Server cgroup G user instructions, pair 1 | 11.3892 | 8.2436 | 8.2437 | 11.3900 |
+| Server cgroup G user instructions, pair 2 | 11.3900 | 8.2438 | 8.2389 | 11.3900 |
+| Peak anon + shmem MiB, pair 1 | 418.8 | 363.9 | 365.3 | 404.4 |
+| Peak anon + shmem MiB, pair 2 | 407.4 | 365.4 | 366.5 | 369.0 |
+| VmHWM MiB, pair 1 | 445.7 | 393.9 | 401.4 | 434.9 |
+| VmHWM MiB, pair 2 | 434.8 | 402.1 | 401.5 | 433.5 |
+
+| Conditions | Reading |
+|---|---|
+| Builds | `tools/dist.sh`, previous measured base `0d2083266b`, new `12f9ad37ab` with the same delta as `e08ef201fb` |
+| Method | Same maint3 input and window as cand/a364, fresh base copy per arm, 900k live rows, two indexes, 200 ms memory sampling |
+| Lane B foreign cores | 3.74 / 3.67, instruction comparison only |
+| Mean G user instructions | 11.390 to 8.243 (−27.63%), 7.39% below the earlier 8.9 G PostgreSQL 18.6 reference |
+
 ## Static result types: the TPC-H 22 (2026-12-20, agent 352)
 
 b50 = origin `b87a427ab4`, n50 = `7a466b5102` (cand/a352-50 on it). TPC-H SF1 on lane C (362's `tpch.sh`, copied to
