@@ -335,10 +335,38 @@ impl Host {
         }
         self.save_private(&rt)?;
         self.put_thread(&mut rt)?;
-        if lowered {
+        if let Some(mode) = runtime_mode.filter(|_| lowered) {
             self.lower_running(&mut rt).await?;
+            drop(rt);
+            self.lower_descendants(thread, mode).await?;
         }
         Ok(Reply::Ok)
+    }
+
+    /// The agents `parent` delegated to, and theirs, take a runtime mode no wider than its new
+    /// `mode` in the same step, running ones before their next tool call: what a lowered thread
+    /// read reaches them through its tasks (roll lowers a bot's turn that read outside text).
+    async fn lower_descendants(&self, parent: &ThreadId, mode: RuntimeMode) -> Res<()> {
+        let mut todo = vec![parent.clone()];
+        // Each thread once, whatever the records say.
+        let mut seen = std::collections::HashSet::from([parent.clone()]);
+        while let Some(p) = todo.pop() {
+            for child in self.children_of(&p)? {
+                if !seen.insert(child.id.clone()) {
+                    continue;
+                }
+                todo.push(child.id.clone());
+                if super::tasks::runtime_rank(child.runtime_mode) <= super::tasks::runtime_rank(mode) {
+                    continue;
+                }
+                let mut rt = self.lock(&child.id).await?;
+                rt.thread.runtime_mode = mode;
+                self.save_private(&rt)?;
+                self.put_thread(&mut rt)?;
+                self.lower_running(&mut rt).await?;
+            }
+        }
+        Ok(())
     }
 
     pub(crate) async fn thread_fork(&self, source: &ThreadId, at: Option<RunId>, worktree: bool) -> Res<Reply> {

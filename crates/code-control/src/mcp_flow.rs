@@ -1005,6 +1005,17 @@ impl<'a> Guard<'a> {
     /// Set the marks the call's answer sets (docs/mcp.md, "Flow guard": roll-mcp's `mark_flow`
     /// for a fronted set's tool). Refusals mark nothing; neither does the operator's token.
     /// `reads`: the requests the call sent. Whether it wrote.
+    /// Whether `result` brings outside text (what [`Guard::mark`] marks `untrusted`, however recently
+    /// the mark was written): a bot turn's answer waits for its threads to ask first.
+    pub(crate) fn brings_outside(&self, result: &Value, lockdown: bool) -> bool {
+        result["isError"] != true && (TRANSCRIPTS.contains(&self.tool) || (!lockdown && outside_record(&result["structuredContent"])))
+    }
+
+    /// The bot turn this call's token belongs to, if it's a turn's.
+    pub(crate) fn turn(&self) -> crate::Result<Option<String>> {
+        Ok(self.code.db.sql().query_row("SELECT turn_id FROM owner_tokens WHERE hash = ? AND turn_id IS NOT NULL", [self.token.as_str()], |r| r.get(0)).optional()?)
+    }
+
     pub(crate) fn mark(&self, bearer: &str, args: &Value, reads: &Reads, result: &Value, lockdown: bool) -> crate::Result<bool> {
         if result["isError"] == true {
             return Ok(false);

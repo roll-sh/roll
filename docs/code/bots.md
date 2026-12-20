@@ -2353,23 +2353,35 @@ stops to ask before a command:
 - **Reading outside text lowers the turn, its first thread too** (MCP gap review 18, item 1: an
   issue's words ran a command with no ask in the thread that read them). Once a trusted turn's
   token reads outside text through roll (the flow guard's live `untrusted` mark, docs/mcp.md;
-  roll's platform's mark and marks a message hands a running turn count the same), the turn is
-  lowered for good (`bot_turns.lowered_at`, in the mark's write) and `bots::lower` sends
-  `thread.configure {runtime_mode: auto_edit}`, as roll and never as the agent, to every thread
-  of the turn still in `full_access`: its `bot.start` thread, the threads its token made or raised
-  (`bot_turn_threads`) and the agents they delegated to. The daemon applies it before the
-  running turn's next tool call: in place where the provider takes a mode mid-turn (Claude
-  Code's `set_permission_mode`; an ACP agent, whose permissions the daemon answers), else it
-  interrupts the turn and the same run goes on in a new turn under `auto_edit` (Codex and
-  OpenCode take their policy per turn; Muse and Pi in a new session). Every thread it makes
-  after that runs in `auto_edit`. The turn's chat shows a receipt: "read outside text: commands
-  ask from now on".
-- **Durable, not best effort.** The record is the lowering; a send is only its delivery. A
-  machine that's away, or a send that fails, leaves the thread in `full_access` only until roll
-  next sees it: a thread of a lowered turn that the mirror still shows in `full_access` is sent
-  `auto_edit` again when its record comes in, when its machine links up (a reconnect sends only
-  what changed), and before any other command for it. The daemon keeps running while its link is
-  down, so a thread can go on in `full_access` until the link is back: a stated limit.
+  roll's platform's mark and marks a message hands a running turn count the same), the mark's
+  write lowers the turn for good (`bot_turns.lowered_at`) and marks it as holding outside text
+  (`bot_turns.untrusted`: it stays untrusted after the mark's hour, and its chat's later turns
+  that go on from it inherit that). `bots::lower` then sends `thread.configure {runtime_mode:
+  auto_edit}`, as roll and never as the agent, to every thread of the turn still in
+  `full_access`: its `bot.start` thread, the threads its token made or raised
+  (`bot_turn_threads`) and the agents they delegated to (the daemon also lowers a thread's agents
+  with it, in the same step). The daemon applies it before the running turn's next tool call: in
+  place where the provider takes a mode mid-turn (Claude Code's `set_permission_mode`; an ACP
+  agent only once a recorded transcript shows it does, none yet), else it interrupts the turn and
+  the same run goes on in a new turn under `auto_edit` (Codex and OpenCode take their policy per
+  turn, ACP agents may run a command in their own mode; Muse and Pi go on in a new session).
+  Every thread it makes after that runs in `auto_edit`, and a thread once lowered never runs in
+  `full_access` again, whichever turn goes on with it or raises it (its transcript holds the
+  text). The turn's chat shows a receipt: "read outside text: commands ask from now on".
+- **The words wait for the lowering.** The tool call whose answer brings the outside text answers
+  only once every machine of the turn answered Ok (a few seconds at most, `lower::WAIT`). Not in
+  time, no link, a failed mark write or anything unknown: the answer is withheld, "held: commands
+  on your sandbox couldn't be made to ask first; try again" (an error result, so the agent tries
+  again).
+- **Durable, not best effort.** The record is the lowering; a send is only its delivery. The
+  outbox (`bot_lower_out`) keeps one row per machine until its daemon answered Ok, and only the
+  node holding the owner's agents (`agents:<owner>`, where the machine's link is) sends: any
+  other node kicks it, and it drains the outbox when kicked, when it takes the lease and when a
+  machine links up. A thread of a lowered turn that the mirror still shows in `full_access` is
+  sent `auto_edit` again when its record comes in, when its machine links up (a reconnect sends
+  only what changed), and before any other command for it. The daemon keeps running while its
+  link is down, so a thread can go on in `full_access` until the link is back: a stated limit
+  (the words that would lower it are held back meanwhile).
 - **Only a daemon that lowers a running thread** gets `full_access` (hello's
   `thread.lowers_running`, with `bot.runtime_mode`; "An older home"). On an older one the turn
   starts in `auto_edit`, and its own sandbox moves to the current image first.
@@ -2379,8 +2391,9 @@ stops to ask before a command:
 - roll decides it from its own records, never from what a daemon says
   (`agents::policy::full_access`: `bots::trusted_turn`, `mcp_flow::untrusted_now` and
   `bots::own_sandbox`, the one place the relay's commands route and the turn's `bot.start` both
-  ask): the caller is a bot's turn token; the turn is trusted, never lowered, and its token
-  unmarked; the machine's daemon named `thread.lowers_running`; the bot's
+  ask): the caller is a bot's turn token; the turn is trusted (never lowered) and its token
+  unmarked; the machine's daemon named `thread.lowers_running`; the thread named isn't one a
+  lowered turn ran (`lower::named_thread_lowered`); the bot's
   `home` is
   a sandbox its turns made (`{"kind":"sandbox","machine":…,"sandbox":…}`, written only by the
   turn's home step: no route sets those ids); that sandbox is the bot's owner's, live, and is the

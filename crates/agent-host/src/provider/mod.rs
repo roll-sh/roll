@@ -312,9 +312,10 @@ pub trait Session: Send + Sync {
     async fn set_modes(&self, runtime: RuntimeMode, interaction: InteractionMode) -> anyhow::Result<()>;
 
     /// Whether [`Session::set_modes`] also holds the turn that's running, before its next tool
-    /// call: Claude Code's `set_permission_mode`, or an ACP agent's permissions and terminals that
-    /// the daemon answers by the mode. Otherwise (Codex and OpenCode take their policy with each
-    /// turn) a lowered mode restarts the turn ([`crate::orchestrator`]'s lowering).
+    /// call: Claude Code's `set_permission_mode`, and an ACP agent known to apply its mode mid-turn
+    /// (none yet). Otherwise (Codex and OpenCode take their policy with each turn; other ACP
+    /// agents may run a command in their own mode) a lowered mode restarts the turn
+    /// ([`crate::orchestrator`]'s lowering).
     fn modes_reach_running_turn(&self) -> bool {
         false
     }

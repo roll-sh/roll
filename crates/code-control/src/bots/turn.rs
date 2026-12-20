@@ -1425,7 +1425,10 @@ async fn prepare(code: &Arc<Code>, ctx: &mut StepContext) -> Step<StepOutcome> {
     // before a command (docs/code/bots.md, "Its own sandbox"); anything else, auto_edit. After the
     // turn's `untrusted` is written above.
     // A home that can't take it (`no_full`) never gets it.
-    let full_access = !no_full && crate::agents::policy::full_access(code, &caller, Some(&token), &m).map_err(retry)?;
+    // A conversation that went on after outside text was lowered for good ("Its own sandbox").
+    let full_access = !no_full
+        && !continuing.as_deref().is_some_and(|th| super::lower::named_thread_lowered(code, &m.id, th))
+        && crate::agents::policy::full_access(code, &caller, Some(&token), &m).map_err(retry)?;
     let cmd = Command::BotStart {
         project,
         provider: ProviderId(bot.provider.clone()),

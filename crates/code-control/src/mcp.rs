@@ -2200,10 +2200,31 @@ async fn answer(m: &Mcp, headers: &HeaderMap, name: &str, args: &Value, conn: &c
     let mut result = guarded(&m.api, headers, Some(&marked), Some(&held), &reads, name, args).await;
     let lockdown = conn.lockdown;
     if let (Some(g), Some(b)) = (&guard, &bearer) {
-        match g.mark(b, args, &reads, &result, lockdown) {
-            Ok(true) => m.maybe_prune(crate::db::now()),
-            Ok(false) => {}
-            Err(e) => tracing::warn!(tool = %name, error = %e, "the flow guard's marks weren't written"),
+        let outside = g.brings_outside(&result, lockdown);
+        let unmarked = match g.mark(b, args, &reads, &result, lockdown) {
+            Ok(true) => {
+                m.maybe_prune(crate::db::now());
+                false
+            }
+            Ok(false) => false,
+            Err(e) => {
+                tracing::warn!(tool = %name, error = %e, "the flow guard's marks weren't written");
+                true
+            }
+        };
+        // Outside text reaches a bot's turn only once its threads in full_access ask before a
+        // command (docs/code/bots.md, "Its own sandbox"): the lowering the mark started is waited
+        // for, a few seconds at most. Not marked, not lowered in time, or unknown: withheld.
+        let held = outside
+            && (unmarked
+                || match g.turn() {
+                    Ok(Some(turn)) => !crate::bots::lower::settled(&m.code, &turn).await,
+                    Ok(None) => false,
+                    Err(_) => true,
+                });
+        if held {
+            let text = crate::bots::lower::HELD;
+            result = json!({ "content": [{ "type": "text", "text": text }], "structuredContent": { "held": true, "error": text }, "isError": true });
         }
     }
     // In lockdown, an outside record's text never reaches the model (roll_auth::lockdown, as

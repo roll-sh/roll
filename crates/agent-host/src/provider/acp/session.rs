@@ -98,6 +98,14 @@ pub fn initialize_params(expected: Flavor) -> Value {
 #[error("{0}")]
 pub struct SignInRequired(pub String);
 
+/// ACP agents whose running turn takes a lower mode before its next tool call
+/// (`Session::modes_reach_running_turn`). An entry goes here only with a recorded transcript of
+/// that agent (`tests/fixtures/acp/`) where, after a mid-turn `session/set_mode` (or mode option)
+/// away from its run-everything mode, its next command in the same turn asks the client
+/// (`session/request_permission`) or uses the client's terminal, replayed by a test in
+/// `tests/acp.rs`. None is recorded yet, so every ACP agent's turn is interrupted.
+const MODES_REACH_RUNNING_TURN: &[Flavor] = &[];
+
 /// An error starting the session, as a [`SignInRequired`] when it is one.
 fn setup_error(e: RpcError, flavor: Flavor) -> anyhow::Error {
     let antigravity = flavor == Flavor::Antigravity;
@@ -536,10 +544,13 @@ impl Session for AcpSession {
         self.inner.apply_settings(false).await
     }
 
-    /// The daemon answers the agent's permission requests, terminals and writes by the mode it
-    /// holds now (`policy::disposition`, `policy::access`), and the agent's own mode follows.
+    /// Only for an agent known to apply `session/set_mode` (or its mode option) to the turn that's
+    /// running ([`MODES_REACH_RUNNING_TURN`]). The daemon answers permission requests, terminals and
+    /// writes by the mode it holds now, but an agent in its own run-everything mode (Kiro's
+    /// autopilot, fx's `auto`) may run a command without asking the client until its next turn:
+    /// any other agent's turn is interrupted and goes on under the lower mode.
     fn modes_reach_running_turn(&self) -> bool {
-        true
+        MODES_REACH_RUNNING_TURN.contains(&self.inner.init.flavor)
     }
 
     async fn rollback(&self, _turns: u32) -> anyhow::Result<()> {

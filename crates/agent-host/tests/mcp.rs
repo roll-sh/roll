@@ -960,3 +960,36 @@ async fn a_bots_turn_starts_agents_that_end_with_it() {
     let lead = claude.sessions().into_iter().last().unwrap();
     assert_eq!(lead.config.mcp.iter().map(|s| s.name.as_str()).collect::<Vec<_>>(), ["roll"]);
 }
+
+/// Lowering a thread's runtime mode lowers the agents it delegated to in the same step, a running
+/// one before its next tool call (roll lowers a bot's turn that read outside text; docs/code/bots.md,
+/// "Its own sandbox"): what the parent read reaches them through their tasks.
+#[tokio::test]
+async fn lowering_a_thread_lowers_the_agents_it_delegated_to() {
+    let codex = manual("codex");
+    let w = world(vec![codex.clone()], "").await;
+    let parent = lead(&w, "codex", RuntimeMode::FullAccess).await;
+    let mcp = Mcp::of(&codex.session(0).await).await;
+    let (_, child) = mcp.delegate(json!({ "task": "research the parser", "title": "Research" })).await;
+    let running = codex.session(1).await;
+    assert_eq!(running.config.runtime_mode, RuntimeMode::FullAccess, "it inherits its parent's mode");
+    w.wait_thread(&child, |t| t.status == ThreadStatus::Running).await;
+    let lower = Command::ThreadConfigure {
+        thread: parent.clone(),
+        title: None,
+        provider: None,
+        model: None,
+        effort: None,
+        options: Default::default(),
+        runtime_mode: Some(RuntimeMode::AutoEdit),
+        interaction_mode: None,
+    };
+    assert_eq!(w.run(lower).await, Reply::Ok);
+    let t = w.wait_thread(&child, |_| true).await;
+    assert_eq!(t.runtime_mode, RuntimeMode::AutoEdit, "lowered in the same step");
+    // Its running turn stops and goes on, in a session under the lower mode (its parent's does too).
+    codex.session(3).await;
+    assert!(running.calls().contains(&Call::Interrupt));
+    let next = codex.sessions().into_iter().find(|s| s.config.resume.as_deref() == Some(running.native())).expect("the child's resumed session");
+    assert_eq!(next.config.runtime_mode, RuntimeMode::AutoEdit);
+}

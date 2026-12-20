@@ -155,6 +155,7 @@ async fn follow_ownership(code: Weak<Code>, mut rx: mpsc::UnboundedReceiver<Owne
             Ownership::Acquired { key, .. } if key.starts_with(AGENTS_KEY) => {
                 code.kick_sandboxes(&key[AGENTS_KEY.len()..]);
                 code.wake_automations(&key[AGENTS_KEY.len()..]);
+                crate::bots::lower::flush(&code);
             }
             Ownership::Acquired { key, epoch } if is_repo_key(&key) => {
                 tracing::debug!(repo = %key, epoch, "took a repo");
@@ -330,6 +331,8 @@ impl Code {
             self.kick_sandboxes(owner);
             self.wake_automations(owner);
             self.expire_machines(owner).await;
+            // Bots' lowerings for its machines, which only this node's links can deliver.
+            crate::bots::lower::flush(self);
             return;
         }
         let r = match self.db.repo_by_id(repo_id) {

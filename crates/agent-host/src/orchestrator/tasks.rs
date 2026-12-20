@@ -420,7 +420,7 @@ impl Host {
     }
 
     /// The threads `parent` delegated to, oldest first.
-    fn children_of(&self, parent: &ThreadId) -> anyhow::Result<Vec<Thread>> {
+    pub(super) fn children_of(&self, parent: &ThreadId) -> anyhow::Result<Vec<Thread>> {
         let mut children: Vec<Thread> = self
             .store
             .list(EntityKind::Thread)?

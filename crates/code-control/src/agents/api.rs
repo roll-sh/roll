@@ -724,7 +724,11 @@ async fn command(
     let m = live_machine(&code, &o, &machine)?;
     // A bot's trusted turn on its own sandbox runs its threads in full_access (docs/code/bots.md,
     // "Its own sandbox"); every other agent caller is held to auto_edit.
-    let full_access = caller.agent().is_some() && super::policy::full_access(&code, &caller, crate::mcp::bearer(&headers).as_deref(), &m)?;
+    // A thread a lowered turn ran (and its forks: the same transcript) never gets it back.
+    let named = b["command"]["thread"].as_str().map(str::to_string);
+    let full_access = caller.agent().is_some()
+        && !named.as_deref().is_some_and(|t| crate::bots::lower::named_thread_lowered(&code, &m.id, t))
+        && super::policy::full_access(&code, &caller, crate::mcp::bearer(&headers).as_deref(), &m)?;
     // The wire's default for a person is full_access. Give agent callers the most they may have
     // by default, while keeping explicit requests subject to the same policy below.
     let mut b = b;

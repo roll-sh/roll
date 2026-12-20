@@ -1539,3 +1539,51 @@ async fn an_owners_agents_follow_their_lease() {
     let (_, list) = net.req(q, "GET", "/v1/code/agents/acme/machines", None).await;
     assert_eq!(list[0]["online"], true, "{list}");
 }
+
+/// A bot's turn that read outside text lowers its threads (docs/code/bots.md, "Its own sandbox")
+/// from whichever node the read was on: the node holding the machine's link sends
+/// `thread.configure {runtime_mode: auto_edit}`, and the lowering waits in the outbox until the
+/// daemon answered Ok.
+#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+async fn a_bots_lowering_reaches_its_daemon_from_any_node() {
+    use futures::SinkExt;
+    use tokio_tungstenite::tungstenite::Message;
+    let net = net("lowering", 3).await;
+    net.ok(0, "POST", "/v1/code/owners", Some(json!({ "name": "acme", "kind": "org" }))).await;
+    let m = net.ok(1, "POST", "/v1/code/agents/acme/machines", Some(json!({ "name": "box" }))).await;
+    let (mid, minted) = (m["machine"]["id"].as_str().unwrap().to_string(), m["token"].as_str().unwrap().to_string());
+    let owner = net.nodes[0].code.owner_or_404("acme").unwrap().id;
+    let key = format!("agents:{owner}");
+    let o = net.owner(&key).expect("adding the machine took the lease");
+    let q = (o + 1) % 3;
+    let (mut ws, _) = agent_link(&net.nodes[q].url, &minted).await.expect("linked");
+    until("the link is on the holder", Duration::from_secs(10), || net.nodes[o].code.agents.online(&mid)).await;
+    let thread = json!({
+        "kind": "thread", "id": "thr_1", "project": "prj_1", "title": "rev", "provider": "claude", "model": null,
+        "runtime_mode": "full_access", "interaction_mode": "default", "cwd": "/x", "status": "running",
+        "active_run": null, "run_count": 1, "pending_requests": 0, "created_at": 1, "updated_at": 1
+    });
+    ws.send(Message::text(json!({ "type": "entities", "items": [{ "seq": 1, "entity": thread }] }).to_string())).await.unwrap();
+    assert_eq!(agent_recv(&mut ws).await, Ok(agent_proto::RelayFrame::Ack { seq: 1 }));
+
+    // The turn's lowering, written on a node without the link (as its MCP call there writes it).
+    let db = net.nodes[q].code.db.sql();
+    db.execute("INSERT INTO bot_turn_threads (turn_id, machine_id, thread_id, full_access, at) VALUES ('btn_1', ?, 'thr_1', 1, 1)", [mid.as_str()]).unwrap();
+    db.execute("INSERT INTO bot_lower_out (turn_id, machine_id, owner_id, at) VALUES ('btn_1', ?, ?, 1)", [mid.as_str(), owner.as_str()]).unwrap();
+    net.nodes[q].code.flush_lowerings();
+    let waiting = || db.query_row("SELECT COUNT(*) FROM bot_lower_out", (), |r| r.get::<_, i64>(0)).unwrap();
+    match agent_recv(&mut ws).await {
+        Ok(agent_proto::RelayFrame::Command { id, command, by, .. }) => {
+            assert!(
+                matches!(*command, agent_proto::Command::ThreadConfigure { ref thread, runtime_mode: Some(agent_proto::RuntimeMode::AutoEdit), .. } if thread.as_str() == "thr_1"),
+                "{command:?}"
+            );
+            assert_eq!(by, "roll");
+            assert_eq!(waiting(), 1, "kept until the daemon answers");
+            let reply = agent_proto::DaemonFrame::Reply { id, result: agent_proto::Reply::Ok };
+            ws.send(Message::text(serde_json::to_string(&reply).unwrap())).await.unwrap();
+        }
+        other => panic!("{other:?}"),
+    }
+    until("the lowering is done", Duration::from_secs(10), || waiting() == 0).await;
+}
