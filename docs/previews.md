@@ -1232,7 +1232,9 @@ behind the `Apps` trait:
      services find each other, and `ROLL_PREVIEW_KEY`, which a service sends in
      `x-roll-preview-key` to get through a private preview's gate to another (Safety, "Its own
      services"); `PORT`, `ROLL_REPO`, `ROLL_CHANGE` and `ROLL_CHANGESET`;
-     `ROLL_DEPLOYMENT`, the push, which a request names to reach it again (skew protection).
+     `ROLL_DEPLOYMENT`, the push, which a request names to reach it again (skew protection);
+     and `ROLL_GIT_COMMIT`, `ROLL_GIT_BRANCH`, `ROLL_PULL_REQUEST` and `ROLL_CHANGE_NUMBER`,
+     what its code is of ("Branch, pull request and commit").
 - **Shared images and caches.** Images are pulled once per node, with none of the node's
   registry logins: a service's (or a check's) `image` runs once this daemon pulled it with no
   login, so a copy that's only on the node (an image a login of the node's once pulled, another
@@ -1664,7 +1666,8 @@ port = 8080
 - **What the build is given**, later entries winning:
   1. its `roll.toml` `env`;
   2. the project's preview `env` overrides whose value isn't a reference;
-  3. `PORT`, `ROLL_REPO`, `ROLL_CHANGESET` and `ROLL_DEPLOYMENT`.
+  3. `PORT`, `ROLL_REPO`, `ROLL_CHANGESET`, `ROLL_DEPLOYMENT` and `ROLL_GIT_COMMIT` (the build is
+     keyed by its revision, so its commit is the same for every preview that shares it).
 
   And what the runtime adds alike to every job: the package cache's variables, and the egress
   proxy's (`HTTPS_PROXY`, `NO_PROXY`, …) where the project's previews reach listed hosts only.
@@ -1678,7 +1681,9 @@ port = 8080
   - the branched resources' URLs and credentials (`DATABASE_URL`, `REDIS_URL`, the table under
     "Services");
   - `ROLL_PREVIEW`, `ROLL_PREVIEW_URL`, every `ROLL_PREVIEW_URL_<SERVICE>`, `ROLL_PREVIEW_KEY` and
-    `ROLL_CHANGE`. Neither `roll.toml` nor the project's `env` can set a `ROLL_*` name, so a
+    `ROLL_CHANGE`;
+  - `ROLL_GIT_BRANCH`, `ROLL_PULL_REQUEST` and `ROLL_CHANGE_NUMBER`: two previews of one revision
+    are of different branches and pull requests, so only each start is told its own. Neither `roll.toml` nor the project's `env` can set a `ROLL_*` name, so a
     build can tell it's shared by `ROLL_PREVIEW` being unset;
   - the mail catcher's settings (`SMTP_*`, `MAIL_*`, `EMAIL_*`), traces' (`OTEL_*`), a cloud's
     OIDC variables (`ROLL_OIDC_URL`, `ROLL_OIDC_AUDIENCE`) and the interception's
@@ -1953,6 +1958,43 @@ has a URL. roll does the same for `roll.toml` services, without writing anything
   (`no_services: {head, why, suggestion, suggestion_why}`), which the list and the sheet show with
   the suggestion's "Add this to roll.toml". `a_preview_with_no_services_says_so`,
   `a_repo_without_a_preview_section_gets_one_suggested`.
+
+### Branch, pull request and commit
+
+A service is told what its code is of, at its start and in its build, as Vercel's, Netlify's,
+Render's and Railway's are: for an error tracker's release, a version badge, or code that acts
+per branch. The names are roll apps' for a deployment's, so code reads the same ones on roll apps
+and in a preview.
+
+| Variable | What it is | When it's set |
+| --- | --- | --- |
+| `ROLL_GIT_COMMIT` | the git commit of the revision it runs, as roll code derived it from the changeset (a Git URL service's revision is its commit) | every service from a repo |
+| `ROLL_GIT_BRANCH` | the change's branch (a branch's preview: that branch) | a service of the preview's own repo with a branch |
+| `ROLL_PULL_REQUEST` | the number of the change's merge request on its host (GitHub, GitLab, Bitbucket, …), or a Git URL service's pull request | a service of the preview's own repo, when there is one |
+| `ROLL_CHANGE_NUMBER` | roll code's own number for the change (its `#n` in roll) | a service of the preview's own repo, in a change's preview |
+
+- **Another repo's service** runs that repo's code (its default branch's head, or another
+  change's), so it gets only `ROLL_GIT_COMMIT`, of its own revision. Main's code on a copy of the
+  preview's data (`web@main`) gets no branch or numbers either.
+- **Only roll sets them.** `roll.toml`, the project's rules and a preview's own variables refuse
+  any `ROLL_*` name, and a value of one of these names from the secrets environment is dropped
+  before roll's are set, so an absent one is absent.
+- **A fork's preview gets them too.** They aren't secrets. A branch name is its pusher's text: it
+  goes to the service as a variable's value only (the runtime's API, never a command line or a
+  shell), and one longer than 255 bytes or holding a control character is left out, never cut
+  into another name.
+- **A shared build** (`build_env = "project"`, "Builds shared across previews") gets
+  `ROLL_GIT_COMMIT` and none of the other three: it's keyed by its revision, and its previews'
+  branches and pull requests differ.
+- **On roll apps** a `pv-` environment gets `ROLL_GIT_BRANCH`, `ROLL_PULL_REQUEST` and
+  `ROLL_CHANGE_NUMBER` as its own variables, over apps' own `ROLL_GIT_BRANCH` (a `pv-`
+  environment follows no branch, so apps' would be the default branch's); apps sets
+  `ROLL_GIT_COMMIT` from the deployment, at build (`ARG ROLL_GIT_COMMIT`) and start.
+- **Not given:** the commit's message (Vercel's `VERCEL_GIT_COMMIT_MESSAGE`): reading it would
+  take the changeset's object at every start.
+
+`a_changes_preview_is_told_its_branch_pull_request_and_commit`,
+`a_shared_build_is_told_its_commit_but_no_previews_branch_or_pull_request`.
 
 ### OAuth callbacks
 
@@ -9215,6 +9257,9 @@ sends) and the endpoints a task starts with, each held to this account, its name
 DNS firewall for those endpoints only and its images pulled through ECR's pull-through cache; it
 needs the operator's stack update, and until then nothing changes ("Roll-only egress on the
 fleet").
+Then branch, pull request and commit variables: `ROLL_GIT_COMMIT`, `ROLL_GIT_BRANCH`,
+`ROLL_PULL_REQUEST` and `ROLL_CHANGE_NUMBER` at a service's start and build, by roll apps' names,
+and only the commit in a build its project's previews share ("Branch, pull request and commit").
 
 1. **A wake on the fleet in seconds**: Fargate has no pause, so every visit after `sleep_after` is a
    cold task start. Measured first, then a change's services kept up through a working window after

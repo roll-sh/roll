@@ -160,6 +160,11 @@ impl EnvSource for Engine {
         if let Some(c) = &r.change_id {
             set(&mut env, "ROLL_CHANGE", c.clone());
         }
+        // What its code is of: the commit it runs, and the change's branch and numbers where it
+        // runs the change's own code (main's on a copy of the data isn't).
+        let git = self.git_commit_of(&svc.repo, &rev).await?;
+        let of_change = if earlier == Some("main") { Vec::new() } else { self.change_vars(&r, &svc.repo)? };
+        set_git_vars(&mut env, git.as_deref(), of_change);
         let t = Target {
             project: r.project_id.clone(),
             preview: r.id.clone(),
@@ -167,7 +172,8 @@ impl EnvSource for Engine {
             host,
             repo: svc.repo.clone(),
             revision: rev,
-            git: None,
+            // The shared build's `ROLL_GIT_COMMIT` ([`shared_build_env`]).
+            git,
             spec,
             sleep_after: Duration::from_secs(s.sleep_after_s as u64),
             environment: env_name(&r.id),
@@ -200,7 +206,69 @@ impl EnvSource for Engine {
     }
 }
 
+/// The variables that say what a service's code is of (docs/previews.md, "Branch, pull request
+/// and commit"), by roll apps' names for a deployment's (`ROLL_GIT_COMMIT`, `ROLL_GIT_BRANCH`):
+/// only roll sets them, never one from elsewhere (a secrets environment's) left in their place.
+pub(crate) const GIT_VARS: [&str; 4] = ["ROLL_GIT_COMMIT", "ROLL_GIT_BRANCH", "ROLL_PULL_REQUEST", "ROLL_CHANGE_NUMBER"];
+
+/// The longest branch name a service is given (git's own limit is the file system's, 255 bytes
+/// a path component on most): a longer one is left out, never cut into another name.
+const MAX_BRANCH: usize = 255;
+
+/// `GIT_VARS` in `env`: `commit`, then `of_change` ([`Engine::change_vars`]), whatever was there.
+pub(crate) fn set_git_vars(env: &mut Vec<(String, String)>, commit: Option<&str>, of_change: Vec<(&'static str, String)>) {
+    env.retain(|(k, _)| !GIT_VARS.contains(&k.as_str()));
+    if let Some(c) = commit {
+        set(env, "ROLL_GIT_COMMIT", c.to_string());
+    }
+    for (k, v) in of_change {
+        set(env, k, v);
+    }
+}
+
 impl Engine {
+    /// The git commit of `rev` of `repo`, as roll code derived it (a Git URL service's revision is
+    /// its commit already). None for a service from an image.
+    pub(super) async fn git_commit_of(&self, repo: &str, rev: &str) -> anyhow::Result<Option<String>> {
+        Ok(if repo.is_empty() || rev.is_empty() {
+            None
+        } else if repo.starts_with("git:") {
+            Some(rev.to_string())
+        } else {
+            self.source.git_commit(repo, rev).await?
+        })
+    }
+
+    /// What a service of the preview's own repo is told of the change it runs (Vercel's
+    /// `VERCEL_GIT_COMMIT_REF` and `VERCEL_GIT_PULL_REQUEST_ID`): its branch, its host's pull
+    /// request's number and roll code's change number, each only when there is one. Another
+    /// repo's service runs that repo's code (its default branch's head, another change's): none.
+    ///
+    /// A branch name is its pusher's text, a fork's too: a value only (an environment variable,
+    /// never put in a command), and left out past [`MAX_BRANCH`] bytes or with a control
+    /// character in it.
+    pub(super) fn change_vars(&self, r: &Row, repo: &str) -> anyhow::Result<Vec<(&'static str, String)>> {
+        let mut vars = Vec::new();
+        if !self.source.same_repo(repo, &r.repo) {
+            return Ok(vars);
+        }
+        if let Some(b) = r.branch.as_deref().filter(|b| !b.is_empty() && b.len() <= MAX_BRANCH && !b.chars().any(char::is_control)) {
+            vars.push(("ROLL_GIT_BRANCH", b.to_string()));
+        }
+        // A change's merge request (any host's), else a Git URL service's pull request.
+        let pull = match r.github_pr {
+            Some(n) => Some(n),
+            None => self.store.git_pull(&r.id)?.map(|g| g.number),
+        };
+        if let Some(n) = pull {
+            vars.push(("ROLL_PULL_REQUEST", n.to_string()));
+        }
+        if let (Some(_), Some(n)) = (&r.change_id, r.number) {
+            vars.push(("ROLL_CHANGE_NUMBER", n.to_string()));
+        }
+        Ok(vars)
+    }
+
     /// The project's stable OAuth redirect URI on roll's preview domain ([`crate::oauth`]).
     pub fn oauth_redirect_uri(&self, project: &str) -> String {
         crate::oauth::redirect_uri(|h| self.cfg.url(h), project)
@@ -356,15 +424,17 @@ impl Engine {
 /// 1. its `roll.toml` `env`;
 /// 2. the project's preview `env` overrides whose value isn't a reference (a `roll://…` is roll
 ///    secrets' to read, into a preview's own environment);
-/// 3. `PORT`, `ROLL_REPO`, `ROLL_CHANGESET` and `ROLL_DEPLOYMENT`.
+/// 3. `PORT`, `ROLL_REPO`, `ROLL_CHANGESET`, `ROLL_DEPLOYMENT` and `ROLL_GIT_COMMIT` (the
+///    revision's commit: the build is keyed by the revision).
 ///
 /// Nothing of one preview: no secrets environment (`pv-<id>`, so no dynamic credential, followed
 /// key or placeholder), no per-branch variable (`env_for`), no variable of the preview's own, no
 /// branch's URL or credential, no mail catcher's, traces' or OIDC variable, and none of
-/// `ROLL_PREVIEW*` and `ROLL_CHANGE` (only a start sets them: `roll.toml` and the project's rules
-/// both refuse a `ROLL_*` name). A mail provider's API key never goes to it either: a start
+/// `ROLL_PREVIEW*`, `ROLL_CHANGE`, `ROLL_CHANGE_NUMBER`, `ROLL_GIT_BRANCH` and
+/// `ROLL_PULL_REQUEST` (two previews of one revision are of different branches and pull requests:
+/// only a start sets them; `roll.toml` and the project's rules both refuse a `ROLL_*` name). A mail provider's API key never goes to it either: a start
 /// whose mail is caught gets none, and a build sends no mail.
-pub(crate) fn shared_build_env(spec: &ServiceSpec, s: &Settings, repo: &str, revision: &str) -> Vec<(String, String)> {
+pub(crate) fn shared_build_env(spec: &ServiceSpec, s: &Settings, repo: &str, revision: &str, commit: Option<&str>) -> Vec<(String, String)> {
     let mut env = spec.env.clone();
     for (k, v) in s.env.iter().filter(|(_, v)| !crate::settings::is_reference(v)) {
         set(&mut env, k, v.clone());
@@ -378,6 +448,7 @@ pub(crate) fn shared_build_env(spec: &ServiceSpec, s: &Settings, repo: &str, rev
     if !revision.is_empty() {
         set(&mut env, "ROLL_DEPLOYMENT", revision.to_string());
     }
+    set_git_vars(&mut env, commit, Vec::new());
     env
 }
 

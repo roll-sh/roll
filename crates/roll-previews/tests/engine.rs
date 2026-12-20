@@ -7122,6 +7122,73 @@ async fn previews_of_one_revision_share_one_build_under_build_env_project() {
     assert!(iso.images.lock().is_empty(), "{:?}", iso.images.lock());
 }
 
+/// The variables that say what a service's code is of, in `GIT_VARS`' order.
+fn git_vars(env: &[(String, String)]) -> Vec<(String, String)> {
+    ["ROLL_GIT_COMMIT", "ROLL_GIT_BRANCH", "ROLL_PULL_REQUEST", "ROLL_CHANGE_NUMBER"].iter().filter_map(|k| env.iter().find(|(n, _)| n == k).cloned()).collect()
+}
+
+/// A change's preview tells its services what their code is of, at start and in their build, by
+/// roll apps' names for a deployment's (docs/previews.md, "Branch, pull request and commit"): the
+/// git commit roll code derived for the revision, the change's branch, its pull request's number
+/// and roll's change number. A roll apps `pv-` environment gets the change's over apps' own
+/// branch (apps sets the commit from the deployment). Another repo's service is told only its
+/// own commit, and a branch name past 255 bytes is left out, never cut.
+#[tokio::test]
+async fn a_changes_preview_is_told_its_branch_pull_request_and_commit() {
+    use roll_previews::ports::{Apps, EnvSource};
+    let e = env(json!({ "enabled": true }));
+    *e.code.build.lock() = Some("npm ci && npm run build".into());
+    let commit = "a1".repeat(20);
+    e.code.git.lock().insert("cs_7a".into(), commit.clone());
+    e.code.open(change("chg_gv", 7));
+    e.engine.pass().await.unwrap();
+    let p = e.engine.store.row_by_change("chg_gv").unwrap().unwrap();
+    let var = |k: &str, v: &str| (k.to_string(), v.to_string());
+    let want = vec![var("ROLL_GIT_COMMIT", &commit), var("ROLL_GIT_BRANCH", "feat/7"), var("ROLL_PULL_REQUEST", "107"), var("ROLL_CHANGE_NUMBER", "7")];
+    let (t, start) = EnvSource::env(e.engine.as_ref(), &p.id, "web").await.unwrap();
+    assert_eq!(git_vars(&start), want, "its start");
+    assert_eq!(t.git.as_deref(), Some(commit.as_str()));
+    let (rt, iso) = building(&e).await;
+    rt.wake(&p.id, "web").await.unwrap();
+    assert_eq!(iso.prepared.lock().len(), 1, "built");
+    assert_eq!(git_vars(&iso.job_envs.lock()[0]), want, "its build job");
+    let deployed = e.apps.vars.lock()[&(p.id.clone(), "web".to_string())].clone();
+    assert_eq!(git_vars(&deployed), want[1..], "a roll apps deploy");
+
+    // Another repo's service (`acme/api` at its default branch's head): its own commit only.
+    let api = e.engine.store.services(&p.id).unwrap().into_iter().find(|s| s.name == "api").unwrap().revision.unwrap();
+    e.code.git.lock().insert(api.clone(), "b2".repeat(20));
+    let (_, start) = EnvSource::env(e.engine.as_ref(), &p.id, "api").await.unwrap();
+    assert_eq!(git_vars(&start), [var("ROLL_GIT_COMMIT", &"b2".repeat(20))]);
+
+    // A branch name is its pusher's text: a value only, and left out when it's too long.
+    e.engine.store.update(&p.id, |r| r.branch = Some("x".repeat(256))).unwrap();
+    let (_, start) = EnvSource::env(e.engine.as_ref(), &p.id, "web").await.unwrap();
+    assert!(!git_vars(&start).iter().any(|(k, _)| k == "ROLL_GIT_BRANCH"), "{:?}", git_vars(&start));
+}
+
+/// A build the project's previews share (`build_env = "project"`) is keyed by its revision, so
+/// it's told the revision's commit; never a branch, pull request or change number, which differ
+/// between two previews of one revision (the start of each is told its own).
+#[tokio::test]
+async fn a_shared_build_is_told_its_commit_but_no_previews_branch_or_pull_request() {
+    use roll_previews::ports::{Apps, EnvSource};
+    let e = env(json!({ "enabled": true }));
+    *e.code.build.lock() = Some("npm ci && npm run build".into());
+    *e.code.build_for_project.lock() = true;
+    let commit = "c3".repeat(20);
+    e.code.git.lock().insert("cs_7a".into(), commit.clone());
+    e.code.open(change("chg_gs", 7));
+    e.engine.pass().await.unwrap();
+    let p = e.engine.store.row_by_change("chg_gs").unwrap().unwrap();
+    let (rt, iso) = building(&e).await;
+    rt.wake(&p.id, "web").await.unwrap();
+    assert_eq!(iso.images.lock().iter().filter(|i| i.of.shared.is_some()).count(), 1, "the project's build");
+    assert_eq!(git_vars(&iso.job_envs.lock()[0]), [("ROLL_GIT_COMMIT".to_string(), commit)]);
+    let (_, start) = EnvSource::env(e.engine.as_ref(), &p.id, "web").await.unwrap();
+    assert_eq!(git_vars(&start).len(), 4, "its start is told the rest: {:?}", git_vars(&start));
+}
+
 /// A shared build is keyed by the project's variables: a wake with them unchanged starts from
 /// it, a changed value builds again under another key, and the build for the old values goes
 /// once the new one is in use. A key says nothing of a value.

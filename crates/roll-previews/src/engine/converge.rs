@@ -1156,14 +1156,12 @@ impl Engine {
             // A deploy the backend is still on is asked about again (until it's live or fails).
             let in_flight = self.deploying_since.lock().contains_key(&(r.id.clone(), spec.name.clone()));
             if svc.deployed.as_deref() != Some(&rev) || reset_any || config_moved || in_flight {
-                // A Git URL service's revision is its git commit already.
-                let git = if repo.is_empty() || rev.is_empty() {
-                    None
-                } else if repo.starts_with("git:") {
-                    Some(rev.clone())
-                } else {
-                    self.source.git_commit(&repo, &rev).await?
-                };
+                let git = self.git_commit_of(&repo, &rev).await?;
+                // The change's branch and numbers over roll apps' own `ROLL_GIT_BRANCH` (an
+                // environment's variables win; a `pv-` environment follows no branch, so apps'
+                // would be the default one's). Its `ROLL_GIT_COMMIT` is the deployment's commit.
+                let mut vars = vars.clone();
+                set_git_vars(&mut vars, None, self.change_vars(r, &repo)?);
                 let t = Target {
                     project: r.project_id.clone(),
                     preview: r.id.clone(),
@@ -1175,7 +1173,7 @@ impl Engine {
                     spec: spec.clone(),
                     sleep_after: Duration::from_secs(s.sleep_after_s as u64),
                     environment: env_name(&r.id),
-                    vars: vars.clone(),
+                    vars,
                     branches: branches.clone(),
                     access_token: access_token.clone(),
                     signed_in,

@@ -1548,7 +1548,7 @@ pub use converge::MaskedBranch;
 mod discover;
 mod drains;
 mod env;
-pub(crate) use env::shared_build_env;
+pub(crate) use env::{set_git_vars, shared_build_env};
 mod kept;
 pub mod flows;
 mod lasting;

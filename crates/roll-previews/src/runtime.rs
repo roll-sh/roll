@@ -1329,7 +1329,7 @@ impl Runtime {
         if !t.spec.build_for_project || t.untrusted {
             return Ok(BuildOf { of: own, shared_env: None });
         }
-        let env = crate::engine::shared_build_env(&t.spec, &self.store.settings(&t.project)?, &t.repo, &t.revision);
+        let env = crate::engine::shared_build_env(&t.spec, &self.store.settings(&t.project)?, &t.repo, &t.revision, t.git.as_deref());
         let key = self.store.shared_build_key(&t.project, &t.repo, &own.service, t.spec.dir.as_deref(), &env)?;
         Ok(BuildOf { of: BuildRef { change: t.project.clone(), shared: Some(key), ..own }, shared_env: Some(env) })
     }
