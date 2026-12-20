@@ -41148,6 +41148,10 @@ at `start`, the size model installed only at `finish`, the stored-length gate wi
 - **Measured:** CTAS -21.3% (6.7187 -> 5.2878 G), peak RSS 395 -> 240 MB; COPY, INSERT … SELECT into an indexed table and the 22
   (format 4, -0.014%) level. `big_tables::create_table_as_streams_its_rows`: ctids and sizes equal to a matview's one-shot load on
   both sides of max_versions, each fallback, a failing CTAS; mutants (no length check, no TID header) fail it.
+- **The train's catch (cand/a356-32b):** streamed after `Ddl::save`, the query read the catalog with the new table in it (CTAS
+  over pg_class / pg_stat_user_tables returned the table itself: regress create_index's `reindex_before`, three goldens). It
+  streams before the save now, as the collected path's query ran (18.6's runs at the command id before intorel_startup's catalog
+  rows); a CTAS whose inserts a change stream logs collects as before. Golden `a356_ctas_own_table`.
 - **Left:** CTAS 1.7x 18.6: the sink's runs zstd compressed (a note to 351 / 352 first), the heap model a row, `data_key`.
 
 ## CREATE TABLE AS through the sink, its row ids at once (`cand/a356-31`, agent 356)
