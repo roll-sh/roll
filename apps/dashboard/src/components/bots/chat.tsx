@@ -6,7 +6,7 @@ import { CopyButton, useCopy } from "@/components/ui";
 import { useReducedMotion, type MarkState } from "@roll/brand";
 import { useMarkActions, useMarkBusy } from "@/components/mark-state";
 import type { Avatar, BotRequest, Chat, LiveStep, PlanItem, Turn } from "@/lib/bots-api";
-import { activeTurn, carriesOn, carryOnLine, hitLimit, isNote, stepsOf, turnGoing, workedLine } from "@/lib/bot-state";
+import { activeTurn, cardWhat, carriesOn, carryOnLine, hitLimit, isNote, parkedCards, stepsOf, turnGoing, workedLine } from "@/lib/bot-state";
 import { foldSteps, type LogEntry } from "@/lib/bot-worklog";
 import { Collapse } from "@/components/agents/animated-height";
 import { activityOf } from "@/lib/bot-activity";
@@ -21,7 +21,7 @@ import { AskWords, isPlatformAsk, PlatformCard } from "./platform-card";
 import { ConfirmCard, ConnectCard, PlaceCard, ProfileSecretCard } from "./space-cards";
 import { GithubImportCard, ImportOutcome } from "./github-cards";
 import { OrgCard, OrgOutcome } from "./org-card";
-import { askLine, askOutcome } from "@/lib/bot-platform";
+import { askLine, askOutcome, askText } from "@/lib/bot-platform";
 
 /**
  * The viewer's one conversation with a bot (docs/code/bots.md §10.2), as a messenger shows it: what
@@ -127,7 +127,7 @@ export function ChatTranscript({ ctx, fresh, empty, start }: { ctx: ChatContext;
           const Line = LINES[l.kind] as (p: { line: ChatLine; ctx: ChatContext }) => ReactNode;
           const turn = l.kind === "turn" ? l.turn.id : undefined;
           return (
-            <li key={l.key} data-turn={turn} className={turn && turn === ctx.landed ? "bot-landed -mx-2 rounded-xl px-2 py-1" : undefined}>
+            <li key={l.key} id={l.kind === "ask" ? `request-${l.request.id}` : undefined} data-turn={turn} className={turn && turn === ctx.landed ? "bot-landed -mx-2 rounded-xl px-2 py-1" : undefined}>
               <Line line={l} ctx={ctx} />
             </li>
           );
@@ -317,6 +317,8 @@ function BotTurn({ turn: t, ctx, steps, plan, asked, answered }: { turn: Turn; c
   const step = going ? (steps.findLast((s) => s.status === "running" && !isNote(s)) ?? null) : null;
   // What it waits on: its clock stops where that came in.
   const open = ctx.chat.requests.findLast((r) => r.turn === t.id && r.state === "open");
+  // Steps it parked on a yes (§5.14): each card, linked below in the chat; a yes wakes it.
+  const parked = parkedCards(t, ctx.chat.requests);
   return (
     <div className="flex gap-3">
       <span className="mt-0.5 shrink-0">
@@ -337,6 +339,20 @@ function BotTurn({ turn: t, ctx, steps, plan, asked, answered }: { turn: Turn; c
             {/* The caret ends the last line it's writing, not a line of its own (`caret-tail`). */}
             <Markdown source={reply} className={`text-fg/90 ${arriving ? "caret-tail" : ""}`} />
           </div>
+        )}
+        {parked.length > 0 && (
+          <p className="text-[13px] leading-relaxed text-muted">
+            Waits on your yes:{" "}
+            {parked.map((r, i) => (
+              <span key={r.id}>
+                {i > 0 && ", "}
+                <a href={`#request-${r.id}`} className="text-accent hover:underline">
+                  {isPlatformAsk(r) ? askText(askLine(r)) : cardWhat(r.title)}
+                </a>
+              </span>
+            ))}
+            . @{handle} finishes once you answer.
+          </p>
         )}
         {ctx.question?.turn === t.id && <ChatAsk key={ctx.question.id} request={ctx.question} ctx={ctx} reply={reply} />}
         {going && (t.state === "waiting" ? !answered && <WaitingLine turn={t} asks={open ?? null} /> : !asked && <LiveLine turn={t} step={step} writing={arriving} />)}

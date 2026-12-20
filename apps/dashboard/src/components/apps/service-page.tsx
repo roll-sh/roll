@@ -391,6 +391,16 @@ function Conditions({ service, env, runner, go }: { service: Service; env: Envir
         </button>
       ),
     });
+  const unmasked = env.data?.branches.filter((b) => !b.masked) ?? [];
+  if (unmasked.length)
+    lines.push({
+      key: "unmasked-data",
+      text: `A copy of production's data, not masked (${unmasked.map((b) => `${b.kind} ${b.ref}`).join(", ")}): only admins reach it.`,
+    });
+  for (const f of env.data?.failed ?? [])
+    lines.push({ key: `no-copy-${f.kind}-${f.ref}`, text: `No copy of ${f.kind} ${f.ref}: ${f.error}` });
+  for (const l of env.data?.left_out ?? [])
+    lines.push({ key: `left-out-${l.kind}-${l.ref}`, text: `No copy of ${l.kind} ${l.ref}: ${l.why}` });
   if (env.paused)
     lines.push({
       key: "paused",

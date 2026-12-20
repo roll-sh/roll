@@ -1885,8 +1885,8 @@ async fn a_member_reaches_the_projects_databases_and_services_as_their_role_allo
     // An environment sharing production's data (an admin's choice, made before anything was
     // linked) is production's to a developer once the service links a database (its REDIS_URL is
     // the protected database's). One with data of its own (a new one's default, staging's) is
-    // theirs once its branch is made: a copy of production's rows, masked as the project's
-    // previews mask them, and protected until then (review 36, finding 1).
+    // theirs only once its branch is known to be masked; a Redis branch is a copy of
+    // production's data that nothing masks, so it stays an admin's (review 37, finding 1).
     let (s, v) = does(ada, M::PUT, format!("{svc}/environments/shared"), Some(serde_json::json!({ "data": "none" })), None).await;
     assert!(s < 300, "an admin makes shared sharing production's data: {s} {v}");
     let (s, v) = does(ada, M::PUT, format!("{svc}/links/redis/{id}"), Some(serde_json::json!({})), None).await;
@@ -1898,9 +1898,11 @@ async fn a_member_reaches_the_projects_databases_and_services_as_their_role_allo
     assert_eq!(s, 403, "staging's branch of the cache isn't made yet: {v}");
     let (s, v) = does(ada, M::PUT, format!("{svc}/environments/staging"), Some(serde_json::json!({ "data": "branch" })), None).await;
     assert!(s < 300 && v["data"]["branches"][0]["kind"] == "redis", "its branch made through roll previews' masked_branch: {s} {v}");
+    assert_eq!(v["data"]["branches"][0]["masked"], false, "a copy of production's data, not masked: {v}");
     let (s, v) = values(bob, "staging").await;
-    assert_eq!(s, 200, "a developer reads an environment with data of its own: {v}");
-    // Nor copies shared's values into one that's theirs: a copy is a reveal where it comes from.
+    assert_eq!(s, 403, "staging's branch is a copy of production's data nothing masked: {v}");
+    // Nor copies shared's values into staging (protected too; a copy is a reveal where it comes
+    // from as well).
     let (s, v) = does(bob, M::PATCH, format!("{svc}/environments/staging/variables"), Some(serde_json::json!({ "copy_from": "shared", "copy": ["REDIS_URL"] })), None).await;
     assert_eq!(s, 403, "a copy from shared, which gets production's links, into staging: {v}");
     // Deletes stay with admins.

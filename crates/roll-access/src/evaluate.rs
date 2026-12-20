@@ -2596,7 +2596,14 @@ async fn ask(ctx: &Ctx, row: &Row, action: Action, resource: Option<String>, req
             .inspect(|a| access.announce(a, ctx.grant.user.as_deref()))?
         }
     };
-    let max = if ctx.mcp.as_ref().is_some_and(|m| m.elicits) { std::time::Duration::ZERO } else { access.config.approval_wait };
+    // A bot's turn (its grant parks) isn't held on its ask: it goes on with what doesn't depend on
+    // it and waits with `access_wait_approval` only when that's all that's left (docs/code/bots.md,
+    // §5.14 "Parked steps").
+    let parks = {
+        let (a, g) = (access.clone(), ctx.grant.id.clone());
+        blocking(move || a.store.parks(&g)).await.map_err(|e| Box::new(e.into_response()))?
+    };
+    let max = if parks || ctx.mcp.as_ref().is_some_and(|m| m.elicits) { std::time::Duration::ZERO } else { access.config.approval_wait };
     let decided = wait(access, &approval.id, max).await.map_err(|e| Box::new(e.into_response()))?;
     // Suspended or revoked while it waited (an incident's cut-off): refused as the gate would
     // refuse it now, whatever a person decided.

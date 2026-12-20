@@ -60,7 +60,7 @@ pub(crate) fn today_and_month() -> (i64, i64, String, String) {
 
 /// §7.5: an unattended turn past the session's turns today is refused; a person's ask isn't.
 pub(crate) fn cap(code: &Code, bot: &BotRow, t: &TurnRow) -> Result<Option<String>> {
-    if t.attended {
+    if t.paid_as_attended() {
         return Ok(None);
     }
     let (day, ..) = today_and_month();
@@ -107,7 +107,7 @@ pub(crate) fn plan_busy(code: &Code, t: &TurnRow, credential: &Value) -> Result<
 /// waits until it resets: `(resets_at in seconds, the words)`. A window whose reset has passed
 /// says nothing any more.
 pub(crate) fn paced(bot: &BotRow, t: &TurnRow, credential: &Value, m: &MachineRow) -> Option<(i64, String)> {
-    if t.attended || !is_plan(credential) {
+    if t.paid_as_attended() || !is_plan(credential) {
         return None;
     }
     let p = m.info.as_ref()?.providers.iter().find(|p| p.id.0 == bot.provider)?;

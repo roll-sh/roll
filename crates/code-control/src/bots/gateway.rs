@@ -137,7 +137,7 @@ pub(crate) fn holds_key(db: &code_sql::Db, owner_id: &str, machine: &str) -> cod
 /// owner (an org's member, or someone from outside it) runs it under the members' limits, in their
 /// own day; the owner, its admins and work no one waits for run under the bot's own key.
 pub(crate) fn limited_asker(code: &Code, bot: &BotRow, t: &super::turn::TurnRow) -> Result<Option<String>> {
-    let Some(asker) = t.asked_by.as_deref().filter(|a| t.attended && !a.starts_with("bot_") && *a != super::OPERATOR && *a != bot.owner_id) else { return Ok(None) };
+    let Some(asker) = t.asked_by.as_deref().filter(|a| t.paid_as_attended() && !a.starts_with("bot_") && *a != super::OPERATOR && *a != bot.owner_id) else { return Ok(None) };
     Ok(match crate::agents::gateway_people::role_now(code, &bot.owner_id, asker)? {
         Some(GatewayRole::Owner | GatewayRole::Admin) => None,
         _ => Some(asker.to_string()),
