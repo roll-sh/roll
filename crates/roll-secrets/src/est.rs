@@ -32,7 +32,10 @@
 //!   password as the proof. Through a TLS proxy (est_proxy.rs) the certificate the device presented
 //!   is the one renewed, under the same rule: onto a new key only where the binding allows one, and
 //!   only with a proof that covers the body (`v=2`), so nothing that ends TLS on the way swaps the
-//!   CSR. An enrolment that rests on a device certificate (`client_cert`) takes `v=2` too. Either way a renewal ends what it renews, in the write that issues the
+//!   CSR. An enrolment that rests on a device certificate (`client_cert`) takes `v=2` too. A
+//!   binding's first request through a proxy makes it proxy-only (`proxied_only`, or an admin sets
+//!   it): what ends TLS between the proxy and rolld could otherwise strip the proxy's headers and
+//!   pass a request on as a direct one, whose proof is only the password the device sends along. Either way a renewal ends what it renews, in the write that issues the
 //!   new one: the old certificate is marked renewed (a second reenroll of it is refused) and
 //!   revoked, `superseded`, as EJBCA does. A lineage has one live certificate, a leaked password
 //!   renews it at most once, and the device whose certificate was taken over notices. A binding
@@ -123,6 +126,9 @@ pub struct Binding {
     /// A reenroll's CSR must carry the key of the certificate it renews (its signature then proves
     /// the device holds it). Off: a new key, with the password as the only proof.
     pub renew_same_key: bool,
+    /// It enrols and reenrolls only through a TLS proxy the CA trusts, with that proxy's proof:
+    /// on from its first enrolment through one, or an admin's choice; off only by an admin.
+    pub proxied_only: bool,
     pub created_at: i64,
     pub created_by: String,
     pub revoked_at: Option<i64>,
@@ -160,6 +166,9 @@ pub struct NewBinding {
     /// Reenrolls renew onto the same key only (none: yes).
     #[serde(default)]
     pub renew_same_key: Option<bool>,
+    /// Only through a TLS proxy the CA trusts (none: no, until its first enrolment through one).
+    #[serde(default)]
+    pub proxied_only: Option<bool>,
     /// An enrolment needs (`required`) or checks when presented (`optional`) a device certificate
     /// from `client_issuer`, passed on by a TLS proxy the CA trusts. None: not asked.
     #[serde(default)]
@@ -169,11 +178,14 @@ pub struct NewBinding {
     pub client_issuer: Option<String>,
 }
 
-/// What an admin changes on a binding (`PATCH …/est/bindings/{id}`).
+/// What an admin changes on a binding (`PATCH …/est/bindings/{id}`): either or both.
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct EditBinding {
-    pub renew_same_key: bool,
+    #[serde(default)]
+    pub renew_same_key: Option<bool>,
+    #[serde(default)]
+    pub proxied_only: Option<bool>,
 }
 
 /// A new binding and its password, shown this once: what a device's EST settings take.
@@ -207,7 +219,7 @@ pub(crate) fn secret_aad(project: &str, id: &str) -> String {
     format!("roll-secrets:est-binding:{project}:{id}")
 }
 
-const BINDING_COLUMNS: &str = "id, label, names, expires_at, max_uses, uses, created_at, created_by, revoked_at, revoked_by, used_at, renew_same_key, batch, client_cert, client_issuer";
+const BINDING_COLUMNS: &str = "id, label, names, expires_at, max_uses, uses, created_at, created_by, revoked_at, revoked_by, used_at, renew_same_key, batch, client_cert, client_issuer, COALESCE(proxied_only, 0)";
 
 fn binding_row(r: &code_sql::Row<'_>) -> code_sql::Result<Binding> {
     Ok(Binding {
@@ -226,6 +238,7 @@ fn binding_row(r: &code_sql::Row<'_>) -> code_sql::Result<Binding> {
         batch: r.get(12)?,
         client_cert: crate::est_proxy::ClientCert::stored(r.get::<_, Option<String>>(13)?.as_deref()),
         client_issuers: r.get::<_, Option<String>>(14)?.map(|p| crate::est_proxy::issuer_subjects(&p)),
+        proxied_only: r.get::<_, i64>(15)? != 0,
     })
 }
 
@@ -330,6 +343,7 @@ struct Live {
     policy: Policy,
     ca_name: String,
     renew_same_key: bool,
+    proxied_only: bool,
     client_cert: Option<crate::est_proxy::ClientCert>,
     client_issuer: Option<String>,
 }
@@ -514,6 +528,7 @@ impl Secrets {
         };
         let batch = n.count.map(|_| names::new_id("estb", 20));
         let renew_same_key = n.renew_same_key.unwrap_or(true);
+        let proxied_only = n.proxied_only.unwrap_or(false);
         let client_issuers = match (n.client_cert, &n.client_issuer) {
             (None, None) => None,
             (None, Some(_)) => return Err(Error::BadRequest("client_issuer goes with client_cert: required or optional".into())),
@@ -559,8 +574,8 @@ impl Secrets {
             }
             for (id, _, sealed) in &made {
                 c.execute(
-                    "INSERT INTO est_bindings (id, ca_id, project_id, secret, label, names, expires_at, max_uses, uses, created_at, created_by, failures, failures_from, renew_same_key, batch, client_cert, client_issuer) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?, 0, 0, ?, ?, ?, ?)",
-                    params![id, ca, project, sealed, label, names_json, expires_at, max_uses, now, caller.did(), i64::from(renew_same_key), batch, client_cert.map(|c| c.word()), client_issuer],
+                    "INSERT INTO est_bindings (id, ca_id, project_id, secret, label, names, expires_at, max_uses, uses, created_at, created_by, failures, failures_from, renew_same_key, batch, client_cert, client_issuer, proxied_only) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?, 0, 0, ?, ?, ?, ?, ?)",
+                    params![id, ca, project, sealed, label, names_json, expires_at, max_uses, now, caller.did(), i64::from(renew_same_key), batch, client_cert.map(|c| c.word()), client_issuer, i64::from(proxied_only)],
                 )?;
             }
             let scope = names.as_ref().map_or_else(|| "the CA's whole policy".to_string(), |n| n.join(", "));
@@ -571,6 +586,7 @@ impl Secrets {
                 Some(u) => format!(", {u} enrolments"),
             };
             let rekey = if renew_same_key { ", renewing onto the same key only" } else { ", renewing onto a new key too" };
+            let rekey = if proxied_only { format!("{rekey}, only through a TLS proxy the CA trusts") } else { rekey.to_string() };
             let device = match (&client_cert, &client_issuers) {
                 (Some(m), Some(subjects)) => format!(", a device certificate from {} {}", subjects.join(" or "), m.word()),
                 _ => String::new(),
@@ -585,7 +601,7 @@ impl Secrets {
         Ok(made
             .into_iter()
             .map(|(id, password, _)| {
-                let binding = Binding { id: id.clone(), label: label.clone(), names: names.clone(), expires_at, max_uses, uses: 0, created_at: now, created_by: caller.did().to_string(), revoked_at: None, revoked_by: None, used_at: None, renew_same_key, batch: batch.clone(), client_cert, client_issuers: client_issuers.clone() };
+                let binding = Binding { id: id.clone(), label: label.clone(), names: names.clone(), expires_at, max_uses, uses: 0, created_at: now, created_by: caller.did().to_string(), revoked_at: None, revoked_by: None, used_at: None, renew_same_key, proxied_only, batch: batch.clone(), client_cert, client_issuers: client_issuers.clone() };
                 NewKey { binding, username: id, password, base: base.clone() }
             })
             .collect())
@@ -610,19 +626,37 @@ impl Secrets {
         })
     }
 
-    /// Change a binding (admin, audited): whether its reenrolls renew onto the same key only. Its
-    /// next reenroll follows it.
+    /// Change a binding (admin, audited, a row per change): whether its reenrolls renew onto the
+    /// same key only, and whether it takes requests only through a TLS proxy the CA trusts
+    /// (turning that off is the admin's explicit act: it turned on by itself, or was chosen). Its
+    /// next request follows it.
     pub fn edit_est_binding(&self, project: &str, ca: &str, id: &str, e: EditBinding, caller: &Caller) -> Result<Binding> {
         caller.need(Action::Admin, &Scope::project(project))?;
+        if e.renew_same_key.is_none() && e.proxied_only.is_none() {
+            return Err(Error::BadRequest("say what changes: renew_same_key, proxied_only, or both".into()));
+        }
         self.project(project)?;
         let (_, ca_name, _) = self.est_ca(Some(project), ca)?;
         let now = self.db.now_ms()?;
         self.db.write(|c| {
-            let was: Option<i64> = c.query_row("SELECT renew_same_key FROM est_bindings WHERE id = ? AND ca_id = ?", [id, ca], |r| r.get(0)).optional()?;
-            let was = was.ok_or_else(|| Error::NotFound(format!("{ca_name} has no EST binding {id}")))?;
-            if (was != 0) != e.renew_same_key {
-                c.execute("UPDATE est_bindings SET renew_same_key = ? WHERE id = ?", params![i64::from(e.renew_same_key), id])?;
-                let what = if e.renew_same_key { "renews onto the same key only" } else { "renews onto a new key too, with its password as the only proof" };
+            let was: Option<(i64, i64)> = c.query_row("SELECT renew_same_key, COALESCE(proxied_only, 0) FROM est_bindings WHERE id = ? AND ca_id = ?", [id, ca], |r| Ok((r.get(0)?, r.get(1)?))).optional()?;
+            let (same_key, proxied) = was.ok_or_else(|| Error::NotFound(format!("{ca_name} has no EST binding {id}")))?;
+            if let Some(on) = e.renew_same_key
+                && (same_key != 0) != on
+            {
+                c.execute("UPDATE est_bindings SET renew_same_key = ? WHERE id = ?", params![i64::from(on), id])?;
+                let what = if on { "renews onto the same key only" } else { "renews onto a new key too, with its password as the only proof where it isn't proxy-only" };
+                audit::record(c, self.keys()?, project, caller, "ca.est.edit", None, None, &[], &format!("{ca_name}: EST binding {id} {what}"), now)?;
+            }
+            if let Some(on) = e.proxied_only
+                && (proxied != 0) != on
+            {
+                c.execute("UPDATE est_bindings SET proxied_only = ? WHERE id = ?", params![i64::from(on), id])?;
+                let what = if on {
+                    "takes enrolments and reenrolls only through a TLS proxy the CA trusts".to_string()
+                } else {
+                    "is no longer proxy-only: a request straight to roll, with the binding's password, enrols and reenrolls again".to_string()
+                };
                 audit::record(c, self.keys()?, project, caller, "ca.est.edit", None, None, &[], &format!("{ca_name}: EST binding {id} {what}"), now)?;
             }
             Ok::<_, Error>(())
@@ -665,20 +699,20 @@ impl Secrets {
             }
             Who::Enrolled(binding) => (binding.to_string(), None),
         };
-        type Row = (String, String, Option<String>, Option<i64>, Option<i64>, String, Vec<u8>, Option<i64>, i64, i64, i64, String, String, i64, i64, Option<String>, Option<String>);
+        type Row = (String, String, Option<String>, Option<i64>, Option<i64>, String, Vec<u8>, Option<i64>, i64, i64, i64, String, String, i64, i64, Option<String>, Option<String>, i64);
         let row: Option<Row> = self.db.read(|c| {
             c.query_row(
                 "SELECT b.project_id, b.label, b.names, b.expires_at, b.revoked_at, b.created_by, b.secret, b.max_uses, b.uses, b.failures, b.failures_from, a.policy, a.name,
-                        (SELECT COUNT(*) FROM projects p WHERE p.project_id = b.project_id AND p.forgotten_at IS NULL), b.renew_same_key, b.client_cert, b.client_issuer
+                        (SELECT COUNT(*) FROM projects p WHERE p.project_id = b.project_id AND p.forgotten_at IS NULL), b.renew_same_key, b.client_cert, b.client_issuer, COALESCE(b.proxied_only, 0)
                  FROM est_bindings b JOIN cas a ON a.id = b.ca_id WHERE b.id = ? AND b.ca_id = ?",
                 [user.as_str(), ca],
-                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?, r.get(6)?, r.get(7)?, r.get(8)?, r.get(9)?, r.get(10)?, r.get(11)?, r.get(12)?, r.get(13)?, r.get(14)?, r.get(15)?, r.get(16)?)),
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?, r.get(6)?, r.get(7)?, r.get(8)?, r.get(9)?, r.get(10)?, r.get(11)?, r.get(12)?, r.get(13)?, r.get(14)?, r.get(15)?, r.get(16)?, r.get(17)?)),
             )
             .optional()
         })?;
         let wrong = || Refusal::unauthorized("those EST credentials aren't a binding's of this CA");
         // A binding that doesn't exist counts nothing: there's nothing to lock.
-        let (project, label, names, expires_at, revoked_at, created_by, sealed, max_uses, uses, failures, failures_from, policy, ca_name, live, renew_same_key, client_cert, client_issuer) = row.ok_or_else(wrong)?;
+        let (project, label, names, expires_at, revoked_at, created_by, sealed, max_uses, uses, failures, failures_from, policy, ca_name, live, renew_same_key, client_cert, client_issuer, proxied_only) = row.ok_or_else(wrong)?;
         let now = self.db.now_ms()?;
         let locked = (failures >= FAILURES_MAX && failures_from > now - LOCK_MS).then(|| (failures_from + LOCK_MS - now + 999) / 1000);
         if live == 0 {
@@ -717,7 +751,7 @@ impl Secrets {
             return Err(Refusal::new(403, format!("this EST binding has made all {} of its enrolments", max_uses.unwrap_or_default())));
         }
         let policy = serde_json::from_str(&policy).map_err(|_| Error::Internal("a CA's policy isn't JSON".into()))?;
-        Ok(Live { id: user, project, label, names: names.and_then(|n| serde_json::from_str(&n).ok()), created_by, policy, ca_name, renew_same_key: renew_same_key != 0, client_cert: crate::est_proxy::ClientCert::stored(client_cert.as_deref()), client_issuer })
+        Ok(Live { id: user, project, label, names: names.and_then(|n| serde_json::from_str(&n).ok()), created_by, policy, ca_name, renew_same_key: renew_same_key != 0, proxied_only: proxied_only != 0, client_cert: crate::est_proxy::ClientCert::stored(client_cert.as_deref()), client_issuer })
     }
 
     /// The certificate a proxy passed on for a reenroll, as the one it renews: signed by this CA
@@ -792,6 +826,13 @@ impl Secrets {
             }
             (None, a) => self.est_live(ca, Who::Basic(a), op)?,
         };
+        // A proxy-only binding takes nothing that didn't come through a TLS proxy the CA trusts,
+        // proven: whatever ends TLS between that proxy and rolld could otherwise strip the proxy's
+        // headers and pass the request on as a direct one, whose only proof is the password the
+        // device sends along.
+        if live.proxied_only && forwarded.is_none() {
+            return Err(Refusal::new(403, "this EST binding is proxy-only: it takes enrolments and reenrolls only through a TLS proxy the CA trusts, with that proxy's proof (docs/secrets.md \"Behind your own TLS proxy\")"));
+        }
         // An enrolment's device certificate (an IDevID), where the binding asks for one.
         let mut verified = presented.is_some();
         if op == Op::Enroll
@@ -837,6 +878,11 @@ impl Secrets {
                                 return Err(Refusal::new(403, format!("this EST binding renews onto the same key only, and the CSR's key isn't the one in {}: reenroll with that key, or enrol a new key with simpleenroll", old.serial)));
                             }
                             body_proven()?;
+                            // An address proxy is recognised only by where it connects from: onto a
+                            // new key, the binding's password too (checked above when it's sent).
+                            if forwarded.as_ref().is_some_and(|f| f.by_address) && authorization.is_none() {
+                                return Err(Refusal::new(403, format!("a reenroll onto a new key through an address proxy takes the binding's password too (HTTP Basic), not only the certificate it passed on ({})", old.serial)));
+                            }
                         }
                         old.serial.clone()
                     }
@@ -855,9 +901,15 @@ impl Secrets {
                         })?;
                         // The CSR's signature proves the device holds the key it carries: on a
                         // same-key binding, that's the proof it holds the old certificate's.
-                        if live.renew_same_key && old_key.as_deref() != Some(key.as_str()) {
+                        let new_key = old_key.as_deref() != Some(key.as_str());
+                        if live.renew_same_key && new_key {
                             let why = if old_key.is_some() { format!("the CSR's key isn't the one in {found}") } else { format!("{found} was issued before roll kept its key") };
                             return Err(Refusal::new(403, format!("this EST binding renews onto the same key only, and {why}: reenroll with that key, or enrol a new key with simpleenroll")));
+                        }
+                        // Through a proxy onto a new key, a proof that covers the CSR, presented
+                        // certificate or not: a v1 one leaves the key to whatever is on the way.
+                        if new_key {
+                            body_proven()?;
                         }
                         found
                     }
@@ -884,6 +936,11 @@ impl Secrets {
             if took == 0 {
                 return Err(Error::Forbidden("this EST binding was revoked, or made all its enrolments, meanwhile".into()));
             }
+            // Its first request through a TLS proxy makes it proxy-only, in this write: from now on
+            // a request that comes straight to roll (or whose proxy headers were stripped on the
+            // way) is refused, until an admin turns that off.
+            let became = forwarded.is_some() && !live.proxied_only && c.execute("UPDATE est_bindings SET proxied_only = 1 WHERE id = ? AND COALESCE(proxied_only, 0) = 0", [&live.id])? == 1;
+            let became = if became { "; the binding is proxy-only from now on (its first request through a TLS proxy): a request straight to roll is refused until an admin turns that off" } else { "" };
             // What it renews ends here: renewed once (a racing reenroll of it issues nothing), and
             // revoked as superseded.
             if let Some(old) = &renews {
@@ -897,7 +954,7 @@ impl Secrets {
                 None => ("ca.est.enroll", "enrolled".to_string()),
                 Some(old) => ("ca.est.reenroll", format!("reenrolled (renewing {old}, revoked as superseded)")),
             };
-            let summary = format!("{} {what} {} over EST for {} (binding {}{label}, made by {}{through})", live.ca_name, s.serial, s.names.join(", "), live.id, live.created_by);
+            let summary = format!("{} {what} {} over EST for {} (binding {}{label}, made by {}{through}){became}", live.ca_name, s.serial, s.names.join(", "), live.id, live.created_by);
             audit::record(c, self.keys()?, &live.project, &caller, action, None, None, &[], &summary, at)
         })?;
         if renews.is_some() {

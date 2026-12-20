@@ -456,8 +456,37 @@ pub(crate) enum Before {
     /// Every project not done (`secrets-gated-links-before-2`).
     All,
     /// Those `-2`, run at this time before a deleted project in its window counted, passed over
-    /// (`secrets-gated-links-before-3`).
+    /// (`secrets-gated-links-before-3`), and in them only the environments that already asked
+    /// then ([`turned_on_since`]).
     PassedOverBy(i64),
+}
+
+/// Whether approved reveals were turned on in environment `slug` of `project` after `at`: its
+/// `environment.policy` audit row saying "reveal approval on" (the one write that turns them on
+/// writes it, in its transaction), under the slug it had then (renames since followed back). That
+/// write recorded the links already there as made before it, and every link since is recorded as
+/// it's made: recording them again would bring back what went. The audit decides it, not
+/// `gated_links`: a reference recorded at turning on keeps its value's own time (`made_at`), and an
+/// environment with no links then left no row at all.
+fn turned_on_since(c: &Conn<'_>, project: &str, slug: &str, at: i64) -> Result<bool> {
+    let rows: Vec<(String, Option<String>, String)> = c.query(
+        "SELECT action, env, summary FROM audit WHERE project_id = ? AND at > ? AND action IN ('environment.policy', 'environment.rename') ORDER BY id DESC",
+        params![project, at],
+        |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+    )?;
+    let mut names = BTreeSet::from([slug.to_string()]);
+    for (action, env, summary) in rows {
+        let Some(env) = env.filter(|e| names.contains(e)) else { continue };
+        if action == "environment.rename" {
+            // "renamed <old> to <new>", written under <new>.
+            if let Some(old) = summary.strip_prefix("renamed ").and_then(|r| r.strip_suffix(&format!(" to {env}"))) {
+                names.insert(old.to_string());
+            }
+        } else if summary.contains(", reveal approval on") {
+            return Ok(true);
+        }
+    }
+    Ok(false)
 }
 
 /// `secrets-gated-links-before-2`, project by project: every environment that asks for approved
@@ -516,6 +545,11 @@ pub(crate) fn record_before_projects(db: &code_sql::Db, open: Option<&OpenDek<'_
             let gated: Vec<String> = c.query(GATED, [&project], |r| r.get(0))?;
             for id in gated {
                 let env = envs::by_id(c, &id)?;
+                if let Before::PassedOverBy(at) = which
+                    && turned_on_since(c, &project, &env.slug, at)?
+                {
+                    continue;
+                }
                 match (state, &dek) {
                     (None, dek) => {
                         record_before(c, dek.as_ref(), &env, now)?;
