@@ -225,6 +225,47 @@ fn rewrite_past_the_model_measured_from_its_rows() {
     });
 }
 
+/// A partial expression index skips rows between full entries. Check the row
+/// each entry points to after a volatile default and a type conversion, and
+/// that a failed conversion leaves the rebuilt indexes usable.
+#[test]
+fn rewrite_entries_and_constraints() {
+    for limit in [500, 5000] {
+        let dir = tempfile::tempdir().unwrap();
+        let eng = open(dir.path());
+        with_max_versions(limit, || {
+            let mut s = eng.connect(1, "postgres", "postgres", "t").unwrap();
+            run(&mut s, "CREATE SEQUENCE seq;
+                CREATE TABLE rw (id int NOT NULL, a int CHECK (a > 0), b text);
+                INSERT INTO rw SELECT i, i, CASE WHEN i % 2 = 0 THEN 'X' || i END FROM generate_series(1, 1200) i;
+                CREATE INDEX rw_lower ON rw (lower(b)) WHERE b IS NOT NULL;
+                CREATE UNIQUE INDEX rw_id ON rw (id DESC);
+                CREATE UNIQUE INDEX rw_b ON rw (b);
+                ALTER TABLE rw ADD COLUMN n bigint DEFAULT nextval('seq');
+                BEGIN;
+                SAVEPOINT p;
+                ALTER TABLE rw ALTER COLUMN a TYPE bigint USING a + 1;
+                COMMIT");
+            assert_eq!(rows(&mut s, "SELECT count(*) FROM rw WHERE n = id AND a = id + 1"), ["[Int8(1200)]"]);
+            let e = s.query("ALTER TABLE rw ALTER COLUMN a TYPE int USING -a").unwrap_err();
+            assert_eq!(e.code, "23514");
+            assert_eq!(e.message, r#"check constraint "rw_a_check" of relation "rw" is violated by some row"#);
+            assert_eq!(e.detail, None);
+            assert_eq!(e.objects.as_ref().unwrap().constraint.as_deref(), Some("rw_a_check"));
+            assert_eq!(pg_engine::error_location::location(&e), ("tablecmds.c", "6502".into(), "ATRewriteTable"));
+            let e = s.query("ALTER TABLE rw ALTER COLUMN id TYPE bigint USING id % 10, ALTER COLUMN a TYPE int").unwrap_err();
+            assert_eq!(e.code, "23505");
+            assert_eq!(e.detail.as_deref(), Some("Key (id)=(1) is duplicated."));
+            assert_eq!(pg_engine::error_location::location(&e).2, "comparetup_index_btree_tiebreak");
+            run(&mut s, "SET enable_seqscan = off;\nSET enable_bitmapscan = off");
+            let q = "SELECT n, a FROM rw WHERE b IS NOT NULL AND lower(b) = 'x100'";
+            assert!(rows(&mut s, &format!("EXPLAIN (COSTS OFF) {q}")).join("").contains("rw_lower"));
+            assert_eq!(rows(&mut s, q), ["[Int8(100), Int8(101)]"]);
+            assert_eq!(rows(&mut s, "SELECT n, a FROM rw WHERE id = 99"), ["[Int8(99), Int8(100)]"]);
+        });
+    }
+}
+
 /// CLUSTER of a table past the model, some of its values out of line: its rows stored once,
 /// with the places the rewritten heap gives them (`sizing::clustered_estimate`); debug builds lay
 /// the heap out again after it and check that no row moves (`measure_rewritten_laid`). The rows
