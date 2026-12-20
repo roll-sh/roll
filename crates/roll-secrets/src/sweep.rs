@@ -1178,6 +1178,10 @@ impl Secrets {
         if let Err(e) = self.sweep_est() {
             tracing::warn!("sweeping EST's certificates failed: {e}");
         }
+        // SCEP certificates' rows and RA keys past their end.
+        if let Err(e) = self.sweep_scep() {
+            tracing::warn!("sweeping SCEP's certificates failed: {e}");
+        }
         // Expired ephemeral environments.
         let expired: Vec<(String, String)> = self.db.read(|c| {
             c.query(&format!("SELECT project_id, slug FROM environments WHERE kind = 'ephemeral' AND expires_at IS NOT NULL AND expires_at <= ? AND {} LIMIT 100", crate::deleted::live("environments.project_id")), [now], |r| Ok((r.get(0)?, r.get(1)?)))

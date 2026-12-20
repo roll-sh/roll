@@ -14,7 +14,8 @@ publish.workspace = true
 fips = ["aws-lc-rs/fips", "roll-crypto/fips", "rcgen/aws_lc_rs", "roll-seal/fips"]
 
 [dependencies]
-roll-crypto.workspace = true
+# `envelope`: SCEP's RSA key transport and AES-CBC (scep.rs).
+roll-crypto = { workspace = true, features = ["envelope"] }
 # Transit's RSA and ECDSA keys (transit_asym.rs), on the FIPS module in a FIPS build.
 aws-lc-rs = { workspace = true, features = ["aws-lc-sys"] }
 axum.workspace = true

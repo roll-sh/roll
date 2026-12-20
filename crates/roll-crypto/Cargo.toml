@@ -13,6 +13,9 @@ publish.workspace = true
 fips = ["dep:aws-lc-rs", "aws-lc-rs/fips", "jsonwebtoken?/aws_lc_rs"]
 # `roll_crypto::jwt` (jsonwebtoken), for the crates that sign or check JWTs.
 jwt = ["dep:jsonwebtoken"]
+# `roll_crypto::envelope`: RSA key transport and AES-CBC for CMS envelopes (roll secrets' SCEP), on
+# aws-lc in every build.
+envelope = ["dep:aws-lc-rs", "aws-lc-rs/aws-lc-sys"]
 
 [dependencies]
 aes-gcm.workspace = true

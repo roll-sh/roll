@@ -17,11 +17,15 @@
 //!   anything; a MAC or signature over SHA-1 is refused in a FIPS build.
 //! - [`password`]: password hashes (argon2id; PBKDF2-HMAC-SHA256 in a FIPS build, which still
 //!   verifies argon2id hashes and asks for a rehash).
+//! - `envelope` (feature `envelope`): RSA key transport and AES-CBC for CMS envelopes (SCEP), on
+//!   aws-lc in every build.
 //! - `jwt` (feature `jwt`): jsonwebtoken, on aws-lc in a FIPS build ([`require_fips`] installs it).
 
 pub mod aead;
 pub mod ecdsa;
 pub mod ed25519;
+#[cfg(feature = "envelope")]
+pub mod envelope;
 pub mod hmac;
 pub mod kdf;
 pub mod legacy;

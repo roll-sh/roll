@@ -935,7 +935,7 @@ fn record(db: &Db, ca: &str, project: &str, serial: &str, names: &[String], sour
 }
 
 #[allow(clippy::too_many_arguments)]
-fn record_in(c: &code_sql::Conn<'_>, ca: &str, project: &str, serial: &str, names: &[String], source: &str, not_after: i64, by: &str, now: i64) -> Result<()> {
+pub(crate) fn record_in(c: &code_sql::Conn<'_>, ca: &str, project: &str, serial: &str, names: &[String], source: &str, not_after: i64, by: &str, now: i64) -> Result<()> {
     c.execute("DELETE FROM ca_certs WHERE ca_id = ? AND not_after < ?", params![ca, now])?;
     c.execute(
         "INSERT INTO ca_certs (ca_id, serial, project_id, names, source, not_after, issued_at, issued_by) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
@@ -949,7 +949,7 @@ fn record_in(c: &code_sql::Conn<'_>, ca: &str, project: &str, serial: &str, name
 pub struct Certificate {
     pub serial: String,
     pub names: Vec<String>,
-    /// `csr`, `link` or `acme`.
+    /// `csr`, `link`, `acme`, `est`, `scep`, or `scep-ra` (the CA's own SCEP RA certificate).
     pub source: String,
     pub not_after: i64,
     pub issued_at: i64,
@@ -1358,6 +1358,7 @@ impl Secrets {
             c.execute("DELETE FROM ca_previous WHERE ca_id = ?", [id])?;
             crate::acme::forget_ca(c, id)?;
             crate::est::forget_ca(c, id)?;
+            crate::scep::forget_ca(c, id)?;
             audit::record(c, self.keys()?, project, caller, "ca.delete", None, None, &[], &format!("deleted CA {name}"), now)
         })
     }
@@ -1449,6 +1450,13 @@ impl Secrets {
         self.sign_for(project, id, csr.public_key, Subject::Names(names), minutes, source, by, commit)
     }
 
+    /// Sign `public_key` for `names`, every one within the CA's policy, as [`Secrets::sign_read`]
+    /// does a CSR's: SCEP reads its CSRs itself (scep.rs), taking only their key and names.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn sign_key(&self, project: &str, id: &str, public_key: rcgen::SubjectPublicKeyInfo, names: Vec<String>, source: &str, by: &str, commit: impl FnMut(&code_sql::Conn<'_>, &Signed, i64) -> Result<()>) -> Result<Signed> {
+        self.sign_for(project, id, public_key, Subject::Names(names), None, source, by, commit)
+    }
+
     /// Sign a device's key for its permanent identifier, which ACME's device-attest-01 proved
     /// (acme/attest.rs): recorded as `permanent-identifier:<identifier>`, otherwise as
     /// [`Secrets::sign_read`], except that one got `via` the CA's inventory isn't counted against
@@ -1494,7 +1502,7 @@ impl Secrets {
         let live: i64 = if counted {
             self.db.read(|c| {
                 c.query_row(
-                    "SELECT COUNT(*) FROM ca_certs k WHERE k.ca_id = ? AND k.source IN ('csr', 'acme', 'est') AND k.not_after >= ? AND k.revoked_at IS NULL
+                    "SELECT COUNT(*) FROM ca_certs k WHERE k.ca_id = ? AND k.source IN ('csr', 'acme', 'est', 'scep') AND k.not_after >= ? AND k.revoked_at IS NULL
                      AND NOT EXISTS (SELECT 1 FROM acme_certs a WHERE a.ca_id = k.ca_id AND a.serial = k.serial AND a.device IS NOT NULL)",
                     params![id, self.db.now_ms()?],
                     |r| r.get(0),

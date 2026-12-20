@@ -15,6 +15,7 @@ pub mod access;
 pub mod acme;
 pub mod est;
 pub mod est_proxy;
+pub mod scep;
 pub mod adopt;
 mod alerts;
 pub mod decoys;
@@ -1005,6 +1006,8 @@ impl Secrets {
         // its first one through a proxy, or an admin's choice. Bindings made before are off.
         db.add_column("est_bindings", "proxied_only", "INTEGER")?;
         db.ensure_schema(est_proxy::SCHEMA)?;
+        // SCEP on a CA (scep.rs): its bindings, the certificates they enrolled, and its RA keys.
+        db.ensure_schema(scep::SCHEMA)?;
         db.add_column("cas", "acme_preauthorize", "INTEGER")?;
         // The device attestations a CA's ACME server takes, and what a device's attestation proved
         // (acme/attest.rs).

@@ -188,6 +188,9 @@ pub fn router(s: Arc<Secrets>) -> Router {
         .route(&format!("{P}/cas/{{id}}/est/bindings/{{binding}}"), axum::routing::delete(revoke_est_binding).patch(edit_est_binding))
         .route(&format!("{P}/cas/{{id}}/est/proxies"), post(add_est_proxy))
         .route(&format!("{P}/cas/{{id}}/est/proxies/{{proxy}}"), axum::routing::delete(remove_est_proxy))
+        .route(&format!("{P}/cas/{{id}}/scep"), get(scep_settings))
+        .route(&format!("{P}/cas/{{id}}/scep/bindings"), post(add_scep_binding))
+        .route(&format!("{P}/cas/{{id}}/scep/bindings/{{binding}}"), axum::routing::delete(revoke_scep_binding))
         .route("/v1/secrets/crl/{id}", get(crl))
         .route("/v1/secrets/ocsp/{id}", post(ocsp_post).layer(axum::extract::DefaultBodyLimit::max(crate::ocsp::REQUEST_MAX)))
         .route("/v1/secrets/ocsp/{id}/{*request}", get(ocsp_get))
@@ -226,6 +229,7 @@ pub fn router(s: Arc<Secrets>) -> Router {
         .route("/v1/secrets/value-requests/{token}/answer", post(answer_value_request))
         .merge(crate::acme::routes())
         .merge(crate::est::routes())
+        .merge(crate::scep::routes())
         // A deployment key that opens none of the store's data keys serves nothing (lib.rs).
         .route_layer(axum::middleware::from_fn_with_state(s.clone(), refuse_wrong_key))
         .with_state(s)
@@ -2262,6 +2266,25 @@ async fn remove_est_proxy(State(s): S, Who(c): Who, Path((project, id, proxy)): 
 
 async fn revoke_est_binding(State(s): S, Who(c): Who, Path((project, id, binding)): Path<(String, String, String)>) -> crate::Result<Response> {
     blocking(s, move |s| s.revoke_est_binding(&project, &id, &binding, &c)).await?;
+    Ok(StatusCode::NO_CONTENT.into_response())
+}
+
+/// A CA's SCEP URL, bindings and RA certificate.
+async fn scep_settings(State(s): S, Who(c): Who, Path((project, id)): Path<(String, String)>) -> crate::Result<Response> {
+    Ok(ok(blocking(s, move |s| s.scep_settings(&project, &id, &c)).await?))
+}
+
+/// A new SCEP binding, or with `count` a list of one-time ones: their challenges (or a webhook's
+/// secret) are in this answer only.
+async fn add_scep_binding(State(s): S, Who(c): Who, Path((project, id)): Path<(String, String)>, b: Bytes) -> crate::Result<Response> {
+    let n: crate::scep::NewBinding = body(&b)?;
+    let batch = n.count.is_some();
+    let mut made = blocking(s, move |s| s.add_scep_binding(&project, &id, n, &c)).await?;
+    Ok(secret_response(if batch { created(made) } else { created(made.pop().ok_or_else(|| crate::Error::Internal("no SCEP binding made".into()))?) }))
+}
+
+async fn revoke_scep_binding(State(s): S, Who(c): Who, Path((project, id, binding)): Path<(String, String, String)>) -> crate::Result<Response> {
+    blocking(s, move |s| s.revoke_scep_binding(&project, &id, &binding, &c)).await?;
     Ok(StatusCode::NO_CONTENT.into_response())
 }
 
