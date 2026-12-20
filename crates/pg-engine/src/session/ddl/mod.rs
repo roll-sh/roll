@@ -333,7 +333,7 @@ pub(crate) struct Ddl<'c, 'a> {
     /// The rows of a table in `laid_out` keyed by row ids, as its rewrite wrote them (data
     /// key and row, in key order, which is the heap's): what the end of the ALTER measures
     /// it and its indexes from (`reindexed`), instead of reading and decoding them again.
-    pub laid_out_rows: Vec<(u32, Vec<(Vec<u8>, Row)>)>,
+    pub laid_out_rows: Vec<(u32, table::RewrittenRows)>,
     /// What ALTER COLUMN TYPE re-creates (ATPostAlterTypeCleanup), per altered table in
     /// work-queue order: the constraints (owner table, oid) in changedConstraintOids order,
     /// and the plain indexes.
