@@ -34985,6 +34985,21 @@ the later arms; the counts are the server cgroup's user instructions, and the n1
 
 18.6: CLUSTER 8.9 G (`bench/maint.sh`).
 
+## CLUSTER reuses its rows for parallel btree builds (cand/a364, 2026-12-20)
+
+| Plain dist, format 4, `CLUSTER m USING m_a` | Base 1 | New 1 | New 2 | Base 2 |
+|---|---:|---:|---:|---:|
+| Server cgroup G user instructions through 3 quiet seconds | 32.983 | 11.387 | 11.390 | 44.582 |
+| Peak anon + shmem, MiB sampled every 200 ms | 594.9 | 377.0 | 372.4 | 596.7 |
+| VmHWM, MiB | 629.6 | 416.0 | 416.5 | 628.7 |
+
+| Conditions | Reading |
+|---|---|
+| Builds | `tools/dist.sh`, base `9c550d698d`, new `0d2083266b` before clean replay as `267bf91478` |
+| Input | `maint3.sh`, 1M rows COPY, indexes on a and id, 10% deleted, CHECKPOINT, fresh copy per arm |
+| Lane B | 7.11 foreign cores, over 1.0 limit. Diagnostic instruction counts only. Second base high for unknown reason. First base agrees with profiled 32.988 G. |
+| PostgreSQL 18.6 | 8.9 G earlier reference, 9.031 G here at 2.07 foreign cores |
+
 ## Static result types: the TPC-H 22 (2026-12-20, agent 352)
 
 b50 = origin `b87a427ab4`, n50 = `7a466b5102` (cand/a352-50 on it). TPC-H SF1 on lane C (362's `tpch.sh`, copied to
