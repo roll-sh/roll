@@ -338,6 +338,20 @@ impl Ddl<'_, '_> {
             local = Some(all_rows);
             if estimated {
                 self.sampled_counts(t, all_rows);
+            } else {
+                // do_analyze_rel updates index statistics even after VACUUM,
+                // which can skip btree cleanup entirely. A non-partial index
+                // has one entry per live row, regardless of dead entries.
+                for oid in t.indexes.iter().chain(&t.pkey_index) {
+                    if let Some(ix) = self.cat.indexes.get(oid)
+                        && !ix.not_ready && ix.predicate.is_none()
+                        && let Some(pages) = crate::exec::sizing::btree_blocks(t.oid, *oid, &self.ctx.sess.db)
+                    {
+                        self.cat.relstats.insert(*oid, RelStats {
+                            pages: pages as i32, tuples: all_rows as f64, allvisible: 0, allfrozen: 0,
+                        });
+                    }
+                }
             }
         }
         // (Sampled by pages: the table's rows all the same.)

@@ -607,6 +607,23 @@ fn integer_key_builds_read_stored_rows() {
     });
 }
 
+#[test]
+fn analyze_after_load_counts_indexes_without_cleanup() {
+    let dir = tempfile::tempdir().unwrap();
+    let eng = open(dir.path());
+    let mut s = eng.connect(1, "postgres", "postgres", "t").unwrap();
+    run(&mut s, "CREATE TABLE loaded (k int PRIMARY KEY, v int) WITH (autovacuum_enabled = off);
+        CREATE INDEX loaded_v ON loaded (v);
+        INSERT INTO loaded SELECT k, k % 7 FROM generate_series(1, 2000) k;
+        VACUUM ANALYZE loaded");
+    for (n, vacuum) in [(2000, ""), (1900, "DELETE FROM loaded WHERE k <= 100;\nVACUUM (ANALYZE, INDEX_CLEANUP OFF) loaded")] {
+        run(&mut s, vacuum);
+        let q = format!("SELECT count(*) FROM pg_class WHERE relname IN ('loaded_pkey','loaded_v')
+            AND reltuples = {n} AND relpages > 1 AND relpages * 8192 = pg_relation_size(oid)");
+        assert_eq!(rows(&mut s, &q), ["[Int8(2)]"]);
+    }
+}
+
 /// A savepoint forces the row-at-a-time build. Compare its entire btree image
 /// (prefix sizes, postings and TIDs included) with both sorted-run builds.
 #[test]
