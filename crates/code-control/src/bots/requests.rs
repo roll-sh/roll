@@ -446,8 +446,9 @@ pub(crate) fn request_json(code: &Code, r: &RequestRow) -> Value {
         if r.kind == "question" && thread_request.is_none() {
             v["turn"] = json!(r.answer_turn);
         }
-        if p["data"]["parked"] == true {
-            v["turn"] = code.db.sql().query_row("SELECT id FROM bot_turns WHERE key = ?", [format!("resume:{}", r.id)], |x| x.get::<_, String>(0)).optional().ok().flatten().map_or(Value::Null, Value::from);
+        // The follow-up a yes to it queued (§5.14, "Parked steps").
+        if !p["data"]["resumed"].is_null() {
+            v["turn"] = p["data"]["resumed"].clone();
         }
         v
     });
@@ -604,7 +605,6 @@ async fn answer(State(code): State<Arc<Code>>, caller: Caller, via: Via, Path((o
     // A call on roll's platform that asked (§5.14): the person decides its approval in roll-access,
     // as themselves, before the card says so. Approved, a call still waiting runs now; one the bot
     // sends again with the approval runs once (a later turn of the chat takes it over).
-    let mut platform_state: Option<String> = None;
     if r.kind == "approval" && r.payload["data"]["for"] == "platform" {
         let Some(approval) = r.payload["data"]["approval"].as_str() else { return Err(not_found()) };
         // A crossing's card (§4.5) is answered `space:<owner>` or `decline`, as a placement card is.
@@ -620,9 +620,6 @@ async fn answer(State(code): State<Arc<Code>>, caller: Caller, via: Via, Path((o
             super::platform::check_crossing(&code, &bot.id, &r.payload["data"])?;
         }
         super::platform::decide(&code, approval, yes, &me)?;
-        // What roll-access says now (`approved`, or still `pending` for another person's yes): a
-        // turn that ended on it carries on only once it's approved (§5.12).
-        platform_state = code.platform.get().and_then(|p| p.approval(approval)).and_then(|a| a["state"].as_str().map(str::to_string));
     }
     // A profile secret's card is `saved` only once the key is in the person's own project (§7.9).
     if r.kind == "approval" && r.payload["data"]["for"] == "profile_secret" && option.as_deref() == Some("saved") {
@@ -781,11 +778,13 @@ async fn answer(State(code): State<Arc<Code>>, caller: Caller, via: Via, Path((o
                 }
             }
         }
-        if cur.kind == "approval"
-            && purpose == super::parked::PLATFORM
-            && let Some(state) = &platform_state
-        {
-            kept.extend(super::parked::answered(c, &code, &mut promised, &bot, &cur, state, &me)?);
+        // A turn that ended waiting on its cards (§5.14, "Parked steps"): each card resolving
+        // looks at them all again. A platform yes counts once roll-access says it's approved (a
+        // policy that wants two people's yes isn't, after the first); a change to bots on its
+        // yes is made below, with its follow-up in the change's own write.
+        let made_below = purpose == super::parked::MANAGE && option.as_deref() == Some("approve");
+        if cur.kind == "approval" && [super::parked::PLATFORM, super::parked::MANAGE].contains(&purpose.as_str()) && !made_below {
+            kept.extend(super::parked::answered(c, &code, &mut promised, &bot, &cur)?);
         }
         // Its event first. A failed action rolls back the answer with it.
         let mut all: Vec<Kept> = super::events::request(c, &mut promised, &cur.session, "answered", &cur.id)?.into_iter().collect();
@@ -797,15 +796,14 @@ async fn answer(State(code): State<Arc<Code>>, caller: Caller, via: Via, Path((o
     emit_comments(&code, &mut promised, kept);
     // A bot's change that waited for the person (§4.4): theirs to make now, through its route.
     if !expired && r.kind == "approval" && r.payload["data"]["for"] == "manage" && option.as_deref() == Some("approve") {
-        super::manage::approved(&code, &caller, &r.payload["data"]).await?;
-        // Made: a turn that ended parked on it carries on (§5.14, "Parked steps").
-        // The change is made either way: a carry-on that couldn't be queued is logged, not the
-        // person's error.
-        if let Some(card) = by_id(&code, &id)?
-            && let Err(e) = code.in_write(|c, p| super::parked::answered(c, &code, p, &bot, &card, "approved", &me))
-        {
-            tracing::warn!(error = %e, request = %id, "a parked turn's carry-on after a change to bots");
+        // Made with the card's outcome and its turn's follow-up in one write (§5.14); one that
+        // can't be made says so on the card and in the follow-up, and to the person.
+        let card = by_id(&code, &id)?.ok_or_else(not_found)?;
+        let made = super::parked::manage_approved(&code, &caller, &bot, &card).await;
+        if made.is_err() {
+            code.push_bot_session(&r.session);
         }
+        made?;
     }
     if !expired && r.kind == "approval" && r.payload["data"]["for"] == "profile_confirm" {
         super::profile::push(&code, r.for_user.as_deref().unwrap_or(&me));

@@ -1408,6 +1408,7 @@ pub(crate) async fn edit(State(code): S, caller: Caller, Path((owner, handle)): 
             super::platform::save(c, &b.id, s, &actor)?;
         }
         audit(c, &o.id, Some(&b.id), &actor, "edited", &json!({ "fields": changed }))?;
+        super::parked::ride_along(c)?;
         if let Some(a) = &acting {
             let kind = if a.bot.id == b.id { "self.updated" } else { "bot.updated" };
             super::manage::receipt(c, a, kind, &b.id, &super::manage::edit_text(a, &b, &changed), &undo)?;
@@ -1487,6 +1488,8 @@ pub(crate) fn delete_bot(code: &Arc<Code>, b: &BotRow, actor: &str) -> Result<()
         c.execute("DELETE FROM bots WHERE id = ?", [b.id.as_str()])?;
         let revoked = super::gateway::revoke_on(c, super::gateway::Keys::Bot(&b.id))?;
         audit(c, &o_id, Some(&b.id), actor, "deleted", &json!({ "handle": b.handle }))?;
+        // A person's yes to a bot's card made this: its follow-up, in this write (§5.14).
+        super::parked::ride_along(c)?;
         Ok::<_, Error>(revoked)
     })?;
     // A turn that started while it was being deleted: its grant goes now.
@@ -1537,6 +1540,7 @@ pub(crate) async fn set_access(State(code): S, caller: Caller, Path((owner, hand
             AccessInput::Selected(rows) => json!({ "mode": "selected", "repos": rows.iter().map(|(r, l)| json!({ "repo": r, "level": l })).collect::<Vec<_>>() }),
         };
         audit(c, &o.id, Some(&b.id), &actor, "access", &detail)?;
+        super::parked::ride_along(c)?;
         Ok::<_, Error>(())
     })?;
     let saved = super::bot_by_id(code.db.sql(), &b.id)?.ok_or_else(|| Error::NotFound(format!("bot {handle}")))?;

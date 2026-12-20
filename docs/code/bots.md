@@ -1482,15 +1482,16 @@ staging" has to finish without anyone there. Five things make that work.
   2. In the write that ends the turn (its report, or its run ending without one), with such a
      card open, it ends `done` with reason `parked`, and its reply is "Waiting on @ana: <what>."
      (every open card's, `; ` between them)
-     The decision is made in that same write, so it can't race the card. The report goes to the
-     chat's latest Slack or Discord thread (`chat_bot_threads`) when it has one, as a chat-asked
-     turn's report does. The turn holds nothing while it waits: no run, no plan slot, no budget
+     The decision is made in that same write, so it can't race the card. The report goes to a
+     Slack or Discord thread only when the turn itself was asked from one (its own `chat_thread`;
+     never the chat's latest thread: a private report would land in a shared channel). The turn holds nothing while it waits: no run, no plan slot, no budget
      reservation (§6.6). The routine's next firing skips while the card is open ("Skipped: the
      last run waits on @ana."), and the routine's `waiting` says whom on, and what. Only its
      maker and the bot's admins see `waiting`: the card's words are the maker's.
   3. A turn that ended on a card carries on only once roll-access says its approval is
      `approved`. Under a policy that wants two people's yes, the first yes leaves it `pending`.
-     Then one carry-on turn (origin `carry_on`, key `resume:<request>`) is queued in the chat with
+     Then one carry-on turn (origin `carry_on`, key `resume:<request>`; one for every card answered
+     since, "Parked steps" in §5.14) is queued in the chat with
      its `bot_inbox` row: the durable wake-up, never the broadcast channel. That happens in the
      write that answers the card, or in the one that follows a decision made elsewhere (the
      approvals page, chat, the CLI). Its words are roll's: "@ana approved <what> (approval apr_…).
@@ -1804,18 +1805,36 @@ the platform that asks (a crossing between spaces too), and a change to bots tha
    are the existing cards, still open in the chat and in Needs you; under the report, the chat
    links each ("Waits on your yes: …"). An attended turn parks only in a chat: on a change or an
    issue, the person's next mention goes on, as before.
-3. **A yes wakes it.** Each card's yes queues one carry-on (`resume:<card>`, origin `carry_on`) in
-   the chat with its `bot_inbox` row, in the write that answers the card (a manage card: in the
-   write after roll made the change as the person, only when that worked), or in the one that
-   follows a decision made elsewhere. It continues the parked turn's conversation, carries its
-   flow marks and its person and grant (`carries`), and is attended exactly when the parked turn
-   was. Its words are roll's: the platform call again with its approval, or "roll made that change
-   as them. Finish what depended on it, then report." Its prompt says why it runs ("a step parked on
-   a person's yes, and the yes came"). It reports once more. A no runs nothing; a card past its
-   deadline expires, and the carry-on never comes.
-4. **Nothing else moves.** What asks today still asks; standing approvals cover what they did
-   (§5.12); a turn holding outside text gets no new rights (the carry-on carries its marks); grants
-   are looked up on every request; the carry-on acts within the person's rights then.
+3. **A yes wakes it.** Whenever one of an ended turn's cards resolves, every card of it answered
+   since is weighed again (`parked::carry_on`), and one follow-up (`resume:<first card>`, origin
+   `carry_on`) takes all that are ready: a platform ask roll-access calls `approved` (read again
+   then), and a change to bots roll made, or couldn't. Each card it takes says so
+   (`data.resumed`), so none is carried twice and none is stranded behind another still open. It's
+   queued in the chat with its `bot_inbox` row: in the write that answers a platform card, or in
+   the one that follows a decision made elsewhere; for a change to bots, in **the change's own
+   write** (`parked::ride_along` in each route's write: deleting, access, leading, a routine's),
+   with the card's outcome (`data.change`). A change that can't be made (its bot or routine gone:
+   409 `gone`; the person's rights changed) says why on the card and in the follow-up ("…, but it
+   didn't happen: …"), and to the person. Its words are roll's, a line per card: the platform call
+   again with its approval, or "roll made that change as them", then "Then finish what depended on
+   it and report." Its prompt says why it runs ("a step parked on a person's yes, and the yes
+   came"). It reports once more. A no runs nothing; a card past its deadline expires.
+4. **No one waits on the follow-up.** It's unattended for every rule a waiting person decides: it
+   changes no bots (§4.4) and takes no goal. It's paid as the turn it follows was
+   (`bot_turns.pays_attended`: the credential, caps and pacing of a person's ask, §3.4, §6.6, §7.5),
+   for the same asker (their plan, their gateway limits), in the same exchange root (one ask's
+   limits, §5.10, never a fresh count), and it reports to a Slack or Discord thread only when the
+   turn it follows itself did.
+5. **What it read holds.** A turn that reads outside text keeps that for good on the turn
+   (`bot_turns.untrusted`, set when its token is marked or its grant narrows), not only while the
+   flow guard's hour-long marks live. A follow-up starts from it: untrusted rules (every change
+   asks), no `reveal`, none of the person's own connections, however long the yes took.
+6. **A stopped turn's cards are gone.** Stopping a turn withdraws its cards. A withdrawn or expired
+   card is no one's to decide: an answer is 409, a decision made elsewhere changes nothing, and no
+   follow-up comes for a stopped turn.
+7. **Nothing else moves.** What asks today still asks; standing approvals cover what they did
+   (§5.12); grants are looked up on every request; the follow-up acts within the person's rights
+   then.
 
 **Receipts.** A create route a turn's grant called that answers its new resource's id is a receipt
 on the turn (`GrantEvents::created` → `Code::platform_created`): `Turn.actions` row

@@ -193,9 +193,13 @@ pub(crate) fn approval(code: &Code, a: &Acting, target: &BotRow, action: &str, t
     super::requests::approval(code, &a.turn.session, &a.turn.id, &a.turn.principal, &payload, None, &key)
 }
 
-/// After a person approved a request of [`approval`]'s: the change, through its route, as them.
+/// After a person approved a request of [`approval`]'s: the change, through its route, as them. A
+/// bot that's gone since is an error (409 `gone`): nothing changed (§5.14).
 pub(crate) async fn approved(code: &Arc<Code>, caller: &Caller, data: &Value) -> Result<()> {
-    let Some(bot) = data["bot"].as_str().and_then(|b| bot_by_id(code.db.sql(), b).ok().flatten()) else { return Ok(()) };
+    let Some(bot) = data["bot"].as_str().and_then(|b| bot_by_id(code.db.sql(), b).ok().flatten()) else {
+        let who = data["handles"]["bot"].as_str().unwrap_or("that bot");
+        return Err(Error::Coded(409, "gone", format!("@{who} is gone: nothing changed.")));
+    };
     let owner = code.owner_name_of(&bot.owner_id);
     let path = Path((owner, bot.handle.clone()));
     match data["action"].as_str() {

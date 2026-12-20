@@ -145,6 +145,16 @@ pub(crate) struct TurnRow {
     answer_to: Option<String>,
     /// A carry-on a person's yes to a parked card queued (`resume:<card>`, §5.14 "Parked steps").
     pub resumes: bool,
+    /// Paid as an attended turn: a parked turn's follow-up, which no one waits on (§5.14).
+    pub pays_attended: bool,
+}
+
+impl TurnRow {
+    /// Whether it's paid, capped and paced as a person's live ask (§3.4, §6.6, §7.5): an attended
+    /// turn, or the follow-up of one.
+    pub(crate) fn paid_as_attended(&self) -> bool {
+        self.attended || self.pays_attended
+    }
 }
 
 /// A session's row, as the steps read it.
@@ -160,7 +170,7 @@ pub(crate) struct SessionRow {
     pub thread_id: Option<String>,
 }
 
-const TURN_COLS: &str = "t.id, t.session_id, t.asked_by, t.principal, t.attended, t.message, t.model, t.state, t.report, t.steers, t.stopped_by, t.automation_run, t.thread_id, t.run_id, t.created_at, t.started_at, t.origin, t.choice, t.credential, t.key";
+const TURN_COLS: &str = "t.id, t.session_id, t.asked_by, t.principal, t.attended, t.message, t.model, t.state, t.report, t.steers, t.stopped_by, t.automation_run, t.thread_id, t.run_id, t.created_at, t.started_at, t.origin, t.choice, t.credential, t.key, t.pays_attended";
 
 fn turn_row(r: &code_sql::Row<'_>) -> code_sql::Result<TurnRow> {
     Ok(TurnRow {
@@ -185,6 +195,7 @@ fn turn_row(r: &code_sql::Row<'_>) -> code_sql::Result<TurnRow> {
         credential: r.get(18)?,
         answer_to: r.get::<_, String>(19)?.strip_prefix("answer:").map(str::to_owned),
         resumes: r.get::<_, String>(19)?.starts_with("resume:"),
+        pays_attended: r.get::<_, i64>(20)? != 0,
     })
 }
 
