@@ -34848,3 +34848,44 @@ the later arms; the counts are the server cgroup's user instructions, and the n1
 | VACUUM FULL m | 15.202 / 15.198 G | 15.193 / 15.192 G | 0.999 |
 
 18.6: CLUSTER 8.9 G (`bench/maint.sh`).
+
+## Static result types: the TPC-H 22 (2026-12-20, agent 352)
+
+b50 = origin `b87a427ab4`, n50 = `7a466b5102` (cand/a352-50 on it). TPC-H SF1 on lane C (362's `tpch.sh`, copied to
+`~/.cache/a352/tb`), plain dist each (`tools/dist.sh`), passes B/N/N/B, each pass rerun up to three times while a train or
+full suite was active; `pair22.py`, G user instructions of the server's cgroup a query, 6 passes an arm. Window
+03:00-03:45 UTC: **every pass overlapped a train or a full suite** (the runs ran on lane C's own CPUs; the arms agree
+with themselves to 0.15% except q11 and q13), so read deltas under 0.25% as noise.
+
+| query | b50 | n50 | n50 / b50 |
+|---|---:|---:|---:|
+| q01 | 5.9125 / 5.9126 | 5.9124 / 5.9123 | -0.00% |
+| q02 | 1.5366 / 1.5362 | 1.5359 / 1.5362 | -0.02% |
+| q03 | 3.2224 / 3.2225 | 3.2227 / 3.2222 | +0.00% |
+| q04 | 0.9203 / 0.9199 | 0.9200 / 0.9199 | -0.02% |
+| q05 | 1.7753 / 1.7753 | 1.7749 / 1.7754 | -0.01% |
+| q06 | 2.6952 / 2.6952 | 2.6950 / 2.6951 | -0.00% |
+| q07 | 2.1679 / 2.1679 | 2.1675 / 2.1674 | -0.02% |
+| q08 | 0.9971 / 0.9956 | 0.9955 / 0.9958 | -0.07% |
+| q09 | 6.7869 / 6.7840 | 6.7837 / 6.7829 | -0.03% |
+| q10 | 4.2313 / 4.2346 | 4.2318 / 4.2253 | -0.10% |
+| q11 | 0.4768 / 0.4779 | 0.4774 / 0.4761 | -0.13% |
+| q12 | 5.7014 / 5.7010 | 5.6996 / 5.7053 | +0.02% |
+| q13 | 3.5302 / 3.5435 | 3.5084 / 3.5134 | -0.73% |
+| q14 | 0.9681 / 0.9681 | 0.9684 / 0.9689 | +0.05% |
+| q15 | 1.0552 / 1.0552 | 1.0553 / 1.0555 | +0.02% |
+| q16 | 1.9652 / 1.9630 | 1.9641 / 1.9651 | +0.03% |
+| q17 | 1.3180 / 1.3177 | 1.3197 / 1.3191 | +0.12% |
+| q18 | 13.8706 / 13.8731 | 13.8499 / 13.8495 | -0.16% |
+| q19 | 0.3591 / 0.3596 | 0.3586 / 0.3585 | -0.21% |
+| q20 | 0.5365 / 0.5365 | 0.5366 / 0.5366 | +0.02% |
+| q21 | 4.6793 / 4.6779 | 4.6780 / 4.6787 | -0.00% |
+| q22 | 0.4459 / 0.4458 | 0.4459 / 0.4461 | +0.03% |
+| 22 | 65.157 | 65.103 | -0.08% |
+
+All 22 results hash equal between the arms. Nothing is slower past 0.25% (most: q17 +0.12%). The largest move,
+q13 -0.73%, has no cause in the change: q13 is the noisiest query here (b50's own two figures differ by 0.38%), and the
+only executor edit, `agg::through_projection` keeping the outer column's type when the projection below has the
+column untyped, does not reach its plan's kernels (`kernel::compile` ignores a column's type; `count(o_orderkey)` and
+its `c_custkey` key are bare columns). The rest of cand/a352-50 is binder and result-type reporting, paid once a
+statement. Read it as noise until a quiet pair says otherwise.
