@@ -1,11 +1,13 @@
 import { CircleCheck, CircleDot, GitMerge, GitPullRequest, GitPullRequestClosed, Milestone as MilestoneIcon } from "lucide-react";
+import { useNavigate, useSearch } from "@tanstack/react-router";
 import { useCallback, useEffect, useState } from "react";
 import { confirmAction } from "@/components/confirm-dialog";
 import { Link } from "@/components/link";
 import { changeHref, milestoneHref, milestonesHref, workHref } from "@/components/repo/paths";
 import { Connecting } from "@/components/loading";
 import { btn, input, primary } from "@/components/ui";
-import { codeApi, type Change, type Milestone, type MilestoneInput, type WorkItem } from "@/lib/code-api";
+import { codeApi, type Change, type Milestone, type MilestoneInput, type Repo, type WorkItem } from "@/lib/code-api";
+import { canChange, useViewer } from "@/lib/viewer";
 import { ago } from "@/lib/time";
 import { Markdown } from "./markdown";
 
@@ -31,7 +33,8 @@ export function dueText(m: Pick<Milestone, "due_on" | "state">, today: string): 
   return { text: `Due by ${shown}`, late: false };
 }
 
-const todayUtc = () => new Date().toISOString().slice(0, 10);
+/** Today where the viewer is, `YYYY-MM-DD` (a milestone due today isn't past due west of UTC). */
+const todayHere = () => new Date().toLocaleDateString("en-CA");
 
 function Progress({ m }: { m: Milestone }) {
   const p = progress(m);
@@ -65,7 +68,7 @@ export function MilestonesList({ repo, closed, writer }: { repo: string; closed:
     );
   }, [repo, closed]);
   useEffect(load, [load]);
-  const today = todayUtc();
+  const today = todayHere();
   const tab = (on: boolean) => `inline-flex items-center gap-1.5 text-[13px] ${on ? "font-medium text-fg" : "text-muted hover:text-fg"}`;
   return (
     <div className="mx-auto max-w-4xl space-y-5">
@@ -282,7 +285,7 @@ export function MilestoneView({ repo, number, writer, editing, onEdit }: { repo:
       </div>
     );
   }
-  const due = dueText(m, todayUtc());
+  const due = dueText(m, todayHere());
   const rows = [
     ...(items?.work ?? []).map((w) => ({ key: w.id, open: w.state !== "done" && w.state !== "closed", kind: "work" as const, w })),
     ...(items?.changes ?? []).map((c) => ({ key: c.id, open: c.state !== "landed" && c.state !== "closed", kind: "change" as const, c })),
@@ -350,5 +353,49 @@ export function MilestoneView({ repo, number, writer, editing, onEdit }: { repo:
         )}
       </section>
     </div>
+  );
+}
+
+/** The milestones pages by their address after `milestones/` (`rest`): "" the list, "new" the
+ *  form, a number one milestone; anything else isn't a page. */
+export function MilestonesPage({ repo, rest }: { repo: Repo; rest: string }) {
+  const search = useSearch({ strict: false }) as { state?: unknown; edit?: unknown };
+  const navigate = useNavigate();
+  const writer = canChange(useViewer(), repo);
+  const full = repo.full_name;
+  if (!rest) return <MilestonesList repo={full} closed={search.state === "closed"} writer={writer} />;
+  if (rest === "new") {
+    return (
+      <div className="mx-auto max-w-3xl space-y-4">
+        <h1 className="text-[20px] font-semibold tracking-[-0.04em]">New milestone</h1>
+        {writer ? (
+          <MilestoneForm repo={full} onCancel={() => void navigate({ href: milestonesHref(full) })} onSaved={(m) => void navigate({ href: milestoneHref(full, m.number) })} />
+        ) : (
+          <p className="text-[13.5px] text-muted">Milestones are made by the people who write to {repo.name}.</p>
+        )}
+      </div>
+    );
+  }
+  if (!/^\d+$/.test(rest)) {
+    return (
+      <div className="mx-auto max-w-md py-16 text-center">
+        <h2 className="text-[18px] font-semibold tracking-[-0.03em]">There's no such milestones page</h2>
+        <Link href={milestonesHref(full)} className="mt-4 inline-block text-[13px] text-accent hover:underline">
+          All milestones
+        </Link>
+      </div>
+    );
+  }
+  const number = Number(rest);
+  const edit = search.edit;
+  return (
+    <MilestoneView
+      key={number}
+      repo={full}
+      number={number}
+      writer={writer}
+      editing={edit === 1 || edit === "1" || edit === true}
+      onEdit={(on) => void navigate({ href: on ? `${milestoneHref(full, number)}?edit=1` : milestoneHref(full, number), replace: true })}
+    />
   );
 }

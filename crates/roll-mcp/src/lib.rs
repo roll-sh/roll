@@ -2240,7 +2240,7 @@ async fn call_as(ctx: &Arc<Ctx>, name: &str, args: Value, quiet: Option<&str>, v
         result["content"] = json!([{ "type": "text", "text": notice }]);
     }
     // Before lockdown takes outside text out: what reaches the model is what marks the grant.
-    mark_flow(ctx, name, &result, outside, from).await;
+    mark_flow(ctx, name, &args, &result, outside, from).await;
     if ctx.lockdown && lockdown::withhold(&mut result["structuredContent"]) + lockdown::withhold_fields(&mut result["structuredContent"], outside) > 0 {
         let mut text = text::answer(name, result["structuredContent"].clone(), narrowing.as_deref()).0;
         if !matches!(from, AnswerFrom::Upstream(_)) && (tools::answers_data(name) || lockdown::holds_outside(&result["structuredContent"])) {
@@ -2360,7 +2360,7 @@ fn egress(ctx: &Ctx, name: &str) -> bool {
 /// revealed value, any answer of an upstream that roll signs in to, whatever its tool was pinned
 /// as), with where it came from (roll, or the upstream). A person's session is a person, and the
 /// operator holds no grant: neither is marked. Refusals mark nothing.
-async fn mark_flow(ctx: &Ctx, name: &str, result: &Value, outside: &[&str], from: AnswerFrom<'_>) {
+async fn mark_flow(ctx: &Ctx, name: &str, args: &Value, result: &Value, outside: &[&str], from: AnswerFrom<'_>) {
     let (Principal::Grant(g), Some(access)) = (&ctx.principal, &ctx.m.config.access) else { return };
     if g.kind == roll_auth::GrantKind::Session || result["isError"] == true || result["structuredContent"]["status"] == "approval_pending" {
         return;
@@ -2396,8 +2396,15 @@ async fn mark_flow(ctx: &Ctx, name: &str, result: &Value, outside: &[&str], from
         };
         access.mark(&g.id, roll_access::flow::Mark::Untrusted, &what).await;
     }
-    let source = match from {
-        AnswerFrom::Upstream(o) => roll_access::flow::Mark::Private(&o.upstream),
+    // What roll apps answered about one service is that service's (docs/mcp.md, "Flow guard", "A
+    // service's own deploy"): its own deploy can go on after reading it.
+    let service = match from {
+        AnswerFrom::Roll(t) => service_read(t, args),
+        _ => None,
+    };
+    let source = match (&from, &service) {
+        (AnswerFrom::Upstream(o), _) => roll_access::flow::Mark::Private(&o.upstream),
+        (_, Some(s)) => roll_access::flow::Mark::Private(s),
         _ => roll_access::flow::Mark::Private(roll_access::flow::ROLL),
     };
     if let Some(what) = sensitive {
@@ -2405,6 +2412,13 @@ async fn mark_flow(ctx: &Ctx, name: &str, result: &Value, outside: &[&str], from
     } else if private {
         access.mark(&g.id, source, name).await;
     }
+}
+
+/// The private mark's source for a roll apps tool about one service (a route under
+/// `/v1/apps/services/{service}`): `apps:<service>`, as the call named it.
+fn service_read(t: &tools::Tool, args: &Value) -> Option<String> {
+    let service = args["service"].as_str().filter(|s| !s.is_empty())?;
+    (t.product == "apps" && t.path.starts_with("/v1/apps/services/{service}")).then(|| roll_access::flow::service_source(service))
 }
 
 /// Whether an answer has one of `fields` (a tool's `outside` ones) with something in it.
@@ -2706,6 +2720,14 @@ async fn run(ctx: &Arc<Ctx>, t: &tools::Tool, args: &Value, ext: Extensions, via
     }
     for (k, v) in &built.headers {
         req = req.header(*k, v);
+    }
+    // A connection's own `X-Roll-Project` is where a tool that makes something puts it when the
+    // call names no `workspace_project` (a bot's turn's platform server: its project, docs/code/bots.md §5.14).
+    if !built.headers.iter().any(|(k, _)| k.eq_ignore_ascii_case("x-roll-project"))
+        && t.params.iter().any(|p| p.at == tools::At::Header("x-roll-project"))
+        && let Some(v) = ctx.headers.get("x-roll-project")
+    {
+        req = req.header("x-roll-project", v);
     }
     let req = match built.body {
         tools::Built::None => req.body(Body::empty()),

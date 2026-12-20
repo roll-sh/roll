@@ -867,7 +867,7 @@ async fn the_docker_backend_runs_hardened_containers() {
     let old = inspect(&name, "{{.Id}}");
     updated.update_image(&name, &spec, true).await.unwrap();
     assert_ne!(inspect(&name, "{{.Id}}"), old);
-    assert_eq!(updated.inspect(&name).await.unwrap(), (BackendState::Running, Some(BackendImage { name: updated.image().unwrap().into(), pending: false })));
+    assert_eq!(updated.inspect(&name).await.unwrap(), (BackendState::Running, Some(BackendImage { name: updated.image().unwrap(), pending: false })));
     assert_eq!(exec("cat /home/roll/marker"), b"kept\n");
     let env = inspect(&name, "{{json .Config.Env}}");
     assert!(env.contains("ROLL_AGENT_TOKEN=rlm_docker_test") && env.contains("ANTHROPIC_API_KEY=sk-ant-x"));
@@ -1670,7 +1670,8 @@ async fn machines_prices_are_their_list_prices() {
 
 /// `ROLL_MACHINES_API_KEY` makes the machines backend the default, with its
 /// sizes and no money of its own (no markup, rates or size costs: roll billing's prices); no
-/// region (there are none); its image must be pinned by digest; a `vm` size runs only there, and
+/// region (there are none); its image must be pinned by digest, and a newer one is read from
+/// `ROLL_MACHINES_IMAGE_FROM` (else `ROLL_SWAP_SOURCE`); a `vm` size runs only there, and
 /// there a size's disk is at most what machines allows its memory (64 GB up to 4 GB of memory).
 #[test]
 fn machines_config_from_the_environment() {
@@ -1700,6 +1701,15 @@ fn machines_config_from_the_environment() {
         assert!(err.contains("ROLL_MACHINES_IMAGE") && !err.contains(MK), "{err}");
     }
     assert!(SandboxConfig::from_lookup(env(vec![("ROLL_SANDBOX_BACKEND", "machines".into()), ("ROLL_MACHINES_IMAGE", IMAGE.into())])).is_err(), "needs its key");
+    // Where the deploy publishes a newer one: its own setting, else the fleet's releases, else none.
+    let from = |extra: Vec<(&'static str, String)>| {
+        let c = SandboxConfig::from_lookup(env(both.iter().cloned().chain(extra).collect())).unwrap();
+        let Some(BackendConfig::Machines(m)) = c.backend else { panic!() };
+        m.image_from
+    };
+    assert_eq!(from(vec![]), None);
+    assert_eq!(from(vec![("ROLL_SWAP_SOURCE", "s3://fleet".into())]).as_deref(), Some("s3://fleet"));
+    assert_eq!(from(vec![("ROLL_SWAP_SOURCE", "s3://fleet".into()), ("ROLL_MACHINES_IMAGE_FROM", "s3://pins/x".into())]).as_deref(), Some("s3://pins/x"));
 
     // A vm size runs only on roll's machines.
     let sizes = ("ROLL_SANDBOX_SIZES", "small=2:4:8, box=2:4:8@vm".to_string());

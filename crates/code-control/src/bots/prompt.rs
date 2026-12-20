@@ -139,6 +139,11 @@ pub(crate) struct Ask<'a> {
     pub rights: &'a BotCaller,
     /// How many agents the turn may run at once on its home (0: none, and no `agents` server).
     pub agents: i64,
+    /// roll's platform for the turn (`platform` server, §5.14), when it has it.
+    pub platform: Option<&'a super::platform::Plan>,
+    /// What its home's roll is too old to give it, in the one line its person needs
+    /// (`home_update`, "An older home").
+    pub outdated: Option<&'a str>,
     /// A chat's person (their name): the turn is part of their one ongoing chat with the bot.
     pub chat_with: Option<&'a str>,
     /// A chat's last exchanges, when its conversation couldn't go on and this turn starts a new
@@ -513,6 +518,14 @@ pub(crate) async fn build(code: &Code, a: &Ask<'_>) -> Result<(String, Value, Op
              report). At most {n} at once. Wait for each with `task_wait` (or read it with `task_status`) before you report: when your turn ends, roll stops \
              every agent you started.",
             n = a.agents,
+        ));
+    }
+    if let Some(plan) = a.platform {
+        parts.push(super::platform::prompt_block(plan));
+    }
+    if let Some(line) = a.outdated {
+        parts.push(format!(
+            "## Not on your home\n\n{line} Say that line, as it is, at the start of your report, and don't look for tools that aren't there."
         ));
     }
     // What's this turn's person's, last, after the repo's files and the bot's own (§4.5, §7.9):

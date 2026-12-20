@@ -2225,6 +2225,13 @@ others then to previews with it (`FeedbackNotes::keep_session`'s `RequestLines`)
 joins them by id as its own proxy's. Nobody else's answers carry either header, and nobody else's
 requests are kept
 (`api.rs::a_session_keepers_answers_on_a_preview_name_rolls_line_for_the_waterfall`).
+**Sign-ins** through the project's OAuth callback (docs/previews.md, "OAuth callbacks") go
+through the same port: on a `pv-` environment's own host, an app's 3xx has its `Location` wrapped
+when roll previews wraps it (`FeedbackNotes::oauth_wrap`: a trusted preview's authorize URL naming
+the callback; nothing else in the answer changes), and `/_roll/oauth/start?to=` is answered after
+the environment's gate from roll previews (`FeedbackNotes::oauth_start`: 302, else a 400 page;
+`no-store`). Other environments, a deployment's URL and roll's own answers are never asked about
+(`api.rs::a_trusted_previews_sign_in_is_wrapped_for_the_projects_callback`).
 Each browser a link lets in is its own visitor for previews' replay limits: redeeming the link
 sets a random host-only `HttpOnly` visit cookie (roll's alone, never logged) when it has none.
 It's taken out of every request to a `pv-` environment before anything else, so the app never
@@ -2333,7 +2340,12 @@ step-up environment; `api::need_fresh_on`):
   `Store::env_protected`, members' rule too: another service's production may use that database,
   so deleting this one's production changes nothing; one with data of its own copies into its
   branch and asks nothing more), and a `from_secret_ref`
-  is checked trimmed, as the copy reads it. What production runs without them is the service's settings as
+  is checked trimmed, as the copy reads it. Review 34's product gap 1 closed the way such an
+  environment comes about: a new environment has data of its own by default, so sharing
+  production's database with one (`data: "none"` on a new environment, or turning a branch off,
+  on a service that links data) asks the same ("An environment's own data"). Until it's asked for,
+  a new environment is judged as one without data of its own at rolld's gate (it isn't made yet),
+  so a developer's default rules still don't make one on a service that links data. What production runs without them is the service's settings as
   someone who could read its values left them, at the head of its branch, or its own image: a
   plain redeploy, or the deploy a landing makes, asks nothing more.
 
@@ -4005,10 +4017,13 @@ To run the other processes:
 
 ## An environment's own data
 
-A staging environment that writes to production's database isn't staging (Railway's environments
-each have their own databases; Render's and Heroku's previews make theirs). `data: "branch"` on
-an environment (`roll apps env staging --data branch`, admin) gives it a branch of each resource
-the service links, in place of the resources themselves: roll Postgres, Redis, NoSQL, storage
+A staging environment that writes to production's database isn't staging: a staging migration
+that drops a column drops production's (review 34, product gap 1). Railway's environments each
+have their own databases, Render's and Northflank's add-ons are per environment, Supabase branches
+its database per environment. So in roll a new environment other than production and previews
+gets data of its own unless it's made with `data: "none"`: `data: "branch"`
+(`roll apps env staging --data branch` asks for it on an existing one) gives it a branch of each
+resource the service links, in place of the resources themselves: roll Postgres, Redis, NoSQL, storage
 buckets, streams, queues and search clusters (a zero-copy branch of its indices), made the way roll previews branches its data (its adapters, through
 rolld's own API, so on a fleet each reaches the resource's owner):
 - **Credentials of its own:** a Postgres branch gets a role of its own (never the project's
@@ -4032,9 +4047,56 @@ named in the log, while its branches come through its apps links. roll secrets' 
 anything else (a bucket the service doesn't link, a SaaS key a rotator keeps) stay. Turning it off (`--data
 none`), deleting the environment, unlinking the database or deleting the service deletes each
 branch that no other environment still uses. Production's data is the databases themselves, and
-a preview's is roll previews' to branch: both are refused (400). It's an admin field, since a
-branch copies production's data to code the environment runs
+a preview's is roll previews' to branch: both are refused (400)
 (`api.rs::an_environment_with_its_own_data_gets_a_branch_of_each_database`).
+
+**The default** (`api.rs::a_new_environment_gets_its_own_data_unless_it_shares_production`):
+- **A new environment gets its own.** Left out of its `PUT` (a deploy that makes it, the
+  dashboard's new environment, `roll apps env`), `data` is `"branch"` for any environment but
+  production and previews (ephemeral and `pv-` ones, which roll previews branches). That holds
+  with nothing linked yet too: a database linked later gets its branch at the next deploy, never
+  production's in between. A roll Postgres branch costs nothing while it's idle (its compute
+  sleeps like any other). A template (MySQL, MongoDB, Redis, RabbitMQ) is a service of its own
+  whose every environment already holds its own data, so an app's link to it reaches its
+  environment of the same name either way. A branch that can't be made at the create (the product
+  away, its masks failing) leaves that database out, said in the log, never production's, and the
+  next deploy makes it (a deploy whose branch can't be made fails before anything starts); the
+  create never fails for it.
+- **A copy of production's, masked and subset as the project's previews are.** Each branch is
+  made in the mode roll previews' settings give that resource (their `data` and `resources`: a
+  full copy, its structure only, or a subset of its rows) and masked with the project's masks
+  (their rules, what's masked by default, the project's salt) before anything connects to it:
+  roll previews' own `Engine::masked_branch` (rolld's `Resources::branch`), never a second
+  masking in roll apps. Settings that can't be read (roll previews not started yet, or failing),
+  a mask that fails, or a resource the settings `skip`: no branch, that database left out, never
+  production's. On a node without roll previews (no roll code: `ROLL_PRODUCTS=postgres,apps`)
+  nothing masks a copy: a branch is a full one, its record says it isn't masked, and the
+  environment stays protected for members as one sharing production's is (an admin's copy, never a
+  developer's). Its branch is made again, masked, only by `--data none` then `--data branch` once
+  roll previews runs there.
+  A branch is recorded for the environment only once it's masked, and until each one is the
+  environment is protected for members (`Store::env_protected`), as one sharing production's is;
+  then it's a developer's, as a preview is. It's masked once, when it's made: a rule changed later
+  reaches it when it's made again (`--data none`, then `--data branch`), never by masking under
+  code that's running.
+- **`data` is still an admin's field** at the gate (`admin_if_field`): choosing an environment's
+  data (`"branch"` too) is the admin's; anyone else's new environment takes the default.
+- **A kind that can't be branched keeps sharing.** A service whose linked data is only kinds no
+  branch is made of (a roll tasks tenant) shares production's, said by the environment's
+  `cannot_branch` and the dashboard's line ("can't have its own yet").
+- **Sharing is the choice that needs power.** `data: "none"` (or null) on a new environment, or
+  turning a branch off, on a service that links data, hands that environment's code production's
+  databases: it asks production's check ("Permissions and MCP"), 403 "sharing production's
+  database with staging … needs reveal on production as well as deploy" for a token without
+  reveal there, `step_up_required` for a stale session. So does every other way to a lasting
+  environment that shares (review 36): a new one on a service whose linked data can't be branched
+  ("sharing production's tasks tenant with tmp …"), and `ephemeral: false` on an ephemeral
+  environment with no data of its own (keeping it, unless the same `PUT` gives it
+  `data: "branch"`), whose links a preview never got.
+- **Existing environments keep what they have.** One made before this default that shares
+  production's data isn't changed behind it: its answer says `shares_production_data: true`, the
+  dashboard shows one line on it ("Shares production's database", with "Give it its own data",
+  which is `data: "branch"`), and `roll apps env` says so.
 
 ## Edge settings as code
 
@@ -7309,6 +7371,14 @@ app installed and no roll code mirror. `git_source.rs` is the whole of it:
   carries no credentials, and goes through the same public-only client as webhooks and drains
   (`net::client`: every resolved address checked, no redirects, a timeout), plus the
   literal-address check, since an IP literal skips the resolver.
+- **Not a repository on roll code here**: a Git URL on roll's own host (its API's, its
+  dashboard's or roll code's Git address, `Sources::git_base`) is refused on create and on
+  `PATCH` (400: use `repo`), so a private repo never deploys past its checks with a login. Hosts
+  are compared as names (lowercase, IDNA-mapped, a trailing dot dropped: `roll.sh.` is
+  `roll.sh`), without the port: any port of roll's host is roll's. An IP literal of roll's host
+  isn't refused by name; it fails TLS unless the certificate names the address, and `http://` is
+  only allowed where private addresses are. A service made with one before the refusal keeps it
+  as it is (deploys, the hook and the watch don't ask again); changing its source asks.
 - **Private repositories** on GitLab, Bitbucket, Gitea or any smart-HTTP host (Render's,
   Vercel's, Netlify's): the service's own login (`PUT …/git-login`, `git_login` when it's made,
   `roll apps git-login`, Settings' "Private repository": a deploy token, an app password or an
@@ -8924,74 +8994,73 @@ one-name check outside its write; all were fixed ("Permissions and MCP", "Functi
 site"), and it put items 1–3 first.
 
 1. **A `citext` column compares as `citext`** in the table browser (review 34, the last of its finding 3 and nits; the rest landed with the browser's fresh MySQL estimate, real dates, `has_key` per source and FK links it can open). Today a filter on a `citext` column compares with `pg_catalog.=` on text, so it's case-sensitive where the column isn't: compare with the column's own `=` (its type from `fields`), or say so in the filter. *Why:* an email column in `citext` is common, and a lookup that misses by case reads as a missing row.
-2. **Staging gets its own data by default** (Railway's environments, Render's and Northflank's add-ons per environment, Supabase's branches). A new environment other than production and previews, of a service that links data, gets `data: "branch"` unless an admin chooses `none` (said in the dashboard). *Why:* today staging runs on production's database, so a staging migration that drops a column drops production's (review 34, product gap 1); it also takes the shared-database risk out of every door, not only the copy.
-3. **Tidy.**
+2. **Tidy.**
    - *With roll MCP's owner:* whether an environment's public HTML (`snippets`, `pages`, `maintenance` in `PUT …/environments/{env}`) counts as text that lands outside, as the status page does, by body field like `admin_if_field`, or why it doesn't in docs/mcp.md (review 33, finding 8), and `Store::deploys_publicly(repo)` (a production that follows the repo with no access restriction) for its `public-repo` resolver (docs/mcp-next.md item 7; review 34, finding 5). The drain's `POST` is marked now, as its `PATCH` was.
    - *With roll previews' owner:* one `no_forwarding()` for both. roll previews' (`runtime::no_forwarding`) and roll apps' (`runtime::docker::no_forwarding`, which asks the Docker daemon since review 32) are two copies of one rule: share it through a crate both use, and pass `--ipv6=false` on apps' networks too.
    - Review 31's loose ends. A saved Postgres query of two statements, saved before roll Postgres' `read_only` took one statement a call, fails on every read: mark its links stopped with a third reason (`query`), or say so once in the Data tab. Resolve a production deploy's revision once and deploy the sha `is_branch_head` saw. Name builders and their networks per home, so two rollds on one host with one project never share one. Refuse making a current mirror or split target ephemeral, or check the target at proxy time. `data.link_stopped`'s `maker` says a display name or "a token", never the kept form.
-4. *Decided 2026-12-08 (reversible); phase 3 waits on the user: where roll's compute images are published. Roll apps' thread builds the pooled URL ([docs/postgres/pooled-url.md](../postgres/pooled-url.md), "Decided").* **A pooled `DATABASE_URL`** (Neon's pooler, Supabase's Supavisor, Heroku's Connection Pooling, Render's pooling since 2026-06, Railway's one-click PgBouncer).
+3. *Decided 2026-12-08 (reversible); phase 3 waits on the user: where roll's compute images are published. Roll apps' thread builds the pooled URL ([docs/postgres/pooled-url.md](../postgres/pooled-url.md), "Decided").* **A pooled `DATABASE_URL`** (Neon's pooler, Supabase's Supavisor, Heroku's Connection Pooling, Render's pooling since 2026-06, Railway's one-click PgBouncer).
    - A compute has `max_connections` 200, and `DATABASE_URL` reaches it one to one. So an autoscaled web service, its workers and its cold starts run out in the first week; pg-proxy routes `<id>-pooler` to the compute's PgBouncer since #2317, but no link hands that URL out yet.
    - Phase 2b is on main (#2317) behind `ROLL_PG_POOLER` (off): PgBouncer in each compute on roll's image (`deploy/postgres`), its logins through a lookup the pg-engine coordinator set the rules for, and pg-proxy routing `<id>-pooler` to it. Phase 2's relay in rolld is deleted ([docs/postgres/pooled-url.md](../postgres/pooled-url.md), "Built (phase 2b)").
    - Phase 3: build and publish roll's compute image per major, pin it in `IMAGES` (`pg-control/src/config.rs`), and put `DATABASE_POOLED_URL` beside `DATABASE_URL` on the link. Data copies and migrations keep the direct one.
    - AGENTS.md's Postgres bullet names apps' thread as pg-proxy pooling's owner.
-5. *With roll previews' owner.* **Previews' flows on copies of a roll apps service's data** (decided 2026-12-10 with roll previews' owner).
+4. *With roll previews' owner.* **Previews' flows on copies of a roll apps service's data** (decided 2026-12-10 with roll previews' owner).
    - Previews keeps its branches: `crates/rolld/src/previews/services.rs` still writes each branch's credentials into `pv-` environments, and makes a flow's copies itself. Moving previews onto apps' `data: "branch"` was dropped: previews' copies, cleanup and trust rules (#2176) stay in one product.
    - Apps adds named views ("Views"): a `pv-` environment's deployment run again on the copy's variables, shut in, at its own URL and in previews' screenshot runs (`ShotOptions.view`). On main (#2487, with `GET /v1/apps/health` saying `views: true`).
    - Previews switches `flows_onto_copies` for services on roll apps in its #2497 (views named `flows-<n>`, polled until `ready`, shot with `view`, deleted after; a run on an older node stays on the preview's own data and says so). A preview's reset also calls apps' `POST …/data/reset` (#2477, previews' #2478).
    - Views are shut in on a network of their own since #2532 (review 23): a run on copies covers one service, and its calls to the preview's other services get no answer (decided 2026-12-12 with roll previews' owner: one service per run, as on roll's own runtime). #2497 is on main (5379e21771).
    - A view relays only the links whose variables its `PUT` overrides (review 24, finding 6; apps' side is on main): every other link variable is left out of it and named in its answer's `unreached`. Previews' side, with its owner: when a view's `unreached` isn't empty, previews runs that service's flows on the preview's own data, saying why (the links it didn't copy), as it does for "one service", or copies those links too.
-6. *Waiting on roll code's CI owner (code-preview).* **roll CI on the branches environments follow** (Railway's "Wait for CI" and Render's "After CI checks pass" on any branch).
+5. *Waiting on roll code's CI owner (code-preview).* **roll CI on the branches environments follow** (Railway's "Wait for CI" and Render's "After CI checks pass" on any branch).
    - roll's post-merge runs start only for the default branch (`code-preview/src/service.rs`: `on_landed` returns for any other ref), so a `staging` environment with `wait_for_ci` decides on outside statuses alone (#2513), and with none deploys at once.
    - roll code runs the branches an environment with `wait_for_ci` follows: apps hands them over (`Sources::watch_branches`), or roll.toml `[checks] branches = […]`. `landed_ci` takes the branch, and `repo_ci` asks roll CI there, outside statuses alone elsewhere.
-7. *Waiting on a static build (no musl target on ai-server, and adding one is the shared toolchain's).* **A waker that takes every caller while the app starts** (Fly's proxy and Cloud Run hold requests through a cold start).
+6. *Waiting on a static build (no musl target on ai-server, and adding one is the shared toolchain's).* **A waker that takes every caller while the app starts** (Fly's proxy and Cloud Run hold requests through a cold start).
    - busybox `nc -l` takes only one caller, so a burst of private calls to a stopped service loses all but the first. That's a correctness bug, not a feature.
    - Build roll-fetch's `wake` mode: a static binary mounted read-only that accepts each caller, holds them, and hands them over once the app listens.
-8. *Waiting on the user.* **Signed-in people, not just admins** (every competitor; roll search, secrets and previews do already).
+7. *Waiting on the user.* **Signed-in people, not just admins** (every competitor; roll search, secrets and previews do already).
     - Use `roll_auth::SignedIn` scoped through `Workspace::trusts`, with others' services answering 404. Today a project's developer can open a service's preview but gets a 403 on the service itself.
     - Letting non-admins run code on a node's Docker is the user's call first. The sandbox it needs exists (`ROLL_APPS_DOCKER_RUNTIME=runsc`, #1526), so their services would run only on runsc nodes with a runsc BuildKit worker (builds' `RUN` steps are still runc).
     - Transfers are ready for it: a person's accept deletes the old project's link keys as the offerer (#2097).
     - Meanwhile the dashboard shows a non-admin member's services as "Admins only", never missing (#2172).
-9. *Waiting on the user.* **The fleet for real** (Fly Machines and Railway run on their own hosts; Cloud Run's starts are sub-second): the fleet runtime in the stack.
+8. *Waiting on the user.* **The fleet for real** (Fly Machines and Railway run on their own hosts; Cloud Run's starts are sub-second): the fleet runtime in the stack.
     - Set up the roles, project, security group and settings listed in "Not done yet", do a first run against AWS with its cold starts measured, and meter Fargate by allocation.
     - Proposed: run the Docker runtime on EC2 fleet nodes pulling from ECR, with the standby owner pre-pulling each new image, and use Fargate for overflow only. That brings the measured 155 ms cold starts and 13 ms resumes into production. Fargate can't suspend and takes tens of seconds to wake. It also unblocks GPUs.
-10. **Custom domains' TLS on the fleet for real** (Vercel's, Render's automatic certificates). Set the zone in "Not done yet" and turn on authenticated origin pulls for custom hostnames. Then issue a first domain through Let's Encrypt and Cloudflare.
-11. **EFS volumes, Cloud Map private DNS and TCP on the fleet** (Railway's volumes and private networking, Render's disks). Today the fleet refuses a service with a volume, so none of the MySQL, MongoDB and RabbitMQ templates runs there.
-12. *With the edge's owner (roll cloud).* **A certificate before the DNS moves** (Fly's `_acme-challenge` pre-issuing, Cloudflare for SaaS's TXT validation).
+9. **Custom domains' TLS on the fleet for real** (Vercel's, Render's automatic certificates). Set the zone in "Not done yet" and turn on authenticated origin pulls for custom hostnames. Then issue a first domain through Let's Encrypt and Cloudflare.
+10. **EFS volumes, Cloud Map private DNS and TCP on the fleet** (Railway's volumes and private networking, Render's disks). Today the fleet refuses a service with a volume, so none of the MySQL, MongoDB and RabbitMQ templates runs there.
+11. *With the edge's owner (roll cloud).* **A certificate before the DNS moves** (Fly's `_acme-challenge` pre-issuing, Cloudflare for SaaS's TXT validation).
     - `crates/roll-edge/src/saas.rs:116` hard-codes `ssl.method: "http"`, and ACME orders only for active domains, so moving a live production domain serves TLS errors until the certificate arrives.
     - Show TXT validation and ownership records before the domain is pointed. This shares plumbing with **Wildcard certificates**.
-13. **Static outbound IPs** (Railway's and Render's). *Waiting on the user's first AWS run.*
+12. **Static outbound IPs** (Railway's and Render's). *Waiting on the user's first AWS run.*
     - Build a NAT gateway with Elastic IPs on the fleet's subnets, listed in Settings, without stopping services from sleeping.
     - A roll-hosted app linked to a search cluster with an IP allowlist (search #243) needs them on the list. Until then such a cluster stays open.
-14. *Waiting on the edge's owner (roll cloud).* **Apex domains on DNS without ALIAS** (Vercel's and Render's anycast A records): a stable anycast A/AAAA pair for apex records, shown in the domain's DNS instructions.
-15. *Waiting on the edge's owner (roll cloud).* **Wildcard certificates** (Vercel's, Render's): DNS-01 on a delegated `_acme-challenge.<base>` CNAME into a zone roll writes (`roll_edge::acme`'s DNS solver at another name), then `DomainTls::wildcards` true there. The routing and verification are done.
-16. **Egress on the fleet** (Fargate). *Waiting on the fleet's first run.*
+13. *Waiting on the edge's owner (roll cloud).* **Apex domains on DNS without ALIAS** (Vercel's and Render's anycast A records): a stable anycast A/AAAA pair for apex records, shown in the domain's DNS instructions.
+14. *Waiting on the edge's owner (roll cloud).* **Wildcard certificates** (Vercel's, Render's): DNS-01 on a delegated `_acme-challenge.<base>` CNAME into a zone roll writes (`roll_edge::acme`'s DNS solver at another name), then `DomainTls::wildcards` true there. The routing and verification are done.
+15. **Egress on the fleet** (Fargate). *Waiting on the fleet's first run.*
     - Give each closed environment's tasks a security group with no outbound rule but the egress proxy's, with the proxy as a task or on the node.
     - Until then Fargate refuses `egress: roll` (409). EC2 Docker hosts (**The fleet for real**) would make this the same code as on one node.
-17. *Waiting on the edge's owner (roll cloud).* **gRPC from the internet** (Cloud Run's, Fly's): roll-edge's HTTPS listener offering `h2`, and setting `Host` from `:authority`, so Cloudflare's gRPC reaches h2c apps. Done here: `run.h2c` to the app, and trailers through the proxy.
-18. *Waiting on the fleet's first run.* **Cached answers across nodes and at the edge** (Vercel's, Netlify's).
+16. *Waiting on the edge's owner (roll cloud).* **gRPC from the internet** (Cloud Run's, Fly's): roll-edge's HTTPS listener offering `h2`, and setting `Host` from `:authority`, so Cloudflare's gRPC reaches h2c apps. Done here: `run.h2c` to the app, and trailers through the proxy.
+17. *Waiting on the fleet's first run.* **Cached answers across nodes and at the edge** (Vercel's, Netlify's).
     - Today only the owner's proxy keeps them.
     - Serving from another node needs the owner's word that the environment has no gate on each answer, a generation per environment for purges, and hits metered and logged where the owner reads them. The storage CDN's purge outbox could carry the purges.
-19. *Waiting on **Signed-in people, not just admins**.* **Policies for a whole owner** (Railway's Guardrails, 2026-04).
+18. *Waiting on **Signed-in people, not just admins**.* **Policies for a whole owner** (Railway's Guardrails, 2026-04).
     - Signed images and approvals are set per project or per environment. There's no owner-wide "production needs approval", "no public TCP", largest instance size or default spend cap.
     - It matters once people other than admins deploy.
-20. *Waiting on the edge's owner (roll cloud).* **Bring your own certificate** (Vercel's, Heroku's SNI, Fly's import): `PUT …/domains/{host}/certificate {cert_pem, key_pem}`, sealed, served by SNI at the edge, with expiry through `domain.expiring`.
-21. *Waiting on the user (who pays).* **"Why did it fail?" for any source and for crash loops** (Vercel's, Netlify's).
+19. *Waiting on the edge's owner (roll cloud).* **Bring your own certificate** (Vercel's, Heroku's SNI, Fly's import): `PUT …/domains/{host}/certificate {cert_pem, key_pem}`, sealed, served by SNI at the edge, with expiry through `domain.expiring`.
+20. *Waiting on the user (who pays).* **"Why did it fail?" for any source and for crash loops** (Vercel's, Netlify's).
     - A Git URL, GitHub App or upload service has no roll code owner to ask. The operator's provider under a per-project cap would do, and so would a crash loop after going live (`…/crashes/explain`).
     - Also open: a service may name any repo, so its failures are explained on that repo owner's bill.
-22. **Region** (Railway's, Fly's). *Waiting on the fleet.* Show the region on the overview and on each environment, defaulting to the project's databases' region, then a choice per environment once there's a second region.
-23. *Waiting on the fleet's second region (roll cloud).* **One environment in several regions** (Fly's regions, Railway's replicas, Cloud Run's multi-region): `run.regions: [{region, min_instances, max_instances}]`, with the edge sending each request to the nearest healthy region.
-24. **Checks from several locations with a quorum** (Better Stack, Checkly, Cloud Monitoring): `from: "public"` with `locations` and `fail_in`, and state per location. It needs probes off the owner node (roll cloud's edge).
-25. *Design first, with roll-accounts' owner: mail to addresses that aren't accounts (an open relay's risk) and its abuse limits.* **Status page subscribers** (Statuspage's, Better Stack's, Instatus').
+21. **Region** (Railway's, Fly's). *Waiting on the fleet.* Show the region on the overview and on each environment, defaulting to the project's databases' region, then a choice per environment once there's a second region.
+22. *Waiting on the fleet's second region (roll cloud).* **One environment in several regions** (Fly's regions, Railway's replicas, Cloud Run's multi-region): `run.regions: [{region, min_instances, max_instances}]`, with the edge sending each request to the nearest healthy region.
+23. **Checks from several locations with a quorum** (Better Stack, Checkly, Cloud Monitoring): `from: "public"` with `locations` and `fail_in`, and state per location. It needs probes off the owner node (roll cloud's edge).
+24. *Design first, with roll-accounts' owner: mail to addresses that aren't accounts (an open relay's risk) and its abuse limits.* **Status page subscribers** (Statuspage's, Better Stack's, Instatus').
     - `POST /subscribe` on the page's host, double opt-in through roll-accounts' outbox, limits per address and client, an unsubscribe link in every mail, and updates from a promised outbox.
     - Reuse #1728's signed unsubscribe (#1772 made its page work signed in).
-26. *Waiting on the edge's owner (roll cloud): a country the edge vouches for.* **Country rules and location headers** (Vercel's, Cloud Armor's): `countries` on firewall rules and a normalised `x-roll-ip-country`.
-27. **A model gateway for apps** (Vercel AI Gateway): `ROLL_AI_*` variables and per-service keys through `crates/model-gateway`, with usage metered to the service. The gateway runs only in an agent daemon today, so hosting it for apps is a design decision first.
-28. *Waiting on roll code (a tag event in its land log).* **A roll code repository's tags by pattern**: `deploy_tags` for a repo service, through the same tag path. Git URL services' tags are done.
-29. **Keyless signatures and provenance pushed beside the image** (Fulcio certificates, Rekor's log; on the fleet, an OCI referrer in ECR so `cosign verify-attestation` finds it).
+25. *Waiting on the edge's owner (roll cloud): a country the edge vouches for.* **Country rules and location headers** (Vercel's, Cloud Armor's): `countries` on firewall rules and a normalised `x-roll-ip-country`.
+26. **A model gateway for apps** (Vercel AI Gateway): `ROLL_AI_*` variables and per-service keys through `crates/model-gateway`, with usage metered to the service. The gateway runs only in an agent daemon today, so hosting it for apps is a design decision first.
+27. *Waiting on roll code (a tag event in its land log).* **A roll code repository's tags by pattern**: `deploy_tags` for a repo service, through the same tag path. Git URL services' tags are done.
+28. **Keyless signatures and provenance pushed beside the image** (Fulcio certificates, Rekor's log; on the fleet, an OCI referrer in ECR so `cosign verify-attestation` finds it).
     - Its base digests are BuildKit's own since #2067.
-30. *Waiting on the fleet (an EC2 capacity provider: Fargate has none).* **GPUs** (Cloud Run's, Fly's): `run.gpu`, Docker's device requests, the node's capacity in placement, a price. **The fleet for real**'s EC2 hosts unblock it.
-31. **The rest of a cold start** (Fly's suspend, Cloud Run's startup CPU boost).
+29. *Waiting on the fleet (an EC2 capacity provider: Fargate has none).* **GPUs** (Cloud Run's, Fly's): `run.gpu`, Docker's device requests, the node's capacity in placement, a price. **The fleet for real**'s EC2 hosts unblock it.
+30. **The rest of a cold start** (Fly's suspend, Cloud Run's startup CPU boost).
     - Done: the network in a sandbox (258 → 175 ms).
     - Next: snapshot restore (CRIU, which needs the host's Docker daemon with checkpoints on: the user's call), or Firecracker. Low value while Docker already starts in 155 ms and the fleet doesn't run it (**The fleet for real**).
-32. *(low)* **More templates** (Railway's catalogue): one each for ClickHouse and Meilisearch (or Typesense), on the same backup, rotation and converge path as MySQL's (`apps-build/src/templates.rs`), with the data tab, which covers it, and its reader account from the start: each new template is one more volume per preview.
-33. *(low, new)* **Editing rows in the Data tab** (Railway's Data tab): after the reader account. Writes are `admin`, on an account of their own, one statement at a time, each audited, with the environment's freeze honoured.
+31. *(low)* **More templates** (Railway's catalogue): one each for ClickHouse and Meilisearch (or Typesense), on the same backup, rotation and converge path as MySQL's (`apps-build/src/templates.rs`), with the data tab, which covers it, and its reader account from the start: each new template is one more volume per preview.
+32. *(low, new)* **Editing rows in the Data tab** (Railway's Data tab): after the reader account. Writes are `admin`, on an account of their own, one statement at a time, each audited, with the environment's freeze honoured.

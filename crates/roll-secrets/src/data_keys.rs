@@ -103,6 +103,7 @@ const SEALED: &[Sealed] = &[
     Sealed { table: "ssh_cas", column: "private_key", order: &["id"], with: &[], form: Form::Bytes(|p, r| crate::ssh::aad(p, text(r, 0))) },
     Sealed { table: "acme_bindings", column: "hmac", order: &["id"], with: &[], form: Form::Bytes(|p, r| crate::acme::bindings::eab_aad(p, text(r, 0))) },
     Sealed { table: "est_bindings", column: "secret", order: &["id"], with: &[], form: Form::Bytes(|p, r| crate::est::secret_aad(p, text(r, 0))) },
+    Sealed { table: "est_proxies", column: "secret", order: &["id"], with: &[], form: Form::Bytes(|p, r| crate::est_proxy::secret_aad(p, text(r, 0))) },
     Sealed { table: "saas_rotators", column: "credential", order: &["id"], with: &["vendor", "target"], form: Form::Bytes(|p, r| crate::saas::aad(p, text(r, 0), text(r, 1), text(r, 2))) },
     Sealed {
         table: "public_certs",

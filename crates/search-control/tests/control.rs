@@ -4429,6 +4429,51 @@ async fn keys_reach_only_what_they_were_given() {
             let v: Value = r.json().await.unwrap();
             assert_eq!(hits(&v), Some(want), "t={t}: {v}");
         }
+
+        // A loopback remote is the cluster's own indices: a derived key's filter and its parent's
+        // bound a read through it exactly as they bound the local one, and it reaches no index
+        // the key doesn't (a loopback is never a way around a key).
+        let nodes: Value = e.http.get(format!("{}/_nodes/_local", e.es)).basic_auth(&user, Some(&pw)).send().await.unwrap().json().await.unwrap();
+        let me = nodes["nodes"].as_object().unwrap().values().next().unwrap()["transport_address"].as_str().unwrap().to_string();
+        let r = e.http.put(format!("{}/_cluster/settings", e.es)).basic_auth(&user, Some(&pw)).json(&json!({"persistent": {"cluster.remote.me.seeds": [me]}})).send().await.unwrap();
+        assert_eq!(r.status().as_u16(), 200);
+        let by_index = e.post(&keys, json!({"name": "by-index", "indices": ["products"], "filter": {"term": {"public": true}}, "derivable": true})).await;
+        let narrowed = search_es::xpack::security::derived::sign(
+            by_index["signing_secret"].as_str().unwrap(),
+            &json!({"key": by_index["id"], "cluster": "spoof", "exp": exp, "filter": {"term": {"tenant.keyword": "acme"}}}).to_string(),
+        );
+        let read = |api: &'static str, index: &'static str, body: Value| {
+            let req = e.http.post(format!("{}/{index}/{api}", e.es)).header("authorization", format!("ApiKey {narrowed}")).json(&body);
+            async move {
+                let r = req.send().await.unwrap();
+                let status = r.status().as_u16();
+                (status, r.json::<Value>().await.unwrap_or(Value::Null))
+            }
+        };
+        for index in ["products", "me:products"] {
+            let (s, v) = read("_search", index, json!({})).await;
+            assert_eq!((s, hits(&v)), (200, Some(vec!["1".to_string()])), "the derived key's search of {index}: {v}");
+            let (s, v) = read("_count", index, json!({})).await;
+            assert_eq!((s, v["count"].as_i64()), (200, Some(1)), "the derived key's count of {index}: {v}");
+        }
+        // Terms are enumerated only for a reader of every document, which a key with a filter
+        // never is: none, on both names (and none of globex's).
+        let enumerate = json!({"field": "tenant.keyword"});
+        let (local, looped) = (read("_terms_enum", "products", enumerate.clone()).await, read("_terms_enum", "me:products", enumerate.clone()).await);
+        assert_eq!((local.0, &local.1["terms"]), (200, &json!([])), "the derived key's terms: {}", local.1);
+        assert_eq!((looped.0, &looped.1["terms"]), (200, &json!([])), "the derived key's terms through the loopback: {}", looped.1);
+        // A browser key opens no scroll, through a loopback either.
+        for index in ["products", "me:products"] {
+            let (s, v) = read("_search?scroll=1m", index, json!({})).await;
+            assert_eq!(s, 400, "a browser key's scroll of {index}: {v}");
+        }
+        // An index the key doesn't reach is refused by the gate, on both names.
+        for (api, body) in [("_search", json!({})), ("_count", json!({})), ("_terms_enum", enumerate)] {
+            for index in ["other", "me:other"] {
+                let (s, v) = read(api, index, body.clone()).await;
+                assert_eq!(s, 403, "{api} on {index}, which the key doesn't reach: {v}");
+            }
+        }
     }
 }
 
@@ -7267,15 +7312,25 @@ async fn cross_cluster_search_between_linked_clusters() {
         let (s, v) = e.es(&user, "pass-word-1", Method::GET, "/app*,me:*,-me:app/_search", None).await;
         let shown: Vec<&str> = v["hits"]["hits"].as_array().map(|h| h.iter().filter_map(|h| h["_index"].as_str()).collect()).unwrap_or_default();
         assert_eq!((s, shown), (200, vec!["app"]), "{v}");
-        // The APIs that don't plan remotes refuse a loopback, as written, before reading it.
+        // A `_count` and a scroll read a loopback under the same check as its search: an index
+        // the user may not read is refused, a wildcard is narrowed to what it may. An API that
+        // doesn't plan remotes (a by-query write) refuses a loopback, as written, before
+        // reading it.
         for (method, path, body) in [
             (Method::GET, "/me:secret/_count", None),
-            (Method::GET, "/me:*/_search?scroll=1m", None),
+            (Method::GET, "/me:secret/_search?scroll=1m", None),
             (Method::POST, "/me:secret/_delete_by_query", Some(json!({ "query": { "match_all": {} } }))),
         ] {
             let (s, v) = e.es(&user, "pass-word-1", method, path, body).await;
             assert!(!(200..300).contains(&s) && !v.to_string().contains("secret doc"), "{path}: {s} {v}");
         }
+        let (s, v) = e.es(&user, "pass-word-1", Method::GET, "/me:*/_search?scroll=1m", None).await;
+        let shown: Vec<&str> = v["hits"]["hits"].as_array().map(|h| h.iter().filter_map(|h| h["_index"].as_str()).collect()).unwrap_or_default();
+        // (Both indices hold the same text: the hits' index says which was read.)
+        assert!(s == 200 && !shown.is_empty() && shown.iter().all(|i| *i == "me:app"), "a scroll over a loopback's wildcard: {s} {v}");
+        let (local, looped) = (e.es(&user, "pass-word-1", Method::GET, "/app/_count", None).await, e.es(&user, "pass-word-1", Method::GET, "/me:*/_count", None).await);
+        assert_eq!((local.0, &local.1["count"]), (looped.0, &looped.1["count"]), "a count over a loopback's wildcard: {} {}", local.1, looped.1);
+        assert_eq!(local.0, 200, "{}", local.1);
         // A loopback is authorized as the request's own action: a role that may only search
         // `app` searches it through `me` and renders a template there (a raw action name is a
         // prefix, so `…/search` grants `…/search/template`, as on Elasticsearch 9.5.5), but

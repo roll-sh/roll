@@ -38,7 +38,7 @@ async fn turn_on(State(code): S, caller: Caller, Path(id): Path<String>, crate::
     }
     // How it lands once ready (`squash`, or `rebase`), when the request says.
     if let Some(m) = b.get("method") {
-        code.set_land_method(&c, m.as_str().ok_or_else(|| Error::Invalid("method is rebase or squash".into()))?)?;
+        code.set_land_method(&r, &c, m.as_str().ok_or_else(|| Error::Invalid("method is rebase or squash".into()))?)?;
     }
     if c.auto_land_by.is_none() {
         code.db.set_auto_land(&c.id, Some(&by))?;

@@ -51,6 +51,7 @@ pub mod store;
 pub mod sponsors;
 pub mod spool;
 pub mod tighten;
+pub mod turns;
 pub mod recordings;
 pub mod reseal;
 pub mod upstreams;
@@ -480,10 +481,20 @@ pub struct Resolvers {
     /// storage's metadata owner), awaited instead of run on the blocking pool. It bounds its own
     /// wait.
     pub checks: HashMap<&'static str, CheckFn>,
+    /// Per product people aren't members of (not in `roles::MEMBER_PRODUCTS`: roll code): whether
+    /// a person, as they are now, may `action` its resource `id` themselves, as the product
+    /// decides it for their own request (the gate lets a person's session through to it, and the
+    /// product asks about the person). A person's session holds no rule for such a product, so
+    /// this is their reach there ([`Access::acting_may`] as them, a lent repo).
+    pub person_reach: HashMap<&'static str, PersonReachFn>,
 }
 
 /// An answer for `kind` that may need another node ([`Resolvers::checks`]).
 pub type CheckFn = Arc<dyn Fn(String) -> futures::future::BoxFuture<'static, Option<String>> + Send + Sync>;
+
+/// Whether person `p` may `action` resource `id` themselves, as its product decides it
+/// ([`Resolvers::person_reach`]). Blocking; never cached.
+pub type PersonReachFn = Arc<dyn Fn(&roll_auth::SignedIn, &str, Action) -> bool + Send + Sync>;
 
 /// Whether resource `id` is protected as a whole (`None`: not known, so no `unprotected` rule
 /// reaches it).
@@ -572,6 +583,12 @@ impl Resolvers {
         self.protected_whole.insert(product, Arc::new(f));
     }
 
+    /// Register what `product` (one people aren't members of) lets a person do themselves with its
+    /// resource `id`: `f(person, id, action)` ([`Resolvers::person_reach`]).
+    pub fn person_reach_fn(&mut self, product: &'static str, f: impl Fn(&roll_auth::SignedIn, &str, Action) -> bool + Send + Sync + 'static) {
+        self.person_reach.insert(product, Arc::new(f));
+    }
+
     /// Whether `env` of `product`'s resource `id` is protected, as the product says now.
     pub fn protected(&self, product: &str, id: &str, env: &str) -> Option<bool> {
         self.protected.get(product).and_then(|f| f(id, env))
@@ -643,7 +660,7 @@ pub fn mail_name(name: &str) -> String {
 
 /// An approval as it leaves roll (a chat card): its route's body fields that can hold a value
 /// (`catalog::Row::redacts_body`) only as their length. The dashboard reads it whole.
-fn outward(mut a: store::Approval) -> store::Approval {
+pub fn outward(mut a: store::Approval) -> store::Approval {
     redact::outward(&a.method, &a.route, &a.path, &mut a.args);
     a
 }
@@ -864,6 +881,8 @@ pub struct Access {
     /// made or changed from a session only while it's fresh ([`Access::needs_step_up`], which also
     /// asks it of any rule that reveals or administers). Read on every check, never cached.
     pub step_up_reach: std::sync::OnceLock<StepUpReach>,
+    /// Who hears what happens to grants: roll code, for bots' turns' grants ([`turns::GrantEvents`]).
+    pub(crate) grant_events: std::sync::OnceLock<Arc<dyn turns::GrantEvents>>,
 }
 
 /// [`Access::lifetime_cap`].
@@ -896,7 +915,7 @@ impl Access {
         let store = Store::with_audit_key(db, config.audit_key.clone())?;
         // Every node says which key it seals with, rotating or not.
         let reseal_heartbeat = reseal::start_heartbeat(&store.db, config.sealer.as_ref());
-        Ok(Arc::new(Access { store, config, resolvers, chat: Default::default(), nodes: Default::default(), revokers: Default::default(), decoy_hooks: Default::default(), person_hooks: Default::default(), elevation_hooks: Default::default(), limiter: Default::default(), sinks: Default::default(), event_hooks: Default::default(), people: Default::default(), workspace: Default::default(), mail_gate: Default::default(), github_keys: Default::default(), registrations: Default::default(), oidc_fetch: Default::default(), oidc_keys: Default::default(), sign_ins: Default::default(), device_starts: Default::default(), device_guesses: Default::default(), dpop_seen: Default::default(), policy_cache: Default::default(), patterns: Default::default(), lifetime_cap: Default::default(), _reseal_heartbeat: reseal_heartbeat, step_up_reach: Default::default() }))
+        Ok(Arc::new(Access { store, config, resolvers, chat: Default::default(), nodes: Default::default(), revokers: Default::default(), decoy_hooks: Default::default(), person_hooks: Default::default(), elevation_hooks: Default::default(), limiter: Default::default(), sinks: Default::default(), event_hooks: Default::default(), people: Default::default(), workspace: Default::default(), mail_gate: Default::default(), github_keys: Default::default(), registrations: Default::default(), oidc_fetch: Default::default(), oidc_keys: Default::default(), sign_ins: Default::default(), device_starts: Default::default(), device_guesses: Default::default(), dpop_seen: Default::default(), policy_cache: Default::default(), patterns: Default::default(), lifetime_cap: Default::default(), _reseal_heartbeat: reseal_heartbeat, step_up_reach: Default::default(), grant_events: Default::default() }))
     }
 
     /// The resource of `kind` named `id`, with its project and environment filled in.
@@ -1807,6 +1826,10 @@ impl Access {
     /// ten minutes per person. A link, never a button: deciding stays in a signed-in session.
     /// Elevations mail their own approvers, and a client's change its own person.
     pub fn announce(self: &Arc<Self>, a: &store::Approval, user: Option<&str>) {
+        // A bot's turn's ask is a card in its chat too (docs/code/bots.md §5.14).
+        if a.state == "pending" && a.method != client_change::CLIENT_CHANGED && a.method != store::ELEVATE {
+            self.told_asked(a);
+        }
         if a.method != client_change::CLIENT_CHANGED && a.method != store::ELEVATE {
             self.mail_deciders(a, user);
         }
@@ -1988,7 +2011,11 @@ impl Access {
     /// `factor`: the fresh second factor `by` proved for this approval, when it takes one (the
     /// caller checked it, bound to this approval); without one such an approval isn't approved.
     pub fn decide(&self, id: &str, approve: bool, by: &str, reason: Option<&str>, factor: Option<roll_auth::Factor>) -> Result<store::Approval> {
-        counted_again(|| self.decide_once(id, approve, by, reason, factor))
+        counted_again(|| self.decide_once(id, approve, by, reason, factor)).inspect(|a| {
+            if a.state != "pending" {
+                self.told_decided(a);
+            }
+        })
     }
 
     fn decide_once(&self, id: &str, approve: bool, by: &str, reason: Option<&str>, factor: Option<roll_auth::Factor>) -> Result<store::Approval> {
@@ -2468,6 +2495,10 @@ impl Actions {
     pub fn is_empty(self) -> bool {
         self.0 == 0
     }
+    /// These and `other`'s.
+    pub const fn union(self, other: Actions) -> Actions {
+        Actions(self.0 | other.0)
+    }
 }
 
 impl serde::Serialize for Actions {
@@ -2500,6 +2531,19 @@ impl Policy {
             .or(self.approval_wait_minutes)
             .unwrap_or(10);
         i64::from(minutes.clamp(1, MAX_WAIT_MINUTES)) * 60_000
+    }
+
+    /// Whether an approval rule covers this request: its ask needs that rule's approvers, never
+    /// a routine's standing approval (docs/code/bots.md §5.12).
+    pub fn gated(&self, product: &str, action: &str, environment: Option<&str>) -> bool {
+        self.approval_rules.iter().any(|r| r.covers_request(product, action, environment))
+    }
+
+    /// The shortest wait an approval rule covering this request says, if one does (a parked ask
+    /// waits that long instead of a day: docs/permissions.md, "Parked asks").
+    pub fn covering_wait_ms(&self, product: &str, action: &str, environment: Option<&str>) -> Option<i64> {
+        let minutes = self.approval_rules.iter().filter(|r| r.covers_request(product, action, environment)).filter_map(|r| r.wait_minutes).min()?;
+        Some(i64::from(minutes.clamp(1, MAX_WAIT_MINUTES)) * 60_000)
     }
 
     /// What's wrong with it, if anything.
@@ -2628,7 +2672,8 @@ impl Access {
         })
         .await;
         match r {
-            Ok(Ok(())) => {}
+            // A bot's turn's roll code token is marked the same (docs/code/bots.md §5.14).
+            Ok(Ok(())) => self.told_marked(grant_id, m == "untrusted", what),
             Ok(Err(e)) => tracing::warn!(error = %e, grant = %grant_id, mark = m, "writing a flow mark"),
             Err(e) => tracing::warn!(error = %e, grant = %grant_id, mark = m, "writing a flow mark"),
         }

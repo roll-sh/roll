@@ -570,6 +570,19 @@ pub trait FeedbackNotes: Send + Sync {
     async fn keep_session(&self, _service: &str, _env: &str, _user: &str, _visitor: &str, _why: &str, _bytes: Vec<u8>, _lines: RequestLines) -> Result<Option<String>, (u16, String)> {
         Err((404, "roll previews keeps no sessions here".into()))
     }
+    /// A 3xx `Location` the app on `env` (`pv-<id>`) answered with, its `state` wrapped for the
+    /// project's OAuth callback (roll previews' `Engine::oauth_wrap`, docs/previews.md "OAuth
+    /// callbacks"): only for a trusted preview that runs on `service`, and only an authorize URL
+    /// naming the project's callback. None: the answer passes as it came.
+    async fn oauth_wrap(&self, _service: &str, _env: &str, _location: &str) -> Option<String> {
+        None
+    }
+    /// `/_roll/oauth/start?to=…` on `env` (`pv-<id>`)'s host, from a visitor its gate let in: the
+    /// authorize URL to send the browser to (roll previews' `Engine::oauth_start`), or why not,
+    /// for a 400 page. Refused for a preview that doesn't run on `service` or isn't trusted.
+    async fn oauth_start(&self, _service: &str, _env: &str, _query: Option<&str>) -> Result<String, String> {
+        Err("roll previews doesn't start sign-ins here.".into())
+    }
 }
 
 /// One answer apps' proxy gave a session-keeping visitor on a `pv-` host (docs/apps/README.md,
@@ -1180,12 +1193,19 @@ pub trait Resources: Send + Sync {
     async fn unrotate(&self, _kind: LinkKind, _ref: &str, _undo: &str) -> anyhow::Result<Option<String>> {
         Ok(None)
     }
-    /// A branch of the linked resource for one environment (`data: "branch"`; Railway's
-    /// environments' own databases), named `name` (apps' own, unguessable): its own copy of the
-    /// resource's data with credentials of its own (never the resource's own login), its
-    /// variables as the link's (`DATABASE_URL`…) and `kept` what [`Resources::unbranch`] deletes.
+    /// A branch of the linked resource for one environment of a service in workspace project
+    /// `project` (an environment's own data; Railway's environments' own databases), named
+    /// `name` (apps' own, unguessable): its own copy of the resource's data, made as the
+    /// project's previews make a preview's (their data mode for the resource, `branch`, `schema`
+    /// or `subset`, and their masks), with credentials of its own (never the resource's own
+    /// login), its variables as the link's (`DATABASE_URL`…) and `kept` what
+    /// [`Resources::unbranch`] deletes. It returns only once the copy is masked (roll previews'
+    /// `Engine::masked_branch`): anything that can't be (the project's settings unread, a mask
+    /// failing) is an error and leaves no branch. `kept` is JSON, and says `"masked": true` only
+    /// when that masking ran; a branch without it (a node with no roll previews: a full copy)
+    /// keeps its environment protected for members (`Store::env_protected`).
     /// None: this kind has no branches.
-    async fn branch(&self, _kind: LinkKind, _ref: &str, _name: &str) -> anyhow::Result<Option<Minted>> {
+    async fn branch(&self, _project: &str, _kind: LinkKind, _ref: &str, _name: &str) -> anyhow::Result<Option<Minted>> {
         Ok(None)
     }
     /// Delete what [`Resources::branch`] made, once no environment uses it.

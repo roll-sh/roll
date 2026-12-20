@@ -27,6 +27,7 @@ const WRITERS: &[&str] = &[
     "store.create_child(",
     "store.decide(",
     "set_rules(c",
+    "store.create_turn(",
 ];
 
 /// Callers that don't ask `meets_policy` themselves: (file, function, why).
@@ -35,6 +36,7 @@ const EXPLAINED: &[(&str, &str, &str)] = &[
     ("roll-access/src/api.rs", "apply_tighten", "a proposal only narrows the token's rules"),
     ("roll-access/src/lib.rs", "mint_decoy", "a decoy allows nothing"),
     ("roll-access/src/lib.rs", "mint_workload_via", "a workload login lasts minutes, within its identity's rule"),
+    ("roll-access/src/turns.rs", "narrow_turn", "a bot's turn's grant only narrows (its rules must cover the new ones)"),
     ("roll-access/src/lib.rs", "decide_once", "an access request's rule lasts a day at most, no longer than any cap"),
     ("roll-access/src/oauth.rs", "authorize", "`consented` asks"),
     ("roll-access/src/oauth.rs", "device_approve", "`consented` asks"),

@@ -22,7 +22,7 @@ pub mod public;
 mod code;
 pub mod endpoint_refs;
 mod link;
-mod policy;
+pub(crate) mod policy;
 mod pull;
 pub mod sandbox;
 pub mod roles;

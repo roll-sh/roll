@@ -123,6 +123,34 @@ export interface Bot {
   reports_to: string | null;
   /** The bots that report to it, by handle: a lead's team. */
   team: string[];
+  /** Its reach into roll's platform (docs/code/bots.md §5.14). */
+  platform: BotPlatform;
+}
+
+/**
+ * A bot's reach into roll's platform (docs/code/bots.md §5.14): its turns' `platform` MCP server,
+ * a grant within the turn's person (making and changing allowed; deleting, administering, deploying
+ * to a protected environment and revealing a credential asked of them, as a card in the chat).
+ * `products` and `projects` null are the defaults: every product in `available`, every project the
+ * person reaches (and new ones). A list of projects keeps it to them, and it makes no new project.
+ */
+export interface BotPlatform {
+  enabled: boolean;
+  /** Of `available`; null: all of them. */
+  products: string[] | null;
+  /** Workspace project ids (`prj_…`, at most 20); null: every project its person reaches. */
+  projects: string[] | null;
+  /** What this deployment runs that a bot may reach (`DEFAULT_PRODUCTS` as far as it runs them). */
+  available: string[];
+  /** What its turns reach now: empty when it's off, or the platform isn't on here. */
+  reaches: string[];
+}
+
+/** `BotPatch.platform`: the fields given change; null sets one back to its default. 400 `bad_product` for one outside `available`'s list (never `access`, `agents`, `code`, `mcp` or `packages`). An admin's or the person's; a bot's turn gets 403 `not_yours_to_change`. */
+export interface BotPlatformInput {
+  enabled?: boolean;
+  products?: string[] | null;
+  projects?: string[] | null;
 }
 /** The caller's one chat with a bot, as its row in the sidebar says it. */
 export interface ChatSummary {
@@ -206,6 +234,7 @@ export interface BotPatch {
   github_signin?: boolean;
   /** A lead of the owner; 400 when it names no lead, `cycle` when that lead reports (through its leads) to this bot, `too_deep` past 8 leads up. */
   reports_to?: string | null;
+  platform?: BotPlatformInput;
 }
 
 /**
@@ -220,16 +249,21 @@ export type BotActionKind =
   /** A GitHub repository imported on the person's yes (§4.6): `target` is the new repo (`repo_…`); not undoable. */
   | "repo.imported"
   /** The turn's person's own profile (§7.9): only that person undoes these, never an admin. */
-  | "profile.saved" | "profile.forgotten";
+  | "profile.saved" | "profile.forgotten"
+  /** What it made on roll's platform (§5.14). */
+  | "resource.created";
 export interface BotAction {
   id: string;
   kind: BotActionKind;
-  /** A bot (`bot_…`), a routine (`bsc_…`), a repo (`repo_…`) or a profile entry (`ppf_…`). */
+  /** A bot (`bot_…`), a routine (`bsc_…`), a repo (`repo_…`), a profile entry (`ppf_…`), or what it made on roll's platform (`<product>:<id>`, `resource.created`). */
   target: string;
   text: string;
   at: number;
   undone_at: number | null;
+  /** `resource.created`: only where its product has a delete route. Its Undo is the presser's own delete, as them (the product refuses one in use: 409 `in_use`). */
   undoable: boolean;
+  /** `resource.created`: its card on its project's canvas (`/dashboard/projects/{id}?resource={kind}:{id}`); null when it's in none. */
+  link?: string | null;
   /** `repo.imported`: the repo's import, live over the agents stream (§4.6). */
   import?: RepoImport | null;
 }
@@ -461,6 +495,23 @@ export interface Report {
  * `approval` (options `accept`, `accept_for_session`, `decline`, `cancel`) or a `question` (one:
  * choices `o0`, `o1`… or words; several: words that answer each), with `thread_request` set.
  */
+/** `BotRequest.platform`. */
+export interface PlatformAsk {
+  approval: string;
+  tool: string | null;
+  product: string;
+  action: string;
+  resource: string | null;
+  /** The turn holds outside text (the flow guard asked, or it read an outsider's words): the card says so, since its words may be a stranger's. */
+  outside: boolean;
+  /** The call makes something (its route is a create). */
+  creates?: boolean;
+  /** What it makes: the request's name, at most 64 characters; never a field that holds a value. */
+  name?: string | null;
+  /** The project it goes in, by name. */
+  project?: string | null;
+  environment?: string | null;
+}
 export type RequestKind = "question" | "approval" | "plan" | "approve_run" | "access" | "credential" | "review_ready" | "blocked";
 /**
  * A bot's GitHub import (docs/code/bots.md §4.6, §8.7), through its owner's one GitHub connection:
@@ -495,6 +546,13 @@ export interface BotRequest {
   manage: ManageRequest | null;
   /** One change to a sandbox, confirmed by its owner's signed-in admin. */
   sandbox?: "create" | "start" | "stop" | "update" | "delete" | null;
+  /**
+   * A call on roll's platform that asked its person (§5.14): roll-access's approval (`apr_…`) and
+   * what the call is. Its options are `approve` and `decline`; the answer decides the approval as
+   * the person (409 `answered` when it was decided elsewhere, 403 `fresh_factor_required` naming the
+   * approvals page when it takes a fresh second factor). Its deadline is the approval's own.
+   */
+  platform?: PlatformAsk | null;
   /** A placement card (§4.5): where the bot's new thing goes. Options are `space:<owner>` (made there,
    * as the person) and `decline`; what it came to is `answer.place`. */
   place?: PlaceRequest | null;
@@ -1044,6 +1102,18 @@ export interface ScheduledAsk {
   once: boolean;
   /** Checked before the model runs; a firing whose check fails asks nothing (`note` says why). */
   only_if: RoutineCondition | null;
+  /** The repo its turns check out (`owner/name`); null: the chat's best repo (§2.1). */
+  repo: string | null;
+  /** Its maker's yes, given in advance, to these actions in its runs (§5.12): never production, a protected environment, a delete or a reveal. */
+  standing: StandingApproval[];
+  /** Its last run ended waiting on this card (§5.12, "Parked asks"): its next firings skip until it's answered. Only its maker and the bot's admins see it. */
+  waiting: { on: string; request: string; what: string } | null;
+  /** Changed by a token that read outside text: paused, its standing approvals off, until its person confirms it (`confirm: true`). */
+  untrusted: { what: string } | null;
+  /** A bot's turn's change: the cards it opened for its person (approvals in advance, a confirmation). */
+  asked?: BotRequest[];
+  /** A change by a new maker: the standing approvals another person gave, gone. */
+  dropped?: string[];
   /** Unix seconds; null while it's off. */
   next_run_at: number | null;
   /** The last run: when, its maker's chat and how it went. */
@@ -1058,8 +1128,36 @@ export interface ScheduledAsk {
    * with them. Saving it in the person's session clears them. Null when it keeps none. */
   flow_marks?: { untrusted: string | null; private: string | null; why: string } | null;
 }
-/** `default_branch_moved`: the repo's default branch moved since the last run; `open_changes`: it has open changes. */
-export type RoutineCondition = "default_branch_moved" | "open_changes";
+/**
+ * `default_branch_moved`: the repo's default branch moved since the last run; `open_changes`: it has
+ * open changes; `service_failing`: that roll apps environment's `attention` holds `crash_loop` or
+ * `deploy_failed`, read as the routine's maker (a healthy night runs no model).
+ */
+export type RoutineCondition = "default_branch_moved" | "open_changes" | { kind: "service_failing"; service: string; environment: string };
+/**
+ * A routine's standing approval (docs/code/bots.md §5.12): its maker's yes, given in advance in
+ * their session, to the service's own deploy to this environment (landed code, the settings
+ * what's live went live with), within their rights at each request. Never a rule: nothing else
+ * the run does there. Production, an environment that asks for approvals and a preview's are
+ * refused (400 `not_standing`).
+ */
+export interface StandingApproval {
+  id: string;
+  action: "deploy";
+  service: string;
+  /** The service's name when it was given, for the card. */
+  service_name: string;
+  environment: string;
+  /** Who gave it and when (Unix seconds). */
+  by: string;
+  at: number;
+}
+export interface StandingApprovalInput {
+  action: "deploy";
+  /** The service's id. */
+  service: string;
+  environment: string;
+}
 /** `cron` or `at`; at most 20 a bot, 5 of them one person's (409 `too_many`). */
 export interface ScheduledAskInput {
   message: string;
@@ -1068,6 +1166,12 @@ export interface ScheduledAskInput {
   /** Unix seconds, at least a minute ahead: once, at that minute. */
   at?: number;
   only_if?: RoutineCondition | null;
+  /** `owner/name`; the bot must reach it for the routine's maker (400 `no_access`); null clears it. */
+  repo?: string | null;
+  /** Replaces the list (at most 5). Adding one takes its person's signed-in session (403 `needs_session`); a bot's turn opens a card instead. */
+  standing?: StandingApprovalInput[];
+  /** PATCH, in its person's session: confirm a change made after reading outside text. */
+  confirm?: boolean;
   /** IANA; "UTC" when absent. */
   timezone?: string;
   /** On when absent. */

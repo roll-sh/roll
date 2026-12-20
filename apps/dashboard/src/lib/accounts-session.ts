@@ -12,6 +12,7 @@ import { forgetOperatorToken, getToken, notifyTokenChanged, operatorHeaders, set
 import { writeHint } from "./signed-in-hint";
 import { withReauth } from "./reauth";
 import { apiUrl } from "./roll-api";
+import { forgetSeqs } from "./secrets-seq";
 
 /** An error from the accounts API, with its `code` (`bad_code`, `invite_invalid`, `csrf`…). */
 export class AccountsError extends Error {
@@ -63,6 +64,9 @@ export const sessionApi = {
 type Loaded = SessionState | { status: "loading" } | { status: "offline"; error: string };
 
 let state: Loaded = { status: "loading" };
+
+/** Who `s` is signed in as, else its status. */
+const whoOf = (s: Loaded) => (s.status === "signed_in" ? s.user.id : s.status);
 let loading: Promise<void> | null = null;
 const listeners = new Set<() => void>();
 
@@ -80,10 +84,14 @@ export function refreshSession(): Promise<void> {
     .session()
     .then(
       (s) => {
-        const was = state.status === "signed_in" ? state.user.id : state.status;
+        const was = whoOf(state);
         set(s);
-        // The agents, the owner and roll code resolve the caller again when it changed.
-        if (was !== "loading" && (s.status === "signed_in" ? s.user.id : s.status) !== was) notifyTokenChanged();
+        // The agents, the owner and roll code resolve the caller again when it changed, and the
+        // read-your-writes seqs the last account kept go with it (lib/secrets-seq.ts).
+        if (was !== "loading" && whoOf(s) !== was) {
+          forgetSeqs();
+          notifyTokenChanged();
+        }
       },
       // A rolld without accounts (older) or out of reach: as signed out, with why.
       (e) => set(e instanceof AccountsError && e.status === 404 ? { status: "anonymous" } : { status: "offline", error: e instanceof Error ? e.message : String(e) }),
@@ -102,12 +110,15 @@ setSignedInCheck(() => refreshSession().then(() => state.status === "signed_in")
  *  operator token this browser kept: from now on it acts as them. */
 export function acceptSignIn(answer: SignInAnswer) {
   forgetOperatorToken();
+  if (whoOf(state) !== whoOf(answer)) forgetSeqs();
   set(answer);
   notifyTokenChanged();
 }
 
+/** Sign out: the session ends, and so does what this tab kept for it (lib/secrets-seq.ts). */
 export async function signOut() {
   await sessionApi.signout().catch(() => {});
+  forgetSeqs();
   set({ status: "anonymous" });
   notifyTokenChanged();
 }

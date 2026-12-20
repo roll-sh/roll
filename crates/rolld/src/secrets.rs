@@ -748,6 +748,9 @@ pub fn open(args: &crate::Args, home: &Path, workspace: Arc<roll_workspace::Work
     });
     // Where clients reach rolld: a CA's certificates name its CRL there.
     secrets.set_public_api(args.code_public_url.clone().unwrap_or_else(|| format!("http://{}:{}", args.public_host, args.api.port())));
+    // Something in front of rolld, decided as roll-access decides it (roll's edge), or a proxy
+    // whose X-Forwarded-For rolld trusts: an EST proxy's connection address proves nothing then.
+    secrets.set_behind_proxy(crate::auth::edge() || args.code_trust_forwarded_for);
     // How often roll's issuer key rotates (90 days unless set).
     if let Ok(days) = std::env::var("ROLL_SECRETS_OIDC_ROTATE_DAYS") {
         match days.trim().parse::<u32>() {
@@ -2306,34 +2309,36 @@ impl roll_secrets::health::CodeRefs for CodeRefs {
         }
     }
 
-    /// As that request would go: a person's session passes rolld's gate on roll code's routes (not
-    /// a member product) and roll code decides it by the person; a token is decided by the gate
-    /// (`Access::acting_may` on roll code's read of the repository, the catalogue's `code` read
-    /// of it: its rules, standing and the policy's guardrails), then roll code reads it as the
-    /// token's person when it's a person's.
+    /// As that request would go, decided by the gate (`Access::acting_may` on roll code's read of
+    /// the repository, the catalogue's `code` read of it). A person's session: the gate asks roll
+    /// code about the person (`Resolvers::person_reach`: `Code::session_caller` + `readable`), so
+    /// that's all of it; it's never held to the policy's agent rules, at the gate as here (a
+    /// session is a person, never an agent). A token: its rules, standing and the policy's
+    /// guardrails (an agent's too), then roll code reads it as the token's person when it's a
+    /// person's, which the gate doesn't ask on a product people aren't members of.
     fn may_read(&self, acting: &str, agent: bool, repo: &str) -> bool {
         let Some((owner, name)) = repo.split_once('/') else { return false };
         if [owner, name].iter().any(|p| p.is_empty() || p.contains(['/', '?', '#', '%'])) {
             return false;
         }
-        let person = if acting.starts_with("usr_") {
-            acting.to_string()
-        } else {
-            let path = format!("/v1/code/repos/{owner}/{name}");
-            let held = tokio::runtime::Handle::current().block_on(async {
-                if !self.access.acting_may(acting, agent, "GET", &path, None).await {
-                    return None;
-                }
-                self.access.grant_now(acting, false).await.ok().flatten()
-            });
-            match held {
-                Some((_, Some(user), _)) => user,
-                // The operator's token: the gate's word is roll code's (it acts as the operator).
-                Some((_, None, _)) => return true,
-                None => return false,
+        let path = format!("/v1/code/repos/{owner}/{name}");
+        let session = acting.starts_with("usr_");
+        let held = tokio::runtime::Handle::current().block_on(async {
+            if !self.access.acting_may(acting, agent, "GET", &path, None).await {
+                return None;
             }
-        };
-        self.person_reads(&person, owner, name)
+            if session {
+                return Some(None);
+            }
+            self.access.grant_now(acting, false).await.ok().flatten().map(|(_, user, _)| user)
+        });
+        match held {
+            // A session the gate passed (roll code decided it), or the operator's token (the
+            // gate's word is roll code's: it acts as the operator).
+            Some(None) => true,
+            Some(Some(user)) => self.person_reads(&user, owner, name),
+            None => false,
+        }
     }
 }
 
@@ -4423,7 +4428,7 @@ fn for_code(e: Error) -> code_control::Error {
     match e {
         Error::BadRequest(m) => C::Invalid(m),
         Error::Unauthorized(_) => C::Unauthorized,
-        Error::Forbidden(m) | Error::MakerUnreachable(m) | Error::NeedsSession(m) | Error::StepUpRequired(m) | Error::RevealApprovalRequired(m) | Error::LastingApprovalRequired(m, _) => C::Forbidden(m),
+        Error::Forbidden(m) | Error::MakerUnreachable(m) | Error::NeedsSession(m) | Error::StepUpRequired(m) | Error::RevealApprovalRequired(m) | Error::LastingApprovalRequired(m, _) | Error::AuthorLastingApprovalRequired(m) => C::Forbidden(m),
         // "no environment staging" reads "environment staging not found".
         Error::NotFound(m) => C::NotFound(m.strip_prefix("no ").map(str::to_string).unwrap_or(m)),
         Error::Conflict("no_project", m) => C::Unprocessable(m),

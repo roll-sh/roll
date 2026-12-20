@@ -18,10 +18,12 @@ pub(crate) mod exchanges;
 pub(crate) mod gateway;
 pub(crate) mod github;
 pub(crate) mod goals;
+pub(crate) mod home_update;
 pub(crate) mod inbox;
 pub(crate) mod limits;
 pub(crate) mod manage;
 pub(crate) mod memory;
+pub(crate) mod platform;
 pub(crate) mod place;
 pub(crate) mod pool;
 pub(crate) mod profile;
@@ -33,6 +35,7 @@ pub(crate) mod sessions;
 pub(crate) mod settings;
 pub(crate) mod stops;
 pub(crate) mod turn;
+pub mod unattended;
 pub(crate) mod ways;
 
 pub use comments::Asked;
@@ -333,6 +336,8 @@ pub(crate) const COLUMNS: &[(&str, &str, &str)] = &[
     // a list still marks one whose author can't push now.
     ("comments", "outside", "INTEGER NOT NULL DEFAULT 0"),
     ("owner_tokens", "bot_id", "TEXT"),
+    // A receipt's link: a resource's card on its project's canvas (§5.14).
+    ("bot_actions", "link", "TEXT"),
     ("owner_tokens", "turn_id", "TEXT"),
     ("owner_tokens", "expires_at", "INTEGER"),
     ("bot_turns", "report", "TEXT"),
@@ -384,6 +389,20 @@ pub(crate) const COLUMNS: &[(&str, &str, &str)] = &[
     ("bot_memory", "untrusted", "INTEGER NOT NULL DEFAULT 0"),
     ("bot_memory", "confirmed_by", "TEXT"),
     ("bot_turns", "untrusted", "INTEGER"),
+    // Routines that run unattended to the end (§5.12): the repo a routine's turns check out, its
+    // standing approvals (`[Standing]`), and the routine a turn runs for (kept by its carry-ons).
+    ("bot_schedules", "repo_id", "TEXT"),
+    ("bot_schedules", "standing", "TEXT NOT NULL DEFAULT '[]'"),
+    ("bot_turns", "routine", "TEXT"),
+    // A routine an untrusted turn changed (§5.12): paused, its standing approvals off, until its
+    // person confirms it in their session; what made it so.
+    ("bot_schedules", "untrusted", "INTEGER NOT NULL DEFAULT 0"),
+    ("bot_schedules", "untrusted_what", "TEXT"),
+    // A routine's revision: every change compares it and swaps.
+    ("bot_schedules", "rev", "INTEGER NOT NULL DEFAULT 0"),
+    // What a declined card asked (its title is its person's): `{note, what}`, shown only while
+    // the note is still that decline's, and only to whom `waiting` is.
+    ("bot_schedules", "declined", "TEXT"),
     // Whether it may use its owner's GitHub connection to find and import repositories (§4.6).
     ("bots", "github_signin", "INTEGER NOT NULL DEFAULT 1"),
     // The repo a chat turn works in, when roll queued it for one (an import's next turn, §4.6).
@@ -540,6 +559,43 @@ pub(crate) fn bot_by_handle(db: &code_sql::Db, owner_id: &str, handle: &str) -> 
 
 pub(crate) fn bot_by_id(db: &code_sql::Db, id: &str) -> code_sql::Result<Option<BotRow>> {
     db.query_row(&format!("SELECT {BOT_COLS} FROM bots WHERE id = ?"), [id], bot_row).optional()
+}
+
+/// Whether turn `turn` speaks for its person (docs/code/bots.md, "Its own sandbox"), from its row
+/// now: attended, in that person's chat, and holding nothing untrusted (`bot_turns.untrusted`,
+/// written before its token is minted; unknown counts as untrusted). An unattended turn, a
+/// mention, a check's or an outside issue's is not.
+pub(crate) fn trusted_turn(code: &Code, turn: &str) -> code_sql::Result<bool> {
+    let trusted: Option<bool> = code
+        .db
+        .sql()
+        .query_row(
+            "SELECT t.attended = 1 AND COALESCE(t.untrusted, 1) = 0 AND s.subject_kind = 'chat' FROM bot_turns t JOIN bot_sessions s ON s.id = t.session_id WHERE t.id = ?",
+            [turn],
+            |r| r.get(0),
+        )
+        .optional()?;
+    Ok(trusted.unwrap_or(false))
+}
+
+/// Whether machine `m` is bot `bot_id`'s own sandbox (docs/code/bots.md, "Its own sandbox"), read
+/// from roll's records now, never from what a daemon says: the bot's home is a sandbox its turns
+/// made (`turn::home` keeps its sandbox id; no route sets it), that sandbox is the bot's owner's,
+/// live and running as `m`, and no other bot of the owner has `m` as its home. Its trusted turns'
+/// threads there run in `full_access` (`agents::policy::full_access`).
+pub(crate) fn own_sandbox(code: &Code, bot_id: &str, m: &crate::agents::store::MachineRow) -> code_sql::Result<bool> {
+    let Some(bot) = bot_by_id(code.db.sql(), bot_id)? else { return Ok(false) };
+    let Some(made) = parse_json(&bot.home, Value::Null)["sandbox"].as_str().map(str::to_string) else { return Ok(false) };
+    let sandbox = crate::agents::sandbox::store::by_machine(code.db.sql(), &m.id)?;
+    if m.revoked || m.owner_id != bot.owner_id || !sandbox.is_some_and(|s| s.id == made && s.owner_id == bot.owner_id) {
+        return Ok(false);
+    }
+    let others: Vec<String> = code.db.sql().query("SELECT home FROM bots WHERE owner_id = ? AND id <> ?", params![bot.owner_id, bot.id], |r| r.get(0))?;
+    let names_m = |h: &String| {
+        let h = parse_json(h, Value::Null);
+        h["machine"] == m.id.as_str() || h["kind"] == "machine" && h["id"] == m.id.as_str()
+    };
+    Ok(!others.iter().any(names_m))
 }
 
 /// One row of `bot_audit`, inside a write.
@@ -712,6 +768,19 @@ impl Code {
 
 /// Who the operator is in a bot's records (`created_by`, a session's `started_by`).
 pub(crate) const OPERATOR: &str = "roll";
+
+/// The person a request by `caller` acts as with bots (docs/code/bots.md §5.14): whose chat it
+/// is, whose turn, whose card answer, whose profile. A person's own owner; for `Caller::Admin`, a
+/// signed-in admin's own owner when their session decided the caller (`mcp_flow::admin_person`),
+/// else the operator (`roll`: its own token, a scoped operator token, an admin with no owner).
+/// `None` for a bot, an app or anyone else. Reads and writes resolve it the same way.
+pub(crate) fn acting_person(caller: &crate::Caller) -> Option<String> {
+    match caller {
+        crate::Caller::Owner { id, bot: None, .. } => Some(id.clone()),
+        crate::Caller::Admin => Some(crate::mcp_flow::admin_person().unwrap_or_else(|| OPERATOR.to_string())),
+        _ => None,
+    }
+}
 
 /// The turn states that haven't ended: a session with one is busy.
 pub(crate) const ACTIVE_TURNS: &str = "'queued', 'dispatching', 'running', 'waiting', 'held', 'stopping'";

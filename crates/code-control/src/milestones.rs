@@ -216,7 +216,11 @@ fn check_description(d: &str) -> Result<()> {
 /// dropped).
 fn check_due(d: &str) -> Result<String> {
     let day = d.trim().get(..10).unwrap_or(d.trim());
+    let digits = |s: &str| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit());
     let ok = day.len() == 10
+        && digits(&day[..4])
+        && digits(&day[5..7])
+        && digits(&day[8..])
         && day.as_bytes()[4] == b'-'
         && day.as_bytes()[7] == b'-'
         && match (day[..4].parse::<i32>(), day[5..7].parse::<u32>(), day[8..].parse::<u32>()) {
@@ -441,6 +445,17 @@ pub(crate) fn set_on(code: &Code, r: &RepoRow, kind: Subject<'_>, v: &Value, by:
         code.db.add_change_events(id, &events, by)?;
     }
     Ok(true)
+}
+
+/// A `milestone` a `PATCH` body names, checked before anything of the item is written: a number of
+/// one of `r`'s milestones, or null.
+pub(crate) fn check(code: &Code, r: &RepoRow, v: &Value) -> Result<()> {
+    if v.is_null() {
+        return Ok(());
+    }
+    let n = v.as_i64().filter(|n| *n > 0).ok_or_else(|| Error::Invalid("milestone is a milestone's number, or null".into()))?;
+    code.db.sql().read(|c| by_number(c, &r.id, n))?.ok_or_else(|| Error::Invalid(format!("there's no milestone {n} in {}", r.full_name())))?;
+    Ok(())
 }
 
 /// What [`set_on`] puts in a milestone.

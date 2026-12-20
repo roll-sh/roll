@@ -1276,6 +1276,35 @@ pub struct MachineInfo {
     /// docs/code/bots.md §6.3). Unset: it has no `[pool]` and refuses `pool.setup`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pool: Option<String>,
+    /// What this daemon does that an older one would silently drop ([`feature`]): the relay sends
+    /// a field only to a daemon that names it here (docs/code/agents.md, "Features"). Empty: a
+    /// daemon from before features.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub features: Vec<String>,
+}
+
+impl MachineInfo {
+    /// Whether the daemon said it has `feature` ([`feature`]'s names).
+    pub fn has(&self, feature: &str) -> bool {
+        self.features.iter().any(|f| f == feature)
+    }
+}
+
+/// The names a daemon's `hello` lists in [`MachineInfo::features`]: each a command field an older
+/// daemon accepts and ignores (serde drops what it doesn't know), so the relay must never count on
+/// it without the name.
+pub mod feature {
+    /// `bot.start`'s `more_mcp`: roll's platform MCP in a bot's turn (docs/code/bots.md §5.14).
+    pub const BOT_MORE_MCP: &str = "bot.more_mcp";
+    /// `bot.start`'s `runtime_mode`: a trusted turn's `full_access` on its own sandbox.
+    pub const BOT_RUNTIME_MODE: &str = "bot.runtime_mode";
+    /// Every feature this build's daemon has.
+    pub const ALL: &[&str] = &[BOT_MORE_MCP, BOT_RUNTIME_MODE];
+
+    /// [`ALL`], as a hello carries it.
+    pub fn all() -> Vec<String> {
+        ALL.iter().map(|f| f.to_string()).collect()
+    }
 }
 
 /// A machine's settings as its daemon reports them (docs/code/agents.md, "Machine settings"):
@@ -2256,7 +2285,7 @@ pub enum Command {
     },
     /// Start a roll bot's turn (docs/code/bots.md §5.2, §7.1): a thread as `thread.create`
     /// makes one, in its own worktree on `branch` (made from the project's HEAD when the
-    /// repository has no such branch, checked out when it has), in `auto_edit`, with roll code's
+    /// repository has no such branch, checked out when it has), in `runtime_mode`, with roll code's
     /// MCP server for the turn and, when `isolated`, the provider started without the
     /// checkout's own settings, hooks, MCP servers or instructions. Only roll's relay sends it
     /// (the commands route refuses it); answers `Reply::Created` with the thread.
@@ -2279,6 +2308,12 @@ pub enum Command {
         /// The worktree's branch (`bot/<handle>/<short>`, or the change's own branch).
         branch: String,
         mcp: BotMcp,
+        /// More MCP servers for the turn beside `mcp`, each with the turn's own credential: roll's
+        /// platform MCP (`platform`, `{api}/v1/mcp` with the turn's grant, docs/code/bots.md §5.14).
+        /// A daemon that doesn't know the field starts the turn with `mcp` alone, so the relay sends
+        /// it only to one whose hello names [`feature::BOT_MORE_MCP`].
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        more_mcp: Vec<BotMcp>,
         #[serde(default, skip_serializing_if = "is_false")]
         isolated: bool,
         /// The org's pool (docs/code/bots.md §6.3): the turn's provider goes through it, as an
@@ -2304,6 +2339,11 @@ pub enum Command {
         /// The person whose chat this is ([`Thread::private_to`]).
         #[serde(default, skip_serializing_if = "Option::is_none")]
         private_to: Option<String>,
+        /// The turn's thread's runtime mode, a going-on thread's too; the agents it starts inherit
+        /// it. The relay decides it from its records (docs/code/bots.md, "Its own sandbox"):
+        /// `full_access` only on the bot's own sandbox. Unset: `auto_edit`.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        runtime_mode: Option<RuntimeMode>,
     },
     /// Change what future runs use. Switching provider hands the conversation over with a
     /// summary (T3's provider handoff).
@@ -3270,6 +3310,11 @@ pub enum StreamEvent {
     /// A roll bot's request opened or moved on (§9.2): `InboxItem` of `bots-api.ts` (`{owner, bot,
     /// request, subject}`), upserted by `request.id`. No SSE `id:`.
     BotRequest { item: Box<Value> },
+    /// A roll bot's routine was made, changed, ran, skipped or waits (docs/code/bots.md §5.12):
+    /// the whole `ScheduledAsk` of `bots-api.ts` (its `note` says why a firing asked nothing, its
+    /// `last` the run, its `standing` approvals), upserted by `routine.id`; `{id, bot, deleted:
+    /// true}` once it's removed. No SSE `id:`; the newest `updated_at` wins.
+    BotRoutine { routine: Box<Value> },
     /// A person's own profile changed (docs/code/bots.md §7.9): the whole `Profile` of
     /// `bots-api.ts`, sent only on that person's own owner's stream, which nobody else reads. No
     /// SSE `id:`; `GET /v1/code/me/profile` reads it again.

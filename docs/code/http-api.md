@@ -189,6 +189,8 @@ Repo = {
   head: cs id | null, head_git: sha | null, generation, created_at, updated_at,
   land_policy: "post_merge" | "queue" /* "required_checks" is accepted as an old name for "queue" */,
   required_checks: string[] /* checks every change must have passed before it's queued: roll's own check when roll runs one, an outside report only for a check roll doesn't run */,
+  land_methods: ("rebase" | "squash")[] /* how its pull requests may land (GitHub's merge methods), at least one */,
+  default_land_method: "rebase" | "squash" /* the one they land by unless they chose another of land_methods */,
   clone_url /* https://roll.sh/owner/name.git */, web_url /* https://roll.sh/owner/name */,
   remote: null | Remote /* where else it's kept, for every connected repo (GitHub's App too): read this */,
   github: null | {installation_id, owner, repo, url,  /* the GitHub App's link, as before `remote`; kept until clients read `remote` */
@@ -226,8 +228,9 @@ GET    /v1/code/repos?owner=&topic= → Repo[]    `topic`: only the repos filed 
 POST   /v1/code/repos {owner, name, description?, visibility?, default_branch?, source} → Repo   409 name taken, or the old name of a renamed repo a project's required previews rules hold (the error names it); a GitHub source needs the admin token, or the owner's own GitHub authorization (see GitHub); a host or git source needs someone who manages the owner (see Hosts). A bot's turn (bots.md §4.5) makes only an empty repo: `owner` left out is the turn's own space (its subject's repo's owner, its chat's repo's or chosen place, its person's own space for a personal bot); naming the other space, an org bot's chat with no place yet, or a turn holding outside text (its row or its token's live flow-guard mark), answers 202 `{approval: BotRequest}` (`place: {what, ask, visibility}`, options `space:<owner>` and `decline`), made as the person on their answer, which the card keeps (`answer.place`: `{made}` or `{error, code}`); 403 `not_your_space` (an org other than the bot's own, or than one its person is in for a personal bot), `personal_bots_off`, `personal_work_off`, `beyond_your_rights`. Private unless `visibility` is `"public"`; a `visibility` that isn't `"public"` or `"private"` is a 400 here and for anyone's call. The bot keeps write access to what it made only where `PUT …/access` would allow it (an org's bot: its own org's repos).
 GET    /v1/code/repos/{owner}/{repo} → Repo     an old name answers 301 with Location and {redirect: "owner/new"} (404 to callers who can't read the repo)
 PATCH  /v1/code/repos/{owner}/{repo} {name?, description?, visibility?, land_policy?, required_checks?, default_branch?,
-                                      topics?: string[]} → Repo
-       409 when `name` is taken, as for POST. `topics` replaces the repo's topics (`[]` clears them): 20 at most, each
+                                      topics?: string[], land_methods?, default_land_method?} → Repo
+       409 when `name` is taken, as for POST. `land_methods`: `rebase`, `squash` or both (400 for none or another
+       word); a default it leaves out becomes the one left, and `default_land_method` must be one of them (400). `topics` replaces the repo's topics (`[]` clears them): 20 at most, each
        1 to 35 of `a-z`, `0-9` and `-`, not starting with `-`; they're lowercased and kept once each. Anything else
        is a 400 that changes nothing of the patch
 DELETE /v1/code/repos/{owner}/{repo} → 204
@@ -605,7 +608,7 @@ EntryState = "waiting" | "testing" | "bisecting" | "landing" | "ejected" | "land
 A change in the queue has state "queued". Ejected for a conflict: state "conflict" (with `conflict`);
 for failing checks or a blocker: back to "open", with `queue.state` "ejected" and `queue.error`.
 
-GET  /v1/code/repos/{owner}/{repo}/changes?state=&before=&q=&author=&label=&review_requested=&draft=&assignee=&milestone=&limit= → Change[]    newest first; milestone: in that one (its number; `none`: in none; `*`: in any); state: one or several, comma-separated (`open,queued,conflict`: what's in flight); before: numbered below it (the next page after one ending there); q: the title holds each of its words, any case (at most 200 bytes, the first 10 words); author: by them, any case (roll's author, the account on its host, or the person who opened it); label: with it, any case; review_requested: waiting on that person's review at its head (unfinished request); `@me` in author or review_requested is the caller (a bot's token: its bot; 400 for one that's neither); draft: true only drafts, false none; assignee: assigned to that person (`@me`: the caller; `none`: to nobody); author, label, review_requested and assignee at most 100 bytes; limit 1–200 (200); 400 for another state or limit
+GET  /v1/code/repos/{owner}/{repo}/changes?state=&before=&q=&author=&label=&review_requested=&draft=&assignee=&milestone=&sort=&direction=&page=&limit= → Change[]    newest first; sort: `created` (its number), `updated` or `comments` (its conversation's), direction `desc` (the default) or `asc`, the number breaking ties; page: from 1 (1-1000), `limit` rows each (`before` pages only newest first: 400 with another order); milestone: in that one (its number; `none`: in none; `*`: in any); state: one or several, comma-separated (`open,queued,conflict`: what's in flight); before: numbered below it (the next page after one ending there); q: the title holds each of its words, any case (at most 200 bytes, the first 10 words); author: by them, any case (roll's author, the account on its host, or the person who opened it); label: with it, any case; review_requested: waiting on that person's review at its head (unfinished request); `@me` in author or review_requested is the caller (a bot's token: its bot; 400 for one that's neither); draft: true only drafts, false none; assignee: assigned to that person (`@me`: the caller; `none`: to nobody); author, label, review_requested and assignee at most 100 bytes; limit 1–200 (200); 400 for another state or limit
 POST /v1/code/repos/{owner}/{repo}/changes {title, body?, changeset | (base + message + files), work_item?, author?, draft?} → Change
 GET  /v1/code/repos/{owner}/{repo}/changes/{number} → Change
 GET  /v1/code/changes/{id} → Change (404 when missing)
@@ -630,12 +633,14 @@ PATCH /v1/code/changes/{id} {title?, body?, draft?, labels?: string[] /* at most
 POST /v1/code/changes/{id}/approve-run → Change                       writers; recorded in the audit log (`approve_run`, detail {change, head, via}); 409 when the change moved to another head meanwhile. From a host: GitHub's `roll/approve` check run's Approve and run, and `@roll preview approve` (docs/previews.md, "Forks")
 POST /v1/code/changes/{id}/revise {changeset | (base + message + files)} → Change
 POST /v1/code/changes/{id}/land {bypass?, lane?, method?: "rebase" | "squash"} → same bodies as /land (409 if landed or closed; 422 with the `base_branch` blocker for a change into another branch than the default one, `bypass` or not: its host merges it)
-      `method` (kept as `Change.land_method` for its later landings, the queue's and auto-land's too; 400 for another word): `squash`
+      `method` (kept as the change's choice for its later landings, the queue's and auto-land's too; 400 for another word,
+      400 `method_not_allowed` for one its repo's `land_methods` leaves out; `Change.land_method` is how it lands: its
+      choice while the repo allows it, else the repo's `default_land_method`): `squash`
       lands it as one commit on its base (GitHub's "Squash and merge"): its head's files at every path its commits touched,
       `<title> (#<number>)` then its description the message, its last commit's author the author; made once a head, so the
       queue lands the commit it tested (made again when its head, base, title or description changes); the other commits'
       authors are `Co-authored-by` trailers; a branch that merged main squashes to its own changes. `rebase`: its commits
-      as they are (the default). 409 `squash_too_long` past 250 commits over its base, `nothing_to_squash` when they change
+      as they are. 409 `squash_too_long` past 250 commits over its base, `nothing_to_squash` when they change
       nothing (the queue ejects it saying so; auto-land goes off saying so)
 POST /v1/code/changes/{id}/enqueue {lane?: "urgent" | "normal", method?: "rebase" | "squash" /* as /land's */} → 202 {status: "queued", position, queue_id, change}    (422 with its blockers, `base_branch` among them for a change into another branch)
      409 if landed or closed; 422 {error, blockers}; enqueueing a queued change returns its entry as it is
@@ -652,7 +657,7 @@ POST /v1/code/changes/{id}/revert → 201 Change    a landed pull request undone
       it merges 3-way onto what landed since (kept, or a conflict); a revert reverts too. Not landed: it's reviewed and
       landed like any other. Writers, people (403 `person_revert` for a bot or an agent's token); 409 for one that
       hasn't landed, `nothing_to_revert`, `revert_too_long` (more than 250 commits), `revert_unknown` (landed before
-      roll kept where it landed, rebased onto a moved branch)
+      roll kept where it landed, rebased onto a moved branch; or squashed or rebased on its host)
 POST /v1/code/changes/{id}/reopen → Change     writers, people (403 `person_reopen` for a bot or an agent's token); a closed change
      open again at its head, checked in the write that opens it (409 when it isn't closed, landed included; a host's pull
      request, which reopens on the host; its branch gone, or moved on since it closed; another change open for its
@@ -1061,9 +1066,13 @@ POST  /v1/code/repos/{owner}/{repo}/attachments?name= <the picture's bytes> → 
       for a bot's turn token outside the repo its turn works in, 404 for a repo they don't read). PNG, JPEG, GIF or WebP,
       told by its bytes (415 `not_an_image` for anything else, SVG too); 413 `image_too_large` past 10 MiB,
       `attachments_quota` past 300 pictures or 200 MiB a day (a person's, or a bot's own; someone who doesn't write the
-      repo: 20 pictures or 20 MiB a day there), `repo_attachments_full` past 2 GiB a repo of pictures something links. A
-      picture nothing in the repo links (a comment, a review, a description, release notes) a day after it went up is
-      deleted. `url` is absolute (this API's public address)
+      repo: 20 pictures or 20 MiB a day there), `repo_attachments_full` past 2 GiB a repo of pictures something links,
+      or past 256 MiB of pictures from people who don't write it, together. A picture nothing in the repo links (a
+      comment, a review, a description, release notes, a milestone) a week after it went up is deleted. `url` is absolute (this API's public address)
+GET   /v1/code/repos/{owner}/{repo}/attachments?before= → {items: {id, name, content_type, size, by /* who uploaded it */,
+      linked, outside, created_at, url}[], linked_bytes, outside_bytes}    the repo's pictures, newest first (100 a page;
+      before: the last one's id), for its writers (403 otherwise) to find one to take down. A linked picture's link is
+      looked for again daily: one nothing links any more stops counting and is deleted a week later
 GET   /v1/code/repos/{owner}/{repo}/attachments/{id} → the picture    for whoever reads the repo (404 otherwise): its own
       type, `X-Content-Type-Options: nosniff`, `Content-Security-Policy: default-src 'none'; sandbox`, cached privately
       for a year (never rewritten; ETag is its SHA-256, 304 for `If-None-Match`). A renamed or moved repo's answer 301
@@ -1082,7 +1091,8 @@ GET|POST /v1/code/email/unsubscribe?t= → a small page    every mail's one-clic
       email off; no session needed. 400 for a link roll didn't sign
 GET|PUT|DELETE /v1/code/repos/{owner}/{repo}/watch → {level: "participating" | "all" | "ignore"}    a person watching a repo
       (GitHub's Watch). `all`: every pull request and issue a person opens there, every comment, and every landing or
-      close writes their row (`subscribed`; imports, which no person opened, tell nobody); `ignore`: only what's asked
+      close writes their row (`subscribed`; imports, which no person opened, tell nobody), every watcher who reads the
+      repo then, a couple of seconds after (queued in the write that caused it, then told a page at a time); `ignore`: only what's asked
       of them by name (a mention, an assignment, a review request) and what they subscribed to themselves; `participating` (no row, the default): what they take part in. PUT {level} (400 for another word), DELETE
       (back to participating): the person's own (403 `not_a_person` for any other token); anyone else reads
       `participating`. Readers of the repo (404 otherwise)
@@ -1348,7 +1358,7 @@ WorkItem = {id, repo_id, repo, number /* shares the per-repo counter with change
             created_at, updated_at}
 WorkPerson = {kind: "person" | "bot", id /* own_… or bot_… */, name /* a person's name; a bot's handle, owner/handle from another owner */, display_name}
 
-GET   /v1/code/repos/{owner}/{repo}/work?state=&label=&author=&assignee=&milestone=&before=&q=&limit= → WorkItem[]    state: one or several, comma-separated; milestone: in that one (its number; `none`: in none; `*`: in any); label: with it, any case; author: opened by that person, assignee: assigned to them (names, any case; `@me` is the caller, 400 for one that's no person or bot; assignee `none`: to nobody); label, author and assignee at most 100 bytes; before: numbered below it (the next page); q: the title holds each of its words, any case (at most 200 bytes, the first 10 words); limit 1–500 (500); finished items only (done, closed) come newest first, anything else in the board's order (claimed, open, review; then priority, number); 400 for another state or limit
+GET   /v1/code/repos/{owner}/{repo}/work?state=&label=&author=&assignee=&milestone=&sort=&direction=&page=&before=&q=&limit= → WorkItem[]    state: one or several, comma-separated; sort, direction, page: as the changes list's (no sort: the board's order below); milestone: in that one (its number; `none`: in none; `*`: in any); label: with it, any case; author: opened by that person, assignee: assigned to them (names, any case; `@me` is the caller, 400 for one that's no person or bot; assignee `none`: to nobody); label, author and assignee at most 100 bytes; before: numbered below it (the next page); q: the title holds each of its words, any case (at most 200 bytes, the first 10 words); limit 1–500 (500); finished items only (done, closed) come newest first, anything else in the board's order (claimed, open, review; then priority, number); 400 for another state or limit
 POST  /v1/code/repos/{owner}/{repo}/work {title, body?, labels?, priority?, parent_id?, acceptance?} → WorkItem
       parent_id: the goal it's part of (its id or number, same repo); acceptance: Acceptance[] (Goals).
 POST  /v1/code/repos/{owner}/{repo}/work/claim {agent, labels?, lease_s?} → WorkItem | 204
@@ -1408,7 +1418,12 @@ Bot = {id /* bot_… */, owner, handle, display_name, role, avatar: Avatar,
        waiting: {reason, text, resume_at: number | null /* s; the dashboard words it */} | null /* its oldest held turn's */,
        chat?: ChatSummary | null /* the caller's own chat with it: null before they wrote to it (and for a caller who
                                    can't chat: an org's token); absent in a `bot` event that isn't the caller's own */,
-       reports_to: string | null /* the lead it reports to (a handle; bots.md §5.11) */, team: string[] /* the bots that report to it, by handle */}
+       reports_to: string | null /* the lead it reports to (a handle; bots.md §5.11) */, team: string[] /* the bots that report to it, by handle */,
+       platform: BotPlatform}
+BotPlatform = {enabled, products: string[] | null /* null: every one in available */, projects: string[] | null /* prj_…, at most 20;
+                 null: every project its person reaches (and new ones) */, available: string[] /* what this deployment runs that a bot
+                 may reach */, reaches: string[] /* what its turns reach now: empty when off or no platform here */}
+               /* a bot's reach into roll's platform (bots.md §5.14): its turns' `platform` MCP server, a grant within the turn's person */
 ChatSummary = {id /* bss_…: the chat */, active: boolean /* has an unfinished turn, even while waiting */,
                display: DisplayState, updated_at, as_of /* as Bot.as_of */,
                last: {text /* the first line, plain, ≤ 200 characters */, at, from: "bot" | "me" | "roll" | "asked" | "answered",
@@ -1423,12 +1438,16 @@ ChatSummary = {id /* bss_…: the chat */, active: boolean /* has an unfinished 
 BotCreate = {handle, display_name? /* left out or empty: the handle in words, capitalised ("doc-writer" → "Doc writer") */, avatar?: Avatar /* null: a generated face with no seed */, role?, visibility? /* "public" */, can_lead?, provider, model?, effort?, credential?,
              endpoint_id?, teammates?, home: HomeInput, instructions /* at most 64 KiB */, access?: BotAccessInput, budget?,
              reports_to?: string | null /* a lead of the owner; a lead's turn making a bot: that lead unless said */}
-BotPatch  = any of BotCreate's fields but instructions and access, plus allow?: string[] /* bots that may summon it: ids or "owner/handle" */, fix_checks?
+BotPatch  = any of BotCreate's fields but instructions and access, plus allow?: string[] /* bots that may summon it: ids or "owner/handle" */, fix_checks?,
+            platform?: {enabled?, products?: string[] | null, projects?: string[] | null}
+            /* platform: an admin's or the person's (a bot's turn: 403 not_yours_to_change); 400 bad_product outside its list (never
+               access, agents, code, mcp or packages) */
             /* reports_to: 400 when it names no lead of the owner, 400 `cycle` when that lead reports (through its leads) to this
                bot, 400 `too_deep` past 8 leads up; a bot that stops leading, or is deleted, leaves its team with none */
 BotAction = {id /* bac_… */, kind: "bot.created" | "self.updated" | "bot.updated" | "bot.paused" | "bot.resumed" | "routine.created"
-             | "routine.updated" | "routine.removed", target /* bot_… or bsc_… */, text /* roll's one line: "Made @ivy" */, at,
-             undone_at: number | null, undoable}
+             | "routine.updated" | "routine.removed" | "resource.created", target /* bot_…, bsc_…, or <product>:<id> for what it made on
+             roll's platform */, text /* roll's one line: "Made @ivy" */, at, undone_at: number | null, undoable,
+             link: string | null /* resource.created: its card on its project's canvas */}
 Exchange  = {id /* bex_… */, bot /* the receiver's handle */, owner, from /* the sender's handle */, mode: "ask" | "work" | "tell", message,
              state: "sent" | "running" | "answered" | "stopped" | "stalled" | "failed", reply: string | null /* the receiving turn's report's
              first lines, at most 4,000 characters; roll's words for a stall or a failure */, turn: string | null /* the receiving turn */,
@@ -1761,6 +1780,12 @@ BotOptions  = {homes: {home: HomeInput, label, online, providers: {id, name, aut
 BotRequest  = {id /* brq_… */, session, turn: string | null, kind: "question" | "approval" | "credential" | "blocked" | …, for_user: string | null,
                thread_request: string | null /* the provider's own request on the bot's thread (req_…) this one is: answering it answers the thread */,
                sandbox: "create" | "start" | "stop" | "update" | "delete" | null /* sandbox approval below */,
+               platform: {approval /* apr_… */, tool, product, action, resource, outside: boolean /* the turn holds outside
+                         text: the flow guard asked, or it read an outsider's words */,
+                         creates: boolean /* the call makes something */, name: string | null /* what it makes: the body's
+                         name, at most 64 characters; never a field that holds a value */, project: string | null /* the
+                         project it goes in, by name */, environment: string | null} | null /* a call on roll's platform that asked its
+                         person (bots.md §5.14): approve or decline decides the approval in roll-access as them */,
                manage: {action: "delete" | "access" | "can_lead", bot: string | null /* the bot it would change: its handle (the one it
                         was asked with, once that bot is gone) */, by: string | null /* the bot that asks */,
                         lead: boolean | null /* can_lead: true to lead goals, false to stop; null otherwise */} | null
