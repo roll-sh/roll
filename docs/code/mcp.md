@@ -104,7 +104,8 @@ A routine or an automation made or changed by a token with a live mark keeps whi
 own start. A routine's turn token starts marked and its message is fenced as data while it keeps
 `untrusted`; its answer says so (`flow_marks`). An automation's own requests (its steps', and the
 chat answers and steers that act as it) carry them, so the turns and agent grants they start do
-too. A person saving it in their signed-in session clears them.
+too, and its answer says so as a routine's does (`flow_marks`; the dashboard's automation builder
+shows it). A person saving it in their signed-in session clears them.
 
 A note `remember` adds with a token whose `private` mark is live (a person's, an agent's or a
 turn's) is stored private, so it never loads in a public repo's turns (docs/code/bots.md, §7.8).

@@ -337,6 +337,13 @@ pub struct Runtime {
     /// What each preview's activity was told about a service's builds running at each start
     /// (preview, service, why): each once, gone with the service.
     told_rebuilds: Mutex<std::collections::HashSet<(String, String, String)>>,
+    /// The fleet's egress proxy ([`fleet_egress`]): what it refused of each preview's, for its
+    /// activity, and each preview's interception, read again when it's due.
+    fleet_refused: Mutex<HashMap<String, Vec<String>>>,
+    fleet_interceptors: Mutex<HashMap<String, fleet_egress::Kept>>,
+    /// Why this node's egress proxy isn't serving, when it was asked to and couldn't
+    /// ([`Runtime::fleet_egress_down`]): a closed job doesn't start here meanwhile.
+    fleet_egress_down: Mutex<Option<String>>,
     /// The builders a repo's own Dockerfile is built on ([`crate::image_builder`]).
     image_builders: crate::image_builder::Builders,
     /// Builds that succeeded and couldn't be kept for what they left ([`Unkeepable`]), and why:
@@ -600,6 +607,9 @@ impl Runtime {
             requests: Mutex::new(HashMap::new()),
             builds: Mutex::new(HashMap::new()),
             told_rebuilds: Mutex::default(),
+            fleet_refused: Mutex::default(),
+            fleet_interceptors: Mutex::default(),
+            fleet_egress_down: Mutex::default(),
             unkeepable: Mutex::default(),
             swaps: Mutex::new(HashMap::new()),
             client: Client::builder(TokioExecutor::new()).build_http(),
@@ -1221,6 +1231,14 @@ impl Runtime {
     /// this is what holds whoever asks.
     async fn closed_network(&self, preview: &str, what: &str, egress: crate::settings::EgressRule) -> anyhow::Result<Option<code_preview::isolation::Network>> {
         let closed = egress == crate::settings::EgressRule::Roll;
+        let down = self.fleet_egress_down.lock().clone().filter(|_| closed && self.iso.name() != "docker");
+        if let Some(down) = down {
+            let why = format!("its code is held to roll's products (egress: \"roll\"), and this node's egress proxy, its one way out, isn't serving ({down})");
+            if self.told_rebuilds.lock().insert((preview.to_string(), what.to_string(), why.clone())) {
+                let _ = self.store.log(preview, &format!("{what} doesn't start: {why}"));
+            }
+            anyhow::bail!("{why}");
+        }
         if closed && !self.iso.can().closed_egress {
             let why = format!("its code is held to roll's products (egress: \"roll\"), and this server's runtime ({}) can't close a preview's network", self.iso.name());
             if self.told_rebuilds.lock().insert((preview.to_string(), what.to_string(), why.clone())) {
@@ -1279,11 +1297,18 @@ impl Runtime {
         // out of its network (code that ignores the variables still can't get out).
         let mut job = job;
         // No hosts listed (any more): no proxy left on the network with an old list.
-        let closed = job.network.as_ref().filter(|n| n.closed);
-        if closed.is_some() && t.egress_hosts.is_empty() {
+        let closed = job.network.clone().filter(|n| n.closed);
+        let closed = closed.as_ref();
+        let docker = self.iso.name() == "docker";
+        if docker && closed.is_some() && t.egress_hosts.is_empty() {
             self.drop_egress_proxy(preview).await;
         }
-        if let Some(n) = closed.cloned().filter(|_| !t.egress_hosts.is_empty()) {
+        // On the fleet the proxy is the nodes' own ([`fleet_egress`]) and the isolation tells
+        // the job of it: only the interception's certificate is the preview's to trust.
+        if !docker && closed.is_some() && !t.egress_hosts.is_empty() {
+            self.fleet_trust_intercept_ca(preview, &mut job).await;
+        }
+        if let Some(n) = closed.cloned().filter(|_| docker && !t.egress_hosts.is_empty()) {
             self.egress_proxy(preview, &n.name, &t.egress_hosts).await?;
             self.trust_intercept_ca(preview, &mut job);
             job.env.extend(egress_proxy_env());
@@ -4334,7 +4359,7 @@ impl Apps for Runtime {
 
     async fn egress_refused(&self, preview: &str) -> Vec<String> {
         if self.iso.name() != "docker" {
-            return Vec::new();
+            return self.fleet_refused.lock().get(preview).cloned().unwrap_or_default();
         }
         let tail = code_preview::docker::logs_tail(&egress_name(preview), 200).await;
         let mut out: Vec<String> = Vec::new();
@@ -4866,7 +4891,8 @@ impl Runtime {
         // listed hosts through its egress proxy (a fork's migrations can't post its data out).
         let mut env = env;
         let network = self.closed_network(&job.preview, "its command", job.egress).await?;
-        if let Some(n) = network.as_ref().filter(|n| n.closed && !job.egress_hosts.is_empty()) {
+        // On the fleet the isolation tells it of the nodes' proxy ([`fleet_egress`]).
+        if let Some(n) = network.as_ref().filter(|n| n.closed && !job.egress_hosts.is_empty() && self.iso.name() == "docker") {
             self.egress_proxy(&job.preview, &n.name, &job.egress_hosts).await?;
             let proxy = format!("http://{EGRESS_ALIAS}:3128");
             for k in ["HTTPS_PROXY", "https_proxy", "HTTP_PROXY", "http_proxy"] {
@@ -4927,6 +4953,8 @@ fn note_crops<'a>(asked: &[&str], said: &str, pngs: impl Iterator<Item = &'a str
 }
 
 pub(crate) const EGRESS_JS: &str = include_str!("egress.js");
+
+mod fleet_egress;
 
 /// What an egress proxy's container is made with so it's never a router: it sits on two networks
 /// (the closed one it serves and the proxies' way out, [`code_preview::docker::WAY_OUT`]), and a container starts with
@@ -5010,41 +5038,7 @@ impl Runtime {
                 let sock = dir.join("sock").join("intercept.sock");
                 let _ = std::fs::remove_file(&sock);
                 let listener = tokio::net::UnixListener::bind(&sock)?;
-                let engine = self.engine.get().cloned();
-                let id = preview.to_string();
-                let done: Arc<dyn Fn(String, anyhow::Result<crate::intercept::Served>) + Send + Sync> = Arc::new(move |host, out| {
-                    // Its record's counts: requests a key was swapped into, and refusals.
-                    let (swapped, refused) = match &out {
-                        Ok(s) => (s.swapped as u64, s.blocked.len() as u64),
-                        Err(_) => (0, 1),
-                    };
-                    if swapped + refused > 0
-                        && let Some(e) = engine.as_ref().and_then(Weak::upgrade)
-                    {
-                        let _ = e.store.update_intercepted(&id, |x| {
-                            x.swapped += swapped;
-                            x.refused += refused;
-                        });
-                    }
-                    let line = match out {
-                        Ok(s) if s.blocked.is_empty() && s.swapped == 0 => return,
-                        Ok(s) if s.blocked.is_empty() => format!("egress to {host}: {} request(s), {} key(s) swapped in", s.requests, s.swapped),
-                        Ok(s) => format!("egress to {host}: {} request(s), {} key(s) swapped in, refused: {}", s.requests, s.swapped, s.blocked.join("; ")),
-                        // Its CA ended (a key's bound hosts changed): a converge makes the new one
-                        // and restarts the services with it.
-                        Err(e) if format!("{e:#}").contains("interception CA has ended") => {
-                            if let Some(e) = engine.as_ref().and_then(Weak::upgrade) {
-                                let _ = e.store.update(&id, |row| row.next_at = 0);
-                                e.kick();
-                            }
-                            format!("egress to {}: refused: a key's bound hosts changed; restarting with a new interception certificate", if host.is_empty() { "?" } else { &host })
-                        }
-                        Err(e) => format!("egress to {}: refused: {e:#}", if host.is_empty() { "?" } else { &host }),
-                    };
-                    if let Some(e) = engine.as_ref().and_then(Weak::upgrade) {
-                        let _ = e.store.log(&id, &line);
-                    }
-                });
+                let done = self.intercept_done(preview);
                 let (upstream, dial) = match &self.cfg.intercept_private {
                     Some(root) => (crate::intercept::with_root(root)?, crate::intercept::any_dial()),
                     None => (crate::intercept::system_upstream(), crate::intercept::public_dial()),
@@ -5056,6 +5050,46 @@ impl Runtime {
             format!("{}:{}", m.uid(), m.gid())
         };
         Ok(Some((dir, covered, user)))
+    }
+
+    /// What hears each intercepted connection of `preview`'s (Docker's socket, the fleet's
+    /// proxy): its record's counts and its activity's line.
+    fn intercept_done(&self, preview: &str) -> Arc<dyn Fn(String, anyhow::Result<crate::intercept::Served>) + Send + Sync> {
+        let engine = self.engine.get().cloned();
+        let id = preview.to_string();
+        Arc::new(move |host, out| {
+            // Its record's counts: requests a key was swapped into, and refusals.
+            let (swapped, refused) = match &out {
+                Ok(s) => (s.swapped as u64, s.blocked.len() as u64),
+                Err(_) => (0, 1),
+            };
+            if swapped + refused > 0
+                && let Some(e) = engine.as_ref().and_then(Weak::upgrade)
+            {
+                let _ = e.store.update_intercepted(&id, |x| {
+                    x.swapped += swapped;
+                    x.refused += refused;
+                });
+            }
+            let line = match out {
+                Ok(s) if s.blocked.is_empty() && s.swapped == 0 => return,
+                Ok(s) if s.blocked.is_empty() => format!("egress to {host}: {} request(s), {} key(s) swapped in", s.requests, s.swapped),
+                Ok(s) => format!("egress to {host}: {} request(s), {} key(s) swapped in, refused: {}", s.requests, s.swapped, s.blocked.join("; ")),
+                // Its CA ended (a key's bound hosts changed): a converge makes the new one
+                // and restarts the services with it.
+                Err(e) if format!("{e:#}").contains("interception CA has ended") => {
+                    if let Some(e) = engine.as_ref().and_then(Weak::upgrade) {
+                        let _ = e.store.update(&id, |row| row.next_at = 0);
+                        e.kick();
+                    }
+                    format!("egress to {}: refused: a key's bound hosts changed; restarting with a new interception certificate", if host.is_empty() { "?" } else { &host })
+                }
+                Err(e) => format!("egress to {}: refused: {e:#}", if host.is_empty() { "?" } else { &host }),
+            };
+            if let Some(e) = engine.as_ref().and_then(Weak::upgrade) {
+                let _ = e.store.log(&id, &line);
+            }
+        })
     }
 
     async fn egress_proxy(&self, preview: &str, network: &str, hosts: &[String]) -> anyhow::Result<()> {
@@ -5115,11 +5149,16 @@ impl Runtime {
     }
 
     /// The preview has no container left on this node (its last service went, or it moved to
-    /// another node): its egress proxy goes, then its network.
+    /// another node): its egress proxy goes, then its network. On the fleet what the nodes'
+    /// proxy kept of it goes (what it refused, as Docker's proxy's log does, and its
+    /// interception).
     async fn drop_network(&self, preview: &str) {
         if self.iso.name() == "docker" {
             code_preview::docker::remove(&egress_name(preview)).await;
             self.egress_making.lock().remove(preview);
+        } else {
+            self.fleet_refused.lock().remove(preview);
+            self.fleet_interceptors.lock().remove(preview);
         }
         self.iso.remove_network(preview).await;
     }

@@ -270,6 +270,11 @@ export function AutomationPanel({ view }: { view: AutomationsView & { open: stri
             </button>
           </p>
         )}
+        {automation?.flow_marks && (
+          <p className="mb-3 rounded-lg border border-line-2 bg-raised px-3 py-2 text-[12px] text-muted">
+            Its runs start marked: {automation.flow_marks.why}.
+          </p>
+        )}
         {tab === "settings" && automation ? (
           <SettingsTab draft={draft} setDraft={setDraft} automation={automation} />
         ) : (

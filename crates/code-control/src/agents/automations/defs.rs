@@ -486,6 +486,7 @@ pub(crate) fn view(code: &Code, a: &AutomationRow) -> Automation {
         webhook,
         next_at: a.next_at.map(|t| t.max(0) as u64),
         last_run: a.last_run.clone(),
+        flow_marks: crate::mcp_flow::kept(code, &a.id).wire(),
     }
 }
 
