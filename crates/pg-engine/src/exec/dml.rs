@@ -3880,6 +3880,10 @@ fn index_entries_checked(
 /// another transaction has ended since: until then no row but this statement's can hold the
 /// key (`Xids::completions`: a transaction's rows are stored before its end counts, and its
 /// key locks released after). PostgreSQL's _bt_check_unique finds the same rows in the index.
+/// CREATE TABLE AS rows written as their source's stored values (`stream_new_rows`; tests).
+#[doc(hidden)]
+pub static CTAS_STORED_ROWS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
 /// INSERT … SELECT statements whose unique checks `FreshUnique` answered (tests).
 #[doc(hidden)]
 pub static SELECT_FRESH: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
