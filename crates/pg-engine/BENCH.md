@@ -4335,6 +4335,38 @@ within 0.2%.
 | `ScanNode::fetch_dense_ref` | 8.8% |
 | libc `__memmove_evex_unaligned_erms` (from the executor, a little from `fill_batch_rows`) | ~3% |
 
+## A merged UNION's own merge (2026-12-20, agent 361)
+
+cand/a361-55 (HANDOFF, the section of that name). Plain dist builds of origin 34adb27eb8's sources and of the
+candidate (7d6f852402), made alike; the table, settings and lane of the section below. M user instructions a
+statement (origin, the candidate, the candidate, origin):
+
+| statement | origin | the candidate | |
+|---|---|---|---|
+| UNION of ids ORDER BY 1, two index arms | 3,014.8 3,012.5 | 2,545.8 2,545.9 | -15.5% |
+| the same, enable_hashagg off | 3,005.5 3,005.7 | 2,539.2 2,539.3 | -15.5% |
+| UNION of ids, three index arms, ORDER BY 1 | 4,774.3 4,774.6 | 4,022.8 4,022.9 | -15.7% |
+| UNION of k (40 values) ORDER BY 1 | 2,118.2 2,118.4 | 1,988.3 1,988.3 | -6.1% |
+| the same, enable_hashagg off | 2,114.2 2,114.4 | 1,984.3 1,984.4 | -6.1% |
+| sorted UNION of f (float8: through `Rows`, which loses a branch) | 3,905.4 3,905.4 | 3,814.4 3,814.4 | -2.3% |
+| UNION of id and id + 0 ORDER BY 1 (hashed, then sorted; unchanged) | 4,020.7 4,021.1 | 4,029.0 4,028.8 | +0.2% |
+| INTERSECT of ids (enable_hashagg off; unchanged) | 2,636.4 2,636.7 | 2,636.5 2,636.6 | level |
+| UNION of text, hashed (unchanged) | 3,442.4 3,443.6 | 3,443.1 3,443.0 | level |
+| INTERSECT of text, hashed (unchanged) | 4,075.1 4,076.3 | 4,076.3 4,076.2 | level |
+
+Peak anonymous memory over the idle server's, MB: two index arms 18.3 -> 18.2, three 18.3 -> 18.2, the 40-value
+UNION 10.0 -> 10.0; the float UNION 200.2 and 200.6 -> 194.7 and 184.2 (two readings a build: the 50 ms sampler
+catches or misses a reallocation there; an earlier single pass read 196.9 against 209.8).
+
+The form dropped (HANDOFF; base the same build, the candidate a20df9898c, which also ordered a UNION's arms one
+by one and merged the index arms with the other arms' hashed and sorted distinct rows), the mixed lists:
+
+| statement | origin | that form | |
+|---|---|---|---|
+| UNION of id (index) and k + 0 (40 values) | 4,038.2 4,038.1 | 2,763.3 2,769.7 | -31% |
+| UNION of k (index) and id + 0 | 4,032.8 4,032.6 | 4,020.4 4,020.8 | level |
+| UNION of id (index) and id + 0 | 4,021.2 4,021.1 | 4,359.3 4,359.6 | +8.4% |
+
 ## A sorted UNION's arms in an index's order, merged as they are read (2026-12-20, agent 361)
 
 cand/a361-54 (HANDOFF, the section of that name). Plain dist builds of origin af6b1d2560's sources and of the

@@ -28124,6 +28124,30 @@ expectation's relpartbound) and the three sqlbody goldens above; fixed as descri
 - New suites: Knex 3.3.0 (523, identical) and TypeORM 1.1.2 (3,078: 12 differ, all pgvector
   tests that fail on the reference image, which lacks the extension) are in `compat.sh`'s list.
 
+## A merged UNION's own merge (agent 361)
+
+cand/a361-55, on "A sorted UNION's arms in an index's order, merged as they are read" below. A profile of the
+UNION of two index scans that section made: the merge took 570 instructions a merged row, 38% of the statement
+(`Rows`: a heap behind two closures, each row compared by its arm and again by the Unique's pass, both through
+`Value::cmp_total`). `setop_sorted::MergedUnion` merges and makes unique in one step: a heap of the arms by
+their next rows, the least given out, and every arm stepped past the rows that are that row again (`step`,
+`same_row`: equal rows are the same row here; integers and dates compared as they are). `Rows` is again what it
+was before a361-54 (no arms of its own: 362's sorted UNION reads through it unchanged);
+`SetOpNode::sorted_union` (`exec/nodes.rs`, 360's file) returns either as a `Box<dyn HashedRows>`. Plans,
+EXPLAIN and rows are unchanged; no golden moved.
+BENCH "A merged UNION's own merge": two and three index arms -15.5% / -15.7%, a 40-value column -6.1%, a
+sorted UNION through `Rows` -2.3%, the rest level. The golden suite on verify and verify-checked (the debug
+check that the rows given out only go up), `tests/query_spill.rs` `a_unions_ordered_arms_are_merged`, three
+mutants.
+**Dropped** (`~/.cache/a361/patches/a361-55-mixed-arms.patch`, BENCH has the cells): a UNION's arms ordered one
+by one as 18.6 plans them, the index arms merged with the other arms' hashed and sorted distinct rows. -31%
+where the other arm has few values, level where the index arm has, +8.4% where the other arm's rows are all
+distinct and the index arm has every one of them: the hash those rows still go through buys nothing there.
+Reading such an arm straight into its Sort once its rows turn out mostly distinct would close it; that is the
+question `setop_sorted::read`'s hash phase answers (362, cand/a362-55), so it waits for that to land.
+**Left** (EXPLAIN only, as before): the mixed-arm UNION above; an arm ordered on a prefix; an arm that is a
+join or a GROUP BY planned in the order; `a UNION ALL b UNION c ORDER BY 1` with hashing on.
+
 ## A sorted UNION's arms in an index's order, merged as they are read (agent 361)
 
 cand/a361-54, what "A sorted INTERSECT's / EXCEPT's arms in an index's order" below left. 18.6 gives a sorted
