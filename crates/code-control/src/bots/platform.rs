@@ -571,6 +571,19 @@ pub(crate) fn decide(code: &Code, approval: &str, approve: bool, me: &str) -> Re
     })
 }
 
+/// The most characters of a name a platform card shows.
+const MAX_CARD_NAME: usize = 64;
+
+/// `s` at most `n` characters, cut with `…`.
+fn cut(s: &str, n: usize) -> String {
+    if s.chars().count() <= n {
+        return s.to_string();
+    }
+    let mut out: String = s.chars().take(n - 1).collect();
+    out.push('…');
+    out
+}
+
 impl Code {
     /// roll-access made an approval (`ask`) for a grant: a card in the chat of the bot's turn whose
     /// grant it is (`for = "platform"`), for its person, until the approval's own end. Anything
@@ -610,6 +623,14 @@ impl Code {
             "options": [{ "id": "approve", "label": "Approve", "primary": true }, { "id": "decline", "label": "Decline" }],
             "data": { "for": "platform", "approval": id, "tool": approval["tool"], "product": approval["product"], "action": approval["action"], "resource": approval["resource"], "outside": outside },
         });
+        // What it makes or changes, by name (roll-access's `turns::named`: never a value): "Create
+        // Redis cache in project Shop · production".
+        let named = &approval["named"];
+        let short = |v: &Value, n: usize| v.as_str().map(str::trim).filter(|s| !s.is_empty()).map(|s| cut(s, n));
+        payload["data"]["creates"] = json!(named["creates"].as_bool().unwrap_or(false));
+        payload["data"]["name"] = json!(short(&named["name"], MAX_CARD_NAME));
+        payload["data"]["project"] = json!(named["project"].as_str().map(|p| self.platform.get().and_then(|x| x.project_name(p)).unwrap_or_else(|| p.to_string())).map(|p| cut(&p, MAX_CARD_NAME)));
+        payload["data"]["environment"] = json!(short(&named["environment"], MAX_CARD_NAME));
         if let Some((to, _)) = &crossing {
             let own = to.as_deref() == Some(t.principal.as_str());
             let name = to.as_deref().map_or_else(|| "roll".to_string(), |o| self.owner_name_of(o));

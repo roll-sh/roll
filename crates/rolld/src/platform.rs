@@ -192,7 +192,11 @@ impl roll_access::turns::GrantEvents for BotGrantEvents {
         let Some(code) = self.0.upgrade() else { return };
         // As it leaves roll (a card in a chat, as a chat approval's): a body field that can hold a
         // value only as its length.
-        let Ok(v) = serde_json::to_value(roll_access::outward(approval.clone())) else { return };
+        let outward = roll_access::outward(approval.clone());
+        let named = roll_access::turns::named(&outward);
+        let Ok(mut v) = serde_json::to_value(outward) else { return };
+        // What the card names: the thing it makes, its project and environment, never a value.
+        v["named"] = serde_json::to_value(named).unwrap_or_default();
         tokio::task::spawn_blocking(move || code.platform_asked(&v));
     }
 

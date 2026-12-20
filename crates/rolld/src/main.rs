@@ -759,6 +759,10 @@ async fn run_with(mut args: Args) -> anyhow::Result<()> {
             let p = previews::start(&args, &home, c, workspace.clone(), cluster.clone(), on_products, apps.as_ref().map(|a| a.apps.clone()))?;
             router = router.merge(roll_previews::api::router(p.engine.clone()));
             previews_engine = Some(p.engine.clone());
+            // roll apps branches an environment's own data as the project's previews say.
+            if let Some(a) = &apps {
+                let _ = a.previews.set(p.engine.clone());
+            }
             check_keys.set(p.engine.store.clone());
             if let Some(internal) = p.internal {
                 router = router.merge(internal);

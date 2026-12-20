@@ -1653,7 +1653,11 @@ why the flow guard asked (when it did), and the request's body as an approval le
 (`roll_access::outward`, as a chat card's: secrets redacted, and a field that can hold a value only
 as its length), fenced as the bot's words. `data.outside` (`BotRequest.platform.outside`) says
 the turn holds outside text (the approval's `flow`, a narrowed grant, or its live `untrusted`
-mark), so the card can say a stranger's words may be behind the ask. roll-access tells roll code of every new approval
+mark), so the card can say a stranger's words may be behind the ask. It names what the call makes or
+changes, from what the gate resolved (`roll_access::turns::named`): `creates` (the route's catalogue
+row makes something), `name` (the body's `name`, never a field the row hides or that names a
+secret, nor a name holding one of roll's secrets; at most 64 characters), `project` (by name) and
+`environment`, so the dashboard reads "Create Redis cache in project Shop · production". roll-access tells roll code of every new approval
 (`GrantEvents::asked`, beside the mail and the chat post); the one whose grant is a turn's opens a
 request in the turn's session (`bot_requests`, kind `approval`, `data.for = "platform"`,
 `data.approval = "apr_…"`, for the turn's person, its deadline the approval's own, `decline` on
