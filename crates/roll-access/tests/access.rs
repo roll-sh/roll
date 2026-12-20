@@ -463,7 +463,7 @@ impl Daemon {
     /// with a JSON body.
     async fn tool_call(&self, token: &str, tool: &str, egress: bool, method: Method, path: &str, body: Value) -> (StatusCode, Value) {
         let mut req = Request::builder().method(method).uri(path).header("authorization", format!("Bearer {token}")).header("content-type", "application/json").body(Body::from(body.to_string())).unwrap();
-        req.extensions_mut().insert(roll_access::evaluate::McpCall { tool: tool.into(), args: Arc::new(body), ip: None, elicits: false, client: None, connection: None, quiet: false, unattended: false, egress });
+        req.extensions_mut().insert(roll_access::evaluate::McpCall { tool: tool.into(), args: Arc::new(body), ip: None, elicits: false, client: None, connection: None, quiet: false, unattended: false, egress, sent: None });
         let resp = self.router.clone().oneshot(req).await.unwrap();
         let status = resp.status();
         let bytes = resp.into_body().collect().await.unwrap().to_bytes();
@@ -6891,7 +6891,7 @@ async fn tool_call(d: &Daemon, token: &str, method: Method, path: &str, body: Op
         req = req.header(*k, *v);
     }
     let mut req = req.body(body.map_or(Body::empty(), |b| Body::from(b.to_string()))).unwrap();
-    req.extensions_mut().insert(roll_access::evaluate::McpCall { tool: "test_tool".into(), args: Arc::new(json!({})), ip: None, elicits: false, client: None, connection: None, quiet: false, unattended: false, egress: false });
+    req.extensions_mut().insert(roll_access::evaluate::McpCall { tool: "test_tool".into(), args: Arc::new(json!({})), ip: None, elicits: false, client: None, connection: None, quiet: false, unattended: false, egress: false, sent: None });
     let resp = d.router.clone().oneshot(req).await.unwrap();
     let status = resp.status();
     let bytes = resp.into_body().collect().await.unwrap().to_bytes();
