@@ -2368,6 +2368,40 @@ impl TxnState {
             .collect()
     }
 
+    /// ALTER of an unindexed column with unchanged row keys. Unlike a
+    /// put_fresh, these keys have older versions. The relation lock excludes
+    /// writers, the transaction has no earlier writes to supersede, and a
+    /// range deletion hides all older versions of the heap, including the
+    /// out-of-line values. Keep the entries between those two ranges.
+    pub(crate) fn begin_heap_replacement(&mut self, oid: u32) -> Result<Option<spill::FreshRun>> {
+        use crate::storage::keys::index_prefix;
+        if self.read_only || self.isolation.txn_snapshot() || self.serializable_tracked()
+            || !self.savepoints.is_empty() || self.wrote || !self.writes.is_empty() || self.runs.is_some()
+            || self.sink.is_some() || self.held.is_some() || self.loading.is_some()
+            || !self.holds_lock_mode(&locks::relation_key_bytes(self.db.oid, oid), LockMode::AccessExclusive)
+        {
+            return Ok(None);
+        }
+        let mut start = index_prefix(oid, 0);
+        // Every row key has a suffix. Use a distinct marker from a full
+        // TRUNCATE so a restart retains both ranges until their retirement.
+        start.push(0);
+        self.delete_range(start, index_prefix(oid, 1))?;
+        self.delete_range(crate::storage::toast::prefix(oid), crate::exec::toast::table_end(oid))?;
+        let ts = self.position() as u64 + 1;
+        self.journal.push((Vec::new(), None));
+        self.derived.clear();
+        let dir = self.db.store.spill_dir().join(self.id.to_string());
+        let runs = Self::runs_in(&mut self.runs, dir, &self.rdels, self.db.store.compress());
+        Ok(Some(runs.fresh_run(self.write_cid, ts, false)?))
+    }
+
+    /// The replacement heap, once for each row in key order. Subsequent
+    /// writes invalidate its link to the commit as for any other run.
+    pub(crate) fn finish_heap_replacement(&mut self, run: spill::FreshRun) -> Result<()> {
+        self.runs.as_mut().expect("began a replacement").add_fresh_run(run)
+    }
+
     /// Delete every key in [start, end) (TRUNCATE, DROP TABLE): one marker write that the
     /// store applies to the whole range at commit (`storage::rdel`) instead of a delete per
     /// key. Its own buffered writes in the range go (journaled, for savepoints and
