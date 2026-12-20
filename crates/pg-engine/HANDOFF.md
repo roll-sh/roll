@@ -46843,6 +46843,22 @@ Before this change the fresh write path used about 5.7 / 5.5 G on TYPE / ADD,
 including 2.2 / 2.1 G compressing rows and new entries (sampled, approximate).
 Keep fresh keys and compression. Next reuse placement work in the final measure.
 
+**ALTER reuses heap sizing and writes sorted index runs** (cand/a364-5, 2026-12-21).
+For a heap known to exceed the model limit, compute each tuple length once for
+compression, placement and the live page count. Measure plain btrees from column
+references. When the sink accepts every row and each index has one entry per row,
+write the heap first, then sort the packed keys per index for `put_index_run`.
+Keep the general route for savepoints, skipped entries and ineligible runs.
+The restart test with TOAST, NULLs, INCLUDE and spill catches missing entries.
+All-targets check, big_tables in both profiles and the whole golden suite passed.
+Lane B plain dist at 1.05 / 0.87 foreign cores averaged 14.367 to 10.309 G user
+instructions for TYPE and 14.394 to 10.654 G for ADD. No timing claim.
+Peak anon + shmem rose 492.1 to 508.8 and 602.6 to 614.4 MiB, still below the
+original 857 and 909 MiB. TYPE is 1.29 G under the 18.6 reference. ADD is 2.35 G over.
+Keep Zstandard level 1. Level −1 enlarged fresh files 15–19% across both ALTERs
+and CTAS. Next address the memory increase and ADD gap by investigating reuse
+of unchanged index entries, then streamed CTAS.
+
 **parallel_scan's big tables, a tenth the size** (cand/a363-18). tests/parallel_scan.rs is the
 gate's longest binary (361 s on one thread: its tests run one at a time, they read process-wide
 counters), and seven of its tests load 420,000 rows. The first two, parallel_scans_match_serial

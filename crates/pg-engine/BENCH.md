@@ -35184,6 +35184,33 @@ the later arms; the counts are the server cgroup's user instructions, and the n1
 | Lane B foreign cores | 2.25 / 2.58, instruction comparison only |
 | Earlier PostgreSQL 18.6 reference | ALTER TYPE 11.6 G (`maint.sh`, CTAS setup) |
 
+## ALTER reuses heap sizing and writes sorted index runs (cand/a364-5, 2026-12-21)
+
+| Plain dist, format 4 | Pair | G user instructions B/N/N/B | Peak anon + shmem MiB B/N/N/B | VmHWM MiB B/N/N/B |
+|---|---:|---|---|---|
+| `ALTER COLUMN c TYPE numeric` | 1 | 14.3671 / 10.3094 / 10.3094 / 14.3672 | 492.6 / 512.4 / 512.5 / 491.9 | 523.3 / 542.3 / 543.1 / 524.3 |
+| `ALTER COLUMN c TYPE numeric` | 2 | 14.3672 / 10.3093 / 10.3094 / 14.3673 | 491.3 / 512.5 / 497.7 / 492.5 | 524.0 / 543.4 / 542.8 / 523.5 |
+| `ADD COLUMN d int DEFAULT (random() * 100)::int` | 1 | 14.3935 / 10.6545 / 10.6545 / 14.3936 | 602.1 / 614.5 / 614.5 / 602.9 | 634.4 / 645.3 / 645.4 / 632.7 |
+| `ADD COLUMN d int DEFAULT (random() * 100)::int` | 2 | 14.3937 / 10.6543 / 10.6544 / 14.3938 | 603.7 / 614.1 / 614.5 / 601.9 | 634.1 / 644.5 / 645.4 / 632.6 |
+
+| Conditions | Reading |
+|---|---|
+| Builds | `tools/dist.sh`, previous measured base `5e5484a471`, new `81f2eb9ad5` (same delta as `fded26108c`) |
+| Method | maint3, fresh copy per arm and cell, 900k live rows after DELETE, two indexes, server cgroup through 3 quiet seconds, 200 ms memory sampling |
+| Lane B foreign cores | 1.05 / 0.87, instruction comparison only |
+| Earlier PostgreSQL 18.6 references | ALTER TYPE 11.6 G, ADD volatile 8.3 G (`maint.sh`, CTAS setup) |
+
+| Fresh files from `5e5484a471`, 900k rows | Blocks | Zstd 1 bytes | Zstd −1 bytes | −1 size | −2 size | −3 size |
+|---|---:|---:|---:|---:|---:|---:|
+| ALTER TYPE | 7,240 | 27,553,318 | 31,958,163 | +16.0% | +34.1% | +35.4% |
+| ADD volatile | 7,524 | 27,348,505 | 32,548,415 | +19.0% | +32.3% | +37.4% |
+| CTAS | 3,289 | 15,680,956 | 18,031,822 | +15.0% | +31.5% | +19.9% |
+
+| Codec diagnostic | Method |
+|---|---|
+| Input | maint3 spill SSTs before COMMIT, lane B at 2.96 foreign cores |
+| Replay | Zstandard 1.5.7 offline at 1.06 foreign cores. Verified every decompression. Calculated size with the writer's raw fallback, index offsets, bloom and footer. Level 1 matched each file exactly. |
+
 ## Static result types: the TPC-H 22 (2026-12-20, agent 352)
 
 b50 = origin `b87a427ab4`, n50 = `7a466b5102` (cand/a352-50 on it). TPC-H SF1 on lane C (362's `tpch.sh`, copied to
