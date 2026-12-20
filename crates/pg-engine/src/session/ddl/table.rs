@@ -4082,9 +4082,13 @@ impl Ddl<'_, '_> {
             } else {
                 None
             };
-            let dup = b.index.unique.then(|| dup_colls(&self.cat, new, b));
-            let capacity = if b.index.unique && b.predicate.is_none() { rows.len() } else { 0 };
-            (b, stores, columns, dup, hashbrown::HashSet::with_capacity(capacity))
+            // A partial or nullable unique index may see few keys.
+            let full = b.index.unique && columns.as_ref().is_some_and(|cols| {
+                b.index.nulls_not_distinct || cols.iter().all(|&i| new.columns[i].not_null)
+            });
+            let seen = hashbrown::HashSet::with_capacity(if full { rows.len() } else { 0 });
+            let dup = (b.index.unique && columns.is_none()).then(|| dup_colls(&self.cat, new, b));
+            (b, stores, columns, dup, seen)
         }).collect();
         for (okey, row) in rows {
             let mut nr = f(std::mem::take(row))?;
