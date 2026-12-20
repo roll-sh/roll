@@ -440,8 +440,8 @@ impl PointReader {
             block.prefetch_restarts();
             blocks.push((f, b, block));
         }
-        // The restart the first seek of each block starts at, its entries asked for (the
-        // next keys in the block are sought on from the one before).
+        // Plan the first seek in each block and ask for its entries. Later keys
+        // in that block are sought on from the one before.
         // (A column block with a key column: each of its keys found there, `KEYS`.)
         let mut plan: Vec<(usize, usize)> = Vec::with_capacity(sorted.len());
         let (mut bi, mut prev, mut keyed) = (0, None, false);
@@ -456,9 +456,8 @@ impl PointReader {
             }
             let block = &blocks[bi].2;
             keyed = C && block.has_keys();
-            let r = if keyed { KEYS } else { block.restart_for(&seek[st.seek.clone()]) };
-            block.prefetch_restart(r);
-            plan.push((bi, r));
+            let start = if keyed { KEYS } else { block.plan_seek(&seek[st.seek.clone()]) };
+            plan.push((bi, start));
             prev = Some(bi);
         }
         // The reads, in key order.
@@ -489,10 +488,10 @@ impl PointReader {
                     (block, hpos)
                 }
                 L1::Block(..) => {
-                    let (b, r) = plan[pi];
+                    let (b, start) = plan[pi];
                     pi += 1;
                     let block = &*blocks[b].2;
-                    match r {
+                    match start {
                         usize::MAX if pos_in == Some(b) => block.seek_on(sk, pos),
                         usize::MAX => block.seek(sk, pos),
                         KEYS if C => match block.key_seek_from(sk, last_col.filter(|l| l.0 == b).map_or(0, |l| l.1 as usize)) {
@@ -508,8 +507,8 @@ impl PointReader {
                                 block.seek(sk, pos);
                             }
                         },
-                        r => {
-                            block.seek_from(r, sk, pos);
+                        i => {
+                            block.seek_planned(i, sk, pos);
                             keep = Some((b, st.seek.clone()));
                         }
                     }
