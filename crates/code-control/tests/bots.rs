@@ -4940,10 +4940,18 @@ struct Platform {
     /// landing between a turn's end's read and its write).
     yes_after_a_read: Mutex<Vec<String>>,
     reads: Mutex<BTreeMap<String, usize>>,
+    /// Each person's own connections, as the MCP gateway keeps them: (account, upstream id, name).
+    connected: Mutex<Vec<(String, String, String)>>,
 }
 
 #[async_trait::async_trait]
 impl code_control::Platform for Platform {
+    fn connections(&self, account: &str) -> Vec<(String, String)> {
+        self.connected.lock().unwrap().iter().filter(|(a, ..)| a == account).map(|(_, id, name)| (id.clone(), name.clone())).collect()
+    }
+    fn connected(&self, account: &str, name: &str) -> bool {
+        self.connected.lock().unwrap().iter().any(|(a, _, n)| a == account && n == name)
+    }
     fn products(&self) -> Vec<String> {
         ["apps", "redis", "secrets", "workspace"].map(String::from).to_vec()
     }
@@ -6047,6 +6055,44 @@ async fn a_turn_that_read_private_code_says_so_and_an_orgs_bot_keeps_no_note() {
     let body = v["approval"]["body"].as_str().unwrap_or_default();
     assert_eq!(s, StatusCode::CREATED, "{v}");
     assert!(body.contains("read private data in the last hour (read_file): if that was an org's, it leaves the org with you"), "{body}");
+}
+
+/// §7.9, docs/mcp.md "A person's own connections": her own bot's turn's grant reaches her own
+/// connections (reads and writes, deletes asked) and its prompt names them; "connect my Notion" in
+/// her own chat is a card for her to sign in there herself, answered `connected` only once she is.
+/// An org's bot's turn for her gets no rule for them, and never asks for one.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_persons_own_bot_uses_and_asks_for_their_own_connections() {
+    let w = world().await;
+    w.a.code.automations.set_tick(std::time::Duration::from_millis(50));
+    let p = Arc::new(Platform::default());
+    w.a.code.set_platform(p.clone());
+    let account = format!("usr_{}", w.ids["ana"]);
+    p.connected.lock().unwrap().push((account.clone(), "mcpu_linear".into(), "linear".into()));
+    let url = w.a.serve().await;
+    let home = Home::start(&w, &url).await;
+    let mcp_rule = |rules: &Value| rules.as_array().unwrap().iter().find(|r| r["product"] == "mcp").cloned();
+    // acme's bot, asked by her: no rule for her connections, and it doesn't ask for her sign-ins.
+    w.say("ana", "connect my Linear", "c1").await;
+    let (_, token) = turn_of(&home, "rev", 1).await;
+    let rev = p.minted.lock().unwrap().last().map(|m| m.rules.clone()).unwrap();
+    assert_eq!(mcp_rule(&rev), None, "{rev}");
+    let (s, e) = w.a.req("POST", "/v1/code/agents/acme/bots/rev/profile", Some(json!({ "kind": "connection", "service": "linear" })), Some(token.as_str())).await;
+    assert_eq!((s, e["code"].as_str()), (StatusCode::FORBIDDEN, Some("not_personal")), "{e}");
+    // Her own bot, as her: her Linear, named in its prompt and reached by its grant.
+    let ana = w.helper(&url).await;
+    w.as_person("ana", "POST", "/v1/code/agents/ana/bots/helper/chat", Some(json!({ "message": "connect my Notion too", "key": "h1" }))).await;
+    let (prompt, token) = turn_of(&ana, "helper", 1).await;
+    assert!(prompt.contains("own connections are on the `platform` server too") && prompt.contains("`linear__…`") && prompt.contains("kind \"connection\""), "{prompt}");
+    let mine = p.minted.lock().unwrap().last().map(|m| m.rules.clone()).unwrap();
+    assert_eq!(mcp_rule(&mine), Some(json!({ "product": "mcp", "resources": [{ "id": "mcpu_linear" }], "actions": { "read": "allow", "write": "allow", "delete": "ask" } })), "{mine}");
+    // Notion: a card for her to sign in there herself; `connected` only once she is.
+    let (s, card) = w.a.req("POST", "/v1/code/agents/ana/bots/helper/profile", Some(json!({ "kind": "connection", "service": "notion" })), Some(token.as_str())).await;
+    assert_eq!((s, card["approval"]["title"].as_str(), card["approval"]["profile_connect"]["name"].as_str()), (StatusCode::ACCEPTED, Some("Connect your Notion"), Some("notion")), "{card}");
+    let (s, e) = w.answer("ana", "ana", &card["approval"]["id"], "connected").await;
+    assert_eq!((s, e["code"].as_str()), (StatusCode::CONFLICT, Some("not_connected")), "{e}");
+    p.connected.lock().unwrap().push((account, "mcpu_notion".into(), "notion".into()));
+    assert_eq!(w.answer("ana", "ana", &card["approval"]["id"], "connected").await.0, StatusCode::OK);
 }
 
 /// §7.9, §4.5: a turn that read outside text since it started (an outsider's issue, through roll's

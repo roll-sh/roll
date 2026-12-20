@@ -560,6 +560,9 @@ export interface BotRequest {
    * person sets the value themselves (the paste field writes it to roll secrets in their session, or
    * `command` in a terminal); `saved` is refused (409 `not_saved`) until it's there. Roll code never sees it. */
   profile_secret?: ProfileSecretRequest | null;
+  /** A connection of the person's own (their Linear: docs/mcp.md, "A person's own connections"): they
+   * sign in from the card, and `connected` is refused (409 `not_connected`) until they are. */
+  profile_connect?: ProfileConnectRequest | null;
   /** A bot's write to the person's profile, pending until they answer `confirm` (or `decline`). */
   profile_confirm?: { entry: string; kind: "preference" | "note"; by: string } | null;
   /** A bot's GitHub import (§4.6); null for every other request. */
@@ -606,6 +609,14 @@ export interface PlaceRequest {
   ask: boolean;
   /** A repo's: private unless the bot asked otherwise. */
   visibility: "private" | "public" | null;
+}
+/** `BotRequest.profile_connect`: a service roll knows (`linear`) or an MCP server's URL, the
+ * connection's name (its tools are `<name>__…`), and how the card names it. */
+export interface ProfileConnectRequest {
+  service: string | null;
+  url: string | null;
+  name: string;
+  shown: string;
 }
 export interface ProfileSecretRequest {
   name: string;
