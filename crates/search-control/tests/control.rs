@@ -7277,6 +7277,7 @@ async fn cross_cluster_search_between_linked_clusters() {
     // too), a reader without any there skipped, never refused.
     {
         use reqwest::Method;
+        let e = &e;
         let (near, near_pw) = creds(&e.post("/v1/search/clusters", json!({ "name": "tc-near" })).await);
         let (far, far_pw) = creds(&e.post("/v1/search/clusters", json!({ "name": "tc-far" })).await);
         let mapping = json!({ "settings": { "number_of_shards": 1 }, "mappings": { "properties": { "tenant": { "type": "keyword" }, "tag": { "type": "keyword" }, "n": { "type": "integer" }, "body": { "type": "text" } } } });
