@@ -6,8 +6,7 @@
  */
 
 import { sameHome } from "./bots-api";
-import { productName } from "./access-approvals";
-import type { ActivityKind, BotRequest, DecidedBy, DisplayState, Halted, Home, HomeOption, LiveStep, PlanItem, PlatformAsk, SessionLive, SessionSummary, SessionView, StepKind, Subject, Turn, TurnCredential, WorkLog } from "./bots-api";
+import type { ActivityKind, BotRequest, DecidedBy, DisplayState, Halted, Home, HomeOption, LiveStep, PlanItem, SessionLive, SessionSummary, SessionView, StepKind, Subject, Turn, TurnCredential, WorkLog } from "./bots-api";
 
 // ── the seven states ──
 
@@ -656,17 +655,6 @@ export const wordsPlaceholder = (r: Pick<BotRequest, "kind" | "options" | "threa
     : wordsAnswer(r)
       ? "Or answer in words (a choice takes them as a note)"
       : "A note to go with your choice";
-
-const PLATFORM_VERBS: Record<string, string> = { read: "Read", write: "Change", delete: "Delete", deploy: "Deploy", reveal: "Reveal", admin: "Administer" };
-
-/** A platform card's ask in words: "Create Redis cache in project Shop · production", "Delete Redis rds_1". */
-export function platformWords(p: PlatformAsk): string {
-  const verb = p.creates ? "Create" : (PLATFORM_VERBS[p.action] ?? p.action);
-  const what = p.creates ? p.name : p.resource;
-  const words = [verb, productName(p.product), what].filter(Boolean).join(" ");
-  const where = p.project ? ` in project ${p.project}` : "";
-  return `${words}${where}${p.environment ? ` · ${p.environment}` : ""}`;
-}
 
 /** What an approval asks to do, read from its body (the server writes the provider's title, its command fenced, its files listed, then "Why: …"). */
 export interface ApprovalAsk {

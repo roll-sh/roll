@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 import { credential, liveOf, logOf, request, step, T0, turn } from "@/test/bots";
-import { ackText, activityDays, activityStats, answersRequest, approvalOf, clock, decidedBy, displayState, duration, foldLine, mentions, platformWords, runsOn, stepLine, wordsAnswer } from "./bot-state";
+import { ackText, activityDays, activityStats, answersRequest, approvalOf, clock, decidedBy, displayState, duration, foldLine, mentions, runsOn, stepLine, wordsAnswer } from "./bot-state";
 
 describe("a session's display state (bots.md §2.3)", () => {
   it("is decided in order: a request, a hold, a tool running, a turn under way, a refusal by its reason, a failure, done", () => {
@@ -128,7 +128,5 @@ describe("answering a request", () => {
     const body = "Run `pnpm test`\n\n```\npnpm test --run\n```\n\nWhy: to check the fix";
     expect(approvalOf(request({ kind: "approval", title: "@rev asks to go ahead: Run `pnpm test`", body }))).toEqual({ what: "Run `pnpm test`", command: "pnpm test --run", files: [], why: "to check the fix" });
     expect(approvalOf(request({ kind: "approval", body: "Edit files\n\n- src/a.ts\n- src/b.ts" }))).toMatchObject({ command: null, files: ["src/a.ts", "src/b.ts"], why: null });
-    // A platform card that changes something names it as it is, with no project.
-    expect(platformWords({ approval: "apr_1", tool: null, product: "redis", action: "delete", resource: "rds_1", outside: false, creates: false, name: null, project: null, environment: null })).toBe("Delete Redis rds_1");
   });
 });
