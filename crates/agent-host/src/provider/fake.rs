@@ -1339,7 +1339,7 @@ impl Session for FakeSession {
     }
 
     async fn stop(&self) -> anyhow::Result<()> {
-        if self.inner.failing_stops.fetch_update(Ordering::SeqCst, Ordering::SeqCst, |n| n.checked_sub(1)).is_ok() {
+        if self.inner.failing_stops.try_update(Ordering::SeqCst, Ordering::SeqCst, |n| n.checked_sub(1)).is_ok() {
             anyhow::bail!("the fake couldn't say its turn ended");
         }
         self.close().await;

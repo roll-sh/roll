@@ -1220,7 +1220,7 @@ async fn a_stop_that_cant_see_a_sent_prompt_end_fails() {
     let transcript = synthetic(dir.path(), "unstarted", &entries);
     let provider = OpenCode::new(fake_config(Path::new(&transcript), &dir.path().join("log.ndjson"), &work, "2.0.18"));
     let (session, rx) = provider.start(session_config(&work)).await.expect("start");
-    let mut h = Harness { dir, provider, session, rx, events: Vec::new() };
+    let h = Harness { dir, provider, session, rx, events: Vec::new() };
     h.session.send(TurnInput { text: "first".into(), attachments: Vec::new() }).await.unwrap();
     assert!(h.session.stop().await.is_err(), "it can't be sure the prompt won't run");
     assert_eq!(sent(&ops(&h.log()), "session.interrupt").len(), 1);
