@@ -225,6 +225,33 @@ fn rewrite_past_the_model_measured_from_its_rows() {
     });
 }
 
+/// CLUSTER of a table past the model, some of its values out of line: its rows stored once,
+/// with the places the rewritten heap gives them (`sizing::rewritten_given`); debug builds lay
+/// the heap out again after it and check that no row moves (`measure_rewritten_laid`). The rows
+/// come back in the index's order and through either index alike.
+#[test]
+fn cluster_past_the_model() {
+    let dir = tempfile::tempdir().unwrap();
+    let eng = open(dir.path());
+    with_max_versions(500, || {
+        let mut s = eng.connect(1, "postgres", "postgres", "t").unwrap();
+        run(&mut s, "CREATE TABLE cl (id int NOT NULL, a int, b text);\nCREATE UNIQUE INDEX cl_id ON cl (id);\nCREATE INDEX cl_a ON cl (a)");
+        let data: String = (1..=3000).map(|i| format!("{i}\t{}\t{}\n", (i * 7919) % 97, "y".repeat(if i % 50 == 0 { 4000 } else { i % 40 }))).collect();
+        s.query_copy("COPY cl FROM STDIN", data.as_bytes()).unwrap();
+        run(&mut s, "DELETE FROM cl WHERE id % 10 = 3");
+        run(&mut s, "CLUSTER cl USING cl_a");
+        assert_eq!(rows(&mut s, "SELECT count(*) FROM (SELECT a, lag(a) OVER (ORDER BY ctid) AS p FROM cl) x WHERE p > a"), ["[Int8(0)]"], "heap in the index's order");
+        assert_eq!(rows(&mut s, "SELECT count(*), sum(length(b)) FROM cl"), rows(&mut s, "SELECT 2700::int8, sum(length(b)) FROM cl WHERE id > 0"));
+        // (Through each index: nothing is all-visible after CLUSTER, so as index scans.)
+        let kept = || (1..=3000i64).filter(|i| i % 10 != 3);
+        let at7 = kept().filter(|i| (i * 7919) % 97 == 7).count();
+        let past100: i64 = kept().filter(|i| *i > 100).sum();
+        run(&mut s, "SET enable_seqscan = off;\nSET enable_bitmapscan = off");
+        assert_eq!(rows(&mut s, "SELECT count(*) FROM cl WHERE a = 7"), [format!("[Int8({at7})]")]);
+        assert_eq!(rows(&mut s, "SELECT sum(id) FROM cl WHERE id > 100"), [format!("[Int8({past100})]")]);
+    });
+}
+
 /// A COPY whose rows past its first few wait for its end (or, its rows held, their index
 /// entries) and take the table past the model gives the btree estimates their entries knowing
 /// which keys the index holds already (`sizing::est_entries_of`). 20,000 rows over 2,000 keys repeating every 2,000 rows (each key's 10 heap

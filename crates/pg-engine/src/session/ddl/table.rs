@@ -4584,24 +4584,27 @@ impl Ddl<'_, '_> {
     /// Insert rows into a table with no indexes (fresh CTAS / matview storage); `logged`:
     /// into the change stream too (CREATE TABLE AS).
     pub(super) fn write_new_rows(&self, t: &Table, rows: Vec<Row>, logged: bool) -> Result<()> {
-        self.put_rows(t, rows, logged, None, true, None)
+        self.put_rows(t, rows, logged, None, true, false, None).map(|_| ())
     }
 
-    /// `write_new_rows`, each row with its xmin of `xmins` (CLUSTER's copy keeps the old
-    /// rows' headers), else the transaction's.
-    /// (The keys written, in the rows' order.) `bulk`: nothing reads the rows before this
-    /// returns, nor the transaction's buffer for them after: they go in through the sink
-    /// (`with_bulk_sink`), under keys never used before (new row ids).
-    pub(super) fn write_rows_as(&self, t: &Table, rows: Vec<Row>, logged: bool, xmins: Option<&[u64]>, bulk: bool) -> Result<Vec<Vec<u8>>> {
+    /// CLUSTER's copy (`write_new_rows` of its rows, each with its xmin of `xmins`: the copy
+    /// keeps the old rows' headers), the keys written in the rows' order: the new heap laid out
+    /// as `sizing::rewritten` lays a rewritten one out, and each row stored once with the TID
+    /// that gives it, where that can be had from the rows before they are stored
+    /// (`sizing::rewritten_given`); true then, and `measure_rewritten` lays out nothing again.
+    /// `bulk`: nothing reads the rows before this returns, nor the transaction's buffer for
+    /// them after: they go in through the sink (`with_bulk_sink`), under new row ids.
+    pub(super) fn write_rows_clustered(&self, t: &Table, rows: Vec<Row>, xmins: &[u64], bulk: bool) -> Result<(Vec<Vec<u8>>, bool)> {
         let mut keys = Vec::with_capacity(rows.len());
-        self.put_rows(t, rows, logged, xmins, bulk, Some(&mut keys))?;
-        Ok(keys)
+        let laid = self.put_rows(t, rows, false, Some(xmins), bulk, true, Some(&mut keys))?;
+        Ok((keys, laid))
     }
 
-    /// `write_rows_as`, the keys written pushed onto `keys` where asked for (CREATE TABLE AS's
+    /// `write_new_rows` and `write_rows_clustered`, the keys written pushed onto `keys` where asked for (CREATE TABLE AS's
     /// and a materialized view's rows don't: no key copied a row). Their row ids taken at once
     /// (`nextval_by_one_n`: those logged ahead under one lock).
-    fn put_rows(&self, t: &Table, rows: Vec<Row>, logged: bool, xmins: Option<&[u64]>, bulk: bool, mut keys: Option<&mut Vec<Vec<u8>>>) -> Result<()> {
+    #[allow(clippy::too_many_arguments)]
+    fn put_rows(&self, t: &Table, rows: Vec<Row>, logged: bool, xmins: Option<&[u64]>, bulk: bool, relay: bool, mut keys: Option<&mut Vec<Vec<u8>>>) -> Result<bool> {
         let mut ids = Vec::with_capacity(rows.len());
         self.ctx.sess.db.nextval_by_one_n(t.oid, rows.len(), || rowid_sequence(t), &mut ids)?;
         let mut written = Vec::with_capacity(rows.len());
@@ -4613,7 +4616,13 @@ impl Ddl<'_, '_> {
         // A bulk insert into the new heap; a materialized view's rows are frozen. Each row
         // records the heap TID it got (its ctid).
         let frozen = self.cat.views.get(&t.oid).is_some_and(|v| v.materialized);
-        let tids = crate::exec::sizing::loaded(t, &written, frozen, self.ctx);
+        let mut tids = crate::exec::sizing::loaded(t, &written, frozen, self.ctx);
+        // (CLUSTER: its rewrite's places, `write_rows_clustered`.)
+        let mut laid = false;
+        if relay && let Some(at) = crate::exec::sizing::rewritten_given(t, &written, self.ctx)? {
+            tids = at;
+            laid = true;
+        }
         let xid = self.ctx.txn.borrow_mut().cur_xid();
         let put = |sink: bool| -> Result<()> {
             for (i, (k, r)) in written.into_iter().enumerate() {
@@ -4637,7 +4646,8 @@ impl Ddl<'_, '_> {
             }
             Ok(())
         };
-        with_bulk_sink(self.ctx, bulk, put)
+        with_bulk_sink(self.ctx, bulk, put)?;
+        Ok(laid)
     }
 
     // ── ALTER TABLE ──

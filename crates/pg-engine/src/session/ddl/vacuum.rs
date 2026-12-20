@@ -1237,16 +1237,22 @@ impl Ddl<'_, '_> {
     /// A rewritten table (VACUUM FULL, CLUSTER): heap and every index measured afresh,
     /// nothing all-visible yet.
     fn measure_rewritten(&mut self, t: &Table, order: Option<&[Vec<u8>]>) -> Result<f64> {
+        self.measure_rewritten_laid(t, order, false)
+    }
+
+    /// `measure_rewritten`, the heap laid out already where `laid` (CLUSTER's rows stored with
+    /// their places in it: `write_rows_clustered`).
+    fn measure_rewritten_laid(&mut self, t: &Table, order: Option<&[Vec<u8>]>, laid: bool) -> Result<f64> {
         self.rewritten_check_xmin(t);
         let hold = self.ctx.sess.hold_notices();
         let quiet = self.ctx.notices.borrow().len();
-        let r = self.measure_rewritten_quiet(t, order);
+        let r = self.measure_rewritten_quiet(t, order, laid);
         self.ctx.notices.borrow_mut().truncate(quiet);
         drop(hold);
         r
     }
 
-    fn measure_rewritten_quiet(&mut self, t: &Table, order: Option<&[Vec<u8>]>) -> Result<f64> {
+    fn measure_rewritten_quiet(&mut self, t: &Table, order: Option<&[Vec<u8>]>, laid: bool) -> Result<f64> {
         // The new heap and index files take oids (the TOAST table's contents are swapped,
         // so it keeps its oid).
         if let Some(st) = self.cat.index_table(t.oid) {
@@ -1258,7 +1264,11 @@ impl Ddl<'_, '_> {
             self.set_frozen_xid(&st, xmin);
             self.cat.put_storage(st);
         }
-        crate::exec::sizing::rewritten(t, order, self.ctx)?;
+        // (Debug builds lay a heap laid out already out again: it moves no row.)
+        if !laid || cfg!(debug_assertions) {
+            let moved = crate::exec::sizing::rewritten(t, order, self.ctx)?;
+            assert!(!laid || moved == 0, "{moved} rows of {} moved by laying out again what CLUSTER laid out", t.name);
+        }
         let m = self.measure_rows(t, Some(None))?;
         let pages = self.heap_pages(t, &m);
         let tuples = m.rows as f64;
@@ -1614,6 +1624,7 @@ impl Ddl<'_, '_> {
             items = out;
         }
         let order: Vec<Vec<u8>> = items.iter().map(|(k, _)| k.clone()).collect();
+        let mut laid = false;
         if t.has_rowid() {
             // Rows are stored by rowid: new rowids in index order put them in that order.
             // (reform_and_rewrite_tuple copies each row's header: its xmin stays; what the
@@ -1636,7 +1647,12 @@ impl Ddl<'_, '_> {
                 .unzip();
             let newer: Vec<crate::exec::Row> =
                 rows.iter().zip(&copied).filter(|(_, c)| matches!(c, Copied::Newer(_))).map(|(r, _)| r.clone()).collect();
-            let keys = self.write_rows_as(t, rows, false, Some(&kept), false)?;
+            // (Rows copied as the snapshot and the newest version alike: nothing reads them back
+            // from the buffer, `hold_for_commit`, so they go in through the sink, each once with
+            // its place in the rewritten heap.)
+            let bulk = copied.iter().all(|c| matches!(c, Copied::Both(_)));
+            let keys;
+            (keys, laid) = self.write_rows_clustered(t, rows, &kept, bulk)?;
             let held = self.hold_for_commit(&keys, &copied, newer)?;
             let built: Vec<Index> = bixs.iter().map(|b| (*b.index).clone()).collect();
             for i in &built {
@@ -1648,7 +1664,7 @@ impl Ddl<'_, '_> {
         }
         // Rows re-stored under new keys are in index order already.
         let order = t.storage_pkey().is_some().then_some(order.as_slice());
-        let n = self.measure_rewritten(t, order)?;
+        let n = self.measure_rewritten_laid(t, order, laid)?;
         if let Some((pages, dead, began)) = before {
             self.send_rewrite_end(t, pages, dead, n, &began);
         }
