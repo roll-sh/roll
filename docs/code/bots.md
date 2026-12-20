@@ -2493,7 +2493,11 @@ On a person's own computer nothing changes: the person already trusts their own 
 
 **Its own sandbox.** A bot's own sandbox is disposable and its own (the user's request: "every
 permission by default so I don't have to grant and grant"), so a bot's trusted turn there never
-stops to ask before a command:
+stops to ask before a command, once it's on. **It's off on every deployment for now**
+(`Config::bots_full_access`, false; no flag sets it): a provider's commands run as the daemon's own
+user, so `agent.db`'s 0600 (the turn's token, endpoint keys) isn't isolation from them. It goes on
+in a change of its own once providers run as a user of their own. Until then every turn asks
+before commands, and what follows is what holds when it's on (the tests turn it on):
 - The turn's thread, and every thread it starts there (`thread.create` through the agents API,
   default and asked; the agents it delegates to inherit its mode), run in `full_access`. Anywhere
   else (a person's machine, another bot's sandbox, an org's shared machine, a member's home on
@@ -2524,9 +2528,17 @@ stops to ask before a command:
   removing a turn's Redis and Postgres (`roll_access::catalog::TURN_TOOLS`, by name; roll code's
   `mcp::ROLLS_OWN_TOOLS`), each answer's every field checked to be an id, a state, a number, a
   time, an address or credential roll made, or a name the turn chose (or a Redis name, an
-  identifier) by roll-mcp's tests. A tool whose answer holds anyone else's text (a description,
-  a commit message or a build's output, an issue, a log, rows, a file, an upstream's answer) stays
-  off: deploying (its answer has the commit's message) and everything else lowers the turn first.
+  identifier) by roll-mcp's tests, which also read each answer's fields from its product's code
+  (a field it adds fails them until it's classified). Making, reading and deploying a service
+  (`apps_create_service`, `apps_get_service`, `apps_deploy`, `apps_get_deploy`,
+  `apps_wait_deploy`) go on too, their answers cut while the turn would wait
+  (`catalog::TURN_CUT`, field by field: ids, states, numbers, times, addresses roll made, service
+  and environment names; never a commit's message, what a build or the app printed, a repo or Git
+  URL someone chose, logs): the rest is one line of roll's, "details held until this turn asks
+  before commands; ask for them to see them", and asking (`details: true`) lowers the turn first.
+  The tests check every field of each answer's type in docs/apps/http-api.md is kept or named
+  withheld. Any other tool whose answer holds anyone else's text (a description, an issue, a log,
+  rows, a file, an upstream's answer) lowers the turn first.
   The tools' list lists roll's own tools: an upstream's (their descriptions are its words) only
   once the turn is lowered, which asking for them does. Any other request of a turn that may run threads
   in `full_access` (`bot_turns.full_on`, written before `bot.start` or the command that could give

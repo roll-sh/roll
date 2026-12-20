@@ -248,6 +248,16 @@ impl roll_access::turns::GrantEvents for BotGrantEvents {
         })
     }
 
+    fn waits(&self, grant: &str) -> std::pin::Pin<Box<dyn std::future::Future<Output = bool> + Send + 'static>> {
+        let (code, grant) = (self.0.upgrade(), grant.to_string());
+        Box::pin(async move {
+            match code {
+                Some(code) => code.platform_waits(&grant).await,
+                None => true,
+            }
+        })
+    }
+
     fn marked(&self, grant: &str, untrusted: bool, what: &str) {
         let Some(code) = self.0.upgrade() else { return };
         let (grant, what) = (grant.to_string(), what.to_string());

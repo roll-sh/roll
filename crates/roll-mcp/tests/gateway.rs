@@ -4049,4 +4049,8 @@ impl roll_access::turns::GrantEvents for Lowered {
         let hold = self.0.load(std::sync::atomic::Ordering::SeqCst);
         Box::pin(async move { !hold })
     }
+    fn waits(&self, _: &str) -> std::pin::Pin<Box<dyn std::future::Future<Output = bool> + Send + 'static>> {
+        let hold = self.0.load(std::sync::atomic::Ordering::SeqCst);
+        Box::pin(async move { hold })
+    }
 }

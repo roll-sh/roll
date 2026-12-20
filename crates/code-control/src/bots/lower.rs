@@ -344,7 +344,26 @@ pub(crate) fn steer_held(code: &Code, turn: &str) -> crate::Result<()> {
     Ok(())
 }
 
+/// Whether outside text would wait for the turn of grant `grant` now: it may run threads in
+/// `full_access` (`full_on`) and wasn't lowered. A grant with no turn, or anything unknown: yes.
+fn waits(code: &Code, grant: &str) -> crate::Result<bool> {
+    let sql = code.db.sql();
+    let Some(turn) = sql.query_row("SELECT turn_id FROM bot_platform_grants WHERE grant_id = ?", [grant], |r| r.get::<_, String>(0)).optional()? else { return Ok(true) };
+    let row: Option<(Option<String>, bool)> = sql.query_row("SELECT full_on, lowered_at IS NOT NULL FROM bot_turns WHERE id = ?", [turn.as_str()], |r| Ok((r.get(0)?, r.get(1)?))).optional()?;
+    Ok(match row {
+        Some((full_on, lowered)) => full_on.is_some() && !lowered,
+        None => true,
+    })
+}
+
 impl Code {
+    /// roll's platform MCP asks whether a turn's grant's answers are cut (its turn would wait for
+    /// its lowering): [`waits`], off the runtime; unknown is yes.
+    pub async fn platform_waits(self: &Arc<Self>, grant: &str) -> bool {
+        let (code, grant) = (self.clone(), grant.to_string());
+        !matches!(tokio::task::spawn_blocking(move || waits(&code, &grant)).await, Ok(Ok(false)))
+    }
+
     /// roll's platform MCP is about to answer `grant` with outside text: whether it may (a bot's
     /// turn's threads ask first, docs/code/bots.md "Its own sandbox"); `false` withholds it.
     pub async fn platform_before_outside(self: &Arc<Self>, grant: &str) -> bool {

@@ -166,6 +166,11 @@ pub struct Config {
     /// How long a person's email about one pull request or issue waits for more to say before it
     /// goes (`mail.rs`): what happens in that window is one mail.
     pub mail_window_ms: i64,
+    /// Whether a bot's trusted turn may run in `full_access` on its own sandbox at all
+    /// (`agents::policy::full_access`; docs/code/bots.md, "Its own sandbox"). Off: no deployment
+    /// sets it until providers run as a user of their own (agent.db's 0600 isn't isolation from
+    /// them); turning it on is its own change. Tests turn it on to exercise the lowering.
+    pub bots_full_access: bool,
 }
 
 /// What `Debug` shows for a key, a token or a secret.
@@ -209,6 +214,7 @@ impl std::fmt::Debug for Config {
             ci_runners,
             merge_base_walk,
             mail_window_ms,
+            bots_full_access,
         } = self;
         f.debug_struct("Config")
             .field("home", home)
@@ -245,6 +251,7 @@ impl std::fmt::Debug for Config {
             .field("ci_runs", ci_runs)
             .field("merge_base_walk", merge_base_walk)
             .field("mail_window_ms", mail_window_ms)
+            .field("bots_full_access", bots_full_access)
             .finish()
     }
 }
@@ -350,6 +357,8 @@ impl Config {
             ci_runners: ci_runners::RunnerConfig::default(),
             merge_base_walk: review::MAX_MERGE_BASE_WALK,
             mail_window_ms: 60_000,
+            // Off until providers run as a user of their own (docs/code/bots.md, "Its own sandbox").
+            bots_full_access: false,
         }
     }
 }

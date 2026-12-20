@@ -115,6 +115,14 @@ pub trait GrantEvents: Send + Sync + 'static {
         let _ = grant;
         Box::pin(async { true })
     }
+
+    /// Whether outside text would wait for the grant's holder now (a bot's turn that may run
+    /// threads in `full_access` and wasn't lowered yet), without lowering it: roll's MCP server
+    /// cuts the answers of `catalog::TURN_CUT`'s tools then. Unknown is yes.
+    fn waits(&self, grant: &str) -> std::pin::Pin<Box<dyn std::future::Future<Output = bool> + Send + 'static>> {
+        let _ = grant;
+        Box::pin(async { true })
+    }
 }
 
 impl Access {
@@ -149,6 +157,24 @@ impl Access {
             Some(e) => tokio::time::timeout(roll_auth::lockdown::HELD_WAIT, e.before_outside(grant)).await.unwrap_or(false),
             None => false,
         }
+    }
+
+    /// Whether a grant's answers of `catalog::TURN_CUT`'s tools are cut now
+    /// ([`GrantEvents::waits`]): a bot's turn's grant whose turn would wait for its lowering. Not
+    /// a turn's: no. Anything unknown, nobody listening or no word in time: yes.
+    pub async fn turn_waits(self: &Arc<Self>, grant: &str) -> bool {
+        let (a, id) = (self.clone(), grant.to_string());
+        let decided = async {
+            match tokio::task::spawn_blocking(move || a.store.get(&id).map(|g| is_turn(&g.created_by))).await {
+                Ok(Ok(false)) => false,
+                Ok(Ok(true)) => match self.grant_events.get() {
+                    Some(e) => e.waits(grant).await,
+                    None => true,
+                },
+                _ => true,
+            }
+        };
+        tokio::time::timeout(roll_auth::lockdown::HELD_WAIT, decided).await.unwrap_or(true)
     }
 
     /// [`Access::before_outside`] for a grant known by id only (roll's MCP server): a turn's grant

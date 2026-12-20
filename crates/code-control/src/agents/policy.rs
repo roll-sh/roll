@@ -24,6 +24,12 @@ use agent_proto::{Command, InteractionMode, RuntimeMode};
 /// already in `full_access` drop to `auto_edit` (`bots::lower`). This is only roll's upper bound:
 /// the daemon holds a lowered turn's threads, agents and forks at `auto_edit` whatever it's sent.
 pub(crate) fn full_access(code: &Code, caller: &Caller, bearer: Option<&str>, m: &MachineRow) -> crate::Result<bool> {
+    // Off on every deployment until providers run as a user of their own: the daemon's 0600
+    // agent.db holds the turn's token and endpoint keys, and a command in full_access runs as the
+    // same user (`Config::bots_full_access`).
+    if !code.config.bots_full_access {
+        return Ok(false);
+    }
     let (Caller::Owner { bot: Some(b), .. }, Some(bearer)) = (caller, bearer) else { return Ok(false) };
     let Some(turn) = &b.turn else { return Ok(false) };
     Ok(crate::bots::home_update::takes_full_access(m)

@@ -1429,6 +1429,8 @@ async fn a_bots_sandbox_is_identified_by_its_machine() {
     let instances = Arc::new(Instances::default());
     let w = world_in(common::app_with(|c| {
         c.admin_token = A.map(String::from);
+        // Off on every deployment for now (`Config::bots_full_access`): on here, to lower it.
+        c.bots_full_access = true;
         c.sandboxes.backend = Some(BackendConfig::External(ExternalBackend(instances.clone())));
         c.sandboxes.reconcile_every = Duration::from_millis(100);
     })).await;
@@ -1650,6 +1652,8 @@ async fn an_older_home_is_brought_up_to_date_before_its_turn() {
     let instances = Arc::new(Instances::default());
     let w = world_in(common::app_with(|c| {
         c.admin_token = A.map(String::from);
+        // Off on every deployment for now (`Config::bots_full_access`): on here, to lower it.
+        c.bots_full_access = true;
         c.sandboxes.backend = Some(BackendConfig::External(ExternalBackend(instances.clone())));
         c.sandboxes.reconcile_every = Duration::from_millis(100);
     })).await;

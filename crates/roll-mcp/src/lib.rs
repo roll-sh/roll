@@ -1263,10 +1263,14 @@ async fn process(ctx: &Arc<Ctx>, messages: Vec<Value>) -> Vec<Value> {
         // A bot's turn's grant: anything past the handshake and the list of tools (an upstream's
         // resources, prompts and completions too) waits for roll code to lower its turn, so its
         // threads in full_access ask before a command (docs/code/bots.md, "Its own sandbox").
-        // Roll's tools whose answers are roll's own words (`catalog::TURN_TOOLS`) go on, and the
+        // Roll's tools whose answers are roll's own words (`catalog::TURN_TOOLS`, and `TURN_CUT`'s,
+        // cut to them in `call_as`) go on, and the
         // tools' list lists roll's own: an upstream's tools (their descriptions are its words) only
         // once the turn is lowered.
-        let rolls_tool = method == "tools/call" && params["name"].as_str().is_some_and(|n| roll_access::catalog::TURN_TOOLS.contains(&n));
+        // Asking a cut tool for its `details` is outside text: it waits like any other tool.
+        let rolls_tool = method == "tools/call"
+            && params["name"].as_str().is_some_and(roll_access::catalog::turn_may_call)
+            && params["arguments"]["details"] != true;
         if let (Principal::Grant(g), Some(access)) = (&ctx.principal, &ctx.m.config.access)
             && g.kind != roll_auth::GrantKind::Session
             && method == "tools/list"
@@ -2170,7 +2174,15 @@ fn on_connection(ctx: &Ctx, ext: &mut Extensions, mut call: McpCall) {
 
 /// [`call`], quiet for what looks something up on its own (a completion, `roll_find`'s lists,
 /// audited as `<quiet>:<tool>`): an `ask` is refused, never put to a person.
-async fn call_as(ctx: &Arc<Ctx>, name: &str, args: Value, quiet: Option<&str>, via: Option<&'static str>) -> Option<Value> {
+async fn call_as(ctx: &Arc<Ctx>, name: &str, mut args: Value, quiet: Option<&str>, via: Option<&'static str>) -> Option<Value> {
+    // A tool whose answer a bot's turn gets cut until it's lowered (`catalog::TURN_CUT`): its
+    // `details` is roll's, never sent, and asking for them went through the barrier already.
+    let kept = roll_access::catalog::turn_cut(name);
+    let details = kept.is_some() && args.as_object_mut().and_then(|a| a.remove("details")).is_some_and(|d| d == true);
+    let cut = match (kept, &ctx.principal, &ctx.m.config.access) {
+        (Some(k), Principal::Grant(g), Some(access)) if !details && g.kind != roll_auth::GrantKind::Session && access.turn_waits(&g.id).await => Some(k),
+        _ => None,
+    };
     let label = quiet;
     let quiet = label.is_some();
     let redacted = kept_args(name, &args);
@@ -2223,7 +2235,12 @@ async fn call_as(ctx: &Arc<Ctx>, name: &str, args: Value, quiet: Option<&str>, v
         outside = t.outside;
         narrowing = t.narrowing();
         from = AnswerFrom::Roll(t);
-        (run(ctx, t, &args, ext, via).await, format!("{} {}", t.method, t.path))
+        let mut result = run(ctx, t, &args, ext, via).await;
+        // Before the turn is lowered: only roll's own words of it.
+        if let Some(k) = cut {
+            result = cut_answer(name, k, result);
+        }
+        (result, format!("{} {}", t.method, t.path))
     } else if let Some(o) = ctx.upstream.iter().find(|o| o.name == name) {
         from = AnswerFrom::Upstream(o);
         (run_upstream(ctx, o, &args, ext, via).await, "POST /v1/mcp/upstreams/{id}/tools/{tool}/call".to_string())
@@ -2281,7 +2298,7 @@ async fn call_as(ctx: &Arc<Ctx>, name: &str, args: Value, quiet: Option<&str>, v
     }
     // Before lockdown takes outside text out: what reaches the model is what marks the grant. A
     // bot's turn's answer bringing outside text waits for its threads to ask first, or is held.
-    if mark_flow(ctx, name, &args, &result, outside, from).await {
+    if mark_flow(ctx, name, &args, &result, outside, from, cut.is_some()).await {
         result = json!({ "content": [{ "type": "text", "text": lockdown::HELD }], "structuredContent": { "held": true, "error": lockdown::HELD }, "isError": true });
     }
     if ctx.lockdown && lockdown::withhold(&mut result["structuredContent"]) + lockdown::withhold_fields(&mut result["structuredContent"], outside) > 0 {
@@ -2322,6 +2339,48 @@ async fn call_as(ctx: &Arc<Ctx>, name: &str, args: Value, quiet: Option<&str>, v
     let status = result["structuredContent"]["http_status"].as_u64().unwrap_or(if result["isError"] == true { 400 } else { 200 }) as u16;
     operator_audit(ctx, row, name, &route, status, kept_args(name, &args), started).await;
     Some(result)
+}
+
+/// A tool's answer for a bot's turn that would wait for its lowering (`catalog::TURN_CUT`): only
+/// the fields `kept` names (roll's own words), and roll's line that the rest is held. An answer
+/// that waits on a person (`approval_pending`) is roll's own and stays whole.
+pub(crate) fn cut_answer(name: &str, kept: &[&str], mut result: Value) -> Value {
+    if result["structuredContent"]["status"] == "approval_pending" {
+        return result;
+    }
+    let mut s = keep_paths(&result["structuredContent"], kept, "");
+    if !s.is_object() {
+        s = json!({});
+    }
+    s["details_held"] = json!(roll_access::catalog::DETAILS_HELD);
+    let text = format!("{}\n{}", text::answer(name, s.clone(), None).0, roll_access::catalog::DETAILS_HELD);
+    result["structuredContent"] = s;
+    result["content"] = json!([{ "type": "text", "text": text }]);
+    result
+}
+
+/// `v` with only the fields `kept` names (`a.b`, `a[].b`), from `at` down.
+pub(crate) fn keep_paths(v: &Value, kept: &[&str], at: &str) -> Value {
+    match v {
+        Value::Object(o) => Value::Object(
+            o.iter()
+                .filter_map(|(k, v)| {
+                    let p = if at.is_empty() { k.clone() } else { format!("{at}.{k}") };
+                    if kept.contains(&p.as_str()) {
+                        return Some((k.clone(), v.clone()));
+                    }
+                    let under = |sep: &str| kept.iter().any(|q| q.starts_with(&format!("{p}{sep}")));
+                    match v {
+                        Value::Object(_) if under(".") => Some((k.clone(), keep_paths(v, kept, &p))),
+                        Value::Array(a) if under("[].") => Some((k.clone(), Value::Array(a.iter().map(|i| keep_paths(i, kept, &format!("{p}[]"))).collect()))),
+                        _ => None,
+                    }
+                })
+                .collect(),
+        ),
+        // A list's items are kept field by field; a bare value only where its path is named.
+        _ => Value::Null,
+    }
 }
 
 /// The id the operator's row of a call will have (`roll_auth::AuditRow`), when it's the
@@ -2405,7 +2464,7 @@ fn egress(ctx: &Ctx, name: &str) -> bool {
 /// operator holds no grant: neither is marked. An error marks only outside text it carries (an
 /// upstream's error, a database's error about customer data), never private data. `true`: the
 /// `untrusted` mark couldn't be written in time ([`lockdown::HELD_WAIT`]), so the answer is held.
-async fn mark_flow(ctx: &Ctx, name: &str, args: &Value, result: &Value, outside: &[&str], from: AnswerFrom<'_>) -> bool {
+async fn mark_flow(ctx: &Ctx, name: &str, args: &Value, result: &Value, outside: &[&str], from: AnswerFrom<'_>, cut: bool) -> bool {
     let (Principal::Grant(g), Some(access)) = (&ctx.principal, &ctx.m.config.access) else { return false };
     if g.kind == roll_auth::GrantKind::Session || result["structuredContent"]["status"] == "approval_pending" {
         return false;
@@ -2414,7 +2473,8 @@ async fn mark_flow(ctx: &Ctx, name: &str, args: &Value, result: &Value, outside:
     let s = &result["structuredContent"];
     // Customer data is anyone's text (a row a stranger stored, what a bot's turn read), and lockdown
     // doesn't withhold it.
-    let data = !matches!(from, AnswerFrom::Upstream(_)) && tools::answers_data(name);
+    // An answer cut to roll's own words (`catalog::TURN_CUT`) brings none of it.
+    let data = !cut && !matches!(from, AnswerFrom::Upstream(_)) && tools::answers_data(name);
     let untrusted = data
         || (!ctx.lockdown
             && match from {

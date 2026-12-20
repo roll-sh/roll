@@ -777,6 +777,83 @@ pub const TURN_TOOLS: &[&str] = &[
     "redis_update_database",
 ];
 
+/// roll's MCP tools a bot's turn calls before its turn is lowered whose answers hold others' words
+/// in some fields (a commit's message, what a build or the app printed, a repo or Git URL someone
+/// chose): each answer is cut to the fields listed here, by path (`a.b` a field of an object,
+/// `a[].b` of each item of a list), and roll's MCP server says the rest is held ([`DETAILS_HELD`]).
+/// What's kept is only roll's own words: ids, states, numbers, times, addresses roll made, and
+/// names (a service's or an environment's: identifiers). Asking for the rest (the call's `details`)
+/// lowers the turn first, as every other tool does. Only while the turn would wait
+/// (`turns::GrantEvents::waits`); roll-mcp's tests check every field of each answer, from its
+/// product's contract, is kept or named withheld (`src/rolls-own.json`).
+pub const TURN_CUT: &[(&str, &[&str])] = &[
+    ("apps_create_service", SERVICE_KEPT),
+    ("apps_get_service", SERVICE_KEPT),
+    ("apps_deploy", DEPLOY_KEPT),
+    ("apps_get_deploy", DEPLOY_KEPT),
+    ("apps_wait_deploy", DEPLOY_KEPT),
+];
+
+/// What a cut answer says instead of what it held back ([`TURN_CUT`]).
+pub const DETAILS_HELD: &str = "details held until this turn asks before commands; ask for them to see them";
+
+/// A service's fields a turn sees before it's lowered (docs/apps/http-api.md `Service`).
+const SERVICE_KEPT: &[&str] = &[
+    "id",
+    "project",
+    "name",
+    "template",
+    "created_at",
+    "links[].kind",
+    "links[].ref",
+    "environments[].name",
+    "environments[].state",
+    "environments[].url",
+    "environments[].active.id",
+    "environments[].active.revision",
+    "environments[].active.created_at",
+    "environments[].latest.id",
+    "environments[].latest.status",
+    "environments[].attention",
+    "environments[].needs_deploy",
+    "environments[].ephemeral",
+    "environments[].region",
+    "http_status",
+];
+
+/// A deployment's fields a turn sees before it's lowered (docs/apps/http-api.md `Deployment`).
+const DEPLOY_KEPT: &[&str] = &[
+    "id",
+    "service",
+    "environment",
+    "status",
+    "trigger",
+    "url",
+    "revision",
+    "rollback_of",
+    "created_at",
+    "started_at",
+    "finished_at",
+    "ready_ms",
+    "pinned_at",
+    "pruned_at",
+    "image_bytes",
+    "steps[].step",
+    "steps[].at",
+    "http_status",
+];
+
+/// The fields of `tool`'s answer kept for a turn that would wait ([`TURN_CUT`]).
+pub fn turn_cut(tool: &str) -> Option<&'static [&'static str]> {
+    TURN_CUT.iter().find(|(t, _)| *t == tool).map(|(_, k)| *k)
+}
+
+/// Whether a bot's turn's grant calls `tool` before its turn is lowered: [`TURN_TOOLS`], or
+/// [`TURN_CUT`] (its answer cut).
+pub fn turn_may_call(tool: &str) -> bool {
+    TURN_TOOLS.contains(&tool) || turn_cut(tool).is_some()
+}
+
 /// Routes only the operator may call, on purpose (no grant ever, whatever its rules): they hand
 /// out power the evaluator can't narrow.
 pub const OPERATOR_ONLY: &[(&str, &str)] = &[
