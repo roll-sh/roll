@@ -110,54 +110,54 @@ impl Gateway {
     /// Start `who`'s sign-in to `up` (which they may reach): `{authorize_url, expires_in}`, or the
     /// refusal that says why not.
     pub(super) async fn begin(&self, up: &Upstream, who: &roll_auth::SignedIn, return_to: String) -> Result<Response, Error> {
-    let g = self;
-    let Some(seal) = g.settings.seal.clone() else { return Err(Error::BadRequest("people's connections aren't on this server (they need ROLL_SECRET_KEY)".into())) };
-    let unreachable = |why: String| refuse(StatusCode::BAD_GATEWAY, "upstream_unreachable", format!("{}'s sign-in couldn't be started: {why}", up.name));
-    let protected = match g.protected_resource(&up).await {
-        Ok(p) => p,
-        Err(why) => return Ok(unreachable(why)),
-    };
-    // The authorization server is the upstream's first word on it, kept: one it names later
-    // gets nobody's sign-in until the operator registers the upstream again.
-    let wanted = up.oauth.as_ref().and_then(|o| o.issuer.clone()).unwrap_or_else(|| protected.issuers[0].clone());
-    let (a, uid, w) = (g.access.clone(), up.id.clone(), wanted);
-    let issuer = blocking(move || a.pin_issuer(&uid, &w)).await?;
-    if !protected.issuers.contains(&issuer) {
-        return Ok(refuse(StatusCode::CONFLICT, "issuer_changed", format!("{} no longer names the authorization server it was registered with: an operator registers it again", up.name)));
-    }
-    let server = match g.authorization_server(&issuer).await {
-        Ok(s) => s,
-        Err(why) => return Ok(unreachable(why)),
-    };
-    let client = match g.client_at(&up, &server).await {
-        Ok(c) => c,
-        Err(r) => return Ok(*r),
-    };
-    let scopes = up.oauth.as_ref().and_then(|o| o.scopes.clone()).or(protected.scopes);
-    // A step-up's: what the connection had and what the upstream asked for, besides.
-    let scopes = match g.connection(&up, &who.user).await.ok().flatten().and_then(|c| c.wanted_scopes) {
-        Some(wanted) => upstreams::scope_union(scopes.as_deref(), &wanted).or(Some(wanted)),
-        None => scopes,
-    };
-    let (state, verifier) = (upstreams::new_state(), Secret(upstreams::new_state()));
-    let authorize_url = match g.authorize_url(&server, &client.id, &g.redirect(&up.id), &state, &verifier.0, &protected.resource, scopes.as_deref()) {
-        Ok(u) => u,
-        Err(why) => return Ok(unreachable(why)),
-    };
-    let pending = Connect {
-        upstream_id: up.id.clone(),
-        user_id: who.user.clone(),
-        session_id: who.session.clone(),
-        issuer,
-        resource: protected.resource,
-        client_id: client.id,
-        verifier_sealed: seal.seal(&verifier_bound(&up.id, &who.user), &verifier.0).map_err(Error::Internal)?,
-        scopes,
-        return_to,
-    };
-    let a = g.access.clone();
-    blocking(move || a.begin_connect(&state, &pending)).await?;
-    Ok(Json(json!({ "authorize_url": authorize_url, "expires_in": upstreams::CONNECT_FOR_MS / 1000 })).into_response())
+        let g = self;
+        let Some(seal) = g.settings.seal.clone() else { return Err(Error::BadRequest("people's connections aren't on this server (they need ROLL_SECRET_KEY)".into())) };
+        let unreachable = |why: String| refuse(StatusCode::BAD_GATEWAY, "upstream_unreachable", format!("{}'s sign-in couldn't be started: {why}", up.name));
+        let protected = match g.protected_resource(up).await {
+            Ok(p) => p,
+            Err(why) => return Ok(unreachable(why)),
+        };
+        // The authorization server is the upstream's first word on it, kept: one it names later
+        // gets nobody's sign-in until the operator registers the upstream again.
+        let wanted = up.oauth.as_ref().and_then(|o| o.issuer.clone()).unwrap_or_else(|| protected.issuers[0].clone());
+        let (a, uid, w) = (g.access.clone(), up.id.clone(), wanted);
+        let issuer = blocking(move || a.pin_issuer(&uid, &w)).await?;
+        if !protected.issuers.contains(&issuer) {
+            return Ok(refuse(StatusCode::CONFLICT, "issuer_changed", format!("{} no longer names the authorization server it was registered with: an operator registers it again", up.name)));
+        }
+        let server = match g.authorization_server(&issuer).await {
+            Ok(s) => s,
+            Err(why) => return Ok(unreachable(why)),
+        };
+        let client = match g.client_at(up, &server).await {
+            Ok(c) => c,
+            Err(r) => return Ok(*r),
+        };
+        let scopes = up.oauth.as_ref().and_then(|o| o.scopes.clone()).or(protected.scopes);
+        // A step-up's: what the connection had and what the upstream asked for, besides.
+        let scopes = match g.connection(up, &who.user).await.ok().flatten().and_then(|c| c.wanted_scopes) {
+            Some(wanted) => upstreams::scope_union(scopes.as_deref(), &wanted).or(Some(wanted)),
+            None => scopes,
+        };
+        let (state, verifier) = (upstreams::new_state(), Secret(upstreams::new_state()));
+        let authorize_url = match g.authorize_url(&server, &client.id, &g.redirect(&up.id), &state, &verifier.0, &protected.resource, scopes.as_deref()) {
+            Ok(u) => u,
+            Err(why) => return Ok(unreachable(why)),
+        };
+        let pending = Connect {
+            upstream_id: up.id.clone(),
+            user_id: who.user.clone(),
+            session_id: who.session.clone(),
+            issuer,
+            resource: protected.resource,
+            client_id: client.id,
+            verifier_sealed: seal.seal(&verifier_bound(&up.id, &who.user), &verifier.0).map_err(Error::Internal)?,
+            scopes,
+            return_to,
+        };
+        let a = g.access.clone();
+        blocking(move || a.begin_connect(&state, &pending)).await?;
+        Ok(Json(json!({ "authorize_url": authorize_url, "expires_in": upstreams::CONNECT_FOR_MS / 1000 })).into_response())
     }
 }
 
