@@ -1251,11 +1251,13 @@ impl Secrets {
             if claimed != 1 {
                 continue;
             }
-            // A reveal request (reveal_requests.rs) waits on its approvers the same way, and its
-            // approvers hear at once when approved reveals end.
-            if id.starts_with("rvr_") || id.starts_with("rvo:") {
+            // A reveal request (reveal_requests.rs) waits on its approvers the same way, its
+            // approvers hear at once when approved reveals end, and its person when its approval
+            // is withdrawn.
+            if id.starts_with("rvr_") || id.starts_with("rvo:") || id.starts_with("rvw:") {
                 let mail = match self.mail_reader(&user) {
                     Ok(Some(reader)) if id.starts_with("rvo:") => self.reveal_approval_off_mail(&id, &env_id, &project, &reader),
+                    Ok(Some(reader)) if id.starts_with("rvw:") => self.reveal_withdrawn_mail(&id, &env_id, &project, &reader),
                     Ok(Some(reader)) => self.reveal_request_mail(&id, &env_id, &project, &reader),
                     Ok(None) => Ok(None),
                     Err(e) => Err(e),
@@ -1509,8 +1511,6 @@ impl Secrets {
     /// The project's members' roles now and, for a request being applied, which of its reviewers
     /// still count for each gate, as they are now ([`Secrets::admin_now`]).
     pub(crate) fn standing(&self, project: &str, slug: &str, applying: Option<(&[crate::folder_policy::Gate], &[Review])>) -> Standing {
-        // Their own role or a group's, the highest (a group admin is a `role:admin` approver).
-        let roles = self.workspace.roles_in(project).map(|rs| rs.into_iter().collect()).unwrap_or_default();
         let counts = applying.map(|(gates, reviews)| {
             let mut out = std::collections::HashSet::new();
             for r in reviews.iter().filter(|r| r.verdict == "approve") {
@@ -1526,20 +1526,7 @@ impl Secrets {
             }
             out
         });
-        // The members now of each group the environment's or its folders' approvers name.
-        let named: BTreeSet<String> = self
-            .db
-            .read(|c| {
-                let env = envs::by_slug(c, project, slug)?;
-                let mut named: BTreeSet<String> = crate::folder_policy::groups_named(&env.approvers).map(String::from).collect();
-                for p in crate::folder_policy::all(c, &env.id)? {
-                    named.extend(crate::folder_policy::groups_named(&p.approvers).map(String::from));
-                }
-                Ok::<_, Error>(named)
-            })
-            .unwrap_or_default();
-        let groups = named.into_iter().map(|g| (g.clone(), self.group_members_now(&g))).collect();
-        Standing { roles, counts, people: Default::default(), now: self.db.now_ms().unwrap_or(0), groups, viewer: None }
+        Standing { counts, ..self.stand.standing(project, slug) }
     }
 
     /// [`Secrets::standing`] as `caller` reads a request: what it offers them (`may_review`,
@@ -1552,19 +1539,7 @@ impl Secrets {
 
     /// Group `g`'s members now (a `group:` approver), at most 5,000; none when it's gone.
     pub(crate) fn group_members_now(&self, g: &str) -> std::collections::HashSet<String> {
-        let mut out = std::collections::HashSet::new();
-        let mut after = String::new();
-        for _ in 0..10 {
-            let Ok(page) = self.workspace.group_members(None, g, &after, roll_workspace::groups::MEMBERS_PAGE_MAX) else { break };
-            let Some(last) = page.last().map(|m| m.user.clone()) else { break };
-            let full = page.len() as i64 == roll_workspace::groups::MEMBERS_PAGE_MAX;
-            out.extend(page.into_iter().map(|m| m.user));
-            if !full {
-                break;
-            }
-            after = last;
-        }
-        out
+        self.stand.group_members_now(g)
     }
 
     /// Whether a reviewer's approval still stands as an admin's of `at`, as they are now (looked

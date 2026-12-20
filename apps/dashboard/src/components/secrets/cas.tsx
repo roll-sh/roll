@@ -7,6 +7,7 @@ import { ActorMark, ago, button, card, dangerButton, ErrorNote, errorText, field
 import { copySecret, copyText } from "@/lib/clipboard";
 import { Switch } from "../ui";
 import { EstProxies } from "./est-proxies";
+import { confirmAction } from "@/components/confirm-dialog";
 
 const DOMAIN = /^(?!-)[a-z0-9-]{1,63}(\.(?!-)[a-z0-9-]{1,63})*$/;
 
@@ -771,6 +772,11 @@ function Est({ ca }: { ca: Ca }) {
       (e) => (setConfirm(null), setError(errorText(e))),
     );
   const sameKey = (b: EstBinding, on: boolean) => api.editEstBinding(ca.id, b.id, { renew_same_key: on }).then(settings.reload, (e) => setError(errorText(e)));
+  // Turning proxy-only off lets a request straight to roll in with the password alone: asked first.
+  const proxyOnly = async (b: EstBinding, on: boolean) => {
+    if (!on && !(await confirmAction(`${b.id} will take enrolments and reenrolls straight to roll again, with its password as the proof. Whatever ends TLS between your proxy and roll could then strip the proxy's headers and pass a request on as a direct one.`, { action: "Allow direct requests", danger: true }))) return;
+    await api.editEstBinding(ca.id, b.id, { proxied_only: on }).then(settings.reload, (e) => setError(errorText(e)));
+  };
   const day = (ms: number) => new Date(ms).toISOString().slice(0, 10);
   const groups = s ? estGroups(s.bindings) : [];
   const row = (b: EstBinding) => (
@@ -794,6 +800,10 @@ function Est({ ca }: { ca: Ca }) {
           <span className="flex items-center gap-1.5 text-subtle" title={b.renew_same_key ? "A reenroll's CSR must carry the key of the certificate it renews: its signature proves the device holds it" : "A reenroll may move onto a new key: the password is the only proof it comes from the device"}>
             <Switch checked={b.renew_same_key} onChange={(on) => void sameKey(b, on)} aria-label={`${b.id} renews onto the same key only`} />
             same key on renewal
+          </span>
+          <span className="flex items-center gap-1.5 text-subtle" title={b.proxied_only ? "Takes enrolments and reenrolls only through a TLS proxy the CA trusts, with its proof" : "A request straight to roll works with the password; a binding turns proxy-only by itself at its first request through a proxy"}>
+            <Switch checked={b.proxied_only} onChange={(on) => void proxyOnly(b, on)} aria-label={`${b.id} takes requests only through a TLS proxy`} />
+            proxy only
           </span>
           <span className="ml-auto text-subtle">{b.expires_at ? `until ${day(b.expires_at)}` : `made ${ago(b.created_at)}`}</span>
           {confirm === b.id ? (

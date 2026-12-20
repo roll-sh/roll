@@ -3,9 +3,10 @@ import { useState } from "react";
 import type { Environment, Lasting, RevealRequest } from "@/lib/secrets-api";
 import { dismissRevealAsk, useRevealAsk } from "@/lib/reveal-ask";
 import { actorLabel } from "@/lib/secrets-people";
+import { confirmAction } from "@/components/confirm-dialog";
 import { usePeople } from "./people";
 import { useSecrets } from "./secrets-page";
-import { ago, button, card, dangerButton, ErrorNote, errorText, field, ghost, primary, useLoad } from "./ui";
+import { ago, button, card, dangerButton, ErrorNote, errorText, field, ghost, primary, stamp, useLoad } from "./ui";
 
 /**
  * Reveal requests (docs/secrets.md, "Approved reveals"), where an environment makes a person's
@@ -123,11 +124,13 @@ function AskReveal({ env, initial, onOpened }: { env: string; initial?: { path?:
 }
 
 function RevealRow({ env, request: r, onChanged }: { env: Environment; request: RevealRequest; onChanged: (r: RevealRequest) => void }) {
-  const { api } = useSecrets();
+  const { api, go } = useSecrets();
   const { dir, me } = usePeople();
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const decide = async (verdict: "approve" | "deny" | "withdraw") => {
+    // A held approval is what its change request applies with: withdrawing it blocks that.
+    if (verdict === "withdraw" && r.held_by && !(await confirmAction(`Withdraw this approval? It's held for ${r.held_by}, which then can't be applied: its author asks for a new approval and opens the request again.`, { action: "Withdraw", danger: true }))) return;
     setBusy(true);
     setError(null);
     try {
@@ -152,7 +155,17 @@ function RevealRow({ env, request: r, onChanged }: { env: Environment; request: 
         <span className={r.kind === "lasting" ? "" : "font-mono"}>{r.what}</span>
         <span className="text-muted"> · {r.reason}</span>
       </span>
-      <span className={r.state === "approved" ? "text-accent" : "text-muted"}>{r.state === "approved" ? (r.yours ? (r.kind === "lasting" ? "approved: make it once" : "approved: reveal it once") : "approved") : r.yours && r.state === "open" ? "waiting for another person" : r.state}</span>
+      {r.state === "approved" && r.held_by ? (
+        <span className="text-accent">
+          held for request{" "}
+          <button type="button" className="font-mono underline-offset-2 hover:underline" onClick={() => go({ env: env.slug, tab: "requests", request: r.held_by })}>
+            {r.held_by}
+          </button>{" "}
+          until {stamp(r.expires_at)}
+        </span>
+      ) : (
+        <span className={r.state === "approved" ? "text-accent" : "text-muted"}>{r.state === "approved" ? (r.yours ? (r.kind === "lasting" ? "approved: make it once" : "approved: reveal it once") : "approved") : r.yours && r.state === "open" ? "waiting for another person" : r.state}</span>
+      )}
       <span className="text-[11.5px] text-subtle">{ago(r.created_at)}</span>
       {r.may_decide && (
         <>
@@ -165,7 +178,7 @@ function RevealRow({ env, request: r, onChanged }: { env: Environment; request: 
         </>
       )}
       {r.may_withdraw && (
-        <button type="button" className={dangerButton} disabled={busy} onClick={() => void decide("withdraw")} title="Take the approval back before it's used">
+        <button type="button" className={dangerButton} disabled={busy} onClick={() => void decide("withdraw")} title={r.held_by ? `Take the approval back: ${r.held_by} can't be applied with it then` : "Take the approval back before it's used"}>
           Withdraw
         </button>
       )}
