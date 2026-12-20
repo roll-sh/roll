@@ -357,6 +357,12 @@ pub(crate) async fn start(code: &Arc<Code>, plan: &Plan, bot: &BotRow, t: &super
     // Only rules here: a routine's standing approvals are the grant's own, never rules
     // (feat/bots-unattended-routines, §5.12), so the narrowing after outside text leaves them be.
     let rules = rules(&plan.products, projects.as_deref(), untrusted.is_none());
+    // A routine's standing approvals (§5.12): its maker's yes, given in advance, to the service's
+    // own deploy only, still within them. Never rules: set on the grant once it's made.
+    let standing = super::unattended::standing_for_turn(code, turn).await.unwrap_or_else(|e| {
+        tracing::warn!(error = %e, turn, "a routine's standing approvals");
+        Vec::new()
+    });
     let name = format!("bot @{} · {turn}", bot.handle);
     let made = crate::TurnGrant {
         name: &name,
@@ -376,6 +382,11 @@ pub(crate) async fn start(code: &Arc<Code>, plan: &Plan, bot: &BotRow, t: &super
         }
     };
     p.mark(&grant, untrusted.as_ref().map(|(_, w)| w.as_str()), private.as_ref().map(|(_, w)| w.as_str()));
+    if !standing.is_empty()
+        && let Err(e) = p.set_standing(&grant, &json!(standing))
+    {
+        tracing::warn!(error = %e, turn, "a routine's standing approvals on its grant");
+    }
     // Earlier turns' grants of the same person in this conversation (never another person's).
     let earlier: Vec<String> = match &plan.account {
         Some(a) => code.db.sql().query("SELECT grant_id FROM bot_platform_grants WHERE session_id = ? AND turn_id <> ? AND account = ?", params![session, turn, a], |r| r.get(0)),
@@ -466,8 +477,6 @@ fn distrust(code: &Code, grant: &str) {
     let Some((products, projects)) = row else { return };
     let products: Vec<String> = serde_json::from_str(&products).unwrap_or_default();
     let projects: Option<Vec<String>> = projects.and_then(|p| serde_json::from_str(&p).ok());
-    let turn: Option<String> = code.db.sql().query_row("SELECT turn_id FROM bot_platform_grants WHERE grant_id = ?", [grant], |r| r.get(0)).optional().ok().flatten();
-    let _ = turn;
     let rules = rules(&products, projects.as_deref(), false);
     match p.set_rules(grant, &rules) {
         Ok(()) => {
@@ -562,11 +571,24 @@ pub(crate) fn decide(code: &Code, approval: &str, approve: bool, me: &str) -> Re
     })
 }
 
+/// The most characters of a name a platform card shows.
+const MAX_CARD_NAME: usize = 64;
+
+/// `s` at most `n` characters, cut with `…`.
+fn cut(s: &str, n: usize) -> String {
+    if s.chars().count() <= n {
+        return s.to_string();
+    }
+    let mut out: String = s.chars().take(n - 1).collect();
+    out.push('…');
+    out
+}
+
 impl Code {
     /// roll-access made an approval (`ask`) for a grant: a card in the chat of the bot's turn whose
     /// grant it is (`for = "platform"`), for its person, until the approval's own end. Anything
     /// else's approval is no bot's.
-    pub fn platform_asked(self: &Arc<Self>, approval: &Value) {
+    pub fn platform_asked(&self, approval: &Value) {
         let (Some(id), Some(grant)) = (approval["id"].as_str(), approval["grant_id"].as_str()) else { return };
         let Some((turn, session, bot_id, distrusted)) = turn_of(self, grant) else { return };
         // Whether the turn holds outside text (§5.14): the flow guard asked, or its grant was
@@ -601,6 +623,14 @@ impl Code {
             "options": [{ "id": "approve", "label": "Approve", "primary": true }, { "id": "decline", "label": "Decline" }],
             "data": { "for": "platform", "approval": id, "tool": approval["tool"], "product": approval["product"], "action": approval["action"], "resource": approval["resource"], "outside": outside },
         });
+        // What it makes or changes, by name (roll-access's `turns::named`: never a value): "Create
+        // Redis cache in project Shop · production".
+        let named = &approval["named"];
+        let short = |v: &Value, n: usize| v.as_str().map(str::trim).filter(|s| !s.is_empty()).map(|s| cut(s, n));
+        payload["data"]["creates"] = json!(named["creates"].as_bool().unwrap_or(false));
+        payload["data"]["name"] = json!(short(&named["name"], MAX_CARD_NAME));
+        payload["data"]["project"] = json!(named["project"].as_str().map(|p| self.platform.get().and_then(|x| x.project_name(p)).unwrap_or_else(|| p.to_string())).map(|p| cut(&p, MAX_CARD_NAME)));
+        payload["data"]["environment"] = json!(short(&named["environment"], MAX_CARD_NAME));
         if let Some((to, _)) = &crossing {
             let own = to.as_deref() == Some(t.principal.as_str());
             let name = to.as_deref().map_or_else(|| "roll".to_string(), |o| self.owner_name_of(o));
@@ -628,15 +658,29 @@ impl Code {
         };
         let by = by.and_then(|u| self.platform.get()?.owner_of(u)).unwrap_or_else(|| super::OPERATOR.to_string());
         let key = format!("platform:{approval}");
+        // Any state: a card answered yes here while roll-access waited for a second person's yes
+        // carries its turn on when that yes comes (§5.12, "Parked asks").
+        let card = self.db.sql().query_row("SELECT id FROM bot_requests WHERE key = ?", [key.as_str()], |r| r.get::<_, String>(0)).optional().ok().flatten();
+        let card = card.and_then(|id| super::requests::by_id(self, &id).ok().flatten());
+        let bot = card.as_ref().and_then(|r| r.turn.as_deref()).and_then(|t| super::turn::turn_by_id(self.db.sql(), t).ok().flatten()).and_then(|t| {
+            self.db.sql().query_row("SELECT bot_id FROM bot_sessions WHERE id = ?", [t.session.as_str()], |r| r.get::<_, String>(0)).ok()
+        });
+        let bot = bot.and_then(|b| super::bot_by_id(self.db.sql(), &b).ok().flatten());
         let moved = self.in_write(|c, p| {
-            let Some((id, session)) = c.query_row("SELECT id, session_id FROM bot_requests WHERE key = ? AND state = 'open'", [key.as_str()], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))).optional()? else {
-                return Ok(vec![]);
-            };
-            c.execute(
-                "UPDATE bot_requests SET state = 'answered', answer = ?, answered_by = ?, answered_at = ? WHERE id = ? AND state = 'open'",
-                params![json!({ "option": option, "text": null }).to_string(), by, now(), id],
-            )?;
-            Ok(super::events::request(c, p, &session, "answered", &id)?.into_iter().collect())
+            let mut kept: Vec<_> = Vec::new();
+            if let Some((id, session)) = c.query_row("SELECT id, session_id FROM bot_requests WHERE key = ? AND state = 'open'", [key.as_str()], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))).optional()? {
+                c.execute(
+                    "UPDATE bot_requests SET state = 'answered', answer = ?, answered_by = ?, answered_at = ? WHERE id = ? AND state = 'open'",
+                    params![json!({ "option": option, "text": null }).to_string(), by, now(), id],
+                )?;
+                kept.extend(super::events::request(c, p, &session, "answered", &id)?);
+            }
+            // A turn that ended on the card carries on once it's approved, as a yes here does
+            // (§5.12); a no says so on its routine.
+            if let (Some(card), Some(bot)) = (&card, &bot) {
+                kept.extend(super::unattended::answered(c, self, p, bot, card, state, &by)?);
+            }
+            Ok(kept)
         });
         if let Err(e) = moved {
             tracing::warn!(error = %e, approval, "a platform card decided elsewhere");
@@ -644,6 +688,12 @@ impl Code {
         let session: Option<String> = self.db.sql().query_row("SELECT session_id FROM bot_requests WHERE key = ?", [key.as_str()], |r| r.get(0)).optional().ok().flatten();
         if let Some(s) = session {
             self.push_bot_session(&s);
+        }
+        if let Some(t) = card.as_ref().and_then(|r| r.turn.as_deref()) {
+            self.push_routine_of(t);
+            if let Some(b) = &bot {
+                self.wake_automations(&b.owner_id);
+            }
         }
     }
 

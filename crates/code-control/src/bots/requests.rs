@@ -420,7 +420,8 @@ pub(crate) fn request_json(code: &Code, r: &RequestRow) -> Value {
     let sandbox = (p["data"]["for"] == "sandbox").then(|| p["data"]["operation"]["action"].clone());
     let platform = (p["data"]["for"] == "platform").then(|| {
         let d = &p["data"];
-        json!({ "approval": d["approval"], "tool": d["tool"], "product": d["product"], "action": d["action"], "resource": d["resource"], "outside": d["outside"] == true })
+        json!({ "approval": d["approval"], "tool": d["tool"], "product": d["product"], "action": d["action"], "resource": d["resource"], "outside": d["outside"] == true,
+            "creates": d["creates"] == true, "name": d["name"], "project": d["project"], "environment": d["environment"] })
     });
     let answer = r.answer.as_ref().map(|a| {
         let mut v = json!({ "option": a["option"], "text": a["text"] });
@@ -441,6 +442,9 @@ pub(crate) fn request_json(code: &Code, r: &RequestRow) -> Value {
         if r.kind == "question" && thread_request.is_none() {
             v["turn"] = json!(r.answer_turn);
         }
+        if p["data"]["parked"] == true {
+            v["turn"] = code.db.sql().query_row("SELECT id FROM bot_turns WHERE key = ?", [format!("resume:{}", r.id)], |x| x.get::<_, String>(0)).optional().ok().flatten().map_or(Value::Null, Value::from);
+        }
         v
     });
     json!({
@@ -449,7 +453,7 @@ pub(crate) fn request_json(code: &Code, r: &RequestRow) -> Value {
         "profile_confirm": super::profile::confirm_json(&p["data"]),
         "sandbox": sandbox, "platform": platform, "github": super::github::request_github(code, &p["data"]), "for_user": r.for_user.as_deref().map(|u| code.owner_name_of(u)),
         "title": p["title"].as_str().unwrap_or_default(), "body": p["body"].as_str().unwrap_or_default(), "options": options,
-        "state": r.shown_state(), "answer": answer,
+        "state": r.shown_state(), "answer": answer, "parked": p["data"]["parked"] == true,
         "answered_by": r.answered_by.as_deref().map(|u| code.owner_name_of(u)), "deadline": r.deadline, "on_deadline": r.on_deadline,
         "created_at": r.created_at, "answered_at": r.answered_at,
     })
@@ -594,6 +598,7 @@ async fn answer(State(code): State<Arc<Code>>, caller: Caller, via: Via, Path((o
     // A call on roll's platform that asked (§5.14): the person decides its approval in roll-access,
     // as themselves, before the card says so. Approved, a call still waiting runs now; one the bot
     // sends again with the approval runs once (a later turn of the chat takes it over).
+    let mut platform_state: Option<String> = None;
     if r.kind == "approval" && r.payload["data"]["for"] == "platform" {
         let Some(approval) = r.payload["data"]["approval"].as_str() else { return Err(not_found()) };
         // A crossing's card (§4.5) is answered `space:<owner>` or `decline`, as a placement card is.
@@ -609,6 +614,9 @@ async fn answer(State(code): State<Arc<Code>>, caller: Caller, via: Via, Path((o
             super::platform::check_crossing(&code, &bot.id, &r.payload["data"])?;
         }
         super::platform::decide(&code, approval, yes, &me)?;
+        // What roll-access says now (`approved`, or still `pending` for another person's yes): a
+        // turn that ended on it carries on only once it's approved (§5.12).
+        platform_state = code.platform.get().and_then(|p| p.approval(approval)).and_then(|a| a["state"].as_str().map(str::to_string));
     }
     // A profile secret's card is `saved` only once the key is in the person's own project (§7.9).
     if r.kind == "approval" && r.payload["data"]["for"] == "profile_secret" && option.as_deref() == Some("saved") {
@@ -713,7 +721,7 @@ async fn answer(State(code): State<Arc<Code>>, caller: Caller, via: Via, Path((o
             // outcome, so answering it doesn't start another model turn.
             // A platform card's answer was decided in roll-access above: the bot's call (waiting, or
             // sent again) runs or is refused there. A turn that ended is carried on by its own
-            // owner (feat/bots-unattended-routines' parked asks).
+            // owner (§5.12, "Parked asks": after this match, a parked turn's yes carries it on).
             // A bot's write to the person's profile (§7.9): kept or dropped in this same write.
             ("approval", "profile_confirm") => super::profile::answer_confirm(c, cur.for_user.as_deref().unwrap_or(&me), &cur.payload["data"], option.as_deref())?,
             ("approval", "manage" | "sandbox" | "profile_secret" | "platform") => {}
@@ -738,7 +746,7 @@ async fn answer(State(code): State<Arc<Code>>, caller: Caller, via: Via, Path((o
                         return Err(not_found());
                     }
                     let ask =
-                        ChatAsk { bot: &bot, person: &subject, asked_by: Some(&author), principal: &author, attended: true, direct: true, origin: "chat", message: &words, model: bot.model.clone(), key: &key, routine: None };
+                        ChatAsk { bot: &bot, person: &subject, asked_by: Some(&author), principal: &author, attended: true, direct: true, origin: "chat", message: &words, model: bot.model.clone(), key: &key, routine: None, carries: None };
                     let (_, event) = queue_chat_turn(c, &mut promised, &cur.session, false, &ask)?;
                     kept.extend(event);
                 } else {
@@ -762,12 +770,19 @@ async fn answer(State(code): State<Arc<Code>>, caller: Caller, via: Via, Path((o
                 }
             }
         }
+        if cur.kind == "approval"
+            && purpose == super::unattended::PLATFORM
+            && let Some(state) = &platform_state
+        {
+            kept.extend(super::unattended::answered(c, &code, &mut promised, &bot, &cur, state, &me)?);
+        }
         // Its event first. A failed action rolls back the answer with it.
         let mut all: Vec<Kept> = super::events::request(c, &mut promised, &cur.session, "answered", &cur.id)?.into_iter().collect();
         all.extend(kept);
         Ok(Answered { owner: bot.owner_id.clone(), session: cur.session.clone(), kept: all, promised, expired: false })
     })?;
     let Answered { owner, session, kept, mut promised, expired } = done;
+    let platform_turn = r.turn.clone().filter(|_| r.payload["data"]["for"] == super::unattended::PLATFORM);
     emit_comments(&code, &mut promised, kept);
     // A bot's change that waited for the person (§4.4): theirs to make now, through its route.
     if !expired && r.kind == "approval" && r.payload["data"]["for"] == "manage" && option.as_deref() == Some("approve") {
@@ -824,6 +839,10 @@ async fn answer(State(code): State<Arc<Code>>, caller: Caller, via: Via, Path((o
         code.push_bot_session(&session);
     }
     code.wake_automations(&owner);
+    // A parked routine's card answered: its routine stops waiting (or says it was declined), live.
+    if let Some(t) = &platform_turn {
+        code.push_routine_of(t);
+    }
     if expired {
         return Err(Error::Coded(410, "expired", "This request expired before it was answered.".into()));
     }

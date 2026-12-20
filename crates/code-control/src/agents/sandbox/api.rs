@@ -54,7 +54,7 @@ fn sandbox_summary(code: &Code, s: &SandboxRow) -> Value {
         "desired": s.desired,
         "update_available": update_available,
         "image_pending": s.image_pending(),
-        "image_failed": update_available && s.image_target.as_deref() == backend.and_then(|b| b.image()),
+        "image_failed": update_available && s.image_target.as_deref() == backend.and_then(|b| b.image()).as_deref(),
         "stopped_reason": s.stopped_reason(),
         "error": shown_error(s),
         "created_at": s.created_at,
@@ -327,7 +327,9 @@ async fn update(State(code): S, caller: Caller, Path((owner, id)): Path<(String,
     Ok(update_image(&code, &o.id, &id, None).await?.into_response())
 }
 
-async fn update_image(code: &Code, owner_id: &str, id: &str, expected: Option<&str>) -> Result<Json<Value>> {
+/// Move the sandbox to the backend's current image (`expected`: only if that's still it). Also a
+/// bot's turn's, for the bot's own sandbox while nothing runs on it (`bots::home_update`).
+pub(crate) async fn update_image(code: &Code, owner_id: &str, id: &str, expected: Option<&str>) -> Result<Json<Value>> {
     let lock = code.sandboxes.lock(id);
     let _one = lock.lock().await;
     let mut s = find(code, owner_id, id)?;

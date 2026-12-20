@@ -292,6 +292,16 @@ pub(crate) fn hand_within(c: &Conn<'_>, id: &str) -> code_sql::Result<()> {
     Ok(())
 }
 
+/// Inside a write: `id` (a routine an undo puts back) is asked within `within`, or nothing,
+/// replacing what it had.
+pub(crate) fn set_within(c: &Conn<'_>, id: &str, within: Option<&str>) -> code_sql::Result<()> {
+    c.execute("DELETE FROM bot_turn_within WHERE id = ?", [id])?;
+    if let Some(w) = within {
+        c.execute("INSERT INTO bot_turn_within (id, within) VALUES (?, ?)", params![id, w])?;
+    }
+    Ok(())
+}
+
 /// Inside a write: `to` is asked within what `from` (a turn, a routine) was, replacing what it had:
 /// a failed check's turn its last asker's, a routine a bot's turn makes its turn's.
 pub(crate) fn copy_within(c: &Conn<'_>, from: &str, to: &str) -> code_sql::Result<()> {
@@ -372,6 +382,12 @@ async fn handed(code: Arc<Code>, req: Request, next: Next) -> Response {
         return next.run(req).await;
     }
     HANDED.scope(marks, next.run(req)).await
+}
+
+/// What this write request's token read from outside in the last hour ([`handing`]), when it did:
+/// a routine's standing approvals are never added on its word (docs/code/bots.md §5.12).
+pub(crate) fn handed_untrusted() -> Option<String> {
+    HANDED.try_with(|m| m.clone().live(crate::db::now_ms()).untrusted.map(|(_, what)| what)).ok().flatten()
 }
 
 /// Run `f` with a grant's live marks at hand (`roll_auth::mcp::FlowMarks`, which rolld's gate puts

@@ -1471,6 +1471,9 @@ async fn put_env(State(apps): S, Path((id, env)): Path<(String, String)>, ext: E
     {
         check_production_code(&apps, &ext, &id, what).await?;
     }
+    if let Some(what) = shares_production_data(&apps, &id, &env, &put, &before).await? {
+        check_production_code(&apps, &ext, &id, &what).await?;
+    }
     // A new environment starting with another's values reveals them, as `copy_from` does.
     if let Some(from) = put.get("variables_from").and_then(Value::as_str).filter(|f| *f != env && before.is_null()) {
         need_fresh_on(&ext, from, "copying production's variables")?;
@@ -1591,7 +1594,9 @@ async fn create_deploy(State(apps): S, Path((id, env)): Path<(String, String)>, 
         let message = headers.get("x-roll-message").and_then(|v| v.to_str().ok()).map(|m| percent_encoding::percent_decode_str(m).decode_utf8_lossy().into_owned()).unwrap_or_default();
         apps.deploy(&id, &env, json!({ "message": message, "image_upload": true, "override": over }), By { trigger: Trigger::Upload, actor }, Some(b), key).await?
     } else {
-        apps.deploy(&id, &env, with_override(body(&b)?, &headers)?, By { trigger: Trigger::Manual, actor }, None, key).await?
+        // Boxed: what it checks is a deep future, and a deploy's handler is deep already.
+        let body = Box::pin(own_deploy_pinned(&apps, &id, &env, &headers, body(&b)?, true)).await?;
+        apps.deploy(&id, &env, with_override(body, &headers)?, By { trigger: Trigger::Manual, actor }, None, key).await?
     };
     apps.note_deploy_person(&id, &env, &d.id, person(&ext)).await;
     apps.lift_hold(&id, &env).await;
@@ -2079,6 +2084,50 @@ fn need_fresh(ext: &Extensions, what: &str) -> Result<(), Error> {
     }
 }
 
+/// Whether a `PUT` of environment `env` (`before`: as answered, null while it's new) chooses
+/// production's data for it, which hands its code production's databases (review 34, product
+/// gap 1), so it asks [`Apps::check_production_code`]. Production's is the databases themselves,
+/// a preview's roll previews' branch: neither is asked. What it does, for the refusal. Of a
+/// service that links data:
+/// - `data: "none"` (or null) on a new environment, or on one with data of its own;
+/// - a new preview (`pv-`, or `ephemeral`) made with no `data`: it shares unless roll previews
+///   branches it, and roll previews asks as the operator, whom the check never stops;
+///   `ephemeral` is the caller's to choose, so it isn't let past the check (review of #3046);
+/// - a new environment made with no `data` when nothing it links can be branched (a roll tasks
+///   tenant only): it keeps sharing production's (review 36, finding 3);
+/// - `ephemeral: false` on an ephemeral environment with no data of its own, unless the same
+///   `PUT` gives it its own (`data: "branch"`): it becomes a lasting one sharing production's,
+///   whose links a preview never got (review 36, finding 2).
+async fn shares_production_data(apps: &Arc<Apps>, id: &str, env: &str, put: &Value, before: &Value) -> Result<Option<String>, Error> {
+    use crate::model::LinkKind;
+    if env == crate::model::PRODUCTION {
+        return Ok(None);
+    }
+    let sid = id.to_string();
+    let links = apps.db(move |s| s.links(&sid)).await?;
+    let data: std::collections::BTreeSet<LinkKind> = links.into_iter().map(|(k, _, _)| k).filter(|k| *k != LinkKind::Service).collect();
+    if data.is_empty() {
+        return Ok(None);
+    }
+    let asked = put.get("data");
+    let none = matches!(asked, Some(Value::Null)) || asked.and_then(Value::as_str) == Some("none");
+    let own = asked.and_then(Value::as_str) == Some("branch");
+    let preview = env.starts_with("pv-") || put.get("ephemeral") == Some(&Value::Bool(true)) || before.get("ephemeral") == Some(&Value::Bool(true));
+    let kept = before.get("ephemeral") == Some(&Value::Bool(true)) && put.get("ephemeral") == Some(&Value::Bool(false));
+    let branches = data.iter().any(|k| k.branches());
+    let shares = match before.is_null() {
+        true => none || (asked.is_none() && (preview || !branches)),
+        false => (none && before.get("data").is_some()) || (kept && !own && before.get("data").is_none()),
+    };
+    if !shares {
+        return Ok(None);
+    }
+    Ok(Some(match branches {
+        true => format!("sharing production's database with {env} (its code writes production's data, a migration too)"),
+        false => format!("sharing production's {} with {env} (it can't be branched: its code reads and changes production's own, its tasks too)", data.iter().map(|k| if *k == LinkKind::Tasks { "tasks tenant" } else { k.as_str() }).collect::<Vec<_>>().join(" and ")),
+    }))
+}
+
 /// [`Apps::check_production_code`] for this request: a fresh session, `reveal` on production too
 /// (`Grant::allows`), and roll secrets' reveal rule there.
 async fn check_production_code(apps: &Arc<Apps>, ext: &Extensions, id: &str, what: &str) -> Result<(), Error> {
@@ -2248,6 +2297,26 @@ fn recorded_maker(ext: &Extensions) -> Option<String> {
     person(ext)
 }
 
+/// A service's own deploy that the gate let through on what it checked (roll_auth's
+/// `OWN_DEPLOY_HEADER`, docs/mcp.md "A service's own deploy"): checked again here, and refused
+/// (409 `stale`) when what's live moved or the environment no longer qualifies; then it deploys
+/// exactly the commit checked (a deploy, `revision`) and must go live with the settings checked
+/// (`expect_vars`), or it fails. Without the header, the body as it came.
+async fn own_deploy_pinned(apps: &Arc<Apps>, id: &str, env: &str, headers: &HeaderMap, mut body: Value, deploy: bool) -> crate::Result<Value> {
+    let Some(pin) = headers.get(roll_auth::OWN_DEPLOY_HEADER).and_then(|v| v.to_str().ok()) else { return Ok(body) };
+    let (sha, active) = pin.split_once(' ').ok_or_else(|| Error::BadRequest("a malformed own-deploy pin".into()))?;
+    let state = Box::pin(apps.own_deploy_state(id, env)).await.map_err(|why| Error::Refused(crate::Code::Stale, format!("what roll checked for this deploy moved: {why}; call it again")))?;
+    if state.active != active {
+        return Err(Error::Refused(crate::Code::Stale, format!("another deployment went live in {env} after roll checked this deploy; call it again")));
+    }
+    let o = body.as_object_mut().ok_or_else(|| Error::BadRequest("the body is a JSON object".into()))?;
+    if deploy {
+        o.insert("revision".into(), json!(sha));
+    }
+    o.insert("expect_vars".into(), json!(state.vars_hash));
+    Ok(body)
+}
+
 fn actor(ext: &Extensions) -> Option<String> {
     if let Some(g) = token(ext) {
         return Some(format!("token:{}", g.name));
@@ -2264,7 +2333,8 @@ async fn redeploy(State(apps): S, Path((id, env)): Path<(String, String)>, ext: 
         None => None,
     };
     let moved = apps.move_variables(&id, &env, asker(&ext), actor(&ext), true).await?;
-    let d = apps.redeploy(&id, &env, with_override(if b.is_empty() { json!({}) } else { body(&b)? }, &headers)?, actor(&ext), key).await?;
+    let body = Box::pin(own_deploy_pinned(&apps, &id, &env, &headers, if b.is_empty() { json!({}) } else { body(&b)? }, false)).await?;
+    let d = apps.redeploy(&id, &env, with_override(body, &headers)?, actor(&ext), key).await?;
     apps.note_deploy_person(&id, &env, &d.id, person(&ext)).await;
     apps.lift_hold(&id, &env).await;
     Ok((StatusCode::ACCEPTED, Json(with_move(&d, moved)?)).into_response())

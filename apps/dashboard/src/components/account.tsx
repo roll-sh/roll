@@ -96,6 +96,16 @@ export function AccountPage() {
           <SshKeys />
           <Sessions />
           <PreviewMail />
+          <section className="rise">
+            <h2 className="text-[15px] font-semibold tracking-[-0.03em]">What your bots keep for you</h2>
+            <p className="mt-0.5 text-[12.5px] text-muted">
+              Preferences, notes and secrets you asked them to remember, on{" "}
+              <Link href="/dashboard/settings/profile" className="text-accent underline-offset-2 hover:underline">
+                your profile
+              </Link>
+              .
+            </p>
+          </section>
           <RecentActivity me={user.id} />
           <YourData handle={user.handle} />
           {user.admin && <Resets me={user.id} />}

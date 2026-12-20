@@ -391,11 +391,14 @@ function Form({
                 .map(([col, f]) => `${col} = ${f}`)
                 .join("\n");
               const mode = rule ?? (s.data === "branch" ? "branch" : schema ? "schema" : "skip");
-              const unmasked = unmaskedNote(r.kind, mode, Object.keys(s.masking?.[id] ?? {}).length);
               // Read for every resource, so one switched to "branch" here shows them at once.
               const copies = mode === "branch" || mode === "subset";
               const suggestions = copies ? suggested.suggestions.filter((x) => x.resource === id && !s.masking?.[id]?.[x.path]) : [];
               const unread = copies ? suggested.unread.find((x) => x.resource === id) : undefined;
+              // What's masked: the rules but keep, and what looks like people's data with no rule
+              // (masked by default, rules or not), known once its columns were looked at.
+              const ruled = Object.values(s.masking?.[id] ?? {}).filter((f) => f.trim() !== "keep").length;
+              const unmasked = unmaskedNote(r.kind, mode, looking === "done" && !unread ? ruled + suggestions.length : ruled || null);
               return (
                 <div key={id} className="border-t border-line first:border-t-0">
                   <div className="flex items-center gap-2 px-2.5 py-1.5">
@@ -479,10 +482,10 @@ function Form({
                       />
                       <p className="mt-1 text-[11px] text-subtle">
                         {r.kind === "postgres"
-                          ? "Rewritten in each preview's branch before anything serves it, one column per line: schema.table.column = null, redact, hash, email or fixed:<value>, or one that reads like the data: name, first_name, last_name, phone, address, street, city, postcode, or format (same length, separators and kinds of character). The same value gets the same output in every preview of the project. Inside a json or jsonb column: schema.table.column.profile.email = a rule (contacts.phone masks every contact's). With any rule here, a column that looks like people's data and has none is masked too: keep leaves one as it is. The parent is untouched."
+                          ? "Rewritten in each preview's branch before anything serves it, one column per line: schema.table.column = null, redact, hash, email or fixed:<value>, or one that reads like the data: name, first_name, last_name, phone, address, street, city, postcode, or format (same length, separators and kinds of character). The same value gets the same output in every preview of the project. Inside a json or jsonb column: schema.table.column.profile.email = a rule (contacts.phone masks every contact's). A column that looks like people's data and has no rule here is masked too, with no rules at all as well: keep leaves one as it is. The parent is untouched."
                           : r.kind === "search"
-                            ? "Rewritten in each preview's branch before anything serves it, one field per line: index.field (nested: index.a.b) = redact, remove or email. The parent is untouched."
-                            : "Masked in previews, one column per line: keyspace.table.column = mask function. The parent is untouched."}
+                            ? "Rewritten in each preview's branch before anything serves it, one field per line: index.field (nested: index.a.b) = redact, remove or email. A field that looks like people's data and has no rule is masked too: keep leaves one as it is. The parent is untouched."
+                            : "Masked in previews, one column per line: keyspace.table.column = mask function. A column that looks like people's data and has no rule is masked too: keep leaves one as it is. The parent is untouched."}
                       </p>
                       {suggestions.length > 0 && <MaskHints items={suggestions} onAdd={(add) => addMasks(id, add)} />}
                       {unread && <p className="mt-1.5 text-[11px] text-subtle">Mask suggestions: {unread.why}</p>}

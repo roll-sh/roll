@@ -36,11 +36,16 @@ impl code_control::Platform for BotPlatform {
     }
 
     async fn mint(&self, g: code_control::TurnGrant<'_>) -> Result<(String, String), String> {
-        let code_control::TurnGrant { name, rules, until, user, bot, space, within, .. } = g;
+        let code_control::TurnGrant { name, rules, until, user, bot, space, attended, within, .. } = g;
         let rules: roll_auth::scope::Scope = serde_json::from_value(rules.clone()).map_err(|e| e.to_string())?;
         let new = roll_access::store::NewGrant { name: name.chars().take(80).collect(), rules, ..Default::default() };
-        // An unattended turn's asks wait longer: feat/bots-unattended-routines' `set_parks` plugs in here.
         let (g, secret) = self.access.mint_turn(new, until, user, bot, space, within).await.map_err(|e| e.to_string())?;
+        // An unattended turn's asks are parked (docs/permissions.md, "Parked asks"): they wait a
+        // day for its person, and a yes runs within the hour its carry-on needs.
+        if !attended && let Err(e) = self.access.store.set_parks(&g.id) {
+            let _ = self.retire(&g.id);
+            return Err(e.to_string());
+        }
         Ok((g.id, secret))
     }
 
@@ -134,6 +139,16 @@ impl code_control::Platform for BotPlatform {
         self.access.store.approval(id).ok().and_then(|a| serde_json::to_value(&a).ok())
     }
 
+    fn pending(&self, grant: &str) -> Vec<Value> {
+        let grants = [grant.to_string()];
+        self.access.store.approvals(Some("pending"), Some(&grants), 50).unwrap_or_default().iter().filter_map(|a| serde_json::to_value(a).ok()).collect()
+    }
+
+    fn set_standing(&self, grant: &str, standing: &Value) -> Result<(), String> {
+        let list: Vec<roll_access::flow::Standing> = serde_json::from_value(standing.clone()).map_err(|e| e.to_string())?;
+        self.access.store.set_standing(grant, &list).map_err(|e| e.to_string())
+    }
+
     fn home_project(&self, repo: Option<(&str, &str)>, person: Option<&str>) -> Option<String> {
         let (id, name) = repo?;
         let mut found: Vec<String> = Vec::new();
@@ -177,7 +192,11 @@ impl roll_access::turns::GrantEvents for BotGrantEvents {
         let Some(code) = self.0.upgrade() else { return };
         // As it leaves roll (a card in a chat, as a chat approval's): a body field that can hold a
         // value only as its length.
-        let Ok(v) = serde_json::to_value(roll_access::outward(approval.clone())) else { return };
+        let outward = roll_access::outward(approval.clone());
+        let named = roll_access::turns::named(&outward);
+        let Ok(mut v) = serde_json::to_value(outward) else { return };
+        // What the card names: the thing it makes, its project and environment, never a value.
+        v["named"] = serde_json::to_value(named).unwrap_or_default();
         tokio::task::spawn_blocking(move || code.platform_asked(&v));
     }
 

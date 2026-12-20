@@ -2723,7 +2723,12 @@ Checked against Elasticsearch 9.5.5 (captures in
   and `dis_max` leave nothing out (roll's own rewrite did, and a point in time counted
   matching documents). Under a role query the shard's dates decide all the same, the hidden
   documents' too, as on 9.5.5, and nothing else of the shard does; `_terms_enum` reads no
-  shard there and counts none in `_shards`. A reader a rule of roll's own hides documents from
+  shard there and counts none in `_shards`. Its wildcards (`_all` and `*` too) are narrowed
+  to the indices the reader may read, as a search's are and as on 9.5.5: a reader of one
+  index of three enumerates that one, a reader of none gets no terms over 0 shards, and a
+  name it may not read refuses the request wherever it stands (roll refused every wildcard
+  that reached an index the reader couldn't read; `security_terms_enum_wildcards.json`).
+  A reader a rule of roll's own hides documents from
   (an alias's filter that bounds it, a browser key or a derived key under a role query) never
   has an index left out of field caps or `_terms_enum`, and its point in time counts over
   what it sees; so does the OpenSearch dialect for every reader documents are hidden from.
@@ -3664,8 +3669,18 @@ the rest are skipped by the tests' own prerequisites.
   request naming a remote, linked or loopback, is a 403 for everyone but a superuser (it
   was a 200), whose request is searched there, its hits rated and listed as unrated by the
   index's own name while each hit shows `alias:index` (roll rated by `alias:index`, so a
-  rating never matched). Not over a loopback yet: `_field_caps`, `_resolve`, EQL, ES|QL and SQL
-  (README.md, "Next"). Searches merge as `ccs_minimize_roundtrips: true` does whatever the parameter says
+  rating never matched). `_field_caps` and `_resolve/index` answer a loopback's indices as
+  this cluster's own, named `alias:index` beside the local names (`items,loop:items` lists
+  both), a loopback's group authorized as the request's own action on the local names
+  where it is resolved, and a wildcard there listing what the reader may see. EQL, SQL and
+  ES|QL read through them and through `_search`, so `FROM loop:items` and
+  `SELECT … FROM "loop:items"` answer the reader's rows, an EQL event's and ES|QL's
+  `_index` are `loop:items`, and a field hidden from the reader is no column
+  (`security_remote_loopback.json`). An index the reader may not read is refused
+  as the local name is: a 403 from `_field_caps`, `_resolve/index` and EQL (EQL's local
+  answer is its `Unknown index` 404), `Unknown index` from SQL and ES|QL. roll's per-index
+  route reads no remote name in SQL or ES|QL, a loopback's included (403), as before.
+  Searches merge as `ccs_minimize_roundtrips: true` does whatever the parameter says
   (aggregations from each cluster's partially reduced state, so they equal one cluster's; a
   `geo_centroid` may differ in its last digit, as Elasticsearch's does). A scroll over several
   clusters is a set of per-cluster scrolls under one id, paged as one cluster's would be, where

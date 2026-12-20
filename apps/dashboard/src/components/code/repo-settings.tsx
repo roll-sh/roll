@@ -1,6 +1,6 @@
-import { Gauge, GitMerge, MessagesSquare, ScrollText, Server, SlidersHorizontal, Sparkles, Webhook, type LucideIcon } from "lucide-react";
+import { Gauge, GitMerge, Image, MessagesSquare, ScrollText, Server, SlidersHorizontal, Sparkles, Webhook, type LucideIcon } from "lucide-react";
 import { useEffect, useId, useState, type ReactNode } from "react";
-import { codeApi, validRepoName, type AuditEntry, type CodeInfo, type LandPolicy, type Queue, type Repo, type Visibility } from "@/lib/code-api";
+import { codeApi, validRepoName, type AuditEntry, type CodeInfo, type LandMethod, type LandPolicy, type Queue, type Repo, type RepoPicture, type Visibility } from "@/lib/code-api";
 import { remoteHost } from "@/lib/hosts";
 import { useSiteHost } from "@/lib/site";
 import { managesOrg, orgsApi, type Org } from "@/lib/orgs-api";
@@ -33,6 +33,7 @@ const SECTIONS = [
   { id: "runners", label: "CI runners", icon: Server, about: "Which of the owner's own machines run this repository's checks, and when roll's runner steps in." },
   { id: "hooks", label: "Webhooks & CI", icon: Webhook, about: "The events this repository sends out, and the statuses CI sends in." },
   { id: "usage", label: "CI usage", icon: Gauge, about: "What its CI runs cost each month, check by check." },
+  { id: "pictures", label: "Pictures", icon: Image, about: "The pictures pasted into its comments, who uploaded each, and what counts against its space." },
   { id: "audit", label: "Audit log", icon: ScrollText, about: "Bypasses, pauses, approvals and settings changes, newest first." },
 ] as const satisfies readonly { id: string; label: string; icon: LucideIcon; about: string }[];
 
@@ -60,7 +61,7 @@ export function SettingsTab({
 }) {
   // Settings are its managers': its owner, or an org's members with admin on its repos.
   const writer = canManageRepo(info, repo);
-  const sections = SECTIONS.filter((s) => (s.id !== "audit" && s.id !== "usage") || writer);
+  const sections = SECTIONS.filter((s) => (s.id !== "audit" && s.id !== "usage" && s.id !== "pictures") || writer);
   const [section, setSectionRaw] = useState<Section>("general");
   useEffect(() => {
     const h = window.location.hash.slice(1);
@@ -143,12 +144,87 @@ export function SettingsTab({
           </div>
         )}
         {writer && (
+          <div {...shown("pictures")}>
+            {open.id === "pictures" && <PicturesPanel repo={repo.full_name} />}
+          </div>
+        )}
+        {writer && (
           <div {...shown("audit")}>
             <AuditLog repo={repo} tick={tick} />
           </div>
         )}
       </div>
     </div>
+  );
+}
+
+const mib = (n: number) => `${(n / (1 << 20)).toFixed(n < 10 << 20 ? 1 : 0)} MiB`;
+
+/** A repo's comment pictures (`GET …/attachments`): newest first, who uploaded each and whether
+ *  something links it, for its admins to take one down; read once the section opens. */
+export function PicturesPanel({ repo }: { repo: string }) {
+  const [page, setPage] = useState<{ items: RepoPicture[]; linked_bytes: number; outside_bytes: number } | null>(null);
+  const [error, setError] = useState<string | null>(null);
+  const [busyId, setBusyId] = useState<string | null>(null);
+  const load = (before?: string) =>
+    codeApi.pictures(repo, before).then(
+      (p) => setPage((was) => (before && was ? { ...p, items: [...was.items, ...p.items] } : p)),
+      (e) => setError(e instanceof Error ? e.message : String(e)),
+    );
+  useEffect(() => {
+    void load();
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [repo]);
+  const remove = async (p: RepoPicture) => {
+    if (!(await confirmAction(`Delete ${p.name}? It stops showing wherever a comment links it.`))) return;
+    setBusyId(p.id);
+    try {
+      await codeApi.deletePicture(repo, p.id);
+      setPage((was) => was && { ...was, items: was.items.filter((i) => i.id !== p.id), linked_bytes: was.linked_bytes - (p.linked ? p.size : 0), outside_bytes: was.outside_bytes - (p.outside ? p.size : 0) });
+    } catch (e) {
+      setError(e instanceof Error ? e.message : String(e));
+    } finally {
+      setBusyId(null);
+    }
+  };
+  if (error && !page) return <p className="text-[13px] text-danger">The pictures didn't load: {error}</p>;
+  if (!page) return <Connecting shape="lines" rows={4} label="Loading pictures…" />;
+  return (
+    <Sheet title="Pictures">
+      <p className="px-5 pt-4 text-[12.5px] text-muted">
+        <span className="font-mono text-fg">{mib(page.linked_bytes)}</span> of 2 GiB linked from its text ·{" "}
+        <span className="font-mono text-fg">{mib(page.outside_bytes)}</span> of 256 MiB from people who don't write it. A picture nothing links is deleted a week later.
+      </p>
+      {error && <p role="alert" className="px-5 pt-2 text-[12px] text-danger">{error}</p>}
+      {page.items.length === 0 ? (
+        <p className="px-5 py-8 text-center text-[13px] text-subtle">No pictures yet.</p>
+      ) : (
+        <ul className="mt-3 divide-y divide-line border-t border-line">
+          {page.items.map((p) => (
+            <li key={p.id} className="flex min-w-0 items-center gap-3 px-5 py-2.5 text-[13px]">
+              <img src={p.url} alt="" loading="lazy" className="size-9 shrink-0 rounded-md border border-line object-cover" />
+              <div className="min-w-0 flex-1">
+                <p className="truncate text-fg">{p.name}</p>
+                <p className="truncate text-[12px] text-subtle">
+                  {p.by ?? "someone"} · {mib(p.size)} · {ago(p.created_at)} · {p.linked ? "linked" : "not linked"}
+                  {p.outside && " · from outside"}
+                </p>
+              </div>
+              <button type="button" disabled={busyId !== null} onClick={() => void remove(p)} className={`${btn} min-h-6 hover:text-danger`}>
+                {busyId === p.id ? <span className="shimmer">Deleting…</span> : "Delete"}
+              </button>
+            </li>
+          ))}
+        </ul>
+      )}
+      {page.items.length > 0 && page.items.length % 100 === 0 && (
+        <div className="px-5 py-3">
+          <button type="button" onClick={() => void load(page.items.at(-1)?.id)} className={`${btn} min-h-6`}>
+            Older
+          </button>
+        </div>
+      )}
+    </Sheet>
   );
 }
 
@@ -286,17 +362,30 @@ const POLICIES: { value: LandPolicy; title: string; hint: string }[] = [
   },
 ];
 
+const METHODS: { value: LandMethod; title: string; hint: string }[] = [
+  { value: "rebase", title: "Rebase", hint: "its commits, as they are" },
+  { value: "squash", title: "Squash", hint: "one commit, its title the message" },
+];
+
 function LandingSettings({ repo, busy, run }: { repo: Repo; busy: string | null; run: Run }) {
   const [policy, setPolicy] = useState<LandPolicy>(policyOf(repo.land_policy));
   const [parsed, setChecks] = useState<string[]>(repo.required_checks);
+  const keptMethods: LandMethod[] = repo.land_methods ?? ["rebase", "squash"];
+  const keptDefault: LandMethod = repo.default_land_method ?? "rebase";
+  const [methods, setMethods] = useState<LandMethod[]>(keptMethods);
+  const [byDefault, setByDefault] = useState<LandMethod>(keptDefault);
   const reported = useReportedChecks(repo.full_name, repo.default_branch);
-  const dirty = policy !== policyOf(repo.land_policy) || parsed.join(",") !== repo.required_checks.join(",");
+  const dirty =
+    policy !== policyOf(repo.land_policy) ||
+    parsed.join(",") !== repo.required_checks.join(",") ||
+    methods.join(",") !== keptMethods.join(",") ||
+    byDefault !== keptDefault;
   return (
     <Sheet title="Policy">
       <form
         onSubmit={(e) => {
           e.preventDefault();
-          run("settings", () => codeApi.updateRepo(repo.full_name, { land_policy: policy, required_checks: parsed }));
+          run("settings", () => codeApi.updateRepo(repo.full_name, { land_policy: policy, required_checks: parsed, land_methods: methods, default_land_method: byDefault }));
         }}
       >
         <div className="divide-y divide-line">
@@ -325,6 +414,45 @@ function LandingSettings({ repo, busy, run }: { repo: Repo; busy: string | null;
               );
             })}
           </div>
+          <Row label="Merge methods" hint="How pull requests may land. Land uses the default unless a pull request chose the other.">
+            <div className="grid max-w-md gap-1.5">
+              {METHODS.map((m) => {
+                const on = methods.includes(m.value);
+                return (
+                  <div key={m.value} className="flex items-center gap-3 text-[13px]">
+                    <label className="flex min-w-0 flex-1 items-center gap-2">
+                      <input
+                        type="checkbox"
+                        checked={on}
+                        // At least one way stays (the API refuses none); the default moves to the one left.
+                        disabled={on && methods.length === 1}
+                        onChange={() => {
+                          const next = on ? methods.filter((x) => x !== m.value) : (["rebase", "squash"] as LandMethod[]).filter((x) => x === m.value || methods.includes(x));
+                          setMethods(next);
+                          if (!next.includes(byDefault)) setByDefault(next[0]);
+                        }}
+                        className="accent-[var(--accent)]"
+                      />
+                      <span>
+                        {m.title} <span className="text-subtle">· {m.hint}</span>
+                      </span>
+                    </label>
+                    <button
+                      type="button"
+                      role="radio"
+                      aria-checked={byDefault === m.value}
+                      aria-label={`${m.title} by default`}
+                      disabled={!on}
+                      onClick={() => setByDefault(m.value)}
+                      className={`min-h-6 shrink-0 rounded-md px-2 py-0.5 text-[12px] transition-colors disabled:opacity-40 ${byDefault === m.value ? "bg-fg/[0.08] text-fg" : "text-subtle hover:text-fg"}`}
+                    >
+                      {byDefault === m.value ? "Default" : "Make default"}
+                    </button>
+                  </div>
+                );
+              })}
+            </div>
+          </Row>
           <Row
             label="Required checks"
             hint={
@@ -355,6 +483,8 @@ function LandingSettings({ repo, busy, run }: { repo: Repo; busy: string | null;
             onReset={() => {
               setPolicy(policyOf(repo.land_policy));
               setChecks(repo.required_checks);
+              setMethods(keptMethods);
+              setByDefault(keptDefault);
             }}
           />
         </div>

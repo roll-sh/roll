@@ -502,6 +502,22 @@ fn boolean(desc: &str) -> Value {
     json!({ "type": "boolean", "description": desc })
 }
 
+/// A routine's `only_if` (docs/code/bots.md §5.12).
+fn routine_only_if() -> Value {
+    json!({ "oneOf": [
+        { "type": ["string", "null"], "enum": ["default_branch_moved", "open_changes", null] },
+        { "type": "object", "properties": { "kind": { "type": "string", "enum": ["service_failing"] }, "service": { "type": "string" }, "environment": { "type": "string" } }, "required": ["kind", "service", "environment"], "additionalProperties": false }
+    ] })
+}
+
+/// A routine's standing approvals (docs/code/bots.md §5.12).
+fn routine_standing() -> Value {
+    json!({ "type": "array", "maxItems": 5, "description": "Its maker's yes in advance: a service's deploy to an environment that isn't production or protected; replaces the list", "items": {
+        "type": "object", "properties": { "action": { "type": "string", "enum": ["deploy"] }, "service": { "type": "string" }, "environment": { "type": "string" } },
+        "required": ["action", "service", "environment"], "additionalProperties": false
+    } })
+}
+
 fn tool(name: &str, title: &str, description: &str, props: Value, required: &[&str], read_only: bool) -> Value {
     json!({
         "name": name,
@@ -1278,11 +1294,12 @@ fn every_tool() -> Vec<Value> {
         tool(
             "make_routine",
             "Make a routine",
-            "Have a bot ask itself something on a schedule, unattended, within its maker's rights. Its admins make one; a bot's turn makes one for the person waiting on it when they manage the owner's bots (at most 5 of theirs on one bot, 20 in all; never more often than every 15 minutes). cron repeats (with timezone); at (Unix seconds) runs once then turns itself off. only_if skips a firing without asking the model: default_branch_moved (since its last run) or open_changes (in the bot's repo).",
+            "Have a bot ask itself something on a schedule, unattended, within its maker's rights. Its admins make one; a bot's turn makes one for the person waiting on it when they manage the owner's bots (at most 5 of theirs on one bot, 20 in all; never more often than every 15 minutes). cron repeats (with timezone); at (Unix seconds) runs once then turns itself off. only_if skips a firing without asking the model: default_branch_moved (since its last run), open_changes (in its repo), or {kind: service_failing, service, environment} (that roll apps environment has a crash loop or a failed deploy, read as its maker). repo pins the repo its turns check out. standing is its maker's yes given in advance, only to a service's deploy to an environment that isn't production or protected (each a receipt they can undo; never added after reading outside text).",
             json!({
                 "owner": s("Owner of the bot"), "bot": s("The bot's handle"), "message": s("What it asks (markdown)"),
                 "cron": s("When it repeats (five fields)"), "timezone": s("IANA timezone for cron (default UTC)"), "at": json!({ "type": "integer", "description": "Once, at this time (Unix seconds)" }),
-                "only_if": json!({ "type": ["string", "null"], "enum": ["default_branch_moved", "open_changes", null] }),
+                "only_if": routine_only_if(), "repo": s("The repo its turns check out (owner/name); the bot must reach it for the routine's maker. null clears it"),
+                "standing": routine_standing(),
             }),
             &["owner", "bot", "message"],
             false,
@@ -1290,11 +1307,12 @@ fn every_tool() -> Vec<Value> {
         tool(
             "change_routine",
             "Change a routine",
-            "Change a bot's routine (message, cron, timezone, at, only_if, enabled). A bot's turn changes only its person's own routines; a receipt they can undo.",
+            "Change a bot's routine (message, cron, timezone, at, only_if, repo, standing, enabled; standing replaces the list). A bot's turn changes only its person's own routines; a receipt they can undo.",
             json!({
                 "owner": s("Owner of the bot"), "bot": s("The bot's handle"), "id": s("The routine's id"), "message": s("What it asks"),
                 "cron": s("When it repeats"), "timezone": s("IANA timezone"), "at": json!({ "type": "integer", "description": "Once, at this time (Unix seconds)" }),
-                "only_if": json!({ "type": ["string", "null"], "enum": ["default_branch_moved", "open_changes", null] }), "enabled": json!({ "type": "boolean" }),
+                "only_if": routine_only_if(), "repo": s("The repo its turns check out (owner/name); the bot must reach it for the routine's maker. null clears it"),
+                "standing": routine_standing(), "enabled": json!({ "type": "boolean" }),
             }),
             &["owner", "bot", "id"],
             false,

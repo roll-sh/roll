@@ -98,6 +98,7 @@ pub fn router(s: Arc<Secrets>) -> Router {
         .route(&format!("{E}/reveal-requests/{{id}}"), get(reveal_request))
         .route(&format!("{E}/reveal-requests/{{id}}/approve"), post(approve_reveal_request))
         .route(&format!("{E}/reveal-requests/{{id}}/deny"), post(deny_reveal_request))
+        .route(&format!("{E}/reveal-requests/{{id}}/withdraw"), post(withdraw_reveal_request))
         .route(&format!("{P}/links"), get(links))
         .route(&format!("{P}/leases"), get(leases))
         .route(&format!("{P}/leases/{{id}}"), axum::routing::delete(revoke_lease))
@@ -184,6 +185,8 @@ pub fn router(s: Arc<Secrets>) -> Router {
         .route(&format!("{P}/cas/{{id}}/est"), get(est_settings))
         .route(&format!("{P}/cas/{{id}}/est/bindings"), post(add_est_binding))
         .route(&format!("{P}/cas/{{id}}/est/bindings/{{binding}}"), axum::routing::delete(revoke_est_binding).patch(edit_est_binding))
+        .route(&format!("{P}/cas/{{id}}/est/proxies"), post(add_est_proxy))
+        .route(&format!("{P}/cas/{{id}}/est/proxies/{{proxy}}"), axum::routing::delete(remove_est_proxy))
         .route("/v1/secrets/crl/{id}", get(crl))
         .route("/v1/secrets/ocsp/{id}", post(ocsp_post).layer(axum::extract::DefaultBodyLimit::max(crate::ocsp::REQUEST_MAX)))
         .route("/v1/secrets/ocsp/{id}/{*request}", get(ocsp_get))
@@ -1376,6 +1379,11 @@ async fn deny_reveal_request(State(s): S, Who(c): Who, Path((project, env, id)):
     Ok(ok(blocking(s, move |s| s.decide_reveal_request(&project, &env, &id, false, d, &c)).await?))
 }
 
+async fn withdraw_reveal_request(State(s): S, Who(c): Who, Path((project, env, id)): Path<(String, String, String)>, b: Bytes) -> crate::Result<Response> {
+    let d: crate::reveal_requests::Decision = if b.is_empty() { Default::default() } else { body(&b)? };
+    Ok(ok(blocking(s, move |s| s.withdraw_reveal_request(&project, &env, &id, d, &c)).await?))
+}
+
 async fn review(State(s): S, Who(c): Who, Path((project, env, id)): Path<(String, String, String)>, b: Bytes) -> crate::Result<Response> {
     let v: crate::requests::Verdict = body(&b)?;
     Ok(ok(blocking(s, move |s| s.review_request(&project, &env, &id, v, &c)).await?))
@@ -2233,6 +2241,18 @@ async fn add_est_binding(State(s): S, Who(c): Who, Path((project, id)): Path<(St
 async fn edit_est_binding(State(s): S, Who(c): Who, Path((project, id, binding)): Path<(String, String, String)>, b: Bytes) -> crate::Result<Response> {
     let e: crate::est::EditBinding = body(&b)?;
     Ok(ok(blocking(s, move |s| s.edit_est_binding(&project, &id, &binding, e, &c)).await?))
+}
+
+/// A TLS proxy the CA trusts to pass on a device's certificate: an `hmac` proxy's secret is in
+/// this answer only.
+async fn add_est_proxy(State(s): S, Who(c): Who, Path((project, id)): Path<(String, String)>, b: Bytes) -> crate::Result<Response> {
+    let n: crate::est_proxy::NewProxy = body(&b)?;
+    Ok(secret_response(created(blocking(s, move |s| s.add_est_proxy(&project, &id, n, &c)).await?)))
+}
+
+async fn remove_est_proxy(State(s): S, Who(c): Who, Path((project, id, proxy)): Path<(String, String, String)>) -> crate::Result<Response> {
+    blocking(s, move |s| s.remove_est_proxy(&project, &id, &proxy, &c)).await?;
+    Ok(StatusCode::NO_CONTENT.into_response())
 }
 
 async fn revoke_est_binding(State(s): S, Who(c): Who, Path((project, id, binding)): Path<(String, String, String)>) -> crate::Result<Response> {

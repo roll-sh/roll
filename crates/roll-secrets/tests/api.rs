@@ -6691,8 +6691,16 @@ async fn a_projects_ca_signs_short_lived_certificates_for_its_names_only() {
 
 /// One EST request (RFC 7030) through the router: HTTP Basic when given, a base64 body.
 async fn est_call(router: &Router, method: Method, path: &str, basic: Option<(&str, &str)>, body: Option<String>) -> (StatusCode, axum::http::HeaderMap, String) {
+    est_call_with(router, method, path, basic, body, &[]).await
+}
+
+/// One EST request with extra headers (a TLS proxy's).
+async fn est_call_with(router: &Router, method: Method, path: &str, basic: Option<(&str, &str)>, body: Option<String>, headers: &[(&str, String)]) -> (StatusCode, axum::http::HeaderMap, String) {
     use base64::Engine;
     let mut req = Request::builder().method(method).uri(path).header("content-type", "application/pkcs10");
+    for (k, v) in headers {
+        req = req.header(*k, v);
+    }
     if let Some((user, password)) = basic {
         req = req.header("authorization", format!("Basic {}", base64::engine::general_purpose::STANDARD.encode(format!("{user}:{password}"))));
     }
@@ -6853,6 +6861,235 @@ async fn a_device_enrols_and_reenrolls_over_est_only_with_a_live_binding() {
     let added: Vec<&Value> = audit.as_array().unwrap().iter().filter(|r| r["action"] == "ca.est.add" && r["summary"].as_str().unwrap().contains("3 one-time EST bindings")).collect();
     assert_eq!(added.len(), 1, "{audit}");
     assert_eq!(api.call(Method::POST, &format!("/cas/{id}/est/bindings"), Some(json!({ "count": 2, "reusable": true }))).await.0, StatusCode::BAD_REQUEST, "a batch is one-time codes");
+}
+
+/// What nginx sends for a client certificate (`$ssl_client_escaped_cert`): its PEM, URL-encoded.
+fn escaped_pem(der: &[u8]) -> String {
+    use base64::Engine;
+    let b64 = base64::engine::general_purpose::STANDARD.encode(der);
+    let lines: Vec<&str> = b64.as_bytes().chunks(64).map(|c| std::str::from_utf8(c).unwrap()).collect();
+    let pem = format!("-----BEGIN CERTIFICATE-----\n{}\n-----END CERTIFICATE-----\n", lines.join("\n"));
+    percent_encoding::utf8_percent_encode(&pem, percent_encoding::NON_ALPHANUMERIC).to_string()
+}
+
+/// A TLS proxy's headers for one EST request, as the docs' nginx snippet makes them: the certificate
+/// (when there is one) and `Roll-EST-Proxy`, an HMAC over the request with `secret`.
+fn proxied(proxy: &str, secret: &str, ca: &str, op: &str, nonce: &str, cert: Option<&[u8]>) -> Vec<(&'static str, String)> {
+    let t = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs().to_string();
+    let value = cert.map(escaped_pem).unwrap_or_default();
+    let msg = roll_secrets::est_proxy::proof_message("POST", ca, op, &t, nonce, &value);
+    let sig: String = roll_crypto::hmac::sha256(secret.as_bytes(), msg.as_bytes()).iter().map(|b| format!("{b:02x}")).collect();
+    let mut h = vec![("roll-est-proxy", format!("id={proxy}, t={t}, n={nonce}, sig={sig}"))];
+    if cert.is_some() {
+        h.push(("roll-est-client-cert", value));
+    }
+    h
+}
+
+/// [`proxied`] with a `v2` proof: the HMAC covers the SHA-256 of `body` too.
+fn proxied_v2(proxy: &str, secret: &str, ca: &str, op: &str, nonce: &str, cert: Option<&[u8]>, body: &str) -> Vec<(&'static str, String)> {
+    let t = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs().to_string();
+    let value = cert.map(escaped_pem).unwrap_or_default();
+    let msg = roll_secrets::est_proxy::proof_message_v2("POST", ca, op, &t, nonce, &value, &roll_secrets::est_proxy::body_hash(body.as_bytes()));
+    let sig: String = roll_crypto::hmac::sha256(secret.as_bytes(), msg.as_bytes()).iter().map(|b| format!("{b:02x}")).collect();
+    let mut h = vec![("roll-est-proxy", format!("v=2, id={proxy}, t={t}, n={nonce}, sig={sig}"))];
+    if cert.is_some() {
+        h.push(("roll-est-client-cert", value));
+    }
+    h
+}
+
+#[tokio::test]
+async fn a_reenroll_through_a_trusted_tls_proxy_proves_the_old_key_with_its_certificate() {
+    use base64::Engine;
+    use x509_parser::prelude::*;
+    let api = Api::new().await;
+    api.secrets.set_public_api("https://roll.example".into());
+    let ca = api.ok(Method::POST, "/cas", Some(json!({ "name": "devices", "domains": ["dev.internal"] }))).await;
+    let id = ca["id"].as_str().unwrap().to_string();
+    let base = format!("/v1/secrets/est/{id}");
+    let made = api.ok(Method::POST, &format!("/cas/{id}/est/bindings"), Some(json!({ "label": "fake-floor", "names": ["printers.dev.internal"] }))).await;
+    let me = Some((made["username"].as_str().unwrap(), made["password"].as_str().unwrap()));
+    let csr = |key: &rcgen::KeyPair, name: &str| base64::engine::general_purpose::STANDARD.encode(rcgen::CertificateParams::new(vec![name.to_string()]).unwrap().serialize_request(key).unwrap().der());
+    let device = rcgen::KeyPair::generate().unwrap();
+    let (s, _, body) = est_call(&api.router, Method::POST, &format!("{base}/simpleenroll"), me, Some(csr(&device, "p1.printers.dev.internal"))).await;
+    assert_eq!(s, StatusCode::OK, "{body}");
+    let old = est_certs(&body).remove(0);
+    let rekeyed = rcgen::KeyPair::generate().unwrap();
+    let reenroll = format!("{base}/simplereenroll");
+
+    // A certificate header with no proxy behind it is refused, never read: anyone can write one.
+    let spoofed = [("roll-est-client-cert", escaped_pem(&old))];
+    let (s, _, e) = est_call_with(&api.router, Method::POST, &reenroll, None, Some(csr(&rekeyed, "p1.printers.dev.internal")), &spoofed).await;
+    assert!(s == StatusCode::FORBIDDEN && e.contains("header alone"), "{s} {e}");
+
+    // An admin registers the proxy: its secret is shown once, never listed.
+    let proxy = api.ok(Method::POST, &format!("/cas/{id}/est/proxies"), Some(json!({ "label": "fake-edge" }))).await;
+    let (pid, secret) = (proxy["id"].as_str().unwrap().to_string(), proxy["secret"].as_str().unwrap().to_string());
+    let listed = api.ok(Method::GET, &format!("/cas/{id}/est"), None).await;
+    assert_eq!(listed["proxies"][0]["id"], pid.as_str());
+    assert!(!listed.to_string().contains(&secret), "{listed}");
+    // Still no proof: refused, whatever proxies the CA trusts. A forged proof too.
+    let (s, _, e) = est_call_with(&api.router, Method::POST, &reenroll, None, Some(csr(&rekeyed, "p1.printers.dev.internal")), &spoofed).await;
+    assert!(s == StatusCode::FORBIDDEN && e.contains("header alone"), "{s} {e}");
+    let forged = proxied(&pid, "fake-not-the-secret", &id, "simplereenroll", "fake-nonce-0001", Some(&old));
+    let (s, _, e) = est_call_with(&api.router, Method::POST, &reenroll, None, Some(csr(&rekeyed, "p1.printers.dev.internal")), &forged).await;
+    assert!(s == StatusCode::FORBIDDEN && e.contains("doesn't verify") && !e.contains(&secret), "{s} {e}");
+
+    // Through the proxy, the old certificate is the one renewed (the TLS handshake proved its key
+    // to the proxy): no password. The binding renews onto the same key only, through a proxy too,
+    // so whatever ends TLS on the way can't put its own key in the CSR.
+    let swapped = proxied(&pid, &secret, &id, "simplereenroll", "fake-nonce-0005", Some(&old));
+    let (s, _, e) = est_call_with(&api.router, Method::POST, &reenroll, None, Some(csr(&rekeyed, "p1.printers.dev.internal")), &swapped).await;
+    assert!(s == StatusCode::FORBIDDEN && e.contains("same key only"), "{s} {e}");
+    let good = proxied(&pid, &secret, &id, "simplereenroll", "fake-nonce-0002", Some(&old));
+    let (s, _, body) = est_call_with(&api.router, Method::POST, &reenroll, None, Some(csr(&device, "p1.printers.dev.internal")), &good).await;
+    assert_eq!(s, StatusCode::OK, "{body}");
+    let renewed = est_certs(&body).remove(0);
+    assert_eq!(parse_x509_certificate(&renewed).unwrap().1.public_key().subject_public_key.data.as_ref(), rcgen::PublicKeyData::der_bytes(&device));
+    let old_serial = parse_x509_certificate(&old).unwrap().1.raw_serial().iter().map(|b| format!("{b:02x}")).collect::<String>();
+    let listed = api.ok(Method::GET, &format!("/cas/{id}/certificates"), None).await;
+    assert!(listed.as_array().unwrap().iter().any(|c| c["serial"] == old_serial.as_str() && c["reason"] == "superseded"), "{listed}");
+    let audit = api.ok(Method::GET, "/audit?action=ca.est.reenroll", None).await;
+    assert!(audit.to_string().contains(&format!("through TLS proxy {pid} (fake-edge), client certificate {old_serial}")), "{audit}");
+    // The same proof again is refused (a copy proves nothing), and so is the renewed certificate.
+    let (s, _, e) = est_call_with(&api.router, Method::POST, &reenroll, None, Some(csr(&device, "p1.printers.dev.internal")), &good).await;
+    assert!(s == StatusCode::FORBIDDEN && e.contains("used before"), "{s} {e}");
+    let again = proxied(&pid, &secret, &id, "simplereenroll", "fake-nonce-0003", Some(&old));
+    let (s, _, e) = est_call_with(&api.router, Method::POST, &reenroll, None, Some(csr(&device, "p1.printers.dev.internal")), &again).await;
+    assert!(s == StatusCode::FORBIDDEN && e.contains("renewed before"), "{s} {e}");
+
+    // A binding that allows a new key rekeys through the proxy only with a proof that covers the
+    // CSR (v2): a v1 proof is refused, and so is a v2 one over another body than the one sent.
+    let loose = api.ok(Method::POST, &format!("/cas/{id}/est/bindings"), Some(json!({ "label": "fake-rekeying", "names": ["printers.dev.internal"], "renew_same_key": false }))).await;
+    let me = Some((loose["username"].as_str().unwrap(), loose["password"].as_str().unwrap()));
+    let (s, _, body) = est_call(&api.router, Method::POST, &format!("{base}/simpleenroll"), me, Some(csr(&device, "p2.printers.dev.internal"))).await;
+    assert_eq!(s, StatusCode::OK, "{body}");
+    let second = est_certs(&body).remove(0);
+    let rekey = csr(&rekeyed, "p2.printers.dev.internal");
+    let v1 = proxied(&pid, &secret, &id, "simplereenroll", "fake-nonce-0006", Some(&second));
+    let (s, _, e) = est_call_with(&api.router, Method::POST, &reenroll, None, Some(rekey.clone()), &v1).await;
+    assert!(s == StatusCode::FORBIDDEN && e.contains("doesn't cover the request's body"), "{s} {e}");
+    let other_body = proxied_v2(&pid, &secret, &id, "simplereenroll", "fake-nonce-0007", Some(&second), &csr(&rcgen::KeyPair::generate().unwrap(), "p2.printers.dev.internal"));
+    let (s, _, e) = est_call_with(&api.router, Method::POST, &reenroll, None, Some(rekey.clone()), &other_body).await;
+    assert!(s == StatusCode::FORBIDDEN && e.contains("doesn't verify"), "{s} {e}");
+    let v2 = proxied_v2(&pid, &secret, &id, "simplereenroll", "fake-nonce-0008", Some(&second), &rekey);
+    let (s, _, body) = est_call_with(&api.router, Method::POST, &reenroll, None, Some(rekey), &v2).await;
+    assert_eq!(s, StatusCode::OK, "{body}");
+    assert_eq!(parse_x509_certificate(&est_certs(&body)[0]).unwrap().1.public_key().subject_public_key.data.as_ref(), rcgen::PublicKeyData::der_bytes(&rekeyed));
+
+    // Removed, the proxy proves nothing more.
+    assert_eq!(api.call(Method::DELETE, &format!("/cas/{id}/est/proxies/{pid}"), None).await.0, StatusCode::NO_CONTENT);
+    let after = proxied(&pid, &secret, &id, "simplereenroll", "fake-nonce-0004", Some(&renewed));
+    let (s, _, e) = est_call_with(&api.router, Method::POST, &reenroll, None, Some(csr(&rekeyed, "p1.printers.dev.internal")), &after).await;
+    assert!(s == StatusCode::FORBIDDEN && e.contains("isn't a TLS proxy this CA trusts"), "{s} {e}");
+}
+
+/// A proxy recognised by its address (Envoy, with no HMAC of its own) counts only where nothing
+/// is in front of rolld: there the TCP peer is the proxy (an IPv4-mapped IPv6 peer as its IPv4
+/// address). Behind roll's edge or a CDN a connection's address proves nothing: such a proxy is
+/// refused when it's registered and never matched. Loopback is never a proxy's address.
+#[tokio::test]
+async fn an_address_proxy_counts_only_where_nothing_is_in_front_of_rolld() {
+    use base64::Engine;
+    let api = Api::new().await;
+    api.secrets.set_public_api("https://roll.example".into());
+    let ca = api.ok(Method::POST, "/cas", Some(json!({ "name": "lab", "domains": ["dev.internal"] }))).await;
+    let id = ca["id"].as_str().unwrap().to_string();
+    let base = format!("/v1/secrets/est/{id}");
+    let made = api.ok(Method::POST, &format!("/cas/{id}/est/bindings"), Some(json!({ "names": ["lab.dev.internal"] }))).await;
+    let me = Some((made["username"].as_str().unwrap(), made["password"].as_str().unwrap()));
+    let device = rcgen::KeyPair::generate().unwrap();
+    let csr = || base64::engine::general_purpose::STANDARD.encode(rcgen::CertificateParams::new(vec!["s1.lab.dev.internal".to_string()]).unwrap().serialize_request(&device).unwrap().der());
+    let (s, _, body) = est_call(&api.router, Method::POST, &format!("{base}/simpleenroll"), me, Some(csr())).await;
+    assert_eq!(s, StatusCode::OK, "{body}");
+    let mut cert = est_certs(&body).remove(0);
+    // A reenroll from `peer` carrying the device's certificate, as Envoy would pass it on.
+    let from = |peer: &str, cert: &[u8]| {
+        let mut req = Request::builder().method(Method::POST).uri(format!("{base}/simplereenroll")).header("content-type", "application/pkcs10").header("roll-est-client-cert", escaped_pem(cert)).body(Body::from(csr())).unwrap();
+        req.extensions_mut().insert(axum::extract::ConnectInfo(std::net::SocketAddr::new(peer.parse().unwrap(), 40_000)));
+        let router = api.router.clone();
+        async move {
+            let resp = router.oneshot(req).await.unwrap();
+            let status = resp.status();
+            (status, String::from_utf8_lossy(&resp.into_body().collect().await.unwrap().to_bytes()).to_string())
+        }
+    };
+    let proxies = format!("/cas/{id}/est/proxies");
+    for local in ["127.0.0.1", "::1", "169.254.10.0/24", "::ffff:127.0.0.1", "0.0.0.0"] {
+        let (s, e) = api.call(Method::POST, &proxies, Some(json!({ "proof": "address", "addresses": [local] }))).await;
+        assert!(s == StatusCode::BAD_REQUEST && e["error"].as_str().unwrap().contains("loopback"), "{local}: {e}");
+    }
+    api.ok(Method::POST, &proxies, Some(json!({ "label": "fake-envoy", "proof": "address", "addresses": ["203.0.113.10"] }))).await;
+    let (s, e) = from("198.51.100.7", &cert).await;
+    assert!(s == StatusCode::FORBIDDEN && e.contains("header alone"), "another peer: {s} {e}");
+    let (s, body) = from("::ffff:203.0.113.10", &cert).await;
+    assert_eq!(s, StatusCode::OK, "the proxy, as an IPv4-mapped peer: {body}");
+    cert = est_certs(&body).remove(0);
+
+    // Behind an edge: never matched, and no new one is registered.
+    api.secrets.set_behind_proxy(true);
+    let (s, e) = from("203.0.113.10", &cert).await;
+    assert!(s == StatusCode::FORBIDDEN && e.contains("header alone"), "{s} {e}");
+    let (s, e) = api.call(Method::POST, &proxies, Some(json!({ "proof": "address", "addresses": ["203.0.113.11"] }))).await;
+    assert!(s == StatusCode::BAD_REQUEST && e["error"].as_str().unwrap().contains("proves nothing"), "{e}");
+}
+
+#[tokio::test]
+async fn an_enrolment_can_require_a_device_certificate_from_a_named_issuer() {
+    use base64::Engine;
+    // Two obviously fake manufacturers' IDevID CAs, and a device certificate from each.
+    let maker = |name: &str| {
+        let key = rcgen::KeyPair::generate().unwrap();
+        let mut p = rcgen::CertificateParams::default();
+        p.distinguished_name.push(rcgen::DnType::CommonName, name);
+        p.is_ca = rcgen::IsCa::Ca(rcgen::BasicConstraints::Unconstrained);
+        p.key_usages = vec![rcgen::KeyUsagePurpose::KeyCertSign];
+        let cert = p.self_signed(&key).unwrap();
+        let mut d = rcgen::CertificateParams::default();
+        d.distinguished_name.push(rcgen::DnType::CommonName, "fake-device-0001");
+        d.key_usages = vec![rcgen::KeyUsagePurpose::DigitalSignature];
+        d.extended_key_usages = vec![rcgen::ExtendedKeyUsagePurpose::ClientAuth];
+        let idevid = d.signed_by(&rcgen::KeyPair::generate().unwrap(), &rcgen::Issuer::from_params(&p, &key)).unwrap();
+        (cert.pem(), idevid.der().to_vec())
+    };
+    let (ours, our_device) = maker("Example Fake Router Maker IDevID CA");
+    let (_, their_device) = maker("Example Fake Other Maker IDevID CA");
+    let api = Api::new().await;
+    api.secrets.set_public_api("https://roll.example".into());
+    let ca = api.ok(Method::POST, "/cas", Some(json!({ "name": "routers", "domains": ["dev.internal"] }))).await;
+    let id = ca["id"].as_str().unwrap().to_string();
+    let enroll = format!("/v1/secrets/est/{id}/simpleenroll");
+    let (s, e) = api.call(Method::POST, &format!("/cas/{id}/est/bindings"), Some(json!({ "client_cert": "required" }))).await;
+    assert_eq!(s, StatusCode::BAD_REQUEST, "an issuer is named: {e}");
+    let made = api.ok(Method::POST, &format!("/cas/{id}/est/bindings"), Some(json!({ "reusable": true, "client_cert": "required", "client_issuer": ours }))).await;
+    assert_eq!((made["client_cert"].as_str(), made["client_issuers"][0].as_str()), (Some("required"), Some("CN=Example Fake Router Maker IDevID CA")), "{made}");
+    let me = Some((made["username"].as_str().unwrap(), made["password"].as_str().unwrap()));
+    let proxy = api.ok(Method::POST, &format!("/cas/{id}/est/proxies"), Some(json!({ "label": "fake-edge" }))).await;
+    let (pid, secret) = (proxy["id"].as_str().unwrap(), proxy["secret"].as_str().unwrap());
+    let csr = |name: &str| base64::engine::general_purpose::STANDARD.encode(rcgen::CertificateParams::new(vec![name.to_string()]).unwrap().serialize_request(&rcgen::KeyPair::generate().unwrap()).unwrap().der());
+
+    // The password alone doesn't enrol: the device presents no certificate.
+    let (s, _, e) = est_call(&api.router, Method::POST, &enroll, me, Some(csr("r1.dev.internal"))).await;
+    assert!(s == StatusCode::FORBIDDEN && e.contains("Example Fake Router Maker IDevID CA"), "{s} {e}");
+    // Another maker's device certificate isn't one.
+    let theirs = proxied(pid, secret, &id, "simpleenroll", "fake-nonce-1001", Some(&their_device));
+    let (s, _, e) = est_call_with(&api.router, Method::POST, &enroll, me, Some(csr("r1.dev.internal")), &theirs).await;
+    assert!(s == StatusCode::FORBIDDEN && e.contains("isn't from this binding's client_issuer"), "{s} {e}");
+    // The named maker's, through the proxy: only with a proof that covers the CSR (v2), as the
+    // enrolment rests on the certificate. Enrolled, and the audit row names it.
+    let v1 = proxied(pid, secret, &id, "simpleenroll", "fake-nonce-1003", Some(&our_device));
+    let (s, _, e) = est_call_with(&api.router, Method::POST, &enroll, me, Some(csr("r1.dev.internal")), &v1).await;
+    assert!(s == StatusCode::FORBIDDEN && e.contains("v=2"), "{s} {e}");
+    let request = csr("r1.dev.internal");
+    let ok = proxied_v2(pid, secret, &id, "simpleenroll", "fake-nonce-1002", Some(&our_device), &request);
+    let (s, _, body) = est_call_with(&api.router, Method::POST, &enroll, me, Some(request), &ok).await;
+    assert_eq!(s, StatusCode::OK, "{body}");
+    // The CA's own certificate is never a device's issuer: it chains everything it issued.
+    let (s, e) = api.call(Method::POST, &format!("/cas/{id}/est/bindings"), Some(json!({ "client_cert": "required", "client_issuer": ca["certificate"] }))).await;
+    assert!(s == StatusCode::BAD_REQUEST && e["error"].as_str().unwrap().contains("this CA's own"), "{e}");
+    let audit = api.ok(Method::GET, "/audit?action=ca.est.enroll", None).await;
+    assert!(audit.to_string().contains("from CN=Example Fake Router Maker IDevID CA"), "{audit}");
 }
 
 #[tokio::test]
@@ -11309,6 +11546,56 @@ async fn recording_links_from_before_waits_only_for_the_project_whose_key_doesnt
     assert!(marked());
 }
 
+/// `secrets-gated-links-before-3`: where `-2` ran before a deleted project in its recovery window
+/// counted, it records that project's links from before; a project marked done is left alone, and
+/// so is one that turned approved reveals on after `-2` ran (its links are recorded as they're made).
+#[tokio::test]
+async fn links_from_before_are_recorded_for_a_project_that_was_deleted_when_the_first_pass_ran() {
+    let api = Api::new().await;
+    let at = |p: &str, rest: &str| format!("/v1/secrets/projects/{p}{rest}");
+    let mut projects = vec![api.project.clone()];
+    for name in ["later-shop", "done-shop"] {
+        let (_, p) = api.signed_in("root", true, Method::POST, "/v1/workspace/projects", Some(json!({ "name": name }))).await;
+        projects.push(p["id"].as_str().unwrap().to_string());
+    }
+    for p in &projects {
+        for (env, key, value) in [("production", "DB_URL", "fake-db-url"), ("staging", "OLD", "${production.DB_URL}")] {
+            let (s, e) = api.signed_in("root", true, Method::PUT, &at(p, &format!("/environments/{env}/secrets/{key}")), Some(json!({ "value": value }))).await;
+            assert!(s.is_success(), "{e}");
+        }
+        let gated = json!({ "protected": true, "approvals": 0, "reveal_approval": true });
+        let (s, e) = api.signed_in("root", true, Method::PUT, &at(p, "/environments/production/policy"), Some(gated)).await;
+        assert!(s.is_success(), "{e}");
+    }
+    let (deleted, later, done) = (projects[0].clone(), projects[1].clone(), projects[2].clone());
+    // As `-2` left it: run an hour ago, when the first project was already deleted (in its window,
+    // so passed over); the third done and marked; nothing recorded for the first two.
+    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_millis() as i64;
+    let (d, k) = (deleted.clone(), done.clone());
+    api.db
+        .write(move |c| {
+            c.execute("UPDATE projects SET forgotten_at = ?, purge_at = ?, forgotten_by = 'operator' WHERE project_id = ?", code_sql::params![now - 2 * 3_600_000, now + 7 * 86_400_000, d])?;
+            c.execute("DELETE FROM gated_links WHERE project_id <> ?", [&k])?;
+            c.execute("DELETE FROM gated_links_before", ())?;
+            c.execute("INSERT INTO gated_links_before (project_id, values_pending, at) VALUES (?, 0, ?)", code_sql::params![k, now - 3_600_000])?;
+            c.execute("DELETE FROM code_migrations WHERE name IN ('secrets-gated-links-before-2', 'secrets-gated-links-before-3')", ())?;
+            c.execute("INSERT INTO code_migrations (name, at) VALUES ('secrets-gated-links-before-2', ?)", [now - 3_600_000])?;
+            Ok::<_, code_sql::Error>(())
+        })
+        .unwrap();
+    let recorded = |p: &str| -> i64 { api.db.read(|c| c.query_row("SELECT COUNT(*) FROM gated_links WHERE project_id = ?", [p], |r| r.get(0))).unwrap() };
+    let done_before = recorded(&done);
+    let opts = Options { keyring: Ok(Keyring::new(&"k".repeat(32), None).unwrap()), key_source: roll_secrets::KeySource::Env, links: Default::default(), syncs: Default::default(), open: true, trust_forwarded_for: false, web_url: None, deliver: None, grants: None, people: None, kms: None, sts: None, outside: None, directory: None, github: None, clouds: None, workloads: None, gateways: None };
+    drop(Secrets::new(api.db.clone(), api.ws.clone(), opts).unwrap());
+    assert_eq!(recorded(&deleted), 1, "the project -2 passed over is recorded");
+    assert_eq!(recorded(&later), 0, "one that wasn't deleted then isn't recorded as from before");
+    assert_eq!(recorded(&done), done_before, "a project marked done is left alone");
+    let marked: Option<i64> = api.db.read(|c| c.query_row("SELECT values_pending FROM gated_links_before WHERE project_id = ?", [&deleted], |r| r.get(0)).optional()).unwrap();
+    assert_eq!(marked, Some(0));
+    let ran = api.db.read(|c| c.query_row("SELECT 1 FROM code_migrations WHERE name = 'secrets-gated-links-before-3'", (), |_| Ok(())).optional()).unwrap().is_some();
+    assert!(ran);
+}
+
 /// roll previews' own environment keeps previews' lifecycle: previews deletes it by its slug, and
 /// holds a trusted one's read of its base only while it has that slug and an expiry, so an admin
 /// never renames it or changes its expiry (its name stays theirs).
@@ -11387,6 +11674,98 @@ async fn an_applied_change_request_makes_its_links_as_its_author_under_her_held_
     let (s, p) = (api.secrets.clone(), api.project.clone());
     let got = tokio::task::spawn_blocking(move || s.values(&p, "staging", "/", true, Some("app:web"), &roll_secrets::Caller::consumer("app:web")).unwrap()).await.unwrap();
     assert_eq!(got.values.get("DB").map(|v| v.expose().to_string()).as_deref(), Some("fake-db-url"), "{:?}", got.problems);
+}
+
+/// A held lasting approval has limits: it waits for its change request 14 days from its approval
+/// (shown as its end, then refused at apply), an approver of the environment withdraws it before
+/// it's used, and it counts as its approver is now: one who left can't pay for it (stale).
+/// Reopening a rejected request doesn't take back a hold it lost.
+#[tokio::test]
+async fn a_held_approval_ends_after_14_days_can_be_withdrawn_and_counts_as_its_approver_is_now() {
+    let api = Api::new().await;
+    for (who, role) in [("ada", "admin"), ("bob", "admin"), ("cat", "admin")] {
+        api.member(who, role, None).await;
+    }
+    api.set("production", "DB_URL", "fake-db-url").await;
+    api.ok(Method::PUT, "/environments/production/policy", Some(json!({ "protected": true, "approvals": 0, "reveal_approval": true }))).await;
+    api.ok(Method::PUT, "/environments/staging/policy", Some(json!({ "protected": true, "approvals": 1 }))).await;
+    let change = json!({ "message": "staging reads production's database", "ops": [{ "op": "set", "key": "DB", "value": "${production.DB_URL}" }] });
+    let requests = "/environments/production/reveal-requests";
+    let ci = api.token(json!({ "name": "ci", "actions": ["read", "write"] }));
+    // Ada's approval from `approver`, held by a change request of hers that bob approved: (approval, request).
+    let held = |approver: &'static str| {
+        let (api, change) = (&api, change.clone());
+        async move {
+            let (s, v) = api.as_member("ada", Method::POST, "/environments/staging/requests", Some(change.clone())).await;
+            assert_eq!((s, v["code"].as_str()), (StatusCode::FORBIDDEN, Some("lasting_approval_required")), "{v}");
+            let (s, asked) = api.as_member("ada", Method::POST, requests, Some(json!({ "kind": "lasting", "lasting": v["lasting"], "reason": "staging reads production" }))).await;
+            assert_eq!(s, StatusCode::CREATED, "{asked}");
+            let approval = asked["id"].as_str().unwrap().to_string();
+            let (s, v) = api.as_member(approver, Method::POST, &format!("{requests}/{approval}/approve"), None).await;
+            assert_eq!(s, StatusCode::OK, "{v}");
+            let (s, r) = api.as_member("ada", Method::POST, "/environments/staging/requests", Some(change)).await;
+            assert!(s.is_success(), "{r}");
+            let id = r["id"].as_str().unwrap().to_string();
+            let (s, r) = api.as_member("bob", Method::POST, &format!("/environments/staging/requests/{id}/review"), Some(json!({ "verdict": "approve" }))).await;
+            assert_eq!((s, r["state"].as_str()), (StatusCode::OK, Some("approved")), "{r}");
+            (approval, id)
+        }
+    };
+    let apply = |id: String| {
+        let (api, ci) = (&api, ci.clone());
+        async move { api.req(Method::POST, &format!("/environments/staging/requests/{id}/apply"), None, Some(&ci)).await }
+    };
+    let close = |id: String| {
+        let api = &api;
+        async move { api.as_member("ada", Method::POST, &format!("/environments/staging/requests/{id}/close"), None).await }
+    };
+
+    // 15 days on: past the hold, shown as ended when it ended, and refused at apply.
+    let (approval, id) = held("bob").await;
+    let (a, shift) = (approval.clone(), -15 * 24 * 3_600_000_i64);
+    api.db.write(move |c| c.execute("UPDATE reveal_requests SET decided_at = decided_at + ? WHERE id = ?", code_sql::params![shift, a])).unwrap();
+    let (_, shown) = api.as_member("ada", Method::GET, &format!("{requests}/{approval}"), None).await;
+    assert_eq!((shown["state"].as_str(), shown["expires_at"].as_i64()), (Some("expired"), Some(shown["decided_at"].as_i64().unwrap() + 14 * 24 * 3_600_000)), "{shown}");
+    let (s, v) = apply(id.clone()).await;
+    assert_eq!((s, v["code"].as_str()), (StatusCode::FORBIDDEN, Some("author_lasting_approval_required")), "{v}");
+    close(id.clone()).await;
+
+    // Withdrawn by an approver (never by the person it's for): nothing spends it.
+    let (approval, id) = held("bob").await;
+    let (_, shown) = api.as_member("ada", Method::GET, &format!("{requests}/{approval}"), None).await;
+    assert_eq!(shown["expires_at"].as_i64(), Some(shown["decided_at"].as_i64().unwrap() + 14 * 24 * 3_600_000), "a hold ends 14 days after its approval: {shown}");
+    let withdraw = format!("{requests}/{approval}/withdraw");
+    assert_eq!(api.as_member("ada", Method::POST, &withdraw, None).await.0, StatusCode::FORBIDDEN);
+    assert_eq!(api.req(Method::POST, &format!("/v1/secrets/projects/{}{withdraw}", api.project), None, Some(&ci)).await.0, StatusCode::FORBIDDEN, "a token never withdraws");
+    let (s, v) = api.as_member("cat", Method::POST, &withdraw, Some(json!({ "note": "fake: not this week" }))).await;
+    assert_eq!((s, v["state"].as_str()), (StatusCode::OK, Some("withdrawn")), "{v}");
+    assert_eq!(api.as_member("cat", Method::POST, &withdraw, None).await.0, StatusCode::CONFLICT, "withdrawn once");
+    let audit = api.ok(Method::GET, "/audit?action=reveal_request.withdraw", None).await;
+    assert!(audit.to_string().contains(&format!("withdrew the approval of {approval}")), "{audit}");
+    let (s, v) = apply(id.clone()).await;
+    assert_eq!((s, v["code"].as_str()), (StatusCode::FORBIDDEN, Some("author_lasting_approval_required")), "{v}");
+    close(id.clone()).await;
+
+    // A rejected request reopened holds nothing: its author asks again.
+    let (approval, id) = held("bob").await;
+    let (s, r) = api.as_member("bob", Method::POST, &format!("/environments/staging/requests/{id}/review"), Some(json!({ "verdict": "reject" }))).await;
+    assert_eq!((s, r["state"].as_str()), (StatusCode::OK, Some("rejected")), "{r}");
+    let (s, r) = api.as_member("ada", Method::POST, &format!("/environments/staging/requests/{id}/reopen"), None).await;
+    assert_eq!((s, r["state"].as_str()), (StatusCode::OK, Some("open")), "{r}");
+    let a = approval.clone();
+    let holder: Option<String> = api.db.read(move |c| c.query_row("SELECT held_by FROM reveal_requests WHERE id = ?", [&a], |r| r.get(0))).unwrap();
+    assert_eq!(holder, None, "let go when it was reopened");
+    close(id.clone()).await;
+    let (s, v) = api.as_member("bob", Method::POST, &format!("{requests}/{approval}/withdraw"), None).await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+
+    // Approved by cat, who has left the project since: stale, never spent on her word.
+    let (approval, id) = held("cat").await;
+    assert_eq!(api.call(Method::DELETE, &format!("/v1/workspace/projects/{}/members/usr_cat", api.project), None).await.0, StatusCode::NO_CONTENT);
+    let (s, v) = apply(id.clone()).await;
+    assert!(s == StatusCode::CONFLICT && v["error"].as_str().unwrap().contains(&approval), "{s} {v}");
+    let (_, r) = api.as_member("ada", Method::GET, &format!("/environments/staging/requests/{id}"), None).await;
+    assert_eq!(r["state"].as_str(), Some("stale"), "{r}");
 }
 
 /// A change request that moves a key referencing production (whose reveals wait) into a new folder

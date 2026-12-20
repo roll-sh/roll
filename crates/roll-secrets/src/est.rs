@@ -29,7 +29,10 @@
 //!   for new bindings): the CSR must carry the key of the certificate it renews (kept as a hash in
 //!   `est_certs.key_hash`), and its self-signature, checked by `pki::read_csr`, proves the device
 //!   holds it. A binding that allows a new key (made before, or set so by an admin) has only its
-//!   password as the proof. Either way a renewal ends what it renews, in the write that issues the
+//!   password as the proof. Through a TLS proxy (est_proxy.rs) the certificate the device presented
+//!   is the one renewed, under the same rule: onto a new key only where the binding allows one, and
+//!   only with a proof that covers the body (`v=2`), so nothing that ends TLS on the way swaps the
+//!   CSR. An enrolment that rests on a device certificate (`client_cert`) takes `v=2` too. Either way a renewal ends what it renews, in the write that issues the
 //!   new one: the old certificate is marked renewed (a second reenroll of it is refused) and
 //!   revoked, `superseded`, as EJBCA does. A lineage has one live certificate, a leaked password
 //!   renews it at most once, and the device whose certificate was taken over notices. A binding
@@ -127,6 +130,11 @@ pub struct Binding {
     pub used_at: Option<i64>,
     /// The batch it was made in (`estb_…`), with the others made with it.
     pub batch: Option<String>,
+    /// Whether an enrolment needs a device certificate from `client_issuers`, passed on by a TLS
+    /// proxy the CA trusts (none: it isn't asked for).
+    pub client_cert: Option<crate::est_proxy::ClientCert>,
+    /// The subjects of the CA certificates that device certificate is from.
+    pub client_issuers: Option<Vec<String>>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -152,6 +160,13 @@ pub struct NewBinding {
     /// Reenrolls renew onto the same key only (none: yes).
     #[serde(default)]
     pub renew_same_key: Option<bool>,
+    /// An enrolment needs (`required`) or checks when presented (`optional`) a device certificate
+    /// from `client_issuer`, passed on by a TLS proxy the CA trusts. None: not asked.
+    #[serde(default)]
+    pub client_cert: Option<crate::est_proxy::ClientCert>,
+    /// The PEM of the CA certificates that device certificate is from (a manufacturer's IDevID CA).
+    #[serde(default)]
+    pub client_issuer: Option<String>,
 }
 
 /// What an admin changes on a binding (`PATCH …/est/bindings/{id}`).
@@ -184,13 +199,15 @@ pub struct Settings {
     pub bindings: Vec<Binding>,
     /// Every binding the CA has.
     pub total: i64,
+    /// The TLS proxies it trusts to pass on a device's certificate (never their secrets).
+    pub proxies: Vec<crate::est_proxy::Proxy>,
 }
 
 pub(crate) fn secret_aad(project: &str, id: &str) -> String {
     format!("roll-secrets:est-binding:{project}:{id}")
 }
 
-const BINDING_COLUMNS: &str = "id, label, names, expires_at, max_uses, uses, created_at, created_by, revoked_at, revoked_by, used_at, renew_same_key, batch";
+const BINDING_COLUMNS: &str = "id, label, names, expires_at, max_uses, uses, created_at, created_by, revoked_at, revoked_by, used_at, renew_same_key, batch, client_cert, client_issuer";
 
 fn binding_row(r: &code_sql::Row<'_>) -> code_sql::Result<Binding> {
     Ok(Binding {
@@ -207,14 +224,29 @@ fn binding_row(r: &code_sql::Row<'_>) -> code_sql::Result<Binding> {
         used_at: r.get(10)?,
         renew_same_key: r.get::<_, i64>(11)? != 0,
         batch: r.get(12)?,
+        client_cert: crate::est_proxy::ClientCert::stored(r.get::<_, Option<String>>(13)?.as_deref()),
+        client_issuers: r.get::<_, Option<String>>(14)?.map(|p| crate::est_proxy::issuer_subjects(&p)),
     })
 }
 
 /// What a certificate's key is kept as, to tell whether a reenroll's CSR carries it: a hash of
 /// its public key's bits.
 fn key_hash(key: &impl rcgen::PublicKeyData) -> String {
+    key_bits_hash(key.der_bytes())
+}
+
+fn key_bits_hash(bits: &[u8]) -> String {
     use roll_crypto::sha2::Digest;
-    roll_crypto::sha2::Sha256::digest(key.der_bytes()).iter().map(|b| format!("{b:02x}")).collect()
+    roll_crypto::sha2::Sha256::digest(bits).iter().map(|b| format!("{b:02x}")).collect()
+}
+
+/// The certificate a proxied reenroll renews: the one the device presented, and its key's hash.
+struct Presented {
+    serial: String,
+    binding: String,
+    names: String,
+    /// Its key's hash, as [`key_hash`] keeps a CSR's.
+    key: String,
 }
 
 /// Whether a binding's `names` take `name`: an IP address exactly, a DNS name if it is one of
@@ -278,6 +310,16 @@ pub(crate) enum Op {
     Reenroll,
 }
 
+impl Op {
+    /// Its operation's path segment.
+    fn path(self) -> &'static str {
+        match self {
+            Op::Enroll => "simpleenroll",
+            Op::Reenroll => "simplereenroll",
+        }
+    }
+}
+
 /// A binding that authenticated and may act now.
 struct Live {
     id: String,
@@ -288,6 +330,15 @@ struct Live {
     policy: Policy,
     ca_name: String,
     renew_same_key: bool,
+    client_cert: Option<crate::est_proxy::ClientCert>,
+    client_issuer: Option<String>,
+}
+
+/// Who an EST request says it is: a binding's HTTP Basic credentials (none given: a 401), or, on
+/// a proxied reenroll, the binding that enrolled the certificate the proxy passed on.
+enum Who<'a> {
+    Basic(Option<&'a str>),
+    Enrolled(&'a str),
 }
 
 impl Live {
@@ -384,7 +435,7 @@ fn est_caller(binding: &str, ip: &Option<String>) -> Caller {
 
 impl Secrets {
     /// The CA's project, name and policy; 404 unless it's `project`'s (any project's for none).
-    fn est_ca(&self, project: Option<&str>, ca: &str) -> Result<(String, String, Policy)> {
+    pub(crate) fn est_ca(&self, project: Option<&str>, ca: &str) -> Result<(String, String, Policy)> {
         let row: Option<(String, String, String)> = self.db.read(|c| c.query_row("SELECT project_id, name, policy FROM cas WHERE id = ?", [ca], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?))).optional())?;
         match row {
             Some((p, name, policy)) if project.is_none_or(|x| x == p) => Ok((p, name, serde_json::from_str(&policy).map_err(|_| Error::Internal("a CA's policy isn't JSON".into()))?)),
@@ -409,12 +460,12 @@ impl Secrets {
         caller.need(Action::Read, &Scope::project(project))?;
         self.project(project)?;
         self.est_ca(Some(project), ca)?;
-        let (bindings, total) = self.db.read(|c| {
+        let (bindings, total, proxies) = self.db.read(|c| {
             let listed = c.query(&format!("SELECT {BINDING_COLUMNS} FROM est_bindings WHERE ca_id = ? ORDER BY created_at DESC, id LIMIT ?"), params![ca, LISTED_MAX], binding_row)?;
             let total: i64 = c.query_row("SELECT COUNT(*) FROM est_bindings WHERE ca_id = ?", [ca], |r| r.get(0))?;
-            Ok::<_, Error>((listed, total))
+            Ok::<_, Error>((listed, total, crate::est_proxy::listed(c, ca)?))
         })?;
-        Ok(Settings { base: self.est_base(ca)?, well_known: self.est_well_known(ca)?, bindings, total })
+        Ok(Settings { base: self.est_base(ca)?, well_known: self.est_well_known(ca)?, bindings, total, proxies })
     }
 
     /// New bindings for `ca` (admin, audited): one, or `count` one-time ones made together (one
@@ -463,6 +514,24 @@ impl Secrets {
         };
         let batch = n.count.map(|_| names::new_id("estb", 20));
         let renew_same_key = n.renew_same_key.unwrap_or(true);
+        let client_issuers = match (n.client_cert, &n.client_issuer) {
+            (None, None) => None,
+            (None, Some(_)) => return Err(Error::BadRequest("client_issuer goes with client_cert: required or optional".into())),
+            (Some(_), None) => return Err(Error::BadRequest("client_cert needs client_issuer: the PEM of the CA certificates a device's certificate is from".into())),
+            (Some(_), Some(pem)) => {
+                // This CA's own certificates (and what's above them, its older roots' and their
+                // cross-signed ones) chain every certificate it issued: never a device's issuer.
+                let own: Vec<Vec<u8>> = self.db.read(|c| {
+                    let mut pems: Vec<String> = c.query("SELECT certificate FROM cas WHERE id = ?", [ca], |r| r.get(0))?;
+                    pems.extend(c.query("SELECT certificate FROM ca_previous WHERE ca_id = ?", [ca], |r| r.get::<_, String>(0))?);
+                    pems.extend(c.query("SELECT cross_signed FROM ca_previous WHERE ca_id = ? AND cross_signed IS NOT NULL", [ca], |r| r.get::<_, String>(0))?);
+                    Ok::<_, Error>(pems)
+                })?.iter().flat_map(|p| ders(p)).collect();
+                Some(crate::est_proxy::check_issuer(pem, now, &own).map_err(Error::BadRequest)?)
+            }
+        };
+        let client_cert = n.client_cert;
+        let client_issuer = n.client_issuer;
         let made: Vec<(String, Value, Vec<u8>)> = (0..count)
             .map(|_| {
                 let id = names::new_id("est", 20);
@@ -490,8 +559,8 @@ impl Secrets {
             }
             for (id, _, sealed) in &made {
                 c.execute(
-                    "INSERT INTO est_bindings (id, ca_id, project_id, secret, label, names, expires_at, max_uses, uses, created_at, created_by, failures, failures_from, renew_same_key, batch) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?, 0, 0, ?, ?)",
-                    params![id, ca, project, sealed, label, names_json, expires_at, max_uses, now, caller.did(), i64::from(renew_same_key), batch],
+                    "INSERT INTO est_bindings (id, ca_id, project_id, secret, label, names, expires_at, max_uses, uses, created_at, created_by, failures, failures_from, renew_same_key, batch, client_cert, client_issuer) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?, 0, 0, ?, ?, ?, ?)",
+                    params![id, ca, project, sealed, label, names_json, expires_at, max_uses, now, caller.did(), i64::from(renew_same_key), batch, client_cert.map(|c| c.word()), client_issuer],
                 )?;
             }
             let scope = names.as_ref().map_or_else(|| "the CA's whole policy".to_string(), |n| n.join(", "));
@@ -502,17 +571,21 @@ impl Secrets {
                 Some(u) => format!(", {u} enrolments"),
             };
             let rekey = if renew_same_key { ", renewing onto the same key only" } else { ", renewing onto a new key too" };
+            let device = match (&client_cert, &client_issuers) {
+                (Some(m), Some(subjects)) => format!(", a device certificate from {} {}", subjects.join(" or "), m.word()),
+                _ => String::new(),
+            };
             let what = match &batch {
                 Some(b) => format!("made {count} one-time EST binding{} in batch {b}", if count == 1 { "" } else { "s" }),
                 None => format!("made EST binding {}", made[0].0),
             };
-            audit::record(c, self.keys()?, project, caller, "ca.est.add", None, None, &[], &format!("{ca_name}: {what}{label} for {scope}{cap}{rekey}"), now)
+            audit::record(c, self.keys()?, project, caller, "ca.est.add", None, None, &[], &format!("{ca_name}: {what}{label} for {scope}{cap}{rekey}{device}"), now)
         })?;
         let base = self.est_base(ca)?;
         Ok(made
             .into_iter()
             .map(|(id, password, _)| {
-                let binding = Binding { id: id.clone(), label: label.clone(), names: names.clone(), expires_at, max_uses, uses: 0, created_at: now, created_by: caller.did().to_string(), revoked_at: None, revoked_by: None, used_at: None, renew_same_key, batch: batch.clone() };
+                let binding = Binding { id: id.clone(), label: label.clone(), names: names.clone(), expires_at, max_uses, uses: 0, created_at: now, created_by: caller.did().to_string(), revoked_at: None, revoked_by: None, used_at: None, renew_same_key, batch: batch.clone(), client_cert, client_issuers: client_issuers.clone() };
                 NewKey { binding, username: id, password, base: base.clone() }
             })
             .collect())
@@ -582,23 +655,30 @@ impl Secrets {
 
     /// The binding a request authenticates with, looked up now: a wrong password is counted (on
     /// a binding that exists), then it must be live, its maker still reaching the project, and
-    /// (for an enrolment) a use left.
-    fn est_live(&self, ca: &str, authorization: Option<&str>, op: Op) -> Est<Live> {
-        let (user, password) = basic(authorization).ok_or_else(|| Refusal::unauthorized("EST here takes HTTP Basic: an enrolment binding's id and password"))?;
-        type Row = (String, String, Option<String>, Option<i64>, Option<i64>, String, Vec<u8>, Option<i64>, i64, i64, i64, String, String, i64, i64);
+    /// (for an enrolment) a use left. On a proxied reenroll with no credentials, the binding is the
+    /// one that enrolled the certificate the proxy passed on (the TLS handshake proved its key).
+    fn est_live(&self, ca: &str, who: Who<'_>, op: Op) -> Est<Live> {
+        let (user, password) = match who {
+            Who::Basic(authorization) => {
+                let (user, password) = basic(authorization).ok_or_else(|| Refusal::unauthorized("EST here takes HTTP Basic: an enrolment binding's id and password"))?;
+                (user, Some(password))
+            }
+            Who::Enrolled(binding) => (binding.to_string(), None),
+        };
+        type Row = (String, String, Option<String>, Option<i64>, Option<i64>, String, Vec<u8>, Option<i64>, i64, i64, i64, String, String, i64, i64, Option<String>, Option<String>);
         let row: Option<Row> = self.db.read(|c| {
             c.query_row(
                 "SELECT b.project_id, b.label, b.names, b.expires_at, b.revoked_at, b.created_by, b.secret, b.max_uses, b.uses, b.failures, b.failures_from, a.policy, a.name,
-                        (SELECT COUNT(*) FROM projects p WHERE p.project_id = b.project_id AND p.forgotten_at IS NULL), b.renew_same_key
+                        (SELECT COUNT(*) FROM projects p WHERE p.project_id = b.project_id AND p.forgotten_at IS NULL), b.renew_same_key, b.client_cert, b.client_issuer
                  FROM est_bindings b JOIN cas a ON a.id = b.ca_id WHERE b.id = ? AND b.ca_id = ?",
                 [user.as_str(), ca],
-                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?, r.get(6)?, r.get(7)?, r.get(8)?, r.get(9)?, r.get(10)?, r.get(11)?, r.get(12)?, r.get(13)?, r.get(14)?)),
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?, r.get(6)?, r.get(7)?, r.get(8)?, r.get(9)?, r.get(10)?, r.get(11)?, r.get(12)?, r.get(13)?, r.get(14)?, r.get(15)?, r.get(16)?)),
             )
             .optional()
         })?;
         let wrong = || Refusal::unauthorized("those EST credentials aren't a binding's of this CA");
         // A binding that doesn't exist counts nothing: there's nothing to lock.
-        let (project, label, names, expires_at, revoked_at, created_by, sealed, max_uses, uses, failures, failures_from, policy, ca_name, live, renew_same_key) = row.ok_or_else(wrong)?;
+        let (project, label, names, expires_at, revoked_at, created_by, sealed, max_uses, uses, failures, failures_from, policy, ca_name, live, renew_same_key, client_cert, client_issuer) = row.ok_or_else(wrong)?;
         let now = self.db.now_ms()?;
         let locked = (failures >= FAILURES_MAX && failures_from > now - LOCK_MS).then(|| (failures_from + LOCK_MS - now + 999) / 1000);
         if live == 0 {
@@ -608,7 +688,9 @@ impl Secrets {
         let stored = dek.open(&secret_aad(&project, &user), &sealed).map_err(|e| Refusal::from(Error::from(e)))?;
         // Compared as MACs keyed by each, so the comparison takes the same time wherever they differ.
         const LABEL: &[u8] = b"roll-secrets:est-password";
-        if !roll_crypto::hmac::sha256_verify(stored.expose().as_bytes(), LABEL, &roll_crypto::hmac::sha256(password.as_bytes(), LABEL)) {
+        if let Some(password) = password
+            && !roll_crypto::hmac::sha256_verify(stored.expose().as_bytes(), LABEL, &roll_crypto::hmac::sha256(password.as_bytes(), LABEL))
+        {
             // One statement: the count and its window move together, whichever node counts.
             self.db.write(|c| {
                 c.execute(
@@ -635,14 +717,100 @@ impl Secrets {
             return Err(Refusal::new(403, format!("this EST binding has made all {} of its enrolments", max_uses.unwrap_or_default())));
         }
         let policy = serde_json::from_str(&policy).map_err(|_| Error::Internal("a CA's policy isn't JSON".into()))?;
-        Ok(Live { id: user, project, label, names: names.and_then(|n| serde_json::from_str(&n).ok()), created_by, policy, ca_name, renew_same_key: renew_same_key != 0 })
+        Ok(Live { id: user, project, label, names: names.and_then(|n| serde_json::from_str(&n).ok()), created_by, policy, ca_name, renew_same_key: renew_same_key != 0, client_cert: crate::est_proxy::ClientCert::stored(client_cert.as_deref()), client_issuer })
     }
 
-    /// `POST …/simpleenroll` or `…/simplereenroll`: the binding, the CSR, then the CA's own signing
-    /// path. Answers the certificate as a certs-only SignedData (DER).
-    pub(crate) fn est_enroll(&self, ca: &str, op: Op, authorization: Option<&str>, body: &[u8], ip: Option<String>) -> Est<Vec<u8>> {
+    /// The certificate a proxy passed on for a reenroll, as the one it renews: signed by this CA
+    /// (its key now, or a rekeyed root's older one while that lasts), valid now, enrolled over EST,
+    /// unrevoked, not renewed before, and carrying the key roll issued it for.
+    fn est_presented(&self, ca: &str, cert: &crate::est_proxy::Presented, now: i64) -> Est<Presented> {
+        let pems: Vec<String> = self.db.read(|c| {
+            let mut pems: Vec<String> = c.query("SELECT certificate FROM cas WHERE id = ?", [ca], |r| r.get(0))?;
+            pems.extend(c.query("SELECT certificate FROM ca_previous WHERE ca_id = ? AND not_after > ?", params![ca, now], |r| r.get::<_, String>(0))?);
+            Ok::<_, Error>(pems)
+        })?;
+        let anchors: Vec<Vec<u8>> = pems.iter().flat_map(|p| ders(p)).collect();
+        crate::est_proxy::verify_chain(cert, &anchors, now, "this CA").map_err(|m| Refusal::new(403, m))?;
+        let (serial, _) = cert.describe();
+        type Row = (String, String, Option<String>, Option<i64>, Option<i64>);
+        let row: Option<Row> = self.db.read(|c| {
+            c.query_row(
+                "SELECT e.binding_id, e.names, e.key_hash, e.renewed_at, k.revoked_at FROM est_certs e JOIN ca_certs k ON k.ca_id = e.ca_id AND k.serial = e.serial WHERE e.ca_id = ? AND e.serial = ?",
+                [ca, serial.as_str()],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
+            )
+            .optional()
+        })?;
+        let (binding, names, key, renewed, revoked) = row.ok_or_else(|| Refusal::new(403, format!("the client certificate ({serial}) isn't one this CA enrolled over EST: enrol it with simpleenroll")))?;
+        if renewed.is_some() {
+            return Err(Refusal::new(403, format!("the client certificate ({serial}) was renewed before: a certificate is reenrolled once")));
+        }
+        if revoked.is_some() {
+            return Err(Refusal::new(403, format!("the client certificate ({serial}) is revoked")));
+        }
+        let bits = x509_parser::parse_x509_certificate(&cert.leaf).map(|(_, c)| key_bits_hash(c.public_key().subject_public_key.data.as_ref())).map_err(|_| Refusal::new(400, "the client certificate doesn't parse"))?;
+        if key.is_some_and(|k| k != bits) {
+            return Err(Refusal::new(403, format!("the client certificate ({serial}) doesn't carry the key roll issued it for")));
+        }
+        Ok(Presented { serial, binding, names, key: bits })
+    }
+
+    /// `POST …/simpleenroll` or `…/simplereenroll`: the proxy it came through (if any), the
+    /// binding, the CSR, then the CA's own signing path. Answers the certificate as a certs-only
+    /// SignedData (DER).
+    pub(crate) fn est_enroll(&self, ca: &str, op: Op, parts: &axum::http::request::Parts, body: &[u8], ip: Option<String>) -> Est<Vec<u8>> {
         self.est_ca(None, ca)?;
-        let live = self.est_live(ca, authorization, op)?;
+        let authorization = parts.headers.get(header::AUTHORIZATION).and_then(|v| v.to_str().ok());
+        let forwarded = self.est_forwarded(ca, op.path(), parts, body)?;
+        // A proof that doesn't cover the body (v1) lets whatever ends TLS between the proxy and
+        // rolld swap the CSR: taken only where that gains nothing.
+        let body_proven = || -> Est<()> {
+            match &forwarded {
+                Some(f) if !f.covers_body => Err(Refusal::new(
+                    403,
+                    format!("TLS proxy {}'s proof doesn't cover the request's body (v1), and this request rests on the certificate it passed on: sign with v2 (Roll-EST-Proxy: v=2, …, the body's SHA-256 in the HMAC; docs/secrets.md \"Behind your own TLS proxy\")", f.proxy),
+                )),
+                _ => Ok(()),
+            }
+        };
+        let device = forwarded.as_ref().and_then(|f| f.cert.as_ref());
+        let now = self.db.now_ms()?;
+        // A proxied reenroll renews the certificate the device presented: the TLS handshake with
+        // the proxy proved its key (RFC 7030 §3.3.2). Credentials, if given, must be its binding's.
+        let presented = match (op, device) {
+            (Op::Reenroll, Some(cert)) => Some(self.est_presented(ca, cert, now)?),
+            _ => None,
+        };
+        let live = match (&presented, authorization) {
+            (Some(old), None) => self.est_live(ca, Who::Enrolled(&old.binding), op)?,
+            (Some(old), Some(a)) => {
+                let live = self.est_live(ca, Who::Basic(Some(a)), op)?;
+                if live.id != old.binding {
+                    return Err(Refusal::new(403, format!("the client certificate ({}) was enrolled by another binding than these credentials'", old.serial)));
+                }
+                live
+            }
+            (None, a) => self.est_live(ca, Who::Basic(a), op)?,
+        };
+        // An enrolment's device certificate (an IDevID), where the binding asks for one.
+        let mut verified = presented.is_some();
+        if op == Op::Enroll
+            && let Some(mode) = live.client_cert
+        {
+            let issuer = live.client_issuer.as_deref().unwrap_or_default();
+            match device {
+                Some(cert) => {
+                    crate::est_proxy::verify_chain(cert, &ders(issuer), now, "this binding's client_issuer").map_err(|m| Refusal::new(403, m))?;
+                    body_proven()?;
+                    verified = true;
+                }
+                None if mode == crate::est_proxy::ClientCert::Required => {
+                    let from = crate::est_proxy::issuer_subjects(issuer).join(" or ");
+                    return Err(Refusal::new(403, format!("this EST binding enrols only a device that presents a certificate from {from} to a TLS proxy this CA trusts")));
+                }
+                None => {}
+            }
+        }
         let (csr, mut names) = pki::read_csr(&csr_pem(body)?)?;
         names.sort();
         names.dedup();
@@ -651,28 +819,49 @@ impl Secrets {
         }
         let names_json = crate::json(&names);
         let key = key_hash(&csr.public_key);
-        let now = self.db.now_ms()?;
         let renews: Option<String> = match op {
             Op::Enroll => None,
             Op::Reenroll => {
-                let found: Option<(String, Option<String>)> = self.db.read(|c| {
-                    c.query_row(
-                        "SELECT e.serial, e.key_hash FROM est_certs e JOIN ca_certs k ON k.ca_id = e.ca_id AND k.serial = e.serial
-                         WHERE e.ca_id = ? AND e.binding_id = ? AND e.names = ? AND e.not_after > ? AND e.renewed_at IS NULL AND k.revoked_at IS NULL ORDER BY e.not_after DESC LIMIT 1",
-                        params![ca, live.id, names_json, now],
-                        |r| Ok((r.get(0)?, r.get(1)?)),
-                    )
-                    .optional()
-                })?;
-                let (found, old_key) = found.ok_or_else(|| {
-                    Refusal::new(403, format!("simplereenroll renews a certificate this binding enrolled that is still valid, unrevoked and not renewed before, with exactly the same names; none has {}: enrol it with simpleenroll", names.join(", ")))
-                })?;
-                // The CSR's signature proves the device holds the key it carries: on a same-key
-                // binding, that's the proof it holds the old certificate's.
-                if live.renew_same_key && old_key.as_deref() != Some(key.as_str()) {
-                    let why = if old_key.is_some() { format!("the CSR's key isn't the one in {found}") } else { format!("{found} was issued before roll kept its key") };
-                    return Err(Refusal::new(403, format!("this EST binding renews onto the same key only, and {why}: reenroll with that key, or enrol a new key with simpleenroll")));
-                }
+                let found = match &presented {
+                    // The certificate presented: its key was proven in TLS to the proxy, not to
+                    // rolld, so the binding's same-key rule holds as on a direct reenroll; onto a
+                    // new key only where the binding allows one, and only with a proof that covers
+                    // the CSR (v2), or whatever ends TLS on the way could put its own key there.
+                    Some(old) => {
+                        if old.names != names_json {
+                            let had: Vec<String> = serde_json::from_str(&old.names).unwrap_or_default();
+                            return Err(Refusal::new(403, format!("a reenroll renews the certificate presented with exactly its names ({}); this CSR has {}", had.join(", "), names.join(", "))));
+                        }
+                        if old.key != key {
+                            if live.renew_same_key {
+                                return Err(Refusal::new(403, format!("this EST binding renews onto the same key only, and the CSR's key isn't the one in {}: reenroll with that key, or enrol a new key with simpleenroll", old.serial)));
+                            }
+                            body_proven()?;
+                        }
+                        old.serial.clone()
+                    }
+                    None => {
+                        let found: Option<(String, Option<String>)> = self.db.read(|c| {
+                            c.query_row(
+                                "SELECT e.serial, e.key_hash FROM est_certs e JOIN ca_certs k ON k.ca_id = e.ca_id AND k.serial = e.serial
+                                 WHERE e.ca_id = ? AND e.binding_id = ? AND e.names = ? AND e.not_after > ? AND e.renewed_at IS NULL AND k.revoked_at IS NULL ORDER BY e.not_after DESC LIMIT 1",
+                                params![ca, live.id, names_json, now],
+                                |r| Ok((r.get(0)?, r.get(1)?)),
+                            )
+                            .optional()
+                        })?;
+                        let (found, old_key) = found.ok_or_else(|| {
+                            Refusal::new(403, format!("simplereenroll renews a certificate this binding enrolled that is still valid, unrevoked and not renewed before, with exactly the same names; none has {}: enrol it with simpleenroll", names.join(", ")))
+                        })?;
+                        // The CSR's signature proves the device holds the key it carries: on a
+                        // same-key binding, that's the proof it holds the old certificate's.
+                        if live.renew_same_key && old_key.as_deref() != Some(key.as_str()) {
+                            let why = if old_key.is_some() { format!("the CSR's key isn't the one in {found}") } else { format!("{found} was issued before roll kept its key") };
+                            return Err(Refusal::new(403, format!("this EST binding renews onto the same key only, and {why}: reenroll with that key, or enrol a new key with simpleenroll")));
+                        }
+                        found
+                    }
+                };
                 // Counted before signing: racing reenrolls may pass it by a few, never by a loop.
                 let recent: Option<i64> = self.db.read(|c| c.query_row("SELECT MIN(renewed_at) FROM (SELECT renewed_at FROM est_certs WHERE binding_id = ? AND renewed_at > ? ORDER BY renewed_at DESC LIMIT ?) r HAVING COUNT(*) >= ?", params![live.id, now - HOUR_MS, RENEWS_PER_HOUR, RENEWS_PER_HOUR], |r| r.get(0)).optional())?.flatten();
                 if let Some(oldest) = recent {
@@ -682,6 +871,7 @@ impl Secrets {
                 Some(found)
             }
         };
+        let through = forwarded.as_ref().map(|f| f.audit(verified)).unwrap_or_default();
         let caller = est_caller(&live.id, &ip);
         let principal = caller.principal.clone();
         let label = if live.label.is_empty() { String::new() } else { format!(" {}", live.label) };
@@ -707,7 +897,7 @@ impl Secrets {
                 None => ("ca.est.enroll", "enrolled".to_string()),
                 Some(old) => ("ca.est.reenroll", format!("reenrolled (renewing {old}, revoked as superseded)")),
             };
-            let summary = format!("{} {what} {} over EST for {} (binding {}{label}, made by {})", live.ca_name, s.serial, s.names.join(", "), live.id, live.created_by);
+            let summary = format!("{} {what} {} over EST for {} (binding {}{label}, made by {}{through})", live.ca_name, s.serial, s.names.join(", "), live.id, live.created_by);
             audit::record(c, self.keys()?, &live.project, &caller, action, None, None, &[], &summary, at)
         })?;
         if renews.is_some() {
@@ -722,7 +912,7 @@ impl Secrets {
     pub(crate) fn sweep_est(&self) -> Result<()> {
         let now = self.db.now_ms()?;
         self.db.write(|c| Ok::<_, Error>(c.execute("DELETE FROM est_certs WHERE not_after < ?", [now])?))?;
-        Ok(())
+        self.sweep_est_proxies()
     }
 }
 
@@ -730,7 +920,7 @@ impl Secrets {
 pub(crate) fn forget_ca(c: &Conn<'_>, ca: &str) -> Result<()> {
     c.execute("DELETE FROM est_bindings WHERE ca_id = ?", [ca])?;
     c.execute("DELETE FROM est_certs WHERE ca_id = ?", [ca])?;
-    Ok(())
+    crate::est_proxy::forget_ca(c, ca)
 }
 
 // ── the routes ──
@@ -760,8 +950,7 @@ async fn enroll(s: Arc<Secrets>, ca: String, op: Op, req: Request) -> Response {
     respond(
         tokio::task::spawn_blocking(move || {
             let ip = s.client_ip(&parts);
-            let auth = parts.headers.get(header::AUTHORIZATION).and_then(|v| v.to_str().ok());
-            s.est_enroll(&ca, op, auth, &bytes, ip)
+            s.est_enroll(&ca, op, &parts, &bytes, ip)
         })
         .await,
     )

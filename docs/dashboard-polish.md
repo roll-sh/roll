@@ -3170,13 +3170,48 @@ The twenty-second review (of #2723-#2724, and a pass over repo browsing) found, 
   recently updated; back to in flight first, or the board's order); a sorted list keeps the
   server's order and pages by number.
 
+## A repo's merge methods (#3049)
+
+- A repo says how its pull requests may land (GitHub's "Allow squash merging", "Allow rebase
+  merging"): `land_methods` (`rebase`, `squash` or both) and `default_land_method`, on the repo and
+  through its `PATCH` (a default left out moves to the one left; none is a 400). A land, enqueue or
+  auto-land request for a way the repo doesn't allow is a 400 `method_not_allowed`; a pull request
+  lands by its own choice while the repo allows it, else by the default (`Code::land_method_of`,
+  in `land_tip`), and `Change.land_method` says which. The repo's settings have a Merge methods row
+  (a box each, and which is the default); a pull request's Squash toggle shows only where both are
+  allowed.
+
+## A repo's pictures: links looked for again, and a list to take one down (#3059)
+
+- The sweep looks for a linked picture's link again once a day: one whose comment was deleted or
+  edited away (a deleted review comment too, which keeps its text) stops counting against the repo
+  and is deleted a week later unless something links it again (`checked_ms`, `unlinked_ms`). A
+  repo's writers list its pictures (`GET …/attachments`: newest first, who uploaded each, linked
+  or not, from outside or not, and the bytes that count), and its settings have a Pictures section
+  to take one down.
+
+## Every watcher hears, and only readers (#3063)
+
+- A repo's watchers (`all`) heard only the first 100, in the write of the comment, landing or new
+  pull request or issue itself, and one who lost access kept a slot. Now that write queues the
+  news (`inbox_fanout`, with who it told already), and `Code::fan_out_watchers` tells every watcher
+  who reads the repo then, 200 a write with a cursor past each page (a crash goes on from the last
+  page), a couple of seconds after, on one node.
+
+## The thirty-ninth review's rest: bots' pull requests, assignments in one write (#3066)
+
+- A bot's pull request reaches the repo's watchers (`NewChange.announced_by`: the bot, as its
+  comments name it), as GitHub tells watchers of a bot's; a person's still records `opened_by`
+  (their own outcome rows), a bot's doesn't.
+- An assignment, its timeline event and the assignee's inbox row are one write
+  (`db::change_events_in`); a token that's no person's tells the assignee too (from roll).
+
 ## Next
 
 Ranked by what a person notices first. The top item is in progress.
 
 1. **What a GitHub or GitLab user misses first** (the thirty-sixth review, ranked):
-   - A merge method per repo (which methods a repo allows, and its default); a merge commit (the
-     lander fast-forwards merges only).
+   - A merge commit as a merge method (the lander replays commits; it makes no merge commit).
    - Milestones: a milestone by its title in search (`milestone:"v1"`), a milestone column in the
      lists, `milestone` webhook events; labels with colours from a repo catalogue (colours a person picks aren't among
      AGENTS.md's colour exceptions: the user's call first).
@@ -3189,20 +3224,15 @@ Ranked by what a person notices first. The top item is in progress.
      one closes it; a branch made empty here would open an empty one.
    - A PDF is a download (see #2831).
    - No fork for a reader of a public repo; clone is HTTPS only.
-3. **The fortieth review's rest** (#3023-#3039): a linked picture stays counted after its comment
-   goes, and writers have no list of a repo's pictures to take one down (mark links when the text
-   is written); a PR merged on its host as a merge commit could record it as `landed_as`; a
+3. **The fortieth review's rest** (#3023-#3039): a PR merged on its host as a merge commit could record it as `landed_as`; a
    recovered queue batch's member has no `landed_onto`; a revert doesn't check `landed_as` is still
    on the branch; milestone events aren't written in the milestone's write, issues get none, and a
    deleted milestone writes none; the milestone page lists 200 PRs and 500 issues without "more";
    `milestone:"v1"` by title; picture quotas count live rows (upload, delete, upload again).
    Against GitHub: a milestone when opening an issue or PR, milestones on list rows and a filter
    menu, sync with hosts, webhooks.
-4. **The thirty-ninth review's rest** (#3008-#3020): a repo's watchers past the first 100 hear
-   nothing, and one who lost access keeps a slot (fan out from a durable outbox, readers only); a
-   bot's or an agent's pull request reaches no watcher (`opened_by` is a person's); an assignment's
-   inbox row, timeline event and column are three writes, and an agent token's assignment writes
-   no row; an assignee who loses access stays named; a revert names nothing back on the original
+4. **The thirty-ninth review's rest** (#3008-#3020): an agent token's pull request (no bot, no
+   person) reaches no watcher; an assignee who loses access stays named; a revert names nothing back on the original
    ("reverted by #N"), and a second click opens a second revert; no list of what you watch, no
    custom levels (releases are their own watch), no watching on creating a repo.
 5. **The twenty-seventh review's rest** (#2774-#2781): a blame range's `before` is withheld on a

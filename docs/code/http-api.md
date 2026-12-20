@@ -189,6 +189,8 @@ Repo = {
   head: cs id | null, head_git: sha | null, generation, created_at, updated_at,
   land_policy: "post_merge" | "queue" /* "required_checks" is accepted as an old name for "queue" */,
   required_checks: string[] /* checks every change must have passed before it's queued: roll's own check when roll runs one, an outside report only for a check roll doesn't run */,
+  land_methods: ("rebase" | "squash")[] /* how its pull requests may land (GitHub's merge methods), at least one */,
+  default_land_method: "rebase" | "squash" /* the one they land by unless they chose another of land_methods */,
   clone_url /* https://roll.sh/owner/name.git */, web_url /* https://roll.sh/owner/name */,
   remote: null | Remote /* where else it's kept, for every connected repo (GitHub's App too): read this */,
   github: null | {installation_id, owner, repo, url,  /* the GitHub App's link, as before `remote`; kept until clients read `remote` */
@@ -226,8 +228,9 @@ GET    /v1/code/repos?owner=&topic= → Repo[]    `topic`: only the repos filed 
 POST   /v1/code/repos {owner, name, description?, visibility?, default_branch?, source} → Repo   409 name taken, or the old name of a renamed repo a project's required previews rules hold (the error names it); a GitHub source needs the admin token, or the owner's own GitHub authorization (see GitHub); a host or git source needs someone who manages the owner (see Hosts). A bot's turn (bots.md §4.5) makes only an empty repo: `owner` left out is the turn's own space (its subject's repo's owner, its chat's repo's or chosen place, its person's own space for a personal bot); naming the other space, an org bot's chat with no place yet, or a turn holding outside text (its row or its token's live flow-guard mark), answers 202 `{approval: BotRequest}` (`place: {what, ask, visibility}`, options `space:<owner>` and `decline`), made as the person on their answer, which the card keeps (`answer.place`: `{made}` or `{error, code}`); 403 `not_your_space` (an org other than the bot's own, or than one its person is in for a personal bot), `personal_bots_off`, `personal_work_off`, `beyond_your_rights`. Private unless `visibility` is `"public"`; a `visibility` that isn't `"public"` or `"private"` is a 400 here and for anyone's call. The bot keeps write access to what it made only where `PUT …/access` would allow it (an org's bot: its own org's repos).
 GET    /v1/code/repos/{owner}/{repo} → Repo     an old name answers 301 with Location and {redirect: "owner/new"} (404 to callers who can't read the repo)
 PATCH  /v1/code/repos/{owner}/{repo} {name?, description?, visibility?, land_policy?, required_checks?, default_branch?,
-                                      topics?: string[]} → Repo
-       409 when `name` is taken, as for POST. `topics` replaces the repo's topics (`[]` clears them): 20 at most, each
+                                      topics?: string[], land_methods?, default_land_method?} → Repo
+       409 when `name` is taken, as for POST. `land_methods`: `rebase`, `squash` or both (400 for none or another
+       word); a default it leaves out becomes the one left, and `default_land_method` must be one of them (400). `topics` replaces the repo's topics (`[]` clears them): 20 at most, each
        1 to 35 of `a-z`, `0-9` and `-`, not starting with `-`; they're lowercased and kept once each. Anything else
        is a 400 that changes nothing of the patch
 DELETE /v1/code/repos/{owner}/{repo} → 204
@@ -630,12 +633,14 @@ PATCH /v1/code/changes/{id} {title?, body?, draft?, labels?: string[] /* at most
 POST /v1/code/changes/{id}/approve-run → Change                       writers; recorded in the audit log (`approve_run`, detail {change, head, via}); 409 when the change moved to another head meanwhile. From a host: GitHub's `roll/approve` check run's Approve and run, and `@roll preview approve` (docs/previews.md, "Forks")
 POST /v1/code/changes/{id}/revise {changeset | (base + message + files)} → Change
 POST /v1/code/changes/{id}/land {bypass?, lane?, method?: "rebase" | "squash"} → same bodies as /land (409 if landed or closed; 422 with the `base_branch` blocker for a change into another branch than the default one, `bypass` or not: its host merges it)
-      `method` (kept as `Change.land_method` for its later landings, the queue's and auto-land's too; 400 for another word): `squash`
+      `method` (kept as the change's choice for its later landings, the queue's and auto-land's too; 400 for another word,
+      400 `method_not_allowed` for one its repo's `land_methods` leaves out; `Change.land_method` is how it lands: its
+      choice while the repo allows it, else the repo's `default_land_method`): `squash`
       lands it as one commit on its base (GitHub's "Squash and merge"): its head's files at every path its commits touched,
       `<title> (#<number>)` then its description the message, its last commit's author the author; made once a head, so the
       queue lands the commit it tested (made again when its head, base, title or description changes); the other commits'
       authors are `Co-authored-by` trailers; a branch that merged main squashes to its own changes. `rebase`: its commits
-      as they are (the default). 409 `squash_too_long` past 250 commits over its base, `nothing_to_squash` when they change
+      as they are. 409 `squash_too_long` past 250 commits over its base, `nothing_to_squash` when they change
       nothing (the queue ejects it saying so; auto-land goes off saying so)
 POST /v1/code/changes/{id}/enqueue {lane?: "urgent" | "normal", method?: "rebase" | "squash" /* as /land's */} → 202 {status: "queued", position, queue_id, change}    (422 with its blockers, `base_branch` among them for a change into another branch)
      409 if landed or closed; 422 {error, blockers}; enqueueing a queued change returns its entry as it is
@@ -1064,6 +1069,10 @@ POST  /v1/code/repos/{owner}/{repo}/attachments?name= <the picture's bytes> → 
       repo: 20 pictures or 20 MiB a day there), `repo_attachments_full` past 2 GiB a repo of pictures something links,
       or past 256 MiB of pictures from people who don't write it, together. A picture nothing in the repo links (a
       comment, a review, a description, release notes, a milestone) a week after it went up is deleted. `url` is absolute (this API's public address)
+GET   /v1/code/repos/{owner}/{repo}/attachments?before= → {items: {id, name, content_type, size, by /* who uploaded it */,
+      linked, outside, created_at, url}[], linked_bytes, outside_bytes}    the repo's pictures, newest first (100 a page;
+      before: the last one's id), for its writers (403 otherwise) to find one to take down. A linked picture's link is
+      looked for again daily: one nothing links any more stops counting and is deleted a week later
 GET   /v1/code/repos/{owner}/{repo}/attachments/{id} → the picture    for whoever reads the repo (404 otherwise): its own
       type, `X-Content-Type-Options: nosniff`, `Content-Security-Policy: default-src 'none'; sandbox`, cached privately
       for a year (never rewritten; ETag is its SHA-256, 304 for `If-None-Match`). A renamed or moved repo's answer 301
@@ -1081,8 +1090,9 @@ GET|POST /v1/code/email/unsubscribe?t= → a small page    every mail's one-clic
       signed for its person: the GET says what it does and offers the button (it never acts), the POST turns their
       email off; no session needed. 400 for a link roll didn't sign
 GET|PUT|DELETE /v1/code/repos/{owner}/{repo}/watch → {level: "participating" | "all" | "ignore"}    a person watching a repo
-      (GitHub's Watch). `all`: every pull request and issue a person opens there, every comment, and every landing or
-      close writes their row (`subscribed`; imports, which no person opened, tell nobody); `ignore`: only what's asked
+      (GitHub's Watch). `all`: every pull request and issue a person (or a bot) opens there, every comment, and every landing or
+      close writes their row (`subscribed`; imports, which no person opened, tell nobody), every watcher who reads the
+      repo then, a couple of seconds after (queued in the write that caused it, then told a page at a time); `ignore`: only what's asked
       of them by name (a mention, an assignment, a review request) and what they subscribed to themselves; `participating` (no row, the default): what they take part in. PUT {level} (400 for another word), DELETE
       (back to participating): the person's own (403 `not_a_person` for any other token); anyone else reads
       `participating`. Readers of the repo (404 otherwise)
@@ -1771,7 +1781,10 @@ BotRequest  = {id /* brq_… */, session, turn: string | null, kind: "question" 
                thread_request: string | null /* the provider's own request on the bot's thread (req_…) this one is: answering it answers the thread */,
                sandbox: "create" | "start" | "stop" | "update" | "delete" | null /* sandbox approval below */,
                platform: {approval /* apr_… */, tool, product, action, resource, outside: boolean /* the turn holds outside
-                         text: the flow guard asked, or it read an outsider's words */} | null /* a call on roll's platform that asked its
+                         text: the flow guard asked, or it read an outsider's words */,
+                         creates: boolean /* the call makes something */, name: string | null /* what it makes: the body's
+                         name, at most 64 characters; never a field that holds a value */, project: string | null /* the
+                         project it goes in, by name */, environment: string | null} | null /* a call on roll's platform that asked its
                          person (bots.md §5.14): approve or decline decides the approval in roll-access as them */,
                manage: {action: "delete" | "access" | "can_lead", bot: string | null /* the bot it would change: its handle (the one it
                         was asked with, once that bot is gone) */, by: string | null /* the bot that asks */,

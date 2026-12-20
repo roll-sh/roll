@@ -939,7 +939,35 @@ fn label(s: &str, max: usize) -> String {
 /// deploy): one switched to `roll` needs one while what runs still has the open network. `3:`
 /// marks this form; `2:` is the one before egress counted ([`fingerprint_v2`]), and a hash with
 /// neither is older still ([`Apps::needs_deploy`]).
+/// [`Apps::own_deploy_state`]: the repo and branch a service's own deploy takes its head from,
+/// what's live, and the settings' hash it must go live with.
+#[derive(Clone, Debug)]
+pub struct OwnDeploy {
+    pub repo: String,
+    pub branch: Option<String>,
+    pub active: String,
+    pub vars_hash: String,
+}
+
+/// The `4:` form, every deployment's since a service's own deploy (docs/mcp.md): its variables,
+/// build and run settings, a closed egress, and where it's built from (`source`: its repo and root,
+/// an image, a Git URL), so a source moved to another repo is a change to deploy.
 fn fingerprint(vars: &[(String, String)], svc: &ServiceRow, egress: &crate::model::Egress) -> String {
+    let mut run = set_only(&svc.run, &Run::default());
+    if egress.closed()
+        && let Value::Object(o) = &mut run
+    {
+        o.insert("egress".into(), serde_json::to_value(egress).expect("JSON"));
+    }
+    if let Value::Object(o) = &mut run {
+        o.insert("source".into(), serde_json::to_value(&svc.source).expect("JSON"));
+    }
+    format!("4:{}", fingerprint_of(vars, &set_only(&svc.build, &Build::default()), &run))
+}
+
+/// The `3:` form: what deployments made before the source counted were hashed with, so they don't
+/// all read as needing a deploy (a source changed since is the next deploy's to carry).
+fn fingerprint_v3(vars: &[(String, String)], svc: &ServiceRow, egress: &crate::model::Egress) -> String {
     let mut run = set_only(&svc.run, &Run::default());
     if egress.closed()
         && let Value::Object(o) = &mut run
@@ -1369,11 +1397,15 @@ impl Apps {
         Ok(())
     }
 
-    /// Whether a URL's host is this roll's own (its API's or its dashboard's public address).
+    /// Whether a URL's host is this roll's own: its API's, its dashboard's or roll code's Git
+    /// address (`Sources::git_base`). Hosts are compared as names (lowercase, IDNA-mapped by
+    /// `url`, a trailing dot dropped: `roll.sh.` is `roll.sh`), without their ports: any port of
+    /// roll's own host is roll's.
     fn is_own_host(&self, url: &str) -> bool {
-        let host = |u: &str| url::Url::parse(u).ok().and_then(|u| u.host_str().map(str::to_ascii_lowercase));
+        let host = |u: &str| url::Url::parse(u).ok().and_then(|u| u.host_str().map(|h| h.trim_end_matches('.').to_ascii_lowercase()));
         let Some(h) = host(url) else { return false };
-        [&self.cfg.api_url, &self.cfg.web_url].into_iter().flatten().any(|own| host(own).as_deref() == Some(h.as_str()))
+        let git = self.deps.sources.as_ref().and_then(|s| s.git_base());
+        [self.cfg.api_url.as_deref(), self.cfg.web_url.as_deref(), git.as_deref()].into_iter().flatten().any(|own| host(own).as_deref() == Some(h.as_str()))
     }
 
     /// `who`: whoever asks, and whether they may deploy production in the project (`deploys`),
@@ -2798,7 +2830,8 @@ impl Apps {
         let a = active.to_string();
         let dep = self.db(move |s| s.deployment(&a)).await?;
         let v = match self.listed_vars(svc, r, &dep.id).await {
-            Ok(v) if dep.vars_hash.starts_with("3:") => fingerprint(&v.vars_for_hash(), svc, &r.egress) != dep.vars_hash,
+            Ok(v) if dep.vars_hash.starts_with("4:") => fingerprint(&v.vars_for_hash(), svc, &r.egress) != dep.vars_hash,
+            Ok(v) if dep.vars_hash.starts_with("3:") => fingerprint_v3(&v.vars_for_hash(), svc, &r.egress) != dep.vars_hash,
             Ok(v) if dep.vars_hash.starts_with("2:") => fingerprint_v2(&v.vars_for_hash(), svc) != dep.vars_hash,
             // From before settings counted by what they set: any setting added since moves its
             // hash, so what `/pending` names decides (variables, run settings, secrets).
@@ -2813,6 +2846,65 @@ impl Apps {
             self.needs.lock().insert(key, (std::time::Instant::now(), seen, active.to_string(), digest, v));
         }
         Ok(v)
+    }
+
+    /// What a deploy of `env`'s own branch would put live, when only what people put there would
+    /// (docs/mcp.md, "A service's own deploy"): the service deploys a roll code repo; the
+    /// environment isn't a preview's, production, one that asks for approvals or one that follows
+    /// tags; something is live in it; and its settings and variables (its own run overrides
+    /// included) are what that live deployment went live with. The branch and whether its head is
+    /// a landing are roll code's to say (rolld's `apps-own-deploy`). `Err`: why not.
+    pub async fn own_deploy_state(self: &Arc<Self>, service: &str, env: &str) -> std::result::Result<OwnDeploy, String> {
+        let (sid, e) = (service.to_string(), env.to_string());
+        let (svc, deleted) = self.db(move |s| s.service_any(&sid)).await.map_err(|e| e.to_string())?;
+        if deleted.is_some() {
+            return Err("the service was deleted".into());
+        }
+        let Source::Repo { repo, .. } = &svc.source else { return Err("it doesn't deploy a roll code repo".into()) };
+        let sid = svc.id.clone();
+        let row = self.db(move |s| s.environment(&sid, &e)).await.map_err(|e| e.to_string())?;
+        if row.ephemeral || row.name == crate::model::PRODUCTION {
+            return Err(format!("{} is never deployed on its own", row.name));
+        }
+        if row.approvals > 0 {
+            return Err(format!("{} asks for approvals", row.name));
+        }
+        if row.follow_tag {
+            return Err(format!("{} follows tags", row.name));
+        }
+        // A freeze holds every deploy but an admin's override, which is never a service's own.
+        if row.freeze.as_ref().is_some_and(|f| f.on(code_sql::now_ms())) {
+            return Err(format!("a deploy freeze is on in {}", row.name));
+        }
+        let active = row.active.clone().ok_or_else(|| format!("nothing is live in {} yet", row.name))?;
+        let a = active.clone();
+        let dep = self.db(move |s| s.deployment(&a)).await.map_err(|e| e.to_string())?;
+        // A `roll://` reference nobody is bound to (one kept from before roll apps bound them),
+        // or one that doesn't resolve: its value isn't what the hash covers, so it could change
+        // behind it.
+        let (sid, e) = (svc.id.clone(), row.name.clone());
+        let unbound = self.db(move |s| s.unbound_references(&sid, &e)).await.map_err(|e| e.to_string())?;
+        if let Some((name, _)) = unbound.first() {
+            return Err(format!("{}'s {name} is a roll:// reference nobody is bound to", row.name));
+        }
+        let svc_env = svc.for_env(&row).map_err(|e| e.to_string())?;
+        let vars = self.listed_vars(&svc_env, &row, &dep.id).await.map_err(|e| e.to_string())?;
+        if let Some(r) = vars.refused.first() {
+            return Err(format!("{}'s {r}", row.name));
+        }
+        // The `4:` form only: an older deployment's hash doesn't say where it was built from.
+        let now = fingerprint(&vars.vars_for_hash(), &svc_env, &row.egress);
+        if !dep.vars_hash.starts_with("4:") || now != dep.vars_hash {
+            return Err(format!("{}'s settings, variables or source changed since what's live went live (or it went live before roll kept its source in the hash: a person's deploy first)", row.name));
+        }
+        // What the project's secrets hold now (a reference's value) is what went live with it.
+        let a = dep.id.clone();
+        if let Some(then) = self.db(move |s| s.secrets_digest(&a)).await.map_err(|e| e.to_string())?
+            && self.secrets_digest_of(&svc_env, &row.name).await.as_ref() != Some(&then)
+        {
+            return Err(format!("{}'s secrets changed since what's live went live", row.name));
+        }
+        Ok(OwnDeploy { repo: repo.clone(), branch: row.branch.clone(), active, vars_hash: now })
     }
 
     /// `service` changed: whoever follows it reads it again.
@@ -2929,7 +3021,17 @@ impl Apps {
             }
         };
         let (sid, e) = (r.service.clone(), r.name.clone());
-        let data = match self.db(move |s| Ok((s.env_data(&sid, &e)?, s.env_branches(&sid, &e)?))).await? {
+        let (own, branches, linked) = self.db(move |s| Ok((s.env_data(&sid, &e)?, s.env_branches(&sid, &e)?, s.links(&sid)?.into_iter().map(|(k, _, _)| k).collect::<Vec<_>>()))).await?;
+        // A lasting environment's data: its own, or production's ([`Store::env_protected`]'s
+        // reading of it; a preview's is roll previews' and production's is the databases).
+        let lasting = r.name != PRODUCTION && !r.ephemeral;
+        let data_kinds: BTreeSet<LinkKind> = linked.into_iter().filter(|k| *k != LinkKind::Service).collect();
+        let shares_production_data = (lasting && !own && !data_kinds.is_empty()).then_some(true);
+        let cannot_branch: Vec<String> = match shares_production_data.is_some() && !data_kinds.iter().any(|k| k.branches()) {
+            true => data_kinds.iter().map(|k| k.as_str().to_string()).collect(),
+            false => Vec::new(),
+        };
+        let data = match (own, branches) {
             // Each branch's id and name (never what it hands out): where the Data tab opens it.
             (true, branches) => Some(serde_json::json!({ "mode": "branch", "branches": branches.iter().map(|(k, rr, m)| {
                 let kept: Value = serde_json::from_str(&m.kept).unwrap_or_default();
@@ -3047,6 +3149,8 @@ impl Apps {
             egress_refused: if r.egress.closed() { self.deps.runtime.egress_refused(&closed_network_name(&svc.project, &r.name), &r.egress.hosts) } else { Vec::new() },
             intercepted: r.egress.closed().then(|| self.deps.runtime.intercepted(&closed_network_name(&svc.project, &r.name))).flatten(),
             data,
+            shares_production_data,
+            cannot_branch,
             scheduled: (!scheduled).then_some(false),
             closed_by: r.egress_by.as_ref().filter(|_| r.egress.closed()).map(|m| if m.is_empty() { Value::Null } else { Value::String(m.clone()) }),
             egress: r.egress.clone(),
@@ -3482,11 +3586,13 @@ impl Apps {
         let by = closed_by.or(by);
         // Data of its own (`"branch"`): a branch of each database it links, never production's;
         // production's data is the databases themselves, and a preview's is roll previews'.
+        // `"none"` (or null): production's, which `PUT` asks production's check for.
         let data = match o.get("data") {
             None => None,
             Some(Value::Null) => Some(false),
+            Some(Value::String(d)) if d == "none" => Some(false),
             Some(Value::String(d)) if d == "branch" => Some(true),
-            Some(_) => return Err(Error::BadRequest("data is \"branch\" (a branch of each database it links) or null".into())),
+            Some(_) => return Err(Error::BadRequest("data is \"branch\" (a branch of each database it links) or \"none\" (production's own, shared)".into())),
         };
         if o.get("ephemeral") == Some(&Value::Bool(true)) && env == PRODUCTION {
             let sid = service.to_string();
@@ -4189,6 +4295,8 @@ impl Apps {
                 false => self.drop_branches(service, env, None).await,
             }
             self.settings_changed();
+        } else if !existed {
+            self.own_data_by_default(service, env).await?;
         }
         // A preview's databases: each template it links gets an environment of its name.
         let (sid, e) = (service.to_string(), env.to_string());
@@ -4200,6 +4308,33 @@ impl Apps {
         let mut view = self.environment(service, env).await?;
         view.heartbeat_urls.extend(new_urls);
         Ok(view)
+    }
+
+    /// A new environment's data, when its `PUT` didn't say (Railway's, Render's and Supabase's
+    /// default): its own, unless it's production (the databases themselves), a preview (roll
+    /// previews' to branch: ephemeral, or a `pv-` one) or its service links only data that can't
+    /// be branched (a tasks tenant: it keeps sharing, its answer's `cannot_branch` says so). A
+    /// link made later gets its branch at the next deploy. A branch that can't be made now never
+    /// fails the create: that database is left out until a deploy makes one, said in its log,
+    /// never production's.
+    async fn own_data_by_default(self: &Arc<Self>, service: &str, env: &str) -> Result<()> {
+        if env == PRODUCTION || env.starts_with("pv-") {
+            return Ok(());
+        }
+        let (sid, e) = (service.to_string(), env.to_string());
+        let (svc, row, links) = self.db(move |s| Ok((s.service(&sid)?, s.environment(&sid, &e)?, s.links(&sid)?))).await?;
+        let data: Vec<LinkKind> = links.into_iter().map(|(k, _, _)| k).filter(|k| *k != LinkKind::Service).collect();
+        if row.ephemeral || (!data.is_empty() && !data.iter().any(|k| k.branches())) {
+            return Ok(());
+        }
+        let (sid, e) = (service.to_string(), env.to_string());
+        self.db(move |s| s.set_env_data(&sid, &e, true)).await?;
+        if let Err(err) = self.ensure_branches(&svc, env).await {
+            tracing::warn!(service, env, error = %format!("{err:#}"), "apps: a new environment's own data isn't all made yet");
+            self.logs.sink(format!("env:{service}/{env}"), crate::logs::Stream::System).line(format!("its own data: {err:#}; that database is left out (never production's) until a deploy makes its branch"));
+        }
+        self.settings_changed();
+        Ok(())
     }
 
     /// Before a deploy: each resource the environment reads as it is (not a preview's, not a
@@ -4241,7 +4376,7 @@ impl Apps {
             // A name nobody can guess: names may be global (Redis'), and one someone made first
             // would be refused, never adopted.
             let name = format!("roll-apps-{}", crate::model::random(12));
-            let made = self.deps.resources.branch(kind, &r, &name).await?.ok_or_else(|| anyhow::anyhow!("{} {r} can't be branched on this node", kind.as_str()))?;
+            let made = self.deps.resources.branch(&svc.project, kind, &r, &name).await?.ok_or_else(|| anyhow::anyhow!("{} {r} can't be branched on this node", kind.as_str()))?;
             let (sid, e, rr) = (svc.id.clone(), env.to_string(), r.clone());
             self.db(move |s| s.put_env_branch(&sid, &e, kind, &rr, &made)).await?;
         }

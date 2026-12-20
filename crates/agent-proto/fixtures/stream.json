@@ -606,7 +606,11 @@
           ]
         },
         "seal_key": "hSDwCYkwp1R0i33ctD73Wg2_Og0mOBr066SpjqqbTmo",
-        "pool": "v8.1.4"
+        "pool": "v8.1.4",
+        "features": [
+          "bot.more_mcp",
+          "bot.runtime_mode"
+        ]
       },
       "sandbox": {
         "size": "2cpu-4gb",
@@ -905,6 +909,15 @@
         "id": "bss_1",
         "kind": "chat"
       }
+    }
+  },
+  {
+    "type": "bot_routine",
+    "routine": {
+      "bot": "bot_1",
+      "id": "bsc_1",
+      "note": "Skipped: web's staging is healthy.",
+      "updated_at": 1700000000
     }
   },
   {

@@ -297,8 +297,10 @@ fn enumerate(
             let ok = match readable.get(&t.idx.name) {
                 Some(ok) => *ok,
                 None => {
-                    let sees_field = sec.fields(READ, &t.idx.name).is_none_or(|f| f.searchable(field));
-                    let ok = sees_field && sec.reads_every_document(cluster, READ, &t.idx)?;
+                    // A role query keeps the shard out of the request, and out of `_shards`. A
+                    // field hidden from the reader doesn't: its shard is asked and counted, and
+                    // has no term of it (the reader's table below; 9.5.5, both observed).
+                    let ok = sec.reads_every_document(cluster, READ, &t.idx)?;
                     readable.insert(t.idx.name.clone(), ok);
                     ok
                 }

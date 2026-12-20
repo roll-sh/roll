@@ -5587,8 +5587,9 @@ a client that builds that path itself (libest's `estclient` takes only a host, a
   `GET …/cas/{id}/est` lists the newest 2,000 and the count of all (`total`). Give each device its
   own code with only its names and an end: the password is the whole proof.
 - **HTTP Basic** (RFC 7030 §3.2.3): the binding's id and password. roll.sh sits behind a CDN that
-  ends TLS, so a TLS client certificate never reaches rolld, and nothing here relies on one (nor on
-  §3.5's `tls-unique` binding). A wrong password counts against the binding, durably and on every
+  ends TLS, so a TLS client certificate never reaches rolld directly (nor does §3.5's `tls-unique`
+  binding); one reaches it only from a TLS proxy of yours that the CA trusts ("Behind your own TLS
+  proxy" below). A wrong password counts against the binding, durably and on every
   node: after 10 within 15 minutes, further wrong ones are answered 429 with `Retry-After` until
   those 15 minutes end. The right password still works then: it's 32 random bytes, so there's
   nothing to guess, and refusing it would let anyone who knows a binding's id lock its devices
@@ -5602,6 +5603,37 @@ a client that builds that path itself (libest's `estclient` takes only a host, a
   "est"`, `issued_by: "est:<binding>"`: the CA's list, revocation, its CRL and OCSP have it) and the
   audit row (`ca.est.enroll`, naming the binding and its maker); a binding revoked or spent
   meanwhile issues nothing.
+- **A device certificate to enrol** (RFC 7030 §3.3.2, 802.1AR's IDevID), per binding: made with
+  `client_cert: "required"` (or `"optional"`) and `client_issuer`, the PEM of the CA certificates
+  the device's certificate is from (a manufacturer's IDevID CA and its root: 1–10, each a CA that
+  signs certificates, valid when the binding is made; 64 KiB at most; `roll secrets cas est add
+  NAME --client-cert required --client-issuer FILE`). Off by default. Such a binding enrols only
+  with the binding's password and a device certificate a TLS proxy the CA trusts passed on, whose
+  chain reaches `client_issuer` (`optional`: a device that presents none enrols with the password
+  alone; one that presents one is checked). The chain is checked at enrolment with rustls-webpki,
+  as a TLS server would: signatures (no SHA-1), every certificate valid now, basic constraints and
+  path lengths, name constraints, the clientAuth extended usage where one is listed, and beyond
+  webpki every issuer a CA with `keyCertSign` and the device's key usage taking `digitalSignature`.
+  Envoy's `Chain=` may carry up to 4 certificates above the device's. Through an HMAC proxy the
+  enrolment rests on the certificate, so it takes a `v=2` proof, which covers the CSR (403
+  otherwise; "Behind your own TLS proxy"). The audit row names the proxy and the certificate's
+  serial and issuer. The binding's list shows the issuers' subjects (`client_issuers`).
+  `client_issuer` never holds this CA's own certificates (its current one, a rekeyed root's older
+  ones and their cross-signed ones, and any certificate above them, 400): every certificate the CA
+  issued chains to them. What a device certificate proves, and what it doesn't:
+  - It proves a device of that issuer, whatever its model: any device the manufacturer's CA ever
+    certified enrols, so name the narrowest issuer you can (a product line's IDevID CA, not the
+    manufacturer's root alone).
+  - It isn't bound to the CSR's names: the binding's `names` and the CA's policy decide those.
+  - The same device can enrol again, within the binding's `max_uses`.
+  - Its revocation isn't checked (no CRL or OCSP of the manufacturer's is fetched).
+  - Every certificate in `client_issuer` must be valid at each enrolment, not only when the
+    binding is made: one that expires stops the binding's enrolments.
+  An `optional` binding checks a certificate whenever one is presented: a device that presents one
+  this CA issued it (to renew it, which a reenroll does) is refused on `simpleenroll`, since it
+  isn't from `client_issuer`. Keep the proxy's `ssl_client_certificate` to what a device should
+  present there: list the IDevID CA in it for enrolment, and the CA's own `cacerts` only where
+  devices reenroll through it.
 - **Reenrolling** (`simplereenroll`) takes the binding too (its cap aside: a renewal takes no use)
   and renews a certificate that binding enrolled, still valid, unrevoked and not renewed before,
   with exactly the CSR's names (DNS names and IP addresses, sorted; roll writes the subject from
@@ -5609,7 +5641,18 @@ a client that builds that path itself (libest's `estclient` takes only a host, a
   binding's names again.
 - **Proof of the old key.** RFC 7030 proves it with TLS client authentication by the old
   certificate (§3.3.2), as EJBCA and step-ca require; roll.sh's CDN ends TLS, so that never reaches
-  rolld. No standard EST client proves the old key any other way: `fullcmc` (§4.3), a CMC request
+  rolld on its own. Through a TLS proxy the CA trusts it does ("Behind your own TLS proxy"): the
+  certificate the device presented is the one renewed, and it must be signed by this CA (its
+  current key, or a rekeyed root's older one while that lasts), valid now, enrolled over EST,
+  unrevoked, not renewed before and carrying the key roll issued it for, with exactly the CSR's
+  names. No password is needed (HTTP Basic, if sent, must be that certificate's binding's). The
+  handshake proved the old key to your proxy, not to roll, and whatever ends TLS between the proxy
+  and rolld (a CDN, a load balancer, an egress inspector) sees the request in the clear: so the
+  binding's `renew_same_key` holds here as on a direct reenroll. On a same-key binding (the
+  default) the CSR carries the presented certificate's own key (403 "renews onto the same key
+  only" otherwise). Onto a new key only where the binding allows one, and only with a `v=2` proof
+  ("Behind your own TLS proxy"), which covers the CSR: a `v1` proof covers no body, so anything on
+  the path could put its own key in it. Without a proxy: No standard EST client proves the old key any other way: `fullcmc` (§4.3), a CMC request
   the old key signs, isn't in libest, step-ca's clients or most devices, and roll invents no header.
   So a binding renews onto the **same key only** (`renew_same_key: true`, the default for a new
   binding): the reenroll's CSR must carry the public key of the certificate it renews (roll keeps a
@@ -5641,6 +5684,143 @@ a client that builds that path itself (libest's `estclient` takes only a host, a
   EST) valid at once; revoked ones don't count, so renewals that revoke can't stop every team's
   signing on the CA. Nor do those devices got through the CA's inventory: they count against it,
   two a device (ACME's "The inventory").
+- **Behind your own TLS proxy.** A proxy of yours (nginx, Envoy, HAProxy, F5) ends the devices'
+  mutual TLS and passes the verified certificate on, as EJBCA's and step-ca's deployments behind a
+  load balancer do. A CA trusts a proxy an admin registers on it (`POST …/cas/{id}/est/proxies
+  {label?, proof?, header?, addresses?}`, audited as `ca.est.proxy.add`; `roll secrets cas est proxy
+  add NAME [--label L] [--header pem|xfcc] [--from ADDRESS…]`; 20 a CA; `DELETE
+  …/est/proxies/{proxy}`, `roll secrets cas est proxy rm NAME ID`; listed in `GET …/cas/{id}/est`),
+  and only while its maker is an admin of the project. The certificate comes in `Roll-EST-Client-Cert`
+  (`header: "pem"`, the default: URL-encoded PEM, nginx's `$ssl_client_escaped_cert`) or Envoy's
+  `X-Forwarded-Client-Cert` (`header: "xfcc"`: one element, its `Cert=` and `Chain=`), 32 KiB at
+  most. The proxy is recognised by:
+  - **An HMAC** (`proof: "hmac"`, the default): a secret (32 random bytes, base64url; shown once,
+    kept sealed with the project's data key, never in a log, an error or an audit row) keys an
+    HMAC-SHA256 (its key is the secret's text, as shown) the proxy sends in `Roll-EST-Proxy: v=2,
+    id=<proxy>, t=<unix seconds>, n=<nonce>, sig=<hex>`, over these lines joined by `\n`:
+    `roll-est-proxy-v2`, the method, the CA and the operation (`<ca>/simpleenroll`: the path's last
+    two segments, the same at every base and behind any prefix), `t`, `n` (8–128 of `A-Z a-z 0-9 -
+    _ .`; nginx's `$request_id`), the certificate header's value exactly as sent (empty when the
+    device presented none), and the lowercase hex SHA-256 of the request's body exactly as sent on
+    (64 KiB at most, EST's cap). `t` must be within 5 minutes of roll's clock, and a proof is taken
+    once (its nonce is kept 10 minutes). That stops a replay (a CDN's or a log's copy of a request
+    proves nothing more), not a change in flight: what ends TLS between your proxy and rolld (a CDN,
+    a load balancer, an egress inspector) can change what it passes on, and only the body's hash
+    stops it changing the CSR. A header can't be moved onto another certificate either way.
+    - **`v1`** (no `v=`, first line `roll-est-proxy-v1`, no body line) is the same proof without
+      the body. It's still taken where a changed CSR gains nothing: an enrolment that doesn't rest
+      on a device certificate (the password is its proof), and a reenroll onto the same key, so an
+      nginx set up before `v2` keeps working there. It's refused (403, naming `v=2`) for an
+      enrolment on a `client_cert` binding that checks a device certificate, and for a reenroll
+      onto a new key (a binding with `renew_same_key: false`).
+  - **Its address** (`proof: "address"`, `addresses`: 1–8 IP addresses or networks no wider than an
+    IPv4 /24 or an IPv6 /64; never loopback, unspecified or link-local, which anything on rolld's
+    own host or link connects from; an IPv4-mapped IPv6 address is its IPv4 one, on both sides):
+    the TCP connection's own source address, never X-Forwarded-For. It covers the body as it is:
+    the connection is rolld's own, with nothing between. Only where nothing is in front of rolld:
+    behind roll's edge (`ROLL_EDGE=1`, as on roll.sh, decided as roll's access gate decides it) or
+    where rolld trusts X-Forwarded-For (`--code-trust-forwarded-for`: a CDN or load balancer), an
+    address proves nothing, so such a proxy is refused when it's registered and never matched.
+
+  **Spoofing.** A request that carries `Roll-EST-Client-Cert` or `X-Forwarded-Client-Cert` without a
+  valid proof from a proxy this CA trusts is refused (403), never read and never ignored; so is one
+  carrying the header its proxy doesn't send. With no proxy registered, every such request is
+  refused: a device, or anyone on the internet, that writes a certificate into a header gets a 403
+  and nothing is taken from it. The proxy must replace the header with what it verified (nginx's
+  `proxy_set_header`, Envoy's `SANITIZE_SET`), and verify the client itself (nginx's
+  `ssl_verify_client on` or `optional`, never `optional_no_ca`). Rate limits and the audit log are
+  as for direct requests; the audit row names the proxy, and a certificate roll checked (a
+  reenroll's, a `client_cert` binding's) by serial and issuer.
+
+  nginx with its JavaScript module (njs; `nginx-module-njs`), the proxy's id and secret in its
+  environment. The `v2` proof hashes `r.requestText`, which njs sets only when nginx has read the
+  whole body into memory before the header is made: `proxy_request_buffering on` (the default)
+  and `client_body_buffer_size` at least EST's 64 KiB cap, with `client_max_body_size` at that cap
+  so a larger body is refused before it's read. Checked with nginx 1.27.5 and its njs (the official
+  `nginx:1.27-alpine` image), whose signature over a 4 KiB body verified, in memory and with a
+  smaller `client_body_buffer_size` alike. Check it on your versions: an older njs may leave
+  `requestText` unset for a body nginx wrote to a temporary file. The proof then hashes an empty
+  body, and roll refuses it (403, "doesn't verify") rather than taking it.
+
+  ```js
+  // /etc/nginx/roll_est.js
+  import crypto from 'crypto';
+  function proof(r) {
+    const t = Math.floor(Date.now() / 1000), n = r.variables.request_id;
+    const body = crypto.createHash('sha256').update(r.requestText || '').digest('hex');
+    const msg = ['roll-est-proxy-v2', r.method, r.uri.split('/').slice(-2).join('/'), t, n,
+                 r.variables.ssl_client_escaped_cert || '', body].join('\n');
+    const sig = crypto.createHmac('sha256', process.env.ROLL_EST_PROXY_SECRET).update(msg).digest('hex');
+    return `v=2, id=${process.env.ROLL_EST_PROXY_ID}, t=${t}, n=${n}, sig=${sig}`;
+  }
+  export default { proof };
+  ```
+
+  ```nginx
+  load_module modules/ngx_http_js_module.so;
+  env ROLL_EST_PROXY_ID;
+  env ROLL_EST_PROXY_SECRET;
+  http {
+    js_import est from /etc/nginx/roll_est.js;
+    js_set $roll_est_proof est.proof;
+    server {
+      listen 443 ssl;
+      ssl_certificate     /etc/nginx/est.example.pem;
+      ssl_certificate_key /etc/nginx/est.example.key;
+      # What a device may present: the CA's cacerts where devices reenroll through this
+      # proxy, an IDevID CA where they enrol with one (an `optional` binding refuses a
+      # certificate from anywhere else, this CA's own included).
+      ssl_client_certificate /etc/nginx/est-clients.pem;
+      ssl_verify_client optional;
+      ssl_verify_depth 3;              # a device certificate under an intermediate (an IDevID's)
+      client_max_body_size 64k;        # EST's cap
+      client_body_buffer_size 64k;     # the whole body in memory, so requestText is set
+      location /.well-known/est/ {
+        proxy_pass https://roll.example.com/v1/secrets/est/;
+        proxy_request_buffering on;
+        proxy_ssl_server_name on;
+        proxy_ssl_verify on;
+        proxy_ssl_trusted_certificate /etc/ssl/certs/ca-certificates.crt;  # your distribution's roots
+        proxy_set_header Roll-EST-Client-Cert $ssl_client_escaped_cert;
+        proxy_set_header Roll-EST-Proxy $roll_est_proof;
+      }
+    }
+  }
+  ```
+
+  The `proxy_ssl_*` lines make nginx check roll's certificate: without them (nginx's default is
+  `proxy_ssl_verify off`) anyone between nginx and roll can stand in for roll, read the devices'
+  passwords and certificates, and answer them. nginx's default `ssl_verify_depth` (1) refuses a
+  device certificate that's under an intermediate CA, as an IDevID usually is: 3 takes a device
+  certificate, two intermediates and the root.
+
+  HAProxy (2.6 or later) signs with its `hmac` converter, hashing the body with `sha2(256)` on
+  `req.body`, which `option http-buffer-request` fills (with `tune.bufsize` above 64 KiB). Its
+  `hmac` takes the key base64-encoded, so give it the base64 of the secret's text, not the secret
+  itself. An outline, to check on your version:
+
+  ```
+  frontend est
+    bind :443 ssl crt /etc/haproxy/est.example.pem ca-file /etc/haproxy/est-clients.pem verify optional
+    option http-buffer-request
+    http-request set-var(txn.body) req.body,sha2(256),hex,lower
+    # $roll_cert: "-----BEGIN%20CERTIFICATE-----%0A" + ssl_c_der,base64 + "%0A-----END%20CERTIFICATE-----%0A"
+    #   (empty when the device presented none); the message: the v2 lines above, joined by \n,
+    #   then ...,hmac(sha256,ROLL_EST_PROXY_KEY_B64),hex,lower into the Roll-EST-Proxy header.
+    default_backend roll
+  ```
+
+  Envoy has no HMAC of its own, so it's an address proxy, where it reaches rolld directly
+  (`roll secrets cas est proxy add devices --header xfcc --from 10.0.4.10`). In the
+  `HttpConnectionManager` of the listener that requires the devices' certificates
+  (`require_client_certificate: true`):
+
+  ```yaml
+  forward_client_cert_details: SANITIZE_SET
+  set_current_client_cert_details: { cert: true, chain: true }
+  ```
+
+  Behind a CDN (roll.sh), sign in a proxy that can: nginx as above, or HAProxy's `hmac` converter.
 - **What isn't served.** `csrattrs` is a 404, which RFC 7030 §4.5.2 allows: roll asks for no
   attribute (it reads only the key and names). `serverkeygen` isn't served: a key roll made would
   cross the CDN in the clear, and few devices take one encrypted to a key of their own.
@@ -10380,10 +10560,21 @@ reads any key there alone.
   does), and **holds** an approved, unused lasting approval of theirs for exactly it, in the write
   that opens it (else 403 `lasting_approval_required`, so they learn before anyone reviews it). A
   held approval (`held_by` the request, on the reveal request) no longer waits out its hour: it
-  waits for that request, is used by nothing else meanwhile (two requests racing for one: one
-  holds it), and is let go when the request is closed, rejected or goes stale (a rejected one
-  reopened holds it again while it's unused), as Infisical and Doppler keep a change's approval
-  until it merges. Applying it uses the held one (else one of the author's, free and within the
+  waits for that request, **for 14 days from its approval at most** (its `expires_at` is that end;
+  past it, it's `expired` and applying is refused as below), is used by nothing else meanwhile (two
+  requests racing for one: one holds it), and is let go when the request is closed, rejected or
+  goes stale, as Infisical and Doppler keep a change's approval until it merges. A hold is made
+  only when the request is opened, by its author's own write: reopening a rejected request lets go
+  of the one it held for good (free again within its hour, else expired), so its author asks for a
+  new approval and opens a new request. An approver of the environment (as for deciding it) may
+  **withdraw** an approval that isn't used yet, held or not: `POST
+  …/reveal-requests/{id}/withdraw {note?}` (`roll secrets -e production reveal-requests withdraw
+  ID`, or the dashboard), from their signed-in session (403 `needs_session` otherwise), audited as
+  `reveal_request.withdraw`; it's `withdrawn` then, and nothing spends it. A held approval counts
+  as its approver is now, as a change request's approvals do: one whose approver can no longer
+  decide it (left the project, no longer an admin of the folder on their standing role, or no
+  longer an approver of its changes) makes applying the request 409 `stale`, and the request is
+  marked so. Applying it uses the held one (else one of the author's, free and within the
   hour), in the apply's write, whoever applies, and records the link as the author's; the audit
   rows (`reveal_request.use`, `link.record`) name the applier and say "for" the author. With none,
   applying is 403 `author_lasting_approval_required`, naming the author and the link and carrying
@@ -10527,8 +10718,10 @@ reads any key there alone.
      references reach). In a read region using one is a write, so the request is served at home.
      `roll run --watch` says at start that it stops at the next change: each read needs its own
      approval.
-  4. Every step is an audit row: `reveal_request.open`, `reveal_request.approve` or `.deny`, and
-     `reveal_request.use` beside the reveal's own row; key names only, never a value or a reason.
+  4. Every step is an audit row: `reveal_request.open`, `reveal_request.approve` or `.deny`,
+     `reveal_request.withdraw` (an approval taken back before it was used: `POST
+     …/reveal-requests/{id}/withdraw`, by whoever may approve it), and `reveal_request.use` beside
+     the reveal's own row; key names only, never a value or a reason.
 - **Turning it on or off** is part of the protection: what setting the protection takes (a standing
   admin's signed-in session, or the operator), audited as `environment.policy` ("reveal approval
   on" or "off"). Turning it off, or unprotecting while it's on, always asks a recent sign-in (403
@@ -11136,12 +11329,13 @@ region:
 | `POST /environments/{env}/requests/{id}/apply` | `{bypass?, reason?}` (`reason` required with `bypass`, audited; `bypass` as rollback's) | `Request` (403 `author_lasting_approval_required` when it adds a link into an environment that asks for approved reveals and its author holds no approval for it, with nothing to ask with; 409 `stale` when that author was a token that's gone: "Links into it") |
 | `POST /environments/{env}/requests/{id}/close` | | `Request` |
 | `POST /environments/{env}/requests/{id}/reopen` | | `Request` (its author, or a standing admin from their signed-in session or the operator: 403 for an elevation, 403 `needs_session` for a token or a call through roll MCP; 409 unless it's `rejected`: every review dropped, `open`, its approvers mailed again) |
-| `GET /environments/{env}/reveal-requests?state=` | | `RevealRequest[]`, newest first (200 at most): the caller's own, and those of folders they're an admin of on their standing role (`state`: `open`, `approved`, `denied`, `used` or `expired`) ("Approved reveals") |
+| `GET /environments/{env}/reveal-requests?state=` | | `RevealRequest[]`, newest first (200 at most): the caller's own, and those of folders they're an admin of on their standing role (`state`: `open`, `approved`, `denied`, `used`, `expired` or `withdrawn`) ("Approved reveals") |
 | `GET /environments/{env}/lasting-access` | | `LastingAccess[]`: what reads the environment later as a person, made-before-the-protection first, then newest first (at most 500 of each kind); its standing admins and the operator, 404 for anyone else ("Reviewing lasting access") |
 | `POST /environments/{env}/reveal-requests` | `{kind?, path?, keys?, lasting?, reason}` | 201 `RevealRequest` (a person's session or token: 400 for any other caller, and where the environment doesn't ask; 403 for what the caller may not reveal; 429 with 10 waiting; `kind` `look` (default: `path`, `keys` 1–100, absent for every key in the folder and under it) or `lasting` (`lasting` as a `lasting_approval_required` answer gave it, in this environment; no `path` or `keys`); `reason` 1–500 characters; its approvers mailed) |
 | `GET /environments/{env}/reveal-requests/{id}` | | `RevealRequest` (its person, or an admin of its folder; 404 to anyone else) |
 | `POST /environments/{env}/reveal-requests/{id}/approve` | `{note?}` | `RevealRequest` (an approver of the environment's changes who's an admin of its folder on their standing role, from their signed-in session or the operator: 403 `needs_session` for a token or a call through roll MCP, 403 for its own person; 409 unless it's `open`) |
 | `POST /environments/{env}/reveal-requests/{id}/deny` | `{note?}` | `RevealRequest` (as `…/approve`) |
+| `POST /environments/{env}/reveal-requests/{id}/withdraw` | `{note?}` | `RevealRequest`, `withdrawn` (an approved one not used yet, held or not; whoever may approve it, as `…/approve`; 409 for any other state). Audited as `reveal_request.withdraw` ("Approved reveals") |
 | `GET /links` | | `LinkTarget[]` |
 | `GET /leases` | | `Lease[]` |
 | `DELETE /leases/{id}` | | 204 (whoever may delete there, or the person it was issued to, from any of their sessions and tokens, while they may still reveal there; 403 for another's) |
@@ -11300,13 +11494,15 @@ region:
 | `POST /v1/secrets/acme/{ca}/cert/{serial}` | JWS, empty | `application/pem-certificate-chain`: the certificate, then the CA's chain (an intermediate's up to its root) |
 | `POST /v1/secrets/acme/{ca}/revoke-cert` | JWS (`kid`, or the certificate's key as `jwk`) of `{certificate, reason?}` | 200; on the CRL at once; `alreadyRevoked` |
 | `POST /v1/secrets/acme/{ca}/key-change` | JWS wrapping the new key's JWS of `{account, oldKey}` | the account; 409 and `Location` if another account has the new key |
-| `GET /cas/{id}/est` | | `{base, well_known, bindings: EstBinding[], total}` (`read`; `base` is `<ROLL_CODE_PUBLIC_URL>/v1/secrets/est/{ca}`, `well_known` is `/.well-known/est/{ca}` on that host; the newest 2,000 bindings, `total` counts all); a binding is `{id, label, names, expires_at, max_uses, uses, created_at, created_by, revoked_at, revoked_by, used_at, renew_same_key, batch}` ("EST") |
-| `POST /cas/{id}/est/bindings` | `{label?, names?, days?, max_uses?, reusable?, count?, renew_same_key?}` (`max_uses` defaults to 1, a one-time code; `reusable: true` is no cap; `renew_same_key` defaults to `true`; `count` 1–1,000 one-time bindings) | 201 `EstBinding` with `username` (its id), `password` (this answer only) and `base`; with `count`, a list of them sharing a `batch` (`admin`, audited once) |
+| `GET /cas/{id}/est` | | `{base, well_known, bindings: EstBinding[], total, proxies: EstProxy[]}` (`read`; `base` is `<ROLL_CODE_PUBLIC_URL>/v1/secrets/est/{ca}`, `well_known` is `/.well-known/est/{ca}` on that host; the newest 2,000 bindings, `total` counts all); a binding is `{id, label, names, expires_at, max_uses, uses, created_at, created_by, revoked_at, revoked_by, used_at, renew_same_key, batch, client_cert, client_issuers}` (`client_issuers`: the subjects of its `client_issuer`), a proxy `{id, label, proof, header, addresses, created_at, created_by}` ("EST") |
+| `POST /cas/{id}/est/bindings` | `{label?, names?, days?, max_uses?, reusable?, count?, renew_same_key?, client_cert?, client_issuer?}` (`max_uses` defaults to 1, a one-time code; `reusable: true` is no cap; `renew_same_key` defaults to `true`; `count` 1–1,000 one-time bindings; `client_cert` `required` or `optional` with `client_issuer` the PEM of 1–10 CA certificates, 64 KiB at most) | 201 `EstBinding` with `username` (its id), `password` (this answer only) and `base`; with `count`, a list of them sharing a `batch` (`admin`, audited once) |
 | `PATCH /cas/{id}/est/bindings/{binding}` | `{renew_same_key}` | `EstBinding`: its next reenroll renews onto the same key only, or takes a new key too (`admin`, audited as `ca.est.edit`) |
 | `DELETE /cas/{id}/est/bindings/{binding}` | | 204: its next request is refused (`admin`, audited) |
+| `POST /cas/{id}/est/proxies` | `{label?, proof?, header?, addresses?}` (`proof` `hmac`, the default, or `address` with 1–8 addresses or networks no wider than an IPv4 /24 or IPv6 /64, refused where rolld trusts X-Forwarded-For; `header` `pem`, the default, or `xfcc`) | 201 `EstProxy` with `secret` (`hmac`: this answer only), `proof_header` and `cert_header` (`admin`, audited as `ca.est.proxy.add`; 20 a CA) |
+| `DELETE /cas/{id}/est/proxies/{proxy}` | | 204: its next request is refused (`admin`, audited as `ca.est.proxy.remove`) |
 | `GET /v1/secrets/est/{ca}/cacerts` | | base64 certs-only CMS SignedData (`application/pkcs7-mime; smime-type=certs-only`): the CA's certificate and every one above it, and a rekeyed root's rollover set; no credential (also at `/.well-known/est/{ca}/cacerts`) |
-| `POST /v1/secrets/est/{ca}/simpleenroll` | a PKCS#10 CSR, base64 (`application/pkcs10`); HTTP Basic: a binding's id and password | the issued certificate, base64 certs-only; 401 (no or wrong credentials), 403 (outside the CA's policy or the binding's names; revoked, expired, its maker gone, its uses spent), 429 and `Retry-After` (a wrong password after 10 within 15 minutes) |
-| `POST /v1/secrets/est/{ca}/simplereenroll` | the same | the renewed certificate, the one it renews revoked (`superseded`); 403 unless a certificate this binding enrolled, still valid, unrevoked and not renewed before, has exactly the CSR's names, and (a `renew_same_key` binding) the CSR carries that certificate's key; 429 past 100 reenrolls an hour; takes no use |
+| `POST /v1/secrets/est/{ca}/simpleenroll` | a PKCS#10 CSR, base64 (`application/pkcs10`); HTTP Basic: a binding's id and password; through a TLS proxy the CA trusts, its `Roll-EST-Proxy` and the device's certificate (`Roll-EST-Client-Cert` or `X-Forwarded-Client-Cert`) | the issued certificate, base64 certs-only; 401 (no or wrong credentials), 403 (outside the CA's policy or the binding's names; revoked, expired, its maker gone, its uses spent; a certificate header no trusted proxy proves; a `client_cert` binding's device certificate missing or not from its `client_issuer`), 429 and `Retry-After` (a wrong password after 10 within 15 minutes) |
+| `POST /v1/secrets/est/{ca}/simplereenroll` | the same; through a TLS proxy, the device's certificate in place of HTTP Basic | the renewed certificate, the one it renews revoked (`superseded`); 403 unless a certificate this binding enrolled, still valid, unrevoked and not renewed before, has exactly the CSR's names, and (a `renew_same_key` binding, without a proxy) the CSR carries that certificate's key; through a proxy, the certificate presented is that one (signed by this CA, any key in the CSR); 429 past 100 reenrolls an hour; takes no use |
 | `GET /ssh-cas` | | `SshCa[]` (`read` on the project; public keys, never private ones) |
 | `POST /ssh-cas` | `{name, principals, max_hours?, host_domains?, max_host_days?, environments?, source_address?, force_command?}` | 201 `SshCa` (`admin`); `environments`: where it links, each by that environment's writers (else anywhere, by the whole project's: what `sign-user` asks); `source_address`, `force_command`: on every user certificate it signs (a link's or `sign-user`'s may only narrow the addresses and repeat the command) |
 | `DELETE /ssh-cas/{id}` | | 204; 409 while a key links to it (`admin`) |
@@ -11362,7 +11558,7 @@ type Environment = {
 type Lasting = { registration: "sync" | "identity" | "reference" | "hosts" | "export" | "gateway" | "bootstrap" | "backup" | "promote" | "preview"; name: string; environment: string; paths: string[]; keys?: string[]; to: string; trust?: LastingTrust; bound?: string /* SHA-256 of what isn't shown */ }; // what a lasting approval is for; never a credential
 type LastingTrust = { kind: "oidc" | "aws" | "machine"; issuer?: string; audience?: string; subject?: string; claims?: Record<string, string>; keys?: string /* SHA-256 of the pinned keys */; allowed_ips?: string[] }; // who may log in as an identity
 type LastingAccess = { id: string /* a sync's, an identity's or a gateway's id; the key's secret id (hosts); <project>:<folder> (export) */; lasting: Lasting; what: string; maker: string /* usr_… or token:<id> */; person: string /* usr_… */; made_at: number; approval?: string /* the lasting reveal request it was made under; absent: made before approved reveals were turned on, or while they were off */; active: boolean; problem?: string /* why it can't be shown in full: a sync whose sealed URLs don't open (its target by host only, no lasting.bound) */ };
-type RevealRequest = { id: string; kind: "look" | "lasting"; environment: string; path: string; keys?: string[] /* absent: every key in the folder and under it */; lasting?: Lasting; what: string /* roll's words for what it lets happen */; reason: string; by: string /* usr_… (their sessions) or token:<id>: the only credential that uses it */; person: string /* usr_… whose reveals use it */; state: "open" | "approved" | "denied" | "used" | "expired"; created_at: number; expires_at: number /* open: until a decision; approved: until its one use */; decided_by?: string; decided_at?: number; note?: string; used_at?: number; yours: boolean; may_decide: boolean };
+type RevealRequest = { id: string; kind: "look" | "lasting"; environment: string; path: string; keys?: string[] /* absent: every key in the folder and under it */; lasting?: Lasting; what: string /* roll's words for what it lets happen */; reason: string; by: string /* usr_… (their sessions) or token:<id>: the only credential that uses it */; person: string /* usr_… whose reveals use it */; state: "open" | "approved" | "denied" | "used" | "expired" | "withdrawn"; created_at: number; expires_at: number /* open: until a decision; approved: until its one use (held: the hold's end, 14 days after its approval) */; decided_by?: string; decided_at?: number; note?: string; used_at?: number; held_by?: string /* req_…: held for its author's change request */; yours: boolean; may_decide: boolean; may_withdraw: boolean /* approved, unused, and the caller may decide it: …/withdraw */ };
 type Branch = { kind: string; parent: string }; // a resource a preview branched: links to it aren't followed
 type Linked = { name: string; kind: string; ref: string }; // a linked key and what it links (Values.links)
 type Followed = { name: string; kind: string; parent: string; field: string }; // a key left out for roll previews to set from its branch

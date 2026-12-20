@@ -234,6 +234,16 @@ describe("CodeChange: landing and the merge queue", () => {
     await waitFor(() => expect(api.landChange).toHaveBeenCalledWith("chg_1", { method: "squash" }));
   });
 
+  it("a repo that only squashes: no toggle, and Land squashes", async () => {
+    api.repo.mockResolvedValue(repo({ land_policy: "post_merge", land_methods: ["squash"], default_land_method: "squash" }));
+    api.change.mockResolvedValue(change({ land_method: "squash" }));
+    api.landChange.mockResolvedValue({ status: "landed", changeset: "cs_landed0000", git_commit: null, ref: "main", generation: 4 });
+    const { u } = await openChange();
+    expect(screen.queryByRole("button", { name: "Squash" })).not.toBeInTheDocument();
+    await u.click(screen.getByRole("button", { name: "Squash and land" }));
+    await waitFor(() => expect(api.landChange).toHaveBeenCalledWith("chg_1"));
+  });
+
   it("blockers keep the queue buttons disabled", async () => {
     api.change.mockResolvedValue(change({ blockers: [{ kind: "checks", message: "test is failing" }] }));
     await openChange();

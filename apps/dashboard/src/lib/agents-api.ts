@@ -744,6 +744,8 @@ export interface MachineInfo {
   seal_key?: string;
   /** The CLIProxyAPI release it can host an org's pool with (docs/code/bots.md §6.3); unset: it can't. */
   pool?: string;
+  /** What it does that an older daemon would drop (agent-proto `feature`); unset: none named. */
+  features?: string[];
 }
 
 // ── endpoints (docs/code/agents.md, "Endpoints"; agent-proto `endpoint.rs`) ──
@@ -2042,6 +2044,12 @@ export type StreamEvent =
   | { type: "bot"; bot: Record<string, unknown> }
   /** A roll bot's request opened or moved on: `InboxItem` of `bots-api.ts`, upserted by `request.id`. No cursor. */
   | { type: "bot_request"; item: Record<string, unknown> }
+  /**
+   * A roll bot's routine was made, changed, ran, skipped or waits: the whole `ScheduledAsk` of
+   * `bots-api.ts`, upserted by `id` (`{id, bot, deleted: true}` once removed). No cursor; the newest
+   * `updated_at` wins.
+   */
+  | { type: "bot_routine"; routine: Record<string, unknown> }
   /** The signed-in person's own profile changed (bots.md §7.9): the whole `Profile` of `bots-api.ts`, only on their own owner's stream. No cursor. */
   | { type: "profile"; profile: Record<string, unknown> };
 
@@ -2934,6 +2942,7 @@ const machineInfoD = obj<MachineInfo>({
   settings: opt(machineConfigD),
   seal_key: optional(str),
   pool: optional(str),
+  features: optional(array(str)),
 });
 const hourlyPriceD = obj<HourlyPrice>({ price_usd: num });
 export const sandboxPriceD = obj<SandboxPrice>({ running: hourlyPriceD, stopped: hourlyPriceD });
@@ -3198,6 +3207,7 @@ export const streamEventD: Decoder<StreamEvent> = tagged("type", {
   bot_session: obj<{ session: Record<string, unknown> }>({ session: jsonObjectD }),
   bot: obj<{ bot: Record<string, unknown> }>({ bot: jsonObjectD }),
   bot_request: obj<{ item: Record<string, unknown> }>({ item: jsonObjectD }),
+  bot_routine: obj<{ routine: Record<string, unknown> }>({ routine: jsonObjectD }),
   profile: obj<{ profile: Record<string, unknown> }>({ profile: jsonObjectD }),
 } satisfies Record<StreamEvent["type"], Decoder<object>>);
 

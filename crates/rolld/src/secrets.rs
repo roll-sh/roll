@@ -748,6 +748,9 @@ pub fn open(args: &crate::Args, home: &Path, workspace: Arc<roll_workspace::Work
     });
     // Where clients reach rolld: a CA's certificates name its CRL there.
     secrets.set_public_api(args.code_public_url.clone().unwrap_or_else(|| format!("http://{}:{}", args.public_host, args.api.port())));
+    // Something in front of rolld, decided as roll-access decides it (roll's edge), or a proxy
+    // whose X-Forwarded-For rolld trusts: an EST proxy's connection address proves nothing then.
+    secrets.set_behind_proxy(crate::auth::edge() || args.code_trust_forwarded_for);
     // How often roll's issuer key rotates (90 days unless set).
     if let Ok(days) = std::env::var("ROLL_SECRETS_OIDC_ROTATE_DAYS") {
         match days.trim().parse::<u32>() {

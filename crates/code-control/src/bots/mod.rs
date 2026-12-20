@@ -18,6 +18,7 @@ pub(crate) mod exchanges;
 pub(crate) mod gateway;
 pub(crate) mod github;
 pub(crate) mod goals;
+pub(crate) mod home_update;
 pub(crate) mod inbox;
 pub(crate) mod limits;
 pub(crate) mod manage;
@@ -34,6 +35,7 @@ pub(crate) mod sessions;
 pub(crate) mod settings;
 pub(crate) mod stops;
 pub(crate) mod turn;
+pub mod unattended;
 pub(crate) mod ways;
 
 pub use comments::Asked;
@@ -387,6 +389,20 @@ pub(crate) const COLUMNS: &[(&str, &str, &str)] = &[
     ("bot_memory", "untrusted", "INTEGER NOT NULL DEFAULT 0"),
     ("bot_memory", "confirmed_by", "TEXT"),
     ("bot_turns", "untrusted", "INTEGER"),
+    // Routines that run unattended to the end (§5.12): the repo a routine's turns check out, its
+    // standing approvals (`[Standing]`), and the routine a turn runs for (kept by its carry-ons).
+    ("bot_schedules", "repo_id", "TEXT"),
+    ("bot_schedules", "standing", "TEXT NOT NULL DEFAULT '[]'"),
+    ("bot_turns", "routine", "TEXT"),
+    // A routine an untrusted turn changed (§5.12): paused, its standing approvals off, until its
+    // person confirms it in their session; what made it so.
+    ("bot_schedules", "untrusted", "INTEGER NOT NULL DEFAULT 0"),
+    ("bot_schedules", "untrusted_what", "TEXT"),
+    // A routine's revision: every change compares it and swaps.
+    ("bot_schedules", "rev", "INTEGER NOT NULL DEFAULT 0"),
+    // What a declined card asked (its title is its person's): `{note, what}`, shown only while
+    // the note is still that decline's, and only to whom `waiting` is.
+    ("bot_schedules", "declined", "TEXT"),
     // Whether it may use its owner's GitHub connection to find and import repositories (§4.6).
     ("bots", "github_signin", "INTEGER NOT NULL DEFAULT 1"),
     // The repo a chat turn works in, when roll queued it for one (an import's next turn, §4.6).
