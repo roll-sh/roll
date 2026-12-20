@@ -128,6 +128,8 @@ pub(crate) async fn serve(code: Arc<Code>, machine: MachineRow, mut socket: WebS
     let (hellos, heard_hello) = tokio::sync::watch::channel(Some(info));
     let ended = if socket.send(text(&welcome)).await.is_ok() {
         super::endpoint_refs::follow(code.clone(), machine.clone(), heard_hello);
+        // Threads of bots' turns lowered while it was away get auto_edit now (`bots::lower`).
+        crate::bots::lower::linked(&code, &machine);
         run(&code, &machine, &mut socket, attached.rx, (attached.streams, attached.public), attached.conn, &attached.close, &hellos).await
     } else {
         End::Gone
@@ -210,6 +212,7 @@ async fn run(
                                 if m.automated {
                                     code.wake_automations(&machine.owner_id);
                                 }
+                                crate::bots::lower::mirrored(code, machine, &m.changed);
                                 for e in m.changed {
                                     let _ = hub.events.send(Arc::new(StreamEvent::Entity(Box::new(e))));
                                 }

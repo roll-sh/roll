@@ -324,6 +324,9 @@ impl Host {
         if let Some(options) = options {
             rt.thread.options = options;
         }
+        // A lower runtime mode reaches a run that's going on before its next tool call
+        // (`feature::THREAD_LOWERS_RUNNING`); anything else applies from the next run.
+        let lowered = runtime_mode.is_some_and(|m| super::tasks::runtime_rank(m) < super::tasks::runtime_rank(rt.thread.runtime_mode));
         if let Some(mode) = runtime_mode {
             rt.thread.runtime_mode = mode;
         }
@@ -332,6 +335,9 @@ impl Host {
         }
         self.save_private(&rt)?;
         self.put_thread(&mut rt)?;
+        if lowered {
+            self.lower_running(&mut rt).await?;
+        }
         Ok(Reply::Ok)
     }
 

@@ -1041,6 +1041,18 @@ impl Host {
             // the steering input. Requests of the interrupted turn are gone with it.
             let batch = self.cancel_requests(rt);
             self.put(batch)?;
+            // A mode lowered meanwhile that the session couldn't take in place ([`Host::lower_running`]):
+            // the new turn starts under it, in a new session when the provider needs one.
+            let t = &rt.thread;
+            if rt.live.as_ref().is_some_and(|l| (l.runtime, l.interaction) != (t.runtime_mode, t.interaction_mode))
+                && let Err(e) = self.ensure_session(rt).await
+            {
+                let message = match e {
+                    Fail::Internal(e) => format!("{e:#}"),
+                    Fail::Provider(m) | Fail::Invalid(m) | Fail::Conflict(m) | Fail::NotFound(m) => m,
+                };
+                return self.finish_run(rt, RunStatus::Failed, Some(message)).await;
+            }
             let session = rt.live.as_ref().map(|l| l.session.clone());
             let sent = match session {
                 Some(session) => session.send(input).await,
@@ -1232,6 +1244,50 @@ impl Host {
                     return Err(Fail::Provider(format!("{e:#}")));
                 }
             }
+        }
+        Ok(())
+    }
+
+    /// The thread's runtime mode went down while a run goes on (`thread.configure`; roll lowers a
+    /// bot's turn that read outside text, docs/code/bots.md "Its own sandbox"): it holds before
+    /// the agent's next tool call, never only from the next run. A session that takes a mode in
+    /// its running turn ([`crate::provider::Session::modes_reach_running_turn`]) has it at once;
+    /// any other turn is interrupted, and the same run goes on in a new provider turn under the
+    /// lower mode, as a steer that can't reach a running turn does. A parked run and a compaction
+    /// run no tools: their next turn starts a session with the thread's modes.
+    pub(crate) async fn lower_running(&self, rt: &mut Rt) -> Res<()> {
+        let (runtime, interaction) = (rt.thread.runtime_mode, rt.thread.interaction_mode);
+        let Some(active) = rt.active.as_ref() else { return Ok(()) };
+        if active.parked || active.compacting {
+            return Ok(());
+        }
+        let Some(live) = rt.live.as_mut() else { return Ok(()) };
+        if super::tasks::runtime_rank(live.runtime) <= super::tasks::runtime_rank(runtime) {
+            return Ok(());
+        }
+        if live.capabilities.mode_switch && live.session.set_modes(runtime, interaction).await.is_ok() {
+            live.runtime = runtime;
+            live.interaction = interaction;
+            if live.session.modes_reach_running_turn() {
+                return Ok(());
+            }
+        }
+        let session = live.session.clone();
+        let active = rt.active.as_mut().expect("checked");
+        // Already ending: a stop ends the run, and a steer's restart starts under the new mode.
+        if active.interrupting || active.restart_with.is_some() {
+            return Ok(());
+        }
+        let text = format!(
+            "roll lowered this thread's runtime mode to {}: from now on commands ask before they run. Go on with the task where you left off.",
+            super::tasks::name(&runtime)
+        );
+        active.restart_with = Some(TurnInput { text, attachments: Vec::new() });
+        if let Err(e) = session.interrupt().await {
+            // The provider can't stop the turn: end the session, which does.
+            tracing::warn!("interrupting {} to lower its mode: {e:#}", rt.thread.id);
+            self.close_session(rt).await;
+            self.finish_run(rt, RunStatus::Interrupted, None).await?;
         }
         Ok(())
     }

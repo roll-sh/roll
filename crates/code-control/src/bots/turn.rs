@@ -688,6 +688,8 @@ impl Code {
         // that ended (a stop, a session that closed) has none left (§5.14).
         super::platform::flush_marks(self);
         super::platform::sweep(self);
+        // Turns lowered after outside text (`lower::mark`) send their threads auto_edit.
+        super::lower::flush(self);
         let Ok(Some((owner, v))) = super::api::session_value(self, session) else { return };
         let bot = v["bot"].as_str().and_then(|b| bot_by_id(self.db.sql(), b).ok().flatten());
         let person = (v["subject"]["kind"] == "chat").then(|| self.db.sql().query_row("SELECT subject_id FROM bot_sessions WHERE id = ?", [session], |r| r.get::<_, String>(0)).ok()).flatten();
@@ -1290,7 +1292,7 @@ async fn prepare(code: &Arc<Code>, ctx: &mut StepContext) -> Step<StepOutcome> {
             }
         }
     }
-    let no_full = !m.info.as_ref().is_some_and(|i| i.has(agent_proto::feature::BOT_RUNTIME_MODE));
+    let no_full = !super::home_update::takes_full_access(&m);
     if t.state == "held" {
         code.db.sql().execute("UPDATE bot_turns SET state = 'dispatching', reason = NULL, reason_text = NULL, resume_at = NULL WHERE id = ? AND state = 'held'", [t.id.as_str()]).map_err(retry)?;
     }
@@ -1481,6 +1483,8 @@ async fn prepare(code: &Arc<Code>, ctx: &mut StepContext) -> Step<StepOutcome> {
                 params![at, credential.to_string(), home.to_string(), thread, loaded.to_string(), bot.model, t.id],
             )?;
             c.execute("UPDATE bot_sessions SET machine_id = ?, thread_id = ?, branch = ?, updated_at = ? WHERE id = ?", params![m.id, thread, branch, at, s.id])?;
+            // The thread this turn runs, lowered with it if it reads outside text ("Its own sandbox").
+            super::lower::started(c, &t.id, &m.id, &thread, full_access)?;
             let mut kept: Vec<Kept> = Vec::new();
             if starting {
                 kept.extend(super::events::turn(c, &mut promised, &s.id, "turn.started", Some(&t.id))?);

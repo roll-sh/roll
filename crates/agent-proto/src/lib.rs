@@ -1298,8 +1298,12 @@ pub mod feature {
     pub const BOT_MORE_MCP: &str = "bot.more_mcp";
     /// `bot.start`'s `runtime_mode`: a trusted turn's `full_access` on its own sandbox.
     pub const BOT_RUNTIME_MODE: &str = "bot.runtime_mode";
+    /// `thread.configure`'s `runtime_mode`, lowered, reaches a running turn before its next tool
+    /// call (an older daemon applies it only from the thread's next run): a bot's turn gets
+    /// `full_access` only where roll can take it back when the turn reads outside text.
+    pub const THREAD_LOWERS_RUNNING: &str = "thread.lowers_running";
     /// Every feature this build's daemon has.
-    pub const ALL: &[&str] = &[BOT_MORE_MCP, BOT_RUNTIME_MODE];
+    pub const ALL: &[&str] = &[BOT_MORE_MCP, BOT_RUNTIME_MODE, THREAD_LOWERS_RUNNING];
 
     /// [`ALL`], as a hello carries it.
     pub fn all() -> Vec<String> {

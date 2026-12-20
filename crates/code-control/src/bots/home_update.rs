@@ -46,21 +46,32 @@ pub(crate) fn missing(m: &MachineRow, needs: &[&'static str]) -> Vec<&'static st
     needs.iter().copied().filter(|f| !m.info.as_ref().is_some_and(|i| i.has(f))).collect()
 }
 
+/// What a home's daemon must name for a turn's `full_access` on it: `bot.start`'s mode, and a
+/// running thread lowered when the turn reads outside text (`bots::lower`).
+pub(crate) const FULL_ACCESS: [&str; 2] = [feature::BOT_RUNTIME_MODE, feature::THREAD_LOWERS_RUNNING];
+
+/// Whether `m`'s daemon can take a turn's `full_access` ([`FULL_ACCESS`]).
+pub(crate) fn takes_full_access(m: &MachineRow) -> bool {
+    missing(m, &FULL_ACCESS).is_empty()
+}
+
 /// The features the turn would use: roll's platform, and `full_access` on its own sandbox.
 pub(crate) fn needs(platform: bool, full_access: bool) -> Vec<&'static str> {
-    [platform.then_some(feature::BOT_MORE_MCP), full_access.then_some(feature::BOT_RUNTIME_MODE)].into_iter().flatten().collect()
+    let full = if full_access { &FULL_ACCESS[..] } else { &[] };
+    platform.then_some(feature::BOT_MORE_MCP).into_iter().chain(full.iter().copied()).collect()
 }
 
 /// What the person would miss, in words.
 fn what(missing: &[&str]) -> String {
-    let words: Vec<&str> = missing
+    let mut words: Vec<&str> = missing
         .iter()
         .map(|f| match *f {
             feature::BOT_MORE_MCP => "roll's platform tools (databases, Redis, storage and the rest)",
-            feature::BOT_RUNTIME_MODE => "full access on its own sandbox",
+            feature::BOT_RUNTIME_MODE | feature::THREAD_LOWERS_RUNNING => "full access on its own sandbox",
             other => other,
         })
         .collect();
+    words.dedup();
     words.join(" and ")
 }
 

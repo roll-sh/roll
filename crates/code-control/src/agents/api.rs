@@ -812,6 +812,12 @@ async fn command(
     let granted = super::code::grant_for(&code, &caller, &m, &req.command).await?;
     let (grant, repo) = granted.map_or((None, None), |(g, r)| (Some(g), Some(r)));
     let reply = code.machine_command(&m, req.id, sender(&caller), req.command.clone(), grant).await;
+    // A bot turn's threads (made, or raised to full_access) drop to auto_edit with the turn when it
+    // reads outside text (docs/code/bots.md, "Its own sandbox").
+    if let (Some(turn), Some((thread, full))) = (caller.bot().and_then(|b| b.turn.as_deref()), turn_thread(&req.command, &reply, full_access)) {
+        code.db.sql().write(|c| crate::bots::lower::started(c, turn, &m.id, &thread, full))?;
+        crate::bots::lower::flush(&code);
+    }
     if !matches!(reply, Reply::Error(_)) {
         match &req.command {
             agent_proto::Command::EndpointRemove { endpoint } => super::endpoint_refs::unbind(&code, &m.id, &super::endpoint_refs::Slot::Endpoint(endpoint.clone()))?,
@@ -824,6 +830,18 @@ async fn command(
         None => reply,
     };
     Ok(reply_response(reply))
+}
+
+/// The thread a bot turn's command made or raised to `full_access`, and whether it may run there
+/// (`full_access`: the turn's, as [`super::policy::full_access`] said).
+fn turn_thread(command: &agent_proto::Command, reply: &Reply, full_access: bool) -> Option<(String, bool)> {
+    use agent_proto::{Command as C, RuntimeMode};
+    match (command, reply) {
+        (C::ThreadCreate { runtime_mode, .. }, Reply::Created { id }) => Some((id.clone(), *runtime_mode == RuntimeMode::FullAccess)),
+        (C::ThreadFork { .. }, Reply::Created { id }) => Some((id.clone(), full_access)),
+        (C::ThreadConfigure { thread, runtime_mode: Some(RuntimeMode::FullAccess), .. }, Reply::Ok) => Some((thread.0.clone(), true)),
+        _ => None,
+    }
 }
 
 /// A machine's seal key as `hello` says it, base64url without padding: X25519's 32 bytes, or a

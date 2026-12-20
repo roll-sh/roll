@@ -16,14 +16,19 @@ use agent_proto::{Command, InteractionMode, RuntimeMode};
 /// Whether `caller`'s threads on `m` may run in `full_access`, from roll's records: it's a bot's
 /// turn whose words are its person's own (`bots::trusted_turn`: attended, in their chat, nothing
 /// untrusted in it), its token (`bearer`) has read nothing from outside since (the flow guard's
-/// live `untrusted` mark), and `m` is that bot's own sandbox (`bots::own_sandbox`). The one place
-/// the relay and the turn's `bot.start` decide it. Every other agent token, an unattended or
-/// untrusted turn, and any turn on another machine are `false`. A thread already running keeps
-/// its mode: the mark narrows only threads made after it.
+/// live `untrusted` mark) and the turn wasn't lowered, `m` is that bot's own sandbox
+/// (`bots::own_sandbox`), and its daemon lowers a running thread (`home_update::FULL_ACCESS`). The
+/// one place the relay and the turn's `bot.start` decide it. Every other agent token, an unattended
+/// or untrusted turn, and any turn on another machine are `false`. Once the token takes the mark,
+/// the turn's threads already in `full_access` drop to `auto_edit` too (`bots::lower`).
 pub(crate) fn full_access(code: &Code, caller: &Caller, bearer: Option<&str>, m: &MachineRow) -> crate::Result<bool> {
     let (Caller::Owner { bot: Some(b), .. }, Some(bearer)) = (caller, bearer) else { return Ok(false) };
     let Some(turn) = &b.turn else { return Ok(false) };
-    Ok(crate::bots::trusted_turn(code, turn)? && crate::mcp_flow::untrusted_now(code, bearer)?.is_none() && crate::bots::own_sandbox(code, &b.bot.id, m)?)
+    Ok(crate::bots::home_update::takes_full_access(m)
+        && crate::bots::trusted_turn(code, turn)?
+        && !crate::bots::lower::is_lowered(code, turn)?
+        && crate::mcp_flow::untrusted_now(code, bearer)?.is_none()
+        && crate::bots::own_sandbox(code, &b.bot.id, m)?)
 }
 
 /// The runtime mode an agent caller's new thread on the machine gets when it names none: what it

@@ -250,7 +250,13 @@ among them gives its waiters an `internal` error at once (not the timeout), and 
 keeps the records that parse. The daemon reconnects with jittered backoff (1 s doubling to 30 s).
 **Features.** A command field a daemon doesn't know is dropped without a word (serde skips it), so a
 field whose loss changes what a run can do is named in `hello`'s `features` (agent-proto `feature`:
-`bot.more_mcp`, `bot.runtime_mode`), and the relay sends it only to a daemon that named it. A new
+`bot.more_mcp`, `bot.runtime_mode`, `thread.lowers_running`), and the relay sends it only to a
+daemon that named it. `thread.lowers_running` names a behaviour rather than a field: a
+`thread.configure` that lowers `runtime_mode` reaches a running turn before its next tool call
+(in place where the provider takes a mode mid-turn, else the turn is interrupted and the same run
+goes on in a new turn under the lower mode); an older daemon applies it from the next run, so
+roll gives a bot's turn `full_access` only on a daemon that names it (docs/code/bots.md, "Its own
+sandbox"). A new
 such field adds its name there, in `feature::ALL`, and a check before the relay sends it (a bot's
 turn: docs/code/bots.md §5.14, "An older home", which moves the bot's own sandbox to the current
 image and tells a person's machine what to run). `version` is the crate's and says nothing.

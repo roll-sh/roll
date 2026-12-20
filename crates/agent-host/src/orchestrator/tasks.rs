@@ -304,7 +304,7 @@ fn for_bot(mut v: TaskView) -> TaskView {
     v
 }
 
-fn runtime_rank(mode: RuntimeMode) -> u8 {
+pub(super) fn runtime_rank(mode: RuntimeMode) -> u8 {
     match mode {
         RuntimeMode::Ask => 0,
         RuntimeMode::AutoEdit => 1,
@@ -319,7 +319,7 @@ fn interaction_rank(mode: InteractionMode) -> u8 {
     }
 }
 
-fn name<T: Serialize>(value: &T) -> String {
+pub(super) fn name<T: Serialize>(value: &T) -> String {
     serde_json::to_value(value).ok().and_then(|v| v.as_str().map(String::from)).unwrap_or_default()
 }
 

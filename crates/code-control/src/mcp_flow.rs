@@ -364,8 +364,10 @@ pub(crate) async fn handing(State(code): State<Arc<Code>>, req: Request, next: N
         return ASKING.scope(asking, next.run(req)).await;
     }
     let resp = ASKING.scope(asking, handed(code.clone(), req, next)).await;
-    // What it handed a running turn's token reaches the turn's grant now its write is in (§5.14).
+    // What it handed a running turn's token reaches the turn's grant now its write is in (§5.14),
+    // and outside text it handed lowers the turn's threads in full_access ("Its own sandbox").
     crate::bots::platform::flush_marks(&code);
+    crate::bots::lower::flush(&code);
     resp
 }
 
@@ -454,8 +456,14 @@ pub(crate) fn hand_on(c: &Conn<'_>, from: &str, to: &str) -> code_sql::Result<()
 
 fn give(c: &Conn<'_>, id: &str, m: &Marks) -> code_sql::Result<()> {
     m.add_to(c, Table::Handed, id)?;
-    for hash in c.query("SELECT hash FROM owner_tokens WHERE turn_id = ?", [id], |r| r.get::<_, String>(0))? {
-        m.add_to(c, Table::Token, &hash)?;
+    let hashes = c.query("SELECT hash FROM owner_tokens WHERE turn_id = ?", [id], |r| r.get::<_, String>(0))?;
+    for hash in &hashes {
+        m.add_to(c, Table::Token, hash)?;
+    }
+    // A running turn's token handed outside text: its threads in full_access are lowered
+    // (docs/code/bots.md, "Its own sandbox"; sent after the write, `bots::lower::flush`).
+    if m.untrusted.is_some() && !hashes.is_empty() {
+        crate::bots::lower::mark(c, id)?;
     }
     // A running turn's grant on roll's platform gets them too, once this write is in.
     crate::bots::platform::handed(c, id)
@@ -493,11 +501,16 @@ pub(crate) fn mark_turn(code: &Code, turn: &str, untrusted: Option<&str>, privat
         for hash in c.query("SELECT hash FROM owner_tokens WHERE turn_id = ?", [turn], |r| r.get::<_, String>(0))? {
             m.add_to(c, Table::Token, &hash)?;
         }
+        // Outside text read on roll's platform lowers the turn's threads in full_access too.
+        if untrusted.is_some() {
+            crate::bots::lower::mark(c, turn)?;
+        }
         Ok::<_, crate::Error>(())
     });
     if let Err(e) = r {
         tracing::warn!(error = %e, turn, "marking a turn's token from its platform grant");
     }
+    crate::bots::lower::flush(code);
 }
 
 /// The live marks of the platform grant of the turn `token_hash` is a token of, when it has one:
@@ -1017,11 +1030,22 @@ impl<'a> Guard<'a> {
         let sql = self.code.db.sql();
         if untrusted {
             let what = if data { format!("{}, data from the user's systems", self.tool) } else { format!("{}, text by someone outside", self.tool) };
-            sql.execute(
-                "INSERT INTO mcp_flow_marks (token_hash, untrusted_at, untrusted_what) VALUES (?, ?, ?) \
-                 ON CONFLICT (token_hash) DO UPDATE SET untrusted_at = excluded.untrusted_at, untrusted_what = excluded.untrusted_what",
-                params![self.token, now, what],
-            )?;
+            sql.write(|c| -> code_sql::Result<()> {
+                c.execute(
+                    "INSERT INTO mcp_flow_marks (token_hash, untrusted_at, untrusted_what) VALUES (?, ?, ?) \
+                     ON CONFLICT (token_hash) DO UPDATE SET untrusted_at = excluded.untrusted_at, untrusted_what = excluded.untrusted_what",
+                    params![self.token, now, what],
+                )?;
+                // A bot's trusted turn that read outside text: its threads in full_access drop to
+                // auto_edit, the running ones before their next tool call (docs/code/bots.md, "Its
+                // own sandbox"), sent once this write is in.
+                let turn: Option<String> = c.query_row("SELECT turn_id FROM owner_tokens WHERE hash = ? AND turn_id IS NOT NULL", [self.token.as_str()], |r| r.get(0)).optional()?;
+                match turn {
+                    Some(turn) => crate::bots::lower::mark(c, &turn),
+                    None => Ok(()),
+                }
+            })?;
+            crate::bots::lower::flush(self.code);
         }
         if private {
             sql.execute(

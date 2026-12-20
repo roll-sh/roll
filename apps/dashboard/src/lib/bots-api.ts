@@ -251,7 +251,9 @@ export type BotActionKind =
   /** The turn's person's own profile (§7.9): only that person undoes these, never an admin. */
   | "profile.saved" | "profile.forgotten"
   /** What it made on roll's platform (§5.14). */
-  | "resource.created";
+  | "resource.created"
+  /** The turn read outside text and its threads in full access dropped to auto_edit ("Its own sandbox"): `target` is the turn; not undoable. */
+  | "turn.lowered";
 export interface BotAction {
   id: string;
   kind: BotActionKind;

@@ -765,6 +765,11 @@ impl Session for ClaudeSession {
         Ok(())
     }
 
+    /// Claude Code checks its permission mode at each tool call.
+    fn modes_reach_running_turn(&self) -> bool {
+        true
+    }
+
     /// Claude rolls back by resuming at a turn ([`RollbackStyle::ResumeAt`]), not in a session.
     async fn rollback(&self, _turns: u32) -> anyhow::Result<()> {
         bail!("Claude rolls back by resuming its conversation at the kept turn")

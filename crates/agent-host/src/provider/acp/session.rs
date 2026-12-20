@@ -536,6 +536,12 @@ impl Session for AcpSession {
         self.inner.apply_settings(false).await
     }
 
+    /// The daemon answers the agent's permission requests, terminals and writes by the mode it
+    /// holds now (`policy::disposition`, `policy::access`), and the agent's own mode follows.
+    fn modes_reach_running_turn(&self) -> bool {
+        true
+    }
+
     async fn rollback(&self, _turns: u32) -> anyhow::Result<()> {
         bail!("ACP agents can't drop turns")
     }

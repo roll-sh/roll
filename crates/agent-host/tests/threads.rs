@@ -248,6 +248,62 @@ async fn mode_changes_switch_live_or_restart_with_resume() {
     }
 }
 
+/// A lower runtime mode reaches a running turn before its next tool call, never only from the
+/// next run (roll lowers a bot's turn that read outside text, docs/code/bots.md "Its own
+/// sandbox"): a session that takes it in the running turn (Claude) has it at once; a turn that
+/// takes its policy at its start (Codex) is interrupted and the run goes on in a new turn under
+/// it; a provider that only takes modes at its start (Pi) goes on in a new session that has it.
+#[tokio::test]
+async fn a_lower_mode_reaches_a_running_turn_before_its_next_tool_call() {
+    let live = manual("claude", Capabilities { mode_switch: true, ..Capabilities::default() });
+    live.modes_reach_running_turn(true);
+    let per_turn = manual("codex", Capabilities { mode_switch: true, ..Capabilities::default() });
+    let restarts = manual("pi", Capabilities::default());
+    let w = World::new(vec![live.clone(), per_turn.clone(), restarts.clone()]).await;
+    let lower = |thread: &ThreadId| Command::ThreadConfigure {
+        thread: thread.clone(),
+        title: None,
+        provider: None,
+        model: None,
+        effort: None,
+        options: Default::default(),
+        runtime_mode: Some(RuntimeMode::AutoEdit),
+        interaction_mode: None,
+    };
+    let lowered = |c: &Call| matches!(c, Call::Send(t) if t.starts_with("roll lowered this thread's runtime mode to auto_edit"));
+    for (provider, fake) in [("claude", &live), ("codex", &per_turn), ("pi", &restarts)] {
+        let thread = w.thread(provider, Some("go"), false).await;
+        let first = fake.session(0).await;
+        assert_eq!(first.config.runtime_mode, RuntimeMode::FullAccess);
+        w.wait_thread(&thread, |t| t.status == ThreadStatus::Running).await;
+        assert_eq!(w.run(lower(&thread)).await, Reply::Ok);
+        match provider {
+            "claude" => {
+                let calls = first.wait_calls(|c| c.contains(&Call::SetModes(RuntimeMode::AutoEdit, InteractionMode::Default))).await;
+                assert!(!calls.contains(&Call::Interrupt), "{calls:?}");
+            }
+            "codex" => {
+                let calls = first.wait_calls(|c| c.iter().any(lowered)).await;
+                let at = |p: &dyn Fn(&Call) -> bool| calls.iter().position(p).unwrap();
+                assert!(
+                    at(&|c| *c == Call::SetModes(RuntimeMode::AutoEdit, InteractionMode::Default)) < at(&|c| *c == Call::Interrupt) && at(&|c| *c == Call::Interrupt) < at(&lowered),
+                    "{calls:?}"
+                );
+                assert_eq!(per_turn.sessions().len(), 1);
+            }
+            _ => {
+                let second = fake.session(1).await;
+                assert!(first.calls().contains(&Call::Interrupt) && first.calls().contains(&Call::Close));
+                assert_eq!((second.config.runtime_mode, second.config.resume.as_deref()), (RuntimeMode::AutoEdit, Some(first.native())));
+                assert!(second.wait_calls(|c| c.iter().any(lowered)).await.iter().any(lowered));
+            }
+        }
+        // The same run goes on.
+        let t = w.wait_thread(&thread, |t| t.runtime_mode == RuntimeMode::AutoEdit).await;
+        assert_eq!((t.status, t.run_count), (ThreadStatus::Running, 1), "{provider}");
+    }
+}
+
 #[tokio::test]
 async fn forks_carry_a_summary_and_the_files_of_their_run() {
     let fake = manual("codex", Capabilities::default());

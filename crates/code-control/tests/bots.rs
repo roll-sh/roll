@@ -552,8 +552,9 @@ async fn a_readers_mention_starts_nothing() {
 const PATIENCE: std::time::Duration = std::time::Duration::from_secs(60);
 
 /// acme's machine, a fake daemon with Claude: it records every command, starts a bot's run on
-/// `bot.start` (a new thread, or the session's own on a later turn), and ends a run when the
-/// test says (`finish`) or when it's interrupted.
+/// `bot.start` (a new thread, or the session's own on a later turn), makes a thread on
+/// `thread.create`, keeps each thread's runtime mode as it was sent (`thread.configure` changes
+/// it), and ends a run when the test says (`finish`) or when it's interrupted.
 struct Home {
     machine: String,
     commands: Arc<Mutex<Vec<(String, Command)>>>,
@@ -741,7 +742,7 @@ impl Home {
                             Command::BotStart { gateway: Some(g), .. } if g.sealed.is_none() && lost_keys.load(Ordering::SeqCst) => {
                                 Reply::Error(agent_proto::ReplyError { code: agent_proto::ErrorCode::KeyGone, message: format!("the model gateway's key {} isn't kept on this machine", g.client) })
                             }
-                            Command::BotStart { thread, private_to, project, .. } => {
+                            Command::BotStart { thread, private_to, project, runtime_mode, .. } => {
                                 let t = thread.as_ref().map_or_else(|| format!("thr_bot{n}"), |t| t.0.clone());
                                 let ordinal = { let k = runs.entry(t.clone()).or_insert(0); *k += 1; *k };
                                 let r = format!("run_{t}_{ordinal}");
@@ -749,6 +750,7 @@ impl Home {
                                 if let Some(p) = private_to {
                                     kept["private_to"] = json!(p);
                                 }
+                                kept["runtime_mode"] = json!(runtime_mode.unwrap_or(RuntimeMode::AutoEdit));
                                 // A new thread with no checkout is in the daemon's own `leads` project.
                                 if thread.is_none() && project.is_none() {
                                     kept["project"] = json!("prj_leads");
@@ -757,6 +759,18 @@ impl Home {
                                 private.lock().unwrap().insert(t.clone(), kept);
                                 send(&out, &seq, vec![kept_private(thread_json(&t, "running", Some(&r), ordinal), &private), run_json(&r, &t, ordinal, "running")]);
                                 Reply::Created { id: t }
+                            }
+                            Command::ThreadCreate { runtime_mode, .. } => {
+                                let t = format!("thr_made{}", commands.lock().unwrap().iter().filter(|(_, c)| matches!(c, Command::ThreadCreate { .. })).count());
+                                private.lock().unwrap().insert(t.clone(), json!({ "runtime_mode": runtime_mode }));
+                                send(&out, &seq, vec![kept_private(thread_json(&t, "idle", None, 0), &private)]);
+                                Reply::Created { id: t }
+                            }
+                            Command::ThreadConfigure { thread, runtime_mode: Some(mode), .. } => {
+                                if let Some(kept) = private.lock().unwrap().get_mut(&thread.0) {
+                                    kept["runtime_mode"] = json!(mode);
+                                }
+                                Reply::Ok
                             }
                             Command::RunInterrupt { thread, .. } => {
                                 let k = runs.get(&thread.0).copied().unwrap_or(1);
@@ -1338,7 +1352,8 @@ async fn a_chat_still_works_when_the_org_forbids_a_local_checkout() {
 /// a bot's turn, and the threads it starts there, run in `full_access` (docs/code/bots.md, "Its own
 /// sandbox"); the same turn on another machine, the bot's token outside a turn, its later threads
 /// once it read outside text, and an untrusted turn on its own sandbox (a mention, whose prompt
-/// fences the change's text) stay clamped.
+/// fences the change's text) stay clamped. Once it reads outside text, its threads already in
+/// `full_access` (its own and one it made) are sent `auto_edit`, and its chat says so.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_bots_sandbox_is_identified_by_its_machine() {
     use code_control::agents::sandbox::{BackendConfig, ExternalBackend};
@@ -1403,6 +1418,27 @@ async fn a_bots_sandbox_is_identified_by_its_machine() {
     w.a.code.db.sql().execute("UPDATE work_items SET outside = 1 WHERE id = ?", [item.as_str()]).unwrap();
     let read = mcp_call(&w.a, &token, "get_work", json!({ "work": item })).await;
     assert_eq!(read["isError"], false, "{read}");
+    // The threads already in full_access drop to auto_edit, the running one too (as roll, never
+    // the agent); the one on another machine never had it.
+    let lowered = |c: &(String, Command)| match &c.1 {
+        Command::ThreadConfigure { thread, runtime_mode: Some(RuntimeMode::AutoEdit), title: None, provider: None, model: None, .. } => Some(thread.0.clone()),
+        _ => None,
+    };
+    for n in 1..=2 {
+        home.nth("thread.configure", n).await;
+    }
+    let mut to: Vec<String> = home.sent("thread.configure").iter().filter_map(lowered).collect();
+    to.sort();
+    to.dedup();
+    assert_eq!(to, ["thr_bot1", "thr_made1"]);
+    assert!(other.sent("thread.configure").is_empty());
+    let receipt = w
+        .chat_with_until("ana", "rev", "the turn says it was lowered", |v| {
+            v["turns"].as_array().into_iter().flatten().flat_map(|t| t["actions"].as_array().into_iter().flatten()).any(|a| a["kind"] == "turn.lowered")
+        })
+        .await;
+    let says: Vec<&Value> = receipt["turns"].as_array().unwrap().iter().flat_map(|t| t["actions"].as_array().unwrap().iter()).filter(|a| a["kind"] == "turn.lowered").collect();
+    assert_eq!((says.len(), says[0]["text"].as_str()), (1, Some("read outside text: commands ask from now on")));
     let (s, v) = w.a.req("POST", &on(&home.machine), Some(create("own-3", None)), Some(&token)).await;
     assert_eq!(s, StatusCode::OK, "{v}");
     assert_eq!(mode(home.nth("thread.create", 2).await), RuntimeMode::AutoEdit, "after outside text");

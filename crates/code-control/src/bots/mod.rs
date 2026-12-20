@@ -21,6 +21,7 @@ pub(crate) mod goals;
 pub(crate) mod home_update;
 pub(crate) mod inbox;
 pub(crate) mod limits;
+pub(crate) mod lower;
 pub(crate) mod manage;
 pub(crate) mod memory;
 pub(crate) mod platform;
@@ -389,6 +390,9 @@ pub(crate) const COLUMNS: &[(&str, &str, &str)] = &[
     ("bot_memory", "untrusted", "INTEGER NOT NULL DEFAULT 0"),
     ("bot_memory", "confirmed_by", "TEXT"),
     ("bot_turns", "untrusted", "INTEGER"),
+    // When the turn's token read outside text and its threads in full_access were lowered to
+    // auto_edit (`bots::lower`; "Its own sandbox"), unix ms.
+    ("bot_turns", "lowered_at", "INTEGER"),
     // Routines that run unattended to the end (§5.12): the repo a routine's turns check out, its
     // standing approvals (`[Standing]`), and the routine a turn runs for (kept by its carry-ons).
     ("bot_schedules", "repo_id", "TEXT"),

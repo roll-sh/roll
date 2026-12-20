@@ -246,6 +246,9 @@ pub struct FakeProvider {
     missing: std::sync::atomic::AtomicBool,
     /// The provider [`Script::Orchestrate`] sessions started from now on delegate to.
     delegate_to: Mutex<Option<String>>,
+    /// Sessions started from now on take a mode change in the running turn
+    /// ([`Session::modes_reach_running_turn`]), as Claude's do.
+    live_modes: AtomicBool,
     /// What each native conversation of [`Script::Orchestrate`] delegated and heard back.
     orchestrations: Mutex<HashMap<String, Arc<Mutex<Orchestration>>>>,
 }
@@ -294,7 +297,13 @@ impl FakeProvider {
             missing: std::sync::atomic::AtomicBool::new(false),
             delegate_to: Mutex::new(None),
             orchestrations: Mutex::new(HashMap::new()),
+            live_modes: AtomicBool::new(false),
         })
+    }
+
+    /// Sessions started from now on take a mode change in the running turn, as Claude's do.
+    pub fn modes_reach_running_turn(&self, on: bool) {
+        self.live_modes.store(on, Ordering::SeqCst);
     }
 
     /// [`Script::Orchestrate`] sessions started from now on name this provider in
@@ -447,6 +456,7 @@ impl Provider for FakeProvider {
                 orchestration,
                 delegate_to: self.delegate_to.lock().unwrap().clone(),
                 changed: self.changed.clone(),
+                live_modes: self.live_modes.load(Ordering::SeqCst),
             }),
         };
         sessions.push(session.clone());
@@ -481,6 +491,8 @@ struct Inner {
     orchestration: Arc<Mutex<Orchestration>>,
     delegate_to: Option<String>,
     changed: Arc<Notify>,
+    /// [`FakeProvider::modes_reach_running_turn`] when it started.
+    live_modes: bool,
 }
 
 impl FakeSession {
@@ -1309,6 +1321,10 @@ impl Session for FakeSession {
     async fn set_modes(&self, runtime: RuntimeMode, interaction: InteractionMode) -> anyhow::Result<()> {
         self.record(Call::SetModes(runtime, interaction));
         Ok(())
+    }
+
+    fn modes_reach_running_turn(&self) -> bool {
+        self.inner.live_modes
     }
 
     async fn rollback(&self, turns: u32) -> anyhow::Result<()> {

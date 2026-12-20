@@ -311,6 +311,14 @@ pub trait Session: Send + Sync {
     /// otherwise the orchestrator restarts the session with `resume`.
     async fn set_modes(&self, runtime: RuntimeMode, interaction: InteractionMode) -> anyhow::Result<()>;
 
+    /// Whether [`Session::set_modes`] also holds the turn that's running, before its next tool
+    /// call: Claude Code's `set_permission_mode`, or an ACP agent's permissions and terminals that
+    /// the daemon answers by the mode. Otherwise (Codex and OpenCode take their policy with each
+    /// turn) a lowered mode restarts the turn ([`crate::orchestrator`]'s lowering).
+    fn modes_reach_running_turn(&self) -> bool {
+        false
+    }
+
     /// Drop the last `turns` turns from the native conversation. Only called when
     /// `capabilities().rollback` and the provider's style is [`RollbackStyle::DropTurns`].
     async fn rollback(&self, turns: u32) -> anyhow::Result<()>;
