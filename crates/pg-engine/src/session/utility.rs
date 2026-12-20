@@ -6,7 +6,7 @@ use crate::catalog::quote_ident;
 use crate::error::{Error, Result, code};
 use crate::sql::binder::ast::{const_str, inner};
 use crate::sql::binder::{Binder, Clause, resolve_type_name};
-use crate::sql::expr::eval;
+use crate::sql::expr::{Expr, eval};
 use crate::sql::plan::OutCol;
 use crate::txn::Isolation;
 use crate::types::{DataType, Value};
@@ -620,12 +620,20 @@ impl Session {
         let cat = self.state.db.catalog();
         let path = self.state.search_path();
         let mut types = Vec::new();
+        // (A parameter declared as a domain (or an array of one) is of that type: its value is
+        // checked as EXECUTE coerces it, a bare `$n` reads as the domain, and
+        // pg_prepared_statements names it; as a Parse message's parameter oids are kept.)
+        let mut domains = Vec::new();
         for a in &s.argtypes {
             let Some(NodeEnum::TypeName(tn)) = inner(a) else {
                 continue;
             };
             // (PrepareQuery keeps the type's oid alone: `numeric(5,2)` takes 123.456 whole.)
-            types.push(resolve_type_name(&cat, &path, tn)?.0.without_typmod());
+            let (t, d) = resolve_type_name(&cat, &path, tn)?;
+            if let Some(d) = d {
+                domains.push((types.len(), d));
+            }
+            types.push(t.without_typmod());
         }
         let query = s
             .query
@@ -645,6 +653,7 @@ impl Session {
             plans: Default::default(),
             lit: None,
         };
+        p.plans.lock().param_oids = domains.clone();
         // SELECT ... INTO: its parameters are the query's.
         let select_into = match p.stmt.as_ref().and_then(inner) {
             Some(NodeEnum::CreateTableAsStmt(c)) if c.is_select_into => c.query.as_deref().cloned(),
@@ -669,6 +678,7 @@ impl Session {
                 plans: Default::default(),
                 lit: None,
             };
+            q.plans.lock().param_oids = domains;
             self.infer_params = true;
             self.defer_procs = true;
             let b = self.bound(&q, &stmt, &[]);
@@ -690,6 +700,15 @@ impl Session {
                     if !is_select_into {
                         p.plans.lock().fixed_result = Some(super::result_row(&b.cols));
                     }
+                    // (And the domains it gave parameters it typed: `VALUES ($1)` into a
+                    // domain column.)
+                    let mut plans = p.plans.lock();
+                    for d in &b.param_domains {
+                        if !plans.param_oids.iter().any(|(j, _)| *j == d.0) {
+                            plans.param_oids.push(*d);
+                        }
+                    }
+                    drop(plans);
                     b.params.clone()
                 }
                 Err(e) => {
@@ -768,11 +787,19 @@ impl Session {
             )));
         }
         let types = p.param_types.clone();
+        let domains = p.plans.lock().param_oids.clone();
         let values = self.with_ctx(&[], |ctx| {
             let mut b = Binder::new(ctx, Vec::new());
             let mut out = Vec::new();
             for (i, (n, t)) in s.params.iter().zip(&types).enumerate() {
                 let e = b.bind_scalar(n, Clause::ExecuteParam)?;
+                let domain = domains.iter().find(|(j, _)| *j == i).map(|(_, d)| *d);
+                // (A parameter of a domain: the expression as bound kept, a literal's position
+                // found by its text.)
+                let (e, lit) = match domain {
+                    Some(_) => (e.clone(), Some(e)),
+                    None => (e, None),
+                };
                 let given = e.ty();
                 let e = b.coerce_assign(e, t, "parameter").map_err(|err| {
                     if err.code == code::DATATYPE_MISMATCH {
@@ -793,6 +820,16 @@ impl Session {
                         err
                     }
                 })?;
+                // (EvaluateParams coerces to the parameter's type: a domain's constraints.)
+                // (A string literal for an array of a domain is checked as the array's input
+                // reads it, an error pointing at it.)
+                let e = match (domain, &lit) {
+                    (Some(d), Some(lit)) => match b.literal_domain_check(lit, e, Some(d))? {
+                        e @ Expr::CoerceToDomain(..) => e,
+                        e => b.domain_check(e, d)?,
+                    },
+                    _ => e,
+                };
                 out.push(eval(&e, &[], ctx)?);
             }
             Ok(out)
@@ -835,6 +872,7 @@ impl Session {
         let mut values = params.to_vec();
         let mut ctas = None;
         let mut ctas_types = Vec::new();
+        let mut ctas_domains = Vec::new();
         // EXPLAIN DECLARE: the cursor's plan (`bound_as`).
         let mut declare = false;
         // (Which statement it explains, asked of the tree where it is: only one read as
@@ -876,6 +914,7 @@ impl Session {
                         .ok_or_else(|| crate::error::unsupported("EXPLAIN of this statement"))?;
                     c.query = Some(Box::new(q.clone()));
                     ctas_types = p.param_types.clone();
+                    ctas_domains = p.plans.lock().param_oids.clone();
                     prepared = Some(p);
                     values = v;
                 }
@@ -1003,7 +1042,7 @@ impl Session {
                     // CREATE TABLE AS runs for real; its own binding of the query is the one
                     // the counters belong to.
                     Some(node) if !ctas_types.is_empty() => {
-                        crate::session::ddl::execute_with_params(ctx, node, &ctas_types).map(|_| ())
+                        crate::session::ddl::execute_with_params(ctx, node, &ctas_types, &ctas_domains).map(|_| ())
                     }
                     Some(node) => crate::session::ddl::execute(ctx, node, "").map(|_| ()),
                     None => crate::exec::run_discard(&plan.0, ctx),

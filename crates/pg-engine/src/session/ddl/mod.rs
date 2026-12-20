@@ -220,9 +220,11 @@ pub fn execute_with_params(
     ctx: &ExecCtx,
     node: &NodeEnum,
     params: &[crate::types::DataType],
+    param_domains: &[(usize, u32)],
 ) -> Result<String> {
     let mut d = Ddl::new(ctx, "");
     d.params = params.to_vec();
+    d.param_domains = param_domains.to_vec();
     d.run(node)
 }
 
@@ -299,6 +301,9 @@ pub(crate) struct Ddl<'c, 'a> {
     pub sql: &'c str,
     /// The types of `$n` in the statement (CREATE TABLE AS EXECUTE: the prepared one's).
     pub params: Vec<crate::types::DataType>,
+    /// Those of them of a domain type (the prepared statement's `param_oids`): a bare `$n`
+    /// is a column of the domain.
+    pub param_domains: Vec<(usize, u32)>,
     /// Changing a typed table as part of ALTER TYPE ... CASCADE (its own column changes are
     /// refused otherwise).
     pub typed_cascade: bool,
@@ -385,6 +390,7 @@ impl<'c, 'a> Ddl<'c, 'a> {
             type_rebuilds: Vec::new(),
             stat_rebuilds: Vec::new(),
             params: Vec::new(),
+            param_domains: Vec::new(),
             creating_foreign: None,
             defer_generated: None,
             defer_defaults: None,
@@ -1419,6 +1425,7 @@ impl<'c, 'a> Ddl<'c, 'a> {
     fn binder(&self) -> Binder<'c, 'a> {
         let mut b = Binder::new(self.ctx, self.params.clone());
         b.cat = Arc::new(self.cat.clone());
+        b.param_domains = self.param_domains.clone();
         b
     }
 

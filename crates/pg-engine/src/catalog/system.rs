@@ -5836,21 +5836,15 @@ fn generate_raw(table: SysTable, ctx: &ExecCtx, only: Option<u32>, out: &mut Out
             for (name, text, at, from_sql, p) in ctx.sess.prepared_list.borrow().iter() {
                 let (params, result, generic, custom) = p.listing();
                 let (params, generic, custom) = (&params, &generic, &custom);
-                let types = |ts: &[DataType]| {
-                    arr(
-                        DataType::Regtype,
-                        ts.iter().map(|t| o(type_oid(cat, t))).collect(),
-                    )
+                let types = |ts: &[crate::session::ResultType]| {
+                    arr(DataType::Regtype, ts.iter().map(|(t, d)| o(d.unwrap_or_else(|| type_oid(cat, t)))).collect())
                 };
                 out.push(vec![
                     nm(name),
                     nm(text),
                     Value::Timestamptz(*at),
                     types(params),
-                    result
-                        .as_deref()
-                        .map(|r| arr(DataType::Regtype, r.iter().map(|(t, d)| o(d.unwrap_or_else(|| type_oid(cat, t)))).collect()))
-                        .unwrap_or(N),
+                    result.as_deref().map(types).unwrap_or(N),
                     b(*from_sql),
                     i8v(*generic as i64),
                     i8v(*custom as i64),

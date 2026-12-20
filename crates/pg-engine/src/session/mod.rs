@@ -197,15 +197,25 @@ pub(crate) fn missing_statement(name: &str, routine: &'static str) -> Error {
 impl Prepared {
     /// What pg_prepared_statements shows of it besides its name and text: parameter types,
     /// result types (when known), generic and custom plans made.
-    pub fn listing(&self) -> (Vec<DataType>, Option<Vec<ResultType>>, u64, u64) {
+    /// pg_prepared_statements' parameter_types (a parameter's domain, if it is of one),
+    /// result_types (none for a statement that returns no rows), generic_plans and
+    /// custom_plans.
+    pub fn listing(&self) -> (Vec<ResultType>, Option<Vec<ResultType>>, u64, u64) {
         let plans = self.plans.lock();
         let result = self
             .bound
             .lock()
             .as_ref()
             .map(|b| result_types(&b.3.cols))
-            .or_else(|| plans.cols.clone());
-        (self.param_types.clone(), result, plans.generic, plans.custom)
+            .or_else(|| plans.cols.clone())
+            .filter(|r| !r.is_empty() || matches!(self.stmt.as_ref().and_then(inner), Some(NodeEnum::SelectStmt(_))));
+        let params = self
+            .param_types
+            .iter()
+            .enumerate()
+            .map(|(i, t)| (t.clone(), plans.param_oids.iter().find(|(j, _)| *j == i).map(|(_, o)| *o)))
+            .collect();
+        (params, result, plans.generic, plans.custom)
     }
 }
 
@@ -1860,8 +1870,9 @@ impl Session {
                 ctas.query = prep.stmt.clone().map(Box::new);
                 let node = NodeEnum::CreateTableAsStmt(Box::new(ctas));
                 let types = prep.param_types.clone();
+                let domains = prep.plans.lock().param_oids.clone();
                 let tag = self.with_ctx(&values, |ctx| {
-                    ddl::execute_with_params(ctx, &node, &types)
+                    ddl::execute_with_params(ctx, &node, &types, &domains)
                 })?;
                 // The prepared query runs (with no rows WITH NO DATA): a SELECT's tag.
                 let skip = c.into.as_ref().is_some_and(|i| i.skip_data);
