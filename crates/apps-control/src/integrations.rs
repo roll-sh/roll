@@ -1207,16 +1207,29 @@ pub trait Resources: Send + Sync {
     /// login), its variables as the link's (`DATABASE_URL`…) and `kept` what
     /// [`Resources::unbranch`] deletes. It returns only once the copy is masked (roll previews'
     /// `Engine::masked_branch`): anything that can't be (the project's settings unread, a mask
-    /// failing) is an error and leaves no branch. `kept` is JSON, and says `"masked": true` only
-    /// when that masking ran; a branch without it (a node with no roll previews: a full copy)
-    /// keeps its environment protected for members (`Store::env_protected`).
+    /// failing) is an error and leaves no branch. A resource the project's previews leave out
+    /// (`skip`, or a data mode its kind hasn't) is [`Branch::LeftOut`], never an error. `kept` is
+    /// JSON (`id`, `name`), and holds `"masked": {"fields": <n>, "rules": "<digest>"}` only when
+    /// roll previews said what it masked and under which rules; a branch without it (a node with
+    /// no roll previews: a full copy; a kind nothing masks) keeps its environment protected for
+    /// members (`Store::env_protected`, which also asks [`Resources::mask_digest`]).
     /// None: this kind has no branches.
-    async fn branch(&self, _project: &str, _kind: LinkKind, _ref: &str, _name: &str) -> anyhow::Result<Option<Minted>> {
+    async fn branch(&self, _project: &str, _kind: LinkKind, _ref: &str, _name: &str) -> anyhow::Result<Option<Branch>> {
         Ok(None)
     }
-    /// Delete what [`Resources::branch`] made, once no environment uses it.
+    /// Delete what [`Resources::branch`] made, once no environment uses it. A `kept` with a
+    /// `name` and no `id` is a branch a stopped process may have made but never recorded: the one
+    /// of that name, if there is one.
     async fn unbranch(&self, _kind: LinkKind, _ref: &str, _kept: &str) -> anyhow::Result<()> {
         Ok(())
+    }
+    /// The digest of the rules a branch of `kind` resource `ref` in workspace project `project`
+    /// would be masked under now (roll previews' `Engine::mask_digest`). A branch counts as masked
+    /// only while the digest it was masked under is this one (`Store::env_protected`). Read on
+    /// every check, so it's cheap (a settings read and a hash) and never fails loudly: None (roll
+    /// previews away, or not saying) means no branch of it counts as masked.
+    fn mask_digest(&self, _project: &str, _kind: LinkKind, _ref: &str) -> Option<String> {
+        None
     }
     /// What ends a login of a data copy's own on a linked Postgres database
     /// (`crate::data_copy`), said before the login is made: the copy records it first, so a
@@ -1404,6 +1417,16 @@ pub struct StreamRecord {
     pub key: Option<Vec<u8>>,
     pub value: Option<Vec<u8>>,
     pub headers: Vec<(String, Vec<u8>)>,
+}
+
+/// What [`Resources::branch`] did for one environment's link (no `Debug`: a branch's variables
+/// are its credentials).
+pub enum Branch {
+    /// A branch of its own: its variables and what deletes it.
+    Made(Minted),
+    /// The project's previews leave the resource out (why, for the environment's log): the
+    /// environment gets no copy of it, never production's.
+    LeftOut(String),
 }
 
 /// Credentials a link made for itself: its variables, and what revoking them needs.
