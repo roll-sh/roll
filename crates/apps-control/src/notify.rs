@@ -20,7 +20,7 @@ use serde_json::{Value, json};
 use std::sync::Arc;
 
 /// What a target can ask for; a new one gets the two that need someone.
-pub const EVENTS: [&str; 48] = [
+pub const EVENTS: [&str; 49] = [
     "deploy.started",
     "deploy.failed",
     "deploy.base_updated",
@@ -77,6 +77,9 @@ pub const EVENTS: [&str; 48] = [
     // Who signed in to a gated environment, and who was turned away (for a SIEM; not by default).
     "visit.admitted",
     "visit.denied",
+    // The addresses services' outbound connections leave from changed (`crate::egress_ips`; not
+    // by default): an allowlist that names the old ones needs the new.
+    "apps.egress_ips.changed",
     // Every `audit.*` entry (who changed what), for a SIEM's webhook; never an on-call page.
     "audit",
 ];
@@ -932,6 +935,15 @@ impl Apps {
                 } else {
                     (format!("{project}: spending limit reached"), format!("${usd:.2} this month reached the ${limit:.2} limit: its services are stopped until the limit is raised or the month ends."))
                 }
+            }
+            "apps.egress_ips.changed" => {
+                let list = |k: &str| e.data[k].as_array().map(|a| a.iter().filter_map(Value::as_str).collect::<Vec<_>>().join(", ")).filter(|l| !l.is_empty());
+                let body = match (list("ips"), list("was")) {
+                    (Some(now), Some(was)) => format!("Services here now connect out from {now} (it was {was}). Update any allowlist that names the old addresses."),
+                    (Some(now), None) => format!("Services here connect out from {now}: add them to any allowlist your databases or partners keep."),
+                    (None, _) => "This server no longer names the addresses services connect out from (ROLL_APPS_EGRESS_IPS): don't rely on the ones it named.".to_string(),
+                };
+                ("roll's outbound IPs changed".to_string(), body)
             }
             "spend.spike" => {
                 let (project, usd, usual) = (e.data["project_name"].as_str().unwrap_or("a project"), e.data["usd"].as_f64().unwrap_or(0.0), e.data["usual_usd"].as_f64().unwrap_or(0.0));

@@ -761,7 +761,10 @@ approve its own lead's plan and set its budget aside). A chat button a person pr
 is their session (rolld's gate acts for them). Each route refuses a bot first with its own code,
 then any other token with `403 needs_session`, "… needs your signed-in session: <page>", after it
 found what it acts on (who can't see it still gets its 404): `Code::person_decides`, reading
-`api::Via`. rolld's gate refuses the same rows first (`session_only` in roll-access's catalogue,
+`api::Via`. A call through roll's MCP server (`/v1/mcp` or `/v1/code/mcp`, or either's on the
+repo's owner after a fleet's forward) is never the person, on their session or the operator's
+token too (`Via::McpServer`): an agent may be driving the open session. rolld's gate refuses the
+same rows first (`session_only` in roll-access's catalogue,
 docs/permissions.md). The emergency stops stay any writer's, tokens too: stopping is the safe
 direction.
 
@@ -1435,7 +1438,9 @@ staging" has to finish without anyone there. Five things make that work.
     and then deploy them. So a standing approval is set on each run's platform grant as what it
     is (`Store::set_standing`, roll-access's `flow::Standing`). It answers a rule's ask about
     exactly the service's own deploy (docs/mcp.md, "A service's own deploy"), and nothing else
-    the run might do there. It never answers the flow guard, unusual behaviour or a quota. The
+    the run might do there. For the service's own deploy it also answers the flow guard's hold on
+    acting after outside text (the run read an issue, then deploys people's code with people's
+    settings). It never answers data going out, unusual behaviour or a quota. The
     grant still acts within the maker's rights, decided again on every request (docs/permissions.md,
     "Within").
   - **A person's yes, in their session.** Only its person, signed in, adds one (403
@@ -1487,7 +1492,9 @@ staging" has to finish without anyone there. Five things make that work.
      its `bot_inbox` row: the durable wake-up, never the broadcast channel. That happens in the
      write that answers the card, or in the one that follows a decision made elsewhere (the
      approvals page, chat, the CLI). Its words are roll's: "@ana approved <what> (approval apr_…).
-     Make that call again now with approval apr_…, then finish the task and report." It continues
+     Make the <tool> call again now with exactly the same arguments as before and approval apr_…,
+     then finish the task and report." A flow guard's approval is bound to the call's arguments,
+     so a reworded call (another comment's text) gets `approval_mismatch` and asks again. It continues
      the parked turn's conversation (same thread, same checkout, same routine), and carries its
      flow marks.
   4. A yes that came while the turn still ran, and that the turn never used (roll-access still
@@ -2746,6 +2753,7 @@ org's records. All of it is `crates/code-control/src/bots/profile.rs`.
 | --- | --- | --- | --- |
 | Preferences | `person_profile` (`kind: preference`) | the person in their session; a bot's turn in their own chat, **pending** until they confirm | the person; their bots **only in their own chat** with them (their own bots always, an org's while `other_bots`), confirmed ones only |
 | Notes | `person_profile` (`kind: note`) | the same, except an org's bot after reading its org's private data (`org_private`, below) | the person; a bot only in their own chat, when it asks (`read_my_profile`), and only a bot that reads their preferences (their own always, an org's while `other_bots`), confirmed ones only |
+| Facts (what their own bot learned) | `person_profile` (`kind: fact`, `learned_seq`) | their own bot's turn for them, at once with no card, from a turn that holds nothing untrusted; the person edits them | the person; every turn of **their own bot working for them** whose run is theirs alone and holds no outside text, in their own space and in an org |
 | Secrets | roll secrets: the person's own workspace project, kept by id (`person_profile_settings.secrets_project`), environment `profile` | the person themselves, set as any secret (the dashboard's field in their session, or `roll secrets set`) | as roll secrets decides: they're its only member |
 
 **What's private, and where preferences apply.** A bot's run is mirrored (its prompt is
@@ -2755,6 +2763,35 @@ bots, never into a mention, a routine, a goal, any other person's turn or anothe
 bot (whose home is that person's machine). The turn records how many it loaded
 (`loaded.preferences`), never the text. The per-person parts of the prompt come last, after the
 repo's files.
+
+**What their own bot learns about their setup** (the user's request, 2026-12-20: "your bot remembers
+your setup across chats and orgs (repos, services, preferences) so you stop repeating yourself;
+private to you, editable on your profile"). A fact is one short line about the person's setup:
+which of their repos is which, a service, project or database the bot made for them, their stack,
+a convention they stated, the org they work in.
+- **Learned without asking.** `save_to_profile` with `{kind: "fact", text}` keeps it at once (201
+  `{status: "learned", entry}`, no card, no receipt; the same words again refresh the one kept, 200).
+  Only the person's own bot working for them (`owner_user` is the turn's principal; 403
+  `not_personal` for an org's bot or another person's turn), in any of its turns for them (their
+  chat, a mention of it in an org's repo, a routine), from a turn that holds nothing untrusted by its
+  row or its token's live flow-guard mark (403 `untrusted_turn`; the flow guard holds `POST
+  …/profile` as for any write). At most 280 bytes (413), never a secret's shape (400 `looks_secret`: a
+  roll credential's or a well-known key's prefix, a private key, a long run of letters and digits);
+  the prompt says names and choices only, never code or what a file says.
+- **Read by every turn of their own bot for them**, last in the prompt with the rest of the
+  person's part (`## What you know about @ana's setup`, each with its id, so the bot forgets one
+  that's wrong with `forget_from_profile` and keeps the new one), and by `read_my_profile`
+  (`facts`, `facts_off`): only when the run is theirs alone in the agents mirror (their chat, or a
+  bot that isn't public: `private_to`) and its prompt holds no outside text. An org's bot, another
+  person's turn (a teammate asking their public bot) and a turn on an outsider's issue, change or
+  comment get none. The turn records how many it loaded (`loaded.facts`), never the text.
+- **Bounded.** At most 40 (`FACTS`): past that, the one learned longest ago goes (`learned_seq`, one
+  `db.write` with the insert). They don't count toward the person's own 200 entries.
+- **The person's.** Their profile page lists them (newest learned first, which bot learned each and
+  when), each editable (`PATCH`: the words become theirs) and forgettable (kept a week in
+  `forgotten`), and "Forget everything" (`DELETE /v1/code/me/profile?kind=fact`, their session only)
+  deletes them all at once, for good. Start fresh in a chat clears the conversation, not this: the
+  page says so.
 
 **Connections.** `save_to_profile` with `{kind: "connection", service}` (a known server: `linear`)
 or `{kind: "connection", url, name?}` makes a card in the person's own chat ("Connect your Linear",
@@ -2851,6 +2888,24 @@ Decisions (2026-12-17, review 2026-12-18):
 - **Notes stay out of the prompt.** A note is something the person keeps, not an instruction.
 - **A bot's note about the org's work goes in `remember`, not the profile.** The prompt says so: the
   profile is never a way to carry an org's code or knowledge out of it.
+
+Decisions (2026-12-20, facts):
+- **Facts need no yes, preferences still do.** A fact is the bot's own working knowledge of the
+  person's setup, read only by their own bot (whose instructions are theirs), so no org's admin can
+  plant one through it; asking each time is what the user asked to stop. A preference is read by an
+  org's bot too, so it stays a card.
+- **Their own bot only, in a run that's theirs alone.** A prompt is mirrored where its run is (a
+  public personal bot's mention is in the org's mirror; an org's bot's run is the org's), so facts go
+  only where nobody else reads them. In an org's repo the private personal bot's thread is already
+  `private_to` its person (§4.7), so facts follow them there.
+- **Outside text neither writes nor reads them.** Writing: an outsider's words would become a
+  standing belief. Reading: a turn steered by an outsider shouldn't hold a list of the person's
+  repos and services to repeat.
+- **Short lines, not notes, and no card after a private read.** A fact names things; the prompt
+  and the 280-byte cap keep code and contents out. A personal bot's write after reading an org's
+  private data isn't stopped (its person reads that data anyway), and the person sees every fact.
+- **Forget everything is for good.** One forget keeps a week like any other; the whole list's
+  forget is the person's explicit "erase", in their session only, so nothing of it is kept.
 
 ---
 
@@ -3111,7 +3166,8 @@ Where the build differs from this design, both here and in `http-api.md`:
   as of the turn's own start, a fresh hour per run. While it keeps `untrusted`, its message is
   fenced as data (§7.8), not its maker's words, and it doesn't run at all: words written after
   outside text wait, paused, for its person to confirm them (§5.12). Its maker saving it in their
-  signed-in session clears them; a token's later change keeps them.
+  signed-in session clears them; a token's later change keeps them, and so does their session's call
+  through roll's MCP server (§4.2: an agent may be driving the session; decided 2026-12-19, gap review 17).
 - A bot's turn hands the provider roll code's MCP server as `roll`, and a worker's (not a lead's)
   the daemon's orchestrator server as `agents` beside it when `agents_per_turn` isn't 0 (§5.13):
   it hands work to bots through roll code (§5.10, §5.11) and starts agents on its home through the

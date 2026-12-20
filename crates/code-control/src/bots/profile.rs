@@ -17,6 +17,14 @@
 //!   in the bot owner's audit log.
 //! - **Forgetting** (the person's `DELETE`, a bot's forget) keeps the entry a week, restorable
 //!   (`…/restore`, a receipt's Undo); then it's gone.
+//! - **Facts** about their setup (their repos and which is which, what a bot made for them, their
+//!   stack and conventions, the org they work in) are kept by their own bot as it learns them, with
+//!   no card: short ([`FACT_MAX`]), never a secret's shape, never from a turn holding outside text,
+//!   at most [`FACTS`] (the one learned longest ago goes first). Every turn of their own bot working
+//!   for them reads them, in their own space and in an org, when its run is theirs alone in the
+//!   mirror and its prompt holds no outside text ([`loads_facts`]); an org's bot, another person's
+//!   turn and an untrusted turn never do. Start fresh in a chat leaves them; the person edits,
+//!   forgets, or forgets all of them on their profile page.
 //! - **Secrets** never pass through here: `save_to_profile` with kind `secret` opens a card naming
 //!   the person's own roll secrets project ([`crate::ProfileSecrets`]: made on first use, kept by
 //!   id, never one with other members), and the card is `saved` only once the key is there.
@@ -27,7 +35,7 @@ use crate::api::{Body, Via};
 use crate::db::now;
 use crate::model::OwnerKind;
 use crate::{Caller, Code, Error, Result, new_id};
-use axum::extract::{Path, State};
+use axum::extract::{Path, Query, State};
 use axum::http::{HeaderMap, StatusCode};
 use axum::routing::{get, patch, post, put};
 use axum::{Json, Router};
@@ -41,7 +49,8 @@ pub(crate) const SCHEMA: &str = r#"
 -- A person's own profile (bots.md §7.9): what their bots follow and keep for them. `person` is
 -- their roll code owner; `source` `{"kind":"person"}` or `{"kind":"turn","bot":…,"turn":…}`;
 -- `pending` a bot's write the person hasn't confirmed (never loaded); `forgotten_at` a forget (the
--- person's or a bot's), undone for a week (`…/restore`, a bot's receipt), then deleted.
+-- person's or a bot's), undone for a week (`…/restore`, a bot's receipt), then deleted;
+-- `learned_seq` a fact's place in the order its person's bots learned it (newest highest).
 CREATE TABLE IF NOT EXISTS person_profile (
     id TEXT PRIMARY KEY,
     person TEXT NOT NULL,
@@ -52,7 +61,8 @@ CREATE TABLE IF NOT EXISTS person_profile (
     updated_at INTEGER NOT NULL,
     forgotten_at INTEGER,
     pending INTEGER NOT NULL DEFAULT 0,
-    confirmed_at INTEGER
+    confirmed_at INTEGER,
+    learned_seq INTEGER
 );
 CREATE INDEX IF NOT EXISTS person_profile_person ON person_profile (person, kind, created_at);
 -- `secrets_project`: the roll secrets project of their profile's secrets, by id (never by name);
@@ -77,6 +87,10 @@ pub(crate) const LOAD_MAX: usize = 8 << 10;
 pub(crate) const PENDING_MAX: i64 = 20;
 /// The most open profile cards (confirm and secret) a person has (429 `too_many_cards`).
 pub(crate) const CARDS_MAX: i64 = 10;
+/// The most one learned fact holds: a line about the person's setup, not a note.
+pub(crate) const FACT_MAX: usize = 280;
+/// The most facts a person's bots keep for them: past it, the one learned longest ago goes.
+pub(crate) const FACTS: i64 = 40;
 /// How long a claim to make a person's profile project holds before another call may take it.
 const CLAIM_S: i64 = 60;
 /// The longest secret's name a bot may ask for.
@@ -94,7 +108,7 @@ const PAGE: &str = "/dashboard/settings/profile";
 
 pub(crate) fn routes() -> Router<Arc<Code>> {
     Router::new()
-        .route("/v1/code/me/profile", get(show).post(add))
+        .route("/v1/code/me/profile", get(show).post(add).delete(forget_all))
         .route("/v1/code/me/profile/settings", put(settings))
         .route("/v1/code/me/profile/{id}", patch(edit).delete(remove))
         .route("/v1/code/me/profile/{id}/confirm", post(confirm))
@@ -126,7 +140,7 @@ fn entry_json(code: &Code, r: &code_sql::Row<'_>) -> code_sql::Result<Value> {
 /// person's own view.
 fn list(code: &Code, person: &str, kind: &str, pending: bool) -> Result<Vec<Value>> {
     Ok(code.db.sql().query(
-        &format!("SELECT {COLS} FROM person_profile WHERE person = ? AND kind = ? AND forgotten_at IS NULL AND (? = 1 OR pending = 0) ORDER BY created_at DESC, id DESC LIMIT ?"),
+        &format!("SELECT {COLS} FROM person_profile WHERE person = ? AND kind = ? AND forgotten_at IS NULL AND (? = 1 OR pending = 0) ORDER BY COALESCE(learned_seq, 0) DESC, created_at DESC, id DESC LIMIT ?"),
         params![person, kind, pending as i64, ENTRIES],
         |r| entry_json(code, r),
     )?)
@@ -181,6 +195,29 @@ pub(crate) fn reads_profile(code: &Code, bot: &BotRow, person: &str, in_chat: bo
     in_chat && person != OPERATOR && (theirs || (!bot.personal() && other_bots(code, person)))
 }
 
+/// Whether `bot` is `person`'s own, working for them: the only bot that learns and reads their facts.
+fn own_bot(bot: &BotRow, person: &str) -> bool {
+    person != OPERATOR && bot.owner_user.as_deref() == Some(person)
+}
+
+/// Whether a turn of `bot` for `person` reads their facts: their own bot, in a run that's theirs alone
+/// in the agents mirror (their chat, or a bot that isn't public: `turn.rs`'s `private_to`), with no
+/// outside text (`untrusted`: what its prompt carried, or its token read since).
+pub(crate) fn loads_facts(bot: &BotRow, person: &str, in_chat: bool, untrusted: bool) -> bool {
+    own_bot(bot, person) && (in_chat || bot.visibility != "public") && !untrusted
+}
+
+/// Whether a fact's text has a secret's shape: a roll credential, a well-known key's prefix, a
+/// private key, or one long unbroken run of letters and digits. A secret goes to a card, never here.
+fn looks_secret(text: &str) -> bool {
+    const PREFIXES: [&str; 11] = ["sk-", "sk_live_", "ghp_", "gho_", "ghs_", "github_pat_", "glpat-", "xoxb-", "xoxp-", "AKIA", "AIza"];
+    text.contains("-----BEGIN")
+        || text.split(|c: char| !(c.is_ascii_alphanumeric() || matches!(c, '+' | '/' | '=' | '_' | '-'))).any(|w| {
+            roll_auth::credentials::SECRET_PREFIXES.iter().chain(PREFIXES.iter()).any(|p| w.starts_with(p) && w.len() > p.len() + 8)
+                || (w.len() >= 32 && w.chars().any(|c| c.is_ascii_digit()) && w.chars().any(|c| c.is_ascii_alphabetic()))
+        })
+}
+
 fn body_kind(b: &Value, allowed: &[&str]) -> Result<String> {
     b.get("kind").and_then(Value::as_str).filter(|k| allowed.contains(k)).map(str::to_string).ok_or_else(|| Error::Invalid(format!("kind is one of {}", allowed.join(", "))))
 }
@@ -206,7 +243,7 @@ fn purge(c: &code_sql::Conn<'_>, person: &str) -> code_sql::Result<()> {
 fn insert(c: &code_sql::Conn<'_>, id: &str, person: &str, kind: &str, text: &str, source: &Value, pending: bool) -> Result<()> {
     let t = now();
     purge(c, person)?;
-    let n: i64 = c.query_row("SELECT COUNT(*) FROM person_profile WHERE person = ? AND pending = ?", params![person, pending as i64], |r| r.get(0))?;
+    let n: i64 = c.query_row("SELECT COUNT(*) FROM person_profile WHERE person = ? AND pending = ? AND kind <> 'fact'", params![person, pending as i64], |r| r.get(0))?;
     if pending && n >= PENDING_MAX {
         return Err(Error::Coded(429, "too_many_pending", format!("The profile has {PENDING_MAX} entries waiting for its person's yes: they answer those first ({PAGE}).")));
     }
@@ -264,7 +301,8 @@ fn person(code: &Code, caller: &Caller) -> Result<String> {
 
 fn profile_json(code: &Code, person: &str) -> Result<Value> {
     Ok(json!({
-        "preferences": list(code, person, "preference", true)?, "notes": list(code, person, "note", true)?, "forgotten": forgotten(code, person)?,
+        "preferences": list(code, person, "preference", true)?, "notes": list(code, person, "note", true)?, "facts": list(code, person, "fact", false)?,
+        "forgotten": forgotten(code, person)?,
         "other_bots": other_bots(code, person),
         "secrets": secrets_project(code, person).map(|p| json!({ "project": p, "environment": SECRETS_ENV })),
     }))
@@ -346,6 +384,20 @@ async fn remove(State(code): S, caller: Caller, Path(id): Path<String>) -> Resul
         return Err(Error::NotFound(format!("profile entry {id}")));
     }
     withdraw_card(&code, &id);
+    push(&code, &p);
+    Ok(StatusCode::NO_CONTENT)
+}
+
+/// `DELETE /v1/code/me/profile?kind=fact` (→ 204): the person, in their session, forgets everything
+/// their bots learned about their setup, at once and for good (no week to restore: it's their
+/// explicit "forget everything"). Their preferences and notes stay.
+async fn forget_all(State(code): S, caller: Caller, via: Via, Query(q): Query<std::collections::HashMap<String, String>>) -> Result<StatusCode> {
+    let p = person(&code, &caller)?;
+    if q.get("kind").map(String::as_str) != Some("fact") {
+        return Err(Error::Invalid("kind=fact: forgetting everything is for what your bots learned; forget a preference or a note one at a time".into()));
+    }
+    code.person_decides(&caller, via, "Forgetting everything your bots learned", PAGE)?;
+    code.db.sql().execute("DELETE FROM person_profile WHERE person = ? AND kind = 'fact'", [p.as_str()])?;
     push(&code, &p);
     Ok(StatusCode::NO_CONTENT)
 }
@@ -459,12 +511,77 @@ fn may_write(code: &Code, me: &BotCaller, person: &str, headers: &HeaderMap) -> 
     Ok(())
 }
 
+/// Learns and forgets facts: only the person's own bot working for them (403 `not_personal`), in any
+/// of its turns for them, from a turn that holds nothing untrusted (403 `untrusted_turn`).
+fn may_learn(code: &Code, me: &BotCaller, person: &str, headers: &HeaderMap) -> Result<()> {
+    let name = code.owner_name_of(person);
+    if !own_bot(&me.bot, person) {
+        return Err(Error::Coded(403, "not_personal", format!("Only @{name}'s own bots keep what they learn about @{name}'s setup: @{} is {}'s.", me.bot.handle, code.owner_name_of(&me.bot.owner_id))));
+    }
+    if let Some(what) = turn_untrusted(code, me, headers)? {
+        return Err(Error::Coded(403, "untrusted_turn", format!("This turn read words from outside ({what}), so it keeps nothing about @{name}.")));
+    }
+    Ok(())
+}
+
+/// A fact's text: one short line ([`FACT_MAX`], 413 past it) without a secret's shape (400
+/// `looks_secret`: a secret goes to its card, kind `secret`).
+fn fact_text(b: &Value) -> Result<String> {
+    let text = b.get("text").and_then(Value::as_str).map(|t| t.split_whitespace().collect::<Vec<_>>().join(" ")).filter(|t| !t.is_empty()).ok_or_else(|| Error::Invalid("text is required".into()))?;
+    if text.len() > FACT_MAX {
+        return Err(Error::Coded(413, "too_large", format!("A fact is one short line: at most {FACT_MAX} bytes.")));
+    }
+    if looks_secret(&text) {
+        return Err(Error::Coded(400, "looks_secret", "That looks like a secret: never keep one as a fact. Ask for it with kind \"secret\" and only its name.".into()));
+    }
+    Ok(text)
+}
+
+/// A fact about the person's setup, kept without a card (201 `{status: "learned", entry}`; the same
+/// words again refresh the one kept, 200). In one write: past [`FACTS`], the facts learned longest
+/// ago go.
+fn learn(code: &Code, me: &BotCaller, person: &str, headers: &HeaderMap, b: &Value) -> Result<(StatusCode, Json<Value>)> {
+    may_learn(code, me, person, headers)?;
+    let text = fact_text(b)?;
+    let source = json!({ "kind": "turn", "bot": me.bot.id, "turn": me.turn }).to_string();
+    let fresh = new_id("ppf");
+    let (id, new) = code.db.sql().write(|c| -> code_sql::Result<(String, bool)> {
+        let t = now();
+        purge(c, person)?;
+        let known: Option<String> =
+            c.query_row("SELECT id FROM person_profile WHERE person = ? AND kind = 'fact' AND text = ? AND forgotten_at IS NULL", params![person, text], |r| r.get(0)).optional()?;
+        let seq: i64 = c.query_row("SELECT COALESCE(MAX(learned_seq), 0) + 1 FROM person_profile WHERE person = ?", [person], |r| r.get(0))?;
+        let out = match known {
+            Some(id) => {
+                c.execute("UPDATE person_profile SET source = ?, updated_at = ?, learned_seq = ? WHERE id = ?", params![source, t, seq, id])?;
+                (id, false)
+            }
+            None => {
+                c.execute(
+                    "INSERT INTO person_profile (id, person, kind, text, source, created_at, updated_at, pending, confirmed_at, learned_seq) VALUES (?, ?, 'fact', ?, ?, ?, ?, 0, ?, ?)",
+                    params![fresh, person, text, source, t, t, t, seq],
+                )?;
+                (fresh.clone(), true)
+            }
+        };
+        c.execute(
+            "DELETE FROM person_profile WHERE person = ? AND kind = 'fact' AND forgotten_at IS NULL AND id NOT IN \
+             (SELECT id FROM person_profile WHERE person = ? AND kind = 'fact' AND forgotten_at IS NULL ORDER BY learned_seq DESC LIMIT ?)",
+            params![person, person, FACTS],
+        )?;
+        Ok(out)
+    })?;
+    push(code, person);
+    Ok((if new { StatusCode::CREATED } else { StatusCode::OK }, Json(json!({ "status": "learned", "entry": entry(code, person, &id)? }))))
+}
+
 /// `GET …/bots/{handle}/profile` (→ `BotProfileRead`): in the person's own chat, their confirmed
 /// preferences and notes when this bot reads them (`[]` and `…_off` when it doesn't); elsewhere
 /// nothing of them.
-async fn bot_read(State(code): S, caller: Caller, Path((owner, handle)): Path<(String, String)>) -> Result<Json<Value>> {
+async fn bot_read(State(code): S, caller: Caller, headers: HeaderMap, Path((owner, handle)): Path<(String, String)>) -> Result<Json<Value>> {
     let (me, p) = turn_person(&code, &caller, &owner, &handle)?;
     let in_chat = me.chat.is_some();
+    let facts = loads_facts(&me.bot, &p, in_chat, turn_untrusted(&code, me, &headers)?.is_some());
     let reads = reads_profile(&code, &me.bot, &p, in_chat);
     let of = |kind| -> Result<Vec<Value>> { if reads { list(&code, &p, kind, false) } else { Ok(vec![]) } };
     Ok(Json(json!({
@@ -474,6 +591,8 @@ async fn bot_read(State(code): S, caller: Caller, Path((owner, handle)): Path<(S
         "preferences_off": !reads,
         "notes": if in_chat { Value::from(of("note")?) } else { Value::Null },
         "notes_off": !reads,
+        "facts": if facts { list(&code, &p, "fact", false)? } else { vec![] },
+        "facts_off": !facts,
     })))
 }
 
@@ -483,8 +602,11 @@ async fn bot_read(State(code): S, caller: Caller, Path((owner, handle)): Path<(S
 /// (202, the same status).
 async fn bot_save(State(code): S, caller: Caller, headers: HeaderMap, Path((owner, handle)): Path<(String, String)>, Body(b): Body) -> Result<(StatusCode, Json<Value>)> {
     let (me, p) = turn_person(&code, &caller, &owner, &handle)?;
+    let kind = body_kind(&b, &["preference", "note", "secret", "connection", "fact"])?;
+    if kind == "fact" {
+        return learn(&code, me, &p, &headers, &b);
+    }
     may_write(&code, me, &p, &headers)?;
-    let kind = body_kind(&b, &["preference", "note", "secret", "connection"])?;
     let turn = me.turn.clone().unwrap_or_default();
     if kind == "secret" {
         return secret_card(&code, me, &p, &turn, &b).await;
@@ -707,7 +829,6 @@ pub(crate) fn confirm_json(data: &Value) -> Value {
 /// chat, an entry forgotten, a receipt they can undo for a week.
 async fn bot_forget(State(code): S, caller: Caller, headers: HeaderMap, Path((owner, handle, id)): Path<(String, String, String)>) -> Result<Json<Value>> {
     let (me, p) = turn_person(&code, &caller, &owner, &handle)?;
-    may_write(&code, me, &p, &headers)?;
     let turn = me.turn.clone().unwrap_or_default();
     let kind: String = code
         .db
@@ -715,6 +836,14 @@ async fn bot_forget(State(code): S, caller: Caller, headers: HeaderMap, Path((ow
         .query_row("SELECT kind FROM person_profile WHERE person = ? AND id = ? AND forgotten_at IS NULL", params![p, id], |r| r.get(0))
         .optional()?
         .ok_or_else(|| Error::NotFound(format!("profile entry {id}")))?;
+    // A fact goes as it came, with no receipt: the person sees it among the forgotten a week.
+    if kind == "fact" {
+        may_learn(&code, me, &p, &headers)?;
+        code.db.sql().execute("UPDATE person_profile SET forgotten_at = ? WHERE person = ? AND id = ?", params![now(), p, id])?;
+        push(&code, &p);
+        return Ok(Json(json!({ "status": "forgotten" })));
+    }
+    may_write(&code, me, &p, &headers)?;
     let acting = super::manage::turn_acting(&code, &me.bot, &turn)?.ok_or_else(|| Error::Forbidden("This token's turn is gone.".into()))?;
     let action = code.db.sql().write(|c| -> Result<String> {
         c.execute("UPDATE person_profile SET forgotten_at = ? WHERE person = ? AND id = ?", params![now(), p, id])?;
@@ -745,9 +874,11 @@ pub(crate) fn undo(code: &Code, person: &str, kind: &str, id: &str) -> Result<()
 
 /// The prompt's per-person part (§7.9), for the end of the prompt: the person's confirmed
 /// preferences when this turn reads them (their own chat; newest first, at most [`LOAD_MAX`]),
-/// and how to reach their profile. The count loaded, for `loaded.preferences`.
-pub(crate) fn prompt_part(code: &Code, rights: &BotCaller, owner: &str) -> Result<(Vec<String>, usize)> {
-    let Some(p) = rights.principal.as_deref().filter(|p| *p != OPERATOR) else { return Ok((vec![], 0)) };
+/// what their own bot learned about their setup ([`loads_facts`]: `untrusted` is whether the prompt
+/// holds outside text), and how to reach their profile. The counts loaded, for `loaded.preferences`
+/// and `loaded.facts`.
+pub(crate) fn prompt_part(code: &Code, rights: &BotCaller, owner: &str, untrusted: bool) -> Result<(Vec<String>, usize, usize)> {
+    let Some(p) = rights.principal.as_deref().filter(|p| *p != OPERATOR) else { return Ok((vec![], 0, 0)) };
     let name = format!("@{}", code.owner_name_of(p));
     let mut parts = Vec::new();
     let mut n = 0;
@@ -768,6 +899,24 @@ pub(crate) fn prompt_part(code: &Code, rights: &BotCaller, owner: &str) -> Resul
         }
     }
     let handle = &rights.bot.handle;
+    let in_chat = rights.chat.is_some();
+    let mut facts = 0;
+    if loads_facts(&rights.bot, p, in_chat, untrusted) {
+        let lines: Vec<String> = list(code, p, "fact", false)?.iter().map(|e| format!("- {} ({})", e["text"].as_str().unwrap_or_default(), e["id"].as_str().unwrap_or_default())).collect();
+        facts = lines.len();
+        let known = match lines.is_empty() {
+            true => "Nothing yet.".to_string(),
+            false => format!("What you know so far, newest first:\n{}", lines.join("\n")),
+        };
+        parts.push(format!(
+            "## What you know about {name}'s setup\n\n{name}'s own, wherever they work, and only their own bots read it: {name} sees and edits it on their \
+             profile. Don't ask them again what's here. {known}\n\nWhen you learn something lasting about their setup (which of their repos is which, a \
+             service, project or database you made for them, their stack, a convention they stated, the org they work in), keep it with `save_to_profile`, \
+             kind \"fact\", owner \"{owner}\", bot \"{handle}\" and one short line (at most {FACT_MAX} bytes), without asking: it's kept at once. When one \
+             is wrong now, `forget_from_profile` its id and keep the new one. Never a secret, a key, a token or a password, and never code or what a file \
+             says: names and choices only."
+        ));
+    }
     // Their own bot connects their own tools (docs/mcp.md, "A person's own connections").
     let connect = match rights.bot.owner_user.as_deref() == Some(p) && code.platform.get().is_some() {
         true => format!(
@@ -788,5 +937,5 @@ pub(crate) fn prompt_part(code: &Code, rights: &BotCaller, owner: &str) -> Resul
         ),
         false => format!("## {name}'s profile\n\nTo keep something in {name}'s own profile, ask them to tell you in their own chat with you."),
     });
-    Ok((parts, n))
+    Ok((parts, n, facts))
 }

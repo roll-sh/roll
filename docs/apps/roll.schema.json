@@ -263,6 +263,11 @@
           "type": "boolean",
           "description": "A web service: a page loaded before a deploy keeps talking to the deployment that served it, for a day."
         },
+        "region": {
+          "type": "string",
+          "pattern": "^[a-z0-9-]{1,32}$",
+          "description": "Where it runs: one of the deployment's available regions (`roll apps regions`). Another is refused, so a file written for another deployment fails loudly. Unset: the deployment's default."
+        },
         "profiling": {
           "type": "boolean",
           "description": "Continuous profiling: the language's profiler (Node, Python) is built in and started with the instances, which push CPU and heap profiles to roll."

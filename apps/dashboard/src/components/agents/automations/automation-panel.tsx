@@ -272,7 +272,7 @@ export function AutomationPanel({ view }: { view: AutomationsView & { open: stri
         )}
         {automation?.flow_marks && (
           <p className="mb-3 rounded-lg border border-line-2 bg-raised px-3 py-2 text-[12px] text-muted">
-            Its runs start marked: {automation.flow_marks.why}.
+            {automation.flow_marks.why}
           </p>
         )}
         {tab === "settings" && automation ? (

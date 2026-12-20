@@ -46,7 +46,14 @@ token, through the same gate as any other request. So:
   ask `roll_auth::mcp::through_mcp_server`, which reads all three, so roll secrets never lets an
   agent spend a person's approved reveal on the owner either (docs/secrets.md, "Approved reveals").
   roll code's own `/v1/code/mcp` puts `McpCall` on every request its tools make too, and the
-  agents relay keeps the mark on the calls it makes for a request (`agents::code::Forward`). A hop
+  agents relay keeps the mark on the calls it makes for a request (`agents::code::Forward`). A
+  product that builds a new request to forward, rather than passing on the one it took (roll
+  search's branch of a cluster owned by another node, roll tasks' hop to its cell's leader), puts
+  the same things on it with `roll_cluster::carry`: the gate's decision, the client's address and
+  the mark. Without the decision, the owner's gate decided the hop again as a plain request, and
+  refused an OAuth connector's (MCP-only) grant there with a 401 (fixed 2026-12-19, gap review 17).
+  `/v1/code/mcp` has no decision to pass on: it is the operator's route, and no grant reaches it. A
+  hop
   without the attribute stays unmarked. A client that sends the header, or a hop with the
   attribute added after signing, gets a 401, and a forward never copies a client's header. Why:
   before 2026-12-17 only a token's call kept its mark (in its signed decision), so an agent on a
@@ -873,7 +880,11 @@ into the list in the same transaction (on the whole family).
     untrusted anyway.
 
   A person saving it in their signed-in session (or the operator's own token) clears what it
-  keeps: they've read what it says. A clean token's change keeps what was kept. Routines and
+  keeps: they've read what it says. Not their session's call through roll's MCP server, or the
+  operator token's (`Code::in_person` is false wherever `roll_auth::mcp::through_mcp_server`
+  holds, as rolld's gate refuses such a call a `session_only` route): an agent may be driving the
+  session, so the routine or automation keeps its marks (decided 2026-12-19, gap review 17). A
+  clean token's change keeps what was kept. Routines and
   automations made by clean tokens don't change, and a marked one is held only where a run would
   send private data somewhere public.
 
@@ -919,8 +930,21 @@ settings) or where they send (a bucket's notifications and replication), never f
   anyone (`*`), or loosens or removes the bucket's own public access block. Only those fields are
   read. `POST /v1/storage/buckets/{name}/rules` with the `public-read` or `authenticated-read`
   preset counts too (decided 2026-12-19, gap review 17; it has no tool yet, so a tool added later
-  is held from the start). Only `/v1/storage` and its tools are guarded: the S3 API is S3's own wire, and roll never
-  parses it for the guard.
+  is held from the start). So does a `storage_update_bucket` whose policy lets another storage
+  account read the bucket (decided 2026-12-20, gap review 18): an `Allow` naming an account, user,
+  role, key or canonical id outside the bucket's own account. Principals must exist, so that's an
+  account on the same roll, which on a shared deployment is another tenant. Only storage knows the
+  bucket's own account, so the gate asks it (`Row::bucket_policy`, rolld's `bucket-policy` check,
+  over the same hop as below; it fails closed the same way). Conditions aren't weighed. Only
+  `/v1/storage` and its tools are guarded: the S3 API is S3's own wire, and roll never parses it
+  for the guard.
+- A project's previews settings that send data out of roll (decided 2026-12-20, previews review
+  5): `PUT /v1/previews/projects/{project}/settings` with `access: "public"` (every preview's pages
+  are anyone's) or a masking rule set to `keep` (a column of a preview's branch handed out
+  unmasked; since #3067 everything that looks like people's data is masked by default, and `keep`
+  is the only way to unmask it). Only `access` and the masking rules are read; settings that set
+  neither, or lower them, aren't held. Neither is an argument of `previews_set_rules` (a person
+  sets them in the dashboard), so a tool added later is held from the start.
 - A request whose text lands somewhere anyone reads (`Row::lands`, `catalog::Lands`). Only the
   request's targets and their visibility decide, never its text. roll code's own MCP server holds
   the same routes (`code_control::mcp_flow::LANDS`, kept equal by rolld's tests):
@@ -932,12 +956,14 @@ settings) or where they send (a bucket's notifications and replication), never f
   - `code_change_bot` on a public bot when it sets `handle`, `display_name`, `role` or `avatar`
     (`roll_auth::mcp::PUBLIC_BOT_FIELDS`), which anyone reads at `GET /v1/code/owners/{owner}/bots`
     (resolver `public-bot`). A members-only bot isn't held, and neither is a change of its model.
-  - A write to a bucket anyone may read now (`Lands::Bucket`, resolver `public-bucket`: its
-    `public` flag, a public policy or a public ACL, a public access block not weighed):
-    `storage_write_object`, `storage_restore_object` and `storage_branch_bucket`. Only the node
-    that holds storage's metadata has the store, so any other node asks it over a signed hop
-    (`StorageNode::anyone_reads`; decided 2026-12-19). A check that fails or takes longer than 2
-    seconds counts as public (fails closed). A private bucket isn't held on any node.
+  - A write to a bucket anyone outside its own storage account may read now (`Lands::Bucket`,
+    resolver `public-bucket`: its `public` flag, a public policy or a public ACL, or a policy or
+    ACL that names another account (decided 2026-12-20, gap review 18), a public access block not
+    weighed): `storage_write_object`, `storage_restore_object` and `storage_branch_bucket`. Only
+    the node that holds storage's metadata has the store, so any other node asks it over a signed
+    hop (`StorageNode::readers`; decided 2026-12-19). A check that fails or takes longer than 2
+    seconds counts as public (fails closed), and so does an owner from before `readers`. A bucket
+    only its own account reads isn't held on any node.
   - `storage_presign` (`Lands::BucketOr`, decided 2026-12-19): a presigned GET, which is the
     default, gives a link that anyone holding it can open, so it counts whatever the bucket. A
     presigned PUT is a write to its bucket, so it counts only when that bucket is public. Only
@@ -1043,7 +1069,11 @@ tool's `approval_pending` answer (`flow`). The audit row's decision is `ask (flo
   fronted tools that look the same name up, or send to the same route), or the same tool with other
   arguments, can't spend it: it asks for its own, and sending the approval's id answers
   `approval_mismatch`. Decided 2026-12-19 (gap review 17), after one tool's yes was spent by
-  another, which then passed for the hour.
+  another, which then passed for the hour. The answer names the tool the approval was for, never
+  its arguments: "apr_… was asked for code_enable_hook with other arguments: make that same call
+  again, or ask for a new approval" (or "…, not this tool: …" from another tool). It's said only
+  to the grant that asked; the approval never covers other arguments. Decided 2026-12-20 (gap
+  review 18).
 - Approving runs the call once and lets the same call (the tool, the same arguments and the
   resource it's about) through for that grant for the guard's hour (`flow_passes`, written in the
   same write that uses the approval). What passes is kept on the approval when it asks

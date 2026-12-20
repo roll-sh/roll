@@ -76,6 +76,10 @@ pub struct Via {
     noted: Mutex<Vec<(&'static str, Option<Value>)>>,
     /// Another node ran it (and recorded it).
     elsewhere: AtomicBool,
+    /// What a forward of it to the cluster's owner carries (`roll_cluster::carry`: the gate's
+    /// decision, the client's address, whether it came through roll's MCP server), so the owner
+    /// doesn't decide it again as a plain request ([`carried`]).
+    carried: Extensions,
 }
 
 tokio::task_local! {
@@ -98,7 +102,9 @@ impl Via {
             (None, None) if roll_auth::Operator::on(ext) || address.is_some() => (OPERATOR.to_string(), None, None),
             (None, None) => (SYSTEM.to_string(), None, None),
         };
-        Via { actor, actor_name, token, address, audit: roll_auth::Audit::on(ext), relayed, noted: Mutex::new(Vec::new()), elsewhere: AtomicBool::new(false) }
+        let mut carried = Extensions::new();
+        roll_cluster::carry(ext, &mut carried);
+        Via { actor, actor_name, token, address, audit: roll_auth::Audit::on(ext), relayed, noted: Mutex::new(Vec::new()), elsewhere: AtomicBool::new(false), carried }
     }
 
     /// Whether the cluster's IP allowlist lets this request through to the cluster's API: as it
@@ -148,6 +154,12 @@ pub fn note(action: &'static str, detail: Option<Value>) {
 /// The address the running request came from, for a call that hands it on to another node.
 pub fn address() -> Option<IpAddr> {
     current().and_then(|v| v.address)
+}
+
+/// What a forward of the running request to the cluster's owner carries, for the request built
+/// to forward it (`roll_cluster::carry`).
+pub fn carried() -> Option<Extensions> {
+    current().map(|v| v.carried.clone())
 }
 
 /// The running request was answered by the cluster's owner, another node: its entry is there.
