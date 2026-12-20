@@ -180,7 +180,7 @@ pub fn automations() -> Vec<Automation> {
             flow_marks: Some(FlowMarksKept {
                 untrusted: Some("list_comments, text by someone outside".into()),
                 private: Some("get_work".into()),
-                why: "made or changed by a token that had read outside text (list_comments, text by someone outside) and private data (get_work): each run starts with that, until a person saves it in their signed-in session".into(),
+                why: "A token that had read outside text (list_comments, text by someone outside) and private data (get_work) saved this, so roll's flow guard holds each run as it would that token. Save it yourself to clear that.".into(),
             }),
             secrets: vec!["EXAMPLE_TOKEN".into(), "SIGNING".into()],
             ..automation(2, AutomationSpec { concurrency: Concurrency::Skip, ..spec("Nightly triage", Trigger::Schedule { cron: "0 3 * * 1-5".into(), timezone: "Europe/Budapest".into() }) })

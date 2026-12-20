@@ -173,6 +173,18 @@ export function dayOf(t: number): string {
   return d.toLocaleDateString("en-US", { weekday: "short", month: "short", day: "numeric", ...(d.getFullYear() === new Date().getFullYear() ? {} : { year: "numeric" }) });
 }
 
+/** A region as people read it: a node that names none is "This server". */
+export function regionName(id: string): string {
+  return id === "local" ? "This server" : id;
+}
+
+/** Where an environment runs and where the databases it links are, for the overview: "us-east-1 · Postgres in us-east-1". */
+export function regionLine(env: { region?: string; databases_in?: { kind: string; region: string }[] }): string {
+  const kinds: Record<string, string> = { postgres: "Postgres" };
+  const where = [...new Set((env.databases_in ?? []).map((d) => `${kinds[d.kind] ?? d.kind} in ${regionName(d.region)}`))];
+  return [regionName(env.region ?? "local"), ...where].join(" · ");
+}
+
 export function since(t: number, now = Date.now()) {
   const s = Math.max(0, Math.floor((now - t) / 1000));
   if (s < 45) return "just now";

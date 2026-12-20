@@ -1114,6 +1114,11 @@ pub struct Run {
     /// the rollout, not beside it. A rollback is never held. Changing it is a deploy.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub block_on: Option<Severity>,
+    /// Where it runs (Railway's, Render's, Fly's regions): one of `GET /v1/apps/regions`'
+    /// `available` ([`crate::region`]); unset, the deployment's default. An environment may set
+    /// its own.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub region: Option<String>,
 }
 
 /// A count of matching log lines a minute ([`Run::log_metrics`]).
@@ -1608,8 +1613,8 @@ pub enum RedisLength {
 }
 
 /// The run settings an environment may set for itself (Railway's per-environment settings):
-/// its size and scale, never what it runs.
-pub const ENV_RUN_FIELDS: [&str; 7] = ["min_instances", "max_instances", "cpu", "memory_mb", "concurrency", "suspend_after_s", "sleep_after_s"];
+/// its size, scale and region, never what it runs.
+pub const ENV_RUN_FIELDS: [&str; 8] = ["min_instances", "max_instances", "cpu", "memory_mb", "concurrency", "suspend_after_s", "sleep_after_s", "region"];
 
 /// A gradual rollout (Vercel's rolling releases, Cloud Run's traffic splits): the new
 /// deployment takes each of `steps` percent of requests for `step_s` seconds, next to the old
@@ -1850,6 +1855,7 @@ impl Default for Run {
             push: Vec::new(),
             sidecars: Vec::new(),
             block_on: None,
+            region: None,
             slo: None,
             metrics: None,
             schedule_scale: Vec::new(),
@@ -2152,6 +2158,9 @@ impl Run {
         if self.drain_s.is_some_and(|d| !(1..=300).contains(&d)) {
             return bad("drain_s is 1–300");
         }
+        if self.region.as_deref().is_some_and(|r| !crate::region::well_formed(r)) {
+            return bad("region is a region's id (1–32 of a-z, 0-9 and -), as GET /v1/apps/regions lists them");
+        }
         if self.affinity && self.kind != RunType::Web {
             return bad("affinity is for a web service");
         }
@@ -2425,6 +2434,8 @@ pub struct EnvironmentSummary {
     pub needs_deploy: bool,
     /// A preview's (made for a branch or a pull request, deleted with it).
     pub ephemeral: bool,
+    /// Where it runs: its own `run.region`, else its service's, else the deployment's default.
+    pub region: String,
 }
 
 /// A link credential a deployment of the environment still runs with, revoked at `at` whatever
@@ -2652,6 +2663,21 @@ pub struct Environment {
     pub freeze: Option<crate::freeze::Freeze>,
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub frozen: bool,
+    /// Which its `region` is: `"environment"`, `"service"` or `"default"`.
+    pub region_from: &'static str,
+    /// Where the databases it links are, for those whose product says (Postgres).
+    pub databases_in: Vec<crate::region::DataRegion>,
+    /// One of them is in another region than it (each request to it crosses regions).
+    pub far_from_data: bool,
+    /// The addresses its outbound connections leave from (a closed environment's: its egress
+    /// proxy's, which dials from the node), as `GET /v1/apps/egress-ips` lists them; empty when
+    /// the node doesn't say ([`crate::egress_ips`]).
+    pub egress_ips: Vec<String>,
+    /// They stay as they are until an `apps.egress_ips.changed` says otherwise.
+    pub egress_stable: bool,
+    /// `"node"`, or `"proxy"` for a closed environment: its code's connections leave through its
+    /// egress proxy, from the same addresses.
+    pub egress_source: &'static str,
     /// What its code may reach: anything (`open`), or roll and the listed hosts (`roll`).
     pub egress: Egress,
     /// Hosts its egress proxy refused lately (its code tried them; they aren't listed).

@@ -431,6 +431,15 @@ impl Principals {
     }
 }
 
+/// A name an `Allow`'s principals give ([`Policy::allows_others`]).
+#[derive(Clone, Copy, Debug)]
+pub(crate) enum Named<'a> {
+    /// An `AWS` principal: an account id, an IAM or STS ARN, a roll access key id (`*` too).
+    Aws(&'a str),
+    /// A `CanonicalUser` principal (lowercase hex).
+    Canonical(&'a str),
+}
+
 /// A parsed bucket policy.
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) struct Policy {
@@ -815,6 +824,19 @@ impl Policy {
             }
         }
         out
+    }
+
+    /// Whether an `Allow` reaches past the bucket's own account (roll's flow guard: what's
+    /// written there is theirs to read): anyone (`*`, a stored `NotPrincipal`, the developer API's
+    /// anonymous role), or an `AWS` or `CanonicalUser` principal `own` doesn't vouch for as the
+    /// bucket's account's own. Conditions aren't weighed (fail closed). Other developer API roles
+    /// are the bucket's own app's callers, and `Federated` principals never match an S3 request.
+    pub(crate) fn allows_others(&self, own: impl Fn(Named<'_>) -> bool) -> bool {
+        self.statements.iter().filter(|s| s.effect == Effect::Allow).any(|s| match (&s.principal, &s.not_principal) {
+            (Some(p @ Principals::Some { aws, canonical, .. }), _) => p.anyone() || aws.iter().any(|a| !own(Named::Aws(a))) || canonical.iter().any(|c| !own(Named::Canonical(c))),
+            (Some(Principals::Anyone), _) | (None, Some(_)) => true,
+            (None, None) => false,
+        })
     }
 
     /// S3's rule: a policy is public if it allows anyone without pinning the request to fixed

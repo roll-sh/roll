@@ -4,7 +4,8 @@ import { appsApi, formatFirewall, formatHeaders, parseAllowList, parseFirewall, 
 import { Field } from "../redis/shared";
 import { CompareSection } from "./env-compare";
 import { btn, Confirm, CopyButton, danger, input, Panel, primary, useCopy } from "../ui";
-import { clock, CPU, MEMORY, mb, since, StateBadge, SureButton, type Runner } from "./shared";
+import { clock, CPU, MEMORY, mb, regionName, since, StateBadge, SureButton, type Runner } from "./shared";
+import { OutboundIps } from "./outbound-ips";
 
 /** A private environment's token: 32 of [a-z0-9], from the browser's CSPRNG. */
 export function newAccessToken(): string {
@@ -499,6 +500,7 @@ export function EnvironmentPanel({ service, env, runner, onDeleted }: { service:
               </button>
             </div>
           )}
+          {env.egress_ips && <OutboundIps ips={env.egress_ips} stable={!!env.egress_stable} proxy={env.egress_source === "proxy"} />}
           {closed && !!env.egress_refused?.length && (
             <p className="text-[12px] text-muted">
               Refused lately: <span className="font-mono">{env.egress_refused.map((r) => (r.private ? `${r.host} (private address)` : r.host)).join(", ")}</span>
@@ -1041,6 +1043,13 @@ function OwnRun({ service, env, runner }: { service: Service; env: Environment; 
             )}
           </Field>
         ))}
+        {env.region && (
+          <Field label="Region" hint="one region here">
+            <select value={env.region} disabled aria-label="Region" className={`${input} w-full`}>
+              <option value={env.region}>{regionName(env.region)}</option>
+            </select>
+          </Field>
+        )}
       </div>
       {changed.length > 0 && (
         <div className="flex justify-end">

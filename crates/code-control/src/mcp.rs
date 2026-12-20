@@ -433,7 +433,11 @@ async fn process(m: &Mcp, headers: &HeaderMap, conn: &crate::mcp_policy::Conn, m
                 let definition = definition(name);
                 if definition.is_none() {
                     let text = format!("unknown tool {name:?}");
-                    rpc_result(id, json!({ "content": [{ "type": "text", "text": text }], "structuredContent": { "error": text, "code": "unknown_tool" }, "isError": true }))
+                    let result = json!({ "content": [{ "type": "text", "text": text }], "structuredContent": { "error": text, "code": "unknown_tool" }, "isError": true });
+                    // Logged too (an agent probing for names leaves a trace), the name cut short.
+                    let logged: String = name.chars().take(UNKNOWN_NAME_MAX).collect();
+                    audit_call(&m.code, conn, &logged, &result);
+                    rpc_result(id, result)
                 } else if !args.is_object() {
                     rpc_error(id, -32602, "arguments must be an object")
                 } else if conn.read_only && definition.is_some_and(|t| t["annotations"]["readOnlyHint"] != true) {
@@ -2089,7 +2093,7 @@ async fn call_tool(m: &Mcp, headers: &HeaderMap, name: &str, args: &Value, conn:
 /// "Audit"), as roll's own /v1/mcp's gate writes one per request: the tool, the token, the outcome,
 /// and a refusal's code and why. Never the arguments or the answer. The operator and no token have
 /// no owner to log it for. The row goes to this node's writer ([`AuditRow`]), off the call's path.
-fn audit_call(code: &Code, conn: &crate::mcp_policy::Conn, name: &str, result: &Value) {
+fn audit_call(code: &Arc<Code>, conn: &crate::mcp_policy::Conn, name: &str, result: &Value) {
     let Ok(caller) = conn.caller.as_ref() else { return };
     let (owner, bot, token) = match caller {
         Caller::Owner { id, token, .. } => (id.clone(), caller.bot().map(|b| b.bot.id.clone()), token.clone()),
@@ -2107,6 +2111,8 @@ fn audit_call(code: &Code, conn: &crate::mcp_policy::Conn, name: &str, result: &
     let refused = matches!(s["code"].as_str(), Some(crate::mcp_flow::REFUSED | crate::mcp_policy::AGENTS_ASK)) || s["refused"].is_string();
     let outcome = if result["isError"] != true {
         "ok"
+    } else if s["code"] == "unknown_tool" {
+        "unknown_tool"
     } else if refused {
         "refused"
     } else {
@@ -2127,15 +2133,20 @@ fn audit_call(code: &Code, conn: &crate::mcp_policy::Conn, name: &str, result: &
         detail["status"] = json!(status);
     }
     let row = AuditRow { owner, bot, actor, detail: detail.to_string(), at: crate::db::now() };
-    if let Some(row) = code.mcp_audit.queue(row)
-        && !write_audit(code.db.sql(), std::slice::from_ref(&row))
-    {
-        // The queue is full and the database refused the row too: wait for room (never dropped).
-        if code.mcp_audit.send(row).is_err() {
-            tracing::error!(tool = %name, "an MCP call's audit row wasn't written: the writer is gone");
+    let Some(row) = code.mcp_audit.queue(row) else { return };
+    // The queue is full: write the row on the blocking pool, and if the database refuses it too,
+    // wait there for room in the queue (never dropped). Never on the call's own worker: during an
+    // outage that would park every runtime worker, and every product with them.
+    let (code, tool) = (code.clone(), name.to_string());
+    tokio::task::spawn_blocking(move || {
+        if !write_audit(code.db.sql(), std::slice::from_ref(&row)) && code.mcp_audit.send(row).is_err() {
+            tracing::error!(%tool, "an MCP call's audit row wasn't written: the writer is gone");
         }
-    }
+    });
 }
+
+/// The longest tool name an unknown tool's `mcp.call` row keeps (characters).
+const UNKNOWN_NAME_MAX: usize = 64;
 
 /// Audit rows queued at most, and written per transaction at most.
 const AUDIT_QUEUE: usize = 4_096;
