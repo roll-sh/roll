@@ -6294,3 +6294,46 @@ async fn every_watcher_hears_past_a_page_and_only_readers() {
     }
     assert_eq!(w.a.code.fan_out_watchers().unwrap(), 0, "nothing left queued");
 }
+
+/// Repo collaborators (docs/code/collaborators.md): a person's private repo shared with another
+/// person at a level, once they accept; changed, and taken back, at once. Only the invited
+/// person answers, and nothing of the repo shows before they do.
+#[tokio::test]
+async fn a_collaborator_reaches_a_repo_once_they_accept() {
+    let w = world().await;
+    let repo = "/v1/code/repos/ana/notes";
+    assert_eq!(w.as_person("bo", "GET", repo, None).await.0, StatusCode::NOT_FOUND);
+    // Only its admins invite; never a person to their own repo.
+    assert_eq!(w.as_person("bo", "PUT", &format!("{repo}/collaborators/bo"), Some(json!({ "permission": "write" }))).await.0, StatusCode::NOT_FOUND);
+    assert_eq!(w.as_person("ana", "PUT", &format!("{repo}/collaborators/ana"), Some(json!({ "permission": "write" }))).await.0, StatusCode::BAD_REQUEST);
+    let (s, v) = w.as_person("ana", "PUT", &format!("{repo}/collaborators/bo"), Some(json!({ "permission": "write" }))).await;
+    assert_eq!((s, v["state"].as_str()), (StatusCode::OK, Some("invited")), "{v}");
+    // Invited isn't in: the repo is still a 404 to him, and his invitation says where.
+    assert_eq!(w.as_person("bo", "GET", repo, None).await.0, StatusCode::NOT_FOUND);
+    let inv = w.as_person("bo", "GET", "/v1/code/me/invitations", None).await.1;
+    assert_eq!((inv[0]["repo"].as_str(), inv[0]["permission"].as_str(), inv[0]["invited_by"].as_str()), (Some("ana/notes"), Some("write"), Some("ana")), "{inv}");
+    // Nobody else answers it.
+    assert_eq!(w.as_person("ana", "POST", &format!("{repo}/collaborators/bo/accept"), None).await.0, StatusCode::NOT_FOUND);
+    let (s, v) = w.as_person("bo", "POST", &format!("{repo}/collaborators/bo/accept"), None).await;
+    assert_eq!((s, v["state"].as_str()), (StatusCode::OK, Some("accepted")), "{v}");
+    // In: he reads it, it lists among what he reads, and he writes it; its settings stay ana's.
+    assert_eq!(w.as_person("bo", "GET", repo, None).await.0, StatusCode::OK);
+    let (s, c) = w.as_person("bo", "POST", &format!("{repo}/changes"), Some(json!({ "title": "a note", "message": "m", "files": { "n.txt": { "content": "n\n" } } }))).await;
+    assert_eq!(s, StatusCode::CREATED, "{c}");
+    assert_eq!(w.as_person("bo", "PATCH", repo, Some(json!({ "description": "mine now" }))).await.0, StatusCode::FORBIDDEN);
+    let list = w.as_person("ana", "GET", &format!("{repo}/collaborators"), None).await.1;
+    assert_eq!((list[0]["name"].as_str(), list[0]["state"].as_str()), (Some("bo"), Some("accepted")), "{list}");
+    // Read only, from his next request.
+    w.as_person("ana", "PUT", &format!("{repo}/collaborators/bo"), Some(json!({ "permission": "read" }))).await;
+    let (s, _) = w.as_person("bo", "POST", &format!("{repo}/changes"), Some(json!({ "title": "another", "message": "m", "files": { "o.txt": { "content": "o\n" } } }))).await;
+    assert_eq!(s, StatusCode::FORBIDDEN);
+    assert_eq!(w.as_person("bo", "GET", repo, None).await.0, StatusCode::OK);
+    // Taken off: a 404 again, at once.
+    assert_eq!(w.as_person("ana", "DELETE", &format!("{repo}/collaborators/bo"), None).await.0, StatusCode::NO_CONTENT);
+    assert_eq!(w.as_person("bo", "GET", repo, None).await.0, StatusCode::NOT_FOUND);
+    // Asked again and declined: nothing.
+    w.as_person("ana", "PUT", &format!("{repo}/collaborators/bo"), Some(json!({ "permission": "write" }))).await;
+    assert_eq!(w.as_person("bo", "POST", &format!("{repo}/collaborators/bo/decline"), None).await.0, StatusCode::NO_CONTENT);
+    assert_eq!(w.as_person("bo", "POST", &format!("{repo}/collaborators/bo/accept"), None).await.0, StatusCode::NOT_FOUND);
+    assert!(w.as_person("bo", "GET", "/v1/code/me/invitations", None).await.1.as_array().unwrap().is_empty());
+}

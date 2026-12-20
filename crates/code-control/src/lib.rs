@@ -36,6 +36,7 @@ pub mod squash;
 pub(crate) mod auto_land;
 pub mod releases;
 pub mod milestones;
+pub mod collaborators;
 mod secret_leaks;
 mod unstored;
 pub mod mcp;
@@ -523,7 +524,9 @@ pub enum Caller {
     /// on the request; an owner token (`rlc_…`) is its owner's alone. A bot's token
     /// (`agent:<handle>`, docs/code/bots.md §4.1) carries the bot and its rights, read on the
     /// request: it owns and manages nothing.
-    Owner { id: String, name: String, token: String, orgs: Orgs, bot: Option<Arc<bots::BotCaller>> },
+    /// `repos`: a signed-in person's accepted collaborations (docs/code/collaborators.md), by repo
+    /// id, read on the request as their orgs are; none for any other token.
+    Owner { id: String, name: String, token: String, orgs: Orgs, bot: Option<Arc<bots::BotCaller>>, repos: collaborators::RepoGrants },
     /// A review app's token: it reads the repos it's installed on (`repos`; empty: all of its
     /// owner's) and reviews their changes, nothing else.
     App { id: String, owner_id: String, name: String, repos: Arc<Vec<String>> },
@@ -1101,7 +1104,7 @@ impl Code {
             (None, true) => return Err(bots::bot_deleted()),
             (None, false) => None,
         };
-        Ok(Some(Caller::Owner { id: o.id, name: o.name, token: t.name, orgs: Orgs::default(), bot }))
+        Ok(Some(Caller::Owner { id: o.id, name: o.name, token: t.name, orgs: Orgs::default(), bot, repos: Default::default() }))
     }
 }
 
@@ -1115,7 +1118,10 @@ impl Code {
         }
         let Some(id) = &user.code_owner else { return Ok(Caller::Anonymous) };
         Ok(match self.db.owner_by_id(id)? {
-            Some(o) => Caller::Owner { id: o.id, name: o.name, token: SESSION_TOKEN_NAME.into(), orgs: self.orgs_of(&user.user)?, bot: None },
+            Some(o) => {
+                let repos = collaborators::grants_of(self, &o.id)?;
+                Caller::Owner { id: o.id, name: o.name, token: SESSION_TOKEN_NAME.into(), orgs: self.orgs_of(&user.user)?, bot: None, repos }
+            }
             None => Caller::Anonymous,
         })
     }

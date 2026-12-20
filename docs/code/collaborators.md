@@ -43,10 +43,10 @@ roll code decides its own callers (rolld's gate passes `/v1/code` and `/git` thr
   billing, bots of the owner, packages (`rolld/src/packages.rs` stays owner-level) and the GitHub
   bindings keep asking `repo_permission(caller, owner_id)`.
 - **Bots** act at the least of their own access, their asker's rights and their person's
-  (`BotCaller`, docs/code/bots.md §4.1). The asker's rights come from `person_caller`, which now
-  includes their grants, so a collaborator's own personal bot can be given the repo; an org's bot
-  never gains a repo through an asker's collaboration unless its own access lists it (its own
-  ceiling is the org's repos).
+  (`BotCaller`, docs/code/bots.md §4.1), worked out over owners' repos (`bots/access.rs`): a
+  collaboration doesn't reach a bot, a personal one included (first version; a person's bot
+  working a repo they collaborate on is a later decision). `repo_grant` answers none for a bot's
+  token.
 - **Admin as a collaborator** manages the repo's settings (`check_manage` goes through
   `permission_on`), never the owner's: that's GitHub's repo admin.
 
