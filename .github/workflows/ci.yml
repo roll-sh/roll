@@ -72,29 +72,39 @@ jobs:
           save-if: ${{ github.ref == 'refs/heads/main' }}
       - run: cargo test --locked ${{ matrix.packages }} --lib
 
-  # The server: what the smoke tests above don't build (code-control, rolld and the crates around
-  # them), so a change there needs no local compile to land. Its own job, one runner per piece.
+  # The server, which the smoke tests above don't build: code-control, rolld and the crates
+  # around them, so a change there lands with no local compile. Three runners, each one cargo
+  # command so shared crates build once with one set of features. main saves both the registry's
+  # crates (rust-cache) and roll's own crates' units (scripts/ci-workspace-cache.sh, at most one
+  # copy every six hours); a pull request rebuilds only what changed since that copy and what
+  # depends on it.
   server:
     runs-on: ubuntu-latest
-    timeout-minutes: 60
+    # A cold cache (a new Rust or a cache GitHub dropped) builds everything: about 15 minutes.
+    timeout-minutes: 25
     strategy:
       fail-fast: false
       matrix:
         include:
+          # Every test of code-control, rolld, agent-host, roll-mcp and roll-access type-checks.
           - name: check
-            run: cargo check --locked --tests -p code-control -p rolld -p agent-host -p roll-mcp -p roll-access
+            cargo: check --locked --tests -p code-control -p rolld -p agent-host -p roll-mcp -p roll-access
+          # rolld's own tests (served_names, products, the access catalogue's routes…) and
+          # docs/code/test-coverage.md against code-control's routes, tools and events.
           - name: rolld
-            run: cargo test --locked -p rolld --bins
-          - name: code-control
-            run: cargo test --locked -p code-control --test coverage_map
-          - name: access
-            run: cargo test --locked -p roll-access --test access && cargo test --locked -p roll-mcp --lib
+            cargo: test --locked -p rolld -p code-control --bins --test coverage_map
+          # roll-mcp's tools against every product's routes (no-tool.txt, no-field.txt, docs/mcp.md)
+          # and scoped tokens end to end (roll-access).
+          - name: mcp
+            cargo: test --locked -p roll-mcp -p roll-access --lib --test access
     name: server (${{ matrix.name }})
     env:
       CARGO_PROFILE_DEV_DEBUG: '0'
       CARGO_PROFILE_TEST_DEBUG: '0'
       CARGO_INCREMENTAL: '0'
       CARGO_TERM_COLOR: always
+      # MEASURING (remove before landing): this branch saves like main.
+      SAVE: ${{ github.ref == 'refs/heads/main' || github.head_ref == 'ci/server-build-gates' }}
     steps:
       - run: (cd ~/.rustup/toolchains/stable-* && cat bin/cargo bin/rustc lib/*.so* lib/rustlib/x86_64-unknown-linux-gnu/{lib/*,bin/rust-lld}) > /dev/null 2>&1 < /dev/null &
       - uses: actions/checkout@v5
@@ -105,9 +115,27 @@ jobs:
         with:
           key: ${{ matrix.name }}
           cache-on-failure: true
-      - run: df -h / && nproc
-      - run: ${{ matrix.run }}
-      - run: df -h / && du -sh target
+          save-if: ${{ env.SAVE == 'true' }}
+      - id: units
+        run: |
+          prefix="server-units-${{ matrix.name }}-$(rustc -V | cut -d' ' -f2)-"
+          echo "prefix=$prefix" >> "$GITHUB_OUTPUT"
+          echo "key=$prefix$(date -u +%Y%m%d)-$(( 10#$(date -u +%H) / 6 ))" >> "$GITHUB_OUTPUT"
+      - id: restore
+        uses: actions/cache/restore@v4
+        with:
+          path: ws-cache
+          key: ${{ steps.units.outputs.key }}
+          restore-keys: ${{ steps.units.outputs.prefix }}
+      - run: scripts/ci-workspace-cache.sh restore
+      - run: cargo ${{ matrix.cargo }}
+      - if: env.SAVE == 'true' && steps.restore.outputs.cache-hit != 'true'
+        run: scripts/ci-workspace-cache.sh keep "${{ matrix.cargo }}"
+      - if: env.SAVE == 'true' && steps.restore.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v4
+        with:
+          path: ws-cache
+          key: ${{ steps.units.outputs.key }}
 
   # Every package's types (TypeScript 7, scripts/typecheck.mjs), the dashboard's node tests, the
   # desktop app's tests and the VS Code extension's.
