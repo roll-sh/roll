@@ -1354,7 +1354,9 @@ staging" has to finish without anyone there. Five things make that work.
     and then deploy them. So a standing approval is set on each run's platform grant as what it
     is (`Store::set_standing`, roll-access's `flow::Standing`). It answers a rule's ask about
     exactly the service's own deploy (docs/mcp.md, "A service's own deploy"), and nothing else
-    the run might do there. It never answers the flow guard, unusual behaviour or a quota. The
+    the run might do there. For the service's own deploy it also answers the flow guard's hold on
+    acting after outside text (the run read an issue, then deploys people's code with people's
+    settings). It never answers data going out, unusual behaviour or a quota. The
     grant still acts within the maker's rights, decided again on every request (docs/permissions.md,
     "Within").
   - **A person's yes, in their session.** Only its person, signed in, adds one (403

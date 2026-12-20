@@ -566,7 +566,7 @@ impl Kept {
         Some(agent_proto::automation::FlowMarksKept {
             untrusted: self.untrusted.clone(),
             private: self.private.clone(),
-            why: format!("made or changed by a token that had read {read}: each run starts with that, until a person saves it in their signed-in session"),
+            why: format!("A token that had read {read} saved this, so roll's flow guard holds each run as it would that token. Save it yourself to clear that."),
         })
     }
 

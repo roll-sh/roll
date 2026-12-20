@@ -297,14 +297,20 @@ changes return an approval card. A pending card means the action still needs a d
 
 Each tool call is a row of the caller's owner's audit log (`bot_audit`, action `mcp.call`; read at
 `GET /v1/code/agents/{owner}/bots/audit` and on Settings → Bots → Audit), as `/v1/mcp`'s gate writes
-one per request: the tool, the token's name and id (`tok_…`), the outcome (`ok`, `error` or
-`refused`), the HTTP status of a failure, and a refusal's `code` (`flow_guard`, `agents_ask`,
-`credential`, `invalid_arguments`, …) and `why`. A bot's turn's calls are the bot's rows. Never the
-arguments or the answer. The operator's token, an open daemon's callers and callers with no token
-have no owner and aren't logged here. Rows are kept 90 days (roll-access's audit log's default).
+one per request: the tool, the token's name and id (`tok_…`), the outcome (`ok`, `error`,
+`refused`, or `unknown_tool` for a name the server doesn't have, cut to 64 characters, so an agent
+probing for names leaves a trace), the HTTP status of a failure, and a refusal's `code`
+(`flow_guard`, `agents_ask`, `credential`, `invalid_arguments`, …) and `why`. A bot's turn's calls
+are the bot's rows. Never the arguments or the answer. The operator's token, an open daemon's
+callers and callers with no token have no owner and aren't logged here. Rows are kept 90 days
+(roll-access's audit log's default).
 A call doesn't wait for its row: the node's writer writes what's queued in one transaction, as
-roll-access's does (`code_sql::batch`), keeps rows the database refuses until it takes them, writes
-what's left at shutdown, and the audit log read on a node shows that node's calls so far.
+roll-access's does (`code_sql::batch`), keeps rows the database refuses until it takes them, and
+writes what's left at shutdown. When its queue is full, the row is written on the blocking pool,
+and if the database refuses it too, it waits there for room: never on a runtime worker, so a
+database outage slows the audit log, not every product. The audit log read on a node first waits
+(at most 2 s) for that node's calls so far. On a fleet, a call made through another node a moment
+ago may not be in it yet.
 The one exception: a bot's turn's `save_to_profile` and `forget_from_profile` aren't the owner's
 rows. They write only the turn's own person's profile (docs/code/bots.md §7.9), which is theirs and
 never the org's record; `read_my_profile` is logged, by name, as reading the person's preferences.
