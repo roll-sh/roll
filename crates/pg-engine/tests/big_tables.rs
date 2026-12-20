@@ -266,6 +266,71 @@ fn rewrite_entries_and_constraints() {
     }
 }
 
+/// A rewrite that leaves the indexed values alone must produce the same
+/// rows through the old indexes as a rebuild under a savepoint. Include
+/// gaps in the hidden row ids, and change a rewritten row before commit.
+#[test]
+fn alter_unindexed_column() {
+    let rewritten = |savepoint| with_max_versions(500, || {
+        let dir = tempfile::tempdir().unwrap();
+        let eng = with_txn_spill_bytes(1 << 16, || open(dir.path()));
+        let mut s = eng.connect(1, "postgres", "postgres", "t").unwrap();
+        run(&mut s, "CREATE TABLE uq (id int NOT NULL, k int, v float8, payload text) WITH (autovacuum_enabled=off);
+            INSERT INTO uq SELECT i, CASE WHEN i % 11 <> 0 THEN i % 7 END, i / 2.0,
+                repeat('v', CASE WHEN i % 91 = 0 THEN 5000 ELSE i % 100 END) FROM generate_series(1, 1500) i;
+            CREATE UNIQUE INDEX uq_id ON uq (id);
+            CREATE INDEX uq_k ON uq (k DESC NULLS LAST);
+            DELETE FROM uq WHERE id % 10 = 3;
+            BEGIN;
+            ALTER TABLE uq ADD COLUMN f float8 DEFAULT random();
+            ROLLBACK");
+        assert_eq!(s.query("SELECT f FROM uq").err().unwrap().code, "42703");
+        let select = "SELECT id, ctid, v, d, length(payload) FROM uq WHERE id BETWEEN 10 AND 1400 ORDER BY id";
+        let mut inside = Vec::new();
+        run(&mut s, "SELECT setseed(0.25)");
+        for sql in ["ALTER TABLE uq ALTER COLUMN v TYPE numeric", "ALTER TABLE uq ADD COLUMN d int DEFAULT (random() * 100)::int"] {
+            run(&mut s, "BEGIN");
+            if savepoint {
+                run(&mut s, "SAVEPOINT p");
+            }
+            run(&mut s, sql);
+            if sql.contains("ADD COLUMN") {
+                let mut other = eng.connect(2, "postgres", "postgres", "t").unwrap();
+                run(&mut other, "BEGIN");
+                let busy = other.query("LOCK TABLE uq IN ROW EXCLUSIVE MODE NOWAIT");
+                assert_eq!(busy.err().unwrap().code, "55P03");
+                run(&mut other, "ROLLBACK");
+                run(&mut s, "SET LOCAL enable_seqscan = off;
+                    SET LOCAL enable_bitmapscan = off");
+                inside = rows(&mut s, select);
+                run(&mut s, "UPDATE uq SET k = 17, d = -1 WHERE id = 91;
+                    DELETE FROM uq WHERE id = 182");
+            }
+            run(&mut s, "COMMIT");
+        }
+        assert_eq!(inside.len(), 1252);
+        drop(s);
+        eng.shutdown();
+        let eng = open(dir.path());
+        let mut s = eng.connect(1, "postgres", "postgres", "t").unwrap();
+        run(&mut s, "SET enable_seqscan = off;
+            SET enable_bitmapscan = off");
+        let select_k = "SELECT id, ctid, d, length(payload) FROM uq WHERE k = 17";
+        assert!(rows(&mut s, &format!("EXPLAIN (COSTS OFF) {select}")).join("").contains("uq_id"));
+        assert!(rows(&mut s, &format!("EXPLAIN (COSTS OFF) {select_k}")).join("").contains("uq_k"));
+        let by_id = rows(&mut s, select);
+        let by_k = rows(&mut s, select_k);
+        run(&mut s, "RESET enable_seqscan;
+            SET enable_indexscan = off;
+            SET enable_indexonlyscan = off");
+        assert_eq!(by_id, rows(&mut s, select));
+        assert_eq!(by_k, rows(&mut s, select_k));
+        assert!(s.query("INSERT INTO uq (id) VALUES (91)").is_err());
+        (inside, by_id, by_k)
+    });
+    assert_eq!(rewritten(false), rewritten(true));
+}
+
 /// After ALTER, the same btree built with an always-true predicate under
 /// a savepoint goes through the general write and measure paths. Compare
 /// its pages, TIDs, duplicate keys and included NULLs after a restart.
