@@ -705,8 +705,8 @@ pub struct BotCaller {
 
 **A bot works without a grant** (the user's request: "every permission by default so I don't
 have to grant and grant"). Every bot starts with Full access: a new one from a person, the
-dashboard, the CLI, and one a Full-access bot makes in its own owner (a narrowed bot passes on
-only its current repos). Bots from before that nobody narrowed took Full access once, with an
+dashboard, the CLI, and one a Full-access bot makes in its own owner (a narrowed bot, or one making a
+bot in another owner, passes on only its current repos; that bot's admins turn Full access on). Bots from before that nobody narrowed took Full access once, with an
 `access` audit row (`access::full_by_default`): narrowed is a selected repo, a `PUT …/access`, a
 selection at creation (`"mode":"selected"` in the `created` row, since #2961) or being made by a
 narrowed bot; only an empty selection from before #2961 (a `created` row with no mode) counts as
@@ -1728,9 +1728,11 @@ didn't name it:
 - **Its own sandbox** (`bots::own_sandbox`) moves to the server's current sandbox image
   (`sandbox::api::update_image`, the same move as **Update**, in `bot_audit` as `sandbox.updated`
   by `roll`) when nothing runs on it, or once its threads are done and it hosts no pool turn:
-  never under work. The turn is held meanwhile (`home_updating`): "Updating @rollie's sandbox to
-  roll's current version. The turn starts once it's back.", and starts once the new daemon's hello
-  names the feature.
+  never under work. An asleep sandbox is woken as a command wakes it (`sandbox/wake.rs`): it boots
+  the new image only then and never says hello on its own (found 2026-12-20: @rollie's asleep
+  sandbox waited the whole 10 minutes, then said hello 3 s after its turn's command woke it). The
+  turn is held meanwhile (`home_updating`): "Updating @rollie's sandbox to roll's current version.
+  The turn starts once it's back.", and starts once the new daemon's hello names the feature.
 - **A person's machine** (or another sandbox) is theirs: the turn runs without the feature, and its
   prompt says the one line to pass on ("…runs an older roll without roll's platform tools: update
   roll there and run `roll agent up` again."), with no platform block.
@@ -3039,7 +3041,10 @@ Where the build differs from this design, both here and in `http-api.md`:
   (`private_to`, §5.13): the relay gives them to nobody else. The machine is still the org's, and
   a shell on it reads its disk.
 - `needs_input` ends the turn as `done` with the reason `needs_input`; the question is its answer,
-  and a `question` request.
+  and a `question` request, except in a chat whose person already sent their next message (it
+  waits as a turn): that turn goes on in the same conversation, so no card asks again what the
+  reply says, and the chat doesn't wait for a reply it has. The chat shows a question once: a card
+  whose question is its turn's reply keeps only its title and what answers it.
 - `reason_text` is stored: a chat has no tracking comment, so it's where the end's words are.
 - `409 session_open` names the open session in its message (there's no field for it).
 - `live.step` is the step it's running, or null while it thinks or writes; `display` is `working`

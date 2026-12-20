@@ -769,7 +769,15 @@ impl Code {
                 kept.extend(edit_tracking(self, c, &mut promised, tc, &tracking)?);
             }
             // A question (§2.1): the person who asked answers it, else whoever started the session.
-            if end.reason.as_deref() == Some("needs_input") {
+            // In a chat whose person already said something after it (their next turn waits), that
+            // turn goes on in the same conversation: a card would ask again what's already said.
+            let went_on = s.subject_kind == "chat"
+                && c.query_row(
+                    "SELECT EXISTS (SELECT 1 FROM bot_turns n JOIN bot_turns t ON t.id = ? WHERE n.session_id = t.session_id AND n.seq > t.seq AND n.origin = 'chat' AND COALESCE(n.asked_by, '') = COALESCE(t.asked_by, '') AND n.state IN ('queued', 'held'))",
+                    [t.id.as_str()],
+                    |r| r.get::<_, bool>(0),
+                )?;
+            if end.reason.as_deref() == Some("needs_input") && !went_on {
                 let started_by: String = c.query_row("SELECT started_by FROM bot_sessions WHERE id = ?", [s.id.as_str()], |r| r.get(0))?;
                 let who = t.asked_by.clone().filter(|a| !a.starts_with("bot_") && a != super::OPERATOR).unwrap_or(started_by);
                 let payload = json!({ "title": format!("@{} needs your answer", bot.handle), "body": end.answer.clone().unwrap_or_default(), "options": [], "data": {} });
