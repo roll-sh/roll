@@ -24,8 +24,9 @@ export function ProfilePage() {
 
 /**
  * What a person's bots keep for them (docs/code/bots.md §7.9), on their own profile page and
- * nowhere else: the preferences every turn of theirs reads, the notes a bot reads only when asked
- * in their own chat, and the names of the secrets they keep. Each is forgotten from its row (a
+ * nowhere else: what their own bots learned about their setup, the preferences every turn of theirs
+ * reads, the notes a bot reads only when asked in their own chat, and the names of the secrets they
+ * keep. Facts and entries are edited in place. Each is forgotten from its row (a
  * secret after a confirm); whether other people's bots read the preferences is one switch. Live on
  * their own stream (`profile`); read again when the stream comes back, and slowly while it's down.
  */
@@ -58,7 +59,7 @@ export function BotsKeep({ handle }: { handle: string }) {
   return (
     <section id="bots" className="rise scroll-mt-16">
       <h2 className="text-[15px] font-semibold tracking-[-0.03em]">What your bots keep for you</h2>
-      <p className="mt-0.5 text-[12.5px] text-muted">Yours wherever you work: no org sees it. Bots save these when you ask them to remember something about you.</p>
+      <p className="mt-0.5 text-[12.5px] text-muted">Yours wherever you work: no org sees it. Your own bots learn your setup as they go; any bot saves what you ask it to remember.</p>
       <div className="mt-3">
       {p.status === "loading" ? (
         <Rows n={2} />
@@ -77,13 +78,14 @@ export function BotsKeep({ handle }: { handle: string }) {
 function Kept({ profile: p, rev, onChanged }: { profile: Profile; rev: number; onChanged: (p: Profile) => void }) {
   const [error, setError] = useState<string | null>(null);
   const [busy, setBusy] = useState<string | null>(null);
+  // Every list an entry may be in, with `f` applied.
+  const each = (f: (l: ProfileEntry[]) => ProfileEntry[]): Profile => ({ ...p, preferences: f(p.preferences), notes: f(p.notes), facts: f(p.facts ?? []) });
   const keep = async (e: ProfileEntry) => {
     setBusy(e.id);
     setError(null);
     try {
       const kept = await viewerBots.confirmProfileEntry(e.id);
-      const put = (l: ProfileEntry[]) => l.map((x) => (x.id === e.id ? kept : x));
-      onChanged({ ...p, preferences: put(p.preferences), notes: put(p.notes) });
+      onChanged(each((l) => l.map((x) => (x.id === e.id ? kept : x))));
     } catch (err) {
       setError(errorText(err));
     } finally {
@@ -94,11 +96,38 @@ function Kept({ profile: p, rev, onChanged }: { profile: Profile; rev: number; o
     setBusy(e.id);
     setError(null);
     const was = p;
-    onChanged({ ...p, preferences: p.preferences.filter((x) => x.id !== e.id), notes: p.notes.filter((x) => x.id !== e.id) });
+    onChanged(each((l) => l.filter((x) => x.id !== e.id)));
     try {
       await viewerBots.forgetProfileEntry(e.id);
     } catch (err) {
       onChanged(was);
+      setError(errorText(err));
+    } finally {
+      setBusy(null);
+    }
+  };
+  const rewrite = async (e: ProfileEntry, text: string) => {
+    setBusy(e.id);
+    setError(null);
+    try {
+      const saved = await viewerBots.editProfileEntry(e.id, text);
+      onChanged(each((l) => l.map((x) => (x.id === e.id ? saved : x))));
+      return true;
+    } catch (err) {
+      setError(errorText(err));
+      return false;
+    } finally {
+      setBusy(null);
+    }
+  };
+  const forgetAll = async () => {
+    if (busy || !(await confirmAction("Forget everything your bots learned about your setup? They'll ask you again.", { action: "Forget everything", danger: true, keep: "Keep it" }))) return;
+    setBusy("facts");
+    setError(null);
+    try {
+      await viewerBots.forgetProfileFacts();
+      onChanged({ ...p, facts: [] });
+    } catch (err) {
       setError(errorText(err));
     } finally {
       setBusy(null);
@@ -119,8 +148,25 @@ function Kept({ profile: p, rev, onChanged }: { profile: Profile; rev: number; o
   };
   return (
     <div className="space-y-5">
-      <Entries title="Preferences" hint="Every bot working for you reads these." empty="None yet. Tell a bot “remember I prefer pnpm”." list={p.preferences} busy={busy} onForget={forget} onKeep={keep} />
-      <Entries title="Notes" hint="A bot reads these only when you ask, in your own chat with it." empty="None yet." list={p.notes} busy={busy} onForget={forget} onKeep={keep} />
+      <Entries
+        title="What they know about your setup"
+        hint="Your own bots learn these as they work and read them in every turn for you, in your space and your orgs. Starting a chat fresh keeps them."
+        empty="Nothing yet. Your own bots note your repos, services and stack as they learn them."
+        list={p.facts ?? []}
+        busy={busy}
+        onForget={forget}
+        onKeep={keep}
+        onEdit={rewrite}
+        action={
+          p.facts?.length ? (
+            <button type="button" disabled={busy !== null} onClick={() => void forgetAll()} className="ml-auto shrink-0 rounded px-1 text-[12px] text-muted transition-colors hover:text-danger disabled:opacity-50">
+              {busy === "facts" ? "Forgetting…" : "Forget everything"}
+            </button>
+          ) : null
+        }
+      />
+      <Entries title="Preferences" hint="Every bot working for you reads these." empty="None yet. Tell a bot “remember I prefer pnpm”." list={p.preferences} busy={busy} onForget={forget} onKeep={keep} onEdit={rewrite} />
+      <Entries title="Notes" hint="A bot reads these only when you ask, in your own chat with it." empty="None yet." list={p.notes} busy={busy} onForget={forget} onKeep={keep} onEdit={rewrite} />
       {p.secrets && <Secrets at={p.secrets} rev={rev} />}
       <Connections />
       <div className="flex items-center gap-4">
@@ -139,25 +185,90 @@ function Kept({ profile: p, rev, onChanged }: { profile: Profile; rev: number; o
   );
 }
 
-function Entries({ title, hint, empty, list, busy, onForget, onKeep }: { title: string; hint: string; empty: string; list: ProfileEntry[]; busy: string | null; onForget: (e: ProfileEntry) => void; onKeep: (e: ProfileEntry) => void }) {
+function Entries({
+  title,
+  hint,
+  empty,
+  list,
+  busy,
+  onForget,
+  onKeep,
+  onEdit,
+  action,
+}: {
+  title: string;
+  hint: string;
+  empty: string;
+  list: ProfileEntry[];
+  busy: string | null;
+  onForget: (e: ProfileEntry) => void;
+  onKeep: (e: ProfileEntry) => void;
+  onEdit: (e: ProfileEntry, text: string) => Promise<boolean>;
+  action?: React.ReactNode;
+}) {
   const now = Math.floor(Date.now() / 1000);
+  const [editing, setEditing] = useState<{ id: string; text: string } | null>(null);
+  const save = async (e: ProfileEntry) => {
+    const text = editing?.text.trim();
+    if (!text || text === e.text) return setEditing(null);
+    if (await onEdit(e, text)) setEditing(null);
+  };
   return (
     <div>
-      <p className="mb-2 flex items-baseline gap-2 text-[12.5px]">
-        <span className="font-medium">{title}</span>
-        <span className="text-[12px] text-subtle">{hint}</span>
-      </p>
+      <div className="mb-2 flex items-baseline gap-2 text-[12.5px]">
+        <span className="shrink-0 font-medium">{title}</span>
+        <span className="min-w-0 text-[12px] text-subtle">{hint}</span>
+        {action}
+      </div>
       {list.length ? (
         <ul className="divide-y divide-line rounded-lg border border-line" aria-label={title}>
           {list.map((e) => (
             <li key={e.id} className="bot-arrive flex items-start gap-3 px-3 py-2">
-              <div className="min-w-0 flex-1">
-                <p className="text-[13px] leading-snug whitespace-pre-wrap wrap-anywhere">{e.text}</p>
-                <p className="mt-0.5 text-[11.5px] text-subtle">
-                  {e.pending ? "Waiting for you · " : ""}
-                  {e.source.kind === "bot" ? (e.source.bot ? `Saved by @${e.source.bot.split("/").pop()}` : "Saved by a bot") : "You wrote it"} · {ago(e.updated_at, now)}
-                </p>
-              </div>
+              {editing?.id === e.id ? (
+                <form
+                  className="flex min-w-0 flex-1 items-start gap-2"
+                  onSubmit={(ev) => {
+                    ev.preventDefault();
+                    void save(e);
+                  }}
+                >
+                  <textarea
+                    autoFocus
+                    aria-label={`Edit: ${e.text}`}
+                    value={editing.text}
+                    rows={e.kind === "fact" ? 1 : 3}
+                    maxLength={e.kind === "fact" ? 280 : 2048}
+                    onChange={(ev) => setEditing({ id: e.id, text: ev.target.value })}
+                    onKeyDown={(ev) => {
+                      if (ev.key === "Escape") setEditing(null);
+                      if (ev.key === "Enter" && !ev.shiftKey) {
+                        ev.preventDefault();
+                        void save(e);
+                      }
+                    }}
+                    className="min-w-0 flex-1 resize-none rounded-md border border-line bg-bg px-2 py-1 text-[13px] leading-snug outline-none focus:border-line-2"
+                  />
+                  <button type="submit" disabled={busy === e.id} className="shrink-0 rounded px-1 py-1 text-[12px] text-fg/85 transition-colors hover:text-fg disabled:opacity-50">
+                    Save
+                  </button>
+                  <button type="button" onClick={() => setEditing(null)} className="shrink-0 rounded px-1 py-1 text-[12px] text-muted transition-colors hover:text-fg">
+                    Cancel
+                  </button>
+                </form>
+              ) : (
+                <div className="min-w-0 flex-1">
+                  <p className="text-[13px] leading-snug whitespace-pre-wrap wrap-anywhere">{e.text}</p>
+                  <p className="mt-0.5 text-[11.5px] text-subtle">
+                    {e.pending ? "Waiting for you · " : ""}
+                    {e.source.kind === "bot" ? (e.source.bot ? `${e.kind === "fact" ? "Learned" : "Saved"} by @${e.source.bot.split("/").pop()}` : `${e.kind === "fact" ? "Learned" : "Saved"} by a bot`) : "You wrote it"} · {ago(e.updated_at, now)}
+                  </p>
+                </div>
+              )}
+              {editing?.id !== e.id && (
+                <button type="button" disabled={busy === e.id} onClick={() => setEditing({ id: e.id, text: e.text })} className="shrink-0 rounded px-1 text-[12px] text-muted transition-colors hover:text-fg disabled:opacity-50">
+                  Edit
+                </button>
+              )}
               {e.pending && (
                 <button type="button" disabled={busy === e.id} onClick={() => onKeep(e)} className="shrink-0 rounded px-1 text-[12px] text-fg/85 transition-colors hover:text-fg disabled:opacity-50">
                   Keep

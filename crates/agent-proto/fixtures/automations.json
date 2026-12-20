@@ -286,7 +286,7 @@
     "flow_marks": {
       "untrusted": "list_comments, text by someone outside",
       "private": "get_work",
-      "why": "made or changed by a token that had read outside text (list_comments, text by someone outside) and private data (get_work): each run starts with that, until a person saves it in their signed-in session"
+      "why": "A token that had read outside text (list_comments, text by someone outside) and private data (get_work) saved this, so roll's flow guard holds each run as it would that token. Save it yourself to clear that."
     }
   },
   {

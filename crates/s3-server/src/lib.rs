@@ -73,7 +73,7 @@ pub use notify::{AwsCredentials, Delivery, EventSink, EventStats, Notifier, Noti
 pub use replicate_ext::{RuleMetrics, TargetCredentials};
 pub use sts::oidc::{HttpFetch, JwksFetch};
 pub use upload::put_object;
-pub use access::anyone_reads;
+pub use access::{Readers, policy_lets_others_read, readers};
 pub use cache::{BlobCache, CacheConfig, CacheStats};
 pub use cdn::{Cdn, CdnConfig, CdnStats};
 
