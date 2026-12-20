@@ -81,6 +81,7 @@ fn products() -> Router {
         // A bucket made, and an object written: `share` is public (the resolver below says so).
         .route("/v1/storage/buckets", axum::routing::post(|| async { axum::Json(json!({ "name": "made" })) }))
         .route("/v1/storage/buckets/{name}", axum::routing::patch(|| async { axum::Json(json!({ "name": "quiet" })) }))
+        .route("/v1/previews/projects/{project}/settings", axum::routing::put(|| async { axum::Json(json!({ "enabled": true })) }))
         .route("/v1/storage/buckets/{name}/upload", axum::routing::put(|| async { axum::Json(json!({ "etag": "e1" })) }))
         // A presigned link: a GET's is anyone's who holds it.
         .route("/v1/storage/buckets/{name}/presign", axum::routing::post(|| async { axum::Json(json!({ "url": "https://s3.example/quiet/notes.txt?X-Amz-Signature=0", "method": "GET", "expires_at": 1 })) }))
@@ -1923,10 +1924,11 @@ async fn data_answers_carry_a_boundary() {
 /// public HTML) asks a person, saying why.
 #[tokio::test]
 async fn reading_rows_then_sending_data_out_asks_a_person() {
-    let d = Daemon::with_products(vec!["postgres".into(), "apps".into(), "storage".into()]);
+    let d = Daemon::with_products(vec!["postgres".into(), "apps".into(), "storage".into(), "previews".into()]);
     let agent = d
         .token(json!([
             { "product": "postgres", "resources": "*", "actions": { "read": "allow" } },
+            { "product": "previews", "resources": "*", "actions": { "read": "allow", "write": "allow", "admin": "allow" } },
             { "product": "apps", "resources": "*", "actions": { "read": "allow", "write": "allow", "reveal": "allow" } },
             { "product": "storage", "resources": "*", "actions": { "read": "allow", "write": "allow", "reveal": "allow", "admin": "allow" } },
         ]))
@@ -1964,6 +1966,13 @@ async fn reading_rows_then_sending_data_out_asks_a_person() {
     assert!(other["structuredContent"]["flow"].as_str().unwrap_or_default().contains("storage_update_bucket, whose policy lets another storage account read bucket quiet"), "{other}");
     let own = d.tool(&agent, "storage_update_bucket", policy(json!(["111111111111", "arn:aws:iam::111111111111:user/ci"]))).await;
     assert_eq!(own["isError"], false, "{own}");
+    // A project's previews made public or a column kept unmasked would send data out too (the
+    // catalogue holds both), but neither is the tool's to set: a person's, in the dashboard.
+    // Its other rules aren't held.
+    let rules = d.tool(&agent, "previews_set_rules", json!({ "project": "pa", "ttl_hours": 24 })).await;
+    assert_eq!(rules["isError"], false, "{rules}");
+    let public = d.tool(&agent, "previews_set_rules", json!({ "project": "pa", "access": "public" })).await;
+    assert!(public["isError"] == true && public.to_string().contains("access"), "{public}");
     let listed = d.rpc(&agent, "tools/list", json!({})).await;
     let write = listed["tools"].as_array().unwrap().iter().find(|t| t["name"] == "storage_write_object").unwrap();
     assert!(write["inputSchema"]["properties"].get("approval").is_some(), "{write}");

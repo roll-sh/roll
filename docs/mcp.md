@@ -924,6 +924,13 @@ settings) or where they send (a bucket's notifications and replication), never f
   over the same hop as below; it fails closed the same way). Conditions aren't weighed. Only
   `/v1/storage` and its tools are guarded: the S3 API is S3's own wire, and roll never parses it
   for the guard.
+- A project's previews settings that send data out of roll (decided 2026-12-20, previews review
+  5): `PUT /v1/previews/projects/{project}/settings` with `access: "public"` (every preview's pages
+  are anyone's) or a masking rule set to `keep` (a column of a preview's branch handed out
+  unmasked; since #3067 everything that looks like people's data is masked by default, and `keep`
+  is the only way to unmask it). Only `access` and the masking rules are read; settings that set
+  neither, or lower them, aren't held. Neither is an argument of `previews_set_rules` (a person
+  sets them in the dashboard), so a tool added later is held from the start.
 - A request whose text lands somewhere anyone reads (`Row::lands`, `catalog::Lands`). Only the
   request's targets and their visibility decide, never its text. roll code's own MCP server holds
   the same routes (`code_control::mcp_flow::LANDS`, kept equal by rolld's tests):

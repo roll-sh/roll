@@ -1488,6 +1488,17 @@ fn bucket_set_public(b: &Value) -> bool {
     b["public"] == true || b["website"].is_object() || allows_anyone || loosened
 }
 
+/// A project's preview settings that send data out of roll ([`Row::publishes`]): `access:
+/// "public"` (every preview's pages are anyone's), or a masking rule set to `keep` (a column of a
+/// branch handed out unmasked: since #3067 what looks like people's data is masked by default, and
+/// `keep` is the only way to unmask it). Only `access` and the masking rules are read, case aside;
+/// a body that sets neither, or lowers them, isn't held.
+fn previews_settings_send_out(b: &Value) -> bool {
+    let public = b["access"].as_str().is_some_and(|a| a.trim().eq_ignore_ascii_case("public"));
+    let keeps = b["masking"].as_object().is_some_and(|m| m.values().filter_map(Value::as_object).flat_map(|rules| rules.values()).any(|r| r.as_str().is_some_and(|r| r.trim().eq_ignore_ascii_case("keep"))));
+    public || keeps
+}
+
 /// A bucket change that sends its events or copies of its objects on ([`Row::lands`]): event
 /// notifications other than to roll's own queues and streams, or replication rules (a roll
 /// bucket a rule names may be public, and a target outside roll is people outside it).
@@ -2972,7 +2983,8 @@ static ROWS: &[Row] = &[
     // adds it is roll code's, as the person.
     row("GET", "/v1/previews/projects/{project}/suggest", "previews", R, one(&["project"], "project")),
     // Setting them answers them all, values too: admin, hidden as reading them is.
-    row("PUT", "/v1/previews/projects/{project}/settings", "previews", ADMIN, one(&["project"], "project")).reveals(&["env", "env_for"]),
+    // Making every preview public, or keeping a column unmasked, sends data out (the flow guard).
+    row("PUT", "/v1/previews/projects/{project}/settings", "previews", ADMIN, one(&["project"], "project")).reveals(&["env", "env_for"]).publishes("project's previews", previews_settings_send_out),
     // A subset's size before it runs, under draft rules: admin, as saving them is (a draft's
     // `where` is SQL the parent's planner reads, as a role that can only read). The handler also
     // asks the grant for read on the Postgres resource it estimates.
@@ -3608,6 +3620,14 @@ mod tests {
         let (_, preset) = by_path("POST", "/v1/storage/buckets/assets/rules").unwrap().row.publishes.unwrap();
         assert!(preset(&serde_json::json!({ "preset": "public-read" })) && preset(&serde_json::json!({ "preset": "authenticated-read" })));
         assert!(!preset(&serde_json::json!({ "preset": "owner-only" })) && !preset(&serde_json::json!({ "preset": "user-folders" })));
+        // A project's previews made public, or a column kept unmasked, sends data out; settings
+        // that set neither, or lower them, don't (neither is a tool's argument yet: a tool added
+        // later is held from the start).
+        let (_, previews) = by_path("PUT", "/v1/previews/projects/prj_1/settings").unwrap().row.publishes.unwrap();
+        assert!(previews(&serde_json::json!({ "access": "public" })) && previews(&serde_json::json!({ "masking": { "postgres:p1": { "public.users.email": "email", "public.users.name": "keep" } } })));
+        for quiet in [serde_json::json!({ "access": "team", "ttl_hours": 24 }), serde_json::json!({ "masking": { "postgres:p1": { "public.users.email": "redact" } } }), serde_json::json!({ "masking": {} })] {
+            assert!(!previews(&quiet), "{quiet}");
+        }
         assert!(find("GET", "/v1/tasks/{*rest}", "/v1/tasks/nothing/here/at/all").is_none());
         // Static segments beat parameters; production decides deploy.
         let env = find("PUT", "/v1/secrets/projects/{project}/environments/order", "x").unwrap();
