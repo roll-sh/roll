@@ -9,7 +9,8 @@
 //! - The bot names the org (`display_name`) and may suggest a handle; roll picks a free one when it
 //!   doesn't, or when its own is taken, and the card shows it.
 //! - The yes records a receipt (`org.created`, not undoable: deleting an org is its owner's call in
-//!   its settings) and queues the bot's next turn; a decline queues it too, saying so. The card's
+//!   its settings) and queues the bot's next turn, worded as the person's line in the chat (as an
+//!   import's answer is); a decline queues it too, saying so. The card's
 //!   answer (`answer.org`) is what came of it, and the dashboard offers the next steps under it
 //!   (the org's GitHub connection, inviting colleagues, whether the person's bot works there), each
 //!   through the flow that already does it. None is needed to start: members' own bots work in a new
@@ -188,9 +189,10 @@ pub(crate) fn answered(code: &Arc<Code>, r: &RequestRow, option: Option<&str>, n
                         tracing::warn!(request = %r.id, error = %e, "an org from a chat: its receipt");
                     }
                 }
+                // The person's line in the chat (as an import's answer is): their words, to the bot.
                 let message = format!(
-                    "@{who} said yes: the org {} ({}) is made, and they're its owner. You may work there for them (an org takes its members' own bots unless its admins turn that off). The card in this chat offers the next steps (connecting {}'s GitHub, inviting colleagues); none is needed to start. Tell them so in a line, and carry on with what they asked.",
-                    made.name, made.display_name, made.name
+                    "I created the org {} ({}); I'm its owner, and you can work there for me. Connecting its GitHub and inviting people are on the card, so nothing else is needed: say so in a line and carry on with what I asked.",
+                    made.name, made.display_name
                 );
                 (json!({ "name": made.name, "display_name": made.display_name }), message)
             }
@@ -204,11 +206,11 @@ pub(crate) fn answered(code: &Arc<Code>, r: &RequestRow, option: Option<&str>, n
                     Error::Coded(_, c, m) => (m.clone(), Some(*c)),
                     e => (e.to_string(), None),
                 };
-                let message = format!("Making the org {name} failed: {shown}. Say so in a line.");
+                let message = format!("Creating the org {name} didn't work: {shown}");
                 (json!({ "error": shown, "code": code_of }), message)
             }
         },
-        _ => (Value::Null, format!("@{who} didn't make the org {display} now. Carry on without it.")),
+        _ => (Value::Null, format!("Not now: don't make the org {display}. Carry on without it.")),
     };
     if let Some(bot) = bot {
         let queued = code.in_write(|c, p| super::github::carry_on(code, c, p, &r.session, &format!("answer:{}", r.id), &bot, &person, None, None, &message, true));

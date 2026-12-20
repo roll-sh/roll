@@ -5879,7 +5879,7 @@ async fn a_persons_own_bot_makes_their_org_and_works_there_unseen() {
     assert_eq!(s, StatusCode::NO_CONTENT, "{v}");
     ana.finish(thread, 1, "completed");
     let (prompt, token) = turn_of(&ana, "helper", 2).await;
-    assert!(prompt.contains("the org initech (Initech Inc.) is made"), "woken with it: {prompt}");
+    assert!(prompt.contains("I created the org initech (Initech Inc.)"), "woken with it: {prompt}");
     // Bo joins it; its repo; Ana's bot opens a change there.
     let both = |me: RepoPermission| Orgs(Arc::new(BTreeMap::from([(w.acme.clone(), OrgAccess { repos: Some(RepoPermission::Read), manages: false }), (org.id.clone(), OrgAccess { repos: Some(me), manages: false })])));
     w.reach.by_user.lock().unwrap().insert("usr_bo".into(), both(RepoPermission::Write));
