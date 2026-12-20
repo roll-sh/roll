@@ -104,3 +104,54 @@ fn writer<T>(rx: Receiver<T>, max: usize, written: Arc<AtomicU64>, mut write: im
         wait = (wait * 2).min(RETRY_MAX);
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::Mutex;
+    use std::sync::mpsc::channel;
+
+    /// The writer's contract with its callers: a full queue hands a row back, a refused row is kept
+    /// and written once the database takes it, and `flush` waits for exactly the rows handed over.
+    #[test]
+    fn rows_are_kept_until_written_and_flush_waits_for_them() {
+        // The "database": each try at a row says which row, then waits to be told to take it.
+        let (tried_tx, tried) = channel::<u32>();
+        let (answer, answers) = channel::<bool>();
+        let written = Arc::new(Mutex::new(Vec::new()));
+        let w = written.clone();
+        let b = Batcher::spawn("batch-test", 1, 1, move |rows: &[u32]| {
+            tried_tx.send(rows[0]).unwrap();
+            if answers.recv().unwrap() {
+                w.lock().unwrap().push(rows[0]);
+                Vec::new()
+            } else {
+                vec![0]
+            }
+        })
+        .unwrap();
+        let wait = Duration::from_secs(10);
+        assert_eq!(b.queue(1), None);
+        assert_eq!(tried.recv_timeout(wait), Ok(1), "the writer took it at once");
+        // One row in the writer's hands, one in its queue (1): the next is handed back.
+        assert_eq!(b.queue(2), None);
+        assert_eq!(b.queue(3), Some(3), "a full queue hands the row back");
+        assert!(!b.flush(Duration::from_millis(20)), "row 1 isn't written yet");
+        // The database refuses row 1: it's kept, and tried again before row 2.
+        answer.send(false).unwrap();
+        assert_eq!(tried.recv_timeout(wait), Ok(1));
+        answer.send(true).unwrap();
+        assert_eq!(tried.recv_timeout(wait), Ok(2));
+        answer.send(true).unwrap();
+        // Rows 1 and 2 were handed over and are written; row 3 was handed back, not waited for.
+        assert!(b.flush(wait));
+        assert_eq!(*written.lock().unwrap(), vec![1, 2]);
+        // A row handed over by `send` counts too.
+        b.send(4).unwrap();
+        assert_eq!(tried.recv_timeout(wait), Ok(4));
+        assert!(!b.flush(Duration::from_millis(20)));
+        answer.send(true).unwrap();
+        assert!(b.flush(wait));
+        assert_eq!(*written.lock().unwrap(), vec![1, 2, 4]);
+    }
+}

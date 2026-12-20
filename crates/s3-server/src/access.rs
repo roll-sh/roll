@@ -35,7 +35,7 @@ use crate::auth::Need;
 use crate::ctx::Ctx;
 use crate::error::StoreResult;
 use crate::identity::Identity;
-use crate::policy::{Context, Policy, Principal, Via};
+use crate::policy::{Context, Named, Policy, Principal, Via};
 use axum::http::Method;
 use s3_proto::{Code, S3Error};
 use s3_store::config::kind;
@@ -103,6 +103,17 @@ impl Access {
     /// granting everyone. A public access block isn't weighed, so it never says private wrongly.
     fn anyone_reads(&self) -> bool {
         self.is_public() || self.bucket_acl.is_public()
+    }
+
+    /// Who besides the bucket's own account may read it ([`readers`]): its policy as it was put
+    /// (an ARN keeps its account after the user or role it named is gone), and its ACL's grantees.
+    fn readers(&self, store: &Store) -> Readers {
+        if self.anyone_reads() {
+            return Readers::Anyone;
+        }
+        let own = Own::new(store, &self.bucket.account_id);
+        let policy = self.settings.get(kind::POLICY).is_some_and(|p| Policy::load(p.as_bytes()).map_or(true, |p| p.allows_others(|n| own.names(n))));
+        if policy || self.bucket_acl.grants.iter().any(|g| !own.grantee(&g.grantee)) { Readers::Others } else { Readers::Account }
     }
 
     /// The bucket owner's account id.
@@ -549,11 +560,87 @@ pub(crate) fn action_of(ctx: &Ctx) -> &'static str {
     }
 }
 
-/// Whether anyone may read bucket `name` without credentials now (its `public` flag, a public
-/// policy or a public ACL; a public access block isn't weighed): roll's flow guard counts a write
-/// there as sending data out (docs/mcp.md, "Flow guard"). `None`: no such bucket. A policy that
-/// no longer parses counts as public.
-pub fn anyone_reads(store: &Store, name: &str) -> Option<bool> {
+/// Who may read a bucket's objects, as roll's flow guard weighs a write there (docs/mcp.md, "Flow
+/// guard"): anyone but [`Readers::Account`] means the write sends data out.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Readers {
+    /// Only the bucket's own account (its root, users, roles and keys).
+    Account,
+    /// Another storage account too: its policy or ACL names one. On a shared deployment that's
+    /// another tenant.
+    Others,
+    /// Anyone without credentials: its `public` flag, a public policy or a public ACL.
+    Anyone,
+}
+
+/// Who may read bucket `name` now ([`Readers`]; a public access block isn't weighed, so it never
+/// says private wrongly). `None`: no such bucket. A policy that no longer parses counts as public.
+pub fn readers(store: &Store, name: &str) -> Option<Readers> {
     let bucket = store.bucket(name).ok()?;
-    Some(Access::load_in(store, bucket).map_or(true, |a| a.anyone_reads()))
+    Some(Access::load_in(store, bucket).map_or(Readers::Anyone, |a| a.readers(store)))
+}
+
+/// Whether bucket policy `doc`, put on bucket `name`, would let anyone outside the bucket's own
+/// account read it (roll's flow guard asks before the policy is put). `None`: no such bucket. A
+/// policy that doesn't parse counts (the product refuses it anyway).
+pub fn policy_lets_others_read(store: &Store, name: &str, doc: &str) -> Option<bool> {
+    let bucket = store.bucket(name).ok()?;
+    let own = Own::new(store, &bucket.account_id);
+    Some(Policy::parse(doc.as_bytes(), name).map_or(true, |p| p.allows_others(|n| own.names(n))))
+}
+
+/// What names a bucket's own account in its policy and ACL: the account (its id, `…:root`, its
+/// canonical id), ARNs in it (its users, roles and sessions), its keys (their ids and canonical
+/// ids). Fails closed: a name roll can't look up isn't the account's.
+struct Own<'a> {
+    store: &'a Store,
+    account: &'a str,
+    /// The canonical ids of the account and its keys, looked up when a policy names one.
+    canonical: OnceLock<Vec<String>>,
+}
+
+impl<'a> Own<'a> {
+    fn new(store: &'a Store, account: &'a str) -> Self {
+        Own { store, account, canonical: OnceLock::new() }
+    }
+
+    fn names(&self, n: Named<'_>) -> bool {
+        match n {
+            Named::Aws(a) => self.aws(a),
+            Named::Canonical(c) => self.canonical().iter().any(|o| o == c),
+        }
+    }
+
+    fn aws(&self, a: &str) -> bool {
+        if a == self.account {
+            return true;
+        }
+        if let Some(rest) = a.strip_prefix("arn:aws:iam::").or_else(|| a.strip_prefix("arn:aws:sts::")) {
+            return rest.split(':').next() == Some(self.account);
+        }
+        self.key(a)
+    }
+
+    fn key(&self, id: &str) -> bool {
+        matches!(self.store.access_key(id), Ok(Some(k)) if k.account == self.account)
+    }
+
+    fn canonical(&self) -> &[String] {
+        self.canonical.get_or_init(|| {
+            let account = self.store.account(self.account).ok().flatten().map(|a| a.canonical);
+            let keys = self.store.keys_of(self.account).unwrap_or_default().into_iter().map(|k| self.store.canonical_user(&k.id));
+            account.into_iter().chain(keys).collect()
+        })
+    }
+
+    /// An ACL grantee. The log delivery group is roll's own server-access logging.
+    fn grantee(&self, g: &acl::Grantee) -> bool {
+        match g {
+            acl::Grantee::Owner => true,
+            acl::Grantee::Account { id } => id == self.account,
+            acl::Grantee::Key { id } => self.key(id),
+            acl::Grantee::Group { uri } => uri == acl::LOG_DELIVERY,
+        }
+    }
 }

@@ -930,8 +930,21 @@ settings) or where they send (a bucket's notifications and replication), never f
   anyone (`*`), or loosens or removes the bucket's own public access block. Only those fields are
   read. `POST /v1/storage/buckets/{name}/rules` with the `public-read` or `authenticated-read`
   preset counts too (decided 2026-12-19, gap review 17; it has no tool yet, so a tool added later
-  is held from the start). Only `/v1/storage` and its tools are guarded: the S3 API is S3's own wire, and roll never
-  parses it for the guard.
+  is held from the start). So does a `storage_update_bucket` whose policy lets another storage
+  account read the bucket (decided 2026-12-20, gap review 18): an `Allow` naming an account, user,
+  role, key or canonical id outside the bucket's own account. Principals must exist, so that's an
+  account on the same roll, which on a shared deployment is another tenant. Only storage knows the
+  bucket's own account, so the gate asks it (`Row::bucket_policy`, rolld's `bucket-policy` check,
+  over the same hop as below; it fails closed the same way). Conditions aren't weighed. Only
+  `/v1/storage` and its tools are guarded: the S3 API is S3's own wire, and roll never parses it
+  for the guard.
+- A project's previews settings that send data out of roll (decided 2026-12-20, previews review
+  5): `PUT /v1/previews/projects/{project}/settings` with `access: "public"` (every preview's pages
+  are anyone's) or a masking rule set to `keep` (a column of a preview's branch handed out
+  unmasked; since #3067 everything that looks like people's data is masked by default, and `keep`
+  is the only way to unmask it). Only `access` and the masking rules are read; settings that set
+  neither, or lower them, aren't held. Neither is an argument of `previews_set_rules` (a person
+  sets them in the dashboard), so a tool added later is held from the start.
 - A request whose text lands somewhere anyone reads (`Row::lands`, `catalog::Lands`). Only the
   request's targets and their visibility decide, never its text. roll code's own MCP server holds
   the same routes (`code_control::mcp_flow::LANDS`, kept equal by rolld's tests):
@@ -943,12 +956,14 @@ settings) or where they send (a bucket's notifications and replication), never f
   - `code_change_bot` on a public bot when it sets `handle`, `display_name`, `role` or `avatar`
     (`roll_auth::mcp::PUBLIC_BOT_FIELDS`), which anyone reads at `GET /v1/code/owners/{owner}/bots`
     (resolver `public-bot`). A members-only bot isn't held, and neither is a change of its model.
-  - A write to a bucket anyone may read now (`Lands::Bucket`, resolver `public-bucket`: its
-    `public` flag, a public policy or a public ACL, a public access block not weighed):
-    `storage_write_object`, `storage_restore_object` and `storage_branch_bucket`. Only the node
-    that holds storage's metadata has the store, so any other node asks it over a signed hop
-    (`StorageNode::anyone_reads`; decided 2026-12-19). A check that fails or takes longer than 2
-    seconds counts as public (fails closed). A private bucket isn't held on any node.
+  - A write to a bucket anyone outside its own storage account may read now (`Lands::Bucket`,
+    resolver `public-bucket`: its `public` flag, a public policy or a public ACL, or a policy or
+    ACL that names another account (decided 2026-12-20, gap review 18), a public access block not
+    weighed): `storage_write_object`, `storage_restore_object` and `storage_branch_bucket`. Only
+    the node that holds storage's metadata has the store, so any other node asks it over a signed
+    hop (`StorageNode::readers`; decided 2026-12-19). A check that fails or takes longer than 2
+    seconds counts as public (fails closed), and so does an owner from before `readers`. A bucket
+    only its own account reads isn't held on any node.
   - `storage_presign` (`Lands::BucketOr`, decided 2026-12-19): a presigned GET, which is the
     default, gives a link that anyone holding it can open, so it counts whatever the bucket. A
     presigned PUT is a write to its bucket, so it counts only when that bucket is public. Only

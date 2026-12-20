@@ -90,11 +90,12 @@ async fn requests_through_any_node_reach_the_owner(kind: Kind) {
     // without the metadata too, by its owner: so a private bucket's write isn't held there.
     let asks = &f.nodes[via].storage;
     assert!(asks.store().is_none(), "asked away from the metadata");
-    assert_eq!(asks.anyone_reads("route").await, Ok(Some(false)));
-    assert_eq!(asks.anyone_reads("nobody-made-this").await, Ok(None));
+    assert_eq!(asks.readers("route").await, Ok(Some(s3_server::Readers::Account)));
+    assert_eq!(asks.readers("nobody-made-this").await, Ok(None));
     let policy = serde_json::json!({"Version": "2012-10-17", "Statement": [{"Effect": "Allow", "Principal": "*", "Action": "s3:GetObject", "Resource": "arn:aws:s3:::route/*"}]});
+    assert_eq!(asks.policy_lets_others_read("route", &policy.to_string()).await, Ok(Some(true)), "asked before it's put");
     c.put_bucket_policy().bucket("route").policy(policy.to_string()).send().await.unwrap();
-    assert_eq!(asks.anyone_reads("route").await, Ok(Some(true)));
+    assert_eq!(asks.readers("route").await, Ok(Some(s3_server::Readers::Anyone)));
     c.delete_bucket_policy().bucket("route").send().await.unwrap();
     // The metadata never moved meanwhile; a standby's copy keeps up with the log.
     assert_eq!(f.tenures(), tenures);
