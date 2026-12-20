@@ -3046,7 +3046,11 @@ impl Apps {
                     }
                 }
                 b
-            }).collect::<Vec<_>>(), "left_out": left_out.iter().map(|(k, rr, why)| serde_json::json!({ "kind": k.as_str(), "ref": rr, "why": why })).collect::<Vec<_>>() })),
+            }).collect::<Vec<_>>(),
+                // No copy of these: left out by the project's previews, or a branch that failed
+                // (in roll previews' words; made again at the next deploy, which fails until then).
+                "left_out": left_out.iter().filter(|n| !n.failed).map(|n| serde_json::json!({ "kind": n.kind.as_str(), "ref": n.r#ref, "why": n.why })).collect::<Vec<_>>(),
+                "failed": left_out.iter().filter(|n| n.failed).map(|n| serde_json::json!({ "kind": n.kind.as_str(), "ref": n.r#ref, "error": n.why })).collect::<Vec<_>>() })),
             (false, _) => None,
         };
         let (sid, e) = (r.service.clone(), r.name.clone());
@@ -4386,15 +4390,25 @@ impl Apps {
         if !on {
             return Ok(left_out);
         }
+        // Every link is tried (each failure recorded for the environment's answer); the first
+        // failure is the answer.
+        let mut failed = None;
         for (kind, r, _, _) in links.into_iter().filter(|(k, ..)| k.branches()) {
             if have.iter().any(|(k, rr, _)| *k == kind && *rr == r) {
                 continue;
             }
-            if let Some(why) = self.ensure_branch(svc, env, kind, &r).await? {
-                left_out.push(format!("{} {r} is left out of {env}: {why}", kind.as_str()));
+            match self.ensure_branch(svc, env, kind, &r).await {
+                Ok(Some(why)) => left_out.push(format!("{} {r} is left out of {env}: {why}", kind.as_str())),
+                Ok(None) => {}
+                Err(e) => {
+                    failed.get_or_insert(e.context(format!("{} {r}", kind.as_str())));
+                }
             }
         }
-        Ok(left_out)
+        match failed {
+            Some(e) => Err(e),
+            None => Ok(left_out),
+        }
     }
 
     /// [`Self::ensure_branches`] for one link: made, shared or waited for. `Some(why)`: the
@@ -4429,22 +4443,26 @@ impl Apps {
                 made = self.deps.resources.branch(&svc.project, kind, r, &name) => made,
                 _ = beat => unreachable!("it beats until the branch is made"),
             };
-            let release = |why: Option<String>| {
+            // No copy, and why (said in the environment's answer until one is made).
+            let release = |why: String, failed: bool| {
                 let (sid, p, e, rr, n) = (svc.id.clone(), svc.project.clone(), env.to_string(), r.to_string(), name.clone());
-                self.db(move |s| s.release_branch_claim(&sid, &p, &e, kind, &rr, &n, why.as_deref()))
+                self.db(move |s| s.release_branch_claim(&sid, &p, &e, kind, &rr, &n, &why, failed))
             };
             let minted = match made {
                 Ok(Some(integrations::Branch::Made(m))) => m,
                 Ok(Some(integrations::Branch::LeftOut(why))) => {
-                    release(Some(why.clone())).await?;
+                    release(why.clone(), false).await?;
                     return Ok(Some(why));
                 }
                 Ok(None) => {
-                    release(None).await?;
-                    anyhow::bail!("{} {r} can't be branched on this node", kind.as_str());
+                    let err = anyhow::anyhow!("{} {r} can't be branched on this node", kind.as_str());
+                    release(format!("{err:#}"), true).await?;
+                    return Err(err);
                 }
+                // In roll previews' words (a mask failing or refusing, such as a schema past its
+                // column cap): never a credential (`masked_branch` masks its errors).
                 Err(err) => {
-                    release(None).await?;
+                    release(format!("{err:#}"), true).await?;
                     return Err(err);
                 }
             };
@@ -4969,8 +4987,9 @@ impl Apps {
                 match branches.iter().find(|(k, rr, _)| *k == kind && *rr == r) {
                     Some((_, _, m)) => Ok(m.vars.clone()),
                     None => {
-                        branch_notices.push(match left_out.iter().find(|(k, rr, _)| *k == kind && *rr == r) {
-                            Some((_, _, why)) => format!("{} {r} is left out of {}: {why}", kind.as_str(), env.name),
+                        branch_notices.push(match left_out.iter().find(|n| n.kind == kind && n.r#ref == r) {
+                            Some(n) if !n.failed => format!("{} {r} is left out of {}: {}", kind.as_str(), env.name, n.why),
+                            Some(n) => format!("{} {r} has no copy in {}: its branch failed ({}); its variables are left out until a deploy makes one", kind.as_str(), env.name, n.why),
                             None => format!("{} {r} has no branch for {} yet: its variables are left out until a deploy makes one", kind.as_str(), env.name),
                         });
                         continue;

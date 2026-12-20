@@ -777,14 +777,17 @@ CREATE TABLE IF NOT EXISTS branch_claims (
     at INTEGER NOT NULL,
     PRIMARY KEY (project, env, kind, ref)
 ) WITHOUT ROWID;
--- An environment with data of its own: the links the project's previews leave out (`skip`, or a
--- data mode the kind hasn't), and why. Asked again at each deploy.
+-- An environment with data of its own: the links it has no copy of, and why. `failed = 0`: the
+-- project's previews leave it out (`skip`, or a data mode the kind hasn't); 1: its branch failed
+-- (a mask failing or refusing, the product away), in roll previews' words, until one is made.
+-- Asked again at each deploy.
 CREATE TABLE IF NOT EXISTS env_left_out (
     service TEXT NOT NULL,
     env TEXT NOT NULL,
     kind TEXT NOT NULL,
     ref TEXT NOT NULL,
     why TEXT NOT NULL,
+    failed INTEGER NOT NULL DEFAULT 0,
     PRIMARY KEY (service, env, kind, ref)
 ) WITHOUT ROWID;
 -- A deployment's edge settings from its tree's roll.toml (`EdgeFile`, every block), copied to a
@@ -1706,6 +1709,18 @@ pub enum BranchClaim {
     Waiting,
     /// This request makes it.
     Mine,
+}
+
+/// A link an environment with data of its own has no copy of ([`Store::env_left_out`]).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct NoCopy {
+    pub kind: LinkKind,
+    pub r#ref: String,
+    /// Why, for its answer and log: never a credential.
+    pub why: String,
+    /// Its branch failed (made again at the next deploy, which fails until it is); else the
+    /// project's previews leave it out (the deploy goes on without it).
+    pub failed: bool,
 }
 
 /// Whether a branch's record (`kept`) says roll previews masked something in it under the rules
@@ -8048,7 +8063,7 @@ impl Store {
         let made: Vec<(String, String, String)> = self.db.query("SELECT kind, ref, kept FROM env_branches WHERE service = ? AND env = ?", [service, env], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?;
         let left_out = self.env_left_out(service, env)?;
         Ok(links.iter().filter(|(k, ..)| k.branches()).any(|(k, r, _)| {
-            !left_out.iter().any(|(lk, lr, _)| lk == k && lr == r) && !made.iter().any(|(mk, mr, kept)| mk == k.as_str() && mr == r && branch_masked(kept, digest(&svc.project, *k, r).as_deref()))
+            !left_out.iter().any(|n| !n.failed && n.kind == *k && n.r#ref == *r) && !made.iter().any(|(mk, mr, kept)| mk == k.as_str() && mr == r && branch_masked(kept, digest(&svc.project, *k, r).as_deref()))
         }))
     }
 
@@ -8151,16 +8166,17 @@ impl Store {
         Ok(())
     }
 
-    /// A claim let go with nothing made: the branch failed (it deleted itself), or the project's
-    /// previews leave the resource out (`left_out`: why, recorded for `service`'s environment).
+    /// A claim let go with nothing made, and why `service`'s environment has no copy: the
+    /// project's previews leave the resource out, or the branch failed (it deleted itself; `why`
+    /// in roll previews' words, which never hold a credential).
     #[allow(clippy::too_many_arguments)]
-    pub fn release_branch_claim(&self, service: &str, project: &str, env: &str, kind: LinkKind, r#ref: &str, name: &str, left_out: Option<&str>) -> Result<()> {
+    pub fn release_branch_claim(&self, service: &str, project: &str, env: &str, kind: LinkKind, r#ref: &str, name: &str, why: &str, failed: bool) -> Result<()> {
         let k = kind.as_str();
+        // Bounded: an error can be long (a product's answer quoted).
+        let why: String = why.chars().take(1000).collect();
         self.write(|c| {
             c.execute("DELETE FROM branch_claims WHERE project = ? AND env = ? AND kind = ? AND ref = ? AND name = ?", params![project, env, k, r#ref, name])?;
-            if let Some(why) = left_out {
-                c.execute("INSERT INTO env_left_out (service, env, kind, ref, why) VALUES (?, ?, ?, ?, ?) ON CONFLICT (service, env, kind, ref) DO UPDATE SET why = excluded.why", params![service, env, k, r#ref, why])?;
-            }
+            c.execute("INSERT INTO env_left_out (service, env, kind, ref, why, failed) VALUES (?, ?, ?, ?, ?, ?) ON CONFLICT (service, env, kind, ref) DO UPDATE SET why = excluded.why, failed = excluded.failed", params![service, env, k, r#ref, why, failed])?;
             Ok::<_, Error>(())
         })
     }
@@ -8213,10 +8229,10 @@ impl Store {
         Ok(swept)
     }
 
-    /// The environment's links the project's previews leave out: (kind, ref, why).
-    pub fn env_left_out(&self, service: &str, env: &str) -> Result<Vec<(LinkKind, String, String)>> {
-        let rows: Vec<(String, String, String)> = self.db.query("SELECT kind, ref, why FROM env_left_out WHERE service = ? AND env = ? ORDER BY kind, ref", [service, env], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?;
-        rows.into_iter().map(|(k, r, why)| Ok((LinkKind::parse(&k)?, r, why))).collect()
+    /// The environment's links it has no copy of, and why ([`NoCopy`]).
+    pub fn env_left_out(&self, service: &str, env: &str) -> Result<Vec<NoCopy>> {
+        let rows: Vec<(String, String, String, bool)> = self.db.query("SELECT kind, ref, why, failed FROM env_left_out WHERE service = ? AND env = ? ORDER BY kind, ref", [service, env], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))?;
+        rows.into_iter().map(|(k, r, why, failed)| Ok(NoCopy { kind: LinkKind::parse(&k)?, r#ref: r, why, failed })).collect()
     }
 
     /// The environment's branches taken off it (one link's, with `only`), in one write: each,

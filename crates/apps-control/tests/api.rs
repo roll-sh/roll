@@ -4311,6 +4311,16 @@ async fn a_new_environment_gets_its_own_data_unless_it_shares_production() {
     assert_eq!(w.apps.env_protected(&id, "later"), Some(true));
     let (_, v) = call(&w.api, "GET", &format!("{base}/later/variables/values"), None).await;
     assert!(v.get("DATABASE_URL").is_none(), "{v}");
+    // Its answer says why it has no copy, in roll previews' words.
+    let mut e = Value::Null;
+    for _ in 0..400 {
+        e = call(&w.api, "GET", &format!("{base}/later"), None).await.1;
+        if e["data"]["failed"].as_array().is_some_and(|f| !f.is_empty()) {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    assert!(e["data"]["failed"][0]["ref"] == "orders" && e["data"]["failed"][0]["error"].as_str().is_some_and(|m| m.contains("masks couldn't be applied")), "{e}");
     // Nor does anything start there until the branch is masked: a deploy fails before it runs.
     *UNMASKED.lock() = Some(w.project.clone());
     let (_, d) = call(&w.api, "POST", &format!("{base}/later/deploys"), Some(json!({}))).await;

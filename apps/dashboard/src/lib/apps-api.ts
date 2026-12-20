@@ -1074,6 +1074,8 @@ export interface Environment extends EnvironmentSummary {
     }[];
     /** Links the project's previews leave out: no copy of them here, never production's. */
     left_out: { kind: LinkKind; ref: string; why: string }[];
+    /** Links whose branch failed (a mask failing or refusing), in roll previews' words: no copy of them here until a deploy makes one, and a deploy fails with this until then. */
+    failed: { kind: LinkKind; ref: string; error: string }[];
   };
   /** Its links reach production's own data (no data of its own, on a service that links some): what it runs writes production's database. */
   shares_production_data?: true;
