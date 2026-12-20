@@ -624,7 +624,7 @@ mod tests {
         *iso.0.lock() = Some(own.name.clone());
         let said = head(addr, "CONNECT api.stripe.invalid:443 HTTP/1.1").await;
         assert!(said.starts_with("HTTP/1.1 200"), "intercepted: {said}");
-        assert_eq!(*keys.0.lock(), [p.id.clone()]);
+        assert_eq!(*keys.0.lock(), vec![p.id.clone()]);
     }
 
     /// One closed task can't take the node's proxy from the others: past [`MAX_PER_TASK`]
