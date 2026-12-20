@@ -46773,6 +46773,20 @@ Two plain dist pairs on lane B (3.74 / 3.67 foreign cores) averaged 11.390 to 8.
 instructions, below the 18.6 reference of 8.9 G. Peak anon + shmem averaged 400 to 365 MiB.
 No timing claim. Next are ALTER TYPE, ADD COLUMN volatile and CREATE TABLE AS.
 
+**ALTER reuses converted rows and encoded keys** (cand/a364-3, 2026-12-20).
+Read in batches, map in place and use those rows for placement, writes and the final measure.
+Keep old keys for reattachment only with a modelled heap. Pack index entries in row order,
+reading plain columns directly and checking unique prefixes without the row id. Keep new
+row ids and rebuild entries because the linked runs require fresh keys. The sink is unchanged.
+Skip the type conversion's validation scan when only already-checked NOT NULLs apply.
+For CHECK failures match 18.6's constraint name, object fields and omission of row detail.
+big_tables covers partial entries, sequence defaults and rollback on either side of the model
+limit. It catches skipping CHECKs and including row ids in duplicate checks.
+Two lane B plain dist pairs at 1.35 / 1.26 foreign cores averaged 23.719 to 17.298 G user
+instructions for TYPE and 17.137 to 14.394 G for volatile ADD. Peak anon + shmem fell from
+857 to 492 and 909 to 602 MiB. No timing claim. Still 5.70 / 6.09 G over the 18.6 references.
+Next are float8 to numeric conversion, heap placement and CREATE TABLE AS.
+
 **parallel_scan's big tables, a tenth the size** (cand/a363-18). tests/parallel_scan.rs is the
 gate's longest binary (361 s on one thread: its tests run one at a time, they read process-wide
 counters), and seven of its tests load 420,000 rows. The first two, parallel_scans_match_serial
