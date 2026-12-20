@@ -3555,14 +3555,15 @@ async fn a_scheduled_ask_runs_unattended_within_its_makers_rights() {
     assert_eq!((s, changed["flow_marks"]["private"].as_str(), changed["enabled"].as_bool()), (StatusCode::OK, Some("code_read_file"), Some(false)), "{changed}");
     // Her session's call through roll's MCP server (an agent may be driving her open session), on
     // the node that took it (`McpCall`: `/v1/mcp`'s or `/v1/code/mcp`'s) or on the repo's owner
-    // after a fleet's forward (`McpHop`), isn't her in person: confirming there clears nothing.
+    // after a fleet's forward (`McpHop`), isn't her in person: confirming there is refused, and the
+    // routine keeps its marks.
     let mut took = axum::http::Extensions::new();
     took.insert(roll_auth::mcp::McpCall { tool: "code_edit_routine".into(), args: Arc::new(json!({})), ip: None, elicits: false, client: None, connection: None, quiet: false, unattended: false, egress: false });
     let mut owner = axum::http::Extensions::new();
     owner.insert(roll_auth::mcp::McpHop);
     for ext in [took, owner] {
         let (s, via_mcp) = w.request_as("ana", "PATCH", &format!("{path}/{id}"), Some(json!({ "message": "Summarise yesterday's changes.", "confirm": true })), ext).await;
-        assert_eq!((s, via_mcp["flow_marks"]["private"].as_str()), (StatusCode::OK, Some("code_read_file")), "{via_mcp}");
+        assert_eq!((s, via_mcp["code"].as_str()), (StatusCode::FORBIDDEN, Some("needs_session")), "{via_mcp}");
     }
     // Ana saves it herself, in her session: it keeps nothing, and runs again.
     let (s, mine) = w.as_person("ana", "PATCH", &format!("{path}/{id}"), Some(json!({ "message": "Summarise yesterday's changes.", "confirm": true }))).await;
