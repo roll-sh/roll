@@ -32034,6 +32034,29 @@ taking the inner type, no composite field domains: each fails it.
 `(t.dd)::integer = 1`, roll `t.dd = 1` (every filter on a domain column). A parameter inferred from a domain column
 (`INSERT ... VALUES ($1)` into one): 18.6's parameter_types name the domain, roll's the base type.
 
+## A domain column shown relabeled where 18.6's parser relabels it (agent 352)
+
+Correctness of EXPLAIN text (pg_dump-visible for views was already right), off the hot path; no cells. cand/a352-51.
+A domain-typed column used as its base type gets a RelabelType from 18.6's parser, which EXPLAIN shows:
+`(t.dd)::integer = 1`, `abs((t.dd)::integer)`, `max((t.dd)::integer)`, `Index Cond: ((t.dd)::integer = 7)`,
+`Merge Cond: ((a.dd)::integer = (b.dd)::integer)`. roll's binder built `Expr::Relabel` only when deparsing (views
+showed it), and planned trees have no node there (their types are the base ones). Building the Relabel in plans too
+broke equivalence classes (`x = dd AND dd = 1` no longer gave `x = 1`), so this is display only: explain's `Name`
+carries `domain` (a table column of a domain type; through subquery scans from their exported names, CTE scans from
+their columns' Vars, nested loop parameters in `outer_domains`), and `name` puts in a relabel shown as a cast
+(`show_domain_relabels`) where 18.6 has one: an operator's or a built-in function's argument of a fixed type, an
+aggregate's, the left of `= ANY` / `IN`, IS DISTINCT FROM, a COALESCE / GREATEST / LEAST / CASE whose inputs aren't
+all domain columns (select_common_type keeps a domain only then), and a hash or merge key's side. Not a polymorphic or
+"any" argument (`pg_typeof(dd)`, `array_append(da, dd)`), a sort or group key, an output column, IS NULL. An
+index-only scan's index cond shows the scan's columns bare (18.6 shows its fixed index quals there: `t.dd = t_1.x`).
+Golden `a352_domain_relabel` (18.6). Regress over domain, views, rules, joins, subselect, equivclass, inherit,
+updatable_views, rowtypes, aggregates, case, plpgsql: no relabel only on the engine's side (join's 7 differing units
+against the old baseline are plan shapes). Mutant: no relabels shown fails the golden.
+
+**Left.** An inlined SQL function's parameter shows `(dd)::d + 1` where 18.6 shows `(dd)::integer + 1` (the
+inliner's coercion). A filter's conjunct order differs for a text-domain equality (`(t.tt)::text = 'a'` sits before
+`(t.dd)::integer = 1` in roll, last in 18.6).
+
 ## A LOCK waiting behind CREATE INDEX CONCURRENTLY holds a snapshot (agent 352)
 
 A correctness item off the hot path (a lock wait); no cells. cand/a352-38. In 18.6, a LOCK with no snapshot holds the
