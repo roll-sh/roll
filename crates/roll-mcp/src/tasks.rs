@@ -106,7 +106,7 @@ pub(crate) async fn call_or_task(ctx: &Arc<Ctx>, name: &str, args: Value, via: O
             // A call that waits for a person is a task however soon it said so: the task shows
             // the approval page and runs the call once a person decides.
             // So is one that waits for something by design, answering before it's over.
-            let over = crate::tools::all().iter().find(|t| t.name == name).and_then(|t| t.until);
+            let over = crate::tools::by_name(name).and_then(|t| t.until);
             let waits = done.as_ref().is_some_and(|r| {
                 crate::waiting_approval(&r["structuredContent"]).is_some()
                     || over.is_some_and(|f| r["isError"] != true && !f(&r["structuredContent"]))
@@ -198,7 +198,7 @@ async fn run(ctx: Arc<Ctx>, access: Arc<roll_access::Access>, hash: String, mut 
                 }
                 // A tool that waits for something, answering before it's over (its own limit per
                 // request): as a task it waits on, asking again until it is.
-                let waits_on = crate::tools::all().iter().find(|t| t.name == name).and_then(|t| t.until);
+                let waits_on = crate::tools::by_name(&name).and_then(|t| t.until);
                 if let Some(over) = waits_on
                     && result["isError"] != true
                     && !over(&result["structuredContent"])

@@ -363,7 +363,7 @@ impl Lasting {
     }
 
     /// The one folder its request is decided at: the deepest one holding all its folders.
-    fn folder(&self) -> String {
+    pub(crate) fn folder(&self) -> String {
         let split = |p: &str| p.split('/').filter(|s| !s.is_empty()).map(str::to_string).collect::<Vec<_>>();
         let mut common = self.paths.first().map(|p| split(p)).unwrap_or_default();
         for p in self.paths.iter().skip(1) {

@@ -29,6 +29,10 @@ export type Environment = {
   step_up: boolean;
   /** Each reveal a person makes here waits on another person's approval (a reveal request); never on an unprotected one. */
   reveal_approval: boolean;
+  /** Days each lasting approval recorded here lasts before its maker renews it (1–365); absent: until what it was for is removed. Only where reveals wait on approval. */
+  lasting_days?: number;
+  /** Days with no recorded use after which a lasting-access row here is flagged unused (30 by default). */
+  unused_after_days: number;
   created_at: number;
   secrets: number;
   /** Keys unchanged for longer are flagged stale (insights); null: never. */
@@ -402,7 +406,17 @@ export type LastingAccess = {
   active: boolean;
   /** Why it can't be shown in full: a sync whose sealed URLs don't open (its target by host only, and no `lasting.bound`). */
   problem?: string;
+  /** When it last read here: a sync's last push, an identity's last login, a gateway's link's last report, a backup's last run; the rest within the hour. */
+  last_used_at?: number;
+  /** No use recorded for the environment's `unused_after_days`, counted from when it was made or renewed. */
+  unused: boolean;
+  /** When its lasting approval here ends (the environment sets `lasting_days`); past it, it reads here no more until its maker renews it. */
+  expires_at?: number;
+  /** Its end has passed. */
+  expired: boolean;
 };
+/** `POST …/environments/{env}/lasting-access/{registration}/{id}/renew`: the row's lasting approval moved on, spending the caller's approved lasting request for it (absent: renewed by someone who waits on no one). */
+export type RenewedLasting = { registration: string; id: string; approval?: string; expires_at: number };
 /** Something that stops working when an environment goes: a value elsewhere in the project that references it (`key`), or a folder here or in another project (`project`) that imports from it. Names only. */
 /** What stops working when an environment goes: a key referencing it, a folder importing it, a roll apps service or agents sandbox reading it, a sync of it, or an identity or token whose scope names it.
  * `name`: the service, sandbox, identity or token's, or a sync's `kind target` (an identity's or token's, and its `id`, only for a project admin). */

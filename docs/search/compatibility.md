@@ -2723,7 +2723,12 @@ Checked against Elasticsearch 9.5.5 (captures in
   and `dis_max` leave nothing out (roll's own rewrite did, and a point in time counted
   matching documents). Under a role query the shard's dates decide all the same, the hidden
   documents' too, as on 9.5.5, and nothing else of the shard does; `_terms_enum` reads no
-  shard there and counts none in `_shards`. A reader a rule of roll's own hides documents from
+  shard there and counts none in `_shards`. Its wildcards (`_all` and `*` too) are narrowed
+  to the indices the reader may read, as a search's are and as on 9.5.5: a reader of one
+  index of three enumerates that one, a reader of none gets no terms over 0 shards, and a
+  name it may not read refuses the request wherever it stands (roll refused every wildcard
+  that reached an index the reader couldn't read; `security_terms_enum_wildcards.json`).
+  A reader a rule of roll's own hides documents from
   (an alias's filter that bounds it, a browser key or a derived key under a role query) never
   has an index left out of field caps or `_terms_enum`, and its point in time counts over
   what it sees; so does the OpenSearch dialect for every reader documents are hidden from.
@@ -3688,7 +3693,13 @@ the rest are skipped by the tests' own prerequisites.
   field level security) before any cluster searches, as on 9.5.5: a remote is sent the
   values, and a name that isn't there is a 404 whatever the remote holds (roll sent the
   remote the name, which it resolved against its own indices). On the OpenSearch dialect a
-  remote is still sent the query as written. Not across clusters yet: suggesters.
+  remote is still sent the query as written. `_search/template` and `_count` cross a link as
+  the searches they are, as on 9.5.5 (run on two linked nodes): the remote's part is read
+  under the reader's `remote_indices` there, their role query and field security too; a
+  reader with none is a 200 with the remote skipped (`_clusters.skipped: 1`, a count of 0
+  over 0 shards), never a 403; an index the remote lacks is its part skipped; a count's
+  `q`, `min_score` and `terminate_after` go with it. roll answered a template with nothing
+  searched there and a count with a 400. Not across clusters yet: suggesters.
 - ES|QL across clusters (README.md, "Cross-cluster search") differs from Elasticsearch 9.5.5
   where roll plans per cluster rather than sending one physical plan: a field mapped with
   different types on different clusters is unsupported (null) in every cluster's part, where

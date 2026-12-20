@@ -727,7 +727,9 @@ one flavor (Elasticsearch and OpenSearch clusters don't link to each other, as o
   when `skip_unavailable` (the default) and fails the search otherwise.
 - **What reaches remotes**: `_search` and `_msearch` (merged as `ccs_minimize_roundtrips` does:
   hits by score or sort values, totals, shards and failures, a `_clusters` section; remotes'
-  answers are held on the request circuit breaker while they merge), `_field_caps` (each remote
+  answers are held on the request circuit breaker while they merge), `_search/template` (the
+  search it renders to, rendered here) and `_count` (a search for no hits and an exact total
+  on each remote: its count and shards added up), `_field_caps` (each remote
   index's capabilities merged as local ones are), `_resolve/index`, `_resolve/cluster` and
   `_remote/info`. An expression is authorized on the remotes only when every remote its alias
   pattern matches is a link; `*:index` over a link and a loopback remote is authorized locally,
@@ -2039,27 +2041,25 @@ Working order (2026-12-17: what touches security first, then 2026-12-07's order;
     highlight on a masked field, an alias of one, and `_plugins/_sql`, which roll doesn't
     serve. A masked field's values are read from `_source` a document at a time: an
     aggregation or a sort on one over a large index is slow, and wasn't measured;
-  - over a linked remote, each run on two linked Elasticsearch 9.5.5 nodes:
-    `_search/template` answers 200 with nothing searched, where Elasticsearch answers the
-    hits; `_count` is a 400 and `_terms_enum` and `_mvt` a 403, where Elasticsearch answers
-    them; and an EQL sequence answers its sequences with each event `"missing": true`, where
-    Elasticsearch answers the events with their `_id` and `_index` (`far:items`). This list
-    was wrong in four places: `_rank_eval` over a remote is a 403 on 9.5.5 for everyone but a
-    superuser (roll answers that now; a superuser's is searched and rated by the index's own
-    name, run over a loopback, to confirm over a link); SQL over a
-    multi-valued column is Elasticsearch's own 400, local or remote; a mixed local and
-    remote `terms` aggregation on a field that is text locally is a 400 on both (in process
-    over a fake link; to confirm on real links); and a reader without remote privileges gets
-    a 200 with the remote skipped there, never a 403;
+  - over a linked remote, each run on two linked Elasticsearch 9.5.5 nodes: `_terms_enum`
+    and `_mvt` are a 403, where Elasticsearch answers them; an EQL sequence answers its
+    sequences with each event `"missing": true`, where Elasticsearch answers the events
+    with their `_id` and `_index` (`far:items`), because `_index` over a link matches the
+    bare name here and `alias:index` there; a superuser's `_rank_eval` over a link is to
+    confirm (searched and rated by the index's own name over a loopback); and a mixed local
+    and remote `terms` aggregation on a field that is text locally is a 400 on both in
+    process over a fake link, to confirm on real links. `_search/template` and `_count`
+    cross a link now (compatibility.md);
+  - search-server's `an_idle_node_runs_nothing` counts unloads against a 100 ms idle timer
+    and fails under load (3 unloads where it expects 2, seen at load 87): a count that
+    tolerates timing, or a paused clock;
   - over a loopback remote (the cluster naming itself) a reader with no privilege on the
     index is refused as on the local name (a 403, or `Unknown index` from SQL and ES|QL),
     where Elasticsearch answers 200 with the remote skipped; and `_resolve/cluster` over a
     loopback wasn't compared with 9.5.5. Everything else that reads one answers as 9.5.5
     does (compatibility.md);
-  - `_terms_enum` narrows no wildcard: a reader of one index asking `it*` is a 403 naming
-    the others, on the local name and through a loopback alike, where 9.5.5 narrows the
-    wildcard to what the reader may enumerate, as it does for a search (200 over the one
-    index, on both names);
+  - SQL takes no date math in a local table name: `SELECT … FROM "<items>"` is a 404, where
+    9.5.5 resolves it (through a loopback, `"loop:<items>"` does resolve);
   - what a masked field costs (review 3021-r1, L4): `FieldTable::masked_names` walks the
     mapping once a shard when a search's scope is built and once a hit where a fetch has no
     scope, and every aggregation by a reader with masks rebuilds its restricted table a

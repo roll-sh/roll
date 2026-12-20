@@ -1361,6 +1361,17 @@ pub enum Envs {
         /// Stop asking for approved reveals here.
         #[arg(long = "no-reveal-approval", conflicts_with = "folder")]
         no_reveal_approval: bool,
+        /// Where reveals wait on approval: each lasting approval lasts this many days (1–365), then
+        /// its maker renews it (`envs renew-lasting`). Not given: kept as it is.
+        #[arg(long = "lasting-days", conflicts_with_all = ["folder", "no_lasting_days"])]
+        lasting_days: Option<i64>,
+        /// Lasting approvals last until what they were for is removed.
+        #[arg(long = "no-lasting-days", conflicts_with = "folder")]
+        no_lasting_days: bool,
+        /// Flag lasting access with no use for this many days (1–365; 30 by default). Not given:
+        /// kept as it is.
+        #[arg(long = "unused-after-days", conflicts_with = "folder")]
+        unused_after_days: Option<i64>,
     },
     Unprotect {
         slug: String,
@@ -1369,9 +1380,20 @@ pub enum Envs {
         folder: Option<String>,
     },
     /// What reads an environment as people (syncs, identities, hosts, shares, gateways), with the
-    /// lasting approval each was made under, or none: made before approved reveals were turned on
-    /// (its standing admins').
+    /// lasting approval each was made under, or none: made before approved reveals were turned on,
+    /// its last use and when its approval ends (its standing admins').
     LastingAccess { slug: String },
+    /// Renew one row of `lasting-access` where its lasting approvals end (`--lasting-days`): ask
+    /// for a new lasting approval for it first (`reveal-requests open --lasting` with the row's
+    /// `lasting`), which this spends.
+    RenewLasting {
+        slug: String,
+        /// The row's `lasting.registration` (sync, identity, hosts, export, gateway, backup,
+        /// preview, value-reference, import, base).
+        registration: String,
+        /// The row's `id`.
+        id: String,
+    },
 }
 
 #[derive(Subcommand)]
@@ -6209,7 +6231,7 @@ async fn envs(c: &Client<'_>, e: Envs, json_out: bool) -> anyhow::Result<()> {
             }
             p
         }
-        Envs::Protect { slug, approvals, folder: None, approvers, approval_ttl_days, bypassers, step_up, no_step_up, reveal_approval, no_reveal_approval } => {
+        Envs::Protect { slug, approvals, folder: None, approvers, approval_ttl_days, bypassers, step_up, no_step_up, reveal_approval, no_reveal_approval, lasting_days, no_lasting_days, unused_after_days } => {
             let mut body = json!({ "protected": true, "approvals": approvals, "approvers": approvers });
             if let Some(d) = approval_ttl_days {
                 body["approval_ttl_days"] = json!(d);
@@ -6222,6 +6244,12 @@ async fn envs(c: &Client<'_>, e: Envs, json_out: bool) -> anyhow::Result<()> {
             }
             if reveal_approval || no_reveal_approval {
                 body["reveal_approval"] = json!(reveal_approval);
+            }
+            if lasting_days.is_some() || no_lasting_days {
+                body["lasting_days"] = json!(lasting_days);
+            }
+            if let Some(d) = unused_after_days {
+                body["unused_after_days"] = json!(d);
             }
             c.call(Method::PUT, &format!("{}/policy", c.env(&slug)), Some(body)).await?
         }
@@ -6244,8 +6272,23 @@ async fn envs(c: &Client<'_>, e: Envs, json_out: bool) -> anyhow::Result<()> {
                 for r in rows {
                     let approval = r["approval"].as_str().map_or_else(|| "no approval (made before)".to_string(), |a| format!("approved {a}"));
                     let stopped = if r["active"] == false { "  (stopped)" } else { "" };
-                    println!("{:<9} {:<22} {:<20} {:>8}  {:<28} {}{stopped}", s(&r["lasting"]["registration"]), s(&r["id"]), s(&r["maker"]), ago(r["made_at"].as_i64().unwrap_or(0)), approval, s(&r["what"]));
+                    let used = r["last_used_at"].as_i64().map_or_else(|| "never used".to_string(), |t| format!("used {}", ago(t)));
+                    let unused = if r["unused"] == true { "  (unused)" } else { "" };
+                    let ends = match r["expires_at"].as_i64() {
+                        Some(_) if r["expired"] == true => "  (expired: renew it)".to_string(),
+                        Some(t) => format!("  (ends {})", utc_ms(t)),
+                        None => String::new(),
+                    };
+                    println!("{:<9} {:<22} {:<20} {:>8}  {:<28} {:<16} {}{stopped}{unused}{ends}", s(&r["lasting"]["registration"]), s(&r["id"]), s(&r["maker"]), ago(r["made_at"].as_i64().unwrap_or(0)), approval, used, s(&r["what"]));
                 }
+                return Ok(());
+            }
+            v
+        }
+        Envs::RenewLasting { slug, registration, id } => {
+            let v = c.call(Method::POST, &format!("{}/lasting-access/{}/{}/renew", c.env(&slug), enc(&registration), enc(&id)), None).await?;
+            if !json_out {
+                println!("Renewed {registration} {id} in {slug} until {}", utc_ms(v["expires_at"].as_i64().unwrap_or(0)));
                 return Ok(());
             }
             v

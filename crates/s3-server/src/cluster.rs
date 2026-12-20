@@ -49,6 +49,9 @@ const URI_HEADER: &str = "x-roll-storage-uri";
 /// one, an empty body above all).
 const LENGTH_HEADER: &str = "x-roll-storage-content-length";
 
+/// Whether anyone reads a bucket, asked of the metadata's owner (`?bucket=`; roll's flow guard).
+const PUBLIC_PATH: &str = "/internal/storage/public";
+
 /// Request bodies up to this size are kept so the request can be sent again while the metadata
 /// moves.
 const RETRY_BODY: u64 = 4 << 20;
@@ -248,10 +251,21 @@ impl StorageNode {
                 async move { node.forwarded(surface, req).await }
             })
         };
+        let node = self.clone();
+        let public = any(move |req: Request| {
+            let node = node.clone();
+            async move {
+                if node.bounced(from(&req)).await {
+                    return roll_cluster::unavailable(Duration::from_millis(50));
+                }
+                node.ask_public(req).await
+            }
+        });
         Router::new()
             .route(Surface::S3.internal_path(), h(self.clone(), Surface::S3))
             .route(Surface::Api.internal_path(), h(self.clone(), Surface::Api))
             .route(Surface::Control.internal_path(), h(self.clone(), Surface::Control))
+            .route(PUBLIC_PATH, public)
             .route_layer(axum::middleware::from_fn_with_state(self.cluster.clone(), roll_cluster::require_signed))
     }
 
@@ -529,16 +543,61 @@ impl StorageNode {
 
     /// A request another node forwarded: run it here, or pass it on if the metadata moved.
     async fn forwarded(self: Arc<Self>, surface: Surface, req: Request) -> Response {
-        if let Some(from) = req.extensions().get::<Forwarded>().map(|f| f.node.clone())
-            && let Ok(Route::Forward(n)) = self.cluster.route_async(KEY).await
-            && n.id == from
-        {
-            // Never back where it came from: the two nodes disagree right now, and the first
-            // one tries again shortly.
-            self.cluster.forget(KEY);
+        if self.bounced(from(&req)).await {
             return roll_cluster::unavailable(Duration::from_millis(50));
         }
         self.dispatch(surface, req).await
+    }
+
+    /// Whether a forwarded request would go straight back where it came from: the two nodes
+    /// disagree right now about the owner, and the first one tries again shortly.
+    async fn bounced(&self, from: Option<String>) -> bool {
+        if let Some(from) = from
+            && let Ok(Route::Forward(n)) = self.cluster.route_async(KEY).await
+            && n.id == from
+        {
+            self.cluster.forget(KEY);
+            return true;
+        }
+        false
+    }
+
+    /// Whether anyone may read bucket `name` now ([`crate::anyone_reads`]), on any node: from the
+    /// store here, or asked of the metadata's owner through roll-cluster (one signed hop, its
+    /// answer a few bytes). `Ok(None)`: no such bucket. `Err` when the owner couldn't answer
+    /// (moving, unreachable); the caller bounds the wait and fails closed.
+    pub async fn anyone_reads(self: &Arc<Self>, name: &str) -> Result<Option<bool>, String> {
+        if let Some(store) = self.store() {
+            return Ok(crate::anyone_reads(&store, name));
+        }
+        let q: String = url::form_urlencoded::Serializer::new(String::new()).append_pair("bucket", name).finish();
+        let req = Request::get(format!("{PUBLIC_PATH}?{q}")).body(Body::empty()).map_err(|e| e.to_string())?;
+        let resp = self.ask_public(req).await;
+        // A 404 is a node without this route (a rolling deploy): it couldn't check.
+        if resp.status() != StatusCode::OK {
+            return Err(format!("storage's owner answered {}", resp.status()));
+        }
+        let body = axum::body::to_bytes(resp.into_body(), 1024).await.map_err(|e| e.to_string())?;
+        let v: serde_json::Value = serde_json::from_slice(&body).map_err(|e| e.to_string())?;
+        match &v["public"] {
+            serde_json::Value::Bool(b) => Ok(Some(*b)),
+            serde_json::Value::Null if v.get("public").is_some() => Ok(None),
+            _ => Err("storage's owner answered no `public`".to_string()),
+        }
+    }
+
+    /// Run a [`PUBLIC_PATH`] question where the metadata is.
+    async fn ask_public(self: &Arc<Self>, req: Request) -> Response {
+        let node = self.clone();
+        self.cluster.dispatch(KEY, req, move |req, guard| node.answer_public(req, guard)).await
+    }
+
+    /// Answer a [`PUBLIC_PATH`] question as the owner: `{"public": bool}`, null for no bucket.
+    async fn answer_public(self: Arc<Self>, req: Request, guard: Guard) -> Response {
+        let Some(t) = self.tenure_for(guard.epoch()).await else { return roll_cluster::unavailable(Duration::from_secs(1)) };
+        let Some(_entered) = t.enter() else { return roll_cluster::unavailable(self.cluster.config().sweep_every) };
+        let name = url::form_urlencoded::parse(req.uri().query().unwrap_or_default().as_bytes()).find(|(k, _)| k == "bucket").map(|(_, v)| v.into_owned()).unwrap_or_default();
+        axum::Json(serde_json::json!({ "public": crate::anyone_reads(&t.store, &name) })).into_response()
     }
 
     /// Serve a request here, as the owner (`guard` holds the lease while it runs).
@@ -569,6 +628,11 @@ impl StorageNode {
         drop(guard);
         resp
     }
+}
+
+/// The node that forwarded `req`, if one did.
+fn from(req: &Request) -> Option<String> {
+    req.extensions().get::<Forwarded>().map(|f| f.node.clone())
 }
 
 fn bad_request(msg: &str) -> Box<Response> {

@@ -3276,8 +3276,9 @@ impl Store {
         let mut out = Vec::new();
         for p in projects {
             let s = self.settings(&p)?;
-            if let Some(cols) = s.masking.get(&key).filter(|c| !c.is_empty()) {
-                out.push(crate::engine::mask_base_digest(&p, cols, s.relations_of(&key)));
+            // Bases are of full branches; one with no rules is masked by default all the same.
+            if s.mode_of(kind, parent) == Some(crate::Mode::Branch) && s.masks(kind, parent, crate::Mode::Branch) {
+                out.push(crate::engine::mask_base_digest(&p, &s.masking.get(&key).cloned().unwrap_or_default(), s.relations_of(&key)));
             }
         }
         Ok(out)
@@ -7149,7 +7150,14 @@ impl Store {
             resources: resources
                 .into_iter()
                 .map(|x| {
-                    let masks = settings.masking.get(&format!("{}:{}", x.kind.as_str(), x.parent)).map_or(0, |m| m.len());
+                    // What's masked: the rules but `keep`, and what was masked by default (no
+                    // rules needed). Until the branch is masked that isn't known: a branch that
+                    // will be is said masked (nothing serves it meanwhile).
+                    let key = format!("{}:{}", x.kind.as_str(), x.parent);
+                    let rules = settings.masking.get(&key).map_or(0, |m| m.values().filter(|r| r.trim() != crate::mask::KEEP).count());
+                    let by_default = masked_by_default.iter().filter(|m| m.resource == key).count();
+                    let unknown = x.state != crate::ResourceState::Ready && settings.masks(x.kind, &x.parent, x.mode);
+                    let masks = rules + by_default + usize::from(unknown);
                     Resource { data: crate::Data::of(x.kind, x.mode, masks), kind: x.kind, parent: x.parent, r#ref: x.r#ref, mode: x.mode, state: x.state, error: x.error, bytes: x.bytes }
                 })
                 .collect(),

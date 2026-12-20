@@ -449,6 +449,8 @@ fn view_in(c: &Conn<'_>, env: &EnvRow, path: &str, owner: Option<&str>, through:
                         for e in &mut entries {
                             e.unlinked.get_or_insert_with(|| why.clone());
                         }
+                    } else if !entries.is_empty() {
+                        dead.used(crate::gated_links::IMPORT, &link.id(), &from.id, &from.project_id);
                     }
                 }
                 entries
@@ -462,6 +464,7 @@ fn view_in(c: &Conn<'_>, env: &EnvRow, path: &str, owner: Option<&str>, through:
                 if (untrusted && from.protected) || !crate::exports::exported(c, &from.id, &imp.path, &env.project_id, dead)? {
                     continue;
                 }
+                dead.used("export", &crate::lasting::export_id(&env.project_id, &imp.path), &from.id, &from.project_id);
                 unfrozen(c, &from, &imp.path, pass)?;
                 let rows = match only {
                     None => c.query(&format!("SELECT {cols} FROM secrets WHERE env_id = ? AND path = ? AND owner = '' ORDER BY key"), [&from.id, &imp.path], row)?,
@@ -2836,6 +2839,9 @@ impl<'a> Resolver<'a> {
             Some(ok) => *ok,
             None => {
                 let ok = self.s.db.read(|c| crate::gated_links::recorded(c, &link)).map_err(|err| err.to_string())?;
+                if ok {
+                    self.s.note_lasting_use(link.kind(), &link.id(), &link.to_env, &to.project_id);
+                }
                 self.linked.insert(link.clone(), ok);
                 ok
             }
@@ -2906,6 +2912,7 @@ impl<'a> Resolver<'a> {
             return Err(Error::Db(code_sql::Error::ReadOnly("a read of a live link or a dynamic credential goes to the home region".into())));
         }
         self.s.note_read(self.project, &self.read, self.caller);
+        self.s.flush_lasting_uses();
         let issued: Vec<_> = self.issued.into_iter().filter_map(|((env_id, _, _, _), r)| r.ok().map(|(_, handle, link, at, id)| (env_id, handle, link, at, id))).collect();
         if issued.is_empty() {
             return Ok(BTreeMap::new());

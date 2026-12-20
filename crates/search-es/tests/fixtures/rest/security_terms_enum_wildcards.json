@@ -1,0 +1,1011 @@
+{
+  "description" : "_terms_enum narrows a wildcard to the indices its reader may enumerate, as Elasticsearch 9.5.5 does: a reader of one index of three and of none, names beside wildcards, exclusions, _all, and an index under a role query or with the field hidden.",
+  "steps" : [
+    {
+      "req" : "PUT /esm-te-a1",
+      "body" : {
+        "settings" : {
+          "index" : {
+            "number_of_shards" : 1
+          }
+        },
+        "mappings" : {
+          "properties" : {
+            "tag" : {
+              "type" : "keyword"
+            },
+            "tenant" : {
+              "type" : "keyword"
+            },
+            "open" : {
+              "type" : "keyword"
+            }
+          }
+        }
+      },
+      "status" : 200,
+      "response" : {
+        "acknowledged" : true,
+        "shards_acknowledged" : true,
+        "index" : "esm-te-a1"
+      },
+      "response_headers" : {
+        "content-type" : "application/json"
+      }
+    },
+    {
+      "req" : "PUT /esm-te-a1/_doc/1?refresh=true",
+      "body" : {
+        "tag" : "t-esm-te-a1",
+        "tenant" : "a",
+        "open" : "o-esm-te-a1"
+      },
+      "status" : 201,
+      "response" : {
+        "_index" : "esm-te-a1",
+        "_id" : "1",
+        "_version" : 1,
+        "result" : "created",
+        "forced_refresh" : true,
+        "_shards" : {
+          "total" : 2,
+          "successful" : 1,
+          "failed" : 0
+        },
+        "_seq_no" : 0,
+        "_primary_term" : 1
+      },
+      "response_headers" : {
+        "content-type" : "application/json"
+      }
+    },
+    {
+      "req" : "PUT /esm-te-a2",
+      "body" : {
+        "settings" : {
+          "index" : {
+            "number_of_shards" : 1
+          }
+        },
+        "mappings" : {
+          "properties" : {
+            "tag" : {
+              "type" : "keyword"
+            },
+            "tenant" : {
+              "type" : "keyword"
+            },
+            "open" : {
+              "type" : "keyword"
+            }
+          }
+        }
+      },
+      "status" : 200,
+      "response" : {
+        "acknowledged" : true,
+        "shards_acknowledged" : true,
+        "index" : "esm-te-a2"
+      },
+      "response_headers" : {
+        "content-type" : "application/json"
+      }
+    },
+    {
+      "req" : "PUT /esm-te-a2/_doc/1?refresh=true",
+      "body" : {
+        "tag" : "t-esm-te-a2",
+        "tenant" : "a",
+        "open" : "o-esm-te-a2"
+      },
+      "status" : 201,
+      "response" : {
+        "_index" : "esm-te-a2",
+        "_id" : "1",
+        "_version" : 1,
+        "result" : "created",
+        "forced_refresh" : true,
+        "_shards" : {
+          "total" : 2,
+          "successful" : 1,
+          "failed" : 0
+        },
+        "_seq_no" : 0,
+        "_primary_term" : 1
+      },
+      "response_headers" : {
+        "content-type" : "application/json"
+      }
+    },
+    {
+      "req" : "PUT /esm-te-b1",
+      "body" : {
+        "settings" : {
+          "index" : {
+            "number_of_shards" : 1
+          }
+        },
+        "mappings" : {
+          "properties" : {
+            "tag" : {
+              "type" : "keyword"
+            },
+            "tenant" : {
+              "type" : "keyword"
+            },
+            "open" : {
+              "type" : "keyword"
+            }
+          }
+        }
+      },
+      "status" : 200,
+      "response" : {
+        "acknowledged" : true,
+        "shards_acknowledged" : true,
+        "index" : "esm-te-b1"
+      },
+      "response_headers" : {
+        "content-type" : "application/json"
+      }
+    },
+    {
+      "req" : "PUT /esm-te-b1/_doc/1?refresh=true",
+      "body" : {
+        "tag" : "t-esm-te-b1",
+        "tenant" : "a",
+        "open" : "o-esm-te-b1"
+      },
+      "status" : 201,
+      "response" : {
+        "_index" : "esm-te-b1",
+        "_id" : "1",
+        "_version" : 1,
+        "result" : "created",
+        "forced_refresh" : true,
+        "_shards" : {
+          "total" : 2,
+          "successful" : 1,
+          "failed" : 0
+        },
+        "_seq_no" : 0,
+        "_primary_term" : 1
+      },
+      "response_headers" : {
+        "content-type" : "application/json"
+      }
+    },
+    {
+      "req" : "PUT /_security/role/esm-te-one",
+      "body" : {
+        "indices" : [
+          {
+            "names" : [
+              "esm-te-a1"
+            ],
+            "privileges" : [
+              "read"
+            ]
+          }
+        ]
+      },
+      "status" : 200,
+      "response" : {
+        "role" : {
+          "created" : true
+        }
+      },
+      "response_headers" : {
+        "content-type" : "application/json"
+      }
+    },
+    {
+      "req" : "PUT /_security/user/esm-te-one",
+      "body" : {
+        "password" : "esm-te-password-1",
+        "roles" : [
+          "esm-te-one"
+        ]
+      },
+      "status" : 200,
+      "response" : {
+        "created" : true
+      },
+      "response_headers" : {
+        "content-type" : "application/json"
+      }
+    },
+    {
+      "req" : "PUT /_security/role/esm-te-none",
+      "body" : {
+        "indices" : [
+          {
+            "names" : [
+              "esm-zz-*"
+            ],
+            "privileges" : [
+              "read"
+            ]
+          }
+        ]
+      },
+      "status" : 200,
+      "response" : {
+        "role" : {
+          "created" : true
+        }
+      },
+      "response_headers" : {
+        "content-type" : "application/json"
+      }
+    },
+    {
+      "req" : "PUT /_security/user/esm-te-none",
+      "body" : {
+        "password" : "esm-te-password-1",
+        "roles" : [
+          "esm-te-none"
+        ]
+      },
+      "status" : 200,
+      "response" : {
+        "created" : true
+      },
+      "response_headers" : {
+        "content-type" : "application/json"
+      }
+    },
+    {
+      "req" : "PUT /_security/role/esm-te-dls",
+      "body" : {
+        "indices" : [
+          {
+            "names" : [
+              "esm-te-a1"
+            ],
+            "privileges" : [
+              "read"
+            ],
+            "query" : {
+              "term" : {
+                "tenant" : "a"
+              }
+            }
+          },
+          {
+            "names" : [
+              "esm-te-a2"
+            ],
+            "privileges" : [
+              "read"
+            ]
+          }
+        ]
+      },
+      "status" : 200,
+      "response" : {
+        "role" : {
+          "created" : true
+        }
+      },
+      "response_headers" : {
+        "content-type" : "application/json"
+      }
+    },
+    {
+      "req" : "PUT /_security/user/esm-te-dls",
+      "body" : {
+        "password" : "esm-te-password-1",
+        "roles" : [
+          "esm-te-dls"
+        ]
+      },
+      "status" : 200,
+      "response" : {
+        "created" : true
+      },
+      "response_headers" : {
+        "content-type" : "application/json"
+      }
+    },
+    {
+      "req" : "PUT /_security/role/esm-te-fls",
+      "body" : {
+        "indices" : [
+          {
+            "names" : [
+              "esm-te-a1"
+            ],
+            "privileges" : [
+              "read"
+            ],
+            "field_security" : {
+              "grant" : [
+                "*"
+              ],
+              "except" : [
+                "tag"
+              ]
+            }
+          },
+          {
+            "names" : [
+              "esm-te-a2"
+            ],
+            "privileges" : [
+              "read"
+            ]
+          }
+        ]
+      },
+      "status" : 200,
+      "response" : {
+        "role" : {
+          "created" : true
+        }
+      },
+      "response_headers" : {
+        "content-type" : "application/json"
+      }
+    },
+    {
+      "req" : "PUT /_security/user/esm-te-fls",
+      "body" : {
+        "password" : "esm-te-password-1",
+        "roles" : [
+          "esm-te-fls"
+        ]
+      },
+      "status" : 200,
+      "response" : {
+        "created" : true
+      },
+      "response_headers" : {
+        "content-type" : "application/json"
+      }
+    },
+    {
+      "req" : "POST /esm-te-*/_terms_enum",
+      "headers" : {
+        "Authorization" : "Basic ZXNtLXRlLW9uZTplc20tdGUtcGFzc3dvcmQtMQ=="
+      },
+      "body" : {
+        "field" : "tag"
+      },
+      "note" : "_terms_enum as a reader of one index: a wildcard is narrowed to what the reader may enumerate",
+      "status" : 200,
+      "response" : {
+        "_shards" : {
+          "total" : 1,
+          "successful" : 1,
+          "failed" : 0
+        },
+        "terms" : [
+          "t-esm-te-a1"
+        ],
+        "complete" : true
+      },
+      "response_headers" : {
+        "content-type" : "application/json"
+      }
+    },
+    {
+      "req" : "POST /esm-te-a1/_terms_enum",
+      "headers" : {
+        "Authorization" : "Basic ZXNtLXRlLW9uZTplc20tdGUtcGFzc3dvcmQtMQ=="
+      },
+      "body" : {
+        "field" : "tag"
+      },
+      "note" : "_terms_enum as a reader of one index: a name",
+      "status" : 200,
+      "response" : {
+        "_shards" : {
+          "total" : 1,
+          "successful" : 1,
+          "failed" : 0
+        },
+        "terms" : [
+          "t-esm-te-a1"
+        ],
+        "complete" : true
+      },
+      "response_headers" : {
+        "content-type" : "application/json"
+      }
+    },
+    {
+      "req" : "POST /esm-te-b1/_terms_enum",
+      "headers" : {
+        "Authorization" : "Basic ZXNtLXRlLW9uZTplc20tdGUtcGFzc3dvcmQtMQ=="
+      },
+      "body" : {
+        "field" : "tag"
+      },
+      "note" : "_terms_enum as a reader of one index: a name the reader may not read is refused",
+      "status" : 403,
+      "response" : {
+        "error" : {
+          "root_cause" : [
+            {
+              "type" : "security_exception",
+              "reason" : "action [indices:data/read/xpack/termsenum/list] is unauthorized for user [esm-te-one] with effective roles [esm-te-one] on indices [esm-te-b1], this action is granted by the index privileges [read,all]"
+            }
+          ],
+          "type" : "security_exception",
+          "reason" : "action [indices:data/read/xpack/termsenum/list] is unauthorized for user [esm-te-one] with effective roles [esm-te-one] on indices [esm-te-b1], this action is granted by the index privileges [read,all]"
+        },
+        "status" : 403
+      },
+      "response_headers" : {
+        "content-type" : "application/json"
+      }
+    },
+    {
+      "req" : "POST /esm-te-a1,esm-te-b*/_terms_enum",
+      "headers" : {
+        "Authorization" : "Basic ZXNtLXRlLW9uZTplc20tdGUtcGFzc3dvcmQtMQ=="
+      },
+      "body" : {
+        "field" : "tag"
+      },
+      "note" : "_terms_enum as a reader of one index: a name and a wildcard",
+      "status" : 200,
+      "response" : {
+        "_shards" : {
+          "total" : 1,
+          "successful" : 1,
+          "failed" : 0
+        },
+        "terms" : [
+          "t-esm-te-a1"
+        ],
+        "complete" : true
+      },
+      "response_headers" : {
+        "content-type" : "application/json"
+      }
+    },
+    {
+      "req" : "POST /esm-te-a*,-esm-te-a2/_terms_enum",
+      "headers" : {
+        "Authorization" : "Basic ZXNtLXRlLW9uZTplc20tdGUtcGFzc3dvcmQtMQ=="
+      },
+      "body" : {
+        "field" : "tag"
+      },
+      "note" : "_terms_enum as a reader of one index: a wildcard and an exclusion",
+      "status" : 200,
+      "response" : {
+        "_shards" : {
+          "total" : 1,
+          "successful" : 1,
+          "failed" : 0
+        },
+        "terms" : [
+          "t-esm-te-a1"
+        ],
+        "complete" : true
+      },
+      "response_headers" : {
+        "content-type" : "application/json"
+      }
+    },
+    {
+      "req" : "POST /esm-te-b1,esm-te-a*/_terms_enum",
+      "headers" : {
+        "Authorization" : "Basic ZXNtLXRlLW9uZTplc20tdGUtcGFzc3dvcmQtMQ=="
+      },
+      "body" : {
+        "field" : "tag"
+      },
+      "note" : "_terms_enum as a reader of one index: a name the reader may not read beside a wildcard is refused",
+      "status" : 403,
+      "response" : {
+        "error" : {
+          "root_cause" : [
+            {
+              "type" : "security_exception",
+              "reason" : "action [indices:data/read/xpack/termsenum/list] is unauthorized for user [esm-te-one] with effective roles [esm-te-one] on indices [esm-te-b1], this action is granted by the index privileges [read,all]"
+            }
+          ],
+          "type" : "security_exception",
+          "reason" : "action [indices:data/read/xpack/termsenum/list] is unauthorized for user [esm-te-one] with effective roles [esm-te-one] on indices [esm-te-b1], this action is granted by the index privileges [read,all]"
+        },
+        "status" : 403
+      },
+      "response_headers" : {
+        "content-type" : "application/json"
+      }
+    },
+    {
+      "req" : "POST /_all/_terms_enum",
+      "headers" : {
+        "Authorization" : "Basic ZXNtLXRlLW9uZTplc20tdGUtcGFzc3dvcmQtMQ=="
+      },
+      "body" : {
+        "field" : "tag"
+      },
+      "note" : "_terms_enum as a reader of one index: _all",
+      "status" : 200,
+      "response" : {
+        "_shards" : {
+          "total" : 1,
+          "successful" : 1,
+          "failed" : 0
+        },
+        "terms" : [
+          "t-esm-te-a1"
+        ],
+        "complete" : true
+      },
+      "response_headers" : {
+        "content-type" : "application/json"
+      }
+    },
+    {
+      "req" : "POST /*/_terms_enum",
+      "headers" : {
+        "Authorization" : "Basic ZXNtLXRlLW9uZTplc20tdGUtcGFzc3dvcmQtMQ=="
+      },
+      "body" : {
+        "field" : "tag"
+      },
+      "note" : "_terms_enum as a reader of one index: every index",
+      "status" : 200,
+      "response" : {
+        "_shards" : {
+          "total" : 1,
+          "successful" : 1,
+          "failed" : 0
+        },
+        "terms" : [
+          "t-esm-te-a1"
+        ],
+        "complete" : true
+      },
+      "response_headers" : {
+        "content-type" : "application/json"
+      }
+    },
+    {
+      "req" : "POST /esm-te-*/_terms_enum",
+      "headers" : {
+        "Authorization" : "Basic ZXNtLXRlLW5vbmU6ZXNtLXRlLXBhc3N3b3JkLTE="
+      },
+      "body" : {
+        "field" : "tag"
+      },
+      "note" : "_terms_enum as a reader of none of them: a wildcard is narrowed to what the reader may enumerate",
+      "status" : 200,
+      "response" : {
+        "_shards" : {
+          "total" : 0,
+          "successful" : 0,
+          "failed" : 0
+        },
+        "terms" : [ ],
+        "complete" : true
+      },
+      "response_headers" : {
+        "content-type" : "application/json"
+      }
+    },
+    {
+      "req" : "POST /esm-te-a1/_terms_enum",
+      "headers" : {
+        "Authorization" : "Basic ZXNtLXRlLW5vbmU6ZXNtLXRlLXBhc3N3b3JkLTE="
+      },
+      "body" : {
+        "field" : "tag"
+      },
+      "note" : "_terms_enum as a reader of none of them: a name",
+      "status" : 403,
+      "response" : {
+        "error" : {
+          "root_cause" : [
+            {
+              "type" : "security_exception",
+              "reason" : "action [indices:data/read/xpack/termsenum/list] is unauthorized for user [esm-te-none] with effective roles [esm-te-none] on indices [esm-te-a1], this action is granted by the index privileges [read,all]"
+            }
+          ],
+          "type" : "security_exception",
+          "reason" : "action [indices:data/read/xpack/termsenum/list] is unauthorized for user [esm-te-none] with effective roles [esm-te-none] on indices [esm-te-a1], this action is granted by the index privileges [read,all]"
+        },
+        "status" : 403
+      },
+      "response_headers" : {
+        "content-type" : "application/json"
+      }
+    },
+    {
+      "req" : "POST /esm-te-b1/_terms_enum",
+      "headers" : {
+        "Authorization" : "Basic ZXNtLXRlLW5vbmU6ZXNtLXRlLXBhc3N3b3JkLTE="
+      },
+      "body" : {
+        "field" : "tag"
+      },
+      "note" : "_terms_enum as a reader of none of them: a name the reader may not read is refused",
+      "status" : 403,
+      "response" : {
+        "error" : {
+          "root_cause" : [
+            {
+              "type" : "security_exception",
+              "reason" : "action [indices:data/read/xpack/termsenum/list] is unauthorized for user [esm-te-none] with effective roles [esm-te-none] on indices [esm-te-b1], this action is granted by the index privileges [read,all]"
+            }
+          ],
+          "type" : "security_exception",
+          "reason" : "action [indices:data/read/xpack/termsenum/list] is unauthorized for user [esm-te-none] with effective roles [esm-te-none] on indices [esm-te-b1], this action is granted by the index privileges [read,all]"
+        },
+        "status" : 403
+      },
+      "response_headers" : {
+        "content-type" : "application/json"
+      }
+    },
+    {
+      "req" : "POST /esm-te-a1,esm-te-b*/_terms_enum",
+      "headers" : {
+        "Authorization" : "Basic ZXNtLXRlLW5vbmU6ZXNtLXRlLXBhc3N3b3JkLTE="
+      },
+      "body" : {
+        "field" : "tag"
+      },
+      "note" : "_terms_enum as a reader of none of them: a name and a wildcard",
+      "status" : 403,
+      "response" : {
+        "error" : {
+          "root_cause" : [
+            {
+              "type" : "security_exception",
+              "reason" : "action [indices:data/read/xpack/termsenum/list] is unauthorized for user [esm-te-none] with effective roles [esm-te-none] on indices [esm-te-a1], this action is granted by the index privileges [read,all]"
+            }
+          ],
+          "type" : "security_exception",
+          "reason" : "action [indices:data/read/xpack/termsenum/list] is unauthorized for user [esm-te-none] with effective roles [esm-te-none] on indices [esm-te-a1], this action is granted by the index privileges [read,all]"
+        },
+        "status" : 403
+      },
+      "response_headers" : {
+        "content-type" : "application/json"
+      }
+    },
+    {
+      "req" : "POST /esm-te-a*,-esm-te-a2/_terms_enum",
+      "headers" : {
+        "Authorization" : "Basic ZXNtLXRlLW5vbmU6ZXNtLXRlLXBhc3N3b3JkLTE="
+      },
+      "body" : {
+        "field" : "tag"
+      },
+      "note" : "_terms_enum as a reader of none of them: a wildcard and an exclusion",
+      "status" : 200,
+      "response" : {
+        "_shards" : {
+          "total" : 0,
+          "successful" : 0,
+          "failed" : 0
+        },
+        "terms" : [ ],
+        "complete" : true
+      },
+      "response_headers" : {
+        "content-type" : "application/json"
+      }
+    },
+    {
+      "req" : "POST /esm-te-b1,esm-te-a*/_terms_enum",
+      "headers" : {
+        "Authorization" : "Basic ZXNtLXRlLW5vbmU6ZXNtLXRlLXBhc3N3b3JkLTE="
+      },
+      "body" : {
+        "field" : "tag"
+      },
+      "note" : "_terms_enum as a reader of none of them: a name the reader may not read beside a wildcard is refused",
+      "status" : 403,
+      "response" : {
+        "error" : {
+          "root_cause" : [
+            {
+              "type" : "security_exception",
+              "reason" : "action [indices:data/read/xpack/termsenum/list] is unauthorized for user [esm-te-none] with effective roles [esm-te-none] on indices [esm-te-b1], this action is granted by the index privileges [read,all]"
+            }
+          ],
+          "type" : "security_exception",
+          "reason" : "action [indices:data/read/xpack/termsenum/list] is unauthorized for user [esm-te-none] with effective roles [esm-te-none] on indices [esm-te-b1], this action is granted by the index privileges [read,all]"
+        },
+        "status" : 403
+      },
+      "response_headers" : {
+        "content-type" : "application/json"
+      }
+    },
+    {
+      "req" : "POST /_all/_terms_enum",
+      "headers" : {
+        "Authorization" : "Basic ZXNtLXRlLW5vbmU6ZXNtLXRlLXBhc3N3b3JkLTE="
+      },
+      "body" : {
+        "field" : "tag"
+      },
+      "note" : "_terms_enum as a reader of none of them: _all",
+      "status" : 200,
+      "response" : {
+        "_shards" : {
+          "total" : 0,
+          "successful" : 0,
+          "failed" : 0
+        },
+        "terms" : [ ],
+        "complete" : true
+      },
+      "response_headers" : {
+        "content-type" : "application/json"
+      }
+    },
+    {
+      "req" : "POST /*/_terms_enum",
+      "headers" : {
+        "Authorization" : "Basic ZXNtLXRlLW5vbmU6ZXNtLXRlLXBhc3N3b3JkLTE="
+      },
+      "body" : {
+        "field" : "tag"
+      },
+      "note" : "_terms_enum as a reader of none of them: every index",
+      "status" : 200,
+      "response" : {
+        "_shards" : {
+          "total" : 0,
+          "successful" : 0,
+          "failed" : 0
+        },
+        "terms" : [ ],
+        "complete" : true
+      },
+      "response_headers" : {
+        "content-type" : "application/json"
+      }
+    },
+    {
+      "req" : "POST /esm-te-a*/_terms_enum",
+      "headers" : {
+        "Authorization" : "Basic ZXNtLXRlLWRsczplc20tdGUtcGFzc3dvcmQtMQ=="
+      },
+      "body" : {
+        "field" : "tag"
+      },
+      "note" : "a wildcard over an index the reader may not enumerate (a role query) and one it may: only the second's terms",
+      "status" : 200,
+      "response" : {
+        "_shards" : {
+          "total" : 1,
+          "successful" : 1,
+          "failed" : 0
+        },
+        "terms" : [
+          "t-esm-te-a2"
+        ],
+        "complete" : true
+      },
+      "response_headers" : {
+        "content-type" : "application/json"
+      }
+    },
+    {
+      "req" : "POST /esm-te-a*/_terms_enum",
+      "headers" : {
+        "Authorization" : "Basic ZXNtLXRlLWRsczplc20tdGUtcGFzc3dvcmQtMQ=="
+      },
+      "body" : {
+        "field" : "open"
+      },
+      "note" : "and a field it sees on both",
+      "status" : 200,
+      "response" : {
+        "_shards" : {
+          "total" : 1,
+          "successful" : 1,
+          "failed" : 0
+        },
+        "terms" : [
+          "o-esm-te-a2"
+        ],
+        "complete" : true
+      },
+      "response_headers" : {
+        "content-type" : "application/json"
+      }
+    },
+    {
+      "req" : "POST /esm-te-a*/_terms_enum",
+      "headers" : {
+        "Authorization" : "Basic ZXNtLXRlLWZsczplc20tdGUtcGFzc3dvcmQtMQ=="
+      },
+      "body" : {
+        "field" : "tag"
+      },
+      "note" : "a wildcard over an index the reader may not enumerate (the field is hidden) and one it may: only the second's terms",
+      "status" : 200,
+      "response" : {
+        "_shards" : {
+          "total" : 2,
+          "successful" : 2,
+          "failed" : 0
+        },
+        "terms" : [
+          "t-esm-te-a2"
+        ],
+        "complete" : true
+      },
+      "response_headers" : {
+        "content-type" : "application/json"
+      }
+    },
+    {
+      "req" : "POST /esm-te-a*/_terms_enum",
+      "headers" : {
+        "Authorization" : "Basic ZXNtLXRlLWZsczplc20tdGUtcGFzc3dvcmQtMQ=="
+      },
+      "body" : {
+        "field" : "open"
+      },
+      "note" : "and a field it sees on both",
+      "status" : 200,
+      "response" : {
+        "_shards" : {
+          "total" : 2,
+          "successful" : 2,
+          "failed" : 0
+        },
+        "terms" : [
+          "o-esm-te-a1",
+          "o-esm-te-a2"
+        ],
+        "complete" : true
+      },
+      "response_headers" : {
+        "content-type" : "application/json"
+      }
+    },
+    {
+      "req" : "POST /esm-te-*/_terms_enum",
+      "headers" : {
+        "Authorization" : "Basic ZXNtLXRlLW9uZTplc20tdGUtcGFzc3dvcmQtMQ=="
+      },
+      "body" : {
+        "field" : "tag",
+        "index_filter" : {
+          "match_all" : { }
+        }
+      },
+      "note" : "with an index_filter",
+      "status" : 200,
+      "response" : {
+        "_shards" : {
+          "total" : 1,
+          "successful" : 1,
+          "failed" : 0
+        },
+        "terms" : [
+          "t-esm-te-a1"
+        ],
+        "complete" : true
+      },
+      "response_headers" : {
+        "content-type" : "application/json"
+      }
+    },
+    {
+      "req" : "DELETE /_security/user/esm-te-one",
+      "status" : 200,
+      "response" : {
+        "found" : true
+      },
+      "response_headers" : {
+        "content-type" : "application/json"
+      }
+    },
+    {
+      "req" : "DELETE /_security/role/esm-te-one",
+      "status" : 200,
+      "response" : {
+        "found" : true
+      },
+      "response_headers" : {
+        "content-type" : "application/json"
+      }
+    },
+    {
+      "req" : "DELETE /_security/user/esm-te-none",
+      "status" : 200,
+      "response" : {
+        "found" : true
+      },
+      "response_headers" : {
+        "content-type" : "application/json"
+      }
+    },
+    {
+      "req" : "DELETE /_security/role/esm-te-none",
+      "status" : 200,
+      "response" : {
+        "found" : true
+      },
+      "response_headers" : {
+        "content-type" : "application/json"
+      }
+    },
+    {
+      "req" : "DELETE /_security/user/esm-te-dls",
+      "status" : 200,
+      "response" : {
+        "found" : true
+      },
+      "response_headers" : {
+        "content-type" : "application/json"
+      }
+    },
+    {
+      "req" : "DELETE /_security/role/esm-te-dls",
+      "status" : 200,
+      "response" : {
+        "found" : true
+      },
+      "response_headers" : {
+        "content-type" : "application/json"
+      }
+    },
+    {
+      "req" : "DELETE /_security/user/esm-te-fls",
+      "status" : 200,
+      "response" : {
+        "found" : true
+      },
+      "response_headers" : {
+        "content-type" : "application/json"
+      }
+    },
+    {
+      "req" : "DELETE /_security/role/esm-te-fls",
+      "status" : 200,
+      "response" : {
+        "found" : true
+      },
+      "response_headers" : {
+        "content-type" : "application/json"
+      }
+    },
+    {
+      "req" : "DELETE /esm-te-a1",
+      "status" : 200,
+      "response" : {
+        "acknowledged" : true
+      },
+      "response_headers" : {
+        "content-type" : "application/json"
+      }
+    },
+    {
+      "req" : "DELETE /esm-te-a2",
+      "status" : 200,
+      "response" : {
+        "acknowledged" : true
+      },
+      "response_headers" : {
+        "content-type" : "application/json"
+      }
+    },
+    {
+      "req" : "DELETE /esm-te-b1",
+      "status" : 200,
+      "response" : {
+        "acknowledged" : true
+      },
+      "response_headers" : {
+        "content-type" : "application/json"
+      }
+    }
+  ]
+}

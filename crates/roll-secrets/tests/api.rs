@@ -11543,6 +11543,113 @@ async fn a_reference_or_import_into_production_is_lasting_access_and_resolves_on
     assert!(!links().await.iter().any(|r| r["lasting"]["name"] == "NEW"));
 }
 
+/// Lasting access that ends (docs/secrets.md, "Lasting access that ends"): where production sets
+/// `lasting_days`, a reference's lasting approval carries an end (one made before gets the full
+/// term when it's set, nothing cut off at once). Past it the reference resolves for nobody, the
+/// sweep audits it once, and its maker renews it only under a new lasting approval for exactly it.
+#[tokio::test]
+async fn a_lasting_approval_ends_and_its_maker_renews_it() {
+    let api = Api::new().await;
+    api.member("ada", "admin", None).await;
+    api.member("bob", "admin", None).await;
+    api.set("production", "DB_URL", "fake-db-url").await;
+    api.ok(Method::PUT, "/environments/production/policy", Some(json!({ "protected": true, "approvals": 0, "reveal_approval": true }))).await;
+    let requests = "/environments/production/reveal-requests";
+    let api = &api;
+    let approved = |body: Value| async move {
+        let (s, r) = api.as_member("ada", Method::POST, requests, Some(body)).await;
+        assert_eq!(s, StatusCode::CREATED, "{r}");
+        let id = r["id"].as_str().unwrap().to_string();
+        let (s, v) = api.as_member("bob", Method::POST, &format!("{requests}/{id}/approve"), None).await;
+        assert_eq!(s, StatusCode::OK, "{v}");
+        id
+    };
+    let (s, v) = api.as_member("ada", Method::PUT, "/environments/staging/secrets/DB", Some(json!({ "value": "${production.DB_URL}" }))).await;
+    assert_eq!((s, v["code"].as_str()), (StatusCode::FORBIDDEN, Some("lasting_approval_required")), "{v}");
+    let first = approved(json!({ "kind": "lasting", "lasting": v["lasting"], "reason": "staging uses production's database" })).await;
+    let (s, v) = api.as_member("ada", Method::PUT, "/environments/staging/secrets/DB", Some(json!({ "value": "${production.DB_URL}" }))).await;
+    assert!(s.is_success(), "{v}");
+    let resolves = || {
+        let (s, p) = (api.secrets.clone(), api.project.clone());
+        async move { tokio::task::spawn_blocking(move || s.values(&p, "staging", "/", true, Some("app:web"), &roll_secrets::Caller::consumer("app:web")).unwrap()).await.unwrap() }
+    };
+    let row = || async {
+        let (s, list) = api.as_member("bob", Method::GET, "/environments/production/lasting-access", None).await;
+        assert_eq!(s, StatusCode::OK, "{list}");
+        list.as_array().unwrap().iter().find(|r| r["lasting"]["name"] == "DB").cloned().unwrap_or_else(|| panic!("{list}"))
+    };
+    assert!(row().await["expires_at"].is_null(), "no end until lasting_days is set");
+
+    // Set: the row gets the full term from now, and still resolves.
+    let before = code_sql::now_ms();
+    api.ok(Method::PUT, "/environments/production/policy", Some(json!({ "protected": true, "approvals": 0, "reveal_approval": true, "lasting_days": 30 }))).await;
+    let r = row().await;
+    let ends = r["expires_at"].as_i64().unwrap_or_else(|| panic!("{r}"));
+    assert!(ends >= before + 30 * 86_400_000 && r["expired"] == false && r["approval"] == first.as_str(), "{r}");
+    assert_eq!(resolves().await.values.get("DB").map(|v| v.expose().to_string()).as_deref(), Some("fake-db-url"));
+
+    // Past its end: nobody reads production through it, and the sweep audits that once.
+    api.db.write(|c| c.execute("UPDATE lasting_approvals SET ends_at = 1000 WHERE registration = 'value-reference'", ())).unwrap();
+    let got = resolves().await;
+    assert_ne!(got.values.get("DB").map(|v| v.expose().to_string()).as_deref(), Some("fake-db-url"));
+    assert!(got.problems.iter().any(|p| p.key == "DB" && p.problem.contains("ended")), "{:?}", got.problems);
+    assert_eq!(row().await["expired"], true);
+    api.secrets.sweep().unwrap();
+    api.secrets.sweep().unwrap();
+    let (_, audit) = api.call(Method::GET, "/audit?env=production", None).await;
+    let expired = audit.as_array().unwrap().iter().filter(|a| a["action"] == "lasting.expired").count();
+    assert_eq!(expired, 1, "{audit}");
+
+    // Renewing it spends a new lasting approval for exactly it, never a look; bob can't renew hers.
+    let r = row().await;
+    let renew = format!("/environments/production/lasting-access/value-reference/{}/renew", r["id"].as_str().unwrap());
+    let (s, v) = api.as_member("ada", Method::POST, &renew, None).await;
+    assert_eq!((s, v["code"].as_str()), (StatusCode::FORBIDDEN, Some("lasting_approval_required")), "{v}");
+    let (s, v) = api.as_member("bob", Method::POST, &renew, None).await;
+    assert_eq!(s, StatusCode::FORBIDDEN, "{v}");
+    let again = approved(json!({ "kind": "lasting", "lasting": r["lasting"], "reason": "still uses it" })).await;
+    let (s, v) = api.as_member("ada", Method::POST, &renew, None).await;
+    assert_eq!((s, v["approval"].as_str()), (StatusCode::OK, Some(again.as_str())), "{v}");
+    assert!(v["expires_at"].as_i64().unwrap() > code_sql::now_ms() + 29 * 86_400_000, "{v}");
+    let r = row().await;
+    assert_eq!((r["expired"].as_bool(), r["approval"].as_str()), (Some(false), Some(again.as_str())), "{r}");
+    assert_eq!(resolves().await.values.get("DB").map(|v| v.expose().to_string()).as_deref(), Some("fake-db-url"));
+    let (_, audit) = api.call(Method::GET, "/audit?env=production", None).await;
+    assert!(audit.as_array().unwrap().iter().any(|a| a["action"] == "lasting.renew"), "{audit}");
+    assert!(!audit.to_string().contains("fake-db-url"), "{audit}");
+}
+
+/// A lasting-access row shows its last use (docs/secrets.md, "Lasting access that ends"): one with
+/// none recorded for production's `unused_after_days` is flagged unused, and a read through it
+/// clears that.
+#[tokio::test]
+async fn lasting_access_with_no_use_is_flagged_unused_until_it_reads() {
+    let api = Api::new().await;
+    api.member("bob", "admin", None).await;
+    api.set("production", "DB_URL", "fake-db-url").await;
+    api.set("staging", "DB", "${production.DB_URL}").await;
+    api.ok(Method::PUT, "/environments/production/policy", Some(json!({ "protected": true, "approvals": 0, "reveal_approval": true, "unused_after_days": 1 }))).await;
+    let row = || async {
+        let (s, list) = api.as_member("bob", Method::GET, "/environments/production/lasting-access", None).await;
+        assert_eq!(s, StatusCode::OK, "{list}");
+        list.as_array().unwrap().iter().find(|r| r["lasting"]["name"] == "DB").cloned().unwrap_or_else(|| panic!("{list}"))
+    };
+    let r = row().await;
+    assert_eq!((r["unused"].as_bool(), r["last_used_at"].is_null()), (Some(false), true), "just made: {r}");
+
+    // Two days on with no read through it.
+    const TWO_DAYS: i64 = 2 * 86_400_000;
+    api.db.write(|c| c.execute("UPDATE gated_links SET made_at = made_at - ?", [TWO_DAYS])).unwrap();
+    api.db.write(|c| c.execute("UPDATE code_migrations SET at = at - ? WHERE name = 'secrets-lasting-uses-1'", [TWO_DAYS])).unwrap();
+    assert_eq!(row().await["unused"], true);
+
+    let (s, p) = (api.secrets.clone(), api.project.clone());
+    let got = tokio::task::spawn_blocking(move || s.values(&p, "staging", "/", true, Some("app:web"), &roll_secrets::Caller::consumer("app:web")).unwrap()).await.unwrap();
+    assert_eq!(got.values.get("DB").map(|v| v.expose().to_string()).as_deref(), Some("fake-db-url"));
+    let r = row().await;
+    assert_eq!((r["unused"].as_bool(), r["last_used_at"].as_i64().is_some()), (Some(false), true), "{r}");
+}
+
 /// A trusted ephemeral environment on a base that asks for approved reveals (docs/secrets.md,
 /// "Approved reveals", "Bases"): everyone who reads it reads every value of its base, so it's
 /// lasting access. A person whose reveals wait makes one only under a lasting approval for exactly
