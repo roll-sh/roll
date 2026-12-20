@@ -678,7 +678,7 @@ pub(crate) fn has_aggs(req: &SearchRequest) -> bool {
 }
 
 /// The URL parameters a remote's part leaves out: the coordinating cluster renders the answer.
-pub(crate) const PART_DROP: &[&str] = &["from", "size", "typed_keys", "rest_total_hits_as_int", "ccs_minimize_roundtrips", "filter_path", "pretty", "human", "error_trace", "format", "scroll", "index"];
+pub(crate) const PART_DROP: &[&str] = &["from", "size", "typed_keys", "rest_total_hits_as_int", "ccs_minimize_roundtrips", "filter_path", "pretty", "human", "error_trace", "format", "scroll", "index", "min_score"];
 
 /// The body a remote's part runs: the client's, for the first `window` hits.
 pub(crate) fn part_body(body: Option<&Value>, window: i64) -> Value {

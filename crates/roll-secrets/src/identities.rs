@@ -815,6 +815,12 @@ impl Secrets {
         if !self.maker_reaches(&i.created_by, &identity_needs(&i, &project))? {
             return Err(denied());
         }
+        // Its lasting approval in an environment it reads ended (lasting.rs): no login until its
+        // maker renews it. Why is the admins' (the login is public).
+        if let Some(why) = self.lasting_lapsed("identity", &i.id, None)? {
+            tracing::info!(identity = %i.id, "a login refused: {why}");
+            return Err(Error::Forbidden(format!("identity {}'s lasting approval ended: its maker renews it", i.name)));
+        }
         if let Some(list) = &i.allowed_ips
             && !crate::caller::ip_allowed(list, ip.as_deref())
         {
@@ -1161,6 +1167,12 @@ impl Secrets {
         }
         if !self.maker_reaches(&i.created_by, &identity_needs(&i, &project))? {
             return Err(denied());
+        }
+        // Its lasting approval in an environment it reads ended (lasting.rs): no login until its
+        // maker renews it. Why is the admins' (the login is public).
+        if let Some(why) = self.lasting_lapsed("identity", &i.id, None)? {
+            tracing::info!(identity = %i.id, "a login refused: {why}");
+            return Err(Error::Forbidden(format!("identity {}'s lasting approval ended: its maker renews it", i.name)));
         }
         if let Some(list) = &i.allowed_ips
             && !crate::caller::ip_allowed(list, ip.as_deref())

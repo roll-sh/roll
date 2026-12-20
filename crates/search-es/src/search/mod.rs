@@ -13,7 +13,7 @@ pub mod agg_scripts;
 mod target;
 
 pub use target::Target;
-pub use target::{check_loopbacks, reader_targets};
+pub use target::{check_loopbacks, counted_targets, reader_targets};
 pub mod aggregate_metric;
 pub mod aggs;
 pub mod computed_sort;
@@ -5134,10 +5134,11 @@ pub fn find_doc(s: &Searcher, id: &str) -> Option<u32> {
 }
 
 /// `GET/POST /_count`, `/{index}/_count`.
-pub fn count(ctx: &Ctx) -> EsResult<Reply> {
-    let body = ctx.body()?;
+/// A count's request: its body's `query` (the only field it takes) and its URL parameters,
+/// `min_score` among them, as the search it is.
+fn count_request(ctx: &Ctx, body: Option<&Value>) -> EsResult<SearchRequest> {
     let mut src = SearchSource::default();
-    if let Some(Value::Obj(m)) = &body {
+    if let Some(Value::Obj(m)) = body {
         for (k, v) in m {
             match k.as_str() {
                 "query" => src.query = Some(crate::query::parse_query(v, ctx.raw_json(), &[crate::json::locate::Seg::Key("query")]).map_err(query_content_error)?.0),
@@ -5159,8 +5160,60 @@ pub fn count(ctx: &Ctx) -> EsResult<Reply> {
             .ok_or_else(|| EsError::illegal_argument(format!("Failed to parse float parameter [min_score] with value [{m}]")).caused_by(EsError::number_format(m)))?;
         req.source.min_score = Some(v as f32);
     }
+    Ok(req)
+}
+
+/// `GET|POST [<index>/]_count`. A count that names a linked remote cluster is a search for no
+/// hits there, as Elasticsearch's own count is a search (`RestCountAction`): it goes through
+/// [`crate::remote::links::search`], so the remote authorizes a search, under the link's
+/// ceiling and its own document and field level security, and the answer is the merged total
+/// and shards. Any other count is counted here ([`count`]).
+pub async fn count_route(ctx: &Ctx<'_>) -> EsResult<Reply> {
+    if !crate::remote::links::split(ctx, &crate::api::index_expressions(ctx))?.is_some_and(|s| !s.legs.is_empty()) {
+        return count(ctx);
+    }
+    let body = ctx.body()?;
+    let mut req = count_request(ctx, body.as_ref())?;
+    req.source.size = Some(0);
+    req.source.track_total_hits = Some(TrackTotalHits::Accurate);
+    // What a remote's part runs: the count's query, for no hits and an exact total.
+    let mut part = Map::new();
+    if let Some(q) = body.as_ref().and_then(|b| b.get("query")) {
+        part.insert("query".into(), q.clone());
+    }
+    part.insert("track_total_hits".into(), Value::Bool(true));
+    if let Some(m) = req.source.min_score {
+        part.insert("min_score".into(), Value::from(m as f64));
+    }
+    let Some(out) = Box::pin(crate::remote::links::search(ctx, &req, Some(&Value::Obj(part)))).await? else { return count(ctx) };
+    let mut m = Map::new();
+    // `RestCountAction`: reported whenever `terminate_after` is set (null when no shard
+    // answered it: every cluster skipped).
+    if req.source.terminate_after.is_some() {
+        m.insert("terminated_early".into(), out.terminated_early.map_or(Value::Null, Value::Bool));
+    }
+    m.insert("count".into(), Value::from(out.total.map_or(0, |(n, _)| n) as i64));
+    let failed = out.failures.len();
+    let mut shards = obj! {
+        "total" => out.shards_total as i64,
+        "successful" => out.shards_total.saturating_sub(failed) as i64,
+        "skipped" => out.shards_skipped as i64,
+        "failed" => failed as i64,
+    };
+    if !out.failures.is_empty()
+        && let Value::Obj(sm) = &mut shards
+    {
+        sm.insert("failures".into(), Value::Arr(group_failures(&out.failures)));
+    }
+    m.insert("_shards".into(), shards);
+    Reply::ok(Value::Obj(m))
+}
+
+pub fn count(ctx: &Ctx) -> EsResult<Reply> {
+    let body = ctx.body()?;
+    let req = count_request(ctx, body.as_ref())?;
     let st = ctx.state();
-    let targets = reader_targets(ctx, &st, &req)?;
+    let targets = counted_targets(ctx, &st, &req)?;
     let mut total = 0u64;
     let mut failures = Vec::new();
     let mut terminated_early = false;
