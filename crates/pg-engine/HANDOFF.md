@@ -13903,6 +13903,20 @@ the merge 0.08, the duplicate check 0.08.
 tuple (0.07 G); `Runs::write_fresh`'s index entries (a load's sink: COPY into an indexed table, 1M
 entries an index) could take the same append: its entries come as (key, [table, tail]) too.
 
+## Build btree models in merge order (cand/a367-3, 2026-12-20)
+
+For eligible integer and date indexes, resolve row-key tails to heap TIDs in scan
+order. Release the heap lock, then build the model as the sorted run is written.
+Only equal keys need TID sorting. Keep the existing page builder and posting limits.
+The draft that permuted a second full set of keys needed extra memory and was dropped
+before testing. Serial and parallel model images match even with updated rows, NULLs,
+variable-width primary keys, multiple postings and deduplication disabled.
+BENCH has both orders. TPC-H SF 0.05 indexes fell from 6.54 to 4.30 G instructions,
+the full load from 17.23 to 14.98 G and both bulk builds from 0.864 to 0.640 G.
+The highest candidate peak RSS during indexes was 208.7 MiB, below both baselines.
+The TPC-H load is close to the sampled 18.6 result. Generated OLTP and analytic
+inserts and pgbench initialization remain to profile.
+
 ## Plain text COPY of dates, decimals and character fields (agent 367, cand/a367-2, 2026-12-20)
 
 Stored COPY lines now encode valid four-digit ISO dates, short decimals already at
