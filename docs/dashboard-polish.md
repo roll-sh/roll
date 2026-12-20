@@ -3218,6 +3218,13 @@ The twenty-second review (of #2723-#2724, and a pass over repo browsing) found, 
   `GET /v1/code/me/invitations`. The dashboard (a settings section, an invitation strip, an inbox
   row and mail) is next.
 
+## Repo collaborators in the dashboard (#3085)
+
+- A repo's settings have a Collaborators section for its admins: invite a person by their roll
+  username at read or write, change a level, withdraw an invitation or remove someone (they lose
+  the repo at once). The inbox has an Invitations strip above everything else: who invited you
+  to which repo at which level, Accept (then a link to the repo) or Decline.
+
 ## Next
 
 Ranked by what a person notices first. The top item is in progress.
@@ -3227,8 +3234,8 @@ Ranked by what a person notices first. The top item is in progress.
    - Milestones: a milestone by its title in search (`milestone:"v1"`), a milestone column in the
      lists, `milestone` webhook events; labels with colours from a repo catalogue (colours a person picks aren't among
      AGENTS.md's colour exceptions: the user's call first).
-   - Repo collaborators in the dashboard (the access layer is #3078): a settings section, an
-     invitation strip, an inbox row and mail; a collaborator's own bots.
+   - Repo collaborators: an inbox row and mail for an invitation; a collaborator's own bots; an
+     open event stream ends when its reader is taken off.
    - Resolve conflicts in the browser; a pull request's commits one by one; saved replies.
 2. **What people miss in repo browsing** (the twenty-second review's pass against GitHub and
    GitLab), most often hit first:
