@@ -6887,20 +6887,18 @@ impl SetOpNode {
 
     /// A hashed UNION (a HashAggregate over its arms' Append): each arm's rows read as they
     /// come into the table, as nodeAgg reads the Append (each arm was collected whole first).
-    /// (`arms`: the arms it reads, all of `union_arms` or those a merged UNION doesn't read
-    /// in order.)
-    fn hashed_union(&self, arms: &[Arc<Plan>], plan: &Arc<Plan>, ctx: &ExecCtx) -> Result<Option<Box<dyn HashedRows>>> {
+    fn hashed_union(&self, plan: &Arc<Plan>, ctx: &ExecCtx) -> Result<Option<Box<dyn HashedRows>>> {
         let colls = self.key_norms(ctx);
         match colls.iter().all(Option::is_none) {
-            true => self.union_into(WholeRow, arms, plan, ctx),
-            false => self.union_into(Normed(colls), arms, plan, ctx),
+            true => self.union_into(WholeRow, plan, ctx),
+            false => self.union_into(Normed(colls), plan, ctx),
         }
     }
 
-    fn union_into<K: DistinctKey + 'static>(&self, key: K, arms: &[Arc<Plan>], plan: &Arc<Plan>, ctx: &ExecCtx) -> Result<Option<Box<dyn HashedRows>>> {
+    fn union_into<K: DistinctKey + 'static>(&self, key: K, plan: &Arc<Plan>, ctx: &ExecCtx) -> Result<Option<Box<dyn HashedRows>>> {
         let mut table: Option<HashedDistinct<K>> = None;
         let mut key = Some(key);
-        for a in arms {
+        for a in &self.union_arms() {
             super::for_rows(a, ctx, |node| match &mut table {
                 Some(t) => t.absorb(None, |_| node.next(ctx), ctx),
                 None => {
@@ -6924,30 +6922,19 @@ impl SetOpNode {
     /// the Unique's output).
     fn sorted_union(&self, o: &crate::sql::explain::SetOpOrder, plan: &Arc<Plan>, ctx: &ExecCtx) -> Result<Box<dyn HashedRows>> {
         let order = super::setop_sorted::Order::new(&o.cols, &self.col_types(), plan, ctx);
-        // (Arms that come in the form's order, an index's, `SetOpOrder::presorted`: merged as
-        // they are read; nothing of theirs is hashed, sorted or held. The other arms'
-        // distinct rows, hashed as the hashed form reads them and sorted, are one more input
-        // of that merge. The planner orders arms only where equal rows are the same row, so
-        // which is kept doesn't show; under EXPLAIN ANALYZE the form runs with its figures.)
-        if !ctx.instrumented() && !self.ties_differ() && o.presorted.iter().any(|p| *p) && self.key_norms(ctx).iter().all(Option::is_none) {
+        // (Every arm comes in the form's order, an index's, `SetOpOrder::presorted`: merged
+        // as they are read, the first row of each run kept; nothing is hashed, sorted or
+        // held. The planner orders arms only where equal rows are the same row, so which is
+        // kept doesn't show; under EXPLAIN ANALYZE the form runs with its figures.)
+        if !ctx.instrumented()
+            && !self.ties_differ()
+            && !o.presorted.is_empty()
+            && o.presorted.iter().all(|p| *p)
+            && self.key_norms(ctx).iter().all(Option::is_none)
+        {
             let list = self.union_arms();
             if o.presorted.len() == list.len() {
-                let (mut ordered, mut rest) = (Vec::new(), Vec::new());
-                for (a, p) in list.into_iter().zip(&o.presorted) {
-                    if *p { ordered.push(a) } else { rest.push(a) }
-                }
-                let mut table = if rest.is_empty() { None } else { self.hashed_union(&rest, plan, ctx)? };
-                let mut distinct = || {
-                    let Some(t) = &mut table else { return Ok(None) };
-                    let r = t.next_row(ctx)?;
-                    // (Its last row out: the table goes before the Sort sorts.)
-                    if r.is_none() {
-                        table = None;
-                    }
-                    Ok(r)
-                };
-                let rest: Option<&mut dyn FnMut() -> Result<Option<Row>>> = if rest.is_empty() { None } else { Some(&mut distinct) };
-                return Ok(Box::new(super::setop_sorted::union_merged(&ordered, rest, order, ctx)?));
+                return Ok(Box::new(super::setop_sorted::union_merged(&list, order, ctx)?));
             }
         }
         if self.ties_differ() || ctx.instrumented() {
@@ -6960,7 +6947,7 @@ impl SetOpNode {
                 .then(|| super::setop_sorted::Counted { at: Arc::as_ptr(plan) as usize + 1, arms: list.iter().map(shown_key).collect(), presorted: o.presorted.clone() });
             return Ok(Box::new(super::setop_sorted::union(&list, o.merged, order, self.key_norms(ctx), counted.as_ref(), ctx)?));
         }
-        let mut table = self.hashed_union(&self.union_arms(), plan, ctx)?;
+        let mut table = self.hashed_union(plan, ctx)?;
         Ok(Box::new(super::setop_sorted::sorted(
             order,
             &mut || {
@@ -7324,7 +7311,7 @@ impl Node for SetOpNode {
                 self.out = Some(Vec::new().into_iter());
                 self.rows = match self.order(ctx).cloned() {
                     Some(o) => Some(self.sorted_union(&o, &plan, ctx)?),
-                    None => self.hashed_union(&self.union_arms(), &plan, ctx)?,
+                    None => self.hashed_union(&plan, ctx)?,
                 };
                 if let Some(rows) = &mut self.rows {
                     return rows.next_row(ctx);

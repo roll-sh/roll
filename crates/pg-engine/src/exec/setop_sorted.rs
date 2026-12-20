@@ -130,26 +130,13 @@ pub(super) fn union(
     Ok(Rows::new(streams, order, norms, true))
 }
 
-/// A UNION with arms that come in the form's order (`arms`, an index's:
-/// `SetOpOrder::presorted`), where rows that are equal are the same row: those arms merged as
-/// they are read. Nothing of theirs is hashed, sorted or held: a row costs its scan and a test
-/// against the row last given out. `rest`: the other arms' distinct rows (hashed, as the
-/// hashed form reads them), which go through one Sort and are one more input of the merge.
-/// (Hashed and sorted like any other, such a UNION paid for its index scans and got nothing
-/// for their order.)
-pub(super) fn union_merged(
-    arms: &[Arc<Plan>],
-    rest: Option<&mut dyn FnMut() -> Result<Option<Row>>>,
-    order: Order,
-    ctx: &ExecCtx,
-) -> Result<MergedUnion> {
-    let mut inputs = Vec::with_capacity(arms.len() + 1);
-    if let Some(next) = rest {
-        inputs.extend(sorted_streams(&order, next, ctx)?.into_iter().map(Input::Sorted));
-    }
-    for a in arms {
-        inputs.push(Input::Arm(super::nodes::open(a, ctx)?));
-    }
+/// A UNION whose arms all come in the form's order (an index's: `SetOpOrder::presorted`), where
+/// rows that are equal are the same row: the arms merged as they are read. Nothing is hashed,
+/// sorted or held: a row costs its scan and a test against the row last given out. (Hashed
+/// and sorted like any other, such a UNION paid for its index scans and got nothing for their
+/// order.)
+pub(super) fn union_merged(arms: &[Arc<Plan>], order: Order, ctx: &ExecCtx) -> Result<MergedUnion> {
+    let inputs = arms.iter().map(|a| super::nodes::open(a, ctx)).collect::<Result<Vec<_>>>()?;
     super::nodes::UNIONS_MERGED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     Ok(MergedUnion {
         order,
@@ -163,15 +150,8 @@ pub(super) fn union_merged(
     })
 }
 
-/// An input of a merged UNION, its rows in the form's order: an arm read as it comes, or a
-/// Sort's rows.
-enum Input {
-    Arm(super::BoxNode),
-    Sorted(super::extsort::Sorted),
-}
-
-/// A UNION's inputs, each in the form's order, merged and made unique in one step
-/// (`union_merged`): a heap of the inputs by their next rows; the least is given out, and
+/// A UNION's arms, each in the form's order, merged and made unique in one step
+/// (`union_merged`): a heap of the arms by their next rows; the least is given out, and
 /// every input steps past the rows that are that row again, its own and the others' (equal
 /// rows are the same row here, so the row is tested as its values are and any of them may be
 /// the one kept). A row costs its input's `next`, one test and its share of the heap's
@@ -180,7 +160,7 @@ enum Input {
 /// instructions, a third of a UNION of two index scans.
 pub(super) struct MergedUnion {
     order: Order,
-    inputs: Vec<Input>,
+    inputs: Vec<super::BoxNode>,
     /// Each input's next row (None: at its end, or not started).
     heads: Vec<Option<Row>>,
     /// The inputs that have a next row, a heap by those rows.
@@ -207,10 +187,7 @@ impl MergedUnion {
     #[inline]
     fn step(&mut self, i: usize, out: &[Value], ctx: &ExecCtx) -> Result<()> {
         loop {
-            let r = match &mut self.inputs[i] {
-                Input::Arm(n) => n.next(ctx)?,
-                Input::Sorted(s) => s.next(ctx)?,
-            };
+            let r = self.inputs[i].next(ctx)?;
             // (A long run gives no row out: a cancel is seen here.)
             self.pulled = self.pulled.wrapping_add(1);
             if self.pulled & 4095 == 0 {
@@ -266,10 +243,7 @@ impl MergedUnion {
         if !self.started {
             self.started = true;
             for i in 0..self.inputs.len() {
-                self.heads[i] = match &mut self.inputs[i] {
-                    Input::Arm(n) => n.next(ctx)?,
-                    Input::Sorted(s) => s.next(ctx)?,
-                };
+                self.heads[i] = self.inputs[i].next(ctx)?;
             }
             // (The inputs with a row, made a heap from the last parent up.)
             self.heap = (0..self.inputs.len()).filter(|&i| self.heads[i].is_some()).collect();
@@ -307,13 +281,7 @@ impl MergedUnion {
 /// Rows no two of which are equal (a UNION's, hashed), in the sorted form's order: through one
 /// Sort, as the plan's sorts them.
 pub(super) fn sorted(order: Order, next: &mut dyn FnMut() -> Result<Option<Row>>, ctx: &ExecCtx) -> Result<Rows> {
-    let streams = sorted_streams(&order, next, ctx)?;
-    Ok(Rows::new(streams, order, Vec::new(), false))
-}
-
-/// `next`'s rows through one Sort of `order`.
-fn sorted_streams(order: &Order, next: &mut dyn FnMut() -> Result<Option<Row>>, ctx: &ExecCtx) -> Result<Vec<super::extsort::Sorted>> {
-    let mut sorts = Sorts::new(order, false, 1, None);
+    let mut sorts = Sorts::new(&order, false, 1, None);
     if let Some(first) = next()? {
         sorts.put(0, first, ctx)?;
     }
@@ -331,7 +299,8 @@ fn sorted_streams(order: &Order, next: &mut dyn FnMut() -> Result<Option<Row>>, 
             }
         }
     }
-    sorts.finish(ctx)
+    let streams = sorts.finish(ctx)?;
+    Ok(Rows::new(streams, order, Vec::new(), false))
 }
 
 /// A sorted UNION's rows, read off its Sorts as they are asked for.

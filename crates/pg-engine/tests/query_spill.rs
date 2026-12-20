@@ -1054,11 +1054,11 @@ fn set_operations_read_their_inputs_as_they_come() {
     eng.shutdown();
 }
 
-/// A UNION's arms that come in an index's order are merged as they are read
-/// (`setop_sorted::union_merged`), nothing of theirs hashed or sorted, and the UNION gives the
-/// rows the hashed form gives: two such arms, three (a UNION of a UNION), ids each once and a
-/// column of seven values; and such arms beside one with no index, whose distinct rows are
-/// sorted and merged with them (its ids in no order and each twice).
+/// A UNION whose arms all come in an index's order is merged as it is read
+/// (`setop_sorted::union_merged`), nothing hashed or sorted, and gives the rows the hashed form
+/// gives: two arms, three (a UNION of a UNION), ids each once and a column of seven values. One
+/// with an arm that has no such index is hashed as before, with no arm read from an index: its
+/// arms are ordered together or not at all.
 #[test]
 fn a_unions_ordered_arms_are_merged() {
     use pg_engine::exec::nodes::UNIONS_MERGED;
@@ -1106,11 +1106,8 @@ fn a_unions_ordered_arms_are_merged() {
         }
         for (arms, rows, xs) in mixed {
             let plan = format!("{:?}", q(&mut s, &format!("EXPLAIN (COSTS OFF) {arms} ORDER BY 1")).unwrap());
-            assert!(plan.contains("Index Only Scan") && plan.contains("Seq Scan on um_c"), "the arms each on its own (hashagg {hashagg}): {plan}");
-            let before = UNIONS_MERGED.load(Relaxed);
-            let got = int(&mut s, &sum(arms));
-            assert!(UNIONS_MERGED.load(Relaxed) > before, "the index arms merged with the other's rows: {arms} (hashagg {hashagg})");
-            assert_eq!(got, rows * 1_000_003 + xs, "{arms} (hashagg {hashagg})");
+            assert!(!plan.contains("Index"), "an arm read from an index in a list that isn't merged (hashagg {hashagg}): {plan}");
+            assert_eq!(int(&mut s, &sum(arms)), rows * 1_000_003 + xs, "{arms} (hashagg {hashagg})");
         }
     }
     q(&mut s, "RESET enable_hashagg").unwrap();
@@ -1119,7 +1116,7 @@ fn a_unions_ordered_arms_are_merged() {
     q(&mut s, "SET enable_indexonlyscan = off").unwrap();
     q(&mut s, "SET enable_bitmapscan = off").unwrap();
     let before = UNIONS_MERGED.load(Relaxed);
-    for (arms, rows, xs) in merged.into_iter().chain(mixed) {
+    for (arms, rows, xs) in merged {
         assert_eq!(int(&mut s, &sum(arms)), rows * 1_000_003 + xs, "{arms}");
     }
     // (No other test of this binary merges a UNION's arms.)
