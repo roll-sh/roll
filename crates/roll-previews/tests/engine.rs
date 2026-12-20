@@ -7607,6 +7607,42 @@ async fn closed_egress_is_refused_where_the_runtime_closes_no_network() {
     assert!(fork.state == State::Ready && fork.error.is_none() && e.apps.deployed.lock().contains_key(&(fork.id.clone(), "web".to_string())), "{:?} {:?}", fork.state, fork.error);
 }
 
+/// On the fleet a closed preview's one way out is the nodes' proxy, HTTPS to the hosts its
+/// project lists, so one with a branch of roll's products reached over another protocol
+/// (Postgres, Redis, …) doesn't start, saying which, rather than start with its data out of
+/// reach: an approved fork's under `egress_forks`' default while the repo's own open one runs,
+/// and the repo's own once the project is held to roll. Where a closed network reaches them
+/// (Docker) the same preview starts.
+#[tokio::test]
+async fn a_closed_preview_on_the_fleet_with_a_branch_it_cant_reach_doesnt_start() {
+    let e = env(json!({ "enabled": true }));
+    *e.apps.can.lock() = Some(roll_previews::ports::Can { runtime: "fargate".into(), closed_egress: true, closed_jobs: true, browser: false, browser_beside: false, closed_products: false });
+    e.code.open(change("chg_own", 7));
+    e.code.open(ChangeInfo { trusted: false, approved: true, ..change("chg_fork", 8) });
+    e.engine.pass().await.unwrap();
+    let row = |c: &str| e.engine.store.row_by_change(c).unwrap().unwrap();
+    let (own, fork) = (row("chg_own"), row("chg_fork"));
+    assert_eq!(own.state, State::Ready, "the repo's own, open: {:?}", own.error);
+    let why = fork.error.clone().unwrap_or_default();
+    assert!(fork.state == State::Failed && why.starts_with("not started: egress_forks: \"roll\"") && why.contains("(fargate) a closed preview reaches them only over HTTPS, so its postgres branch would be out of its reach"), "{:?} {why}", fork.state);
+    assert!(e.apps.deployed.lock().keys().all(|(p, _)| *p != fork.id), "nothing of it was deployed");
+
+    e.engine.store.put_settings(&e.project, &roll_previews::Settings { egress: roll_previews::settings::EgressRule::Roll, ..e.engine.store.settings(&e.project).unwrap() }).unwrap();
+    for _ in 0..2 {
+        e.engine.reconverge(&e.project).unwrap();
+        e.engine.pass().await.unwrap();
+    }
+    let own = row("chg_own");
+    assert!(own.state == State::Failed && own.error.as_deref().is_some_and(|w| w.starts_with("not started: egress: \"roll\"") && w.contains("its postgres, redis branches")), "{:?} {:?}", own.state, own.error);
+
+    *e.apps.can.lock() = Some(roll_previews::ports::Can::of("docker", code_preview::Can::ALL));
+    for _ in 0..2 {
+        e.engine.reconverge(&e.project).unwrap();
+        e.engine.pass().await.unwrap();
+    }
+    assert_eq!(row("chg_own").state, State::Ready, "where a closed network reaches them it starts: {:?}", row("chg_own").error);
+}
+
 /// A `required` visual review holds no change where no browser runs beside a preview, as on
 /// Fargate: no screenshot could be taken, so the change would wait for good. roll code isn't told
 /// the rule (the project's other rules still hold), the preview's activity says why once and no
@@ -7675,6 +7711,53 @@ async fn a_required_visual_review_holds_nothing_where_no_browser_runs() {
     engine.want(&shop.id);
     engine.pass().await.unwrap();
     assert_eq!(held_by(&code, &repo, &c.id).await, ["visual", "notes"], "not read isn't a no");
+}
+
+/// Where roll's browser is a task of its own and a closed network has no other way out (the
+/// fleet with closed networks), a project's required visual review holds an approved fork's
+/// change too, though the fork's pages are never taken (its code is held to roll's products by
+/// `egress_forks`' default, and a browser task has the internet): the project's rule decides,
+/// never where its author's code runs. Its activity says it's held, and how that's let go of.
+/// Real roll code in process.
+#[tokio::test]
+async fn a_required_visual_review_holds_a_forks_change_whose_pages_cant_be_taken() {
+    let dir = tempfile::tempdir().unwrap();
+    let (code, repo) = code_with_web(dir.path()).await;
+    let admin = code_control::Caller::Admin;
+    let toml = "[preview]\nimage = \"node:22\"\nrun = \"node app.js\"\nport = 3000\n";
+    let input = json!({ "title": "from a fork", "message": "two", "author": "eve", "files": { "index.html": { "content": "two" }, "roll.toml": { "content": toml } } });
+    let fork = code.create_change_as(&repo, &admin, &input, None, false).await.unwrap();
+    let fork = code.approve_run(&repo, &admin, &fork).unwrap();
+    let ws = Arc::new(roll_workspace::Workspace::open(&code_sql::Target::Sqlite(dir.path().join("ws.db")), Default::default()).unwrap());
+    let shop = ws.create("", "shop", "", None).unwrap();
+    ws.place(roll_workspace::Scope::All, &shop.id, roll_workspace::Kind::Repo, "acme/web", 0.0, 0.0).unwrap();
+    let store = Arc::new(roll_previews::Store::open(&code_sql::Target::Sqlite(dir.path().join("previews.db")), Default::default()).unwrap());
+    let rules = json!({ "enabled": true, "visual_review": "required", "checks": { "screenshot": true } });
+    store.put_settings(&shop.id, &roll_previews::Settings::default().patched(&rules).unwrap()).unwrap();
+    let source = roll_previews::code::CodeSource::new(code.clone());
+    let config = roll_previews::engine::Config { domain: "preview.test".into(), discover_every: std::time::Duration::from_secs(3600), ..Default::default() };
+    let apps = Arc::new(FakeApps::default());
+    *apps.shot.lock() = Some(b"\x89PNG one".to_vec());
+    *apps.can.lock() = Some(roll_previews::ports::Can { runtime: "fargate".into(), closed_egress: true, closed_jobs: true, browser: true, browser_beside: false, closed_products: false });
+    let engine = roll_previews::Engine::new(config, store.clone(), ws.clone(), source.clone(), Vec::new(), apps.clone(), Arc::new(roll_previews::ports::NoSecrets), Box::new(|| true));
+    let backend = roll_previews::code::Backend::new(Arc::new(NoPreviews), source.clone());
+    backend.attach(&engine);
+    code.set_preview_backend(backend);
+    for _ in 0..2 {
+        engine.pass().await.unwrap();
+        engine.tick().await.unwrap();
+    }
+    let p = store.row_by_change(&fork.id).unwrap().expect("the fork's preview");
+    assert!(!p.trusted && store.row(&p.id).unwrap().state == State::Ready, "it runs, closed: {:?}", store.row(&p.id).unwrap().error);
+    let said = || -> Vec<String> { store.activity(&p.id).unwrap().into_iter().map(|a| a.message).filter(|m| m.starts_with("no screenshots: its code is held to roll's products")).collect() };
+    let waited = std::time::Instant::now();
+    while said().is_empty() && waited.elapsed() < std::time::Duration::from_secs(20) {
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+    assert!(apps.shots.lock().is_empty(), "no screenshot is asked for");
+    let said = said();
+    assert!(said.len() == 1 && said[0].contains("visual_review: \"required\" still holds this change"), "said once: {said:?}");
+    assert!(held_by(&code, &repo, &fork.id).await.contains(&"visual".to_string()), "the fork's change waits for its review");
 }
 
 /// A fake Fargate whose browser is a task of its own ([`code_preview::Browser::Apart`]): a

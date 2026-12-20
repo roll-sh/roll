@@ -372,6 +372,15 @@ the host (`ROLL_CODE_RUNNER=docker`, the default), exactly as before.
   minute between tries) and every 10 minutes after; until the first read it doesn't say whether
   a browser runs, which roll previews takes as no answer, never as "no". The task reaches no other task: it loads the preview's pages on
   their public host, through roll's proxy.
+- **A closed network** (docs/previews.md, "Roll-only egress on the fleet") for a job whose
+  preview's code is held to roll's products, when the stack has one (`PreviewsClosedEgress`,
+  `ROLL_CODE_FARGATE_CLOSED_*`): its task runs in a VPC of its own (`10.81.0.0/16`, peered with
+  the fleet's subnets only) with no public IP, in a security group that reaches the nodes'
+  egress proxy (port 3128) and the ECR, S3 and CloudWatch Logs endpoints, each held by its policy
+  to this account; a DNS firewall there answers only those endpoints' names. Its image comes
+  through ECR's pull-through cache, its env names the proxy, and it carries the tag
+  `roll:egress=<preview>`, which the proxy reads back from ECS by the connection's address to
+  pick the preview's `egress_hosts`.
 - **Every task ends by itself.** A check's `guard` exits at its deadline (timeout + 11 minutes),
   which stops the task; a preview's `guard` is its proxy and exits once no byte has gone either
   way for the preview's idle time plus two minutes. So a node that dies mid-run leaves nothing
@@ -660,6 +669,10 @@ The contract between the stack, the image and rolld. Each setting is a flag with
 | `ROLL_CODE_FARGATE_BUCKET`, `_PREFIX` | `ROLL_S3_BUCKET`, `code/runs/` | where bundles go |
 | `ROLL_CODE_FARGATE_BUILDS`, `_BUILDS_PREFIX` | `1`, `code/builds/` | a preview's `build` kept once per revision for a service with `build_keeps = "tree"`, and where (docs/previews.md, "On the fleet"); the preview template's `fetch` container has to say so too (`sh.roll.fetch.builds`) |
 | `ROLL_CODE_FARGATE_BROWSER` | unset (`1` with `PreviewsBrowser=true`) | a preview's browser as a task of its own, for screenshots and the visual review (docs/previews.md, "Checks on the fleet"); the preview template's `fetch` container has to say so too (`sh.roll.fetch.browser`) |
+| `ROLL_CODE_FARGATE_CLOSED_SUBNETS`, `_CLOSED_SECURITY_GROUP` | unset (with `PreviewsClosedEgress=true`: the closed VPC's subnets and `ClosedSecurityGroup`) | where a preview held to roll's products runs, with no public IP (docs/previews.md, "Roll-only egress on the fleet"); unset, such a preview doesn't start |
+| `ROLL_CODE_FARGATE_CLOSED_MIRROR`, `_CLOSED_REGISTRIES` | the stack's ECR, its pull-through rules (`roll-docker-hub=registry-1.docker.io,…`) | where a closed task's image is pulled from: through the rule for its registry, else the start fails saying so |
+| `ROLL_CODE_FARGATE_CLOSED_PROXY` | unset: `http://<ROLL_ADVERTISE_URL's host>:<ROLL_PREVIEWS_EGRESS's port>` | the proxy a closed task is told of (`HTTPS_PROXY`) |
+| `ROLL_PREVIEWS_EGRESS` | `0.0.0.0:3128` with `PreviewsClosedEgress=true` (in `ROLL_SWAP_SHARE`), else unset | roll previews' egress proxy for closed tasks: a preview's `egress_hosts` only, the preview told by the connection's address (ECS's word), never by what it sends |
 | `ROLL_PREVIEWS_BROWSER_TASKS` | `4` (1 to 32) | how many browser tasks a node waits on at once (a project has one at a time); apart from `ROLL_PREVIEWS_SCREENSHOT_SLOTS`, which are Docker's |
 | `ROLL_PREVIEWS_BUILD_MAX_GB` | `4` (at most 6) | the most a kept build's files may hold, unpacked |
 | `ROLL_PREVIEWS_CACHE_MAX_GB` | `2` (at most 4; `0`: none) | the most a repo's package cache may hold, unpacked: a build that leaves more saves none and is kept all the same |
