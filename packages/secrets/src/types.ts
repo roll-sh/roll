@@ -720,7 +720,7 @@ export type TransitKey = {
 /** RFC 5280's reasons a project's CA takes on `…/cas/{id}/revoke` (the CRL's `reasonCode`, OCSP's `revocationReason`). */
 export type CaRevokeReason = "keyCompromise" | "caCompromise" | "affiliationChanged" | "superseded" | "cessationOfOperation";
 /** `reason`: why it was revoked, when one was given (ACME's revocations may give RFC 5280's other codes too). */
-export type CaCertificate = { serial: string; names: string[]; source: "csr" | "link" | "acme" | "est"; not_after: number; issued_at: number; issued_by: string; revoked_at?: number; reason?: string };
+export type CaCertificate = { serial: string; names: string[]; source: "csr" | "link" | "acme" | "est" | "scep" | "scep-ra"; not_after: number; issued_at: number; issued_by: string; revoked_at?: number; reason?: string };
 /** `ca_chain`: the CA's certificate and, for an intermediate, every one above it up to the root (PEM). */
 export type SignedCertificate = { certificate: string; ca: string; ca_chain: string; serial: string; names: string[]; not_after: number };
 /**
@@ -796,6 +796,14 @@ export type EstSettings = { base: string; well_known: string; bindings: EstBindi
 export type NewEstBinding = { label?: string; names?: string[]; days?: number; max_uses?: number; reusable?: boolean; renew_same_key?: boolean; proxied_only?: boolean; client_cert?: EstClientCert; client_issuer?: string };
 /** A new binding with its username (its id) and password, shown this once. */
 export type NewEstKey = EstBinding & { username: string; password: string; base: string };
+/** A SCEP binding on a CA (RFC 8894): a challenge password a device's CSR carries, or a webhook that decides each challenge (`webhook`: its host; Intune's dynamic challenges), whose devices use the binding's own URL. `max_uses`: enrolments it makes, none: no cap; `renew_same_key`: a RenewalReq keeps the key it renews (off: a new key too, which the old key's signature allows). */
+export type ScepBinding = { id: string; label: string; names: string[] | null; expires_at: number | null; max_uses: number | null; uses: number; renew_same_key: boolean; webhook: string | null; batch: string | null; created_at: number; created_by: string; revoked_at: number | null; revoked_by: string | null; used_at: number | null };
+/** A CA's SCEP URL, its bindings and the RA certificate devices encrypt to (`GET …/cas/{id}/scep`; `ra` once one is made). */
+export type ScepSettings = { url: string; bindings: ScepBinding[]; total: number; ra: { serial: string; not_after: number; certificate: string } | null };
+/** What a new SCEP binding is (`POST …/cas/{id}/scep/bindings`): one enrolment unless `max_uses` or `reusable` says otherwise; a `webhook` binding needs one of them, and `count` makes that many one-time challenges. */
+export type NewScepBinding = { label?: string; names?: string[]; days?: number; max_uses?: number; reusable?: boolean; count?: number; renew_same_key?: boolean; webhook?: string };
+/** A new binding with its challenge (or its webhook's signing secret), shown this once, and the URL a device's profile takes. */
+export type NewScepKey = ScepBinding & { challenge: string | null; webhook_secret: string | null; url: string };
 /** A project's SSH CA: the principals it signs for, and its public key for servers' TrustedUserCAKeys. */
 export type SshCa = { id: string; name: string; public_key: string; principals: string[]; max_hours: number; host_domains?: string[]; max_host_days: number; environments?: string[]; source_address?: string[]; force_command?: string; known_hosts?: string; created_at: number; created_by: string };
 /** A person's own key certified by an SSH CA (`POST …/ssh-cas/{id}/sign-user`). */

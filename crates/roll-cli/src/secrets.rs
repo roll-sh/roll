@@ -2192,6 +2192,10 @@ pub enum CasCmd {
     /// URL and enrolment bindings (HTTP Basic credentials).
     #[command(subcommand)]
     Est(EstCmd),
+    /// SCEP (RFC 8894) on the CA, for MDMs (Intune, Jamf, Apple's SCEP payload): its URL and
+    /// bindings (challenge passwords, or a webhook that decides each challenge).
+    #[command(subcommand)]
+    Scep(ScepCmd),
     Rm { id: String },
 }
 
@@ -2445,6 +2449,50 @@ pub enum EstCmd {
         allow_direct: bool,
     },
     /// Revoke a binding: its next request is refused.
+    Rm { ca: String, id: String },
+}
+
+#[derive(Subcommand)]
+pub enum ScepCmd {
+    /// A new binding, a one-time challenge by default: the challenge (shown once) and the CA's SCEP
+    /// URL. `--count N` makes N one-time challenges for a fleet; `--webhook URL` makes a binding
+    /// whose challenges a webhook of yours decides (Intune's). Challenges and a webhook's secret
+    /// are printed only to a terminal; otherwise `--out FILE` writes them to a new 0600 CSV.
+    Add {
+        ca: String,
+        /// Names it may enrol (each takes every name under it); the CA's whole policy by default.
+        #[arg(long = "name")]
+        names: Vec<String>,
+        /// Days until it stops working (until revoked by default).
+        #[arg(long)]
+        days: Option<u32>,
+        /// Enrolments it makes (renewals take none); one by default.
+        #[arg(long = "uses", alias = "max-uses", conflicts_with_all = ["reusable", "count"])]
+        max_uses: Option<u32>,
+        /// No cap on its enrolments.
+        #[arg(long, conflicts_with = "count")]
+        reusable: bool,
+        /// Make this many one-time challenges at once (1–1000), the same names and end.
+        #[arg(long, conflicts_with = "webhook")]
+        count: Option<u32>,
+        /// An HTTPS URL that decides each challenge: each request's challenge and CSR are posted to
+        /// it, signed with a secret shown once (give --uses or --reusable with it).
+        #[arg(long)]
+        webhook: Option<String>,
+        /// Write the challenges (or the webhook's secret) to this new file, readable only by you.
+        #[arg(long)]
+        out: Option<std::path::PathBuf>,
+        #[arg(long)]
+        label: Option<String>,
+        /// A renewal keeps the certificate's key. By default it may move onto a new key: a
+        /// RenewalReq is signed with the old one.
+        #[arg(long)]
+        same_key: bool,
+    },
+    /// The CA's SCEP URL, RA certificate and bindings.
+    #[command(alias = "list")]
+    Ls { ca: String },
+    /// Revoke a binding: its next request (a renewal too) is refused.
     Rm { ca: String, id: String },
 }
 
@@ -4974,6 +5022,7 @@ pub async fn run(api: &Api, json_out: bool, args: AtArgs, cmd: Secrets) -> anyho
             CasCmd::Acme(cmd) => acme(&c, cmd, json_out).await?,
             CasCmd::Devices(cmd) => devices(&c, cmd, json_out).await?,
             CasCmd::Est(cmd) => est(&c, cmd, json_out).await?,
+            CasCmd::Scep(cmd) => scep(&c, cmd, json_out).await?,
         },
         Secrets::PublicCerts(cmd) => public_certs(&c, cmd, json_out).await?,
         Secrets::Transit(t) => match t {
@@ -10005,6 +10054,110 @@ async fn est(c: &Client<'_>, cmd: EstCmd, json_out: bool) -> anyhow::Result<()> 
             let ca_id = ca_id(c, &ca).await?;
             c.call(Method::DELETE, &format!("{}/bindings/{}", at(&ca_id), enc(&id)), None).await?;
             println!("Revoked {id}: it enrols nothing more");
+        }
+    }
+    Ok(())
+}
+
+async fn scep(c: &Client<'_>, cmd: ScepCmd, json_out: bool) -> anyhow::Result<()> {
+    let at = |ca: &str| format!("{}/cas/{}/scep", c.base(), enc(ca));
+    match cmd {
+        ScepCmd::Add { ca, names, days, max_uses, reusable, count, webhook, out, label, same_key } => {
+            // Challenges go to a terminal or a file of the caller's, never into a pipe or a log:
+            // checked before anything is made.
+            if out.is_none() && !std::io::IsTerminal::is_terminal(&std::io::stdout()) {
+                bail!("SCEP challenges are shown once and only to a terminal: give --out FILE to write them to a file only you can read");
+            }
+            if let Some(path) = &out
+                && std::fs::symlink_metadata(path).is_ok()
+            {
+                bail!("{} exists: --out writes a new file", path.display());
+            }
+            let id = ca_id(c, &ca).await?;
+            let body = json!({ "names": (!names.is_empty()).then_some(names), "days": days, "max_uses": max_uses, "reusable": reusable, "count": count, "webhook": webhook, "label": label, "renew_same_key": same_key.then_some(true) });
+            let v = c.call(Method::POST, &format!("{}/bindings", at(&id)), Some(body)).await?;
+            let mut made: Vec<Value> = match v {
+                Value::Array(list) => list,
+                one => vec![one],
+            };
+            if let Some(path) = &out {
+                let mut csv = String::from("id,challenge,webhook_secret,url\n");
+                for k in &made {
+                    csv.push_str(&format!("{},{},{},{}\n", s(&k["id"]), s(&k["challenge"]), s(&k["webhook_secret"]), s(&k["url"])));
+                }
+                write_private(path, &csv).with_context(|| format!("the bindings were made but not written: revoke them (roll secrets cas scep rm {ca} ID; ids in roll secrets cas scep ls {ca})"))?;
+                for k in &mut made {
+                    if let Some(o) = k.as_object_mut() {
+                        o.remove("challenge");
+                        o.remove("webhook_secret");
+                    }
+                }
+                if json_out {
+                    println!("{}", serde_json::to_string_pretty(&made)?);
+                    return Ok(());
+                }
+                let n = made.len();
+                println!("Wrote {n} SCEP binding{} to {} (only you can read it; they aren't shown again)", if n == 1 { "" } else { "s" }, path.display());
+                println!("SCEP URL   {}", s(&made[0]["url"]));
+                return Ok(());
+            }
+            if json_out {
+                let v = if count.is_some() { Value::Array(made) } else { made.remove(0) };
+                println!("{}", serde_json::to_string_pretty(&v)?);
+                return Ok(());
+            }
+            println!("SCEP URL   {}", s(&made[0]["url"]));
+            if made.len() == 1 && count.is_none() {
+                println!("Binding    {}", s(&made[0]["id"]));
+                if made[0]["webhook_secret"].is_string() {
+                    println!("Secret     {}", s(&made[0]["webhook_secret"]));
+                    eprintln!("The secret isn't shown again. Each request's challenge is posted to the webhook, signed with it (X-Roll-Signature-256; docs/secrets.md, \"SCEP\").");
+                } else {
+                    println!("Challenge  {}", s(&made[0]["challenge"]));
+                    eprintln!("The challenge isn't shown again. Put it and the URL in the MDM's SCEP profile.");
+                }
+            } else {
+                for k in &made {
+                    println!("{}  {}", s(&k["id"]), s(&k["challenge"]));
+                }
+                eprintln!("These challenges aren't shown again. Each enrols once; its device renews with its certificate after.");
+            }
+        }
+        ScepCmd::Ls { ca } => {
+            let id = ca_id(c, &ca).await?;
+            let v = c.call(Method::GET, &at(&id), None).await?;
+            if json_out {
+                println!("{}", serde_json::to_string_pretty(&v)?);
+                return Ok(());
+            }
+            println!("SCEP URL   {}", s(&v["url"]));
+            if let Some(serial) = v["ra"]["serial"].as_str() {
+                println!("RA         {serial} until {}", day(v["ra"]["not_after"].as_i64().unwrap_or_default()));
+            }
+            for b in v["bindings"].as_array().into_iter().flatten() {
+                let names: Vec<&str> = b["names"].as_array().into_iter().flatten().filter_map(Value::as_str).collect();
+                let state = match (b["revoked_at"].as_i64(), b["expires_at"].as_i64()) {
+                    (Some(t), _) => format!("revoked {}", day(t)),
+                    (None, Some(t)) => format!("until {}", day(t)),
+                    (None, None) => "live".into(),
+                };
+                let scope = if names.is_empty() { "the CA's names".to_string() } else { names.join(",") };
+                let uses = match b["max_uses"].as_i64() {
+                    Some(m) => format!("{}/{m} enrolments", b["uses"]),
+                    None => format!("{} enrolment(s)", b["uses"]),
+                };
+                let how = match b["webhook"].as_str() {
+                    Some(h) => format!("  webhook {h}"),
+                    None => String::new(),
+                };
+                let rekey = if b["renew_same_key"] == true { "  same key" } else { "" };
+                println!("{}  {:<16} {}  {uses}{rekey}{how}  {state}", s(&b["id"]), s(&b["label"]), scope);
+            }
+        }
+        ScepCmd::Rm { ca, id } => {
+            let ca_id = ca_id(c, &ca).await?;
+            c.call(Method::DELETE, &format!("{}/bindings/{}", at(&ca_id), enc(&id)), None).await?;
+            println!("Revoked {id}: it enrols and renews nothing more");
         }
     }
     Ok(())

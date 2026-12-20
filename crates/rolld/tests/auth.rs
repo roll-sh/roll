@@ -627,6 +627,7 @@ async fn every_control_plane_route_needs_the_operator_token() {
         ("/v1/secrets/acme/{ca}", "ACME on a CA: the account key's JWS and its External Account Binding are the credential"),
         ("/v1/secrets/est/{ca}", "EST on a CA: an enrolment binding's id and password (HTTP Basic) are the credential"),
         ("/.well-known/est/{ca}", "EST on a CA at RFC 7030's path: an enrolment binding's id and password (HTTP Basic) are the credential"),
+        ("/v1/secrets/scep/{ca}", "SCEP on a CA: a binding's challenge password inside the encrypted request (or its webhook) is the credential"),
         ("/v1/secrets/oidc", "roll's OIDC issuer: public keys and discovery, fetched anonymously by clouds"),
         ("/v1/secrets/audit/jwks", "the audit log's digest keys: public, as an export is checked against them offline"),
         ("/v1/mcp/upstreams/{id}/connect/client", "the MCP gateway's client metadata document: public, fetched anonymously by an upstream's authorization server"),

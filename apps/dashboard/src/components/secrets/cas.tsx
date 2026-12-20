@@ -1,4 +1,4 @@
-import { Check, Copy, FileSignature, FileUp, ListChecks, Plus, RotateCw, Router, ShieldCheck, Trash2, Workflow } from "lucide-react";
+import { Check, Copy, FileSignature, FileUp, ListChecks, Plus, RotateCw, Router, ShieldCheck, Smartphone, Trash2, Workflow } from "lucide-react";
 import { copyOrSay, showNotice } from "@/lib/notice";
 import { useState } from "react";
 import type { AcmeBinding, AcmeChange, AcmeDevice, Ca, CaRevokeReason, DeviceAttest, EstBinding, NewAcmeDevice, NewAcmeKey, NewEstKey, SignedCertificate } from "@/lib/secrets-api";
@@ -7,6 +7,7 @@ import { ActorMark, ago, button, card, dangerButton, ErrorNote, errorText, field
 import { copySecret, copyText } from "@/lib/clipboard";
 import { Switch } from "../ui";
 import { EstProxies } from "./est-proxies";
+import { Scep } from "./scep";
 import { confirmAction } from "@/components/confirm-dialog";
 
 const DOMAIN = /^(?!-)[a-z0-9-]{1,63}(\.(?!-)[a-z0-9-]{1,63})*$/;
@@ -31,6 +32,7 @@ export function Cas() {
   const [viewing, setViewing] = useState<string | null>(null);
   const [acme, setAcme] = useState<string | null>(null);
   const [est, setEst] = useState<string | null>(null);
+  const [scep, setScep] = useState<string | null>(null);
   // A pending intermediate's signed certificate, or a root's renewal.
   const [tending, setTending] = useState<string | null>(null);
   const list_ = domains.split(",").map((d) => d.trim().toLowerCase()).filter(Boolean);
@@ -128,7 +130,7 @@ export function Cas() {
                 {(c.status === "pending" || !c.intermediate) && (
                   <button
                     className={ghost}
-                    onClick={() => (setSigning(null), setViewing(null), setAcme(null), setEst(null), setTending((t) => (t === c.id ? null : c.id)))}
+                    onClick={() => (setSigning(null), setViewing(null), setAcme(null), setEst(null), setScep(null), setTending((t) => (t === c.id ? null : c.id)))}
                     aria-expanded={tending === c.id}
                     aria-label={c.status === "pending" ? `Install ${c.name}'s signed certificate` : `Renew ${c.name}`}
                     title={c.status === "pending" ? "Its CSR for your root to sign, and the certificate it signed" : "A new certificate for the root, with the same key or a new one"}
@@ -136,16 +138,19 @@ export function Cas() {
                     {c.status === "pending" ? <FileUp className="size-3.5" /> : <RotateCw className="size-3.5" />}
                   </button>
                 )}
-                <button className={ghost} onClick={() => (setSigning(null), setViewing(null), setTending(null), setEst(null), setAcme((a) => (a === c.id ? null : c.id)))} aria-expanded={acme === c.id} aria-label={`ACME on ${c.name}`} title="ACME: cert-manager, certbot, lego and Caddy get certificates with a binding's key">
+                <button className={ghost} onClick={() => (setSigning(null), setViewing(null), setTending(null), setEst(null), setScep(null), setAcme((a) => (a === c.id ? null : c.id)))} aria-expanded={acme === c.id} aria-label={`ACME on ${c.name}`} title="ACME: cert-manager, certbot, lego and Caddy get certificates with a binding's key">
                   <Workflow className="size-3.5" />
                 </button>
-                <button className={ghost} onClick={() => (setSigning(null), setViewing(null), setTending(null), setAcme(null), setEst((a) => (a === c.id ? null : c.id)))} aria-expanded={est === c.id} aria-label={`EST on ${c.name}`} title="EST: routers, Wi-Fi clients, IoT devices and printers enrol with a binding's username and password">
+                <button className={ghost} onClick={() => (setSigning(null), setViewing(null), setTending(null), setAcme(null), setScep(null), setEst((a) => (a === c.id ? null : c.id)))} aria-expanded={est === c.id} aria-label={`EST on ${c.name}`} title="EST: routers, Wi-Fi clients, IoT devices and printers enrol with a binding's username and password">
                   <Router className="size-3.5" />
                 </button>
-                <button className={ghost} onClick={() => (setSigning(null), setAcme(null), setEst(null), setTending(null), setViewing((v) => (v === c.id ? null : c.id)))} aria-expanded={viewing === c.id} aria-label={`Certificates ${c.name} signed`} title="What it signed that hasn't expired; revoke one">
+                <button className={ghost} onClick={() => (setSigning(null), setViewing(null), setTending(null), setAcme(null), setEst(null), setScep((a) => (a === c.id ? null : c.id)))} aria-expanded={scep === c.id} aria-label={`SCEP on ${c.name}`} title="SCEP: an MDM's fleet (Intune, Jamf, Apple's SCEP payload) enrols with a binding's challenge">
+                  <Smartphone className="size-3.5" />
+                </button>
+                <button className={ghost} onClick={() => (setSigning(null), setAcme(null), setEst(null), setScep(null), setTending(null), setViewing((v) => (v === c.id ? null : c.id)))} aria-expanded={viewing === c.id} aria-label={`Certificates ${c.name} signed`} title="What it signed that hasn't expired; revoke one">
                   <ListChecks className="size-3.5" />
                 </button>
-                <button className={ghost} onClick={() => (setViewing(null), setAcme(null), setEst(null), setTending(null), setSigning((s) => (s === c.id ? null : c.id)))} aria-expanded={signing === c.id} aria-label={`Sign a CSR with ${c.name}`} title="Sign a CSR: the device or mesh keeps its private key">
+                <button className={ghost} onClick={() => (setViewing(null), setAcme(null), setEst(null), setScep(null), setTending(null), setSigning((s) => (s === c.id ? null : c.id)))} aria-expanded={signing === c.id} aria-label={`Sign a CSR with ${c.name}`} title="Sign a CSR: the device or mesh keeps its private key">
                   <FileSignature className="size-3.5" />
                 </button>
                 <button className={ghost} onClick={() => copy(c)} aria-label={`Copy ${c.name}'s certificate`} title="Copy the CA's certificate (PEM) for clients to trust">
@@ -169,6 +174,7 @@ export function Cas() {
                 {viewing === c.id && <Certificates ca={c} />}
                 {acme === c.id && <Acme ca={c} />}
                 {est === c.id && <Est ca={c} />}
+                {scep === c.id && <Scep ca={c} />}
                 {tending === c.id && (c.status === "pending" ? <InstallChain ca={c} onDone={() => (setTending(null), list.reload())} /> : <RenewRoot ca={c} onDone={() => (setTending(null), list.reload())} />)}
               </div>
             ))}
@@ -422,7 +428,7 @@ function Certificates({ ca }: { ca: Ca }) {
           {list.data.map((x) => (
             <div key={x.serial} className="flex flex-wrap items-center gap-x-3 gap-y-0.5 px-2.5 py-1.5 text-[11.5px]">
               <span className="font-mono text-fg">{x.names.join(", ")}</span>
-              <span className="rounded border border-line-2 px-1 text-[10.5px] text-subtle">{x.source === "csr" ? "CSR" : x.source === "acme" ? "ACME" : x.source === "est" ? "EST" : "link"}</span>
+              <span className="rounded border border-line-2 px-1 text-[10.5px] text-subtle">{x.source === "csr" ? "CSR" : x.source === "acme" ? "ACME" : x.source === "est" ? "EST" : x.source === "scep" ? "SCEP" : x.source === "scep-ra" ? "SCEP RA" : "link"}</span>
               <span className="font-mono text-[10.5px] text-subtle" title={x.serial}>
                 {x.serial.slice(0, 12)}…
               </span>

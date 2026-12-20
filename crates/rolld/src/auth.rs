@@ -189,6 +189,10 @@ pub const RULES: &[Rule] = &[
     // takes none: it's the CA's certificates).
     Rule { route: "/v1/secrets/est", access: Access::Public("EST on a project's CA: an enrolment binding's id and password (HTTP Basic) are the credential") },
     Rule { route: "/.well-known/est", access: Access::Public("EST on a project's CA at RFC 7030's path: an enrolment binding's id and password (HTTP Basic) are the credential") },
+    // SCEP (RFC 8894) on a project's CA: the message is signed by the device and encrypted to the
+    // CA's SCEP RA; a binding's challenge inside it (or the binding's webhook) is the credential,
+    // looked up on every request (`GetCACaps` and `GetCACert` take none).
+    Rule { route: "/v1/secrets/scep", access: Access::Public("SCEP on a project's CA: a binding's challenge password inside the encrypted request (or the binding's webhook) is the credential") },
     // Machine identities' exchanges (`/login/bootstrap`, `/login/refresh`) too: the bootstrap token
     // or machine credential in the body is the credential, checked by roll-access on every use.
     Rule { route: "/v1/secrets/login", access: Access::Public("a workload's OIDC token, or a machine's bootstrap token or machine credential, is the credential (workload identities)") },
