@@ -1046,7 +1046,7 @@ pub fn rollback_prepared(db: &crate::txn::Database, txn: &crate::txn::Txn, write
 /// A prepared transaction rebuilt after a restart logs its changes if it did before: its
 /// log, from its PREPARE record.
 pub fn recovered(db: &crate::txn::Database, txn: &mut crate::txn::Txn, gid: &str) -> Result<()> {
-    if txn.writes_in(PREFIX, PREFIX_END)?.is_empty() {
+    if !txn.wrote_in(PREFIX, PREFIX_END)? {
         return Ok(());
     }
     let ts = db.store.visible_ts();

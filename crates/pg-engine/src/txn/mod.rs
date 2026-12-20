@@ -3493,6 +3493,18 @@ impl TxnState {
     }
 
     /// Our writes in [start, end), as they are now (the spilled ones too).
+    /// Whether this transaction wrote anything in [start, end) (`writes_in` not empty), found
+    /// at its first write: a table's rows written in bulk aren't all copied to tell it.
+    pub fn wrote_in(&self, start: &[u8], end: &[u8]) -> Result<bool> {
+        if self.mem_in(start, end).next().is_some() {
+            return Ok(true);
+        }
+        match &self.runs {
+            Some(r) => Ok(r.scan(start, end, LATEST).next().transpose()?.is_some()),
+            None => Ok(false),
+        }
+    }
+
     pub fn writes_in(&self, start: &[u8], end: &[u8]) -> Result<BTreeMap<Vec<u8>, Option<Bytes>>> {
         let mut out = BTreeMap::new();
         if let Some(r) = &self.runs {

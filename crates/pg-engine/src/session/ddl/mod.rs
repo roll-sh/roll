@@ -1614,6 +1614,21 @@ impl<'c, 'a> Ddl<'c, 'a> {
         Ok(out)
     }
 
+    /// `table_rows`, each row with its xmin (CLUSTER's copy keeps the rows' headers): read
+    /// once, not again for the xmins.
+    fn table_rows_xmin(&self, t: &Table) -> Result<Vec<(Vec<u8>, Row, u64)>> {
+        let start = index_prefix(t.oid, 0);
+        let end = prefix_end(&start);
+        let scan = self.ctx.txn.borrow().scan(&start, &end);
+        let mut out = Vec::new();
+        for r in scan {
+            self.ctx.check()?;
+            let (k, v) = r?;
+            out.push((k, decode_table_row(t, &v)?, crate::exec::scan::row_xmin(&v)?));
+        }
+        Ok(out)
+    }
+
     /// `table_rows`, or (`latest`) the newest committed rows plus this transaction's
     /// (GetLatestSnapshot: what a check made after waiting for a lock reads).
     fn table_rows_at(&self, t: &Table, latest: bool) -> Result<Vec<(Vec<u8>, Row)>> {

@@ -1224,7 +1224,7 @@ impl Ddl<'_, '_> {
                 // row sized from its stored bytes, none past the TOAST threshold, none of this
                 // transaction's own. Its xmins aren't read: `XMINS_UNKNOWN`, which VACUUM
                 // doesn't take, measuring the rows itself as before.)
-                if !may_toast && self.ctx.txn.borrow().writes_in(&start, &crate::storage::keys::prefix_end(&start))?.is_empty() {
+                if !may_toast && !self.ctx.txn.borrow().wrote_in(&start, &crate::storage::keys::prefix_end(&start))? {
                     let db = &self.ctx.sess.db;
                     let xmin = crate::txn::unchanged::XMINS_UNKNOWN;
                     let m = crate::txn::unchanged::Measured { ts: snap, armed: 0, layout, rows, live, xmin, may_toast };

@@ -1572,7 +1572,8 @@ impl Ddl<'_, '_> {
         let both = if t.has_rowid() && self.adopt_latest(t)? { Some(self.snapshot_and_latest(t)?) } else { None };
         let rows: Vec<(Vec<u8>, crate::exec::Row, Copied)> = match both {
             Some(rows) => rows,
-            None => self.table_rows(t)?.into_iter().map(|(k, r)| (k, r, Copied::Both(None))).collect(),
+            // (The newest rows, each with its xmin, read once: `latest_xmins` read them again.)
+            None => self.table_rows_xmin(t)?.into_iter().map(|(k, r, x)| (k, r, Copied::Both(Some(x)))).collect(),
         };
         // (data key, (index entry key, the index key alone, row, which of the two it is)).
         let mut items: Vec<(Vec<u8>, (Vec<u8>, Vec<u8>, crate::exec::Row, Copied))> = Vec::new();
@@ -2444,7 +2445,7 @@ impl Ddl<'_, '_> {
         }
         let start = crate::storage::keys::index_prefix(t.oid, 0);
         let end = crate::storage::keys::prefix_end(&start);
-        if !self.ctx.txn.borrow().writes_in(&start, &end).ok()?.is_empty() {
+        if self.ctx.txn.borrow().wrote_in(&start, &end).ok()? {
             return None;
         }
         Some((m.live, m.rows))
