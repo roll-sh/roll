@@ -628,6 +628,15 @@ export interface Milestone extends MilestoneRef {
   closed_at: number | null;
 }
 
+/** A person's own canned comment (GitHub's saved replies). */
+export interface SavedReply {
+  id: string;
+  title: string;
+  body: string;
+  created_at: number;
+  updated_at: number;
+}
+
 /** A person given read or write on one repo (docs/code/collaborators.md), or invited to be. */
 export interface Collaborator {
   name: string;
@@ -2377,6 +2386,10 @@ export function createCodeApi(
     removeCollaborator: (repo: string, name: string) => call<void>("DELETE", `${rp(repo)}/collaborators/${enc(name)}`),
     acceptInvitation: (repo: string, name: string) => call<{ repo: string; permission: string; state: string }>("POST", `${rp(repo)}/collaborators/${enc(name)}/accept`),
     declineInvitation: (repo: string, name: string) => call<void>("POST", `${rp(repo)}/collaborators/${enc(name)}/decline`),
+    /** The signed-in person's saved replies, by title. */
+    savedReplies: () => call<SavedReply[]>("GET", "/v1/code/me/saved-replies"),
+    saveReply: (title: string, body: string) => call<SavedReply>("POST", "/v1/code/me/saved-replies", { title, body }),
+    deleteSavedReply: (id: string) => call<void>("DELETE", `/v1/code/me/saved-replies/${enc(id)}`),
     /** The signed-in person's pending invitations, newest first. */
     myInvitations: () => call<RepoInvitation[]>("GET", "/v1/code/me/invitations"),
     /** The repo's pictures, newest first (writers); `before`: the last one's id. */

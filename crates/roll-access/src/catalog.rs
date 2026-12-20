@@ -3115,6 +3115,10 @@ static ROWS: &[Row] = &[
     row("GET", "/v1/code/me/changes", "code", R, list("repo")),
     row("GET", "/v1/code/me/work", "code", R, list("repo")),
     row("GET", "/v1/code/me/invitations", "code", R, Tgt::Product),
+    row("GET", "/v1/code/me/saved-replies", "code", R, Tgt::Product),
+    row("POST", "/v1/code/me/saved-replies", "code", W, Tgt::Product).refuses_without_person(person_only::SAVED_REPLIES),
+    row("PATCH", "/v1/code/me/saved-replies/{id}", "code", W, Tgt::Product).refuses_without_person(person_only::SAVED_REPLIES),
+    row("DELETE", "/v1/code/me/saved-replies/{id}", "code", W, Tgt::Product).refuses_without_person(person_only::SAVED_REPLIES),
     // A person's own profile (bots.md §7.9): theirs, no repo named. What steers their bots (writing
     // it, who reads it, restoring a forgotten entry) is their signed-in session's; forgetting is any of
     // their credentials' (kept a week).
