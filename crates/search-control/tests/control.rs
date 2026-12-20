@@ -7271,6 +7271,84 @@ async fn cross_cluster_search_between_linked_clusters() {
         assert_eq!((s, v["error"]["type"].as_str()), (500, Some("connect_transport_exception")), "{v}");
     }
 
+    // `_search/template` and `_count` cross a link as the searches they are, answering what two
+    // linked Elasticsearch 9.5.5 nodes answer (run there with these documents and readers): the
+    // remote's part under the reader's `remote_indices` (their role query and field security
+    // too), a reader without any there skipped, never refused.
+    {
+        use reqwest::Method;
+        let (near, near_pw) = creds(&e.post("/v1/search/clusters", json!({ "name": "tc-near" })).await);
+        let (far, far_pw) = creds(&e.post("/v1/search/clusters", json!({ "name": "tc-far" })).await);
+        let mapping = json!({ "settings": { "number_of_shards": 1 }, "mappings": { "properties": { "tenant": { "type": "keyword" }, "tag": { "type": "keyword" }, "n": { "type": "integer" }, "body": { "type": "text" } } } });
+        for (c, pw, who) in [(&far, &far_pw, "far"), (&near, &near_pw, "near")] {
+            assert_eq!(e.es(c, pw, Method::PUT, "/items", Some(mapping.clone())).await.0, 200);
+            for i in 1..=4 {
+                let doc = json!({ "tenant": if i <= 2 { "a" } else { "b" }, "tag": format!("{who}{i}"), "n": if who == "far" { i } else { 10 + i }, "body": format!("quick {who} fox") });
+                assert_eq!(e.es(c, pw, Method::PUT, &format!("/items/_doc/{}{i}?refresh=true", &who[..1]), Some(doc)).await.0, 201);
+            }
+        }
+        let (s, v) = e.call(Method::PUT, "/v1/search/clusters/tc-near/remotes/far", Some(json!({ "cluster": "tc-far", "access": { "search": [{ "names": ["items*"] }] } }))).await;
+        assert_eq!(s, 200, "{v}");
+        let read = |extra: Value| {
+            let mut entry = json!({ "names": ["items"], "privileges": ["read"] });
+            for (k, x) in extra.as_object().cloned().unwrap_or_default() {
+                entry[k] = x;
+            }
+            entry
+        };
+        let far_too = |entry: &Value| {
+            let mut remote = entry.clone();
+            remote["clusters"] = json!(["far"]);
+            json!({ "indices": [entry], "remote_indices": [remote] })
+        };
+        let roles = [
+            ("full", far_too(&read(json!({})))),
+            ("dls", far_too(&read(json!({ "query": { "term": { "tenant": "a" } } })))),
+            ("fls", far_too(&read(json!({ "field_security": { "grant": ["tenant", "n", "body"] } })))),
+            ("norem", json!({ "indices": [read(json!({}))] })),
+        ];
+        for (name, role) in roles {
+            assert_eq!(e.es(&near, &near_pw, Method::PUT, &format!("/_security/role/{name}"), Some(role)).await.0, 200, "{name}");
+            assert_eq!(e.es(&near, &near_pw, Method::PUT, &format!("/_security/user/{name}"), Some(json!({ "password": "pass-word-9", "roles": [name] }))).await.0, 200, "{name}");
+        }
+        let as_user = |user: &'static str, method: Method, path: &'static str, body: Option<Value>| {
+            let who = format!("{user}@{near}");
+            async move { e.es(&who, "pass-word-9", method, path, body).await }
+        };
+        let ids = |v: &Value| v["hits"]["hits"].as_array().map(|h| h.iter().filter_map(|x| x["_id"].as_str().map(str::to_string)).collect::<Vec<_>>()).unwrap_or_default();
+        let template = json!({ "source": { "query": { "match_all": {} }, "sort": [{ "n": "asc" }], "size": 10 }, "params": {} });
+        // Reader, the remote alone, the local index beside it, and the remote's clusters line.
+        for (user, remote, both, skipped) in [
+            ("full", vec!["f1", "f2", "f3", "f4"], vec!["f1", "f2", "f3", "f4", "n1", "n2", "n3", "n4"], 0),
+            ("dls", vec!["f1", "f2"], vec!["f1", "f2", "n1", "n2"], 0),
+            ("fls", vec!["f1", "f2", "f3", "f4"], vec!["f1", "f2", "f3", "f4", "n1", "n2", "n3", "n4"], 0),
+            ("norem", vec![], vec!["n1", "n2", "n3", "n4"], 1),
+        ] {
+            let (s, v) = as_user(user, Method::POST, "/far:items/_search/template", Some(template.clone())).await;
+            assert_eq!((s, ids(&v), v["_clusters"]["total"].as_i64(), v["_clusters"]["skipped"].as_i64()), (200, remote.iter().map(|x| x.to_string()).collect(), Some(1), Some(skipped)), "{user}, a template over the link: {v}");
+            assert!(v["hits"]["hits"].as_array().into_iter().flatten().all(|h| h["_index"] == "far:items" && (user != "fls" || h["_source"].get("tag").is_none())), "{user}: {v}");
+            let (s, v) = as_user(user, Method::POST, "/items,far:items/_search/template", Some(template.clone())).await;
+            assert_eq!((s, ids(&v), v["_clusters"]["total"].as_i64(), v["_clusters"]["skipped"].as_i64()), (200, both.iter().map(|x| x.to_string()).collect(), Some(2), Some(skipped)), "{user}, a template over both: {v}");
+            // The count, with its shards: the remote's one shard, or none when it is skipped.
+            let shards = |n: i64| json!({ "total": n, "successful": n, "skipped": 0, "failed": 0 });
+            let n = remote.len() as i64;
+            let (s, v) = as_user(user, Method::POST, "/far:items/_count", Some(json!({ "query": { "match_all": {} } }))).await;
+            assert_eq!((s, &v), (200, &json!({ "count": n, "_shards": shards(if skipped == 0 { 1 } else { 0 }) })), "{user}, a count over the link");
+            let (s, v) = as_user(user, Method::POST, "/items,far:items/_count", Some(json!({ "query": { "term": { "tenant": "a" } } }))).await;
+            assert_eq!((s, &v), (200, &json!({ "count": if skipped == 0 { 4 } else { 2 }, "_shards": shards(if skipped == 0 { 2 } else { 1 }) })), "{user}, a count over both");
+            // A count's own parameters: `q` (on a field field security may hide) and `min_score`.
+            let (s, v) = as_user(user, Method::GET, "/far:items/_count?q=tag:far1", None).await;
+            assert_eq!((s, v["count"].as_i64()), (200, Some(if user == "full" || user == "dls" { 1 } else { 0 })), "{user}, a count by q: {v}");
+            let (s, v) = as_user(user, Method::POST, "/far:items/_count?min_score=0.5", Some(json!({ "query": { "match": { "body": "fox" } } }))).await;
+            assert_eq!((s, v["count"].as_i64()), (200, Some(0)), "{user}, a count over a min_score: {v}");
+        }
+        let (s, v) = as_user("full", Method::POST, "/far:items/_count?min_score=0.5&terminate_after=1", Some(json!({ "query": { "match": { "body": "fox" } } }))).await;
+        assert_eq!((s, &v["terminated_early"], v["count"].as_i64()), (200, &json!(false), Some(0)), "terminate_after over the link: {v}");
+        // An index the remote doesn't have is its part skipped, as on Elasticsearch.
+        let (s, v) = as_user("full", Method::POST, "/far:nosuch/_count", Some(json!({}))).await;
+        assert_eq!((s, v["count"].as_i64(), v["_shards"]["total"].as_i64()), (200, Some(0), Some(0)), "a count of an index the remote lacks: {v}");
+    }
+
     // An alias pattern matching a link and a loopback remote (whose seed is the node's own address,
     // which any tenant may set) is authorized locally, whole: a user who may read `app` alone gets
     // nothing of `secret` through `*:secret`, as through `secret` and `me:secret` (the review of
