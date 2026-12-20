@@ -463,9 +463,9 @@ impl Secrets {
         let found = self.db.read(|c| self.found(c, env, dek, i64::MAX))?;
         let mut out = HashMap::new();
         for f in found {
-            if !out.contains_key(&f.by) {
-                let person = self.reads_as_person(&f.by)?;
-                out.insert(f.by, person);
+            if let std::collections::hash_map::Entry::Vacant(e) = out.entry(f.by) {
+                let person = self.reads_as_person(e.key())?;
+                e.insert(person);
             }
         }
         Ok(out)

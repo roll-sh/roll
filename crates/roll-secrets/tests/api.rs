@@ -12446,8 +12446,9 @@ async fn approvers_see_what_reads_an_environment_as_people_and_what_approved_eac
     assert_eq!(row["lasting"]["bound"], v["lasting"]["bound"], "{list}");
     assert!(list[1]["what"].as_str().unwrap().contains("sync pushes production:/") && !list.to_string().contains("fake-db-url"), "{list}");
 
+    // Anyone else who reads it sees only what reads as them ("mine"): nothing of ada's.
     let (s, v) = api.as_member("vic", Method::GET, "/environments/production/lasting-access", None).await;
-    assert_eq!(s, StatusCode::NOT_FOUND, "{v}");
+    assert_eq!((s, v), (StatusCode::OK, json!([])));
 }
 
 /// A restore comes back within roll secrets' policy: a sync of a kind it rules out isn't restored,
