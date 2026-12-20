@@ -201,7 +201,7 @@ pub(crate) fn open_session(code: &Code, o: &Opening<'_>) -> Result<(String, bool
             params![tracking, kind, sid, r.id, bot.id, QUEUED, t],
         )?;
         c.execute("UPDATE bot_sessions SET tracking = ? WHERE id = ?", params![tracking, session])?;
-        let v = comment_value(&tracking, kind, sid, &repo, bot_author(code, bot), QUEUED, true, json!([]), t, None);
+        let v = comment_value(&tracking, kind, sid, &repo, bot_author(code, bot, Some(&r.owner_id)), QUEUED, true, json!([]), t, None);
         let e = event("created", &v);
         promised.promise(c, &r.id, "comment", &tracking, Some(&e))?;
         kept.push(Kept::Comment(r.id.clone(), e));

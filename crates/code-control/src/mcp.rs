@@ -638,6 +638,7 @@ pub const ROUTES: &[(&str, &str, &str)] = &[
     ("remove_routine", "DELETE", "/v1/code/agents/{owner}/bots/{handle}/schedules/{id}"),
     ("list_github_repos", "GET", "/v1/code/agents/{owner}/bots/{handle}/github/repos"),
     ("import_github_repo", "POST", "/v1/code/agents/{owner}/bots/{handle}/github/import"),
+    ("make_org", "POST", "/v1/code/agents/{owner}/bots/{handle}/orgs"),
     ("heartbeat_work", "POST", "/v1/code/work/{id}/heartbeat"),
     ("heartbeat_work", "GET", "/v1/code/repos/{owner}/{repo}/work/{number}"),
     ("complete_work", "POST", "/v1/code/work/{id}/complete"),
@@ -1248,6 +1249,18 @@ fn every_tool() -> Vec<Value> {
                 "visibility": json!({ "type": "string", "enum": ["private"], "description": "private keeps it private; leave it out for as on GitHub. Making it public is the person's call" }),
             }),
             &["owner", "bot", "repo"],
+            false,
+        ),
+        tool(
+            "make_org",
+            "Offer to make an organisation",
+            "A personal bot's turn in its person's own chat: offer to make an org for them (their company, a team). They get one card, \"Create org acme (Acme Inc.) with you as its admin\", and can change its handle on it; their yes makes it as them, and you're woken with what came of it. You never make an org yourself. Give its name; a handle is suggested from it when you don't give one (a free one if yours is taken).",
+            json!({
+                "owner": s("Owner of the bot (your person)"), "bot": s("Your handle"),
+                "display_name": s("The org's name, as the person said it (\"Acme Inc.\")"),
+                "name": s("A handle to suggest (lowercase letters, digits and dashes; default: from the name)"),
+            }),
+            &["owner", "bot", "display_name"],
             false,
         ),
         tool("get_bot_access", "Get a bot's repository access", "The repositories and levels granted to this bot. A calling bot sees the intersection with its own current rights and those of the person who asked.", json!({ "owner": s("Owner of the bot"), "bot": s("The bot's handle") }), &["owner", "bot"], true),
@@ -2627,6 +2640,11 @@ async fn run(c: &Call<'_>, name: &str, args: &Value) -> std::result::Result<Outc
                 "list_routines" => c.get(&format!("{base}/schedules")).await,
                 _ => c.post(&format!("{base}/schedules"), body).await,
             })
+        }
+        "make_org" => {
+            let owner = c.owner(args)?;
+            let bot = str_arg(args, "bot").ok_or_else(|| fail("bot is required (your handle)"))?;
+            pass(c.post(&format!("/v1/code/agents/{}/bots/{}/orgs", seg(owner), seg(bot)), body_of(args, &["owner", "bot"])).await)
         }
         "list_github_repos" | "import_github_repo" => {
             let owner = c.owner(args)?;

@@ -422,7 +422,7 @@ const CHANGE_COLS: &str = "id, repo_id, number, title, body, author, state, base
                            (run_approved_head IS NOT NULL AND run_approved_head = head), labels, preview_hold, github_author, host, host_author, ended_at, \
                            (SELECT name FROM owners WHERE owners.id = changes.ended_by), auto_land_by, \
                            (SELECT name FROM owners WHERE owners.id = changes.auto_land_by), base_branch, land_method, assignee, \
-                           (SELECT number FROM milestones WHERE milestones.id = changes.milestone) AS milestone_number, (SELECT title FROM milestones WHERE milestones.id = changes.milestone) AS milestone_title";
+                           (SELECT number FROM milestones WHERE milestones.id = changes.milestone) AS milestone_number, (SELECT title FROM milestones WHERE milestones.id = changes.milestone) AS milestone_title, changes.bot_id";
 
 fn change_row(r: &Row<'_>) -> code_sql::Result<Change> {
     Ok(Change {
@@ -467,6 +467,8 @@ fn change_row(r: &Row<'_>) -> code_sql::Result<Change> {
         assignee: None,
         milestone: crate::milestones::of_row(r.get(34)?, r.get(35)?),
         auto_land: r.get::<_, Option<String>>(30)?.map(|by| crate::model::AutoLand { by }),
+        bot: None,
+        bot_id: r.get(36)?,
         queue: None,
         blockers: Vec::new(),
         notices: Vec::new(),
@@ -677,6 +679,8 @@ const COLUMNS: &[(&str, &str, &str)] = &[
     ("changes", "run_approved_head", "TEXT"),
     // Who opened a change, for the inbox's outcomes (#2469's next).
     ("changes", "opened_by", "TEXT"),
+    // The bot that opened a change (docs/code/bots.md §4.7: `Change.bot`).
+    ("changes", "bot_id", "TEXT"),
     // Who opened an issue (its author), and the issue it was closed as a duplicate of (its number).
     ("work_items", "opened_by", "TEXT"),
     ("work_items", "duplicate_of", "INTEGER"),
@@ -1495,8 +1499,8 @@ impl Db {
             let t = now();
             c.execute(
                 "INSERT INTO changes (id, repo_id, number, title, body, author, state, base, head, revision, work_item, branch, \
-                 base_branch, trusted, draft, opened_by, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, 'open', ?, ?, 1, ?, ?, ?, ?, ?, ?, ?, ?)",
-                params![id, repo_id, number, n.title, n.body, n.author, n.base, n.head, n.work_item, n.branch, n.base_branch, n.trusted, n.draft, n.opened_by, t, t],
+                 base_branch, trusted, draft, opened_by, bot_id, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, 'open', ?, ?, 1, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                params![id, repo_id, number, n.title, n.body, n.author, n.base, n.head, n.work_item, n.branch, n.base_branch, n.trusted, n.draft, n.opened_by, n.announced_by, t, t],
             )?;
             c.execute("INSERT INTO change_revisions (change_id, revision, base, head, created_at) VALUES (?, 1, ?, ?, ?)", params![id, n.base, n.head, t])?;
             crate::closes::sync(c, id, repo_id, n.body, n.opened_by)?;
@@ -1647,6 +1651,9 @@ impl Db {
 
     fn with_checks(&self, mut c: Change) -> Result<Change> {
         c.checks = self.checks(&c.id)?;
+        if let Some(bot) = &c.bot_id {
+            c.bot = Some(crate::bots::assistant::change_bot(&self.sql, bot, &c.repo_id)?);
+        }
         Ok(c)
     }
 

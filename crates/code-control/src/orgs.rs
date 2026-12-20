@@ -87,6 +87,32 @@ pub trait OrgReach: Send + Sync {
     fn member_machines(&self, _code_owner: &str) -> std::result::Result<Option<bool>, String> {
         Ok(None)
     }
+
+    /// Make an org named `name` for the person whose roll code owner is `code_owner`, as them (the
+    /// workspace's `POST /v1/orgs` with their own account as its maker and owner, docs/orgs.md):
+    /// only ever on that person's own yes in their signed-in session (docs/code/bots.md §4.7).
+    fn make_org(&self, _code_owner: &str, _name: &str, _display_name: &str) -> std::result::Result<MadeOrg, OrgRefusal> {
+        Err(OrgRefusal { status: 503, code: "unavailable".into(), message: "orgs aren't made here".into() })
+    }
+}
+
+/// An org [`OrgReach::make_org`] made.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct MadeOrg {
+    /// `org_…`.
+    pub id: String,
+    pub name: String,
+    pub display_name: String,
+    /// Its roll code owner (`own_…`).
+    pub code_owner: Option<String>,
+}
+
+/// Why [`OrgReach::make_org`] made nothing: an HTTP status, a code and words a person can read.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct OrgRefusal {
+    pub status: u16,
+    pub code: String,
+    pub message: String,
 }
 
 /// An org's people, as its page shows them.
@@ -168,6 +194,17 @@ impl Code {
             None => Ok(true),
             Some(r) => Ok(r.member_machines(owner_id).map_err(|e| Error::Unavailable(format!("reading orgs: {e}")))?.unwrap_or(true)),
         }
+    }
+
+    /// Make an org for the person whose roll code owner is `code_owner`, as them ([`OrgReach::make_org`]).
+    pub(crate) fn make_org(&self, code_owner: &str, name: &str, display_name: &str) -> Result<MadeOrg> {
+        let Some(r) = self.org_reach.get() else { return Err(Error::Unavailable("orgs aren't made here".into())) };
+        r.make_org(code_owner, name, display_name).map_err(|e| match e.status {
+            409 => Error::Coded(409, "name_taken", e.message),
+            400 => Error::Coded(400, "bad_name", e.message),
+            403 | 429 => Error::Coded(e.status, "refused", e.message),
+            _ => Error::Unavailable(e.message),
+        })
     }
 
     /// Whether `name` could be a new org's owner: `Unprocessable` when it isn't a valid owner name

@@ -58,7 +58,7 @@ pub mod trackers;
 pub mod webhooks;
 
 pub use ext::{About, AppsReach, Asker, Billing, JobEnd, Warmth, Cause, CredentialValue, FlowPolicy, FoundLeak, GrantReach, Marked, Platform, PreviewBackend, PreviewKeys, ProfileSecrets, TurnGrant, PushScan, Ran, RanOn, Refused, Reread, Revealed, RunOutcome, Runner, SecretEnv, SecretsAsker, Stage, StoreCredential, StoreTarget, StoredCredential, Timings, Tree};
-pub use orgs::{OrgAccess, OrgPeople, OrgPerson, OrgReach, Orgs, PublicOrg, RepoPermission};
+pub use orgs::{MadeOrg, OrgAccess, OrgPeople, OrgPerson, OrgReach, OrgRefusal, Orgs, PublicOrg, RepoPermission};
 pub use service::{FileWrite, LandOutcome, WriteFiles};
 
 use axum::Json;

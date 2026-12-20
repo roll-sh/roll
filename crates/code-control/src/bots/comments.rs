@@ -76,12 +76,13 @@ fn author(code: &Code, caller: &Caller, r: &RepoRow) -> Result<Author> {
     }
 }
 
-/// A comment's `author` as the API shows it.
-pub(crate) fn author_json(code: &Code, author: &str) -> Value {
+/// A comment's `author` as the API shows it in `space`'s repos (the repo owner's): a person's own
+/// bot outside their own space is their assistant there (§4.7, `assistant::author`).
+pub(crate) fn author_json(code: &Code, author: &str, space: Option<&str>) -> Value {
     if author.starts_with("bot_")
         && let Ok(Some(b)) = super::bot_by_id(code.db.sql(), author)
     {
-        return bot_author(code, &b);
+        return bot_author(code, &b, space);
     }
     match code.db.owner_by_id(author) {
         Ok(Some(o)) => json!({ "kind": "person", "user": o.name, "name": if o.display_name.is_empty() { o.name.clone() } else { o.display_name } }),
@@ -91,8 +92,8 @@ pub(crate) fn author_json(code: &Code, author: &str) -> Value {
     }
 }
 
-pub(crate) fn bot_author(code: &Code, b: &BotRow) -> Value {
-    json!({ "kind": "bot", "bot": b.id, "handle": b.handle, "owner": code.owner_name_of(&b.owner_id) })
+pub(crate) fn bot_author(code: &Code, b: &BotRow, space: Option<&str>) -> Value {
+    super::assistant::author(code, b, space)
 }
 
 /// One stored comment, as its row reads.
@@ -173,30 +174,41 @@ pub(crate) fn comment_value(id: &str, kind: &str, subject: &str, repo: &str, aut
     })
 }
 
-/// The stored `acks` (`[{bot, session, turn, at}]`) with each bot's handle.
-fn acks_json(code: &Code, acks: &str, handles: &mut HashMap<String, String>) -> Value {
+/// One ack as `space`'s repos show it: the bot's handle and its session, or for a person's own bot
+/// outside their own space only who it works for (§4.7: no handle, no session to open).
+fn ack_json(code: &Code, bot: Option<&BotRow>, stored: &Value, space: &str) -> Value {
+    match bot {
+        Some(b) if super::assistant::masked_in(b, space) => {
+            json!({ "bot": "", "handle": "", "via": code.owner_name_of(&b.owner_id), "session": null, "turn": null, "at": stored["at"] })
+        }
+        b => json!({ "bot": stored["bot"], "handle": b.map(|b| b.handle.clone()).unwrap_or_default(), "session": stored["session"], "turn": stored["turn"], "at": stored["at"] }),
+    }
+}
+
+/// The stored `acks` (`[{bot, session, turn, at}]`) with each bot's handle, in `space`'s repos.
+fn acks_json(code: &Code, acks: &str, bots: &mut HashMap<String, Option<BotRow>>, space: &str) -> Value {
     let list: Vec<Value> = serde_json::from_str(acks).unwrap_or_default();
     json!(
         list.into_iter()
             .filter_map(|a| {
-                let bot = a["bot"].as_str()?.to_string();
-                let handle = handles.entry(bot.clone()).or_insert_with(|| super::bot_by_id(code.db.sql(), &bot).ok().flatten().map(|b| b.handle).unwrap_or_default()).clone();
-                Some(json!({ "bot": bot, "handle": handle, "session": a["session"], "turn": a["turn"], "at": a["at"] }))
+                let id = a["bot"].as_str()?.to_string();
+                let bot = bots.entry(id.clone()).or_insert_with(|| super::bot_by_id(code.db.sql(), &id).ok().flatten()).clone();
+                Some(ack_json(code, bot.as_ref(), &a, space))
             })
             .collect::<Vec<_>>()
     )
 }
 
-/// The `acks` just stored, with each bot's handle.
-fn shown(stored: &Value, acks: &[Ack]) -> Value {
+/// The `acks` just stored, with each bot's handle, in `space`'s repos.
+fn shown(code: &Code, stored: &Value, acks: &[Ack], space: &str) -> Value {
     let list = stored.as_array().map(Vec::as_slice).unwrap_or_default();
-    json!(list.iter().zip(acks).map(|(s, a)| json!({ "bot": s["bot"], "handle": a.bot.handle, "session": s["session"], "turn": s["turn"], "at": s["at"] })).collect::<Vec<_>>())
+    json!(list.iter().zip(acks).map(|(s, a)| ack_json(code, Some(&a.bot), s, space)).collect::<Vec<_>>())
 }
 
 /// A stored comment as a read answers it: `outside` when its author couldn't push when they wrote
 /// it or can't now (`outsiders` keeps each author's answer for one read).
-fn row_json(code: &Code, kind: &str, subject: &str, r: &RepoRow, c: &Row, handles: &mut HashMap<String, String>, outsiders: &mut HashMap<String, bool>) -> Value {
-    let mut v = comment_value(&c.id, kind, subject, &r.full_name(), author_json(code, &c.author), &c.body, c.tracking, acks_json(code, &c.acks, handles), c.created_at, c.edited_at);
+fn row_json(code: &Code, kind: &str, subject: &str, r: &RepoRow, c: &Row, bots: &mut HashMap<String, Option<BotRow>>, outsiders: &mut HashMap<String, bool>) -> Value {
+    let mut v = comment_value(&c.id, kind, subject, &r.full_name(), author_json(code, &c.author, Some(&r.owner_id)), &c.body, c.tracking, acks_json(code, &c.acks, bots, &r.owner_id), c.created_at, c.edited_at);
     v["outside"] = json!(c.outside || *outsiders.entry(c.author.clone()).or_insert_with(|| outside_now(code, r, &c.author)));
     v
 }
@@ -232,6 +244,9 @@ struct Ack {
 /// within those rights (§4.1).
 fn summoner(code: &Code, caller: &Caller, author: &Author, bot: &BotRow, r: &RepoRow) -> Result<Option<(String, bool)>> {
     let (principal, attended) = match author {
+        // A person's own bot in another owner's repo is their assistant there (§4.7): a teammate's
+        // mention summons it only once its person made it public, so a private one never shows.
+        Author::Person(id) if super::assistant::masked_in(bot, &r.owner_id) && *id != bot.owner_id && bot.visibility != "public" => return Ok(None),
         Author::Person(id) if Code::writes(caller, r) => (id.clone(), true),
         Author::Person(_) => return Ok(None),
         Author::Bot(me, principal) => {
@@ -308,8 +323,8 @@ async fn post(code: &Code, caller: &Caller, kind: &'static str, id: &str, b: &Va
     // doesn't make what they wrote the team's.
     let outside = !Code::writes(caller, &r);
     let author_v = match &author {
-        Author::Bot(b, _) => bot_author(code, b),
-        Author::Person(p) => author_json(code, p),
+        Author::Bot(b, _) => bot_author(code, b, Some(&r.owner_id)),
+        Author::Person(p) => author_json(code, p, Some(&r.owner_id)),
     };
     let repo = r.full_name();
     let posted = code.db.sql().write(|c| {
@@ -414,21 +429,21 @@ async fn post(code: &Code, caller: &Caller, kind: &'static str, id: &str, b: &Va
             "INSERT INTO comments (id, subject_kind, subject_id, repo_id, author, body, tracking, acks, key, created_at, outside) VALUES (?, ?, ?, ?, ?, ?, 0, ?, ?, ?, ?)",
             params![comment_id, kind, sid, r.id, author_id, text, stored_acks.to_string(), key, t, outside as i64],
         )?;
-        let mut comment = comment_value(&comment_id, kind, &sid, &repo, author_v.clone(), &text, false, shown(&stored_acks, &acks), t, None);
+        let mut comment = comment_value(&comment_id, kind, &sid, &repo, author_v.clone(), &text, false, shown(code, &stored_acks, &acks, &r.owner_id), t, None);
         comment["outside"] = json!(outside);
         promised.promise(c, &r.id, "comment", &comment_id, Some(&event("created", &comment)))?;
         crate::inbox::comment(c, kind, &sid, &r.id, &author_id, &comment_id, &mentioned)?;
         for (tid, bot) in &tracking {
-            let tc = comment_value(tid, kind, &sid, &repo, bot_author(code, bot), QUEUED, true, json!([]), t, None);
+            let tc = comment_value(tid, kind, &sid, &repo, bot_author(code, bot, Some(&r.owner_id)), QUEUED, true, json!([]), t, None);
             promised.promise(c, &r.id, "comment", tid, Some(&event("created", &tc)))?;
         }
         Ok(Posted::New { promised, ev, tracking, comment, at: t })
     })?;
-    let mut handles = HashMap::new();
+    let mut bots = HashMap::new();
     match posted {
         Posted::Again(again) => {
             let c = code.db.sql().query_row(&format!("SELECT {COLS} FROM comments WHERE id = ?"), [again.as_str()], row)?;
-            Ok((StatusCode::OK, Json(row_json(code, kind, &sid, &r, &c, &mut handles, &mut HashMap::new()))))
+            Ok((StatusCode::OK, Json(row_json(code, kind, &sid, &r, &c, &mut bots, &mut HashMap::new()))))
         }
         Posted::New { mut promised, ev, tracking, comment, at } => {
             code.emit_kept(&mut promised, &r.id, "comment", event("created", &comment));
@@ -439,7 +454,7 @@ async fn post(code: &Code, caller: &Caller, kind: &'static str, id: &str, b: &Va
                 code.wake_automations(o);
             }
             for (tid, bot) in &tracking {
-                let tc = comment_value(tid, kind, &sid, &repo, bot_author(code, bot), QUEUED, true, json!([]), at, None);
+                let tc = comment_value(tid, kind, &sid, &repo, bot_author(code, bot, Some(&r.owner_id)), QUEUED, true, json!([]), at, None);
                 code.emit_kept(&mut promised, &r.id, "comment", event("created", &tc));
             }
             emit_comments(code, &mut promised, ev);
@@ -486,8 +501,8 @@ fn list(code: &Code, caller: &Caller, kind: &str, id: &str, q: &ListQuery) -> Re
         params![kind, sid, at, tracking, after, limit],
         row,
     )?;
-    let (mut handles, mut outsiders) = (HashMap::new(), HashMap::new());
-    Ok(rows.iter().map(|c| row_json(code, kind, &sid, &r, c, &mut handles, &mut outsiders)).collect())
+    let (mut bots, mut outsiders) = (HashMap::new(), HashMap::new());
+    Ok(rows.iter().map(|c| row_json(code, kind, &sid, &r, c, &mut bots, &mut outsiders)).collect())
 }
 
 /// A comment on the subject that hasn't been deleted.
@@ -517,7 +532,7 @@ async fn edit(code: &Code, caller: &Caller, kind: &'static str, id: &str, cid: &
         _ => return Err(Error::Forbidden("only its author edits a comment".into())),
     }
     let text = body_text(b)?;
-    let (who, acks) = (author_json(code, &old.author), acks_json(code, &old.acks, &mut HashMap::new()));
+    let (who, acks) = (author_json(code, &old.author, Some(&r.owner_id)), acks_json(code, &old.acks, &mut HashMap::new(), &r.owner_id));
     let (mut p, v) = code.db.sql().write(|c| {
         let t = now();
         c.execute("UPDATE comments SET body = ?, edited_at = ? WHERE id = ?", params![text, t, cid])?;
@@ -540,7 +555,7 @@ async fn delete(code: &Code, caller: &Caller, kind: &'static str, id: &str, cid:
         _ if admin => {}
         _ => return Err(Error::Forbidden("only its author or the repo's admins delete a comment".into())),
     }
-    let v = comment_value(cid, kind, &sid, &r.full_name(), author_json(code, &old.author), "", old.tracking, acks_json(code, &old.acks, &mut HashMap::new()), old.created_at, old.edited_at);
+    let v = comment_value(cid, kind, &sid, &r.full_name(), author_json(code, &old.author, Some(&r.owner_id)), "", old.tracking, acks_json(code, &old.acks, &mut HashMap::new(), &r.owner_id), old.created_at, old.edited_at);
     let mut p = code.db.sql().write(|c| {
         c.execute("UPDATE comments SET body = '', deleted_at = ? WHERE id = ?", params![now(), cid])?;
         let mut p = Promises::default();
@@ -632,8 +647,9 @@ fn rewrite_tracking(code: &Code, c: &code_sql::Conn<'_>, promised: &mut Promises
     }
     let t = now();
     c.execute("UPDATE comments SET body = ?, edited_at = ? WHERE id = ?", params![body, t, id])?;
-    let repo = code.db.repo_by_id(&repo_id).ok().flatten().map(|r| r.full_name()).unwrap_or_default();
-    let v = comment_value(id, &kind, &sid, &repo, author_json(code, &author), body, true, json!([]), created_at, Some(t));
+    let found = code.db.repo_by_id(&repo_id).ok().flatten();
+    let repo = found.as_ref().map(|r| r.full_name()).unwrap_or_default();
+    let v = comment_value(id, &kind, &sid, &repo, author_json(code, &author, found.as_ref().map(|r| r.owner_id.as_str())), body, true, json!([]), created_at, Some(t));
     let e = event("edited", &v);
     promised.promise(c, &repo_id, "comment", id, Some(&e))?;
     Ok(Some(Kept::Comment(repo_id, e)))
@@ -652,8 +668,9 @@ pub(crate) fn insert_answer(code: &Code, c: &code_sql::Conn<'_>, promised: &mut 
     if n == 0 {
         return Ok(None);
     }
-    let repo = code.db.repo_by_id(repo_id).ok().flatten().map(|r| r.full_name()).unwrap_or_default();
-    let v = comment_value(&id, kind, sid, &repo, bot_author(code, bot), body, false, json!([]), t, None);
+    let found = code.db.repo_by_id(repo_id).ok().flatten();
+    let repo = found.as_ref().map(|r| r.full_name()).unwrap_or_default();
+    let v = comment_value(&id, kind, sid, &repo, bot_author(code, bot, found.as_ref().map(|r| r.owner_id.as_str())), body, false, json!([]), t, None);
     let e = event("created", &v);
     promised.promise(c, repo_id, "comment", &id, Some(&e))?;
     Ok(Some(Kept::Comment(repo_id.to_string(), e)))

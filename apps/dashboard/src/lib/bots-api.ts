@@ -564,6 +564,9 @@ export interface BotRequest {
   profile_confirm?: { entry: string; kind: "preference" | "note"; by: string } | null;
   /** A bot's GitHub import (§4.6); null for every other request. */
   github: GithubCard | null;
+  /** An org from a chat (§4.7): the handle and name it'd have. `create` (with `name` for another
+   * handle) makes it as the person, `decline` doesn't; `answer.org` is what came of it. */
+  org?: { name: string; display_name: string } | null;
   title: string;
   body: string;
   /** None: the answer is words. */
@@ -580,6 +583,8 @@ export interface BotRequest {
     place?: { made: { repo?: string } | null } | { error: string; code: string | null } | null;
     /** An import's outcome (§4.6). */
     github?: { repo: string; level: "read" | "write"; import?: RepoImport | null } | { error: string; code?: string | null };
+    /** An org card's outcome (§4.7): the org made, or why not. */
+    org?: { name: string; display_name: string } | { error: string; code?: string | null };
   } | null;
   answered_by: string | null;
   deadline: number | null;
@@ -665,6 +670,8 @@ export interface BotProfileRead {
 export interface RequestAnswer {
   option?: string;
   text?: string | null;
+  /** An org card's handle, when the person changed it (§4.7). */
+  name?: string;
 }
 
 export interface OwnerBotSettings {
@@ -823,11 +830,13 @@ export interface PoolSigninFinish {
 export interface Comment {
   id: string;
   subject: { kind: "change" | "work"; id: string; repo: string };
-  author: { kind: "person"; user: string; name: string } | { kind: "bot"; bot: string; handle: string; owner: string };
+  /** A bot's: its handle and owner; a person's own bot outside their own space (§4.7) is only `via`, its person ("@ana's bot", nothing to open). */
+  author: { kind: "person"; user: string; name: string } | { kind: "bot"; bot: string; handle: string; owner: string; via?: string };
   body: string;
   tracking: boolean;
   /** What each acknowledgement started: tie it to its session and turn by id. */
-  acks: { bot: string; handle: string; session: string; turn: string; at: number }[];
+  /** A person's own bot outside their own space (§4.7) acks as `via` only, with no session to open. */
+  acks: { bot: string; handle: string; session: string | null; turn: string | null; at: number; via?: string }[];
   created_at: number;
   edited_at: number | null;
   /** Reads and a post's answer: its author couldn't push to the repo when they wrote it, or can't now. */

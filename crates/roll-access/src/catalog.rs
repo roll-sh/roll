@@ -3353,6 +3353,7 @@ static ROWS: &[Row] = &[
     // only the bot's own turn token. Importing opens the person's card (their yes imports).
     row("GET", "/v1/code/agents/{owner}/bots/{handle}/github/repos", "agents", R, one(&["owner"], "owner")),
     row("POST", "/v1/code/agents/{owner}/bots/{handle}/github/import", "agents", W, one(&["owner"], "owner")),
+    row("POST", "/v1/code/agents/{owner}/bots/{handle}/orgs", "agents", W, one(&["owner"], "owner")),
     // An owner's bot settings (§3): reading them is read; which credential its bots use is its
     // admins'. A member's own plan for bots is theirs to set, in their signed-in session. Seats and
     // the audit log are the admins'. Answering a request a bot made (a credential choice, a

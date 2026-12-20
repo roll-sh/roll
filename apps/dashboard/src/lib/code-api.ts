@@ -1211,6 +1211,8 @@ export interface Change {
   body: string;
   /** Agent or human that opened it. */
   author: string;
+  /** A bot opened it (docs/code/bots.md §4.3, §4.7): its handle and owner, or for a person's own bot outside their own space only `via`, its person ("@ana's bot", nothing to open). */
+  bot?: { handle?: string; owner?: string; via?: string };
   state: ChangeState;
   base: string;
   head: string;

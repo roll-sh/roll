@@ -54,6 +54,7 @@ const ROUTERS: [&str; 33] = [
     "crates/code-control/src/bots/profile.rs",
     "crates/code-control/src/bots/requests.rs",
     "crates/code-control/src/bots/github.rs",
+    "crates/code-control/src/bots/orgs.rs",
     "crates/code-control/src/bots/schedules.rs",
     "crates/code-control/src/bots/settings.rs",
     "crates/code-control/src/bots/stops.rs",

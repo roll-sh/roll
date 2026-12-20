@@ -15,7 +15,7 @@ import { ago } from "@/lib/time";
 import { canChange, useViewer } from "@/lib/viewer";
 import { AckRow } from "./ack-row";
 import { LiveBotAvatar } from "./live-avatar";
-import { BotChip } from "./bot-chip";
+import { BotChip, ViaBot } from "./bot-chip";
 import { MentionTextarea } from "./mention-list";
 import { usePictures } from "@/components/code/use-pictures";
 import { uploading } from "@/lib/comment-pictures";
@@ -228,7 +228,9 @@ function CommentCard({
   return (
     <article id={c.id.startsWith("tmp_") ? undefined : c.id} className={`scroll-mt-20 rounded-xl border bg-panel transition-opacity duration-200 target:border-accent/60 ${target ? "border-accent/60" : c.failed ? "border-danger/40" : "border-line"} ${c.pending ? "opacity-80" : ""}`}>
       <header className="flex min-w-0 items-center gap-2 px-4 pt-3 text-[13px]">
-        {bot ? (
+        {bot?.via ? (
+          <ViaBot via={bot.via} />
+        ) : bot ? (
           <>
             <LiveBotAvatar owner={bot.owner} handle={bot.handle} size={20} />
             <Link href={botHref(bot.owner, bot.handle)} className="font-medium text-fg outline-none hover:underline focus-visible:underline">
