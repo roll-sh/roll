@@ -118,6 +118,32 @@ describe("a bot's one chat", () => {
   });
 });
 
+describe("a turn that asks", () => {
+  const asks = "Make the **Acquisity** org first.\n\n1. Create it.\n2. Tell me once it's there.";
+  const asked = turn({ id: "btn_44", seq: 44, session: "bss_c", origin: "chat", message: "Make a work bot", state: "done", reason: "needs_input", reply: asks, report: { status: "needs_input", summary: asks, changed: null, left: [] }, ended_at: T0 + 70 });
+  const card = request({ session: "bss_c", turn: asked.id, title: "@rev needs your answer", body: asks, created_at: T0 + 70 });
+
+  it("says its question once, under a later turn that's still going too", async () => {
+    const later = turn({ id: "btn_45", seq: 45, session: "bss_c", origin: "chat", message: "How long do I have to wait?", state: "running", reply: null, created_at: T0 + 65, started_at: T0 + 71 });
+    bots.chat.mockResolvedValue({ ...chat(), turns: [asked, later], requests: [card], fresh: [] });
+    show();
+    await screen.findByText("How long do I have to wait?");
+    expect(screen.getAllByText(/Create it\./)).toHaveLength(1);
+    expect(screen.getByRole("group", { name: "@rev asks" })).toHaveTextContent("@rev needs your answer");
+  });
+
+  it("waits for the person, still, instead of thinking", async () => {
+    const waiting = turn({ id: "btn_46", seq: 46, session: "bss_c", origin: "chat", message: "Plan it", state: "waiting", reply: "Which feature?", started_at: T0 + 80 });
+    const question = request({ session: "bss_c", turn: waiting.id, thread_request: "req_1", title: "@rev needs your answer", body: "Which feature?", created_at: T0 + 95 });
+    bots.chat.mockResolvedValue({ ...chat(), turns: [waiting], requests: [question], fresh: [] });
+    show(true);
+    expect(await screen.findByText("Waiting for your reply")).toBeInTheDocument();
+    expect(screen.queryByText("Thinking")).toBeNull();
+    expect(screen.getByLabelText("0:15 elapsed")).toBeInTheDocument();
+    expect(screen.getAllByText("Which feature?")).toHaveLength(1);
+  });
+});
+
 describe("replying to a bot's question", () => {
   const first = turn({ session: "bss_c", origin: "chat", message: "Plan a feature", state: "waiting" });
   const question = request({ session: first.session, turn: first.id, thread_request: "req_1", title: "@rev needs your answer", body: "Which feature?" });

@@ -259,17 +259,21 @@ function Unsent({ request, handle }: { request: BotRequest; handle: string }) {
   );
 }
 
-/** A current question takes words from the message box. Other cards have their own input. */
-function ChatAsk({ request: r, ctx, reply }: { request: BotRequest; ctx: ChatContext; reply?: string | null }) {
+/**
+ * A current question takes words from the message box. Other cards have their own input. A
+ * question its turn's reply already says (a report that asks) is said once: the card keeps only
+ * its title and what answers it.
+ */
+function ChatAsk({ request: r, ctx, reply = ctx.chat.turns.find((t) => t.id === r.turn)?.reply }: { request: BotRequest; ctx: ChatContext; reply?: string | null }) {
   const { owner, handle, onChanged, onAnswered } = ctx;
   const x = useAnswer(r, owner, (_, saved) => (onAnswered ? onAnswered(saved) : onChanged?.()), onChanged);
+  const said = r.kind === "question" && !!reply?.trim() && (r.body.trim() || r.title) === reply.trim();
   if (ctx.question?.id === r.id) {
     // A report already says the question. Only show words and choices still missing.
-    const body = r.body.trim() || r.title;
-    if (body === reply?.trim() && !r.options.length) return null;
+    if (said && !r.options.length) return null;
     return (
       <div role="group" aria-label={`@${handle} asks`} className="space-y-2 text-[13.5px] leading-relaxed">
-        {body !== reply?.trim() && <Markdown source={body} className="text-fg/90" />}
+        {!said && <Markdown source={r.body.trim() || r.title} className="text-fg/90" />}
         {r.options.length > 0 && <RequestChoices answering={x} size="inline" />}
         {x.error && <p role="alert" className="text-[12px] text-danger">{x.error}</p>}
       </div>
@@ -283,7 +287,7 @@ function ChatAsk({ request: r, ctx, reply }: { request: BotRequest; ctx: ChatCon
   if (r.profile_secret) return <ProfileSecretCard request={{ ...r, profile_secret: r.profile_secret }} handle={handle} owner={owner} answering={x} onSaved={(saved) => (onAnswered ? onAnswered(saved) : onChanged?.())} />;
   return (
     <div role="group" aria-label={`@${handle} asks`} className="bot-arrive ml-9 rounded-xl border border-line bg-fg/[0.02] px-3.5 py-3">
-      <RequestWords request={r} handle={handle} owner={owner} size="inline" />
+      <RequestWords request={said ? { ...r, body: "" } : r} handle={handle} owner={owner} size="inline" />
       {r.options.length > 0 && (
         <div className="mt-3">
           <RequestChoices answering={x} size="inline" />
@@ -307,6 +311,8 @@ function BotTurn({ turn: t, ctx, steps, plan, asked, answered }: { turn: Turn; c
   // The caret blinks only while words are arriving, and never once the turn is over.
   const arriving = useArriving(going ? reply : null);
   const step = going ? (steps.findLast((s) => s.status === "running" && !isNote(s)) ?? null) : null;
+  // What it waits on: its clock stops where that came in.
+  const open = ctx.chat.requests.findLast((r) => r.turn === t.id && r.state === "open");
   return (
     <div className="flex gap-3">
       <span className="mt-0.5 shrink-0">
@@ -329,9 +335,9 @@ function BotTurn({ turn: t, ctx, steps, plan, asked, answered }: { turn: Turn; c
           </div>
         )}
         {ctx.question?.turn === t.id && <ChatAsk key={ctx.question.id} request={ctx.question} ctx={ctx} reply={reply} />}
-        {going && t.state !== "waiting" && !asked && <LiveLine turn={t} step={step} writing={arriving} />}
+        {going && (t.state === "waiting" ? !answered && <WaitingLine turn={t} asks={open ?? null} /> : !asked && <LiveLine turn={t} step={step} writing={arriving} />)}
         <Receipts owner={owner} handle={handle} actions={t.actions ?? []} onChanged={ctx.onChanged} />
-        {t.state === "waiting" && going && !asked && <p className="text-[13px] text-muted">{answered ? "Resuming…" : "Waiting for an answer"}</p>}
+        {t.state === "waiting" && going && answered && <p className="text-[13px] text-muted">Resuming…</p>}
         {t.state === "failed" &&
           (hitLimit(t) ? (
             <p className="text-[13px] leading-relaxed text-muted">{t.reason_text ? <TurnWhy turn={t} owner={owner} handle={handle} /> : "It failed."}</p>
@@ -395,7 +401,7 @@ const LIVE_ROWS = 6;
  */
 function LiveLine({ turn: t, step, writing }: { turn: Turn; step: LiveStep | null; writing: boolean }) {
   const reduced = useReducedMotion();
-  const words = t.state === "queued" ? "Queued" : t.state === "stopping" ? "Stopping" : step ? "Working" : writing ? "Writing" : "Thinking";
+  const words = t.state === "queued" ? "Queued" : t.state === "dispatching" ? "Starting" : t.state === "stopping" ? "Stopping" : step ? "Working" : writing ? "Writing" : "Thinking";
   const since = t.started_at ?? t.created_at;
   return (
     <p className="bot-arrive flex h-6 min-w-0 items-center gap-2 text-[13px] text-muted" aria-live="polite">
@@ -404,6 +410,22 @@ function LiveLine({ turn: t, step, writing }: { turn: Turn; step: LiveStep | nul
         {words}
       </span>
       <Clock from={since} running now={since} className="shrink-0 !text-[11.5px] text-subtle" />
+    </p>
+  );
+}
+
+/**
+ * A turn waiting for the person isn't working: the live line says so, still, and its clock stays
+ * at how long it worked before it asked (none until its question is in).
+ */
+function WaitingLine({ turn: t, asks }: { turn: Turn; asks: BotRequest | null }) {
+  const from = t.started_at ?? t.created_at;
+  const since = asks?.created_at ?? null;
+  return (
+    <p className="bot-arrive flex h-6 min-w-0 items-center gap-2 text-[13px] text-muted" aria-live="polite">
+      <span className="size-1.5 shrink-0 rounded-full bg-accent" aria-hidden />
+      <span className="fade-in min-w-0 truncate">{!asks || asks.kind === "question" ? "Waiting for your reply" : "Waiting for you"}</span>
+      {since !== null && <Clock from={from} to={since} running={false} now={since} className="shrink-0 !text-[11.5px] text-subtle" />}
     </p>
   );
 }
