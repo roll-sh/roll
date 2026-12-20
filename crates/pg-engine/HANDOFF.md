@@ -46673,3 +46673,40 @@ train makes five); the train's CPUs (it waits for one 43-46% of the time on 12 a
 rest of the gain is there, or in fewer engine builds, both decisions); a queue so that one train
 takes every ready candidate; the
 65 test binaries as one (7 minutes of links at 2 jobs, 2.5 at 6; tests would share a process).
+
+## Newer versions on format 5 cost less than a row; the L0 merge's ratio measured (agent 352)
+
+**Newer versions, measured on format 5** (the brief's "a newer version at no more than about a row"):
+`tools/bench/l0probe.sh`, plain dist of origin `b1a3441726` (with cand/a352-54's explain-only commit,
+`e3320036f1`), lane B, two runs (agree within 0.1%; 12:40-12:56 UTC, lane B's foreign load ~7.7 cores);
+user instructions of the server's cgroup a read:
+
+| read | none | l0_30 (30 of 1,000 newer in an L0 file) | l0mem (30 more in the memtable) |
+|---|---:|---:|---:|
+| range1k | 1,643.0k (1.64k a row) | 1,683.7k (+40.7k: 1.36k a version) | 1,727.6k (+43.9k: 1.46k a version) |
+| range100 | 263.1k (2.63k a row) | 270.2k (+7.1k / 3: 2.4k a version) | 275.9k (+5.7k / 3: 1.9k a version) |
+| point | 33.0k | 33.65k | 33.78k |
+
+On cand/a352-14's code (format 4) a version cost 1.4k / 1.5k against 1.67k a row. A newer version now costs
+less than a plain row of the range read in every cell, so reads no longer stand in the way of keeping more in L0.
+
+**The L0 merge's ratio, measured and dropped** (measuring build only, `wip/a352-56-l0ratio` `d09570fee8`:
+`A352_L0_RATIO` in place of `L0_MERGE_RATIO`). `merge_l0` merges L0 into one L0 file only while the L1 files it
+would join hold more than `L0_MERGE_RATIO` (2) times L0's bytes; ratio 1 lets it merge more often (L0 kept out of L1
+longer). 337's `split.sh`: 160,000 warm + 480,000 TPC-B-like transactions at 32 clients, scale 32, plain dist,
+lane A, r2 / r1 / r1 / r2 (14:10-14:47 UTC; foreign load 0.6-1.6 cores); user instructions a transaction:
+
+| arm | run 1 | run 2 | background (flush / merge / compaction) a transaction | L0 at the end |
+|---|---:|---:|---:|---|
+| ratio 2 (today) | 304,391 | 306,214 | 37.4k / 41.6k | 3 files 26.3 MB / 1 file 24.7 MB |
+| ratio 1 | 317,053 | 305,211 | 44.9k / 43.3k | 1 file 5.4 MB / 1 file 4.7 MB |
+
+Ratio 1 merges L0 more often and pays for it: background work +4.6k a transaction and no gain elsewhere (mean
++1.9%, one run of four noisy). Not a candidate (the bar was a write gain of 2% or more with reads within +0.2%).
+
+**Open item (wind-down, 2026-12-20).** Reads now pay less than a row for each newer version, so the write path could
+keep more in L0 if keeping it there cost less than the merge does. What is left to try, in order: (1) the L0
+compaction trigger one file higher with the merge as it is (fewer L1 rewrites of pgbench_accounts; the reads' side
+measured with l0probe in the state each arm leaves, 313's `cycle.sh` needs ~100 rounds to reach a merge); (2) the
+merge only when L0's files hold versions of the same keys (a small hot table's), since a big table's random updates
+gain nothing from it. Measure each with the same `split.sh` window, B/N/N/B, against the bar above.

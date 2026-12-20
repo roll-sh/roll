@@ -35002,3 +35002,15 @@ only executor edit, `agg::through_projection` keeping the outer column's type wh
 column untyped, does not reach its plan's kernels (`kernel::compile` ignores a column's type; `count(o_orderkey)` and
 its `c_custkey` key are bare columns). The rest of cand/a352-50 is binder and result-type reporting, paid once a
 statement. Read it as noise until a quiet pair says otherwise.
+
+## Newer versions on format 5; the L0 merge's ratio (2026-12-20, agent 352)
+
+HANDOFF "Newer versions on format 5 cost less than a row; the L0 merge's ratio measured" has the method.
+l0probe, plain dist of `e3320036f1` (origin `b1a3441726` + an explain-only commit), lane B, user instructions a read
+(two runs, within 0.1%): range1k 1,643.0k none / 1,683.7k with 30 newer versions in an L0 file (1.36k a version) /
+1,727.6k with 30 more in the memtable (1.46k a version), against 1.64k a plain row; range100 263.1k / 270.2k / 275.9k;
+point 33.0k / 33.65k / 33.78k.
+L0_MERGE_RATIO 2 against 1 (measuring dist `d09570fee8`, split.sh 480,000 TPC-B-like transactions at 32 clients,
+B/N/N/B, lane A): 304,391 / 306,214 against 317,053 / 305,211 user instructions a transaction; ratio 1's background
+work +4.6k a transaction. Dropped.
+
