@@ -1561,6 +1561,9 @@ fn run_routine(
             if let Some(detail) = row_mismatch(ctx, want, got, got_domains.as_deref()) {
                 return Err(mismatch(detail));
             }
+            if got_domains.is_none() {
+                it.check_result_fields(&v)?;
+            }
         } else if !matches!(f.ret, DataType::Row(_)) {
             // Function results have no typmod.
             v = exec_cast_value(v, &from, &f.ret.without_typmod(), ctx)?;
@@ -2806,6 +2809,7 @@ impl<'c, 'a> Interp<'c, 'a> {
         }
         if let Some(slot) = self.row_variable(e)
             && self.vars[slot].dynamic
+            && (self.vars[slot].rec_domains.is_some() || got.oid == 0)
         {
             return self.vars[slot].rec_domains.clone();
         }
@@ -2817,6 +2821,21 @@ impl<'c, 'a> Interp<'c, 'a> {
         let [Expr::Row(args, _)] = &exprs[..] else { return None };
         let b = Binder::new(self.ctx, Vec::new());
         Some(args.iter().map(|a| b.declared_domain(a)).collect())
+    }
+
+    /// A returned row whose fields' domains are not known (`row_domains`: a sub-select's row,
+    /// an untyped record) was compared with the result row by base types only: the result
+    /// type's fields of domains still check its values, as the cast to the result type did
+    /// that RETURN NEXT made before it compared rows.
+    fn check_result_fields(&self, v: &Value) -> Result<()> {
+        let cx = self.cx();
+        if !matches!(self.ret, DataType::Row(_)) || cx.with_catalog(|c| c.no_field_domains()) {
+            return Ok(());
+        }
+        match Binder::new(&cx, Vec::new()).composite_coerce(&self.ret)? {
+            Some(dc) => dc.check(v, &cx),
+            None => Ok(()),
+        }
     }
 
     /// The variable `e` names, when it is nothing but a variable's name.
@@ -3851,18 +3870,28 @@ impl<'c, 'a> Interp<'c, 'a> {
                         if let DataType::Row(want) = &ret
                             && !v.is_null()
                         {
-                            let DataType::Row(got) = &vty else {
-                                return Err(Error::new(code::DATATYPE_MISMATCH, "wrong result type supplied in RETURN NEXT"));
-                            };
-                            if vty != ret.without_typmod()
-                                && let Some(detail) = row_mismatch(&self.cx(), want, got, self.row_domains(e, &vty).as_deref())
-                            {
-                                let what = if self.row_variable(e).is_some() {
-                                    "wrong record type supplied in RETURN NEXT"
-                                } else {
-                                    "returned record type does not match expected record type"
-                                };
-                                return Err(Error::new(code::DATATYPE_MISMATCH, what).detail(detail));
+                            match &vty {
+                                DataType::Row(got) if vty != ret.without_typmod() => {
+                                    let known = self.row_domains(e, &vty);
+                                    if let Some(detail) = row_mismatch(&self.cx(), want, got, known.as_deref()) {
+                                        let what = if self.row_variable(e).is_some() {
+                                            "wrong record type supplied in RETURN NEXT"
+                                        } else {
+                                            "returned record type does not match expected record type"
+                                        };
+                                        return Err(Error::new(code::DATATYPE_MISMATCH, what).detail(detail));
+                                    }
+                                    if known.is_none() {
+                                        self.check_result_fields(&v)?;
+                                    }
+                                }
+                                DataType::Row(_) => {}
+                                // (A record of no known shape, FOREACH's over an array of
+                                // rows: taken when it has the result row's width.)
+                                DataType::Record if matches!(&v, Value::Record(items) if items.len() == want.fields.len()) => {
+                                    self.check_result_fields(&v)?;
+                                }
+                                _ => return Err(Error::new(code::DATATYPE_MISMATCH, "wrong result type supplied in RETURN NEXT")),
                             }
                         }
                         if let Some(dc) = &self.ret_check {

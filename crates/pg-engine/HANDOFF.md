@@ -28234,6 +28234,19 @@ fields' base types and so passed over that column.
   Left: `RETURN (SELECT ROW(i, 2))` (18.6 refuses; the sub-select's row has no known domains here); RETURN
   NEXT in a function returning SETOF record called with a column definition list (18.6 compares with the
   list's types).
+- A second commit of cand/a363-43, from agent 361's review: RETURN NEXT's cast to the result type had been
+  what checked the result's fields of domains, and a row whose domains are not known is compared by base types
+  only. No value got out (the call site's check of a composite result raised 23514 for every statement form
+  tried, and a record a FOR loop, FETCH INTO or EXECUTE INTO fills has its query's columns' domains through
+  `assign_row`, so 361's FOR-loop case was refused as 18.6 refuses it), but the interpreter no longer checked
+  for itself. `Interp::check_result_fields` (the result type's composite coerce) now runs at RETURN NEXT and at
+  RETURN for a row of unknown domains; a `record` variable without recorded domains whose type is a named row
+  type takes the catalog's; an untyped record (FOREACH over an array of rows) of the result's width is taken
+  and checked so, where it was "wrong result type". The golden has 361's case in three statement forms, FETCH
+  INTO, EXECUTE INTO, FOR ... EXECUTE, RETURN out of a loop, and a sub-select's row of the right types;
+  tests/kept_plans.rs `a_returned_row_of_unknown_types_meets_the_result_fields_domains` asserts the
+  interpreter's own check by the error's context. Left as read by 361: `row_variable` knows unquoted names
+  only (a quoted variable's mismatch has the expression's message).
 
 ## EXPLAIN VERBOSE: a relation proven empty under an outer join returns its columns (agent 363)
 

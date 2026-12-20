@@ -224,6 +224,69 @@ ERROR 42804: wrong record type supplied in RETURN NEXT
 DETAIL: Returned type a363q_d does not match expected type integer in column "f" (position 1).
 CONTEXT: PL/pgSQL function a363q_s13(integer) line 1 at RETURN NEXT
 
+> CREATE FUNCTION a363q_s15() RETURNS SETOF a363q_c LANGUAGE plpgsql AS $$ DECLARE r record; BEGIN FOR r IN SELECT 0 AS f, 2 AS g LOOP RETURN NEXT r; END LOOP; END $$
+-- CREATE FUNCTION
+
+> SELECT * FROM a363q_s15()
+ERROR 42804: wrong record type supplied in RETURN NEXT
+DETAIL: Returned type integer does not match expected type a363q_d in column "f" (position 1).
+CONTEXT: PL/pgSQL function a363q_s15() line 1 at RETURN NEXT
+
+> SELECT (a363q_s15()).f
+ERROR 42804: wrong record type supplied in RETURN NEXT
+DETAIL: Returned type integer does not match expected type a363q_d in column "f" (position 1).
+CONTEXT: PL/pgSQL function a363q_s15() line 1 at RETURN NEXT
+
+> CREATE TABLE a363q_k AS SELECT * FROM a363q_s15()
+ERROR 42804: wrong record type supplied in RETURN NEXT
+DETAIL: Returned type integer does not match expected type a363q_d in column "f" (position 1).
+CONTEXT: PL/pgSQL function a363q_s15() line 1 at RETURN NEXT
+
+> CREATE FUNCTION a363q_s16() RETURNS SETOF a363q_c LANGUAGE plpgsql AS $$ DECLARE r record; c CURSOR FOR SELECT 0 AS f, 2 AS g; BEGIN OPEN c; FETCH c INTO r; RETURN NEXT r; CLOSE c; END $$
+-- CREATE FUNCTION
+
+> SELECT * FROM a363q_s16()
+ERROR 42804: wrong record type supplied in RETURN NEXT
+DETAIL: Returned type integer does not match expected type a363q_d in column "f" (position 1).
+CONTEXT: PL/pgSQL function a363q_s16() line 1 at RETURN NEXT
+
+> CREATE FUNCTION a363q_s17() RETURNS SETOF a363q_c LANGUAGE plpgsql AS $$ DECLARE r record; BEGIN EXECUTE 'SELECT 0 AS f, 2 AS g' INTO r; RETURN NEXT r; END $$
+-- CREATE FUNCTION
+
+> SELECT * FROM a363q_s17()
+ERROR 42804: wrong record type supplied in RETURN NEXT
+DETAIL: Returned type integer does not match expected type a363q_d in column "f" (position 1).
+CONTEXT: PL/pgSQL function a363q_s17() line 1 at RETURN NEXT
+
+> CREATE FUNCTION a363q_s18() RETURNS SETOF a363q_c LANGUAGE plpgsql AS $$ DECLARE r record; BEGIN FOR r IN EXECUTE 'SELECT f, g FROM a363q_t' LOOP RETURN NEXT r; END LOOP; FOR r IN EXECUTE 'SELECT 0 AS f, 2 AS g' LOOP RETURN NEXT r; END LOOP; END $$
+-- CREATE FUNCTION
+
+> SELECT * FROM a363q_s18()
+ERROR 42804: wrong record type supplied in RETURN NEXT
+DETAIL: Returned type integer does not match expected type a363q_d in column "f" (position 1).
+CONTEXT: PL/pgSQL function a363q_s18() line 1 at RETURN NEXT
+
+> CREATE FUNCTION a363q_r14() RETURNS a363q_c LANGUAGE plpgsql AS $$ DECLARE r record; BEGIN FOR r IN SELECT 0 AS f, 2 AS g LOOP RETURN r; END LOOP; RETURN NULL; END $$
+-- CREATE FUNCTION
+
+> SELECT a363q_r14()
+ERROR 42804: returned record type does not match expected record type
+DETAIL: Returned type integer does not match expected type a363q_d in column "f" (position 1).
+CONTEXT: PL/pgSQL function a363q_r14() while casting return value to function's return type
+
+> CREATE FUNCTION a363q_s19() RETURNS SETOF a363q_c LANGUAGE plpgsql AS $$ BEGIN RETURN NEXT (SELECT ROW(f, g) FROM a363q_t); END $$
+-- CREATE FUNCTION
+
+> SELECT * FROM a363q_s19()
+f:int4 | g:int4
+1 | 2
+-- SELECT 1
+
+> SELECT count(*) FROM pg_class WHERE relname = 'a363q_k'
+count:int8
+0
+-- SELECT 1
+
 > CREATE FUNCTION a363q_s14(i int) RETURNS SETOF numeric LANGUAGE plpgsql AS $$ BEGIN RETURN NEXT i; RETURN NEXT '2.5'; END $$
 -- CREATE FUNCTION
 
@@ -236,7 +299,7 @@ a363q_s14:numeric
 > DROP FUNCTION a363q_r1(int), a363q_r2(int), a363q_r3(int), a363q_r4(), a363q_r5(int), a363q_r6(), a363q_r8(int), a363q_rb(int), a363q_r9(int), a363q_r10(int), a363q_r11(), a363q_r12(int), a363q_r13()
 -- DROP FUNCTION
 
-> DROP FUNCTION a363q_s1(int), a363q_s2(int), a363q_s3(int), a363q_s4(int), a363q_s5(int), a363q_s6(int), a363q_s7(int), a363q_s8(int), a363q_s9(), a363q_s10(), a363q_s11(int), a363q_s12(int), a363q_s13(int), a363q_s14(int)
+> DROP FUNCTION a363q_s1(int), a363q_s2(int), a363q_s3(int), a363q_s4(int), a363q_s5(int), a363q_s6(int), a363q_s7(int), a363q_s8(int), a363q_s9(), a363q_s10(), a363q_s11(int), a363q_s12(int), a363q_s13(int), a363q_s14(int), a363q_s15(), a363q_s16(), a363q_s17(), a363q_s18(), a363q_s19(), a363q_r14()
 -- DROP FUNCTION
 
 > DROP TABLE a363q_t

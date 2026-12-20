@@ -745,6 +745,28 @@ fn an_execution_bound_again_counts_one_plan() {
     assert_eq!(counts_of(&mut a, "b1"), (Value::Int8(0), Value::Int8(7)));
 }
 
+/// A row PL/pgSQL returns whose fields' types it does not know (a sub-select's row: compared
+/// with the result row by base types, where PostgreSQL refuses the row) is still checked
+/// against the domains of the result type's fields, by the interpreter, at the statement
+/// (`Interp::check_result_fields`): RETURN NEXT cast the row to the result type before it
+/// compared rows, and that cast was the check. A value that meets them is returned.
+#[test]
+fn a_returned_row_of_unknown_types_meets_the_result_fields_domains() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut s = engine_session(open_store(dir.path()), "kept");
+    s.query("CREATE DOMAIN ud AS int CHECK (VALUE > 0)").unwrap();
+    s.query("CREATE TYPE uct AS (f ud, g text)").unwrap();
+    s.query("CREATE FUNCTION un(i int) RETURNS SETOF uct LANGUAGE plpgsql AS $$ BEGIN RETURN NEXT (SELECT ROW(i, 'x'::text)); END $$").unwrap();
+    s.query("CREATE FUNCTION ur(i int) RETURNS uct LANGUAGE plpgsql AS $$ BEGIN RETURN (SELECT ROW(i, 'x'::text)); END $$").unwrap();
+    for (sql, at) in [("SELECT * FROM un(0)", "at RETURN NEXT"), ("SELECT ur(0)", "while casting return value to function's return type")] {
+        let e = s.query(sql).map(|_| ()).unwrap_err();
+        assert_eq!(e.code, "23514", "{sql}: {e:?}");
+        assert!(format!("{:?}", e.context).contains(at), "{sql}: raised in the function, {at}: {e:?}");
+    }
+    assert_eq!(one(&mut s, "SELECT (un(3)).f"), Some(Value::Int4(3)));
+    assert_eq!(one(&mut s, "SELECT (ur(4)).f"), Some(Value::Int4(4)));
+}
+
 /// The unnamed portal (`session::Portals`' slot): each Bind replaces it, a named portal stays
 /// beside it until a Close ends it.
 #[test]
