@@ -1,14 +1,16 @@
 name: ci
 
-# The merge gate is a bounded smoke check that finishes in under a minute. Docker, compatibility
-# and stress suites remain available through the individual workflows' manual triggers.
+# The merge gate: smoke checks that finish in under a minute, and the server (`server`: code-control,
+# rolld and the crates around them built with their tests, and the suites that guard their
+# contracts) in about 7 minutes when code-control changed. Docker, compatibility and stress suites
+# remain available through the individual workflows' manual triggers.
 on:
   pull_request:
   merge_group:
   push:
     branches: [main]
-  # Daily on main: keeps main's Rust cache alive (GitHub drops caches unused for 7 days), so
-  # pull requests start warm.
+  # Daily on main: keeps main's Rust caches alive (GitHub drops caches unused for 7 days) and
+  # gives the server jobs a fresh build of roll's crates, so pull requests start warm.
   schedule:
     - cron: "17 5 * * *"
   workflow_dispatch:

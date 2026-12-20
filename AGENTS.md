@@ -362,7 +362,12 @@ The product should feel alive: dots react to the cursor and the marks "think". E
     new gate or suite uses it rather than its own `cargo test -p` calls.
   - A test is added when it guards behaviour a person relies on and nothing else covers it: one
     per flow, not one per fix, and never for copy, layout, focus or animation details. The merge
-    gate (`.github/workflows/ci.yml`) must finish in under a minute.
+    gate (`.github/workflows/ci.yml`) must finish in under a minute, except its `server` jobs
+    (about 7 minutes when code-control changed, 2 when nothing they build did): they type-check
+    every test of code-control, rolld, agent-host, roll-mcp and roll-access and run rolld's own
+    tests, `coverage_map`, roll-mcp's lib tests and roll-access's `access` suite, so a change there
+    lands with no local compile. They start from main's build of roll's crates
+    (`scripts/ci-workspace-cache.sh`); add nothing to them that doesn't build already.
     `docs/code/test-coverage.md` maps features to tests; update it when you add or remove either.
     `code-control/tests/coverage_map.rs` and `roll-cli`'s `every_code_command_is_in_the_coverage_map`
     fail when a route, MCP tool, event, `roll code` command or checkout verb has no row there, or a
