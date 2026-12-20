@@ -3198,6 +3198,18 @@ The twenty-second review (of #2723-#2724, and a pass over repo browsing) found, 
   who reads the repo then, 200 a write with a cursor past each page (a crash goes on from the last
   page), a couple of seconds after, on one node.
 
+## Repo collaborators: the access layer (#TAG)
+
+- A person given read, write or admin on one repo once they accept its admins' invitation
+  (docs/code/collaborators.md; GitHub's outside collaborators): `repo_collaborators`, carried by a
+  signed-in person's caller (`Caller::Owner.repos`, read on the request as their orgs are; never
+  an owner token's, a bot's or an agent's), and `Code::permission_on` takes the higher of the
+  owner-level permission and the grant, so reads, writes, settings, lists and search follow. It
+  never reaches the owner (tokens, billing, bots, packages). Routes: the repo's
+  `collaborators` (list, invite or change a level, remove or leave, accept, decline; audited) and
+  `GET /v1/code/me/invitations`. The dashboard (a settings section, an invitation strip, an inbox
+  row and mail) is next.
+
 ## Next
 
 Ranked by what a person notices first. The top item is in progress.
@@ -3207,7 +3219,8 @@ Ranked by what a person notices first. The top item is in progress.
    - Milestones: a milestone by its title in search (`milestone:"v1"`), a milestone column in the
      lists, `milestone` webhook events; labels with colours from a repo catalogue (colours a person picks aren't among
      AGENTS.md's colour exceptions: the user's call first).
-   - Per-repo collaborators.
+   - Repo collaborators in the dashboard (the access layer is #TAG): a settings section, an
+     invitation strip, an inbox row and mail; a collaborator's own bots.
    - Resolve conflicts in the browser; a pull request's commits one by one; saved replies.
 2. **What people miss in repo browsing** (the twenty-second review's pass against GitHub and
    GitLab), most often hit first:

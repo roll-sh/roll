@@ -371,6 +371,28 @@ FileDiff = {path, old_path: string | null /* a renamed file's old name */, chang
             additions, deletions, patch: string | null /* unified diff */}
 ```
 
+## Collaborators
+
+Paths under `/v1/code/repos/{owner}/{repo}` (docs/code/collaborators.md). A collaborator is a
+person given `read`, `write` or `admin` on one repo once they accept its admins' invitation;
+it's carried by their signed-in session (never an owner token, a bot's or an agent's), looked up
+on every request, and taken back at once. It never reaches the owner (tokens, billing, bots,
+packages).
+
+```
+GET    /collaborators → {name, display_name, permission, state: "invited" | "accepted", invited_by, created_at,
+       accepted_at}[]    whoever writes the repo; an invitation a week old is left out
+PUT    /collaborators/{name} {permission?: "read" | "write" | "admin" /* write */} → {name, permission, state}
+       the repo's admins (403 otherwise, agent tokens too); a person (400 for an org, a bot, nobody, or its owner);
+       invites them, or changes an accepted one's level; audited; 422 past 1,000 a repo
+DELETE /collaborators/{name} → 204    an admin takes them (or the invitation) off, or the person leaves; audited
+POST   /collaborators/{name}/accept → {repo, permission, state}    the invited person themselves (403 `not_a_person`
+       for a token with no person, 404 for anyone else and for no invitation or one a week old)
+POST   /collaborators/{name}/decline → 204    the same
+GET    /v1/code/me/invitations → {repo, permission, invited_by, created_at, expires_at}[]    the signed-in person's
+       pending invitations, newest first ([] for anyone else)
+```
+
 ## Milestones
 
 Paths under `/v1/code/repos/{owner}/{repo}`. A milestone (GitHub's) is a repo's named goal, with an

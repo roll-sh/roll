@@ -1,6 +1,7 @@
 # Repo collaborators
 
-Status: design, not built. GitHub's "outside collaborators": a person given read, write or admin
+Status: the access layer and its routes are built (`crates/code-control/src/collaborators.rs`);
+the dashboard and invitation mail are next. GitHub's "outside collaborators": a person given read, write or admin
 on one repo without being in its owner's org, or on a person's own repo (a personal repo today has
 exactly one person who can write it, its owner). Ranked first among the gaps a GitHub user misses
 (docs/dashboard-polish.md, "Next").
@@ -9,13 +10,14 @@ exactly one person who can write it, its owner). Ranked first among the gaps a G
 
 - A repo's settings have a **Collaborators** section (its admins): a person picker (anyone with a
   roll account), a level (read, write, admin), and the people with their levels, each removable.
-- Adding someone sends them an **invitation**: an inbox row (`invited`) and, by their email
-  setting, a mail. They accept or decline on the repo's page (a strip) or from the inbox. Access
-  starts when they accept (GitHub's way: nobody is put into a repo, or its notifications, without
-  saying yes). An invitation expires after 7 days.
+- Adding someone sends them an **invitation**, listed at `GET /v1/code/me/invitations` (the
+  dashboard's strip; an inbox row and mail come with the dashboard). They accept or decline it
+  themselves. Access starts when they accept (GitHub's way: nobody is put into a repo, or its
+  notifications, without saying yes). An invitation expires after 7 days.
 - An accepted collaborator sees the repo as its owner's members do at that level: it lists among
   their repos, its private pages answer them, git clone and push work with their own token, and
-  their own bots can be given it (within the bot's other limits).
+  their own token's grants don't change (an owner token carries no collaboration, as it carries
+  no org reach: a signed-in session does).
 - Removing them (or their leaving) ends it at once: their next request is a 404 for a private
   repo, as for anyone.
 
