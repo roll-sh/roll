@@ -6347,26 +6347,16 @@ impl Planner<'_, '_> {
         if nondet.iter().any(Option::is_some) || types.is_empty() || !types.iter().all(setop_arm_plain) {
             return false;
         }
-        // A UNION's arms are ordered together or not at all: its executor merges arms that
-        // all come in order (`setop_sorted::union_merged`) and hashes any other list whatever
-        // order some of its arms come in, where an index scan would cost its scan and buy
-        // nothing. (PostgreSQL orders each arm it can and sorts the rest under the Merge
-        // Append; that plan is left for when a mixed list is merged at no loss.)
-        if *kind == SetOpKind::Union {
-            let (mut l, mut r) = (left.clone(), right.clone());
-            if !(self.order_setop_arm(&mut l, &types, true) && self.order_setop_arm(&mut r, &types, true)) {
-                return false;
-            }
-            (*left, *right) = (l, r);
-            return true;
-        }
-        let l = self.order_setop_arm(left, &types, false);
-        let r = self.order_setop_arm(right, &types, false);
+        let union = *kind == SetOpKind::Union;
+        let l = self.order_setop_arm(left, &types, union);
+        let r = self.order_setop_arm(right, &types, union);
         l || r
     }
 
-    /// `order_setop_arms` for one arm of a set operation of columns `types`. Whether it is in
-    /// the order now (a UNION's arm that is a list of arms: whether they all are).
+    /// `order_setop_arms` for one arm of a set operation of columns `types`: whether it (a
+    /// UNION's arm that is a list of arms: any of them) is in the order now. Each arm on its
+    /// own (get_cheapest_path_for_pathkeys an arm): a UNION's executor merges the arms that
+    /// come in order with the others' sorted rows (`setop_sorted::union_merged`).
     fn order_setop_arm(&self, arm: &mut Arc<Plan>, types: &[DataType], union: bool) -> bool {
         use crate::sql::plan::SetOpKind;
         // (A UNION's arm that is a UNION, or a UNION ALL: one list of arms, as
@@ -6376,11 +6366,17 @@ impl Planner<'_, '_> {
                 Plan::SetOp { kind: SetOpKind::Union, all: false, .. } => return self.order_setop_arms(take(arm)),
                 Plan::SetOp { kind: SetOpKind::Union, all: true, nondet, .. } if nondet.iter().all(Option::is_none) => {
                     let Plan::SetOp { left, right, .. } = take(arm) else { return false };
-                    return self.order_setop_arm(left, types, union) && self.order_setop_arm(right, types, union);
+                    let l = self.order_setop_arm(left, types, union);
+                    let r = self.order_setop_arm(right, types, union);
+                    return l || r;
                 }
                 Plan::Append { inh: None, .. } => {
                     let Plan::Append { inputs, .. } = take(arm) else { return false };
-                    return inputs.iter_mut().all(|a| self.order_setop_arm(a, types, union));
+                    let mut changed = false;
+                    for a in inputs.iter_mut() {
+                        changed |= self.order_setop_arm(a, types, union);
+                    }
+                    return changed;
                 }
                 _ => {}
             }

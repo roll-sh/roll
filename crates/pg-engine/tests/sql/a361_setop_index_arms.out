@@ -242,6 +242,77 @@ v:int4
 NULL
 -- SELECT 4
 
+> EXPLAIN (COSTS OFF) SELECT id FROM a361z_a UNION SELECT v + 0 FROM a361z_b
+QUERY PLAN:text
+Unique
+  ->  Merge Append
+        Sort Key: a361z_a.id
+        ->  Index Only Scan using a361z_a_pkey on a361z_a
+        ->  Sort
+              Sort Key: ((a361z_b.v + 0))
+              ->  Seq Scan on a361z_b
+-- EXPLAIN
+
+> EXPLAIN (COSTS OFF) SELECT w FROM a361z_a UNION SELECT v FROM a361z_b
+QUERY PLAN:text
+Unique
+  ->  Merge Append
+        Sort Key: a361z_a.w
+        ->  Sort
+              Sort Key: a361z_a.w
+              ->  Seq Scan on a361z_a
+        ->  Index Only Scan Backward using a361z_bv on a361z_b
+-- EXPLAIN
+
+> EXPLAIN (COSTS OFF) SELECT v FROM a361z_a UNION ALL SELECT id FROM a361z_b UNION SELECT w FROM a361z_b
+QUERY PLAN:text
+Unique
+  ->  Merge Append
+        Sort Key: a361z_a.v
+        ->  Index Only Scan using a361z_av on a361z_a
+        ->  Index Only Scan using a361z_b_pkey on a361z_b
+        ->  Sort
+              Sort Key: a361z_b_1.w
+              ->  Seq Scan on a361z_b a361z_b_1
+-- EXPLAIN
+
+> EXPLAIN (COSTS OFF) SELECT t FROM a361z_a UNION SELECT t FROM a361z_b
+QUERY PLAN:text
+Unique
+  ->  Merge Append
+        Sort Key: a361z_a.t
+        ->  Index Only Scan using a361z_at on a361z_a
+        ->  Index Only Scan using a361z_bt on a361z_b
+-- EXPLAIN
+
+> SELECT count(*), count(id), sum(id) FROM (SELECT id FROM a361z_a UNION SELECT v + 0 FROM a361z_b) s
+count:int8 | count:int8 | sum:int8
+3002 | 3001 | 4501500
+-- SELECT 1
+
+> SELECT count(*), count(w), sum(w) FROM (SELECT w FROM a361z_a UNION SELECT v FROM a361z_b) s
+count:int8 | count:int8 | sum:int8
+300 | 299 | 44600
+-- SELECT 1
+
+> SELECT count(*), count(v), sum(v) FROM (SELECT v FROM a361z_a UNION ALL SELECT id FROM a361z_b UNION SELECT w FROM a361z_b) s
+count:int8 | count:int8 | sum:int8
+4002 | 4001 | 8002000
+-- SELECT 1
+
+> SELECT * FROM (SELECT w FROM a361z_a UNION SELECT v FROM a361z_b ORDER BY 1) s LIMIT 6 OFFSET 296
+w:int4
+297
+298
+299
+NULL
+-- SELECT 4
+
+> SELECT md5(string_agg(t, ',')), count(*) FROM (SELECT t FROM a361z_a UNION SELECT t FROM a361z_b) s
+md5:text | count:int8
+c4b56348016483b8cc00ea3029e79890 | 200
+-- SELECT 1
+
 > RESET enable_hashagg
 -- RESET
 

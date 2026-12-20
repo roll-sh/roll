@@ -4,9 +4,9 @@
 -- Only Scans, a UNION's Merge Append of them. roll sorted a Seq Scan for every arm. An INTERSECT's and an
 -- EXCEPT's arms take the index order now where the form over it costs less, for columns whose equal values
 -- are the same value (ints, dates, text under a deterministic collation); numeric and bpchar arms stay sorted
--- (which of 1.0 and 1.00 is kept must not follow an index's order among equal keys). A UNION's arms too, when
--- every one of them has such an index (an arm of a UNION under it, or of a UNION ALL, is one of its arms):
--- the executor merges them as it reads them.
+-- (which of 1.0 and 1.00 is kept must not follow an index's order among equal keys). A UNION's arms too, each
+-- on its own (an arm of a UNION under it, or of a UNION ALL, is one of its arms): the executor merges the
+-- ordered arms as it reads them, with the other arms' distinct rows sorted.
 CREATE TABLE a361z_a (id int PRIMARY KEY, v int, t text, d date, n numeric, c char(4), w int) WITH (autovacuum_enabled = off);
 CREATE TABLE a361z_b (id int PRIMARY KEY, v int, t text, d date, n numeric, c char(4), w int) WITH (autovacuum_enabled = off);
 INSERT INTO a361z_a SELECT g, CASE WHEN g % 50 = 0 THEN NULL ELSE g % 300 END, 't' || g % 200, DATE '2026-01-01' + g % 90, (g % 40) + 0.0, 'c' || g % 30, CASE WHEN g % 50 = 0 THEN NULL ELSE g % 300 END FROM generate_series(1, 3000) g;
@@ -59,6 +59,17 @@ EXPLAIN (COSTS OFF) SELECT v FROM a361z_a UNION ALL SELECT id FROM a361z_b UNION
 SELECT count(*), count(id), sum(id) FROM (SELECT id FROM a361z_a UNION SELECT id FROM a361z_b UNION SELECT v FROM a361z_a) s;
 SELECT count(*), count(v), sum(v) FROM (SELECT v FROM a361z_a UNION ALL SELECT id FROM a361z_b UNION SELECT id FROM a361z_a) s;
 SELECT * FROM (SELECT v FROM a361z_a UNION SELECT v FROM a361z_b ORDER BY 1) s LIMIT 6 OFFSET 296;
+-- An arm with no index in the order (an expression; an index whose NULLs come first) is sorted and merged
+-- with those that have one; text arms merge under their collation.
+EXPLAIN (COSTS OFF) SELECT id FROM a361z_a UNION SELECT v + 0 FROM a361z_b;
+EXPLAIN (COSTS OFF) SELECT w FROM a361z_a UNION SELECT v FROM a361z_b;
+EXPLAIN (COSTS OFF) SELECT v FROM a361z_a UNION ALL SELECT id FROM a361z_b UNION SELECT w FROM a361z_b;
+EXPLAIN (COSTS OFF) SELECT t FROM a361z_a UNION SELECT t FROM a361z_b;
+SELECT count(*), count(id), sum(id) FROM (SELECT id FROM a361z_a UNION SELECT v + 0 FROM a361z_b) s;
+SELECT count(*), count(w), sum(w) FROM (SELECT w FROM a361z_a UNION SELECT v FROM a361z_b) s;
+SELECT count(*), count(v), sum(v) FROM (SELECT v FROM a361z_a UNION ALL SELECT id FROM a361z_b UNION SELECT w FROM a361z_b) s;
+SELECT * FROM (SELECT w FROM a361z_a UNION SELECT v FROM a361z_b ORDER BY 1) s LIMIT 6 OFFSET 296;
+SELECT md5(string_agg(t, ',')), count(*) FROM (SELECT t FROM a361z_a UNION SELECT t FROM a361z_b) s;
 RESET enable_hashagg;
 -- Hashing on: hashed, the arms as they were.
 EXPLAIN (COSTS OFF) SELECT v FROM a361z_a INTERSECT SELECT v FROM a361z_b;
