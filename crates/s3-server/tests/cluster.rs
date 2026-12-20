@@ -1,6 +1,6 @@
 //! roll storage on several nodes in one process (docs/storage/architecture.md, "Many nodes"):
 //! requests through any node reach the metadata's owner (and so does the flow guard's question
-//! whether a bucket is public), a standby takes over from a killed
+//! whether a bucket is public, and a call through roll's MCP server arrives marked), a standby takes over from a killed
 //! owner with every acknowledged write, a drain hands the metadata off without failing a
 //! request, a deposed owner can't commit, and events recorded before a crash reach their
 //! destination from the next owner. Each runs on roll-cluster's memory backend and on DynamoDB
@@ -97,6 +97,18 @@ async fn requests_through_any_node_reach_the_owner(kind: Kind) {
     c.put_bucket_policy().bucket("route").policy(policy.to_string()).send().await.unwrap();
     assert_eq!(asks.readers("route").await, Ok(Some(s3_server::Readers::Anyone)));
     c.delete_bucket_policy().bucket("route").send().await.unwrap();
+    // A tool call through roll's MCP server (an agent's too) reaches the owner still marked as
+    // one, as roll secrets and the flow guard read it there (#3016); a plain request arrives
+    // unmarked. Unsigned, so S3 refuses it there: only the mark is looked at.
+    let http = reqwest::Client::new();
+    for (kind, mark) in [(Some("mcp"), "mcp"), (Some("agent"), "agent"), (None, "none")] {
+        let mut req = http.get(format!("{}/route", f.nodes[via].endpoint));
+        if let Some(k) = kind {
+            req = req.header("x-test-mcp", k);
+        }
+        let r = req.send().await.unwrap();
+        assert_eq!(r.headers().get("x-test-hop").and_then(|v| v.to_str().ok()), Some(mark), "{kind:?}: {}", r.status());
+    }
     // The metadata never moved meanwhile; a standby's copy keeps up with the log.
     assert_eq!(f.tenures(), tenures);
     let seq = f.store().stats().unwrap().log.seq;

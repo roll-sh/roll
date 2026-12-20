@@ -5,7 +5,8 @@
 //!
 //! Covered: a visitor's request that reaches a node not owning the service is served by the
 //! owner (the forward lands on the owner's internal API, which hands it to the public router),
-//! and so is an API call through either node.
+//! and so is an API call through either node, a call through roll's MCP server still marked as
+//! one there.
 
 use apps_control::integrations::{NoResources, NoSecrets, NoTls, Resources, StaticDns, StreamRecord};
 use apps_control::runtime::fake::Fake;
@@ -101,7 +102,7 @@ impl Fleet {
         };
         let apps = Apps::new(cfg, Store::new(db.clone(), Sealer::new("0123456789abcdef0123456789abcdef").unwrap()).unwrap(), deps);
         apps.start();
-        let api = apps_control::api::router(apps.clone());
+        let api = apps_control::api::router(apps.clone()).layer(axum::middleware::from_fn(mcp_mark));
         let internal = apps_control::public::with_forwarded(api.clone(), apps.clone()).layer(axum::middleware::from_fn_with_state(cluster.clone(), roll_cluster::accept_forwarded));
         let server = tokio::spawn(async move {
             let _ = axum::serve(listener, internal.into_make_service_with_connect_info::<std::net::SocketAddr>()).await;
@@ -109,6 +110,26 @@ impl Fleet {
         .abort_handle();
         self.nodes.push(Node { addr, public: apps_control::public::router(apps.clone()), api, apps, fake, _home: home, server });
     }
+}
+
+/// What rolld's gate and roll's MCP server put on a tool call, in its place: a request with
+/// `x-test-mcp: mcp` (or `agent`, an agent's) reached at this node is a call through roll's MCP
+/// server. One that reached this node by a forward answers `x-test-hop` with the mark it carries
+/// here (`roll_auth::mcp::hop_mark`; `none`).
+async fn mcp_mark(mut req: axum::extract::Request, next: axum::middleware::Next) -> axum::response::Response {
+    let forwarded = req.extensions().get::<roll_cluster::Forwarded>().is_some();
+    if !forwarded && let Some(kind) = req.headers().get("x-test-mcp").and_then(|v| v.to_str().ok()).map(str::to_string) {
+        req.extensions_mut().insert(roll_auth::mcp::McpCall { tool: "apps_get_environment".into(), args: Arc::new(json!({})), ip: None, elicits: false, client: None, connection: None, quiet: false, unattended: false, egress: false, sent: None });
+        if kind == "agent" {
+            req.extensions_mut().insert(roll_auth::AgentCall);
+        }
+    }
+    let seen = roll_auth::mcp::hop_mark(req.extensions()).unwrap_or("none");
+    let mut resp = next.run(req).await;
+    if forwarded {
+        resp.headers_mut().insert("x-test-hop", axum::http::HeaderValue::from_static(seen));
+    }
+    resp
 }
 
 async fn call(r: &axum::Router, method: &str, path: &str, body: Option<Value>) -> (StatusCode, Value) {
@@ -198,6 +219,16 @@ async fn a_visitor_at_a_node_that_doesnt_own_the_service_gets_the_owners_answer(
     for n in &f.nodes {
         let (st, env) = call(&n.api, "GET", &format!("/v1/apps/services/{id}/environments/production"), None).await;
         assert_eq!((st, env["active"].is_object()), (StatusCode::OK, true), "{env}");
+    }
+    // A tool call through roll's MCP server (an agent's too) reaches the owner still marked as one,
+    // as roll secrets and the flow guard read it there (#3016); a plain request arrives unmarked.
+    for (kind, mark) in [(Some("mcp"), "mcp"), (Some("agent"), "agent"), (None, "none")] {
+        let mut req = Request::get(format!("/v1/apps/services/{id}/environments/production"));
+        if let Some(k) = kind {
+            req = req.header("x-test-mcp", k);
+        }
+        let resp = other.api.clone().oneshot(req.body(Body::empty()).unwrap()).await.unwrap();
+        assert_eq!((resp.status(), resp.headers().get("x-test-hop").and_then(|v| v.to_str().ok())), (StatusCode::OK, Some(mark)), "{kind:?}");
     }
     // A tunnel through the node that doesn't own it.
     let (mut ws, _) = tokio_tungstenite::connect_async(format!("ws://{}/v1/apps/services/{id}/environments/production/tunnel", other.addr)).await.unwrap();
