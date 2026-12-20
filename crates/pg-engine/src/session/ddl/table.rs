@@ -4740,7 +4740,7 @@ impl Ddl<'_, '_> {
         rows: Vec<Row>,
         xmins: &[u64],
         bulk: bool,
-    ) -> Result<(Vec<(Vec<u8>, Row)>, bool)> {
+    ) -> Result<(Vec<(Vec<u8>, Row)>, bool, Option<i32>)> {
         self.put_rows(t, rows, false, Some(xmins), bulk)
     }
 
@@ -4753,7 +4753,7 @@ impl Ddl<'_, '_> {
         logged: bool,
         xmins: Option<&[u64]>,
         bulk: bool,
-    ) -> Result<(Vec<(Vec<u8>, Row)>, bool)> {
+    ) -> Result<(Vec<(Vec<u8>, Row)>, bool, Option<i32>)> {
         let mut ids = Vec::with_capacity(rows.len());
         self.ctx.sess.db.nextval_by_one_n(t.oid, rows.len(), || rowid_sequence(t), &mut ids)?;
         let mut written = Vec::with_capacity(rows.len());
@@ -4768,13 +4768,18 @@ impl Ddl<'_, '_> {
         // A bulk insert into the new heap; a materialized view's rows are frozen. Each row
         // records the heap TID it got (its ctid).
         let frozen = self.cat.views.get(&t.oid).is_some_and(|v| v.materialized);
-        let mut tids = crate::exec::sizing::loaded(t, &written, frozen, self.ctx);
-        // (CLUSTER: its rewrite's places, `write_rows_clustered`.)
-        let mut laid = false;
-        if xmins.is_some() && let Some(at) = crate::exec::sizing::rewritten_given(t, &written, self.ctx)? {
-            tids = at;
-            laid = true;
-        }
+        let (tids, laid, live) = if xmins.is_some() && bulk
+            && let Some((tids, live)) = crate::exec::sizing::clustered_estimate(t, &written, self.ctx)?
+        {
+            (tids, true, Some(live))
+        } else {
+            let tids = crate::exec::sizing::loaded(t, &written, frozen, self.ctx);
+            if xmins.is_some() && let Some(at) = crate::exec::sizing::rewritten_given(t, &written, self.ctx)? {
+                (at, true, None)
+            } else {
+                (tids, false, None)
+            }
+        };
         let xid = self.ctx.txn.borrow_mut().cur_xid();
         with_bulk_sink(self.ctx, bulk, |sink| {
             let store = |i: usize, k: Vec<u8>, r: &Row, xmin: u64| {
@@ -4801,7 +4806,7 @@ impl Ddl<'_, '_> {
             }
             Ok(())
         })?;
-        Ok((written, laid))
+        Ok((written, laid, live))
     }
 
     // ── ALTER TABLE ──
