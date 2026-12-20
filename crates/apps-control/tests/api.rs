@@ -212,6 +212,8 @@ static SLOW_BRANCH: Mutex<Option<String>> = Mutex::new(None);
 static BRANCH_CALLS: Mutex<Vec<String>> = Mutex::new(Vec::new());
 /// The rules the fake's Postgres branches are masked under (`Resources::mask_digest`).
 const MASK_RULES: &str = "rules-v1";
+/// A project whose masking rules changed since its branches were made (the digest it answers now).
+static RULES_NOW: Mutex<Option<(String, String)>> = Mutex::new(None);
 /// What the fake made and revoked for `logs` links, in order.
 static MINTED: Mutex<Vec<String>> = Mutex::new(Vec::new());
 /// While set, a `logs` link waits (a while at most) for a second one to reach the provider too,
@@ -470,7 +472,10 @@ impl apps_control::integrations::Resources for FakeResources {
         Ok(Some(apps_control::integrations::Branch::Made(apps_control::integrations::Minted { vars: vec![("DATABASE_URL".into(), format!("postgres://branch:own@db.roll.test:5432/{ref}?branch={name}"))], kept: kept.to_string() })))
     }
 
-    fn mask_digest(&self, _project: &str, kind: apps_control::model::LinkKind, _ref: &str) -> Option<String> {
+    fn mask_digest(&self, project: &str, kind: apps_control::model::LinkKind, _ref: &str) -> Option<String> {
+        if let Some((_, now)) = RULES_NOW.lock().as_ref().filter(|(p, _)| p == project) {
+            return Some(now.clone());
+        }
         (kind == apps_control::model::LinkKind::Postgres).then(|| MASK_RULES.to_string())
     }
 
@@ -4286,6 +4291,14 @@ async fn a_new_environment_gets_its_own_data_unless_it_shares_production() {
     let (st, e) = call(&w.api, "PUT", &format!("{base}/shared"), Some(json!({"data": "branch"}))).await;
     assert!(st == StatusCode::OK && e["data"]["branches"][0]["ref"] == "orders" && e.get("shares_production_data").is_none(), "{st} {e}");
     assert_eq!(w.apps.env_protected(&id, "staging"), Some(false), "its masked branch made: a developer's");
+    // The project's masking rules change: staging's branch was masked under the old ones, so it's
+    // protected again (and says it isn't masked) until it's made again.
+    *RULES_NOW.lock() = Some((w.project.clone(), "rules-v2".into()));
+    let protected = w.apps.env_protected(&id, "staging");
+    let (_, e) = call(&w.api, "GET", &format!("{base}/staging"), None).await;
+    *RULES_NOW.lock() = None;
+    assert_eq!(protected, Some(true), "masked under rules since changed");
+    assert_eq!(e["data"]["branches"][0]["masked"], false, "{e}");
     // The project's masks can't be applied (review 36, finding 1): the environment is made with
     // no branch and nothing of that database (never production's), and it's protected for
     // members until its branch is made, masked, and given to it.

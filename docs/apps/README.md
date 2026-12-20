@@ -4089,17 +4089,18 @@ a preview's is roll previews' to branch: both are refused (400)
   A branch is recorded for the environment only once it's masked. **Members reach an
   environment's own data only once its every copy is known to be masked** (review 37, finding 1):
   a branch counts as masked only when its record says what roll previews masked in it and under
-  which rules (`"masked": {"fields": <n>, "rules": "<digest>"}`, `n` above 0), and those rules
-  are the ones its resource is masked under now (`Resources::mask_digest`, asked on every
-  check). Until then the environment is protected for members (`Store::env_protected`), as one
-  sharing production's is; then it's a developer's, as a preview is. A Redis, bucket, stream or
-  queue branch is never masked (nothing masks those kinds), and neither is a record from before
-  roll previews reported what it masked (`"masked": true`): those stay an admin's. Today
-  `masked_branch` doesn't report it yet, so rolld records nothing and every environment with a
-  copy stays protected; the environment's answer says per branch `masked: true|false`, and the
-  dashboard says "a copy of production's data, not masked" on such an environment. A branch is
-  masked once, when it's made: a rule changed later makes it count as unmasked until it's made
-  again (`--data none`, then `--data branch`), never masked under code that's running.
+  which rules (`"masked": {"fields": <n>, "rules": "<digest>"}`, from `masked_branch`'s
+  `MaskedBranch`: `n` above 0), and those rules are the ones its resource is masked under now
+  (`Resources::mask_digest`, roll previews' `Engine::mask_digest`, asked on every check; an
+  empty digest is never masked). Until then the environment is protected for members
+  (`Store::env_protected`), as one sharing production's is; then it's a developer's, as a
+  preview is. A Redis, bucket, stream or queue branch is never masked (nothing masks those
+  kinds), and neither is a record from before roll previews reported what it masked
+  (`"masked": true`): those stay an admin's. The environment's answer says per branch
+  `masked: true|false`, and the dashboard says "a copy of production's data, not masked" on such
+  an environment. A branch is masked once, when it's made: a rule changed later makes it count
+  as unmasked, the environment protected again, until it's made again (`--data none`, then
+  `--data branch`), never masked under code that's running.
 - **`data` is still an admin's field** at the gate (`admin_if_field`): choosing an environment's
   data (`"branch"` too) is the admin's; anyone else's new environment takes the default.
 - **A kind that can't be branched keeps sharing.** A service whose linked data is only kinds no
