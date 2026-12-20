@@ -41367,6 +41367,21 @@ unit tests and `parallel_scan`, switch off and on: pass.
 with them (an encoder round, or where the rewrite encodes) is the coordinator's decision. The
 default stays off.
 
+## Reusing outer rows in batched hash builds (agent 365, cand/a365-4, 2026-12-21)
+
+q02 builds 158,720 hash rows in runs of 80 per supplier. A projected nested loop can
+lend the remaining matches for one outer row to HashTable::build_projected. Hash the
+key columns in place and reuse the tuple layout up to the first changing column in
+target list order. In row order, encode the outer values once per run for later batches.
+Only current and skew rows need copies. Keep the same batch, spill and interrupt checks.
+BENCH "Reusing outer rows in batched hash builds" has the plain dist SF1 measurements.
+q02 saved 1,457 instructions per match (−16.59%, 1.0011× 18.6), wall −14.06%.
+All 22 −0.41% instructions, −1.28% wall. The earlier q16/q17 wall rises varied by
+order. Keep watching q17 (+2.45% in the short check). Hashes and row counts matched.
+The four target results and uncosted plans match 18.6. Costed plans equal the base.
+Next try reusing the joined row under q11's aggregates and cheaper block seeks for
+all three remaining gaps (q02 needs 8 instructions per match, q11 ~725, q20 58M total).
+
 ## Row decoding in index lookups (agent 365, cand/a365-3, 2026-12-20)
 
 The SF1 profiles put filtering and decoding in Lookup::add at 13% of q02 and 17% of q11,
