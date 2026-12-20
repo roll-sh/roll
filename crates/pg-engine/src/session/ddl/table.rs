@@ -4443,9 +4443,11 @@ impl Ddl<'_, '_> {
             crate::sql::binder::perms::lock_relations(&bq.perms, self.ctx)?;
             self.ctx.txn.borrow_mut().refresh_read_committed_snapshot();
         }
-        // (A plain CREATE TABLE AS writes its rows as its query returns them, once the table
-        // is made: `stream_new_rows`. A materialized view's, and one WITH NO DATA, as before.)
-        let stream = !into.skip_data && !matview;
+        // (A plain CREATE TABLE AS writes its rows as its query returns them: `stream_new_rows`.
+        // A materialized view's, one WITH NO DATA, and one whose inserts a change stream logs
+        // (a record's description reads the table from the catalog, which holds it only after
+        // the save below) as before.)
+        let stream = !into.skip_data && !matview && !crate::repl::log::logs_inserts(&t, self.ctx);
         let rows = if into.skip_data || stream {
             Vec::new()
         } else if matview {
@@ -4504,10 +4506,16 @@ impl Ddl<'_, '_> {
             t.name = name;
             self.cat.put_table(t.clone());
         }
+        // (Streamed before the save: the query reads the catalog as it was before the table, as
+        // the collected rows' query did. PostgreSQL's runs at the command id before the one
+        // intorel_startup's catalog rows take: a query over pg_class or pg_stat_user_tables
+        // doesn't see the new table.)
+        if stream {
+            n = self.stream_new_rows(&t, &bq)? as usize;
+        }
         self.save()?;
-        match stream {
-            true => n = self.stream_new_rows(&t, &bq)? as usize,
-            false => self.write_new_rows(&t, rows, true)?,
+        if !stream {
+            self.write_new_rows(&t, rows, true)?;
         }
         Ok(tag(n))
     }
@@ -4597,8 +4605,9 @@ impl Ddl<'_, '_> {
     /// virtual or generated), whose values are all in line and short (`TOAST_THRESHOLD`, each
     /// under 128 bytes: as `dml::StoredInsert` takes one), goes in as its stored values under a
     /// new header, not decoded and encoded again; any other row, decoded, as `write_rows_as`
-    /// writes it. No row goes in as stored where a change stream logs the table's inserts. How
-    /// many rows.
+    /// writes it. Run before the catalog holds the table (`create_table_as`), so nothing here
+    /// reads it there; not where a change stream logs the table's inserts (its records'
+    /// descriptions would). How many rows.
     fn stream_new_rows(&mut self, t: &Table, bq: &crate::sql::binder::BoundQuery) -> Result<u64> {
         use crate::exec::Stored;
         use std::collections::VecDeque;
@@ -4606,9 +4615,9 @@ impl Ddl<'_, '_> {
         let mut workers = 0i64;
         let _launched = crate::exec::parallel_part::start(&bq.plan, &bq.perms.locks, self.ctx, false, alone, &mut workers, &bq.gathers, &bq.found);
         let ctx = self.ctx;
-        let logged = crate::repl::log::logs_inserts(t, ctx);
+        debug_assert!(!crate::repl::log::logs_inserts(t, ctx), "a logged CREATE TABLE AS collects its rows");
         let types: Vec<crate::types::DataType> = t.columns.iter().map(|c| c.ty.clone()).collect();
-        let stored_ok = !logged && !ctx.txn.borrow().serializable_tracked() && same_stored_layout(&bq.plan, t);
+        let stored_ok = !ctx.txn.borrow().serializable_tracked() && same_stored_layout(&bq.plan, t);
         let none = vec![false; types.len()];
         enum Pend {
             Row(Row),
@@ -4626,7 +4635,6 @@ impl Ddl<'_, '_> {
                 match p {
                     Pend::Row(r) => {
                         crate::exec::toast::put_new_row(t, key, &r, xid, Some(tid), &mut ctx.txn.borrow_mut())?;
-                        crate::repl::log::insert(t, &r, ctx)?;
                     }
                     Pend::Data(data) => {
                         let mut row = Vec::with_capacity(data.len() + 31);
