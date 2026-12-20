@@ -3687,7 +3687,19 @@ rotation"), `unopened` how many no key here opens.
       masked by these rules and what's masked by default (with no rules too) under the project's
       salt, then settled (a subset), and deleted if any of
       that fails, before roll apps starts code on it or hands out its credentials. New rules mean
-      a fresh branch through it again, never a mask in place.
+      a fresh branch through it again, never a mask in place. It answers a `MaskedBranch`: the
+      branch, `masked` (the columns or fields masked, by rules and by default, never a `keep`
+      one; empty means nothing was masked, whatever the reason: a product that can't mask, a
+      structure-only branch with no rules, every column `keep`), `by_default` (those of
+      `masked` no rule named) and `digest`, the rules' digest it was masked by. Names only,
+      never a value or a credential. `Engine::mask_digest(project, kind, parent)` is that digest
+      now: the same one a preview's branch is made again by (its masking rules, whether it's
+      masked by default with none, which follows the project's data mode for the parent, a
+      subset's rules, and its relations), a settings read and a hash with no call to the
+      product, so roll apps can compare it on every read and know when a fresh branch is due
+      (`engine.rs::a_masked_branch_is_masked_as_a_previews_is`,
+      `engine.rs::a_masked_branch_of_redis_masks_nothing`,
+      `engine.rs::a_masked_branchs_digest_moves_with_the_rules`).
     - A mask that fails (a rule a column's type can't take) fails the preview and is retried;
       nothing serves the branch meanwhile. Large tables can take long: a mask request has the
       adapter's 600 s budget.

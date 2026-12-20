@@ -773,6 +773,8 @@ pub struct Ask<'a> {
     pub also: Option<&'a roll_auth::scope::Rule>,
     /// Why the flow guard asks, when it's the one asking ([`Approval::flow`]).
     pub flow: Option<&'a str>,
+    /// What the flow guard's yes lets through for its hour (`flow_passes`): the call it asked about.
+    pub flow_pass: Option<&'a str>,
     /// Why it's unusual, when that's what asks ([`Approval::unusual`]).
     pub unusual: Option<&'a str>,
     /// Why it asks ([`Approval::asked_because`]).
@@ -1387,7 +1389,9 @@ impl Store {
         // ...and the fresh factor each approver proved, by approver (`fresh_factors`).
         // ...and why it asked (`asked_because`, JSON).
         // ...and the request's query string (`query`), which it was asked for too.
-        for col in ["environment", "scope_path", "scope_index", "approved_by", "also", "scope_key", "flow", "fresh_factors", "asked_because", "query"] {
+        // ...and what a flow guard's yes lets through for the guard's hour (`flow_pass`: the call
+        // it was asked for, kept when it asked, so spending it never decides what passes).
+        for col in ["environment", "scope_path", "scope_index", "approved_by", "also", "scope_key", "flow", "fresh_factors", "asked_because", "query", "flow_pass"] {
             if !db.has_column("approvals", col)? {
                 db.add_column("approvals", col, "TEXT")?;
             }
@@ -2486,16 +2490,21 @@ impl Store {
         Ok(a)
     }
 
-    /// Use an approved approval for the request it was made for: true once. A flow guard's or an
-    /// unusual request's (`passes`: whose, what, until when) lets the same through for a while too,
-    /// in the same write.
+    /// Use an approved approval for the request it was made for: true once. A flow guard's lets the
+    /// call it was asked for through for the guard's hour (`flow_pass`, kept when it asked), and an
+    /// unusual request's (`passes`: whose, what, until when) the same for the rest of the day, in
+    /// the same write.
     pub fn consume(&self, id: &str, grant_id: &str, request_hash: &str, passes: &[(&str, &str, i64)]) -> Result<bool> {
         let n = self.db.write(|c| {
+            let now = code_sql::now_ms();
             let n = c.execute(
                 "UPDATE approvals SET state = 'used' WHERE id = ? AND grant_id = ? AND request_hash = ? AND state = 'approved' AND expires_at > ?",
-                params![id, grant_id, request_hash, code_sql::now_ms()],
+                params![id, grant_id, request_hash, now],
             )?;
-            for (whose, target, until) in passes.iter().filter(|_| n == 1) {
+            let flow: Option<String> = if n == 1 { c.query_row("SELECT flow_pass FROM approvals WHERE id = ?", [id], |r| r.get(0))? } else { None };
+            let flow = flow.map(|k| (grant_id, k, now + crate::flow::WINDOW_MS));
+            let passes = passes.iter().filter(|_| n == 1).map(|(w, t, u)| (*w, t.to_string(), *u)).chain(flow);
+            for (whose, target, until) in passes {
                 c.execute(
                     "INSERT INTO flow_passes (grant_id, target, until, approval) VALUES (?, ?, ?, ?) ON CONFLICT (grant_id, target) DO UPDATE SET until = excluded.until, approval = excluded.approval",
                     params![whose, target, until, id],
@@ -3555,6 +3564,9 @@ fn insert_approval(c: &code_sql::Conn<'_>, id: &str, a: &Ask<'_>, now: i64) -> R
             a.query
         ],
     )?;
+    if let Some(pass) = a.flow_pass {
+        c.execute("UPDATE approvals SET flow_pass = ? WHERE id = ?", params![pass, id])?;
+    }
     Ok(())
 }
 
