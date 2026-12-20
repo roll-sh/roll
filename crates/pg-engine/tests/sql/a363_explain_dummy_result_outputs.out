@@ -1,0 +1,164 @@
+> CREATE TABLE a363e_t (x int, n name, z int)
+-- CREATE TABLE
+
+> CREATE VIEW a363e_v AS SELECT (n)::text AS c, x + 1 AS y, x FROM a363e_t
+-- CREATE VIEW
+
+> EXPLAIN (VERBOSE, COSTS OFF) SELECT t.x, (u.n)::text, u.x + 1 FROM a363e_t t LEFT JOIN a363e_t u ON false
+QUERY PLAN:text
+Nested Loop Left Join
+  Output: t.x, (n)::text, (x + 1)
+  Join Filter: false
+  ->  Seq Scan on public.a363e_t t
+        Output: t.x, t.n, t.z
+  ->  Result
+        Output: n, x
+        One-Time Filter: false
+-- EXPLAIN
+
+> EXPLAIN (VERBOSE, COSTS OFF) SELECT t.x, u.z, u.n, u.x FROM a363e_t t LEFT JOIN a363e_t u ON false
+QUERY PLAN:text
+Nested Loop Left Join
+  Output: t.x, z, n, x
+  Join Filter: false
+  ->  Seq Scan on public.a363e_t t
+        Output: t.x, t.n, t.z
+  ->  Result
+        Output: z, n, x
+        One-Time Filter: false
+-- EXPLAIN
+
+> EXPLAIN (VERBOSE, COSTS OFF) SELECT t.x, u.c, u.y FROM a363e_t t LEFT JOIN a363e_v u ON false
+QUERY PLAN:text
+Nested Loop Left Join
+  Output: t.x, (n)::text, (x + 1)
+  Join Filter: false
+  ->  Seq Scan on public.a363e_t t
+        Output: t.x, t.n, t.z
+  ->  Result
+        Output: n, x
+        One-Time Filter: false
+-- EXPLAIN
+
+> EXPLAIN (VERBOSE, COSTS OFF) SELECT t.x, u.c, u.y FROM a363e_t t LEFT JOIN (SELECT (n)::text AS c, x + 1 AS y FROM a363e_t) u ON false
+QUERY PLAN:text
+Nested Loop Left Join
+  Output: t.x, (n)::text, (x + 1)
+  Join Filter: false
+  ->  Seq Scan on public.a363e_t t
+        Output: t.x, t.n, t.z
+  ->  Result
+        Output: n, x
+        One-Time Filter: false
+-- EXPLAIN
+
+> EXPLAIN (VERBOSE, COSTS OFF) SELECT t.x, u.c, u.y FROM a363e_t t LEFT JOIN a363e_v u ON t.x = u.x
+QUERY PLAN:text
+Hash Left Join
+  Output: t.x, (a363e_t.n)::text, (a363e_t.x + 1)
+  Hash Cond: (t.x = a363e_t.x)
+  ->  Seq Scan on public.a363e_t t
+        Output: t.x, t.n, t.z
+  ->  Hash
+        Output: a363e_t.n, a363e_t.x
+        ->  Seq Scan on public.a363e_t
+              Output: a363e_t.n, a363e_t.x
+-- EXPLAIN
+
+> EXPLAIN (VERBOSE, COSTS OFF) SELECT t.x, u.c, u.y FROM a363e_t t LEFT JOIN a363e_v u ON t.x = u.x AND false
+QUERY PLAN:text
+Nested Loop Left Join
+  Output: t.x, (n)::text, (x + 1)
+  Join Filter: false
+  ->  Seq Scan on public.a363e_t t
+        Output: t.x, t.n, t.z
+  ->  Result
+        Output: n, x
+        One-Time Filter: false
+-- EXPLAIN
+
+> EXPLAIN (VERBOSE, COSTS OFF) SELECT t.x, u.c, u.y FROM a363e_t t LEFT JOIN a363e_v u ON t.x = u.x WHERE false
+QUERY PLAN:text
+Result
+  Output: t.x, (a363e_t.n)::text, (a363e_t.x + 1)
+  One-Time Filter: false
+-- EXPLAIN
+
+> EXPLAIN (VERBOSE, COSTS OFF) SELECT t.x, u.c, u.k FROM a363e_t t LEFT JOIN (SELECT (n)::text AS c, 7 AS k FROM a363e_t) u ON false
+QUERY PLAN:text
+Nested Loop Left Join
+  Output: t.x, (n)::text, (7)
+  Join Filter: false
+  ->  Seq Scan on public.a363e_t t
+        Output: t.x, t.n, t.z
+  ->  Result
+        Output: n, 7
+        One-Time Filter: false
+-- EXPLAIN
+
+> EXPLAIN (VERBOSE, COSTS OFF) SELECT t.x, u.y, u.c FROM a363e_t t LEFT JOIN (SELECT coalesce(x, 0) AS y, (n)::text AS c FROM a363e_t) u ON false
+QUERY PLAN:text
+Nested Loop Left Join
+  Output: t.x, (COALESCE(x, 0)), (n)::text
+  Join Filter: false
+  ->  Seq Scan on public.a363e_t t
+        Output: t.x, t.n, t.z
+  ->  Result
+        Output: n, COALESCE(x, 0)
+        One-Time Filter: false
+-- EXPLAIN
+
+> EXPLAIN (VERBOSE, COSTS OFF) SELECT t.x, u.c, u.y FROM a363e_v u RIGHT JOIN a363e_t t ON false
+QUERY PLAN:text
+Nested Loop Left Join
+  Output: t.x, (n)::text, (x + 1)
+  Join Filter: false
+  ->  Seq Scan on public.a363e_t t
+        Output: t.x, t.n, t.z
+  ->  Result
+        Output: n, x
+        One-Time Filter: false
+-- EXPLAIN
+
+> EXPLAIN (VERBOSE, COSTS OFF) SELECT t.x, u.c, u.y FROM a363e_t t JOIN a363e_v u ON false
+QUERY PLAN:text
+Result
+  Output: t.x, (a363e_t.n)::text, (a363e_t.x + 1)
+  One-Time Filter: false
+-- EXPLAIN
+
+> INSERT INTO a363e_t VALUES (1, 'a', 10), (2, 'b', 20)
+-- INSERT 0 2
+
+> SELECT t.x, u.c, u.y FROM a363e_t t LEFT JOIN a363e_v u ON false ORDER BY 1
+x:int4 | c:text | y:int4
+1 | NULL | NULL
+2 | NULL | NULL
+-- SELECT 2
+
+> SELECT t.x, u.y, u.c FROM a363e_t t LEFT JOIN (SELECT coalesce(x, 0) AS y, (n)::text AS c FROM a363e_t) u ON false ORDER BY 1
+x:int4 | y:int4 | c:text
+1 | NULL | NULL
+2 | NULL | NULL
+-- SELECT 2
+
+> SELECT t.x, u.c, u.y FROM a363e_t t FULL JOIN a363e_v u ON false ORDER BY 1, 2
+x:int4 | c:text | y:int4
+1 | NULL | NULL
+2 | NULL | NULL
+NULL | a | 2
+NULL | b | 3
+-- SELECT 4
+
+> SELECT t.x, u.c, u.k FROM a363e_t t LEFT JOIN (SELECT (n)::text AS c, 7 AS k FROM a363e_t) u ON t.x = 1 AND false ORDER BY 1
+x:int4 | c:text | k:int4
+1 | NULL | NULL
+2 | NULL | NULL
+-- SELECT 2
+
+> DROP VIEW a363e_v
+-- DROP VIEW
+
+> DROP TABLE a363e_t
+-- DROP TABLE
+

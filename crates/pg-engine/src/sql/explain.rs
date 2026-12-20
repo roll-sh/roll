@@ -2960,6 +2960,22 @@ fn tlist_layout_at(top: &mut ExNode, locked: bool) {
             return;
         }
         let rank = |o: &String| top.iter().position(|t| mentions(t, o)).unwrap_or(usize::MAX);
+        // (A relation proven empty, a Result with a false One-Time Filter, is no scan and has
+        // no physical target list: its reltarget, the columns the level's target list reads
+        // of it first, in that order (build_base_rel_tlists), then its clauses' as they were.)
+        // (The PlaceHolderVars it evaluates come after them, add_placeholders_to_base_rels:
+        // values it computes, and another relation's column a LATERAL subquery returned,
+        // which shows qualified where the relation's own columns show bare.)
+        if n.node_type == "Result"
+            && n.children.is_empty()
+            && n.details.iter().any(|d| matches!(d, Detail::Text("One-Time Filter", f) if f == "false"))
+        {
+            let (mut vars, values): (Vec<String>, Vec<String>) =
+                std::mem::take(&mut n.output).into_iter().partition(|o| !o.contains(['(', ' ', '\'', ':', '.']) && o.parse::<f64>().is_err());
+            vars.sort_by_key(|o| rank(o));
+            n.output = vars.into_iter().chain(values).collect();
+            return;
+        }
         if n.is_scan() {
             // (Only a scan returning plain columns: one computing values returns them
             // as the level's target list has them.)

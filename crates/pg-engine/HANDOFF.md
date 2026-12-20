@@ -28191,6 +28191,33 @@ fields' base types and so passed over that column.
   Both need the returned row's fields' domains kept with the value through the interpreter (a record from a
   call or a query has none today), which is the design to propose.
 
+## EXPLAIN VERBOSE: a relation proven empty under an outer join returns its columns (agent 363)
+
+cand/a363-40 (agent 361's probe vd2.sql, 4 of 6 plans). `t LEFT JOIN u ON false`: the nullable side is a dummy
+rel, a Result with a false One-Time Filter. 18.6's returns the columns the query reads of it, in the order the
+query reads them (`Output: n, x`; it has no physical target list, so its reltarget, build_base_rel_tlists'
+order), and a view's or subquery's expressions over them are computed by the join above (`Output: t.x,
+(n)::text, (x + 1)`). roll's returned the columns in the table's order (`x, n`), and for a view or a subquery
+computed the expressions in the Result, the join referring to them (`((n)::text), ((x + 1))`).
+- The plan, not only its picture: `joinpath/lift.rs` pulls a subquery over a table up into the join tree and
+  evaluates its outputs where they are read, and left a subquery over a relation proven empty
+  (`Project` over `Plan::Empty` with `cols`) as it was. It is pulled up the same way now: outputs that need no
+  PlaceHolderVar move above the join; those that do (not strict, or reading none of the relation's columns,
+  under an outer join) stay computed over the empty relation, after its columns (`Output: n, 7`, `Output: n,
+  COALESCE(x, 0)`). No row comes of an empty relation either way; what changes is where the expression is
+  evaluated for the null-extended rows, which for a strict expression of the relation's columns is NULL in
+  both places.
+- `explain.rs` `tlist_layout`: a dummy Result's own columns (shown bare) in the order the level's target list
+  first reads them; what it evaluates (a value, a LATERAL subquery's reference to another relation, shown
+  qualified) stays after them, as before (the existing golden a16_nullable_false has that case, and failed on
+  the first form of this, which moved the reference).
+- Golden `a363_explain_dummy_result_outputs` (18.6): the probe's six plans over a three-column table, the
+  columns read in another order, the two PlaceHolderVar shapes, the join written the other way round, an inner
+  join, and four queries' rows.
+- Left: `FULL JOIN ... ON false` is no dummy rel in 18.6 (Merge Full Join over a Materialize of the scan, which
+  returns the table's columns while the join computes the view's expressions); roll's scan under the
+  Materialize computes them. A LATERAL subquery over an empty relation is not pulled up here.
+
 ## A composite type's dropped attribute keeps its row and the others their numbers (agent 363)
 
 cand/a363-38 (361's probe cf3.sql: 15 pg_attribute rows on 18.6, 12 on roll). PostgreSQL keeps a dropped

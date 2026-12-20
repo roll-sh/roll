@@ -1681,6 +1681,63 @@ fn lift(
             {
                 return r;
             }
+            // A FROM subquery over a relation proven empty (a dummy rel: its ON clause or its
+            // own quals constant false): pulled up as any simple subquery, the empty relation
+            // the leaf and its outputs evaluated where they are read, but those that need a
+            // PlaceHolderVar (not strict, or reading none of the relation's columns, where an
+            // outer join nulls it), which stay computed over it after its columns. Its Result
+            // then returns the relation's columns and the join above computes the
+            // expressions, as over a table that is scanned (EXPLAIN VERBOSE shows which).
+            if lateral.is_none()
+                && let Plan::Project { input, exprs } = p
+                && let Plan::Empty { cols: Some(_), ncols, .. } = &**input
+                && exprs.iter().all(|e| outer_refs(e).is_empty())
+            {
+                let up: Vec<bool> = exprs
+                    .iter()
+                    .map(|e| !matches!(e, Expr::Col(..)) && movable(e) && (nulled == 0 || (!e.columns().is_empty() && !nonstrict(e))))
+                    .collect();
+                if up.iter().any(|u| *u) {
+                    note_moved(exprs, &up, cx);
+                    cx.lifted = true;
+                    cx.nrel += 1;
+                    let w = *ncols;
+                    let kept: Vec<Expr> = exprs.iter().zip(&up).filter(|(e, u)| !**u && !matches!(e, Expr::Col(..))).map(|(e, _)| e.clone()).collect();
+                    let mut k = 0;
+                    let map: Vec<Expr> = exprs
+                        .iter()
+                        .zip(&up)
+                        .map(|(e, u)| {
+                            if matches!(e, Expr::Col(..)) || *u {
+                                e.clone()
+                            } else {
+                                k += 1;
+                                Expr::Col(w + k - 1, e.ty())
+                            }
+                        })
+                        .collect();
+                    let plan = if kept.is_empty() {
+                        (**input).clone()
+                    } else {
+                        // (The relation's columns, typed as the outputs read them.)
+                        let mut types = vec![DataType::Unknown; w];
+                        for e in exprs {
+                            e.walk(&mut |x| {
+                                if let Expr::Col(c, t) = x
+                                    && let Some(slot) = types.get_mut(*c)
+                                {
+                                    *slot = t.clone();
+                                }
+                            });
+                        }
+                        let mut out: Vec<Expr> = types.into_iter().enumerate().map(|(c, t)| Expr::Col(c, t)).collect();
+                        out.extend(kept);
+                        Plan::Project { input: input.clone(), exprs: out }
+                    };
+                    let pw = crate::sql::binder::plan_width(&plan);
+                    return (plan, map, vec![(nulled, rel); pw]);
+                }
+            }
             // A FROM subquery over a function call (a LATERAL one's select list reading the
             // left side, say): the function scan is the leaf, its outputs evaluated where
             // they're read, as for a table's; a LATERAL reference only its select list read
