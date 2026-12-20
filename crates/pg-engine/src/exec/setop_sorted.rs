@@ -131,55 +131,150 @@ pub(super) fn union(
 }
 
 /// A UNION whose arms all come in the form's order (an index's: `SetOpOrder::presorted`), where
-/// rows that are equal are the same row: the arms merged as they are read and the first row
-/// of each run kept. Nothing is hashed, sorted or held: an arm costs its scan and, a row, a
-/// test against the arm's row before it (`Arm::next`: equal rows are neighbours in an ordered
-/// arm, so only an arm's distinct rows reach the merge). (Hashed and sorted like any other,
-/// such a UNION paid for its index scans and got nothing for their order.)
-pub(super) fn union_merged(arms: &[Arc<Plan>], order: Order, norms: Vec<Option<KeyNorm>>, ctx: &ExecCtx) -> Result<Rows> {
-    let nodes = arms.iter().map(|a| super::nodes::open(a, ctx)).collect::<Result<Vec<_>>>()?;
+/// rows that are equal are the same row: the arms merged as they are read. Nothing is hashed,
+/// sorted or held: a row costs its scan and a test against the row last given out. (Hashed
+/// and sorted like any other, such a UNION paid for its index scans and got nothing for their
+/// order.)
+pub(super) fn union_merged(arms: &[Arc<Plan>], order: Order, ctx: &ExecCtx) -> Result<MergedUnion> {
+    let inputs = arms.iter().map(|a| super::nodes::open(a, ctx)).collect::<Result<Vec<_>>>()?;
     super::nodes::UNIONS_MERGED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-    let mut rows = Rows::new(Vec::new(), order, norms, true);
-    rows.merge = Merge::new(nodes.len());
-    rows.arms = nodes.into_iter().map(|node| Arm { node, held: None, read: 0, done: false }).collect();
-    Ok(rows)
+    Ok(MergedUnion {
+        order,
+        heads: inputs.iter().map(|_| None).collect(),
+        inputs,
+        heap: Vec::new(),
+        started: false,
+        pulled: 0,
+        #[cfg(debug_assertions)]
+        last: None,
+    })
 }
 
-/// An arm of a merged UNION (`union_merged`), its rows in the form's order.
-struct Arm {
-    node: super::BoxNode,
-    /// The first row of the run being read (`next`).
-    held: Option<Row>,
-    read: u32,
-    done: bool,
+/// A UNION's arms, each in the form's order, merged and made unique in one step
+/// (`union_merged`): a heap of the arms by their next rows; the least is given out, and
+/// every input steps past the rows that are that row again, its own and the others' (equal
+/// rows are the same row here, so the row is tested as its values are and any of them may be
+/// the one kept). A row costs its input's `next`, one test and its share of the heap's
+/// comparisons, made here on the values themselves: through `Rows` (a heap behind two
+/// closures, then a Unique's pass that compared every row again) a merged row cost 570
+/// instructions, a third of a UNION of two index scans.
+pub(super) struct MergedUnion {
+    order: Order,
+    inputs: Vec<super::BoxNode>,
+    /// Each input's next row (None: at its end, or not started).
+    heads: Vec<Option<Row>>,
+    /// The inputs that have a next row, a heap by those rows.
+    heap: Vec<usize>,
+    started: bool,
+    pulled: u32,
+    /// (Debug builds: the last row given out, `next`'s check.)
+    #[cfg(debug_assertions)]
+    last: Option<Row>,
 }
 
-impl Arm {
-    /// The arm's next row that isn't the one before it again: the first of each run, held
-    /// until a row that isn't equal to it comes (`plain`: equal as the values are; else every
-    /// row, the Unique above telling them apart by their keys).
+/// Whether two rows are the same in every value (a merged UNION's: equal rows are).
+#[inline]
+fn same_row(a: &[Value], b: &[Value]) -> bool {
+    a.iter().zip(b).all(|(x, y)| match (x, y) {
+        (Value::Int4(p), Value::Int4(q)) | (Value::Date(p), Value::Date(q)) => p == q,
+        (Value::Int8(p), Value::Int8(q)) => p == q,
+        _ => x == y,
+    })
+}
+
+impl MergedUnion {
+    /// Input `i` stepped to its next row that isn't `out` again.
     #[inline]
-    fn next(&mut self, plain: bool, ctx: &ExecCtx) -> Result<Option<Row>> {
-        if !plain {
-            return if self.done { Ok(None) } else { self.node.next(ctx) };
-        }
-        while !self.done {
-            let Some(r) = self.node.next(ctx)? else {
-                self.done = true;
-                break;
-            };
-            // (A long run gives the merge no row: a cancel is seen here.)
-            self.read = self.read.wrapping_add(1);
-            if self.read & 4095 == 0 {
+    fn step(&mut self, i: usize, out: &[Value], ctx: &ExecCtx) -> Result<()> {
+        loop {
+            let r = self.inputs[i].next(ctx)?;
+            // (A long run gives no row out: a cancel is seen here.)
+            self.pulled = self.pulled.wrapping_add(1);
+            if self.pulled & 4095 == 0 {
                 ctx.check()?;
             }
-            match &self.held {
-                Some(h) if *h == r => {}
-                Some(_) => return Ok(self.held.replace(r)),
-                None => self.held = Some(r),
+            match r {
+                Some(r) if same_row(&r, out) => {}
+                r => {
+                    self.heads[i] = r;
+                    return Ok(());
+                }
             }
         }
-        Ok(self.held.take())
+    }
+
+    /// The input at the heap's root down to its place (its row changed), or out of the heap
+    /// (it has none left).
+    #[inline]
+    fn settle(&mut self, ctx: &ExecCtx) -> Result<()> {
+        if self.heads[self.heap[0]].is_none() {
+            self.heap.swap_remove(0);
+        }
+        self.sift(0, ctx)
+    }
+
+    /// The input at `i` of the heap down to its place: under the child whose row is first,
+    /// while that row is before its own.
+    #[inline]
+    fn sift(&mut self, mut i: usize, ctx: &ExecCtx) -> Result<()> {
+        let (heap, heads, order) = (&mut self.heap, &self.heads, &self.order);
+        let before = |a: usize, b: usize| -> Result<bool> {
+            match (&heads[a], &heads[b]) {
+                (Some(x), Some(y)) => Ok(order.cmp(x, y, ctx)? == Ordering::Less),
+                _ => Ok(false),
+            }
+        };
+        loop {
+            let left = 2 * i + 1;
+            if left >= heap.len() {
+                return Ok(());
+            }
+            let right = left + 1;
+            let child = if right < heap.len() && before(heap[right], heap[left])? { right } else { left };
+            if !before(heap[child], heap[i])? {
+                return Ok(());
+            }
+            heap.swap(i, child);
+            i = child;
+        }
+    }
+
+    pub(super) fn next(&mut self, ctx: &ExecCtx) -> Result<Option<Row>> {
+        if !self.started {
+            self.started = true;
+            for i in 0..self.inputs.len() {
+                self.heads[i] = self.inputs[i].next(ctx)?;
+            }
+            // (The inputs with a row, made a heap from the last parent up.)
+            self.heap = (0..self.inputs.len()).filter(|&i| self.heads[i].is_some()).collect();
+            for i in (0..self.heap.len() / 2).rev() {
+                self.sift(i, ctx)?;
+            }
+        }
+        let Some(&least) = self.heap.first() else { return Ok(None) };
+        let Some(out) = self.heads[least].take() else { return Ok(None) };
+        self.step(least, &out, ctx)?;
+        self.settle(ctx)?;
+        // (The other inputs that have this row are at the root now, one after another.)
+        while let Some(&i) = self.heap.first()
+            && self.heads[i].as_ref().is_some_and(|h| same_row(h, &out))
+        {
+            self.step(i, &out, ctx)?;
+            self.settle(ctx)?;
+        }
+        // (An input the plan reads in order is in order: the rows given out only go up.)
+        #[cfg(debug_assertions)]
+        {
+            debug_assert!(
+                match &self.last {
+                    Some(l) => self.order.cmp(l, &out, ctx)? == Ordering::Less,
+                    None => true,
+                },
+                "a UNION's arm read as ordered isn't"
+            );
+            self.last = Some(out.clone());
+        }
+        Ok(Some(out))
     }
 }
 
@@ -225,57 +320,18 @@ pub(super) struct Rows {
     /// isn't equal to it comes, where a key was made of every row to compare with the last.
     plain: bool,
     held: Option<Row>,
-    /// A UNION's arms that come in the order already (`union_merged`): read as the merge
-    /// asks for their rows, in place of `streams`.
-    arms: Vec<Arm>,
-    /// (Debug builds: the merge's last row, `merged`'s check.)
-    #[cfg(debug_assertions)]
-    last: Option<Row>,
 }
 
 impl Rows {
     fn new(streams: Vec<super::extsort::Sorted>, order: Order, norms: Vec<Option<KeyNorm>>, unique: bool) -> Rows {
         let (single, plain) = (streams.len() == 1, norms.iter().all(Option::is_none));
-        Rows {
-            merge: Merge::new(streams.len()),
-            streams,
-            order,
-            norms,
-            prev: None,
-            unique,
-            single,
-            plain,
-            held: None,
-            arms: Vec::new(),
-            #[cfg(debug_assertions)]
-            last: None,
-        }
+        Rows { merge: Merge::new(streams.len()), streams, order, norms, prev: None, unique, single, plain, held: None }
     }
 
     /// The next row of the Sorts' merge.
     #[inline]
     fn merged(&mut self, ctx: &ExecCtx) -> Result<Option<Row>> {
-        #[cfg(debug_assertions)]
-        let Rows { streams, merge, order, single, arms, plain, last, .. } = self;
-        #[cfg(not(debug_assertions))]
-        let Rows { streams, merge, order, single, arms, plain, .. } = self;
-        if !arms.is_empty() {
-            let plain = *plain;
-            let r = merge.next(&mut |arm| arms[arm].next(plain, ctx), &mut |a, b| order.cmp(a, b, ctx))?;
-            // (An arm the plan reads in order is in order: the merge's rows never go back.)
-            #[cfg(debug_assertions)]
-            if let Some(r) = &r {
-                debug_assert!(
-                    match &*last {
-                        Some(l) => order.cmp(l, r, ctx)? != Ordering::Greater,
-                        None => true,
-                    },
-                    "a UNION's arm read as ordered isn't"
-                );
-                *last = Some(r.clone());
-            }
-            return Ok(r);
-        }
+        let Rows { streams, merge, order, single, .. } = self;
         if *single {
             return streams[0].next(ctx);
         }
