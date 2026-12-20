@@ -9788,6 +9788,42 @@ read's path but its projection's open.
 
 `tools/crash-binary.py` on n11 (seed 1, 7 rounds): ok.
 
+## A sorted UNION's hash phase: within hash_mem, its rows' numbers spilled, and not left for a distinct prefix (2026-12-20, agent 362)
+
+`cand/a362-55` (HANDOFF, the section of the same name). Dist builds on origin `93c8803d29`: n102 = `cand/a362-54` as it landed (the base), n108 the candidate on it; M user instructions a statement (`SELECT … UNION SELECT … ORDER BY 1` of numerics, OFFSET past the end), workers off, a fresh server an arm, B N N B; no measurement overlapped a train.
+
+| the UNION | work_mem | n102 | n108 | |
+|---|---|---|---|---|
+| 60 values, 2,000,000 rows | 4MB | 6,413.9, 6,360.7 | 6,421.5, 6,392.2 | +0.31% |
+| 60 values, 2,000,000 rows | 64MB | 6,391.7, 6,359.3 | 6,403.7, 6,390.9 | +0.34% |
+| 60 values, 2,000,000 rows | 256MB | 6,396.1, 6,359.3 | 6,403.7, 6,390.9 | +0.31% |
+| 3,000 values, 2,000,000 rows | 4MB | 16,737.3, 16,736.8 | 7,464.5, 7,494.8 | -55.31% |
+| 3,000 values, 2,000,000 rows | 64MB | 19,676.5, 19,676.7 | 7,418.2, 7,422.8 | -62.29% |
+| 3,000 values, 2,000,000 rows | 256MB | 19,676.5, 19,676.8 | 7,418.2, 7,422.8 | -62.29% |
+| ints, 60 values, 2,000,000 rows (hashed and sorted: not this phase) | 4MB | 2,717.9, 2,721.1 | 2,718.2, 2,717.9 | -0.05% |
+| ints, 60 values, 2,000,000 rows (hashed and sorted: not this phase) | 64MB | 2,754.3, 2,757.4 | 2,754.3, 2,754.2 | -0.06% |
+| ints, 60 values, 2,000,000 rows (hashed and sorted: not this phase) | 256MB | 2,793.1, 2,796.2 | 2,793.4, 2,793.0 | -0.05% |
+| 60 values at three scales, 2,000,000 rows (leaves at a row that differs) | 4MB | 12,279.2, 12,278.5 | 12,271.5, 12,270.6 | -0.06% |
+| 60 values at three scales, 2,000,000 rows (leaves at a row that differs) | 256MB | 9,551.1, 9,551.4 | 9,543.4, 9,543.4 | -0.08% |
+| 1,000,000 values, 1,200,000 rows (leaves as mostly distinct) | 4MB | 7,977.1, 7,977.6 | 7,974.6, 7,974.5 | -0.04% |
+| 1,000,000 values, 1,200,000 rows (leaves as mostly distinct) | 256MB | 6,230.5, 6,230.5 | 6,227.6, 6,227.6 | -0.05% |
+| 60 values, 10,000,000 rows | 4MB | 37,986.7, 38,255.6 | 38,016.5, 38,016.6 | -0.27% |
+| 60 values, 10,000,000 rows | 64MB | 29,483.6, 29,520.6 | 29,559.7, 29,657.3 | +0.36% |
+
+Peak memory (anon + shmem of the server's cgroup, MB, no EXPLAIN ANALYZE run in the arm): 60 values in 10,000,000 rows at 4MB, n102 196.6, 184.0; n108 156.7, 154.0; at 64MB n102 308.9, 289.7; n108 292.5, 289.3. 60 values in 2,000,000 rows at 4MB: n102 151.0, 151.9; n108 145.7, 146.3.
+TPC-H's 22 (SF1, two runs a query an arm, B N N B): +0.005% in all, every query's hash equal, no query past 0.2%.
+
+**A known small cost: 60 values in 2,000,000 rows, +0.3%** (about ten instructions a row of the phase: the number stored a byte wide after a compare and a width test, where a `u32` was pushed). The base's own runs of this cell sit on two levels 0.6% apart (6,360 and 6,395 to 6,414 M), so the difference is inside its spread; a third hold of it at 4MB read +0.25%. The 10,000,000-row cell at 64MB shows the same ten instructions a row (+0.36%); at 4MB, where its numbers are written out, it reads -0.27%. Accepted by the coordinator against the 3,000-value cell's -55% to -62% and the 10,000,000-row cell's +150% avoided.
+
+Earlier shapes of this candidate, against the same n102 (why it is as it is):
+
+| the UNION | bound, leaving at the limit (n106) | + numbers spilled (n107) | + the common row (n108) |
+|---|---|---|---|
+| 60 values, 10,000,000 rows, 4MB | +150% (95,081 M: every row sorted from the 8,000,000th) | +0.05% | -0.27% |
+| 60 values, 2,000,000 rows, 256MB | +0.87% | +0.83% | +0.31% |
+| 1,000,000 values, 256MB | +1.76% (mostly distinct asked first at row 65,536) | -0.01% (seven in eight from row 4,096) | -0.05% |
+| 3,000 values, 2,000,000 rows, 256MB | -62.0% | -62.2% | -62.29% |
+
 ## A sorted UNION's rows off its Sorts without the wrappers (2026-12-19, agent 362)
 
 `cand/a362-54` (HANDOFF, the section of the same name). Dist builds on origin `93c8803d29`: n99 the base, n102 the candidate; M user instructions a statement (`SELECT … UNION SELECT … ORDER BY` every column, OFFSET past the end), workers off, a fresh server an arm, B N N B; no measurement overlapped a train.
