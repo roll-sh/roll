@@ -801,12 +801,11 @@ impl Btree {
         b.tree.tuples = entries.len();
         let leaf_full = BLCKSZ * (100 - opts.fillfactor) / 100;
         if opts.dedup && !opts.unique {
-            const MAX_POSTING: usize = (BLCKSZ * 10 / 100) / 8 * 8 - ITEM_ID;
             let mut pending: Option<(Key, Vec<Tid>)> = None;
             for (k, t) in entries {
                 if let Some((base, tids)) = &mut pending
                     && base.keep_natts(&k, nkey) > nkey
-                    && maxalign(base.size() + (tids.len() + 1) * 6) <= MAX_POSTING
+                    && posting_fits(base.size(), tids.len() + 1)
                 {
                     tids.push(t);
                     continue;
@@ -2519,6 +2518,88 @@ struct Level {
 struct Builder {
     tree: Btree,
     levels: Vec<Level>,
+}
+
+fn posting_fits(size: usize, n: usize) -> bool {
+    const MAX_POSTING: usize = (BLCKSZ * 10 / 100) / 8 * 8 - ITEM_ID;
+    maxalign(size + n * 6) <= MAX_POSTING
+}
+
+/// A build already in key order, without INCLUDE columns. Equal keys can
+/// still arrive out of heap order. Hold just that group's TIDs, sorting
+/// them before applying the same posting limits as `Btree::build`.
+pub(crate) struct OrderedBuild {
+    builder: Builder,
+    leaf_full: usize,
+    key: Option<Key>,
+    tids: Vec<Tid>,
+}
+
+impl OrderedBuild {
+    pub(crate) fn new(opts: BtreeOpts) -> Self {
+        Self {
+            leaf_full: BLCKSZ * (100 - opts.fillfactor) / 100,
+            builder: Builder { tree: Btree::new(opts), levels: Vec::new() },
+            key: None,
+            tids: Vec::new(),
+        }
+    }
+
+    /// The entry's key attributes, as concatenated in storage. Build a
+    /// model key only for the first entry of each group.
+    pub(crate) fn push(&mut self, values: &[u8], tid: Tid, make: impl FnOnce() -> Key) {
+        let n = self.builder.tree.opts.nkey;
+        if self.key.as_ref().is_none_or(|k| k.key_bytes(n) != values) {
+            debug_assert!(self.key.as_ref().is_none_or(|k| k.key_bytes(n) < values));
+            self.flush();
+            let key = make();
+            debug_assert_eq!(key.key_bytes(n), values);
+            self.key = Some(key);
+        }
+        self.tids.push(tid);
+    }
+
+    fn flush(&mut self) {
+        let Some(key) = self.key.take() else { return };
+        let b = &mut self.builder;
+        b.tree.tuples += self.tids.len();
+        if self.tids.len() == 1 {
+            b.add_leaf(Item::plain(key, self.tids[0]), 0, self.leaf_full);
+            self.tids.clear();
+            return;
+        }
+        self.tids.sort_unstable();
+        let dedup = b.tree.opts.dedup && !b.tree.opts.unique;
+        let mut add = |k, tids: &[Tid]| {
+            let item = match tids {
+                [t] => Item::plain(k, *t),
+                _ => Item::posting(k, tids.to_vec()),
+            };
+            let extra = item.posting_bytes();
+            b.add_leaf(item, extra, self.leaf_full);
+        };
+        let mut rest = self.tids.as_slice();
+        loop {
+            let mut n = 1;
+            if dedup {
+                while n < rest.len() && posting_fits(key.size(), n + 1) {
+                    n += 1;
+                }
+            }
+            if n == rest.len() {
+                add(key, rest);
+                break;
+            }
+            add(key.clone(), &rest[..n]);
+            rest = &rest[n..];
+        }
+        self.tids.clear();
+    }
+
+    pub(crate) fn finish(mut self) -> Btree {
+        self.flush();
+        self.builder.finish()
+    }
 }
 
 /// Space a page being built has left (PageGetFreeSpace, with the high key's line

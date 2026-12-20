@@ -2230,6 +2230,60 @@ impl Block {
         }
     }
 
+    /// First entry at or after a probe's prefix. In a block of index entries
+    /// that derive their row keys, try the short walk before the general one.
+    pub(super) fn seek_prefix(&self, key: &[u8], pos: &mut BlockPos) {
+        if key.len() != 17 || !self.derived || self.is_empty() {
+            return self.seek(key, pos);
+        }
+        let r = self.restart_for(key);
+        if !self.try_index_prefix(r, key, pos) {
+            self.seek_from(r, key, pos);
+        }
+    }
+
+    /// The common index entry has a 17-byte prefix (index and integer)
+    /// and a 9-byte row id, also its value's tail. When only the last byte
+    /// of the prefix changes, compare that byte alone. Every skipped entry
+    /// must derive its value, so the restart's value offset stays current.
+    fn try_index_prefix(&self, r: usize, key: &[u8], pos: &mut BlockPos) -> bool {
+        const FLAGS: u8 = (F_TS | F_DERIVED) as u8;
+        let b = &self.data[..];
+        let mut p = self.restart(r) as u32 as usize;
+        if b[p..p + 3] != [0, 26 << 2 | FLAGS, 9] || b[p + 3..p + 19] != key[..16] {
+            return false;
+        }
+        p += 19;
+        let start = r << self.rlog;
+        let end = ((r + 1) << self.rlog).min(self.len);
+        for i in start..end {
+            if i != start {
+                if b[p..p + 3] != [16, 10 << 2 | FLAGS, 9] {
+                    return false;
+                }
+                p += 3;
+            }
+            if b[p] >= key[16] {
+                let tail = &b[p..p + 10];
+                pos.key.clear();
+                pos.key.extend_from_slice(&key[..16]);
+                pos.key.extend_from_slice(tail);
+                pos.key.extend_from_slice(&self.ts);
+                pos.dval.clear();
+                pos.dval.extend_from_slice(&key[..4]);
+                pos.dval.extend_from_slice(&[0; 4]);
+                pos.dval.extend_from_slice(&tail[1..]);
+                (pos.i, pos.shared) = (i, if i == start { 0 } else { 16 });
+                (pos.next, pos.vnext, pos.val_len) = ((p + 10) as u32, self.rval(r), DERIVED);
+                return true;
+            }
+            p += 10;
+        }
+        // The next restart is at or above the prefix, or the block ends.
+        self.at(end, pos);
+        true
+    }
+
     /// Starting entry for a batched seek. A restart is exact (the usual search from
     /// `restart_for`). Between restarts, try the position a run of consecutive integer
     /// keys would give the row, counting back from the block's last key. The guess costs
@@ -6669,6 +6723,54 @@ mod tests {
             prev = k;
         }
         out
+    }
+
+    #[test]
+    fn index_prefix_seek_finds_first_even_across_restarts() {
+        use crate::storage::keys::{index_prefix, put_int_key};
+
+        let prefix = |v| {
+            let mut k = index_prefix(31, 42);
+            put_int_key(&mut k, v);
+            k
+        };
+        let mut entries = Vec::new();
+        for row in 0..96 {
+            // Duplicate prefixes, including one straddling a restart. Cross a
+            // byte boundary and mix in stored values, versions and a deletion.
+            let mut k = prefix(210 + (row - i64::from(row >= 16) - i64::from(row >= 64)) * 3);
+            put_int_key(&mut k, row);
+            let mut v = index_prefix(31, 0);
+            put_int_key(&mut v, row);
+            let value = match row {
+                37 => None,
+                44 | 53 => Some(vec![1, 2, 3]),
+                _ => Some(v),
+            };
+            entries.push((mvcc(&k, if row == 71 { 3 } else { 5 }), value));
+        }
+        let raw = block_bytes(&entries, RESTART);
+        for rlog in [2, RLOG, 6] {
+            let b = Block::decode_with(&raw, None, rlog).unwrap();
+            let mut p = BlockPos::default();
+            let k = prefix(213);
+            assert!(b.try_index_prefix(b.restart_for(&k), &k, &mut p));
+            let mut other = prefix(213);
+            other[3] = 30;
+            b.seek_prefix(&other, &mut p);
+            assert_eq!(p.key(), entries[0].0);
+            for id in 208..500 {
+                let k = prefix(id);
+                b.seek_prefix(&k, &mut p);
+                let want = entries.partition_point(|(x, _)| x < &k);
+                assert_eq!(p.index(), want, "probe {id}, rlog {rlog}");
+                for (key, value) in entries[want..].iter().take(3) {
+                    assert_eq!(p.key(), key);
+                    assert_eq!(b.value_ref(&p), value.as_deref());
+                    b.step(&mut p);
+                }
+            }
+        }
     }
 
     /// A guessed entry is usable only if the visible version of the requested key is

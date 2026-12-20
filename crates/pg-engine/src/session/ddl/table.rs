@@ -3779,8 +3779,8 @@ impl Ddl<'_, '_> {
         let scope = IndexScope::enter(&bix, self);
         progress.scanning();
         // (With workers, as max_parallel_maintenance_workers has it: `parbuild`.)
-        // (A modelled table's btree in the workers too: its model laid out from the keys they
-        // take, `sizing::btree_from_build`, as the serial pass below takes them.)
+        // The parallel build makes the btree model during the merge for integer
+        // keys, or from the workers' separate keys for other types.
         let ctx = self.ctx;
         let measures = self.measures_in_build(t, ix);
         let writes = (ix.method == "btree").then(|| crate::exec::sizing::heap_writes(t.oid, &ctx.sess.db)).flatten();
@@ -3789,7 +3789,7 @@ impl Ddl<'_, '_> {
                 // A modelled row-id heap of at least 1 MiB can amortize a linked
                 // run even below the worker threshold. Keep small builds buffered.
                 0 if measures || !t.has_rowid() || blocks.unwrap_or(0) < 128 => None,
-                w => self.build_index_parallel(t, ix, &bix, w, &progress, !measures, given)?,
+                w => self.build_index_parallel(t, ix, &bix, w, &progress, if measures { None } else { writes }, given)?,
             },
             false => None,
         };
@@ -3805,6 +3805,7 @@ impl Ddl<'_, '_> {
         let serial = parallel.is_none();
         let mut model_keys = writes.map(|w| (w, Vec::new()));
         let mut par_counted = None;
+        let mut par_tree = None;
         let mut clustered = None;
         let measured = match parallel {
             Some(super::parbuild::ParBuilt::Measured(m)) => {
@@ -3814,9 +3815,10 @@ impl Ddl<'_, '_> {
                 }
                 Some(m)
             }
-            Some(super::parbuild::ParBuilt::Modelled { rows, tuples, keys }) => {
+            Some(super::parbuild::ParBuilt::Modelled { rows, tuples, tree }) => {
                 par_counted = Some((rows, tuples));
-                model_keys = model_keys.map(|(w, _)| (w, keys));
+                model_keys = None;
+                par_tree = tree.map(|b| *b);
                 None
             }
             None if measures => self.measure_rows_with(t, Some(Some(ix.oid)), Some(&mut step))?,
@@ -3871,7 +3873,7 @@ impl Ddl<'_, '_> {
             progress.loaded(entries);
         }
         let counted = par_counted.or_else(|| measured.is_none().then_some((rows, entries as usize)));
-        let prebuilt = model_keys.and_then(|(w, keys)| crate::exec::sizing::btree_from_build(t, &bix, keys, w, &ctx.sess.db));
+        let prebuilt = par_tree.or_else(|| model_keys.and_then(|(w, keys)| crate::exec::sizing::btree_from_build(t, &bix, keys, w, &ctx.sess.db)));
         self.note_index_built(t, ix)?;
         self.index_built_from(t, ix, measured, counted, prebuilt)?;
         Ok(clustered)
@@ -4740,7 +4742,7 @@ impl Ddl<'_, '_> {
         rows: Vec<Row>,
         xmins: &[u64],
         bulk: bool,
-    ) -> Result<(Vec<(Vec<u8>, Row)>, bool)> {
+    ) -> Result<(Vec<(Vec<u8>, Row)>, bool, Option<i32>)> {
         self.put_rows(t, rows, false, Some(xmins), bulk)
     }
 
@@ -4753,7 +4755,7 @@ impl Ddl<'_, '_> {
         logged: bool,
         xmins: Option<&[u64]>,
         bulk: bool,
-    ) -> Result<(Vec<(Vec<u8>, Row)>, bool)> {
+    ) -> Result<(Vec<(Vec<u8>, Row)>, bool, Option<i32>)> {
         let mut ids = Vec::with_capacity(rows.len());
         self.ctx.sess.db.nextval_by_one_n(t.oid, rows.len(), || rowid_sequence(t), &mut ids)?;
         let mut written = Vec::with_capacity(rows.len());
@@ -4768,13 +4770,18 @@ impl Ddl<'_, '_> {
         // A bulk insert into the new heap; a materialized view's rows are frozen. Each row
         // records the heap TID it got (its ctid).
         let frozen = self.cat.views.get(&t.oid).is_some_and(|v| v.materialized);
-        let mut tids = crate::exec::sizing::loaded(t, &written, frozen, self.ctx);
-        // (CLUSTER: its rewrite's places, `write_rows_clustered`.)
-        let mut laid = false;
-        if xmins.is_some() && let Some(at) = crate::exec::sizing::rewritten_given(t, &written, self.ctx)? {
-            tids = at;
-            laid = true;
-        }
+        let (tids, laid, live) = if xmins.is_some() && bulk
+            && let Some((tids, live)) = crate::exec::sizing::clustered_estimate(t, &written, self.ctx)?
+        {
+            (tids, true, Some(live))
+        } else {
+            let tids = crate::exec::sizing::loaded(t, &written, frozen, self.ctx);
+            if xmins.is_some() && let Some(at) = crate::exec::sizing::rewritten_given(t, &written, self.ctx)? {
+                (at, true, None)
+            } else {
+                (tids, false, None)
+            }
+        };
         let xid = self.ctx.txn.borrow_mut().cur_xid();
         with_bulk_sink(self.ctx, bulk, |sink| {
             let store = |i: usize, k: Vec<u8>, r: &Row, xmin: u64| {
@@ -4801,7 +4808,7 @@ impl Ddl<'_, '_> {
             }
             Ok(())
         })?;
-        Ok((written, laid))
+        Ok((written, laid, live))
     }
 
     // ── ALTER TABLE ──

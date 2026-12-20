@@ -1036,7 +1036,7 @@ pub fn toast_tuple_target(t: &Table) -> Option<usize> {
 
 /// How a btree index behaves (None: another access method, exactly when its method isn't
 /// "btree": per-row paths test that without parsing the options).
-fn btree_opts(bix: &BoundIndex) -> Option<BtreeOpts> {
+pub(crate) fn btree_opts(bix: &BoundIndex) -> Option<BtreeOpts> {
     let ix = &bix.index;
     if ix.method != "btree" {
         return None;
@@ -2090,17 +2090,19 @@ pub fn heap_writes(t: u32, db: &Database) -> Option<u64> {
     db.relfiles.of(t).read().heaps.get(&t).map(Heap::writes)
 }
 
+/// Resolve an index build's TIDs only against the heap the build started on.
+pub(crate) fn with_build_heap<R>(t: &Table, writes: u64, db: &Database, f: impl FnOnce(&Heap) -> Option<R>) -> Option<R> {
+    let rf = db.relfiles.of(t.oid).read();
+    f(rf.heaps.get(&t.oid).filter(|h| h.writes() == writes)?)
+}
+
 /// Btree `bix`'s model from an index build's own pass over the rows (each row's
 /// `btree_key` with its row key), the heap's write count when the pass began: what `ensure`
 /// would lay out reading the rows again (entries at the rows' TIDs, `Btree::build`), for
 /// `index_built` to keep. None when the heap was written since, or has a row the pass didn't.
 pub fn btree_from_build(t: &Table, bix: &BoundIndex, keys: Vec<(Key, Vec<u8>)>, writes: u64, db: &Database) -> Option<(Btree, u64)> {
     let opts = btree_opts(bix)?;
-    let tids: Vec<Tid> = {
-        let rf = db.relfiles.of(t.oid).read();
-        let h = rf.heaps.get(&t.oid).filter(|h| h.writes() == writes)?;
-        keys.iter().map(|(_, row)| h.tid_of(row)).collect::<Option<_>>()?
-    };
+    let tids: Vec<Tid> = with_build_heap(t, writes, db, |h| keys.iter().map(|(_, row)| h.tid_of(row)).collect())?;
     let entries = keys.into_iter().zip(tids).map(|((k, _), tid)| (k, tid)).collect();
     Some((Btree::build(opts, entries), writes))
 }
@@ -6194,6 +6196,35 @@ fn install_rewritten_estimate(t: &Table, mut est: EstHeap, ctx: &ExecCtx) {
     rf.estimated.insert(t.oid, est);
     ctx.sess.db.relfiles.pages.lock().forget(t.oid);
     full_next(&ctx.sess.db, &mut rf, t.oid);
+}
+
+/// A CLUSTER copy past the modelling limit. The row count already decides that
+/// `loaded` would install an in-order estimate and `rewritten_given` would replace
+/// it. Build the final estimate directly, packing the live tuples for the index
+/// builds from the same lengths.
+pub fn clustered_estimate(t: &Table, rows: &[(Vec<u8>, Vec<Value>)], ctx: &ExecCtx) -> Result<Option<(Vec<Tid>, i32)>> {
+    if rows.len() <= max_versions() || t.columns.iter().any(|c| c.dropped || c.virtual_gen) {
+        return Ok(None);
+    }
+    debug_assert!(rows.is_sorted_by(|a, b| a.0 < b.0));
+    let ff = heap_fillfactor(t);
+    let mut est = EstHeap { order: EstOrder::InOrder, ..EstHeap::default() };
+    let mut tids = Vec::with_capacity(rows.len());
+    let mut packer = relsize::HeapPacker::default();
+    let pinned = HashSet::new();
+    let text = |v: &Value, ty: &DataType| crate::types::text::format_value(v, ty, ctx.fmt());
+    for (k, r) in rows {
+        ctx.check()?;
+        let raw = row_len(t, r, &text);
+        note_compression_len(t, r, Some(k), ctx, Some(raw));
+        let len = layout_len(t, r, ctx, &pinned, Some(raw)).0;
+        packer.push(relsize::heap_tuple_of_len(len));
+        est.writes += 1;
+        tids.push(est.add_in(len, ff, None, Put::Row(Some(k)))
+            .ok_or_else(|| crate::error::internal("a rewritten heap places every row"))?);
+    }
+    untrack(&ctx.sess.db, t, Some(est));
+    Ok(Some((tids, packer.pages())))
 }
 
 /// `rewritten` (no `order`: storage order) of a heap whose rows aren't stored yet, `rows` in
