@@ -3218,7 +3218,7 @@ The twenty-second review (of #2723-#2724, and a pass over repo browsing) found, 
   `GET /v1/code/me/invitations`. The dashboard (a settings section, an invitation strip, an inbox
   row and mail) is next.
 
-## Repo collaborators in the dashboard (#TAG)
+## Repo collaborators in the dashboard (#3085)
 
 - A repo's settings have a Collaborators section for its admins: invite a person by their roll
   username at read or write, change a level, withdraw an invitation or remove someone (they lose
