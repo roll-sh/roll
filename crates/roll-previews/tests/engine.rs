@@ -2428,6 +2428,9 @@ async fn a_masked_branch_is_masked_as_a_previews_is() {
 #[tokio::test]
 async fn a_masked_branch_of_redis_masks_nothing() {
     let e = env(json!({ "enabled": true }));
+    // Even with something that would look like people's data on a product that masks.
+    let col = roll_previews::mask::Column { path: "users.email".into(), r#type: Some("text".into()), ..Default::default() };
+    e.redis.columns.lock().insert("rdb_cache".into(), Ok(vec![col]));
     let made = e.engine.masked_branch(&e.project, Kind::Redis, "rdb_cache", "env-staging", roll_previews::Mode::Branch).await.unwrap();
     assert!(made.masked.is_empty() && made.by_default.is_empty(), "{made:?}");
 }
