@@ -1429,6 +1429,7 @@ impl Db {
             c.execute("DELETE FROM change_events WHERE change_id IN (SELECT id FROM changes WHERE repo_id = ?)", [id])?;
             c.execute("DELETE FROM viewed_files WHERE change_id IN (SELECT id FROM changes WHERE repo_id = ?)", [id])?;
             c.execute("DELETE FROM repo_watches WHERE repo_id = ?", [id])?;
+            c.execute("DELETE FROM inbox_fanout WHERE repo_id = ?", [id])?;
             crate::milestones::forget_repo(c, id)?;
             c.execute("DELETE FROM change_closes WHERE change_id IN (SELECT id FROM changes WHERE repo_id = ?)", [id])?;
             c.execute("DELETE FROM change_squash WHERE change_id IN (SELECT id FROM changes WHERE repo_id = ?)", [id])?;
