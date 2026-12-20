@@ -140,7 +140,8 @@ pub struct Network {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Can {
     /// A job on a network of its own with no route out ([`Job::network`]: a preview whose
-    /// project limits egress). Docker makes one; a Fargate task has the internet.
+    /// project limits egress). Docker makes one; a Fargate task has the internet, unless the
+    /// stack has closed subnets (`PreviewsClosedEgress`), whose only way out is roll's proxy.
     pub closed_egress: bool,
     /// Where roll's browser runs for a preview ([`Browser`]): screenshots (and so a visual
     /// review), and, only beside the job, flows and an agent's `try`.
@@ -486,6 +487,12 @@ pub trait Isolation: Send + Sync {
     /// aren't on a network they share).
     async fn network(&self, _of: &str, _closed: bool) -> anyhow::Result<Option<Network>> {
         Ok(None)
+    }
+    /// The network's name ([`Network::name`]) of the closed job running at `ip`, as this
+    /// isolation's own records say, never as anything the job sends: how roll's egress proxy on
+    /// the fleet knows whose allow-list a connection gets. `None`: no closed job of its is there.
+    async fn closed_at(&self, _ip: std::net::IpAddr) -> Option<String> {
+        None
     }
     /// Remove `of`'s networks ([`Isolation::network`]), once none of its containers is left.
     async fn remove_network(&self, _of: &str) {}
