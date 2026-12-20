@@ -1054,7 +1054,11 @@ tool's `approval_pending` answer (`flow`). The audit row's decision is `ask (flo
   fronted tools that look the same name up, or send to the same route), or the same tool with other
   arguments, can't spend it: it asks for its own, and sending the approval's id answers
   `approval_mismatch`. Decided 2026-12-19 (gap review 17), after one tool's yes was spent by
-  another, which then passed for the hour.
+  another, which then passed for the hour. The answer names the tool the approval was for, never
+  its arguments: "apr_… was asked for code_enable_hook with other arguments: make that same call
+  again, or ask for a new approval" (or "…, not this tool: …" from another tool). It's said only
+  to the grant that asked; the approval never covers other arguments. Decided 2026-12-20 (gap
+  review 18).
 - Approving runs the call once and lets the same call (the tool, the same arguments and the
   resource it's about) through for that grant for the guard's hour (`flow_passes`, written in the
   same write that uses the approval). What passes is kept on the approval when it asks

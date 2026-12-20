@@ -1489,7 +1489,9 @@ staging" has to finish without anyone there. Five things make that work.
      its `bot_inbox` row: the durable wake-up, never the broadcast channel. That happens in the
      write that answers the card, or in the one that follows a decision made elsewhere (the
      approvals page, chat, the CLI). Its words are roll's: "@ana approved <what> (approval apr_…).
-     Make that call again now with approval apr_…, then finish the task and report." It continues
+     Make the <tool> call again now with exactly the same arguments as before and approval apr_…,
+     then finish the task and report." A flow guard's approval is bound to the call's arguments,
+     so a reworded call (another comment's text) gets `approval_mismatch` and asks again. It continues
      the parked turn's conversation (same thread, same checkout, same routine), and carries its
      flow marks.
   4. A yes that came while the turn still ran, and that the turn never used (roll-access still
