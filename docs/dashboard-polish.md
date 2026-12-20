@@ -3206,7 +3206,7 @@ The twenty-second review (of #2723-#2724, and a pass over repo browsing) found, 
 - An assignment, its timeline event and the assignee's inbox row are one write
   (`db::change_events_in`); a token that's no person's tells the assignee too (from roll).
 
-## Repo collaborators: the access layer (#TAG)
+## Repo collaborators: the access layer (#3078)
 
 - A person given read, write or admin on one repo once they accept its admins' invitation
   (docs/code/collaborators.md; GitHub's outside collaborators): `repo_collaborators`, carried by a
@@ -3227,7 +3227,7 @@ Ranked by what a person notices first. The top item is in progress.
    - Milestones: a milestone by its title in search (`milestone:"v1"`), a milestone column in the
      lists, `milestone` webhook events; labels with colours from a repo catalogue (colours a person picks aren't among
      AGENTS.md's colour exceptions: the user's call first).
-   - Repo collaborators in the dashboard (the access layer is #TAG): a settings section, an
+   - Repo collaborators in the dashboard (the access layer is #3078): a settings section, an
      invitation strip, an inbox row and mail; a collaborator's own bots.
    - Resolve conflicts in the browser; a pull request's commits one by one; saved replies.
 2. **What people miss in repo browsing** (the twenty-second review's pass against GitHub and
