@@ -13903,6 +13903,20 @@ the merge 0.08, the duplicate check 0.08.
 tuple (0.07 G); `Runs::write_fresh`'s index entries (a load's sink: COPY into an indexed table, 1M
 entries an index) could take the same append: its entries come as (key, [table, tail]) too.
 
+## Build btree models in merge order (cand/a367-3, 2026-12-20)
+
+For eligible integer and date indexes, resolve row-key tails to heap TIDs in scan
+order. Release the heap lock, then build the model as the sorted run is written.
+Only equal keys need TID sorting. Keep the existing page builder and posting limits.
+The draft that permuted a second full set of keys needed extra memory and was dropped
+before testing. Serial and parallel model images match even with updated rows, NULLs,
+variable-width primary keys, multiple postings and deduplication disabled.
+BENCH has both orders. TPC-H SF 0.05 indexes fell from 6.54 to 4.30 G instructions,
+the full load from 17.23 to 14.98 G and both bulk builds from 0.864 to 0.640 G.
+The highest candidate peak RSS during indexes was 208.7 MiB, below both baselines.
+The TPC-H load is close to the sampled 18.6 result. Generated OLTP and analytic
+inserts and pgbench initialization remain to profile.
+
 ## Plain text COPY of dates, decimals and character fields (agent 367, cand/a367-2, 2026-12-20)
 
 Stored COPY lines now encode valid four-digit ISO dates, short decimals already at
@@ -46813,6 +46827,22 @@ No timing claim. Still 2.77 G above the 18.6 reference. Volatile ADD is unchange
 Before this change the fresh write path used about 5.7 / 5.5 G on TYPE / ADD,
 including 2.2 / 2.1 G compressing rows and new entries (sampled, approximate).
 Keep fresh keys and compression. Next reuse placement work in the final measure.
+
+**ALTER reuses heap sizing and writes sorted index runs** (cand/a364-5, 2026-12-21).
+For a heap known to exceed the model limit, compute each tuple length once for
+compression, placement and the live page count. Measure plain btrees from column
+references. When the sink accepts every row and each index has one entry per row,
+write the heap first, then sort the packed keys per index for `put_index_run`.
+Keep the general route for savepoints, skipped entries and ineligible runs.
+The restart test with TOAST, NULLs, INCLUDE and spill catches missing entries.
+All-targets check, big_tables in both profiles and the whole golden suite passed.
+Lane B plain dist at 1.05 / 0.87 foreign cores averaged 14.367 to 10.309 G user
+instructions for TYPE and 14.394 to 10.654 G for ADD. No timing claim.
+Peak anon + shmem rose 492.1 to 508.8 and 602.6 to 614.4 MiB, still below the
+original 857 and 909 MiB. TYPE is 1.29 G under the 18.6 reference. ADD is 2.35 G over.
+Keep Zstandard level 1. Level −1 enlarged fresh files 15–19% across both ALTERs
+and CTAS. Next address the memory increase and ADD gap by investigating reuse
+of unchanged index entries, then streamed CTAS.
 
 **parallel_scan's big tables, a tenth the size** (cand/a363-18). tests/parallel_scan.rs is the
 gate's longest binary (361 s on one thread: its tests run one at a time, they read process-wide

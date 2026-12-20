@@ -1036,7 +1036,7 @@ pub fn toast_tuple_target(t: &Table) -> Option<usize> {
 
 /// How a btree index behaves (None: another access method, exactly when its method isn't
 /// "btree": per-row paths test that without parsing the options).
-fn btree_opts(bix: &BoundIndex) -> Option<BtreeOpts> {
+pub(crate) fn btree_opts(bix: &BoundIndex) -> Option<BtreeOpts> {
     let ix = &bix.index;
     if ix.method != "btree" {
         return None;
@@ -2090,17 +2090,19 @@ pub fn heap_writes(t: u32, db: &Database) -> Option<u64> {
     db.relfiles.of(t).read().heaps.get(&t).map(Heap::writes)
 }
 
+/// Resolve an index build's TIDs only against the heap the build started on.
+pub(crate) fn with_build_heap<R>(t: &Table, writes: u64, db: &Database, f: impl FnOnce(&Heap) -> Option<R>) -> Option<R> {
+    let rf = db.relfiles.of(t.oid).read();
+    f(rf.heaps.get(&t.oid).filter(|h| h.writes() == writes)?)
+}
+
 /// Btree `bix`'s model from an index build's own pass over the rows (each row's
 /// `btree_key` with its row key), the heap's write count when the pass began: what `ensure`
 /// would lay out reading the rows again (entries at the rows' TIDs, `Btree::build`), for
 /// `index_built` to keep. None when the heap was written since, or has a row the pass didn't.
 pub fn btree_from_build(t: &Table, bix: &BoundIndex, keys: Vec<(Key, Vec<u8>)>, writes: u64, db: &Database) -> Option<(Btree, u64)> {
     let opts = btree_opts(bix)?;
-    let tids: Vec<Tid> = {
-        let rf = db.relfiles.of(t.oid).read();
-        let h = rf.heaps.get(&t.oid).filter(|h| h.writes() == writes)?;
-        keys.iter().map(|(_, row)| h.tid_of(row)).collect::<Option<_>>()?
-    };
+    let tids: Vec<Tid> = with_build_heap(t, writes, db, |h| keys.iter().map(|(_, row)| h.tid_of(row)).collect())?;
     let entries = keys.into_iter().zip(tids).map(|((k, _), tid)| (k, tid)).collect();
     Some((Btree::build(opts, entries), writes))
 }

@@ -12,7 +12,9 @@
 
 use super::Ddl;
 use super::vacuum::RowMeasure;
-use crate::catalog::btsim::Key;
+use crate::catalog::btsim::{Btree, Key, OrderedBuild};
+use crate::catalog::heapsim::{Heap, Tid};
+use std::ops::Range;
 use crate::catalog::{Index, Table, relsize};
 use crate::error::Result;
 use crate::sql::expr::Expr;
@@ -142,6 +144,9 @@ struct Gathered {
     oversized: Option<(Vec<u8>, usize, Vec<u8>)>,
     /// A modelled table's: each row's key in the index's model, with its data key.
     model: Vec<(Key, Vec<u8>)>,
+    /// For modelled integer indexes, the row-key tail in entries.data.
+    /// Only a row decoded by the general path has a separate model key.
+    int_rows: Vec<IndexRow<Range<u32>>>,
     /// A row's key values and sort key (`row`'s, kept for the next row: no allocation each).
     vals: Vec<Value>,
     /// The values of `Plan::read` a row holds (`row`'s, kept for the next row).
@@ -157,7 +162,20 @@ struct Gathered {
     reserved: bool,
 }
 
+struct IndexRow<R> {
+    row: R,
+    decoded: Option<Key>,
+}
+
 impl Gathered {
+    /// Each modelled integer entry ends with the row key's tail. Its ordinal
+    /// in this participant's scan follows the entry, outside the sorted key.
+    fn int_row(&mut self, tail: usize, decoded: Option<Key>) {
+        let end = self.entries.data.len();
+        self.entries.data.extend_from_slice(&(self.int_rows.len() as u32).to_le_bytes());
+        self.int_rows.push(IndexRow { row: (end - tail) as u32..end as u32, decoded });
+    }
+
     /// What the entries and measure keys hold in memory.
     fn held(&self) -> usize {
         self.entries.bytes() + self.keys.len() * std::mem::size_of::<super::vacuum::MeasureKey>() + self.long
@@ -449,21 +467,66 @@ fn duplicate_in_runs(srcs: Vec<Source<'_>>) -> Result<Option<Vec<u8>>> {
 }
 
 /// What the write pass (`Ddl::put_runs`) also looks at in each entry (sort words, key,
-/// lengths word): nothing (`()`), or a unique build's duplicates (`Dups`).
+/// lengths word): nothing (`()`), a unique build's duplicates (`Dups`), or
+/// a modelled integer build's entries (`ModelRun`).
 trait Seen {
-    fn push(&mut self, w: [u64; 2], k: &[u8], lens: u32);
+    fn push(&mut self, _words: [u64; 2], _key: &[u8], _lens: u32) {}
+    fn in_memory(&mut self, _source: usize, _entries: &Entries, _entry: Ent) {}
     /// A duplicate was found: the run is given up.
-    fn found(&self) -> bool;
+    fn found(&self) -> bool { false }
 }
 
-impl Seen for () {
-    #[inline]
-    fn push(&mut self, _: [u64; 2], _: &[u8], _: u32) {}
+/// Modelled runs never spill. Resolve their TIDs in scan order, releasing
+/// the heap lock before writing the merged run. The merge supplies the
+/// model's key order for ascending integer/date attributes without INCLUDE.
+struct ModelRun<'a> {
+    sources: Vec<Vec<IndexRow<Tid>>>,
+    sizes: &'a [usize],
+    buf: Vec<u8>,
+    tree: OrderedBuild,
+}
 
-    fn found(&self) -> bool {
-        false
+impl ModelRun<'_> {
+    fn resolve(
+        heap: &Heap,
+        start: &[u8],
+        sorted: &[Entries],
+        rows: Vec<Vec<IndexRow<Range<u32>>>>,
+    ) -> Option<Vec<Vec<IndexRow<Tid>>>> {
+        let mut row = start.to_vec();
+        let mut sources = Vec::with_capacity(rows.len());
+        for (part, entries) in rows.into_iter().zip(sorted) {
+            let source = part.into_iter().map(|IndexRow { row: tail, decoded }| {
+                row.truncate(start.len());
+                row.extend_from_slice(&entries.data[tail.start as usize..tail.end as usize]);
+                Some(IndexRow { row: heap.tid_of(&row)?, decoded })
+            });
+            sources.push(source.collect::<Option<Vec<_>>>()?);
+        }
+        Some(sources)
     }
 }
+
+impl Seen for ModelRun<'_> {
+    fn in_memory(&mut self, source: usize, entries: &Entries, entry: Ent) {
+        let end = entry.1 as usize + (entry.2 & 0xffff) as usize;
+        let ordinal = u32::from_le_bytes(entries.data[end..end + 4].try_into().unwrap());
+        let IndexRow { row: tid, decoded } = &mut self.sources[source][ordinal as usize];
+        let values = &entries.data[entry.1 as usize + 8..end - tail_len(entry.2)];
+        self.tree.push(values, *tid, || {
+            if let Some(key) = decoded.take() {
+                return key;
+            }
+            // put_int_key encodes each non-null value as its tag and eight bytes.
+            Key::build_in(&mut self.buf, self.sizes.len(), |i, buf| {
+                buf.extend_from_slice(&values[i * 9..(i + 1) * 9]);
+                self.sizes[i]
+            })
+        });
+    }
+}
+
+impl Seen for () {}
 
 impl Seen for Dups {
     #[inline]
@@ -652,8 +715,8 @@ struct Plan<'a> {
     /// Each row's heap tuple is sized (else the heap's measure kept while nothing changed in
     /// the table is taken: `Ddl::kept_live`).
     sized: bool,
-    /// The table is modelled: each row's key in the index's model is taken (`sizing::
-    /// btree_from_build` lays the model out from them) in place of the measure.
+    /// The table is modelled: the model comes from the merged integer
+    /// entries (`ModelRun`) or from separate keys (`sizing::btree_from_build`).
     model: bool,
     /// Where a participant spills its sorted entries and measure keys, and how many bytes of
     /// them it holds first: its share of maintenance_work_mem, as PostgreSQL's participants
@@ -734,7 +797,11 @@ impl Plan<'_> {
             vals.truncate(self.cols.len());
             let ty = |n: usize| self.ix_types.get(n).cloned();
             let key = crate::exec::sizing::index_key_of(self.t, self.ix, &ty, self.colls, vals, &row, &self.fmt);
-            g.model.push((key, dkey.to_vec()));
+            if self.ints.is_some() {
+                g.int_row(dkey.len() - 8, Some(key));
+            } else {
+                g.model.push((key, dkey.to_vec()));
+            }
             return Ok(());
         }
         // (Some(None): a row its stored bytes don't size; None: not sized, the kept measure.)
@@ -875,17 +942,12 @@ impl Plan<'_> {
                 }
             }
         }
-        if self.model {
-            // put_int_key encodes each non-null value as its tag and eight bytes.
-            let values = &g.entries.data[at + self.prefix.len()..];
-            let key = Key::build_in(&mut g.sort, self.cols.len(), |i, buf| {
-                buf.extend_from_slice(&values[i * 9..(i + 1) * 9]);
-                self.int_prefix_sizes[i]
-            });
-            g.model.push((key, dkey.to_vec()));
-        }
+        let tail = dkey.len() - 8;
         g.entries.data.extend_from_slice(&dkey[8..]);
-        g.entries.push_at(at, dkey.len().saturating_sub(8), true);
+        g.entries.push_at(at, tail, true);
+        if self.model {
+            g.int_row(tail, None);
+        }
         if self.fused {
             g.entries.data.extend_from_slice(&size.to_le_bytes());
         }
@@ -1067,11 +1129,10 @@ pub(super) fn index_workers(d: &Ddl, t: &Table, pages: u32) -> usize {
 }
 
 /// What a parallel build gives: its measure (a table too big to model), or a modelled
-/// table's rows and entries counted with each row's key in the index's model and its data key
-/// (`sizing::btree_from_build`).
+/// table's rows and entries counted with its btree model when the heap still matches.
 pub(super) enum ParBuilt {
     Measured(RowMeasure),
-    Modelled { rows: usize, tuples: usize, keys: Vec<(Key, Vec<u8>)> },
+    Modelled { rows: usize, tuples: usize, tree: Option<Box<(Btree, u64)>> },
 }
 
 /// Where a parallel measure's rows go in the heap, as the serial measure places them
@@ -1110,7 +1171,7 @@ impl Drop for Release {
 
 impl Ddl<'_, '_> {
     /// The parallel build of `ix` over `t` (see the module), with up to `workers` workers:
-    /// its measure, or (`model`: a modelled table) the rows' keys in the index's model.
+    /// its measure, or (`model_writes`: a modelled heap's write count) the btree model.
     /// None: not for this index (the serial build runs).
     pub(super) fn build_index_parallel(
         &self,
@@ -1119,9 +1180,10 @@ impl Ddl<'_, '_> {
         bix: &BoundIndex,
         workers: usize,
         progress: &IndexProgress,
-        model: bool,
+        model_writes: Option<u64>,
         given: Option<&ClusterRows>,
     ) -> Result<Option<ParBuilt>> {
+        let model = model_writes.is_some();
         let cols: Option<Vec<usize>> = bix.keys.iter().map(|k| if let Expr::Col(i, _) = k { Some(*i) } else { None }).collect();
         let (Some(cols), None) = (cols, &bix.predicate) else {
             return Ok(None);
@@ -1265,6 +1327,7 @@ impl Ddl<'_, '_> {
         let (mut sorted, mut runs) = (Vec::new(), Vec::new());
         let mut oversized: Option<(Vec<u8>, usize, Vec<u8>)> = None;
         let mut model_keys = Vec::new();
+        let mut int_rows = Vec::new();
         let gathered: Vec<Gathered> = gathered.into_iter().collect::<Result<_>>()?;
         crate::exec::parscan::count_build_spills(gathered.iter().map(|g| g.runs.len()).sum());
         for g in gathered {
@@ -1279,13 +1342,17 @@ impl Ddl<'_, '_> {
             sorted.push(g.entries);
             runs.extend(g.runs);
             model_keys.extend(g.model);
+            if model && ints.is_some() {
+                int_rows.push(g.int_rows);
+            }
         }
         // (A fused unique build's duplicates are looked for as its entries are written; first
         // where an oversized key is reported. A modelled table's build counts the rows it read
         // before its write, so its duplicate check stays first, as it was.)
+        let tuples = model_keys.len() + int_rows.iter().map(Vec::len).sum::<usize>();
         if workers == 0 {
             // The serial scan counts its rows even when the unique check fails.
-            crate::exec::pgstat::count_returned(self.ctx, t.oid, model_keys.len() as i64);
+            crate::exec::pgstat::count_returned(self.ctx, t.oid, tuples as i64);
         }
         let fold = ix.unique && oversized.is_none() && plan.fused;
         if ix.unique && !fold {
@@ -1297,16 +1364,39 @@ impl Ddl<'_, '_> {
         }
         parts.sort_by_key(|p| p.0);
         let rows = parts.iter().map(|p| p.1.rows).sum();
-        if model {
-            let tuples = model_keys.len();
+        if let Some(writes) = model_writes {
             // (The serial build's count of the rows it read, as heap_getnext's.)
             if workers != 0 {
                 crate::exec::pgstat::count_returned(self.ctx, t.oid, tuples as i64);
             }
             progress.scanned_all(tuples as u64);
-            self.put_runs(&start, &sorted, &runs, None, &mut ())?;
+            use crate::exec::sizing;
+            let db = &self.ctx.sess.db;
+            let tree = if ints.is_some() {
+                debug_assert!(runs.is_empty());
+                let sources = sizing::with_build_heap(t, writes, db, |heap| ModelRun::resolve(heap, &start, &sorted, int_rows));
+                if let Some(sources) = sources {
+                    let mut run = ModelRun {
+                        sources,
+                        sizes: &plan.int_prefix_sizes,
+                        buf: Vec::new(),
+                        tree: OrderedBuild::new(sizing::btree_opts(bix).expect("btree build")),
+                    };
+                    self.put_runs(&start, &sorted, &runs, None, &mut run)?;
+                    drop(sorted);
+                    drop(run.sources);
+                    Some((run.tree.finish(), writes))
+                } else {
+                    self.put_runs(&start, &sorted, &runs, None, &mut ())?;
+                    None
+                }
+            } else {
+                self.put_runs(&start, &sorted, &runs, None, &mut ())?;
+                drop(sorted);
+                sizing::btree_from_build(t, bix, model_keys, writes, db)
+            };
             progress.loaded(tuples as u64);
-            return Ok(Some(ParBuilt::Modelled { rows, tuples, keys: model_keys }));
+            return Ok(Some(ParBuilt::Modelled { rows, tuples, tree: tree.map(Box::new) }));
         }
         let live = match kept {
             Some((live, _)) => live,
@@ -1583,8 +1673,8 @@ impl Ddl<'_, '_> {
 
     /// The participants' sorted entries merged into one run (`Entries::sort`'s order); with
     /// the runs they spilled, by `merge_entries`. Each entry also goes to `measure`, if any,
-    /// and to `seen`: a unique build's `Dups`, whose duplicate found gives the run up (an
-    /// error, nothing written), or `()`.
+    /// and to `seen`: an integer build's `ModelRun`, a unique build's `Dups` (a duplicate
+    /// gives up the run with nothing written), or `()`.
     fn put_runs<S: Seen>(&self, start: &[u8], sorted: &[Entries], runs: &[RunFile], mut measure: Option<&mut FusedMeasure>, seen: &mut S) -> Result<()> {
         // (A duplicate ends the run's fill with an error, so the run isn't added.)
         let given_up = |seen: &S| match seen.found() {
@@ -1639,6 +1729,7 @@ impl Ddl<'_, '_> {
                     let x = e.ents[i];
                     let (k, tail) = (e.key(x), tail_len(x.2));
                     seen.push(x.0, k, x.2);
+                    seen.in_memory(m, e, x);
                     if let Some(f) = measure.as_deref_mut() {
                         f.push(x.0, &k[8..k.len() - tail], e.size(x));
                     }

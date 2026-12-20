@@ -3844,8 +3844,8 @@ impl Ddl<'_, '_> {
         let scope = IndexScope::enter(&bix, self);
         progress.scanning();
         // (With workers, as max_parallel_maintenance_workers has it: `parbuild`.)
-        // (A modelled table's btree in the workers too: its model laid out from the keys they
-        // take, `sizing::btree_from_build`, as the serial pass below takes them.)
+        // The parallel build makes the btree model during the merge for integer
+        // keys, or from the workers' separate keys for other types.
         let ctx = self.ctx;
         let measures = self.measures_in_build(t, ix);
         let writes = (ix.method == "btree").then(|| crate::exec::sizing::heap_writes(t.oid, &ctx.sess.db)).flatten();
@@ -3854,7 +3854,7 @@ impl Ddl<'_, '_> {
                 // A modelled row-id heap of at least 1 MiB can amortize a linked
                 // run even below the worker threshold. Keep small builds buffered.
                 0 if measures || !t.has_rowid() || blocks.unwrap_or(0) < 128 => None,
-                w => self.build_index_parallel(t, ix, &bix, w, &progress, !measures, given)?,
+                w => self.build_index_parallel(t, ix, &bix, w, &progress, if measures { None } else { writes }, given)?,
             },
             false => None,
         };
@@ -3870,6 +3870,7 @@ impl Ddl<'_, '_> {
         let serial = parallel.is_none();
         let mut model_keys = writes.map(|w| (w, Vec::new()));
         let mut par_counted = None;
+        let mut par_tree = None;
         let mut clustered = None;
         let measured = match parallel {
             Some(super::parbuild::ParBuilt::Measured(m)) => {
@@ -3879,9 +3880,10 @@ impl Ddl<'_, '_> {
                 }
                 Some(m)
             }
-            Some(super::parbuild::ParBuilt::Modelled { rows, tuples, keys }) => {
+            Some(super::parbuild::ParBuilt::Modelled { rows, tuples, tree }) => {
                 par_counted = Some((rows, tuples));
-                model_keys = model_keys.map(|(w, _)| (w, keys));
+                model_keys = None;
+                par_tree = tree.map(|b| *b);
                 None
             }
             None if measures => self.measure_rows_with(t, Some(Some(ix.oid)), Some(&mut step))?,
@@ -3936,7 +3938,7 @@ impl Ddl<'_, '_> {
             progress.loaded(entries);
         }
         let counted = par_counted.or_else(|| measured.is_none().then_some((rows, entries as usize)));
-        let prebuilt = model_keys.and_then(|(w, keys)| crate::exec::sizing::btree_from_build(t, &bix, keys, w, &ctx.sess.db));
+        let prebuilt = par_tree.or_else(|| model_keys.and_then(|(w, keys)| crate::exec::sizing::btree_from_build(t, &bix, keys, w, &ctx.sess.db)));
         self.note_index_built(t, ix)?;
         self.index_built_from(t, ix, measured, counted, prebuilt)?;
         Ok(clustered)
@@ -4018,12 +4020,54 @@ impl Ddl<'_, '_> {
         }
     }
 
+    /// A rewrite of one column may keep the other columns' indexes when
+    /// their values and the rows' keys stay the same. Only plain, valid
+    /// btrees, and only arithmetic expressions which cannot consult the
+    /// indexes or run another statement while the heap is being replaced.
+    fn keep_entries(&self, old: &Table, new: &Table, col: usize, expr: &Expr) -> bool {
+        if old.oid != new.oid || !old.has_rowid() || !new.has_rowid()
+            || old.pkey_index.is_some() || new.pkey_index.is_some()
+            || old.indexes.is_empty() || old.indexes != new.indexes
+            || new.columns.iter().any(|c| c.dropped || c.generated.is_some() || c.missing.is_some())
+            || crate::repl::log::logs_inserts(new, self.ctx)
+        {
+            return false;
+        }
+        let mut local = true;
+        expr.walk(&mut |e| {
+            let number = |t: &DataType| matches!(t, DataType::Int2 | DataType::Int4 | DataType::Int8
+                | DataType::Float4 | DataType::Float8 | DataType::Numeric(_));
+            local &= match e {
+                Expr::Const(_, t) | Expr::Col(_, t) => number(t),
+                Expr::Cast(_, from, to, _) => number(from) && number(to),
+                Expr::Call(f, _, t) => number(t) && matches!(f.name, "random" | "+" | "-" | "*" | "/" | "%" | "abs" | "round" | "floor" | "ceil"),
+                _ => false,
+            };
+        });
+        local && old.indexes.iter().all(|&oid| self.cat.index(oid).is_some_and(|ix| {
+            ix.valid && !ix.not_ready && ix.check_xmin == 0 && ix.method == "btree" && ix.predicate.is_none()
+                && ix.id != 0 && self.base.indexes.get(&oid).is_some_and(|prev| prev.id == ix.id && prev.valid)
+                && ix.columns.iter().all(|c| matches!(c.key, IndexKey::Column(i) if i != col && i < old.columns.len()))
+                && !ix.include.contains(&col)
+        }))
+    }
+
     /// Rewrite every row of `old` into the layout of `new` (re-keying and rebuilding all
     /// indexes). `f` maps an old row to a new one.
     pub(super) fn rewrite(
         &mut self,
         old: &Table,
         new: &Table,
+        f: impl Fn(Row) -> Result<Row>,
+    ) -> Result<()> {
+        self.rewrite_column(old, new, None, f)
+    }
+
+    fn rewrite_column(
+        &mut self,
+        old: &Table,
+        new: &Table,
+        change: Option<(usize, &Expr)>,
         f: impl Fn(Row) -> Result<Row>,
     ) -> Result<()> {
         // (Its range deletion hides every row the transaction's snapshot saw.)
@@ -4044,7 +4088,19 @@ impl Ddl<'_, '_> {
         self.laid_out.retain(|(o, _)| *o != new.oid && *o != old.oid);
         self.laid_out_rows.retain(|(o, _)| *o != new.oid && *o != old.oid);
         let saved = crate::exec::sizing::detach(old, &self.ctx.sess.db);
-        crate::exec::dml::truncate(&Arc::new(old.clone()), self.ctx)?;
+        let replacement = if fresh && !saved.needs_rekey()
+            && change.is_some_and(|(i, e)| self.keep_entries(old, new, i, e))
+            && !rows.is_empty() && rows.is_sorted_by(|a, b| a.0 < b.0)
+        {
+            self.ctx.txn.borrow_mut().begin_heap_replacement(old.oid)?
+        } else {
+            None
+        };
+        if replacement.is_some() {
+            crate::exec::dml::reset_heap(old, self.ctx)?;
+        } else {
+            crate::exec::dml::truncate(&Arc::new(old.clone()), self.ctx)?;
+        }
         let mut cat2 = self.cat.clone();
         // A scratch copy: oids it would give out aren't taken from the cluster's counter.
         cat2.oids = None;
@@ -4064,9 +4120,37 @@ impl Ddl<'_, '_> {
                 _ => None,
             })
             .collect();
-        // (With new row ids every key written is new, a row's and its entries': through the
-        // sink, `with_bulk_sink`.)
-        let entries = self.rewrite_rows(new, &mut rows, &f, &bixs, &invalid_nn, written.as_mut())?;
+        let checked = |r| {
+            let mut nr = f(r)?;
+            nr.resize(new.columns.len(), Value::Null);
+            for (i, c) in new.columns.iter().enumerate() {
+                if c.not_null && !c.dropped && !invalid_nn.contains(&i) && nr[i].is_null() {
+                    return Err(Error::new(
+                        code::NOT_NULL_VIOLATION,
+                        format!(
+                            "column \"{}\" of relation \"{}\" contains null values",
+                            c.name, new.name
+                        ),
+                    )
+                    .table(self.cat.schema_name(new.schema), &new.name)
+                    .column(&c.name));
+                }
+            }
+            Ok(nr)
+        };
+        if let Some(run) = replacement {
+            for (_, row) in &mut rows {
+                *row = checked(std::mem::take(row))?;
+            }
+            crate::exec::sizing::reattach(new, saved, &[], &self.ctx.sess.db);
+            let (tids, live) = crate::exec::sizing::loaded_rewrite(new, &rows, self.ctx);
+            crate::exec::toast::replace_heap(new, &rows, &tids, run, self.ctx)?;
+            self.laid_out.push((new.oid, nt));
+            self.laid_out_rows.push((new.oid, RewrittenRows { rows, live }));
+            return Ok(());
+        }
+        // With new row ids the heap and all its index entries are fresh.
+        let entries = self.rewrite_rows(new, &mut rows, &checked, &bixs, written.as_mut())?;
         crate::exec::sizing::reattach(new, saved, written.as_deref().unwrap_or_default(), &self.ctx.sess.db);
         drop(written);
         // (The end of the ALTER's layout: `rewrite_heap_rows`.)
@@ -4128,12 +4212,11 @@ impl Ddl<'_, '_> {
     /// stores them once every row has passed. A modelled heap also needs the
     /// old-to-new keys to move its existing rows and TOAST records.
     fn rewrite_rows(
-        &mut self,
+        &self,
         new: &Table,
         rows: &mut [(Vec<u8>, Row)],
         f: &impl Fn(Row) -> Result<Row>,
         bixs: &[BoundIndex],
-        invalid_nn: &[usize],
         mut written: Option<&mut Vec<(Vec<u8>, Vec<u8>)>>,
     ) -> Result<RewriteEntries> {
         let rowid_seq = rowid_sequence(new);
@@ -4157,21 +4240,7 @@ impl Ddl<'_, '_> {
             (b, stores, columns, dup, seen)
         }).collect();
         for (okey, row) in rows {
-            let mut nr = f(std::mem::take(row))?;
-            nr.resize(new.columns.len(), Value::Null);
-            for (i, c) in new.columns.iter().enumerate() {
-                if c.not_null && !c.dropped && !invalid_nn.contains(&i) && nr[i].is_null() {
-                    return Err(Error::new(
-                        code::NOT_NULL_VIOLATION,
-                        format!(
-                            "column \"{}\" of relation \"{}\" contains null values",
-                            c.name, new.name
-                        ),
-                    )
-                    .table(self.cat.schema_name(new.schema), &new.name)
-                    .column(&c.name));
-                }
-            }
+            let nr = f(std::mem::take(row))?;
             let rowid = if new.has_rowid() {
                 Some(self.ctx.sess.db.nextval(&rowid_seq)?)
             } else {
@@ -6526,7 +6595,7 @@ impl Ddl<'_, '_> {
             return Ok(());
         }
         if has_rows {
-            self.rewrite(old, t, |mut r| {
+            self.rewrite_column(old, t, Some((idx, &d)), |mut r| {
                 r.resize(idx + 1, Value::Null);
                 r[idx] = eval(&d, &[], self.ctx)?;
                 Ok(r)
@@ -6985,7 +7054,7 @@ impl Ddl<'_, '_> {
         }
         // Foreign keys must stay type-compatible: re-check by rebuilding them.
         let missing_old = old.columns[idx].missing.clone();
-        self.rewrite(&old, &t, |mut r| {
+        self.rewrite_column(&old, &t, Some((idx, &conv)), |mut r| {
             if r[idx].is_null()
                 && let Some(m) = &missing_old
             {
