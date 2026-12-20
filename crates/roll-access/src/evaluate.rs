@@ -462,6 +462,9 @@ fn item_lists<'a>(v: &'a mut Value, items: Option<&str>, id_field: &str) -> Vec<
     }
 }
 
+/// How [`describe`] names a create in a project: `new in prj_x` ([`crate::turns::named`] reads it).
+pub(crate) const NEW_IN: &str = "new in ";
+
 pub(crate) fn describe(t: &Target) -> Option<String> {
     match t {
         // Indices of a resource read as `cl_1/logs-*`.
@@ -469,7 +472,7 @@ pub(crate) fn describe(t: &Target) -> Option<String> {
             Some(ix) => format!("{id}/{ix}"),
             None => id,
         }),
-        Target::Create { project: Some(p), .. } => Some(format!("new in {p}")),
+        Target::Create { project: Some(p), .. } => Some(format!("{NEW_IN}{p}")),
         _ => None,
     }
 }

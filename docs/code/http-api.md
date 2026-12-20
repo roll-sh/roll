@@ -1781,7 +1781,10 @@ BotRequest  = {id /* brq_… */, session, turn: string | null, kind: "question" 
                thread_request: string | null /* the provider's own request on the bot's thread (req_…) this one is: answering it answers the thread */,
                sandbox: "create" | "start" | "stop" | "update" | "delete" | null /* sandbox approval below */,
                platform: {approval /* apr_… */, tool, product, action, resource, outside: boolean /* the turn holds outside
-                         text: the flow guard asked, or it read an outsider's words */} | null /* a call on roll's platform that asked its
+                         text: the flow guard asked, or it read an outsider's words */,
+                         creates: boolean /* the call makes something */, name: string | null /* what it makes: the body's
+                         name, at most 64 characters; never a field that holds a value */, project: string | null /* the
+                         project it goes in, by name */, environment: string | null} | null /* a call on roll's platform that asked its
                          person (bots.md §5.14): approve or decline decides the approval in roll-access as them */,
                manage: {action: "delete" | "access" | "can_lead", bot: string | null /* the bot it would change: its handle (the one it
                         was asked with, once that bot is gone) */, by: string | null /* the bot that asks */,
