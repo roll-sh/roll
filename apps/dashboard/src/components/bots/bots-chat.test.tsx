@@ -10,6 +10,8 @@ import { useBotStream } from "@/lib/bots-live";
 const bots = vi.hoisted(() => ({ chat: vi.fn(), readChat: vi.fn(), undoAction: vi.fn(), say: vi.fn(), answer: vi.fn() }));
 vi.mock("@/lib/bots-api", async (orig) => ({ ...(await orig()), viewerBots: bots }));
 vi.mock("@/lib/bots-live", async (orig) => ({ ...(await orig()), useBotStream: vi.fn(() => true) }));
+// The viewer is the card's own person, the one who may answer it.
+vi.mock("@/lib/viewer", async (orig) => ({ ...(await orig()), useViewer: () => ({ status: "signed_in", user: null, handle: "ada", admin: false, info: null }) }));
 
 const { useChat } = await import("./use-chat");
 const { ChatTranscript } = await import("./chat");
@@ -380,5 +382,42 @@ describe("bots working together in the chat", () => {
     await userEvent.click(within(quill).getByRole("button", { name: "Undo" }));
     await waitFor(() => expect(changed).toHaveBeenCalled());
     expect(within(quill).queryByText(/already undone/)).toBeNull();
+  });
+
+  it("asks yes or no to a call on roll's platform in one line, and keeps the line once it's answered", async () => {
+    const r = request({
+      session: "bss_c", turn: "btn_43", kind: "approval",
+      platform: { approval: "apr_1", tool: "redis_create_database", product: "redis", action: "write", resource: null, outside: false },
+      title: "@rev asks to: write redis (POST /v1/redis/databases, tool redis_create_database)",
+      body: "write redis (POST /v1/redis/databases, tool redis_create_database)\n\nApprove: it runs once, as you. Decline: nothing changes.",
+      options: [{ id: "approve", label: "Approve", primary: true }, { id: "decline", label: "Decline", primary: false }],
+    });
+    const yes = { ...r, state: "answered" as const, answer: { option: "approve", text: null }, answered_by: "ada" };
+    bots.chat.mockResolvedValueOnce({ ...chat(), requests: [r] }).mockResolvedValue({ ...chat(), requests: [yes] });
+    bots.answer.mockResolvedValue(yes);
+    show(true);
+    const card = await screen.findByRole("group", { name: "@rev asks: Create Redis" });
+    expect(within(card).queryByRole("textbox")).toBeNull();
+    await userEvent.click(within(card).getByRole("button", { name: "Yes" }));
+    expect(bots.answer).toHaveBeenCalledExactlyOnceWith("acme", r.id, { option: "approve", text: null });
+    expect(await screen.findByText("@ada said yes")).toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: "Yes" })).toBeNull();
+    expect(bots.say).not.toHaveBeenCalled();
+  });
+
+  it("deletes what it made from the receipt only once the person says so, and links its card on the canvas", async () => {
+    const made = { id: "bac_9", kind: "resource.created" as const, target: "redis:rds_1", text: "Made redis rds_1 in Shop", at: T0 + 3, undone_at: null, undoable: true, link: "/dashboard/projects/prj_shop?resource=redis:rds_1" };
+    withTurns(turn({ id: "btn_1", seq: 1, session: "bss_c", origin: "chat", message: "spin up a cache", state: "done", reply: "Made it.", actions: [made], ended_at: T0 + 5 }));
+    bots.undoAction.mockResolvedValue({ ...made, undone_at: T0 + 9, undoable: false });
+    const confirm = vi.spyOn(window, "confirm").mockReturnValueOnce(false).mockReturnValueOnce(true);
+    show();
+    const receipt = within(await screen.findByRole("list", { name: "What it changed" })).getByRole("listitem");
+    expect(within(receipt).getByRole("link", { name: "Open" })).toHaveAttribute("href", made.link);
+    await userEvent.click(within(receipt).getByRole("button", { name: "Undo" }));
+    expect(bots.undoAction).not.toHaveBeenCalled();
+    await userEvent.click(within(receipt).getByRole("button", { name: "Undo" }));
+    expect(bots.undoAction).toHaveBeenCalledExactlyOnceWith("acme", "rev", "bac_9");
+    expect(await within(receipt).findByText("Undone")).toBeInTheDocument();
+    confirm.mockRestore();
   });
 });

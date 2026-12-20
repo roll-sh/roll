@@ -285,6 +285,7 @@ GET /v1/code/changes/{id}/viewed                                                
 PUT /v1/code/changes/{id}/viewed                                                a person marking a file Viewed, in the dashboard
 DELETE /v1/code/changes/{id}/viewed                                             a person unmarking a file, in the dashboard
 POST /v1/code/repos/{owner}/{repo}/attachments                                  a picture for a comment (a body of bytes), pasted or dropped in the dashboard
+GET /v1/code/repos/{owner}/{repo}/attachments                                   a repo's pictures for its writers to take one down, on its settings page
 GET /v1/code/repos/{owner}/{repo}/attachments/{id}                              a comment's picture (its bytes), shown by the dashboard
 DELETE /v1/code/repos/{owner}/{repo}/attachments/{id}                           a comment's picture taken down by whoever uploaded it or a writer, in the dashboard or with curl
 GET /v1/code/me/email                                                           a person's own email setting, read by the dashboard's inbox

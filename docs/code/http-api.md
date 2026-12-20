@@ -1069,6 +1069,10 @@ POST  /v1/code/repos/{owner}/{repo}/attachments?name= <the picture's bytes> → 
       repo: 20 pictures or 20 MiB a day there), `repo_attachments_full` past 2 GiB a repo of pictures something links,
       or past 256 MiB of pictures from people who don't write it, together. A picture nothing in the repo links (a
       comment, a review, a description, release notes, a milestone) a week after it went up is deleted. `url` is absolute (this API's public address)
+GET   /v1/code/repos/{owner}/{repo}/attachments?before= → {items: {id, name, content_type, size, by /* who uploaded it */,
+      linked, outside, created_at, url}[], linked_bytes, outside_bytes}    the repo's pictures, newest first (100 a page;
+      before: the last one's id), for its writers (403 otherwise) to find one to take down. A linked picture's link is
+      looked for again daily: one nothing links any more stops counting and is deleted a week later
 GET   /v1/code/repos/{owner}/{repo}/attachments/{id} → the picture    for whoever reads the repo (404 otherwise): its own
       type, `X-Content-Type-Options: nosniff`, `Content-Security-Policy: default-src 'none'; sandbox`, cached privately
       for a year (never rewritten; ETag is its SHA-256, 304 for `If-None-Match`). A renamed or moved repo's answer 301
