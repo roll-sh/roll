@@ -1881,8 +1881,10 @@ async fn the_seed_runs_once_on_fresh_data_before_services_deploy() {
 
 /// `seed.base` on a project whose only data is Postgres, the seed reading `seed/data.sql`, which
 /// is `main_sql` at the default branch's head; each seed writes a row naming its DATABASE_URL.
+/// Masked bases on: a Postgres branch with rows is masked (by default, with no rules too), so a
+/// seeded base is made on its masked base.
 fn seeded_base_env(main_sql: &str) -> Env {
-    let e = env(json!({ "enabled": true, "resources": { "redis:rdb_cache": "skip" }, "seed": { "image": "postgres:18-alpine", "run": "psql \"$DATABASE_URL\" -f seed/data.sql", "base": true, "inputs": ["seed/data.sql"] } }));
+    let e = env_with_config(json!({ "enabled": true, "resources": { "redis:rdb_cache": "skip" }, "seed": { "image": "postgres:18-alpine", "run": "psql \"$DATABASE_URL\" -f seed/data.sql", "base": true, "inputs": ["seed/data.sql"] } }), |c| c.mask_base_for = std::time::Duration::from_secs(3600));
     e.code.texts.lock().insert("cs_web0:seed/data.sql".into(), main_sql.into());
     let pg = e.pg.clone();
     *e.apps.on_seed.lock() = Some(Box::new(move |db: &str| {
@@ -1940,8 +1942,9 @@ async fn a_change_that_edits_the_seeds_inputs_runs_its_own_seed() {
     let seeds = e.apps.seeds.lock().clone();
     assert_eq!(seeds.len(), 2, "{seeds:?}");
     assert_eq!(seeds[1], format!("fake://{branch}"), "its seed ran on its own branch");
+    // Masked by default, it comes from the parent's masked base: never from the seeded base.
     let from = e.pg.from.lock().clone();
-    assert!(!from.contains_key(&branch), "not branched from the seeded base: {from:?}");
+    assert!(from.get(&branch).is_some_and(|b| b.contains("~pvbase-")), "not branched from the seeded base: {from:?}");
 }
 
 #[tokio::test]
@@ -2000,10 +2003,15 @@ async fn the_seed_base_check_says_what_would_stop_it() {
     let stopped = json!({ "enabled": true, "resources": { "postgres:prj_db": "schema" }, "data_at": "-1h", "seed": seed(json!({ "base": true, "inputs": ["seed/data.sql"] })) });
     assert_eq!(said(stopped).await, (true, vec!["mode postgres:prj_db".to_string(), "kind redis:rdb_cache".into(), "data_at".into(), "no_head acme/api".into()], none.clone()));
 
-    // Masks with masked bases off (as this engine is): no masked base to seed on. And no inputs
-    // named where no roll.toml has a [preview]: keyed by the command alone.
+    // Masks on masked bases (as this engine has them): nothing more said. And no inputs named
+    // where no roll.toml has a [preview]: keyed by the command alone.
     let masked = json!({ "enabled": true, "resources": { "redis:rdb_cache": "skip" }, "masking": { "postgres:prj_db": { "public.users.email": "email" } }, "seed": seed(json!({ "base": true })) });
-    assert_eq!(said(masked).await, (true, vec!["no_masked_base postgres:prj_db".to_string(), "no_head acme/api".into()], vec!["no_inputs acme/web".to_string()]));
+    assert_eq!(said(masked).await, (true, vec!["no_head acme/api".to_string()], vec!["no_inputs acme/web".to_string()]));
+    // With masked bases off, a Postgres branch with rows has none to seed on, rules or not: it's
+    // masked by default, never seeded on the parent as it is.
+    let off = env(on.clone());
+    let check = off.engine.seed_base_check(&off.project).await.unwrap();
+    assert!(check.stops.iter().any(|s| s.code == "no_masked_base" && s.resource.as_deref() == Some("postgres:prj_db")), "{:?}", check.stops);
 
     // No data branched at all, the switch off, and no seed.
     let mut no_data = on.clone();
@@ -2356,7 +2364,7 @@ async fn columns_that_look_like_peoples_data_are_masked_by_default() {
 
 /// A project that never wrote a masking rule still gets what's masked by default: a column that
 /// looks like people's data is masked, said, and the branch labelled `masked`; only `keep` hands it
-/// over as it is (labelled `real`). roll apps' `masked_branch` the same, with no rules.
+/// over as it is (labelled `real`).
 #[tokio::test]
 async fn a_project_with_no_masking_rules_is_masked_by_default() {
     let col = |path: &str, ty: &str| roll_previews::mask::Column { path: path.into(), r#type: Some(ty.into()), ..Default::default() };
@@ -2382,7 +2390,13 @@ async fn a_project_with_no_masking_rules_is_masked_by_default() {
     let (masked, _, by_default, data) = preview(json!({ "enabled": true, "masking": { "postgres:prj_db": { "public.users.email": "keep" } } })).await;
     assert!(masked.is_empty() && by_default.is_empty(), "{masked:?} {by_default:?}");
     assert_eq!(data, "real");
-    // (c) roll apps' lasting environments, through `masked_branch`, with no rules either.
+}
+
+/// roll apps' lasting environments, through `masked_branch`, are masked by default with no rules
+/// either.
+#[tokio::test]
+async fn a_masked_branch_with_no_rules_is_masked_by_default() {
+    let col = |path: &str, ty: &str| roll_previews::mask::Column { path: path.into(), r#type: Some(ty.into()), ..Default::default() };
     let e = env(json!({ "enabled": true }));
     e.pg.columns.lock().insert("prj_db".into(), Ok(vec![col("public.users.email", "text"), col("public.orders.total", "numeric")]));
     let made = e.engine.masked_branch(&e.project, Kind::Postgres, "prj_db", "env-staging", roll_previews::Mode::Branch).await.unwrap();

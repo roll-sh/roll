@@ -2170,7 +2170,7 @@ impl Engine {
     }
 
     /// The release once more, on fresh branches of the preview's Postgres parents as they are now
-    /// (masked by the project's rules before anything connects), in place of its own branches'
+    /// (masked by the project's rules and by default before anything connects), in place of its own branches'
     /// variables; the branches go after, whatever happened. Its outcome is recorded (a failed
     /// release is said, never the converge's failure).
     async fn rehearse_release(&self, r: &Row, s: &Settings, vars: &[(String, String)], release: &crate::settings::Seed, asked: crate::Rehearsal) -> anyhow::Result<()> {
@@ -2188,7 +2188,7 @@ impl Engine {
                 let fresh = b.branch(&res.parent, &name, Mode::Branch).await?;
                 made.push((b.clone(), res.parent.clone(), fresh.r#ref.clone()));
                 let key = format!("{}:{}", res.kind.as_str(), res.parent);
-                self.mask_branch(&b, &r.project_id, &key, &res.parent, &fresh, s).await?;
+                self.mask_branch(&b, &r.project_id, &key, &res.parent, &fresh, Mode::Branch, s).await?;
                 // Its variables in place of the preview's branch's: the same names, wherever their
                 // values went (a suffixed name too), by value (a branch's URL holds its own role's
                 // password, so it's that branch's alone), and the ones roll makes from them

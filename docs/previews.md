@@ -3486,7 +3486,8 @@ rotation"), `unopened` how many no key here opens.
       when they're made, so the first branch of a parent with no rules reads its columns and
       may rewrite once a day, as one with rules does
       (`engine.rs::columns_that_look_like_peoples_data_are_masked_by_default`,
-      `engine.rs::a_project_with_no_masking_rules_is_masked_by_default`). A preview made before
+      `engine.rs::a_project_with_no_masking_rules_is_masked_by_default`,
+      `engine.rs::a_masked_branch_with_no_rules_is_masked_by_default`). A preview made before
       this was the default (a parent with no rules, handed over as it was) is masked when it
       next converges: its rules' digest moved, so it's branched again, as with changed rules.
     - **Masked once, branched many** (Neon's anonymized branches): a masked Postgres branch comes
