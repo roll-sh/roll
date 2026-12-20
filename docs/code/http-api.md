@@ -1090,7 +1090,7 @@ GET|POST /v1/code/email/unsubscribe?t= → a small page    every mail's one-clic
       signed for its person: the GET says what it does and offers the button (it never acts), the POST turns their
       email off; no session needed. 400 for a link roll didn't sign
 GET|PUT|DELETE /v1/code/repos/{owner}/{repo}/watch → {level: "participating" | "all" | "ignore"}    a person watching a repo
-      (GitHub's Watch). `all`: every pull request and issue a person opens there, every comment, and every landing or
+      (GitHub's Watch). `all`: every pull request and issue a person (or a bot) opens there, every comment, and every landing or
       close writes their row (`subscribed`; imports, which no person opened, tell nobody), every watcher who reads the
       repo then, a couple of seconds after (queued in the write that caused it, then told a page at a time); `ignore`: only what's asked
       of them by name (a mention, an assignment, a review request) and what they subscribed to themselves; `participating` (no row, the default): what they take part in. PUT {level} (400 for another word), DELETE
@@ -2752,6 +2752,9 @@ POST   /v1/code/agents/{owner}/automations/runs/{run}/retry → AutomationRun /*
        `retried_at` (its time counts from there); each step that goes again keeps its error and a
        "Retried after the run failed: …" line in its log */
 GET    /v1/code/agents/{owner}/automations/{id} → Automation
+       Automation.flow_marks {untrusted, private, why} is there while it keeps its maker's flow marks (a
+       token that had read outside text or private data saved it; docs/mcp.md, "Hand-offs carry the
+       marks"): each run starts with them. A save in a person's signed-in session clears them.
 PUT    /v1/code/agents/{owner}/automations/{id} AutomationSpec & {revision?} → AutomationSaved
        replaces the definition; with `revision`, 409 {error, current: Automation} when it isn't the current one.
        Runs going on keep the definition they started with.

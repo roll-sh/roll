@@ -2,19 +2,22 @@ import { ArrowRightLeft, ChevronRight, Eye, Fingerprint, FolderInput, Globe, Har
 import { useState } from "react";
 import { isProduction, previewsApi } from "@/lib/previews-api";
 import { SecretsError, type Environment, type LastingAccess } from "@/lib/secrets-api";
+import { lastingNotes } from "@/lib/secrets-lasting";
 import { actorLabel } from "@/lib/secrets-people";
 import { confirmAction } from "@/components/confirm-dialog";
 import { usePeople } from "./people";
 import { useSecrets } from "./secrets-page";
-import { ago, ErrorNote, errorText, ghost, useLoad } from "./ui";
+import { ago, ErrorNote, errorText, ghost, stamp as stampOf, useLoad } from "./ui";
 
 const ICONS: Record<LastingAccess["lasting"]["registration"], LucideIcon> = { sync: Send, identity: Fingerprint, hosts: Globe, export: Share2, gateway: Network, reference: Globe, bootstrap: KeyRound, backup: HardDrive, promote: ArrowRightLeft, preview: Eye, "value-reference": Link2, import: FolderInput, base: Layers };
 
 /**
  * "Reads as people" (docs/secrets.md, "Reviewing lasting access"): what reads a protected
  * environment later as the person who made it, with the lasting approval each was made under or
- * none (made before approved reveals were turned on). Its standing admins see it, under the
- * environment's switches; a row is acted on through its registration's own route.
+ * none (made before approved reveals were turned on), its last use (flagged unused past the
+ * environment's `unused_after_days`), and its end where lasting approvals end ("Lasting access
+ * that ends"). Its standing admins see it, under the environment's switches; a row is acted on
+ * through its registration's own route, and its own person renews it.
  */
 export function LastingAccessList({ env }: { env: Environment }) {
   const { api } = useSecrets();
@@ -48,6 +51,9 @@ function Row({ env, row: r, onDone }: { env: Environment; row: LastingAccess; on
   const { dir, me } = usePeople();
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const notes = lastingNotes(r);
+  // Its own person renews it (a refusal for want of a lasting approval offers to ask for one).
+  const renewable = r.expires_at != null && r.active && (!r.person || r.person === me);
   // A reference or an import no person wrote (the operator, a token with no person) has no
   // person; one recorded as made before approved reveals were turned on may have no maker either.
   const who = r.person || r.maker ? actorLabel(r.person || r.maker, dir, me) : { text: "made before", title: "Made before approved reveals were turned on here: who made it wasn't recorded" };
@@ -111,6 +117,13 @@ function Row({ env, row: r, onDone }: { env: Environment; row: LastingAccess; on
         return null;
     }
   })();
+  const renew = () => {
+    setBusy(true);
+    api.renewLasting(env.slug, r.lasting.registration, r.id).then(
+      () => (setError(null), setBusy(false), onDone()),
+      (e) => (setError(errorText(e)), setBusy(false)),
+    );
+  };
   const act = async () => {
     if (!action || !(await confirmAction(action.ask, { action: action.label }))) return;
     setBusy(true);
@@ -137,6 +150,19 @@ function Row({ env, row: r, onDone }: { env: Environment; row: LastingAccess; on
             ) : (
               <span title="Made before approved reveals were turned on here, or while they were off: no one approved it">no approval</span>
             )}
+            {notes.used && (
+              <span title={r.last_used_at ? stampOf(r.last_used_at) : "No use recorded"}>
+                {" · "}
+                {notes.used}
+              </span>
+            )}
+            {notes.ends && (
+              <span title={r.expires_at ? `Its lasting approval here ends ${stampOf(r.expires_at)}` : undefined}>
+                {" · "}
+                {notes.ends}
+              </span>
+            )}
+            {notes.unused && <span className="ml-1.5 rounded-full border border-line-2 px-1.5 text-[10.5px] text-muted">unused</span>}
           </div>
           {r.lasting.registration === "value-reference" && (
             <div className="text-[11.5px] text-subtle">
@@ -145,6 +171,11 @@ function Row({ env, row: r, onDone }: { env: Environment; row: LastingAccess; on
           )}
           {r.problem && <div className="text-[11.5px] text-danger">{r.problem}</div>}
         </div>
+        {renewable && (
+          <button type="button" className={ghost} disabled={busy} onClick={renew} title="Renew its lasting approval: it spends a new lasting approval for exactly this">
+            Renew
+          </button>
+        )}
         {action && (
           <button type="button" className={ghost} disabled={busy} onClick={act}>
             {action.label}

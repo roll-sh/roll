@@ -10651,7 +10651,46 @@ reads any key there alone.
   (previews' own rules route), remove an import (`PUT …/imports` of the folder in `lasting.to`), or
   have the writer change the referencing key (`lasting.name` in `lasting.to`). References a product bound (`roll://`, read as its maker) are that
   product's to list, so they're not here: each read is audited as `secrets.resolve`, naming its
-  maker.
+  maker. Each row also says when it last read the environment (`last_used_at`) and whether it's
+  `unused`, and, where lasting approvals end, when its own ends (`expires_at`, `expired`): see
+  "Lasting access that ends".
+- **Lasting access that ends.** Like Infisical's temporary access, Vault's TTLs and AWS IAM Access
+  Analyzer's unused-access findings, an environment that asks for approved reveals may set
+  `lasting_days` (1–365; `PUT …/policy`, `roll secrets envs protect production --reveal-approval
+  --lasting-days 90`; `null` or `--no-lasting-days`: until removed, the default). Every lasting
+  approval recorded there then carries an end, `lasting_days` after it's recorded (`expires_at` on
+  its row). Setting it cuts nothing off at once: every row of the list without an end, made
+  before approved reveals or under an approval, gets the full term from then, and the policy's
+  audit row says how many. Changing it applies to what's recorded or renewed after; clearing it,
+  or ending approved reveals there, clears every end. Past its end a registration reads that
+  environment no more, failing closed as one with no record does, through the check each kind
+  already makes that it's held: a link's (a reference, an import, a base) resolves for nobody, a
+  preview rule's previews read as untrusted, a share counts for nothing, a sync pushes nothing
+  (an error, and after a day it's paused), an identity doesn't log in (one that reads every
+  environment, or a gateway's, stops when any of its rows ends), a key's hosts swap nothing, a
+  gateway's link drops within 30 seconds and doesn't connect, and the backups don't run. To
+  renew it, its maker asks for a new lasting approval for exactly that registration (`kind:
+  "lasting"` with the row's `lasting`, as a `lasting_approval_required` answer gives it), and once
+  it's approved spends it with `POST …/environments/{env}/lasting-access/{registration}/{id}/renew`
+  (`roll secrets envs renew-lasting production sync syn_…`; the dashboard's "Renew" on the row):
+  the end moves `lasting_days` from now, under that approval, audited `lasting.renew`, and an
+  expired row reads again. Only the row's person renews it, needing reveal where it reads; someone
+  who waits on no one (the operator, an admin) renews it with no approval. It's a person's call:
+  roll's MCP server is refused, as every spend of an approval is. A week before an end, the
+  environment's approvers and the row's person are mailed once for that end (the notifier that
+  mails reveal requests), and the sweep audits `lasting.expired` once when it finds a row past its
+  end, each row claimed in its own write.
+- **Last use.** Each row says when it last read the environment (`last_used_at`): a sync's last
+  push, an identity's last login, a gateway's link's last report (every 30 seconds while it's up)
+  and a backup schedule's last run, from their own records; a key's hosts' last swap, a share's
+  and a link's last resolve through it and a preview rule's last read, kept in `lasting_uses`. Those
+  are noted in memory where the read happens and written at most once an hour per row per node,
+  never per read, and the database keeps a newer use only an hour past the one it has; a read
+  region's reads aren't counted. Names and times only, never a value. A row with no recorded use
+  for the environment's `unused_after_days` (1–365, 30 by default; `--unused-after-days`) is
+  `unused: true`, counted from the last of its last use, when it was made or renewed, and when
+  roll began keeping uses (`secrets-lasting-uses-1`), so nothing is flagged for want of a record.
+  A paused or stopped row isn't flagged.
 - **Copies out of it.** A person whose reveals wait there can't promote its values into an
   environment that doesn't ask (403): they'd read them there alone. Into another environment that
   asks, the copy stays where it lands (under that environment's approvers, and after it stops
@@ -11271,7 +11310,7 @@ region:
 | `DELETE /environments/{env}?confirm=` | | 204 for an ephemeral one; 200 `{environment, deleted_at, purge_at}` for a standard one, kept for the window; 202 `{request}` when its policy asks for approvals (409 `confirm_required`, naming what breaks, until `confirm` repeats the slug of a protected or referenced one) |
 | `GET /environments/{env}/deletion` | | `{environment, secrets, window_days, confirm, needs_request, approvals, breaks: {project?, environment, path, key?, via: "reference" \| "import" \| "service" \| "sandbox" \| "sync" \| "identity" \| "token", name?, id?}[]}` (`delete`; `name`: the service, sandbox, identity or token's, or a sync's `kind target`; an identity's or token's `name` and `id` only for a project admin) |
 | `POST /environments/{env}/recover` | | `{project, environment, recovered_at, rotated, rotation_failed: string[]}`: a deleted environment back within its window (`admin`; audited as `environment.recover`) |
-| `PUT /environments/{env}/policy` | `{protected, approvals?, approvers?, notify_url?, approval_ttl_days?, bypass?, step_up?, reveal_approval?}` | `Environment` (`approval_ttl_days` 1–30; `bypass` people, `group:<id>` or `role:X`, at most 50. Both kept when absent, as `notify_url` is; `null` resets them: 7 days, the standing admins. `step_up` ("Step-up"): kept when absent, only with `protected` (400 otherwise; unprotecting ends it), 403 naming the policy when it's off under `step_up_protected`; turning it off or unprotecting where it's asked is 403 `step_up_required` for a stale session. `reveal_approval` ("Approved reveals"): kept when absent, only with `protected` (400 otherwise; unprotecting ends it); turning it off asks a recent sign-in as step-up's off does. A standing admin's signed-in session or the operator; any other token, or a call through roll's MCP server, 403 `needs_session`) |
+| `PUT /environments/{env}/policy` | `{protected, approvals?, approvers?, notify_url?, approval_ttl_days?, bypass?, step_up?, reveal_approval?}` | `Environment` (`approval_ttl_days` 1–30; `bypass` people, `group:<id>` or `role:X`, at most 50. Both kept when absent, as `notify_url` is; `null` resets them: 7 days, the standing admins. `step_up` ("Step-up"): kept when absent, only with `protected` (400 otherwise; unprotecting ends it), 403 naming the policy when it's off under `step_up_protected`; turning it off or unprotecting where it's asked is 403 `step_up_required` for a stale session. `reveal_approval` ("Approved reveals"): kept when absent, only with `protected` (400 otherwise; unprotecting ends it); turning it off asks a recent sign-in as step-up's off does. `lasting_days` (1–365, "Lasting access that ends"): kept when absent, `null` clears it, only with `reveal_approval` (400 otherwise; ending approved reveals clears it). `unused_after_days` (1–365): kept when absent, `null` is 30. A standing admin's signed-in session or the operator; any other token, or a call through roll's MCP server, 403 `needs_session`) |
 | `GET /environments/{env}/folder-policies` | | `FolderPolicy[]` |
 | `PUT /environments/{env}/folder-policies?path=` | `{approvals?, approvers?, approval_ttl_days?}` | `FolderPolicy` (`admin`: a standing admin's signed-in session or the operator, any other token or a call through roll's MCP server 403 `needs_session`; `approval_ttl_days` 1–30, kept when absent, 7 for a new policy) |
 | `DELETE /environments/{env}/folder-policies?path=` | | 204; 404 when the folder has none (`admin`, as `PUT`) |
@@ -11330,7 +11369,8 @@ region:
 | `POST /environments/{env}/requests/{id}/close` | | `Request` |
 | `POST /environments/{env}/requests/{id}/reopen` | | `Request` (its author, or a standing admin from their signed-in session or the operator: 403 for an elevation, 403 `needs_session` for a token or a call through roll MCP; 409 unless it's `rejected`: every review dropped, `open`, its approvers mailed again) |
 | `GET /environments/{env}/reveal-requests?state=` | | `RevealRequest[]`, newest first (200 at most): the caller's own, and those of folders they're an admin of on their standing role (`state`: `open`, `approved`, `denied`, `used`, `expired` or `withdrawn`) ("Approved reveals") |
-| `GET /environments/{env}/lasting-access` | | `LastingAccess[]`: what reads the environment later as a person, made-before-the-protection first, then newest first (at most 500 of each kind); its standing admins and the operator, 404 for anyone else ("Reviewing lasting access") |
+| `GET /environments/{env}/lasting-access` | | `LastingAccess[]`: what reads the environment later as a person, made-before-the-protection first, then newest first (at most 500 of each kind), each with `last_used_at`, `unused`, and `expires_at` and `expired` where lasting approvals end; its standing admins and the operator, 404 for anyone else ("Reviewing lasting access", "Last use") |
+| `POST /environments/{env}/lasting-access/{registration}/{id}/renew` | | `{registration, id, approval?, expires_at}`: the row's lasting approval ends `lasting_days` from now, spending the caller's approved lasting request for exactly the row's `lasting` (403 `lasting_approval_required` carrying it when there's none), or none for a caller who waits on no one; 404 for a row the list doesn't have, 400 where lasting approvals don't end, 403 for anyone but the row's person or without reveal there; audited `lasting.renew` ("Lasting access that ends") |
 | `POST /environments/{env}/reveal-requests` | `{kind?, path?, keys?, lasting?, reason}` | 201 `RevealRequest` (a person's session or token: 400 for any other caller, and where the environment doesn't ask; 403 for what the caller may not reveal; 429 with 10 waiting; `kind` `look` (default: `path`, `keys` 1–100, absent for every key in the folder and under it) or `lasting` (`lasting` as a `lasting_approval_required` answer gave it, in this environment; no `path` or `keys`); `reason` 1–500 characters; its approvers mailed) |
 | `GET /environments/{env}/reveal-requests/{id}` | | `RevealRequest` (its person, or an admin of its folder; 404 to anyone else) |
 | `POST /environments/{env}/reveal-requests/{id}/approve` | `{note?}` | `RevealRequest` (an approver of the environment's changes who's an admin of its folder on their standing role, from their signed-in session or the operator: 403 `needs_session` for a token or a call through roll MCP, 403 for its own person; 409 unless it's `open`) |

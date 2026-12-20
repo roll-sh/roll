@@ -223,7 +223,7 @@ async fn handle(State(m): State<Mcp>, ext: axum::http::Extensions, uri: axum::ht
     };
     // The deployment's MCP policy holds this server as it holds roll's own /v1/mcp
     // (crate::mcp_policy): every caller but the operator's token, re-read on every request.
-    let conn = match crate::mcp_policy::Conn::of(&m.code, m.code.caller(bearer(&headers).as_deref()), lockdown) {
+    let conn = match crate::mcp_policy::Conn::of(&m.code, m.code.caller_and_token_id(bearer(&headers).as_deref()), lockdown) {
         Ok(c) => c,
         Err(why) => return http_error(StatusCode::UNAUTHORIZED, why),
     };
@@ -2068,18 +2068,17 @@ fn body_of(args: &Value, drop: &[&str]) -> Value {
 
 async fn call_tool(m: &Mcp, headers: &HeaderMap, name: &str, args: &Value, conn: &crate::mcp_policy::Conn) -> Value {
     let result = answer(m, headers, name, args, conn).await;
-    audit_call(&m.code, headers, &conn.caller, name, &result);
+    audit_call(&m.code, conn, name, &result);
     result
 }
 
 /// One row of the caller's owner's audit log per tool call (`bot_audit`, `mcp.call`; docs/code/mcp.md,
 /// "Audit"), as roll's own /v1/mcp's gate writes one per request: the tool, the token, the outcome,
 /// and a refusal's code and why. Never the arguments or the answer. The operator and no token have
-/// no owner to log it for.
-fn audit_call(code: &Code, headers: &HeaderMap, caller: &crate::Result<Caller>, name: &str, result: &Value) {
-    let Some(bearer) = bearer(headers) else { return };
-    let Ok(caller) = caller else { return };
-    let (owner, bot, token) = match &caller {
+/// no owner to log it for. The row goes to this node's writer ([`AuditRow`]), off the call's path.
+fn audit_call(code: &Code, conn: &crate::mcp_policy::Conn, name: &str, result: &Value) {
+    let Ok(caller) = conn.caller.as_ref() else { return };
+    let (owner, bot, token) = match caller {
         Caller::Owner { id, token, .. } => (id.clone(), caller.bot().map(|b| b.bot.id.clone()), token.clone()),
         Caller::App { owner_id, name: app, .. } => (owner_id.clone(), None, format!("app:{app}")),
         _ => return,
@@ -2102,8 +2101,7 @@ fn audit_call(code: &Code, headers: &HeaderMap, caller: &crate::Result<Caller>, 
     };
     let mut detail = json!({ "tool": name, "token": token, "outcome": outcome });
     // The token's id (`tok_…`), as the dashboard's tokens list shows it; the name alone for an app.
-    let id: Option<String> = code.db.sql().query_row("SELECT id FROM owner_tokens WHERE hash = ?", [crate::hash_token(&bearer)], |r| r.get(0)).optional().ok().flatten().flatten();
-    if let Some(id) = id {
+    if let Some(id) = &conn.token_id {
         detail["token_id"] = json!(id);
     }
     if let Some(c) = s["code"].as_str().or(s["refused"].as_str()) {
@@ -2115,8 +2113,58 @@ fn audit_call(code: &Code, headers: &HeaderMap, caller: &crate::Result<Caller>, 
     if let Some(status) = s["http_status"].as_u64() {
         detail["status"] = json!(status);
     }
-    if let Err(e) = code.db.sql().write(|c| crate::bots::audit(c, &owner, bot.as_deref(), &actor, "mcp.call", &detail)) {
-        tracing::warn!(tool = %name, error = %e, "an MCP call's audit row wasn't written");
+    let row = AuditRow { owner, bot, actor, detail: detail.to_string(), at: crate::db::now() };
+    if let Some(row) = code.mcp_audit.queue(row)
+        && !write_audit(code.db.sql(), std::slice::from_ref(&row))
+    {
+        // The queue is full and the database refused the row too: wait for room (never dropped).
+        if code.mcp_audit.send(row).is_err() {
+            tracing::error!(tool = %name, "an MCP call's audit row wasn't written: the writer is gone");
+        }
+    }
+}
+
+/// Audit rows queued at most, and written per transaction at most.
+const AUDIT_QUEUE: usize = 4_096;
+const AUDIT_BATCH: usize = 512;
+
+/// One tool call's `mcp.call` row of `bot_audit`, waiting for this node's writer (a write per call
+/// held every call, reads included, on the database's writer).
+pub(crate) struct AuditRow {
+    owner: String,
+    bot: Option<String>,
+    actor: String,
+    detail: String,
+    /// When the call was made, not when the row is written.
+    at: i64,
+}
+
+/// This node's writer of tool calls' audit rows (code_sql::batch): what's queued goes in one
+/// transaction. [`Code::flush_mcp_audit`] at shutdown, and before the audit log is read.
+pub(crate) fn audit_writer(db: code_sql::Db) -> std::io::Result<code_sql::batch::Batcher<AuditRow>> {
+    code_sql::batch::Batcher::spawn("roll-code-mcp-audit", AUDIT_QUEUE, AUDIT_BATCH, move |rows| if write_audit(&db, rows) { Vec::new() } else { (0..rows.len()).collect() })
+}
+
+/// Write `rows` in one transaction: all or none (nothing in a row is the database's to refuse on
+/// its own, so a refusal is the database's state, and every row waits).
+fn write_audit(db: &code_sql::Db, rows: &[AuditRow]) -> bool {
+    let written = db.write(|c| {
+        c.execute_many(
+            "INSERT INTO bot_audit (owner_id, bot_id, actor, action, detail, at) VALUES (?, ?, ?, 'mcp.call', ?, ?)",
+            rows.iter().map(|r| [&r.owner as &dyn code_sql::ToValue, &r.bot, &r.actor, &r.detail, &r.at]),
+        )
+    });
+    if let Err(e) = &written {
+        tracing::warn!(rows = rows.len(), error = %e, "writing MCP calls' audit rows");
+    }
+    written.is_ok()
+}
+
+impl Code {
+    /// Wait (at most `max`) for the MCP calls' audit rows queued on this node so far to be
+    /// written: at shutdown (a rolling restart keeps them), and before the audit log is read.
+    pub fn flush_mcp_audit(&self, max: std::time::Duration) -> bool {
+        self.mcp_audit.flush(max)
     }
 }
 

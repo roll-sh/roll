@@ -58,6 +58,12 @@ pub(crate) struct EnvRow {
     /// Its protection makes each reveal a person makes here wait on another person's approval
     /// (docs/secrets.md, "Approved reveals"); only while protected.
     pub reveal_approval: bool,
+    /// Days a lasting approval recorded here lasts (docs/secrets.md, "Lasting access that ends");
+    /// `None`: until what it was for is removed. Only while it asks for approved reveals.
+    pub lasting_days: Option<i64>,
+    /// Days with no recorded use after which a row of its lasting-access list is flagged unused;
+    /// `None`: [`crate::lasting::UNUSED_AFTER_DAYS`].
+    pub unused_after_days: Option<i64>,
 }
 
 impl EnvRow {
@@ -159,7 +165,7 @@ fn previews_lifecycle(caller: &Caller, env: &EnvRow, renames: bool, expiry: bool
 
 const ENV_COLUMNS: &str = "id, project_id, slug, name, position, kind, base_id, labels, expires_at, protected, approvals, approvers, created_at";
 /// What reads select: the columns above, and the ones added since.
-const ENV_SELECT: &str = "id, project_id, slug, name, position, kind, base_id, labels, expires_at, protected, approvals, approvers, created_at, max_age_days, notify_host, COALESCE(trusted, 0), branches, approval_ttl_days, bypass, COALESCE(step_up, 0), COALESCE(reveal_approval, 0)";
+const ENV_SELECT: &str = "id, project_id, slug, name, position, kind, base_id, labels, expires_at, protected, approvals, approvers, created_at, max_age_days, notify_host, COALESCE(trusted, 0), branches, approval_ttl_days, bypass, COALESCE(step_up, 0), COALESCE(reveal_approval, 0), lasting_days, unused_after_days";
 
 fn env_row(r: &code_sql::Row<'_>) -> code_sql::Result<EnvRow> {
     let kind: String = r.get(5)?;
@@ -185,6 +191,8 @@ fn env_row(r: &code_sql::Row<'_>) -> code_sql::Result<EnvRow> {
         bypass: r.get::<_, Option<String>>(18)?.map(|s| from_json(&s)),
         step_up: r.get::<_, i64>(19)? != 0,
         reveal_approval: r.get::<_, i64>(20)? != 0,
+        lasting_days: r.get(21)?,
+        unused_after_days: r.get(22)?,
     })
 }
 
@@ -227,6 +235,14 @@ pub struct Environment {
     /// Each reveal a person makes here waits on another person's approval (docs/secrets.md,
     /// "Approved reveals"). Never on an unprotected one.
     pub reveal_approval: bool,
+    /// Days each lasting approval recorded here lasts before its maker renews it (1–365;
+    /// docs/secrets.md, "Lasting access that ends"); absent: until what it was for is removed.
+    /// Only while it asks for approved reveals.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub lasting_days: Option<i64>,
+    /// Days with no recorded use after which its lasting-access list flags a row unused (1–365,
+    /// 30 by default).
+    pub unused_after_days: i64,
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -353,6 +369,15 @@ pub struct Policy {
     /// protected environment: unprotecting turns it off.
     #[serde(default)]
     pub reveal_approval: Option<bool>,
+    /// Days each lasting approval recorded here lasts (1–365; docs/secrets.md, "Lasting access
+    /// that ends"); `null`: until what it was for is removed; absent keeps it. Only where it asks
+    /// for approved reveals: ending those clears it.
+    #[serde(default, deserialize_with = "some")]
+    pub lasting_days: Option<Option<i64>>,
+    /// Days with no recorded use after which a lasting-access row is flagged unused (1–365);
+    /// `null`: 30; absent keeps it.
+    #[serde(default, deserialize_with = "some")]
+    pub unused_after_days: Option<Option<i64>>,
 }
 
 /// Never the notify URL (a credential).
@@ -367,6 +392,8 @@ impl std::fmt::Debug for Policy {
             .field("bypass", &self.bypass)
             .field("step_up", &self.step_up)
             .field("reveal_approval", &self.reveal_approval)
+            .field("lasting_days", &self.lasting_days)
+            .field("unused_after_days", &self.unused_after_days)
             .finish()
     }
 }
@@ -473,6 +500,8 @@ pub(crate) fn insert(
         bypass: None,
         step_up: false,
         reveal_approval: false,
+        lasting_days: None,
+        unused_after_days: None,
     })
 }
 
@@ -544,6 +573,8 @@ fn view(c: &Conn<'_>, rows: Vec<EnvRow>) -> Result<Vec<Environment>> {
             bypass: e.bypass,
             step_up: e.protected && (e.step_up || floor),
             reveal_approval: e.protected && e.reveal_approval,
+            lasting_days: e.lasting_days.filter(|_| e.protected && e.reveal_approval),
+            unused_after_days: e.unused_after_days.unwrap_or(crate::lasting::UNUSED_AFTER_DAYS),
         })
         .collect())
 }
@@ -969,6 +1000,19 @@ impl Secrets {
             },
             false => None,
         };
+        for (field, days) in [("lasting_days", p.lasting_days), ("unused_after_days", p.unused_after_days)] {
+            if let Some(Some(d)) = days
+                && !(1..=crate::lasting::DAYS_MAX).contains(&d)
+            {
+                return Err(Error::BadRequest(format!("{field} is 1–{} days", crate::lasting::DAYS_MAX)));
+            }
+        }
+        // What reads it as people now that isn't a link, for each to get an end where lasting
+        // approvals start ending (links get theirs in the write, which may record them).
+        let listed = match p.protected && (matches!(p.lasting_days, Some(Some(_))) || p.reveal_approval == Some(true)) {
+            true => self.lasting_keys(&self.db.read(|c| by_slug(c, project, slug))?, &dek)?,
+            false => Vec::new(),
+        };
         let (out, narrowed) = self.db.write(|c| {
             let env = by_slug(c, project, slug)?;
             match &p.notify_url {
@@ -1006,6 +1050,12 @@ impl Secrets {
                 return Err(Error::BadRequest("reveal_approval is a protected environment's: protect it too (\"protected\": true)".into()));
             }
             let reveal_approval = p.protected && p.reveal_approval.unwrap_or(env.reveal_approval);
+            if matches!(p.lasting_days, Some(Some(_))) && !reveal_approval {
+                return Err(Error::BadRequest("lasting_days is an environment's that asks for approved reveals: turn reveal_approval on too".into()));
+            }
+            // Ending approved reveals ends this too.
+            let lasting_days = if reveal_approval { p.lasting_days.unwrap_or(env.lasting_days) } else { None };
+            let unused_after_days = p.unused_after_days.unwrap_or(env.unused_after_days);
             // Ending approved reveals (turned off, or unprotected while on) asks a recent sign-in
             // wherever it is, step-up or not, and its approvers are mailed at once.
             let ended = env.protected && env.reveal_approval && !reveal_approval;
@@ -1017,8 +1067,8 @@ impl Secrets {
                 crate::requests::queue_mails(c, &env, &notice, 0, &crate::requests::mailed(&gates, &who, &st), now)?;
             }
             c.execute(
-                "UPDATE environments SET protected = ?, approvals = ?, approvers = ?, approval_ttl_days = ?, bypass = ?, step_up = ?, reveal_approval = ? WHERE id = ?",
-                params![p.protected as i64, approvals, json(&approvers), ttl, bypass.as_ref().map(json), step_up as i64, reveal_approval as i64, env.id],
+                "UPDATE environments SET protected = ?, approvals = ?, approvers = ?, approval_ttl_days = ?, bypass = ?, step_up = ?, reveal_approval = ?, lasting_days = ?, unused_after_days = ? WHERE id = ?",
+                params![p.protected as i64, approvals, json(&approvers), ttl, bypass.as_ref().map(json), step_up as i64, reveal_approval as i64, lasting_days, unused_after_days, env.id],
             )?;
             let mut summary = if p.protected { format!("protected, {approvals} approval{}", if approvals == 1 { "" } else { "s" }) } else { "unprotected".into() };
             if step_up != env.step_up {
@@ -1045,6 +1095,25 @@ impl Secrets {
                 }
             } else if reveal_approval {
                 summary.push_str(", reveal approval");
+            }
+            // Lasting approvals that end (lasting.rs): turned on, nothing recorded here is cut off
+            // at once; each row gets the full term from now.
+            let had = env.lasting_days.filter(|_| env.protected && env.reveal_approval);
+            if lasting_days != had {
+                match lasting_days {
+                    Some(d) => {
+                        let n = crate::lasting::give_ends(c, &env, &listed, now + d * crate::lasting::DAY_MS)?;
+                        let s = |n: i64| if n == 1 { "" } else { "s" };
+                        summary.push_str(&format!(", lasting approvals end after {d} day{} ({n} registration{} here given an end of {})", s(d), s(n), crate::deleted::utc(now + d * crate::lasting::DAY_MS)));
+                    }
+                    None => {
+                        crate::lasting::clear_ends(c, &env.id)?;
+                        summary.push_str(", lasting approvals no longer end");
+                    }
+                }
+            }
+            if unused_after_days != env.unused_after_days {
+                summary.push_str(&format!(", lasting access unused after {} days", unused_after_days.unwrap_or(crate::lasting::UNUSED_AFTER_DAYS)));
             }
             // Health's `production_unprotected`, as it starts; otherwise who may change what moved.
             let event = if slug == crate::PRODUCTION && env.protected && !p.protected {
@@ -1471,7 +1540,7 @@ pub(crate) fn drop_env(c: &Conn<'_>, env: &EnvRow) -> Result<()> {
     c.execute(&format!("{}env_id = ?)", crate::intercept::RECHECK_HOLDERS), [&env.id])?;
     c.execute("DELETE FROM key_hosts WHERE secret_id IN (SELECT id FROM secrets WHERE env_id = ?)", [&env.id])?;
     c.execute("DELETE FROM totp_checks WHERE secret_id IN (SELECT id FROM secrets WHERE env_id = ?)", [&env.id])?;
-    for t in ["secrets", "versions", "requests", "leases", "folders", "imports", "exports", "folder_policies", "placeholders", "freezes", "syncs", "notices", "read_bursts", "shares", "value_requests", "lasting_approvals", "preview_reads"] {
+    for t in ["secrets", "versions", "requests", "leases", "folders", "imports", "exports", "folder_policies", "placeholders", "freezes", "syncs", "notices", "read_bursts", "shares", "value_requests", "lasting_approvals", "preview_reads", "lasting_uses"] {
         c.execute(&format!("DELETE FROM {t} WHERE env_id = ?"), [&env.id])?;
     }
     c.execute("DELETE FROM imports WHERE from_env_id = ?", [&env.id])?;

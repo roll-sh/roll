@@ -605,7 +605,7 @@ impl roll_previews::ports::Apps for RollApps {
     /// egress says `roll`. It runs no command of the project's and no browser: those are roll's
     /// runtime's, which [`Services`] answers for.
     async fn can(&self, _project: &str) -> anyhow::Result<roll_previews::ports::Can> {
-        Ok(roll_previews::ports::Can { runtime: "roll apps".into(), closed_egress: true, closed_jobs: false, browser: false, browser_beside: false })
+        Ok(roll_previews::ports::Can { runtime: "roll apps".into(), closed_egress: true, closed_jobs: false, browser: false, browser_beside: false, closed_products: true })
     }
 
     /// What the preview's environments' egress proxies refused, each host once: `<host>`, or
