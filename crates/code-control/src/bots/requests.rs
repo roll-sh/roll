@@ -454,7 +454,7 @@ pub(crate) fn request_json(code: &Code, r: &RequestRow) -> Value {
     json!({
         "id": r.id, "session": r.session, "turn": r.turn, "kind": r.kind, "thread_request": thread_request, "manage": super::manage::manage_json(code, &p["data"]),
         "place": super::place::place_json(&p["data"]), "profile_secret": super::profile::secret_json(&p["data"]),
-        "profile_confirm": super::profile::confirm_json(&p["data"]),
+        "profile_confirm": super::profile::confirm_json(&p["data"]), "profile_connect": super::profile::connect_json(&p["data"]),
         "sandbox": sandbox, "platform": platform, "github": super::github::request_github(code, &p["data"]), "org": super::orgs::request_org(&p["data"]), "for_user": r.for_user.as_deref().map(|u| code.owner_name_of(u)),
         "title": p["title"].as_str().unwrap_or_default(), "body": p["body"].as_str().unwrap_or_default(), "options": options,
         "state": r.shown_state(), "answer": answer, "parked": p["data"]["parked"] == true,
@@ -628,6 +628,10 @@ async fn answer(State(code): State<Arc<Code>>, caller: Caller, via: Via, Path((o
     if r.kind == "approval" && r.payload["data"]["for"] == "profile_secret" && option.as_deref() == Some("saved") {
         super::profile::check_saved(&code, r.for_user.as_deref().unwrap_or(&me), &r.payload["data"]).await?;
     }
+    // A connection's card is `connected` only once the person is (docs/mcp.md, "A person's own connections").
+    if r.kind == "approval" && r.payload["data"]["for"] == "profile_connect" && option.as_deref() == Some("connected") {
+        super::profile::check_connected(&code, r.for_user.as_deref().unwrap_or(&me), &r.payload["data"])?;
+    }
     // The provider's own question goes to the thread, not to a new turn.
     if r.payload["data"]["for"] == "thread" {
         return answer_thread(&code, &caller, &bot.handle, &r, option.as_deref(), text.as_deref(), &me).await;
@@ -731,7 +735,7 @@ async fn answer(State(code): State<Arc<Code>>, caller: Caller, via: Via, Path((o
             // A bot's write to the person's profile (§7.9): kept or dropped in this same write.
             ("approval", "profile_confirm") => super::profile::answer_confirm(c, cur.for_user.as_deref().unwrap_or(&me), &cur.payload["data"], option.as_deref())?,
             // An org's card (§4.7): made, or not, after this write.
-            ("approval", "manage" | "sandbox" | "profile_secret" | "platform" | "org") => {}
+            ("approval", "manage" | "sandbox" | "profile_secret" | "profile_connect" | "platform" | "org") => {}
             // A placement card (§4.6) is applied after this write; one for a GitHub import (§4.6)
             // that the person declined is the bot's next turn now.
             ("approval", "place") if super::github::import_data(&cur.payload["data"]).is_none() => {}

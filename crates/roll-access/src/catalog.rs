@@ -766,6 +766,7 @@ pub const OPERATOR_ONLY: &[(&str, &str)] = &[
     ("/v1/code/github/callback", "a person's GitHub authorization ends in the browser that started it (its cookie and the state), never with a token"),
     ("/v1/mcp/upstreams/{id}/connect/callback", "a sign-in to an upstream MCP server ends in the browser session that started it, never with a token"),
     ("/v1/mcp/upstreams/{id}/connection", "a token never ends a person's connection to an upstream MCP server: the person does, signed in, or the operator drops it"),
+    ("/v1/mcp/me/connections", "a person's own connections are theirs, in their session: a token never signs them in to a service, nor reads which they connected"),
     ("/v1/access/audit/sinks/{id}", "where the audit log is sent is the operator's choice"),
     ("/v1/access/audit/sinks/{id}/retry", "where the audit log is sent is the operator's choice"),
     ("/v1/access/audit/sinks/{id}/skip", "what the audit log's receivers never get is the operator's choice"),

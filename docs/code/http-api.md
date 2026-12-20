@@ -1603,6 +1603,11 @@ POST   /v1/code/agents/{owner}/bots/{handle}/profile {kind: "preference" | "note
        (their project has another member). 413 `too_large` (2 KiB), 429 `too_many_pending` (20 of a bot's waiting for the
        person; their own entries keep their 200, `profile_full`), 429 `too_many_cards` (10 profile cards open). A receipt
        with Undo, and no row in the owner's audit log unless it was refused.
+       {kind: "connection", service} or {kind: "connection", url, name?} → 202 {status: "waiting_on_person", approval: BotRequest}:
+       a card (`profile_connect: {service, url, name, shown}`, options `connected` and `decline`) for the person to sign in to
+       their own Linear (or any MCP server's https URL) themselves, through `POST /v1/mcp/me/connections` (docs/mcp.md, "A
+       person's own connections"); `connected` is a 409 `not_connected` until they are. Only their own bot (403 `not_personal`),
+       as above otherwise; 409 `no_platform` without roll's platform. bots.md §7.9
 DELETE /v1/code/agents/{owner}/bots/{handle}/profile/{id} → {status: "forgotten", action}
        as POST: forgotten, undoable for 7 days. 404 not the person's.
 GET    /v1/code/me/profile → Profile                                  the person (any credential of theirs that isn't a bot's or an

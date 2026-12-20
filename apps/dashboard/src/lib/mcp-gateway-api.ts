@@ -515,43 +515,10 @@ export const browser = {
   leave: (url: string) => window.location.assign(url),
 };
 
-/**
- * An authorization URL the browser may go to. The endpoint is the upstream's authorization
- * server's choice, so only a web address is followed (never `javascript:` or another scheme).
- */
-export function authorizeHref(url: string): string | null {
-  try {
-    const u = new URL(url);
-    return u.protocol === "https:" || u.protocol === "http:" ? u.href : null;
-  } catch {
-    return null;
-  }
-}
-
-export const CONNECT_OUTCOMES = ["connected", "denied", "failed", "expired", "mismatch"] as const;
-export type ConnectOutcome = (typeof CONNECT_OUTCOMES)[number];
-
-/**
- * How a sign-in went, as its callback told the page (`?mcp_connect=…&mcp_upstream=<name>`). A
- * link can be written by anyone, so the outcome is one of roll's five and the name is shaped like
- * an upstream's; anything else isn't a landing.
- */
-export function connectLanding(search: string): { outcome: ConnectOutcome; upstream: string | null } | null {
-  const q = new URLSearchParams(search);
-  const outcome = q.get("mcp_connect") as ConnectOutcome | null;
-  if (!outcome || !CONNECT_OUTCOMES.includes(outcome)) return null;
-  const name = q.get("mcp_upstream");
-  return { outcome, upstream: name && /^[a-z0-9-]{1,32}$/.test(name) ? name : null };
-}
-
-/** The page's query without a landing's two keys (everything else is kept as written). */
-export function withoutLanding(search: string): string {
-  const q = new URLSearchParams(search);
-  q.delete("mcp_connect");
-  q.delete("mcp_upstream");
-  const rest = q.toString();
-  return rest ? `?${rest}` : "";
-}
+// Shared with the chat's connection card (`my-connections.ts`, which the chat carries without the
+// MCP pages): where a sign-in goes, and how it went.
+export { authorizeHref, CONNECT_OUTCOMES, connectLanding, withoutLanding, type ConnectOutcome } from "./my-connections";
+import type { ConnectOutcome } from "./my-connections";
 
 /** One calm line for a landing. */
 export function landingNotice(l: { outcome: ConnectOutcome; upstream: string | null }): { ok: boolean; text: string } {

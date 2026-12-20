@@ -18,7 +18,7 @@ import { answerText, confirmedAnswer, DenialNote, RequestChoices, RequestWords, 
 import { Busy, PlanList, StepRow, TurnWhy } from "./session-parts";
 import { Clock } from "./clock";
 import { AskWords, isPlatformAsk, PlatformCard } from "./platform-card";
-import { ConfirmCard, PlaceCard, ProfileSecretCard } from "./space-cards";
+import { ConfirmCard, ConnectCard, PlaceCard, ProfileSecretCard } from "./space-cards";
 import { GithubImportCard, ImportOutcome } from "./github-cards";
 import { OrgCard, OrgOutcome } from "./org-card";
 import { askLine, askOutcome } from "@/lib/bot-platform";
@@ -282,6 +282,7 @@ function ChatAsk({ request: r, ctx, reply }: { request: BotRequest; ctx: ChatCon
   if (r.place) return <PlaceCard request={r} handle={handle} answering={x} />;
   // A GitHub import; anything else GitHub sends that this dashboard doesn't know is the generic card below.
   if (r.github?.action === "import") return <GithubImportCard request={{ ...r, github: r.github }} handle={handle} answering={x} />;
+  if (r.profile_connect) return <ConnectCard request={{ ...r, profile_connect: r.profile_connect }} handle={handle} answering={x} />;
   if (r.org) return <OrgCard request={{ ...r, org: r.org }} handle={handle} owner={owner} onAnswered={(saved) => (onAnswered ? onAnswered(saved) : onChanged?.())} />;
   if (r.profile_secret) return <ProfileSecretCard request={{ ...r, profile_secret: r.profile_secret }} handle={handle} owner={owner} answering={x} onSaved={(saved) => (onAnswered ? onAnswered(saved) : onChanged?.())} />;
   return (
