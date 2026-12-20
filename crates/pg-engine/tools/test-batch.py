@@ -212,6 +212,58 @@ def measured(script):
     assert more['took'] < 20 and 'a measurement waits' not in more['out'], f"a waiter beside a full-suite head: {more['took']:.1f} s: {more['out']}"
 
 
+def launcher(script):
+    """Started as the coordinator starts it (no BT_RUN): the wait for a marked measurement is
+    made before the train's unit exists (a stand-in systemd-run says when it was asked for the
+    unit, and with what), the unit is told the wait is done, and no yielding mark is left or
+    written (nothing is active to excuse)."""
+    import time
+    for meas in (2, 0):
+        with tempfile.TemporaryDirectory(prefix='batch-launch-') as d:
+            root = Path(d)
+            tools = root / 'co/crates/pg-engine/tools'
+            shutil.copytree(TOOLS, tools, ignore=shutil.ignore_patterns('bench', 'compat', 'refimage', 'powercut', 'fdwtraffic', '__pycache__'))
+            shutil.copyfile(script, tools / 'batch-train.sh')
+            (root / 'home/.local/bin').mkdir(parents=True)
+            (root / 'home/.local/bin/systemd-run').write_text(
+                '#!/bin/sh\n{ date +%s.%N; ls "$STUB_ROOT/bt/yielding" 2>/dev/null; printf "%s\\n" "$@"; } >"$STUB_ROOT/systemd-run"\n')
+            (root / 'home/.local/bin/systemd-run').chmod(0o755)
+            env = dict(os.environ, HOME=str(root / 'home'), STUB_ROOT=str(root), BT_HOME=str(root / 'bt'), BT_MEASURE_WAIT='30', BT_MEASURE_STEP='0.2')
+            for k in ('BT_RUN', 'BT_MEASURE_WAITED', 'PG_ENGINE_MEASURE_DIR', 'TRAIN_WAIT_FULL', 'TRAIN_WAIT_YIELD'):
+                env.pop(k, None)
+            m = None
+            if meas:
+                m = subprocess.Popen(['sleep', str(meas)])
+                md = root / 'home/.cache/pg-engine-measure'
+                md.mkdir(parents=True)
+                (md / f'running.{m.pid}').write_text(f"{m.pid} {open(f'/proc/{m.pid}/stat').read().rsplit(') ', 1)[1].split()[19]}\n")
+            t0 = time.time()
+            # (Watched while it waits: the mark would be gone again by the time the unit is asked for.)
+            p = subprocess.Popen(['sh', str(tools / 'batch-train.sh'), 'cand/c1'], env=env, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+            marked = False
+            while p.poll() is None and time.time() - t0 < 60:
+                marked = marked or (root / 'bt/yielding').exists()
+                time.sleep(0.02)
+            if p.poll() is None:
+                p.kill()
+            r = subprocess.CompletedProcess(p.args, p.wait(), p.stdout.read(), '')
+            if m:
+                m.kill(); m.wait()
+            assert not marked, 'a yielding mark while the launcher waited: nothing is active to excuse'
+            asked = root / 'systemd-run'
+            assert asked.exists(), f'no unit was asked for: {r.stdout}{r.stderr}'
+            lines = asked.read_text().splitlines()
+            took = float(lines[0]) - t0
+            if meas:
+                assert took >= meas - 0.3, f'the unit was asked for {took:.1f} s in, while a measurement ran {meas} s'
+            else:
+                assert took < 5, f'no measurement, and the unit was asked for after {took:.1f} s'
+            assert '--setenv=BT_MEASURE_WAITED=1' in lines, f'the unit is not told the wait is done: {lines[:6]}'
+            assert not any(l.endswith('/yielding') for l in lines) and not (root / 'bt/yielding').exists(), 'a yielding mark before the unit'
+            log = ''.join(p.read_text() for p in (root / 'bt/runs').glob('*/log'))
+            assert ('a measurement runs: the train waits for it' in log) == bool(meas), f'the run\'s log: {log!r}'
+
+
 def unpushed(script):
     """A green batch the push guard refuses (its candidate takes back lines origin's last commit
     added) stays in the worktree, named in bt/unpushed and by a branch; the next batch waits for
@@ -402,6 +454,7 @@ if __name__ == '__main__':
         del args[i:i + 2]
     check(args[0] if args else TOOLS / 'batch-train.sh', other)
     measured(args[0] if args else TOOLS / 'batch-train.sh')
+    launcher(args[0] if args else TOOLS / 'batch-train.sh')
     regress_order()
     unpushed(args[0] if args else TOOLS / 'batch-train.sh')
     print('ok' + (f': the same candidates at fault and landed as {other}' if other else ''))

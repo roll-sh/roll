@@ -120,6 +120,41 @@ export PATH="$HOME/.cargo/bin:$HOME/.local/bin:/usr/local/bin:/usr/bin:/bin"
 GATE=${BT_STAGES:-$TIER_GATE}
 [ $# -gt 0 ] || { echo "usage: batch-train.sh <candidate branch>..." >&2; exit 2; }
 
+# No measurement during a batch train (the user's rule): agents' measurements wait for a train
+# (tools/train-wait.sh --measure), but a train began beside one already running (2026-12-19:
+# two trains started 2 minutes into a lane's pair). A marked running measurement is waited
+# for before the train touches anything, BT_MEASURE_WAIT seconds at most (600): then the train
+# starts beside it and says so. While it waits, $H/yielding names this process: a wrapper
+# inside its own marked measurement is not held by a train that waits for it (train-wait.sh).
+# A measurement that waits is let in first the same way, within the same limit: trains one
+# after another left a waiting one no moment to start in (its wait reads the units every 40 s),
+# and on 2026-12-20 two had waited 45 and 25 minutes. Not while the full suite runs a head:
+# the measurement waits for that too, and the train would wait for nothing.
+# The wait is made before the train's unit exists (below, "start"): a unit that only waited was a
+# batch train to everything that asks systemd for one (agents' harnesses, train-wait.sh's other
+# callers), so a pair admitted to its lane as a train started would not run beside "a train"
+# that was waiting for that pair, ten minutes each time (2026-12-20). A run started without
+# the launcher (BT_RUN given) waits where it did, in its own process.
+TW="$(dirname "$SELF")/train-wait.sh"
+measured() { "$TW" --running 2>/dev/null || { "$TW" --waiters 2>/dev/null && ! TRAIN_WAIT_FULL="$H/full/running" "$TW" --full 2>/dev/null; }; }
+log() { echo "$(date +%T) $*"; }
+yield_to_measurements() {
+  if measured; then
+    # (The mark only where the wait is made inside the train's unit: it tells train-wait.sh
+    # that this unit, though active, has not begun. Before the unit there is nothing to
+    # excuse, and a mark would excuse another train that runs meanwhile.)
+    [ -z "${BT_RUN:-}" ] || echo "$$ $(sed 's/.*) //' "/proc/$$/stat" | cut -d' ' -f20)" >"$H/yielding"
+    t0=$(date +%s)
+    if "$TW" --running 2>/dev/null; then log "a measurement runs: the train waits for it, ${BT_MEASURE_WAIT:-600} s at most"
+    else log "a measurement waits: the train lets it start and waits for it, ${BT_MEASURE_WAIT:-600} s at most"; fi
+    while measured; do
+      [ $(( $(date +%s) - t0 )) -lt "${BT_MEASURE_WAIT:-600}" ] || { log "a measurement still runs after ${BT_MEASURE_WAIT:-600} s: the train starts beside it"; break; }
+      sleep "${BT_MEASURE_STEP:-10}"
+    done
+    rm -f "$H/yielding"
+  fi
+}
+
 # --- start: detach ---------------------------------------------------------------------------
 if [ -z "${BT_RUN:-}" ]; then
   mkdir -p "$H/runs"
@@ -127,7 +162,9 @@ if [ -z "${BT_RUN:-}" ]; then
   mkdir "$RUN" || exit 1
   echo "$*" >"$RUN/candidates"
   UNIT=pg-engine-batch-train-$(basename "$RUN")
+  yield_to_measurements >>"$RUN/log" 2>&1
   systemd-run --user --unit="$UNIT" --collect --quiet -p LimitNOFILE=524288 -p WorkingDirectory="$REPO" \
+    --setenv=BT_MEASURE_WAITED=1 \
     --setenv=PATH="$PATH" --setenv=HOME="$HOME" --setenv=BT_RUN="$RUN" --setenv=BT_HOME="$H" \
     --setenv=BT_PREFIX="$P" --setenv=BT_PORTS="$PORTS" --setenv=BT_CPUS="$CPUS" \
     --setenv=BT_DRY="${BT_DRY:-}" --setenv=BT_KEEP_TARGET="${BT_KEEP_TARGET:-}" \
@@ -201,29 +238,8 @@ if [ -s "$H/unpushed" ] && [ -d "$WT" ]; then
   done
   rm -f "$H/unpushed"
 fi
-# No measurement during a batch train (the user's rule): agents' measurements wait for a train
-# (tools/train-wait.sh --measure), but a train began beside one already running (2026-12-19:
-# two trains started 2 minutes into a lane's pair). A marked running measurement is waited
-# for before the train touches anything, BT_MEASURE_WAIT seconds at most (600): then the train
-# starts beside it and says so. While it waits, $H/yielding names this process: a wrapper
-# inside its own marked measurement is not held by a train that waits for it (train-wait.sh).
-# A measurement that waits is let in first the same way, within the same limit: trains one
-# after another left a waiting one no moment to start in (its wait reads the units every 40 s),
-# and on 2026-12-20 two had waited 45 and 25 minutes. Not while the full suite runs a head:
-# the measurement waits for that too, and the train would wait for nothing.
-TW="$(dirname "$SELF")/train-wait.sh"
-measured() { "$TW" --running 2>/dev/null || { "$TW" --waiters 2>/dev/null && ! TRAIN_WAIT_FULL="$H/full/running" "$TW" --full 2>/dev/null; }; }
-if measured; then
-  echo "$$ $(sed 's/.*) //' "/proc/$$/stat" | cut -d' ' -f20)" >"$H/yielding"
-  t0=$(date +%s)
-  if "$TW" --running 2>/dev/null; then log "a measurement runs: the train waits for it, ${BT_MEASURE_WAIT:-600} s at most"
-  else log "a measurement waits: the train lets it start and waits for it, ${BT_MEASURE_WAIT:-600} s at most"; fi
-  while measured; do
-    [ $(( $(date +%s) - t0 )) -lt "${BT_MEASURE_WAIT:-600}" ] || { log "a measurement still runs after ${BT_MEASURE_WAIT:-600} s: the train starts beside it"; break; }
-    sleep "${BT_MEASURE_STEP:-10}"
-  done
-  rm -f "$H/yielding"
-fi
+# (The measurements: waited for before the unit was there, when this run was started as one.)
+[ -n "${BT_MEASURE_WAITED:-}" ] || yield_to_measurements
 git -C "$REPO" fetch -q origin || { res "exit 1 fetch failed"; mv "$RUN/result.part" "$RUN/result"; exit 1; }
 [ -d "$WT" ] || git -C "$REPO" worktree add -q --detach "$WT" "origin/$BRANCH"
 ORIGIN=$(git -C "$WT" rev-parse "origin/$BRANCH")

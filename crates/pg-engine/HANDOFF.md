@@ -46413,6 +46413,22 @@ way, and a failed write is an error only within those 500 ms of the FIN. The ser
 unchanged. 40 runs of 40, the wire binary's 77 tests; with CLOSE_WAIT 0 (the server closes
 at once: the mutant) the test fails 10 runs of 10, "Broken pipe" 0.1 ms after the FIN.
 
+**A train waits for the measurements before its unit exists** (cand/a363-44; the coordinator's
+note of 2026-12-20 11:17: a pair admitted to its lane as a train started could not run, and
+the train was stopped by hand to let it). batch-train.sh waited for marked measurements inside
+its systemd unit, so for those ten minutes at most a train that had touched nothing was an
+active `pg-engine-batch-train*` unit, and that is what the agents' harnesses ask systemd
+before they run a pair: the pair waited for "the train", the train for the pair. The wait is
+made by the launcher now (`yield_to_measurements`, before `systemd-run`; the unit is told with
+BT_MEASURE_WAITED=1 and does not wait again), so no train unit exists until the train is about
+to work; from then on no measurement is admitted (train-wait.sh --measure), as before. The
+`yielding` mark is written only where the wait is still made inside a unit (a run started
+with BT_RUN, the tests'): before the unit there is nothing active to excuse, and a mark there
+would excuse another train that runs meanwhile. tools/test-batch.py `launcher` (a stand-in
+systemd-run): the unit is asked for only when the marked measurement has ended, told the wait
+is done, and no mark is seen while the launcher waits; three mutants (no wait, the unit not
+told, the mark written) fail it.
+
 **regress as pg_regress runs it** (cand/a363-17, an opt-in, not the gate's). `PGREGRESS_GROUPS=1`
 runs each `test:` line's files side by side on both servers. One run beside the schedule's
 order, same build: 265 s against 466 s, and 1,283 units newly differing in 38 files
