@@ -2482,14 +2482,16 @@ is `roll` and providers, terminals, everything they start and git are `agent`. T
 turns, `config.toml`) is `roll`'s, 0700, so an injected command or an `auto_edit` edit can't read
 or change it, and can't read the daemon's `/proc` (its memory holds the `rlm_`). Every child goes
 through `user::confine` (the agent's ids, no capabilities, no `ROLL_*` variables); the daemon keeps
-only CAP_SETUID, CAP_SETGID and CAP_KILL to start them. Still open from the first design:
+only CAP_SETUID, CAP_SETGID and CAP_KILL to start them. A daemon that couldn't switch users runs
+as one user and doesn't name the `isolated` feature, and a bot's turn gets `full_access` only on a
+daemon that named it. Still open from the first design (accepted for now):
 - an `rlg_` grant is in the environment of the git process that uses it, which runs as `agent`
   (it works in the agent's repository), so another of the agent's processes can read it there
   for that git's few seconds. Moving `git push` to the daemon's own user needs the repository
   readable by `roll` without `safe.directory` trusting the agent's config and hooks; until then
   a grant stays one repo, one ref, ten minutes;
 - `/proc` isn't mounted `hidepid=2`: the agent's processes see the daemon's command lines (which
-  hold no credential), never its environment or memory.
+  hold no credential: `roll-cli/tests/agent.rs` checks), never its environment or memory.
 
 On a person's own computer nothing changes: the person already trusts their own processes.
 

@@ -887,7 +887,7 @@ fn main() -> anyhow::Result<()> {
     // it drops to the daemon's user here, before the runtime's threads exist (agent_host::user).
     #[cfg(unix)]
     if subcommand_name().as_deref() == Some("agent") {
-        agent_host::user::enter()?;
+        agent_host::user::enter();
     }
     tokio::runtime::Builder::new_multi_thread().enable_all().build()?.block_on(run())
 }

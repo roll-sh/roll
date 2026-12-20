@@ -147,11 +147,15 @@ fn wait_for(child: &mut Child, timeout: Duration) -> Option<std::process::ExitSt
 }
 
 /// The environment process `pid` was started with (Linux's `/proc/<pid>/environ`) holds none of
-/// the sandbox variables and not `secret`. Elsewhere there's no `/proc` to read: nothing to check.
+/// the sandbox variables and not `secret`, and neither does its command line, which any process
+/// on the machine can read (a sandbox's `/proc` isn't `hidepid`; docs/code/bots.md §7.3).
+/// Elsewhere there's no `/proc` to read: nothing to check.
 fn assert_environ_clean(pid: u32, secret: &str) {
     if !cfg!(target_os = "linux") {
         return;
     }
+    let cmdline = String::from_utf8_lossy(&std::fs::read(format!("/proc/{pid}/cmdline")).unwrap()).replace('\0', " ");
+    assert!(cmdline.contains("agent") && !cmdline.contains(secret) && !cmdline.contains("rlm_"), "the daemon's command line: {cmdline}");
     let environ = std::fs::read(format!("/proc/{pid}/environ")).unwrap();
     let vars: Vec<String> = environ.split(|b| *b == 0).map(|v| String::from_utf8_lossy(v).into_owned()).collect();
     assert!(vars.iter().any(|v| v.starts_with("ROLL_AGENT_CONFIG=")), "that's the daemon's environment: {vars:?}");

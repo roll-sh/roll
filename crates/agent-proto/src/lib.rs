@@ -1300,6 +1300,10 @@ pub mod feature {
     pub const BOT_RUNTIME_MODE: &str = "bot.runtime_mode";
     /// Every feature this build's daemon has.
     pub const ALL: &[&str] = &[BOT_MORE_MCP, BOT_RUNTIME_MODE];
+    /// Not a field: this daemon runs agents as a user of their own that can't read its data
+    /// (docs/code/agents.md, "Two users"). Only a daemon that switched users names it, so it isn't
+    /// in [`ALL`]; the relay lets a bot's turn run in `full_access` only where it's named.
+    pub const ISOLATED: &str = "isolated";
 
     /// [`ALL`], as a hello carries it.
     pub fn all() -> Vec<String> {

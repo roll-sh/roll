@@ -250,7 +250,9 @@ among them gives its waiters an `internal` error at once (not the timeout), and 
 keeps the records that parse. The daemon reconnects with jittered backoff (1 s doubling to 30 s).
 **Features.** A command field a daemon doesn't know is dropped without a word (serde skips it), so a
 field whose loss changes what a run can do is named in `hello`'s `features` (agent-proto `feature`:
-`bot.more_mcp`, `bot.runtime_mode`), and the relay sends it only to a daemon that named it. A new
+`bot.more_mcp`, `bot.runtime_mode`), and the relay sends it only to a daemon that named it.
+`isolated` is no field: a daemon names it only when agents run as their own user ("Two users"),
+and a bot's turn gets `full_access` only on a daemon that named it. A new
 such field adds its name there, in `feature::ALL`, and a check before the relay sends it (a bot's
 turn: docs/code/bots.md §5.14, "An older home", which moves the bot's own sandbox to the current
 image and tells a person's machine what to run). `version` is the crate's and says nothing.
@@ -1778,8 +1780,8 @@ from the first time its daemon connects: a sandbox that never reaches roll is ne
       So is a size whose disk is past what machines allow its memory (16 GB per GB, at most 256 GB:
       docs/billing.md, "Plans"); the plan's largest disk can hold it lower (`max_disk_gb`).
   - **docker** (self-hosted and development): the `docker` CLI; no new privileges, every capability
-    dropped but CAP_SETUID, CAP_SETGID and CAP_KILL (what the daemon keeps to run agents as their
-    own user, "Two users" below), memory (no swap), CPU and process limits, an init, a named volume for `/home/roll`, no
+    dropped but CAP_SETUID, CAP_SETGID, CAP_KILL and CAP_CHOWN (what the daemon needs to run agents
+    as their own user, "Two users" below), memory (no swap), CPU and process limits, an init, a named volume for `/home/roll`, no
     Docker socket, `runsc` (gVisor) when Docker has it (`ROLL_SANDBOX_RUNTIME`). The env goes in
     through a 0600 env file removed after `docker run`. Change `ROLL_SANDBOX_IMAGE` to a new
     reference to offer an update. Nothing publishes one for a self-hosted server: keep the image
@@ -2028,18 +2030,30 @@ what the daemon keeps:
 - **The privilege.** The container starts as root only for `roll agent up` to drop to `roll` first
   thing (before its runtime's threads exist), keeping CAP_SETUID, CAP_SETGID and CAP_KILL across
   one exec (ambient) and then only in its own permitted and effective sets, never inherited by a
-  child. It's the image's `ROLL_AGENT_RUN_AS=agent`. A daemon that can't switch users refuses to
-  start rather than run agents as itself. The docker backend adds those three capabilities back
-  after `--cap-drop ALL`, and no new privileges stays (the three are kept, never gained by an
-  exec). The machines backend runs the image as it is: its VM and gVisor tiers give a container's
+  child. CAP_CHOWN, when the container has it, is kept only through the login move below. It's the
+  image's `ROLL_AGENT_RUN_AS=agent`. The docker backend adds those four capabilities back after
+  `--cap-drop ALL`, and no new privileges stays (they're kept, never gained by an exec).
+- **Without the privilege** (a backend that drops the capabilities, no `agent` user): the daemon
+  starts anyway, as one user as before (`roll`; or, started as root without them, root in its
+  own home, since root without capabilities can't read `roll`'s), says so once on stderr, and its `hello` doesn't name the `isolated` feature. The relay
+  lets a bot's turn run in `full_access` only on a daemon that named it (`agents::policy::full_access`).
+- **Logins from an older image.** On its first start with two users the daemon moves what providers
+  keep in `roll`'s home (`.claude`, `.claude.json`, `.codex`, OpenCode's, Pi's, Gemini's, Cursor's,
+  `.gitconfig`, …: `user::LOGINS`) into the agent's, so nobody signs in again: renamed through a
+  staging name, chowned to `agent` (or, without CAP_CHOWN, given its group and group write) and
+  renamed into place as the agent; an entry the agent already has stays put, and a start that
+  stopped half-way carries on. Nothing under the daemon's data directory moves, and a file with
+  another hard link (which could be one of the daemon's) is left as it is. The machines backend runs the image as it is: its VM and gVisor tiers give a container's
   root its default capabilities. A setcap'd binary wasn't chosen: no new privileges ignores file
   capabilities, and the home disk can't hold them.
 - **Off the image** (a person's own `roll agent up`): `ROLL_AGENT_RUN_AS` is unset and nothing
   changes. One user, as before: the person already trusts their own processes.
 
-Test: `agent-host/tests/users.rs` (as root, in a container: an agent's terminal can't read
+Tests: `agent-host/tests/users.rs` (as root, in a container: an agent's terminal can't read
 `agent.db` or `config.toml`, doesn't see `ROLL_AGENT_TOKEN`, and commits in its worktree; a
-checkpoint and a saved file work there).
+checkpoint and a saved file work there), `user::linux::tests::without_capabilities_the_daemon_runs_as_one_user`,
+and `roll-cli/tests/agent.rs` (the daemon's command line never holds its token: `/proc` isn't
+`hidepid`, so agents can read it).
 
 ## Canvas
 

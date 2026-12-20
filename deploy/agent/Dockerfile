@@ -4,7 +4,9 @@
 # "Two users"): the daemon is `roll`, and providers, terminals, git and everything they start are
 # `agent` (home /home/roll/agent), which can't read the daemon's data. The container starts as
 # root only for the daemon to drop to `roll` at once, keeping CAP_SETUID, CAP_SETGID and CAP_KILL
-# (the docker backend adds exactly those three back), and carries
+# (and CAP_CHOWN until an older image's logins in /home/roll are moved to agent's home, once);
+# the docker backend adds exactly those back. Without them it runs as one user, as before, and
+# a bot's turn there never gets full access. It carries
 # git, node, ripgrep and the Codex and Claude Code CLIs at pinned versions. Providers are logged in
 # by the owner, in a terminal on the canvas (`claude /login`, `codex login --device-auth`: as
 # `agent`, so the logins are in its home), or
@@ -98,7 +100,7 @@ WORKDIR /home/roll
 # IS_SANDBOX: Claude Code allows full access in a sandbox it's told about (it refuses as root
 # otherwise; it runs as `agent` anyway). The CLIs are pinned in the image: they don't update
 # themselves into the home volume. ROLL_AGENT_POOL: the pool's proxy, as above. ROLL_AGENT_RUN_AS:
-# agents run as `agent`; a daemon that can't switch to it refuses to start.
+# agents run as `agent`; a daemon that can't switch to it runs as one user and says so.
 ENV IS_SANDBOX=1 \
     SHELL=/bin/bash \
     LANG=en_US.UTF-8 \

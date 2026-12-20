@@ -912,7 +912,7 @@ async fn the_sandbox_image_comes_online_with_its_token() {
     let mut cmd = std::process::Command::new("docker");
     cmd.args(["run", "-d", "--name", &name, "--network", "host", "--init", "--cap-drop", "ALL", "--security-opt", "no-new-privileges", "--pids-limit", "1024"]);
     // What the daemon keeps to run agents as their own user (docs/code/agents.md, "Two users").
-    cmd.args(["--cap-add", "SETUID", "--cap-add", "SETGID", "--cap-add", "KILL"]);
+    cmd.args(["--cap-add", "SETUID", "--cap-add", "SETGID", "--cap-add", "KILL", "--cap-add", "CHOWN"]);
     for (k, v) in env {
         cmd.env(k, v).args(["-e", k]);
     }

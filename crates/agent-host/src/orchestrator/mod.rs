@@ -372,7 +372,7 @@ impl Host {
                 settings: None,
                 seal_key: None,
                 pool: None,
-                features: agent_proto::feature::all(),
+                features: crate::user::features(),
             }),
             probes,
             publishing: AsyncMutex::new(()),

@@ -1,7 +1,7 @@
 //! The docker backend (self-hosted and development): each sandbox is a container of the sandbox
 //! image (`deploy/agent/Dockerfile`) run through the `docker` CLI, like code-preview's checks,
-//! and hardened: no new privileges, every capability dropped but the three the daemon keeps to run
-//! agents as their own user (CAP_SETUID, CAP_SETGID, CAP_KILL), memory (no swap), CPU and process
+//! and hardened: no new privileges, every capability dropped but what the daemon needs to run
+//! agents as their own user (CAP_SETUID, CAP_SETGID, CAP_KILL; CAP_CHOWN only at its start), memory (no swap), CPU and process
 //! limits, an init process, a named volume for the home directory, a network of their own where
 //! sandboxes can't reach each other (never the host's), no Docker socket, and gVisor's `runsc`
 //! runtime when Docker has it. Blocking the host and cloud metadata addresses from that network
@@ -61,9 +61,10 @@ pub struct DockerConfig {
     /// Map `host.docker.internal` to the host (a roll on the same machine, in development).
     pub host_gateway: bool,
     pub pids_limit: u32,
-    /// Capabilities to add back after dropping them all. The image needs three: it starts
-    /// `roll agent up` as root, which keeps only CAP_SETUID, CAP_SETGID and CAP_KILL as `roll` to
-    /// run agents as their own user (docs/code/agents.md, "Two users").
+    /// Capabilities to add back after dropping them all. The image starts `roll agent up` as
+    /// root, which keeps only CAP_SETUID, CAP_SETGID and CAP_KILL as `roll` to run agents as their
+    /// own user, and CAP_CHOWN only until an older image's logins are the agent's (docs/code/agents.md,
+    /// "Two users"). Without them it runs as one user.
     pub cap_add: Vec<String>,
     /// Run this instead of the image's command (tests run a stand-in image).
     pub command: Vec<String>,
@@ -79,7 +80,7 @@ impl Default for DockerConfig {
             disk_limit: false,
             host_gateway: false,
             pids_limit: 1024,
-            cap_add: ["SETUID", "SETGID", "KILL"].map(String::from).to_vec(),
+            cap_add: ["SETUID", "SETGID", "KILL", "CHOWN"].map(String::from).to_vec(),
             command: Vec::new(),
         }
     }
@@ -444,14 +445,14 @@ mod tests {
             "-v roll-sbx-abc-home:/home/roll",
             "--env-file /tmp/x.env",
             "--network roll-sandboxes",
-            "--cap-add SETUID --cap-add SETGID --cap-add KILL",
+            "--cap-add SETUID --cap-add SETGID --cap-add KILL --cap-add CHOWN",
         ] {
             assert!(a.contains(want), "{want}: {a}");
         }
         for never in ["--privileged", "--network host", "docker.sock", "rlm_secret", "--storage-opt", "host-gateway"] {
             assert!(!a.contains(never), "{never}: {a}");
         }
-        assert_eq!(a.matches("--cap-add").count(), 3, "only what the daemon keeps to run agents as their own user: {a}");
+        assert_eq!(a.matches("--cap-add").count(), 4, "only what the daemon needs to run agents as their own user: {a}");
         let capped = Docker::new(DockerConfig { disk_limit: true, network: Some("theirs".into()), ..Default::default() }, None);
         let a = capped.run_args(&spec, "/tmp/x.env").await.join(" ");
         assert!(a.contains("--storage-opt size=8G") && a.contains("--network theirs") && !a.contains("roll-sandboxes"), "{a}");
