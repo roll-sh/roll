@@ -764,6 +764,9 @@ struct Builder<'c, 'a> {
     /// A domain-typed table column was named (`table_names`): before one, `name` puts in no
     /// relabels and looks for none.
     has_domains: std::cell::Cell<bool>,
+    /// Rendering for display (EXPLAIN's own tree): only then do names carry their columns'
+    /// domains, so the names planning asks for (estimates, shapes) never relabel.
+    display: bool,
     /// The query level (`depth`) each of `outer`'s rows was pushed at: a lateral join's
     /// row is its level's own, a subquery's parameters the enclosing level's.
     outer_depth: Vec<usize>,
@@ -10498,7 +10501,7 @@ impl Builder<'_, '_> {
                 let names: Vec<Name> = cols
                     .iter()
                     .enumerate()
-                    .map(|(i, c)| Name { domain: cte_cols.get(i).map_or(0, var_domain), ..Name::col(&refname, c) })
+                    .map(|(i, c)| Name { domain: if self.display { cte_cols.get(i).map_or(0, var_domain) } else { 0 }, ..Name::col(&refname, c) })
                     .collect();
                 self.whole_vars.insert(quote_ident(&refname), cols.len());
                 if matches!(&**p, Plan::CteScan { .. }) {
@@ -11403,10 +11406,11 @@ impl Builder<'_, '_> {
         t.columns
             .iter()
             .map(|c| {
-                if c.domain.is_some() {
+                let domain = if self.display { c.domain.unwrap_or(0) } else { 0 };
+                if domain != 0 {
                     self.has_domains.set(true);
                 }
-                Name { domain: c.domain.unwrap_or(0), ..Name::col(refname, &c.name) }
+                Name { domain, ..Name::col(refname, &c.name) }
             })
             .collect()
     }
@@ -21388,6 +21392,7 @@ fn estimate_builder<'c, 'a>(plan: &Arc<Plan>, ctx: &'c ExecCtx<'a>, o: &'c Optio
         outer: Vec::new(),
         outer_domains: Vec::new(),
         has_domains: Default::default(),
+        display: false,
         outer_depth: Vec::new(),
         depth: 0,
         pending: Vec::new(),
@@ -22022,6 +22027,7 @@ pub fn setop_shape(left: &Arc<Plan>, right: &Arc<Plan>, intersect: bool, ctx: &E
             outer: Vec::new(),
             outer_domains: Vec::new(),
             has_domains: Default::default(),
+            display: false,
             outer_depth: Vec::new(),
             depth: 0,
             pending: Vec::new(),
@@ -22129,6 +22135,7 @@ pub fn set_group_estimates(
         outer: Vec::new(),
         outer_domains: Vec::new(),
         has_domains: Default::default(),
+        display: false,
         outer_depth: Vec::new(),
         depth: 0,
         pending: Vec::new(),
@@ -22314,6 +22321,7 @@ pub fn agg_redundant_keys(
         outer: Vec::new(),
         outer_domains: Vec::new(),
         has_domains: Default::default(),
+        display: false,
         outer_depth: Vec::new(),
         depth: 0,
         pending: Vec::new(),
@@ -22410,6 +22418,7 @@ pub fn sets_sorted(plan: &Arc<Plan>, ctx: &ExecCtx) -> bool {
         outer: Vec::new(),
         outer_domains: Vec::new(),
         has_domains: Default::default(),
+        display: false,
         outer_depth: Vec::new(),
         depth: 0,
         pending: Vec::new(),
@@ -22625,6 +22634,7 @@ fn level_node(plan: &Arc<Plan>, ctx: &ExecCtx) -> ExNode {
         outer: Vec::new(),
         outer_domains: Vec::new(),
         has_domains: Default::default(),
+        display: false,
         outer_depth: Vec::new(),
         depth: 0,
         pending: Vec::new(),
@@ -23635,7 +23645,7 @@ pub fn explain(
     // (The planner made the copies already; a plan built otherwise gets them here.)
     let split = if instr.is_none() { split_shared_subqueries(plan) } else { None };
     let plan = split.as_ref().unwrap_or(plan);
-    let root = explained_tree(plan, hidden_rtes, o, ctx, params);
+    let root = explained_tree(plan, hidden_rtes, o, ctx, params, true);
     parallel::note_shown(&root);
     let mut root = root;
     let overex = (o.debug || o.range_table).then(|| {
@@ -24034,7 +24044,7 @@ fn quoted_constant(o: &str) -> bool {
 
 /// The plan tree EXPLAIN shows for `plan` (a SCROLL cursor's with a Materialize on top
 /// when it can't run backward).
-fn explained_tree(plan: &Arc<Plan>, hidden_rtes: usize, o: &Options, ctx: &ExecCtx, params: &[crate::types::Value]) -> ExNode {
+fn explained_tree(plan: &Arc<Plan>, hidden_rtes: usize, o: &Options, ctx: &ExecCtx, params: &[crate::types::Value], display: bool) -> ExNode {
     // (Built again when it groups partitionwise: the parents' names go unused then.)
     // (An inheritance tree that is a UNION ALL's arm is flattened into its Append: the
     // parent's name goes unused too.)
@@ -24094,6 +24104,7 @@ fn explained_tree(plan: &Arc<Plan>, hidden_rtes: usize, o: &Options, ctx: &ExecC
         outer: Vec::new(),
         outer_domains: Vec::new(),
         has_domains: Default::default(),
+        display,
         outer_depth: Vec::new(),
         depth: 0,
         pending: Vec::new(),
@@ -24298,7 +24309,7 @@ pub fn cursor_plan(plan: &Arc<Plan>, hidden_rtes: usize, ctx: &ExecCtx, params: 
     let _frac = crate::scoped::set(&CURSOR_FRACTION, cursor_fraction(ctx), "explain::CURSOR_FRACTION");
     let split = split_shared_subqueries(plan);
     let plan = split.as_ref().unwrap_or(plan);
-    let root = explained_tree(plan, hidden_rtes, &estimate_options(), ctx, params);
+    let root = explained_tree(plan, hidden_rtes, &estimate_options(), ctx, params, false);
     let scans = scan_plans(plan);
     let mut reached = Vec::new();
     reach(&root, &scans, &mut reached);
